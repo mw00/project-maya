@@ -6660,6 +6660,15 @@ __global__ void add_kernel(float * __restrict__ dst, const float * __restrict__ 
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) { dst[i] += src[i]; }
 }
+// MAYA_NC_PROMPT_FLOW: n entries of an expert pointer table pair set - up_v / dn_v's, or nullptr where those are null
+__global__ void nc_tbl_patch_kernel(const uint8_t ** up_tbl, const uint8_t ** dn_tbl, const int32_t * __restrict__ ids,
+                                    const uint8_t * const * up_v, const uint8_t * const * dn_v, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) { return; }
+    const int e = ids[i];
+    up_tbl[e] = up_v ? up_v[i] : nullptr;
+    dn_tbl[e] = dn_v ? dn_v[i] : nullptr;
+}
 __global__ void scale_kernel(float * __restrict__ x, float s, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) { x[i] *= s; }
@@ -25980,6 +25989,24 @@ class cuda_backend final : public backend {
                 if (ok) {
                     lm_S_ = want;
                     lm_base_S_ = want;
+                    // MAYA_NC_PROMPT_FLOW=C (8..256), MAYA_NC_PROMPT_FLOW_MIN=P: see fl_stage
+                    if (const char * fv = std::getenv("MAYA_NC_PROMPT_FLOW")) {
+                        const int c = std::atoi(fv);
+                        if (c >= 8 && c <= 256 && mixed_helper_ && helper_di_ >= 0 && tp_n_ <= kMaxTpDevs) {
+                            fl_C_ = c;
+                            if (const char * mv = std::getenv("MAYA_NC_PROMPT_FLOW_MIN")) {
+                                fl_min_ = std::max<int64_t>(0, std::strtoll(mv, nullptr, 10));
+                            }
+                            std::fprintf(stderr, "maya-nemochonk: prompt flow: a prompt step's MoE blocks (from %lld "
+                                         "positions on) run up to %d of the helper's hottest experts a card, copied "
+                                         "out of its pool block by block; two slabs of %d experts a card come from "
+                                         "the demotable expert slabs for the prompt (MAYA_NC_PROMPT_FLOW)\n",
+                                         (long long) fl_min_, c, c);
+                        } else if (c != 0) {
+                            std::fprintf(stderr, "maya-nemochonk: MAYA_NC_PROMPT_FLOW=%s ignored (8..256, with a "
+                                         "helper)\n", fv);
+                        }
+                    }
                     // MAYA_NC_PROMPT_LEND=S2 (S < S2 <= 16): see lm_lend_take
                     if (const char * lv = std::getenv("MAYA_NC_PROMPT_LEND")) {
                         const int l = std::atoi(lv);
@@ -28089,9 +28116,13 @@ class cuda_backend final : public backend {
         }
         kv_host_fit(st, len0 + in.n, false);   // (MAYA_NC_KV_HOST_LAZY: the rows this step writes registered first)
         kv_ring_fit(len0, len0 + in.n);   // (MAYA_NC_KV_RING_GROW: the ring sized to the sequence, between steps)
-        if (lm_lend_S_ > 0) {   // (MAYA_NC_PROMPT_LEND: a long prompt step borrows; anything else hands back)
-            const bool lend = opt.progress && !opt.verify_window && !opt.ablate && opt.logits != logits_mode::all &&
-                              !rebalance_prompt_ && in.n > (int64_t) lm_base_S_ * (int64_t) batch_max_;
+        if (lm_lend_S_ > 0 || fl_C_ > 0) {   // (MAYA_NC_PROMPT_LEND / _FLOW: a long prompt step borrows; anything
+                                             //  else hands back)
+            const bool plain   = opt.progress && !opt.verify_window && !opt.ablate && opt.logits != logits_mode::all &&
+                                 !rebalance_prompt_;
+            const bool want_sb = lm_lend_S_ > 0 && in.n > (int64_t) lm_base_S_ * (int64_t) batch_max_;
+            const bool want_fl = fl_C_ > 0 && in.n > (int64_t) batch_max_ && len0 + in.n >= fl_min_;
+            const bool lend    = plain && (want_sb || want_fl);
             if (lend && !lm_lent_) {
                 lm_lend_take();
             } else if (!lend && lm_lent_) {
@@ -29039,6 +29070,32 @@ class cuda_backend final : public backend {
     int  lm_base_S_ = 0;
     int  lm_lend_S_ = 0;
     bool lm_lent_   = false;
+    // MAYA_NC_PROMPT_FLOW=C (see fl_stage): two device slabs of C experts a card (lent with the sub-batch buffers),
+    // two pinned host slabs of C a card the copies pass through, the copy streams and their events, the patch lists
+    // (per device - the cards, then the helper at tp_n_ - per parity: ids | set up | set down | restore up | down)
+    int          fl_C_   = 0;
+    int64_t      fl_min_ = 32768;
+    size_t       fl_eb_  = 0;            // an expert's slot: its up then its down (the largest MoE block's)
+    bool         fl_init_ = false;
+    uint8_t *    fl_dev_[kMaxTpDevs][2] = {};
+    uint8_t *    fl_host_[2] = {};
+    cudaStream_t fl_hst_ = nullptr;
+    cudaStream_t fl_cst_[kMaxTpDevs] = {};
+    cudaEvent_t  fl_ev_h_[2] = {};
+    cudaEvent_t  fl_ev_c_[kMaxTpDevs][2] = {};
+    cudaEvent_t  fl_ev_use_[kMaxTpDevs][2] = {};
+    cudaEvent_t  fl_ev_pat_[kMaxTpDevs + 1][2] = {};
+    uint8_t *    fl_pat_h_[kMaxTpDevs + 1][2] = {};
+    uint8_t *    fl_pat_d_[kMaxTpDevs + 1][2] = {};
+    struct FlPlan {
+        uint32_t il = UINT32_MAX;
+        std::vector<uint32_t> ids[kMaxTpDevs];
+        std::vector<const uint8_t *> h_up, h_dn;   // (the helper's entries of every card's ids, in card order)
+    };
+    FlPlan       fl_plan_[2];
+    uint32_t     fl_active_il_ = UINT32_MAX;   // (a block between fl_use and fl_unuse: its parity in fl_active_b_)
+    int          fl_active_b_  = 0;
+    uint64_t     fl_n_blocks_ = 0, fl_n_exp_ = 0, fl_bytes_ = 0;
     std::vector<int64_t> tpmx_dev_slots_;   // whole routed experts a device holds, trunk + MTP (the VRAM report)
     int      tp_ids_check_ = 0;        // MAYA_NC_TP_IDS_CHECK=N: the first N MoE blocks' routed ids, card against card
     uint64_t tp_ids_checked_ = 0, tp_ids_bad_ = 0;
@@ -31346,13 +31403,25 @@ class cuda_backend final : public backend {
         }
         lm_streams_.resize((size_t) lm_base_S_);
         lm_S_ = lm_base_S_;
+        for (int di = 0; di < tp_n_ && di < kMaxTpDevs; ++di) {
+            for (int b = 0; b < 2; ++b) {
+                if (fl_dev_[di][b] != nullptr) {
+                    cudaSetDevice(devs_[(size_t) di].runtime);
+                    NCCK(cudaFree(fl_dev_[di][b]));
+                    fl_dev_[di][b] = nullptr;
+                }
+            }
+        }
     }
+    bool fl_ready() const { return fl_C_ > 0 && fl_init_ && fl_dev_[0][0] != nullptr; }
     void lm_lend_take() {
         const auto t0 = std::chrono::steady_clock::now();
         constexpr uint64_t kReserve = 256ull << 20;
         const size_t   sb_bytes = (size_t) std::max(batch_max_, 1) * (size_t) S_ * (size_t) E_ * sizeof(float);
-        const int      extra    = lm_lend_S_ - lm_base_S_;
-        const uint64_t need     = (uint64_t) extra * (uint64_t) sb_bytes;
+        const int      extra    = std::max(0, lm_lend_S_ - lm_base_S_);
+        if (fl_C_ > 0 && !fl_init_) { fl_init(); }
+        const uint64_t fl_b     = fl_C_ > 0 ? (uint64_t) fl_C_ * (uint64_t) fl_eb_ : 0ull;   // (one slab)
+        const uint64_t need     = (uint64_t) extra * (uint64_t) sb_bytes + 2ull * fl_b;
         lm_lend_sync();
         uint32_t n_dem = 0;
         bool ok = true;
@@ -31372,18 +31441,29 @@ class cuda_backend final : public backend {
                     lm_streams_[(size_t) (lm_base_S_ + sb)][(size_t) di] = reinterpret_cast<float *>(p);
                 }
             }
+            for (int b = 0; b < 2 && ok && fl_b > 0; ++b) {
+                void * p = nullptr;
+                if (cudaMalloc(&p, (size_t) fl_b) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    ok = false;
+                } else {
+                    fl_dev_[di][b] = reinterpret_cast<uint8_t *>(p);
+                }
+            }
         }
         if (!ok) {
             lm_lend_free_extra();
             const uint32_t n_prom = (tp_mixed_ && ring_demoted_ > 0) ? kv_ring_promote(kReserve) : 0u;
             lm_lend_S_ = 0;
-            std::fprintf(stderr, "maya-nemochonk: prompt lend: %d buffers of %llu MiB did not fit (%u experts "
-                                 "demoted, %u promoted back) - off\n", extra, (unsigned long long) (sb_bytes >> 20),
-                         n_dem, n_prom);
+            fl_C_      = 0;
+            std::fprintf(stderr, "maya-nemochonk: prompt lend: %d buffers of %llu MiB and %llu MiB of flow slabs did "
+                                 "not fit (%u experts demoted, %u promoted back) - off\n", extra,
+                         (unsigned long long) (sb_bytes >> 20), (unsigned long long) ((2ull * fl_b) >> 20), n_dem,
+                         n_prom);
             cudaSetDevice(devs_[0].runtime);
             return;
         }
-        lm_S_   = lm_lend_S_;
+        lm_S_   = std::max(lm_base_S_, lm_lend_S_);
         lm_lent_ = true;
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr, "maya-nemochonk: prompt lend: %d -> %d batches a step, %u experts demoted (%llu off the "
@@ -31396,10 +31476,269 @@ class cuda_backend final : public backend {
         lm_lend_sync();
         lm_lend_free_extra();
         lm_lent_ = false;
+        if (fl_n_blocks_ > 0) {
+            std::fprintf(stderr, "maya-nemochonk: prompt flow: %llu blocks, %llu experts copied to the cards (%.1f GiB)\n",
+                         (unsigned long long) fl_n_blocks_, (unsigned long long) fl_n_exp_,
+                         (double) fl_bytes_ / (double) (1ull << 30));
+            fl_n_blocks_ = fl_n_exp_ = fl_bytes_ = 0;
+        }
         const uint32_t n_prom = (tp_mixed_ && ring_demoted_ > 0) ? kv_ring_promote(kReserve) : 0u;
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr, "maya-nemochonk: prompt lend: back to %d batches a step, %u experts promoted (%llu off the "
                              "cards now), %.0f ms\n", lm_S_, n_prom, (unsigned long long) ring_demoted_, ms);
+        cudaSetDevice(devs_[0].runtime);
+    }
+
+    // ---- MAYA_NC_PROMPT_FLOW=C: a long prompt's helper experts copied to the cards (DS4_FLOW_HELPER) -------------
+    // In a layer-major prompt step (MAYA_NC_PROMPT_SUBBATCH) a MoE block runs all the step's batches in turn.  Before
+    // it, the helper's C x cards hottest pool experts of the block (exp_score) are copied out of its pool - the bytes
+    // its slots hold, the cards' slot layout - through pinned host memory into a slab on each card; the card's
+    // pointer tables name them and the helper's do not, for the block (patched entries, host vectors as well, so a
+    // full table upload in between agrees), then both go back.  Each routed id is still summed once, by the card that
+    // holds its expert now instead of by the helper; the sums' order changes (the last bits can).  The next MoE
+    // block's copy runs beside this one (the other slab).  The slabs are lent (lm_lend_take): only a long prompt holds
+    // them.
+    void fl_init() {
+        fl_init_ = true;
+        for (uint32_t il = 0; il < n_layer_; ++il) {
+            const LayerGpu & l = layers_tp_[il][0];
+            if (l.ffn == ffn_kind::moe) { fl_eb_ = std::max(fl_eb_, (size_t) (l.up_stride + l.dn_stride)); }
+        }
+        const size_t C = (size_t) fl_C_, n2 = 2 * C * (size_t) tp_n_;
+        const size_t pat_b = n2 * sizeof(int32_t) + 4 * n2 * sizeof(void *);
+        bool ok = fl_eb_ > 0;
+        for (int b = 0; b < 2 && ok; ++b) {
+            void * p = nullptr;
+            if (cudaHostAlloc(&p, (size_t) tp_n_ * C * fl_eb_, cudaHostAllocPortable) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ok = false;
+            } else {
+                fl_host_[b] = reinterpret_cast<uint8_t *>(p);
+            }
+        }
+        for (int x = 0; x <= tp_n_ && ok; ++x) {
+            DevCtx & d = devs_[(size_t) (x < tp_n_ ? x : helper_di_)];
+            cudaSetDevice(d.runtime);
+            if (x < tp_n_) {
+                NCCK(cudaStreamCreateWithFlags(&fl_cst_[x], cudaStreamNonBlocking));
+            } else {
+                NCCK(cudaStreamCreateWithFlags(&fl_hst_, cudaStreamNonBlocking));
+            }
+            for (int b = 0; b < 2 && ok; ++b) {
+                void * hp = nullptr;
+                void * dp = nullptr;
+                if (cudaHostAlloc(&hp, pat_b, cudaHostAllocPortable) != cudaSuccess || cudaMalloc(&dp, pat_b) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    ok = false;
+                    break;
+                }
+                fl_pat_h_[x][b] = reinterpret_cast<uint8_t *>(hp);
+                fl_pat_d_[x][b] = reinterpret_cast<uint8_t *>(dp);
+                NCCK(cudaEventCreateWithFlags(&fl_ev_pat_[x][b], cudaEventDisableTiming));
+                NCCK(cudaEventRecord(fl_ev_pat_[x][b], d.stream));
+                if (x < tp_n_) {
+                    NCCK(cudaEventCreateWithFlags(&fl_ev_c_[x][b], cudaEventDisableTiming));
+                    NCCK(cudaEventCreateWithFlags(&fl_ev_use_[x][b], cudaEventDisableTiming));
+                    NCCK(cudaEventRecord(fl_ev_c_[x][b], fl_cst_[x]));
+                    NCCK(cudaEventRecord(fl_ev_use_[x][b], d.stream));
+                } else {
+                    NCCK(cudaEventCreateWithFlags(&fl_ev_h_[b], cudaEventDisableTiming));
+                    NCCK(cudaEventRecord(fl_ev_h_[b], fl_hst_));
+                }
+            }
+        }
+        cudaSetDevice(devs_[0].runtime);
+        if (!ok) {
+            std::fprintf(stderr, "maya-nemochonk: prompt flow: its pinned buffers did not allocate - off\n");
+            fl_C_ = 0;
+        }
+    }
+    // the patch list of device x (a card, or the helper at tp_n_), parity b: ids | set up | set dn | restore up | dn
+    struct FlPat { int32_t * ids; const uint8_t ** su; const uint8_t ** sd; const uint8_t ** ru; const uint8_t ** rd; };
+    FlPat fl_pat(uint8_t * base) const {
+        const size_t n2 = 2 * (size_t) fl_C_ * (size_t) tp_n_;
+        FlPat p;
+        p.ids = reinterpret_cast<int32_t *>(base);
+        uint8_t * q = base + n2 * sizeof(int32_t);
+        p.su = reinterpret_cast<const uint8_t **>(q);
+        p.sd = p.su + n2;
+        p.ru = p.sd + n2;
+        p.rd = p.ru + n2;
+        return p;
+    }
+    // block il's experts into parity b: chosen, copied out of the helper's pool, landed in each card's slab b
+    void fl_stage(uint32_t il, int b) {
+        std::vector<LayerGpu> & lv = layers_tp_[il];
+        LayerGpu & l = lv[0];
+        FlPlan & p = fl_plan_[b];
+        p.il = il;
+        for (int di = 0; di < tp_n_; ++di) { p.ids[di].clear(); }
+        p.h_up.clear();
+        p.h_dn.clear();
+        std::vector<uint32_t> c;
+        for (uint32_t e = 0; e < n_exp_; ++e) {
+            if (l.exp_loc[e] == 1 && l.helper_up_ptrs_h[e] != nullptr && l.helper_dn_ptrs_h[e] != nullptr) {
+                c.push_back(e);
+            }
+        }
+        const size_t want = std::min(c.size(), (size_t) fl_C_ * (size_t) tp_n_);
+        std::partial_sort(c.begin(), c.begin() + (std::ptrdiff_t) want, c.end(),
+                          [&](uint32_t a, uint32_t z) { return l.exp_score[a] > l.exp_score[z]; });
+        double load[kMaxTpDevs] = {};
+        for (size_t i = 0; i < want; ++i) {   // (the hottest first, each to the card with the least summed score)
+            int best = -1;
+            for (int di = 0; di < tp_n_; ++di) {
+                if ((int) p.ids[di].size() >= fl_C_) { continue; }
+                if (best < 0 || load[di] < load[best]) { best = di; }
+            }
+            if (best < 0) { break; }
+            p.ids[best].push_back(c[i]);
+            load[best] += (double) l.exp_score[c[i]] + 1.0;
+        }
+        DevCtx & h = devs_[(size_t) helper_di_];
+        cudaSetDevice(h.runtime);
+        for (int di = 0; di < tp_n_; ++di) { NCCK(cudaStreamWaitEvent(fl_hst_, fl_ev_c_[di][b], 0)); }
+        uint8_t * hb = fl_host_[b];
+        for (int di = 0; di < tp_n_; ++di) {
+            for (size_t j = 0; j < p.ids[di].size(); ++j) {
+                const uint32_t e = p.ids[di][j];
+                uint8_t * dst = hb + ((size_t) di * (size_t) fl_C_ + j) * fl_eb_;
+                NCCK(cudaMemcpyAsync(dst, l.helper_up_ptrs_h[e], l.up_stride, cudaMemcpyDeviceToHost, fl_hst_));
+                NCCK(cudaMemcpyAsync(dst + l.up_stride, l.helper_dn_ptrs_h[e], l.dn_stride, cudaMemcpyDeviceToHost,
+                                     fl_hst_));
+                p.h_up.push_back(l.helper_up_ptrs_h[e]);
+                p.h_dn.push_back(l.helper_dn_ptrs_h[e]);
+            }
+        }
+        NCCK(cudaEventRecord(fl_ev_h_[b], fl_hst_));
+        for (int di = 0; di < tp_n_; ++di) {
+            const size_t n = p.ids[di].size();
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            NCCK(cudaStreamWaitEvent(fl_cst_[di], fl_ev_h_[b], 0));
+            NCCK(cudaStreamWaitEvent(fl_cst_[di], fl_ev_use_[di][b], 0));
+            if (n > 0) {
+                NCCK(cudaMemcpyAsync(fl_dev_[di][b], hb + (size_t) di * (size_t) fl_C_ * fl_eb_, n * fl_eb_,
+                                     cudaMemcpyHostToDevice, fl_cst_[di]));
+            }
+            NCCK(cudaEventRecord(fl_ev_c_[di][b], fl_cst_[di]));
+            fl_n_exp_ += n;
+            fl_bytes_ += n * fl_eb_;
+        }
+        ++fl_n_blocks_;
+        cudaSetDevice(devs_[0].runtime);
+    }
+    // the tables of block il (staged in parity b) name the cards' copies, the helper's leave them out; undone by fl_unuse
+    void fl_use(uint32_t il, int b) {
+        std::vector<LayerGpu> & lv = layers_tp_[il];
+        LayerGpu & l = lv[0];
+        FlPlan & p = fl_plan_[b];
+        size_t all = 0;
+        for (int di = 0; di < tp_n_; ++di) {
+            LayerGpu & lc = lv[(size_t) di];
+            DevCtx & d = devs_[(size_t) di];
+            const int n = (int) p.ids[di].size();
+            cudaSetDevice(d.runtime);
+            NCCK(cudaEventSynchronize(fl_ev_pat_[di][b]));   // (its last upload out of the pinned list is done)
+            const FlPat hp = fl_pat(fl_pat_h_[di][b]);
+            for (int j = 0; j < n; ++j) {
+                const uint32_t e = p.ids[di][(size_t) j];
+                const uint8_t * up = fl_dev_[di][b] + (size_t) j * fl_eb_;
+                hp.ids[j] = (int32_t) e;
+                hp.su[j]  = up;
+                hp.sd[j]  = up + lc.up_stride;
+                lc.up_ptrs_h[e] = up;
+                lc.dn_ptrs_h[e] = up + lc.up_stride;
+            }
+            all += (size_t) n;
+            if (n == 0) { continue; }
+            const FlPat dp = fl_pat(fl_pat_d_[di][b]);
+            NCCK(cudaMemcpyAsync(fl_pat_d_[di][b], fl_pat_h_[di][b],
+                                 (size_t) (reinterpret_cast<uint8_t *>(hp.ru) - fl_pat_h_[di][b]),
+                                 cudaMemcpyHostToDevice, d.stream));
+            NCCK(cudaEventRecord(fl_ev_pat_[di][b], d.stream));
+            NCCK(cudaStreamWaitEvent(d.stream, fl_ev_c_[di][b], 0));
+            nc_tbl_patch_kernel<<<grid_for(n, 128), 128, 0, d.stream>>>(
+                const_cast<const uint8_t **>(lc.up_table_d), const_cast<const uint8_t **>(lc.dn_table_d), dp.ids,
+                dp.su, dp.sd, n);
+            NCCK(cudaGetLastError());
+            lc.n_lead_tbl += (uint32_t) n;
+        }
+        if (all > 0) {
+            DevCtx & h = devs_[(size_t) helper_di_];
+            cudaSetDevice(h.runtime);
+            NCCK(cudaEventSynchronize(fl_ev_pat_[tp_n_][b]));
+            const FlPat hp = fl_pat(fl_pat_h_[tp_n_][b]);
+            size_t k = 0;
+            for (int di = 0; di < tp_n_; ++di) {
+                for (uint32_t e : p.ids[di]) {
+                    hp.ids[k] = (int32_t) e;
+                    hp.ru[k]  = p.h_up[k];
+                    hp.rd[k]  = p.h_dn[k];
+                    l.helper_up_ptrs_h[e] = nullptr;
+                    l.helper_dn_ptrs_h[e] = nullptr;
+                    ++k;
+                }
+            }
+            const FlPat dp = fl_pat(fl_pat_d_[tp_n_][b]);
+            const size_t n2 = 2 * (size_t) fl_C_ * (size_t) tp_n_;
+            NCCK(cudaMemcpyAsync(fl_pat_d_[tp_n_][b], fl_pat_h_[tp_n_][b], n2 * sizeof(int32_t) + 4 * n2 * sizeof(void *),
+                                 cudaMemcpyHostToDevice, h.stream));
+            NCCK(cudaEventRecord(fl_ev_pat_[tp_n_][b], h.stream));
+            nc_tbl_patch_kernel<<<grid_for((int) all, 128), 128, 0, h.stream>>>(
+                const_cast<const uint8_t **>(l.helper_up_table_d), const_cast<const uint8_t **>(l.helper_dn_table_d),
+                dp.ids, nullptr, nullptr, (int) all);
+            NCCK(cudaGetLastError());
+        }
+        fl_active_il_ = il;
+        fl_active_b_  = b;
+        cudaSetDevice(devs_[0].runtime);
+    }
+    void fl_unuse() {
+        if (fl_active_il_ == UINT32_MAX) { return; }
+        const uint32_t il = fl_active_il_;
+        const int      b  = fl_active_b_;
+        fl_active_il_ = UINT32_MAX;
+        std::vector<LayerGpu> & lv = layers_tp_[il];
+        LayerGpu & l = lv[0];
+        FlPlan & p = fl_plan_[b];
+        size_t all = 0;
+        for (int di = 0; di < tp_n_; ++di) {
+            LayerGpu & lc = lv[(size_t) di];
+            DevCtx & d = devs_[(size_t) di];
+            const int n = (int) p.ids[di].size();
+            cudaSetDevice(d.runtime);
+            for (uint32_t e : p.ids[di]) {
+                lc.up_ptrs_h[e] = nullptr;
+                lc.dn_ptrs_h[e] = nullptr;
+            }
+            if (n > 0) {
+                const FlPat dp = fl_pat(fl_pat_d_[di][b]);
+                nc_tbl_patch_kernel<<<grid_for(n, 128), 128, 0, d.stream>>>(
+                    const_cast<const uint8_t **>(lc.up_table_d), const_cast<const uint8_t **>(lc.dn_table_d), dp.ids,
+                    nullptr, nullptr, n);
+                NCCK(cudaGetLastError());
+                lc.n_lead_tbl -= std::min<uint32_t>(lc.n_lead_tbl, (uint32_t) n);
+            }
+            NCCK(cudaEventRecord(fl_ev_use_[di][b], d.stream));
+            all += (size_t) n;
+        }
+        if (all > 0) {
+            DevCtx & h = devs_[(size_t) helper_di_];
+            cudaSetDevice(h.runtime);
+            size_t k = 0;
+            for (int di = 0; di < tp_n_; ++di) {
+                for (uint32_t e : p.ids[di]) {
+                    l.helper_up_ptrs_h[e] = p.h_up[k];
+                    l.helper_dn_ptrs_h[e] = p.h_dn[k];
+                    ++k;
+                }
+            }
+            const FlPat dp = fl_pat(fl_pat_d_[tp_n_][b]);
+            nc_tbl_patch_kernel<<<grid_for((int) all, 128), 128, 0, h.stream>>>(
+                const_cast<const uint8_t **>(l.helper_up_table_d), const_cast<const uint8_t **>(l.helper_dn_table_d),
+                dp.ids, dp.ru, dp.rd, (int) all);
+            NCCK(cudaGetLastError());
+        }
         cudaSetDevice(devs_[0].runtime);
     }
 
@@ -44554,7 +44893,31 @@ class cuda_backend final : public backend {
             NCCK(cudaMemcpyAsync(d.ws.d_seq, &seq_base, sizeof(uint32_t), cudaMemcpyHostToDevice, d.stream));
         }
         uint32_t sync_off = 0;
+        // MAYA_NC_PROMPT_FLOW: the first MoE block staged now, each next one while the one before runs
+        const bool flow = fl_ready() && lm_lent_;
+        auto next_moe = [&](uint32_t from) {
+            for (uint32_t j = from; j < n_layer_; ++j) {
+                if (layers_tp_[j][0].ffn == ffn_kind::moe) { return j; }
+            }
+            return (uint32_t) UINT32_MAX;
+        };
+        struct flow_guard_t {
+            cuda_backend & be;
+            ~flow_guard_t() { be.fl_unuse(); }
+        } flow_guard{*this};
+        uint32_t fl_next = UINT32_MAX;
+        int      fl_b    = 0;
+        if (flow) {
+            fl_next = next_moe(0);
+            if (fl_next != UINT32_MAX) { fl_stage(fl_next, fl_b); }
+        }
         for (uint32_t il = 0; il < n_layer_; ++il) {
+            const bool fl_blk = flow && il == fl_next;
+            if (fl_blk) {
+                fl_use(il, fl_b);
+                fl_next = next_moe(il + 1u);
+                if (fl_next != UINT32_MAX) { fl_stage(fl_next, fl_b ^ 1); }
+            }
             int64_t off = 0;
             for (int s = 0; s < ns; ++s) {
                 use_streams(s);
@@ -44584,6 +44947,10 @@ class cuda_backend final : public backend {
                     tally_layer_ids(pl);
                 }
                 off += Ts[s];
+            }
+            if (fl_blk) {
+                fl_unuse();
+                fl_b ^= 1;
             }
         }
         ar_seq_base_ += std::max<uint32_t>(1u, sync_off);
