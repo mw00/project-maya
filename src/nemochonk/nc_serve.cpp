@@ -1450,6 +1450,10 @@ struct serve_session::impl {
     // once in the ctor). All off/0: legacy round (full prefill_chunk per prompting slot, then decode).
     bool    sched_decode_first   = false;
     int64_t sched_decode_burst   = 1;  // decode steps per round when decode_first is on (MAYA_NC_DECODE_BURST)
+    int64_t sched_mixed_burst    = 0;  // decode burst while any slot is prompting (MAYA_NC_MIXED_BURST; 0: use decode_burst)
+    int64_t sched_burst_max_pp   = 1024;  // only burst >1 while prompting if a decoder has prompt <= this (0: any decoder)
+    int64_t sched_rp_min_prompt  = 0;     // skip snapshots for prompts shorter than this (MAYA_NC_RP_MIN_PROMPT; 0: keep all)
+    bool    sched_srpt           = true;  // pack shortest-remaining prompts first (MAYA_NC_SRPT=0 turns off)
     int64_t sched_prefill_budget = 0;  // per-round prompt-token cap across slots (0: unlimited)
     int64_t sched_mixed_chunk    = 0;  // per-chunk cap while any slot decodes (0: opt.prefill_chunk)
     size_t  sched_cursor         = 0;  // next prompting slot to serve first (round-robin fairness)
@@ -1505,6 +1509,10 @@ struct serve_session::impl {
             sched_decode_first = env_sched_flag("MAYA_NC_DECODE_FIRST");
         }
         sched_decode_burst   = std::max<int64_t>(1, env_sched_i64("MAYA_NC_DECODE_BURST", 1));
+        sched_mixed_burst    = std::max<int64_t>(0, env_sched_i64("MAYA_NC_MIXED_BURST", 0));
+        sched_burst_max_pp   = std::max<int64_t>(0, env_sched_i64("MAYA_NC_WRITER_BURST_MAX_PROMPT", 1024));
+        sched_rp_min_prompt  = std::max<int64_t>(0, env_sched_i64("MAYA_NC_RP_MIN_PROMPT", 0));
+        sched_srpt           = (std::getenv("MAYA_NC_SRPT") == nullptr || env_sched_flag("MAYA_NC_SRPT"));
         sched_prefill_budget = env_sched_i64("MAYA_NC_PREFILL_BUDGET", sched_prefill_budget);
         sched_mixed_chunk    = env_sched_i64("MAYA_NC_MIXED_CHUNK", sched_mixed_chunk);
         if (const char * bp = std::getenv("MAYA_NC_BATCH_PREFILL")) {
@@ -2522,6 +2530,7 @@ struct serve_session::impl {
             // the steering setting the conversation is read with: a change starts it over (as in the single path)
             s.cv->set_steer((s.cvec_on ? 1u : 0u) | (s.ablate_on ? 2u : 0u));
             s.reused   = s.cv->prepare(s.r.ids, s.r.marks, s.snap_at, opt.no_reuse || s.r.cold, s.plan.pictures);
+            if (sched_rp_min_prompt > 0 && s.n < sched_rp_min_prompt) { s.snap_at.clear(); }
             s.prepared = true;
         }
         const prompt_plan::piece * pc = nullptr;
@@ -2767,21 +2776,26 @@ struct serve_session::impl {
     // false when fewer than two spans pack, leaving the whole phase to the serial path below.
     bool batched_prompt_phase(int64_t budget, int64_t per_slot_cap, size_t start, size_t & last_served) {
         struct cand {
-            mslot *         s       = nullptr;
-            int32_t         seq     = -1;
-            const int32_t * tokens  = nullptr;  // the piece's ids for this span (prompt_step's pointer)
-            int64_t         off     = 0;  // prompt id index of the span's first token
-            int64_t chunk   = 0;  // tokens in the span
-            int64_t total   = 0;  // prompt tokens still to read when the phase started
-            bool    finish  = false;  // the span ends the prompt (logits wanted)
-            int64_t cap     = 0;  // serial_chunk cap for slots that keep prompt_step this phase
-            size_t  idx     = 0;
+            mslot *         s        = nullptr;
+            int32_t         seq      = -1;
+            const int32_t * tokens   = nullptr;  // the piece's ids for this span (prompt_step's pointer)
+            int64_t         off      = 0;  // prompt id index of the span's first token
+            int64_t         chunk    = 0;  // tokens in the span
+            int64_t         total    = 0;  // prompt tokens still to read when the phase started
+            int64_t         rem      = 0;  // remaining tokens for SRPT ordering
+            bool            finish   = false;  // the span ends the prompt (logits wanted)
+            bool            snap_end = false;  // take a restore point at the end of this span
+            bool            tail_one = false;  // penultimate snap: finish the final 1 token right after rp_take
+            int64_t         cap      = 0;  // serial_chunk cap for slots that keep prompt_step this phase
+            size_t          idx      = 0;
+            size_t          order    = 0;  // round-robin order for tie-breaking
         };
         const size_t n         = slots.size();
         const int64_t rows_cap = be.prefill_batch_rows();
         if (rows_cap <= 0 || n == 0) {
             return false;
         }
+        std::vector<cand>  cands;
         std::vector<cand>  packed;
         std::vector<cand>  serial;
         int64_t            rows_left   = rows_cap;
@@ -2793,9 +2807,10 @@ struct serve_session::impl {
                 continue;
             }
             cand c;
-            c.s   = &s;
-            c.idx = idx;
-            c.cap = per_slot_cap;
+            c.s     = &s;
+            c.idx   = idx;
+            c.order = k;
+            c.cap   = per_slot_cap;
             try {
                 const halt h = halted_rid(s.rid);
                 if (h != halt::none) {
@@ -2807,6 +2822,7 @@ struct serve_session::impl {
                 if (!s.prepared) {
                     s.cv->set_steer((s.cvec_on ? 1u : 0u) | (s.ablate_on ? 2u : 0u));
                     s.reused   = s.cv->prepare(s.r.ids, s.r.marks, s.snap_at, opt.no_reuse || s.r.cold, s.plan.pictures);
+                    if (sched_rp_min_prompt > 0 && s.n < sched_rp_min_prompt) { s.snap_at.clear(); }
                     s.prepared = true;
                 }
                 const prompt_plan::piece * pc = nullptr;
@@ -2814,44 +2830,70 @@ struct serve_session::impl {
                 prompt_chunk_plan(s, per_slot_cap, pc, off, total, chunk);
                 c.off   = off;
                 c.total = total;
-                // Packable only as a plain contiguous token span with no restore point inside it: the
-                // packed pass reproduces append() for exactly that shape (any other piece, explicit
-                // positions or a snap inside the chunk keeps prompt_step, which handles all of them).
-                std::vector<int64_t> snaps;
-                snaps_between(s.snap_at, off, off + chunk, snaps);
-                if (pc->tokens == nullptr || pc->pos != nullptr || !snaps.empty()) {
+                c.rem   = total - s.off;
+                if (pc->tokens == nullptr || pc->pos != nullptr) {
                     if (budget_left > 0) {
-                        // Reserve the round budget this slot will spend serially below: prompt_step
-                        // re-plans its chunk under c.cap, so cap it at what the budget still admits.
-                        c.chunk       = chunk;
+                        c.chunk            = chunk;
                         const int64_t take = std::min(budget_left, c.chunk);
-                        budget_left  -= take;
-                        c.cap         = take;
+                        budget_left       -= take;
+                        c.cap              = take;
                         serial.push_back(c);
                     }
                     continue;
                 }
+                // Trim at the first restore point in (off, off + chunk] so packed spans preserve exact
+                // prefix-cache snapshots via rp_take() immediately after step_prefill_batch().
+                std::vector<int64_t> snaps;
+                snaps_between(s.snap_at, off, off + chunk, snaps);
+                if (!snaps.empty()) {
+                    const int64_t snap_chunk = snaps[0] - off;
+                    if (snap_chunk <= 0) {
+                        if (budget_left > 0) {
+                            c.chunk            = chunk;
+                            const int64_t take = std::min(budget_left, c.chunk);
+                            budget_left       -= take;
+                            c.cap              = take;
+                            serial.push_back(c);
+                        }
+                        continue;
+                    }
+                    chunk      = snap_chunk;
+                    c.snap_end = true;
+                }
                 c.seq    = s.cv->seq();
                 c.tokens = pc->tokens + (off - pc->at);
-                // Allocate this span's tokens from the packed-row cap and the round budget, in order.
-                chunk = std::min(chunk, rows_left);
-                if (budget_left < chunk) {
-                    chunk = std::max<int64_t>(0, budget_left);
-                }
-                if (chunk <= 0) {
-                    continue;  // no packed room left this phase: the slot waits for the next round
-                }
-                c.chunk        = chunk;
-                c.finish       = (s.off + chunk >= total);
-                c.cap          = chunk;
-                rows_left     -= chunk;
-                budget_left   -= chunk;
-                packed.push_back(c);
+                c.chunk  = chunk;
+                cands.push_back(c);
             } catch (const std::exception & e) {
                 slot_error(s, e.what());
             } catch (...) {
                 slot_error(s, "the request failed");
             }
+        }
+        if (sched_srpt && cands.size() >= 2) {
+            std::stable_sort(cands.begin(), cands.end(), [](const cand & a, const cand & b) {
+                if (a.rem != b.rem) { return a.rem < b.rem; }
+                return a.order < b.order;
+            });
+        }
+        for (cand & c : cands) {
+            int64_t chunk = std::min(c.chunk, rows_left);
+            if (budget_left < chunk) {
+                chunk = std::max<int64_t>(0, budget_left);
+            }
+            if (chunk <= 0) {
+                continue;  // no packed room left this phase: the slot waits for the next round
+            }
+            if (chunk < c.chunk) {
+                c.snap_end = false;  // stopped before the restore point; it will be hit next round
+            }
+            c.chunk      = chunk;
+            c.finish     = (c.s->off + chunk >= c.total);
+            c.tail_one   = (!c.finish && c.snap_end && c.total <= 512 && (c.s->off + chunk + 1 == c.total));
+            c.cap        = chunk;
+            rows_left   -= chunk;
+            budget_left -= chunk;
+            packed.push_back(c);
         }
         if (packed.size() < 2) {
             return false;  // a lone span gains nothing packed: the serial path runs the phase exactly as before
@@ -2886,10 +2928,15 @@ struct serve_session::impl {
                 slot_error(*c.s, why);  // the sequences it worked on are unknown: cleared
             }
         } else {
+            std::vector<cand> tails;
             for (const cand & c : packed) {
                 mslot & s = *c.s;
                 try {
-                    s.cv->read(s.r.ids, c.off, c.chunk, {});
+                    std::vector<restore_point> rps;
+                    if (c.snap_end) {
+                        rps.push_back(be.rp_take(c.seq));
+                    }
+                    s.cv->read(s.r.ids, c.off, c.chunk, rps);
                     s.off += c.chunk;
                     s.read      = s.off;
                     s.prompt_ms = ms_between(s.t0, clk::now());
@@ -2897,6 +2944,19 @@ struct serve_session::impl {
                               (long long) s.n, num(s.prompt_ms, 1).c_str(),
                               num(s.prompt_ms > 0.0 ? (double) s.off * 1000.0 / s.prompt_ms : 0.0, 1).c_str(),
                               (long long) s.reused));
+                    if (c.tail_one) {
+                        cand tc;
+                        tc.s      = &s;
+                        tc.seq    = c.seq;
+                        tc.tokens = c.tokens + c.chunk;
+                        tc.off    = c.off + c.chunk;
+                        tc.chunk  = 1;
+                        tc.total  = c.total;
+                        tc.finish = true;
+                        tc.idx    = c.idx;
+                        tails.push_back(tc);
+                        continue;
+                    }
                     if (!c.finish) {
                         continue;
                     }
@@ -2917,6 +2977,66 @@ struct serve_session::impl {
                     slot_error(s, e.what());
                 } catch (...) {
                     slot_error(s, "the request failed");
+                }
+            }
+            // Immediately run the 1-token tails left behind by penultimate (n - 1) snapshots in one tiny packed pass
+            // so writers hit decode in the same round without waiting for a decode burst.
+            if (!tails.empty()) {
+                std::vector<prefill_span_input> tspans;
+                tspans.reserve(tails.size());
+                for (const cand & c : tails) {
+                    prefill_span_input sp;
+                    sp.seq         = c.seq;
+                    sp.tokens      = c.tokens;
+                    sp.n           = 1;
+                    sp.want_logits = true;
+                    sp.logits_out  = &c.s->logits;
+                    sp.cvec        = c.s->cvec_on;
+                    sp.ablate      = c.s->ablate_on;
+                    c.s->logits.clear();
+                    tspans.push_back(sp);
+                }
+                std::string twhy;
+                try {
+                    be.step_prefill_batch(tspans);
+                } catch (const std::exception & e) {
+                    twhy = e.what();
+                } catch (...) {
+                    twhy = "the batched prefill tail failed";
+                }
+                if (!twhy.empty()) {
+                    for (const cand & c : tails) { slot_error(*c.s, twhy); }
+                } else {
+                    for (const cand & c : tails) {
+                        mslot & s = *c.s;
+                        try {
+                            s.cv->read(s.r.ids, c.off, 1, {});
+                            s.off += 1;
+                            s.read      = s.off;
+                            s.prompt_ms = ms_between(s.t0, clk::now());
+                            emit(strf("PP %lld %lld %lld %s %s %lld\n", (long long) s.rid, (long long) (s.reused + s.off),
+                                      (long long) s.n, num(s.prompt_ms, 1).c_str(),
+                                      num(s.prompt_ms > 0.0 ? (double) s.off * 1000.0 / s.prompt_ms : 0.0, 1).c_str(),
+                                      (long long) s.reused));
+                            s.t_dec = clk::now();
+                            if (s.logits.size() != n_vocab) {
+                                throw error(strf("the backend gave %zu logits for a vocabulary of %u", s.logits.size(), n_vocab));
+                            }
+                            if (!finite_row_of(s.logits)) {
+                                s.cv->drop();
+                                throw error(strf("non-finite logits (NaN or infinity) after the prompt's %lld tokens: the "
+                                                 "conversation's state was dropped",
+                                                 (long long) s.n));
+                            }
+                            s.smp->accept(s.r.ids.data(), s.r.ids.size());
+                            s.ph    = mslot::ph::decode;
+                            s.fresh = true;
+                        } catch (const std::exception & e) {
+                            slot_error(s, e.what());
+                        } catch (...) {
+                            slot_error(s, "the request failed");
+                        }
+                    }
                 }
             }
         }
@@ -3209,7 +3329,21 @@ struct serve_session::impl {
     // finishes its prompt in this round's prompt phase emits its first token next round.
     void multi_round() {
         if (sched_decode_first) {
-            for (int64_t b = 0; b < sched_decode_burst; ++b) {
+            bool any_prompt = false;
+            bool any_writer_dec = false;
+            for (auto & sp : slots) {
+                if (sp->rid < 0) { continue; }
+                if (sp->ph == mslot::ph::prompt) { any_prompt = true; }
+                if (sp->ph == mslot::ph::decode &&
+                    (sched_burst_max_pp <= 0 || sp->n <= sched_burst_max_pp)) {
+                    any_writer_dec = true;
+                }
+            }
+            int64_t burst = (any_prompt && sched_mixed_burst > 0) ? sched_mixed_burst : sched_decode_burst;
+            if (any_prompt && !any_writer_dec && sched_burst_max_pp > 0) {
+                burst = 1;  // do not let long-prompt readers burst solo while other prompts wait
+            }
+            for (int64_t b = 0; b < burst; ++b) {
                 bool any_dec = false;
                 for (auto & sp : slots) {
                     if (sp->rid >= 0 && sp->ph == mslot::ph::decode) { any_dec = true; break; }
