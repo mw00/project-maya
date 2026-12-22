@@ -5789,9 +5789,9 @@ class Service:
                 fresh = getattr(self.engine, "last", None)
                 if fresh is not None and fresh is not last0:
                     segments.append(fresh)
-                    # After Nano's thinking budget, run() may close us at EOS in the continuation.
-                    # This skips the merge below. Only after gen.close() do we have its final DONE.
-                    if closing and len(segments) > 1 and (sampling or {}).get("_think_nc"):
+                    # Closing at EOS or on disconnect skips the final merge below. Any resumed
+                    # request needs all its calls, including the DONE drained by gen.close().
+                    if closing and len(segments) > 1:
                         self.engine.last = merge_calls(segments)
             if closed:                                  # the budget, at a sentence's or line's end (or hard limit)
                 if nc_cfg is not None:
