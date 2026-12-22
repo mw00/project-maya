@@ -46,6 +46,7 @@ struct convo_options {
     int      keep_max      = 0;           // conversations set aside besides the live one (0: none, PAUSE keep's one)
     uint64_t keep_bytes    = UINT64_MAX;  // what they may hold together in RAM
     int64_t  keep_min      = 1024;        // the shortest conversation set aside (inputs)
+    int      keep_points   = 0;           // restore points one set aside takes along (0: all of them)
     std::string file;                     // the kept conversations' file ("" : none)
     std::string key;                      // the identity a file must carry
     uint64_t file_bytes    = UINT64_MAX;  // the most the file may hold
@@ -85,11 +86,26 @@ inline int64_t picture_reuse_cap(const std::vector<picture_mark> & prev,
     return INT64_MAX;
 }
 
+// Shared by the conversations of one engine (--parallel): the ones set aside are one list any of them takes from, under
+// one keep_max / keep_bytes, and a prompt that shares more with another conversation (busy or not) than with what it
+// could go on from starts as a copy of that prefix (backend::seq_fork), so a new conversation with the same system
+// prompt neither reads it again nor cuts the one it shares it with.
+class convo_pool {
+  public:
+    convo_pool();
+    ~convo_pool();
+    struct state;
+
+  private:
+    friend class convo;
+    std::shared_ptr<state> s_;
+};
+
 class convo {
   public:
     using log_fn = std::function<void(const std::string &)>;
 
-    convo(backend & be, const convo_options & o, log_fn log);
+    convo(backend & be, const convo_options & o, log_fn log, convo_pool * pool = nullptr);
     ~convo();
 
     convo(const convo &)             = delete;
@@ -99,6 +115,8 @@ class convo {
     int32_t seq();
     // The inputs the live sequence holds.
     const std::vector<int32_t> & live() const;
+    // How many of ids' first inputs the live sequence can go on from (as it is, or from a restore point).
+    int64_t reach(const std::vector<int32_t> & ids) const;
 
     // Before ids are read: brings the live sequence to the longest usable prefix of ids shorter than them (taking a
     // kept conversation back, setting the live one aside), takes the len - 1 point when the live state ends right

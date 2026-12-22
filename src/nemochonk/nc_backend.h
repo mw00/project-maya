@@ -270,6 +270,13 @@ class backend {
     // many inputs, the first of them the same as when the point was taken (the caller's part of the contract).
     virtual void          seq_restore(int32_t seq, int32_t rp) = 0;
 
+    // dst (an existing sequence) becomes the first inputs of src that the restore point covers, in the state the point
+    // holds; src keeps going as it was. The point must be one of src's, src's length at least the point's.
+    virtual void          seq_fork(int32_t src, int32_t dst, int32_t rp) {
+        seq_copy(src, dst);
+        seq_restore(dst, rp);
+    }
+
     // Cuts seq back to `len` inside the active verify window of its last append(..., verify_window=true),
     // restoring the uncuttable state on the device without a host restore point or re-reading kept inputs.
     virtual void          window_keep(int32_t seq, int64_t len) {
