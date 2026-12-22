@@ -2437,6 +2437,7 @@ conversation was answering.
 | `MAYA_DS4_PREFIX_KEEP` | 2 | how many system-prompt starts are kept, the least recently used giving way; `0`: none |
 | `MAYA_DS4_PREFIX_GB` | 2 | their RAM at most (a start bigger than this is not kept) |
 | `MAYA_DS4_PREFIX_MIN` | 1024 | the shortest start kept, in tokens |
+| `MAYA_DS4_PREFIX_SHARE` / `DS4_PREFIX_SHARE` | `0` (off) | `--parallel` > 1: `1` clones the longest matching shared prompt prefix directly on-device (`cudaMemcpyAsync` D2D KV, indexer, sliding window, and compressor state) from any already-populated parallel conversation slot into an incoming conversation, skipping redundant prefill of shared system prompts or documents while preserving greedy parity; `0` keeps existing behaviour unchanged |
 
 ### Where a prompt leaves the states held (`MAYA_DS4_REUSE_CHECK`)
 
