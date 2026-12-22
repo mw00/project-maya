@@ -683,7 +683,8 @@ constexpr int kAr2Piece = 8192;   // (float4s a piece: 128 KB of F32 rows, 64 KB
 /// owes a member that stopped with the window; the lockstep rounds make every such wait doomed, whichever
 /// member waits).  Host-mapped: the host writes it, the waiting kernels poll it, both without a stream.
 struct LaneAbort {
-    unsigned win = 0;
+    unsigned win = 0;   // the dead window (an exact match - its hand-offs, its own waits)
+    unsigned run_lo = 0, run_hi = 0;   // a dead run of chunks: its every chunk's win is in [lo, hi] (0: none)
     int n_ar = 0;
     struct Ar {
         const unsigned* base = nullptr;   // the collective's flag array (ArGroup::flags / pflags / bflags)

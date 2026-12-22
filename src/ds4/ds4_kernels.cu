@@ -5489,10 +5489,15 @@ namespace {
 
 // (a wait of the failed window: its hand-offs die with it - the group that owed this one never sent it,
 //  and the rows it would then copy go to a window whose answers have no reader left.  Checked sparsely:
-//  the mapped read is a PCIe round trip, and a wait that leaves does so once, late)
+//  the mapped read is a PCIe round trip, and a wait that leaves does so once, late.  A failed run of
+//  chunks aborts the same way by range: every chunk of the run got its win from the one counter, and
+//  reads are serialized on the service thread, so the range holds the dead run's chunks and no other's)
 __device__ __forceinline__ bool lane_win_dead(unsigned seq) {
     const LaneAbort* a = g_lane_abort;
-    return a != nullptr && *(volatile const unsigned*) &a->win == seq;
+    if (a == nullptr) return false;
+    if (*(volatile const unsigned*) &a->win == seq) return true;
+    const unsigned lo = *(volatile const unsigned*) &a->run_lo, hi = *(volatile const unsigned*) &a->run_hi;
+    return lo != 0u && hi != 0u && (int) (seq - lo) >= 0 && (int) (hi - seq) >= 0;
 }
 
 // an all-reduce wait for a seq its group never issued (the member that owed it stopped with the window)
