@@ -800,14 +800,14 @@ def settings_of(cfg: dict) -> dict:
                    tp=_int(flag(args, "--tp"), 0), kv_cache=flag(args, "--kv-cache", "int8"),
                    kv_streaming=kvs == "on" or (kvs is None and _int(flag(args, "--kv-resident"), 0) > 0),
                    kv_resident=_int(flag(args, "--kv-resident")), cpu_threads=_int(flag(args, "--cpu-threads")),
-                   reserve_gb=_float(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--chunk")),
+                   reserve_gb=_reserve_gb_out(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--chunk")),
                    cache_gb=_float(flag(args, "--cache-gb")), dspark_conf=_float(flag(args, "--dspark-conf")))
         return out
     if family(cfg) == "hy4":                           # (maya-hy4's own defaults where the config names none)
         tp = flag(args, "--tp", "auto")
         out.update(images=flag(args, "--vision") != "off" and hy4_has_vision(cfg),
                    draft=hy4_draft_of(args),
-                   tp="auto" if tp == "auto" else _int(tp, "auto"), reserve_gb=_float(flag(args, "--reserve-gb")),
+                   tp="auto" if tp == "auto" else _int(tp, "auto"), reserve_gb=_reserve_gb_out(flag(args, "--reserve-gb")),
                    prefill_chunk=_int(flag(args, "--chunk")), cpu_threads=_int(flag(args, "--cpu-threads")),
                    kv=flag(args, "--kv", "auto"))     # (the latent cache's rows: auto, the engine's default)
         return out
@@ -817,7 +817,7 @@ def settings_of(cfg: dict) -> dict:
         kv_norm = LINGF.normalize_kv(kv_raw)
         out.update(images=bool(flag(args, "--mmproj")) and flag(args, "--vision") != "off",
                    kv=kv_norm, draft=dr, parallel=1,
-                   reserve_gb=_float(flag(args, "--reserve-gb")),
+                   reserve_gb=_reserve_gb_out(flag(args, "--reserve-gb")),
                    prefill_chunk=_int(flag(args, "--prefill-chunk")), cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "qwen4moe":                      # (maya-qwen4moe's own defaults where the config names none)
@@ -828,7 +828,7 @@ def settings_of(cfg: dict) -> dict:
         kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
         out.update(images=qwen4moe_pictures(cfg), parallel=_int(flag(args, "--parallel"), 1), kv="custom" if Q4S.custom_kv_args(args) else kv,
                    draft="none" if cfg.get("backend") == "intel" else qwen4moe_draft_of(args),   # (D3: none there)
-                   reserve_gb=_float(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
+                   reserve_gb=_reserve_gb_out(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "nemochonk":
@@ -1108,8 +1108,8 @@ def apply(cfg: dict, settings: dict) -> dict:
                                  else "Drafting: this GGUF has no MTP layer" if settings["draft"] == "mtp"
                                  else "Drafting: auto, MTP or none")
             args = set_flag(args, "--drafting", {"auto": "auto", "mtp": "mtp"}.get(settings["draft"], "off"))
-        v = _dec(s, "reserve_gb", 0, 64, "VRAM kept free")
-        args = set_flag(args, "--reserve-gb", f"{v:g}") if v is not None else drop_flag(args, "--reserve-gb")
+        v = _reserve_gb_each(s, "reserve_gb", max(1, len(set(gpus))), "VRAM kept free")
+        args = set_flag(args, "--reserve-gb", ",".join(f"{x:g}" for x in v)) if v is not None else drop_flag(args, "--reserve-gb")
         for key, name, lo, hi, what in (("prefill_chunk", "--prefill-chunk", 16, 65536, "Prompt chunk"),
                                         ("cpu_threads", "--cpu-threads", 1, 512, "CPU threads")):
             v = _num(s, key, lo, hi, what)
@@ -1221,8 +1221,8 @@ def apply(cfg: dict, settings: dict) -> dict:
             args = drop_flag(args, "--tp")
         else:
             args = set_flag(args, "--tp", _num(s, "tp", 0, max(2, len(set(gpus))), "Tensor parallel", none_ok=False))
-        v = _dec(s, "reserve_gb", 0, 64, "VRAM kept free")
-        args = set_flag(args, "--reserve-gb", f"{v:g}") if v is not None else drop_flag(args, "--reserve-gb")
+        v = _reserve_gb_each(s, "reserve_gb", max(1, len(set(gpus))), "VRAM kept free")
+        args = set_flag(args, "--reserve-gb", ",".join(f"{x:g}" for x in v)) if v is not None else drop_flag(args, "--reserve-gb")
         ch = _num(s, "prefill_chunk", 64, 65536, "Prompt chunk")
         args = set_flag(args, "--chunk", ch) if ch is not None else drop_flag(args, "--chunk")
         ct = _num(s, "cpu_threads", 1, 512, "CPU threads")
@@ -1269,8 +1269,8 @@ def apply(cfg: dict, settings: dict) -> dict:
         #  config without its vision file keeps a command without --vision)
         if "images" in settings and bool(settings["images"]) != bool(settings_of(cfg).get("images")):
             args = set_flag(args, "--vision", "on" if s.get("images") else "off")
-        v = _dec(s, "reserve_gb", 0, 64, "VRAM kept free")
-        args = set_flag(args, "--reserve-gb", f"{v:g}") if v is not None else drop_flag(args, "--reserve-gb")
+        v = _reserve_gb_each(s, "reserve_gb", max(1, len(set(gpus))), "VRAM kept free")
+        args = set_flag(args, "--reserve-gb", ",".join(f"{x:g}" for x in v)) if v is not None else drop_flag(args, "--reserve-gb")
         pc = _num(s, "prefill_chunk", 64, 8192, "Prefill chunk")
         args = set_flag(args, "--prefill-chunk", pc) if pc else args
         ct = _num(s, "cpu_threads", 1, 256, "CPU threads")
@@ -1341,8 +1341,9 @@ def apply(cfg: dict, settings: dict) -> dict:
         args = set_flag(args, "--cpu-threads", ct) if ct is not None else drop_flag(args, "--cpu-threads")
         # (empty: the engine's own - --reserve-gb 1.0, 0.3 with --tp; --chunk the prefill calibration's; --cache-gb 1.5,
         #  read with --tp only; --dspark-conf 0.7)
-        for key, name, lo, hi, what in (("reserve_gb", "--reserve-gb", 0, 64, "VRAM kept free"),
-                                        ("cache_gb", "--cache-gb", 0, 256, "Expert cache"),
+        v = _reserve_gb_each(s, "reserve_gb", max(1, len(set(gpus))), "VRAM kept free")
+        args = set_flag(args, "--reserve-gb", ",".join(f"{x:g}" for x in v)) if v is not None else drop_flag(args, "--reserve-gb")
+        for key, name, lo, hi, what in (("cache_gb", "--cache-gb", 0, 256, "Expert cache"),
                                         ("dspark_conf", "--dspark-conf", 0, 1, "Draft confidence")):
             v = _dec(s, key, lo, hi, what)
             args = set_flag(args, name, f"{v:g}") if v is not None else drop_flag(args, name)

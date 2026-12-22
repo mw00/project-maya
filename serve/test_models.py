@@ -1275,6 +1275,37 @@ class Settings(unittest.TestCase):
         self.assertEqual(M.quant_label(cfg, Path("maya-cyber-frost.json")), "Q5_K_M")
         self.assertEqual(M.maya_quants.config_label(cfg), "Qwen-3.8-Flash-Next (CYBER-FROST) · Q5_K_M")
 
+    def test_vram_reserve_per_gpu_on_every_family(self):
+        """--reserve-gb on every engine that has it (qwen4moe, hy4, ling, minimax): one number for every GPU, or one per
+        GPU in order (8,0) - read back, written, cleared; the count checked against the GPUs picked."""
+        cfg_q4 = M.read(self.qwen4_cfg(extra=("--gpus", "0,1"), gpu=[0, 1]))
+        cfg_hy4 = M.read(hy4_cfg(self.d))
+        cfg_ling = M.read(self.ling_cfg())
+        cfg_mm3 = {**M.read(mm3_cfg(self.d)), "gpu": [0, 1]}
+        for name, cfg, shown in (("qwen4moe", cfg_q4, None), ("hy4", cfg_hy4, 0.5), ("ling", cfg_ling, None),
+                                 ("minimax", cfg_mm3, None)):
+            with self.subTest(name):
+                self.assertEqual(M.family(cfg), name)
+                self.assertEqual(M.settings_of(cfg)["reserve_gb"], shown)
+                one = M.apply(cfg, {"reserve_gb": 1.5})
+                self.assertEqual(M.flag(one["args"], "--reserve-gb"), "1.5")
+                self.assertEqual(M.settings_of(one)["reserve_gb"], 1.5)
+                split = M.apply(cfg, {"gpus": [0, 1], "reserve_gb": "8,0"})
+                self.assertEqual(M.flag(split["args"], "--reserve-gb"), "8,0")
+                self.assertEqual(M.settings_of(split)["reserve_gb"], "8,0")
+                self.assertEqual(M.settings_of(split)["gpus"], [0, 1])
+                self.assertNotIn("--reserve-gb", M.apply(split, {"reserve_gb": ""})["args"])
+                own = {**split, "args": M.set_flag(list(split["args"]), "--reserve-gb", "2, 4")}   # (typed by hand)
+                self.assertEqual(M.settings_of(own)["reserve_gb"], "2,4")
+                self.assertEqual(M.flag(M.apply(own, {"reserve_gb": "2,4"})["args"], "--reserve-gb"), "2,4")
+                single = M.apply(cfg, {"gpus": [0]})
+                with self.assertRaisesRegex(ValueError, "2 values for 1 GPU"):
+                    M.apply(single, {"reserve_gb": "8,0"})
+                for bad, why in (("8,x", "VRAM kept free"), ("100", "VRAM kept free"), ("8,0,0", "3 values for 2 GPU"),
+                                 (-1, "VRAM kept free"), (True, "VRAM kept free")):
+                    with self.assertRaisesRegex(ValueError, why, msg=str(bad)):
+                        M.apply(split, {"reserve_gb": bad})
+
 
 class PageValidity(unittest.TestCase):
     """The Models page's own check of a draft (serve/web/models.js badField), run with node where it is installed."""
