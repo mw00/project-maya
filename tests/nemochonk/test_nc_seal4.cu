@@ -1,5 +1,7 @@
 // Standalone GPU parity & streaming correctness test for nc_kv_seal4.
 #include "nc_kv_seal4.hpp"
+#include <string>
+#include <algorithm>
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdio>
@@ -47,7 +49,7 @@ static void rel_err(const char * name, const std::vector<float> & got, const std
     }
     double r = std::sqrt(num / std::max(1e-30, den));
     printf("  %-32s rel_rms=%.6f (limit %.6f) %s\n", name, r, max_rel, r <= max_rel ? "PASS" : "FAIL");
-    if (r > max_rel) exit(2);
+    if (!(r <= max_rel)) exit(2);  // (a NaN fails too)
 }
 
 int main() {
@@ -98,6 +100,30 @@ int main() {
     CK(cudaMemcpy(h_dv.data(), d_dv, h_v.size() * 4, cudaMemcpyDeviceToHost));
     rel_err("dequant_K_vs_orig", h_dk, h_k, 0.14f);
     rel_err("dequant_V_vs_orig", h_dv, h_v, 0.14f);
+
+    // A prompt read in several calls must be stored like one read in a single call: the blocks a call leaves unsealed
+    // (the newest kSealLagToks) are the next call's to seal. The pools start as 0xFF so a block nobody wrote shows.
+    for (int chunk : {64, 100, 256}) {
+        CK(cudaMemset(kp, 0xFF, nc::seal4_pool_bytes(max_blks, nkv, hd)));
+        CK(cudaMemset(vp, 0xFF, nc::seal4_pool_bytes(max_blks, nkv, hd)));
+        nc::seal4_reset(st, nullptr);
+        for (int t = 0; t < N; t += chunk) {
+            nc::seal4_append_host(st, d_k + t * hd, d_v + t * hd, std::min(chunk, N - t), t, nkv, hd, nullptr);
+        }
+        nc::seal4_dequant_rows(st, 0, N, nkv, hd, d_dk, d_dv, nullptr);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> c_dk(h_k.size()), c_dv(h_v.size());
+        CK(cudaMemcpy(c_dk.data(), d_dk, h_k.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(c_dv.data(), d_dv, h_v.size() * 4, cudaMemcpyDeviceToHost));
+        rel_err(("chunked_" + std::to_string(chunk) + "_K_vs_orig").c_str(), c_dk, h_k, 0.14f);
+        rel_err(("chunked_" + std::to_string(chunk) + "_V_vs_orig").c_str(), c_dv, h_v, 0.14f);
+    }
+    nc::seal4_reset(st, nullptr);
+    nc::seal4_append_host(st, d_k, d_v, N - 40, 0, nkv, hd, nullptr);
+    for (int t = N - 40; t < N; ++t) {
+        nc::seal4_append_dev(st, d_k + t * hd, d_v + t * hd, 1, t, nullptr, nkv, hd, nullptr);
+    }
+    CK(cudaDeviceSynchronize());
 
     // Compare attention vs exact dequantized K/V (tests attention math precisely!)
     std::vector<float> ref_dense(nh * hd), got_dense(nh * hd);
