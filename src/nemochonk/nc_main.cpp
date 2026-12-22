@@ -1225,9 +1225,13 @@ int run(int argc, char ** argv) {
     }
     if (const char * lf = std::getenv("MAYA_NC_LIVE_FILE"); lf && *lf) {
         so.live_file = lf;
-        so.live_key  = strf("maya-nemochonk %s|%s|%s|kv %s", nc::engine_version(), a.model.c_str(), hp.arch.c_str(),
-                            bi.kv_type.c_str());
-        say(strf("maya-nemochonk: env MAYA_NC_LIVE_FILE=%s (state_io=%d)", lf, be->state_io() ? 1 : 0));
+        // MAYA_NC_LIVE_FILE_ENGINE=VERSION: the key's engine version (default this build's): a state another build of
+        // the same state format wrote is read too - the caller vouches for the format
+        const char * lv = std::getenv("MAYA_NC_LIVE_FILE_ENGINE");
+        so.live_key  = strf("maya-nemochonk %s|%s|%s|kv %s", (lv && *lv) ? lv : nc::engine_version(), a.model.c_str(),
+                            hp.arch.c_str(), bi.kv_type.c_str());
+        say(strf("maya-nemochonk: env MAYA_NC_LIVE_FILE=%s (state_io=%d)%s%s", lf, be->state_io() ? 1 : 0,
+                 (lv && *lv) ? ", key engine " : "", (lv && *lv) ? lv : ""));
     }
     so.no_reuse = no_reuse;
     so.ablate_loaded = ablate_loaded;
