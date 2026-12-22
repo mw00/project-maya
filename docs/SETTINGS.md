@@ -3461,8 +3461,14 @@ version, geometry, and KV format match. Works on all backends (CPU, CUDA, HIP, a
 - `MAYA_NC_SLOT_CAP` (default `4`, `0..64`): maximum number of parked conversations kept in RAM besides the live one (LRU eviction).
 - `MAYA_NC_SLOT_MIN` (default `1024`): minimum unshared tokens a conversation must have before it is parked on a switch.
 - `MAYA_NC_SLOT_MIB` (default `0`, unlimited): RAM cap in MiB for parked conversations (evicts least-recently-used first; at least one conversation is kept).
-- `MAYA_NC_SLOT_FILE` (default `<model>.ncslots`): path to the on-disk persistence file written at `QUIT` and read at startup.
+- `MAYA_NC_SLOT_FILE` (default `<model>.ncslots`): path to the on-disk persistence file written at `QUIT` and read at startup. `off` keeps conversations in RAM only.
 - `MAYA_NC_SLOT_FILE_MIB` (default `16384`): maximum size in MiB of the `.ncslots` file.
+- `MAYA_NC_SLOT_POINTS` (default `0` = all, `0..64`): how many restore points a parked conversation keeps. Each one is a copy of
+  the GDP recurrent state (about 32 MB on the 95B model), so with many parked conversations a small number saves most of the RAM.
+- `MAYA_NC_SLOT_SHARE` (default `1` with `--parallel` above 1): the slots of a parallel server share one set of parked
+  conversations. A request continues the conversation it belongs to on whichever slot is free, and a new conversation that
+  only shares its beginning with another one (the same system prompt) starts from a copy of that beginning, which leaves the
+  other conversation whole. `0` gives every slot its own set, as before.
 
 The legacy `MAYA_Q4_SLOT_KEEP`, `MAYA_Q4_SLOT_CAP`, `MAYA_Q4_SLOT_MIN`, `MAYA_Q4_SLOT_MIB`, `MAYA_Q4_SLOT_FILE`, and
 `MAYA_Q4_SLOT_FILE_MIB` names continue to work as fallbacks whenever the corresponding `MAYA_NC_SLOT_*` variable is
