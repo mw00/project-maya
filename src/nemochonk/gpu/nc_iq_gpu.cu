@@ -811,8 +811,14 @@ __device__ __forceinline__ void iq_moe_up_chunk(const uint8_t * __restrict__ r, 
             if (c < m) {
                 const int32_t * xqt = xq_i32 + (size_t) toks[c] * xq_st;
                 const float *   xdt = xd + (size_t) toks[c] * xd_st;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+                const int2      x2  = __ldg(reinterpret_cast<const int2 *>(&xqt[q_off]));
+                const int32_t   xlo = x2.x;
+                const int32_t   xhi = x2.y;
+#else
                 const int32_t   xlo = __ldg(&xqt[q_off]);
                 const int32_t   xhi = __ldg(&xqt[q_off + 1u]);
+#endif
                 const float     xsc = __ldg(&xdt[bi]);
                 acc[c] += iq_dot8_dp4a<IqTraits<TYPE>::HAS_MIN>(wlo, whi, db, min_v, xlo, xhi, xsc);
             }
@@ -898,12 +904,18 @@ __global__ __launch_bounds__(256, 4) void moe_up_iq_grouped_dp4a_small_kernel(
     const int p0 = exp_off[u];
     const int p1 = exp_off[u + 1];
 
-    for (int c0 = p0; c0 < p1; c0 += 2) {
-        const int m = (p1 - c0 < 2) ? 1 : 2;
-        if (m == 1) {
-            iq_moe_up_chunk<TYPE, 1, false, Vec>(r, nullptr, nb, row, n_out, k, sorted_pairs, c0, 1, ib, l, lane, n_in, xq, xd, y, wave_local);
-        } else {
+    for (int c0 = p0; c0 < p1; ) {
+        const int rem = p1 - c0;
+        if (rem >= 3) {
+            const int m = (rem < 4) ? rem : 4;
+            iq_moe_up_chunk<TYPE, 4, false, Vec>(r, nullptr, nb, row, n_out, k, sorted_pairs, c0, m, ib, l, lane, n_in, xq, xd, y, wave_local);
+            c0 += m;
+        } else if (rem == 2) {
             iq_moe_up_chunk<TYPE, 2, false, Vec>(r, nullptr, nb, row, n_out, k, sorted_pairs, c0, 2, ib, l, lane, n_in, xq, xd, y, wave_local);
+            c0 += 2;
+        } else {
+            iq_moe_up_chunk<TYPE, 1, false, Vec>(r, nullptr, nb, row, n_out, k, sorted_pairs, c0, 1, ib, l, lane, n_in, xq, xd, y, wave_local);
+            c0 += 1;
         }
     }
 }
@@ -1003,8 +1015,14 @@ __device__ __forceinline__ void iq_moe_down_chunk(const uint8_t * __restrict__ r
                 const size_t    in_idx = wave_local ? (size_t) (c0 + c) : (size_t) pairs[c];
                 const int32_t * xqp    = xq_i32 + in_idx * xq_st;
                 const float *   xdp    = xd + in_idx * xd_st;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+                const int2      x2     = __ldg(reinterpret_cast<const int2 *>(&xqp[q_off]));
+                const int32_t   xlo    = x2.x;
+                const int32_t   xhi    = x2.y;
+#else
                 const int32_t   xlo    = __ldg(&xqp[q_off]);
                 const int32_t   xhi    = __ldg(&xqp[q_off + 1u]);
+#endif
                 const float     xsc    = __ldg(&xdp[bi]);
                 acc[c] += iq_dot8_dp4a<IqTraits<TYPE>::HAS_MIN>(wlo, whi, db, min_v, xlo, xhi, xsc);
             }
@@ -1307,12 +1325,18 @@ __global__ __launch_bounds__(256, 4) void moe_down_slot_iq_grouped_dp4a_small_ke
     const int       p0 = exp_off[u];
     const int       p1 = exp_off[u + 1];
 
-    for (int c0 = p0; c0 < p1; c0 += 2) {
-        const int m = (p1 - c0 < 2) ? 1 : 2;
-        if (m == 1) {
-            iq_moe_down_chunk<TYPE, 1, false, Vec>(r, nullptr, nb, row, n_out, sorted_pairs, wts, c0, 1, ib, l, lane, n_in, xq, xd, slot_out, wave_local);
-        } else {
+    for (int c0 = p0; c0 < p1; ) {
+        const int rem = p1 - c0;
+        if (rem >= 3) {
+            const int m = (rem < 4) ? rem : 4;
+            iq_moe_down_chunk<TYPE, 4, false, Vec>(r, nullptr, nb, row, n_out, sorted_pairs, wts, c0, m, ib, l, lane, n_in, xq, xd, slot_out, wave_local);
+            c0 += m;
+        } else if (rem == 2) {
             iq_moe_down_chunk<TYPE, 2, false, Vec>(r, nullptr, nb, row, n_out, sorted_pairs, wts, c0, 2, ib, l, lane, n_in, xq, xd, slot_out, wave_local);
+            c0 += 2;
+        } else {
+            iq_moe_down_chunk<TYPE, 1, false, Vec>(r, nullptr, nb, row, n_out, sorted_pairs, wts, c0, 1, ib, l, lane, n_in, xq, xd, slot_out, wave_local);
+            c0 += 1;
         }
     }
 }
