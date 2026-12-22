@@ -4063,7 +4063,7 @@ struct Model::Impl {
         const bool f32_in = t.dtype == "F32";
         // a low-bit dense matrix (a GGUF's Q5_K, say): ds4_iq's GEMV for a token, its FP16 rows for a prompt
         const int lb = q8 || t.dtype == "BF16" || f16 || f32_in ? -1 : gg_type_of(t.dtype);
-        const int lbv = lb > 0 ? gg::iq::block_values(lb) : 0;   // (its block: 256 values, IQ4_NL's 32)
+        const int lbv = lb > 0 ? gg::iq::block_values(lb) : 0;   // (its block: 256, Q2_0's 64, IQ4_NL's 32)
         const int per = q8 ? 32 : lb > 0 ? lbv : 1;
         if (t.shape.size() != 2 || t.shape[1] % per != 0 || lb == gg::kTypeMXFP4) {
             err = pre + ": a " + t.dtype + " tensor that is not a matrix";
@@ -4666,7 +4666,7 @@ struct Model::Impl {
     // (the other block types: lay.fmt stays kFmtMXFP4 - read in place as these - and lay.gg_type[r] is role r's ggml
     // type)
     static int gg_type_of(const std::string& dtype) {
-        for (int t : {gg::kTypeMXFP4, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29})
+        for (int t : {gg::kTypeMXFP4, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 42})
             if (dtype == gg::type_name(t)) return t;
         return -1;
     }

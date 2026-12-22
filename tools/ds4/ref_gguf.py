@@ -36,7 +36,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import ref as R  # noqa: E402
 
-BLOCK = {"Q8_0": 34, "MXFP4": 17, "MXFP8": 33}
+BLOCK = {"Q8_0": 34, "MXFP4": 17, "MXFP8": 33, "Q2_0": 18}
 E2M1 = torch.tensor([0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12], dtype=torch.float32)
 
 
@@ -95,6 +95,12 @@ def dequant(p: Pack, name: str, dev) -> torch.Tensor:
         b = r.view(-1, 33)
         s = torch.ldexp(torch.ones(1, device=dev), b[:, :1].int() - 127)
         v = (b[:, 1:].contiguous().view(torch.float8_e4m3fn).float() * s).reshape(-1)
+    elif dt == "Q2_0":
+        b = r.view(-1, 18)
+        d = b[:, :2].contiguous().view(torch.float16).float()
+        q = b[:, 2:].int()
+        v = (torch.stack([q & 3, (q >> 2) & 3, (q >> 4) & 3, (q >> 6) & 3], dim=-1).reshape(-1, 64).float() - 1.0) * d
+        v = v.reshape(-1)
     else:   # the low-bit expert types (IQ2_XXS .. Q4_K): gguf-py's numpy dequantisers (ggml's dequantize_row_*)
         v = torch.from_numpy(gq_values(np.array(p.raw(name)), dt, name)).to(dev)
     return v.reshape(shape)
@@ -118,7 +124,7 @@ def gq_values(raw: np.ndarray, dt: str, name: str) -> np.ndarray:
     return np.ascontiguousarray(gq_dequant(raw, qt), dtype=np.float32).reshape(-1)
 
 
-TORCH_DTS = ("F32", "F16", "BF16", "Q8_0", "MXFP4", "MXFP8")   # the types dequant() decodes in torch
+TORCH_DTS = ("F32", "F16", "BF16", "Q8_0", "MXFP4", "MXFP8", "Q2_0")   # the types dequant() decodes in torch
 
 _PAR_ST = None
 _PAR_TPC = None   # keeps a threadpool_limits context alive for a worker's whole life
