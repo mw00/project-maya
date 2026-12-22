@@ -5975,7 +5975,11 @@ class Service:
             return evs
         emb = getattr(self.embeddings, "path", None)
         # Identity token: only a DONE line replaces engine.last, so a request that died, errored or was
-        # disconnected must not have the PREVIOUS request's decode figures recorded as its own.
+        # disconnected must not have the PREVIOUS request's decode figures recorded as its own.  engine_last0 is
+        # the snapshot before the queue wait (a request that never gets its seat); once the seat is held the
+        # finally compares against `before` (the seat's snapshot, taken under the turn): a request that queued
+        # behind another one saw THAT one's DONE replace engine.last before its own turn, and with the stale
+        # pre-queue snapshot adopted it as its own figures otherwise (totals and the savings ledger double-counted)
         engine_last0 = getattr(self.engine, "last", None)
         calls: list[dict] = []                          # each finished engine call's DONE (segments()), merged at the end
         counted, my_started, my_first, queued = False, time.time(), None, False
@@ -6535,7 +6539,7 @@ class Service:
                     # only this request's DONE counts: same object means no DONE arrived (death, error, disconnect);
                     # over all its engine calls (#1058: a continuation's DONE alone read the whole answer as cached)
                     last_obj, last = getattr(self.engine, "last", None), {}
-                    if last_obj is not engine_last0:
+                    if last_obj is not (before if before is not None else engine_last0):
                         if last_obj is not None and (not calls or calls[-1] is not last_obj):
                             calls.append(last_obj)      # (the last call, closed before segments() saw its end)
                         last = merge_calls(calls) if calls else dict(last_obj or {})

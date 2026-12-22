@@ -2763,6 +2763,72 @@ class LifecycleEngine(MockEngine):
         self.running = True
 
 
+class QueuedLedgerEngine(MockEngine):
+    """Sets engine.last after each generate (as StrataEngine._parse_done does on the engine's DONE line).  A request
+    marked _hold stays inside generate until `hold` is set (so another request queues behind it); _die raises
+    EngineDied before its own DONE."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.last = None
+        self.hold, self.first = threading.Event(), threading.Event()
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        sampling = sampling or {}
+        if sampling.get("_die"):
+            raise EngineDied("test: the engine died before its DONE")
+        if sampling.get("_hold"):
+            self.first.set()
+            self.hold.wait(10)
+        yield from super().generate(ids, max_new, sampling, cancel, embeddings)
+        self.last = {"generated": max_new, "prompt_tokens": len(ids), "prompt_ms": 10.0,
+                     "decode_ms": 20.0 * max_new, "reused": 0, "hits": 0, "lookups": 0}
+
+
+class QueuedLedger(unittest.TestCase):
+    """#1058's other half: engine_last0 was snapshotted before the queue wait, so a request that queued behind
+    another one and then failed with no DONE of its own adopted that one's DONE as its decode figures (totals
+    and the savings ledger double-counted them).  The seat's snapshot (`before`) is the comparison basis now."""
+
+    def test_a_queued_request_does_not_adopt_the_previous_DONE(self):
+        tok = ByteTokenizer()
+        eng = QueuedLedgerEngine(tok, "</think>\n\nok", max_context=CTX)
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        ids = tok.encode("hi")
+        out = {}
+
+        def run(name, sampling):
+            try:
+                for kind, value in svc.run(list(ids), False, None, 2, sampling, threading.Event()):
+                    if kind == "done":
+                        out[name] = value
+            except Exception as e:                        # noqa: BLE001 - the thread's failure goes to the assert
+                out[name] = e
+
+        a, b = [threading.Thread(target=run, args=("A", {"_hold": True})),
+                threading.Thread(target=run, args=("B", {"_die": True}))]
+        a.start()
+        self.assertTrue(eng.first.wait(10))
+        b.start()
+        for _ in range(500):                              # B is in the FIFO behind A
+            if svc.fifo.waiting() > 0:
+                break
+            time.sleep(0.01)
+        self.assertGreater(svc.fifo.waiting(), 0)
+        eng.hold.set()
+        a.join(10)
+        b.join(10)
+        self.assertIn("A", out)
+        self.assertIsInstance(out.get("B"), EngineDied)
+        self.assertEqual(len(svc.history), 2)
+        rows = {r["finish"]: r for r in svc.history}
+        self.assertEqual(set(rows), {"length", "error"})
+        a_row, b_row = rows["length"], rows["error"]
+        self.assertEqual((a_row["prompt_ms"], a_row["decode_ms"], a_row["engine_generated"]), (10.0, 40.0, 2))
+        self.assertEqual((b_row["prompt_ms"], b_row["decode_ms"], b_row["engine_generated"]), (None, None, None))
+        self.assertEqual((svc.totals["prompt_ms"], svc.totals["decode_ms"]), (10.0, 40.0))   # A's once, not twice
+
+
 class IdleUnload(unittest.TestCase):
     """--idle-unload / "idle_unload_s": the engine ends when nothing runs or waits, and the next request starts it."""
 
