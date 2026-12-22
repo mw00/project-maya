@@ -14767,6 +14767,155 @@ struct Model::Impl {
     const std::vector<int32_t>& seq_tokens(int s) const {
         return sqs.empty() || s == sq_bound ? toks : sqs[(size_t) s].toks;
     }
+    int64_t seq_clonable_prefix(int src_seq, int64_t limit) const {
+        if (sqs.empty() || src_seq < 0 || src_seq >= (int) sqs.size() || src_seq == sq_bound ||
+            is_drain_broken() || part_link() || limit < 2) return 0;
+        const SeqState& S = sqs[(size_t) src_seq];
+        if (S.state_dirty || S.pos <= 0 || (int64_t) S.toks.size() != S.pos) return 0;
+        const int64_t lim = std::min(limit, S.pos);
+        int64_t max_r = 1;
+        for (const Layer& l : L) if (l.ratio > max_r) max_r = l.ratio;
+        int64_t best = 0;
+        if (lim == S.pos) {
+            best = lim;
+        } else if (S.pos <= (int64_t) g.win) {
+            const int64_t cand_live = (lim / max_r) * max_r;
+            if (cand_live > 0) best = cand_live;
+        }
+        auto try_ck = [&](const Check& c) {
+            if (c.pos > best && c.pos <= lim && c.win.size() == L.size() && c.comp.size() >= L.size() * 2) best = c.pos;
+        };
+        for (int i = 0; i < 3; ++i) try_ck(S.ck[i]);
+        for (const Check& c : S.mk) try_ck(c);
+        return best;
+    }
+    int64_t seq_copy_prefix(int src_seq, int64_t limit, std::string& err) {
+        if (sqs.empty() || src_seq < 0 || src_seq >= (int) sqs.size() || src_seq == sq_bound ||
+            is_drain_broken() || part_link() || limit < 2) return 0;
+        const SeqState& S = sqs[(size_t) src_seq];
+        if (S.state_dirty || S.pos <= 0 || (int64_t) S.toks.size() != S.pos) return 0;
+        const int64_t lim = std::min(limit, S.pos);
+        int64_t max_r = 1;
+        for (const Layer& l : L) if (l.ratio > max_r) max_r = l.ratio;
+        int64_t live_pos = 0;
+        if (lim == S.pos) {
+            live_pos = lim;
+        } else if (S.pos <= (int64_t) g.win) {
+            const int64_t cand_live = (lim / max_r) * max_r;
+            if (cand_live > 0) live_pos = cand_live;
+        }
+        const Check* best_ck = nullptr;
+        auto try_ck = [&](const Check& c) {
+            if (c.pos > 0 && c.pos <= lim && c.win.size() == L.size() && c.comp.size() >= L.size() * 2 &&
+                (best_ck == nullptr || c.pos > best_ck->pos)) best_ck = &c;
+        };
+        for (int i = 0; i < 3; ++i) try_ck(S.ck[i]);
+        for (const Check& c : S.mk) try_ck(c);
+        const bool use_ck = best_ck != nullptr && best_ck->pos >= live_pos;
+        const int64_t n_pos = use_ck ? best_ck->pos : live_pos;
+        if (n_pos <= 0) return 0;
+        if (use_ck) {
+            for (size_t i = 0; i < L.size(); ++i) {
+                if (best_ck->win[i].size() != (size_t) g.win * win_rb()) return 0;
+                if (L[i].c_kv && (best_ck->comp[2 * i].size() != (size_t) L[i].ratio * g.hd ||
+                                  best_ck->comp[2 * i + 1].size() != (size_t) L[i].ratio * g.hd)) return 0;
+            }
+        }
+        state_dirty = true;
+        n_logits = 0;
+        logits_all = false;
+        chunk_logits.clear();
+        slot_held = false;
+        for (Dev& d : devs) {
+            cudaSetDevice(d.id);
+            cudaStreamSynchronize(d.st);
+        }
+        const size_t full_wb = (size_t) g.win * win_rb();
+        const size_t copy_wb = n_pos < (int64_t) g.win ? (size_t) n_pos * win_rb() : full_wb;
+        for (size_t i = 0; i < L.size(); ++i) {
+            for (int m = 0; m < L[i].nm; ++m) {
+                Layer& lm = member(L[i], m);
+                Dev& d = devs[(size_t) lm.dev];
+                const size_t k = (size_t) sq_base[i] + (size_t) m;
+                cudaSetDevice(d.id);
+                if (use_ck) {
+                    if (cudaMemcpyAsync(lm.win, best_ck->win[i].data(), full_wb, cudaMemcpyHostToDevice, d.st) != cudaSuccess) {
+                        err = "seq_copy_prefix: win H2D failed"; return 0;
+                    }
+                    if (lm.c_kv != nullptr) {
+                        const size_t cb = (size_t) lm.ratio * (size_t) g.hd * sizeof(float);
+                        if (cudaMemcpyAsync(lm.c_kv, best_ck->comp[2 * i].data(), cb, cudaMemcpyHostToDevice, d.st) != cudaSuccess ||
+                            cudaMemcpyAsync(lm.c_score, best_ck->comp[2 * i + 1].data(), cb, cudaMemcpyHostToDevice, d.st) != cudaSuccess) {
+                            err = "seq_copy_prefix: comp H2D failed"; return 0;
+                        }
+                    }
+                } else {
+                    if (cudaMemcpyAsync(lm.win, S.win[k], copy_wb, cudaMemcpyDeviceToDevice, d.st) != cudaSuccess) {
+                        err = "seq_copy_prefix: win D2D failed"; return 0;
+                    }
+                    if (copy_wb < full_wb) {
+                        if (cudaMemsetAsync(lm.win + copy_wb, 0, full_wb - copy_wb, d.st) != cudaSuccess) {
+                            err = "seq_copy_prefix: win zero failed"; return 0;
+                        }
+                    }
+                    if (lm.c_kv != nullptr) {
+                        const size_t cb = (size_t) lm.ratio * (size_t) g.hd * sizeof(float);
+                        if (n_pos == S.pos) {
+                            if (cudaMemcpyAsync(lm.c_kv, S.c_kv[k], cb, cudaMemcpyDeviceToDevice, d.st) != cudaSuccess ||
+                                cudaMemcpyAsync(lm.c_score, S.c_score[k], cb, cudaMemcpyDeviceToDevice, d.st) != cudaSuccess) {
+                                err = "seq_copy_prefix: comp D2D failed"; return 0;
+                            }
+                        } else {
+                            if (cudaMemsetAsync(lm.c_kv, 0, cb, d.st) != cudaSuccess ||
+                                cudaMemsetAsync(lm.c_score, 0, cb, d.st) != cudaSuccess) {
+                                err = "seq_copy_prefix: comp zero failed"; return 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (size_t j = 0; j < srcs.size(); ++j) {
+            const Src& sr = srcs[j];
+            const int64_t rows = n_pos / std::max(1, sr.ratio);
+            if (rows <= 0) continue;
+            const size_t cb = (size_t) rows * ckv_rb();
+            const size_t ib = (size_t) rows * ik_rb();
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (sr.ckv[di] == nullptr && sr.ik[di] == nullptr) continue;
+                Dev& d = devs[di];
+                cudaSetDevice(d.id);
+                if (sr.ckv[di] != nullptr && S.ckv[j][di] != nullptr) {
+                    if (cudaMemcpyAsync(sr.ckv[di], S.ckv[j][di], cb, cudaMemcpyDeviceToDevice, d.st) != cudaSuccess) {
+                        err = "seq_copy_prefix: ckv D2D failed"; return 0;
+                    }
+                }
+                if (sr.ik[di] != nullptr && S.ik[j][di] != nullptr) {
+                    if (cudaMemcpyAsync(sr.ik[di], S.ik[j][di], ib, cudaMemcpyDeviceToDevice, d.st) != cudaSuccess) {
+                        err = "seq_copy_prefix: ik D2D failed"; return 0;
+                    }
+                }
+            }
+        }
+        for (Dev& d : devs) {
+            cudaSetDevice(d.id);
+            if (cudaStreamSynchronize(d.st) != cudaSuccess) {
+                err = "seq_copy_prefix: stream sync failed"; return 0;
+            }
+        }
+        pos = n_pos;
+        toks.assign(S.toks.begin(), S.toks.begin() + (size_t) n_pos);
+        ctoks.assign(S.ctoks.begin(), S.ctoks.begin() + (size_t) n_pos);
+        fed_n = 0;
+        n_logits = 0;
+        logits_all = false;
+        chunk_logits.clear();
+        state_dirty = false;
+        slot_held = false;
+        ck[0].pos = ck[1].pos = ck[2].pos = -1;
+        mk.clear();
+        return n_pos;
+    }
 
     void reset() {
         const bool skip_gpu = is_drain_broken();
@@ -37163,6 +37312,8 @@ bool Model::ablating() const {
 int Model::seq_bound() const { return p_->sq_bound; }
 int64_t Model::seq_pos(int s) const { return p_->seq_pos(s); }
 const std::vector<int32_t>& Model::seq_tokens(int s) const { return p_->seq_tokens(s); }
+int64_t Model::seq_clonable_prefix(int src_seq, int64_t limit) const { return p_->seq_clonable_prefix(src_seq, limit); }
+int64_t Model::seq_copy_prefix(int src_seq, int64_t limit, std::string& err) { return p_->seq_copy_prefix(src_seq, limit, err); }
 bool Model::step_multi(const int* seqs, const int* tokens, int n, std::string& err) {
     return p_->step_multi(seqs, tokens, n, err);
 }

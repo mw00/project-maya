@@ -1632,7 +1632,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         return v == nullptr || std::atoi(v) != 0;
     }();
     maya::ds4::TailCost tail_cost;
-    const auto prompt_begin = [&](Req& r, bool geni, const std::string& tag, Prompt& P) -> bool {
+    const auto prompt_begin = [&](Req& r, bool geni, const std::string& tag, Prompt& P,
+                                  const std::vector<std::vector<Pic>>* all_held = nullptr) -> bool {
         const double t0 = now_ms();
         P.t0 = t0;
         P.v0 = maya::core::vram_mark(g_vram_gpus);
@@ -1777,7 +1778,45 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             const size_t back =
                 abl || r.cold ? 0 : slot_take(r.ids, pics, std::max(rs > 0 ? (size_t) rs : 0, plen), whole);
             beat();
-            if (back > 0) {
+            static const bool prefix_share_on = [] {
+                const char* e = ds4_env("DS4_PREFIX_SHARE");
+                return e != nullptr && std::atoi(e) != 0;
+            }();
+            int clone_src = -1;
+            int64_t clone_len = 0;
+            const size_t local_best = std::max<size_t>(back, std::max<size_t>(plen, rs > 0 ? (size_t) rs : 0));
+            if (prefix_share_on && !abl && !r.cold && pics.empty() && m.seq_count() > 1 && r.ids.size() > 1) {
+                for (int s = 0; s < m.seq_count(); ++s) {
+                    if (s == m.seq_bound()) continue;
+                    if (all_held != nullptr && (size_t) s < all_held->size() && !(*all_held)[(size_t) s].empty()) continue;
+                    const auto& ot = m.seq_tokens(s);
+                    size_t k = 0;
+                    while (k < ot.size() && k < r.ids.size() - 1 && ot[k] == r.ids[k]) ++k;
+                    if (k <= local_best || k < 16) continue;
+                    const int64_t cl = m.seq_clonable_prefix(s, (int64_t) k);
+                    if (cl > (int64_t) local_best && cl > clone_len) { clone_src = s; clone_len = cl; }
+                }
+            }
+            std::string clone_err;
+            int64_t cloned = 0;
+            if (clone_src >= 0) {
+                const double tc0 = now_ms();
+                cloned = m.seq_copy_prefix(clone_src, clone_len, clone_err);
+                if (cloned > 0) {
+                    static int clone_logs = 0;
+                    if (clone_logs < 16) {
+                        ++clone_logs;
+                        std::fprintf(stderr,
+                                     "ds4: prefix share (DS4_PREFIX_SHARE=1): cloned %lld tok from seq %d -> seq %d in %.2f ms\n",
+                                     (long long) cloned, clone_src, m.seq_bound(), now_ms() - tc0);
+                    }
+                }
+            }
+            if (cloned > 0) {
+                from = (size_t) cloned;
+                held.clear();
+                rc_from = "seq_copy";
+            } else if (back > 0) {
                 from = back;
                 continued = whole;
                 rc_from = "slot";
@@ -2635,7 +2674,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             seq_used[(size_t) best] = ++use_clock;
             if (acts.empty()) m.begin_request();   // (DISK_SKIP_AUTO: between requests only - none runs now)
             const long long rid = r.rid;
-            if (!prompt_begin(r, geni, " " + std::to_string(rid), a->P)) {
+            if (!prompt_begin(r, geni, " " + std::to_string(rid), a->P, &held_of)) {
                 in.forget(rid);
                 end_if_broken();
                 return;
