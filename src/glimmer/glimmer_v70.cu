@@ -161,6 +161,94 @@ __global__ void __launch_bounds__(128) k_q4k_block(Segs sg, int nseg, int tiles,
 #endif
 }
 
+// ---- 17..128 columns: k_q4k_block with G column groups of 16 behind every decoded fragment, so that a prompt of a few
+// hundred tokens is multiplied from the packed weights with one or a few passes over them instead of an unpacked copy.
+template <int G>
+__global__ void __launch_bounds__(128) k_q4k_wide(Segs sg, int nseg, int tiles, const __half* __restrict__ x, int n_in,
+                                                  int col0, int ncols, int splits) {
+#ifdef GLIMMER_V70_DEVICE
+    using namespace nvcuda;
+    using FragA = wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major>;
+    using FragB = wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major>;
+    constexpr int kLd = 64 + 8;                      // a quarter superblock of every column at a time
+    __shared__ __align__(16) half s_x[G * 16][kLd];
+    const int tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    const int r = ((lane >> 4) & 1) * 4 + ((lane >> 2) & 1) * 8 + (lane & 3);   // row_of_lane
+    int tile = int(blockIdx.x) * 4 + warp;
+    const uint8_t* w; float* y; int n_out;
+    const bool ok = tile < tiles && find_seg(sg, nseg, tile, w, y, n_out);
+    const int nsb = n_in / 256, per = (nsb + splits - 1) / splits;
+    const int sb0 = int(blockIdx.y) * per, sb1 = min(nsb, sb0 + per);
+    const uint8_t* tw = ok ? w + size_t(tile) * nsb * kTileBytes : nullptr;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> c[G];
+#pragma unroll
+    for (int g = 0; g < G; ++g) wmma::fill_fragment(c[g], 0.0f);
+    auto ld = [&](int sb, int off) { return *reinterpret_cast<const int4*>(tw + size_t(sb) * kTileBytes + off + r * 16); };
+    int4 q[2] = {}, h = {};
+    if (ok && sb0 < sb1) { q[0] = ld(sb0, 256); q[1] = ld(sb0, 512); }
+    for (int sb = sb0; sb < sb1; ++sb) {
+        if (ok) h = ld(sb, 0);
+        const float2 dm = header_dm(h.x);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            __syncthreads();
+            for (int i = tid; i < G * 16 * 8; i += 128) {
+                const int col = i >> 3, k8 = (i & 7) * 8;
+                *reinterpret_cast<int4*>(&s_x[col][k8]) = (col < ncols)
+                    ? *reinterpret_cast<const int4*>(x + size_t(col0 + col) * n_in + sb * 256 + j * 64 + k8) : make_int4(0, 0, 0, 0);
+            }
+            __syncthreads();
+            if (!ok) continue;
+            int s0, m0, s1, m1;
+            sub_scales(uint32_t(h.y), uint32_t(h.z), uint32_t(h.w), j, s0, m0, s1, m1);
+            const half2 sc[2] = {__float2half2_rn(dm.x * kNibble * float(s0)), __float2half2_rn(dm.x * kNibble * float(s1))};
+            const half2 mn[2] = {__float2half2_rn(-dm.y * kDown * float(m0)), __float2half2_rn(-dm.y * kDown * float(m1))};
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                const uint32_t v[4] = {uint32_t(q[u].x), uint32_t(q[u].y), uint32_t(q[u].z), uint32_t(q[u].w)};
+                if (j < 3) q[u] = ld(sb, 256 + (2 * (j + 1) + u) * 256);
+                else if (sb + 1 < sb1) q[u] = ld(sb + 1, 256 + u * 256);
+#pragma unroll
+                for (int half_ = 0; half_ < 2; ++half_) {
+                    FragA fa;
+                    half2* f = reinterpret_cast<half2*>(&fa.x[0]);
+#pragma unroll
+                    for (int t = 0; t < 4; ++t) {
+                        uint32_t a = (half_ ? v[t] << 2 : v[t] << 6) & 0x03C003C0u, b = (half_ ? v[t] >> 6 : v[t] >> 2) & 0x03C003C0u;
+                        f[2 * t]     = __hfma2(*reinterpret_cast<half2*>(&a), sc[half_], mn[half_]);
+                        f[2 * t + 1] = __hfma2(*reinterpret_cast<half2*>(&b), sc[half_], mn[half_]);
+                    }
+#pragma unroll
+                    for (int g = 0; g < G; ++g) {
+                        FragB fb;
+                        wmma::load_matrix_sync(fb, &s_x[g * 16][32 * half_ + 16 * u], kLd);
+                        wmma::mma_sync(c[g], fa, fb, c[g]);
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (!ok) return;
+    float* s_c = reinterpret_cast<float*>(&s_x[0][0]) + warp * 256;   // G * 2304 bytes of columns: room for 4 x 1 KB from G = 2
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        wmma::store_matrix_sync(s_c, c[g], 16, wmma::mem_row_major);
+        __syncwarp();
+        for (int i = lane; i < 256; i += 32) {
+            const int rr = i & 15, col = g * 16 + (i >> 4);
+            if (col < ncols) {
+                float* d = y + size_t(col0 + col) * n_out + tile * 16 + rr;
+                const float v = s_c[rr * 16 + (i >> 4)] * (1.0f / kDown);
+                if (splits > 1) atomicAdd(d, v);
+                else *d = v;
+            }
+        }
+        __syncwarp();
+    }
+#endif
+}
+
 // ---- One column, int8. A warp takes every fourth superblock of a tile; lanes r and r + 16 hold row r's first and last
 // 16 bytes of each 32-byte half. The min term uses the dp4a sum of the quantized activations, as the GGUF-order kernels do.
 __device__ __forceinline__ float vec_partial(const uint8_t* __restrict__ tw, const Q81* __restrict__ x, int nsb, int first, int lane) {
@@ -335,6 +423,33 @@ void q4k_block(int nseg, const void* const* w, float* const* y, const int* n_out
     if (splits > 1) for (int i = 0; i < nseg; ++i) cudaMemsetAsync(y[i], 0, sizeof(float) * size_t(T) * n_out[i], s);
     k_q4k_block<<<dim3(unsigned(blocks), unsigned(splits)), 128, 0, s>>>(sg, nseg, tiles, x, n_in, T, splits);
     check("block GEMM");
+}
+
+void q4k_wide(int nseg, const void* const* w, float* const* y, const int* n_out, const __half* x, int n_in, int T, cudaStream_t s) {
+    if (T < 17) throw std::invalid_argument("glimmer v70: 17 columns or more");
+    int tiles = 0;
+    const Segs sg = make_segs(nseg, w, y, n_out, tiles);
+    const int blocks = (tiles + 3) / 4, nsb = n_in / 256;
+    int splits = std::max(1, std::min(nsb / 2, (240 + blocks / 2) / blocks));
+    const int per = (nsb + splits - 1) / splits;
+    splits = (nsb + per - 1) / per;
+    if (splits > 1) for (int i = 0; i < nseg; ++i) cudaMemsetAsync(y[i], 0, sizeof(float) * size_t(T) * n_out[i], s);
+    const int groups = (T + 15) / 16, passes = (groups + 7) / 8;
+    for (int p = 0, g0 = 0; p < passes; ++p) {
+        const int g = (groups - g0 + passes - p - 1) / (passes - p), col0 = g0 * 16, n = std::min(T - col0, g * 16);
+        const dim3 grid = dim3(static_cast<unsigned>(blocks), static_cast<unsigned>(splits));
+        switch (g) {
+            case 1: case 2: k_q4k_wide<2><<<grid, 128, 0, s>>>(sg, nseg, tiles, x, n_in, col0, n, splits); break;
+            case 3: k_q4k_wide<3><<<grid, 128, 0, s>>>(sg, nseg, tiles, x, n_in, col0, n, splits); break;
+            case 4: k_q4k_wide<4><<<grid, 128, 0, s>>>(sg, nseg, tiles, x, n_in, col0, n, splits); break;
+            case 5: k_q4k_wide<5><<<grid, 128, 0, s>>>(sg, nseg, tiles, x, n_in, col0, n, splits); break;
+            case 6: k_q4k_wide<6><<<grid, 128, 0, s>>>(sg, nseg, tiles, x, n_in, col0, n, splits); break;
+            case 7: k_q4k_wide<7><<<grid, 128, 0, s>>>(sg, nseg, tiles, x, n_in, col0, n, splits); break;
+            default: k_q4k_wide<8><<<grid, 128, 0, s>>>(sg, nseg, tiles, x, n_in, col0, n, splits); break;
+        }
+        g0 += g;
+    }
+    check("wide GEMM");
 }
 
 void q4k_vec(int nseg, const void* const* w, float* const* y, const int* n_out, const void* x_q8_1, int n_in, cudaStream_t s) {

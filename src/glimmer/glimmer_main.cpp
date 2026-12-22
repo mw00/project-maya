@@ -50,7 +50,7 @@ public:
     bool poll_control(std::string& out) {
         std::lock_guard<std::mutex> lk(m_);
         if (q_.empty()) return false;
-        if (q_.front() != "STOP" && q_.front() != "QUIT") return false;
+        if (q_.front() != "STOP" && q_.front() != "QUIT" && q_.front().rfind("PAUSE", 0) != 0) return false;
         out = std::move(q_.front());
         q_.pop_front();
         return true;
@@ -329,14 +329,15 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus, const st
     if (engine.has_mmproj()) {
         std::printf("INFO images=1 vision_reader=%s image_tokens=%d\n", engine.vision_on_gpu() ? "gpu" : "cpu", engine.max_image_tokens());
     }
-    std::printf("READY %d stop\n", capacity);
+    // PAUSE [keep] ends a request as STOP does: either way the caches keep the prompt and what was written.
+    std::printf("READY %d stop pause\n", capacity);
     std::fflush(stdout);
     auto in = Lines::start();
     std::string line;
     while (in->next(line)) {
         if (line.empty()) continue;
         if (line == "QUIT") return 0;
-        if (line == "STOP") continue;
+        if (line == "STOP" || line.rfind("PAUSE", 0) == 0) continue;
         if (line.rfind("PREFILL ", 0) == 0) {
             std::istringstream iss(line.substr(8));
             int pos0 = 0;
@@ -463,91 +464,65 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus, const st
 
         RunStats stats;
         std::vector<int32_t> gen_ids = r.ids;
-        int gen_pos0 = r.pos0_override;
-        double image_ms = 0.0;   // reading the pictures and the text before the last of them
+        const int gen_pos0 = r.pos0_override;
+        std::vector<ImageSpan> spans;
         if (!r.images.empty()) {
-            const auto t_img = std::chrono::steady_clock::now();
-            engine.set_cvec(r.smp.cvec);
-            if (!engine.has_mmproj()) {
-                std::printf("ERR no_mmproj\n");
-                std::fflush(stdout);
-                continue;
-            }
-            // Muse chat_template.jinja emits <|patch|> (200092) for each image part.
-            // Replace each <|patch|> with <|image_start|> (200080) + projected embeddings + <|image_end|> (200081).
-            constexpr int32_t kPatchId = 200092;
-            constexpr int32_t kImgStartId = 200080;
-            constexpr int32_t kImgEndId = 200081;
-            int cur_pos = (r.pos0_override >= 0) ? r.pos0_override : 0;
+            // Muse chat_template.jinja emits <|patch|> (200092) for each image part: it becomes <|image_start|> (200080), the
+            // picture's rows, <|image_end|> (200081). Without the marker the picture goes before the text.
+            constexpr int32_t kPatchId = 200092, kImgStartId = 200080, kImgEndId = 200081;
+            const int base = std::max(0, r.pos0_override);
             size_t img_idx = 0;
-            std::vector<int32_t> seg;
-            bool img_err = false;
-            for (size_t i = 0; i < r.ids.size(); ++i) {
-                if (r.ids[i] == kPatchId && img_idx < r.images.size()) {
-                    seg.push_back(kImgStartId);
-                    engine.prefill_tokens(seg.data(), static_cast<int>(seg.size()), cur_pos);
-                    cur_pos += static_cast<int>(seg.size());
-                    seg.clear();
-
-                    int n_img = 0;
-                    std::string verr;
-                    if (!engine.encode_and_ingest_image(r.images[img_idx++], cur_pos, n_img, verr)) {
-                        std::printf("ERR %s\n", verr.c_str());
-                        std::fflush(stdout);
-                        img_err = true;
-                        break;
-                    }
-                    cur_pos += n_img;
-                    seg.push_back(kImgEndId);
-                } else {
-                    seg.push_back(r.ids[i]);
-                }
+            std::string verr;
+            bool img_ok = true;
+            auto picture = [&] {
+                gen_ids.push_back(kImgStartId);
+                img_ok = engine.append_image(r.images[img_idx++], gen_ids, spans, base, verr);
+                gen_ids.push_back(kImgEndId);
+            };
+            gen_ids.clear();
+            if (std::find(r.ids.begin(), r.ids.end(), kPatchId) == r.ids.end()) picture();
+            for (size_t i = 0; i < r.ids.size() && img_ok; ++i) {
+                if (r.ids[i] == kPatchId && img_idx < r.images.size()) picture();
+                else gen_ids.push_back(r.ids[i]);
             }
-            if (img_err) continue;
-            if (img_idx == 0) {
-                // Fallback if caller sent image=<path> without <|patch|> placeholder: prepend image before ids.
-                const int32_t is_tok = kImgStartId;
-                engine.prefill_tokens(&is_tok, 1, cur_pos++);
-                int n_img = 0;
-                std::string verr;
-                if (!engine.encode_and_ingest_image(r.images[0], cur_pos, n_img, verr)) {
-                    std::printf("ERR %s\n", verr.c_str());
-                    std::fflush(stdout);
-                    continue;
-                }
-                cur_pos += n_img;
-                seg.insert(seg.begin(), kImgEndId);
+            const int room = capacity - base - static_cast<int>(gen_ids.size());
+            if (img_ok && room < 1) {
+                verr = "the prompt and its images leave no room to answer in " + std::to_string(capacity) + " context positions";
+                img_ok = false;
             }
-            gen_ids = std::move(seg);
-            gen_pos0 = cur_pos;
-            image_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_img).count();
-            const int room = capacity - gen_pos0 - static_cast<int>(gen_ids.size());
-            if (room < 1) {
-                std::printf("ERR the prompt and its images leave no room to answer in %d context positions\n", capacity);
+            if (!img_ok) {
+                std::printf("ERR %s\n", verr.c_str());
                 std::fflush(stdout);
                 continue;
             }
             r.max_new = std::min(r.max_new, room);
         }
-        engine.generate(gen_ids, r.max_new, r.smp, r.images.empty() && r.cache_prompt, stats,
-            [&](const std::vector<int32_t>& delta) -> bool {
-                if (control()) return false;
-                for (int32_t id : delta) {
-                    std::printf("T %d\n", static_cast<int>(id));
-                    ++produced;
-                    if (!r.ignore_eos && (id == cfg.eos_id || id == cfg.eot_id)) {
-                        hit_eos = true;
+        try {
+            engine.generate(gen_ids, r.max_new, r.smp, r.cache_prompt, stats,
+                [&](const std::vector<int32_t>& delta) -> bool {
+                    if (control()) return false;
+                    for (int32_t id : delta) {
+                        std::printf("T %d\n", static_cast<int>(id));
+                        ++produced;
+                        if (!r.ignore_eos && (id == cfg.eos_id || id == cfg.eot_id)) {
+                            hit_eos = true;
+                        }
                     }
-                }
-                std::fflush(stdout);
-                return !control();
-            }, gen_pos0);
+                    std::fflush(stdout);
+                    return !control();
+                }, gen_pos0, spans);
+        } catch (const std::exception& e) {
+            if (spans.empty()) throw;               // a picture that cannot be read ends its request, not the engine
+            std::printf("ERR %s\n", e.what());
+            std::fflush(stdout);
+            continue;
+        }
 
         const char* finish = cancelled ? "cancel" : (hit_eos ? "stop" : "length");
-        const double prompt_ms = stats.pp_s * 1000.0 + image_ms;
+        const double prompt_ms = (stats.pp_s + stats.swap_s) * 1000.0;
         const double decode_ms = stats.decode_s * 1000.0;
-        std::printf("DONE %lld %d %.1f %.1f %s 0 0 0\n",
-                    produced, static_cast<int>(r.ids.size()), prompt_ms, decode_ms, finish);
+        std::printf("DONE %lld %d %.1f %.1f %s 0 0 %d\n",
+                    produced, static_cast<int>(gen_ids.size()), prompt_ms, decode_ms, finish, stats.cached_tokens);
         std::fflush(stdout);
         if (quit) return 0;
     }

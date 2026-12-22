@@ -252,6 +252,30 @@ class EngineImages(unittest.TestCase):
         line = e.proc.stdin.getvalue()
         self.assertTrue(line.startswith("GEN 5") and line.endswith(" image=/x/a.img image=/x/b.img 1,2\n"), line)
 
+    def test_clock_counts_picture_rows(self):
+        """The engine's DONE counts the rows of the pictures it read: the clock and the history take that count, less
+        what the prompt cache held.  A text request keeps the length of its own ids."""
+        import tempfile
+        done = {"generated": 2, "prompt_tokens": 1500, "prompt_ms": 500.0, "decode_ms": 10.0, "finish": "stop", "reused": 1000}
+
+        class Clocked(MockEngine):
+            def generate(self, *a, **k):
+                try:
+                    yield from super().generate(*a, **k)
+                finally:                                 # the service stops reading at the end-of-turn token
+                    self.last = dict(done)
+
+        with tempfile.TemporaryDirectory() as d:
+            svc = self.service(d)
+            svc.engine = Clocked(svc.tok, "ok", max_context=CTX)
+            text, image = {"type": "text", "text": "hi"}, {"type": "image", "source": self.PNG}
+            for content, n in (([text, image], 1500), ([text], None)):
+                ids, thinking, room = svc.prepare([{"role": "user", "content": content}], None, {})
+                list(svc.run(ids, thinking, None, room, {}, threading.Event()))
+                want = n or len(ids)
+                self.assertEqual(svc.history[-1]["prompt_tokens"], want)
+                self.assertEqual(svc.last_timings["prompt_n"], max(0, want - 1000))
+
 
 class GlmThinkingLevels(unittest.TestCase):
     """GLM-5.x's template knows reasoning_effort low / high and is "Max" otherwise (no effort given included), and it

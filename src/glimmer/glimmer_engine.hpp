@@ -27,12 +27,19 @@ struct CvecOptions {
     bool project = false;
 };
 
+// A picture's rows in a prompt: ids[pos - pos0 .. + rows) are the negative ids append_image() wrote.
+struct ImageSpan {
+    std::string path;
+    int pos = 0, rows = 0;
+};
+
 struct RunStats {
     int prompt_tokens = 0;
     int cached_tokens = 0;
     int generated_tokens = 0;
     int rounds = 0;
     double setup_s = 0.0;
+    double swap_s = 0.0;      // (of setup_s) copying conversations aside and back (glimmer_slots.hpp)
     double pp_s = 0.0;
     double decode_s = 0.0;
     double wall_s = 0.0;
@@ -73,6 +80,10 @@ public:
     // directly into the target KV cache starting at pos0.
     void ingest_embeddings(const float* emb_f32, int T, int pos0);
 
+    // Append a picture's rows to a prompt that starts at pos0. generate() encodes the picture when it has to read them:
+    // rows the prompt cache holds cost nothing.
+    bool append_image(const std::string& path, std::vector<int32_t>& ids, std::vector<ImageSpan>& spans, int pos0, std::string& err) const;
+
     // Encode a PNG/JPEG/BMP image file on CPU/RAM using --mmproj and inject it into the KV cache.
     bool encode_and_ingest_image(const std::string& image_path, int pos0, int& out_tokens, std::string& err);
 
@@ -82,7 +93,7 @@ public:
                                   const SampleOptions& opts, bool reuse_prefix,
                                   RunStats& stats,
                                   const std::function<bool(const std::vector<int32_t>&)>& on_delta = nullptr,
-                                  int pos0_override = -1);
+                                  int pos0_override = -1, const std::vector<ImageSpan>& images = {});
 
 private:
     struct Impl;

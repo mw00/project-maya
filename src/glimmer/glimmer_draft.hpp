@@ -115,6 +115,7 @@ public:
             const int s = at + i;
             out[static_cast<size_t>(i)] = s < n ? h_[static_cast<size_t>(s)] : out[static_cast<size_t>(s - n + 1)];
         }
+        for (const int32_t t : out) if (t < 0) return 0;   // rows of a picture are no tokens
         return best;
     }
 

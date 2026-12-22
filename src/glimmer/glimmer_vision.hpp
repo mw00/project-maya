@@ -35,6 +35,9 @@ public:
     /// The most positions one picture takes: the release's limit on the card, a quarter of it on the CPU, for time.
     int max_tokens() const;
 
+    /// The positions a picture will take, from its header.
+    bool image_tokens(const std::string& image_path, int& n, std::string& err) const;
+
     // Encode a PNG/JPEG/BMP/WebP image file into [n_tokens, proj_dim] float32 embeddings.
     bool encode_image_file(const std::string& image_path, VisionImageResult& out, std::string& err) const;
 

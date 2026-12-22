@@ -3,7 +3,7 @@
 //
 // k_flash_decode_q8_part gives each row its own blocks, so a 16-row verify block reads and dequantizes the K/V cache 16
 // times (13 full layers at 98K keys: 119 ms). Here all rows of a block share the 64-key K/V tiles and the scores and
-// the values go through the fp16 tensor cores, as in k_gqa_flash_wmma70_prefill; the keys are split over `splits` blocks
+// the values go through the fp16 tensor cores, as in k_prefill_attention70; the keys are split over `splits` blocks
 // that write unnormalized partials for k_flash_decode_combine. The split bounds come from *d_pos inside the kernel, so
 // the grid is fixed and CUDA-graph replays stay valid at any length.
 #include "glimmer_kernels.cuh"

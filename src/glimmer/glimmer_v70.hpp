@@ -26,6 +26,10 @@ void to_f16_perm(const float* x, __half* dst, int total, cudaStream_t s);
 void q4k_block(int nseg, const void* const* w, float* const* y, const int* n_out, const __half* x, int n_in, int T,
                cudaStream_t s);
 
+// The same for T >= 17, up to 128 columns a pass over the weights. Beats q4k_dequant_f16 + cuBLAS for short prompts.
+void q4k_wide(int nseg, const void* const* w, float* const* y, const int* n_out, const __half* x, int n_in, int T,
+              cudaStream_t s);
+
 // y_i = W_i x for 1..4 packed matrices that share one q8_1 input.
 void q4k_vec(int nseg, const void* const* w, float* const* y, const int* n_out, const void* x_q8_1, int n_in,
              cudaStream_t s);

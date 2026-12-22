@@ -710,6 +710,15 @@ bool GlimmerVision::on_gpu() const { return impl_->gpu != nullptr; }
 
 int GlimmerVision::max_tokens() const { return on_gpu() ? kGpuTokens : kCpuTokens; }
 
+bool GlimmerVision::image_tokens(const std::string& image_path, int& n, std::string& err) const {
+    int w = 0, h = 0, c = 0, rows = 0, cols = 0;
+    if (!loaded_) { err = "vision encoder not loaded"; return false; }
+    if (!stbi_info(image_path.c_str(), &w, &h, &c) || w < 1 || h < 1) { err = "failed to decode image: " + image_path; return false; }
+    plan_cells(w, h, impl_->patch_size * impl_->merge_size, max_tokens(), rows, cols);
+    n = rows * cols;
+    return true;
+}
+
 bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImageResult& out, std::string& err) const {
     if (!loaded_) { err = "vision encoder not loaded"; return false; }
     const Impl& m = *impl_;

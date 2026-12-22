@@ -2007,6 +2007,8 @@ class Service:
                     # only this request's DONE counts: same object means no DONE arrived (death, error, disconnect)
                     last = dict(getattr(self.engine, "last", {}) or {}) \
                         if getattr(self.engine, "last", None) is not engine_last0 else {}
+                    # an engine that reads the pictures itself counts their rows as well
+                    n_ids = int(last.get("prompt_tokens") or len(ids)) if isinstance(emb, ImageFiles) else len(ids)
                     started = my_started
                     loaded = str((getattr(self.engine, "info", {}) or {}).get("cvec", 0)) not in ("0", "", "None")
                     hit_rate = round(last["hits"] / last["lookups"], 3) if last.get("lookups") else None
@@ -2015,9 +2017,9 @@ class Service:
                         if loaded else None,
                         "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
                         "api": (sampling or {}).get("_api"),
-                        "prefill_tok_s": round((len(ids) - (last.get("reused") or 0)) / (last["prompt_ms"] / 1000), 1)
-                        if last.get("prompt_ms") and len(ids) > (last.get("reused") or 0) else None,
-                        "prompt_tokens": len(ids), "reused": last.get("reused"), "output_tokens": n,
+                        "prefill_tok_s": round((n_ids - (last.get("reused") or 0)) / (last["prompt_ms"] / 1000), 1)
+                        if last.get("prompt_ms") and n_ids > (last.get("reused") or 0) else None,
+                        "prompt_tokens": n_ids, "reused": last.get("reused"), "output_tokens": n,
                         "engine_generated": last.get("generated"),
                         "prompt_ms": last.get("prompt_ms"), "decode_ms": last.get("decode_ms"),
                         "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
@@ -2025,14 +2027,14 @@ class Service:
                         "hit_rate": hit_rate})
                     t = self.totals
                     t["requests"] += 1
-                    t["prompt_tokens"] += len(ids)
+                    t["prompt_tokens"] += n_ids
                     t["reused"] += last.get("reused") or 0
                     t["output_tokens"] += n
                     t["prompt_ms"] += last.get("prompt_ms") or 0.0
                     t["decode_ms"] += last.get("decode_ms") or 0.0
                     fresh = getattr(self.engine, "last", None)
                     if fresh is not None and fresh is not before:      # the engine's clock for THIS request
-                        timings = request_timings(len(ids), n, last)
+                        timings = request_timings(n_ids, n, last)
                         self.last_timings = dict(timings, at=int(time.time())) if timings else None
                     self.last_request_at = time.time()
                     now = time.time()
