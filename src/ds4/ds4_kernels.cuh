@@ -319,6 +319,7 @@ constexpr int kAttnScratchT = 7;   // (the staged kernel wins from 8 queries: V1
 // not their bits); on Ampere and newer (sm_80+) the same on the tensor cores (mma.sync, BF16; DS4_ATTN_MMA=0 for
 // the FP32 kernel); elsewhere, or DS4_ATTN_WMMA=0, as 0
 constexpr int kAttnWmma = 16;
+constexpr int kAttnWinWmma = 17;   // split-K WMMA decode/verify-window attention (opt-in via DS4_ATTN_WIN_MMA)
 struct AttnRows {
     int win0[kWin], nwin[kWin], nsel[kWin];
     // gen: query t is a chunk's row t0 + t at position p0 + t0 + t (the window buffer: the ring's win rows before p0,
