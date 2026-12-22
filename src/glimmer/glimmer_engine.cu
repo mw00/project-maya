@@ -6,6 +6,7 @@
 #include "glimmer_kernels.cuh"
 #include "glimmer_attn70.cuh"
 #include "glimmer_v70.hpp"
+#include "glimmer_draft.hpp"
 #include "glimmer_tc16.cuh"
 #include "glimmer_vision.hpp"
 #include "nc_kernels.cuh"
@@ -128,6 +129,13 @@ struct DeviceWorkspace {
 
     void* q8_1 = nullptr;       // [max_t, max(I, 5*H) / 32 * 36]
     __half* x_f16 = nullptr;    // [max_t, I]
+    // draft trees (one GPU, q8_0 or fp16 K/V): each verify row's depth and ancestors, the accepted path, the layers' caches
+    int* d_row_depth = nullptr;
+    uint32_t* d_row_mask = nullptr;
+    int* d_path = nullptr;
+    int* d_win = nullptr;
+    void** d_ck = nullptr;
+    void** d_cv = nullptr;
     float* fd_part_o = nullptr;     // flash decode partials [kMaxDraft, n_head, kSplits, head_dim]
     float2* fd_part_ml = nullptr;   // [kMaxDraft, n_head, kSplits] (max, sum)
     bool nc_f16_valid = false;  // x_f16 holds the current input as f16 (Volta prefill)
@@ -374,6 +382,38 @@ struct GlimmerEngine::Impl {
     // Rows a DFlash verify block takes (GLIMMER_DRAFT_ROWS, 2..16; the anchor and rows-1 drafts): the drafter writes
     // a 16-token block in one pass, the target verifies only its first rows.
     int verify_rows = 16;
+    static bool env_on(const char* n, bool def) { const char* v = std::getenv(n); return v ? v[0] != '0' : def; }
+    static float env_f(const char* n, float def) { const char* v = std::getenv(n); return v ? static_cast<float>(std::atof(v)) : def; }
+    const bool opt_fuse = env_on("GLIMMER_FUSE", true);        // epilogues that write the next matrices' input
+    const bool opt_tree = env_on("GLIMMER_TREE", true);        // draft trees instead of chains
+    const int copy_min = static_cast<int>(env_f("GLIMMER_COPY", 4));   // shortest match to copy from the text; 0: never
+    const float tree_tau = env_f("GLIMMER_TREE_TAU", 0.3f), tree_keep = env_f("GLIMMER_TREE_KEEP", 0.9f);
+    CopyDrafter copier;
+    std::vector<float> h_scores;
+    std::vector<kernels::DraftCand> h_cands;
+    bool tree_ok() const { return ws[0].d_row_depth != nullptr; }
+    // The shape of the next block of up to kMaxDraft rows (null: a chain).
+    void set_block_shape(const DraftBlock* b) {
+        auto& w = ws[0];
+        if (!w.d_row_depth) return;
+        DraftBlock c;
+        if (!b) {
+            for (int i = 0; i < kMaxDraft; ++i) c.add(0, i - 1);
+            b = &c;
+        }
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.d_row_depth, b->depth, sizeof(int32_t) * kMaxDraft, cudaMemcpyHostToDevice, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.d_row_mask, b->mask, sizeof(uint32_t) * kMaxDraft, cudaMemcpyHostToDevice, w.stream));
+    }
+    // Move an accepted tree path to the block's first rows (K/V of every layer, and the drafter's taps).
+    void compact_path(const int* path, int n) {
+        const auto& cfg = model.cfg;
+        auto& w = ws[0];
+        const int stride = kv_mode == KvMode::Q8_0 ? kernels::kv8_stride(cfg.n_kv, cfg.head_dim) : cfg.n_kv * cfg.head_dim * 2;
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(w.d_path, path, sizeof(int) * n, cudaMemcpyHostToDevice, w.stream));
+        kernels::k_compact_kv<<<cfg.n_layers, 128, 0, w.stream>>>(w.d_ck, w.d_cv, w.d_win, w.d_pos, w.d_path, n, stride);
+        const int row4 = 5 * cfg.n_embd / 4;
+        kernels::k_compact_rows<<<(row4 + 255) / 256, 256, 0, w.stream>>>(reinterpret_cast<float4*>(w.taps), w.d_path, n, row4);
+    }
     cudaGraphExec_t graph_draft = nullptr;
     bool graph_draft_tried = false;
 
@@ -532,6 +572,24 @@ struct GlimmerEngine::Impl {
                         w.df_cache_k[l] = w.alloc<__half>(elems);
                         w.df_cache_v[l] = w.alloc<__half>(elems);
                     }
+                    if (opt_tree && model.num_gpus == 1 && glimmer_split70() && (kv_mode == KvMode::Q8_0 || kv_mode == KvMode::Fp16)) {
+                        std::vector<void*> ck(cfg.n_layers), cv(cfg.n_layers);
+                        std::vector<int> win(cfg.n_layers);
+                        for (int l = 0; l < cfg.n_layers; ++l) {
+                            ck[l] = kv_mode == KvMode::Q8_0 ? static_cast<void*>(w.cache_k8[l]) : static_cast<void*>(w.cache_k[l]);
+                            cv[l] = kv_mode == KvMode::Q8_0 ? static_cast<void*>(w.cache_v8[l]) : static_cast<void*>(w.cache_v[l]);
+                            win[l] = cfg.sw_pattern[l] != 0 ? std::min(max_ctx, cfg.sliding_window) : 0;
+                        }
+                        w.d_ck = w.alloc<void*>(cfg.n_layers);
+                        w.d_cv = w.alloc<void*>(cfg.n_layers);
+                        w.d_win = w.alloc<int>(cfg.n_layers);
+                        w.d_path = w.alloc<int>(kMaxDraft);
+                        w.d_row_mask = w.alloc<uint32_t>(kMaxDraft);
+                        w.d_row_depth = w.alloc<int>(kMaxDraft);
+                        GLIMMER_CUDA_CHECK(cudaMemcpy(w.d_ck, ck.data(), sizeof(void*) * ck.size(), cudaMemcpyHostToDevice));
+                        GLIMMER_CUDA_CHECK(cudaMemcpy(w.d_cv, cv.data(), sizeof(void*) * cv.size(), cudaMemcpyHostToDevice));
+                        GLIMMER_CUDA_CHECK(cudaMemcpy(w.d_win, win.data(), sizeof(int) * win.size(), cudaMemcpyHostToDevice));
+                    }
                     w.df_bytes = w.alloc_bytes - df_bytes0;
                 }
             }
@@ -609,15 +667,21 @@ struct GlimmerEngine::Impl {
         }
     }
 
+    // x_f16 holds the next input in the tile kernels' order; every other form of the last input is stale.
+    static void perm_ready(DeviceWorkspace& w) {
+        w.q8_1_valid = w.nc_img_valid = w.pf_q8_valid = w.nc_bf16_valid = w.nc_fp8_valid = w.nc_f16_valid = false;
+        w.f16_perm_valid = true;
+    }
+
     // Matrices that share x together, when all of them are packed (T <= 16). False: nothing done.
     template <int M>
-    bool project_shared(DeviceWorkspace& w, const GpuMatrix* const (&mats)[M], float* const (&ys)[M], const float* x_f32, int T) {
+    bool project_shared(DeviceWorkspace& w, const GpuMatrix* const (&mats)[M], float* const (&ys)[M], const float* x_f32, int T, bool ready = false) {
         static_assert(M <= 4);
         if (T > kMaxDraft) return false;
         for (int i = 0; i < M; ++i)
             if (!mats[i]->packed || mats[i]->n_in != mats[0]->n_in) return false;
-        w.q8_1_valid = false;
-        w.f16_perm_valid = false;
+        if (ready) perm_ready(w);
+        else w.q8_1_valid = w.f16_perm_valid = false;
         project_packed(w, M, mats, ys, x_f32, T);
         return true;
     }
@@ -904,7 +968,8 @@ struct GlimmerEngine::Impl {
     }
 
     // Draft-verify rows (T = 2..16) on Volta: rows share the K/V tiles, scores and values on the tensor cores.
-    bool split_attention70(DeviceWorkspace& w, const void* ck, const void* cv, bool q8, int T, int sw_win, float scale) {
+    // gated: also apply the attention gate and leave the result in x_f16, in the tile kernels' order.
+    bool split_attention70(DeviceWorkspace& w, const void* ck, const void* cv, bool q8, int T, int sw_win, float scale, bool gated) {
         const auto& cfg = model.cfg;
         if (T < 2 || T > kMaxDraft || cfg.n_head != 32 || cfg.n_kv != 2 || cfg.head_dim != 128 || !glimmer_split70()) return false;
         const int groups = (T + 7) / 8, splits = 40 / groups;   // 80 blocks: one an SM (96 KB of shared memory each)
@@ -912,13 +977,13 @@ struct GlimmerEngine::Impl {
         constexpr int kSmem = kernels::split70::smem_bytes(8);
         if (q8) {
             kernels::k_split_attention70<true, 8, 16, true><<<grid, 256, kSmem, w.stream>>>(
-                w.q, ck, cv, w.fd_part_o, w.fd_part_ml, w.d_pos, T, cfg.n_head, cfg.n_kv, sw_win, scale, splits);
+                w.q, ck, cv, w.fd_part_o, w.fd_part_ml, w.d_pos, T, cfg.n_head, cfg.n_kv, sw_win, scale, splits, w.d_row_depth, w.d_row_mask);
         } else {
             kernels::k_split_attention70<false, 8, 16, true><<<grid, 256, kSmem, w.stream>>>(
-                w.q, ck, cv, w.fd_part_o, w.fd_part_ml, w.d_pos, T, cfg.n_head, cfg.n_kv, sw_win, scale, splits);
+                w.q, ck, cv, w.fd_part_o, w.fd_part_ml, w.d_pos, T, cfg.n_head, cfg.n_kv, sw_win, scale, splits, w.d_row_depth, w.d_row_mask);
         }
         kernels::k_flash_decode_combine<<<dim3(cfg.n_head, T), kernels::fdec::kDim, 0, w.stream>>>(
-            w.fd_part_o, w.fd_part_ml, w.attn_out, cfg.n_head, splits);
+            w.fd_part_o, w.fd_part_ml, w.attn_out, cfg.n_head, splits, gated ? w.attn_gate : nullptr, gated ? w.x_f16 : nullptr);
         return true;
     }
 
@@ -935,6 +1000,7 @@ struct GlimmerEngine::Impl {
 
         // Tap layer indices (0-based): dflash.target_layers are 1-based [2, 14, 26, 38, 50] -> post-layer 1, 13, 25, 37, 49
         int tap_idx = 0;
+        bool x_ready = false;   // x_f16 already holds x_norm for the tile kernels
 
         for (int l = 0; l < cfg.n_layers; ++l) {
             const auto& lw = model.layers[l];
@@ -957,7 +1023,7 @@ struct GlimmerEngine::Impl {
             }
 
             // Q, K, V, Gate (reuse x_norm quantization)
-            bool qkvg_done = project_shared<4>(w, {&lw.wq, &lw.wgate, &lw.wk, &lw.wv}, {w.q, w.attn_gate, w.k, w.v}, w.x_norm, T);
+            bool qkvg_done = project_shared<4>(w, {&lw.wq, &lw.wgate, &lw.wk, &lw.wv}, {w.q, w.attn_gate, w.k, w.v}, w.x_norm, T, x_ready);
             if (!qkvg_done && T == 1 && !lw.wq.packed && !lw.wk.packed && !lw.wv.packed && !lw.wgate.packed && lw.wq.ggml_type == 12 && lw.wk.ggml_type == 12 && lw.wv.ggml_type == 12 &&
                 lw.wgate.ggml_type == 12 && lw.wk.n_in == H && lw.wv.n_in == H && lw.wgate.n_in == H &&
                 strata::kernels::native_q4_k_v70_fused_enabled()) {
@@ -977,12 +1043,16 @@ struct GlimmerEngine::Impl {
             }
 
             const bool use_rope = (cfg.sw_pattern[l] != 0);
+            const bool fuse = opt_fuse && T >= 2 && T <= kMaxDraft;   // epilogues write the next matrices' fp16 input
+            const bool fuse_wo = fuse && lw.wo.packed;
+            bool attn_done = false;
             const int sw_win = use_rope ? std::min(max_ctx, cfg.sliding_window) : 0;
             if (kv_mode == KvMode::Q8_0) {
                 kernels::k_qk_norm_rope_kv8<<<dim3(cfg.n_head + cfg.n_kv, T), cfg.head_dim / 2, 0, w.stream>>>(
                     w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
                     w.cache_k8[l], w.cache_v8[l], w.d_pos,
-                    cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, sw_win);
+                    cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, sw_win, true,
+                    T <= kMaxDraft ? w.d_row_depth : nullptr);
 
                 if (glimmer_wmma70() && T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
                     kernels::k_gqa_flash_wmma70_prefill<true><<<dim3((T + kernels::wmma70::kWarps - 1) / kernels::wmma70::kWarps, cfg.n_kv),
@@ -993,7 +1063,7 @@ struct GlimmerEngine::Impl {
                     kernels::k_gqa_flash_tc_prefill_q8<<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
                         w.q, w.cache_k8[l], w.cache_v8[l], w.attn_out,
                         w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, attn_scale);
-                } else if (split_attention70(w, w.cache_k8[l], w.cache_v8[l], true, T, sw_win, attn_scale)) {
+                } else if ((attn_done = split_attention70(w, w.cache_k8[l], w.cache_v8[l], true, T, sw_win, attn_scale, fuse_wo))) {
                 } else if (glimmer_flash_decode() && T <= kMaxDraft && cfg.n_head == cfg.n_kv * kernels::fdec::kHeads &&
                            cfg.head_dim == kernels::fdec::kDim) {
                     // 64 key splits for one row; verify blocks have T rows of parallelism already.
@@ -1038,7 +1108,8 @@ struct GlimmerEngine::Impl {
                 kernels::k_qk_norm_rope_kv<<<dim3(cfg.n_head + cfg.n_kv, T), cfg.head_dim / 2, 0, w.stream>>>(
                     w.q, w.k, w.v, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
                     w.cache_k[l], w.cache_v[l], w.d_pos, max_ctx,
-                    cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, sw_win);
+                    cfg.n_head, cfg.n_kv, cfg.head_dim, cfg.rms_eps, cfg.rope_base, use_rope, sw_win, true,
+                    T <= kMaxDraft ? w.d_row_depth : nullptr);
 
                 if (glimmer_wmma70() && T > 16 && cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128) {
                     kernels::k_gqa_flash_wmma70_prefill<false><<<dim3((T + kernels::wmma70::kWarps - 1) / kernels::wmma70::kWarps, cfg.n_kv),
@@ -1049,29 +1120,38 @@ struct GlimmerEngine::Impl {
                     kernels::k_gqa_flash_tc_prefill<<<dim3((T + 3) / 4, cfg.n_kv), 128, 0, w.stream>>>(
                         w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
                         w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, attn_scale);
-                } else if (!split_attention70(w, w.cache_k[l], w.cache_v[l], false, T, sw_win, attn_scale)) {
+                } else if (!(attn_done = split_attention70(w, w.cache_k[l], w.cache_v[l], false, T, sw_win, attn_scale, fuse_wo))) {
                     kernels::k_gqa_attention<<<dim3(cfg.n_head, T), 32, 0, w.stream>>>(
                         w.q, w.cache_k[l], w.cache_v[l], w.attn_out,
                         w.d_pos, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, true, attn_scale);
                 }
             }
 
-            kernels::k_attn_gate<<<(T * q_dim + 255) / 256, 256, 0, w.stream>>>(w.attn_out, w.attn_gate, T * q_dim);
-
-            project(w, lw.wo, w.attn_out, w.branch, T, false);
+            if (fuse_wo && attn_done) {
+                perm_ready(w);
+                project(w, lw.wo, w.attn_out, w.branch, T, true);
+            } else {
+                kernels::k_attn_gate<<<(T * q_dim + 255) / 256, 256, 0, w.stream>>>(w.attn_out, w.attn_gate, T * q_dim);
+                project(w, lw.wo, w.attn_out, w.branch, T, false);
+            }
 
             kernels::k_residual_rmsnorm<<<T, 1024, 0, w.stream>>>(
-                w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm, H, cfg.rms_eps);
+                w.res, w.branch, lw.post_attn_norm.d_ptr, lw.ffn_norm.d_ptr, w.x_norm, H, cfg.rms_eps, fuse ? w.x_f16 : nullptr);
 
             // FFN: gate, up, SwiGLU, down
-            bool ffn_done = false;
+            bool ffn_done = false, down_ready = false;
             if (T == 1 && lw.wffn_gate.packed_q4k() && lw.wffn_up.packed_q4k()) {
                 strata::kernels::native_quantize_q8_1(w.x_norm, w.q8_1, H, 1, w.stream);
                 w.q8_1_valid = true;
                 v70::q4k_vec_swiglu(lw.wffn_gate.d_ptr, lw.wffn_up.d_ptr, w.q8_1, w.ffn_act, H, I, w.stream);
                 ffn_done = true;
-            } else if (project_shared<2>(w, {&lw.wffn_gate, &lw.wffn_up}, {w.ffn_g, w.ffn_u}, w.x_norm, T)) {
-                kernels::k_swiglu<<<(T * I + 255) / 256, 256, 0, w.stream>>>(w.ffn_g, w.ffn_u, w.ffn_act, T * I);
+            } else if (project_shared<2>(w, {&lw.wffn_gate, &lw.wffn_up}, {w.ffn_g, w.ffn_u}, w.x_norm, T, fuse)) {
+                if (fuse && lw.wffn_down.packed) {
+                    kernels::k_swiglu_f16_perm<<<(T * I / 4 + 255) / 256, 256, 0, w.stream>>>(w.ffn_g, w.ffn_u, w.x_f16, T * I);
+                    down_ready = true;
+                } else {
+                    kernels::k_swiglu<<<(T * I + 255) / 256, 256, 0, w.stream>>>(w.ffn_g, w.ffn_u, w.ffn_act, T * I);
+                }
                 ffn_done = true;
             }
             if (!ffn_done && T == 1 && !lw.wffn_gate.packed && !lw.wffn_up.packed && lw.wffn_gate.ggml_type == 12 && lw.wffn_up.ggml_type == 12 &&
@@ -1088,14 +1168,16 @@ struct GlimmerEngine::Impl {
                 project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true);
                 kernels::k_swiglu<<<(T * I + 255) / 256, 256, 0, w.stream>>>(w.ffn_g, w.ffn_u, w.ffn_act, T * I);
             }
-            project(w, lw.wffn_down, w.ffn_act, w.branch, T, false);
+            if (down_ready) perm_ready(w);
+            project(w, lw.wffn_down, w.ffn_act, w.branch, T, down_ready);
 
             const bool last = (l == cfg.n_layers - 1);
             const bool cross = (model.num_gpus == 2 && l + 1 == model.split_layer);
             const float* next_w = last ? model.output_norm.d_ptr
                                        : (cross ? lw.post_ffw_norm.d_ptr : model.layers[l + 1].attn_norm.d_ptr);
             kernels::k_residual_rmsnorm<<<T, 1024, 0, w.stream>>>(
-                w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm, H, cfg.rms_eps);
+                w.res, w.branch, lw.post_ffw_norm.d_ptr, next_w, w.x_norm, H, cfg.rms_eps, fuse ? w.x_f16 : nullptr);
+            x_ready = fuse && !cross && !strata::kernels::cvec().covers(l);
             if (strata::kernels::cvec().covers(l)) {   // --control-vector-scaled: the layer's output, then the next input again
                 strata::kernels::cvec_apply(w.res, l, T, H, nullptr, 0, nullptr, 0, false, w.stream);
                 kernels::k_rmsnorm<<<T, 256, 0, w.stream>>>(w.res, next_w, w.x_norm, H, cfg.rms_eps);
@@ -1139,6 +1221,7 @@ struct GlimmerEngine::Impl {
     }
 
     void forward_target_embeddings(const float* emb_f32, int T, int pos0, bool compute_logits, bool capture_taps) {
+        if (T >= 2 && T <= kMaxDraft) set_block_shape(nullptr);
         ring_high = std::max<int64_t>(ring_high, static_cast<int64_t>(pos0) + T);
         const int H = model.cfg.n_embd;
         for (int d = 0; d < model.num_gpus; ++d) {
@@ -1152,7 +1235,9 @@ struct GlimmerEngine::Impl {
         forward_target_body(T, compute_logits, capture_taps);
     }
 
-    void forward_target(const int32_t* token_ids, int T, int pos0, bool compute_logits, bool capture_taps) {
+    void forward_target(const int32_t* token_ids, int T, int pos0, bool compute_logits, bool capture_taps,
+                        const DraftBlock* shape = nullptr) {
+        if (T >= 2 && T <= kMaxDraft) set_block_shape(shape);
         ring_high = std::max<int64_t>(ring_high, static_cast<int64_t>(pos0) + T);
         const int H = model.cfg.n_embd;
         model.dequant_embeddings_to_f32(token_ids, T, h_emb.data());
@@ -1248,9 +1333,9 @@ struct GlimmerEngine::Impl {
     }
 
     // Sample rows [row0, row0 + count) with temperature, top-k, min-p and top-p, in row order and with one draw a row, as
-    // sample_from_logits does. want (with count > 1): stop after the first row i whose token is not want[i].
+    // sample_from_logits does. tree: only the rows on the path that the sampled tokens take through the draft.
     // The GPU hands over each row's kTopN best logits; a row whose cut lies beyond them is sampled from all its logits.
-    void sample_rows(int row0, int count, const int32_t* want, const SampleOptions& opts, std::mt19937_64& rng, int32_t* out) {
+    void sample_rows(int row0, int count, const DraftBlock* tree, const SampleOptions& opts, std::mt19937_64& rng, int32_t* out) {
         auto& w = ws[model.num_gpus - 1];
         const int vocab = model.cfg.vocab_size;
         const float inv_temp = 1.0f / opts.temperature;
@@ -1273,7 +1358,7 @@ struct GlimmerEngine::Impl {
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
         }
         std::vector<Cand> cands;
-        for (int i = 0; i < count; ++i) {
+        for (int i = 0; i >= 0 && i < count;) {
             int32_t tok = -1;
             if (use_list) {
                 const kernels::DraftCand* c = top + static_cast<size_t>(i) * kN;
@@ -1289,7 +1374,7 @@ struct GlimmerEngine::Impl {
                 tok = sample_from_logits(h_logits.data(), vocab, opts, rng);
             }
             out[i] = tok;
-            if (want && i + 1 < count && tok != want[i]) return;
+            i = tree ? tree->child(i, tok) : i + 1;
         }
     }
 
@@ -1305,12 +1390,12 @@ struct GlimmerEngine::Impl {
         return out;
     }
 
-    // The sampled token of each verify row up to and including the first that is not the draft's (-1 after it).
-    std::vector<int32_t> verify_tokens_sampled(int count, const std::vector<int32_t>& draft_ids, const SampleOptions& opts,
+    // The sampled token of each verify row on the accepted path (-1 for the others).
+    std::vector<int32_t> verify_tokens_sampled(int count, const DraftBlock& block, const SampleOptions& opts,
                                                std::mt19937_64& rng) {
         GLIMMER_CUDA_CHECK(cudaSetDevice(model.num_gpus - 1));
         std::vector<int32_t> out(count, -1);
-        sample_rows(0, count, draft_ids.data() + 1, opts, rng, out.data());
+        sample_rows(0, count, &block, opts, rng, out.data());
         return out;
     }
 
@@ -1338,7 +1423,7 @@ struct GlimmerEngine::Impl {
         }
     }
 
-    std::vector<int32_t> draft_propose(int32_t anchor_id, int df_pos) {
+    std::vector<int32_t> draft_propose(int32_t anchor_id, int df_pos, bool want_scores = false) {
         const auto& dc = model.df_cfg;
         const auto& cfg = model.cfg;
         const int M = dc.block_size; // 16
@@ -1449,6 +1534,12 @@ struct GlimmerEngine::Impl {
             w.df_cands, w.df_gate, w.df_scores, anchor_id, dc.selector_rank);
         kernels::k_dflash_choose<<<1, 32, 0, w.stream>>>(w.df_cands, w.df_scores, w.df_ids, anchor_id);
 
+        if (want_scores) {
+            h_scores.resize(15 * 256);
+            h_cands.resize(15 * 16);
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_scores.data(), w.df_scores, sizeof(float) * h_scores.size(), cudaMemcpyDeviceToHost, w.stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(h_cands.data(), w.df_cands, sizeof(kernels::DraftCand) * h_cands.size(), cudaMemcpyDeviceToHost, w.stream));
+        }
         std::vector<int32_t> out(M);
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(out.data(), w.df_ids, M * sizeof(int32_t), cudaMemcpyDeviceToHost, w.stream));
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
@@ -1686,23 +1777,41 @@ std::vector<int32_t> GlimmerEngine::generate(
     double prof_draft_s = 0.0, prof_target_s = 0.0, prof_taps_s = 0.0;
     if (use_dflash) {
         const int B = std::max(2, std::min(impl_->verify_rows, impl_->model.df_cfg.block_size));
+        const bool tree = impl_->tree_ok();
+        std::vector<int32_t> draft_ids;
+        int32_t cand_ids[15 * 16];
+        if (impl_->copy_min > 0) {
+            impl_->copier.reset(prompt_ids);
+            impl_->copier.push(tok);
+        }
         while (static_cast<int>(generated.size()) < max_tokens &&
                tok != cfg.eos_id && tok != cfg.eot_id &&
                pos + B <= impl_->max_ctx) {
             const double t0 = prof ? now_sec() : 0.0;
-            auto draft_ids = impl_->draft_propose(tok, pos);
+            DraftBlock block;
+            int copied = 0;
+            if (impl_->copy_min > 0) copied = impl_->copier.propose(B, impl_->copy_min, draft_ids);
+            if (copied) {
+                block.chain(draft_ids, B);
+            } else {
+                draft_ids = impl_->draft_propose(tok, pos, tree);
+                if (tree) {
+                    for (int i = 0; i < 15 * 16; ++i) cand_ids[i] = impl_->h_cands[i].id;
+                    build_tree(block, tok, cand_ids, impl_->h_scores.data(), B, impl_->tree_tau, impl_->tree_keep);
+                } else {
+                    block.chain(draft_ids, B);
+                }
+            }
             const double t1 = prof ? now_sec() : 0.0;
-            impl_->forward_target(draft_ids.data(), B, pos, true, true);
+            impl_->forward_target(block.ids, B, pos, true, true, &block);
             auto verified = (opts.temperature <= 0.0f)
                                 ? impl_->verify_tokens_greedy(B)
-                                : impl_->verify_tokens_sampled(B, draft_ids, opts, rng);
+                                : impl_->verify_tokens_sampled(B, block, opts, rng);
             const double t2 = prof ? now_sec() : 0.0;
 
-            int accepted = 0;
-            while (accepted < B - 1 &&
-                   verified[accepted] == draft_ids[accepted + 1]) {
-                ++accepted;
-            }
+            int path[DraftBlock::kMax] = {0}, accepted = 0;
+            for (int c = 0; (c = block.child(c, verified[c])) >= 0;) path[++accepted] = c;
+            if (path[accepted] != accepted) impl_->compact_path(path, accepted + 1);
             const int commit_n = accepted + 1; // draft[1..accepted] + verified[accepted]
             impl_->ingest_draft_taps(commit_n, pos);
             if (prof) {
@@ -1718,11 +1827,12 @@ std::vector<int32_t> GlimmerEngine::generate(
             std::vector<int32_t> step_tokens;
             bool hit_eos = false;
             for (int i = 0; i < commit_n; ++i) {
-                int32_t t = (i < accepted) ? draft_ids[i + 1] : verified[accepted];
+                int32_t t = verified[path[i]];
                 if (static_cast<int>(generated.size()) < max_tokens) {
                     generated.push_back(t);
                     step_tokens.push_back(t);
                 }
+                if (impl_->copy_min > 0) impl_->copier.push(t);
                 tok = t;
                 if (t == cfg.eos_id || t == cfg.eot_id) { hit_eos = true; break; }
             }

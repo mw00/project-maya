@@ -23,7 +23,10 @@ template <bool kQ8, int kWarps, int kHpk, bool kCausal>
 __global__ void __launch_bounds__(kWarps * 32) k_split_attention70(
     const float* __restrict__ q, const void* __restrict__ cache_k, const void* __restrict__ cache_v,
     float* __restrict__ part_o, float2* __restrict__ part_ml, const int* __restrict__ d_pos,
-    int T, int n_head, int n_kv, int sw_win, float scale, int splits) {
+    int T, int n_head, int n_kv, int sw_win, float scale, int splits,
+    const int* __restrict__ row_depth = nullptr, const uint32_t* __restrict__ row_mask = nullptr) {
+    // row_depth / row_mask (kCausal): the rows are a draft tree. Row i sits at position *d_pos + row_depth[i] and sees the
+    // block's rows whose bits are set in row_mask[i].
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     using namespace nvcuda;
     using namespace split70;
@@ -46,16 +49,19 @@ __global__ void __launch_bounds__(kWarps * 32) k_split_attention70(
     const int len = *d_pos;
     auto key_end = [&](int tok) { return kCausal ? len + tok + 1 : len; };
     auto key_beg = [&](int end) { return (sw_win > 0 && end > sw_win) ? end - sw_win : 0; };
+    auto tok_beg = [&](int tok) { return key_beg(row_depth ? len + row_depth[tok] + 1 : key_end(tok)); };
     // The block's keys (the union over its tokens), cut into whole tiles for each split.
-    const int all_beg = key_beg(key_end(blk_tok));
+    int all_beg = tok_beg(blk_tok);
+    if (row_depth) for (int t = blk_tok + 1; t < min(T, blk_tok + kWarps * kTok); ++t) all_beg = min(all_beg, tok_beg(t));
     const int all_end = key_end(min(T, blk_tok + kWarps * kTok) - 1);
     const int per = ((all_end - all_beg + kKT - 1) / kKT + splits - 1) / splits * kKT;
     const int blk_beg = all_beg + split * per, blk_end = min(all_end, blk_beg + per);
     // The warp's keys, and those of the lane pair's query sr.
-    const int warp_beg = key_beg(key_end(tok0)), warp_end = key_end(min(T, tok0 + kTok) - 1);
+    const int warp_beg = row_depth && kTok > 1 ? all_beg : (tok0 < T ? tok_beg(tok0) : 0), warp_end = key_end(min(T, tok0 + kTok) - 1);
     const int sr = lane >> 1, sc0 = (lane & 1) * (kKT / 2);
     const int my_tok = tok0 + sr / kHpk;
-    const int my_end = (my_tok < T) ? key_end(my_tok) : 0, my_beg = key_beg(my_end);
+    const int my_end = (my_tok < T) ? key_end(my_tok) : 0, my_beg = (my_tok < T) ? tok_beg(my_tok) : 0;
+    const uint32_t my_mask = (row_mask && my_tok < T) ? row_mask[my_tok] : 0xffffffffu;
 
     wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> qa[8];
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> o[8];
@@ -127,7 +133,7 @@ __global__ void __launch_bounds__(kWarps * 32) k_split_attention70(
             float tmax = -1e30f;
             for (int j = 0; j < kKT / 2; ++j) {
                 const int c = sc0 + j, t = kt0 + c;
-                const float x = (c < kt_len && t >= my_beg && t < my_end) ? s_s[sr * kLdS + c] * scale : -1e30f;
+                const float x = (c < kt_len && t >= my_beg && t < my_end && (t < len || !kCausal || (my_mask >> (t - len) & 1u))) ? s_s[sr * kLdS + c] * scale : -1e30f;
                 s_s[sr * kLdS + c] = x;
                 tmax = fmaxf(tmax, x);
             }

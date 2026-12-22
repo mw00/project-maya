@@ -39,9 +39,16 @@ __global__ void k_rmsnorm(const float* __restrict__ x, const float* __restrict__
     }
 }
 
+// Four consecutive elements as fp16 in the order 0, 2, 1, 3 (the tile kernels' k order).
+__device__ __forceinline__ void store_f16_perm(__half* dst, const float4& v) {
+    const __half2 o[2] = {__floats2half2_rn(v.x, v.z), __floats2half2_rn(v.y, v.w)};
+    *reinterpret_cast<int2*>(dst) = *reinterpret_cast<const int2*>(o);
+}
+
 __global__ void k_residual_rmsnorm(float* __restrict__ res, const float* __restrict__ branch,
                                    const float* __restrict__ post_w, const float* __restrict__ next_w,
-                                   float* __restrict__ out_norm, int n_embd, float eps) {
+                                   float* __restrict__ out_norm, int n_embd, float eps, __half* __restrict__ out_f16 = nullptr) {
+    // out_f16: the output once more as fp16 in the tile kernels' k order (v70::to_f16_perm).
     // Optimized: float4 loads, register-cached branch/residual values (no re-reads),
     // two block reductions (1024 threads). Numerics mirror the scalar version's op order.
     const int row = blockIdx.x;
@@ -108,12 +115,16 @@ __global__ void k_residual_rmsnorm(float* __restrict__ res, const float* __restr
     float4* yr4 = (float4*) yr;
     if (tid < n4) {
         const float4 nw0 = nw4[tid];
-        yr4[tid] = make_float4(u0.x*rinv*nw0.x, u0.y*rinv*nw0.y, u0.z*rinv*nw0.z, u0.w*rinv*nw0.w);
+        const float4 y0 = make_float4(u0.x*rinv*nw0.x, u0.y*rinv*nw0.y, u0.z*rinv*nw0.z, u0.w*rinv*nw0.w);
+        yr4[tid] = y0;
+        if (out_f16) store_f16_perm(out_f16 + static_cast<size_t>(row) * n_embd + tid * 4, y0);
     }
     if (tid + 1024 < n4) {
         const int i1 = tid + 1024;
         const float4 nw1 = nw4[i1];
-        yr4[i1] = make_float4(u1.x*rinv*nw1.x, u1.y*rinv*nw1.y, u1.z*rinv*nw1.z, u1.w*rinv*nw1.w);
+        const float4 y1 = make_float4(u1.x*rinv*nw1.x, u1.y*rinv*nw1.y, u1.z*rinv*nw1.z, u1.w*rinv*nw1.w);
+        yr4[i1] = y1;
+        if (out_f16) store_f16_perm(out_f16 + static_cast<size_t>(row) * n_embd + i1 * 4, y1);
     }
 }
 
@@ -133,7 +144,7 @@ __global__ void k_qk_norm_rope_kv(float* __restrict__ q, const float* __restrict
                                   __half* __restrict__ cache_k, __half* __restrict__ cache_v,
                                   const int* __restrict__ d_pos, int max_seq, int n_head, int n_kv, int head_dim,
                                   float eps, float rope_base, bool use_rope, int sw_win,
-                                  bool interleaved_rope = true) {
+                                  bool interleaved_rope = true, const int* __restrict__ row_depth = nullptr) {
     const int pos0 = *d_pos;
     const int h = blockIdx.x;
     const int row = blockIdx.y;
@@ -171,7 +182,7 @@ __global__ void k_qk_norm_rope_kv(float* __restrict__ q, const float* __restrict
     x1 = x1 * inv * nw[i1];
 
     if (use_rope) {
-        const float pos = static_cast<float>(pos0 + row);
+        const float pos = static_cast<float>(pos0 + (row_depth ? row_depth[row] : row));   // a draft tree: rows of one depth share a position
         const float freq = 1.0f / powf(rope_base, static_cast<float>(2 * tid) / static_cast<float>(head_dim));
         const float angle = pos * freq;
         float sn, cs;
@@ -425,7 +436,7 @@ __global__ void k_qk_norm_rope_kv8(
     int8_t* __restrict__ cache_k8, int8_t* __restrict__ cache_v8,
     const int* __restrict__ d_pos, int n_head, int n_kv, int head_dim,
     float eps, float rope_base, bool use_rope, int sw_win,
-    bool interleaved_rope = true) {
+    bool interleaved_rope = true, const int* __restrict__ row_depth = nullptr) {
     const int pos0 = *d_pos;
     const int h = blockIdx.x;
     const int row = blockIdx.y;
@@ -463,7 +474,7 @@ __global__ void k_qk_norm_rope_kv8(
     x1 = x1 * inv * nw[i1];
 
     if (use_rope) {
-        const float pos = static_cast<float>(pos0 + row);
+        const float pos = static_cast<float>(pos0 + (row_depth ? row_depth[row] : row));   // a draft tree: rows of one depth share a position
         const float freq = 1.0f / powf(rope_base, static_cast<float>(2 * tid) / static_cast<float>(head_dim));
         const float angle = pos * freq;
         float sn, cs;
@@ -1138,7 +1149,10 @@ __global__ void __launch_bounds__(256) k_flash_decode_q8_part(
 // Merge the kSplits partials of each (row, head): grid (n_head, T), 128 threads (one a dim).
 __global__ void __launch_bounds__(128) k_flash_decode_combine(const float* __restrict__ part_o,
                                                               const float2* __restrict__ part_ml,
-                                                              float* __restrict__ out, int n_head, int splits) {
+                                                              float* __restrict__ out, int n_head, int splits,
+                                                              const float* __restrict__ gate = nullptr,
+                                                              __half* __restrict__ out_f16 = nullptr) {
+    // With gate: out = attention * sigmoid(gate) (k_attn_gate); with out_f16 it goes there instead, in the tile kernels' order.
     using namespace fdec;
     const int h = blockIdx.x, row = blockIdx.y, d = threadIdx.x;
     const size_t base = (static_cast<size_t>(row) * n_head + h) * splits;
@@ -1152,7 +1166,11 @@ __global__ void __launch_bounds__(128) k_flash_decode_combine(const float* __res
         L += w * ml.y;
         acc += w * part_o[(base + s) * kDim + d];
     }
-    out[(static_cast<size_t>(row) * n_head + h) * kDim + d] = (L > 0.0f) ? acc / L : 0.0f;
+    const size_t o0 = (static_cast<size_t>(row) * n_head + h) * kDim;
+    float v = (L > 0.0f) ? acc / L : 0.0f;
+    if (gate) v *= 1.0f / (1.0f + expf(-gate[o0 + d]));
+    if (out_f16) out_f16[o0 + ((d & ~3) | ((d & 1) << 1) | ((d >> 1) & 1))] = __float2half_rn(v);
+    else out[o0 + d] = v;
 }
 
 // ---- Block-32 Q5_0 (22 B/blk, 176 B/tok) & Q4_0 (18 B/blk, 144 B/tok) KV cache (ISO nemochonk/ggml).
@@ -1186,7 +1204,7 @@ __global__ void k_qk_norm_rope_kvq(
     uint8_t* __restrict__ cache_k, uint8_t* __restrict__ cache_v,
     const int* __restrict__ d_pos, int n_head, int n_kv, int head_dim,
     float eps, float rope_base, bool use_rope, int sw_win,
-    bool interleaved_rope = true) {
+    bool interleaved_rope = true, const int* __restrict__ row_depth = nullptr) {
     const int pos0 = *d_pos;
     const int h = blockIdx.x;
     const int row = blockIdx.y;
@@ -1222,7 +1240,7 @@ __global__ void k_qk_norm_rope_kvq(
     x1 = x1 * inv * nw[i1];
 
     if (use_rope) {
-        const float pos = static_cast<float>(pos0 + row);
+        const float pos = static_cast<float>(pos0 + (row_depth ? row_depth[row] : row));   // a draft tree: rows of one depth share a position
         const float freq = 1.0f / powf(rope_base, static_cast<float>(2 * tid) / static_cast<float>(head_dim));
         const float angle = pos * freq;
         float sn, cs;
@@ -1776,6 +1794,36 @@ __global__ void k_swiglu(const float* __restrict__ gate, const float* __restrict
         const float g = gate[i];
         out[i] = (g / (1.0f + expf(-g))) * up[i];
     }
+}
+
+// k_swiglu straight into the tile kernels' fp16 input order.
+__global__ void k_swiglu_f16_perm(const float* __restrict__ gate, const float* __restrict__ up, __half* __restrict__ dst, int total) {
+    const int i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (i >= total) return;
+    const float4 g = *reinterpret_cast<const float4*>(gate + i), u = *reinterpret_cast<const float4*>(up + i);
+    store_f16_perm(dst + i, make_float4(g.x / (1.0f + expf(-g.x)) * u.x, g.y / (1.0f + expf(-g.y)) * u.y,
+                                        g.z / (1.0f + expf(-g.z)) * u.z, g.w / (1.0f + expf(-g.w)) * u.w));
+}
+
+// A draft tree's accepted path: row path[i] of the block at *d_pos becomes row i, in every layer's K and V. path rises and
+// path[i] >= i, so copying in order overwrites nothing that is still needed. Grid: (layers), one thread per 4 bytes of a row.
+__global__ void k_compact_kv(void* const* __restrict__ ck, void* const* __restrict__ cv, const int* __restrict__ win,
+                             const int* __restrict__ d_pos, const int* __restrict__ path, int n, int stride) {
+    const int l = blockIdx.x, off = threadIdx.x * 4, pos0 = *d_pos;
+    if (off >= stride) return;
+    for (int i = 1; i < n; ++i) {
+        if (path[i] == i) continue;
+        const size_t s = static_cast<size_t>(swa_slot(pos0 + path[i], win[l])) * stride + off;
+        const size_t d = static_cast<size_t>(swa_slot(pos0 + i, win[l])) * stride + off;
+        *reinterpret_cast<int*>(static_cast<char*>(ck[l]) + d) = *reinterpret_cast<const int*>(static_cast<const char*>(ck[l]) + s);
+        *reinterpret_cast<int*>(static_cast<char*>(cv[l]) + d) = *reinterpret_cast<const int*>(static_cast<const char*>(cv[l]) + s);
+    }
+}
+__global__ void k_compact_rows(float4* __restrict__ x, const int* __restrict__ path, int n, int row4) {
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e >= row4) return;
+    for (int i = 1; i < n; ++i)
+        if (path[i] != i) x[static_cast<size_t>(i) * row4 + e] = x[static_cast<size_t>(path[i]) * row4 + e];
 }
 
 __global__ void k_f32_to_f16(const float* __restrict__ src, __half* __restrict__ dst, int total) {
