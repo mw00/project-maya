@@ -21129,6 +21129,7 @@ struct LayerGpu {
     ffn_kind   ffn = ffn_kind::none;
     bool       is_mtp = false;
     int64_t    ffn_width = 0;
+    int64_t    fx_n = 0;   // TP: this GPU's slice of the layer's MoE width
     int        gdp_index = -1, sparse_index = -1;
 
     DevMat wq, wk, wv, wo, wgate, ssm_alpha, ssm_beta;
@@ -21228,6 +21229,7 @@ struct TpShard {
     int64_t gdp_v0 = 0, gdp_v = 0;
     int64_t h0 = 0, h_n = 0;
     int64_t fx0 = 0, fx_n = 0;
+    int64_t fx_max = 0;   // the widest MoE slice of any layer here (see tp_lighten)
     int64_t fd0 = 0, fd_n = 0;
     int64_t v0 = 0, v_n = 0;
 };
@@ -22799,10 +22801,16 @@ class cuda_backend final : public backend {
                     sh.gdp_d0 = sh.g0 * K_; sh.gdp_d = sh.g_n * K_;
                     sh.gdp_v0 = sh.g0 * Vh_; sh.gdp_v = sh.g_n * Vh_;
                     sh.h0 = h0v[(size_t) d]; sh.h_n = hnv[(size_t) d];
-                    sh.fx0 = fx0v[(size_t) d]; sh.fx_n = fxnv[(size_t) d];
+                    sh.fx0 = fx0v[(size_t) d]; sh.fx_n = sh.fx_max = fxnv[(size_t) d];
                     sh.fd0 = fd0v[(size_t) d]; sh.fd_n = fdnv[(size_t) d];
                     sh.v0 = v0v[(size_t) d]; sh.v_n = vnv[(size_t) d];
                 }
+                std::vector<double> room((size_t) N_dev, 0.0);
+                for (int d = 0; d < N_dev; ++d) {
+                    const double s_g = G_ > 0 ? (double) gnv[(size_t) d] / (double) G_ : 0.0;
+                    room[(size_t) d] = (double) devs_[(size_t) d].free_bytes - (double) tp_s_gdp * s_g;
+                }
+                tp_lighten(m, fx_align, room);
             } else {
                 std::fprintf(stderr,
                              "nemochonk: TP=%d did not fit, falling back to layer split (fixed_d0=%.2f GiB, sparse_kv=%.2f GiB, repl=%.2f GiB, bud0=%.2f GiB, bud1=%.2f GiB)\n",
@@ -24333,28 +24341,31 @@ class cuda_backend final : public backend {
                             l.ffn_latent_up = upload_mat_dev(t.ffn_latent_up, di, uploaded_vram);
                             try_dense_marlin_repack(l.ffn_latent_down, di, uploaded_vram);
                             try_dense_marlin_repack(l.ffn_latent_up, di, uploaded_vram);
-                            l.ffn_up_shexp = upload_row_slice(t.ffn_up_shexp, di, sh.fx0, sh.fx_n, uploaded_vram);
-                            l.ffn_down_shexp = upload_col_slice(t.ffn_down_shexp, di, sh.fx0, sh.fx_n, uploaded_vram);
+                            const int64_t fx0 = tp_fx_l_.empty() ? sh.fx0 : tp_fx_l_[il][(size_t) di].first;
+                            const int64_t fxn = tp_fx_l_.empty() ? sh.fx_n : tp_fx_l_[il][(size_t) di].second;
+                            l.fx_n = fxn;
+                            l.ffn_up_shexp = upload_row_slice(t.ffn_up_shexp, di, fx0, fxn, uploaded_vram);
+                            l.ffn_down_shexp = upload_col_slice(t.ffn_down_shexp, di, fx0, fxn, uploaded_vram);
                             try_dense_marlin_repack(l.ffn_up_shexp, di, uploaded_vram);
                             try_dense_marlin_repack(l.ffn_down_shexp, di, uploaded_vram);
 
                             // Sharded MXFP4 experts (weighted uneven shard per device)
                             const uint64_t up_rb = row_bytes(t.ffn_up_exps->type, L_);
                             const uint64_t up_st_full = up_rb * (uint64_t) Fx_;
-                            const uint64_t up_st_loc  = up_rb * (uint64_t) sh.fx_n;
+                            const uint64_t up_st_loc  = up_rb * (uint64_t) fxn;
                             cudaSetDevice(devs_[(size_t) di].runtime);
                             uint8_t * p_up = nullptr;
                             NCCK(cudaMalloc(&p_up, (size_t) n_exp_ * up_st_loc));
-                            NCCK(cudaMemcpy2D(p_up, up_st_loc, t.ffn_up_exps->data + (size_t) sh.fx0 * up_rb,
+                            NCCK(cudaMemcpy2D(p_up, up_st_loc, t.ffn_up_exps->data + (size_t) fx0 * up_rb,
                                             up_st_full, up_st_loc, (size_t) n_exp_, cudaMemcpyHostToDevice));
                             allocs_.emplace_back(di, p_up);
                             uploaded_vram += (uint64_t) n_exp_ * up_st_loc;
-                            l.ffn_up_exps = {p_up, t.ffn_up_exps->type, L_, sh.fx_n, up_rb, up_st_loc};
+                            l.ffn_up_exps = {p_up, t.ffn_up_exps->type, L_, fxn, up_rb, up_st_loc};
 
                             const uint64_t dn_rb_full = row_bytes(t.ffn_down_exps->type, Fx_);
-                            const uint64_t dn_rb_loc  = row_bytes(t.ffn_down_exps->type, sh.fx_n);
+                            const uint64_t dn_rb_loc  = row_bytes(t.ffn_down_exps->type, fxn);
                             const uint64_t dn_st_loc  = dn_rb_loc * (uint64_t) L_;
-                            const size_t   dn_off_b   = (size_t) row_bytes(t.ffn_down_exps->type, sh.fx0);
+                            const size_t   dn_off_b   = (size_t) row_bytes(t.ffn_down_exps->type, fx0);
                             uint8_t * p_dn = nullptr;
                             NCCK(cudaMalloc(&p_dn, (size_t) n_exp_ * dn_st_loc));
                             NCCK(cudaMemcpy2D(p_dn, dn_rb_loc, t.ffn_down_exps->data + dn_off_b,
@@ -24362,7 +24373,7 @@ class cuda_backend final : public backend {
                                             cudaMemcpyHostToDevice));
                             allocs_.emplace_back(di, p_dn);
                             uploaded_vram += (uint64_t) n_exp_ * dn_st_loc;
-                            l.ffn_down_exps = {p_dn, t.ffn_down_exps->type, sh.fx_n, L_, dn_rb_loc, dn_st_loc};
+                            l.ffn_down_exps = {p_dn, t.ffn_down_exps->type, fxn, L_, dn_rb_loc, dn_st_loc};
 
                             // Load-time MARLIN repack (TP contiguous shards): transpose each
                             // device shard once into a repitched buffer (slot == eid) and drop
@@ -24371,7 +24382,7 @@ class cuda_backend final : public backend {
                                 uint8_t * nd = nullptr;
                                 uint64_t rep_st = 0;
                                 if (nc_marlin_load_repack_tensor(l.ffn_up_exps.type, p_up, n_exp_, up_st_loc,
-                                                                 (int) L_, (int) sh.fx_n,
+                                                                 (int) L_, (int) fxn,
                                                                  devs_[(size_t) di].runtime, nd, rep_st)) {
                                     uploaded_vram -= (uint64_t) n_exp_ * up_st_loc;
                                     uploaded_vram += (uint64_t) n_exp_ * rep_st;
@@ -24384,7 +24395,7 @@ class cuda_backend final : public backend {
                                 nd = nullptr;
                                 rep_st = 0;
                                 if (nc_marlin_load_repack_tensor(l.ffn_down_exps.type, p_dn, n_exp_, dn_st_loc,
-                                                                 (int) sh.fx_n, (int) L_,
+                                                                 (int) fxn, (int) L_,
                                                                  devs_[(size_t) di].runtime, nd, rep_st)) {
                                     uploaded_vram -= (uint64_t) n_exp_ * dn_st_loc;
                                     uploaded_vram += (uint64_t) n_exp_ * rep_st;
@@ -25555,7 +25566,7 @@ class cuda_backend final : public backend {
             const int64_t gv_w = tp_ ? d.sh.gdp_v : GdpV_;
             const int64_t ch_w = tp_ ? (4 * d.sh.gdp_d + 3 * d.sh.gdp_v) : (int64_t) hp.gdp_channels();
             const int64_t h_w  = tp_ ? d.sh.h_n : H_;
-            const int64_t fx_w = tp_ ? d.sh.fx_n : Fx_;
+            const int64_t fx_w = tp_ ? d.sh.fx_max : Fx_;
             const int64_t fd_w = tp_ ? d.sh.fd_n : (int64_t) Fdense_;
             const size_t qkv_sz     = (size_t) std::max<int64_t>({ch_w, h_w * D_, h_w * Vd_, 2 * E_, 1});
             const size_t buf_sz     = (size_t) std::max<int64_t>({fd_w, fx_w, (int64_t) k_ * L_, 1});
@@ -25961,7 +25972,7 @@ class cuda_backend final : public backend {
             const int64_t gv_w  = tp_ ? d.sh.gdp_v : GdpV_;
             const int64_t ch_w  = tp_ ? (4 * d.sh.gdp_d + 3 * d.sh.gdp_v) : (int64_t) hp.gdp_channels();
             const int64_t h_w   = tp_ ? d.sh.h_n : H_;
-            const int64_t fx_w  = tp_ ? d.sh.fx_n : Fx_;
+            const int64_t fx_w  = tp_ ? d.sh.fx_max : Fx_;
             const int64_t fd_w  = tp_ ? d.sh.fd_n : (int64_t) Fdense_;
             const size_t qkv_sz = (size_t) std::max<int64_t>({ch_w, h_w * D_, h_w * Vd_, 2 * E_, 1});
             const size_t buf_sz = (size_t) std::max<int64_t>({fd_w, fx_w, (int64_t) k_ * L_, 1});
@@ -31734,6 +31745,70 @@ class cuda_backend final : public backend {
         if (mtp_) { rebalance_layer(mtp_layer_); }
     }
     std::vector<double> tp_w_;
+    // [layer][gpu] = {first row, rows} of the MoE width when MAYA_NC_TP_LIGHT moved some; empty = sh.fx0/fx_n everywhere.
+    std::vector<std::vector<std::pair<int64_t, int64_t>>> tp_fx_l_;
+
+    // MAYA_NC_TP_LIGHT="<gpu>:<GiB>": keep that much more of one TP GPU free by moving MoE slices to the others.
+    // A slice is one aligned block of the MoE width of ONE layer: moving a share of every layer at once would be far too
+    // coarse (256 of 4096 is 2.2 GiB on the 95B). The MTP block gives first, as many slices as it has but one, because
+    // it only runs while a sequence drafts; then trunk layers spread over the depth give one slice each, so no layer
+    // waits for more than one extra slice. Each slice goes to the GPU with the most room.
+    void tp_lighten(const model & m, int64_t align, std::vector<double> room) {
+        const char * ev = std::getenv("MAYA_NC_TP_LIGHT");
+        if (ev == nullptr || *ev == '\0' || Fx_ <= 0 || align <= 0) { return; }
+        int    g   = -1;
+        double gib = 0.0;
+        if (std::sscanf(ev, "%d:%lf", &g, &gib) != 2 || g < 0 || g >= tp_n_ || !(gib > 0.0)) {
+            throw error("MAYA_NC_TP_LIGHT must be <gpu>:<GiB>, for example 3:1.1");
+        }
+        const int64_t units = Fx_ / align;
+        std::vector<std::vector<int64_t>> u(m.layers.size(), std::vector<int64_t>((size_t) tp_n_, 0));
+        std::vector<double> slice(m.layers.size(), 0.0);
+        std::vector<size_t> trunk;
+        for (size_t il = 0; il < m.layers.size(); ++il) {
+            for (int d = 0; d < tp_n_; ++d) { u[il][(size_t) d] = devs_[(size_t) d].sh.fx_n / align; }
+            const layer_tensors & t = m.layers[il];
+            if (t.ffn != ffn_kind::moe || (t.is_mtp && !mtp_)) { continue; }
+            slice[il] = (double) (t.ffn_up_exps->nbytes + t.ffn_down_exps->nbytes + t.ffn_up_shexp->nbytes +
+                                  t.ffn_down_shexp->nbytes) / (double) units;
+            if (!t.is_mtp) { trunk.push_back(il); }
+        }
+        double     left = gib * (double) (1ull << 30), moved = 0.0;
+        int        n_mtp = 0, n_trunk = 0;
+        const auto give = [&](size_t il) {
+            size_t to = (size_t) (g == 0 ? 1 : 0);
+            for (int d = 0; d < tp_n_; ++d) {
+                if (d != g && room[(size_t) d] > room[to]) { to = (size_t) d; }
+            }
+            --u[il][(size_t) g];
+            ++u[il][to];
+            room[to] -= slice[il];
+            left -= slice[il];
+            moved += slice[il];
+        };
+        for (size_t il = 0; il < m.layers.size(); ++il) {
+            while (m.layers[il].is_mtp && slice[il] > 0.0 && left > 0.0 && u[il][(size_t) g] > 1) { give(il); ++n_mtp; }
+        }
+        if (left > 0.0 && !trunk.empty() && devs_[(size_t) g].sh.fx_n > align) {
+            double mean = 0.0;
+            for (size_t il : trunk) { mean += slice[il]; }
+            mean /= (double) trunk.size();
+            const size_t want = std::min(trunk.size(), (size_t) std::ceil(left / std::max(1.0, mean)));
+            for (size_t k = 0; k < want; ++k) { give(trunk[(2 * k + 1) * trunk.size() / (2 * want)]); ++n_trunk; }
+        }
+        tp_fx_l_.assign(m.layers.size(), std::vector<std::pair<int64_t, int64_t>>((size_t) tp_n_));
+        for (size_t il = 0; il < m.layers.size(); ++il) {
+            int64_t at = 0;
+            for (int d = 0; d < tp_n_; ++d) {
+                const int64_t n = u[il][(size_t) d] * align;
+                tp_fx_l_[il][(size_t) d] = {at, n};
+                at += n;
+                devs_[(size_t) d].sh.fx_max = std::max(devs_[(size_t) d].sh.fx_max, n);
+            }
+        }
+        std::fprintf(stderr, "nemochonk: GPU%d lightened by %.2f GiB (%d MoE slices of the MTP block, 1 slice of %d layers)\n",
+                     g, moved / (double) (1ull << 30), n_mtp, n_trunk);
+    }
     TpArBuf ar_buf_{};
     uint32_t ar_seq_base_ = 0;
     size_t   ar_mapped_cap_ = 0;
@@ -41817,7 +41892,7 @@ class cuda_backend final : public backend {
     }
 
     void run_moe_routed_tp_dev(int di, LayerGpu & l, Workspace & w, int T, cudaStream_t st) {
-        const int64_t fx_loc = devs_[(size_t) di].sh.fx_n;
+        const int64_t fx_loc = l.fx_n;
         bool fused_rl = false;
         if (T <= 8 && l.ffn_gate_inp.type == T_BF16 && l.ffn_latent_down.type == T_BF16) {
             Bf16Proj6 p{};
@@ -42201,7 +42276,7 @@ class cuda_backend final : public backend {
 
     void run_moe_shexp_slice_tp_dev(int di, LayerGpu & l, Workspace & w, int t0, int tn, cudaStream_t st) {
         if (tn <= 0) { return; }
-        const int64_t fx_loc = devs_[(size_t) di].sh.fx_n;
+        const int64_t fx_loc = l.fx_n;
         launch_bf16_up_down_pair(w, l.ffn_up_shexp, l.ffn_down_shexp,
                                  w.ffn_in + (size_t) t0 * (size_t) E_,
                                  w.ffn_out + (size_t) t0 * (size_t) E_, (int) fx_loc, tn, st);
