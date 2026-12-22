@@ -561,6 +561,67 @@ class StableToolOrder(unittest.TestCase):
         self.assertEqual(self.names(oa(one, two)), ["nsx::probe", "plain"])
         self.assertEqual(self.names(oa(two, one)), ["nsx::probe", "plain"])
 
+    def test_deepseek_malformed_content_does_not_crash_the_encoder(self):
+        # check_messages checks the message is a dict but not its content's shape; the deepseek branch
+        # skipped _parts_of's normalization, and malformed content reached the reference encoder's
+        # .get/.len as AttributeError/TypeError.  The shapes below (openai and anthropic, media and a
+        # nested tool_result included) are normalized, and the reference encoder takes them.
+        from serve.ds41_encoding import encode_messages
+        from serve.frontend import anthropic_to_messages, openai_to_messages
+
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+        malformed = (["hi"], [["hi"]], 123, 1.5, True, {"a": 1},
+                     [{"type": "text", "text": 123}], [{"type": "text", "text": None}],
+                     [{"type": "text", "text": {"a": 1}}],
+                     [image, {"type": "text", "text": 123}],
+                     [{"type": "tool_result", "tool_use_id": "t", "content": [{"type": "text", "text": 123}]}],
+                     [{"type": "tool_result", "tool_use_id": "t", "content": ["hi"]}])
+        for bad in malformed:
+            for conv in (openai_to_messages, anthropic_to_messages):
+                msgs, _, _ = conv({"messages": [{"role": "user", "content": bad}]}, deepseek=True)
+                encode_messages(msgs, thinking_mode="chat")     # must not raise
+        # legit shapes are untouched
+        msgs, _, _ = openai_to_messages({"messages": [{"role": "user", "content": "plain"}]}, deepseek=True)
+        self.assertEqual(msgs[0]["content"], "plain")
+        msgs, _, _ = openai_to_messages(
+            {"messages": [{"role": "user", "content": [{"type": "text", "text": "part"}]}]}, deepseek=True)
+        self.assertEqual(msgs[0]["content"], [{"type": "text", "text": "part"}])
+        msgs, _, _ = openai_to_messages({"messages": [{"role": "user", "content": None}]}, deepseek=True)
+        self.assertEqual(msgs[0]["content"], "")
+        msgs, _, _ = anthropic_to_messages(
+            {"messages": [{"role": "user", "content": [{"type": "text", "text": "part"}]}]}, deepseek=True)
+        encode_messages(msgs, thinking_mode="chat")
+
+    def test_anthropic_malformed_content_all_roles_and_templates(self):
+        # #022: the same malformed shapes on anthropic_to_messages' other branches - non-deepseek and
+        # assistant/tool roles, plus a malformed system list - must normalize instead of reaching .get/.join.
+        from serve.frontend import anthropic_to_messages
+        from serve.ds41_encoding import encode_messages
+        malformed = (["hi"], [["hi"]], 123, 1.5, True, {"a": 1},
+                     [{"type": "text", "text": 123}], [{"type": "text", "text": None}],
+                     [{"type": "thinking", "thinking": 123}],
+                     [{"type": "tool_result", "tool_use_id": "t", "content": 123}],
+                     [{"type": "tool_result", "tool_use_id": "t", "content": ["hi"]}])
+        for bad in malformed:
+            for deepseek in (False, True):
+                for role in ("user", "assistant"):
+                    with self.subTest(bad=bad, deepseek=deepseek, role=role):
+                        req = {"messages": [{"role": "user", "content": "hi"},
+                                            {"role": role, "content": bad}]}
+                        msgs, _, _ = anthropic_to_messages(req, deepseek=deepseek)
+                        if deepseek:
+                            encode_messages(msgs, thinking_mode="chat")     # the encoder takes every normalized shape
+                        for msg in msgs:
+                            if isinstance(msg.get("content"), list):
+                                self.assertTrue(all(isinstance(part, dict) for part in msg["content"]))
+                            if isinstance(msg.get("content_blocks"), list):
+                                self.assertTrue(all(isinstance(part, dict) for part in msg["content_blocks"]))
+                            if msg.get("role") != "tool":
+                                self.assertIsInstance(msg.get("content", ""), str)
+        msgs, _, _ = anthropic_to_messages({"system": [{"type": "text", "text": 123}, "junk"],
+                                            "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual((msgs[0]["role"], msgs[0]["content"]), ("system", "123"))
+
 
 class ClientShapes(unittest.TestCase):
     """What real clients send: Claude Code posts /v1/messages?beta=true (issue #55) and puts hook context into the
