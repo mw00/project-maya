@@ -149,7 +149,8 @@ struct vision_options {
     // build does): the same operations with the engine's GEMMs, the rows equal to the CPU tower's to float noise. When the
     // runner says no (no runner, no usable GPU, a weight type it does not read, too little free VRAM), the CPU tower runs and
     // vision_output::gpu_error says why. Never with set_dump or set_gelu_hook (those are the CPU tower's).
-    bool     gpu           = true;
+    bool     gpu           = false;
+    bool     gpu_required  = false;         // when GPU vision is requested, report failure instead of running the CPU tower
     int      gpu_device    = -1;            // the CUDA device; -1: the thread's current one (the text model's)
     uint64_t gpu_keep_free = 512ull << 20;  // VRAM an encode leaves free for other programs (the engine's reserve);
                                             // with less free than the tower needs above it, the CPU tower runs

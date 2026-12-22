@@ -146,19 +146,25 @@ Every main file carries the model's MTP block (`blk.40`), and Maya also hosts th
 `mmproj-F16.gguf` (0.9 GB) is the default vision file: Volta has no BF16 arithmetic, and F32 (1.8 GB) doubles the size for no
 gain (plan section 6, D9). `BF16`, `F32` and `off` are offered too (`--qwen4moe-vision`, `--no-vision`). All backends accept pictures with `--mmproj`.
 
-With the CUDA backend, `MAYA_Q4_VISION_GPU=on` (or the engine option `--vision-gpu on`; off by default) runs the patch embedding, transformer blocks and merger on
-the first selected NVIDIA GPU. Resizing and input preparation stay on the CPU. The tower streams the weights in
-chunks and releases its working buffers after each picture. A CUDA stream is reused. Every matmul uses the
-engine's own GEMM: the FP22 tensor-core path where the GPU has one (Volta and newer), else the canonical one.
-`MAYA_Q4_VISION_GEMM=canonical` forces the canonical GEMM (slower; for comparisons).
+With the CUDA or HIP backend, `MAYA_Q4_VISION_GPU=on` (or the engine option `--vision-gpu on`; off by default) runs the patch embedding, transformer blocks and merger on
+the first selected GPU. In serving, this is the text backend's effective selection (including automatic selection
+when `--gpus` is omitted), not necessarily device 0; explicit `--gpus` order is preserved. Standalone
+`--encode-image`, which does not load a text backend, uses the first `--gpus` device or device 0 if omitted.
+Resizing and input preparation stay on the CPU. The tower streams the weights in
+chunks and releases its working buffers after each picture, reusing a device stream. Every matmul uses the
+engine's own GEMM. CUDA defaults to FP22 where supported; HIP defaults to the canonical GEMM.
+`MAYA_Q4_VISION_GEMM=fp22` explicitly opts into FP22 on supported HIP WMMA hardware.
+For serving with GPU vision enabled, `MAYA_Q4_VISION_GPU_REQUIRED=1` rejects an image if the tower cannot run on the GPU
+instead of silently encoding it on the CPU. The Monitor reports the last image's actual encoding device.
+Resizing and input preparation still run on the CPU.
 The engine sizes the attention tile from free VRAM after allowing for `--reserve-gb` (default 512 MiB).
 If even the smallest tile will not fit, the same picture is encoded on the CPU. The next picture can use the GPU.
 The engine log gives the device for each new picture and the reason for a fallback. Check that line for the
 actual device; the startup message only describes the configured preference.
 
-For CPU, HIP, SYCL and `--repeatable`, the tower runs on the CPU, and on CUDA too unless the switch is on. That is the default because
+For CPU, SYCL, Metal and `--repeatable`, the tower stays on the CPU. CUDA and HIP also use CPU vision unless explicitly enabled.
 FP32 products are accumulated in a different order on the GPU and rounding can change the rows and generated text.
-On an RTX 3090 a 1024 x 1024 picture takes about 0.9 s on the GPU instead of 75 s on six CPU threads.
+Real-projector numerical parity, before/after timing and peak-VRAM measurements still need hardware validation for this branch.
 For a standalone check, use `--encode-image` with the same projector, image and size twice, once with each setting.
 See [picture switches](qwen4moe/SWITCHES.md#pictures) and `q4_test_vision` for the CPU/GPU comparison.
 

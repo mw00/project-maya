@@ -1313,6 +1313,19 @@ class NoRoomOrNoToken(unittest.TestCase):
                 engine_token(bad)
 
 
+class VisionDeviceNotes(unittest.TestCase):
+    def test_only_actual_encode_device_updates_status(self):
+        from serve.server import StrataEngine
+        engine = StrataEngine.__new__(StrataEngine)
+        engine.info = {"vision_on": "gpu"}
+        engine._vision_device_note("NOTE vision-device cpu")
+        self.assertEqual(engine.info["vision_last_device"], "cpu")
+        engine._vision_device_note("NOTE vision-device bogus")
+        self.assertEqual(engine.info["vision_last_device"], "cpu")
+        engine._vision_device_note("NOTE vision-device gpu")
+        self.assertEqual(engine.info["vision_last_device"], "gpu")
+
+
 class EngineDeath(unittest.TestCase):
     """Issue #27: a dead engine is an error (not "length"), and the next request starts it again."""
 

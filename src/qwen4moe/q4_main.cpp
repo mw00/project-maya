@@ -443,9 +443,9 @@ const char * const USAGE =
     "  --size WxH               with --encode-image: a raw RGB file's width and height\n"
     "  --mmproj FILE            the model's vision projector (clip.*, qwen3vl_merger): pictures in a chat with --serve,\n"
     "                           or one picture through the tower alone with --encode-image\n"
-    "  --vision-gpu on|off      the tower's patch embedding, blocks and merger on the GPU (CUDA builds; default off, or\n"
+    "  --vision-gpu on|off      the tower's patch embedding, blocks and merger on the GPU (CUDA/HIP builds; default off, or\n"
     "                           MAYA_Q4_VISION_GPU=on|off; the rows differ from the CPU tower's by float rounding).\n"
-    "                           --repeatable and an explicit non-CUDA backend keep the tower on the CPU. Otherwise:\n"
+    "                           --repeatable and an explicit backend other than CUDA or HIP keep the tower on the CPU. Otherwise:\n"
     "                           the same operations with the engine's GEMMs, VRAM taken only while a picture is read;\n"
     "                           the CPU tower runs when the GPU cannot (a weight type it lacks, or less free VRAM than\n"
     "                           it needs on top of the reserve the engine leaves for other programs, --reserve-gb)\n"
@@ -1117,7 +1117,7 @@ int run(int argc, char ** argv) {
             return q4::check::main_check_file(argc, argv);  // plan 8.0: reads headers only, loads no model
         }
     }
-#if defined(Q4_WITH_CUDA)
+#if defined(Q4_WITH_CUDA) || defined(Q4_WITH_HIP)
     q4::register_vision_gpu();  // the vision tower's GPU runner (gpu/q4g_vision.cu); --vision-gpu off skips it
 #endif
     args              a;
@@ -1361,10 +1361,14 @@ int run(int argc, char ** argv) {
             eo.height     = (int32_t) a.enc_height;
             eo.dump_image = a.dump_image;
             eo.n_threads  = threads;
-            eo.vision_gpu = a.vision_gpu && !a.repeatable && (!a.backend_given || a.backend == "cuda") &&
+            eo.vision_gpu = a.vision_gpu && !a.repeatable && (!a.backend_given || a.backend == "cuda" || a.backend == "hip") &&
                             q4::vision_gpu() != nullptr;
             eo.vision_device = a.gpus_wanted.empty() ? 0 : a.gpus_wanted.front();
-            if (a.vram_gb > 0.0) {
+            // Standalone uses the first requested GPU (0 when omitted), with the first engine-order reserve.
+            // Unlike scalar 0 (the backend default), a zero list entry explicitly leaves no reserve.
+            if (!a.vram_gb_each.empty()) {
+                eo.keep_free = (uint64_t) (a.vram_gb_each.front() * (double) (1u << 30));
+            } else if (a.vram_gb > 0.0) {
                 eo.keep_free = (uint64_t) (a.vram_gb * (double) (1u << 30));
             }
             const q4::encode_image_result r = q4::run_encode_image(eo);
@@ -1412,6 +1416,9 @@ int run(int argc, char ** argv) {
 #else
     const std::string gpu_name;
 #endif
+    // The final backend construction also selects the serving vision device; auto-selection may exclude GPU 0.
+    int vision_device = 0;
+    uint64_t vision_keep_free = a.vram_gb > 0.0 ? (uint64_t) (a.vram_gb * (double) (1u << 30)) : (512ull << 20);
     // the GPU backend of this build (q4_dev.h), or the CPU reference
     const auto make_backend = [&](const q4::model & mm, int th, int64_t n_ctx, bool mtp, bool with_win = true) {
 #if defined(Q4_WITH_CUDA) || defined(Q4_WITH_HIP) || defined(Q4_WITH_SYCL) || defined(Q4_WITH_METAL)
@@ -1465,6 +1472,10 @@ int run(int argc, char ** argv) {
             if (g.kv_resident && g.kv_host_register) g.cal_model += ":register";
             g.cal_engine    = q4::engine_version();
             g.cal_remeasure = a.recalibrate;
+            // An empty list means every device, starting at 0; otherwise preserve the effective device order.
+            vision_device = g.devices.empty() ? 0 : g.devices.front();
+            // Per-card reserves follow engine order, not physical GPU ids; zero is an explicit reserve.
+            vision_keep_free = q4_reserve_for_device(g.vram_reserve, g.vram_reserve_each, 0);
             return q4::make_gpu_backend(mm, g);
         }
 #endif
@@ -2115,11 +2126,18 @@ int run(int argc, char ** argv) {
             so.vision_min_pixels = mh.image_min_pixels;
             so.vision_max_pixels = mh.image_max_pixels;
             so.vision_threads    = threads;
-            so.vision_gpu = a.vision_gpu && !a.repeatable && a.backend == "cuda" && q4::vision_gpu() != nullptr;
-            so.vision_device = a.gpus_wanted.empty() ? 0 : a.gpus_wanted.front();
-            // the tower never takes the room the backend leaves free for the desktop and other programs: --reserve-gb,
-            // or the backend's default reserve (q4_dev.h gpu_backend_options::vram_reserve, 512 MiB)
-            so.vision_keep_free  = a.vram_gb > 0.0 ? (uint64_t) (a.vram_gb * (double) (1u << 30)) : (512ull << 20);
+            so.vision_gpu = a.vision_gpu && !a.repeatable && (a.backend == "cuda" || a.backend == "hip") &&
+                            q4::vision_gpu() != nullptr;
+            so.vision_device = vision_device;
+            // Default to the text backend's desktop reserve (--reserve-gb, otherwise 512 MiB).
+            // The explicit serving-only override below can spend part of that reserve.
+            so.vision_keep_free = vision_keep_free;
+            // A transient encode may use part of the text planner's reserve. The GPU runner
+            // checks actual free VRAM and releases its arena before text prefill begins.
+            const int64_t vision_free_mib = env_i64("MAYA_Q4_VISION_KEEP_FREE_MIB", 64, 65536, 0);
+            if (vision_free_mib > 0) {
+                so.vision_keep_free = (uint64_t) vision_free_mib << 20;
+            }
             const auto id_of = [&](const char * text) -> int32_t {
                 for (size_t i = 0; i < vf.tokens.size(); ++i) {
                     if (vf.tokens[i] == text) {

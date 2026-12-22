@@ -1671,6 +1671,8 @@ struct serve_session::impl {
             vision_options vo;
             vo.n_threads = opt.vision_threads > 0 ? opt.vision_threads : be.info().n_threads;
             vo.gpu       = opt.vision_gpu;
+            const char * required = std::getenv("MAYA_Q4_VISION_GPU_REQUIRED");
+            vo.gpu_required = required && std::string(required) == "1";
             vo.gpu_device = opt.vision_device;
             vo.gpu_keep_free = opt.vision_keep_free;
             tower_.reset(new vision_tower(*opt.vision_proj, vo));
@@ -1727,6 +1729,7 @@ struct serve_session::impl {
         if (!out->gpu_error.empty()) {
             say("maya-qwen4moe: vision: read on the CPU: " + out->gpu_error);
         }
+        emit(out->on == "cpu" ? "NOTE vision-device cpu\n" : "NOTE vision-device gpu\n");
         return out;
     }
 

@@ -498,6 +498,25 @@ int main() {
         CHECK(!run_gpu(bad, in, a, err, rep));
         CHECK(err.find("weight type") != std::string::npos);
     }
+    // A STOP between blocks must abort, not silently finish or trigger CPU retry.
+    {
+        const tower T = make_tower(5, q4::T_F32, false, true);
+        const inputs in = make_inputs(6, T, 16, false);
+        const auto m = model_of(T);
+        vecf out((size_t) (in.N / 4 * T.O), -123.0f);
+        int checks = 0;
+        std::function<bool()> stop = [&]() { return ++checks >= 2; };
+        q4::vision_gpu_job job;
+        job.N = in.N; job.R = in.N / 4;
+        job.cols0 = in.cols0.data(); job.cols1 = in.cols1.data();
+        job.pe = in.pe.data(); job.rope = in.rope.data(); job.out = out.data();
+        job.cancel = &stop;
+        std::string err;
+        q4::vision_gpu_report report;
+        CHECK(!q4::vision_gpu()(m, job, -1, err, report));
+        CHECK(report.stopped && checks == 2);
+        CHECK(std::all_of(out.begin(), out.end(), [](float x) { return x == -123.0f; }));
+    }
     std::printf("vision_gpu: %d cases\n", cases);
     if (g_fail != 0) {
         std::fprintf(stderr, "test_vision_gpu: %d check(s) failed\n", g_fail);

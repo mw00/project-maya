@@ -4,7 +4,7 @@
 // gpu/q4g_vision.cu - the vision tower's GPU runner (q4_vision_gpu.h): the patch embedding, the blocks and the merger
 // of the Qwen3-VL tower on CUDA, HIP and the CPU emulation, with the same operations as the CPU tower (q4_vision.cpp,
 // plan 3.1b) in the same order. The row kernels are gpu/q4k_vision.h's; every matmul is the engine's own GEMM.
-//   - Matmuls: q4g_gemm_tc in its FP22 form where the device has it (q4g_gemm_tc_supported: CUDA sm_70+, HIP with
+//   - Matmuls: q4g_gemm_tc in its FP22 form where selected and supported (CUDA sm_70+, HIP with
 //     WMMA): each activation splits into a high and a low F16 (the F32 weights and BF16 too), the products accumulate in
 //     FP32, F(1e-5) against the FP32 GEMM. Elsewhere, and with MAYA_Q4_VISION_GEMM=canonical, the canonical q4g_gemm
 //     (class B: the emulation's bits). F16 weights meet F32 activations either way, as in the CPU tower.
@@ -117,11 +117,17 @@ size_t elem_size(uint32_t type) {
     }
 }
 
-// MAYA_Q4_VISION_GEMM: auto (the default: FP22 where the device has it), fp22 (the same), canonical (q4g_gemm)
+// MAYA_Q4_VISION_GEMM: auto (CUDA: FP22 if available; HIP: canonical), fp22, or canonical (q4g_gemm)
 bool canonical_wanted() {
     static const bool c = [] {
         const char * e = std::getenv("MAYA_Q4_VISION_GEMM");
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+        // FP22 passed the synthetic fixtures, but the shipped BF16 tower showed a larger
+        // deviation from the CPU path on gfx1100. Keep it an explicit experiment on HIP.
+        return e == nullptr || std::strcmp(e, "fp22") != 0;
+#else
         return e != nullptr && std::strcmp(e, "canonical") == 0;
+#endif
     }();
     return c;
 }
@@ -269,6 +275,8 @@ bool vision_run(const q4::vision_gpu_model & m, const q4::vision_gpu_job & job, 
     std::unique_lock<std::mutex> lock;
     q4g_stream_t                 active_stream = nullptr;
     int                          prev          = -1;
+    rep = {};
+    err.clear();
     try {
         {
             const q4g_error_t e = Q4G(GetDevice)(&prev);
@@ -509,9 +517,21 @@ bool vision_run(const q4::vision_gpu_model & m, const q4::vision_gpu_job & job, 
             layer_norm(cur, cur, N, d_pre_w, d_pre_b, "pre-LayerNorm");
         }
 
+        // Poll at completed layer boundaries, as the CPU tower does. A cancelled GPU
+        // encode must not restart on the CPU; arena cleanup drains this private stream.
+        const auto check_cancel = [&]() {
+            if (job.cancel && *job.cancel) {
+                ck(Q4G(StreamSynchronize)(st), "vision cancel boundary");
+                if ((*job.cancel)()) {
+                    rep.stopped = true;
+                    throw vg_error("the picture read was stopped");
+                }
+            }
+        };
         // --- the blocks -----------------------------------------------------------------------------------------------
         const float scale = 1.0f / std::sqrt((float) D);
         for (const q4::vision_gpu_layer & L : m.layers) {
+            check_cancel();
             const float * ln1_w  = up_vec(vec, L.ln1_w, E);
             const float * ln1_b  = up_vec(vec + E, L.ln1_b, E);
             const float * o_b    = up_vec(vec + 2 * E, L.o_b, E);
@@ -597,6 +617,7 @@ bool vision_run(const q4::vision_gpu_model & m, const q4::vision_gpu_job & job, 
             vadd(cur, tmp, nullptr, down_b, cur, N, E, q4_vgelu_none, nullptr, "ffn residual");
         }
 
+        check_cancel();
         // --- the merger: LayerNorm per patch, 2x2 windows as rows of 4E, mm.0, GELU, mm.2 -----------------------------
         if (d_post_w != nullptr || d_post_b != nullptr) {
             layer_norm(cur, cur, N, d_post_w, d_post_b, "post-LayerNorm");

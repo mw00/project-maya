@@ -1049,6 +1049,7 @@ vision_output vision_tower::impl::run(const rgb_image & f0, const rgb_image & f1
             job.rope  = rope.data();
             job.out   = out.embd.data();
             job.keep_free = opt.gpu_keep_free;
+            job.cancel = cancel;
             vision_gpu_report rep;
             if (fn(gpu_model(), job, opt.gpu_device, gpu_error, rep)) {
                 out.on       = rep.device.empty() ? std::string("gpu") : rep.device;
@@ -1057,9 +1058,16 @@ vision_output vision_tower::impl::run(const rgb_image & f0, const rgb_image & f1
                 vision_text_positions(nx, ny, p0, out.pos.data());
                 return out;
             }
+            if (rep.stopped) {
+                throw vision_stopped();
+            }
         }
     }
 
+    if (opt.gpu && opt.gpu_required) {
+        throw error("GPU vision required: " + (gpu_error.empty() ? std::string("GPU runner unavailable in this mode")
+                                                               : gpu_error));
+    }
     vecf cur((size_t) (N * E));
     {
         const float * c0 = cols[0].data();

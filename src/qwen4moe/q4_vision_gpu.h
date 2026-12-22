@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0
 // Project Maya - qwen4moe
 //
 // The vision tower's blocks and merger on a GPU (a local addition to plan 4.9): q4_vision.cpp prepares a picture on the
@@ -16,6 +17,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -63,16 +65,19 @@ struct vision_gpu_job {
     const float * pe    = nullptr;  // N rows of E: the position embeddings for this patch grid
     const float * rope  = nullptr;  // N rows of d_head: (cos, sin) pairs, as vision_rope_cache writes them
     float *       out   = nullptr;  // R rows of mm2.n_out
+    const std::function<bool()> * cancel = nullptr;  // stop between transformer blocks; synchronous lifetime
     uint64_t      keep_free = 512ull << 20;  // VRAM the encode must leave free (the engine's reserve, --reserve-gb)
 };
 
 struct vision_gpu_report {
+    bool        stopped = false;  // caller must propagate cancellation, not retry on the CPU
     std::string device;    // e.g. "NVIDIA GeForce RTX 3090"
     std::string gemm;      // the matmul path: "fp22" (the tensor-core GEMM) or "canonical" (q4g_gemm)
     uint64_t    vram = 0;  // the device bytes it took (freed again before it returned)
 };
 
-// true: job.out holds the rows. false: err says why, nothing was written, and the CPU tower should run instead.
+// true: job.out holds the rows. false: err says why; retry on CPU unless rep.stopped is true.
+// A stopped encode must propagate cancellation without CPU retry.
 using vision_gpu_fn = bool (*)(const vision_gpu_model & m, const vision_gpu_job & job, int device, std::string & err,
                                vision_gpu_report & rep);
 
@@ -80,8 +85,8 @@ using vision_gpu_fn = bool (*)(const vision_gpu_model & m, const vision_gpu_job 
 void          set_vision_gpu(vision_gpu_fn fn);
 vision_gpu_fn vision_gpu();
 
-// gpu/q4g_vision.cu: sets the runner (defined in the GPU builds and the emulation only; q4_main.cpp calls it in the CUDA
-// build, the HIP build compiles the runner but leaves it unregistered until it is measured on AMD hardware)
+// gpu/q4g_vision.cu: sets the runner (defined in CUDA/HIP builds and emulation;
+// q4_main.cpp registers it on CUDA and HIP).
 void register_vision_gpu();
 
 }  // namespace q4

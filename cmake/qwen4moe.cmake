@@ -723,6 +723,20 @@ if(MAYA_QWEN4MOE)
       add_test(NAME q4_${_n} COMMAND q4_${_n} WORKING_DIRECTORY "${_q4_root}")
       set_tests_properties(q4_${_n} PROPERTIES SKIP_RETURN_CODE 77)  # (a test whose models are absent)
     endforeach()
+    # Exercise the actual CLI's device selection and vision handoff without GPU libraries or allocations.
+    if(NOT _q4_backend_libs)
+      foreach(_kind CUDA HIP SYCL METAL)
+        string(TOLOWER "${_kind}" _kind_lower)
+        set(_tg q4_test_vision_device_${_kind_lower})
+        add_executable(${_tg} "${_q4_root}/tests/qwen4moe/cli/vision_device.cpp")
+        target_include_directories(${_tg} PRIVATE "${_q4_gen}")
+        target_compile_definitions(${_tg} PRIVATE Q4_WITH_${_kind}=1)
+        target_link_libraries(${_tg} PRIVATE q4_core)
+        set_target_properties(${_tg} PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+        add_test(NAME ${_tg} COMMAND ${_tg} WORKING_DIRECTORY "${_q4_root}")
+        set_tests_properties(${_tg} PROPERTIES SKIP_RETURN_CODE 77)
+      endforeach()
+    endif()
     # the conversation cache's tests (test_convo: the state, restore points, kept conversations and the file;
     # test_serve: the prompt path of the protocol loop) again under AddressSanitizer, registered as
     # q4_test_<name>_asan.  Q4_KEEP_SANITIZE=ON needs a compiler whose runtime has it (GCC, Clang).  The code under

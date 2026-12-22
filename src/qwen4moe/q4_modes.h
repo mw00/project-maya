@@ -215,7 +215,7 @@ struct encode_image_options {
     std::string dump_image;       // the rows: nx * ny rows of n_embd float32, little endian ("" none)
     int         n_threads = 0;    // 0: std::thread::hardware_concurrency()
     int         vision_device = 0;  // first selected CUDA device
-    bool        vision_gpu = true;  // the GPU runner when the build has one (--vision-gpu on|off)
+    bool        vision_gpu = false;  // the GPU runner when the build has one (--vision-gpu on|off)
     uint64_t    keep_free  = 512ull << 20;  // VRAM the GPU runner leaves free (--reserve-gb)
 };
 
