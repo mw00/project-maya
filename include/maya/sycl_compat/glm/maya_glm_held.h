@@ -22,6 +22,23 @@
 // something else - the allocation is the runtime's own, as before, and the engine says so once.
 // MAYA_GLM_INTEL_HELD=0 turns it off.  (tools/intel_src_pass.py, LINE_PATCH: the tier's piece; maya_glm_sycl.h:
 // tier_alloc, tier_free.  tests/sycl_held_memory.cpp.)
+// A piece comes whole in huge pages or the load asks for it.  A small page the export holds is the kernel's background
+// compactor's to take in each of its runs while no block is free.  Measured on a 62 GB host (2026-12-22): with the last
+// 5.1 GB of one part's tier in small pages, those pages were taken in each of the compactor's runs and that part's half
+// of a prompt was held for 2.5 to 5.9 s after each, its helper program idle for want of the lead's rows; with the other
+// part's tier whole, no page of it was taken and its half was never held; with the tier whole in both, no page was
+// taken and nothing was held.  So: the file of a piece is a whole number of 2 MiB, mapped at a boundary of one; what the
+// write left small - a page that found no free block of 2 MiB - is asked for by MADV_COLLAPSE before the export holds it,
+// and the pages read so far are given back before each piece is written (posix_fadvise DONTNEED on the files held open
+// for reading only) and again where the first pass of the ask is refused.  Those steps are not enough on their own, and
+// the size of the tier is why: a host's free memory is not all in blocks.  Measured on the 62 GB host (2026-12-22, the
+// tier as the engine sized it, 46 GB): 51 GB free and 41 GiB of them in blocks at the burst; the ask alone left 3.7 GiB
+// small, the ask and the give-back together 2.3 to 3.5 GiB, and a tail of any of those sizes held the half (one to five
+// holds in 336 calls).  So held_budget() holds the tier's budget to the free blocks less 2 GiB.  With it (gdtr29, the
+// engine `ff456a6290f1`): a budget of 46.20 GB held to 37.38 GB, the host having 39.4 GiB in free blocks; both tiers
+// whole in four pieces, no page taken in 374 passes, and no call of 336 held.
+// MAYA_GLM_INTEL_COLLAPSE_S is the budget in seconds for a
+// piece's ask (20; 0 asks for nothing); one line says what came of it.
 #include <sycl/sycl.hpp>
 #include <cstdio>
 #include <cstdlib>
@@ -37,7 +54,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -115,6 +136,148 @@ inline void make_present(void* p, size_t bytes) {
     for (auto& th : pool) th.join();
 }
 
+constexpr size_t kExtent = size_t{2} << 20;   // one huge page of 2 MiB: the unit a piece is made whole in
+
+// The first boundary of a huge page at or after p.
+inline char* extent_boundary(const char* p) {
+    return reinterpret_cast<char*>((reinterpret_cast<uintptr_t>(p) + kExtent - 1) & ~uintptr_t{kExtent - 1});
+}
+// The bytes a held block of `bytes` takes: a whole number of 2 MiB - the part of one at a piece's end would be small
+// for good - where that is not more than the card's largest import.
+inline size_t held_bytes(size_t bytes, size_t most) {
+    const size_t whole = (bytes + kExtent - 1) / kExtent * kExtent;
+    return whole <= most ? whole : bytes;
+}
+inline double collapse_budget_s() {
+    static const double seconds = [] {
+        const char* v = std::getenv("MAYA_GLM_INTEL_COLLAPSE_S");
+        return v != nullptr ? std::atof(v) : 20.0;
+    }();
+    return seconds;
+}
+
+// The KB of the mapping holding p that huge pages map (its ShmemPmdMapped in /proc/self/smaps), or -1 when not read.
+inline long huge_mapped_kb(const void* p) {
+    FILE* const f = std::fopen("/proc/self/smaps", "r");
+    if (f == nullptr) return -1;
+    const uintptr_t want = reinterpret_cast<uintptr_t>(p);
+    char line[256];
+    bool inside = false;
+    long kb = -1;
+    while (std::fgets(line, sizeof line, f) != nullptr) {
+        unsigned long a = 0, b = 0;
+        if (std::sscanf(line, "%lx-%lx", &a, &b) == 2 && std::strchr(line, ' ') != nullptr) {
+            inside = want >= a && want < b;
+        } else if (inside && std::strncmp(line, "ShmemPmdMapped:", 15) == 0) {
+            kb = std::atol(line + 15);
+            break;
+        }
+    }
+    std::fclose(f);
+    return kb;
+}
+
+// The pages this process has read from the regular files it holds open for reading only, given back before they are aged
+// out: posix_fadvise(POSIX_FADV_DONTNEED) on each.  A load reads the model through the page cache, and those pages take
+// the free blocks of 2 MiB a tier's pieces need: the dense weights read before the pieces, and the experts read while
+// the last ones are made.  Given back, a block that held only them is free.  MAYA_GLM_DROP_CACHE=0 keeps the cache, as
+// it does where the fast path's tier gives it back on a host of two nodes.  Returns whether any file took it.
+inline bool drop_read_cache() {
+    const char* const keep = std::getenv("MAYA_GLM_DROP_CACHE");   // the engine's switch, read each time like the fast path's
+    if (keep != nullptr && std::atoi(keep) == 0) return false;
+    DIR* const dir = opendir("/proc/self/fd");
+    if (dir == nullptr) return false;
+    bool any = false;
+    while (const dirent* e = readdir(dir)) {
+        char* end = nullptr;
+        const long fd = std::strtol(e->d_name, &end, 10);
+        if (end == e->d_name || *end != '\0') continue;
+        struct stat st {};
+        const int flags = fcntl(static_cast<int>(fd), F_GETFL);
+        if (flags < 0 || (flags & O_ACCMODE) != O_RDONLY || fstat(static_cast<int>(fd), &st) != 0 || !S_ISREG(st.st_mode))
+            continue;
+        if (posix_fadvise(static_cast<int>(fd), 0, 0, POSIX_FADV_DONTNEED) == 0) any = true;
+    }
+    closedir(dir);
+    return any;
+}
+
+// What the write left small, asked for whole.  Each 2 MiB of the mapping that lies whole inside [p, p + bytes) and is
+// not whole is asked for by MADV_COLLAPSE, which compacts in the caller's own turn; a refusal is asked again while the
+// budget lasts and the pass before it won something.  The ask ends at the budget even inside a pass: what was not
+// reached is counted with what is left.  Where the first pass is refused, the pages this process has read from the
+// files it holds open for reading only are given back before the second (drop_read_cache): a load reads the model
+// through the page cache while it makes its pieces, and those pages hold the free blocks of 2 MiB a refused extent
+// needs - 51 GB of them at one load's last piece - which the ask's own path does not reclaim.
+struct Collapse {
+    size_t extents = 0;                // the 2 MiB of the mapping there to be asked for
+    size_t whole_after_the_write = 0;  // of them, mapped through huge pages before any ask (0 and not counted when smaps is not read)
+    size_t whole_at_once = 0;          // of the others, whole at the first ask
+    size_t refused = 0;                // of the others, not whole at the first ask
+    size_t made_whole = 0;             // of those refused, whole at the end
+    size_t unasked = 0;                // never asked: the budget's end
+    size_t left = 0;                   // not whole at the end
+    bool counted = false;              // whole_after_the_write was read
+    bool gave_back = false;            // the pages read so far were given back before the second pass
+    double seconds = 0;
+};
+inline Collapse collapse_small(void* p, size_t bytes, double budget_s) {
+    const char* const base = static_cast<const char*>(p);
+    const uintptr_t begin = reinterpret_cast<uintptr_t>(extent_boundary(base));
+    const uintptr_t end = reinterpret_cast<uintptr_t>(base + bytes) & ~uintptr_t{kExtent - 1};
+    Collapse c;
+    c.extents = begin < end ? (end - begin) / kExtent : 0;
+    const long kb = huge_mapped_kb(p);
+    if (kb >= 0) {
+        c.counted = true;
+        c.whole_after_the_write = std::min<size_t>(static_cast<size_t>(kb) / (kExtent >> 10), c.extents);
+    }
+    std::vector<unsigned char> state(c.extents, 0);   // 0: never asked, 1: small at the last ask, 2: whole
+    const auto began = std::chrono::steady_clock::now();
+    const auto spent = [&] {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    };
+    for (size_t pass = 0;; ++pass) {
+        size_t won = 0;
+        bool out = false;
+        for (size_t i = 0; i < c.extents; ++i) {
+            if (state[i] == 2 || (pass > 0 && state[i] != 1)) continue;
+            const bool whole = madvise(reinterpret_cast<void*>(begin + i * kExtent), kExtent, MADV_COLLAPSE) == 0;
+            state[i] = whole ? 2 : 1;
+            if (whole) ++won;
+            if (spent() >= budget_s) {
+                out = true;
+                break;
+            }
+        }
+        if (pass == 0) {
+            c.whole_at_once = won;
+            c.refused = static_cast<size_t>(std::count(state.begin(), state.end(), 1));
+            c.gave_back = c.refused != 0 && drop_read_cache();
+        }
+        if (out || spent() >= budget_s || c.refused == 0 || (pass > 0 && won == 0)) break;
+    }
+    // whole_at_once counted every extent the first ask found whole, those whole after the write among them
+    c.whole_at_once = c.whole_at_once > c.whole_after_the_write ? c.whole_at_once - c.whole_after_the_write : 0;
+    c.made_whole = c.refused - static_cast<size_t>(std::count(state.begin(), state.end(), 1));
+    c.unasked = static_cast<size_t>(std::count(state.begin(), state.end(), 0));
+    c.left = c.extents - c.whole_after_the_write - c.whole_at_once - c.made_whole;
+    c.seconds = spent();
+    return c;
+}
+
+// The line a piece says of its ask, when anything of it came small or stayed so.
+inline void say_collapse(size_t bytes, const Collapse& c) {
+    if (c.left == 0 && c.refused == 0 && c.whole_at_once == 0) return;
+    std::fprintf(stderr, "glm fast: a held piece of %.2f GiB: %s%zu of %zu extents of 2 MiB whole after the write; "
+                         "%zu more whole at the first ask, %zu refused%s; %zu of those made whole in %.1f s; "
+                         "%zu left small (%zu of them never asked)\n",
+                 static_cast<double>(bytes) / 1073741824.0, c.counted ? "" : "before the ask not counted; ",
+                 c.whole_after_the_write, c.extents, c.whole_at_once, c.refused,
+                 c.gave_back ? " (the pages read so far given back before asking again)" : "", c.made_whole, c.seconds,
+                 c.left, c.unasked);
+}
+
 // The card reads the first page of the memory and sums it, into a word of its own: the sum is of what the processor
 // wrote there, or the runtime bound something else at the address (a runtime to come that ignores the import: then
 // the file's mapping put over its own would show one memory to the processor and another to the card).  The page is
@@ -147,6 +310,33 @@ inline bool card_reads_what_was_written(void* p, sycl::queue& q) {
     return same;
 }
 
+// The bytes free in blocks of 2 MiB and up in every zone: /proc/buddyinfo names the zone as the fourth word of a line
+// and counts orders 0 to 10 as the words after it (an order's count is worth 2^(order - 9) blocks of 2 MiB).
+inline size_t free_blocks_bytes() {
+    size_t bytes = 0;
+    FILE* const f = std::fopen("/proc/buddyinfo", "r");
+    if (f == nullptr) return 0;
+    char line[512];
+    while (std::fgets(line, sizeof line, f) != nullptr) {
+        int word = 0;
+        for (char* t = std::strtok(line, " \n"); t != nullptr; t = std::strtok(nullptr, " \n"), ++word) {
+            if (word < 4) continue;
+            const int order = word - 4;
+            if (order >= 9) bytes += static_cast<size_t>(std::atol(t)) << (order + 12);
+        }
+    }
+    std::fclose(f);
+    return bytes;
+}
+
+// A RAM-tier budget of `total` bytes held to what the host holds in free blocks of 2 MiB, less a margin: the pages a
+// held tier can take whole.  The margin is what else the load takes in blocks while the pieces are made (1.1 GiB in
+// one load), against the 3 GiB the reading's pages give back at the first piece.
+constexpr int64_t kHeldBudgetMargin = int64_t{2} << 30;
+inline int64_t budget_cap(int64_t total, int64_t free_blocks) {
+    return std::min(total, std::max<int64_t>(0, free_blocks - kHeldBudgetMargin));
+}
+
 // One held buffer of whole pages at the address the runtime binds it at, or nullptr and why (said once by the
 // caller).  The memory file is closed at an exec unless the block is `inheritable`: the expert helper link's tier
 // hands its file to a second program.
@@ -164,13 +354,24 @@ inline void* held_try(size_t bytes, sycl::queue& q, const char** why, bool inher
         *why = "the memory file could not be made";
         return drop();
     }
-    void* first = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, b.memory_file, 0);
+    // the file's extents of 2 MiB at boundaries of one, for the ask below: the mapping is taken an extent larger and trimmed
+    char* const base = static_cast<char*>(mmap(nullptr, bytes + kExtent, PROT_READ | PROT_WRITE, MAP_SHARED, b.memory_file, 0));
+    char* const first = base == MAP_FAILED ? base : extent_boundary(base);
+    if (first != MAP_FAILED) {
+        if (first != base) munmap(base, static_cast<size_t>(first - base));
+        munmap(first + bytes, static_cast<size_t>(base + bytes + kExtent - (first + bytes)));
+    }
     if (first == MAP_FAILED || madvise(first, bytes, MADV_HUGEPAGE) != 0) {
         *why = "the memory file could not be mapped";
         if (first != MAP_FAILED) munmap(first, bytes);
         return drop();
     }
+    // the pages read so far hold free blocks of 2 MiB (the dense weights among them, not read again): given back before
+    // the write, so that the piece finds blocks at it
+    if (collapse_budget_s() > 0) drop_read_cache();
     make_present(first, bytes);
+    // what the write still left small is asked for whole here: the export below holds a small page for good
+    if (collapse_budget_s() > 0) say_collapse(bytes, collapse_small(first, bytes, collapse_budget_s()));
     const int exporter = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
     udmabuf_create create = {};
     create.memfd = static_cast<__u32>(b.memory_file);
@@ -230,6 +431,24 @@ inline int64_t held_piece_mb() {
         ::maya::sycl_compat::default_queue().get_device().get_info<sycl::info::device::max_mem_alloc_size>() >> 20);
     return std::max<int64_t>(64, std::min<int64_t>(16384, most - 2048));
 }
+// (maya_glm_sycl.h, which includes this file: the RAM tier in ordinary memory, its pages not held)
+bool plain_tier_on();
+// The RAM tier's budget of `total` bytes as a held tier may take it: the host's free blocks of 2 MiB less the margin
+// (budget_cap), where that is less.  A held tier's pieces are whole pages or the compactor takes their tail (the
+// account at the top of the file), and the memory a host reports available is not all in blocks: 51 GB free and 41 GiB
+// of blocks for a tier of 43.0 GiB on the 62 GB host of that account.  One line when the cap bites.  Where the pages are
+// not held in pieces, or MAYA_GLM_RAM_GB sets the budget: `total` as it came.
+inline int64_t held_budget(int64_t total) {
+    if (total <= 0 || !held_on() || plain_tier_on() || std::getenv("MAYA_GLM_RAM_GB") != nullptr) return total;
+    const int64_t free_blocks = static_cast<int64_t>(held_detail::free_blocks_bytes());
+    const int64_t most = held_detail::budget_cap(total, free_blocks);
+    if (most == total) return total;
+    std::fprintf(stderr, "glm fast: the RAM tier's budget %.2f GB, held to %.2f GB: the host has %.1f GiB in free blocks of 2 MiB "
+                         "and a held tier is whole pages (MAYA_GLM_RAM_GB sets the budget past it: what finds no block is held small)\n",
+                 static_cast<double>(total) / 1073741824.0, static_cast<double>(most) / 1073741824.0,
+                 static_cast<double>(free_blocks) / 1073741824.0);
+    return most;
+}
 // The expert helper link's RAM tier (MAYA_GLM_EXPERT_HELPER=link): held memory whose memory file a second program
 // inherits at its start - maya's link hands its regions to the helper by descriptor.  `fd` is that descriptor for as
 // long as the block lives.  One block is one import, so no larger than the card's largest allocation: the link's tier
@@ -252,7 +471,7 @@ inline void* held_shared_malloc(size_t bytes, sycl::queue& q, int& fd, const cha
         *why = "more than the card's largest import: the tier's pieces are too large";
         return nullptr;
     }
-    void* const p = held_detail::held_try(pages, q, why, true);
+    void* const p = held_detail::held_try(held_detail::held_bytes(pages, most), q, why, true);
     if (p == nullptr) return nullptr;
     std::lock_guard<std::mutex> lk(held_detail::held_mutex());
     fd = held_detail::held_buffers()[p].memory_file;
@@ -267,7 +486,7 @@ inline cudaError_t held_alloc(void** p, size_t bytes) {
         const size_t pages = (bytes + 4095) & ~size_t{4095};
         if (pages <= most) {
             const char* why = "the runtime did not take it";
-            void* got = held_detail::held_try(pages, q, &why);
+            void* got = held_detail::held_try(held_detail::held_bytes(pages, most), q, &why);
             if (got != nullptr) {
                 if (!said_held) {
                     said_held = true;

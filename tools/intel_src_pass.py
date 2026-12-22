@@ -523,6 +523,11 @@ LINE_PATCH = {
         # (a pinned tier in pieces no larger than one held import - maya_glm_held.h, held_piece_mb; 0 where the pages
         #  cannot be held: one block, as before)
         (2168, ": 0;", ": maya::sycl_compat::glm::held_piece_mb();"),
+        # (a held tier is whole pages: its budget is the host's free blocks of 2 MiB less 2 GiB - maya_glm_held.h,
+        #  held_budget; as it came where MAYA_GLM_RAM_GB sets it)
+        (2009, "total = std::max<int64_t>(0, avail_kb * 1024 - head_b - unseen_pf);",
+         "total = std::max<int64_t>(0, avail_kb * 1024 - head_b - unseen_pf);\n"
+         "                    total = maya::sycl_compat::glm::held_budget(total);"),
         (5830, "cudaFreeHost(R.part(i));", "maya::sycl_compat::glm::tier_free(R.part(i));"),
         (2444, "RAM tier %.2f GB pinned, %lld slots", "RAM tier %.2f GB held, %lld slots"),
         # (the drive's look-ahead reads: on by default on Intel, two layers - maya_glm_sycl.h, ahead_default)
