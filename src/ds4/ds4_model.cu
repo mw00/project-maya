@@ -2268,6 +2268,9 @@ struct Model::Impl {
     // DS4_ATTN_WMMA_DEC=1|2 (opt-in): route decode sparse attention on FP4 KV caches to the RDNA3/4 WMMA kernel
     // (16 heads/block sharing each unpacked KV row in LDS, skipping unpack_sel_kernel); 1: T >= 2, 2: T >= 1.
     int attn_wmma_dec = ds4_env("DS4_ATTN_WMMA_DEC") != nullptr ? std::atoi(ds4_env("DS4_ATTN_WMMA_DEC")) : 0;
+    // DS4_ATTN_WIN_MMA=<T> (opt-in, default 0): route decode/verify windows with >= T queries on FP4 KV caches
+    // to the split-K RDNA3/4 WMMA kernel (DS4_ATTN_WIN_SPLIT splits, default 8) + merge kernel.
+    int attn_win_mma = ds4_env("DS4_ATTN_WIN_MMA") != nullptr ? std::atoi(ds4_env("DS4_ATTN_WIN_MMA")) : 0;
     // DS4_ATTN_PF=<mask> (with DS4_MOE_LATE_PART): the late answer's wait (wait_seq_pf) reads the next layer's dense
     // weights on the device ahead into the Infinity Cache while the card waits - mask 1 the attention's GEMVs (wq_a, wkv,
     // wq_b, wo_a, wo_b), 2 the compressor's, the indexer's and the router's too, 4 the shared expert's; the same results
@@ -34371,7 +34374,8 @@ struct Model::Impl {
         const bool wmma_ok = attn_wmma_dec > 0 && ckv_fmt == kKvFp4 &&
                              (attn_wmma_dec >= 16 ? (T >= 2 && max_nsel >= attn_wmma_dec)
                                                   : T >= (attn_wmma_dec >= 2 ? 1 : 2));
-        const int sp_mode = wmma_ok ? kAttnWmma : 0;
+        const bool win_ok = attn_win_mma > 0 && T >= attn_win_mma && ckv_fmt == kKvFp4 && NHL % 16 == 0;
+        const int sp_mode = win_ok ? kAttnWinWmma : (wmma_ok ? kAttnWmma : 0);
         sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
                     1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, sp_mode, &d.attn_scr);
         Finish fo;
@@ -34494,7 +34498,8 @@ struct Model::Impl {
             const bool wmma_ok = attn_wmma_dec > 0 && ckv_fmt == kKvFp4 &&
                                  (attn_wmma_dec >= 16 ? (T >= 2 && max_nsel >= attn_wmma_dec)
                                                       : T >= (attn_wmma_dec >= 2 ? 1 : 2));
-            const int sp_mode = wmma_ok ? kAttnWmma : 0;
+            const bool win_ok = !ttree && attn_win_mma > 0 && T >= attn_win_mma && ckv_fmt == kKvFp4 && NHL % 16 == 0;
+            const int sp_mode = win_ok ? kAttnWinWmma : (wmma_ok ? kAttnWmma : 0);
             sparse_attn(q, d.ext, ckv, topk_r, (int) topk_stride(), ar, l.sink, NHL, HD, T,
                         1.0f / std::sqrt((float) HD), o_r, s, ckv_fmt, sp_mode, &d.attn_scr,
                         (!ttree && fin_fold) ? &fo : nullptr, &fd);
