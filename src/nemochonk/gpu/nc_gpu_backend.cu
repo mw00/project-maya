@@ -9893,13 +9893,15 @@ __global__ __launch_bounds__(128, 3) void gdp_wy_state_ozaki_tc_v16_kernel(
 
 // mode: 0 f32, 1 f16, 2 q8_0 (when n % 32 == 0, else f16 fallback).
 // Each block of 32 elements for q8_0 is 34 bytes: f16 d + 32 int8 q.
+// Each block of 32 elements for q4_0 (mode == 4, indexer only) is 18 bytes: f16 d + 16 packed nibbles (q - 8).
 __device__ __forceinline__ int kv_effective_mode(int mode, int dim) {
-    return (mode == 2 && (dim & 31) != 0) ? 1 : mode;
+    return ((mode == 2 || mode == 4) && (dim & 31) != 0) ? 1 : mode;
 }
 __device__ __forceinline__ size_t kv_row_bytes_dev(int mode, int dim) {
     const int m = kv_effective_mode(mode, dim);
     if (m == 0) { return (size_t) dim * sizeof(float); }
     if (m == 1) { return (size_t) dim * sizeof(uint16_t); }
+    if (m == 4) { return (size_t) (dim >> 5) * 18u; }
     return (size_t) (dim >> 5) * 34u;
 }
 __device__ __forceinline__ const uint8_t * kv_row_ptr(const uint8_t * vram_base, const uint8_t * ram_base,
@@ -9919,6 +9921,14 @@ __device__ __forceinline__ float kv_read_elem_row(const uint8_t * row_ptr, int m
     }
     if (m == 1) {
         return __half2float(reinterpret_cast<const __half *>(row_ptr)[i]);
+    }
+    if (m == 4) {
+        const uint8_t * blk  = row_ptr + (size_t) (i >> 5) * 18u;
+        const float     d    = nc_load_f16(blk);
+        const int       k    = i & 31;
+        const uint8_t   byte = blk[2 + (k & 15)];
+        const int       q    = (k < 16) ? (byte & 0x0F) : (byte >> 4);
+        return d * (float) (q - 8);
     }
     const uint8_t * blk = row_ptr + (size_t) (i >> 5) * 34u;
     const float     d   = nc_load_f16(blk);
@@ -9965,6 +9975,42 @@ __device__ __forceinline__ void kv_quantize_q8_warp(float v, int lane, bool acti
     }
 }
 
+// Warp-32 Q4_0 block quantizer (18 B/32 elems: FP16 scale d + 16 packed bytes where lo nibble = idx 0..15, hi = 16..31).
+__device__ __forceinline__ void kv_quantize_q4_warp(float v, int lane, bool active,
+                                                    uint8_t * blk0, uint8_t * blk1 = nullptr) {
+    const float mx = nc_warp_max(fabsf(v));
+    if (!(mx > 1e-30f)) {
+        if (lane == 0) {
+            if (blk0) { blk0[0] = 0; blk0[1] = 0; }
+            if (blk1) { blk1[0] = 0; blk1[1] = 0; }
+        }
+        if (lane < 16) {
+            if (blk0) { blk0[2 + lane] = 0x88u; }
+            if (blk1) { blk1[2 + lane] = 0x88u; }
+        }
+        return;
+    }
+    const __half dh = __float2half_rn(mx / 7.0f);
+    const float  df = __half2float(dh);
+    const float  id = df > 0.0f ? (1.0f / df) : 0.0f;
+    if (lane == 0) {
+        const uint16_t bits = *reinterpret_cast<const uint16_t *>(&dh);
+        const uint8_t lo = (uint8_t) (bits & 0xffu);
+        const uint8_t hi = (uint8_t) (bits >> 8);
+        if (blk0) { blk0[0] = lo; blk0[1] = hi; }
+        if (blk1) { blk1[0] = lo; blk1[1] = hi; }
+    }
+    int qi = active ? ((int) rintf(v * id) + 8) : 8;
+    if (qi < 0)  { qi = 0; }
+    if (qi > 15) { qi = 15; }
+    const int hi_q = __shfl_down_sync(0xffffffffu, qi, 16);
+    if (lane < 16) {
+        const uint8_t packed = (uint8_t) ((qi & 0x0F) | ((hi_q & 0x0F) << 4));
+        if (blk0) { blk0[2 + lane] = packed; }
+        if (blk1) { blk1[2 + lane] = packed; }
+    }
+}
+
 __global__ void kv_store_kernel(uint8_t * __restrict__ dst_base, const float * __restrict__ src_base, int dim,
                                 int mode, int64_t pos0_imm, const int64_t * __restrict__ d_pos0 = nullptr,
                                 uint8_t * __restrict__ ram_base = nullptr, int64_t kv_res = 0, int T_batch = 1) {
@@ -10004,6 +10050,10 @@ __global__ void kv_store_kernel(uint8_t * __restrict__ dst_base, const float * _
             if (dst_vram) { reinterpret_cast<__half *>(dst_vram)[idx] = vh; }
             if (dst_ram)  { reinterpret_cast<__half *>(dst_ram)[idx]  = vh; }
         }
+    } else if (m == 4) {
+        uint8_t * blk0 = dst_vram ? (dst_vram + (size_t) b * 18u) : nullptr;
+        uint8_t * blk1 = dst_ram  ? (dst_ram  + (size_t) b * 18u) : nullptr;
+        kv_quantize_q4_warp(v, lane, active, blk0, blk1);
     } else {
         uint8_t * blk0 = dst_vram ? (dst_vram + (size_t) b * 34u) : nullptr;
         uint8_t * blk1 = dst_ram  ? (dst_ram  + (size_t) b * 34u) : nullptr;
@@ -10066,6 +10116,10 @@ __global__ void kv_store_slots_kernel(const BatchKvTab * __restrict__ tab, int w
             if (dst_vram) { reinterpret_cast<__half *>(dst_vram)[idx] = vh; }
             if (dst_ram)  { reinterpret_cast<__half *>(dst_ram)[idx]  = vh; }
         }
+    } else if (m == 4) {
+        uint8_t * blk0 = dst_vram ? (dst_vram + (size_t) b * 18u) : nullptr;
+        uint8_t * blk1 = dst_ram  ? (dst_ram  + (size_t) b * 18u) : nullptr;
+        kv_quantize_q4_warp(v, lane, active, blk0, blk1);
     } else {
         uint8_t * blk0 = dst_vram ? (dst_vram + (size_t) b * 34u) : nullptr;
         uint8_t * blk1 = dst_ram  ? (dst_ram  + (size_t) b * 34u) : nullptr;
@@ -12371,6 +12425,32 @@ __global__ void indexer_scores_fast_128_kernel(const float * __restrict__ idx_q,
     return *reinterpret_cast<const uint4 *>(h);
 }
 
+[[maybe_unused]] __device__ __forceinline__ uint4 nc_load_kv_q4_8(const uint8_t * __restrict__ blk, int in_blk) {
+    // blk points to a 2-byte-aligned 18-byte Q4_0 block (2B FP16 scale + 16B packed nibbles); in_blk in {0, 8, 16, 24}.
+    const uint16_t dh_u16 = __ldg(reinterpret_cast<const uint16_t *>(blk));
+    const float    df     = __half2float(*reinterpret_cast<const __half *>(&dh_u16));
+    const int      off    = (in_blk & 15);
+    const bool     hi     = (in_blk >= 16);
+    const uint16_t * qp   = reinterpret_cast<const uint16_t *>(blk + 2 + off);
+    const uint32_t w0     = (uint32_t) __ldg(&qp[0]) | ((uint32_t) __ldg(&qp[1]) << 16);
+    const uint32_t w1     = (uint32_t) __ldg(&qp[2]) | ((uint32_t) __ldg(&qp[3]) << 16);
+    const int      sh     = hi ? 4 : 0;
+    alignas(16) __half2 h[4];
+    const int q0 = (int) ((w0 >> (0 + sh)) & 0x0Fu) - 8;
+    const int q1 = (int) ((w0 >> (8 + sh)) & 0x0Fu) - 8;
+    const int q2 = (int) ((w0 >> (16 + sh)) & 0x0Fu) - 8;
+    const int q3 = (int) ((w0 >> (24 + sh)) & 0x0Fu) - 8;
+    const int q4 = (int) ((w1 >> (0 + sh)) & 0x0Fu) - 8;
+    const int q5 = (int) ((w1 >> (8 + sh)) & 0x0Fu) - 8;
+    const int q6 = (int) ((w1 >> (16 + sh)) & 0x0Fu) - 8;
+    const int q7 = (int) ((w1 >> (24 + sh)) & 0x0Fu) - 8;
+    h[0] = __float22half2_rn(make_float2((float) q0 * df, (float) q1 * df));
+    h[1] = __float22half2_rn(make_float2((float) q2 * df, (float) q3 * df));
+    h[2] = __float22half2_rn(make_float2((float) q4 * df, (float) q5 * df));
+    h[3] = __float22half2_rn(make_float2((float) q6 * df, (float) q7 * df));
+    return *reinterpret_cast<const uint4 *>(h);
+}
+
 template <int MODE>
 __global__ void indexer_scores_wmma_128_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
                                                const uint8_t * __restrict__ idx_k_cache, float * __restrict__ scores,
@@ -12423,6 +12503,8 @@ __global__ void indexer_scores_wmma_128_kernel(const float * __restrict__ idx_q,
             if (gn < n_mx) {
                 if constexpr (MODE == 1) {
                     kv = __ldg(reinterpret_cast<const uint4 *>(idx_k_cache + (size_t) gn * 256u + (size_t) (b * 32 + c8) * 2u));
+                } else if constexpr (MODE == 4) {
+                    kv = nc_load_kv_q4_8(idx_k_cache + (size_t) gn * 72u + (size_t) b * 18u, c8);
                 } else {
                     kv = nc_load_kv_q8_8(idx_k_cache + (size_t) gn * 136u + (size_t) b * 34u, c8);
                 }
@@ -12543,6 +12625,8 @@ __global__ void indexer_scores_wmma_128_m32_kernel(const float * __restrict__ id
             if (gn < n_mx) {
                 if constexpr (MODE == 1) {
                     kv = __ldg(reinterpret_cast<const uint4 *>(idx_k_cache + (size_t) gn * 256u + (size_t) (b * 32 + c8) * 2u));
+                } else if constexpr (MODE == 4) {
+                    kv = nc_load_kv_q4_8(idx_k_cache + (size_t) gn * 72u + (size_t) b * 18u, c8);
                 } else {
                     kv = nc_load_kv_q8_8(idx_k_cache + (size_t) gn * 136u + (size_t) b * 34u, c8);
                 }
@@ -21274,6 +21358,7 @@ class cuda_backend final : public backend {
                 }
                 const char * idx_env = std::getenv("MAYA_NC_IDX_KV");
                 if (idx_env && std::string(idx_env) == "f16") { idx_mode_seal4_ = 1; }
+                else if (idx_env && std::string(idx_env) == "q4") { idx_mode_seal4_ = 4; }
                 else if (idx_env && std::string(idx_env) == "q8") { idx_mode_seal4_ = 2; }
                 else { idx_mode_seal4_ = 2; }
             }
@@ -22475,6 +22560,14 @@ class cuda_backend final : public backend {
                     sh.fd0 = fd0v[(size_t) d]; sh.fd_n = fdnv[(size_t) d];
                     sh.v0 = v0v[(size_t) d]; sh.v_n = vnv[(size_t) d];
                 }
+            } else {
+                std::fprintf(stderr,
+                             "nemochonk: TP=%d did not fit, falling back to layer split (fixed_d0=%.2f GiB, sparse_kv=%.2f GiB, repl=%.2f GiB, bud0=%.2f GiB, bud1=%.2f GiB)\n",
+                             N_dev, (double) fixed_d[0] / (double) (1ull << 30),
+                             (double) sparse_kv_tot / (double) (1ull << 30),
+                             (double) tp_replicated_bytes / (double) (1ull << 30),
+                             (double) devs_[0].budget / (double) (1ull << 30),
+                             N_dev > 1 ? (double) devs_[1].budget / (double) (1ull << 30) : 0.0);
             }
         }
         if (!tp_ && uma_direct_env != 0) {
@@ -27458,6 +27551,9 @@ class cuda_backend final : public backend {
         }
 #endif
         mem_.weights = total_model_bytes;
+        // Pre-allocate pinned mapped host KV slabs once per device (4 cudaHostAlloc calls instead of
+        // 2 * sparse_count * n_seq_max calls on first-request critical paths).
+        init_kv_host_pool();
         const uint64_t state_per = (uint64_t) gdp_count_ *
                                    (uint64_t) (3 * (int64_t) hp.gdp_channels() + G_ * Vh_ * K_) * sizeof(float) +
                                    (mtp_ ? (uint64_t) E_ * sizeof(float) : 0ull);
@@ -30236,6 +30332,7 @@ class cuda_backend final : public backend {
             int di = 0;
             uint8_t * k = nullptr, * v = nullptr, * idx_k = nullptr;
             uint8_t * h_k = nullptr, * h_v = nullptr, * hd_k = nullptr, * hd_v = nullptr, * h_idx_k = nullptr;
+            bool h_k_pooled = false, h_v_pooled = false;
             void * seal4_aux = nullptr;
             Seal4State seal4{};
             int64_t n = 0;
@@ -30301,6 +30398,7 @@ class cuda_backend final : public backend {
         if (mode == 0) { return (size_t) dim * sizeof(float); }
         if (mode == 1) { return (size_t) dim * sizeof(uint16_t); }
         if (mode == 3 && (dim % 128) == 0) { return seal4_per_tok_bytes(1, (int) dim); }
+        if (mode == 4 && (dim % 32) == 0) { return (size_t) (dim / 32) * 18u; }
         if (dim % 32 == 0) { return (size_t) (dim / 32) * 34u; }
         return (size_t) dim * sizeof(uint16_t);
     }
@@ -30415,6 +30513,9 @@ class cuda_backend final : public backend {
     int64_t kv_res_ = 0;
     bool kv_idx_host_ = false;
     uint64_t kv_ram_planned_bytes_ = 0;
+    struct KvHostChunk { uint8_t * h = nullptr; uint8_t * hd = nullptr; };
+    std::vector<std::vector<KvHostChunk>> kv_host_pool_;
+    size_t kv_host_pool_chunk_b_ = 0;
     std::string kv_str_;
     std::vector<DevCtx> devs_;
     std::vector<LayerGpu> layers_;
@@ -31786,6 +31887,53 @@ class cuda_backend final : public backend {
         }
     }
 
+    void init_kv_host_pool() {
+        if (!kv_stream_on_ || kv_mode_ != 3 || devs_.empty()) { return; }
+        if (env_flag("MAYA_NC_PREALLOC_KV_RAM") == 0) { return; }
+        const size_t hkb = (size_t) kv_buf_bytes_for(n_ctx_, D_);
+        const size_t hvb = (size_t) kv_buf_bytes_for(n_ctx_, Vd_);
+        if (hkb == 0 || hkb != hvb) { return; }
+        const size_t chunk_b = (hkb + 15u) & ~size_t(15u);
+        const size_t per_dev_slots = (size_t) n_seq_max_ * (size_t) sparse_count_ * 2u;
+        if (per_dev_slots == 0) { return; }
+        const size_t total_b = chunk_b * per_dev_slots * devs_.size();
+        const uint64_t avail_ram = host_mem_available_bytes();
+        const uint64_t max_pool_b = (avail_ram != ~uint64_t{0} && avail_ram > (16ull << 30))
+                                        ? std::min<uint64_t>(48ull << 30, avail_ram - (16ull << 30))
+                                        : (16ull << 30);
+        if ((uint64_t) total_b > max_pool_b) { return; }
+#if defined(MAYA_USE_HIP)
+        const unsigned int flags = cudaHostAllocMapped | cudaHostAllocPortable | hipHostMallocCoherent;
+#else
+        const unsigned int flags = cudaHostAllocMapped | cudaHostAllocPortable;
+#endif
+        kv_host_pool_.resize(devs_.size());
+        kv_host_pool_chunk_b_ = chunk_b;
+        const size_t dev_b = chunk_b * per_dev_slots;
+        for (size_t di = 0; di < devs_.size(); ++di) {
+            cudaSetDevice(devs_[di].runtime);
+            uint8_t * h_base = nullptr;
+            void * d_base = nullptr;
+            if (cudaHostAlloc(&h_base, dev_b, flags) != cudaSuccess || !h_base) {
+                cudaGetLastError();
+                break;
+            }
+            if (cudaHostGetDevicePointer(&d_base, h_base, 0) != cudaSuccess || !d_base) {
+                cudaGetLastError();
+                cudaFreeHost(h_base);
+                break;
+            }
+            host_pinned_allocs_.push_back(h_base);
+            uint8_t * hd_base = reinterpret_cast<uint8_t *>(d_base);
+            kv_host_pool_[di].reserve(per_dev_slots);
+            for (size_t s = 0; s < per_dev_slots; ++s) {
+                kv_host_pool_[di].push_back({h_base + s * chunk_b, hd_base + s * chunk_b});
+            }
+        }
+        std::fprintf(stderr, "nemochonk: pre-allocated kv_host_pool: %.2f GiB pinned mapped host RAM (%zu slab(s))\n",
+                     (double) total_b / (double) (1ull << 30), devs_.size());
+    }
+
     void alloc_seq(SeqGpu & s) {
         s.kv_mode = kv_auto_ ? 1 : kv_mode_;
         s.gdp.resize((size_t) gdp_count_ * (size_t) tp_n_);
@@ -31810,20 +31958,31 @@ class cuda_backend final : public backend {
             const unsigned int kv_host_flags = cudaHostAllocMapped | cudaHostAllocPortable;
 #endif
             if (kv_stream_on_) {
-                NCCK(cudaHostAlloc(&kv.h_k, hkb ? hkb : 1u, kv_host_flags));
-                NCCK(cudaHostAlloc(&kv.h_v, hvb ? hvb : 1u, kv_host_flags));
-                NCCK(cudaHostGetDevicePointer(&kv.hd_k, kv.h_k, 0));
-                NCCK(cudaHostGetDevicePointer(&kv.hd_v, kv.h_v, 0));
-                if (hkb) { std::memset(kv.h_k, 0, hkb); }
-                if (hvb) { std::memset(kv.h_v, 0, hvb); }
+                if (hkb > 0 && hkb == hvb && kv_host_pool_chunk_b_ >= hkb &&
+                    (size_t) di < kv_host_pool_.size() && kv_host_pool_[(size_t) di].size() >= 2u) {
+                    const KvHostChunk ck = kv_host_pool_[(size_t) di].back(); kv_host_pool_[(size_t) di].pop_back();
+                    const KvHostChunk cv = kv_host_pool_[(size_t) di].back(); kv_host_pool_[(size_t) di].pop_back();
+                    kv.h_k = ck.h; kv.hd_k = ck.hd; kv.h_k_pooled = true;
+                    kv.h_v = cv.h; kv.hd_v = cv.hd; kv.h_v_pooled = true;
+                } else {
+                    NCCK(cudaHostAlloc(&kv.h_k, hkb ? hkb : 1u, kv_host_flags));
+                    NCCK(cudaHostAlloc(&kv.h_v, hvb ? hvb : 1u, kv_host_flags));
+                    NCCK(cudaHostGetDevicePointer(&kv.hd_k, kv.h_k, 0));
+                    NCCK(cudaHostGetDevicePointer(&kv.hd_v, kv.h_v, 0));
+                }
+                // seal4 always writes every block before sealed_until advances, so zeroing host pools is redundant.
+                if (kv_mode_ != 3) {
+                    if (hkb) { std::memset(kv.h_k, 0, hkb); }
+                    if (hvb) { std::memset(kv.h_v, 0, hvb); }
+                }
             }
             if (kv_idx_host_) {
                 NCCK(cudaHostAlloc(&kv.h_idx_k, ib ? ib : 1u, kv_host_flags));
                 NCCK(cudaHostGetDevicePointer(&kv.idx_k, kv.h_idx_k, 0));
-                if (ib) { std::memset(kv.h_idx_k, 0, ib); }
+                if (ib && kv_mode_ != 3) { std::memset(kv.h_idx_k, 0, ib); }
             } else {
                 NCCK(cudaMalloc(&kv.idx_k, ib ? ib : 1u));
-                if (ib) { NCCK(cudaMemset(kv.idx_k, 0, ib)); }
+                if (ib && kv_mode_ != 3) { NCCK(cudaMemset(kv.idx_k, 0, ib)); }
             }
             if (kv_mode_ == 3) {
                 const size_t aux_b = seal4_aux_bytes(1, (int) D_);
@@ -31915,8 +32074,22 @@ class cuda_backend final : public backend {
             cudaSetDevice(devs_[(size_t) kv.di].runtime);
             if (kv.k) { cudaFree(kv.k); kv.k = nullptr; }
             if (kv.v) { cudaFree(kv.v); kv.v = nullptr; }
-            if (kv.h_k) { cudaFreeHost(kv.h_k); kv.h_k = nullptr; kv.hd_k = nullptr; }
-            if (kv.h_v) { cudaFreeHost(kv.h_v); kv.h_v = nullptr; kv.hd_v = nullptr; }
+            if (kv.h_k) {
+                if (kv.h_k_pooled && (size_t) kv.di < kv_host_pool_.size()) {
+                    kv_host_pool_[(size_t) kv.di].push_back({kv.h_k, kv.hd_k});
+                } else {
+                    cudaFreeHost(kv.h_k);
+                }
+                kv.h_k = nullptr; kv.hd_k = nullptr; kv.h_k_pooled = false;
+            }
+            if (kv.h_v) {
+                if (kv.h_v_pooled && (size_t) kv.di < kv_host_pool_.size()) {
+                    kv_host_pool_[(size_t) kv.di].push_back({kv.h_v, kv.hd_v});
+                } else {
+                    cudaFreeHost(kv.h_v);
+                }
+                kv.h_v = nullptr; kv.hd_v = nullptr; kv.h_v_pooled = false;
+            }
             if (kv.seal4_aux) { cudaFree(kv.seal4_aux); kv.seal4_aux = nullptr; kv.seal4 = Seal4State{}; }
             if (kv.h_idx_k) {
                 cudaFreeHost(kv.h_idx_k);
@@ -39045,7 +39218,7 @@ class cuda_backend final : public backend {
                 do_sel               = (n_vis0 > (int64_t) topk_);
                 const int mqa_cap    = fast_mqa ? w.mqa_batch_cap : kVerifyWindow;
 #if !defined(MAYA_USE_SYCL) && !defined(MAYA_USE_HIP)
-                const bool wmma_idx_ok = w.has_wmma && fast_idx && Ih_ == 4u && (idx_mode == 1 || idx_mode == 2);
+                const bool wmma_idx_ok = w.has_wmma && fast_idx && Ih_ == 4u && (idx_mode == 1 || idx_mode == 2 || idx_mode == 4);
 #elif defined(MAYA_USE_HIP) && defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
                 const bool wmma_idx_ok = w.has_wmma && fast_idx && Ih_ == 4u && idx_mode == 1;
 #else
@@ -39086,11 +39259,15 @@ class cuda_backend final : public backend {
                     const int  topk_p   = pick_topk_splits(w, tb, n_vis_mx, use_d_pos0);
                     bool       fuse_p0  = false;
 #if !defined(MAYA_USE_SYCL) && !defined(MAYA_USE_HIP)
-                    if (w.has_wmma && !use_d_pos0 && tb >= 16 && Ih_ == 4u && (idx_mode == 1 || idx_mode == 2)) {
+                    if (w.has_wmma && !use_d_pos0 && tb >= 16 && Ih_ == 4u && (idx_mode == 1 || idx_mode == 2 || idx_mode == 4)) {
                         if (tb >= 24) {
                             const dim3 igrid((unsigned) grid_for(n_vis_mx, 64), (unsigned) grid_for(tb, 32), 1u);
                             if (idx_mode == 1) {
                                 indexer_scores_wmma_128_m32_kernel<1><<<igrid, 256, 0, st>>>(
+                                    w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
+                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                            } else if (idx_mode == 4) {
+                                indexer_scores_wmma_128_m32_kernel<4><<<igrid, 256, 0, st>>>(
                                     w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
                                     kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
                             } else {
@@ -39102,6 +39279,10 @@ class cuda_backend final : public backend {
                             const dim3 igrid((unsigned) grid_for(n_vis_mx, 64), (unsigned) grid_for(tb, 16), 1u);
                             if (idx_mode == 1) {
                                 indexer_scores_wmma_128_kernel<1><<<igrid, 256, 0, st>>>(
+                                    w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
+                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                            } else if (idx_mode == 4) {
+                                indexer_scores_wmma_128_kernel<4><<<igrid, 256, 0, st>>>(
                                     w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
                                     kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
                             } else {

@@ -128,14 +128,16 @@ __device__ __forceinline__ void seal_put_code(SealBlock4 * d, int idx, uint8_t v
 __device__ __forceinline__ void decode_seal4_lane4(const SealBlock4 * blk, int sub, int lane, float out[4]) {
     const float ms  = f16_bits_to_f32(blk->mean_scale_f16);
     const float st  = f16_bits_to_f32(blk->tok_std_f16[sub]);
-    const uint8_t m01 = blk->mean_q4[lane * 2 + 0];
-    const uint8_t m23 = blk->mean_q4[lane * 2 + 1];
+    const uint16_t m0123 = reinterpret_cast<const uint16_t *>(blk->mean_q4)[lane];
+    const uint32_t m01 = m0123 & 0xFFu;
+    const uint32_t m23 = m0123 >> 8;
     const float mu0 = (static_cast<float>(m01 & 0x0Fu) - 7.5f) * ms;
     const float mu1 = (static_cast<float>(m01 >> 4) - 7.5f) * ms;
     const float mu2 = (static_cast<float>(m23 & 0x0Fu) - 7.5f) * ms;
     const float mu3 = (static_cast<float>(m23 >> 4) - 7.5f) * ms;
-    const uint8_t b01 = blk->codes[sub * 64 + lane * 2 + 0];
-    const uint8_t b23 = blk->codes[sub * 64 + lane * 2 + 1];
+    const uint16_t b0123 = reinterpret_cast<const uint16_t *>(blk->codes + sub * 64)[lane];
+    const uint32_t b01 = b0123 & 0xFFu;
+    const uint32_t b23 = b0123 >> 8;
     out[0] = fmaf(st, c_seal_lloyd4[b01 & 0x0Fu], mu0);
     out[1] = fmaf(st, c_seal_lloyd4[b01 >> 4],    mu1);
     out[2] = fmaf(st, c_seal_lloyd4[b23 & 0x0Fu], mu2);
@@ -210,6 +212,7 @@ __device__ __forceinline__ void seal4_encode_block(
     __shared__ float sm_mu[128];
     __shared__ float sm_max[4];
     __shared__ float sm_mean_scale;
+    __shared__ SealBlock4 sm_host_blk;
 
     sm_rot[warp][lane * 4 + 0] = v[0];
     sm_rot[warp][lane * 4 + 1] = v[1];
@@ -241,7 +244,7 @@ __device__ __forceinline__ void seal4_encode_block(
         const float ms = (max_abs > 0.0f) ? (max_abs / 7.5f) : 0.0f;
         const uint16_t ms_h = f32_to_f16_bits(ms);
         seal_put_scale(dst_vram, ms_h);
-        seal_put_scale(dst_host, ms_h);
+        if (dst_host) { sm_host_blk.mean_scale_f16 = ms_h; sm_host_blk.pad0 = 0; }
         sm_mean_scale = f16_bits_to_f32(ms_h);
     }
     __syncthreads();
@@ -253,7 +256,7 @@ __device__ __forceinline__ void seal4_encode_block(
         const int q1 = max(0, min(15, static_cast<int>(rintf(sm_mu[tid * 2 + 1] * inv_ms + 7.5f))));
         const uint8_t packed = static_cast<uint8_t>(q0 | (q1 << 4));
         seal_put_mean(dst_vram, tid, packed);
-        seal_put_mean(dst_host, tid, packed);
+        if (dst_host) { sm_host_blk.mean_q4[tid] = packed; }
         sm_mu[tid * 2 + 0] = (static_cast<float>(q0) - 7.5f) * ms;
         sm_mu[tid * 2 + 1] = (static_cast<float>(q1) - 7.5f) * ms;
     }
@@ -274,7 +277,7 @@ __device__ __forceinline__ void seal4_encode_block(
     const uint16_t std_h = f32_to_f16_bits(std_v);
     if (lane == 0) {
         seal_put_std(dst_vram, warp, std_h);
-        seal_put_std(dst_host, warp, std_h);
+        if (dst_host) { sm_host_blk.tok_std_f16[warp] = std_h; }
     }
     const float std_q = f16_bits_to_f32(std_h);
     const float inv_std = (std_q > 1e-12f) ? (1.0f / std_q) : 0.0f;
@@ -285,9 +288,24 @@ __device__ __forceinline__ void seal4_encode_block(
     const uint8_t p01 = static_cast<uint8_t>(q0 | (q1 << 4));
     const uint8_t p23 = static_cast<uint8_t>(q2 | (q3 << 4));
     seal_put_code(dst_vram, warp * 64 + lane * 2 + 0, p01);
-    seal_put_code(dst_host, warp * 64 + lane * 2 + 0, p01);
     seal_put_code(dst_vram, warp * 64 + lane * 2 + 1, p23);
-    seal_put_code(dst_host, warp * 64 + lane * 2 + 1, p23);
+    if (dst_host) {
+        sm_host_blk.codes[warp * 64 + lane * 2 + 0] = p01;
+        sm_host_blk.codes[warp * 64 + lane * 2 + 1] = p23;
+        if (tid < 12) { sm_host_blk.pad1[tid] = 0; }
+    }
+    __syncthreads();
+    if (dst_host) {
+        // Flush entire 1136-byte SealBlock4 to pinned host memory in 71 coalesced 16-byte uint4 PCIe writes
+        // instead of 1,105 separate 1-2 byte writes.
+        static_assert(sizeof(SealBlock4) % sizeof(uint4) == 0, "SealBlock4 must be uint4-aligned");
+        constexpr int kVecs = static_cast<int>(sizeof(SealBlock4) / sizeof(uint4));
+        if (tid < kVecs) {
+            const uint4 * src4 = reinterpret_cast<const uint4 *>(&sm_host_blk);
+            uint4 *       dst4 = reinterpret_cast<uint4 *>(dst_host);
+            dst4[tid] = src4[tid];
+        }
+    }
 }
 
 __global__ void __launch_bounds__(512)
