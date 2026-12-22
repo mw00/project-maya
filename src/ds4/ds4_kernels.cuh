@@ -677,6 +677,22 @@ struct ArGroup {
 constexpr int kArBlocks = 64;
 constexpr int kAr2Blocks = 64;
 constexpr int kAr2Piece = 8192;   // (float4s a piece: 128 KB of F32 rows, 64 KB on an FP16 wire)
+/// A failed window's recovery needs the waits that would spin forever to see it and leave (lane_abort_set):
+/// the window's own hand-off waits (xfer_get, the win they wait for), and the all-reduce waits for a flag
+/// its member never issued (the least each group's members had issued when the window died - a seq above it
+/// owes a member that stopped with the window; the lockstep rounds make every such wait doomed, whichever
+/// member waits).  Host-mapped: the host writes it, the waiting kernels poll it, both without a stream.
+struct LaneAbort {
+    unsigned win = 0;
+    int n_ar = 0;
+    struct Ar {
+        const unsigned* base = nullptr;   // the collective's flag array (ArGroup::flags / pflags / bflags)
+        unsigned floor = 0;
+    };
+    Ar ar[24];
+};
+/// Set once at boot, after the devices are up (per device: each has its own instance of the pointer)
+void lane_abort_init(LaneAbort* host_mapped);
 /// *pairs[2i] = pairs[2i + 1] for i < n (pairs: host-mapped or device memory): table entries set in one launch
 void tab_set(const unsigned long long* pairs, int n, cudaStream_t s);
 /// Single-launch gather of peer head-group logit shares from host-mapped staging directly into d.logits [rows][V].

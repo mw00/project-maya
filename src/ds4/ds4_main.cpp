@@ -1692,7 +1692,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // set aside a moment ago (597,305 tokens kept, 590K read again from a 7,022-token state).  The take below
         // brings it back, as it does on a conversation that holds another one; a gain under a prompt chunk's worth
         // (2048 tokens: the one-GPU chunk) is read in place
-        const bool in_place = !state_is_prefix && n_state > 0 && c == n_state && n_state < r.ids.size();
+        // (m.pos() must cover what the tokens claim: a window that failed part way - or any path that leaves
+        //  toks longer than the state reached - would otherwise be continued as if the state held them all, and
+        //  the whole continuation is generated one token off the real context; a mismatch reads the prompt again
+        //  from a restore point, which is always safe)
+        const bool in_place = !state_is_prefix && n_state > 0 && c == n_state && n_state < r.ids.size() &&
+                              m.pos() == (int64_t) n_state;
         size_t slot_len = 0;
         const bool slot_covers_more = in_place && !abl && !r.cold &&
                                       slot_best(r.ids, pics, n_state + (size_t) 2048, slot_len) != SIZE_MAX;
