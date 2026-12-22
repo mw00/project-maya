@@ -304,13 +304,17 @@ class HttpTransport:
             if slot is None:
                 raise err from None
             slot.error = err
-        except (OSError, ValueError, McpError) as e:
+        except Exception as e:   # (http.client's own faults - IncompleteRead and the other HTTPExceptions - are not
+            #  OSError: each escaped the catch lists before, left the slot with neither msg nor error, and
+            #  _wait's "error" in msg blew up on the None)
             err = e if isinstance(e, McpError) else McpError(f"could not reach {self.url}: {e}")
             if slot is None:
                 raise err from None
             slot.error = err
         finally:
             if slot is not None:
+                if slot.msg is None and slot.error is None:   # (belt and braces: a wait must never see a bare set)
+                    slot.error = McpError("the call failed")
                 slot.done.set()
 
     @staticmethod
