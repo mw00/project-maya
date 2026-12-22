@@ -39189,7 +39189,12 @@ class cuda_backend final : public backend {
                 } else
 #endif
                 {
-                    const int s_splits = (tb >= 16) ? 1 : std::min(8, kMqaSplits);
+                    int s_splits = std::min(8, kMqaSplits);
+                    const size_t part_cap = (size_t) w.mqa_batch_cap * (size_t) H_loc * (size_t) kMqaSplits * (size_t) Vd_;
+                    while (s_splits > 1 &&
+                           (size_t) tb * (size_t) H_loc * (size_t) s_splits * 258u > part_cap) {
+                        s_splits >>= 1;
+                    }
                     float * s_scr = (s_splits > 1) ? w.mqa_part_o : nullptr;
                     seal4_attn_256(kv.seal4, w.qkv + (size_t) t0 * (size_t) qdim_loc, sel_d,
                                    tb, H_loc, 1, (int) topk_, attn_scale_, pos0, d_p, t0,
