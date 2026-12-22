@@ -150,9 +150,14 @@ void gather_f16(const uint16_t* x, int ldx, const int* idx, int n, int k, uint16
 void swiglu_f16(const float* gu, int ld, int n, int ff, float limit, uint16_t* h, int ldh, cudaStream_t s);
 /// The light form alone (the set's experts of at most 16 rows; the others untouched), for any of these types and MXFP4
 /// (tg / td 39: ds4_gguf.cu's experts): false (nothing launched) when it is switched off - the caller's tiles take every
-/// expert then; true: they take those of more rows (skip_le 16).
+/// expert then; true: they take those of more rows (skip_le light_rows_taken(), 16 by default, less under
+/// DS4_IQ_LIGHT_MAX / DS4_PROMPT_FAST).
 bool light_gate_up(const SetArgs& a, cudaStream_t s);
 bool light_down(const SetArgs& a, cudaStream_t s);
+/// The row capacity the light kernels are launched with for a set of this max_rows (launch_light's NE: 4, 8 or 16 -
+/// the experts of at most this many rows are computed there, never the tiles'): the caller's skip_le must be exactly
+/// this, or the experts between the two fall to neither (0: light is off - light_set returned false).
+int light_rows_taken(int max_rows);
 
 /// GEMV jobs on such matrices (an expert's views on the host-routed path): y[c][r] = alpha (row r . x_c) + bias[r] for
 /// ncol activations, x as int8 rows (xq + c k, scales xd + c k / 32).

@@ -3108,6 +3108,13 @@ bool light_down(const SetArgs& a, cudaStream_t s) {
     return light_set(a, false, s);
 }
 
+int light_rows_taken(int max_rows) {   // launch_light's NE for a set of this max_rows: the experts of at most this
+    const int cap =                     // many rows are the light kernels' - the caller's tiles must skip exactly them
+        std::max(0, std::min(max_rows, light_max_rows(max_rows)));
+    if (cap <= 0) return 0;   // (light_set returns false then; 0 leaves every expert to the tiles)
+    return cap <= 4 ? 4 : cap <= 8 ? 8 : kLightRows;
+}
+
 void set_mv_rows(int on) { g_mv_rows.store(on < 0 ? -1 : on ? 1 : 0, std::memory_order_relaxed); }
 bool mv_rows_on() { return mv_rows(); }
 bool persist_on() {

@@ -2332,11 +2332,15 @@ void set_gate_up(const x3::SetArgs& sa, const float* x, int ldx, const int* row_
         q.ldo = ldh;
         q.tg = q.td = kTypeMXFP4;
         if (iq::light_gate_up(q, s)) {
-            if (sa.max_rows <= 16) {
+            // (the light kernels' row capacity is not always 16: DS4_IQ_LIGHT_MAX / DS4_PROMPT_FAST shrink it, and
+            //  the tiles must skip exactly what light took - the hardcoded 16 left the experts between the two
+            //  computed by neither, their outputs silently missing)
+            const int lrows = iq::light_rows_taken(sa.max_rows);
+            if (sa.max_rows <= lrows) {
                 check("set_gate_up");
                 return;
             }
-            skip = 16;
+            skip = lrows;
         }
     }
     SetK k{};
@@ -2393,11 +2397,12 @@ void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int
         q.ldo = ldy;
         q.tg = q.td = kTypeMXFP4;
         if (iq::light_down(q, s)) {
-            if (sa.max_rows <= 16) {
+            const int lrows = iq::light_rows_taken(sa.max_rows);   // (as set_gate_up's: not always 16)
+            if (sa.max_rows <= lrows) {
                 check("set_down");
                 return;
             }
-            skip = 16;
+            skip = lrows;
         }
     }
     SetK k{};
