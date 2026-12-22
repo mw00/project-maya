@@ -2763,6 +2763,99 @@ class LifecycleEngine(MockEngine):
         self.running = True
 
 
+class _SliceFifo:
+    """The FIFO parts _sliced sees for one fair slice: a waiter is there until `claims` runners give their place up."""
+
+    capacity = 1
+
+    def __init__(self, claims: int = 1):
+        self.left, self.lk = claims, threading.Lock()
+
+    def waiting(self):
+        with self.lk:
+            return 1 if self.left > 0 else 0
+
+    def claim_yield(self, slice_s):
+        with self.lk:
+            if self.left > 0:
+                self.left -= 1
+                return True
+            return False
+
+    def yield_place(self, units=1):
+        return object()
+
+    def wait_turn(self, place, timeout=0.1):
+        return True
+
+    def leave(self, place):
+        pass
+
+    def unclaim_yield(self):
+        pass
+
+    def set_capacity(self, n):
+        self.capacity = n
+
+
+class SliceRestart(unittest.TestCase):
+    """_sliced, back in turn after a fair slice, finds the engine dead: it must restart through ensure_engine (the
+    _engine_start lock, the second alive() check, the FIFO capacity sync), not a bare restart() - two seat holders
+    restarting at once started two engine processes and left the first an orphan holding GPU memory."""
+
+    class DeadSliceEngine(LifecycleEngine):
+        def __init__(self, *a, restart_s: float = 0.0, **k):
+            super().__init__(*a, **k)
+            self.lock_held, self.restart_s, self.svc = None, restart_s, None
+
+        def restart(self):
+            self.restarts += 1
+            if self.svc is not None:
+                self.lock_held = self.svc._engine_start.locked()
+            time.sleep(self.restart_s)
+            self.running = True
+
+    def _svc(self, restart_s: float, claims: int, delay_s: float = 0.02):
+        tok = ByteTokenizer()
+        eng = self.DeadSliceEngine(tok, "</think>\n\nok", max_context=CTX, delay_s=delay_s, restart_s=restart_s)
+        eng.running = False
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        eng.svc = svc
+        svc.fifo = _SliceFifo(claims)
+        return svc, eng
+
+    def test_sliced_restart_goes_through_ensure_engine(self):
+        from unittest import mock
+        svc, eng = self._svc(restart_s=0.01, claims=1)
+        with mock.patch.dict(os.environ, {"MAYA_FAIR_SLICE_S": "0.005"}):
+            out = list(svc._sliced([1, 2, 3], 4, {}, threading.Event(), None, [False, False], {}))
+        self.assertEqual(len(out), 4)                 # 2 tokens, the slice; the restart; 2 more
+        self.assertEqual(eng.restarts, 1)
+        self.assertTrue(eng.lock_held)                # (a bare restart() ran off the lock: False)
+
+    def test_two_slice_holders_restart_once(self):
+        from unittest import mock
+        svc, eng = self._svc(restart_s=0.15, claims=2)
+        start, outs, errs = threading.Barrier(2), [], []
+
+        def run():
+            start.wait()
+            try:
+                outs.append(list(svc._sliced([1, 2, 3], 4, {}, threading.Event(), None, [False, False], {})))
+            except Exception as e:                    # noqa: BLE001 - the thread's failure goes to the assert
+                errs.append(e)
+
+        with mock.patch.dict(os.environ, {"MAYA_FAIR_SLICE_S": "0.005"}):
+            ths = [threading.Thread(target=run) for _ in range(2)]
+            for t in ths:
+                t.start()
+            for t in ths:
+                t.join(30)
+        self.assertEqual(errs, [])
+        self.assertEqual([len(o) for o in outs], [4, 4])
+        self.assertEqual(eng.restarts, 1)             # a bare restart() raced into two
+
+
 class IdleUnload(unittest.TestCase):
     """--idle-unload / "idle_unload_s": the engine ends when nothing runs or waits, and the next request starts it."""
 
