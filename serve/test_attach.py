@@ -163,6 +163,37 @@ class Documents(unittest.TestCase):
         self.assertEqual(r["format"], "RTF document")
         self.assertEqual(r["text"], "Café au lait\nSecond bold line € euro")
 
+    def test_pdf_predictor_columns_are_bounded(self):
+        # a <1KB PDF naming Columns 3000000000 allocated a 3 GB bytearray per row - twice - and
+        #  the request's OOM killed the serve.  The row is bounded now, and the negative count
+        #  a plain PdfError - whether it came from Columns, Colors or BitsPerComponent.
+        from serve import pdf_text
+        from serve.pdf_text import PdfError, _png_unpredict
+        for columns, colors, bpc in ((3000000000, 1, 8), (-5, 1, 8), (4, -1, 8), (4, 1, -8)):
+            with self.assertRaises(PdfError):
+                _png_unpredict(b"\x00A", columns, colors, bpc)
+        self.assertEqual(bytes(_png_unpredict(bytes([0, 65, 66, 67]), 3, 1, 8)), b"ABC")
+        with mock.patch.object(pdf_text, "MAX_STREAM", 4):      # a row past the cap is the same error
+            with self.assertRaises(PdfError):
+                _png_unpredict(b"\x00ABCDE", 8, 1, 8)
+
+    def test_pdf_run_length_stream_is_capped(self):
+        # two input bytes become up to 128 output ones: the RunLengthDecode branch had no cap (a
+        #  ~1 MB stream grew past 64 MB).  Past the cap it is a plain PdfError, like Flate's and
+        #  LZW's, and a legit stream decodes unchanged.
+        from serve import pdf_text
+        raw = (bytes([129]) + b"A") * 12                        # 12 * 128 = 1536 bytes
+        pdf = _pdf([b"<< /Type /Catalog /Pages 2 0 R >>",
+                    b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                    b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>",
+                    _stream(raw, "/Filter /RunLengthDecode ", flate=False)])
+        with mock.patch.object(pdf_text, "MAX_STREAM", 1024):
+            doc = pdf_text.Document(pdf)
+            with self.assertRaises(pdf_text.PdfError):
+                doc.decode(doc.objects[4])
+        doc = pdf_text.Document(pdf)
+        self.assertEqual(doc.decode(doc.objects[4]), b"A" * 1536)
+
     def test_cut_at_the_limit(self):
         r = ex("report.docx", docx(), limit=20)
         self.assertEqual((len(r["text"]), r["truncated"]), (20, True))

@@ -204,6 +204,13 @@ class Lexer:
 def _png_unpredict(data: bytes, columns: int, colors: int, bpc: int) -> bytes:
     bpp = max(1, colors * bpc // 8)
     row = (columns * colors * bpc + 7) // 8
+    if columns < 1 or columns > (1 << 24) or colors < 1 or bpc < 1 or row > MAX_STREAM:
+        # (the row is the stream's own claim, taken at face value before: a <1KB PDF naming
+        #  Columns 3000000000 allocated a 3 GB bytearray per row - twice - and the request's
+        #  OOM killed the serve.  A page wider than 16M columns is no page.  Colors or
+        #  BitsPerComponent below 1 made row negative and bytearray(row) raised a bare
+        #  ValueError out of the PdfError contract)
+        raise PdfError("a PNG predictor row out of bounds")
     out, prev, i = bytearray(), bytearray(row), 0
     while i + 1 < len(data):
         ft, cur = data[i], bytearray(data[i + 1:i + 1 + row].ljust(row, b"\0"))
@@ -393,6 +400,9 @@ class Document:
                     else:
                         out += data[i + 1:i + 2] * (257 - n)
                         i += 2
+                    if len(out) > MAX_STREAM:   # (a cap as _inflate/_lzw's: without it a run-length
+                        raise PdfError("a stream that inflates past the cap")  #  stream of 2-byte runs
+                        #  grew 64 MB into gigabytes - one request's OOM killed the serve)
                 data = bytes(out)
             elif keep_image and f in ("DCTDecode", "DCT", "JPXDecode", "CCITTFaxDecode", "CCF", "JBIG2Decode"):
                 return data
