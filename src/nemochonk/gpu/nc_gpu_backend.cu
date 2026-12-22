@@ -21232,6 +21232,27 @@ class cuda_backend final : public backend {
                     ring_grow_max_  = (int64_t) bmax;
                     kv_resident_req = ring_grow_min_;
                     if (idx_res_req > 0) { idx_res_req = ring_grow_min_; }
+                    if (const char * te = std::getenv("MAYA_NC_KV_RING_TAPER"); te && *te) {
+                        char * t1 = nullptr;
+                        const long long ta = std::strtoll(te, &t1, 10);
+                        long long ts = -1;
+                        if (t1 != te && *t1 == ',') {
+                            char * t2 = nullptr;
+                            ts = std::strtoll(t1 + 1, &t2, 10);
+                            if (t2 == t1 + 1) { ts = -1; }
+                        }
+                        if (ta < ring_grow_max_ || ts < 0 || ts >= ring_grow_max_) {
+                            std::fprintf(stderr, "nemochonk: MAYA_NC_KV_RING_TAPER=%s ignored: it needs T,SIZE positions "
+                                                 "with T >= the ring's MAX (%lld) and SIZE below it\n", te,
+                                         (long long) ring_grow_max_);
+                        } else {
+                            ring_taper_at_   = (int64_t) ta;
+                            ring_taper_size_ = std::max<int64_t>((int64_t) ts, ring_grow_min_);
+                            std::fprintf(stderr, "nemochonk: kv ring taper: past %lld positions the K/V ring goes back "
+                                                 "to %lld (MAYA_NC_KV_RING_TAPER)\n", (long long) ring_taper_at_,
+                                         (long long) ring_taper_size_);
+                        }
+                    }
                 }
             }
             const uint64_t kpi_global_bytes =
@@ -29011,6 +29032,11 @@ class cuda_backend final : public backend {
     // MAYA_NC_KV_RING_GROW=MIN,MAX: kv_res_ (and idx_res_ with the indexer ring) moves between MIN and MAX (kv_ring_fit)
     int64_t  ring_grow_min_ = 0, ring_grow_max_ = 0;   // 0: off
     int64_t  ring_grow_cap_ = 0;     // the most a grow reached when it could not reach what it wanted (0: MAX)
+    // MAYA_NC_KV_RING_TAPER=T,SIZE (with MAYA_NC_KV_RING_GROW): past T positions the K/V ring goes back to SIZE (at
+    // least MIN) and the experts its room demoted come back to the cards.  The ring changes no arithmetic (every row is
+    // in RAM too); at a long context the few selected rows its last positions hold are worth less than those experts
+    // (386, 1M positions: ring 131072 -> 30 tok/s, 65536 -> 34, 32769 -> 37).  The indexer ring keeps its own growth
+    int64_t  ring_taper_at_ = 0, ring_taper_size_ = 0;   // 0: off
     // MAYA_NC_KV_IDX_GROW=MAX (with MAYA_NC_KV_RING_GROW and the indexer ring): the indexer keys' ring grows with the
     // sequence on its own, up to MAX positions (the context: every row the indexer scores in VRAM), beyond the K/V
     // ring.  0: the indexer ring follows the K/V ring
@@ -31112,6 +31138,7 @@ class cuda_backend final : public backend {
 
     // the ring for a sequence of n positions: MIN doubled until n and a margin fit, at most MAX
     int64_t kv_ring_size_for(int64_t n) const {
+        if (ring_taper_at_ > 0 && n > ring_taper_at_) { return ring_taper_size_; }   // (MAYA_NC_KV_RING_TAPER)
         const int64_t need = n + std::max<int64_t>(1024, n / 16);
         return std::min(ring_steps_to(need), ring_grow_max_);
     }
@@ -31147,16 +31174,18 @@ class cuda_backend final : public backend {
             int64_t want  = kv_ring_size_for(n_after);
             int64_t iwant = idx_ring_size_for(n_after);
             const bool shrink = len0 < ring_grow_min_ && (want < kv_res_ || (iwant >= 0 && iwant < idx_res_));
+            // (MAYA_NC_KV_RING_TAPER: past T the K/V ring shrinks to its taper size in the middle of a sequence too)
+            const bool taper = !shrink && ring_taper_at_ > 0 && n_after > ring_taper_at_ && want < kv_res_;
             if (!shrink) {
                 if (want > kv_res_ && ring_grow_cap_ > 0) { want = std::min(want, ring_grow_cap_); }
-                want = std::max(want, kv_res_);
+                if (!taper) { want = std::max(want, kv_res_); }
                 if (iwant >= 0) {
                     if (iwant > idx_res_ && idx_grow_cap_ > 0) { iwant = std::min(iwant, idx_grow_cap_); }
                     iwant = std::max(iwant, idx_res_);
                 }
             }
             if (iwant >= 0) { iwant = std::max(iwant, want); }
-            if (shrink || want > kv_res_ || (iwant >= 0 && iwant > idx_res_)) { kv_ring_resize(want, iwant); }
+            if (shrink || taper || want > kv_res_ || (iwant >= 0 && iwant > idx_res_)) { kv_ring_resize(want, iwant); }
         }
         kv_mirror_fit(n_after);
     }
