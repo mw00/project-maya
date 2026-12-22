@@ -443,6 +443,8 @@ OTHERS = {("deepseek", "gguf-q8"): "UD-Q8_K_XL", ("deepseek", "gguf-q4"): "UD-Q4
           ("deepseek", "abliterated-256g"): "orcarouter Abliterated Mix-256G",
           ("deepseek", "gguf"): "GGUF", ("deepseek", "1214-gguf"): "GGUF",
           ("minimax", "exl3"): "EXL3 3.5 bpw", ("qwen", "q5_k_m"): "Q5_K_M",
+          # (Mistral 5 Flash: Mia-AiLab's EXL3 quant with TensorFold's EXL3 drafter - NEMOCHONK_FLASH_QUANTS)
+          ("nemochonk", "flash-exl3-3.0"): "EXL3 3.0 bpw (Mia-AiLab) + EXL3 drafter (TensorFold)",
           ("qwen", "ud-iq2_xs"): "unsloth UD-IQ2_XS",   # (the base model in unsloth's GGUF: maya.QWEN_UD)
           ("hy4", "q4_k_m"): "Q4_K_M",                  # (AngelSlim's Q4_K_M of Hy4-flash: maya.HY4)
           ("ik2", "maya-l"): "Maya-L",                  # (Maya's GGUF of Inkling-2-Mini, the setup's since v1.1.82)
@@ -469,6 +471,26 @@ DS4_1214_EXL3_QUANTS = (
     ("deepseek", "1214-exl3", "EXL3-2.9bpw", "deepseek-1214-exl3-2.9bpw"),
     ("deepseek", "1214-exl3-3.5", "EXL3-3.5bpw", "deepseek-1214-exl3-3.5bpw"),
 )
+# Mistral 5 Flash (NemoChonk-Flash-422B-A24B-Preview) on maya-nemochonk, the Nano's engine: Mia-AiLab's EXL3 quant at
+# 3.0 bits, packed by the setup into Maya's split GGUF (tools/nemochonk/pack_exl3.py), with TensorFold's calibrated EXL3
+# drafter experts (tools/nemochonk/tf_mtp_pack.cpp). Offered once its manifest pins every file
+# (tools/nemochonk/download-flash-exl3-3.0.json, maya.nemochonk_flash_published): (family, the setup's key, the quant's
+# name, the setup id) - read by setup_id / full_name / resolve as DeepSeek 1214's EXL3 quants are
+NEMOCHONK_FLASH = "NemoChonk-Flash-422B-A24B-Preview"
+NEMOCHONK_FLASH_SHOWN = "Mistral 5 Flash"
+NEMOCHONK_FLASH_QUANTS = (
+    ("nemochonk", "flash-exl3-3.0", "EXL3-3.0bpw", "nemochonk-flash-exl3-3.0"),
+)
+NEMOCHONK_FLASH_ALIASES = {"flash-exl3-3.0": ("mistral-5-flash", "mistral5-flash", "nemochonk-flash",
+                                              "nemochonk-flash-422b", "nemochonk-flash-422b-a24b",
+                                              "nemochonk-flash-422b-a24b-preview", "mistral-5-flash-exl3-3.0")}
+
+
+def nemochonk_flash(key) -> bool:
+    """Whether a NemoChonk file set (the setup's key) is Mistral 5 Flash's (NEMOCHONK_FLASH_QUANTS), not the Nano's."""
+    return str(key or "").lower() in {k for _, k, _, _ in NEMOCHONK_FLASH_QUANTS}
+
+
 DS4_1214_QUANTS = (("1214-maya-xs", "1214-maya-s", "1214-maya-m")
                    + tuple(k for _, k, _, _ in DS4_1214_UD_QUANTS)
                    + tuple(k for _, k, _, _ in DS4_1214_EXL3_QUANTS))
@@ -498,13 +520,15 @@ DS4_1214_RETIRED = ("1214-gguf-iq1_s", "1214-gguf-iq1_m", "1214-gguf-iq2_xxs", "
 DS4_RETIRED = DS4_1017_RETIRED + DS4_1214_RETIRED
 MODEL_KEY = {("deepseek", "1214-maya-xs"): DS4_1214, ("deepseek", "1214-maya-s"): DS4_1214,
              ("deepseek", "1214-maya-m"): DS4_1214,
-             **{(f, k): DS4_1214 for f, k, _, _ in DS4_1214_EXL3_QUANTS}}
+             **{(f, k): DS4_1214 for f, k, _, _ in DS4_1214_EXL3_QUANTS},
+             **{(f, k): NEMOCHONK_FLASH for f, k, _, _ in NEMOCHONK_FLASH_QUANTS}}
 SHOWN_KEY = {("deepseek", "1214-maya-xs"): DS4_1214_SHOWN,
              ("deepseek", "1214-maya-s"): DS4_1214_SHOWN,
              ("deepseek", "1214-maya-m"): DS4_1214_SHOWN,
              ("deepseek", "1214-gguf"): DS4_1214_SHOWN,
              **{(f, k): DS4_1214_SHOWN for f, k, _, _ in DS4_1214_UD_QUANTS},
              **{(f, k): DS4_1214_SHOWN for f, k, _, _ in DS4_1214_EXL3_QUANTS},
+             **{(f, k): NEMOCHONK_FLASH_SHOWN for f, k, _, _ in NEMOCHONK_FLASH_QUANTS},
              ("qwen", "ud-iq2_xs"): "Qwen-3.8-Flash-Next",
              ("ik2", "iq2_xxs-mix"): "Inkling 2 Small",   # (Inkling 2's other size: its own name on screen)
              ("ik2", "iq1_s-mix"): "Inkling 2 Small"}
@@ -562,7 +586,8 @@ def tier(family: str, key: str | None) -> str | None:
 
 def setup_id(family: str, key: str | None) -> str | None:
     """A Maya quant's setup id ("minimax-maya-xs"; unsloth's Qwen4 quants too, "qwen4-ud-q4_k_xl"), or None."""
-    return next((i for f, k, _, i in (*QUANTS, *QWEN4_QUANTS, *DS4_1214_UD_QUANTS, *DS4_1214_EXL3_QUANTS)
+    return next((i for f, k, _, i in (*QUANTS, *QWEN4_QUANTS, *DS4_1214_UD_QUANTS, *DS4_1214_EXL3_QUANTS,
+                                      *NEMOCHONK_FLASH_QUANTS)
                  if f == family and k == key), None)
 
 
@@ -574,6 +599,9 @@ def full_name(family: str, key: str | None) -> str | None:
     ud = next((n for f, k, n, _ in (*DS4_1214_UD_QUANTS, *DS4_1214_EXL3_QUANTS) if f == family and k == key), None)
     if ud:                                             # (1214 third-party quants: "DeepSeek-V4.1-Flash-1214-UD-IQ1_S", "-EXL3-2.9bpw")
         return f"{DS4_1214}-{ud}"
+    nc = next((n for f, k, n, _ in NEMOCHONK_FLASH_QUANTS if f == family and k == key), None)
+    if nc:                                             # (Mistral 5 Flash: "NemoChonk-Flash-422B-A24B-Preview-EXL3-3.0bpw")
+        return f"{NEMOCHONK_FLASH}-{nc}"
     t = tier(family, key)
     return f"{MODEL_KEY.get((family, key), MODEL[family])}-{t}" if t else None
 
@@ -635,6 +663,9 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
         return "deepseek", DS4_1214_MODEL_KEY
     for f, k, _, i in (*DS4_1214_UD_QUANTS, *DS4_1214_EXL3_QUANTS):   # (1214 GGUFs and EXL3 quants: setup ids and full names)
         if low in (i, full_name(f, k).lower()):
+            return f, k
+    for f, k, _, i in NEMOCHONK_FLASH_QUANTS:         # (Mistral 5 Flash: its setup id, full name and aliases)
+        if low in (i, full_name(f, k).lower(), *NEMOCHONK_FLASH_ALIASES.get(k, ())):
             return f, k
     if low in QWEN_IDS:
         return "qwen", "q5_k_m"
