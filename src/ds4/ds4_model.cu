@@ -2619,8 +2619,20 @@ struct Model::Impl {
     // the last request the service thread answered (host-mapped): how far behind it is, for the device's own answers
     // (DS4_SELF_ANSWER=0: the device always waits for the service thread's, as before)
     unsigned* lane_done = nullptr;
+    std::mutex lane_abort_mu;   // (the failing workers may be two: the abort table, the wedge and the
+    //  unwedge are plain host writes - a first loser's entries must not be half-overwritten by a second)
+    LaneAbort* lane_abort = nullptr;   // (a failed window's recovery: the device waits that would spin forever
+                                       //  poll it - lane_abort_set's comment has the protocol)
     bool self_answer = std::getenv("DS4_SELF_ANSWER") == nullptr || std::atoi(std::getenv("DS4_SELF_ANSWER")) != 0;
     unsigned seq_issued = 0;
+    std::vector<unsigned> run_arb0;  // each device's chunk arb_seq when a run of chunks started - a failed
+                                     //  run's rounds are all past it (arb_seq counts issues: a round the
+                                     //  failed member issued but never finished is the run's own, owed by no
+                                     //  one once it stopped - the floor must not be its counter at death)
+    std::vector<unsigned> win_ar0;   // each device's ar_seq when this window was planned - a failed window's
+                                     // all-reduce floor: every round past it was issued by the window itself,
+                                     // and a member that stopped mid-window owes none of them (an issued-but-
+                                     // unfinished round dies with it too: ar_seq counts issues, not completions)
     std::atomic<int> layer_of[kRing];
     std::thread service;
     std::atomic<bool> quit{false};
@@ -7522,6 +7534,11 @@ struct Model::Impl {
                              lane_nm > 1 ? ", a part a tensor-parallel member" : "");
             }
             if (!hmap(lane_done, 32, err)) return false;
+            if (!hmap(lane_abort, 1, err)) return false;
+            for (Dev& d : devs) {   // every device's waits read it: the pointer's own instance, per device
+                cudaSetDevice(d.id);
+                lane_abort_init(lane_abort);
+            }
             std::memset((void*) reqs, 0, sizeof(Req) * kRing);
             std::memset((void*) resps, 0, sizeof(Resp) * kRing);
             for (auto& x : layer_of) x.store(-1);
@@ -23749,7 +23766,11 @@ struct Model::Impl {
         dq_min_p = min_p;
         dq_seed = seed;
         dq_counter = counter;
+        // (a draft window's seqs are the newest ones: a failure anywhere in it - a layer, a copy, the head -
+        //  leaves them unpublished, and the lane waits for the first forever, as a trunk window's does)
+        const unsigned sq0 = seq_issued;
         const bool ok = draft_(y, out, conf, err, max_n, conf_min, cum_min, min_n);
+        if (!ok) lane_recover_after(sq0);
         pp_mark(11);
         if (!ok) drafts_q = false;
         if (max_drafts > 0 && (int) out.size() > max_drafts) {
@@ -23867,6 +23888,7 @@ struct Model::Impl {
                 const int il = g.nl + i;
                 dp.seq[il] = 0;
                 if (host_free(L[(size_t) il])) continue;
+                seq_room();   // (as plan_window's: a new seq needs a free slot)
                 dp.seq[il] = ++seq_issued;
                 layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
             }
@@ -24366,6 +24388,7 @@ struct Model::Impl {
                     const int il = g.nl + i;
                     dp2.seq[il] = 0;
                     if (host_free(L[(size_t) il])) continue;
+                    seq_room();   // (as plan_window's: a new seq needs a free slot)
                     dp2.seq[il] = ++seq_issued;
                     layer_of[dp2.seq[il] % kRing].store(il, std::memory_order_release);
                 }
@@ -24523,7 +24546,9 @@ struct Model::Impl {
         const double t0 = now_ms();
         drafts_q = false;
         seq_park();   // (every conversation's position in sqs)
+        const unsigned sq0 = seq_issued;   // (as draft_'s caller: the window's own seqs, recovered on failure)
         const bool ok = draft_multi_(sv, ys, n, out, conf, err);
+        if (!ok) lane_recover_after(sq0);
         seq_unpark();
         for (int c = 0; c < n && max_drafts > 0; ++c)
             if ((int) out[(size_t) c].size() > max_drafts) {
@@ -24559,6 +24584,7 @@ struct Model::Impl {
             const int il = g.nl + i;
             dp.seq[il] = 0;
             if (host_free(L[(size_t) il])) continue;
+            seq_room();   // (as plan_window's: a new seq needs a free slot)
             dp.seq[il] = ++seq_issued;
             layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
         }
@@ -31896,6 +31922,9 @@ struct Model::Impl {
         for (size_t di = 0; di < devs.size(); ++di)
             if (di < chunks.size() && chunks[di] != nullptr)
                 chunks[di]->at_k.store(-1, std::memory_order_release);
+        run_arb0.assign(devs.size(), 0u);   // (a failed run's abort floor: its own rounds are all past this)
+        for (size_t i = 0; i < devs.size(); ++i)
+            if (chunks[i] != nullptr) run_arb0[i] = chunks[i]->arb_seq;
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, &run, &errs] {
                 std::string e;
@@ -31906,7 +31935,13 @@ struct Model::Impl {
                     if (e != kHalted) {
                         std::fprintf(stderr, "ds4: CUDA%d's part of a run of chunks failed: %s\n", devs[di].id,
                                      errs[di].c_str());
-                        abort_run_waits();
+                        abort_run_waits();   // (chunk_sig / cpre / hred / ix / eg_abort: the run's own waits)
+                        // (the lane and the head are ours: the peer's chunk all-reduces wait for this member's
+                        //  rounds past the run's start, its hand-offs for wins of the run's chunks, and its head
+                        //  for flags no abort table covers - said now, not after the join: the run's wait loop
+                        //  never comes back if they stay)
+                        lane_abort_set_run(run, (int) di);
+                        lane_head_wedge();
                     }
                 }
             });
@@ -32059,6 +32094,35 @@ struct Model::Impl {
             mark_drain_broken();
             abort_run_waits();
         }
+        // (a failed run's healthy members ran on - their chunk all-reduces kept issuing past the failed
+        //  member's, so the members' arb_seq are apart and the next run's rounds, matched by number,
+        //  never line up: as a failed window's lane_realign.  The quiet has the flags still; the raise
+        //  is safe to both sides - the waits are >= and a flag slot's values only grow)
+        bool run_failed = false;
+        for (const std::string& e : errs)
+            if (!e.empty() && e != kHalted) run_failed = true;
+        if (run_failed) {
+            lane_devices_quiet();
+            for (const Group& G : groups) {   // (G.mem: device indices)
+                unsigned mx = 0;
+                for (int m : G.mem)
+                    if (m >= 0 && (size_t) m < chunks.size() && chunks[(size_t) m] != nullptr)
+                        mx = std::max(mx, chunks[(size_t) m]->arb_seq);
+                for (int m : G.mem)
+                    if (m >= 0 && (size_t) m < chunks.size() && chunks[(size_t) m] != nullptr)
+                        chunks[(size_t) m]->arb_seq = mx;
+            }
+            {   // (the healthy member's head ran on too: its head_seq is apart from the dead one's)
+                unsigned mh = 0;
+                for (const Dev& d : devs) mh = std::max(mh, d.head_seq);
+                for (Dev& d : devs) d.head_seq = mh;
+            }
+            lane_head_unwedge();
+            lane_abort_clear();
+        }
+        // (this runs before the drain / part early returns below: those would leave the
+        //  abort table armed and the head flags wedged, and a part-failed run can fall
+        //  back to local - the wedge would poison it)
         if (part_run) {
             std::string pe;
             if (!part_chunks_flush(pe)) {
@@ -32353,6 +32417,8 @@ struct Model::Impl {
     // the window's plan, in window order (the indexer's and the candidate source's sizes carry from window to window)
     // (wp.nrow > 0: a multi step's rows, row t at wp.rpos[t] - decoded tokens, never a picture's)
     void plan_window(int64_t p0, int T, WinPlan& wp) {
+        if (win_ar0.size() != devs.size()) win_ar0.assign(devs.size(), 0u);
+        for (size_t i = 0; i < devs.size(); ++i) win_ar0[i] = devs[i].ar_seq;
         wp.par = par;
         // (a multi step's rows always on the async path, whatever their count: its verify windows reach 16 rows,
         //  and the host-routed path's sums for them were not its own decode's - the answers drifted from alone; DS4_ASYNC_T, now 16, covers one request's windows)
@@ -32381,10 +32447,232 @@ struct Model::Impl {
             }
             wp.seq[il] = 0;
             if (wp.async && !host_free(l) && !away(il)) {
+                seq_room();   // (a new seq needs a free slot: an unconsumed one's request must not be overwritten)
                 wp.seq[il] = ++seq_issued;
                 layer_of[wp.seq[il] % kRing].store(il, std::memory_order_release);
             }
         }
+    }
+
+    // (a failed window's plan leaves seq numbers nothing is ever published for: serve_lane waits for the first
+    //  of them forever and the engine is dead for every request after.  Each such seq gets an empty request -
+    //  every pick -1, nothing to compute, answered at once.  A seq whose request was published already is left
+    //  alone: it gets its own answer.)
+    // (the device publishes a window's requests from kernels that can still be in flight when the host learns
+    //  the window failed, and its cross-group waits can spin forever: the group that owed the next hand-off
+    //  died with the window, and a healthy device's wait for it never ends - a plain drain would hang on it.
+    //  So the abort goes out first and the fill before the quiet: every wait of the window leaves at once -
+    //  a hand-off for its win, an all-reduce for a seq past what its group had issued - and what its groups
+    //  then compute from void rows goes nowhere (the window is failed, its answers have no reader, and the
+    //  next window's hand-offs carry a newer seq).  A late publish races the first fill - the slot may hold a
+    //  torn mix of the two - so the fill runs a second time past the quiet, unconditionally: with the window's
+    //  kernels done, that rewrite is the last write, and every hole ends as the host's own empty request.
+    //  Only the service thread plans windows, and it is here, failing: nothing new is launched while the
+    //  abort is out.)
+    // (one flag array into the abort table's kept entries: the same array twice keeps the lower floor,
+    //  a full table names the array it could not cover)
+    void lane_abort_add(LaneAbort::Ar* keep, int& n_keep, const unsigned* f, unsigned floor, const char* what) {
+        if (f == nullptr) return;
+        for (int i = 0; i < n_keep; ++i)
+            if (keep[i].base == f) {
+                keep[i].floor = std::min(keep[i].floor, floor);
+                return;
+            }
+        if (n_keep < LaneAbort::kAr) keep[n_keep++] = {f, floor};
+        else std::fprintf(stderr, "ds4: %s abort: LaneAbort::ar[] full - %p not covered\n", what, (const void*) f);
+    }
+    void lane_abort_set(unsigned dead) {
+        if (lane_abort == nullptr) return;
+        std::lock_guard<std::mutex> lk(lane_abort_mu);
+        lane_abort->win = 0u;   // (the trigger off while the floor table is rewritten: a wait that sees the
+        std::atomic_thread_fence(std::memory_order_release);   // win sees the floors below it too)
+        const int was_n = std::min(lane_abort->n_ar, LaneAbort::kAr);
+        lane_abort->n_ar = 0;   // (the count off while the entries are rewritten, as lane_abort_set_run's: a wait
+        LaneAbort::Ar keep[LaneAbort::kAr];   //  must never see new entries under an old count, nor the count with none)
+        for (int i = 0; i < was_n; ++i) keep[i] = {lane_abort->ar[i].base, lane_abort->ar[i].floor};
+        int n_keep = was_n;   // (a re-arm keeps the earlier entries: the lower floor covers both)
+        for (const Group& G : groups) {
+            unsigned fl = ~0u;   // the group's ar_seq when the failed window was planned: a round past it is
+            for (int m : G.mem) fl = std::min(fl, win_ar0[(size_t) m]);   // the window's own - owed by a member
+            for (const unsigned* f : {G.ar.flags, G.ar.pflags, G.ar.bflags})   // that stopped with it (issued or not)
+                lane_abort_add(keep, n_keep, f, fl, "window");
+        }
+        lane_abort->run_lo = lane_abort->run_hi = 0u;
+        for (int i = 0; i < n_keep; ++i) lane_abort->ar[i] = keep[i];
+        std::atomic_thread_fence(std::memory_order_release);
+        lane_abort->n_ar = n_keep;   // (last: the waits read n_ar before the entries)
+        std::atomic_thread_fence(std::memory_order_release);
+        lane_abort->win = dead;
+        std::atomic_thread_fence(std::memory_order_release);
+    }
+    // (a run of chunks that a member failed: the peer's all-reduces wait for the failed member's rounds past
+    //  what it had issued (its chunk's arb_seq, a counter of its own - not the window path's ar_seq, which
+    //  is why the window abort above does not register the chunk arrays: the floors would be numbers of
+    //  another space), and its hand-offs wait for wins of the run's chunks.  The run's whole win range is
+    //  set: the peer can be a chunk either side of the failed one's, and its waits are all inside the
+    //  range - a read holds the service thread, so no other run's wins are.  Two groups failing merge:
+    //  the entry list keeps the other group's, a floor only ever comes down)
+    void lane_abort_set_run(const Run& run, int di) {
+        if (lane_abort == nullptr || run.seq.empty() || di < 0 || (size_t) di >= chunks.size()
+            || chunks[(size_t) di] == nullptr)
+            return;
+        std::lock_guard<std::mutex> lk(lane_abort_mu);
+        lane_abort->win = 0u;
+        std::atomic_thread_fence(std::memory_order_release);
+        const int was_n = std::min(lane_abort->n_ar, LaneAbort::kAr);
+        lane_abort->n_ar = 0;
+        LaneAbort::Ar keep[LaneAbort::kAr];   // (as LaneAbort::ar[]: several failing groups may merge)
+        for (int i = 0; i < was_n; ++i) keep[i] = {lane_abort->ar[i].base, lane_abort->ar[i].floor};
+        int n_keep = was_n;
+        const Group& G = groups[(size_t) devs[(size_t) di].grp];
+        unsigned fl = ~0u;   // the group's arb_seq when the run started: a round past it is the run's own - owed
+        for (int m : G.mem)   // by a member that stopped with it, issued or not (arb_seq counts issues, and a round
+            if (m >= 0 && (size_t) m < run_arb0.size())   // it issued but never finished must abort too: its kernel
+                fl = std::min(fl, run_arb0[(size_t) m]);   // never wrote the flag the peer waits for)
+        if (fl == ~0u) fl = 0u;
+        for (const unsigned* f : {G.arb.flags, G.arb.pflags, G.arb.bflags})
+            lane_abort_add(keep, n_keep, f, fl, "chunks");
+        for (int i = 0; i < n_keep; ++i) lane_abort->ar[i] = keep[i];
+        std::atomic_thread_fence(std::memory_order_release);
+        lane_abort->n_ar = n_keep;   // (last of the table's fields: a spinning wait reads n_ar before the entries -
+        std::atomic_thread_fence(std::memory_order_release);   // it must never see the new entries under an old count)
+        lane_abort->run_lo = run.seq.front();
+        lane_abort->run_hi = run.seq.back();
+        std::atomic_thread_fence(std::memory_order_release);
+        if (std::getenv("DS4_DBG_WINDOW") != nullptr)
+            std::fprintf(stderr, "ds4: chunks abort: dev%d floor=%u n_ar=%d range=[%u,%u] base0=%p\n",
+                         di, fl, (int) lane_abort->n_ar, lane_abort->run_lo, lane_abort->run_hi,
+                         (const void*) G.arb.pflags);
+    }
+    void lane_abort_clear() {
+        if (lane_abort == nullptr) return;
+        std::lock_guard<std::mutex> lk(lane_abort_mu);
+        lane_abort->win = 0u;
+        lane_abort->run_lo = lane_abort->run_hi = 0u;
+        std::atomic_thread_fence(std::memory_order_release);
+        lane_abort->n_ar = 0;
+        std::atomic_thread_fence(std::memory_order_release);
+    }
+    void lane_devices_quiet() {
+        for (Dev& d : devs) {
+            cudaSetDevice(d.id);
+            (void) cudaDeviceSynchronize();
+        }
+    }
+    void lane_fill_hole(unsigned sq, bool force = false) {
+        std::lock_guard<std::mutex> lk(lane_abort_mu);   // (two failing workers may fill at once:
+        //  same bytes written, but a data race is not one to keep)
+        Req& r = reqs[sq % kRing];
+        if (!force && *(volatile unsigned*) &r.seq == sq) return;   // (published already: its own answer comes)
+        Req sr;
+        std::memset(&sr, 0, sizeof sr);
+        for (int t = 0; t < kWin; ++t)
+            for (int i = 0; i < kPicks; ++i) sr.ids[t][i] = -1;
+        sr.T = 1;
+        std::memcpy(&r, &sr, sizeof sr);   // (seq 0 first: the slot reads as no one's until the release)
+        std::atomic_thread_fence(std::memory_order_release);
+        *(volatile unsigned*) &r.seq = sq;
+    }
+    // (a failed window's healthy member ran on - its layers' all-reduce rounds and its head's
+    //  gathers kept issuing while the failed member's stopped at the failure, so the members'
+    //  ar_seq / head_seq are apart.  The next window's rounds are matched by number across the
+    //  members - the all-reduce's flag waits, the head's stage and ack waits - and a member
+    //  waiting for the other's round past what it will ever issue spins for good (the laggard's
+    //  own >= waits pass at once on the leader's old flags, so only the leader-side waits hang -
+    //  the laggard "exits ok" and the next window dies on the leader's first wait past the gap).
+    //  With the devices quiet the flags are still, so every member is raised to the group's max:
+    //  a >= wait skips a gap, and a flag slot's values only grow, so the raise is safe to both
+    //  sides.  The chunks path's arb_seq is a chunk's own - it dies with its window.)
+    void lane_realign() {
+        unsigned mx = 0;
+        for (const Dev& d : devs) mx = std::max(mx, d.ar_seq);
+        for (Dev& d : devs) d.ar_seq = mx;
+        mx = 0;
+        for (const Dev& d : devs) mx = std::max(mx, d.head_seq);
+        for (Dev& d : devs) d.head_seq = mx;
+    }
+    // (the head's gathers between a group's members wait on its own flags, keyed by head_seq - a
+    //  space no abort table covers (the waits pass the flag pointer, not an array base).  A failed
+    //  window's or run's healthy member would spin at its head for the dead one's stage / ack, and
+    //  after it ran on its head_seq is apart, so the next head's slot numbers never line up.  The
+    //  wedge writes every head flag to its maximum - any wait of the dead one's passes at once,
+    //  with whatever is in the stage buffer (the window / run is failed; its logits have no reader)
+    //  - and the recovery zeroes them back, so the next head's waits read from zero as at boot)
+    void lane_head_wedge() {
+        std::lock_guard<std::mutex> lk(lane_abort_mu);
+        // (INT_MAX, not ~0u: the waits compare (int)(flag - seq) - ~0u reads as -1, below every seq)
+        for (Group& G : groups) {
+            if (G.lg_flag != nullptr)
+                for (size_t i = 0; i < 2 * (size_t) (G.ar.nm > 1 ? G.ar.nm - 1 : 0) * 32; ++i)
+                    *(volatile unsigned*) (G.lg_flag + i) = 0x7fffffffu;
+            if (G.lg_ack != nullptr)
+                for (size_t i = 0; i < 2 * 32; ++i) *(volatile unsigned*) (G.lg_ack + i) = 0x7fffffffu;
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+    }
+    // (not zeroed: the head's backpressure - a member waits, before its put, for the lead's ack of the
+    //  round before last, and that ack is a PAST round's - a zeroed slot would wedge the next head against
+    //  its own lead.  The realigned head_seq reads as 'every round to here is done', which is exactly the
+    //  state the members' counters say: call this after the head_seq realign, never before it)
+    void lane_head_unwedge() {
+        std::lock_guard<std::mutex> lk(lane_abort_mu);
+        for (Group& G : groups) {
+            if (G.lg_flag == nullptr && G.lg_ack == nullptr) continue;
+            unsigned mh = 0;
+            for (int m : G.mem)
+                if (m >= 0 && (size_t) m < devs.size()) mh = std::max(mh, devs[(size_t) m].head_seq);
+            if (G.lg_flag != nullptr)
+                for (size_t i = 0; i < 2 * (size_t) (G.ar.nm > 1 ? G.ar.nm - 1 : 0) * 32; ++i)
+                    *(volatile unsigned*) (G.lg_flag + i) = mh;
+            if (G.lg_ack != nullptr)
+                for (size_t i = 0; i < 2 * 32; ++i) *(volatile unsigned*) (G.lg_ack + i) = mh;
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+    }
+    void lane_recover_seq(const unsigned* seq, unsigned dead) {   // a plan's seqs: seq[il], 0 = none
+        const double t0 = now_ms();
+        lane_head_wedge();   // (idempotent: the failing worker usually did; a failure found elsewhere - the
+        //  tail's sync, graphs, a part window, the pipe's completion - reaches here without one, and a
+        //  member spinning at its head's stage / ack would hold the quiet below for good)
+        lane_abort_set(dead);
+        int n1 = 0;
+        for (int il = 0; il < kMaxL; ++il)   // the first fill is for the quiet's liveness: the window's answer
+            if (seq[il] != 0) { lane_fill_hole(seq[il]); ++n1; }   // waits need the lane moving past the holes
+        std::fprintf(stderr, "ds4: window recovery: abort(win=%u) fill#1(%d holes) at %.1f ms\n", dead, n1, now_ms() - t0);
+        lane_devices_quiet();
+        lane_realign();
+        lane_head_unwedge();
+        std::fprintf(stderr, "ds4: window recovery: quiet done at %.1f ms\n", now_ms() - t0);
+        for (int il = 0; il < kMaxL; ++il)   // the second, past the quiet, is the authoritative one: the window's
+            if (seq[il] != 0) lane_fill_hole(seq[il], true);   // late kernels are done, and whatever they wrote -
+        lane_abort_clear();   // a torn mix of their own publish and the first fill - is replaced wholesale
+        std::fprintf(stderr, "ds4: window recovery: fill#2 done, cleared at %.1f ms\n", now_ms() - t0);
+    }
+    void lane_recover_wplan() { lane_recover_seq(wplan.seq, wplan.win); }
+    // a range's seqs, published or not: a drafter window plans into its own local dp, and any of its many
+    // failure returns - a layer, a copy, the head - leaves that plan's holes; the seqs issued since are the
+    // window's own, so the caller recovers the range without knowing the plan.  No abort: its hand-offs are
+    // enqueued put-then-get on the one service thread, so none is left waiting for a send that never comes;
+    // the MTP blocks are nm == 1 (whole on one device; layer set-up), so a drafter layer has no all-reduce
+    // flags to wait for, and the head's stage/ack is the one device wait on this path - the head wedge above
+    // releases it.  A failure in the middle of a drafter block is the same path as one before the first layer.
+    void lane_recover_after(unsigned from) {
+        lane_head_wedge();   // (a drafter failure found past its own run: same as lane_recover_seq's)
+        for (unsigned sq = from + 1u; sq <= seq_issued; ++sq) lane_fill_hole(sq);
+        lane_devices_quiet();
+        lane_realign();   // (as lane_recover_seq's: a drafter window's healthy member ran on too)
+        lane_head_unwedge();   // (and its head flags back to the realigned state, as that one's)
+        for (unsigned sq = from + 1u; sq <= seq_issued; ++sq) lane_fill_hole(sq, true);
+        lane_abort_clear();
+    }
+    // (the request ring is kRing slots: a new seq that lands on an unconsumed one's slot overwrites its
+    //  request, and the lane waits for the older seq forever.  A failed window's recovered empties can leave
+    //  a whole layer-count of them in use at once, so before a seq is issued there is room for it: the lane
+    //  answers an empty request at once, so this waiting ends - and the engine's quit ends it too.)
+    void seq_room() {
+        while (lane_done != nullptr && !quit.load(std::memory_order_relaxed)
+               && seq_issued - *(volatile unsigned*) lane_done >= (unsigned) kRing)
+            std::this_thread::yield();
     }
 
     // host_free_on's layers: every expert in VRAM (none on the CPU lane, nothing to stream or swap in) - on one GPU, or
@@ -32700,18 +32988,37 @@ struct Model::Impl {
         prof_window = prof_on || (layout_probe && st.prof_rows < kWin);
         prof_T = T;   // (DS4_PROF: the window's rows: Stats::prof_rows)
         n_logits = std::min(logits_rows, T);
+        // (a window that fails part way: its tokens were pushed onto the conversation already - take them back,
+        //  as the multi path does, or the next prompt's in-place check trusts a toks tail the state never reached
+        //  and the whole continuation is generated one token off the real context)
+        const auto roll_back = [&] {
+            if ((int64_t) toks.size() > p0) toks.resize((size_t) p0);
+            if ((int64_t) ctoks.size() > p0) ctoks.resize((size_t) p0);
+        };
+        const auto window_failed = [&]() -> bool {   // (the two always together on a failure path)
+            roll_back();
+            lane_recover_wplan();
+            return false;
+        };
+        // (and the seq numbers plan_window issued for this window's later layers are holes: no request is ever
+        //  published for them, serve_lane waits for the first of them forever and every request after the failed
+        //  one hangs at its first window - reproduced: a 42-token read stuck at 0 of 42 for minutes, the engine
+        //  at 200% CPU spinning.  Each unpublished seq gets an empty request - every pick -1, nothing to compute,
+        //  answered at once - and the lane goes on; a seq whose request was published already gets its own
+        //  answer.  The abort, the fill and the quiet - the how and why on lane_recover_seq.)
+
         const double tl = now_ms();
         if (!tspec.active && graphs_want(p0, T)) {   // (MAYA_DS4_GRAPHS: a decode step's window as one replayed graph - one GPU or,
             for (Dev& e : devs)
                 if (e.ev_seed != nullptr) CK(cudaEventSynchronize(e.ev_seed));
-            if (!graphs_run(p0, T, err)) return false;   // the threads form, every member's own graph)
+            if (!graphs_run(p0, T, err)) return window_failed();   // the threads form, every member's own graph)
         } else if (par) {
-            if (!forward_par(p0, T, err)) return false;
-        } else if (!forward_serial(p0, T, err)) return false;
+            if (!forward_par(p0, T, err)) return window_failed();
+        } else if (!forward_serial(p0, T, err)) return window_failed();
         st.layer_ms += now_ms() - tl;
         if (part_link() && !part_window_out(p0, T, tk, logits_rows, seed_rows, err)) {
             part_failed = true;
-            return false;
+            return window_failed();
         }
         for (auto& b : eg_win)
             if (b->live) eg_finish(*b);
@@ -32720,8 +33027,14 @@ struct Model::Impl {
         Dev& d = devs[(size_t) head_dev];
         CK(cudaSetDevice(d.id));
         const double th = now_ms();
-        CK(cudaStreamSynchronize(d.st));
+        // (the window's own tail: its failure is a window failure like any earlier one's - the tokens are
+        //  pushed, pos is not moved yet, and the plan's later layers' seqs can be holes)
+        const cudaError_t se = cudaStreamSynchronize(d.st);
         st.head_ms += now_ms() - th;
+        if (se != cudaSuccess) {
+            err = std::string("the head's sync: ") + cudaGetErrorString(se);
+            return window_failed();
+        }
         prof_collect(false);
         if (track_state) {
             // Launch async drafter ring seeding on d_dev BEFORE cache_tick() so it overlaps with tick_flush() and sampling.
@@ -33468,6 +33781,11 @@ struct Model::Impl {
                 return;
             }
             // the threads form: every member's worker traverses its own device
+            // (a traversal that fails leaves only host bookkeeping to undo: a fill suppresses every launch and a
+            //  capture only records them - no kernel of the window runs on a device during either, so no wait of
+            //  this window can be left spinning and the worker takes no abort/fill here.  The caller restores the
+            //  host counters and retries the window eager; that retry runs through forward_par/forward_serial,
+            //  whose workers do the abort + fill for a failure found against a running window.)
             for (int di : members) {
                 GraphMem& m = w.mem[(size_t) di];
                 workers[(size_t) di]->submit([this, di, p0, T, mode, &m, &errs, &capres, &members] {
@@ -33880,7 +34198,18 @@ struct Model::Impl {
         for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, p0, T, &errs] {
                 std::string e;
-                if (!run_dev((int) di, p0, T, wplan, e)) errs[di] = e.empty() ? "a device's thread failed" : e;
+                if (!run_dev((int) di, p0, T, wplan, e)) {
+                    errs[di] = e.empty() ? "a device's thread failed" : e;
+                    // (the recovery starts now, not after the join - two of its three acts the other members'
+                    //  threads cannot wait for: a healthy member's all-reduce would wait this one's rounds for
+                    //  good, and its answer waits wait for the lane, which waits at this window's holes until
+                    //  they are filled - the join would never come, and the recovery that fills them would
+                    //  never run.  Same values from every failing member: the writes are idempotent)
+                    lane_abort_set(wplan.win);
+                    lane_head_wedge();
+                    for (int il = 0; il < kMaxL; ++il)
+                        if (wplan.seq[il] != 0) lane_fill_hole(wplan.seq[il]);
+                }
             });
         for (auto& w : workers) w->wait();
         for (const std::string& e : errs)
@@ -33911,6 +34240,8 @@ struct Model::Impl {
     bool run_dev(int di, int64_t p0, int T, const WinPlan& wp, std::string& err) {
         Dev& d = devs[(size_t) di];
         cudaSetDevice(d.id);
+        const bool dbg = std::getenv("DS4_DBG_WINDOW") != nullptr;   // (a hung member thread's whereabouts)
+        if (dbg) std::fprintf(stderr, "ds4: dev%d run_dev enter win=%u\n", di, wp.win);
         cudaStream_t s = d.st;
         const int D = g.dim, H = g.hc;
         bool started = false;
@@ -33970,7 +34301,10 @@ struct Model::Impl {
                 if (x.n > 0) xfer_get(x, sr.x_flag, wp.win, s);
             }
             if (mi == 0 && !tap(d, il, T, err)) return false;
-            if (!layer(L0, mi, p0, T, wp, err)) return false;
+            if (!layer(L0, mi, p0, T, wp, err)) {
+                if (dbg) std::fprintf(stderr, "ds4: dev%d run_dev layer %d FAILED win=%u\n", di, il, wp.win);
+                return false;
+            }
             if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, il, p0, T);
             const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
             if (last && mi == 0 && il + 1 < g.nl) xfer_put(hand_xfer(d.hand, d, T, true), d.hand_flag, wp.win, d.xcnt, s);
@@ -33980,12 +34314,16 @@ struct Model::Impl {
                 idle_win[(size_t) di].store(wp.win, std::memory_order_release);
             }
         }
-        if (d.grp == devs[(size_t) head_dev].grp && !away(g.nl - 1) && !head_rows_dev(di, T, err)) return false;
+        if (d.grp == devs[(size_t) head_dev].grp && !away(g.nl - 1) && !head_rows_dev(di, T, err)) {
+            if (dbg) std::fprintf(stderr, "ds4: dev%d run_dev head_rows FAILED win=%u\n", di, wp.win);
+            return false;
+        }
         if (!idle_ev.empty() && d.grp != back_grp &&
             graphs::t_mode == graphs::Mode::kEager) {   // (its turn over: the expert cache's copies from here, copy_open)
             CK(cudaEventRecord(idle_ev[(size_t) di], s));
             idle_win[(size_t) di].store(wp.win, std::memory_order_release);
         }
+        if (dbg) std::fprintf(stderr, "ds4: dev%d run_dev exit ok win=%u\n", di, wp.win);
         return true;
     }
 
@@ -35653,6 +35991,10 @@ struct Model::Impl {
         std::vector<cudaEvent_t> ev_ckv, ev_ik;   // [source]
         cudaEvent_t ev_head = nullptr;            // its step's head, on the head's stream
         std::vector<int> seqs;                    // its step's rows' conversations, a row each
+        unsigned plan_seq[kMaxL] = {};            // its step's plan's seqs: a failed complete recovers from
+                                                  // these, not the member wplan - the other slot's submit
+                                                  // holds that by then
+        unsigned plan_win = 0;                    // the step's win, for the abort (its own waits)
         bool live = false;
     };
     PipeSlot pslot[2];
@@ -35872,6 +36214,7 @@ struct Model::Impl {
                 q.slot_held = false;
                 q.state_dirty = true;
             }
+            lane_recover_wplan();   // (as step_runs' forward-failure path: unpublished seqs are holes the lane waits for)
             p.seqs.clear();
             mrows.clear();
             n_logits = 0;
@@ -35881,6 +36224,8 @@ struct Model::Impl {
             return false;
         }
         p.seqs.assign(sv, sv + n);
+        std::memcpy(p.plan_seq, wplan.seq, sizeof p.plan_seq);
+        p.plan_win = wplan.win;
         p.live = true;
         seq_unpark();
         return true;
@@ -35900,6 +36245,9 @@ struct Model::Impl {
         if (e != cudaSuccess) {
             err = std::string("the pipelined step: ") + cudaGetErrorString(e);
             seq_park();
+            // (the step's tokens were pushed at its submit and its pos never moved: take them back, and the
+            //  plan the submit saved - not the member wplan, the other slot's submit holds that by then -
+            //  fills the step's unpublished seqs, or the lane waits for the first forever)
             for (int c : p.seqs) {
                 SeqState& q = sqs[(size_t) c];
                 if ((int64_t) q.toks.size() > q.pos) q.toks.resize((size_t) q.pos);
@@ -35913,6 +36261,7 @@ struct Model::Impl {
             logits_all = false;
             chunk_logits.clear();
             seq_unpark();
+            lane_recover_seq(p.plan_seq, p.plan_win);
             return false;
         }
         seq_park();
@@ -36129,7 +36478,7 @@ struct Model::Impl {
             if (se != cudaSuccess) {
                 (void) cudaGetLastError();
                 err = std::string("the multi step: ") + cudaGetErrorString(se);
-                ok = false;
+                ok = false;   // (the unified failure cleanup below takes the rows' tokens back and recovers the plan)
             }
         }
         if (ok) {
@@ -36167,6 +36516,10 @@ struct Model::Impl {
             n_logits = 0;
             logits_all = false;
             chunk_logits.clear();
+            // (the plan's later layers' seqs are holes as on the sync path above - a mid-window forward failure leaves
+            //  them unpublished, and serve_lane waits for the first of them forever: every request after the failed one
+            //  hangs at its first window.  The single conversation's forward() recovers them; this path did not.)
+            lane_recover_wplan();
         }
         if (host_timing && ok) {
             timing.pre += ht_pre; timing.launch += ht_launch; timing.sync += ht_sync; timing.tick += ht_tick;
