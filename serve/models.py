@@ -600,7 +600,16 @@ _q4_mtp: dict = {}
 def qwen4moe_has_mtp(cfg: dict) -> bool | None:
     """Whether a Qwen4-35B-A3B config's GGUF has its MTP layer - the drafter maya-qwen4moe's --drafting mtp runs (every
     unsloth GGUF has it: nextn_predict_layers 1, blk.40) - by tools/qwen4moe_detect.py's reading of its header; None
-    when that cannot be read (the file not here yet).  Kept per file and its size and time."""
+    when that cannot be read (the file not here yet).  Kept per file and its size and time.
+    An external MTP drafter file named by --mtp (e.g. a FITQ base whose own header has no MTP block) counts as MTP too."""
+    args = [str(a) for a in cfg.get("args") or []]
+    mtp = flag(args, "--mtp")
+    if mtp:
+        try:
+            if Path(mtp).is_file():
+                return True                        # (the engine loads this separate Q8_0 MTP drafter: --drafting mtp)
+        except OSError:
+            pass
     p = qwen4moe_gguf(cfg)
     try:
         st = p.stat() if p is not None else None

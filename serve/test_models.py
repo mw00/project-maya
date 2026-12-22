@@ -485,6 +485,20 @@ class Settings(unittest.TestCase):
             self.assertIn(why, str(e.exception))
         self.assertEqual(M.flag(M.apply(cfg, {"context": 262144})["args"], "--max-context"), "262144")
 
+    def test_qwen4_external_mtp_drafter_counts_as_mtp(self):
+        """A Qwen4 config whose model file has no MTP block but names one by --mtp FILE (FITQ base + the Q8_0 drafter):
+        Drafting offers MTP, and a save writes --drafting mtp."""
+        cfg = M.read(self.qwen4_cfg())
+        mtp = self.d / "mtp.gguf"
+        mtp.write_bytes(b"x" * 100)
+        cfg = {**cfg, "args": cfg["args"] + ["--mtp", str(mtp)]}
+        self.assertTrue(M.qwen4moe_has_mtp(cfg))
+        self.assertIn("mtp", M.choices(cfg)["draft"])
+        m = M.apply(cfg, {"draft": "mtp"})
+        self.assertEqual(M.flag(m["args"], "--drafting"), "mtp")
+        self.assertEqual(M.settings_of(m)["draft"], "mtp")
+        self.assertIsNone(M.qwen4moe_has_mtp(M.read(self.qwen4_cfg())))      # (no --mtp, unreadable model: unknown)
+
     def test_qwen4_a_pc_with_no_gpu_saves_its_config(self):
         """A PC with no GPU the engine computes on: the setup writes gpu: [] (maya.write_config_qwen4moe), so its config
         has no card to pick - a save from the Models page (its dry run first) must pass it through, empty or set."""
