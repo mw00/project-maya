@@ -28480,6 +28480,24 @@ class cuda_backend final : public backend {
         }
         serialize_seq(st, out);
     }
+    uint64_t seq_write_file(int32_t seq, std::FILE * f) const override {
+        need(seq);
+        auto * self = const_cast<cuda_backend *>(this);
+        self->drain_mixed_helper_if_needed();
+        SeqGpu & st = *seqs_[(size_t) seq];
+        if (mtp_) {
+            if (tp_) { self->flush_mtp_tp(st); }
+            else { self->flush_mtp_pipe(st); }
+        }
+        uint64_t n = 0;
+        serialize_seq_to(st, [&](const void * p, size_t b) {
+            if (b > 0 && std::fwrite(p, 1, b, f) != b) {
+                throw error("sequence state: could not write the file");
+            }
+            n += (uint64_t) b;
+        });
+        return n;
+    }
     void seq_read(int32_t seq, const uint8_t * data, size_t n) override {
         need(seq);
         drain_mixed_helper_if_needed();
@@ -33404,6 +33422,33 @@ class cuda_backend final : public backend {
     // serialize full GPU sequence state (GDP + native KV + optional MTP state) in NCSG v1 layout
     void serialize_seq(const SeqGpu & st, std::vector<uint8_t> & out) const {
         const size_t orig_sz = out.size();
+        try {
+            out.reserve(orig_sz + (size_t) serialized_bytes_est(st));
+            serialize_seq_to(st, [&](const void * p, size_t n) { append_raw_bytes(out, p, n); });
+        } catch (...) {
+            out.resize(orig_sz);
+            throw;
+        }
+    }
+    uint64_t serialized_bytes_est(const SeqGpu & st) const {
+        const int64_t len = std::max<int64_t>(0, st.len);
+        const size_t rb_k = kv_row_bytes(st.kv_mode, D_);
+        const size_t rb_v = kv_row_bytes(st.kv_mode, Vd_);
+        const size_t rb_i = kv_row_bytes(idx_kv_mode(), Id_);
+        const int64_t mn = mtp_ ? std::max<int64_t>(0, len - 1) : 0;
+        const uint64_t conv_n = (uint64_t) 3 * (uint64_t) m_.hp.gdp_channels();
+        const uint64_t s_n = (uint64_t) G_ * (uint64_t) Vh_ * (uint64_t) K_;
+        uint64_t t = 4u * 6u + 8u * 12u + (uint64_t) gdp_count_ * (16ull + (conv_n + s_n) * 4ull)
+                     + (uint64_t) sparse_count_ * (32ull + (uint64_t) len * (uint64_t) (rb_k + rb_v + rb_i));
+        if (mtp_) {
+            t += 8ull + (uint64_t) E_ * 4ull + 32ull + (uint64_t) mn * (uint64_t) (rb_k + rb_v + rb_i);
+        }
+        return t;
+    }
+    // The state's bytes in order, handed to put(p, n): a vector, or a file (MAYA_NC_LIVE_FILE), host K/V rows
+    // straight from where they live.
+    template <class Put>
+    void serialize_seq_to(const SeqGpu & st, Put && put) const {
         const int64_t len = st.len;
         if (len < 0 || len > n_ctx_) {
             throw error("sequence state: invalid sequence length");
@@ -33421,21 +33466,19 @@ class cuda_backend final : public backend {
             NCCK(cudaDeviceSynchronize());
         }
 
-        const uint64_t conv_n = (uint64_t) 3 * (uint64_t) m_.hp.gdp_channels();
-        const uint64_t s_n = (uint64_t) G_ * (uint64_t) Vh_ * (uint64_t) K_;
-        const uint64_t kv_layer_payload = 32ull + (uint64_t) len * (uint64_t) (rb_k + rb_v + rb_i);
-        const uint64_t gdp_layer_payload = 16ull + (conv_n + s_n) * 4ull;
-        uint64_t total_est = 4u * 6u + 8u * 12u
-                             + (uint64_t) gdp_count_ * gdp_layer_payload
-                             + (uint64_t) sparse_count_ * kv_layer_payload;
-        if (mtp_) {
-            total_est += 8ull + (uint64_t) E_ * 4ull
-                         + 32ull + (uint64_t) mn * (uint64_t) (rb_k + rb_v + rb_i);
-        }
-        try {
-            out.reserve(orig_sz + (size_t) total_est);
-            auto u32 = [&](uint32_t v) { append_raw_bytes(out, &v, 4); };
-            auto u64 = [&](uint64_t v) { append_raw_bytes(out, &v, 8); };
+        {
+            auto u32 = [&](uint32_t v) { put(&v, 4); };
+            auto u64 = [&](uint64_t v) { put(&v, 8); };
+            std::vector<uint8_t> tmp;
+            auto dev = [&](const void * d, size_t nb) {   // device bytes, in pieces of at most 256 MiB
+                const size_t step = (size_t) 256 << 20;
+                for (size_t o = 0; o < nb; o += step) {
+                    const size_t c = std::min(step, nb - o);
+                    tmp.resize(c);
+                    NCCK(cudaMemcpy(tmp.data(), (const uint8_t *) d + o, c, cudaMemcpyDeviceToHost));
+                    put(tmp.data(), c);
+                }
+            };
             auto append_kv_one = [&](const SeqGpu::KvSt & kv, int64_t n_rows) {
                 if (kv.n < n_rows) {
                     throw error("sequence state: internal K/V length shorter than sequence");
@@ -33447,33 +33490,15 @@ class cuda_backend final : public backend {
                 cudaSetDevice(devs_[(size_t) kv.di].runtime);
                 u64((uint64_t) kb);
                 if (kb > 0) {
-                    const size_t p = out.size();
-                    out.resize(p + kb);
-                    if (kv_stream_on_) {
-                        std::memcpy(out.data() + p, kv.h_k, kb);
-                    } else {
-                        NCCK(cudaMemcpy(out.data() + p, kv.k, kb, cudaMemcpyDeviceToHost));
-                    }
+                    if (kv_stream_on_) { put(kv.h_k, kb); } else { dev(kv.k, kb); }
                 }
                 u64((uint64_t) vb);
                 if (vb > 0) {
-                    const size_t p = out.size();
-                    out.resize(p + vb);
-                    if (kv_stream_on_) {
-                        std::memcpy(out.data() + p, kv.h_v, vb);
-                    } else {
-                        NCCK(cudaMemcpy(out.data() + p, kv.v, vb, cudaMemcpyDeviceToHost));
-                    }
+                    if (kv_stream_on_) { put(kv.h_v, vb); } else { dev(kv.v, vb); }
                 }
                 u64((uint64_t) ib);
                 if (ib > 0) {
-                    const size_t p = out.size();
-                    out.resize(p + ib);
-                    if (kv_idx_host_) {
-                        std::memcpy(out.data() + p, kv.h_idx_k, ib);
-                    } else {
-                        NCCK(cudaMemcpy(out.data() + p, kv.idx_k, ib, cudaMemcpyDeviceToHost));
-                    }
+                    if (kv_idx_host_) { put(kv.h_idx_k, ib); } else { dev(kv.idx_k, ib); }
                 }
             };
 
@@ -33489,7 +33514,11 @@ class cuda_backend final : public backend {
             u32(0u);
             u64((uint64_t) len);
 
-            append_gdp_bytes(st, out);
+            {
+                std::vector<uint8_t> g;
+                append_gdp_bytes(st, g);
+                put(g.data(), g.size());
+            }
 
             for (uint32_t si = 0; si < sparse_count_; ++si) {
                 const SeqGpu::KvSt & kv = tp_ ? st.kv[(size_t) si * (size_t) tp_n_] : st.kv[(size_t) si];
@@ -33502,17 +33531,11 @@ class cuda_backend final : public backend {
             if (mtp_) {
                 const size_t lh_bytes = (size_t) E_ * sizeof(float);
                 u64((uint64_t) E_);
-                const size_t p = out.size();
-                out.resize(p + lh_bytes);
                 cudaSetDevice(devs_[0].runtime);
-                NCCK(cudaMemcpy(out.data() + p, tp_ ? st.last_h_tp[0] : st.last_h,
-                                lh_bytes, cudaMemcpyDeviceToHost));
+                dev(tp_ ? st.last_h_tp[0] : st.last_h, lh_bytes);
                 const SeqGpu::KvSt & mkv = tp_ ? st.mtp_kv_tp[0] : st.mtp_kv;
                 append_kv_one(mkv, mn);
             }
-        } catch (...) {
-            out.resize(orig_sz);
-            throw;
         }
     }
 

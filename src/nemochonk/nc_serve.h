@@ -121,6 +121,8 @@ struct serve_options {
     std::string          keep_file;              // where they are written at the end and read at the start ("": none)
     std::string          keep_key;               // the identity that file must carry (engine, model, settings)
     uint64_t             keep_file_bytes = UINT64_MAX;  // the most that file may hold
+    std::string          live_file;              // MAYA_NC_LIVE_FILE: the live conversation alone across starts
+    std::string          live_key;               // the identity that file must carry
     bool                 no_reuse       = false;  // every prompt is read from 0 (MAYA_NC_NO_REUSE: cold measurements;
                                                  // state, restore points and kept conversations are still kept)
     int                  logprobs_max   = 20;    // INFO logprobs: the most LP alternatives (0: no LP lines, a

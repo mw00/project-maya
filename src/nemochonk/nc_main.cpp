@@ -1223,6 +1223,12 @@ int run(int argc, char ** argv) {
         so.keep_key = strf("maya-nemochonk %s|%s|%s|kv %s", nc::engine_version(), a.model.c_str(),
                            hp.arch.c_str(), bi.kv_type.c_str());
     }
+    if (const char * lf = std::getenv("MAYA_NC_LIVE_FILE"); lf && *lf) {
+        so.live_file = lf;
+        so.live_key  = strf("maya-nemochonk %s|%s|%s|kv %s", nc::engine_version(), a.model.c_str(), hp.arch.c_str(),
+                            bi.kv_type.c_str());
+        say(strf("maya-nemochonk: env MAYA_NC_LIVE_FILE=%s (state_io=%d)", lf, be->state_io() ? 1 : 0));
+    }
     so.no_reuse = no_reuse;
     so.ablate_loaded = ablate_loaded;
     so.ablate_default = a.ablate_default;

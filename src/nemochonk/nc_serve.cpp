@@ -1488,6 +1488,8 @@ struct serve_session::impl {
         c.file          = keep_file ? o.keep_file : std::string();
         c.key           = keep_file ? o.keep_key : std::string();
         c.file_bytes    = o.keep_file_bytes;
+        c.live_file     = keep_file ? o.live_file : std::string();
+        c.live_key      = keep_file ? o.live_key : std::string();
         return c;
     }
 
@@ -2832,8 +2834,10 @@ int serve_session::run() {
     // the conversations kept at the last QUIT (7.3): before READY, so the start time covers it
     if (P.n_par > 1) {
         P.slots[0]->cv->load();
+        P.slots[0]->cv->live_load();
     } else {
         P.cv.load();
+        P.cv.live_load();
     }
     std::string s;
     for (const std::string & l : serve_info_lines(P.be, P.opt)) {
@@ -2881,8 +2885,10 @@ int serve_session::run() {
     wd_end();
     // QUIT, the end of input or a closed output: what is kept goes to its file (7.3)
     if (P.n_par > 1) {
+        P.slots[0]->cv->live_save();
         P.slots[0]->cv->save();
     } else {
+        P.cv.live_save();
         P.cv.save();
     }
     if (P.ch->reader_done.load() || !P.out_broken) {
