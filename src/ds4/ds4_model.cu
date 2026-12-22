@@ -2438,6 +2438,41 @@ struct Model::Impl {
     };
     std::vector<SeqState> sqs;   // empty: one conversation (Options::seqs 1)
     int sq_bound = 0;
+
+    // ---- MAYA_DS4_KV_POOL=1 (--parallel > 1, CUDA VMM): reserve contiguous full max_context VAs for every
+    // conversation's ckv/ik buffers, backed by a shared per-device physical chunk pool (sized to 1x max_context
+    // by default). Optional packed sub-chunk VRAM slab tier (MAYA_DS4_KV_SLAB_ROWS) packs short/medium slots into
+    // one contiguous VRAM slab and promotes on demand to VMM via D2D copy. Overflowing slots spill cleanly to
+    // zero-copy host-mapped pinned RAM and return to VRAM on reset().
+    bool kv_pool_on = false;
+    bool kv_pool_want = false;
+    bool kv_pool_lazy = false;
+    int64_t kv_pool_toks = 0;
+#if !defined(MAYA_USE_HIP)
+    struct KvVmmBuf {
+        CUdeviceptr va = 0;
+        size_t va_bytes = 0;
+        size_t row_bytes = 0;
+        int ratio = 1;
+        int64_t cap = 0;
+        std::vector<CUmemGenericAllocationHandle> chunks;
+        uint8_t* host_spill = nullptr;
+        size_t host_bytes = 0;
+        uint8_t* slab_ptr = nullptr;
+        size_t slab_bytes = 0;
+        int64_t slab_rows = 0;
+        bool in_slab = false;
+    };
+    struct KvVmmDevPool {
+        size_t gran = 0;
+        size_t total_chunks = 0;
+        std::vector<CUmemGenericAllocationHandle> free_chunks;
+    };
+    std::vector<KvVmmDevPool> kv_vmm_devs;
+    // [slot][src][dev]
+    std::vector<std::vector<std::vector<KvVmmBuf>>> kv_vmm_ckv, kv_vmm_ik;
+    std::vector<bool> kv_slot_spilled;
+#endif
     std::vector<int> sq_base;
     std::vector<int> mrows;      // the last multi step's rows' conversations (sample_multi)
     std::vector<uint32_t> prof;       // [nl][n_exp] routed-expert hits
@@ -3595,6 +3630,7 @@ struct Model::Impl {
         }
         rc_cv.notify_all();
         if (rc_th.joinable()) rc_th.join();
+        kv_pool_free();
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
             for (void* p : d.allocs) cudaFree(p);
@@ -6701,6 +6737,22 @@ struct Model::Impl {
                 dev_scores_cap[(size_t) l.dev] = std::max(dev_scores_cap[(size_t) l.dev], keys);
             }
 
+#if !defined(MAYA_USE_HIP)
+        {
+            const char* kpe = ds4_env("DS4_KV_POOL");
+            if (kpe != nullptr && std::atoi(kpe) != 0 && o.seqs > 1) {
+                if (vmm::api().ok) {
+                    kv_pool_want = true;
+                    const char* kpt = ds4_env("DS4_KV_POOL_TOK");
+                    kv_pool_toks = (kpt != nullptr && std::atoll(kpt) > 0)
+                                       ? std::max<int64_t>(16384, std::min<int64_t>(o.max_context * (int64_t) o.seqs, std::atoll(kpt)))
+                                       : (int64_t) o.max_context;
+                } else {
+                    std::fprintf(stderr, "ds4: MAYA_DS4_KV_POOL ignored (%s)\n", vmm::api().why.c_str());
+                }
+            }
+        }
+#endif
         // per device: the scratch, the caches, the dense weights
         for (size_t di = 0; di < devs.size(); ++di) {
             Dev& d = devs[di];
@@ -6792,10 +6844,12 @@ struct Model::Impl {
                     CK(cudaEventCreateWithFlags(&s.ev_ik, cudaEventDisableTiming));
                     CK(cudaSetDevice(d.id));
                 }
-                if (s.ckv[di] != nullptr && !dalloc(d, s.ckv[di], (size_t) s.cap * ckv_rb(), err, &d.caches))
-                    return false;
-                if (s.ik[di] != nullptr && !dalloc(d, s.ik[di], (size_t) s.cap * ik_rb(), err, &d.caches))
-                    return false;
+                if (!kv_pool_want) {
+                    if (s.ckv[di] != nullptr && !dalloc(d, s.ckv[di], (size_t) s.cap * ckv_rb(), err, &d.caches))
+                        return false;
+                    if (s.ik[di] != nullptr && !dalloc(d, s.ik[di], (size_t) s.cap * ik_rb(), err, &d.caches))
+                        return false;
+                }
             }
         }
         for (Src& sr : srcs) {
@@ -14631,6 +14685,416 @@ struct Model::Impl {
     bool multi_attn = true;
     static_assert(kMaRows == kWin, "a multi step's rows");
 
+    void kv_pool_free() {
+#if !defined(MAYA_USE_HIP)
+        const vmm::Api& a = vmm::api();
+        auto free_grid = [&](std::vector<std::vector<std::vector<KvVmmBuf>>>& grid) {
+            for (auto& by_src : grid)
+                for (auto& by_dev : by_src)
+                    for (size_t di = 0; di < by_dev.size(); ++di) {
+                        KvVmmBuf& b = by_dev[di];
+                        if (b.host_spill != nullptr) {
+                            cudaFreeHost(b.host_spill);
+                            b.host_spill = nullptr;
+                            b.host_bytes = 0;
+                        }
+                        if (a.ok && di < kv_vmm_devs.size()) {
+                            const size_t gran = kv_vmm_devs[di].gran;
+                            if (b.va != 0 && !b.chunks.empty()) {
+                                (void) a.unmap(b.va, b.chunks.size() * gran);
+                                for (CUmemGenericAllocationHandle h : b.chunks)
+                                    if (h != 0) (void) a.release(h);
+                                b.chunks.clear();
+                            }
+                            if (b.va != 0 && b.va_bytes > 0) {
+                                (void) a.addr_free(b.va, b.va_bytes);
+                                b.va = 0;
+                                b.va_bytes = 0;
+                            }
+                        }
+                    }
+            grid.clear();
+        };
+        free_grid(kv_vmm_ckv);
+        free_grid(kv_vmm_ik);
+        if (a.ok) {
+            for (KvVmmDevPool& dp : kv_vmm_devs) {
+                for (CUmemGenericAllocationHandle h : dp.free_chunks)
+                    if (h != 0) (void) a.release(h);
+                dp.free_chunks.clear();
+            }
+        }
+        kv_vmm_devs.clear();
+        kv_slot_spilled.clear();
+        kv_pool_on = false;
+#endif
+    }
+
+#if !defined(MAYA_USE_HIP)
+    static size_t kv_need_chunks(const KvVmmBuf& b, int64_t need_pos, size_t gran) {
+        if (b.va == 0 || b.row_bytes == 0 || gran == 0) return 0;
+        const int64_t rows = std::min<int64_t>(b.cap, std::max<int64_t>(1, (need_pos + b.ratio - 1) / b.ratio + 1));
+        const size_t bytes = (size_t) rows * b.row_bytes;
+        return std::max<size_t>(1, (bytes + gran - 1) / gran);
+    }
+
+    bool kv_vmm_map_chunk(size_t di, KvVmmBuf& b, CUmemGenericAllocationHandle h, std::string& err) {
+        const vmm::Api& a = vmm::api();
+        const size_t gran = kv_vmm_devs[di].gran;
+        const CUdeviceptr addr = b.va + (CUdeviceptr) (b.chunks.size() * gran);
+        cudaSetDevice(devs[di].id);
+        CUresult r = a.map(addr, gran, 0, h, 0);
+        if (r != CUDA_SUCCESS) {
+            err = "kv_pool: cuMemMap failed (CUresult " + std::to_string((int) r) + ") on CUDA" + std::to_string(devs[di].id);
+            return false;
+        }
+        CUmemAccessDesc ad{};
+        ad.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        ad.location.id = devs[di].id;
+        ad.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        r = a.set_access(addr, gran, &ad, 1);
+        if (r != CUDA_SUCCESS) {
+            (void) a.unmap(addr, gran);
+            err = "kv_pool: cuMemSetAccess failed (CUresult " + std::to_string((int) r) + ") on CUDA" + std::to_string(devs[di].id);
+            return false;
+        }
+        if (cudaMemsetAsync((void*) addr, 0, gran, devs[di].st) != cudaSuccess) {
+            (void) cudaGetLastError();
+            (void) a.unmap(addr, gran);
+            err = "kv_pool: cudaMemsetAsync failed on CUDA" + std::to_string(devs[di].id);
+            return false;
+        }
+        b.chunks.push_back(h);
+        return true;
+    }
+
+    void kv_vmm_trim_buf(size_t di, KvVmmBuf& b, size_t keep_chunks, uint8_t& synced_dev) {
+        const vmm::Api& a = vmm::api();
+        const size_t gran = kv_vmm_devs[di].gran;
+        if (b.host_spill != nullptr || b.va == 0 || b.chunks.size() <= keep_chunks) return;
+        if (!synced_dev) {
+            cudaSetDevice(devs[di].id);
+            (void) cudaStreamSynchronize(devs[di].st);
+            synced_dev = 1;
+        }
+        while (b.chunks.size() > keep_chunks) {
+            const size_t idx = b.chunks.size() - 1;
+            const CUmemGenericAllocationHandle h = b.chunks.back();
+            (void) a.unmap(b.va + (CUdeviceptr) (idx * gran), gran);
+            b.chunks.pop_back();
+            kv_vmm_devs[di].free_chunks.push_back(h);
+        }
+    }
+
+    static size_t kv_spill_bytes(const KvVmmBuf& b, int64_t need_pos, size_t live) {
+        const size_t cap_b = (size_t) b.cap * b.row_bytes;
+        const size_t rows = (size_t) std::max<int64_t>(4096, (need_pos + b.ratio - 1) / b.ratio + 2048);
+        const size_t align = 4ULL << 20;
+        const size_t want = std::max(live, ((rows * b.row_bytes) + align - 1) & ~(align - 1));
+        return std::min(cap_b, want);
+    }
+
+    bool kv_vmm_grow_spill_slot(int s, int64_t need_pos, std::string& err) {
+        SeqState& q = sqs[(size_t) s];
+        bool need_any = false;
+        for (size_t j = 0; j < srcs.size() && !need_any; ++j)
+            for (size_t di = 0; di < devs.size(); ++di) {
+                const auto need_b = [&](const KvVmmBuf& b) -> bool {
+                    if (b.host_spill == nullptr) return false;
+                    const size_t req = (size_t) ((need_pos + b.ratio - 1) / b.ratio + 64) * b.row_bytes;
+                    return req > b.host_bytes && b.host_bytes < (size_t) b.cap * b.row_bytes;
+                };
+                if (need_b(kv_vmm_ckv[(size_t) s][j][di]) || need_b(kv_vmm_ik[(size_t) s][j][di])) {
+                    need_any = true;
+                    break;
+                }
+            }
+        if (!need_any) return true;
+        for (Dev& d : devs) {
+            cudaSetDevice(d.id);
+            (void) cudaStreamSynchronize(d.st);
+        }
+        auto grow_one = [&](KvVmmBuf& b, uint8_t*& qptr, uint8_t*& sptr) -> bool {
+            if (b.host_spill == nullptr) return true;
+            const size_t cap_b = (size_t) b.cap * b.row_bytes;
+            const size_t req = (size_t) ((need_pos + b.ratio - 1) / b.ratio + 64) * b.row_bytes;
+            if (req <= b.host_bytes || b.host_bytes >= cap_b) return true;
+            const size_t nb = std::min(cap_b, std::max(b.host_bytes * 2, kv_spill_bytes(b, need_pos, b.host_bytes)));
+            void* hp = nullptr;
+            if (cudaHostAlloc(&hp, nb + 64, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "kv_pool: host spill grow (" + std::to_string(nb >> 20) + " MiB) failed";
+                return false;
+            }
+            std::memcpy(hp, b.host_spill, b.host_bytes);
+            std::memset((uint8_t*) hp + b.host_bytes, 0, nb - b.host_bytes);
+            cudaFreeHost(b.host_spill);
+            b.host_spill = (uint8_t*) hp;
+            b.host_bytes = nb;
+            qptr = b.host_spill;
+            if (s == sq_bound) sptr = b.host_spill;
+            return true;
+        };
+        for (size_t j = 0; j < srcs.size(); ++j)
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (!grow_one(kv_vmm_ckv[(size_t) s][j][di], q.ckv[j][di], srcs[j].ckv[di])) return false;
+                if (!grow_one(kv_vmm_ik[(size_t) s][j][di], q.ik[j][di], srcs[j].ik[di])) return false;
+            }
+        drop_decode_graphs();
+        return true;
+    }
+
+    bool kv_vmm_spill_slot(int s, int64_t need_pos, std::string& err) {
+        if (s < 0 || (size_t) s >= sqs.size() || kv_slot_spilled[(size_t) s]) return true;
+        const vmm::Api& a = vmm::api();
+        for (Dev& d : devs) {
+            cudaSetDevice(d.id);
+            (void) cudaStreamSynchronize(d.st);
+        }
+        SeqState& q = sqs[(size_t) s];
+        auto spill_one = [&](KvVmmBuf& b, uint8_t*& qptr, uint8_t*& sptr, size_t di) -> bool {
+            if (b.va == 0 || b.host_spill != nullptr) return true;
+            const size_t gran = kv_vmm_devs[di].gran;
+            const size_t cap_b = (size_t) b.cap * b.row_bytes;
+            const bool from_slab = b.in_slab && b.slab_ptr != nullptr;
+            const size_t live = from_slab ? std::min(cap_b, b.slab_bytes) : std::min(cap_b, b.chunks.size() * gran);
+            const void* src_p = from_slab ? (const void*) b.slab_ptr : (const void*) b.va;
+            const size_t bytes = kv_spill_bytes(b, need_pos, live);
+            void* hp = nullptr;
+            if (cudaHostAlloc(&hp, bytes + 64, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "kv_pool: host spill cudaHostAlloc (" + std::to_string(bytes >> 20) + " MiB) failed";
+                return false;
+            }
+            cudaSetDevice(devs[di].id);
+            if (live > 0 && cudaMemcpy(hp, src_p, live, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                (void) cudaGetLastError();
+                cudaFreeHost(hp);
+                err = "kv_pool: host spill D2H failed on CUDA" + std::to_string(devs[di].id);
+                return false;
+            }
+            if (live < bytes) std::memset((uint8_t*) hp + live, 0, bytes - live);
+            while (!b.chunks.empty()) {
+                const size_t idx = b.chunks.size() - 1;
+                const CUmemGenericAllocationHandle h = b.chunks.back();
+                (void) a.unmap(b.va + (CUdeviceptr) (idx * gran), gran);
+                b.chunks.pop_back();
+                kv_vmm_devs[di].free_chunks.push_back(h);
+            }
+            b.in_slab = false;
+            b.host_spill = (uint8_t*) hp;
+            b.host_bytes = bytes;
+            qptr = b.host_spill;
+            if (s == sq_bound) sptr = b.host_spill;
+            return true;
+        };
+        for (size_t j = 0; j < srcs.size(); ++j)
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (!spill_one(kv_vmm_ckv[(size_t) s][j][di], q.ckv[j][di], srcs[j].ckv[di], di)) return false;
+                if (!spill_one(kv_vmm_ik[(size_t) s][j][di], q.ik[j][di], srcs[j].ik[di], di)) return false;
+            }
+        kv_slot_spilled[(size_t) s] = true;
+        drop_decode_graphs();
+        std::fprintf(stderr, "ds4: kv_pool: conversation slot %d exceeded shared VRAM pool, spilled to zero-copy pinned RAM\n", s);
+        return true;
+    }
+
+    void kv_vmm_unspill_slot(int s) {
+        if (s < 0 || (size_t) s >= sqs.size() || !kv_slot_spilled[(size_t) s]) return;
+        for (Dev& d : devs) {
+            cudaSetDevice(d.id);
+            (void) cudaStreamSynchronize(d.st);
+        }
+        SeqState& q = sqs[(size_t) s];
+        auto restore_one = [&](KvVmmBuf& b, uint8_t*& qptr, uint8_t*& sptr, size_t di) {
+            if (b.host_spill == nullptr) return;
+            cudaFreeHost(b.host_spill);
+            b.host_spill = nullptr;
+            b.host_bytes = 0;
+            if (b.slab_ptr != nullptr) {
+                cudaSetDevice(devs[di].id);
+                (void) cudaMemsetAsync(b.slab_ptr, 0, b.slab_bytes, devs[di].st);
+                b.in_slab = true;
+                qptr = b.slab_ptr;
+                if (s == sq_bound) sptr = b.slab_ptr;
+                return;
+            }
+            qptr = (uint8_t*) b.va;
+            if (s == sq_bound) sptr = (uint8_t*) b.va;
+            if ((!kv_pool_lazy || s == 0) && b.chunks.empty() && !kv_vmm_devs[di].free_chunks.empty()) {
+                CUmemGenericAllocationHandle h = kv_vmm_devs[di].free_chunks.back();
+                kv_vmm_devs[di].free_chunks.pop_back();
+                std::string dummy;
+                if (!kv_vmm_map_chunk(di, b, h, dummy)) kv_vmm_devs[di].free_chunks.push_back(h);
+            }
+        };
+        for (size_t j = 0; j < srcs.size(); ++j)
+            for (size_t di = 0; di < devs.size(); ++di) {
+                restore_one(kv_vmm_ckv[(size_t) s][j][di], q.ckv[j][di], srcs[j].ckv[di], di);
+                restore_one(kv_vmm_ik[(size_t) s][j][di], q.ik[j][di], srcs[j].ik[di], di);
+            }
+        kv_slot_spilled[(size_t) s] = false;
+        drop_decode_graphs();
+    }
+#endif
+
+    void kv_trim(int s, int64_t new_pos, bool allow_zero_s0 = false) {
+#if !defined(MAYA_USE_HIP)
+        if (!kv_pool_on || s < 0 || (size_t) s >= sqs.size()) return;
+        if (new_pos <= 0 && kv_slot_spilled[(size_t) s]) {
+            kv_vmm_unspill_slot(s);
+            return;
+        }
+        if (kv_slot_spilled[(size_t) s]) return;
+        SeqState& q = sqs[(size_t) s];
+        std::vector<uint8_t> synced(devs.size(), 0);
+        bool demoted = false;
+        auto trim_or_demote = [&](size_t di, KvVmmBuf& b, uint8_t*& qptr, uint8_t*& sptr) {
+            if (b.va == 0 || b.in_slab) return;
+            const size_t gran = kv_vmm_devs[di].gran;
+            if (new_pos <= 0 && b.slab_ptr != nullptr) {
+                kv_vmm_trim_buf(di, b, 0u, synced[di]);
+                cudaSetDevice(devs[di].id);
+                (void) cudaMemsetAsync(b.slab_ptr, 0, b.slab_bytes, devs[di].st);
+                b.in_slab = true;
+                qptr = b.slab_ptr;
+                if (s == sq_bound) sptr = b.slab_ptr;
+                demoted = true;
+                return;
+            }
+            const bool drop_all = kv_pool_lazy && new_pos <= 0 && (s != 0 || allow_zero_s0);
+            const size_t keep = drop_all ? 0u : kv_need_chunks(b, new_pos + kWin, gran);
+            kv_vmm_trim_buf(di, b, keep, synced[di]);
+        };
+        for (size_t j = 0; j < srcs.size(); ++j)
+            for (size_t di = 0; di < devs.size(); ++di) {
+                trim_or_demote(di, kv_vmm_ckv[(size_t) s][j][di], q.ckv[j][di], srcs[j].ckv[di]);
+                trim_or_demote(di, kv_vmm_ik[(size_t) s][j][di], q.ik[j][di], srcs[j].ik[di]);
+            }
+        if (demoted) drop_decode_graphs();
+#else
+        (void) s;
+        (void) new_pos;
+        (void) allow_zero_s0;
+#endif
+    }
+
+    struct SeqMask {
+        uint64_t w[4] = {};
+        void set(int s) {
+            if (s >= 0 && s < 256) w[s >> 6] |= (1ull << (s & 63));
+        }
+        bool test(int s) const { return s >= 0 && s < 256 && ((w[s >> 6] >> (s & 63)) & 1ull) != 0; }
+        static SeqMask one(int s) {
+            SeqMask m;
+            m.set(s);
+            return m;
+        }
+    };
+
+    bool kv_ensure(int s, int64_t need_pos, const SeqMask& active_mask, bool parked, std::string& err, bool sync_new = false) {
+#if !defined(MAYA_USE_HIP)
+        if (!kv_pool_on || s < 0 || (size_t) s >= sqs.size()) return true;
+        if (kv_slot_spilled[(size_t) s]) return kv_vmm_grow_spill_slot(s, need_pos, err);
+        auto need_rows_of = [&](const KvVmmBuf& b) -> int64_t {
+            return std::min<int64_t>(b.cap, std::max<int64_t>(1, (need_pos + b.ratio - 1) / b.ratio + 1));
+        };
+        auto buf_needs_work = [&](size_t di, const KvVmmBuf& b) -> bool {
+            if (b.va == 0 || b.host_spill != nullptr) return false;
+            if (b.in_slab) return need_rows_of(b) > b.slab_rows;
+            return kv_need_chunks(b, need_pos, kv_vmm_devs[di].gran) > b.chunks.size();
+        };
+        bool need_any = false;
+        for (size_t j = 0; j < srcs.size() && !need_any; ++j)
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (buf_needs_work(di, kv_vmm_ckv[(size_t) s][j][di]) ||
+                    buf_needs_work(di, kv_vmm_ik[(size_t) s][j][di])) {
+                    need_any = true;
+                    break;
+                }
+            }
+        if (!need_any) return true;
+        auto trim_others = [&]() {
+            for (int o2 = 0; o2 < (int) sqs.size(); ++o2) {
+                if (o2 == s || active_mask.test(o2)) continue;
+                const int64_t op = parked ? sqs[(size_t) o2].pos : seq_pos(o2);
+                kv_trim(o2, op);
+            }
+        };
+        SeqState& qs = sqs[(size_t) s];
+        std::vector<bool> touched(devs.size(), false);
+        std::vector<bool> promo_synced(devs.size(), false);
+        bool promoted_any = false;
+        auto grow_buf = [&](size_t di, KvVmmBuf& b, uint8_t*& qptr, uint8_t*& sptr) -> bool {
+            if (!buf_needs_work(di, b)) return true;
+            const bool promoting = b.in_slab;
+            if (promoting && !promo_synced[di]) {
+                cudaSetDevice(devs[di].id);
+                (void) cudaStreamSynchronize(devs[di].st);
+                promo_synced[di] = true;
+            }
+            const size_t gran = kv_vmm_devs[di].gran;
+            const size_t want = kv_need_chunks(b, need_pos, gran);
+            while (b.chunks.size() < want) {
+                if (kv_vmm_devs[di].free_chunks.empty()) trim_others();
+                if (kv_vmm_devs[di].free_chunks.empty()) {
+                    if (!kv_vmm_spill_slot(s, need_pos, err)) return false;
+                    return true;
+                }
+                CUmemGenericAllocationHandle h = kv_vmm_devs[di].free_chunks.back();
+                kv_vmm_devs[di].free_chunks.pop_back();
+                if (!kv_vmm_map_chunk(di, b, h, err)) {
+                    kv_vmm_devs[di].free_chunks.push_back(h);
+                    return false;
+                }
+                touched[di] = true;
+            }
+            if (promoting) {
+                cudaSetDevice(devs[di].id);
+                if (b.slab_bytes > 0 &&
+                    cudaMemcpyAsync((void*) b.va, b.slab_ptr, b.slab_bytes, cudaMemcpyDeviceToDevice, devs[di].st) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    err = "kv_pool: slab->VMM D2D promote failed on CUDA" + std::to_string(devs[di].id);
+                    return false;
+                }
+                b.in_slab = false;
+                qptr = (uint8_t*) b.va;
+                if (s == sq_bound) sptr = (uint8_t*) b.va;
+                promoted_any = true;
+                touched[di] = true;
+            }
+            return true;
+        };
+        for (size_t j = 0; j < srcs.size(); ++j)
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (!grow_buf(di, kv_vmm_ckv[(size_t) s][j][di], qs.ckv[j][di], srcs[j].ckv[di])) return false;
+                if (kv_slot_spilled[(size_t) s]) return true;
+                if (!grow_buf(di, kv_vmm_ik[(size_t) s][j][di], qs.ik[j][di], srcs[j].ik[di])) return false;
+                if (kv_slot_spilled[(size_t) s]) return true;
+            }
+        if (promoted_any) drop_decode_graphs();
+        if (sync_new || promoted_any) {
+            for (size_t di = 0; di < devs.size(); ++di)
+                if (touched[di]) {
+                    cudaSetDevice(devs[di].id);
+                    if (cudaStreamSynchronize(devs[di].st) != cudaSuccess) {
+                        err = "kv_pool: stream sync failed";
+                        return false;
+                    }
+                }
+        }
+        return true;
+#else
+        (void) s;
+        (void) need_pos;
+        (void) active_mask;
+        (void) parked;
+        (void) err;
+        (void) sync_new;
+        return true;
+#endif
+    }
+
     // ---- --parallel: several conversations (Options::seqs), each its own rings, partial groups and KV
     bool alloc_seqs(std::string& err) {
         const int n = std::max(1, o.seqs);
@@ -14651,6 +15115,187 @@ struct Model::Impl {
         sqs.assign((size_t) n, SeqState{});
         std::vector<size_t> before(devs.size());
         for (size_t di = 0; di < devs.size(); ++di) before[di] = devs[di].caches;
+#if !defined(MAYA_USE_HIP)
+        if (kv_pool_want) {
+            const char* kpl = ds4_env("DS4_KV_POOL_LAZY");
+            kv_pool_lazy = kpl != nullptr ? (std::atoi(kpl) != 0) : (!graphs_on && n > 4);
+            const char* ksr = ds4_env("DS4_KV_SLAB_ROWS");
+            const int64_t kv_slab_rows = (kv_pool_lazy && n > 1 && ksr != nullptr) ? std::max<int64_t>(0, std::atoll(ksr)) : 0LL;
+            const char* klf = ds4_env("DS4_KV_POOL_LAZY_FLOOR");
+            const int kv_lazy_floor = klf != nullptr ? std::max(1, std::atoi(klf)) : -1;
+            const vmm::Api& a = vmm::api();
+            kv_vmm_devs.assign(devs.size(), KvVmmDevPool{});
+            kv_vmm_ckv.assign((size_t) n, std::vector<std::vector<KvVmmBuf>>(srcs.size(), std::vector<KvVmmBuf>(devs.size())));
+            kv_vmm_ik.assign((size_t) n, std::vector<std::vector<KvVmmBuf>>(srcs.size(), std::vector<KvVmmBuf>(devs.size())));
+            kv_slot_spilled.assign((size_t) n, false);
+            size_t tot_pool_bytes = 0, tot_saved_bytes = 0;
+            for (size_t di = 0; di < devs.size(); ++di) {
+                Dev& d = devs[di];
+                cudaSetDevice(d.id);
+                (void) cudaFree(nullptr);
+                CUmemAllocationProp prop{};
+                prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+                prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+                prop.location.id = d.id;
+                size_t gran = 0;
+                CUresult r = a.granularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+                if (r != CUDA_SUCCESS || gran == 0) {
+                    err = "kv_pool: cuMemGetAllocationGranularity failed on CUDA" + std::to_string(d.id);
+                    return false;
+                }
+                kv_vmm_devs[di].gran = gran;
+                size_t base_chunks = 0, n_bufs = 0, eager_n = 0;
+                for (size_t j = 0; j < srcs.size(); ++j) {
+                    const Src& sr = srcs[j];
+                    const int64_t pool_rows = std::min<int64_t>(sr.cap, (kv_pool_toks + sr.ratio - 1) / sr.ratio + 1);
+                    if (sr.ckv[di] != nullptr) {
+                        const size_t cb = (size_t) pool_rows * ckv_rb();
+                        base_chunks += std::max<size_t>(1, (cb + gran - 1) / gran);
+                        ++n_bufs;
+                        eager_n += (size_t) n * ((size_t) sr.cap * ckv_rb());
+                    }
+                    if (sr.ik[di] != nullptr) {
+                        const size_t ib = (size_t) pool_rows * ik_rb();
+                        base_chunks += std::max<size_t>(1, (ib + gran - 1) / gran);
+                        ++n_bufs;
+                        eager_n += (size_t) n * ((size_t) sr.cap * ik_rb());
+                    }
+                }
+                const size_t def_floor = kv_slab_rows > 0 ? std::min<size_t>((size_t) n, 4u) : (size_t) n;
+                const size_t floor_n = kv_lazy_floor > 0 ? std::min<size_t>((size_t) n, (size_t) kv_lazy_floor) : def_floor;
+                const size_t min_for_n = n_bufs * floor_n;
+                const size_t total_chunks = kv_pool_lazy ? std::max(base_chunks, min_for_n) : (base_chunks + n_bufs * (size_t) (n - 1));
+                const size_t extra_chunks = total_chunks > base_chunks ? (total_chunks - base_chunks) : 0u;
+                kv_vmm_devs[di].total_chunks = total_chunks;
+                kv_vmm_devs[di].free_chunks.reserve(total_chunks);
+                for (size_t ci = 0; ci < total_chunks; ++ci) {
+                    CUmemGenericAllocationHandle h = 0;
+                    if ((r = a.create(&h, gran, &prop, 0)) != CUDA_SUCCESS) {
+                        err = "kv_pool: cuMemCreate failed (CUresult " + std::to_string((int) r) + ") on CUDA" + std::to_string(d.id);
+                        return false;
+                    }
+                    kv_vmm_devs[di].free_chunks.push_back(h);
+                }
+                d.caches += base_chunks * gran;
+                before[di] = d.caches;
+                d.caches += extra_chunks * gran;
+                tot_pool_bytes += total_chunks * gran;
+                if (eager_n > total_chunks * gran) tot_saved_bytes += eager_n - total_chunks * gran;
+            }
+            std::vector<std::vector<uint8_t*>> slab_ckv_base(srcs.size(), std::vector<uint8_t*>(devs.size(), nullptr));
+            std::vector<std::vector<uint8_t*>> slab_ik_base(srcs.size(), std::vector<uint8_t*>(devs.size(), nullptr));
+            std::vector<std::vector<size_t>> slab_ckv_stride(srcs.size(), std::vector<size_t>(devs.size(), 0));
+            std::vector<std::vector<size_t>> slab_ik_stride(srcs.size(), std::vector<size_t>(devs.size(), 0));
+            size_t tot_slab_bytes = 0;
+            if (kv_slab_rows > 0) {
+                for (size_t j = 0; j < srcs.size(); ++j)
+                    for (size_t di = 0; di < devs.size(); ++di) {
+                        const Src& sr = srcs[j];
+                        const int64_t srows = std::min<int64_t>(sr.cap, kv_slab_rows);
+                        if (srows <= 0) continue;
+                        if (sr.ckv[di] != nullptr) {
+                            const size_t st = (((size_t) srows * ckv_rb()) + 255u) & ~size_t(255u);
+                            if (!dalloc(devs[di], slab_ckv_base[j][di], (size_t) n * st, err, &devs[di].caches)) return false;
+                            slab_ckv_stride[j][di] = st;
+                            tot_slab_bytes += (size_t) n * st;
+                        }
+                        if (sr.ik[di] != nullptr) {
+                            const size_t st = (((size_t) srows * ik_rb()) + 255u) & ~size_t(255u);
+                            if (!dalloc(devs[di], slab_ik_base[j][di], (size_t) n * st, err, &devs[di].caches)) return false;
+                            slab_ik_stride[j][di] = st;
+                            tot_slab_bytes += (size_t) n * st;
+                        }
+                    }
+            }
+            for (int s = 0; s < n; ++s) {
+                SeqState& q = sqs[(size_t) s];
+                q.win.assign((size_t) nmem, nullptr);
+                q.c_kv.assign((size_t) nmem, nullptr);
+                q.c_score.assign((size_t) nmem, nullptr);
+                q.ckv.assign(srcs.size(), std::vector<uint8_t*>(devs.size(), nullptr));
+                q.ik.assign(srcs.size(), std::vector<uint8_t*>(devs.size(), nullptr));
+                for (size_t i = 0; i < L.size(); ++i)
+                    for (int m = 0; m < L[i].nm; ++m) {
+                        Layer& l = member(L[i], m);
+                        const size_t k = (size_t) sq_base[i] + (size_t) m;
+                        if (s == 0) {
+                            q.win[k] = l.win;
+                            q.c_kv[k] = l.c_kv;
+                            q.c_score[k] = l.c_score;
+                            continue;
+                        }
+                        Dev& d = devs[(size_t) l.dev];
+                        if (!dalloc(d, q.win[k], (size_t) g.win * win_rb(), err, &d.caches)) return false;
+                        if (l.c_kv != nullptr && !dalloc(d, q.c_kv[k], (size_t) l.ratio * g.hd, err, &d.caches)) return false;
+                        if (l.c_score != nullptr && !dalloc(d, q.c_score[k], (size_t) l.ratio * g.hd, err, &d.caches))
+                            return false;
+                    }
+                auto init_vmm_buf = [&](size_t di, const Src& sr, size_t rb, uint8_t* slab_base, size_t slab_st, KvVmmBuf& b, uint8_t*& out_ptr) -> bool {
+                    const size_t gran = kv_vmm_devs[di].gran;
+                    const size_t va_b = (((size_t) sr.cap * rb) + gran - 1) / gran * gran;
+                    cudaSetDevice(devs[di].id);
+                    CUdeviceptr va = 0;
+                    CUresult r = a.reserve(&va, va_b, gran, 0, 0);
+                    if (r != CUDA_SUCCESS) {
+                        err = "kv_pool: cuMemAddressReserve failed (CUresult " + std::to_string((int) r) + ") on CUDA" + std::to_string(devs[di].id);
+                        return false;
+                    }
+                    b.va = va;
+                    b.va_bytes = va_b;
+                    b.row_bytes = rb;
+                    b.ratio = std::max(1, sr.ratio);
+                    b.cap = sr.cap;
+                    if (slab_base != nullptr && slab_st > 0 && kv_slab_rows > 0) {
+                        const int64_t srows = std::min<int64_t>(sr.cap, kv_slab_rows);
+                        b.slab_ptr = slab_base + (size_t) s * slab_st;
+                        b.slab_rows = srows;
+                        b.slab_bytes = (size_t) srows * rb;
+                        b.in_slab = true;
+                        out_ptr = b.slab_ptr;
+                        return true;
+                    }
+                    out_ptr = (uint8_t*) va;
+                    if (!kv_pool_lazy || s == 0) {
+                        CUmemGenericAllocationHandle h = kv_vmm_devs[di].free_chunks.back();
+                        kv_vmm_devs[di].free_chunks.pop_back();
+                        if (!kv_vmm_map_chunk(di, b, h, err)) {
+                            kv_vmm_devs[di].free_chunks.push_back(h);
+                            return false;
+                        }
+                    }
+                    return true;
+                };
+                for (size_t j = 0; j < srcs.size(); ++j)
+                    for (size_t di = 0; di < devs.size(); ++di) {
+                        Src& sr = srcs[j];
+                        if (sr.ckv[di] != nullptr && !init_vmm_buf(di, sr, ckv_rb(), slab_ckv_base[j][di], slab_ckv_stride[j][di], kv_vmm_ckv[(size_t) s][j][di], q.ckv[j][di]))
+                            return false;
+                        if (sr.ik[di] != nullptr && !init_vmm_buf(di, sr, ik_rb(), slab_ik_base[j][di], slab_ik_stride[j][di], kv_vmm_ik[(size_t) s][j][di], q.ik[j][di]))
+                            return false;
+                    }
+            }
+            for (size_t j = 0; j < srcs.size(); ++j)
+                for (size_t di = 0; di < devs.size(); ++di) {
+                    srcs[j].ckv[di] = sqs[0].ckv[j][di];
+                    srcs[j].ik[di] = sqs[0].ik[j][di];
+                }
+            for (Dev& d : devs) {
+                cudaSetDevice(d.id);
+                if (cudaStreamSynchronize(d.st) != cudaSuccess) {
+                    err = "kv_pool: initial zero sync failed";
+                    return false;
+                }
+            }
+            kv_pool_on = true;
+            std::fprintf(stderr, "ds4: shared VMM KV/indexer pool (MAYA_DS4_KV_POOL=1%s%s): %lld tok budget across %d slots "
+                                 "(%.2f GB VMM + %.2f GB slab = %.2f GB physical, saved %.2f GB VRAM for experts, zero-copy spill on overflow)\n",
+                         kv_pool_lazy ? ", lazy" : "",
+                         kv_slab_rows > 0 ? (", slab=" + std::to_string(kv_slab_rows)).c_str() : "",
+                         (long long) kv_pool_toks, n, tot_pool_bytes / 1e9, tot_slab_bytes / 1e9,
+                         (tot_pool_bytes + tot_slab_bytes) / 1e9,
+                         tot_saved_bytes > tot_slab_bytes ? (tot_saved_bytes - tot_slab_bytes) / 1e9 : 0.0);
+        } else
+#endif
         for (int s = 0; s < n; ++s) {
             SeqState& q = sqs[(size_t) s];
             q.win.assign((size_t) nmem, nullptr);
@@ -14691,18 +15336,20 @@ struct Model::Impl {
         }
         for (Dev& d : devs)
             if (!dalloc(d, d.mstage, (size_t) kWin * (ckv_rb() + ik_rb()), err)) return false;
-        for (Dev& d : devs)   // (DS4_MULTI_ATTN: a step's window buffers, kWin queries' decoded selections)
+        const char* mscr_env = ds4_env("DS4_MSCR_MAX_T");
+        const int mscr_max_t = mscr_env != nullptr ? std::clamp(std::atoi(mscr_env), 1, kWin) : kWin;
+        for (Dev& d : devs)   // (DS4_MULTI_ATTN: a step's window buffers, mscr_max_t queries' decoded selections)
             if (multi_attn) {
                 if (!dalloc(d, d.mext, (size_t) ma_rows_max(g.win) * g.hd, err, &d.caches) ||
-                    !dalloc(d, d.mscr.rows, (size_t) kWin * topk_stride() * g.hd, err, &d.caches))
+                    !dalloc(d, d.mscr.rows, (size_t) mscr_max_t * topk_stride() * g.hd, err, &d.caches))
                     return false;
-                d.mscr.max_t = kWin;
+                d.mscr.max_t = mscr_max_t;
                 d.mscr.cap = (int) topk_stride();
             }
         if (multi_attn)
             std::fprintf(stderr, "ds4: a multi step's attention for all its rows in one launch a step, %.1f MB a GPU "
-                                 "(DS4_MULTI_ATTN)\n",
-                         ((double) ma_rows_max(g.win) * g.hd + (double) kWin * topk_stride() * g.hd) * 2 / 1e6);
+                                 "(DS4_MULTI_ATTN, max_t=%d)\n",
+                         ((double) ma_rows_max(g.win) * g.hd + (double) mscr_max_t * topk_stride() * g.hd) * 2 / 1e6, mscr_max_t);
         double more = 0;
         for (size_t di = 0; di < devs.size(); ++di) more += (double) (devs[di].caches - before[di]);
         std::fprintf(stderr, "ds4: --parallel %d: %d conversations at once, each its own rings and KV (%.2f GB more "
@@ -14796,6 +15443,7 @@ struct Model::Impl {
             cudaSetDevice(d.id);
             cudaStreamSynchronize(d.st);
         }
+        kv_trim(sq_bound, 0);
     }
 
     // the state at pos into checkpoint `slot` (the window rings and the compressors' partial groups: the rest of the
@@ -15016,6 +15664,7 @@ struct Model::Impl {
         mk.erase(std::remove_if(mk.begin(), mk.end(), [this](const Check& x) { return x.pos > pos; }), mk.end());
         for (Check& x : mk)   // (a mark gone back to: in use)
             if (x.pos == pos) x.used = ++mark_clock;
+        kv_trim(sq_bound, pos);
         return true;
     }
 
@@ -15306,6 +15955,8 @@ struct Model::Impl {
                 off += 2 * cb;
             }
         }
+        if (n_pos > 0 && !kv_ensure(sq_bound, n_pos + kWin, SeqMask::one(sq_bound), false, err, /*sync_new=*/true))
+            return false;
         for (const Src& s : srcs) {
             uint64_t rows = 0;
             if (!room(8)) {
@@ -31535,6 +32186,7 @@ struct Model::Impl {
             err = "the context is full";
             return false;
         }
+        if (!kv_ensure(sq_bound, pos + n + kWin, SeqMask::one(sq_bound), false, err)) return false;
         for (int t = 0; t < n; ++t)
             if (tk[t] < 0 || tk[t] >= g.vocab) {
                 err = "token " + std::to_string(tk[t]) + " out of range";
@@ -32647,6 +33299,7 @@ struct Model::Impl {
             err = "the context is full";
             return false;
         }
+        if (!kv_ensure(sq_bound, pos + T + kWin, SeqMask::one(sq_bound), false, err)) return false;
         for (int t = 0; t < T; ++t)
             if (tk[t] < 0 || tk[t] >= g.vocab) {
                 err = "token " + std::to_string(tk[t]) + " out of range";
@@ -32866,6 +33519,18 @@ struct Model::Impl {
     GraphWin gscratch;   // (a recap's capture: the window's second traversal, recorded into graphs - a shape that
                          //  left its bucket promotes this, its window the bucket's first run)
     GraphWin gfill;      // (every window's fill: its one cheap traversal's journals - a bucket hit's re-feed source
+    void drop_decode_graphs() {
+        for (GraphWin& w : gwins) {
+            for (GraphMem& m : w.mem) {
+                if (m.x == nullptr && m.g == nullptr) continue;
+                cudaSetDevice(devs[(size_t) m.dev].id);
+                if (m.x != nullptr) cudaGraphExecDestroy(m.x);
+                if (m.g != nullptr) cudaGraphDestroy(m.g);
+            }
+            w = GraphWin();
+        }
+        gwins.clear();
+    }
                          //  and the recap's audit reference; no graph of it anywhere)
 
     static bool graphs_env() {
@@ -33874,6 +34539,23 @@ struct Model::Impl {
     // threads: each device's thread enqueues its layers (a group's members each their share) at once, the
     // devices waiting on each other through host-mapped flags (the window's seq)
     bool forward_par(int64_t p0, int T, std::string& err) {
+        if (kv_pool_on) {
+            if (wplan.nrow > 0) {
+                SeqMask amask;
+                int64_t mpos[256] = {};
+                for (int r = 0; r < wplan.nrow; ++r) {
+                    const int rs = wplan.rseq[r];
+                    if (rs >= 0 && rs < 256) {
+                        amask.set(rs);
+                        mpos[rs] = std::max<int64_t>(mpos[rs], wplan.rpos[r] + 1 + kWin);
+                    }
+                }
+                for (int rs = 0; rs < (int) sqs.size() && rs < 256; ++rs)
+                    if (amask.test(rs) && !kv_ensure(rs, mpos[rs], amask, /*parked=*/true, err)) return false;
+            } else if (!kv_ensure(sq_bound, p0 + T + kWin, SeqMask::one(sq_bound), /*parked=*/false, err)) {
+                return false;
+            }
+        }
         wplan.win = ++win_seq;
         win_now.store(wplan.win, std::memory_order_release);
         std::vector<std::string> errs(devs.size());
@@ -36058,6 +36740,12 @@ struct Model::Impl {
                 err = "the context is full";
                 return false;
             }
+        }
+        if (kv_pool_on) {
+            SeqMask amask;
+            for (int i = 0; i < n; ++i) amask.set(sv[i]);
+            for (int i = 0; i < n; ++i)
+                if (!kv_ensure(sv[i], seq_pos(sv[i]) + lens[i] + kWin, amask, /*parked=*/false, err)) return false;
         }
         seq_park();   // (every conversation's host state in sqs while the rows run)
         mrows.clear();
