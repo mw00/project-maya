@@ -1022,13 +1022,37 @@ void test_mv_n(int k, int n, int k2, int cb, bool q8, int ncol) {
         if (!ex::mv(&j, 1, 0)) ++g_fail;
     CK(cudaDeviceSynchronize());
     const std::vector<float> a = host_copy(d_y1, (size_t) ncol * ys), b = host_copy(d_yn, (size_t) ncol * ys);
-    size_t diff = 0;
-    for (size_t i = 0; i < a.size(); ++i) diff += std::memcmp(&a[i], &b[i], sizeof(float)) != 0;
     const std::string what = "mv x" + std::to_string(ncol) + " k" + std::to_string(k) + " n" + std::to_string(n) +
                              " K" + kname(k2) + " cb" + std::to_string(cb) + (q8 ? " q8_1" : " f32");
-    std::printf("  %-44s %zu of %zu differ from one job each  %s\n", what.c_str(), diff, a.size(),
-                diff == 0 ? "ok" : "FAIL");
-    if (diff != 0) ++g_fail;
+#if defined(MAYA_USE_HIP)
+    // On HIP, non-q8 batches with >= 16 activations may dispatch to gfx11 WMMA (FP16xFP16->FP32 rounding order
+    // differs from single-column scalar GEMV); validate active outputs within tolerance and keep padding bit-exact.
+    if (!q8 && ncol >= 16) {
+        std::vector<float> ref, got;
+        ref.reserve((size_t) ncol * n);
+        got.reserve((size_t) ncol * n);
+        size_t padding_diff = 0;
+        for (int col = 0; col < ncol; ++col) {
+            const float* ref_col = a.data() + (size_t) col * ys;
+            const float* got_col = b.data() + (size_t) col * ys;
+            ref.insert(ref.end(), ref_col, ref_col + n);
+            got.insert(got.end(), got_col, got_col + n);
+            for (size_t row = (size_t) n; row < ys; ++row)
+                padding_diff += std::memcmp(ref_col + row, got_col + row, sizeof(float)) != 0;
+        }
+        close(what.c_str(), got, ref, 3e-3);
+        std::printf("  %-44s padding diff %zu  %s\n", what.c_str(), padding_diff,
+                    padding_diff == 0 ? "ok" : "FAIL");
+        if (padding_diff != 0) ++g_fail;
+    } else
+#endif
+    {
+        size_t diff = 0;
+        for (size_t i = 0; i < a.size(); ++i) diff += std::memcmp(&a[i], &b[i], sizeof(float)) != 0;
+        std::printf("  %-44s %zu of %zu differ from one job each  %s\n", what.c_str(), diff, a.size(),
+                    diff == 0 ? "ok" : "FAIL");
+        if (diff != 0) ++g_fail;
+    }
     cudaFree((void*) m.trellis);
     cudaFree((void*) m.suh);
     cudaFree((void*) m.svh);

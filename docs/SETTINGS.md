@@ -2012,7 +2012,11 @@ these kernel switches do not use the `MAYA_*` alias convention.
 | `EXL3_WMMA_GFX12` | off | `1`: allow RDNA4 matrix instructions; unset or `0`: portable grouped EXL3 prefill on gfx12 |
 | `EXL3_WMMA_GFX950` | off | `1`: the EXL3 prompt path on CDNA 4 (gfx950, MI350X) matrix cores (MFMA); unset or `0`: the portable path on gfx950, as before. Its sums are grouped differently, so the answers can differ slightly |
 | `EXL3_WMMA_ROWS` | `16` | `16` or `32`: routed rows processed per block |
-| `EXL3_WMMA_SHAPE` | on (RDNA 3 / 3.5, gfx11) | gfx11 only: K2 4 and 5 expert sets (DeepSeek's 2.25 bpw EXL3) pick their block size by rows a set - 16, then 32 rows a block from 64 rows a set, 64 rows a block from 128 - with the tile words moved between lanes and less LDS. The same bits as the uniform blocks. `0` (or setting `EXL3_WMMA_ROWS`) = the uniform blocks, as before |
+| `EXL3_WMMA_SHAPE` | on (RDNA 3 / 3.5, gfx11) | gfx11 only: K2 4, 5, 6 and 8 expert sets and dense `gemm_rows` / `mv` kernels pick their block size by row/column count (`16`, `32`, `64`) with lane-shuffled tile words and reduced LDS (`stage[]` omitted when unused). Same bits as the uniform blocks. `0` (or setting `EXL3_WMMA_ROWS` for MoE sets) = uniform blocks, as before |
+| `EXL3_WMMA_GEMM` | on (RDNA 3 / 3.5, gfx11) | gfx11 only (overridden by `EXL3_WMMA=0`): `0` disables the WMMA path for dense `gemm_rows` (`rows >= 16`) and falls back to the portable `hip_rows_kernel` |
+| `EXL3_WMMA_GEMM_NR` | auto | gfx11 only: force dense `gemm_rows` WMMA block rows to `16`, `32`, or `64` (unset or other values pick automatically by `rows` and WGP count) |
+| `EXL3_WMMA_MV` | on (RDNA 3 / 3.5, gfx11) | gfx11 only (overridden by `EXL3_WMMA=0`): `0` disables the WMMA path for FP32 `exl3::mv` batches with `ncol >= 16` |
+| `EXL3_WMMA_MV_MIN_BLOCKS` | auto (`48` for `>=32` WGPs, else `32`) | gfx11 only: minimum output blocks (`n / 128`) required for `exl3::mv` to dispatch to WMMA, preventing under-occupied small-matrix regressions (e.g. `48` on 42-WGP RX 7900 XT, `32` on 20-WGP Radeon 8060S) |
 | `EXL3_WMMA` | enabled where supported | `0`: disable matrix prefill, overriding the gfx12 setting; `1`: allow it |
 
 Restart after changing these settings. Decode/verification kernels retain
