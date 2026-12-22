@@ -9603,15 +9603,18 @@ __global__ __launch_bounds__(128, 3) void gdp_wy_state_ozaki_tc_v16_kernel(
 
 // ---------------------------------------------------------------- sparse MQA + DSA indexer
 
-// mode: 0 f32, 1 f16, 2 q8_0 (when n % 32 == 0, else f16 fallback).
-// Each block of 32 elements for q8_0 is 34 bytes: f16 d + 32 int8 q.
+// mode: 0 f32, 1 f16, 2 q8_0, 3 q4 (2 and 3 when n % 32 == 0, else f16 fallback).
+// Each block of 32 elements for q8_0 is 34 bytes: f16 d + 32 int8 q. Mode 3 (MAYA_NC_IDX_Q4, the indexer keys
+// only) is 18 bytes a block: f16 d (= max |x| / 7) + 16 bytes, byte j holding elements 2j (low nibble) and 2j+1
+// (high), each q + 8 for q in [-8, 7]; x = d * q.
 __device__ __forceinline__ int kv_effective_mode(int mode, int dim) {
-    return (mode == 2 && (dim & 31) != 0) ? 1 : mode;
+    return ((mode == 2 || mode == 3) && (dim & 31) != 0) ? 1 : mode;
 }
 __device__ __forceinline__ size_t kv_row_bytes_dev(int mode, int dim) {
     const int m = kv_effective_mode(mode, dim);
     if (m == 0) { return (size_t) dim * sizeof(float); }
     if (m == 1) { return (size_t) dim * sizeof(uint16_t); }
+    if (m == 3) { return (size_t) (dim >> 5) * 18u; }
     return (size_t) (dim >> 5) * 34u;
 }
 __device__ __forceinline__ const uint8_t * kv_row_ptr(const uint8_t * vram_base, const uint8_t * ram_base,
@@ -9653,6 +9656,11 @@ __device__ __forceinline__ float kv_read_elem_row(const uint8_t * row_ptr, int m
     }
     if (m == 1) {
         return __half2float(reinterpret_cast<const __half *>(row_ptr)[i]);
+    }
+    if (m == 3) {
+        const uint8_t * b4 = row_ptr + (size_t) (i >> 5) * 18u;
+        const uint8_t   by = b4[2 + ((i & 31) >> 1)];
+        return nc_load_f16(b4) * (float) ((int) ((i & 1) ? (by >> 4) : (by & 15u)) - 8);
     }
     const uint8_t * blk = row_ptr + (size_t) (i >> 5) * 34u;
     const float     d   = nc_load_f16(blk);
@@ -9737,6 +9745,31 @@ __global__ void kv_store_kernel(uint8_t * __restrict__ dst_base, const float * _
             const __half vh = __float2half_rn(v);
             if (dst_vram) { reinterpret_cast<__half *>(dst_vram)[idx] = vh; }
             if (dst_ram)  { reinterpret_cast<__half *>(dst_ram)[idx]  = vh; }
+        }
+    } else if (m == 3) {
+        // q4 (indexer keys): d = max |x| / 7 rounded to f16, q = clamp(rint(x / d), -8, 7); lanes 2j and 2j+1 share
+        // byte j (every lane takes part in the warp max and the shuffle)
+        uint8_t * blk0 = dst_vram ? (dst_vram + (size_t) b * 18u) : nullptr;
+        uint8_t * blk1 = dst_ram  ? (dst_ram  + (size_t) b * 18u) : nullptr;
+        const float  mx = nc_warp_max(fabsf(v));
+        const __half dh = __float2half_rn(mx > 1e-30f ? mx / 7.0f : 0.0f);
+        const float  df = __half2float(dh);
+        int q = 0;
+        if (df > 0.0f) {
+            q = (int) rintf(v / df);
+            q = q > 7 ? 7 : (q < -8 ? -8 : q);
+        }
+        const int u  = active ? (q + 8) : 8;
+        const int un = __shfl_sync(0xffffffffu, u, (lane + 1) & 31);
+        if (lane == 0) {
+            const uint16_t bits = *reinterpret_cast<const uint16_t *>(&dh);
+            if (blk0) { blk0[0] = (uint8_t) (bits & 0xffu); blk0[1] = (uint8_t) (bits >> 8); }
+            if (blk1) { blk1[0] = (uint8_t) (bits & 0xffu); blk1[1] = (uint8_t) (bits >> 8); }
+        }
+        if ((lane & 1) == 0 && active) {
+            const uint8_t by = (uint8_t) ((u & 15) | ((un & 15) << 4));
+            if (blk0) { blk0[2 + (lane >> 1)] = by; }
+            if (blk1) { blk1[2 + (lane >> 1)] = by; }
         }
     } else {
         uint8_t * blk0 = dst_vram ? (dst_vram + (size_t) b * 34u) : nullptr;
@@ -10464,6 +10497,20 @@ template <int KM>
 __device__ __forceinline__ uint4 nc_kv256_load8(const uint8_t * __restrict__ row, int c) {
     if constexpr (KM == 1) {
         return reinterpret_cast<const uint4 *>(row)[c];
+    } else if constexpr (KM == 3) {
+        // q4 (MAYA_NC_IDX_Q4, the indexer keys): block c / 4 is 18 bytes, columns c*8.. are its 4 bytes 2 + (c&3)*4
+        const uint8_t * blk = row + (size_t) (c >> 2) * 18u;
+        const float     d   = nc_load_f16(blk);
+        const uint8_t * y   = blk + 2 + ((c & 3) << 2);
+        _Float16 h[8];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            h[2 * i]     = (_Float16) (d * (float) ((int) (y[i] & 15u) - 8));
+            h[2 * i + 1] = (_Float16) (d * (float) ((int) (y[i] >> 4) - 8));
+        }
+        uint4 r;
+        __builtin_memcpy(&r, h, 16);
+        return r;
     } else {
         const uint8_t * blk = row + (size_t) (c >> 2) * 34u;
         const float     d   = nc_load_f16(blk);
@@ -11866,6 +11913,14 @@ __device__ __forceinline__ void nc_load_idx_k_128_lane4_row(
     } else if (m == 0) {
         const float4 f4 = __ldg(&reinterpret_cast<const float4 *>(row_p)[lane]);
         k0 = f4.x; k1 = f4.y; k2 = f4.z; k3 = f4.w;
+    } else if (m == 3) {
+        // q4 row = 4 * 18 B: the lane's elements 4*lane .. 4*lane+3 are 2 bytes of block lane / 8
+        const uint8_t * b4 = row_p + (size_t) (lane >> 3) * 18u;
+        const float     d  = nc_load_f16(b4);
+        const uint8_t   y0 = b4[2 + (lane & 7) * 2];
+        const uint8_t   y1 = b4[3 + (lane & 7) * 2];
+        k0 = d * (float) ((int) (y0 & 15u) - 8); k1 = d * (float) ((int) (y0 >> 4) - 8);
+        k2 = d * (float) ((int) (y1 & 15u) - 8); k3 = d * (float) ((int) (y1 >> 4) - 8);
     } else {
         // Q8_0 row = 4 * 34 B = 136 B = 34 x uint32_t (8-byte aligned).
         // Load all 34 words coalesced across the 32-lane warp and permute into each lane's scale + 4 int8s.
@@ -12359,7 +12414,8 @@ __global__ void indexer_scores_wmma_128_m32_kernel(const float * __restrict__ id
 #elif defined(MAYA_USE_HIP) && defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
 // IH = 4: 64 keys x 16 tokens a block; IH = 8 (MAYA_NC_IDX_WMMA8): 64 keys x 8 tokens, the 8 heads' ReLU-weighted
 // sum in head order as the scalar kernels take it (queries in F16 here: not bit-identical to them).
-// KM 1: F16 keys (256-byte rows); KM 2 (MAYA_NC_IDX_Q8): Q8_0 keys (136-byte rows), each 32-wide block d*q to F16
+// KM 1: F16 keys (256-byte rows); KM 2 (MAYA_NC_IDX_Q8): Q8_0 keys (136-byte rows); KM 3 (MAYA_NC_IDX_Q4): q4 keys
+// (72-byte rows); each 32-wide block d*q to F16
 template <int IH = 4, int KM = 1>
 __global__ void indexer_scores_wmma_128_f16_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
                                                    const uint8_t * __restrict__ idx_k_cache, float * __restrict__ scores,
@@ -12411,7 +12467,7 @@ __global__ void indexer_scores_wmma_128_f16_kernel(const float * __restrict__ id
             const int gn = n0 + kr;
             const uint4 kv = (gn < n_mx)
                 ? nc_kv256_load8<KM>(nc_idx_row(idx_k_cache, idx_ram, idx_res, idx_lo, idx_lo_slot, gn,
-                                                (KM == 1) ? 256u : 136u), b * 4 + (tid & 3))
+                                                (KM == 1) ? 256u : ((KM == 2) ? 136u : 72u)), b * 4 + (tid & 3))
                 : make_uint4(0u, 0u, 0u, 0u);
             *reinterpret_cast<uint4 *>(sm.ab.K + kr * 40 + c8) = kv;
         }
@@ -28794,13 +28850,17 @@ class cuda_backend final : public backend {
     static size_t kv_row_bytes(int mode, int64_t dim) {
         if (mode == 0) { return (size_t) dim * sizeof(float); }
         if (mode == 1) { return (size_t) dim * sizeof(uint16_t); }
+        if (mode == 3 && dim % 32 == 0) { return (size_t) (dim / 32) * 18u; }
         if (dim % 32 == 0) { return (size_t) (dim / 32) * 34u; }
         return (size_t) dim * sizeof(uint16_t);
     }
     // MAYA_NC_IDX_Q8=1: the indexer keys as Q8_0 from the first row (136 of 256 bytes a 128-wide row: VRAM ring,
-    // host copy and the keys each decode step reads at 1M), as DeepSeek's own indexer keeps FP8 keys
+    // host copy and the keys each decode step reads at 1M), as DeepSeek's own indexer keeps FP8 keys;
+    // MAYA_NC_IDX_Q4=1 (wins over Q8): 4-bit keys, 72 of 256 bytes (the keys only rank positions for the top-k)
     int idx_kv_mode() const {
         static const bool idx_q8 = (env_flag("MAYA_NC_IDX_Q8") == 1);
+        static const bool idx_q4 = (env_flag("MAYA_NC_IDX_Q4") == 1);
+        if (idx_q4 && (Id_ % 32u) == 0u) { return 3; }
         if (idx_q8 && (Id_ % 32u) == 0u) { return 2; }
         return kv_auto_ ? 1 : kv_mode_;
     }
@@ -41091,7 +41151,7 @@ class cuda_backend final : public backend {
         // was 22 ms of a token's ~45 ms on each card (363b), its keys read at a fraction of the card's bandwidth
         static const bool idx_wmma8_dec = (env_flag("MAYA_NC_IDX_WMMA8_DECODE") == 1);
         const bool wmma8 = idx_wmma8_env && w.has_wmma && !use_d_pos0 && (T > kVerifyWindow || idx_wmma8_dec) &&
-                           Ih_ == 8u && Id_ == 128u && (idx_mode == 1 || idx_mode == 2);
+                           Ih_ == 8u && Id_ == 128u && (idx_mode >= 1 && idx_mode <= 3);
 #else
         const bool wmma8 = false;
 #endif
@@ -41166,7 +41226,12 @@ class cuda_backend final : public backend {
 #elif defined(MAYA_USE_HIP) && defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
                     if (wmma8) {
                         const dim3 g8((unsigned) grid_for(n_vis_mx, 64), (unsigned) grid_for(tb, 8), 1u);
-                        if (idx_mode == 2) {
+                        if (idx_mode == 3) {
+                            indexer_scores_wmma_128_f16_kernel<8, 3><<<g8, 256, 0, st>>>(
+                                w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
+                                kv.idx_k, w.scores_idx, sc_stride, tb, (int) (pos0 + t0 + 1),
+                                idx_ram, idx_res, idx_nst);
+                        } else if (idx_mode == 2) {
                             indexer_scores_wmma_128_f16_kernel<8, 2><<<g8, 256, 0, st>>>(
                                 w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
                                 kv.idx_k, w.scores_idx, sc_stride, tb, (int) (pos0 + t0 + 1),
@@ -41487,10 +41552,14 @@ class cuda_backend final : public backend {
                 if (max_vis > (int) topk_) {
 #if defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
                     static const bool idx_wmma8_b = (env_flag("MAYA_NC_IDX_WMMA8") == 1);   // (see run_sparse_attn_core)
-                    if (idx_wmma8_b && !no_hip_wmma_idx && w.has_wmma && (idx_mode == 1 || idx_mode == 2) &&
+                    if (idx_wmma8_b && !no_hip_wmma_idx && w.has_wmma && (idx_mode >= 1 && idx_mode <= 3) &&
                         Ih_ == 8 && Id_ == 128) {
                         const dim3 g8((unsigned) grid_for(max_vis, 64), (unsigned) grid_for(B, 8), 1u);
-                        if (idx_mode == 2) {
+                        if (idx_mode == 3) {
+                            indexer_scores_wmma_128_f16_kernel<8, 3><<<g8, 256, 0, st>>>(
+                                w.idx_q + (size_t) t0 * iqdim, w.idx_w + (size_t) t0 * Ih_, kv.idx_k, w.scores_idx,
+                                w.idx_score_stride, B, (int) (p0 + 1), idx_ram_b, idx_res_b, idx_nst_b);
+                        } else if (idx_mode == 2) {
                             indexer_scores_wmma_128_f16_kernel<8, 2><<<g8, 256, 0, st>>>(
                                 w.idx_q + (size_t) t0 * iqdim, w.idx_w + (size_t) t0 * Ih_, kv.idx_k, w.scores_idx,
                                 w.idx_score_stride, B, (int) (p0 + 1), idx_ram_b, idx_res_b, idx_nst_b);
