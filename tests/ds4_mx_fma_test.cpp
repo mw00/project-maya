@@ -2,7 +2,9 @@
 #include "../src/ds4/ds4_mx_fma.hpp"
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 #include <stdexcept>
@@ -13,6 +15,38 @@ static float value(uint32_t bits) { float f; std::memcpy(&f, &bits, 4); return f
 static uint32_t bits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
 // Blocks 0 and 8 update the same accumulator. The second dot is
 // 12 * (127 + 127 + 87) + 5 = 4097, a double-rounding witness with the first block's addend.
+// Subnormal and non-finite activation blocks: the scale may round to 0, or a tiny scale may make x/sc exceed 127.
+// scalar and vector quantizers must give the same finite bytes (no int8 wrap, no division by 0); q8_round stays finite.
+static void check_subnormal_activation() {
+    constexpr int K = 256;
+    std::vector<float> x(K);
+    std::vector<uint8_t> a(gg::mx_act_bytes(K)), b(gg::mx_act_bytes(K));
+    auto quant_both = [&] {
+        gg::mx_quant(x.data(), K, a.data());
+        gg::mx_quant_blocks_scalar(x.data(), 0, K / 32, b.data(), K);
+        if (std::memcmp(a.data(), b.data(), a.size())) throw std::runtime_error("subnormal quant: scalar/vector differ");
+    };
+    // min subnormal: am/127 underflows to 0 -> all codes and scale 0 (no x/0, no UB cast)
+    for (float& f : x) f = std::ldexp(1.0f, -149);
+    quant_both();
+    if (gg::mx_act_scale(a.data(), K, 0) != 0.0f) throw std::runtime_error("subnormal quant: tiny block kept a scale");
+    for (int j = 0; j < 32; ++j)
+        if (gg::mx_act_value(a.data(), 0, j) != 0) throw std::runtime_error("subnormal quant: tiny block kept a code");
+    // 190 * min subnormal: the scale is 1 * min subnormal, x/sc = 190 -> both clamp to 127 (not int8 wrap)
+    for (int j = 0; j < K; ++j) x[j] = (j & 1 ? -1.0f : 1.0f) * 190.0f * std::ldexp(1.0f, -149);
+    quant_both();
+    for (int j = 0; j < 32; ++j)
+        if (std::abs(gg::mx_act_value(a.data(), 0, j)) > 127) throw std::runtime_error("subnormal quant: code past 127");
+    for (int q = 0; q < 32; ++q) x[q] = (q == 0 ? std::numeric_limits<float>::quiet_NaN()
+                                                : q == 1 ? std::numeric_limits<float>::infinity()
+                                                : q == 2 ? -std::numeric_limits<float>::infinity() : 1.5f);
+    quant_both();
+    std::vector<float> out(K);
+    gg::q8_round(x.data(), K, out.data());
+    for (float f : out)
+        if (!std::isfinite(f)) throw std::runtime_error("q8_round left a non-finite value");
+}
+
 static void check_rounding_dispatch() {
     // Two full groups so every vector tier can run the witness.
     constexpr int width = 512, row_bytes = width / 32 * 17;
@@ -89,6 +123,7 @@ int main(int argc, char** argv) {
         if (gg::mx_fast_fma_requested() != expected_fast)
             throw std::runtime_error("wrong explicit or automatic FMA setting");
         check_rounding_dispatch();
+        check_subnormal_activation();
         if (argc > 1 && std::strcmp(argv[1], "--dispatch") == 0) return 0;
         const int random_count = argc > 1 && std::strcmp(argv[1], "--smoke") == 0 ? 20000 : 5000000;
         std::mt19937 rng(0x5f4a9u);

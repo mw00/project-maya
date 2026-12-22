@@ -244,8 +244,14 @@ public:
     void require_ram() { ram_only_ = true; }
     /// direct[i]: file i read unbuffered (Windows, a file nothing maps: os::open_unbuffered), else buffered
     void start(const std::vector<std::string>& paths, int threads, std::vector<char> direct = {}) {
+        if (!th_.empty()) return;               // (already started: a second start is not a second set of readers)
         paths_ = paths;
         direct_ = std::move(direct);
+        threads = std::max(0, threads);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            quit_ = false;                      // (a start after stop: the old readers saw quit_ set)
+        }
         for (int i = 0; i < threads; ++i) th_.emplace_back([this] { loop(); });
     }
     void stop() {
@@ -272,6 +278,10 @@ public:
         b.left.store((int) b.reads.size(), std::memory_order_release);
         const int n = (int) b.reads.size();
         if (n == 0) return;
+        if (th_.empty()) {                      // (no reader threads: every read fails instead of a divide by zero)
+            b.left.store(0, std::memory_order_release);
+            return;
+        }
         // a token's rows one job each; a prompt chunk's in runs (fewer trips through the queue's lock)
         const int step = std::max(1, std::min(32, n / (int) (th_.size() * 4)));
         int jobs = 0;
@@ -293,12 +303,19 @@ public:
     void submit_zones(EgBatch& b, size_t zone) {
         constexpr uint64_t align = 512, max_zone = 64ull << 20;
         zone = std::min<size_t>(zone, (size_t) max_zone);
-        if (ram_only_ || zone == 0 || b.reads.size() < 4096) {
+        if (th_.empty() || ram_only_ || zone == 0 || b.reads.size() < 4096) {
             submit(b);
             return;
         }
         for (const EgRead& r : b.reads) {
-            if (r.mx8 || r.n2 != 0 || r.off > UINT64_MAX - r.n || r.off + r.n > UINT64_MAX - (align - 1)) {
+            if (r.mx8 || r.n2 != 0 || r.n == 0 || r.off > UINT64_MAX - r.n ||
+                r.off + r.n > UINT64_MAX - (align - 1)) {
+                submit(b);
+                return;
+            }
+            const uint64_t a0 = r.off - r.off % align;
+            const uint64_t a1 = (r.off + r.n + align - 1) / align * align;
+            if (a1 - a0 > max_zone || a1 - a0 > UINT32_MAX) {   // (one oversized row: buffered reads, no zone)
                 submit(b);
                 return;
             }
@@ -437,8 +454,8 @@ public:
                 job.b = &b;
                 job.zone = true;
                 job.off = base;
-                job.n = (uint32_t) (end - base);
-                job.need = (uint32_t) (payload_end - base);
+                job.n = end - base;
+                job.need = payload_end - base;
                 job.rows.assign(ids.begin() + i, ids.begin() + j);
                 planned_bytes += job.n;
                 q_.push_back(std::move(job));
@@ -491,10 +508,19 @@ private:
             EgBatch& b = *job.b;
             int done = 0;
             if (job.zone) {
-                read_zone(fds, ufds, buf, b, job);
+                try {
+                    read_zone(fds, ufds, buf, b, job);
+                } catch (...) {
+                }                                   // (a bad allocation from a corrupt row length: ok stays 0)
                 done = (int) job.rows.size();
             } else {
-                for (int i = job.i0; i < job.i1; ++i) b.ok[(size_t) i] = read(fds, ufds, al, b.reads[(size_t) i], buf) ? 1 : 0;
+                for (int i = job.i0; i < job.i1; ++i) {
+                    try {
+                        b.ok[(size_t) i] = read(fds, ufds, al, b.reads[(size_t) i], buf) ? 1 : 0;
+                    } catch (...) {
+                        b.ok[(size_t) i] = 0;
+                    }
+                }
                 done = job.i1 - job.i0;
             }
             const int64_t t = now_ns();
@@ -510,6 +536,7 @@ private:
     }
     bool read(std::vector<os::fd_t>& fds, std::vector<os::fd_t>& ufds, uint8_t* al, const EgRead& r,
               std::vector<uint8_t>& buf) {
+        if (r.n == 0 || (r.mx8 && r.n % 33 != 0)) return false;   // (no row of zero bytes; MXFP8 is [scale, 32 codes] blocks)
         if (ram_only_) {
             if (!r.mx8) {
                 return copy_ram(r.file, r.off, r.n, r.dst) &&
@@ -523,8 +550,8 @@ private:
             }
             return true;
         }
-        if (r.mx8 && r.file >= 0 && (size_t) r.file < direct_.size() && direct_[(size_t) r.file] &&
-            os::direct_span(r.off, r.n) <= 2 * os::kDirectAlign) {
+        if (r.mx8 && r.file >= 0 && (size_t) r.file < direct_.size() && (size_t) r.file < paths_.size() &&
+            direct_[(size_t) r.file] && os::direct_span(r.off, r.n) <= 2 * os::kDirectAlign) {
             os::fd_t& u = ufds[(size_t) r.file];
             if (u == os::kBadFd) u = os::open_unbuffered(paths_[(size_t) r.file]);
             if (u != os::kBadFd && os::pread_unbuffered(u, al, r.n, r.off)) {
@@ -546,7 +573,7 @@ private:
             }   // (else buffered, below)
         }
         auto fd = [&](int file) {
-            if (file < 0 || file >= (int) fds.size()) return os::kBadFd;
+            if (file < 0 || file >= (int) fds.size() || file >= (int) paths_.size()) return os::kBadFd;
             if (fds[(size_t) file] == os::kBadFd) {
                 fds[(size_t) file] = os::open_ro(paths_[(size_t) file]);
 #if !defined(_WIN32)
@@ -594,14 +621,21 @@ public:
         int i0 = 0, i1 = 0;   // reads [i0, i1)
         bool zone = false;
         uint64_t off = 0;
-        uint32_t n = 0;       // aligned read span
-        uint32_t need = 0;    // actual payload extent (may be shorter at the file's tail)
+        uint64_t n = 0;       // aligned read span
+        uint64_t need = 0;    // actual payload extent (may be shorter at the file's tail)
         std::vector<int> rows;
     };
     void read_zone(std::vector<os::fd_t>& fds, std::vector<os::fd_t>& ufds, std::vector<uint8_t>& buf,
                    EgBatch& b, const Job& job) {
         const int file = b.reads[(size_t) job.rows[0]].file;
-        const bool direct = file >= 0 && (size_t) file < direct_.size() && direct_[(size_t) file];
+        if (file < 0 || file >= (int) paths_.size() || (size_t) file >= fds.size() || (size_t) file >= ufds.size()) {
+            for (int i : job.rows) b.ok[(size_t) i] = 0;   // (a row's file not among the opened ones)
+            return;
+        }
+        const bool direct = (size_t) file < direct_.size() && direct_[(size_t) file];
+        const auto in_job = [&](const EgRead& r) {
+            return r.off >= job.off && r.off - job.off <= job.need && r.n <= job.need - (r.off - job.off);
+        };
         bool ok = false;
         if (file < 0 || file >= (int) paths_.size()) {   // (as read()'s fd(): a pack's row may name a
             for (int i : job.rows) b.ok[(size_t) i] = 0; //  file that is not among the opened ones)
@@ -617,6 +651,7 @@ public:
                 if (ok) {
                     for (int i : job.rows) {
                         const EgRead& r = b.reads[(size_t) i];
+                        if (!in_job(r)) continue;
                         std::memcpy(r.dst, dst + (r.off - job.off), r.n);
                         b.ok[(size_t) i] = 1;
                     }
@@ -627,11 +662,12 @@ public:
             os::fd_t& f = fds[(size_t) file];
             if (f == os::kBadFd) f = os::open_ro(paths_[(size_t) file]);
             if (f != os::kBadFd) {
-                buf.resize(job.need);
+                buf.resize((size_t) job.need);
                 ok = os::pread_full(f, buf.data(), job.need, job.off);
                 if (ok) {
                     for (int i : job.rows) {
                         const EgRead& r = b.reads[(size_t) i];
+                        if (!in_job(r)) continue;
                         std::memcpy(r.dst, buf.data() + (r.off - job.off), r.n);
                         b.ok[(size_t) i] = 1;
                     }

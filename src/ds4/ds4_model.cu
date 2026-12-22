@@ -7223,7 +7223,9 @@ struct Model::Impl {
                 const bool q5k = tw != nullptr && tw->dtype == "Q5_K";   // (unsloth's UD-IQ2_XXS, UD-Q2_K_XL)
                 const bool fi8 = tw != nullptr && tw->dtype == "FITQ_INT8ROW";
                 const bool fp4 = tw != nullptr && tw->dtype == "FITQ_PACKEDROW_T4";
-                if (((q6k || q5k || fp4) && pk.eg_hd % 256 != 0) || (iq4 && pk.eg_hd % 32 != 0)) {
+                const bool fp8 = tw != nullptr && (tw->dtype == "MXFP8" || tw->dtype == "F8_E4M3");
+                if (((q6k || q5k || fp4) && pk.eg_hd % 256 != 0) || ((iq4 || fp8 || fi8) && pk.eg_hd % 32 != 0) ||
+                    (fi8 && pk.eg_hd < 64)) {
                     err = "Engram layer " + std::to_string(g.eg_layers[(size_t) li]) + ": " + tw->dtype + " rows of " +
                           std::to_string(pk.eg_hd) + " values (not whole blocks)";
                     return false;
