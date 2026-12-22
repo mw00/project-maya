@@ -550,6 +550,18 @@ if(MAYA_ENABLE_SYCL)
     target_compile_options(ds4_sycl_base INTERFACE "SHELL:-include maya_ds4_sycl.h" -UDS4_CUDA_PEER_AR -fno-strict-aliasing)
   endif()
   target_link_libraries(ds4_sycl_base INTERFACE maya_sycl_runtime maya_kernels_cpu Threads::Threads)
+  if(WIN32 AND MAYA_CPU_X86 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    # Windows icx can omit the runtime for ds4_host_ar's __builtin_cpu_supports
+    # when linking with -fsycl. Use the builtins from the selected compiler.
+    execute_process(COMMAND "${CMAKE_CXX_COMPILER}" /nologo -print-resource-dir
+                    OUTPUT_VARIABLE _ds4_resource_dir OUTPUT_STRIP_TRAILING_WHITESPACE
+                    RESULT_VARIABLE _ds4_resource_rc)
+    file(TO_CMAKE_PATH "${_ds4_resource_dir}" _ds4_resource_dir)
+    set(_ds4_builtins "${_ds4_resource_dir}/lib/windows/clang_rt.builtins-x86_64.lib")
+    if(_ds4_resource_rc EQUAL 0 AND EXISTS "${_ds4_builtins}")
+      target_link_libraries(ds4_sycl_base INTERFACE "${_ds4_builtins}")
+    endif()
+  endif()
   # (MAYA_DS4_SYCL_TARGETS, e.g. "spir64,intel_gpu_bmg_g21,intel_gpu_acm_g10": maya-ds4's kernels compiled ahead of time for
   #  those Arc chips too - no driver compile at the first answer; empty: SPIR-V only, compiled by the driver at run time)
   set(MAYA_DS4_SYCL_TARGETS "" CACHE STRING "Intel GPUs, maya-ds4: -fsycl-targets (empty = spir64, JIT)")
