@@ -194,6 +194,28 @@ class Documents(unittest.TestCase):
         doc = pdf_text.Document(pdf)
         self.assertEqual(doc.decode(doc.objects[4]), b"A" * 1536)
 
+    def test_pdf_bfrange_overflow_is_a_pdf_error(self):
+        # a bfrange whose base plus its span does not fit the destination's width escaped the
+        #  module's contract as a bare OverflowError and closed the connection with no answer.
+        from serve.pdf_text import PdfError, _cmap
+        src = (b"begincmap\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+               b"1 beginbfrange\n<0000> <FFFF> <FFFF>\nendbfrange\nendcmap")
+        with self.assertRaises(PdfError):
+            _cmap(src)
+        good = (b"begincmap\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n"
+                b"1 beginbfrange\n<41> <41> <0041>\nendbfrange\nendcmap")
+        out, _ = _cmap(good)
+        self.assertEqual(out[bytes([0x41])], "A")
+
+    def test_pdf_a85_malformed_is_a_pdf_error(self):
+        # a malformed ASCII85 stream raised a bare ValueError out of the module's PdfError
+        #  contract; it is a PdfError now, and a legit stream still decodes.
+        from serve.pdf_text import PdfError, _a85
+        for bad in (b"~~~~", b"uv", b"uuuu"):
+            with self.assertRaises(PdfError):
+                _a85(bad)
+        self.assertEqual(_a85(b"87cURDZ~>"), b"Hello")
+
     def test_cut_at_the_limit(self):
         r = ex("report.docx", docx(), limit=20)
         self.assertEqual((len(r["text"]), r["truncated"]), (20, True))

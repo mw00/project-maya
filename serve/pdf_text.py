@@ -288,7 +288,10 @@ def _a85(data: bytes) -> bytes:
     end = data.find(b"~>")
     if end >= 0:
         data = data[:end]
-    return base64.a85decode(data)
+    try:
+        return base64.a85decode(data)
+    except ValueError as e:   # (a malformed A85 stream raised a bare ValueError out of the module's
+        raise PdfError(f"a malformed A85 stream ({e})")   #  PdfError contract)
 
 
 def _as_list(v) -> list:
@@ -547,7 +550,13 @@ def _cmap(data: bytes) -> tuple[dict[bytes, str], set[int]]:
                         out[code] = text(dst[k - a])
                 elif isinstance(dst, bytes) and dst:
                     v = int.from_bytes(dst, "big") + (k - a)
-                    out[code] = text(v.to_bytes(len(dst), "big"))
+                    try:
+                        out[code] = text(v.to_bytes(len(dst), "big"))
+                    except OverflowError:
+                        # (a bfrange whose base plus its span does not fit the destination's width is a
+                        #  malformed CMap; the error escaped every caller's contract as a bare
+                        #  OverflowError and closed the connection with no answer)
+                        raise PdfError("a bfrange whose values do not fit its width")
     if not widths:
         widths = {len(k) for k in out} or {1}
     return out, widths
