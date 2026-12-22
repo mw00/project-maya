@@ -434,6 +434,11 @@ void top1_part(const float* row, int n, float* out, cudaStream_t s);
 /// rows of n values, ld apart: each row's largest value's index (of equals the lowest, as a walk from the first) plus
 /// i0 at out[2 r] (as bits) and the value at out[2 r + 1] - the index -1 where the row has a NaN or nothing above -inf
 void row_top(const float* x, int rows, int n, size_t ld, int i0, float* out, cudaStream_t s);
+/// (--ablate, PR5) project a unit direction out of T rows y [T][dim]: y -= scale (r . y) r.  One 256-thread block
+/// per row with a fixed tree reduction, so a row's bits do not depend on T or the other rows (the no-ablate path does
+/// not launch at all).  `dim` = the model's hidden size; the same single direction for every row/stream.
+void project_out(float* y, const float* r, float scale, int dim, int T, cudaStream_t s);
+
 /// (tests) hc_pre writes its mixes [T][2 hc] here too (null: not)
 void set_mix_out(float* p);
 /// A launch failure since the last call (printed); 0 none

@@ -649,10 +649,11 @@ def mm3_pack_has(cfg: dict, key: str) -> bool:
 # ------------------------------------------------------------------ refusal ablation (an optional direction file)
 # The engines that project a direction out per request (GEN ablate=1; loaded with --ablate FILE --ablate-default off):
 # maya-ds4, maya-mm3, maya-ik2 (Inkling-2-Mini), the `maya` engine's GLM models (GLM-5.3-Flash, GLM-5.3; not on the
-# Mac engine) and maya-qwen4moe (Qwen4-35B-A3B).  Qwen (CYBER-FROST) has none; without a direction file the dashboard
-# shows no switch.  maya-qwen4moe projects on each of its backends - the CPU, CUDA, HIP and SYCL (a config's "intel");
-# a backend outside that list is offered neither the switch nor the flags (the engine would refuse --ablate there).
-ABLATE_FAMILIES = ("deepseek", "minimax", "glm", "ik2", "qwen4moe", "nemochonk")
+# Mac engine), maya-qwen4moe (Qwen4-35B-A3B) and maya-hy4 (Hy4-flash).  Qwen (CYBER-FROST) has none; without a direction
+# file the dashboard shows no switch.  maya-qwen4moe projects on each of its backends - the CPU, CUDA, HIP and SYCL (a
+# config's "intel"); a backend outside that list is offered neither the switch nor the flags (the engine would refuse
+# --ablate there).  Hy4 uses the same GGUF direction.N files as GLM/mm3.
+ABLATE_FAMILIES = ("deepseek", "minimax", "glm", "ik2", "qwen4moe", "nemochonk", "hy4")
 # and the backends it projects on (a config's "backend"; Intel Arc's is "intel", its engine flag --backend sycl)
 QWEN4MOE_ABLATE_BACKENDS = ("cpu", "cuda", "hip", "intel", "sycl")
 # a model repo's direction file (phase 2: fitted and shipped by us): <Model>-refusal-direction.gguf - a control vector
@@ -681,6 +682,8 @@ def ablate_choice(cfg: dict) -> dict:
         return {"available": False, "why": "no refusal direction file for this model (its repo ships none yet)"}
     if fam == "minimax" and (_int(flag(cfg.get("args") or [], "--tp"), 0) or 0) > 0:
         return {"available": False, "why": "not with the tensor-parallel split (Tensor parallel: 0 offers it)"}
+    if fam == "hy4" and (_int(flag(cfg.get("args") or [], "--tp"), 0) or 0) > 1:
+        return {"available": False, "why": "not with the tensor-parallel split (a layer split or --parallel is fine)"}
     return {"available": True, "why": ""}
 
 

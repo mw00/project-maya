@@ -625,7 +625,8 @@ class Settings(unittest.TestCase):
                                               "reserve_gb": 0.5, "prefill_chunk": 256, "kv": "auto", "parallel": 1})
         self.assertEqual(M.choices(cfg), {"draft": ["none"], "images": False,
                                           "kv": ["auto", "q8", "nvfp4", "rq4"],
-                                          "ablate": {"available": False, "why": "not available for this model"}})
+                                          "ablate": {"available": False,
+                                                     "why": "no refusal direction file for this model (its repo ships none yet)"}})
         self.assertEqual(M.quant_label(cfg, Path("maya-hy4-flash-maya-xs.json")), "Maya-XS")
         before = list(cfg["args"])
         self.assertEqual(M.apply(cfg, {})["args"], before)                      # (a save that changes nothing)
@@ -693,7 +694,7 @@ class Settings(unittest.TestCase):
                                 ("images", True, "this pack has no vision tower"), ("kv_cache", "fp8", "NVFP4 or RQ4"),
                                 ("kv_streaming", True, "KV streaming: .* by itself"),
                                 ("kv_resident", 8192, "KV streaming: .* by itself"),
-                                ("ablate", True, "Refusal ablation: not available for this model")):
+                                ("ablate", True, "Refusal ablation: no refusal direction file")):
             with self.assertRaisesRegex(ValueError, why):
                 M.apply(cfg, {key: value})
         for key in ("mmap", "reserve_mib", "expert_cache", "dspark_conf", "cache_gb"):

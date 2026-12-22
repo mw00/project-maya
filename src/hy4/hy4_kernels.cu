@@ -5205,6 +5205,33 @@ void row_top(const float* x, int rows, int n, size_t ld, int i0, float* out, cud
     row_top_kernel<<<rows, 256, 0, s>>>(x, n, ld, i0, out);
     check("row_top");
 }
+
+// (--ablate, PR5) project a unit direction out of each row: y -= scale (r . y) r.  One 256-thread block per row, a
+// fixed-order tree sum, so a row's bits do not depend on T or the other rows (the same bits as glmabl::project_out).
+namespace {
+constexpr int kAblThreads = 256;
+__global__ void __launch_bounds__(kAblThreads) abl_project_out_kernel(float* __restrict__ y,
+                                                                     const float* __restrict__ r, float scale, int dim) {
+    __shared__ float red[kAblThreads];
+    y += (size_t) blockIdx.x * (size_t) dim;
+    float d = 0.0f;
+    for (int e = threadIdx.x; e < dim; e += kAblThreads) d += r[e] * y[e];
+    red[threadIdx.x] = d;
+    __syncthreads();
+    for (int o = kAblThreads / 2; o > 0; o >>= 1) {
+        if (threadIdx.x < o) red[threadIdx.x] += red[threadIdx.x + o];
+        __syncthreads();
+    }
+    const float a = scale * red[0];
+    for (int e = threadIdx.x; e < dim; e += kAblThreads) y[e] -= a * r[e];
+}
+}  // namespace
+void project_out(float* y, const float* r, float scale, int dim, int T, cudaStream_t s) {
+    if (T <= 0 || y == nullptr || r == nullptr) return;
+    abl_project_out_kernel<<<T, kAblThreads, 0, s>>>(y, r, scale, dim);
+    check("project_out");
+}
+
 int errors() { return g_err.exchange(0); }
 std::string first_fault() {
     std::lock_guard<std::mutex> lk(g_fault_mu);

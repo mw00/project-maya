@@ -7,6 +7,7 @@
 //            [--tp N|auto] [--main-gpu I] [--vision on|off] [--kv auto|f16|q8|nvfp4|rq4]
 //            [--kv-streaming on|off|auto] [--kv-resident N] [--kv-spill on|off|auto] [--kv-spill-dir D]
 //            [--room-report] [--gpu-fetch off|auto|gpu|lane|K] [--parallel N]
+//            [--ablate FILE [--ablate-layer N] [--ablate-scale F] [--ablate-default on|off]]  (GEN ablate=0|1)
 //
 // --gpu-fetch (HY4_FETCH; off by default): the routed experts VRAM does not hold copied into pinned RAM, and the GPU
 // fetching the ones a token routes to it over the bus itself - gpu: all of them on the GPU (the experts in VRAM follow
@@ -514,6 +515,8 @@ bool parse_gen(const std::string& line, Req& r) {
         else if (k == "think_end") r.think_end = std::atoi(v.c_str());
         else if (k == "spec") r.spec = std::atoi(v.c_str()) != 0;
         else if (k == "rid") r.rid = std::atoi(v.c_str());   // (PR2) --parallel: every request's line carries its id
+        else if (k == "ablate") r.ablate = std::atoi(v.c_str()) != 0;   // (PR5) project the --ablate direction this request
+
         else if (k == "dspark_conf" || k == "spec_min_p") r.conf = std::strtof(v.c_str(), nullptr);
         // (keys this engine does not use are taken and ignored)
     }
@@ -1383,7 +1386,7 @@ static void begin_decode(ConvState& cs, hy4::Model& m, std::vector<float>& lg,
 // Returns true to go on to decode, false when the request was finished early (ERR/cancel).
 enum PrefillStep { PF_OK = 1, PF_EARLY = 0 };
 static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
-                         std::vector<float>& lg, std::string& err) {
+                         std::vector<float>& lg, std::string& err, bool abl_default) {
     // aliases: bind every ConvState field to its original local name (body stays verbatim)
     std::vector<int>&  state  = cs.state;
     std::vector<Held>& held   = cs.held;
@@ -1432,6 +1435,16 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
             if (back > 0) from = back;
             else if (lost) from = 0;
         }
+        // (PR5) --ablate: this request's setting.  The slot's KV was written under the setting it last ran with, so a
+        // switch discards the prefix just computed (from = 0) and re-runs prefill - mainline's "switch setting ->
+        // re-prefill" semantics, no tag isolation.  Placed after restore/slot-take so neither can revive the old prefix.
+        // seq_bind (N>1) already bound this slot, so ablating() is its previous setting.
+        if (m.ablate_loaded()) {
+            const bool abl = r.ablate >= 0 ? r.ablate != 0 : abl_default;
+            if (abl != m.ablating()) from = 0;
+            m.set_ablate(abl);
+        }
+
         state.resize(from);
         held.clear();
         {
@@ -1733,7 +1746,7 @@ static DecodeRound decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::ve
 }
 
 int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0, int n_more, float sure, int need,
-          const std::string& pack, const LookupArgs& la = LookupArgs{}) {
+          const std::string& pack, const LookupArgs& la = LookupArgs{}, bool abl_default = false) {
     for (const auto& l : m.info_lines()) std::printf("NOTE %s\n", l.c_str());
     const auto& st0 = m.stats();
     std::printf("INFO engine=hy4 engine_kind=hy4 model=Hy4-flash ctx=%lld vram_gb=%.2f dspark=0 mtp=%d experts=%d "
@@ -1810,7 +1823,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             continue;
         }
         // (PR2) prompt path, then decode -- same single loop as mainline v1.2.30
-        if (!prefill_step(cs, m, slots, in, lg, err)) continue;
+        if (!prefill_step(cs, m, slots, in, lg, err, abl_default)) continue;
         // (PR2-2b) begin_decode was the old decode_round entry; N=1 calls it once here (same order/values).
         begin_decode(cs, m, lg, counter, n_draft, floor0, n_more, sure, need, la);
         decode_round(cs, m, in, lg, err, counter, eos, n_draft, floor0, n_more, sure, need, la, -1);   // rounds<0 = run to end
@@ -1824,7 +1837,8 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
 // as the single-conversation serve() above (all with Lookup). No second decode loop exists: one call
 // per busy slot per round, decode_round(rounds=1) running exactly one draft/verify step.
 static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0, int n_more,
-                           float sure, int need, const std::string& pack, const LookupArgs& la, int N) {
+                           float sure, int need, const std::string& pack, const LookupArgs& la, int N,
+                           bool abl_default = false) {
     for (const auto& l : m.info_lines()) std::printf("NOTE %s\n", l.c_str());
     const auto& st0 = m.stats();
     std::printf("INFO engine=hy4 engine_kind=hy4 model=Hy4-flash ctx=%lld vram_gb=%.2f dspark=0 mtp=%d experts=%d "
@@ -1966,7 +1980,7 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
             }
             if (!done && !s.begun) {
                 // prefill path: prefix KEEP is off for N>1, so slots.on is false (no put/take).
-                if (!prefill_step(s.cs, m, slots, in, s.lg, s.cs.err)) done = true;   // PF_EARLY: ERR/DONE already printed
+                if (!prefill_step(s.cs, m, slots, in, s.lg, s.cs.err, abl_default)) done = true;   // PF_EARLY: ERR/DONE already printed
                 else {
                     begin_decode(s.cs, m, s.lg, counter, n_draft, floor0, n_more, sure, need, la);
                     s.begun = true;
@@ -2598,6 +2612,12 @@ int main(int argc, char** argv) {
     float floor = -1.0f;   // (the loaded drafter's own: 0.55 with the MTP block, 0.8 with the DFly2 drafter)
     int n_more = 1, need = 1;   // (--draft-more / --draft-streak: the MTP block's drafts)
     LookupArgs la;              // (--lookup on|off / --lookup-max N / --lookup-match N: the copy drafts)
+    // (PR5) --ablate: a GGUF control vector projected out of every residual write (default off, no file = no launch)
+    std::string ablate_file;
+    int ablate_layer = 0;
+    float ablate_scale = 0.0f;
+    std::string ablate_default = "off";
+
     if (const char* e = std::getenv("HY4_LOOKUP")) la.on = std::atoi(e) != 0;
     float sure = 0.8f;
     std::string images, enc_rgb, enc_size, enc_out, kld_save;
@@ -2679,6 +2699,11 @@ int main(int argc, char** argv) {
         else if (a == "--lookup-max") la.cap_max = std::max(0, std::min(hy4::k::kMaxWin - 1, std::atoi(next().c_str())));
         else if (a == "--lookup-match") la.need = std::max(3, std::atoi(next().c_str()));
         else if (a == "--lookup-hot") la.hot_need = std::max(1, std::atoi(next().c_str()));
+        else if (a == "--ablate") ablate_file = next();   // (PR5) GGUF direction file (empty: off)
+        else if (a == "--ablate-layer") ablate_layer = std::max(0, std::atoi(next().c_str()));
+        else if (a == "--ablate-scale") ablate_scale = std::strtof(next().c_str(), nullptr);
+        else if (a == "--ablate-default") { const std::string v = next(); ablate_default = v; }
+
         else if (a == "--eos") eos = parse_list(next());
         else if (a == "--vision") {   // (on by default when the pack has the tower; --vision on: it must)
             const std::string v = next();
@@ -2740,6 +2765,12 @@ int main(int argc, char** argv) {
     hy4::Model m;
     std::string err;
     o.kv_streaming = kv_stream;
+    // (PR5) --ablate: the fields the loader needs (the direction file itself is loaded after m.load).
+    o.ablate = ablate_file;
+    o.ablate_layer = ablate_layer;
+    o.ablate_scale = ablate_scale;
+    o.ablate_default = ablate_default == "on" || ablate_default == "1";
+
     o.kv_resident = kv_stream != 0 ? (kv_res_arg > 0 ? kv_res_arg : 32768) : 0;
     if (!draft_trial.empty()) return run_draft_trial(o, draft_trial, DraftArgs{n_draft, floor, n_more, sure, need});
     std::vector<std::string> child_args;   // (a drafting trial's: this start's arguments but its drafting and its mode)
@@ -2765,6 +2796,19 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "maya-hy4: %s\n", err.c_str());
         return 1;
     }
+    // (PR5) --ablate: load the direction after the model (needs the pack's hidden size), before any request.  A failed
+    // load is fatal (as GLM/mm3); no --ablate FILE: nothing loaded, no launch, the exact path without the flag.
+    if (!o.ablate.empty()) {
+        if (!m.ablate_load(o.ablate, o.ablate_layer, o.ablate_scale, o.ablate_default, err)) {
+            std::fprintf(stderr, "maya-hy4: %s\n", err.c_str());
+            return 1;
+        }
+    }
+    if (m.ablate_loaded()) {
+        std::printf("NOTE %s\n", m.ablate_what().c_str());
+        std::printf("INFO ablate=1 ablate_default=%d\n", m.ablating() ? 1 : 0);   // stdout: the server parses INFO there
+    }
+
     for (const auto& l : m.info_lines()) std::fprintf(stderr, "%s\n", l.c_str());
     if (eos.empty()) eos.push_back(m.eos());
     if (n_draft < 0) n_draft = m.draft_default();
@@ -2776,8 +2820,8 @@ int main(int argc, char** argv) {
     //  the token and its drafts, is kMaxWin positions at most: the added drafts within it)
     n_more = m.has_dfly2() ? 0 : std::min(n_more, std::max(0, hy4::k::kMaxWin - 1 - n_draft));
     if (serving) return o.parallel > 1
-        ? hy4_multi_serve(m, eos, n_draft, floor, n_more, sure, need, o.pack, la, o.parallel)
-        : serve(m, eos, n_draft, floor, n_more, sure, need, o.pack, la);
+        ? hy4_multi_serve(m, eos, n_draft, floor, n_more, sure, need, o.pack, la, o.parallel, o.ablate_default)
+        : serve(m, eos, n_draft, floor, n_more, sure, need, o.pack, la, o.ablate_default);
     if (kld.rfind("topk:", 0) == 0) return run_kld_topk(m, kld.substr(5), chunks, kld_save);
     if (!kld.empty()) return run_kld(m, kld, chunks, kld_save);
     std::vector<int> ids = parse_ids(ids_arg);

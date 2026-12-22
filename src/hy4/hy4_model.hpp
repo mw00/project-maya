@@ -82,6 +82,15 @@ struct Options {
     bool trial = false;           // a drafting trial's load (--drafting auto / on, hy4_main.cpp): the plan, the weights
                                   // and the caches as a start with this drafter has them - no warm-up, no measuring,
                                   // no 4-bit copies, no GPU fetch, nothing written (memory files, profile, room report)
+    // (PR5, --ablate) a control vector projected out of every residual write (src/hy4/hy4_model.cu): a header-only GGUF
+    // direction.N file (mm3::ablate::load) loaded after the model, one copy of the direction per GPU; empty file: off,
+    // zero launch, the path as without --ablate.  ablate_layer: which direction.N in a multi-direction file (0: its only
+    // one); ablate_scale: 0: the file's maya.ablate.scale (else 1); ablate_default: on until a request says ablate=0|1.
+    std::string ablate;
+    int ablate_layer = 0;
+    float ablate_scale = 0.0f;
+    bool ablate_default = false;      // --ablate-default on|off (default off: opt-in per request)
+
     bool verbose = false;
 };
 
@@ -149,6 +158,18 @@ public:
     /// tokens but its last - the rows drafting and a plain decode both read; a token window's rows count once kept),
     /// so the next placement is the same with drafting on or off; -1: every row fed.  Before save_profile and idle()
     void answered(int64_t end);
+    /// (PR5, --ablate) refusal ablation: ablate_load (after load) reads the control vector and puts a copy on every GPU,
+    /// each conversation projecting it or not; set_ablate / set_ablate_seq switch the bound one (its state was read with
+    /// the other setting, so the serve loop starts it over on a switch). ablate(y,T) projects the rows of the bound
+    /// conversation - no launch at all when off or no direction loaded.
+    bool ablate_load(const std::string& path, int layer, float scale, bool on, std::string& err);
+    bool ablate_loaded() const;
+    const std::string& ablate_what() const;
+    void set_ablate_seq(int sq, bool on);
+    void set_ablate(bool on);
+    bool ablating() const;
+    bool abl_seq_on(int sq) const;
+
     /// Between requests: HY4_HOT moves the experts in VRAM to what the scores call for (the answers' routing) - the
     /// only place it moves them, so an answer runs on one placement; nothing where it is off
     void idle();

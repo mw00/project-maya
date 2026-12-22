@@ -1791,6 +1791,17 @@ one-token steps, so a long answer with drafting on can be worded differently fro
 and the Chat show no switch, `/health` and `/props` say `"ablate": {"available":
 false, ...}`, and a request with `"ablate": true` gets a 400 (an answer that came back unchanged could not be told from
 one that was ablated).
+> 
+> On Hy4-flash (`maya-hy4`) the same `--ablate FILE` / `ablate=0|1` protocol applies, with the same GGUF `direction.N`
+> files as GLM/mm3. One direction r of the model's hidden size is projected out of every layer's two residual writes -
+> the attention's and the FFN's, each before `hc_post` folds it into the hyper-connection residual (the single [T,E]
+> write; the four HC streams receive it together, not four separate directions). The draft heads (MTP / DFly2) only
+> propose; the projecting trunk checks each draft, so the kept tokens are the ablated model's. Without `--ablate FILE`
+> the engine starts and runs exactly as before (no kernel launched, byte-identical tokens). A request that switches the
+> setting re-runs its prefill from 0 - the cached KV of the other setting is not reused (no tag isolation). Supported on
+> the layer split and with `--parallel N` (one setting per conversation); the tensor-parallel split (`--tp > 1`) does
+> not offer it in the Models page.
+
 
 How it runs: the server starts the engine with `--ablate FILE --ablate-default off`, and the engine says `INFO
 ablate=1` when the direction is loaded. A request with ablation on carries `ablate=1` on its engine line; one with it

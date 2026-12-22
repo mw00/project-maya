@@ -34,6 +34,8 @@
 #include "../ds4/ds4_lt.hpp"
 #include "../ds4/ds4_pcie.hpp"
 #include "../core/vram_late.hpp"
+#include "../mm3/mm3_ablate.hpp"   // (PR5, --ablate) the control vector loader - the same GGUF directions as mm3/GLM
+
 #include "maya/platform/memory.hpp"   // (--pin-experts/--pin-engram: lock_resident, the engines' own resident lock)   // (#1026: the reserve held for the whole run)
 
 #include <atomic>
@@ -485,6 +487,7 @@ struct Gpu {
     float *x = nullptr, *cur = nullptr, *post = nullptr, *xa = nullptr, *qa = nullptr, *qr = nullptr, *q = nullptr;
     float *qcat = nullptr, *kvr = nullptr, *o = nullptr, *ob = nullptr, *g = nullptr, *y = nullptr, *xf = nullptr;
     float *gu = nullptr, *hd = nullptr, *rl = nullptr, *rw = nullptr, *lat = nullptr, *latout = nullptr;
+    float* abl_r = nullptr;   // (PR5) this GPU's device copy of the ablate direction (nullptr: none)
     int* ids = nullptr;
     int8_t* xq = nullptr;
     float* xd = nullptr;
@@ -664,11 +667,12 @@ struct Model::Impl {
     bool hs_capturing = false;
     int hs_cap_npool = 0;
     struct HsGraphKey {
-        int T = 0, want = 0, p_bkt = 0;
+        int T = 0, want = 0, p_bkt = 0, abl = 0;   // (PR5) ablate on/off changes the captured kernel launches
         bool operator<(const HsGraphKey& o) const {
             if (T != o.T) return T < o.T;
             if (want != o.want) return want < o.want;
-            return p_bkt < o.p_bkt;
+            if (p_bkt != o.p_bkt) return p_bkt < o.p_bkt;
+            return abl < o.abl;
         }
     };
     std::map<HsGraphKey, cudaGraphExec_t> hs_lead_graphs;
@@ -1188,8 +1192,23 @@ struct Model::Impl {
     // Per-slot session state: the live Impl fields below are single bare fields; seq_bind() swaps a slot's
     // set into them.  Process-wide scratch (Gpu arenas/streams, hot.win/score, df.x/e0/.../top) is shared.
     int n_seq_ = 1;                      // Model::n_seq()
+    // (PR5, --ablate) project the direction out of a bound conversation's rows y [T][E], on that GPU's stream; a no-op
+    // when no direction is loaded or this conversation is off (no launch: the exact path without --ablate).  y is the
+    // hc_post_norm output - the single [T][E] write that joins the residual, before it splits into the hc streams again.
+    void abl(float* y, int T, cudaStream_t s, const Gpu& gp) const {
+        if (T <= 0 || gp.abl_r == nullptr) return;
+        if (cur_ < 0 || cur_ >= (int) abl_on_.size() || !abl_on_[(size_t) cur_]) return;
+        k::project_out(y, gp.abl_r, abl_scale_, (int) g.n_embd, T, s);
+    }
+
     size_t cache_copies() const { return n_seq_ > 1 ? (size_t) n_seq_ : 1; }   // (PR2) cache sets to plan for; N=1 -> 1
     int cur_ = 0;                        // the bound slot
+    // (PR5, --ablate) the direction's scale, the per-conversation on/off flags and the start-up line.  The direction
+    // itself is one device copy per Gpu (Gpu::abl_r); no direction loaded: no copy, no launch (bit-identical path).
+    float abl_scale_ = 0.0f;
+    std::vector<uint8_t> abl_on_;         // per conversation (n_seq_): projects or not
+    std::string abl_what_;
+
     struct SessionCache {
         uint16_t* kv = nullptr;          // latent cache (a row a position, or the SWA layer's ring)
         float* pooled = nullptr;         // indexer pooled keys
@@ -6373,6 +6392,8 @@ struct Model::Impl {
             all_reduce(tpm, gp, T, v, &l, 1);
             mark(tpm, gp, l.il, 2);
         }
+        // (PR5) project BEFORE hc_post_norm folds y into x (y is its const input, x the residual it writes).
+        abl(gp.y, T, s, gp);   // (PR5) project the direction out of this attention's residual write
         k::hc_post_norm(gp.x, T, g.hc, E, gp.y, gp.post, l.post_attn, g.eps, s, dump || inject ? gp.cur : nullptr);
         if (dump || inject) {   // (the normed output where the read-outs look for it)
             cudaMemcpyAsync(gp.y, gp.cur, sizeof(float) * T * E, cudaMemcpyDeviceToDevice, s);
@@ -9153,7 +9174,10 @@ struct Model::Impl {
         if (inject) ref_cmp("ffn_norm", l.il, gp, gp.xf, (size_t) T * E, T);
         if (!ffn_core(l, gp, T, err, v, xf_pre)) return false;   // (tensor parallel: its sum is ffn_core's)
         (void) tpm;
+        // (PR5) project before hc_post_norm folds y into the residual.
+        abl(gp.y, T, s, gp);   // (PR5) project the direction out of this FFN's residual write
         k::hc_post_norm(gp.x, T, g.hc, E, gp.y, gp.post, l.post_ffn, g.eps, s, dump || inject ? gp.cur : nullptr);
+
         if (dump || inject) {
             cudaMemcpyAsync(gp.y, gp.cur, sizeof(float) * T * E, cudaMemcpyDeviceToDevice, s);
             dbg("ffn_out", l.il, gp, gp.y, T, E);
@@ -11116,6 +11140,8 @@ struct Model::Impl {
             return false;
         }
         k::add(gp.y, cur_h, (size_t) Th * E, s);
+        // (PR5) project before hc_post_norm folds y into x_h (this ping-pong FFN half is a distinct write path).
+        abl(gp.y, Th, s, gp);
         k::hc_post_norm(x_h, Th, g.hc, E, gp.y, fpost, l.post_ffn, g.eps, s);
         sst().experts += (int64_t) Th * g.n_used;
         return true;
@@ -11198,7 +11224,8 @@ struct Model::Impl {
                 const int n_pool = (int) (last_p / g.ix_kpool);
                 const int npool_ld = (int) (o.max_ctx / g.ix_kpool + 1);
                 const int p_bkt = n_pool == 0 ? 0 : std::min(npool_ld, ((n_pool + 63) / 64) * 64);
-                const HsGraphKey key{T, want, p_bkt};
+                const int abl_k = (cur_ >= 0 && cur_ < (int) abl_on_.size() && abl_on_[(size_t) cur_]) ? 1 : 0;
+                const HsGraphKey key{T, want, p_bkt, abl_k};   // (PR5) on/off capture different kernels
                 Gpu& lgp = G[(size_t) hs_lead];
                 CK(cudaSetDevice(lgp.dev));
                 auto it = hs_lead_graphs.find(key);
@@ -12375,7 +12402,9 @@ struct Model::Impl {
     }
     void attn_in(Layer& l, Gpu& gv, int T, unsigned v, int m = -1) {
         stg_pull(m, gv, T, v);
+        abl(gv.y, T, gv.s, gv);   // (PR5) project before hc_post_norm folds y into the residual
         k::hc_post_norm(gv.x, T, g.hc, g.n_embd, gv.y, gv.post, l.post_attn, g.eps, gv.s);
+
     }
     bool ffn_out(Layer& l, Gpu& gv, int T, unsigned v, std::string& err) {
         k::hc_pre(gv.x, T, g.hc, g.n_embd, l.hcf_fn, l.hcf_scale, l.hcf_base, g.eps, g.hc_eps, g.hc_mag, gv.xf, gv.post,
@@ -12384,7 +12413,9 @@ struct Model::Impl {
     }
     void ffn_in(Layer& l, Gpu& gv, int T, unsigned v, int m = -1) {
         stg_pull(m, gv, T, v);
+        abl(gv.y, T, gv.s, gv);   // (PR5) project before hc_post_norm folds y into the residual
         k::hc_post_norm(gv.x, T, g.hc, g.n_embd, gv.y, gv.post, l.post_ffn, g.eps, gv.s);
+
     }
     // member m's layers for a staggered chunk: syncs v0 + 4 il + {1: A's attention, 2: B's, 3: A's FFN, 4: B's}
     bool member_layers_staggered(int m, Gpu& gp, int T, int64_t p0, unsigned v0, std::string& err) {
@@ -12833,6 +12864,8 @@ struct Model::Impl {
 
 Model::Model() : m(new Impl) {}
 Model::~Model() {
+    if (m) for (Gpu& gp : m->G) { if (gp.abl_r) { cudaSetDevice(gp.dev); cudaFree(gp.abl_r); gp.abl_r = nullptr; } }  // (PR5) --ablate
+
     if (m && m->hot.on && m->hot.rounds > 0)
         std::fprintf(stderr, "maya-hy4: HY4_HOT: %lld swaps in %lld rounds, %.2f s; the generated tokens' routes of the "
                      "CPU-lane layers %.1f%% in VRAM\n", (long long) m->hot.swaps, (long long) m->hot.rounds,
@@ -13322,6 +13355,53 @@ bool Model::resumable(int64_t pos) const {
 }
 int64_t Model::end() const { return m->end; }
 // (PR2) multi-conversation binding: N=1 (the default) never touches a cache pointer or cursor.
+
+// ---- (PR5) --ablate: a control vector projected out of every residual write.  The loader (mm3::ablate::load) reads the
+// same GGUF direction.N files as GLM/mm3; one device copy per GPU, one on/off flag per conversation.  Nothing is loaded
+// or launched without --ablate FILE: the exact path as before (bit-identical, including --parallel 1).
+bool Model::ablate_load(const std::string& path, int layer, float scale, bool on, std::string& err) {
+    if (path.empty()) return true;   // no direction: off, no allocation, no launch
+    Impl& I = *m;
+    std::vector<float> r;
+    std::string what;
+    if (!mm3::ablate::load(path, layer, (int) I.g.n_embd, scale, r, what, err, "maya's Hy4 engine")) return false;
+    int dev0 = 0;
+    cudaGetDevice(&dev0);
+    for (Gpu& gp : I.G) {
+        cudaSetDevice(gp.dev);
+        if (cudaMalloc(&gp.abl_r, r.size() * sizeof(float)) != cudaSuccess) {
+            cudaGetLastError();
+            gp.abl_r = nullptr;
+            cudaSetDevice(dev0);
+            err = "--ablate: the direction (" + std::to_string(r.size() * sizeof(float)) + " bytes) did not fit on CUDA" +
+                  std::to_string(gp.dev);
+            return false;
+        }
+        if (cudaMemcpy(gp.abl_r, r.data(), r.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaSetDevice(dev0);
+            err = "--ablate: the direction's copy to CUDA" + std::to_string(gp.dev) + " failed";
+            return false;
+        }
+    }
+    cudaSetDevice(dev0);
+    I.abl_scale_ = scale;
+    I.abl_on_.assign((size_t) std::max(1, I.n_seq_), on ? 1 : 0);
+    I.abl_what_ = "hy4: " + what;
+    return true;
+}
+bool Model::ablate_loaded() const { return !m->abl_on_.empty(); }
+const std::string& Model::ablate_what() const { return m->abl_what_; }
+void Model::set_ablate_seq(int sq, bool on) {
+    Impl& I = *m;
+    if (sq >= 0 && sq < (int) I.abl_on_.size()) I.abl_on_[(size_t) sq] = on ? 1 : 0;
+}
+void Model::set_ablate(bool on) { set_ablate_seq(m->cur_, on); }
+bool Model::ablating() const { return abl_seq_on(m->cur_); }
+bool Model::abl_seq_on(int sq) const {
+    const Impl& I = *m;
+    return sq >= 0 && sq < (int) I.abl_on_.size() && I.abl_on_[(size_t) sq] != 0;
+}
+
 int Model::n_seq() const { return m->n_seq_; }
 void Model::sync_all() {
     if (m->n_seq_ <= 1) return;
