@@ -3498,3 +3498,19 @@ Measured on 3x RTX 3090 (PCIe, P2P), `--tp 3`, Mistral 5 Nano MXFP4, 1M-token co
 `--kv-resident 8192`: prompt reading at 337K tokens 491 tok/s with per-row host reads, 2,277 tok/s with
 `MAYA_NC_KV_STAGE=1` (pieces). At 768K context: 3,246 tok/s at 98K tokens, 2,206 tok/s at 352K tokens. Decode is the
 same (92-94 tok/s at 337K tokens). Greedy (temperature 0) output matched word for word with staging off.
+
+## NemoChonk Nano: the TP index on GPU 0 only (`MAYA_NC_TP_IDX0`, CUDA, opt-in)
+
+Under tensor parallel (`--tp N`) every GPU keeps a full copy of the sparse indexer's key cache, 2 GiB per GPU at
+1M context. With this setting only GPU 0 keeps it: GPU 0 scores the rows and picks each query's top-k, and pushes
+the picks over P2P to the other GPUs, which attend to their own heads with them. The other GPUs get that VRAM back
+(the load line says how much) for weights, the KV ring or a longer context.
+
+A prompt chunk then reads its picked rows with the chunked attention kernel of `MAYA_NC_KV_PIECES` on every GPU:
+from VRAM, or with `--kv-streaming on` past the resident window, from host RAM through a staging buffer (64K rows,
+as with `MAYA_NC_KV_STAGE`, made even when that is unset). That kernel sums in another order than the default one,
+so logprobs differ by a few hundredths and a near-tie between two tokens can flip. Hence opt-in.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_TP_IDX0` | `0` | `1`: keep the TP trunk's sparse index on GPU 0 only and broadcast the selections. Used with one conversation (`--parallel 1`), F16 K/V (`--kv f16`), the index in VRAM and 2-4 GPUs with P2P between them; otherwise the index stays replicated (without P2P the load says so). CUDA only. |
