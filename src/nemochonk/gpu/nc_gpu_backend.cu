@@ -32580,7 +32580,7 @@ class cuda_backend final : public backend {
         }
         s.kv_mode = 2;
         std::fprintf(stderr,
-                     "nemochonk: --kv auto switched sequence from f16 to q8 at len=%lld (threshold %lld; idx_k kept in f16)\n",
+                     "nemochonk: --kv auto switched sequence from f16 to q8 at len=%lld (threshold %lld; the indexer keys stay as stored)\n",
                      (long long) s.len, (long long) kv_switch_);
     }
 
