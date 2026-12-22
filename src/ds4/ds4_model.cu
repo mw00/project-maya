@@ -24388,6 +24388,7 @@ struct Model::Impl {
                     const int il = g.nl + i;
                     dp2.seq[il] = 0;
                     if (host_free(L[(size_t) il])) continue;
+                    seq_room();   // (as plan_window's: a new seq needs a free slot)
                     dp2.seq[il] = ++seq_issued;
                     layer_of[dp2.seq[il] % kRing].store(il, std::memory_order_release);
                 }
@@ -31923,7 +31924,8 @@ struct Model::Impl {
                 chunks[di]->at_k.store(-1, std::memory_order_release);
         run_arb0.assign(devs.size(), 0u);   // (a failed run's abort floor: its own rounds are all past this)
         for (size_t i = 0; i < devs.size(); ++i)
-            if (chunks[i] != nullptr) run_arb0[i] = chunks[i]->arb_seq;        for (size_t di = 0; di < devs.size(); ++di)
+            if (chunks[i] != nullptr) run_arb0[i] = chunks[i]->arb_seq;
+        for (size_t di = 0; di < devs.size(); ++di)
             workers[di]->submit([this, di, &run, &errs] {
                 std::string e;
                 if (!run_dev_chunks((int) di, run, e)) {
@@ -32092,27 +32094,6 @@ struct Model::Impl {
             mark_drain_broken();
             abort_run_waits();
         }
-        if (part_run) {
-            std::string pe;
-            if (!part_chunks_flush(pe)) {
-                part_chunks_guard_.active = false;
-                part_failed = true;
-                err = pe;
-                return false;
-            }
-        }
-        if (drain_err) {
-            err = kDrainBroken;
-            return false;
-        }
-#if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
-        if (!check_peer_ar(err)) return false;
-        // A worker's early failure can leave peers with different submission sequences. Do not reuse the model.
-        for (const std::string& e : errs)
-            if (!e.empty() && e != kHalted)
-                for (const Group& G : groups)
-                    if (G.peer_arb_on) peer_ar_failed.store(true, std::memory_order_relaxed);
-#endif
         // (a failed run's healthy members ran on - their chunk all-reduces kept issuing past the failed
         //  member's, so the members' arb_seq are apart and the next run's rounds, matched by number,
         //  never line up: as a failed window's lane_realign.  The quiet has the flags still; the raise
@@ -32139,6 +32120,30 @@ struct Model::Impl {
             lane_head_unwedge();
             lane_abort_clear();
         }
+        // (this runs before the drain / part early returns below: those would leave the
+        //  abort table armed and the head flags wedged, and a part-failed run can fall
+        //  back to local - the wedge would poison it)
+        if (part_run) {
+            std::string pe;
+            if (!part_chunks_flush(pe)) {
+                part_chunks_guard_.active = false;
+                part_failed = true;
+                err = pe;
+                return false;
+            }
+        }
+        if (drain_err) {
+            err = kDrainBroken;
+            return false;
+        }
+#if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
+        if (!check_peer_ar(err)) return false;
+        // A worker's early failure can leave peers with different submission sequences. Do not reuse the model.
+        for (const std::string& e : errs)
+            if (!e.empty() && e != kHalted)
+                for (const Group& G : groups)
+                    if (G.peer_arb_on) peer_ar_failed.store(true, std::memory_order_relaxed);
+#endif
         for (const std::string& e : errs)   // (a device's failure first: a Stop's early end is not one)
             if (!e.empty() && e != kHalted) {
                 err = e;
@@ -32464,20 +32469,38 @@ struct Model::Impl {
     //  kernels done, that rewrite is the last write, and every hole ends as the host's own empty request.
     //  Only the service thread plans windows, and it is here, failing: nothing new is launched while the
     //  abort is out.)
+    // (one flag array into the abort table's kept entries: the same array twice keeps the lower floor,
+    //  a full table names the array it could not cover)
+    void lane_abort_add(LaneAbort::Ar* keep, int& n_keep, const unsigned* f, unsigned floor, const char* what) {
+        if (f == nullptr) return;
+        for (int i = 0; i < n_keep; ++i)
+            if (keep[i].base == f) {
+                keep[i].floor = std::min(keep[i].floor, floor);
+                return;
+            }
+        if (n_keep < LaneAbort::kAr) keep[n_keep++] = {f, floor};
+        else std::fprintf(stderr, "ds4: %s abort: LaneAbort::ar[] full - %p not covered\n", what, (const void*) f);
+    }
     void lane_abort_set(unsigned dead) {
         if (lane_abort == nullptr) return;
         std::lock_guard<std::mutex> lk(lane_abort_mu);
         lane_abort->win = 0u;   // (the trigger off while the floor table is rewritten: a wait that sees the
         std::atomic_thread_fence(std::memory_order_release);   // win sees the floors below it too)
-        lane_abort->n_ar = 0;
-        lane_abort->run_lo = lane_abort->run_hi = 0u;
+        const int was_n = std::min(lane_abort->n_ar, LaneAbort::kAr);
+        lane_abort->n_ar = 0;   // (the count off while the entries are rewritten, as lane_abort_set_run's: a wait
+        LaneAbort::Ar keep[LaneAbort::kAr];   //  must never see new entries under an old count, nor the count with none)
+        for (int i = 0; i < was_n; ++i) keep[i] = {lane_abort->ar[i].base, lane_abort->ar[i].floor};
+        int n_keep = was_n;   // (a re-arm keeps the earlier entries: the lower floor covers both)
         for (const Group& G : groups) {
             unsigned fl = ~0u;   // the group's ar_seq when the failed window was planned: a round past it is
             for (int m : G.mem) fl = std::min(fl, win_ar0[(size_t) m]);   // the window's own - owed by a member
             for (const unsigned* f : {G.ar.flags, G.ar.pflags, G.ar.bflags})   // that stopped with it (issued or not)
-                if (f != nullptr && lane_abort->n_ar < (int) (sizeof lane_abort->ar / sizeof lane_abort->ar[0]))
-                    lane_abort->ar[lane_abort->n_ar++] = {f, fl};
+                lane_abort_add(keep, n_keep, f, fl, "window");
         }
+        lane_abort->run_lo = lane_abort->run_hi = 0u;
+        for (int i = 0; i < n_keep; ++i) lane_abort->ar[i] = keep[i];
+        std::atomic_thread_fence(std::memory_order_release);
+        lane_abort->n_ar = n_keep;   // (last: the waits read n_ar before the entries)
         std::atomic_thread_fence(std::memory_order_release);
         lane_abort->win = dead;
         std::atomic_thread_fence(std::memory_order_release);
@@ -32496,9 +32519,9 @@ struct Model::Impl {
         std::lock_guard<std::mutex> lk(lane_abort_mu);
         lane_abort->win = 0u;
         std::atomic_thread_fence(std::memory_order_release);
-        const int was_n = lane_abort->n_ar;
+        const int was_n = std::min(lane_abort->n_ar, LaneAbort::kAr);
         lane_abort->n_ar = 0;
-        LaneAbort::Ar keep[24];
+        LaneAbort::Ar keep[LaneAbort::kAr];   // (as LaneAbort::ar[]: several failing groups may merge)
         for (int i = 0; i < was_n; ++i) keep[i] = {lane_abort->ar[i].base, lane_abort->ar[i].floor};
         int n_keep = was_n;
         const Group& G = groups[(size_t) devs[(size_t) di].grp];
@@ -32507,13 +32530,8 @@ struct Model::Impl {
             if (m >= 0 && (size_t) m < run_arb0.size())   // it issued but never finished must abort too: its kernel
                 fl = std::min(fl, run_arb0[(size_t) m]);   // never wrote the flag the peer waits for)
         if (fl == ~0u) fl = 0u;
-        for (const unsigned* f : {G.arb.flags, G.arb.pflags, G.arb.bflags}) {
-            if (f == nullptr) continue;
-            bool had = false;   // (the same array from an earlier failing group: the lower floor keeps both dead)
-            for (int i = 0; i < n_keep; ++i)
-                if (keep[i].base == f) { keep[i].floor = std::min(keep[i].floor, fl); had = true; }
-            if (!had && n_keep < (int) (sizeof keep / sizeof keep[0])) keep[n_keep++] = {f, fl};
-        }
+        for (const unsigned* f : {G.arb.flags, G.arb.pflags, G.arb.bflags})
+            lane_abort_add(keep, n_keep, f, fl, "chunks");
         for (int i = 0; i < n_keep; ++i) lane_abort->ar[i] = keep[i];
         std::atomic_thread_fence(std::memory_order_release);
         lane_abort->n_ar = n_keep;   // (last of the table's fields: a spinning wait reads n_ar before the entries -
@@ -32542,6 +32560,8 @@ struct Model::Impl {
         }
     }
     void lane_fill_hole(unsigned sq, bool force = false) {
+        std::lock_guard<std::mutex> lk(lane_abort_mu);   // (two failing workers may fill at once:
+        //  same bytes written, but a data race is not one to keep)
         Req& r = reqs[sq % kRing];
         if (!force && *(volatile unsigned*) &r.seq == sq) return;   // (published already: its own answer comes)
         Req sr;
@@ -32632,7 +32652,10 @@ struct Model::Impl {
     // a range's seqs, published or not: a drafter window plans into its own local dp, and any of its many
     // failure returns - a layer, a copy, the head - leaves that plan's holes; the seqs issued since are the
     // window's own, so the caller recovers the range without knowing the plan.  No abort: its hand-offs are
-    // enqueued put-then-get on the one service thread, so none is left waiting for a send that never comes
+    // enqueued put-then-get on the one service thread, so none is left waiting for a send that never comes;
+    // the MTP blocks are nm == 1 (whole on one device; layer set-up), so a drafter layer has no all-reduce
+    // flags to wait for, and the head's stage/ack is the one device wait on this path - the head wedge above
+    // releases it.  A failure in the middle of a drafter block is the same path as one before the first layer.
     void lane_recover_after(unsigned from) {
         lane_head_wedge();   // (a drafter failure found past its own run: same as lane_recover_seq's)
         for (unsigned sq = from + 1u; sq <= seq_issued; ++sq) lane_fill_hole(sq);
@@ -32640,6 +32663,7 @@ struct Model::Impl {
         lane_realign();   // (as lane_recover_seq's: a drafter window's healthy member ran on too)
         lane_head_unwedge();   // (and its head flags back to the realigned state, as that one's)
         for (unsigned sq = from + 1u; sq <= seq_issued; ++sq) lane_fill_hole(sq, true);
+        lane_abort_clear();
     }
     // (the request ring is kRing slots: a new seq that lands on an unconsumed one's slot overwrites its
     //  request, and the lane waits for the older seq forever.  A failed window's recovered empties can leave
@@ -33757,6 +33781,11 @@ struct Model::Impl {
                 return;
             }
             // the threads form: every member's worker traverses its own device
+            // (a traversal that fails leaves only host bookkeeping to undo: a fill suppresses every launch and a
+            //  capture only records them - no kernel of the window runs on a device during either, so no wait of
+            //  this window can be left spinning and the worker takes no abort/fill here.  The caller restores the
+            //  host counters and retries the window eager; that retry runs through forward_par/forward_serial,
+            //  whose workers do the abort + fill for a failure found against a running window.)
             for (int di : members) {
                 GraphMem& m = w.mem[(size_t) di];
                 workers[(size_t) di]->submit([this, di, p0, T, mode, &m, &errs, &capres, &members] {

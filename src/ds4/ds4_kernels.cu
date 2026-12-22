@@ -5505,7 +5505,7 @@ __device__ __forceinline__ bool ar_dead(const unsigned* base, unsigned seq) {
     const LaneAbort* a = g_lane_abort;   // set once at boot, before any kernel: stable to cache
     if (a == nullptr) return false;
     const int n = *(volatile const int*) &a->n_ar;
-    for (int i = 0; i < n && i < 24; ++i) {
+    for (int i = 0; i < n && i < LaneAbort::kAr; ++i) {
         const volatile LaneAbort::Ar& e = a->ar[i];   // the entries are rewritten by each recovery: volatile,
         if (e.base == base && (int) (seq - e.floor) > 0) return true;   // a spinning wait must see the new ones
     }
@@ -5706,7 +5706,7 @@ __global__ void __launch_bounds__(kThreads, 2) ar_rs16_u4_kernel(float* x, int n
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) *(volatile unsigned*) rflag(mi) = seq;
-    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(rflag(threadIdx.x), seq);
+    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(rflag(threadIdx.x), seq, bflags);
     __syncthreads();
     const int c0 = min(hi, lo + mi * cs), c1 = min(hi, c0 + cs);
     for (int q = c0 + threadIdx.x; q < c1; q += blockDim.x) {
@@ -5759,7 +5759,7 @@ __global__ void __launch_bounds__(kThreads, 2) ar_rs16_u4_kernel(float* x, int n
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) *(volatile unsigned*) sflag(mi) = seq;
-    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(sflag(threadIdx.x), seq);
+    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(sflag(threadIdx.x), seq, bflags);
     __syncthreads();
     for (int q = lo + threadIdx.x; q < hi; q += blockDim.x)
         if (q < c0 || q >= c1) {
@@ -5841,7 +5841,7 @@ ar_ag8_kernel(float* x, int n32, float* rows, size_t stride, unsigned* bflags, i
     __syncthreads();
     if (threadIdx.x == 0) *(volatile unsigned*) rflag(mi) = seq;
     if (static_cast<int>(threadIdx.x) < nm && static_cast<int>(threadIdx.x) != mi)
-        wait_at_least(rflag(static_cast<int>(threadIdx.x)), seq);
+        wait_at_least(rflag(static_cast<int>(threadIdx.x)), seq, bflags);
     __syncthreads();
     for (int b0 = lo_b; b0 < hi_b; b0 += b_step) {
         const int b = b0 + (static_cast<int>(threadIdx.x) >> 3);
@@ -5926,7 +5926,7 @@ ar_rs8_kernel(float* x, int n32, float* rows, float* sums, size_t stride, unsign
     __syncthreads();
     if (threadIdx.x == 0) *(volatile unsigned*) rflag(mi) = seq;
     if (static_cast<int>(threadIdx.x) < nm && static_cast<int>(threadIdx.x) != mi)
-        wait_at_least(rflag(static_cast<int>(threadIdx.x)), seq);
+        wait_at_least(rflag(static_cast<int>(threadIdx.x)), seq, bflags);
     __syncthreads();
     const int c0_b = min(hi_b, lo_b + mi * cs_b);
     const int c1_b = min(hi_b, c0_b + cs_b);
@@ -5978,7 +5978,7 @@ ar_rs8_kernel(float* x, int n32, float* rows, float* sums, size_t stride, unsign
     __syncthreads();
     if (threadIdx.x == 0) *(volatile unsigned*) sflag(mi) = seq;
     if (static_cast<int>(threadIdx.x) < nm && static_cast<int>(threadIdx.x) != mi)
-        wait_at_least(sflag(static_cast<int>(threadIdx.x)), seq);
+        wait_at_least(sflag(static_cast<int>(threadIdx.x)), seq, bflags);
     __syncthreads();
     for (int b0 = lo_b; b0 < hi_b; b0 += b_step) {
         const int b = b0 + (static_cast<int>(threadIdx.x) >> 3);
@@ -6266,7 +6266,7 @@ __global__ void __launch_bounds__(kThreads) ar_ag16_u4_kernel(float* x, int n8, 
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) *(volatile unsigned*) rflag(mi) = seq;
-    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(rflag(threadIdx.x), seq);
+    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(rflag(threadIdx.x), seq, bflags);
     __syncthreads();
     for (int q = lo + threadIdx.x; q < hi; q += blockDim.x) {
         float4 v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -6328,7 +6328,7 @@ __global__ void __launch_bounds__(kThreads) ar_ag16_kernel(float* x, int n4, flo
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) *(volatile unsigned*) rflag(mi) = seq;
-    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(rflag(threadIdx.x), seq);
+    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(rflag(threadIdx.x), seq, bflags);
     __syncthreads();
     for (int q = lo + threadIdx.x; q < hi; q += blockDim.x) {
         float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -6373,7 +6373,7 @@ __global__ void __launch_bounds__(kThreads) ar_rs16_post_kernel(float* x, int n4
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) *(volatile unsigned*) rflag(mi) = seq;
-    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(rflag(threadIdx.x), seq);
+    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(rflag(threadIdx.x), seq, bflags);
     __syncthreads();
     const int c0 = min(hi, lo + mi * cs), c1 = min(hi, c0 + cs);
     for (int q = c0 + threadIdx.x; q < c1; q += blockDim.x) {
@@ -6399,7 +6399,7 @@ __global__ void __launch_bounds__(kThreads) ar_rs16_post_kernel(float* x, int n4
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) *(volatile unsigned*) sflag(mi) = seq;
-    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(sflag(threadIdx.x), seq);
+    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(sflag(threadIdx.x), seq, bflags);
     __syncthreads();
     for (int q = lo + threadIdx.x; q < hi; q += blockDim.x)
         if (q < c0 || q >= c1) {

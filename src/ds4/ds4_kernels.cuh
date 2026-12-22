@@ -690,7 +690,8 @@ struct LaneAbort {
         const unsigned* base = nullptr;   // the collective's flag array (ArGroup::flags / pflags / bflags)
         unsigned floor = 0;
     };
-    Ar ar[24];
+    static constexpr int kAr = 32;   // (the host's table and the device's scan both use this count)
+    Ar ar[kAr];
 };
 /// Set once at boot, after the devices are up (per device: each has its own instance of the pointer)
 void lane_abort_init(LaneAbort* host_mapped);
