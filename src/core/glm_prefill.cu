@@ -3158,6 +3158,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 want = std::min(want, std::max(std::min(cap, 16), (int) ((int64_t) cap * T / S->T)));
             else if (prestage_prop && cpu_lane(il))
                 want = std::min(want, std::max(std::min(cap, 24), (int) ((int64_t) cap * T / std::min<int64_t>(S->T, 12288))));
+        } else if (prestage_prop && S->T > T && (!adapt || rate <= 0.0 || T <= 4096)) {
+            want = std::min(want, std::max(std::min(cap, 16), (int) ((int64_t) cap * T / std::min<int64_t>(S->T, 8192))));
         }
         const int n = (int) std::min<size_t>((size_t) want, cand.size());
         if (n == 0) return;
@@ -5248,6 +5250,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     const double pm = S->copy_ms > 0.0 ? S->copy_ms : 1.6;
                     double nn = pre_n;
                     if (landed < -3.0f) nn = pre_n + 0.8 * (-landed) / pm;
+                    else if (landed > 3.0f) nn = std::max(1.0, (double) pre_n - 0.8 * landed / pm);
                     else if (n_staged_pcie == 0 && dl + 5.0 < pc) nn = pre_n - 0.8 * (pc - dl) / pm;
                     double& r = S->pre_rate[Ly.recr ? 0 : 1];
                     r = r > 0.0 ? 0.5 * r + 0.5 * nn / T : nn / T;
