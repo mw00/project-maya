@@ -17,6 +17,9 @@
 #if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP) || defined(NC_WITH_SYCL)
 #include "nc_cuda.h"
 #endif
+#if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP)
+#include "gpu/nc_exl3_gpu.h"  // exl3_gpu_dense_supported: the dense EXL3 matrices the GPU kernels take
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -711,6 +714,15 @@ int run(int argc, char ** argv) {
     nc::model_load_options mopt;
     mopt.mtp_path = a.mtp;
     mopt.require_mtp = (a.drafting == "mtp" || a.drafting == "mtp+lookup");
+    // (dense EXL3 matrices run as they are on the CPU backend and, the ones its kernels take, on the CUDA / HIP one;
+    //  the Intel one gets them decoded to Q8_0)
+    mopt.dense_exl3_native = (a.backend == "cpu");
+#if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP)
+    if (a.backend == "cuda" || a.backend == "hip") {
+        mopt.dense_exl3_native = true;
+        mopt.dense_exl3_ok = &nc::exl3_gpu_dense_supported;
+    }
+#endif
     try { m = nc::model::load(a.model, mopt); }
     catch (const std::exception & e) { return fail(e.what(), 1); }
     const nc::hparams & hp = m->hp;
@@ -751,6 +763,7 @@ int run(int argc, char ** argv) {
         std::cout << "\n";
         std::cout << "mtp " << (m->has_mtp() ? "usable" : "none") << (m->mtp_note().empty() ? "" : ": ")
                   << m->mtp_note() << "\n";
+        if (!m->dense_exl3_note().empty()) { std::cout << m->dense_exl3_note() << "\n"; }
         std::cout << "end ids " << (a.eos_given ? ids_and_texts(ends, vf) + " (--eos)" : ids_and_texts(ends, vf)) << "\n";
         std::cout << "cpu_threads_default " << nc::physical_core_count() << "\n";
         for (const std::string & o : odd) { std::cout << "note " << o << "\n"; }
@@ -888,6 +901,7 @@ int run(int argc, char ** argv) {
              a.model.c_str(), hp.arch.c_str(), hp.n_layer, n_gdp, n_sparse, n_dense, n_moe, n_none, hp.n_expert,
              hp.n_expert_used, hp.n_vocab, hp.n_ctx_train,
              m->has_mtp() ? (", " + m->mtp_note()).c_str() : ", no MTP block"));
+    if (!m->dense_exl3_note().empty()) { say("maya-nemochonk: " + m->dense_exl3_note()); }
     say(strf("maya-nemochonk: backend %s: %s; ready in %.2f s", bi.name.c_str(), bi.description.c_str(),
              std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load).count()));
 
@@ -1081,8 +1095,12 @@ int run(int argc, char ** argv) {
                     be->append(seq, tin, tao);
                 }
             } else {
+                // MAYA_NC_FORCE_STEPS=K (a quality check of the decode path): the prompt's last K ids are fed one at a
+                // time, as decode steps (teacher forcing), and the logits of every step are dumped - K+1 rows that two
+                // configurations can be compared on position by position, unlike greedy outputs that part ways
+                const int64_t force_k = std::min<int64_t>(env_i64("MAYA_NC_FORCE_STEPS", 0, INT32_MAX, 0), n_prompt - 1);
                 nc::seq_input in;
-                in.n = n_prompt;
+                in.n = n_prompt - force_k;
                 in.tokens = prompt_ids.data();
                 nc::append_options ao;
                 ao.logits = nc::logits_mode::last;
@@ -1090,6 +1108,17 @@ int run(int argc, char ** argv) {
                 ao.chunk = a.prefill_chunk;
                 ao.ablate = ids_ablate;
                 be->append(seq, in, ao);
+                for (int64_t k = n_prompt - force_k; k < n_prompt; ++k) {
+                    finite_and_dump(k);
+                    nc::seq_input one;
+                    one.n = 1;
+                    one.tokens = prompt_ids.data() + k;
+                    nc::append_options ad;
+                    ad.logits = nc::logits_mode::last;
+                    ad.logits_out = &logits;
+                    ad.ablate = ids_ablate;
+                    be->append(seq, one, ad);
+                }
             }
             finite_and_dump(n_prompt);
             if (smp) { smp->accept(prompt_ids.data(), prompt_ids.size()); }
@@ -1145,7 +1174,11 @@ int run(int argc, char ** argv) {
     const int      snaps = a.prompt_cache >= 0 ? a.prompt_cache : (int) env_i64("MAYA_Q4_SNAPSHOTS", 0, 64, 8);
     const int64_t  mib = env_i64("MAYA_Q4_SNAPSHOT_MIB", 0, INT64_C(1) << 40, -1);
     const int64_t  mib_val = mib >= 0 ? mib : std::max<int64_t>(1, (int64_t) ((one_seq + (1u << 20) - 1) >> 20));
-    const int64_t  every = env_i64("MAYA_Q4_SNAPSHOT_EVERY", 0, INT32_MAX, 4096);
+    // (MAYA_NC_PROMPT_SUBBATCH: the backend reads a prompt in steps of S batches, layer-major - its preferred chunk.
+    //  append ends a step at every restore point, so a point every 4096 inputs would cut each 8192-input step in two
+    //  and halve what the layer-major step saves; the default cadence is then the step itself)
+    const int64_t  every_def = bi.preferred_prefill_chunk > 4096 ? std::max<int64_t>(4096, a.prefill_chunk) : 4096;
+    const int64_t  every = env_i64("MAYA_Q4_SNAPSHOT_EVERY", 0, INT32_MAX, every_def);
     const int64_t  written = env_i64("MAYA_Q4_SNAPSHOT_WRITTEN", 0, INT32_MAX, 1024);
     const bool     no_reuse = env_i64("MAYA_Q4_NO_REUSE", 0, 1, 0) == 1;
     const bool     keep_on = env_i64_alias("MAYA_NC_SLOT_KEEP", "MAYA_Q4_SLOT_KEEP", 0, 1, 0) == 1;

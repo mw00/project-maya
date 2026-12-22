@@ -58,6 +58,11 @@ IK2_SMALL_IQ1S = ("inkling-2-small-iq1_s-mix", "ik2", Q.IK2_SMALL_IQ1S, "peasant
 # DeepSeek-V4.1-Flash-1214's rows: a section of their own on the page (the owner, 15 Dec 2026: its own option wherever
 # a model is picked), Maya's Maya-XS first and recommended, unsloth's GGUFs below it - ids the setup's own --model ids
 DS4_1214_SECTION = "deepseek-1214"
+# Mistral 5 Flash's rows (maya_quants.NEMOCHONK_FLASH_QUANTS): a section of their own - a large model with its own needs
+# (two GPUs of 24 GB or more and a helper) and a pack the setup makes on the machine; offered once the manifest pins
+# every file (maya.nemochonk_flash_published), on Linux with AMD HIP or NVIDIA from V100 on
+NEMOCHONK_FLASH_SECTION = "nemochonk-flash"
+NEMOCHONK_FLASH_BY = {"flash-exl3-3.0": "Mia-AiLab"}
 OTHER = tuple([(Q.setup_id("deepseek", k) if k in Q.DS4_1214_QUANTS else f"deepseek-{k}", "deepseek", k, by)
                for k, by in DS4_OTHER] + [("minimax-exl3", "minimax", "exl3", "Mia-AiLab")] +
               [(f"glm-{k.lower()}", "glm", k, "turboderp") for k in GLM_EXL3] + list(QWEN_OTHER) + list(IK2_OTHER))
@@ -213,6 +218,9 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
     # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): lossless Maya-L on CUDA (V100+), AMD HIP, and Intel Arc SYCL
     nc = _nemochonk_downloads() if backend != "metal" and (
         backend in ("hip", "intel") or ((lin or win) and (not ccs or max(ccs) >= NEMOCHONK_MIN_CC))) else {}
+    # Mistral 5 Flash (the same engine): Linux, AMD HIP or NVIDIA from V100 on (its EXL3 kernels)
+    flash = _nemochonk_flash_downloads() if lin and (
+        backend == "hip" or (backend == "cuda" and (not ccs or max(ccs) >= EXL3_MIN_CC))) else {}
     # Qwen4-35B-A3B (maya-qwen4moe): unsloth's and ISTA-DASLab's quants the download manifest lists, once the setup
     # sets the model up - by their makers, under "Other quants" (none is Maya's own, Q.QWEN4_QUANTS)
     q4 = _qwen4_downloads() if _offered(Q.QWEN4, "", backend, ccs) else {}
@@ -271,6 +279,13 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
         out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya",
                     "note": "experimental on Intel GPUs; text only" if backend == "intel" else "",
                     "installed": (fam, key) in have, "size_gb": sizes.get(key)})
+    for fam, key, _n, ident in Q.NEMOCHONK_FLASH_QUANTS:
+        if key in flash:                               # (not pinned yet, or not offered on this PC: no row)
+            f = flash[key]
+            out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "other",
+                        "by": NEMOCHONK_FLASH_BY.get(key, "Mia-AiLab"), "note": _nemochonk_flash_note(f),
+                        "installed": (fam, key) in have, "size_gb": round(float(f["total_gb"]), 1),
+                        "section": NEMOCHONK_FLASH_SECTION})
     if backend != "intel":
         out.append({"id": "cyber-frost", "family": "qwen", "name": Q.shown("qwen", "q5_k_m"), "group": "maya",
                     "by": "peasantsmith", "note": "", "installed": ("qwen", "q5_k_m") in have, "size_gb": None})
@@ -382,6 +397,34 @@ def _nemochonk_downloads() -> dict:
         return {k: maya.nemochonk_entry(k) for k in maya.NEMOCHONK_QUANTS if maya.nemochonk_published(k)}
     except (Exception, SystemExit):  # noqa: BLE001 - a manifest not readable: not offered
         return {}
+
+
+def _nemochonk_flash_downloads() -> dict:
+    """Mistral 5 Flash's downloads, by the setup's key ("flash-exl3-3.0"): the ones whose manifest pins every file
+    (maya.nemochonk_flash_published), each as maya.nemochonk_flash_entry says it, with total_gb = all the setup
+    downloads for it (the quant, the drafter's base and its EXL3 experts)."""
+    try:
+        sys.path.insert(0, str(ROOT))
+        import maya
+        out = {}
+        for k in maya.NEMOCHONK_FLASH_MANIFESTS:
+            if maya.nemochonk_flash_published(k):
+                e = maya.nemochonk_flash_entry(k)
+                out[k] = {**e, "total_gb": e["download_gb"] + e["mtp_base"]["download_gb"] +
+                          e["mtp_experts"]["download_gb"]}
+        return out
+    except (Exception, SystemExit):  # noqa: BLE001 - a manifest not readable: not offered
+        return {}
+
+
+def _nemochonk_flash_note(f: dict) -> str:
+    """The row's note: what it needs and what the setup does with the download."""
+    n = f.get("needs") or {}
+    return (f"needs {n.get('gpus', 2)} GPUs of {float(n.get('gpu_gb', 24)):.0f} GB or more and a helper (a Ryzen AI Max "
+            f"APU, or RAM for the experts that do not fit); ~{float(f.get('weights_gb') or 0):.0f} GB of weights; the "
+            "setup converts the download into Maya's pack on this machine (time, and "
+            f"~{float(f.get('pack_spare_gb') or 30):.0f} GB of temporary disk); "
+            "text only; one answer at a time")
 
 
 _other_gb: dict = {}
