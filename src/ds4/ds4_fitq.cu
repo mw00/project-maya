@@ -2385,10 +2385,20 @@ __global__ void fitq_wait_kernel(const unsigned* __restrict__ wait_ptr, unsigned
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         while (true) {
             unsigned v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
             asm volatile("ld.global.acquire.sys.b32 %0, [%1];" : "=r"(v) : "l"(wait_ptr));
+#else
+            // Pascal (sm_6x): ld.acquire needs sm_70+; volatile sysmem read + fence after the spin
+            v = *(volatile const unsigned*) wait_ptr;
+#endif
             if (v == wait_val) break;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
             __nanosleep(100);
+#endif
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+        __threadfence_system();
+#endif
         fitq_pdl_trigger();
     }
 }
