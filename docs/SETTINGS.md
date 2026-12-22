@@ -17,6 +17,17 @@ server settings under `MAYA_GLM_RESPONSES_*`, with defaults and units in
 [Responses settings](RESPONSES.md#settings-and-metrics). They can be set in the same
 config `env` block; response storage and background work remain request opt-ins.
 
+| Server setting | Default | Effect |
+| --- | --- | --- |
+| `MAYA_IDLE_CLOCKS` | Off | Set to `1` in the server environment on a dedicated Linux NVIDIA/dual-Xeon host with the supported clock ranges. After 60 seconds with no running or queued engine work, lock the GPU graphics clocks to 135 MHz and cap both Xeon uncores at 1.2 GHz. Before dispatching work, restore automatic GPU clocks and the 2.4 GHz uncore ceiling. The model stays loaded. |
+
+This opt-in controls all NVIDIA GPUs on the host. Use it on a dedicated host
+where `nvidia-smi` supports the requested GPU clocks and the two uncore
+controls accept those limits. It needs noninteractive `sudo` for the GPU clock
+commands and writes to the two uncore `max_freq_khz` files. For a systemd
+deployment, add `python -m serve.idle_clocks restore` as `ExecStopPost`
+(using the service's Python environment) so clocks also reset after a forced stop.
+
 The engine sizes itself: it splits the layers across the GPUs it is given (up to 16; with more than two, each GPU
 takes layers in proportion to its free VRAM), fills each GPU's free VRAM with experts, sizes its RAM tier from the
 free RAM, and measures the CPU against the PCIe link at start to decide how many RAM experts the CPU computes itself.

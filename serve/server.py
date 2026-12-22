@@ -60,7 +60,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
 from serve import ds4_vision, gpu_map, hy4_vision, ling_vision, loop_guard, mm3_vision, model_api, model_pull, models, savings  # noqa: E402
-from serve import attach, mixed_gpus  # noqa: E402
+from serve import attach, idle_clocks, mixed_gpus  # noqa: E402
 from serve import glm_link  # noqa: E402  GLM on an AMD APU + an NVIDIA card ("mixed_gpus")
 from serve import qwen4moe_vision  # noqa: E402  Qwen4: its own Qwen3-VL tower runs in maya-qwen4moe
 from serve import nemochonk_vision  # noqa: E402  NemoChonk: its Pixtral tower runs in maya-nemochonk
@@ -402,6 +402,50 @@ class FairLock:
         self.capacity = max(1, int(capacity))
         self._used = 0
         self._yields = 0                                       # runners that decided to give their place up (claim_yield)
+        self._quiet_since = time.monotonic()
+        self._clocks_idle = False
+        self._clock_stopping = False
+
+    def start_idle_clocks(self, seconds: float):
+        with self._cv:
+            self._quiet_since = time.monotonic()
+
+        def loop():
+            with self._cv:
+                while not self._clock_stopping:
+                    if self._used or self._queue or self._clocks_idle:
+                        self._cv.wait()
+                        continue
+                    remaining = self._quiet_since + seconds - time.monotonic()
+                    if remaining > 0:
+                        self._cv.wait(remaining)
+                        continue
+                    # Serialize with engine admission, including both FIFO acquisition paths.
+                    self._clocks_idle = True
+                    try:
+                        idle_clocks.set_clocks(True)
+                        print("[maya] idle clocks applied", flush=True)
+                    except RuntimeError as exc:
+                        print(f"[maya] disabling idle clocks: {exc}", flush=True)
+                        try:
+                            self._restore_clocks()
+                        except RuntimeError as restore_error:
+                            print(f"[maya] idle clock cleanup failed: {restore_error}", flush=True)
+                        return
+
+        threading.Thread(target=loop, daemon=True, name="maya-idle-clocks").start()
+
+    def _restore_clocks(self):
+        if self._clocks_idle:
+            idle_clocks.set_clocks(False)
+            self._clocks_idle = False
+            print("[maya] normal clocks restored", flush=True)
+
+    def stop_idle_clocks(self):
+        with self._cv:
+            self._clock_stopping = True
+            self._cv.notify_all()
+            self._restore_clocks()
 
     def set_capacity(self, n: int):
         with self._cv:
@@ -422,6 +466,7 @@ class FairLock:
         k = self._units(units)
         with self._cv:
             if not self._queue and self._used + k <= self.capacity:
+                self._restore_clocks()
                 self._used += k
                 return True
             if not blocking:
@@ -483,6 +528,12 @@ class FairLock:
                 if me not in self._queue:
                     return False
                 if self._queue[0] is me and self._used + min(me[1], self.capacity) <= self.capacity:
+                    try:
+                        self._restore_clocks()
+                    except RuntimeError:
+                        self._queue.remove(me)
+                        self._cv.notify_all()
+                        raise
                     self._queue.remove(me)
                     me[1] = min(me[1], self.capacity)
                     self._used += me[1]
@@ -497,6 +548,7 @@ class FairLock:
         with self._cv:
             if me in self._queue:
                 self._queue.remove(me)
+                self._quiet_since = time.monotonic()
                 self._cv.notify_all()                   # the next one may now be first in line
 
     def release(self, units: int | None = None):
@@ -510,6 +562,7 @@ class FairLock:
                       f"{self.capacity}): the engine's conversations changed while it ran", flush=True)
                 k = self._used
             self._used -= k
+            self._quiet_since = time.monotonic()
             self._cv.notify_all()
 
     def locked(self) -> bool:
@@ -9585,7 +9638,6 @@ def main() -> int:
         except (OSError, ValueError):
             svc.shared = {}
     if hub is not None:
-        import atexit
         svc.mcp = hub
         print(f"[maya] starting {len(hub.servers)} MCP server{'s' * (len(hub.servers) != 1)} for the web app's "
               f"chat: {', '.join(hub.servers)}", flush=True)
@@ -9593,6 +9645,9 @@ def main() -> int:
         atexit.register(hub.close)                      # the servers Strata started end with it
     httpd = serve(svc, host=a.host, port=a.port)
     svc.start_idle_unload()
+    if os.environ.get("MAYA_IDLE_CLOCKS") == "1":
+        svc.fifo.start_idle_clocks(60)
+        atexit.register(svc.fifo.stop_idle_clocks)
     here = "127.0.0.1" if a.host in ("0.0.0.0", "", "::") else a.host
     print(f"ready: http://{here}:{a.port}/v1  (OpenAI: /v1/chat/completions, /v1/responses, Anthropic: /v1/messages, "
           f"context {engine.max_context} tokens{', images on' if vision else ''}"
@@ -9633,6 +9688,7 @@ def main() -> int:
         request_stop(stop, "Ctrl+C")
     try:
         httpd.shutdown()
+        svc.fifo.stop_idle_clocks()
         # a request in progress is wrapped up, not dropped: its thinking is closed and it answers, for up to
         # MAYA_ENGINE_WRAP_S seconds (40), so the client still gets an answer and the turn ends; past that it is cut.
         # Requests still queued are refused. Then the engine ends (and keeps its conversation).
