@@ -148,9 +148,10 @@ bool f16_rows(int type, const uint8_t* w, int k, int n, uint16_t* dst, int ldd, 
 void gather_f16(const uint16_t* x, int ldx, const int* idx, int n, int k, uint16_t* dst, cudaStream_t s);
 /// h[r][c] = FP16 of the tiles' clamped SwiGLU of gu[r][c] (gate) and gu[r][ff + c] (up), F32 rows ld apart
 void swiglu_f16(const float* gu, int ld, int n, int ff, float limit, uint16_t* h, int ldh, cudaStream_t s);
-/// The light form alone (the set's experts of at most 16 rows; the others untouched), for any of these types and MXFP4
-/// (tg / td 39: ds4_gguf.cu's experts): false (nothing launched) when it is switched off - the caller's tiles take every
-/// expert then; true: they take those of more rows (skip_le 16).
+/// The light form alone (the set's experts of at most light_rows(a.max_rows) rows; the others untouched), for any of
+/// these types and MXFP4 (tg / td 39: ds4_gguf.cu's experts): false (nothing launched) when it is switched off - the
+/// caller's tiles take every expert then; true: they take those of more rows (skip_le = light_rows(a.max_rows)).
+int light_rows(int max_rows = 0);
 bool light_gate_up(const SetArgs& a, cudaStream_t s);
 bool light_down(const SetArgs& a, cudaStream_t s);
 
