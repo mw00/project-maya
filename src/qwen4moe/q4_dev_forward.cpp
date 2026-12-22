@@ -957,21 +957,6 @@ struct runner {
                 f.ops->sync(f.L);
             }
         }
-        if (f.host_sel && (f.tiers->needs_prepare() || !f.tiers->profile_out.empty())) {
-            std::vector<int32_t> sel((size_t) (T * k_il));
-            if (cpu_ram) {
-                for (int64_t t = 0; t < T; ++t) {
-                    for (int64_t j = 0; j < k_il; ++j) {
-                        sel[(size_t) (t * k_il + j)] = sel_p[(size_t) (t * k0 + j)];
-                    }
-                }
-            } else {
-                for (int64_t t = 0; t < T; ++t) {
-                    f.ops->copy(f.L, sel.data() + t * k_il, f.dev_i32 + t * k0, (size_t) k_il * sizeof(int32_t));
-                }
-            }
-            f.tiers->prepare(f.L, il, sel.data(), (int64_t) sel.size());
-        }
         e.n_expert = (int32_t) ne;
         const bool has_drive = f.tiers != nullptr && f.tiers->has_drive();
         const bool pf        = q4_dev_forward_moe_batched(T, prefill_on(f), has_drive, e.down);
@@ -988,7 +973,11 @@ struct runner {
             // the routing counts (a profile) or the drive/unpinned tier's experts into the ring: the selection comes
             // back to the host for this step in one contiguous copy (not T separate syncs).
             std::vector<int32_t> sel((size_t) (T * k_il));
-            if (k_il == k0) {
+            if (cpu_ram) {
+                for (int64_t t = 0; t < T; ++t) {
+                    std::memcpy(sel.data() + t * k_il, sel_p + t * k0, (size_t) k_il * sizeof(int32_t));
+                }
+            } else if (k_il == k0) {
                 f.ops->copy(f.L, sel.data(), f.dev_i32, (size_t) (T * k0) * sizeof(int32_t));
             } else {
                 std::vector<int32_t> tmp((size_t) (T * k0));
