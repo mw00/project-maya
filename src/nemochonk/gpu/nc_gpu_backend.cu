@@ -127,16 +127,48 @@ using nc::nc_pdl_trigger;
 using nc::pdl_launch;
 #endif
 
-#define NCCK(call)                                                                                   \
-    do {                                                                                             \
-        cudaError_t _e = (call);                                                                     \
-        if (_e != cudaSuccess) {                                                                     \
-            std::string _msg = std::string(#call " failed: ") + cudaGetErrorString(_e);              \
-            if (_e == cudaErrorMemoryAllocation) {                                                   \
-                _msg += " (out of GPU memory; try a smaller --max-context, --kv q8, or --reserve-gb)"; \
-            }                                                                                        \
-            throw nc::error(_msg);                                                                   \
-        }                                                                                            \
+static inline bool nc_is_sticky_cuda_error(cudaError_t e) {
+#if defined(MAYA_USE_HIP)
+    return e == hipErrorIllegalAddress || e == hipErrorLaunchFailure ||
+           e == hipErrorIllegalInstruction || e == hipErrorMisalignedAddress ||
+           e == hipErrorAssert || e == hipErrorInvalidAddressSpace ||
+           e == hipErrorECCUncorrectable || e == hipErrorContextIsDestroyed;
+#elif defined(MAYA_USE_SYCL)
+    (void) e;
+    return false;
+#else
+    return e == cudaErrorIllegalAddress || e == cudaErrorLaunchFailure ||
+           e == cudaErrorIllegalInstruction || e == cudaErrorMisalignedAddress ||
+           e == cudaErrorAssert || e == cudaErrorHardwareStackError ||
+           e == cudaErrorInvalidAddressSpace || e == cudaErrorInvalidPc ||
+           e == cudaErrorECCUncorrectable || e == cudaErrorContextIsDestroyed;
+#endif
+}
+
+[[noreturn]] static inline void nc_throw_or_exit_cuda_error(cudaError_t e, const char * expr) {
+    std::string msg = std::string(expr) + " failed: " + cudaGetErrorString(e);
+    if (e == cudaErrorMemoryAllocation) {
+        msg += " (out of GPU memory; try a smaller --max-context, --kv q8, or --reserve-gb)";
+    }
+    if (nc_is_sticky_cuda_error(e)) {
+        int dev = -1;
+#if !defined(MAYA_USE_SYCL)
+        (void) cudaGetDevice(&dev);
+#endif
+        std::fprintf(stderr, "maya-nemochonk: fatal sticky GPU error (dev %d): %s; exiting so supervisor restarts clean\n",
+                     dev, msg.c_str());
+        std::fflush(nullptr);
+        std::_Exit(1);
+    }
+    throw nc::error(msg);
+}
+
+#define NCCK(call)                                     \
+    do {                                               \
+        cudaError_t _e = (call);                       \
+        if (_e != cudaSuccess) {                       \
+            nc_throw_or_exit_cuda_error(_e, #call);    \
+        }                                              \
     } while (0)
 
 __device__ __forceinline__ float nc_e2m1_x2(int code) {
@@ -12219,6 +12251,22 @@ __device__ __forceinline__ void nc_load_idx_k_128_lane4(
     } else if (m == 0) {
         const float4 f4 = __ldg(&reinterpret_cast<const float4 *>(idx_k_cache + (size_t) n * 512u)[lane]);
         k0 = f4.x; k1 = f4.y; k2 = f4.z; k3 = f4.w;
+    } else if (m == 4) {
+        // Q4_0 row = 4 * 18 B = 72 B (2-byte aligned); lane holds elements [4*lane .. 4*lane+3].
+        const int       b   = lane >> 3;
+        const int       sub = lane & 7;
+        const uint8_t * blk = idx_k_cache + (size_t) n * 72u + (size_t) b * 18u;
+        const uint16_t  dh_u16 = __ldg(reinterpret_cast<const uint16_t *>(blk));
+        const float     d      = __half2float(*reinterpret_cast<const __half *>(&dh_u16));
+        const int       off    = (sub & 3) << 2;
+        const int       sh     = (sub >= 4) ? 4 : 0;
+        const uint16_t * qp    = reinterpret_cast<const uint16_t *>(blk + 2 + off);
+        const uint16_t  p0     = __ldg(&qp[0]);
+        const uint16_t  p1     = __ldg(&qp[1]);
+        k0 = d * (float) ((int) ((p0 >> (0 + sh)) & 0x0Fu) - 8);
+        k1 = d * (float) ((int) ((p0 >> (8 + sh)) & 0x0Fu) - 8);
+        k2 = d * (float) ((int) ((p1 >> (0 + sh)) & 0x0Fu) - 8);
+        k3 = d * (float) ((int) ((p1 >> (8 + sh)) & 0x0Fu) - 8);
     } else {
         // Q8_0 row = 4 * 34 B = 136 B = 34 x uint32_t (8-byte aligned).
         // Load all 34 words coalesced across the 32-lane warp and permute into each lane's scale + 4 int8s.
