@@ -28728,6 +28728,7 @@ struct Model::Impl {
             for (const LateItem& it : late_q)
                 if (it.k == kk) return true;
             return false;
+        };
         const bool trunk_participant_hand = trunk_participant && yc_active && !c.flow && !part_srv && !part_link();
         int hand_il_in = -1, hand_mi_in = -1, hand_il_out = -1, hand_il_bulk_end = -1;
         if (trunk_participant_hand) {
