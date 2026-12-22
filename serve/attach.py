@@ -402,7 +402,11 @@ def _rtf(data: bytes) -> str:
                     out.append("\t")
                 elif word == "u" and arg:
                     out.append(chr(int(arg) % 65536))
-                    i += uc                                  # the fallback characters after \uN
+                    # the fallback characters after \uN.  A \uc-N value would move i backwards, onto the
+                    # control word's own backslash, where the same \uN re-matches forever (a few bytes of a
+                    # hostile RTF then spun one handler thread at 100% CPU); a negative skip skips nothing -
+                    # i is already m.end() here.
+                    i += max(uc, 0)
         elif c in "\r\n":
             i += 1
         else:

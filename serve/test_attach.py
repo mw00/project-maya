@@ -163,6 +163,14 @@ class Documents(unittest.TestCase):
         self.assertEqual(r["format"], "RTF document")
         self.assertEqual(r["text"], "Café au lait\nSecond bold line € euro")
 
+    def test_rtf_negative_uc_does_not_loop(self):
+        # a \uc-N would move the \uN fallback skip backwards, onto the control word's own backslash, where
+        # the same \uN re-matches forever (a 13-byte hostile RTF then spun one handler thread at 100% CPU).
+        # A negative skip skips nothing, so the fallback character stays and the loop moves on.
+        r = ex("hostile.rtf", b"{\\rtf1\\uc-5\\u65 x}")
+        self.assertEqual(r["format"], "RTF document")
+        self.assertEqual(r["text"], "Ax")
+
     def test_cut_at_the_limit(self):
         r = ex("report.docx", docx(), limit=20)
         self.assertEqual((len(r["text"]), r["truncated"]), (20, True))
