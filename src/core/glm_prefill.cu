@@ -3536,7 +3536,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                                     B.g2, Ly.ssm_norm, g.norm_eps, g.n_head, tn, ro, s);
                     }
                     gb::kda_rec_split(B.conv[0], B.conv[1], B.conv[2], B.g1, Ly.dt_bias, Ly.ssm_a, g.kda_lb, B.beta, Sl,
-                                      B.g2, Ly.ssm_norm, g.norm_eps, g.n_head, tn, B.out16, s, kda_split);
+                                      B.g2, Ly.ssm_norm, g.norm_eps, g.n_head, tn, B.out16, s, kda_split,
+                                      B.proj[0], (size_t) 3 * (size_t) tn * (size_t) DI * sizeof(float));
                     if (rs != nullptr && ro != nullptr) {
                         std::vector<float> a1(sn), a2(sn);
                         std::vector<__half> o1(on), o2(on);
