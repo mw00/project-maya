@@ -34,11 +34,30 @@
 // the size of the tier is why: a host's free memory is not all in blocks.  Measured on the 62 GB host (2026-12-22, the
 // tier as the engine sized it, 46 GB): 51 GB free and 41 GiB of them in blocks at the burst; the ask alone left 3.7 GiB
 // small, the ask and the give-back together 2.3 to 3.5 GiB, and a tail of any of those sizes held the half (one to five
-// holds in 336 calls).  So held_budget() holds the tier's budget to the free blocks less 2 GiB.  With it (gdtr29, the
-// engine `ff456a6290f1`): a budget of 46.20 GB held to 37.38 GB, the host having 39.4 GiB in free blocks; both tiers
-// whole in four pieces, no page taken in 374 passes, and no call of 336 held.
-// MAYA_GLM_INTEL_COLLAPSE_S is the budget in seconds for a
-// piece's ask (20; 0 asks for nothing); one line says what came of it.
+// holds in 336 calls).  So the whole of a tier is the blocks the host has free, less 2 GiB (held_budget), and with a
+// tier that need not be larger (gdtr29, the engine `ff456a6290f1`): a budget of 46.20 GB held to 37.38 GB, the host
+// having 39.4 GiB in free blocks; both tiers whole in four pieces, no page taken in 374 passes, and no call of 336 held.
+// A smaller tier is a cost where a model's experts do not fit without what it gives back.  Measured on the same host
+// (2026-12-22, Maya-L, the budget held to the blocks alone): 45.88 GB came to 36.59 GB - 843 experts fewer in the tier,
+// read from the disk 4.3 to 6.8 times a token at 46 ms: decode 2.6 tokens/s against 5.9 to 9.3 with every expert in
+// memory, a 2K prompt 61 against 123 tokens/s.  Maya-M, whose experts all fit in the VRAM pools, the MI50s' caches and
+// the smaller tier, lost nothing by it.  So held_budget() sizes the tier by what it must hold, the experts outside the
+// VRAM pools less what the helpers' cards hold free (read from amdgpu's sysfs: the helpers are programs of their own,
+// made after the tier): the whole of the blocks where they fit in it (Maya-M: 39.48 GB of a budget of 46.10, gdtr31),
+// the budget where even that is less than they are, and what they are where that lies between (Maya-L: 43.01 of
+// 46.11, fitoff-a) - the whole of what the blocks give first, the rest in small pages, the tail.  What they are is an
+// estimate, and it comes short: their bytes are counted by the tier's own slot sizes and the helpers' are not (a
+// helper's experts run larger than a slot: 2,799 in 31.25 GiB on an MI50, 11.97 MB against a Maya-L slot's 11.13), so
+// Maya-L's tier holds 3,873 slots for the 4,076 a full one held, and the experts it leaves out are read from the disk
+// 0.01 to 0.05 times a token - against a tail of 255 extents of 2 MiB, half a GiB, where a full tier's ran to GiBs - and
+// a decode of 7.8 to 8.7 tokens/s with the setting off, the full tier's runs' 5.9 to 9.3.  The blocks are not to be made
+// instead: the host's memory free outside its blocks (13 GB after a stand-in read 30 GB through a mapping and gave the
+// pages back) lies where the compactor cannot coalesce it - faults that asked for it in the caller's own turn made
+// 284 MB of blocks in 17 s, 3,039 of 3,149 compactions refused.  And the pages read so far are given back before the
+// tier is sized: they lie in blocks the tier can take.  MAYA_GLM_INTEL_WHOLE=1 holds the tier to the blocks whatever
+// the experts.
+// MAYA_GLM_INTEL_COLLAPSE_S is the budget in seconds for a piece's ask (20; 0 asks for nothing); one line says what came
+// of it.
 #include <sycl/sycl.hpp>
 #include <cstdio>
 #include <cstdlib>
@@ -60,6 +79,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -337,6 +357,50 @@ inline int64_t budget_cap(int64_t total, int64_t free_blocks) {
     return std::min(total, std::max<int64_t>(0, free_blocks - kHeldBudgetMargin));
 }
 
+// What an AMD card keeps of what it finds free when a helper program makes its expert cache in it: the 512 MiB of
+// headroom (remote_experts.cpp, reserve), its prompt path's scratch (8192 rows: 325 MB) and its four slots for a staged
+// expert (72 MB for Maya-L); 0.73 GiB measured on an MI50 of 32 GiB (2799 experts in 31.25 GiB).
+constexpr int64_t kHelperKeeps = int64_t{1} << 30;
+
+// The number in the file at `path` as the kernel writes it (a decimal, or 0x and a hexadecimal), or -1 where it is not read.
+inline long long file_number(const char* path) {
+    FILE* const f = std::fopen(path, "r");
+    if (f == nullptr) return -1;
+    char text[64] = {0};
+    long long v = -1;
+    if (std::fgets(text, sizeof text, f) != nullptr) {
+        char* end = nullptr;
+        const unsigned long long n = std::strtoull(text, &end, 0);
+        v = end != text ? static_cast<long long>(n) : -1;
+    }
+    std::fclose(f);
+    return v;
+}
+
+// The bytes the AMD cards of this host hold free for the expert helper programs' caches: of every PCI device that is
+// AMD's (vendor 0x1002) and has amdgpu's two memory files, mem_info_vram_total less mem_info_vram_used less what a
+// helper keeps - so the AMD-branded bridges between the cards, which have no such files, count for nothing.  The
+// helpers are programs of their own: the lead learns what they hold when they start, after the RAM tier is made, and
+// this is what can be known of it before.  A card another program has taken memory on counts for what it has left; a
+// card that is no helper's is counted as one.  0 where there is none or nothing is read.
+inline int64_t helper_vram_bytes() {
+    int64_t bytes = 0;
+    DIR* const dir = opendir("/sys/bus/pci/devices");
+    if (dir == nullptr) return 0;
+    while (const dirent* e = readdir(dir)) {
+        if (e->d_name[0] == '.') continue;
+        std::string base = "/sys/bus/pci/devices/";
+        base += e->d_name;
+        if (file_number((base + "/vendor").c_str()) != 0x1002) continue;
+        const long long total = file_number((base + "/mem_info_vram_total").c_str());
+        const long long used = file_number((base + "/mem_info_vram_used").c_str());
+        if (total < 0 || used < 0) continue;
+        bytes += std::max<long long>(0, total - used - kHelperKeeps);
+    }
+    closedir(dir);
+    return bytes;
+}
+
 // One held buffer of whole pages at the address the runtime binds it at, or nullptr and why (said once by the
 // caller).  The memory file is closed at an exec unless the block is `inheritable`: the expert helper link's tier
 // hands its file to a second program.
@@ -433,20 +497,48 @@ inline int64_t held_piece_mb() {
 }
 // (maya_glm_sycl.h, which includes this file: the RAM tier in ordinary memory, its pages not held)
 bool plain_tier_on();
-// The RAM tier's budget of `total` bytes as a held tier may take it: the host's free blocks of 2 MiB less the margin
-// (budget_cap), where that is less.  A held tier's pieces are whole pages or the compactor takes their tail (the
-// account at the top of the file), and the memory a host reports available is not all in blocks: 51 GB free and 41 GiB
-// of blocks for a tier of 43.0 GiB on the 62 GB host of that account.  One line when the cap bites.  Where the pages are
-// not held in pieces, or MAYA_GLM_RAM_GB sets the budget: `total` as it came.
-inline int64_t held_budget(int64_t total) {
+// The bytes a held RAM tier takes of a budget of `total`, the experts the VRAM pools of all the parts do not hold
+// being `outside` bytes.  The pages read so far are given back first: they lie in blocks the tier can take.  A held
+// tier's pieces are whole pages or the kernel's compactor takes their tail and holds the half that reads it (the
+// account at the top of the file), and whole, a tier is at most the host's free blocks less 2 GiB (budget_cap).  A
+// smaller tier is a cost where the experts outside the pools do not fit in it with what the helpers' cards hold free
+// (helper_vram_bytes, where the expert helper link is on): those experts are read from the disk, 46 ms a read.  So the
+// tier is what holds them - as far as the budget goes, in whole pages as far as the blocks go: the whole of what the
+// blocks give where they fit in it, the budget where they fill it, and what they need where that lies between; what is
+// taken past the blocks is small pages, the tail.  What they need is an estimate, a few per cent short (the account at
+// the top of the file): that sends the coldest experts to the disk, and they are rarely routed; a tier of the whole
+// budget would send none, and carry a tail several times as long.  One line wherever the budget does not come back as
+// it went.  MAYA_GLM_INTEL_WHOLE=1 holds the tier to the blocks whatever the experts.  Where the pages are not held, or
+// MAYA_GLM_RAM_GB sets the budget: `total` as it came.
+inline int64_t held_budget(int64_t total, int64_t outside) {
     if (total <= 0 || !held_on() || plain_tier_on() || std::getenv("MAYA_GLM_RAM_GB") != nullptr) return total;
+    held_detail::drop_read_cache();
     const int64_t free_blocks = static_cast<int64_t>(held_detail::free_blocks_bytes());
-    const int64_t most = held_detail::budget_cap(total, free_blocks);
-    if (most == total) return total;
-    std::fprintf(stderr, "glm fast: the RAM tier's budget %.2f GB, held to %.2f GB: the host has %.1f GiB in free blocks of 2 MiB "
-                         "and a held tier is whole pages (MAYA_GLM_RAM_GB sets the budget past it: what finds no block is held small)\n",
-                 static_cast<double>(total) / 1073741824.0, static_cast<double>(most) / 1073741824.0,
-                 static_cast<double>(free_blocks) / 1073741824.0);
+    const int64_t whole = held_detail::budget_cap(total, free_blocks);
+    if (whole == total) return total;
+    const char* const force = std::getenv("MAYA_GLM_INTEL_WHOLE");
+    const bool helpers_on = std::getenv("MAYA_GLM_EXPERT_HELPER") != nullptr &&
+                            std::strcmp(std::getenv("MAYA_GLM_EXPERT_HELPER"), "link") == 0;
+    const int64_t helpers = helpers_on ? held_detail::helper_vram_bytes() : 0;
+    const int64_t need = std::max<int64_t>(0, outside - helpers);
+    const int64_t most = force != nullptr && std::atoi(force) != 0 ? whole : std::min(total, std::max(whole, need));
+    const double gb = 1073741824.0;
+    if (most > whole)
+        std::fprintf(stderr, "glm fast: the RAM tier's budget %.2f GB, taken as %.2f GB: %.2f GB of it is whole (the host has %.1f "
+                         "GiB in free blocks of 2 MiB less the margin) and the %.1f GiB of experts outside the VRAM pools, less the "
+                         "%.1f GiB the helpers' cards hold free, do not fit in that - the rest is taken in small pages, which the "
+                         "kernel's compactor takes in its runs, holding the half that reads them (MAYA_GLM_INTEL_WHOLE=1 holds the "
+                         "tier to the blocks: those experts are read from the disk)\n",
+                     static_cast<double>(total) / gb, static_cast<double>(most) / gb, static_cast<double>(whole) / gb,
+                     static_cast<double>(free_blocks) / gb, static_cast<double>(outside) / gb, static_cast<double>(helpers) / gb);
+    else
+        std::fprintf(stderr, "glm fast: the RAM tier's budget %.2f GB, held to %.2f GB: the host has %.1f GiB in free blocks of 2 MiB "
+                         "and a held tier is whole pages%s (MAYA_GLM_RAM_GB sets the budget past it: what finds no block is held "
+                         "small)\n",
+                     static_cast<double>(total) / gb, static_cast<double>(most) / gb, static_cast<double>(free_blocks) / gb,
+                     need <= whole ? "; the experts outside the VRAM pools fit in it with what the helpers' cards hold free"
+                                   : "; the experts outside the VRAM pools do not fit in it: those that do not are read "
+                                     "from the disk");
     return most;
 }
 // The expert helper link's RAM tier (MAYA_GLM_EXPERT_HELPER=link): held memory whose memory file a second program

@@ -9,12 +9,14 @@
 // comes whole where the machine has the blocks for it and keeps its bytes; and a block the route itself gives for an
 // odd size is whole through huge pages to its last 2 MiB.  Both take free blocks of 2 MiB (128 and 132 MiB).
 // The pages a read leaves in the cache are given back by the step and by a piece's making, and kept with
-// MAYA_GLM_DROP_CACHE=0; and a tier's budget is held to the host's free blocks of 2 MiB less 2 GiB, unless
-// MAYA_GLM_RAM_GB sets it.
+// MAYA_GLM_DROP_CACHE=0; a tier's budget is held to the host's free blocks of 2 MiB less 2 GiB where the experts outside
+// the VRAM pools fit in that with what the helpers' cards hold free, and at what they need, or the budget, where they
+// do not, unless MAYA_GLM_RAM_GB sets it or MAYA_GLM_INTEL_WHOLE=1 holds it to the blocks.
 #include <sycl/sycl.hpp>
 
 #ifdef __linux__
 #include <fcntl.h>
+#include <dirent.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -24,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace {
@@ -158,27 +161,85 @@ void small_then_whole() {
     close(fd);
 }
 
-// A tier's budget is held to the host's free blocks of 2 MiB less 2 GiB (held_detail::budget_cap, held_budget): the
-// cap of three pairs of numbers; with MAYA_GLM_RAM_GB set a budget over it comes back as it went; without it, where the
-// pages can be held, a budget over it comes back held to the blocks read afresh less the margin (the machine's blocks
-// move while it runs: 64 MiB either way), and one under it as it went.
+// The AMD cards' memory free for the helpers' caches, counted by the test's own way, the vendor file read as text: every
+// PCI device that says 0x1002 and has amdgpu's two memory files, the one less the other and 1 GiB a card.
+int64_t amd_cards_free_bytes() {
+    int64_t bytes = 0;
+    DIR* const dir = opendir("/sys/bus/pci/devices");
+    if (dir == nullptr) return -1;
+    while (const dirent* e = readdir(dir)) {
+        if (e->d_name[0] == '.') continue;
+        const std::string base = std::string("/sys/bus/pci/devices/") + e->d_name;
+        FILE* const v = std::fopen((base + "/vendor").c_str(), "r");
+        char text[64] = {0};
+        const bool read = v != nullptr && std::fgets(text, sizeof text, v) != nullptr;
+        if (v != nullptr) std::fclose(v);
+        if (!read || std::strncmp(text, "0x1002", 6) != 0) continue;
+        FILE* const t = std::fopen((base + "/mem_info_vram_total").c_str(), "r");
+        FILE* const u = std::fopen((base + "/mem_info_vram_used").c_str(), "r");
+        if (t == nullptr || u == nullptr) {
+            if (t != nullptr) std::fclose(t);
+            if (u != nullptr) std::fclose(u);
+            continue;
+        }
+        long long total = -1, used = -1;
+        if (std::fscanf(t, "%lld", &total) != 1) total = -1;
+        if (std::fscanf(u, "%lld", &used) != 1) used = -1;
+        std::fclose(t);
+        std::fclose(u);
+        if (total >= 0 && used >= 0) bytes += std::max<long long>(0, total - used - sc::held_detail::kHelperKeeps);
+    }
+    closedir(dir);
+    return bytes;
+}
+
+// A tier's budget as a held tier takes it (held_detail::budget_cap, held_budget): whole, the free blocks of 2 MiB less
+// 2 GiB, and whether the tier may be the smaller one is the experts' to say - those outside the VRAM pools, less what
+// the helpers' cards hold free.  The cap of three pairs of numbers; with MAYA_GLM_RAM_GB set a budget over it comes back
+// as it went; a budget under the whole of it as it went; and where the pages can be held, a budget over it with no
+// expert to hold comes back held to the blocks read afresh less the margin (the machine's blocks move while it runs:
+// 64 MiB either way), with more experts than that come back at what they need where that lies between and as the
+// budget where they fill it, and with MAYA_GLM_INTEL_WHOLE=1 held to the blocks whatever there is to hold.  Where the
+// machine has AMD cards (the first check says whether), with the expert helper link on their free memory, less what a
+// helper keeps, stands in for the experts: a tier that needs 1 GiB over the blocks needs nothing over them.
 void budget_held() {
     constexpr int64_t gib = int64_t{1} << 30, margin = sc::held_detail::kHeldBudgetMargin;
     const int64_t over = static_cast<int64_t>(sc::held_detail::free_blocks_bytes()) + 10 * gib;
+    const auto within = [&](int64_t got) {
+        const int64_t blocks = static_cast<int64_t>(sc::held_detail::free_blocks_bytes());
+        return got <= blocks + gib / 16 && got >= blocks - margin - gib / 16;
+    };
     check(sc::held_detail::budget_cap(10 * gib, 20 * gib) == 10 * gib &&
               sc::held_detail::budget_cap(30 * gib, 20 * gib) == 18 * gib && sc::held_detail::budget_cap(30 * gib, gib) == 0,
           "the cap is not the free blocks less 2 GiB, at most the budget, never under 0", 0);
     setenv("MAYA_GLM_RAM_GB", "46", 1);
-    const int64_t as_went = sc::held_budget(over);
+    const int64_t as_went = sc::held_budget(over, over);
     unsetenv("MAYA_GLM_RAM_GB");
-    check(as_went == over, "with MAYA_GLM_RAM_GB set the budget was capped", 0);
-    check(sc::held_budget(4 * gib) == 4 * gib, "a budget under the cap came back changed", 0);
-    if (sc::held_on()) {
-        const int64_t capped = sc::held_budget(over);
-        const int64_t blocks = static_cast<int64_t>(sc::held_detail::free_blocks_bytes());
-        check(capped <= blocks + gib / 16 && capped >= blocks - margin - gib / 16,
-              "a budget over the cap did not come back held to the free blocks less the margin", static_cast<size_t>(capped));
-    }
+    check(as_went == over, "with MAYA_GLM_RAM_GB set the budget was cut", 0);
+    check(sc::held_budget(4 * gib, 4 * gib) == 4 * gib, "a budget under the whole of it came back changed", 0);
+    if (!sc::held_on()) return;
+    unsetenv("MAYA_GLM_EXPERT_HELPER");
+    unsetenv("MAYA_GLM_INTEL_WHOLE");
+    check(within(sc::held_budget(over, 0)), "a budget over the blocks with no expert to hold did not come back held to them", 0);
+    check(sc::held_budget(over, over) == over, "experts that do not fit in the whole of the blocks: the budget was cut", 0);
+    const int64_t whole = sc::held_budget(over, 0);
+    check(sc::held_budget(over, whole + gib) == whole + gib, "experts that need 1 GiB over the blocks: the tier is not what they need", 0);
+    setenv("MAYA_GLM_INTEL_WHOLE", "1", 1);
+    const int64_t forced = sc::held_budget(over, over);
+    unsetenv("MAYA_GLM_INTEL_WHOLE");
+    check(within(forced), "with MAYA_GLM_INTEL_WHOLE=1 the tier was not held to the blocks", static_cast<size_t>(forced));
+    const int64_t cards = sc::held_detail::helper_vram_bytes(), own = amd_cards_free_bytes();
+    std::printf("  the AMD cards' memory free for the helpers' caches: %.1f GiB (the test's own count: %.1f GiB)\n",
+                static_cast<double>(cards) / 1073741824.0, static_cast<double>(own) / 1073741824.0);
+    check(cards >= 0 && own >= 0 && std::llabs(cards - own) <= gib / 16,
+          "the AMD cards' memory is not what the test counts of them itself", static_cast<size_t>(cards));
+    if (own < gib) return;
+    setenv("MAYA_GLM_EXPERT_HELPER", "link", 1);
+    const int64_t with_helpers = sc::held_budget(over, whole + gib);
+    unsetenv("MAYA_GLM_EXPERT_HELPER");
+    check(with_helpers <= whole + gib / 16,
+          "with the helpers' cards counted, a tier that needed 1 GiB over the blocks still took it",
+          static_cast<size_t>(with_helpers));
 }
 
 // The pages a read leaves in the cache are given back (held_detail::drop_read_cache): a file of 64 MiB, written and
@@ -322,7 +383,7 @@ int main() {
 #ifdef __linux__
         small_then_whole();
         budget_held();
-        std::printf("  a tier's budget: %s\n", failures == 0 ? "held to the host's free blocks of 2 MiB less 2 GiB" : "FAILED");
+        std::printf("  a tier's budget: %s\n", failures == 0 ? "whole where the experts outside the VRAM pools fit in it, what they need or the budget where they do not" : "FAILED");
         read_cache_given_back(q);
         std::printf("  the pages a read leaves in the cache: %s\n", failures == 0 ? "given back by the step, and by a piece's making" : "FAILED");
         if (held) {
