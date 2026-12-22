@@ -2763,6 +2763,40 @@ class LifecycleEngine(MockEngine):
         self.running = True
 
 
+class StartTimeout(unittest.TestCase):
+    """A start that never becomes ready: the READY read had no ceiling, and the request thread held its FIFO seat
+    forever.  MAYA_START_TIMEOUT_S (default 1200 s) kills the hung child, the read ends and the existing "exited
+    before it was ready" error answers the request."""
+
+    class HungStart:
+        def __init__(self):
+            self.release = threading.Event()
+            self.killed = False
+
+        def stdout_lines(self):
+            yield "NOTE starting\n"
+            self.release.wait(3)                         # the hung READY read; EOF comes once killed (or after 3 s)
+            return
+
+        def kill(self):
+            self.killed = True
+            self.release.set()
+
+    def test_a_start_that_never_becomes_ready_is_killed(self):
+        from unittest import mock
+        hung = self.HungStart()
+        hung.stdout = hung.stdout_lines()
+        with mock.patch.dict(os.environ, {"MAYA_START_TIMEOUT_S": "0.2"}), \
+                mock.patch("serve.server.subprocess.Popen", return_value=hung), \
+                mock.patch("serve.server.track_spawned"):
+            t0 = time.monotonic()
+            with self.assertRaises(RuntimeError) as cm:
+                StrataEngine("strata", [])
+            self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertTrue(hung.killed)
+        self.assertIn("exited before it was ready", str(cm.exception))
+
+
 class IdleUnload(unittest.TestCase):
     """--idle-unload / "idle_unload_s": the engine ends when nothing runs or waits, and the next request starts it."""
 

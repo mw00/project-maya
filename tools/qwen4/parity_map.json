@@ -2107,7 +2107,8 @@
     "setting:MAYA_ENGINE_STALL_S",
     "setting:MAYA_ENGINE_QUIT_S",
     "setting:MAYA_ENGINE_WRAP_S",
-    "setting:MAYA_FAIR_SLICE_S"
+    "setting:MAYA_FAIR_SLICE_S",
+    "setting:MAYA_START_TIMEOUT_S"
    ],
    "status": "done",
    "qwen4moe": [

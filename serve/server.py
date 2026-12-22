@@ -1400,30 +1400,51 @@ class StrataEngine:
         self.progress = None             # (read, total, reuse, ms) prompt progress while a prompt is read, from PP lines
         self.stat = None                 # latest STAT line (cleared on reload/restart so Monitor tiers never go stale)
         self.stat_history = collections.deque(maxlen=120)
+        # (a start that hangs - a GPU driver wedged, a disk gone - left this read blocked forever, and the request
+        #  thread held its FIFO seat just as long: with capacity 1 every request after it queued behind a start that
+        #  would never come.  A generous ceiling (the all-RAM recipe's slowest measured start is ~6 minutes) that
+        #  kills the hung child - the read then ends, and the "exited before it was ready" error answers the request)
+        ready_s = float(os.environ.get("MAYA_START_TIMEOUT_S") or 1200)
+
+        def _ready_expired() -> None:
+            if self.max_context <= 0:
+                print(f"[maya] the engine did not become ready in {ready_s:g} s: killing it "
+                      "(a wedged start - see the engine's log)", flush=True)
+                try:
+                    self.proc.kill()
+                except OSError:
+                    pass
+
+        ready_timer = threading.Timer(ready_s, _ready_expired)
+        ready_timer.daemon = True
+        ready_timer.start()
         try:                             # a ready-made engine's BUILD.json says its version
             self.info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
         except (OSError, ValueError):
             self.info["version"] = None
-        for line in self.proc.stdout:
-            if line.startswith("NOTE "):
-                print("[maya] " + line[5:].strip(), flush=True)
-            if line.startswith("INFO "):
-                for kv in line.split()[1:]:
-                    k, eq, v = kv.partition("=")
-                    if not eq or not k:      # (a sentence after INFO - maya-ik2's "INFO hand-offs between GPUs: ..."
-                        continue             #  - is not facts: its words were the engine card's keys)
-                    self.info[k] = int(v) if v.lstrip("-").isdigit() else v
-            if line.startswith("VRAM "):
-                part = gpu_map.parse(line)
-                if part:
-                    self.vram.append(part)
-            if line.startswith("READY"):
-                f = line.split()
-                self.max_context = int(f[1])
-                self.can_stop = "stop" in f[2:]
-                self.can_pause = "pause" in f[2:]
-                self.multi = next((int(x[6:]) for x in f[2:] if x.startswith("multi=") and x[6:].isdigit()), 0)
-                break
+        try:
+            for line in self.proc.stdout:
+                if line.startswith("NOTE "):
+                    print("[maya] " + line[5:].strip(), flush=True)
+                if line.startswith("INFO "):
+                    for kv in line.split()[1:]:
+                        k, eq, v = kv.partition("=")
+                        if not eq or not k:      # (a sentence after INFO - maya-ik2's "INFO hand-offs between GPUs: ..."
+                            continue             #  - is not facts: its words were the engine card's keys)
+                        self.info[k] = int(v) if v.lstrip("-").isdigit() else v
+                if line.startswith("VRAM "):
+                    part = gpu_map.parse(line)
+                    if part:
+                        self.vram.append(part)
+                if line.startswith("READY"):
+                    f = line.split()
+                    self.max_context = int(f[1])
+                    self.can_stop = "stop" in f[2:]
+                    self.can_pause = "pause" in f[2:]
+                    self.multi = next((int(x[6:]) for x in f[2:] if x.startswith("multi=") and x[6:].isdigit()), 0)
+                    break
+        finally:
+            ready_timer.cancel()
         loading.set()
         if self.max_context <= 0:
             # its output closed: it is gone, even before the OS says so (as _pump) - alive() is False at once, not
