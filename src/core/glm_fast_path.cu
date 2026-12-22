@@ -23,6 +23,7 @@
 #include "maya/core/expert_cache.hpp"
 #include "maya/core/glm_helper_link.hpp"
 #include "maya/core/glm_model.hpp"
+#include "maya/kernels/glm_batch.hpp"
 #if defined(MAYA_USE_HIP)
 #include "maya/kernels/glm_hip_hc.hpp"
 #include "maya/kernels/glm_hip_down.hpp"
@@ -2817,13 +2818,17 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
         std::fprintf(stderr, "glm helper: CUDA%d owns %d complementary experts in %.2f GiB of %s for part %d's layers "
                              "[%d, %d); CUDA%d keeps that part's trunk layers; prefill %s\n",
                      device, resident, (double) F->helper.used() / 1073741824.0,
-                     F->helper.integrated() ? "mapped RAM (no extra weight copy)" : "VRAM (auto, 512 MiB headroom)",
+                     F->helper.integrated() ? "mapped RAM (no extra weight copy)"
+                     : F->helper.pf_rows16() ? "VRAM (auto: 512 MiB of headroom and the 16-bit rows' room)"
+                                             : "VRAM (auto, 512 MiB headroom)",
                      part_, l0_, lt_, dev_, pf);
     else
         std::fprintf(stderr, "glm helper: CUDA%d owns %d complementary experts in %.2f GiB of %s; "
                              "CUDA%d keeps all trunk layers and MTP; prefill %s\n",
                      device, resident, (double) F->helper.used() / 1073741824.0,
-                     F->helper.integrated() ? "mapped RAM (no extra weight copy)" : "VRAM (auto, 512 MiB headroom)",
+                     F->helper.integrated() ? "mapped RAM (no extra weight copy)"
+                     : F->helper.pf_rows16() ? "VRAM (auto: 512 MiB of headroom and the 16-bit rows' room)"
+                                             : "VRAM (auto, 512 MiB headroom)",
                      dev_, pf);
     if (cover)
         std::fprintf(stderr, "glm helper: CUDA%d takes first the experts the RAM tier does not hold (MAYA_GLM_HELPER_COVER); "
@@ -3025,10 +3030,27 @@ bool Glm5Model::fast_helper_check(std::string& err) {
         // summed, against the lead's kernels and against the helper's own decode call)
         if (F->helper.pf_cap() >= n && !Ly.exl3) {
             const int slot = 0, E = g.n_embd;
-            for (int r = 0; r < n; ++r)
-                if (!glmfast::cuda_ok(cudaMemcpyAsync(F->helper.pf_x(slot) + (size_t) r * E, x_d, (size_t) E * sizeof(float),
-                                                      cudaMemcpyDeviceToHost, s), "GLM helper check prompt input", err))
+            if (F->helper.pf_rows16()) {   // (the exchange's 16-bit rows: the row as fp16 on the GPU, the n rows down in one copy)
+                uint16_t* x16_d = nullptr;
+                if (!glmfast::cuda_ok(cudaMalloc((void**) &x16_d, (size_t) n * E * sizeof(uint16_t)),
+                                      "GLM helper check prompt input", err))
                     return fail("");
+                bool ok16 = true;
+                for (int r = 0; ok16 && r < n; ++r) {
+                    maya::kernels::glmb::f32_to_f16(x_d, x16_d + (size_t) r * E, E, s);
+                    ok16 = glmfast::cuda_ok(cudaGetLastError(), "GLM helper check prompt input", err);
+                }
+                ok16 = ok16 && glmfast::cuda_ok(cudaMemcpyAsync(F->helper.pf_x(slot), x16_d, (size_t) n * E * sizeof(uint16_t),
+                                                                cudaMemcpyDeviceToHost, s),
+                                                "GLM helper check prompt input", err);
+                cudaFree(x16_d);
+                if (!ok16) return fail("");
+            } else {
+                for (int r = 0; r < n; ++r)
+                    if (!glmfast::cuda_ok(cudaMemcpyAsync(F->helper.pf_x(slot) + (size_t) r * E, x_d, (size_t) E * sizeof(float),
+                                                          cudaMemcpyDeviceToHost, s), "GLM helper check prompt input", err))
+                        return fail("");
+            }
             const bool by_key = !F->helper.integrated();
             const auto& R = F->rc[(size_t) F->layer_rc[(size_t) il]];
             uint64_t* hk = F->helper.pf_ptrs(slot);
@@ -3045,13 +3067,19 @@ bool Glm5Model::fast_helper_check(std::string& err) {
                                    err, slot, nullptr, by_key ? hlink::PfForm::Keys : hlink::PfForm::Addresses) ||
                 !F->helper.pf_wait(err))
                 return fail("");
-            const size_t ob = (size_t) n * E * sizeof(float);
+            const bool rows16 = F->helper.pf_rows16();
+            const size_t ob = (size_t) n * E * (rows16 ? sizeof(uint16_t) : sizeof(float));
             const float* rows_d = F->helper.pf_out_rows(slot, ob, s);
+            std::vector<uint16_t> pf16;
+            if (rows16) pf16.resize((size_t) n * E);
             if (rows_d == nullptr ||
-                !glmfast::cuda_ok(cudaMemcpyAsync(pf_rows.data(), rows_d, ob, cudaMemcpyDeviceToHost, s),
+                !glmfast::cuda_ok(cudaMemcpyAsync(rows16 ? (void*) pf16.data() : (void*) pf_rows.data(), rows_d, ob,
+                                                  cudaMemcpyDeviceToHost, s),
                                   "GLM helper check prompt result", err) ||
                 !glmfast::cuda_ok(cudaStreamSynchronize(s), "GLM helper check prompt", err))
                 return fail("");
+            if (rows16)
+                for (size_t i = 0; i < pf16.size(); ++i) pf_rows[i] = hlink::f16_bits_to_f32(pf16[i]);
             // (the lead's own prompt products of the same experts on the same row)
             std::vector<float> lead_rows((size_t) n * E, 0.0f);
             uint16_t* w16 = nullptr;
@@ -3760,7 +3788,13 @@ void Glm5Model::win_helper_merged(int il, int nb, const gf::MoeRequest* const* r
         int32_t* hc = F->helper.pf_cnts();
         for (int u = 0; u < nu; ++u) hk[u] = (uint64_t) (uintptr_t) ublob[u], hc[u] = u_n[u];
         float* x = F->helper.pf_x();
-        for (int j = 0; j < nb; ++j) std::memcpy(x + (size_t) j * E, rq[j]->x, (size_t) E * sizeof(float));
+        if (F->helper.pf_rows16()) {   // (the exchange's 16-bit rows, made here: a token's row a time)
+            uint16_t* x16 = (uint16_t*) x;
+            for (int j = 0; j < nb; ++j)
+                for (int e = 0; e < E; ++e) x16[(size_t) j * E + e] = hlink::f32_to_f16_bits(rq[j]->x[e]);
+        } else {
+            for (int j = 0; j < nb; ++j) std::memcpy(x + (size_t) j * E, rq[j]->x, (size_t) E * sizeof(float));
+        }
         posted = F->helper.pf_post(ly.gu_type, ly.d_type, ly.down_off, g.swiglu_exp, g.arch == GlmArch::GlmDsa, nb, K,
                                    nu, rows, 0, F->helper_error);
         if (!posted) F->helper_failed.store(true, std::memory_order_release);
@@ -3783,8 +3817,13 @@ void Glm5Model::win_helper_merged(int il, int nb, const gf::MoeRequest* const* r
     const float* out = F->helper.pf_out();
     for (int j = 0; j < nb; ++j) {
         float* p = ans[j]->part;
-        if (got && hn[j] > 0) std::memcpy(p, out + (size_t) j * E, (size_t) E * sizeof(float));
-        else std::fill_n(p, E, 0.0f);
+        if (got && hn[j] > 0) {
+            if (F->helper.pf_rows16()) {
+                const uint16_t* o16 = (const uint16_t*) out + (size_t) j * E;
+                for (int e = 0; e < E; ++e) p[e] = hlink::f16_bits_to_f32(o16[e]);
+            } else
+                std::memcpy(p, out + (size_t) j * E, (size_t) E * sizeof(float));
+        } else std::fill_n(p, E, 0.0f);
         if (cn[j] > 0)
             for (int e = 0; e < E; ++e) p[e] += cpu_part(j)[e];
     }

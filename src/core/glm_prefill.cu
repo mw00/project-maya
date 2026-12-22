@@ -3448,12 +3448,16 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             else
                 add_f32_kernel<<<grid, 256, 0, s>>>(H.ffn, H.mixer, H.n);
         } else {
-            const float* hlp_out = F->helper.pf_out_rows(H.slot, (size_t) H.n * sizeof(float), s);
+            const size_t nb = (size_t) H.n * (H.out_fp16 ? sizeof(uint16_t) : sizeof(float));
+            const float* hlp_out = F->helper.pf_out_rows(H.slot, nb, s);
             if (hlp_out == nullptr) {
                 err = "glm prefill: the linked helper's sum did not come over to this GPU";
                 return false;
             }
-            add_f32_kernel<<<grid, 256, 0, s>>>(H.ffn, hlp_out, H.n);
+            if (H.out_fp16)
+                add_f16_to_f32_kernel<<<grid, 256, 0, s>>>(H.ffn, (const uint16_t*) hlp_out, H.n);
+            else
+                add_f32_kernel<<<grid, 256, 0, s>>>(H.ffn, hlp_out, H.n);
         }
         S->cpu_experts += (uint64_t) H.nh;
         S->cpu_rows += (uint64_t) H.nrows;
@@ -3933,7 +3937,12 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                                 cudaMemcpyDeviceToHost, S->xs);
             } else
 #endif
-            {
+            if (F->helper.pf_rows16()) {   // (MAYA_GLM_LINK_PF_ROWS16: the FFN's input as the lead holds it for its own GEMMs)
+                cudaEventRecord(S->ev_x, s);
+                cudaStreamWaitEvent(S->xs, S->ev_x, 0);
+                cudaMemcpyAsync(F->helper.pf_x(slot), S->x16, (size_t) T * (size_t) E * sizeof(uint16_t),
+                                cudaMemcpyDeviceToHost, S->xs);
+            } else {
                 cudaEventRecord(S->ev_x, s);
                 cudaStreamWaitEvent(S->xs, S->ev_x, 0);
                 cudaMemcpyAsync(F->helper.pf_x(slot), S->x, (size_t) T * E * sizeof(float), cudaMemcpyDeviceToHost,
@@ -5360,7 +5369,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     H.th.join();
                     std::fprintf(stderr, "DT pf %lld/%d l%d lead=%016llx hlp=%016llx\n", (long long) p0, T, il,
                                  dt_hash(S->ffn, H.n, s),
-                                 dt_hash(F->helper.pf_out_rows(H.slot, (size_t) H.n * sizeof(float), s), H.n, s));
+                                 dt_hash(F->helper.pf_out_rows(H.slot, (size_t) H.n * (H.out_fp16 ? sizeof(uint16_t) : sizeof(float)), s),
+                                         H.out_fp16 ? H.n / 2 : H.n, s));
                 }
                 if (!hlp_finish(2)) return false;
             }

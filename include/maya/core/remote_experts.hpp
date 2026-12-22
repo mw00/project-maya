@@ -114,8 +114,11 @@ public:
     int pf_cap() const { return pf_cap_; }
     bool pf_ready() const { return (link_ || pf_local_) && pf_cap_ > 0; }
     bool pf_local() const { return pf_local_; }
+    /// MAYA_GLM_LINK_PF_ROWS16: the exchange's x and out are 16-bit rows - the lead asked at kOpen (Ctl::c bit 2), the
+    /// helper answered kCapRows16, and a lead that asked and got no answer stopped with a line.  Both sides.
+    bool pf_rows16() const { return pf_rows_ == hlink::PfRows::F16; }
     bool pf_out_fp16() const {
-        if (!pf_local_) return false;
+        if (!pf_local_) return pf_rows16();
         static const bool on = [] {
             const char* v = std::getenv("MAYA_GLM_PF_OUT_FP16");
             return v == nullptr || std::atoi(v) != 0;
@@ -182,7 +185,8 @@ public:
     /// no such expert (a prompt by key, a fetch).
     const uint8_t* held(int key, size_t& bytes, std::string& err) const;
     /// Helper side (the helper program): the exchange mapped here (registered with this GPU), then one layer's call.
-    bool pf_attach(uint8_t* host, size_t bytes, int cap_tokens, std::string& err);
+    /// rows: the form its x and out were laid out in (PfRows::F16 with MAYA_GLM_LINK_PF_ROWS16 on the lead).
+    bool pf_attach(uint8_t* host, size_t bytes, int cap_tokens, hlink::PfRows rows, std::string& err);
     /// blobs: the n experts' blobs in this process (the helper program translated the lead's addresses); any expert
     /// of the shared tier, owned for decode or not (an APU reads it in place).  The lead's pf_post(PfForm::Keys)
     /// names each expert by its key instead, and the helper program passes the bytes it holds itself (kCapOwn).
@@ -196,6 +200,14 @@ public:
     /// false, and why in err, when the card could not hold one slot
     bool pf_staged_alloc(std::string& err);
     int pf_staged_slots() const { return pf_staged_slots_; }
+    /// the rows of a prompt's window (MAYA_GLM_LINK_PF_WIN, default 8192; 24576 in-process) and the VRAM its scratch
+    /// takes (q8 x, gate/up, q8 h, the rows' out, the bounds' indices, and with 16-bit rows the widened x)
+    int pf_window_rows() const;
+    size_t pf_scratch_need(int rows) const;
+    /// with 16-bit rows, what the prompt path takes in VRAM beyond the 32-bit form's (the widened x, the sum's float
+    /// buffer); 0 with 32-bit rows.  The helper program hands it to set_prompt_hold before the expert cache is sized
+    size_t pf_rows16_need() const;
+    void set_prompt_hold(size_t bytes) { prompt_hold_ = bytes; }
     /// helper program: the same for an EXL3 pack's experts (lay: the layer's blob layout) - each expert's rows
     /// through the prompt path's EXL3 lane (the weights decoded once, FP16 GEMMs)
     bool pf_run_x3(const maya::kernels::exl3::ExpertLayout& lay, float limit, int T, int K, int n, int rows,
@@ -251,7 +263,7 @@ private:
     uint8_t* pf_ = nullptr;
     uint8_t* pf_at(int slot, size_t hlink::PfLayout::*field, uint8_t* base) const {
         size_t b = 0;
-        const hlink::PfLayout L = hlink::pf_slot_layout((size_t) pf_cap_, (size_t) n_embd_, slot, &b);
+        const hlink::PfLayout L = hlink::pf_slot_layout((size_t) pf_cap_, (size_t) n_embd_, slot, &b, pf_rows_);
         return base + b + L.*field;
     }
     uint8_t* pf_dev_ = nullptr;
@@ -260,7 +272,8 @@ private:
     int lead_device_ = -1;
     uint8_t* pf_out_stage_ = nullptr;   // pf_out_rows' copy of the out rows, for a GPU its runtime did not map the exchange for
     size_t pf_out_bytes_ = 0;
-    hlink::PfLayout pf_lay_{0, 0};
+    hlink::PfLayout pf_lay_{0, 0, hlink::PfRows::F32};
+    hlink::PfRows pf_rows_ = hlink::PfRows::F32;
     size_t pf_bytes_ = 0;
     int pf_cap_ = 0, pf_fd_ = -1;
     bool pf_registered_ = false;
@@ -293,6 +306,7 @@ private:
     // helper side: the prompt scratch (rows a window at most), the window bounds (mapped), the MMQ context
     void* pf_scratch_ = nullptr;
     size_t pf_scratch_bytes_ = 0;
+    size_t prompt_hold_ = 0;   // (added to the cache's headroom: pf_rows16_need)
     int pf_win_ = 0;
     int32_t* pf_bnd_h_ = nullptr;
     int32_t* pf_bnd_d_ = nullptr;

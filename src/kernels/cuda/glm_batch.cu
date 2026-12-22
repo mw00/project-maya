@@ -130,6 +130,10 @@ __global__ void f32_to_f16_kernel(const float* __restrict__ src, __half* __restr
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __float2half(src[i]);
 }
+__global__ void f16_to_f32_kernel(const uint16_t* __restrict__ src, float* __restrict__ dst, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = lat_f(src[i]);
+}
 __global__ void bf16_to_f16_kernel(const uint16_t* __restrict__ src, __half* __restrict__ dst, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __float2half(__uint_as_float((uint32_t) src[i] << 16));
@@ -2954,6 +2958,12 @@ void f32_to_f16(const float* src, void* dst, int64_t n, cudaStream_t s) {
     if (n <= 0) return;
     f32_to_f16_kernel<<<nblk(n), 256, 0, s>>>(src, (__half*) dst, n);
     check("f32_to_f16");
+}
+
+void f16_to_f32(const void* src, float* dst, int64_t n, cudaStream_t s) {
+    if (n <= 0) return;
+    f16_to_f32_kernel<<<nblk(n), 256, 0, s>>>((const uint16_t*) src, dst, n);
+    check("f16_to_f32");
 }
 
 void embed_rows(const float* emb, float* R, int T, int n_embd, cudaStream_t s) {

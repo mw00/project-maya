@@ -64,6 +64,60 @@ inline int64_t staged_rows_cap() {
     const int w = v != nullptr && std::atoi(v) > 0 ? std::atoi(v) : 8192;
     return 2 * (int64_t) std::max(w, 256);
 }
+// MAYA_GLM_LINK_PF_ROWS16=1 (with "helper", a DISCRETE linked helper that answers kCapRows16): the prompt exchange
+// carries x and the weighted sum in 16-bit rows instead of 32.  The lead sends the FFN's input as it holds it for its
+// own GEMMs (fp16, S->x16), the helper widens it once for its quantizer, accumulates the sum in its VRAM and writes it
+// back as fp16, and the lead adds it through its fp16 add.  A call's two copies are half the bytes: on the B60 that
+// sits on a Gen3 x4 port they were 66 MB a layer at 2048 tokens, about 37 ms.
+inline bool pf_rows16_on() {
+    const char* v = std::getenv("MAYA_GLM_LINK_PF_ROWS16");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+}
+// The form of the exchange's x and out: 32-bit floats, or 16-bit (fp16) with MAYA_GLM_LINK_PF_ROWS16.
+enum class PfRows : int32_t { F32 = 0, F16 = 1 };
+inline size_t pf_row_bytes(PfRows r) { return r == PfRows::F16 ? sizeof(uint16_t) : sizeof(float); }
+// fp16 <-> float on the host, by bits, for a thread that writes or reads the exchange's 16-bit rows (the rounding is
+// to nearest, ties to even, as the cards')
+inline uint16_t f32_to_f16_bits(float f) {
+    uint32_t w;
+    std::memcpy(&w, &f, sizeof w);
+    const uint32_t sign = (w >> 16) & 0x8000u, e = (w >> 23) & 0xffu;
+    uint32_t m = w & 0x7fffffu;
+    if (e == 0xffu) return (uint16_t) (sign | 0x7c00u | (m != 0 ? 0x200u : 0u));
+    const int32_t n = (int32_t) e - 127 + 15;
+    if (n >= 0x1f) return (uint16_t) (sign | 0x7c00u);
+    if (n <= 0) {   // zero, or fp16's subnormals
+        if (n < -10) return (uint16_t) sign;
+        m |= 0x800000u;
+        const uint32_t shift = (uint32_t) (14 - n), half = 1u << (shift - 1), rest = m & ((1u << shift) - 1u);
+        const uint32_t r = (m >> shift) + ((rest > half || (rest == half && ((m >> shift) & 1u) != 0)) ? 1u : 0u);
+        return (uint16_t) (sign | r);
+    }
+    const uint32_t rest = m & 0x1fffu;
+    const uint32_t r = (m >> 13) + ((rest > 0x1000u || (rest == 0x1000u && ((m >> 13) & 1u) != 0)) ? 1u : 0u);
+    return (uint16_t) (sign | ((uint32_t) n << 10) + r);   // (r at 0x400 carries into the exponent)
+}
+inline float f16_bits_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16, e = (h >> 10) & 0x1fu;
+    uint32_t m = h & 0x3ffu, w;
+    if (e == 0x1fu)
+        w = sign | 0x7f800000u | (m << 13);
+    else if (e != 0)
+        w = sign | ((e + 127 - 15) << 23) | (m << 13);
+    else if (m == 0)
+        w = sign;
+    else {
+        uint32_t ex = 127 - 15 + 1;
+        while ((m & 0x400u) == 0) {
+            m <<= 1;
+            --ex;
+        }
+        w = sign | (ex << 23) | ((m & 0x3ffu) << 13);
+    }
+    float f;
+    std::memcpy(&f, &w, sizeof f);
+    return f;
+}
 // kPrompt's Ctl::d: how a prompt call names its experts - by their lead addresses (an integrated helper reads the tier
 // in place), by their keys (kCapOwn), or by either (an address has kStagedAddr set: kCapStaged)
 enum class PfForm : int64_t { Addresses = 0, Keys = 2, KeysAndAddresses = 3 };
@@ -73,7 +127,9 @@ enum Op : int32_t { kOpen = 1, kReserve = 2, kInsert = 3, kReplace = 4, kCompute
 // The prompt exchange (a second memfd): one MoE layer of a prompt chunk at a time.  The lead writes the chunk's FFN
 // input x (T rows), the sorted rows' positions and weights (pos/rw, T x K) and, for the rows of the experts the helper
 // owns, each row's token and each expert's key and row count; the helper computes those experts in place and writes
-// the weighted sum of their rows per token into out (T rows), which the lead adds into its FFN output.
+// the weighted sum of their rows per token into out (T rows), which the lead adds into its FFN output.  x and out are
+// floats, or 16-bit rows with MAYA_GLM_LINK_PF_ROWS16 (PfRows::F16): the layout is the smaller for it, and every
+// caller of the exchange is of one form.
 constexpr int kPfMaxK = 16, kPfMaxExperts = 2048;
 // Ctl::pf_types: what the helper's prompt products do with a ggml type - MMQ multiplies it; the fused kernel decodes
 // it as a gate/up, as a down matrix.  A layer's pair: 1 fused (gate/up and down), 2 MMQ's gate/up and the fused
@@ -87,11 +143,12 @@ inline int pf_pair_mode(int gu_bits, int d_bits) {
 }
 struct PfLayout {
     size_t x = 0, out = 0, pos = 0, rw = 0, rtok = 0, keys = 0, cnts = 0, bytes = 0;
-    PfLayout(size_t cap_tokens, size_t n_embd) {
+    PfLayout(size_t cap_tokens, size_t n_embd, PfRows rows) {
         const auto up = [](size_t b) { return (b + 4095) & ~(size_t) 4095; };
+        const size_t rows_bytes = cap_tokens * n_embd * pf_row_bytes(rows);
         size_t at = 0;
-        x = at;    at += up(cap_tokens * n_embd * sizeof(float));
-        out = at;  at += up(cap_tokens * n_embd * sizeof(float));
+        x = at;    at += up(rows_bytes);
+        out = at;  at += up(rows_bytes);
         pos = at;  at += up(cap_tokens * kPfMaxK * sizeof(int32_t));
         rw = at;   at += up(cap_tokens * kPfMaxK * sizeof(float));
         rtok = at; at += up((cap_tokens * kPfMaxK + 512) * sizeof(int32_t));
@@ -103,17 +160,17 @@ struct PfLayout {
 // The exchange's slots: slot 0 = one layout for chunks up to cap tokens; slots 1 and 2 = two layouts for up to cap / 2
 // tokens each, side by side in the same bytes (the staggered prompt pipeline keeps one chunk half's layer in each
 // while the other's is computed).  base: the slot's first byte in the exchange.
-inline PfLayout pf_slot_layout(size_t cap_tokens, size_t n_embd, int slot, size_t* base) {
+inline PfLayout pf_slot_layout(size_t cap_tokens, size_t n_embd, int slot, size_t* base, PfRows rows) {
     if (slot <= 0) {
         *base = 0;
-        return PfLayout(cap_tokens, n_embd);
+        return PfLayout(cap_tokens, n_embd, rows);
     }
-    const PfLayout h(cap_tokens / 2, n_embd);
+    const PfLayout h(cap_tokens / 2, n_embd, rows);
     *base = (size_t) (slot - 1) * h.bytes;
     return h;
 }
-inline size_t pf_exchange_bytes(size_t cap_tokens, size_t n_embd) {
-    const size_t one = PfLayout(cap_tokens, n_embd).bytes, two = 2 * PfLayout(cap_tokens / 2, n_embd).bytes;
+inline size_t pf_exchange_bytes(size_t cap_tokens, size_t n_embd, PfRows rows) {
+    const size_t one = PfLayout(cap_tokens, n_embd, rows).bytes, two = 2 * PfLayout(cap_tokens / 2, n_embd, rows).bytes;
     return one > two ? one : two;
 }
 
@@ -149,6 +206,10 @@ constexpr uint32_t kCapOwn = 2u;
 // addresses, an address with kStagedAddr set) - the experts the lead would otherwise stage onto its own GPU
 // (MAYA_GLM_HELPER_STAGED).  A helper built before it leaves the bit out of caps, and the lead stages them.
 constexpr uint32_t kCapStaged = 4u;
+// kCapRows16 (kOpen's answer): this helper program takes the exchange's x and out as 16-bit rows where the lead's
+// request asks for them (kOpen's request, Ctl::c bit 2; MAYA_GLM_LINK_PF_ROWS16 on the lead).  A helper built before it
+// leaves the bit out of caps, and the lead that asked stops with a line rather than let it read half a row as a float.
+constexpr uint32_t kCapRows16 = 8u;
 constexpr uint64_t kStagedAddr = 1ull << 63;
 constexpr int kFetchMax = 32;
 struct FetchCall {

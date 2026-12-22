@@ -323,7 +323,7 @@ int main(int argc, char** argv) {
         std::string err;
         bool ok = true;
         switch (c->op) {
-        case hl::kOpen:
+        case hl::kOpen: {
             ok = h.open(dev, (int) c->a, (int) c->b, regions, err, c->x3_on != 0);
             n_embd = (int) c->a;
             // the prompt exchange (its fd came with the start): for the GPU the lead asked it for (its request's c: bit 0
@@ -343,6 +343,9 @@ int main(int argc, char** argv) {
             }
             if (xfd >= 0) ::close(xfd);   // (mapped or not: a mapping holds its own reference to the file)
             xfd = -1;
+            // (the lead's request, before its answer takes the field: bit 2 - the exchange's x and out in 16-bit rows,
+            // MAYA_GLM_LINK_PF_ROWS16 there)
+            const hl::PfRows rows = (c->c & 4) != 0 ? hl::PfRows::F16 : hl::PfRows::F32;
             c->c = xchg != nullptr ? 1 : 0;   // (the answer: 1, this program reads the exchange)
             // (the window call: kComputeWin; an expert by key - a prompt's, a fetch's: kCapOwn, which this build always
             // has; a prompt expert read from the tier into this card's VRAM: kCapStaged, when the card held the slots)
@@ -354,10 +357,11 @@ int main(int argc, char** argv) {
             }
 #endif
             c->caps = ok ? (h.win_ready() ? hl::kCapWin : 0u) | hl::kCapOwn |
-                              (h.pf_staged_slots() > 0 ? hl::kCapStaged : 0u)
+                              (h.pf_staged_slots() > 0 ? hl::kCapStaged : 0u) |
+                              (c->x3_on != 0 ? 0u : hl::kCapRows16)
                         : 0u;
             c->d = ok && h.integrated() ? 1 : 0;   // (0: a discrete card - where its prompts come from is the lead's MAYA_GLM_HELPER_PROMPT, open_link)
-            if (ok && xchg != nullptr && !h.pf_attach(xchg, (size_t) xbytes, xcap, err)) {
+            if (ok && xchg != nullptr && !h.pf_attach(xchg, (size_t) xbytes, xcap, rows, err)) {
                 std::fprintf(stderr, "maya-glm-helper: %s (the lead's prompts stream as before)\n", err.c_str());
                 err.clear();
                 (void) cudaHostUnregister(xchg);
@@ -376,7 +380,12 @@ int main(int argc, char** argv) {
                 }
 #endif
             }
+            // (with 16-bit rows the prompt path takes more VRAM than with 32, at the first prompt call, after the
+            // cache is sized: the difference is added to the cache's headroom before that)
+            if (ok && !h.integrated())
+                h.set_prompt_hold(h.pf_rows16_need());
             break;
+        }
         case hl::kPrompt:
         case hl::kPromptX3: {
             const auto p0 = std::chrono::steady_clock::now();
@@ -389,7 +398,8 @@ int main(int argc, char** argv) {
             if (c->d == 3) tier.assign((size_t) pn, nullptr);
             if (xchg != nullptr) {
                 size_t sb = 0;   // (the call's exchange slot: glm_helper_link.hpp pf_slot_layout)
-                const hl::PfLayout sl = hl::pf_slot_layout((size_t) xcap, (size_t) n_embd, c->pf_slot, &sb);
+                const hl::PfLayout sl = hl::pf_slot_layout((size_t) xcap, (size_t) n_embd, c->pf_slot, &sb,
+                                                       h.pf_rows16() ? hl::PfRows::F16 : hl::PfRows::F32);
                 const uint64_t* lp = (const uint64_t*) (xchg + sb + sl.keys);
                 if (c->d == 2 || c->d == 3) {   // by key (kCapOwn): the bytes this helper holds itself, as its GPU reads them
                     for (int j = 0; j < pn && ok; ++j) {

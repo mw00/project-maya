@@ -316,7 +316,7 @@ bool GlmExpertHelper::open(int device, int n_embd, int n_ff,
         const char* tv = std::getenv("MAYA_GLM_LINK_PF_TOKENS");
         const int cap = tv != nullptr ? std::atoi(tv) : 16384;
         if (!(pv != nullptr && std::strcmp(pv, "0") == 0) && cap > 0) {
-            const size_t xb = hlink::pf_exchange_bytes((size_t) cap, (size_t) n_embd);
+            const size_t xb = hlink::pf_exchange_bytes((size_t) cap, (size_t) n_embd, hlink::PfRows::F32);
             void *ph = nullptr, *dh = nullptr, *dl = nullptr;
             bool mapped_ok = false;
             if (cudaHostAlloc(&ph, xb, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess &&
@@ -328,7 +328,7 @@ bool GlmExpertHelper::open(int device, int n_embd, int n_ff,
                 pf_ = (uint8_t*) ph;
                 pf_dev_ = (uint8_t*) dh;
                 pf_lead_dev_ = (uint8_t*) dl;
-                pf_lay_ = hlink::PfLayout((size_t) cap, (size_t) n_embd);
+                pf_lay_ = hlink::PfLayout((size_t) cap, (size_t) n_embd, hlink::PfRows::F32);   // (an in-process exchange: 32-bit rows)
                 pf_bytes_ = xb;
                 pf_cap_ = cap;
                 pf_local_ = true;
@@ -368,7 +368,7 @@ bool GlmExpertHelper::reserve(int keys, size_t requested_bytes, std::string& err
     if (!integrated_) {
         size_t free = 0, total = 0;
         if (!check(cudaMemGetInfo(&free, &total), "helper capacity", err, device_)) return false;
-        constexpr size_t headroom = 512ull << 20;   // PR #578's automatic VRAM budget
+        const size_t headroom = (512ull << 20) + prompt_hold_;   // PR #578's automatic VRAM budget, and with 16-bit rows what the prompt path takes more
         capacity_ = std::min(capacity_, free > headroom ? free - headroom : 0);
         capacity_ &= ~(size_t) 255;
         if (capacity_ && !check(cudaMalloc((void**) &pool_, capacity_), "helper cache", err, device_)) return false;
@@ -1486,6 +1486,7 @@ void GlmExpertHelper::close() {
         if (pf_local_ && pf_ != nullptr) cudaFreeHost(pf_);
         pf_ = pf_dev_ = pf_lead_dev_ = nullptr;
         pf_local_ = false;
+        pf_rows_ = hlink::PfRows::F32;
         pf_bytes_ = 0;
         pf_cap_ = 0;
         lead_device_ = -1;
@@ -1600,19 +1601,21 @@ bool GlmExpertHelper::open_link(int n_embd, int n_ff, const std::vector<std::pai
     // MAYA_GLM_LINK_PF_TOKENS chunk tokens at most (default 32768; a longer chunk's layers stream as before).  Only
     // its file is made here, and the helper program inherits the fd; its pages are taken once the helper's kOpen answer
     // says it reads it (kOpen's request, ctl c: bit 0 for an integrated helper, bit 1 for a discrete one - only
-    // MAYA_GLM_HELPER_PROMPT=helper): one nobody reads is 1 GiB of pinned RAM for nothing.
+    // MAYA_GLM_HELPER_PROMPT=helper; bit 2: its x and out in 16-bit rows, MAYA_GLM_LINK_PF_ROWS16, which the helper
+    // answers kCapRows16): one nobody reads is 1 GiB of pinned RAM for nothing.
     int pf_ask = 0;
     {
         const char* pv = std::getenv("MAYA_GLM_LINK_PROMPT");
         const char* tv = std::getenv("MAYA_GLM_LINK_PF_TOKENS");
         const int cap = tv != nullptr ? std::atoi(tv) : 32768;
         if (!(pv != nullptr && std::strcmp(pv, "0") == 0) && cap > 0) {
-            pf_lay_ = hlink::PfLayout((size_t) cap, (size_t) n_embd);
-            pf_bytes_ = hlink::pf_exchange_bytes((size_t) cap, (size_t) n_embd);   // (slot 0, or slots 1 + 2)
+            pf_rows_ = hlink::pf_rows16_on() ? hlink::PfRows::F16 : hlink::PfRows::F32;
+            pf_lay_ = hlink::PfLayout((size_t) cap, (size_t) n_embd, pf_rows_);
+            pf_bytes_ = hlink::pf_exchange_bytes((size_t) cap, (size_t) n_embd, pf_rows_);   // (slot 0, or slots 1 + 2)
             pf_cap_ = cap;
             pf_fd_ = hlink::xchg_create(pf_bytes_);
             if (pf_fd_ >= 0) {
-                pf_ask = 1 | (hlink::prompt() == hlink::Prompt::Helper ? 2 : 0);
+                pf_ask = 1 | (hlink::prompt() == hlink::Prompt::Helper ? 2 : 0) | (pf_rows16() ? 4 : 0);
                 args.push_back("--xchg");
                 args.push_back(std::to_string(pf_fd_) + ":" + std::to_string(pf_bytes_) + ":" + std::to_string(cap));
             }
@@ -1684,6 +1687,13 @@ bool GlmExpertHelper::open_link(int n_embd, int n_ff, const std::vector<std::pai
             }
             std::fprintf(stderr, "glm helper link: a discrete helper GPU - its experts go to its VRAM, and a prompt's rows go "
                                  "there for them (MAYA_GLM_HELPER_PROMPT=helper)\n");
+            if (pf_rows16() && !(ctl_->caps & hlink::kCapRows16)) {
+                err = std::string("GLM expert helper link: MAYA_GLM_LINK_PF_ROWS16=1: the helper program does not take the ") +
+                     "exchange's rows in 16-bit (one built before it, or one with EXL3 prompt products) - rebuild " +
+                     "maya-glm-helper from this tree, or unset the setting (" + exe + ")";
+                close();
+                return false;
+            }
             if (hlink::staged_on() && !(ctl_->caps & hlink::kCapStaged)) {
                 err = std::string("GLM expert helper link: MAYA_GLM_HELPER_STAGED=1 needs a helper program with a slot for a "
                              "prompt expert read from the tier - rebuild maya-glm-helper from this tree (") +
@@ -1716,12 +1726,15 @@ bool GlmExpertHelper::open_link(int n_embd, int n_ff, const std::vector<std::pai
             cudaHostGetDevicePointer(&dp, pf_, 0) == cudaSuccess) {
             pf_registered_ = true;
             pf_dev_ = (uint8_t*) dp;
-            std::fprintf(stderr, "glm helper link: prompt exchange %.2f GB (chunks up to %d tokens): the helper computes "
-                                 "its own experts' prompt rows\n", pf_bytes_ / 1073741824.0, pf_cap_);
+            std::fprintf(stderr, "glm helper link: prompt exchange %.2f GB (chunks up to %d tokens%s): the helper computes "
+                                 "its own experts' prompt rows\n", pf_bytes_ / 1073741824.0, pf_cap_,
+                         pf_rows16() ? ", its x and out in 16-bit rows, MAYA_GLM_LINK_PF_ROWS16=1" : "");
         } else {
             (void) cudaGetLastError();
-            std::fprintf(stderr, "glm helper link: the prompt exchange did not register with this GPU - its rows come over in "
-                                 "copies (a runtime that takes no existing memory, as the SYCL port's)\n");
+            std::fprintf(stderr, "glm helper link: prompt exchange %.2f GB (chunks up to %d tokens%s): it did not register "
+                                 "with this GPU - its rows come over in copies (a runtime that takes no existing memory, as "
+                                 "the SYCL port's)\n", pf_bytes_ / 1073741824.0, pf_cap_,
+                         pf_rows16() ? ", its x and out in 16-bit rows, MAYA_GLM_LINK_PF_ROWS16=1" : "");
         }
     }
     // (the helper has the exchange and this GPU could not map it: "helper" would read the pack where it promised the
@@ -2271,7 +2284,7 @@ const float* GlmExpertHelper::pf_out_rows(int slot, size_t bytes, cudaStream_t s
     return (const float*) pf_out_stage_;
 }
 
-bool GlmExpertHelper::pf_attach(uint8_t* host, size_t bytes, int cap_tokens, std::string& err) {
+bool GlmExpertHelper::pf_attach(uint8_t* host, size_t bytes, int cap_tokens, hlink::PfRows rows, std::string& err) {
     // (a discrete card's prompts name each expert by key and read the copy it holds in its VRAM: glm_helper_link.hpp kCapOwn)
     if (device_ < 0 || cap_tokens <= 0) {
         err = "GLM expert helper: the prompt exchange needs an open helper";
@@ -2282,8 +2295,9 @@ bool GlmExpertHelper::pf_attach(uint8_t* host, size_t bytes, int cap_tokens, std
     void* dp = hlink::device_view(host);
     if (dp == nullptr && !check(cudaHostGetDevicePointer(&dp, host, 0), "map the prompt exchange", err, device_))
         return false;
-    pf_lay_ = hlink::PfLayout((size_t) cap_tokens, (size_t) n_embd_);
-    if (hlink::pf_exchange_bytes((size_t) cap_tokens, (size_t) n_embd_) > bytes) {
+    pf_rows_ = rows;
+    pf_lay_ = hlink::PfLayout((size_t) cap_tokens, (size_t) n_embd_, rows);
+    if (hlink::pf_exchange_bytes((size_t) cap_tokens, (size_t) n_embd_, rows) > bytes) {
         err = "GLM expert helper: the prompt exchange is smaller than its layout";
         return false;
     }
@@ -2358,6 +2372,39 @@ bool GlmExpertHelper::pf_staged_alloc(std::string& err) {
 #endif
 }
 
+// A prompt's window (pf_run): its rows, and the VRAM its scratch takes - pf_run sizes the scratch by them, and the
+// helper program asks for the rows at kOpen, before the expert cache is sized, for pf_rows16_need.
+int GlmExpertHelper::pf_window_rows() const {
+    const char* wv = std::getenv("MAYA_GLM_LINK_PF_WIN");
+    const int w = wv != nullptr ? std::atoi(wv) : (pf_local_ ? 24576 : 8192);
+    return (std::max(w, 256) + 255) & ~255;
+}
+
+size_t GlmExpertHelper::pf_scratch_need(int W) const {
+#if defined(MAYA_USE_HIP)
+    namespace mmq = maya::prefill::mmq;
+    const int E = n_embd_, nff = n_ff_;
+    const auto al = [](size_t b) { return (b + 255) & ~(size_t) 255; };
+    return al(mmq::q8_bytes(W, E)) + al((size_t) W * 2 * nff * sizeof(float)) + al(mmq::q8_bytes(W, nff)) +
+           al((size_t) W * E * sizeof(float)) + al(((size_t) W + mmq::IDS_PAD) * sizeof(int32_t)) +
+           (pf_rows16() ? al((size_t) W * E * sizeof(float)) : 0);
+#else
+    (void) W;
+    return 0;
+#endif
+}
+
+// With 16-bit rows the prompt path takes more VRAM than with 32: the window's x widened to floats in the scratch, and
+// the sum's float buffer - both at the first prompt call, after the expert cache has taken the VRAM it found free.
+// On an MI50 whose cache was 31 GiB they found no room, and the first prompt failed for its memory.  The helper program
+// asks this at kOpen, and the cache's headroom grows by it (set_prompt_hold): the cache gives up the difference.
+size_t GlmExpertHelper::pf_rows16_need() const {
+    if (!pf_rows16()) return 0;
+    const auto al = [](size_t b) { return (b + 255) & ~(size_t) 255; };
+    return al((size_t) pf_window_rows() * (size_t) n_embd_ * sizeof(float)) +
+           (size_t) std::max(pf_cap_, 1) * (size_t) n_embd_ * sizeof(float);
+}
+
 bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float limit, bool dsa, int T, int K, int n,
                              int rows, int r0, const uint8_t* const* blobs, std::string& err, int slot,
                              const uint8_t* const* staged) {
@@ -2380,12 +2427,8 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
     const auto al = [](size_t b) { return (b + 255) & ~(size_t) 255; };
     // the scratch for a window of W rows (MAYA_GLM_LINK_PF_WIN, default 8192): q8 x, gate/up, q8 h, the rows' out
     if (pf_win_ == 0) {
-        const char* wv = std::getenv("MAYA_GLM_LINK_PF_WIN");
-        int W = wv != nullptr ? std::atoi(wv) : (pf_local_ ? 24576 : 8192);
-        W = (std::max(W, 256) + 255) & ~255;
-        const size_t need = al(mmq::q8_bytes(W, E)) + al((size_t) W * 2 * nff * sizeof(float)) +
-                            al(mmq::q8_bytes(W, nff)) + al((size_t) W * E * sizeof(float)) +
-                            al(((size_t) W + mmq::IDS_PAD) * sizeof(int32_t));
+        const int W = pf_window_rows();
+        const size_t need = pf_scratch_need(W);
         if (!check(cudaMalloc(&pf_scratch_, need), "prompt scratch", err, device_)) return false;
         pf_scratch_bytes_ = need;
         void* bh = nullptr;
@@ -2433,6 +2476,12 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
     const int32_t* pos_d = (const int32_t*) pf_at(slot, &hlink::PfLayout::pos, pf_dev_);
     const float* rw_d = (const float*) pf_at(slot, &hlink::PfLayout::rw, pf_dev_);
     const int32_t* rtok_d = (const int32_t*) pf_at(slot, &hlink::PfLayout::rtok, pf_dev_);
+    float* x32 = nullptr;
+    if (pf_rows16()) {   // (the products read x by token: the chunk's 16-bit rows widened once, on the call's stream)
+        const int64_t nv = (int64_t) T * E;
+        x32 = (float*) (pf_scratch_ + pf_scratch_bytes_ - al((size_t) W * E * sizeof(float)));
+        gb::f16_to_f32(x_d, x32, nv, stream_);
+    }
     int64_t sum = 0;
     // a prompt expert the call names by its tier address (PfForm::KeysAndAddresses): its bytes are this process's
     // mapping of the lead's tier, read into a scratch slot on the stream that runs each of its products
@@ -2503,7 +2552,7 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
             pp_hr[k] += c;
         }
     float* out_acc = out_d;
-    if (pf_local_) {
+    if (pf_local_ || pf_rows16()) {
         const int cap = std::max(pf_cap_ / 2, T);
         if (pf_out_vram_ == nullptr || pf_out_vram_T_ < cap) {
             if (pf_out_vram_ != nullptr) {
@@ -2598,14 +2647,14 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
         for (int q = 1; q < n; ++q) wb = std::min(wb, dev_of[(size_t) q]);
         if (fmode == 1) {
             if (use_f16_moe) {
-                if (pf_local_)
+                if (pf_local_ || pf_rows16())
                     cudaMemcpyAsync(Xa, x_d, (size_t) T * (size_t) E * sizeof(uint16_t), cudaMemcpyDeviceToDevice, s);
                 else
                     gb::f32_to_f16(x_d, (uint16_t*) Xa, (int64_t) T * E, s);
             } else if (pf_x_quant()) {
                 cudaMemcpyAsync(Xa, x_d, rf::act_bytes(T, E), cudaMemcpyDeviceToDevice, s);
             } else {
-                rf::quantize(x_d, T, E, Xa, s);
+                rf::quantize(x32 != nullptr ? x32 : x_d, T, E, Xa, s);
             }
         }
     }
@@ -2668,7 +2717,7 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
             continue;
         }
 #endif
-        mmq::quantize(x_d, rtok_d + a, Xq, gu_type, E, E, nr, s);
+        mmq::quantize(x32 != nullptr ? x32 : x_d, rtok_d + a, Xq, gu_type, E, E, nr, s);
         glmpf::mmq_clamp(dsa, Xq, nr, E, gu_type, s);
         bool done = false;
 #if defined(MAYA_USE_HIP) && defined(MAYA_HIP_PREFILL_DOT)
@@ -2758,7 +2807,7 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
 #endif
         }
     }
-    if (pf_local_) {
+    if (pf_local_ || pf_rows16()) {
         if (pf_out_fp16())
             gb::f32_to_f16(out_acc, (uint16_t*) out_d, (int64_t) T * E, s);
         else
@@ -2800,6 +2849,11 @@ bool GlmExpertHelper::pf_run_x3(const maya::kernels::exl3::ExpertLayout& lay, fl
 #if defined(MAYA_USE_HIP)
     namespace gb = maya::kernels::glmb;
     namespace x3 = maya::kernels::exl3;
+    if (pf_rows16()) {
+        err = "GLM expert helper: the 16-bit exchange's rows are for MMQ's and the dot product's prompt products, not an "
+              "EXL3 layer's";
+        return false;
+    }
     if (pf_ == nullptr || T <= 0 || slot < 0 || slot > 2 || T > (slot > 0 ? pf_slot_cap() : pf_cap_) || K <= 0 || K > hlink::kPfMaxK || n < 0 || n > hlink::kPfMaxExperts ||
         rows < 0 || rows > T * K || r0 < 0) {
         err = "GLM expert helper: invalid prompt call";
