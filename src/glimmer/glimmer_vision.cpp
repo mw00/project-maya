@@ -1,6 +1,7 @@
-// engine/src/glimmer/glimmer_vision.cpp - Native CPU/RAM vision encoder for Muse-Glimmer 1.5 mmproj GGUF
+// engine/src/glimmer/glimmer_vision.cpp - Vision encoder (host preprocessing, CPU path) for Muse-Glimmer 1.5 mmproj GGUF
 
 #include "glimmer_vision.hpp"
+#include "glimmer_vision_gpu.hpp"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
@@ -203,6 +204,42 @@ float dot_row(int type, const uint8_t* wrow, const float* x, int n_in) {
     return acc;
 }
 
+inline uint16_t f32_to_f16(float f) {   // to nearest even, overflow to infinity
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    const uint32_t sign = (u >> 16) & 0x8000u;
+    const float a = std::fabs(f);
+    if (!(a < 65520.0f)) return static_cast<uint16_t>(sign | (a != a ? 0x7E00u : 0x7C00u));
+    if (a < 6.103515625e-05f) return static_cast<uint16_t>(sign | static_cast<uint32_t>(std::nearbyint(a * 16777216.0f)));
+    u &= 0x7FFFFFFFu;
+    const uint32_t rest = u & 0x1FFFu;
+    uint32_t h = (u >> 13) - (112u << 10);
+    if (rest > 0x1000u || (rest == 0x1000u && (h & 1u))) ++h;
+    return static_cast<uint16_t>(sign | h);
+}
+
+void row_to_f32(int type, const uint8_t* src, float* dst, int n) {
+    if (type == 0) std::memcpy(dst, src, static_cast<size_t>(n) * 4);
+    else if (type == 1 || type == 30) {
+        for (int i = 0; i < n; ++i) {
+            uint16_t h;
+            std::memcpy(&h, src + static_cast<size_t>(i) * 2, 2);
+            dst[i] = type == 1 ? f16_to_f32(h) : bf16_to_f32(h);
+        }
+    } else {   // Q8_0, Q4_1
+        for (int b = 0; b < n / 32; ++b) {
+            const uint8_t* p = src + static_cast<size_t>(b) * (type == 8 ? 34 : 20);
+            uint16_t dh, mh;
+            std::memcpy(&dh, p, 2);
+            std::memcpy(&mh, p + 2, 2);
+            const float d = f16_to_f32(dh), lo = f16_to_f32(mh);
+            for (int j = 0; j < 32; ++j)
+                dst[b * 32 + j] = type == 8 ? d * static_cast<float>(static_cast<int8_t>(p[2 + j]))
+                                            : d * static_cast<float>(j < 16 ? p[4 + j] & 0xF : p[4 + j - 16] >> 4) + lo;
+        }
+    }
+}
+
 struct TensorInfo {
     std::vector<int64_t> dims;
     int type = 0;
@@ -223,6 +260,13 @@ struct LayerWeights {
     RawTensor q_w, q_b, k_w, k_b, v_w, v_b, out_w, out_b;
     RawTensor ffn_up_w, ffn_up_b, ffn_down_w, ffn_down_b;
 };
+
+std::vector<float> to_f32(const RawTensor& t, size_t count) {   // a plain-float tensor of `count` values
+    if (!t.data || (t.type != 0 && t.type != 1 && t.type != 30)) throw std::runtime_error("mmproj: a float tensor was expected");
+    std::vector<float> v(count);
+    row_to_f32(t.type, t.data, v.data(), static_cast<int>(count));
+    return v;
+}
 
 void linear_batch(const RawTensor& w, const float* bias, const float* x, float* y, int T, int n_threads) {
     const int N = w.n_out;
@@ -295,6 +339,9 @@ struct GlimmerVision::Impl {
     RawTensor pre_ln_w, pre_ln_b, post_ln_w, post_ln_b;
     RawTensor mm0, mm1, mm2;
     std::vector<LayerWeights> layers;
+    std::vector<float> patch, pos, pre_w, pre_b;   // the patch embedding [n_embd][3 P^2] (a picture fills both frames), ...
+    float out_eps = 1e-5f;
+    std::unique_ptr<VisionGpu> gpu;
 
     RawTensor get_tensor(const std::string& name, bool required = true) const {
         auto it = tensors.find(name);
@@ -303,6 +350,15 @@ struct GlimmerVision::Impl {
             return RawTensor{};
         }
         const auto& ti = it->second;
+        size_t elems = 1;
+        for (int64_t d : ti.dims) {
+            if (d < 1 || static_cast<size_t>(d) > file_buf.size() / elems) throw std::runtime_error("mmproj tensor has a bad shape: " + name);
+            elems *= static_cast<size_t>(d);
+        }
+        const size_t need = elems / static_cast<size_t>(ti.dims[0]) * ggml_row_bytes(ti.type, static_cast<int>(ti.dims[0]));
+        if (need == 0) throw std::runtime_error("mmproj tensor has a type this encoder does not read: " + name);
+        if (data_offset > file_buf.size() || ti.offset > file_buf.size() - data_offset || need > file_buf.size() - data_offset - ti.offset)
+            throw std::runtime_error("mmproj tensor is outside the file: " + name);
         RawTensor r;
         r.data = file_buf.data() + data_offset + ti.offset;
         r.type = ti.type;
@@ -317,9 +373,6 @@ struct GlimmerVision::Impl {
         return r;
     }
 
-    const float* get_f32(const std::string& name) const {
-        return reinterpret_cast<const float*>(get_tensor(name).data);
-    }
 };
 
 GlimmerVision::GlimmerVision() : impl_(std::make_unique<Impl>()) {}
@@ -475,6 +528,47 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
             lw.ffn_down_w = impl_->get_tensor(pfx + "ffn_down.weight");
             lw.ffn_down_b = impl_->get_tensor(pfx + "ffn_down.bias");
         }
+        Impl& m = *impl_;
+        const int H = m.n_embd, pk = 3 * m.patch_size * m.patch_size, mm = m.merge_size * m.merge_size;
+        if (H < 1 || m.n_head < 1 || H % m.n_head || (H / m.n_head) % 4 || m.patch_size < 1 || m.merge_size < 1)
+            throw std::runtime_error("mmproj: unsupported vision geometry");
+        auto elems = [&](const std::string& name) {
+            int64_t n = 1;
+            for (int64_t d : m.tensors.at(name).dims) n *= d;
+            return n;
+        };
+        auto shape = [](const RawTensor& t, int in, int out, const char* what) {
+            if (t.n_in != in || t.n_out != out) throw std::runtime_error(std::string("mmproj: unexpected shape of ") + what);
+        };
+        if (elems("v.patch_embd.weight") != static_cast<int64_t>(H) * pk ||
+            (m.patch_w1.data && elems("v.patch_embd.weight.1") != static_cast<int64_t>(H) * pk))
+            throw std::runtime_error("mmproj: unexpected shape of the patch embedding");
+        const int side = static_cast<int>(std::lround(std::sqrt(static_cast<double>(m.pos_embd.n_out))));
+        shape(m.pos_embd, H, side * side, "the position table");
+        shape(m.mm0, mm * H, m.mm0.n_out, "mm.0");
+        shape(m.mm1, m.mm0.n_out, m.mm0.n_out, "mm.1");
+        shape(m.mm2, m.mm0.n_out, m.proj_dim, "mm.2");
+        auto vec = [&](const RawTensor& t, int n, const char* what) {
+            shape(t, n, 1, what);
+            if (t.type != 0) throw std::runtime_error(std::string("mmproj: fp32 expected for ") + what);
+        };
+        for (const RawTensor* t : {&m.pre_ln_w, &m.pre_ln_b, &m.post_ln_w, &m.post_ln_b}) vec(*t, H, "a norm");
+        for (const auto& l : m.layers) {
+            for (const RawTensor* t : {&l.ln1_w, &l.ln1_b, &l.ln2_w, &l.ln2_b, &l.q_b, &l.k_b, &l.v_b, &l.out_b, &l.ffn_down_b})
+                vec(*t, H, "a layer's norm or bias");
+            vec(l.ffn_up_b, m.n_ff, "ffn_up.bias");
+            for (const RawTensor* t : {&l.q_w, &l.k_w, &l.v_w, &l.out_w}) shape(*t, H, H, "an attention matrix");
+            shape(l.ffn_up_w, H, m.n_ff, "ffn_up");
+            shape(l.ffn_down_w, m.n_ff, H, "ffn_down");
+        }
+        m.patch = to_f32(m.patch_w0, static_cast<size_t>(H) * pk);
+        if (m.patch_w1.data) {
+            const std::vector<float> second = to_f32(m.patch_w1, m.patch.size());
+            for (size_t i = 0; i < second.size(); ++i) m.patch[i] += second[i];
+        }
+        m.pos = to_f32(m.pos_embd, static_cast<size_t>(H) * m.pos_embd.n_out);
+        m.pre_w = to_f32(m.pre_ln_w, static_cast<size_t>(H));
+        m.pre_b = to_f32(m.pre_ln_b, static_cast<size_t>(H));
     } catch (const std::exception& e) {
         err = e.what();
         return false;
@@ -486,257 +580,325 @@ bool GlimmerVision::load(const std::string& mmproj_gguf, std::string& err) {
     return true;
 }
 
-bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImageResult& out, std::string& err) const {
-    if (!loaded_) { err = "vision encoder not loaded"; return false; }
+namespace {
 
-    int img_w = 0, img_h = 0, img_c = 0;
-    unsigned char* raw = stbi_load(image_path.c_str(), &img_w, &img_h, &img_c, 3);
-    if (!raw) { err = "failed to decode image: " + image_path; return false; }
+template <class Fn> void parallel_rows(int n, int n_threads, const Fn& fn) {   // fn(first, last)
+    const int per = std::max(1, (n + n_threads - 1) / n_threads);
+    std::vector<std::thread> pool;
+    for (int a = 0; a < n; a += per) pool.emplace_back([&fn, a, b = std::min(n, a + per)] { fn(a, b); });
+    for (auto& t : pool) t.join();
+}
 
-    const int P = impl_->patch_size;
-    const int H = impl_->n_embd;
-    const int I = impl_->n_ff;
-    const int n_head = impl_->n_head;
-    const int head_dim = H / n_head;
-    const int M = impl_->merge_size;
-    const int align = P * M; // 28 for P=14, M=2
-    const int req = std::max(img_w, img_h);
-    const int S = std::max(align * 8, std::min(impl_->image_size, ((req + align - 1) / align) * align));
-    const int grid = S / P;
-    const int n_patches = grid * grid;
+// The size transformers' MuseGlimmerImageProcessor picks: whole cells (28 pixels), the count of rows and columns nearest the
+// picture's shape, at most max_cells of them.
+void plan_cells(int w, int h, int cell, int max_cells, int& rows, int& cols) {
+    double ih = static_cast<double>(h) / cell, iw = static_cast<double>(w) / cell;
+    const double ratio = iw / ih, want = static_cast<double>(h) / w;
+    if (ih * iw > max_cells) {
+        ih = std::sqrt(max_cells / ratio);
+        iw = ih * ratio;
+    }
+    double best = 1e300;
+    rows = cols = 0;
+    for (const double r : {std::floor(ih), std::ceil(ih)})
+        for (const double c : {std::floor(iw), std::ceil(iw)}) {
+            if (r < 1 || c < 1 || r * c > max_cells || std::fabs(r / c - want) >= best) continue;
+            best = std::fabs(r / c - want);
+            rows = static_cast<int>(r);
+            cols = static_cast<int>(c);
+        }
+    if (rows == 0) {   // a strip one cell wide and longer than the limit
+        rows = std::min(max_cells, std::max(1, static_cast<int>(std::nearbyint(ih))));
+        cols = std::min(max_cells / rows, std::max(1, static_cast<int>(std::nearbyint(iw))));
+    }
+}
+
+// One axis of an antialiased Lanczos (a = 3) resize, Pillow's and torchvision's weights: src [lines][in][3 interleaved] read
+// with a stride, dst likewise, rounded to 8 bits as they do.
+void resize_axis(const uint8_t* src, uint8_t* dst, int in, int out, int lines, size_t step, size_t src_line, size_t dst_line,
+                 int n_threads) {
+    const double scale = static_cast<double>(in) / out, fs = std::max(1.0, scale), support = 3.0 * fs;
+    auto lanczos = [](double x) {
+        if (x <= -3.0 || x >= 3.0) return 0.0;
+        if (x == 0.0) return 1.0;
+        const double a = x * 3.14159265358979323846;
+        return 3.0 * std::sin(a) * std::sin(a / 3.0) / (a * a);
+    };
+    parallel_rows(out, n_threads, [&](int o0, int o1) {
+        std::vector<float> w;
+        for (int o = o0; o < o1; ++o) {
+            const double c = (o + 0.5) * scale;
+            const int a = std::max(0, static_cast<int>(c - support + 0.5)), b = std::min(in, static_cast<int>(c + support + 0.5));
+            double total = 0.0;
+            w.assign(static_cast<size_t>(b - a), 0.0f);
+            for (int i = a; i < b; ++i) total += lanczos((i + 0.5 - c) / fs);
+            for (int i = a; i < b; ++i) w[static_cast<size_t>(i - a)] = static_cast<float>(lanczos((i + 0.5 - c) / fs) / total);
+            for (int l = 0; l < lines; ++l)
+                for (int ch = 0; ch < 3; ++ch) {
+                    const uint8_t* s = src + static_cast<size_t>(l) * src_line + ch;
+                    float v = 0.0f;
+                    for (int i = a; i < b; ++i) v += w[static_cast<size_t>(i - a)] * s[static_cast<size_t>(i) * step];
+                    dst[static_cast<size_t>(l) * dst_line + static_cast<size_t>(o) * step + ch] =
+                        static_cast<uint8_t>(std::min(255.0f, std::max(0.0f, std::floor(v + 0.5f))));
+                }
+        }
+    });
+}
+
+// Two bilinear taps for position i of `size` in a table of `side` entries (align_corners false; outside the table is zero).
+void taps(int i, int size, int side, int t[2], float w[2]) {
+    const float at = (static_cast<float>(i) + 0.5f) * side / size - 0.5f, lo = std::floor(at);
+    for (int o = 0; o < 2; ++o) {
+        const int raw = static_cast<int>(lo) + o;
+        w[o] = (raw >= 0 && raw < side) ? (o ? at - lo : 1.0f - (at - lo)) : 0.0f;
+        t[o] = std::min(std::max(raw, 0), side - 1);
+    }
+}
+
+constexpr int kWindow = 32;   // patches a side of an attention window
+// The release's vision_config.layer_types: every fourth layer and the last see the whole picture, the others their window
+// (the GGUF does not say).
+bool full_layer(int l, int layers) { return l % 4 == 3 || l == layers - 1; }
+
+}  // namespace
+
+bool GlimmerVision::use_gpu(size_t spare_bytes, float out_eps, std::string& why) {
+    if (!loaded_) { why = "not loaded"; return false; }
+    Impl& m = *impl_;
+    m.out_eps = out_eps;
+    VisionDims d;
+    d.width = m.n_embd; d.ff = m.n_ff; d.heads = m.n_head; d.layers = m.n_layers; d.merge = m.merge_size;
+    d.proj_hidden = m.mm0.n_out; d.out = m.proj_dim; d.eps = m.eps; d.out_eps = out_eps;
+    const int max_patches = kGpuTokens * m.merge_size * m.merge_size;
+    const size_t need = VisionGpu::bytes(d, max_patches);
+    if (need > spare_bytes) {
+        why = "needs " + std::to_string(need >> 20) + " MiB of device memory, " + std::to_string(spare_bytes >> 20) + " MiB are free";
+        return false;
+    }
+    auto gpu = VisionGpu::create(d, max_patches, why);
+    if (!gpu) return false;
     const int n_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
-
-    // Bilinear resize to S x S and normalize with (x/255 - mean) / std
-    std::vector<float> pix(static_cast<size_t>(3) * S * S);
-    for (int y = 0; y < S; ++y) {
-        const float sy = (static_cast<float>(y) + 0.5f) * static_cast<float>(img_h) / static_cast<float>(S) - 0.5f;
-        const int y0 = std::max(0, std::min(img_h - 1, static_cast<int>(std::floor(sy))));
-        const int y1 = std::min(img_h - 1, y0 + 1);
-        const float fy = std::max(0.0f, std::min(1.0f, sy - static_cast<float>(y0)));
-        for (int x = 0; x < S; ++x) {
-            const float sx = (static_cast<float>(x) + 0.5f) * static_cast<float>(img_w) / static_cast<float>(S) - 0.5f;
-            const int x0 = std::max(0, std::min(img_w - 1, static_cast<int>(std::floor(sx))));
-            const int x1 = std::min(img_w - 1, x0 + 1);
-            const float fx = std::max(0.0f, std::min(1.0f, sx - static_cast<float>(x0)));
-            for (int c = 0; c < 3; ++c) {
-                const float v00 = raw[(y0 * img_w + x0) * 3 + c];
-                const float v01 = raw[(y0 * img_w + x1) * 3 + c];
-                const float v10 = raw[(y1 * img_w + x0) * 3 + c];
-                const float v11 = raw[(y1 * img_w + x1) * 3 + c];
-                const float v0 = v00 + (v01 - v00) * fx;
-                const float v1 = v10 + (v11 - v10) * fx;
-                const float v = (v0 + (v1 - v0) * fy) / 255.0f;
-                pix[(static_cast<size_t>(c) * S + y) * S + x] = (v - impl_->mean[c]) / impl_->std_v[c];
+    auto half = [&](const RawTensor& t) {
+        std::vector<uint16_t> h(static_cast<size_t>(t.n_out) * t.n_in);
+        parallel_rows(t.n_out, n_threads, [&](int a, int b) {
+            std::vector<float> row(static_cast<size_t>(t.n_in));
+            for (int r = a; r < b; ++r) {
+                row_to_f32(t.type, t.data + static_cast<size_t>(r) * t.row_bytes, row.data(), t.n_in);
+                for (int i = 0; i < t.n_in; ++i) h[static_cast<size_t>(r) * t.n_in + i] = f32_to_f16(row[static_cast<size_t>(i)]);
             }
-        }
+        });
+        return h;
+    };
+    auto vec = [&](const RawTensor& t) { return to_f32(t, static_cast<size_t>(t.n_in)); };
+    for (int l = 0; l < m.n_layers; ++l) {
+        const auto& w = m.layers[static_cast<size_t>(l)];
+        VisionLayerHost h;
+        h.q = half(w.q_w); h.k = half(w.k_w); h.v = half(w.v_w); h.o = half(w.out_w); h.up = half(w.ffn_up_w); h.down = half(w.ffn_down_w);
+        h.qb = vec(w.q_b); h.kb = vec(w.k_b); h.vb = vec(w.v_b); h.ob = vec(w.out_b); h.upb = vec(w.ffn_up_b); h.downb = vec(w.ffn_down_b);
+        h.ln1w = vec(w.ln1_w); h.ln1b = vec(w.ln1_b); h.ln2w = vec(w.ln2_w); h.ln2b = vec(w.ln2_b);
+        if (!gpu->set_layer(l, h, why)) return false;
     }
-    stbi_image_free(raw);
-
-    // Patch embedding: [n_patches, H]
-    const int patch_k = 3 * P * P;
-    const float* pw0 = reinterpret_cast<const float*>(impl_->patch_w0.data);
-    const float* pw1 = impl_->patch_w1.data ? reinterpret_cast<const float*>(impl_->patch_w1.data) : nullptr;
-    std::vector<float> x(static_cast<size_t>(n_patches) * H, 0.0f);
-    std::vector<float> patch_buf(static_cast<size_t>(patch_k));
-
-    for (int py = 0; py < grid; ++py) {
-        for (int px = 0; px < grid; ++px) {
-            const int pid = py * grid + px;
-            for (int c = 0; c < 3; ++c) {
-                for (int dy = 0; dy < P; ++dy) {
-                    const size_t src = (static_cast<size_t>(c) * S + (py * P + dy)) * S + (px * P);
-                    std::memcpy(patch_buf.data() + (c * P + dy) * P, pix.data() + src, P * sizeof(float));
-                }
-            }
-            float* dst = x.data() + static_cast<size_t>(pid) * H;
-            for (int h = 0; h < H; ++h) {
-                const float* w0 = pw0 + static_cast<size_t>(h) * patch_k;
-                float acc = 0.0f;
-                for (int k = 0; k < patch_k; ++k) acc += w0[k] * patch_buf[k];
-                if (pw1) {
-                    const float* w1 = pw1 + static_cast<size_t>(h) * patch_k;
-                    for (int k = 0; k < patch_k; ++k) acc += w1[k] * patch_buf[k];
-                }
-                dst[h] = acc;
-            }
-        }
-    }
-
-    // Add learned position embeddings (bilinearly interpolated from 32x32 if grid != 32)
-    const int pos_n = impl_->pos_embd.n_out;
-    const int pos_g = static_cast<int>(std::round(std::sqrt(static_cast<double>(pos_n))));
-    const float* pe = reinterpret_cast<const float*>(impl_->pos_embd.data);
-    for (int py = 0; py < grid; ++py) {
-        const float sy = (static_cast<float>(py) + 0.5f) * static_cast<float>(pos_g) / static_cast<float>(grid) - 0.5f;
-        const int y0 = std::max(0, std::min(pos_g - 1, static_cast<int>(std::floor(sy))));
-        const int y1 = std::min(pos_g - 1, y0 + 1);
-        const float fy = std::max(0.0f, std::min(1.0f, sy - static_cast<float>(y0)));
-        for (int px = 0; px < grid; ++px) {
-            const float sx = (static_cast<float>(px) + 0.5f) * static_cast<float>(pos_g) / static_cast<float>(grid) - 0.5f;
-            const int x0 = std::max(0, std::min(pos_g - 1, static_cast<int>(std::floor(sx))));
-            const int x1 = std::min(pos_g - 1, x0 + 1);
-            const float fx = std::max(0.0f, std::min(1.0f, sx - static_cast<float>(x0)));
-            const float* p00 = pe + static_cast<size_t>(y0 * pos_g + x0) * H;
-            const float* p01 = pe + static_cast<size_t>(y0 * pos_g + x1) * H;
-            const float* p10 = pe + static_cast<size_t>(y1 * pos_g + x0) * H;
-            const float* p11 = pe + static_cast<size_t>(y1 * pos_g + x1) * H;
-            float* dst = x.data() + static_cast<size_t>(py * grid + px) * H;
-            for (int h = 0; h < H; ++h) {
-                const float v0 = p00[h] + (p01[h] - p00[h]) * fx;
-                const float v1 = p10[h] + (p11[h] - p10[h]) * fx;
-                dst[h] += v0 + (v1 - v0) * fy;
-            }
-        }
-    }
-
-    // Pre-LN
-    std::vector<float> norm(static_cast<size_t>(n_patches) * H);
-    std::vector<float> q(static_cast<size_t>(n_patches) * H);
-    std::vector<float> k(static_cast<size_t>(n_patches) * H);
-    std::vector<float> v(static_cast<size_t>(n_patches) * H);
-    std::vector<float> attn_out(static_cast<size_t>(n_patches) * H);
-    std::vector<float> branch(static_cast<size_t>(n_patches) * H);
-    std::vector<float> ffn(static_cast<size_t>(n_patches) * I);
-
-    layer_norm_batch(x.data(), reinterpret_cast<const float*>(impl_->pre_ln_w.data),
-                     reinterpret_cast<const float*>(impl_->pre_ln_b.data),
-                     x.data(), n_patches, H, impl_->eps);
-
-    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-    for (int l = 0; l < impl_->n_layers; ++l) {
-        const auto& lw = impl_->layers[l];
-        layer_norm_batch(x.data(), reinterpret_cast<const float*>(lw.ln1_w.data),
-                         reinterpret_cast<const float*>(lw.ln1_b.data),
-                         norm.data(), n_patches, H, impl_->eps);
-        linear_batch(lw.q_w, reinterpret_cast<const float*>(lw.q_b.data), norm.data(), q.data(), n_patches, n_threads);
-        linear_batch(lw.k_w, reinterpret_cast<const float*>(lw.k_b.data), norm.data(), k.data(), n_patches, n_threads);
-        linear_batch(lw.v_w, reinterpret_cast<const float*>(lw.v_b.data), norm.data(), v.data(), n_patches, n_threads);
-
-        // 2D RoPE (rope_base=10000): first half of head_dim uses 1-indexed width pos, second half uses height pos.
-        const int half_d = head_dim >> 1;
-        const int qtr_d = half_d >> 1;
-        auto apply_rope_2d = [&](float* buf) {
-            for (int t = 0; t < n_patches; ++t) {
-                const float pos_w = static_cast<float>((t % grid) + 1);
-                const float pos_h = static_cast<float>((t / grid) + 1);
-                for (int hd = 0; hd < n_head; ++hd) {
-                    float* vptr = buf + static_cast<size_t>(t) * H + hd * head_dim;
-                    for (int i = 0; i < qtr_d; ++i) {
-                        const float freq = std::pow(10000.0f, -static_cast<float>(2 * i) / static_cast<float>(half_d));
-                        const float aw = pos_w * freq;
-                        const float cw = std::cos(aw), sw = std::sin(aw);
-                        const float x0 = vptr[2 * i], x1 = vptr[2 * i + 1];
-                        vptr[2 * i]     = x0 * cw - x1 * sw;
-                        vptr[2 * i + 1] = x0 * sw + x1 * cw;
-
-                        const float ah = pos_h * freq;
-                        const float ch = std::cos(ah), sh = std::sin(ah);
-                        const float y0 = vptr[half_d + 2 * i], y1 = vptr[half_d + 2 * i + 1];
-                        vptr[half_d + 2 * i]     = y0 * ch - y1 * sh;
-                        vptr[half_d + 2 * i + 1] = y0 * sh + y1 * ch;
-                    }
-                }
-            }
-        };
-        apply_rope_2d(q.data());
-        apply_rope_2d(k.data());
-
-        // Multi-head bidirectional self-attention
-        std::vector<std::thread> pool;
-        const int heads_per = std::max(1, (n_head + n_threads - 1) / n_threads);
-        for (int th = 0; th < n_threads; ++th) {
-            const int h0 = th * heads_per;
-            const int h1 = std::min(n_head, h0 + heads_per);
-            if (h0 >= h1) break;
-            pool.emplace_back([&, h0, h1]() {
-                std::vector<float> scores(static_cast<size_t>(n_patches));
-                for (int hd = h0; hd < h1; ++hd) {
-                    const int d0 = hd * head_dim;
-                    for (int t = 0; t < n_patches; ++t) {
-                        const float* qt = q.data() + static_cast<size_t>(t) * H + d0;
-                        float mx = -1e30f;
-                        for (int s = 0; s < n_patches; ++s) {
-                            const float* ks = k.data() + static_cast<size_t>(s) * H + d0;
-                            float dot = 0.0f;
-                            for (int d = 0; d < head_dim; ++d) dot += qt[d] * ks[d];
-                            dot *= attn_scale;
-                            scores[s] = dot;
-                            if (dot > mx) mx = dot;
-                        }
-                        float sum = 0.0f;
-                        for (int s = 0; s < n_patches; ++s) {
-                            scores[s] = std::exp(scores[s] - mx);
-                            sum += scores[s];
-                        }
-                        const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
-                        float* ot = attn_out.data() + static_cast<size_t>(t) * H + d0;
-                        for (int d = 0; d < head_dim; ++d) ot[d] = 0.0f;
-                        for (int s = 0; s < n_patches; ++s) {
-                            const float w = scores[s] * inv;
-                            const float* vs = v.data() + static_cast<size_t>(s) * H + d0;
-                            for (int d = 0; d < head_dim; ++d) ot[d] += w * vs[d];
-                        }
-                    }
-                }
-            });
-        }
-        for (auto& th : pool) th.join();
-
-        linear_batch(lw.out_w, reinterpret_cast<const float*>(lw.out_b.data), attn_out.data(), branch.data(), n_patches, n_threads);
-        for (size_t i = 0; i < x.size(); ++i) x[i] += branch[i];
-
-        layer_norm_batch(x.data(), reinterpret_cast<const float*>(lw.ln2_w.data),
-                         reinterpret_cast<const float*>(lw.ln2_b.data),
-                         norm.data(), n_patches, H, impl_->eps);
-        linear_batch(lw.ffn_up_w, reinterpret_cast<const float*>(lw.ffn_up_b.data), norm.data(), ffn.data(), n_patches, n_threads);
-        for (float& val : ffn) val = gelu_f32(val);
-        linear_batch(lw.ffn_down_w, reinterpret_cast<const float*>(lw.ffn_down_b.data), ffn.data(), branch.data(), n_patches, n_threads);
-        for (size_t i = 0; i < x.size(); ++i) x[i] += branch[i];
-    }
-
-    // Post-LN
-    layer_norm_batch(x.data(), reinterpret_cast<const float*>(impl_->post_ln_w.data),
-                     reinterpret_cast<const float*>(impl_->post_ln_b.data),
-                     x.data(), n_patches, H, impl_->eps);
-
-    // 2x2 pixel-shuffle downsample -> [nx * ny, H * 4] CHANNEL-OUTER: out[c*(ds*ds)+s]
-    const int nx = grid / M;
-    const int ny = grid / M;
-    const int n_tok = nx * ny;
-    const int mm = M * M;
-    const int merged_dim = mm * H;
-    std::vector<float> merged(static_cast<size_t>(n_tok) * merged_dim);
-    for (int my = 0; my < ny; ++my) {
-        for (int mx = 0; mx < nx; ++mx) {
-            float* dst = merged.data() + static_cast<size_t>(my * nx + mx) * merged_dim;
-            int s = 0;
-            for (int dy = 0; dy < M; ++dy) {
-                for (int dx = 0; dx < M; ++dx) {
-                    const float* src = x.data() + static_cast<size_t>((my * M + dy) * grid + (mx * M + dx)) * H;
-                    for (int c = 0; c < H; ++c) {
-                        dst[c * mm + s] = src[c];
-                    }
-                    ++s;
-                }
-            }
-        }
-    }
-
-    // Projector: mm.0 (GELU) -> mm.1 (GELU) -> mm.2
-    std::vector<float> h0(static_cast<size_t>(n_tok) * impl_->mm0.n_out);
-    std::vector<float> h1(static_cast<size_t>(n_tok) * impl_->mm1.n_out);
-    out.n_tokens = n_tok;
-    out.nx = nx;
-    out.ny = ny;
-    out.proj_dim = impl_->mm2.n_out;
-    out.emb.resize(static_cast<size_t>(n_tok) * out.proj_dim);
-
-    linear_batch(impl_->mm0, nullptr, merged.data(), h0.data(), n_tok, n_threads);
-    for (float& val : h0) val = gelu_f32(val);
-    linear_batch(impl_->mm1, nullptr, h0.data(), h1.data(), n_tok, n_threads);
-    for (float& val : h1) val = gelu_f32(val);
-    linear_batch(impl_->mm2, nullptr, h1.data(), out.emb.data(), n_tok, n_threads);
+    if (!gpu->set_tail(vec(m.post_ln_w), vec(m.post_ln_b), half(m.mm0), half(m.mm1), half(m.mm2), why)) return false;
+    m.gpu = std::move(gpu);
+    m.layers.clear();                     // the card has them: give the file's memory back
+    m.tensors.clear();
+    std::vector<uint8_t>().swap(m.file_buf);
     return true;
 }
 
-} // namespace strata::glimmer
+bool GlimmerVision::on_gpu() const { return impl_->gpu != nullptr; }
+
+int GlimmerVision::max_tokens() const { return on_gpu() ? kGpuTokens : kCpuTokens; }
+
+bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImageResult& out, std::string& err) const {
+    if (!loaded_) { err = "vision encoder not loaded"; return false; }
+    const Impl& m = *impl_;
+    int img_w = 0, img_h = 0, img_c = 0;
+    std::unique_ptr<unsigned char, decltype(&stbi_image_free)> raw(stbi_load(image_path.c_str(), &img_w, &img_h, &img_c, 3), &stbi_image_free);
+    if (!raw || img_w < 1 || img_h < 1) { err = "failed to decode image: " + image_path; return false; }
+
+    const int P = m.patch_size, H = m.n_embd, I = m.n_ff, n_head = m.n_head, head_dim = H / n_head, M = m.merge_size;
+    const int n_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    int rows = 0, cols = 0;
+    plan_cells(img_w, img_h, P * M, max_tokens(), rows, cols);
+    const int gh = rows * M, gw = cols * M, n_patches = gh * gw, S_h = gh * P, S_w = gw * P;
+
+    // resize, the width first
+    std::vector<uint8_t> px(raw.get(), raw.get() + static_cast<size_t>(img_w) * img_h * 3);
+    raw.reset();
+    if (S_w != img_w) {
+        std::vector<uint8_t> t(static_cast<size_t>(S_w) * img_h * 3);
+        resize_axis(px.data(), t.data(), img_w, S_w, img_h, 3, static_cast<size_t>(img_w) * 3, static_cast<size_t>(S_w) * 3, n_threads);
+        px.swap(t);
+    }
+    if (S_h != img_h) {
+        std::vector<uint8_t> t(static_cast<size_t>(S_w) * S_h * 3);
+        resize_axis(px.data(), t.data(), img_h, S_h, S_w, static_cast<size_t>(S_w) * 3, 3, 3, n_threads);
+        px.swap(t);
+    }
+
+    // the patches in window order
+    std::vector<int32_t> order;
+    std::vector<int> wins;
+    order.reserve(static_cast<size_t>(n_patches));
+    for (int wy = 0; wy < gh; wy += kWindow)
+        for (int wx = 0; wx < gw; wx += kWindow) {
+            const int y1 = std::min(gh, wy + kWindow), x1 = std::min(gw, wx + kWindow);
+            for (int y = wy; y < y1; ++y)
+                for (int x = wx; x < x1; ++x) order.push_back(y * gw + x);
+            wins.push_back((y1 - wy) * (x1 - wx));
+        }
+
+    // patch embedding + position + LayerNorm
+    const int patch_k = 3 * P * P;
+    const int pos_g = static_cast<int>(std::lround(std::sqrt(static_cast<double>(m.pos_embd.n_out))));
+    std::vector<float> x(static_cast<size_t>(n_patches) * H);
+    parallel_rows(n_patches, n_threads, [&](int a, int b) {
+        std::vector<float> patch(static_cast<size_t>(patch_k)), e(static_cast<size_t>(H));
+        for (int i = a; i < b; ++i) {
+            const int r = order[static_cast<size_t>(i)], py = r / gw, pxl = r % gw;
+            for (int c = 0; c < 3; ++c)
+                for (int y = 0; y < P; ++y)
+                    for (int k = 0; k < P; ++k)
+                        patch[static_cast<size_t>((c * P + y) * P + k)] =
+                            (px[(static_cast<size_t>(py * P + y) * S_w + pxl * P + k) * 3 + c] / 255.0f - m.mean[c]) / m.std_v[c];
+            // The release reads the table for raster patch r at (r / gh, r % gh) of a gw x gh grid.
+            int ta[2], tb[2];
+            float wa[2], wb[2];
+            taps(r / gh, gw, pos_g, ta, wa);
+            taps(r % gh, gh, pos_g, tb, wb);
+            for (int h = 0; h < H; ++h)
+                e[static_cast<size_t>(h)] = dot_row(0, reinterpret_cast<const uint8_t*>(m.patch.data() + static_cast<size_t>(h) * patch_k),
+                                                    patch.data(), patch_k);
+            for (int u = 0; u < 2; ++u)
+                for (int v = 0; v < 2; ++v) {
+                    const float w = wa[u] * wb[v];
+                    const float* t = m.pos.data() + static_cast<size_t>(ta[u] * pos_g + tb[v]) * H;
+                    for (int h = 0; h < H; ++h) e[static_cast<size_t>(h)] += w * t[h];
+                }
+            layer_norm_batch(e.data(), m.pre_w.data(), m.pre_b.data(), x.data() + static_cast<size_t>(i) * H, 1, H, m.eps);
+        }
+    });
+
+    const int n_tok = rows * cols;
+    out.n_tokens = n_tok;
+    out.nx = cols;
+    out.ny = rows;
+    out.proj_dim = m.proj_dim;
+    out.emb.resize(static_cast<size_t>(n_tok) * m.proj_dim);
+    if (m.gpu) {
+        std::vector<char> full(static_cast<size_t>(m.n_layers));
+        for (int l = 0; l < m.n_layers; ++l) full[static_cast<size_t>(l)] = full_layer(l, m.n_layers);
+        return m.gpu->run(x.data(), order, wins, full, gh, gw, out.emb.data(), err);
+    }
+
+    const size_t cells = static_cast<size_t>(n_patches) * H;
+    std::vector<float> norm(cells), q(cells), k(cells), v(cells), attn_out(cells), branch(cells), ffn(static_cast<size_t>(n_patches) * I);
+    auto f32 = [](const RawTensor& t) { return reinterpret_cast<const float*>(t.data); };
+    auto ln = [&](const RawTensor& w, const RawTensor& b, const std::vector<float>& src, std::vector<float>& dst) {
+        parallel_rows(n_patches, n_threads, [&](int a, int e) {
+            layer_norm_batch(src.data() + static_cast<size_t>(a) * H, f32(w), f32(b), dst.data() + static_cast<size_t>(a) * H, e - a, H, m.eps);
+        });
+    };
+    auto gelu = [&](std::vector<float>& t) {
+        parallel_rows(static_cast<int>(t.size() / 1024), n_threads, [&](int a, int e) {
+            for (size_t i = static_cast<size_t>(a) * 1024; i < static_cast<size_t>(e) * 1024; ++i) t[i] = gelu_f32(t[i]);
+        });
+        for (size_t i = t.size() / 1024 * 1024; i < t.size(); ++i) t[i] = gelu_f32(t[i]);
+    };
+    // 2D rotary: a head's first half turns by the column + 1, its second by the row + 1 (the GGUF keeps the pairs adjacent)
+    const int half_d = head_dim / 2, qtr_d = half_d / 2;
+    std::vector<float> freq(static_cast<size_t>(qtr_d));
+    for (int i = 0; i < qtr_d; ++i) freq[static_cast<size_t>(i)] = std::pow(10000.0f, -static_cast<float>(2 * i) / half_d);
+    auto rope = [&](std::vector<float>& t) {
+        parallel_rows(n_patches, n_threads, [&](int a, int e) {
+            std::vector<float> cs(static_cast<size_t>(half_d)), sn(static_cast<size_t>(half_d));
+            for (int i = a; i < e; ++i) {
+                const int r = order[static_cast<size_t>(i)];
+                for (int p = 0; p < half_d; ++p) {
+                    const float ang = static_cast<float>((p < qtr_d ? r % gw : r / gw) + 1) * freq[static_cast<size_t>(p % qtr_d)];
+                    cs[static_cast<size_t>(p)] = std::cos(ang);
+                    sn[static_cast<size_t>(p)] = std::sin(ang);
+                }
+                for (int hd = 0; hd < n_head; ++hd) {
+                    float* w = t.data() + static_cast<size_t>(i) * H + hd * head_dim;
+                    for (int p = 0; p < half_d; ++p) {
+                        const float x0 = w[2 * p], x1 = w[2 * p + 1];
+                        w[2 * p] = x0 * cs[static_cast<size_t>(p)] - x1 * sn[static_cast<size_t>(p)];
+                        w[2 * p + 1] = x0 * sn[static_cast<size_t>(p)] + x1 * cs[static_cast<size_t>(p)];
+                    }
+                }
+            }
+        });
+    };
+    const std::vector<int> whole{n_patches};
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    for (int l = 0; l < m.n_layers; ++l) {
+        const auto& lw = m.layers[static_cast<size_t>(l)];
+        ln(lw.ln1_w, lw.ln1_b, x, norm);
+        linear_batch(lw.q_w, f32(lw.q_b), norm.data(), q.data(), n_patches, n_threads);
+        linear_batch(lw.k_w, f32(lw.k_b), norm.data(), k.data(), n_patches, n_threads);
+        linear_batch(lw.v_w, f32(lw.v_b), norm.data(), v.data(), n_patches, n_threads);
+        rope(q);
+        rope(k);
+        int first = 0;
+        for (const int len : full_layer(l, m.n_layers) ? whole : wins) {
+            parallel_rows(len, n_threads, [&](int a, int e) {
+                std::vector<float> scores(static_cast<size_t>(len));
+                for (int t = first + a; t < first + e; ++t)
+                    for (int hd = 0; hd < n_head; ++hd) {
+                        const size_t d0 = static_cast<size_t>(hd) * head_dim;
+                        const uint8_t* qt = reinterpret_cast<const uint8_t*>(q.data() + static_cast<size_t>(t) * H + d0);
+                        float mx = -1e30f, sum = 0.0f;
+                        for (int s = 0; s < len; ++s) {
+                            scores[static_cast<size_t>(s)] = attn_scale * dot_row(0, qt, k.data() + static_cast<size_t>(first + s) * H + d0, head_dim);
+                            mx = std::max(mx, scores[static_cast<size_t>(s)]);
+                        }
+                        for (float& s : scores) sum += (s = std::exp(s - mx));
+                        float* ot = attn_out.data() + static_cast<size_t>(t) * H + d0;
+                        std::fill(ot, ot + head_dim, 0.0f);
+                        for (int s = 0; s < len; ++s) {
+                            const float w = scores[static_cast<size_t>(s)] / sum;
+                            const float* vs = v.data() + static_cast<size_t>(first + s) * H + d0;
+                            for (int d = 0; d < head_dim; ++d) ot[d] += w * vs[d];
+                        }
+                    }
+            });
+            first += len;
+        }
+        linear_batch(lw.out_w, f32(lw.out_b), attn_out.data(), branch.data(), n_patches, n_threads);
+        for (size_t i = 0; i < cells; ++i) x[i] += branch[i];
+        ln(lw.ln2_w, lw.ln2_b, x, norm);
+        linear_batch(lw.ffn_up_w, f32(lw.ffn_up_b), norm.data(), ffn.data(), n_patches, n_threads);
+        gelu(ffn);
+        linear_batch(lw.ffn_down_w, f32(lw.ffn_down_b), ffn.data(), branch.data(), n_patches, n_threads);
+        for (size_t i = 0; i < cells; ++i) x[i] += branch[i];
+    }
+    ln(m.post_ln_w, m.post_ln_b, x, norm);
+
+    // the merge x merge squares, channel first, in raster order
+    const int mm = M * M, merged_dim = mm * H;
+    std::vector<float> merged(static_cast<size_t>(n_tok) * merged_dim);
+    for (int i = 0; i < n_patches; ++i) {
+        const int r = order[static_cast<size_t>(i)], py = r / gw, pxl = r % gw;
+        float* dst = merged.data() + static_cast<size_t>(py / M * cols + pxl / M) * merged_dim + (py % M) * M + pxl % M;
+        const float* src = norm.data() + static_cast<size_t>(i) * H;
+        for (int c = 0; c < H; ++c) dst[c * mm] = src[c];
+    }
+    std::vector<float> h0(static_cast<size_t>(n_tok) * m.mm0.n_out), h1(static_cast<size_t>(n_tok) * m.mm1.n_out);
+    linear_batch(m.mm0, nullptr, merged.data(), h0.data(), n_tok, n_threads);
+    gelu(h0);
+    linear_batch(m.mm1, nullptr, h0.data(), h1.data(), n_tok, n_threads);
+    gelu(h1);
+    linear_batch(m.mm2, nullptr, h1.data(), out.emb.data(), n_tok, n_threads);
+    for (int t = 0; t < n_tok; ++t) {   // the text model's embeddings enter at RMS 1, and so do the picture's
+        float* e = out.emb.data() + static_cast<size_t>(t) * m.proj_dim;
+        double sum = 0.0;
+        for (int i = 0; i < m.proj_dim; ++i) sum += static_cast<double>(e[i]) * e[i];
+        const float inv = 1.0f / std::sqrt(static_cast<float>(sum / m.proj_dim) + m.out_eps);
+        for (int i = 0; i < m.proj_dim; ++i) e[i] *= inv;
+    }
+    return true;
+}
+
+}  // namespace strata::glimmer

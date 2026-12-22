@@ -32,6 +32,7 @@ import jinja2
 import json
 import os
 import queue
+import shutil
 import re
 import subprocess
 import sys
@@ -692,8 +693,11 @@ class StrataEngine:
         self.progress = None
         self.prefill_tok_s_mean = None
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        head = f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        if isinstance(embeddings, ImageFiles):           # the engine reads the pictures itself
+            head += "".join(f" image={p}" for p in embeddings)
+        elif embeddings:
+            head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}"
         try:
             self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
             self.proc.stdin.flush()
@@ -1080,6 +1084,39 @@ class Vision:
             self.proc.wait(timeout=10)
         except Exception:
             self.proc.kill()
+
+
+class ImageFiles(tuple):
+    """The picture files of one request, for an engine that reads them itself (EngineVision)."""
+
+
+class EngineVision:
+    """Images for an engine that holds the vision encoder itself (strata-glimmer --mmproj: INFO vision_reader): each
+    picture is written to a file named by its content, and the request's GEN line names the files (image=PATH)."""
+
+    owed = False                                         # it borrows no GPU memory (see Vision)
+
+    def __init__(self, max_tokens: int):
+        self.max_tokens = max_tokens                     # the most context positions one picture takes
+        self.dir = Path(tempfile.mkdtemp(prefix="strata-images-"))
+        self.lock = threading.Lock()
+        self.files: dict[str, Path] = {}
+
+    def save(self, source: str) -> Path:
+        data = Vision.normalize(Vision.load(source))
+        key = hashlib.sha256(data).hexdigest()[:32]
+        with self.lock:
+            path = self.files.pop(key, None)
+            if path is None:
+                path = self.dir / f"{key}.img"
+                path.write_bytes(data)
+            self.files[key] = path                       # the newest last
+            while len(self.files) > 256:
+                self.files.pop(next(iter(self.files))).unlink(missing_ok=True)
+        return path
+
+    def close(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
 
 
 def vision_footprint(vcfg: dict, env: dict, cache_file: Path, gpu: int) -> tuple[int, int] | None:
@@ -1610,7 +1647,14 @@ class Service:
         ids = self.tok.encode(prompt, parse_special=True)
         self.embeddings.path = None
         images = images_of(messages)
-        if images:
+        image_room = 0                                   # context positions the pictures take beyond the ids
+        if images and isinstance(self.vision, EngineVision):
+            # Muse Glimmer's template writes one <|patch|> per picture and breaks up the marker inside texts
+            if ids.count(self.tok.encode("<|patch|>", parse_special=True)[0]) != len(images):
+                raise ValueError("the prompt and its images do not match")
+            self.embeddings.path = ImageFiles(self.vision.save(src) for src in images)
+            image_room = len(images) * (self.vision.max_tokens + 1)
+        elif images:
             if self.vision is None:
                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
                                  "'vision'), so it cannot read images")
@@ -1647,7 +1691,7 @@ class Service:
                 for path, _ in encoded:
                     f.write(path.read_bytes())
             self.embeddings.path = combined
-        room = self.engine.max_context - CTX_SLACK - len(ids)
+        room = self.engine.max_context - CTX_SLACK - len(ids) - image_room
         if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
             if room < 1:
                 raise ValueError(f"prompt ({len(ids)} tokens) leaves no room to answer in the context "
@@ -1956,7 +2000,7 @@ class Service:
             finish = "disconnect"
             raise
         finally:
-            if emb:
+            if emb and not isinstance(emb, ImageFiles):
                 Path(emb).unlink(missing_ok=True)
             with self.status_lock:
                 if counted:
@@ -3209,6 +3253,8 @@ def main() -> int:
             print(f"[maya] layer split across GPUs {gpu_list(cfg)} ({cfg.get('layer_split') or 'auto'})", flush=True)
         engine = StrataEngine(cfg["exe"], engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env)
         warn_tight_ram(engine.info.get("arena_mib"))
+        if vision is None and not on_demand and engine.info.get("vision_reader") and engine.info.get("image_tokens"):
+            vision = EngineVision(int(engine.info["image_tokens"]))
         if on_demand:
             lent = int(engine.info.get("vision_lend") or 0)
             if lent > 0:

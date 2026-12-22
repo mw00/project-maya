@@ -352,6 +352,7 @@ struct GlimmerEngine::Impl {
     std::string mmproj_path;
     bool mmproj_keep_ram = true;
     std::unique_ptr<GlimmerVision> vision;
+    std::vector<std::pair<std::string, VisionImageResult>> images;   // encoded pictures by file name, oldest first
     static constexpr int kMaxChunk = 2048;
     static_assert(kMaxChunk <= kernels::kSwaRingSlack, "a prompt chunk must fit in the sliding-window ring slack");
     static constexpr int kMaxDraft = 16;
@@ -428,8 +429,6 @@ struct GlimmerEngine::Impl {
             if (!vision->load(mmproj_path, verr)) {
                 throw std::runtime_error("Failed to load --mmproj: " + verr);
             }
-            std::fprintf(stderr, "[glimmer] vision mmproj loaded on CPU/RAM: %s (image_size=%d, proj_dim=%d)\n",
-                         mmproj_path.c_str(), vision->image_size(), vision->proj_dim());
         }
         model.load(target_gguf, draft_gguf, gpus);
         if (const char* e = std::getenv("GLIMMER_DRAFT_ROWS")) verify_rows = std::max(2, std::min(kMaxDraft, std::atoi(e)));
@@ -598,6 +597,24 @@ struct GlimmerEngine::Impl {
         h_emb.resize(static_cast<size_t>(kMaxChunk) * H);
         h_logits.resize(cfg.vocab_size);
         h_ids.resize(kMaxDraft);
+        if (vision) place_vision();
+    }
+
+    // The image encoder goes on card 0 when the model, its caches at their full size and a margin leave it room; GLIMMER_VISION
+    // =cpu or =gpu (no margin) decides otherwise.
+    void place_vision() {
+        const char* want = std::getenv("GLIMMER_VISION");
+        const bool cpu = want && std::string(want) == "cpu", gpu = want && std::string(want) == "gpu";
+        size_t avail = 0, total = 0;
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        GLIMMER_CUDA_CHECK(cudaMemGetInfo(&avail, &total));
+        size_t held = gpu ? 0 : size_t(1) << 30;
+        for (const auto& b : ws[0].vmm_k) held += b.reserved_bytes - b.mapped_bytes;
+        for (const auto& b : ws[0].vmm_v) held += b.reserved_bytes - b.mapped_bytes;
+        std::string why = "GLIMMER_VISION=cpu";
+        const bool on = !cpu && vision->use_gpu(avail > held ? avail - held : 0, model.cfg.rms_eps, why);
+        std::fprintf(stderr, "[glimmer] image encoder on the %s%s%s, up to %d tokens a picture: %s\n", on ? "GPU" : "CPU",
+                     on ? "" : " - ", on ? "" : why.c_str(), vision->max_tokens(), mmproj_path.c_str());
     }
 
     ~Impl() {
@@ -1630,6 +1647,19 @@ std::string GlimmerEngine::load_control_vectors(const CvecOptions& o) {
     return std::string(o.project ? "project:" : "add:") + std::to_string(first) + "-" + std::to_string(last);
 }
 
+void GlimmerEngine::set_cvec(bool on) {
+    if (!strata::kernels::cvec().loaded() || strata::kernels::cvec_enabled() == on) return;
+    strata::kernels::cvec_set_enabled(on);
+    impl_->cached_prompt.clear();   // its K/V rows were computed with the other setting
+}
+
+int GlimmerEngine::max_image_tokens() const {
+    if (!impl_->vision || !impl_->vision->loaded()) return 0;
+    return impl_->vision->max_tokens();
+}
+
+bool GlimmerEngine::vision_on_gpu() const { return impl_->vision && impl_->vision->on_gpu(); }
+
 bool GlimmerEngine::has_mmproj() const { return !impl_->mmproj_path.empty(); }
 const std::string& GlimmerEngine::mmproj_path() const { return impl_->mmproj_path; }
 
@@ -1639,8 +1669,21 @@ bool GlimmerEngine::encode_and_ingest_image(const std::string& image_path, int p
         err = "no_mmproj";
         return false;
     }
-    VisionImageResult res;
-    if (!impl_->vision->encode_image_file(image_path, res, err)) return false;
+    // A conversation sends its pictures again with every turn: keep the last few. The caller names a file by its content.
+    auto& kept = impl_->images;
+    auto it = std::find_if(kept.begin(), kept.end(), [&](const auto& e) { return e.first == image_path; });
+    if (it == kept.end()) {
+        VisionImageResult fresh;
+        if (!impl_->vision->encode_image_file(image_path, fresh, err)) return false;
+        if (kept.size() >= 8) kept.erase(kept.begin());
+        kept.emplace_back(image_path, std::move(fresh));
+        it = kept.end() - 1;
+    }
+    const VisionImageResult& res = it->second;
+    if (pos0 + res.n_tokens > impl_->max_ctx) {
+        err = "the image does not fit in the context";
+        return false;
+    }
     if (res.proj_dim != impl_->model.cfg.n_embd) {
         err = "mmproj proj_dim mismatch: got " + std::to_string(res.proj_dim) +
               " expected " + std::to_string(impl_->model.cfg.n_embd);
@@ -1699,10 +1742,7 @@ std::vector<int32_t> GlimmerEngine::generate(
         throw std::runtime_error("Prompt + max_tokens exceeds max_context");
     }
     impl_->ensure_kv_mapped(start_pos + n_prompt + max_tokens);
-    if (strata::kernels::cvec().loaded() && strata::kernels::cvec_enabled() != opts.cvec) {
-        strata::kernels::cvec_set_enabled(opts.cvec);
-        impl_->cached_prompt.clear();   // its K/V rows were computed with the other setting
-    }
+    set_cvec(opts.cvec);
 
     int cached = 0;
     if (pos0_override < 0 && reuse_prefix && !impl_->cached_prompt.empty()) {

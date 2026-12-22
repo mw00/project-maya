@@ -202,6 +202,57 @@ class ImageMarkers(unittest.TestCase):
             svc.embeddings.path.unlink(missing_ok=True)
 
 
+class EngineImages(unittest.TestCase):
+    """An engine with its own vision encoder gets the pictures as files: image=PATH on the GEN line."""
+
+    SRC = ("{%- for m in messages -%}{%- if m.content is string -%}{{ m.content }}{%- else -%}{%- for p in m.content -%}"
+           "{%- if p.type == 'image' -%}<|patch|>{%- else -%}{{ p.text | replace('<|', '< |') }}{%- endif -%}"
+           "{%- endfor -%}{%- endif -%}{%- endfor -%}")
+    PNG = "data:image/png;base64,iVBORw0KGgo="
+
+    def service(self, d):
+        from serve.server import EngineVision
+        p = Path(d) / "chat_template.jinja"
+        p.write_text(self.SRC, encoding="utf-8")
+        tok = ByteTokenizer()
+        real = tok.encode
+        tok.encode = lambda t, parse_special=False: [i for n, part in enumerate(t.split("<|patch|>")) for i in
+                                                     ([9999] if n else []) + real(part, parse_special=parse_special)] \
+            if parse_special else real(t, parse_special=False)
+        svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(p), vision=EngineVision(100))
+        self.addCleanup(svc.vision.close)
+        return svc
+
+    def test_files_and_room(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            svc = self.service(d)
+            text = {"type": "text", "text": "a literal <|patch|> stays text"}
+            image = {"type": "image", "source": self.PNG}
+            plain, _, room0 = svc.prepare([{"role": "user", "content": [text]}], None, {})
+            self.assertIsNone(svc.embeddings.path)
+            ids, _, room = svc.prepare([{"role": "user", "content": [text, image, image]}], None, {})
+            self.assertEqual(ids.count(9999), 2)
+            files = svc.embeddings.path
+            self.assertEqual((len(files), files[0]), (2, files[1]))        # one picture sent twice: one file
+            self.assertTrue(files[0].read_bytes().startswith(b"\x89PNG"))
+            self.assertEqual(room0 - room, len(ids) - len(plain) + 2 * 101)
+
+    def test_generate_line(self):
+        import io
+        import queue
+        from serve.server import ImageFiles, StrataEngine
+        e = StrataEngine.__new__(StrataEngine)
+        e.multi, e.can_stop, e.lines = 0, False, queue.Queue()
+        e.proc = type("P", (), {"stdin": io.StringIO()})()
+        for line in ("T 7", "DONE 1 3 1.0 1.0 stop 0 0 0"):
+            e.lines.put(line)
+        got = list(e.generate([1, 2], 5, {}, threading.Event(), embeddings=ImageFiles([Path("/x/a.img"), Path("/x/b.img")])))
+        self.assertEqual(got, [7])
+        line = e.proc.stdin.getvalue()
+        self.assertTrue(line.startswith("GEN 5") and line.endswith(" image=/x/a.img image=/x/b.img 1,2\n"), line)
+
+
 class GlmThinkingLevels(unittest.TestCase):
     """GLM-5.x's template knows reasoning_effort low / high and is "Max" otherwise (no effort given included), and it
     always opens <think>: the server's levels map onto low / high / max, and thinking off closes the think block."""

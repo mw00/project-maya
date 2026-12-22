@@ -58,7 +58,12 @@ public:
     VramParts vram_parts(int dev) const;
     // Loads and switches on a control vector; call it before the first request. Returns "project:1-51" or the like.
     std::string load_control_vectors(const CvecOptions& o);
+    // Switches the loaded control vector for what follows; a change drops the cached prompt. generate() calls it with its
+    // options; a caller that fills the K/V cache itself first (images) calls it before that.
+    void set_cvec(bool on);
+    bool vision_on_gpu() const;
     bool has_mmproj() const;
+    int max_image_tokens() const;   // the most tokens one image takes (0 without --mmproj)
     const std::string& mmproj_path() const;
 
     // Prefill token IDs into the target KV cache starting at pos0 (no generation).

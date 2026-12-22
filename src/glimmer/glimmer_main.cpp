@@ -327,7 +327,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus, const st
     print_vram_lines(engine, gpus);
     if (!cvec.empty()) std::printf("INFO cvec=%s\n", cvec.c_str());
     if (engine.has_mmproj()) {
-        std::printf("INFO images=1 vision_reader=cpu\n");
+        std::printf("INFO images=1 vision_reader=%s image_tokens=%d\n", engine.vision_on_gpu() ? "gpu" : "cpu", engine.max_image_tokens());
     }
     std::printf("READY %d stop\n", capacity);
     std::fflush(stdout);
@@ -464,7 +464,10 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus, const st
         RunStats stats;
         std::vector<int32_t> gen_ids = r.ids;
         int gen_pos0 = r.pos0_override;
+        double image_ms = 0.0;   // reading the pictures and the text before the last of them
         if (!r.images.empty()) {
+            const auto t_img = std::chrono::steady_clock::now();
+            engine.set_cvec(r.smp.cvec);
             if (!engine.has_mmproj()) {
                 std::printf("ERR no_mmproj\n");
                 std::fflush(stdout);
@@ -517,6 +520,14 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus, const st
             }
             gen_ids = std::move(seg);
             gen_pos0 = cur_pos;
+            image_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_img).count();
+            const int room = capacity - gen_pos0 - static_cast<int>(gen_ids.size());
+            if (room < 1) {
+                std::printf("ERR the prompt and its images leave no room to answer in %d context positions\n", capacity);
+                std::fflush(stdout);
+                continue;
+            }
+            r.max_new = std::min(r.max_new, room);
         }
         engine.generate(gen_ids, r.max_new, r.smp, r.images.empty() && r.cache_prompt, stats,
             [&](const std::vector<int32_t>& delta) -> bool {
@@ -533,7 +544,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus, const st
             }, gen_pos0);
 
         const char* finish = cancelled ? "cancel" : (hit_eos ? "stop" : "length");
-        const double prompt_ms = stats.pp_s * 1000.0;
+        const double prompt_ms = stats.pp_s * 1000.0 + image_ms;
         const double decode_ms = stats.decode_s * 1000.0;
         std::printf("DONE %lld %d %.1f %.1f %s 0 0 0\n",
                     produced, static_cast<int>(r.ids.size()), prompt_ms, decode_ms, finish);
