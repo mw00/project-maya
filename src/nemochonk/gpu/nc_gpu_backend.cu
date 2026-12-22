@@ -13686,10 +13686,14 @@ __global__ void indexer_topk_slots_kernel(const float * __restrict__ scores, int
                 s_prefix = s_gt_count;
                 s_gt_count += inc;
             }
+            if (lane < 8) { s_warp_cnt[lane] = inc - wt; }
         }
         __syncthreads();
         if (is_gt) {
-            sel_s[s_prefix + s_warp_cnt[warp] + w_off] = (int32_t) i;
+            const uint32_t pos = s_prefix + s_warp_cnt[warp] + w_off;
+            if (pos < (uint32_t) n_sel) {
+                sel_s[pos] = (int32_t) i;
+            }
         }
         __syncthreads();
     }
@@ -13719,6 +13723,7 @@ __global__ void indexer_topk_slots_kernel(const float * __restrict__ scores, int
                 s_prefix = s_eq_count;
                 s_eq_count += inc;
             }
+            if (lane < 8) { s_warp_cnt[lane] = inc - wt; }
         }
         __syncthreads();
         if (is_eq) {
@@ -29674,15 +29679,14 @@ class cuda_backend final : public backend {
                     launch_gemm(w, l.wgate, w.x, (int) E_, w.gate, (int) sh.gdp_v, T, false, d.stream);
                     launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, G_loc, T, false, d.stream);
                     launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (sh.g_n * R_), T, false, d.stream);
-                    for (int j = 0; j < nspan; ++j) {
-                        const PackedSpan & sp = spans[j];
-                        auto & gs = sp.st->gdp[(size_t) l.gdp_index * (size_t) tp_n_ + (size_t) di];
-                        float * qkv_s   = w.qkv   + (size_t) sp.row0 * (size_t) ch_loc;
-                        float * conv_s  = w.conv  + (size_t) sp.row0 * (size_t) ch_loc;
-                        float * decay_s = w.decay + (size_t) sp.row0 * (size_t) G_loc;
-                        float * beta_s  = w.beta  + (size_t) sp.row0 * (size_t) (sh.g_n * R_);
-                        float * o_s     = w.o_all + (size_t) sp.row0 * (size_t) sh.gdp_v;
-                        if (K_ == 128 && Vh_ <= 64) {
+                    if (K_ == 128 && Vh_ <= 64) {
+                        // Two-pass over spans: w.gdp_wy may alias w.qkv, so every span must finish reading
+                        // w.qkv in gdp_conv_batch_* before any span's gdp_wy_mat_* overwrites it.
+                        for (int j = 0; j < nspan; ++j) {
+                            const PackedSpan & sp = spans[j];
+                            auto & gs = sp.st->gdp[(size_t) l.gdp_index * (size_t) tp_n_ + (size_t) di];
+                            float * qkv_s  = w.qkv  + (size_t) sp.row0 * (size_t) ch_loc;
+                            float * conv_s = w.conv + (size_t) sp.row0 * (size_t) ch_loc;
                             if (sp.n > 16) {
                                 const int ch_work = ((ch_loc & 3) == 0) ? (ch_loc >> 2) : ch_loc;
                                 gdp_conv_batch_pf_kernel<<<dim3((unsigned) grid_for(ch_work, 256), (unsigned) grid_for(sp.n, 32), 1u), 256, 0, d.stream>>>(
@@ -29692,6 +29696,14 @@ class cuda_backend final : public backend {
                                     qkv_s, l.ssm_conv_w, gs.conv_hist, conv_s, ch_loc, sp.n, nullptr);
                             }
                             NCCK(cudaGetLastError());
+                        }
+                        for (int j = 0; j < nspan; ++j) {
+                            const PackedSpan & sp = spans[j];
+                            auto & gs = sp.st->gdp[(size_t) l.gdp_index * (size_t) tp_n_ + (size_t) di];
+                            float * conv_s  = w.conv  + (size_t) sp.row0 * (size_t) ch_loc;
+                            float * decay_s = w.decay + (size_t) sp.row0 * (size_t) G_loc;
+                            float * beta_s  = w.beta  + (size_t) sp.row0 * (size_t) (sh.g_n * R_);
+                            float * o_s     = w.o_all + (size_t) sp.row0 * (size_t) sh.gdp_v;
                             const int nch_tot = (sp.n + kGdpWyCT - 1) / kGdpWyCT;
 #if !defined(MAYA_USE_SYCL)
                             const bool use_tc      = (gdp_wy_mode_ == 2 && w.has_wmma);
@@ -29778,7 +29790,16 @@ class cuda_backend final : public backend {
                                     conv_s, decay_s, beta_s, l.ssm_a, l.ssm_dt, gs.s, o_s,
                                     G_loc, (int) Vh_, sp.n, nullptr, pre_norm);
                             }
-                        } else {
+                        }
+                    } else {
+                        for (int j = 0; j < nspan; ++j) {
+                            const PackedSpan & sp = spans[j];
+                            auto & gs = sp.st->gdp[(size_t) l.gdp_index * (size_t) tp_n_ + (size_t) di];
+                            float * qkv_s   = w.qkv   + (size_t) sp.row0 * (size_t) ch_loc;
+                            float * conv_s  = w.conv  + (size_t) sp.row0 * (size_t) ch_loc;
+                            float * decay_s = w.decay + (size_t) sp.row0 * (size_t) G_loc;
+                            float * beta_s  = w.beta  + (size_t) sp.row0 * (size_t) (sh.g_n * R_);
+                            float * o_s     = w.o_all + (size_t) sp.row0 * (size_t) sh.gdp_v;
                             const size_t smem = (size_t) (Vh_ * K_ + K_ + K_ + 32) * sizeof(float);
                             for (int t = 0; t < sp.n; ++t) {
                                 gdp_conv_kernel<<<grid_for(ch_loc, 256), 256, 0, d.stream>>>(
@@ -32425,6 +32446,8 @@ class cuda_backend final : public backend {
                 const int64_t rblks = kv_stream_on_ ? seal4_blocks_for(kv_res_) : 0;
                 seal4_assign_aux(kv.seal4, kv.k, kv.v, kv.hd_k, kv.hd_v, kv.seal4_aux, 1, (int) D_, rblks);
                 seal4_reset(kv.seal4, nullptr);
+                // Ensure legacy stream 0 zero/reset completes before non-blocking device streams use this slot.
+                NCCK(cudaStreamSynchronize(0));
             }
         };
         if (tp_) {
@@ -41464,7 +41487,7 @@ class cuda_backend final : public backend {
                 }
                 NCCK(cudaGetLastError());
             } else {
-            quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (L_ >> 5), 8), (unsigned) T, 1u), 32, 0, st>>>(
+            quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (L_ >> 5), 8), (unsigned) T, 1u), 256, 0, st>>>(
                 w.latent, (int) L_, w.xq, w.xd, (int) L_);
             NCCK(cudaGetLastError());
             nc_moe_up_grouped(w.has_wmma, T, l.ffn_up_exps.type, l.ffn_up_exps.d, nullptr, l.ffn_up_exps.expert_stride,
