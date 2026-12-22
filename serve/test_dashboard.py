@@ -987,6 +987,60 @@ console.log(JSON.stringify({glm: sv.tierShares(n, {experts: 2000}), none: sv.tie
         self.assertIsNone(got["none"]["diskGb"])                                   # (an engine that reports no bytes: the count alone)
         self.assertEqual((got["full"]["disk"], got["full"]["diskGb"]), (0, 0))
 
+    def test_live_requests_are_a_bar_each_when_several_answer_at_once(self):
+        # The Monitor's Right now (and the sidebar's status): one bar per request in the engine now (live.requests) -
+        # each its own state and figures: reading its prompt, writing with its phase, or waiting for its turn - where
+        # the single live fields switch between the requests when several answer at once (--parallel: in and out)
+        got = self.node("""
+const sb = await import(web + "/sidebar.js");
+const live = {state: "generating", active: 2, queued: 1, tok_s: 15.5, requests: [
+  {id: 4, state: "reading", phase: "reading the prompt", prompt_tokens: 10000, prompt_read: 6144, prompt_total: 10000,
+   prompt_reused: 4096, generated: 0, max_tokens: 32768, elapsed_s: 20, tok_s: null},
+  {id: 5, state: "generating", phase: "thinking", prompt_tokens: 500, prompt_read: 500, prompt_total: 500,
+   prompt_reused: 100, generated: 2177, max_tokens: 32768, elapsed_s: 581.2, tok_s: 4.3},
+  {id: 6, state: "queued", phase: "reading the prompt", prompt_tokens: 8000, prompt_read: null, prompt_total: null,
+   prompt_reused: null, generated: 0, max_tokens: 4096, elapsed_s: 65.4, tok_s: null}]};
+const one = {id: 7, state: "generating", phase: "answering", prompt_tokens: 20, prompt_read: 20, prompt_total: 20,
+  prompt_reused: 0, generated: 40, max_tokens: 100, elapsed_s: 5.2, tok_s: 9};
+st.S.conn = "ok"; st.S.health = {max_context: 32768}; st.S.reload = null; st.S.updateWatch = null;
+st.S.metrics = {live};
+const out = {rows: sv.liveRows(live), plain: sv.liveRows({state: "generating", requests: [one]}),
+             none: sv.liveRows({state: "idle"})};
+out.status = sb.status().text; out.statusPlain = sb.status(true).text;
+// one reading its prompt alone: percentage and detail from its own progress
+st.S.metrics = {live: {state: "reading", active: 1, queued: 0, tok_s: null, requests: [
+  {id: 8, state: "reading", phase: "reading the prompt", prompt_tokens: 10000, prompt_read: 6144, prompt_total: 10000,
+   prompt_reused: 4096, generated: 0, max_tokens: 32768, elapsed_s: 20, tok_s: null}]}};
+out.read = sb.status().text; out.readPlain = sb.status(true).text;
+// only a request waiting for its turn
+st.S.metrics = {live: {state: "idle", active: 0, queued: 1, requests: [{id: 9, state: "queued", elapsed_s: 5}]}};
+out.queued = sb.status().text;
+// an older server: no live.requests, the one status as before
+st.S.metrics = {live: {state: "generating", active: 2, queued: 0, tok_s: 9.5}};
+out.old = sb.status().text;
+st.S.metrics = {live: {state: "idle", active: 0, queued: 0}};
+out.idle = sb.status().text;
+console.log(JSON.stringify(out));""")
+        r = got["rows"]
+        self.assertEqual((r[0]["state"], r[0]["label"], r[0]["tone"], r[0]["detail"]), ("reading", "Reading", "info", "6,144 / 10,000 prompt tokens"))
+        self.assertAlmostEqual(r[0]["pct"], 61.44)
+        self.assertEqual((r[1]["state"], r[1]["label"], r[1]["tone"]), ("generating", "Thinking", "accent"))
+        self.assertEqual(r[1]["detail"], "2,177 tokens · 4.3 tok/s · 9 min 41 s")
+        self.assertAlmostEqual(r[1]["pct"], 100 * 2177 / 32768)
+        self.assertEqual((r[2]["state"], r[2]["label"], r[2]["tone"], r[2]["pct"], r[2]["detail"]),
+                         ("queued", "Waiting", "muted", None, "for its turn · 65 s"))
+        self.assertEqual([x["id"] for x in r], [4, 5, 6])             # (each its own key: the bars keep their order)
+        self.assertEqual(got["plain"][0]["label"], "Answering")
+        self.assertEqual(got["plain"][0]["detail"], "40 tokens · 9.0 tok/s · 5.2 s")
+        self.assertEqual(got["none"], [])                              # (an older server - or idle: no rows)
+        self.assertEqual(got["status"], "Writing · 15.5 tok/s · 2 at once · 1 queued")
+        self.assertEqual(got["statusPlain"], "Writing")
+        self.assertEqual(got["read"], "Reading · 61%")
+        self.assertEqual(got["readPlain"], "Reading")
+        self.assertEqual(got["queued"], "1 queued")
+        self.assertEqual(got["old"], "Writing · 9.5 tok/s · 2 at once")
+        self.assertEqual(got["idle"], "Idle · 32K context")
+
     def test_qwen_file_reads_are_named_for_what_they_count_and_the_ssd_tip_needs_ssd_only_experts(self):
         # Mercury's Monitor, Qwen3.8 UD-IQ2_XS on 1x V100: 13,199 experts in VRAM, 11,377 in pinned RAM, none on the SSD
         # alone - but 8.23 experts a token read from the model file; the card said "From SSD" and advised more RAM

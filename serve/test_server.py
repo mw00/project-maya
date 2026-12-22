@@ -1690,6 +1690,53 @@ class LiveRateBursts(unittest.TestCase):
         live = svc.metrics()["live"]
         self.assertEqual((live["active"], live["writing"]), (3, 2))
 
+    def test_live_requests_lists_each_request_with_its_own_state_and_figures(self):
+        """live.requests: one entry per request in the server now - reading its prompt, generating (its own phase and
+        figures) or queued for its turn - so the Monitor can draw a bar for each instead of one status that switches
+        between the requests when several answer at once (--parallel: reading, writing, reading...).  The server's one
+        state is generating while any request writes, not only while the latest one does."""
+        import collections
+        import serve.server as srv
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.status.update(busy=True)
+        orig, now = srv.time.time, [2000.0]
+        srv.time.time = lambda: now[0]
+        try:
+            a, b, c = RequestStat(), RequestStat(), RequestStat()
+            a.holding, a.arrived, a.started, a.prompt_tokens, a.max_tokens = True, 1980.0, 1980.0, 10000, 32768
+            a.progress = (6144, 10000, 4096, 2000.0)         # its own PP line: 6144 of 10000 read, 4096 reused
+            b.holding, b.arrived, b.started, b.first_token, b.prompt_tokens, b.max_tokens = True, 1999.0, 1999.0, 1999.2, 500, 4096
+            b.generated, b.phase = 160, "thinking"
+            b.samples = collections.deque([(1995.0, 0), (2000.0, 160)])   # 32 tok/s over the last 5 s
+            c.arrived, c.prompt_tokens = 1990.0, 700              # never got the engine: queued for its turn
+            svc.live_requests, svc.current_requests, svc.active, svc.latest_request = [a, b, c], {b}, 2, a
+            live = svc.metrics()["live"]
+            rows = live["requests"]
+            self.assertEqual((live["state"], live["writing"]), ("generating", 1))     # (not "reading": b writes)
+            self.assertEqual([r["state"] for r in rows], ["reading", "generating", "queued"])
+            self.assertEqual((rows[0]["prompt_read"], rows[0]["prompt_total"], rows[0]["prompt_reused"]), (6144, 10000, 4096))
+            self.assertEqual((rows[0]["generated"], rows[0]["tok_s"], rows[0]["elapsed_s"]), (0, None, 20.0))
+            self.assertEqual((rows[1]["phase"], rows[1]["generated"], rows[1]["max_tokens"], rows[1]["tok_s"]), ("thinking", 160, 4096, 32.0))
+            self.assertEqual((rows[2]["generated"], rows[2]["tok_s"], rows[2]["elapsed_s"]), (0, None, 10.0))
+            self.assertEqual(len({r["id"] for r in rows}), 3)            # each its own number (the bars keep their order)
+            # one reading its prompt, nothing writing: the server's state is reading
+            svc.live_requests, svc.current_requests, svc.active = [a], set(), 1
+            self.assertEqual(svc.metrics()["live"]["state"], "reading")
+        finally:
+            srv.time.time = orig
+
+    def test_live_requests_is_empty_once_the_requests_have_gone(self):
+        """live.requests: the bar of a request is there while it runs and gone after it ends (no leak of the list
+        the Monitor's bars come from)."""
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        ids = tok.encode("hi")
+        gen = svc.run(ids, True, None, 4, {}, threading.Event())
+        for kind, _x in gen:
+            pass
+        self.assertEqual(svc.live_requests, [])
+
     def test_no_rate_once_a_request_has_left(self):
         tok = ByteTokenizer()
         svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
@@ -1827,6 +1874,36 @@ class LiveRate(unittest.TestCase):
         self.assertEqual(self.metrics()["live"]["state"], "idle")
         self.assertIsNone(self.metrics()["live"]["tok_s"])
         self.assertEqual(self.svc.current_requests, set(), "a finished request left its live-rate samples behind")
+
+    def test_live_requests_lists_the_bar_while_the_answer_runs(self):
+        """The Monitor's per-request bars: /metrics' live.requests lists the request being answered (its state, the
+        tokens written, its max tokens, its time and rate) while it runs - and nothing after it ends."""
+        body = json.dumps({"model": "m", "max_tokens": self.TOKENS, "temperature": 0,
+                           "messages": [{"role": "user", "content": "hi"}]}).encode()
+        seen, got = threading.Event(), []
+
+        def one():
+            with urllib.request.urlopen(urllib.request.Request(self.base + "/v1/chat/completions", data=body,
+                                                               headers={"Content-Type": "application/json"}),
+                                        timeout=30) as r:
+                r.read()
+            seen.set()
+
+        th = threading.Thread(target=one)
+        th.start()
+        while not seen.is_set():
+            rows = self.metrics()["live"].get("requests") or []
+            if rows and rows[0].get("state") == "generating" and (rows[0].get("generated") or 0) >= 2:
+                got.extend(rows)
+                break
+            time.sleep(0.01)
+        th.join(10)
+        self.assertTrue(got, "no live row with tokens written while the answer ran")
+        row = got[0]
+        self.assertEqual((row["state"], row["max_tokens"]), ("generating", self.TOKENS))
+        self.assertGreater(row["prompt_tokens"], 0)
+        self.assertGreaterEqual(row["elapsed_s"], 0)
+        self.assertEqual(self.metrics()["live"]["requests"], [])        # (gone once it ended)
 
     def test_a_request_without_a_done_keeps_no_engine_counters(self):
         """An engine that dies mid-answer: the previous request's `last` must not become this row's decode rate."""

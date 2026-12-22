@@ -3495,11 +3495,17 @@ def request_spec_off(sampling) -> bool:
     return isinstance(tune, dict) and tune.get("spec") == 1 and not isinstance(tune.get("spec"), bool)
 
 
+_REQ_IDS = itertools.count(1)      # RequestStat.id: a request's own number, oldest first (the Monitor's bars keep their order)
+
+
 class RequestStat:
     """One request's live figures: when its first answer token came (None while it reads the prompt) and its
-    (time, generated) samples over RATE_WINDOW_S for the live decode rate."""
+    (time, generated) samples over RATE_WINDOW_S for the live decode rate.  Also its place on the Monitor's
+    per-request bars (live.requests): holding = it has the engine now (not waiting for its turn or between fair
+    slices), progress = its own prompt read (read, total, reused, ms) from its PP lines."""
 
     def __init__(self):
+        self.id = next(_REQ_IDS)
         self.first_token = None
         self.spec_off = False                           # it asked for no drafting (spec=1)
         self.generated = 0
@@ -3507,6 +3513,9 @@ class RequestStat:
         self.prompt_tokens = 0
         self.started = None
         self.max_tokens = None
+        self.arrived = None                             # when its request came in (it may wait in line a while)
+        self.holding = False                            # it has the engine now (False: queued for its turn, or a slice)
+        self.progress = None                            # its prompt read (read, total, reused, ms) - its own PP lines
         self.base = None                                # (time, generated) at the window's start: the rate counts from it
         self.samples = collections.deque(maxlen=4096)   # the samples inside the window, oldest first
 
@@ -3565,6 +3574,7 @@ class Service:
         self.active = 0                                 # requests with the engine now (several: READY multi=<n>)
         self.current_requests: set[RequestStat] = set()  # the requests decoding now: first token to the end of run()
         self.latest_request: RequestStat | None = None  # the request that last got the engine
+        self.live_requests: list[RequestStat] = []      # every request in the server now (queued, reading or writing)
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
@@ -4603,19 +4613,19 @@ class Service:
         rate = self._tok_s()                            # (first: a live rate above the peak is the peak in `totals`)
         with self.status_lock:
             s = dict(self.status)
-            answering = self.latest_request in self.current_requests
             hist = list(self.history)
             totals = dict(self.totals)
             guard = dict(self.loop_guard_counts, on=bool(self.loop_guard))   # (what the loop guard did since start)
             active = self.active
             writing = len(self.current_requests)        # (of the active ones, those past their prompt)
             spec_off = bool(self.current_requests) and all(r.spec_off for r in self.current_requests)
+            live_reqs = list(self.live_requests)        # (every request in the server now: queued, reading or writing)
         now = time.time()
         progress = getattr(self.engine, "progress", None)
-        if s.get("busy") and not answering:
-            state = "reading"
-        elif s.get("busy"):
-            state = "generating"
+        # generating while any answer is being written, not only while the latest request is: with --parallel the
+        # requests come and go, and the single status used to switch between them (reading, writing, reading...)
+        if s.get("busy"):
+            state = "generating" if writing else "reading"
         else:
             state = "unloaded" if self.unloaded else "idle"
         live = {"state": state, "queued": s.get("queued", 0), "active": active,   # (answering at once: --parallel)
@@ -4633,6 +4643,10 @@ class Service:
             live["prompt_read"], live["prompt_total"] = progress[0], progress[1]
         # the prompt the conversation cache already held (the Monitor's Context bar), from the engine's PP lines
         live["prompt_reused"] = progress[2] if s.get("busy") and progress and len(progress) > 2 else None
+        # one entry per request in the server now (the Monitor's bars): each its own state - reading its prompt,
+        # generating (with its phase) or queued for its turn - and its own figures; the single fields above follow the
+        # latest request and switch between conversations when several answer at once
+        live["requests"] = [self._live_request(r, now) for r in live_reqs]
         engine = {"model": self.model, "model_label": self.model_label, "max_context": self.engine.max_context,
                   "images": self.vision is not None,
                   **dict(getattr(self.engine, "info", {}) or {}), "maya_version": MAYA_VERSION,
@@ -4659,6 +4673,27 @@ class Service:
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now, "reload": reload, "storage": self.storage(),
                 "savings": self.savings.summary() if self.savings is not None else None}
+
+    @staticmethod
+    def _live_request(r: RequestStat, now: float) -> dict:
+        """One live request's entry in /metrics' live.requests: its state - "reading" its prompt, "generating" (its
+        phase: thinking, answering, a tool call) or "queued" for its turn (or between fair slices) - and its own
+        figures: the prompt's progress, the tokens written, its decode rate and its time so far.  None where the
+        engine has not said yet."""
+        if not r.holding:
+            state = "queued"
+        elif r.first_token is None:
+            state = "reading"
+        else:
+            state = "generating"
+        pr = r.progress if isinstance(r.progress, (tuple, list)) and len(r.progress) >= 3 else None
+        since = r.started if r.started is not None else r.arrived
+        return {"id": r.id, "state": state, "phase": r.phase, "prompt_tokens": r.prompt_tokens,
+                "prompt_read": pr[0] if pr else None, "prompt_total": pr[1] if pr else None,
+                "prompt_reused": pr[2] if pr else None,
+                "generated": r.generated, "max_tokens": r.max_tokens,
+                "elapsed_s": round(now - since, 1) if since else None,
+                "tok_s": round(r.tok_s(now), 1) if state == "generating" else None}
 
     def _gpu_map(self, cards):
         """What fills each GPU (serve/gpu_map.py): the engine's VRAM lines and NVML's cards, with the engine's and the
@@ -5833,6 +5868,7 @@ class Service:
             with self.status_lock:
                 mine = dict(self.status)
                 stat.clear()                            # queued again: not decoding, so no part of the live rate
+                stat.holding = False
                 self.active -= 1
                 hold[1] = False
                 self.status["busy"] = self.active > 0
@@ -5857,6 +5893,7 @@ class Service:
                 self.active += 1
                 self.touch_telemetry()
                 hold[1] = True
+                stat.holding = True
                 self.status.update({k: mine[k] for k in ("busy", "phase", "prompt_tokens", "started", "tool", "tail",
                                                          "max_tokens") if k in mine},
                                    generated=len(produced))
@@ -5981,7 +6018,9 @@ class Service:
         counted, my_started, my_first, queued = False, time.time(), None, False
         stat = RequestStat()                            # this request's live figures
         stat.spec_off = request_spec_off(sampling)
+        stat.prompt_tokens, stat.max_tokens, stat.arrived = len(ids), max_new, my_started
         with self.status_lock:
+            self.live_requests.append(stat)             # (the Monitor's per-request bars: from here to its end)
             self.status["queued"] += 1
             queued = True                               # counted as waiting until its turn comes (below, or in finally)
         hold = [False, False]                           # holds the FIFO (fair slices let go of it); counts as active
@@ -6016,6 +6055,7 @@ class Service:
                     stat.started = my_started
                     stat.prompt_tokens = len(ids)
                     stat.max_tokens = max_new
+                    stat.holding = True
                     self.last_request_at = time.time()
                 before = getattr(self.engine, "last", None)
                 last_print = time.time()
@@ -6197,6 +6237,8 @@ class Service:
                             last_print = self._progress(last_print, stat=stat)
                             own = getattr(self.engine, "own_progress", None)   # this request's (multi: not the latest
                             pr = own() if callable(own) else getattr(self.engine, "progress", None)   # of any)
+                            if pr:
+                                stat.progress = pr          # (this request's own prompt read: its Monitor bar)
                             yield "ping", ({"total": pr[1], "cache": pr[2], "processed": pr[0],
                                             "time_ms": round(pr[3])} if pr and len(pr) >= 4 else None)
                             continue
@@ -6531,6 +6573,9 @@ class Service:
             book = None                                 # (the savings' count: after the lock, it writes a file)
             with self.status_lock:
                 self.current_requests.discard(stat)
+                stat.holding = False
+                if stat in self.live_requests:
+                    self.live_requests.remove(stat)
                 if counted:
                     # only this request's DONE counts: same object means no DONE arrived (death, error, disconnect);
                     # over all its engine calls (#1058: a continuation's DONE alone read the whole answer as cached)
@@ -8046,11 +8091,11 @@ def make_handler(svc: Service):
                     return
                 with svc.status_lock:
                     s = dict(svc.status)
-                    answering = svc.latest_request in svc.current_requests
+                    writing = len(svc.current_requests)       # any answer being written (--parallel: several)
                 now = time.time()
                 if s.get("busy"):
                     s["elapsed_s"] = round(now - s["started"], 1)
-                    if answering:
+                    if writing:
                         s["tokens_per_s"] = round(svc._tok_s(), 1)
                         s["tokens_per_s_mean"] = round(svc._tok_s_mean(), 1)
                 s.pop("started", None)

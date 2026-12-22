@@ -101,6 +101,34 @@ export function speculationView(m, now = Date.now() / 1000) {
           short: `${fmt(pct, 0)}%`, detail: offered != null && offered > 0 ? `${fmt(acc)} of ${fmt(offered)} drafted` : ""};
 }
 
+// The requests in the engine now, one bar each (live.requests: the server's per-request live figures): each its own
+// state and numbers - reading its prompt, writing with its phase, or waiting for its turn (queued, or between fair
+// slices).  The server's single live fields follow the latest request, so when several answers run at once (--parallel)
+// they switched between them (reading, writing, reading: in and out); a row per request keeps each bar still.  [] from
+// an older server, or when nothing runs: the caller shows the one status as before.
+export function liveRows(live = {}) {
+  const rows = Array.isArray(live.requests) ? live.requests : [];
+  const took = (s) => (s == null ? "" : s < 90 ? ` · ${fmt(s, s < 10 ? 1 : 0)} s` : ` · ${fmt(Math.floor(s / 60))} min ${fmt(s % 60)} s`);
+  return rows.map((r, i) => {
+    let label, tone = "accent", ptone = "accent", detail = "", pct = null;
+    if (r.state === "reading") {
+      label = "Reading"; tone = ptone = "info";
+      if (r.prompt_total) {
+        pct = (100 * (r.prompt_read || 0)) / r.prompt_total;
+        detail = `${fmt(r.prompt_read || 0)} / ${fmt(r.prompt_total)} prompt tokens`;
+      } else detail = `${fmt(r.prompt_tokens || 0)} prompt tokens`;
+    } else if (r.state === "generating") {
+      const phase = r.phase && r.phase !== "reading the prompt" ? r.phase : "";
+      label = phase ? phase[0].toUpperCase() + phase.slice(1) : "Writing";
+      pct = r.max_tokens ? Math.min(100, (100 * (r.generated || 0)) / r.max_tokens) : null;
+      detail = `${fmt(r.generated || 0)} tokens${r.tok_s != null ? ` · ${fmt(r.tok_s, 1)} tok/s` : ""}${took(r.elapsed_s)}`;
+    } else {                                          // (queued: waiting for its turn, or a fair slice)
+      label = "Waiting"; tone = "muted"; detail = `for its turn${took(r.elapsed_s)}`;
+    }
+    return {id: r.id != null ? r.id : i, state: r.state, label, tone, ptone, pct, detail};
+  });
+}
+
 // "Where the experts live": the experts in VRAM, in RAM and on the SSD only, each with its bytes (the engine's
 // vram_gb / ram_gb / disk_gb; a count alone when an engine reports no bytes)
 export function tierShares(n, eng = {}) {
