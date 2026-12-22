@@ -1038,7 +1038,6 @@ struct Model::Impl {
         const double GB = (double) (1u << 30);
         const size_t kvpos = k::kv_bytes(o.kv_k, o.kv_v, (size_t) g.n_kv);   // a layer's K / V of one position
         const size_t idxpos = (size_t) g.ix_dim * 2;                         // ... and its index key
-        const double reserve = (o.reserve_gb < 0 ? 1.0 : o.reserve_gb) * GB + 1.0 * GB;
         size_t blob_max = 0;
         for (int li = 0; li < g.n_layers; ++li)
             if (g.moe[(size_t) li]) blob_max = std::max(blob_max, blob_estimate(li));
@@ -1076,6 +1075,8 @@ struct Model::Impl {
         auto fits = [&](int ctx, int ring, int slots, std::string* worst) {
             bool ok = true;
             for (size_t di = 0; di < D.size(); ++di) {
+                const double r_gb  = o.reserve_of(di);
+                const double reserve = (r_gb < 0 ? 1.0 : r_gb) * GB + 1.0 * GB;
                 const double need = fixed_of(di, slots) + kv_of(di, ctx, ring) + reserve;
                 if (need > (double) D[di].free0) {
                     ok = false;
@@ -1553,7 +1554,9 @@ struct Model::Impl {
             CK(cudaSetDevice(d.id));
             size_t fr = 0, tot = 0;
             CK(cudaMemGetInfo(&fr, &tot));
-            size_t reserve = (size_t) ((o.reserve_gb < 0 ? 1.0 : o.reserve_gb) * (1u << 30));
+            const size_t di    = (size_t) (&d - D.data());
+            const double r_gb  = o.reserve_of(di);
+            size_t       reserve = (size_t) ((r_gb < 0 ? 1.0 : r_gb) * (1u << 30));
             std::vector<int> moe_layers;
             for (int li : d.layers)
                 if (L[(size_t) li].moe) moe_layers.push_back(li);
@@ -1568,7 +1571,7 @@ struct Model::Impl {
                 for (int li : moe_layers) all += (size_t) g.n_exp * L[(size_t) li].blob;
                 const size_t gain = (size_t) (d.n_slots - kMinSlots) * d.slot_bytes;
                 size_t rfit = reserve;
-                if (o.reserve_gb < 0) {
+                if (r_gb < 0) {
                     rfit = (size_t) 1 << 29;
                     if (vis && vis->device() == d.id) rfit += vis->room_bytes();
                     rfit = std::min(rfit, reserve);
@@ -1586,7 +1589,6 @@ struct Model::Impl {
             // (#1026) ... beside it what this PC's start and requests allocated after the residency before (the default
             // reserve keeps v1.1.73's residency unless the measured figure uses it up)
             {
-                const size_t di = (size_t) (&d - D.data());
                 if (late.gpus.size() != D.size()) late.init("mm3", o.pack, "MAYA_MM3_LATE_FILE", "MAYA_MM3_LATE_MB", D.size());
                 cudaDeviceProp pr{};
                 if (cudaGetDeviceProperties(&pr, d.id) != cudaSuccess) (void) cudaGetLastError();
