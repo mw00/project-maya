@@ -515,33 +515,14 @@ static void* numa_pinned(size_t bytes, const RowLayout* rl = nullptr) {
                                  "doff %zu blob %zu) - interleaved\n", dev, rl->stride, rl->gu, rl->doff, rl->blob);
         }
     }
-    // huge pages only while free 2 MB blocks cover the tier (/proc/buddyinfo, orders 9 and up): otherwise every 2 MB
-    // fault of a MADV_HUGEPAGE region compacts memory on the spot (transparent_hugepage/defrag "madvise") and mostly
+    // huge pages only while free 2 MB blocks cover the tier (glm_helper_link.hpp: huge_free_bytes, /proc/buddyinfo's
+    // orders 9 and up): otherwise every 2 MB fault of a MADV_HUGEPAGE region compacts memory on the spot
+    // (transparent_hugepage/defrag "madvise") and mostly
     // fails - a split's second card, pinning its tier after the first card's had taken most of the RAM and the page
     // cache the rest (0.28 GB left in 2 MB blocks), sat in the kernel for over 10 minutes at ~10 MB/s.  4 KB pages
     // reclaim the cache as they fault in (the CPU lane reads them 6-8% slower than huge ones)
     size_t huge_free = 0;
-    bool huge_known = false;
-    if (FILE* bf = std::fopen("/proc/buddyinfo", "r")) {
-        char line[512];
-        while (std::fgets(line, sizeof line, bf)) {
-            const char* z = std::strstr(line, "zone");
-            if (z == nullptr) continue;
-            z += 4;
-            while (*z == ' ') ++z;
-            while (*z != ' ' && *z != '\0') ++z;   // the zone's name
-            unsigned long long c[16] = {};
-            int k = 0;
-            char* end = nullptr;
-            for (const char* q = z; k < 16; ++k, q = end) {
-                c[k] = std::strtoull(q, &end, 10);
-                if (end == q) break;
-            }
-            for (int o = 9; o < k; ++o) huge_free += (size_t) c[o] << (o + 12);
-            huge_known = true;
-        }
-        std::fclose(bf);
-    }
+    const bool huge_known = maya::core::hlink::huge_free_bytes(huge_free);
     if (!huge_known || huge_free >= bytes + ((size_t) 1 << 30)) madvise(p, bytes, MADV_HUGEPAGE);
     // (the registration faults the pages in, one thread: faulting them from 16 threads first started ~40 s sooner but
     // left fewer huge pages - the CPU lane read its experts 6-8% slower, 2-socket Xeon 6152)

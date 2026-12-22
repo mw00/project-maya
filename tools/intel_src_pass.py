@@ -384,14 +384,14 @@ LINE_PATCH = {
         (44, "#ifndef MAYA_PREFILL_MMQ", "#if 0   // (Intel: src/platform/sycl_glm_prompt_q8.cpp)", True),
     ),
     "src/core/glm_prefill.cu": (   # (the setup's "not built" exit: the Intel build has its own products)
-        (1361, "if (!mmq::built()) {", "if (false) {"),
+        (1373, "if (!mmq::built()) {", "if (false) {"),
         # (--prefill auto: the largest chunk that keeps the minimum prestage slots, as glm-dsa on one GPU - not the
         # largest beside a whole prestage ring; maya_glm_sycl.h, big_chunk)
-        (1592, "if (g_.arch == GlmArch::GlmDsa && n_parts_ == 1 && !ring_set && ring_max > kPreMinSlots)",
+        (1604, "if (g_.arch == GlmArch::GlmDsa && n_parts_ == 1 && !ring_set && ring_max > kPreMinSlots)",
          "if ((g_.arch == GlmArch::GlmDsa || maya::sycl_compat::glm::big_chunk()) && n_parts_ == 1 && !ring_set && "
          "ring_max > kPreMinSlots)"),
         # (the prompt path's CPU lane: off on Linux unless asked - maya_glm_sycl.h, prefill_cpu_on)
-        (3126, "return v == nullptr || std::atoi(v) != 0;", "return maya::sycl_compat::glm::prefill_cpu_on(v);"),
+        (3138, "return v == nullptr || std::atoi(v) != 0;", "return maya::sycl_compat::glm::prefill_cpu_on(v);"),
     ),
     "src/core/glm_prefill_dsa.cu": (   # (the tile products' checks and their clamp: none on Intel)
         (202, "#if defined(MAYA_USE_HIP)", "#if defined(MAYA_GPU_PORTABLE)"),
@@ -517,57 +517,57 @@ LINE_PATCH = {
         (110, "static bool glm_pin_budget(int device, uint64_t& budget, uint64_t& usage) {",
          "static bool glm_pin_budget(int device, uint64_t& budget, uint64_t& usage) { "
          "if (maya::sycl_compat::glm::plain_tier_on()) return false;"),
-        (672, "const cudaError_t e = cudaHostAlloc(p, bytes, flags);",
+        (653, "const cudaError_t e = cudaHostAlloc(p, bytes, flags);",
          "const cudaError_t e = maya::sycl_compat::glm::tier_alloc(p, bytes, flags);"),
-        (677, "cudaFreeHost(p);", "maya::sycl_compat::glm::tier_free(p);"),
+        (658, "cudaFreeHost(p);", "maya::sycl_compat::glm::tier_free(p);"),
         # (a pinned tier in pieces no larger than one held import - maya_glm_held.h, held_piece_mb; 0 where the pages
         #  cannot be held: one block, as before)
-        (2187, ": 0;", ": maya::sycl_compat::glm::held_piece_mb();"),
-        (5849, "cudaFreeHost(R.part(i));", "maya::sycl_compat::glm::tier_free(R.part(i));"),
-        (2463, "RAM tier %.2f GB pinned, %lld slots", "RAM tier %.2f GB held, %lld slots"),
+        (2168, ": 0;", ": maya::sycl_compat::glm::held_piece_mb();"),
+        (5830, "cudaFreeHost(R.part(i));", "maya::sycl_compat::glm::tier_free(R.part(i));"),
+        (2444, "RAM tier %.2f GB pinned, %lld slots", "RAM tier %.2f GB held, %lld slots"),
         # (the drive's look-ahead reads: on by default on Intel, two layers - maya_glm_sycl.h, ahead_default)
-        (2509, 'if (const char* ah = getenv("MAYA_GLM_AHEAD")) F->n_ahead',
+        (2490, 'if (const char* ah = getenv("MAYA_GLM_AHEAD")) F->n_ahead',
          'if (const char* ah = maya::sycl_compat::glm::ahead_default(getenv("MAYA_GLM_AHEAD"))) F->n_ahead'),
         # (the DXGI adapter that is the device: by its name - the Intel device properties carry no LUID)
         (124, "std::memcmp(&desc.AdapterLuid, prop.luid, sizeof prop.luid) == 0",
          "maya::sycl_compat::glm::same_adapter(desc, prop)"),
         (190, "#if defined(MAYA_USE_HIP)", "#if defined(MAYA_USE_SYCL)"),
         # (a disk miss's chunks sent on as they land: the fetch kernel would poll the host for each - off unless asked)
-        (6734, "return v == nullptr || std::atoi(v) != 0;", "return v != nullptr && std::atoi(v) != 0;"),
+        (6715, "return v == nullptr || std::atoi(v) != 0;", "return v != nullptr && std::atoi(v) != 0;"),
         (191, "// no PTX %globaltimer on AMD", "    (void) ns;   // (Intel: no idle link state to keep awake)"),
         (192, "// a wake-up spin needs no exact timing", "#elif defined(MAYA_USE_HIP)"),
-        (9071, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
+        (9052, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
         # (the token path's layer step: the fetch after this wait is the host's - maya_glm_sycl.h, host_gate_fetch)
-        (8218, "gf::moe_wait(md, g.n_embd, s);",
+        (8199, "gf::moe_wait(md, g.n_embd, s);",
          "maya::sycl_compat::glm::host_fetch_hint(md.fetch_src, g.n_exp_used, Ly.blob); gf::moe_wait(md, g.n_embd, s);"),
         # (the prompt's copy stream is named as that: its timed records do not stop the thread -
         #  include/maya/sycl_compat/copy_stream.hpp, MAYA_GLM_INTEL_COPY_RECORDS)
-        (906, "cudaStreamCreateWithFlags(&F->copy, cudaStreamNonBlocking) != cudaSuccess",
+        (887, "cudaStreamCreateWithFlags(&F->copy, cudaStreamNonBlocking) != cudaSuccess",
          "::maya::sycl_compat::copy_stream_attach(&F->copy, "
          "cudaStreamCreateWithFlags(&F->copy, cudaStreamNonBlocking)) != cudaSuccess"),
         # (the expert helper link's RAM tier in pieces, a held block each - maya_glm_sycl.h, link_tier: maya takes one
         #  block of shared memory and registers it, which Level Zero cannot)
-        (2353, "if (maya::core::hlink::wanted()) {",
+        (2334, "if (maya::core::hlink::wanted()) {",
          "if (maya::core::hlink::wanted()) {\n"
          "                    if ((p = maya::sycl_compat::glm::link_tier(R, n)) != nullptr) break;"),
-        (2354, "const size_t bytes = (size_t) n * R.stride;", "", True),
-        (2355, "if ((p = maya::core::hlink::shared_alloc(bytes)) != nullptr &&", "", True),
-        (2356, "cudaHostRegister(p, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) {", "", True),
-        (2357, "R.registered = true;", "", True),
-        (2358, "R.per_part = 0;", "", True),
-        (2359, "break;", "", True),
-        (2360, "}", "", True),
-        (2361, "cudaGetLastError();", "", True),
+        (2335, "const size_t bytes = (size_t) n * R.stride;", "", True),
+        (2336, "if ((p = maya::core::hlink::shared_alloc(bytes)) != nullptr &&", "", True),
+        (2337, "cudaHostRegister(p, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) {", "", True),
+        (2338, "R.registered = true;", "", True),
+        (2339, "R.per_part = 0;", "", True),
+        (2340, "break;", "", True),
+        (2341, "}", "", True),
+        (2342, "cudaGetLastError();", "", True),
     ),
     "src/core/glm_helper_link.cpp": (   # (the link's RAM tier block is held memory with the file the helper program
         #  inherits - maya_glm_held.h, held_shared_malloc: a card under the xe driver cannot read a memory file's
         #  pages by faulting on them)
         (1, "#include \"maya/core/glm_helper_link.hpp\"",
          "#include \"maya/core/glm_helper_link.hpp\"\n#include \"maya/sycl_compat/glm/maya_glm_sycl.h\"", True),
-        (48, "int fd = -1;", "int fd = -1;\n    const char* why = nullptr;"),
-        (49, 'void* p = map_fd("maya-glm-tier", bytes, fd);',
+        (58, "int fd = -1;", "int fd = -1;\n    const char* why = nullptr;"),
+        (59, 'void* p = map_fd("maya-glm-tier", bytes, fd);',
          "void* p = maya::sycl_compat::glm::held_shared_malloc(bytes, maya::sycl_compat::default_queue(), fd, &why);"),
-        (50, "if (p == nullptr) return nullptr;",
+        (60, "if (p == nullptr) return nullptr;",
          "if (p == nullptr) {\n"
          "        std::fprintf(stderr, \"glm helper link: the shared RAM tier could not be held for the card: %s\\n\", why);\n"
          "        return nullptr;\n"
@@ -585,7 +585,7 @@ LINE_PATCH = {
     ),
     "src/core/remote_experts.cpp": (   # (a helper program is told its helper GPU by MAYA_GLM_HELPER_DEVICE of its own:
         #  with the link beside a layer split each part starts one, and the n-th stands on the n-th helper GPU)
-        (1557, "// ---------------------------------------------------------------- the helper in a second program (Linux)",
+        (1560, "// ---------------------------------------------------------------- the helper in a second program (Linux)",
          "// ---------------------------------------------------------------- the helper in a second program (Linux)\n"
          "namespace {\n"
          "// (Intel: the helper links standing in this process.  A program the lead starts inherits its environment, and with\n"
@@ -593,7 +593,7 @@ LINE_PATCH = {
          "// helper GPU.  The count is taken when a program is started and given back when its link closes.)\n"
          "std::atomic<int> g_links_standing{0};\n"
          "}  // namespace", True),
-        (1628, "if (posix_spawn(&pid, exe, nullptr, nullptr, argv.data(), environ) != 0) {",
+        (1631, "if (posix_spawn(&pid, exe, nullptr, nullptr, argv.data(), environ) != 0) {",
          "// (Intel: this link's program is told its helper GPU by MAYA_GLM_HELPER_DEVICE of its own; the lead's other\n"
          "    // settings as they are)\n"
          "    const char* const named = std::getenv(\"MAYA_GLM_HELPER_DEVICE\");\n"
@@ -605,12 +605,12 @@ LINE_PATCH = {
          "    envp.push_back(const_cast<char*>(helper_gpu_line.c_str()));\n"
          "    envp.push_back(nullptr);\n"
          "    if (posix_spawn(&pid, exe, nullptr, nullptr, argv.data(), envp.data()) != 0) {"),
-        (1633, "child_ = (int) pid;",
+        (1636, "child_ = (int) pid;",
          "child_ = (int) pid;\n"
          "    g_links_standing.fetch_add(1);   // (Intel: this program's number is taken until its link closes)"),
-        (1640, 'over %.2f GB of shared RAM tier\\n", exe, child_, gb);',
+        (1643, 'over %.2f GB of shared RAM tier\\n", exe, child_, gb);',
          'over %.2f GB of shared RAM tier, on helper GPU %d\\n", exe, child_, gb, helper_gpu);'),
-        (1801, "child_ = -1;",
+        (1865, "child_ = -1;",
          "if (link_) g_links_standing.fetch_sub(1);   // (Intel: the closed link's number is free again)\n"
          "    child_ = -1;"),
     ),

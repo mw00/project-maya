@@ -974,6 +974,13 @@ if(MAYA_BUILD_TESTS)
   target_include_directories(ds4_node_room_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(ds4_node_room_test PRIVATE maya_warnings Threads::Threads)
   add_test(NAME ds4_node_room_test COMMAND ds4_node_room_test)
+  # the helper link's exchange (src/core/glm_helper_link.cpp): /proc/buddyinfo's free 2 MB blocks read aright, the
+  # exchange made in huge pages where the machine has them, and its two ends' sharing of the pages (host code, no GPU)
+  add_executable(glm_helper_link_test tests/core/glm_helper_link_test.cpp src/core/glm_helper_link.cpp)
+  target_include_directories(glm_helper_link_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(glm_helper_link_test PRIVATE maya_warnings)
+  add_test(NAME glm_helper_link_test COMMAND glm_helper_link_test)
+  set_tests_properties(glm_helper_link_test PROPERTIES TIMEOUT 60)
 endif()
 # maya-ds4's Engram reader: a batch read ahead (a prompt's next part's rows) waits behind the others, every read the
 # file's bytes (src/ds4/ds4_engram_io.hpp; a file in the temp folder, host code only)

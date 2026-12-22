@@ -54,11 +54,13 @@ inline bool staged_on() {
     const char* v = std::getenv("MAYA_GLM_HELPER_STAGED");
     return v != nullptr && std::strcmp(v, "1") == 0;
 }
-// The rows a prompt call's window holds (MAYA_GLM_LINK_PF_WIN, default 8192).  A helper reads an expert named by its
-// tier address (kCapStaged) once a window - every expert's products run in each window of x - so the lead hands such
-// experts over while the call's rows (its tokens by the experts a token routes) fit two windows.  Measured on two
-// B60s and two MI50s with Maya-L: at two windows both halves won (10.9 s and 5.8 s without the setting, 4.0 and 4.25
-// with it); at eight the second card's lost (11.5 s to 22.4), its staging running at 6 GB/s.
+// The rows a prompt call's window holds (MAYA_GLM_LINK_PF_WIN, default 8192).  With MAYA_GLM_HELPER_STAGED the lead
+// hands the tier's experts over while the call's rows (its tokens by the experts a token routes) fit staged_rows_cap:
+// beyond it a prompt is staged on the lead's GPU, as without the setting.  Measured on two B60s and two MI50s with
+// Maya-L: a 2K prompt's halves 4.0 and 4.25 s with the bound, 10.9 and 5.8 s without the setting; an 8K prompt left
+// to the helper (no bound) took card 1's half from 11.5 s to 22.4 s.  A call reads each of its tier experts once (82
+// to 85 experts, 164 to 170 copies, 1 GB a 2K call; none twice), so the bound has no bytes to save: why the helper
+// loses at 8K is not placed (maya-l-staged-2026-12-21, section 8).
 inline int64_t staged_rows_cap() {
     const char* v = std::getenv("MAYA_GLM_LINK_PF_WIN");
     const int w = v != nullptr && std::atoi(v) > 0 ? std::atoi(v) : 8192;
@@ -305,11 +307,21 @@ const std::vector<Block>& blocks();
 Ctl* ctl_alloc(int& fd);
 /// whether [p, p + bytes) lies in one of the shared blocks (the helper program can read it in place)
 bool in_shared(const void* p, size_t bytes);
-/// lead side: the prompt exchange (not in blocks()), in two steps - the memory file first (xchg_create: its fd, -1 on
-/// failure; no page allocated yet, the helper program inherits the fd), then mapped, every page faulted in, once the
-/// helper's answer says it reads it (xchg_map; nullptr on failure).  An exchange nobody reads would be pinned RAM for
-/// nothing: 1 GiB at the default chunk.
+/// of a /proc/buddyinfo text, the bytes in free 2 MB blocks and up: every zone's counts of orders 9 and up, each by
+/// its size
+size_t huge_free_in(const std::string& text);
+/// /proc/buddyinfo read into free_bytes by that rule, false when the file cannot be read
+bool huge_free_bytes(size_t& free_bytes);
+/// of the mapping holding p, the KB in huge pages (/proc/self/smaps), or -1 when it cannot be read
+long huge_mapped_kb(const void* p);
+/// the prompt exchange (not in blocks()), in three steps - the memory file first (xchg_create: its fd, -1 on failure;
+/// no page allocated yet, the helper program inherits the fd); its pages written, once the helper's answer says it
+/// reads it (xchg_map_huge: the helper program's side, which registers the whole block with its card - its pages made
+/// huge as far as the machine gives blocks for, in a bounded wait, the rest left as before; nullptr on failure);
+/// and the lead's mapping of them, populated as ever (xchg_map; nullptr on failure).  An exchange nobody reads would be
+/// pinned RAM for nothing: 1 GiB at the default chunk.
 int xchg_create(size_t bytes);
+void* xchg_map_huge(int fd, size_t bytes);
 void* xchg_map(int fd, size_t bytes);
 /// helper side: [host, host + bytes) is a block this process's GPU reads at its own address `dev` (the block's pages
 /// imported as buffers, not a registration of the host range); device_view: the GPU address standing for host

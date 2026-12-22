@@ -340,17 +340,22 @@ int main(int argc, char** argv) {
             // the prompt exchange (its fd came with the start): for the GPU the lead asked it for (its request's c: bit 0
             // an integrated helper, bit 1 a discrete one; a lead built before it leaves 0: an integrated helper's)
             if (ok && xfd >= 0 && xbytes > 0 && (h.integrated() ? ((c->c & 1) != 0 || c->c == 0) : (c->c & 2) != 0)) {
-                void* p = mmap(nullptr, (size_t) xbytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, xfd, 0);
+                void* p = hl::xchg_map_huge(xfd, (size_t) xbytes);
                 // (registered, not imported: the prompt path's runtime calls take its addresses, which an imported range
-                // the runtime does not know would refuse)
-                if (p != MAP_FAILED && cudaHostRegister(p, (size_t) xbytes, cudaHostRegisterPortable | cudaHostRegisterMapped) !=
+                // the runtime does not know would refuse; in huge pages where the machine had them, glm_helper_link.hpp:
+                // xchg_map_huge - each page the kernel's compaction tries stops this program's queues)
+                if (p != nullptr && cudaHostRegister(p, (size_t) xbytes, cudaHostRegisterPortable | cudaHostRegisterMapped) !=
                                            cudaSuccess) {
                     (void) cudaGetLastError();
                     munmap(p, (size_t) xbytes);
-                    p = MAP_FAILED;
+                    p = nullptr;
                 }
-                if (p != MAP_FAILED) xchg = (uint8_t*) p;
-                else std::fprintf(stderr, "maya-glm-helper: the prompt exchange did not map\n");
+                if (p != nullptr) {
+                    xchg = (uint8_t*) p;
+                    const long kb = hl::huge_mapped_kb(p);
+                    std::fprintf(stderr, "maya-glm-helper: the prompt exchange %.2f GB mapped%s%.2f GB in huge pages\n",
+                                 xbytes / 1073741824.0, kb < 0 ? "" : ", ", kb < 0 ? 0.0 : kb / 1048576.0);
+                } else std::fprintf(stderr, "maya-glm-helper: the prompt exchange did not map\n");
             }
             if (xfd >= 0) ::close(xfd);   // (mapped or not: a mapping holds its own reference to the file)
             xfd = -1;

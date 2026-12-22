@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #ifdef __linux__
 #include <signal.h>
 #include <spawn.h>
@@ -38,6 +39,8 @@ extern char** environ;
 namespace maya::core {
 namespace glmpf {   // glm_prefill_dsa.cu (B14.1: the glm-dsa clamp after MMQ's quantizer, HIP only)
 void mmq_clamp(bool on, void* xq, int64_t rows, int64_t cols, int type, cudaStream_t s);
+// glm_prefill.cu: the linked helper's prompt call profiled (MAYA_GLM_PF_PROF 2: the card's clock stamped on its stream)
+void pf_stamp(unsigned long long* p, int i, cudaStream_t s);
 // glm_prefill.cu: the prompt path's EXL3 lane (a BLAS handle on a stream; one expert's rows)
 void* x3_blas_open(cudaStream_t s);
 void x3_blas_close(void* blas);
@@ -2422,6 +2425,37 @@ size_t GlmExpertHelper::pf_rows16_need() const {
            (size_t) std::max(pf_cap_, 1) * (size_t) n_embd_ * sizeof(float);
 }
 
+namespace {
+// MAYA_GLM_PF_PROF (measure only, 2): a stamp is the card's clock, read by a kernel on a call's stream after each of
+// its stages and printed for a call held a second or more - the stage a held call is held in
+constexpr int kPfStamps = 4 + 8 * 5;
+
+double pf_steady_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// a moment of the steady clock (milliseconds) as HH:MM:SS.mmm in UTC
+void pf_utc_ms(double steady_ms, char* out, size_t n) {
+    const auto when = std::chrono::system_clock::now() + std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                                             std::chrono::duration<double, std::milli>(steady_ms - pf_steady_ms()));
+    const std::time_t ws = std::chrono::system_clock::to_time_t(when);
+    std::tm tm;
+    gmtime_r(&ws, &tm);
+    char hms[12];
+    std::strftime(hms, sizeof hms, "%H:%M:%S", &tm);
+    std::snprintf(out, n, "%s.%03lld", hms,
+                  (long long) (std::chrono::duration_cast<std::chrono::milliseconds>(when.time_since_epoch()).count() % 1000));
+}
+
+int pf_prof_level() {
+    static const int v = [] {
+        const char* e = std::getenv("MAYA_GLM_PF_PROF");
+        return e == nullptr ? 0 : std::atoi(e);
+    }();
+    return v;
+}
+}  // namespace
+
 bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float limit, bool dsa, int T, int K, int n,
                              int rows, int r0, const uint8_t* const* blobs, std::string& err, int slot,
                              const uint8_t* const* staged) {
@@ -2493,12 +2527,39 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
     const int32_t* pos_d = (const int32_t*) pf_at(slot, &hlink::PfLayout::pos, pf_dev_);
     const float* rw_d = (const float*) pf_at(slot, &hlink::PfLayout::rw, pf_dev_);
     const int32_t* rtok_d = (const int32_t*) pf_at(slot, &hlink::PfLayout::rtok, pf_dev_);
+    static unsigned long long* pf_st = nullptr;
+    static unsigned long long pf_st_h[kPfStamps];
+    static double pf_tick_ms = 0.0, pf_tick0_ms = 0.0;   // (a card's clock: its milliseconds, and the host's clock at its zero)
+    if (pf_prof_level() >= 2 && pf_st == nullptr) {
+        void* p = nullptr;
+        if (cudaMalloc(&p, sizeof pf_st_h) == cudaSuccess) pf_st = (unsigned long long*) p;
+        unsigned long long h[3] = {};
+        if (pf_st != nullptr) {
+            glmpf::pf_stamp(pf_st, 0, stream_);   // (the kernel's first launch pays its load: not timed)
+            if (cudaStreamSynchronize(stream_) == cudaSuccess) {
+                const double t0 = pf_steady_ms();
+                glmpf::pf_stamp(pf_st, 1, stream_);
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                glmpf::pf_stamp(pf_st, 2, stream_);
+                if (cudaStreamSynchronize(stream_) == cudaSuccess &&
+                    cudaMemcpy(h, pf_st, sizeof h, cudaMemcpyDeviceToHost) == cudaSuccess && h[2] > h[1]) {
+                    pf_tick_ms = (pf_steady_ms() - t0) / (double) (h[2] - h[1]);
+                    pf_tick0_ms = t0 - (double) h[1] * pf_tick_ms;
+                }
+            }
+        }
+    }
+    const auto pf_stamp = [&](int i) {
+        if (pf_tick_ms > 0.0) glmpf::pf_stamp(pf_st, i, stream_);
+    };
+    pf_stamp(0);
     float* x32 = nullptr;
     if (pf_rows16()) {   // (the products read x by token: the chunk's 16-bit rows widened once, on the call's stream)
         const int64_t nv = (int64_t) T * E;
         x32 = (float*) (pf_scratch_ + pf_scratch_bytes_ - al((size_t) W * E * sizeof(float)));
         gb::f16_to_f32(x_d, x32, nv, stream_);
     }
+    pf_stamp(1);
     int64_t sum = 0;
     // a prompt expert the call names by its tier address (PfForm::KeysAndAddresses): its bytes are this process's
     // mapping of the lead's tier, read into a scratch slot on the stream that runs each of its products
@@ -2556,10 +2617,11 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
         for (int i = 1; i < ns; ++i) cudaEventRecord(sides.done[i - 1], st[i]);
         for (int i = 1; i < ns; ++i) cudaStreamWaitEvent(s, sides.done[i - 1], 0);
     };
-    // MAYA_GLM_PF_PROF=1 (measure only): this call's host enqueue time against its wait, and the experts by rows
-    static const bool pf_prof = std::getenv("MAYA_GLM_PF_PROF") != nullptr && std::atoi(std::getenv("MAYA_GLM_PF_PROF")) != 0;
+    // MAYA_GLM_PF_PROF (measure only): 1 prints a block's sums every 64 calls; 2 prints a line a call as well
+    static const int pf_prof = pf_prof_level();
     static double pp_enq = 0.0, pp_wait = 0.0;
-    static long long pp_calls = 0, pp_hn[8] = {0}, pp_hr[8] = {0};
+    static long long pp_calls = 0, pp_hn[8] = {0}, pp_hr[8] = {0}, pp_tier_copies = 0, pp_tier_bytes = 0;
+    long long tier_copies = 0, tier_bytes = 0;
     const auto pp_t0 = std::chrono::steady_clock::now();
     if (pf_prof)
         for (int q = 0; q < n; ++q) {
@@ -2585,6 +2647,7 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
         out_acc = pf_out_vram_;
     }
     cudaMemsetAsync(out_acc, 0, (size_t) T * E * sizeof(float), s);
+    pf_stamp(2);
     const size_t gu_bytes = mmq::matrix_bytes(gu_type, 2 * (int64_t) nff, E);
     const size_t dn_bytes = mmq::matrix_bytes(d_type, E, nff);
     if (n_staged > 0 && (pf_staged_ == nullptr || gu_bytes > pf_staged_bytes_ || dn_bytes > pf_staged_bytes_)) {
@@ -2706,9 +2769,10 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
     uint8_t* tier_slot[4] = {};   // (a stream's slot: an expert's matrix, read from the tier right before its product)
     for (int i = 0; i < ns; ++i) tier_slot[i] = (uint8_t*) pf_staged_ + (size_t) i * pf_staged_bytes_;
     std::vector<Piece> ps;
-    int bp = 0, j = 0, jr = 0;
+    int bp = 0, j = 0, jr = 0, pf_w = 0;
     for (int a = 0; a < rows;) {
         const int b = std::min(rows, a + W), nr = b - a;
+        const int pf_sb = 4 + 5 * std::min(pf_w++, 7);
         ps.clear();
         for (int at = a; at < b;) {
             const int take = std::min(cnts[j] - jr, b - at);
@@ -2725,6 +2789,7 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
         if (fused && fmode == 1) {
             fused_run(ps, a, true);
             gb::moe_combine_add(OUTP, r0 + a, r0 + a, r0 + b, pos_d, rw_d, T, K, E, out_acc, s);
+            pf_stamp(pf_sb + 4);
             a = b;
             if (bp + n + 2 > NB) {   // (the tables are reused from their start)
                 if (!check(cudaStreamSynchronize(s), "prompt window", err, device_)) return false;
@@ -2736,6 +2801,7 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
 #endif
         mmq::quantize(x32 != nullptr ? x32 : x_d, rtok_d + a, Xq, gu_type, E, E, nr, s);
         glmpf::mmq_clamp(dsa, Xq, nr, E, gu_type, s);
+        pf_stamp(pf_sb);
         bool done = false;
 #if defined(MAYA_USE_HIP) && defined(MAYA_HIP_PREFILL_DOT)
         if (dot && held(ps)) {
@@ -2750,7 +2816,11 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
             for (const auto& pc : ps) {
                 const int si = pi % ns;
                 const uint8_t* tier = staged != nullptr ? staged[(size_t) pc.j] : nullptr;
-                if (tier != nullptr) cudaMemcpyAsync(tier_slot[si], tier, gu_bytes, cudaMemcpyHostToDevice, st[si]);
+                if (tier != nullptr) {
+                    cudaMemcpyAsync(tier_slot[si], tier, gu_bytes, cudaMemcpyHostToDevice, st[si]);
+                    ++tier_copies;
+                    tier_bytes += (long long) gu_bytes;
+                }
                 mmq::Product P;
                 P.w = tier != nullptr ? tier_slot[si] : dev_of[(size_t) pc.j];
                 P.type = gu_type;
@@ -2770,6 +2840,7 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
             }
             fan_in();
         }
+        pf_stamp(pf_sb + 1);
         gb::swiglu_rows(GU, GU, nr, nff, limit, s, 2 * nff);
 #if defined(MAYA_HIP_PREFILL_FUSED)
         if (fused) {   // (mode 2: H rounded as the fused gate/up writes it, the down in one launch)
@@ -2779,6 +2850,7 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
 #endif
         if (!fused) mmq::quantize(GU, nullptr, Hq, d_type, nff, 2 * (int64_t) nff, nr, s);
         if (!fused) glmpf::mmq_clamp(dsa, Hq, nr, nff, d_type, s);
+        pf_stamp(pf_sb + 2);
         done = false;
 #if defined(MAYA_USE_HIP) && defined(MAYA_HIP_PREFILL_DOT)
         if (dot && held(ps)) {
@@ -2794,7 +2866,11 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
                 if (fused) break;
                 const int si = pi % ns;
                 const uint8_t* tier = staged != nullptr ? staged[(size_t) pc.j] : nullptr;
-                if (tier != nullptr) cudaMemcpyAsync(tier_slot[si], tier + down_off, dn_bytes, cudaMemcpyHostToDevice, st[si]);
+                if (tier != nullptr) {
+                    cudaMemcpyAsync(tier_slot[si], tier + down_off, dn_bytes, cudaMemcpyHostToDevice, st[si]);
+                    ++tier_copies;
+                    tier_bytes += (long long) dn_bytes;
+                }
                 mmq::Product D;
                 D.w = (tier != nullptr ? tier_slot[si] : dev_of[(size_t) pc.j]) + down_off;
                 D.type = d_type;
@@ -2814,7 +2890,9 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
             }
             fan_in();
         }
+        pf_stamp(pf_sb + 3);
         gb::moe_combine_add(OUTP, r0 + a, r0 + a, r0 + b, pos_d, rw_d, T, K, E, out_acc, s);
+        pf_stamp(pf_sb + 4);
         a = b;
         if (2 * (bp + n + 2) > 2 * (hlink::kPfMaxExperts + 8192)) {   // (the bounds table is reused from its start)
             if (!check(cudaStreamSynchronize(s), "prompt window", err, device_)) return false;
@@ -2830,18 +2908,61 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
         else
             cudaMemcpyAsync(out_d, out_acc, (size_t) T * E * sizeof(float), cudaMemcpyDeviceToDevice, s);
     }
+    pf_stamp(3);
     const auto pp_t1 = std::chrono::steady_clock::now();
     if (!check(cudaStreamSynchronize(s), "prompt layer", err, device_)) return false;
     if (pf_prof) {
-        pp_enq += std::chrono::duration<double, std::milli>(pp_t1 - pp_t0).count();
-        pp_wait += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pp_t1).count();
+        const double enq_ms = std::chrono::duration<double, std::milli>(pp_t1 - pp_t0).count();
+        const double wait_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pp_t1).count();
+        const double call_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pp_t0).count();
+        pp_enq += enq_ms;
+        pp_wait += wait_ms;
+        pp_tier_copies += tier_copies;
+        pp_tier_bytes += tier_bytes;
+        // (a prompt's big calls, and every call held for a second or more: its own line, what it was given and its times)
+        if (pf_prof >= 2 || T >= 4096 || wait_ms >= 1000.0) {
+            const auto wn = std::chrono::system_clock::now();
+            const std::time_t ws = std::chrono::system_clock::to_time_t(wn);
+            std::tm tm;
+            gmtime_r(&ws, &tm);
+            char at[16];
+            std::strftime(at, sizeof at, "%H:%M:%S", &tm);
+            std::fprintf(stderr,
+                         "maya-glm-helper pf prof call %s.%03d (UTC): T %d, %d experts (%d from the tier: %lld copies, %.2f GB), "
+                         "%d rows, the call %.0f ms (its enqueue %.1f, the wait for its last stream %.0f)\n",
+                         at, (int) (std::chrono::duration_cast<std::chrono::milliseconds>(wn.time_since_epoch()).count() % 1000),
+                         T, n, n_staged, tier_copies, (double) tier_bytes / 1e9, rows, call_ms, enq_ms, wait_ms);
+        }
+        // (a call held a second or more: the card's clock after each of its stages, and when its first kernel ran)
+        if (pf_st != nullptr && pf_tick_ms > 0.0 && call_ms >= 1000.0 &&
+            cudaMemcpy(pf_st_h, pf_st, sizeof pf_st_h, cudaMemcpyDeviceToHost) == cudaSuccess) {
+            const unsigned long long first = pf_st_h[0], last = pf_st_h[3];
+            const unsigned long long nw = (unsigned long long) std::max(0, std::min(pf_w, 8));
+            const auto ms = [&](unsigned long long a, unsigned long long b) { return (double) (b - a) * pf_tick_ms; };
+            char at0[16];
+            pf_utc_ms(pf_tick0_ms + (double) first * pf_tick_ms, at0, sizeof at0);
+            std::fprintf(stderr, "maya-glm-helper pf prof stamps %s (UTC): the widen %.0f", at0, ms(first, pf_st_h[1]));
+            unsigned long long at = pf_st_h[2];
+            for (unsigned long long k = 0; k < nw; ++k) {
+                const unsigned long long* w = pf_st_h + 4 + 5 * k;
+                std::fprintf(stderr, " | window %llu: its x %.0f, gate/up %.0f, its h %.0f, down %.0f, combine %.0f", k + 1,
+                             ms(at, w[0]), ms(w[0], w[1]), ms(w[1], w[2]), ms(w[2], w[3]), ms(w[3], w[4]));
+                at = w[4];
+            }
+            std::fprintf(stderr, " | the out %.0f ms (the stamps' span %.0f of the call's %.0f; its enqueue %.0f)\n", ms(at, last),
+                         ms(first, last), call_ms, enq_ms);
+        }
         if (++pp_calls % 64 == 0) {
-            std::fprintf(stderr, "maya-glm-helper pf prof: %lld calls (T %d), enqueue %.0f ms, wait %.0f ms | experts/rows by "
+            std::fprintf(stderr, "maya-glm-helper pf prof: %lld calls (T %d), enqueue %.0f ms, wait %.0f ms, from the tier "
+                                 "%lld copies %.2f GB | experts/rows by "
                                  "rows 0: %lld | 1-4: %lld/%lld | 5-8: %lld/%lld | 9-16: %lld/%lld | 17-32: %lld/%lld | "
-                                 "33-64: %lld/%lld | 65-128: %lld/%lld | more: %lld/%lld\n", pp_calls, T, pp_enq, pp_wait,
-                         pp_hn[0], pp_hn[1], pp_hr[1], pp_hn[2], pp_hr[2], pp_hn[3], pp_hr[3], pp_hn[4], pp_hr[4],
-                         pp_hn[5], pp_hr[5], pp_hn[6], pp_hr[6], pp_hn[7], pp_hr[7]);
+                                 "33-64: %lld/%lld | 65-128: %lld/%lld | more: %lld/%lld\n",
+                         pp_calls, T, pp_enq, pp_wait, pp_tier_copies, (double) pp_tier_bytes / 1e9, pp_hn[0], pp_hn[1],
+                         pp_hr[1], pp_hn[2], pp_hr[2], pp_hn[3], pp_hr[3], pp_hn[4], pp_hr[4], pp_hn[5], pp_hr[5],
+                         pp_hn[6], pp_hr[6], pp_hn[7], pp_hr[7]);
             pp_enq = pp_wait = 0.0;
+            pp_tier_copies = pp_tier_bytes = 0;
             for (int q = 0; q < 8; ++q) pp_hn[q] = pp_hr[q] = 0;
         }
     }

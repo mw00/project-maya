@@ -750,6 +750,18 @@ __global__ void add_f16_to_f32_kernel(float* __restrict__ y, const uint16_t* __r
 // once, the GEMMs in FP16): out[r] = the expert over x[row_tok[r]] for r < nrows (rows of E floats; out's rows hold
 // gate/up meanwhile).  w16: FP16 scratch of w16_elems values, at least 2 * nff * E and room for the rows' inputs.
 namespace glmpf {
+
+// The linked helper's prompt call profiled (remote_experts.cpp's pf_run, MAYA_GLM_PF_PROF 2): the card's clock
+// written to p[i] by a kernel queued where the caller puts it on the stream
+__global__ void pf_stamp_kernel(unsigned long long* p, int i) {
+    // (wall_clock64, not clock64: on a gfx906 the latter is not one clock across the card - blocks of one launch read
+    // counters a hundred million ticks apart, so a one-thread stamp lands where it likes)
+    if (threadIdx.x == 0 && blockIdx.x == 0) p[i] = wall_clock64();
+}
+void pf_stamp(unsigned long long* p, int i, cudaStream_t s) {
+    pf_stamp_kernel<<<1, 1, 0, s>>>(p, i);
+}
+
 void* x3_blas_open(cudaStream_t s) {
     cublasHandle_t h = nullptr;
     if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) return nullptr;
