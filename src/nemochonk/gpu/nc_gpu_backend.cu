@@ -37927,6 +37927,7 @@ class cuda_backend final : public backend {
         NCCK(cudaGetLastError());
 
         const int H_loc = (int) sh.h_n;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)  // the *_slots kernels are CUDA-only; others go slot by slot
         if (D_ == 256 && Vd_ == 256) {
             const int idx_blocks = std::max(1, std::min(std::max(1, w.sm_count * 4), grid_for((int) max_vis, 8)));
             indexer_scores_slots_kernel<<<dim3((unsigned) idx_blocks, (unsigned) B, 1u), 256, 0, st>>>(
@@ -37942,7 +37943,9 @@ class cuda_backend final : public backend {
             mqa_merge_256_kernel<<<dim3((unsigned) H_loc, (unsigned) B, 1u), 256, 0, st>>>(
                 w.mqa_part_o, w.mqa_part_ml, w.attn_out, H_loc);
             NCCK(cudaGetLastError());
-        } else {
+        } else
+#endif
+        {
             for (int j = 0; j < B; ++j) {
                 Workspace    w2 = w;
                 w2.qkv       = w.qkv + (size_t) j * (size_t) qdim_loc;
