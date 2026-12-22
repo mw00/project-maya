@@ -968,6 +968,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (l.rfind("VRAM ", 0) == 0) std::printf("%s\n", l.c_str());
         std::fflush(stdout);
     });
+    // the KV pool's mapped VMM chunks: the VRAM lines again when the pool maps or unmaps pages, so the Monitor's KV
+    // cache follows the pool's real VRAM (coalesced in the model; the final size goes out when a request finishes)
+    m.set_pool_note([&m] {
+        for (const std::string& l : m.info_lines())
+            if (l.rfind("VRAM ", 0) == 0) std::printf("%s\n", l.c_str());
+        std::fflush(stdout);
+    });
     // CONVERSATION SLOTS: a request that does not continue the conversation in the model first sets that one aside
     // (Model::slot_save: its window rings, the compressors' partial groups and every source's compressed KV and index
     // keys), then takes back the kept conversation this prompt does continue (slot_load) - chats, and an agent's side
@@ -2623,6 +2630,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
         };
         const auto release = [&](const Act& a) {   // (its conversation free for the next request)
+            m.kv_pool_set_state(a.seq, false, false);
             seq_rid[(size_t) a.seq] = -1;
             seq_used[(size_t) a.seq] = ++use_clock;
             in.forget(a.r.rid);
@@ -2671,6 +2679,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const auto start_answer = [&](Act& a) {
             prompt_end(a.P);
             a.reading = false;
+            m.kv_pool_set_state(a.seq, true, false);
             a.t1 = now_ms();
             a.sd = m.stats();
             a.limit = a.r.max_new > 0 ? a.r.max_new : m.max_context() - (long long) a.r.ids.size();
@@ -2683,6 +2692,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // the next `piece` tokens of its prompt into its conversation (a STOP ends it here, its DONE written); `yield`:
         // the piece ends early at a chunk the model reaches once a line is waiting
         const auto read_turn = [&](Act& a, size_t piece, bool yield) {
+            if (m.kv_pool_take_preempted(a.seq)) {
+                std::printf("ERR %lld kv_pool_full: preempted while reading its prompt; retry\n", a.r.rid);
+                std::printf("DONE %lld 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", a.r.rid, a.r.ids.size());
+                a.ended = a.done = true;
+                return;
+            }
             bind(a.seq);
             const long long rid = a.r.rid;
             if (yield) m.set_yield([&] { return lines_posted.load(std::memory_order_acquire) != lines_taken; });
@@ -2793,12 +2808,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
             a->seq = best;
             a->reading = true;
+            m.kv_pool_set_state(best, true, true);
             // (arrival reads a prompt whole, unless an answer is running: it then writes tokens between the pieces)
             const bool answering_now = std::any_of(acts.begin(), acts.end(),
                                                    [](const std::unique_ptr<Act>& x) { return !x->reading; });
             if ((!read_pieces && !answering_now) || !a->P.pics.empty()) {
                 read_turn(*a, r.ids.size(), false);
                 if (a->ended) {
+                    m.kv_pool_set_state(best, false, false);
                     in.forget(rid);
                     end_if_broken();
                     return;
