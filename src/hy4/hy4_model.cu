@@ -2413,12 +2413,12 @@ struct Model::Impl {
                 int integrated = 0;
                 if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, devs[i]) != cudaSuccess) cudaGetLastError();
                 if (integrated == 0)
-                    (void) late.read(i, key + "|gpu " + std::to_string(i), (size_t) std::max(0.0, o.reserve_gb * 1e9),
-                                     maya::vramlate::asked(o.reserve_given, (size_t) std::max(0.0, o.reserve_gb * 1e9)),
+                    (void) late.read(i, key + "|gpu " + std::to_string(i), (size_t) std::max(0.0, o.reserve_of(i) * 1e9),
+                                     maya::vramlate::asked(o.reserve_given, (size_t) std::max(0.0, o.reserve_of(i) * 1e9)),
                                      devs[i]);
             }
         }
-        for (size_t i = 0; i < devs.size(); ++i) free_b[i] = free0[i] - o.reserve_gb * 1e9 - (double) scratch_bytes() -
+        for (size_t i = 0; i < devs.size(); ++i) free_b[i] = free0[i] - o.reserve_of(i) * 1e9 - (double) scratch_bytes() -
                                                        (double) late.gpus[i].g.late;
         for (size_t i = 0; i < devs.size(); ++i) late.set_room(i, (size_t) std::max(0.0, free_b[i]));
         // the main GPU: the head's, the drafts', the window's coordination - the fastest memory (then the most VRAM)
@@ -13101,9 +13101,20 @@ std::string draft_key(const Options& o) {
     std::string split;
     for (int v : o.layer_split) split += std::to_string(v) + ",";
     const char* hot = std::getenv("HY4_HOT");
-    std::snprintf(buf, sizeof buf, "driver %d|pack %s %lld|ctx %lld chunk %d experts %.3f reserve %.2f tp %d main %d "
+    std::string res;
+    if (o.reserve_gb_each.empty()) {
+        std::snprintf(buf, sizeof buf, "%.2f", o.reserve_gb);
+        res = buf;
+    } else {
+        for (double gb : o.reserve_gb_each) {
+            char one[32];
+            std::snprintf(one, sizeof one, "%s%.2f", res.empty() ? "" : ",", gb);
+            res += one;
+        }
+    }
+    std::snprintf(buf, sizeof buf, "driver %d|pack %s %lld|ctx %lld chunk %d experts %.3f reserve %s tp %d main %d "
                   "kv %d streaming %d resident %lld vision %d split %s fetch %s|HY4_HOT %s", drv, o.pack.c_str(), tsz,
-                  (long long) o.max_ctx, o.prefill_chunk, o.vram_experts, o.reserve_gb, o.tp, o.main_gpu, o.kv,
+                  (long long) o.max_ctx, o.prefill_chunk, o.vram_experts, res.c_str(), o.tp, o.main_gpu, o.kv,
                   o.kv_streaming, (long long) o.kv_resident, o.vision ? 1 : 0, split.c_str(), o.gpu_fetch.c_str(),
                   hot ? hot : "");
     d += buf;

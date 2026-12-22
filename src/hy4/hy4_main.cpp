@@ -2258,7 +2258,29 @@ int main(int argc, char** argv) {
             const std::string v = next();
             o.layer_split = v == "auto" ? std::vector<int>{} : parse_list(v);
         }
-        else if (a == "--reserve-gb") o.reserve_gb = std::atof(next().c_str()), o.reserve_given = true;
+        else if (a == "--reserve-gb") {
+            const std::string v = next();
+            std::vector<double> vals;
+            size_t              at = 0;
+            while (true) {
+                const size_t      comma = v.find(',', at);
+                const std::string one   = v.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+                char*             end   = nullptr;
+                const double      g     = one.empty() ? -1.0 : std::strtod(one.c_str(), &end);
+                if (one.empty() || end != one.c_str() + one.size() || !(g >= 0.0) || g > 1024.0) {
+                    std::fprintf(stderr, "--reserve-gb needs a number of GB, 0 or more, or one value per GPU (e.g. 8,0)\n");
+                    return 2;
+                }
+                vals.push_back(g);
+                if (comma == std::string::npos) {
+                    break;
+                }
+                at = comma + 1;
+            }
+            o.reserve_gb      = vals.size() == 1 ? vals[0] : 0.0;
+            o.reserve_gb_each = vals.size() > 1 ? vals : std::vector<double>();
+            o.reserve_given   = true;
+        }
         else if (a == "--room-report") o.room_report = true;
         else if (a == "--chunk") {   // (auto, the default: the engine's plan picks it)
             const std::string v = next();

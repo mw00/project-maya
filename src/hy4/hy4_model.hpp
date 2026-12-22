@@ -27,7 +27,12 @@ struct Options {
     int ring_slack = 16384;       // positions a sliding-window ring keeps beyond its window (how far a rewind may go
                                   // without starting over)
     double reserve_gb = 0.75;     // VRAM each GPU keeps free beyond the plan
+    std::vector<double> reserve_gb_each;   // --reserve-gb A,B,...: one value per GPU, in GPU order (empty: reserve_gb on every GPU)
     bool reserve_given = false;   // (--reserve-gb given: #1026 keeps what the run allocates after the plan beside it)
+    // The VRAM GPU i keeps free (--reserve-gb: one value for every GPU, or one per GPU in order)
+    double reserve_of(size_t i) const {
+        return reserve_gb_each.empty() ? reserve_gb : (i < reserve_gb_each.size() ? reserve_gb_each[i] : reserve_gb);
+    }
     bool pin_experts = false;     // --pin-experts: the routed experts' mapped pages locked in RAM (the CPU lane's
                                   // reads then never fault the page out to the disk; RAM held for the run)
     bool pin_engram = false;      // --pin-engram: the Engram table's mapped pages locked in RAM (same trade)
