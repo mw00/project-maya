@@ -75,7 +75,7 @@ inline bool pf_rows16_on() {
 }
 // The form of the exchange's x and out: 32-bit floats, or 16-bit (fp16) with MAYA_GLM_LINK_PF_ROWS16.
 enum class PfRows : int32_t { F32 = 0, F16 = 1 };
-inline size_t pf_row_bytes(PfRows r) { return r == PfRows::F16 ? sizeof(uint16_t) : sizeof(float); }
+constexpr size_t pf_row_bytes(PfRows r) { return r == PfRows::F16 ? sizeof(uint16_t) : sizeof(float); }
 // fp16 <-> float on the host, by bits, for a thread that writes or reads the exchange's 16-bit rows (the rounding is
 // to nearest, ties to even, as the cards')
 inline uint16_t f32_to_f16_bits(float f) {
@@ -95,7 +95,7 @@ inline uint16_t f32_to_f16_bits(float f) {
     }
     const uint32_t rest = m & 0x1fffu;
     const uint32_t r = (m >> 13) + ((rest > 0x1000u || (rest == 0x1000u && ((m >> 13) & 1u) != 0)) ? 1u : 0u);
-    return (uint16_t) (sign | ((uint32_t) n << 10) + r);   // (r at 0x400 carries into the exponent)
+    return (uint16_t) (sign | (((uint32_t) n << 10) + r));   // (r at 0x400 carries into the exponent)
 }
 inline float f16_bits_to_f32(uint16_t h) {
     const uint32_t sign = (uint32_t) (h & 0x8000u) << 16, e = (h >> 10) & 0x1fu;
@@ -143,7 +143,7 @@ inline int pf_pair_mode(int gu_bits, int d_bits) {
 }
 struct PfLayout {
     size_t x = 0, out = 0, pos = 0, rw = 0, rtok = 0, keys = 0, cnts = 0, bytes = 0;
-    PfLayout(size_t cap_tokens, size_t n_embd, PfRows rows) {
+    constexpr PfLayout(size_t cap_tokens, size_t n_embd, PfRows rows) {
         const auto up = [](size_t b) { return (b + 4095) & ~(size_t) 4095; };
         const size_t rows_bytes = cap_tokens * n_embd * pf_row_bytes(rows);
         size_t at = 0;
@@ -169,7 +169,7 @@ inline PfLayout pf_slot_layout(size_t cap_tokens, size_t n_embd, int slot, size_
     *base = (size_t) (slot - 1) * h.bytes;
     return h;
 }
-inline size_t pf_exchange_bytes(size_t cap_tokens, size_t n_embd, PfRows rows) {
+constexpr size_t pf_exchange_bytes(size_t cap_tokens, size_t n_embd, PfRows rows) {
     const size_t one = PfLayout(cap_tokens, n_embd, rows).bytes, two = 2 * PfLayout(cap_tokens / 2, n_embd, rows).bytes;
     return one > two ? one : two;
 }
@@ -244,6 +244,10 @@ struct alignas(64) Ctl {
     // (kernels::exl3::ExpertLayout, field by field) - the call is kCompute's / kPrompt's otherwise
     int32_t x3_on, x3_cb, x3_fmt, x3_k2[3], x3_gg[3], x3_pf;
     uint64_t x3_suh[3], x3_svh[3], x3_trellis[3];
+    // kOpen: the link's layout stamp (layout_stamp()): stamp_req in the lead's request, stamp_ans in the helper program's
+    // answer, written before its status; a helper program built from another tree does not answer the lead's stamp (one
+    // built before the stamp leaves 0 there, or writes its own error text over the place) and the lead stops with a line
+    uint64_t stamp_req, stamp_ans;
     char err[512];
     float x[kMaxEmbd];
     float out[kMaxEmbd];
@@ -255,6 +259,47 @@ struct alignas(64) Ctl {
 void* shared_alloc(size_t bytes);
 /// the shared blocks made so far: base, bytes, memfd
 struct Block { void* base; size_t bytes; int fd; };
+/// The link's layout stamp: a number each end computes from the header it was built with - the control block's size,
+/// alignment and the offset of every field of it, the window and fetch calls' layouts, the exchange's layout for both
+/// forms of its rows, and the constants a call's fields are bounded by.  kOpen carries it both ways: the lead writes
+/// its stamp into its request (Ctl::stamp_req) and the helper program answers with its own (Ctl::stamp_ans, before
+/// its status).  A helper program built from another tree does not answer the lead's stamp - one built before the
+/// stamp leaves 0 there, or writes its own error text over the place - and the lead stops with one line instead of
+/// reading a call's fields under another layout (remote_experts.cpp, open_link).
+constexpr uint64_t stamp_byte(uint64_t h, uint64_t b) { return (h ^ (b & 0xffu)) * 0x100000001b3ull; }
+constexpr uint64_t stamp_value(uint64_t h, uint64_t v) {
+    for (int i = 0; i < 8; ++i) h = stamp_byte(h, v >> (8 * i));
+    return h;
+}
+template <class... N>
+constexpr uint64_t stamp_values(uint64_t h, N... n) {
+    const uint64_t all[] = {(uint64_t) n..., 1u};
+    for (uint64_t v : all) h = stamp_value(h, v);
+    return h;
+}
+constexpr uint64_t layout_stamp() {
+    constexpr PfLayout l32(8192, 8192, PfRows::F32), l16(8192, 8192, PfRows::F16);
+    return stamp_values(0xcbf29ce484222325ull,
+        kMagic, kMaxEmbd, kStage, kPfMaxK, kPfMaxExperts, kWinTokens, kFetchMax, kCapWin, kCapOwn, kCapStaged, kCapRows16,
+        kStagedAddr, (int) kOpen, (int) kCompute, (int) kQuit, (int) kPfOpen, (int) kPrompt, (int) kComputeX3, (int) kPromptX3,
+        (int) kComputeWin, (int) kFetch, win_x_off(), win_out_off(), fetch_room(), sizeof(WinCall), sizeof(FetchCall),
+        offsetof(WinCall, T), offsetof(WinCall, ne), offsetof(WinCall, keys), offsetof(WinCall, w), offsetof(WinCall, gpu_ms),
+        offsetof(FetchCall, n), offsetof(FetchCall, keys), offsetof(FetchCall, off),
+        l32.x, l32.out, l32.pos, l32.rw, l32.rtok, l32.keys, l32.cnts, l32.bytes,
+        l16.x, l16.out, l16.pos, l16.rw, l16.rtok, l16.keys, l16.cnts, l16.bytes,
+        pf_exchange_bytes(8192, 8192, PfRows::F32), pf_exchange_bytes(8192, 8192, PfRows::F16),
+        sizeof(Ctl), alignof(Ctl),
+        offsetof(Ctl, magic), offsetof(Ctl, ready), offsetof(Ctl, req), offsetof(Ctl, rep), offsetof(Ctl, status),
+        offsetof(Ctl, caps), offsetof(Ctl, op), offsetof(Ctl, ne), offsetof(Ctl, gu_type), offsetof(Ctl, d_type),
+        offsetof(Ctl, down_off), offsetof(Ctl, limit), offsetof(Ctl, keys), offsetof(Ctl, w), offsetof(Ctl, a), offsetof(Ctl, b),
+        offsetof(Ctl, c), offsetof(Ctl, d), offsetof(Ctl, host), offsetof(Ctl, pf_T), offsetof(Ctl, pf_K), offsetof(Ctl, pf_n),
+        offsetof(Ctl, pf_rows), offsetof(Ctl, pf_r0), offsetof(Ctl, pf_dsa), offsetof(Ctl, pf_nff), offsetof(Ctl, pf_slot),
+        offsetof(Ctl, pf_gpu_ms), offsetof(Ctl, pf_types), offsetof(Ctl, x3_on), offsetof(Ctl, x3_cb), offsetof(Ctl, x3_fmt),
+        offsetof(Ctl, x3_k2), offsetof(Ctl, x3_gg), offsetof(Ctl, x3_pf), offsetof(Ctl, x3_suh), offsetof(Ctl, x3_svh),
+        offsetof(Ctl, x3_trellis), offsetof(Ctl, stamp_req), offsetof(Ctl, stamp_ans), offsetof(Ctl, err), offsetof(Ctl, x),
+        offsetof(Ctl, out), offsetof(Ctl, stage));
+}
+constexpr uint64_t kLayoutStamp = layout_stamp();
 const std::vector<Block>& blocks();
 /// a fresh control block (memfd); its fd in fd
 Ctl* ctl_alloc(int& fd);

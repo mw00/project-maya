@@ -610,7 +610,7 @@ LINE_PATCH = {
          "    g_links_standing.fetch_add(1);   // (Intel: this program's number is taken until its link closes)"),
         (1640, 'over %.2f GB of shared RAM tier\\n", exe, child_, gb);',
          'over %.2f GB of shared RAM tier, on helper GPU %d\\n", exe, child_, gb, helper_gpu);'),
-        (1784, "child_ = -1;",
+        (1801, "child_ = -1;",
          "if (link_) g_links_standing.fetch_sub(1);   // (Intel: the closed link's number is free again)\n"
          "    child_ = -1;"),
     ),

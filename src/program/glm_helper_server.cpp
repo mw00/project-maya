@@ -324,7 +324,18 @@ int main(int argc, char** argv) {
         bool ok = true;
         switch (c->op) {
         case hl::kOpen: {
-            ok = h.open(dev, (int) c->a, (int) c->b, regions, err, c->x3_on != 0);
+            // (the link's layout stamp, glm_helper_link.hpp layout_stamp(): this program's goes into the answer before
+            // anything else; a lead built from another tree asked with another, and the open fails with the line)
+            c->stamp_ans = hl::kLayoutStamp;
+            if (c->stamp_req != hl::kLayoutStamp) {
+                char why[256];
+                std::snprintf(why, sizeof why,
+                             "the lead's link layout stamp %.16llx differs from this program's %.16llx: built from another tree",
+                             (unsigned long long) c->stamp_req, (unsigned long long) hl::kLayoutStamp);
+                err = why;
+                ok = false;
+            }
+            if (ok) ok = h.open(dev, (int) c->a, (int) c->b, regions, err, c->x3_on != 0);
             n_embd = (int) c->a;
             // the prompt exchange (its fd came with the start): for the GPU the lead asked it for (its request's c: bit 0
             // an integrated helper, bit 1 a discrete one; a lead built before it leaves 0: an integrated helper's)

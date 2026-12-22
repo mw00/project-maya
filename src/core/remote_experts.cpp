@@ -1655,7 +1655,24 @@ bool GlmExpertHelper::open_link(int n_embd, int n_ff, const std::vector<std::pai
     ctl_->b = n_ff;
     ctl_->c = pf_ask;
     ctl_->x3_on = exl3 ? 1 : 0;
+    // (the link's layout stamp, glm_helper_link.hpp layout_stamp(): this tree's goes with the request, the helper
+    // program's comes back in its answer)
+    ctl_->stamp_ans = 0;
+    ctl_->stamp_req = hlink::kLayoutStamp;
     if (!link_post(err) || !link_wait(err)) {
+        close();
+        return false;
+    }
+    // Before any other field of the answer is read: a helper program built from another tree lays this block, a call's
+    // fields or the exchange out otherwise (a prompt's expert keys at another offset in the 16-bit exchange was the
+    // first bench of one unit), and cannot answer the stamp.
+    if (ctl_->stamp_ans != hlink::kLayoutStamp) {
+        char why[512];
+        std::snprintf(why, sizeof why,
+                      "GLM expert helper link: the helper program does not answer the link's layout stamp %.16llx - it answers "
+                      "%.16llx: built from another tree - rebuild maya-glm-helper from this tree (%s)",
+                      (unsigned long long) hlink::kLayoutStamp, (unsigned long long) ctl_->stamp_ans, exe);
+        err = why;
         close();
         return false;
     }
