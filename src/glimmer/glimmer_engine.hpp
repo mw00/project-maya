@@ -88,12 +88,14 @@ public:
     bool encode_and_ingest_image(const std::string& image_path, int pos0, int& out_tokens, std::string& err);
 
     // Generate tokens from prompt_ids. If on_delta is provided, called with newly committed token IDs;
-    // returning false from on_delta stops generation early.
+    // returning false from on_delta stops generation early. on_prompt(read, total, cached, ms) is called before the prompt
+    // is read (read = cached, ms = 0) and after each chunk of it, once the GPU has finished that chunk.
     std::vector<int32_t> generate(const std::vector<int32_t>& prompt_ids, int max_tokens,
                                   const SampleOptions& opts, bool reuse_prefix,
                                   RunStats& stats,
                                   const std::function<bool(const std::vector<int32_t>&)>& on_delta = nullptr,
-                                  int pos0_override = -1, const std::vector<ImageSpan>& images = {});
+                                  int pos0_override = -1, const std::vector<ImageSpan>& images = {},
+                                  const std::function<void(int, int, int, double)>& on_prompt = nullptr);
 
 private:
     struct Impl;

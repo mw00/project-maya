@@ -510,7 +510,13 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus, const st
                     }
                     std::fflush(stdout);
                     return !control();
-                }, gen_pos0, spans);
+                }, gen_pos0, spans,
+                // PP <position reached> <prompt tokens> [<ms> <fresh tokens/s>]: the server's prompt progress
+                [](int read, int total, int cached, double ms) {
+                    if (ms > 0.0) std::printf("PP %d %d %.0f %.1f\n", read, total, ms, 1000.0 * (read - cached) / ms);
+                    else std::printf("PP %d %d\n", read, total);
+                    std::fflush(stdout);
+                });
         } catch (const std::exception& e) {
             if (spans.empty()) throw;               // a picture that cannot be read ends its request, not the engine
             std::printf("ERR %s\n", e.what());

@@ -1992,7 +1992,8 @@ std::vector<int32_t> GlimmerEngine::generate(
     const std::vector<int32_t>& prompt_ids, int max_tokens,
     const SampleOptions& opts, bool reuse_prefix,
     RunStats& stats, const std::function<bool(const std::vector<int32_t>&)>& on_delta,
-    int pos0_override, const std::vector<ImageSpan>& images) {
+    int pos0_override, const std::vector<ImageSpan>& images,
+    const std::function<void(int, int, int, double)>& on_prompt) {
 
     const double t_start = now_sec();
     const auto& cfg = impl_->model.cfg;
@@ -2040,6 +2041,7 @@ std::vector<int32_t> GlimmerEngine::generate(
     double prof_pp_target_s = 0.0, prof_pp_taps_s = 0.0;
     int pos = (pos0_override >= 0) ? pos0_override : cached;
     int last_T = 0;
+    if (on_prompt) on_prompt(cached, n_prompt, cached, 0.0);
     for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt; off += impl_->max_chunk) {
         const int chunk = std::min(impl_->max_chunk, n_prompt - off);
         last_T = chunk;
@@ -2062,6 +2064,12 @@ std::vector<int32_t> GlimmerEngine::generate(
         prof_pp_target_s += (tp1 - tp0);
         prof_pp_taps_s += (tp2 - tp1);
         pos += chunk;
+        if (on_prompt) {
+            // The kernels are only queued so far: wait for them, or the position reported would run ahead of the GPU.
+            cudaSetDevice(impl_->model.num_gpus - 1);
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(impl_->ws[impl_->model.num_gpus - 1].stream));
+            on_prompt(off + chunk, n_prompt, cached, (now_sec() - t_setup_done) * 1000.0);
+        }
     }
 
     std::mt19937_64 rng(opts.seed ? opts.seed : 42ULL);
