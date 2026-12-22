@@ -111,12 +111,30 @@ class Geometry(unittest.TestCase):
         fill, src = PG.dspark_fill(self.ista(hidden_size=4096), self.info(config=own), 129280)   # (any trunk)
         self.assertEqual((fill, src), (own, "the drafter's .json"))
 
+    def test_flash_values_filled_for_pruned_experts(self):
+        fill, src = PG.dspark_fill(self.ista(n_routed_experts=192), self.info(), 129280)
+        self.assertEqual(fill, {k: v for k, v in PG.DSPARK_V41_FLASH.items() if k != "dspark_target_layer_ids"})
+        self.assertIn("DeepSeek-V4.1-Flash", src)
+        fill, src = PG.dspark_fill(self.ista(n_routed_experts=192, dspark_target_layer_ids=[]), self.info(), 129280)
+        self.assertEqual(fill, PG.DSPARK_V41_FLASH)
+        self.assertIn("DeepSeek-V4.1-Flash", src)
+
     def test_left_out_without_them(self):
         fill, rest = PG.dspark_fill(self.ista(hidden_size=4096), self.info(), 129280)   # (another model's trunk)
         self.assertIsNone(fill)
         self.assertIn("dspark_block_size", rest)
         self.assertIsNone(PG.dspark_fill(self.ista(), self.info(n_exp=64), 129280)[0])   # (another drafter)
         self.assertIsNone(PG.dspark_fill(self.ista(), self.info(), 4096)[0])             # (a vocabulary too small)
+        for bad in (0, -1, None, True, 385, 512):
+            with self.subTest(n_routed_experts=bad):
+                fill, rest = PG.dspark_fill(self.ista(n_routed_experts=bad), self.info(), 129280)
+                self.assertIsNone(fill)
+                self.assertIn("dspark_block_size", rest)
+        for trunk in ({"hidden_size": 4096}, {"num_hidden_layers": 32}):
+            with self.subTest(trunk=trunk):
+                fill, rest = PG.dspark_fill(self.ista(n_routed_experts=192, **trunk), self.info(), 129280)
+                self.assertIsNone(fill)
+                self.assertIn("dspark_block_size", rest)
 
     def test_drafter_pack_records_the_checkpoints(self):
         d = Path(tempfile.mkdtemp())
