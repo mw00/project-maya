@@ -20,10 +20,10 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 56 flags here, 54 in the plan.
 - hy4: 54 flags here, 48 in the plan.
 - distinct flags: 270 here, 264 in the plan.
-- docs/SETTINGS.md: 829 rows of its setting tables name a setting (ds4 273, hy4 128, ik2 83, ling 1, maya 238, mm3 45, shared 61); 1 more names none and is not an item (`Models page: Refusal ablation`). 720 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (720).
+- docs/SETTINGS.md: 834 rows of its setting tables name a setting (ds4 273, hy4 128, ik2 83, ling 1, maya 238, mm3 45, shared 66); 1 more names none and is not an item (`Models page: Refusal ablation`). 725 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (725).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 178, serve/server.py 21, serve/models.py 60.
 
-Rows: 117 (done 32, partial 23, planned 35, open 2, n/a 25).
+Rows: 118 (done 32, partial 23, planned 35, open 2, n/a 26).
 
 ## 2. The rows
 
@@ -102,6 +102,7 @@ Rows: 117 (done 32, partial 23, planned 35, open 2, n/a 25).
 | `models-family` | serve/models.py per family: the settings shown and applied, the choices, the description, the trained context, the pack, CONTEXT_TESTED | maya, ds4, mm3, hy4, ik2, ling | done | `code:serve/models.py:qwen4moe`, `file:serve/test_qwen4moe_models.py` | `serve/test_qwen4moe_models.py` | n/a (server side) | n/a (server side) | n/a (server side) | Linux: in CI (python job); Windows: not run for Qwen4 yet | Sun (CPU, x86-64) and CI (ubuntu-latest) |
 | `mtp-drafting` | MTP speculative decoding with the model's own head, a verify window of N drafts in one pass (--mtp, --mtp-max-t, --mtp-window, --mtp-check); INFO mtp, mtp_max | maya, hy4, ling | partial: MTP drafting with the model's own block and a verify window (GEN spec, spec_mtp; INFO mtp; DONE / DP drafts), the same greedy tokens as without drafts (test_draft.cpp; the harness's row f, MTP on vs off); on the CPU reference only - the GPU backends: 3A (MTP speculative decoding) in 4.1-4.7; a --mtp-check mode comes with 3A's check modes | `key:mtp`, `gen:spec_mtp`, `gen:spec` | `tests/qwen4moe/test_draft.cpp`, `tools/test_qwen4moe_hw_validate.py` | CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6) | CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6) | CPU reference only: the SYCL backend drafts nothing yet (backend::draft, 4.7) | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); the hardware harness's row f on a CPU; no test PC yet (Step 9) |
 | `nc-kv-stage` | NemoChonk Nano's KV staging: a long prompt chunk's streamed K/V history staged in VRAM (MAYA_NC_KV_STAGE, MAYA_NC_KV_STAGE_ROWS, MAYA_NC_KV_PIECES, MAYA_NC_KV_IDX_HOST) | - | n/a: maya-nemochonk's own prompt path for its sparse attention (a CUDA-only opt-in); maya-qwen4moe has its own KV streaming (kv-streaming) | - | - | - | - | - | - | - |
+| `nc-parallel-batch` | NemoChonk Nano's --parallel extras: batched TP decode steps, prefill interleave, states before READY, a cap on drafting conversations | - | n/a: maya-nemochonk's own multi-conversation serve loop and TP step (opt-ins); maya-qwen4moe has its own --parallel path | - | - | - | - | - | - | - |
 | `nc-tp-idx0` | NemoChonk Nano's TP sparse index on GPU 0 only, selections broadcast over P2P (MAYA_NC_TP_IDX0) | - | n/a: maya-nemochonk's own sparse indexer under tensor parallel (a CUDA-only opt-in) | - | - | - | - | - | - | - |
 | `numa` | NUMA placement of the CPU lane and its memory | maya, ds4, ik2 | partial: the OS layer reads the host's NUMA nodes, CPU groups and affinity and is tested (tests/qwen4moe/test_os.cpp test_numa / test_groups / test_affinity); nothing places the CPU lane or its memory yet - the layer is not linked into the engine: GPU backend (G12), 3A (NUMA placement) | `file:src/qwen4moe/q4_os.h` | `tests/qwen4moe/test_os.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
 | `other-drafters` | Drafters with their own trained weights: DFlash / DFlash2 (maya), DSpark (ds4, mm3), DFly2 (hy4), ik2's drafter | maya, ds4, mm3, hy4, ik2, ling | n/a: each needs drafter weights trained for its model and none exists for Qwen4 (3A); maya-qwen4moe has the drafting rounds, the DP line's ds_* source and the layer tap (backend::tap_layers / tap_read, on the CPU backend) so that one can be added; INFO dspark, dflash, dfly2 are never written (PROTOCOL.md 8.1); --dflash is taken and ignored (a Models-page config) | - | - | - | - | - | - | - |
@@ -654,6 +655,12 @@ MTP speculative decoding with the model's own head, a verify window of N drafts 
 NemoChonk Nano's KV staging: a long prompt chunk's streamed K/V history staged in VRAM (MAYA_NC_KV_STAGE, MAYA_NC_KV_STAGE_ROWS, MAYA_NC_KV_PIECES, MAYA_NC_KV_IDX_HOST)
 
 - docs/SETTINGS.md: 4 rows: `MAYA_NC_KV_IDX_HOST`, `MAYA_NC_KV_PIECES`, `MAYA_NC_KV_STAGE`, `MAYA_NC_KV_STAGE_ROWS`
+
+### nc-parallel-batch
+
+NemoChonk Nano's --parallel extras: batched TP decode steps, prefill interleave, states before READY, a cap on drafting conversations
+
+- docs/SETTINGS.md: 5 rows: `MAYA_NC_BATCH`, `MAYA_NC_BATCH_NUCLEUS`, `MAYA_NC_PAR_DRAFT_MAX`, `MAYA_NC_PREFILL_INTERLEAVE`, `MAYA_NC_SEQ_PREALLOC`
 
 ### nc-tp-idx0
 
@@ -2569,6 +2576,16 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | Setting | Engine | Row |
 | --- | --- | --- |
 | `MAYA_NC_TP_IDX0` | shared | nc-tp-idx0 |
+
+#### NemoChonk Nano: several conversations at once (`--parallel`, opt-in extras)
+
+| Setting | Engine | Row |
+| --- | --- | --- |
+| `MAYA_NC_BATCH` | shared | nc-parallel-batch |
+| `MAYA_NC_BATCH_NUCLEUS` | shared | nc-parallel-batch |
+| `MAYA_NC_PREFILL_INTERLEAVE` | shared | nc-parallel-batch |
+| `MAYA_NC_SEQ_PREALLOC` | shared | nc-parallel-batch |
+| `MAYA_NC_PAR_DRAFT_MAX` | shared | nc-parallel-batch |
 
 ### 4.5 Branches on a family, an engine_kind or a program name
 

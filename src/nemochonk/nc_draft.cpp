@@ -1448,7 +1448,7 @@ const spec_decoder::plan & spec_decoder::prepare() {
     const int32_t n       = use_pol
                                 ? hard_max
                                 : std::min<int32_t>(hard_max, std::max(n_cur_, dp_.n_min));
-    if (n >= 1) {
+    if (n >= 1 && !no_draft_) {
         if (adaptive_ && pol_ != nullptr) {
             pol_->set_context((int64_t) s_.live->size());
         }
@@ -1890,7 +1890,12 @@ void spec_decoder::finish_nucleus(const std::vector<top_nucleus> & nucs) {
 }
 
 void spec_decoder::round() {
-    const plan &   p = prepare();
+    prepare();
+    run_planned();
+}
+
+void spec_decoder::run_planned() {
+    const plan &   p = plan_;
     seq_input      in;
     in.n      = (int64_t) p.input.size();
     in.tokens = p.input.data();
@@ -1949,6 +1954,26 @@ void spec_decoder::round() {
         return;
     }
     finish(rows_);
+}
+
+// the same choice as run_planned() makes for its append (argmax first, then the nucleus summary)
+bool spec_decoder::nucleus_request(int32_t & top_k, float & top_p, float & min_p) const {
+    const bool use_argmax = s_.be->info().fast_greedy_argmax && s_.smp->plain_greedy() && !s_.want_lp && !s_.shape;
+    if (use_argmax || s_.want_lp || s_.shape || !s_.smp->nucleus_eligible()) {
+        return false;
+    }
+    top_k = s_.smp->params().top_k;
+    top_p = s_.smp->params().top_p;
+    min_p = s_.smp->params().min_p;
+    return true;
+}
+
+void spec_decoder::finish_batched(const std::vector<float> & rows, const std::vector<top_nucleus> & nucs) {
+    if (!nucs.empty()) {
+        finish_nucleus(nucs);
+        return;
+    }
+    finish(rows);
 }
 
 void spec_decoder::settle() {

@@ -3514,3 +3514,21 @@ so logprobs differ by a few hundredths and a near-tie between two tokens can fli
 | Variable | Default | What it does |
 |---|---|---|
 | `MAYA_NC_TP_IDX0` | `0` | `1`: keep the TP trunk's sparse index on GPU 0 only and broadcast the selections. Used with one conversation (`--parallel 1`), F16 K/V (`--kv f16`), the index in VRAM and 2-4 GPUs with P2P between them; otherwise the index stays replicated (without P2P the load says so). CUDA only. |
+
+## NemoChonk Nano: several conversations at once (`--parallel`, opt-in extras)
+
+With `--parallel N` the server keeps N conversations. Each turn it reads a prompt chunk for every conversation that
+is reading, then advances every decoding conversation by one token; by default those tokens run one after another.
+These settings make that faster. Each one is off while unset.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_BATCH` | `0` | `1`: under tensor parallel (CUDA), the decoding conversations' tokens go through the layers as one batch of rows: weight GEMMs, MoE and all-reduces run once for all of them; the KV store, indexer/top-k, sparse attention and recurrence run per row on that row's conversation. Up to 8 rows (the verify window). A batch of rows rounds differently than single rows, so logprobs differ by a few hundredths (and depend on which conversations share a step). |
+| `MAYA_NC_BATCH_NUCLEUS` | `1` | With `MAYA_NC_BATCH=1`: rows whose sampler takes the compact top-k/top-p summary get it from the GPU, as the one-conversation path does. `0` copies every row's logits (the reference). |
+| `MAYA_NC_PREFILL_INTERLEAVE` | unset (every reading conversation a chunk each turn) | `<tokens>[,<rounds>[,<pct>]]`: while another conversation decodes, read one prompt a turn (in turn), in chunks of at most `<tokens>` (`0`: the normal chunk), then at least `<rounds>` decode rounds, more while they take under `<pct>`% (default 25) of the turn. Keeps decoding conversations moving while a long prompt arrives. `0`: off. |
+| `MAYA_NC_SEQ_PREALLOC` | `0` | `1`: make every conversation's state (pinned host K/V, VRAM ring) before READY, so the first request to each slot does not wait for it. |
+| `MAYA_NC_PAR_DRAFT_MAX` | `0` | `1`-`8`: with `--parallel` above 1, drafting runs only while at most this many conversations decode; with more, no conversation drafts and every one's single token goes through the batched step (`MAYA_NC_BATCH` makes that one step on the TP path). `0` (default): every conversation drafts, as upstream does. |
+
+Also with `--parallel`: a request now goes to the conversation whose live **or set-aside** state reaches furthest
+into its prompt, so a returning conversation finds the state it parked in another slot. `MAYA_NC_TP_IDX0=1` now also
+works with `--parallel` above 1 (GPU 0 holds every conversation's index).

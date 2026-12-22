@@ -125,6 +125,9 @@ class convo {
     void load();
     void save();
 
+    // How far a prompt of ids could go on from this conversation's state: the longest usable prefix of ids the live
+    // conversation or a conversation set aside reaches (0: none). For the choice of a conversation (--parallel).
+    int64_t reach_of(const std::vector<int32_t> & ids) const;
     // For the tests and the log.
     size_t                kept() const;
     uint64_t              kept_bytes() const;

@@ -420,6 +420,17 @@ class spec_decoder {
     void         round();
     // Optional per-round draft cap for multi-slot scheduling (-1: uncapped; ignored when window_explicit).
     void         set_round_cap(int32_t max_drafts) { round_cap_ = max_drafts; }
+    // several conversations (--parallel): run_planned() is round()'s second half (the append of the plan
+    // prepare() made, then its finish); set_no_draft(true) makes the following prepare()s propose no drafts (a plain
+    // one-token step the caller may batch with other conversations'); add_verify_ms() counts a batched step's time.
+    void         run_planned();
+    void         set_no_draft(bool v) { no_draft_ = v; }
+    // what run_planned() would ask the backend for on a plain one-token plan: true and the sampler's
+    // top_k / top_p / min_p when it takes the compact nucleus path; finish_batched() then takes the batched step's
+    // summary when the backend gave one, else the row, exactly as run_planned() does.
+    bool         nucleus_request(int32_t & top_k, float & top_p, float & min_p) const;
+    void         finish_batched(const std::vector<float> & rows, const std::vector<top_nucleus> & nucs);
+    void         add_verify_ms(double ms) { st_.verify_ms += ms; }
 
     // After the last round, also after a halt: brings the sequence to the prompt and everything written but the
     // last token, and frees the restore point. Not after an exception: abandon() then frees what it can.
@@ -462,6 +473,7 @@ class spec_decoder {
     uint32_t     n_vocab_    = 0;
     int32_t      eff_window_ = 1;
     bool         adaptive_   = false;
+    bool         no_draft_   = false;
     draft_policy   local_pol_;
     draft_policy * pol_      = nullptr;
 

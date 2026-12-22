@@ -21238,13 +21238,12 @@ class cuda_backend final : public backend {
 #if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
             const bool idx0_try = false;
 #else
-            // MAYA_NC_TP_IDX0=1: the trunk's sparse index only on GPU 0 (one conversation, F16 K/V, up to 4 GPUs)
+            // MAYA_NC_TP_IDX0=1: the trunk's sparse index only on GPU 0 (F16 K/V, up to 4 GPUs)
             const bool idx0_try = (env_flag("MAYA_NC_TP_IDX0") == 1) && kv_mode_ == 1 && !kv_auto_ && D_ == 256 &&
-                                  Vd_ == 256 && Id_ == 128 && Ih_ == 4 && !kv_idx_host_ && n_seq_max_ == 1 &&
-                                  n_ctx_ > 0 && N_dev <= 4;
+                                  Vd_ == 256 && Id_ == 128 && Ih_ == 4 && !kv_idx_host_ && n_ctx_ > 0 && N_dev <= 4;
 #endif
             const uint64_t idx0_save = idx0_try ? std::min<uint64_t>(sparse_kv_tot,
-                                                   (uint64_t) trunk_sparse * idx_buf_bytes_for(n_ctx_)) : 0ull;
+                                                   (uint64_t) trunk_sparse * idx_buf_bytes_for(n_ctx_) * (uint64_t) n_seq_max_) : 0ull;
             for (int d = 0; d < N_dev; ++d) {
                 const uint64_t ws_base = (d == 0) ? (128ull << 20) : (96ull << 20);
                 const uint64_t g0_x = (d == 0) ? (m.token_embd->nbytes + (32ull << 20) +
@@ -27499,6 +27498,191 @@ class cuda_backend final : public backend {
     unsigned int * bc_arrive_ = nullptr;         // GPU 0 block counter of the push kernel
     uint32_t       bc_base_ = 0;                 // first sync offset reserved for this layer
     static constexpr int kBcRecvRows = 16;
+    // a batched decode step (step_batch): one row per sequence, rows go through the layers together; the
+    // KV store, indexer, sparse attention and gdp recurrence run per row on that row's sequence.
+    struct BatchGrp { SeqGpu * st = nullptr; int r0 = 0; int64_t pos0 = 0; };
+    const std::vector<BatchGrp> * bgrp_ = nullptr;
+    uint32_t bc_grp_k0_   = 0;                   // first broadcast slot of the current row group
+    int      bc_grp_row0_ = 0;                   // its first row in bc_recv_
+    bool     batch_said_  = false;
+
+    // batched decode step for tensor parallel. N sequences advance by one token each in one pass: the weight
+    // GEMMs, MoE and all-reduces run once for all N rows; the KV store, indexer/top-k (with the GPU 0 selection
+    // broadcast), sparse attention and gdp recurrence run per row on that row's sequence. Anything else goes through
+    // the one-by-one default. Opt-in (MAYA_NC_BATCH=1): N rows in one GEMM round differently than N single rows.
+    void step_batch(const std::vector<step_input> & in) override {
+        std::vector<const step_input *> v;
+        for (const step_input & s : in) {
+            if (s.seq >= 0 && s.logits_out != nullptr) { v.push_back(&s); }
+        }
+        static const bool batch_env = (env_flag("MAYA_NC_BATCH") == 1);   // opt-in
+        bool ok = false;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        ok = batch_env && tp_ && v.size() >= 2 && (int) v.size() <= kVerifyWindow && (int) v.size() < kBcRecvRows &&
+             (int64_t) v.size() <= (int64_t) batch_max_ && K_ == 128 && Vh_ <= 64;
+        for (size_t i = 0; ok && i < v.size(); ++i) {
+            const step_input & s = *v[i];
+            if (s.ablate) { ok = false; break; }
+            if (s.seq >= (int32_t) seqs_.size() || !seqs_[(size_t) s.seq]) { ok = false; break; }   // base loop throws
+            if (s.token < 0 || (uint32_t) s.token >= info_.n_vocab) { ok = false; break; }
+            const SeqGpu & st = *seqs_[(size_t) s.seq];
+            if (st.len + 1 > n_ctx_) { ok = false; break; }
+            for (size_t j = 0; j < i; ++j) {
+                if (v[j]->seq == s.seq) { ok = false; break; }
+            }
+        }
+#endif
+        if (!ok) {
+            backend::step_batch(in);
+            return;
+        }
+        if (!batch_said_) {
+            batch_said_ = true;
+            std::fprintf(stderr, "nemochonk: batched decode steps on (TP, up to %d rows; MAYA_NC_BATCH=1)\n",
+                         std::min(kVerifyWindow, kBcRecvRows - 1));
+        }
+        std::vector<BatchGrp> grp(v.size());
+        std::vector<int32_t>  toks(v.size());
+        for (size_t i = 0; i < v.size(); ++i) {
+            need(v[i]->seq);
+            grp[i].st = seqs_[(size_t) v[i]->seq].get();
+            grp[i].r0 = (int) i;
+            grp[i].st->vw_active = false;
+            toks[i] = v[i]->token;
+        }
+        last_step_warmup_ = false;
+        bool any_usage = false;
+        for (const step_input * sp : v) { any_usage = any_usage || sp->usage != nullptr; }
+        const backend_counters usage_before = any_usage ? counters() : backend_counters();
+        run_step_batch_tp(grp, toks);
+        const int nv = (int) m_.hp.n_vocab;
+        // rows whose decoder takes the compact nucleus path get the GPU summary (the single path's
+        // extract_nucleus_rows, the same summary a one-token append gives) instead of a synchronous n_vocab copy and
+        // a CPU pass; a row the summary does not cover, or any non-finite row, gets the full row as before.
+        // MAYA_NC_BATCH_NUCLEUS=0 copies every row (the reference).
+        static const bool batch_nuc_env = (env_flag("MAYA_NC_BATCH_NUCLEUS") != 0);
+        std::vector<uint8_t> got_nuc(v.size(), 0);
+        bool any_nuc = false;
+        for (const step_input * sp : v) {
+            if (sp->nucleus_out) { sp->nucleus_out->clear(); }
+            any_nuc = any_nuc || (sp->want_nucleus && sp->nucleus_out != nullptr);
+        }
+        if (batch_nuc_env && any_nuc) {
+            std::vector<top_nucleus> nucs;
+            if (extract_nucleus_rows((int) v.size(), 0, 1.0f, 0.0f, nucs, /*check_cover=*/false) &&
+                nucs.size() == v.size()) {
+                for (size_t j = 0; j < v.size(); ++j) {
+                    const step_input & s = *v[j];
+                    if (!s.want_nucleus || !s.nucleus_out) { continue; }
+                    if (!sampler::nucleus_covers(nucs[j], s.nucleus_top_k, s.nucleus_top_p, s.nucleus_min_p,
+                                                 (int32_t) nv)) { continue; }
+                    s.nucleus_out->assign(1, nucs[j]);
+                    s.logits_out->clear();
+                    got_nuc[j] = 1;
+                }
+            }
+        }
+        for (size_t j = 0; j < v.size(); ++j) {
+            if (got_nuc[j]) { continue; }
+            std::vector<float> & out = *v[j]->logits_out;
+            out.resize((size_t) nv);
+            for (int di = 0; di < tp_n_; ++di) {
+                const TpShard & sh = devs_[(size_t) di].sh;
+                cudaSetDevice(devs_[(size_t) di].runtime);
+                NCCK(cudaMemcpy(out.data() + (size_t) sh.v0, devs_[(size_t) di].ws.logits + j * (size_t) sh.v_n,
+                                (size_t) sh.v_n * sizeof(float), cudaMemcpyDeviceToHost));
+            }
+        }
+        if (mtp_) {   // the MTP head's catch-up for each sequence, as a one-token append does (after the logits)
+            for (size_t j = 0; j < v.size(); ++j) {
+                SeqGpu & st = *grp[j].st;
+                if (grp[j].pos0 == 0) { continue; }
+                for (int di = 0; di < tp_n_; ++di) {
+                    DevCtx & d = devs_[(size_t) di];
+                    cudaSetDevice(d.runtime);
+                    NCCK(cudaMemcpyAsync(d.ws.streams, st.prev_h_tp[(size_t) di], (size_t) E_ * sizeof(float),
+                                         cudaMemcpyDeviceToDevice, d.stream));
+                }
+                run_mtp_batch_tp(st, &toks[j], 1, /*h_src_mode=*/0, false, false, false, nullptr, nullptr, nullptr);
+            }
+        }
+        counters_.inputs += (uint64_t) v.size();
+        sync_exp_stats();
+        if (any_usage) {
+            // the rows ran as one pass: each conversation that asks gets an equal share of the pass's counters (the
+            // remainder to the first rows), so the shares add up to what the pass did
+            const backend_counters after = counters();
+            const uint64_t n = (uint64_t) v.size();
+            auto share = [n](uint64_t before, uint64_t aft, size_t j) {
+                const uint64_t d = aft - before;
+                return d / n + ((uint64_t) j < d % n ? 1u : 0u);
+            };
+            for (size_t j = 0; j < v.size(); ++j) {
+                if (v[j]->usage == nullptr) { continue; }
+                backend_counters & u = *v[j]->usage;
+                u.expert_hits     += share(usage_before.expert_hits, after.expert_hits, j);
+                u.expert_lookups  += share(usage_before.expert_lookups, after.expert_lookups, j);
+                u.expert_ram_hits += share(usage_before.expert_ram_hits, after.expert_ram_hits, j);
+                u.expert_ssd_hits += share(usage_before.expert_ssd_hits, after.expert_ssd_hits, j);
+                u.expert_promos   += share(usage_before.expert_promos, after.expert_promos, j);
+                u.inputs          += share(usage_before.inputs, after.inputs, j);
+            }
+        }
+    }
+
+    void run_step_batch_tp(std::vector<BatchGrp> & grp, const std::vector<int32_t> & toks) {
+        const int R = (int) grp.size();
+        for (BatchGrp & g : grp) {   // per-sequence work a one-token run_tokens_batch_tp does before its pass
+            SeqGpu & st = *g.st;
+            if (mtp_) { flush_mtp_tp(st); }
+            maybe_switch_kv_auto(st, 1);
+            g.pos0 = st.len;
+            if (mtp_) {
+                const int64_t mn = std::max<int64_t>(0, g.pos0 - 1);
+                for (int di = 0; di < tp_n_; ++di) {
+                    cudaSetDevice(devs_[(size_t) di].runtime);
+                    truncate_kv_st(st.mtp_kv_tp[(size_t) di], mn, st.kv_mode, devs_[(size_t) di].stream);
+                    if (g.pos0 > 0) {
+                        NCCK(cudaMemcpyAsync(st.prev_h_tp[(size_t) di], st.last_h_tp[(size_t) di],
+                                             (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice,
+                                             devs_[(size_t) di].stream));
+                    }
+                }
+            }
+        }
+        if (n_exp_ > 0 && k_ > 0 && info_.experts_total > 0) {
+            const uint64_t n_moe = info_.experts_total / (uint64_t) n_exp_;
+            host_vram_hits_    += (uint64_t) R * (uint64_t) k_ * n_moe;
+            host_vram_lookups_ += (uint64_t) R * (uint64_t) k_ * n_moe;
+        }
+        const uint32_t seq_base = ar_seq_base_ + 1u;
+        for (int di = 0; di < tp_n_; ++di) {
+            DevCtx & d = devs_[(size_t) di];
+            cudaSetDevice(d.runtime);
+            NCCK(cudaMemcpyAsync(d.ws.d_seq, &seq_base, sizeof(uint32_t), cudaMemcpyHostToDevice, d.stream));
+        }
+        bgrp_ = &grp;
+        uint32_t used = 0;
+        try {
+            used = run_tokens_batch_tp_impl(*grp[0].st, toks.data(), nullptr, grp[0].pos0, R, logits_mode::all,
+                                            /*want_argmax=*/false, /*save_vw=*/false, /*use_sel=*/false,
+                                            /*use_d_pos0=*/false, false, false, ablate_capture_mode::writes);
+        } catch (...) {
+            bgrp_ = nullptr;
+            throw;
+        }
+        bgrp_ = nullptr;
+        ar_seq_base_ += std::max<uint32_t>(1u, used);
+        for (int di = 0; di < tp_n_; ++di) {
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
+        }
+        for (BatchGrp & g : grp) {
+            for (auto & kv : g.st->kv) { kv.n = g.pos0 + 1; }
+            g.st->len = g.pos0 + 1;
+        }
+    }
+
     bool mtp_output_shared_ = false;
     bool ar_p2p_ = false;
     bool ar_p2p_vmm_ = false;
@@ -35645,7 +35829,7 @@ class cuda_backend final : public backend {
         const bool      bc_on    = kv.idx0 && tp_ && idx0_;   // MAYA_NC_TP_IDX0: GPU 0 picks, the others receive
         const bool      bc_peer  = bc_on && kv.di != 0;
         const bool      bc_chunk = bc_on && T > kVerifyWindow && !use_d_pos0;
-        uint32_t        bc_k     = 0;
+        uint32_t        bc_k     = bc_grp_k0_;                                    // per row group
         const uint8_t * bc_src_k = nullptr, * bc_src_v = nullptr;
         int64_t         bc_P     = 0;
         bool            bc_host  = false;
@@ -35866,8 +36050,9 @@ class cuda_backend final : public backend {
                 }
             }
             if (bc_on && !bc_chunk && do_sel && !bc_peer) {
-                if (t0 + tb > kBcRecvRows) { throw error("nemochonk: TP selection broadcast step too large"); }
-                nc_bc_push(w.sel, (size_t) tb * (size_t) topk_, (size_t) t0 * (size_t) topk_, false, bc_base_ + bc_k, st);
+                if (bc_grp_row0_ + t0 + tb > kBcRecvRows) { throw error("nemochonk: TP selection broadcast step too large"); }
+                nc_bc_push(w.sel, (size_t) tb * (size_t) topk_, (size_t) (bc_grp_row0_ + t0) * (size_t) topk_, false,
+                           bc_base_ + bc_k, st);
                 ++bc_k;
             }
             if (piece_mode || bc_chunk) {
@@ -35881,7 +36066,8 @@ class cuda_backend final : public backend {
                 t0 += tb;
                 continue;
             }
-            const int32_t * sel_d = do_sel ? (bc_peer ? bc_recv_[kv.di] + (size_t) t0 * (size_t) topk_ : w.sel) : nullptr;
+            const int32_t * sel_d = do_sel ? (bc_peer ? bc_recv_[kv.di] + (size_t) (bc_grp_row0_ + t0) * (size_t) topk_
+                                                      : w.sel) : nullptr;
             if (fast_mqa) {
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
                 static const bool no_mqa_wmma    = (env_flag("MAYA_NC_NO_MQA_WMMA") == 1);
@@ -37158,6 +37344,13 @@ class cuda_backend final : public backend {
                 const int ch_work = ((ch_loc & 3) == 0) ? (ch_loc >> 2) : ch_loc;
                 gdp_conv_batch_pf_kernel<<<dim3((unsigned) grid_for(ch_work, 256), (unsigned) grid_for(T, 32), 1u), 256, 0, st>>>(
                     w.qkv, l.ssm_conv_w, gs.conv_hist, w.conv, ch_loc, T);
+            } else if (bgrp_) {   // each row's conv on its own sequence's history
+                for (const BatchGrp & g : *bgrp_) {
+                    auto & gg = g.st->gdp[(size_t) l.gdp_index * (size_t) tp_n_ + (size_t) di];
+                    gdp_conv_batch_kernel<<<grid_for(ch_loc, 256), 256, 0, st>>>(
+                        w.qkv + (size_t) g.r0 * ch_loc, l.ssm_conv_w, gg.conv_hist, w.conv + (size_t) g.r0 * ch_loc,
+                        ch_loc, 1, nullptr);
+                }
             } else {
                 gdp_conv_batch_kernel<<<grid_for(ch_loc, 256), 256, 0, st>>>(
                     w.qkv, l.ssm_conv_w, gs.conv_hist, w.conv, ch_loc, T, save_vw ? vw.conv : nullptr);
@@ -37250,9 +37443,19 @@ class cuda_backend final : public backend {
                         w.conv, (int) sh.g_n, ch_loc);
                     NCCK(cudaGetLastError());
                 }
+                if (bgrp_) {   // each row's recurrence on its own sequence's state
+                    for (const BatchGrp & g : *bgrp_) {
+                        auto & gg = g.st->gdp[(size_t) l.gdp_index * (size_t) tp_n_ + (size_t) di];
+                        gdp_step_reg_batch_kernel<<<dim3((unsigned) sh.g_n, gy, 1u), 256, 0, st>>>(
+                            w.conv + (size_t) g.r0 * ch_loc, w.decay + (size_t) g.r0 * sh.g_n,
+                            w.beta + (size_t) g.r0 * (sh.g_n * R_), l.ssm_a, l.ssm_dt, gg.s,
+                            w.o_all + (size_t) g.r0 * sh.gdp_v, (int) sh.g_n, (int) Vh_, 1, nullptr, pre_norm);
+                    }
+                } else {
                 gdp_step_reg_batch_kernel<<<dim3((unsigned) sh.g_n, gy, 1u), 256, 0, st>>>(
                     w.conv, w.decay, w.beta, l.ssm_a, l.ssm_dt, gs.s, w.o_all, (int) sh.g_n, (int) Vh_, T,
                     save_vw ? vw.s : nullptr, pre_norm);
+                }
 #endif
                 NCCK(cudaGetLastError());
             }
@@ -37358,6 +37561,41 @@ class cuda_backend final : public backend {
         scale_kernel<<<grid_for(T * (int) Ih_, 256), 256, 0, st>>>(w.idx_w, idx_scale_, T * (int) Ih_);
         NCCK(cudaGetLastError());
 
+        if (bgrp_) {   // batched step: store and attend per row group, each on its own sequence
+            const int idx_mode_b = idx_kv_mode();
+            const int64_t kv_res_b = kv_stream_on_ ? kv_res_ : 0;
+            float * const qkv0 = w.qkv, * const iq0 = w.idx_q, * const iw0 = w.idx_w, * const ao0 = w.attn_out;
+            for (size_t gi = 0; gi < bgrp_->size(); ++gi) {
+                const BatchGrp & g = (*bgrp_)[gi];
+                SeqGpu::KvSt & kg = g.st->kv[(size_t) l.sparse_index * (size_t) tp_n_ + (size_t) di];
+                const int gm = g.st->kv_mode;
+                kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), 1u, 1), 32, 0, st>>>(
+                    kg.k, w.k + (size_t) g.r0 * D_, (int) D_, gm, g.pos0, nullptr,
+                    kv_stream_on_ ? kg.hd_k : nullptr, kv_res_b, 1);
+                kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), 1u, 1), 32, 0, st>>>(
+                    kg.v, w.v + (size_t) g.r0 * Vd_, (int) Vd_, gm, g.pos0, nullptr,
+                    kv_stream_on_ ? kg.hd_v : nullptr, kv_res_b, 1);
+                if (!kg.no_idx) {
+                    kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), 1u, 1), 32, 0, st>>>(
+                        kg.idx_k, w.idx_k_norm + (size_t) g.r0 * Id_, (int) Id_, idx_mode_b, g.pos0, nullptr, nullptr, 0, 1);
+                }
+                NCCK(cudaGetLastError());
+                w.qkv      = qkv0 + (size_t) g.r0 * (size_t) qdim_loc;
+                w.idx_q    = iq0 + (size_t) g.r0 * (size_t) iqdim;
+                w.idx_w    = iw0 + (size_t) g.r0 * (size_t) Ih_;
+                w.attn_out = ao0 + (size_t) g.r0 * (size_t) adim_loc;
+                bc_grp_k0_ = (uint32_t) g.r0; bc_grp_row0_ = g.r0;
+                try {
+                    run_sparse_attn_core(kg, w, (int) sh.h_n, g.pos0, 1, false, false, st, gm);
+                } catch (...) {
+                    w.qkv = qkv0; w.idx_q = iq0; w.idx_w = iw0; w.attn_out = ao0; bc_grp_k0_ = 0; bc_grp_row0_ = 0;
+                    throw;
+                }
+                w.qkv = qkv0; w.idx_q = iq0; w.idx_w = iw0; w.attn_out = ao0; bc_grp_k0_ = 0; bc_grp_row0_ = 0;
+            }
+            launch_gemm(w, l.wo, w.attn_out, adim_loc, w.mixer, (int) E_, T, false, st);
+            return;
+        }
         const int mode = kv_mode;
         const int idx_mode = idx_kv_mode();
         const int64_t * d_p = use_d_pos0 ? w.d_pos0 : nullptr;
@@ -39010,8 +39248,15 @@ class cuda_backend final : public backend {
                         NCCK(cudaMemcpyAsync(verify_hidden(st, di), d.ws.hidden, (size_t) T * E_ * sizeof(float),
                                              cudaMemcpyDeviceToDevice, d.stream));
                     }
+                    if (bgrp_) {   // each sequence keeps its own row's hidden state
+                        for (const BatchGrp & g : *bgrp_) {
+                            NCCK(cudaMemcpyAsync(g.st->last_h_tp[(size_t) di], d.ws.hidden + (size_t) g.r0 * E_,
+                                                 (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, d.stream));
+                        }
+                    } else {
                     NCCK(cudaMemcpyAsync(st.last_h_tp[(size_t) di], d.ws.hidden + (size_t) (T - 1) * E_,
                                          (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, d.stream));
+                    }
                 }
             }
             if (lmode == logits_mode::last || (lmode == logits_mode::all && T <= kVerifyWindow)) {
