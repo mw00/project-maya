@@ -126,16 +126,23 @@ __device__ __forceinline__ void seal_put_code(SealBlock4 * d, int idx, uint8_t v
 }
 
 __device__ __forceinline__ void decode_seal4_lane4_lut(const SealBlock4 * blk, int sub, int lane, float lut_r, float out[4]) {
+#if defined(MAYA_USE_HIP)
     const float ms  = f16_bits_to_f32(blk->mean_scale_f16);
     const float st  = f16_bits_to_f32(blk->tok_std_f16[sub]);
     const uint16_t m0123 = reinterpret_cast<const uint16_t *>(blk->mean_q4)[lane];
+    const uint16_t b0123 = reinterpret_cast<const uint16_t *>(blk->codes + sub * 64)[lane];
+#else
+    const float ms  = f16_bits_to_f32(__ldg(&blk->mean_scale_f16));
+    const float st  = f16_bits_to_f32(__ldg(&blk->tok_std_f16[sub]));
+    const uint16_t m0123 = __ldg(reinterpret_cast<const uint16_t *>(blk->mean_q4) + lane);
+    const uint16_t b0123 = __ldg(reinterpret_cast<const uint16_t *>(blk->codes + sub * 64) + lane);
+#endif
     const uint32_t m01 = m0123 & 0xFFu;
     const uint32_t m23 = m0123 >> 8;
     const float mu0 = (static_cast<float>(m01 & 0x0Fu) - 7.5f) * ms;
     const float mu1 = (static_cast<float>(m01 >> 4) - 7.5f) * ms;
     const float mu2 = (static_cast<float>(m23 & 0x0Fu) - 7.5f) * ms;
     const float mu3 = (static_cast<float>(m23 >> 4) - 7.5f) * ms;
-    const uint16_t b0123 = reinterpret_cast<const uint16_t *>(blk->codes + sub * 64)[lane];
     const uint32_t b01 = b0123 & 0xFFu;
     const uint32_t b23 = b0123 >> 8;
 #if defined(MAYA_USE_HIP)
@@ -536,7 +543,7 @@ __global__ void k_nc_seal4_slots_advance_dev(const Seal4SlotTab * tab_d) {
 // One CTA handles G query heads sharing one KV head so each SealBlock4 is decoded ONCE per G heads.
 // Single-space accumulation: unsealed (sink/ring) V is FWHT-rotated into the sealed basis on the fly.
 template <bool SPLIT, int G>
-__global__ void __launch_bounds__(128)
+__global__ void __launch_bounds__(128, (G <= 4) ? 4 : 2)
 k_nc_seal4_attn_256(const Seal4SlotTab tab, const float * __restrict__ q_all, const int32_t * __restrict__ sel_ids,
                     int nh, int nkv, int topk, float attn_scale,
                     int64_t pos0_imm, const int64_t * __restrict__ d_pos0, int pos_offset,
@@ -544,6 +551,12 @@ k_nc_seal4_attn_256(const Seal4SlotTab tab, const float * __restrict__ q_all, co
                     float * __restrict__ scratch, float * __restrict__ out,
                     const Seal4SlotTab * tab_d = nullptr) {
     constexpr int HD = 256;
+    __shared__ float sm_m[G][4];
+    __shared__ float sm_l[G][4];
+    __shared__ union {
+        float q[G][HD];
+        float acc[G][4][HD];
+    } sm;
     const int t = static_cast<int>(blockIdx.y);
     const int s = multi_slot ? t : 0;
     const Seal4SlotTab & tb = tab_d ? *tab_d : tab;
@@ -583,19 +596,28 @@ k_nc_seal4_attn_256(const Seal4SlotTab tab, const float * __restrict__ q_all, co
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    float qr[G][2][4];
+    // Warp 0 transforms and stages the rotated query into shared memory (aliased with sm.acc)
+    // so all 4 warps share it via broadcast loads, cutting ~32 registers/thread for 2x occupancy.
+    if (warp == 0) {
 #pragma unroll
-    for (int gi = 0; gi < G; ++gi) {
-        const float * q_ptr = q_all + (static_cast<size_t>(t) * static_cast<size_t>(nh) + static_cast<size_t>(h0 + gi)) * HD;
+        for (int gi = 0; gi < G; ++gi) {
+            const float * q_ptr = q_all + (static_cast<size_t>(t) * static_cast<size_t>(nh) + static_cast<size_t>(h0 + gi)) * HD;
 #pragma unroll
-        for (int hf = 0; hf < 2; ++hf) {
-            const float4 f4 = *reinterpret_cast<const float4 *>(q_ptr + hf * 128 + lane * 4);
-            float qq[4] = {f4.x, f4.y, f4.z, f4.w};
-#pragma unroll
-            for (int k = 0; k < 4; ++k) { qr[gi][hf][k] = qq[k] * seal_sign(lane * 4 + k); }
-            warp_fwht128(qr[gi][hf], lane);
+            for (int hf = 0; hf < 2; ++hf) {
+                const float4 f4 = *reinterpret_cast<const float4 *>(q_ptr + hf * 128 + lane * 4);
+                float qq[4] = {
+                    f4.x * seal_sign(lane * 4 + 0),
+                    f4.y * seal_sign(lane * 4 + 1),
+                    f4.z * seal_sign(lane * 4 + 2),
+                    f4.w * seal_sign(lane * 4 + 3),
+                };
+                warp_fwht128(qq, lane);
+                *reinterpret_cast<float4 *>(sm.q[gi] + hf * 128 + lane * 4) =
+                    make_float4(qq[0], qq[1], qq[2], qq[3]);
+            }
         }
     }
+    __syncthreads();
 
     float acc[G][2][4] = {};
     float m[G];
@@ -609,7 +631,7 @@ k_nc_seal4_attn_256(const Seal4SlotTab tab, const float * __restrict__ q_all, co
     const float lut_r = (lane < 16) ? c_seal_lloyd4[lane] : 0.0f;
 
     for (int idx = global_warp; idx < width; idx += total_warps) {
-        const int64_t c = ids ? static_cast<int64_t>(ids[idx]) : static_cast<int64_t>(idx);
+        const int64_t c = ids ? static_cast<int64_t>(__ldg(&ids[idx])) : static_cast<int64_t>(idx);
         if (c < 0 || c >= n_kv) { continue; }
 
         const bool is_sink   = (c < kSealSinkToks);
@@ -617,12 +639,21 @@ k_nc_seal4_attn_256(const Seal4SlotTab tab, const float * __restrict__ q_all, co
         const int64_t blk16  = c >> 4;
         const int sub        = static_cast<int>(c & 15);
 
-        float kr[2][4] = {};
+        float dot_g[G] = {};
         if (is_sealed) {
 #pragma unroll
             for (int hf = 0; hf < 2; ++hf) {
+                float kr[4] = {};
                 const SealBlock4 * kb = seal_read_ptr(k_seal, host_k_seal, ring_blocks, ring_lo, blk16, nkv, 2, kvh, hf);
-                if (kb) { decode_seal4_lane4_lut(kb, sub, lane, lut_r, kr[hf]); }
+                if (kb) { decode_seal4_lane4_lut(kb, sub, lane, lut_r, kr); }
+#pragma unroll
+                for (int gi = 0; gi < G; ++gi) {
+                    const float4 qf = *reinterpret_cast<const float4 *>(sm.q[gi] + hf * 128 + lane * 4);
+                    dot_g[gi] = fmaf(qf.x, kr[0], dot_g[gi]);
+                    dot_g[gi] = fmaf(qf.y, kr[1], dot_g[gi]);
+                    dot_g[gi] = fmaf(qf.z, kr[2], dot_g[gi]);
+                    dot_g[gi] = fmaf(qf.w, kr[3], dot_g[gi]);
+                }
             }
         } else {
             const uint16_t * ksrc = (is_sink ? k_sink : k_ring) +
@@ -630,28 +661,24 @@ k_nc_seal4_attn_256(const Seal4SlotTab tab, const float * __restrict__ q_all, co
                                     static_cast<size_t>(kvh * HD);
 #pragma unroll
             for (int hf = 0; hf < 2; ++hf) {
-                load_f16x4_as_f32(ksrc + hf * 128 + lane * 4, kr[hf]);
+                float kr[4] = {};
+                load_f16x4_as_f32(ksrc + hf * 128 + lane * 4, kr);
+#pragma unroll
+                for (int gi = 0; gi < G; ++gi) {
+                    const float * q_ptr = q_all + (static_cast<size_t>(t) * static_cast<size_t>(nh) + static_cast<size_t>(h0 + gi)) * HD;
+                    const float4 f4 = __ldg(reinterpret_cast<const float4 *>(q_ptr + hf * 128 + lane * 4));
+                    dot_g[gi] = fmaf(f4.x, kr[0], dot_g[gi]);
+                    dot_g[gi] = fmaf(f4.y, kr[1], dot_g[gi]);
+                    dot_g[gi] = fmaf(f4.z, kr[2], dot_g[gi]);
+                    dot_g[gi] = fmaf(f4.w, kr[3], dot_g[gi]);
+                }
             }
         }
 
         float pv[G];
 #pragma unroll
         for (int gi = 0; gi < G; ++gi) {
-            float dot = 0.0f;
-            if (is_sealed) {
-#pragma unroll
-                for (int hf = 0; hf < 2; ++hf) {
-                    dot += qr[gi][hf][0] * kr[hf][0] + qr[gi][hf][1] * kr[hf][1] +
-                           qr[gi][hf][2] * kr[hf][2] + qr[gi][hf][3] * kr[hf][3];
-                }
-            } else {
-                const float * q_ptr = q_all + (static_cast<size_t>(t) * static_cast<size_t>(nh) + static_cast<size_t>(h0 + gi)) * HD;
-#pragma unroll
-                for (int hf = 0; hf < 2; ++hf) {
-                    const float4 f4 = *reinterpret_cast<const float4 *>(q_ptr + hf * 128 + lane * 4);
-                    dot += f4.x * kr[hf][0] + f4.y * kr[hf][1] + f4.z * kr[hf][2] + f4.w * kr[hf][3];
-                }
-            }
+            float dot = dot_g[gi];
 #pragma unroll
             for (int off = 16; off >= 1; off >>= 1) {
                 dot += __shfl_xor_sync(0xffffffffu, dot, off);
@@ -672,12 +699,17 @@ k_nc_seal4_attn_256(const Seal4SlotTab tab, const float * __restrict__ q_all, co
             }
         }
 
-        float vr[2][4] = {};
         if (is_sealed) {
 #pragma unroll
             for (int hf = 0; hf < 2; ++hf) {
+                float vr[4] = {};
                 const SealBlock4 * vb = seal_read_ptr(v_seal, host_v_seal, ring_blocks, ring_lo, blk16, nkv, 2, kvh, hf);
-                if (vb) { decode_seal4_lane4_lut(vb, sub, lane, lut_r, vr[hf]); }
+                if (vb) { decode_seal4_lane4_lut(vb, sub, lane, lut_r, vr); }
+#pragma unroll
+                for (int gi = 0; gi < G; ++gi) {
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) { acc[gi][hf][k] = fmaf(pv[gi], vr[k], acc[gi][hf][k]); }
+                }
             }
         } else {
             const uint16_t * vsrc = (is_sink ? v_sink : v_ring) +
@@ -685,26 +717,21 @@ k_nc_seal4_attn_256(const Seal4SlotTab tab, const float * __restrict__ q_all, co
                                     static_cast<size_t>(kvh * HD);
 #pragma unroll
             for (int hf = 0; hf < 2; ++hf) {
-                load_f16x4_as_f32(vsrc + hf * 128 + lane * 4, vr[hf]);
+                float vr[4] = {};
+                load_f16x4_as_f32(vsrc + hf * 128 + lane * 4, vr);
 #pragma unroll
-                for (int k = 0; k < 4; ++k) { vr[hf][k] *= seal_sign(lane * 4 + k); }
-                warp_fwht128(vr[hf], lane);
-            }
-        }
-
+                for (int k = 0; k < 4; ++k) { vr[k] *= seal_sign(lane * 4 + k); }
+                warp_fwht128(vr, lane);
 #pragma unroll
-        for (int gi = 0; gi < G; ++gi) {
+                for (int gi = 0; gi < G; ++gi) {
 #pragma unroll
-            for (int hf = 0; hf < 2; ++hf) {
-#pragma unroll
-                for (int k = 0; k < 4; ++k) { acc[gi][hf][k] = fmaf(pv[gi], vr[hf][k], acc[gi][hf][k]); }
+                    for (int k = 0; k < 4; ++k) { acc[gi][hf][k] = fmaf(pv[gi], vr[k], acc[gi][hf][k]); }
+                }
             }
         }
     }
 
-    __shared__ float sm_m[G][4];
-    __shared__ float sm_l[G][4];
-    __shared__ float sm_acc[G][4][HD];
+    __syncthreads();  // all warps finished reading sm.q before aliasing into sm.acc
 
 #pragma unroll
     for (int gi = 0; gi < G; ++gi) {
@@ -718,7 +745,7 @@ k_nc_seal4_attn_256(const Seal4SlotTab tab, const float * __restrict__ q_all, co
 #pragma unroll
         for (int hf = 0; hf < 2; ++hf) {
 #pragma unroll
-            for (int k = 0; k < 4; ++k) { sm_acc[gi][warp][hf * 128 + lane * 4 + k] = acc[gi][hf][k]; }
+            for (int k = 0; k < 4; ++k) { sm.acc[gi][warp][hf * 128 + lane * 4 + k] = acc[gi][hf][k]; }
         }
     }
     __syncthreads();
@@ -738,8 +765,8 @@ k_nc_seal4_attn_256(const Seal4SlotTab tab, const float * __restrict__ q_all, co
             const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
             float * o = out + (static_cast<size_t>(t) * static_cast<size_t>(nh) + static_cast<size_t>(h)) * HD;
             for (int d = tid; d < HD; d += 128) {
-                const float val = sm_acc[gi][0][d] * w0 + sm_acc[gi][1][d] * w1 +
-                                  sm_acc[gi][2][d] * w2 + sm_acc[gi][3][d] * w3;
+                const float val = sm.acc[gi][0][d] * w0 + sm.acc[gi][1][d] * w1 +
+                                  sm.acc[gi][2][d] * w2 + sm.acc[gi][3][d] * w3;
                 o[d] = val * inv_l;
             }
         } else {
@@ -750,8 +777,8 @@ k_nc_seal4_attn_256(const Seal4SlotTab tab, const float * __restrict__ q_all, co
                 dst[1] = gl;
             }
             for (int d = tid; d < HD; d += 128) {
-                dst[2 + d] = sm_acc[gi][0][d] * w0 + sm_acc[gi][1][d] * w1 +
-                             sm_acc[gi][2][d] * w2 + sm_acc[gi][3][d] * w3;
+                dst[2 + d] = sm.acc[gi][0][d] * w0 + sm.acc[gi][1][d] * w1 +
+                             sm.acc[gi][2][d] * w2 + sm.acc[gi][3][d] * w3;
             }
         }
     }

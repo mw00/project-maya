@@ -13591,6 +13591,44 @@ __global__ void indexer_scores_slots_kernel(const float * __restrict__ idx_q, co
     const float * w_s  = idx_w + (size_t) slot * (size_t) Ih;
     float *       sc_s = scores + (size_t) slot * (size_t) score_stride;
     const uint8_t * idx_k_cache = tab->idx_k[slot];
+    if (Id == 128 && Ih == 4) {
+        const float4 q0 = __ldg(&reinterpret_cast<const float4 *>(q_s +   0u)[threadIdx.x & 31]);
+        const float4 q1 = __ldg(&reinterpret_cast<const float4 *>(q_s + 128u)[threadIdx.x & 31]);
+        const float4 q2 = __ldg(&reinterpret_cast<const float4 *>(q_s + 256u)[threadIdx.x & 31]);
+        const float4 q3 = __ldg(&reinterpret_cast<const float4 *>(q_s + 384u)[threadIdx.x & 31]);
+        const float  w0 = __ldg(&w_s[0]);
+        const float  w1 = __ldg(&w_s[1]);
+        const float  w2 = __ldg(&w_s[2]);
+        const float  w3 = __ldg(&w_s[3]);
+        const int warp_g = ((int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x) >> 5;
+        const int lane   = (int) threadIdx.x & 31;
+        const int stride = ((int) gridDim.x * (int) blockDim.x) >> 5;
+        const int m      = kv_effective_mode(mode, 128);
+        for (int n = warp_g; n < n_vis; n += stride) {
+            float k0, k1, k2, k3;
+            nc_load_idx_k_128_lane4(idx_k_cache, n, m, lane, k0, k1, k2, k3);
+            float d0 = q0.x * k0 + q0.y * k1 + q0.z * k2 + q0.w * k3;
+            float d1 = q1.x * k0 + q1.y * k1 + q1.z * k2 + q1.w * k3;
+            float d2 = q2.x * k0 + q2.y * k1 + q2.z * k2 + q2.w * k3;
+            float d3 = q3.x * k0 + q3.y * k1 + q3.z * k2 + q3.w * k3;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                d0 += __shfl_down_sync(0xffffffffu, d0, off);
+                d1 += __shfl_down_sync(0xffffffffu, d1, off);
+                d2 += __shfl_down_sync(0xffffffffu, d2, off);
+                d3 += __shfl_down_sync(0xffffffffu, d3, off);
+            }
+            if (lane == 0) {
+                float sc = 0.0f;
+                if (d0 > 0.0f) { sc += w0 * d0; }
+                if (d1 > 0.0f) { sc += w1 * d1; }
+                if (d2 > 0.0f) { sc += w2 * d2; }
+                if (d3 > 0.0f) { sc += w3 * d3; }
+                sc_s[n] = sc;
+            }
+        }
+        return;
+    }
     if (Id <= 256) {
         const int warp_g = ((int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x) >> 5;
         const int lane   = (int) threadIdx.x & 31;
@@ -20989,6 +21027,8 @@ struct Workspace {
     float * routed = nullptr, * routed_norm = nullptr, * latent = nullptr, * routed_out = nullptr;
     float * router_logits = nullptr, * scores_idx = nullptr, * scores_attn = nullptr, * logits = nullptr;
     float * mqa_part_o = nullptr, * mqa_part_ml = nullptr;
+    uint8_t * seal4_stage_k = nullptr, * seal4_stage_v = nullptr;
+    size_t    seal4_stage_bytes = 0;
     uint2 * ar_dma_d = nullptr;
     uint2 * ar_dma_d1 = nullptr;
     float * ar_dma_sc_d = nullptr;
@@ -21969,6 +22009,22 @@ class cuda_backend final : public backend {
                      (devs_[i].integrated ? "iGPU" : "dGPU") + "]";
 #else
             uint64_t reserve = opt.vram_reserve;
+            if (const char * rl = std::getenv("MAYA_NC_RESERVE_GB_LIST"); rl && *rl) {
+                std::vector<double> rlist;
+                const char * p = rl;
+                while (*p) {
+                    while (*p == ' ' || *p == ',' || *p == ':') { ++p; }
+                    if (!*p) { break; }
+                    char * end = nullptr;
+                    const double v = std::strtod(p, &end);
+                    if (end == p) { break; }
+                    if (v >= 0.0) { rlist.push_back(v); }
+                    p = end;
+                }
+                if (rlist.size() == devs_.size()) {
+                    reserve = (uint64_t) (rlist[i] * (double) (1ull << 30));
+                }
+            }
 #if defined(MAYA_USE_SYCL) && !defined(_WIN32)
             // WSL2 GPU-PV (/dev/dxg) cannot query WDDM live free VRAM (sysman free_memory == 0), so
             // global_mem_size includes ~1 GiB used by the Windows host desktop/driver. Keep ~1.37 GiB
@@ -22590,6 +22646,7 @@ class cuda_backend final : public backend {
                                                : 0ull;
                 fixed_d[(size_t) d] = tp_replicated_bytes + sparse_kv_tot + ws_base + g0_x;
             }
+            const std::vector<double> tp_w_init = tp_w;
             bool tp_fits = false;
             std::vector<int64_t> g0v, gnv, h0v, hnv, fx0v, fxnv, fd0v, fdnv, v0v, vnv;
             // Rotate remainder tie-breaks across GPUs so GPU 0 (which already holds token_embd) is not overloaded.
@@ -22656,7 +22713,7 @@ class cuda_backend final : public backend {
             if (try_tp_mapped_embd) {
                 std::vector<uint64_t> fixed_m = fixed_d;
                 if (fixed_m[0] >= m.token_embd->nbytes) { fixed_m[0] -= m.token_embd->nbytes; }
-                std::vector<double> tp_wm((size_t) N_dev, 1.0);
+                std::vector<double> tp_wm = tp_w_init;
                 std::vector<int64_t> mg0, mgn, mh0, mhn, mfx0, mfxn, mfd0, mfdn, mv0, mvn;
                 bool m_fits = false;
                 for (int iter = 0; iter < 12; ++iter) {
@@ -22692,6 +22749,15 @@ class cuda_backend final : public backend {
                         }
                     }
                     if (m_fits || !adjusted) { break; }
+                }
+                if (!m_fits) {
+                    std::fprintf(stderr, "nemochonk: TP=%d mapped-embd check failed:", N_dev);
+                    for (int d = 0; d < N_dev; ++d) {
+                        std::fprintf(stderr, " d%d(bud=%.2fG,fix=%.2fG,w=%.3f)",
+                                     d, (double) devs_[(size_t) d].budget / (double) (1ull << 30),
+                                     (double) fixed_m[(size_t) d] / (double) (1ull << 30), tp_wm[(size_t) d]);
+                    }
+                    std::fprintf(stderr, "\n");
                 }
                 if (m_fits) {
                     cudaSetDevice(devs_[0].runtime);
@@ -25574,7 +25640,10 @@ class cuda_backend final : public backend {
                 : 0ull;
             const uint64_t nowmma_extra_b = 0ull;
 #endif
-            return (uint64_t) (ded_fl + attn_fl + log_fl) * sizeof(float) + ar_vram_b + nowmma_extra_b + (16ull << 20);
+            const uint64_t seal4_stage_b = (kv_stream_on_ && kv_mode_ == 3 && env_flag("MAYA_NC_SEAL4_STAGE") != 0)
+                ? (2ull * (uint64_t) seal4_pool_bytes(seal4_blocks_for(n_ctx_), 1, (int) D_))
+                : 0ull;
+            return (uint64_t) (ded_fl + attn_fl + log_fl) * sizeof(float) + ar_vram_b + nowmma_extra_b + seal4_stage_b + (16ull << 20);
         };
         std::vector<uint32_t> sp_on_dev(devs_.size(), 0);
         std::vector<uint32_t> gdp_on_dev(devs_.size(), 0);
@@ -26151,6 +26220,17 @@ class cuda_backend final : public backend {
             w.idx_topk_counts  = reinterpret_cast<uint32_t *>(w.take_i(topk_cap * (size_t) (2 * kTopkMaxP)));
             w.mqa_part_o       = w.take((size_t) w.mqa_batch_cap * (size_t) h_w * (size_t) kMqaSplits * (size_t) Vd_);
             w.mqa_part_ml      = w.take((size_t) w.mqa_batch_cap * (size_t) h_w * (size_t) kMqaSplits * 2u);
+            if (kv_stream_on_ && kv_mode_ == 3 && env_flag("MAYA_NC_SEAL4_STAGE") != 0) {
+                const size_t sb = (size_t) seal4_pool_bytes(seal4_blocks_for(n_ctx_), 1, (int) D_);
+                const size_t sf = (sb + sizeof(float) - 1u) / sizeof(float);
+                w.seal4_stage_k = reinterpret_cast<uint8_t *>(w.take(sf));
+                w.seal4_stage_v = reinterpret_cast<uint8_t *>(w.take(sf));
+                w.seal4_stage_bytes = sb;
+                if (di_idx == 0) {
+                    std::fprintf(stderr, "nemochonk: seal4 prefill VRAM stage ON (%.2f MiB x 2 = %.2f MiB/GPU)\n",
+                                 (double) sb / (double) (1ull << 20), (double) (sb * 2u) / (double) (1ull << 20));
+                }
+            }
             if (tp_) {
                 w.ar_dma_d             = reinterpret_cast<uint2 *>(w.take(dma_f4 * 2u));
                 w.ar_dma_d1            = reinterpret_cast<uint2 *>(w.take(dma_f4_1 * 2u));
@@ -39762,6 +39842,30 @@ class cuda_backend final : public backend {
         const int       iqdim    = (int) (Ih_ * Id_);
         const bool      fast_idx = (Id_ == 128u) && (Ih_ <= 8u);
         const bool      fast_mqa = (D_ == 256u) && (Vd_ == 256u);
+        // Stage all spilled seal4 prefix blocks [0..stored_blks) from pinned host RAM into HBM2 ONCE per layer
+        // per prefill chunk (T >= 2) and run with ring_blocks=0 (direct linear HBM2 addressing, no modulo):
+        //   1. Runs k_nc_seal4_attn_256 at 900 GB/s HBM2 instead of 12 GB/s PCIe RTTs.
+        //   2. Prevents ring-wrap overwrite corruption when seal4_append_host advances the VRAM ring past
+        //      earlier tokens t in the same chunk (which would otherwise read overwritten k_seal/v_seal slots
+        //      whenever stored_blks > ring_blocks, including at kv_resident=28672 with T=4096!).
+        Seal4State staged_s4 = kv.seal4;
+        if (mode == 3 && kv_stream_on_ && !use_d_pos0 && T >= 2 &&
+            kv.seal4.ring_blocks > 0 && kv.h_k != nullptr && kv.h_v != nullptr &&
+            w.seal4_stage_k != nullptr && w.seal4_stage_v != nullptr) {
+            const int64_t stored_blks = seal4_blocks_for(pos0 + (int64_t) T);
+            if (stored_blks > kv.seal4.ring_blocks) {
+                const size_t copy_bytes = seal4_pool_bytes(stored_blks, 1, (int) D_);
+                if (copy_bytes > 0 && copy_bytes <= w.seal4_stage_bytes) {
+                    NCCK(cudaMemcpyAsync(w.seal4_stage_k, kv.h_k, copy_bytes, cudaMemcpyHostToDevice, st));
+                    NCCK(cudaMemcpyAsync(w.seal4_stage_v, kv.h_v, copy_bytes, cudaMemcpyHostToDevice, st));
+                    staged_s4.k_seal      = w.seal4_stage_k;
+                    staged_s4.v_seal      = w.seal4_stage_v;
+                    staged_s4.host_k_seal = nullptr;
+                    staged_s4.host_v_seal = nullptr;
+                    staged_s4.ring_blocks = 0;
+                }
+            }
+        }
 
         for (int t0 = 0; t0 < T; ) {
             bool do_sel = false;
@@ -39929,14 +40033,19 @@ class cuda_backend final : public backend {
                 } else
 #endif
                 {
-                    int s_splits = std::min(8, kMqaSplits);
+                    static const int s4_split_cfg = []() {
+                        const char * e = std::getenv("MAYA_NC_SEAL4_SPLITS");
+                        const int v = e ? std::atoi(e) : 8;
+                        return (v >= 1 && v <= kMqaSplits) ? v : 8;
+                    }();
+                    int s_splits = std::min(s4_split_cfg, kMqaSplits);
                     const size_t part_cap = (size_t) w.mqa_batch_cap * (size_t) H_loc * (size_t) kMqaSplits * (size_t) Vd_;
                     while (s_splits > 1 &&
                            (size_t) tb * (size_t) H_loc * (size_t) s_splits * 258u > part_cap) {
                         s_splits >>= 1;
                     }
                     float * s_scr = (s_splits > 1) ? w.mqa_part_o : nullptr;
-                    seal4_attn_256(kv.seal4, w.qkv + (size_t) t0 * (size_t) qdim_loc, sel_d,
+                    seal4_attn_256(staged_s4, w.qkv + (size_t) t0 * (size_t) qdim_loc, sel_d,
                                    tb, H_loc, 1, (int) topk_, attn_scale_, pos0, d_p, t0,
                                    do_sel, s_splits, s_scr, w.attn_out + (size_t) t0 * (size_t) adim_loc, st);
                     NCCK(cudaGetLastError());
