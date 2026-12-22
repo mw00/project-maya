@@ -128,20 +128,20 @@ using nc::pdl_launch;
 #endif
 
 static inline bool nc_is_sticky_cuda_error(cudaError_t e) {
-#if defined(MAYA_USE_HIP)
-    return e == hipErrorIllegalAddress || e == hipErrorLaunchFailure ||
-           e == hipErrorIllegalInstruction || e == hipErrorMisalignedAddress ||
-           e == hipErrorAssert || e == hipErrorInvalidAddressSpace ||
-           e == hipErrorECCUncorrectable || e == hipErrorContextIsDestroyed;
-#elif defined(MAYA_USE_SYCL)
-    (void) e;
-    return false;
-#else
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
     return e == cudaErrorIllegalAddress || e == cudaErrorLaunchFailure ||
            e == cudaErrorIllegalInstruction || e == cudaErrorMisalignedAddress ||
            e == cudaErrorAssert || e == cudaErrorHardwareStackError ||
            e == cudaErrorInvalidAddressSpace || e == cudaErrorInvalidPc ||
            e == cudaErrorECCUncorrectable || e == cudaErrorContextIsDestroyed;
+#elif defined(MAYA_USE_HIP)
+    return e == hipErrorIllegalAddress || e == hipErrorLaunchFailure ||
+           e == hipErrorIllegalInstruction || e == hipErrorMisalignedAddress ||
+           e == hipErrorAssert || e == hipErrorInvalidAddressSpace ||
+           e == hipErrorECCUncorrectable || e == hipErrorContextIsDestroyed;
+#else
+    (void) e;
+    return false;
 #endif
 }
 
