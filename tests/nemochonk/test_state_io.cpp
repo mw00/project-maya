@@ -5,6 +5,8 @@
 //   - streamed host-RAM KV with VRAM ring wrap (--kv-streaming on --kv-resident 16)
 //   - MTP state roundtrip (last_h + mtp_kv + draft parity)
 //   - restore point export/import (rp_write / rp_read) + seq_restore
+//   - seq_restore / seq_fork far behind the sequence's end (--kv seal4, resident and streamed): the logits after it are
+//     those of a sequence that never went past the point
 //   - error safety: truncated, trailing bytes, bad magic/version, KV mismatch, over-ctx leave live seq untouched
 #include "nc_backend.h"
 #include "nc_model.h"
@@ -187,6 +189,57 @@ bool run_suite(const std::string & tag, nc::backend & be, int64_t prompt_len, bo
     return true;
 }
 
+std::vector<int32_t> tokens_of(int64_t n, uint32_t seed, int32_t V) {
+    std::vector<int32_t> t((size_t) n);
+    uint32_t x = seed * 2654435761u + 1u;
+    for (auto & v : t) {
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+        v = 1 + (int32_t) (x % (uint32_t) (V - 1));
+    }
+    return t;
+}
+
+// `turn` read in one call (the prefill path), then its first tokens again one at a time (the decode path)
+std::vector<float> turn_logits(nc::backend & be, int32_t seq, const std::vector<int32_t> & turn, int decode) {
+    std::vector<float> all;
+    for (int i = 0; i < decode; ++i) {
+        const std::vector<float> l = append_and_logits(be, seq, {turn[(size_t) i]});
+        all.insert(all.end(), l.begin(), l.end());
+    }
+    const std::vector<float> l = append_and_logits(be, seq, turn);
+    all.insert(all.end(), l.begin(), l.end());
+    return all;
+}
+
+// A sequence cut back `over` inputs to a point at `at`, and a fork of it there, against one that ended there.
+bool run_rewind(const std::string & tag, nc::backend & be, int64_t at, int64_t over) {
+    const int32_t V = (int32_t) be.info().n_vocab;
+    const std::vector<int32_t> head = tokens_of(at, 7, V), more = tokens_of(over, 11, V), turn = tokens_of(24, 13, V);
+    const int32_t ref = be.seq_new(), s = be.seq_new(), f = be.seq_new();
+    (void) append_and_logits(be, ref, head);
+    const std::vector<float> want = turn_logits(be, ref, turn, 12);
+
+    (void) append_and_logits(be, s, head);
+    const nc::restore_point rp = be.rp_take(s);
+    (void) append_and_logits(be, s, more);
+    (void) append_and_logits(be, f, more);  // (the fork's target held something else)
+    be.seq_fork(s, f, rp.id);
+    bool ok = check_logits_exact((tag + ":fork").c_str(), want, turn_logits(be, f, turn, 12));
+    // the source goes on as if nothing had happened
+    be.seq_clear(ref);
+    (void) append_and_logits(be, ref, head);
+    (void) append_and_logits(be, ref, more);
+    ok = check_logits_exact((tag + ":source").c_str(), turn_logits(be, ref, turn, 12), turn_logits(be, s, turn, 12)) && ok;
+    be.seq_restore(s, rp.id);
+    ok = check_logits_exact((tag + ":rewind").c_str(), want, turn_logits(be, s, turn, 12)) && ok;
+    be.rp_free(rp.id);
+    be.seq_free(ref);
+    be.seq_free(s);
+    be.seq_free(f);
+    if (ok) { std::printf("[%s] PASS (point %lld, %lld past it, bit-exact)\n", tag.c_str(), (long long) at, (long long) over); }
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -225,6 +278,32 @@ int main(int argc, char ** argv) {
         bool         mtp;
     };
     const bool has_mtp = m->has_mtp();
+    if (m->hp.head_dim == 256) {  // --kv seal4 needs 256-wide heads (make_tiny_gguf.py --head-dim 256)
+        bool ok = true;
+        struct S4 { const char * name; const char * stream; int64_t res; };
+        for (const S4 & c : {S4{"seal4", "off", 0}, S4{"seal4-stream64", "on", 64}, S4{"seal4-stream256", "on", 256}}) {
+            for (int mtp = 0; mtp <= (has_mtp ? 1 : 0); ++mtp) {
+                nc::cuda_backend_options gopt;
+                gopt.devices      = {dev_id};
+                gopt.n_ctx        = 4096;
+                gopt.n_seq_max    = 3;
+                gopt.kv           = "seal4";
+                gopt.kv_streaming = c.stream;
+                gopt.kv_resident  = c.res;
+                gopt.mtp          = mtp != 0;
+                auto be = nc::make_cuda_backend(*m, gopt);
+                const std::string tag = std::string("gpu:") + c.name + (mtp ? "+mtp" : "");
+                for (const int64_t n : {24, 100, 130, 407, 1200}) { ok = run_suite(tag, *be, n, mtp != 0) && ok; }
+                for (const int64_t at : {60, 128, 137, 400, 1003}) {
+                    for (const int64_t over : {20, 300, 1500}) {
+                        ok = run_rewind(tag + ":" + std::to_string(at) + "+" + std::to_string(over), *be, at, over) && ok;
+                    }
+                }
+            }
+        }
+        std::cout << (ok ? "nc_test_state_io (seal4): PASS\n" : "nc_test_state_io (seal4): FAIL\n");
+        return ok ? 0 : 1;
+    }
     const std::vector<Case> cases = {
         {"gpu:f16",           "f16",  "off", 0,  24, false},
         {"gpu:q8",            "q8",   "off", 0,  24, false},

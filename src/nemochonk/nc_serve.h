@@ -125,6 +125,8 @@ struct serve_options {
                                                  // last turn (-1: none)
     int                  keep_max       = 0;     // conversations set aside besides the live one (0: none; PAUSE
                                                  // keep's still is, with backend::state_io)
+    int                  keep_points    = 0;     // restore points one of them takes along (0: all)
+    bool                 keep_shared    = false; // --parallel: one list for every conversation, prefixes copied between them
     uint64_t             keep_bytes     = UINT64_MAX;  // the RAM they may hold together
     int64_t              keep_min       = 1024;  // the shortest conversation set aside (tokens)
     std::string          keep_file;              // where they are written at the end and read at the start ("": none)

@@ -955,7 +955,9 @@ void seal4_append_host(const Seal4State & st, const float * k, const float * v,
     }
     const int64_t end_pos = pos0 + N;
     const int64_t target_end = std::max<int64_t>(kSealSinkToks, (end_pos - kSealLagToks) & ~int64_t(kSealBlockToks - 1));
-    const int64_t blk_begin = std::max<int64_t>(kSealSinkToks / kSealBlockToks, pos0 >> 4);
+    // The last call left its newest kSealLagToks (up to 47) tokens unsealed: start at those blocks, not at pos0's (the
+    // kernel skips what is sealed already). They are still in the FP16 ring, which is written after this.
+    const int64_t blk_begin = std::max<int64_t>(kSealSinkToks / kSealBlockToks, (pos0 - kSealLagToks) >> 4);
     const int64_t blk_end   = target_end >> 4;
     if (blk_end > blk_begin) {
         const int nhalf = hd / 128;

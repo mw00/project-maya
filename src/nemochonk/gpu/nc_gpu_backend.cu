@@ -27865,6 +27865,10 @@ class cuda_backend final : public backend {
             mem_.experts_ssd_bytes  = es_b;
         }
         rp_bytes_ = 100 + 16ull * gdp_count_ + state_per;
+        if (kv_mode_ == 3) {  // the FP16 tail (at most 47 tokens of K and V a layer)
+            rp_bytes_ += ((uint64_t) sparse_count_ + (mtp_ ? 1u : 0u)) *
+                         (16ull + 2ull * (uint64_t) (kSealLagToks + kSealBlockToks - 1) * (uint64_t) seal4_row_b());
+        }
         {
             bool need_map = (env_flag("MAYA_NC_KEEP_MMAP") == 1) ||
                             !host_regs_.regions.empty() ||
@@ -30557,6 +30561,54 @@ class cuda_backend final : public backend {
         }
         load_fixed(st, it->second.bytes);
     }
+    // seal4: only the point's own prefix is copied, not the whole source (a short shared prompt out of a long one).
+    void seq_fork(int32_t src, int32_t dst, int32_t rp) override {
+        need(src); need(dst);
+        const auto it = rps_.find(rp);
+        if (it == rps_.end()) { throw error(strf_("no restore point %d", rp)); }
+        SeqGpu & a = *seqs_[(size_t) src];
+        SeqGpu & b = *seqs_[(size_t) dst];
+        const int64_t n = it->second.pos;
+        if (&a == &b || a.len < n) { throw error("seq_fork: the source does not hold the point's inputs"); }
+        if (a.kv_mode != 3) {
+            seq_copy(src, dst);
+            seq_restore(dst, rp);
+            return;
+        }
+        drain_mixed_helper_if_needed();
+        for (const DevCtx & d : devs_) {
+            cudaSetDevice(d.runtime);
+            NCCK(cudaDeviceSynchronize());
+        }
+        const size_t n_kv = (size_t) sparse_count_ + (mtp_ ? 1u : 0u);
+        const size_t rb_i = kv_row_bytes(idx_kv_mode(), Id_);
+        const size_t sink_b = 2u * (((size_t) kSealSinkToks * (size_t) D_ * 2u + 15u) & ~size_t(15u));  // K and V
+        b.kv_mode = a.kv_mode;
+        for_each_dev_parallel([&](int di) {
+            for (size_t i = 0; i < n_kv; ++i) {
+                const SeqGpu::KvSt & ka = *copies_of_kv(a, i)[(size_t) di];
+                SeqGpu::KvSt &       kb = *copies_of_kv(b, i)[(size_t) di];
+                const int64_t rows = i < (size_t) sparse_count_ ? n : std::max<int64_t>(0, n - 1);
+                const size_t  pb   = seal4_pool_bytes(seal4_blocks_for(rows), 1, (int) D_);
+                cudaSetDevice(devs_[(size_t) ka.di].runtime);
+                if (kv_stream_on_) {
+                    std::memcpy(kb.h_k, ka.h_k, pb);
+                    std::memcpy(kb.h_v, ka.h_v, pb);
+                } else if (pb > 0) {
+                    NCCK(cudaMemcpy(kb.k, ka.k, pb, cudaMemcpyDeviceToDevice));
+                    NCCK(cudaMemcpy(kb.v, ka.v, pb, cudaMemcpyDeviceToDevice));
+                }
+                if (kv_idx_host_) { std::memcpy(kb.h_idx_k, ka.h_idx_k, (size_t) rows * rb_i); }
+                else if (rows > 0) {
+                    NCCK(cudaMemcpy(kb.idx_k, ka.idx_k, (size_t) rows * rb_i, cudaMemcpyDeviceToDevice));
+                }
+                NCCK(cudaMemcpy(kb.seal4_aux, ka.seal4_aux, sink_b, cudaMemcpyDeviceToDevice));
+                kb.n = rows;
+            }
+        });
+        b.len = n;
+        load_fixed(b, it->second.bytes);  // the GDP state, the FP16 tail, sealed_until and the block ring
+    }
     uint64_t rp_bytes_at(int64_t) const override { return rp_bytes_; }
     bool state_io() const override { return true; }
     void seq_write(int32_t seq, std::vector<uint8_t> & out) const override {
@@ -32719,6 +32771,7 @@ class cuda_backend final : public backend {
     static constexpr uint32_t kGpuStateVersion = 1u;
     static constexpr uint32_t kGpuFixedMagic   = 0x4652434Eu;  // "NCRF"
     static constexpr uint32_t kGpuFixedVersion = 2u;
+    static constexpr uint32_t kGpuFixedVersionSeal4 = 3u;  // v2 + the unsealed FP16 K/V tail of every sparse layer
 
     static void append_raw_bytes(std::vector<uint8_t> & out, const void * p, size_t n) {
         if (!n) { return; }
@@ -32852,7 +32905,124 @@ class cuda_backend final : public backend {
         }
     }
 
-    // serialize GDP states (and MTP last_h) for a restore point (NCRF v2 layout)
+    // --- seal4 state helpers ---------------------------------------------------------------------------------------
+    // The sealed_until a sequence of n inputs has when it was only ever appended to: the last 32..47 tokens stay FP16.
+    static int64_t seal4_fresh_until(int64_t n) {
+        return std::max<int64_t>(kSealSinkToks, (n - (int64_t) kSealLagToks) & ~int64_t(kSealBlockToks - 1));
+    }
+    size_t seal4_row_b() const { return (size_t) D_ * 2u; }  // one FP16 token of one pool (nkv = 1)
+
+    // [lo, hi) of the FP16 ring as at most two linear segments: fn(ring slot, offset from lo, count)
+    template <typename F>
+    static void seal4_ring_segments(int64_t lo, int64_t hi, F fn) {
+        for (int64_t c = lo; c < hi;) {
+            const int64_t slot = c & int64_t(kSealRingToks - 1);
+            const int64_t cnt  = std::min<int64_t>(hi - c, (int64_t) kSealRingToks - slot);
+            fn(slot, c - lo, cnt);
+            c += cnt;
+        }
+    }
+
+    // The K/V states of a sequence that hold different bytes (TP replicates the one-KV-head K/V on every device).
+    std::vector<const SeqGpu::KvSt *> distinct_kv(const SeqGpu & st) const {
+        std::vector<const SeqGpu::KvSt *> v;
+        const size_t step = tp_ ? (size_t) tp_n_ : 1u;
+        for (size_t si = 0; si < (size_t) sparse_count_; ++si) { v.push_back(&st.kv[si * step]); }
+        if (mtp_) { v.push_back(tp_ ? &st.mtp_kv_tp[0] : &st.mtp_kv); }
+        return v;
+    }
+    // ... and every device's copy of the i-th of them
+    std::vector<SeqGpu::KvSt *> copies_of_kv(SeqGpu & st, size_t i) {
+        std::vector<SeqGpu::KvSt *> v;
+        const bool mtp = i >= (size_t) sparse_count_;
+        if (!tp_) {
+            v.push_back(mtp ? &st.mtp_kv : &st.kv[i]);
+            return v;
+        }
+        for (int di = 0; di < tp_n_; ++di) {
+            v.push_back(mtp ? &st.mtp_kv_tp[(size_t) di] : &st.kv[i * (size_t) tp_n_ + (size_t) di]);
+        }
+        return v;
+    }
+
+    void append_seal4_tails(const SeqGpu & st, std::vector<uint8_t> & out) const {
+        const size_t rb = seal4_row_b();
+        const std::vector<const SeqGpu::KvSt *> kvs = distinct_kv(st);
+        for (size_t i = 0; i < kvs.size(); ++i) {
+            const SeqGpu::KvSt * kv = kvs[i];
+            const int64_t  n  = i < (size_t) sparse_count_ ? st.len : std::max<int64_t>(0, st.len - 1);  // (MTP: one behind)
+            const int64_t  lo = std::min<int64_t>(n, seal4_fresh_until(n));
+            const uint64_t hd[2] = {(uint64_t) n, (uint64_t) (n - lo)};
+            append_raw_bytes(out, hd, sizeof(hd));
+            const size_t tb = (size_t) hd[1] * rb;
+            const size_t at = out.size();
+            out.resize(at + 2u * tb);
+            cudaSetDevice(devs_[(size_t) kv->di].runtime);
+            seal4_ring_segments(lo, n, [&](int64_t slot, int64_t off, int64_t cnt) {
+                NCCK(cudaMemcpy(out.data() + at + (size_t) off * rb,
+                                reinterpret_cast<const uint8_t *>(kv->seal4.k_ring) + (size_t) slot * rb,
+                                (size_t) cnt * rb, cudaMemcpyDeviceToHost));
+                NCCK(cudaMemcpy(out.data() + at + tb + (size_t) off * rb,
+                                reinterpret_cast<const uint8_t *>(kv->seal4.v_ring) + (size_t) slot * rb,
+                                (size_t) cnt * rb, cudaMemcpyDeviceToHost));
+            });
+        }
+    }
+
+    // The VRAM block ring of a streamed seal4 cache holds the window that ends at n: every sealed block of it comes
+    // back from the host mirror (a longer sequence left its own, later blocks in those places).
+    void seal4_refill_ring(SeqGpu::KvSt & kv, int64_t n, int64_t until) {
+        const int64_t rb = kv.seal4.ring_blocks;
+        if (rb <= 0 || kv.h_k == nullptr || kv.h_v == nullptr) { return; }
+        const int64_t stored = seal4_blocks_for(n);
+        const int64_t hi     = std::min<int64_t>(stored, until / kSealBlockToks);
+        const size_t  bb     = seal4_pool_bytes(1, 1, (int) D_);
+        for (int64_t b = std::max<int64_t>(0, stored - rb); b < hi;) {
+            const int64_t slot = b % rb;
+            const int64_t cnt  = std::min<int64_t>(hi - b, rb - slot);
+            NCCK(cudaMemcpy(kv.k + (size_t) slot * bb, kv.h_k + (size_t) b * bb, (size_t) cnt * bb, cudaMemcpyHostToDevice));
+            NCCK(cudaMemcpy(kv.v + (size_t) slot * bb, kv.h_v + (size_t) b * bb, (size_t) cnt * bb, cudaMemcpyHostToDevice));
+            b += cnt;
+        }
+    }
+
+    // Cuts a seal4 cache back to n inputs exactly as it was there: the FP16 tail and sealed_until of that length, and
+    // the block ring. (Lowering sealed_until alone leaves up to 15 tokens, and the whole block ring once the cut is
+    // longer than it, reading K/V of the inputs that were cut off.)
+    void seal4_restore_tail(SeqGpu::KvSt & kv, int64_t n, const uint8_t * tail_k, const uint8_t * tail_v) {
+        cudaSetDevice(devs_[(size_t) kv.di].runtime);
+        const size_t  rb    = seal4_row_b();
+        const int64_t until = seal4_fresh_until(n);
+        seal4_ring_segments(std::min<int64_t>(n, until), n, [&](int64_t slot, int64_t off, int64_t cnt) {
+            NCCK(cudaMemcpy(reinterpret_cast<uint8_t *>(kv.seal4.k_ring) + (size_t) slot * rb,
+                            tail_k + (size_t) off * rb, (size_t) cnt * rb, cudaMemcpyHostToDevice));
+            NCCK(cudaMemcpy(reinterpret_cast<uint8_t *>(kv.seal4.v_ring) + (size_t) slot * rb,
+                            tail_v + (size_t) off * rb, (size_t) cnt * rb, cudaMemcpyHostToDevice));
+        });
+        seal4_refill_ring(kv, n, until);
+        seal4_set_sealed_until(kv.seal4, (int32_t) until, nullptr);
+        NCCK(cudaGetLastError());
+        kv.n = n;
+    }
+
+    // fn(device index) for every device, on a thread each (host copies of a long cache: one memcpy per NUMA side)
+    template <typename F>
+    void for_each_dev_parallel(F fn) const {
+        const size_t nd = tp_ ? (size_t) tp_n_ : 1u;
+        if (nd == 1u) { fn(0); return; }
+        std::vector<std::exception_ptr> err(nd);
+        std::vector<std::thread> th;
+        th.reserve(nd);
+        for (size_t di = 0; di < nd; ++di) {
+            th.emplace_back([&, di]() {
+                try { fn((int) di); } catch (...) { err[di] = std::current_exception(); }
+            });
+        }
+        for (auto & t : th) { t.join(); }
+        for (auto & e : err) { if (e) { std::rethrow_exception(e); } }
+    }
+
+    // serialize GDP states (and MTP last_h) for a restore point (NCRF v2 layout; v3 with --kv seal4)
     std::vector<uint8_t> serialize_fixed(const SeqGpu & st) const {
         const size_t conv_n = (size_t) 3 * (size_t) m_.hp.gdp_channels();
         const size_t s_n    = (size_t) G_ * (size_t) Vh_ * (size_t) K_;
@@ -32863,7 +33033,7 @@ class cuda_backend final : public backend {
         auto u32 = [&](uint32_t v) { append_raw_bytes(out, &v, 4); };
         auto u64 = [&](uint64_t v) { append_raw_bytes(out, &v, 8); };
         u32(kGpuFixedMagic);
-        u32(kGpuFixedVersion);
+        u32(st.kv_mode == 3 ? kGpuFixedVersionSeal4 : kGpuFixedVersion);
         u64((uint64_t) E_); u64((uint64_t) S_); u64((uint64_t) n_layer_); u64((uint64_t) gdp_count_);
         u64((uint64_t) sparse_count_); u64((uint64_t) G_); u64((uint64_t) K_); u64((uint64_t) Vh_);
         u64((uint64_t) D_); u64((uint64_t) Id_);
@@ -32879,12 +33049,15 @@ class cuda_backend final : public backend {
             u64((uint64_t) lh.size());
             append_raw_bytes(out, lh.data(), lh.size() * sizeof(float));
         }
+        if (st.kv_mode == 3) { append_seal4_tails(st, out); }
         return out;
     }
 
+    struct Seal4TailRef { int64_t n = 0; size_t k = 0, v = 0; };
+
     int64_t validate_fixed(const uint8_t * data, size_t n, int * kv_mode_out = nullptr,
                            std::vector<std::pair<size_t, size_t>> * gdp_offs = nullptr,
-                           size_t * lh_off_out = nullptr) const {
+                           size_t * lh_off_out = nullptr, std::vector<Seal4TailRef> * tails = nullptr) const {
         size_t off = 0;
         auto rd32 = [&]() -> uint32_t {
             if (n - off < 4u) { throw error("restore point: truncated"); }
@@ -32894,7 +33067,7 @@ class cuda_backend final : public backend {
             if (n - off < 8u) { throw error("restore point: truncated"); }
             uint64_t v; std::memcpy(&v, data + off, 8); off += 8; return v;
         };
-        if (rd32() != kGpuFixedMagic || rd32() != kGpuFixedVersion) {
+        if (rd32() != kGpuFixedMagic || rd32() != (kv_mode_ == 3 ? kGpuFixedVersionSeal4 : kGpuFixedVersion)) {
             throw error("restore point: bad magic or version");
         }
         const uint64_t want_geo[10] = {
@@ -32937,6 +33110,22 @@ class cuda_backend final : public backend {
             if (lh_off_out) { *lh_off_out = off; }
             off += (size_t) hlen * 4u;
         }
+        if (saved_kv_mode == 3) {
+            const size_t n_kv = (size_t) sparse_count_ + (mtp_ ? 1u : 0u);
+            for (size_t i = 0; i < n_kv; ++i) {
+                const uint64_t want_n = i < (size_t) sparse_count_ ? len : (len > 0 ? len - 1u : 0u);
+                const uint64_t kn     = rd64();
+                const uint64_t rows   = rd64();
+                if (kn != want_n ||
+                    (int64_t) rows != (int64_t) kn - std::min<int64_t>((int64_t) kn, seal4_fresh_until((int64_t) kn))) {
+                    throw error("restore point: unexpected K/V tail");
+                }
+                const size_t tb = (size_t) rows * seal4_row_b();
+                if (2u * tb > n - off) { throw error("restore point: truncated"); }
+                if (tails) { tails->push_back(Seal4TailRef{(int64_t) kn, off, off + tb}); }
+                off += 2u * tb;
+            }
+        }
         if (off != n) { throw error("restore point: trailing bytes"); }
         if (kv_mode_out) { *kv_mode_out = saved_kv_mode; }
         return (int64_t) len;
@@ -32946,8 +33135,15 @@ class cuda_backend final : public backend {
         int saved_kv_mode = 0;
         std::vector<std::pair<size_t, size_t>> gdp_offs;
         size_t lh_off = 0;
-        const int64_t saved_len = validate_fixed(b.data(), b.size(), &saved_kv_mode, &gdp_offs, &lh_off);
+        std::vector<Seal4TailRef> tails;
+        const int64_t saved_len = validate_fixed(b.data(), b.size(), &saved_kv_mode, &gdp_offs, &lh_off, &tails);
         if (saved_len > st.len) { throw error("restore point: longer than the sequence"); }
+        if (st.kv_mode == 3) {  // (the kernels in flight write the host mirror and the rings)
+            for (const DevCtx & d : devs_) {
+                cudaSetDevice(d.runtime);
+                NCCK(cudaDeviceSynchronize());
+            }
+        }
         if (kv_auto_ && st.kv_mode == 1 && saved_kv_mode == 2) {
             convert_seq_f16_to_q8(st);
         }
@@ -32968,6 +33164,18 @@ class cuda_backend final : public backend {
         st.mtp_pend_from_pos0 = false;
         st.vw_active = false;
         st.len = saved_len;
+        if (st.kv_mode == 3) {
+            for (size_t i = 0; i < tails.size(); ++i) {
+                for (SeqGpu::KvSt * kv : copies_of_kv(st, i)) {
+                    seal4_restore_tail(*kv, tails[i].n, b.data() + tails[i].k, b.data() + tails[i].v);
+                }
+            }
+            for (const DevCtx & d : devs_) {
+                cudaSetDevice(d.runtime);
+                NCCK(cudaStreamSynchronize(0));
+            }
+            return;
+        }
         for (auto & kv : st.kv) {
             cudaSetDevice(devs_[(size_t) kv.di].runtime);
             truncate_kv_st(kv, st.len, st.kv_mode, 0);
@@ -33001,12 +33209,15 @@ class cuda_backend final : public backend {
         }
         const int kv_m = st.kv_mode;
         const int idx_m = idx_kv_mode();
-        if (kv_m == 3) {
-            throw error("sequence state: serialization with --kv seal4 is not implemented yet");
-        }
-        const size_t rb_k = kv_row_bytes(kv_m, D_);
-        const size_t rb_v = kv_row_bytes(kv_m, Vd_);
+        const bool s4 = kv_m == 3;
+        const size_t rb_k = s4 ? 0u : kv_row_bytes(kv_m, D_);
+        const size_t rb_v = s4 ? 0u : kv_row_bytes(kv_m, Vd_);
         const size_t rb_i = kv_row_bytes(idx_m, Id_);
+        // seal4: whole 16-token blocks, then the FP16 sink, ring and sealed_until (aux)
+        auto pool_b = [&](int64_t rows, size_t rb) -> size_t {
+            return s4 ? seal4_pool_bytes(seal4_blocks_for(rows), 1, (int) D_) : (size_t) rows * rb;
+        };
+        const size_t aux_b = s4 ? seal4_aux_bytes(1, (int) D_) : 0u;
         const int64_t mn = mtp_ ? std::max<int64_t>(0, len - 1) : 0;
 
         // Synchronize devices so host-mapped streaming/indexer buffers and device buffers are coherent.
@@ -33017,14 +33228,14 @@ class cuda_backend final : public backend {
 
         const uint64_t conv_n = (uint64_t) 3 * (uint64_t) m_.hp.gdp_channels();
         const uint64_t s_n = (uint64_t) G_ * (uint64_t) Vh_ * (uint64_t) K_;
-        const uint64_t kv_layer_payload = 32ull + (uint64_t) len * (uint64_t) (rb_k + rb_v + rb_i);
+        const uint64_t kv_layer_payload = 40ull + pool_b(len, rb_k) + pool_b(len, rb_v) + (uint64_t) len * rb_i + aux_b;
         const uint64_t gdp_layer_payload = 16ull + (conv_n + s_n) * 4ull;
         uint64_t total_est = 4u * 6u + 8u * 12u
                              + (uint64_t) gdp_count_ * gdp_layer_payload
                              + (uint64_t) sparse_count_ * kv_layer_payload;
         if (mtp_) {
             total_est += 8ull + (uint64_t) E_ * 4ull
-                         + 32ull + (uint64_t) mn * (uint64_t) (rb_k + rb_v + rb_i);
+                         + 40ull + pool_b(mn, rb_k) + pool_b(mn, rb_v) + (uint64_t) mn * rb_i + aux_b;
         }
         try {
             out.reserve(orig_sz + (size_t) total_est);
@@ -33034,8 +33245,8 @@ class cuda_backend final : public backend {
                 if (kv.n < n_rows) {
                     throw error("sequence state: internal K/V length shorter than sequence");
                 }
-                const size_t kb = (size_t) n_rows * rb_k;
-                const size_t vb = (size_t) n_rows * rb_v;
+                const size_t kb = pool_b(n_rows, rb_k);
+                const size_t vb = pool_b(n_rows, rb_v);
                 const size_t ib = (size_t) n_rows * rb_i;
                 u64((uint64_t) n_rows);
                 cudaSetDevice(devs_[(size_t) kv.di].runtime);
@@ -33068,6 +33279,12 @@ class cuda_backend final : public backend {
                     } else {
                         NCCK(cudaMemcpy(out.data() + p, kv.idx_k, ib, cudaMemcpyDeviceToHost));
                     }
+                }
+                if (s4) {
+                    u64((uint64_t) aux_b);
+                    const size_t p = out.size();
+                    out.resize(p + aux_b);
+                    NCCK(cudaMemcpy(out.data() + p, kv.seal4_aux, aux_b, cudaMemcpyDeviceToHost));
                 }
             };
 
@@ -33111,8 +33328,30 @@ class cuda_backend final : public backend {
     }
 
     void upload_kv_bytes(SeqGpu::KvSt & kv, int64_t n_rows, const uint8_t * src_k, const uint8_t * src_v,
-                         const uint8_t * src_i, size_t rb_k, size_t rb_v, size_t rb_i) {
+                         const uint8_t * src_i, size_t rb_k, size_t rb_v, size_t rb_i,
+                         const uint8_t * src_aux = nullptr) {
         cudaSetDevice(devs_[(size_t) kv.di].runtime);
+        if (src_aux != nullptr) {  // seal4: whole blocks + the FP16 sink, ring and sealed_until
+            const size_t pb = seal4_pool_bytes(seal4_blocks_for(n_rows), 1, (int) D_);
+            const size_t ib = (size_t) n_rows * rb_i;
+            if (pb > 0) {
+                if (kv_stream_on_) {
+                    std::memcpy(kv.h_k, src_k, pb);
+                    std::memcpy(kv.h_v, src_v, pb);
+                    seal4_refill_ring(kv, n_rows, seal4_fresh_until(n_rows));
+                } else {
+                    NCCK(cudaMemcpy(kv.k, src_k, pb, cudaMemcpyHostToDevice));
+                    NCCK(cudaMemcpy(kv.v, src_v, pb, cudaMemcpyHostToDevice));
+                }
+            }
+            if (ib > 0) {
+                if (kv_idx_host_) { std::memcpy(kv.h_idx_k, src_i, ib); }
+                else { NCCK(cudaMemcpy(kv.idx_k, src_i, ib, cudaMemcpyHostToDevice)); }
+            }
+            NCCK(cudaMemcpy(kv.seal4_aux, src_aux, seal4_aux_bytes(1, (int) D_), cudaMemcpyHostToDevice));
+            kv.n = n_rows;
+            return;
+        }
         if (n_rows > 0) {
             const size_t kb = (size_t) n_rows * rb_k;
             const size_t vb = (size_t) n_rows * rb_v;
@@ -33203,8 +33442,9 @@ class cuda_backend final : public backend {
             throw error(strf_("sequence state: it holds %llu inputs; the context holds %lld",
                               (unsigned long long) len, (long long) n_ctx_));
         }
-        const size_t rb_k = kv_row_bytes(saved_kv_mode, D_);
-        const size_t rb_v = kv_row_bytes(saved_kv_mode, Vd_);
+        const bool   s4   = saved_kv_mode == 3;
+        const size_t rb_k = s4 ? 0u : kv_row_bytes(saved_kv_mode, D_);
+        const size_t rb_v = s4 ? 0u : kv_row_bytes(saved_kv_mode, Vd_);
         const size_t rb_i = kv_row_bytes(saved_idx_mode, Id_);
         const int64_t vram_rows = kv_stream_on_ ? kv_res_ : n_ctx_;
         const int64_t ring_cnt  = kv_stream_on_ ? std::min<int64_t>((int64_t) len, kv_res_) : (int64_t) len;
@@ -33234,11 +33474,15 @@ class cuda_backend final : public backend {
             gdp_offs.emplace_back(c_off, s_off);
         }
 
-        struct KvOffs { size_t k = 0, v = 0, i = 0; };
+        struct KvOffs { size_t k = 0, v = 0, i = 0, aux = 0; };
         std::vector<KvOffs> kv_offs;
         kv_offs.reserve(sparse_count_);
-        const uint64_t expect_kb = len * (uint64_t) rb_k;
-        const uint64_t expect_vb = len * (uint64_t) rb_v;
+        auto pool_b = [&](uint64_t rows, size_t rb) -> uint64_t {
+            return s4 ? (uint64_t) seal4_pool_bytes(seal4_blocks_for((int64_t) rows), 1, (int) D_) : rows * (uint64_t) rb;
+        };
+        const uint64_t aux_b     = s4 ? (uint64_t) seal4_aux_bytes(1, (int) D_) : 0ull;
+        const uint64_t expect_kb = pool_b(len, rb_k);
+        const uint64_t expect_vb = pool_b(len, rb_v);
         const uint64_t expect_ib = len * (uint64_t) rb_i;
         for (uint32_t si = 0; si < sparse_count_; ++si) {
             if (rd64() != len) { throw error("sequence state: K/V length differs from the cell count"); }
@@ -33246,6 +33490,7 @@ class cuda_backend final : public backend {
             ko.k = take_bytes(expect_kb, "K");
             ko.v = take_bytes(expect_vb, "V");
             ko.i = take_bytes(expect_ib, "indexer K");
+            if (s4) { ko.aux = take_bytes(aux_b, "seal4 aux"); }
             kv_offs.push_back(ko);
         }
 
@@ -33259,9 +33504,10 @@ class cuda_backend final : public backend {
             lh_off = off;
             off += (size_t) hlen * 4u;
             if (rd64() != want_mn) { throw error("sequence state: MTP K/V length mismatch"); }
-            mtp_offs.k = take_bytes(want_mn * (uint64_t) rb_k, "MTP K");
-            mtp_offs.v = take_bytes(want_mn * (uint64_t) rb_v, "MTP V");
+            mtp_offs.k = take_bytes(pool_b(want_mn, rb_k), "MTP K");
+            mtp_offs.v = take_bytes(pool_b(want_mn, rb_v), "MTP V");
             mtp_offs.i = take_bytes(want_mn * (uint64_t) rb_i, "MTP indexer K");
+            if (s4) { mtp_offs.aux = take_bytes(aux_b, "MTP seal4 aux"); }
         }
         if (off != n) { throw error("sequence state: trailing bytes"); }
 
@@ -33271,6 +33517,28 @@ class cuda_backend final : public backend {
             NCCK(cudaDeviceSynchronize());
         }
         upload_gdp_bytes(st, data, gdp_offs);
+        if (s4) {
+            if (mtp_) { kv_offs.push_back(mtp_offs); }
+            for_each_dev_parallel([&](int di) {
+                for (size_t i = 0; i < kv_offs.size(); ++i) {
+                    const KvOffs & ko = kv_offs[i];
+                    upload_kv_bytes(*copies_of_kv(st, i)[(size_t) di],
+                                    (int64_t) (i < (size_t) sparse_count_ ? len : want_mn),
+                                    data + ko.k, data + ko.v, data + ko.i, 0u, 0u, rb_i, data + ko.aux);
+                }
+                if (mtp_) {
+                    cudaSetDevice(devs_[(size_t) di].runtime);
+                    NCCK(cudaMemcpy(tp_ ? st.last_h_tp[(size_t) di] : st.last_h, data + lh_off,
+                                    (size_t) E_ * sizeof(float), cudaMemcpyHostToDevice));
+                }
+            });
+            st.len = (int64_t) len;
+            st.kv_mode = saved_kv_mode;
+            st.mtp_pend_toks.clear();
+            st.mtp_pend_from_pos0 = false;
+            st.vw_active = false;
+            return;
+        }
         for (uint32_t si = 0; si < sparse_count_; ++si) {
             const uint8_t * sk = data + kv_offs[(size_t) si].k;
             const uint8_t * sv = data + kv_offs[(size_t) si].v;
@@ -39842,14 +40110,13 @@ class cuda_backend final : public backend {
         const int       iqdim    = (int) (Ih_ * Id_);
         const bool      fast_idx = (Id_ == 128u) && (Ih_ <= 8u);
         const bool      fast_mqa = (D_ == 256u) && (Vd_ == 256u);
-        // Stage all spilled seal4 prefix blocks [0..stored_blks) from pinned host RAM into HBM2 ONCE per layer
-        // per prefill chunk (T >= 2) and run with ring_blocks=0 (direct linear HBM2 addressing, no modulo):
-        //   1. Runs k_nc_seal4_attn_256 at 900 GB/s HBM2 instead of 12 GB/s PCIe RTTs.
-        //   2. Prevents ring-wrap overwrite corruption when seal4_append_host advances the VRAM ring past
-        //      earlier tokens t in the same chunk (which would otherwise read overwritten k_seal/v_seal slots
-        //      whenever stored_blks > ring_blocks, including at kv_resident=28672 with T=4096!).
+        // A prefill chunk over a streamed seal4 cache: the sealed prefix is copied from the host mirror into VRAM once per
+        // layer (one linear copy) and read there (ring_blocks = 0). It is faster than every row reading its top-k tokens
+        // over PCIe, and it is needed for the result: the append above has already moved the VRAM block ring to the
+        // chunk's end, so the ring no longer holds the window of the chunk's earlier rows. Up to 16 rows stay inside
+        // what the seal lag keeps out of the ring, and read it directly.
         Seal4State staged_s4 = kv.seal4;
-        if (mode == 3 && kv_stream_on_ && !use_d_pos0 && T >= 2 &&
+        if (mode == 3 && kv_stream_on_ && !use_d_pos0 && T > 16 &&
             kv.seal4.ring_blocks > 0 && kv.h_k != nullptr && kv.h_v != nullptr &&
             w.seal4_stage_k != nullptr && w.seal4_stage_v != nullptr) {
             const int64_t stored_blks = seal4_blocks_for(pos0 + (int64_t) T);

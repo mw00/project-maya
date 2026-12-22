@@ -92,13 +92,14 @@ def mxfp4_gguf_bytes(tensors, raw_name, scale_name) -> tuple[np.ndarray, tuple]:
 def write_tiny_gguf(out_path: pathlib.Path, seed: int = 0, pattern: str = "M-M*E*E*EME",
                     write_checkpoint: pathlib.Path | None = None,
                     mtp: bool = False,
-                    mtp_sidecar: pathlib.Path | None = None) -> dict:
+                    mtp_sidecar: pathlib.Path | None = None,
+                    head_dim: int = 128, index_topk: int = 3, index_dim: int = 4) -> dict:
     sharing = ",".join("full" if c == "*" else "off" for c in pattern)
     params = S.make_params(
         pattern=pattern, sharing=sharing,
-        dim=16, hidden_dim=32, head_dim=128, n_heads=2, n_kv_heads=1, vocab_size=32,
+        dim=16, hidden_dim=32, head_dim=head_dim, n_heads=2, n_kv_heads=1, vocab_size=32,
         gdp_heads=2, gdp_qk_dim=128, gdp_v_dim=64, gdp_householders=3, gdp_conv=4,
-        index_topk=3, index_heads=2, index_dim=4,
+        index_topk=index_topk, index_heads=2, index_dim=index_dim,
         moe_experts=8, moe_topk=3, moe_intermediate=64, moe_latent=32, moe_shared=1,
         routed_scale=3.16, router_bias_space="score", num_residuals=3, max_forget=0.1,
         mtp=mtp,
@@ -342,11 +343,15 @@ def main():
     ap.add_argument("--checkpoint", default=None, help="also write the matching safetensors checkpoint dir")
     ap.add_argument("--mtp", action="store_true", help="include inline MTP block")
     ap.add_argument("--mtp-sidecar", default=None, help="write MTP block to separate mtp-*.gguf")
+    ap.add_argument("--head-dim", type=int, default=128, help="attention head size (--kv seal4 needs 256)")
+    ap.add_argument("--index-topk", type=int, default=3)
+    ap.add_argument("--index-dim", type=int, default=4)
     a = ap.parse_args()
     p = write_tiny_gguf(pathlib.Path(a.out), a.seed, a.pattern,
                         pathlib.Path(a.checkpoint) if a.checkpoint else None,
                         mtp=a.mtp or bool(a.mtp_sidecar),
-                        mtp_sidecar=pathlib.Path(a.mtp_sidecar) if a.mtp_sidecar else None)
+                        mtp_sidecar=pathlib.Path(a.mtp_sidecar) if a.mtp_sidecar else None,
+                        head_dim=a.head_dim, index_topk=a.index_topk, index_dim=a.index_dim)
     print("wrote", a.out)
 
 

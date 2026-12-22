@@ -1158,8 +1158,11 @@ int run(int argc, char ** argv) {
     const int64_t  keep_mib = env_i64_alias("MAYA_NC_SLOT_MIB", "MAYA_Q4_SLOT_MIB", 0, INT64_C(1) << 40, 0);
     const int64_t  file_mib = env_i64_alias("MAYA_NC_SLOT_FILE_MIB", "MAYA_Q4_SLOT_FILE_MIB", 1, INT64_C(1) << 40, 16384);
     const int64_t  watchdog = env_i64("MAYA_Q4_WATCHDOG_S", 0, 7 * 86400, 1800);
+    const int      keep_points = (int) env_i64("MAYA_NC_SLOT_POINTS", 0, 64, 0);
+    const bool     keep_shared = keep_on && a.parallel > 1 && env_i64("MAYA_NC_SLOT_SHARE", 0, 1, 1) == 1;
     const char *   file_env = env_str_alias("MAYA_NC_SLOT_FILE", "MAYA_Q4_SLOT_FILE");
-    const std::string keep_file = file_env ? std::string(file_env) : a.model + ".ncslots";
+    const std::string keep_file = !file_env ? a.model + ".ncslots"
+                                            : std::string(file_env) == "off" ? std::string() : std::string(file_env);
 
     nc::serve_options so;
     so.arch = hp.arch;
@@ -1192,6 +1195,8 @@ int run(int argc, char ** argv) {
     so.keep_max = keep_on ? keep_cap : 0;
     so.keep_bytes = keep_mib > 0 ? (uint64_t) keep_mib << 20 : UINT64_MAX;
     so.keep_min = keep_min;
+    so.keep_points = keep_points;
+    so.keep_shared = keep_shared;
     if (keep_on) {
         so.keep_file = keep_file;
         so.keep_file_bytes = (uint64_t) file_mib << 20;

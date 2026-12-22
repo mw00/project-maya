@@ -1442,6 +1442,7 @@ struct serve_session::impl {
         std::vector<float>            st_row;  // starts= masked row (the single path's st_row, per slot)
     };
     int                                 n_par = 1;  // conversations at once (1: the path above)
+    convo_pool                          pool;       // (opt.keep_shared) what they share
     std::vector<std::unique_ptr<mslot>> slots;
     uint64_t                            use_clock = 0;
     draft_policy                        dpol;
@@ -1538,7 +1539,8 @@ struct serve_session::impl {
                 mslot & s = *slots.back();
                 s.smp.reset(new sampler((int32_t) std::max<uint32_t>(1, n_vocab)));
                 // the first conversation keeps the conversations set aside in the file; the others in RAM only
-                s.cv.reset(new convo(be, convo_options_of(opt, i == 0), [this](const std::string & x) { say(x); }));
+                s.cv.reset(new convo(be, convo_options_of(opt, i == 0), [this](const std::string & x) { say(x); },
+                                     opt.keep_shared ? &pool : nullptr));
                 s.end_mask = end_mask;
                 s.logits.reserve(n_vocab);
                 s.used = ++use_clock;
@@ -1547,6 +1549,10 @@ struct serve_session::impl {
             say(strf("maya-nemochonk: %d conversations at once (--parallel): a GEN carries rid=<id>, its lines are tagged "
                      "with it; STOP <rid> / PAUSE <rid> end that one, a bare STOP / WRAP every one",
                      n_par));
+            if (opt.keep_shared) {
+                say("maya-nemochonk: the conversations share the ones set aside and their prompts' common prefixes "
+                    "(MAYA_NC_SLOT_SHARE=0 turns it off)");
+            }
             if (!opt.keep_file.empty()) {
                 say(strf("maya-nemochonk: kept conversations are written to %s from the first conversation's state; the "
                          "others keep theirs in RAM", opt.keep_file.c_str()));
@@ -1575,6 +1581,7 @@ struct serve_session::impl {
         c.keep_max      = o.keep_max;
         c.keep_bytes    = o.keep_bytes;
         c.keep_min      = o.keep_min;
+        c.keep_points   = o.keep_points;
         c.file          = keep_file ? o.keep_file : std::string();
         c.key           = keep_file ? o.keep_key : std::string();
         c.file_bytes    = o.keep_file_bytes;
@@ -1663,7 +1670,7 @@ struct serve_session::impl {
         uint64_t kept = 0;
         if (n_par > 1) {
             for (const auto & sp : slots) {
-                kept += sp->cv->kept_bytes();
+                kept = opt.keep_shared ? sp->cv->kept_bytes() : kept + sp->cv->kept_bytes();
             }
         } else {
             kept = cv.kept_bytes();
@@ -2328,7 +2335,30 @@ struct serve_session::impl {
     // conversations on one number each (a chat on 0, background work on 1) is never taken for another's by the prefix
     // choice: a short shared prefix (the system prompt's start) would otherwise send an unrelated prompt to the
     // conversation whose state it overwrites.
+    // keep_shared: the longest prefix decides only when the prompt goes on with that conversation (at least half of it
+    // stays). A prompt that shares just its start (another agent with the same system prompt) takes the least recently
+    // used one instead, where convo::prepare copies the shared start in and sets aside what was there.
     mslot * slot_for(const std::vector<int32_t> & ids, int32_t pin = -1) {
+        if (opt.keep_shared && pin < 0) {
+            mslot * cont = nullptr, * lru = nullptr;
+            int64_t cont_n = 0;
+            for (auto & sp : slots) {
+                if (sp->rid >= 0) {
+                    continue;
+                }
+                const int64_t held = (int64_t) sp->cv->live().size();
+                const int64_t r    = sp->cv->reach(ids);
+                if (r > cont_n && 2 * r >= held) {
+                    cont   = sp.get();
+                    cont_n = r;
+                }
+                if (lru == nullptr || (held == 0) > (lru->cv->live().empty()) ||
+                    ((held == 0) == lru->cv->live().empty() && sp->used < lru->used)) {
+                    lru = sp.get();
+                }
+            }
+            return cont != nullptr ? cont : lru;
+        }
         mslot * best     = nullptr;
         size_t  best_pre = 0;
         for (size_t i = 0; i < slots.size(); ++i) {
