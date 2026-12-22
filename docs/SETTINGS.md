@@ -3474,6 +3474,15 @@ The legacy `MAYA_Q4_SLOT_KEEP`, `MAYA_Q4_SLOT_CAP`, `MAYA_Q4_SLOT_MIN`, `MAYA_Q4
 `MAYA_Q4_SLOT_FILE_MIB` names continue to work as fallbacks whenever the corresponding `MAYA_NC_SLOT_*` variable is
 unset.
 
+## NemoChonk Nano: VRAM per GPU under tensor parallelism
+
+- `MAYA_NC_TP_LIGHT=<gpu>:<GiB>` (default unset): keeps about that much more VRAM free on one GPU, for a desktop or another
+  program, by moving MoE slices to the others. A slice is one aligned block of the MoE width of a single layer, so no layer
+  waits for more than one extra slice (three when the MTP block gives, which happens first). Example: `3:1.25`. The start log says what moved.
+- `MAYA_NC_RESERVE_GB_LIST=<g0>,<g1>,...` (default unset): `--reserve-gb` for each GPU.
+- `MAYA_NC_SEAL4_STAGE` (default `1`, `0` turns it off): with `--kv seal4 --kv-streaming on`, prompt chunks copy the blocks they need from host RAM
+  into a small VRAM stage first (about 71 MiB per GPU on the 95B model). Long prompts read faster.
+
 ## NemoChonk Nano: repeatable mode (`--repeatable` / `MAYA_NC_REPEATABLE`)
 
 | Setting | Default | What it does |
