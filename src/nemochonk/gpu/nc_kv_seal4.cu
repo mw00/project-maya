@@ -125,7 +125,7 @@ __device__ __forceinline__ void seal_put_code(SealBlock4 * d, int idx, uint8_t v
     if (d) { d->codes[idx] = v; }
 }
 
-__device__ __forceinline__ void decode_seal4_lane4(const SealBlock4 * blk, int sub, int lane, float out[4]) {
+__device__ __forceinline__ void decode_seal4_lane4_lut(const SealBlock4 * blk, int sub, int lane, float lut_r, float out[4]) {
     const float ms  = f16_bits_to_f32(blk->mean_scale_f16);
     const float st  = f16_bits_to_f32(blk->tok_std_f16[sub]);
     const uint16_t m0123 = reinterpret_cast<const uint16_t *>(blk->mean_q4)[lane];
@@ -138,10 +138,37 @@ __device__ __forceinline__ void decode_seal4_lane4(const SealBlock4 * blk, int s
     const uint16_t b0123 = reinterpret_cast<const uint16_t *>(blk->codes + sub * 64)[lane];
     const uint32_t b01 = b0123 & 0xFFu;
     const uint32_t b23 = b0123 >> 8;
+#if defined(MAYA_USE_HIP)
+    (void) lut_r;
     out[0] = fmaf(st, c_seal_lloyd4[b01 & 0x0Fu], mu0);
     out[1] = fmaf(st, c_seal_lloyd4[b01 >> 4],    mu1);
     out[2] = fmaf(st, c_seal_lloyd4[b23 & 0x0Fu], mu2);
     out[3] = fmaf(st, c_seal_lloyd4[b23 >> 4],    mu3);
+#else
+    out[0] = fmaf(st, __shfl_sync(0xffffffffu, lut_r, static_cast<int>(b01 & 0x0Fu)), mu0);
+    out[1] = fmaf(st, __shfl_sync(0xffffffffu, lut_r, static_cast<int>(b01 >> 4)),    mu1);
+    out[2] = fmaf(st, __shfl_sync(0xffffffffu, lut_r, static_cast<int>(b23 & 0x0Fu)), mu2);
+    out[3] = fmaf(st, __shfl_sync(0xffffffffu, lut_r, static_cast<int>(b23 >> 4)),    mu3);
+#endif
+}
+
+__device__ __forceinline__ void decode_seal4_lane4(const SealBlock4 * blk, int sub, int lane, float out[4]) {
+    const float lut_r = (lane < 16) ? c_seal_lloyd4[lane] : 0.0f;
+    decode_seal4_lane4_lut(blk, sub, lane, lut_r, out);
+}
+
+__device__ __forceinline__ void load_f16x4_as_f32(const uint16_t * p, float out[4]) {
+#if defined(MAYA_USE_HIP)
+    out[0] = f16_bits_to_f32(p[0]);
+    out[1] = f16_bits_to_f32(p[1]);
+    out[2] = f16_bits_to_f32(p[2]);
+    out[3] = f16_bits_to_f32(p[3]);
+#else
+    const uint2 u = *reinterpret_cast<const uint2 *>(p);
+    const float2 a = __half22float2(*reinterpret_cast<const __half2 *>(&u.x));
+    const float2 b = __half22float2(*reinterpret_cast<const __half2 *>(&u.y));
+    out[0] = a.x; out[1] = a.y; out[2] = b.x; out[3] = b.y;
+#endif
 }
 
 __global__ void k_nc_seal4_reset(int32_t * sealed_until) {
@@ -579,6 +606,7 @@ k_nc_seal4_attn_256(const Seal4SlotTab tab, const float * __restrict__ q_all, co
     const size_t kv_stride = static_cast<size_t>(nkv) * HD;
     const int total_warps = (SPLIT ? n_splits : 1) * 4;
     const int global_warp = sp * 4 + warp;
+    const float lut_r = (lane < 16) ? c_seal_lloyd4[lane] : 0.0f;
 
     for (int idx = global_warp; idx < width; idx += total_warps) {
         const int64_t c = ids ? static_cast<int64_t>(ids[idx]) : static_cast<int64_t>(idx);
@@ -594,7 +622,7 @@ k_nc_seal4_attn_256(const Seal4SlotTab tab, const float * __restrict__ q_all, co
 #pragma unroll
             for (int hf = 0; hf < 2; ++hf) {
                 const SealBlock4 * kb = seal_read_ptr(k_seal, host_k_seal, ring_blocks, ring_lo, blk16, nkv, 2, kvh, hf);
-                if (kb) { decode_seal4_lane4(kb, sub, lane, kr[hf]); }
+                if (kb) { decode_seal4_lane4_lut(kb, sub, lane, lut_r, kr[hf]); }
             }
         } else {
             const uint16_t * ksrc = (is_sink ? k_sink : k_ring) +
@@ -602,11 +630,7 @@ k_nc_seal4_attn_256(const Seal4SlotTab tab, const float * __restrict__ q_all, co
                                     static_cast<size_t>(kvh * HD);
 #pragma unroll
             for (int hf = 0; hf < 2; ++hf) {
-                const uint16_t * p = ksrc + hf * 128 + lane * 4;
-                kr[hf][0] = f16_bits_to_f32(p[0]);
-                kr[hf][1] = f16_bits_to_f32(p[1]);
-                kr[hf][2] = f16_bits_to_f32(p[2]);
-                kr[hf][3] = f16_bits_to_f32(p[3]);
+                load_f16x4_as_f32(ksrc + hf * 128 + lane * 4, kr[hf]);
             }
         }
 
@@ -653,7 +677,7 @@ k_nc_seal4_attn_256(const Seal4SlotTab tab, const float * __restrict__ q_all, co
 #pragma unroll
             for (int hf = 0; hf < 2; ++hf) {
                 const SealBlock4 * vb = seal_read_ptr(v_seal, host_v_seal, ring_blocks, ring_lo, blk16, nkv, 2, kvh, hf);
-                if (vb) { decode_seal4_lane4(vb, sub, lane, vr[hf]); }
+                if (vb) { decode_seal4_lane4_lut(vb, sub, lane, lut_r, vr[hf]); }
             }
         } else {
             const uint16_t * vsrc = (is_sink ? v_sink : v_ring) +
@@ -661,11 +685,7 @@ k_nc_seal4_attn_256(const Seal4SlotTab tab, const float * __restrict__ q_all, co
                                     static_cast<size_t>(kvh * HD);
 #pragma unroll
             for (int hf = 0; hf < 2; ++hf) {
-                const uint16_t * p = vsrc + hf * 128 + lane * 4;
-                vr[hf][0] = f16_bits_to_f32(p[0]);
-                vr[hf][1] = f16_bits_to_f32(p[1]);
-                vr[hf][2] = f16_bits_to_f32(p[2]);
-                vr[hf][3] = f16_bits_to_f32(p[3]);
+                load_f16x4_as_f32(vsrc + hf * 128 + lane * 4, vr[hf]);
 #pragma unroll
                 for (int k = 0; k < 4; ++k) { vr[hf][k] *= seal_sign(lane * 4 + k); }
                 warp_fwht128(vr[hf], lane);
