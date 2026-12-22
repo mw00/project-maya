@@ -34635,19 +34635,22 @@ struct Model::Impl {
         // the ix_src layer's indexer chains one call the window's runs where they share the parts - every run's
         // rows the same side of the candidates' cap, and the tensor cores' kernel off (its one base); the rounds
         // that do not their per-run chains, as before, as a non-ix_src layer's always do
-        bool sel_multi = l.ix_src && l.ratio > 0 && !l.mtp && d.h_ikrow != nullptr && index_rows_ok();
+        bool sel_multi = l.ix_src && l.ratio > 0 && !l.mtp && d.h_ikrow != nullptr && index_rows_ok(0);
         if (sel_multi) {
             bool r_any = false, r_all = true;
+            int nmax_multi = 0;
             for (int k = 0; k < mp.nrun; ++k) {
                 const MaRun& u = mp.run[k];
                 for (int i = 0; i < u.n; ++i) {
                     const int nn = (int) ((u.p0 + i + 1) / l.ratio);
                     const bool r = (nn + g.cand_blk - 1) / g.cand_blk > g.cand_topk;
+                    const int n_eff = (l.uses_cand && r) ? (g.cand_topk * g.cand_blk) : nn;
+                    if (n_eff > nmax_multi) nmax_multi = n_eff;
                     r_any = r_any || r;
                     r_all = r_all && r;
                 }
             }
-            sel_multi = r_any == r_all;   // (every run the same chain: the candidates' or the plain one)
+            sel_multi = (r_any == r_all) && index_rows_ok(nmax_multi);   // (every run the same chain and below TC min_N)
         }
         for (int k = 0; k < mp.nrun; ++k) {
             const MaRun& u = mp.run[k];
