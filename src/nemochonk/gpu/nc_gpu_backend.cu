@@ -25748,6 +25748,17 @@ class cuda_backend final : public backend {
         load_stage_.release();
     }
 
+    void save_learned() override {
+        if (repeatable_ || profile_path_.empty() || env_flag("MAYA_NC_PROFILE_READONLY") == 1) {
+            return;
+        }
+        if (mixed_helper_ && counters_.expert_lookups > 0) {
+            save_expert_profile();
+        } else if (any_offload_ && !mixed_helper_) {
+            save_offload_expert_profile_blended();
+        }
+    }
+
     ~cuda_backend() override {
         if (mixed_helper_ && !profile_path_.empty() && counters_.expert_lookups > 0 &&
             env_flag("MAYA_NC_PROFILE_READONLY") != 1) {

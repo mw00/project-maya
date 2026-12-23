@@ -2227,6 +2227,30 @@ struct serve_session::impl {
                      (unsigned long long) (c1.expert_lookups - c0.expert_lookups));
         emit(tail);
         ch->done(idx);
+        save_learned_now_and_then();
+    }
+
+    // Periodically flush the learned expert profile after completed requests so an engine terminated
+    // without QUIT still keeps its hot experts on the next launch. MAYA_NC_PROFILE_SAVE_S sets the
+    // interval in seconds (default 600; 0 disables periodic saves and writes only on clean exit).
+    std::chrono::steady_clock::time_point learned_saved_at_ = std::chrono::steady_clock::now();
+    void save_learned_now_and_then() {
+        static const long long every_s = []() {
+            const char * e = std::getenv("MAYA_NC_PROFILE_SAVE_S");
+            return (e && *e) ? std::atoll(e) : 600ll;
+        }();
+        if (every_s <= 0) {
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::seconds>(now - learned_saved_at_).count() < every_s) {
+            return;
+        }
+        learned_saved_at_ = now;
+        try {
+            be.save_learned();
+        } catch (...) {
+        }
     }
 
     // --- several conversations (3.4) -----------------------------------------------------------------------------
