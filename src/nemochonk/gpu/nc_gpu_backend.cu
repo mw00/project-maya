@@ -113,6 +113,7 @@ static inline void nc_win_prefetch_ranges(const void * const * ptrs, const size_
 #include <string>
 #include <condition_variable>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -29448,6 +29449,39 @@ class cuda_backend final : public backend {
         }
     };
 
+    // Every GPU's share of a prompt chunk's mixer, launched from its own host thread. A sparse layer is ~1,400 small
+    // launches a GPU: from one thread the last GPU starts 3 x 18 ms after the first, and all wait for it at the all-reduce.
+    template <typename F>
+    void tp_launch_each(int T, F fn) {
+        static const bool on = (env_flag("MAYA_NC_PAR_LAUNCH") != 0);
+        if (!on || tp_n_ < 2 || T < 64) {
+            for (int di = 0; di < tp_n_; ++di) { fn(di); }
+            return;
+        }
+        static TpGraphPool pool;
+        static std::mutex  one;
+        std::lock_guard<std::mutex> only(one);
+        std::vector<std::exception_ptr> err((size_t) tp_n_);
+        auto run = [&](int di) {
+            try { fn(di); } catch (...) { err[(size_t) di] = std::current_exception(); }
+        };
+        {
+            std::lock_guard<std::mutex> lk(pool.mu);
+            pool.ensure(tp_n_ - 1);
+            pool.fn       = run;
+            pool.n_active = tp_n_ - 1;
+            pool.n_done   = 0;
+            ++pool.gen;
+        }
+        pool.cv_go.notify_all();
+        run(0);
+        {
+            std::unique_lock<std::mutex> lk(pool.mu);
+            pool.cv_done.wait(lk, [&] { return pool.n_done == pool.n_active; });
+        }
+        for (auto & e : err) { if (e) { std::rethrow_exception(e); } }
+    }
+
     void launch_tp_graphs_parallel(const cudaGraphExec_t * execs, uint32_t seq_base,
                                    const int64_t * pos0_ptr = nullptr) {
         if (tp_n_ > 1) {
@@ -29993,7 +30027,7 @@ class cuda_backend final : public backend {
         for (uint32_t il = 0; il < n_layer_; ++il) {
             const bool is_moe = (layers_tp_[il][0].ffn == ffn_kind::moe);
             const bool ov_moe_ar = (pb_ar_overlap_en && use_dma_ar && is_moe);
-            for (int di = 0; di < tp_n_; ++di) {
+            tp_launch_each(T, [&](int di) {
                 DevCtx & d = devs_[(size_t) di];
                 LayerGpu & l = layers_tp_[il][(size_t) di];
                 Workspace & w = d.ws;
@@ -30214,7 +30248,7 @@ class cuda_backend final : public backend {
                     launch_gemm(w, l.wo, w.attn_out, adim_loc, w.mixer, (int) E_, T, false, d.stream);
                 }
                 NCCK(cudaGetLastError());
-            }
+            });
             if (ov_moe_ar) {
                 auto null_f  = [&](int) -> float * { return nullptr; };
                 auto null_cf = [&](int) -> const float * { return nullptr; };
@@ -30762,9 +30796,15 @@ class cuda_backend final : public backend {
         RpData & d = rps_[id];
         d.pos = st.len;
         d.bytes = std::move(bytes);
+        rp_prepare_next(d.bytes.capacity());
         return restore_point{id, st.len, (uint64_t) d.bytes.size()};
     }
-    void rp_free(int32_t rp) override { rps_.erase(rp); }
+    void rp_free(int32_t rp) override {
+        const auto it = rps_.find(rp);
+        if (it == rps_.end()) { return; }
+        if (rp_reuse_on() && tp_ && rp_spare_.empty()) { rp_spare_ = std::move(it->second.bytes); }
+        rps_.erase(it);
+    }
     void seq_restore(int32_t seq, int32_t rp) override {
         need(seq);
         drain_mixed_helper_if_needed();
@@ -32457,6 +32497,8 @@ class cuda_backend final : public backend {
     std::vector<std::pair<float, int32_t>> h_scored_;
     std::vector<int32_t> h_sel_;
     std::map<int32_t, RpData> rps_;
+    mutable std::vector<uint8_t>              rp_spare_;  // a freed point's buffer, for the next point
+    mutable std::future<std::vector<uint8_t>> rp_next_;   // or a new one, touched on another thread
     int32_t next_rp_ = 0;
     std::vector<float> rows_;
     std::string name_;
@@ -33088,13 +33130,14 @@ class cuda_backend final : public backend {
         std::memcpy(out.data() + old, p, n);
     }
 
-    void append_gdp_bytes(const SeqGpu & st, std::vector<uint8_t> & out) const {
+    // placed: `out` already has the bytes' place at its end (a reused buffer: growing it would zero ~60 MB first)
+    void append_gdp_bytes(const SeqGpu & st, std::vector<uint8_t> & out, bool placed = false) const {
         const size_t conv_n = (size_t) 3 * (size_t) m_.hp.gdp_channels();
         const size_t s_n = (size_t) G_ * (size_t) Vh_ * (size_t) K_;
         const size_t rec_b = (8u + conv_n * sizeof(float)) + (8u + s_n * sizeof(float));
         if (tp_) {
-            const size_t base = out.size();
-            out.resize(base + (size_t) gdp_count_ * rec_b);
+            const size_t base = out.size() - (placed ? (size_t) gdp_count_ * rec_b : 0u);
+            if (!placed) { out.resize(base + (size_t) gdp_count_ * rec_b); }
             const size_t ch_full = (size_t) (4 * GdpD_ + 3 * GdpV_);
             std::vector<std::vector<float>> conv_loc((size_t) tp_n_);
             for (int di = 0; di < tp_n_; ++di) {
@@ -33565,14 +33608,35 @@ class cuda_backend final : public backend {
         for (auto & e : err) { if (e) { std::rethrow_exception(e); } }
     }
 
+    // Restore points are ~60 MB each and taken while a prompt is read; the first touch of that much new memory costs
+    // ~20 ms with the GPUs idle. So a freed point's buffer is kept for the next one, or one is made ready meanwhile.
+    static bool rp_reuse_on() {
+        static const bool on = (env_flag("MAYA_NC_RP_REUSE") != 0);
+        return on;
+    }
+    std::vector<uint8_t> rp_buffer() const {
+        if (!rp_spare_.empty()) { return std::exchange(rp_spare_, {}); }
+        return rp_next_.valid() ? rp_next_.get() : std::vector<uint8_t>();
+    }
+    void rp_prepare_next(size_t bytes) const {
+        if (!rp_reuse_on() || !tp_ || !rp_spare_.empty() || rp_next_.valid()) { return; }
+        try {
+            rp_next_ = std::async(std::launch::async, [bytes]() {
+                try { return std::vector<uint8_t>(bytes); } catch (const std::bad_alloc &) { return std::vector<uint8_t>(); }
+            });
+        } catch (const std::system_error &) {}
+    }
+
     // serialize GDP states (and MTP last_h) for a restore point (NCRF v2 layout; v3 with --kv seal4)
     std::vector<uint8_t> serialize_fixed(const SeqGpu & st) const {
         const size_t conv_n = (size_t) 3 * (size_t) m_.hp.gdp_channels();
         const size_t s_n    = (size_t) G_ * (size_t) Vh_ * (size_t) K_;
         const size_t gdp_b  = (size_t) gdp_count_ * (16u + (conv_n + s_n) * sizeof(float));
         const size_t lh_b   = mtp_ ? (8u + (size_t) E_ * sizeof(float)) : 0u;
+        // room for the seal4 tails too: growing past the reserve for them copied the whole buffer (28 ms)
+        const size_t tail_b = st.kv_mode == 3 ? ((size_t) sparse_count_ + 1u) * (16u + 128u * seal4_row_b()) : 0u;
         std::vector<uint8_t> out;
-        out.reserve(128u + gdp_b + lh_b);
+        std::vector<uint8_t> old = tp_ ? rp_buffer() : std::vector<uint8_t>();
         auto u32 = [&](uint32_t v) { append_raw_bytes(out, &v, 4); };
         auto u64 = [&](uint64_t v) { append_raw_bytes(out, &v, 8); };
         u32(kGpuFixedMagic);
@@ -33583,7 +33647,16 @@ class cuda_backend final : public backend {
         u32((uint32_t) st.kv_mode);
         u32(mtp_ ? 1u : 0u);
         u64((uint64_t) st.len);
-        append_gdp_bytes(st, out);
+        const size_t head = out.size(), need_b = head + gdp_b;
+        if (old.size() >= need_b && old.capacity() >= need_b + lh_b + tail_b) {
+            old.resize(need_b);
+            std::memcpy(old.data(), out.data(), head);
+            out = std::move(old);
+            append_gdp_bytes(st, out, /*placed=*/true);
+        } else {
+            out.reserve(need_b + lh_b + tail_b);
+            append_gdp_bytes(st, out);
+        }
         if (mtp_) {
             std::vector<float> lh((size_t) E_);
             cudaSetDevice(devs_[0].runtime);
@@ -44907,7 +44980,7 @@ class cuda_backend final : public backend {
                                     cap_mode == ablate_capture_mode::read ? m_.layers[il].hc_attn_read : nullptr, T,
                                     devs_[0].stream);
             }
-            for (int di = 0; di < tp_n_; ++di) {
+            tp_launch_each(T, [&](int di) {
                 DevCtx & d = devs_[(size_t) di];
                 LayerGpu & l = layers_tp_[il][(size_t) di];
                 Workspace & w = d.ws;
@@ -44932,7 +45005,7 @@ class cuda_backend final : public backend {
                     NCCK(cudaEventRecord(d.ev_ar_start, d.stream));
                 }
                 NCCK(cudaGetLastError());
-            }
+            });
             if (ov_p2p_moe) {
                 // 3-stage hyper-connection P2P AllReduce overlap (bit-exact, graph + eager safe):
                 // Strictly separate every P2P AR barrier launch loop from compute loops across all TP GPUs
