@@ -21504,12 +21504,15 @@ struct DevCtx {
     cudaEvent_t  ev_vram_meta = nullptr;
     cudaEvent_t  ev_moe_start = nullptr;
     cudaEvent_t  ev_d2h[4] = {nullptr, nullptr, nullptr, nullptr};
+    cudaEvent_t  ev_d2h1[4] = {nullptr, nullptr, nullptr, nullptr};
     cudaEvent_t  ev_h2d_done = nullptr;
     cudaEvent_t  ev_h2d_done1 = nullptr;
     float *      h_ar_sc_in = nullptr;
+    float *      h_ar_sc_in1 = nullptr;
     float *      h_ar_sc_out = nullptr;
     float *      h_ar_sc_out1 = nullptr;
     uint8_t *    h_ar_dma_in = nullptr;
+    uint8_t *    h_ar_dma_in1 = nullptr;
     uint8_t *    h_ar_dma_out = nullptr;
     uint8_t *    h_ar_dma_out1 = nullptr;
     Workspace    ws;
@@ -22129,6 +22132,7 @@ class cuda_backend final : public backend {
             NCCK(cudaEventCreateWithFlags(&devs_[i].ev_moe_start, cudaEventDisableTiming));
             for (int e = 0; e < 4; ++e) {
                 NCCK(cudaEventCreateWithFlags(&devs_[i].ev_d2h[e], cudaEventDisableTiming));
+                NCCK(cudaEventCreateWithFlags(&devs_[i].ev_d2h1[e], cudaEventDisableTiming));
             }
             NCCK(cudaEventCreateWithFlags(&devs_[i].ev_h2d_done, cudaEventDisableTiming));
             NCCK(cudaEventCreateWithFlags(&devs_[i].ev_h2d_done1, cudaEventDisableTiming));
@@ -26444,6 +26448,10 @@ class cuda_backend final : public backend {
                 NCCK(cudaHostAlloc(&d.h_ar_sc_in, dma_blks * sizeof(float), cudaHostAllocPortable));
                 host_pinned_allocs_.push_back(d.h_ar_dma_in);
                 host_pinned_allocs_.push_back(d.h_ar_sc_in);
+                NCCK(cudaHostAlloc(&d.h_ar_dma_in1, dma_f4_1 * sizeof(uint2), cudaHostAllocPortable));
+                host_pinned_allocs_.push_back(d.h_ar_dma_in1);
+                NCCK(cudaHostAlloc(&d.h_ar_sc_in1, dma_blks1 * sizeof(float), cudaHostAllocPortable));
+                host_pinned_allocs_.push_back(d.h_ar_sc_in1);
                 if (di_idx == 0) {
                     NCCK(cudaHostAlloc(&d.h_ar_dma_out, dma_f4 * sizeof(uint2), cudaHostAllocPortable));
                     NCCK(cudaHostAlloc(&d.h_ar_sc_out, dma_blks * sizeof(float), cudaHostAllocPortable));
@@ -28372,6 +28380,7 @@ class cuda_backend final : public backend {
             if (d.ev_moe_start) { cudaEventDestroy(d.ev_moe_start); d.ev_moe_start = nullptr; }
             for (int e = 0; e < 4; ++e) {
                 if (d.ev_d2h[e]) { cudaEventDestroy(d.ev_d2h[e]); d.ev_d2h[e] = nullptr; }
+                if (d.ev_d2h1[e]) { cudaEventDestroy(d.ev_d2h1[e]); d.ev_d2h1[e] = nullptr; }
             }
             if (d.ev_h2d_done) { cudaEventDestroy(d.ev_h2d_done); d.ev_h2d_done = nullptr; }
             if (d.ev_h2d_done1) { cudaEventDestroy(d.ev_h2d_done1); d.ev_h2d_done1 = nullptr; }
@@ -30260,11 +30269,11 @@ class cuda_backend final : public backend {
                     cudaSetDevice(d.runtime);
                     run_moe_routed_tp_dev(di, layers_tp_[il][(size_t) di], d.ws, T, d.stream);
                 }
-                tp_ar_dma_drive(h_mix);
-
+                if (!ar_early()) { tp_ar_dma_drive(h_mix); }
                 const DmaArHandle h_rt = tp_ar_dma_begin<0>(
                     1, tl4, 0,
                     [&](int di) { return devs_[(size_t) di].ws.routed; }, null_f);
+                if (ar_early()) { tp_ar_dma_drive(h_mix); }
                 tp_ar_dma_finish<1>(
                     h_mix, e4,
                     [&](int di) { return devs_[(size_t) di].ws.mixer; }, null_f,
@@ -30290,11 +30299,11 @@ class cuda_backend final : public backend {
                         launch_wide_read(w, l.hc_ffn_read, l.ffn_norm, w.ffn_in, T, d.stream);
                         run_moe_shexp_slice_tp_dev(di, l, w, 0, c0, d.stream);
                     }
-                    tp_ar_dma_drive(h_rt);
-
+                    if (!ar_early()) { tp_ar_dma_drive(h_rt); }
                     const DmaArHandle h_f0 = tp_ar_dma_begin<0>(
                         0, c0 * e4, 0,
                         [&](int di) { return devs_[(size_t) di].ws.ffn_out; }, null_f);
+                    if (ar_early()) { tp_ar_dma_drive(h_rt); }
                     tp_ar_dma_finish<0>(
                         h_rt, e4,
                         [&](int di) { return devs_[(size_t) di].ws.routed; }, null_f, null_f, null_cf, null_cf);
@@ -30306,11 +30315,11 @@ class cuda_backend final : public backend {
                         launch_rmsnorm(w.routed, l.ffn_routed_norm, w.routed_norm, (int) L_, T, d.stream);
                         run_moe_shexp_slice_tp_dev(di, l, w, c0, c1, d.stream);
                     }
-                    tp_ar_dma_drive(h_f0);
-
+                    if (!ar_early()) { tp_ar_dma_drive(h_f0); }
                     const DmaArHandle h_f1 = tp_ar_dma_begin<0>(
                         1, c1 * e4, 0,
                         [&](int di) { return devs_[(size_t) di].ws.ffn_out + (size_t) c0 * (size_t) E_; }, null_f);
+                    if (ar_early()) { tp_ar_dma_drive(h_f0); }
                     tp_ar_dma_finish<0>(
                         h_f0, e4,
                         [&](int di) { return devs_[(size_t) di].ws.ffn_out; }, null_f, null_f, null_cf, null_cf);
@@ -30322,11 +30331,11 @@ class cuda_backend final : public backend {
                         launch_gemm(w, l.ffn_latent_up, w.routed_norm, (int) L_, w.routed_out, (int) E_, c01, false, d.stream);
                         run_moe_shexp_slice_tp_dev(di, l, w, c01, c2, d.stream);
                     }
-                    tp_ar_dma_drive(h_f1);
-
+                    if (!ar_early()) { tp_ar_dma_drive(h_f1); }
                     const DmaArHandle h_f2 = tp_ar_dma_begin<0>(
                         0, c2 * e4, 0,
                         [&](int di) { return devs_[(size_t) di].ws.ffn_out + (size_t) c01 * (size_t) E_; }, null_f);
+                    if (ar_early()) { tp_ar_dma_drive(h_f1); }
                     tp_ar_dma_finish<0>(
                         h_f1, e4,
                         [&](int di) { return devs_[(size_t) di].ws.ffn_out + (size_t) c0 * (size_t) E_; }, null_f, null_f, null_cf, null_cf);
@@ -30367,11 +30376,11 @@ class cuda_backend final : public backend {
                         launch_wide_read(w, l.hc_ffn_read, l.ffn_norm, w.ffn_in, T, d.stream);
                         run_moe_shexp_slice_tp_dev(di, l, w, 0, T, d.stream);
                     }
-                    tp_ar_dma_drive(h_rt);
-
+                    if (!ar_early()) { tp_ar_dma_drive(h_rt); }
                     const DmaArHandle h_ffn = tp_ar_dma_begin<0>(
                         0, te4, 0,
                         [&](int di) { return devs_[(size_t) di].ws.ffn_out; }, null_f);
+                    if (ar_early()) { tp_ar_dma_drive(h_rt); }
                     tp_ar_dma_finish<0>(
                         h_rt, e4,
                         [&](int di) { return devs_[(size_t) di].ws.routed; }, null_f, null_f, null_cf, null_cf);
@@ -44689,6 +44698,13 @@ class cuda_backend final : public backend {
         int  P      = 1;
     };
 
+    // The two exchanges that alternate (slots) have their own host input buffers, so a GPU's next part can be packed and
+    // copied out as soon as it is computed, not only after the host has added up the last one (GPUs idle 7-11% of a read).
+    static bool ar_early() {
+        static const bool on = (env_flag("MAYA_NC_AR_EARLY") != 0);
+        return on;
+    }
+
     template <int MODE, typename Fx1, typename Fx2>
     DmaArHandle tp_ar_dma_begin(int slot, int n1_f4, int n2_f4, Fx1 && x1_fn, Fx2 && x2_fn) {
         DmaArHandle h{};
@@ -44707,7 +44723,8 @@ class cuda_backend final : public backend {
                 cudaSetDevice(d.runtime);
                 uint2 * ar_d   = (slot == 0) ? d.ws.ar_dma_d : d.ws.ar_dma_d1;
                 float * ar_scd = (slot == 0) ? d.ws.ar_dma_sc_d : d.ws.ar_dma_sc_d1;
-                int8_t * h_q_in = reinterpret_cast<int8_t *>(d.h_ar_dma_in);
+                int8_t * h_q_in = reinterpret_cast<int8_t *>((slot == 0) ? d.h_ar_dma_in : d.h_ar_dma_in1);
+                float *  h_s_in = (slot == 0) ? d.h_ar_sc_in : d.h_ar_sc_in1;
                 pack_f32_to_i8_blk256_ar_kernel<MODE><<<pblk, 256, 0, d.stream>>>(
                     x1_fn(di), n1_f4, x2_fn(di), n2_f4,
                     reinterpret_cast<int8_t *>(ar_d), ar_scd);
@@ -44720,9 +44737,9 @@ class cuda_backend final : public backend {
                     NCCK(cudaMemcpyAsync(h_q_in + (size_t) b0 * 256u,
                                          reinterpret_cast<const int8_t *>(ar_d) + (size_t) b0 * 256u,
                                          (size_t) bn * 256u, cudaMemcpyDeviceToHost, d.copy_d2h_stream));
-                    NCCK(cudaMemcpyAsync(d.h_ar_sc_in + b0, ar_scd + b0,
+                    NCCK(cudaMemcpyAsync(h_s_in + b0, ar_scd + b0,
                                          (size_t) bn * sizeof(float), cudaMemcpyDeviceToHost, d.copy_d2h_stream));
-                    NCCK(cudaEventRecord(d.ev_d2h[s], d.copy_d2h_stream));
+                    NCCK(cudaEventRecord((slot == 0) ? d.ev_d2h[s] : d.ev_d2h1[s], d.copy_d2h_stream));
                 }
                 NCCK(cudaGetLastError());
             }
@@ -44733,7 +44750,7 @@ class cuda_backend final : public backend {
                 DevCtx & d = devs_[(size_t) di];
                 cudaSetDevice(d.runtime);
                 uint2 *    ar_d = (slot == 0) ? d.ws.ar_dma_d : d.ws.ar_dma_d1;
-                uint16_t * h_in = reinterpret_cast<uint16_t *>(d.h_ar_dma_in);
+                uint16_t * h_in = reinterpret_cast<uint16_t *>((slot == 0) ? d.h_ar_dma_in : d.h_ar_dma_in1);
                 pack_f32_to_f16_ar_kernel<MODE><<<blk, 256, 0, d.stream>>>(
                     x1_fn(di), n1_f4, x2_fn(di), n2_f4, ar_d);
                 NCCK(cudaEventRecord(d.ev_pack, d.stream));
@@ -44744,7 +44761,7 @@ class cuda_backend final : public backend {
                     const int pn = p1 - p0;
                     NCCK(cudaMemcpyAsync(h_in + (size_t) p0 * 4u, ar_d + p0,
                                          (size_t) pn * sizeof(uint2), cudaMemcpyDeviceToHost, d.copy_d2h_stream));
-                    NCCK(cudaEventRecord(d.ev_d2h[s], d.copy_d2h_stream));
+                    NCCK(cudaEventRecord((slot == 0) ? d.ev_d2h[s] : d.ev_d2h1[s], d.copy_d2h_stream));
                 }
                 NCCK(cudaGetLastError());
             }
@@ -44757,8 +44774,9 @@ class cuda_backend final : public backend {
             const int8_t * h_q_ins[kMaxTpDevs];
             const float *  h_s_ins[kMaxTpDevs];
             for (int di = 0; di < tp_n_; ++di) {
-                h_q_ins[di] = reinterpret_cast<const int8_t *>(devs_[(size_t) di].h_ar_dma_in);
-                h_s_ins[di] = devs_[(size_t) di].h_ar_sc_in;
+                const DevCtx & d = devs_[(size_t) di];
+                h_q_ins[di] = reinterpret_cast<const int8_t *>((h.slot == 0) ? d.h_ar_dma_in : d.h_ar_dma_in1);
+                h_s_ins[di] = (h.slot == 0) ? d.h_ar_sc_in : d.h_ar_sc_in1;
             }
             int8_t * h_q_out = reinterpret_cast<int8_t *>((h.slot == 0) ? devs_[0].h_ar_dma_out : devs_[0].h_ar_dma_out1);
             float *  h_s_out = (h.slot == 0) ? devs_[0].h_ar_sc_out : devs_[0].h_ar_sc_out1;
@@ -44768,7 +44786,7 @@ class cuda_backend final : public backend {
                 const int bn = b1 - b0;
                 for (int di = 0; di < tp_n_; ++di) {
                     cudaSetDevice(devs_[(size_t) di].runtime);
-                    NCCK(cudaEventSynchronize(devs_[(size_t) di].ev_d2h[s]));
+                    NCCK(cudaEventSynchronize((h.slot == 0) ? devs_[(size_t) di].ev_d2h[s] : devs_[(size_t) di].ev_d2h1[s]));
                 }
                 nc::i8_blk256_allreduce_sum_cpu(*ar_pool_, h_q_ins, h_s_ins, tp_n_,
                                                 h_q_out, h_s_out, (size_t) b0, (size_t) bn);
@@ -44788,7 +44806,8 @@ class cuda_backend final : public backend {
             const uint16_t * h_ins[kMaxTpDevs];
             const uint16_t * h_ins_s[kMaxTpDevs];
             for (int di = 0; di < tp_n_; ++di) {
-                h_ins[di] = reinterpret_cast<const uint16_t *>(devs_[(size_t) di].h_ar_dma_in);
+                h_ins[di] = reinterpret_cast<const uint16_t *>(
+                    (h.slot == 0) ? devs_[(size_t) di].h_ar_dma_in : devs_[(size_t) di].h_ar_dma_in1);
             }
             uint16_t * h_out = reinterpret_cast<uint16_t *>((h.slot == 0) ? devs_[0].h_ar_dma_out : devs_[0].h_ar_dma_out1);
             for (int s = 0; s < h.P; ++s) {
@@ -44797,7 +44816,7 @@ class cuda_backend final : public backend {
                 const int pn = p1 - p0;
                 for (int di = 0; di < tp_n_; ++di) {
                     cudaSetDevice(devs_[(size_t) di].runtime);
-                    NCCK(cudaEventSynchronize(devs_[(size_t) di].ev_d2h[s]));
+                    NCCK(cudaEventSynchronize((h.slot == 0) ? devs_[(size_t) di].ev_d2h[s] : devs_[(size_t) di].ev_d2h1[s]));
                     h_ins_s[di] = h_ins[di] + (size_t) p0 * 4u;
                 }
                 nc::f16_allreduce_sum_cpu(*ar_pool_, h_ins_s, tp_n_, h_out + (size_t) p0 * 4u, (size_t) pn * 4u);
@@ -45114,11 +45133,11 @@ class cuda_backend final : public backend {
                     cudaSetDevice(d.runtime);
                     run_moe_routed_tp_dev(di, layers_tp_[il][(size_t) di], d.ws, T, d.stream);
                 }
-                tp_ar_dma_drive(h_mix);
-
+                if (!ar_early()) { tp_ar_dma_drive(h_mix); }
                 const DmaArHandle h_rt = tp_ar_dma_begin<0>(
                     1, tl4, 0,
                     [&](int di) { return devs_[(size_t) di].ws.routed; }, null_f);
+                if (ar_early()) { tp_ar_dma_drive(h_mix); }
                 tp_ar_dma_finish<1>(
                     h_mix, e4,
                     [&](int di) { return devs_[(size_t) di].ws.mixer; }, null_f,
@@ -45144,11 +45163,11 @@ class cuda_backend final : public backend {
                         launch_wide_read(w, l.hc_ffn_read, l.ffn_norm, w.ffn_in, T, d.stream);
                         run_moe_shexp_slice_tp_dev(di, l, w, 0, c0, d.stream);
                     }
-                    tp_ar_dma_drive(h_rt);
-
+                    if (!ar_early()) { tp_ar_dma_drive(h_rt); }
                     const DmaArHandle h_f0 = tp_ar_dma_begin<0>(
                         0, c0 * e4, 0,
                         [&](int di) { return devs_[(size_t) di].ws.ffn_out; }, null_f);
+                    if (ar_early()) { tp_ar_dma_drive(h_rt); }
                     tp_ar_dma_finish<0>(
                         h_rt, e4,
                         [&](int di) { return devs_[(size_t) di].ws.routed; }, null_f, null_f, null_cf, null_cf);
@@ -45160,11 +45179,11 @@ class cuda_backend final : public backend {
                         launch_rmsnorm(w.routed, l.ffn_routed_norm, w.routed_norm, (int) L_, T, d.stream);
                         run_moe_shexp_slice_tp_dev(di, l, w, c0, c1, d.stream);
                     }
-                    tp_ar_dma_drive(h_f0);
-
+                    if (!ar_early()) { tp_ar_dma_drive(h_f0); }
                     const DmaArHandle h_f1 = tp_ar_dma_begin<0>(
                         1, c1 * e4, 0,
                         [&](int di) { return devs_[(size_t) di].ws.ffn_out + (size_t) c0 * (size_t) E_; }, null_f);
+                    if (ar_early()) { tp_ar_dma_drive(h_f0); }
                     tp_ar_dma_finish<0>(
                         h_f0, e4,
                         [&](int di) { return devs_[(size_t) di].ws.ffn_out; }, null_f, null_f, null_cf, null_cf);
@@ -45176,11 +45195,11 @@ class cuda_backend final : public backend {
                         launch_gemm(w, l.ffn_latent_up, w.routed_norm, (int) L_, w.routed_out, (int) E_, c01, false, d.stream);
                         run_moe_shexp_slice_tp_dev(di, l, w, c01, c2, d.stream);
                     }
-                    tp_ar_dma_drive(h_f1);
-
+                    if (!ar_early()) { tp_ar_dma_drive(h_f1); }
                     const DmaArHandle h_f2 = tp_ar_dma_begin<0>(
                         0, c2 * e4, 0,
                         [&](int di) { return devs_[(size_t) di].ws.ffn_out + (size_t) c01 * (size_t) E_; }, null_f);
+                    if (ar_early()) { tp_ar_dma_drive(h_f1); }
                     tp_ar_dma_finish<0>(
                         h_f1, e4,
                         [&](int di) { return devs_[(size_t) di].ws.ffn_out + (size_t) c0 * (size_t) E_; }, null_f, null_f, null_cf, null_cf);
@@ -45221,11 +45240,11 @@ class cuda_backend final : public backend {
                         launch_wide_read(w, l.hc_ffn_read, l.ffn_norm, w.ffn_in, T, d.stream);
                         run_moe_shexp_slice_tp_dev(di, l, w, 0, T, d.stream);
                     }
-                    tp_ar_dma_drive(h_rt);
-
+                    if (!ar_early()) { tp_ar_dma_drive(h_rt); }
                     const DmaArHandle h_ffn = tp_ar_dma_begin<0>(
                         0, te4, 0,
                         [&](int di) { return devs_[(size_t) di].ws.ffn_out; }, null_f);
+                    if (ar_early()) { tp_ar_dma_drive(h_rt); }
                     tp_ar_dma_finish<0>(
                         h_rt, e4,
                         [&](int di) { return devs_[(size_t) di].ws.routed; }, null_f, null_f, null_cf, null_cf);
@@ -45334,10 +45353,10 @@ class cuda_backend final : public backend {
                 const DmaArHandle h0 = tp_ar_dma_begin<1>(
                     0, c0 * e4, 0, [&](int di) { return devs_[(size_t) di].ws.ffn_out; }, null_f);
                 run_dense_slice(c0, c1);
-                tp_ar_dma_drive(h0);
-
+                if (!ar_early()) { tp_ar_dma_drive(h0); }
                 const DmaArHandle h1 = tp_ar_dma_begin<1>(
                     1, c1 * e4, 0, [&](int di) { return devs_[(size_t) di].ws.ffn_out + (size_t) c0 * (size_t) E_; }, null_f);
+                if (ar_early()) { tp_ar_dma_drive(h0); }
                 tp_ar_dma_finish<1>(
                     h0, e4,
                     [&](int di) { return devs_[(size_t) di].ws.ffn_out; }, null_f,
@@ -45345,10 +45364,10 @@ class cuda_backend final : public backend {
                     [&](int di) { return layers_tp_[il][(size_t) di].hc_ffn_ret; },
                     [&](int di) { return layers_tp_[il][(size_t) di].hc_ffn_write; });
                 run_dense_slice(c01, c2);
-                tp_ar_dma_drive(h1);
-
+                if (!ar_early()) { tp_ar_dma_drive(h1); }
                 const DmaArHandle h2 = tp_ar_dma_begin<1>(
                     0, c2 * e4, 0, [&](int di) { return devs_[(size_t) di].ws.ffn_out + (size_t) c01 * (size_t) E_; }, null_f);
+                if (ar_early()) { tp_ar_dma_drive(h1); }
                 tp_ar_dma_finish<1>(
                     h1, e4,
                     [&](int di) { return devs_[(size_t) di].ws.ffn_out + (size_t) c0 * (size_t) E_; }, null_f,
