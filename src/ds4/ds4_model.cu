@@ -10449,9 +10449,12 @@ struct Model::Impl {
                 // VRAM (most experts streamed) the path cost prompts 5-7% (a V100 held to 20 GB, Maya-XS; #438)
                 std::vector<int> fat;
                 const bool ringed = wbase >= c.ring && wbase < c.ring + (size_t) c.ring_n * c.ring_stride;
-                // (low-bit experts only, both roles: the MXFP4 tiles take every row of a set)
-                if (sa.lay.fmt == gg::kFmtMXFP4 && gg::expert_type(sa.lay, 0) != gg::kTypeMXFP4 &&
-                    gg::expert_type(sa.lay, 2) != gg::kTypeMXFP4 && sa.mix.n == 0 && (!ringed || chunk_par()) &&
+                // (low-bit experts by default; MAYA_DS4_FAT_MXFP4=1 also enables busy-expert FP16 GEMMs on mixed and MXFP4 layers)
+                static const bool fat_mxfp4 = std::getenv("MAYA_DS4_FAT_MXFP4") != nullptr &&
+                                              std::atoi(std::getenv("MAYA_DS4_FAT_MXFP4")) != 0;
+                const bool fat_type_ok = fat_mxfp4 || (gg::expert_type(sa.lay, 0) != gg::kTypeMXFP4 &&
+                                                       gg::expert_type(sa.lay, 2) != gg::kTypeMXFP4);
+                if (sa.lay.fmt == gg::kFmtMXFP4 && fat_type_ok && sa.mix.n == 0 && (!ringed || chunk_par()) &&
                     fat_ready(d, c, D, FF)) {
                     int rest = 0;
                     for (int i = i0; i < j; ++i) {

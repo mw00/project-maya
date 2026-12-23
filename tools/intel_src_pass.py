@@ -483,22 +483,22 @@ LINE_PATCH = {
 # experts' MMQ path (ds4_iq.cu's !MAYA_DS4_IQ_ONLY blocks); and every "AMD or the CUDA peer all-reduce" condition - the
 # Intel build has no peer all-reduce (one GPU; CMakeLists.txt takes DS4_CUDA_PEER_AR away), so Intel reads them false
 _DS4_PEER = {"src/ds4/ds4_kernels.cu": (6094, 8852),
-             "src/ds4/ds4_model.cu": (1473, 1611, 3154, 7629, 23771, 25185, 25272, 25679, 26110, 26120, 26144, 26269,
-                                      31511, 32075, 32624, 35677, 36010)}
+             "src/ds4/ds4_model.cu": (1473, 1611, 3154, 7629, 23774, 25188, 25275, 25682, 26113, 26123, 26147, 26272,
+                                      31514, 32078, 32627, 35680, 36013)}
 _DS4_AMD = {"src/ds4/ds4_kernels.cu": (2157, 7374, 7736, 8164, 8188, 8385),
             # (the EXL3 kernels maya-ds4 runs: AMD's byte-sum / permute / funnel-shift builtins, its packed 16-bit
             #  multiplies, its address-space cast, its gfx11 prompt kernels - Intel takes CUDA's plain forms there and
             #  AMD's portable kernels everywhere else, its per-arch choices answered "not that arch": maya_ds4_sycl.h)
             "src/kernels/cuda/exl3.cu": (95, 106, 132, 168, 187, 469, 3532, 4973, 5001),
-            "src/ds4/ds4_gguf.cu": (1367, 1507),
+            "src/ds4/ds4_gguf.cu": (1368, 1508),
             "src/ds4/ds4_model.cu": (2482, 3253, 5556, 5688, 5721, 5735, 5828, 7775, 7960, 8820, 8860, 8919, 8952,
-                                     10428, 12745, 21854, 26423, 26497, 27449, 27538, 32130)}
+                                     10428, 12748, 21857, 26426, 26500, 27452, 27541, 32133)}
 KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (1292, 2551, 3565, 4166, 4742),
                  "src/hy4/hy4_kernels.cuh": (365,),
                  "src/hy4/hy4_model.cu": (639, 2054, 3589, 3706, 8300),
                  "src/hy4/hy4_vision.cu": (410, 439, 731, 760, 774),
-                 "src/ds4/ds4_iq.cu": (3, 13, 531, 549, 2206, 2278, 2397, 2426, 2437, 2544, 2766, 2799, 2923, 3126, 3135,
-                                       3437, 3547, 3605)})
+                 "src/ds4/ds4_iq.cu": (3, 13, 531, 549, 2218, 2290, 2409, 2438, 2449, 2556, 2778, 2811, 2935, 3138, 3147,
+                                       3449, 3559, 3617)})
 for _f in sorted(set(_DS4_PEER) | set(_DS4_AMD)):
     KEEP_AMD[_f] = tuple(sorted(_DS4_PEER.get(_f, ()) + _DS4_AMD.get(_f, ())))
 
