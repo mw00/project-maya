@@ -28,6 +28,7 @@
 #include "maya/artifact/gguf_reader.hpp"
 #include "maya/kernels/cpu/glm_lane_row4.hpp"
 #include "maya/kernels/cpu/native_expert.hpp"
+#include "maya/platform/cpu_relax.hpp"
 
 #include <algorithm>
 #include <array>
@@ -51,11 +52,7 @@
 namespace {
 
 // (the engine's pool spins with pause too: a spinning thread then leaves its SMT sibling the core's ports)
-inline void cpu_relax() {
-#if defined(__x86_64__)
-    asm volatile("pause" ::: "memory");
-#endif
-}
+inline void cpu_relax() { maya_cpu_pause(); }
 
 // nt - 1 spinning helpers + the caller; run(fn) calls fn(t, nt) once on every thread and returns when all are done
 class Spin {

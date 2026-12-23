@@ -303,6 +303,8 @@ void swiglu_q8(const float* gate, const float* up, float limit, int n, void* hq,
 // array (tab at [0, N), rtab at [N, 2N), spares at [2N, 2N + n_layers * kSpares)) so a single update
 // kernel applies the host's between-token edits.
 constexpr int kSpares = 3;
+/// Bit 0 of rtab[key]: unpinned host RAM slot (CPU lane only; never DMA/PCIe fetch or prefetch).
+constexpr unsigned long long kRtabCpuOnly = 1ull;
 /// The per-device routing state (device memory unless noted).
 struct MoeDev {
     unsigned long long* tab = nullptr;         // [3 tables, see above]
@@ -595,6 +597,9 @@ bool rows_experts(int gu_type, int d_type, const uint8_t* base, size_t stride, s
 
 /// tab[keys[i]] = vals[i] for i < n (the expert-table edits the host queues between tokens).
 void tab_update(unsigned long long* tab, const int* keys, const unsigned long long* vals, int n, cudaStream_t s);
+
+/// Copy n floats on stream s via a compute kernel (reads host-mapped pinned memory without touching the copy engine).
+void copy_f32(float* dst, const float* src, int n, cudaStream_t s);
 
 /// The NextN block's input: cat = [rms(emb) * enorm, rms(h) * hnorm] (2 n values) as q8_1.  n <= kMaxEmbd, a
 /// multiple of 32 (else refused: an error is counted).

@@ -3,6 +3,7 @@
 #include "hy4_lane_plan.hpp"
 
 #include "maya/kernels/cpu/pool.hpp"
+#include "maya/platform/cpu_relax.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -113,13 +114,7 @@ std::vector<std::vector<int>> node_cores() {
     }
     return nodes;
 }
-inline void cpu_relax() {
-#if defined(__x86_64__) || defined(_M_X64)
-    _mm_pause();
-#else
-    std::this_thread::yield();
-#endif
-}
+inline void cpu_relax() { maya_cpu_pause(); }
 }  // namespace
 
 // ---------------------------------------------------------------- the pool

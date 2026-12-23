@@ -58,6 +58,9 @@
 #include <nvtx3/nvToolsExt.h>
 #endif
 
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && !defined(__SYCL_DEVICE_ONLY__)
+#include <emmintrin.h>
+#endif
 #include <algorithm>
 #include <cctype>
 #include <array>
@@ -203,6 +206,27 @@ static __global__ void glm_link_wake(unsigned long long ns) {
 }
 
 namespace maya::core {
+
+#if defined(_WIN32) && defined(_MSC_VER)
+namespace glmfast {
+void pin_thread(std::thread::native_handle_type h, const std::vector<int>& cpus) {
+    if (h == nullptr || cpus.empty()) return;
+    DWORD_PTR mask = 0;
+    constexpr int kBits = (int) (sizeof(DWORD_PTR) * 8);
+    for (int c : cpus) {
+        if (c < 0 || c >= kBits) return;
+        mask |= (DWORD_PTR(1) << c);
+    }
+    if (mask != 0) SetThreadAffinityMask(reinterpret_cast<HANDLE>(h), mask);
+}
+void set_thread_priority(std::thread::native_handle_type h, int level) {
+    if (h == nullptr) return;
+    const int prio = level > 0 ? THREAD_PRIORITY_ABOVE_NORMAL
+                               : level < 0 ? THREAD_PRIORITY_BELOW_NORMAL : THREAD_PRIORITY_NORMAL;
+    SetThreadPriority(reinterpret_cast<HANDLE>(h), prio);
+}
+}   // namespace glmfast
+#endif
 
 using glmfast::cpu_relax;
 using glmfast::Workers;
@@ -823,7 +847,93 @@ void read_slice(const Glm5Model::Shard& sh, uint64_t off, size_t len, uint8_t* d
 #endif
 }
 
+inline void nt_memcpy(uint8_t* dst, const uint8_t* src, size_t n) {
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && !defined(__SYCL_DEVICE_ONLY__)
+    size_t i = 0;
+    if ((((uintptr_t) dst) & 15u) == 0u) {
+        for (; i + 64 <= n; i += 64) {
+            const __m128i v0 = _mm_loadu_si128((const __m128i*) (src + i));
+            const __m128i v1 = _mm_loadu_si128((const __m128i*) (src + i + 16));
+            const __m128i v2 = _mm_loadu_si128((const __m128i*) (src + i + 32));
+            const __m128i v3 = _mm_loadu_si128((const __m128i*) (src + i + 48));
+            _mm_stream_si128((__m128i*) (dst + i), v0);
+            _mm_stream_si128((__m128i*) (dst + i + 16), v1);
+            _mm_stream_si128((__m128i*) (dst + i + 32), v2);
+            _mm_stream_si128((__m128i*) (dst + i + 48), v3);
+        }
+    }
+    if (i < n) std::memcpy(dst + i, src + i, n - i);
+#else
+    std::memcpy(dst, src, n);
+#endif
+}
+
+void stop_spills(Glm5Model::FastState* F) {
+    if (F == nullptr) return;
+    F->spill_abort.store(true, std::memory_order_release);
+    F->spill_urgent.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(F->spill_mu);
+        F->spill_quit = true;
+    }
+    F->spill_cv.notify_all();
+    if (F->spill_th.joinable()) F->spill_th.join();
+}
+
+bool release_unpinned_arenas(Glm5Model::FastState* F, bool sync_device, std::string* err) {
+    if (F == nullptr) return true;
+    stop_spills(F);
+    bool ok = true;
+    if (sync_device && F->tab != nullptr && F->has_unpinned_ram_any()) {
+        std::string local_err;
+        TabBatch tb(F, err ? *err : local_err);
+        for (auto& R : F->rc) {
+            if (R.n_unpin <= 0) continue;
+            for (int s = R.n_pin; s < R.n && s < (int) R.key.size(); ++s) {
+                const int k = R.key[(size_t) s];
+                if (k >= 0 && (size_t) s < R.st.size() && R.st[(size_t) s] != Glm5Model::FastState::kRFree &&
+                    (size_t) k < F->ram_of.size() && F->ram_of[(size_t) k] == s) {
+                    F->ram_of[(size_t) k] = -1;
+                    tb.put(F->rtab_key(k), 0ull);
+                }
+            }
+        }
+        ok = tb.flush();
+    } else {
+        for (auto& R : F->rc) {
+            if (R.n_unpin <= 0) continue;
+            for (int s = R.n_pin; s < R.n && s < (int) R.key.size(); ++s) {
+                const int k = R.key[(size_t) s];
+                if (k >= 0 && (size_t) s < R.st.size() && R.st[(size_t) s] != Glm5Model::FastState::kRFree &&
+                    (size_t) k < F->ram_of.size() && F->ram_of[(size_t) k] == s)
+                    F->ram_of[(size_t) k] = -1;
+            }
+        }
+    }
+    for (auto& R : F->rc) {
+#if defined(_WIN32) && !defined(MAYA_USE_SYCL)
+        for (uint8_t* up : R.unpin_parts)
+            if (up != nullptr) VirtualFree(up, 0, MEM_RELEASE);
+#endif
+        R.unpin_parts.clear();
+        R.unpin_per_part = 0;
+        if (R.n_unpin > 0) {
+            R.n_unpin = 0;
+            R.n = R.n_pin;
+            if ((int) R.key.size() > R.n) R.key.resize((size_t) R.n);
+            if ((int) R.st.size() > R.n) R.st.resize((size_t) R.n);
+            if ((int) R.tick.size() > R.n) R.tick.resize((size_t) R.n);
+        }
+    }
+    F->ram_unpin_bytes = 0;
+    F->ram_bytes = F->ram_pin_bytes;
+    return ok;
+}
+
 }  // namespace glmfast
+
+static int cpu_lane_threads_for(int dev, int n_parts, GlmArch arch, bool* out_own_count = nullptr,
+                                bool* out_shared = nullptr, const char** out_lv = nullptr);
 
 using glmfast::read_slice;
 
@@ -1231,8 +1341,19 @@ bool Glm5Model::fast_setup(std::string& err) {
         cudaGetLastError();
         F->wait_diag_h = nullptr;
     }
-    if (cudaHostAlloc((void**) &F->emb_h, (size_t) E * sizeof(float), cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc((void**) &F->hop_h, glmres::res_hop_bytes(g), cudaHostAllocDefault) != cudaSuccess ||
+    bool emb_mapped = cudaHostAlloc((void**) &F->emb_h, (size_t) E * sizeof(float), cudaHostAllocMapped) == cudaSuccess;
+    if (!emb_mapped) {
+        cudaGetLastError();
+        if (cudaHostAlloc((void**) &F->emb_h, (size_t) E * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+            err = "glm fast: pinned staging did not allocate";
+            return false;
+        }
+    } else {
+        void* ed = nullptr;
+        if (cudaHostGetDevicePointer(&ed, F->emb_h, 0) == cudaSuccess) F->emb_h_dev = (float*) ed;
+        else cudaGetLastError();
+    }
+    if (cudaHostAlloc((void**) &F->hop_h, glmres::res_hop_bytes(g), cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &F->tok_h, 64, cudaHostAllocDefault) != cudaSuccess) {
         err = "glm fast: pinned staging did not allocate";
         return false;
@@ -2130,10 +2251,37 @@ bool Glm5Model::fast_setup(std::string& err) {
         // the small pinned buffers first - the table updates and the disk reads' staging (an expert a routed entry):
         // where the driver caps what can be pinned (Windows: an RTX 5090 Laptop with 64 GB, the cap reached at a 45.3
         // GB tier, #67) the tier below shrinks to fit instead of the start failing on them after it
-        if (cudaHostAlloc((void**) &F->upd_key_h, FastState::kMaxUpd * sizeof(int), cudaHostAllocDefault) != cudaSuccess ||
-            cudaHostAlloc((void**) &F->upd_val_h, FastState::kMaxUpd * sizeof(unsigned long long),
-                          cudaHostAllocDefault) != cudaSuccess ||
-            cudaMalloc((void**) &F->upd_key_d, FastState::kMaxUpd * sizeof(int)) != cudaSuccess ||
+        bool uk_map = cudaHostAlloc((void**) &F->upd_key_h, FastState::kMaxUpd * sizeof(int), cudaHostAllocMapped) == cudaSuccess;
+        if (!uk_map) {
+            cudaGetLastError();
+            if (cudaHostAlloc((void**) &F->upd_key_h, FastState::kMaxUpd * sizeof(int), cudaHostAllocDefault) != cudaSuccess) {
+                err = "glm fast: the table update buffers did not allocate";
+                return false;
+            }
+        }
+        bool uv_map = cudaHostAlloc((void**) &F->upd_val_h, FastState::kMaxUpd * sizeof(unsigned long long),
+                                    cudaHostAllocMapped) == cudaSuccess;
+        if (!uv_map) {
+            cudaGetLastError();
+            if (cudaHostAlloc((void**) &F->upd_val_h, FastState::kMaxUpd * sizeof(unsigned long long),
+                              cudaHostAllocDefault) != cudaSuccess) {
+                err = "glm fast: the table update buffers did not allocate";
+                return false;
+            }
+        }
+        if (uk_map && uv_map) {
+            void *kd = nullptr, *vd = nullptr;
+            if (cudaHostGetDevicePointer(&kd, F->upd_key_h, 0) == cudaSuccess &&
+                cudaHostGetDevicePointer(&vd, F->upd_val_h, 0) == cudaSuccess) {
+                F->upd_key_h_dev = (int*) kd;
+                F->upd_val_h_dev = (unsigned long long*) vd;
+            } else {
+                cudaGetLastError();
+                F->upd_key_h_dev = nullptr;
+                F->upd_val_h_dev = nullptr;
+            }
+        }
+        if (cudaMalloc((void**) &F->upd_key_d, FastState::kMaxUpd * sizeof(int)) != cudaSuccess ||
             cudaMalloc((void**) &F->upd_val_d, FastState::kMaxUpd * sizeof(unsigned long long)) != cudaSuccess) {
             err = "glm fast: the table update buffers did not allocate";
             return false;
@@ -2420,7 +2568,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                 return false;
             }
             R.base = (uint8_t*) p;
-            R.n = (int) n;  // track ownership before a strict-capacity failure, so cleanup can free it
+            R.n_pin = R.n = (int) n;  // track pinned ownership before a strict-capacity failure, so cleanup can free it
             if (balanced_ram) {
                 uint64_t b = 0, u = 0;
                 if (glm_pin_budget(dev_, b, u))
@@ -2438,13 +2586,140 @@ bool Glm5Model::fast_setup(std::string& err) {
             R.key.assign((size_t) n, -1);
             R.st.assign((size_t) n, FastState::kRFree);
             R.tick.assign((size_t) n, 0);
-            F->ram_bytes += (size_t) n * R.slot_bytes();
+            F->ram_pin_bytes += (size_t) n * R.slot_bytes();
+            F->ram_bytes = F->ram_pin_bytes;
         }
         if (split_load_ != nullptr) split_load_->pass_pin(part_);
         if (split_load_ == nullptr && !staging_only && ram_budget_ < 0 && remaining >= 0) {
-            remaining = std::max<int64_t>(0, remaining - (int64_t) F->ram_bytes);
+            remaining = std::max<int64_t>(0, remaining - (int64_t) F->ram_pin_bytes);
             remaining_layers -= n_moe;
         }
+        const char* wv = getenv("MAYA_GLM_WARM");
+        const bool warm_on = wv == nullptr || std::atoi(wv) != 0;
+#if defined(_WIN32) && !defined(MAYA_USE_SYCL)
+        // Windows two-zone unpinned CPU-only overflow: fills free physical RAM beyond WDDM pinning limits
+        {
+            const char* ug = getenv("MAYA_GLM_UNPIN_RAM_GB");
+            const bool ug_unset = ug == nullptr || ug[0] == '\0';
+            bool unpin_wanted = false;
+            uint64_t user_cap_left = UINT64_MAX;
+            if (ug_unset) {
+                unpin_wanted = !fixed_ram && ram_budget_ < 0;
+            } else if (std::strcmp(ug, "auto") == 0) {
+                unpin_wanted = true;
+            } else {
+                const double gb = std::atof(ug);
+                if (std::isfinite(gb) && gb > 0.0) {
+                    unpin_wanted = true;
+                    user_cap_left = gb >= 65536.0 ? UINT64_MAX : (uint64_t) (gb * 1073741824.0);
+                }
+            }
+            const bool global_ok =
+                unpin_wanted && !F->unified_memory && !staging_only && !tp_on() && n_parts_ == 1 && !F->ram_resident &&
+                !balanced_ram && !maya::core::hlink::wanted() && getenv("MAYA_GLM_EXPERT_HELPER") == nullptr && auto_helper_dev_ < 0 &&
+                warm_on && cpu_lane_threads_for(dev_, n_parts_, g.arch) > 0 &&
+                g.n_embd <= (g.arch == GlmArch::GlmDsa ? gf::kMaxEmbd : 4096) && g.n_exp_used <= 8;
+            if (global_ok && !F->rc.empty()) {
+                namespace kc = maya::kernels::cpu;
+                const int kf = glmfast::ram_keep_free(*F);
+                const int64_t pin_floor = std::max<int64_t>(64, (int64_t) kf * 4);
+                std::vector<int64_t> remain(F->rc.size(), 0);
+                std::vector<bool> class_done(F->rc.size(), true);
+                for (size_t c = 0; c < F->rc.size(); ++c) {
+                    auto& R = F->rc[c];
+                    if (R.stride == 0 || R.n_pin < pin_floor || R.n_pin >= cls_cap[c]) continue;
+                    bool layers_ok = false;
+                    bool all_layers_ok = true;
+                    for (int il = l0_; il < lt_; ++il) {
+                        const auto& Ly = F->L[(size_t) il];
+                        if (!Ly.moe || F->layer_rc[(size_t) il] != (int) c) continue;
+                        layers_ok = true;
+                        if (Ly.mtp) {
+                            all_layers_ok = false;
+                            break;
+                        }
+                        if (Ly.exl3) {
+                            if (Ly.xl.cb != 2) {
+                                all_layers_ok = false;
+                                break;
+                            }
+                        } else {
+                            kc::NativeFmt f;
+                            std::string e2;
+                            if (!kc::native_fmt(Ly.gu_type, Ly.d_type, g.n_embd, g.n_ff_exp, f, e2) ||
+                                f.h_bytes > kc::kNativeHBytes) {
+                                all_layers_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!layers_ok || !all_layers_ok) continue;
+                    const int64_t up_mb = piece_mb > 0 ? piece_mb : 1024;
+                    R.unpin_per_part = (int) std::max<int64_t>(1, (up_mb << 20) / (int64_t) R.stride);
+                    remain[c] = cls_cap[c] - R.n_pin;
+                    class_done[c] = remain[c] <= 0;
+                }
+                MEMORYSTATUSEX ms0{};
+                ms0.dwLength = sizeof ms0;
+                const uint64_t guard_phys_b = (uint64_t) std::max<int64_t>(0, head_b + unseen_pf);
+                const uint64_t cap_phys_b =
+                    GlobalMemoryStatusEx(&ms0) && ms0.ullAvailPhys > guard_phys_b
+                        ? ms0.ullAvailPhys - guard_phys_b
+                        : 0ull;
+                uint64_t alloc_unpin_b = 0;
+                for (bool progress = true; progress;) {
+                    progress = false;
+                    for (size_t c = 0; c < F->rc.size(); ++c) {
+                        if (class_done[c]) continue;
+                        auto& R = F->rc[c];
+                        MEMORYSTATUSEX ms{};
+                        ms.dwLength = sizeof ms;
+                        if (!GlobalMemoryStatusEx(&ms)) {
+                            class_done[c] = true;
+                            continue;
+                        }
+                        const uint64_t b_init = cap_phys_b > alloc_unpin_b ? cap_phys_b - alloc_unpin_b : 0ull;
+                        const uint64_t b_phys = ms.ullAvailPhys > guard_phys_b ? ms.ullAvailPhys - guard_phys_b : 0ull;
+                        const uint64_t pf_guard = guard_phys_b + (4ull << 30);
+                        const uint64_t b_pf = ms.ullAvailPageFile > pf_guard ? ms.ullAvailPageFile - pf_guard : 0ull;
+                        const uint64_t b_max = std::min({b_init, b_phys, b_pf, user_cap_left});
+                        int64_t want = std::min<int64_t>(R.unpin_per_part, remain[c]);
+                        want = std::min<int64_t>(want, (int64_t) (b_max / R.stride));
+                        if (want <= 0) {
+                            class_done[c] = true;
+                            continue;
+                        }
+                        const size_t chunk_bytes = (size_t) want * R.stride;
+                        uint8_t* up = (uint8_t*) VirtualAlloc(nullptr, chunk_bytes, MEM_RESERVE | MEM_COMMIT,
+                                                              PAGE_READWRITE);
+                        if (up == nullptr) {
+                            class_done[c] = true;
+                            continue;
+                        }
+                        // Touch one byte per 4K page so Windows backs physical frames immediately before next check
+                        for (size_t off = 0; off < chunk_bytes; off += 4096) up[off] = 0;
+                        R.unpin_parts.push_back(up);
+                        R.n_unpin += (int) want;
+                        remain[c] -= want;
+                        alloc_unpin_b += chunk_bytes;
+                        F->ram_unpin_bytes += chunk_bytes;
+                        if (user_cap_left != UINT64_MAX)
+                            user_cap_left = user_cap_left > chunk_bytes ? user_cap_left - chunk_bytes : 0ull;
+                        if (want < R.unpin_per_part || remain[c] <= 0) class_done[c] = true;
+                        progress = true;
+                    }
+                }
+                for (auto& R : F->rc) {
+                    if (R.n_unpin <= 0) continue;
+                    R.n = R.n_pin + R.n_unpin;
+                    R.key.resize((size_t) R.n, -1);
+                    R.st.resize((size_t) R.n, FastState::kRFree);
+                    R.tick.resize((size_t) R.n, 0);
+                }
+                F->ram_bytes = F->ram_pin_bytes + F->ram_unpin_bytes;
+            }
+        }
+#endif
         // pinned memory cannot be swapped out: say so when what is left free is short of the headroom (a parallel
         // load: once every part has pinned, ram_left_check)
         if (!staging_only && !fixed_ram && ram_budget_ < 0 && split_load_ != nullptr) {
@@ -2457,10 +2732,20 @@ bool Glm5Model::fast_setup(std::string& err) {
                                      "MAYA_GLM_RAM_GB lower\n", dev_, (double) left / 1073741824.0,
                              (double) unseen_pf / 1073741824.0);
         }
-        int64_t ram_slots = 0;
-        for (auto& R : F->rc) ram_slots += R.n;
-        std::fprintf(stderr, "glm fast: CUDA%d RAM tier %.2f GB pinned, %lld slots\n", dev_,
-                     (double) F->ram_bytes / 1073741824.0, (long long) ram_slots);
+        int64_t ram_pin_slots = 0, ram_unpin_slots = 0;
+        for (auto& R : F->rc) {
+            ram_pin_slots += R.n_pin;
+            ram_unpin_slots += R.n_unpin;
+        }
+        if (ram_unpin_slots > 0)
+            std::fprintf(stderr, "glm fast: CUDA%d RAM tier %.2f GB pinned (%lld slots) + %.2f GB unpinned CPU-only "
+                                 "(%lld slots) = %.2f GB (%lld slots)\n", dev_,
+                         (double) F->ram_pin_bytes / 1073741824.0, (long long) ram_pin_slots,
+                         (double) F->ram_unpin_bytes / 1073741824.0, (long long) ram_unpin_slots,
+                         (double) F->ram_bytes / 1073741824.0, (long long) (ram_pin_slots + ram_unpin_slots));
+        else
+            std::fprintf(stderr, "glm fast: CUDA%d RAM tier %.2f GB pinned, %lld slots\n", dev_,
+                         (double) F->ram_pin_bytes / 1073741824.0, (long long) ram_pin_slots);
         if (F->ram_resident) {
             if (balanced_ram)
                 std::fprintf(stderr, "glm fast: CUDA%d RAM-resident mode: mandatory lending/spares reserved; "
@@ -2471,7 +2756,7 @@ bool Glm5Model::fast_setup(std::string& err) {
         }
         // the prompt path's lend cap (Strata's, from the share of the expert bytes held pinned), now that it is known
         if (pf_ != nullptr) {
-            double held = (double) F->ram_bytes, all = 0;
+            double held = (double) F->ram_pin_bytes, all = 0;
             for (int il = l0_; il < lt_; ++il)
                 if (F->L[(size_t) il].moe) {
                     const auto& P = F->lp[(size_t) il];
@@ -2518,8 +2803,7 @@ bool Glm5Model::fast_setup(std::string& err) {
         }
         if (F->ahead_read)
             for (int i = 0; i < 2; ++i) F->ah_th.emplace_back([this] { fast_ahead_reader(); });
-        const char* wv = getenv("MAYA_GLM_WARM");
-        if ((wv == nullptr || std::atoi(wv) != 0) && !fast_warm(err)) return false;
+        if (warm_on && !fast_warm(err)) return false;
 #ifdef _WIN32
         // #56: which node the tier drew this start - visibility only, the engine cannot place it.  Only on a PC with two
         // NUMA nodes or more: on one node it tells nothing, and its "node 0 of 2 seen" (2: the tier's blocks, one an
@@ -2607,9 +2891,96 @@ bool Glm5Model::fast_setup_finish(std::string& err) {
     const char* h = getenv("MAYA_GLM_EXPERT_HELPER");
     if ((h != nullptr && h[0] != '\0') || auto_helper_dev_ >= 0)
         if (!fast_helper_setup(err)) return false;
+    if (n_parts_ == 1 && glmfast::cpu_disk_overlap_on() && F->cpu_pool != nullptr && F->cpu_ans_h != nullptr && F->helper.device() < 0) {
+        F->cpu_ovl_th = std::thread([this, F] {
+            glmfast::Workers::set_thread_prio(part_);
+            uint64_t seen = 0;
+            for (;;) {
+                const auto spin_t0 = std::chrono::steady_clock::now();
+                unsigned int spins = 0;
+                while (F->cpu_ovl_gen.load(std::memory_order_acquire) == seen &&
+                       !F->cpu_ovl_quit.load(std::memory_order_acquire)) {
+                    for (int k = 0; k < 32; ++k) glmfast::cpu_relax();
+                    if ((++spins & 255u) == 0u &&
+                        std::chrono::steady_clock::now() - spin_t0 > std::chrono::microseconds(2000)) {
+                        std::unique_lock<std::mutex> lk(F->cpu_ovl_mu);
+                        F->cpu_ovl_sleeping.store(true, std::memory_order_seq_cst);
+                        F->cpu_ovl_cv.wait(lk, [&] {
+                            return F->cpu_ovl_gen.load(std::memory_order_seq_cst) != seen ||
+                                   F->cpu_ovl_quit.load(std::memory_order_seq_cst);
+                        });
+                        F->cpu_ovl_sleeping.store(false, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+                if (F->cpu_ovl_quit.load(std::memory_order_acquire)) break;
+                const uint64_t g_cur = F->cpu_ovl_gen.load(std::memory_order_acquire);
+                if (g_cur == seen) continue;
+                const auto t0 = std::chrono::steady_clock::now();
+                const auto& j = F->cpu_ovl_job;
+                fast_cpu_experts(j.il, j.ne, j.blob, j.w, j.x, j.ans->part);
+                std::atomic_thread_fence(std::memory_order_release);
+                j.ans->seq = j.seq;
+                F->cpu_experts.fetch_add((uint64_t) j.ne, std::memory_order_relaxed);
+                F->cpu_routes.fetch_add(1, std::memory_order_relaxed);
+                F->cpu_us.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now() - t0).count(),
+                                    std::memory_order_relaxed);
+                seen = g_cur;
+                F->cpu_ovl_done.store(seen, std::memory_order_release);
+            }
+        });
+        glmfast::pin_thread(F->cpu_ovl_th.native_handle(), F->cpu_pin);
+    }
     F->svc = std::thread([this] { fast_service(); });
     const std::vector<int> svc_cpus = cpu_list_env("MAYA_GLM_SVC_CPUS" + std::to_string(dev_));
-    glmfast::pin_thread(F->svc.native_handle(), svc_cpus.empty() ? F->cpu_pin : svc_cpus);   // (the CPU lane's last worker: on its pool's node)
+    const std::vector<int>& svc_def = (!F->svc_pin.empty() && F->cpu_ovl_th.joinable()) ? F->svc_pin : F->cpu_pin;
+    glmfast::pin_thread(F->svc.native_handle(), svc_cpus.empty() ? svc_def : svc_cpus);
+    if (glmfast::win_prio_on()) glmfast::set_thread_priority(F->svc.native_handle(), +1);
+    if (glmfast::async_spill_on() && F->has_unpinned_ram_any()) {
+        F->spill_th = std::thread([F] {
+            constexpr size_t kChunk = 256u << 10;
+            static const bool spill_nt = [] {
+                const char* v = getenv("MAYA_GLM_SPILL_NT");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            for (;;) {
+                uint64_t target = 0;
+                {
+                    std::unique_lock<std::mutex> lk(F->spill_mu);
+                    F->spill_cv.wait(lk, [&] { return F->spill_quit || F->spill_done_gen < F->spill_gen; });
+                    if (F->spill_quit) break;
+                    target = F->spill_gen;
+                }
+                for (const auto& sp : F->spills) {
+                    if (F->spill_abort.load(std::memory_order_acquire)) break;
+                    const auto& R = F->rc[(size_t) sp.rclass];
+                    uint8_t* dst = R.slot((size_t) sp.dst);
+                    const uint8_t* src = R.slot((size_t) sp.src);
+                    for (size_t off = 0; off < sp.blob; off += kChunk) {
+                        if (F->spill_abort.load(std::memory_order_acquire)) break;
+                        while (!F->spill_urgent.load(std::memory_order_relaxed) &&
+                               !F->spill_abort.load(std::memory_order_relaxed) &&
+                               F->cpu_lane_busy.load(std::memory_order_relaxed) > 0) {
+                            for (int k = 0; k < 64; ++k) glmfast::cpu_relax();
+                            std::this_thread::yield();
+                        }
+                        if (F->spill_abort.load(std::memory_order_acquire)) break;
+                        const size_t n = std::min(kChunk, sp.blob - off);
+                        if (spill_nt) glmfast::nt_memcpy(dst + off, src + off, n);
+                        else std::memcpy(dst + off, src + off, n);
+                    }
+                }
+                if (spill_nt) maya_store_fence();
+                {
+                    std::lock_guard<std::mutex> lk(F->spill_mu);
+                    F->spill_done_gen = target;
+                }
+                F->spill_cv.notify_all();
+            }
+        });
+        if (glmfast::win_prio_on()) glmfast::set_thread_priority(F->spill_th.native_handle(), -1);
+    }
     return true;
 }
 
@@ -2632,6 +3003,7 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
               "(up to 8 per route)";
         return false;
     }
+    if (F->has_unpinned_ram_any() && !glmfast::release_unpinned_arenas(F, true, &err)) return false;
     std::vector<std::pair<void*, size_t>> regions;
     for (const auto& r : F->rc)
         for (size_t i = 0; i < r.n_parts(); ++i) regions.push_back({r.part(i), r.part_slots(i) * r.stride});
@@ -2670,7 +3042,7 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
             const int key = il * g_.n_expert + e;
             if (F->slot_of[(size_t) key] >= 0) continue;
             const int rs = F->ram_of[(size_t) key];
-            if (F->helper.integrated() && (rs < 0 || R.st[(size_t) rs] != FastState::kRHold)) continue;
+            if (F->helper.integrated() && (rs < 0 || !R.is_pinned(rs) || R.st[(size_t) rs] != FastState::kRHold)) continue;
             ranked.push_back(key);
             requested += R.stride;
         }
@@ -3278,6 +3650,11 @@ static LaneProf g_lane_prof;
 void Glm5Model::lane_experts(glmfast::Workers& pool, uint8_t* act, uint8_t* hq, float* ff, float* dn, float* x3,
                              int il, int ne, const uint8_t* const* blob, const float* w, const float* x, float* out) {
     FastState* F = fast_;
+    struct BusyGuard {
+        std::atomic<int>& c;
+        explicit BusyGuard(std::atomic<int>& x) : c(x) { c.fetch_add(1, std::memory_order_relaxed); }
+        ~BusyGuard() { c.fetch_sub(1, std::memory_order_relaxed); }
+    } cpu_busy_guard(F->cpu_lane_busy);
     const Glm5Geometry& g = g_;
     const auto& Ly = F->L[(size_t) il];
     const auto& nf = F->cpu_fmt[(size_t) il];
@@ -3683,6 +4060,11 @@ void Glm5Model::win_helper_multi(int il, int nb, const gf::MoeRequest* const* rq
 void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq, gf::CpuAnswer* const* ans,
                                const unsigned int* seq) {
     FastState* F = fast_;
+    struct BusyGuard {
+        std::atomic<int>& c;
+        explicit BusyGuard(std::atomic<int>& x) : c(x) { c.fetch_add(1, std::memory_order_relaxed); }
+        ~BusyGuard() { c.fetch_sub(1, std::memory_order_relaxed); }
+    } cpu_busy_guard(F->cpu_lane_busy);
     const Glm5Geometry& g = g_;
     const auto& Ly = F->L[(size_t) il];
     const auto& nf = F->cpu_fmt[(size_t) il];
@@ -4278,54 +4660,49 @@ static unsigned long long lane_plan(double c_ms, double p_ms, std::string* tab =
 // pool vs one over PCIe - and derives the split: of f RAM-tier experts in a route, the k the host computes so that
 // the slower of the two lanes finishes first (MAYA_GLM_CPU_PLAN=<digits for f = 0..8> overrides).  A CPU slower
 // than the PCIe link at every f leaves the lane off.
-bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
-    FastState* F = fast_;
-    const Glm5Geometry& g = g_;
-    if (tp_on()) {   // tensor parallel (this version): every expert slice in VRAM, no CPU lane
-        F->cpu_fmt.assign(F->L.size(), maya::kernels::cpu::NativeFmt{});
-        return true;
-    }
-    const char* lv = getenv(("MAYA_GLM_CPU_LANE" + std::to_string(dev_)).c_str());
-    const bool own_count = lv != nullptr;   // this card's own count: a pool of its own
+static int cpu_lane_threads_for(int dev, int n_parts, GlmArch arch, bool* out_own_count, bool* out_shared,
+                                const char** out_lv) {
+    const char* lv = getenv(("MAYA_GLM_CPU_LANE" + std::to_string(dev)).c_str());
+    const bool own_count = lv != nullptr;
     if (lv == nullptr) lv = getenv("MAYA_GLM_CPU_LANE");
-    // a split of 3+ GPUs runs its parts one after another - a decode token visits the cards in turn, and the pipelined
-    // speculative decode, which runs two at once, is a two-part one - so ONE pool serves every part, sized as one
-    // GPU's (Strata: one expert pool for the process).  A pool per part, cores / parts each, left most of the CPU idle -
-    // and as idle workers spin 20 ms after a batch, more threads a part would have spun against the card at work.
-    // Maya-L on 9 GPUs, 88 vCPUs, fresh prompts (95.8% VRAM hits): 9 threads a card 0.74 ms a RAM-tier expert, 25.7
-    // tok/s; one pool of 40 0.32 ms, 30.7 tok/s; an 8K prompt, whose chunks take the pool in turn, 1265 -> 1466 tok/s.
-    // MAYA_GLM_CPU_SHARED=0: a pool per part (A/B); 1: one pool for a two-GPU split too.
     const char* shv = getenv("MAYA_GLM_CPU_SHARED");
-    const bool shared = n_parts_ >= 2 && !own_count &&
-                        (shv != nullptr && shv[0] != '\0' ? std::atoi(shv) != 0 : n_parts_ >= 3);
+    const bool shared = n_parts >= 2 && !own_count &&
+                        (shv != nullptr && shv[0] != '\0' ? std::atoi(shv) != 0 : n_parts >= 3);
     int threads = 0;
     if (lv != nullptr) {
         threads = std::max(0, std::min(64, std::atoi(lv)));
     } else {
         int cores = physical_cores();
-        // glm-dsa B15.5: the affinity mask, not the machine (glm-dsa only; Maya's hardware_concurrency otherwise)
-        const int hw_cpus = g_.arch == GlmArch::GlmDsa ? glmaff::mask_cpus() : (int) std::thread::hardware_concurrency();
+        const int hw_cpus = arch == GlmArch::GlmDsa ? glmaff::mask_cpus() : (int) std::thread::hardware_concurrency();
         if (cores <= 0) cores = hw_cpus / 2;
         threads = cores;
-        // cores without SMT siblings (Intel's Arrow Lake, E-core parts): a thread a core spins on EVERY CPU, and the
-        // disk readers, the service and the main thread wait for a time slice - two thirds of them leave the rest free
-        // (24-core Ultra 9 275HX, Windows, 33 GB RAM tier, the same 36.6 disk reads a token: 24 threads 2.1 tok/s and
-        // a disk wait 16.8 ms, 20 3.5 tok/s, 16 3.8 tok/s and 8.1 ms, 12 3.8 tok/s; shard views released: 24 threads
-        // 5.7 tok/s, 16 7.6)
-        if (const int logical = hw_cpus; logical > 0 && cores >= logical)   // glm-dsa B15.5
+        if (const int logical = hw_cpus; logical > 0 && cores >= logical)
             threads = logical * 2 / 3;
-        // one GPU: at most one NUMA node's worth, less 4 - a spinning pool on both sockets syncs across them, and the
-        // CPUs left free keep the main thread's event wait, the service and warm-up threads off the spinning ones
-        // (2-socket Xeon, 88 vCPUs, Q3_K experts: 88 threads 531 us an expert, 44 216 us, 44 with the RAM tier
-        // interleaved 152 us - ~85 of the ~105 GB/s this host reads; a pool per socket, tried, did not add to that)
-        if (n_parts_ == 1 || shared)
+        if (n_parts == 1 || shared)
             if (const int node = numa_node_cpus(); node > 0 && threads > node - 4) threads = node - 4;
         if (shared)
-            threads = std::min(threads, cores - (n_parts_ - 1));   // a core for each other part's service thread
+            threads = std::min(threads, cores - (n_parts - 1));
         else
-            threads /= std::max(1, n_parts_);   // a two-part split's parts can run at once: one pool each
-        if (threads < 2) threads = 0;   // one core is the service thread's
+            threads /= std::max(1, n_parts);
+        if (threads < 2) threads = 0;
     }
+    if (out_own_count) *out_own_count = own_count;
+    if (out_shared) *out_shared = shared;
+    if (out_lv) *out_lv = lv;
+    return threads;
+}
+
+bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
+    FastState* F = fast_;
+    const Glm5Geometry& g = g_;
+    namespace kc = maya::kernels::cpu;
+    F->cpu_fmt.assign(F->L.size(), kc::NativeFmt{});
+    if (tp_on()) {   // tensor parallel (this version): every expert slice in VRAM, no CPU lane
+        return glmfast::release_unpinned_arenas(F, true, &err);
+    }
+    bool own_count = false, shared = false;
+    const char* lv = nullptr;
+    int threads = cpu_lane_threads_for(dev_, n_parts_, g_.arch, &own_count, &shared, &lv);
     // a split whose parts have a pool each (two GPUs, or MAYA_GLM_CPU_SHARED=0): each part's pool on CPUs of its own
     // (part_cpus: whole NUMA nodes while there are enough, runs of whole cores of a shared one otherwise), at most those
     // CPUs less the part's share of the 4 a node keeps free, like one GPU's - the shared pool is one GPU's, unpinned.  Unpinned, the parts' pools (half the vCPUs each) shared the cores: a part works while the other's idle
@@ -4364,9 +4741,8 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
             pin_node = -1;
         }
     }
-    if (threads <= 0 || g.n_embd > (g.arch == GlmArch::GlmDsa ? gf::kMaxEmbd : 4096) || g.n_exp_used > 8) return true;   // glm-dsa B5.2: the CPU lane at 6144
-    namespace kc = maya::kernels::cpu;
-    F->cpu_fmt.assign(F->L.size(), kc::NativeFmt{});
+    if (threads <= 0 || g.n_embd > (g.arch == GlmArch::GlmDsa ? gf::kMaxEmbd : 4096) || g.n_exp_used > 8)
+        return glmfast::release_unpinned_arenas(F, true, &err);
     int il_cal = -1;
     for (int il = l0_; il < lt_; ++il) {
         const auto& Ly = F->L[(size_t) il];
@@ -4388,7 +4764,7 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
             F->cpu_fmt[(size_t) il] = f;
         if (il_cal < 0 && F->cpu_fmt[(size_t) il].n_ff > 0) il_cal = il;
     }
-    if (il_cal < 0) return true;
+    if (il_cal < 0) return glmfast::release_unpinned_arenas(F, true, &err);
     if (const char* ck = getenv("MAYA_GLM_CPU_LANE_CHECK"))   // the check's layer (below)
         if (std::atoi(ck) > 0 && std::atoi(ck) < (int) F->cpu_fmt.size() && F->cpu_fmt[(size_t) std::atoi(ck)].n_ff > 0)
             il_cal = std::atoi(ck);
@@ -4403,12 +4779,17 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
             if (Rl.st[(size_t) s] == FastState::kRHold && Rl.key[(size_t) s] / g.n_expert == il) return true;
         return false;
     };
-    if (getenv("MAYA_GLM_CPU_LANE_CHECK") == nullptr && !held_of(il_cal))
-        for (int il = il_cal + 1; il < lt_; ++il)
+    if (!held_of(il_cal) && (getenv("MAYA_GLM_CPU_LANE_CHECK") == nullptr || F->has_unpinned_ram_any())) {
+        const int orig_cal = il_cal;
+        for (int il = l0_; il < lt_; ++il)
             if (F->cpu_fmt[(size_t) il].n_ff > 0 && held_of(il)) {
                 il_cal = il;
                 break;
             }
+        if (getenv("MAYA_GLM_CPU_LANE_CHECK") != nullptr && il_cal != orig_cal)
+            std::fprintf(stderr, "glm fast: WARNING - CUDA%d MAYA_GLM_CPU_LANE_CHECK=%d holds no RAM experts; "
+                                 "falling back to layer %d for CPU lane calibration\n", dev_, orig_cal, il_cal);
+    }
     const auto& R = F->rc[(size_t) F->layer_rc[(size_t) il_cal]];
     // (up to 4 of them: a route's RAM-tier experts come several to a call, and one alone leaves most of the pool idle -
     // timed alone, a 40-thread pool's expert took 0.26 ms where a decode's calls ran them at 0.16, and the split
@@ -4445,10 +4826,19 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
                          dev_, cal_primary, cal_all.size(), (double) (cal_all.size() * L0.blob) / 1048576.0);
     }
     if (cal_all.empty()) {   // nothing in RAM: the lane would never run (a complete pool: every expert in VRAM)
+        if (!glmfast::release_unpinned_arenas(F, true, &err)) return false;
         std::fprintf(stderr, "glm fast: CUDA%d CPU lane off: the RAM tier holds no expert\n", dev_);
         return true;
     }
-    const uint8_t* cal = cal_all[0];
+    const uint8_t* cal = nullptr;
+    bool cal_is_pinned = false;
+    for (int s = 0; s < R.n_pin; ++s)
+        if (R.st[(size_t) s] == FastState::kRHold && R.key[(size_t) s] / g.n_expert == il_cal) {
+            cal = R.slot((size_t) s);
+            cal_is_pinned = true;
+            break;
+        }
+    if (cal == nullptr) cal = cal_all[0];
     const int n_cal = (int) std::min<size_t>(4, cal_all.size());
     const int n_sets = (int) cal_all.size() / n_cal;   // (fewer than 64 held: the sets repeat sooner)
     auto cal_set = [&](int i) { return cal_all.data() + (size_t) (i % n_sets) * n_cal; };
@@ -4522,6 +4912,59 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
                     std::fprintf(stderr, "glm fast: CUDA%d CPU lane 1-socket 1-to-1 pinned (%d threads: %zu physical + %d SMT)\n",
                                  dev_, threads, std::min<size_t>((size_t) threads, first.size()),
                                  std::max(0, threads - (int) first.size()));
+                }
+            }
+        }
+#elif defined(_WIN32) && defined(_MSC_VER)
+        if (glmfast::win_pin_on() && n_parts_ == 1 && pin_cpus.empty() && pool_n == threads && !dflash_on_ && threads >= 1) {
+            DWORD bytes = 0;
+            GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &bytes);
+            if (bytes > 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+                std::vector<uint8_t> buf((size_t) bytes);
+                if (GetLogicalProcessorInformationEx(
+                        RelationProcessorCore,
+                        reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
+                        &bytes)) {
+                    DWORD_PTR proc_mask = 0, sys_mask = 0;
+                    const bool have_pm = GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) != 0 && proc_mask != 0;
+                    const KAFFINITY allowed = have_pm ? static_cast<KAFFINITY>(proc_mask) : ~KAFFINITY(0);
+                    std::vector<int> first, sibling_of;
+                    constexpr int kBits = (int) (sizeof(DWORD_PTR) * 8);
+                    constexpr DWORD kHdr = (DWORD) offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Processor);
+                    constexpr DWORD kMinCore = kHdr + (DWORD) sizeof(PROCESSOR_RELATIONSHIP);
+                    for (DWORD off = 0; off + kHdr <= bytes; ) {
+                        const auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
+                        if (info->Size < kHdr || info->Size > bytes - off) break;
+                        if (info->Relationship == RelationProcessorCore &&
+                            info->Size >= kMinCore &&
+                            info->Processor.GroupCount >= 1 &&
+                            info->Processor.GroupMask[0].Group == 0) {
+                            const KAFFINITY mask = info->Processor.GroupMask[0].Mask & allowed;
+                            int c0 = -1, c1 = -1;
+                            for (int bit = 0; bit < kBits; ++bit) {
+                                if ((mask & (KAFFINITY(1) << bit)) != 0) {
+                                    if (c0 < 0) c0 = bit;
+                                    else if (c1 < 0) { c1 = bit; break; }
+                                }
+                            }
+                            if (c0 >= 0) {
+                                first.push_back(c0);
+                                sibling_of.push_back(c1);
+                            }
+                        }
+                        off += info->Size;
+                    }
+                    if ((int) first.size() >= threads) {
+                        F->cpu_pool->pin(first, true);
+                        F->cpu_pin = {first[(size_t) (threads - 1)]};
+                        if (first.size() > (size_t) threads) {
+                            F->svc_pin = {first[(size_t) threads]};
+                        } else if (sibling_of[(size_t) (threads - 1)] >= 0) {
+                            F->svc_pin = {sibling_of[(size_t) (threads - 1)]};
+                        }
+                        std::fprintf(stderr, "glm fast: CUDA%d Windows 1-to-1 physical-core pin (%d cores)\n",
+                                     dev_, threads);
+                    }
                 }
             }
         }
@@ -4692,6 +5135,24 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
                 if (on) pthread_setaffinity_np(pthread_self(), sizeof *set, set);
             }
         } back{held, &self};
+#elif defined(_WIN32) && defined(_MSC_VER)
+        DWORD_PTR prev_mask = 0;
+        if (glmfast::win_pin_on() && !F->cpu_pin.empty()) {
+            DWORD_PTR mask = 0;
+            constexpr int kBits = (int) (sizeof(DWORD_PTR) * 8);
+            bool ok = true;
+            for (int c : F->cpu_pin) {
+                if (c < 0 || c >= kBits) { ok = false; break; }
+                mask |= (DWORD_PTR(1) << c);
+            }
+            if (ok && mask != 0) prev_mask = SetThreadAffinityMask(GetCurrentThread(), mask);
+        }
+        struct WinBack {
+            DWORD_PTR prev;
+            ~WinBack() {
+                if (prev != 0) SetThreadAffinityMask(GetCurrentThread(), prev);
+            }
+        } win_back{prev_mask};
 #endif
         constexpr size_t kA = kc::kNativeActBytes, kH = kc::kNativeHBytes;
         std::vector<float> xs((size_t) kRowCal * E), ff((size_t) kRowCal * nff), outr((size_t) kRowCal * E);
@@ -4769,6 +5230,24 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
                 if (on) pthread_setaffinity_np(pthread_self(), sizeof *set, set);
             }
         } back{held, &self};
+#elif defined(_WIN32) && defined(_MSC_VER)
+        DWORD_PTR prev_mask = 0;
+        if (glmfast::win_pin_on() && !F->cpu_pin.empty()) {
+            DWORD_PTR mask = 0;
+            constexpr int kBits = (int) (sizeof(DWORD_PTR) * 8);
+            bool ok = true;
+            for (int c : F->cpu_pin) {
+                if (c < 0 || c >= kBits) { ok = false; break; }
+                mask |= (DWORD_PTR(1) << c);
+            }
+            if (ok && mask != 0) prev_mask = SetThreadAffinityMask(GetCurrentThread(), mask);
+        }
+        struct WinBack {
+            DWORD_PTR prev;
+            ~WinBack() {
+                if (prev != 0) SetThreadAffinityMask(GetCurrentThread(), prev);
+            }
+        } win_back{prev_mask};
 #endif
         busy(100);
         double best = 0.0;
@@ -4813,9 +5292,14 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
         glm_link_wake<<<1, 1, 0, wake>>>(1500ull * 1000000ull);
         std::this_thread::sleep_for(std::chrono::milliseconds(400));
     }
+    const uint8_t* cal_dma = cal;
+    if (!cal_is_pinned && !F->stage.empty() && F->stage[0] != nullptr && F->stage_bytes >= blob) {
+        std::memcpy(F->stage[0], cal, blob);
+        cal_dma = F->stage[0];
+    }
     for (int rep = 0; rep < 24; ++rep) {   // (8 to warm up, then 16 timed: their median, as the CPU's)
         cudaEventRecord(e0, F->cs);
-        glmtier::h2d(F->tier.get(), il_cal, F->scratch, cal, blob, F->cs);   // glm-dsa B8.4
+        glmtier::h2d(F->tier.get(), il_cal, F->scratch, cal_dma, blob, F->cs);   // glm-dsa B8.4
         cudaEventRecord(e1, F->cs);
         cudaEventSynchronize(e1);
         float ms = 0.0f;
@@ -4828,7 +5312,7 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
     ps_ms = p_ms;
     {
         cudaEventRecord(e0, F->cs);
-        for (int rep = 0; rep < 8; ++rep) glmtier::h2d(F->tier.get(), il_cal, F->scratch, cal, blob, F->cs);   // glm-dsa B8.4
+        for (int rep = 0; rep < 8; ++rep) glmtier::h2d(F->tier.get(), il_cal, F->scratch, cal_dma, blob, F->cs);   // glm-dsa B8.4
         cudaEventRecord(e1, F->cs);
         cudaEventSynchronize(e1);
         float ms = 0.0f;
@@ -4904,7 +5388,7 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
             tab += " " + std::to_string(k);
         }
     }
-    if (plan == 0ull) {
+    if (plan == 0ull && !F->has_unpinned_ram_any()) {
         std::fprintf(stderr, "glm fast: CUDA%d CPU lane off: an expert %.3f ms on the CPU vs %.3f ms over PCIe\n", dev_,
                      c_ms, p_ms);
         win_lanes_stop();
@@ -4954,7 +5438,12 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
         cudaMalloc(&dx, (size_t) E * 4);
         cudaMalloc(&dout, (size_t) E * 4);
         cudaMemcpy(dx, xc.data(), (size_t) E * 4, cudaMemcpyHostToDevice);
-        cudaMemcpyAsync(F->scratch, cal, blob, cudaMemcpyHostToDevice, F->cs);
+        const uint8_t* cal_h2d = cal;
+        if (!cal_is_pinned && !F->stage.empty() && F->stage[0] != nullptr && F->stage_bytes >= blob) {
+            std::memcpy(F->stage[0], cal, blob);
+            cal_h2d = F->stage[0];
+        }
+        cudaMemcpyAsync(F->scratch, cal_h2d, blob, cudaMemcpyHostToDevice, F->cs);
         const unsigned long long sp = (unsigned long long) F->scratch;
         const float one = 1.0f;
         cudaMemcpyAsync(F->md.plan_ptr, &sp, 8, cudaMemcpyHostToDevice, F->cs);
@@ -5022,7 +5511,12 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
         cudaMemcpy(dh, h.data(), (size_t) E * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(dw, ones.data(), (size_t) E * 4, cudaMemcpyHostToDevice);
         gf::rms_q8(dh, nullptr, dw, g.norm_eps, E, dx, dxq, F->cs);
-        cudaMemcpyAsync(F->scratch, calu, blob, cudaMemcpyHostToDevice, F->cs);   // glm-dsa B8.4 (Maya: cal)
+        const uint8_t* calu_h2d = calu;
+        if ((!cal_is_pinned || calu != cal) && !F->stage.empty() && F->stage[0] != nullptr && F->stage_bytes >= blob) {
+            std::memcpy(F->stage[0], calu, blob);
+            calu_h2d = F->stage[0];
+        }
+        cudaMemcpyAsync(F->scratch, calu_h2d, blob, cudaMemcpyHostToDevice, F->cs);   // glm-dsa B8.4 (Maya: cal)
         const unsigned long long sp = (unsigned long long) F->scratch;
         const float one = 1.0f;
         cudaMemcpyAsync(F->md.plan_ptr, &sp, 8, cudaMemcpyHostToDevice, F->cs);
@@ -5240,6 +5734,8 @@ bool Glm5Model::fast_warm(std::string& err) {
         return v != nullptr ? std::max(0.0, std::atof(v)) : 1.0;
     }();
     int n_blend = 0;
+    std::vector<std::vector<double>> warm_prob((size_t) NL);
+    std::vector<uint64_t> warm_tot((size_t) NL, 0);
     const std::string up = usage_path();
     int n_prof = 0;
     if (!up.empty()) {
@@ -5251,42 +5747,63 @@ bool Glm5Model::fast_warm(std::string& err) {
             int il = -1;
             ss >> il;
             if (il < l0_ || il >= lt_ || !F->L[(size_t) il].moe) continue;
-            std::vector<std::pair<uint32_t, int>> v;
+            std::vector<uint64_t> ucnt((size_t) g.n_expert, 0);
+            uint64_t tot_u = 0, max_u = 0;
             std::string tok;
             while (ss >> tok) {
                 const size_t c = tok.find(':');
-                if (c == std::string::npos) continue;
-                const int e = std::atoi(tok.substr(0, c).c_str());
-                const uint32_t n = (uint32_t) std::strtoul(tok.substr(c + 1).c_str(), nullptr, 10);
-                if (e >= 0 && e < g.n_expert && n > 0) v.emplace_back(n, e);
+                if (c == std::string::npos || c == 0 || c + 1 >= tok.size()) continue;
+                const std::string es = tok.substr(0, c), ns = tok.substr(c + 1);
+                if (es[0] == '-' || ns[0] == '-') continue;
+                char *ee = nullptr, *ne = nullptr;
+                const long ev = std::strtol(es.c_str(), &ee, 10);
+                const unsigned long long nv_u = std::strtoull(ns.c_str(), &ne, 10);
+                if (ee == nullptr || *ee != '\0' || ne == nullptr || *ne != '\0') continue;
+                if (ev < 0 || ev >= g.n_expert || nv_u == 0) continue;
+                const uint64_t add = std::min<uint64_t>(nv_u, (1ull << 30) - 1ull);
+                ucnt[(size_t) ev] = std::min<uint64_t>(ucnt[(size_t) ev] + add, (1ull << 30) - 1ull);
             }
-            if (v.empty()) continue;
+            std::vector<std::pair<uint32_t, int>> v;
+            for (int e = 0; e < g.n_expert; ++e) {
+                if (ucnt[(size_t) e] == 0) continue;
+                const uint32_t clamped = (uint32_t) ucnt[(size_t) e];
+                v.emplace_back(clamped, e);
+                tot_u += clamped;
+                if (clamped > max_u) max_u = clamped;
+            }
+            if (v.empty() || max_u == 0) continue;
             std::sort(v.rbegin(), v.rend());
             std::vector<int> o;
+            o.reserve(v.size());
+            std::vector<double> prob((size_t) g.n_expert, 0.0);
             for (auto& p : v) {
                 o.push_back(p.second);
                 const size_t key = (size_t) il * g.n_expert + p.second;
                 F->usage[key] = p.first;
-                F->cnt[key] = (uint32_t) std::max<uint64_t>(1, (uint64_t) 32 * p.first / v.front().first);
+                F->cnt[key] = (uint32_t) std::max<uint64_t>(1, (uint64_t) 32 * p.first / max_u);
+                prob[(size_t) p.second] = (double) p.first / (double) tot_u;
             }
             // with the pack's routing profile (expert_counts.txt, tools/glm_expert_prior.py over a broad corpus): the
             // order is the blend of the two shares - this machine's history, and the profile, which corrects what the
             // history over-represents (one task, a benchmark) and ranks what it never routed
             if (!pcount[(size_t) il].empty() && profile_w > 0.0) {
-                double ut = 0.0, pt = 0.0;
-                for (auto& p : v) ut += p.first;
+                double pt = 0.0;
                 for (double c : pcount[(size_t) il]) pt += c;
-                if (ut > 0.0 && pt > 0.0) {
-                    std::vector<double> score((size_t) g.n_expert, 0.0);
-                    for (auto& p : v) score[(size_t) p.second] += p.first / ut;
+                if (tot_u > 0 && pt > 0.0) {
+                    std::vector<double> score = prob;
                     for (size_t e = 0; e < pcount[(size_t) il].size() && e < score.size(); ++e)
                         score[e] += profile_w * pcount[(size_t) il][e] / pt;
+                    const double denom = 1.0 + profile_w;
+                    for (double& x : score) x /= denom;
+                    prob = score;
                     o.resize((size_t) g.n_expert);
                     std::iota(o.begin(), o.end(), 0);
                     std::stable_sort(o.begin(), o.end(), [&](int a, int b) { return score[(size_t) a] > score[(size_t) b]; });
                     ++n_blend;
                 }
             }
+            warm_prob[(size_t) il] = std::move(prob);
+            warm_tot[(size_t) il] = tot_u;
             o.insert(o.end(), order[(size_t) il].begin(), order[(size_t) il].end());
             order[(size_t) il].swap(o);
             ++n_prof;
@@ -5340,28 +5857,117 @@ bool Glm5Model::fast_warm(std::string& err) {
             return false;
         }
     }
-    // the RAM tier, round-robin over the layers so every layer gets its share of a class that cannot hold all
-    std::vector<int> rfree(F->rc.size(), 0), rcur(F->rc.size(), 0);
-    for (size_t c = 0; c < F->rc.size(); ++c) rfree[c] = F->rc[c].n;
-    for (bool progress = true; progress;) {
-        progress = false;
+    // Mature usage profiles (>= 512 routes/layer) pick RAM experts by marginal hit probability with a per-layer floor,
+    // then sort descending so pinned DMA RAM keeps the hottest experts and unpinned RAM holds the tail.
+    const bool allow_greedy = getenv("MAYA_GLM_UNIFORM_SLOTS") == nullptr;
+    for (size_t c = 0; c < F->rc.size(); ++c) {
+        auto& R = F->rc[c];
+        const int pin_fill_end = std::max(0, R.n_pin - glmfast::ram_keep_free(*F, R));
+        std::vector<int> free_slots;
+        free_slots.reserve((size_t) (pin_fill_end + R.n_unpin));
+        for (int s = 0; s < pin_fill_end; ++s)
+            if (R.st[(size_t) s] == FastState::kRFree) free_slots.push_back(s);
+        const size_t n_pin_free = free_slots.size();
+        for (int s = R.n_pin; s < R.n; ++s)
+            if (R.st[(size_t) s] == FastState::kRFree) free_slots.push_back(s);
+        if (free_slots.empty()) continue;
+        std::vector<int> cls_layers;
+        bool mature = allow_greedy;
+        int sum_nv = 0;
         for (int il = l0_; il < lt_; ++il) {
-            if (!F->L[(size_t) il].moe || next[(size_t) il] >= g.n_expert) continue;
-            const int c = F->layer_rc[(size_t) il];
-            auto& R = F->rc[(size_t) c];
-            if (rfree[(size_t) c] <= (F->ram_resident ? 0 : 4)) continue;   // resident: no disk-read slots to keep
-            while (rcur[(size_t) c] < R.n && R.st[(size_t) rcur[(size_t) c]] != FastState::kRFree) ++rcur[(size_t) c];
-            if (rcur[(size_t) c] >= R.n) continue;
-            const int s = rcur[(size_t) c]++;
-            const int e = order[(size_t) il][(size_t) next[(size_t) il]++];
+            if (!F->L[(size_t) il].moe || F->layer_rc[(size_t) il] != (int) c) continue;
+            cls_layers.push_back(il);
+            sum_nv += next[(size_t) il];
+            if (warm_tot[(size_t) il] < 512 || warm_prob[(size_t) il].empty()) mature = false;
+        }
+        if (cls_layers.empty()) continue;
+        const size_t cap = free_slots.size();
+        struct Pick { int il, e, rank; double prob; };
+        std::vector<Pick> chosen;
+        chosen.reserve(cap);
+        if (mature) {
+            const int avg_tot = (sum_nv + (int) cap) / (int) cls_layers.size();
+            const int base_floor = std::min(g.n_expert, (avg_tot * 2) / 3);
+            std::vector<int> layer_floor((size_t) NL, base_floor);
+            for (int il : cls_layers)
+                layer_floor[(size_t) il] = std::min(g.n_expert, std::max(next[(size_t) il] + 16, base_floor));
+            for (bool progress = true; progress && chosen.size() < cap;) {
+                progress = false;
+                for (int il : cls_layers) {
+                    if (chosen.size() >= cap) break;
+                    if (next[(size_t) il] >= layer_floor[(size_t) il] || next[(size_t) il] >= g.n_expert) continue;
+                    const int rk = next[(size_t) il]++;
+                    const int e = order[(size_t) il][(size_t) rk];
+                    chosen.push_back(Pick{il, e, rk, warm_prob[(size_t) il][(size_t) e]});
+                    progress = true;
+                }
+            }
+            while (chosen.size() < cap) {
+                int best_il = -1;
+                double best_p = 0.0;
+                int best_next = INT32_MAX;
+                for (int il : cls_layers) {
+                    const int rk = next[(size_t) il];
+                    if (rk >= g.n_expert) continue;
+                    const int e = order[(size_t) il][(size_t) rk];
+                    const double p = warm_prob[(size_t) il][(size_t) e];
+                    if (p > best_p || (p == best_p && p > 0.0 && rk < best_next)) {
+                        best_p = p;
+                        best_il = il;
+                        best_next = rk;
+                    }
+                }
+                if (best_il < 0) {
+                    for (int il : cls_layers) {
+                        const int rk = next[(size_t) il];
+                        if (rk >= g.n_expert) continue;
+                        if (rk < best_next) {
+                            best_next = rk;
+                            best_il = il;
+                        }
+                    }
+                }
+                if (best_il < 0) break;
+                const int rk = next[(size_t) best_il]++;
+                const int e = order[(size_t) best_il][(size_t) rk];
+                chosen.push_back(Pick{best_il, e, rk, warm_prob[(size_t) best_il][(size_t) e]});
+            }
+            std::stable_sort(chosen.begin(), chosen.end(), [](const Pick& a, const Pick& b) {
+                if (a.prob != b.prob) return a.prob > b.prob;
+                if (a.rank != b.rank) return a.rank < b.rank;
+                return a.il < b.il;
+            });
+            int lmin = INT32_MAX, lmax = 0;
+            for (int il : cls_layers) {
+                lmin = std::min(lmin, next[(size_t) il]);
+                lmax = std::max(lmax, next[(size_t) il]);
+            }
+            const int n_pin_used = (int) std::min(chosen.size(), n_pin_free);
+            const int n_unpin_used = (int) chosen.size() - n_pin_used;
+            std::fprintf(stderr, "glm fast: CUDA%d class %zu greedy RAM warm: %d-%d experts/layer (base_floor %d, pinned %d, unpinned %d)\n",
+                         dev_, c, lmin, lmax, base_floor, n_pin_used, n_unpin_used);
+        } else {
+            for (bool progress = true; progress && chosen.size() < cap;) {
+                progress = false;
+                for (int il : cls_layers) {
+                    if (chosen.size() >= cap) break;
+                    if (next[(size_t) il] >= g.n_expert) continue;
+                    const int rk = next[(size_t) il]++;
+                    const int e = order[(size_t) il][(size_t) rk];
+                    chosen.push_back(Pick{il, e, rk, 0.0});
+                    progress = true;
+                }
+            }
+        }
+        for (size_t i = 0; i < chosen.size(); ++i) {
+            const int s = free_slots[i];
+            const int il = chosen[i].il, e = chosen[i].e;
             const int key = il * g.n_expert + e;
             R.key[(size_t) s] = key;
             R.st[(size_t) s] = FastState::kRHold;
             F->ram_of[(size_t) key] = s;
-            th[N + (size_t) key] = (unsigned long long) (R.slot((size_t) s));
+            th[N + (size_t) key] = R.rtab_val(s);
             jobs.push_back(Job{il, e, R.slot((size_t) s), false});
-            --rfree[(size_t) c];
-            progress = true;
         }
     }
     // Experts in file order: the warm-up reads whole experts, and in the order the routes rank
@@ -5484,6 +6090,12 @@ void Glm5Model::fast_destroy() {
     win_free();
     F->quit.store(true);
     if (F->svc.joinable()) F->svc.join();
+    F->cpu_ovl_quit.store(true, std::memory_order_seq_cst);
+    {
+        std::lock_guard<std::mutex> lk(F->cpu_ovl_mu);
+    }
+    F->cpu_ovl_cv.notify_all();
+    if (F->cpu_ovl_th.joinable()) F->cpu_ovl_th.join();
     {
         std::lock_guard<std::mutex> lk(F->ah_mu);
         F->ah_quit = true;
@@ -5492,6 +6104,7 @@ void Glm5Model::fast_destroy() {
     for (auto& t : F->ah_th) t.join();
     F->workers.reset();
     win_lanes_stop();   // (after the service thread: it hands them their routes)
+    glmfast::stop_spills(F);
     F->cpu_pool.reset();
     if (F->helper.device() >= 0) {
         std::fprintf(stderr, "glm helper: CUDA%d computed %llu experts in %llu routes, %.1f ms, %llu cache swaps\n", F->helper.device(),
@@ -5606,9 +6219,10 @@ void Glm5Model::fast_destroy() {
                      (unsigned long long) F->win_graphs.invalidations);
     F->win_graphs.clear();
     for (auto& R : F->rc)
-        if (R.base && R.registered) numa_pinned_free(R.base, (size_t) R.n * R.stride);
+        if (R.base && R.registered) numa_pinned_free(R.base, (size_t) R.n_pin * R.stride);
         else
             for (size_t i = 0; i < R.n_parts(); ++i) cudaFreeHost(R.part(i));
+    glmfast::release_unpinned_arenas(F, false);
     for (auto& d : F->draining) cudaEventDestroy(d.ev);
     for (auto& m : F->bg) cudaEventDestroy(m.ev);
     for (auto e : F->ev_free) cudaEventDestroy(e);
@@ -5830,7 +6444,7 @@ Glm5Model::FastStats Glm5Model::fast_stats() const {
             for (char c : P.st) s.pool_used += c == FastState::kResident;
         for (const auto& R : F->rc) {
             s.ram_slots += R.n;
-            for (char c : R.st) s.ram_used += c == FastState::kRHold || c == FastState::kRNew || c == FastState::kRHelper;
+            for (char c : R.st) s.ram_used += c == FastState::kRHold || c == FastState::kRNew || c == FastState::kRHelper || c == FastState::kRSpillSrc;
         }
     }
     if (fast_ != nullptr) {
@@ -6231,7 +6845,7 @@ void Glm5Model::fast_service() {
             const size_t bb = F->L[(size_t) il1].blob;
             for (int q2 = 0; q2 < rq->pf_n && q2 < 8; ++q2) {
                 const int rs = F->ram_of[(size_t) il1 * g_.n_expert + rq->pf_ids[q2]];
-                if (rs < 0 || rq->pf_ptr[q2] == 0ull) {
+                if (rs < 0 || !R1.is_pinned(rs) || rq->pf_ptr[q2] == 0ull) {
                     F->pfce_lost.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
@@ -6291,6 +6905,8 @@ void Glm5Model::fast_service() {
             ++next;
             continue;
         }
+        bool cpu_ovl_dispatched = false;
+        uint64_t cpu_ovl_target = 0;
         {
             std::lock_guard<std::mutex> lk(F->mu);
             const int il = rq->layer;
@@ -6439,21 +7055,25 @@ void Glm5Model::fast_service() {
                     }
                     rd[nr++] = m;
                     rs = -1;
-                    // (a provisional route reads into staging: a RAM slot it filled would outlive a cancelled token)
-                    for (int s2 = 0; s2 < R.n && pt == 0; ++s2)
-                        if (R.st[(size_t) s2] == FastState::kRFree) {
-                            rs = s2;
-                            break;
-                        }
-                    if (rs >= 0) {
-                        R.key[(size_t) rs] = key;
-                        R.tick[(size_t) rs] = F->clock;
-                        R.st[(size_t) rs] = ((promo >> mi[m]) & 1u) ? FastState::kRRelease : FastState::kRNew;
-                        F->ram_of[(size_t) key] = ((promo >> mi[m]) & 1u) ? -1 : rs;
-                        dst[m] = R.slot((size_t) rs);
-                        if ((promo >> mi[m]) & 1u) R.key[(size_t) rs] = -1;   // a pure staging use: freed at the boundary
-                    } else {
+                    if (((promo >> mi[m]) & 1u) || pt > 0) {
+                        // Promoted into a VRAM spare or provisional route: read into staging rather than kRFree.
                         dst[m] = F->stage[(size_t) m];
+                    } else {
+                        for (int s2 = 0; s2 < R.n_pin; ++s2)
+                            if (R.st[(size_t) s2] == FastState::kRFree) {
+                                rs = s2;
+                                break;
+                            }
+                        if (rs >= 0) {
+                            R.key[(size_t) rs] = key;
+                            R.tick[(size_t) rs] = F->clock;
+                            R.st[(size_t) rs] = FastState::kRNew;
+                            F->ram_of[(size_t) key] = rs;
+                            dst[m] = R.slot((size_t) rs);
+                        } else {
+                            dst[m] = F->stage[(size_t) m];
+                            ++F->diag_stage_drop;
+                        }
                     }
                 }
                 // each part in chunks across the workers: the O_DIRECT bounce copy of a whole part was ~0.4 ms of the
@@ -6515,6 +7135,34 @@ void Glm5Model::fast_service() {
                     std::atomic_thread_fence(std::memory_order_release);
                     Rp->seq = next;
                 }
+                if (!held && nr > 0 && rq->cpu_mask != 0u && F->cpu_ans_h != nullptr &&
+                    F->helper.device() < 0 &&
+                    !(rq->win_n > 0 && F->win_lane[0] != nullptr && F->win_lane[1] != nullptr) &&
+                    F->cpu_ovl_th.joinable()) {
+                    const unsigned int cm = rq->cpu_mask;
+                    auto& j = F->cpu_ovl_job;
+                    j.il = rq->layer;
+                    j.ne = 0;
+                    for (int i = 0; i < g.n_exp_used; ++i)
+                        if ((cm >> i) & 1u) {
+                            j.blob[j.ne] = (const uint8_t*) rq->cpu_src[i];
+                            j.w[j.ne++] = rq->w[i];
+                        }
+                    if (j.ne > 0) {
+                        j.x = rq->x;
+                        j.ans = (rq->win > 0 && rq->win < 16 && F->win.ans_h[rq->win] != nullptr)
+                                    ? F->win.ans_h[rq->win]
+                                    : F->cpu_ans_h;
+                        j.seq = next;
+                        cpu_ovl_target = F->cpu_ovl_gen.load(std::memory_order_relaxed) + 1;
+                        F->cpu_ovl_gen.store(cpu_ovl_target, std::memory_order_seq_cst);
+                        if (F->cpu_ovl_sleeping.load(std::memory_order_seq_cst)) {
+                            { std::lock_guard<std::mutex> slk(F->cpu_ovl_mu); }
+                            F->cpu_ovl_cv.notify_one();
+                        }
+                        cpu_ovl_dispatched = true;
+                    }
+                }
                 F->workers->run(nr * 3 * rch, [&](int job) {
                     const int m = rd[job / (3 * rch)], part = job % (3 * rch);
                     fast_read_part(il, ids[mi[m]], part / rch, dst[m], part % rch, rch);
@@ -6568,7 +7216,10 @@ void Glm5Model::fast_service() {
             ++next;
             continue;
         }
-        if (rq->cpu_mask != 0u && F->cpu_ans_h != nullptr) {
+        if (cpu_ovl_dispatched) {
+            F->svc_phase.store(2, std::memory_order_relaxed);
+            while (F->cpu_ovl_done.load(std::memory_order_acquire) < cpu_ovl_target) cpu_relax();
+        } else if (rq->cpu_mask != 0u && F->cpu_ans_h != nullptr) {
             F->svc_phase.store(2, std::memory_order_relaxed);
             const auto t0 = std::chrono::steady_clock::now();
             const unsigned int cm = rq->cpu_mask;
@@ -6838,7 +7489,7 @@ void Glm5Model::fast_ahead_route(int il, const int* ids, unsigned int miss, cons
                 continue;
             }
             int rs = -1;
-            for (int s = 0; s < R.n; ++s)
+            for (int s = 0; s < R.n_pin; ++s)
                 if (R.st[(size_t) s] == FastState::kRFree) {
                     rs = s;
                     break;
@@ -6903,47 +7554,16 @@ bool Glm5Model::fast_boundary(std::string& err) {
         return false;
     const Glm5Geometry& g = g_;
     while (F->processed.load(std::memory_order_acquire) < F->expected) cpu_relax();
+    static const bool bnd_diag = getenv("MAYA_GLM_TIER_DIAG") != nullptr;
+    const auto bnd_t0 = bnd_diag ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     std::lock_guard<std::mutex> lk(F->mu);
     // a committed window's provisional routes still pending (the service thread applies them at the next route): now,
     // so the tier moves below see the kept tokens' counts at every boundary alike
     if (!F->prov_pend.empty()) fast_prov_resolve(true);
-    int nu = 0;
-    bool ok = true;
-    const auto flush = [&] {
-        if (nu > 0 && ok) {
-            ok = glmfast::cuda_ok(cudaMemcpyAsync(F->upd_key_d, F->upd_key_h, (size_t) nu * sizeof(int),
-                                                  cudaMemcpyHostToDevice, F->cs), "glm table keys", err) &&
-                 glmfast::cuda_ok(cudaMemcpyAsync(F->upd_val_d, F->upd_val_h,
-                                                  (size_t) nu * sizeof(unsigned long long), cudaMemcpyHostToDevice,
-                                                  F->cs), "glm table values", err);
-            if (ok) {
-                gf::tab_update(F->tab, F->upd_key_d, F->upd_val_d, nu, F->cs);
-                ok = glmfast::cuda_ok(cudaGetLastError(), "glm table update", err);
-            }
-            // Pinned sources belong to the DMA until THIS stream completes, including the final batch.
-            const cudaError_t e = cudaStreamSynchronize(F->cs);
-            if (ok) ok = glmfast::cuda_ok(e, "glm table update sync", err);
-        }
-        nu = 0;
-        ++F->upd_g;
-    };
-    ++F->upd_g;
-    const auto upd = [&](size_t k, unsigned long long v) {
-        if (!ok) return;
-        if (F->upd_gen[k] == F->upd_g) {   // edited earlier in this batch: the last value is the one that counts
-            F->upd_val_h[F->upd_at[k]] = v;
-            return;
-        }
-        if (nu == FastState::kMaxUpd) {   // a full batch goes out first (the host buffers are reused after it ran)
-            flush();
-            if (!ok) return;
-        }
-        F->upd_gen[k] = F->upd_g;
-        F->upd_at[k] = nu;
-        F->upd_key_h[nu] = (int) k;
-        F->upd_val_h[nu] = v;
-        ++nu;
-    };
+    glmfast::TabBatch tb(F, err);
+    bool& ok = tb.ok;
+    const auto flush = [&] { tb.flush(); };
+    const auto upd = [&](size_t k, unsigned long long v) { tb.put(k, v); };
     // the RAM tier's victim among its held experts: the least-used by the aged counts among those no route used in the
     // last `protect` routes (~64 tokens) - a newly hot expert keeps its place while its count catches up, instead of
     // going back to disk as the lowest count and being read again a moment later (real chats measured 7-11 disk reads
@@ -6958,31 +7578,149 @@ bool Glm5Model::fast_boundary(std::string& err) {
         return (uint64_t) (v ? std::max(0, std::atoi(v)) : 64);
     }();
     const uint64_t protect = protect_tok * (uint64_t) (g.arch == GlmArch::GlmDsa ? g.n_moe_layers() : 42);   // glm-dsa B1.9 (Flash: Maya's x 42)
-    const auto ram_victim = [&](const FastState::RamClass& R) -> int {
+    static const bool evict_usage_tie = [] {
+        const char* v = getenv("MAYA_GLM_EVICT_USAGE_TIE");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    const auto usage_of = [&](int key) -> uint32_t {
+        if (!evict_usage_tie || F->usage.empty() || key < 0 || (size_t) key >= F->usage.size()) return 0u;
+        return F->usage[(size_t) key];
+    };
+    const auto ram_victim_range = [&](const FastState::RamClass& R, int lo, int hi, bool strict_protect = false) -> int {
         int best = -1, oldest = -1;
-        uint32_t bc = UINT32_MAX;
-        uint64_t bt = UINT64_MAX;
-        for (int s = 0; s < R.n; ++s) {
+        uint32_t bc = UINT32_MAX, bu = UINT32_MAX, bo_u = UINT32_MAX;
+        uint64_t bt = UINT64_MAX, b_tick = UINT64_MAX;
+        for (int s = lo; s < hi; ++s) {
             if (R.st[(size_t) s] != FastState::kRHold) continue;
+            const int key = R.key[(size_t) s];
             const uint64_t t = R.tick[(size_t) s];
-            if (t < bt) {
+            const uint32_t u = usage_of(key);
+            if (evict_usage_tie ? (t < bt || (t == bt && (oldest < 0 || u < bo_u || (u == bo_u && s > oldest))))
+                                : (t < bt)) {
                 bt = t;
+                bo_u = u;
                 oldest = s;
             }
             if (ram_policy == 2) continue;
-            if (ram_policy == 0 && t + protect > F->clock) continue;
-            const uint32_t c = F->cnt[(size_t) R.key[(size_t) s]];
-            if (c < bc || (c == bc && t < R.tick[(size_t) best])) {
+            // Only slots genuinely routed/arrived (t > 0) within the last `protect` routes are recency-protected;
+            // warmed never-routed slots (t == 0) remain immediately eligible for eviction or rebalance.
+            if (ram_policy == 0 && t > 0 && t + protect > F->clock) continue;
+            const uint32_t c = (key >= 0 && (size_t) key < F->cnt.size()) ? F->cnt[(size_t) key] : 0u;
+            if (evict_usage_tie
+                    ? (c < bc || (c == bc && (best < 0 || t < b_tick || (t == b_tick && (u < bu || (u == bu && s > best))))))
+                    : (c < bc || (c == bc && (best < 0 || t < b_tick)))) {
                 bc = c;
+                b_tick = t;
+                bu = u;
                 best = s;
             }
         }
-        return best >= 0 ? best : oldest;
+        if (ram_policy == 2) return oldest;
+        return best >= 0 ? best : (strict_protect ? -1 : oldest);
+    };
+    const auto ram_evict_pinned_slot = [&](FastState::RamClass& R, int ps, uint8_t left_code) {
+        if (ps < 0 || ps >= R.n_pin || R.st[(size_t) ps] != FastState::kRHold) return;
+        const int old = R.key[(size_t) ps];
+        if (old >= 0 && R.n_unpin > 0) {
+            int us = -1;
+            for (int s2 = R.n_pin; s2 < R.n; ++s2)
+                if (R.st[(size_t) s2] == FastState::kRFree) {
+                    us = s2;
+                    break;
+                }
+            if (us < 0) {
+                const int cand = ram_victim_range(R, R.n_pin, R.n);
+                if (cand >= R.n_pin && R.key[(size_t) cand] >= 0) {
+                    const int ku = R.key[(size_t) cand];
+                    const uint32_t cu = F->cnt[(size_t) ku], co = F->cnt[(size_t) old];
+                    const uint64_t tu = R.tick[(size_t) cand], to = R.tick[(size_t) ps];
+                    const uint32_t uu = F->usage.empty() ? 0u : F->usage[(size_t) ku];
+                    const uint32_t uo = F->usage.empty() ? 0u : F->usage[(size_t) old];
+                    // Monotonic heat check: only cascade into unpinned if unpinned victim is strictly colder than old
+                    if (cu < co || (cu == co && (tu < to || (tu == to && uu < uo)))) us = cand;
+                }
+            }
+            if (us >= R.n_pin) {
+                if (R.st[(size_t) us] == FastState::kRHold)
+                    glmfast::ram_evict_slot(F, R, us, left_code, F->diag_ram_evict, tb);
+                glmfast::ram_move_slot(F, R, ps, us, g.n_expert, tb);
+                return;
+            }
+        }
+        glmfast::ram_evict_slot(F, R, ps, left_code, F->diag_ram_evict, tb);
     };
     static const bool tier_gc = [] {
         const char* v = getenv("MAYA_GLM_TIER_GC");
         return v == nullptr || std::atoi(v) != 0;
     }();
+    // Retire the previous token's async RAM spills (always finishes within one boundary).
+    if (!F->spills.empty()) {
+        const auto sw_t0 = bnd_diag ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        F->spill_urgent.store(true, std::memory_order_release);
+        bool spill_aborted = false;
+        {
+            std::unique_lock<std::mutex> slk(F->spill_mu);
+            F->spill_cv.wait(slk, [&] { return F->spill_done_gen == F->spill_gen || F->spill_quit; });
+            spill_aborted = (F->spill_done_gen != F->spill_gen) || F->spill_quit ||
+                            F->spill_abort.load(std::memory_order_acquire);
+        }
+        F->spill_urgent.store(false, std::memory_order_relaxed);
+        if (bnd_diag)
+            F->diag_spill_wait_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                                         std::chrono::steady_clock::now() - sw_t0).count();
+        for (const auto& sp : F->spills) {
+            auto& R = F->rc[(size_t) sp.rclass];
+            if (spill_aborted) {
+                if (R.st[(size_t) sp.src] == FastState::kRSpillSrc) R.st[(size_t) sp.src] = FastState::kRHold;
+                if (R.st[(size_t) sp.dst] == FastState::kRSpillDst) {
+                    R.key[(size_t) sp.dst] = -1;
+                    R.tick[(size_t) sp.dst] = 0;
+                    R.st[(size_t) sp.dst] = FastState::kRFree;
+                }
+                continue;
+            }
+            if (R.st[(size_t) sp.src] != FastState::kRSpillSrc || R.st[(size_t) sp.dst] != FastState::kRSpillDst ||
+                R.key[(size_t) sp.src] != sp.key) {
+                if (R.st[(size_t) sp.dst] == FastState::kRSpillDst) {
+                    R.key[(size_t) sp.dst] = -1;
+                    R.tick[(size_t) sp.dst] = 0;
+                    R.st[(size_t) sp.dst] = FastState::kRFree;
+                }
+                continue;
+            }
+            if (!F->ram_resident && F->slot_of[(size_t) sp.key] >= 0) {
+                const int ro = F->ram_of[(size_t) sp.key];
+                if (ro == sp.src) {
+                    F->ram_of[(size_t) sp.key] = -1;
+                    upd(F->rtab_key(sp.key), 0ull);
+                } else if (ro < 0) {
+                    upd(F->rtab_key(sp.key), 0ull);
+                } else {
+                    const char rst = R.st[(size_t) ro];
+                    upd(F->rtab_key(sp.key),
+                        rst == FastState::kRHold || rst == FastState::kRPin || rst == FastState::kRSpillSrc
+                            ? R.rtab_val(ro)
+                            : 0ull);
+                }
+                R.key[(size_t) sp.src] = -1;
+                R.tick[(size_t) sp.src] = 0;
+                R.st[(size_t) sp.src] = FastState::kRFree;
+                R.key[(size_t) sp.dst] = -1;
+                R.tick[(size_t) sp.dst] = 0;
+                R.st[(size_t) sp.dst] = FastState::kRFree;
+            } else {
+                R.key[(size_t) sp.dst] = sp.key;
+                R.tick[(size_t) sp.dst] = R.tick[(size_t) sp.src];
+                R.st[(size_t) sp.dst] = FastState::kRHold;
+                F->ram_of[(size_t) sp.key] = sp.dst;
+                upd(F->rtab_key(sp.key), R.rtab_val(sp.dst));
+                R.key[(size_t) sp.src] = -1;
+                R.tick[(size_t) sp.src] = 0;
+                R.st[(size_t) sp.src] = FastState::kRFree;
+            }
+        }
+        F->spills.clear();
+    }
     // (1)
     for (size_t c = 0; c < F->rc.size(); ++c) {
         auto& R = F->rc[c];
@@ -6991,7 +7729,7 @@ bool Glm5Model::fast_boundary(std::string& err) {
                 // a LOOKAHEAD read nobody asked for yet: in the RAM tier once it landed
                 if ((F->rload[c][(size_t) s].load(std::memory_order_acquire) & 3u) == 2u) {
                     R.st[(size_t) s] = FastState::kRHold;
-                    upd(F->rtab_key(R.key[(size_t) s]), (unsigned long long) (R.slot((size_t) s)));
+                    upd(F->rtab_key(R.key[(size_t) s]), R.rtab_val(s));
                 }
             } else if (R.st[(size_t) s] == FastState::kRRelease) {
                 const int key = R.key[(size_t) s];
@@ -7003,7 +7741,7 @@ bool Glm5Model::fast_boundary(std::string& err) {
                 R.st[(size_t) s] = FastState::kRFree;
             } else if (R.st[(size_t) s] == FastState::kRNew) {
                 R.st[(size_t) s] = FastState::kRHold;
-                upd(F->rtab_key(R.key[(size_t) s]), (unsigned long long) (R.slot((size_t) s)));
+                upd(F->rtab_key(R.key[(size_t) s]), R.rtab_val(s));
             } else if (R.st[(size_t) s] == FastState::kRHold && tier_gc) {
                 // exclusive tiers, kept (MAYA_GLM_TIER_GC=0: not): a held copy the tables lost (a route promoted or re-read the expert while its
                 // demotion was still landing, which then held a second copy nothing points at) or of an expert VRAM
@@ -7014,7 +7752,7 @@ bool Glm5Model::fast_boundary(std::string& err) {
                 if (key >= 0 && ro == s && F->slot_of[(size_t) key] < 0) continue;   // the normal case
                 if (key >= 0 && ro < 0 && F->slot_of[(size_t) key] < 0) {
                     F->ram_of[(size_t) key] = s;
-                    upd(F->rtab_key(key), (unsigned long long) (R.slot((size_t) s)));
+                    upd(F->rtab_key(key), R.rtab_val(s));
                     ++F->diag_adopt;
                     continue;
                 }
@@ -7026,8 +7764,7 @@ bool Glm5Model::fast_boundary(std::string& err) {
                     // free from here on - the next expert written into it would be read as this one.  The entry goes to
                     // the other slot where that one is live, else it is cleared (its own landing sets it)
                     const char rst = R.st[(size_t) ro];
-                    upd(F->rtab_key(key), rst == FastState::kRHold || rst == FastState::kRPin
-                                              ? (unsigned long long) (R.slot((size_t) ro)) : 0ull);
+                    upd(F->rtab_key(key), rst == FastState::kRHold || rst == FastState::kRPin ? R.rtab_val(ro) : 0ull);
                 }
                 R.key[(size_t) s] = -1;
                 R.st[(size_t) s] = FastState::kRFree;
@@ -7053,11 +7790,23 @@ bool Glm5Model::fast_boundary(std::string& err) {
         }
         auto& R = F->rc[(size_t) d.rclass];
         if (R.st[(size_t) d.rslot] == FastState::kRDemote && R.key[(size_t) d.rslot] == d.key) {
-            R.st[(size_t) d.rslot] = FastState::kRHold;
-            upd(F->rtab_key(d.key), (unsigned long long) (R.slot((size_t) d.rslot)));
-            if (F->ram_resident) {   // the deferred half of the move: forget the VRAM copy only now
-                upd(F->tab_key((size_t) d.key), 0ull);
-                F->slot_of[(size_t) d.key] = -1;
+            if (!F->ram_resident && F->slot_of[(size_t) d.key] >= 0) {
+                if (F->ram_of[(size_t) d.key] == d.rslot) {
+                    F->ram_of[(size_t) d.key] = -1;
+                    upd(F->rtab_key(d.key), 0ull);
+                } else if (F->ram_of[(size_t) d.key] < 0) {
+                    upd(F->rtab_key(d.key), 0ull);
+                }
+                R.key[(size_t) d.rslot] = -1;
+                R.tick[(size_t) d.rslot] = 0;
+                R.st[(size_t) d.rslot] = FastState::kRFree;
+            } else {
+                R.st[(size_t) d.rslot] = FastState::kRHold;
+                upd(F->rtab_key(d.key), R.rtab_val(d.rslot));
+                if (F->ram_resident) {   // the deferred half of the move: forget the VRAM copy only now
+                    upd(F->tab_key((size_t) d.key), 0ull);
+                    F->slot_of[(size_t) d.key] = -1;
+                }
             }
         }
         char& vst = F->lp[(size_t) d.il].st[(size_t) d.vslot];
@@ -7114,29 +7863,61 @@ bool Glm5Model::fast_boundary(std::string& err) {
             static const char* const ve = getenv("MAYA_GLM_VRAM_EVICT");
             const bool vram_lru = ve == nullptr ? seq_count() <= 1 : std::strcmp(ve, "lru") == 0;
             int v = -1;
-            uint32_t bc = UINT32_MAX;
+            uint32_t bc = UINT32_MAX, bu = UINT32_MAX;
             uint64_t bt = UINT64_MAX;
             for (int s2 = 0; s2 < P.n; ++s2) {
-                if (P.st[(size_t) s2] != FastState::kResident) continue;
-                const uint32_t c = vram_lru ? 0u : F->cnt[(size_t) il * g.n_expert + P.key[(size_t) s2]];
-                if (c < bc || (c == bc && P.tick[(size_t) s2] < bt)) {
+                if (P.st[(size_t) s2] != FastState::kResident || P.key[(size_t) s2] < 0) continue;
+                const int key2 = il * g.n_expert + P.key[(size_t) s2];
+                const uint32_t c = vram_lru ? 0u : F->cnt[(size_t) key2];
+                const uint64_t t = P.tick[(size_t) s2];
+                const uint32_t u = usage_of(key2);
+                if (evict_usage_tie
+                        ? (c < bc || (c == bc && (t < bt || (t == bt && (v < 0 || u < bu || (u == bu && s2 > v))))))
+                        : (c < bc || (c == bc && t < bt))) {
                     bc = c;
-                    bt = P.tick[(size_t) s2];
+                    bt = t;
+                    bu = u;
                     v = s2;
                 }
             }
             if (v < 0) break;
             const int vkey = il * g.n_expert + P.key[(size_t) v];
-            // demote it into the RAM tier: a free slot, else the RAM tier's victim (if colder than it)
+            const int ex = F->ram_of[(size_t) vkey];
+            if (ex >= 0 && ex < R.n && R.key[(size_t) ex] == vkey &&
+                (R.st[(size_t) ex] == FastState::kRHold || (!F->ram_resident && R.st[(size_t) ex] == FastState::kRDemote))) {
+                // RAM already holds (or is already draining) a copy of vkey: recycle VRAM slot straight to kSpare.
+                if (R.st[(size_t) ex] == FastState::kRHold) {
+                    R.tick[(size_t) ex] = F->clock;
+                    upd(F->rtab_key(vkey), R.rtab_val(ex));
+                }
+                upd(F->tab_key(vkey), 0ull);
+                F->slot_of[(size_t) vkey] = -1;
+                ++P.evictions;
+                P.st[(size_t) v] = FastState::kSpare;
+                P.key[(size_t) v] = -1;
+                P.spare[j] = v;
+                upd(F->spare_key(il, j), (unsigned long long) P.slot_ptr(v));
+                continue;
+            }
+            // demote it into the RAM tier: a free pinned slot, else cascade into free unpinned, else the RAM tier's
+            // coldest victim (if colder than it), always landing D2H into a pinned slot [0, R.n_pin)
             int rs = -1;
             uint32_t rc_min = UINT32_MAX;
-            for (int s2 = 0; s2 < R.n; ++s2)
+            for (int s2 = 0; s2 < R.n_pin; ++s2)
                 if (R.st[(size_t) s2] == FastState::kRFree) {
                     rs = s2;
                     rc_min = 0;
                     break;
                 }
-            if (rs < 0 && F->ram_resident) {
+            int us_free = -1;
+            if (rs < 0 && R.n_unpin > 0) {
+                for (int s2 = R.n_pin; s2 < R.n; ++s2)
+                    if (R.st[(size_t) s2] == FastState::kRFree) {
+                        us_free = s2;
+                        break;
+                    }
+            }
+            if (rs < 0 && us_free < 0 && F->ram_resident) {
                 // no free RAM slot: keep the VRAM expert (nothing drops to disk); the spare is refilled later
                 ++F->diag_resident_skip;
                 break;
@@ -7148,27 +7929,56 @@ bool Glm5Model::fast_boundary(std::string& err) {
                 F->slot_of[(size_t) vkey] = -1;
             }
             ++P.evictions;
-            if (rs < 0) {
-                rs = ram_victim(R);
-                if (rs >= 0) rc_min = F->cnt[(size_t) R.key[(size_t) rs]];
-            }
-            if (rs >= 0 && (R.st[(size_t) rs] == FastState::kRFree || rc_min < bc)) {
-                if (R.st[(size_t) rs] == FastState::kRHold) {
-                    const int old = R.key[(size_t) rs];
-                    F->left[(size_t) old] = 2;
-                    ++F->diag_ram_evict;
-                    upd(F->rtab_key(old), 0ull);
-                    F->ram_of[(size_t) old] = -1;
+            if (rs < 0 && us_free >= 0) {
+                const int ps = ram_victim_range(R, 0, R.n_pin);
+                if (ps >= 0) {
+                    glmfast::ram_move_slot(F, R, ps, us_free, g.n_expert, tb);
+                    rs = ps;
+                    rc_min = 0;
                 }
-                R.key[(size_t) rs] = vkey;
-                R.tick[(size_t) rs] = F->clock;
-                R.st[(size_t) rs] = FastState::kRDemote;
-                F->ram_of[(size_t) vkey] = rs;
-                cudaMemcpyAsync(R.slot((size_t) rs), P.slot_ptr(v),
+            }
+            int land_pin = -1;
+            if (rs >= 0 && R.st[(size_t) rs] == FastState::kRFree) {
+                land_pin = rs;
+            } else if (us_free < 0) {
+                rs = ram_victim_range(R, 0, R.n);
+                bool beats_ram = false;
+                if (rs >= 0 && R.key[(size_t) rs] >= 0) {
+                    const int rk = R.key[(size_t) rs];
+                    rc_min = F->cnt[(size_t) rk];
+                    const uint32_t vcnt = F->cnt[(size_t) vkey];
+                    const uint64_t vtick = P.tick[(size_t) v];
+                    const uint64_t rt = R.tick[(size_t) rs];
+                    const uint32_t ru = F->usage.empty() ? 0u : F->usage[(size_t) rk];
+                    const uint32_t vu = F->usage.empty() ? 0u : F->usage[(size_t) vkey];
+                    beats_ram = (ram_policy == 2)
+                        ? (rt < vtick || (rt == vtick && ru < vu))
+                        : (rc_min < vcnt || (rc_min == vcnt && (rt < vtick || (rt == vtick && ru < vu))));
+                }
+                if (rs >= 0 && beats_ram) {
+                    if (rs < R.n_pin) {
+                        ram_evict_pinned_slot(R, rs, 2);
+                        land_pin = rs;
+                    } else {
+                        const int ps = ram_victim_range(R, 0, R.n_pin);
+                        if (ps >= 0) {
+                            glmfast::ram_evict_slot(F, R, rs, 2, F->diag_ram_evict, tb);
+                            glmfast::ram_move_slot(F, R, ps, rs, g.n_expert, tb);
+                            land_pin = ps;
+                        }
+                    }
+                }
+            }
+            if (land_pin >= 0) {
+                R.key[(size_t) land_pin] = vkey;
+                R.tick[(size_t) land_pin] = F->clock;
+                R.st[(size_t) land_pin] = FastState::kRDemote;
+                F->ram_of[(size_t) vkey] = land_pin;
+                cudaMemcpyAsync(R.slot((size_t) land_pin), P.slot_ptr(v),
                                 F->L[(size_t) il].blob, cudaMemcpyDeviceToHost, F->copy);
                 cudaEvent_t ev = F->get_event();
                 cudaEventRecord(ev, F->copy);
-                F->draining.push_back(FastState::Drain{il, v, vkey, F->layer_rc[(size_t) il], rs, ev, F->bnd_seq});
+                F->draining.push_back(FastState::Drain{il, v, vkey, F->layer_rc[(size_t) il], land_pin, ev, F->bnd_seq});
                 P.st[(size_t) v] = FastState::kDraining;
                 P.key[(size_t) v] = -1;
                 F->demotions.fetch_add(1, std::memory_order_relaxed);
@@ -7185,22 +7995,16 @@ bool Glm5Model::fast_boundary(std::string& err) {
             }
         }
     }
-    // (4) a few free RAM slots per class for the next token's disk reads (and its reads ahead); RAM-resident
+    // (4) a few free pinned RAM slots per class for the next token's disk reads (and its reads ahead); RAM-resident
     // mode plans no disk reads, so no residents are evicted to keep landing room either
-    static const char* kf = getenv("MAYA_GLM_RAM_FREE");
-    const int keep_free = F->ram_resident ? 0 : kf ? std::max(1, std::atoi(kf)) : F->ahead_read ? 12 : 4;
     for (auto& R : F->rc) {
+        const int keep_free = glmfast::ram_keep_free(*F, R);
         int nfree = 0;
-        for (char c : R.st) nfree += c == FastState::kRFree;
+        for (int s = 0; s < R.n_pin; ++s) nfree += R.st[(size_t) s] == FastState::kRFree;
         while (nfree < keep_free) {
-            const int best = ram_victim(R);
+            const int best = ram_victim_range(R, 0, R.n_pin);
             if (best < 0) break;
-            upd(F->rtab_key(R.key[(size_t) best]), 0ull);
-            F->ram_of[(size_t) R.key[(size_t) best]] = -1;
-            F->left[(size_t) R.key[(size_t) best]] = 2;
-            ++F->diag_ram_evict;
-            R.key[(size_t) best] = -1;
-            R.st[(size_t) best] = FastState::kRFree;
+            ram_evict_pinned_slot(R, best, 2);
             ++nfree;
         }
     }
@@ -7281,7 +8085,7 @@ bool Glm5Model::fast_boundary(std::string& err) {
                 R.st[(size_t) m.rslot] = FastState::kRHold;
                 R.tick[(size_t) m.rslot] = F->clock;
                 F->ram_of[(size_t) m.key] = m.rslot;
-                upd(F->rtab_key((size_t) m.key), (unsigned long long) (R.slot((size_t) m.rslot)));
+                upd(F->rtab_key((size_t) m.key), R.rtab_val(m.rslot));
                 ++F->bg_down;
             }
             F->ev_free.push_back(m.ev);
@@ -7305,6 +8109,79 @@ bool Glm5Model::fast_boundary(std::string& err) {
         const int bg_nk = bg_n * bk;
         const int bg_up_max = std::max(bg_n, bg_fill) * bk;
         constexpr uint32_t bg_ratio = 2;
+        // Rebalance hot unpinned experts into pinned DMA slots before VRAM refill (2x hysteresis).
+        static const int unpin_rebal_max = [] {
+            const char* v = getenv("MAYA_GLM_UNPIN_REBAL");
+            return v != nullptr ? std::max(0, std::atoi(v)) : 4;
+        }();
+        const bool use_async_spill = glmfast::async_spill_on() && F->spill_th.joinable();
+        if (!F->bg_hold && unpin_rebal_max > 0 && (use_async_spill || (!F->stage.empty() && F->stage[0] != nullptr))) {
+            for (size_t rc_i = 0; rc_i < F->rc.size(); ++rc_i) {
+                auto& R = F->rc[rc_i];
+                if (R.n_unpin <= 0 || (!use_async_spill && F->stage_bytes < R.stride)) continue;
+                const int keep_free = glmfast::ram_keep_free(*F, R);
+                int nfree_pin = 0;
+                for (int s = 0; s < R.n_pin; ++s) nfree_pin += R.st[(size_t) s] == FastState::kRFree;
+                for (int it = 0; it < unpin_rebal_max; ++it) {
+                    if (use_async_spill && nfree_pin <= keep_free) break;
+                    int us = -1;
+                    uint32_t hu = 0;
+                    uint64_t tu = 0;
+                    for (int s = R.n_pin; s < R.n; ++s) {
+                        if (R.st[(size_t) s] != FastState::kRHold) continue;
+                        const int ku = R.key[(size_t) s];
+                        if (ku < 0) continue;
+                        const uint32_t c = F->cnt[(size_t) ku];
+                        if (c < 2u) continue;
+                        if (us < 0 || c > hu || (c == hu && R.tick[(size_t) s] > tu)) {
+                            us = s;
+                            hu = c;
+                            tu = R.tick[(size_t) s];
+                        }
+                    }
+                    if (us < 0) break;
+                    if (use_async_spill) {
+                        const int ps_cold = ram_victim_range(R, 0, R.n_pin, /*strict_protect=*/true);
+                        if (ps_cold < 0) break;
+                        const int kp = R.key[(size_t) ps_cold];
+                        if (kp < 0 || hu < bg_ratio * std::max<uint32_t>(1u, F->cnt[(size_t) kp])) break;
+                        int ps_free = -1;
+                        for (int s = 0; s < R.n_pin; ++s)
+                            if (R.st[(size_t) s] == FastState::kRFree) {
+                                ps_free = s;
+                                break;
+                            }
+                        if (ps_free < 0) break;
+                        const int ku = R.key[(size_t) us];
+                        R.st[(size_t) us] = FastState::kRSpillSrc;
+                        R.st[(size_t) ps_free] = FastState::kRSpillDst;
+                        R.key[(size_t) ps_free] = -1;
+                        R.tick[(size_t) ps_free] = 0;
+                        F->spills.push_back(FastState::RamSpill{(int) rc_i, us, ps_free, ku,
+                                                                F->L[(size_t) (ku / NE)].blob});
+                        --nfree_pin;
+                        ++F->diag_unpin_rebal;
+                    } else if (nfree_pin > keep_free) {
+                        int ps = -1;
+                        for (int s = 0; s < R.n_pin; ++s)
+                            if (R.st[(size_t) s] == FastState::kRFree) {
+                                ps = s;
+                                break;
+                            }
+                        if (ps < 0) break;
+                        glmfast::ram_move_slot(F, R, us, ps, NE, tb);
+                        --nfree_pin;
+                    } else {
+                        const int ps = ram_victim_range(R, 0, R.n_pin, /*strict_protect=*/true);
+                        if (ps < 0) break;
+                        const int kp = R.key[(size_t) ps];
+                        if (kp < 0 || hu < bg_ratio * std::max<uint32_t>(1u, F->cnt[(size_t) kp])) break;
+                        glmfast::ram_swap_slots(F, R, ps, us, NE, F->stage[0], tb);
+                        ++F->diag_unpin_rebal;
+                    }
+                }
+            }
+        }
         glmheat::HeatTable* heat = glmheat::boundary(this, F->cnt.size());   // glm-dsa B15.8 (null: off)
         bool lane_all = F->cpu_plan != 0ull;   // the CPU lane takes every RAM-tier expert of a route
         for (int f = 1; f <= g.n_exp_used && lane_all; ++f) lane_all = (int) ((F->cpu_plan >> (4 * f)) & 15ull) == f;
@@ -7336,15 +8213,23 @@ bool Glm5Model::fast_boundary(std::string& err) {
                 const auto& P = F->lp[(size_t) il];
                 const auto& R = F->rc[(size_t) F->layer_rc[(size_t) il]];
                 int cs = -1;
-                uint32_t cold = UINT32_MAX;
+                uint32_t cold = UINT32_MAX, cold_u = UINT32_MAX;
+                uint64_t cold_t = UINT64_MAX;
                 int frees[8], nfree = 0;   // (refill: up to 8 a layer a boundary)
                 for (int s2 = 0; s2 < P.n; ++s2) {
                     if (P.st[(size_t) s2] == FastState::kFree) {
                         if (nfree < (bg_fill > 0 ? 8 : 1)) frees[nfree++] = s2;
                     } else if (P.st[(size_t) s2] == FastState::kResident && P.key[(size_t) s2] >= 0) {
-                        const uint32_t c = F->cnt[(size_t) il * NE + P.key[(size_t) s2]];
-                        if (c < cold) {
+                        const int key2 = il * NE + P.key[(size_t) s2];
+                        const uint32_t c = F->cnt[(size_t) key2];
+                        const uint64_t t = P.tick[(size_t) s2];
+                        const uint32_t u = usage_of(key2);
+                        if (evict_usage_tie
+                                ? (c < cold || (c == cold && (t < cold_t || (t == cold_t && (cs < 0 || u < cold_u || (u == cold_u && s2 > cs))))))
+                                : (c < cold)) {
                             cold = c;
+                            cold_t = t;
+                            cold_u = u;
                             cs = s2;
                         }
                     }
@@ -7368,7 +8253,7 @@ bool Glm5Model::fast_boundary(std::string& err) {
                     const bool hown = F->helper.owns((int) key);
                     if (hown && !hlp_refill) continue;
                     const int rs = F->ram_of[key];
-                    if (rs < 0) continue;
+                    if (rs < 0 || !R.is_pinned(rs)) continue;
                     if (hown ? (R.st[(size_t) rs] != FastState::kRHelper) : (R.st[(size_t) rs] != FastState::kRHold)) continue;
                     const uint32_t h = glmheat::count(heat, key, F->cnt[key]);   // glm-dsa B15.8
                     if (ntop == want && h <= top[(size_t) ntop - 1].hot) continue;
@@ -7410,7 +8295,7 @@ bool Glm5Model::fast_boundary(std::string& err) {
                     ++filled;
                 } else if (lane_all && c.cold_slot >= 0 && glmheat::swap_ok(heat, c.hot, c.cold, bg_ratio, c.il)) {   // glm-dsa B15.8 (off: Maya's rule)
                     int rs = -1;
-                    for (int s2 = 0; s2 < R.n && rs < 0; ++s2)
+                    for (int s2 = 0; s2 < R.n_pin && rs < 0; ++s2)
                         if (R.st[(size_t) s2] == FastState::kRFree) rs = s2;
                     if (rs < 0) continue;
                     const int vkey = c.il * NE + P.key[(size_t) c.cold_slot];
@@ -7427,6 +8312,62 @@ bool Glm5Model::fast_boundary(std::string& err) {
             }
             glmheat::flush_ups(heat, [&](int il, uint8_t* d, const uint8_t* h, size_t b) { glmtier::h2d(F->tier.get(), il, d, h, b, F->copy); }, [&](void* ev) { cudaEventRecord((cudaEvent_t) ev, F->copy); }, [&](int il, const void* h) { return glmtier::h2d_plain(F->tier.get(), il, h); });   // glm-dsa B15.8
         }
+        // Schedule async pinned -> unpinned spills to keep free pinned headroom for the next token.
+        if (!F->bg_hold && use_async_spill) {
+            static const int spill_target_env = [] {
+                const char* v = getenv("MAYA_GLM_SPILL_TARGET");
+                return v != nullptr ? std::max(0, std::atoi(v)) : 80;
+            }();
+            for (size_t rc_i = 0; rc_i < F->rc.size(); ++rc_i) {
+                auto& R = F->rc[rc_i];
+                if (R.n_unpin <= 0) continue;
+                const int keep_free = glmfast::ram_keep_free(*F, R);
+                const int target = std::min(R.n_pin / 4, std::max(keep_free, spill_target_env));
+                int nfree_pin = 0;
+                for (int s = 0; s < R.n_pin; ++s) nfree_pin += R.st[(size_t) s] == FastState::kRFree;
+                int need = std::min(48, target - nfree_pin);
+                while (need > 0) {
+                    const int ps = ram_victim_range(R, 0, R.n_pin);
+                    if (ps < 0) break;
+                    const int old_key = R.key[(size_t) ps];
+                    if (old_key < 0) {
+                        glmfast::ram_evict_slot(F, R, ps, 2, F->diag_ram_evict, tb);
+                        --need;
+                        continue;
+                    }
+                    int us = -1;
+                    for (int s2 = R.n_pin; s2 < R.n; ++s2)
+                        if (R.st[(size_t) s2] == FastState::kRFree) {
+                            us = s2;
+                            break;
+                        }
+                    if (us < 0) {
+                        const int cand = ram_victim_range(R, R.n_pin, R.n);
+                        if (cand >= R.n_pin && R.key[(size_t) cand] >= 0) {
+                            const int ku = R.key[(size_t) cand];
+                            const uint32_t cu = F->cnt[(size_t) ku], co = F->cnt[(size_t) old_key];
+                            const uint64_t tu = R.tick[(size_t) cand], to = R.tick[(size_t) ps];
+                            const uint32_t uu = F->usage.empty() ? 0u : F->usage[(size_t) ku];
+                            const uint32_t uo = F->usage.empty() ? 0u : F->usage[(size_t) old_key];
+                            if (cu < co || (cu == co && (tu < to || (tu == to && uu < uo)))) us = cand;
+                        }
+                    }
+                    if (us >= R.n_pin) {
+                        if (R.st[(size_t) us] == FastState::kRHold)
+                            glmfast::ram_evict_slot(F, R, us, 2, F->diag_ram_evict, tb);
+                        R.st[(size_t) ps] = FastState::kRSpillSrc;
+                        R.st[(size_t) us] = FastState::kRSpillDst;
+                        R.key[(size_t) us] = -1;
+                        R.tick[(size_t) us] = 0;
+                        F->spills.push_back(FastState::RamSpill{(int) rc_i, ps, us, old_key,
+                                                                F->L[(size_t) (old_key / NE)].blob});
+                    } else {
+                        break;
+                    }
+                    --need;
+                }
+            }
+        }
     }
 #if defined(_WIN32)
     // Windows (WDDM: CUDA's driver and HIP's runtime alike) submits queued work only when the host waits on or queries
@@ -7441,7 +8382,26 @@ bool Glm5Model::fast_boundary(std::string& err) {
         cudaGetLastError();
 #endif
     flush();
-    if (ok && !fast_helper_adapt(err)) return false;
+    if (ok && !fast_helper_adapt(err)) ok = false;
+    if (ok && !F->spills.empty()) {
+        {
+            std::lock_guard<std::mutex> slk(F->spill_mu);
+            ++F->spill_gen;
+        }
+        F->spill_cv.notify_one();
+    } else if (!ok) {
+        for (const auto& sp : F->spills) {
+            auto& R = F->rc[(size_t) sp.rclass];
+            if (R.st[(size_t) sp.src] == FastState::kRSpillSrc) R.st[(size_t) sp.src] = FastState::kRHold;
+            if (R.st[(size_t) sp.dst] == FastState::kRSpillDst) {
+                R.st[(size_t) sp.dst] = FastState::kRFree;
+                R.key[(size_t) sp.dst] = -1;
+                R.tick[(size_t) sp.dst] = 0;
+            }
+        }
+        F->spills.clear();
+        return false;
+    }
     if (glmfast::dt_on()) {
         uint64_t hs = glmfast::dt_fnv(F->slot_of.data(), F->slot_of.size() * sizeof(int));
         uint64_t hr = glmfast::dt_fnv(F->ram_of.data(), F->ram_of.size() * sizeof(int));
@@ -7471,7 +8431,7 @@ bool Glm5Model::fast_boundary(std::string& err) {
             F->tv_taint.assign(N, 0);
             F->tv_rmap.resize(F->rc.size());
             for (size_t c = 0; c < F->rc.size(); ++c)
-                for (int s = 0; s < F->rc[c].n; ++s) F->tv_rmap[c][(unsigned long long) F->rc[c].slot((size_t) s)] = s;
+                for (int s = 0; s < F->rc[c].n; ++s) F->tv_rmap[c][F->rc[c].rtab_val(s)] = s;
             F->tv_stale.assign(N, -1);
         }
         if (!glmfast::cuda_ok(cudaMemcpy(F->tv_tab.data(), F->tab, 2 * N * sizeof(unsigned long long),
@@ -7536,7 +8496,8 @@ bool Glm5Model::fast_boundary(std::string& err) {
                 if (r != 0ull) {
                     const auto it = F->tv_rmap[c].find(r);
                     const int s = it == F->tv_rmap[c].end() ? R.n : it->second;
-                    if (s >= R.n || R.key[(size_t) s] != (int) k || R.st[(size_t) s] == FastState::kRFree) stale = s;
+                    if (s >= R.n || R.key[(size_t) s] != (int) k || R.st[(size_t) s] == FastState::kRFree ||
+                        R.st[(size_t) s] == FastState::kRSpillDst) stale = s;
                     else split = F->ram_of[k] != s;
                 }
                 split_now += split;
@@ -7569,16 +8530,22 @@ bool Glm5Model::fast_boundary(std::string& err) {
                          (unsigned long long) F->tv_promo_wrong.load(), (unsigned long long) F->tv_taint_use.load());
     }
     F->check_resident(l0_, lt_, g.n_expert);   // (the tables as the next token's routes find them)
-    static const bool diag = getenv("MAYA_GLM_TIER_DIAG") != nullptr;
+    if (bnd_diag)
+        F->diag_bnd_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                              std::chrono::steady_clock::now() - bnd_t0).count();
+    static const bool diag = bnd_diag;
     static const int diag_every = getenv("MAYA_GLM_TIER_DIAG_EVERY") ? std::max(1, std::atoi(getenv("MAYA_GLM_TIER_DIAG_EVERY"))) : 64;
     if (diag && ++F->diag_b % diag_every == 0)
-        std::fprintf(stderr, "glm tier diag CUDA%d (%llu boundaries): VRAM drops %llu, RAM evictions %llu, lend drops %llu (to RAM %llu, evicting %llu), background promotions %llu / demotions %llu, resident skips %llu | "
+        std::fprintf(stderr, "glm tier diag CUDA%d (%llu boundaries, %.2f ms/bnd, spill_wait %.2f ms/bnd): VRAM drops %llu, RAM evictions %llu, stage drops %llu, lend drops %llu (to RAM %llu, evicting %llu), background promotions %llu / demotions %llu, unpin rebal swaps %llu, resident skips %llu | "
                              "disk reads of: never held %llu, dropped from VRAM %llu, evicted from RAM %llu, lend-dropped %llu, lend-evicted %llu\n",
-                     dev_, (unsigned long long) F->diag_b, (unsigned long long) F->diag_drop,
-                     (unsigned long long) F->diag_ram_evict, (unsigned long long) F->diag_lend,
+                     dev_, (unsigned long long) F->diag_b, (double) F->diag_bnd_us / 1000.0 / (double) std::max<uint64_t>(1, F->diag_b),
+                     (double) F->diag_spill_wait_us / 1000.0 / (double) std::max<uint64_t>(1, F->diag_b),
+                     (unsigned long long) F->diag_drop,
+                     (unsigned long long) F->diag_ram_evict, (unsigned long long) F->diag_stage_drop, (unsigned long long) F->diag_lend,
                      (unsigned long long) F->diag_lend_park, (unsigned long long) F->diag_lend_evict,
                      (unsigned long long) F->bg_up,
-                     (unsigned long long) F->bg_down, (unsigned long long) F->diag_resident_skip,
+                     (unsigned long long) F->bg_down, (unsigned long long) F->diag_unpin_rebal,
+                     (unsigned long long) F->diag_resident_skip,
                      (unsigned long long) F->diag_disk[0], (unsigned long long) F->diag_disk[1],
                      (unsigned long long) F->diag_disk[2], (unsigned long long) F->diag_disk[3],
                      (unsigned long long) F->diag_disk[4]);
@@ -7588,7 +8555,7 @@ bool Glm5Model::fast_boundary(std::string& err) {
             const auto& R = F->rc[c];
             int held = 0, nfree = 0, out = 0, layers = 0;
             for (char st : R.st) {
-                held += st == FastState::kRHold;
+                held += st == FastState::kRHold || st == FastState::kRSpillSrc;
                 nfree += st == FastState::kRFree;
             }
             for (int il = l0_; il < lt_; ++il) {
@@ -7874,7 +8841,9 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
     md.pf_dst = F->pf_buf[il & 1] + 8;
     md.pf_n = F->pf_n_buf[il & 1];
     // the CPU lane splits this layer's RAM-tier experts when the CPU has a dot product for its types
-    const bool lane = (F->cpu_plan != 0ull || F->helper.device() >= 0) && F->cpu_fmt[(size_t) il].n_ff > 0;
+    const bool lane = (F->cpu_plan != 0ull || (F->md.cpu_seq != nullptr && F->has_unpinned_ram(il)) ||
+                       F->helper.device() >= 0) &&
+                      (size_t) il < F->cpu_fmt.size() && F->cpu_fmt[(size_t) il].n_ff > 0;
 #if defined(MAYA_USE_HIP)
     if (F->win.peer_route_active) {
         maya::kernels::glm_hip_mb::PeerRouteArgs pa{};
@@ -8096,8 +9065,9 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
     // defer_post, and a part's last layer is never deferred (il + 1 < l1_ below), so nothing deferred crosses a hop
     static const int defer_lvl = getenv("MAYA_GLM_DEFER_CPU") != nullptr ? std::atoi(getenv("MAYA_GLM_DEFER_CPU")) : 0;
     // (--ablate: a deferred CPU answer would join the streams unprojected - the projecting conversation waits instead)
-    const bool defer = defer_lvl != 0 && (defer_lvl >= 2 || !hop_in) && !graphs && F->cpu_plan != 0ull && !F->all_resident &&
-                       !ablating();
+    const bool defer = defer_lvl != 0 && (defer_lvl >= 2 || !hop_in) && !graphs &&
+                       (F->cpu_plan != 0ull || (F->md.cpu_seq != nullptr && F->has_unpinned_ram_any())) &&
+                       !F->all_resident && !ablating();
     if (defer && F->defer_post == nullptr && cudaMalloc(&F->defer_post, 8 * sizeof(float)) != cudaSuccess) {
         err = "glm fast: the deferred post weights did not allocate";
         return false;
@@ -8300,7 +9270,9 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                 if (!gf::mv(&dn, 1, s)) { err = "glm fast: dense ffn down"; return false; }
                 if (F->prof_on) F->mark("dense_down_mv");
             } else {
-                const bool def = defer && il + 1 < l1_ && F->cpu_fmt[(size_t) il].n_ff > 0;
+                const bool def = defer && il + 1 < l1_ &&
+                                 (F->cpu_plan != 0ull || (F->md.cpu_seq != nullptr && F->has_unpinned_ram(il))) &&
+                                 (size_t) il < F->cpu_fmt.size() && F->cpu_fmt[(size_t) il].n_ff > 0;
                 if (!fast_moe(il, pf_pending, err, !def)) return false;
                 if (def) {   // this layer's FFN-side post weights (the next read overwrites them)
                     cudaMemcpyAsync(F->defer_post, F->post, 8 * sizeof(float), cudaMemcpyDeviceToDevice, s);
@@ -8397,7 +9369,8 @@ bool Glm5Model::fast_token(int32_t token, std::string& err) {
     tt->to_float(pack_emb_src_ + (size_t) token * ggml_row_size((ggml_type) pack_emb_type_, g.n_embd), F->emb_h,
                  g.n_embd);
     if (const float* img = image_row(p)) std::memcpy(F->emb_h, img, (size_t) g.n_embd * sizeof(float));   // an image
-    cudaMemcpyAsync(F->emb, F->emb_h, (size_t) g.n_embd * sizeof(float), cudaMemcpyHostToDevice, F->cs);
+    if (F->emb_h_dev != nullptr) gf::copy_f32(F->emb, F->emb_h_dev, g.n_embd, F->cs);
+    else cudaMemcpyAsync(F->emb, F->emb_h, (size_t) g.n_embd * sizeof(float), cudaMemcpyHostToDevice, F->cs);
     glmres::res_embed(g, F->emb, state_, F->cs);   // glm-dsa B2.3 (mHC: gf::embed_streams)
     if (!fast_layers(p, false, err)) return false;
     // each later part of a split: the residual crosses over through the previous part's pinned hop buffer, the
@@ -8550,7 +9523,8 @@ bool Glm5Model::fast_mtp(int64_t p, int32_t next_tok, std::string& err, int step
             if (!glmfast::cuda_ok(cudaStreamSynchronize(s), "glm mtp embedding sync", err) || !F->route_ok(err))
                 return false;   // emb_h may still feed an earlier copy
             tt->to_float(pack_emb_src_ + row, F->emb_h, E);
-            cudaMemcpyAsync(F->emb, F->emb_h, (size_t) E * sizeof(float), cudaMemcpyHostToDevice, s);
+            if (F->emb_h_dev != nullptr) gf::copy_f32(F->emb, F->emb_h_dev, E, s);
+            else cudaMemcpyAsync(F->emb, F->emb_h, (size_t) E * sizeof(float), cudaMemcpyHostToDevice, s);
         }
     }
     gf::mtp_in(F->emb, mtp_carry_row(p, F->head_x, s), Ly.enorm, Ly.hnorm, g.norm_eps, E, F->mtp_catq, s);   // glm-dsa B15.3 (Flash: head_x)
@@ -9366,7 +10340,8 @@ bool Glm5Model::spec_head(int64_t p, int32_t token, std::string& err) {
     tt->to_float(pack_emb_src_ + (size_t) token * ggml_row_size((ggml_type) pack_emb_type_, g.n_embd), F->emb_h,
                  g.n_embd);
     if (const float* img = image_row(p)) std::memcpy(F->emb_h, img, (size_t) g.n_embd * sizeof(float));   // an image
-    cudaMemcpyAsync(F->emb, F->emb_h, (size_t) g.n_embd * sizeof(float), cudaMemcpyHostToDevice, F->cs);
+    if (F->emb_h_dev != nullptr) gf::copy_f32(F->emb, F->emb_h_dev, g.n_embd, F->cs);
+    else cudaMemcpyAsync(F->emb, F->emb_h, (size_t) g.n_embd * sizeof(float), cudaMemcpyHostToDevice, F->cs);
     glmres::res_embed(g, F->emb, state_, F->cs);   // glm-dsa B2.3
     lap(2);
     if (cancellable) {
