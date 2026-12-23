@@ -4,6 +4,36 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.38 - 2026-12-23
+
+Mistral 5 Nano gains opt-in asymmetric KVarN KV caches and a rolling FP16 tail, cutting KV-cache memory by up to 56% vs FP16 (17% vs Q8) with bit-identical output across verified configurations. This release also brings per-request thinking budgets, hardened DSML tool-call handling, Qwen4 dashboard concurrency and vision controls, multi-card Intel Arc setup for GLM-5.3-Flash, and stability, validation, and opt-in kernel improvements for DeepSeek-V4.1.
+
+Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+
+### Mistral 5 Nano (NemoChonk)
+- **Asymmetric KVarN KV caches and rolling FP16 tail (`#2149`):** Supports independent K/V KVarN bit widths and a rolling FP16 tail for Mistral 5 Nano, cutting KV memory by up to 56% vs FP16 (17% vs Q8) with bit-identical output. Rebased onto `v1.2.37` and tested across NVIDIA (`sm_70` and `sm_60`–`sm_120`), AMD ROCm, and Intel Arc (Linux and Windows).
+
+### Server, Frontend & Setup
+- **Per-request thinking budget & answer reserve (`#2148`, fixes `#2109`):** Honours per-request `thinking_budget` (alias `reasoning_budget`; `0` disables the cap for that request) and `answer_reserve` across `/v1/chat/completions`, `/v1/responses`, and `/v1/messages` without mutating the server default.
+- **DSML quoted calls & reasoning salvage (`#2143`):** Keeps balanced quoted `<DSML invoke>` blocks inside parameter values as literal data without stalling streaming, closes unclosed invokes cleanly, preserves native DSML in reasoning traces, and salvages the last complete tool call written in reasoning when a turn emits no answer.
+- **Models page Qwen4 `--parallel`, Images switch & external `--mtp` (`#2058`, fixes `#2057`):** Adds Answers at once (`--parallel` 1–8) and the Images (`--mmproj`) switch for Qwen4-35B-A3B, and recognises external `--mtp` drafter files (e.g. FITQ + Q8_0 drafter).
+- **GLM-5.3-Flash multi-card Intel Arc setup (`#1847`):** Runs GLM-5.3-Flash Maya-XS across multiple discrete Intel Arc GPUs (`MAYA_SYCL_MULTI_DEVICE=1`), matching Qwen4, NemoChonk, and DeepSeek setup behaviour.
+- **Expert-pruned DeepSeek-V4.1-Flash DSpark packing (`#2116`):** `tools/ds4/pack_gguf.py::dspark_fill` now fills DSpark geometry for expert-pruned V4.1-Flash trunks (`0 < n_routed_experts <= 384`).
+- **Benchmarks (`#2106`):** Added 4× RTX 4090 benchmark rows for DeepSeek-V4.1-Flash-1214 and Hy4-Flash.
+
+### DeepSeek-V4.1 (`maya-ds4`) Stability, Validation & Opt-in Kernels
+- **Pack & slot validation (`#2150`, `#2142`):** Validates `tensors.txt` file indexes and bounds-guards `Pack::read_at`/`Pack::at`; validates loaded slot token IDs against the vocabulary, checks picture mark spans without integer wrap, and rejects `.bin`/`.meta` token mismatches.
+- **TP prompt ring equalization & YOCO backup THP fix (`#1999`):** Equalizes prompt staging `ring_n`/`ring_parts` across ranks of each TP group to prevent uneven-split all-reduce deadlocks, and disables `MADV_HUGEPAGE` on YOCO backup allocations to prevent first-prefill compaction stalls.
+- **Mixed-GPU `--part-from` fusion check fix (`#2030`):** Skips `away()` layers in load-time HC MSN, HC fuse, decode-trim Q8, and route-fuse checks so split front/part engines only self-check layers they hold.
+- **Per-slot `DS4_MTP_GRAPH=1` cache (`#2096`, opt-in):** Caches captured MTP CUDA graphs per sequence slot under `--parallel > 1`, validated against bound ring and hidden-state pointers, with tightened eligibility checks and leak-free lifecycle management.
+- **Tensor-core indexer key-row gate (`#2108`, opt-in):** Adds `MAYA_DS4_INDEX_TC_MIN_N` (default `0`, unchanged) so short multi-conversation batches stay on single-launch `index_score_rows` while long contexts use tensor cores / WMMA.
+- **Busy-expert FP16 GEMMs on MXFP4 / mixed layers (`#2137`, opt-in):** Adds `MAYA_DS4_FAT_MXFP4=1` (default off) to enable `fat_gate_up`/`fat_down` FP16 GEMMs on MXFP4 and mixed IQ/Q3_K + MXFP4 layers.
+- **CPU lane Zen 3 AVX2 IQ2_XXS / IQ2_S forms (`#2135`):** Adds bit-exact scalar-grid AVX2 forms 4 and 14 (auto-verified against `ggml-cpu` and timed at startup) with a standalone parity test.
+
+### Contributors
+Thank you to **Anbeeld** (`#2149`), **coffee405** (`#2148`), **yeze** (`#2142`, `#2143`, `#2150`), **alisalman0499** (`#2116`), **oscarlius** (`#2096`, `#2106`, `#2108`), **ComfyChloe** (`#2058`), **vikcious** (`#1847`), **needmorevram** (`#1999`), **trappsquid** (`#2137`), **SimonX200** (`#2135`), **acmebiella-spec** (`#2030`), and **Sloox** (`#2030`) for the PRs, reports, and fixes in this release!
+
 ## v1.2.37 - 2026-12-23
 
 Broad stability, speed, and robustness release across DeepSeek-V4.1-Flash, GLM-5.3-Flash, Hy4-Flash, Mistral 5 Nano, Qwen4, Ling, and the shared server/dashboard. Highlights include faster bit-exact DeepSeek MXFP4 and shared EXL3 GPU/CPU kernels, multi-GPU deadlock and memory fixes, per-request Monitor progress bars, and hardened message/document/MCP handling.
