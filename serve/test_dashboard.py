@@ -325,6 +325,60 @@ class Dashboard(unittest.TestCase):
                 svc.status.update(busy=False)
                 svc.current_requests.discard(r)
 
+    def test_peak_prefill_speed(self):
+        # the Monitor's peak prefill: the fastest prompt read since the server started, of PEAK_MIN_TOKENS tokens read
+        # or more (the mock engine reads a prompt at 2000 tok/s: its prompt_ms is half a millisecond a token)
+        from serve.server import PEAK_MIN_TOKENS
+        s, _, b = self.req("GET", "/metrics")
+        self.assertIsNone(json.loads(b)["totals"]["peak_prefill"])
+        self.engine.tok_s = 4000
+        self.req("POST", "/v1/chat/completions", {"model": "m", "max_tokens": 40,
+                                                  "messages": [{"role": "user", "content": "a fairly long prompt " * 12}]})
+        j = json.loads(self.req("GET", "/metrics")[2])
+        row, peak = j["requests"][0], j["totals"]["peak_prefill"]
+        self.assertEqual((peak["tok_s"], peak["tokens"], peak["time"]),
+                         (row["prefill_tok_s"], row["prompt_tokens"] - (row["reused"] or 0), row["time"]))
+        self.assertGreaterEqual(peak["tokens"], PEAK_MIN_TOKENS)
+        _, _, b = self.req("GET", "/metrics/prometheus")
+        self.assertIn(f"maya:prefill_peak_tokens_seconds {peak['tok_s']}", b.decode())
+        # a short prompt, however fast it reads, is not the peak
+        self.req("POST", "/v1/chat/completions", {"model": "m", "max_tokens": 40,
+                                                  "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(json.loads(self.req("GET", "/metrics")[2])["totals"]["peak_prefill"], peak)
+
+    def test_peak_prefill_follows_the_live_reading(self):
+        # a reading's live prefill rate above the peak is the peak in the same /metrics answer, gated on the tokens
+        # read so far - the reused prefix not counted (the rate's own scope)
+        from serve.server import PEAK_MIN_TOKENS, RequestStat
+        svc, now = self.svc, time.time()
+        svc.totals["peak_prefill"] = {"tok_s": 2000.0, "tokens": 400, "time": now - 60}
+        r = RequestStat()
+        with svc.status_lock:
+            svc.status.update(busy=True)
+            svc.latest_request = r              # (not decoding: the reading phase, the state "reading")
+            self.engine.prefill_tok_s_mean = 2500.0
+            self.engine.progress = (PEAK_MIN_TOKENS + 8, 4096, 0, 120.0)   # (read, total, reuse, ms)
+        try:
+            m = json.loads(self.req("GET", "/metrics")[2])
+            self.assertEqual((m["live"]["state"], m["totals"]["peak_prefill"]["tok_s"]), ("reading", 2500.0))
+            self.assertEqual(m["totals"]["peak_prefill"]["tokens"], PEAK_MIN_TOKENS + 8)
+            # a reading before PEAK_MIN_TOKENS tokens read is not the peak, however fast
+            with svc.status_lock:
+                self.engine.progress = (10, 4096, 0, 5.0)
+                self.engine.prefill_tok_s_mean = 99999.0
+            m = json.loads(self.req("GET", "/metrics")[2])
+            self.assertEqual(m["totals"]["peak_prefill"]["tok_s"], 2500.0)
+            # the reused prefix is not counted toward the gate: 40 read, 20 reused -> 20 < 32, not the peak
+            with svc.status_lock:
+                self.engine.progress = (40, 4096, 20, 5.0)
+            m = json.loads(self.req("GET", "/metrics")[2])
+            self.assertEqual(m["totals"]["peak_prefill"]["tok_s"], 2500.0)
+        finally:
+            with svc.status_lock:
+                svc.status.update(busy=False)
+                self.engine.prefill_tok_s_mean = None
+                self.engine.progress = None
+
     def test_requests_record_their_api(self):
         self.req("POST", "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
         s, _, b = self.req("GET", "/metrics")
