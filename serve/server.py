@@ -6455,7 +6455,10 @@ class Service:
                                 lp_wait.append(e)
                         stops = (self.stop_texts + client_stops) if parser.state != "reasoning" else []
                         if quoted:
-                            held = ""           # (its own token is a marker's whole text: not a marker's start)
+                            # (its own token is a marker's whole text: not a marker's start.  The tail held back
+                            #  from earlier tokens can no longer grow into a stop string - this token's text stands
+                            #  between it and any completion - so it goes out ahead of it, not away)
+                            text, held = held + text, ""
                         elif stops:
                             held += text
                             hits = [(i, s) for s, i in ((s, held.find(s)) for s in stops) if i >= 0]

@@ -404,6 +404,18 @@ class ClientStops(unittest.TestCase):
                                                       {"role": "user", "content": "b"}]})
         self.assertEqual([m["role"] for m in msgs], ["user", "user"])
 
+    def test_held_stop_prefix_before_a_quoted_marker_is_not_dropped(self):
+        # the client stop "User:" holds back its prefix "Use"; a model stop marker inside a code fence is quoted
+        # (not the turn's end) - the quoted branch cleared the held tail instead of releasing it before the
+        # marker's text, so "Use" vanished from the stream.
+        import threading
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "```\nUse<|endoftext|>tail", max_context=8192), tok,
+                      ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        out = "".join(v.text for k, v in svc.run(tok.encode("hi"), False, None, 30, {"stop": ["User:"]},
+                                                 threading.Event()) if k == "event" and v.kind == "content")
+        self.assertEqual(out, "```\nUse<|endoftext|>tail")
+
 
 class JsonMode(unittest.TestCase):
     """response_format json_object: the JSON alone, out of a code fence or the prose around it (Strata #762)."""
