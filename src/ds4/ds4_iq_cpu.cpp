@@ -2352,6 +2352,20 @@ bool dense_requant(const uint8_t* q8, int n, int k, int type, std::vector<uint8_
     for (auto& x : th) x.join();
     return true;
 }
+
+bool f32_quant_init(int type, int k, std::string& err) {
+    const ggml_type t = (ggml_type) type;
+    if (type < 0 || type >= GGML_TYPE_COUNT || ggml_blck_size(t) <= 0 || k % ggml_blck_size(t) != 0) {
+        err = "row width " + std::to_string(k) + " does not divide ggml type " + std::to_string(type);
+        return false;
+    }
+    ggml_quantize_init(t);
+    return true;
+}
+
+void f32_quant_rows(int type, const float* src, int n, int k, uint8_t* dst, const float* imat) {
+    ggml_quantize_chunk((ggml_type) type, src, dst, 0, n, k, imat);
+}
 #else
 bool iq_cpu_fmt(int, int, int, int, IqCpu&, std::string& err) {
     err = "this build has no ggml-cpu (MAYA_NATIVE_EXPERTS=OFF): the low-bit experts' CPU lane is not in it";
@@ -2377,6 +2391,11 @@ bool dense_requant(const uint8_t*, int, int, int, std::vector<uint8_t>&, std::st
     err = "this build has no ggml (MAYA_NATIVE_EXPERTS=OFF)";
     return false;
 }
+bool f32_quant_init(int, int, std::string& err) {
+    err = "this build has no ggml (MAYA_NATIVE_EXPERTS=OFF)";
+    return false;
+}
+void f32_quant_rows(int, const float*, int, int, uint8_t*, const float*) {}
 #endif
 
 }  // namespace maya::ds4::gguf

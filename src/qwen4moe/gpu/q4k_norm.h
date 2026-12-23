@@ -31,9 +31,11 @@
 #include "q4_gpu.h"
 #include "q4a_norm.h"
 
-#include "../q4_gguf.h"  // q4::error (the host checks)
+#if !defined(__METAL_VERSION__)
+#    include "../q4_gguf.h"  // q4::error (the host checks)
 
-#include <string>
+#    include <string>
+#endif
 
 // stores value e of a row into an FP32 row
 struct q4k_store_f32 {
@@ -178,22 +180,22 @@ Q4_DEV void q4k_norm_row(const q4_item & it, bool live, const float * x, int n, 
     const float mean  = ss / (float) n;
     const float scale = 1.0f / q4_sqrtf(mean + eps);
     const int   l     = q4_lane16(it);
-    const int   half  = rope != nullptr ? n_rot / 2 : 0;
+    const int   n_half  = rope != nullptr ? n_rot / 2 : 0;
     const bool  has_w = w != nullptr;
     const bool  has_z = z != nullptr;
     // Batches of B values per lane in three phases (every load, then the arithmetic, then every store): the output
     // may alias the inputs, so a compiler keeps each load after the stores before it, and one value at a time would
     // wait a memory latency each (4 rows of 2048 on a V100: 27 us one value at a time, 6 us in batches of 8).
     constexpr int B = 8;
-    for (int i0 = l; i0 < half; i0 += 16 * B) {
+    for (int i0 = l; i0 < n_half; i0 += 16 * B) {
         q4k_norm_in a0[B], a1[B];
         float       c[B], s[B];
         Q4_UNROLL
         for (int j = 0; j < B; ++j) {
             const int  i  = i0 + 16 * j;
-            const bool ok = i < half;
+            const bool ok = i < n_half;
             a0[j]         = q4k_norm_load(x, w, z, i, ok);
-            a1[j]         = q4k_norm_load(x, w, z, i + half, ok);
+            a1[j]         = q4k_norm_load(x, w, z, i + n_half, ok);
             c[j]          = ok ? rope[2 * i] : 0.0f;
             s[j]          = ok ? rope[2 * i + 1] : 0.0f;
         }
@@ -208,13 +210,13 @@ Q4_DEV void q4k_norm_row(const q4_item & it, bool live, const float * x, int n, 
         Q4_UNROLL
         for (int j = 0; j < B; ++j) {
             const int i = i0 + 16 * j;
-            if (i < half) {
+            if (i < n_half) {
                 store(i, y0[j]);
-                store(i + half, y1[j]);
+                store(i + n_half, y1[j]);
             }
         }
     }
-    for (int e0 = 2 * half + l; e0 < n; e0 += 16 * B) {
+    for (int e0 = 2 * n_half + l; e0 < n; e0 += 16 * B) {
         q4k_norm_in in[B];
         Q4_UNROLL
         for (int j = 0; j < B; ++j) {
@@ -255,26 +257,26 @@ template <int NT>
 Q4_DEV void q4k_rope(const q4_item & it, unsigned char * lds, const q4a_rope & a) {
     static_assert(NT % 64 == 0 && NT <= Q4_NT_MAX, "q4k_rope: NT is a multiple of 64, at most Q4_NT_MAX");
     (void) lds;
-    const int half = a.n_rot / 2;
+    const int n_half = a.n_rot / 2;
     const int j    = it.bx() * NT + it.tid();
-    if (j >= half + (a.n - a.n_rot)) {
+    if (j >= n_half + (a.n - a.n_rot)) {
         return;
     }
     for (int r = it.by(); r < a.rows; r += it.nby()) {
         const float * x = a.x + (int64_t) r * a.ldx;
         float *       y = a.y + (int64_t) r * a.ldy;
-        if (j < half) {
+        if (j < n_half) {
             const float * row = a.rope + (int64_t) (r / a.rope_rows_per) * a.rope_ld;
             const float   c   = row[2 * j];
             const float   s   = row[2 * j + 1];
             const float   x0  = x[j];
-            const float   x1  = x[j + half];
+            const float   x1  = x[j + n_half];
             const float   y0  = x0 * c - x1 * s;
             const float   y1  = x0 * s + x1 * c;
             y[j]              = y0;
-            y[j + half]       = y1;
+            y[j + n_half]       = y1;
         } else {
-            const int e = a.n_rot + (j - half);
+            const int e = a.n_rot + (j - n_half);
             y[e]        = x[e];
         }
     }
@@ -284,6 +286,8 @@ Q4_DEV void q4k_rope(const q4_item & it, unsigned char * lds, const q4a_rope & a
 // host side of the launchers (gpu/q4g_norm.cu, sycl/q4s_norm.cpp)
 
 constexpr int q4k_norm_nt = 256;  // the work-group size of every norm and rope launch (rule R4)
+
+#if !defined(__METAL_VERSION__)  // the host side: the Metal compiler reads only the kernels above
 
 // the grids: q4k_norm one 16-group per row; q4k_rope a thread per pair and per copied value, rows along y
 inline unsigned q4a_norm_groups(const q4a_norm & a) {
@@ -368,3 +372,4 @@ void q4g_norm(q4g_stream_t s, const q4a_norm & a);
 void q4g_rope(q4g_stream_t s, const q4a_rope & a);
 void q4g_norm_check();  // at context creation (rule R4): every instance runs NT threads on the current device
 #endif
+#endif  // !__METAL_VERSION__

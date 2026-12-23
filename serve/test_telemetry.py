@@ -735,6 +735,18 @@ class AmdThunderboltAndApu(unittest.TestCase):
             self.assertTrue(r["pcie_tb"])
 
     @unittest.skipIf(os.name == "nt", "sysfs PCI paths use colons")
+    def test_apu_reports_vram_dedicated_for_carveout_vs_shared(self):
+        """Integrated AMD APU exposes vram_dedicated (the BIOS carve-out) alongside combined VRAM+GTT."""
+        import tempfile
+        for label, vt, gt in (("shared", 512 << 20, 120 << 30), ("carveout", 96 << 30, 16 << 30)):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as d:
+                self._add_apu(Path(d), vram_total=vt, gtt_total=gt)
+                r = T._Amd(0, sysfs=d).read()
+                self.assertTrue(r["integrated"])
+                self.assertEqual(r["vram_dedicated"], vt)
+                self.assertEqual(r["mem_total"], vt + gt)
+
+    @unittest.skipIf(os.name == "nt", "sysfs PCI paths use colons")
     def test_apu_counts_gtt_and_reports_built_in(self):
         """Built-in Gorgon Halo APU: counts VRAM + GTT shared memory and reports integrated (no PCIe link)."""
         import tempfile

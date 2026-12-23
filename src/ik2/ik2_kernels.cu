@@ -4078,9 +4078,17 @@ experts_mma_kernel(const uint8_t* const* __restrict__ blob, size_t off, int C, i
 // / h23 their high nibbles; the signs by byte permutes that copy a byte's top bit (a word's low nibbles' sign bits
 // moved up first) - Volta's experts wait on these instructions.
 __device__ __forceinline__ uint32_t prmt_b32(uint32_t a, uint32_t b, uint32_t sel) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     uint32_t r;
     asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(sel));
     return r;
+#else
+    (void) a;
+    (void) b;
+    (void) sel;
+    __trap();
+    return 0u;
+#endif
 }
 __device__ __forceinline__ void nv_word_h2(uint32_t w, uint32_t scale, uint32_t& l01, uint32_t& l23, uint32_t& h01,
                                            uint32_t& h23) {
@@ -4094,7 +4102,7 @@ __device__ __forceinline__ void nv_word_h2(uint32_t w, uint32_t scale, uint32_t&
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const uint32_t v = m[i] | (sg[i] & 0x80008000u);
-        asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(r[i]) : "r"(v), "r"(scale));
+        r[i] = h2_mul(v, scale);
     }
     l01 = r[0], l23 = r[1], h01 = r[2], h23 = r[3];
 }
@@ -5029,6 +5037,12 @@ __global__ void experts_gate_up_swiglu_g_kernel(const uint8_t* const* blob, cons
     const uint8_t* bl = blob[g];
     const int* tok_g = tok + g * kGroupMax;
     const int* orow_g = orow + g * kGroupMax;
+#ifdef MAYA_USE_SYCL
+    // Intel IGC crashes (SIGSEGV) when all four N_CAP specializations are force-inlined into one kernel;
+    // kGroupMax computes identical per-token sums for any 1 <= ng <= kGroupMax.
+    experts_gate_up_swiglu_g_run<kGroupMax, QF>(bl, tok_g, orow_g, ng, ty_gate, ty_up, eb0, x, C, F, rb_gate, rb_up,
+                                                sg, su, gcap, ucap, h);
+#else
     if (ng == 1)
         experts_gate_up_swiglu_g_run<1, QF>(bl, tok_g, orow_g, ng, ty_gate, ty_up, eb0, x, C, F, rb_gate, rb_up, sg, su,
                                         gcap, ucap, h);
@@ -5041,6 +5055,7 @@ __global__ void experts_gate_up_swiglu_g_kernel(const uint8_t* const* blob, cons
     else
         experts_gate_up_swiglu_g_run<kGroupMax, QF>(bl, tok_g, orow_g, ng, ty_gate, ty_up, eb0, x, C, F, rb_gate, rb_up,
                                                 sg, su, gcap, ucap, h);
+#endif
 }
 
 template <bool QF = true>
@@ -9879,6 +9894,7 @@ static void launch_experts_mma(const uint8_t* const* blob, int S, size_t off, co
                                cudaStream_t s) {
     const int w = experts_mma_split(Gate);
     const dim3 g((unsigned) (Gate ? F / 8 : C / 16), (unsigned) S);
+#if !defined(MAYA_GPU_PORTABLE)
     if (arch_class() == 70) {   // (Volta: mma.m8n8k4, the same rows and splits)
 #define IK2_V70_LAUNCH(W) MAYA_LAUNCH(g, W * 32, s, experts_v70_kernel<Gate, W>)(blob, off, C, F, x16, x_ld, h, y, sg, su, gcap, ucap)
         if (w == 1) IK2_V70_LAUNCH(1);
@@ -9890,6 +9906,7 @@ static void launch_experts_mma(const uint8_t* const* blob, int S, size_t off, co
 #undef IK2_V70_LAUNCH
         return;
     }
+#endif
 #define IK2_MMA_LAUNCH(W) MAYA_LAUNCH(g, W * 32, s, experts_mma_kernel<Gate, W>)(blob, off, C, F, x16, x_ld, h, y, sg, su, gcap, ucap)
     if (w == 1) IK2_MMA_LAUNCH(1);
     else if (w == 2) IK2_MMA_LAUNCH(2);
@@ -11334,6 +11351,7 @@ void experts_block_gu(const uint8_t* const* blob, const int* n, const int* tok, 
                       size_t off_up, int C, int F, const uint16_t* limbs, const float* sg, const float* su, float gcap,
                       float ucap, uint16_t* h, cudaStream_t s) {
     if (G <= 0) return;
+#if !defined(MAYA_GPU_PORTABLE)
     if (arch_class() == 70) {   // (Volta: mma.m8n8k4, the one-token kernel's rows, splits and sums)
         const dim3 gv((unsigned) (F / 8), (unsigned) G);
         if (T <= 4) MAYA_LAUNCH(gv, 256, s, experts_block_gu_v70_kernel<8, 1>)(blob, n, tok, row, off_up, C, F, limbs, sg, su, gcap, ucap, h);
@@ -11341,6 +11359,7 @@ void experts_block_gu(const uint8_t* const* blob, const int* n, const int* tok, 
         check("experts_block_gu (Volta)");
         return;
     }
+#endif
     need_class(75, "experts_block_gu");
     const dim3 g((unsigned) (F / 8), (unsigned) G);
     if (T <= 4) MAYA_LAUNCH(g, 256, s, experts_block_gu_kernel<8, 1>)(blob, n, tok, row, off_up, C, F, limbs, sg, su, gcap, ucap, h);
@@ -11350,12 +11369,14 @@ void experts_block_gu(const uint8_t* const* blob, const int* n, const int* tok, 
 void experts_block_down(const uint8_t* const* blob, const int* n, const int* row, int G, size_t off_down, int C,
                         int F, const uint16_t* h, float* y, cudaStream_t s) {
     if (G <= 0) return;
+#if !defined(MAYA_GPU_PORTABLE)
     if (arch_class() == 70) {
         MAYA_LAUNCH(dim3((unsigned) (C / 16), (unsigned) G), 128, s, experts_block_down_v70_kernel<4>)(blob, n, row, off_down,
                                                                                                  C, F, h, y);
         check("experts_block_down (Volta)");
         return;
     }
+#endif
     need_class(75, "experts_block_down");
     MAYA_LAUNCH(dim3((unsigned) (C / 16), (unsigned) G), 128, s, experts_block_down_kernel<4>)(blob, n, row, off_down, C, F,
                                                                                          h, y);

@@ -205,6 +205,9 @@ def at_start(cfg: dict) -> tuple[dict, str]:
                else "the AMD GPU computes the other experts")
         return out, (f"[maya] both GPUs ON (mixed_gpus, link mode): {lead}, {who}; answers can be worded slightly "
                      "differently from the Intel cards alone (--mixed-gpus off turns it off)")
+    if not cfg.get("mixed_exe") and os.environ.get("MAYA_MIXED_SKIP_MANAGED") == "1":
+        return cfg, ("[maya] both GPUs (mixed_gpus): stale managed partner build failed to refresh for this start; "
+                     "the model runs on the AMD GPU alone")
     cards = nvidia_cards()
     why = why_not(cfg, cards)
     if why:

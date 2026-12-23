@@ -6,6 +6,7 @@
 #   -DMAYA_GGML_DIR=<llama.cpp>       a checkout at the pinned commit (default: fetched)
 #   -DMAYA_METAL_TESTS=OFF            leave out the parity tests (the setup does)
 #   -DMAYA_METAL_PORTABLE=ON          no -mcpu=native (a build for other Macs)
+#   -DMAYA_METAL_KERNEL_BENCH=ON      also build metal-kernel-bench (a microbench of ggml-metal's matrix kernels)
 if(NOT APPLE)
   message(FATAL_ERROR "MAYA_ENABLE_METAL builds for macOS on Apple Silicon")
 endif()
@@ -13,6 +14,7 @@ enable_language(C OBJC)
 
 option(MAYA_METAL_TESTS "Build maya-metal's parity tests" ON)
 option(MAYA_METAL_PORTABLE "Build maya-metal for any Apple Silicon Mac" OFF)
+option(MAYA_METAL_KERNEL_BENCH "Build metal-kernel-bench, a microbench of ggml-metal's matrix kernels" OFF)
 set(MAYA_GGML_DIR "" CACHE PATH "llama.cpp checkout to take ggml from (empty: fetch the pinned commit)")
 
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
@@ -51,11 +53,13 @@ endif()
 set(_maya_gg ${_maya_llamacpp_dir}/ggml)
 set(_maya_mla_patch ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml/metal-sparse-mla.patch)
 set(_maya_alloc_patch ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml/metal-allocator-free-blocks.patch)
+set(_maya_iq2_patch ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml/metal-iq2-matvec.patch)
 set(_maya_mla_copy ${CMAKE_BINARY_DIR}/maya-ggml)
 file(SHA256 ${_maya_mla_patch} _maya_mla_patch_sha)
 file(SHA256 ${_maya_alloc_patch} _maya_alloc_patch_sha)
+file(SHA256 ${_maya_iq2_patch} _maya_iq2_patch_sha)
 file(SHA256 ${_maya_gg}/include/ggml.h _maya_mla_src_sha)
-set(_maya_mla_stamp "${_maya_gg}|${_maya_mla_src_sha}|${_maya_mla_patch_sha}|${_maya_alloc_patch_sha}")
+set(_maya_mla_stamp "${_maya_gg}|${_maya_mla_src_sha}|${_maya_mla_patch_sha}|${_maya_alloc_patch_sha}|${_maya_iq2_patch_sha}")
 set(_maya_mla_done "")
 if(EXISTS ${_maya_mla_copy}/.maya-stamp)
   file(READ ${_maya_mla_copy}/.maya-stamp _maya_mla_done)
@@ -86,6 +90,15 @@ if(NOT _maya_mla_done STREQUAL _maya_mla_stamp)
       if(NOT _maya_alloc_rc EQUAL 0)
         message(FATAL_ERROR "Metal ggml allocator patch failed against the pinned ggml copy:\n${_maya_alloc_err}")
       endif()
+      # The IQ2_XXS and IQ2_S matvec kernels (the routed experts of the IQ2_XXS GGUF) with the grid values decoded
+      # by bit tests in place of an int to float conversion. Same copy, same rule: fail closed on patch drift.
+      execute_process(COMMAND ${CMAKE_COMMAND} -E env GIT_CEILING_DIRECTORIES=${CMAKE_BINARY_DIR}
+                              ${GIT_EXECUTABLE} apply --ignore-whitespace ${_maya_iq2_patch}
+                      WORKING_DIRECTORY ${_maya_mla_copy} RESULT_VARIABLE _maya_iq2_rc
+                      ERROR_VARIABLE _maya_iq2_err)
+      if(NOT _maya_iq2_rc EQUAL 0)
+        message(FATAL_ERROR "Metal ggml IQ2 matvec patch failed against the pinned ggml copy:\n${_maya_iq2_err}")
+      endif()
       file(WRITE ${_maya_mla_copy}/.maya-stamp "${_maya_mla_stamp}")
     else()
       message(WARNING "third_party/ggml/metal-sparse-mla.patch (made for the pinned ggml) does not apply to ${_maya_gg} - "
@@ -95,7 +108,8 @@ if(NOT _maya_mla_done STREQUAL _maya_mla_stamp)
     endif()
   endif()
 endif()
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_maya_mla_patch} ${_maya_alloc_patch} ${_maya_gg}/include/ggml.h)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_maya_mla_patch} ${_maya_alloc_patch} ${_maya_iq2_patch}
+             ${_maya_gg}/include/ggml.h)
 if(_maya_mla)
   add_subdirectory(${_maya_mla_copy} ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
 else()
@@ -119,6 +133,13 @@ target_link_libraries(maya-metal PRIVATE maya_metal)
 
 add_executable(maya-metal-mm3 src/metal/mm3_main.cpp)
 target_link_libraries(maya-metal-mm3 PRIVATE maya_metal)
+
+# ggml-metal's matrix kernels one at a time at the model's shapes (a measuring tool, not a test: no model file, about
+# 1 GB of synthetic weights; it needs the GPU).  Off by default: -DMAYA_METAL_KERNEL_BENCH=ON builds it.
+if(MAYA_METAL_KERNEL_BENCH)
+  add_executable(metal-kernel-bench src/metal/metal_kernel_bench.cpp)
+  target_link_libraries(metal-kernel-bench PRIVATE ggml ggml-base ggml-cpu ggml-metal)
+endif()
 
 if(MAYA_METAL_TESTS)
   enable_testing()

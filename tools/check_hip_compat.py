@@ -15,10 +15,17 @@ import sys
 from pathlib import Path
 
 NAME = re.compile(r"\b(cuda[A-Z]\w*|cublas[A-Z]\w*|CUBLAS_[A-Z0-9_]+|CUDA_R_\w+)\b")
-SOURCES = ("*.cu", "*.cuh", "*.cpp", "*.hpp", "*.h")
+# ROCm 7.2 / clang 21 expands __shared__ etc. to GNU __attribute__((shared)), and rejects a C++11
+# attribute-specifier (alignas(...) or [[...]]) placed after it ("an attribute list cannot appear here").
+# Put alignas(N) before __shared__ (accepted by clang 21, newer clang, nvcc, and intel_src_pass.py).
+BAD_ATTR_ORDER = re.compile(r"\b__(?:shared|constant|device|managed)__\s+(?:alignas\s*\(|\[\[)")
+SOURCES = ("*.cu", "*.cuh", "*.cpp", "*.hpp", "*.h", "*.inc")
 CUDA_ONLY_FILES = frozenset({
     "src/qwen4moe/gpu/q4g_p4.cu",                      # Pascal sm_6x CUDA-only unit (cmake/qwen4moe.cmake)
     "tests/qwen4moe/gpu_real/q4_real_dec_multi.cu",    # CUDA-only multi-projection test (cmake/qwen4moe.cmake)
+    "src/ds4/ds4_fitq.cu",                             # FITQ CUDA IMMA sm_80+ kernels (CMakeLists.txt: CUDA-only)
+    "tests/ds4_fitq_gpu_test.cu",                      # FITQ CUDA GPU kernel test (CMakeLists.txt: CUDA-only)
+    "src/ds4/ds4_sm120a.cu",                           # Blackwell sm_120a/sm_121a CUDA-only kernels (CMakeLists.txt)
 })
 
 
@@ -114,14 +121,39 @@ def unmapped(repo: Path) -> list:
     return found
 
 
+def bad_attr_order(repo: Path) -> list:
+    """[(file, line, snippet)] for every HIP-compiled line putting alignas/[[...]] after __shared__ etc."""
+    compat = repo / "include" / "maya" / "hip_compat"
+    found = []
+    for top in ("src", "include", "tests"):
+        base = repo / top
+        if not base.is_dir():
+            continue
+        for pat in SOURCES:
+            for f in sorted(base.rglob(pat)):
+                if (compat in f.parents or compat.parent / "sycl_compat" in f.parents or
+                        f.relative_to(repo).as_posix() in CUDA_ONLY_FILES):
+                    continue
+                text = strip_comments_and_strings(f.read_text(encoding="utf-8", errors="replace"))
+                for no, line in hip_lines(text):
+                    m = BAD_ATTR_ORDER.search(line)
+                    if m:
+                        found.append((str(f.relative_to(repo)), no, m.group(0)))
+    return found
+
+
 def main() -> int:
     repo = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1]
     bad = unmapped(repo)
     for f, no, name in bad:
         print(f"{f}:{no}: {name} has no mapping in include/maya/hip_compat/ (the AMD build will not compile)")
-    if not bad:
-        print("hip_compat: every CUDA name the HIP build compiles has a mapping")
-    return 1 if bad else 0
+    bad_attr = bad_attr_order(repo)
+    for f, no, snippet in bad_attr:
+        print(f"{f}:{no}: '{snippet}' puts a C++11 attribute after a HIP qualifier "
+              f"(clang 21 / ROCm 7.2 rejects this; put alignas(...) before __shared__)")
+    if not bad and not bad_attr:
+        print("hip_compat: every CUDA name is mapped and no __shared__ alignas(...) order issues found")
+    return 1 if (bad or bad_attr) else 0
 
 
 if __name__ == "__main__":

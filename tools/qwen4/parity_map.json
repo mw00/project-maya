@@ -509,7 +509,8 @@
     "flag:--prefill-gemm",
     "flag:--prefill-tune",
     "flag:--no-prefill-tune",
-    "flag:--prefill-block"
+    "flag:--prefill-block",
+    "setting:MAYA_Q4_RES16"
    ],
    "status": "planned: GPU backend (G12), 4.1 (our own quantised GEMM / GEMM kernels for the prompt) and 3B (HIP with hipBLASLt, optional)",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
@@ -769,6 +770,7 @@
     "key:vram_used",
     "key:ram_used",
     "key:ram_gb",
+    "key:ram_kind",
     "key:vram_gb",
     "key:ram",
     "key:ssd_gb",
@@ -872,7 +874,8 @@
    "feature": "The CPU threads the engine computes with (--cpu-threads); INFO cpu_threads",
    "covers": [
     "flag:--cpu-threads",
-    "key:cpu_threads"
+    "key:cpu_threads",
+    "setting:MAYA_Q4_POOL_SPIN_US"
    ],
    "status": "done",
    "qwen4moe": [
@@ -1174,7 +1177,8 @@
     "flag:--main-gpu",
     "flag:--tp-chunk",
     "flag:--tp-ffn-rows",
-    "setting:IK2_TP"
+    "setting:IK2_TP",
+    "key:split_tp"
    ],
    "status": "planned: GPU backend (G12), 3A (Multi-GPU: tensor parallel --tp N with --main-gpu)",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
@@ -1261,7 +1265,9 @@
    "covers": [
     "flag:--remote-part",
     "flag:--part-from",
-    "flag:--part-serve"
+    "flag:--part-serve",
+    "setting:MAYA_POOL_BIND",
+    "setting:MAYA_POOL_PEER"
    ],
    "status": "planned: GPU backend (G12), 3A (Mixed vendors: a networked part server); D3 lets it follow the merge as \"not yet\"",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
@@ -1275,6 +1281,8 @@
    "feature": "Intel Arc (SYCL): the Level Zero runtime, allocations under the 4 GiB limit, the Intel gates and builds in maya.py",
    "covers": [
     "setting:MAYA_SYCL_MAX_ALLOC_MB",
+    "setting:MAYA_SYCL_MULTI_DEVICE",
+    "branch:maya.py:check_intel_pc",
     "branch:maya.py:compile_engine_intel",
     "branch:maya.py:intel_glm_asked",
     "branch:maya.py:intel_glm_cfg",
@@ -1414,9 +1422,13 @@
    "covers": [
     "flag:--suffix-draft",
     "flag:--lookup",
+    "flag:--lookup-max",
+    "flag:--lookup-match",
+    "flag:--lookup-hot",
     "flag:--lookahead",
     "key:lookup",
     "gen:lookup",
+    "setting:--lookup-max",
     "setting:MAYA_GLM_NGRAM_DRAFT",
     "setting:ngram",
     "setting:MAYA_DS4_LOOKUP_TRUST",
@@ -1454,7 +1466,8 @@
     "key:spec_min_p",
     "setting:IK2_DRAFT_ADAPT",
     "setting:IK2_DRAFT_CONF",
-    "setting:IK2_DRAFT_WIDTH"
+    "setting:IK2_DRAFT_WIDTH",
+    "setting:MAYA_NC_DRAFT_PROG_CONF"
    ],
    "status": "partial: the confidence floor (--spec-min-p, GEN spec_min_p, INFO spec_min_p), the joint cut (GEN spec_cum), the drafts offered whatever their confidence (GEN spec_n_min), the inputs one round checks (GEN spec) and an adaptive length are built (test_draft.cpp); the floor learned per PC by calibration: 3A (Draft length adapts, Calibration)",
    "qwen4moe": [
@@ -2395,7 +2408,8 @@
     "branch:maya.py:qwen_places",
     "branch:maya.py:q4x_config_migrate",
     "branch:maya.py:mm3_own_dir",
-    "branch:maya.py:glm_draft_length_candidate"
+    "branch:maya.py:glm_draft_length_candidate",
+    "branch:maya.py:compile_engine_qwen4moe_cpu"
    ],
    "status": "n/a: another family's setup detail; maya-qwen4moe's setup is tools/qwen4moe_setup.py (3B)"
   },
@@ -2436,7 +2450,8 @@
     "branch:serve/models.py:context_range",
     "branch:serve/models.py:delete_plan",
     "branch:serve/models.py:runs_from",
-    "branch:serve/models.py:vision_files"
+    "branch:serve/models.py:vision_files",
+    "branch:serve/models.py:folder_size"
    ],
    "status": "done",
    "cuda": "n/a (server side)",

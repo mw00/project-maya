@@ -62,6 +62,7 @@ private:
     bool send_all(const void* p, size_t n);
     bool recv_all(void* p, size_t n);
     long long fd_ = -1, lfd_ = -1;
+    uint32_t allowed_peer_ = 0;   // listener's front, in network byte order (0: any)
     std::string err_, peer_;
 };
 
@@ -146,5 +147,123 @@ struct Reader {
         return q ? std::string((const char*) q, k) : std::string();
     }
 };
+
+// Parse and validate the tail of a kChunk end frame (after sentinel k == -1):
+// two int32_t fields (took == -1 || took >= 0, front_ok in {0, 1}) with no truncation or trailing bytes.
+inline bool parse_chunk_end_frame(Reader& r, int& took, int& front_ok) {
+    const int32_t t = r.get<int32_t>();
+    const int32_t fok = r.get<int32_t>();
+    if (r.bad || (t != -1 && t < 0) || (fok != 0 && fok != 1) || r.at != r.n) return false;
+    took = t;
+    front_ok = fok;
+    return true;
+}
+
+// Terminal events observed by the part server while draining a kChunks run's end frame.
+enum class PoolChunkEndEvent {
+    kValidEnd = 0,     // received k == -1 with valid (took, front_ok)
+    kMalformed = 1,    // received malformed chunk or end frame (k == -3)
+    kTimeout = 2,      // timed out waiting for the end frame
+    kDisconnect = 3,   // link closed before or during end-frame wait (k == -2 or !pc->ok())
+};
+
+// Unified reply and invalidation contract for a pool kChunks run on the part server:
+// - Success:     valid end with front_ok == 1, took in {-1, expected_n}, local run_ok, and healthy session
+//                -> keep remote state, reply status 0 + payload int32(1).
+// - Explicit 0:  valid end with front_ok == 0 (or count mismatch / local halt) on a healthy session
+//                -> invalidate remote state, reply status 0 + payload int32(0).
+// - Malformed:   k == -3 (either while waiting for rows or for end)
+//                -> invalidate remote state, record fatal session error, send status 1 error envelope.
+// - Timeout:     no end frame arrived in time
+//                -> invalidate remote state, record fatal session error, send status 1 error envelope.
+// - Disconnect:  k == -2 or closed socket
+//                -> invalidate remote state BEFORE returning from part_session (no reply possible).
+struct PoolChunkEndDecision {
+    bool invalidate = false;
+    bool disconnect = false;
+    bool session_error = false;
+    int32_t reply_value = 0;
+};
+
+inline PoolChunkEndDecision decide_pool_chunk_end(PoolChunkEndEvent ev, int took, int front_ok, int expected_n,
+                                                  bool local_run_ok, bool session_ok) {
+    PoolChunkEndDecision d;
+    if (ev == PoolChunkEndEvent::kDisconnect) {
+        d.invalidate = true;
+        d.disconnect = true;
+        return d;
+    }
+    if (ev == PoolChunkEndEvent::kMalformed || ev == PoolChunkEndEvent::kTimeout || !session_ok) {
+        d.invalidate = true;
+        d.session_error = true;
+        return d;
+    }
+    const bool took_ok = (took == -1 || took == expected_n);
+    if (front_ok == 1 && took_ok && local_run_ok) {
+        d.invalidate = false;
+        d.reply_value = 1;
+        return d;
+    }
+    d.invalidate = true;
+    d.reply_value = 0;
+    return d;
+}
+
+// Parse a part server kReply payload produced by part_reply_send():
+// - status != 0: int32 status + error string (returns false with err populated)
+// - status == 0: int32(0) + double busy_ms (required 12-byte header) + optional op payload.
+//   Strips the 8-byte busy_ms field in place so callers read status + payload.
+inline bool parse_reply_envelope(std::vector<uint8_t>& out, double& busy_ms, std::string& err) {
+    Reader r(out);
+    const int32_t st = r.get<int32_t>();
+    if (r.bad) {
+        err = "pool: truncated reply from the part";
+        return false;
+    }
+    if (st != 0) {
+        const std::string msg = r.str();
+        err = "pool: the part failed: " + (r.bad ? std::string("truncated error message") : msg);
+        return false;
+    }
+    const double b = r.get<double>();
+    if (r.bad) {
+        err = "pool: status-0 reply missing busy-time header";
+        return false;
+    }
+    busy_ms = b;
+    out.erase(out.begin() + 4, out.begin() + 12);
+    return true;
+}
+
+// Validate the part server's kChunks status-0 reply payload on the front.
+// Reply must carry exact int32(1) when ok_here == true, and int32(0) when ok_here == false, with zero trailing bytes.
+inline bool validate_pool_chunk_reply(bool ok_here, int32_t their, bool reader_bad, std::string& err,
+                                      bool has_trailing = false) {
+    if (reader_bad || has_trailing || (their != 0 && their != 1)) {
+        err = "pool: malformed chunk reply from the part";
+        return false;
+    }
+    if (ok_here && their != 1) {
+        err = "pool: the part did not finish the run";
+        return false;
+    }
+    if (!ok_here && their != 0) {
+        err = "pool: the part did not invalidate the failed run";
+        return false;
+    }
+    return true;
+}
+
+// Parse and validate a complete wire kReply payload for kChunks matching part_reply_send():
+// status (4B == 0) + busy_ms (8B double) + result word (4B int32 in {0, 1}), zero trailing bytes.
+inline bool parse_and_validate_pool_chunk_reply(const std::vector<uint8_t>& wire_reply, bool ok_here,
+                                                double& busy_ms, int32_t& their, std::string& err) {
+    std::vector<uint8_t> buf = wire_reply;
+    if (!parse_reply_envelope(buf, busy_ms, err)) return false;
+    Reader r(buf);
+    (void) r.get<int32_t>();
+    their = r.get<int32_t>();
+    return validate_pool_chunk_reply(ok_here, their, r.bad, err, r.at != r.n);
+}
 
 }  // namespace maya::ds4::part

@@ -10,6 +10,10 @@
 
 #pragma once
 
+#if !defined(__METAL_VERSION__)
+#include "q4_kvarn.h"
+#endif
+#include "q4_kv_clock.h"
 #include "q4_dev_step.h"  // q4_step
 
 #include <cstddef>
@@ -34,6 +38,7 @@ struct q4a_state {           // one layer's part of the per-sequence block (3.7)
     uint64_t  slot_bytes = 0;
     uint64_t  off        = 0;        // this layer's part in a slot: GDN conv window then state, PLE history,
     uint8_t * win        = nullptr;  // optional verify-window snapshots [T-1][slot_bytes] (nullptr outside window)
+    uint8_t * snap_prev  = nullptr;  // optional single restore-point snapshot at token T-2 (after T-1 tokens)
 };                                   // QSA unfinished pool, last_h (offsets from q4_plan_state)
 
 struct q4a_kv {              // one attention layer's view of the KV pages (3.6)
@@ -49,12 +54,23 @@ struct q4a_kv {              // one attention layer's view of the KV pages (3.6)
     int32_t         nkv, hd;
     const int32_t * cell_pos;      // [n_seq_max][n_ctx][3]: t, y, x of every cell (dense mask, pool RoPE rows)
     int32_t         n_ctx;
+    int32_t k_bits = 0, v_bits = 0;
+    bool k_q4 = false, v_q4 = false;
+    int32_t tail = 0, fit_iters = 16;
+    uint32_t ring_cells = 0;
+    uint64_t ring_slot_bytes = 0, ring_k_off = 0, ring_v_off = 0;
+    uint8_t * ring = nullptr;
+    uint8_t * clock_base = nullptr;  // this layer in slot zero
+    uint64_t clock_slot_bytes = 0;
+    q4::kv_clock::layout clock_layout{};
+    bool clock_prefetch = true;
 };
 
 // The KV types, numbered as the GGUF type ids (q4::T_F32, q4::T_F16, q4::T_Q8_0; q4_dev_step.cpp checks the match).
 enum : uint32_t {
     q4a_kv_f32  = 0,
     q4a_kv_f16  = 1,
+    q4a_kv_q4_0 = 2,
     q4a_kv_q8_0 = 8,
 };
 
@@ -108,12 +124,17 @@ Q4A_HD uint8_t * q4a_state_win_at(const q4a_state & st, int32_t snap) {
     return st.win + (uint64_t) snap * st.slot_bytes + st.off;
 }
 
+Q4A_HD uint8_t * q4a_state_snap_prev(const q4a_state & st) {
+    return st.snap_prev + st.off;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // the KV pages
 
 // bytes of one K or V row of hd values (q4::row_bytes for the three KV types)
 Q4A_HD uint64_t q4a_kv_row_bytes(uint32_t kv_type, int32_t hd) {
-    return kv_type == q4a_kv_f16    ? (uint64_t) hd * 2u
+    return kv_type == q4a_kv_q4_0 ? (uint64_t) (hd / 32) * 18u
+           : kv_type == q4a_kv_f16    ? (uint64_t) hd * 2u
            : kv_type == q4a_kv_q8_0 ? (uint64_t) (hd / 32) * 34u
                                     : (uint64_t) hd * 4u;
 }
@@ -147,10 +168,10 @@ Q4A_HD uint8_t * q4a_k_row(const q4a_kv & kv, int32_t s, int32_t c, int32_t h) {
     const int32_t p = q4a_page(kv, s, c);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600 && __CUDA_ARCH__ < 700
     return q4a_page_base(kv, p) + kv.k_off +
-           ((uint64_t) (c % kv.page_cells) * (uint64_t) kv.nkv + (uint64_t) h) * q4a_kv_row_bytes(kv.kv_type, kv.hd);
+           ((uint64_t) (c % kv.page_cells) * (uint64_t) kv.nkv + (uint64_t) h) * q4a_kv_row_bytes(kv.k_q4 ? q4a_kv_q4_0 : kv.kv_type, kv.hd);
 #else
     return kv.pages + (uint64_t) p * kv.page_bytes + kv.k_off +
-           ((uint64_t) (c % kv.page_cells) * (uint64_t) kv.nkv + (uint64_t) h) * q4a_kv_row_bytes(kv.kv_type, kv.hd);
+           ((uint64_t) (c % kv.page_cells) * (uint64_t) kv.nkv + (uint64_t) h) * q4a_kv_row_bytes(kv.k_q4 ? q4a_kv_q4_0 : kv.kv_type, kv.hd);
 #endif
 }
 
@@ -159,11 +180,39 @@ Q4A_HD uint8_t * q4a_v_row(const q4a_kv & kv, int32_t s, int32_t c, int32_t h) {
     const int32_t p = q4a_page(kv, s, c);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600 && __CUDA_ARCH__ < 700
     return q4a_page_base(kv, p) + kv.v_off +
-           ((uint64_t) (c % kv.page_cells) * (uint64_t) kv.nkv + (uint64_t) h) * q4a_kv_row_bytes(kv.kv_type, kv.hd);
+           ((uint64_t) (c % kv.page_cells) * (uint64_t) kv.nkv + (uint64_t) h) * q4a_kv_row_bytes(kv.v_q4 ? q4a_kv_q4_0 : kv.kv_type, kv.hd);
 #else
     return kv.pages + (uint64_t) p * kv.page_bytes + kv.v_off +
-           ((uint64_t) (c % kv.page_cells) * (uint64_t) kv.nkv + (uint64_t) h) * q4a_kv_row_bytes(kv.kv_type, kv.hd);
+           ((uint64_t) (c % kv.page_cells) * (uint64_t) kv.nkv + (uint64_t) h) * q4a_kv_row_bytes(kv.v_q4 ? q4a_kv_q4_0 : kv.kv_type, kv.hd);
 #endif
+}
+
+#if !defined(__METAL_VERSION__)
+// Tile layouts are group-major. c and q are absolute cell ranks even for sparse attention.
+Q4A_HD uint8_t * q4a_kv_tile(const q4a_kv & kv, int32_t s, int32_t c, int32_t h, int32_t slice, bool value) {
+    const int32_t p = q4a_page(kv, s, c);
+    const uint64_t group = (c % kv.page_cells) / 128;
+    const uint64_t index = (group * kv.nkv + h) * (kv.hd / 128) + slice;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600 && __CUDA_ARCH__ < 700
+    uint8_t * base = q4a_page_base(kv, p);
+#else
+    uint8_t * base = kv.pages + uint64_t(p) * kv.page_bytes;
+#endif
+    return base + (value ? kv.v_off : kv.k_off) +
+           index * q4::kvarn::tile_bytes(value ? kv.v_bits : kv.k_bits);
+}
+
+Q4A_HD bool q4a_in_tail(const q4a_kv & kv, int32_t q, int32_t c) {
+    return c <= q && (kv.k_bits ? c >= q - q % 128 - kv.tail : q - c < kv.tail);
+}
+
+#endif
+
+// The ring stores half bits in [slot][layer][plane][cell][head][channel] order.
+Q4A_HD uint16_t * q4a_ring_row(const q4a_kv & kv, int32_t s, int32_t c, int32_t h, bool value) {
+    const uint64_t row = uint64_t(c & (kv.ring_cells - 1)) * kv.nkv + h;
+    uint8_t * base = kv.ring + uint64_t(s) * kv.ring_slot_bytes + (value ? kv.ring_v_off : kv.ring_k_off);
+    return reinterpret_cast<uint16_t *>(base) + row * kv.hd;
 }
 
 // pool k's pooled key (a row of idim values of kv_type, as llama.cpp's indexer cache holds it: design 3.6): in the

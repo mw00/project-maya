@@ -28,6 +28,7 @@ from pathlib import Path
 
 PLAN_TIMEOUT_S = 180
 PLAN_SETTLE_S = 90   # (back on both GPUs: how long the NVIDIA card may take to free the front's memory)
+SPLIT_HOST = "127.0.0.1"   # the split's two engines always run on the same PC
 # found two GPUs and no "mixed_gpus" in the config: on by itself only where it is faster at decode too (the owner's
 # rule): the helper layout (MODE) is - decode and prompts both measured faster (below); the split's decode is not.
 # (False: a config without "mixed_gpus" runs on the AMD GPU alone and the start says both are available)
@@ -49,7 +50,8 @@ HELPER_ENV = {"DS4_RHELPER_HOT": "1", "DS4_RHELPER_ONLY": "1", "DS4_BORROW": "0"
 # came out short (server.py: self.__init__ with the lead's environment), both engines would inherit them from the
 # run before: the card's engine got DS4_RHELPER beside its DS4_RHELPER_SERVE and stopped ("one of them"), and the
 # lead kept the old DS4_RHELPER_SKIP_OUT (setdefault) while the card's engine waits for the new file.
-RUN_KEYS = ("DS4_RHELPER", "DS4_RHELPER_SERVE", "DS4_RHELPER_SKIP_OUT", "DS4_RHELPER_SKIP_FILE")
+RUN_KEYS = ("DS4_RHELPER", "DS4_RHELPER_SERVE", "DS4_RHELPER_SKIP_OUT", "DS4_RHELPER_SKIP_FILE",
+            "NC_RHELPER", "NC_RHELPER_SERVE", "NC_RHELPER_MODE")
 
 
 def run_env_clean(env) -> dict:
@@ -67,8 +69,8 @@ ABLATE_FLAGS = {"--ablate": 1, "--ablate-default": 1, "--ablate-layer": 1, "--ab
 # Qwen4-35B-A3B (maya-qwen4moe): its configs on an AMD GPU are recognised, but its engine has no two-GPU run yet (an
 # NVIDIA card computing experts for the AMD GPU: docs/QWEN4MOE_PLAN.md, decision 3 - after the merge), so they run on
 # the AMD GPU alone and a "mixed_gpus" in one is said, not used; True here once the engine has it
-ENGINES = {"maya-ds4": "DeepSeek", "maya-qwen4moe": "Qwen4-35B-A3B"}
-READY = {"maya-ds4": True, "maya-qwen4moe": False}
+ENGINES = {"maya-ds4": "DeepSeek", "maya-qwen4moe": "Qwen4-35B-A3B", "maya-nemochonk": "NemoChonk"}
+READY = {"maya-ds4": True, "maya-qwen4moe": False, "maya-nemochonk": True}
 
 
 def engine_of(cfg: dict) -> str | None:
@@ -94,6 +96,30 @@ def nvidia_listed() -> bool:
         return False
 
 
+def amd_listed() -> bool:
+    """An AMD ROCm/HIP GPU is present (Linux: KFD topology node with simd_count > 0, or amd-smi/rocm-smi)."""
+    kfd_nodes = Path("/sys/class/kfd/kfd/topology/nodes")
+    if kfd_nodes.is_dir():
+        try:
+            for p in kfd_nodes.iterdir():
+                props = p / "properties"
+                if props.is_file():
+                    txt = props.read_text(encoding="utf-8", errors="ignore")
+                    m = re.search(r"^simd_count\s+(\d+)", txt, re.M)
+                    if m and int(m.group(1)) > 0:
+                        return True
+        except OSError:
+            pass
+    for cmd in (["amd-smi", "list"], ["rocm-smi", "--showproductname"]):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+            if r.returncode == 0 and ("GPU" in r.stdout or "GFX" in r.stdout.upper()):
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return False
+
+
 def windows() -> bool:
     return os.name == "nt"
 
@@ -102,76 +128,133 @@ def cuda_exe(cfg: dict) -> str:
     return cfg.get("mixed_exe") or str(Path(cfg["exe"]).resolve().parents[1] / "build-cuda" / Path(cfg["exe"]).name)
 
 
+def helper_exe(cfg: dict) -> str:
+    if cfg.get("mixed_exe"):
+        return cfg["mixed_exe"]
+    build_dir = "build-hip" if cfg.get("backend") == "cuda" else "build-cuda"
+    return str(Path(cfg["exe"]).resolve().parents[1] / build_dir / Path(cfg["exe"]).name)
+
+
+def _pair_ok(cfg: dict, eng: str | None) -> tuple[bool, str | None]:
+    """Check whether (engine, backend) is a supported CUDA+AMD cross-vendor pair."""
+    be = cfg.get("backend")
+    if eng == "maya-nemochonk":
+        if be in ("hip", "cuda"):
+            return True, None
+        return False, "a NemoChonk config on CUDA or AMD HIP only"
+    if be == "hip" and eng is not None:
+        return True, None
+    return False, "a DeepSeek config on the AMD GPU only"
+
+
+def is_off(v) -> bool:
+    """True for any config value that explicitly disables mixed_gpus."""
+    return v is False or (isinstance(v, (int, float)) and not isinstance(v, bool) and v == 0) or (
+        v is not None and str(v).strip().lower() in ("off", "false", "0", ""))
+
+
+def _skip_managed_partner(cfg: dict) -> bool:
+    """Current launch only: launcher failed to refresh the stale managed partner binary.
+    Preserves custom mixed_exe paths and the user's saved mixed_gpus preference."""
+    return not cfg.get("mixed_exe") and os.environ.get("MAYA_MIXED_SKIP_MANAGED") == "1"
+
+
 def auto_found(cfg: dict) -> bool:
-    """Two GPUs found for a config that does not set "mixed_gpus": Linux, a DeepSeek config on the HIP engine (a
-    Qwen4-35B-A3B one once its engine's run is in: READY), an NVIDIA card listed and the CUDA build of its engine there
-    (the card's layer room is measured at the start)."""
+    """Two GPUs found for a config that does not set "mixed_gpus": Linux, a supported CUDA+AMD pair
+    (DeepSeek on HIP + NVIDIA CUDA card; or NemoChonk on HIP + NVIDIA CUDA card OR CUDA + AMD HIP GPU)
+    and the partner backend build of its engine present."""
     eng = engine_of(cfg)
-    return (not windows() and cfg.get("backend") == "hip" and eng is not None and READY[eng]
-            and Path(cuda_exe(cfg)).is_file() and nvidia_listed())
+    if windows() or eng is None or not READY[eng] or _skip_managed_partner(cfg):
+        return False
+    ok, _ = _pair_ok(cfg, eng)
+    if not ok:
+        return False
+    partner_ok = amd_listed() if cfg.get("backend") == "cuda" else nvidia_listed()
+    return partner_ok and Path(helper_exe(cfg)).is_file()
 
 
 def why_not(cfg: dict) -> str | None:
-    """Why this DeepSeek config cannot run on both GPUs here (None: it can) - the setup's speed check asks first."""
+    """Why this config cannot run on both GPUs here (None: it can) - the setup's speed check asks first."""
     if windows():
         return "Linux only"
     eng = engine_of(cfg)
-    if cfg.get("backend") != "hip" or eng is None:
-        return "a DeepSeek config on the AMD GPU only"
+    ok, why = _pair_ok(cfg, eng)
+    if not ok or eng is None:
+        return why or "a DeepSeek config on the AMD GPU only"
     if not READY[eng]:
         return f"not for {ENGINES[eng]} yet: its engine runs on the AMD GPU alone for now (its two-GPU run comes later)"
     if int(cfg.get("parallel") or 1) > 1:
         return "not with --parallel"
-    if not nvidia_listed():
-        return "no NVIDIA card answers nvidia-smi"
-    if not Path(cuda_exe(cfg)).is_file():
-        return f"no CUDA build of {eng} at {cuda_exe(cfg)} (maya --setup builds it)"
+    if cfg.get("backend") == "cuda":
+        if not amd_listed():
+            return "no AMD ROCm/HIP GPU found"
+        if not Path(helper_exe(cfg)).is_file():
+            return (f"no HIP build of {eng} at {helper_exe(cfg)} "
+                    "(maya --setup --model nemochonk or maya --backend hip --setup --model nemochonk builds it)")
+    else:
+        if not nvidia_listed():
+            return "no NVIDIA card answers nvidia-smi"
+        if not Path(helper_exe(cfg)).is_file():
+            return f"no CUDA build of {eng} at {helper_exe(cfg)} (maya --setup builds it)"
     return None
 
 
 def config_of(cfg: dict) -> dict | None:
     """The config's two-GPU setting ("mixed_gpus": true / a layer count / false; not set: on when auto_found), None
-    when off or not for this config (a DeepSeek config on the HIP engine)."""
+    when off or not for this config."""
     if cfg.get("mixed_gpus_active") or "--glm-pack" in (cfg.get("args") or [])[:-1]:
         return None   # (GLM's two GPUs: serve/glm_link.py's link mode, the same "mixed_gpus" key)
     v = cfg.get("mixed_gpus")
-    if v is None:
-        if not auto_found(cfg):
-            return None   # (Windows, no NVIDIA card or no CUDA build: as before, not a line said)
-        if not AUTO:
-            print("[maya] two GPUs: an NVIDIA card beside the AMD GPU - available, off until verified "
-                  "(`maya --mixed-gpus on` runs DeepSeek on both)", flush=True)
-            return None
-        print("[maya] two GPUs: an NVIDIA card beside the AMD GPU - DeepSeek runs on both (on by itself; "
-              "`maya --mixed-gpus off` or \"mixed_gpus\": false in the config turns it off)", flush=True)
-        v = True
-    if v is False or v == 0 or str(v).lower() in ("off", "false", "0", ""):
+    if is_off(v):
+        return None
+    if _skip_managed_partner(cfg):
+        if v is not None:
+            print("[maya] two GPUs: stale managed partner build failed to refresh for this start - "
+                  "running on the lead GPU alone", flush=True)
         return None
     eng = engine_of(cfg)
+    if v is None:
+        if not auto_found(cfg):
+            return None   # (Windows, no second vendor GPU or no partner build: as before, not a line said)
+        pair_label = "an AMD GPU beside the NVIDIA card" if cfg.get("backend") == "cuda" else "an NVIDIA card beside the AMD GPU"
+        model_label = ENGINES.get(eng or "", "DeepSeek")
+        if not AUTO:
+            print(f"[maya] two GPUs: {pair_label} - available, off until verified "
+                  f"(`maya --mixed-gpus on` runs {model_label} on both)", flush=True)
+            return None
+        print(f"[maya] two GPUs: {pair_label} - {model_label} runs on both (on by itself; "
+              "`maya --mixed-gpus off` or \"mixed_gpus\": false in the config turns it off)", flush=True)
+        v = True
     if cfg.get("backend") == "hip" and eng is not None and not READY[eng]:
         print(f"[maya] two GPUs (mixed_gpus): not for {ENGINES[eng]} yet - its engine runs on the AMD GPU alone for "
               "now", flush=True)
         return None
-    if cfg.get("backend") != "hip" or eng is None:
-        print("[maya] two GPUs (mixed_gpus): only a DeepSeek config on an AMD GPU (HIP) with an NVIDIA card beside it "
+    ok, _ = _pair_ok(cfg, eng)
+    if not ok or eng is None:
+        print("[maya] two GPUs (mixed_gpus): only CUDA + AMD (HIP) configs for DeepSeek or NemoChonk "
               "- this config runs as before", flush=True)
         return None
+    if eng == "maya-nemochonk":
+        be = cfg.get("backend")
+        helper_be = "hip" if be == "cuda" else "cuda"
+        experts = str(cfg.get("mixed_helper_experts", "auto")).lower()
+        if experts not in ("auto", "hot", "cold"):
+            print(f"[maya] two GPUs: mixed_helper_experts {experts!r} is not \"auto\", \"hot\" or \"cold\" - auto", flush=True)
+            experts = "auto"
+        return {"engine": eng, "lead_backend": be, "helper_backend": helper_be,
+                "layers": "auto", "exe": helper_exe(cfg), "gpu": int(cfg.get("mixed_gpu", 0)),
+                "mode": "helper", "experts": experts, "cpus": cpu_list(cfg.get("mixed_helper_cpus"))}
     layers = "auto" if v is True or str(v).lower() in ("on", "true", "auto") else int(v)
     mode = str(cfg.get("mixed_mode", MODE)).lower()
     if mode not in ("helper", "split"):
         print(f"[maya] two GPUs: mixed_mode {mode!r} is not \"helper\" or \"split\" - {MODE}", flush=True)
         mode = MODE
-    # "mixed_helper_experts" (helper mode): "hot" - the card computes the most-routed experts, which the AMD GPU holds
-    # too (an AMD GPU whose memory holds every expert); "cold" - the card holds the experts that come AFTER the AMD
-    # GPU's own in the same order and computes the picks the AMD GPU's VRAM does not hold, which its CPU lane would
-    # compute (a discrete AMD card with less VRAM than the model: R9700 32 GB + RTX 3090 Ti, decode +8 %).
-    # "mixed_helper_cpus": the CPUs the card's engine runs on ("14,15,30,31"; Linux) - its threads spin, and on the
-    # AMD engine's cores they halved its decode on a 16-core CPU (19-24 against 37-39 tokens a second).
     experts = str(cfg.get("mixed_helper_experts", "hot")).lower()
     if experts not in ("hot", "cold"):
         print(f"[maya] two GPUs: mixed_helper_experts {experts!r} is not \"hot\" or \"cold\" - hot", flush=True)
         experts = "hot"
-    return {"layers": layers, "exe": cuda_exe(cfg), "gpu": int(cfg.get("mixed_gpu", 0)), "mode": mode,
+    return {"engine": eng, "lead_backend": "hip", "helper_backend": "cuda",
+            "layers": layers, "exe": cuda_exe(cfg), "gpu": int(cfg.get("mixed_gpu", 0)), "mode": mode,
             "experts": experts, "cpus": cpu_list(cfg.get("mixed_helper_cpus"))}
 
 
@@ -212,7 +295,7 @@ def set_flag(args: list[str], flag: str, value: str, keep: bool = False) -> list
 
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
+        s.bind((SPLIT_HOST, 0))
         return s.getsockname()[1]
 
 
@@ -268,7 +351,8 @@ def engine_class(base, wait_gpu_release):
 
         def _fall(self, why: str, again: bool = True):
             self.mixed_off = why
-            print(f"[maya] two GPUs (--mixed-gpus): {why} - the model runs on the AMD GPU alone" +
+            lead_name = "NVIDIA GPU" if (getattr(self, "mixed_cfg", None) or {}).get("lead_backend") == "cuda" else "AMD GPU"
+            print(f"[maya] two GPUs (--mixed-gpus): {why} - the model runs on the {lead_name} alone" +
                   (" from here (it loads all its layers now; Maya's next start tries both GPUs again)" if again else ""),
                   flush=True)
 
@@ -280,6 +364,8 @@ def engine_class(base, wait_gpu_release):
             if "--parallel" in args[:-1] and int(args[args.index("--parallel") + 1]) > 1:
                 raise Unavailable("it runs one conversation at a time, and this config has --parallel "
                                   f"{args[args.index('--parallel') + 1]}", False)
+            if m.get("engine") == "maya-nemochonk" or "maya-nemochonk" in Path(str(exe)).name:
+                return self._start_nemochonk_helper(spawn)
             if not Path(m["exe"]).is_file():
                 raise Unavailable(f"no CUDA build of maya-ds4 at {m['exe']} (mixed_exe in the config names another)",
                                   False)
@@ -314,14 +400,15 @@ def engine_class(base, wait_gpu_release):
             if k < 1:
                 raise Unavailable("the NVIDIA card has no room for one layer with its experts")
             port = free_port()
+            part_env = dict(os.environ if env is None else env, MAYA_POOL_BIND=SPLIT_HOST, MAYA_POOL_PEER=SPLIT_HOST)
             part_log = (str(Path(log).with_suffix("")) + ".part.log") if log else os.devnull
             self.part_log = part_log
             with open(part_log, "a", encoding="utf-8") as plog:
                 self.part = subprocess.Popen([exe, *common, "--part-from", str(k), "--part-serve", str(port)], cwd=cwd,
-                                             stdin=subprocess.DEVNULL, stdout=plog, stderr=subprocess.STDOUT, env=env,
+                                             stdin=subprocess.DEVNULL, stdout=plog, stderr=subprocess.STDOUT, env=part_env,
                                              preexec_fn=end_with_parent if os.name != "nt" else None)
             front = strip_flags(common, {"--reserve-mib": 1})
-            front = set_flag(front, "--remote-part", f"127.0.0.1:{port}")
+            front = set_flag(front, "--remote-part", f"{SPLIT_HOST}:{port}")
             front = set_flag(front, "--mmap-experts", "on")   # (its own experts all in VRAM: none copied into RAM)
             front = set_flag(front, "--prefill-chunk", "4096", keep=True)   # (measured: 1024 read slower through it)
             fenv["MAYA_MIXED_FRONT"] = str(k)
@@ -405,6 +492,77 @@ def engine_class(base, wait_gpu_release):
             self.info["mixed_gpus"] = "helper"
             print("[maya] two GPUs: on - `maya --mixed-gpus off` (or \"mixed_gpus\": false in the config) runs the "
                   "model on the AMD GPU alone", flush=True)
+
+        def _start_nemochonk_helper(self, spawn):
+            """Cross-vendor CUDA + AMD (HIP) remote helper for maya-nemochonk over POSIX /dev/shm."""
+            exe, args, cwd, log, env = spawn
+            m = self.mixed_cfg
+            helper_be = m.get("helper_backend") or ("hip" if m.get("lead_backend") == "cuda" else "cuda")
+            lead_label = "NVIDIA CUDA GPU" if helper_be == "hip" else "AMD HIP GPU"
+            helper_label = "AMD HIP GPU" if helper_be == "hip" else "NVIDIA CUDA GPU"
+            if not Path(m["exe"]).is_file():
+                raise Unavailable(f"no {helper_be.upper()} build of maya-nemochonk at {m['exe']} "
+                                  "(mixed_exe in the config names another)", False)
+            model_path = None
+            for flag in ("--model", "--gguf", "-m"):
+                if flag in args[:-1]:
+                    model_path = args[args.index(flag) + 1]
+                    break
+            if not model_path:
+                raise Unavailable("the NemoChonk config names no --model", False)
+            mtp_path = args[args.index("--mtp") + 1] if "--mtp" in args[:-1] else None
+            name = f"maya-nc-rh-{os.getpid()}-{time.time_ns()}"
+            henv = run_env_clean(env or os.environ)
+            if helper_be == "cuda":
+                henv.pop("HIP_VISIBLE_DEVICES", None)
+                henv.pop("ROCR_VISIBLE_DEVICES", None)
+                henv["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+                henv["CUDA_VISIBLE_DEVICES"] = str(m["gpu"])
+            else:
+                henv.pop("CUDA_VISIBLE_DEVICES", None)
+                henv.pop("HIP_VISIBLE_DEVICES", None)
+                henv["ROCR_VISIBLE_DEVICES"] = str(m["gpu"])
+            hargs = [m["exe"], "--backend", helper_be, "--model", model_path,
+                     "--rhelper-serve", name, "--gpus", "0"]
+            if mtp_path:
+                hargs.extend(["--mtp", mtp_path])
+            cpus = [c for c in m.get("cpus") or [] if hasattr(os, "sched_setaffinity")]
+
+            def helper_pre():
+                end_with_parent()
+                if cpus:
+                    try:
+                        os.sched_setaffinity(0, cpus)
+                    except OSError:
+                        pass
+
+            part_log = (str(Path(log).with_suffix("")) + ".helper.log") if log else os.devnull
+            self.part_log = part_log
+            with open(part_log, "a", encoding="utf-8") as plog:
+                self.part = subprocess.Popen(hargs, cwd=cwd, stdin=subprocess.DEVNULL,
+                                             stdout=plog, stderr=subprocess.STDOUT, env=henv,
+                                             preexec_fn=helper_pre)
+            lenv = run_env_clean(env or os.environ)
+            lenv["MAYA_NC_RHELPER"] = name
+            experts = m.get("experts") or "auto"
+            lenv.setdefault("MAYA_NC_RHELPER_MODE", experts)
+            print(f"[maya] two GPUs (NemoChonk): lead on {lead_label}, {helper_label} serves MoE experts "
+                  f"(mode={experts}{', CPUs ' + ','.join(map(str, cpus)) if cpus else ''}; log: {part_log})",
+                  flush=True)
+            ready = threading.Event()
+            threading.Thread(target=self._watch_load, args=(ready,), daemon=True).start()
+            try:
+                base.__init__(self, exe, list(args), cwd, log, lenv)
+            except RuntimeError as e:
+                why = f"the {helper_label}'s helper stopped while loading" if self.part.poll() is not None else str(e)
+                raise Unavailable(f"{why} (logs: {log}, {part_log})") from None
+            finally:
+                ready.set()
+            self.mixed_on = True
+            self.helper_mode = True
+            self.info["mixed_gpus"] = "helper"
+            print(f"[maya] two GPUs (NemoChonk): on - `maya --mixed-gpus off` (or \"mixed_gpus\": false in the config) "
+                  f"runs on the {lead_label} alone", flush=True)
 
         def use(self, alone: str | None):
             """Before a request (the caller holds the engine): alone (why) - the AMD GPU alone for it (the two engines

@@ -59,9 +59,10 @@ class Picker(unittest.TestCase):
             self.assertIn("experimental", rows[2][1])
             self.assertEqual([r[0] for r in rows[3:5]], [maya.Q.shown("glm", q) for q in maya.INTEL_GLM_QUANTS[1:]])
             self.assertIn("GB of files", rows[3][2])                   # (Maya-M's and Maya-L's rows, as Maya-XS's)
-            self.assertIn(maya.Q.SHOWN["deepseek"], rows[5][0])        # (DeepSeek Maya-XS last, experimental)
-            self.assertIn("experimental", rows[5][1])
-            self.assertEqual(len(rows), 6)
+            self.assertEqual(rows[5][0], maya.NEMOCHONK_SHOWN)
+            self.assertIn(maya.Q.SHOWN["deepseek"], rows[6][0])        # (DeepSeek Maya-XS last, experimental)
+            self.assertIn("experimental", rows[6][1])
+            self.assertEqual(len(rows), 7)
             self.assertEqual(default, 0)
             with patch.object(maya, "choose", return_value=1):
                 self.assertEqual(maya.choose_intel_model(args(), {}), maya.IK2)
