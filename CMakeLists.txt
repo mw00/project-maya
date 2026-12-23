@@ -904,6 +904,10 @@ if(MAYA_BUILD_TESTS)
   add_executable(ds4_marks_test tests/ds4_marks_test.cpp)
   target_link_libraries(ds4_marks_test PRIVATE maya_warnings)
   add_test(NAME ds4_marks_test COMMAND ds4_marks_test)
+  # maya-ds4's admission serialisation (MAYA_DS4_SERIAL_MIN): which reading request holds a waiter, what it reuses
+  add_executable(ds4_admit_test tests/ds4_admit_test.cpp)
+  target_link_libraries(ds4_admit_test PRIVATE maya_warnings)
+  add_test(NAME ds4_admit_test COMMAND ds4_admit_test)
   # maya-ds4's log-probabilities (GEN logprobs=): the reference, the penalties, ties, the kernel's pieces, the LP line
   add_executable(ds4_logprobs_test tests/ds4_logprobs_test.cpp)
   target_link_libraries(ds4_logprobs_test PRIVATE maya_warnings)
