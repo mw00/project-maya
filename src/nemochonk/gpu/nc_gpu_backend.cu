@@ -35382,6 +35382,53 @@ class cuda_backend final : public backend {
         }
     }
 
+    // Populates only K, V, and indexer-K rows in `kv` without running Q projections, sparse attention,
+    // or wo. Used by MTP prefill/flush when neither hidden states nor logits are needed (bit-identical KV).
+    void run_sparse_kv_store_only(LayerGpu & l, SeqGpu::KvSt & kv, Workspace & w, int64_t pos0, int T,
+                                  cudaStream_t st = 0, bool use_d_pos0 = false, int kv_mode = 1) {
+        bool fused_k = false;
+        const DevMat * kmats[3] = {&l.wk, &l.wv, &l.idx_k};
+        float *        kys[3]   = {w.k, w.v, w.idx_k_raw};
+        const int      klds[3]  = {(int) D_, (int) Vd_, (int) Id_};
+        if (T <= 8 && l.wk.type == T_BF16 && l.wv.type == T_BF16 && l.idx_k.type == T_BF16) {
+            Bf16Proj6 pt{};
+            pt.n_mats = 3;
+            pt.cum_out[0] = 0;
+            for (int i = 0; i < 3; ++i) {
+                pt.W[i]           = reinterpret_cast<const uint16_t *>(kmats[i]->d);
+                pt.y[i]           = kys[i];
+                pt.n_out[i]       = (int) kmats[i]->n_out;
+                pt.y_stride[i]    = klds[i];
+                pt.cum_out[i + 1] = pt.cum_out[i] + pt.n_out[i];
+            }
+            fused_k = try_launch_bf16_fused(w, pt, w.x, (int) E_, (int) E_, T, st);
+        }
+        if (!fused_k && launch_gemm_multi(w, w.x, (int) E_, (int) E_, T, kmats, kys, klds, 3, st)) {
+            fused_k = true;
+        }
+        if (!fused_k) {
+            launch_gemm(w, l.wk, w.x, (int) E_, w.k, (int) D_, T, false, st);
+            launch_gemm(w, l.wv, w.x, (int) E_, w.v, (int) Vd_, T, false, st);
+            launch_gemm(w, l.idx_k, w.x, (int) E_, w.idx_k_raw, (int) Id_, T, false, st);
+        }
+        launch_layernorm(w.idx_k_raw, l.idx_k_norm_w, l.idx_k_norm_b, w.idx_k_norm, (int) Id_, T, st);
+
+        const int mode = kv_mode;
+        const int idx_mode = idx_kv_mode();
+        const int64_t * d_p = use_d_pos0 ? w.d_pos0 : nullptr;
+        uint8_t * k_ram_w = kv_stream_on_ ? kv.hd_k : nullptr;
+        uint8_t * v_ram_w = kv_stream_on_ ? kv.hd_v : nullptr;
+        const int64_t kv_res = kv_stream_on_ ? kv_res_ : 0;
+        kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), (unsigned) T, 1), 32, 0, st>>>(
+            kv.k, w.k, (int) D_, mode, pos0, d_p, k_ram_w, kv_res, T);
+        kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), (unsigned) T, 1), 32, 0, st>>>(
+            kv.v, w.v, (int) Vd_, mode, pos0, d_p, v_ram_w, kv_res, T);
+        kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, st>>>(
+            kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, pos0, d_p, nullptr, 0, T);
+        NCCK(cudaGetLastError());
+        if (!use_d_pos0) { kv.n = pos0 + T; }
+    }
+
     void run_sparse_kv(LayerGpu & l, SeqGpu::KvSt & kv, Workspace & w, int64_t pos0, int T, cudaStream_t st = 0,
                        bool use_sel = false, bool use_d_pos0 = false, int kv_mode = 1) {
         const int qdim = (int) (H_ * D_);
@@ -35783,7 +35830,7 @@ class cuda_backend final : public backend {
     }
 
     void run_mtp_batch(SeqGpu & st, const int32_t * tokens, const float * embd, const float * h_in, int T,
-                       bool want_h_out, float * h_out, bool want_logits) {
+                       bool want_h_out, float * h_out, bool want_logits, bool kv_only = false) {
         if (T <= 0) { return; }
         DevCtx & d = devs_[0];
         Workspace & w = d.ws;
@@ -35892,6 +35939,13 @@ class cuda_backend final : public backend {
         NCCK(cudaGetLastError());
         launch_gemm(w, mtp_layer_.nextn_eh_proj, w.qkv, (int) (2 * E_), w.final_mixed, (int) E_, T, false, st0);
         launch_rmsnorm(w.final_mixed, mtp_layer_.attn_norm, w.x, (int) E_, T, st0);
+        static const int mtp_kv_only_env = env_flag("MAYA_NC_MTP_KV_ONLY");
+        if (kv_only && !want_h_out && !want_logits && mtp_kv_only_env == 1) {
+            // MTP is a single sparse-MQA layer: during prefill/flush only st.mtp_kv is persisted,
+            // so sparse attention output and the 512-expert MoE FFN are dead work.
+            run_sparse_kv_store_only(mtp_layer_, st.mtp_kv, w, st.mtp_kv.n, T, st0, false, st.kv_mode);
+            return;
+        }
         int helper_slot = -1;
         int rhelper_slot = -1;
         uint64_t rhelper_seq = 0;
@@ -36041,28 +36095,40 @@ class cuda_backend final : public backend {
             }
             launch_gemm(w, mtp_layer_.nextn_eh_proj, w.qkv, (int) (2 * E_), w.final_mixed, (int) E_, T, false, sst);
             launch_rmsnorm(w.final_mixed, mtp_layer_.attn_norm, w.x, (int) E_, T, sst);
+            static const int mtp_kv_only_env = env_flag("MAYA_NC_MTP_KV_ONLY");
+            if (!want_h_out && !want_logits && !use_flag_sync && mtp_kv_only_env == 1) {
+                run_sparse_kv_store_only(mtp_layer_, st.mtp_kv, w, pos0, T, sst, use_d_pos0, st.kv_mode);
+                NCCK(cudaGetLastError());
+                return;
+            }
+            // Only the final token (T - 1) feeds st.draft_h / lm_head; earlier tokens in a fused
+            // catch-up batch only need their KV rows stored by run_sparse_kv, so slice FFN to T=1.
+            const bool ffn_last_only = (!use_flag_sync && !mtp_layer_.has_rhelper && T > 1 && mtp_kv_only_env == 1);
+            const int ffn_T = ffn_last_only ? 1 : T;
+            float * fm_ffn = ffn_last_only ? (w.final_mixed + (size_t) (T - 1) * E_) : w.final_mixed;
+            const float * mix_ffn = ffn_last_only ? (w.mixer + (size_t) (T - 1) * E_) : w.mixer;
             if (mtp_layer_.ffn == ffn_kind::moe) {
-                launch_rmsnorm(w.final_mixed, mtp_layer_.ffn_pre_exp_norm, w.shortcut, (int) E_, T, sst);
+                launch_rmsnorm(fm_ffn, mtp_layer_.ffn_pre_exp_norm, w.shortcut, (int) E_, ffn_T, sst);
                 if (use_flag_sync && mtp_layer_.has_helper) {
                     dispatch_moe_router_and_helper(mtp_layer_, w, T, 0, sst, /*use_flag_sync=*/true, /*lead_only_capture=*/true);
                 }
             }
             run_sparse_kv(mtp_layer_, st.mtp_kv, w, pos0, T, sst, use_sel != 0, use_d_pos0, st.kv_mode);
-            add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, sst>>>(w.final_mixed, w.mixer, T * (int) E_);
+            add_kernel<<<grid_for(ffn_T * (int) E_, 256), 256, 0, sst>>>(fm_ffn, mix_ffn, ffn_T * (int) E_);
             if (mtp_layer_.ffn != ffn_kind::none) {
-                launch_rmsnorm(w.final_mixed, mtp_layer_.ffn_norm, w.ffn_in, (int) E_, T, sst);
+                launch_rmsnorm(fm_ffn, mtp_layer_.ffn_norm, w.ffn_in, (int) E_, ffn_T, sst);
                 if (mtp_layer_.ffn == ffn_kind::dense) {
-                    launch_gemm(w, mtp_layer_.ffn_up, w.ffn_in, (int) E_, w.buf_a, (int) mtp_layer_.ffn_width, T, false, sst, /*relu2=*/true);
-                    launch_gemm(w, mtp_layer_.ffn_down, w.buf_a, (int) mtp_layer_.ffn_width, w.ffn_out, (int) E_, T, false, sst);
+                    launch_gemm(w, mtp_layer_.ffn_up, w.ffn_in, (int) E_, w.buf_a, (int) mtp_layer_.ffn_width, ffn_T, false, sst, /*relu2=*/true);
+                    launch_gemm(w, mtp_layer_.ffn_down, w.buf_a, (int) mtp_layer_.ffn_width, w.ffn_out, (int) E_, ffn_T, false, sst);
                 } else if (use_flag_sync && mtp_layer_.has_helper) {
                     finish_helper_moe(mtp_layer_, w, T, 0, sst, /*combine_add=*/true, /*use_flag_sync=*/true);
                 } else {
-                    run_moe(mtp_layer_, w, T, sst);
+                    run_moe(mtp_layer_, w, ffn_T, sst);
                 }
-                add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, sst>>>(w.final_mixed, w.ffn_out, T * (int) E_);
+                add_kernel<<<grid_for(ffn_T * (int) E_, 256), 256, 0, sst>>>(fm_ffn, w.ffn_out, ffn_T * (int) E_);
             }
-            launch_rmsnorm(w.final_mixed, mtp_layer_.nextn_norm, w.hidden, (int) E_, T, sst);
-            const float * last_h_src = w.hidden + (size_t) (T - 1) * E_;
+            launch_rmsnorm(fm_ffn, mtp_layer_.nextn_norm, w.hidden, (int) E_, ffn_T, sst);
+            const float * last_h_src = ffn_last_only ? w.hidden : (w.hidden + (size_t) (T - 1) * E_);
             if (want_h_out) {
                 NCCK(cudaMemcpyAsync(st.draft_h, last_h_src, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, sst));
             }
@@ -36322,7 +36388,7 @@ class cuda_backend final : public backend {
                 NCCK(cudaStreamSynchronize(st0));
             }
         } else {
-            run_mtp_batch(st, tokens, nullptr, h_in, T, false, nullptr, false);
+            run_mtp_batch(st, tokens, nullptr, h_in, T, false, nullptr, false, /*kv_only=*/(!want_h_out && !want_logits));
             const float * last_h_src = w.hidden + (size_t) (T - 1) * E_;
             if (want_h_out) {
                 NCCK(cudaMemcpyAsync(st.draft_h, last_h_src, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, st0));
@@ -40075,7 +40141,7 @@ class cuda_backend final : public backend {
                         NCCK(cudaMemcpyAsync(d.ws.streams, d.ws.hidden, (size_t) (T - 1) * E_ * sizeof(float),
                                              cudaMemcpyDeviceToDevice, mtp_eager_st));
                         run_mtp_batch(st, tokens ? tokens + 1 : nullptr, embd ? embd + E_ : nullptr,
-                                      d.ws.streams, T - 1, false, nullptr, false);
+                                      d.ws.streams, T - 1, false, nullptr, false, /*kv_only=*/true);
                         ran_eager_mtp = true;
                     }
                 } else {
@@ -40086,7 +40152,7 @@ class cuda_backend final : public backend {
                         NCCK(cudaMemcpyAsync(d.ws.streams + E_, d.ws.hidden, (size_t) (T - 1) * E_ * sizeof(float),
                                              cudaMemcpyDeviceToDevice, mtp_eager_st));
                     }
-                    run_mtp_batch(st, tokens, embd, d.ws.streams, T, false, nullptr, false);
+                    run_mtp_batch(st, tokens, embd, d.ws.streams, T, false, nullptr, false, /*kv_only=*/true);
                     ran_eager_mtp = true;
                 }
             }
