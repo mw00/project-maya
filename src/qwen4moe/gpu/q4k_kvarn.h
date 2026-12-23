@@ -47,7 +47,8 @@ Q4_DEV float ratio(const q4_item & it, const float * values) {
 // first row (stride in FP16 elements). Output must be 4-byte aligned.
 // Each logical group of 32 lanes owns eight rows throughout the fit.
 // The transformed tile stays in registers. Only partial moments cross groups.
-Q4_DEV void seal(const q4_item & it, unsigned char * lds, const uint16_t * input, int stride,
+template<class Input>
+Q4_DEV void seal_indexed(const q4_item & it, unsigned char * lds, Input input, int stride,
                  uint8_t * tile, int bits, int passes) {
     const int t = it.tid(), lane = t % 32, group = t / 32;
     constexpr int groups = seal_threads / 32;
@@ -205,6 +206,11 @@ Q4_DEV void seal(const q4_item & it, unsigned char * lds, const uint16_t * input
             }
         }
     }
+}
+
+Q4_DEV void seal(const q4_item & it, unsigned char * lds, const uint16_t * input, int stride,
+                 uint8_t * tile, int bits, int passes) {
+    seal_indexed(it, lds, input, stride, tile, bits, passes);
 }
 
 }  // namespace q4::kvarn

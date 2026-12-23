@@ -2,8 +2,7 @@
 # Project Maya - nemochonk
 #
 # Build of maya-nemochonk, the NemoChonk (Mistral 5 Nano 95B-A7B Preview) engine (src/nemochonk). Modeled on
-# cmake/qwen4moe.cmake. The engine is self-contained: it links no other Maya library and includes no header from
-# outside src/nemochonk.
+# cmake/qwen4moe.cmake. The CUDA KVarN kernels include shared headers from src/qwen4moe.
 
 option(MAYA_NEMOCHONK "Build maya-nemochonk (the NemoChonk engine)" ON)
 
