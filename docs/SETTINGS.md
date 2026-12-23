@@ -3503,3 +3503,11 @@ fullest. This setting picks another one. Nothing changes while it is unset.
 | Variable | Default | What it does |
 |---|---|---|
 | `MAYA_NC_VISION_GPU` | unset (the first GPU of `--gpus`) | `N`: run the vision tower on CUDA device `N` (numbered as in `--gpus`). The load line `vision mmproj ... (on-demand GPU N, 0 MiB resident)` shows the choice; a value that is not a number, or a GPU outside `--gpus`, is ignored with a log line. No effect with `--vision-cpu` or the CPU backend. |
+
+## NemoChonk Nano: SSD-tier prefill acceleration (`MAYA_NC_SSD_*`)
+
+| Setting | Default | What it does |
+|---|---|---|
+| `MAYA_NC_SSD_THREADS` | `min(max(8, cores), 12)` on Windows, `min(cores, 8)` on POSIX | Number of persistent worker threads in `nc::tiers::SsdIoPool` (`1..32`) used for offset-sorted parallel SSD expert reads |
+| `MAYA_NC_SSD_HOST_MOE=1` | `0` (off) | Opt-in prefill path (`T >= 32`, single-NUMA host pool) that routes already-staged tier-2 SSD experts in `ssd_ring_up_h` through the host CPU/hybrid MoE lane instead of reading mapped host memory over PCIe inside grouped GPU WMMA kernels |
+| `MAYA_NC_SSD_PREFETCH=1` | `0` (off) | Opt-in double-buffered asynchronous layer `L+1` SSD expert prefetch for single-GPU non-TP prefills (`T >= 256`). Sizes the SSD staging ring into two disjoint half-banks (up to `768` slots) so layer `L+1` reads from NVMe while GPU/CPU compute layer `L` |

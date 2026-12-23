@@ -322,6 +322,16 @@
    "status": "n/a: maya-nemochonk's own on-demand vision tower (an opt-in)"
   },
   {
+   "id": "nc-ssd-prefill",
+   "feature": "NemoChonk Nano SSD-tier prefill acceleration (MAYA_NC_SSD_THREADS, MAYA_NC_SSD_HOST_MOE, MAYA_NC_SSD_PREFETCH)",
+   "covers": [
+    "setting:MAYA_NC_SSD_THREADS",
+    "setting:MAYA_NC_SSD_HOST_MOE",
+    "setting:MAYA_NC_SSD_PREFETCH"
+   ],
+   "status": "n/a: maya-nemochonk's own SSD-tier expert staging and opt-in prefill acceleration"
+  },
+  {
    "id": "kv-spill",
    "feature": "The K/V spilled to disk (--kv-spill, --kv-spill-dir)",
    "covers": [
