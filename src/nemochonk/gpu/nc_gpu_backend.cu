@@ -22,6 +22,8 @@
 #include "gpu/nc_rhelper.h"
 
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <ostream>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -23125,6 +23127,23 @@ class cuda_backend final : public backend {
 
             const int rids_slots = std::max<int>(batch_max_, pre_hip_batch_max) * (int) std::max<uint32_t>(1, k_);
             int ssd_slots  = std::min<int>(rids_slots, (int) std::max<uint32_t>(1, n_exp_));
+            if (!use_vram_stage_ && !mixed_helper_ && !tp_ && devs_.size() == 1 &&
+                env_flag("MAYA_NC_SSD_PREFETCH") == 1 && n_exp_ >= 256 &&
+                total_offload_bytes > ram_exp_rem && max_exp_pair_bytes > 0) {
+                const uint64_t avg_off_per_layer =
+                    (n_offload_layers > 0) ? ((total_offload_exps + n_offload_layers - 1u) / n_offload_layers) : n_exp_;
+                const uint64_t avg_ram_per_layer =
+                    (n_offload_layers > 0 && ram_exp_rem > 0) ? (ram_exp_rem / (n_offload_layers * max_exp_pair_bytes)) : 0u;
+                const uint64_t est_ssd_per_layer =
+                    (avg_off_per_layer > avg_ram_per_layer) ? (avg_off_per_layer - avg_ram_per_layer) : 0u;
+                const uint64_t max_pf_slots = std::min<uint64_t>(768u, 2u * (uint64_t) n_exp_);
+                const int want_pf_slots = (int) std::min<uint64_t>(
+                    max_pf_slots, std::max<uint64_t>(2u * (est_ssd_per_layer + 16u), (uint64_t) ssd_slots));
+                const uint64_t extra_bytes = (uint64_t) std::max(0, want_pf_slots - ssd_slots) * max_exp_pair_bytes;
+                if (want_pf_slots > ssd_slots && (ram_exp_rem == 0 || extra_bytes <= ram_exp_rem / 3u || want_pf_slots <= 640)) {
+                    ssd_slots = want_pf_slots;
+                }
+            }
 #if defined(MAYA_USE_HIP)
             if (want_sdma_slots > 0) {
                 ssd_slots = std::max<int>(ssd_slots, 2 * want_sdma_slots);
@@ -25749,6 +25768,7 @@ class cuda_backend final : public backend {
     }
 
     ~cuda_backend() override {
+        shutdown_ssd_prefetch();
         if (mixed_helper_ && !profile_path_.empty() && counters_.expert_lookups > 0 &&
             env_flag("MAYA_NC_PROFILE_READONLY") != 1) {
             save_expert_profile();
@@ -27982,6 +28002,27 @@ class cuda_backend final : public backend {
     std::vector<uint64_t> exp_counts_;
     std::string profile_out_path_;
     uint64_t ssd_lookups_ = 0, ssd_hits_ = 0;
+    struct SsdPrefetchState {
+        std::mutex                     mu;
+        std::condition_variable        cv_req;
+        std::condition_variable        cv_done;
+        std::thread                    worker;
+        bool                           started = false;
+        bool                           stop = false;
+        bool                           busy = false;
+        bool                           drop_mmap = false;
+        int32_t                        target_layer = -1;
+        int                            target_bank = -1;
+        std::vector<int32_t>           staged_eids;
+        std::vector<int32_t>           staged_slots;
+        std::vector<tiers::SsdCopyJob> jobs;
+        std::exception_ptr             err;
+        cudaEvent_t                    ev_bank_done[2] = {nullptr, nullptr};
+        bool                           bank_used[2] = {false, false};
+        int                            next_bank = 0;
+        int                            active_layer_bank = -1;
+        int32_t                        active_layer_idx = -1;
+    } ssd_pf_;
     uint64_t flow_moe_calls_ = 0, flow_vram_exps_ = 0, flow_cpu_exps_ = 0, flow_staged_exps_ = 0, flow_skipped_exps_ = 0;
     std::vector<int> layer_dev_;
     std::vector<int32_t> live_;
@@ -30958,6 +30999,234 @@ class cuda_backend final : public backend {
     }
 
   private:
+    void ensure_ssd_prefetch_worker() {
+        if (!ssd_pf_.ev_bank_done[0] && !devs_.empty()) {
+            cudaSetDevice(devs_[0].runtime);
+            NCCK(cudaEventCreateWithFlags(&ssd_pf_.ev_bank_done[0], cudaEventDisableTiming));
+            NCCK(cudaEventCreateWithFlags(&ssd_pf_.ev_bank_done[1], cudaEventDisableTiming));
+        }
+        if (ssd_pf_.started) { return; }
+        ssd_pf_.started = true;
+        ssd_pf_.worker = std::thread([this]() {
+            for (;;) {
+                {
+                    std::unique_lock<std::mutex> lk(ssd_pf_.mu);
+                    ssd_pf_.cv_req.wait(lk, [&]() { return ssd_pf_.stop || ssd_pf_.busy; });
+                    if (ssd_pf_.stop) { return; }
+                }
+                std::exception_ptr ep;
+                try {
+                    tiers::run_ssd_jobs(ssd_pf_.jobs, ssd_pf_.drop_mmap);
+                } catch (...) {
+                    ep = std::current_exception();
+                }
+                {
+                    std::lock_guard<std::mutex> lk(ssd_pf_.mu);
+                    ssd_pf_.err  = ep;
+                    ssd_pf_.busy = false;
+                }
+                ssd_pf_.cv_done.notify_one();
+            }
+        });
+    }
+
+    void shutdown_ssd_prefetch() {
+        if (ssd_pf_.started) {
+            {
+                std::unique_lock<std::mutex> lk(ssd_pf_.mu);
+                ssd_pf_.cv_done.wait(lk, [&]() { return !ssd_pf_.busy; });
+                ssd_pf_.stop = true;
+            }
+            ssd_pf_.cv_req.notify_one();
+            if (ssd_pf_.worker.joinable()) { ssd_pf_.worker.join(); }
+            ssd_pf_.started = false;
+            ssd_pf_.stop = false;
+        }
+        if (!devs_.empty()) {
+            cudaSetDevice(devs_[0].runtime);
+            for (int b = 0; b < 2; ++b) {
+                if (ssd_pf_.ev_bank_done[b]) {
+                    (void) cudaEventDestroy(ssd_pf_.ev_bank_done[b]);
+                    ssd_pf_.ev_bank_done[b] = nullptr;
+                }
+                ssd_pf_.bank_used[b] = false;
+            }
+        }
+        ssd_pf_.target_layer = -1;
+        ssd_pf_.target_bank = -1;
+        ssd_pf_.active_layer_idx = -1;
+        ssd_pf_.active_layer_bank = -1;
+    }
+
+    uint32_t find_next_ssd_layer(uint32_t start_il) const {
+        for (uint32_t il = start_il; il < n_layer_; ++il) {
+            if (layers_[il].ffn == ffn_kind::moe && layers_[il].has_ssd) { return il; }
+        }
+        return n_layer_;
+    }
+
+    bool can_async_ssd_prefetch(const LayerGpu & nl, int T) const {
+        static const bool en = (env_flag("MAYA_NC_SSD_PREFETCH") == 1);
+        if (!en || tp_ || mixed_helper_ || devs_.size() != 1 || T < 256 || !nl.has_ssd || nl.di != 0) {
+            return false;
+        }
+        const DevCtx & d = devs_[0];
+        if (!d.ssd_ring_up_h || d.ssd_ring_slots < 2) { return false; }
+        int n_ssd = 0;
+        for (uint32_t e = 0; e < n_exp_; ++e) {
+            if (nl.exp_tier[e] == 2u) { ++n_ssd; }
+        }
+        return n_ssd > 0 && n_ssd <= (d.ssd_ring_slots / 2);
+    }
+
+    void start_ssd_prefetch_layer(uint32_t next_il, int T, cudaStream_t st) {
+        if (next_il >= n_layer_ || ssd_pf_.target_layer >= 0 || ssd_pf_.busy) { return; }
+        LayerGpu & nl = layers_[next_il];
+        if (!can_async_ssd_prefetch(nl, T)) { return; }
+        ensure_ssd_prefetch_worker();
+        DevCtx & d = devs_[0];
+        int bank = ssd_pf_.next_bank;
+        if (bank == ssd_pf_.active_layer_bank) { bank ^= 1; }
+        const int half = d.ssd_ring_slots / 2;
+        const int slot_base = bank * half;
+        bool synced_bank = false;
+        if (ssd_pf_.bank_used[bank]) {
+            NCCK(cudaEventSynchronize(ssd_pf_.ev_bank_done[bank]));
+            ssd_pf_.bank_used[bank] = false;
+            synced_bank = true;
+        }
+        std::vector<uint32_t> dirty_layers;
+        auto mark_dirty = [&](uint32_t li) {
+            if (std::find(dirty_layers.begin(), dirty_layers.end(), li) == dirty_layers.end()) {
+                dirty_layers.push_back(li);
+            }
+        };
+        // Clear all existing owners in the target half-bank so no stale pointer can alias.
+        bool evicted_untracked = false;
+        for (int s = slot_base; s < slot_base + half; ++s) {
+            const int64_t old = d.ssd_slot_owner[(size_t) s];
+            if (old >= 0) {
+                const uint32_t oil = (uint32_t) (old >> 20);
+                const uint32_t oe  = (uint32_t) (old & 0xfffffu);
+                LayerGpu & ol = (oil == n_layer_) ? mtp_layer_ : layers_[oil];
+                ol.ssd_slot[oe] = -1;
+                ol.up_ptrs_h[oe] = nullptr;
+                ol.dn_ptrs_h[oe] = nullptr;
+                d.ssd_slot_owner[(size_t) s] = -1;
+                mark_dirty(oil);
+                if (!synced_bank) { evicted_untracked = true; }
+            }
+        }
+        if (evicted_untracked) {
+            NCCK(cudaStreamSynchronize(st));
+        }
+        ssd_pf_.staged_eids.clear();
+        ssd_pf_.staged_slots.clear();
+        ssd_pf_.jobs.clear();
+        int idx = 0;
+        for (uint32_t e = 0; e < n_exp_; ++e) {
+            if (nl.exp_tier[e] != 2u) { continue; }
+            if (nl.ssd_slot[e] >= 0) {
+                const int32_t old_sl = nl.ssd_slot[e];
+                if (old_sl < (int32_t) d.ssd_slot_owner.size() &&
+                    d.ssd_slot_owner[(size_t) old_sl] == (((int64_t) nl.layer_idx << 20) | (int64_t) e)) {
+                    d.ssd_slot_owner[(size_t) old_sl] = -1;
+                }
+                nl.ssd_slot[e] = -1;
+                nl.up_ptrs_h[e] = nullptr;
+                nl.dn_ptrs_h[e] = nullptr;
+                mark_dirty(nl.layer_idx);
+            }
+            const int slot = slot_base + idx++;
+            ssd_pf_.staged_eids.push_back((int32_t) e);
+            ssd_pf_.staged_slots.push_back(slot);
+            ssd_pf_.jobs.push_back({d.ssd_ring_up_h + (size_t) slot * d.ssd_ring_up_stride,
+                                    nl.h_up_src + (size_t) e * nl.up_stride,
+                                    nl.up_df, nl.up_file_off + (uint64_t) e * nl.up_stride, (size_t) nl.up_stride});
+            ssd_pf_.jobs.push_back({d.ssd_ring_dn_h + (size_t) slot * d.ssd_ring_dn_stride,
+                                    nl.h_dn_src + (size_t) e * nl.dn_stride,
+                                    nl.dn_df, nl.dn_file_off + (uint64_t) e * nl.dn_stride, (size_t) nl.dn_stride});
+        }
+        if (!dirty_layers.empty()) {
+            const size_t tbytes = (size_t) n_exp_ * sizeof(const uint8_t *);
+            for (uint32_t li : dirty_layers) {
+                LayerGpu & dl = (li == n_layer_) ? mtp_layer_ : layers_[li];
+                NCCK(cudaMemcpyAsync(const_cast<const uint8_t **>(dl.up_table_d), dl.up_ptrs_h.data(), tbytes,
+                                     cudaMemcpyHostToDevice, st));
+                NCCK(cudaMemcpyAsync(const_cast<const uint8_t **>(dl.dn_table_d), dl.dn_ptrs_h.data(), tbytes,
+                                     cudaMemcpyHostToDevice, st));
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(ssd_pf_.mu);
+            ssd_pf_.target_layer = (int32_t) next_il;
+            ssd_pf_.target_bank  = bank;
+            ssd_pf_.drop_mmap    = direct_io_ok_ && host_regs_.regions.empty();
+            ssd_pf_.next_bank    = bank ^ 1;
+            ssd_pf_.err          = nullptr;
+            ssd_pf_.busy         = true;
+        }
+        ssd_pf_.cv_req.notify_one();
+    }
+
+    void finish_ssd_prefetch(uint32_t expected_il, cudaStream_t st, bool commit_tables) {
+        if (ssd_pf_.target_layer < 0 && !ssd_pf_.busy) { return; }
+        std::exception_ptr ep;
+        {
+            std::unique_lock<std::mutex> lk(ssd_pf_.mu);
+            ssd_pf_.cv_done.wait(lk, [&]() { return !ssd_pf_.busy; });
+            ep = ssd_pf_.err;
+            ssd_pf_.err = nullptr;
+        }
+        const int32_t tl_idx = ssd_pf_.target_layer;
+        const int     tbank  = ssd_pf_.target_bank;
+        ssd_pf_.target_layer = -1;
+        ssd_pf_.target_bank  = -1;
+        if (ep) {
+            ssd_pf_.staged_eids.clear();
+            ssd_pf_.staged_slots.clear();
+            ssd_pf_.jobs.clear();
+            std::rethrow_exception(ep);
+        }
+        if (tl_idx >= 0 && (uint32_t) tl_idx < n_layer_) {
+            DevCtx & d = devs_[0];
+            LayerGpu & tl = layers_[(size_t) tl_idx];
+            for (size_t i = 0; i < ssd_pf_.staged_eids.size(); ++i) {
+                const int32_t eid  = ssd_pf_.staged_eids[i];
+                const int32_t slot = ssd_pf_.staged_slots[i];
+                tl.ssd_slot[(size_t) eid] = slot;
+                d.ssd_slot_owner[(size_t) slot] = ((int64_t) tl.layer_idx << 20) | (int64_t) eid;
+                d.ssd_slot_used[(size_t) slot] = d.ssd_calls;
+                tl.up_ptrs_h[(size_t) eid] = d.ssd_ring_up_d + (size_t) slot * d.ssd_ring_up_stride;
+                tl.dn_ptrs_h[(size_t) eid] = d.ssd_ring_dn_d + (size_t) slot * d.ssd_ring_dn_stride;
+            }
+            if (commit_tables) {
+                const size_t tbytes = (size_t) n_exp_ * sizeof(const uint8_t *);
+                NCCK(cudaMemcpyAsync(const_cast<const uint8_t **>(tl.up_table_d), tl.up_ptrs_h.data(), tbytes,
+                                     cudaMemcpyHostToDevice, st));
+                NCCK(cudaMemcpyAsync(const_cast<const uint8_t **>(tl.dn_table_d), tl.dn_ptrs_h.data(), tbytes,
+                                     cudaMemcpyHostToDevice, st));
+            }
+            if (expected_il == (uint32_t) tl_idx) {
+                ssd_pf_.active_layer_idx  = tl_idx;
+                ssd_pf_.active_layer_bank = tbank;
+            }
+        }
+        ssd_pf_.staged_eids.clear();
+        ssd_pf_.staged_slots.clear();
+        ssd_pf_.jobs.clear();
+    }
+
+    void mark_ssd_bank_done(uint32_t layer_idx, cudaStream_t st) {
+        if (ssd_pf_.active_layer_idx == (int32_t) layer_idx && ssd_pf_.active_layer_bank >= 0) {
+            const int bank = ssd_pf_.active_layer_bank;
+            NCCK(cudaEventRecord(ssd_pf_.ev_bank_done[bank], st));
+            ssd_pf_.bank_used[bank] = true;
+            ssd_pf_.active_layer_idx = -1;
+            ssd_pf_.active_layer_bank = -1;
+        }
+    }
+
     void stage_ssd_experts_if_needed(LayerGpu & l, Workspace & w, int T, cudaStream_t st) {
         if (!l.has_ssd) { return; }
         DevCtx & d = devs_[(size_t) l.di];
@@ -30965,6 +31234,11 @@ class cuda_backend final : public backend {
         if ((int) h_rids_.size() < n_sel) { h_rids_.resize((size_t) n_sel); }
         NCCK(cudaMemcpyAsync(h_rids_.data(), w.router_ids, (size_t) n_sel * sizeof(int32_t),
                              cudaMemcpyDeviceToHost, st));
+        if (ssd_pf_.target_layer == (int32_t) l.layer_idx) {
+            finish_ssd_prefetch(l.layer_idx, st, /*commit_tables=*/true);
+        } else if (ssd_pf_.target_layer >= 0 || ssd_pf_.busy) {
+            finish_ssd_prefetch(UINT32_MAX, st, /*commit_tables=*/true);
+        }
         NCCK(cudaStreamSynchronize(st));
         if (!exp_counts_.empty()) {
             const size_t cbase = (size_t) l.layer_idx * (size_t) n_exp_;
@@ -31354,6 +31628,7 @@ class cuda_backend final : public backend {
             add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, st>>>(w.ffn_out, w.routed_out, T * (int) E_);
             NCCK(cudaGetLastError());
         }
+        mark_ssd_bank_done(l.layer_idx, st);
     }
 
     bool can_cpu_moe_here(const LayerGpu & l, int T) const {
@@ -33375,6 +33650,9 @@ class cuda_backend final : public backend {
             (L_ % 32) == 0 && (Fx_ % 32) == 0 && (cpu_moe_max_t_ <= 0 || T <= cpu_moe_max_t_)) {
             if (!prefill_early) {
                 stage_ssd_experts_if_needed(l, w, T, st);
+                if (l.has_ssd && T >= 256 && l.layer_idx < n_layer_) {
+                    start_ssd_prefetch_layer(find_next_ssd_layer(l.layer_idx + 1u), T, st);
+                }
                 if (!fused_rl) {
                     const bool reuse_sc = has_prepped_bf16(w, w.shortcut, T, (int) E_) ||
                                           (T > 8 && l.ffn_gate_inp.type == l.ffn_latent_down.type &&
@@ -33525,7 +33803,15 @@ class cuda_backend final : public backend {
             NCCK(cudaEventSynchronize(d.ev_pack));
 #endif
 
-            // 3. Bucket pairs into GPU-side (tier 0 VRAM + tier 2 staged SSD) vs CPU-side (tier 1 RAM) (zero heap allocs)
+            // 3. Bucket pairs into GPU-side (tier 0 VRAM + default tier 2) vs host-side (tier 1 RAM + opt-in
+            //    prefill tier 2 already staged in d.ssd_ring_up_h, avoiding zero-copy PCIe reads inside WMMA).
+            static const bool ssd_host_moe_en = (env_flag("MAYA_NC_SSD_HOST_MOE") == 1);
+            const bool host_ssd = ssd_host_moe_en && l.has_ssd && (nh == 1) && (T >= 32) &&
+                                  (d.ssd_ring_up_h != nullptr) && (d.ssd_ring_dn_h != nullptr);
+            auto is_host_exp = [&](int32_t eid) -> bool {
+                const uint8_t tr = l.exp_tier[(size_t) eid];
+                return (tr == 1u) || (host_ssd && tr == 2u && l.ssd_slot[(size_t) eid] >= 0);
+            };
             if (moe_g_cnt_.size() < (size_t) n_exp_) {
                 moe_g_cnt_.resize((size_t) n_exp_);
                 moe_c_cnt_.resize((size_t) n_exp_);
@@ -33537,8 +33823,8 @@ class cuda_backend final : public backend {
             for (int p = 0; p < n_pairs; ++p) {
                 const int32_t eid = h_moe_ids_[p];
                 if (eid < 0 || (uint32_t) eid >= n_exp_) { continue; }
-                if (l.exp_tier[(size_t) eid] == 1) { ++moe_c_cnt_[(size_t) eid]; }
-                else                               { ++moe_g_cnt_[(size_t) eid]; }
+                if (is_host_exp(eid)) { ++moe_c_cnt_[(size_t) eid]; }
+                else                  { ++moe_g_cnt_[(size_t) eid]; }
             }
             int32_t n_gpu_u = 0, n_cpu_u = 0, n_stage_u = 0;
             int32_t g_tot = 0, c_tot = 0, s_tot = 0;
@@ -33561,8 +33847,8 @@ class cuda_backend final : public backend {
                     moe_ram_eids_.push_back((int32_t) e);
                 }
             }
-            // Adaptive hybrid GPU+CPU split for prefill (T >= 128): stream heaviest RAM experts via double-buffered
-            // PCIe DMA -> GPU WMMA Tensor Cores in parallel while CPU INT8 lane computes the remaining lighter experts!
+            // Adaptive hybrid GPU+CPU split for prefill (T >= 128): stream heaviest RAM/staged-SSD experts via
+            // double-buffered PCIe DMA -> GPU WMMA Tensor Cores in parallel while CPU INT8 lane computes the rest!
             if (moe_is_staged_.size() < (size_t) n_exp_) { moe_is_staged_.resize((size_t) n_exp_, 0); }
             std::memset(moe_is_staged_.data(), 0, (size_t) n_exp_);
             moe_stage_rslots_.clear();
@@ -33587,15 +33873,23 @@ class cuda_backend final : public backend {
                 for (size_t idx = 0; idx < moe_ram_eids_.size(); ++idx) {
                     moe_ram_cnts_[idx] = moe_c_cnt_[(size_t) moe_ram_eids_[idx]];
                 }
-                const int best_k = nc::pick_prefill_stage_count(
+                int best_k = nc::pick_prefill_stage_count(
                     moe_ram_cnts_.data(), (int) moe_ram_cnts_.size(), 2, l.prefill_stage_cost, prefill_early, T);
+                if (host_ssd) {
+                    // Cap staged count to one full ring pass so adding SSD experts never wraps the staging ring.
+                    best_k = std::min(best_k, std::max(2, d.stage_banks) * DevCtx::kStageBatch);
+                }
                 if (best_k >= 2) {
                     n_stage_u = best_k;
                     moe_stage_off_.push_back(0);
                     for (int i = 0; i < n_stage_u; ++i) {
                         const int32_t e = moe_ram_eids_[(size_t) i];
                         moe_is_staged_[(size_t) e] = 1;
-                        moe_stage_rslots_.push_back(l.ram_slot_of[(size_t) e]);
+                        if (l.exp_tier[(size_t) e] == 1u) {
+                            moe_stage_rslots_.push_back(l.ram_slot_of[(size_t) e]);
+                        } else {
+                            moe_stage_rslots_.push_back(-1 - l.ssd_slot[(size_t) e]);
+                        }
                         moe_c_pos_[(size_t) e] = s_tot;
                         s_tot += moe_c_cnt_[(size_t) e];
                         moe_stage_off_.push_back(s_tot);
@@ -33605,10 +33899,16 @@ class cuda_backend final : public backend {
 #endif
             for (size_t i = (size_t) n_stage_u; i < moe_ram_eids_.size(); ++i) {
                 const int32_t e = moe_ram_eids_[i];
-                const int32_t rslot = l.ram_slot_of[(size_t) e];
-                for (int X = 0; X < nh; ++X) {
-                    moe_c_up_ptrs_[X].push_back(l.up_ram_parts[X] + (size_t) rslot * (size_t) l.up_part_stride);
-                    moe_c_dn_ptrs_[X].push_back(l.dn_ram_parts[X] + (size_t) rslot * (size_t) l.dn_part_stride);
+                if (l.exp_tier[(size_t) e] == 1u) {
+                    const int32_t rslot = l.ram_slot_of[(size_t) e];
+                    for (int X = 0; X < nh; ++X) {
+                        moe_c_up_ptrs_[X].push_back(l.up_ram_parts[X] + (size_t) rslot * (size_t) l.up_part_stride);
+                        moe_c_dn_ptrs_[X].push_back(l.dn_ram_parts[X] + (size_t) rslot * (size_t) l.dn_part_stride);
+                    }
+                } else {
+                    const int32_t sslot = l.ssd_slot[(size_t) e];
+                    moe_c_up_ptrs_[0].push_back(d.ssd_ring_up_h + (size_t) sslot * d.ssd_ring_up_stride);
+                    moe_c_dn_ptrs_[0].push_back(d.ssd_ring_dn_h + (size_t) sslot * d.ssd_ring_dn_stride);
                 }
                 moe_c_pos_[(size_t) e] = c_tot;
                 c_tot += moe_c_cnt_[(size_t) e];
@@ -33622,7 +33922,7 @@ class cuda_backend final : public backend {
             for (int p = 0; p < n_pairs; ++p) {
                 const int32_t eid = h_moe_ids_[p];
                 if (eid < 0 || (uint32_t) eid >= n_exp_) { continue; }
-                if (l.exp_tier[(size_t) eid] == 1) {
+                if (is_host_exp(eid)) {
                     if (moe_is_staged_[(size_t) eid]) {
                         h_stage_pairs_[moe_c_pos_[(size_t) eid]++] = p;
                     } else {
@@ -33858,13 +34158,19 @@ class cuda_backend final : public backend {
                     const int32_t rslot = moe_stage_rslots_[(size_t) (b + i)];
                     uint8_t * dst_up = h_stage_up_[bank] + (size_t) i * (size_t) l.up_stride;
                     uint8_t * dst_dn = h_stage_dn_[bank] + (size_t) i * (size_t) l.dn_stride;
-                    for (int X = 0; X < nh; ++X) {
-                        std::memcpy(dst_up + (size_t) X * (size_t) l.up_part_stride,
-                                    l.up_ram_parts[X] + (size_t) rslot * (size_t) l.up_part_stride,
-                                    (size_t) l.up_part_stride);
-                        std::memcpy(dst_dn + (size_t) X * (size_t) l.dn_part_stride,
-                                    l.dn_ram_parts[X] + (size_t) rslot * (size_t) l.dn_part_stride,
-                                    (size_t) l.dn_part_stride);
+                    if (rslot < 0) {
+                        const int32_t sslot = -1 - rslot;
+                        std::memcpy(dst_up, d.ssd_ring_up_h + (size_t) sslot * d.ssd_ring_up_stride, (size_t) l.up_stride);
+                        std::memcpy(dst_dn, d.ssd_ring_dn_h + (size_t) sslot * d.ssd_ring_dn_stride, (size_t) l.dn_stride);
+                    } else {
+                        for (int X = 0; X < nh; ++X) {
+                            std::memcpy(dst_up + (size_t) X * (size_t) l.up_part_stride,
+                                        l.up_ram_parts[X] + (size_t) rslot * (size_t) l.up_part_stride,
+                                        (size_t) l.up_part_stride);
+                            std::memcpy(dst_dn + (size_t) X * (size_t) l.dn_part_stride,
+                                        l.dn_ram_parts[X] + (size_t) rslot * (size_t) l.dn_part_stride,
+                                        (size_t) l.dn_part_stride);
+                        }
                     }
                 };
                 if (parallel_copy && bc >= 2 && !moe_cpu_pool_ptrs_.empty() && moe_cpu_pool_ptrs_[0] != nullptr) {
@@ -34109,6 +34415,7 @@ class cuda_backend final : public backend {
                 add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, st>>>(w.ffn_out, w.routed_out, T * (int) E_);
                 NCCK(cudaGetLastError());
             }
+            mark_ssd_bank_done(l.layer_idx, st);
             return;
         }
 #if defined(MAYA_USE_SYCL)
@@ -35051,6 +35358,9 @@ class cuda_backend final : public backend {
 #endif
         {
             stage_ssd_experts_if_needed(l, w, T, st);
+            if (l.has_ssd && T >= 256 && l.layer_idx < n_layer_) {
+                start_ssd_prefetch_layer(find_next_ssd_layer(l.layer_idx + 1u), T, st);
+            }
         }
         if (!moe_done) {
             const short * lat_bf16 = nullptr;
@@ -35099,6 +35409,7 @@ class cuda_backend final : public backend {
             add_kernel<<<grid_for(T * (int) E_, 256), 256, 0, st>>>(w.ffn_out, w.routed_out, T * (int) E_);
             NCCK(cudaGetLastError());
         }
+        mark_ssd_bank_done(l.layer_idx, st);
     }
 
     static int pick_topk_splits(const Workspace & w, int tb, int n_vis_mx, bool use_d_pos0) {
@@ -39924,6 +40235,12 @@ class cuda_backend final : public backend {
                 for (auto & kv : st.kv) { kv.n = pos0 + T; }
                 }
             } else {
+                if (any_ssd_ && T >= 256 && !tp_ && !mixed_helper_ && devs_.size() == 1) {
+                    const uint32_t first_ssd = find_next_ssd_layer(0u);
+                    if (first_ssd < n_layer_) {
+                        start_ssd_prefetch_layer(first_ssd, T, 0);
+                    }
+                }
                 for (uint32_t il = 0; il < n_layer_; ++il) {
                     LayerGpu & l = layers_[il];
                     if (l.di != cur_di) {
@@ -39939,6 +40256,10 @@ class cuda_backend final : public backend {
                     const cudaStream_t cur_st = mixed_helper_ ? devs_[(size_t) cur_di].stream : 0;
                     run_layer(l, st, devs_[(size_t) cur_di].ws, pos0, T, save_vw, cur_st, false, false,
                               use_ungraphed_flag, false, il, do_ablate, capturing, cap_mode);
+                }
+                if (ssd_pf_.target_layer >= 0 || ssd_pf_.busy) {
+                    const cudaStream_t cur_st = mixed_helper_ ? devs_[(size_t) cur_di].stream : 0;
+                    finish_ssd_prefetch(UINT32_MAX, cur_st, /*commit_tables=*/true);
                 }
             }
             st.len = pos0 + T;
