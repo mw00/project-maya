@@ -103,6 +103,7 @@ bool Glm5Model::fast_layers_plain(int64_t p, bool hop_in, std::string& err) {
         // a DFlash2 drafter's captures (dflash_capture) copy each position's rows to the host and book them there:
         // host work a replayed graph would skip
         if (host_off == nullptr && dflash_captures_here()) host_off = "the DFlash2 drafter's captures";
+        if (host_off == nullptr && F->ah_dump_f != nullptr) host_off = "lookahead calibration dump (MAYA_GLM_AHEAD_DUMP)";
         uint64_t requests = 0;
         for (int il = l0_; il < l1_; ++il) requests += F->L[(size_t) il].moe ? 1 : 0;
         if (!glmdsa::graph_prepare(*F->dsa, lay_, l0_, l1_, p, F->cpu_plan, R, state_, host_off, requests, s, pg, err,

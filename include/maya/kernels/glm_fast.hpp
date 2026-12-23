@@ -385,6 +385,7 @@ struct MoeRequest {
     int pf_ids[8];
     unsigned long long pf_ptr[8];
     short ahead[kAhead][8];      // layer + 1 + d's router on this layer's FFN input: its top-k (-1: none)
+    uint8_t ahead_margin[kAhead][8]; // quantized confidence margin (score[r] - score[k]) * 1000 clamped to [0, 255]
     unsigned int cpu_mask;       // the CPU LANE: RAM-tier experts the host computes (the device skips them) ...
     unsigned int skip_mask;      // DISK SKIP: disk-only experts left out of this token (MAYA_GLM_DISK_SKIP_W / _FROM)
     unsigned long long cpu_src[8];   // ... their RAM-tier blobs
