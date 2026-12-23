@@ -1541,10 +1541,19 @@ Scratch* scratch(cudaStream_t s) {
     Scratch sc;
     const size_t nx = (size_t) kMaxEnt * kMaxEmbd, nh = (size_t) kMaxEnt * 8 * kMaxEmbd,
                  nm = (size_t) x3::kMaxMvJobs * x3::kMaxMvCols * kMaxQK;
-    if (cudaMalloc(&sc.part, (size_t) 8 * kMaxEmbd * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&sc.xq, nx) != cudaSuccess || cudaMalloc(&sc.xd, nx / 32 * 4) != cudaSuccess ||
-        cudaMalloc(&sc.hq, nh) != cudaSuccess || cudaMalloc(&sc.hd, nh / 32 * 4) != cudaSuccess ||
-        cudaMalloc(&sc.mq, nm) != cudaSuccess || cudaMalloc(&sc.md, nm / 32 * 4) != cudaSuccess) {
+    // (each on its own: a chain left the ones that had succeeded allocated, and the failure is not
+    //  cached - every later call allocated a fresh set beside them, faster and faster into OOM)
+    const auto alloc = [](auto* p, size_t bytes) { return cudaMalloc((void**) p, bytes) == cudaSuccess; };
+    bool ok = alloc(&sc.part, (size_t) 8 * kMaxEmbd * sizeof(float));
+    if (ok) ok = alloc(&sc.xq, nx);
+    if (ok) ok = alloc(&sc.xd, nx / 32 * 4);
+    if (ok) ok = alloc(&sc.hq, nh);
+    if (ok) ok = alloc(&sc.hd, nh / 32 * 4);
+    if (ok) ok = alloc(&sc.mq, nm);
+    if (ok) ok = alloc(&sc.md, nm / 32 * 4);
+    if (!ok) {
+        cudaFree(sc.part); cudaFree(sc.xq); cudaFree(sc.xd); cudaFree(sc.hq);
+        cudaFree(sc.hd); cudaFree(sc.mq); cudaFree(sc.md);   // (cudaFree of nullptr is a no-op)
         fail("scratch: cudaMalloc failed");
         return nullptr;
     }
@@ -1552,7 +1561,10 @@ Scratch* scratch(cudaStream_t s) {
 }
 
 bool mx_geometry(const char* who, int k, int n_embd, int n_ff) {
-    if (k < 1 || k > 8 || n_embd % BN != 0 || n_ff % BN != 0 || n_embd > kMaxEmbd || n_ff % kMxBlock != 0) {
+    // (n_ff too: the win path's hq/hd scratch is kMaxEnt x kMaxEmbd, and win_experts writes T*8 rows
+    //  of n_ff bytes into it - an n_ff above kMaxEmbd wrote past the buffer into its neighbours)
+    if (k < 1 || k > 8 || n_embd % BN != 0 || n_ff % BN != 0 || n_embd > kMaxEmbd || n_ff > kMaxEmbd ||
+        n_ff % kMxBlock != 0) {
         std::fprintf(stderr, "ds4 gguf %s: geometry not covered (k %d n_embd %d n_ff %d)\n", who, k, n_embd, n_ff);
         g_errors.fetch_add(1, std::memory_order_relaxed);
         return false;
