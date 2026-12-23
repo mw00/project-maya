@@ -1368,10 +1368,23 @@ __global__ void __launch_bounds__(kThreads) mx_set_tc_kernel(const SetK a) {
 // the same on an AMD wave32 GPU's WMMA (RDNA3 / RDNA3.5 gfx11, RDNA4 gfx12): 8 waves each 16 rows x 32 outputs, the
 // tiles in shared memory as F16, F32 accumulation - each lane gives its row / column's 16 values of a k-step (gfx12:
 // its half of them), and holds 8 of the 16 x 16 results (rows 2 i + hi on gfx11, 8 hi + i on gfx12; column lane % 16)
-using h16v = _Float16 __attribute__((ext_vector_type(16)));
+// gfx1201 experiment: load only the half each lane supplies to the same F16 WMMA.
+#ifndef MAYA_A58_MX_FIXED_FRAGMENT
+#define MAYA_A58_MX_FIXED_FRAGMENT 0
+#endif
+static_assert(MAYA_A58_MX_FIXED_FRAGMENT == 0 || MAYA_A58_MX_FIXED_FRAGMENT == 1,
+              "MAYA_A58_MX_FIXED_FRAGMENT must be 0 or 1");
+#if defined(__gfx1201__) && MAYA_A58_MX_FIXED_FRAGMENT
+constexpr int kMxFragElems = 8;
+#else
+constexpr int kMxFragElems = 16;
+#endif
+using mx_fragment = _Float16 __attribute__((ext_vector_type(kMxFragElems)));
 using f8v = float __attribute__((ext_vector_type(8)));
-__device__ __forceinline__ f8v set_wmma(h16v a, h16v b, f8v c) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+__device__ __forceinline__ f8v set_wmma(mx_fragment a, mx_fragment b, f8v c) {
+#if defined(__gfx1201__) && MAYA_A58_MX_FIXED_FRAGMENT
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 #elif defined(__gfx1200__) || defined(__gfx1201__)
@@ -1461,18 +1474,21 @@ __global__ void __launch_bounds__(kThreads) mx_set_wmma_kernel(const SetK a) {
         __syncthreads();
 #pragma unroll
         for (int kk = 0; kk < 32; kk += 16) {
-            h16v av;
+            // On gfx1201 each lane supplies values kk + 8*hi .. kk + 8*hi+7.
+            // Disabled and other architectures keep the full fragment at kk.
+            const int kbase = kk + (16 - kMxFragElems) * hi;
+            mx_fragment av;
 #pragma unroll
-            for (int i = 0; i < 16; ++i) av[i] = T.x[wm_ * 16 + l16][kk + i];
+            for (int i = 0; i < kMxFragElems; ++i) av[i] = T.x[wm_ * 16 + l16][kbase + i];
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
-                h16v bv;
+                mx_fragment bv;
 #pragma unroll
-                for (int i = 0; i < 16; ++i) bv[i] = T.wg[(wn + j) * 16 + l16][kk + i];
+                for (int i = 0; i < kMxFragElems; ++i) bv[i] = T.wg[(wn + j) * 16 + l16][kbase + i];
                 fg[j] = set_wmma(av, bv, fg[j]);
                 if (GATE_UP) {
 #pragma unroll
-                    for (int i = 0; i < 16; ++i) bv[i] = T.wu[(wn + j) * 16 + l16][kk + i];
+                    for (int i = 0; i < kMxFragElems; ++i) bv[i] = T.wu[(wn + j) * 16 + l16][kbase + i];
                     fu[j] = set_wmma(av, bv, fu[j]);
                 }
             }
