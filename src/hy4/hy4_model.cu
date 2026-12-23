@@ -6839,7 +6839,12 @@ struct Model::Impl {
                             k::attn_flash(gp.qcat, T, H, KL, R, l.kv, l.ring, nullptr, 0, nullptr, gp.pos, g.n_swa, scale,
                                           l.sinks, gp.o, s, (int) kv_fmt);
             if (fl) part(gp, "attn: one pass (flash)", T);
-            for (int t0 = 0; !fl && t0 < T; t0 += kSub) {
+            // (AMD RDNA, HY4_ATTN_WIN_WMMA=1: the same in one attn_wmma_kernel launch over each token's window)
+            const bool wf = !fl && T > W && !l.wrapped() && (int) kv_fmt < 2 &&
+                            k::attention_wmma_window(gp.qcat, T, H, KL, R, l.kv, l.ring, gp.pos, g.n_swa, scale, l.sinks,
+                                                     gp.o, s, (int) kv_fmt);
+            if (wf) part(gp, "attn: one pass (window, matrix cores)", T);
+            for (int t0 = 0; !fl && !wf && t0 < T; t0 += kSub) {
                 const int ts = std::min(kSub, T - t0);
                 if (T > W && attn_prompt(l, gp, t0, ts, p0, false, scale, dq)) continue;
                 const bool vo = vb8 && t0 == 0 && ts == T;
