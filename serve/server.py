@@ -5928,8 +5928,10 @@ class Service:
             if self.stopping or cancel.is_set():
                 break
             if hasattr(self.engine, "alive") and not self.engine.alive():   # it died in the request in between
-                print("[maya] the engine had stopped; starting it again (a minute or two) ...", flush=True)
-                self.engine.restart()
+                # (the lock, the double check and the FIFO's capacity sync of ensure_engine - the bare restart here
+                #  raced a second seat holder restarting at the same time into a second engine process, the first
+                #  one left an orphan on the GPUs; the caller holds the FIFO: its seat was granted just above)
+                self.ensure_engine()
             cur, left = list(ids) + produced, max_new - len(produced)
             smp = self._resumed_sampling(sampling, produced)   # (the thinking budget counts from where it got to)
         if len(segments) > 1:                           # the request's figures, over all its slices
