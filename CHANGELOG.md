@@ -4,6 +4,31 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.36 - 2026-12-23
+
+Mistral 5 Nano adds concurrent speculative drafting across up to eight simultaneous conversations, native inline thinking-budget closing, expanded vision image capacity for long sessions, and dashboard multi-chat controls (default remains one conversation). DeepSeek-V4.1-Flash gains repeatable CPU-lane expert ordering with caching off, unified MXFP4 prompt row thresholds, and Windows AMD/Intel build and link fixes.
+
+Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+
+### Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)
+- **Concurrent speculative drafting across multiple conversations (`--parallel 2..8`):** Enables per-slot MTP and prompt-lookup drafting, per-slot rollback and sampler isolation, warm multi-slot draft-policy sharing, and contention-aware verify caps while keeping `--parallel 1` as the default.
+- **Native inline thinking-budget closing (`think_open`):** Closes reasoning inside the engine in a single `GEN` call (avoiding cross-pipe `STOP` races and prefix rewinds across recurrent layers), with integer `INFO think_open=1` detection and automatic fallback for older engines.
+- **Models page concurrent chat controls (`#2057`, `#2058` Mistral part):** Exposes **Answers at once** (1–8) in **Models → Engine settings**, preserves custom manual values above 8, and scales context memory estimates with slot count.
+- **Expanded vision session capacity:** Raises the `MMI1` limit from 64 pictures / 256 MiB to 1,024 pictures / 1,024 MiB so long multi-image agentic sessions do not stop at image 65.
+- **Prompt-cache accounting and read-only profile protection (`#2000`):** Keeps accurate prompt-cache and generation totals when a resumed or budget-closed answer ends at EOS or disconnects, and ensures `MAYA_NC_PROFILE_READONLY=1` skips saving on mixed-helper shutdown.
+
+### DeepSeek-V4.1-Flash (`maya-ds4`)
+- **Repeatable CPU-lane expert ordering with caching off (`#2073`):** Keeps CPU-lane expert ordering fixed to the startup profile when expert caching is disabled so repeated prompts stay stable after unrelated requests.
+- **Aligned MXFP4 prompt row thresholds (`#2086`):** Uses a single `light_rows()` threshold across both `gg::set_gate_up` and `gg::set_down` dispatch paths, preventing skipped rows under `DS4_PROMPT_FAST` and custom `DS4_IQ_LIGHT_MAX` settings.
+- **Windows AMD (HIP) and Windows Intel (SYCL) build fixes (`#2038`):** Guards the MSVC-only host all-reduce path away from clang on Windows and links the active oneAPI compiler builtins library for CPU feature detection on Windows x64 SYCL builds.
+
+### Server
+- **Multi-segment usage totals on resumed answers:** Preserves the original prompt/cache counts and sums generation totals when a resumed answer completes or disconnects cleanly.
+
+### Contributors
+Thank you to **coco-famihiro** (`#2000`), **tobitege** (`#2038`), **ComfyChloe** (`#2057`, `#2058`), **olobarius** (`#2073`), and **lyashevska** (`#2086`) for the PRs, reports, and fixes in this release!
+
 ## v1.2.35 - 2026-12-20
 
 Qwen4 adds opt-in asymmetric KVarN KV caches with a rolling FP16 tail, CUDA KV streaming, and experimental DFlash2 drafting. Intel Arc Pro B65 and B70 (Battlemage G31) gain ahead-of-time SYCL kernels and XMX support across engines, alongside hardened updater verification, multi-engine fixes, and 18 community benchmark rows.

@@ -73,6 +73,23 @@ class BudgetMockEng:
             yield x
 
 
+class TimedBudgetMockEng(BudgetMockEng):
+    """As in StrataEngine, closing the generator drains the current call's DONE."""
+
+    def generate(self, ids, max_new, sampling, cancel):
+        resumed = ids[-1] == self.think_end_id
+        count = 0
+        try:
+            for token in super().generate(ids, max_new, sampling, cancel):
+                count += 1
+                yield token
+        finally:
+            self.last = dict(prompt_tokens=len(ids), generated=count,
+                             reused=len(ids) - 1 if resumed else 13,
+                             prompt_ms=254.8 if resumed else 127474.8,
+                             decode_ms=81.0 if resumed else 1290.6)
+
+
 class TestNemoChonkFrontend(unittest.TestCase):
     def setUp(self):
         self.tpl = ChatTemplate(TPL_PATH)
@@ -227,7 +244,7 @@ class TestNemoChonkFrontend(unittest.TestCase):
             self.assertTrue(M.nemochonk_has_mtp(cfg_inline))
             self.assertTrue(M.nemochonk_pictures(cfg_inline))
             cap_inline = M._choices(cfg_inline)
-            self.assertEqual(cap_inline["draft"], ["auto", "mtp", "none"])
+            self.assertEqual(cap_inline["draft"], ["auto", "mtp", "lookup", "mtp+lookup", "none"])
             self.assertTrue(cap_inline["images"])
             self.assertEqual(M.vision_files(cfg_inline), [mmproj])
 
@@ -244,7 +261,7 @@ class TestNemoChonkFrontend(unittest.TestCase):
             self.assertTrue(M.nemochonk_has_mtp(cfg_sidecar))
             self.assertFalse(M.nemochonk_pictures(cfg_sidecar))
             cap_sidecar = M._choices(cfg_sidecar)
-            self.assertEqual(cap_sidecar["draft"], ["auto", "mtp", "none"])
+            self.assertEqual(cap_sidecar["draft"], cap_inline["draft"])
             self.assertFalse(cap_sidecar["images"])
 
             # Case 3: Plain trunk without MTP
@@ -254,7 +271,12 @@ class TestNemoChonkFrontend(unittest.TestCase):
             make_tiny_gguf.write_tiny_gguf(plain, seed=0, mtp=False)
             cfg_plain = {"exe": "build/maya-nemochonk", "args": ["--serve", "--model", str(plain)]}
             self.assertFalse(M.nemochonk_has_mtp(cfg_plain))
-            self.assertEqual(M._choices(cfg_plain)["draft"], ["none"])
+            cfg_plain["installer"] = {"family": "nemochonk", "mtp": "builtin"}
+            self.assertFalse(M.nemochonk_has_mtp(cfg_plain))
+            self.assertEqual(M._choices(cfg_plain)["draft"], ["auto", "lookup", "none"])
+            for mode in ("mtp", "mtp+lookup"):
+                with self.assertRaisesRegex(ValueError, "no MTP drafter"):
+                    M.apply(cfg_plain, {"draft": mode, "parallel": 2})
 
     def test_template_direct_render_levels(self):
         msgs = [{"role": "user", "content": "hi"}]
@@ -298,6 +320,57 @@ class TestNemoChonkFrontend(unittest.TestCase):
                     self.assertEqual(eng.calls[1][0][-1], sp["[/THINK]"])
                     self.assertLessEqual(done["completion_tokens"], cap)
                     self.assertEqual(done["finish"], "stop")
+
+    def test_think_budget_usage_at_eos(self):
+        # With no loop guard, run() closes _sliced right at EOS. The continuation's
+        # cache includes the reasoning and cannot describe the original prompt.
+        sp = self.tok.special_tokens
+        eng = TimedBudgetMockEng([sp["[THINK]"]] + self.tok.encode("x" * 256), self.tok.encode("answer"),
+                                 think_end_id=sp["[/THINK]"], eos_id=sp["</s>"], max_context=262144)
+        svc = Service(eng, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        svc.think_budget = 32768
+
+        def run(size):
+            items = list(svc.run([1] * size, True, [], 256, {"max_tokens": 256, "loop_guard": False},
+                                 cancel=threading.Event()))
+            self.assertEqual("".join(v.text for k, v in items if k == "event" and v.kind == "content"), "answer")
+            return next(v for k, v in items if k == "done")
+
+        done = run(261119)
+        self.assertEqual(len(eng.calls), 2)
+        self.assertEqual(done["finish"], "stop")
+        self.assertEqual(done["reused"], 13)
+        self.assertEqual(done["timings"]["prompt_n"], 261106)
+        self.assertEqual(done["timings"]["prompt_ms"], 127474.8)
+        self.assertEqual(done["timings"]["predicted_ms"], 1371.6)
+
+        # A direct answer on the same engine must count only its own DONE.
+        eng.think_ids = eng.answer_ids
+        direct = run(32)
+        self.assertEqual(len(eng.calls), 3)
+        self.assertEqual(direct["timings"]["prompt_n"], 19)
+        self.assertEqual(direct["timings"]["predicted_ms"], 1290.6)
+
+    def test_think_budget_usage_on_disconnect_and_exhaustion(self):
+        sp = self.tok.special_tokens
+        op, end, eos = sp["[THINK]"], sp["[/THINK]"], sp["</s>"]
+        sampling = {"_think_nc": {"open": op, "end": end, "soft": None, "hard": 2}}
+        for disconnect in (True, False):
+            with self.subTest(disconnect=disconnect):
+                eng = TimedBudgetMockEng([op, 1, 2, 3], [4, 5], think_end_id=end, eos_id=eos)
+                svc = Service(eng, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+                stream = svc._sliced([1] * 32, 16, sampling, threading.Event(), None, [True, True], {})
+                tokens = []
+                for token in stream:
+                    tokens.append(token)
+                    if disconnect and token == 4:
+                        break
+                stream.close()
+                self.assertEqual(tokens, [op, 1, 2, end, 4] + ([] if disconnect else [5, eos]))
+                self.assertEqual(eng.last["prompt_tokens"], 32)
+                self.assertEqual(eng.last["reused"], 13)
+                self.assertEqual(eng.last["generated"], 4 if disconnect else 6)
+                self.assertAlmostEqual(eng.last["decode_ms"], 1371.6)
 
     def test_think_budget_tiny_and_hard_close_no_boundary(self):
         sp = self.tok.special_tokens
@@ -510,6 +583,76 @@ class TestNemoChonkFrontend(unittest.TestCase):
             self.assertEqual(speculation_modes({"engine_kind": "nemochonk", "spec": "none"}, lookup=True), [])
             self.assertEqual(speculation_modes({"engine_kind": "nemochonk", "spec": "mtp+lookup"}, lookup=True),
                              ["MTP", "Lookup"])
+
+    def test_native_think_open_wiring_and_fallback(self):
+        from serve.server import StrataEngine
+        sp = self.tok.special_tokens
+        gen = ([sp["[THINK]"]] + self.tok.encode("step one.") + [sp["[/THINK]"]] +
+               self.tok.encode("Final answer.") + [sp["</s>"]])
+
+        class CapturingEng(MockEng):
+            def __init__(self, ids, info):
+                super().__init__(ids)
+                self.info = info
+                self.calls = []
+
+            def generate(self, ids, max_new, sampling, cancel):
+                self.calls.append(dict(sampling or {}))
+                yield from super().generate(ids, max_new, sampling, cancel)
+
+        # Engine advertising think_open=1 (int, matching StrataEngine's INFO parser) receives native keys in one call.
+        eng = CapturingEng(gen, {"engine_kind": "nemochonk", "think_open": 1, "think_soft": 1})
+        svc = Service(eng, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        svc.think_budget = 16
+        m, t, kw = openai_to_messages({"messages": [{"role": "user", "content": "hi"}]}, nemochonk=True)
+        ids, thinking, mnew = svc.prepare(m, t, kw, 128)
+        items = list(svc.run(ids, thinking, t, mnew, {}, cancel=threading.Event()))
+        self.assertEqual(len(eng.calls), 1)
+        call = eng.calls[0]
+        self.assertNotIn("_think_nc", call)
+        self.assertEqual(call.get("_think_open"), sp["[THINK]"])
+        self.assertEqual(call.get("_think_end"), sp["[/THINK]"])
+        self.assertGreater(call.get("_think_budget", 0), 0)
+        keys = StrataEngine.sampling_keys(call)
+        self.assertIn(f"think_open={sp['[THINK]']}", keys)
+        self.assertIn(f"think_end={sp['[/THINK]']}", keys)
+        evs = [v for k, v in items if k == "event"]
+        self.assertEqual("".join(e.text for e in evs if e.kind == "content"), "Final answer.")
+
+        # Older engine without think_open=1 falls back to _think_nc.
+        eng_old = CapturingEng(gen, {"engine_kind": "nemochonk"})
+        svc_old = Service(eng_old, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        svc_old.think_budget = 16
+        list(svc_old.run(ids, thinking, t, mnew, {}, cancel=threading.Event()))
+        self.assertIn("_think_nc", eng_old.calls[0])
+        self.assertNotIn("_think_open", eng_old.calls[0])
+
+        # _resumed_sampling adjusts _think_open cleanly across slice/resume boundaries.
+        base = {"_think_budget": 10, "_think_soft": 6, "_think_open": sp["[THINK]"], "_think_end": sp["[/THINK]"],
+                "_think_stops": [1, 2], "_engine_nc_soft": True}
+        r_before = Service._resumed_sampling(base, [1, 2])
+        self.assertEqual(r_before["_think_open"], sp["[THINK]"])
+        self.assertEqual(r_before["_think_budget"], 10)
+        self.assertTrue(r_before.get("_engine_nc_soft"))
+        r_inside = Service._resumed_sampling(base, [1, sp["[THINK]"], 4, 5, 6])
+        self.assertNotIn("_think_open", r_inside)
+        self.assertEqual(r_inside["_think_budget"], 7)
+        self.assertEqual(r_inside["_think_soft"], 3)
+        self.assertTrue(r_inside.get("_engine_nc_soft"))
+        r_closed = Service._resumed_sampling(base, [sp["[THINK]"], 4, sp["[/THINK]"], 9])
+        self.assertNotIn("_think_open", r_closed)
+        self.assertNotIn("_think_budget", r_closed)
+        self.assertNotIn("_engine_nc_soft", r_closed)
+
+        # Prompt already ending in [THINK] omits _think_open so the engine tracks think_budget immediately.
+        eng_open = CapturingEng(gen[1:], {"engine_kind": "nemochonk", "think_open": 1, "think_soft": 1})
+        svc_open = Service(eng_open, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        svc_open.think_budget = 16
+        list(svc_open.run(ids + [sp["[THINK]"]], thinking, t, mnew, {}, cancel=threading.Event()))
+        self.assertEqual(len(eng_open.calls), 1)
+        self.assertNotIn("_think_open", eng_open.calls[0])
+        self.assertEqual(eng_open.calls[0].get("_think_end"), sp["[/THINK]"])
+        self.assertGreater(eng_open.calls[0].get("_think_budget", 0), 0)
 
 
 if __name__ == "__main__":

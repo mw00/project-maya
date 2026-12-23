@@ -53,6 +53,11 @@ endif()
 
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
+  add_test(NAME nc_test_concurrent_drafting
+           COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/test_concurrent_drafting.py"
+                   --engine "$<TARGET_FILE:maya-nemochonk>"
+           WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/../..")
+  set_tests_properties(nc_test_concurrent_drafting PROPERTIES TIMEOUT 120)
   add_test(NAME nc_test_engine
            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/test_engine.py"
                    --engine "$<TARGET_FILE:maya-nemochonk>"

@@ -550,6 +550,18 @@ if(MAYA_ENABLE_SYCL)
     target_compile_options(ds4_sycl_base INTERFACE "SHELL:-include maya_ds4_sycl.h" -UDS4_CUDA_PEER_AR -fno-strict-aliasing)
   endif()
   target_link_libraries(ds4_sycl_base INTERFACE maya_sycl_runtime maya_kernels_cpu Threads::Threads)
+  if(WIN32 AND MAYA_CPU_X86 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    # Windows icx can omit the runtime for ds4_host_ar's __builtin_cpu_supports
+    # when linking with -fsycl. Use the builtins from the selected compiler.
+    execute_process(COMMAND "${CMAKE_CXX_COMPILER}" /nologo -print-resource-dir
+                    OUTPUT_VARIABLE _ds4_resource_dir OUTPUT_STRIP_TRAILING_WHITESPACE
+                    RESULT_VARIABLE _ds4_resource_rc)
+    file(TO_CMAKE_PATH "${_ds4_resource_dir}" _ds4_resource_dir)
+    set(_ds4_builtins "${_ds4_resource_dir}/lib/windows/clang_rt.builtins-x86_64.lib")
+    if(_ds4_resource_rc EQUAL 0 AND EXISTS "${_ds4_builtins}")
+      target_link_libraries(ds4_sycl_base INTERFACE "${_ds4_builtins}")
+    endif()
+  endif()
   # (MAYA_DS4_SYCL_TARGETS, e.g. "spir64,intel_gpu_bmg_g21,intel_gpu_acm_g10": maya-ds4's kernels compiled ahead of time for
   #  those Arc chips too - no driver compile at the first answer; empty: SPIR-V only, compiled by the driver at run time)
   set(MAYA_DS4_SYCL_TARGETS "" CACHE STRING "Intel GPUs, maya-ds4: -fsycl-targets (empty = spir64, JIT)")
@@ -1612,6 +1624,20 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     if(MAYA_ENABLE_HIP)
       target_link_libraries(ds4_gguf_test PRIVATE maya_mmq)
     endif()
+    # The light threshold is cached on first use. Each case needs a fresh process.
+    foreach(_limit IN ITEMS default fast 0 4 8 16)
+      set(_mx_limit "${_limit}")
+      set(_mx_fast 0)
+      if(_limit STREQUAL "default" OR _limit STREQUAL "fast")
+        set(_mx_limit "")
+        if(_limit STREQUAL "fast")
+          set(_mx_fast 1)
+        endif()
+      endif()
+      add_test(NAME ds4_mx_coverage_${_limit} COMMAND ds4_gguf_test --mx-coverage)
+      set_tests_properties(ds4_mx_coverage_${_limit} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60
+        ENVIRONMENT "DS4_IQ_LIGHT_MAX=${_mx_limit};DS4_PROMPT_FAST=${_mx_fast};MAYA_DS4_NO_LIGHT=0")
+    endforeach()
     # route_publish's count (issue #501): a host-free layer's routes counted on the device, the picks bit for bit as
     # without it (needs a GPU, no model)
     add_executable(ds4_route_count_test tests/ds4_route_count_test.cu src/ds4/ds4_kernels.cu src/ds4/ds4_host_ar.cpp)

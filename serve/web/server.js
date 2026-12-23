@@ -154,6 +154,18 @@ export const QWEN4MOE_KV_BYTES = {cpu: 47376, f16: 26048, q8: 15488};  // cpu: q
 // NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): 8 sparse-MQA attention layers + 1 MTP layer = 9 layers, each
 // 1 KV head x 256 (K + V) + 128-wide indexer key.  cpu: FP32 in RAM; f16 / q8: VRAM
 export const NEMOCHONK_KV_BYTES = {cpu: 23040, f16: 11520, q8: 6120};
+// Include every active slot in the estimate. Auto caps the F16 cache at 512K,
+// reserves enough for Q8 at the full length, and keeps the index keys in F16.
+export function nemochonkKvPerToken(kv, parallel, mtp, n) {
+  const layers = mtp ? 9 : 8;
+  const row = kv === "auto" && n > 524288 ? 256 + Math.max(1024 * 524288 / n, 544)
+    : (NEMOCHONK_KV_BYTES[kv === "f32" ? "cpu" : kv] || NEMOCHONK_KV_BYTES.f16) / 9;
+  return row * layers * Math.max(1, +parallel || 1);
+}
+export function nemochonkLiveKv(eng, n) {
+  const mtp = eng.mtp != null ? +eng.mtp > 0 : ["mtp", "mtp+lookup"].includes(eng.spec);
+  return nemochonkKvPerToken(nemochonkOnCpu(eng) ? "cpu" : eng.kv, eng.parallel, mtp, n);
+}
 // maya-qwen4moe / maya-nemochonk computing on the CPU: INFO's backend=
 export const qwen4moeOnCpu = (eng) => !!eng && eng.engine_kind === "qwen4moe" && String(eng.backend || "cpu").toLowerCase() === "cpu";
 export const nemochonkOnCpu = (eng) => !!eng && eng.engine_kind === "nemochonk" && String(eng.backend || "cpu").toLowerCase() === "cpu";
@@ -184,7 +196,13 @@ export function ctxEstimate(n) {
     return {ram: true, gb: est, delta: est - c.kv_ram_gb, free: c.ram_free_gb != null ? +c.ram_free_gb : null};
   }
   // (... without its RAM count, scaling its fixed VRAM window by the context would mislead)
-  if (!c || !c.kv_gb || !c.kv_ctx || c.kv_resident) return null;
+  if (!c || c.kv_resident) return null;
+  if (!c.kv_gb || !c.kv_ctx) {
+    const eng = S.metrics?.engine;
+    if (eng?.engine_kind !== "nemochonk" || !c.context) return null;
+    const gb = (size) => nemochonkLiveKv(eng, size) * size / 2 ** 30;
+    return {gb: gb(n), delta: gb(n) - gb(c.context), vram: nemochonkOnCpu(eng) ? null : +c.vram_gb || null};
+  }
   const perTok = c.kv_gb / c.kv_ctx;
   const est = perTok * n, now = perTok * c.context;
   const expertGb = c.vram_gb && c.vram_slots ? +c.vram_gb / c.vram_slots : null;
@@ -233,7 +251,7 @@ export async function confirmContext(n, chatTokens) {
                  "<li>If the new size does not fit, the current one comes back by itself.</li>" +
                  (S.busy ? "<li>The answer being written finishes first.</li>" : "") + "</ul>"];
   const eng = S.metrics && S.metrics.engine;
-  const cpuKv = qwen4moeOnCpu(eng) ? QWEN4MOE_KV_BYTES.cpu : nemochonkOnCpu(eng) ? NEMOCHONK_KV_BYTES.cpu : 0;
+  const cpuKv = qwen4moeOnCpu(eng) ? QWEN4MOE_KV_BYTES.cpu : nemochonkOnCpu(eng) ? nemochonkLiveKv(eng, n) : 0;
   if (cpuKv) parts.push(`<p class="muted">Its cost here: about ${esc(fmt(e && !e.ram ? e.gb : (cpuKv * n) / 2 ** 30, 1))} GB of RAM for the context, computed on the CPU.</p>`);
   else if (e && e.ram) parts.push(`<p class="muted">Its cost here: about ${esc(fmt(e.gb, 1))} GB of RAM, kept pinned for the context.</p>`);
   else if (e) parts.push(`<p class="muted">Its cost here: about ${esc(fmt(e.gb, 1))} GB of GPU memory` +

@@ -1849,6 +1849,9 @@ class StrataEngine:
         tb, te = sampling.get("_think_budget"), sampling.get("_think_end")   # the run config's (StrataService.run)
         think = f" think_budget={tb} think_end={te}" if isinstance(tb, int) and isinstance(te, int) and tb > 0 and \
             te >= 0 else ""
+        topen = sampling.get("_think_open")   # (NemoChonk: model emits [THINK] itself; count from there)
+        if think and isinstance(topen, int) and not isinstance(topen, bool) and topen >= 0:
+            think += f" think_open={topen}"
         also = sampling.get("_think_end_also")   # (Qwen4: <tool_call> ends the reasoning too, PROTOCOL.md 6.2)
         if think and isinstance(also, int) and not isinstance(also, bool) and also >= 0:
             think += f" think_end_also={also}"
@@ -4638,6 +4641,9 @@ class Service:
                   **dict(getattr(self.engine, "info", {}) or {}), "maya_version": MAYA_VERSION,
                   "trained_context": self.trained_context,
                   **({"dspark": self.dspark} if self.dspark is not None else {})}
+        if engine.get("engine_kind") == "nemochonk":
+            # READY reports the capacity of the running engine, including CLI overrides.
+            engine["parallel"] = getattr(self.engine, "multi", 0) or 1
         # the drafters on (empty: drafting is off): the Monitor's Speculation says "off", or the draft acceptance
         engine["speculation"] = speculation_modes(engine, lookup=self.lookup)
         with self.status_lock:
@@ -5352,14 +5358,25 @@ class Service:
         smp = dict(sampling)
         if (sampling or {}).get("_think_end") in produced or (sampling or {}).get("_think_end_also", -1) in produced:
             smp.pop("_think_budget", None)
+            smp.pop("_think_open", None)
             smp.pop("_think_end", None)
             smp.pop("_think_end_also", None)
             smp.pop("_think_soft", None)
             smp.pop("_think_stops", None)
+            smp.pop("_engine_nc_soft", None)
         else:
-            smp["_think_budget"] = max(1, tb - len(produced))
-            if isinstance(smp.get("_think_soft"), int):
-                smp["_think_soft"] = max(1, smp["_think_soft"] - len(produced))
+            topen = (sampling or {}).get("_think_open")
+            if isinstance(topen, int) and not isinstance(topen, bool) and topen >= 0:
+                if topen in produced:
+                    used = len(produced) - 1 - produced.index(topen)
+                    smp.pop("_think_open", None)
+                    smp["_think_budget"] = max(1, tb - used)
+                    if isinstance(smp.get("_think_soft"), int):
+                        smp["_think_soft"] = max(1, smp["_think_soft"] - used)
+            else:
+                smp["_think_budget"] = max(1, tb - len(produced))
+                if isinstance(smp.get("_think_soft"), int):
+                    smp["_think_soft"] = max(1, smp["_think_soft"] - len(produced))
         return smp
 
     def _closed_as_rendered(self, ids, produced, think_end):
@@ -5677,7 +5694,10 @@ class Service:
         # the next goes on with it (the engine's own close, its think_budget, comes later, for reasoning with none).
         # Not for a Qwen4 engine that closes it there itself (GEN think_soft: qwen4moe_chat.engine_closes_thinking)
         soft, think_end = (sampling or {}).get("_think_soft"), (sampling or {}).get("_think_end")
+        engine_nc_soft = bool((sampling or {}).get("_engine_nc_soft")) or (
+            (sampling or {}).get("_think_open") is not None and bool((sampling or {}).get("_think_stops")))
         soft_text = self._guard_piece() if isinstance(soft, int) and isinstance(think_end, int) and \
+            not engine_nc_soft and \
             not qwen4moe_chat.engine_closes_thinking(self.template, sampling, getattr(self.engine, "info", None)) \
             else None
         # Qwen4: a <tool_call> in the reasoning ends it too (GEN think_end_also: the engine's budget ends there), and
@@ -5699,6 +5719,7 @@ class Service:
             gen = self.engine.generate(cur, n_call, smp_call, cancel, embeddings=emb) if emb else \
                 self.engine.generate(cur, n_call, smp_call, cancel)
             slice_s, t0, cut, pausing, claimed = fair_slice_seconds(), None, False, False, False
+            closing = False
             act, got, closed, closed_soft = None, 0, False, True   # loop guard; call tokens; budget close; soft vs hard
             try:
                 for t in gen:
@@ -5760,6 +5781,9 @@ class Service:
                 if pausing:
                     done = getattr(self.engine, "last", None)
                     cut = len(produced) < max_new and (done is last0 or (done or {}).get("finish") == "cancel")
+            except GeneratorExit:
+                closing = True
+                raise
             finally:
                 gen.close()                             # STOP + drain to this slice's DONE, still holding the FIFO
                 if claimed and not (cut and not closed and act is None):
@@ -5767,6 +5791,10 @@ class Service:
                 fresh = getattr(self.engine, "last", None)
                 if fresh is not None and fresh is not last0:
                     segments.append(fresh)
+                    # Closing at EOS or on disconnect skips the final merge below. Any resumed
+                    # request needs all its calls, including the DONE drained by gen.close().
+                    if closing and len(segments) > 1:
+                        self.engine.last = merge_calls(segments)
             if closed:                                  # the budget, at a sentence's or line's end (or hard limit)
                 if nc_cfg is not None:
                     close_id = nc_cfg["end"]
@@ -6077,9 +6105,26 @@ class Service:
                                                "open": self.think_open_id, "end": self.think_close_ids[0],
                                                "after": [[self.think_close_ids[1], *q] for q in after], "stops": stops}}
                 elif nc_think:
-                    sampling = {**(sampling or {}),
-                                "_think_nc": {"open": self.think_open_id, "end": self.think_end_id,
-                                              "soft": soft, "hard": think_budget}}
+                    info = getattr(self.engine, "info", None) or {}
+                    if info.get("think_open") in (1, "1") and self.think_open_id is not None and self.think_end_id is not None:
+                        sampling = {**(sampling or {}), "_think_budget": think_budget,
+                                    "_think_end": self.think_end_id}
+                        # A prompt already ending in [THINK] starts open: omit _think_open so the engine tracks
+                        # think_budget immediately instead of waiting for a second [THINK].
+                        if not (ids and ids[-1] == self.think_open_id):
+                            sampling["_think_open"] = self.think_open_id
+                        if soft is not None:
+                            sampling["_think_soft"] = soft
+                            stops = getattr(self, "_think_stops", None)
+                            if stops is None:
+                                stops = self._think_stops = think_stop_tables(self.tok)
+                            if stops:
+                                sampling["_think_stops"] = stops
+                                sampling["_engine_nc_soft"] = True
+                    else:
+                        sampling = {**(sampling or {}),
+                                    "_think_nc": {"open": self.think_open_id, "end": self.think_end_id,
+                                                  "soft": soft, "hard": think_budget}}
                 elif budgeted:
                     sampling = {**(sampling or {}), "_think_budget": think_budget, "_think_end": self.think_end_id}
                     if getattr(self, "q4_call_id", None) is not None:
@@ -6292,8 +6337,8 @@ class Service:
                                 # text no one swallows now (a literal </think> in the answer).  The keep path strips
                                 # the same keys for the same reason.
                                 sampling = {k: v for k, v in (sampling or {}).items()
-                                            if k not in ("_think_budget", "_think_soft", "_think_end", "_think_stops",
-                                                         "_think_nc")}
+                                            if k not in ("_think_budget", "_think_soft", "_think_open", "_think_end",
+                                                         "_think_stops", "_engine_nc_soft", "_think_nc")}
                             steer = self.tok.encode(loop_guard.keep_steer(think_restarts)) if thinks else []
                             seg["next"] = list(seg["prompt"]) + seg["ids"] + ids_k + steer
                             # (reason_said stays: the restarts are one continuous thinking, and a call the model
@@ -6330,8 +6375,8 @@ class Service:
                                 if answered and thinks and self.think_end_id is not None:
                                     ids_k, thinks = [*ids_k, self.think_end_id], False
                                     sampling = {k: v for k, v in (sampling or {}).items()
-                                                if k not in ("_think_budget", "_think_soft", "_think_end",
-                                                             "_think_stops", "_think_nc")}
+                                                if k not in ("_think_budget", "_think_soft", "_think_open", "_think_end",
+                                                             "_think_stops", "_engine_nc_soft", "_think_nc")}
                                 steer = self.tok.encode(loop_guard.keep_steer(kept)) if thinks else []
                                 seg["next"] = list(seg["prompt"]) + seg["ids"] + ids_k + steer
                                 sampling = loop_guard.block_sampling(sampling, kept)
