@@ -615,9 +615,10 @@ model (GLM, DeepSeek, MiniMax) - beside the GLM engine's own check for short pat
   on untouched. The check costs a few microseconds a token.
 - **The first loop** (the first and second in the thinking): the repeats not sent yet are dropped and the model goes
   on from there with a mild repetition penalty (1.15 over the last 2 x the block's length, at least 128 tokens) for
-  the next 2 x the block's length + 128 tokens; then the request's own sampling again.
+  the next 2 x the block's length + 128 tokens. A penalty during thinking ends at the latest when the thinking
+  ends, even if the model closes it early. The answer starts with the request's own sampling.
 - **A third loop in the thinking:** the thinking is closed (the model's own end-of-thinking token) and it answers,
-  with the same short penalty at first. The thinking is never ended any other way: the answer always follows.
+  with the request's own sampling. The guard still checks the answer for loops.
 - **A second loop in the answer, or a fourth in all:** the answer ends there (`finish_reason` "stop"). When no answer
   text was written yet (a model without an end-of-thinking token, looping while it reasons), the answer says so in
   one line instead of ending empty.

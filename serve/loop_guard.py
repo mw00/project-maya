@@ -283,6 +283,7 @@ class LoopGuard:
     def push(self, t: int, written: int | None = None) -> Action | None:
         if self.in_think and t == self.think_end:
             self.in_think = False
+            self.until = 0  # the temporary window belongs to the reasoning only
         loop = self.det.push(t, self.in_think)
         if loop is None:
             return None
@@ -299,17 +300,19 @@ class LoopGuard:
     def resume(self, kept: list[int], act: Action) -> None:
         """After the repeats were dropped (and the thinking closed): check on from what is kept, with the temporary
         penalty for the next 2 x period + PENALTY_EXTRA tokens."""
-        if act.kind == CLOSE_THINKING:
-            self.in_think = False
+        if act.kind == CLOSE_THINKING or (act.where == "thinking" and not self.in_think):
+            # A fragment storm can also be reported when the final word is flushed by think_end.
+            self.thinking_closed(kept)
+            return
         self.det.reset(kept)
         if act.kind != STOP:
             self.window = penalty_window(act.period)
             self.until = len(kept) + 2 * act.period + PENALTY_EXTRA
 
     def thinking_closed(self, kept: list[int]) -> None:
-        """The server closed the thinking itself (its budget, at a sentence's end: `kept` ends with think_end): check on
-        from what is kept, with no penalty - nothing looped."""
+        """The budget or the guard closed thinking. Keep checking, without the temporary thinking penalty."""
         self.in_think = False
+        self.until = 0
         self.det.reset(kept)
 
     def sampling(self, base: dict | None, written: int, left: int) -> tuple[dict | None, int]:
