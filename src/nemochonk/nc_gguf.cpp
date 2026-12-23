@@ -4,6 +4,7 @@
 
 #include "nc_gguf.h"
 #include "nc_fitq.h"
+#include "nc_exl3.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -250,6 +251,9 @@ const char * type_name(uint32_t type) {
     }
     if (type == T_FITQ_TABLE) {
         return "fitq_table";
+    }
+    if (type == T_EXL3) {
+        return "exl3";
     }
     if (type == T_I8G128) {
         return "i8g128";
@@ -745,6 +749,9 @@ std::unique_ptr<gguf_model_file> gguf_model_file::open(const std::vector<std::st
     }
     if (paths.empty()) {
         throw error("no model file was given");
+    }
+    if (paths.size() == 1 && exl3_is_dir(paths[0])) {
+        return open_exl3(paths[0]);
     }
     if (paths.size() > 65535) {
         throw error("too many model files");
