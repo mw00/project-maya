@@ -344,8 +344,6 @@ class PackGgufTablesAndPlanTest(unittest.TestCase):
             self.assertIn("header ends past the bytes there", cut.stderr)
 
 
-
-
 def write_safetensors(path: pathlib.Path, tensors: list):
     """Minimal safetensors writer: tensors [(name, dtype, shape, nbytes)]."""
     hdr = {}
@@ -471,6 +469,99 @@ class PackGgufSafetensorsEngramTest(unittest.TestCase):
             p2 = run_pack("--model", str(m), "--engram", str(eg2), "--out", str(root / "out2"))
             self.assertNotEqual(p2.returncode, 0)
             self.assertIn("expected F8_E4M3", p2.stderr)
+
+
+class PackGgufDsparkPrunedTest(unittest.TestCase):
+    """End-to-end pack_gguf.py checks for expert-pruned DeepSeek-V4.1-Flash trunks with a DSpark drafter."""
+
+    @staticmethod
+    def parse_ds4_txt(path: pathlib.Path) -> dict[str, str]:
+        out = {}
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if " " in line:
+                k, v = line.split(" ", 1)
+                out[k] = v
+        return out
+
+    def make_model_and_drafter(self, root: pathlib.Path, n_experts: int) -> tuple[pathlib.Path, pathlib.Path]:
+        m = root / "pruned"
+        kv = base_kv(split_count=1)
+        kv[ARCH + ".embedding_length"] = (4, 5120)
+        kv[ARCH + ".block_count"] = (4, 40)
+        kv[ARCH + ".expert_count"] = (4, n_experts)
+        kv[ARCH + ".dspark.target_layers"] = (9, (5, [37, 38, 39]))
+        # Use [1, 128800] BF16 for token_embd.weight so vocab > 128799 while keeping the synthetic GGUF tiny.
+        tensors = [
+            ("token_embd.weight", 30, [1, 128800]),
+            ("output_norm.weight", 0, [D]),
+            ("output.weight", 30, [D, 5]),
+            ("blk.1.engram_embd.weight", 14, [HD, ROWS]),
+            ("blk.1.engram_wkv.weight", 30, [D, HD]),
+            ("blk.1.engram_q.weight", 0, [HD, D]),
+            ("blk.1.engram_k.weight", 0, [HD, D]),
+        ]
+        write_gguf(m / "model-00001-of-00001.gguf", kv, tensors)
+        ddir = root / "dspark"
+        ddir.mkdir(parents=True, exist_ok=True)
+        (ddir / "dspark.bin").write_bytes(b"\0" * (128 * 17 + 8))
+        dtensors = [["mtp.0.attn_norm.weight", "BF16", 0, 8, [4]]] + [
+            ["mtp.0.ffn.experts.%d.w1.weight" % e, "MXFP4", 8 + e * 17, 17, [1, 32]] for e in range(128)
+        ]
+        dj = ddir / "dspark.json"
+        dj.write_text(json.dumps({"tensors": dtensors}), encoding="utf-8")
+        return m, dj
+
+    def test_pruned_v41_flash_trunk_fills_dspark_geometry(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            m, dj = self.make_model_and_drafter(root, n_experts=192)
+            out = root / "pack"
+            p = run_pack("--model", str(m), "--drafter", str(dj), "--out", str(out))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("DeepSeek-V4.1-Flash's own values", p.stdout)
+            geo = self.parse_ds4_txt(out / "ds4.txt")
+            self.assertEqual(
+                {
+                    "dspark_block_size": geo["dspark_block_size"],
+                    "dspark_noise_token_id": geo["dspark_noise_token_id"],
+                    "dspark_markov_rank": geo["dspark_markov_rank"],
+                    "dspark_n_routed_experts": geo["dspark_n_routed_experts"],
+                    "dspark_num_experts_per_tok": geo["dspark_num_experts_per_tok"],
+                    "dspark_target_layer_ids": geo["dspark_target_layer_ids"],
+                },
+                {
+                    "dspark_block_size": "5",
+                    "dspark_noise_token_id": "128799",
+                    "dspark_markov_rank": "256",
+                    "dspark_n_routed_experts": "128",
+                    "dspark_num_experts_per_tok": "3",
+                    "dspark_target_layer_ids": "37,38,39",
+                },
+            )
+            files, tensors = parse_tensors_txt(out / "tensors.txt")
+            self.assertEqual(files, {0: "model-00001-of-00001.gguf", 1: "../dspark/dspark.bin"})
+            self.assertEqual(tensors["mtp.0.attn_norm.weight"][1], 1)
+            self.assertEqual(tensors["mtp.0.ffn.experts.127.w1.weight"][1], 1)
+
+    def test_out_of_range_expert_count_skips_drafter_with_warning(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            m, dj = self.make_model_and_drafter(root, n_experts=512)
+            out = root / "pack"
+            p = run_pack("--model", str(m), "--drafter", str(dj), "--out", str(out))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("WARNING: the DSpark drafter", p.stderr)
+            self.assertIn("dspark_block_size", p.stderr)
+            geo = self.parse_ds4_txt(out / "ds4.txt")
+            self.assertEqual(geo["dspark_block_size"], "0")
+            self.assertEqual(geo["dspark_noise_token_id"], "0")
+            self.assertEqual(geo["dspark_markov_rank"], "0")
+            self.assertEqual(geo["dspark_n_routed_experts"], "0")
+            self.assertEqual(geo["dspark_num_experts_per_tok"], "0")
+            self.assertEqual(geo["dspark_target_layer_ids"], "37,38,39")
+            files, tensors = parse_tensors_txt(out / "tensors.txt")
+            self.assertEqual(files, {0: "model-00001-of-00001.gguf"})
+            self.assertFalse(any(name.startswith("mtp.") for name in tensors))
 
 
 if __name__ == "__main__":
