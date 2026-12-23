@@ -47,11 +47,44 @@ def find_config(root: Path, name) -> Path | None:
     n = n.removesuffix(":latest").removesuffix(".json")
     if not n or "/" in n or "\\" in n or n.startswith("."):
         return None
-    for p in models.config_paths(root):
-        stem = p.name.removesuffix(".json")
-        if n in (stem, stem.removeprefix("maya-")):
+    paths = models.config_paths(root)
+    # A canonical ID must win over another config's optional leading-"maya-" alias.
+    for p in paths:
+        if n == public_name(p):
+            return p
+    for p in paths:
+        if n == public_name(p).removeprefix("maya-"):
             return p
     return None
+
+
+def openai_listing(configs: list[dict], live: dict | None) -> list[dict]:
+    """OpenAI catalog: stable config IDs (also accepted by /api/chat), plus the legacy live alias.
+
+    Several quantizations can have the same model_name, so filenames, not display names,
+    identify installed models. Only the running entry inherits actual engine metadata.
+    """
+    entries = []
+    for cfg in configs:
+        if not cfg.get("ok"):
+            continue
+        ident = public_name(Path(cfg["file"]))
+        if cfg.get("running") and live is not None:
+            entries.append({**live, "id": ident})
+            continue
+        settings = cfg.get("settings") or {}
+        entry = {"id": ident, "object": "model", "status": {"value": "unloaded"},
+                 "architecture": {"input_modalities": ["text", "image"] if settings.get("images") else ["text"],
+                                  "output_modalities": ["text"]}}
+        context = settings.get("context")
+        if isinstance(context, int) and context > 0:
+            entry.update(context_length=context, meta={"n_ctx": context})
+        entries.append(entry)
+    # Existing clients may have saved the engine's old /v1/models ID. Keep it advertised
+    # when it does not collide with an installed config's canonical ID.
+    if live is not None and not any(e["id"] == live["id"] for e in entries):
+        entries.insert(0, live)
+    return entries
 
 
 def _iso(t) -> str:
