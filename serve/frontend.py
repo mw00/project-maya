@@ -867,9 +867,9 @@ def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False,
                 message["content"] = _parts_of(message["content"])
             message["content"] = _sanitize_content(message.get("content"))   # (malformed parts - media or not -
             #  reached the reference encoder as AttributeError/TypeError: see _sanitize_content)
-            for call in message.get("tool_calls") or []:
-                function = call.get("function") or {}
-                if "arguments" not in function:
+            for call in message.get("tool_calls") if isinstance(message.get("tool_calls"), list) else []:
+                function = call.get("function") if isinstance(call, dict) else None
+                if not isinstance(function, dict) or "arguments" not in function:
                     continue
                 original = arguments = function["arguments"]
                 # Decode before literal marking: JSON Unicode escapes can hide
@@ -930,8 +930,10 @@ def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False,
             out["name"] = m["name"]
         if m.get("tool_calls"):
             calls = []
-            for c in m["tool_calls"]:
-                fn = c.get("function", c)
+            for c in m["tool_calls"] if isinstance(m["tool_calls"], list) else []:
+                fn = c.get("function", c) if isinstance(c, dict) else None
+                if not isinstance(fn, dict):
+                    continue                     # (a malformed call entry: skip it, not AttributeError)
                 args = fn.get("arguments")
                 if isinstance(args, str):               # the template requires a mapping, not a JSON string
                     args = json.loads(args) if args.strip() else {}
