@@ -49,6 +49,8 @@ struct convo_options {
     std::string file;                     // the kept conversations' file ("" : none)
     std::string key;                      // the identity a file must carry
     uint64_t file_bytes    = UINT64_MAX;  // the most the file may hold
+    std::string live_file;                // MAYA_NC_LIVE_FILE: the live conversation alone, streamed ("" : none)
+    std::string live_key;                 // the identity that file must carry
 };
 
 // The server's restore positions for one prompt (7.4); -1: none.
@@ -124,6 +126,11 @@ class convo {
     // The file (no-ops without one or without backend::state_io). Never throw: a failure is a log line.
     void load();
     void save();
+    // MAYA_NC_LIVE_FILE (no-ops without it): the live conversation and its points written at QUIT, its state streamed
+    // from where it lives (no copy in RAM); read back at the start by mapping the file, so a long conversation (1M
+    // inputs, ~10 GiB) goes on after a restart without being read again. Never throw: a failure is a log line.
+    void live_load();
+    void live_save();
 
     // For the tests and the log.
     size_t                kept() const;

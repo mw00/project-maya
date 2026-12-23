@@ -790,6 +790,18 @@ struct channel {
         std::lock_guard<std::mutex> lk(m);
         return ended && q.empty();
     }
+
+    // A line or the end of input waits (the engine's idle work stops for it)
+    bool waiting() {
+        std::lock_guard<std::mutex> lk(m);
+        return !q.empty() || ended;
+    }
+
+    // Waits up to ms for a line or the end of input: true when one came
+    bool wait_for(double ms) {
+        std::unique_lock<std::mutex> lk(m);
+        return cv.wait_for(lk, std::chrono::duration<double, std::milli>(ms), [&] { return !q.empty() || ended; });
+    }
 };
 
 // The rid= of a GEN line, in the several-conversation mode: the field after the command word that starts `rid=`, its
@@ -1476,6 +1488,8 @@ struct serve_session::impl {
         c.file          = keep_file ? o.keep_file : std::string();
         c.key           = keep_file ? o.keep_key : std::string();
         c.file_bytes    = o.keep_file_bytes;
+        c.live_file     = keep_file ? o.live_file : std::string();
+        c.live_key      = keep_file ? o.live_key : std::string();
         return c;
     }
 
@@ -2736,6 +2750,21 @@ struct serve_session::impl {
         s.used    = ++use_clock;
     }
 
+    // Before the worker waits for a line: the backend's idle work (backend::idle_quiet_ms, e.g. MAYA_NC_SETTLE_IDLE_MS),
+    // once that long has passed without one, until it is done or a line comes
+    void idle_work() {
+        const double quiet = be.idle_quiet_ms();
+        if (quiet <= 0.0 || ch->wait_for(quiet)) {
+            return;
+        }
+        try {
+            while (be.idle_work([this] { return ch->waiting(); })) {
+            }
+        } catch (const std::exception & e) {
+            say(std::string("nemochonk serve: idle work failed: ") + e.what());
+        }
+    }
+
     // The worker with several conversations: the lines that wait, then a turn
     int work_multi() {
         for (;;) {
@@ -2762,6 +2791,7 @@ struct serve_session::impl {
                     return out_broken ? 1 : 0;
                 }
                 channel::item w;
+                idle_work();
                 if (!ch->pop(w)) {
                     return out_broken ? 1 : 0;
                 }
@@ -2781,7 +2811,7 @@ struct serve_session::impl {
             return work_multi();
         }
         channel::item it;
-        while (!out_broken && ch->pop(it)) {
+        while (!out_broken && (idle_work(), ch->pop(it))) {
             if (it.index > 0) {
                 gen(it.line, it.index);
             } else {
@@ -2804,8 +2834,10 @@ int serve_session::run() {
     // the conversations kept at the last QUIT (7.3): before READY, so the start time covers it
     if (P.n_par > 1) {
         P.slots[0]->cv->load();
+        P.slots[0]->cv->live_load();
     } else {
         P.cv.load();
+        P.cv.live_load();
     }
     std::string s;
     for (const std::string & l : serve_info_lines(P.be, P.opt)) {
@@ -2853,8 +2885,10 @@ int serve_session::run() {
     wd_end();
     // QUIT, the end of input or a closed output: what is kept goes to its file (7.3)
     if (P.n_par > 1) {
+        P.slots[0]->cv->live_save();
         P.slots[0]->cv->save();
     } else {
+        P.cv.live_save();
         P.cv.save();
     }
     if (P.ch->reader_done.load() || !P.out_broken) {

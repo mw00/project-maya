@@ -48,6 +48,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <memory>
 #include <string>
@@ -316,6 +317,16 @@ class backend {
         (void) out;
         throw error("this backend does not write a sequence's state to bytes");
     }
+    // seq_write into a file at its current offset (MAYA_NC_LIVE_FILE), without holding the bytes in RAM where the
+    // backend can; returns the bytes written. Throws on a write error.
+    virtual uint64_t seq_write_file(int32_t seq, std::FILE * f) const {
+        std::vector<uint8_t> out;
+        seq_write(seq, out);
+        if (!out.empty() && std::fwrite(out.data(), 1, out.size(), f) != out.size()) {
+            throw error("a sequence state could not be written to the file");
+        }
+        return (uint64_t) out.size();
+    }
     // seq (an existing sequence) becomes the state the bytes hold. Throws, leaving seq as it was, on bytes that are
     // damaged, cut short, another model's or another K/V type's, or that hold more than n_ctx inputs.
     virtual void seq_read(int32_t seq, const uint8_t * data, size_t n) {
@@ -400,6 +411,17 @@ class backend {
     // True when the last seq_append paid a one-time warmup cost (e.g. CUDA/HIP graph capture & instantiation)
     // so adaptive draft timing skips recording that spike as steady-state verify latency.
     virtual bool last_step_warmup() const { return false; }
+
+    // Work an idle engine may do between requests (opt-in by the backend; the defaults: none).  idle_quiet_ms() > 0:
+    // after that long without a request the server calls idle_work until it returns false.  idle_work does a bounded
+    // piece, polls `waiting` (true: a request or the end of input waits) between its steps, leaves every table it
+    // touches whole, and returns false once it has nothing more to do or `waiting` said true.  On the worker thread
+    // that runs the requests: never beside one.
+    virtual double idle_quiet_ms() const { return 0.0; }
+    virtual bool   idle_work(const std::function<bool()> & waiting) {
+        (void) waiting;
+        return false;
+    }
 };
 
 // --- the backends ----------------------------------------------------------------------------------------------

@@ -13,6 +13,14 @@
 #include <fstream>
 #include <system_error>
 #include <utility>
+#include <chrono>
+#if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#define NC_LIVE_MMAP 1
+#endif
 
 namespace nc {
 
@@ -33,6 +41,8 @@ double mib(uint64_t b) {
 
 const char     FILE_MAGIC[4] = {'Q', '4', 'C', 'V'};
 const uint32_t FILE_VERSION  = 1;
+const char     LIVE_MAGIC[4] = {'N', 'C', 'L', 'V'};
+const uint32_t LIVE_VERSION  = 1;
 
 // --- little-endian bytes ---------------------------------------------------------------------------------------
 void put_u8(std::vector<uint8_t> & o, uint8_t v) {
@@ -729,6 +739,203 @@ struct convo::impl {
         }
     }
 
+    // --- the live file (MAYA_NC_LIVE_FILE) -----------------------------------------------------------------------
+    // NCLV | version | key | history | points (pos, root, bytes) | the state's length | the state (seq_write's bytes)
+    void live_save() {
+        if (o.live_file.empty() || !io) {
+            return;
+        }
+        if (steer_key != 0 || !live_pics.empty() || live.empty() || seq < 0) {
+            say("maya-nemochonk: live file: no plain live conversation: nothing written");
+            return;
+        }
+        const auto           t0 = std::chrono::steady_clock::now();
+        std::vector<uint8_t> head;
+        head.insert(head.end(), LIVE_MAGIC, LIVE_MAGIC + 4);
+        put_u32(head, LIVE_VERSION);
+        put_u32(head, (uint32_t) o.live_key.size());
+        head.insert(head.end(), o.live_key.begin(), o.live_key.end());
+        put_u64(head, (uint64_t) live.size());
+        for (int32_t t : live) {
+            put_u32(head, (uint32_t) t);
+        }
+        put_u32(head, (uint32_t) pts.size());
+        for (const point & p : pts) {
+            std::vector<uint8_t> b;
+            be.rp_write(p.id, b);
+            put_u64(head, (uint64_t) p.pos);
+            put_u8(head, p.root ? 1 : 0);
+            put_bytes(head, b);
+        }
+        const std::filesystem::path p   = std::filesystem::u8path(o.live_file);
+        std::filesystem::path       tmp = p;
+        tmp += ".tmp";
+        std::error_code ec;
+        std::FILE *     f = std::fopen(tmp.string().c_str(), "wb");
+        if (!f) {
+            say("maya-nemochonk: live file: could not open " + tmp.string());
+            return;
+        }
+        bool     ok   = std::fwrite(head.data(), 1, head.size(), f) == head.size();
+        uint64_t n    = 0;
+        uint8_t  z[8] = {};
+        ok            = ok && std::fwrite(z, 1, 8, f) == 8;
+        try {
+            if (ok) {
+                n = be.seq_write_file(seq, f);
+            }
+        } catch (const std::exception & e) {
+            say(std::string("maya-nemochonk: live file: the state was not written: ") + e.what());
+            ok = false;
+        }
+        if (ok) {
+            std::vector<uint8_t> nb;
+            put_u64(nb, n);
+            ok = std::fseek(f, (long) head.size(), SEEK_SET) == 0 && std::fwrite(nb.data(), 1, 8, f) == 8;
+        }
+        ok = (std::fclose(f) == 0) && ok;
+        if (ok) {
+            std::filesystem::rename(tmp, p, ec);
+            ok = !ec;
+        }
+        if (!ok) {
+            std::error_code ec2;
+            std::filesystem::remove(tmp, ec2);
+            say("maya-nemochonk: live file: could not write " + o.live_file);
+            return;
+        }
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        say(fmt("maya-nemochonk: live file: wrote the live conversation (%zu tokens, %zu points, %.1f MiB) in %.1f s to ",
+                live.size(), pts.size(), mib(head.size() + 8 + n), s) +
+            o.live_file);
+    }
+
+    void live_load() {
+        if (o.live_file.empty() || !io) {
+            return;
+        }
+        const std::filesystem::path p = std::filesystem::u8path(o.live_file);
+        std::error_code             ec;
+        if (!std::filesystem::exists(p, ec)) {
+            say("maya-nemochonk: live file: " + o.live_file + " does not exist yet");
+            return;
+        }
+        const auto      t0   = std::chrono::steady_clock::now();
+        const uint8_t * base = nullptr;
+        size_t          size = 0;
+#if NC_LIVE_MMAP
+        const int fd = ::open(p.string().c_str(), O_RDONLY);
+        struct stat sb {};
+        if (fd < 0 || ::fstat(fd, &sb) != 0 || sb.st_size <= 0) {
+            if (fd >= 0) {
+                ::close(fd);
+            }
+            say("maya-nemochonk: live file: could not open " + o.live_file);
+            return;
+        }
+        size        = (size_t) sb.st_size;
+        void * m    = ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (m == MAP_FAILED) {
+            ::close(fd);
+            say("maya-nemochonk: live file: could not map " + o.live_file);
+            return;
+        }
+        ::madvise(m, size, MADV_SEQUENTIAL);
+        base = (const uint8_t *) m;
+        auto unmap = [&] {
+            ::munmap(m, size);
+#ifdef POSIX_FADV_DONTNEED
+            ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);  // its pages are the state's copy now
+#endif
+            ::close(fd);
+        };
+#else
+        std::vector<uint8_t> buf;
+        {
+            std::ifstream f(p, std::ios::binary | std::ios::ate);
+            buf.resize((size_t) f.tellg());
+            f.seekg(0);
+            f.read((char *) buf.data(), (std::streamsize) buf.size());
+        }
+        base = buf.data();
+        size = buf.size();
+        auto unmap = [&] { std::vector<uint8_t>().swap(buf); };
+#endif
+        size_t np_taken = 0;
+        try {
+            reader r{base, size};
+            if (std::memcmp(r.take(4), LIVE_MAGIC, 4) != 0) {
+                throw error("not a live conversation's file");
+            }
+            if (r.u32() != LIVE_VERSION) {
+                throw error("another version of the layout");
+            }
+            const uint32_t  kl = r.u32();
+            const uint8_t * kp = r.take(kl);
+            if (std::string((const char *) kp, kl) != o.live_key) {
+                throw error("another model's, engine's or K/V type's");
+            }
+            const uint64_t nh = r.u64();
+            if (nh == 0 || nh > (uint64_t) r.left / 4) {
+                throw error("a history of a wrong length");
+            }
+            std::vector<int32_t> hist((size_t) nh);
+            for (auto & t : hist) {
+                t = (int32_t) r.u32();
+            }
+            struct lp {
+                int64_t         pos;
+                bool            root;
+                const uint8_t * b;
+                uint64_t        n;
+            };
+            std::vector<lp> lps;
+            const uint32_t  np = r.u32();
+            for (uint32_t k = 0; k < np; ++k) {
+                lp x;
+                x.pos  = (int64_t) r.u64();
+                x.root = r.u8() != 0;
+                x.n    = r.u64();
+                x.b    = r.take(x.n);
+                lps.push_back(x);
+            }
+            const uint64_t  sl = r.u64();
+            const uint8_t * s  = r.take(sl);
+            if (r.left != 0) {
+                throw error("bytes past its end");
+            }
+            drop();
+            be.seq_read(get_seq(), s, (size_t) sl);
+            if (be.seq_len(seq) != (int64_t) nh) {
+                be.seq_clear(seq);
+                throw error("its state and its history differ in length");
+            }
+            live = std::move(hist);
+            for (const lp & x : lps) {
+                if (x.pos <= 0 || x.pos > (int64_t) nh) {
+                    continue;
+                }
+                const restore_point rp = be.rp_read(x.b, (size_t) x.n);
+                if (rp.pos != x.pos) {
+                    be.rp_free(rp.id);
+                    continue;
+                }
+                add_point(rp, x.root);
+                ++np_taken;
+            }
+        } catch (const std::exception & e) {
+            unmap();
+            say("maya-nemochonk: live file: " + o.live_file + " is not read: " + e.what());
+            return;
+        }
+        unmap();
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        say(fmt("maya-nemochonk: live file: read the live conversation (%zu tokens, %zu points, %.1f MiB) in %.1f s "
+                "from ",
+                live.size(), np_taken, mib(size), s) +
+            o.live_file);
+    }
+
     // --- the file ----------------------------------------------------------------------------------------------
     std::filesystem::path path() const { return std::filesystem::u8path(o.file); }
 
@@ -1068,6 +1275,22 @@ void convo::save() {
         p_->save();
     } catch (const std::exception & e) {
         p_->say(std::string("maya-nemochonk: slots: the file was not written: ") + e.what());
+    }
+}
+
+void convo::live_load() {
+    try {
+        p_->live_load();
+    } catch (const std::exception & e) {
+        p_->say(std::string("maya-nemochonk: live file: not read: ") + e.what());
+    }
+}
+
+void convo::live_save() {
+    try {
+        p_->live_save();
+    } catch (const std::exception & e) {
+        p_->say(std::string("maya-nemochonk: live file: not written: ") + e.what());
     }
 }
 
