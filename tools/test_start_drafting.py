@@ -48,6 +48,22 @@ class StartDraftingTests(unittest.TestCase):
             rc = maya.main()
         return rc, seen, ok_mock, warn_mock, start_mock
 
+    def test_nemochonk_start_with_parallel_drafting(self):
+        self.path = self.tmp / "maya-nemochonk.json"
+        self.write_cfg({"exe": "maya-nemochonk", "backend": "cuda", "gpu": [0],
+                        "args": ["--serve", "--model", "model.gguf", "--parallel", "4", "--drafting", "off"],
+                        "installer": {"family": "nemochonk", "drafting": "off"}})
+        for mode in ("auto", "mtp", "lookup", "mtp+lookup", "off"):
+            with self.subTest(mode=mode):
+                rc, seen, _, warn, start = self.run_start("--parallel", "4", "--drafting", mode)
+                self.assertEqual(rc, 0)
+                start.assert_called_once()
+                warn.assert_not_called()
+                cfg = seen["cfg"]
+                self.assertEqual(maya.flag_value(cfg["args"], "--drafting"), mode)
+                self.assertEqual(cfg["installer"]["drafting"], mode)
+                self.assertEqual(maya.parallel_of(cfg), 4)
+
     def test_qwen4moe_start_applies_drafting_off_on_measure(self):
         base = {
             "exe": "maya-qwen4moe",

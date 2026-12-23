@@ -476,9 +476,9 @@ def qwen4moe_draft_of(args: list) -> str:
 
 
 def nemochonk_draft_of(args: list) -> str:
-    """NemoChonk drafting choice: --drafting auto (default), mtp, or off ('none')."""
+    """Keep explicit source selections when the dashboard saves the whole form."""
     how = flag(args, "--drafting", "auto")
-    return "none" if how == "off" else "mtp" if how == "mtp" else "auto"
+    return "none" if how == "off" else how if how in ("mtp", "lookup", "mtp+lookup") else "auto"
 
 
 _nc_mtp: dict = {}
@@ -516,15 +516,15 @@ def nemochonk_has_mtp(cfg: dict) -> bool | None:
     """Whether a NemoChonk config has an MTP drafter: explicit --mtp, a sidecar mtp-*.gguf beside --model, or
     an inline MTP block in the GGUF (Maya-L: nextn_predict_layers/num_mtp_layers > 0 or mtp_layers.*/blk.<n>.*).
     Returns None when the GGUF cannot be read (not on disk yet), matching qwen4moe_has_mtp."""
-    if (cfg.get("installer") or {}).get("mtp") in ("builtin", "inline", True):
-        return True
+    # Older setups also marked a user's own GGUF as builtin. Prefer the actual file when available.
+    declared = True if (cfg.get("installer") or {}).get("mtp") in ("builtin", "inline", True) else None
     args = [str(a) for a in cfg.get("args") or []]
     mtp = flag(args, "--mtp")
     if mtp and Path(mtp).is_file():
         return True
     p = qwen4moe_gguf(cfg)
     if p is None:
-        return None
+        return declared
     if p.parent.is_dir():
         try:
             if any(p.parent.glob("mtp-*.gguf")):
@@ -534,7 +534,7 @@ def nemochonk_has_mtp(cfg: dict) -> bool | None:
     try:
         st = p.stat()
     except OSError:
-        return None
+        return declared
     key = (str(p), st.st_size, st.st_mtime_ns)
     if key not in _nc_mtp:
         try:
@@ -562,7 +562,7 @@ def nemochonk_has_mtp(cfg: dict) -> bool | None:
                         break
             _nc_mtp[key] = has
         except Exception:  # noqa: BLE001 - not readable: not known
-            return None
+            return declared
     return _nc_mtp[key]
 
 
@@ -736,7 +736,8 @@ def _choices(cfg: dict) -> dict:
                 "kv": list(QWEN4MOE_KV) + (["custom"] if Q4S.custom_kv_args(cfg.get("args")) else [])}
     if family(cfg) == "nemochonk":
         mtp = nemochonk_has_mtp(cfg) is not False
-        return {"draft": ["auto", "mtp", "none"] if mtp else ["none"], "images": nemochonk_has_mmproj(cfg),
+        return {"draft": ["auto", "mtp", "lookup", "mtp+lookup", "none"] if mtp else ["auto", "lookup", "none"],
+                "images": nemochonk_has_mmproj(cfg),
                 "kv": list(NEMOCHONK_KV)}
     if family(cfg) == "ik2" and cfg.get("backend") == "intel":   # (Intel: plain decoding, text only for now)
         return {"draft": ["none"], "images": False}
@@ -1085,9 +1086,12 @@ def apply(cfg: dict, settings: dict) -> dict:
         shown = nemochonk_draft_of(args)
         if "draft" in settings and settings["draft"] != shown:
             if settings["draft"] not in can["draft"]:
-                raise ValueError("Drafting: this NemoChonk GGUF has no MTP drafter" if settings["draft"] == "mtp"
-                                 else "Drafting: auto, MTP or none")
-            args = set_flag(args, "--drafting", {"auto": "auto", "mtp": "mtp"}.get(settings["draft"], "off"))
+                raise ValueError("Drafting: this NemoChonk GGUF has no MTP drafter"
+                                 if settings["draft"] in ("mtp", "mtp+lookup") else "Unknown Mistral drafting mode")
+            mode = "off" if settings["draft"] == "none" else settings["draft"]
+            args = set_flag(args, "--drafting", mode)
+            if isinstance(out.get("installer"), dict):
+                out["installer"]["drafting"] = mode
         v = _dec(s, "reserve_gb", 0, 64, "VRAM kept free")
         args = set_flag(args, "--reserve-gb", f"{v:g}") if v is not None else drop_flag(args, "--reserve-gb")
         for key, name, lo, hi, what in (("prefill_chunk", "--prefill-chunk", 16, 65536, "Prompt chunk"),

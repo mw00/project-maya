@@ -3350,14 +3350,12 @@ def setup_title(cfg: dict) -> str:
 # (maya-ds4 --parallel: a conversation's state each, their tokens decoded together), MiniMax-M3.1-Flash's (maya-mm3
 # --parallel: a KV cache each in VRAM - no KV streaming, no DSpark); and Inkling-2-Mini's (maya-ik2 --parallel: the
 # resident path on one GPU, a slot each with the context shared out, no drafting - not Inkling-2-Small's, see
-# parallel_ok); and Qwen4-35B-A3B's (maya-qwen4moe --parallel: a sequence each, their tokens in one batched step)
-PARALLEL_FAMILIES = ("glm", "deepseek", "minimax", "qwen4moe")
+# parallel_ok). Qwen4 and Mistral 5 Nano keep one sequence per chat. Nano also verifies drafts per sequence.
+PARALLEL_FAMILIES = ("glm", "deepseek", "minimax", "qwen4moe", "nemochonk")
 
 
 def parallel_ok(a, family: str, cfg: dict | None = None) -> bool:
-    """Whether --parallel is a setting of this model: GLM-5.3-Flash, DeepSeek, MiniMax, and Inkling 2 Mini (from the
-    config when there is one, else from the setup's options) - not Inkling 2 Small, whose engine runs it only where
-    every expert stays on one GPU, which Maya has not run Small on."""
+    """Inkling support depends on the size. The other supported families accept --parallel directly."""
     if family == "ik2":
         return Q.is_ik2_mini(cfg) if cfg is not None else not ik2_small(a)
     return family in PARALLEL_FAMILIES
@@ -3371,8 +3369,8 @@ def check_parallel(a, family: str, cfg: dict | None = None) -> None:
         model = DS4 if family == "deepseek" else MM3 if family == "minimax" else HY4 if family == "hy4" else \
             ik2 if family == "ik2" else LING if family == "ling" else QWEN4_SHOWN if family == "qwen4moe" else \
             NEMOCHONK_SHOWN if family == "nemochonk" else QWEN_SHOWN
-        fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, {IK2_SHOWN} and "
-             f"{QWEN4_SHOWN}; {model} serves one request at a time",
+        fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, {IK2_SHOWN}, "
+             f"{QWEN4_SHOWN} and {NEMOCHONK_SHOWN}. {model} serves one request at a time",
              "remove --parallel; saved conversations do not enable simultaneous decoding")
 
 
@@ -7009,9 +7007,17 @@ def set_drafting(cfg: dict, value: str) -> tuple[str | None, str | None]:
     fam = config_family(cfg)
     backend = cfg.get("backend", "cuda")
     args = cfg.setdefault("args", [])
+    if value in NEMOCHONK_DRAFT_CHOICES and fam != "nemochonk":
+        return None, f"--drafting {value} is available for Mistral 5 Nano only"
     if backend == "metal":
         return None, (f"--drafting is a setup setting on Metal: {ME} --setup --draft mtp|dflash2 picks the drafter; "
                       "this start keeps the config as it is")
+    if fam == "nemochonk":
+        mode = nemochonk_drafting_mode(value)
+        set_arg(args, "--drafting", mode)
+        if isinstance(cfg.get("installer"), dict):
+            cfg["installer"]["drafting"] = mode
+        return f"{mode} (--drafting {mode})", None
     if fam == "qwen4moe":
         mode = Q4S.drafting_of(value, [])
         if backend == "intel" and mode != "off":
@@ -10068,6 +10074,8 @@ def _set_up(a, prev: dict) -> Path | None:
         a.intel_glm_test = True                        # (this run's first start asks the test question)
     S.model_named(FAMILY_TITLE.get(family, Q.MODEL.get(family, family)))
     check_parallel(a, family)
+    if family != "nemochonk" and getattr(a, "drafting", None) in NEMOCHONK_DRAFT_CHOICES:
+        fail(f"--drafting {a.drafting} is available for Mistral 5 Nano only", "remove --drafting")
     if config_family(prev) != family:
         prev = next((c for c in map(read_json, configs()) if config_family(c) == family and
                      c.get("backend", "cuda") == a.backend), {})
@@ -16545,6 +16553,16 @@ def nemochonk_engine_flags(exe: Path | None = None) -> set[str]:
         return set()
 
 
+NEMOCHONK_DRAFT_CHOICES = ("auto", "lookup", "mtp+lookup")  # additional launcher options for this engine
+
+
+def nemochonk_drafting_mode(value: str) -> str:
+    """Translate the launcher's shared choices and keep the engine's explicit modes intact."""
+    if value in ("auto", "off", "mtp", "lookup", "mtp+lookup", "on"):
+        return value
+    return "on" if value == "dfly2" else "auto"
+
+
 def nemochonk_default_drafting(pc: dict) -> str:
     """Recommended drafting mode for maya-nemochonk on this PC:
     - 1x CUDA card under 60 GB VRAM (e.g. 1x V100 32 GB offload): 'off' (MTP verification multiplies PCIe RAM->VRAM
@@ -16583,7 +16601,7 @@ def nemochonk_platform_args(pc: dict, gguf: Path, ctx: int, kv: str, drafting: s
         if not has_apu:                                # (discrete AMD PC: leave compositor headroom; omit --ram-gb)
             res = max(2.0, hip_reserve_mib(gpus) / 1024.0)
             args += ["--reserve-gb", f"{res:.1f}"]
-    args += ["--drafting", drafting if drafting in ("auto", "mtp") else "off"]
+    args += ["--drafting", nemochonk_drafting_mode(drafting)]
     if mmproj is not None and (engine_flags is None or "--mmproj" in engine_flags):
         args += ["--mmproj", str(mmproj)]
     return args
@@ -16619,6 +16637,10 @@ def write_config_nemochonk(a, pc: dict, meta: dict | None, gguf: Path, tok: Path
     use_mmproj = mmproj if (mmproj is not None and not getattr(a, "no_vision", False)) else None
     args = nemochonk_platform_args(pc, gguf, ctx, kv, drafting, mmproj=use_mmproj, engine_flags=flags)
     kept = keep_args([str(x) for x in old.get("args") or []], args, NEMOCHONK_KEPT_FLAGS)
+    if getattr(a, "parallel", None) is not None:
+        set_arg(args, "--parallel", a.parallel)
+    else:
+        kept += keep_args(old.get("args") or [], args, ("--parallel",))
     if getattr(a, "vram_reserve_mib", None) is not None:
         put = set_vram_reserve(args, "nemochonk", a.vram_reserve_mib)
         kept = [k for k in kept if not k.startswith("--reserve-gb ")]
@@ -16811,8 +16833,11 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
     if not kv_given and str(prev_kv).lower() in ("q8", "q8_0", "int8"):
         ok("KV cache switched from Q8 to AUTO (F16 up to 512K, then Q8; pass --kv q8 to force Q8)")
     draft_given = getattr(a, "drafting", None)
-    drafting = draft_given if draft_given in ("auto", "mtp", "off") else nemochonk_default_drafting(pc)
-    kv_gib = nemochonk_kv_bytes(ctx, kv) / (1 << 30)
+    saved = flag_value(prev_args, "--drafting") if prev.get("backend") == pc.get("backend") else None
+    drafting = nemochonk_drafting_mode(draft_given or saved or nemochonk_default_drafting(pc))
+    slots = getattr(a, "parallel", None) or parallel_of(prev)
+    layers = 8 if drafting in ("off", "lookup") else 9
+    kv_gib = slots * nemochonk_kv_bytes(ctx, kv, layers) / (1 << 30)
     ok(f"model: {Q.shown('nemochonk', key)} ({context_label(ctx)}, {kv.upper()} cache ~{kv_gib:.2f} GiB, drafting {drafting})")
     ok(f"model folder: {d}")
 
@@ -17140,9 +17165,9 @@ def main() -> int:
     ap.add_argument("--context", type=int, help=f"context length in tokens (default {DEFAULT_CONTEXT}; a setup flag: "
                                                  "a start of an installed config keeps its own, see --config)")
     ap.add_argument("--parallel", type=int, choices=range(1, 9), metavar="N",
-                    help="GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and Inkling 2 Mini: answer up to N "
-                         "requests at once (1-8, default 1), kept in the config: they are decoded together, more "
-                         "tokens per second in all; each extra conversation keeps its own context in VRAM, which the "
+                    help="GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Qwen4-35B-A3B, Mistral 5 Nano "
+                         "and Inkling 2 Mini can answer up to N requests at once (1-8, default 1). Maya saves this "
+                         "setting. Mistral can draft for each conversation. Each extra GPU context uses VRAM that the "
                          "expert cache gives up (MiniMax: no KV streaming and no DSpark while N is above 1; Inkling 2 "
                          "Mini: where every expert stays in VRAM on one GPU, the context shared out between the N, "
                          "no drafting while N is above 1); Inkling 2 Small, Qwen-3.8-Flash-Next and Hy4-Flash serve "
@@ -17228,14 +17253,14 @@ def main() -> int:
                          "without it (sustained speed, ~5-30 minutes, the model loaded twice) and keep the faster; "
                          "then start the model "
                          "(with --no-start: only measure)")
-    ap.add_argument("--drafting", choices=("measure", "on", "off", "mtp", "dfly2"),
+    ap.add_argument("--drafting", choices=("measure", "on", "off", "mtp", "dfly2") + NEMOCHONK_DRAFT_CHOICES,
                     help="the drafter (DFlash2 with --draft dflash2, DeepSeek's DSpark): measure = the speed "
                          "calibration keeps it only if it is faster on this PC (the default with --yes; asked "
                          "otherwise), on = draft with it, off = without it - both skip the measuring.  Hy4-Flash's "
                          "sizes: on = the MTP block where it fits in the VRAM, else the size's DFly2 drafter; mtp / "
                          "dfly2 = that one alone (another model: the same as on).  Qwen4-35B-A3B: measure = its engine "
                          "measures at its first start whether drafting pays (the default), on / mtp = its MTP block, off "
-                         "= none")
+                         "= none. Mistral 5 Nano accepts auto, mtp, lookup, mtp+lookup and off for all conversations")
     ap.add_argument("--fast-drafting", choices=["on", "off"],
                     help="Hy4-Flash's sizes on a small card (a setup setting, kept in the config): where the DFly2 "
                          "drafter has no room beside the cache's F16 rows at the context chosen, on keeps that context "

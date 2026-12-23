@@ -158,7 +158,7 @@ class NemoChonkModelsAndCatalog(unittest.TestCase):
                              "nemochonk_quant": "maya-l", "mtp": "builtin"}}
         self.assertTrue(models.nemochonk_has_mtp(cfg))
         caps = models.choices(cfg)
-        self.assertEqual(caps["draft"], ["auto", "mtp", "none"])
+        self.assertEqual(caps["draft"], ["auto", "mtp", "lookup", "mtp+lookup", "none"])
 
     def test_catalog_exposes_nemochonk_on_cuda_hip_intel(self):
         with tempfile.TemporaryDirectory() as td:

@@ -4638,6 +4638,9 @@ class Service:
                   **dict(getattr(self.engine, "info", {}) or {}), "maya_version": MAYA_VERSION,
                   "trained_context": self.trained_context,
                   **({"dspark": self.dspark} if self.dspark is not None else {})}
+        if engine.get("engine_kind") == "nemochonk":
+            # READY reports the capacity of the running engine, including CLI overrides.
+            engine["parallel"] = getattr(self.engine, "multi", 0) or 1
         # the drafters on (empty: drafting is off): the Monitor's Speculation says "off", or the draft acceptance
         engine["speculation"] = speculation_modes(engine, lookup=self.lookup)
         with self.status_lock:

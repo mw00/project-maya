@@ -801,11 +801,10 @@ int run(int argc, char ** argv) {
         return fail("the prompt is longer than the context", 2);
     }
 
-    const bool par_no_draft = a.parallel > 1;
-    const bool want_mtp = !par_no_draft && a.serve &&
+    const bool want_mtp = a.serve &&
                           (a.drafting == "mtp" || a.drafting == "mtp+lookup" ||
                            ((a.drafting == "auto" || a.drafting == "on") && m->has_mtp()));
-    const bool want_lookup = !par_no_draft && a.serve &&
+    const bool want_lookup = a.serve &&
                              (a.drafting == "lookup" || a.drafting == "mtp+lookup" || a.drafting == "on" ||
                               a.drafting == "auto");
 

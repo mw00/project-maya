@@ -244,7 +244,7 @@ class TestNemoChonkFrontend(unittest.TestCase):
             self.assertTrue(M.nemochonk_has_mtp(cfg_inline))
             self.assertTrue(M.nemochonk_pictures(cfg_inline))
             cap_inline = M._choices(cfg_inline)
-            self.assertEqual(cap_inline["draft"], ["auto", "mtp", "none"])
+            self.assertEqual(cap_inline["draft"], ["auto", "mtp", "lookup", "mtp+lookup", "none"])
             self.assertTrue(cap_inline["images"])
             self.assertEqual(M.vision_files(cfg_inline), [mmproj])
 
@@ -261,7 +261,7 @@ class TestNemoChonkFrontend(unittest.TestCase):
             self.assertTrue(M.nemochonk_has_mtp(cfg_sidecar))
             self.assertFalse(M.nemochonk_pictures(cfg_sidecar))
             cap_sidecar = M._choices(cfg_sidecar)
-            self.assertEqual(cap_sidecar["draft"], ["auto", "mtp", "none"])
+            self.assertEqual(cap_sidecar["draft"], cap_inline["draft"])
             self.assertFalse(cap_sidecar["images"])
 
             # Case 3: Plain trunk without MTP
@@ -271,7 +271,12 @@ class TestNemoChonkFrontend(unittest.TestCase):
             make_tiny_gguf.write_tiny_gguf(plain, seed=0, mtp=False)
             cfg_plain = {"exe": "build/maya-nemochonk", "args": ["--serve", "--model", str(plain)]}
             self.assertFalse(M.nemochonk_has_mtp(cfg_plain))
-            self.assertEqual(M._choices(cfg_plain)["draft"], ["none"])
+            cfg_plain["installer"] = {"family": "nemochonk", "mtp": "builtin"}
+            self.assertFalse(M.nemochonk_has_mtp(cfg_plain))
+            self.assertEqual(M._choices(cfg_plain)["draft"], ["auto", "lookup", "none"])
+            for mode in ("mtp", "mtp+lookup"):
+                with self.assertRaisesRegex(ValueError, "no MTP drafter"):
+                    M.apply(cfg_plain, {"draft": mode, "parallel": 2})
 
     def test_template_direct_render_levels(self):
         msgs = [{"role": "user", "content": "hi"}]
