@@ -534,14 +534,21 @@ struct Pack {
             return false;
         }
         std::vector<char> buf(1 << 16);
+        bool bad_tensors = false;
         while (std::fgets(buf.data(), (int) buf.size(), f) != nullptr) {
             char* s = buf.data();
             if (s[0] == 'f') {   // file <i> <name>
                 char name[4096];
                 int i = 0;
                 if (std::sscanf(s, "file %d %4095s", &i, name) == 2) {
+                    if (i < 0 || i > (1 << 16)) {
+                        bad_tensors = true;
+                        continue;
+                    }
                     if ((int) files.size() <= i) files.resize((size_t) i + 1);
                     files[(size_t) i] = name;
+                } else {
+                    bad_tensors = true;
                 }
                 continue;
             }
@@ -553,17 +560,41 @@ struct Pack {
             const char* fi = ::strtok_r(nullptr, " \n", &save);
             const char* off = ::strtok_r(nullptr, " \n", &save);
             const char* nb = ::strtok_r(nullptr, " \n", &save);
-            if (name == nullptr || nb == nullptr) continue;
+            if (name == nullptr || dt == nullptr || fi == nullptr || off == nullptr || nb == nullptr) {
+                bad_tensors = true;
+                continue;
+            }
+            char* fi_end = nullptr;
+            const long fi_n = std::strtol(fi, &fi_end, 10);
+            if (fi_end == fi || *fi_end != '\0' || fi_n < 0 || fi_n > (1 << 16)) {
+                bad_tensors = true;
+                continue;
+            }
             Tensor x;
             x.dtype = dt;
-            x.file = std::atoi(fi);
+            x.file = (int) fi_n;
             x.off = std::strtoull(off, nullptr, 10);
             x.bytes = std::strtoull(nb, nullptr, 10);
             while (const char* dim = ::strtok_r(nullptr, " \n", &save)) x.shape.push_back(std::atoll(dim));
             t.emplace(name, std::move(x));
         }
         std::fclose(f);
-        for (const std::string& fn : files) {
+        if (bad_tensors) {
+            err = d + "/tensors.txt: malformed file / tensor line";
+            return false;
+        }
+        for (const auto& [name, x] : t)
+            if (x.file < 0 || x.file >= (int) files.size()) {
+                err = d + "/tensors.txt: tensor " + name + " names file " + std::to_string(x.file) +
+                      ", not listed (the pack has " + std::to_string(files.size()) + ")";
+                return false;
+            }
+        for (size_t fi = 0; fi < files.size(); ++fi) {
+            const std::string& fn = files[fi];
+            if (fn.empty()) {
+                err = d + "/tensors.txt: file " + std::to_string(fi) + ": no name";
+                return false;
+            }
             const std::string p = model_dir + "/" + fn;
             const os::fd_t fd = os::open_ro(p);
             if (fd == os::kBadFd) {
@@ -644,12 +675,16 @@ struct Pack {
         return it == t.end() ? nullptr : &it->second;
     }
     bool read_at(int file, uint64_t off, uint64_t n, void* dst) const {   // (any thread; side by side where pfds is)
+        if (file < 0 || (size_t) file >= fds.size()) return false;
         if ((size_t) file < pfds.size() && pfds[(size_t) file] != os::kBadFd)
             return os::pread_par(pfds[(size_t) file], dst, n, off);
         return os::pread_full(fds[(size_t) file], dst, n, off);
     }
     bool read(const Tensor& x, void* dst) const { return read_at(x.file, x.off, x.bytes, dst); }
-    const uint8_t* at(int file, uint64_t off) const { return maps[(size_t) file].first + off; }   // (gguf: mapped)
+    const uint8_t* at(int file, uint64_t off) const {   // (gguf: mapped)
+        if (file < 0 || (size_t) file >= maps.size()) return nullptr;
+        return maps[(size_t) file].first + off;
+    }
 };
 
 // ------------------------------------------------------------------ geometry
