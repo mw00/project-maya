@@ -136,7 +136,7 @@ void usage() {
                  "           [--suffix-draft N]\n"
                  "           [--vision on|off] [--mmap-experts on|off|auto] [--experts N (lossy: the router's top N)]\n"
                  "           [--parallel N (--serve: N conversations at once)]\n"
-                 "           [--ssd-cache GB|auto|off [--ssd-policy lru|lfu|hyp]]   (the in-place experts in a RAM store; opt-in)\n"
+                 "           [--ssd-cache GB|auto|off [--ssd-policy lru|lfu|hyp]] [--ahead-pred FILE [--ahead-pred-min-par N]]\n"
                  "           [--ablate DIRECTION.gguf|ADAPTER.gguf [--ablate-layer N] [--ablate-scale F]\n"
                  "            [--ablate-default on|off]]   (--serve: GEN ablate=0|1 per request)\n"
                  "           (--ids I,J,... | @FILE [--images FILE] [--n N] [--dump-logits FILE] | --ppl FILE | --serve\n"
@@ -4568,7 +4568,9 @@ int main(int argc, char** argv) {
                 return 2;
             }
             o.ssd_policy = (v == "hyp" || v == "hyperbolic") ? 2 : v == "lfu" ? 1 : 0;
-        } else if (a == "--experts") o.experts = (int) num("--experts", 1, 256, true);
+        } else if (a == "--ahead-pred") o.ahead_pred = val("--ahead-pred");
+        else if (a == "--ahead-pred-min-par") o.ahead_pred_min_par = (int) num("--ahead-pred-min-par", 0, 256, true);
+        else if (a == "--experts") o.experts = (int) num("--experts", 1, 256, true);
         else if (a == "--images") images = val("--images");
         else if (a == "--encode-image") enc_rgb = val("--encode-image");
         else if (a == "--dump-image") enc_out = val("--dump-image");

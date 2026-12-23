@@ -52,6 +52,8 @@ struct Options {
     // gives way, 0 lru, 1 lfu
     double ssd_cache_gb = 0.0;
     int ssd_policy = 0;
+    std::string ahead_pred;           // (--ahead-pred FILE / DS4_AHEAD_PRED: trained FP16 routing predictor)
+    int ahead_pred_min_par = -1;      // (--ahead-pred-min-par N / DS4_AHEAD_PRED_MIN_PAR: 0=off [default], 1=always, >=2=active at >=N parallel streams)
     int experts = 0;                  // routed experts a token takes: the router's top n, renormalised (0: the model's)
     bool dspark = true;              // load the DSpark drafter (the checkpoint's mtp.* blocks) for speculative decoding
     float dspark_conf = 0.5f;         // a draft is verified while its confidence (sigmoid) is at least this

@@ -1403,6 +1403,9 @@ The `DS4_STORE_*` settings go in a config's `"env"`, or as `MAYA_DS4_STORE_*` in
 | `DS4_STORE_AHEAD` | 0 | `1`: the lookahead's guesses for the next layers are read into the store behind every demand read, a guess still queued once the token is past its layer dropped. Off: with the store the guesses are not read at all (never into the page cache) |
 | `DS4_STORE_MAX_GUESS_INFLIGHT` | 3 | cap on concurrent speculative guess read jobs when `DS4_STORE_AHEAD=1`; pauses guess dispatch while any demand read is in flight (`0` disables the cap) |
 | `DS4_STORE_AHEAD_MIN_ACC` | `0.60` when `DS4_STORE_AHEAD=1`, else `0` | minimum per-layer/rank online EWMA hit rate required to keep queuing cold-miss guesses after 16 samples (`0` disables the gate) |
+| `DS4_AHEAD_PRED` | off | path to a trained FP16 `MAYAAH01` cross-layer routing predictor file (also `--ahead-pred FILE`) |
+| `DS4_AHEAD_PRED_MIN_PAR` | `0` | minimum concurrent conversations to engage the loaded routing predictor (`0` disables loading, `1` always on, `N >= 2` active only when `>= N` conversations run concurrently; also `--ahead-pred-min-par N`) |
+| `DS4_PRESTAGE` | `auto` | `auto` / `0` / `K`: async host-flag-driven PCIe PreStage count per layer during attention (`auto` sizes from unloaded PCIe/GPU timing and disables on slow links) |
 | `DS4_STORE_PIN` | 0 | `1` (opt-in, single discrete GPU with PCIe lane): GPU-pin and map store chunks for zero-copy PCIe streaming in place; unpinned store experts stay on the CPU lane, and runtime pin/unmap work is deferred to `begin_request()` after stream sync so `watch()` never deadlocks with GPU spin-wait kernels |
 | `DS4_STORE_PIN_GB` | store budget | cap in GB on how much of the store `DS4_STORE_PIN=1` pins |
 | `DS4_PIN_HEADROOM_GB` | 10 | Windows (`DS4_STORE_PIN=1`): live available physical RAM headroom kept unpinned alongside the 75% total-RAM WDDM pin guard |

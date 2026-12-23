@@ -693,6 +693,43 @@ public:
     bool is_pinned_slot(int s) const {
         return s >= 0 && slots_[(size_t) s].dev_base != nullptr;
     }
+    /// Strictly non-mutating speculative pin for WS2b PreStage: pins a kReady GPU-pinned slot WITHOUT modifying
+    /// hits, guess_used, ask(), heat_, last_ask, or LRU eviction order so speculative misses never pollute stats.
+    int try_pin_pinned(int layer, int e) {
+        if (!covers(layer) || e < 0 || e >= geo_[(size_t) layer].n_exp) return -1;
+        std::lock_guard<std::mutex> lk(mu_);
+        int s = where_[(size_t) layer][(size_t) e];
+        if (s < 0) return -1;
+        settle(s);
+        s = where_[(size_t) layer][(size_t) e];
+        if (s < 0) return -1;
+        Slot& sp = slots_[(size_t) s];
+        if (sp.state != kReady || sp.layer != layer || sp.e != e || sp.dev_base == nullptr) return -1;
+        ++sp.pin;
+        return s;
+    }
+    /// Record a confirmed cache hit for a speculatively pinned WS2b PreStage expert that was actually routed:
+    /// updates hits/guess_used, ask()/heat_, last_ask, and LRU position so hot PreStage experts are never evicted.
+    void touch_hit(int layer, int e) {
+        if (!covers(layer) || e < 0 || e >= geo_[(size_t) layer].n_exp) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        const int s = where_[(size_t) layer][(size_t) e];
+        if (s < 0) return;
+        Slot& sp = slots_[(size_t) s];
+        if (sp.state != kReady || sp.layer != layer || sp.e != e) return;
+        ask(layer, e);
+        if (sp.guess) {
+            counts_.guess_used.fetch_add(1, std::memory_order_relaxed);
+            sp.guess = false;
+        } else {
+            counts_.hits.fetch_add(1, std::memory_order_relaxed);
+        }
+        sp.last_ask = ++ask_clock_;
+        if (cfg_.policy != kHyp) {
+            unlink(s);
+            link_back(s);
+        }
+    }
     void unpin(int s) {
         std::lock_guard<std::mutex> lk(mu_);
         if (slots_[(size_t) s].pin > 0) --slots_[(size_t) s].pin;

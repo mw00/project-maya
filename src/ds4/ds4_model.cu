@@ -53,6 +53,7 @@
 #include "ds4_os.hpp"
 #include "ds4_part_net.hpp"
 #include "ds4_pcie.cuh"
+#include "ds4_ahead_pred.cuh"
 #include "ds4_pcie.hpp"
 #include "../core/vram_late.hpp"
 #include "ds4_q6k.cuh"
@@ -1610,10 +1611,13 @@ struct WinPlan {
     // (--parallel, Impl::step_multi) rows of nrow conversations instead of a window of one: row t is conversation
     // rseq[t]'s token at position rpos[t] (0: a window of the bound conversation from p0)
     int nrow = 0;
+    int nconvs = 1;         // active concurrent conversations in this step (1 for single stream)
     int rseq[kWin] = {};
     int64_t rpos[kWin] = {};
     unsigned seq[kMaxL] = {};
+    bool pre_armed[kMaxL] = {};
     int topk[kMaxL][kWin] = {}, cand[kMaxL][kWin] = {};
+    bool pre_armed_next(int il) const { return il >= 0 && il + 1 < kMaxL && pre_armed[il + 1]; }
 };
 
 }  // namespace
@@ -2436,6 +2440,241 @@ struct Model::Impl {
     uint16_t* h_emb = nullptr;        // the window's embedding rows
     std::vector<float> c_xh, c_xsb, c_acc, c_xhd, c_xsd, c_accd, c_yd;
     Exl3Lane lane_x;                            // (cpu_experts' view of them, ds4_cpu_exl3.hpp)
+    // Zero-overhead WS2 training trace dumper (active only when DS4_AHEAD_DUMP=<dir> is set).
+    struct AheadDump {
+        bool on = false;
+        uint32_t flags = 0x1Fu;   // bit0=x_pre_attn, bit1=x_ffn, bit2=h_mhc, bit3=glog, bit4=embed
+        std::string dir;
+        std::string tag = "run";
+        int nl = 0, dim = 0, hc = 0, n_exp = 0, k_exp = 0;
+        bool capturing = false;
+        int cur_T = 0;
+        int cur_tok[kWin] = {};
+        int64_t cur_pos[kWin] = {};
+        int cur_seq[kWin] = {};
+        uint16_t emb_bf16[kWin * kMaxDim] = {};
+        std::vector<float> xpre_f32, xffn_f32, hmhc_f32, glog_f32, rw_f32;
+        std::vector<int> ridx_i32;
+        std::vector<uint16_t> conv_u16;
+        // Session file splitting on sequence switch or position discontinuity
+        std::FILE* fp = nullptr;
+        uint32_t sess_idx = 0;
+        uint32_t step_idx = 0;
+        int last_seq = -999;
+        int64_t expected_pos = -999;
+
+        ~AheadDump() { close_file(); }
+        void close_file() {
+            if (fp != nullptr) {
+                std::fflush(fp);
+                std::fclose(fp);
+                fp = nullptr;
+            }
+        }
+        static inline uint16_t f32_to_bf16(float v) {
+            uint32_t u = 0;
+            std::memcpy(&u, &v, 4);
+            const uint32_t lsb = (u >> 16) & 1u;
+            u += 0x7FFFu + lsb;
+            return (uint16_t) (u >> 16);
+        }
+        static inline uint16_t f32_to_fp16(float v) {
+            uint32_t x = 0;
+            std::memcpy(&x, &v, 4);
+            const uint32_t sign = (x >> 16) & 0x8000u;
+            int exp = (int) ((x >> 23) & 0xFFu) - 127 + 15;
+            uint32_t mant = x & 0x7FFFFFu;
+            if (exp <= 0) {
+                if (exp < -10) return (uint16_t) sign;
+                mant = (mant | 0x800000u) >> (1 - exp);
+                return (uint16_t) (sign | ((mant + 0x1000u) >> 13));
+            }
+            if (exp >= 31) return (uint16_t) (sign | 0x7C00u);
+            return (uint16_t) (sign | ((uint32_t) exp << 10) | ((mant + 0x1000u) >> 13));
+        }
+        static inline float fp16_to_f32(uint16_t h) {
+            const uint32_t s = ((uint32_t) (h & 0x8000u)) << 16;
+            uint32_t e = (h >> 10) & 0x1Fu;
+            uint32_t m = h & 0x3FFu;
+            uint32_t out = 0;
+            if (e == 0) {
+                if (m == 0) out = s;
+                else {
+                    e = 127 - 14;
+                    while ((m & 0x400u) == 0) { m <<= 1; --e; }
+                    m &= 0x3FFu;
+                    out = s | (e << 23) | (m << 13);
+                }
+            } else if (e == 31) {
+                out = s | 0x7F800000u | (m << 13);
+            } else {
+                out = s | ((e + 112u) << 23) | (m << 13);
+            }
+            float f = 0.0f;
+            std::memcpy(&f, &out, 4);
+            return f;
+        }
+        void ensure_file(int seq_id, int64_t p0) {
+            const bool need_new = (fp == nullptr) || (seq_id != last_seq) ||
+                                  (expected_pos >= 0 && (p0 < expected_pos || p0 > expected_pos + 16));
+            if (!need_new) return;
+            close_file();
+            char fname[512];
+            std::snprintf(fname, sizeof(fname), "%s/sess_%s_%03u.bin", dir.c_str(), tag.c_str(), sess_idx);
+            fp = std::fopen(fname, "wb");
+            if (fp != nullptr) {
+                const char magic[8] = {'M', 'A', 'Y', 'A', 'A', 'D', '0', '1'};
+                const uint32_t hdr[6] = {(uint32_t) nl, (uint32_t) dim, (uint32_t) hc,
+                                         (uint32_t) n_exp, (uint32_t) k_exp, flags};
+                std::fwrite(magic, 1, 8, fp);
+                std::fwrite(hdr, 4, 6, fp);
+                ++sess_idx;
+                step_idx = 0;
+                std::fprintf(stderr, "ds4: ahead dump: opened %s (seq=%d p0=%lld)\n", fname, seq_id, (long long) p0);
+            }
+            last_seq = seq_id;
+        }
+        void flush_slice(int r0, int len, int accepted_n, int seq_id) {
+            if (!on || len <= 0 || r0 < 0 || r0 + len > cur_T) return;
+            ensure_file(seq_id, cur_pos[r0]);
+            if (fp == nullptr) return;
+            const uint32_t sh_s = sess_idx > 0 ? sess_idx - 1 : 0;
+            const uint32_t sh_st = step_idx++;
+            const uint16_t sh_t = (uint16_t) len;
+            const uint16_t sh_nl = (uint16_t) nl;
+            const uint32_t sh_pad = 0;
+            std::fwrite(&sh_s, 4, 1, fp);
+            std::fwrite(&sh_st, 4, 1, fp);
+            std::fwrite(&sh_t, 2, 1, fp);
+            std::fwrite(&sh_nl, 2, 1, fp);
+            std::fwrite(&sh_pad, 4, 1, fp);
+            for (int j = 0; j < len; ++j) {
+                const int t = r0 + j;
+                const int64_t p = cur_pos[t];
+                const int32_t tk = cur_tok[t];
+                const uint8_t acc[4] = {(uint8_t) (j < accepted_n ? 1 : 0), 0, 0, 0};
+                std::fwrite(&p, 8, 1, fp);
+                std::fwrite(&tk, 4, 1, fp);
+                std::fwrite(acc, 1, 4, fp);
+            }
+            if (flags & 16u) {
+                for (int j = 0; j < len; ++j)
+                    std::fwrite(emb_bf16 + (size_t) (r0 + j) * dim, 2, (size_t) dim, fp);
+            }
+            auto write_bf16 = [&](const float* src, size_t n) {
+                if (conv_u16.size() < n) conv_u16.resize(n);
+                for (size_t i = 0; i < n; ++i) conv_u16[i] = f32_to_bf16(src[i]);
+                std::fwrite(conv_u16.data(), 2, n, fp);
+            };
+            auto write_fp16 = [&](const float* src, size_t n) {
+                if (conv_u16.size() < n) conv_u16.resize(n);
+                for (size_t i = 0; i < n; ++i) conv_u16[i] = f32_to_fp16(src[i]);
+                std::fwrite(conv_u16.data(), 2, n, fp);
+            };
+            for (int il = 0; il < nl; ++il) {
+                if (flags & 1u) {
+                    const float* base = xpre_f32.data() + ((size_t) il * kWin + (size_t) r0) * (size_t) dim;
+                    write_bf16(base, (size_t) len * (size_t) dim);
+                }
+                if (flags & 2u) {
+                    const float* base = xffn_f32.data() + ((size_t) il * kWin + (size_t) r0) * (size_t) dim;
+                    write_bf16(base, (size_t) len * (size_t) dim);
+                }
+                if (flags & 4u) {
+                    const float* base = hmhc_f32.data() + ((size_t) il * kWin + (size_t) r0) * (size_t) hc * (size_t) dim;
+                    write_bf16(base, (size_t) len * (size_t) hc * (size_t) dim);
+                }
+                if (flags & 8u) {
+                    const float* base = glog_f32.data() + ((size_t) il * kWin + (size_t) r0) * (size_t) n_exp;
+                    write_fp16(base, (size_t) len * (size_t) n_exp);
+                }
+                const int* rb = ridx_i32.data() + ((size_t) il * kWin + (size_t) r0) * (size_t) k_exp;
+                if (conv_u16.size() < (size_t) len * (size_t) k_exp) conv_u16.resize((size_t) len * (size_t) k_exp);
+                for (size_t i = 0; i < (size_t) len * (size_t) k_exp; ++i) conv_u16[i] = (uint16_t) rb[i];
+                std::fwrite(conv_u16.data(), 2, (size_t) len * (size_t) k_exp, fp);
+                const float* wb = rw_f32.data() + ((size_t) il * kWin + (size_t) r0) * (size_t) k_exp;
+                write_fp16(wb, (size_t) len * (size_t) k_exp);
+            }
+            std::fflush(fp);
+            expected_pos = cur_pos[r0] + std::max(1, accepted_n);
+            last_seq = seq_id;
+        }
+    };
+    AheadDump ahead_dump;
+    void ahead_dump_init() {
+        const char* dir = ds4_env("DS4_AHEAD_DUMP");
+        if (dir == nullptr || dir[0] == '\0' || g.nl <= 0 || L.empty()) return;
+        ahead_dump.on = true;
+        ahead_dump.dir = dir;
+        if (const char* tg = ds4_env("DS4_AHEAD_DUMP_TAG"); tg != nullptr && tg[0] != '\0') ahead_dump.tag = tg;
+        if (const char* mk = ds4_env("DS4_AHEAD_DUMP_MASK"); mk != nullptr && mk[0] != '\0')
+            ahead_dump.flags = (uint32_t) std::strtoul(mk, nullptr, 0);
+        ahead_dump.nl = g.nl;
+        ahead_dump.dim = g.dim;
+        ahead_dump.hc = g.hc;
+        ahead_dump.n_exp = L[0].n_exp;
+        ahead_dump.k_exp = L[0].k_exp;
+        const size_t nlw = (size_t) g.nl * (size_t) kWin;
+        if (ahead_dump.flags & 1u) ahead_dump.xpre_f32.resize(nlw * (size_t) g.dim, 0.0f);
+        if (ahead_dump.flags & 2u) ahead_dump.xffn_f32.resize(nlw * (size_t) g.dim, 0.0f);
+        if (ahead_dump.flags & 4u) ahead_dump.hmhc_f32.resize(nlw * (size_t) g.hc * (size_t) g.dim, 0.0f);
+        if (ahead_dump.flags & 8u) ahead_dump.glog_f32.resize(nlw * (size_t) ahead_dump.n_exp, 0.0f);
+        ahead_dump.ridx_i32.resize(nlw * (size_t) ahead_dump.k_exp, 0);
+        ahead_dump.rw_f32.resize(nlw * (size_t) ahead_dump.k_exp, 0.0f);
+        // Dump model_gates.bin once if absent
+        const std::string gpath = ahead_dump.dir + "/model_gates.bin";
+        if (std::FILE* chk = std::fopen(gpath.c_str(), "rb")) {
+            std::fclose(chk);
+        } else if (std::FILE* gf = std::fopen(gpath.c_str(), "wb")) {
+            const char mg[8] = {'M', 'A', 'Y', 'A', 'G', 'T', '0', '1'};
+            const uint32_t gh[4] = {(uint32_t) g.nl, (uint32_t) g.dim, (uint32_t) ahead_dump.n_exp, (uint32_t) ahead_dump.k_exp};
+            std::fwrite(mg, 1, 8, gf);
+            std::fwrite(gh, 4, 4, gf);
+            std::vector<float> wg((size_t) ahead_dump.n_exp * (size_t) g.dim);
+            std::vector<uint16_t> wg16((size_t) ahead_dump.n_exp * (size_t) g.dim);
+            std::vector<float> gb((size_t) ahead_dump.n_exp, 0.0f);
+            std::vector<uint8_t> vr((size_t) g.nl * (size_t) ahead_dump.n_exp, 0);
+            std::vector<uint64_t> pr((size_t) g.nl * (size_t) ahead_dump.n_exp, 0);
+            std::vector<float> all_gb((size_t) g.nl * (size_t) ahead_dump.n_exp, 0.0f);
+            for (int il = 0; il < g.nl; ++il) {
+                const Layer& l = L[(size_t) il];
+                cudaSetDevice(devs[(size_t) l.dev].id);
+                const size_t nw = (size_t) ahead_dump.n_exp * (size_t) g.dim;
+                if (l.gate_w.f != nullptr) {
+                    cudaMemcpy(wg.data(), l.gate_w.f, nw * 4, cudaMemcpyDeviceToHost);
+                } else if (l.gate_w.h != nullptr) {
+                    cudaMemcpy(wg16.data(), l.gate_w.h, nw * 2, cudaMemcpyDeviceToHost);
+                    for (size_t i = 0; i < nw; ++i) {
+                        uint32_t u = ((uint32_t) wg16[i]) << 16;
+                        std::memcpy(&wg[i], &u, 4);
+                    }
+                } else if (l.gate_w.f16 != nullptr) {
+                    cudaMemcpy(wg16.data(), l.gate_w.f16, nw * 2, cudaMemcpyDeviceToHost);
+                    for (size_t i = 0; i < nw; ++i) wg[i] = AheadDump::fp16_to_f32(wg16[i]);
+                } else {
+                    std::fill(wg.begin(), wg.end(), 0.0f);
+                }
+                std::fwrite(wg.data(), 4, nw, gf);
+                if (l.gate_bias != nullptr) {
+                    cudaMemcpy(gb.data(), l.gate_bias, (size_t) ahead_dump.n_exp * 4, cudaMemcpyDeviceToHost);
+                    std::copy(gb.begin(), gb.end(), all_gb.begin() + (size_t) il * (size_t) ahead_dump.n_exp);
+                }
+                for (int e = 0; e < ahead_dump.n_exp; ++e) {
+                    if (e < (int) l.slot.size() && l.slot[(size_t) e] >= 0) vr[(size_t) il * ahead_dump.n_exp + e] = 1;
+                    const size_t pi = (size_t) il * (size_t) g.n_exp + (size_t) e;
+                    if (pi < prof.size()) pr[(size_t) il * ahead_dump.n_exp + e] = (uint64_t) prof[pi];
+                }
+            }
+            std::fwrite(all_gb.data(), 4, all_gb.size(), gf);
+            std::fwrite(vr.data(), 1, vr.size(), gf);
+            std::fwrite(pr.data(), 8, pr.size(), gf);
+            std::fclose(gf);
+            std::fprintf(stderr, "ds4: ahead dump: wrote %s\n", gpath.c_str());
+        }
+        std::fprintf(stderr, "ds4: ahead dump: active dir=%s tag=%s mask=0x%x\n",
+                     ahead_dump.dir.c_str(), ahead_dump.tag.c_str(), ahead_dump.flags);
+    }
+
     std::mutex cpu_prefill_mu;                  // serializes NUMA pools across pipeline stages during hybrid CPU+GPU prefill
     // the state
     int64_t pos = 0;
@@ -2659,6 +2898,77 @@ struct Model::Impl {
     bool self_answer = std::getenv("DS4_SELF_ANSWER") == nullptr || std::atoi(std::getenv("DS4_SELF_ANSWER")) != 0;
     unsigned seq_issued = 0;
     std::atomic<int> layer_of[kRing];
+    // Centralized kRing sideband arrays: ALWAYS written by publish_ring_slot() BEFORE layer_of[slot].store(..., release).
+    unsigned pre_next_seq[kRing] = {};
+    int pre_next_layer[kRing] = {};
+    uint8_t use_win_pull[kRing] = {};
+    int8_t group_of[kRing] = {};
+    int seq_of_row[kRing][kWin] = {};
+    int seq_of_row_n[kRing] = {};
+    void publish_ring_slot(int slot, int il, unsigned pseq = 0, int pl = -1, uint8_t uwin = 0,
+                           int8_t grp = -1, const int* rseq = nullptr, int nr = 0) {
+        pre_next_seq[slot] = pseq;
+        pre_next_layer[slot] = pl;
+        use_win_pull[slot] = uwin;
+        group_of[slot] = grp;
+        const int ncopy = (rseq != nullptr && nr > 0) ? std::min(nr, kWin) : 0;
+        seq_of_row_n[slot] = ncopy;
+        for (int t = 0; t < ncopy; ++t) seq_of_row[slot][t] = rseq[t];
+        layer_of[slot].store(il, std::memory_order_release);
+    }
+    // WS2a: Trained lightweight cross-layer routing predictor + 3-horizon adaptive lookahead
+    AheadPred ahead_pred;
+    int ahead_pred_min_par = 0;
+    int64_t ap_layers_run = 0;
+    int ahead_h_cfg = [] {
+        const char* v = ds4_env("DS4_AHEAD_H");
+        if (v == nullptr || v[0] == '\0' || std::strcmp(v, "auto") == 0) return -1;
+        return std::max(1, std::min(3, std::atoi(v)));
+    }();
+    std::atomic<double> ahead_layer_ms_ewma{2.0};
+    void observe_ahead_layer_ms(double step_ms) {
+        if (g.nl <= 0 || !(step_ms > 0.0)) return;
+        const double lm = step_ms / (double) g.nl;
+        if (lm > 0.05 && lm < 50.0) {
+            const double prev = ahead_layer_ms_ewma.load(std::memory_order_relaxed);
+            ahead_layer_ms_ewma.store(prev * 0.90 + lm * 0.10, std::memory_order_relaxed);
+        }
+    }
+    static constexpr int ahead_off(int a) { return a == 1 ? 0 : kAhead1 + (a - 2) * kPicks; }
+    static constexpr int ahead_max_m(int a) { return a == 1 ? kAhead1 : kPicks; }
+    int ahead_h_eff() const {
+        if (ahead_mode <= 0) return 0;
+        if (!ahead_pred.active()) return std::min(2, ahead_mode);
+        if (ahead_h_cfg > 0) return std::min(ahead_h_cfg, ahead_pred.max_horizon());
+        if (graphs_on || (!graphs_ready && graphs_env())) return 1;
+        double disk_ms = 1.15;
+        for (const LaneCls& C : ln_cls) if (C.cost.ok() && C.cost.disk > 0.05) { disk_ms = C.cost.disk; break; }
+        const double lay_ms = ahead_layer_ms_ewma.load(std::memory_order_relaxed);
+        // Hardware-generic break-even: only step up to H=2 / H=3 when calibrated SSD latency exceeds live layer time.
+        const int h = (disk_ms <= lay_ms * 0.9) ? 1
+                    : (int) std::ceil(disk_ms / std::max(lay_ms * 0.9, 0.5));
+        return std::max(1, std::min(ahead_pred.max_horizon(), h));
+    }
+    // WS2b: RAM->VRAM async PCIe PreStage state & auto-governor
+    int prestage_cfg = [] {
+        const char* v = ds4_env("DS4_PRESTAGE");
+        if (v == nullptr || v[0] == '\0' || std::strcmp(v, "auto") == 0) return -1;
+        return std::max(0, std::min(pcie::kMaxPreStage, std::atoi(v)));
+    }();
+    bool prestage_on = false;
+    std::atomic<int> pre_k_cur{0};
+    pcie::PrePull* pre_pulls = nullptr;
+    struct PreActive {
+        unsigned seq = 0;
+        int layer = -1;
+        int n = 0;
+        int exp[pcie::kMaxPreStage] = {};
+        int sid[pcie::kMaxPreStage] = {-1, -1, -1, -1};
+        uint64_t dst[pcie::kMaxPreStage] = {};
+    };
+    PreActive pre_active[2];
+    int64_t pre_staged_tot = 0, pre_hits_tot = 0, pre_arm_tot = 0, pre_pub_tot = 0;
+    float pre_hit_ewma = 0.70f;
     std::thread service;
     std::atomic<bool> quit{false};
     bool sync_decode = std::getenv("DS4_SYNC") != nullptr;
@@ -2813,7 +3123,9 @@ struct Model::Impl {
     std::unique_ptr<ExpertStore> store;
     bool store_split = true, store_put = true, store_ahead = false, store_flow = true;
     float store_ahead_min_acc = 0.0f;
-    std::vector<std::array<float, kAhead1>> ah_ewma_n, ah_ewma_hit;
+    std::vector<std::array<float, kAhead1>> ah_ewma_n_h[3], ah_ewma_hit_h[3];
+    std::vector<uint8_t> ahead_rank_h[3];
+    std::vector<unsigned> ahead_for_h[3];
     // an expert the CPU lane would read from the files that the store covers
     // (not one held out of VRAM between a prompt's parts: it goes back)
     bool store_reads(const Layer& l, int e) const {
@@ -3572,6 +3884,29 @@ struct Model::Impl {
             }
         quit.store(true);
         if (service.joinable()) service.join();
+        if (prof_on) {
+            const auto* sc = store ? &store->counts() : nullptr;
+            std::fprintf(stderr,
+                         "ds4: WS2 summary: pred=%d min_par=%d ap_calls=%lld H=%d guess_used=%lld guess_wasted=%lld cancelled=%lld evicted=%lld | "
+                         "PreStage armed=%lld pub=%lld staged=%lld hits=%lld (%.1f%%, k_cur=%d)\n",
+                         ahead_pred.active() ? 1 : 0, ahead_pred_min_par, (long long) ap_layers_run, ahead_h_eff(),
+                         sc ? (long long) sc->guess_used.load() : 0LL,
+                         sc ? (long long) sc->guess_wasted.load() : 0LL,
+                         sc ? (long long) sc->cancelled.load() : 0LL,
+                         sc ? (long long) sc->evicted.load() : 0LL,
+                         (long long) pre_arm_tot, (long long) pre_pub_tot,
+                         (long long) pre_staged_tot, (long long) pre_hits_tot,
+                         pre_staged_tot > 0 ? 100.0 * (double) pre_hits_tot / (double) pre_staged_tot : 0.0,
+                         pre_k_cur.load());
+            std::fprintf(stderr, "ds4: WS2 rank0..5 window hit_any EWMA: ");
+            for (int r = 0; r < 6; ++r) {
+                double hn = 0, hh = 0;
+                for (size_t il = 0; il < ah_ewma_n_h[0].size(); ++il) { hn += ah_ewma_n_h[0][il][r]; hh += ah_ewma_hit_h[0][il][r]; }
+                std::fprintf(stderr, "r%d=%.1f%%(n=%.0f) ", r, hn > 0 ? 100.0*hh/hn : 0.0, hn);
+            }
+            std::fprintf(stderr, "\n");
+            std::fflush(stderr);
+        }
         rh_lead_end();
         {
             std::lock_guard<std::mutex> lk(hq_mu);
@@ -3635,6 +3970,14 @@ struct Model::Impl {
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
             for (void* p : d.allocs) cudaFree(p);
+            const size_t di_idx = (size_t) (&d - devs.data());
+            if (di_idx < ln_dev.size()) {
+                if (ln_dev[di_idx].st_pre) { cudaStreamDestroy(ln_dev[di_idx].st_pre); ln_dev[di_idx].st_pre = nullptr; }
+                for (int b = 0; b < 2; ++b) {
+                    if (ln_dev[di_idx].ev_l_start[b]) { cudaEventDestroy(ln_dev[di_idx].ev_l_start[b]); ln_dev[di_idx].ev_l_start[b] = nullptr; }
+                    if (ln_dev[di_idx].ev_pre_done[b]) { cudaEventDestroy(ln_dev[di_idx].ev_pre_done[b]); ln_dev[di_idx].ev_pre_done[b] = nullptr; }
+                }
+            }
             if (d.st) cudaStreamDestroy(d.st);
             if (d.ev) cudaEventDestroy(d.ev);
         }
@@ -6767,7 +7110,7 @@ struct Model::Impl {
                       dalloc(d, d.mix, W * 32, err) && dalloc(d, d.a_pre, W * 8, err) && dalloc(d, d.a_post, W * 8, err) &&
                       dalloc(d, d.a_comb, W * 64, err) && dalloc(d, d.f_pre, W * 8, err) &&
                       dalloc(d, d.f_post, W * 8, err) && dalloc(d, d.f_comb, W * 64, err) && dalloc(d, d.pre, W * 8, err) &&
-                      dalloc(d, d.glog, W * 1024, err) && dalloc(d, d.glog_a, 2 * W * 1024, err) &&
+                      dalloc(d, d.glog, W * 1024, err) && dalloc(d, d.glog_a, 3 * W * 1024, err) &&
                       dalloc(d, d.rw, W * kPicks, err) &&
                       dalloc(d, d.ridx, W * kPicks, err) && dalloc(d, d.moe_out, W * D, err) &&
                       dalloc(d, d.sg, W * g.ff, err) && dalloc(d, d.su, W * g.ff, err) && dalloc(d, d.sh, W * g.ff, err) &&
@@ -7338,6 +7681,38 @@ struct Model::Impl {
             c_accd.resize((size_t) NH * S * DQ * (E / NH));
             c_yd.resize((size_t) lane_nm * S * E);   // (a tensor-parallel layer's: each member's part a block)
         }
+        // WS2a: load trained routing predictor BEFORE lane_alloc / place_experts so its VRAM is accounted in d.weights
+        ahead_pred_min_par = o.ahead_pred_min_par;
+        if (ahead_pred_min_par < 0) {
+            if (const char* mp = ds4_env("DS4_AHEAD_PRED_MIN_PAR"); mp != nullptr && mp[0] != '\0')
+                ahead_pred_min_par = std::max(0, std::atoi(mp));
+            else
+                ahead_pred_min_par = 0;
+        }
+        std::string ap_path = o.ahead_pred;
+        if (ap_path.empty()) {
+            if (const char* ap_env = ds4_env("DS4_AHEAD_PRED"); ap_env != nullptr && ap_env[0] != '\0' && std::strcmp(ap_env, "0") != 0)
+                ap_path = ap_env;
+        }
+        if (!ap_path.empty() && ap_path != "0" && g.nl > 0 && !L.empty()) {
+            if (ahead_pred_min_par == 0) {
+                std::fprintf(stderr, "ds4: ahead predictor: disabled (min_par=0)\n");
+            } else {
+                std::vector<int> ldev((size_t) g.nl, 0), cids(devs.size(), 0);
+                for (int il = 0; il < g.nl; ++il) ldev[(size_t) il] = L[(size_t) il].dev;
+                for (size_t di = 0; di < devs.size(); ++di) cids[di] = devs[di].id;
+                std::string ap_err;
+                if (ahead_pred.load(ap_path, g.nl, g.dim, L[0].n_exp, kWin, ldev, cids, ap_err, false)) {
+                    for (size_t di = 0; di < devs.size(); ++di) devs[di].weights += ahead_pred.dev_bytes[di];
+                    std::fprintf(stderr, "ds4: ahead predictor: loaded %s (%.1f MB VRAM, arch=M%u%s, r=%u, H=%u, min_par=%d)\n",
+                                 ap_path.c_str(), (double) ahead_pred.total_bytes() / 1e6,
+                                 ahead_pred.hdr.arch_id, ahead_pred.has_h2() ? "+h2" : "",
+                                 ahead_pred.hdr.rank, ahead_pred.hdr.max_horizon, ahead_pred_min_par);
+                } else {
+                    std::fprintf(stderr, "ds4: ahead predictor: %s (falling back to zero-shot gate)\n", ap_err.c_str());
+                }
+            }
+        }
         // the experts: VRAM slots in what each device has left (after the PCIe lane's staging slots), the rest on the host
         if (!lane_alloc(err)) return false;
         if (!place_experts(err)) return false;
@@ -7565,6 +7940,12 @@ struct Model::Impl {
             ahead_fl.assign(L.size() * 1024, 0);
             ahead_rank.assign(L.size() * 1024, 0);
             ahead_for.assign(L.size(), 0);
+            for (int h = 0; h < 3; ++h) {
+                ah_ewma_n_h[h].assign(L.size(), {});
+                ah_ewma_hit_h[h].assign(L.size(), {});
+                ahead_rank_h[h].assign(L.size() * 1024, 0);
+                ahead_for_h[h].assign(L.size(), 0);
+            }
             {
                 selfcheck::State sc;
                 sc.hc_fuse = hc_fuse;
@@ -7627,6 +8008,7 @@ struct Model::Impl {
             }
 #endif
         }
+        ahead_dump_init();
         if (par && (!std::getenv("DS4_COPY_IDLE") || std::atoi(std::getenv("DS4_COPY_IDLE")) != 0)) {
             idle_ev.assign(devs.size(), nullptr);
             idle_win.reset(new std::atomic<unsigned>[devs.size()]);
@@ -12720,8 +13102,12 @@ struct Model::Impl {
         store_put = store_env("DS4_STORE_PUT", 1.0) != 0;
         store_ahead = store_env("DS4_STORE_AHEAD", 0.0) != 0;
         store_ahead_min_acc = (float) std::max(0.0, std::min(1.0, store_env("DS4_STORE_AHEAD_MIN_ACC", store_ahead ? 0.60 : 0.0)));
-        ah_ewma_n.assign(L.size(), {});
-        ah_ewma_hit.assign(L.size(), {});
+        for (int h = 0; h < 3; ++h) {
+            ah_ewma_n_h[h].assign(L.size(), {});
+            ah_ewma_hit_h[h].assign(L.size(), {});
+            ahead_rank_h[h].assign(L.size() * 1024, 0);
+            ahead_for_h[h].assign(L.size(), 0);
+        }
         store_flow = store_env("DS4_STORE_FLOW", 1.0) != 0;
         const double avg_sb = store->slots_max() > 0 ? (double) store->budget_bytes() / (double) store->slots_max() : 0.0;
         std::fprintf(stderr, "ds4: RAM store (--ssd-cache): up to %zu experts across %zu size classes (avg %.1f MB, %.1f GB; "
@@ -18759,11 +19145,16 @@ struct Model::Impl {
         const int j = l0.il + a, end = l0.mtp ? g.nl + g.n_mtp : g.nl;
         if (j >= end || j >= (int) L.size()) return nullptr;
         const Layer& n = L[(size_t) j];
-        if (n.dev != l0.dev || n.mtp != l0.mtp || !ahead_fmt(n) || n.gate_w == nullptr || n.n_exp > 1024 ||
+        const bool fmt_ok = ahead_fmt(n);
+        const bool pre_a1 = (a == 1 && prestage_on && ln_zc &&
+                             n.lay.fmt == gg::kFmtMXFP4);
+        if (n.dev != l0.dev || n.mtp != l0.mtp || (!fmt_ok && !pre_a1) || n.gate_w == nullptr || n.n_exp > 1024 ||
             (int) n.slot.size() < n.n_exp)
             return nullptr;
         for (int e = 0; e < n.n_exp; ++e)
-            if (file_read(n, e)) return &n;
+            if ((fmt_ok && file_read(n, e)) ||
+                (pre_a1 && (zc_ok(n, e) || (store && store->pinned() && store_reads(n, e)))))
+                return &n;
         return nullptr;
     }
     // lookahead on the CPU lane: request r (layer li, seq) carries the device's guesses for the next layers - the
@@ -18771,43 +19162,53 @@ struct Model::Impl {
     std::vector<std::pair<const void*, size_t>> pf_want;
     void ahead_ask(int li, const Req& r, unsigned seq, int T) {
         pf_want.clear();
-        for (int a = 1; a <= 2; ++a) {
-            const int m = std::min(r.na[a - 1], a == 1 ? kAhead1 : kPicks), j = li + a;
+        for (int a = 1; a <= 3; ++a) {
+            const int m = std::min(r.na[a - 1], ahead_max_m(a)), j = li + a;
             if (m <= 0 || j >= (int) L.size()) continue;
             const Layer& n = L[(size_t) j];
+            if (ahead_for.size() <= (size_t) j || ahead_for_h[a - 1].size() <= (size_t) j) continue;
             uint8_t* fl = ahead_fl.data() + (size_t) j * 1024;
             uint8_t* rk = ahead_rank.data() + (size_t) j * 1024;
+            uint8_t* rkh = ahead_rank_h[a - 1].data() + (size_t) j * 1024;
             if (ahead_for[(size_t) j] != seq + (unsigned) a) {
                 std::memset(fl, 0, 1024);
                 std::memset(rk, 0, 1024);
                 ahead_for[(size_t) j] = seq + (unsigned) a;
             }
+            if (ahead_for_h[a - 1][(size_t) j] != seq + (unsigned) a) {
+                std::memset(rkh, 0, 1024);
+                ahead_for_h[a - 1][(size_t) j] = seq + (unsigned) a;
+            }
+            const int off_a = ahead_off(a);
             for (int i = 0; i < m; ++i)
                 for (int t = 0; t < T; ++t) {
-                    const int e = r.ahead[t][(a - 1) * kAhead1 + i];
+                    const int e = r.ahead[t][off_a + i];
                     if (e < 0 || e >= n.n_exp || e >= (int) n.slot.size()) continue;
-                    fl[e] |= a == 2 ? 4 : (i < n.k_exp ? 3 : 2);
+                    fl[e] |= (a == 3 ? 64 : (a == 2 ? 4 : (i < n.k_exp ? 3 : 2)));
                     if (a == 1 && (rk[e] == 0 || rk[e] > i + 1)) rk[e] = (uint8_t) (i + 1);
+                    if (rkh[e] == 0 || rkh[e] > i + 1) rkh[e] = (uint8_t) (i + 1);
                     if ((fl[e] & 8) || !file_read(n, e)) continue;
-                    // (the RAM store's experts: never read ahead into the page cache - a guess in the store's queue
-                    //  with DS4_STORE_AHEAD=1, else nothing)
                     const bool sto = store && store->covers(j);
-                    if (sto && !store_ahead) continue;
+                    if (sto) {
+                        if (!store_ahead) continue;
+                        if (store->has(j, e)) { fl[e] |= 8; continue; }
+                        if (a == 1) fl[e] |= 32;
+                        const float min_n = (a == 1) ? 16.0f : 8.0f;
+                        const float min_acc = (a == 1) ? store_ahead_min_acc : std::max(store_ahead_min_acc, 0.65f);
+                        if (store_ahead_min_acc > 0.0f && j >= 0 && (size_t) j < ah_ewma_n_h[a - 1].size() && i >= 0 && i < kAhead1 &&
+                            ah_ewma_n_h[a - 1][(size_t) j][(size_t) i] >= min_n &&
+                            ah_ewma_hit_h[a - 1][(size_t) j][(size_t) i] < min_acc * ah_ewma_n_h[a - 1][(size_t) j][(size_t) i])
+                            continue;
+                        fl[e] |= 8;
+                        ++st.ahead_pf;
+                        store->guess(j, e);
+                        continue;
+                    }
                     fl[e] |= 8;
                     // (DISK_SKIP_AUTO while skipping: not in RAM when asked for - the lookahead's read would hide it)
                     if (disk_skip_auto && j < g.nl && sk_auto.on.load(std::memory_order_relaxed) && !in_ram(n, e))
                         fl[e] |= 16;
                     ++st.ahead_pf;
-                    if (sto) {
-                        if (store->has(j, e)) continue;
-                        if (a == 1) fl[e] |= 32;
-                        if (a == 1 && store_ahead_min_acc > 0.0f && j >= 0 && (size_t) j < ah_ewma_n.size() && i >= 0 && i < kAhead1 &&
-                            ah_ewma_n[(size_t) j][(size_t) i] >= 16.0f &&
-                            ah_ewma_hit[(size_t) j][(size_t) i] < store_ahead_min_acc * ah_ewma_n[(size_t) j][(size_t) i])
-                            continue;
-                        store->guess(j, e);
-                        continue;
-                    }
                     if (n.lay.fmt == gg::kFmtMXFP4)
                         for (int q = 0; q < 3; ++q) pf_want.push_back({mx_mat(n, e, q), mx_part_bytes(n, q)});
                     else if (n.lay.fmt == fq::kFmtFITQ) {
@@ -22370,20 +22771,29 @@ struct Model::Impl {
                     const uint8_t* rk = ahead_rank.data() + (size_t) li * 1024;
                     for (int e = 0; e < l.n_exp && e < 1024; ++e) {
                         if (rk[e] == 0 || rk[e] > 16) continue;
-                        const bool track_ewma = store_ahead_min_acc > 0.0f && li >= 0 && (size_t) li < ah_ewma_n.size() && rk[e] <= kAhead1 && (fl_any[e] & 32) != 0;
-                        if (fl == nullptr && !track_ewma) continue;
-                        bool hit0 = false, hit_any = false;
-                        for (int t = 0; t < T; ++t)
-                            for (int i = 0; i < l.k_exp; ++i)
-                                if (r.ids[t][i] == e) { hit_any = true; if (t == 0) hit0 = true; }
-                        if (fl != nullptr) {
-                            ++st.ahead_rank_n[rk[e] - 1];
-                            st.ahead_rank_hit[rk[e] - 1] += hit0;
-                        }
-                        if (track_ewma) {
-                            const int ri = rk[e] - 1;
-                            ah_ewma_n[(size_t) li][(size_t) ri] = ah_ewma_n[(size_t) li][(size_t) ri] * 0.985f + 1.0f;
-                            ah_ewma_hit[(size_t) li][(size_t) ri] = ah_ewma_hit[(size_t) li][(size_t) ri] * 0.985f + (hit_any ? 1.0f : 0.0f);
+                        if (fl == nullptr) continue;
+                        bool hit0 = false;
+                        for (int i = 0; i < l.k_exp; ++i)
+                            if (r.ids[0][i] == e) { hit0 = true; break; }
+                        ++st.ahead_rank_n[rk[e] - 1];
+                        st.ahead_rank_hit[rk[e] - 1] += hit0;
+                    }
+                }
+                if (store_ahead_min_acc > 0.0f && li >= 0 && (size_t) li < L.size()) {
+                    for (int h = 0; h < 3; ++h) {
+                        if (ahead_for_h[h].size() <= (size_t) li || ahead_for_h[h][(size_t) li] != next) continue;
+                        const uint8_t* rkh = ahead_rank_h[h].data() + (size_t) li * 1024;
+                        const int ne_lim = std::min(l.n_exp, 1024);
+                        for (int e = 0; e < ne_lim; ++e) {
+                            if (rkh[e] == 0 || rkh[e] > kAhead1) continue;
+                            if (!file_read(l, e)) continue;
+                            bool hit_any = false;
+                            for (int t = 0; t < T && !hit_any; ++t)
+                                for (int i = 0; i < l.k_exp; ++i)
+                                    if (r.ids[t][i] == e) { hit_any = true; break; }
+                            const int ri = rkh[e] - 1;
+                            ah_ewma_n_h[h][(size_t) li][(size_t) ri] = ah_ewma_n_h[h][(size_t) li][(size_t) ri] * 0.985f + 1.0f;
+                            ah_ewma_hit_h[h][(size_t) li][(size_t) ri] = ah_ewma_hit_h[h][(size_t) li][(size_t) ri] * 0.985f + (hit_any ? 1.0f : 0.0f);
                         }
                     }
                 }
@@ -22392,10 +22802,12 @@ struct Model::Impl {
                 // the PCIe lane (a decoded token on a layer that streams): the picks it takes leave the CPU lane's, their
                 // copies start now (lane_take)
                 const int lc = T == 1 ? lane_class(li) : (ln_win && T <= kWin) ? lane_win_class(li) : -1;
+                PreActive* pa_cur = (li >= 0 && !l.mtp && pre_active[li & 1].seq == next && pre_active[li & 1].layer == li)
+                                        ? &pre_active[li & 1] : nullptr;
                 LaneTake lt;
                 if (lc >= 0) {
-                    if (T == 1) lane_take(l, ln_cls[(size_t) lc], picks, lt, next, r.ids);
-                    else lane_take_win(l, ln_cls[(size_t) lc], picks, lt, next, r.ids, T);
+                    if (T == 1) lane_take(l, ln_cls[(size_t) lc], picks, lt, next, r.ids, pa_cur);
+                    else lane_take_win(l, ln_cls[(size_t) lc], picks, lt, next, r.ids, T, pa_cur);
                 }
                 std::sort(picks.begin(), picks.end());
                 for (size_t a = 0; a < picks.size();) {
@@ -22492,6 +22904,100 @@ struct Model::Impl {
                     std::sort(hpicks.begin(), hpicks.end());
                     helper_answer(l, r, rp, next, T, hpicks, hents);
                 }
+                // WS2b: Unconditionally wait for this layer's PreStage kernel done (breaking cleanly on quit) and unpin.
+                if (pa_cur != nullptr) {
+                    bool pre_done_ok = true;
+                    if (pre_pulls != nullptr) {
+                        volatile const unsigned* pd = &pre_pulls[next % kRing].done;
+                        while (*pd != next && !quit.load(std::memory_order_relaxed)) cpu_relax();
+                        pre_done_ok = (*pd == next);
+                    }
+                    if (store && pre_done_ok) {
+                        for (int k = 0; k < pa_cur->n; ++k)
+                            if (pa_cur->sid[k] >= 0) { store->unpin(pa_cur->sid[k]); pa_cur->sid[k] = -1; }
+                    }
+                    pa_cur->seq = 0;
+                    pa_cur->n = 0;
+                }
+                // WS2b: If next layer has PreStage armed, populate PrePull[slot(L+1)] BEFORE publishing rp.seq.
+                const unsigned pn_seq = pre_next_seq[next % kRing];
+                const int pn_l = pre_next_layer[next % kRing];
+                if (pn_seq != 0 && pre_pulls != nullptr) {
+                    ++pre_pub_tot;
+                    pcie::PrePull& pp = pre_pulls[pn_seq % kRing];
+                    int ngot = 0;
+                    const int k_want = pre_k_cur.load(std::memory_order_relaxed);
+                    if (k_want > 0 && pn_l >= 0 && pn_l < g.nl && (size_t) L[(size_t) pn_l].dev < ln_dev.size()) {
+                        const Layer& nl_ref = L[(size_t) pn_l];
+                        const LaneDev& LD = ln_dev[(size_t) nl_ref.dev];
+                        PreActive& pa_nx = pre_active[pn_l & 1];
+                        pa_nx.seq = pn_seq;
+                        pa_nx.layer = pn_l;
+                        pa_nx.n = 0;
+                        const int k_lim = std::min({k_want, LD.pre_k_cap, pcie::kMaxPreStage});
+                        const int m1 = std::min(r.na[0], kAhead1);
+                        // Rank predicted experts across window rows (prefer highest vote count, then best rank).
+                        int cands[kWin * kAhead1], cscore[kWin * kAhead1], nc = 0;
+                        for (int i = 0; i < m1; ++i) {
+                            for (int t = 0; t < T; ++t) {
+                                const int e = r.ahead[t][i];
+                                if (e < 0 || e >= nl_ref.n_exp || e >= (int) nl_ref.slot.size() || nl_ref.slot[(size_t) e] >= 0) continue;
+                                int fi = -1;
+                                for (int q = 0; q < nc; ++q) if (cands[q] == e) { fi = q; break; }
+                                const int dr = kAhead1 - i;
+                                const int pts = dr * dr + 4;
+                                if (fi >= 0) cscore[fi] += pts;
+                                else if (nc < kWin * kAhead1) { cands[nc] = e; cscore[nc] = pts; ++nc; }
+                            }
+                        }
+                        const bool is_ex3 = nl_ref.lay.fmt == 0;
+                        const pcie::Mats lm_nx = is_ex3 ? lane_mats(nl_ref) : pcie::Mats{};
+                        for (int pick_i = 0; pick_i < std::min(nc, k_lim * 3) && ngot < k_lim; ++pick_i) {
+                            int best_q = -1;
+                            for (int q = 0; q < nc; ++q)
+                                if (cscore[q] > 0 && (best_q < 0 || cscore[q] > cscore[best_q])) best_q = q;
+                            if (best_q < 0) break;
+                            const int e = cands[best_q];
+                            cscore[best_q] = -1;
+                            if (LD.pre_vram[pn_l & 1][ngot] == nullptr) break;
+                            if (zc_ok(nl_ref, e)) {
+                                for (int mr = 0; mr < 3; ++mr) pp.mat[ngot][mr] = (unsigned long long) zc_mat(nl_ref, e, mr);
+                                pp.dst[ngot] = (unsigned long long) LD.pre_vram[pn_l & 1][ngot];
+                                pp.contig[ngot] = is_ex3 ? 1 : 0;
+                                pa_nx.exp[ngot] = e;
+                                pa_nx.sid[ngot] = -1;
+                                pa_nx.dst[ngot] = pp.dst[ngot];
+                                ++ngot;
+                            } else if (store && store->pinned() && store_reads(nl_ref, e)) {
+                                const int ss = store->try_pin_pinned(pn_l, e);
+                                if (ss >= 0) {
+                                    const uint64_t sb_dev = store->dev_mat_of(ss, 0);
+                                    if (sb_dev != 0ull) {
+                                        for (int mr = 0; mr < 3; ++mr)
+                                            pp.mat[ngot][mr] = is_ex3 ? (unsigned long long) (sb_dev + lm_nx.off[mr])
+                                                                      : (unsigned long long) store->dev_mat_of(ss, mr);
+                                        pp.dst[ngot] = (unsigned long long) LD.pre_vram[pn_l & 1][ngot];
+                                        pp.contig[ngot] = is_ex3 ? 1 : 0;
+                                        pa_nx.exp[ngot] = e;
+                                        pa_nx.sid[ngot] = ss;
+                                        pa_nx.dst[ngot] = pp.dst[ngot];
+                                        ++ngot;
+                                    } else {
+                                        store->unpin(ss);
+                                    }
+                                }
+                            }
+                        }
+                        pa_nx.n = ngot;
+                    } else if (pn_l >= 0 && pn_l < g.nl) {
+                        pre_active[pn_l & 1].seq = pn_seq;
+                        pre_active[pn_l & 1].layer = pn_l;
+                        pre_active[pn_l & 1].n = 0;
+                    }
+                    pp.n = ngot;
+                    std::atomic_thread_fence(std::memory_order_release);
+                    *(volatile unsigned*) &pp.ready = pn_seq;
+                }
             }
             std::atomic_thread_fence(std::memory_order_release);
             *(volatile unsigned*) &rp.seq = next;
@@ -22534,6 +23040,12 @@ struct Model::Impl {
         uint8_t* host_dev = nullptr;           // ln_host as this device addresses it, its slots hstride apart
         size_t hstride = 0;
         bool integrated = false, mode_set = false;
+        // WS2b: double-buffered disjoint PreStage VRAM slots + dedicated low-grid pull stream/events
+        uint8_t* pre_vram[2][pcie::kMaxPreStage] = {};
+        int pre_k_cap = 0;
+        cudaStream_t st_pre = nullptr;
+        cudaEvent_t ev_l_start[2] = {}, ev_pre_done[2] = {};
+        unsigned* pre_dflag = nullptr;   // device [kRing * 4]
         uint8_t* slot_ptr(int i) const {
             return direct ? host_dev + (size_t) i * hstride : vram + (size_t) i * stride;
         }
@@ -22610,7 +23122,7 @@ struct Model::Impl {
     // a request's split, serve_lane's (lane_take -> lane_answer)
     struct LaneTake {
         unsigned mask = 0;          // the token's picks i streamed
-        int n_s = 0, n_cpu = 0;     // streamed experts; the CPU lane's entries
+        int n_s = 0, n_cpu = 0, n_pre = 0;  // streamed, CPU-lane, and WS2b PreStage-hit experts
         bool warm = true;           // every pick of both lanes in RAM (decode's timing counts only those)
         double c_ms = 0;            // the CPU lane's call
         int ab = -1;                // decode's check (lane_ab): the request's kind, and whether it took the split
@@ -22718,6 +23230,48 @@ struct Model::Impl {
             if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, d.id) != cudaSuccess) cudaGetLastError();
             D.integrated = integ != 0;
             D.blocks = std::max(1, std::min(128, sms));
+            // WS2b: pre-allocate disjoint double-buffered PreStage VRAM slots BEFORE place_experts()
+            // Only allocate when zero-copy pinning is plausible (static pinned RAM or store_pin or explicit DS4_PRESTAGE>0).
+            const bool zc_cand = prestage_cfg > 0 || !file_experts ||
+                                 (o.ssd_cache_gb != 0.0 && (std::getenv("DS4_STORE_PIN") == nullptr || std::atoi(std::getenv("DS4_STORE_PIN")) != 0));
+            const int want_pk = prestage_cfg < 0 ? ((double) fr > 16e9 ? 2 : 1) : prestage_cfg;
+            if (want_pk > 0 && ahead_mode > 0 && !graphs_env() && zc_cand && !D.integrated && (double) fr > 1.5e9) {
+                const int pk_n = std::min(want_pk, pcie::kMaxPreStage);
+                bool ok_pre = dalloc(d, D.pre_dflag, (size_t) kRing * 4, err);
+                if (ok_pre) {
+                    CK(cudaMemset(D.pre_dflag, 0, (size_t) kRing * 4 * sizeof(unsigned)));
+                    CK(cudaStreamCreateWithFlags(&D.st_pre, cudaStreamNonBlocking));
+                    for (int b = 0; b < 2; ++b) {
+                        CK(cudaEventCreateWithFlags(&D.ev_l_start[b], cudaEventDisableTiming));
+                        CK(cudaEventCreateWithFlags(&D.ev_pre_done[b], cudaEventDisableTiming));
+                        for (int k = 0; k < pk_n && ok_pre; ++k) {
+                            void* pv = nullptr;
+                            if (cudaMalloc(&pv, stride) != cudaSuccess) { (void) cudaGetLastError(); ok_pre = false; break; }
+                            d.allocs.push_back(pv);
+                            d.scratch += stride;
+                            D.pre_vram[b][k] = (uint8_t*) pv;
+                        }
+                    }
+                    if (ok_pre) {
+                        D.pre_k_cap = pk_n;
+                    } else {
+                        for (int b = 0; b < 2; ++b)
+                            for (int k = 0; k < pk_n; ++k) {
+                                if (D.pre_vram[b][k] != nullptr) {
+                                    auto pit = std::find(d.allocs.begin(), d.allocs.end(), (void*) D.pre_vram[b][k]);
+                                    if (pit != d.allocs.end()) d.allocs.erase(pit);
+                                    cudaFree(D.pre_vram[b][k]);
+                                    D.pre_vram[b][k] = nullptr;
+                                    if (d.scratch >= stride) d.scratch -= stride;
+                                }
+                            }
+                    }
+                }
+            }
+        }
+        if (prestage_cfg != 0 && pre_pulls == nullptr) {
+            if (!hmap(pre_pulls, kRing, err)) return false;
+            std::memset(pre_pulls, 0, (size_t) kRing * sizeof(pcie::PrePull));
         }
         return true;
     }
@@ -22730,6 +23284,17 @@ struct Model::Impl {
         if (it != d.allocs.end()) d.allocs.erase(it);
         cudaFree(D.vram);
         D.vram = nullptr;
+        for (int b = 0; b < 2; ++b)
+            for (int k = 0; k < pcie::kMaxPreStage; ++k) {
+                if (D.pre_vram[b][k] != nullptr) {
+                    auto pit = std::find(d.allocs.begin(), d.allocs.end(), (void*) D.pre_vram[b][k]);
+                    if (pit != d.allocs.end()) d.allocs.erase(pit);
+                    cudaFree(D.pre_vram[b][k]);
+                    D.pre_vram[b][k] = nullptr;
+                    if (d.scratch >= D.stride) d.scratch -= D.stride;
+                }
+            }
+        D.pre_k_cap = 0;
     }
 
     // a streamed expert's read (ln_pool's job j of ln_job): its file region (or its RAM-tier copy) read into its pinned
@@ -22833,9 +23398,18 @@ struct Model::Impl {
     // an expert pulled in place (se[i], slot i's expert of layer l) - its matrices where they lie, else 0
     void lane_publish(pcie::Pull* P, unsigned seq, const LaneDev& D, unsigned mask, const Layer* l = nullptr,
                       const int* se = nullptr, const signed char* went = nullptr,
-                      const unsigned long long* dst = nullptr) {
+                      const unsigned long long* dst = nullptr, unsigned skip_copy_mask = 0u) {
         for (int i = 0; i < pcie::kSlots; ++i) {
-            const bool on = ((mask >> i) & 1u) != 0u;
+            const bool skip = ((skip_copy_mask >> i) & 1u) != 0u;
+            const bool on = !skip && (((mask >> i) & 1u) != 0u);
+            if (skip) {
+                ln_job.sto[i] = -1;
+                P->src[i] = 0ull;
+                for (int r = 0; r < 3; ++r) { P->mat[i][r] = 0ull; P->ready[i][r] = seq; }
+                P->dst[i] = dst != nullptr ? dst[i] : 0ull;
+                P->bad[i] = 0u;
+                continue;
+            }
             const bool zc = on && l != nullptr && se != nullptr && zc_ok(*l, se[i]);
             int sto_s = -1;
             if (on && !zc && l != nullptr && se != nullptr && store && store->pinned() && !ln_no_done.load() &&
@@ -22858,6 +23432,7 @@ struct Model::Impl {
             P->bad[i] = 0u;
         }
         for (int e = 0; e < pcie::kPullEnt; ++e) P->ent[e] = went != nullptr ? went[e] : (signed char) -1;
+        P->skip_copy_mask = skip_copy_mask;
         std::atomic_thread_fence(std::memory_order_release);
         *(volatile unsigned*) &P->seq = seq;
     }
@@ -22885,7 +23460,7 @@ struct Model::Impl {
     // device's fetch kernel waits for it; none streamed: no src), their reads started.  The batch before is done by now
     // (the device pulled it before it routed this request): waited for, its failures said
     void lane_take(Layer& l, LaneCls& C, std::vector<std::pair<int, int>>& picks, LaneTake& lt, unsigned seq,
-                   const int (*ids)[kPicks]) {
+                   const int (*ids)[kPicks], const PreActive* pa = nullptr) {
         pcie::Pull* P = ln_pull + seq % kRing;
         if (ln_job.n > 0) {
             const int jn = ln_job.n;
@@ -22908,6 +23483,35 @@ struct Model::Impl {
         }
         lt.t0 = now_ms();
         const LaneDev& D = ln_dev[(size_t) C.dev];
+        // WS2b: strip any PreStage-hit picks before pcie::split (placed at exact pick index with skip_copy_mask)
+        unsigned pre_skip_mask = 0u;
+        unsigned long long pre_dst_map[pcie::kSlots] = {};
+        int pre_hit_n = 0;
+        if (pa != nullptr && pa->n > 0) {
+            pre_staged_tot += pa->n;
+            int& nh = pre_hit_n;
+            std::vector<std::pair<int, int>> rem;
+            rem.reserve(picks.size());
+            for (const auto& pk_ : picks) {
+                int pi = -1;
+                for (int k = 0; k < pa->n; ++k) if (pa->exp[k] == pk_.first) { pi = k; break; }
+                const int slot_i = pk_.second % kPicks;
+                if (pi >= 0 && slot_i >= 0 && slot_i < pcie::kSlots && ((pre_skip_mask >> slot_i) & 1u) == 0u) {
+                    pre_skip_mask |= 1u << slot_i;
+                    pre_dst_map[slot_i] = pa->dst[pi];
+                    if (store && pa->sid[pi] >= 0) store->touch_hit(l.il, pk_.first);
+                    ++nh;
+                } else {
+                    rem.push_back(pk_);
+                }
+            }
+            picks.swap(rem);
+            pre_hits_tot += nh;
+            const float rate = (float) nh / (float) pa->n;
+            pre_hit_ewma = pre_hit_ewma * 0.96f + rate * 0.04f;
+            if (prestage_cfg < 0 && pre_staged_tot >= 64 && pre_hit_ewma < 0.45f) pre_k_cur.store(0, std::memory_order_relaxed);
+        }
+        lt.n_pre = pre_hit_n;
         const int n = std::min((int) picks.size(), kPicks);
         const bool zc_pin_filter = ln_zc && store && store->pinned() && store->covers(l.il) && ln_force.empty();
         int n_st = n;
@@ -22991,7 +23595,9 @@ struct Model::Impl {
             }
             picks.swap(keep);
         }
-        lane_publish(P, seq, D, lt.mask, &l, se, nullptr, dst);
+        for (int i = 0; i < pcie::kSlots; ++i)
+            if ((pre_skip_mask >> i) & 1u) { dst[i] = pre_dst_map[i]; lt.mask |= 1u << i; }
+        lane_publish(P, seq, D, lt.mask, &l, se, nullptr, dst, pre_skip_mask);
         lt.n_s = ns;
         C.n_stream += ns;
         st.stream_experts += ns;
@@ -23046,7 +23652,7 @@ struct Model::Impl {
     // tokens), at most the slots - out of `picks`; the pull published with each entry's slot (always: the device's fetch
     // waits for it), their reads started.  Not timed (decode's timing and its check stay the token's)
     void lane_take_win(Layer& l, LaneCls& C, std::vector<std::pair<int, int>>& picks, LaneTake& lt, unsigned seq,
-                       const int (*ids)[kPicks], int T) {
+                       const int (*ids)[kPicks], int T, const PreActive* pa = nullptr) {
         pcie::Pull* P = ln_pull + seq % kRing;
         if (ln_job.n > 0) {
             const int jn = ln_job.n;
@@ -23069,6 +23675,39 @@ struct Model::Impl {
         }
         lt.t0 = now_ms();
         const LaneDev& D = ln_dev[(size_t) C.dev];
+        // WS2b: strip any PreStage-hit experts from picks before pcie::split (wired via skip_copy_mask)
+        int pre_hit_n = 0;
+        int pre_hit_exp[pcie::kMaxPreStage] = {};
+        uint64_t pre_hit_dst[pcie::kMaxPreStage] = {};
+        std::vector<std::pair<int, int>> pre_matched_picks;
+        if (pa != nullptr && pa->n > 0) {
+            pre_staged_tot += pa->n;
+            bool hit_flag[pcie::kMaxPreStage] = {};
+            std::vector<std::pair<int, int>> rem;
+            rem.reserve(picks.size());
+            for (const auto& pk_ : picks) {
+                int pi = -1;
+                for (int k = 0; k < pa->n; ++k) if (pa->exp[k] == pk_.first) { pi = k; break; }
+                if (pi >= 0) {
+                    if (!hit_flag[pi]) {
+                        hit_flag[pi] = true;
+                        pre_hit_exp[pre_hit_n] = pa->exp[pi];
+                        pre_hit_dst[pre_hit_n] = pa->dst[pi];
+                        if (store && pa->sid[pi] >= 0) store->touch_hit(l.il, pa->exp[pi]);
+                        ++pre_hit_n;
+                    }
+                    pre_matched_picks.push_back(pk_);
+                } else {
+                    rem.push_back(pk_);
+                }
+            }
+            picks.swap(rem);
+            pre_hits_tot += pre_hit_n;
+            const float rate = (float) pre_hit_n / (float) pa->n;
+            pre_hit_ewma = pre_hit_ewma * 0.96f + rate * 0.04f;
+            if (prestage_cfg < 0 && pre_staged_tot >= 64 && pre_hit_ewma < 0.45f) pre_k_cur.store(0, std::memory_order_relaxed);
+        }
+        lt.n_pre = pre_hit_n;
         // the window's distinct experts: (tokens, expert), in RAM ones the candidates
         std::vector<std::pair<int, int>> ex;   // (-tokens, expert)
         int n_u = 0, n_cold = 0;
@@ -23097,7 +23736,7 @@ struct Model::Impl {
         const bool off = !ln_zc && (tok_ab.verdict < 0 || A.verdict < 0);
         if (k.ok() && !off && ln_force.empty()) {
             double bt = 1e30;
-            const int top = std::min({(int) ex.size(), D.slots, ln_win_max});
+            const int top = std::min({(int) ex.size(), D.slots, std::max(0, pcie::kSlots - pre_hit_n), ln_win_max});
             for (int s_ = 0; s_ <= top; ++s_) {
                 const int nc = n_u - s_;
                 const double tc = nc > 0 ? k.oc + k.c * nc + k.disk * n_cold : 0.0, tp = s_ > 0 ? k.op + k.p * s_ : 0.0;
@@ -23129,7 +23768,17 @@ struct Model::Impl {
                 dst[q] = land_dst(l, se[q], q, seq, ids, T);
             }
         }
-        lane_publish(P, seq, D, lt.mask, &l, se, went, dst);
+        unsigned pre_skip_mask = 0u;
+        for (int p = 0; p < pre_hit_n && ns + p < pcie::kSlots; ++p) {
+            const int q = ns + p;
+            se[q] = pre_hit_exp[p];
+            dst[q] = pre_hit_dst[p];
+            pre_skip_mask |= 1u << q;
+            lt.mask |= 1u << q;
+            for (const auto& mp : pre_matched_picks)
+                if (mp.first == pre_hit_exp[p] && mp.second < pcie::kPullEnt) went[mp.second] = (signed char) q;
+        }
+        lane_publish(P, seq, D, lt.mask, &l, se, went, dst, pre_skip_mask);
         lt.n_s = ns;
         C.n_stream += ns;
         st.stream_experts += ns;
@@ -23148,7 +23797,7 @@ struct Model::Impl {
     // (serve_lane) after the CPU lane's part: decode's timing of it (the streamed picks need nothing from the host: the
     // device pulls them as their reads land; the stream lane's timing comes with the next request - lane_take)
     void lane_answer(LaneCls& C, const LaneTake& lt) {
-        if (ln_force.empty() && lt.warm) lane_note(C, false, lt.n_cpu, lt.c_ms);
+        if (ln_force.empty() && lt.warm && lt.n_pre == 0) lane_note(C, false, lt.n_cpu, lt.c_ms);
         if (lt.ab < 0) return;
         if (lt.ab_split)   // (the stream lane's end comes with the next request - lane_take)
             ln_job.t_cpu = now_ms();
@@ -23712,6 +24361,68 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: PCIe lane: DS4_STREAM_ZC_ALL=1: ordinary routes with every pick pinned stream whole\n");
         if (ln_zc_all_live && ln_zc_nowait)
             std::fprintf(stderr, "ds4: PCIe lane: DS4_STREAM_ZC_NOWAIT=1: fully covered layers skip the empty CPU response\n");
+        // WS2b: enable PreStage when zero-copy lane is active on discrete GPU(s) with pre-allocated slots
+        int pre_gpus = 0, pre_k_min = pcie::kMaxPreStage;
+        size_t pre_vram_tot = 0;
+        for (const LaneDev& D : ln_dev) {
+            if (D.on && !D.direct && D.pre_k_cap > 0 && D.st_pre != nullptr) {
+                ++pre_gpus;
+                pre_k_min = std::min(pre_k_min, D.pre_k_cap);
+                pre_vram_tot += (size_t) 2 * (size_t) D.pre_k_cap * D.stride;
+            }
+        }
+        int k_init = 0;
+        if (prestage_cfg != 0 && ahead_mode > 0 && !graphs_env() && ln_zc && pre_gpus > 0 && pre_pulls != nullptr) {
+            if (prestage_cfg > 0) {
+                k_init = std::min(prestage_cfg, pre_k_min);
+            } else {
+                // Hardware-generic auto-sizing from the majority layer class's UNLOADED PCIe time (C.start.p: during
+                // attention(L), CPU MoE is idle) and GPU expert time (C.start.g); naturally returns 0 on slow PCIe.
+                std::vector<int> cls_cnt(ln_cls.size(), 0);
+                for (int ci : ln_layer) if (ci >= 0 && (size_t) ci < cls_cnt.size()) ++cls_cnt[(size_t) ci];
+                int best_ci = -1;
+                for (size_t ci = 0; ci < ln_cls.size(); ++ci) {
+                    const pcie::Costs& stc = ln_cls[ci].start.ok() ? ln_cls[ci].start : ln_cls[ci].cost;
+                    if (stc.ok() && stc.p > 0.02 && (best_ci < 0 || cls_cnt[ci] > cls_cnt[(size_t) best_ci]))
+                        best_ci = (int) ci;
+                }
+                if (best_ci >= 0) {
+                    const pcie::Costs& stc = ln_cls[(size_t) best_ci].start.ok() ? ln_cls[(size_t) best_ci].start
+                                                                                 : ln_cls[(size_t) best_ci].cost;
+                    const double g_clamped = std::max(0.006, std::min(0.035, stc.g));
+                    const double t_attn_est = std::max(0.25, 45.0 * g_clamped);
+                    k_init = std::max(0, std::min(pre_k_min, (int) std::floor(t_attn_est / stc.p)));
+                }
+            }
+        }
+        // Release unused PreStage VRAM slots immediately if disabled or sized below pre-allocated cap
+        pre_vram_tot = 0;
+        for (size_t di = 0; di < ln_dev.size(); ++di) {
+            LaneDev& D = ln_dev[di];
+            const int keep_k = (k_init > 0 && D.on && !D.direct && D.st_pre != nullptr) ? std::min(k_init, D.pre_k_cap) : 0;
+            if (keep_k < D.pre_k_cap) {
+                Dev& d = devs[di];
+                cudaSetDevice(d.id);
+                for (int b = 0; b < 2; ++b)
+                    for (int k = keep_k; k < pcie::kMaxPreStage; ++k) {
+                        if (D.pre_vram[b][k] != nullptr) {
+                            auto pit = std::find(d.allocs.begin(), d.allocs.end(), (void*) D.pre_vram[b][k]);
+                            if (pit != d.allocs.end()) d.allocs.erase(pit);
+                            cudaFree(D.pre_vram[b][k]);
+                            D.pre_vram[b][k] = nullptr;
+                            if (d.scratch >= D.stride) d.scratch -= D.stride;
+                        }
+                    }
+                D.pre_k_cap = keep_k;
+            }
+            if (D.pre_k_cap > 0) pre_vram_tot += (size_t) 2 * (size_t) D.pre_k_cap * D.stride;
+        }
+        if (k_init > 0) {
+            prestage_on = true;
+            pre_k_cur.store(k_init, std::memory_order_relaxed);
+            std::fprintf(stderr, "ds4: PCIe PreStage: active on %d GPU(s), K_stage=%d (%s, %.1f MB VRAM)\n",
+                         pre_gpus, k_init, prestage_cfg < 0 ? "auto" : "fixed", (double) pre_vram_tot / 1e6);
+        }
     }
 
     // DS4_LANE_CHECK: one expert of the class through both lanes on one normalised input - the CPU lane's output and the
@@ -24154,7 +24865,7 @@ struct Model::Impl {
                 dp.seq[il] = 0;
                 if (host_free(L[(size_t) il])) continue;
                 dp.seq[il] = ++seq_issued;
-                layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
+                publish_ring_slot((int) (dp.seq[il] % kRing), il);
             }
             // (DS4_HELPER_DRAFT: a block with experts in the helper's pool - its requests to the helper's thread, as a
             //  trunk window's; without them the service thread waited for a helper that was never asked)
@@ -24653,7 +25364,7 @@ struct Model::Impl {
                     dp2.seq[il] = 0;
                     if (host_free(L[(size_t) il])) continue;
                     dp2.seq[il] = ++seq_issued;
-                    layer_of[dp2.seq[il] % kRing].store(il, std::memory_order_release);
+                    publish_ring_slot((int) (dp2.seq[il] % kRing), il);
                 }
                 if (helper_n > 0 && dp2.async) helper_window(T2, dp2, g.nl, g.nl + g.n_mtp);
                 mtp_chain_prefix = (chain_mode == 1) ? T : 0;
@@ -24846,7 +25557,7 @@ struct Model::Impl {
             dp.seq[il] = 0;
             if (host_free(L[(size_t) il])) continue;
             dp.seq[il] = ++seq_issued;
-            layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
+            publish_ring_slot((int) (dp.seq[il] % kRing), il);
         }
         // (DS4_HELPER_DRAFT: the blocks' requests to the helper's thread, as draft_'s - a window of NR rows, as the
         //  trunk's multi window of T rows is)
@@ -25547,7 +26258,19 @@ struct Model::Impl {
                 head_fast_greedy = true;
                 head_greedy_seq = ++hg_seq;
             }
+            if (ahead_dump.on && T > 0 && T <= kWin) {
+                ahead_dump.cur_T = T;
+                for (int i = 0; i < T; ++i) {
+                    ahead_dump.cur_tok[i] = tk[i];
+                    ahead_dump.cur_pos[i] = p0 + i;
+                    ahead_dump.cur_seq[i] = sq_bound;
+                    if ((ahead_dump.flags & 16u) && embed_pinned != nullptr && tk[i] >= 0 && tk[i] < g.vocab)
+                        std::memcpy(ahead_dump.emb_bf16 + (size_t) i * (size_t) g.dim, embed_pinned + (size_t) tk[i] * (size_t) g.dim, (size_t) g.dim * 2);
+                }
+                ahead_dump.capturing = true;
+            }
             ok = forward(tk, T, T, err, 0);   // (a window streams nothing - the lane is a decoded token's)
+            ahead_dump.capturing = false;
             head_fast_greedy = false;
         }
         graphs_step = false;
@@ -25683,6 +26406,11 @@ struct Model::Impl {
             }
         }
         drafts_q = false;
+        if (ahead_dump.on && T > 0 && T <= kWin) {
+            cudaSetDevice(devs[(size_t) head_dev].id);
+            cudaStreamSynchronize(devs[(size_t) head_dev].st);
+            ahead_dump.flush_slice(0, T, m + 1, sq_bound);
+        }
         rollback(p0, T, m + 1);
         const double tr1 = rtime_v ? now_ms() : 0.0;
         pp_mark(4);
@@ -25821,7 +26549,23 @@ struct Model::Impl {
                 head_defer_gather = true;
                 head_greedy_seq = ++hg_seq;
             }
+            const int64_t ad_p0 = pos;
+            if (ahead_dump.on) {
+                ahead_dump.cur_T = 1;
+                ahead_dump.cur_tok[0] = token;
+                ahead_dump.cur_pos[0] = ad_p0;
+                ahead_dump.cur_seq[0] = sq_bound;
+                if ((ahead_dump.flags & 16u) && embed_pinned != nullptr && token >= 0 && token < g.vocab)
+                    std::memcpy(ahead_dump.emb_bf16, embed_pinned + (size_t) token * (size_t) g.dim, (size_t) g.dim * 2);
+                ahead_dump.capturing = true;
+            }
             ok = forward(&token, 1, want_logits ? 1 : 0, err);
+            ahead_dump.capturing = false;
+            if (ahead_dump.on && ok) {
+                cudaSetDevice(devs[(size_t) head_dev].id);
+                cudaStreamSynchronize(devs[(size_t) head_dev].st);
+                ahead_dump.flush_slice(0, 1, 1, sq_bound);
+            }
             head_defer_gather = false;
             graphs_step = false;
         }
@@ -32643,7 +33387,7 @@ struct Model::Impl {
 
     // the window's plan, in window order (the indexer's and the candidate source's sizes carry from window to window)
     // (wp.nrow > 0: a multi step's rows, row t at wp.rpos[t] - decoded tokens, never a picture's)
-    void plan_window(int64_t p0, int T, WinPlan& wp) {
+    void plan_window(int64_t p0, int T, WinPlan& wp, bool in_pipe = false) {
         wp.par = par;
         // (a multi step's rows always on the async path, whatever their count: its verify windows reach 16 rows,
         //  and the host-routed path's sums for them were not its own decode's - the answers drifted from alone; DS4_ASYNC_T, now 16, covers one request's windows)
@@ -32671,10 +33415,38 @@ struct Model::Impl {
                 for (int t = 0; t < T; ++t) wp.topk[il][t] = cur_topk_n[t];
             }
             wp.seq[il] = 0;
+            wp.pre_armed[il] = false;
             if (wp.async && !host_free(l) && !away(il)) {
                 wp.seq[il] = ++seq_issued;
-                layer_of[wp.seq[il] % kRing].store(il, std::memory_order_release);
             }
+        }
+        // WS2b: static PreStage launch guard + centralized publish_ring_slot (single source of truth)
+        const bool pre_eligible_win = (!par || devs.size() == 1) && wp.async && !in_pipe &&
+                                      !(graphs_on || (!graphs_ready && graphs_env())) &&
+                                      ahead_mode > 0 && ln_zc && ln_force.empty() && prestage_on &&
+                                      pre_k_cur.load(std::memory_order_relaxed) > 0 && !rh_lead && pre_pulls != nullptr;
+        for (int il = 0; il < g.nl; ++il) {
+            if (!pre_eligible_win || il == 0 || wp.seq[il] == 0 || wp.seq[il - 1] == 0) continue;
+            const Layer& l = L[(size_t) il];
+            const Layer& lp = L[(size_t) (il - 1)];
+            if (l.mtp || lp.mtp || l.nm != 1 || lp.nm != 1 || lp.dev != l.dev) continue;
+            if (helper_direct_on(lp) || helper_direct_on(l) || (size_t) l.dev >= ln_dev.size()) continue;
+            if (ahead_layer(lp, 1) == nullptr) continue;
+            const LaneDev& LD = ln_dev[(size_t) l.dev];
+            if (!LD.on || LD.direct || LD.pre_k_cap <= 0 || LD.st_pre == nullptr) continue;
+            const x3::ExpertLayout& lay = l.lay;
+            const bool fmt_ok = lay.fmt == gg::kFmtMXFP4;
+            if (!fmt_ok) continue;
+            const bool tok_p = T == 1 && moe_token_path && !helper_direct_on(l);
+            const int lc = tok_p ? lane_class(il) : (ln_win && T <= kWin) ? lane_win_class(il) : -1;
+            if (lc >= 0) { wp.pre_armed[il] = true; ++pre_arm_tot; }
+        }
+        for (int il = 0; il < g.nl; ++il) {
+            if (wp.seq[il] == 0) continue;
+            const bool arm_nx = (il + 1 < g.nl) && wp.pre_armed[il + 1];
+            publish_ring_slot((int) (wp.seq[il] % kRing), il,
+                              arm_nx ? wp.seq[il + 1] : 0u, arm_nx ? (il + 1) : -1,
+                              0, -1, wp.nrow > 0 ? wp.rseq : nullptr, wp.nrow > 0 ? T : 0);
         }
     }
 
@@ -32985,6 +33757,7 @@ struct Model::Impl {
         for (int t = 0; t < T; ++t)   // (h_emb is written again by the next window, after this one's last sync)
             std::memcpy(h_emb + (size_t) t * D, emb_row(tspec.active ? p0 + tspec.depth[t] : p0 + t, tk[t]), (size_t) D * 2);
         wplan.nrow = 0;
+        wplan.nconvs = 1;
         plan_window(p0, T, wplan);
         if (helper_n > 0 && wplan.async) helper_window(T, wplan);   // (DS4_HELPER: its share, in seq order)
         prof_clear(false);   // (a window that failed midway leaves its marks: they would chain onto this one's)
@@ -33012,7 +33785,9 @@ struct Model::Impl {
         CK(cudaSetDevice(d.id));
         const double th = now_ms();
         CK(cudaStreamSynchronize(d.st));
-        st.head_ms += now_ms() - th;
+        const double t_end_fwd = now_ms();
+        st.head_ms += t_end_fwd - th;
+        observe_ahead_layer_ms(t_end_fwd - tl);
         prof_collect(false);
         if (track_state) {
             // Launch async drafter ring seeding on d_dev BEFORE cache_tick() so it overlaps with tick_flush() and sampling.
@@ -33191,7 +33966,7 @@ struct Model::Impl {
         else if (helper_n > 0) why = "a helper engine";
         else if (part_link()) why = "a pool link";
         else if (prof_on) why = "DS4_PROF";
-        else if (dump_h != nullptr || dump_l != nullptr || acc_dump != nullptr) why = "a dump";
+        else if (dump_h != nullptr || dump_l != nullptr || acc_dump != nullptr || ahead_dump.on) why = "a dump";
 #if defined(MAYA_USE_HIP)
         else if (!pk.gguf) why = "an EXL3 pack on HIP";
 #else
@@ -35121,6 +35896,16 @@ struct Model::Impl {
                         T <= kWin && d.st2 != nullptr;   // (DS4_HELPER's work is its own GPU's stream and host
                                                           // queues, beside these streams: it may run beside this)
         prof_mark(d, 0);
+        if (mi == 0 && !l.mtp && l.il < kMaxL && wp.pre_armed[l.il]) {
+            const LaneDev& LD = ln_dev[(size_t) l.dev];
+            const unsigned psq = wp.seq[l.il];
+            const int pslot = (int) (psq % kRing);
+            CK(cudaEventRecord(LD.ev_l_start[l.il & 1], s));
+            CK(cudaStreamWaitEvent(LD.st_pre, LD.ev_l_start[l.il & 1], 0));
+            const int pblks = std::max(1, std::min(pre_k_cur.load(std::memory_order_relaxed) >= 2 ? 8 : 6, LD.blocks));
+            pcie::prestage_pull(pre_pulls + pslot, psq, LD.pre_dflag + (size_t) pslot * 4, lane_mats(l), pblks, LD.st_pre);
+            CK(cudaEventRecord(LD.ev_pre_done[l.il & 1], LD.st_pre));
+        }
         // Engram
         if (l.eg >= 0) {
             const int cols = (pk.eg_ngram - 1) * pk.eg_heads, ehd = pk.eg_hd;
@@ -35192,6 +35977,10 @@ struct Model::Impl {
             hc_pre_norm(d.h, d.pre, l.attn_norm, D, H, T, g.eps, d.x, s);
         }
         prof_mark(d, 8);   // (DS4_PROF: the hc entry / engram before the attention's inputs)
+        if (ahead_dump.capturing && !l.mtp && mi == 0 && l.il < ahead_dump.nl && T == ahead_dump.cur_T && (ahead_dump.flags & 1u)) {
+            CK(cudaMemcpyAsync(ahead_dump.xpre_f32.data() + (size_t) l.il * kWin * (size_t) D,
+                               d.x, (size_t) T * (size_t) D * 4, cudaMemcpyDeviceToHost, s));
+        }
         {
             x3::MvJob j[4];
             const int nj = attn_in_jobs(l, d.x, d.qr, d.kvr, d.ckr, d.cgr, T, j);
@@ -35349,6 +36138,14 @@ struct Model::Impl {
             hc_pre_norm(d.h, d.a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
         }
         const gg::PreQ8* ffn_q8 = fuse && hc_fuse_win && hc_q8 ? &xq8 : nullptr;   // (the shared expert's w1 / w3)
+        if (ahead_dump.capturing && !l.mtp && mi == 0 && l.il < ahead_dump.nl && T == ahead_dump.cur_T) {
+            if (ahead_dump.flags & 2u)
+                CK(cudaMemcpyAsync(ahead_dump.xffn_f32.data() + (size_t) l.il * kWin * (size_t) D,
+                                   d.x, (size_t) T * (size_t) D * 4, cudaMemcpyDeviceToHost, s));
+            if (ahead_dump.flags & 4u)
+                CK(cudaMemcpyAsync(ahead_dump.hmhc_f32.data() + (size_t) l.il * kWin * (size_t) H * (size_t) D,
+                                   d.h, (size_t) T * (size_t) H * (size_t) D * 4, cudaMemcpyDeviceToHost, s));
+        }
         if (wp.async) {
             // the routing goes to the service thread through the mailbox (a group's lead publishes it, the members
             // make the same plan) while the device runs the shared expert and the VRAM experts (from the plan the
@@ -35360,7 +36157,8 @@ struct Model::Impl {
             //  gates in one launch, the routing and the guesses in another; =2 a window's rows too; every other case as
             //  before)
             const bool rf_t = T == 1 || (route_fuse_win && T <= kWin);
-            const Layer* nx1 = route_fuse && rf_t && !l.mtp && lead && ahead_mode == 1 ? ahead_layer(L0, 1) : nullptr;
+            const bool ap_want = ahead_pred.active() && AheadPred::should_use(wp.nconvs, ahead_pred_min_par);
+            const Layer* nx1 = route_fuse && rf_t && !l.mtp && lead && ahead_mode == 1 && !ap_want && !wp.pre_armed_next(l.il) ? ahead_layer(L0, 1) : nullptr;
             const int m1 = nx1 != nullptr ? std::max(1, std::min(kAhead1, nx1->k_exp + ahead_extra)) : 0;
             // (MAYA_MIXED_HELPER's lead: request into this GPU's mirror, then copied out by DMA - a discrete GPU's own
             //  stores into host memory crawl over a narrow link)
@@ -35404,26 +36202,54 @@ struct Model::Impl {
                 }
             } else {
                 gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
-                // lookahead: the next layers' guesses (their gate on this FFN input), published below
-                int na[2] = {0, 0};
-                for (int a = 1; lead && a <= std::min(2, ahead_mode); ++a) {
+                // lookahead: trained residual/MLP predictor (WS2a) or zero-shot gate across 1..H horizons
+                int na[3] = {0, 0, 0};
+                const bool use_ap = lead && !l.mtp && ap_want && l.il < (int) ahead_pred.layers.size() && ahead_pred.layers[(size_t) l.il].H > 0;
+                const int h_lim = use_ap ? ahead_h_eff() : std::min(2, ahead_mode);
+                if (use_ap && h_lim > 0 && ahead_layer(L0, 1) != nullptr) {
+                    ahead_pred.run_trunk(l.il, d.x, T, s);
+                    ++ap_layers_run;
+                }
+                for (int a = 1; lead && a <= h_lim; ++a) {
                     const Layer* nx = ahead_layer(L0, a);
                     if (nx == nullptr) break;
+                    static const int far_m = [] {
+                        const char* v = ds4_env("DS4_AHEAD_FAR_M");
+                        return (v != nullptr && v[0] != '\0') ? std::max(1, std::min(kPicks, std::atoi(v))) : 2;
+                    }();
                     const int m = a == 1 ? std::max(1, std::min(kAhead1, nx->k_exp + ahead_extra))
-                                         : std::min(kPicks, nx->k_exp);
+                                         : std::min({kPicks, nx->k_exp, far_m});
                     float* gl = d.glog_a + (size_t) (a - 1) * kWin * 1024;
-                    gemv_f32(nx->gate_w, d.x, nx->n_exp, D, T, gl, 1024, s);   // (normed with the next layer's FFN
-                                                                             // weights instead: the same hit rate)
-                    route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, preq, (a - 1) * kAhead1, s);
+                    if (use_ap && (uint32_t) a <= ahead_pred.layers[(size_t) l.il].H) {
+                        if (ahead_pred.is_residual()) gemv_f32(nx->gate_w, d.x, nx->n_exp, D, T, gl, 1024, s);
+                        ahead_pred.run_head(l.il, a, gl, 1024, T, s, nx->gate_bias);
+                        route_ahead(gl, nullptr, nx->n_exp, m, T, preq, ahead_off(a), s);
+                    } else {
+                        gemv_f32(nx->gate_w, d.x, nx->n_exp, D, T, gl, 1024, s);
+                        route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, preq, ahead_off(a), s);
+                    }
                     na[a - 1] = m;
                 }
+                const bool allow_self = lead && self_answer && !wp.pre_armed_next(l.il);
                 route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, rh_vtab(l), d.x, D, d.ridx, d.rw,
                               d.plan_ptr, lead ? preq : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl,
-                              na[0], na[1], lead && self_answer ? resps + slot : nullptr, d.cpu_any,
+                              na[0], na[1], allow_self ? resps + slot : nullptr, d.cpu_any,
                               lane_done, mi == 0 && sq == 0 && host_free(l) ? dev_count(d, l.il) : nullptr,
-                              prior_for(l));
+                              prior_for(l), na[2]);
             }
             if (rh_mir() && lead && !rh_req_out(slot, T, s, err)) return false;
+            if (ahead_dump.capturing && !l.mtp && mi == 0 && l.il < ahead_dump.nl && T == ahead_dump.cur_T) {
+                if (ahead_dump.flags & 8u)
+                    CK(cudaMemcpy2DAsync(ahead_dump.glog_f32.data() + (size_t) l.il * kWin * (size_t) ahead_dump.n_exp,
+                                         (size_t) ahead_dump.n_exp * 4, d.glog, 1024u * 4u,
+                                         (size_t) ahead_dump.n_exp * 4, (size_t) T, cudaMemcpyDeviceToHost, s));
+                CK(cudaMemcpy2DAsync(ahead_dump.ridx_i32.data() + (size_t) l.il * kWin * (size_t) ahead_dump.k_exp,
+                                     (size_t) ahead_dump.k_exp * 4, d.ridx, (size_t) kPicks * 4,
+                                     (size_t) ahead_dump.k_exp * 4, (size_t) T, cudaMemcpyDeviceToHost, s));
+                CK(cudaMemcpy2DAsync(ahead_dump.rw_f32.data() + (size_t) l.il * kWin * (size_t) ahead_dump.k_exp,
+                                     (size_t) ahead_dump.k_exp * 4, d.rw, (size_t) kPicks * 4,
+                                     (size_t) ahead_dump.k_exp * 4, (size_t) T, cudaMemcpyDeviceToHost, s));
+            }
             {
                 x3::MvJob js[2] = {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)};
                 if (!mv_n(d, js, 2, err, ffn_q8)) return false;
@@ -35443,7 +36269,7 @@ struct Model::Impl {
             const bool hd_tok = lead && helper_direct_on(l);
             if (T == 1 && moe_token_path && !rh_late_tok && !hd_tok) {
                 const int lc = lead && nm == 1 && lay.fmt == gg::kFmtMXFP4 ? lane_class(l.il) : -1;
-                const bool zc_nowait = lc >= 0 && ln_zc_nowait && zc_layer_full(l);
+                const bool zc_nowait = lc >= 0 && ln_zc_nowait && zc_layer_full(l) && !wp.pre_armed_next(l.il);
                 if (zc_nowait && !zc_nowait_seen.exchange(true))
                     std::fprintf(stderr, "ds4: PCIe lane: layer %d has every non-VRAM expert pinned - no CPU response wait\n",
                                  l.il);
@@ -35488,6 +36314,7 @@ struct Model::Impl {
                 // ones' below
                 if (lc >= 0) {
                     const LaneDev& LD = ln_dev[(size_t) l.dev];
+                    if (!l.mtp && l.il < kMaxL && wp.pre_armed[l.il]) CK(cudaStreamWaitEvent(s, LD.ev_pre_done[l.il & 1], 0));
                     pcie::stream_fetch(ln_pull + slot, sq, LD.dflag, LD.vram, LD.stride, lane_mats(l), !LD.direct,
                                        d.plan_ptr, LD.plan2, l.k_exp, LD.blocks, s);
                     x3::MoeArgs m2 = ma;
@@ -35537,6 +36364,7 @@ struct Model::Impl {
                 const int lc = ln_win && T <= kWin && lead && nm == 1 && lay.fmt == gg::kFmtMXFP4 ? lane_win_class(l.il) : -1;
                 if (lc >= 0) {
                     const LaneDev& LD = ln_dev[(size_t) l.dev];
+                    if (!l.mtp && l.il < kMaxL && wp.pre_armed[l.il]) CK(cudaStreamWaitEvent(s, LD.ev_pre_done[l.il & 1], 0));
                     pcie::stream_fetch_win(ln_pull + slot, sq, LD.dflag, LD.vram, LD.stride, lane_mats(l), !LD.direct,
                                            d.plan_ptr, T, LD.blocks, s);
                 }
@@ -36114,6 +36942,7 @@ struct Model::Impl {
         chunk_logits.clear();
         WinPlan& wp = wplan;
         wp.nrow = n;
+        wp.nconvs = n;
         const int T = n, D = g.dim;
         for (int i = 0; i < n; ++i) {
             SeqState& q = sqs[(size_t) sv[i]];
@@ -36134,7 +36963,7 @@ struct Model::Impl {
         st.engram_ms += now_ms() - te;
         for (int t = 0; t < T; ++t)
             std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tv[t] * D, (size_t) D * 2);
-        plan_window(0, T, wp);
+        plan_window(0, T, wp, /*in_pipe=*/true);
         prof_window = false;
         n_logits = T;
         logits_all = false;
@@ -36158,6 +36987,7 @@ struct Model::Impl {
         }
         pipe_point(0);
         wp.nrow = 0;
+        wp.nconvs = 1;
         if (!ok) {   // (the rows' tokens were not consumed: invalidate every participating sequence)
             for (int i = 0; i < n; ++i) {
                 SeqState& q = sqs[(size_t) sv[i]];
@@ -36359,6 +37189,7 @@ struct Model::Impl {
         chunk_logits.clear();
         WinPlan& wp = wplan;
         wp.nrow = T;
+        wp.nconvs = n;
         std::vector<int> tk((size_t) T);
         mruns.assign((size_t) n, MRun{});
         for (int i = 0, t = 0; i < n; ++i) {
@@ -36399,12 +37230,24 @@ struct Model::Impl {
         logits_all = false;
         if (host_timing) ht_pre = now_ms() - ht_entry;
         const double tl = now_ms();
+        if (ahead_dump.on && T > 0 && T <= kWin) {
+            ahead_dump.cur_T = T;
+            for (int t = 0; t < T; ++t) {
+                ahead_dump.cur_tok[t] = tk[(size_t) t];
+                ahead_dump.cur_pos[t] = wp.rpos[t];
+                ahead_dump.cur_seq[t] = wp.rseq[t];
+            }
+            if (ahead_dump.flags & 16u)
+                std::memcpy(ahead_dump.emb_bf16, h_emb, (size_t) T * (size_t) D * 2);
+            ahead_dump.capturing = true;
+        }
         spec_win = spec;
         {
             PriorScope ps(prior_now, route_prior);   // (a multi step's rows are decoded tokens or verify windows)
             ok = par ? forward_par(0, T, err) : forward_serial(0, T, err);
         }
         spec_win = false;
+        ahead_dump.capturing = false;
         st.layer_ms += now_ms() - tl;
         if (spec) st.verify_ms += now_ms() - tl;
         for (auto& b : eg_win)
@@ -36418,8 +37261,10 @@ struct Model::Impl {
             if (host_timing) ht_launch = now_ms() - ht_entry - ht_pre;
             const double ht_sync_start = host_timing ? now_ms() : 0;
             const cudaError_t se = de == cudaSuccess ? cudaStreamSynchronize(d.st) : de;
-            if (host_timing) ht_sync += now_ms() - ht_sync_start;
-            st.head_ms += now_ms() - th;
+            const double t_end_sr = now_ms();
+            if (host_timing) ht_sync += t_end_sr - ht_sync_start;
+            st.head_ms += t_end_sr - th;
+            if (se == cudaSuccess) observe_ahead_layer_ms(t_end_sr - tl);
             if (se != cudaSuccess) {
                 (void) cudaGetLastError();
                 err = std::string("the multi step: ") + cudaGetErrorString(se);
@@ -36438,6 +37283,13 @@ struct Model::Impl {
         }
         if (ok) {
             if (!spec) {
+                if (ahead_dump.on && T > 0 && T <= kWin) {
+                    int r0 = 0;
+                    for (int i = 0; i < n; ++i) {
+                        ahead_dump.flush_slice(r0, lens[i], lens[i], sv[i]);
+                        r0 += lens[i];
+                    }
+                }
                 for (int i = 0; i < n; ++i) sqs[(size_t) sv[i]].pos += lens[i];
                 mrows.assign(wp.rseq, wp.rseq + T);
             } else {
@@ -36476,6 +37328,7 @@ struct Model::Impl {
         }
 
         wp.nrow = 0;
+        wp.nconvs = 1;
         seq_unpark();
         return ok;
     }
@@ -36623,6 +37476,7 @@ struct Model::Impl {
         q.toks.resize((size_t) q.pos);
         q.ctoks.resize((size_t) q.pos);
         q.slot_held = false;
+        if (ahead_dump.on) ahead_dump.flush_slice(r.r0, r.n, m + 1, r.seq);
         accepted = m;
         st.drafts_offered += n;
         st.drafts_accepted += m;
