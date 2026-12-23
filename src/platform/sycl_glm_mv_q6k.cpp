@@ -51,6 +51,12 @@
 #include <cstdlib>
 #include <cstring>
 
+#if defined(_MSC_VER)
+#define MAYA_ALWAYS_INLINE __forceinline
+#else
+#define MAYA_ALWAYS_INLINE __attribute__((always_inline)) inline
+#endif
+
 namespace maya::sycl_compat::glm {
 namespace {
 
@@ -137,7 +143,7 @@ void words(simd<int, 32> f0, simd<int, 32> f1, bool half, simd<int, 32>& g0, sim
 
 // the frame read where its 256 bytes would pass the weights' end (the two last blocks of the last row): sixteen-byte
 // pieces from the frame's start to the block's last byte and not past it; the rest of the frame stays zero
-__attribute__((always_inline)) inline void exact(const uint8_t* frame, int r, simd<int, 32>& f0, simd<int, 32>& f1) {
+MAYA_ALWAYS_INLINE void exact(const uint8_t* frame, int r, simd<int, 32>& f0, simd<int, 32>& f1) {
     f0 = 0;
     f1 = 0;
     const int pieces = (r + kBlockBytes) / 16, rest = (r + kBlockBytes) % 16;
@@ -165,7 +171,7 @@ __attribute__((always_inline)) inline void exact(const uint8_t* frame, int r, si
 }
 
 // a signed byte of a word, as the int the scale is
-__attribute__((always_inline)) inline int byte(int word, int at) { return (int) (int8_t) (word >> at); }
+MAYA_ALWAYS_INLINE int byte(int word, int at) { return (int) (int8_t) (word >> at); }
 
 // a thread a row; lane l is dot_q6_K's step l of every block, the blocks ascending - row_dot's loop
 void product_q6k(sycl::queue& q, const MvJob& J, const Rearranged& a, int nb, const int* skip) {
