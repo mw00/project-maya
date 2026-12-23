@@ -1311,10 +1311,6 @@ class DsmlRewriter:
     _OP_INVOKE = "<" + DSML + " invoke"
     _CL_INVOKE = "</" + DSML + " invoke>"
 
-    _OP_PARAM = "<" + DSML + " parameter"
-    _OP_INVOKE = "<" + DSML + " invoke"
-    _CL_INVOKE = "</" + DSML + " invoke>"
-
     def _find_tag(self, s: str, tag: str, start: int = 0) -> int:
         """The next complete `tag` opener at/after start (-1: none): the character after the tag's
         name must end it (a space, or the tag's '>'), so "<｜DSML｜ parameters" is not one."""
@@ -1355,7 +1351,7 @@ class DsmlRewriter:
             if inv >= 0 and (c1 < 0 or inv < c1):
                 # a quoted call may start here: everything up to the closer after it is data under
                 # every reading - stream it, counting the region's parameters as it goes
-                self._pv = {"held": False, "opens": [], "closes": 0}
+                self._pv = {"held": False, "opens": []}
                 return self._stream_counted(None)
             if c1 >= 0:
                 data, self.buf = buf[:c1], buf[c1 + len(self.CLOSER):]

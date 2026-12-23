@@ -1333,7 +1333,17 @@ class DsmlNestedAndMalformed(unittest.TestCase):
                       '<｜DSML｜ invoke name="Bash"><｜DSML｜ parameter name="command" string="true">tail -45 log'
                       '</｜DSML｜ parameter><｜DSML｜ parameter name="timeoutMs">40000</｜DSML｜ parameter>'
                       '</｜DSML｜ invoke></｜DSML｜ parameter>', name="Bash")
-        events = self.parse(nested)
+        events = []
+        for step in (1, 7):
+            parser = OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, dsml=True)
+            evs = []
+            for i in range(0, len(nested), step):
+                evs.extend(parser.feed(nested[i:i + step]))
+            events = evs + parser.finish()
+            args = json.loads(self.args_of(events))
+            self.assertIn("run <｜DSML｜ invoke", args["command"])
+            self.assertNotIn("timeoutMs", args)
+            self.assertNotIn("```", "".join(e.text for e in events if e.kind == "content"))
         args = json.loads(self.args_of(events))
         self.assertIn("run <｜DSML｜ invoke", args["command"])       # the whole nested block: the value's data
         self.assertNotIn("timeoutMs", args)                          # not flattened into the outer call
