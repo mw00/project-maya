@@ -175,8 +175,15 @@ struct convo::impl {
     backend &     be;
     convo_options o;
     log_fn        log;
-    bool          io       = false;
-    uint64_t      fallback = 1;  // a point's size when the backend does not say
+
+    // the conversations set aside: this conversation's own, or the ones every conversation of the engine shares
+    std::shared_ptr<convo_pool::state> pool;
+    std::vector<kept_conv> &           kept;
+    uint64_t &                         kept_b;
+    uint64_t &                         tick;
+
+    bool     io       = false;
+    uint64_t fallback = 1;  // a point's size when the backend does not say
 
     int32_t                   seq = -1;
     std::vector<int32_t>      live;
@@ -189,11 +196,6 @@ struct convo::impl {
     std::vector<int64_t> plan_roots;  // the root points planned for the read in flight
     std::vector<int64_t> plan_prot;   // its len - 1 and last-turn points
 
-    // the conversations set aside: this conversation's own, or the ones every conversation of the engine shares
-    std::shared_ptr<convo_pool::state> pool;
-    std::vector<kept_conv> &           kept;
-    uint64_t &                         kept_b;
-    uint64_t &                         tick;
     // the steering setting the live and kept conversations were read with (set_steer); 0 = none
     uint32_t steer_key  = 0;
     bool     steer_seen = false;
