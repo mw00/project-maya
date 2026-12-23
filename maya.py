@@ -1941,8 +1941,8 @@ INTEL_GLM_HELD = "maya (Intel): the model is held:"   # (the engine's start line
 INTEL_GLM_QUESTION = "What is 2 + 2? Answer with the number only."   # (a setup's first start asks it once)
 INTEL_MODELS_ONLY = (f"Maya's Intel backend runs {IK2_SHOWN}, {QWEN4_SHOWN}, and {INTEL_GLM_SHOWN}, "
                      f"{Q.shown('hy4', 'maya-xs')} and {Q.SHOWN['deepseek']} Maya-XS / Maya-S as experiments, only for "
-                     f"now (a discrete Arc card; {QWEN4_SHOWN}, {NEMOCHONK_SHOWN} and {Q.SHOWN['deepseek']} 1214 "
-                     f"Maya-XS / Maya-S also across several): set it up "
+                     f"now (a discrete Arc card; {QWEN4_SHOWN}, {NEMOCHONK_SHOWN}, {INTEL_GLM_SHOWN} and "
+                     f"{Q.SHOWN['deepseek']} 1214 Maya-XS / Maya-S also across several): set it up "
                      f"with --model {IK2_MODEL_NAME}, --model "
                      f"{Q4S.setup_id(Q4S.DEFAULT_QUANT)}, --model {INTEL_GLM_ID}, --model {Q.setup_id('hy4', 'maya-xs')}, "
                      f"--model {Q.setup_id('deepseek', '1214-maya-xs')} or --model {Q.setup_id('deepseek', '1214-maya-s')}")
@@ -2191,8 +2191,8 @@ def intel_glm_fit(a, models: Path, quant: str) -> None:
 
 def intel_glm_config(cfg: dict, env: dict) -> dict:
     """GLM-5.3-Flash's config on Intel: the backend, the cache kept in VRAM (no KV streaming there yet), one
-    conversation, no drafter - and its environment: INTEL_GLM_ENV and the Arc runtime's, under `env` (an --env given
-    now wins).  The environment to write."""
+    conversation, no drafter - and its environment: INTEL_GLM_ENV, the Arc runtime's and, across several cards, the
+    engine's multi-device layer, under `env` (an --env given now wins).  The environment to write."""
     cfg["backend"] = "intel"
     args = cfg["args"]
     set_arg(args, "--kv-streaming", "off")
@@ -2200,7 +2200,9 @@ def intel_glm_config(cfg: dict, env: dict) -> dict:
         while flag_ in args:
             i = args.index(flag_)
             del args[i:i + 2]
-    return {**INTEL_RUNTIME_ENV, **INTEL_GLM_ENV, **env}
+    multi = len(cfg.get("gpu") or []) > 1
+    return {**INTEL_RUNTIME_ENV, **INTEL_GLM_ENV,
+            **({"MAYA_SYCL_MULTI_DEVICE": "1"} if multi else {}), **env}
 
 
 def intel_glm_first_start(cfg_path: Path, a) -> None:
@@ -2464,9 +2466,9 @@ def check_intel_pc(a, glm: bool = False, what: str = "text only, one conversatio
     """The Intel backend's PC check: a discrete Arc card (S.intel_verdict: a processor's own Intel GPU is refused in
     words), Intel's oneAPI DPC++ compiler (icx / icpx), on Windows Visual Studio's Build Tools, the RAM the
     experts outside the VRAM are kept in.  Nothing asks nvidia-smi.  glm (GLM-5.3-Flash there): the RAM is only said
-    - what it means for that model is intel_glm_fit's line.  family: Qwen4-35B-A3B, NemoChonk and DeepSeek-V4.1-Flash
-    split the model across every usable Arc card by default (--gpu / --gpus pick cards); the other Intel engines run
-    one."""
+    - what it means for that model is intel_glm_fit's line.  family: Qwen4-35B-A3B, NemoChonk, GLM-5.3-Flash
+    Maya-XS and DeepSeek-V4.1-Flash split the model across every usable Arc card by default (--gpu / --gpus pick
+    cards); the other Intel engines run one."""
     if not WIN and not sys.platform.startswith("linux"):
         fail("Maya's Intel backend runs on Windows and Linux")
     found = S.intel_gpus()
@@ -2480,7 +2482,7 @@ def check_intel_pc(a, glm: bool = False, what: str = "text only, one conversatio
                   f"{S.INTEL_MIN_VRAM_GB:.0f} GB or more" +
                   ("; under WSL2 the card is asked from Windows (powershell.exe must be reachable from WSL)"
                    if S.is_wsl() and not found else ""))
-    multi = family in ("qwen4moe", "nemochonk", "deepseek")
+    multi = family in ("qwen4moe", "nemochonk", "deepseek", "glm")
     if ik2_gpus_asked(a) > 1 and not multi:
         fail("Maya's Intel backend runs this model on one GPU for now: pick one (--gpu N)")
     asked = intel_gpus_asked(a, usable)
@@ -2954,7 +2956,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
              "what to use instead")
     if a.backend == "intel":
         if intel_glm_asked(a, family):                 # (GLM-5.3-Flash Maya-XS: experimental there)
-            return check_intel_pc(a, glm=True)
+            return check_intel_pc(a, glm=True, family=family)
         if hy4:                                        # (Hy4-Flash's Maya sizes: experimental there, text only)
             return check_intel_pc(a, glm=True)
         if ds4:                                        # (DeepSeek-V4.1-Flash: experimental there, Windows only; the RAM
@@ -6732,7 +6734,7 @@ def glm_config_path(pc: dict, quant: str) -> Path:
 # the environment settings the GLM setup itself writes (or leaves out) by the PC and GPUs chosen - a setup again works
 # them out anew instead of keeping the config before's
 GLM_SETUP_ENV = ("MAYA_GLM_RESERVE_MB", "MAYA_VRAM_RESERVE_SETUP_MB", "MAYA_GLM_RAM_HEADROOM_GB", "MAYA_GLM_SPLIT",
-                 "MAYA_GLM_MTP_DECODE",
+                 "MAYA_GLM_MTP_DECODE", "MAYA_SYCL_MULTI_DEVICE",
                  "MAYA_GLM_PARALLEL_LOAD", "MAYA_GLM_PREFILL_SUB", "MAYA_GLM_PREFILL_MB", "MAYA_HIPBLASLT_TUNING")
 
 # the server's own settings, set in a config by hand (or with --port / --host / --api-key at a setup): every model's
@@ -17475,7 +17477,8 @@ def main() -> int:
                 f"{'cards' if len(pc['gpus']) > 1 else 'card'} (experimental). Run {ME} --backend intel "
                 f"--model nemochonk-maya-l to set it up.")
         elif a.backend == "intel" and a.model == INTEL_GLM_QUANT:
-            say(f"This PC can run {INTEL_GLM_SHOWN} on its Intel Arc card (experimental). Run {ME} --backend intel "
+            say(f"This PC can run {INTEL_GLM_SHOWN} on its Intel Arc "
+                f"{'cards' if len(pc['gpus']) > 1 else 'card'} (experimental). Run {ME} --backend intel "
                 f"--model {INTEL_GLM_ID} to set it up.")
         elif a.backend == "intel" and ds4:
             say(f"This PC can run {Q.shown('deepseek', quant)} on its Intel Arc "

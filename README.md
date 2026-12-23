@@ -518,7 +518,7 @@ starts it again right away.
 - **Mac with Apple Silicon (experimental, GLM-5.3-Flash only):** `./maya.sh --backend metal` (on a Mac, `./maya.sh`
   picks Metal by itself) - see [docs/METAL.md](docs/METAL.md). Built and unit-tested on GitHub's Macs, not yet tested
   by us with the real model (we have no Mac): if you run it, please tell us how it went in an issue.
-- **Intel Arc (preview):** Inkling 2 Mini, Qwen4-35B-A3B and Mistral 5 Nano, and as experimental GLM-5.3-Flash · Maya-XS, Hy4-Flash · Maya-XS and DeepSeek V4.1 1214 · Maya-XS / Maya-S (`--model deepseek-1214-maya-xs` or `--model deepseek-1214-maya-s`), on a discrete Arc card (A-series or B-series, 8 GB of VRAM or more; Qwen4-35B-A3B and Mistral 5 Nano also split across several Arc cards) on Windows or on
+- **Intel Arc (preview):** Inkling 2 Mini, Qwen4-35B-A3B and Mistral 5 Nano, and as experimental GLM-5.3-Flash · Maya-XS, Hy4-Flash · Maya-XS and DeepSeek V4.1 1214 · Maya-XS / Maya-S (`--model deepseek-1214-maya-xs` or `--model deepseek-1214-maya-s`), on a discrete Arc card (A-series or B-series, 8 GB of VRAM or more; Qwen4-35B-A3B, Mistral 5 Nano, NemoChonk Nano, GLM-5.3-Flash · Maya-XS and DeepSeek V4.1 1214 · Maya-XS / Maya-S also split across several Arc cards) on Windows or on
   Linux through WSL2; `START-MAYA.bat` / `./setup.sh` picks it by itself on a PC without an NVIDIA or supported AMD card
   (`--backend intel`). It needs Intel's oneAPI DPC++/C++ compiler; oneMKL from the same installer gives full prompt-reading speed (optional) - see the
   v1.1.90, v1.1.93, v1.1.94 and v1.2.1 entries in [CHANGELOG.md](CHANGELOG.md). Integrated Intel graphics are not supported. Tested by us on one Arc B580.

@@ -29,7 +29,9 @@ import maya  # noqa: E402
 
 QUANT = maya.INTEL_GLM_QUANT
 ARC = {"index": 0, "name": "Intel(R) Arc(TM) B580 Graphics", "vram_gb": 12.0, "discrete": True, "vendor": "intel"}
+ARC2 = {"index": 1, "name": "Intel(R) Arc(TM) B580 Graphics", "vram_gb": 12.0, "discrete": True, "vendor": "intel"}
 INTEL_PC = {"backend": "intel", "gpus": [ARC], "archs": []}
+INTEL_PC2 = {"backend": "intel", "gpus": [ARC, ARC2], "archs": []}
 CUDA_PC = {"backend": "cuda", "gpus": [{"index": 0, "name": "RTX", "vram_gb": 24.0, "arch": 86}], "archs": [86]}
 HIP_PC = {"backend": "hip", "gpus": [{"index": 0, "name": "AMD Radeon RX 7900 XTX", "arch": "gfx1100",
                                       "vram_gb": 24.0}], "archs": ["gfx1100"]}
@@ -93,7 +95,7 @@ class Picker(unittest.TestCase):
         a = args(model=QUANT)
         with patch.object(maya, "step"), patch.object(maya, "check_intel_pc", return_value=INTEL_PC) as check:
             self.assertIs(maya.check_pc(a, "glm"), INTEL_PC)
-        self.assertEqual(check.call_args.kwargs, {"glm": True})
+        self.assertEqual(check.call_args.kwargs, {"glm": True, "family": "glm"})
 
     def test_inkling_check_as_before(self):
         a = args(model=maya.IK2)
@@ -397,6 +399,14 @@ class Config(unittest.TestCase):
         self.assertNotIn("--dflash", cfg["args"])
         self.assertEqual(cfg["installer"]["quant"], QUANT)
         self.assertTrue(maya.intel_glm_cfg(maya.read_json(p)))
+
+    def test_intel_two_cards_switch_the_multi_device_layer_on(self):
+        p, cfg = self.write(INTEL_PC2)
+        self.assertEqual(cfg["gpu"], [0, 1])
+        self.assertEqual(maya.read_json(p)["env"].get("MAYA_SYCL_MULTI_DEVICE"), "1")
+        _, one = self.write(INTEL_PC)
+        self.assertEqual(one["gpu"], [0])
+        self.assertNotIn("MAYA_SYCL_MULTI_DEVICE", one.get("env") or {})
 
     def test_intel_again_drops_parallel_and_keeps_an_env_given(self):
         p, cfg = self.write(INTEL_PC)

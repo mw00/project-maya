@@ -1537,9 +1537,12 @@ class IntelAndMixed(TempDir):
         # DeepSeek-V4.1-Flash: every usable card by default (its layer split), --gpus picks cards
         self.assertEqual([g["index"] for g in check(args(backend="intel"), "deepseek")["gpus"]], [0, 1])
         self.assertEqual([g["index"] for g in check(args(backend="intel", gpus="0,1"), "deepseek")["gpus"]], [0, 1])
+        # GLM-5.3-Flash Maya-XS: every usable card by default too (its layer split), --gpus picks cards
+        self.assertEqual([g["index"] for g in check(args(backend="intel"), "glm")["gpus"]], [0, 1])
+        self.assertEqual([g["index"] for g in check(args(backend="intel", gpus="0,1"), "glm")["gpus"]], [0, 1])
         # one GPU still for the engines that run one, and --gpus there is refused
-        self.assertEqual([g["index"] for g in check(args(backend="intel"), "glm")["gpus"]], [0])
-        got, out = said(check, args(backend="intel", gpus="0,1"), "glm")
+        self.assertEqual([g["index"] for g in check(args(backend="intel"), "")["gpus"]], [0])
+        got, out = said(check, args(backend="intel", gpus="0,1"), "")
         self.assertIsInstance(got, SystemExit)
         self.assertIn("one GPU", out)
         # a number that is not a card of this PC is refused in words
