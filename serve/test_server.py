@@ -3286,6 +3286,42 @@ class ThinkingBudgetAtASentenceEnd(unittest.TestCase):
         out = openai_collect(openai_chunks(svc, body, ids, thinking, schemas, max_new, threading.Event()))
         return out["choices"][0]["message"], engine.calls
 
+    def test_continuation_usage_on_stop_and_disconnect(self):
+        # A real engine drains DONE when closed, including when the caller stops on the last token.
+        class Timed(BudgetEngine):
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                resumed, made = bool(self.calls), 0
+                try:
+                    for t in super().generate(ids, max_new, sampling, cancel, embeddings):
+                        made += 1
+                        yield t
+                finally:
+                    self.last = dict(prompt_tokens=len(ids), reused=len(ids) - 1 if resumed else 13,
+                                     prompt_ms=20.0 if resumed else 1000.0, generated=made,
+                                     decode_ms=50.0 if resumed else 100.0)
+
+        for guard, disconnect in ((False, False), (True, False), (False, True)):
+            with self.subTest(guard=guard, disconnect=disconnect):
+                tok = ThinkTok()
+                eng = Timed(tok, self.SENT, "Done.")
+                svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                svc.think_budget = 100
+                ids, thinking, cap = svc.prepare([{"role": "user", "content": "Plan the roofs."}], None,
+                                                 {"reasoning_effort": "high"}, 8192)
+                stream = svc.run(ids, thinking, None, cap, {"loop_guard": guard}, threading.Event())
+                if disconnect:
+                    next(v for k, v in stream if k == "event" and v.kind == "content")
+                    stream.close()
+                else:
+                    items = list(stream)
+                    self.assertEqual("".join(v.text for k, v in items if k == "event" and v.kind == "content"), "Done.")
+                    done = next(v for k, v in items if k == "done")
+                    self.assertEqual(done["reused"], 13)
+                    self.assertEqual(done["timings"]["predicted_ms"], 150.0)
+                self.assertEqual(len(eng.calls), 2)
+                row = svc.metrics()["requests"][0]
+                self.assertEqual((row["reused"], row["prompt_ms"], row["decode_ms"]), (13, 1000.0, 150.0))
+
     def test_boundary(self):
         from serve.server import think_boundary
         for text in ("so the eave sits above it.", "wide.\n", "a line\n", 'he said "go."', "really?", "(see above.)"):

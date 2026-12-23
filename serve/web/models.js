@@ -10,7 +10,7 @@ import {api, ctxfmt, esc, fmt, isPhone, modelName, relTime} from "./lib.js";
 import {S, confirmDialog, copyText, emit, toast} from "./state.js";
 import {estimateTokens, newChat} from "./chats.js";
 import {setSide, showView} from "./sidebar.js";
-import {GLM_KV_BYTES, NEMOCHONK_KV_BYTES, QWEN4MOE_KV_BYTES, confirmContext, ctxHint, ctxStopsIn, loadCtxInfo} from "./server.js";
+import {GLM_KV_BYTES, nemochonkKvPerToken, QWEN4MOE_KV_BYTES, confirmContext, ctxHint, ctxStopsIn, loadCtxInfo} from "./server.js";
 import {CtxSlider, Icon, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
 
 // the page's own state (beside S: nothing else reads it but the model menu's count).  sheet: the model sheet open
@@ -60,7 +60,7 @@ function saidDeleted(x) {
 // (m.shown: the server's own name for a model whose API id does not say it all - GLM-5.3 (744B); others: from the id)
 const shownOf = (m) => m.shown || modelName(m.model);
 const titleOf = (m) => `${shownOf(m)} ${m.quant}`;
-const DRAFTS = {auto: "auto", mtp: "MTP", dflash2: "DFlash2", dspark: "DSpark", dfly2: "DFly2", none: "off"};
+const DRAFTS = {auto: "auto", mtp: "MTP", lookup: "Lookup", "mtp+lookup": "MTP + Lookup", dflash2: "DFlash2", dspark: "DSpark", dfly2: "DFly2", none: "off"};
 const size = (b) => (b >= 1e8 ? `${fmt(b / 1e9, b < 1e10 ? 1 : 0)} GB` : null);
 // where a model computes, as its card and Details say it: Qwen4-35B-A3B and NemoChonk by their command (qwen4moeBackend),
 // the others by the setup's backend
@@ -726,30 +726,47 @@ function qwen4moeFields(m, d, s, ch, gpus) {
 }
 
 function nemochonkFields(m, d, s, ch, gpus) {
-  const cpu = qwen4moeBackend(m.command && m.command.args) === "CPU";
-  const kb = NEMOCHONK_KV_BYTES, kv = d.kv === "q8" ? "q8" : "f16";
+  const backend = qwen4moeBackend(m.command && m.command.args), cpu = backend === "CPU";
   const mtp = m.choices.draft.includes("mtp");
+  const slots = Number(d.parallel) || 1;
+  const options = [{id: "auto", label: "Auto"}, {id: "mtp", label: "MTP"}, {id: "lookup", label: "Lookup"},
+                   {id: "mtp+lookup", label: "Both"}, {id: "none", label: "Off"}]
+    .filter(({id}) => m.choices.draft.includes(id) || id === s.draft);
+  const draftHint = {
+    auto: mtp ? "Auto uses the model’s MTP layer when available and looks for repeated text in each chat."
+              : "This model has no MTP layer. Auto can still draft from repeated text in each chat.",
+    mtp: "The model’s MTP layer proposes tokens independently for each chat.",
+    lookup: "Lookup proposes text that already appeared in the same chat. It needs no MTP layer.",
+    "mtp+lookup": "Each chat can use MTP and prompt lookup. This choice requires an MTP layer.",
+    none: "Each chat generates one token at a time without drafting.",
+  }[d.draft];
+  const withMtp = mtp && d.draft !== "none" && d.draft !== "lookup";
+  const bytes = nemochonkKvPerToken(cpu ? "cpu" : d.kv, slots, withMtp, d.context);
   return [
     {label: "Model", rows: [
-      contextRow(m, d, ch, cpu ? {host: kb.cpu} : {vram: kb[kv]}, cpu ? [] : ["kv"]),
-      html`<${Row} label="Drafting" flag=${"--drafting " + qwen4moeDraftFlag(d.draft)} changed=${ch("draft")}
-        hint=${mtp ? "The model's own MTP layer drafts tokens for the model to check: the same answers. Auto measures once on this PC whether drafting is faster, and keeps the faster. Off decodes token by token."
-            : "This model file has no MTP layer: it decodes token by token."}>
-        <${Seg} label="Drafting" value=${d.draft} options=${qwen4moeDraftOptions(m.choices, s.draft)} onChange=${(v) => setDraft({draft: v})}/><//>`,
+      contextRow(m, d, ch, cpu ? {host: bytes} : {vram: bytes}, ["kv", "parallel", "draft"]),
+      html`<${Row} label="Drafting" flag=${"--drafting " + (d.draft === "none" ? "off" : d.draft)} changed=${ch("draft")}
+        hint=${draftHint + (d.draft === "none" ? "" : " The full model checks every proposal.")}>
+        <${Seg} label="Drafting" value=${d.draft} options=${options} onChange=${(v) => setDraft({draft: v})}/><//>`,
       html`<${Row} label="Images" flag="--mmproj" changed=${ch("images")}
         hint=${m.choices.images ? "Reads pictures in chats using the vision projector (holds 0 MiB of VRAM between pictures). Off reads text only."
           : "This model was set up without its vision projector (--mmproj): the setup adds it."}>
         <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
-      html`<${Row} label="Answers at once" hint="Coming soon: NemoChonk answers one request at a time for now."/>`]},
+      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+        hint=${"Choose 1 to 8 conversations. Each has its own cache in " + (cpu ? "RAM." : "VRAM.") + " The drafting choice applies to every conversation."}
+        warn=${slots > 8 ? "Your manual setting is preserved. Reducing it here selects 8."
+          : slots > 1 && (backend === "CUDA" || backend === "HIP")
+            ? "To use NVIDIA and AMD cards together, choose 1 conversation." : null}>
+        <${Stepper} label="Answers at once" value=${slots} min=${1} max=${8} on=${(v) => setDraft({parallel: Math.min(8, v)})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,
       html`<${Row} label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
         hint=${"Per GPU, beyond the engine's plan: for the driver, the desktop and other programs. Empty: the engine's own." + (cpu ? ` ${QWEN4MOE_CPU}` : "")}
         warn=${decimal(d.reserve_gb) ? null : "A number of GB, or empty for the default."}>
         <${Dec} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
       html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
-        hint=${cpu ? `The attention cache's format on a GPU: F16, the default, or Q8. The CPU backend keeps it in RAM at full precision (FP32, ${fmt(kb.cpu)} bytes a context token) whatever this says.`
-          : `F16, the default: about ${fmt(kb.f16)} bytes a context token. Q8 (int8 rows): about ${fmt(kb.q8)}, more VRAM left to the experts at long contexts.`}>
-        <${Seg} label="KV cache" value=${kv} options=${[{id: "f16", label: "F16"}, {id: "q8", label: "Q8"}]} onChange=${(v) => setDraft({kv: v})}/><//>`]},
+        hint=${cpu ? `The CPU always keeps its cache in RAM at full precision (FP32, ${fmt(bytes / slots)} bytes per token per conversation).`
+          : "Auto uses F16 up to 512K tokens and Q8 beyond that. Q8 leaves more GPU memory for experts."}>
+        <${Seg} label="KV cache" value=${d.kv} options=${[{id: "auto", label: "Auto"}, {id: "f16", label: "F16"}, {id: "q8", label: "Q8"}]} onChange=${(v) => setDraft({kv: v})}/><//>`]},
     {label: "Speed", rows: [
       html`<${Row} label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")}
         hint="The prompt tokens one pass reads at most, from 16 to 65,536: larger reads long prompts faster, a stop waits for the pass. Empty: the engine's own."
