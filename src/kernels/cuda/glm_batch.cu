@@ -4971,24 +4971,25 @@ bool mla_attn_f16q_mma64_ok(int n_head, int kv_lora) {
         const char* v = getenv("MAYA_GLM_MLA_F16_ACC");
         return v != nullptr && std::atoi(v) != 0;
     }();
-    static int ok[16] = {};
+    static std::atomic<int> ok[64]{};
     int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 16) dev = 0;
-    if (ok[dev] == 0) {
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int cached = ok[dev].load(std::memory_order_relaxed);
+    if (cached == 0) {
         int major = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         auto fits = [](const void* k) {
             const bool r = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kM64Smem) == cudaSuccess;
-            cudaGetLastError();
+            if (!r) cudaGetLastError();
             return r;
         };
-        ok[dev] = (major >= 8 &&
-                   fits((const void*) (mla_f16_acc ? mla_attn_mma64_kernel<true, true, true> : mla_attn_mma64_kernel<false, true, true>)) &&
-                   fits((const void*) (mla_f16_acc ? mla_attn_mma64_kernel<true, false, true> : mla_attn_mma64_kernel<false, false, true>)))
-                  ? 1 : -1;
+        cached = (major >= 8 &&
+                  fits((const void*) (mla_f16_acc ? mla_attn_mma64_kernel<true, true, true> : mla_attn_mma64_kernel<false, true, true>)) &&
+                  fits((const void*) (mla_f16_acc ? mla_attn_mma64_kernel<true, false, true> : mla_attn_mma64_kernel<false, false, true>)))
+                 ? 1 : -1;
+        ok[dev].store(cached, std::memory_order_relaxed);
     }
-    return ok[dev] == 1;
+    return cached == 1;
 }
 
 void mla_attn_f16q_mma64(const uint16_t* q16, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max,
