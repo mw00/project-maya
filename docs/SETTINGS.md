@@ -3556,3 +3556,14 @@ marked *always*.
 
 *Always* also: the prompt-workspace size follows the load plan (it counts the reserve, KV staging, the pool and the
 conversation states once each), and the load logs a VRAM ledger per GPU.
+
+## NemoChonk Nano: one shared host K/V copy for every TP GPU (`MAYA_NC_KV_HOST_SHARED`, opt-in)
+
+With `--kv-streaming on` under `--tp`, every GPU keeps its own pinned host copy of the K/V history it streams, although
+the bytes are identical. These settings share one copy and make the pinned buffers faster to set up.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_KV_HOST_SHARED` | `0` | `1`: one pinned host K/V copy per layer and conversation, written by every TP GPU (identical bytes) and read by all; host RAM for K/V drops to 1/N. |
+| `MAYA_NC_KV_HOST_CHECK` | `0` | `1` (with per-GPU copies): compare the copies every GPU wrote after each append - the premise of the shared copy; run once on new hardware. |
+| `MAYA_NC_HOST_ALLOC` | unset (`cudaHostAlloc` one buffer after another) | `fast`: pinned host K/V buffers made with mmap (huge pages where possible), first-touched on many threads and registered in one call. |
