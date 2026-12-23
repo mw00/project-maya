@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstring>
 #include <vector>
 
 namespace hy4 {
@@ -32,6 +33,41 @@ inline bool coalesce_pinned_runs(const int* experts, int count, const int* ps_of
         i += len;
     }
     return true;
+}
+
+// Strict opt-in parser for HY4_TP_PSTREAM_ASYNC (off unless set to "1").
+inline bool parse_tp_pstream_async(const char* env_value) {
+    return env_value != nullptr && std::strcmp(env_value, "1") == 0;
+}
+
+// Eligibility gate for async TP pinned-pool DMA overlap (HY4_TP_PSTREAM_ASYNC=1):
+// requires opt-in flag, active TP share streaming, initialized HY4_TP_PSTREAM pool,
+// a layer with pinned copies, and prompt-chunk execution (T > W).
+inline bool tp_pstream_async_eligible(bool async_opt, bool share, bool tp_ps_on,
+                                      bool has_ps_mem, bool is_prompt) {
+    return async_opt && share && tp_ps_on && has_ps_mem && is_prompt;
+}
+
+struct TpPstreamAsyncPass {
+    bool use_async_stream = false;     // issue H2D copies on gp.ps_s instead of gp.s
+    bool signal_compute_wait = false;  // record gp.ps_ev_done on gp.ps_s and wait on gp.s before experts_sets
+    bool sync_compute_after = true;    // synchronize gp.s after experts_sets (required for sync mode or multi-pass)
+    bool leave_pending = false;        // leave gp.ps_ev_done pending for next layer's pmap_h reuse guard
+};
+
+// Synchronization plan for one pass [p0, p0 + np) of experts_streamed().
+// On the last (or only) pass under async mode, skips the blocking cudaStreamSynchronize(gp.s)
+// so host launch proceeds directly into rup/shared_down/all_reduce and the next layer;
+// earlier passes of a multi-pass chunk still synchronize gp.s before reusing gp.stage/gp.pmap.
+inline TpPstreamAsyncPass plan_tp_pstream_async_pass(bool async_ps, size_t p0, int np, size_t total) {
+    if (!async_ps) return TpPstreamAsyncPass{false, false, true, false};
+    const bool last_pass = np <= 0 || p0 + static_cast<size_t>(np) >= total;
+    return TpPstreamAsyncPass{
+        /*use_async_stream=*/true,
+        /*signal_compute_wait=*/true,
+        /*sync_compute_after=*/!last_pass,
+        /*leave_pending=*/last_pass,
+    };
 }
 
 }  // namespace hy4

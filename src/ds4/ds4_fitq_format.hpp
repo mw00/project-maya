@@ -21,7 +21,8 @@ namespace maya::ds4::fitq {
 // (0 = EXL3, 1 = BF16, 2 = MXFP4/GGUF experts, 3 = Q8_0, 4 = GG low-bit dense, 5 = FITQ 1.0)
 constexpr int kFmtFITQ = 5;
 
-// FITQ 1.0 stream code ids
+// FITQ 1.0 stream code ids. Any other id is refused when a pack is loaded (FitqPackIndex::load), and the kernels'
+// dispatch traps on it instead of decoding it as another code.
 enum Code : int8_t { kPlain8 = -1, kT2 = 0, kT2p5 = 1, kT3 = 2, kT3p5 = 3, kT4 = 4, kT5 = 5, kT6 = 6, kNCodes = 7 };
 
 // Per-code geometry and reconstruction parameters (FITQ 1.0 specification)
@@ -65,6 +66,9 @@ constexpr CodeInfo kCodes[kNCodes] = {
 inline const CodeInfo* code_spec(int8_t code) {
     return (code >= 0 && code < kNCodes) ? &kCodes[code] : nullptr;
 }
+
+// A code id this build reads: plain8 or one of kCodes.
+inline bool code_known(int8_t code) { return code == kPlain8 || code_spec(code) != nullptr; }
 
 inline bool find_code(const std::string& name, int8_t& out) {
     if (name == "plain8" || name == "FITQ_PLAIN8") {

@@ -561,6 +561,67 @@ class StableToolOrder(unittest.TestCase):
         self.assertEqual(self.names(oa(one, two)), ["nsx::probe", "plain"])
         self.assertEqual(self.names(oa(two, one)), ["nsx::probe", "plain"])
 
+    def test_deepseek_malformed_content_does_not_crash_the_encoder(self):
+        # check_messages checks the message is a dict but not its content's shape; the deepseek branch
+        # skipped _parts_of's normalization, and malformed content reached the reference encoder's
+        # .get/.len as AttributeError/TypeError.  The shapes below (openai and anthropic, media and a
+        # nested tool_result included) are normalized, and the reference encoder takes them.
+        from serve.ds41_encoding import encode_messages
+        from serve.frontend import anthropic_to_messages, openai_to_messages
+
+        image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+        malformed = (["hi"], [["hi"]], 123, 1.5, True, {"a": 1},
+                     [{"type": "text", "text": 123}], [{"type": "text", "text": None}],
+                     [{"type": "text", "text": {"a": 1}}],
+                     [image, {"type": "text", "text": 123}],
+                     [{"type": "tool_result", "tool_use_id": "t", "content": [{"type": "text", "text": 123}]}],
+                     [{"type": "tool_result", "tool_use_id": "t", "content": ["hi"]}])
+        for bad in malformed:
+            for conv in (openai_to_messages, anthropic_to_messages):
+                msgs, _, _ = conv({"messages": [{"role": "user", "content": bad}]}, deepseek=True)
+                encode_messages(msgs, thinking_mode="chat")     # must not raise
+        # legit shapes are untouched
+        msgs, _, _ = openai_to_messages({"messages": [{"role": "user", "content": "plain"}]}, deepseek=True)
+        self.assertEqual(msgs[0]["content"], "plain")
+        msgs, _, _ = openai_to_messages(
+            {"messages": [{"role": "user", "content": [{"type": "text", "text": "part"}]}]}, deepseek=True)
+        self.assertEqual(msgs[0]["content"], [{"type": "text", "text": "part"}])
+        msgs, _, _ = openai_to_messages({"messages": [{"role": "user", "content": None}]}, deepseek=True)
+        self.assertEqual(msgs[0]["content"], "")
+        msgs, _, _ = anthropic_to_messages(
+            {"messages": [{"role": "user", "content": [{"type": "text", "text": "part"}]}]}, deepseek=True)
+        encode_messages(msgs, thinking_mode="chat")
+
+    def test_anthropic_malformed_content_all_roles_and_templates(self):
+        # #022: the same malformed shapes on anthropic_to_messages' other branches - non-deepseek and
+        # assistant/tool roles, plus a malformed system list - must normalize instead of reaching .get/.join.
+        from serve.frontend import anthropic_to_messages
+        from serve.ds41_encoding import encode_messages
+        malformed = (["hi"], [["hi"]], 123, 1.5, True, {"a": 1},
+                     [{"type": "text", "text": 123}], [{"type": "text", "text": None}],
+                     [{"type": "thinking", "thinking": 123}],
+                     [{"type": "tool_result", "tool_use_id": "t", "content": 123}],
+                     [{"type": "tool_result", "tool_use_id": "t", "content": ["hi"]}])
+        for bad in malformed:
+            for deepseek in (False, True):
+                for role in ("user", "assistant"):
+                    with self.subTest(bad=bad, deepseek=deepseek, role=role):
+                        req = {"messages": [{"role": "user", "content": "hi"},
+                                            {"role": role, "content": bad}]}
+                        msgs, _, _ = anthropic_to_messages(req, deepseek=deepseek)
+                        if deepseek:
+                            encode_messages(msgs, thinking_mode="chat")     # the encoder takes every normalized shape
+                        for msg in msgs:
+                            if isinstance(msg.get("content"), list):
+                                self.assertTrue(all(isinstance(part, dict) for part in msg["content"]))
+                            if isinstance(msg.get("content_blocks"), list):
+                                self.assertTrue(all(isinstance(part, dict) for part in msg["content_blocks"]))
+                            if msg.get("role") != "tool":
+                                self.assertIsInstance(msg.get("content", ""), str)
+        msgs, _, _ = anthropic_to_messages({"system": [{"type": "text", "text": 123}, "junk"],
+                                            "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual((msgs[0]["role"], msgs[0]["content"]), ("system", "123"))
+
 
 class ClientShapes(unittest.TestCase):
     """What real clients send: Claude Code posts /v1/messages?beta=true (issue #55) and puts hook context into the
@@ -1690,6 +1751,184 @@ class LiveRateBursts(unittest.TestCase):
         live = svc.metrics()["live"]
         self.assertEqual((live["active"], live["writing"]), (3, 2))
 
+    def test_live_requests_lists_each_request_with_its_own_state_and_figures(self):
+        """live.requests: one entry per request in the server now - reading its prompt, generating (its own phase and
+        figures) or queued for its turn - so the Monitor can draw a bar for each instead of one status that switches
+        between the requests when several answer at once (--parallel: reading, writing, reading...).  The server's one
+        state is generating while any request writes, not only while the latest one does."""
+        import collections
+        import serve.server as srv
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.status.update(busy=True)
+        orig, now = srv.time.time, [2000.0]
+        srv.time.time = lambda: now[0]
+        try:
+            a, b, c = RequestStat(), RequestStat(), RequestStat()
+            a.holding, a.arrived, a.started, a.prompt_tokens, a.max_tokens = True, 1980.0, 1980.0, 10000, 32768
+            a.progress = (6144, 10000, 4096, 2000.0)         # its own PP line: 6144 of 10000 read, 4096 reused
+            b.holding, b.arrived, b.started, b.first_token, b.prompt_tokens, b.max_tokens = True, 1999.0, 1999.0, 1999.2, 500, 4096
+            b.generated, b.phase = 160, "thinking"
+            b.samples = collections.deque([(1995.0, 0), (2000.0, 160)])   # 32 tok/s over the last 5 s
+            c.arrived, c.prompt_tokens = 1990.0, 700              # never got the engine: queued for its turn
+            svc.live_requests, svc.current_requests, svc.active, svc.latest_request = [a, b, c], {b}, 2, a
+            live = svc.metrics()["live"]
+            rows = live["requests"]
+            self.assertEqual((live["state"], live["writing"]), ("generating", 1))     # (not "reading": b writes)
+            self.assertEqual([r["state"] for r in rows], ["reading", "generating", "queued"])
+            self.assertEqual((rows[0]["prompt_read"], rows[0]["prompt_total"], rows[0]["prompt_reused"]), (6144, 10000, 4096))
+            self.assertEqual((rows[0]["generated"], rows[0]["tok_s"], rows[0]["elapsed_s"]), (0, None, 20.0))
+            self.assertEqual((rows[1]["phase"], rows[1]["generated"], rows[1]["max_tokens"], rows[1]["tok_s"]), ("thinking", 160, 4096, 32.0))
+            self.assertEqual((rows[2]["generated"], rows[2]["tok_s"], rows[2]["elapsed_s"]), (0, None, 10.0))
+            self.assertEqual(len({r["id"] for r in rows}), 3)            # each its own number (the bars keep their order)
+            # one reading its prompt, nothing writing: the server's state is reading
+            svc.live_requests, svc.current_requests, svc.active = [a], set(), 1
+            self.assertEqual(svc.metrics()["live"]["state"], "reading")
+        finally:
+            srv.time.time = orig
+
+    def test_live_requests_is_empty_once_the_requests_have_gone(self):
+        """live.requests: the bar of a request is there while it runs and gone after it ends (no leak of the list
+        the Monitor's bars come from)."""
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        ids = tok.encode("hi")
+        gen = svc.run(ids, True, None, 4, {}, threading.Event())
+        for kind, _x in gen:
+            pass
+        self.assertEqual(svc.live_requests, [])
+
+    def test_metrics_takes_live_request_snapshot_under_status_lock(self):
+        """#2066 concurrency fix: RequestStat.tok_s (which mutates the sliding window) must only be called while
+        Service.status_lock is held during metrics()."""
+        import collections
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.status.update(busy=True)
+        r = RequestStat()
+        r.holding, r.arrived, r.started, r.first_token = True, 100.0, 100.0, 100.5
+        r.prompt_tokens, r.max_tokens, r.generated, r.phase = 64, 256, 40, "answering"
+        r.samples = collections.deque([(101.0, 10), (103.0, 40)])
+        svc.live_requests, svc.current_requests, svc.active, svc.latest_request = [r], {r}, 1, r
+        locked_states = []
+        orig_tok_s = RequestStat.tok_s
+
+        def spy(self_stat, now):
+            locked_states.append(svc.status_lock.locked())
+            return orig_tok_s(self_stat, now)
+
+        RequestStat.tok_s = spy
+        try:
+            live = svc.metrics()["live"]
+        finally:
+            RequestStat.tok_s = orig_tok_s
+        self.assertTrue(locked_states, "RequestStat.tok_s was not invoked during metrics()")
+        self.assertTrue(all(locked_states), f"RequestStat.tok_s called without status_lock: {locked_states}")
+        self.assertEqual(len(live["requests"]), 1)
+        self.assertEqual(live["requests"][0]["state"], "generating")
+
+    def test_overlap_prefill_sum_and_summary_when_newer_request_ends(self):
+        """#2066 summary/history fix: two concurrent readers sum their prefill rates, and when a newer request finishes
+        while an older one is still writing, summary prompt_tokens follows the remaining request and prefill/history
+        rate drops to None/0.0 (never stuck on the finished reader)."""
+        class OverlapEngine(MockEngine):
+            multi = 2
+
+            def __init__(self):
+                super().__init__(ByteTokenizer(), "OK", max_context=CTX)
+                self.tls = threading.local()
+                self.prefill_tok_s_mean = 0.0
+                self.arrived = {n: threading.Event() for n in (20, 40, 60)}
+                self.release = {n: threading.Event() for n in self.arrived}
+                self.reading = {n: threading.Event() for n in self.arrived}
+                self.writing = {n: threading.Event() for n in self.arrived}
+
+            def own_progress(self):
+                return self.tls.progress
+
+            def own_prefill_tok_s(self):
+                return self.tls.rate
+
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                n = len(ids)
+                self.tls.progress = self.progress = (n // 2, n, n // 5, 20.0)
+                self.tls.rate = self.prefill_tok_s_mean = float(n * 10)
+                yield None
+                self.arrived[n].set()
+                if not self.reading[n].wait(5):
+                    raise RuntimeError("Read timeout")
+                if cancel.is_set():
+                    return
+                yield from self.script[:1]
+                self.writing[n].set()
+                if not self.release[n].wait(5):
+                    raise RuntimeError("Write timeout")
+                if not cancel.is_set():
+                    yield from self.script[1:]
+
+        eng = OverlapEngine()
+        svc = Service(eng, eng.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.fifo.set_capacity(2)
+        cancels = {n: threading.Event() for n in eng.arrived}
+        outputs = {}
+
+        def run(n):
+            results = list(svc.run([1] * n, False, [], 32, {"loop_guard": False}, cancels[n]))
+            outputs[n] = [v["finish"] for k, v in results if k == "done"]
+
+        th = {n: threading.Thread(target=run, args=(n,), daemon=True) for n in eng.arrived}
+        for n in (20, 40):
+            th[n].start()
+            self.assertTrue(eng.arrived[n].wait(2))
+        live = svc.metrics()["live"]
+        self.assertEqual(live["state"], "reading")
+        self.assertEqual(live["prefill_tok_s_mean"], 600.0)
+        self.assertEqual(svc._prefill_tok_s_mean(), 600.0)
+
+        eng.reading[20].set()
+        self.assertTrue(eng.writing[20].wait(2))
+        th[60].start()
+        deadline = time.monotonic() + 2
+        while svc.fifo.waiting() == 0 and time.monotonic() < deadline:
+            time.sleep(0.001)
+        self.assertGreater(svc.fifo.waiting(), 0)
+        live = svc.metrics()["live"]
+        self.assertEqual((live["state"], live["active"], live["queued"]), ("generating", 2, 1))
+        self.assertEqual(live["prefill_tok_s_mean"], 400.0)
+        self.assertEqual(svc._prefill_tok_s_mean(), 400.0)
+        self.assertEqual(len(live["requests"]), 3)
+
+        cancels[40].set()
+        eng.reading[40].set()
+        th[40].join(2)
+        self.assertTrue(eng.arrived[60].wait(2))
+        live = svc.metrics()["live"]
+        self.assertEqual(live["prefill_tok_s_mean"], 600.0)
+        self.assertEqual(svc._prefill_tok_s_mean(), 600.0)
+
+        eng.reading[60].set()
+        self.assertTrue(eng.writing[60].wait(2))
+        live = svc.metrics()["live"]
+        self.assertIsNone(live["prefill_tok_s_mean"])
+        self.assertEqual(svc._prefill_tok_s_mean(), 0.0)
+
+        # Newer request 60 finishes while older request 20 is still writing: summary follows 20, prefill stays off
+        eng.release[60].set()
+        th[60].join(2)
+        live = svc.metrics()["live"]
+        self.assertEqual((live["state"], live["active"], live["prompt_tokens"]), ("generating", 1, 20))
+        self.assertIsNone(live["prefill_tok_s_mean"])
+        self.assertEqual(svc._prefill_tok_s_mean(), 0.0)
+        self.assertEqual([r["prompt_tokens"] for r in live["requests"]], [20])
+
+        eng.release[20].set()
+        th[20].join(2)
+        live = svc.metrics()["live"]
+        self.assertEqual((live["state"], live["active"], live["requests"]), ("idle", 0, []))
+        self.assertIsNone(live["prefill_tok_s_mean"])
+        self.assertEqual(svc._prefill_tok_s_mean(), 0.0)
+        self.assertEqual(outputs, {20: ["stop"], 40: ["cancel"], 60: ["stop"]})
+
     def test_no_rate_once_a_request_has_left(self):
         tok = ByteTokenizer()
         svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
@@ -1827,6 +2066,36 @@ class LiveRate(unittest.TestCase):
         self.assertEqual(self.metrics()["live"]["state"], "idle")
         self.assertIsNone(self.metrics()["live"]["tok_s"])
         self.assertEqual(self.svc.current_requests, set(), "a finished request left its live-rate samples behind")
+
+    def test_live_requests_lists_the_bar_while_the_answer_runs(self):
+        """The Monitor's per-request bars: /metrics' live.requests lists the request being answered (its state, the
+        tokens written, its max tokens, its time and rate) while it runs - and nothing after it ends."""
+        body = json.dumps({"model": "m", "max_tokens": self.TOKENS, "temperature": 0,
+                           "messages": [{"role": "user", "content": "hi"}]}).encode()
+        seen, got = threading.Event(), []
+
+        def one():
+            with urllib.request.urlopen(urllib.request.Request(self.base + "/v1/chat/completions", data=body,
+                                                               headers={"Content-Type": "application/json"}),
+                                        timeout=30) as r:
+                r.read()
+            seen.set()
+
+        th = threading.Thread(target=one)
+        th.start()
+        while not seen.is_set():
+            rows = self.metrics()["live"].get("requests") or []
+            if rows and rows[0].get("state") == "generating" and (rows[0].get("generated") or 0) >= 2:
+                got.extend(rows)
+                break
+            time.sleep(0.01)
+        th.join(10)
+        self.assertTrue(got, "no live row with tokens written while the answer ran")
+        row = got[0]
+        self.assertEqual((row["state"], row["max_tokens"]), ("generating", self.TOKENS))
+        self.assertGreater(row["prompt_tokens"], 0)
+        self.assertGreaterEqual(row["elapsed_s"], 0)
+        self.assertEqual(self.metrics()["live"]["requests"], [])        # (gone once it ended)
 
     def test_a_request_without_a_done_keeps_no_engine_counters(self):
         """An engine that dies mid-answer: the previous request's `last` must not become this row's decode rate."""
@@ -2761,6 +3030,245 @@ class LifecycleEngine(MockEngine):
     def restart(self):
         self.restarts += 1
         self.running = True
+
+
+class RestartFailure(unittest.TestCase):
+    """A restart that fails answers 503 with the reason (RuntimeError or OSError off ensure_engine): before, it
+    escaped do_POST's catch list and socketserver closed the socket with no answer."""
+
+    class DeadRestart(LifecycleEngine):
+        def __init__(self, *a, exc=None, **k):
+            super().__init__(*a, **k)
+            self.restart_exc = exc or RuntimeError("the engine exited before it was ready (test)")
+
+        def restart(self):
+            self.restarts += 1
+            raise self.restart_exc
+
+    def test_failed_restart_is_a_503(self):
+        tok = ByteTokenizer()
+        for exc in (RuntimeError("the engine exited before it was ready (test)"),
+                    FileNotFoundError("the engine binary is gone (test)")):
+            with self.subTest(exc=type(exc).__name__):
+                eng = self.DeadRestart(tok, "</think>\n\nok", max_context=CTX, exc=exc)
+                eng.running = False                      # it died in an earlier request: this one restarts it
+                svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                httpd = serve(svc, port=0)
+                base = f"http://127.0.0.1:{httpd.server_address[1]}"
+                try:
+                    req = urllib.request.Request(
+                        base + "/v1/chat/completions",
+                        data=json.dumps({"model": "m", "max_tokens": 8,
+                                         "messages": [{"role": "user", "content": "hi"}]}).encode(),
+                        headers={"Content-Type": "application/json"})
+                    try:
+                        with urllib.request.urlopen(req, timeout=30) as r:
+                            code, text = r.status, r.read().decode()
+                    except urllib.error.HTTPError as e:
+                        with e:
+                            code, text = e.code, e.read().decode()
+                    body = json.loads(text)
+                    self.assertEqual(code, 503, text)
+                    self.assertEqual(body["error"]["type"], "server_error")
+                    self.assertIn("the engine could not be started", body["error"]["message"])
+                    self.assertIn(str(exc), body["error"]["message"])
+                    self.assertEqual(eng.restarts, 1)
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+
+
+class _SliceFifo:
+    """The FIFO parts _sliced sees for one fair slice: a waiter is there until `claims` runners give their place up."""
+
+    capacity = 1
+
+    def __init__(self, claims: int = 1):
+        self.left, self.lk = claims, threading.Lock()
+
+    def waiting(self):
+        with self.lk:
+            return 1 if self.left > 0 else 0
+
+    def claim_yield(self, slice_s):
+        with self.lk:
+            if self.left > 0:
+                self.left -= 1
+                return True
+            return False
+
+    def yield_place(self, units=1):
+        return object()
+
+    def wait_turn(self, place, timeout=0.1):
+        return True
+
+    def leave(self, place):
+        pass
+
+    def unclaim_yield(self):
+        pass
+
+    def set_capacity(self, n):
+        self.capacity = n
+
+
+class SliceRestart(unittest.TestCase):
+    """_sliced, back in turn after a fair slice, finds the engine dead: it must restart through ensure_engine (the
+    _engine_start lock, the second alive() check, the FIFO capacity sync), not a bare restart() - two seat holders
+    restarting at once started two engine processes and left the first an orphan holding GPU memory."""
+
+    class DeadSliceEngine(LifecycleEngine):
+        def __init__(self, *a, restart_s: float = 0.0, **k):
+            super().__init__(*a, **k)
+            self.lock_held, self.restart_s, self.svc = None, restart_s, None
+
+        def restart(self):
+            self.restarts += 1
+            if self.svc is not None:
+                self.lock_held = self.svc._engine_start.locked()
+            time.sleep(self.restart_s)
+            self.running = True
+
+    def _svc(self, restart_s: float, claims: int, delay_s: float = 0.02):
+        tok = ByteTokenizer()
+        eng = self.DeadSliceEngine(tok, "</think>\n\nok", max_context=CTX, delay_s=delay_s, restart_s=restart_s)
+        eng.running = False
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        eng.svc = svc
+        svc.fifo = _SliceFifo(claims)
+        return svc, eng
+
+    def test_sliced_restart_goes_through_ensure_engine(self):
+        from unittest import mock
+        svc, eng = self._svc(restart_s=0.01, claims=1)
+        with mock.patch.dict(os.environ, {"MAYA_FAIR_SLICE_S": "0.005"}):
+            out = list(svc._sliced([1, 2, 3], 4, {}, threading.Event(), None, [False, False], RequestStat()))
+        self.assertEqual(len(out), 4)                 # 2 tokens, the slice; the restart; 2 more
+        self.assertEqual(eng.restarts, 1)
+        self.assertTrue(eng.lock_held)                # (a bare restart() ran off the lock: False)
+
+    def test_two_slice_holders_restart_once(self):
+        from unittest import mock
+        svc, eng = self._svc(restart_s=0.15, claims=2)
+        start, outs, errs = threading.Barrier(2), [], []
+
+        def run():
+            start.wait()
+            try:
+                outs.append(list(svc._sliced([1, 2, 3], 4, {}, threading.Event(), None, [False, False], RequestStat())))
+            except Exception as e:                    # noqa: BLE001 - the thread's failure goes to the assert
+                errs.append(e)
+
+        with mock.patch.dict(os.environ, {"MAYA_FAIR_SLICE_S": "0.005"}):
+            ths = [threading.Thread(target=run) for _ in range(2)]
+            for t in ths:
+                t.start()
+            for t in ths:
+                t.join(30)
+        self.assertEqual(errs, [])
+        self.assertEqual([len(o) for o in outs], [4, 4])
+        self.assertEqual(eng.restarts, 1)             # a bare restart() raced into two
+
+
+class QueuedLedgerEngine(MockEngine):
+    """Sets engine.last after each generate (as StrataEngine._parse_done does on the engine's DONE line).  A request
+    marked _hold stays inside generate until `hold` is set (so another request queues behind it); _die raises
+    EngineDied before its own DONE."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.last = None
+        self.hold, self.first = threading.Event(), threading.Event()
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+        sampling = sampling or {}
+        if sampling.get("_die"):
+            raise EngineDied("test: the engine died before its DONE")
+        if sampling.get("_hold"):
+            self.first.set()
+            self.hold.wait(10)
+        yield from super().generate(ids, max_new, sampling, cancel, embeddings)
+        self.last = {"generated": max_new, "prompt_tokens": len(ids), "prompt_ms": 10.0,
+                     "decode_ms": 20.0 * max_new, "reused": 0, "hits": 0, "lookups": 0}
+
+
+class QueuedLedger(unittest.TestCase):
+    """#1058's other half: engine_last0 was snapshotted before the queue wait, so a request that queued behind
+    another one and then failed with no DONE of its own adopted that one's DONE as its decode figures (totals
+    and the savings ledger double-counted them).  The seat's snapshot (`before`) is the comparison basis now."""
+
+    def test_a_queued_request_does_not_adopt_the_previous_DONE(self):
+        tok = ByteTokenizer()
+        eng = QueuedLedgerEngine(tok, "</think>\n\nok", max_context=CTX)
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        ids = tok.encode("hi")
+        out = {}
+
+        def run(name, sampling):
+            try:
+                for kind, value in svc.run(list(ids), False, None, 2, sampling, threading.Event()):
+                    if kind == "done":
+                        out[name] = value
+            except Exception as e:                        # noqa: BLE001 - the thread's failure goes to the assert
+                out[name] = e
+
+        a, b = [threading.Thread(target=run, args=("A", {"_hold": True})),
+                threading.Thread(target=run, args=("B", {"_die": True}))]
+        a.start()
+        self.assertTrue(eng.first.wait(10))
+        b.start()
+        for _ in range(500):                              # B is in the FIFO behind A
+            if svc.fifo.waiting() > 0:
+                break
+            time.sleep(0.01)
+        self.assertGreater(svc.fifo.waiting(), 0)
+        eng.hold.set()
+        a.join(10)
+        b.join(10)
+        self.assertIn("A", out)
+        self.assertIsInstance(out.get("B"), EngineDied)
+        self.assertEqual(len(svc.history), 2)
+        rows = {r["finish"]: r for r in svc.history}
+        self.assertEqual(set(rows), {"length", "error"})
+        a_row, b_row = rows["length"], rows["error"]
+        self.assertEqual((a_row["prompt_ms"], a_row["decode_ms"], a_row["engine_generated"]), (10.0, 40.0, 2))
+        self.assertEqual((b_row["prompt_ms"], b_row["decode_ms"], b_row["engine_generated"]), (None, None, None))
+        self.assertEqual((svc.totals["prompt_ms"], svc.totals["decode_ms"]), (10.0, 40.0))   # A's once, not twice
+
+
+class StartTimeout(unittest.TestCase):
+    """A start that never becomes ready: the READY read had no ceiling, and the request thread held its FIFO seat
+    forever.  MAYA_START_TIMEOUT_S (default 1200 s) kills the hung child, the read ends and the existing "exited
+    before it was ready" error answers the request."""
+
+    class HungStart:
+        def __init__(self):
+            self.release = threading.Event()
+            self.killed = False
+
+        def stdout_lines(self):
+            yield "NOTE starting\n"
+            self.release.wait(3)                         # the hung READY read; EOF comes once killed (or after 3 s)
+            return
+
+        def kill(self):
+            self.killed = True
+            self.release.set()
+
+    def test_a_start_that_never_becomes_ready_is_killed(self):
+        from unittest import mock
+        hung = self.HungStart()
+        hung.stdout = hung.stdout_lines()
+        with mock.patch.dict(os.environ, {"MAYA_START_TIMEOUT_S": "0.2"}), \
+                mock.patch("serve.server.subprocess.Popen", return_value=hung), \
+                mock.patch("serve.server.track_spawned"):
+            t0 = time.monotonic()
+            with self.assertRaises(RuntimeError) as cm:
+                StrataEngine("strata", [])
+            self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertTrue(hung.killed)
+        self.assertIn("exited before it was ready", str(cm.exception))
 
 
 class IdleUnload(unittest.TestCase):

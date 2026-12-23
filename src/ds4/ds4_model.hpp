@@ -400,6 +400,7 @@ public:
     /// What a saved conversation must match: this engine's version, this model's geometry and files and the drafter's
     /// blocks - a slot naming anything else is not this model's state (a file's .meta says so; slot_load refuses).
     std::string slot_identity() const;
+    std::string slot_identity_for(bool ablated) const;
 
     /// (MAYA_DS4_GRAPHS) graphs on or off from here on in this model, the window counter reset - the same-state
     /// check (tools and the --graphs-check run): decode a stretch eager, slot_load back, decode it with the graphs

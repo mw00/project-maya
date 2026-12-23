@@ -2549,7 +2549,7 @@ __global__ void __launch_bounds__(1024) moe_sort_kernel(const int* __restrict__ 
 #endif
 }
 #if defined(MAYA_USE_HIP)
-// Multi-block O(N log^2 N) bitonic sort per expert: deterministic ascending token order across all CUs (T <= 4096).
+// Multi-block O(N log^2 N) bitonic sort per expert: deterministic ascending token order across all CUs (T <= 8192).
 __global__ void __launch_bounds__(256) moe_sort_order_kernel(const int* __restrict__ bounds, int* __restrict__ tok,
                                                              int* __restrict__ row_of, int n_used) {
     const int s = (int) blockIdx.x;
@@ -2564,7 +2564,7 @@ __global__ void __launch_bounds__(256) moe_sort_order_kernel(const int* __restri
         }
         return;
     }
-    __shared__ int sh[4096];
+    __shared__ int sh[8192];   // (an expert's rows: at most a row a token, T <= 8192)
     int m = 1;
     while (m < n) m <<= 1;
     for (int i = tid; i < m; i += 256) sh[i] = i < n ? tok[b0 + i] : 0x7fffffff;
@@ -3294,7 +3294,7 @@ void gemv_bf16w(const uint16_t* W, size_t ld, int k, int n, const float* x, size
     gemv<uint16_t>(W, ld, k, n, x, ldx, ncol, y, ldy, alpha, s);
 }
 // rms_a's warp sums (8 floats a row, up to 32 rows), a buffer a device, made once
-float* rms_wsum_buf() {
+float* rms_wsum_buf(cudaStream_t s = nullptr) {
     int dev = 0;
     cudaGetDevice(&dev);
     static std::mutex mu;
@@ -3302,6 +3302,12 @@ float* rms_wsum_buf() {
     std::lock_guard<std::mutex> lk(mu);
     auto it = bufs.find(dev);
     if (it != bufs.end()) return it->second;
+    if (s != nullptr) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+            return nullptr;   // (never cudaMalloc during an active capture, and do not cache nullptr)
+        }
+    }
     float* p = nullptr;
     if (cudaMalloc(&p, sizeof(float) * 8 * 32) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -3310,6 +3316,7 @@ float* rms_wsum_buf() {
     bufs[dev] = p;
     return p;
 }
+void rms_reserve() { (void) rms_wsum_buf(nullptr); }
 bool rmsnorm(const float* x, size_t ldx, int rows, int n, const float* w, float eps, float* y, size_t ldy, cudaStream_t s,
              Q8Out q8) {
     if (rows <= 0) return false;
@@ -3317,7 +3324,7 @@ bool rmsnorm(const float* x, size_t ldx, int rows, int n, const float* w, float 
     static const int ahead = !(std::getenv("HY4_RMS_AHEAD") && std::atoi(std::getenv("HY4_RMS_AHEAD")) == 0);   // (=0: as before)
     static const bool split = !(std::getenv("HY4_RMS_SPLIT") && std::getenv("HY4_RMS_SPLIT")[0] == '0');
     if (split && ahead && rows <= 32 && n <= kRmsPer * 256 && n >= 1024) {
-        float* wsum = rms_wsum_buf();
+        float* wsum = rms_wsum_buf(s);
         if (wsum != nullptr) {
             rms_a_kernel<<<dim3(4, (unsigned) rows), 64, 0, s>>>(x, ldx, n, wsum);
             rms_b_kernel<<<dim3((unsigned) ((n + 255) / 256), (unsigned) rows), 256, 0, s>>>(x, ldx, n, w, eps, y, ldy,
@@ -3334,6 +3341,7 @@ bool rmsnorm(const float* x, size_t ldx, int rows, int n, const float* w, float 
 // the old buffer is freed under the buffers' lock, and the free waits for the GPU's queued work: in tensor parallel that
 // work can wait for another member's sum, and that member for the lock.
 void hc_reserve(int T) {
+    (void) rms_wsum_buf(nullptr);
     (void) hc_part_buf(T);
     (void) hc_cnt_buf(T);
     (void) hc_wsum_buf(T);
@@ -4164,7 +4172,7 @@ void moe_sort(const int* ids, int T, int n_used, int n_exp, int* bounds, int* to
     }
     const int n_bins = slot ? n_slots : n_exp;
 #if defined(MAYA_USE_HIP)
-    const int fast = T <= 4096 ? 1 : 0;
+    const int fast = T <= 8192 ? 1 : 0;
     moe_sort_kernel<<<1, 1024, 0, s>>>(ids, T * n_used, n_bins, bounds, tok, row_of, n_used, slot, w, fast);
     if (fast && n_bins > 0) moe_sort_order_kernel<<<(unsigned) n_bins, 256, 0, s>>>(bounds, tok, row_of, n_used);
 #else

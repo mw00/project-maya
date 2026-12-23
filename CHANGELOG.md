@@ -4,6 +4,37 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.37 - 2026-12-23
+
+Broad stability, speed, and robustness release across DeepSeek-V4.1-Flash, GLM-5.3-Flash, Hy4-Flash, Mistral 5 Nano, Qwen4, Ling, and the shared server/dashboard. Highlights include faster bit-exact DeepSeek MXFP4 and shared EXL3 GPU/CPU kernels, multi-GPU deadlock and memory fixes, per-request Monitor progress bars, and hardened message/document/MCP handling.
+
+Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+
+### DeepSeek-V4.1-Flash (`maya-ds4`)
+- **Faster bit-exact MXFP4 kernels (`#1974`, `#2139`):** Vectorizes `mx_combine_f4_kernel` (float4 with shared plan metadata) and adds a bit-exact 2-rows-per-warp `mx_down_rows2_kernel` for `NE=1,8`.
+- **Multi-GPU deadlock and safety fixes (`#1992`, `#1998`, `#2088`, `#2099`, `#2118`):** Pre-warms FP16-output cuBLAS GEMMs to prevent multi-GPU deadlocks under `DS4_ATTN_F16_OUT=1`, refuses unknown FITQ code IDs instead of silently mis-running them, guards `fitq_wait_kernel` acquire/`__nanosleep` to `sm_70+` (Pascal compile fix), refuses over-context prompts cleanly before mutating state, and guards `mx_geometry` / Engram bounds and scratch cleanup.
+- **Prefill, parallel slot, and Windows WDDM fixes (`#1942`, `#1946`, `#2021`, `#2022`, `#2023`, `#2024`):** Fixes multi-mark prefill reserve guards, uses device pull time in zero-copy split checks, reserves Windows WDDM pinning headroom (`DS4_PIN_ROOM_GB`), smooths `DraftPolicy` cost fitting, isolates ablated slot/prefix caching by ablation state, and adds per-slot lookup, prefix cuts, and per-request decode/store stats under `--parallel`.
+- **Engram loading and packing (`#1931`, `#2044`):** Adds opt-in parallel Engram RAM prefetch (`MAYA_DS4_ENGRAM_PIN_THREADS`) and supports official FP8 safetensors Engram shards in `tools/ds4/pack_gguf.py --engram`.
+
+### GLM-5.3-Flash & Shared EXL3 / CPU Kernels
+- **Shared EXL3 GPU speed and deadlock fixes (`#2070`, `#2078`):** Adds `sm_80+` XOR-swizzled reconstruction and compact `TileRing` dispatch (bit-exact default), fixes the multi-GPU `RunRows` carveout deadlock, keeps Pascal `sm_60/61` within the 4,096-byte kernel parameter limit, adds HIP RDNA3/3.5 WMMA dense prefill kernels (`gemm_rows`, `mv`, `K2=6/8`), and keeps Intel SYCL stubs in sync.
+- **DFlash2 VRAM, prefill, and TP fixes (`#1702`, `#1725`, `#1765`, `#2063`, `#2069`):** Shares `kda_bak_` on slot 0 under `--parallel > 1 --dflash`, widens the `glm_prefill` staging ring (`NG=8`) with opt-in W16/CPU/MMQ knobs, adds opt-in `MAYA_GLM_KDA_WY=1` tensor-core chunked WY prefill (`sm_80+`, Windows CUDA fixed with portable `memcpy`), adds opt-in `MAYA_GLM_TP_SLICE_READ=1|2` byte-range slice reads, and fails closed with HTTP 422 on GLM link-mode helper faults.
+- **Shared CPU AVX2 `Q3_K` rows (`#2136`):** Adds bit-exact multi-token AVX2 `Q3_K` expert rows (`nt >= 2`) shared across CPU lanes.
+
+### Hy4-Flash, Ling, Mistral 5 Nano & Qwen4
+- **Hy4-Flash (`#1727`, `#1807`):** Widens the `moe_sort` bitonic fast path to 8,192 rows with opt-in `HY4_PSTREAM_BUFS` / `HY4_WCACHE_M`, and adds opt-in `HY4_TP_PSTREAM_ASYNC=1` DMA overlap for TP pinned streaming.
+- **Ling (`#2053`):** Pre-allocates per-device `rms_wsum_buf` at load and guards CUDA/HIP graph capture across multi-GPU prompts.
+- **Mistral 5 Nano (`#2052`):** Deduplicates identical separate-MTP `token_embd.weight` and `output.weight` GPU uploads to save VRAM on models that share them.
+- **Qwen4 (`#2068`):** Checks `STOP`/`PAUSE` between vision tower blocks so image encoding cancels promptly.
+
+### Server, Monitor & Security Hardening
+- **Per-request Monitor bars (`#2066`):** Shows individual `live.requests` bars in Right now, Context, and Sidebar using a single locked snapshot so finished requests never stay stuck in summary/history while another chat runs.
+- **Resilience and input hardening (`#2087`, `#2092`, `#2093`, `#2094`, `#2095`, `#2097`, `#2098`, `#2110`, `#2112`, `#2114`, `#2134`):** Adds `MAYA_START_TIMEOUT_S`, returns HTTP 503 on failed engine restarts, restarts dead engines in `_sliced`, prevents queued requests from inheriting previous `DONE` figures, releases held stop-string prefixes before quoted markers, handles malformed message content / `content_blocks` / `token-savings.json` / MCP JSON-RPC responses and HTTP transport faults, and bounds hostile PDF, Office, and RTF parsing.
+
+### Contributors
+Thank you to **mkiche** (`#2118`), **ComfyChloe** (`#2066`, `#2068`), **yeze** (`#2087`, `#2088`, `#2092`–`#2095`, `#2097`–`#2099`, `#2110`, `#2112`, `#2114`, `#2134`), **oscarlius** (`#1727`, `#2044`), **merbanan** (`#1807`), **trappsquid** (`#1974`, `#2136`, `#2139`), **QuanLam2006** (`#1992`), **embogomolov** (`#1942`, `#1946`, `#2021`–`#2024`), **midhatn** (`#1931`, `#1998`), **sanastasiou** (`#2069`, `#2070`), **zyYuc** (`#2078`), **leonelv** (`#2063`), **contrapuntal** (`#1725`), **neuromaniacMD** (`#1765`), and **jeremiahlangner** (`#1702`) for the PRs, reports, and fixes in this release!
+
 ## v1.2.36 - 2026-12-23
 
 Mistral 5 Nano adds concurrent speculative drafting across up to eight simultaneous conversations, native inline thinking-budget closing, expanded vision image capacity for long sessions, and dashboard multi-chat controls (default remains one conversation). DeepSeek-V4.1-Flash gains repeatable CPU-lane expert ordering with caching off, unified MXFP4 prompt row thresholds, and Windows AMD/Intel build and link fixes.

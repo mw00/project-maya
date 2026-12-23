@@ -7772,13 +7772,17 @@ struct Model::Impl {
                               (int) D, c.o16, CUDA_R_16F, (int) D, &zero, c.q, CUDA_R_32F, (int) nc, CUBLAS_COMPUTE_32F,
                               CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
         }
+        // Pre-warm FP16-output GEMM kernels too (HIP DS4_PROMPT_F16 and CUDA DS4_ATTN_F16_OUT).
 #if defined(MAYA_USE_HIP)
-        if (ok && nc >= 128 && nc * R <= qn && prompt_f16(devs[di])) {   // (DS4_PROMPT_F16: its FP16-out kernels too)
+        const bool warm_f16_out = prompt_f16(devs[di]);
+#else
+        const bool warm_f16_out = true;
+#endif
+        if (ok && nc >= 128 && nc * R <= qn && warm_f16_out) {
             ok = cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, (int) nc, (int) R, (int) D, &one, c.w16, CUDA_R_16F, (int) D,
                               c.o16, CUDA_R_16F, (int) D, &zero, c.q, CUDA_R_16F, (int) (2 * nc), CUBLAS_COMPUTE_32F,
                               CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS;
         }
-#endif
         if (ok && nix >= 1 && nix * R <= qn) {   // the indexer's FP16 weights (gemm_f16w's shape)
             ok = cudaMemsetAsync(c.w16, 0, nix * D * 2, s) == cudaSuccess &&
                  cudaMemsetAsync(c.o16, 0, R * D * 2, s) == cudaSuccess &&
@@ -8315,6 +8319,9 @@ struct Model::Impl {
                     float* c32    = reinterpret_cast<float*>(b16 + n512);
                     (void) cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, 512, 512, 512, &one, a16, CUDA_R_16F, 512,
                                         b16, CUDA_R_16F, 512, &zero, c32, CUDA_R_32F, 512,
+                                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                    (void) cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, 512, 512, 512, &one, a16, CUDA_R_16F, 512,
+                                        b16, CUDA_R_16F, 512, &zero, reinterpret_cast<uint16_t*>(c32), CUDA_R_16F, 512,
                                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
                     (void) cudaStreamSynchronize(d.st);
                     cudaFree(wbuf);
@@ -12439,7 +12446,7 @@ struct Model::Impl {
         if (ram_tier) return off("the RAM tier (MAYA_DS4_RAM_TIER) is on");
         std::vector<ExpertStore::Geo> geo((size_t) g.nl);   // (the trunk's layers: the drafter's stay in place)
         size_t lane = 0, all = 0;   // (the in-place CPU-lane experts; every routed expert of the layers)
-        uint64_t cap_lane = 0, cap_all = 0;
+        uint64_t cap_lane = 0, cap_all = 0, min_lsb = ~uint64_t{0};
         for (const Layer& l : L) {
             if (l.mtp || l.il < 0 || l.il >= g.nl || l.lay.fmt != gg::kFmtMXFP4 || l.packed_host) continue;
             ExpertStore::Geo& gl = geo[(size_t) l.il];
@@ -12451,6 +12458,7 @@ struct Model::Impl {
                 gl.bytes[r] = mx_part_bytes(l, r);
             }
             const uint64_t lsb = (uint64_t) ExpertStore::layer_slot_bytes(gl);
+            if (lsb > 0 && lsb < min_lsb) min_lsb = lsb;
             all += (size_t) l.n_exp;
             cap_all += lsb * (uint64_t) l.n_exp;
             size_t l_lane = 0;
@@ -12492,6 +12500,7 @@ struct Model::Impl {
         const bool pin_store = store_env("DS4_STORE_PIN", 0.0) != 0 && devs.size() == 1 && !lane_env_off() &&
                                (std::getenv("DS4_STREAM_ZC") == nullptr || std::atoi(std::getenv("DS4_STREAM_ZC")) != 0) &&
                                dev0_integ == 0;
+        std::function<void()> arm_pin_sen, rel_pin_sen;
         if (pin_store) {
             const int dev_id = devs[0].id;
             const unsigned pin_fl = copy_pin_flags(cudaHostRegisterPortable | cudaHostRegisterMapped);
@@ -12517,19 +12526,66 @@ struct Model::Impl {
             }
             pin_cap = safe_pin;
 #endif
+            struct PinSentinelState {
+                void* buf = nullptr;
+                int dev = -1;
+                size_t pinned = 0;
+                size_t budget = 0;
+                size_t min_chunk = 0;
+                std::atomic<bool> held{false};
+                void release() {
+                    held.store(false, std::memory_order_release);
+                    if (buf != nullptr) {
+                        int cur = 0;
+                        if (cudaGetDevice(&cur) != cudaSuccess) (void) cudaGetLastError();
+                        if (dev >= 0) cudaSetDevice(dev);
+                        cudaFreeHost(buf);
+                        (void) cudaGetLastError();
+                        if (dev >= 0 && cur != dev) cudaSetDevice(cur);
+                        buf = nullptr;
+                    }
+                }
+                ~PinSentinelState() { release(); }
+            };
+            auto pin_sen = std::make_shared<PinSentinelState>();
             if (pin_cap > 0.0) {
                 c.pin_budget = std::min<size_t>(c.budget, (size_t) (pin_cap * 1e9));
-                c.map_chunk = [dev_id, pin_fl](void* p, size_t len) -> uint8_t* {
+                pin_sen->dev = dev_id;
+                pin_sen->budget = c.pin_budget;
+                pin_sen->min_chunk = min_lsb != ~uint64_t{0} ? (size_t) min_lsb * c.chunk_slots : 0;
+                c.map_chunk = [dev_id, pin_fl, pin_sen](void* p, size_t len) -> uint8_t* {
                     cudaSetDevice(dev_id);
                     if (cudaHostRegister(p, len, pin_fl) != cudaSuccess) {
                         cudaGetLastError();
+                        const bool had_sen = pin_sen->held.load(std::memory_order_acquire);
+                        pin_sen->release();
+                        if (had_sen)
+                            std::fprintf(stderr, "ds4: RAM store: stopped pinning to keep %.1f GB lockable for prompt/staging buffers (DS4_PIN_ROOM_GB)\n",
+                                         pin_room_gb());
+                        else
+                            std::fprintf(stderr, "ds4: RAM store: cudaHostRegister stopped (pinned memory limit reached)\n");
                         return nullptr;
                     }
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+                    if (!pin_sen->held.load(std::memory_order_acquire) && !pin_room()) {
+                        cudaHostUnregister(p);
+                        cudaGetLastError();
+                        std::fprintf(stderr, "ds4: RAM store: stopped pinning to keep %.1f GB lockable for prompt/staging buffers (DS4_PIN_ROOM_GB)\n",
+                                     pin_room_gb());
+                        return nullptr;
+                    }
+#endif
                     void* dp = nullptr;
                     if (cudaHostGetDevicePointer(&dp, p, 0) != cudaSuccess || dp == nullptr) {
                         cudaGetLastError();
                         cudaHostUnregister(p);
+                        pin_sen->release();
                         return nullptr;
+                    }
+                    if (pin_sen->held.load(std::memory_order_acquire)) {
+                        pin_sen->pinned += len;
+                        if (pin_sen->budget > 0 && pin_sen->pinned + pin_sen->min_chunk > pin_sen->budget)
+                            pin_sen->release();
                     }
                     return (uint8_t*) dp;
                 };
@@ -12538,6 +12594,24 @@ struct Model::Impl {
                     cudaHostUnregister(p);
                     cudaGetLastError();
                 };
+#if defined(_WIN32) && !defined(MAYA_USE_HIP)
+                arm_pin_sen = [dev_id, pin_sen]() {
+                    const size_t rb = (size_t) (pin_room_gb() * 1073741824.0);
+                    if (rb == 0) return;
+                    int cur = 0;
+                    if (cudaGetDevice(&cur) != cudaSuccess) (void) cudaGetLastError();
+                    cudaSetDevice(dev_id);
+                    void* bp = nullptr;
+                    if (cudaHostAlloc(&bp, rb, cudaHostAllocPortable) == cudaSuccess && bp != nullptr) {
+                        pin_sen->buf = bp;
+                        pin_sen->held.store(true, std::memory_order_release);
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                    if (cur != dev_id) cudaSetDevice(cur);
+                };
+                rel_pin_sen = [pin_sen]() { pin_sen->release(); };
+#endif
             }
         }
         ExpertStore::Files f;
@@ -12580,7 +12654,10 @@ struct Model::Impl {
             for (const auto& x : unseen)
                 if (store->covers(x.first)) list.push_back(x);
             const double t0 = now_ms();
+            struct RelPinSen { std::function<void()>& f; ~RelPinSen() { if (f) f(); } } rel_pin_guard{rel_pin_sen};
+            if (arm_pin_sen) arm_pin_sen();
             const size_t n = store->preload(list, 0);
+            if (rel_pin_sen) rel_pin_sen();
             std::fprintf(stderr, "ds4: RAM store: %zu experts read in at load (%.1f GB, %.1f s) - the profile's hottest "
                                  "CPU-lane experts first (%zu)%s\n",
                          n, n * avg_sb / 1e9, (now_ms() - t0) / 1000.0, std::min(n, n_hot),
@@ -13021,6 +13098,9 @@ struct Model::Impl {
     // measured figure (0: the reserve alone, v1.1.72's plan).
     size_t keep_b(const Dev& d) const { return ((size_t) std::max<int64_t>(0, o.reserve_mib) << 20) + d.late + d.draft_reserve; }
     int reserve_short_mib = 0;   // (> 0: this start came out short of the reserve; the next keeps this many MiB beside it)
+    bool mtp_warmed = false;     // built-in MTP draft materialized its runtime scratch
+    bool verify_warmed = false;  // speculative verify materialized its runtime scratch
+    bool draft_runtime_warmed() const { return verify_warmed && (g.n_mtp <= 0 || mtp_warmed); }
     std::string late_file() const {
         const char* f = std::getenv("MAYA_DS4_LATE_FILE");
         return f == nullptr ? o.pack + "/vram-late.txt" : std::string(f) == "none" ? "" : f;
@@ -15431,7 +15511,7 @@ struct Model::Impl {
         return true;
     }
 
-    std::string slot_identity() const {
+    std::string slot_identity_for(bool ablated) const {
         const auto size_of = [](const std::string& p) {
             std::error_code ec;
             const auto s = std::filesystem::file_size(p, ec);
@@ -15449,7 +15529,25 @@ struct Model::Impl {
            << " tensors.txt:" << size_of(pk.dir + "/tensors.txt");
         for (size_t i = 0; i < pk.files.size(); ++i)
             id << " " << pk.files[i] << ":" << os::file_size(pk.fds[i]);
+        if (ablated && !abl_on.empty()) {
+            uint64_t h = 14695981039346656037ull;
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(abl_dir.data());
+            for (size_t i = 0; i < abl_dir.size() * sizeof(float); ++i) {
+                h ^= (uint64_t) p[i];
+                h *= 1099511628211ull;
+            }
+            const float sc = abl_scale == 0.0f ? 0.0f : abl_scale;
+            uint32_t sb = 0;
+            std::memcpy(&sb, &sc, 4);
+            char tag[64];
+            std::snprintf(tag, sizeof tag, " ablate=%016llx:%08x", (unsigned long long) h, (unsigned) sb);
+            id << tag;
+        }
         return id.str();
+    }
+    std::string slot_identity() const {
+        const bool cur_abl = !abl_on.empty() && abl_on[(size_t) (sqs.empty() ? 0 : sq_bound)] != 0;
+        return slot_identity_for(cur_abl);
     }
 
     size_t bounce_bytes() const {
@@ -22656,8 +22754,12 @@ struct Model::Impl {
                 // (in place: the device's own time - the host's includes the device's queue before the pull)
                 if (ln_job.warm)
                     lane_note(*ln_job.cls, true, jn, ln_zc && ln_job.t_dev > 0 ? ln_job.t_dev : ln_job.t_done - ln_job.t0);
-                if (ln_job.ab >= 0 && ln_job.t_cpu > 0)
-                    lane_ab(*ln_job.cls, ln_job.ab, true, std::max(ln_job.t_cpu, ln_job.t_done) - ln_job.t_start);
+                if (ln_job.ab >= 0 && ln_job.t_cpu > 0) {
+                    const double split_ms = ln_zc && ln_job.t_dev > 0
+                        ? std::max(ln_job.t_cpu - ln_job.t_start, ln_job.t_dev)
+                        : std::max(ln_job.t_cpu, ln_job.t_done) - ln_job.t_start;
+                    lane_ab(*ln_job.cls, ln_job.ab, true, split_ms);
+                }
             }
             ln_job.ab = -1;
         }
@@ -22813,8 +22915,12 @@ struct Model::Impl {
                 // (in place: the device's own time - the host's includes the device's queue before the pull)
                 if (ln_job.warm)
                     lane_note(*ln_job.cls, true, jn, ln_zc && ln_job.t_dev > 0 ? ln_job.t_dev : ln_job.t_done - ln_job.t0);
-                if (ln_job.ab >= 0 && ln_job.t_cpu > 0)
-                    lane_ab(*ln_job.cls, ln_job.ab, true, std::max(ln_job.t_cpu, ln_job.t_done) - ln_job.t_start);
+                if (ln_job.ab >= 0 && ln_job.t_cpu > 0) {
+                    const double split_ms = ln_zc && ln_job.t_dev > 0
+                        ? std::max(ln_job.t_cpu - ln_job.t_start, ln_job.t_dev)
+                        : std::max(ln_job.t_cpu, ln_job.t_done) - ln_job.t_start;
+                    lane_ab(*ln_job.cls, ln_job.ab, true, split_ms);
+                }
             }
             ln_job.ab = -1;
         }
@@ -36339,6 +36445,7 @@ struct Model::Impl {
             ++st.draft_reached[k];
             if (k < m) ++st.draft_kept[k];
         }
+        if (n > 0 && !part_link()) verify_warmed = true;
         return true;
     }
 
@@ -36948,9 +37055,16 @@ bool Model::marks_inside(int n, const std::vector<int64_t>& rel) const {
     for (size_t b : add) any_add = any_add || (b > 0);
     if (!any_add) return true;
     const size_t res_b = (size_t) std::max<int64_t>(0, p.o.reserve_mib) << 20;
+    const bool asked = vramlate::asked(p.o.reserve_given, res_b);
+    const bool draft_warm = p.draft_runtime_warmed();
     std::vector<size_t> dev_reserve((size_t) n_devs, res_b);
     std::vector<size_t> dev_draft_reserve((size_t) n_devs, 0u);
-    for (int di = 0; di < n_devs; ++di) dev_draft_reserve[(size_t) di] = p.devs[(size_t) di].draft_reserve;
+    for (int di = 0; di < n_devs; ++di) {
+        dev_reserve[(size_t) di] = checkpoint_snap_effective_reserve(
+            res_b, p.devs[(size_t) di].late, asked || p.devs[(size_t) di].late_room == 0, vramlate::kSpare);
+        dev_draft_reserve[(size_t) di] =
+            checkpoint_snap_outstanding_draft_reserve(p.devs[(size_t) di].draft_reserve, draft_warm);
+    }
     const std::vector<size_t> dev_keep =
         checkpoint_snap_keep_bytes(specs, dev_reserve, dev_draft_reserve, p.g.win, p.win_rb(), p.g.hd);
     std::vector<size_t> dev_free((size_t) n_devs, 0u);
@@ -37124,15 +37238,19 @@ bool Model::draft(int y, std::vector<int>& d, std::vector<float>& c, std::string
                   float mp, uint64_t seed, uint64_t counter, int max_n, float conf_min, float cum_min, int min_n) {
     Impl& p = *p_;
     const int64_t p0 = p.pos;
-    return pool_guard(p, p0, false, err,
-                      [&] { return p.draft(y, d, c, err, t, tp, tk, mp, seed, counter, max_n, conf_min, cum_min, min_n); });
+    const bool ok = pool_guard(p, p0, false, err,
+                               [&] { return p.draft(y, d, c, err, t, tp, tk, mp, seed, counter, max_n, conf_min, cum_min, min_n); });
+    if (ok && !d.empty() && !p.part_link()) p.mtp_warmed = true;
+    return ok;
 }
 bool Model::verify(int y, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter,
                    int& accepted, int& next, std::string& err, std::vector<int>* accepted_out, int max_out) {
     Impl& p = *p_;
     const int64_t p0 = p.pos;
-    return pool_guard(p, p0, false, err,
-                      [&] { return p.verify(y, d, t, tp, tk, mp, seed, counter, accepted, next, err, accepted_out, max_out); });
+    const bool ok = pool_guard(p, p0, false, err,
+                               [&] { return p.verify(y, d, t, tp, tk, mp, seed, counter, accepted, next, err, accepted_out, max_out); });
+    if (ok && !d.empty() && !p.part_link()) p.verify_warmed = true;
+    return ok;
 }
 bool Model::has_tree_draft() const { return p_->has_tree_draft(); }
 int Model::last_verify_T() const { return p_->last_vt; }
@@ -37188,7 +37306,15 @@ int Model::pipe_sample(int slot, int row, float t, float tp, int tk, float mp, u
 bool Model::can_draft_multi(const int* seqs, int n) const { return p_->can_draft_multi(seqs, n); }
 bool Model::draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& d,
                         std::vector<std::vector<float>>& c, std::string& err) {
-    return p_->draft_multi(seqs, ys, n, d, c, err);
+    const bool ok = p_->draft_multi(seqs, ys, n, d, c, err);
+    if (ok && !p_->part_link()) {
+        for (const auto& v : d)
+            if (!v.empty()) {
+                p_->mtp_warmed = true;
+                break;
+            }
+    }
+    return ok;
 }
 bool Model::verify_multi(int i, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed,
                          uint64_t counter, int& accepted, int& next, std::string& err) {
@@ -37236,6 +37362,7 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::str
     return p_->slot_load(data, bytes, n_pos, err, pics);
 }
 std::string Model::slot_identity() const { return p_->slot_identity(); }
+std::string Model::slot_identity_for(bool ablated) const { return p_->slot_identity_for(ablated); }
 void Model::graphs_arm(bool on) { p_->graphs_arm(on); }
 unsigned Model::graphs_windows() const {
 #if !defined(MAYA_USE_HIP)

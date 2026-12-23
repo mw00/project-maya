@@ -44,6 +44,8 @@ void gemv_bf16w(const uint16_t* W, size_t ld, int k, int n, const float* x, size
 /// y[r] = x[r] / sqrt(mean(x[r]^2) + eps) (* w), rows of n (x and y may be the same)
 bool rmsnorm(const float* x, size_t ldx, int rows, int n, const float* w, float eps, float* y, size_t ldy, cudaStream_t s,
              Q8Out q8 = {});
+/// Pre-allocate rmsnorm's per-device warp-sum scratch buffer on the current device (before any graph capture).
+void rms_reserve();
 
 /// The hyper-connections (iHC: Hy4's, without the comb term).  x [T][hc][E].
 ///   pre:  mixes = fn [2 hc][hc E] . rmsnorm(x flat) (no weight, eps);  pre = sigmoid(mix[0:hc] scale[0] + base[0:hc]) +

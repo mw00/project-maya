@@ -42,7 +42,6 @@ it on for that request when the server has it off).
 """
 from __future__ import annotations
 
-import functools
 import json
 import os
 import re
@@ -522,23 +521,107 @@ def _text(c) -> str:
     return ""
 
 
+def _blocks(m: dict) -> list:
+    """A message's content blocks: DeepSeek's content_blocks, else an OpenAI / Anthropic content list."""
+    b = m.get("content_blocks")
+    if isinstance(b, list):
+        return b
+    c = m.get("content")
+    return c if isinstance(c, list) else []
+
+
+def _msg_text(m: dict) -> str:
+    """A message's own text (content and/or text content blocks), tool_result blocks left out."""
+    out = [_text(m.get("content"))]
+    cb = m.get("content_blocks")
+    if isinstance(cb, list):
+        out.append(" ".join(b.get("text", "") for b in cb if isinstance(b, dict)
+                            and b.get("type") in ("text", "input_text", None)
+                            and isinstance(b.get("text"), str)))
+    return " ".join(p for p in out if p)
+
+
+def _calls(m: dict) -> list:
+    tc = m.get("tool_calls")
+    return tc if isinstance(tc, list) else []
+
+
+def _call_parts(c) -> tuple:
+    """(name, arguments) of a tool call entry; a malformed entry ({}, a string, a non-dict function) gives (None, None)."""
+    if not isinstance(c, dict):
+        return None, None
+    fn = c.get("function")
+    if not isinstance(fn, dict):
+        fn = c if ("name" in c or "arguments" in c) else {}
+    return fn.get("name"), fn.get("arguments")
+
+
+def _call_pending(m: dict) -> list[tuple]:
+    """The calls of an assistant message, in order: [(name, arguments, call id or None)]."""
+    out = []
+    for c in _calls(m):
+        name, args = _call_parts(c)
+        cid = c.get("id") if isinstance(c, dict) and isinstance(c.get("id"), str) else None
+        out.append((name, _akey(args), cid))
+    return out
+
+
+def _result_from_block(v) -> str:
+    """A tool_result block's content as _res() gives a tool message's content (a string, or text parts joined)."""
+    if isinstance(v, str):
+        return _res(v)
+    if isinstance(v, list) and not any(isinstance(b, dict) and b.get("type") not in (None, "text") for b in v):
+        return _res("".join(b.get("text", "") for b in v if isinstance(b, dict) and isinstance(b.get("text"), str)))
+    return _res(v)
+
+
+def _result_blocks(m: dict) -> list[tuple]:
+    """The tool_result blocks of a message (DeepSeek's content_blocks): [(tool_use_id or None, result)]."""
+    out = []
+    for b in _blocks(m):
+        if isinstance(b, dict) and b.get("type") == "tool_result":
+            rid = b.get("tool_use_id")
+            out.append((rid if isinstance(rid, str) else None, _result_from_block(b.get("content"))))
+    return out
+
+
+def _pair_results(pending: list[tuple], results: list[tuple]) -> tuple[list[tuple], list[tuple]]:
+    """(used, leftover): pair tool results [(id, result)] with pending calls [(name, args, id)].  By tool_use_id when
+    both name one, otherwise in order; a result with no call left is ignored."""
+    used, left = [], list(pending)
+    for rid, text in results:
+        if not left:
+            break
+        k = next((n for n, p in enumerate(left) if rid and p[2] and p[2] == rid), 0)
+        name, args, _ = left.pop(k)
+        used.append((name, args, text, _gist(text)))
+    return used, left
+
+
+def _tool_result_tail(m: dict) -> bool:
+    """Does this message carry tool results: role "tool", or a user turn of tool_result content blocks (DeepSeek)?"""
+    return m.get("role") == "tool" or (m.get("role") == "user" and bool(_result_blocks(m)))
+
+
 def go_on(m: dict) -> bool:
     """A user message that only says to go on ("continue", "proceed", "ok"): it says nothing new, so it does not
     start the count over (a user's "continue" set GLM-5.3 off on the same loop again, twice)."""
-    return bool(GO_ON.fullmatch(_text(m.get("content"))))
+    return bool(GO_ON.fullmatch(_msg_text(m)))
+
+
+def _gist_plain(result: str) -> str:
+    return re.sub(r"\d+|[^\x21-\x7e]+", "", result)
+
+
+_GIST = _Memo(_gist_plain, lambda k, v: len(k) + len(v) + 96)   # (bounded by chars, unlike an entry-count LRU: a result may be MBs)
 
 
 def _gist(result: str) -> str:
     """A result without its numbers, white space and anything outside printable ASCII: "bytes received: 12 ..."
     and "bytes received: 15 ..." the same."""
     if MEMO or os.environ.get("MAYA_PROMPT_MEMO", "1") != "0":   # (a re-sent history's results: by text, the same)
-        return _gist_memo(result)
-    return re.sub(r"\d+|[^\x21-\x7e]+", "", result)
-
-
-@functools.lru_cache(maxsize=8192)
-def _gist_memo(result: str) -> str:
-    return re.sub(r"\d+|[^\x21-\x7e]+", "", result)
+        return _GIST(result)
+    return _gist_plain(result)
 
 
 def _tool_history(messages: list[dict]) -> tuple[list[tuple], list[list[tuple]]]:
@@ -548,22 +631,29 @@ def _tool_history(messages: list[dict]) -> tuple[list[tuple], list[list[tuple]]]
     calls, rounds, pending, cur = [], [], [], []
     for m in messages:
         role = m.get("role")
-        if role == "user" and not go_on(m):    # the user spoke: what came before is not this loop
-            calls, rounds, pending, cur = [], [], [], []
+        if role == "user":
+            results = _result_blocks(m)
+            if results and pending:             # DeepSeek: tool results in a user message's content_blocks
+                used, pending = _pair_results(pending, results)
+                calls.extend(used)
+                cur.extend(used)
+                if not pending:
+                    rounds.append(cur)
+                    cur = []
+            text = _msg_text(m)
+            if not go_on(m) and (not results or text.strip()):   # the user spoke: not this loop
+                calls, rounds, pending, cur = [], [], [], []
         elif role == "assistant":
             if pending:                         # an incomplete round breaks any consecutive batch run
                 rounds.append([])
-            pending = [((c.get("function") or c).get("name"), _akey((c.get("function") or c).get("arguments")))
-                       for c in m.get("tool_calls") or []]
+            pending = _call_pending(m)
             cur = []
             if not pending:
                 rounds.append([])
         elif role == "tool" and pending:        # results answer the calls in their order
-            name, args = pending.pop(0)
-            result = _res(m.get("content"))
-            item = (name, args, result, _gist(result))
-            calls.append(item)
-            cur.append(item)
+            used, pending = _pair_results(pending, [("", _res(m.get("content")))])
+            calls.extend(used)
+            cur.extend(used)
             if not pending:
                 rounds.append(cur)
                 cur = []
@@ -643,7 +733,7 @@ def tool_repeat(messages: list[dict]) -> ToolRepeat | None:
     message, with the same arguments, and got the same result each time (_times) - or part of a repeated multi-call
     batch across consecutive assistant turns (_batch)?  A command run again after an edit gives another result, a
     poll that finally changes another one too: neither counts."""
-    if not messages or messages[-1].get("role") != "tool":
+    if not messages or not _tool_result_tail(messages[-1]):
         return None
     calls, rounds = _tool_history(messages)
     if not calls:
@@ -733,7 +823,7 @@ def block_sampling(sampling: dict | None, tries: int) -> dict:
     if tries >= 2:
         t = smp.get("temperature")
         t = float(t) if isinstance(t, (int, float)) and not isinstance(t, bool) else 1.0
-        smp["temperature"] = min(BLOCK_HEAT_MAX, max(t, 1.0) + BLOCK_HEAT * (tries - 1))
+        smp["temperature"] = round(min(BLOCK_HEAT_MAX, max(t, 1.0) + BLOCK_HEAT), 6)   # (the caller's is the last one)
     return smp
 
 
@@ -810,11 +900,15 @@ def _said(m: dict) -> tuple | None:
 
 def _round_keys(messages: list[dict], i: int) -> tuple[list[tuple], int]:
     """The (name, arguments, result) of messages[i]'s calls and the index after its results."""
-    calls = [((c.get("function") or c).get("name"), _akey((c.get("function") or c).get("arguments")))
-             for c in messages[i].get("tool_calls") or []]
+    pending = _call_pending(messages[i])
     j, keys = i + 1, []
-    while j < len(messages) and messages[j].get("role") == "tool" and len(keys) < len(calls):
-        keys.append(calls[len(keys)] + (_res(messages[j].get("content")),))
+    while j < len(messages) and pending:
+        m = messages[j]
+        results = [("", _res(m.get("content")))] if m.get("role") == "tool" else _result_blocks(m)
+        if not results:
+            break
+        used, pending = _pair_results(pending, results)
+        keys.extend(u[:3] for u in used)
         j += 1
     return keys, j
 
@@ -849,19 +943,41 @@ def echoes(messages: list[dict]) -> bool:
 COLLAPSE_MAX_CHARS = 32000
 
 
-def conv_chars(messages: list[dict]) -> int:
-    """The conversation's size in characters (content, reasoning and tool calls): what COLLAPSE_MAX_CHARS bounds."""
+def _msg_chars(m: dict) -> int:
+    """One message's size in characters: content, content_blocks (text and tool results), reasoning, tool calls."""
     n = 0
-    for m in messages:
-        c = m.get("content")
-        if isinstance(c, str):
-            n += len(c)
-        r = m.get("reasoning_content")
-        if isinstance(r, str):
-            n += len(r)
-        for tc in m.get("tool_calls") or []:
-            n += len(json.dumps(tc, ensure_ascii=False))
+    c = m.get("content")
+    if isinstance(c, str):
+        n += len(c)
+    elif isinstance(c, list):
+        for b in c:
+            if isinstance(b, dict):
+                if b.get("type") == "tool_result":
+                    n += len(_result_from_block(b.get("content")))
+                else:
+                    t = b.get("text")
+                    n += len(t) if isinstance(t, str) else 0
+    cb = m.get("content_blocks")
+    if isinstance(cb, list):
+        for b in cb:
+            if isinstance(b, dict):
+                if b.get("type") == "tool_result":
+                    n += len(_result_from_block(b.get("content")))
+                else:
+                    t = b.get("text")
+                    n += len(t) if isinstance(t, str) else 0
+    r = m.get("reasoning_content")
+    if isinstance(r, str):
+        n += len(r)
+    for tc in _calls(m):
+        n += len(json.dumps(tc, ensure_ascii=False, default=str))
     return n
+
+
+def conv_chars(messages: list[dict]) -> int:
+    """The conversation's size in characters (content, content_blocks, reasoning and tool calls): what
+    COLLAPSE_MAX_CHARS bounds."""
+    return sum(_msg_chars(m) for m in messages)
 
 
 def _conv_over(messages: list[dict], limit: int) -> bool:
@@ -869,14 +985,7 @@ def _conv_over(messages: list[dict], limit: int) -> bool:
     so a long conversation is over the limit after its first messages)."""
     n = 0
     for m in messages:
-        c = m.get("content")
-        if isinstance(c, str):
-            n += len(c)
-        r = m.get("reasoning_content")
-        if isinstance(r, str):
-            n += len(r)
-        for tc in m.get("tool_calls") or []:
-            n += len(json.dumps(tc, ensure_ascii=False))
+        n += _msg_chars(m)
         if n > limit:
             return True
     return n > limit
@@ -922,18 +1031,19 @@ def collapse(messages: list[dict]) -> Collapse | None:
         keys, j = _round_keys(messages, i)
         gists = [k[:2] + (_gist(k[2]),) for k in keys]
         again = all(k in made for k in keys) or gists == last and "sleep" not in str(keys)
-        if keys and len(keys) == len(m.get("tool_calls") or []) and again:
+        if keys and len(keys) == len(_calls(m)) and again:
             # a round that repeats: the call and its result go, and the thinking around them (the loop's own
             # talk); text the model wrote to the user, if new, stays
             rounds += 1
-            if _text(m.get("content")).strip():
-                out.append({"role": "assistant", "content": m["content"]})
+            if _msg_text(m).strip():
+                out.append({"role": "assistant", "content": m.get("content", _msg_text(m))})
             i = j
             continue
         made.update(keys)
         if keys:
             last = gists
-        if _text(m.get("content")).strip() or (m.get("reasoning_content") or "").strip() or m.get("tool_calls"):
+        rc = m.get("reasoning_content")
+        if _msg_text(m).strip() or (isinstance(rc, str) and rc.strip()) or _calls(m):
             out.append(m)
         i += 1
     return Collapse(out, paras, rounds) if paras or rounds else None

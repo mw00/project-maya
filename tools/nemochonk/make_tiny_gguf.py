@@ -92,7 +92,9 @@ def mxfp4_gguf_bytes(tensors, raw_name, scale_name) -> tuple[np.ndarray, tuple]:
 def write_tiny_gguf(out_path: pathlib.Path, seed: int = 0, pattern: str = "M-M*E*E*EME",
                     write_checkpoint: pathlib.Path | None = None,
                     mtp: bool = False,
-                    mtp_sidecar: pathlib.Path | None = None) -> dict:
+                    mtp_sidecar: pathlib.Path | None = None,
+                    mtp_include_globals: bool = False,
+                    mtp_perturb_embd: bool = False) -> dict:
     sharing = ",".join("full" if c == "*" else "off" for c in pattern)
     params = S.make_params(
         pattern=pattern, sharing=sharing,
@@ -326,6 +328,12 @@ def write_tiny_gguf(out_path: pathlib.Path, seed: int = 0, pattern: str = "M-M*E
     if mtp and mtp_sidecar is not None:
         mw = GGUFWriter()
         add_header(mw, True)
+        if mtp_include_globals:
+            te = np.ascontiguousarray(f32_of(tensors, "tok_embeddings.weight"), dtype=np.float32).copy()
+            if mtp_perturb_embd:
+                te[0, 0] += 0.25
+            mw.add_tensor("token_embd.weight", te)
+            mw.add_tensor("output.weight", np.ascontiguousarray(f32_of(tensors, "output.weight"), dtype=np.float32))
         add_mtp_tensors(mw, n_trunk)
         mtp_sidecar.parent.mkdir(parents=True, exist_ok=True)
         mw.write(mtp_sidecar)

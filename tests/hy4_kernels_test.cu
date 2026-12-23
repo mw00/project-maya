@@ -1057,12 +1057,43 @@ void test_dfly_expand_keys(int maxk, int ldk, const int (&picks_per_layer)[4]) {
     for (int* p : {dsnap, dsnap_nk, dkeys, dnk}) cudaFree(p);
 }
 
+static void test_rms_reserve_graph_capture() {
+    // #2053: rms_reserve() pre-allocates rms_wsum_buf() on the current device so rmsnorm(rows <= 32)
+    // inside a ThreadLocal stream graph capture never triggers a lazy cudaMalloc.
+    hy4::k::rms_reserve();
+    constexpr int E = 2048;
+    std::vector<float> hx(E), hw(E, 1.0f);
+    for (int i = 0; i < E; ++i) hx[i] = 0.01f * (float) ((i % 17) - 8);
+    float *dx = nullptr, *dw = nullptr, *dy = nullptr;
+    cudaMalloc(&dx, E * sizeof(float));
+    cudaMalloc(&dw, E * sizeof(float));
+    cudaMalloc(&dy, E * sizeof(float));
+    cudaMemcpy(dx, hx.data(), E * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(dw, hw.data(), E * sizeof(float), cudaMemcpyHostToDevice);
+    cudaStream_t st = nullptr;
+    cudaStreamCreate(&st);
+    cudaGraph_t gr = nullptr;
+    const cudaError_t e0 = cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
+    if (e0 == cudaSuccess) {
+        hy4::k::rmsnorm(dx, (size_t) E, 1, E, dw, 1e-6f, dy, (size_t) E, st);
+        const cudaError_t e1 = cudaStreamEndCapture(st, &gr);
+        CHECK(e1 == cudaSuccess && gr != nullptr);
+        if (gr != nullptr) cudaGraphDestroy(gr);
+    }
+    cudaStreamDestroy(st);
+    cudaFree(dx);
+    cudaFree(dw);
+    cudaFree(dy);
+    std::printf("  rms_reserve_graph_capture: ok\n");
+}
+
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
         std::printf("hy4_kernels_test: no GPU, skipped\n");
         return 0;
     }
+    test_rms_reserve_graph_capture();
     test_hc();
     test_attention();
     test_kv_streaming();

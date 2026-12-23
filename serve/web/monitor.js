@@ -3,7 +3,7 @@
 import {html, useRef, useState} from "./preact.js";
 import {GIB, ago, ctxfmt, fmt, gb, isPhone, kfmt, rate, store} from "./lib.js";
 import {S, copyText, emit, toast} from "./state.js";
-import {fetchReport, nemochonkOnCpu, qwen4moeOnCpu, reqAll, speculationView, tierShares} from "./server.js";
+import {fetchReport, liveRows, nemochonkOnCpu, qwen4moeOnCpu, reqAll, speculationView, tierShares} from "./server.js";
 import {newChat} from "./chats.js";
 import {setSide, status} from "./sidebar.js";
 import {Icon} from "./ui.js";
@@ -137,6 +137,7 @@ function drafterName(name) {
 function RightNow({m}) {
   const live = m.live || {}, last = (m.requests || [])[0], eng = m.engine || {};
   const took = (s) => (s == null ? "" : s < 90 ? ` · ${fmt(s, s < 10 ? 1 : 0)} s` : ` · ${fmt(Math.floor(s / 60))} min ${fmt(s % 60)} s`);
+  const rows = liveRows(live);                       // one bar per request in the engine now (live.requests); [] without it
   let label = "Idle", tone = "muted", detail = "waiting for a request", pct = null, ptone = "accent";
   if (S.reload) {
     label = "Reloading"; tone = "info"; ptone = "info"; detail = `a ${ctxfmt(S.reload.to)} context`;
@@ -152,14 +153,23 @@ function RightNow({m}) {
     detail = `last answer: ${fmt(last.output_tokens)} tokens${took(last.duration_s)}`;
   }
   const running = live.state !== "idle";
+  // the prompt read line: the one request's own (live.requests), else the engine's latest reading (an older server)
+  const one = rows.length === 1 ? live.requests[0] : null;
+  const promptRead = one && one.prompt_total ? [one.prompt_read || 0, one.prompt_total]
+    : !rows.length && running && live.prompt_total ? [live.prompt_read || 0, live.prompt_total] : null;
   return html`<section class="card card--side" aria-label="Right now">
     <span class="card__title">Right now</span>
-    <div class="now"><${Badge} tone=${tone}>${label}<//><span class="now__detail num">${detail}</span></div>
+    ${rows.length ? html`<div class="reqs">${rows.map((r) => html`<div class="req" key=${r.id}>
+      <div class="now"><${Badge} tone=${r.tone}>${r.label}<//><span class="now__detail num">${r.detail}</span></div>
+      ${r.pct != null ? html`<div class="bar" data-tone=${r.ptone} role="progressbar" aria-valuenow=${Math.round(r.pct)} aria-valuemin="0" aria-valuemax="100"
+        aria-label=${r.label}><span style=${`width:${r.pct}%`}></span></div>` : null}
+    </div>`)}</div>`
+      : html`<div class="now"><${Badge} tone=${tone}>${label}<//><span class="now__detail num">${detail}</span></div>
     ${pct != null ? html`<div class="bar" data-tone=${ptone} role="progressbar" aria-valuenow=${Math.round(pct)} aria-valuemin="0" aria-valuemax="100"
-      aria-label=${label}><span style=${`width:${pct}%`}></span></div>` : null}
+      aria-label=${label}><span style=${`width:${pct}%`}></span></div>` : null}`}
     <dl class="kv">
-      ${running && live.prompt_total ? html`<dt>Prompt read</dt><dd class="num">${fmt(live.prompt_read)} of ${fmt(live.prompt_total)}</dd>`
-        : last ? html`<dt>Reused from the cache</dt><dd class="num">${fmt(last.reused || 0)} tokens</dd>` : null}
+      ${promptRead ? html`<dt>Prompt read</dt><dd class="num">${fmt(promptRead[0])} of ${fmt(promptRead[1])}</dd>`
+        : last && rows.length <= 1 ? html`<dt>Reused from the cache</dt><dd class="num">${fmt(last.reused || 0)} tokens</dd>` : null}
       <dt>Answers at once</dt><dd class="num">${fmt(live.active || 0)}</dd>
       <dt>Waiting</dt><dd class="num">${live.queued > 0 ? fmt(live.queued) : "none"}</dd>
     </dl>
@@ -173,9 +183,16 @@ function ContextCard({m}) {
   const live = m.live || {}, last = (m.requests || [])[0], eng = m.engine || {};
   const max = eng.max_context || 0;
   if (!max) return null;
+  const rows = Array.isArray(live.requests) ? live.requests.filter((r) => r.state === "reading" || r.state === "generating") : [];
   const running = live.state === "reading" || live.state === "generating";
   let prompt = 0, reused = null, written = 0, what = "";
-  if (running) {
+  if (rows.length) {
+    // several answers at once (--parallel): the fullest one, nearest the context - its numbers stay put, where the
+    // single live fields switched between the requests
+    const pick = rows.reduce((a, b) => (b.prompt_tokens + b.generated) > (a.prompt_tokens + a.generated) ? b : a);
+    prompt = pick.prompt_tokens || 0; reused = pick.prompt_reused; written = pick.generated || 0;
+    what = rows.length > 1 ? `the fullest of ${fmt(rows.length)} answers at once` : "the request being answered";
+  } else if (running) {
     prompt = live.prompt_tokens || 0; reused = live.prompt_reused; written = live.generated || 0;
     what = live.active > 1 ? `the newest of ${fmt(live.active)} answers being written` : "the request being answered";
   } else if (last) {
