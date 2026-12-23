@@ -23363,9 +23363,37 @@ class cuda_backend final : public backend {
                     // The growth room (the ring at MAX less the ring at MIN, on every card) went to experts.  The
                     // coldest of them, that share of every block on the card, sit in a slab of their own each, which
                     // a grow can free whole (kv_ring_demote)
-                    const uint64_t g = (ring_state_bytes(ring_grow_max_, std::max(ring_grow_max_, idx_grow_max_)) -
-                                        ring_state_bytes(ring_grow_min_)) *
-                                       ring_kv_per_dev_;
+                    uint64_t g = (ring_state_bytes(ring_grow_max_, std::max(ring_grow_max_, idx_grow_max_)) -
+                                  ring_state_bytes(ring_grow_min_)) *
+                                 ring_kv_per_dev_;
+                    // The prompt lend and flow (lm_lend_take) take their buffers out of the same slabs once the
+                    // rings have grown for the prompt: their own room is added here, so the lend no longer depends
+                    // on what the rings leave (with 4-bit indexer keys the indexer ring's share fell from 2.6 GB to
+                    // 0.75 GB a card at 1M, and the 2.6 GB lend did not fit).  Read as the knobs' own parsing reads
+                    // them further on; a batch halved later only makes this an over-count (the share is capped at 1)
+                    {
+                        const char * sv = std::getenv("MAYA_NC_PROMPT_SUBBATCH");
+                        const char * lv = std::getenv("MAYA_NC_PROMPT_LEND");
+                        const int    s  = sv ? std::atoi(sv) : 0;
+                        const int    l  = lv ? std::atoi(lv) : 0;
+                        if (s >= 2 && s <= kLmMaxS && l > s && l <= kLmMaxS && batch_max_ >= 16) {
+                            const uint64_t sb_b = (uint64_t) batch_max_ * (uint64_t) S_ * (uint64_t) E_ * sizeof(float);
+                            uint64_t       lend_b = (uint64_t) (l - s) * sb_b;
+                            const char *   fv = std::getenv("MAYA_NC_PROMPT_FLOW");
+                            const int      c  = fv ? std::atoi(fv) : 0;
+                            if (c >= 8 && c <= 256) {
+                                uint64_t eb = tpmx_mc.mtp_pair_bytes;
+                                for (uint32_t il = 0; il < n_layer_; ++il) {
+                                    eb = std::max<uint64_t>(eb, tpmx_mc.layer_pair_bytes[il]);
+                                }
+                                lend_b += 2ull * (uint64_t) c * eb;
+                            }
+                            g += lend_b;
+                            std::fprintf(stderr, "maya-nemochonk: prompt lend: %llu MiB a card of its own in the "
+                                         "demotable expert slabs (%llu MiB with the ring growth)\n",
+                                         (unsigned long long) (lend_b >> 20), (unsigned long long) (g >> 20));
+                        }
+                    }
                     ring_ev_frac.assign((size_t) tp_n_, 0.0);
                     for (int d = 0; d < tp_n_; ++d) {
                         uint64_t exp_b = (uint64_t) tpmx_plan.mtp_lead_exp[(size_t) d] * tpmx_mc.mtp_pair_bytes;
