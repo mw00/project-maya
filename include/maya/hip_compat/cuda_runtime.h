@@ -47,6 +47,7 @@
 #define cudaErrorNotReady hipErrorNotReady
 #define cudaErrorUnknown hipErrorUnknown
 #define cudaErrorInvalidConfiguration hipErrorInvalidConfiguration
+#define cudaErrorInvalidValue hipErrorInvalidValue
 #define cudaErrorMemoryAllocation hipErrorOutOfMemory
 #define cudaErrorStreamCaptureUnsupported hipErrorStreamCaptureUnsupported
 #define cudaError_t hipError_t
