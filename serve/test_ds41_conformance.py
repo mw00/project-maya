@@ -1305,18 +1305,15 @@ class DeepSeek1214Tokenization(_CleanToolOrders):
                     self.assertEqual(ids_span.count(svc.tok.special_tokens[reference.IMAGE_PLACEHOLDER]), 2)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class DsmlNestedAndMalformed(unittest.TestCase):
     """#030: a value quoting a nested DSML block, an invoke left open when the next opens, and the
     reasoning keeping its own DSML (never the GLM rewrite) - the blind first-closer rule flattened
     a nested call into the outer one's arguments, swallowed the call after an unclosed invoke, and
     leaked the internal GLM dialect into clients' histories (the model then mimicked it)."""
 
-    TOOLS = [{"name": "Bash", "parameters": {"command": {"type": "string"},
-                                            "timeoutMs": {"type": "integer"}}}]
+    TOOLS = [{"name": "Bash", "parameters": {"type": "object",
+                                            "properties": {"command": {"type": "string"},
+                                                           "timeoutMs": {"type": "integer"}}}}]
 
     def parse(self, text, thinking=False):
         parser = OutputParser(thinking=thinking, tools=self.TOOLS, stream_tools=True, dsml=True,
@@ -1371,3 +1368,71 @@ class DsmlNestedAndMalformed(unittest.TestCase):
         if isinstance(args, str):
             args = json.loads(args)
         self.assertEqual(args, {"command": "tail -45 log"})
+
+    def test_lone_invoke_and_parameter_openers_are_literal_data(self):
+        """(r3 #1) an unpaired invoke opener and an unpaired parameter opener in a value: the first
+        closing invoke tag is the outer call's own - the value ends at its closer, the parameters
+        after it are the outer call's, the tags stay the value's data."""
+        val = 'prefix <｜DSML｜ invoke name="x"> mid <｜DSML｜ parameter name="y"> end'
+        text = ("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Bash\">\n"
+                f'<｜DSML｜ parameter name="command" string="true">{val}</｜DSML｜ parameter>\n'
+                '<｜DSML｜ parameter name="timeoutMs">40000</｜DSML｜ parameter>\n'
+                '</｜DSML｜ invoke>\n</｜DSML｜ calls>')
+        for step in (1, 7, len(text)):
+            with self.subTest(step=step):
+                events = self.parse(text, thinking=False) if False else None
+                parser = OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, dsml=True)
+                evs = []
+                for i in range(0, len(text), step):
+                    evs.extend(parser.feed(text[i:i + step]))
+                evs += parser.finish()
+                args = json.loads("".join(e.text for e in evs if e.kind == "tool_args"))
+                self.assertIn(val, args["command"])
+                self.assertEqual(args.get("timeoutMs"), 40000)
+
+    def test_a_lone_invoke_with_a_paired_parameter_keeps_the_later_parameters(self):
+        """(r4 E1) a lone invoke opener whose own closing tag never comes, with a paired parameter
+        inside: the value ends at the nested closer (the reference rule), the outer call's later
+        parameters survive, and the outer closer the model wrote one too many of is dropped."""
+        val = '<｜DSML｜ invoke name="x"><｜DSML｜ parameter name="x" string="true">v</｜DSML｜ parameter>'
+        text = ("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Bash\">\n"
+                f'<｜DSML｜ parameter name="command" string="true">{val}</｜DSML｜ parameter>\n'
+                '<｜DSML｜ parameter name="timeoutMs">40000</｜DSML｜ parameter>\n'
+                '</｜DSML｜ invoke>\n</｜DSML｜ calls>')
+        for step in (1, 7, len(text)):
+            with self.subTest(step=step):
+                parser = OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, dsml=True)
+                evs = []
+                for i in range(0, len(text), step):
+                    evs.extend(parser.feed(text[i:i + step]))
+                evs += parser.finish()
+                args = json.loads("".join(e.text for e in evs if e.kind == "tool_args"))
+                self.assertTrue(args["command"].endswith("v"))     # the value, up to the nested closer
+                self.assertEqual(args.get("timeoutMs"), 40000)     # not lost to the stray closer
+
+    def test_a_literal_invoke_opener_does_not_stall_a_long_value(self):
+        """(r3 #2) a value with a literal (unpaired) invoke opener streams as it is written: the
+        bytes before the closing tag are more than half the arguments - a client's idle timeout
+        (issue #403) must not see the whole value held to the call's end."""
+        big = 'start <｜DSML｜ invoke name="x"> ' + "A" * 5000 + ' end'
+        text = ("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Bash\">\n"
+                f'<｜DSML｜ parameter name="command" string="true">{big}</｜DSML｜ parameter>\n'
+                '<｜DSML｜ parameter name="timeoutMs">40000</｜DSML｜ parameter>\n'
+                '</｜DSML｜ invoke>\n</｜DSML｜ calls>')
+        parser = OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, dsml=True)
+        before, events = 0, []
+        for i in range(0, len(text), 64):
+            for e in parser.feed(text[i:i + 64]):
+                if e.kind == "tool_args":
+                    before += len(e.text)
+                events.append(e)
+        events += parser.finish()
+        args = json.loads("".join(e.text for e in events if e.kind == "tool_args"))
+        self.assertIn("A" * 100, args["command"])
+        self.assertEqual(args.get("timeoutMs"), 40000)
+        self.assertGreater(before, len(json.dumps(args)) / 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
