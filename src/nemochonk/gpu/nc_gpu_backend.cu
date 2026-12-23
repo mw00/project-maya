@@ -23370,13 +23370,15 @@ class cuda_backend final : public backend {
                     // rings have grown for the prompt: their own room is added here, so the lend no longer depends
                     // on what the rings leave (with 4-bit indexer keys the indexer ring's share fell from 2.6 GB to
                     // 0.75 GB a card at 1M, and the 2.6 GB lend did not fit).  Read as the knobs' own parsing reads
-                    // them further on; a batch halved later only makes this an over-count (the share is capped at 1)
+                    // them further on; a batch halved later only makes this an over-count (the share is capped at 1).
+                    // MAYA_NC_LEND_ROOM=1 (opt-in)
                     {
                         const char * sv = std::getenv("MAYA_NC_PROMPT_SUBBATCH");
                         const char * lv = std::getenv("MAYA_NC_PROMPT_LEND");
                         const int    s  = sv ? std::atoi(sv) : 0;
                         const int    l  = lv ? std::atoi(lv) : 0;
-                        if (s >= 2 && s <= kLmMaxS && l > s && l <= kLmMaxS && batch_max_ >= 16) {
+                        const int    room = env_flag("MAYA_NC_LEND_ROOM");   // (opt-in: 1)
+                        if (room == 1 && s >= 2 && s <= kLmMaxS && l > s && l <= kLmMaxS && batch_max_ >= 16) {
                             const uint64_t sb_b = (uint64_t) batch_max_ * (uint64_t) S_ * (uint64_t) E_ * sizeof(float);
                             uint64_t       lend_b = (uint64_t) (l - s) * sb_b;
                             const char *   fv = std::getenv("MAYA_NC_PROMPT_FLOW");
