@@ -1344,10 +1344,6 @@ class DsmlNestedAndMalformed(unittest.TestCase):
             self.assertIn("run <｜DSML｜ invoke", args["command"])
             self.assertNotIn("timeoutMs", args)
             self.assertNotIn("```", "".join(e.text for e in events if e.kind == "content"))
-        args = json.loads(self.args_of(events))
-        self.assertIn("run <｜DSML｜ invoke", args["command"])       # the whole nested block: the value's data
-        self.assertNotIn("timeoutMs", args)                          # not flattened into the outer call
-        self.assertNotIn("```", "".join(e.text for e in events if e.kind == "content"))  # no fence leak
 
     def test_an_invoke_left_open_ends_at_the_next_one(self):
         two = ("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Bash\">\n"
@@ -1390,7 +1386,6 @@ class DsmlNestedAndMalformed(unittest.TestCase):
                 '</｜DSML｜ invoke>\n</｜DSML｜ calls>')
         for step in (1, 7, len(text)):
             with self.subTest(step=step):
-                events = self.parse(text, thinking=False) if False else None
                 parser = OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, dsml=True)
                 evs = []
                 for i in range(0, len(text), step):
@@ -1436,12 +1431,12 @@ class DsmlNestedAndMalformed(unittest.TestCase):
         closer = max(thought.rfind(SRV_CALL_END), thought.rfind(native_end))
         opener = max(thought.rfind(CALL_START), thought.rfind("<" + DSML + " invoke"))
         self.assertGreater(closer, opener)
-        trailing = "等等，我再确认一下参数。\n" + thought
+        trailing = thought + "等等，我再确认一下参数。\n"
         closer2 = max(trailing.rfind(SRV_CALL_END), trailing.rfind(native_end))
         opener2 = max(trailing.rfind(CALL_START), trailing.rfind("<" + DSML + " invoke"))
         self.assertGreater(closer2, opener2)      # a call with thinking after it: still salvageable
         again = OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, dsml=True)
-        calls = [e for e in again.feed(thought) + again.finish() if e.kind == "tool_call"]
+        calls = [e for e in again.feed(trailing) + again.finish() if e.kind == "tool_call"]
         self.assertEqual(len(calls), 1)
         args = calls[0].call.arguments if hasattr(calls[0], "call") else calls[0].arguments
         if isinstance(args, str):
