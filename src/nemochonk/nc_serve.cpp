@@ -1414,6 +1414,7 @@ struct serve_session::impl {
         std::unique_ptr<convo>   cv;        // its conversation state (7)
         std::vector<uint8_t> end_mask;      // the end set plus its request's stop_ids (1 / 2)
         std::vector<float>   logits;        // the row its next token is picked from
+        std::vector<top_nucleus> nucs;      // a batched step's compact nucleus summary (else empty)
         logprob_out          lp;
         enum class ph : uint8_t { free, prompt, decode } ph = ph::free;
         bool    prepared = false;           // cv.prepare has run
@@ -1443,6 +1444,7 @@ struct serve_session::impl {
         uint64_t         used    = 0;       // when this slot was last used
     };
     int                                 n_par = 1;  // conversations at once (1: the path above)
+    size_t                              il_next = 0;  // prefill interleave: the next reading conversation
     convo_pool                          pool;       // (opt.keep_shared) what they share
     std::vector<std::unique_ptr<mslot>> slots;
     uint64_t                            use_clock = 0;
@@ -2356,11 +2358,9 @@ struct serve_session::impl {
             if (s.rid >= 0 || (pin >= 0 && (size_t) pin != i)) {
                 continue;
             }
-            const std::vector<int32_t> & live = s.cv->live();
-            size_t                       pre  = 0;
-            while (pre < live.size() && pre < ids.size() && live[pre] == ids[pre]) {
-                ++pre;
-            }
+            // how far the prompt goes on from this conversation's live state or one it set aside (a
+            // returning conversation finds its parked state whichever conversation it parked in)
+            const size_t pre = (size_t) std::max<int64_t>(0, s.cv->reach_of(ids));
             if (best == nullptr || pre > best_pre || (pre == best_pre && s.used < best->used)) {
                 best     = &s;
                 best_pre = pre;
@@ -2597,7 +2597,7 @@ struct serve_session::impl {
         }
         int64_t chunk = std::min<int64_t>(std::max<int64_t>(1, opt.prefill_chunk),
                                           std::min(total - s.off, pc->at + pc->n - off));
-        if (chunk_cap > 0) {
+        if (chunk_cap > 0 && pc->tokens) {
             chunk = std::max<int64_t>(1, std::min(chunk, chunk_cap));
         }
         append_options ao;
@@ -2713,6 +2713,7 @@ struct serve_session::impl {
             s.fresh = false;
             begin_drafts(s, round_cap);
         } else {
+            s.dec->set_no_draft(false);
             s.dec->set_round_cap(round_cap);
             s.dec->round();
         }
@@ -2839,22 +2840,96 @@ struct serve_session::impl {
         }
     }
 
-    // The decode phase of a turn: the held tokens in one batched step, then a token each. The batch
-    // is never split - only prefill is sliced (see multi_prompt_phase). wd_req names the batch's
+    // A drafting conversation's round with its window dropped, for a batched step shared with the others
+    // (MAYA_NC_PAR_DRAFT_MAX): true when its one token is to go into the batch (tok), false when the round is over
+    // (a first begin, an end, or a plan that is not one plain token, which appends on its own).
+    bool plain_draft_item(mslot & s, int32_t & tok) {
+        s.round_base = be.counters();
+        s.stopped_by = halted_rid(s.rid);
+        if (s.stopped_by != halt::none || out_broken) {
+            slot_end(s);
+            return false;
+        }
+        if (!s.dec) {
+            s.fresh = false;
+            begin_drafts(s, -1);
+            if (s.dec->done()) {
+                s.finish = s.dec->finish_word();
+                slot_end(s);
+            } else {
+                s.usage = slot_usage(s);
+            }
+            return false;
+        }
+        s.dec->set_no_draft(true);
+        const spec_decoder::plan & p = s.dec->prepare();
+        if (p.input.size() == 1 && p.logits == logits_mode::last && !p.verify_window) {
+            tok = p.input[0];
+            return true;
+        }
+        s.dec->run_planned();  // a carry or a window: its own append, the single path's
+        if (s.dec->done()) {
+            s.finish = s.dec->finish_word();
+            slot_end(s);
+        } else {
+            s.usage = slot_usage(s);
+        }
+        return false;
+    }
+
+    // The decode phase of a turn: the held tokens in one batched step, then a token each; false when nothing decodes.
+    // With MAYA_NC_PAR_DRAFT_MAX=n and more than n conversations decoding, no conversation drafts that round: every
+    // one's single token goes through the batched step together (n = 0, the default: every one drafts, unchanged).
+    // The batch is never split - only prefill is sliced (see multi_prompt_phase). wd_req names the batch's
     // first owner during step_batch, then each fresh slot as its token is picked.
-    void multi_decode_phase() {
+    bool multi_decode_phase() {
+        int  n_dec = 0, n_active_draft = 0;
         bool any_prompt = false;
         for (auto & sp : slots) {
-            mslot & s = *sp;
+            const mslot & s = *sp;
             if (s.rid >= 0 && s.ph == mslot::ph::prompt) {
                 any_prompt = true;
             }
+            if (s.rid >= 0 && s.ph == mslot::ph::decode) {
+                ++n_dec;
+                n_active_draft += s.r.draft.on() ? 1 : 0;
+            }
         }
+        if (n_dec == 0) {
+            return false;
+        }
+        const bool batch_drafts = opt.par_draft_max > 0 && n_dec > opt.par_draft_max;
         std::vector<step_input> items;
         std::vector<mslot *>    owners;
+        std::vector<bool>       is_dec;  // per item: a drafting conversation's plain token (else a held token)
         for (auto & sp : slots) {
             mslot & s = *sp;
-            if (s.rid >= 0 && s.ph == mslot::ph::decode && s.pending >= 0 && !s.dec) {
+            if (s.rid < 0 || s.ph != mslot::ph::decode) {
+                continue;
+            }
+            if (batch_drafts && s.r.draft.on()) {
+                bool    take = false;
+                int32_t tok  = -1;
+                run_step(s, [&] { take = plain_draft_item(s, tok); });
+                if (!take || s.rid < 0 || !s.dec) {
+                    continue;
+                }
+                step_input si;
+                si.seq        = s.cv->seq();
+                si.token      = tok;
+                si.logits_out = &s.logits;
+                si.usage      = &s.usage;
+                si.cvec       = s.cvec_on;
+                si.ablate     = s.ablate_on;
+                s.nucs.clear();
+                if (s.dec->nucleus_request(si.nucleus_top_k, si.nucleus_top_p, si.nucleus_min_p)) {
+                    si.want_nucleus = true;
+                    si.nucleus_out  = &s.nucs;
+                }
+                items.push_back(si);
+                owners.push_back(&s);
+                is_dec.push_back(true);
+            } else if (s.pending >= 0 && !s.dec) {
                 int32_t seq_id = -1;
                 try {
                     seq_id = s.cv->seq();
@@ -2874,11 +2949,13 @@ struct serve_session::impl {
                 si.ablate     = s.ablate_on;
                 items.push_back(si);
                 owners.push_back(&s);
+                is_dec.push_back(false);
             }
         }
         if (!items.empty()) {
             wd_req.store(owners[0]->rid);
-            std::string why;
+            std::string           why;
+            const clk::time_point t = clk::now();
             try {
                 be.step_batch(items);
             } catch (const std::exception & e) {
@@ -2886,6 +2963,7 @@ struct serve_session::impl {
             } catch (...) {
                 why = "the batched step failed";
             }
+            const double ms = ms_between(t, clk::now());
             if (!why.empty()) {
                 for (mslot * s : owners) {
                     slot_error(*s, why);  // the sequences it worked on are unknown: cleared
@@ -2893,6 +2971,20 @@ struct serve_session::impl {
             } else {
                 for (size_t i = 0; i < items.size(); ++i) {
                     mslot & s = *owners[i];
+                    if (is_dec[i]) {
+                        run_step(s, [&] {
+                            s.round_base = be.counters();  // the batch's counters are in s.usage already
+                            s.dec->add_verify_ms(ms / (double) items.size());
+                            s.dec->finish_batched(s.logits, s.nucs);   // the summary when the backend gave one
+                            if (s.dec->done()) {
+                                s.finish = s.dec->finish_word();
+                                slot_end(s);
+                            } else {
+                                s.usage = slot_usage(s);
+                            }
+                        });
+                        continue;
+                    }
                     try {
                         s.cv->written(s.pending);  // the token is in the sequence now
                     } catch (const std::exception & e) {
@@ -2904,13 +2996,6 @@ struct serve_session::impl {
                 }
             }
         }
-        int n_active_draft = 0;
-        for (auto & sp : slots) {
-            const mslot & s = *sp;
-            if (s.rid >= 0 && s.ph == mslot::ph::decode && s.r.draft.on()) {
-                ++n_active_draft;
-            }
-        }
         const int32_t round_cap = any_prompt ? 2 : (n_active_draft >= 4 ? 3 : (n_active_draft >= 2 ? 4 : -1));
         for (auto & sp : slots) {
             mslot & s = *sp;
@@ -2918,20 +3003,59 @@ struct serve_session::impl {
                 continue;
             }
             if (s.r.draft.on()) {
-                run_step(s, [&] { draft_step(s, round_cap); });
+                if (!batch_drafts) {
+                    run_step(s, [&] { draft_step(s, round_cap); });
+                }
             } else if (s.fresh) {
                 run_step(s, [&] { decode_step(s); });
             }
         }
+        return true;
     }
 
     // A turn: legacy is a prompt chunk each, then the held tokens in one batched step, then a token
-    // each. With MAYA_NC_DECODE_FIRST the decode phase runs first, so decoding slots advance one
-    // token per round regardless of how much prompt work the budget admits behind them; a slot that
-    // finishes its prompt in this round's prompt phase emits its first token next round.
+    // each. With MAYA_NC_PREFILL_INTERLEAVE and a conversation decoding: one reading conversation's chunk a turn
+    // (in turn), then decode rounds. With MAYA_NC_DECODE_FIRST the decode phase runs first, so decoding slots advance
+    // one token per round regardless of how much prompt work the budget admits behind them.
     void multi_round() {
-        if (sched_decode_first) {
-            multi_decode_phase();
+        if (opt.interleave_tokens >= 0) {
+            bool decoding = false;
+            for (auto & sp : slots) {
+                decoding = decoding || (sp->rid >= 0 && sp->ph == mslot::ph::decode);
+            }
+            int    rounds  = 1;
+            double turn_ms = 0.0;
+            if (decoding) {
+                mslot * pick = nullptr;
+                for (size_t k = 0; k < slots.size() && pick == nullptr; ++k) {
+                    mslot & s = *slots[(il_next + k) % slots.size()];
+                    if (s.rid >= 0 && s.ph == mslot::ph::prompt) {
+                        pick    = &s;
+                        il_next = (il_next + k + 1) % slots.size();
+                    }
+                }
+                if (pick != nullptr) {
+                    const clk::time_point t = clk::now();
+                    run_step(*pick, [&] { (void) prompt_step(*pick, opt.interleave_tokens); });
+                    turn_ms = ms_between(t, clk::now());
+                    rounds  = opt.interleave_rounds;
+                }
+            } else {
+                multi_prompt_phase();
+            }
+            const double gap_ms = opt.interleave_pct > 0 && turn_ms > 0.0
+                                      ? turn_ms * (double) opt.interleave_pct / (double) (100 - opt.interleave_pct) : 0.0;
+            const clk::time_point d0 = clk::now();
+            for (int r = 0; r < 4096; ++r) {
+                if (out_broken || !multi_decode_phase()) {
+                    break;
+                }
+                if (r + 1 >= rounds && ms_between(d0, clk::now()) >= gap_ms) {
+                    break;
+                }
+            }
+        } else if (sched_decode_first) {
+            (void) multi_decode_phase();
             multi_prompt_phase();
         } else {
             bool prompting = false;
@@ -2946,7 +3070,7 @@ struct serve_session::impl {
             const double budget_ms = prompting ? sched_par_share * ms_between(t_prompt, t_decode) : 0.0;
             bool         decoding  = true;
             do {
-                multi_decode_phase();
+                (void) multi_decode_phase();
                 decoding = false;
                 for (auto & sp : slots) {
                     decoding = decoding || (sp->rid >= 0 && sp->ph == mslot::ph::decode);
@@ -3175,6 +3299,30 @@ int serve_session::run() {
         P.slots[0]->cv->load();
     } else {
         P.cv.load();
+    }
+    // MAYA_NC_SEQ_PREALLOC=1 (opt-in): every conversation's sequence made before READY (unset: on first use),
+    // so a first request does not wait for its state (pinned host KV) to be allocated. After the file's restore,
+    // which makes the sequences it fills; a sequence made here is kept by every later clear (convo::drop clears it).
+    {
+        const char * pe = std::getenv("MAYA_NC_SEQ_PREALLOC");
+        if (pe != nullptr && std::string(pe) == "1") {
+            const clk::time_point t = clk::now();
+            try {
+                if (P.n_par > 1) {
+                    for (auto & sp : P.slots) {
+                        sp->cv->seq();
+                    }
+                } else {
+                    P.cv.seq();
+                }
+                P.say(strf("maya-nemochonk: %d conversation state(s) allocated before READY in %s ms "
+                           "(MAYA_NC_SEQ_PREALLOC=1)", std::max(1, P.n_par),
+                           num(ms_between(t, clk::now()), 1).c_str()));
+            } catch (const std::exception & e) {
+                P.say(std::string("maya-nemochonk: conversation states not allocated before READY (made on first "
+                                  "use): ") + one_line(e.what()));
+            }
+        }
     }
     std::string s;
     for (const std::string & l : serve_info_lines(P.be, P.opt)) {

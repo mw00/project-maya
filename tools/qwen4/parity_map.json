@@ -351,6 +351,18 @@
    "status": "n/a: maya-nemochonk's own sparse indexer under tensor parallel (a CUDA-only opt-in)"
   },
   {
+   "id": "nc-parallel-batch",
+   "feature": "NemoChonk Nano's --parallel extras: batched TP decode steps, prefill interleave, states before READY, a cap on drafting conversations",
+   "covers": [
+    "setting:MAYA_NC_BATCH",
+    "setting:MAYA_NC_BATCH_NUCLEUS",
+    "setting:MAYA_NC_PREFILL_INTERLEAVE",
+    "setting:MAYA_NC_SEQ_PREALLOC",
+    "setting:MAYA_NC_PAR_DRAFT_MAX"
+   ],
+   "status": "n/a: maya-nemochonk's own multi-conversation serve loop and TP step (opt-ins); maya-qwen4moe has its own --parallel path"
+  },
+  {
    "id": "kv-spill",
    "feature": "The K/V spilled to disk (--kv-spill, --kv-spill-dir)",
    "covers": [

@@ -115,6 +115,16 @@ struct serve_options {
     int64_t              prefill_budget  = 0;
     int64_t              mixed_chunk     = 0;
     double               par_share       = 0.0;
+    // --parallel: a new prompt is read while other conversations decode (MAYA_NC_PREFILL_INTERLEAVE). < 0: off (keeps
+    // the default / budgeted scheduling above); 0: chunks of prefill_chunk; n: at most n tokens a chunk while another
+    // conversation decodes. One reading conversation a turn (in turn), then interleave_rounds decode rounds at least,
+    // and more while their time is under interleave_pct % of the turn.
+    int64_t              interleave_tokens = -1;
+    int                  interleave_rounds = 1;
+    int                  interleave_pct    = 0;
+    // --parallel above 1 drafts (each conversation its own decode loop and draft policy); par_draft_max > 0
+    // (MAYA_NC_PAR_DRAFT_MAX): only while at most that many conversations decode, else plain batched steps for every one.
+    int                  par_draft_max     = 0;
     std::vector<int32_t> end_ids;                // the end set (4.4): INFO eos=
     int                  stat_every     = 8;     // a STAT line after every n-th T (0: none)
     int                  snapshots_max  = 8;     // restore points kept (0: none, a prompt is reused only from the

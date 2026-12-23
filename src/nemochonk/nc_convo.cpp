@@ -1128,6 +1128,18 @@ int64_t convo::reach(const std::vector<int32_t> & ids) const {
     return impl::reach(p_->live, p_->live_positions(), ids, &at);
 }
 
+int64_t convo::reach_of(const std::vector<int32_t> & ids) const {
+    const impl & P  = *p_;
+    int64_t      at = -1;
+    int64_t      r  = impl::reach(P.live, P.live_positions(), ids, &at);
+    if (P.io) {
+        for (const impl::kept_conv & c : P.kept) {
+            r = std::max(r, impl::reach(c.hist, impl::kept_positions(c), ids, &at));
+        }
+    }
+    return r;
+}
+
 int64_t convo::prepare(const std::vector<int32_t> & ids, const convo_marks & m, std::vector<int64_t> & snap_at,
                        bool cold, const std::vector<picture_mark> & pics) {
     return p_->prepare(ids, m, snap_at, cold, pics);

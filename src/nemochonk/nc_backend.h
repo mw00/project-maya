@@ -209,6 +209,14 @@ struct step_input {
     bool                 ablate     = false;   // ... with the refusal direction projected out (append_options::ablate):
                                                // each entry is its own conversation, so a batch may mix the settings
     backend_counters *   usage      = nullptr; // optional: add the counters of this entry alone
+    // the compact nucleus summary instead of the row, with append_options' contract: when the summary
+    // covers the entry's top_k / top_p / min_p and the row is finite, nucleus_out gets one summary and logits_out is
+    // left empty; otherwise logits_out gets the row (and nucleus_out stays empty).
+    bool                           want_nucleus  = false;
+    int32_t                        nucleus_top_k = 0;
+    float                          nucleus_top_p = 1.0f;
+    float                          nucleus_min_p = 0.0f;
+    std::vector<nc::top_nucleus> * nucleus_out   = nullptr;
 };
 
 class backend {
@@ -269,6 +277,13 @@ class backend {
             ao.cvec       = s.cvec;
             ao.ablate     = s.ablate;
             const backend_counters before = s.usage ? counters() : backend_counters();
+            if (s.want_nucleus && s.nucleus_out) {   // what the single path asks for
+                ao.want_nucleus  = true;
+                ao.nucleus_top_k = s.nucleus_top_k;
+                ao.nucleus_top_p = s.nucleus_top_p;
+                ao.nucleus_min_p = s.nucleus_min_p;
+                ao.nucleus_out   = s.nucleus_out;
+            }
             append(s.seq, one, ao);
             if (s.usage) {
                 s.usage->add_delta(before, counters());

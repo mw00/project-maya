@@ -1242,6 +1242,40 @@ int run(int argc, char ** argv) {
         if (vf.tokens[i] == "[INST]") { so.turn_id = (int32_t) i; break; }
     }
     if (a.parallel > 1) { so.parallel = a.parallel; }
+    // MAYA_NC_PAR_DRAFT_MAX=<n> (opt-in): drafting with --parallel is on as it is; with it set, only while at most n
+    // conversations decode, else every one's token goes through the batched step; 0 (unset): always draft
+    if (a.parallel > 1 && (so.draft.mtp || so.draft.lookup)) {
+        so.par_draft_max = (int) env_i64("MAYA_NC_PAR_DRAFT_MAX", 0, 8, 0);
+        if (so.par_draft_max > 0) {
+            say(strf("maya-nemochonk: drafting with %d conversations at once: %s while at most %d decode, else "
+                     "batched steps (MAYA_NC_PAR_DRAFT_MAX=%d)",
+                     a.parallel, so.spec.c_str(), so.par_draft_max, so.par_draft_max));
+        }
+    }
+    // prefill interleave (opt-in): MAYA_NC_PREFILL_INTERLEAVE=<tokens>[,<rounds>[,<pct>]]; unset: default turns
+    if (const char * iv = std::getenv("MAYA_NC_PREFILL_INTERLEAVE"); a.parallel > 1 && iv && *iv) {
+        so.interleave_tokens = 0;
+        so.interleave_rounds = 1;
+        so.interleave_pct    = 25;
+        {
+            long long t = 0, r = 1, pc = 0;
+            const int got = std::sscanf(iv, "%lld,%lld,%lld", &t, &r, &pc);
+            if (got >= 1 && t < 0) { t = -1; }
+            if (got == 1 && t == 0 && std::string(iv) == "0") { t = -1; }  // "0": off, default turns
+            so.interleave_tokens = got >= 1 ? (int64_t) t : 0;
+            so.interleave_rounds = got >= 2 ? (int) std::max<long long>(1, std::min<long long>(r, 1024)) : 1;
+            so.interleave_pct    = got >= 3 ? (int) std::max<long long>(0, std::min<long long>(pc, 90)) : 25;
+        }
+        if (so.interleave_tokens < 0) {
+            say("maya-nemochonk: prefill interleave off (MAYA_NC_PREFILL_INTERLEAVE=0)");
+        } else {
+            say(strf("maya-nemochonk: prefill interleave: one prompt read a turn while others decode, chunks of %s, "
+                     "then %d decode round(s), more up to %d%% of the time (MAYA_NC_PREFILL_INTERLEAVE=<tokens>,"
+                     "<rounds>,<pct>; 0 = off)",
+                     so.interleave_tokens > 0 ? std::to_string((long long) so.interleave_tokens).c_str() : "the prompt step",
+                     so.interleave_rounds, so.interleave_pct));
+        }
+    }
     if (vision_proj) {
         const auto & vhp    = vision_proj->hp();
         so.vision_proj      = vision_proj;
