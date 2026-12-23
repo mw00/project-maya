@@ -44,6 +44,7 @@
 #include "ds4_peer_vmm.hpp"          // (MAYA_DS4_PEER_VMM: peer access per allocation, not per context)
 #include "ds4_lt.hpp"
 #include "ds4_marks.hpp"
+#include "ds4_slot_check.hpp"
 #include "ds4_markov_q8.hpp"
 #include "ds4_mtp_cache.hpp"
 #include "ds4_multi_attn.hpp"
@@ -15183,8 +15184,7 @@ struct Model::Impl {
         }
         for (size_t i = 0; i < pics.size(); ++i) {   // (the caller's marks: its state's pictures, in prompt order)
             const PicMark& k = pics[i];
-            if (k.start < 0 || k.len == 0 || k.start + (int64_t) k.len > pos ||
-                (i > 0 && k.start <= pics[i - 1].start)) {
+            if (!slot_mark_ok(k.start, k.len, (uint64_t) pos) || (i > 0 && k.start <= pics[i - 1].start)) {
                 err = "a picture's mark (span " + std::to_string(k.start) + " + " + std::to_string(k.len) +
                       ") is not in the state, or the marks are out of order";
                 return 0;
@@ -15339,6 +15339,11 @@ struct Model::Impl {
         std::vector<int32_t> toks_in((size_t) n);
         std::memcpy(toks_in.data(), data + off, (size_t) n * 4);
         off += (size_t) n * 4;
+        for (int32_t t : toks_in)
+            if (!slot_token_ok(t, g.vocab)) {
+                err = "a token in the slot is not this model's";
+                return false;
+            }
         std::vector<PicMark> marks;
         {
             uint64_t np = 0;
@@ -15363,8 +15368,7 @@ struct Model::Impl {
                 std::memcpy(&m.hash, data + off + 8, 8);
                 std::memcpy(&m.len, data + off + 16, 8);
                 off += 24;
-                if (m.start < 0 || m.len == 0 || m.start + (int64_t) m.len > n_pos ||
-                    (k > 0 && m.start <= marks[(size_t) k - 1].start)) {
+                if (!slot_mark_ok(m.start, m.len, n) || (k > 0 && m.start <= marks[(size_t) k - 1].start)) {
                     err = "the slot's pictures are damaged";
                     return false;
                 }

@@ -907,6 +907,10 @@ if(MAYA_BUILD_TESTS)
   add_executable(ds4_marks_test tests/ds4_marks_test.cpp)
   target_link_libraries(ds4_marks_test PRIVATE maya_warnings)
   add_test(NAME ds4_marks_test COMMAND ds4_marks_test)
+  # maya-ds4's kept conversations (slots): the token and picture-mark checks on a slot's bytes
+  add_executable(ds4_slot_check_test tests/ds4_slot_check_test.cpp)
+  target_link_libraries(ds4_slot_check_test PRIVATE maya_warnings)
+  add_test(NAME ds4_slot_check_test COMMAND ds4_slot_check_test)
   # maya-ds4's log-probabilities (GEN logprobs=): the reference, the penalties, ties, the kernel's pieces, the LP line
   add_executable(ds4_logprobs_test tests/ds4_logprobs_test.cpp)
   target_link_libraries(ds4_logprobs_test PRIVATE maya_warnings)
