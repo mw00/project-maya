@@ -5403,11 +5403,16 @@ template <int K2, int cb> struct RunDown {
 template <int K2, int cb> struct RunRows {
     static void run(const Mat& m, uint16_t* dst, bool bf16, cudaStream_t s) {
 #if !defined(MAYA_USE_HIP)
-        static const bool carved = [] {
-            cudaFuncSetAttribute(recon_rows_kernel<K2, cb>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-            return true;
-        }();
-        (void) carved;
+        static std::atomic<unsigned long long> carved{0};
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 &&
+            !((carved.load(std::memory_order_relaxed) >> dev) & 1ull)) {
+            if (cudaFuncSetAttribute(recon_rows_kernel<K2, cb>,
+                                     cudaFuncAttributePreferredSharedMemoryCarveout, 100) != cudaSuccess) {
+                cudaGetLastError();
+            }
+            carved.fetch_or(1ull << dev, std::memory_order_relaxed);
+        }
 #endif
         recon_rows_kernel<K2, cb><<<dim3((unsigned) (m.n / kCols), (unsigned) (m.k / kCols)), kThreads, 0, s>>>(
             m.trellis, m.ld > 0 ? m.ld : m.n / 16, m.suh, m.svh, m.k, dst, bf16);
@@ -5634,16 +5639,18 @@ static std::mutex g_tile_mu;
 static std::map<std::pair<int, cudaStream_t>, TileRing> g_tile_ring;
 static TileRing* get_tile_ring(cudaStream_t s) {
     int dev = 0;
-    cudaGetDevice(&dev);
+    if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
     thread_local int t_dev = -1;
     thread_local cudaStream_t t_s = nullptr;
     thread_local TileRing* t_tr = nullptr;
     if (t_tr != nullptr && t_dev == dev && t_s == s) return t_tr;
-    std::lock_guard<std::mutex> lk(g_tile_mu);
-    auto it = g_tile_ring.find({dev, s});
-    if (it != g_tile_ring.end()) {
-        t_dev = dev; t_s = s; t_tr = &it->second;
-        return t_tr;
+    {
+        std::lock_guard<std::mutex> lk(g_tile_mu);
+        auto it = g_tile_ring.find({dev, s});
+        if (it != g_tile_ring.end()) {
+            t_dev = dev; t_s = s; t_tr = &it->second;
+            return t_tr;
+        }
     }
     TileRing tr;
     const size_t bytes = (size_t) kTileRingSlots * kTileMaxPerSlot * sizeof(tc_compact::Tile);
@@ -5655,8 +5662,15 @@ static TileRing* get_tile_ring(cudaStream_t s) {
         cudaGetLastError();
         return nullptr;
     }
-    t_dev = dev; t_s = s;
-    t_tr = &(g_tile_ring[{dev, s}] = tr);
+    TileRing dup;
+    {
+        std::lock_guard<std::mutex> lk(g_tile_mu);
+        auto [it, inserted] = g_tile_ring.emplace(std::make_pair(dev, s), tr);
+        if (!inserted) dup = tr;
+        t_dev = dev; t_s = s; t_tr = &it->second;
+    }
+    if (dup.h) cudaFreeHost(dup.h);
+    if (dup.d) cudaFree(dup.d);
     return t_tr;
 }
 
