@@ -747,6 +747,8 @@ struct Model::Impl {
         // each trunk layer's picks of its last window's rows [n][W][maxk] and their counts [n][W] (device), the
         // window's first position and rows (a prompt chunk: its last row alone); the query block's lists (device)
         int *snap = nullptr, *snap_nk = nullptr, *keys = nullptr, *nk = nullptr;
+        uint16_t* pick = nullptr;                   // (tiered) the drafter's picked rows gathered from ring + host
+        int* dplo = nullptr;                        // ... and where each token's rows start there [W]
         int64_t snap_p0 = -1;
         int snap_T = 0;
         const int *cur_keys = nullptr, *cur_nk = nullptr;   // (the layer in flight: attn_core's external keys)
@@ -2493,8 +2495,10 @@ struct Model::Impl {
         // (PR2) each extra conversation owns a DFly2 pick snapshot (df.snap/snap_nk); dfly_bytes() counts one.
         const double snaps = (double) (cache_copies() - 1) * (double) pk.num("dfly_layers") * (double) W *
                              (double) (g.ix_top_k + g.ix_kpool + 1) * 4;
+        // (PR4) streamed KV gathers the drafter's picked rows into df.pick [W * (maxk + W)] on head_gpu.
+        const double pick_b = kv_res() > 0 ? (double) W * (double) (g.ix_top_k + g.ix_kpool + W) * (double) kv_rb() : 0.0;
         return dfly_bytes(file, head, (long long) pk.num("dfly_layers"), W, g.ix_top_k + g.ix_kpool, g.n_embd,
-                          (long long) pk.num("dfly_ff")) + snaps;
+                          (long long) pk.num("dfly_ff")) + snaps + pick_b;
     }
     // the MTP block's VRAM on the head's GPU (a pack that has the block, while the plan counts it - mtp_room, load's
     // choice: with drafting on and off alike, as the DFly2 drafter's; else 0): its matrices rounded to Q8_0 and a
@@ -6775,8 +6779,16 @@ struct Model::Impl {
                              ix_chk[3].load());
         } else if (l.ext) {   // (a DFly2 draft layer: the drafter's lists over its trunk layer's cache; T <= W)
             if (afork) CK(cudaStreamWaitEvent(s, gp.evj, 0));   // (the cache's rows and the gate: before the attention)
-            k::attention(gp.qcat, T, H, KL, R, l.kv, 0, df.cur_keys, df.ldk, nullptr, df.cur_nk, df.ldk, scale, l.sinks,
-                         df.ws ? df.ws : gp.ws, gp.o, s, (int) kv_fmt);
+            if (l.res > 0) {
+                // (tiered: the drafter's picked rows may live in the ring or in host; gather them, then attend the
+                //  staging rows with the same per-token lists - kv_pick is host-aware through l.hs())
+                k::kv_pick(l.kv, l.res, kv_rb(), df.cur_keys, df.ldk, df.cur_nk, T, df.pick, s, l.hs());
+                k::attention(gp.qcat, T, H, KL, R, df.pick, 0, nullptr, 0, df.dplo, df.cur_nk, df.ldk, scale, l.sinks,
+                             df.ws ? df.ws : gp.ws, gp.o, s, (int) kv_fmt);
+            } else {
+                k::attention(gp.qcat, T, H, KL, R, l.kv, 0, df.cur_keys, df.ldk, nullptr, df.cur_nk, df.ldk, scale, l.sinks,
+                             df.ws ? df.ws : gp.ws, gp.o, s, (int) kv_fmt);
+            }
         } else {
             if (afork) CK(cudaStreamWaitEvent(s, gp.evj, 0));   // (the cache's rows and the gate: before the attention)
             // (NVIDIA, the prompt path: the whole chunk's window attention in one attn_flash launch)
@@ -10124,9 +10136,9 @@ struct Model::Impl {
     }
     bool dfly_load(std::string& err) {
         VPart vpart(kVDrafter);
-        if (kv_res() > 0) {   // (its layers read the trunk's cache rows in VRAM, not a streamed layer's ring or host rows)
-            info.push_back("INFO the DFly2 drafter is off with KV streaming (it reads the trunk's cache rows in VRAM "
-                           "only): decoding without drafts");
+        if (spill()) {   // (a spilled host tier maps positions through hidx; the ext layers do not, so off)
+            info.push_back("INFO the DFly2 drafter is off with KV spill (it reads the trunk's cache rows by position, "
+                           "not through the spill map): decoding without drafts");
             return true;
         }
         Gpu& hg = G[(size_t) head_gpu];
@@ -10185,8 +10197,11 @@ struct Model::Impl {
             l.H = df.H;
             l.ext = l.dense = true;
             l.base = L[(size_t) df.tgt[(size_t) i]].base;   // (its trunk layer's RoPE: its rows sit in that cache)
-            l.kv = L[(size_t) df.tgt[(size_t) i]].kv;
-            l.ring = 0;
+            const Layer& tr = L[(size_t) df.tgt[(size_t) i]];
+            l.kv = tr.kv; l.ring = tr.ring;
+            // (tiered: the ext layer reads its trunk's VRAM ring + pinned host rows.  A single conversation never
+            //  enters apply_state/ext_rebind, so bind these here as well as there.)
+            l.res = tr.res; l.tag = tr.tag; l.hrows = tr.hrows; l.hi = tr.hi;
             if (!f32(hg, p + "input_layernorm.weight", l.attn_norm, err, E) ||
                 !f32(hg, p + "post_attention_layernorm.weight", l.ffn_norm, err, E) ||
                 !f32(hg, a + "post_proj_norm.weight", l.post_attn, err, E) ||
@@ -10273,6 +10288,13 @@ struct Model::Impl {
             !hg.alloc(df.snap, (size_t) df.n * w * maxk, err) || !hg.alloc(df.snap_nk, (size_t) df.n * w, err) ||
             !hg.alloc(df.keys, (size_t) df.n * w * df.ldk, err) || !hg.alloc(df.nk, (size_t) df.n * w, err))
             return false;
+        if (kv_res() > 0) {
+            if (!hg.alloc(df.pick, w * (size_t) df.ldk * kv_rb() / 2, err) || !hg.alloc(df.dplo, w, err))
+                return false;
+            std::vector<int> lo(w);
+            for (size_t i = 0; i < w; ++i) lo[i] = (int) (i * (size_t) df.ldk);
+            CK(cudaMemcpy(df.dplo, lo.data(), sizeof(int) * w, cudaMemcpyHostToDevice));
+        }
         if (k::attn_ws_floats(W, df.H, KL, df.ldk) > k::attn_ws_floats(kSub, hg.sH, KL, (int) maxk) &&
             !hg.alloc(df.ws, k::attn_ws_floats(W, df.H, KL, df.ldk), err))
             return false;
