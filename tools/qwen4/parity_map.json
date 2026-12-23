@@ -332,6 +332,17 @@
    "status": "n/a: maya-nemochonk's own SSD-tier expert staging and opt-in prefill acceleration"
   },
   {
+   "id": "nc-kv-stage",
+   "feature": "NemoChonk Nano's KV staging: a long prompt chunk's streamed K/V history staged in VRAM (MAYA_NC_KV_STAGE, MAYA_NC_KV_STAGE_ROWS, MAYA_NC_KV_PIECES, MAYA_NC_KV_IDX_HOST)",
+   "covers": [
+    "setting:MAYA_NC_KV_STAGE",
+    "setting:MAYA_NC_KV_STAGE_ROWS",
+    "setting:MAYA_NC_KV_PIECES",
+    "setting:MAYA_NC_KV_IDX_HOST"
+   ],
+   "status": "n/a: maya-nemochonk's own prompt path for its sparse attention (a CUDA-only opt-in); maya-qwen4moe has its own KV streaming (kv-streaming)"
+  },
+  {
    "id": "kv-spill",
    "feature": "The K/V spilled to disk (--kv-spill, --kv-spill-dir)",
    "covers": [

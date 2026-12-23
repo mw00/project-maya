@@ -3517,3 +3517,27 @@ fullest. This setting picks another one. Nothing changes while it is unset.
 | `MAYA_NC_SSD_THREADS` | `min(max(8, cores), 12)` on Windows, `min(cores, 8)` on POSIX | Number of persistent worker threads in `nc::tiers::SsdIoPool` (`1..32`) used for offset-sorted parallel SSD expert reads |
 | `MAYA_NC_SSD_HOST_MOE=1` | `0` (off) | Opt-in prefill path (`T >= 32`, single-NUMA host pool) that routes already-staged tier-2 SSD experts in `ssd_ring_up_h` through the host CPU/hybrid MoE lane instead of reading mapped host memory over PCIe inside grouped GPU WMMA kernels |
 | `MAYA_NC_SSD_PREFETCH=1` | `0` (off) | Opt-in double-buffered asynchronous layer `L+1` SSD expert prefetch for single-GPU non-TP prefills (`T >= 256`). Sizes the SSD staging ring into two disjoint half-banks (up to `768` slots) so layer `L+1` reads from NVMe while GPU/CPU compute layer `L` |
+
+## NemoChonk Nano: KV staging for long prompts (`MAYA_NC_KV_STAGE`, CUDA, opt-in)
+
+With `--kv-streaming on` the K / V rows live in pinned host RAM and only the newest `--kv-resident` rows sit in VRAM.
+A long prompt chunk then reads the selected history over PCIe row by row, which is slow. With `MAYA_NC_KV_STAGE=1`
+each prompt chunk copies the layer's history from the pinned copy into a VRAM staging buffer in large transfers, and
+the tensor-core attention kernels read it from there. When the history is larger than the buffer, it is streamed
+through the buffer in pieces: each query's selected positions are sorted once, every piece attends to the selected
+positions inside its own range, and the pieces are folded into one running softmax (FlashAttention's m, l, O), so the
+staging buffer stays a fixed size however long the context grows. Decode and prompts that fit in the resident window do
+not change, and nothing changes while `MAYA_NC_KV_STAGE` is unset. The planner holds the staging buffer in each GPU's
+budget up front, so the layer split / tensor-parallel shares are sized around it.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_KV_STAGE` | unset (off) | `1`: stage a prompt chunk's K / V history in VRAM as above. CUDA only (HIP and SYCL builds keep the per-row path); needs `--kv-streaming on`, not `--kv auto` or KVarN/`q8+pt`. Opt-in because it holds VRAM per GPU and the pieces change the order of the softmax's sums (prompt answers can differ in the last bits; greedy output matched word for word in our checks) |
+| `MAYA_NC_KV_STAGE_ROWS` | 65536 (the whole context when `MAYA_NC_KV_PIECES=0`) | rows each GPU's staging buffer holds (capped at the context). With F16 K / V, 64K rows hold 64 MiB on each GPU (the engine logs it in its `kv-stage plan:` line). Raise it to stage a longer history whole; a smaller buffer costs more pieces per chunk, not more VRAM |
+| `MAYA_NC_KV_PIECES` | `1` (when staging is on) | `0`: no pieces, a history larger than the staging buffer is read per row from host RAM as without staging (an A/B switch). Pieces need F16 K / V (`--kv f16`), 256-wide heads and a CUDA GPU with tensor cores (sm_70 or newer); other layouts read per row |
+| `MAYA_NC_KV_IDX_HOST` | unset (off) | `1`: with `--kv-streaming on`, keep the indexer's key cache in host RAM too (frees its VRAM; the indexer then reads it over PCIe). Without it the planner moves it to host RAM only when the layer's KV would not fit |
+
+Measured on 3x RTX 3090 (PCIe, P2P), `--tp 3`, Mistral 5 Nano MXFP4, 1M-token context, K / V streamed,
+`--kv-resident 8192`: prompt reading at 337K tokens 491 tok/s with per-row host reads, 2,277 tok/s with
+`MAYA_NC_KV_STAGE=1` (pieces). At 768K context: 3,246 tok/s at 98K tokens, 2,206 tok/s at 352K tokens. Decode is the
+same (92-94 tok/s at 337K tokens). Greedy (temperature 0) output matched word for word with staging off.
