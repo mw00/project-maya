@@ -200,6 +200,8 @@ export function ctxEstimate(n) {
   if (!c.kv_gb || !c.kv_ctx) {
     const eng = S.metrics?.engine;
     if (eng?.engine_kind !== "nemochonk" || !c.context) return null;
+    // Packed caches and rolling tails need the engine's measured allocation.
+    if (!nemochonkOnCpu(eng) && !["auto", "f16", "q8"].includes(eng.kv)) return null;
     const gb = (size) => nemochonkLiveKv(eng, size) * size / 2 ** 30;
     return {gb: gb(n), delta: gb(n) - gb(c.context), vram: nemochonkOnCpu(eng) ? null : +c.vram_gb || null};
   }
