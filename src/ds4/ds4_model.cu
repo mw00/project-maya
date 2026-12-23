@@ -2436,6 +2436,18 @@ struct Model::Impl {
     uint16_t* h_emb = nullptr;        // the window's embedding rows
     std::vector<float> c_xh, c_xsb, c_acc, c_xhd, c_xsd, c_accd, c_yd;
     Exl3Lane lane_x;                            // (cpu_experts' view of them, ds4_cpu_exl3.hpp)
+    // Multi-L3-domain (multi-CCD) auxiliary CPU pools for whole-expert NH=1 dispatch (zero cross-CCD c_acc sharing).
+    struct CcdAux {
+        std::unique_ptr<Pool> pool;
+        std::vector<float> xh, xsb, acc, xhd, xsd, accd;
+        Exl3Lane lane;
+        int workers = 0;                        // worker-only count (pool->size() - 1; caller helps only pools[0])
+    };
+    std::vector<os::L3Domain> l3_domains;
+    std::vector<CcdAux> ccd_aux;
+    std::vector<int> store_reader_cpus;         // reserved non-primary-domain CPUs for ExpertStore reader affinity
+    int ccd_mode = 0;                           // 0: off, 1: s==0 & miss waves, 2: all ne>=2
+    int ccd_svc_cpu = -1;                       // primary L3 domain core 0 for service thread
     std::mutex cpu_prefill_mu;                  // serializes NUMA pools across pipeline stages during hybrid CPU+GPU prefill
     // the state
     int64_t pos = 0;
@@ -7335,6 +7347,14 @@ struct Model::Impl {
             c_xsd.resize(S * (FF / 128));
             c_accd.resize((size_t) NH * S * DQ * (E / NH));
             c_yd.resize((size_t) lane_nm * S * E);   // (a tensor-parallel layer's: each member's part a block)
+            for (CcdAux& ax : ccd_aux) {
+                ax.xh.resize(S * 2 * E);
+                ax.xsb.resize(S * 2 * (E / 128));
+                ax.acc.resize(S * 2 * GQ * FF);
+                ax.xhd.resize(S * FF);
+                ax.xsd.resize(S * (FF / 128));
+                ax.accd.resize(S * DQ * E);
+            }
         }
         // the experts: VRAM slots in what each device has left (after the PCIe lane's staging slots), the rest on the host
         if (!lane_alloc(err)) return false;
@@ -7608,7 +7628,7 @@ struct Model::Impl {
             if (helper_n > 0 && !rh_lead && ds4_env("DS4_HELPER_CHECK") != nullptr) helper_check();   // (before the lane runs)
             if (helper_n > 0 && !rh_lead) helper_th = std::thread([this] { helper_loop(); });
             if (helper_n > 0 && hr_want > 0 && !hr_open(err)) return false;
-            const int core = !cores.empty() && !cores[0].empty() ? cores[0][0] : -1;
+            const int core = ccd_svc_cpu >= 0 ? ccd_svc_cpu : (!cores.empty() && !cores[0].empty() ? cores[0][0] : -1);
             service = std::thread([this, core] {
                 if (core >= 0) pin_self(core);
                 serve_lane();
@@ -12566,8 +12586,25 @@ struct Model::Impl {
         if (const char* v = ds4_env("DS4_STORE_POLICY"))   // (beside the flag's default)
             if (o.ssd_policy == 0 && std::string(v) == "lfu") c.policy = ExpertStore::kLfu;
         c.readers = std::max(1, std::min(64, (int) store_env("DS4_STORE_THREADS", 8.0)));
+        if (!store_reader_cpus.empty()) c.reader_cpus = store_reader_cpus;
+        const char* hp_env = ds4_env("DS4_STORE_HUGEPAGES");
+        c.huge_pages = (hp_env == nullptr || hp_env[0] == '\0' || std::strcmp(hp_env, "auto") == 0)
+                           ? 1 : (std::atoi(hp_env) != 0 ? 1 : 0);
 #if defined(_WIN32)
         c.unbuffered = store_env("DS4_STORE_UNBUFFERED", 0.0) != 0;   // (Windows: the buffered handles by default)
+        if (c.huge_pages > 0) {
+            // Windows MEM_LARGE_PAGES locks non-pageable physical RAM even for unpinned chunks:
+            // enforce the same WDDM non-pageable headroom (75% RAM, DS4_PIN_HEADROOM_GB, DS4_PIN_ROOM_GB).
+            const os::Commit com_hp = os::commit();
+            const uint64_t avail_hp = ram_room();
+            const double hr_gb = std::max(0.0, store_env("DS4_PIN_HEADROOM_GB", 10.0)) + pin_room_gb();
+            double safe_np = (double) c.budget;
+            if (com_hp.ram != ~uint64_t{0} && com_hp.ram > 0)
+                safe_np = std::min(safe_np, 0.75 * (double) com_hp.ram);
+            if (avail_hp != ~uint64_t{0})
+                safe_np = std::min(safe_np, std::max(0.0, (double) avail_hp - hr_gb * 1e9));
+            c.large_budget = (size_t) std::max(0.0, safe_np);
+        }
 #endif
         c.ram_avail = [this] { return ram_room(); };
         int dev0_integ = 0;
@@ -12625,6 +12662,35 @@ struct Model::Impl {
             };
             auto pin_sen = std::make_shared<PinSentinelState>();
             if (pin_cap > 0.0) {
+                // One-shot probe: test whether GPU host-register accepts 2 MB large pages before preload/PinSentinelState
+                // so a WDDM refusal restricts large pages to unpinned chunks without tripping pin_ok_ = false.
+                if (c.huge_pages > 0) {
+                    size_t got_hp = 0;
+                    void* hp_test = os::huge_alloc(os::kHuge2M, -1, 1, &got_hp);
+                    if (hp_test != nullptr) {
+                        int cur = 0;
+                        if (cudaGetDevice(&cur) != cudaSuccess) (void) cudaGetLastError();
+                        cudaSetDevice(dev_id);
+                        void* hp_dp = nullptr;
+                        if (cudaHostRegister(hp_test, got_hp, pin_fl) == cudaSuccess) {
+                            if (cudaHostGetDevicePointer(&hp_dp, hp_test, 0) == cudaSuccess && hp_dp != nullptr) {
+                                c.large_for_pinned = true;
+                            } else {
+                                (void) cudaGetLastError();
+                                c.large_for_pinned = false;
+                            }
+                            cudaHostUnregister(hp_test);
+                            (void) cudaGetLastError();
+                        } else {
+                            (void) cudaGetLastError();
+                            c.large_for_pinned = false;
+                        }
+                        if (cur != dev_id) cudaSetDevice(cur);
+                        os::anon_free(hp_test, got_hp);
+                    } else {
+                        c.large_for_pinned = false;
+                    }
+                }
                 c.pin_budget = std::min<size_t>(c.budget, (size_t) (pin_cap * 1e9));
                 pin_sen->dev = dev_id;
                 pin_sen->budget = c.pin_budget;
@@ -12743,6 +12809,20 @@ struct Model::Impl {
             ln_zc = true;
             std::fprintf(stderr, "ds4: RAM store: %.1f GB GPU-pinned across %zu size classes: streamed experts pulled in place\n",
                          (double) store->pinned_bytes() / 1e9, store->num_classes());
+        }
+        if (c.huge_pages > 0) {
+            const size_t lb = store->large_bytes();
+            if (lb > 0)
+                std::fprintf(stderr, "ds4: RAM store: %.1f GB backed by 2 MB large pages (pinned large=%s)\n",
+                             (double) lb / 1e9, c.large_for_pinned ? "on" : "off");
+            else
+                std::fprintf(stderr, "ds4: RAM store: 4 KB normal pages (2 MB large pages unavailable%s)\n",
+#if defined(_WIN32)
+                             " - SeLockMemoryPrivilege not granted"
+#else
+                             " - vm.nr_hugepages=0, THP active"
+#endif
+                );
         }
         // From here on the store never calls GPU pin/unpin callbacks on its own threads (where cudaHostUnregister
         // would wait for the GPU while a lane kernel spins on the CPU lane); deferred work runs in store_drain().
@@ -14660,6 +14740,97 @@ struct Model::Impl {
                 if (cfgs[i].name == v) pick = i;
         lane_name = cfgs[pick].name;
         pools = pools_for(cfgs[pick]);
+        ccd_aux.clear();
+        store_reader_cpus.clear();
+        ccd_mode = 0;
+        ccd_svc_cpu = -1;
+        l3_domains = os::l3_core_groups();
+        if (NH == 1 && !pk.gguf && !pk.fitq && l3_domains.size() >= 2) {
+            const char* split_env = ds4_env("DS4_CPU_CCD_SPLIT");
+            const bool split_off = split_env != nullptr && std::strcmp(split_env, "0") == 0;
+            const bool split_force = split_env != nullptr && std::strcmp(split_env, "1") == 0;
+            const auto& d0 = l3_domains[0];
+            int max_eff0 = 0;
+            for (const os::Core& co : d0.cores) max_eff0 = std::max(max_eff0, co.eff);
+            std::vector<int> dom0_cpus;
+            for (const os::Core& co : d0.cores)
+                if (co.eff == max_eff0 && !co.cpus.empty()) dom0_cpus.push_back(co.cpus[0]);
+            const int p0 = (int) dom0_cpus.size();
+            const bool auto_wants = !split_off && !split_force && (o.cpu_threads <= 0 || o.cpu_threads > p0);
+            if ((split_force || auto_wants) && p0 >= 2) {
+                const int mode_v = [] {
+                    const char* v = ds4_env("DS4_CPU_CCD_MODE");
+                    return (v != nullptr && *v) ? std::max(0, std::min(2, std::atoi(v))) : 1;
+                }();
+                if (mode_v > 0) {
+                    const int aux_spin = [] {
+                        const char* v = ds4_env("DS4_CPU_AUX_SPIN_US");
+                        return (v != nullptr && *v) ? std::max(0, std::min(20000, std::atoi(v))) : 250;
+                    }();
+                    const int cfg_readers = std::max(1, std::min(64, (int) store_env("DS4_STORE_THREADS", 8.0)));
+                    const char* aux_env = ds4_env("DS4_CPU_AUX_THREADS");
+                    const int aux_req = (aux_env != nullptr && *aux_env && std::strcmp(aux_env, "auto") != 0)
+                                            ? std::max(0, std::atoi(aux_env)) : -1;
+                    constexpr size_t kMaxAuxDomains = 7;  // total domains <= kMaxD (8)
+                    int p_threads = (o.cpu_threads > 0 && o.cpu_threads <= p0) ? o.cpu_threads : p0;
+                    int rem_budget = (split_force || o.cpu_threads <= 0) ? 1024 : std::max(0, o.cpu_threads - p_threads);
+                    if (aux_req >= 0) rem_budget = std::min(rem_budget, aux_req);
+                    // Build primary pool pinned strictly to L3 domain 0 (service thread on dom0_cpus[0]).
+                    ccd_svc_cpu = dom0_cpus[0];
+                    std::vector<int> p0_workers(dom0_cpus.begin() + 1, dom0_cpus.end());
+                    const int p0_nw = std::max(0, std::min((int) p0_workers.size(), p_threads - 1));
+                    // Build aux pools on remaining L3 domains (up to kMaxAuxDomains), filtering out lower-eff E-cores.
+                    std::vector<CcdAux> built;
+                    std::vector<int> r_cpus;
+                    for (size_t di = 1; di < l3_domains.size(); ++di) {
+                        std::vector<os::Core> pcores;
+                        for (const os::Core& co : l3_domains[di].cores)
+                            if (co.eff >= max_eff0 && !co.cpus.empty()) pcores.push_back(co);
+                        if (pcores.empty()) continue;
+                        const bool is_last = (di + 1 == l3_domains.size());
+                        const int n_phys = (int) pcores.size();
+                        const int io_res = is_last ? std::min(n_phys / 2, std::max(2, cfg_readers)) : 0;
+                        int want_w = std::max(0, n_phys - io_res);
+                        if (rem_budget < want_w) want_w = rem_budget;
+                        if (want_w > 0 && built.size() < kMaxAuxDomains) {
+                            std::vector<int> w_cpus;
+                            for (int i = 0; i < want_w; ++i) w_cpus.push_back(pcores[(size_t) i].cpus[0]);
+                            CcdAux ax;
+                            ax.workers = want_w;
+                            ax.pool = std::make_unique<Pool>(want_w, w_cpus, aux_spin);
+                            built.push_back(std::move(ax));
+                            rem_budget -= want_w;
+                        }
+                        if (is_last && io_res > 0) {
+                            // Assign reserved physical cores' primary logical CPUs as multi-core mask for ExpertStore
+                            // readers, keeping SMT siblings (or at least 1 core if no SMT) free for main/OS threads.
+                            const int start_i = std::max(0, n_phys - io_res);
+                            bool has_smt = false;
+                            for (int i = start_i; i < n_phys; ++i)
+                                if (pcores[(size_t) i].cpus.size() > 1) has_smt = true;
+                            const int end_i = has_smt ? n_phys : std::max(start_i + 1, n_phys - 1);
+                            for (int i = start_i; i < end_i; ++i) r_cpus.push_back(pcores[(size_t) i].cpus[0]);
+                        }
+                    }
+                    if (!built.empty()) {
+                        pools.clear();
+                        pools.push_back(std::make_unique<Pool>(p0_nw, p0_workers, lane_spin_us()));
+                        ccd_aux = std::move(built);
+                        store_reader_cpus = std::move(r_cpus);
+                        ccd_mode = mode_v;
+                        int aux_tot = 0;
+                        for (const CcdAux& ax : ccd_aux) aux_tot += ax.workers;
+                        std::fprintf(stderr,
+                                     "ds4: CPU multi-CCD: %zu L3 domains -> primary %dT (dom0 %.0f MB L3) + aux %dT "
+                                     "(mode=%d, aux_spin=%d us, io_mask=%zu CPUs)\n",
+                                     l3_domains.size(), pools[0]->size(), (double) d0.cache_bytes / 1048576.0, aux_tot,
+                                     ccd_mode, aux_spin, store_reader_cpus.size());
+                    } else {
+                        ccd_svc_cpu = -1;
+                    }
+                }
+            }
+        }
         bool spin_bad = false;
         const int spin = lane_spin_us(&spin_bad);
         if (spin_bad)
@@ -14694,7 +14865,7 @@ struct Model::Impl {
     // for), nor with fewer than 8 experts on the lane in any layer.
     static constexpr double kLaneGain = 0.05;
     void tune_lane() {
-        if (o.cpu_threads > 0 || std::getenv("MAYA_DS4_CPU_LANE") != nullptr || pools.empty()) return;
+        if (o.cpu_threads > 0 || std::getenv("MAYA_DS4_CPU_LANE") != nullptr || pools.empty() || !ccd_aux.empty()) return;
         std::vector<LaneCfg> cfgs = lane_cfgs();
         cfgs.erase(std::remove_if(cfgs.begin(), cfgs.end(), [](const LaneCfg& c) { return !c.measured; }), cfgs.end());
         if (cfgs.size() < 2) return;   // (one way on this host: nothing to measure)
@@ -17416,7 +17587,7 @@ struct Model::Impl {
     }
 
     void cpu_experts(const Layer& l, const float* x, const std::vector<Ent>& ents, size_t ldx = 0,
-                     const int* ord = nullptr) {
+                     const int* ord = nullptr, bool allow_ccd = false) {
         if (ldx == 0) ldx = (size_t) g.dim;
         static const bool stats = std::getenv("DS4_CPU_STATS") != nullptr;
         double tph = stats ? now_ms() : 0.0;
@@ -17485,7 +17656,55 @@ struct Model::Impl {
             !stats && (std::getenv("DS4_CPU_FLOW") == nullptr || std::atoi(std::getenv("DS4_CPU_FLOW")) != 0);
         static const bool flow_check = flow_on && std::getenv("DS4_CPU_FLOW_CHECK") != nullptr;
         const int ne = (int) ents.size();
-        exl3_experts(c, x, ldx, ents.data(), ne, part, nodes, phase, flow_on);
+        if (allow_ccd && !ccd_aux.empty() && NH == 1 && ne >= 2 && !flow_check) {
+            constexpr int kMaxD = 8;
+            const Exl3Lane* lanes[kMaxD];
+            Pool* dom_pools[kMaxD];
+            int weights[kMaxD];
+            c.split_w = split_cols ? pools[0]->size() : 0;
+            lanes[0] = &c;
+            dom_pools[0] = pools[0].get();
+            weights[0] = pools[0]->size();
+            int nd = 1;
+            for (CcdAux& ax : ccd_aux) {
+                if (nd >= kMaxD || !ax.pool || ax.workers <= 0 || ax.acc.empty()) continue;
+                ax.lane.E = E;
+                ax.lane.FF = FF;
+                ax.lane.NH = 1;
+                ax.lane.ff_stride = FF;
+                ax.lane.ff_off[0] = 0;
+                ax.lane.ff_n[0] = FF;
+                ax.lane.slots = kSlots;
+                ax.lane.lim = g.lim;
+                ax.lane.xh = ax.xh.data();
+                ax.lane.xsb = ax.xsb.data();
+                ax.lane.acc = ax.acc.data();
+                ax.lane.xhd = ax.xhd.data();
+                ax.lane.xsd = ax.xsd.data();
+                ax.lane.accd = ax.accd.data();
+                ax.lane.yd = c_yd.data();
+                if (!ax.lane.cnt) ax.lane.alloc_counters(1);
+                ax.lane.split_w = split_cols ? ax.workers : 0;
+                lanes[nd] = &ax.lane;
+                dom_pools[nd] = ax.pool.get();
+                weights[nd] = ax.workers;
+                ++nd;
+            }
+            auto run_doms = [&](int n_dom, const int* counts, const std::function<void(int)>* fns, int /*st*/) {
+                for (int d = 1; d < n_dom; ++d)
+                    if (counts[d] > 0) dom_pools[d]->start(counts[d], fns[d]);
+                if (counts[0] > 0) {
+                    dom_pools[0]->start(counts[0], fns[0]);
+                    dom_pools[0]->help();
+                    dom_pools[0]->wait();
+                }
+                for (int d = 1; d < n_dom; ++d)
+                    if (counts[d] > 0) dom_pools[d]->wait();
+            };
+            exl3_experts_domains(lanes, weights, nd, x, ldx, ents.data(), ne, part, run_doms, phase, flow_on);
+        } else {
+            exl3_experts(c, x, ldx, ents.data(), ne, part, nodes, phase, flow_on);
+        }
         if (flow_check && ne > 0) {
             int rows = 0;
             for (const Ent& en : ents) rows = std::max(rows, en.slot0 + en.n);
@@ -17526,7 +17745,8 @@ struct Model::Impl {
     // the window in one call.  An entry's rows are its own (its slots' outputs, its tokens' inputs quantized alike), so
     // the outputs are the same either way and the same as the page cache's; an expert the store could not take (no slot
     // to be had, a failed read) is read in place as before
-    void cpu_experts_store(const Layer& l, const float* x, std::vector<Ent>& ents, size_t ldx, const int* ord) {
+    void cpu_experts_store(const Layer& l, const float* x, std::vector<Ent>& ents, size_t ldx, const int* ord,
+                           bool allow_ccd = false) {
         int es[kWin * kPicks];
         int hi[kWin * kPicks];   // (entry -> its expert's index in the hold, -1: not the store's)
         int ne = 0;
@@ -17543,7 +17763,7 @@ struct Model::Impl {
                 es[ne++] = en.e;
             }
         }
-        if (ne == 0 || n < (int) ents.size()) return cpu_experts(l, x, ents, ldx, ord);
+        if (ne == 0 || n < (int) ents.size()) return cpu_experts(l, x, ents, ldx, ord, allow_ccd);
         ExpertStore::Hold h;
         store->begin(l.il, es, ne, h);
         if (store_ahead) store->cancel_stale(l.il);   // (the token is at this layer: its other guesses are wrong)
@@ -17556,7 +17776,7 @@ struct Model::Impl {
         };
         if (!store_split) {
             while (store->next(h, got, true)) take(got);
-            cpu_experts(l, x, ents, ldx, ord);
+            cpu_experts(l, x, ents, ldx, ord, allow_ccd);
         } else {
             std::vector<Ent> part;
             store->next(h, got, false);
@@ -17564,13 +17784,13 @@ struct Model::Impl {
             for (int q = 0; q < n; ++q)   // (the ones not waiting on a read; the lookahead's order kept among them)
                 if (hi[ord != nullptr ? ord[q] : q] < 0 || h.given[(size_t) hi[ord != nullptr ? ord[q] : q]])
                     part.push_back(ents[(size_t) (ord != nullptr ? ord[q] : q)]);
-            if (!part.empty()) cpu_experts(l, x, part, ldx);
+            if (!part.empty()) cpu_experts(l, x, part, ldx, nullptr, allow_ccd);
             while (store->next(h, got, true)) {
                 take(got);
                 part.clear();
                 for (int q = 0; q < n; ++q)
                     if (hi[q] >= 0 && std::find(got.begin(), got.end(), hi[q]) != got.end()) part.push_back(ents[(size_t) q]);
-                cpu_experts(l, x, part, ldx);
+                cpu_experts(l, x, part, ldx, nullptr, allow_ccd || (ccd_mode >= 1 && !ccd_aux.empty()));
             }
         }
         store->release(h);
@@ -22381,8 +22601,10 @@ struct Model::Impl {
                 if (!ents.empty()) {
                     const int64_t misses0 = store ? store->counts().misses.load(std::memory_order_relaxed) : 0;
                     const double tc = now_ms();
-                    if (store && store->covers(l.il)) cpu_experts_store(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
-                    else cpu_experts(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
+                    const bool use_ccd = !ccd_aux.empty() &&
+                                         (ccd_mode == 2 || (ccd_mode == 1 && lt.n_s == 0));
+                    if (store && store->covers(l.il)) cpu_experts_store(l, &r.x[0][0], ents, (size_t) kMaxDim, po, use_ccd);
+                    else cpu_experts(l, &r.x[0][0], ents, (size_t) kMaxDim, po, use_ccd);
                     lt.c_ms = now_ms() - tc;
                     lt.n_cpu = (int) ents.size();
                     if (store && store->counts().misses.load(std::memory_order_relaxed) != misses0) lt.warm = false;
@@ -22588,9 +22810,17 @@ struct Model::Impl {
     }
     // Scope cached "lane" / "one" verdicts by runtime mode (threads, RAM store / pinned store) so an
     // uncached or differently configured run cannot poison subsequent decode sessions.
+    std::string ccd_key_suffix() const {
+        if (ccd_aux.empty() || ccd_mode <= 0) return {};
+        int aux_t = 0;
+        for (const CcdAux& ax : ccd_aux) aux_t += ax.workers;
+        return " | ccd" + std::to_string(pools.empty() ? 0 : pools[0]->size()) + "+" + std::to_string(aux_t) +
+               "m" + std::to_string(ccd_mode);
+    }
     std::string lane_scope_key(int di) const {
         std::string k = lane_dev_key(di);
         if (o.cpu_threads > 0) k += " | t" + std::to_string(o.cpu_threads);
+        k += ccd_key_suffix();
         if (o.ssd_cache_gb != 0.0) {
             k += " | store";
             if (store_env("DS4_STORE_PIN", 0.0) != 0 &&
@@ -23084,7 +23314,8 @@ struct Model::Impl {
     // (serve_lane) after the CPU lane's part: decode's timing of it (the streamed picks need nothing from the host: the
     // device pulls them as their reads land; the stream lane's timing comes with the next request - lane_take)
     void lane_answer(LaneCls& C, const LaneTake& lt) {
-        if (ln_force.empty() && lt.warm) lane_note(C, false, lt.n_cpu, lt.c_ms);
+        const bool ccd_solo = (ccd_mode == 1 && !ccd_aux.empty() && lt.n_s == 0);
+        if (ln_force.empty() && lt.warm && !ccd_solo) lane_note(C, false, lt.n_cpu, lt.c_ms);
         if (lt.ab < 0) return;
         if (lt.ab_split)   // (the stream lane's end comes with the next request - lane_take)
             ln_job.t_cpu = now_ms();
@@ -23507,7 +23738,7 @@ struct Model::Impl {
             }
             C.key = lane_dev_key(C.dev) + " | " + C.fmt + " | " + std::to_string(cpu_threads()) + " threads, " +
                     std::to_string(ln_readers) + " readers" + (copy_mode ? ", copies" : "") +
-                    (store && store->pinned() ? ", store_pin" : "");
+                    (store && store->pinned() ? ", store_pin" : "") + ccd_key_suffix();
             const pcie::Costs* cpu = nullptr;
             for (const auto& cd : cpu_done)
                 if (cd.first == C.fmt) cpu = &cd.second;
