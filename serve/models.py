@@ -38,6 +38,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import maya_names  # noqa: E402  (tools/) a setting under either of its names
+import nemochonk_kv as NCKV  # noqa: E402
 import maya_quants  # noqa: E402  (tools/) the quants' names users see, and each config's family
 import qwen4moe_setup as Q4S  # noqa: E402  (tools/) Qwen4-35B-A3B's own: its page figures, no family branch here
 from serve import glm_dsa_product as G53  # noqa: E402  GLM-5.3 (744B, glm-dsa): what its engine serves today
@@ -738,7 +739,7 @@ def _choices(cfg: dict) -> dict:
     if family(cfg) == "nemochonk":
         mtp = nemochonk_has_mtp(cfg) is not False
         return {"draft": ["auto", "mtp", "none"] if mtp else ["none"], "images": nemochonk_has_mmproj(cfg),
-                "kv": list(NEMOCHONK_KV)}
+                "kv": list(NEMOCHONK_KV) + (["custom"] if NCKV.custom(cfg.get("args") or []) else [])}
     if family(cfg) == "ik2" and cfg.get("backend") == "intel":   # (Intel: plain decoding, text only for now)
         return {"draft": ["none"], "images": False}
     if family(cfg) == "ik2":                           # (images: the setup's maya-vision entry, on or kept off)
@@ -817,8 +818,7 @@ def settings_of(cfg: dict) -> dict:
                    cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "nemochonk":
-        kv = str(flag(args, "--kv", "auto")).lower()
-        kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16" if kv in ("f16", "fp16") else "auto"
+        kv = "custom" if NCKV.custom(args) else NCKV.normalize(flag(args, "--kv", "auto"))
         out.update(images=nemochonk_pictures(cfg), parallel=1, kv=kv, draft=nemochonk_draft_of(args),
                    reserve_gb=_float(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
@@ -1056,6 +1056,7 @@ def apply(cfg: dict, settings: dict) -> dict:
             v = _num(s, key, lo, hi, what)
             args = set_flag(args, name, v) if v is not None else drop_flag(args, name)
     elif fam == "nemochonk":
+        args = drop_flag(args, "--ctx")
         if gpus != gpus_of(cfg):
             n = len(set(gpus))
             if cfg.get("backend") == "intel":
@@ -1072,11 +1073,16 @@ def apply(cfg: dict, settings: dict) -> dict:
             elif not s.get("images") and cur_mm:
                 out["mmproj_off"] = cur_mm
                 args = drop_flag(args, "--mmproj")
-        kv = str(s.get("kv") or "auto").lower()
-        if kv not in ("auto", "f16", "fp16", "q8", "q8_0", "int8"):
-            raise ValueError("KV cache: auto, F16 or Q8 (int8)")
-        kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16" if kv in ("f16", "fp16") else "auto"
-        args = set_flag(args, "--kv", kv)
+        if s.get("kv") == "custom":
+            if not NCKV.profile(args, int(flag(args, "--max-context")), flag(args, "--backend", "cpu")):
+                raise ValueError("No custom NemoChonk KV cache in this configuration")
+        else:
+            kv = NCKV.normalize(s.get("kv") or "auto")
+            if kv not in NEMOCHONK_KV:
+                raise ValueError("KV cache: auto, F16 or Q8 (int8)")
+            if "custom" in can["kv"]:
+                args = NCKV.without_profile(args)
+            args = set_flag(args, "--kv", kv)
         shown = nemochonk_draft_of(args)
         if "draft" in settings and settings["draft"] != shown:
             if settings["draft"] not in can["draft"]:

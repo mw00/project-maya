@@ -985,6 +985,7 @@ QWEN4_PASCAL_MIN_CC = 60                           # (cmake/qwen4moe.cmake build
 
 # NemoChonk-Nano-95B-A7B-Preview (the "nemochonk" family, engine maya-nemochonk): lossless Maya-L GGUF read in place
 # (MXFP4 routed experts + BF16 dense, inline MTP, 1M trained context; NVIDIA sm_70+, AMD HIP, Intel Arc SYCL).
+import nemochonk_kv as NCKV  # noqa: E402  (tools/)
 NEMOCHONK = Q.MODEL["nemochonk"]
 NEMOCHONK_SHOWN = Q.SHOWN["nemochonk"]
 NEMOCHONK_EXE = BUILD / ("maya-nemochonk.exe" if WIN else "maya-nemochonk")
@@ -1009,25 +1010,23 @@ NEMOCHONK_KEPT_FLAGS = ("--cpu-threads", "--reserve-gb", "--prefill-chunk", "--r
 
 
 def nemochonk_normalize_kv(kv: str | None) -> str:
-    v = str(kv or "auto").lower()
-    if v in ("q8", "q8_0", "int8"):
-        return "q8"
-    if v in ("f16", "fp16"):
-        return "f16"
-    return "auto"
+    return NCKV.normalize(kv or "auto")
 
 
-def nemochonk_kv_bytes(ctx: int, kv: str = "auto", layers: int = 9) -> int:
-    """Planned KV + sparse-indexer cache bytes for NemoChonk at ctx tokens across `layers` sparse layers (8 trunk + 1 MTP).
-    In `auto` mode, K/V is sized for max(f16 at min(ctx, 512K), q8 at ctx) and indexer keys stay in f16."""
+def nemochonk_kv_bytes(ctx: int, kv: str | NCKV.Profile = "auto", layers: int = 9) -> int:
+    """One full resident copy per slot, including the sparse index and one MTP layer."""
     n = max(0, int(ctx))
-    mode = nemochonk_normalize_kv(kv)
-    if mode == "f16":
+    if isinstance(kv, NCKV.Profile) and (kv.k or kv.tail):
+        return kv.bytes(n, layers - 1)
+    mode = kv.base if isinstance(kv, NCKV.Profile) else nemochonk_normalize_kv(kv)
+    if mode == "f32":
+        per_layer = n * 2560
+    elif mode == "f16":
         per_layer = n * (NEMOCHONK_KV_F16_ROW + NEMOCHONK_IDX_F16_ROW)
     elif mode == "q8":
         per_layer = n * (NEMOCHONK_KV_Q8_ROW + NEMOCHONK_IDX_Q8_ROW)
     else:
-        kv_part = max(min(n, NEMOCHONK_KV_AUTO_SWITCH) * NEMOCHONK_KV_F16_ROW, n * NEMOCHONK_KV_Q8_ROW)
+        kv_part = max(min(n, NEMOCHONK_KV_AUTO_SWITCH + 16) * NEMOCHONK_KV_F16_ROW, n * NEMOCHONK_KV_Q8_ROW)
         idx_part = n * NEMOCHONK_IDX_F16_ROW
         per_layer = kv_part + idx_part
     return int(layers) * per_layer
@@ -16559,7 +16558,7 @@ def nemochonk_default_drafting(pc: dict) -> str:
     return "auto"
 
 
-def nemochonk_platform_args(pc: dict, gguf: Path, ctx: int, kv: str, drafting: str,
+def nemochonk_platform_args(pc: dict, gguf: Path, ctx: int, kv: str | NCKV.Profile, drafting: str,
                             mmproj: Path | None = None, engine_flags: set[str] | None = None) -> list[str]:
     """Build maya-nemochonk --serve CLI arguments using each backend lane's validated setup values:
     - CUDA (V100 1/2/3 GPU & RTX): --backend cuda, --gpus 0..N-1 when N>1, --drafting off on 1-GPU offload else auto.
@@ -16570,9 +16569,9 @@ def nemochonk_platform_args(pc: dict, gguf: Path, ctx: int, kv: str, drafting: s
     backend = pc.get("backend", "cuda")
     eng_backend = {"cuda": "cuda", "hip": "hip", "intel": "sycl"}.get(backend, "cpu")
     gpus = pc.get("gpus") or []
-    norm_kv = nemochonk_normalize_kv(kv)
     args = ["--serve", "--backend", eng_backend, "--model", str(gguf),
-            "--max-context", str(ctx), "--kv", norm_kv]
+            "--max-context", str(ctx)]
+    args.extend(kv.args if isinstance(kv, NCKV.Profile) else ["--kv", nemochonk_normalize_kv(kv)])
     if eng_backend == "sycl":
         # (SYCL ordinals are the engine's own: no CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES renumbering applies)
         args += ["--gpus", ",".join(str(int(g["index"])) for g in (gpus or [{"index": 0}]))]
@@ -16606,7 +16605,7 @@ def nemochonk_tokenizer_step(a, home: Path, gguf: Path) -> Path:
     return out
 
 
-def write_config_nemochonk(a, pc: dict, meta: dict | None, gguf: Path, tok: Path, ctx: int, kv: str, drafting: str,
+def write_config_nemochonk(a, pc: dict, meta: dict | None, gguf: Path, tok: Path, ctx: int, kv: str | NCKV.Profile, drafting: str,
                            models_root: Path, home: Path, mmproj: Path | None, prev: dict,
                            key: str | None = "maya-l") -> Path:
     """Write maya-nemochonk-maya-l.json (or maya-nemochonk.json for a user's own GGUF) and its run script."""
@@ -16617,6 +16616,8 @@ def write_config_nemochonk(a, pc: dict, meta: dict | None, gguf: Path, tok: Path
     gpus = [int(g["index"]) for g in pc.get("gpus") or []]
     flags = nemochonk_engine_flags(NEMOCHONK_EXE)
     use_mmproj = mmproj if (mmproj is not None and not getattr(a, "no_vision", False)) else None
+    if not getattr(a, "kv", None) and old:
+        kv = NCKV.profile(old.get("args") or [], ctx, pc.get("backend", "cuda")) or kv
     args = nemochonk_platform_args(pc, gguf, ctx, kv, drafting, mmproj=use_mmproj, engine_flags=flags)
     kept = keep_args([str(x) for x in old.get("args") or []], args, NEMOCHONK_KEPT_FLAGS)
     if getattr(a, "vram_reserve_mib", None) is not None:
@@ -16798,22 +16799,30 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
                      (c.get("installer") or {}).get("nemochonk_quant") == key), {})
         inst = prev.get("installer") or {}
     prev_args = [str(x) for x in (prev.get("args") or [])]
-    prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
-    prev_kv = prev_args[prev_args.index("--kv") + 1] if "--kv" in prev_args[:-1] else "auto"
+    prev_size = flag_value(prev_args, "--max-context") or flag_value(prev_args, "--ctx")
+    prev_ctx = int(prev_size) if prev_size else None
     models_root = (Path(a.models_dir).expanduser().resolve() if getattr(a, "models_dir", None) else
                    Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
     d = (Path(a.model_dir).expanduser().resolve() if getattr(a, "model_dir", None) else
          Path(inst["model_dir"]) if inst.get("model_dir") else models_root / NEMOCHONK)
     models_root, d = nemochonk_wsl_setup(a, models_root, d, key, inst)
     kv_given = getattr(a, "kv", None)
-    kv = nemochonk_normalize_kv(kv_given) if kv_given else "auto"
     ctx = choose_context(a, prev_ctx, NEMOCHONK_CONTEXTS, NEMOCHONK_DEFAULT_CONTEXT)
-    if not kv_given and str(prev_kv).lower() in ("q8", "q8_0", "int8"):
+    target = ROOT / f"{Q.config_stem('nemochonk', key)}.json"
+    saved = (read_json(target).get("args") or []) if target.exists() else prev_args
+    try:
+        kv = nemochonk_normalize_kv(kv_given) if kv_given else NCKV.profile(saved, ctx, pc["backend"]) or "auto"
+    except ValueError as exc:
+        fail(f"Invalid NemoChonk cache: {exc}")
+    if not kv_given and kv == "auto" and str(flag_value(saved, "--kv")).lower() in ("q8", "q8_0", "int8"):
         ok("KV cache switched from Q8 to AUTO (F16 up to 512K, then Q8; pass --kv q8 to force Q8)")
     draft_given = getattr(a, "drafting", None)
     drafting = draft_given if draft_given in ("auto", "mtp", "off") else nemochonk_default_drafting(pc)
     kv_gib = nemochonk_kv_bytes(ctx, kv) / (1 << 30)
-    ok(f"model: {Q.shown('nemochonk', key)} ({context_label(ctx)}, {kv.upper()} cache ~{kv_gib:.2f} GiB, drafting {drafting})")
+    bound = "up to " if isinstance(kv, NCKV.Profile) and (kv.k or kv.tail) else ""
+    label = " ".join(kv.args) if isinstance(kv, NCKV.Profile) else kv.upper()
+    ok(f"model: {Q.shown('nemochonk', key)} ({context_label(ctx)}, {label} cache {bound}~{kv_gib:.2f} GiB "
+       f"per full copy with MTP, drafting {drafting})")
     ok(f"model folder: {d}")
 
     own_gguf, _ = nemochonk_find_gguf_and_mmproj(d, key) if getattr(a, "model_dir", None) else (None, None)

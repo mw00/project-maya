@@ -727,7 +727,10 @@ function qwen4moeFields(m, d, s, ch, gpus) {
 
 function nemochonkFields(m, d, s, ch, gpus) {
   const cpu = qwen4moeBackend(m.command && m.command.args) === "CPU";
-  const kb = NEMOCHONK_KV_BYTES, kv = d.kv === "q8" ? "q8" : "f16";
+  const kb = NEMOCHONK_KV_BYTES, kv = d.kv;
+  const options = (m.choices.kv || ["auto", "f16", "q8"]).map((id) => ({
+    id, label: id === "custom" ? "Custom" : id === "auto" ? "Auto" : id.toUpperCase(),
+  }));
   const mtp = m.choices.draft.includes("mtp");
   return [
     {label: "Model", rows: [
@@ -746,10 +749,11 @@ function nemochonkFields(m, d, s, ch, gpus) {
         hint=${"Per GPU, beyond the engine's plan: for the driver, the desktop and other programs. Empty: the engine's own." + (cpu ? ` ${QWEN4MOE_CPU}` : "")}
         warn=${decimal(d.reserve_gb) ? null : "A number of GB, or empty for the default."}>
         <${Dec} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
-      html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
-        hint=${cpu ? `The attention cache's format on a GPU: F16, the default, or Q8. The CPU backend keeps it in RAM at full precision (FP32, ${fmt(kb.cpu)} bytes a context token) whatever this says.`
-          : `F16, the default: about ${fmt(kb.f16)} bytes a context token. Q8 (int8 rows): about ${fmt(kb.q8)}, more VRAM left to the experts at long contexts.`}>
-        <${Seg} label="KV cache" value=${kv} options=${[{id: "f16", label: "F16"}, {id: "q8", label: "Q8"}]} onChange=${(v) => setDraft({kv: v})}/><//>`]},
+      html`<${Row} label="KV cache" flag=${kv === "custom" ? null : "--kv"} changed=${ch("kv")}
+        hint=${s.kv === "custom" ? "Choosing Auto, F16 or Q8 replaces all custom cache options, including the precision tail."
+          : cpu ? `The CPU backend keeps the cache in RAM at full precision (FP32, ${fmt(kb.cpu)} bytes a context token).`
+          : `Auto starts in F16 and switches to Q8 beyond 512K. Fixed F16 uses about ${fmt(kb.f16)} bytes per token and Q8 uses about ${fmt(kb.q8)}.`}>
+        <${Seg} label="KV cache" value=${kv} options=${options} onChange=${(v) => setDraft({kv: v})}/><//>`]},
     {label: "Speed", rows: [
       html`<${Row} label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")}
         hint="The prompt tokens one pass reads at most, from 16 to 65,536: larger reads long prompts faster, a stop waits for the pass. Empty: the engine's own."
