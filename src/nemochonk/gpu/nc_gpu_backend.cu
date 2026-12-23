@@ -25749,7 +25749,8 @@ class cuda_backend final : public backend {
     }
 
     ~cuda_backend() override {
-        if (mixed_helper_ && !profile_path_.empty() && counters_.expert_lookups > 0) {
+        if (mixed_helper_ && !profile_path_.empty() && counters_.expert_lookups > 0 &&
+            env_flag("MAYA_NC_PROFILE_READONLY") != 1) {
             save_expert_profile();
         } else if (any_offload_ && !mixed_helper_ && !profile_path_.empty() &&
                    env_flag("MAYA_NC_PROFILE_READONLY") != 1) {

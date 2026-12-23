@@ -256,6 +256,7 @@ struct gen_req {
     bool                 has_seed     = false;
     uint64_t             seed         = 0;
     int64_t              think_budget = -1;  // -1: none
+    int32_t              think_open   = -1;  // -1: open at start when think_end >= 0; >= 0: opens on this id
     int32_t              think_end    = -1;  // -1: none
     int32_t              think_also   = -1;  // think_end_also: another id that ends the reasoning (-1: none)
     int64_t              think_soft   = -1;  // -1: none; the soft close (6.4): a boundary token past it ends it
@@ -283,6 +284,7 @@ struct gen_req {
         has_seed     = false;
         seed         = 0;
         think_budget = -1;
+        think_open   = -1;
         think_end    = -1;
         think_also   = -1;
         think_soft   = -1;
@@ -417,6 +419,11 @@ std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_m
                 return bad("a whole number >= 0 is needed");
             }
             r.think_budget = v;
+        } else if (k == "think_open") {
+            if (!whole() || v < 0 || v >= (int64_t) n_vocab) {
+                return bad(strf("a token id of the vocabulary (0..%u) is needed", n_vocab - 1).c_str());
+            }
+            r.think_open = (int32_t) v;
         } else if (k == "think_end") {
             if (!whole() || v < 0 || v >= (int64_t) n_vocab) {
                 return bad(strf("a token id of the vocabulary (0..%u) is needed", n_vocab - 1).c_str());
@@ -968,7 +975,7 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
                   num((double) bm.experts_vram_bytes / gib, 2).c_str(),
                   num((double) bm.experts_ram_bytes / gib, 2).c_str());
     }
-    l += strf(" vision=%s spec=%s mtp=%d lookup=%d logit_bias=1 starts=1 think_soft=1 slot=1",
+    l += strf(" vision=%s spec=%s mtp=%d lookup=%d logit_bias=1 starts=1 think_soft=1 think_open=1 slot=1",
               opt.vision_proj ? "nemochonk" : "none",
               token_safe(opt.spec).c_str(), opt.mtp ? 1 : 0, opt.draft.lookup ? 1 : 0);
     if (opt.vision_proj) {
@@ -1383,9 +1390,10 @@ struct serve_session::impl {
         std::string      finish   = "cancel";
         std::string      err;
         halt             stopped_by = halt::none;
-        bool             want_lp = false, think_open = false, st_on = false;
+        bool             want_lp = false, think_open = false, think_closed = false, st_on = false;
         bool             soft_close = false;
         int32_t          think_prev = -1;
+        int64_t          think_n    = 0;
         std::vector<int32_t>                    st_written;  // starts= (3.2)
         std::vector<std::pair<int32_t, float>>  st_keep;
         std::vector<int64_t>                    snap_at;     // cv.prepare's points for this prompt
@@ -2056,7 +2064,8 @@ struct serve_session::impl {
                     // when the token before it is not in think_dig) closes the reasoning with think_end at the next
                     // step, as WRAP does; the decoder forces that token (no sampler call, no draw) and think_prev is
                     // the weak table's token before it
-                    bool    think_open    = r.think_end >= 0;
+                    bool    think_open    = r.think_end >= 0 && r.think_open < 0;
+                    bool    think_closed  = false;
                     bool    soft_close    = false;
                     // the weak table's "token before it": the last prompt token, since a request restarted inside the
                     // reasoning (a PAUSE slice, the loop guard, a fair slice) has that predecessor in the prompt
@@ -2072,6 +2081,7 @@ struct serve_session::impl {
                     ds.n_prompt     = r.ids.size();
                     ds.max_new      = r.max_new;
                     ds.think_budget = r.think_budget;
+                    ds.think_open   = r.think_open;
                     ds.think_end    = r.think_end;
                     ds.think_also   = r.think_also;
                     ds.want_lp      = want_lp;
@@ -2098,14 +2108,22 @@ struct serve_session::impl {
                     int64_t                stat_gen_cur = 0;
                     ds.wrote = [&](int32_t tok) {
                         ++stat_gen_cur;
-                        ++think_written;
-                        if (tok == r.think_end || (r.think_also >= 0 && tok == r.think_also)) {
-                            think_open = false;  // (6.2: think_end_also ends the reasoning, and its budget, too)
-                            soft_close = false;
-                        } else if (think_open && r.think_soft >= 0 && think_written >= r.think_soft &&
-                                   (in_table(r.think_stop, tok) ||
-                                    (in_table(r.think_weak, tok) && !in_table(r.think_dig, think_prev)))) {
-                            soft_close = true;  // (6.4: past the soft budget, a sentence's or line's end closes it)
+                        if (!think_open) {
+                            if (!think_closed && r.think_end >= 0 && r.think_open >= 0 && tok == r.think_open) {
+                                think_open    = true;
+                                think_written = 0;
+                            }
+                        } else if (tok == r.think_end || (r.think_also >= 0 && tok == r.think_also)) {
+                            think_open   = false;  // (6.2: think_end_also ends the reasoning, and its budget, too)
+                            think_closed = true;
+                            soft_close   = false;
+                        } else {
+                            ++think_written;
+                            if (r.think_soft >= 0 && think_written >= r.think_soft &&
+                                (in_table(r.think_stop, tok) ||
+                                 (in_table(r.think_weak, tok) && !in_table(r.think_dig, think_prev)))) {
+                                soft_close = true;  // (6.4: past the soft budget, a sentence's or line's end closes it)
+                            }
                         }
                         think_prev = tok;
                         if (st_on) {
@@ -2306,12 +2324,22 @@ struct serve_session::impl {
     static void slot_wrote(mslot & s, int32_t tok) {
         ++s.n_gen;
         const gen_req & r = s.r;
-        if (tok == r.think_end || (r.think_also >= 0 && tok == r.think_also)) {
-            s.think_open = s.soft_close = false;
-        } else if (s.think_open && r.think_soft >= 0 && s.n_gen >= r.think_soft &&
-                   (in_table(r.think_stop, tok) ||
-                    (in_table(r.think_weak, tok) && !in_table(r.think_dig, s.think_prev)))) {
-            s.soft_close = true;
+        if (!s.think_open) {
+            if (!s.think_closed && r.think_end >= 0 && r.think_open >= 0 && tok == r.think_open) {
+                s.think_open = true;
+                s.think_n    = 0;
+            }
+        } else if (tok == r.think_end || (r.think_also >= 0 && tok == r.think_also)) {
+            s.think_open   = false;
+            s.think_closed = true;
+            s.soft_close   = false;
+        } else {
+            ++s.think_n;
+            if (r.think_soft >= 0 && s.think_n >= r.think_soft &&
+                (in_table(r.think_stop, tok) ||
+                 (in_table(r.think_weak, tok) && !in_table(r.think_dig, s.think_prev)))) {
+                s.soft_close = true;
+            }
         }
         s.think_prev = tok;
         if (s.st_on) {
@@ -2388,6 +2416,9 @@ struct serve_session::impl {
         // cannot be stored for a request that has ended (a client that reuses the rid)
         ch->done_rid(rid);
         emit(tail);
+        if (!opt.repeatable && s.err.empty() && s.dec && dst.rounds_all() > 0) {
+            dpol = s.policy;
+        }
         s.dec.reset();
         s.live.clear();
         s.rid       = -1;
@@ -2514,7 +2545,7 @@ struct serve_session::impl {
     // The slot outlives every callback. Only inputs retained after verification reach the prefix cache.
     void begin_drafts(mslot & s) {
         s.live   = s.cv->live();
-        s.policy = draft_policy();
+        s.policy = opt.repeatable ? draft_policy() : dpol;
         s.policy.set_repeatable(opt.repeatable);
         decode_setup ds;
         ds.be           = &be;
@@ -2526,6 +2557,7 @@ struct serve_session::impl {
         ds.n_prompt     = s.r.ids.size();
         ds.max_new      = s.r.max_new;
         ds.think_budget = s.r.think_budget;
+        ds.think_open   = s.r.think_open;
         ds.think_end    = s.r.think_end;
         ds.think_also   = s.r.think_also;
         ds.want_lp      = s.want_lp;
@@ -2595,7 +2627,7 @@ struct serve_session::impl {
         const bool wrap = s.soft_close || ch->wrap_of(s.rid);
         int32_t    tok  = -1;
         bool       forced = false;
-        if (s.think_open && ((s.r.think_budget >= 0 && s.n_gen >= s.r.think_budget) || wrap)) {
+        if (s.think_open && ((s.r.think_budget >= 0 && s.think_n >= s.r.think_budget) || wrap)) {
             tok    = s.r.think_end;  // the budget is spent, or WRAP: close the reasoning now (6.2)
             forced = true;
         } else {
@@ -2642,10 +2674,14 @@ struct serve_session::impl {
 
     // One prompt chunk per reader, one batch of plain pending tokens, then one decode turn per active slot.
     void multi_round() {
+        bool any_prompt = false;
         for (auto & sp : slots) {
             mslot & s = *sp;
             if (s.rid >= 0 && s.ph == mslot::ph::prompt) {
                 run_step(s, [&] { prompt_step(s); });
+                if (s.rid >= 0 && s.ph == mslot::ph::prompt) {
+                    any_prompt = true;
+                }
             }
         }
         std::vector<step_input> items;
@@ -2702,12 +2738,23 @@ struct serve_session::impl {
                 }
             }
         }
+        int n_active_draft = 0;
+        for (auto & sp : slots) {
+            const mslot & s = *sp;
+            if (s.rid >= 0 && s.ph == mslot::ph::decode && s.r.draft.on()) {
+                ++n_active_draft;
+            }
+        }
+        const int32_t round_cap = any_prompt ? 2 : (n_active_draft >= 4 ? 3 : (n_active_draft >= 2 ? 4 : -1));
         for (auto & sp : slots) {
             mslot & s = *sp;
             if (s.rid < 0 || s.ph != mslot::ph::decode) {
                 continue;
             }
             if (s.r.draft.on()) {
+                if (s.dec) {
+                    s.dec->set_round_cap(round_cap);
+                }
                 run_step(s, [&] { draft_step(s); });
             } else if (s.fresh) {
                 run_step(s, [&] { decode_step(s); });
@@ -2845,10 +2892,12 @@ struct serve_session::impl {
         s.finish    = "cancel";
         s.err.clear();
         s.stopped_by = halt::none;
-        s.want_lp    = s.r.logprobs >= 0;
-        s.think_open = s.r.think_end >= 0;
-        s.soft_close = false;
-        s.think_prev = s.r.ids.empty() ? -1 : s.r.ids.back();
+        s.want_lp      = s.r.logprobs >= 0;
+        s.think_open   = s.r.think_end >= 0 && s.r.think_open < 0;
+        s.think_closed = false;
+        s.think_n      = 0;
+        s.soft_close   = false;
+        s.think_prev   = s.r.ids.empty() ? -1 : s.r.ids.back();
         s.st_written.clear();
         s.st_on = !s.r.starts.empty();
         // steering (PARITY.md rows control-vectors, ablation), the single path's rule: a loaded vector or direction is

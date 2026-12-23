@@ -365,6 +365,7 @@ struct decode_setup {
     size_t                 n_prompt = 0;
     int64_t                max_new  = 1;
     int64_t                think_budget = -1;   // -1: none
+    int32_t                think_open   = -1;   // -1: open at start when think_end >= 0; >= 0: opens on this id
     int32_t                think_end    = -1;   // -1: none
     int32_t                think_also   = -1;   // another id that ends the reasoning (-1: none)
     bool                   want_lp      = false;
@@ -417,6 +418,8 @@ class spec_decoder {
     const plan & prepare();
     void         finish(const std::vector<float> & rows);
     void         round();
+    // Optional per-round draft cap for multi-slot scheduling (-1: uncapped; ignored when window_explicit).
+    void         set_round_cap(int32_t max_drafts) { round_cap_ = max_drafts; }
 
     // After the last round, also after a halt: brings the sequence to the prompt and everything written but the
     // last token, and frees the restore point. Not after an exception: abandon() then frees what it can.
@@ -465,9 +468,12 @@ class spec_decoder {
     bool         done_   = false;
     const char * finish_ = "cancel";
     int          halt_   = 0;
-    int64_t      n_gen_  = 0;
-    bool         think_open_ = false;
-    int32_t      pending_    = -1;
+    int64_t      n_gen_        = 0;
+    bool         think_open_   = false;
+    bool         think_closed_ = false;
+    int64_t      think_n_      = 0;
+    int32_t      round_cap_    = -1;
+    int32_t      pending_      = -1;
     int32_t      last_tok_   = -1;
 
     std::vector<int32_t> hist_;   // the prompt and everything written

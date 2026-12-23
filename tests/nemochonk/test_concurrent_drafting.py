@@ -93,6 +93,34 @@ def batch(proc, requests, *, single=False, cancel=None, command="STOP {rid}"):
     raise RuntimeError("Engine exited with active requests")
 
 
+def batch_with_reuse(proc, requests, *, single=False):
+    """Run one burst and also return DONE reused counts per request."""
+    tokens = {rid: [] for rid in requests}
+    reused = {}
+    done = {}
+    pending = []
+    for rid, (ids, limit, options) in requests.items():
+        tag = "" if single else f"rid={rid} "
+        temp = "" if "temperature=" in options else "temperature=0 "
+        pending.append(f"GEN {limit} {tag}{temp}{options} {','.join(map(str, ids))}\n")
+    proc.stdin.write("".join(pending))
+    proc.stdin.flush()
+    for line in proc.stdout:
+        words = line.split()
+        if not words or words[0] not in {"T", "DONE", "ERR"}:
+            continue
+        assert words[0] != "ERR", line
+        rid = next(iter(requests)) if single else int(words.pop(1))
+        if words[0] == "T":
+            tokens[rid].append(int(words[1]))
+        elif words[0] == "DONE":
+            reused[rid] = int(words[8])
+            done[rid] = words[5]
+            if len(done) == len(requests):
+                return tokens, reused, done
+    raise RuntimeError("Engine exited with active requests")
+
+
 def check_concurrent_drafting(exe, weights, backend, slots=2, gpus="0"):
     # Unequal lengths, non-contiguous request IDs and different sequence content.
     ids = [71 + 17 * i for i in range(slots)]
@@ -100,11 +128,25 @@ def check_concurrent_drafting(exe, weights, backend, slots=2, gpus="0"):
     opts = "spec=4 spec_n_min=3 spec_min_p=0 suffix_draft=0"
     reqs = {rid: ([1, 25, 19, 17, 24, 6 + i, 27 - i, 14, 24 + i], 32 + i, opts)
             for i, rid in enumerate(ids)}
-    with engine(exe, weights, backend, "off", 1, gpus) as (p, _):
+    with engine(exe, weights, backend, "off", 1, gpus) as (p, info_off):
+        assert info_off.get("think_open") == "1", info_off
         refs = {rid: batch(p, {rid: req}, single=True)[0][rid] for rid, req in reqs.items()}
         assert all(len(refs[rid]) == reqs[rid][1] for rid in ids)
+        # Reference outputs for native think_open (hard budget, direct answer, soft close, and long prompt).
+        to_hard_req = (reqs[a][0], 20, "starts=11 think_open=11 think_end=13 think_budget=5")
+        to_direct_req = (reqs[a][0], 16, "starts=12 think_open=11 think_end=13 think_budget=3")
+        to_soft_req = ([7] * 8, 16, "starts=11 think_open=11 think_end=13 think_budget=10 think_soft=3 think_stop=7 logit_bias=7:100")
+        long_prompt = [1 + (i % 27) for i in range(96)]
+        long_req = (long_prompt, 24, "spec_min_p=0")
+        ref_to_hard = batch(p, {a: to_hard_req}, single=True)[0][a]
+        ref_to_direct = batch(p, {a: to_direct_req}, single=True)[0][a]
+        ref_to_soft = batch(p, {a: to_soft_req}, single=True)[0][a]
+        ref_long = batch(p, {a: long_req}, single=True)[0][a]
+        assert ref_to_hard[0] == 11 and ref_to_hard[6] == 13, ref_to_hard
+        assert ref_to_direct[0] == 12 and 13 not in ref_to_direct[:6], ref_to_direct
+        assert ref_to_soft[:5] == [11, 7, 7, 7, 13], ref_to_soft
     with engine(exe, weights, backend, "mtp+lookup", slots, gpus) as (p, info):
-        assert info.get("mtp") == "1" and info.get("lookup") == "1", info
+        assert info.get("mtp") == "1" and info.get("lookup") == "1" and info.get("think_open") == "1", info
         tokens, stats, finish = batch(p, reqs)
         assert tokens == refs, (tokens, refs)
         for rid in ids:
@@ -158,6 +200,25 @@ def check_concurrent_drafting(exe, weights, backend, slots=2, gpus="0"):
         thinking = ([7] * 8, 150, lookup[2] + " think_end=13 stop_ids=13")
         tokens, _, finish = batch(p, {a: thinking, b: reqs[b]}, cancel=a, command="WRAP {rid}")
         assert finish[a] == "stop" and tokens[a][-1] == 13 and tokens[b] == refs[b]
+        # Native think_open budget closing under concurrent drafting matches plain decode exactly,
+        # never touches direct answers, honors think_soft, and keeps prefix reuse intact on follow-up.
+        to_hard_draft = (to_hard_req[0], to_hard_req[1], opts + " " + to_hard_req[2] + " slot=0")
+        tokens, stats, finish = batch(p, {a: to_hard_draft, b: reqs[b]})
+        assert tokens[a] == ref_to_hard and tokens[b] == refs[b], (tokens[a], ref_to_hard)
+        assert finish[a] == "length" and int(stats[a]["ds_offered"]) > 0, (finish, stats)
+        followup_ids = to_hard_req[0] + tokens[a]
+        _, reused, _ = batch_with_reuse(p, {a: (followup_ids, 4, opts + " slot=0")})
+        assert reused[a] == len(followup_ids) - 1, (reused[a], len(followup_ids))
+        to_direct_draft = (to_direct_req[0], to_direct_req[1], opts + " " + to_direct_req[2])
+        tokens, _, _ = batch(p, {a: to_direct_draft, b: reqs[b]})
+        assert tokens[a] == ref_to_direct and tokens[b] == refs[b]
+        to_soft_draft = (to_soft_req[0], to_soft_req[1], "spec=4 spec_mtp=0 suffix_draft=2 " + to_soft_req[2])
+        tokens, _, _ = batch(p, {a: to_soft_draft, b: reqs[b]})
+        assert tokens[a] == ref_to_soft and tokens[b] == refs[b], (tokens[a], ref_to_soft)
+        # Concurrent long-prompt prefill alongside an active adaptive-drafting peer preserves exact parity.
+        tokens, stats, _ = batch(p, {a: long_req, b: (reqs[b][0], reqs[b][1], "spec_min_p=0")})
+        assert tokens[a] == ref_long and tokens[b] == refs[b], (tokens[a], ref_long)
+        assert int(stats[a]["offered"]) > 0 and int(stats[b]["offered"]) > 0, stats
     with engine(exe, weights, backend, "off", slots, gpus) as (p, info):
         assert info.get("mtp") == "0" and info.get("lookup") == "0", info
         tokens, stats, _ = batch(p, reqs)

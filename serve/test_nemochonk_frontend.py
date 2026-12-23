@@ -584,6 +584,62 @@ class TestNemoChonkFrontend(unittest.TestCase):
             self.assertEqual(speculation_modes({"engine_kind": "nemochonk", "spec": "mtp+lookup"}, lookup=True),
                              ["MTP", "Lookup"])
 
+    def test_native_think_open_wiring_and_fallback(self):
+        from serve.server import StrataEngine
+        sp = self.tok.special_tokens
+        gen = ([sp["[THINK]"]] + self.tok.encode("step one.") + [sp["[/THINK]"]] +
+               self.tok.encode("Final answer.") + [sp["</s>"]])
+
+        class CapturingEng(MockEng):
+            def __init__(self, ids, info):
+                super().__init__(ids)
+                self.info = info
+                self.calls = []
+
+            def generate(self, ids, max_new, sampling, cancel):
+                self.calls.append(dict(sampling or {}))
+                yield from super().generate(ids, max_new, sampling, cancel)
+
+        # Engine advertising think_open=1 receives native _think_open/_think_end/_think_budget in one call.
+        eng = CapturingEng(gen, {"engine_kind": "nemochonk", "think_open": "1", "think_soft": "1"})
+        svc = Service(eng, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        svc.think_budget = 16
+        m, t, kw = openai_to_messages({"messages": [{"role": "user", "content": "hi"}]}, nemochonk=True)
+        ids, thinking, mnew = svc.prepare(m, t, kw, 128)
+        items = list(svc.run(ids, thinking, t, mnew, {}, cancel=threading.Event()))
+        self.assertEqual(len(eng.calls), 1)
+        call = eng.calls[0]
+        self.assertNotIn("_think_nc", call)
+        self.assertEqual(call.get("_think_open"), sp["[THINK]"])
+        self.assertEqual(call.get("_think_end"), sp["[/THINK]"])
+        self.assertGreater(call.get("_think_budget", 0), 0)
+        keys = StrataEngine.sampling_keys(call)
+        self.assertIn(f"think_open={sp['[THINK]']}", keys)
+        self.assertIn(f"think_end={sp['[/THINK]']}", keys)
+        evs = [v for k, v in items if k == "event"]
+        self.assertEqual("".join(e.text for e in evs if e.kind == "content"), "Final answer.")
+
+        # Older engine without think_open=1 falls back to _think_nc.
+        eng_old = CapturingEng(gen, {"engine_kind": "nemochonk"})
+        svc_old = Service(eng_old, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        svc_old.think_budget = 16
+        list(svc_old.run(ids, thinking, t, mnew, {}, cancel=threading.Event()))
+        self.assertIn("_think_nc", eng_old.calls[0])
+        self.assertNotIn("_think_open", eng_old.calls[0])
+
+        # _resumed_sampling adjusts _think_open cleanly across slice/resume boundaries.
+        base = {"_think_budget": 10, "_think_soft": 6, "_think_open": sp["[THINK]"], "_think_end": sp["[/THINK]"]}
+        r_before = Service._resumed_sampling(base, [1, 2])
+        self.assertEqual(r_before["_think_open"], sp["[THINK]"])
+        self.assertEqual(r_before["_think_budget"], 10)
+        r_inside = Service._resumed_sampling(base, [1, sp["[THINK]"], 4, 5, 6])
+        self.assertNotIn("_think_open", r_inside)
+        self.assertEqual(r_inside["_think_budget"], 7)
+        self.assertEqual(r_inside["_think_soft"], 3)
+        r_closed = Service._resumed_sampling(base, [sp["[THINK]"], 4, sp["[/THINK]"], 9])
+        self.assertNotIn("_think_open", r_closed)
+        self.assertNotIn("_think_budget", r_closed)
+
 
 if __name__ == "__main__":
     unittest.main()
