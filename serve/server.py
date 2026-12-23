@@ -5986,9 +5986,9 @@ class Service:
         With the loop guard (`guard`, serve/loop_guard.py) every id goes through it and the caller gets only what
         lies before the short tail it holds back (what could still be a loop's repeats, at most HOLD_MAX tokens).  A
         loop restarts the engine the same way, at once and still holding the FIFO: prompt + what is kept (the repeats
-        not sent yet dropped; after a third loop in the thinking, the model's end-of-thinking token too) with a short repetition penalty, which a call
-        of its own ends and the request's own sampling follows; or the answer ends there (LOOP_STOP).  Until then the
-        engine calls and their sampling are the ones without it."""
+        not sent yet dropped; after a third loop in the thinking, the model's end-of-thinking token too). A short
+        penalty ends at its limit or the end of thinking and the request's own sampling follows. A STOP ends the
+        answer there (LOOP_STOP). Until a loop occurs the engine calls and sampling stay unchanged."""
         produced, cur, left, smp = [], list(ids), max_new, sampling
         starts0 = (sampling or {}).get("_starts")       # (the answer's opening, Service.prepare: its first call's)
         segments = []                                   # each slice's DONE (engine.last), summed at the end
@@ -6023,7 +6023,7 @@ class Service:
             gen = self.engine.generate(cur, n_call, smp_call, cancel, embeddings=emb) if emb else \
                 self.engine.generate(cur, n_call, smp_call, cancel)
             slice_s, t0, cut, pausing, claimed = fair_slice_seconds(), None, False, False, False
-            closing = False
+            closing = split_answer = False
             act, got, closed, closed_soft = None, 0, False, True   # loop guard; call tokens; budget close; soft vs hard
             try:
                 for t in gen:
@@ -6060,8 +6060,12 @@ class Service:
                                     closed, closed_soft = True, False
                     if guard is not None:
                         got += 1
+                        # Sampling belongs to the whole engine call. Drain a penalised call at the
+                        # thinking boundary, before it can supply any of the answer.
+                        split_answer = (not closed and guard.in_think and t == guard.think_end
+                                        and len(produced) < guard.until)
                         act = guard.push(t, len(produced)) if not closed else None
-                        if act is not None:
+                        if act is not None or split_answer:
                             break                       # (gen.close(): STOP + drain, still holding the FIFO)
                         while sent < len(produced) - (guard.hold if not closed else 0):
                             sent += 1
@@ -6090,7 +6094,7 @@ class Service:
                 raise
             finally:
                 gen.close()                             # STOP + drain to this slice's DONE, still holding the FIFO
-                if claimed and not (cut and not closed and act is None):
+                if claimed and not (cut and not closed and not split_answer and act is None):
                     self.fifo.unclaim_yield()           # (it ends, or goes on some other way: no place given up)
                 fresh = getattr(self.engine, "last", None)
                 if fresh is not None and fresh is not last0:
@@ -6099,6 +6103,15 @@ class Service:
                     # request needs all its calls, including the DONE drained by gen.close().
                     if closing and len(segments) > 1:
                         self.engine.last = merge_calls(segments)
+            if split_answer and act is None:
+                while sent < len(produced):
+                    sent += 1
+                    yield produced[sent - 1]
+                if len(produced) >= max_new or cancel.is_set() or self.stopping:
+                    break
+                cur, left = list(ids) + produced, max_new - len(produced)
+                smp = self._resumed_sampling(sampling, produced)
+                continue
             if closed:                                  # the budget, at a sentence's or line's end (or hard limit)
                 if nc_cfg is not None:
                     close_id = nc_cfg["end"]
