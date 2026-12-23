@@ -453,5 +453,117 @@ class NoServers(unittest.TestCase):
             httpd.server_close()
 
 
+class MalformedServerResponses(unittest.TestCase):
+    """A misbehaving MCP server (bad JSON-RPC result shapes, bad ids, a closed pipe): the client fails that server or
+    call cleanly instead of raising AttributeError/TypeError or killing a reader thread."""
+
+    def test_result_text_malformed_shapes(self):
+        from serve import mcp
+        self.assertEqual(mcp.result_text("oops"), "oops")
+        self.assertEqual(mcp.result_text({"content": [{"type": "text", "text": "ok"}]}), "ok")
+        for res in ({"content": "not-a-list"},
+                    {"content": [{"type": "resource", "resource": [1]}]},
+                    {"content": [{"type": "image", "data": 123}]},
+                    {"content": [{"type": "unknown", "x": object()}]}):
+            with self.subTest(res=res):
+                self.assertIsInstance(mcp.result_text(res), str)
+
+    def test_mcp_call_non_object_result_is_error_text(self):
+        from serve import mcp
+        hub = mcp.McpHub({"fake": stdio()}, {"timeout_s": 1})
+        server = hub.servers["fake"]
+        server.status, server.tools = "ready", [{"name": "echo", "description": "d", "inputSchema": {}}]
+        server.call = lambda *a, **k: "oops"                 # a malformed transport result
+        hub.routes()
+        r = hub.call("fake__echo", {})
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["text"].startswith("error:"))
+
+    def test_malformed_initialize_or_tools_list_fails_cleanly(self):
+        from serve import mcp
+        from unittest import mock
+
+        class Fake:
+            def __init__(self, replies):
+                self.replies, self.protocol, self.closed = iter(replies), None, False
+
+            def start(self):
+                pass
+
+            def request(self, method, params, timeout, cancel=None):
+                return next(self.replies)
+
+            def notify(self, *a, **k):
+                pass
+
+            def close(self):
+                self.closed = True
+
+            def alive(self):
+                return True
+
+        good = {"protocolVersion": mcp.PROTOCOL, "serverInfo": {"name": "x"}}
+        for name, replies, want in (
+                ("init string", ["oops"], False),
+                ("init list", [[]], False),
+                ("tools string", [good, "oops"], False),
+                ("tools field", [good, {"tools": 5}], False),
+                ("cursor list", [good, {"tools": [], "nextCursor": []}], False),
+                ("serverInfo list", [{"protocolVersion": mcp.PROTOCOL, "serverInfo": []}, {"tools": []}], True)):
+            with self.subTest(name=name):
+                fake = Fake(replies)
+                with mock.patch.object(mcp, "HttpTransport", lambda *a, **k: fake):
+                    s = mcp.McpServer("bad", {"url": "http://example.invalid/mcp"}, {**mcp.DEFAULTS})
+                    self.assertEqual(s.start(), want)
+                    if want:
+                        self.assertEqual((s.status, s.info.get("name")), ("ready", None))
+                    else:
+                        self.assertEqual(s.status, "failed")
+                        self.assertTrue(s.error)
+
+    def test_stdio_malformed_id_does_not_kill_reader(self):
+        import io
+        from serve import mcp
+
+        class Proc:
+            def __init__(self):
+                self.stdout = io.BytesIO(b'{"jsonrpc":"2.0","id":[],"result":{}}\n'
+                                         b'{"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n')
+                self.stderr = io.BytesIO(b"")
+
+            def poll(self):
+                return None
+
+        t = mcp.StdioTransport("bad", {"command": "x"})
+        t.proc = Proc()
+        slot = mcp._Slot()
+        t.pending[1] = slot
+        t._read()
+        self.assertEqual(slot.msg, {"jsonrpc": "2.0", "id": 1, "result": {"ok": True}})
+        self.assertTrue(slot.done.is_set())
+
+    def test_stdio_send_failure_clears_pending(self):
+        from serve import mcp
+
+        class Stdin:
+            def write(self, data):
+                raise OSError("closed")
+
+            def flush(self):
+                pass
+
+        class Proc:
+            stdin = Stdin()
+
+            def poll(self):
+                return None
+
+        t = mcp.StdioTransport("dead", {"command": "x"})
+        t.proc = Proc()
+        with self.assertRaises(mcp.McpError):
+            t.request("tools/list", {}, 0.5)
+        self.assertEqual(t.pending, {})
+
+
 if __name__ == "__main__":
     unittest.main()
