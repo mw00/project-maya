@@ -82,6 +82,10 @@ struct Seal4SlotTab {
     int32_t *       sealed_until[kSealMaxSlots];
     int64_t         ring_blocks[kSealMaxSlots];
     int64_t         pos[kSealMaxSlots];  // sequence position of row t (for append & attention n_vis = pos+1)
+    // Several rows of one sequence next to each other (a token and its drafts, 16 at most: the seal lag keeps every
+    // block a dropped draft could be in unsealed): how many of them follow row t. 0: a plain step.
+    int32_t         more[kSealMaxSlots];
+    int32_t         sealed_prev[kSealMaxSlots];  // written by the append: *sealed_until before it
 };
 
 // Carve sink/ring/sealed_until from `aux_base` (must be 16B-aligned and >= seal4_aux_bytes(nkv, hd)).
@@ -108,8 +112,12 @@ void seal4_append_slots(const Seal4SlotTab & tab, const float * k, const float *
                         int nkv, int hd, void * stream);
 
 // Graph-safe multi-slot batched append: reads Seal4SlotTab from device memory `tab_d`.
-void seal4_append_slots_dev(const Seal4SlotTab * tab_d, int n_slots, const float * k, const float * v,
+void seal4_append_slots_dev(Seal4SlotTab * tab_d, int n_slots, const float * k, const float * v,
                             int nkv, int hd, void * stream);
+
+// After an append whose row `row` began several rows of one sequence, of which only the first `keep` stay: takes back
+// the sealing the dropped rows caused (the FP16 ring still has those tokens). tabs: one table per layer.
+void seal4_cut_slots_dev(const Seal4SlotTab * tabs, int n_layers, int row, int keep, void * stream);
 
 // Fused Seal4 MQA/GQA sparse/dense attention for hd == 256, nkv == 1 (NemoChonk geometry).
 // `sel_ids`: [T, topk] when do_sel == true, else nullptr (attends [0, pos0 + t + 1)).

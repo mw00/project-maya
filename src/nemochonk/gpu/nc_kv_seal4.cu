@@ -72,6 +72,12 @@ __device__ __forceinline__ uint32_t quant_lloyd4(float z) {
     return static_cast<uint32_t>(lo);
 }
 
+// Where a sequence of end_pos tokens is sealed up to.
+__device__ __forceinline__ int64_t seal_target(int64_t end_pos) {
+    return (end_pos - kSealLagToks < kSealSinkToks) ? int64_t(kSealSinkToks)
+                                                    : ((end_pos - kSealLagToks) & ~int64_t(kSealBlockToks - 1));
+}
+
 __device__ __forceinline__ int64_t seal_ring_lo_blk(int64_t n_stored_pos, int64_t ring_blocks) {
     if (ring_blocks <= 0) { return 0; }
     const int64_t stored_blks = (n_stored_pos + kSealBlockToks - 1) / kSealBlockToks;
@@ -521,22 +527,32 @@ __global__ void __launch_bounds__(512)
 k_nc_seal4_slots_encode_dev(const Seal4SlotTab * tab_d, int nkv, int hd) {
     const Seal4SlotTab & tab = *tab_d;
     const int s = static_cast<int>(blockIdx.z);
+    if (tab.more[s] > 0) { return; }  // the sequence's last row seals for all of them
     seal4_dev_encode_body(tab.k_seal[s], tab.v_seal[s], tab.host_k_seal[s], tab.host_v_seal[s],
                           tab.ring_blocks[s], tab.k_ring[s], tab.v_ring[s],
                           tab.sealed_until[s], tab.pos[s], 1, nkv, hd);
 }
 
-__global__ void k_nc_seal4_slots_advance_dev(const Seal4SlotTab * tab_d) {
-    const Seal4SlotTab & tab = *tab_d;
+__global__ void k_nc_seal4_slots_advance_dev(Seal4SlotTab * tab_d) {
+    Seal4SlotTab & tab = *tab_d;
     const int s = static_cast<int>(threadIdx.x);
-    if (s >= tab.n_slots) { return; }
-    const int64_t end_pos = tab.pos[s] + 1;
-    const int64_t target = (end_pos - kSealLagToks < kSealSinkToks)
-                               ? int64_t(kSealSinkToks)
-                               : ((end_pos - kSealLagToks) & ~int64_t(kSealBlockToks - 1));
-    const int64_t cur = static_cast<int64_t>(*tab.sealed_until[s]);
-    const int64_t next = (target < cur + 2 * kSealBlockToks) ? target : (cur + 2 * kSealBlockToks);
-    if (next > cur) { *tab.sealed_until[s] = static_cast<int32_t>(next); }
+    const int64_t cur = s < tab.n_slots ? static_cast<int64_t>(*tab.sealed_until[s]) : 0;
+    if (s < tab.n_slots) { tab.sealed_prev[s] = static_cast<int32_t>(cur); }
+    __syncthreads();
+    if (s < tab.n_slots && tab.more[s] <= 0) {
+        const int64_t target = seal_target(tab.pos[s] + 1);
+        const int64_t next = (target < cur + 2 * kSealBlockToks) ? target : (cur + 2 * kSealBlockToks);
+        if (next > cur) { *tab.sealed_until[s] = static_cast<int32_t>(next); }
+    }
+}
+
+__global__ void k_nc_seal4_slots_cut(const Seal4SlotTab * tabs, int n_layers, int row, int keep) {
+    const int il = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (il >= n_layers) { return; }
+    const Seal4SlotTab & tab = tabs[il];
+    const int64_t own = seal_target(tab.pos[row] + keep);
+    const int64_t lim = own > tab.sealed_prev[row] ? own : static_cast<int64_t>(tab.sealed_prev[row]);
+    if (lim < *tab.sealed_until[row]) { *tab.sealed_until[row] = static_cast<int32_t>(lim); }
 }
 
 // GQA/MQA-grouped Seal4 FlashDecoding attention kernel for hd == 256.
@@ -575,8 +591,15 @@ k_nc_seal4_attn_256(const Seal4SlotTab tab, const float * __restrict__ q_all, co
     const int64_t n_kv = multi_slot
                              ? (tb.pos[s] + 1)
                              : ((d_pos0 ? *d_pos0 : pos0_imm) + static_cast<int64_t>(pos_offset + t + 1));
-    const int64_t ring_lo = seal_ring_lo_blk(n_kv, ring_blocks);
-    const int su = *sealed_until;
+    // Of several rows of one sequence, each reads what it would alone: the block ring is where the last row put it, and
+    // a block that row sealed too early for this one is still in the FP16 ring.
+    const int64_t ring_lo = seal_ring_lo_blk(n_kv + (tab_d ? tb.more[s] : 0), ring_blocks);
+    int su = *sealed_until;
+    if (tab_d && tb.more[s] > 0) {
+        const int64_t own = seal_target(n_kv);
+        const int64_t lim = own > tb.sealed_prev[s] ? own : static_cast<int64_t>(tb.sealed_prev[s]);
+        if (lim < su) { su = static_cast<int>(lim); }
+    }
 
     const bool use_sel_row = (sel_ids != nullptr) && (multi_slot ? (n_kv > topk) : do_sel);
     const int width = use_sel_row ? topk : static_cast<int>(n_kv);
@@ -1004,7 +1027,7 @@ void seal4_append_slots(const Seal4SlotTab & tab, const float * k, const float *
     k_nc_seal4_slots_advance<<<1, static_cast<unsigned>(std::max(32, tab.n_slots)), 0, cs>>>(tab);
 }
 
-void seal4_append_slots_dev(const Seal4SlotTab * tab_d, int n_slots, const float * k, const float * v,
+void seal4_append_slots_dev(Seal4SlotTab * tab_d, int n_slots, const float * k, const float * v,
                             int nkv, int hd, void * stream) {
     if (n_slots <= 0 || !tab_d) { return; }
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
@@ -1015,6 +1038,12 @@ void seal4_append_slots_dev(const Seal4SlotTab * tab_d, int n_slots, const float
     const dim3 egrid(2u, static_cast<unsigned>(nkv * nhalf * 2), static_cast<unsigned>(n_slots));
     k_nc_seal4_slots_encode_dev<<<egrid, 512, 0, cs>>>(tab_d, nkv, hd);
     k_nc_seal4_slots_advance_dev<<<1, static_cast<unsigned>(std::max(32, n_slots)), 0, cs>>>(tab_d);
+}
+
+void seal4_cut_slots_dev(const Seal4SlotTab * tabs, int n_layers, int row, int keep, void * stream) {
+    if (n_layers <= 0 || !tabs) { return; }
+    k_nc_seal4_slots_cut<<<static_cast<unsigned>((n_layers + 31) / 32), 32, 0, static_cast<cudaStream_t>(stream)>>>(
+        tabs, n_layers, row, keep);
 }
 
 void seal4_attn_256(const Seal4State & st, const float * q_all, const int32_t * sel_ids,

@@ -415,9 +415,24 @@ class spec_decoder {
         logits_mode          logits        = logits_mode::last;
         bool                 verify_window = false;
     };
-    const plan & prepare();
+    const plan & prepare() { return prepare_round(false); }
     void         finish(const std::vector<float> & rows);
     void         round();
+
+    // The same two halves for a step several requests share (step_input::more). prepare_shared() proposes all the
+    // drafts it has, without asking whether they pay: the caller knows the step's other rows, and cuts them with
+    // keep_drafts(). draft_odds(): how likely each further draft is to stand. finish_shared(): n_done inputs ran, their
+    // rows are in the first of argmax (n_done ids), nucs (n_done lists, all ok) and rows that is not empty.
+    const plan & prepare_shared() { return prepare_round(true); }
+    const plan & plan_now() const { return plan_; }
+    size_t       drafts() const { return prop_.tokens.size(); }
+    double       draft_odds() const;
+    void         keep_drafts(size_t k);
+    void         finish_shared(size_t n_done, const std::vector<int32_t> & argmax, const std::vector<top_nucleus> & nucs,
+                               const std::vector<float> & rows, double ms);
+    // What finish_shared() can read instead of whole rows.
+    bool         reads_argmax() const;
+    bool         reads_nucleus() const;
 
     // After the last round, also after a halt: brings the sequence to the prompt and everything written but the
     // last token, and frees the restore point. Not after an exception: abandon() then frees what it can.
@@ -431,6 +446,7 @@ class spec_decoder {
     bool                drafting() const { return dp_.on(); }
 
   private:
+    const plan & prepare_round(bool shared);
     bool   consume(const float * row, int64_t at);
     bool   consume_argmax(int32_t tok, int64_t at);
     void   finish_argmax(const std::vector<int32_t> & ids);
@@ -487,6 +503,8 @@ class spec_decoder {
     int32_t              last_draft_steps_ = 0;
     double               last_draft_ms_    = 0.0;
     double               last_verify_ms_   = 0.0;
+    double               odds_ok_          = 0.0;  // this request's own drafts of late: the ones that stood,
+    double               odds_bad_         = 0.0;  // and the rounds one did not
 
     mtp_drafter                     mtp_;
     std::unique_ptr<lookup_drafter> lookup_;

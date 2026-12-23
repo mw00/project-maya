@@ -73,6 +73,7 @@ struct backend_info {
     bool        embd_input         = false;  // append() takes embedding rows (pictures)
     bool        mtp                = false;  // draft() works
     int32_t     verify_window      = 0;      // max inputs of one on-device verify-window append (0: none)
+    int32_t     step_rows          = 0;      // max inputs of one step_batch() that has drafts (step_input::more; 0: none)
     bool        fast_greedy_argmax = false;  // append() can return exact greedy argmax IDs without copying full logits
     int64_t     preferred_prefill_chunk = 0; // optional larger prefill chunk requested by backend (0: use default)
 };
@@ -219,6 +220,12 @@ struct step_input {
     int32_t              nucleus_top_k = 0;
     float                nucleus_top_p = 1.0f;
     float                nucleus_min_p = 0.0f;
+    // Optional: n_more drafts that follow `token` in the same step, a row each (with backend_info::step_rows > 0).
+    // *n_done says how many inputs ran: all 1 + n_more, or only `token`. nucleus_out and argmax_out then point to an
+    // entry per row, and logits_out gets all the rows or none. After more than one: window_keep() before the next call.
+    const int32_t *      more       = nullptr;
+    int32_t              n_more     = 0;
+    int32_t *            n_done     = nullptr;
     int32_t *            argmax_out = nullptr; // optional: if set for all slots in a TP step_batch, GPU argmax skips logits D2H (-2 on non-finite)
     bool                 cvec       = false;   // this entry's input runs with the loaded control vector
     bool                 ablate     = false;   // ... with the refusal direction projected out (append_options::ablate):
@@ -314,6 +321,9 @@ class backend {
             ao.logits_out = s.logits_out;
             ao.cvec       = s.cvec;
             ao.ablate     = s.ablate;
+            if (s.n_done != nullptr) {
+                *s.n_done = 1;
+            }
             std::vector<top_nucleus> nuc;
             if (s.nucleus_out != nullptr) {
                 ao.want_nucleus  = true;

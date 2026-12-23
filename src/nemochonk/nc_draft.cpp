@@ -1221,6 +1221,8 @@ void spec_decoder::record_round(size_t k, size_t kept) {
         }
     }
     if (k > 0) {
+        odds_ok_  = 0.9 * odds_ok_ + (double) kept;
+        odds_bad_ = 0.9 * odds_bad_ + (kept < k ? 1.0 : 0.0);
         if (adaptive_) {
             n_cur_ = kept == k ? std::min<int32_t>(SPEC_MAX - 1, std::max<int32_t>(2, (int32_t) k + 2))
                                : std::max<int32_t>(1, (int32_t) kept + 1);
@@ -1228,7 +1230,11 @@ void spec_decoder::record_round(size_t k, size_t kept) {
             n_cur_ = kept == k ? std::min<int32_t>(SPEC_MAX - 1, n_cur_ * 2)
                                : std::max<int32_t>(1, (int32_t) kept + 1);
         }
-    } else if (adaptive_ && last_draft_steps_ > 0) {
+    } else if (odds_ok_ + odds_bad_ > 0.0) {
+        odds_ok_ *= 0.99;  // drafts that did not pay get another try in time
+        odds_bad_ *= 0.99;
+    }
+    if (k == 0 && adaptive_ && last_draft_steps_ > 0) {
         n_cur_ = 1;  // MTP step 0 failed p_min: stay tight on the next round
     }
 }
@@ -1403,7 +1409,51 @@ void spec_decoder::flush_carry() {
     }
 }
 
-const spec_decoder::plan & spec_decoder::prepare() {
+// The match length's odds over all requests, and this request's own drafts of late.
+double spec_decoder::draft_odds() const {
+    constexpr double prior = 4.0;
+    const double     q     = src_ == draft_source::lookup ? pol_->lookup_rate(last_match_) : 0.5;
+    return (odds_ok_ + prior * q) / (odds_ok_ + odds_bad_ + prior);
+}
+
+void spec_decoder::keep_drafts(size_t k) {
+    if (k >= prop_.tokens.size()) {
+        return;
+    }
+    prop_.resize_to(k, n_vocab_);
+    plan_.input.resize(base_ + 1 + k);
+    if (k == 0) {
+        src_                = draft_source::none;
+        plan_.logits        = logits_mode::last;
+        plan_.verify_window = false;
+    }
+}
+
+bool spec_decoder::reads_argmax() const {
+    return s_.smp->plain_greedy() && !s_.want_lp && !s_.shape;
+}
+
+bool spec_decoder::reads_nucleus() const {
+    return !s_.want_lp && !s_.shape && s_.smp->nucleus_eligible();
+}
+
+void spec_decoder::finish_shared(size_t n_done, const std::vector<int32_t> & argmax, const std::vector<top_nucleus> & nucs,
+                                 const std::vector<float> & rows, double ms) {
+    if (n_done < base_ + 1 || n_done > plan_.input.size()) {
+        throw error(strf("the backend ran %zu of %zu inputs", n_done, plan_.input.size()));
+    }
+    keep_drafts(n_done - base_ - 1);
+    st_.verify_ms += ms;
+    if (!argmax.empty()) {
+        finish_argmax(argmax);
+    } else if (!nucs.empty()) {
+        finish_nucleus(nucs);
+    } else {
+        finish(rows);
+    }
+}
+
+const spec_decoder::plan & spec_decoder::prepare_round(bool shared) {
     // STAT can fire mid-verification, before the current token is counted. Report completed rounds only.
     if (s_.stat_every > 0 && eff_window_ > 1) {
         stat_kept_    = st_.kept_all();
@@ -1420,8 +1470,12 @@ const spec_decoder::plan & spec_decoder::prepare() {
     if (done_) {
         throw error("decode: the request has ended");
     }
+    const int32_t step_rows = s_.be->info().step_rows;
+    if (shared) {
+        flush_carry();  // the shared step takes the pending token and its drafts only
+    }
     const int64_t room = s_.max_new - n_gen_ - 1;  // tokens the drafts' rows could still write
-    int32_t       hard_max = eff_window_ > 1 ? (int32_t) std::min<int64_t>(eff_window_ - 1, room) : 0;
+    int32_t       hard_max = eff_window_ > 1 ? (int32_t) std::min<int64_t>((shared ? std::min(SPEC_MAX, step_rows) : eff_window_) - 1, room) : 0;
     if (hard_max > 0 && s_.sync_every > 0) {  // the round may hold up to the next multiple, not past it
         const int64_t held = (int64_t) (s_.live->size() - live0_);
         const int64_t next = (held / s_.sync_every + 1) * s_.sync_every;
@@ -1431,8 +1485,8 @@ const spec_decoder::plan & spec_decoder::prepare() {
     // Legacy mode (and sampled MTP with q, which must stay seed-deterministic independent of wall-clock jitter)
     // caps drafts at n_cur_; greedy adaptive policy opens up to hard_max and sizes each round from measured
     // draft_ms / verify_ms and acceptance rates.
-    const bool    use_pol = adaptive_ && pol_ != nullptr && !q_smp_;
-    const int32_t n       = use_pol
+    const bool    use_pol = adaptive_ && pol_ != nullptr && !q_smp_ && !shared;
+    const int32_t n       = use_pol || shared
                                 ? hard_max
                                 : std::min<int32_t>(hard_max, std::max(n_cur_, dp_.n_min));
     if (n >= 1) {
@@ -1477,7 +1531,9 @@ const spec_decoder::plan & spec_decoder::prepare() {
                 cut(lk_, adaptive_ || dp_.lookup_trust);
                 have_lk     = !lk_.tokens.empty();
                 last_match_ = lookup_->last_match();
-                if (have_lk && use_pol) {
+                if (have_lk && shared) {
+                    lk_take = std::min<int>(hard_max, (int) lk_.tokens.size());
+                } else if (have_lk && use_pol) {
                     lk_take = pol_->choose_lookup(n, (int) lk_.tokens.size(), last_match_, dp_.mtp, dp_.lookup_trust);
                 } else if (have_lk && adaptive_ && q_smp_) {
                     // Seed-deterministic lookup gate for sampled MTP: take strong matches (>= 4 tokens; >= 6 uses full
@@ -1592,7 +1648,7 @@ const spec_decoder::plan & spec_decoder::prepare() {
     } else {
         plan_.logits = logits_mode::all;
         const int32_t vw    = s_.be->info().verify_window;
-        plan_.verify_window = s_.allow_verify_window && vw >= 2 && plan_.input.size() >= 2 && plan_.input.size() <= (size_t) vw;
+        plan_.verify_window = shared || (s_.allow_verify_window && vw >= 2 && plan_.input.size() >= 2 && plan_.input.size() <= (size_t) vw);
         if (plan_.verify_window) {
             rp_drop();
         } else if (rp_.id < 0 || rp_.pos != (int64_t) s_.live->size()) {

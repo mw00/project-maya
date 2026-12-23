@@ -1442,6 +1442,9 @@ struct serve_session::impl {
         // for the DONE / DP lines. Null unless par_draft_on and the request drafts; the 1-token batched step then
         // remains the path, unchanged.
         std::unique_ptr<spec_decoder> dec;
+        std::vector<top_nucleus> dec_nucs;     // its rows of a step it shares with other slots (multi_decode_phase)
+        std::vector<int32_t>     dec_ids;
+        int32_t                  dec_rows = 0;
         std::vector<int32_t>          dec_live;  // the inputs dec's sequence holds (dec keeps it true, as gen()'s live)
         draft_stats                   dst;
         backend_counters              stat_prev, stat_base;  // STAT's tier keys (the single path's stat state)
@@ -2763,7 +2766,8 @@ struct serve_session::impl {
             ds.want_lp             = s.want_lp;
             ds.cvec                = s.cvec_on;
             ds.ablate              = s.ablate_on;
-            ds.allow_verify_window = (std::getenv("MAYA_NC_BATCH_MTP") != nullptr &&
+            ds.allow_verify_window = be.info().step_rows > 0 ||
+                                     (std::getenv("MAYA_NC_BATCH_MTP") != nullptr &&
                                       std::strcmp(std::getenv("MAYA_NC_BATCH_MTP"), "0") == 0);
             ds.max_new             = s.r.max_new;
             ds.prompt              = s.r.ids.data();
@@ -3172,6 +3176,82 @@ struct serve_session::impl {
         }
     }
 
+    // What a shared decode step takes by its rows (ms, a line fitted to the steps so far, the old ones fading): how
+    // many drafts pay depends on how many conversations write, on their length and on the card.
+    struct step_cost {
+        double n = 0.0, r = 0.0, rr = 0.0, t = 0.0, rt = 0.0;
+        uint64_t seen[65] = {};
+        double ms(int rows) const {
+            const double det = n * rr - r * r;
+            double       b   = det > 1e-6 * n * n ? (n * rt - r * t) / det : 0.0;
+            if (n < 8.0 || !(b > 0.0)) { b = n > 0.0 ? 0.15 * (t / n) : 0.15; }
+            const double a = n > 0.0 ? std::max(0.0, (t - b * r) / n) : 1.0;
+            return a + b * (double) rows;
+        }
+        void add(int rows, double x) {
+            if (rows < 1 || rows > 64 || seen[rows]++ == 0) { return; }  // (the first step of a size builds its graph)
+            if (n >= 8.0 && x > 4.0 * ms(rows)) { return; }
+            constexpr double keep = 0.99;
+            n = keep * n + 1.0; r = keep * r + rows; rr = keep * rr + (double) rows * rows;
+            t = keep * t + x;   rt = keep * rt + rows * x;
+        }
+    };
+    step_cost cost;
+
+    // MAYA_NC_DRAFT_LOG=1: a line on stderr every 256 shared steps
+    struct draft_log {
+        uint64_t steps = 0, writers = 0, rows = 0, offered = 0, kept = 0;
+        double   ms = 0.0;
+    } dlog;
+
+    // Cuts the drafts of the slots in one step to those that pay. A row makes the step longer for every conversation in
+    // it, so what counts is each one's own speed: the drafts taken are the ones with the largest sum of the logarithms
+    // of the conversations' tokens a second (proportional fairness: a draft goes in when the factor its conversation
+    // gains is more than what all of them lose). Alone, that is the fastest step; the more write, the surer a draft
+    // has to be.
+    void share_drafts(const std::vector<mslot *> & v, int n_plain) {
+        const double        writers = (double) (v.size() + (size_t) n_plain);
+        std::vector<double> odds(v.size()), gain(v.size()), tokens(v.size(), 1.0);
+        std::vector<size_t> take(v.size(), 0), best_take = take;
+        for (size_t i = 0; i < v.size(); ++i) { gain[i] = odds[i] = v[i]->dec->drafts() > 0 ? v[i]->dec->draft_odds() : 0.0; }
+        int    rows = (int) writers, wins = 0;
+        double sum = 0.0, best_sum = 0.015;  // (a gain under 1.5% is not worth a rollback)
+        const double t0 = cost.ms(rows);
+        while (rows < be.info().step_rows) {
+            size_t at = v.size();
+            double up = 0.0;
+            for (size_t i = 0; i < v.size(); ++i) {
+                if (take[i] >= v[i]->dec->drafts() || (take[i] == 0 && wins >= be.info().verify_window)) { continue; }
+                const double x = std::log1p(gain[i] / tokens[i]);
+                if (x > up) { up = x; at = i; }
+            }
+            if (at == v.size()) { break; }
+            sum += up;
+            tokens[at] += gain[at];
+            gain[at] *= odds[at];
+            wins += take[at]++ == 0;
+            ++rows;
+            const double net = sum - writers * std::log(cost.ms(rows) / t0);
+            if (net > best_sum) { best_sum = net; best_take = take; }
+        }
+        for (size_t i = 0; i < v.size(); ++i) { v[i]->dec->keep_drafts(best_take[i]); }
+    }
+
+    // After a drafting slot's round: its count, and its end.
+    void par_draft_after(mslot & s) {
+        s.n_gen = s.dec->generated();
+        if (!s.dec->done()) { return; }
+        s.dec->settle();
+        s.dst = s.dec->stats();
+        if (s.dec->halt_code() != 0) {
+            s.stopped_by = halted_rid(s.rid);
+            s.finish     = "cancel";
+        } else {
+            s.finish = s.dec->finish_word();
+        }
+        slot_end(s);
+    }
+
     // The decode phase of a turn: the held tokens in one batched step, then a token each. The batch
     // is never split - only prefill is sliced (see multi_prompt_phase). wd_req names the batch's
     // first owner during step_batch, then each fresh slot as its token is picked.
@@ -3188,7 +3268,21 @@ struct serve_session::impl {
         }
         static const bool batch_mtp_on = (std::getenv("MAYA_NC_BATCH_MTP") == nullptr ||
                                           std::strcmp(std::getenv("MAYA_NC_BATCH_MTP"), "0") != 0);
-        if (batch_mtp_on && draft_ready.size() >= 2) {
+        // A backend that takes drafts in its batched step (backend_info::step_rows): all slots, drafting or not, in one.
+        const bool shared = be.info().step_rows > 0;
+        std::vector<mslot *> drafting;
+        if (shared) {
+            for (mslot * sp : draft_ready) {
+                mslot & s = *sp;
+                if (!s.dec) {
+                    run_step(s, [&] { par_draft_step(s); });  // the prompt's row: the first token
+                    continue;
+                }
+                bool ok = false;
+                run_step(s, [&] { (void) s.dec->prepare_shared(); ok = true; });
+                if (ok) { drafting.push_back(&s); }
+            }
+        } else if (batch_mtp_on && draft_ready.size() >= 2) {
             std::vector<mslot *>            batch_slots;
             std::vector<prefill_span_input> spans;
             batch_slots.reserve(draft_ready.size());
@@ -3235,18 +3329,7 @@ struct serve_session::impl {
                     if (s.rid < 0 || !s.dec) { continue; }
                     run_step(s, [&] {
                         s.dec->finish(s.logits);
-                        s.n_gen = s.dec->generated();
-                        if (s.dec->done()) {
-                            s.dec->settle();
-                            s.dst = s.dec->stats();
-                            if (s.dec->halt_code() != 0) {
-                                s.stopped_by = halted_rid(s.rid);
-                                s.finish     = "cancel";
-                            } else {
-                                s.finish = s.dec->finish_word();
-                            }
-                            slot_end(s);
-                        }
+                        par_draft_after(s);
                     });
                 }
             }
@@ -3293,9 +3376,43 @@ struct serve_session::impl {
                 owners.push_back(&s);
             }
         }
+        if (!drafting.empty()) {
+            share_drafts(drafting, (int) owners.size());
+            for (mslot * sp : drafting) {
+                mslot &    s  = *sp;
+                const auto & in = s.dec->plan_now().input;
+                s.dec_nucs.clear();
+                s.dec_ids.clear();
+                step_input si;
+                si.seq        = -1;
+                run_step(s, [&] { si.seq = s.cv->seq(); });
+                if (si.seq < 0 || !s.dec) { continue; }
+                si.token      = in[0];
+                si.more       = in.data() + 1;
+                si.n_more     = (int32_t) in.size() - 1;
+                si.n_done     = &s.dec_rows;
+                si.logits_out = &s.logits;
+                si.cvec       = s.cvec_on;
+                si.ablate     = s.ablate_on;
+                if (s.dec->reads_argmax()) {
+                    s.dec_ids.assign(in.size(), -1);
+                    si.argmax_out = s.dec_ids.data();
+                } else if (step_nucleus_on() && s.dec->reads_nucleus()) {
+                    s.dec_nucs.resize(in.size());
+                    for (top_nucleus & x : s.dec_nucs) { x.ok = false; }
+                    si.nucleus_out   = s.dec_nucs.data();
+                    si.nucleus_top_k = s.r.sp.top_k;
+                    si.nucleus_top_p = s.r.sp.top_p;
+                    si.nucleus_min_p = s.r.sp.min_p;
+                }
+                items.push_back(si);
+                owners.push_back(&s);
+            }
+        }
         if (!items.empty()) {
             wd_req.store(owners[0]->rid);
             std::string why;
+            const auto t0 = std::chrono::steady_clock::now();
             try {
                 be.step_batch(items);
             } catch (const std::exception & e) {
@@ -3308,8 +3425,43 @@ struct serve_session::impl {
                     slot_error(*s, why);  // the sequences it worked on are unknown: cleared
                 }
             } else {
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                int          rows = 0;
+                for (const step_input & si : items) { rows += si.n_done != nullptr ? *si.n_done : 1; }
+                if (shared) {
+                    cost.add(rows, ms);
+                    static const bool log = env_sched_flag("MAYA_NC_DRAFT_LOG");
+                    dlog.writers += items.size();
+                    dlog.rows += (uint64_t) rows;
+                    dlog.ms += ms;
+                    if (++dlog.steps == 256) {
+                        if (log) {
+                            std::fprintf(stderr, "drafts: 256 steps, %.1f writers, %.1f rows, %.1f ms a step; %llu of %llu stood; "
+                                                 "a step of 1/4/8/16 rows: %.1f/%.1f/%.1f/%.1f ms\n",
+                                         (double) dlog.writers / 256.0, (double) dlog.rows / 256.0, dlog.ms / 256.0,
+                                         (unsigned long long) dlog.kept, (unsigned long long) dlog.offered, cost.ms(1),
+                                         cost.ms(4), cost.ms(8), cost.ms(16));
+                        }
+                        dlog = draft_log();
+                    }
+                }
                 for (size_t i = 0; i < items.size(); ++i) {
                     mslot & s = *owners[i];
+                    if (s.dec) {
+                        const size_t n = (size_t) s.dec_rows;
+                        s.dec_nucs.resize(std::min(n, s.dec_nucs.size()));
+                        s.dec_ids.resize(std::min(n, s.dec_ids.size()));
+                        for (const top_nucleus & x : s.dec_nucs) { if (!x.ok) { s.dec_nucs.clear(); break; } }
+                        for (int32_t x : s.dec_ids) { if (x == -1) { s.dec_ids.clear(); break; } }  // (-2: not finite)
+                        run_step(s, [&] {
+                            const uint64_t k0 = s.dec->stats().kept_all();
+                            s.dec->finish_shared(n, s.dec_ids, s.dec_nucs, s.logits, ms);
+                            dlog.offered += n - 1;
+                            dlog.kept += s.dec->stats().kept_all() - k0;
+                            par_draft_after(s);
+                        });
+                        continue;
+                    }
                     try {
                         s.cv->written(s.pending);  // the token is in the sequence now
                     } catch (const std::exception & e) {

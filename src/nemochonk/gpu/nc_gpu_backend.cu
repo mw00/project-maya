@@ -7145,42 +7145,66 @@ constexpr int kBatchSlotMax = 64;
 struct BatchGdpTab {
     float * conv_hist[kBatchSlotMax];
     float * s[kBatchSlotMax];
+    // A window is several consecutive rows of one sequence (a token and its drafts). n: the rows from this one on, on
+    // the window's first row; 0 on its other rows; 1 on a plain step. With hist0/s0 set, the state before the window
+    // is copied there and the rows' inputs go to `win`, so that gdp_window_*_kernel can redo the first rows only.
+    int32_t       n[kBatchSlotMax];
+    float *       hist0[kBatchSlotMax];
+    float *       s0[kBatchSlotMax];
+    float *       win;         // win_stride floats a row: raw channels, convolved channels, decay (G), beta (3 G)
+    int32_t       win_stride;
+    const float * ssm_a;
+    const float * dt_bias;
 };
 
-// gdp_conv_batch_kernel for B independent slots: grid (ceil(channels/256), B); slot = blockIdx.y does one conv step
-// on its own conv_hist row (identical arithmetic to gdp_conv_batch_kernel at T == 1).
+// gdp_conv_batch_kernel for B independent slots: grid (ceil(channels/256), B); slot = blockIdx.y does its sequence's
+// rows (one, or a window) on its own conv_hist row (identical arithmetic to gdp_conv_batch_kernel).
 __global__ void gdp_conv_slots_kernel(const float * __restrict__ qkv, const float * __restrict__ conv_w,
                                       const BatchGdpTab * __restrict__ tab, float * __restrict__ conv_out,
                                       int channels, int B) {
     (void) B;
     const int slot = (int) blockIdx.y;
     const int c    = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
-    if (c >= channels) { return; }
+    const int n    = tab->n[slot];
+    if (c >= channels || n <= 0) { return; }
     float *       hist = tab->conv_hist[slot];
     const float * w    = conv_w + (size_t) c * 4u;
-    const float   h0   = hist[c];
-    const float   h1   = hist[channels + c];
-    const float   h2   = hist[2 * channels + c];
-    const float   x    = qkv[(size_t) slot * (size_t) channels + c];
-    const float   y    = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * x;
-    conv_out[(size_t) slot * (size_t) channels + c] = y / (1.0f + __expf(-y));
-    hist[c]                = h1;
-    hist[channels + c]     = h2;
-    hist[2 * channels + c] = x;
+    float         h0   = hist[c];
+    float         h1   = hist[channels + c];
+    float         h2   = hist[2 * channels + c];
+    float *       old  = tab->hist0[slot];
+    if (old != nullptr) {
+        old[c]                = h0;
+        old[channels + c]     = h1;
+        old[2 * channels + c] = h2;
+    }
+    for (int j = 0; j < n; ++j) {
+        const size_t row = (size_t) (slot + j);
+        const float  x   = qkv[row * (size_t) channels + c];
+        const float  y   = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * x;
+        const float  o   = y / (1.0f + __expf(-y));
+        conv_out[row * (size_t) channels + c] = o;
+        if (old != nullptr) {
+            float * wr = tab->win + row * (size_t) tab->win_stride;
+            wr[c]            = x;
+            wr[channels + c] = o;
+        }
+        h0 = h1;
+        h1 = h2;
+        h2 = x;
+    }
+    hist[c]                = h0;
+    hist[channels + c]     = h1;
+    hist[2 * channels + c] = h2;
 }
 
-// gdp_step_reg_batch_kernel (generic tile path) for B independent slots: grid (G, B * n_tile), K == 128, Vh <= 64.
-// Each block handles one (head, slot) tile for exactly one recurrent step on that slot's own state row.
-__global__ void gdp_step_reg_slots_kernel(const float * __restrict__ conv, const float * __restrict__ decay_log,
-                                          const float * __restrict__ beta_log, const float * __restrict__ ssm_a,
-                                          const float * __restrict__ dt_bias,
-                                          const BatchGdpTab * __restrict__ tab, float * __restrict__ o, int G, int Vh,
-                                          int B, int ch, int n_tile) {
-    (void) B;
-    __shared__ float qn[128], kn[128], red[8];
-    const int head   = (int) blockIdx.x;
-    const int slot   = (int) blockIdx.y / n_tile;
-    const int tile   = (int) blockIdx.y % n_tile;
+// n recurrent steps of one (head, tile) of one sequence: state s_in -> s_out, row j's inputs at conv + j * conv_st,
+// decay + j * dec_st and beta + j * beta_st, its output (o != nullptr) at o + j * o_st. K == 128, Vh <= 64, 256 threads.
+__device__ __forceinline__ void gdp_slot_rows(const float * s_in, float * s_out, float * s_old, const float * conv,
+                                              size_t conv_st, const float * decay_log, size_t dec_st,
+                                              const float * beta_log, size_t beta_st, float * o, size_t o_st, int n,
+                                              float a_val, float dt_val, int head, int tile, int n_tile, int G, int Vh,
+                                              float * qn, float * kn, float * red) {
     const int r_per  = (Vh + n_tile - 1) / n_tile;
     const int r_beg  = tile * r_per;
     const int r_end  = (r_beg + r_per < Vh) ? (r_beg + r_per) : Vh;
@@ -7190,72 +7214,141 @@ __global__ void gdp_step_reg_slots_kernel(const float * __restrict__ conv, const
     const int d      = G * 128;
     const int dv     = G * Vh;
     const int v_off  = d + 3 * d;
-    const float a_val  = ssm_a[head];
-    const float dt_val = dt_bias[head];
-
-    float4 * Sh4 = reinterpret_cast<float4 *>(tab->s[slot] + (size_t) head * (size_t) Vh * 128u);
+    const size_t   at  = (size_t) head * (size_t) Vh * 128u;
+    const float4 * Si4 = reinterpret_cast<const float4 *>(s_in + at);
+    float4 *       So4 = reinterpret_cast<float4 *>(s_out + at);
     float4   r[8];
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int rr = r_beg + warp + j * 8;
-        if (rr < r_end) { r[j] = Sh4[rr * 32 + lane]; }
+        if (rr < r_end) { r[j] = Si4[rr * 32 + lane]; }
     }
-
-    const float * ct  = conv + (size_t) slot * (size_t) ch;
-    const float   qv  = (tid < 128) ? ct[head * 128 + tid] : 0.0f;
-    const float   qs  = nc_block_sum(qv * qv, red);
-    if (tid < 128) { qn[tid] = qv * rsqrtf(qs + 1e-6f) * rsqrtf(128.0f); }
-    const float dl  = decay_log[(size_t) slot * (size_t) G + head] + dt_val;
-    const float sp  = dl > 20.0f ? dl : log1pf(expf(dl));
-    const float g   = a_val * sp;
-    const float dec = expf(g > -80.0f ? g : -80.0f);
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        if (r_beg + warp + j * 8 < r_end) {
-            r[j].x *= dec; r[j].y *= dec; r[j].z *= dec; r[j].w *= dec;
-        }
-    }
-    const float * bt = beta_log + (size_t) slot * (size_t) (G * 3);
-    for (int step = 0; step < 3; ++step) {
-        const float * kraw = ct + (size_t) d + (size_t) step * (size_t) d + (size_t) head * 128u;
-        const float   kv   = (tid < 128) ? kraw[tid] : 0.0f;
-        const float   ks   = nc_block_sum(kv * kv, red);
-        if (tid < 128) { kn[tid] = kv * rsqrtf(ks + 1e-6f); }
-        __syncthreads();
-        const float4  k4   = reinterpret_cast<const float4 *>(kn)[lane];
-        const float   b    = 1.0f / (1.0f + expf(-bt[step * G + head]));
-        const float * vraw = ct + (size_t) v_off + (size_t) step * (size_t) dv + (size_t) head * (size_t) Vh;
+    if (s_old != nullptr) {
+        float4 * Sc4 = reinterpret_cast<float4 *>(s_old + at);
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int rr = r_beg + warp + j * 8;
-            if (rr < r_end) {
-                float u = r[j].x * k4.x + r[j].y * k4.y + r[j].z * k4.z + r[j].w * k4.w;
-                u = nc_warp_sum(u);
-                const float delta = b * (vraw[rr] - u);
-                r[j].x += delta * k4.x;
-                r[j].y += delta * k4.y;
-                r[j].z += delta * k4.z;
-                r[j].w += delta * k4.w;
+            if (rr < r_end) { Sc4[rr * 32 + lane] = r[j]; }
+        }
+    }
+    for (int t = 0; t < n; ++t) {
+        const float * ct  = conv + (size_t) t * conv_st;
+        if (o != nullptr) {
+            const float qv = (tid < 128) ? ct[head * 128 + tid] : 0.0f;
+            const float qs = nc_block_sum(qv * qv, red);
+            if (tid < 128) { qn[tid] = qv * rsqrtf(qs + 1e-6f) * rsqrtf(128.0f); }
+        }
+        const float dl  = decay_log[(size_t) t * dec_st + (size_t) head] + dt_val;
+        const float sp  = dl > 20.0f ? dl : log1pf(expf(dl));
+        const float g   = a_val * sp;
+        const float dec = expf(g > -80.0f ? g : -80.0f);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (r_beg + warp + j * 8 < r_end) {
+                r[j].x *= dec; r[j].y *= dec; r[j].z *= dec; r[j].w *= dec;
             }
         }
-        __syncthreads();
-    }
-    const float4 q4 = reinterpret_cast<const float4 *>(qn)[lane];
-    float * ot = o + (size_t) slot * (size_t) dv + (size_t) head * (size_t) Vh;
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const int rr = r_beg + warp + j * 8;
-        if (rr < r_end) {
-            float ov = r[j].x * q4.x + r[j].y * q4.y + r[j].z * q4.z + r[j].w * q4.w;
-            ov = nc_warp_sum(ov);
-            if (lane == 0) { ot[rr] = ov; }
+        const float * bt = beta_log + (size_t) t * beta_st;
+        for (int step = 0; step < 3; ++step) {
+            const float * kraw = ct + (size_t) d + (size_t) step * (size_t) d + (size_t) head * 128u;
+            const float   kv   = (tid < 128) ? kraw[tid] : 0.0f;
+            const float   ks   = nc_block_sum(kv * kv, red);
+            if (tid < 128) { kn[tid] = kv * rsqrtf(ks + 1e-6f); }
+            __syncthreads();
+            const float4  k4   = reinterpret_cast<const float4 *>(kn)[lane];
+            const float   b    = 1.0f / (1.0f + expf(-bt[step * G + head]));
+            const float * vraw = ct + (size_t) v_off + (size_t) step * (size_t) dv + (size_t) head * (size_t) Vh;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int rr = r_beg + warp + j * 8;
+                if (rr < r_end) {
+                    float u = r[j].x * k4.x + r[j].y * k4.y + r[j].z * k4.z + r[j].w * k4.w;
+                    u = nc_warp_sum(u);
+                    const float delta = b * (vraw[rr] - u);
+                    r[j].x += delta * k4.x;
+                    r[j].y += delta * k4.y;
+                    r[j].z += delta * k4.z;
+                    r[j].w += delta * k4.w;
+                }
+            }
+            __syncthreads();
+        }
+        if (o != nullptr) {
+            const float4 q4 = reinterpret_cast<const float4 *>(qn)[lane];
+            float *      ot = o + (size_t) t * o_st + (size_t) head * (size_t) Vh;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int rr = r_beg + warp + j * 8;
+                if (rr < r_end) {
+                    float ov = r[j].x * q4.x + r[j].y * q4.y + r[j].z * q4.z + r[j].w * q4.w;
+                    ov = nc_warp_sum(ov);
+                    if (lane == 0) { ot[rr] = ov; }
+                }
+            }
+            __syncthreads();  // the next row writes qn
         }
     }
     #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int rr = r_beg + warp + j * 8;
-        if (rr < r_end) { Sh4[rr * 32 + lane] = r[j]; }
+        if (rr < r_end) { So4[rr * 32 + lane] = r[j]; }
     }
+}
+
+// gdp_step_reg_batch_kernel (generic tile path) for B independent slots: grid (G, B * n_tile), K == 128, Vh <= 64.
+// Each block handles one (head, slot) tile: its sequence's rows (one, or a window) on that sequence's own state.
+__global__ void gdp_step_reg_slots_kernel(const float * __restrict__ conv, const float * __restrict__ decay_log,
+                                          const float * __restrict__ beta_log, const float * __restrict__ ssm_a,
+                                          const float * __restrict__ dt_bias,
+                                          const BatchGdpTab * __restrict__ tab, float * __restrict__ o, int G, int Vh,
+                                          int B, int ch, int n_tile) {
+    (void) B;
+    __shared__ float qn[128], kn[128], red[8];
+    const int head = (int) blockIdx.x;
+    const int slot = (int) blockIdx.y / n_tile;
+    const int tile = (int) blockIdx.y % n_tile;
+    const int n    = tab->n[slot];
+    if (n <= 0) { return; }
+    const size_t row = (size_t) slot;
+    if (tab->s0[slot] != nullptr && tile == 0 && threadIdx.x < 4) {
+        const int part = (int) threadIdx.x;
+        for (int j = 0; j < n; ++j) {
+            float * wr = tab->win + (row + (size_t) j) * (size_t) tab->win_stride + 2u * (size_t) ch;
+            wr[part * G + head] = part == 0
+                                      ? decay_log[(row + (size_t) j) * (size_t) G + (size_t) head]
+                                      : beta_log[(row + (size_t) j) * (size_t) (G * 3) + (size_t) ((part - 1) * G + head)];
+        }
+    }
+    gdp_slot_rows(tab->s[slot], tab->s[slot], tab->s0[slot], conv + row * (size_t) ch, (size_t) ch,
+                  decay_log + row * (size_t) G, (size_t) G, beta_log + row * (size_t) (G * 3), (size_t) (G * 3),
+                  o + row * (size_t) (G * Vh), (size_t) (G * Vh), n, ssm_a[head], dt_bias[head], head, tile, n_tile, G,
+                  Vh, qn, kn, red);
+}
+
+// Cuts a window to its first `keep` rows: the state those rows leave, from the copy made before the window and the
+// rows' saved inputs. One launch for all layers (tab: a table per layer).
+__global__ void gdp_window_hist_kernel(const BatchGdpTab * __restrict__ tabs, int slot, int keep, int ch) {
+    const BatchGdpTab * tab = tabs + blockIdx.y;
+    const int           c   = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (c >= ch || tab->hist0[slot] == nullptr) { return; }
+    for (int k = 0; k < 3; ++k) {
+        const int i = keep + k;  // of: the three rows before the window, then the window's
+        tab->conv_hist[slot][k * ch + c] =
+            i < 3 ? tab->hist0[slot][i * ch + c]
+                  : tab->win[(size_t) (slot + i - 3) * (size_t) tab->win_stride + (size_t) c];
+    }
+}
+
+__global__ void gdp_window_state_kernel(const BatchGdpTab * __restrict__ tabs, int slot, int keep, int G, int Vh,
+                                        int ch, int n_tile) {
+    __shared__ float qn[4], kn[128], red[8];
+    const BatchGdpTab * tab  = tabs + blockIdx.z;
+    const int           head = (int) blockIdx.x;
+    if (tab->s0[slot] == nullptr) { return; }
+    const size_t  st = (size_t) tab->win_stride;
+    const float * wr = tab->win + (size_t) slot * st;
+    gdp_slot_rows(tab->s0[slot], tab->s[slot], nullptr, wr + ch, st, wr + 2 * ch, st, wr + 2 * ch + G, st, nullptr, 0,
+                  keep, tab->ssm_a[head], tab->dt_bias[head], head, (int) blockIdx.y, n_tile, G, Vh, qn, kn, red);
 }
 
 // Parallel time-tiled causal conv1d + SiLU for prefill (T > 16, !save_vw): bit-identical to gdp_conv_batch_kernel.
@@ -27786,6 +27879,7 @@ class cuda_backend final : public backend {
         info_.embd_input = true;
         info_.mtp = mtp_;
         info_.verify_window = kVerifyWindow;
+        init_step_windows();
         info_.fast_greedy_argmax = true;
         if (tp_) {
             std::string desc = be_tag + ", " + std::to_string(devs_.size()) + " GPU(s) (" + name_ + "), tensor-parallel (TP=" +
@@ -28747,6 +28841,7 @@ class cuda_backend final : public backend {
                 if (save_vw) {
                     st.vw_len0 = len0;
                     st.vw_n    = in.n;
+                    st.vw_row  = -1;
                 }
                 const int32_t * sub_tok  = in.tokens ? (in.tokens + cur) : nullptr;
                 const float *   sub_embd = in.embd ? (in.embd + cur * E_) : nullptr;
@@ -28823,9 +28918,11 @@ class cuda_backend final : public backend {
             serial_fallback(mtp_ ? "MTP mode (step_batch unsupported)" : "MAYA_NC_STEP_BATCH!=1", 0);
             return;
         }
+        const bool windows = step_windows_fit(in);
         std::vector<BatchSlot> slots;
         slots.reserve(in.size());
         bool first = true, uniform = true, cvec0 = false, ablate0 = false;
+        int  n_snap = 0;
         for (const step_input & s : in) {
             if (s.seq < 0 || s.logits_out == nullptr) { continue; }
             if (first) { cvec0 = s.cvec; ablate0 = s.ablate; first = false; }
@@ -28834,9 +28931,20 @@ class cuda_backend final : public backend {
             bs.token      = s.token;
             bs.logits_out = s.logits_out;
             bs.argmax_out = s.argmax_out;
+            bs.nucleus_out = s.nucleus_out;
             bs.in = &s;
             bs.st = nullptr;  // resolved to the sequence's SeqGpu in the validation loop below
-            slots.push_back(bs);
+            bs.n  = windows ? 1 + std::max<int32_t>(0, s.n_more) : 1;
+            if (s.n_done != nullptr) { *s.n_done = bs.n; }
+            if (bs.n > 1) { bs.snap = n_snap++; }
+            for (bs.r = 0; bs.r < bs.n; ++bs.r) {
+                if (bs.r > 0) {
+                    bs.token = s.more[bs.r - 1];
+                    if (s.argmax_out != nullptr) { bs.argmax_out = s.argmax_out + bs.r; }
+                    if (s.nucleus_out != nullptr) { bs.nucleus_out = s.nucleus_out + bs.r; }
+                }
+                slots.push_back(bs);
+            }
         }
         if (!uniform || slots.size() < 2) {
             serial_fallback("non-uniform cvec/ablate or <2 valid slots", 1);
@@ -28853,7 +28961,7 @@ class cuda_backend final : public backend {
             size_t vi       = 0;
             for (const step_input & s : in) {
                 if (s.seq < 0 || s.logits_out == nullptr) { continue; }
-                BatchSlot & bs = slots[vi++];
+                BatchSlot & bs = slots[vi];
                 try {
                     need(s.seq);
                 } catch (...) {
@@ -28861,11 +28969,13 @@ class cuda_backend final : public backend {
                     return;
                 }
                 SeqGpu & st = *seqs_[(size_t) s.seq];
-                if ((uint32_t) s.token >= info_.n_vocab || st.len + 1 > n_ctx_ || st.vw_active) {
+                bool tok_ok = true;
+                for (int r = 0; r < bs.n; ++r) { tok_ok = tok_ok && (uint32_t) slots[vi + (size_t) r].token < info_.n_vocab; }
+                if (!tok_ok || st.len + bs.n > n_ctx_ || st.vw_active) {
                     serial_fallback("bad token / context full / verify window active", 4);
                     return;
                 }
-                for (size_t k = 0; k + 1 < vi; ++k) {
+                for (size_t k = 0; k < vi; ++k) {
                     if (slots[k].st == &st) {
                         serial_fallback("duplicate seq in batch", 5);
                         return;
@@ -28889,8 +28999,10 @@ class cuda_backend final : public backend {
                         }
                     }
                 }
-                bs.st   = &st;
-                bs.pos0 = st.len;
+                for (int r = 0, n = bs.n; r < n; ++r, ++vi) {
+                    slots[vi].st   = &st;
+                    slots[vi].pos0 = st.len + r;
+                }
             }
         }
         if (!tp_) {
@@ -28926,18 +29038,12 @@ class cuda_backend final : public backend {
                 }
             }
         }
-        int lim = kBatchSlotMax;
-        int lim_idx = kBatchSlotMax, lim_mqa = kBatchSlotMax;
-        for (const DevCtx & d : devs_) {
-            // Every device's w.logits is allocated for max(kVerifyWindow, kStepBatchLogitRows) rows
-            // (TP: per-rank vocab slice v_n rows/slot; !tp_: dev0 n_vocab rows/slot -- see workspace
-            // alloc + ws_bytes_for_dev), so one chunk may use all kStepBatchLogitRows slots on either
-            // path: TP=4 C=12 runs a single T=12 pass instead of 8+4.
-            const int logit_rows = std::max<int>(kVerifyWindow, kStepBatchLogitRows);
-            lim_idx = std::min(lim_idx, d.ws.idx_batch_cap);
-            lim_mqa = std::min(lim_mqa, d.ws.mqa_batch_cap);
-            lim     = std::min({lim, d.ws.idx_batch_cap, d.ws.mqa_batch_cap, batch_max_, logit_rows});
-        }
+        // Every device's w.logits is allocated for max(kVerifyWindow, kStepBatchLogitRows) rows
+        // (TP: per-rank vocab slice v_n rows/slot; !tp_: dev0 n_vocab rows/slot -- see workspace
+        // alloc + ws_bytes_for_dev), so one chunk may use all kStepBatchLogitRows slots on either
+        // path: TP=4 C=12 runs a single T=12 pass instead of 8+4.
+        int lim_idx = 0, lim_mqa = 0;
+        const int lim = step_batch_lim(lim_idx, lim_mqa);
         if (lim < 2) {
             serial_fallback(strf_("chunk cap lim=%d <2 (idx_cap=%d mqa_cap=%d batch_max=%d logit_rows=%d)", lim, lim_idx,
                                   lim_mqa, batch_max_, std::max<int>(kVerifyWindow, kStepBatchLogitRows))
@@ -28957,8 +29063,9 @@ class cuda_backend final : public backend {
             if (slots.size() - off - (size_t) B == 1 && B > 1) { --B; }  // never leave a 1-slot tail chunk
             const BatchSlot * chunk = slots.data() + off;
             for (int j = 0; j < B; ++j) {
-                maybe_switch_kv_auto(*chunk[j].st, 1);
-                ring_fit(*chunk[j].st, chunk[j].pos0 + 1);
+                if (chunk[j].r > 0) { continue; }
+                maybe_switch_kv_auto(*chunk[j].st, chunk[j].n);
+                ring_fit(*chunk[j].st, chunk[j].pos0 + chunk[j].n);
             }
             if (!tp_) {
                 // PP/single-GPU chunk: run_step_batch_pp_impl reads each layer's weights once for all B rows
@@ -29102,6 +29209,12 @@ class cuda_backend final : public backend {
                 SeqGpu &         st = *chunk[j].st;
                 for (auto & kv : st.kv) { kv.n = chunk[j].pos0 + 1; }
                 st.len = chunk[j].pos0 + 1;
+                if (chunk[j].n > 1 && chunk[j].r == 0) {
+                    st.vw_active = true;
+                    st.vw_len0   = chunk[j].pos0;
+                    st.vw_n      = chunk[j].n;
+                    st.vw_row    = j;
+                }
             }
             bool all_argmax_out = true;
             for (int j = 0; j < B; ++j) {
@@ -29140,8 +29253,15 @@ class cuda_backend final : public backend {
                 // Rows the sampler can draw from their most likely tokens need no whole row on the host.
                 std::vector<uint8_t> have((size_t) B, 0);
                 extract_nucleus_slots(chunk, B, have);
-                for (int j = 0; j < B; ++j) {
-                    if (!have[(size_t) j]) { chunk[j].logits_out->resize((size_t) nv); }
+                for (int j = 0; j < B; j += chunk[j].n) {  // (the rows of a window: lists for all of them, or none)
+                    bool all = true;
+                    for (int r = 0; r < chunk[j].n; ++r) { all = all && have[(size_t) (j + r)]; }
+                    if (all) { continue; }
+                    chunk[j].logits_out->resize((size_t) chunk[j].n * (size_t) nv);
+                    for (int r = 0; r < chunk[j].n; ++r) {
+                        have[(size_t) (j + r)] = 0;
+                        if (chunk[j].n > 1 && chunk[j + r].nucleus_out != nullptr) { chunk[j + r].nucleus_out->ok = false; }
+                    }
                 }
                 // Logits out (cont.): enqueue one async D2H per (device, slot) on that device's own stream
                 // (same stream order + disjoint vocab slices as the old per-(slot,device) blocking copies,
@@ -29153,7 +29273,7 @@ class cuda_backend final : public backend {
                     const TpShard & sh = d.sh;
                     for (int j = 0; j < B; ++j) {
                         if (have[(size_t) j]) { continue; }
-                        NCCK(cudaMemcpyAsync(chunk[j].logits_out->data() + (size_t) sh.v0,
+                        NCCK(cudaMemcpyAsync(chunk[j].logits_out->data() + (size_t) chunk[j].r * (size_t) nv + (size_t) sh.v0,
                                              d.ws.logits + (size_t) j * (size_t) sh.v_n,
                                              (size_t) sh.v_n * sizeof(float), cudaMemcpyDeviceToHost, d.stream));
                     }
@@ -29189,6 +29309,77 @@ class cuda_backend final : public backend {
             counters_.inputs += (uint64_t) B;
             off += (size_t) B;
         }
+    }
+
+    // Rows one batched step can run, over all devices.
+    int step_batch_lim(int & lim_idx, int & lim_mqa) const {
+        const int logit_rows = std::max<int>(kVerifyWindow, kStepBatchLogitRows);
+        int       lim        = std::min({kBatchSlotMax, batch_max_, logit_rows});
+        lim_idx = lim_mqa = kBatchSlotMax;
+        for (const DevCtx & d : devs_) {
+            lim_idx = std::min(lim_idx, d.ws.idx_batch_cap);
+            lim_mqa = std::min(lim_mqa, d.ws.mqa_batch_cap);
+        }
+        return std::min({lim, lim_idx, lim_mqa});
+    }
+
+    // Whether the entries' drafts (step_input::more) can run in this step: all rows in one pass.
+    bool step_windows_fit(const std::vector<step_input> & in) const {
+        int rows = 0, wins = 0;
+        for (const step_input & s : in) {
+            if (s.seq < 0 || s.logits_out == nullptr) { continue; }
+            rows += 1 + std::max<int32_t>(0, s.n_more);
+            if (s.n_more <= 0) { continue; }
+            ++wins;
+            if (s.more == nullptr || (size_t) s.seq >= seqs_.size() || !seqs_[(size_t) s.seq]) { return false; }
+            const auto & st = *seqs_[(size_t) s.seq];
+            // (a streamed ring of whole rows would lose the ones a dropped draft wrote over)
+            if (st.len + 1 + s.n_more > n_ctx_ || (kv_stream_on_ && st.kv_mode != 3)) { return false; }
+        }
+        return wins > 0 && rows <= info_.step_rows && wins <= kVerifyWindow;
+    }
+
+    // The buffers of a batched step's windows (backend_info::step_rows).
+    void init_step_windows() {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        int       li = 0, lm = 0;
+        const int rows = std::min(kWindowRows, step_batch_lim(li, lm));
+        if (!tp_ || mtp_ || info_.n_seq_max < 2 || K_ != 128 || Vh_ > 64 || D_ != 256 || Vd_ != 256 || rows < 2 ||
+            env_flag("MAYA_NC_STEP_BATCH") != 1 || env_flag("MAYA_NC_STEP_WINDOWS") == 0) {
+            return;
+        }
+        win_in_.assign((size_t) tp_n_, nullptr);
+        for (int di = 0; di < tp_n_; ++di) {
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            NCCK(cudaMalloc(&win_in_[(size_t) di],
+                            (size_t) gdp_count_ * (size_t) kWindowRows * win_stride_of(di) * sizeof(float)));
+            allocs_.emplace_back(di, reinterpret_cast<uint8_t *>(win_in_[(size_t) di]));
+        }
+        info_.step_rows = rows;
+#endif
+    }
+
+    // window_keep() for a window of a batched step: its first row there, the rows to keep.
+    void window_cut_step(int row, int keep, bool seal4) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        const int n_tile = (Vh_ == 64) ? 4 : 1;
+        for (int di = 0; di < tp_n_; ++di) {
+            DevCtx &        d  = devs_[(size_t) di];
+            const TpShard & sh = d.sh;
+            const int       ch = (int) (4 * sh.gdp_d + 3 * sh.gdp_v);
+            cudaSetDevice(d.runtime);
+            if (seal4) { seal4_cut_slots_dev(batch_seal4_tabs_[(size_t) di], (int) sparse_count_, row, keep, d.stream); }
+            if (sh.g_n <= 0) { continue; }
+            gdp_window_hist_kernel<<<dim3((unsigned) grid_for(ch, 256), (unsigned) gdp_count_, 1u), 256, 0, d.stream>>>(
+                batch_gdp_tabs_[(size_t) di], row, keep, ch);
+            gdp_window_state_kernel<<<dim3((unsigned) sh.g_n, (unsigned) n_tile, (unsigned) gdp_count_), 256, 0, d.stream>>>(
+                batch_gdp_tabs_[(size_t) di], row, keep, (int) sh.g_n, (int) Vh_, ch, n_tile);
+            NCCK(cudaGetLastError());
+        }
+        // The K/V rows past the cut are written over; no block they are in has been sealed.
+#else
+        (void) row; (void) keep; (void) seal4;
+#endif
     }
 
   private:
@@ -30463,8 +30654,16 @@ class cuda_backend final : public backend {
         if (keep_len <= st.vw_len0 || keep_len > st.vw_len0 + st.vw_n) {
             throw error("window_keep: keep length outside active verify window");
         }
-        if (keep_len == st.len) { return; }
+        const int step_row = st.vw_row;
+        if (keep_len == st.len) { st.vw_row = -1; return; }
         const int keep_idx = (int) (keep_len - st.vw_len0 - 1);
+        if (step_row >= 0) {
+            window_cut_step(step_row, keep_idx + 1, st.kv_mode == 3);
+            st.vw_row = -1;
+            for (auto & kv : st.kv) { kv.n = keep_len; }
+            st.len = keep_len;
+            return;
+        }
         if (!st.mtp_pend_toks.empty() && (size_t) (keep_idx + 1) < st.mtp_pend_toks.size()) {
             st.mtp_pend_toks.resize((size_t) (keep_idx + 1));
         }
@@ -30993,6 +31192,7 @@ class cuda_backend final : public backend {
         bool    vw_active = false;
         int64_t vw_len0 = 0;
         int64_t vw_n = 0;
+        int     vw_row = -1;  // >= 0: the window is a batched step's, its first row there
         int64_t ring_bound = 0;  // the K/V ring lies behind this many index rows (0: in k0 / v0)
     };
     // One sequence's decode step inside a batched step_batch (see step_batch()): pos0 is its length before the step.
@@ -31003,7 +31203,13 @@ class cuda_backend final : public backend {
         int32_t *              argmax_out = nullptr;
         const step_input *     in = nullptr;  // the caller's entry (its nucleus request)
         int64_t                pos0 = 0;
+        // A window: n rows of one sequence next to each other, r = 0..n-1 of them; snap: which copy of the state it uses.
+        int                    r = 0;
+        int                    n = 1;
+        int                    snap = -1;
+        top_nucleus *          nucleus_out = nullptr;
     };
+    static constexpr int kWindowRows = 16;  // rows of a batched step that has windows (the seal lag covers no more)
     // One validated span inside a packed prefill (see step_prefill_batch): n contiguous rows starting at row0
     // of the packed batch, appended to st at pos0 (its length before the pass). The row-independent work
     // (embedding, projections, MoE/dense FFN) runs once over all rows together; only the stateful mixers
@@ -31025,6 +31231,7 @@ class cuda_backend final : public backend {
         size_t  conv_bytes = 0, s_bytes = 0;
     };
     std::vector<VwGdp> vw_gdp_;
+    std::vector<float *> win_in_;  // per device: the inputs of a batched step's windows, [gdp layer][row][win_stride]
     std::vector<BatchGdpTab *> batch_gdp_tabs_;  // per-device [n_layer_] slot tables for step_batch (lazily allocated)
     std::vector<BatchKvTab *>  batch_kv_tabs_;
     std::vector<Seal4SlotTab *> batch_seal4_tabs_;
@@ -42523,6 +42730,29 @@ class cuda_backend final : public backend {
         }
     }
 
+    // floats a window's row leaves for gdp_window_*_kernel (see BatchGdpTab::win)
+    size_t win_stride_of(int di) const {
+        const TpShard & sh = devs_[(size_t) di].sh;
+        return 2u * (size_t) (4 * sh.gdp_d + 3 * sh.gdp_v) + 4u * (size_t) sh.g_n;
+    }
+    void gdp_tab_layer(BatchGdpTab & tab, const LayerGpu & l, int di) const {
+        const bool on  = (size_t) di < win_in_.size();
+        tab.win_stride = on ? (int32_t) win_stride_of(di) : 0;
+        tab.win        = on ? win_in_[(size_t) di] + (size_t) l.gdp_index * (size_t) kWindowRows * win_stride_of(di) : nullptr;
+        tab.ssm_a      = l.ssm_a;
+        tab.dt_bias    = l.ssm_dt;
+    }
+    // Row j of a batched step in a layer's table; gi: the layer's entry in SeqGpu::gdp and vw_gdp_.
+    void gdp_tab_row(BatchGdpTab & tab, const BatchSlot & bs, int j, size_t gi) const {
+        const auto & gs = bs.st->gdp[gi];
+        const bool   w0 = bs.snap >= 0 && bs.r == 0;
+        tab.conv_hist[j] = gs.conv_hist;
+        tab.s[j]         = gs.s;
+        tab.n[j]         = bs.r == 0 ? bs.n : 0;
+        tab.hist0[j]     = w0 ? vw_gdp_[gi].conv + (size_t) bs.snap * (vw_gdp_[gi].conv_bytes / sizeof(float)) : nullptr;
+        tab.s0[j]        = w0 ? vw_gdp_[gi].s + (size_t) bs.snap * (vw_gdp_[gi].s_bytes / sizeof(float)) : nullptr;
+    }
+
     // Bulk-populate & async-upload all per-layer GDP/KV/Seal4 slot tables + tokens for TP graph replay.
     void prepare_tp_batch_tabs(const BatchSlot * slots, int B) {
         for (int di = 0; di < tp_n_; ++di) { ensure_batch_tabs(di); }
@@ -42542,10 +42772,9 @@ class cuda_backend final : public backend {
                 if (gi + 1u > n_gdp_max) { n_gdp_max = gi + 1u; }
                 for (int di = 0; di < tp_n_; ++di) {
                     BatchGdpTab & tab = h_batch_gdp_tabs_[(size_t) di][(size_t) gi];
+                    gdp_tab_layer(tab, layers_tp_[il][(size_t) di], di);
                     for (int j = 0; j < B; ++j) {
-                        const auto & gs = slots[j].st->gdp[(size_t) gi * (size_t) tp_n_ + (size_t) di];
-                        tab.conv_hist[j] = gs.conv_hist;
-                        tab.s[j]         = gs.s;
+                        gdp_tab_row(tab, slots[j], j, (size_t) gi * (size_t) tp_n_ + (size_t) di);
                     }
                 }
             } else {
@@ -42579,6 +42808,7 @@ class cuda_backend final : public backend {
                             stab.sealed_until[j] = kv.seal4.sealed_until;
                             stab.ring_blocks[j]  = kv.seal4.ring_blocks;
                             stab.pos[j]          = slots[j].pos0;
+                            stab.more[j]         = slots[j].n - 1 - slots[j].r;
                         }
                     }
                 }
@@ -42676,10 +42906,9 @@ class cuda_backend final : public backend {
             BatchGdpTab * tab_d = batch_gdp_tabs_[(size_t) di] + (size_t) l.gdp_index;
             if (!graph_mode) {
                 BatchGdpTab & tab = h_batch_gdp_tabs_[(size_t) di][(size_t) l.gdp_index];
+                gdp_tab_layer(tab, l, di);
                 for (int j = 0; j < B; ++j) {
-                    const auto & gs = slots[j].st->gdp[(size_t) l.gdp_index * (size_t) tp_n_ + (size_t) di];
-                    tab.conv_hist[j] = gs.conv_hist;
-                    tab.s[j]         = gs.s;
+                    gdp_tab_row(tab, slots[j], j, (size_t) l.gdp_index * (size_t) tp_n_ + (size_t) di);
                 }
                 NCCK(cudaMemcpyAsync(tab_d, &tab, sizeof(tab), cudaMemcpyHostToDevice, st));
             }
@@ -42824,6 +43053,7 @@ class cuda_backend final : public backend {
                     stab.sealed_until[j] = kv.seal4.sealed_until;
                     stab.ring_blocks[j]  = kv.seal4.ring_blocks;
                     stab.pos[j]          = slots[j].pos0;
+                    stab.more[j]         = slots[j].n - 1 - slots[j].r;
                 }
                 NCCK(cudaMemcpyAsync(stab_d, &stab, sizeof(stab), cudaMemcpyHostToDevice, st));
             }
@@ -43170,11 +43400,8 @@ class cuda_backend final : public backend {
         const int di = l.di;
         if (K_ == 128 && Vh_ <= 64) {
             BatchGdpTab & tab = h_batch_gdp_tabs_[(size_t) di][(size_t) l.gdp_index];
-            for (int j = 0; j < B; ++j) {
-                const auto & gs = slots[j].st->gdp[(size_t) l.gdp_index];
-                tab.conv_hist[j] = gs.conv_hist;
-                tab.s[j]         = gs.s;
-            }
+            gdp_tab_layer(tab, l, di);
+            for (int j = 0; j < B; ++j) { gdp_tab_row(tab, slots[j], j, (size_t) l.gdp_index); }
             BatchGdpTab * tab_d = batch_gdp_tabs_[(size_t) di] + (size_t) l.gdp_index;
             NCCK(cudaMemcpyAsync(tab_d, &tab, sizeof(tab), cudaMemcpyHostToDevice, st));
             gdp_conv_slots_kernel<<<dim3((unsigned) grid_for(ch, 256), (unsigned) B, 1u), 256, 0, st>>>(
@@ -45256,7 +45483,7 @@ class cuda_backend final : public backend {
 #else
         if (!tp_) { return; }
         bool any = false;
-        for (int j = 0; j < B; ++j) { any = any || chunk[j].in->nucleus_out != nullptr; }
+        for (int j = 0; j < B; ++j) { any = any || chunk[j].nucleus_out != nullptr; }
         if (!any) { return; }
         for (int r0 = 0; r0 < B; r0 += kNucRows) {
             const int  n = std::min(kNucRows, B - r0);
@@ -45311,7 +45538,7 @@ class cuda_backend final : public backend {
             std::vector<top_logit> merged;
             for (int r = 0; r < n; ++r) {
                 const BatchSlot & bs = chunk[r0 + r];
-                if (!std::isfinite(lmax[r]) || (bs.in->nucleus_out == nullptr && bs.argmax_out == nullptr)) { continue; }
+                if (!std::isfinite(lmax[r]) || (bs.nucleus_out == nullptr && bs.argmax_out == nullptr)) { continue; }
                 uint64_t total1 = 0ull;
                 bool     fits = true;
                 merged.clear();
@@ -45344,8 +45571,8 @@ class cuda_backend final : public backend {
                                              (int32_t) m_.hp.n_vocab)) {
                     continue;
                 }
-                *bs.in->nucleus_out = tn;
-                bs.logits_out->clear();
+                *bs.nucleus_out = tn;
+                if (bs.r == 0) { bs.logits_out->clear(); }
                 have[(size_t) (r0 + r)] = 1;
             }
         }
