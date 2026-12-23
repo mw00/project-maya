@@ -13315,7 +13315,8 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         args += ["--vision", "off"]
     standard = fit["layout"] == HY4_STANDARD and (old.get("installer") or {}).get("layout", HY4_STANDARD) == HY4_STANDARD
     kept = keep_args(old.get("args") or [], args, ("--tp", "--main-gpu", "--cpu-threads", "--profile", "--draft",
-                                                   "--draft-floor") +
+                                                   "--draft-floor", "--lora", "--lora-gguf", "--lora-scale",
+                                                   "--lora-default") +
                      (("--chunk", "--reserve-gb", "--vram-experts") if standard else ()))
     rmark = None
     if getattr(a, "vram_reserve_mib", None) is not None:   # (#1026) given now: written, and a later setup keeps it

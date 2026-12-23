@@ -69,6 +69,10 @@ void hc_post_norm(float* x, int T, int hc, int E, const float* y, const float* p
 /// For j=0..k-1: d = dot(x_s, v_j); x_s -= (scale*d) * v_j (sequential, updates x_s).
 /// No-op (no launch) when on is false or T<=0.
 void cvec_project(float* x, int T, int hc, int k, int E, const float* dir, float scale, bool on, cudaStream_t s);
+/// LoRA rank-1 add on a writer's output: y[t][E] += scale * (x[t][K] . a[K]) * b[E] for t in [0,T).
+/// One block per token, 256 threads; no scratch, no host sync (CUDA-graph safe). No-op when scale==0.
+void lora_add(float* y, const float* x, const float* a, const float* b, int T, int K, int E, float scale,
+              cudaStream_t s);
 /// (hc_pre with norm_w: cur is the RMS norm of the mix with that weight - the layer's attn_norm / ffn_norm folded in)
 
 /// RoPE (ggml's NORM: consecutive pairs) in place over dims [off, off + n_rot) of every head: x[t][h][ld], h < nh,

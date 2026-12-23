@@ -274,7 +274,8 @@ function CvecDefault() {
     setBusy(true);
     try {
       const out = await api("api/cvec-default", {method: "POST", body: {default: !on}});
-      S.health = {...S.health, cvec: out.cvec};
+      S.health = {...S.health, cvec: out.cvec,
+        ablate: {...(S.health.ablate || {}), default: !!out.cvec.default}};
       emit();
     } catch (e) {
       toast("warn", "cvec default not changed", e.message);
@@ -291,6 +292,33 @@ function CvecDefault() {
   </button>`;
 }
 
+function LoraDefault() {
+  const l = S.health.lora || {};
+  const [busy, setBusy] = useState(false);
+  if (!l.available) return null;
+  const on = !!l.default;
+  const toggle = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const out = await api("api/lora-default", {method: "POST", body: {default: !on}});
+      S.health = {...S.health, lora: out.lora};
+      emit();
+    } catch (e) {
+      toast("warn", "lora default not changed", e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return html`<button type="button" class=${`cvec-default${on ? " is-on" : ""}`}
+    onClick=${toggle} disabled=${busy} aria-pressed=${String(on)}
+    title="Default for LoRA adapter requests that do not set lora; requests with lora keep their own value">
+    <span class="cvec-default__icon"><${Icon} name="sliders" sm/></span>
+    <span class="cvec-default__label">lora default</span>
+    <span class="cvec-default__state num">${on ? "On" : "Off"}</span>
+  </button>`;
+}
+
 function StatusCard() {
   const st = status(S.view === "monitor");
   // the model with its files when the setup wrote the config ("MiniMax M3.1 · Maya-XS": the server's model_label)
@@ -298,6 +326,7 @@ function StatusCard() {
   return html`<div class="side__foot">
     <${SavedLine}/>
     <${CvecDefault}/>
+    <${LoraDefault}/>
     <div class="status-row">
     <button type="button" class="status-card" onClick=${() => showView("monitor")} aria-label=${`${name}, ${st.text}. Open the Monitor`}>
       <${ModelLogo} model=${S.health.model}/>

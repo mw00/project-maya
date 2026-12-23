@@ -126,6 +126,9 @@ def _options(req: dict, out: dict):
         cvec = opts.get("cvec")
     if cvec is not None:
         out["cvec"] = cvec                         # (checked with the rest: Service.check_request)
+    lora = req["lora"] if "lora" in req else opts.get("lora")   # (LoRA GGUF switch: top level, or in options)
+    if lora is not None:
+        out["lora"] = lora
     if req.get("think") is False:                  # (the OpenAI path reads chat_template_kwargs, not Anthropic's "thinking")
         out["chat_template_kwargs"] = {"enable_thinking": False}
     fmt = req.get("format")

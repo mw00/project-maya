@@ -28,20 +28,50 @@ export const thinkingOf = (c = S.current) => {
   if (f && !f.startsWith("|") && S.health.model && f !== modelId()) return P.thinking;
   return levelFor(c.thinking) || P.thinking;
 };
-// refusal ablation (the model's direction projected out, GEN ablate=1): the chat's own switch where the running model
-// has a direction loaded (/health's ablate.available), else the model's default (the Models page's); a chat's pick is
-// for the model it was made under (as its thinking level: it does not carry over to another model)
-export const ablateOf = (c = S.current) => {
+// refusal ablation (the model's direction projected out, GEN ablate=1): a chat's own pick for the model it was made
+// under (as its thinking level: it does not carry over to another model).  Only an explicit pick goes on the wire:
+// otherwise the request leaves `ablate` out so the sidebar's live `cvec default` and the model's own default decide.
+export const ablateExplicitOf = (c = S.current) => {
   const a = S.health.ablate || {};
   if (!a.available) return null;                 // (no direction: the request leaves `ablate` out)
   if (c && typeof c.ablate === "boolean" && c.ablateFor === modelId()) return c.ablate;
-  return !!a.default;
+  return null;
+};
+export const ablateOf = (c = S.current) => {
+  const explicit = ablateExplicitOf(c);
+  if (explicit !== null) return explicit;
+  const a = S.health.ablate || {};
+  if (!a.available) return null;
+  const cv = S.health.cvec || {};                // the sidebar's live default wins over the Models page's
+  return !!(cv.available ? cv.default : a.default);
 };
 export function setAblate(on) {
   const c = S.current;
   if (!c) return;
   c.ablate = !!on;
   c.ablateFor = modelId();
+  if (c.messages.length) persist(c);
+  emit();
+}
+// LoRA GGUF adapter (GEN lora=0|1): same explicit-pick discipline as ablate so the sidebar's live
+// `lora default` and the model's own default decide when this chat has not picked a switch.
+export const loraExplicitOf = (c = S.current) => {
+  const l = S.health.lora || {};
+  if (!l.available) return null;
+  if (c && typeof c.lora === "boolean" && c.loraFor === modelId()) return c.lora;
+  return null;
+};
+export const loraOf = (c = S.current) => {
+  const explicit = loraExplicitOf(c);
+  if (explicit !== null) return explicit;
+  const l = S.health.lora || {};
+  return l.available ? !!l.default : null;
+};
+export function setLora(on) {
+  const c = S.current;
+  if (!c) return;
+  c.lora = !!on;
+  c.loraFor = modelId();
   if (c.messages.length) persist(c);
   emit();
 }
@@ -427,8 +457,10 @@ export async function answer(resumeJob = null) {
     for (const k of PENALTIES) if (P[k] !== "" && P[k] != null && Number.isFinite(+P[k])) body[k] = +P[k];
     if (P.seed) body.seed = +P.seed;
     if (P.max) body.max_tokens = +P.max;
-    const abl = ablateOf(chat);                    // (only with a direction loaded: else the body as before)
+    const abl = ablateExplicitOf(chat);            // (only a chat's own pick goes on the wire; else the server's live default decides)
     if (abl !== null) body.ablate = abl;
+    const lor = loraExplicitOf(chat);
+    if (lor !== null) body.lora = lor;
     if (mcpOn()) body.strata_mcp = true;           // this server may run MCP tools for it
     // the server keeps the answer running if this connection drops (a phone's screen sleeping mid-answer, or a reload):
     // the page reconnects to it by id and carries on from the last chunk it read (strata_resume)

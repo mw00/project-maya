@@ -159,7 +159,10 @@ struct CvecFile {
 inline const char* cvec_tag_of(const CvecFile& c, bool on) { return (on && c.loaded) ? c.tag.c_str() : ""; }
 
 // Parse an identity string made by adding optional suffixes to `base`:
-//   base + optional(" cvec=...") + optional(" swatail=none")
+//   base + optional(" cvec=...") + optional(" lora=...") + optional(" swatail=none")
+// The optional lora suffix is folded into *cvec_out so the combined control tag is compared
+// as one exact string by existing callers.  Without a lora suffix the parse is byte-identical
+// to before, so old caches (both switches off) keep matching.
 // Returns false for any other/duplicate/unknown suffix.
 inline bool split_cvec_identity(const std::string& ex_id, const std::string& base, std::string* cvec_out,
                                 bool* swatail_out) {
@@ -176,6 +179,12 @@ inline bool split_cvec_identity(const std::string& ex_id, const std::string& bas
         }
         if (cvec_out) *cvec_out = rem.substr(0, sp);
         rem = rem.substr(sp);
+    }
+    if (rem.compare(0, 6, " lora=") == 0) {
+        const size_t sp = rem.find(' ', 1);
+        const std::string lora_seg = (sp == std::string::npos) ? rem : rem.substr(0, sp);
+        if (cvec_out) *cvec_out += lora_seg;
+        rem = (sp == std::string::npos) ? std::string() : rem.substr(sp);
     }
     if (rem == " swatail=none") {
         if (swatail_out) *swatail_out = true;

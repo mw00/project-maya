@@ -34,6 +34,7 @@
 #include "hy4_kv_index.hpp"
 #include "hy4_kv_store.hpp"
 #include "hy4_cvec.hpp"
+#include "hy4_lora.hpp"
 #include "../ds4/ds4_iq.cuh"
 #include "../ds4/ds4_lt.hpp"
 #include "../ds4/ds4_pcie.hpp"
@@ -597,6 +598,7 @@ struct Gpu {
     // (HY4_ATTN_SUB: a layer's dense matrices decoded to F16 once for its sub-chunks - Impl::wc_get)
     uint16_t* wcache = nullptr;
     float* cvec = nullptr;      // control/refusal direction table for this device ([points][hc][k][E])
+    float* lora = nullptr;      // packed LoRA adapter a/b table for this device (empty unless --lora)
     int *bounds = nullptr, *stok = nullptr, *srow = nullptr;
     uint32_t* pf_tiles = nullptr;
     std::vector<uint32_t> h_pf_tiles;
@@ -718,12 +720,13 @@ struct Model::Impl {
     int hs_cap_npool = 0;
     struct HsGraphKey {
         int T = 0, want = 0, p_bkt = 0;
-        bool cvec_on = false;
+        bool cvec_on = false, lora_on = false;
         bool operator<(const HsGraphKey& o) const {
             if (T != o.T) return T < o.T;
             if (want != o.want) return want < o.want;
             if (p_bkt != o.p_bkt) return p_bkt < o.p_bkt;
-            return cvec_on < o.cvec_on;
+            if (cvec_on != o.cvec_on) return cvec_on < o.cvec_on;
+            return lora_on < o.lora_on;
         }
     };
     std::map<HsGraphKey, cudaGraphExec_t> hs_lead_graphs;
@@ -760,15 +763,28 @@ struct Model::Impl {
     std::vector<double> free0;           // each GPU's free VRAM as the plan first read it (a plan run again: the same)
     hy4::CvecFile cvec;                  // --control-vector file (Hy4 refusal directions)
     std::vector<uint8_t> cvec_on_;       // per-slot effective switch (0 off, 1 on; default on when loaded)
-    std::vector<std::string> cvec_tag_;  // per-slot cache tag ("" == stock/off)
+    std::vector<std::string> cvec_tag_;  // per-slot combined control tag ("" == stock/off)
     size_t cvec_table_bytes() const { return cvec.loaded ? cvec.data.size() * sizeof(float) : 0; }
+    hy4::LoraFile lora;                  // --lora GGUF adapter (empty: none, default off)
+    std::vector<uint8_t> lora_on_;       // per-slot effective LoRA switch
+    std::vector<std::string> lora_tag_;  // per-slot LoRA tag suffix
+    std::vector<hy4::LoraSlot> lora_slots_;
+    std::vector<float> lora_host_;
+    int lora_idx_[128][3];               // (layer, writer) -> slot index, -1: no adapter
+    size_t lora_table_bytes() const { return lora_host_.size() * sizeof(float); }
     bool cvec_on_cur() const {
         const int s = std::max(0, std::min(cur_, std::max(1, n_seq_) - 1));
         return cvec.loaded && s < (int) cvec_on_.size() && cvec_on_[(size_t) s] != 0;
     }
+    bool lora_on_cur() const {
+        const int s = std::max(0, std::min(cur_, std::max(1, n_seq_) - 1));
+        return lora.loaded && s < (int) lora_on_.size() && lora_on_[(size_t) s] != 0;
+    }
     std::string cvec_tag_cur() const {
         const int s = std::max(0, std::min(cur_, std::max(1, n_seq_) - 1));
-        return cvec.loaded && s < (int) cvec_tag_.size() ? cvec_tag_[(size_t) s] : std::string();
+        const std::string c = cvec.loaded && s < (int) cvec_tag_.size() ? cvec_tag_[(size_t) s] : std::string();
+        const std::string l = lora.loaded && s < (int) lora_tag_.size() ? lora_tag_[(size_t) s] : std::string();
+        return c + l;                    // fixed order: cvec + lora; "" when both off
     }
     // (#1026) the reserve held for the whole run: what each GPU's start and requests allocate after the plan, read from
     // the pack's vram-late.txt by the plan and kept free beside the reserve (src/core/vram_late.hpp; HY4_LATE_FILE /
@@ -3186,7 +3202,8 @@ struct Model::Impl {
             }
         }
         for (size_t i = 0; i < devs.size(); ++i) free_b[i] = free0[i] - o.reserve_gb * 1e9 - (double) scratch_bytes() -
-                                                       (double) late.gpus[i].g.late - (double) cvec_table_bytes();
+                                                       (double) late.gpus[i].g.late - (double) cvec_table_bytes() -
+                                                       (double) lora_table_bytes();
         for (size_t i = 0; i < devs.size(); ++i) late.set_room(i, (size_t) std::max(0.0, free_b[i]));
         // the main GPU: the head's, the drafts', the window's coordination - the fastest memory (then the most VRAM)
         if (o.main_gpu >= (int) devs.size()) {
@@ -5555,6 +5572,8 @@ struct Model::Impl {
         n_seq_ = o.parallel > 1 ? o.parallel : 1;
         cvec_on_.assign((size_t) n_seq_, 0);
         cvec_tag_.assign((size_t) n_seq_, std::string());
+        lora_on_.assign((size_t) n_seq_, 0);
+        lora_tag_.assign((size_t) n_seq_, std::string());
         if (n_seq_ > 1) {
             // (only the ordinary all-VRAM latent cache has one cursor per conversation: the tiered and checkpoint
             //  forms carry their own position state, so they are refused here rather than silently shared)
@@ -5605,6 +5624,24 @@ struct Model::Impl {
                            std::to_string(cvec.points) + ", streams " + std::to_string(cvec.hc) + ", k " +
                            std::to_string(cvec.k) + ", hidden " + std::to_string(cvec.E) + ", scale " +
                            std::to_string(cvec.scale) + ")");
+        }
+        if (!o.lora_file.empty()) {
+            if (o.tp > 1) { err = "--lora is not supported with --tp>1 (the writer a/b dims are full-width)"; return false; }
+            std::string lerr;
+            if (!lora.load(o.lora_file, o.lora_scale, lerr, (uint64_t) g.n_embd, true)) {
+                err = lerr; return false;
+            }
+            if (!lora.notes.empty()) info.push_back("NOTE lora: " + lora.notes);
+            info.push_back("NOTE lora: " + o.lora_file + " loaded (" + lora.digest + ", pairs " +
+                           std::to_string(lora.entries.size()) + ", scale " + std::to_string(lora.scale) + ")");
+            lora_slots_ = hy4::lora_layout(lora, lora_host_);
+            for (int il = 0; il < 128; ++il)
+                for (int w = 0; w < 3; ++w) lora_idx_[il][w] = -1;
+            for (size_t i = 0; i < lora_slots_.size(); ++i) {
+                const auto& s = lora_slots_[i];
+                if (s.layer >= 0 && s.layer < 128 && (int) s.writer >= 0 && (int) s.writer < 3)
+                    lora_idx_[s.layer][(int) s.writer] = (int) i;
+            }
         }
         if (o.max_ctx <= 0 || o.max_ctx > g.context) o.max_ctx = g.context;
         o.max_ctx = (o.max_ctx + g.ix_kpool - 1) / g.ix_kpool * g.ix_kpool;
@@ -6498,6 +6535,14 @@ struct Model::Impl {
                 CK(cudaMemcpy(gp.cvec, cvec.data.data(), cvec.data.size() * sizeof(float), cudaMemcpyHostToDevice));
             }
         }
+        if (lora.loaded && !lora_host_.empty()) {
+            for (Gpu& gp : G) {
+                CK(cudaSetDevice(gp.dev));
+                VPart vp(kVWeights);
+                if (!gp.alloc(gp.lora, lora_host_.size(), err)) return false;
+                CK(cudaMemcpy(gp.lora, lora_host_.data(), lora_host_.size() * sizeof(float), cudaMemcpyHostToDevice));
+            }
+        }
         for (auto& gp : G) st.vram_gb += (double) gp.used / 1e9;
         st.load_s = now_s() - t0;
         char buf[512];
@@ -7090,17 +7135,35 @@ struct Model::Impl {
         k::cvec_project(x, T, g.hc, cvec.k, cvec.E,
                         gp.cvec + (size_t) point * cvec.point_stride(), cvec.scale, true, gp.s);
     }
+    // LoRA rank-1 add on one of the three writer outputs (x: writer input, y: writer output,
+    // called before hc_post_norm so hc_post_norm sees the adapted output).  No-op when off/absent.
+    void lora_add(int il, hy4::LoraWriter w, const float* x, float* y, int T, Gpu& gp) {
+        if (!lora.loaded || il < 0 || il >= 128 || T <= 0 || !x || !y || !gp.lora) return;
+        if (!SP_LORA_ON()) return;
+        const int wi = (int) w;
+        if (wi < 0 || wi >= 3) return;
+        const int idx = lora_idx_[il][wi];
+        if (idx < 0 || idx >= (int) lora_slots_.size()) return;
+        const hy4::LoraSlot& s = lora_slots_[(size_t) idx];
+        k::lora_add(y, x, gp.lora + s.off_a, gp.lora + s.off_b, T, (int) s.K, (int) s.E, lora.scale, gp.s);
+    }
     // Called with the target slot bound (seq_bind(slot) already done), before any
-    // cache query for a request whose effective cvec state may differ from the
+    // cache query for a request whose effective cvec/lora state may differ from the
     // slot's previous request.  Clears that slot's memory-only state (weak, snaps,
-    // SWA ring entries, Dfly2 snap, SWA replay) and updates its switch/tag; disk/slot
-    // lookups are isolated by the tag.
-    bool cvec_begin_request(int slot, bool on) {
-        if (!cvec.loaded || slot < 0 || slot >= std::max(1, n_seq_) || cur_ != slot) return false;
+    // SWA ring entries, Dfly2 snap, SWA replay) and updates both switches/tags; disk/slot
+    // lookups are isolated by the combined tag.
+    bool ctrl_begin_request(int slot, bool cvec_on, bool lora_on) {
+        if ((!cvec.loaded && !lora.loaded) || slot < 0 || slot >= std::max(1, n_seq_) || cur_ != slot) return false;
         if (cvec_on_.size() < (size_t) n_seq_) cvec_on_.assign((size_t) n_seq_, 0);
         if (cvec_tag_.size() < (size_t) n_seq_) cvec_tag_.assign((size_t) n_seq_, std::string());
-        const std::string ntag = on ? cvec.tag : std::string();
-        const bool changed = cvec_on_[(size_t) slot] != (on ? 1 : 0) || cvec_tag_[(size_t) slot] != ntag;
+        if (lora_on_.size() < (size_t) n_seq_) lora_on_.assign((size_t) n_seq_, 0);
+        if (lora_tag_.size() < (size_t) n_seq_) lora_tag_.assign((size_t) n_seq_, std::string());
+        const bool eff_c = cvec_on && cvec.loaded;
+        const bool eff_l = lora_on && lora.loaded;
+        const std::string ntag_c = eff_c ? cvec.tag : std::string();
+        const std::string ntag_l = eff_l ? lora.tag : std::string();
+        const bool changed = cvec_on_[(size_t) slot] != (eff_c ? 1 : 0) || cvec_tag_[(size_t) slot] != ntag_c ||
+                             lora_on_[(size_t) slot] != (eff_l ? 1 : 0) || lora_tag_[(size_t) slot] != ntag_l;
         if (changed) {
             weak_slots();
             if ((size_t) slot < weak_by_slot_.size()) weak_by_slot_[(size_t) slot].clear();
@@ -7155,12 +7218,15 @@ struct Model::Impl {
             for (Layer& l : df.L) clear_layer_state(l);
             if (dev_saved) cudaSetDevice(dev0);
             if (!sp_done.empty()) std::fill(sp_done.begin(), sp_done.end(), 0);
-            // SwaSnap entries are keyed and matched by cvec_tag; keep them for requests of that tag.
+            // SwaSnap entries are keyed and matched by the combined ctrl tag; keep them for requests of that tag.
         }
-        cvec_on_[(size_t) slot] = on ? 1 : 0;
-        cvec_tag_[(size_t) slot] = ntag;
+        cvec_on_[(size_t) slot] = eff_c ? 1 : 0;
+        cvec_tag_[(size_t) slot] = ntag_c;
+        lora_on_[(size_t) slot] = eff_l ? 1 : 0;
+        lora_tag_[(size_t) slot] = ntag_l;
         return changed;
     }
+    bool cvec_begin_request(int slot, bool on) { return ctrl_begin_request(slot, on, lora_on_cur()); }
 
     // A trunk layer's attention half: the hyper-connections' pre-mix, the norm, attn_core, the post-mix
     // (tensor parallel: member tpm's partial output summed over the members - sync v - before the post-mix)
@@ -7632,6 +7698,7 @@ struct Model::Impl {
                                            q8o(f8 && (H * g.v_mla) % 32 == 0 && l.wo.k == H * g.v_mla, gp.xq, gp.xd));
         dbg("attn_gated", l.il, gp, gp.ob, T, (size_t) H * g.v_mla);
         ok = ok && mm(gp, l.wo, gp.ob, (size_t) H * g.v_mla, T, gp.y, E, 1.0f, wo_pre);
+            lora_add(l.il, hy4::LoraWriter::AttnOutput, gp.ob, gp.y, T, gp);
         part(gp, "attn: gate and output", T);
         if (!ok) err = "layer " + std::to_string(l.il) + ": a GEMV the kernels do not take";
         return ok;
@@ -10390,6 +10457,7 @@ struct Model::Impl {
                 const bool hd_pre = k::swiglu(gp.gu, gp.gu + (size_t) T * sf0, sf0, T, sf0, gp.hd, sf0, gp.s4,
                                               q8o(l.sh_down.k == sf0, gp.xq4, gp.xd4));
                 ok = ok && mm(gi, l.sh_down, gp.hd, sf0, T, gp.cur, E, 1.0f, hd_pre);
+            lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gi);
                 CK(cudaEventRecord(gp.evj, gp.s4));
             } else if (pforked) {
                 Gpu gi = gp;
@@ -10404,6 +10472,7 @@ struct Model::Impl {
                 const bool hd_pre = k::swiglu(gp.gu, gp.gu + (size_t) T * sf0, sf0, T, sf0, gp.hd, sf0, gp.s4,
                                               q8o(f8 && l.sh_down.k == sf0, gp.xq4, gp.xd4));
                 ok = ok && mm(gi, l.sh_down, gp.hd, sf0, T, gp.cur, E, 1.0f, hd_pre);
+            lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gi);
                 CK(cudaEventRecord(gp.evf2, gp.s4));  // (gp.cur is ready for all_reduce / add)
             }
             ok = ok && mm(gp, l.router, gp.xf, E, T, gp.rl, g.n_expert, 1.0f, xf_pre);
@@ -10483,6 +10552,7 @@ struct Model::Impl {
                     const bool hd_pre = k::swiglu(gp.gu, gp.gu + (size_t) T * sf, sf, T, sf, gp.hd, sf, s,
                                                   q8o(f8 && l.sh_down.k == sf, gp.xq, gp.xd));
                     ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, gp.cur, E, 1.0f, hd_pre);
+            lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gp);
                     sh_early = true;
                 } else {
                     const size_t n_lat = (size_t) T * lat, n_id = (size_t) T * nu;
@@ -10507,6 +10577,7 @@ struct Model::Impl {
                                         gp.xf, E, T, false);
                     k::swiglu(gp.gu, gp.gu + (size_t) T * sf, sf, T, sf, gp.hd, sf, s);
                     ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, gp.cur, E);
+            lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gp);
                     sh_early = true;
                 }
             }
@@ -10530,6 +10601,7 @@ struct Model::Impl {
                     const bool hd_pre = k::swiglu(gp.gu, gp.gu + (size_t) T * sf, sf, T, sf, gp.hd, sf, s,
                                                   q8o(f8 && l.sh_down.k == sf, gp.xq, gp.xd));
                     ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, gp.cur, E, 1.0f, hd_pre);
+            lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gp);
                     sh_early = true;
                 }
                 if (T <= W) {
@@ -10695,10 +10767,12 @@ struct Model::Impl {
             if (inject) ref_cmp("ffn_moe_out", l.il, gp, gp.latout, (size_t) T * lat, T);
             if (l.tpm >= 0 && model_sum) {   // (HY4_TP_MODEL_SUM=1: each member's own up-projection, summed after)
                 ok = ok && mm(gp, l.rup, gp.latout, lat, T, gp.y, E, 1.0f, lat_pre && T <= W);
+            lora_add(l.il, hy4::LoraWriter::FfnRoutedUp, gp.latout, gp.y, T, gp);
                 if (!forked && !pforked && !sh_early) {   // (shared expert already done on s4 or before routed)
                     const bool hd_pre = k::swiglu(gp.gu, gp.gu + (size_t) T * sf, sf, T, sf, gp.hd, sf, s,
                                                   q8o(f8 && l.sh_down.k == sf, gp.xq, gp.xd));
                     ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, gp.cur, E, 1.0f, hd_pre);
+            lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gp);
                 }
                 if (pforked) CK(cudaStreamWaitEvent(s, gp.evf2, 0));
                 // (the token path, q8f: the shared expert's part goes out added to the routed one's - the sum that
@@ -10722,20 +10796,24 @@ struct Model::Impl {
                 float* sh = gp.latout + (size_t) T * lat;
                 k::swiglu(gp.gu, gp.gu + (size_t) T * sf, sf, T, sf, gp.hd, sf, s);
                 ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, sh, E);
+            lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, sh, T, gp);
                 mark(l.tpm, gp, l.il, 4);
                 if (ok) all_reduce(l.tpm, gp, gp.latout, (size_t) T * (lat + E), v, false);
                 mark(l.tpm, gp, l.il, 5);
                 ok = ok && mm(gp, l.rup, gp.latout, lat, T, gp.y, E, 1.0f, lat_pre && T <= W);
+            lora_add(l.il, hy4::LoraWriter::FfnRoutedUp, gp.latout, gp.y, T, gp);
                 k::add(gp.y, sh, (size_t) T * E, s);
                 if (!ok) err = "layer " + std::to_string(l.il) + ": an FFN kernel did not take its shapes";
                 return ok;
             }
             ok = ok && mm(gp, l.rup, gp.latout, lat, T, gp.y, E, 1.0f, lat_pre && T <= W);
+            lora_add(l.il, hy4::LoraWriter::FfnRoutedUp, gp.latout, gp.y, T, gp);
             dbg("ffn_moe_up", l.il, gp, gp.y, T, E);
             // the shared expert
             if (!sh_early) {
                 k::swiglu(gp.gu, gp.gu + (size_t) T * sf, sf, T, sf, gp.hd, sf, s);
                 ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, gp.cur, E);
+            lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, gp.cur, T, gp);
             }
             dbg("ffn_shexp", l.il, gp, gp.cur, T, E);
             if (inject) ref_cmp("ffn_shexp", l.il, gp, gp.cur, (size_t) T * E, T);
@@ -12404,6 +12482,7 @@ struct Model::Impl {
             err = "layer " + std::to_string(l.il) + ": shared down GEMM failed";
             return false;
         }
+        lora_add(l.il, hy4::LoraWriter::FfnDownShexp, gp.hd, cur_h, Th, gp);
         if (l.n_res > 0) {
             gp.lat16_cur = nullptr;
             if (gp.lat16 != nullptr) {
@@ -12443,6 +12522,7 @@ struct Model::Impl {
             err = "layer " + std::to_string(l.il) + ": rup GEMM failed";
             return false;
         }
+        lora_add(l.il, hy4::LoraWriter::FfnRoutedUp, latout_h, gp.y, Th, gp);
         k::add(gp.y, cur_h, (size_t) Th * E, s);
         k::hc_post_norm(x_h, Th, g.hc, E, gp.y, fpost, l.post_ffn, g.eps, s);
         sst().experts += (int64_t) Th * g.n_used;
@@ -12624,7 +12704,7 @@ struct Model::Impl {
                 const int n_pool = (int) (last_p / g.ix_kpool);
                 const int npool_ld = (int) (o.max_ctx / g.ix_kpool + 1);
                 const int p_bkt = n_pool == 0 ? 0 : std::min(npool_ld, ((n_pool + 63) / 64) * 64);
-                const HsGraphKey key{T, want, p_bkt, SP_CVEC_ON()};
+                const HsGraphKey key{T, want, p_bkt, SP_CVEC_ON(), SP_LORA_ON()};
                 Gpu& lgp = G[(size_t) hs_lead];
                 CK(cudaSetDevice(lgp.dev));
                 auto it = hs_lead_graphs.find(key);
@@ -13258,7 +13338,8 @@ struct Model::Impl {
         // view (never the main thread's mutable globals).
         int64_t swa_replay_lo = -1, swa_replay_hi = -1;
         bool cvec_on = false;                    // request's cvec switch snapshot (SplitPipe stage1)
-        std::string cvec_tag;                    // request's cache tag snapshot
+        bool lora_on = false;                    // request's LoRA switch snapshot (SplitPipe stage1)
+        std::string cvec_tag;                    // request's combined ctrl tag snapshot
 
         size_t eg_n = 0, valid_n = 0, egs_n = 0;
         // These own pinned/device pointers; a value copy would double-free or
@@ -13280,7 +13361,7 @@ struct Model::Impl {
               pos(o.pos), eg(o.eg), valid(o.valid), egs(o.egs),
               eg_n(o.eg_n), valid_n(o.valid_n), egs_n(o.egs_n),
               swa_replay_lo(o.swa_replay_lo), swa_replay_hi(o.swa_replay_hi),
-              cvec_on(o.cvec_on), cvec_tag(std::move(o.cvec_tag)) {
+              cvec_on(o.cvec_on), lora_on(o.lora_on), cvec_tag(std::move(o.cvec_tag)) {
             o.pos = nullptr; o.eg = nullptr; o.valid = nullptr; o.egs = nullptr;
             o.eg_n = o.valid_n = o.egs_n = 0;
         }
@@ -13291,7 +13372,7 @@ struct Model::Impl {
             pos = o.pos; eg = o.eg; valid = o.valid; egs = o.egs;
             eg_n = o.eg_n; valid_n = o.valid_n; egs_n = o.egs_n;
             swa_replay_lo = o.swa_replay_lo; swa_replay_hi = o.swa_replay_hi;
-            cvec_on = o.cvec_on; cvec_tag = std::move(o.cvec_tag);
+            cvec_on = o.cvec_on; lora_on = o.lora_on; cvec_tag = std::move(o.cvec_tag);
             o.pos = nullptr; o.eg = nullptr; o.valid = nullptr; o.egs = nullptr;
             o.eg_n = o.valid_n = o.egs_n = 0;
             return *this;
@@ -13306,6 +13387,7 @@ struct Model::Impl {
     Layer& SP_DFLAYER(size_t i) { return t_sp_stage ? sp_view[t_sp_view].df_layers[i] : df.L[i]; }
     int* SP_POS() { return t_sp_stage ? sp_view[t_sp_view].pos : h_pos; }
     bool SP_CVEC_ON() const { return t_sp_stage ? sp_view[t_sp_view].cvec_on : cvec_on_cur(); }
+    bool SP_LORA_ON() const { return t_sp_stage ? sp_view[t_sp_view].lora_on : lora_on_cur(); }
     std::string SP_CVEC_TAG() const { return t_sp_stage ? sp_view[t_sp_view].cvec_tag : cvec_tag_cur(); }
     int64_t& SP_END() { return t_sp_stage ? sp_view[t_sp_view].s.end : end; }
     int64_t& SP_RINGLO() { return t_sp_stage ? sp_view[t_sp_view].s.ring_lo : ring_lo; }
@@ -13618,6 +13700,7 @@ struct Model::Impl {
         V.swa_replay_lo = slot < (int) swa_replay_lo_.size() ? swa_replay_lo_[(size_t) slot] : -1;
         V.swa_replay_hi = slot < (int) swa_replay_hi_.size() ? swa_replay_hi_[(size_t) slot] : -1;
         V.cvec_on = cvec_on_cur();
+        V.lora_on = lora_on_cur();
         V.cvec_tag = cvec_tag_cur();
         V.layers = L;                          // value copy; device pointers shared by design
         V.df_layers = df.L;
@@ -14873,6 +14956,7 @@ struct Model::Impl {
                         err = "the helper's ffn_routed_up did not take its shapes";
                         return false;
                     }
+                    lora_add(l.il, hy4::LoraWriter::FfnRoutedUp, gv.latout, gv.y, Th, gv);
                     publish_blocks(N + h, gv, gv.y, Th, v);
                 }
             return true;
@@ -14907,6 +14991,7 @@ struct Model::Impl {
                     err = "the helper's ffn_routed_up did not take its shapes";
                     return false;
                 }
+                lora_add(l.il, hy4::LoraWriter::FfnRoutedUp, gp.latout, gp.y, T, gp);
                 if (T > W && blocked && gp.s2) publish_blocks(N + h, gp, gp.y, T, v);
                 else
                     k::publish(gp.y, tp_part + (size_t) (N + h) * tp_stride(), (size_t) T * g.n_embd, hp.cnt,
@@ -15242,14 +15327,56 @@ std::string Model::slot_cvec_tag(int slot) const {
     if (!m) return std::string();
     const int n = std::max(1, m->n_seq_);
     if (slot < 0 || slot >= n || slot >= (int) m->cvec_tag_.size()) return std::string();
-    return m->cvec_tag_[(size_t) slot];
+    const std::string c = m->cvec_tag_[(size_t) slot];
+    const std::string l = (m->lora.loaded && slot < (int) m->lora_tag_.size()) ? m->lora_tag_[(size_t) slot] : std::string();
+    return c + l;                    // combined ctrl tag: cvec + lora
+}
+bool Model::lora_loaded() const { return m && m->lora.loaded; }
+int Model::lora_default() const { return m ? m->o.lora_default : 0; }
+std::string Model::lora_tag(bool on) const { return (m && on && m->lora.loaded) ? m->lora.tag : std::string(); }
+std::string Model::ctrl_tag(bool cvec_on, bool lora_on) const {
+    if (!m) return std::string();
+    const std::string c = (cvec_on && m->cvec.loaded) ? m->cvec.tag : std::string();
+    return hy4::ctrl_combined_tag(c.c_str(), lora_tag(lora_on).c_str());
+}
+void Model::set_slot_lora(int slot, bool on) {
+    if (!m) return;
+    const int n = std::max(1, m->n_seq_);
+    if (slot < 0 || slot >= n) return;
+    if (m->lora_on_.size() < (size_t) n) m->lora_on_.assign((size_t) n, 0);
+    if (m->lora_tag_.size() < (size_t) n) m->lora_tag_.assign((size_t) n, std::string());
+    const bool eff = on && m->lora.loaded;
+    m->lora_on_[(size_t) slot] = eff ? 1 : 0;
+    m->lora_tag_[(size_t) slot] = eff ? m->lora.tag : std::string();
+}
+bool Model::slot_lora(int slot) const {
+    if (!m || !m->lora.loaded) return false;
+    const int n = std::max(1, m->n_seq_);
+    return slot >= 0 && slot < n && slot < (int) m->lora_on_.size() && m->lora_on_[(size_t) slot] != 0;
+}
+std::string Model::slot_lora_tag(int slot) const {
+    if (!m || !m->lora.loaded) return std::string();
+    const int n = std::max(1, m->n_seq_);
+    return slot >= 0 && slot < n && slot < (int) m->lora_tag_.size() ? m->lora_tag_[(size_t) slot] : std::string();
 }
 bool Model::cvec_begin_request(int slot, bool on) {
     if (!m) return false;
     if (m->n_seq_ > 1 && slot != m->cur_) return false;
     return m->cvec_begin_request(slot, on);
 }
+bool Model::ctrl_begin_request(int slot, bool cvec_on, bool lora_on) {
+    if (!m) return false;
+    if (m->n_seq_ > 1 && slot != m->cur_) return false;
+    return m->ctrl_begin_request(slot, cvec_on, lora_on);
+}
 Model::~Model() {
+    if (m) {
+        int dev0 = 0;
+        const bool has_dev = cudaGetDevice(&dev0) == cudaSuccess;
+        for (Gpu& gp : m->G)
+            if (gp.lora) { cudaSetDevice(gp.dev); cudaFree(gp.lora); gp.lora = nullptr; }
+        if (has_dev) cudaSetDevice(dev0);
+    }
     if (m && m->hot.on && m->hot.rounds > 0)
         std::fprintf(stderr, "maya-hy4: HY4_HOT: %lld swaps in %lld rounds, %.2f s; the generated tokens' routes of the "
                      "CPU-lane layers %.1f%% in VRAM\n", (long long) m->hot.swaps, (long long) m->hot.rounds,

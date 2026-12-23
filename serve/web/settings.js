@@ -12,7 +12,7 @@ import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, S, confirmDialog, copyText, emi
 import {usd} from "./sidebar.js";
 import {GLM_KV_BYTES, QWEN4MOE_KV_BYTES, confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadCtxInfo, loadMcp, loadPortInfo, loadShared,
         budgetError, loadThinkBudget, qwen4moeOnCpu, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared} from "./server.js";
-import {ablateOf, chatInstructions, clearBrowser, estimateTokens, setAblate, updateCtxMeter} from "./chats.js";
+import {ablateOf, chatInstructions, clearBrowser, estimateTokens, loraOf, setAblate, setLora, updateCtxMeter} from "./chats.js";
 import {codeBlock, onCodeClick} from "./md.js";
 import {openModelSheet} from "./models.js";
 import {TurboButton} from "./turbo.js";
@@ -231,8 +231,11 @@ function ChatDefaults() {
     </div>
     <${ThinkBudget}/>
     ${(S.health.ablate || {}).available && html`<${Row} label="Refusal ablation (this chat)"
-        sub="Projects the model's refusal direction out of its answers. Off by default; the model's own default is on the Models page.">
+        sub="Projects the model's refusal direction out of its answers. Follows the sidebar cvec default and the model's default unless set for this chat.">
       <${Switch} label="Refusal ablation (this chat)" on=${ablateOf() === true} onChange=${setAblate}/><//>`}
+    ${(S.health.lora || {}).available && html`<${Row} label="LoRA adapter (this chat)"
+        sub="Applies the loaded LoRA GGUF adapter to this chat. Follows the sidebar lora default unless set for this chat.">
+      <${Switch} label="LoRA adapter (this chat)" on=${loraOf() === true} onChange=${setLora}/><//>`}
     <div class="set-block set-block--pens"><span class="set-row__sub">Penalties: none by default (no model has any as a standard). Set one to discourage repeats.</span>
     <div class="set-pair set-pair--3">
       ${[["repetition_penalty", "Repetition", "1.0 off, e.g. 1.1"], ["frequency_penalty", "Frequency", "0 off, e.g. 0.3"],

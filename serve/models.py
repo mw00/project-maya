@@ -90,7 +90,7 @@ MM3_KEYS = ("context", "images", "gpus", "env", "parallel", "draft", "tp", "kv_c
             "cpu_threads", "reserve_gb", "prefill_chunk", "cache_gb", "dspark_conf")
 QWEN_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "draft", "expert_cache", "prefill", "kv", "ram_gb")
 HY4_KEYS = ("context", "images", "gpus", "env", "draft", "tp", "reserve_gb", "prefill_chunk", "cpu_threads", "kv",
-            "parallel")
+            "parallel", "lora")
 HY4_KV_BYTES = 13 * (2 * (512 + 64) + 128 * 4 // 4)   # (maya.py's: its cache a context token, on each GPU of a group)
 HY4_Q4_CONTEXTS = [32768, 65536, 131072, 262144]   # AngelSlim's Q4_K_M: the setup's choices for it (maya.py's HY4_Q4_CONTEXTS)
 # (... and its longer ones, up to the model's 1M, where the cache in the engine's smaller rows is at most this share of
@@ -102,7 +102,7 @@ HY4_STREAM_RAM_BYTES = {"f16": 13 * (512 + 64) * 2, "q8": 13 * (512 + 512 // 32 
 # what maya-hy4 does not have yet, said in plain words when a client asks for it (apply; each one's "off" - HY4_OFF,
 # or nothing - is taken as it is: the page sends back what it was shown)
 HY4_OFF = {"kv_streaming": False}
-HY4_NOT_YET = {"kv_cache": "KV cache: Hy4-Flash's cache rows are auto or 8-bit (its setting kv)",
+HY4_NOT_YET = {"kv_cache": "KV cache: Hy4-Flash's cache rows are auto or 8-bit (its setting kv; 4-bit formats such as nvfp4/rq4 stay as the config sets them)",
                "kv_streaming": "KV streaming: Hy4-Flash's engine turns it on by itself where the context needs it",
                "kv_resident": "KV streaming: Hy4-Flash's engine turns it on by itself where the context needs it"}
 # Inkling-2-Mini (maya-ik2): its settings, and what its engine does not have yet - said in
@@ -651,11 +651,48 @@ def ablate_args(cfg: dict, args: list) -> list:
     return args
 
 
+def lora_file(cfg: dict) -> Path | None:
+    """The config's Hy4 LoRA GGUF adapter (--lora / --lora-gguf) when it is on disk."""
+    args = cfg.get("args") or []
+    for f in (flag(args, "--lora"), flag(args, "--lora-gguf")):
+        if not f:
+            continue
+        p = Path(str(f)).expanduser()
+        if p.is_file():
+            return p
+    return None
+
+
+def lora_choice(cfg: dict) -> dict:
+    """{"available": bool, "why": ...} - the Models page's LoRA default switch (Hy4 only)."""
+    if family(cfg) != "hy4":
+        return {"available": False, "why": "not available for this model"}
+    args = cfg.get("args") or []
+    if (_int(flag(args, "--tp"), 0) or 0) > 1:
+        return {"available": False, "why": "not with tensor parallel (--tp 1 offers it)"}
+    if lora_file(cfg) is None:
+        return {"available": False, "why": "no LoRA adapter file for this model (--lora FILE)"}
+    return {"available": True, "why": ""}
+
+
+def lora_default(cfg: dict) -> bool:
+    """The Models page's default for requests that leave `lora` out: --lora-default 1 / config sampling.lora."""
+    if family(cfg) != "hy4" or lora_file(cfg) is None:
+        return False
+    if (cfg.get("sampling") or {}).get("lora") is True:
+        return True
+    d = flag(cfg.get("args") or [], "--lora-default")
+    return d is not None and str(d).strip().lower() in ("1", "on", "true")
+
+
 def choices(cfg: dict) -> dict:
     """What this config can be set to beyond what it is: a drafter and an image encoder that exist on this PC, and the
     refusal-ablation switch (ablate_choice)."""
     out = _choices(cfg)
     out["ablate"] = ablate_choice(cfg)
+    if family(cfg) == "hy4" and (flag(cfg.get("args") or [], "--lora") or
+                                 flag(cfg.get("args") or [], "--lora-gguf")):
+        out["lora"] = lora_choice(cfg)
     return out
 
 
@@ -669,8 +706,12 @@ def _choices(cfg: dict) -> dict:
     if family(cfg) == "hy4":                           # (images: the pack's mmproj file)
         # (auto: the engine measures once on this PC which decodes fastest - no drafting or a drafter the pack holds)
         drafters = (["mtp"] if hy4_has_mtp(cfg) else []) + (["dfly2"] if hy4_has_dfly2(cfg) else [])
-        return {"draft": (["auto"] if drafters else []) + drafters + ["none"], "images": hy4_has_vision(cfg),
-                "parallel": list(range(1, 9))}
+        out = {"draft": (["auto"] if drafters else []) + drafters + ["none"], "images": hy4_has_vision(cfg),
+               "parallel": list(range(1, 9))}
+        kv = flag(cfg.get("args") or [], "--kv")
+        if kv in ("nvfp4", "rq4"):                 # (the old branch's 4-bit KV: keep it selectable alongside auto/q8)
+            out["kv"] = ["auto", "q8", kv]
+        return out
     if family(cfg) == "ling":
         args = cfg.get("args") or []
         return {"draft": ["on", "none"], "images": bool(flag(args, "--mmproj")), "kv": ["f16", "q8"]}
@@ -737,6 +778,8 @@ def settings_of(cfg: dict) -> dict:
                    prefill_chunk=_int(flag(args, "--chunk")), cpu_threads=_int(flag(args, "--cpu-threads")),
                    parallel=_int(flag(args, "--parallel"), 1),
                    kv=flag(args, "--kv", "auto"))     # (the latent cache's rows: auto, the engine's default)
+        if flag(args, "--lora") or flag(args, "--lora-gguf"):
+            out["lora"] = lora_default(cfg)           # (only when the config loads an adapter)
         return out
     if family(cfg) == "ling":                          # (maya-ling's own defaults where the config names none)
         dr = ling_draft_of(args)
@@ -926,6 +969,21 @@ def apply(cfg: dict, settings: dict) -> dict:
         out["sampling"].pop("ablate", None)
     args = [str(a) for a in out.get("args") or []]
     args = set_flag(args, "--max-context", _num(s, "context", 1024, 1048576, "Context size", none_ok=False))
+    # LoRA adapter's default (--lora-default / config sampling.lora; engine restart applies the flag).  The adapter
+    # file and --lora-scale are never rewritten here - a save only toggles the default for requests without `lora`.
+    if fam == "hy4" and "lora" in settings:
+        if not isinstance(s.get("lora"), bool):
+            raise ValueError("LoRA: on or off")
+        c = can.get("lora")
+        if s["lora"] and (c is None or not c["available"]):
+            raise ValueError("LoRA: " + (c["why"] if c else "no LoRA adapter file for this model (--lora FILE)"))
+        if s["lora"] != lora_default(cfg) or flag(args, "--lora-default") is not None:
+            args = set_flag(args, "--lora-default", "1" if s["lora"] else "0")
+        if isinstance(out.get("sampling"), dict):
+            if s["lora"]:
+                out["sampling"]["lora"] = True
+            else:
+                out["sampling"].pop("lora", None)
 
     gpus = s.get("gpus")
     # (at least one, but maya-qwen4moe on a PC with no GPU its build takes: the setup writes gpu: [] for that config -
@@ -1058,8 +1116,10 @@ def apply(cfg: dict, settings: dict) -> dict:
         #  setup's opt-in faster drafting: the DFly2 drafter's room on a small card; slightly different wording than
         #  the default) --kv q8; a config's own --kv f16 stays offered as it is)
         kv = str(s.get("kv") or "auto")
-        if kv not in ("auto", "q8") and not (kv == "f16" and flag(cfg.get("args") or [], "--kv") == "f16"):
-            raise ValueError("KV cache: auto or 8-bit")
+        orig_kv = flag(cfg.get("args") or [], "--kv")
+        four_bit = orig_kv in ("nvfp4", "rq4")     # the old branch's 4-bit KV formats (--kv nvfp4|rq4)
+        if kv not in ("auto", "q8") and not (orig_kv == kv and (kv == "f16" or four_bit)):
+            raise ValueError("KV cache: auto, 8-bit, nvfp4 or rq4" if four_bit else "KV cache: auto or 8-bit")
         args = drop_flag(args, "--kv") if kv == "auto" else set_flag(args, "--kv", kv)
         # (images: on is the engine's default when the pack has the tower - no flag; off gives its room to the model.
         #  On a card with no room for a picture beside the model the engine itself starts text only and says so)

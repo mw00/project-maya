@@ -189,6 +189,9 @@ struct Options {
     std::string control_vector;   // --control-vector FILE / --cvec FILE: Hy4 refusal-direction .bin (empty: none)
     float cvec_scale = 1.0f;      // --cvec-scale F (projection strength; >0)
     int cvec_default = 1;         // --cvec-default 0|1: request default when `cvec` is omitted (loaded vector only)
+    std::string lora_file;        // --lora FILE: Hy4-flash LoRA GGUF adapter (empty: none, default off)
+    float lora_scale = 1.0f;      // --lora-scale F (uses adapter_scale; alpha=0 is llama.cpp's sentinel)
+    int lora_default = 0;         // --lora-default 0|1: request default when `lora` is omitted (loaded adapter only)
     bool verbose = false;
 };
 
@@ -233,6 +236,19 @@ public:
     /// Bind target slot first (seq_bind), then clear its memory-only cache state on a tag change
     /// and set the switch; returns whether the tag/switch changed.  Call before any cache query.
     bool cvec_begin_request(int slot, bool on);
+    /// Independent LoRA GGUF adapter switch (orthogonal to cvec project-out; both may be on together,
+    /// with the combined cache tag covering cvec + lora).
+    bool lora_loaded() const;
+    int lora_default() const;
+    std::string lora_tag(bool on) const;
+    void set_slot_lora(int slot, bool on);
+    void set_lora_on(bool on) { set_slot_lora(0, on); }
+    bool slot_lora(int slot) const;
+    std::string slot_lora_tag(int slot) const;
+    /// Combined ctrl tag (cvec + lora) used by every cache identity; "" when both are off.
+    std::string ctrl_tag(bool cvec_on, bool lora_on) const;
+    /// Bind target slot first (seq_bind), then update the combined switch/tag and clear memory-only state.
+    bool ctrl_begin_request(int slot, bool cvec_on, bool lora_on);
     /// ids at positions pos0 .. pos0 + n - 1 (the caches hold the positions before pos0: resumable(pos0)); logits_out
     /// (if given) gets the logits of the last `want` positions, [want][vocab] F32
     bool forward(const int* ids, int n, int64_t pos0, int want, float* logits_out, std::string& err);

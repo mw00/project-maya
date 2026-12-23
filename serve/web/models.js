@@ -346,6 +346,19 @@ function withAblate(tabs, m, d) {
   return tabs.length ? [{...tabs[0], rows: [...tabs[0].rows, row]}, ...tabs.slice(1)] : tabs;
 }
 
+// LoRA adapter's default for this model (requests that leave `lora` out; each chat and app can still choose):
+// on the first tab, only where the config loads a Hy4 LoRA adapter (choices.lora) - no switch otherwise
+function withLora(tabs, m, d) {
+  const c = (m.choices && m.choices.lora) || {available: false, why: "this model has no LoRA adapter"};
+  if (!c.available && !d.lora && !(m.choices && m.choices.lora)) return tabs;
+  const row = html`<${Row} label="LoRA adapter" flag="--lora-default" changed=${!same(d.lora, m.settings.lora)}
+    hint=${c.available ? "The default for chats and apps that do not choose: applies this model's LoRA adapter. Saving needs a restart of the engine."
+      : `Not available: ${c.why}.`}>
+    <${Switch} label="LoRA adapter" on=${!!d.lora} disabled=${!c.available && !d.lora}
+      onChange=${(v) => setDraft({lora: v})}/><//>`;
+  return tabs.length ? [{...tabs[0], rows: [...tabs[0].rows, row]}, ...tabs.slice(1)] : tabs;
+}
+
 function fieldsOf(m, d) {
   const s = m.settings, ch = (...ks) => ks.some((k) => !same(d[k], s[k])), glm = m.family === "glm";
   const per = Math.max(1, Number(d.parallel) || 1);   // (several answers at once: a cache each)
@@ -730,6 +743,11 @@ const HY4_KV_BYTES = 16640, HY4_KV_SMALL_BYTES = 9568;
 function hy4Fields(m, d, s, ch, images, gpus) {
   const mtp = m.choices.draft.includes("mtp"), dfly = m.choices.draft.includes("dfly2");
   const tpIds = [...new Set(["auto", 0].concat([s.tp, d.tp].filter((t) => t !== "auto" && t != null).map(Number)))];
+  const kvOptions = [{id: "auto", label: "Auto"},
+    ...(d.kv === "f16" || s.kv === "f16" ? [{id: "f16", label: "F16"}] : []),
+    {id: "q8", label: "8-bit"},
+    ...((m.choices && m.choices.kv) || []).filter((k) => k === "nvfp4" || k === "rq4")
+      .map((k) => ({id: k, label: k === "nvfp4" ? "NVFP4" : "RQ4"}))];
   return [
     {label: "Model", rows: [
       contextRow(m, d, ch, (m.kv_streamed || {})[String(d.context)] ||
@@ -755,8 +773,9 @@ function hy4Fields(m, d, s, ch, images, gpus) {
         warn=${decimal(d.reserve_gb) ? null : "A number of GB, or empty for the default."}>
         <${Dec} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
       html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
-        hint="Auto, the default: F16 rows where the context fits with them, 8-bit rows only where it needs them. 8-bit: the smaller rows at every context - on a small card they leave room for the DFly2 drafter (the setup's --fast-drafting on): faster drafting, slightly different wording than the default.">
-        <${Seg} label="KV cache" value=${d.kv} options=${[{id: "auto", label: "Auto"}, ...(d.kv === "f16" || s.kv === "f16" ? [{id: "f16", label: "F16"}] : []), {id: "q8", label: "8-bit"}]}
+        hint=${"Auto, the default: F16 rows where the context fits with them, 8-bit rows only where it needs them. 8-bit: the smaller rows at every context - on a small card they leave room for the DFly2 drafter (the setup's --fast-drafting on): faster drafting, slightly different wording than the default." +
+          (kvOptions.some((o) => o.id === "nvfp4" || o.id === "rq4") ? " NVFP4 / RQ4: the 4-bit rows this config loads; switching away drops its flag." : "")}>
+        <${Seg} label="KV cache" value=${d.kv} options=${kvOptions}
           onChange=${(v) => setDraft({kv: v})}/><//>`]},
     {label: "Speed", rows: [
       html`<${Row} label="Prompt chunk" flag="--chunk" changed=${ch("prefill_chunk")}
@@ -798,7 +817,7 @@ function Editor({m}) {
   if (!d) return null;
   const rows = d.envRows || Object.entries(d.env || {});
   const setEnv = (r) => setDraft({envRows: r});
-  const tabs = [...withAblate(fieldsOf(m, d), m, d), {label: "Advanced", adv: true}];
+  const tabs = [...withLora(withAblate(fieldsOf(m, d), m, d), m, d), {label: "Advanced", adv: true}];
   const tab = Math.min(MS.tab, tabs.length - 1);
   const sent = toSend(d);
   const keys = Object.keys(s);

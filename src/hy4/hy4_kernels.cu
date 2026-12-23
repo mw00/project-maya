@@ -5247,6 +5247,26 @@ void cvec_project(float* x, int T, int hc, int k, int E, const float* dir, float
         cvec_project_generic_kernel<<<grid, 256, 0, s>>>(x, dir, k, E, hc, scale);
     check("cvec_project");
 }
+// Rank-1 LoRA add on a writer's output: one block per token, the same 256-thread
+// deterministic tree reduction as cvec_project.  K is 1536/8192/16384, E is 3072.
+__global__ void __launch_bounds__(256) lora_add_kernel(float* __restrict__ y, const float* __restrict__ x,
+                                                       const float* __restrict__ a, const float* __restrict__ b,
+                                                       int K, int E, float scale) {
+    const int t = blockIdx.x;
+    const float* xt = x + (size_t) t * K;
+    float* yt = y + (size_t) t * E;
+    float dot = 0.0f;
+    for (int d = threadIdx.x; d < K; d += 256) dot += xt[d] * a[d];
+    dot = block_sum(dot) * scale;
+    for (int d = threadIdx.x; d < E; d += 256) yt[d] += dot * b[d];
+}
+void lora_add(float* y, const float* x, const float* a, const float* b, int T, int K, int E, float scale,
+              cudaStream_t s) {
+    if (!std::isfinite(scale) || scale == 0.0f || T <= 0 || K <= 0 || E <= 0 ||
+        y == nullptr || x == nullptr || a == nullptr || b == nullptr) return;
+    lora_add_kernel<<<(unsigned) T, 256, 0, s>>>(y, x, a, b, K, E, scale);
+    check("lora_add");
+}
 int errors() { return g_err.exchange(0); }
 std::string first_fault() {
     std::lock_guard<std::mutex> lk(g_fault_mu);

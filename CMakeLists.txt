@@ -845,6 +845,9 @@ if(MAYA_BUILD_TESTS)
   # Hy4 control/refusal direction file loader + cache-identity tag helpers (no GPU)
   add_executable(hy4_cvec_test tests/hy4_cvec_test.cpp)
   add_test(NAME hy4_cvec_test COMMAND hy4_cvec_test)
+  # Hy4 LoRA GGUF adapter loader + LoRA-add CPU oracle (no GPU)
+  add_executable(hy4_lora_test tests/hy4_lora_test.cpp)
+  add_test(NAME hy4_lora_test COMMAND hy4_lora_test)
   # maya-hy4's tensor-parallel Summer: immediate first dispatch after construction must not miss gen=1 (src/hy4/hy4_tp.cpp;
   # no GPU)
   add_executable(hy4_tp_summer_test tests/hy4_tp_summer_test.cpp src/hy4/hy4_tp.cpp)
@@ -1792,8 +1795,9 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       target_include_directories(maya-hy4 PRIVATE ${_maya_gpu_include_directories} include src/hy4 src/mm3
                                                   third_party/ggml)
       # maya-hy4's SQLite KV prefix-tree ledger (src/hy4/hy4_kv_index.hpp): libsqlite3 is now linked.
-      # The new headers use the system <xxhash.h> (XXH_INLINE_ALL) and are not included by this
-      # engine yet, so no src/ling include is added here; adding one would recompile every source.
+      # src/hy4/hy4_cvec.hpp and src/hy4/hy4_lora.hpp use the system <xxhash.h> (XXH_INLINE_ALL)
+      # and are included by this engine; no src/ling include is added here (that would recompile
+      # every source).
       target_link_libraries(maya-hy4 PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target} ${_maya_gpu_blas_target}
                                              Threads::Threads sqlite3)
       # 内置 CUDA VMM 显存池（--vram-vmm-reserve-mb / MAYA_HY4_VMM_RESERVE_MB）：

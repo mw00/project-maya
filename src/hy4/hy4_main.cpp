@@ -123,6 +123,7 @@ namespace {
 
 struct Req : mm3::sample::Req {
     int cvec = -1;   // -1 default (on when loaded), 0 off, 1 on; invalid values are rejected by parse_gen
+    int lora = -1;   // -1 default (off unless --lora-default 1), 0 off, 1 on
 };
 
 std::vector<int> parse_ids(const std::string& a) {
@@ -510,6 +511,7 @@ bool parse_gen(const std::string& line, Req& r, std::string* why = nullptr) {
     const bool geni = line.rfind("GENI ", 0) == 0;
     std::istringstream is(line.substr(geni ? 5 : 4));
     r.cvec = -1;
+    r.lora = -1;
     if (!(is >> r.max_new)) return false;
     for (std::string tok; is >> tok;) {
         const size_t eq = tok.find('=');
@@ -541,6 +543,14 @@ bool parse_gen(const std::string& line, Req& r, std::string* why = nullptr) {
             else if (v == "1") r.cvec = 1;
             else {
                 if (why) *why = "cvec/ablate must be 0 or 1";
+                return false;
+            }
+        }
+        else if (k == "lora") {
+            if (v == "0") r.lora = 0;
+            else if (v == "1") r.lora = 1;
+            else {
+                if (why) *why = "lora must be 0 or 1";
                 return false;
             }
         }
@@ -1770,6 +1780,10 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         std::printf("INFO ablate=1\n");
         std::printf("INFO ablate_default=%d\n", m.cvec_default() ? 1 : 0);
     }
+    if (m.lora_loaded()) {
+        std::printf("INFO lora=1\n");
+        std::printf("INFO lora_default=%d\n", m.lora_default() ? 1 : 0);
+    }
     Slots slots(m);
     slots.start(pack);   // (MAYA_HY4_SLOT_KEEP: off unless set - its notes before READY)
     std::printf("READY %lld stop\n", (long long) m.max_ctx());
@@ -1838,7 +1852,9 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         const bool cvec_ref_mode = (ce1 && *ce1) || (ce2 && *ce2);
         const bool cvec_on = m.cvec_loaded() && !cvec_ref_mode &&
                              (r.cvec < 0 ? m.cvec_default() != 0 : r.cvec != 0);
-        const std::string want_cvec_tag = m.cvec_tag(cvec_on);
+        const bool lora_on = m.lora_loaded() && !cvec_ref_mode &&
+                             (r.lora < 0 ? m.lora_default() != 0 : r.lora != 0);
+        const std::string want_cvec_tag = m.ctrl_tag(cvec_on, lora_on);
         const std::string old_cvec_tag = m.slot_cvec_tag(0);
         if (old_cvec_tag != want_cvec_tag) {   // (hard P1: detect/clear BEFORE any cache query)
             if (!state.empty() && slots.on) {
@@ -1848,7 +1864,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             }
             state.clear(); held.clear(); dirty = false;
         }
-        m.cvec_begin_request(0, cvec_on);
+        m.ctrl_begin_request(0, cvec_on, lora_on);
         // The state's shared start (the prompt's last token is always read again: its logits are
         // the first token's).  The raw live scan is needed for the SLOTS decision below;
         // admit_prefix then makes the single, unified choice (live -> store -> snap).
@@ -2254,7 +2270,8 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
 
     struct SlotRun {
         bool busy = false, begun = false, ended = false, cancel = false, ok = true;
-        bool cvec_on = false;               // effective control-vector switch for this request
+        bool cvec_on = false;               // effective ctrl switch (cvec or lora) for this request
+        bool lora_on = false;               // effective LoRA switch for this request
         Req r;
         std::vector<Pic> pics;
         std::vector<int> state;             // tokens in this slot's caches
@@ -2317,6 +2334,10 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
         std::printf("INFO ablate=1\n");
         std::printf("INFO ablate_default=%d\n", m.cvec_default() ? 1 : 0);
     }
+    if (m.lora_loaded()) {
+        std::printf("INFO lora=1\n");
+        std::printf("INFO lora_default=%d\n", m.lora_default() ? 1 : 0);
+    }
     std::printf("INFO parallel=%d: %d independent conversations, token-level rotation\n", N, N);
     if (hot_multi)
         std::printf("INFO HY4_HOT: expert placement swaps at round boundaries with --parallel (HY4_HOT_MULTI=1)\n");
@@ -2354,12 +2375,19 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
     unsigned long long counter = 0;
     int prefill_active[2] = {-1, -1}, prefill_rr[2] = {0, 0};   // per cvec group (F prefill slice)
     int active_grp = 0;                                          // alternating cvec group when both are busy
-    auto cvec_effective = [&](const Req& r) {
+    auto cvec_eff_fn = [&](const Req& r) {
         const char* e1 = std::getenv("HY4_INJECT");
         const char* e2 = std::getenv("HY4_DUMP");
         const bool ref = (e1 && *e1) || (e2 && *e2);
         return m.cvec_loaded() && !ref && (r.cvec < 0 ? m.cvec_default() != 0 : r.cvec != 0);
     };
+    auto lora_eff_fn = [&](const Req& r) {
+        const char* e1 = std::getenv("HY4_INJECT");
+        const char* e2 = std::getenv("HY4_DUMP");
+        const bool ref = (e1 && *e1) || (e2 && *e2);
+        return m.lora_loaded() && !ref && (r.lora < 0 ? m.lora_default() != 0 : r.lora != 0);
+    };
+    auto ctrl_effective = [&](const Req& r) { return cvec_eff_fn(r) || lora_eff_fn(r); };
     auto rid_of = [](const std::string& line) {
         std::istringstream is(line);
         for (std::string t; is >> t;)
@@ -2380,6 +2408,7 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
     auto reset_slot = [](SlotRun& R) {   // (keeps the pinned logits, drops the conversation)
         R.busy = R.begun = R.ended = R.cancel = R.ok = false;
         R.cvec_on = false;
+        R.lora_on = false;
         R.r = Req();
         R.pics.clear(); R.state.clear(); R.held.clear(); R.drafts.clear(); R.confs.clear();
         R.drafts_valid = false; R.sp_win.clear(); R.spjob = -1; R.spk = 0; R.spwant = 1; R.sppos = 0;
@@ -2421,7 +2450,7 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
     auto begin_request = [&](SlotRun& R, int slot) {   // (called with this slot bound)
         // cvec state change: clear this slot's memory-only cache state before any cache query.
         // R.state/R.held are empty at admit; the model clears weak/snaps/SWA/DFly2 state & updates tag.
-        m.cvec_begin_request(slot, R.cvec_on);
+        m.ctrl_begin_request(slot, R.cvec_on && cvec_eff_fn(R.r), R.lora_on);
         // (B3b) The same single arbiter as serve().  With the store off this is exactly
         // "from = 0": R.state / R.held are empty at a new request, no restore happens.
         if (kw[(size_t) slot]) kv_store_writer_wait(kw[(size_t) slot].get(), R.kv_rid);
@@ -2788,7 +2817,8 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
     auto admit = [&](SlotRun& R, Pending& p) {
         reset_slot(R);
         R.r = p.r;
-        R.cvec_on = cvec_effective(p.r);
+        R.cvec_on = ctrl_effective(p.r);
+        R.lora_on = lora_eff_fn(p.r);
         R.pics = std::move(p.pics);
         R.busy = true;
         R.seq = ++counter;
@@ -2866,10 +2896,10 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
         }
         if (quit) break;
         while (!waiting.empty()) {
-            const bool want = cvec_effective(waiting.front().r);
+            const std::string want_tag = m.ctrl_tag(cvec_eff_fn(waiting.front().r), lora_eff_fn(waiting.front().r));
             int pick = -1;
             for (int s = 0; s < N; ++s)
-                if (!S[(size_t) s].busy && m.slot_cvec(s) == want) { pick = s; break; }
+                if (!S[(size_t) s].busy && m.slot_cvec_tag(s) == want_tag) { pick = s; break; }
             if (pick < 0)
                 for (int s = 0; s < N; ++s)
                     if (!S[(size_t) s].busy) { pick = s; break; }
@@ -3639,6 +3669,7 @@ int main(int argc, char** argv) {
                          // (auto, the default: where the context or more experts need it - see Options::kv_streaming)
     long long kv_res_arg = 0;
     bool cvec_file_set = false, cvec_scale_set = false;
+    bool lora_file_set = false, lora_scale_set = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -3686,6 +3717,38 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "--ablate-layer: not supported for Hy4 (its direction file is multi-point: all layers); "
                          "remove --ablate-layer\n");
             return 2;
+        }
+        else if (a == "--lora" || a == "--lora-gguf") {
+            if (lora_file_set) {
+                std::fprintf(stderr, "--lora/--lora-gguf: only one adapter file is supported\n");
+                return 2;
+            }
+            o.lora_file = next();
+            if (o.lora_file.empty()) {
+                std::fprintf(stderr, "%s: a non-empty file path is required\n", a.c_str());
+                return 2;
+            }
+            lora_file_set = true;
+        }
+        else if (a == "--lora-scale") {
+            const std::string v = next();
+            char* end = nullptr;
+            const double d = std::strtod(v.c_str(), &end);
+            if (!end || *end != '\0' || !std::isfinite(d) || d < 0.0 ||
+                d > (double) std::numeric_limits<float>::max()) {
+                std::fprintf(stderr, "--lora-scale: finite value >= 0 expected\n");
+                return 2;
+            }
+            o.lora_scale = (float) d;
+            lora_scale_set = true;
+        }
+        else if (a == "--lora-default") {
+            const std::string v = next();
+            if (v != "0" && v != "1" && v != "on" && v != "off") {
+                std::fprintf(stderr, "--lora-default: expected 0, 1, on or off\n");
+                return 2;
+            }
+            o.lora_default = (v == "1" || v == "on") ? 1 : 0;
         }
         else if (a == "--ids") ids_arg = next();
         else if (a == "--gen") gen = std::atoi(next().c_str());
@@ -3803,6 +3866,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "--cvec-scale/--ablate-scale requires --control-vector/--cvec/--ablate FILE\n");
         return 2;
     }
+    if (lora_scale_set && !lora_file_set) {
+        std::fprintf(stderr, "--lora-scale requires --lora/--lora-gguf FILE\n");
+        return 2;
+    }
+    if (lora_file_set && o.tp > 1) {
+        std::fprintf(stderr, "--lora is not supported with --tp>1 (writer a/b dims are full-width)\n");
+        return 2;
+    }
     if (o.pack.empty()) {
         std::fprintf(stderr, "usage: maya-hy4 --pack <model>/maya-hy4 (--ids @file [--gen N] | --kld ref.kld)\n");
         return 2;
@@ -3829,7 +3900,8 @@ int main(int argc, char** argv) {
         static const char* drop2[] = {"--drafting", "--draft-trial", "--ids", "--gen", "--kld", "--kld-topk", "--chunks",
                                       "--trace", "--images", "--kld-save", "--profile-out", "--parallel",
                                       "--control-vector", "--cvec", "--cvec-scale", "--cvec-default",
-                                      "--ablate", "--ablate-default", "--ablate-scale", "--ablate-layer"};
+                                      "--ablate", "--ablate-default", "--ablate-scale", "--ablate-layer",
+                                      "--lora", "--lora-gguf", "--lora-scale", "--lora-default"};
         for (int i = 1; i < argc; ++i) {
             const std::string x = argv[i];
             if (std::find(std::begin(drop2), std::end(drop2), x) != std::end(drop2)) {
@@ -3881,7 +3953,9 @@ int main(int argc, char** argv) {
         const char* e1 = std::getenv("HY4_INJECT");
         const char* e2 = std::getenv("HY4_DUMP");
         const bool ref = (e1 && *e1) || (e2 && *e2);
-        if (m.cvec_loaded() && !ref) m.cvec_begin_request(0, m.cvec_default() != 0);   // loaded default for direct --ids/--gen
+        if ((m.cvec_loaded() || m.lora_loaded()) && !ref)
+            m.ctrl_begin_request(0, m.cvec_loaded() && m.cvec_default() != 0,
+                                 m.lora_loaded() && m.lora_default() != 0);   // loaded default for direct --ids/--gen
     }
     std::vector<int> ids = parse_ids(ids_arg);
     if (ids.empty()) {

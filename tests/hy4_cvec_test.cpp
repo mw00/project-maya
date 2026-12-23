@@ -124,6 +124,14 @@ int main() {
         CHECK(hy4::split_cvec_identity(base + " swatail=none", base, &out, &sw) && out.empty() && sw, "identity swatail");
         CHECK(hy4::split_cvec_identity(base + tag + " swatail=none", base, &out, &sw) && out == tag && sw,
               "identity cvec+swatail");
+        const std::string ltag = " lora=1:4e4c3bb7662ac83eeb088209d588681f:scale=1:mode=lora_add:pairs=65";
+        CHECK(hy4::split_cvec_identity(base + ltag, base, &out, &sw) && out == ltag && !sw, "identity lora only");
+        CHECK(hy4::split_cvec_identity(base + tag + ltag, base, &out, &sw) && out == tag + ltag && !sw,
+              "identity cvec+lora combined");
+        CHECK(hy4::split_cvec_identity(base + tag + ltag + " swatail=none", base, &out, &sw) &&
+              out == tag + ltag && sw, "identity cvec+lora+swatail");
+        CHECK(!hy4::split_cvec_identity(base + ltag + tag, base, &out, &sw), "wrong cvec/lora order rejected");
+        CHECK(!hy4::split_cvec_identity(base + ltag + ltag, base, &out, &sw), "duplicate lora rejected");
         CHECK(!hy4::split_cvec_identity(base + " swatail=none" + tag, base, &out, &sw), "wrong suffix order rejected");
         CHECK(!hy4::split_cvec_identity(base + tag + tag, base, &out, &sw), "duplicate cvec rejected");
         CHECK(!hy4::split_cvec_identity(base + " extra", base, &out, &sw), "unknown suffix rejected");
