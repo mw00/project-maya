@@ -159,7 +159,7 @@ def hy4_tool_pictures_noted(messages: list) -> list:
                                   if isinstance(i, dict) and i.get("type") in ("image", "video") else i for i in c]}
         out.append(m)
     return out
-from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, THINK_AGAIN, ChatTemplate, Event, OutputParser,  # noqa: E402
+from serve.frontend import (CALL_END, CALL_START, DSML, MINIMAX_NS, THINK_AGAIN, ChatTemplate, Event, OutputParser,  # noqa: E402
                             EFFORT_WORDS, QWEN_EFFORT, anthropic_to_messages, check_messages, config_effort,
                             deepseek_effort_kwargs,
                             deepseek_images,
@@ -6762,10 +6762,15 @@ class Service:
                         # sequence on an empty answer keeps its old meaning: an empty answer, not this note)
                         salvaged = False
                         thought = "".join(reason_said)
-                        if not called and thought.rstrip().endswith(CALL_END):
-                            # only a call the reasoning ENDS with: one it wrote and then went on reasoning past is a
-                            # draft it thought better of (or a quoted example of this server's own syntax), not a call
-                            # it meant to make - and never one the loop guard just blocked (blocked's own key)
+                        # (#030/r1 §3.1) the LAST COMPLETE call the reasoning holds is the one the model
+                        # meant, even when the thinking goes on past it - or is cut mid-flight by the
+                        # think budget (an agent's goal loop retried its calls turn after turn because
+                        # the end-of-thinking test below never saw them; the re-read takes the last
+                        # call, so a draft it crossed out loses to the one it wrote after it) - and
+                        # never one the loop guard just blocked (blocked's own key)
+                        _closer = max(thought.rfind(CALL_END), thought.rfind("</" + DSML + " calls>"))
+                        _opener = max(thought.rfind(CALL_START), thought.rfind("<" + DSML + " invoke"))
+                        if not called and _closer > _opener >= 0:
                             last = None
                             for ev in new_parser(False).feed(thought):
                                 if ev.kind == "tool_call":
