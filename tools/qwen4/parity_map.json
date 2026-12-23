@@ -1398,7 +1398,9 @@
     "setting:MAYA_GLM_MULTI_MTP*",
     "setting:MAYA_GLM_SPEC_HEAD",
     "setting:MAYA_GLM_SPEC_WIN",
-    "setting:HY4_MTP_*"
+    "setting:HY4_MTP_*",
+    "setting:MAYA_NC_MTP_VRAM",
+    "setting:MAYA_NC_MTP_RAM"
    ],
    "status": "partial: MTP drafting with the model's own block and a verify window (GEN spec, spec_mtp; INFO mtp; DONE / DP drafts), the same greedy tokens as without drafts (test_draft.cpp; the harness's row f, MTP on vs off); on the CPU reference only - the GPU backends: 3A (MTP speculative decoding) in 4.1-4.7; a --mtp-check mode comes with 3A's check modes",
    "qwen4moe": [
