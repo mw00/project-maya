@@ -336,6 +336,8 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
                  const Finish* fin = nullptr, bool* fin_done = nullptr, const uint16_t* q16 = nullptr);
 /// Whether sparse_attn(kKvFp4, kAttnWmma) runs the RDNA WMMA kernel on the current device (accepts q16 and fused fin).
 bool sparse_attn_wmma_ready(int heads, int d);
+/// Whether sparse_attn / sparse_attn_rows can run the Volta/Turing FP16 tensor-core kernel on the current device.
+bool sparse_attn_v7_ready(int heads, int d);
 /// (fin, DS4_FIN_FOLD: the few-queries path's plain kernel applies finish(out vectors, fin) in the same launch and sets
 /// *fin_done; elsewhere *fin_done stays false and the caller runs finish)
 /// Whether sparse_attn (kKvFp4, heads_per_block 0) takes T queries through the few-queries path: the selected rows
@@ -351,7 +353,7 @@ struct AttnCkv {
 };
 bool sparse_attn_rows(const float* q, const uint16_t* win, const AttnCkv& c, const int* sel, int sel_stride,
                       const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out,
-                      cudaStream_t s, bool one, const AttnScratch* scr);
+                      cudaStream_t s, bool one, const AttnScratch* scr, bool v7_ok = false);
 /// The window buffer: ext[r] = ring[(p0 - n + r) % n] for the n rows before p0 (zeros before position 0); afterwards
 /// ring[(p0 + t) % n] = ext[n + t] for t < T.  The ring's rows kKvFp8 (each group of 32 at the smallest power-of-two
 /// scale its BF16 values fit under: exact for values on the FP8 grid, the window's), the window buffer's BF16 (p0 = n:
