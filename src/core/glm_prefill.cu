@@ -755,8 +755,17 @@ namespace glmpf {
 // written to p[i] by a kernel queued where the caller puts it on the stream
 __global__ void pf_stamp_kernel(unsigned long long* p, int i) {
     // (wall_clock64, not clock64: on a gfx906 the latter is not one clock across the card - blocks of one launch read
-    // counters a hundred million ticks apart, so a one-thread stamp lands where it likes)
-    if (threadIdx.x == 0 && blockIdx.x == 0) p[i] = wall_clock64();
+    // counters a hundred million ticks apart, so a one-thread stamp lands where it likes.  NVIDIA has no wall_clock64:
+    // its %globaltimer reads nanoseconds - a tick's length is measured where the stamps are read, so the unit is free)
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
+        p[i] = wall_clock64();   // (the Intel build's compatibility layer defines wall_clock64 itself, as 0)
+#else
+        unsigned long long t;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+        p[i] = t;
+#endif
+    }
 }
 void pf_stamp(unsigned long long* p, int i, cudaStream_t s) {
     pf_stamp_kernel<<<1, 1, 0, s>>>(p, i);
