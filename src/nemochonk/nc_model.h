@@ -140,6 +140,8 @@ struct wmat {
     int64_t n_out = 0;
     uint64_t rb = 0;
     uint64_t expert_stride = 0;
+    const exl3_mat * ex = nullptr;
+    const int32_t * perm = nullptr;
 
     const uint8_t * row(int64_t r) const { return data + (uint64_t) r * rb; }
 };
@@ -186,6 +188,7 @@ class model {
     std::unique_ptr<gguf_model_file> mtp_file_;
     std::vector<std::unique_ptr<gguf_tensor>> synth_tensors_;
     std::vector<std::vector<uint8_t>>         synth_bufs_;
+    std::vector<std::vector<int32_t>>         synth_perms_;
     std::vector<std::string>         files_;
     uint64_t                         data_bytes_ = 0;
     bool                             mtp_ok_ = false;

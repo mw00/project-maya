@@ -54,6 +54,7 @@ enum ggml_type_id : uint32_t {
     T_FITQ       = 0x120,
     T_FITQ_TABLE = 0x121,
     T_I8G128     = 0x122,
+    T_EXL3       = 0x123,
 };
 
 struct type_info {
@@ -84,8 +85,15 @@ struct gguf_kv {
     std::vector<std::string> strs;  // string array
 };
 
+struct exl3_mapped_region;
 struct fitq_tensor_desc;
 struct fitq_table_desc;
+struct exl3_mat {
+    const uint32_t * trellis = nullptr;
+    const uint16_t * suh = nullptr;
+    const uint16_t * svh = nullptr;
+    int k = 0, n = 0, k2 = 0, cb = 2, ld = 0;
+};
 struct fitq_backing {
     virtual ~fitq_backing() = default;
 };
@@ -102,6 +110,8 @@ struct gguf_tensor {
     uint64_t                 nbytes = 0;
     const fitq_tensor_desc * fq     = nullptr;       // non-null when type == T_FITQ
     const fitq_table_desc *  fqt    = nullptr;       // non-null when type == T_FITQ_TABLE
+    const exl3_mat *         ex     = nullptr;       // non-null when type == T_EXL3; one entry per expert
+    const int32_t *          perm   = nullptr;       // source-column to engine-column permutation (EXL3 only)
 
     int64_t nelements() const { return ne[0] * ne[1] * ne[2] * ne[3]; }
     int64_t nrows() const { return ne[1] * ne[2] * ne[3]; }
@@ -109,6 +119,8 @@ struct gguf_tensor {
 };
 
 class mapped_file;
+class gguf_model_file;
+std::unique_ptr<gguf_model_file> open_exl3(const std::string & path);
 
 // the tensor a PLE table file (convert_hf_to_gguf.py --ple-only) holds, and nothing else
 extern const char * const k_ple_table_tensor;  // "per_layer_token_embd.weight"
@@ -190,6 +202,9 @@ public:
 private:
     gguf_model_file();
     friend struct fitq_view_builder;
+    friend struct exl3_view_builder;
+    friend std::unique_ptr<gguf_model_file> open_exl3(const std::string & path);
+    friend std::vector<exl3_mapped_region> exl3_model_mappings(const gguf_model_file & model);
 
     std::string                                  path_;
     uint32_t                                     version_    = 0;

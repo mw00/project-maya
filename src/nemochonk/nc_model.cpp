@@ -1,6 +1,7 @@
 // Project Maya - nemochonk
 #include "nc_model.h"
 
+#include "nc_exl3.h"
 #include "nc_quant.h"
 
 #include <algorithm>
@@ -64,7 +65,7 @@ const gguf_tensor & need_in(const gguf_model_file & f, const std::string & name,
     const gguf_tensor * t = f.tensor(name);
     if (!t) { throw error("missing tensor: " + name); }
     expect_shape(*t, ne, "tensor");
-    if (!quant_can_dequantize(t->type)) {
+    if (t->type != T_EXL3 && !quant_can_dequantize(t->type)) {
         throw error("tensor " + name + " has unsupported type " + std::to_string(t->type) + " (" +
                     type_name(t->type) + ")");
     }
@@ -75,7 +76,7 @@ const gguf_tensor * opt_in(const gguf_model_file & f, const std::string & name, 
     const gguf_tensor * t = f.tensor(name);
     if (!t) { return nullptr; }
     expect_shape(*t, ne, "tensor");
-    if (!quant_can_dequantize(t->type)) {
+    if (t->type != T_EXL3 && !quant_can_dequantize(t->type)) {
         throw error("tensor " + name + " has unsupported type " + std::to_string(t->type) + " (" +
                     type_name(t->type) + ")");
     }
@@ -447,12 +448,19 @@ wmat wmat_of(const gguf_tensor & t, int64_t expert) {
     w.type = t.type;
     w.n_in = t.ne[0];
     w.n_out = t.ne[1];
-    w.rb = row_bytes(t.type, t.ne[0]);
-    w.expert_stride = w.rb * (uint64_t) t.ne[1];
     if (expert < 0 || expert >= (t.ne[2] ? t.ne[2] : 1) * (t.ne[3] ? t.ne[3] : 1)) {
         throw error("expert " + std::to_string(expert) + " is outside tensor " + t.name);
     }
-    w.data = t.data + (uint64_t) expert * w.expert_stride;
+    if (t.type == T_EXL3) {
+        if (!t.ex) { throw error("missing EXL3 matrix descriptor for " + t.name); }
+        w.ex = &t.ex[expert];
+        w.perm = t.perm;
+        w.data = reinterpret_cast<const uint8_t *>(w.ex->trellis);
+    } else {
+        w.rb = row_bytes(t.type, t.ne[0]);
+        w.expert_stride = w.rb * (uint64_t) t.ne[1];
+        w.data = t.data + (uint64_t) expert * w.expert_stride;
+    }
     if (t.n_dims > 3 && t.ne[3] > 1) {
         throw error("tensor " + t.name + " has more than three dimensions");
     }
@@ -546,6 +554,23 @@ std::unique_ptr<model> model::load(const std::string & path, const model_load_op
         const int64_t n_out = src.ne[1];
         if (n_out % (heads * hh) != 0) { throw error("cannot reorder rows of " + src.name); }
         const int64_t sub = n_out / (heads * hh);
+        if (src.type == T_EXL3 && src.ex != nullptr) {
+            m->synth_perms_.emplace_back((size_t) n_out);
+            auto & perm = m->synth_perms_.back();
+            for (int64_t r = 0; r < hh; ++r) {
+                for (int64_t h = 0; h < heads; ++h) {
+                    for (int64_t d = 0; d < sub; ++d) {
+                        perm[(h * hh + r) * sub + d] = (int32_t) ((r * heads + h) * sub + d);
+                    }
+                }
+            }
+            auto t = std::make_unique<gguf_tensor>(src);
+            t->name = name;
+            t->perm = perm.data();
+            const gguf_tensor * p = t.get();
+            m->synth_tensors_.push_back(std::move(t));
+            return p;
+        }
         const uint64_t rb = row_bytes(src.type, n_in);
         std::vector<uint8_t> buf((size_t) ((uint64_t) n_out * rb));
         for (int64_t r = 0; r < hh; ++r) {

@@ -656,6 +656,26 @@ __device__ __forceinline__ void slice_frags(const uint32_t (&w)[Words<K2>::R], u
         decode_states<cb>(s, f);
         return;
     }
+    if constexpr (Perm && K2 == 6) {
+        // The eight 3-bit steps span two words. Read those words from the
+        // lanes holding them instead of staging all 24 words in LDS.
+        constexpr int words = Words<K2>::W;
+        const int end = (lane * 8 + 257) * 3 + 21;
+        const int first = (end - 37) >> 5, last = (end - 1) >> 5;
+        const int shift = ((last + 1) << 5) - end;
+        const uint32_t a = __builtin_amdgcn_ds_bpermute((first % words) << 2, w[0]);
+        const uint32_t b = __builtin_amdgcn_ds_bpermute((last % words) << 2, w[0]);
+        const uint32_t hi = fsh32(b, a, shift);
+        const uint32_t lo = fsh32(hi, a >> shift, 12);
+        uint32_t states[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            states[7 - j] = hi >> (3 * j);
+            states[3 - j] = lo >> (3 * j);
+        }
+        decode_states<cb, Pk>(states, f);
+        return;
+    }
     if constexpr (Perm && (K2 & 1) != 0 && Words<K2>::R == 1) {
         // a half-integer K without the stage: frag8_half's four words fetched from the lanes holding them (lane i
         // holds word i) by ds_bpermute - no LDS write, no syncs.  The same words, so the same states and bits
@@ -1830,6 +1850,83 @@ __device__ __forceinline__ void mix_gemv(int k2, const uint32_t* tr, int ld, int
     }
 }
 
+#if defined(MAYA_USE_HIP)
+struct Relu2Plan {
+    Relu2Pick picks[kMaxRelu2Experts];
+    const Relu2Pick* device_picks;
+    int count, width, ff, splits, split_width;
+    const float* x;
+    const float* weights;
+    float* hidden;
+    float* partial;
+    float* out;
+};
+
+__device__ __forceinline__ const Relu2Pick& relu2_pick(const Relu2Plan& plan, int e) {
+    return plan.device_picks ? plan.device_picks[e] : plan.picks[e];
+}
+
+
+template <int cb, bool Up>
+__global__ void EXL3_BOUNDS(2) relu2_moe_project(Relu2Plan p) {
+    __shared__ __align__(16) MixSmem sm;
+    const int g = blockIdx.x, e = blockIdx.y, split = blockIdx.z;
+    const auto& pick = relu2_pick(p, e);
+    const Mat& m = Up ? pick.up : pick.down;
+    Xin x;
+    x.f = Up ? p.x : p.hidden + (size_t) e * p.ff;
+    const int begin = Up ? 0 : split * p.split_width;
+    const int end = Up ? m.k : min(m.k, begin + p.split_width);
+    mix_gemv<cb>(m.k2, m.trellis, m.ld ? m.ld : m.n / 16, g * 8, begin, end, x, m.suh, 1, sm);
+    const int col = g * kCols;
+    const float* acc = mix_out(m.k2, sm);
+    if constexpr (Up) {
+        if (threadIdx.x < 32) {
+            float values[4];
+            block_out_r(acc, m.svh + col, values);
+            const int c = col + threadIdx.x * 4;
+            float* dst = p.hidden + (size_t) e * p.ff + c;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float act = fmaxf(0.0f, 16.0f * tanhf(values[j] * 0.0625f));
+                dst[j] = act * act;
+            }
+        }
+    } else {
+        split_store(acc, 1, [&](int) {
+            return p.partial + ((size_t) e * p.splits + split) * p.width + col;
+        });
+    }
+}
+
+__global__ void relu2_moe_reduce(Relu2Plan p) {
+    __shared__ float contributions[kMaxRelu2Experts][kCols];
+    const int col = blockIdx.x * kCols, warp = threadIdx.x / 32;
+    const int lane = threadIdx.x & 31;
+    for (int e = warp; e < p.count; e += kWarps) {
+        float v[4] = {};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            for (int split = 0; split < p.splits; ++split) {
+                v[j] += p.partial[((size_t) e * p.splits + split) * p.width + col + lane * 4 + j];
+            }
+        }
+        had128(v, lane);
+        const uint16_t* scale = relu2_pick(p, e).down.svh + col + lane * 4;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { contributions[e][lane * 4 + j] = v[j] * h2f(scale[j]); }
+    }
+    __syncthreads();
+    if (threadIdx.x < kCols) {
+        float sum = 0.0f;
+        for (int e = 0; e < p.count; ++e) {
+            sum += p.weights[relu2_pick(p, e).slot] * contributions[e][threadIdx.x];
+        }
+        p.out[col + threadIdx.x] = sum;
+    }
+}
+#endif
+
 // moe_gate_up_kernel, each expert at its class's K
 template <int cb>
 __global__ void EXL3_BOUNDS(2) moe_gate_up_mix_kernel(const KMoe a, const KMix mx) {
@@ -2821,7 +2918,7 @@ __global__ void __launch_bounds__(kThreads) hip_set_kernel(SetArgs a, const floa
     const int row = start - a.row0 + (int) blockIdx.x * kTok;
     const int nc = min(kTok, end - start - (int) blockIdx.x * kTok);
     if (nc <= 0) return;
-    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* blob = a.eptr ? blob_at(a.eptr[e]) : a.wbase + (size_t) e * a.stride;
     if constexpr (gate_up) {
         Xin in;
         if (warp < nc) in.f = x + (size_t) idx[row + warp] * ldx;
@@ -2962,7 +3059,7 @@ __global__ void __launch_bounds__(kThreads) hip_scalar_set_kernel(SetArgs a, con
     const int row = start - a.row0 + (int) blockIdx.x * NR;
     const int nc = min(NR, end - start - (int) blockIdx.x * NR);
     if (nc <= 0) return;
-    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* blob = a.eptr ? blob_at(a.eptr[e]) : a.wbase + (size_t) e * a.stride;
     if constexpr (gate_up) {
         Xin in[(NR + 7) / 8];
         for (int j = 0; j < (NR + 7) / 8; ++j)
@@ -3513,7 +3610,7 @@ __device__ __forceinline__ void wmma_set_body(const SetArgs& a, const float* x, 
     const int row = start - a.row0 + (int) blockIdx.x * NR;
     const int nc = min(NR, end - start - (int) blockIdx.x * NR);
     if (nc <= 0) return;
-    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* blob = a.eptr ? blob_at(a.eptr[e]) : a.wbase + (size_t) e * a.stride;
     auto gemm = [&](int r, const auto& in) -> const float* {
         const int ld = r < 2 ? a.n_ff / 16 : a.n_embd / 16, k1 = r < 2 ? a.n_embd : a.n_ff;
         block_gemm_w<K2, cb, K2, NR, Perm, Shaped>((const uint32_t*) (blob + a.lay.trellis[r]), ld, g * 8, 0, k1, in,
@@ -4722,6 +4819,67 @@ static bool mixed_ok(const MixedLayouts& mx, const char* what) {
     return ok;
 }
 
+#if defined(MAYA_USE_HIP)
+static bool launch_relu2_moe(Relu2Plan p, int cb, cudaStream_t s) {
+    if (p.count < 1 || p.count > kMaxRelu2Experts || cb < 0 || cb > 2 ||
+        p.width <= 0 || p.ff <= 0 || p.width % kCols || p.ff % kCols) { return false; }
+    auto* sc = scratch(s);
+    if (sc == nullptr) { return false; }
+    const int count = p.count, width = p.width, ff = p.ff;
+    p.split_width = 512;
+    p.splits = (ff + p.split_width - 1) / p.split_width;
+    if ((size_t) count * ff > kHFloats || (size_t) count * p.splits * width > kPartFloats) { return false; }
+    p.hidden = sc->h;
+    p.partial = sc->part;
+    auto project = [&](auto codebook) {
+        constexpr int CB = decltype(codebook)::value;
+        relu2_moe_project<CB, true><<<dim3(ff / kCols, count), kThreads, 0, s>>>(p);
+        relu2_moe_project<CB, false><<<dim3(width / kCols, count, p.splits), kThreads, 0, s>>>(p);
+    };
+    if (cb == 0) { project(std::integral_constant<int, 0>{}); }
+    else if (cb == 1) { project(std::integral_constant<int, 1>{}); }
+    else { project(std::integral_constant<int, 2>{}); }
+    relu2_moe_reduce<<<width / kCols, kThreads, 0, s>>>(p);
+    launch_check("relu2_moe");
+    return true;
+}
+
+bool relu2_moe(const Relu2Pick* picks, int count, const float* x, const float* weights, float* out, cudaStream_t s) {
+    if (count < 1 || count > kMaxRelu2Experts) { return false; }
+    const int width = picks[0].up.k, ff = picks[0].up.n, cb = picks[0].up.cb;
+    if (cb < 0 || cb > 2 || width <= 0 || ff <= 0 || width % kCols || ff % kCols) { return false; }
+    auto covered = [cb](const Mat& m) {
+        return m.cb == cb && (m.k2 == 2 || m.k2 == 4 || m.k2 == 6 || m.k2 == 8);
+    };
+    for (int e = 0; e < count; ++e) {
+        if (picks[e].up.k != width || picks[e].up.n != ff || picks[e].down.k != ff || picks[e].down.n != width ||
+            !covered(picks[e].up) || !covered(picks[e].down)) { return false; }
+    }
+    Relu2Plan p{};
+    std::copy_n(picks, count, p.picks);
+    p.count = count;
+    p.width = width;
+    p.ff = ff;
+    p.x = x;
+    p.weights = weights;
+    p.out = out;
+    return launch_relu2_moe(p, cb, s);
+}
+
+bool relu2_moe_device(const Relu2Pick* picks, int count, int width, int ff, int cb,
+                      const float* x, const float* weights, float* out, cudaStream_t s) {
+    Relu2Plan p{};
+    p.device_picks = picks;
+    p.count = count;
+    p.width = width;
+    p.ff = ff;
+    p.x = x;
+    p.weights = weights;
+    p.out = out;
+    return launch_relu2_moe(p, cb, s);
+}
+#endif
+
 void moe_gate_up(const MoeArgs& a, const float* x, float* h, cudaStream_t s) {
     if (a.mix.n > 0) {   // (a mixed layer: the same arithmetic on every GPU, no legacy kernels)
         KMoe m;
@@ -4999,8 +5157,13 @@ template <int K2, int cb> struct RunWmmaGateUp {
 template <int K2, int cb> struct RunWmmaDown {
     static void run(const SetArgs& a, const uint16_t* h, int ldh, float* y, int ldy, cudaStream_t s) {
 #if defined(MAYA_USE_HIP)
-        if constexpr (K2 == 4 || K2 == 5)
-            if (wmma_shape()) {
+        if constexpr (K2 == 4 || K2 == 5 || K2 == 6) {
+            const bool enabled = [] {
+                if constexpr (K2 != 6) return true;
+                const char* value = std::getenv("EXL3_WMMA_K3_SHAPE");
+                return value && std::atoi(value) != 0;
+            }();
+            if (enabled && wmma_shape()) {
                 auto go = [&](auto nr, auto w6) {
                     constexpr int NR = decltype(nr)::value;
                     const dim3 grid((a.max_rows + NR - 1) / NR, a.n_embd / kCols, a.n_exp);
@@ -5016,6 +5179,7 @@ template <int K2, int cb> struct RunWmmaDown {
                 else go(std::integral_constant<int, 16>{}, std::false_type{});
                 return;
             }
+        }
 #endif
         with_rows([&](auto nr) {
             constexpr int NR = decltype(nr)::value;

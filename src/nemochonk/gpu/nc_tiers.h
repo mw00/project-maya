@@ -630,7 +630,7 @@ inline void run_ssd_jobs(const std::vector<SsdCopyJob> & jobs, bool drop_mmap) {
     for (auto & x : th) { x.join(); }
 }
 
-inline std::vector<uint32_t> load_expert_hot_order(const std::string & path, uint32_t n_layers, uint32_t n_expert) {
+inline std::vector<uint64_t> load_expert_profile_counts(const std::string & path, uint32_t n_layers, uint32_t n_expert) {
     if (path.empty() || n_layers == 0 || n_expert == 0) { return {}; }
     std::ifstream f(path);
     if (!f) { return {}; }
@@ -647,6 +647,12 @@ inline std::vector<uint32_t> load_expert_hot_order(const std::string & path, uin
             counts[(size_t) l * (size_t) n_expert + (size_t) e] = c;
         }
     }
+    return counts;
+}
+
+inline std::vector<uint32_t> load_expert_hot_order(const std::string & path, uint32_t n_layers, uint32_t n_expert) {
+    const auto counts = load_expert_profile_counts(path, n_layers, n_expert);
+    if (counts.empty()) { return {}; }
     std::vector<uint32_t> order((size_t) n_layers * (size_t) n_expert);
     for (uint32_t il = 0; il < n_layers; ++il) {
         std::vector<uint32_t> idx(n_expert);

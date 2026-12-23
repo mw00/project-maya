@@ -53,6 +53,13 @@
 #endif
 
 namespace maya::kernels::cpu {
+
+template <typename T> static T exl3_read(const T * data, size_t i) {
+    T value;
+    std::memcpy(&value, reinterpret_cast<const uint8_t *>(data) + i * sizeof(value), sizeof(value));
+    return value;
+}
+
 namespace {
 
 constexpr uint32_t kMul1 = 0x83DCD12Du;
@@ -131,7 +138,7 @@ void band_scalar(const Exl3Part& m, const float* xh, int tc0, int ks0, int ks1, 
             for (int r = 0; r < 16; ++r) {
                 const float xv = xh[ks * 16 + r];
                 for (int c = 0; c < 16; ++c) {
-                    const uint64_t a = w[T.i0[r][c]], b = w[T.i1[r][c]];
+                    const uint64_t a = exl3_read(w, T.i0[r][c]), b = exl3_read(w, T.i1[r][c]);
                     const uint32_t st = (uint32_t) (((a << 32) | b) >> T.sr[r][c]) & 0xffffu;
                     const uint32_t x = st * kMul1;
                     const int s = (int) ((x & 0xffu) + ((x >> 8) & 0xffu) + ((x >> 16) & 0xffu) + (x >> 24));
@@ -1657,7 +1664,7 @@ float exl3_cpu_prepare_block(const uint16_t* suh, const float* x, float* xh) {
     if (exl3_cpu_tier() >= 2) return prepare_block_avx512(suh, x, xh);
     if (exl3_cpu_tier() == 1) return prepare_block_avx2(suh, x, xh);
 #endif
-    for (int i = 0; i < 128; ++i) xh[i] = x[i] * f32_from_f16(suh[i]);
+    for (int i = 0; i < 128; ++i) xh[i] = x[i] * f32_from_f16(exl3_read(suh, i));
     had128(xh);
     double sum = 0.0;
     for (int i = 0; i < 128; ++i) sum += xh[i];
@@ -1781,7 +1788,7 @@ void exl3_cpu_band_out(const Exl3Part& m, const float* acc, float xsum, int c0, 
 #endif
     for (int i = 0; i < 128; ++i) y[i] = acc[i] * ki + kz;
     had128(y);
-    for (int i = 0; i < 128; ++i) y[i] *= f32_from_f16(m.svh[c0 + i]);
+    for (int i = 0; i < 128; ++i) y[i] *= f32_from_f16(exl3_read(m.svh, c0 + i));
 }
 
 void exl3_cpu_band(const Exl3Part& m, const float* xh, float xsum, int c0, float* y) {
