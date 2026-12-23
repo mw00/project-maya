@@ -1757,6 +1757,10 @@ const slots = {
   solo: byLabel(mHip, 1, "Answers at once").warn,
 };
 const flags = groups.flatMap((g) => g.rows).map((r) => r && r.props && r.props.flag).filter(Boolean);
+const custom = {...mCpu, backend: "cuda", command: {args: ["--backend", "cuda", "--k", "kvarn3", "--v", "kvarn6"]},
+  choices: {...mCpu.choices, kv: ["auto", "f16", "q8", "custom"]}, settings: {...mCpu.settings, kv: "custom"}};
+const row = md.fieldsOf(custom, custom.settings).flatMap(g => g.rows).find(r => r?.props?.label === "KV cache");
+const seg = [row.props.children].flat()[0].props;
 st.S.health = {model: "nemochonk-nano-95b-a7b-preview", version: "1.2.24", images: true};
 st.S.metrics = {engine: {engine_kind: "nemochonk", backend: "cpu", kv: "f16", experts: 128, spec: "none", max_context: 32768, trained_context: 1048576, images: true}};
 const cpuFacts = Object.fromEntries(set.facts());
@@ -1766,6 +1770,15 @@ st.S.ctxInfo = {context: 32768};
 const fourChats = sv.ctxEstimate(65536);
 const noHead = sv.nemochonkLiveKv({engine_kind: "nemochonk", backend: "cpu", parallel: 2, spec: "lookup"}, 65536);
 const autoLong = sv.nemochonkKvPerToken("auto", 2, true, 1048576);
+const running = {...custom, running: true, settings: {...custom.settings, parallel: 2}};
+const liveHint = () => byLabel(running, 2, "Context size").below.props.hint;
+st.S.metrics.engine = {...st.S.metrics.engine, backend: "cuda", parallel: 2, mtp: 1,
+  kv: "kvarn3/kvarn6-it16-pt0-d256-i4x128-g128"};
+const liveCustom = liveHint();
+st.S.metrics.engine.kv = "q8-pt1024-d256-i4x128-g128";
+const liveTail = sv.ctxEstimate(32768);
+st.S.ctxInfo = {context: 32768, kv_ctx: 32768, kv_gb: 0.5};
+const measured = liveHint();
 console.log(JSON.stringify({
   name: lib.modelName("nemochonk-nano-95b-a7b-preview"),
   shortName: lib.modelName("nemochonk-nano-95b"),
@@ -1774,11 +1787,13 @@ console.log(JSON.stringify({
   onCpu: sv.nemochonkOnCpu({engine_kind: "nemochonk", backend: "cpu"}),
   onHip: sv.nemochonkOnCpu({engine_kind: "nemochonk", backend: "hip"}),
   backCpu: md.backendOf(mCpu), backHip: md.backendOf(mHip),
+  customContext: byLabel(custom, 2, "Context size").below.props.hint,
+  selected: seg.value, options: seg.options.map(o => o.id), hint: row.props.hint,
   flags, slots,
   tierKeys: mon.tierSet({engine_kind: "nemochonk"}).map((x) => x.key),
   tipCpu: mon.tierTip({vram_hit: 0.1}, {engine_kind: "nemochonk", backend: "cpu"}),
   tipGpu: mon.tierTip({vram_hit: 0.2}, {engine_kind: "nemochonk", backend: "hip"}),
-  cpuFacts, hipFacts, fourChats, noHead, autoLong,
+  cpuFacts, hipFacts, fourChats, noHead, autoLong, liveCustom, liveTail, measured,
 }));""", fields=True)
         self.assertEqual(got["name"], "NemoChonk Nano 95B-A7B")
         self.assertEqual(got["shortName"], "NemoChonk Nano 95B")
@@ -1790,6 +1805,13 @@ console.log(JSON.stringify({
         self.assertFalse(got["onHip"])
         self.assertEqual(got["backCpu"], "CPU")
         self.assertEqual(got["backHip"], "HIP")
+        self.assertEqual(got["selected"], "custom")
+        self.assertEqual(got["options"], ["auto", "f16", "q8", "custom"])
+        self.assertNotIn("GB", got["customContext"])
+        self.assertNotIn("GB", got["liveCustom"])
+        self.assertIsNone(got["liveTail"])
+        self.assertIn("0.5 GB", got["measured"])
+        self.assertIn("precision tail", got["hint"])
         self.assertIn("in RAM", got["slots"]["cpu"])
         self.assertIn("in VRAM", got["slots"]["gpu"])
         self.assertIn("NVIDIA and AMD", got["slots"]["mixed"])

@@ -235,6 +235,44 @@ The launcher accepts `--parallel 2 --drafting auto` for two simultaneous chats. 
   - `MAYA_NC_SLOT_KEEP=1` (plus `MAYA_NC_SLOT_CAP`, `MAYA_NC_SLOT_MIN`, `MAYA_NC_SLOT_MIB`, `MAYA_NC_SLOT_FILE`, `MAYA_NC_SLOT_FILE_MIB`; `MAYA_Q4_SLOT_*` aliases also accepted): Park idle conversations (KV cache + GDP recurrent state + restore points) in RAM on session switches and persist to `.ncslots` on disk across restarts (CPU, CUDA, HIP, and SYCL backends).
   - `id_slot`: Supported in API requests when running with `--parallel N` (**v1.2.31+**).
 
+#### NemoChonk CUDA cache options
+
+Run `maya-nemochonk --kv-capabilities` without a model to inspect the build's JSON. Look for `"packed_backend":"cuda"` and 49 ordered `kvarn_pairs`. These routes require sparse MQA with 256-wide keys and values and a 4×128 top-2048 indexer. The index cache and MTP cache use Q8. The bare engine still defaults to F16 and setup defaults to `--kv auto`.
+
+Replace the cache options in the **engine** command or saved `args` with one of these examples.
+
+| Engine options | Trunk cache |
+|---|---|
+| `--kv q8 --kv-tail 1024` | Q8 with the most recent 1,024 positions in FP16 for attention |
+| `--k kvarn4 --v kvarn4` | 4-bit keys and values with the open group in FP16 |
+| `--k kvarn5 --v kvarn5 --kv-tail 1024` | 5-bit keys and values with an FP16 precision tail (PT) |
+| `--k kvarn6 --v kvarn6 --kv-tail 1024 --kv-kvarn-iters 16` | 6-bit keys and values with PT and explicit fitting passes |
+
+Choose both `--k` and `--v` independently from `kvarn2` through `kvarn8`. Omit `--kv` for these pairs. Only KVarN accepts `--kv-kvarn-iters` (8 or 16 fitting passes, default 16). Set PT to a multiple of 128 from zero (default) through the context size. A positive PT requires Q8 or KVarN. In KVarN, PT covers positions in completed groups. The current open group adds 1–128 FP16 positions, even at PT zero.
+
+Setup preserves a saved custom profile unless you explicitly select a standard format. The Models page shows it as **Custom**. Restart the engine after changing profiles. Widths, fit count, tail and layout identify compatible saved state. Start fresh when they change.
+
+Setup estimates one fully resident copy per slot with MTP. For allocated cache bytes, read each device's `KV_ALLOC` line for the slot. Sum `gpu` and `host` across devices, counting each allocation once. The breakdown includes K, V, index, the FP16 history ring and MTP. The ring holds PT plus eight rollback positions and, for KVarN, up to 127 earlier positions in the open group. Capacity rounds up to a multiple of 128 and is capped at the context size. Attention reads the current append from workspace, so changing the prefill chunk leaves the ring size unchanged. Streaming and tensor parallelism affect placement and copies. Measure peak process and device memory separately.
+
+**Standalone checks** (PowerShell, from the repository root, single-config Ninja build)
+
+```powershell
+cmake -S tests/nemochonk -B build/nc -G Ninja -DMAYA_ENABLE_CUDA=ON
+cmake --build build/nc
+ctest --test-dir build/nc -R 'nc_test_(kv_config|kvarn_)' --output-on-failure
+build/nc/maya-nemochonk.exe --kv-capabilities
+```
+
+**Short validation.** Compare K4V4, K5V5 and K6V6 at PT 0 and 1,024 with plain Q8 and Q8+PT 1,024. Reserve the full ordered matrix for [final validation](NEMOCHONK_KVARN_PT_PLAN.md#evidence-required-for-claims).
+
+The optional [kv_quick.py](../tools/nemochonk/kv_quick.py) timing helper runs plain Q8 first at 32K capacity. It requires a local two-GPU Q8 control directory with `args.json` and `manifest.json` matching [control_args](../tools/nemochonk/kv_matrix.py), model files matching the manifest, a fresh output directory and a prompt ID file. For the default two repeats, provide two equal-length rows of at least 8,192 space-separated token IDs each, with distinct first IDs different from the warm-up ID (5000).
+
+```powershell
+python tools/nemochonk/kv_quick.py --control $control --engine build/nc/maya-nemochonk.exe `
+  --prompts $prompts --out $out --select q8-p1024 k4v4-p0-i16 k4v4-p1024-i16 `
+  k5v5-p0-i16 k5v5-p1024-i16 k6v6-p0-i16 k6v6-p1024-i16
+```
+
 ### `maya-qwen4moe` (Qwen4-35B-A3B)
 
 **Binary:** `maya-qwen4moe` (`src/qwen4moe/q4_main.cpp`) · **Backends:** `cpu`, `cuda`, `hip`, `sycl` · **Full switch list:** [docs/qwen4moe/SWITCHES.md](qwen4moe/SWITCHES.md)
