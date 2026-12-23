@@ -829,24 +829,25 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 return f + " needs a value";
             }
             if (f == "--reserve-gb") {
-                std::vector<double> vals;
-                size_t              at = 0;
-                while (true) {
-                    const size_t      comma = v.find(',', at);
-                    const std::string one   = v.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
-                    char *            end   = nullptr;
-                    const double      g     = one.empty() ? -1.0 : std::strtod(one.c_str(), &end);
-                    if (one.empty() || end != one.c_str() + one.size() || !(g >= 0.0) || g > 1024.0) {
+                std::vector<double> per_card;
+                const char *        cur = v.c_str();
+                for (;;) {
+                    char *       after = nullptr;
+                    const double val   = std::strtod(cur, &after);
+                    if (after == cur || !(val >= 0.0) || val > 1024.0) {
                         return "--reserve-gb needs a number of GB, 0 or more, or one value per GPU (e.g. 8,0)";
                     }
-                    vals.push_back(g);
-                    if (comma == std::string::npos) {
+                    per_card.push_back(val);
+                    if (*after == '\0') {
                         break;
                     }
-                    at = comma + 1;
+                    if (*after != ',') {
+                        return "--reserve-gb needs a number of GB, 0 or more, or one value per GPU (e.g. 8,0)";
+                    }
+                    cur = after + 1;
                 }
-                a.vram_gb      = vals.size() == 1 ? vals[0] : 0.0;   // (the plan leaves this much of the card free: q4_dev.h vram_reserve)
-                a.vram_gb_each = vals.size() > 1 ? vals : std::vector<double>();
+                a.vram_gb      = per_card.size() == 1 ? per_card[0] : 0.0;   // (the plan leaves this much of the card free: q4_dev.h vram_reserve)
+                a.vram_gb_each = per_card.size() > 1 ? std::move(per_card) : std::vector<double>{};
             }
             if (f == "--gpus") {
                 std::vector<int> ids;
