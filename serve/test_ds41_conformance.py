@@ -1430,8 +1430,16 @@ class DsmlNestedAndMalformed(unittest.TestCase):
                    '<｜DSML｜ parameter name=\"command\" string=\"true\">tail -45 log</｜DSML｜ parameter>\n'
                    '</｜DSML｜ invoke>\n</｜DSML｜ calls>')
         native_end = "</" + DSML + " calls>"
-        # the salvage gate: the reasoning ends with the call, in either spelling
-        self.assertTrue(thought.rstrip().endswith((SRV_CALL_END, native_end)))
+        # the salvage gate: the reasoning holds a complete call, in either spelling - even when
+        # the thinking goes on past it (the goal loops' budget cuts; r1 §3.1)
+        from serve.frontend import CALL_START
+        closer = max(thought.rfind(SRV_CALL_END), thought.rfind(native_end))
+        opener = max(thought.rfind(CALL_START), thought.rfind("<" + DSML + " invoke"))
+        self.assertGreater(closer, opener)
+        trailing = "等等，我再确认一下参数。\n" + thought
+        closer2 = max(trailing.rfind(SRV_CALL_END), trailing.rfind(native_end))
+        opener2 = max(trailing.rfind(CALL_START), trailing.rfind("<" + DSML + " invoke"))
+        self.assertGreater(closer2, opener2)      # a call with thinking after it: still salvageable
         again = OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, dsml=True)
         calls = [e for e in again.feed(thought) + again.finish() if e.kind == "tool_call"]
         self.assertEqual(len(calls), 1)

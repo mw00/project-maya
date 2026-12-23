@@ -6459,10 +6459,15 @@ class Service:
                         # sequence on an empty answer keeps its old meaning: an empty answer, not this note)
                         salvaged = False
                         thought = "".join(reason_said)
-                        if not called and thought.rstrip().endswith((CALL_END, "</" + DSML + " calls>")):
-                            # only a call the reasoning ENDS with: one it wrote and then went on reasoning past is a
-                            # draft it thought better of (or a quoted example of this server's own syntax), not a call
-                            # it meant to make - and never one the loop guard just blocked (blocked's own key)
+                        # (#030/r1 §3.1) the LAST COMPLETE call the reasoning holds is the one the model
+                        # meant, even when the thinking goes on past it - or is cut mid-flight by the
+                        # think budget (an agent's goal loop retried its calls turn after turn because
+                        # the end-of-thinking test below never saw them; the re-read takes the last
+                        # call, so a draft it crossed out loses to the one it wrote after it) - and
+                        # never one the loop guard just blocked (blocked's own key)
+                        _closer = max(thought.rfind(CALL_END), thought.rfind("</" + DSML + " calls>"))
+                        _opener = max(thought.rfind(CALL_START), thought.rfind("<" + DSML + " invoke"))
+                        if not called and _closer > _opener >= 0:
                             last = None
                             for ev in new_parser(False).feed(thought):
                                 if ev.kind == "tool_call":
