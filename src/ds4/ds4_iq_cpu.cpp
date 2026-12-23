@@ -11,6 +11,7 @@
 #include "maya/kernels/cpu/iq2v_rows.hpp"
 #include "maya/kernels/cpu/iq3v_rows.hpp"
 #include "maya/kernels/cpu/native_expert.hpp"
+#include "maya/kernels/cpu/q8k_avx512.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -28,6 +29,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <random>
 #include <string>
 #include <vector>
 #include <atomic>
@@ -1866,7 +1868,70 @@ void iq_cpu_prepare_rows(int type) {
     detail::prepare_cpu_rows(type, GGML_TYPE_IQ1_S, own_nt, kc::native_rows1_exact, kc::native_multi_rows_exact);
 }
 
+#if defined(IQ_X86)
+static int q8k_fast_on() {
+    static const int mode = [] {
+        const char* v = std::getenv("DS4_Q8K_FAST");
+        if (v == nullptr || std::atoi(v) == 0 || !isa().x512) return 0;
+        std::mt19937 rng(7);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        const int K = 2304 + 2816;
+        std::vector<float> xs((size_t) K);
+        std::vector<uint8_t> ref((size_t) K / QK_K * sizeof(block_q8_K)), got(ref.size());
+        kc::NativeFmt n;
+        n.gu_act = GGML_TYPE_Q8_K;
+        n.n_embd = K;
+        for (int form = 1; form <= 2; ++form) {
+            bool same = true;
+            for (int it = 0; it < 400 && same; ++it) {
+                const float sc = std::ldexp(1.0f, (int) (rng() % 40) - 20);
+                for (int j = 0; j < K; ++j) {
+                    float a = nd(rng) * sc;
+                    const unsigned c = rng() % 64;
+                    if (c == 0) a *= 50.0f;
+                    if (c == 1) a = 0.0f;
+                    if (c == 2 && j > 0) a = -xs[(size_t) j - 1];
+                    if (it % 7 == 0 && (j / QK_K) % 3 == 1) a = 0.0f;
+                    if (it % 5 == 0) a = (float) ((int) (a * 4)) / 4.0f;
+                    xs[(size_t) j] = a;
+                }
+                if (it == 0) {
+                    for (int j = 0; j < QK_K; ++j) xs[(size_t) j] = (float) (j - 128) + 0.5f;
+                    xs[0] = 127.0f;
+                    for (int j = 0; j < QK_K; ++j) xs[(size_t) (QK_K + j)] = -0.0f;
+                    xs[(size_t) (2 * QK_K + 0)] = -10.0f;
+                    xs[(size_t) (2 * QK_K + QK_K - 1)] = 10.0f;
+                }
+                std::memset(ref.data(), 0x5a, ref.size());
+                std::memset(got.data(), 0x5a, got.size());
+                kc::native_quant_act(n, xs.data(), ref.data());
+                if (form == 1) kc::q8k::quantize_unfused(xs.data(), got.data(), K);
+                else kc::q8k::quantize_fused(xs.data(), got.data(), K);
+                same = std::memcmp(ref.data(), got.data(), ref.size()) == 0;
+            }
+            if (same) {
+                std::fprintf(stderr, "ds4: CPU lane Q8_K activations: AVX-512%s (DS4_Q8K_FAST, 400x memcmp bit-exact)\n",
+                             form == 2 ? " (fused)" : " (unfused)");
+                return form;
+            }
+        }
+        std::fprintf(stderr, "ds4: CPU lane Q8_K activations: ggml fallback (AVX-512 check failed)\n");
+        return 0;
+    }();
+    return mode;
+}
+#endif
+
 void iq_cpu_quant(int act, const float* x, int k, void* dst) {
+#if defined(IQ_X86)
+    if (act == GGML_TYPE_Q8_K && k % QK_K == 0) {
+        if (const int m = q8k_fast_on()) {
+            if (m == 1) kc::q8k::quantize_unfused(x, dst, k);
+            else kc::q8k::quantize_fused(x, dst, k);
+            return;
+        }
+    }
+#endif
     kc::NativeFmt n;
     n.gu_act = act;
     n.n_embd = k;
