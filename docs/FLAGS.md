@@ -214,6 +214,12 @@ All engine binaries accept `--help` for their built-in flag summary and `--serve
 
 **Binary:** `maya-nemochonk` (`src/nemochonk/nc_main.cpp`) · **Backends:** `cpu`, `cuda`, `hip`, `sycl`
 
+In **Models → Engine settings**, choose **Answers at once** (1–8, default 1) and **Drafting**. Each active conversation has its own cache, sampler and draft history. Increasing the limit reserves more memory. The cross-vendor NVIDIA and AMD helper requires a single conversation.
+
+**Auto** can use the model’s MTP layer when available and match repeated text in the current conversation. **MTP** and **Lookup** select one source. **Both** requires the MTP layer and also enables prompt lookup. **Off** generates one token per step. The full model verifies every proposal. **Settings → About and updates** shows the running capacity and draft sources. **Monitor** shows draft acceptance.
+
+The launcher accepts `--parallel 2 --drafting auto` for two simultaneous chats. Each chat gets a turn to verify a window of proposed tokens. Plain requests still share a batch. More slots let more requests make progress together. Overall speed depends on the model, hardware and workload.
+
 - **Model & hardware:** `--model` / `--gguf` / `-m FILE`, `--backend cpu|cuda|hip|sycl`, `--gpus 0,1`, `--discrete-only` (ignore iGPU/APU when discrete GPUs are present), `--layer-split auto|N0,N1`, `--reserve-gb G`, `--ram-gb N` (RAM cap in GiB for offloaded experts), `--expert-cache auto|MIB`, `--cpu-threads N`.
 - **Context & KV cache:** `--max-context` / `--ctx N`, `--kv auto|f16|q8|f32` (`auto` keeps F16 up to 512K, then switches in-place to Q8), `--kv-streaming auto|on|off`, `--kv-resident N`, `--prefill-chunk N` / `--prefill auto|N`, `--parallel N`, `--prompt-cache N` (0–64 restore points).
 - **Drafting & vision:** `--drafting auto|on|off|mtp|lookup|mtp+lookup`, `--mtp FILE`, `--spec-min-p P`, `--mmproj FILE`, `--vision-cpu`, `--vision-threads N`.

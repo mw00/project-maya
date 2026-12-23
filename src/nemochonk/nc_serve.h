@@ -2,7 +2,7 @@
 //
 // The engine's side of Maya's stdio protocol, as docs/qwen4moe/PROTOCOL.md describes it (written from that document;
 // section numbers below are its sections). One conversation at a time unless `parallel` is above 1: then READY carries
-// `multi=<n>`, a GEN carries `rid=<id>`, its lines are tagged with it (T / LP / PP / DONE / ERR), STOP <rid> and
+// `multi=<n>`, a GEN carries `rid=<id>`, its lines are tagged with it (T / LP / PP / DP / DONE / ERR), STOP <rid> and
 // PAUSE <rid> concern it alone, and n conversations take turns a step each (3.4).
 //
 // THREADS. run() starts a reader thread on `in` and answers on the calling thread (the worker):
@@ -18,7 +18,7 @@
 // A REQUEST (3, 4): `GEN <max_new>[ key=value]... <ids>` -> PP lines (one per prompt step, the last at read == total),
 // then per token `T <id>` (and `LP <id> <logprob>[ <id>:<logprob>]...` with logprobs=, six decimals, -9999 for no
 // chance), `STAT tok_s=.. ms_tok=..` after every 8th T, a `nemochonk serve: prompt ...` log line, and `DONE <generated>
-// <prompt> <prompt_ms> <decode_ms> <finish> 0 0 <reused> <hits> <lookups>`. finish: `stop` at an end id (its T last),
+// <prompt> <prompt_ms> <decode_ms> <finish> <kept> <offered> <reused> <hits> <lookups>`. finish: `stop` at an end id,
 // `length` at max_new, `cancel` after STOP / PAUSE / QUIT / the end of input or an error. A refused or failed request
 // writes `ERR <message>` and its DONE in one flush.
 //   Keys: temperature top_p top_k min_p seed penalty_repeat penalty_freq penalty_present penalty_last_n logit_bias
@@ -55,10 +55,10 @@
 // the live state. PAUSE keep pins the conversation until its next turn; keep_file holds the kept ones across starts.
 //
 // SEVERAL CONVERSATIONS (3.4). With parallel N above 1, READY carries `multi=N`: N conversations take turns, a step
-// each (a prompt chunk, or a token), so a long prompt does not hold another conversation's answer. Each conversation
-// has its own sequence, sampler, restore points and kept states (its own convo, 7); their tokens are stepped through
-// the backend's batched call (backend::step_batch: one token each in one call) so a batching backend can run them
-// together. A conversation's tokens are the ones it writes alone: its logits never depend on what runs beside it. The
+// each (a prompt chunk, a plain token or a verified window). Each conversation has its own sequence, sampler,
+// restore points and kept states (its own convo, 7). Plain tokens share backend::step_batch. Each drafting request
+// has its own spec_decoder and completes verification and rollback before the next takes its turn. Its DP line
+// gives the split by source immediately before DONE. A conversation's logits are independent of its peers. The
 // keep file belongs to the first conversation (the others keep theirs in RAM only). Lines of a request carry its rid
 // after the keyword (T <rid> <id>, PP <rid> ..., DONE <rid> ...); STAT and NOTE stay untagged; STOP <rid> / PAUSE
 // <rid> concern that request, a bare STOP / WRAP every one. A GEN with no rid, or one for a rid already running, is

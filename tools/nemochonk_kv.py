@@ -41,8 +41,8 @@ class Profile:
     tail: int = 0
     fit_iters: int = 16
 
-    def bytes(self, rows: int, trunk_layers: int) -> int:
-        """Full resident cache for one slot and one copy, including one Q8 MTP layer."""
+    def bytes(self, rows: int, trunk_layers: int, *, mtp: bool = True) -> int:
+        """Full resident cache for one slot and one copy, including an optional Q8 MTP layer."""
         if self.k:
             tiles = 2 * ((rows + 127) // 128)
             trunk = tiles * (2 * 768 + 2048 * (self.k + self.v)) + rows * 136
@@ -50,7 +50,7 @@ class Profile:
             trunk = rows * 680
         n = 8 + self.tail + (127 if self.k else 0)
         ring = min(rows, (n + 127) // 128 * 128)
-        return trunk_layers * (trunk + ring * 1024) + rows * 680
+        return trunk_layers * (trunk + ring * 1024) + (rows * 680 if mtp else 0)
 
 
 def profile(args: list, context: int, backend: str) -> Profile | None:

@@ -10,7 +10,7 @@ import {MOD, SUPPORT_URL, api, cfmt, ctxfmt, fmt, gb, isPhone, modelName, store}
 import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, S, confirmDialog, copyText, emit, presetOf, resetPrefs, savePrefs, schemeChoice, setScheme, setTheme,
         themeChoice, thinkTitles, toast} from "./state.js";
 import {usd} from "./sidebar.js";
-import {GLM_KV_BYTES, NEMOCHONK_KV_BYTES, QWEN4MOE_KV_BYTES, confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadCtxInfo, loadMcp, loadPortInfo, loadShared,
+import {GLM_KV_BYTES, nemochonkLiveKv, QWEN4MOE_KV_BYTES, confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadCtxInfo, loadMcp, loadPortInfo, loadShared,
         budgetError, loadThinkBudget, nemochonkOnCpu, qwen4moeOnCpu, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared} from "./server.js";
 import {ablateOf, chatInstructions, clearBrowser, estimateTokens, setAblate, updateCtxMeter} from "./chats.js";
 import {codeBlock, onCodeClick} from "./md.js";
@@ -91,7 +91,7 @@ function ModelCtx() {
   // (the same line as the Models page's slider: the engine's measurement; GLM's streamed cache: 12 KB a token in RAM)
   const glmWin = eng.engine_kind === "glm-fast" && c && +c.kv_resident > 0 ? +c.kv_resident : 0;
   // (maya-qwen4moe / maya-nemochonk on the CPU: their whole cache in RAM, FP32 bytes a token)
-  const cpuKv = qwen4moeOnCpu(eng) ? QWEN4MOE_KV_BYTES.cpu : nemochonkOnCpu(eng) ? NEMOCHONK_KV_BYTES.cpu : 0;
+  const cpuKv = qwen4moeOnCpu(eng) ? QWEN4MOE_KV_BYTES.cpu : nemochonkOnCpu(eng) ? nemochonkLiveKv(eng, v) : 0;
   const est = S.reload ? `Reloading with a ${ctxfmt(S.reload.to)} context…`
     : ctxHint(v, {live: true, now: c && c.context, win: glmWin, whole: true, ram: glmWin ? GLM_KV_BYTES : 0,
                   host: cpuKv});
@@ -584,6 +584,7 @@ export function facts() {   // (exported for serve/test_dashboard.py)
                 : eng.engine_kind === "nemochonk"
                 ? "Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya" : null],
     ["Context", eng.max_context ? `${fmt(eng.max_context)} tokens` : null],
+    ["Answers at once", eng.engine_kind === "nemochonk" && +eng.parallel > 0 ? fmt(eng.parallel) : null],
     ["Trained for", eng.trained_context ? `up to ${fmt(eng.trained_context)} tokens` : null],
     ["KV cache", kv],
     // (maya-hy4: the experts in VRAM, the others computed on the CPU from RAM - none read from the SSD)
@@ -599,7 +600,7 @@ export function facts() {   // (exported for serve/test_dashboard.py)
                  `${+eng.expert_slots + (+eng.ram_slots || 0) >= +eng.experts ? "" : ", the rest read from the SSD"}` : null],
     ["Speculation", eng.engine_kind === "ling" ? LING_SPEC[eng.spec] || null
                   : eng.engine_kind === "qwen4moe" ? QWEN4MOE_SPEC[eng.spec === "off" && qwen4moeOnCpu(eng) ? "cpu" : eng.spec] || null
-                  : eng.engine_kind === "nemochonk" ? QWEN4MOE_SPEC[eng.spec] || null
+                  : eng.engine_kind === "nemochonk" ? (["none", "off"].includes(eng.spec) ? "off" : QWEN4MOE_SPEC[eng.spec] || null)
                   : eng.engine_kind === "hy4" && !+eng.dspark && !+eng.mtp ? "off: drafting is not available for Hy4-Flash's files yet"
                   : eng.dspark != null && !(eng.engine_kind === "hy4" && +eng.mtp)
                   ? (+eng.dspark ? "DSpark: its drafter proposes a few tokens at a time, the full model checks them" +

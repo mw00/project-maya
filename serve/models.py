@@ -73,13 +73,12 @@ QWEN4MOE_OFF = {"parallel": 1, "images": False}
 QWEN4MOE_NOT_YET = {"parallel": "Answers at once: Qwen4-35B-A3B answers one request at a time for now",
                     "images": "Images: Qwen4-35B-A3B reads text only for now (its vision tower is not in the engine "
                               "yet)"}
-# NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): its GGUF read in place with --model, text only, one answer at a time
+# NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): one conversation by default.
 NEMOCHONK_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
 NEMOCHONK_KV = ("auto", "f16", "q8")
-NEMOCHONK_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "reserve_gb", "prefill_chunk", "cpu_threads")
-NEMOCHONK_OFF = {"parallel": 1, "images": False}
-NEMOCHONK_NOT_YET = {"parallel": "Answers at once: NemoChonk answers one request at a time for now",
-                     "images": "Images: this NemoChonk config has no vision projector (--mmproj)"}
+NEMOCHONK_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads")
+NEMOCHONK_OFF = {"images": False}
+NEMOCHONK_NOT_YET = {"images": "Images: this NemoChonk config has no vision projector (--mmproj)"}
 QWEN_KV =("fp16", "int8", "k8v4", "q4_0")                        # the Qwen path's --kv
 MM3_KV = ("bf16", "int8", "fp8", "fp4")                           # maya-mm3 --kv-cache (one format for K and V)
 # files the setup's quant list (tools/maya_quants.py) does not name, by their config's installer key
@@ -478,9 +477,9 @@ def qwen4moe_draft_of(args: list) -> str:
 
 
 def nemochonk_draft_of(args: list) -> str:
-    """NemoChonk drafting choice: --drafting auto (default), mtp, or off ('none')."""
+    """Keep explicit source selections when the dashboard saves the whole form."""
     how = flag(args, "--drafting", "auto")
-    return "none" if how == "off" else "mtp" if how == "mtp" else "auto"
+    return "none" if how == "off" else how if how in ("mtp", "lookup", "mtp+lookup") else "auto"
 
 
 _nc_mtp: dict = {}
@@ -518,15 +517,15 @@ def nemochonk_has_mtp(cfg: dict) -> bool | None:
     """Whether a NemoChonk config has an MTP drafter: explicit --mtp, a sidecar mtp-*.gguf beside --model, or
     an inline MTP block in the GGUF (Maya-L: nextn_predict_layers/num_mtp_layers > 0 or mtp_layers.*/blk.<n>.*).
     Returns None when the GGUF cannot be read (not on disk yet), matching qwen4moe_has_mtp."""
-    if (cfg.get("installer") or {}).get("mtp") in ("builtin", "inline", True):
-        return True
+    # Older setups also marked a user's own GGUF as builtin. Prefer the actual file when available.
+    declared = True if (cfg.get("installer") or {}).get("mtp") in ("builtin", "inline", True) else None
     args = [str(a) for a in cfg.get("args") or []]
     mtp = flag(args, "--mtp")
     if mtp and Path(mtp).is_file():
         return True
     p = qwen4moe_gguf(cfg)
     if p is None:
-        return None
+        return declared
     if p.parent.is_dir():
         try:
             if any(p.parent.glob("mtp-*.gguf")):
@@ -536,7 +535,7 @@ def nemochonk_has_mtp(cfg: dict) -> bool | None:
     try:
         st = p.stat()
     except OSError:
-        return None
+        return declared
     key = (str(p), st.st_size, st.st_mtime_ns)
     if key not in _nc_mtp:
         try:
@@ -564,7 +563,7 @@ def nemochonk_has_mtp(cfg: dict) -> bool | None:
                         break
             _nc_mtp[key] = has
         except Exception:  # noqa: BLE001 - not readable: not known
-            return None
+            return declared
     return _nc_mtp[key]
 
 
@@ -738,7 +737,8 @@ def _choices(cfg: dict) -> dict:
                 "kv": list(QWEN4MOE_KV) + (["custom"] if Q4S.custom_kv_args(cfg.get("args")) else [])}
     if family(cfg) == "nemochonk":
         mtp = nemochonk_has_mtp(cfg) is not False
-        return {"draft": ["auto", "mtp", "none"] if mtp else ["none"], "images": nemochonk_has_mmproj(cfg),
+        return {"draft": ["auto", "mtp", "lookup", "mtp+lookup", "none"] if mtp else ["auto", "lookup", "none"],
+                "images": nemochonk_has_mmproj(cfg),
                 "kv": list(NEMOCHONK_KV) + (["custom"] if NCKV.custom(cfg.get("args") or []) else [])}
     if family(cfg) == "ik2" and cfg.get("backend") == "intel":   # (Intel: plain decoding, text only for now)
         return {"draft": ["none"], "images": False}
@@ -819,7 +819,8 @@ def settings_of(cfg: dict) -> dict:
         return out
     if family(cfg) == "nemochonk":
         kv = "custom" if NCKV.custom(args) else NCKV.normalize(flag(args, "--kv", "auto"))
-        out.update(images=nemochonk_pictures(cfg), parallel=1, kv=kv, draft=nemochonk_draft_of(args),
+        out.update(images=nemochonk_pictures(cfg), parallel=_int(flag(args, "--parallel"), 1), kv=kv,
+                   draft=nemochonk_draft_of(args),
                    reserve_gb=_float(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
@@ -1083,12 +1084,20 @@ def apply(cfg: dict, settings: dict) -> dict:
             if "custom" in can["kv"]:
                 args = NCKV.without_profile(args)
             args = set_flag(args, "--kv", kv)
+        # The dashboard submits the whole form. Keep a larger CLI value unchanged on unrelated saves.
+        current = _int(flag(args, "--parallel"), 1)
+        if "parallel" in settings and _int(settings["parallel"]) != current:
+            par = _num(settings, "parallel", 1, 8, "Answers at once", none_ok=False)
+            args = set_flag(args, "--parallel", par)
         shown = nemochonk_draft_of(args)
         if "draft" in settings and settings["draft"] != shown:
             if settings["draft"] not in can["draft"]:
-                raise ValueError("Drafting: this NemoChonk GGUF has no MTP drafter" if settings["draft"] == "mtp"
-                                 else "Drafting: auto, MTP or none")
-            args = set_flag(args, "--drafting", {"auto": "auto", "mtp": "mtp"}.get(settings["draft"], "off"))
+                raise ValueError("Drafting: this NemoChonk GGUF has no MTP drafter"
+                                 if settings["draft"] in ("mtp", "mtp+lookup") else "Unknown Mistral drafting mode")
+            mode = "off" if settings["draft"] == "none" else settings["draft"]
+            args = set_flag(args, "--drafting", mode)
+            if isinstance(out.get("installer"), dict):
+                out["installer"]["drafting"] = mode
         v = _dec(s, "reserve_gb", 0, 64, "VRAM kept free")
         args = set_flag(args, "--reserve-gb", f"{v:g}") if v is not None else drop_flag(args, "--reserve-gb")
         for key, name, lo, hi, what in (("prefill_chunk", "--prefill-chunk", 16, 65536, "Prompt chunk"),

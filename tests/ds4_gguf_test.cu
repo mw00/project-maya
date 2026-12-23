@@ -6,7 +6,7 @@
 // on random blocks), and layers that put MXFP4 beside a low-bit role; the large codebooks' persistent grids (bit for
 // bit the full grids'); the PCIe lane's streamed experts (bit for bit the VRAM ones'); and the KV caches' packed rows
 // (ds4_kernels.cu) against the BF16 rows bit for bit.  Needs a GPU, no model.
-// ds4_gguf_test [n_embd n_ff] | --kv (the caches alone) | --lane (the PCIe lane alone) | --ar <device> <device> [rows]
+// ds4_gguf_test [n_embd n_ff] | --mx-coverage (MXFP4 prompt rows) | --kv (the caches alone) | --lane (the PCIe lane alone) | --ar <device> <device> [rows]
 // (a group of two's chunk all-reduce: DS4_AR2 against the old one, then their times) | --trims (the decode trims alone:
 // test_decode_trims) | --persist (the persistent grids alone) | --devices (every GPU in one process: each one's default
 // stream and its own, bit for bit).  MAYA_DS4_BF16_TC=2 ds4_gguf_test runs the BF16 GEMVs on the tensor cores
@@ -358,6 +358,54 @@ Experts make_experts(int D, int F, int n_exp) {
     return E;
 }
 const uint8_t* emat(const Experts& E, int e, int r) { return E.host.data() + e * E.blob + E.lay.trellis[r]; }
+
+// #2086: the light path and the tiles must cover every row, including sets where all experts have
+// at most 16 rows. Poison both destinations and give down independent, finite input.
+void test_mx_coverage(cudaStream_t s) {
+    constexpr int D = 256, F = 256;
+    const std::vector<int> counts{0, 1, 4, 5, 8, 9, 15, 16};
+    Experts E = make_experts(D, F, (int) counts.size() + 1);
+    for (int largest : {16, 17, 31, 32, 33}) {
+        std::vector<int> bounds{0};
+        for (int count : counts) bounds.push_back(bounds.back() + count);
+        bounds.push_back(bounds.back() + largest);
+        const int rows = bounds.back();
+        std::vector<int> idx(rows);
+        for (int r = 0; r < rows; ++r) idx[r] = r;
+        int *db = dev(bounds), *di = dev(idx);
+        float* x = dev(std::vector<float>((size_t) rows * D, 0.125f));
+        uint16_t* h = dev(std::vector<uint16_t>((size_t) rows * F, 0xffff));
+        uint16_t* known = dev(std::vector<uint16_t>((size_t) rows * F, 0x3400));   // FP16 0.25
+        float* y = dev(std::vector<float>((size_t) rows * D));
+        CU(cudaMemsetAsync(y, 0xff, (size_t) rows * D * sizeof(float), s));
+        x3::SetArgs sa{};
+        sa.wbase = E.dev;
+        sa.stride = E.blob;
+        sa.lay = E.lay;
+        sa.n_exp = (int) bounds.size() - 1;
+        sa.bounds = db;
+        sa.max_rows = largest;
+        sa.n_embd = D;
+        sa.n_ff = F;
+        sa.limit = 10.0f;
+        gg::set_gate_up(sa, x, D, di, h, F, s);
+        gg::set_down(sa, known, F, y, D, s);
+        CU(cudaStreamSynchronize(s));
+        const auto gate = host(h, (size_t) rows * F);
+        const auto down = host(y, (size_t) rows * D);
+        const auto bad_h = std::find_if(gate.begin(), gate.end(), [](uint16_t v) { return (v & 0x7c00) == 0x7c00; });
+        const auto bad_y = std::find_if(down.begin(), down.end(), [](float v) { return !std::isfinite(v); });
+        if (bad_h != gate.end() || bad_y != down.end()) {
+            std::printf("MXFP4 max %d: first invalid gate/up row %d, down row %d (-1 means none)\n", largest,
+                        bad_h == gate.end() ? -1 : (int) (bad_h - gate.begin()) / F,
+                        bad_y == down.end() ? -1 : (int) (bad_y - down.begin()) / D);
+            ++g_fail;
+        }
+        cudaFree(db), cudaFree(di), cudaFree(x), cudaFree(h), cudaFree(known), cudaFree(y);
+    }
+    cudaFree(E.dev);
+}
+
 // reference of one token's expert e: h then the down output
 // (x and h rounded to int8 per 32 first, as the dp4a kernels round them)
 void ref_expert(const Experts& E, int e, const float* x, double lim, std::vector<float>& h, std::vector<double>& y) {
@@ -3741,9 +3789,19 @@ void test_mx_lane(cudaStream_t s) {
 }
 
 int main(int argc, char** argv) {
+    const bool mx_coverage = argc == 2 && std::strcmp(argv[1], "--mx-coverage") == 0;
+    if (mx_coverage) {
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1) return 77;
+    }
     cudaStream_t s;
     CU(cudaStreamCreate(&s));
     if (!gg::prepare(s)) return 1;
+    if (mx_coverage) {
+        test_mx_coverage(s);
+        CU(cudaStreamDestroy(s));
+        return g_fail ? 1 : 0;
+    }
     if (argc >= 2 && std::strcmp(argv[1], "--real") == 0) {   // --real <ggml type> <k> <file> <offset> <rows> [label]
         if (argc < 7) return 2;
         const int t = std::atoi(argv[2]), k = std::atoi(argv[3]), n = std::atoi(argv[6]);

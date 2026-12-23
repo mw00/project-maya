@@ -24871,21 +24871,6 @@ class cuda_backend final : public backend {
                 allocs_.emplace_back(l.di, reinterpret_cast<uint8_t *>(v.s));
             }
         }
-        if (mtp_) {
-            if (tp_) {
-                vw_last_h_tp_.resize((size_t) tp_n_, nullptr);
-                for (int di = 0; di < tp_n_; ++di) {
-                    cudaSetDevice(devs_[(size_t) di].runtime);
-                    NCCK(cudaMalloc(&vw_last_h_tp_[(size_t) di], (size_t) kVerifyWindow * (size_t) E_ * sizeof(float)));
-                    allocs_.emplace_back(di, reinterpret_cast<uint8_t *>(vw_last_h_tp_[(size_t) di]));
-                }
-                vw_last_h_ = vw_last_h_tp_[0];
-            } else {
-                cudaSetDevice(devs_[0].runtime);
-                NCCK(cudaMalloc(&vw_last_h_, (size_t) kVerifyWindow * (size_t) E_ * sizeof(float)));
-                allocs_.emplace_back(0, reinterpret_cast<uint8_t *>(vw_last_h_));
-            }
-        }
         if (cpu_moe_ && any_ram_) {
             const char * max_t_s = std::getenv("MAYA_NC_CPU_MOE_MAX_T");
             const int max_t_env = (max_t_s && *max_t_s) ? std::atoi(max_t_s) : -1;
@@ -25774,7 +25759,8 @@ class cuda_backend final : public backend {
     }
 
     ~cuda_backend() override {
-        if (mixed_helper_ && !profile_path_.empty() && counters_.expert_lookups > 0) {
+        if (mixed_helper_ && !profile_path_.empty() && counters_.expert_lookups > 0 &&
+            env_flag("MAYA_NC_PROFILE_READONLY") != 1) {
             save_expert_profile();
         } else if (any_offload_ && !mixed_helper_ && !profile_path_.empty() &&
                    env_flag("MAYA_NC_PROFILE_READONLY") != 1) {
@@ -26585,11 +26571,11 @@ class cuda_backend final : public backend {
                                      v.s_bytes, cudaMemcpyDeviceToDevice, s));
             }
             if (mtp_ && tp_) {
-                NCCK(cudaMemcpyAsync(st.last_h_tp[di], vw_last_h_tp_[di] + (size_t) keep_idx * (size_t) E_,
+                NCCK(cudaMemcpyAsync(st.last_h_tp[di], verify_hidden(st, di) + (size_t) keep_idx * (size_t) E_,
                                      (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, s));
                 truncate_kv_st(st.mtp_kv_tp[di], std::max<int64_t>(0, keep_len - 1), st.kv_mode, s);
             } else if (mtp_ && di == 0) {
-                NCCK(cudaMemcpyAsync(st.last_h, vw_last_h_ + (size_t) keep_idx * (size_t) E_,
+                NCCK(cudaMemcpyAsync(st.last_h, verify_hidden(st) + (size_t) keep_idx * (size_t) E_,
                                      (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, s));
                 truncate_kv_st(st.mtp_kv, std::max<int64_t>(0, keep_len - 1), st.kv_mode, s);
             }
@@ -26748,7 +26734,7 @@ class cuda_backend final : public backend {
                             NCCK(cudaMemcpyAsync(d.ws.streams, st.prev_h_tp[(size_t) di], (size_t) E_ * sizeof(float),
                                                  cudaMemcpyDeviceToDevice, d.stream));
                             if (k > 1) {
-                                NCCK(cudaMemcpyAsync(d.ws.streams + E_, vw_last_h_tp_[(size_t) di],
+                                NCCK(cudaMemcpyAsync(d.ws.streams + E_, verify_hidden(st, di),
                                                      (size_t) (k - 1) * E_ * sizeof(float),
                                                      cudaMemcpyDeviceToDevice, d.stream));
                             }
@@ -26810,7 +26796,7 @@ class cuda_backend final : public backend {
                     NCCK(cudaMemcpyAsync(d0.ws.streams, st.prev_h, (size_t) E_ * sizeof(float),
                                          cudaMemcpyDeviceToDevice, st0));
                     if (k > 1) {
-                        NCCK(cudaMemcpyAsync(d0.ws.streams + E_, vw_last_h_,
+                        NCCK(cudaMemcpyAsync(d0.ws.streams + E_, verify_hidden(st),
                                              (size_t) (k - 1) * E_ * sizeof(float),
                                              cudaMemcpyDeviceToDevice, st0));
                     }
@@ -26928,7 +26914,7 @@ class cuda_backend final : public backend {
                     NCCK(cudaMemcpyAsync(d.ws.streams, st.prev_h_tp[(size_t) di], (size_t) E_ * sizeof(float),
                                          cudaMemcpyDeviceToDevice, d.stream));
                     if (k > 1) {
-                        NCCK(cudaMemcpyAsync(d.ws.streams + E_, vw_last_h_tp_[(size_t) di],
+                        NCCK(cudaMemcpyAsync(d.ws.streams + E_, verify_hidden(st, di),
                                              (size_t) (k - 1) * E_ * sizeof(float),
                                              cudaMemcpyDeviceToDevice, d.stream));
                     }
@@ -26987,7 +26973,7 @@ class cuda_backend final : public backend {
             NCCK(cudaMemcpyAsync(d0.ws.streams, st.prev_h, (size_t) E_ * sizeof(float),
                                  cudaMemcpyDeviceToDevice, st0));
             if (k > 1) {
-                NCCK(cudaMemcpyAsync(d0.ws.streams + E_, vw_last_h_,
+                NCCK(cudaMemcpyAsync(d0.ws.streams + E_, verify_hidden(st),
                                      (size_t) (k - 1) * E_ * sizeof(float),
                                      cudaMemcpyDeviceToDevice, st0));
             }
@@ -27054,8 +27040,12 @@ class cuda_backend final : public backend {
         size_t  conv_bytes = 0, s_bytes = 0;
     };
     std::vector<VwGdp> vw_gdp_;
-    float * vw_last_h_ = nullptr;
-    std::vector<float *> vw_last_h_tp_;
+    // Deferred MTP consumes the accepted hidden rows on this sequence's NEXT turn.
+    // Store them after its last_h row. Only the GDP rollback scratch can be shared
+    // since window_keep() consumes that before the next sequence runs.
+    float * verify_hidden(const SeqGpu & st, size_t di = 0) const {
+        return (tp_ ? st.last_h_tp[di] : st.last_h) + E_;
+    }
     struct RpData { int64_t pos = 0; std::vector<uint8_t> bytes; };
 
     static size_t kv_row_bytes(int mode, int64_t dim) {
@@ -28529,7 +28519,7 @@ class cuda_backend final : public backend {
                 for (int di = 0; di < tp_n_; ++di) {
                     alloc_kv_one(s.mtp_kv_tp[(size_t) di], di, false);
                     cudaSetDevice(devs_[(size_t) di].runtime);
-                    NCCK(cudaMalloc(&s.last_h_tp[(size_t) di], hb));
+                    NCCK(cudaMalloc(&s.last_h_tp[(size_t) di], (1 + kVerifyWindow) * hb));
                     NCCK(cudaMalloc(&s.prev_h_tp[(size_t) di], hb));
                     NCCK(cudaMalloc(&s.draft_h_tp[(size_t) di], hb));
                     NCCK(cudaMemset(s.last_h_tp[(size_t) di], 0, hb));
@@ -28542,7 +28532,7 @@ class cuda_backend final : public backend {
             } else {
                 alloc_kv_one(s.mtp_kv, 0, false);
                 cudaSetDevice(devs_[0].runtime);
-                NCCK(cudaMalloc(&s.last_h, hb));
+                NCCK(cudaMalloc(&s.last_h, (1 + kVerifyWindow) * hb));
                 NCCK(cudaMalloc(&s.prev_h, hb));
                 NCCK(cudaMalloc(&s.draft_h, hb));
                 NCCK(cudaMemset(s.last_h, 0, hb));
@@ -36624,14 +36614,14 @@ class cuda_backend final : public backend {
         truncate_kv_st(st.mtp_kv, kv_n0, st.kv_mode, st0);
         if (st.mtp_pend_from_pos0) {
             if (k > 1) {
-                NCCK(cudaMemcpyAsync(d0.ws.streams, vw_last_h_, (size_t) (k - 1) * E_ * sizeof(float),
+                NCCK(cudaMemcpyAsync(d0.ws.streams, verify_hidden(st), (size_t) (k - 1) * E_ * sizeof(float),
                                      cudaMemcpyDeviceToDevice, st0));
                 run_mtp_batch_pipe(st, st.mtp_pend_toks.data() + 1, k - 1, /*h_src_mode=*/0, false, false, false);
             }
         } else {
             NCCK(cudaMemcpyAsync(d0.ws.streams, st.prev_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, st0));
             if (k > 1) {
-                NCCK(cudaMemcpyAsync(d0.ws.streams + E_, vw_last_h_, (size_t) (k - 1) * E_ * sizeof(float),
+                NCCK(cudaMemcpyAsync(d0.ws.streams + E_, verify_hidden(st), (size_t) (k - 1) * E_ * sizeof(float),
                                      cudaMemcpyDeviceToDevice, st0));
             }
             run_mtp_batch_pipe(st, st.mtp_pend_toks.data(), k, /*h_src_mode=*/0, false, false, false);
@@ -38579,8 +38569,8 @@ class cuda_backend final : public backend {
                 cudaSetDevice(d.runtime);
                 launch_wide_read(d.ws, d.hc_head_read_tp, d.output_norm_tp, d.ws.hidden, T, d.stream);
                 if (mtp_) {
-                    if (save_vw && di < (int) vw_last_h_tp_.size() && vw_last_h_tp_[(size_t) di]) {
-                        NCCK(cudaMemcpyAsync(vw_last_h_tp_[(size_t) di], d.ws.hidden, (size_t) T * E_ * sizeof(float),
+                    if (save_vw) {
+                        NCCK(cudaMemcpyAsync(verify_hidden(st, di), d.ws.hidden, (size_t) T * E_ * sizeof(float),
                                              cudaMemcpyDeviceToDevice, d.stream));
                     }
                     NCCK(cudaMemcpyAsync(st.last_h_tp[(size_t) di], d.ws.hidden + (size_t) (T - 1) * E_,
@@ -38648,7 +38638,7 @@ class cuda_backend final : public backend {
                 for (int di = 0; di < tp_n_; ++di) {
                     DevCtx & d = devs_[(size_t) di];
                     cudaSetDevice(d.runtime);
-                    NCCK(cudaMemcpyAsync(d.ws.streams, vw_last_h_tp_[(size_t) di],
+                    NCCK(cudaMemcpyAsync(d.ws.streams, verify_hidden(st, di),
                                          (size_t) (k - 1) * E_ * sizeof(float),
                                          cudaMemcpyDeviceToDevice, d.stream));
                 }
@@ -38661,7 +38651,7 @@ class cuda_backend final : public backend {
                 NCCK(cudaMemcpyAsync(d.ws.streams, st.prev_h_tp[(size_t) di], (size_t) E_ * sizeof(float),
                                      cudaMemcpyDeviceToDevice, d.stream));
                 if (k > 1) {
-                    NCCK(cudaMemcpyAsync(d.ws.streams + E_, vw_last_h_tp_[(size_t) di],
+                    NCCK(cudaMemcpyAsync(d.ws.streams + E_, verify_hidden(st, di),
                                          (size_t) (k - 1) * E_ * sizeof(float),
                                          cudaMemcpyDeviceToDevice, d.stream));
                 }
@@ -39105,8 +39095,8 @@ class cuda_backend final : public backend {
     void run_pipe_head_ops(SeqGpu & st, int T, logits_mode lmode, bool want_argmax, bool save_vw, cudaStream_t s0) {
         DevCtx & d = devs_[0];
         launch_wide_read(d.ws, hc_head_read_, output_norm_, d.ws.hidden, T, s0);
-        if (save_vw && vw_last_h_) {
-            NCCK(cudaMemcpyAsync(vw_last_h_, d.ws.hidden, (size_t) T * E_ * sizeof(float),
+        if (save_vw && mtp_) {
+            NCCK(cudaMemcpyAsync(verify_hidden(st), d.ws.hidden, (size_t) T * E_ * sizeof(float),
                                  cudaMemcpyDeviceToDevice, s0));
         }
         if (mtp_) {
@@ -40178,8 +40168,8 @@ class cuda_backend final : public backend {
                     cudaSetDevice(d.runtime);
                 }
                 launch_wide_read(d.ws, hc_head_read_, output_norm_, d.ws.hidden, T, st0);
-                if (save_vw && vw_last_h_) {
-                    NCCK(cudaMemcpyAsync(vw_last_h_, d.ws.hidden, (size_t) T * E_ * sizeof(float), cudaMemcpyDeviceToDevice, st0));
+                if (save_vw && mtp_) {
+                    NCCK(cudaMemcpyAsync(verify_hidden(st), d.ws.hidden, (size_t) T * E_ * sizeof(float), cudaMemcpyDeviceToDevice, st0));
                 }
                 if (mtp_) {
                     NCCK(cudaMemcpyAsync(st.last_h, d.ws.hidden + (size_t) (T - 1) * E_, (size_t) E_ * sizeof(float),
@@ -40282,7 +40272,7 @@ class cuda_backend final : public backend {
             bool ran_eager_mtp = false;
             if (mtp_) {
                 const bool can_defer_mtp = (tokens != nullptr && embd == nullptr && T <= kVerifyWindow &&
-                                            (T == 1 || (save_vw && vw_last_h_ != nullptr)) && !mtp_layer_.has_helper);
+                                            (T == 1 || save_vw) && !mtp_layer_.has_helper);
                 if (can_defer_mtp) {
                     st.mtp_pend_toks.assign(tokens, tokens + T);
                     st.mtp_pend_from_pos0 = (pos0 == 0);

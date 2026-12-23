@@ -2323,7 +2323,7 @@ void set_gate_up(const x3::SetArgs& sa, const float* x, int ldx, const int* row_
         return;
     }
     int skip = 0;
-    {   // the experts of at most 16 rows: the light kernels (each weight read once; ds4_iq.cuh), the others the tiles
+    {   // the experts of at most lmax rows: the light kernels (each weight read once; ds4_iq.cuh), the others the tiles
         iq::SetArgs q = iq_set(sa);
         q.xf = x;
         q.idx = row_idx;
@@ -2331,12 +2331,13 @@ void set_gate_up(const x3::SetArgs& sa, const float* x, int ldx, const int* row_
         q.h = h16;
         q.ldo = ldh;
         q.tg = q.td = kTypeMXFP4;
-        if (iq::light_gate_up(q, s)) {
-            if (sa.max_rows <= 16) {
+        const int lmax = iq::light_rows(sa.max_rows);
+        if (lmax > 0 && iq::light_gate_up(q, s)) {
+            if (sa.max_rows <= lmax) {
                 check("set_gate_up");
                 return;
             }
-            skip = 16;
+            skip = lmax;
         }
     }
     SetK k{};
@@ -2392,12 +2393,13 @@ void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int
         q.y = y;
         q.ldo = ldy;
         q.tg = q.td = kTypeMXFP4;
-        if (iq::light_down(q, s)) {
-            if (sa.max_rows <= 16) {
+        const int lmax = iq::light_rows(sa.max_rows);
+        if (lmax > 0 && iq::light_down(q, s)) {
+            if (sa.max_rows <= lmax) {
                 check("set_down");
                 return;
             }
-            skip = 16;
+            skip = lmax;
         }
     }
     SetK k{};

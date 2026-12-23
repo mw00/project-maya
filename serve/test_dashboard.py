@@ -170,6 +170,16 @@ class Dashboard(unittest.TestCase):
         self.engine.info.update(mtp=1)
         self.assertEqual(json.loads(self.req("GET", "/metrics")[2])["engine"]["speculation"], ["MTP"])
 
+    def test_nemochonk_running_capacity_and_drafters(self):
+        self.engine.info.update(engine_kind="nemochonk", spec="mtp+lookup")
+        self.engine.multi = 4
+        engine = json.loads(self.req("GET", "/metrics")[2])["engine"]
+        self.assertEqual((engine["parallel"], engine["speculation"]), (4, ["MTP", "Lookup"]))
+        self.engine.multi = 0
+        self.engine.info.update(spec="off")
+        engine = json.loads(self.req("GET", "/metrics")[2])["engine"]
+        self.assertEqual((engine["parallel"], engine["speculation"]), (1, []))
+
     def test_stat_lines_carry_the_draft_counts_and_the_ssd_bytes(self):
         # the engines' STAT lines (GLM, CYBER-FROST, DeepSeek, MiniMax): live draft_acc / draft_off and disk_gb reach the
         # Monitor's tiers.now as numbers
@@ -1681,6 +1691,17 @@ const mCpu = {
 const mHip = {...mCpu, backend: "hip", command: {args: ["--serve", "--backend", "hip", "--model", "/m.gguf"]}};
 md.MS.data = {gpus: [{index: 0, name: "AMD Radeon RX 7900 XTX", vram_gb: 24}]};
 const groups = md.fieldsOf(mCpu, mCpu.settings);
+const byLabel = (m, parallel, label) => md.fieldsOf(m, {...m.settings, parallel})
+  .flatMap((g) => g.rows).find((r) => r?.props?.label === label).props;
+const slots = {
+  cpu: byLabel(mCpu, 2, "Answers at once").hint,
+  gpu: byLabel(mHip, 2, "Answers at once").hint,
+  mixed: byLabel(mHip, 2, "Answers at once").warn,
+  cpuWarning: byLabel(mCpu, 2, "Answers at once").warn,
+  draft: byLabel(mHip, 2, "Drafting").hint,
+  manual: byLabel(mHip, 16, "Answers at once").warn,
+  solo: byLabel(mHip, 1, "Answers at once").warn,
+};
 const flags = groups.flatMap((g) => g.rows).map((r) => r && r.props && r.props.flag).filter(Boolean);
 const custom = {...mCpu, backend: "cuda", command: {args: ["--backend", "cuda", "--k", "kvarn3", "--v", "kvarn6"]},
   choices: {...mCpu.choices, kv: ["auto", "f16", "q8", "custom"]}, settings: {...mCpu.settings, kv: "custom"}};
@@ -1689,8 +1710,12 @@ const seg = [row.props.children].flat()[0].props;
 st.S.health = {model: "nemochonk-nano-95b-a7b-preview", version: "1.2.24", images: true};
 st.S.metrics = {engine: {engine_kind: "nemochonk", backend: "cpu", kv: "f16", experts: 128, spec: "none", max_context: 32768, trained_context: 1048576, images: true}};
 const cpuFacts = Object.fromEntries(set.facts());
-st.S.metrics = {engine: {engine_kind: "nemochonk", backend: "hip", kv: "f16", experts: 128, expert_slots: 64, ram_slots: 64, spec: "mtp+lookup", max_context: 32768, trained_context: 1048576, images: true}};
+st.S.metrics = {engine: {engine_kind: "nemochonk", backend: "hip", kv: "f16", experts: 128, expert_slots: 64, ram_slots: 64, spec: "mtp+lookup", parallel: 4, max_context: 32768, trained_context: 1048576, images: true}};
 const hipFacts = Object.fromEntries(set.facts());
+st.S.ctxInfo = {context: 32768};
+const fourChats = sv.ctxEstimate(65536);
+const noHead = sv.nemochonkLiveKv({engine_kind: "nemochonk", backend: "cpu", parallel: 2, spec: "lookup"}, 65536);
+const autoLong = sv.nemochonkKvPerToken("auto", 2, true, 1048576);
 console.log(JSON.stringify({
   name: lib.modelName("nemochonk-nano-95b-a7b-preview"),
   shortName: lib.modelName("nemochonk-nano-95b"),
@@ -1699,12 +1724,13 @@ console.log(JSON.stringify({
   onCpu: sv.nemochonkOnCpu({engine_kind: "nemochonk", backend: "cpu"}),
   onHip: sv.nemochonkOnCpu({engine_kind: "nemochonk", backend: "hip"}),
   backCpu: md.backendOf(mCpu), backHip: md.backendOf(mHip),
+  customContext: byLabel(custom, 2, "Context size").below.props.hint,
   selected: seg.value, options: seg.options.map(o => o.id), hint: row.props.hint,
-  flags,
+  flags, slots,
   tierKeys: mon.tierSet({engine_kind: "nemochonk"}).map((x) => x.key),
   tipCpu: mon.tierTip({vram_hit: 0.1}, {engine_kind: "nemochonk", backend: "cpu"}),
   tipGpu: mon.tierTip({vram_hit: 0.2}, {engine_kind: "nemochonk", backend: "hip"}),
-  cpuFacts, hipFacts,
+  cpuFacts, hipFacts, fourChats, noHead, autoLong,
 }));""", fields=True)
         self.assertEqual(got["name"], "NemoChonk Nano 95B-A7B")
         self.assertEqual(got["shortName"], "NemoChonk Nano 95B")
@@ -1718,10 +1744,20 @@ console.log(JSON.stringify({
         self.assertEqual(got["backHip"], "HIP")
         self.assertEqual(got["selected"], "custom")
         self.assertEqual(got["options"], ["auto", "f16", "q8", "custom"])
+        self.assertNotIn("GB", got["customContext"])
         self.assertIn("precision tail", got["hint"])
-        for want in ("--drafting auto", "--mmproj", "--reserve-gb", "--kv", "--prefill-chunk", "--cpu-threads"):
+        self.assertIn("in RAM", got["slots"]["cpu"])
+        self.assertIn("in VRAM", got["slots"]["gpu"])
+        self.assertIn("NVIDIA and AMD", got["slots"]["mixed"])
+        self.assertIsNone(got["slots"]["cpuWarning"])
+        self.assertIn("MTP", got["slots"]["draft"])
+        self.assertIn("each chat", got["slots"]["draft"])
+        self.assertIn("every conversation", got["slots"]["gpu"])
+        self.assertIn("preserved", got["slots"]["manual"])
+        self.assertIsNone(got["slots"]["solo"])
+        for want in ("--drafting auto", "--mmproj", "--parallel", "--reserve-gb", "--kv", "--prefill-chunk", "--cpu-threads"):
             self.assertIn(want, got["flags"])
-        for forbid in ("--dspark", "--mmap-experts", "--tp", "--parallel"):
+        for forbid in ("--dspark", "--mmap-experts", "--tp"):
             self.assertNotIn(forbid, got["flags"])
         self.assertEqual(got["tierKeys"], ["ram_fetch", "disk", "promo"])
         self.assertEqual(got["tipCpu"], "")
@@ -1730,7 +1766,12 @@ console.log(JSON.stringify({
         self.assertIn("FP32", got["cpuFacts"]["KV cache"])
         self.assertTrue(got["cpuFacts"]["Speculation"].startswith("off"))
         self.assertIn("F16", got["hipFacts"]["KV cache"])
+        self.assertEqual(got["hipFacts"]["Answers at once"], "4")
         self.assertIn("MTP", got["hipFacts"]["Speculation"])
+        self.assertEqual(got["fourChats"]["gb"], 4 * 11520 * 65536 / 2**30)
+        self.assertEqual(got["fourChats"]["delta"], 4 * 11520 * 32768 / 2**30)
+        self.assertEqual(got["noHead"], 2 * 8 * 2560)
+        self.assertEqual(got["autoLong"], 2 * 9 * (544 + 256))
 
 
 if __name__ == "__main__":

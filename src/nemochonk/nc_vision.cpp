@@ -406,13 +406,13 @@ rgb_image vision_resize_area(const rgb_image & src, int32_t dst_w, int32_t dst_h
 }
 
 std::vector<mmi1_picture> vision_parse_mmi1(const uint8_t * data, size_t n_bytes) {
-    constexpr size_t   kMaxMmi1Bytes  = 256ull << 20;
-    constexpr int32_t  kMaxMmi1Pics   = 64;
+    constexpr size_t   kMaxMmi1Bytes  = 1024ull << 20;
+    constexpr int32_t  kMaxMmi1Pics   = 1024;
     constexpr int32_t  kMaxMmi1Side   = 16384;
     constexpr uint64_t kMaxMmi1Pixels = 64ull * 1024ull * 1024ull;
     if (!data || n_bytes < 8) { throw error("MMI1: file is too small"); }
     if (n_bytes > kMaxMmi1Bytes) {
-        throw error("MMI1: file exceeds 256 MiB limit");
+        throw error("MMI1: file exceeds 1024 MiB limit");
     }
     if (std::memcmp(data, "MMI1", 4) != 0) { throw error("MMI1: bad magic (expected MMI1)"); }
     const int32_t count = read_le<int32_t>(data + 4);
@@ -450,13 +450,13 @@ std::vector<mmi1_picture> vision_parse_mmi1(const uint8_t * data, size_t n_bytes
 }
 
 std::vector<mmi1_picture> vision_read_mmi1(const std::string & path) {
-    constexpr std::streamoff kMaxMmi1Bytes = (std::streamoff) (256ull << 20);
+    constexpr std::streamoff kMaxMmi1Bytes = (std::streamoff) (1024ull << 20);
     std::ifstream in(std::filesystem::u8path(path), std::ios::binary | std::ios::ate);
     if (!in) { throw error("MMI1: cannot open '" + path + "'"); }
     const std::streamoff sz = in.tellg();
     if (sz < 0) { throw error("MMI1: cannot size '" + path + "'"); }
     if (sz > kMaxMmi1Bytes) {
-        throw error("MMI1: '" + path + "' exceeds 256 MiB limit");
+        throw error("MMI1: '" + path + "' exceeds 1024 MiB limit");
     }
     std::vector<uint8_t> buf((size_t) sz);
     in.seekg(0, std::ios::beg);

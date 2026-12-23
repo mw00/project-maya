@@ -158,7 +158,7 @@ class NemoChonkModelsAndCatalog(unittest.TestCase):
                              "nemochonk_quant": "maya-l", "mtp": "builtin"}}
         self.assertTrue(models.nemochonk_has_mtp(cfg))
         caps = models.choices(cfg)
-        self.assertEqual(caps["draft"], ["auto", "mtp", "none"])
+        self.assertEqual(caps["draft"], ["auto", "mtp", "lookup", "mtp+lookup", "none"])
 
     def test_catalog_exposes_nemochonk_on_cuda_hip_intel(self):
         with tempfile.TemporaryDirectory() as td:
@@ -644,6 +644,7 @@ class NemoChonkPlatformSetup(unittest.TestCase):
             prev = {"exe": "maya-nemochonk", "args": ["--backend", "cuda", "--prefill-chunk", chunk] + flags}
             (_, profile), oks = self._run_setup_kv(32768, prev=prev, backend="cuda")
             self.assertEqual(maya.nemochonk_kv_bytes(32768, profile), budget)
+            self.assertEqual(maya.nemochonk_kv_bytes(32768, profile, 8), budget - 32768 * 680)
             self.assertTrue(any(f"cache up to ~{budget / (1 << 30):.2f} GiB" in line for line in oks))
 
     def test_custom_setup_rerun(self):
