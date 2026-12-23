@@ -134,7 +134,7 @@ int main() {
     cudaStreamCreate(&s0);
     cudaSetDevice(1);
     cudaStreamCreate(&s1);
-    check(s0 && s1 && s0->get_device() == sc::sycl_device(0) && s1->get_device() == sc::sycl_device(1) &&
+    check(s0 && s1 && s0->get_device() == sc::device_at(0) && s1->get_device() == sc::device_at(1) &&
               s0->get_context() == s1->get_context(),
           "each stream is on the card that was current, and both are in one context");
     if (!s0 || !s1) {
