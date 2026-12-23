@@ -47,6 +47,7 @@
 #include "ds4_slot_check.hpp"
 #include "ds4_markov_q8.hpp"
 #include "ds4_mtp_cache.hpp"
+#include "ds4_mtp_graph_policy.hpp"
 #include "ds4_multi_attn.hpp"
 #include "ds4_mv_any.hpp"
 #include "ds4_os.hpp"
@@ -1982,8 +1983,8 @@ struct Model::Impl {
     int mtp_chain_prefix = 0;   // DS4_DSPARK_CHAIN: when > 0, l.mtp rows [0..prefix-1] attend causally (nsel = t + 1)
     int64_t chain_calls = 0;
 #if !defined(MAYA_USE_HIP)
-    // DS4_MTP_GRAPH=1 (opt-in, default OFF): static CUDA graph for host-free mtp.0..2 on d_dev (p0 >= g.win).
-    cudaGraphExec_t mtp_graph_exec = nullptr;
+    // DS4_MTP_GRAPH=1 (opt-in, default OFF): per-sequence static CUDA graph cache for host-free mtp.0..2 on d_dev.
+    MtpGraphCache<cudaGraphExec_t> mtp_graphs;
     int* mtp_pos_d = nullptr;
     int* mtp_pos_h = nullptr;
     const int* mtp_pos_ptr = nullptr;
@@ -3519,10 +3520,8 @@ struct Model::Impl {
 
     ~Impl() {
 #if !defined(MAYA_USE_HIP)
-        if (mtp_graph_exec != nullptr) {
-            cudaGraphExecDestroy(mtp_graph_exec);
-            mtp_graph_exec = nullptr;
-        }
+        if (!devs.empty() && d_dev >= 0 && (size_t) d_dev < devs.size()) cudaSetDevice(devs[(size_t) d_dev].id);
+        mtp_graphs.clear([](cudaGraphExec_t exec) { cudaGraphExecDestroy(exec); });
 #endif
         if (rf_pre.joinable()) rf_pre.join();
         blas_skip.store(true);
@@ -23989,57 +23988,94 @@ struct Model::Impl {
             const char* e = ds4_env("DS4_MTP_GRAPH");
             return e != nullptr && std::atoi(e) != 0;
         }();
-        if (mtp_graph_on && !mtp_graph_failed && p0 >= g.win && dump_d == nullptr && !prof_window && !graphs_on &&
-            (d.abl_r == nullptr || abl_on.empty()) && prior_now == 0.0f) {
-            bool all_hf = true;
-            for (int i = 0; i < g.n_mtp; ++i) {
-                const Layer& ml = L[(size_t) (g.nl + i)];
-                if (ml.dev != d_dev || !host_free(ml)) { all_hf = false; break; }
+        MtpGraphGateInput mg_in{};
+        mg_in.enabled = mtp_graph_on;
+        mg_in.failed = mtp_graph_failed;
+        mg_in.p0 = p0;
+        mg_in.win = g.win;
+        mg_in.T = T;
+        mg_in.n_mtp = g.n_mtp;
+        mg_in.d_dev = d_dev;
+        mg_in.mtp_chain_prefix = mtp_chain_prefix;
+        mg_in.has_dump = (dump_d != nullptr || dump_l != nullptr || acc_dump != nullptr);
+        mg_in.prof_window = prof_window;
+        mg_in.graphs_on = graphs_on;
+        mg_in.ablate_loaded = (d.abl_r != nullptr && !abl_on.empty());
+        mg_in.prior_zero = (prior_now == 0.0f);
+        for (int i = 0; i < g.n_mtp && i < kMaxMtpGraphLayers; ++i) {
+            const Layer& ml = L[(size_t) (g.nl + i)];
+            mg_in.layers[(size_t) i] = {ml.dev, ml.nm, ml.eg, ml.k_exp, host_free(ml), ml.win};
+        }
+        if (mtp_graph_eligible(mg_in)) {
+            if (mtp_pos_d == nullptr) {
+                if (!dalloc(d, mtp_pos_d, 1, err) || !halloc(mtp_pos_h, 1, err)) return false;
             }
-            if (all_hf) {
-                if (mtp_pos_d == nullptr) {
-                    if (!dalloc(d, mtp_pos_d, 1, err) || !halloc(mtp_pos_h, 1, err)) return false;
-                }
-                *mtp_pos_h = (int) p0;
-                CK(cudaMemcpyAsync(mtp_pos_d, mtp_pos_h, sizeof(int), cudaMemcpyHostToDevice, d.st));
-                if (mtp_graph_exec == nullptr) {
-                    WinPlan dp;
-                    dp.async = !sync_decode && T <= async_max_t;
-                    for (int i = 0; i < g.n_mtp; ++i) dp.seq[g.nl + i] = 0;
-                    cudaGraph_t gr = nullptr;
-                    cudaError_t ce = cudaStreamBeginCapture(d.st, cudaStreamCaptureModeThreadLocal);
-                    if (ce == cudaSuccess) {
-                        mtp_graph_capturing = true;
-                        mtp_pos_ptr = mtp_pos_d;
-                        embed(d.emb_rows, T, d.h, D, H, d.st);
-                        init_pre(d.pre, T, d.st);
-                        bool cok = true;
-                        for (int i = 0; i < g.n_mtp && cok; ++i)
-                            cok = layer(L[(size_t) (g.nl + i)], 0, p0, T, dp, err);
-                        if (cok) hc_pre_norm(d.h, d.pre, nullptr, D, H, T, g.eps, d.x, d.st);
-                        mtp_pos_ptr = nullptr;
-                        mtp_graph_capturing = false;
-                        cudaError_t ee = cudaStreamEndCapture(d.st, &gr);
-                        if (cok && ee == cudaSuccess && gr != nullptr) {
-                            cudaError_t ie = cudaGraphInstantiate(&mtp_graph_exec, gr, nullptr, nullptr, 0);
-                            cudaGraphDestroy(gr);
-                            if (ie != cudaSuccess) {
-                                mtp_graph_exec = nullptr;
-                                mtp_graph_failed = true;
-                            }
+            *mtp_pos_h = (int) p0;
+            CK(cudaMemcpyAsync(mtp_pos_d, mtp_pos_h, sizeof(int), cudaMemcpyHostToDevice, d.st));
+            const bool dp_async = !sync_decode && T <= async_max_t;
+            const int bound_seq = sqs.empty() ? 0 : sq_bound;
+            const MtpGraphKey gkey = make_mtp_graph_key(bound_seq, T, dp_async, d.h, d.h2, mg_in);
+            cudaGraphExec_t exec = mtp_graphs.lookup(gkey);
+            bool captured_now = false;
+            auto fail_mtp_graphs = [&]() {
+                mtp_graph_failed = true;
+                mtp_graphs.clear([](cudaGraphExec_t old_exec) { cudaGraphExecDestroy(old_exec); });
+            };
+            if (exec == nullptr) {
+                WinPlan dp;
+                dp.async = dp_async;
+                for (int i = 0; i < g.n_mtp; ++i) dp.seq[g.nl + i] = 0;
+                float *const h_save = d.h, *const h2_save = d.h2;
+                const int64_t exp_save = st.experts, dexp_save = st.draft_experts;
+                cudaGraph_t gr = nullptr;
+                cudaError_t ce = cudaStreamBeginCapture(d.st, cudaStreamCaptureModeThreadLocal);
+                if (ce == cudaSuccess) {
+                    mtp_graph_capturing = true;
+                    mtp_pos_ptr = mtp_pos_d;
+                    embed(d.emb_rows, T, d.h, D, H, d.st);
+                    init_pre(d.pre, T, d.st);
+                    bool cok = true;
+                    for (int i = 0; i < g.n_mtp && cok; ++i)
+                        cok = layer(L[(size_t) (g.nl + i)], 0, p0, T, dp, err);
+                    if (cok) hc_pre_norm(d.h, d.pre, nullptr, D, H, T, g.eps, d.x, d.st);
+                    mtp_pos_ptr = nullptr;
+                    mtp_graph_capturing = false;
+                    cudaError_t ee = cudaStreamEndCapture(d.st, &gr);
+                    if (cok && ee == cudaSuccess && gr != nullptr) {
+                        cudaError_t ie = cudaGraphInstantiate(&exec, gr, nullptr, nullptr, 0);
+                        cudaGraphDestroy(gr);
+                        if (ie == cudaSuccess && exec != nullptr) {
+                            mtp_graphs.store(gkey, exec, [](cudaGraphExec_t old_exec) {
+                                cudaGraphExecDestroy(old_exec);
+                            });
+                            captured_now = true;
                         } else {
-                            if (gr != nullptr) cudaGraphDestroy(gr);
-                            mtp_graph_failed = true;
-                            err.clear();
+                            exec = nullptr;
+                            d.h = h_save;
+                            d.h2 = h2_save;
+                            st.experts = exp_save;
+                            st.draft_experts = dexp_save;
+                            fail_mtp_graphs();
                         }
                     } else {
-                        mtp_graph_failed = true;
+                        if (gr != nullptr) cudaGraphDestroy(gr);
+                        d.h = h_save;
+                        d.h2 = h2_save;
+                        st.experts = exp_save;
+                        st.draft_experts = dexp_save;
+                        fail_mtp_graphs();
+                        err.clear();
                     }
+                } else {
+                    fail_mtp_graphs();
                 }
-                if (mtp_graph_exec != nullptr) {
-                    CK(cudaGraphLaunch(mtp_graph_exec, d.st));
-                    mtp_graphed = true;
-                }
+            }
+            if (exec != nullptr) {
+                CK(cudaGraphLaunch(exec, d.st));
+                const int64_t add_exp = mtp_graph_replay_experts(captured_now, T, mg_in);
+                st.experts += add_exp;
+                st.draft_experts += add_exp;
+                mtp_graphed = true;
             }
         }
 #endif
