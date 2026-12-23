@@ -3823,9 +3823,12 @@ struct Model::Impl {
     }
     template <class T>
     bool gmap(const Group& G, T*& p, size_t n, std::string& err) {
+        return gmap_home(G, devs[(size_t) G.mem[0]].id, p, n, err);
+    }
+    template <class T>
+    bool gmap_home(const Group& G, int home, T*& p, size_t n, std::string& err) {
         static const bool want = std::getenv("DS4_AR_P2P") != nullptr && std::atoi(std::getenv("DS4_AR_P2P")) != 0;
         if (!want || G.mem.size() > 4) return hmap(p, n, err);
-        const int home = devs[(size_t) G.mem[0]].id;
         // (a member with a small BAR1 - 256 MiB, no ReBAR - takes the copy engines' P2P but not the kernels' loads
         // and stores: ar2_kernel spun forever on a pair of them, whichever side held the buffers, even 64 KB of them)
         bool reach = true;
@@ -3882,6 +3885,7 @@ struct Model::Impl {
         int cur = 0;
         cudaGetDevice(&cur);
         size_t moved = 0, kept = 0;
+        bool any_peer = false;
 #if !defined(MAYA_USE_HIP)
         const bool use_vmm = vmm::wanted();
 #else
@@ -3917,7 +3921,8 @@ struct Model::Impl {
             bool idle = false;
             for (const Group& G : groups)
                 if (G.peer_arb_on && *b.where != nullptr &&
-                    (*b.where == (void*) G.arb.data || *b.where == (void*) G.arb.flags ||
+                    (*b.where == (void*) G.arb.data || *b.where == (void*) G.arb.data_peer ||
+                     *b.where == (void*) G.arb.flags ||
                      *b.where == (void*) G.arb.pflags) &&
                     *b.where != (void*) G.ar.data && *b.where != (void*) G.ar.flags && *b.where != (void*) G.ar.pflags)
                     idle = true;
@@ -3971,21 +3976,23 @@ struct Model::Impl {
                     G.arb_bflags_dev = b.home;
                 }
                 for (ArGroup* a : {&G.ar, &G.arb})
-                    for (void** f : {(void**) &a->data, (void**) &a->flags, (void**) &a->sums, (void**) &a->bflags,
-                                     (void**) &a->pflags})
+                    for (void** f : {(void**) &a->data, (void**) &a->data_peer, (void**) &a->flags,
+                                     (void**) &a->sums, (void**) &a->bflags, (void**) &a->pflags})
                         if (*f == old) *f = v;
             }
             auto it = std::find(host_allocs.begin(), host_allocs.end(), old);
             if (it != host_allocs.end()) host_allocs.erase(it);
             cudaFreeHost(old);
+            if (!b.members.empty() && b.home != b.members[0]) any_peer = true;
             moved += b.bytes;
         }
         cudaSetDevice(cur);
         if (unused > 0)
             std::fprintf(stderr, "ds4: DS4_AR_P2P: %.1f MB of prompt all-reduce rows left host-mapped and unused (the peer "
                                  "prompt all-reduce replaces them)\n", unused / 1e6);
-        std::fprintf(stderr, "ds4: DS4_AR_P2P: %.1f MB of all-reduce buffers in their group's first GPU, peers reaching "
+        std::fprintf(stderr, "ds4: DS4_AR_P2P: %.1f MB of all-reduce buffers %s, peers reaching "
                              "them directly%s%s\n", moved / 1e6,
+                     any_peer ? "in their home GPUs" : "in their group's first GPU",
                      use_vmm ? " (MAYA_DS4_PEER_VMM: granted per allocation, no context-wide peer access)" : "",
                      kept > 0 ? (", " + std::to_string(kept >> 20) + " MiB left host-mapped (" +
                                  (vmm_why.empty() ? std::string("no room") : vmm_why) + ")").c_str() : "");
@@ -6896,7 +6903,8 @@ struct Model::Impl {
             G.arb = G.ar;   // (a chunk's: two slots of chunk rows)
             G.arb.slots = 2;
             G.arb.stride = (size_t) chunk * g.dim;
-            G.arb.data = G.arb.sums = nullptr;   // (G.ar's: the decode's - a chunk's are its own, or none)
+            G.arb.data = G.arb.data_peer = G.arb.sums = nullptr;   // (G.ar's: the decode's - a chunk's are its own, or none)
+            G.arb.data_stride = 0;
             if (chunk > 0 && G.arb.nm > 1 && !gmap(G, G.arb.flags, (size_t) G.arb.nm * G.arb.slots * 32, err)) return false;
             if (chunk > 0 && G.arb.nm > 2 && !gmap(G, G.arb.bflags, (size_t) 2 * G.arb.nm * G.arb.slots * kArBlocks * 8, err))
                 return false;
@@ -6912,17 +6920,29 @@ struct Model::Impl {
                 G.hred = std::make_shared<HostReducer>(G.arb, ids, G.arb.stride, ht != nullptr ? std::max(1, std::atoi(ht)) : 32);
                 if (!G.hred->ok()) G.hred.reset();   // (the sums by the copy engines then)
             }
-            // the members' F32 rows and the sums the copy engines' sums go through: not with the host's, which has rows of
-            // its own (FP16) - 1.3 GB of pinned RAM at 8 members and chunks of 4096, more at larger chunks
-            if (chunk > 0 && G.arb.nm > 1 && G.hred == nullptr &&
-                !gmap(G, G.arb.data, (size_t) G.arb.nm * G.arb.slots * G.arb.stride, err))
-                return false;
-            if (chunk > 0 && G.arb.nm > 2 && G.hred == nullptr && !gmap(G, G.arb.sums, (size_t) G.arb.slots * G.arb.stride, err))
-                return false;
             if (chunk > 0 && G.arb.nm == 2 && ar2() > 0) {   // DS4_AR2: ar2_kernel's progress words (zeroed)
                 if (!gmap(G, G.arb.pflags, (size_t) G.arb.nm * G.arb.slots * kAr2Blocks * 16, err)) return false;
                 G.arb.ar2 = ar2();
             }
+            // DS4_AR2=2 only ever writes FP16 (uint2 = 2 bytes/elem) into G.arb.data; size it for FP16 instead of F32
+            // (half the buffer: e.g. 320 MiB vs 640 MiB at chunk=8192, dim=5120).  With DS4_AR2_SPLIT=1 on a two-member
+            // group, member 1's half is placed on member 1's GPU (160 MiB + 160 MiB instead of 320 MiB + 0 MiB).
+            const bool arb_f16 = G.arb.nm == 2 && G.arb.ar2 == 2;
+            const char* sp = ds4_env("DS4_AR2_SPLIT");
+            const bool arb_split = arb_f16 && sp != nullptr && std::atoi(sp) != 0;
+            const size_t arb_dstride = arb_f16 ? (((G.arb.stride + 1) / 2 + 1) & ~size_t{1}) : G.arb.stride;
+            if (chunk > 0 && G.arb.nm > 1 && G.hred == nullptr) {
+                if (arb_split) {
+                    if (!gmap_home(G, devs[(size_t) G.mem[0]].id, G.arb.data, (size_t) G.arb.slots * arb_dstride, err) ||
+                        !gmap_home(G, devs[(size_t) G.mem[1]].id, G.arb.data_peer, (size_t) G.arb.slots * arb_dstride, err))
+                        return false;
+                } else {
+                    if (!gmap(G, G.arb.data, (size_t) G.arb.nm * G.arb.slots * arb_dstride, err)) return false;
+                }
+                G.arb.data_stride = arb_dstride;
+            }
+            if (chunk > 0 && G.arb.nm > 2 && G.hred == nullptr && !gmap(G, G.arb.sums, (size_t) G.arb.slots * G.arb.stride, err))
+                return false;
             // DS4_AR2_DECODE=1 / 2 (unset: as before): the decode windows' all-reduces of a group of two (G.ar: the
             // attention output's and the MoE's, a window's rows) in ar2_kernel too, one launch where xfer_put and
             // ar_sum_kernel were two, the other's rows read 16 bytes a lane.  1: exact (member 0's partial plus member
@@ -6965,13 +6985,19 @@ struct Model::Impl {
                     for (int m : G.mem) on += (on.empty() ? "CUDA" : ", CUDA") + std::to_string(devs[(size_t) m].id);
             if (on.empty())
                 std::fprintf(stderr, "ds4: DS4_AR2=%d: no group of two takes prompt chunks - not used\n", ar2());
-            else
+            else {
+                const bool any_split = [&] {
+                    for (const Group& G : groups) if (G.arb.data_peer != nullptr) return true;
+                    return false;
+                }();
                 std::fprintf(stderr,
                              "ds4: DS4_AR2=%d: the prompt chunks' all-reduces on %s pipelined (%d blocks, %d KB "
-                             "pieces), the other member's rows read 16 bytes a lane%s\n",
+                             "pieces), the other member's rows read 16 bytes a lane%s%s\n",
                              ar2(), on.c_str(), kAr2Blocks, kAr2Piece * 16 >> 10,
-                             ar2() == 2 ? "; FP16 on the wire (both partials rounded, summed in F32 in member order)"
-                                        : "; the sums bit for bit");
+                             ar2() == 2 ? "; FP16 on the wire (both partials rounded, summed in F32 in member order, half-size buffer)"
+                                        : "; the sums bit for bit",
+                             any_split ? " (DS4_AR2_SPLIT: member 1 rows placed on member 1 GPU)" : "");
+            }
         }
         if (g.n_mtp > 0) {
             if (!halloc(h_taps, (size_t) tap_cap * g.d_targets.size() * g.dim, err)) return false;
