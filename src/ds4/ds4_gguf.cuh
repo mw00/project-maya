@@ -83,6 +83,9 @@ struct PreQ8 {
     int rows = 1;   // (DS4_HC_FUSE=2: a window's rows of x, k apart; their int8 rows k apart, scales k / 32 apart)
 };
 bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre);
+/// Maximum columns a single mv() call can handle for jobs[0..n-1] (32 on sm_7x Q8_0 tensor-core path when enabled,
+/// otherwise x3::kMaxMvCols = 16).
+int mv_max_cols(const x3::MvJob* jobs, int n, const PreQ8* pre = nullptr);
 /// The int8 rounding mv gives a kFmtQ8_0 job's one F32 input of k values (DS4_Q8_BATCH: its batched launch's, else the
 /// per-job one's) - what the HC fuse check compares hc_split_pre_norm's against.
 void q8_round(const float* x, int k, int8_t* q, float* d, cudaStream_t s);
