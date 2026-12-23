@@ -1019,12 +1019,15 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(ds4_node_room_test PRIVATE maya_warnings Threads::Threads)
   add_test(NAME ds4_node_room_test COMMAND ds4_node_room_test)
   # the helper link's exchange (src/core/glm_helper_link.cpp): /proc/buddyinfo's free 2 MB blocks read aright, the
-  # exchange made in huge pages where the machine has them, and its two ends' sharing of the pages (host code, no GPU)
-  add_executable(glm_helper_link_test tests/core/glm_helper_link_test.cpp src/core/glm_helper_link.cpp)
-  target_include_directories(glm_helper_link_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(glm_helper_link_test PRIVATE maya_warnings)
-  add_test(NAME glm_helper_link_test COMMAND glm_helper_link_test)
-  set_tests_properties(glm_helper_link_test PROPERTIES TIMEOUT 60)
+  # exchange made in huge pages where the machine has them, and its two ends' sharing of the pages (host code, no GPU).
+  # Not on macOS: the exchange is made in huge pages on Linux only, and the test expects the mapping
+  if(UNIX AND NOT APPLE)
+    add_executable(glm_helper_link_test tests/core/glm_helper_link_test.cpp src/core/glm_helper_link.cpp)
+    target_include_directories(glm_helper_link_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(glm_helper_link_test PRIVATE maya_warnings)
+    add_test(NAME glm_helper_link_test COMMAND glm_helper_link_test)
+    set_tests_properties(glm_helper_link_test PROPERTIES TIMEOUT 60)
+  endif()
   # Engram RAM read-ahead and ordered locking using virtual ranges (no GPU or locked memory).
   add_executable(ds4_engram_pin_test tests/ds4_engram_pin_test.cpp)
   target_link_libraries(ds4_engram_pin_test PRIVATE maya_warnings Threads::Threads)
