@@ -9,6 +9,8 @@
 #include "nc_vision.h"
 #include "gpu/nc_tiers.h"
 
+#include <chrono>
+#include <thread>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -244,6 +246,7 @@ class MockBackend final : public nc::backend {
   public:
     int fail_seq_after = -1;
     int fail_counters_after = -1;
+    int prompt_ms = 0;  // how long an append of more than one input takes
     int seq_calls = 0;
     mutable int counters_calls = 0;
 
@@ -281,6 +284,7 @@ class MockBackend final : public nc::backend {
     void seq_copy(int32_t src, int32_t dst) override { seq_lens_[(size_t) dst] = seq_lens_[(size_t) src]; }
     int64_t seq_len(int32_t s) const override { return seq_lens_[(size_t) s]; }
     nc::append_result append(int32_t seq, const nc::seq_input & in, const nc::append_options & opt) override {
+        if (prompt_ms > 0 && in.n > 1) { std::this_thread::sleep_for(std::chrono::milliseconds(prompt_ms)); }
         seq_lens_[(size_t) seq] += in.n;
         counters_.inputs += (uint64_t) in.n;
         nc::append_result r;
@@ -530,6 +534,39 @@ void test_serve_robustness() {
         const std::vector<int64_t> want{10, 11, 12, 11, 12};
         check(pp_rids.size() >= want.size() && std::equal(want.begin(), want.end(), pp_rids.begin()),
               "serve_sched_round_robin_pp_order", out_s);
+    }
+
+    // 5. par_share (--parallel 2): a 12-token answer next to a 40-token prompt read in chunks of 4, 50 ms each. With one
+    // step a round the read is over first; with equal time the answer is done after a chunk or two.
+    for (const double share : {0.0, 1.0}) {
+        MockBackend be;
+        be.prompt_ms = 50;
+        nc::serve_options opt;
+        opt.n_ctx = 64;
+        opt.parallel = 2;
+        opt.end_ids = {1};
+        opt.watchdog_s = 0.0;
+        opt.prefill_chunk = 4;
+        opt.par_share = share;
+        std::string long_ids = "2";
+        for (int i = 1; i < 40; ++i) { long_ids += ",2"; }
+        SyncGate gate;
+        std::string out_s;
+        GatedOutBuf obuf(out_s, gate);
+        GatedInBuf ibuf("GEN 12 rid=10 temperature=0 2,3\nGEN 2 rid=11 temperature=0 " + long_ids + "\n", 2, "QUIT\n", gate);
+        std::istream in(&ibuf);
+        std::ostream out(&obuf);
+        std::ostringstream log;
+        nc::serve_session sess(be, opt, in, out, log);
+        const int rc = sess.run();
+        gate.close();
+        const std::string name = share > 0.0 ? "serve_par_share_on" : "serve_par_share_off";
+        const size_t done10 = out_s.find("DONE 10 12 2 ");
+        const size_t done11 = out_s.find("DONE 11 2 40 ");
+        const size_t last_pp = out_s.rfind("\nPP 11 ");
+        check(rc == 0 && done10 != std::string::npos && done11 != std::string::npos && last_pp != std::string::npos,
+              (name + "_done").c_str(), out_s);
+        check((done10 < last_pp) == (share > 0.0), (name + "_order").c_str(), out_s);
     }
 }
 

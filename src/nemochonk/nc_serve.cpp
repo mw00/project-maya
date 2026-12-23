@@ -792,6 +792,12 @@ struct channel {
     }
 
     // Several conversations: the worker takes what waits without blocking while a conversation runs.
+    // a line is there to be taken
+    bool waiting() {
+        std::lock_guard<std::mutex> lk(m);
+        return !q.empty();
+    }
+
     bool try_pop(item & it) {
         std::lock_guard<std::mutex> lk(m);
         if (q.empty()) {
@@ -1450,6 +1456,7 @@ struct serve_session::impl {
     // once in the ctor). All off/0: legacy round (full prefill_chunk per prompting slot, then decode).
     bool    sched_decode_first   = false;
     int64_t sched_prefill_budget = 0;  // per-round prompt-token cap across slots (0: unlimited)
+    double  sched_par_share      = 0.0;  // MAYA_NC_PAR_SHARE: decode time per prompt time in a round (0: one decode step)
     int64_t sched_mixed_chunk    = 0;  // per-chunk cap while any slot decodes (0: opt.prefill_chunk)
     size_t  sched_cursor         = 0;  // next prompting slot to serve first (round-robin fairness)
 
@@ -1494,6 +1501,10 @@ struct serve_session::impl {
         sched_decode_first   = opt.decode_first;
         sched_prefill_budget = std::max<int64_t>(0, opt.prefill_budget);
         sched_mixed_chunk    = std::max<int64_t>(0, opt.mixed_chunk);
+        sched_par_share      = std::max(0.0, opt.par_share);
+        if (const char * v = std::getenv("MAYA_NC_PAR_SHARE"); v != nullptr && *v != '\0') {
+            sched_par_share = std::max(0.0, std::atof(v));
+        }
         if (std::getenv("MAYA_NC_DECODE_FIRST") != nullptr) {
             sched_decode_first = env_sched_flag("MAYA_NC_DECODE_FIRST");
         }
@@ -2891,8 +2902,24 @@ struct serve_session::impl {
             multi_decode_phase();
             multi_prompt_phase();
         } else {
+            bool prompting = false;
+            for (auto & sp : slots) {
+                prompting = prompting || (sp->rid >= 0 && sp->ph == mslot::ph::prompt);
+            }
+            const clk::time_point t_prompt = clk::now();
             multi_prompt_phase();
-            multi_decode_phase();
+            const clk::time_point t_decode = clk::now();
+            // the decoding slots get sched_par_share times as long as this round's prompt chunks took; a new
+            // request that waits ends it, so it waits no longer than for the chunk itself
+            const double budget_ms = prompting ? sched_par_share * ms_between(t_prompt, t_decode) : 0.0;
+            bool         decoding  = true;
+            do {
+                multi_decode_phase();
+                decoding = false;
+                for (auto & sp : slots) {
+                    decoding = decoding || (sp->rid >= 0 && sp->ph == mslot::ph::decode);
+                }
+            } while (decoding && !out_broken && !ch->waiting() && ms_between(t_decode, clk::now()) < budget_ms);
         }
         // the watchdog (1.6): a request it watched is over, and no other one is running, so there is nothing to watch
         // (the single path's `watch` disarms at its request's end: an idle engine must not look like a hang)

@@ -227,6 +227,7 @@ All engine binaries accept `--help` for their built-in flag summary and `--serve
   - `MAYA_NC_HOT_SWAP`: Enable/disable dynamic hot-expert VRAM swapping (default `1` when staging).
   - `MAYA_NC_P2P_PROBE`: Control multi-GPU P2P round-trip probing.
   - `MAYA_NC_SLOT_KEEP=1` (plus `MAYA_NC_SLOT_CAP`, `MAYA_NC_SLOT_MIN`, `MAYA_NC_SLOT_MIB`, `MAYA_NC_SLOT_FILE`, `MAYA_NC_SLOT_FILE_MIB`, `MAYA_NC_SLOT_POINTS`, `MAYA_NC_SLOT_SHARE`; `MAYA_Q4_SLOT_*` aliases also accepted): Park idle conversations (KV cache + GDP recurrent state + restore points) in RAM on session switches and persist to `.ncslots` on disk across restarts (CPU, CUDA, HIP, and SYCL backends).
+  - `MAYA_NC_PAR_SHARE=<x>` (default `0`): With `--parallel N`, how long answers under way go on after each round of prompt chunks, as a multiple of the time those chunks took. `0` is one token a round, `1` splits the time equally, so a short request finishes much sooner next to a long read. A waiting request ends the turn early. Not used with `MAYA_NC_DECODE_FIRST=1`, which has its own limits.
   - `MAYA_NC_PAR_DRAFT=1` (default `0`): Per-slot lookup/MTP drafting with `--parallel N` (N > 1): each slot runs its own `spec_decoder` (verify-window appends, `DP <rid>` + DONE draft counts). Default off keeps the historical behavior (`--parallel > 1` disables all drafting, INFO `spec=none`). External MTP (`--mtp FILE`) and `MAYA_NC_MTP_DRAFT_VOCAB` apply as in single-stream mode.
   - `id_slot`: Supported in API requests when running with `--parallel N` (**v1.2.31+**).
 

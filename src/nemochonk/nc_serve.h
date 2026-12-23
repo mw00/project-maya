@@ -108,10 +108,13 @@ struct serve_options {
     // MAYA_NC_PREFILL_BUDGET=<tokens>: per-round cap on total prompt tokens across all prompting slots
     //   (0: unlimited/legacy); a persistent round-robin cursor keeps long prompts fair.
     // MAYA_NC_MIXED_CHUNK=<tokens>: per-chunk cap while any slot is decoding (0: prefill_chunk).
+    // MAYA_NC_PAR_SHARE=<x>: after a round's prompt chunks the decoding slots keep going for x times as long as those
+    //   chunks took (0: one step a round; 1: equal time). Without decode_first only.
     // The env values are read once at serve start (serve_session ctor) and override these fields when set.
     bool                 decode_first    = false;
     int64_t              prefill_budget  = 0;
     int64_t              mixed_chunk     = 0;
+    double               par_share       = 0.0;
     std::vector<int32_t> end_ids;                // the end set (4.4): INFO eos=
     int                  stat_every     = 8;     // a STAT line after every n-th T (0: none)
     int                  snapshots_max  = 8;     // restore points kept (0: none, a prompt is reused only from the
