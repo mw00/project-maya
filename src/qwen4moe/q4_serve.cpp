@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -83,6 +84,26 @@ std::string one_line(std::string s) {
         }
     }
     return s;
+}
+
+// A sticky CUDA fault (an illegal memory access, a device-side assert ...) leaves the context unusable: every later
+// launch fails, and a slot's state can be half freed (its seq never released - "2 sequences exist already" on the next
+// request).  The engine cannot serve another request soundly: after this one's ERR it ends (exit 3) and the server
+// starts a fresh engine on the next request - the same rule as generate.cpp's cuda_context_broken for the GLM engines.
+bool cuda_context_broken(const std::string & why) {
+    static const char * kSticky[] = {"illegal memory access", "device-side assert", "unspecified launch failure",
+                                     "device uninitialized", "cuda context is broken"};
+    std::string low;
+    low.reserve(why.size());
+    for (char c : why) {
+        low.push_back((char) std::tolower((unsigned char) c));
+    }
+    for (const char * p : kSticky) {
+        if (low.find(p) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // --- parsing ---------------------------------------------------------------------------------------------------
@@ -1611,6 +1632,16 @@ struct serve_session::impl {
         log.flush();
     }
 
+    // The engine ends after a request whose error broke its GPU context: the ERR and DONE lines are already out (emit
+    // flushed), then exit 3 - the code the other engines use for "a GPU's state is unknown".  Nothing is saved: a broken
+    // context's conversation state is not to be trusted.
+    [[noreturn]] void end_crashed(const std::string & why) {
+        say("maya-qwen4moe: the device's state is unknown after that error (" + one_line(why) +
+            "); the engine ends (exit 3)");
+        std::fflush(nullptr);
+        std::_Exit(3);
+    }
+
     // --- control ---------------------------------------------------------------------------------------------
     halt halted(int64_t idx) const {
         const int how = ch->ending.load();
@@ -2127,6 +2158,9 @@ struct serve_session::impl {
                      (unsigned long long) hl.first, (unsigned long long) hl.second);
         emit(tail);
         ch->done(idx);
+        if (!err.empty() && cuda_context_broken(err)) {
+            end_crashed(err);
+        }
     }
 
     // --- several conversations (3.4) -----------------------------------------------------------------------------
@@ -2269,6 +2303,9 @@ struct serve_session::impl {
         // cannot be stored for a request that has ended (a client that reuses the rid)
         ch->done_rid(rid);
         emit(tail);
+        if (!s.err.empty() && cuda_context_broken(s.err)) {
+            end_crashed(s.err);
+        }
         s.rid       = -1;
         s.ph        = mslot::ph::free;
         s.prepared  = false;
