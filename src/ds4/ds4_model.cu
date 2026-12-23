@@ -19266,7 +19266,7 @@ struct Model::Impl {
             Dev& d = devs[di];
             const Layer *first = nullptr, *last = nullptr;
             for (const Layer& l0 : L)
-                if (!l0.mtp)
+                if (!l0.mtp && !away(l0.il))
                     for (int m = 0; m < l0.nm; ++m)
                         if (member(l0, m).dev == (int) di) {
                             if (first == nullptr) first = &member(l0, m);
@@ -19419,7 +19419,7 @@ struct Model::Impl {
             const Layer* last = nullptr;
             bool kind_held[5] = {}, kind_run[5] = {};   // (by the attention's GEMVs: 2, 3 or 4)
             for (const Layer& l0 : L)
-                if (!l0.mtp)
+                if (!l0.mtp && !away(l0.il))
                     for (int m = 0; m < l0.nm; ++m)
                         if (member(l0, m).dev == (int) di) {
                             const Layer& x = member(l0, m);
@@ -19717,7 +19717,7 @@ struct Model::Impl {
             Dev& d = devs[di];
             std::vector<const Layer*> ls;
             for (const Layer& l0 : L)
-                if (!l0.mtp)
+                if (!l0.mtp && !away(l0.il))
                     for (int mm = 0; mm < l0.nm; ++mm)
                         if (member(l0, mm).dev == (int) di) ls.push_back(&member(l0, mm));
             if (ls.empty()) continue;
@@ -20128,7 +20128,7 @@ struct Model::Impl {
             std::vector<std::pair<const Layer*, const Layer*>> pairs, all;
             for (size_t j = 0; j + 1 < L.size(); ++j) {
                 const Layer &a0 = L[j], &b0 = L[j + 1];
-                if (a0.mtp || b0.mtp) continue;
+                if (a0.mtp || b0.mtp || away(a0.il) || away(b0.il)) continue;
                 for (int m = 0; m < a0.nm && m < b0.nm; ++m)
                     if (member(a0, m).dev == (int) di && member(b0, m).dev == (int) di &&
                         member(a0, m).gate_w != nullptr && member(b0, m).gate_w != nullptr &&
