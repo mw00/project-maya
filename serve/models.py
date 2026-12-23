@@ -68,11 +68,9 @@ CONTEXT_TESTED_DEFAULT = 262144
 # have yet, said in plain words when a client asks for it (each one's "off": QWEN4MOE_OFF)
 QWEN4MOE_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]   # (owner, 4 Dec 2026: 8K to the native 1M)
 QWEN4MOE_KV = ("q8", "f16")                # (int8 / Q8_0 rows by default, F16 the option - owner, 4 Dec 2026)
-QWEN4MOE_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "reserve_gb", "prefill_chunk", "cpu_threads")
-QWEN4MOE_OFF = {"parallel": 1, "images": False}
-QWEN4MOE_NOT_YET = {"parallel": "Answers at once: Qwen4-35B-A3B answers one request at a time for now",
-                    "images": "Images: Qwen4-35B-A3B reads text only for now (its vision tower is not in the engine "
-                              "yet)"}
+QWEN4MOE_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads")
+QWEN4MOE_OFF = {"images": False}
+QWEN4MOE_NOT_YET = {"images": "Images: Qwen4 needs its vision projector (--mmproj) for pictures, and Intel GPUs do not read them yet"}
 # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): one conversation by default.
 NEMOCHONK_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
 NEMOCHONK_KV = ("auto", "f16", "q8")
@@ -597,13 +595,29 @@ def qwen4moe_pictures(cfg: dict) -> bool:
     return bool(flag([str(a) for a in cfg.get("args") or []], "--mmproj")) and cfg.get("backend") != "intel"
 
 
+def qwen4moe_has_mmproj(cfg: dict) -> bool:
+    """Whether a Qwen4-35B-A3B config has a vision file available (active --mmproj or stashed mmproj_off, non-Intel)."""
+    return cfg.get("backend") != "intel" and (
+        qwen4moe_pictures(cfg) or (isinstance(cfg.get("mmproj_off"), str) and bool(cfg.get("mmproj_off")))
+    )
+
+
 _q4_mtp: dict = {}
 
 
 def qwen4moe_has_mtp(cfg: dict) -> bool | None:
     """Whether a Qwen4-35B-A3B config's GGUF has its MTP layer - the drafter maya-qwen4moe's --drafting mtp runs (every
     unsloth GGUF has it: nextn_predict_layers 1, blk.40) - by tools/qwen4moe_detect.py's reading of its header; None
-    when that cannot be read (the file not here yet).  Kept per file and its size and time."""
+    when that cannot be read (the file not here yet).  Kept per file and its size and time.
+    An external MTP drafter file named by --mtp (e.g. a FITQ base whose own header has no MTP block) counts as MTP too."""
+    args = [str(a) for a in cfg.get("args") or []]
+    mtp = flag(args, "--mtp")
+    if mtp:
+        try:
+            if Path(mtp).is_file():
+                return True                        # (the engine loads this separate Q8_0 MTP drafter: --drafting mtp)
+        except OSError:
+            pass
     p = qwen4moe_gguf(cfg)
     try:
         st = p.stat() if p is not None else None
@@ -733,7 +747,7 @@ def _choices(cfg: dict) -> dict:
         # (drafting: auto, MTP or none where its GGUF has the MTP layer - unknown, the file not readable: offered,
         #  the engine says; Intel: plain decoding for now, as GLM's and Inkling's there)
         mtp = qwen4moe_has_mtp(cfg) is not False and cfg.get("backend") != "intel"
-        return {"draft": ["auto", "mtp", "none"] if mtp else ["none"], "images": qwen4moe_pictures(cfg),
+        return {"draft": ["auto", "mtp", "none"] if mtp else ["none"], "images": qwen4moe_has_mmproj(cfg),
                 "kv": list(QWEN4MOE_KV) + (["custom"] if Q4S.custom_kv_args(cfg.get("args")) else [])}
     if family(cfg) == "nemochonk":
         mtp = nemochonk_has_mtp(cfg) is not False
@@ -812,7 +826,7 @@ def settings_of(cfg: dict) -> dict:
         #  instead of claiming the setup's default - review, 4 Dec 2026)
         kv = str(flag(args, "--kv", "f16")).lower()
         kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
-        out.update(images=qwen4moe_pictures(cfg), parallel=1, kv="custom" if Q4S.custom_kv_args(args) else kv,
+        out.update(images=qwen4moe_pictures(cfg), parallel=_int(flag(args, "--parallel"), 1), kv="custom" if Q4S.custom_kv_args(args) else kv,
                    draft="none" if cfg.get("backend") == "intel" else qwen4moe_draft_of(args),   # (D3: none there)
                    reserve_gb=_float(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
@@ -937,7 +951,7 @@ def apply(cfg: dict, settings: dict) -> dict:
              "ling": LING_KEYS, "qwen4moe": QWEN4MOE_KEYS, "nemochonk": NEMOCHONK_KEYS}.get(fam, GLM_KEYS)
     known += ("ablate",)
     if fam == "qwen4moe":                              # (Qwen4-35B-A3B: what its engine does not have yet, said)
-        off = dict(QWEN4MOE_OFF, images=qwen4moe_pictures(cfg))   # (pictures: on where the config reads them)
+        off = dict(QWEN4MOE_OFF, images=qwen4moe_has_mmproj(cfg))   # (pictures: on where the config has --mmproj)
         not_yet = sorted(k for k in set(settings) & set(QWEN4MOE_NOT_YET)
                          if settings[k] not in (None, "") and settings[k] != off.get(k)
                          and not (k == "images" and not settings[k]))
@@ -1032,6 +1046,20 @@ def apply(cfg: dict, settings: dict) -> dict:
         if gpus != gpus_of(cfg):
             n = len(set(gpus))
             args = set_flag(args, "--gpus", ",".join(str(i) for i in range(n))) if n > 1 else drop_flag(args, "--gpus")
+        if "images" in settings:                    # (--mmproj: the pack's vision projector; off stashes it as mmproj_off)
+            cur_mm = flag(args, "--mmproj")
+            if s.get("images") and not cur_mm:
+                saved_mm = out.pop("mmproj_off", None)
+                if not saved_mm:
+                    raise ValueError(QWEN4MOE_NOT_YET["images"])
+                args = set_flag(args, "--mmproj", str(saved_mm))
+            elif not s.get("images") and cur_mm:
+                out["mmproj_off"] = cur_mm
+                args = drop_flag(args, "--mmproj")
+        # (maya-qwen4moe --parallel: n conversations at once - each its own KV cache in VRAM, which the experts give up;
+        #  with N > 1 --drafting auto leaves drafting off (the engine's own rule): choose MTP to draft several)
+        par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
+        args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
         kv = str(s.get("kv") or "f16").lower()         # (no setting: the engine's own F16 - settings_of's figure)
         if kv != "custom" or "custom" not in can["kv"]:
             if kv not in ("f16", "fp16", "q8", "q8_0", "int8"):
