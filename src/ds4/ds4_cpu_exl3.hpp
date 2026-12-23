@@ -381,4 +381,281 @@ void exl3_experts(const Exl3Lane& c, const float* x, size_t ldx, const LaneEnt* 
     nodes(J0 + J1 + J2 + J3, f, -1);
 }
 
+
+/// Whole-expert multi-L3-domain dispatch (single NUMA node NH=1, e.g. multi-CCD Ryzen / EPYC): partitions `ents[0..ne-1]`
+/// as whole experts across `nd` L3 domains (each with its own private Exl3Lane scratch and `NH == 1`, sharing read-only `x`
+/// and writing disjoint output rows `yd[en.slot0 .. en.slot0 + en.n - 1]`). Zero cross-domain `c_acc` sharing, supporting
+/// both `flow == false` (4 parallel step barriers) and `flow == true` (1 parallel flow batch) and per-domain column splits
+/// (`DS4_CPU_SPLIT_COLS`). Outputs are bit-exact identical (`memcmp == 0`) to single-domain `exl3_experts()`.
+///
+/// `run_domains(nd, counts, fns, step)` executes `fns[d](0 .. counts[d] - 1)` concurrently across all domains `d` with
+/// `counts[d] > 0` (domain 0 assisted by caller, domains 1..nd-1 on their own pools) and returns when all finish.
+template <class Part, class RunDomains, class Phase>
+void exl3_experts_domains(const Exl3Lane* const* lanes, const int* weights, int nd, const float* x, size_t ldx,
+                          const LaneEnt* ents, int ne, const Part& part, const RunDomains& run_domains,
+                          const Phase& phase, bool flow) {
+    namespace kc = maya::kernels::cpu;
+    if (ne <= 0 || nd <= 0) return;
+    if (nd == 1 || ne == 1) {
+        auto single = [&](int n, const std::function<void(int)>* f, int st) {
+            int cnt[1] = {n};
+            run_domains(1, cnt, f, st);
+        };
+        exl3_experts(*lanes[0], x, ldx, ents, ne, part, single, phase, flow);
+        return;
+    }
+    constexpr int kMaxD = 8;
+    const int ND = std::min(nd, kMaxD);
+    // Partition whole experts contiguously across domains proportional to weights[d], weighted by en.n.
+    int off[kMaxD] = {}, cnt[kMaxD] = {};
+    int tot_rows = 0, tot_w = 0;
+    for (int i = 0; i < ne; ++i) tot_rows += std::max(1, ents[i].n);
+    for (int d = 0; d < ND; ++d) tot_w += std::max(1, weights[d]);
+    int cur = 0, acc_w = 0, acc_rows = 0;
+    for (int d = 0; d < ND && cur < ne; ++d) {
+        off[d] = cur;
+        if (d == ND - 1) {
+            cnt[d] = ne - cur;
+            cur = ne;
+            break;
+        }
+        acc_w += std::max(1, weights[d]);
+        const int target = (tot_rows * acc_w + tot_w / 2) / tot_w;
+        while (cur < ne) {
+            const int r = std::max(1, ents[cur].n);
+            const int rem_domains = ND - 1 - d;
+            // Keep at least 1 expert for remaining domains only if enough experts remain and taking another overshoots.
+            if (cnt[d] > 0 && acc_rows + r > target && (acc_rows + r - target) > (target - acc_rows)) break;
+            if (cnt[d] > 0 && (ne - cur) <= rem_domains && acc_rows >= target) break;
+            acc_rows += r;
+            ++cnt[d];
+            ++cur;
+        }
+        if (cnt[d] == 0 && cur < ne) {
+            acc_rows += std::max(1, ents[cur].n);
+            cnt[d] = 1;
+            ++cur;
+        }
+    }
+    int active_d = 0;
+    for (int d = 0; d < ND; ++d)
+        if (cnt[d] > 0) active_d = d + 1;
+    if (active_d <= 1) {
+        auto single = [&](int n, const std::function<void(int)>* f, int st) {
+            int c1[1] = {n};
+            run_domains(1, c1, f, st);
+        };
+        exl3_experts(*lanes[0], x, ldx, ents, ne, part, single, phase, flow);
+        return;
+    }
+
+    const int E = lanes[0]->E, FF = lanes[0]->FF, GQ = E / 256, DQ = FF / 128;
+    const int GB = FF / 128, DB = E / 128, EB = E / 128, FB = FF / 128;
+    const float lim = lanes[0]->lim;
+
+    int R0[kMaxD] = {}, R2[kMaxD] = {}, CG[kMaxD] = {}, CD[kMaxD] = {};
+    bool use_cols[kMaxD] = {};
+    for (int d = 0; d < active_d; ++d) {
+        R0[d] = 1;
+        R2[d] = 1;
+        if (cnt[d] > 0 && lanes[d]->split_w > 1 && E % 256 == 0 && FF % 128 == 0) {
+            R0[d] = exl3_split_runs(cnt[d] * 2 * GQ, lanes[d]->split_w, GB);
+            R2[d] = exl3_split_runs(cnt[d] * DQ, lanes[d]->split_w, DB);
+            use_cols[d] = (R0[d] > 1 || R2[d] > 1);
+        }
+        CG[d] = 128 * (GB / R0[d]);
+        CD[d] = 128 * (DB / R2[d]);
+    }
+
+    auto xsb = [&](int d, int sl, int r) { return lanes[d]->xsb + ((size_t) sl * 2 + r) * EB; };
+    auto acc = [&](int d, int sl, int r, int q) { return lanes[d]->acc + (((size_t) sl * 2 + r) * GQ + q) * FF; };
+    auto xhd = [&](int d, int sl) { return lanes[d]->xhd + (size_t) sl * FF; };
+    auto xsd = [&](int d, int sl) { return lanes[d]->xsd + (size_t) sl * FB; };
+    auto accd = [&](int d, int sl, int q) { return lanes[d]->accd + ((size_t) sl * DQ + q) * E; };
+
+    auto run_step0 = [&](int d, int j) {
+        const LaneEnt* de = ents + off[d];
+        if (use_cols[d]) {
+            const int r0 = R0[d], cg = CG[d];
+            const int u = j % r0;
+            j /= r0;
+            const LaneEnt& en = de[j / (2 * GQ)];
+            const int r = (j / GQ) % 2, q = j % GQ;
+            const kc::Exl3Part p = part(en.e, 0, r);
+            kc::Exl3Part pq = p;
+            pq.trellis = p.trellis + (size_t) q * 16 * (size_t) (p.n / 16) * (size_t) (4 * p.k2);
+            pq.k = 256;
+            alignas(64) float xl[kc::kExl3CpuMaxN][256];
+            const float* xp[kc::kExl3CpuMaxN];
+            float* ap[kc::kExl3CpuMaxN];
+            for (int i = 0; i < en.n; ++i) {
+                const int sl = en.slot0 + i;
+                const float* xt = x + (size_t) en.tok[i] * ldx;
+                for (int b = 0; b < 2; ++b) {
+                    const int g = 2 * q + b;
+                    const float s = kc::exl3_cpu_prepare_block(p.suh + g * 128, xt + g * 128, xl[i] + b * 128);
+                    if (u == 0) xsb(d, sl, r)[g] = s;
+                }
+                xp[i] = xl[i];
+                ap[i] = acc(d, sl, r, q);
+            }
+            kc::exl3_cpu_rows_acc_cols_n(pq, xp, en.n, 0, 16, cg * u, cg * (u + 1), ap);
+        } else {
+            const LaneEnt& en = de[j / (2 * GQ)];
+            const int r = (j / GQ) % 2, q = j % GQ;
+            const kc::Exl3Part p = part(en.e, 0, r);
+            float* xh_base = lanes[d]->xh;
+            const float* xp[kc::kExl3CpuMaxN];
+            float* ap[kc::kExl3CpuMaxN];
+            for (int i = 0; i < en.n; ++i) {
+                const int sl = en.slot0 + i;
+                const float* xt = x + (size_t) en.tok[i] * ldx;
+                float* xb = xh_base + ((size_t) sl * 2 + r) * E;
+                for (int b = 0; b < 2; ++b) {
+                    const int g = 2 * q + b;
+                    xsb(d, sl, r)[g] = kc::exl3_cpu_prepare_block(p.suh + g * 128, xt + g * 128, xb + g * 128);
+                }
+                xp[i] = xb;
+                ap[i] = acc(d, sl, r, q);
+            }
+            if (en.n == 1) kc::exl3_cpu_rows_acc(p, xp[0], q * 16, (q + 1) * 16, ap[0]);
+            else kc::exl3_cpu_rows_acc_n(p, xp, en.n, q * 16, (q + 1) * 16, ap);
+        }
+    };
+
+    auto run_step1 = [&](int d, int j) {
+        const LaneEnt* de = ents + off[d];
+        const LaneEnt& en = de[j / GB];
+        const int b = j % GB;
+        const kc::Exl3Part pg = part(en.e, 0, 0), pu = part(en.e, 0, 1), pd = part(en.e, 0, 2);
+        for (int i = 0; i < en.n; ++i) {
+            const int sl = en.slot0 + i;
+            float y[2][128], a[128], hb[128];
+            for (int r = 0; r < 2; ++r) {
+                kc::exl3_cpu_reduce_sum(acc(d, sl, r, 0) + b * 128, (size_t) FF, GQ, a);
+                double xs = 0.0;
+                for (int k = 0; k < EB; ++k) xs += xsb(d, sl, r)[k];
+                kc::exl3_cpu_band_out(r == 0 ? pg : pu, a, (float) xs, b * 128, y[r]);
+            }
+            for (int cc = 0; cc < 128; ++cc) {
+                float gv = y[0][cc], uv = y[1][cc];
+                if (lim > 0.0f) {
+                    gv = std::min(gv, lim);
+                    uv = std::min(std::max(uv, -lim), lim);
+                }
+                hb[cc] = gv / (1.0f + std::exp(-gv)) * uv;
+            }
+            xsd(d, sl)[b] = kc::exl3_cpu_prepare_block(pd.suh + b * 128, hb, xhd(d, sl) + b * 128);
+        }
+    };
+
+    auto run_step2 = [&](int d, int j) {
+        const LaneEnt* de = ents + off[d];
+        if (use_cols[d]) {
+            const int r2 = R2[d], cd = CD[d];
+            const int u = j % r2;
+            j /= r2;
+            const LaneEnt& en = de[j / DQ];
+            const int q = j % DQ;
+            const kc::Exl3Part p = part(en.e, 0, 2);
+            const float* xp[kc::kExl3CpuMaxN];
+            float* ap[kc::kExl3CpuMaxN];
+            for (int i = 0; i < en.n; ++i) {
+                xp[i] = xhd(d, en.slot0 + i);
+                ap[i] = accd(d, en.slot0 + i, q);
+            }
+            kc::exl3_cpu_rows_acc_cols_n(p, xp, en.n, q * 8, (q + 1) * 8, cd * u, cd * (u + 1), ap);
+        } else {
+            const LaneEnt& en = de[j / DQ];
+            const int q = j % DQ;
+            const kc::Exl3Part p = part(en.e, 0, 2);
+            const float* xp[kc::kExl3CpuMaxN];
+            float* ap[kc::kExl3CpuMaxN];
+            for (int i = 0; i < en.n; ++i) {
+                xp[i] = xhd(d, en.slot0 + i);
+                ap[i] = accd(d, en.slot0 + i, q);
+            }
+            if (en.n == 1) kc::exl3_cpu_rows_acc(p, xp[0], q * 8, (q + 1) * 8, ap[0]);
+            else kc::exl3_cpu_rows_acc_n(p, xp, en.n, q * 8, (q + 1) * 8, ap);
+        }
+    };
+
+    auto run_step3 = [&](int d, int j) {
+        const LaneEnt* de = ents + off[d];
+        const LaneEnt& en = de[j / DB];
+        const int b = j % DB;
+        const kc::Exl3Part pd = part(en.e, 0, 2);
+        for (int i = 0; i < en.n; ++i) {
+            const int sl = en.slot0 + i;
+            float a[128];
+            kc::exl3_cpu_reduce_sum(accd(d, sl, 0) + b * 128, (size_t) E, DQ, a);
+            double xs = 0.0;
+            for (int k = 0; k < FB; ++k) xs += xsd(d, sl)[k];
+            kc::exl3_cpu_band_out(pd, a, (float) xs, b * 128, lanes[d]->yd + (size_t) sl * E + b * 128);
+        }
+    };
+
+    int J0[kMaxD] = {}, J1[kMaxD] = {}, J2[kMaxD] = {}, J3[kMaxD] = {};
+    for (int d = 0; d < active_d; ++d) {
+        J0[d] = cnt[d] * 2 * GQ * R0[d];
+        J1[d] = cnt[d] * GB;
+        J2[d] = cnt[d] * DQ * R2[d];
+        J3[d] = cnt[d] * DB;
+    }
+
+    std::function<void(int)> f[kMaxD];
+    if (!flow) {
+        for (int d = 0; d < active_d; ++d) f[d] = [&, d](int j) { run_step0(d, j); };
+        run_domains(active_d, J0, f, 0);
+        phase(0);
+        for (int d = 0; d < active_d; ++d) f[d] = [&, d](int j) { run_step1(d, j); };
+        run_domains(active_d, J1, f, 1);
+        phase(1);
+        for (int d = 0; d < active_d; ++d) f[d] = [&, d](int j) { run_step2(d, j); };
+        run_domains(active_d, J2, f, 2);
+        phase(2);
+        for (int d = 0; d < active_d; ++d) f[d] = [&, d](int j) { run_step3(d, j); };
+        run_domains(active_d, J3, f, 3);
+        phase(3);
+        return;
+    }
+
+    int Jtot[kMaxD] = {};
+    auto until = [](const std::atomic<int>& a, int n) {
+        while (a.load(std::memory_order_acquire) < n) cpu_relax();
+    };
+    for (int d = 0; d < active_d; ++d) {
+        const int S = lanes[d]->slots;
+        std::atomic<int>* cptr = lanes[d]->cnt.get();
+        for (int i = 0; i < 3 * S; ++i) cptr[i].store(0, std::memory_order_relaxed);
+        Jtot[d] = J0[d] + J1[d] + J2[d] + J3[d];
+        const int j0 = J0[d], j1 = J1[d], j2 = J2[d], r0 = R0[d], r2 = R2[d];
+        f[d] = [&, d, cptr, S, j0, j1, j2, r0, r2](int j) {
+            if (j < j0) {
+                run_step0(d, j);
+                cptr[j / (2 * GQ * r0)].fetch_add(1, std::memory_order_release);
+                return;
+            }
+            j -= j0;
+            if (j < j1) {
+                until(cptr[j / GB], 2 * GQ * r0);
+                run_step1(d, j);
+                cptr[S + j / GB].fetch_add(1, std::memory_order_release);
+                return;
+            }
+            j -= j1;
+            if (j < j2) {
+                until(cptr[S + j / (DQ * r2)], GB);
+                run_step2(d, j);
+                cptr[2 * S + j / (DQ * r2)].fetch_add(1, std::memory_order_release);
+                return;
+            }
+            j -= j2;
+            until(cptr[2 * S + j / DB], DQ * r2);
+            run_step3(d, j);
+        };
+    }
+    run_domains(active_d, Jtot, f, -1);
+}
+
 }  // namespace maya::ds4
