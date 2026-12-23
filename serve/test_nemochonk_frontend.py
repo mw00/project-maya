@@ -600,8 +600,8 @@ class TestNemoChonkFrontend(unittest.TestCase):
                 self.calls.append(dict(sampling or {}))
                 yield from super().generate(ids, max_new, sampling, cancel)
 
-        # Engine advertising think_open=1 receives native _think_open/_think_end/_think_budget in one call.
-        eng = CapturingEng(gen, {"engine_kind": "nemochonk", "think_open": "1", "think_soft": "1"})
+        # Engine advertising think_open=1 (int, matching StrataEngine's INFO parser) receives native keys in one call.
+        eng = CapturingEng(gen, {"engine_kind": "nemochonk", "think_open": 1, "think_soft": 1})
         svc = Service(eng, self.tok, self.tpl, model_name="nemochonk-nano-95b")
         svc.think_budget = 16
         m, t, kw = openai_to_messages({"messages": [{"role": "user", "content": "hi"}]}, nemochonk=True)
@@ -645,7 +645,7 @@ class TestNemoChonkFrontend(unittest.TestCase):
         self.assertNotIn("_engine_nc_soft", r_closed)
 
         # Prompt already ending in [THINK] omits _think_open so the engine tracks think_budget immediately.
-        eng_open = CapturingEng(gen[1:], {"engine_kind": "nemochonk", "think_open": "1", "think_soft": "1"})
+        eng_open = CapturingEng(gen[1:], {"engine_kind": "nemochonk", "think_open": 1, "think_soft": 1})
         svc_open = Service(eng_open, self.tok, self.tpl, model_name="nemochonk-nano-95b")
         svc_open.think_budget = 16
         list(svc_open.run(ids + [sp["[THINK]"]], thinking, t, mnew, {}, cancel=threading.Event()))

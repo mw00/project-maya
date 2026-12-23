@@ -6106,7 +6106,7 @@ class Service:
                                                "after": [[self.think_close_ids[1], *q] for q in after], "stops": stops}}
                 elif nc_think:
                     info = getattr(self.engine, "info", None) or {}
-                    if info.get("think_open") == "1" and self.think_open_id is not None and self.think_end_id is not None:
+                    if info.get("think_open") in (1, "1") and self.think_open_id is not None and self.think_end_id is not None:
                         sampling = {**(sampling or {}), "_think_budget": think_budget,
                                     "_think_end": self.think_end_id}
                         # A prompt already ending in [THINK] starts open: omit _think_open so the engine tracks
