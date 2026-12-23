@@ -101,12 +101,14 @@ HY4_Q4_CONTEXTS = [32768, 65536, 131072, 262144]   # AngelSlim's Q4_K_M: the set
 #  the smallest card's VRAM - maya.py's HY4_Q4_LONG, HY4_Q4_LONG_SHARE, hy4_q4_contexts)
 HY4_Q4_LONG, HY4_Q4_LONG_SHARE = [524288, 1048576], 0.25
 HY4_KV_Q8_BYTES = 13 * (512 + 512 // 32 * 2 + 64 * 2 + 128 * 2 // 4)
-# (KV streaming: the RAM a context token takes - the 13 global layers' rows, F16 or 8-bit - maya.py's hy4_stream_ram_gib)
-HY4_STREAM_RAM_BYTES = {"f16": 13 * (512 + 64) * 2, "q8": 13 * (512 + 512 // 32 * 2 + 64 * 2)}
+HY4_KV_4BIT_BYTES = 13 * (400 + 128 * 4 // 4)   # (nvfp4/rq4: 400-byte latent rows, the indexer's rows stay F32)
+# (KV streaming: the RAM a context token takes - the 13 global layers' rows, F16, 8-bit or 4-bit - maya.py's hy4_stream_ram_gib)
+HY4_STREAM_RAM_BYTES = {"f16": 13 * (512 + 64) * 2, "q8": 13 * (512 + 512 // 32 * 2 + 64 * 2),
+                        "nvfp4": 13 * 400, "rq4": 13 * 400}
 # what maya-hy4 does not have yet, said in plain words when a client asks for it (apply; each one's "off" - HY4_OFF,
 # or nothing - is taken as it is: the page sends back what it was shown)
 HY4_OFF = {"kv_streaming": False}
-HY4_NOT_YET = {"kv_cache": "KV cache: Hy4-Flash's cache rows are auto or 8-bit (its setting kv)",
+HY4_NOT_YET = {"kv_cache": "KV cache: Hy4-Flash's cache rows are auto, f16, 8-bit, NVFP4 or RQ4 (its setting kv)",
                "kv_streaming": "KV streaming: Hy4-Flash's engine turns it on by itself where the context needs it",
                "kv_resident": "KV streaming: Hy4-Flash's engine turns it on by itself where the context needs it"}
 # Inkling-2-Mini (maya-ik2): its settings, and what its engine does not have yet - said in
@@ -738,7 +740,11 @@ def _choices(cfg: dict) -> dict:
     if family(cfg) == "hy4":                           # (images: the pack's mmproj file)
         # (auto: the engine measures once on this PC which decodes fastest - no drafting or a drafter the pack holds)
         drafters = (["mtp"] if hy4_has_mtp(cfg) else []) + (["dfly2"] if hy4_has_dfly2(cfg) else [])
-        return {"draft": (["auto"] if drafters else []) + drafters + ["none"], "images": hy4_has_vision(cfg)}
+        kv = ["auto", "q8", "nvfp4", "rq4"]
+        if flag(cfg.get("args") or [], "--kv") == "f16":
+            kv.insert(1, "f16")
+        return {"draft": (["auto"] if drafters else []) + drafters + ["none"], "images": hy4_has_vision(cfg),
+                "kv": kv}
     if family(cfg) == "ling":
         args = cfg.get("args") or []
         return {"draft": ["on", "none"], "images": bool(flag(args, "--mmproj")), "kv": ["f16", "q8"]}
@@ -1256,10 +1262,11 @@ def apply(cfg: dict, settings: dict) -> dict:
         args = set_flag(args, "--cpu-threads", ct) if ct is not None else drop_flag(args, "--cpu-threads")
         # (the latent cache's rows: auto - the engine's default, F16 where they fit - writes no flag; 8-bit rows (the
         #  setup's opt-in faster drafting: the DFly2 drafter's room on a small card; slightly different wording than
-        #  the default) --kv q8; a config's own --kv f16 stays offered as it is)
+        #  the default) --kv q8; nvfp4 / rq4: the 4-bit rows (400 bytes a row, opt-in); a config's own --kv f16 stays
+        #  offered as it is)
         kv = str(s.get("kv") or "auto")
-        if kv not in ("auto", "q8") and not (kv == "f16" and flag(cfg.get("args") or [], "--kv") == "f16"):
-            raise ValueError("KV cache: auto or 8-bit")
+        if kv not in ("auto", "q8", "nvfp4", "rq4") and not (kv == "f16" and flag(cfg.get("args") or [], "--kv") == "f16"):
+            raise ValueError("KV cache: auto, 8-bit, NVFP4 or RQ4")
         args = drop_flag(args, "--kv") if kv == "auto" else set_flag(args, "--kv", kv)
         # (images: on is the engine's default when the pack has the tower - no flag; off gives its room to the model.
         #  On a card with no room for a picture beside the model the engine itself starts text only and says so)
@@ -1867,19 +1874,25 @@ def hy4_room(cfg: dict) -> dict | None:
         mtp = hy4_has_mtp(cfg)
         dfly2 = hy4_has_dfly2(cfg) and (len(set(gpus)) == 1 or "--dfly2" in [str(x) for x in args])
 
-        def one(ctx: int, q8: bool):
+        def one(ctx: int, kv_fmt: bool | str):
             return maya.hy4_config_need_gib(inst.get("hy4_quant") or "", inst.get("layout") or maya.HY4_STANDARD, ctx,
                                             chunk=_int(flag(args, "--chunk")) if own or ctx == cur else None,
-                                            reserve_gb=_float(flag(args, "--reserve-gb")), q8=q8, mtp=mtp, dfly2=dfly2)
+                                            reserve_gb=_float(flag(args, "--reserve-gb")), q8=kv_fmt, mtp=mtp, dfly2=dfly2)
 
         def need_vram(ctx: int):
-            if kv in ("f16", "q8") or one(ctx, False) is None:
-                return one(ctx, kv == "q8")
-            return min(one(ctx, False), one(ctx, True))
+            if kv in ("f16", "q8", "nvfp4", "rq4") or one(ctx, "f16") is None:
+                return one(ctx, kv if kv in ("f16", "q8", "nvfp4", "rq4") else "f16")
+            return min(one(ctx, "f16"), one(ctx, "q8"))
         if need_vram(HY4_CONTEXTS[0]) is None:
             return None
         usable = maya.hy4_usable_gib([cards[i] for i in gpus], hy4_used(gpus))
-        rows = {c: maya.hy4_kv_rows(one(c, False), one(c, True), usable, kv) for c in HY4_CONTEXTS}
+
+        def rows_for(c: int) -> str | None:
+            if kv in ("f16", "q8", "nvfp4", "rq4"):
+                n = one(c, kv)
+                return kv if n is not None and n <= usable else None
+            return maya.hy4_kv_rows(one(c, "f16"), one(c, "q8"), usable, None)
+        rows = {c: rows_for(c) for c in HY4_CONTEXTS}
         # (KV streaming, the engine's --kv-streaming auto: a context the VRAM holds only with the global layers' older
         #  rows in RAM, where this PC's RAM holds them - as the setup's hy4_fit offers it)
         ram = None if flag(args, "--kv-streaming") == "off" else maya.hy4_ram_for_rows(
@@ -2022,12 +2035,14 @@ def hy4_contexts(cfg: dict) -> list:
 def hy4_context_check(cfg: dict, new: dict):
     """apply's: a ValueError where Hy4-Flash's config `new` (cfg with the page's settings) asks for a context that
     does not fit its cards - the engine would stop at every start from then on.  A context up to the config's own on
-    the same cards with the same VRAM kept free passes as it is (the setup worked it out; less never needs more).
-    True: the context fits only with KV streaming (apply then writes --kv-streaming auto)."""
+    the same cards, with the same VRAM kept free and the same KV row format, passes as it is (the setup worked it out;
+    less never needs more).  True: the context fits only with KV streaming (apply then writes --kv-streaming auto)."""
     if hy4_plain(cfg):
         return False
     ctx, cur = _int(flag(new.get("args") or [], "--max-context"), 32768), settings_of(cfg)["context"]
-    same = sorted(set(gpus_of(new))) == sorted(set(gpus_of(cfg))) and         flag(new.get("args") or [], "--reserve-gb") == flag(cfg.get("args") or [], "--reserve-gb")
+    same = sorted(set(gpus_of(new))) == sorted(set(gpus_of(cfg))) and \
+        flag(new.get("args") or [], "--reserve-gb") == flag(cfg.get("args") or [], "--reserve-gb") and \
+        flag(new.get("args") or [], "--kv") == flag(cfg.get("args") or [], "--kv")
     if same and ctx <= cur:
         return False
     room = hy4_room(new)

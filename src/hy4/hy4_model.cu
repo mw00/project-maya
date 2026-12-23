@@ -25,6 +25,7 @@
 #include "hy4_tp_ffn0.hpp"
 #include "hy4_pack.hpp"
 #include "hy4_plan.hpp"
+#include "hy4_kv_quant.hpp"   // KvFmt / kv_row_bytes / fmt_name: the cache row format framework
 #include "hy4_pstream.hpp"
 #include "hy4_ring.hpp"
 #include "hy4_snap.hpp"
@@ -67,6 +68,7 @@ namespace hy4 {
 namespace iq = maya::ds4::gguf::iq;
 namespace lt = maya::ds4::lt;
 namespace pcie = maya::ds4::pcie;
+namespace kv = kv_quant;   // the cache row format's enum and row-width helpers
 
 extern "C" void quantize_row_q4_K_ref(const float* x, void* y, int64_t k);   // (ggml-quants: ggml's own Q4_K rounding)
 // (ggml-quants' row decoders: a token's embedding row in the K types - the host reads one row a token)
@@ -1838,10 +1840,17 @@ struct Model::Impl {
         f1 = (int) ((int64_t) nb * (m + 1) / N) * bv;
     }
 
-    // the latent cache: 8-bit rows (Options::kv: the latent int8 in blocks of 32 with F16 scales, the rotated part F16)
-    // or F16, its bytes a position
-    bool kv_q8 = false;
-    size_t kv_rb() const { return kv_q8 ? k::kv_q8_row_bytes(g.kv_lora, g.rope) : (size_t) g.kv_row() * 2; }
+    // The latent cache's row format (Options::kv / KvFmt), and its bytes a position.  F16 and Q8 keep the exact
+    // formulas they had; nvfp4 / rq4 use kv_quant::kv_row_bytes (400B each at 512 + 64).
+    kv::KvFmt kv_fmt = kv::KvFmt::F16;
+    size_t kv_rb() const {
+        return kv_fmt == kv::KvFmt::F16 ? (size_t) g.kv_row() * 2 : kv::kv_row_bytes(kv_fmt, g.kv_lora, g.rope);
+    }
+    bool kv_8bit() const { return kv_fmt == kv::KvFmt::Q8; }   // legacy q8 flag (F16 / Q8 unchanged)
+    static kv::KvFmt kv_fmt_of(int kv_opt) {
+        return kv_opt == 1 ? kv::KvFmt::Q8 : kv_opt == 2 ? kv::KvFmt::NVFP4
+             : kv_opt == 3 ? kv::KvFmt::RQ4 : kv::KvFmt::F16;
+    }
     // KV streaming: the indexed layers' rows in VRAM (0: every position's - off, or a context no larger), and what an
     // indexed layer's rows take there (rb bytes a row; a ring's tags with it)
     int kv_res() const {
@@ -2162,14 +2171,15 @@ struct Model::Impl {
         const char* e = std::getenv("HY4_KV_MORE");
         return e && *e && std::atoi(e) != 0;
     }
-    // (the indexer's pooled keys and its value | gate ring: F16 with 8-bit rows - the reference's own cache type -,
-    //  else F32)
-    size_t pool_b() const { return kv_q8 ? 2 : 4; }
-    // (the 8-bit rows' kernels take a latent of 512 + 64 values)
-    bool kv_q8_rows() const { return g.kv_lora == 512 && g.rope == 64; }
-    // every layer's caches at this context, in GB, in 8-bit rows or F16 (the plan's INFO line)
-    double cache_gb(bool q8) const {
-        const double rb = q8 ? (double) k::kv_q8_row_bytes(g.kv_lora, g.rope) : (double) g.kv_row() * 2, pb = q8 ? 2 : 4;
+    // (the indexer's pooled keys and its value | gate ring: 2B a value with Q8 rows, else 4B)
+    size_t pool_b() const { return kv_8bit() ? 2 : 4; }
+    // (every compressed row format's kernels take a latent of 512 + 64 values)
+    bool kv_fmt_rows() const { return g.kv_lora == 512 && g.rope == 64; }
+    // every layer's caches at this context, in GB, in the given row format (the plan's INFO line)
+    double cache_gb(kv::KvFmt fmt) const {
+        const double rb = fmt == kv::KvFmt::F16 ? (double) g.kv_row() * 2
+                                                : (double) kv::kv_row_bytes(fmt, g.kv_lora, g.rope),
+                     pb = (fmt == kv::KvFmt::Q8) ? 2 : 4;
         double b = 0;
         for (int il = 0; il < g.n_layer; ++il)
             b += g.swa[(size_t) il] ? ring * rb
@@ -2752,8 +2762,8 @@ struct Model::Impl {
                         return true;
                     }
                     // (--kv auto: every member holds the whole cache - in 8-bit rows, 58% of its VRAM, when F16 does not fit)
-                    if (o.kv < 0 && !kv_q8 && kv_q8_rows()) {
-                        kv_q8 = true;
+                    if (o.kv < 0 && !kv_8bit() && kv_fmt_rows()) {
+                        kv_fmt = kv::KvFmt::Q8;
                         std::string t8;
                         if (split(t8)) {
                             info.push_back("INFO the latent cache in 8-bit rows (--kv auto): with F16 rows tensor parallel "
@@ -2762,7 +2772,7 @@ struct Model::Impl {
                                 info.push_back("INFO tensor parallel over " + std::to_string(n) + " GPUs (--tp auto): " + terr);
                             return true;
                         }
-                        kv_q8 = false;
+                        kv_fmt = kv::KvFmt::F16;
                         tn += "; in 8-bit rows: " + t8;
                     }
                     // (--kv-streaming auto: the indexed layers' rows beyond the ring in RAM - one copy there, shared by
@@ -2774,13 +2784,13 @@ struct Model::Impl {
                         if (kv_res() > 0) {
                             const double pb = (double) pick_bytes();
                             for (double& f : free_b) f -= pb;
-                            const bool was8 = kv_q8;
+                            const kv::KvFmt was8 = kv_fmt;
                             std::string ts;
                             bool ok_s = false;
                             for (int q = 0; q < 2 && !ok_s; ++q) {
                                 if (q == 1) {
-                                    if (was8 || o.kv >= 0 || !kv_q8_rows()) break;
-                                    kv_q8 = true;
+                                    if (was8 == kv::KvFmt::Q8 || o.kv >= 0 || !kv_fmt_rows()) break;
+                                    kv_fmt = kv::KvFmt::Q8;
                                 }
                                 ok_s = kv_ram_holds(kv_host_bytes(), left) && split(ts);
                             }
@@ -2790,13 +2800,13 @@ struct Model::Impl {
                                 std::snprintf(sb, sizeof sb, "INFO KV streaming (auto): tensor parallel over %d GPUs holds "
                                               "this context with the indexed layers' rows beyond the newest %d positions "
                                               "in RAM (%.2f GB, one copy for the members)%s", n, kv_res(),
-                                              kv_host_bytes() / 1e9, kv_q8 && !was8 ? ", in 8-bit rows (--kv auto)" : "");
+                                              kv_host_bytes() / 1e9, kv_8bit() && was8 != kv::KvFmt::Q8 ? ", in 8-bit rows (--kv auto)" : "");
                                 info.push_back(sb);
                                 if (!terr.empty())
                                     info.push_back("INFO tensor parallel over " + std::to_string(n) + " GPUs (--tp auto): " + terr);
                                 return true;
                             }
-                            kv_q8 = was8;
+                            kv_fmt = was8;
                             for (double& f : free_b) f += pb;
                         }
                         o.kv_resident = 0;
@@ -2815,8 +2825,8 @@ struct Model::Impl {
                     const bool lane_set = le && *le;
                     const bool lane_on = lane_set ? std::atoi(le) != 0 : N >= 3;
                     const bool asked = o.tp > 0 || lane_on;
-                    const bool was = kv_q8;
-                    if (o.kv < 0 && kv_q8_rows()) kv_q8 = true;
+                    const kv::KvFmt was = kv_fmt;
+                    if (o.kv < 0 && kv_fmt_rows()) kv_fmt = kv::KvFmt::Q8;
                     undo();
                     fb = free_b;
                     std::string tl;
@@ -2879,10 +2889,10 @@ struct Model::Impl {
                                       "CPU for a token and sent to the GPUs for a prompt chunk, a share to each",
                                       pct, terr.c_str());
                         info.push_back(lb);
-                        if (kv_q8 && !was) info.push_back("INFO the latent cache in 8-bit rows (--kv auto)");
+                        if (kv_8bit() && was != kv::KvFmt::Q8) info.push_back("INFO the latent cache in 8-bit rows (--kv auto)");
                         return true;
                     }
-                    kv_q8 = was;
+                    kv_fmt = was;
                     terr += "; with the CPU lane: " + tl;
                 }
                 if (o.tp > 0) {
@@ -2967,15 +2977,15 @@ struct Model::Impl {
         auto keep_bytes = [&](long long n) {
             return vision_keep(vis_bytes(n), vis_lend);
         };
-        auto do_pick = [&]() { return kv_pick([&](bool q8, double room) {
-            const bool was = kv_q8;
-            kv_q8 = q8;
+        auto do_pick = [&]() { return kv_pick([&](kv::KvFmt fmt, double room) {
+            const kv::KvFmt was = kv_fmt;
+            kv_fmt = fmt;
             free_b[(size_t) main_gi] += vk - room;
             const bool fit = place(rho, false) || place(0.0, false);
             free_b[(size_t) main_gi] -= vk - room;
-            kv_q8 = was;
+            kv_fmt = was;
             return fit;
-        }, kv_q8, o.kv < 0 && kv_q8_rows(), vr > 0, o.vision_auto, vis_n,
+        }, kv_fmt, o.kv < 0 && kv_fmt_rows(), vr > 0, o.vision_auto, vis_n,
            std::max<long long>(vis_n / 16, (long long) vgeo.min_pixels / ((long long) vgeo.patch * vgeo.patch) + 1), keep_bytes); };
         KvPick pick = do_pick();
         if (!pick.fits && o.kv_streaming < 0 && o.kv_resident == 0) {
@@ -2989,8 +2999,8 @@ struct Model::Impl {
                 const KvPick sp = do_pick();
                 bool ram_ok = sp.fits;
                 if (sp.fits) {
-                    const bool was = kv_q8;
-                    kv_q8 = sp.q8;
+                    const kv::KvFmt was = kv_fmt;
+                    kv_fmt = sp.fmt;
                     const double host = kv_host_bytes();
                     double left = 0;
                     ram_ok = kv_ram_holds(host, left);
@@ -3007,7 +3017,7 @@ struct Model::Impl {
                             sp_res = 0;
                         }
                     }
-                    kv_q8 = was;
+                    kv_fmt = was;
                     if (!ram_ok) {
                         char nb[320];
                         std::snprintf(nb, sizeof nb, "NOTE KV streaming not taken: the rows of a context of %lld tokens "
@@ -3041,15 +3051,16 @@ struct Model::Impl {
                           !vis_lend_on ? "kept free" : "lent by the prompt buffers", vr / 1048576.0);
             info.push_back(sb);
         }
-        if (pick.q8 && !kv_q8) {
-            char qb[360];
-            std::snprintf(qb, sizeof qb, "INFO the latent cache in 8-bit rows (--kv auto): with F16 rows a context of %lld "
-                          "tokens does not fit in the VRAM beside the model's dense parts%s (the cache: %.2f GB in 8-bit "
-                          "rows, %.2f GB in F16)", (long long) o.max_ctx,
+        if (pick.fmt != kv_fmt) {
+            const char* pn = pick.fmt == kv::KvFmt::Q8 ? "8-bit" : kv::fmt_name(pick.fmt);
+            char qb[400];
+            std::snprintf(qb, sizeof qb, "INFO the latent cache in %s rows (--kv auto): with F16 rows a context of %lld "
+                          "tokens does not fit in the VRAM beside the model's dense parts%s (the cache: %.2f GB in %s "
+                          "rows, %.2f GB in F16)", pn, (long long) o.max_ctx,
                           pick.vision && keep_bytes(pick.patches) > 0 ? " and a picture's room" : "",
-                          cache_gb(true), cache_gb(false));
+                          cache_gb(pick.fmt), pn, cache_gb(kv::KvFmt::F16));
             info.push_back(qb);
-            kv_q8 = true;
+            kv_fmt = pick.fmt;
         }
         if (vr > 0 && !pick.vision) {
             // (a card the model's own parts fill: no room kept for a picture - text only, said, rather than no start;
@@ -3115,7 +3126,7 @@ struct Model::Impl {
                 //  HY4_CONTEXTS - else a smaller size of the model or more VRAM)
                 constexpr long long kLeastCtx = 4096;
                 err = std::string("the model's dense parts and caches do not fit in the GPUs' VRAM even with every routed "
-                                  "expert on the CPU") + (o.kv < 0 && kv_q8_rows() ? " and the latent cache in 8-bit rows" : "") +
+                                  "expert on the CPU") + (o.kv < 0 && kv_fmt_rows() ? " and the latent cache in 8-bit rows" : "") +
                       ((long long) o.max_ctx > kLeastCtx
                            ? " (--max-context smaller, a smaller size of the model, or more GPUs)"
                            : " (at the smallest context, 4096 tokens: a smaller size of the model, a card with more VRAM, "
@@ -3189,10 +3200,10 @@ struct Model::Impl {
         };
         const double all_exp_b = sum_eb * (double) g.n_expert;
         const Tensor* ot = pk.get("output.weight");
-        auto eval_lead = [&](bool q8_try, int64_t kv_res_try) -> double {
-            const bool was_q8 = kv_q8;
+        auto eval_lead = [&](kv::KvFmt fmt_try, int64_t kv_res_try) -> double {
+            const kv::KvFmt was_fmt = kv_fmt;
             const int64_t was_res = o.kv_resident;
-            kv_q8 = q8_try;
+            kv_fmt = fmt_try;
             o.kv_resident = kv_res_try;
             double head_b = (ot ? (double) ot->bytes : 0.0) + (double) g.n_vocab * W * 4 + (64u << 20) +
                             (double) ring * g.n_embd * 4 * (double) cache_copies() + draft_plan_bytes();
@@ -3200,7 +3211,7 @@ struct Model::Impl {
             for (int il = 0; il < g.n_layer; ++il) dsum += (double) dense_bytes(il);
             const double pb = kv_res() > 0 ? (double) pick_bytes() : 0.0;
             const double avail = free_b[(size_t) lead] - head_b - dsum - pb;
-            kv_q8 = was_q8;
+            kv_fmt = was_fmt;
             o.kv_resident = was_res;
             return avail;
         };
@@ -3208,23 +3219,23 @@ struct Model::Impl {
         const double min_hot = std::min(2.0e9, sum_eb * 16.0);
         const bool can_stream = o.kv_streaming < 0 && !kv_auto_set && o.kv_resident == 0 && kv_auto_n > 0 &&
                                 dfly_plan_bytes() <= 0;
-        bool pick_q8 = kv_q8;
+        kv::KvFmt pick_fmt = kv_fmt;
         int64_t pick_res = o.kv_resident;
-        double lead_avail = eval_lead(pick_q8, pick_res);
+        double lead_avail = eval_lead(pick_fmt, pick_res);
         bool picked_stream = false;
         // Prefer F16 KV streaming over falling back to Q8 KV or leaving lead with almost no hot experts.
         if ((lead_avail < hs_keep + (can_stream ? min_hot : 0.0)) && can_stream) {
             for (const int64_t n : {kv_auto_n, (int64_t) 16384, (int64_t) 1}) {
-                const bool was_q8 = kv_q8;
+                const kv::KvFmt was_fmt = kv_fmt;
                 const int64_t was_res = o.kv_resident;
-                kv_q8 = pick_q8;
+                kv_fmt = pick_fmt;
                 o.kv_resident = n;
                 double left = 0;
                 const bool ok_r = kv_res() > 0 && kv_ram_holds(kv_host_bytes(), left);
-                kv_q8 = was_q8;
+                kv_fmt = was_fmt;
                 o.kv_resident = was_res;
                 if (!ok_r) continue;
-                const double av = eval_lead(pick_q8, n);
+                const double av = eval_lead(pick_fmt, n);
                 if (av >= hs_keep) {
                     pick_res = n;
                     lead_avail = av;
@@ -3233,25 +3244,25 @@ struct Model::Impl {
                 }
             }
         }
-        if (lead_avail < hs_keep && o.kv < 0 && !pick_q8 && kv_q8_rows()) {
-            const double av = eval_lead(true, pick_res);
+        if (lead_avail < hs_keep && o.kv < 0 && pick_fmt != kv::KvFmt::Q8 && kv_fmt_rows()) {
+            const double av = eval_lead(kv::KvFmt::Q8, pick_res);
             if (av >= hs_keep) {
-                pick_q8 = true;
+                pick_fmt = kv::KvFmt::Q8;
                 lead_avail = av;
             } else if (can_stream) {
                 for (const int64_t n : {kv_auto_n, (int64_t) 1}) {
-                    const bool was_q8 = kv_q8;
+                    const kv::KvFmt was_fmt = kv_fmt;
                     const int64_t was_res = o.kv_resident;
-                    kv_q8 = true;
+                    kv_fmt = kv::KvFmt::Q8;
                     o.kv_resident = n;
                     double left = 0;
                     const bool ok_r = kv_res() > 0 && kv_ram_holds(kv_host_bytes(), left);
-                    kv_q8 = was_q8;
+                    kv_fmt = was_fmt;
                     o.kv_resident = was_res;
                     if (!ok_r) continue;
-                    const double avs = eval_lead(true, n);
+                    const double avs = eval_lead(kv::KvFmt::Q8, n);
                     if (avs >= hs_keep) {
-                        pick_q8 = true;
+                        pick_fmt = kv::KvFmt::Q8;
                         pick_res = n;
                         lead_avail = avs;
                         picked_stream = true;
@@ -3319,8 +3330,8 @@ struct Model::Impl {
             }
         }
         if (auto_sub && vis_lend_on) vis_lend = (double) arena_bytes();
-        if (pick_q8 && !kv_q8) {
-            kv_q8 = true;
+        if (pick_fmt == kv::KvFmt::Q8 && kv_fmt != kv::KvFmt::Q8) {
+            kv_fmt = kv::KvFmt::Q8;
             info.push_back("INFO the latent cache in 8-bit rows (--kv auto, helper split)");
         }
         if (picked_stream) {
@@ -4398,7 +4409,8 @@ struct Model::Impl {
             cudaGetLastError();
             char eb[256];
             std::snprintf(eb, sizeof eb, "KV streaming: no %.1f GB of pinned memory for layer %d's rows at a context of "
-                          "%lld tokens (a smaller context, or 8-bit rows: --kv q8)", b / 1e9, l.il, (long long) o.max_ctx);
+                          "%lld tokens (a smaller context, or 8-bit/4-bit rows: --kv q8|nvfp4|rq4)", b / 1e9, l.il,
+                          (long long) o.max_ctx);
             err = eb;
             return false;
         }
@@ -4899,10 +4911,14 @@ struct Model::Impl {
         };
         const bool chunk_auto = o.prefill_chunk <= 0;
         set_chunk(chunk_auto ? kChunkBase : o.prefill_chunk);
-        kv_q8 = o.kv == 1;
-        if (kv_q8 && (g.kv_lora % 32 || g.kv_lora != 512 || g.rope != 64)) {
-            err = "--kv q8: a latent row of " + std::to_string(g.kv_lora) + " + " + std::to_string(g.rope) +
-                  " values (the 8-bit rows take 512 + 64)";
+        if (o.kv < -1 || o.kv > 3) {
+            err = "--kv: auto, f16, q8, nvfp4 or rq4";
+            return false;
+        }
+        kv_fmt = kv_fmt_of(o.kv);
+        if (kv_fmt != kv::KvFmt::F16 && (g.kv_lora % 32 || g.kv_lora != 512 || g.rope != 64)) {
+            err = std::string("--kv ") + kv::fmt_name(kv_fmt) + ": a latent row of " + std::to_string(g.kv_lora) +
+                  " + " + std::to_string(g.rope) + " values (the quantized rows take 512 + 64)";
             return false;
         }
         // the vision tower's geometry (its room is planned on the main GPU; it loads after the model)
@@ -4962,7 +4978,7 @@ struct Model::Impl {
                     gp.sH = 64;
                     gp.sFF = 0;
                 }
-                kv_q8 = o.kv == 1;
+                kv_fmt = kv_fmt_of(o.kv);
                 vgeo = vgeo0;
                 vis_room = room0;
                 o.vision = vision0;
@@ -4977,7 +4993,8 @@ struct Model::Impl {
                 ChunkTry t;
                 t.ok = plan(e);
                 t.tp = hs_on ? -2 : tp;
-                t.q8 = kv_q8;
+                t.q8 = kv_8bit();
+                t.fmt = kv_fmt;
                 t.vision = o.vision;
                 t.pixels = o.vision ? vgeo.max_pixels : 0;
                 t.own = mtp_own;
@@ -5072,22 +5089,23 @@ struct Model::Impl {
                 int tp, chunk, span;
                 bool q8, vision, head, own;
                 long long pixels, kvres;
+                kv::KvFmt fmt;
                 // (not the MTP pass's own scratch under tensor parallel: a part of the block's room, it moves no
                 //  part of the trunk; not the auto chunk nor the dense span: the ones beside the drafter's room - the
                 //  span is said, span_free below)
                 bool same(const Sum& b) const {
-                    return ok == b.ok && tp == b.tp && q8 == b.q8 &&
+                    return ok == b.ok && tp == b.tp && q8 == b.q8 && fmt == b.fmt &&
                            vision == b.vision && head == b.head && pixels == b.pixels && kvres == b.kvres;
                 }
             };
             auto sum = [&](bool ok) {   // (the span as far as the context reaches: beyond it no prompt reads)
-                return Sum{ok, hs_on ? -2 : tp, c, (int) std::min<int64_t>(dense_max, (int64_t) o.max_ctx), kv_q8,
+                return Sum{ok, hs_on ? -2 : tp, c, (int) std::min<int64_t>(dense_max, (int64_t) o.max_ctx), kv_8bit(),
                            o.vision, head_tp, mtp_own, o.vision ? (long long) vgeo.max_pixels : 0,
-                           (long long) o.kv_resident};
+                           (long long) o.kv_resident, kv_fmt};
             };
             auto why_not = [](const Sum& s1, const Sum& s0) -> std::string {
                 return !s1.ok ? "the start does not fit beside it"
-                       : s1.q8 != s0.q8 ? "beside it the latent cache would be in 8-bit rows (F16 without it)"
+                       : s1.q8 != s0.q8 || s1.fmt != s0.fmt ? "beside it the latent cache would be in 8-bit rows (F16 without it)"
                        : s1.vision != s0.vision || s1.pixels != s0.pixels ? "beside it pictures would be read smaller"
                        : s1.kvres != s0.kvres ? "beside it the latent cache would stream from the RAM"
                                                                    : "beside it the GPUs would be shared otherwise";
@@ -5159,22 +5177,23 @@ struct Model::Impl {
                     bool ok, q8, vision, head, own, df, mt;
                     int tp;
                     long long pixels, kvres;
+                    kv::KvFmt fmt;
                     bool operator==(const Pick& b) const {
-                        return ok == b.ok && q8 == b.q8 && vision == b.vision && head == b.head && own == b.own &&
+                        return ok == b.ok && q8 == b.q8 && fmt == b.fmt && vision == b.vision && head == b.head && own == b.own &&
                                df == b.df && mt == b.mt && tp == b.tp && pixels == b.pixels && kvres == b.kvres;
                     }
                     // (what the setup claims of a start: that it fits, the cache's rows, the drafters, the pictures, KV
                     //  streaming - not the GPUs' layout, which its sums do not count)
                     bool claims(const Pick& b) const {
-                        return ok == b.ok && q8 == b.q8 && vision == b.vision && df == b.df && mt == b.mt &&
+                        return ok == b.ok && q8 == b.q8 && fmt == b.fmt && vision == b.vision && df == b.df && mt == b.mt &&
                                pixels == b.pixels && kvres == b.kvres;
                     }
                 };
                 auto pick = [&]() {
                     std::string e, w, wm;
                     const bool ok = decide(e, w, wm);
-                    return Pick{ok, kv_q8, o.vision, head_tp, mtp_own, df_room, mtp_counted(), hs_on ? -2 : tp,
-                                o.vision ? (long long) vgeo.max_pixels : 0, (long long) o.kv_resident};
+                    return Pick{ok, kv_8bit(), o.vision, head_tp, mtp_own, df_room, mtp_counted(), hs_on ? -2 : tp,
+                                o.vision ? (long long) vgeo.max_pixels : 0, (long long) o.kv_resident, kv_fmt};
                 };
                 const Pick ref = pick();
                 const bool streamed = kv_res() > 0;   // (the start's own: the tries below change it)
@@ -5223,7 +5242,7 @@ struct Model::Impl {
                     }
                     char tb[96];
                     std::snprintf(tb, sizeof tb, " room_joint=%.0f room_tp=%d", joint, ref.tp);
-                    room_out = std::string("room_rows=") + (ref.q8 ? "q8" : "f16") + " room_drafter=" + (ref.df ? "1" : "0") +
+                    room_out = std::string("room_rows=") + kv::fmt_name(ref.fmt) + " room_drafter=" + (ref.df ? "1" : "0") +
                                " room_mtp=" + (ref.mt ? "1" : "0") + " room_streamed=" + (streamed ? "1" : "0") + " room_gpus=" + gpus +
                                (free0.size() > 1 ? tb : "");
                     room_line = "INFO VRAM room (--room-report): " + say + " - this start's choices hold with that much "
@@ -5267,6 +5286,8 @@ struct Model::Impl {
             }
         }
         if (o.kv == 1) info.push_back("INFO the latent cache in 8-bit rows (--kv q8)");
+        if (o.kv == 2) info.push_back("INFO the latent cache in nvfp4 rows (400 B) (--kv nvfp4)");
+        if (o.kv == 3) info.push_back("INFO the latent cache in rq4 rows (400 B) (--kv rq4)");
         if (!o.profile.empty()) {
             std::ifstream f(o.profile, std::ios::binary);
             std::vector<uint32_t> v((size_t) g.n_layer * g.n_expert);
@@ -6160,6 +6181,24 @@ struct Model::Impl {
         return on;
 #endif
     }
+    // (4-bit flash: opt-in.  HY4_ATTN_FLASH_4BIT is the flash-specific override; when it is
+    //  unset, the master HY4_ATTN_4BIT_FAST enables it too (with HY4_ATTN_FLASH=1).)
+    static bool flash_4bit_on() {
+#if defined(MAYA_USE_HIP)
+        return false;
+#else
+        static const bool on = [] {
+            const char* f = std::getenv("HY4_ATTN_FLASH_4BIT");
+            const char* a = std::getenv("HY4_ATTN_4BIT_FAST");
+            const bool v = f ? (std::atoi(f) != 0) : (a && std::atoi(a) != 0);
+            if (v)
+                std::fprintf(stderr, "maya-hy4: 4-bit flash enabled (HY4_ATTN_FLASH_4BIT=%s HY4_ATTN_4BIT_FAST=%s)\n",
+                             f ? f : "-", a ? a : "-");
+            return v;
+        }();
+        return on;
+#endif
+    }
     // (attn_prompt / attn_sparse: the keys padded to a multiple of 8 - HY4_ATTN_PAD8=0: as before)
     static bool pad8() {
         static const bool on = std::getenv("HY4_ATTN_PAD8") && std::atoi(std::getenv("HY4_ATTN_PAD8")) != 0;
@@ -6172,18 +6211,18 @@ struct Model::Impl {
         const int nkr = (int) (k1 - k0);
         if (!l.swa && !all && nkr > dense_max) return false;
         const int window = l.swa ? g.n_swa : all ? (1 << 30) : 0;
-        const uint16_t* K = l.kv + (size_t) (l.ring > 0 ? k0 % l.ring : k0) * KR;
+        const uint16_t* K = nullptr;
         // (KV streaming, once the layer's ring has wrapped: the span's rows from the ring or the host, in order, each
-        //  once a layer's call - as the 8-bit rows are dequantized)
+        //  once a layer's call - as the 8-bit and 4-bit rows are dequantized)
         const bool st = l.wrapped();
-        if (kv_q8 || st) {
+        if (kv_fmt != kv::KvFmt::F16 || st) {
             if (dq.base < 0 || k0 < dq.base || k1 - dq.base > (int64_t) deq_rows()) dq.base = dq.hi = k0;
             if (k1 > dq.hi) {
                 if (st) spill_need(l, gp, nullptr, 0, nullptr, 0, nullptr, 1, 0, (int) dq.hi, (int) (k1 - dq.hi));
-                if (kv_q8)
+                if (kv_fmt != kv::KvFmt::F16)
                     k::kv_deq(l.kv, st ? l.res : l.ring, KL, g.rope, (int) dq.hi, (int) (k1 - dq.hi),
                               gp.kbuf + (size_t) (dq.hi - dq.base) * KR, gp.s, nullptr, 1, 0,
-                              st ? l.hs() : k::KvHost{});
+                              st ? l.hs() : k::KvHost{}, (int) kv_fmt);
                 else
                     k::kv_gather(l.kv, l.res, KR, (int) dq.hi, (int) (k1 - dq.hi),
                                  gp.kbuf + (size_t) (dq.hi - dq.base) * KR, gp.s, nullptr, 1, 0, l.hs());
@@ -6193,6 +6232,8 @@ struct Model::Impl {
         } else if (l.ring > 0 && k0 % l.ring + nkr > l.ring) {   // (the window wraps round the ring: its rows in order)
             k::kv_gather(l.kv, l.ring, KR, (int) k0, nkr, gp.kbuf, gp.s);
             K = gp.kbuf;
+        } else {
+            K = l.kv + (size_t) (l.ring > 0 ? k0 % l.ring : k0) * KR;
         }
         // (the keys padded to a multiple of 8 where they are kbuf's rows: cuBLAS's aligned tiles, not its align1 ones -
         //  a V100's GEMMs of 575 keys ran at ~15 TFLOP/s.  The padding's rows zeroed, its columns of P zero: the same
@@ -6267,7 +6308,7 @@ struct Model::Impl {
         dq.base = -1;   // (kbuf's dequantized rows are gone)
         // (KV streaming: l.res the ring, a row outside it read from the host's copy - the same bits; else as before)
         spill_need(l, gp, nullptr, 0, nullptr, 0, list, KP, (int) k1, 0, np);
-        if (kv_q8) k::kv_deq(l.kv, l.res, KL, g.rope, 0, rows, gp.kbuf, gp.s, list, KP, (int) k1, l.hs());
+        if (kv_fmt != kv::KvFmt::F16) k::kv_deq(l.kv, l.res, KL, g.rope, 0, rows, gp.kbuf, gp.s, list, KP, (int) k1, l.hs(), (int) kv_fmt);
         else k::kv_gather(l.kv, l.res, KR, 0, rows, gp.kbuf, gp.s, list, KP, (int) k1, l.hs());
         if (rows8 > rows &&
             cudaMemsetAsync(gp.kbuf + (size_t) rows * KR, 0, sizeof(uint16_t) * (rows8 - rows) * KR, gp.s) != cudaSuccess)
@@ -6368,7 +6409,7 @@ struct Model::Impl {
         if (cache_only) {
             bool ok2 = l.ix ? mm_multi(gp, {{&l.kv_a, gp.kvr, (size_t) KR}, {&l.ix_k, gp.ik, (size_t) g.ix_dim}}, gp.xa, E, T)
                             : mm(gp, l.kv_a, gp.xa, E, T, gp.kvr, (size_t) KR);
-            k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, kv_q8,
+            k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, (int) kv_fmt,
                         l.hs());
             if (l.res > 0) l.hi = std::max(l.hi, p0 + T);
             if (l.ix) {
@@ -6376,11 +6417,11 @@ struct Model::Impl {
                 k::rmsnorm(gp.ik, D, T, D, l.ix_k_norm, g.eps, gp.ik, D, s);
                 ok2 = ok2 && mm_multi(gp, {{&l.ix_val, gp.ivt, (size_t) 2 * D}, {&l.ix_gate, gp.ivt + D, (size_t) 2 * D}},
                                       gp.ik, D, T);
-                k::store_rows(gp.ivt, T, 2 * D, l.ivg, ring, gp.pos, s, kv_q8);
+                k::store_rows(gp.ivt, T, 2 * D, l.ivg, ring, gp.pos, s, kv_8bit());
                 const int64_t last = p0 + T - 1, g0 = p0 / KP, g1 = (last + 1) / KP;
                 if (g1 > g0)
                     k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
-                               l.pooled, s, kv_q8);
+                               l.pooled, s, kv_8bit());
             }
             if (!ok2) err = "layer " + std::to_string(l.il) + ": a GEMV the kernels do not take";
             return ok2;
@@ -6400,7 +6441,7 @@ struct Model::Impl {
             ok = mm_multi(gi, {{&l.kv_a, gp.kvr, (size_t) KR}, {&l.gate, gp.g, (size_t) H * g.v_mla}}, gp.xa, E, T,
                           xa_pre);
             k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, gp.s4,
-                        kv_q8, l.hs());
+                        (int) kv_fmt, l.hs());
             CK(cudaEventRecord(gp.evj, gp.s4));
             ok = ok && mm(gp, l.q_a, gp.xa, E, T, gp.qa, (size_t) g.q_lora, 1.0f, xa_pre);
         } else {
@@ -6428,7 +6469,7 @@ struct Model::Impl {
         ok = ok && mm(gp, l.q_b, gp.qr, g.q_lora, T, gp.q, (size_t) H * g.k_mla, 1.0f, qr_pre);
         part(gp, "attn: q_a, kv_a, gate, q_b", T);
         if (!afork)
-            k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, kv_q8,
+            k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, (int) kv_fmt,
                         l.hs());
         if (l.res > 0) l.hi = std::max(l.hi, p0 + T);
         Deq dq;
@@ -6468,24 +6509,24 @@ struct Model::Impl {
                                 D, T, ik_pre);
             dbg("indexer_gate", l.il, gp, gp.ivt, T, 2 * D, D, D);
             dbg("indexer_q", l.il, gp, gp.iq, T, (size_t) IH * D);
-            k::store_rows(gp.ivt, T, 2 * D, l.ivg, ring, gp.pos, si, kv_q8);
+            k::store_rows(gp.ivt, T, 2 * D, l.ivg, ring, gp.pos, si, kv_8bit());
             // the groups whose last member is in the window: [p0 / KP, (last + 1) / KP)
             const int64_t last = p0 + T - 1, g0 = p0 / KP, g1 = (last + 1) / KP;
             if (g1 > g0)
                 k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
-                           l.pooled, si, kv_q8);
+                           l.pooled, si, kv_8bit());
             ok = ok && mm(gi, l.ix_proj, gp.xa, E, T, gp.wt, IH, 1.0f / std::sqrt((float) D * IH));
             dbg("indexer_weights", l.il, gp, gp.wt, T, IH);
-            if (!kv_q8) dbg("indexer_pool_k", l.il, gp, l.pooled, (size_t) g1, D);
+            if (!kv_8bit()) dbg("indexer_pool_k", l.il, gp, l.pooled, (size_t) g1, D);
             part(gp, "attn: the indexer's projections and pools", T);
             const int npool_ld = (int) (o.max_ctx / KP + 1), maxk = g.ix_top_k + KP;
             const int top = g.ix_top_k / KP - 1;
             // the prompt path's scores as GEMMs past ix_gemm_from (ix_score_gemm): the pooled keys in F16 for them -
             // an 8-bit cache's are, an F32 cache's rounded into wband once a call (the pools the chunk sees)
-            const bool gemm = ix_gemm != 0 && T > W && p0 + T > (int64_t) ix_gemm_from && (ix_gemm == 16 || !kv_q8) &&
-                              (kv_q8 || ix_gemm == 32 || (size_t) (last / KP + 1) * D <= gp.wband_n);
+            const bool gemm = ix_gemm != 0 && T > W && p0 + T > (int64_t) ix_gemm_from && (ix_gemm == 16 || !kv_8bit()) &&
+                              (kv_8bit() || ix_gemm == 32 || (size_t) (last / KP + 1) * D <= gp.wband_n);
             const uint16_t* pk16 = (const uint16_t*) l.pooled;
-            if (gemm && ix_gemm == 16 && !kv_q8) {
+            if (gemm && ix_gemm == 16 && !kv_8bit()) {
                 k::to_f16(l.pooled, D, (int) (last / KP), D, gp.wband, D, s);
                 pk16 = gp.wband;
             }
@@ -6505,7 +6546,7 @@ struct Model::Impl {
                         cudaStreamSynchronize(s);
                     };
                     k::ix_score(gp.iq + (size_t) t0 * IH * D, gp.wt + (size_t) t0 * IH, ts, IH, D, l.pooled,
-                                gp.pos + t0, KP, n_pool, gp.score, npool_ld, s, kv_q8);
+                                gp.pos + t0, KP, n_pool, gp.score, npool_ld, s, kv_8bit());
                     picks(b, nb);
                     ix_score_gemm(l, gp, t0, ts, n_pool, npool_ld, pk16);
                     picks(a, na);
@@ -6526,22 +6567,23 @@ struct Model::Impl {
                 // (AMD RDNA 3 / 4, the prompt path past ix_gemm_from: the scores on the matrix cores - HY4_IX_WMMA=0 off)
                 const bool by_wmma = !by_gemm && T > W && p0 + t0 >= (int64_t) ix_gemm_from &&
                                      k::ix_score_wmma(gp.iq + (size_t) t0 * IH * D, gp.wt + (size_t) t0 * IH, ts, IH, D,
-                                                      l.pooled, gp.pos + t0, KP, n_pool, gp.score, npool_ld, si, kv_q8);
+                                                      l.pooled, gp.pos + t0, KP, n_pool, gp.score, npool_ld, si, kv_8bit());
                 if (!by_gemm && !by_wmma)
                     k::ix_score(gp.iq + (size_t) t0 * IH * D, gp.wt + (size_t) t0 * IH, ts, IH, D, l.pooled,
-                                gp.pos + t0, KP, n_pool, gp.score, npool_ld, si, kv_q8);
+                                gp.pos + t0, KP, n_pool, gp.score, npool_ld, si, kv_8bit());
                 k::ix_select(gp.score, npool_ld, ts, gp.pos + t0, KP, top, gp.keys + (size_t) t0 * maxk, maxk,
                              gp.knk + t0, si);
             };
             // (NVIDIA, the prompt path: the sub-batches [fl_a, fl_b) waiting for one attn_flash launch - attend; a
             //  sub-batch's 64 tokens are 64 blocks, too few for the GPU)
-            const bool fl_on = T > W && !l.wrapped() && flash_on();
+            const bool fl_on = T > W && !l.wrapped() && H % 32 == 0 && flash_on() &&
+                               ((int) kv_fmt < 2 || flash_4bit_on());
             int fl_a = 0, fl_b = 0;
             auto flush_flash = [&] {
                 if (fl_b > fl_a &&
                     !k::attn_flash(gp.qcat + (size_t) fl_a * H * KR, fl_b - fl_a, H, KL, R, l.kv, 0,
                                    gp.keys + (size_t) fl_a * maxk, maxk, gp.knk + fl_a, gp.pos + fl_a, 0, scale, l.sinks,
-                                   gp.o + (size_t) fl_a * H * KL, s, kv_q8)) {
+                                   gp.o + (size_t) fl_a * H * KL, s, (int) kv_fmt)) {
                     err = "layer " + std::to_string(l.il) + ": attn_flash did not take the prompt's picks";
                     ok = false;
                 }
@@ -6554,11 +6596,11 @@ struct Model::Impl {
                 if (wm_b > wm_a &&
                     !k::attention_wmma(gp.qcat + (size_t) wm_a * H * KR, wm_b - wm_a, H, KL, R, l.kv, 0,
                                        gp.keys + (size_t) wm_a * maxk, maxk, gp.knk + wm_a, scale, l.sinks,
-                                       gp.o + (size_t) wm_a * H * KL, s, kv_q8))
+                                       gp.o + (size_t) wm_a * H * KL, s, (int) kv_fmt))
                     for (int a = wm_a; a < wm_b; a += kSub)   // (not taken: the gathering kernel, a sub-batch's ws each)
                         k::attention(gp.qcat + (size_t) a * H * KR, std::min(kSub, wm_b - a), H, KL, R, l.kv, 0,
                                      gp.keys + (size_t) a * maxk, maxk, nullptr, gp.knk + a, maxk, scale, l.sinks,
-                                     gp.ws, gp.o + (size_t) a * H * KL, s, kv_q8);
+                                     gp.ws, gp.o + (size_t) a * H * KL, s, (int) kv_fmt);
                 wm_a = wm_b = 0;
             };
             // ... its attention over them
@@ -6612,12 +6654,12 @@ struct Model::Impl {
                                              gp.kpick, s, l.hs());
                             k::attention(gp.qcat + (size_t) pc.first * H * KR, pc.second, H, KL, R, gp.kpick, 0,
                                          gp.pkeys, maxk, nullptr, gp.knk + pc.first, maxk, scale, l.sinks, gp.ws,
-                                         gp.o + (size_t) pc.first * H * KL, s, kv_q8);
+                                         gp.o + (size_t) pc.first * H * KL, s, (int) kv_fmt);
                             continue;
                         }
                         k::attention(gp.qcat + (size_t) pc.first * H * KR, pc.second, H, KL, R, l.kv, 0,
                                      gp.keys + (size_t) pc.first * maxk, maxk, nullptr, gp.knk + pc.first, maxk, scale,
-                                     l.sinks, gp.ws, gp.o + (size_t) pc.first * H * KL, s, kv_q8);
+                                     l.sinks, gp.ws, gp.o + (size_t) pc.first * H * KL, s, (int) kv_fmt);
                     }
                     return;
                 }
@@ -6630,7 +6672,7 @@ struct Model::Impl {
                     {
                         const bool vo = vb8 && t0 == 0 && ts == T;
                         k::attention(gp.qcat + (size_t) t0 * H * KR, ts, H, KL, R, gp.kpick, 0, gp.pkeys, maxk, nullptr,
-                                     gp.knk + t0, maxk, scale, l.sinks, gp.ws, gp.o + (size_t) t0 * H * KL, s, kv_q8,
+                                     gp.knk + t0, maxk, scale, l.sinks, gp.ws, gp.o + (size_t) t0 * H * KL, s, (int) kv_fmt,
                                      q8o(vo, gp.xq, gp.xd));
                         vb_pre = vb_pre || vo;
                     }
@@ -6644,7 +6686,7 @@ struct Model::Impl {
                     {
                         const bool vo = vb8 && t0 == 0 && ts == T;
                         k::attention(gp.qcat + (size_t) t0 * H * KR, ts, H, KL, R, gp.kpick, 0, nullptr, 0, gp.plo,
-                                     gp.knk + t0, maxk, scale, l.sinks, gp.ws, gp.o + (size_t) t0 * H * KL, s, kv_q8,
+                                     gp.knk + t0, maxk, scale, l.sinks, gp.ws, gp.o + (size_t) t0 * H * KL, s, (int) kv_fmt,
                                      q8o(vo, gp.xq, gp.xd));
                         vb_pre = vb_pre || vo;
                     }
@@ -6653,7 +6695,7 @@ struct Model::Impl {
                 {
                     const bool vo = vb8 && t0 == 0 && ts == T;
                     k::attention(gp.qcat + (size_t) t0 * H * KR, ts, H, KL, R, l.kv, 0, gp.keys + (size_t) t0 * maxk, maxk,
-                                 nullptr, gp.knk + t0, maxk, scale, l.sinks, gp.ws, gp.o + (size_t) t0 * H * KL, s, kv_q8,
+                                 nullptr, gp.knk + t0, maxk, scale, l.sinks, gp.ws, gp.o + (size_t) t0 * H * KL, s, (int) kv_fmt,
                                  q8o(vo, gp.xq, gp.xd));
                     vb_pre = vb_pre || vo;
                 }
@@ -6699,7 +6741,7 @@ struct Model::Impl {
                     if (T > W && all &&
                         ((fl_on && k::attn_flash(gp.qcat + (size_t) t0 * H * KR, ts, H, KL, R, l.kv, 0, nullptr, 0,
                                                  nullptr, gp.pos + t0, 0, scale, l.sinks, gp.o + (size_t) t0 * H * KL, s,
-                                                 kv_q8)) ||
+                                                 (int) kv_fmt)) ||
                          attn_prompt(l, gp, t0, ts, p0, true, scale, dq))) {
                         // (made there too where the DFly2 drafter needs this layer's picks: see attend)
                         const int dsl = df.on && t0 + ts == T ? df.slot(l.il) : -1;
@@ -6734,20 +6776,21 @@ struct Model::Impl {
         } else if (l.ext) {   // (a DFly2 draft layer: the drafter's lists over its trunk layer's cache; T <= W)
             if (afork) CK(cudaStreamWaitEvent(s, gp.evj, 0));   // (the cache's rows and the gate: before the attention)
             k::attention(gp.qcat, T, H, KL, R, l.kv, 0, df.cur_keys, df.ldk, nullptr, df.cur_nk, df.ldk, scale, l.sinks,
-                         df.ws ? df.ws : gp.ws, gp.o, s, kv_q8);
+                         df.ws ? df.ws : gp.ws, gp.o, s, (int) kv_fmt);
         } else {
             if (afork) CK(cudaStreamWaitEvent(s, gp.evj, 0));   // (the cache's rows and the gate: before the attention)
             // (NVIDIA, the prompt path: the whole chunk's window attention in one attn_flash launch)
-            const bool fl = T > W && !l.wrapped() && flash_on() &&
+            const bool fl = T > W && !l.wrapped() && H % 32 == 0 && flash_on() &&
+                            ((int) kv_fmt < 2 || flash_4bit_on()) &&
                             k::attn_flash(gp.qcat, T, H, KL, R, l.kv, l.ring, nullptr, 0, nullptr, gp.pos, g.n_swa, scale,
-                                          l.sinks, gp.o, s, kv_q8);
+                                          l.sinks, gp.o, s, (int) kv_fmt);
             if (fl) part(gp, "attn: one pass (flash)", T);
             for (int t0 = 0; !fl && t0 < T; t0 += kSub) {
                 const int ts = std::min(kSub, T - t0);
                 if (T > W && attn_prompt(l, gp, t0, ts, p0, false, scale, dq)) continue;
                 const bool vo = vb8 && t0 == 0 && ts == T;
                 k::attention(gp.qcat + (size_t) t0 * H * KR, ts, H, KL, R, l.kv, l.ring, nullptr, 0, gp.lo + t0,
-                             gp.nk + t0, g.n_swa, scale, l.sinks, gp.ws, gp.o + (size_t) t0 * H * KL, s, kv_q8,
+                             gp.nk + t0, g.n_swa, scale, l.sinks, gp.ws, gp.o + (size_t) t0 * H * KL, s, (int) kv_fmt,
                              q8o(vo, gp.xq, gp.xd));
                 vb_pre = vb_pre || vo;
                 part(gp, "attn: gathering kernel", T);
@@ -10262,13 +10305,14 @@ struct Model::Impl {
         const size_t KR = (size_t) g.kv_row();
         std::vector<uint16_t> h((size_t) n * KR);
         cudaStreamSynchronize(hg.s);
-        if (!kv_q8) {
+        if (kv_fmt == kv::KvFmt::F16) {
             cudaMemcpy(h.data(), kv + (size_t) p0 * KR, h.size() * 2, cudaMemcpyDeviceToHost);
         } else {
             const int64_t cap = (int64_t) deq_rows();
             for (int64_t a = 0; a < n; a += cap) {
                 const int64_t m = std::min(cap, n - a);
-                k::kv_deq(kv, 0, g.kv_lora, g.rope, (int) (p0 + a), (int) m, hg.kbuf, hg.s);
+                k::kv_deq(kv, 0, g.kv_lora, g.rope, (int) (p0 + a), (int) m, hg.kbuf, hg.s, nullptr, 1, 0,
+                          k::KvHost{}, (int) kv_fmt);
                 cudaStreamSynchronize(hg.s);
                 cudaMemcpy(h.data() + (size_t) a * KR, hg.kbuf, (size_t) m * KR * 2, cudaMemcpyDeviceToHost);
             }
@@ -10412,7 +10456,7 @@ struct Model::Impl {
         }
         if (dmp) {
             std::string m = "tok " + std::to_string(tok) + "\npos " + std::to_string(pos) + "\nn " + std::to_string(n) +
-                            "\nq8 " + std::to_string(kv_q8 ? 1 : 0) + "\nmask " + std::to_string(df.mask) + "\ndrafts";
+                            "\nq8 " + std::to_string(kv_8bit() ? 1 : 0) + "\nmask " + std::to_string(df.mask) + "\ndrafts";
             for (int x : d) m += " " + std::to_string(x);
             m += "\nconf";
             for (float x : conf) m += " " + std::to_string(x);
@@ -13367,7 +13411,9 @@ std::string Model::slot_identity() const {
     const Impl& I = *m;
     std::string id = std::string("maya-hy4-session-1 engine=") + MAYA_VERSION + " layers=" + std::to_string(I.g.n_layer) +
                      " embd=" + std::to_string(I.g.n_embd) + " kv=" + std::to_string(I.g.kv_row()) +
-                     (I.kv_q8 ? "q8" : "f16") + " swa=" + std::to_string(I.g.n_swa) + " ix=" +
+                     std::string(kv::fmt_name(I.kv_fmt)) +
+                     (I.kv_fmt == kv::KvFmt::F16 || I.kv_fmt == kv::KvFmt::Q8 ? "" : "#" + std::to_string((int) I.kv_fmt)) +
+                     " swa=" + std::to_string(I.g.n_swa) + " ix=" +
                      std::to_string(I.g.ix_dim) + "/" + std::to_string(I.g.ix_kpool) + " mtp=" + (I.M.mtp ? "1" : "0");
     std::vector<std::pair<std::string, uintmax_t>> files;
     std::error_code ec;

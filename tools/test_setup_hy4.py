@@ -741,6 +741,20 @@ class Fit(unittest.TestCase):
         self.assertAlmostEqual(maya.hy4_fit_need_gib(small, 65536, True) - maya.hy4_need_gib(small, 65536, True),
                                maya.HY4_FIT_MARGIN_GIB)
 
+    def test_4bit_cache_rows_and_fit(self):
+        """--kv nvfp4/rq4: 400-byte latent rows (the indexer's rows stay F32), explicit only, and the fit counts them."""
+        self.assertEqual((maya.HY4_KV_4BIT_ROW, maya.HY4_KV_FMT_BYTES["nvfp4"], maya.HY4_KV_FMT_BYTES["rq4"]),
+                         (400, 6864, 6864))
+        small = XS["layouts"]["8gb"]["plan"]
+        for c in (16384, 32768):
+            self.assertLess(maya.hy4_need_gib(small, c, "nvfp4"), maya.hy4_need_gib(small, c, True))
+            self.assertEqual(maya.hy4_need_gib(small, c, "nvfp4"), maya.hy4_need_gib(small, c, "rq4"))
+        f = self.fit(8, ctx_wanted=16384, kv="nvfp4")
+        self.assertEqual((f["kv"], f["args"][-2:]), ("nvfp4", ["--kv", "nvfp4"]))
+        self.assertEqual(maya.hy4_stream_ram_gib(32768, "nvfp4") * 2**30, 13 * 32768 * 400)
+        self.assertLess(maya.hy4_cache_bytes(32768, 256, "nvfp4"), maya.hy4_cache_bytes(32768, 256, "q8"))
+
+
     def test_contexts_count_on_8_bit_rows_only_where_f16_does_not_fit(self):
         f = self.fit(8, ctx_wanted=8192)                   # (fits with F16 rows: the plan it had, nothing changes)
         self.assertEqual((f["kv"], f["need"], f["chunk"]), ("f16", 6.8, 256))
@@ -2657,6 +2671,7 @@ class Dashboard(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             cfg = hy4_cfg(Path(t))
             self.assertEqual(M.choices(cfg), {"draft": ["auto", "mtp", "none"], "images": False,
+                                              "kv": ["auto", "q8", "nvfp4", "rq4"],
                                               "ablate": {"available": False, "why": "not available for this model"}})
             s = M.settings_of(cfg)
             self.assertEqual((s["draft"], s["tp"], s["reserve_gb"], s["prefill_chunk"], s["images"]),
