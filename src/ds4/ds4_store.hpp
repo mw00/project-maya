@@ -93,13 +93,15 @@ public:
         std::function<void(void*)> unmap_chunk;             // optional: unpin chunk before os::anon_free
         size_t pin_budget = 0;                              // optional max bytes to pin (0: unlimited)
         int max_guess_inflight = 0;                         // 0: unlimited; >0: cap guess reads & run only when demand_inflight==0
+        int warm_idle_ms = 25;                              // WS3: idle quiescence before firing background warm reads (ms)
     };
     /// counters (any thread): asks served from a slot, asks read (or not: no_slot), the lookahead's guesses (asked for
     /// later, given up unasked, dropped unread), slots given up for another expert, reads failed, experts put, bytes
     /// read (of them unbuffered), the CPU lane's waits for reads, chunks given back
     struct Counts {
         std::atomic<int64_t> hits{0}, misses{0}, no_slot{0}, guesses{0}, guess_used{0}, guess_wasted{0}, cancelled{0},
-            evicted{0}, failed{0}, put{0}, bytes{0}, direct_bytes{0}, wait_ns{0}, shrunk{0};
+            evicted{0}, failed{0}, put{0}, bytes{0}, direct_bytes{0}, wait_ns{0}, shrunk{0},
+            warm_loaded{0}, warm_used{0};
         std::atomic<int64_t> direct_off{0};   // files whose unbuffered reads failed where buffered ones worked
     };
     /// a window's experts of one layer from begin() to release(): st[i] kHit (in its slot, pinned - mat() reads it),
@@ -124,9 +126,10 @@ public:
         if (w_th_.joinable()) w_th_.join();
         {
             std::lock_guard<std::mutex> lk(q_mu_);
-            quit_ = true;
+            quit_.store(true, std::memory_order_release);
             demand_q_.clear();
             guess_q_.clear();
+            warm_q_.clear();
         }
         q_cv_.notify_all();
         for (std::thread& t : th_) t.join();   // (a read under way ends first: it writes into a chunk)
@@ -262,6 +265,19 @@ public:
         for (size_t l = 0; l < geo_.size(); ++l) {
             where_[l].assign((size_t) std::max(0, geo_[l].n_exp), -1);
             heat_[l].assign((size_t) std::max(0, geo_[l].n_exp), 0.0f);
+        }
+        // Hardware-generic QD=1/drive warmup concurrency: derive distinct backing files (n_parts), capped by readers.
+        {
+            std::vector<std::string> uniq_p;
+            for (const std::string& pf : files_.paths) {
+                if (!pf.empty() && std::find(uniq_p.begin(), uniq_p.end(), pf) == uniq_p.end()) uniq_p.push_back(pf);
+            }
+            const int n_parts = std::max(1, (int) uniq_p.size());
+            const int n_rd = std::max(1, cfg_.readers);
+            const int r_cap = std::max(1, n_rd > 1 ? n_rd / 2 : 1);
+            max_warm_inflight_ = std::min(n_parts, r_cap);
+            warm_idle_ns_ = (int64_t) std::max(0, cfg_.warm_idle_ms) * 1000000LL;
+            last_active_ns_.store(0, std::memory_order_relaxed);
         }
         for (int i = 0; i < std::max(1, cfg_.readers); ++i) th_.emplace_back([this] { reader(); });
         return true;
@@ -409,6 +425,7 @@ public:
         h.st.assign((size_t) n, kNone);
         h.given.assign((size_t) n, 0);
         if (!covers(layer)) return;
+        last_active_ns_.store(now_ns(), std::memory_order_relaxed);
         bool queued = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -427,8 +444,12 @@ public:
                         counts_.guess_used.fetch_add(1, std::memory_order_relaxed);
                         sp.guess = false;
                         if (sp.state == kLoading) promote(s);
-                    } else if (sp.state == kReady) {
-                        counts_.hits.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        if (sp.warm) {
+                            counts_.warm_used.fetch_add(1, std::memory_order_relaxed);
+                            sp.warm = false;
+                        }
+                        if (sp.state == kReady) counts_.hits.fetch_add(1, std::memory_order_relaxed);
                     }
                     ++sp.pin;
                     sp.last_ask = ++ask_clock_;
@@ -526,6 +547,7 @@ public:
     /// The lookahead's guess: (layer, e) read behind every demand read, unpinned, unless it is here or on its way.
     bool guess(int layer, int e) {
         if (!covers(layer) || e < 0 || e >= geo_[(size_t) layer].n_exp) return false;
+        last_active_ns_.store(now_ns(), std::memory_order_relaxed);
         std::lock_guard<std::mutex> lk(mu_);
         if (where_[(size_t) layer][(size_t) e] >= 0) return false;
         if (cfg_.max_guess_inflight > 0) {
@@ -578,6 +600,53 @@ public:
     /// Reads the experts of `list` (layer, expert; hottest first) into free slots - none given up for them - and
     /// returns once they are in: the first ones that fit, `leave` slots left over.  Each later one is put before the
     /// earlier ones in the policy's order, so the coldest is the first to give way.  Returns how many were read.
+    /// WS3: Lazy, lowest-priority background warmup hints (plain (layer, expert) pairs; NEVER allocates slots eagerly
+    /// so shrink() is never blocked). Replaces any previous conversation's remaining warmup queue.
+    void warm_hint(const std::vector<std::pair<int, int>>& list) {
+        const size_t cap = std::min<size_t>(std::max<size_t>(1, nmax_ / 6), 512);
+        bool any = false;
+        {
+            std::lock_guard<std::mutex> lk(q_mu_);
+            warm_q_.clear();
+            for (const auto& kv : list) {
+                if (warm_q_.size() >= cap) break;
+                const int l = kv.first, e = kv.second;
+                if (!covers(l) || e < 0 || e >= geo_[(size_t) l].n_exp) continue;
+                warm_q_.push_back({l, e});
+            }
+            any = !warm_q_.empty() && warm_pause_depth_ == 0;
+        }
+        if (any) q_cv_.notify_all();
+    }
+    void clear_warm() {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        warm_q_.clear();
+    }
+    size_t warm_pending() const {
+        std::lock_guard<std::mutex> lk(q_mu_);
+        return warm_q_.size();
+    }
+    void set_warm_paused(bool paused) {
+        bool wake = false;
+        {
+            std::lock_guard<std::mutex> lk(q_mu_);
+            if (paused) ++warm_pause_depth_;
+            else if (warm_pause_depth_ > 0) --warm_pause_depth_;
+            warm_paused_.store(warm_pause_depth_ > 0, std::memory_order_release);
+            wake = warm_pause_depth_ == 0 && !warm_q_.empty() &&
+                   demand_inflight_ == 0 && guess_inflight_ == 0 && guess_q_.empty() &&
+                   warm_inflight_ < max_warm_inflight_;
+        }
+        if (wake) q_cv_.notify_all();
+    }
+    struct WarmPause {
+        ExpertStore* s = nullptr;
+        explicit WarmPause(ExpertStore* st) : s(st) { if (s) s->set_warm_paused(true); }
+        ~WarmPause() { if (s) s->set_warm_paused(false); }
+        WarmPause(const WarmPause&) = delete;
+        WarmPause& operator=(const WarmPause&) = delete;
+    };
+
     size_t preload(const std::vector<std::pair<int, int>>& list, size_t leave, const std::vector<float>* heats = nullptr) {
         std::vector<int> mine;
         {
@@ -668,8 +737,12 @@ public:
         if (sp.guess) {
             counts_.guess_used.fetch_add(1, std::memory_order_relaxed);
             sp.guess = false;
-        } else if (touch) {
-            counts_.hits.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            if (sp.warm) {
+                counts_.warm_used.fetch_add(1, std::memory_order_relaxed);
+                sp.warm = false;
+            }
+            if (touch) counts_.hits.fetch_add(1, std::memory_order_relaxed);
         }
         ++sp.pin;
         if (touch) {
@@ -814,6 +887,7 @@ private:
         int layer = -1, e = -1, pin = 0;
         uint8_t state = kFree;              // (mu_)
         bool guess = false;                 // read on a guess, not asked for since
+        bool warm = false;                  // read by WS3 background warmup (isolated from guess stats)
         uint64_t last_ask = 0;
         int prev = -1, next = -1;           // the policy's order (oldest first): every slot not free
         std::atomic<int> left{0};           // its matrices' reads still to land
@@ -867,6 +941,7 @@ private:
         sp.layer = sp.e = -1;
         sp.pin = 0;
         sp.guess = false;
+        sp.warm = false;
         sp.state = kFree;
         classes_[(size_t) sp.cls].free.push_back(s);
     }
@@ -905,6 +980,7 @@ private:
         sp.e = e;
         sp.pin = pin;
         sp.guess = guess;
+        sp.warm = false;
         sp.last_ask = ++ask_clock_;
         sp.state = kLoading;
         sp.bad.store(false, std::memory_order_relaxed);
@@ -1177,39 +1253,127 @@ private:
         std::vector<char> tried;
         for (;;) {
             Job j;
-            bool is_guess_job = false;
+            int job_kind = 0;   // 0=demand, 1=guess, 2=warm
+            std::pair<int, int> warm_target{-1, -1};
             {
                 std::unique_lock<std::mutex> lk(q_mu_);
-                q_cv_.wait(lk, [&] {
-                    if (quit_ || !demand_q_.empty()) return true;
-                    if (guess_q_.empty()) return false;
-                    return cfg_.max_guess_inflight <= 0 ||
-                           (demand_inflight_ == 0 && guess_inflight_ < cfg_.max_guess_inflight);
-                });
-                if (quit_) break;
+                for (;;) {
+                    const bool can_guess = !guess_q_.empty() &&
+                                           (cfg_.max_guess_inflight <= 0 ||
+                                            (demand_inflight_ == 0 && guess_inflight_ < cfg_.max_guess_inflight));
+                    const bool warm_ready = !warm_q_.empty() && warm_pause_depth_ == 0 && demand_inflight_ == 0 &&
+                                            guess_inflight_ == 0 && guess_q_.empty() && warm_inflight_ < max_warm_inflight_;
+                    if (quit_.load(std::memory_order_acquire) || !demand_q_.empty() || can_guess) break;
+                    if (warm_ready) {
+                        const int64_t la = last_active_ns_.load(std::memory_order_relaxed);
+                        const int64_t el = la > 0 ? (now_ns() - la) : warm_idle_ns_;
+                        if (el >= warm_idle_ns_) break;
+                        const int64_t rem = std::max<int64_t>(1000000LL, warm_idle_ns_ - el);
+                        q_cv_.wait_for(lk, std::chrono::nanoseconds(rem));
+                        continue;
+                    }
+                    q_cv_.wait(lk);
+                }
+                if (quit_.load(std::memory_order_acquire)) break;
                 if (!demand_q_.empty()) {
                     j = demand_q_.front();
                     demand_q_.pop_front();
                     ++demand_inflight_;
-                    is_guess_job = false;
-                } else {
+                    job_kind = 0;
+                } else if (!guess_q_.empty() &&
+                           (cfg_.max_guess_inflight <= 0 ||
+                            (demand_inflight_ == 0 && guess_inflight_ < cfg_.max_guess_inflight))) {
                     j = guess_q_.front();
                     guess_q_.pop_front();
                     ++guess_inflight_;
-                    is_guess_job = true;
+                    job_kind = 1;
+                } else {
+                    warm_target = warm_q_.front();
+                    warm_q_.pop_front();
+                    ++warm_inflight_;
+                    job_kind = 2;
                 }
+            }
+            if (job_kind == 2) {
+                // WS3 lazy background warmup: q_mu_ is UNLOCKED before locking mu_ (strict lock order: mu_ -> q_mu_).
+                Job wj[3];
+                int nj = 0, sid = -1;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    const int wl = warm_target.first, we = warm_target.second;
+                    if (!quit_.load(std::memory_order_acquire) && !warm_paused_.load(std::memory_order_acquire) && covers(wl) &&
+                        we >= 0 && we < geo_[(size_t) wl].n_exp && where_[(size_t) wl][(size_t) we] < 0) {
+                        const int s = take_slot(cls_of_[(size_t) wl], true, /*for_guess=*/true);
+                        if (s >= 0) {
+                            Slot& sp = slots_[(size_t) s];
+                            sp.layer = wl;
+                            sp.e = we;
+                            sp.pin = 0;
+                            sp.guess = false;
+                            sp.warm = true;
+                            sp.last_ask = ++ask_clock_;
+                            sp.state = kLoading;
+                            sp.bad.store(false, std::memory_order_relaxed);
+                            if (heat_[(size_t) wl][(size_t) we] < 1.0f) heat_[(size_t) wl][(size_t) we] = 1.0f;
+                            const Geo& g = geo_[(size_t) wl];
+                            const SClass& sc = classes_[(size_t) sp.cls];
+                            nj = 3;
+                            sp.left.store(3, std::memory_order_release);
+                            where_[(size_t) wl][(size_t) we] = s;
+                            link_back(s);
+                            int64_t total_len = 0;
+                            for (int r = 0; r < 3; ++r) {
+                                const uint64_t off = g.off[r] + (uint64_t) we * g.stride[r];
+                                wj[r] = Job{s, wl, we, r, g.file[r], off, g.bytes[r],
+                                            sp.base + sc.tr[r], false};
+                                total_len += (int64_t) g.bytes[r];
+                            }
+                            counts_.bytes.fetch_add(total_len, std::memory_order_relaxed);
+                            sid = s;
+                        }
+                    }
+                }
+                if (sid >= 0) {
+                    bool all_ok = true;
+                    Slot& sp = slots_[(size_t) sid];
+                    for (int r = 0; r < nj; ++r) {
+                        if (cfg_.before_read) cfg_.before_read(ReadNote{wj[r].layer, wj[r].e, wj[r].r, false, wj[r].dst, wj[r].off, wj[r].len});
+                        const bool ok = read(wj[r], own, tried);
+                        if (!ok) {
+                            all_ok = false;
+                            sp.bad.store(true, std::memory_order_release);
+                        }
+                        if (sp.left.fetch_sub(1, std::memory_order_acq_rel) == 1) landed();
+                    }
+                    if (all_ok) counts_.warm_loaded.fetch_add(1, std::memory_order_relaxed);
+                }
+                bool wake_guess = false, wake_warm = false;
+                {
+                    std::lock_guard<std::mutex> lk(q_mu_);
+                    --warm_inflight_;
+                    wake_guess = cfg_.max_guess_inflight > 0 && !guess_q_.empty() &&
+                                 demand_inflight_ == 0 && guess_inflight_ < cfg_.max_guess_inflight;
+                    wake_warm = !warm_q_.empty() && warm_pause_depth_ == 0 && demand_inflight_ == 0 &&
+                                guess_inflight_ == 0 && guess_q_.empty() && warm_inflight_ < max_warm_inflight_;
+                }
+                if (wake_guess) q_cv_.notify_all();
+                else if (wake_warm) q_cv_.notify_one();
+                continue;
             }
             if (cfg_.before_read) cfg_.before_read(ReadNote{j.layer, j.e, j.r, j.guess, j.dst, j.off, j.len});
             const bool ok = read(j, own, tried);
-            bool wake_guess = false;
+            bool wake_guess = false, wake_warm = false;
             {
                 std::lock_guard<std::mutex> lk(q_mu_);
-                if (is_guess_job) --guess_inflight_;
+                if (job_kind == 1) --guess_inflight_;
                 else --demand_inflight_;
                 wake_guess = cfg_.max_guess_inflight > 0 && !guess_q_.empty() &&
                              demand_inflight_ == 0 && guess_inflight_ < cfg_.max_guess_inflight;
+                wake_warm = !warm_q_.empty() && warm_pause_depth_ == 0 && demand_inflight_ == 0 &&
+                            guess_inflight_ == 0 && guess_q_.empty() && warm_inflight_ < max_warm_inflight_;
             }
             if (wake_guess) q_cv_.notify_all();
+            else if (wake_warm) q_cv_.notify_one();
             Slot& sp = slots_[(size_t) j.slot];
             if (!ok) sp.bad.store(true, std::memory_order_release);
             if (sp.left.fetch_sub(1, std::memory_order_acq_rel) == 1) landed();
@@ -1237,11 +1401,20 @@ private:
     std::atomic<size_t> pending_pin_n_{0};
     std::atomic<size_t> pinned_bytes_{0};
     mutable std::mutex mu_;   // (the slots' bookkeeping; before q_mu_ when both)
-    std::mutex q_mu_;
+    mutable std::mutex q_mu_;
     std::condition_variable q_cv_;
     std::deque<Job> demand_q_, guess_q_;
-    int demand_inflight_ = 0, guess_inflight_ = 0;
-    bool quit_ = false;
+    std::deque<std::pair<int, int>> warm_q_;
+    int demand_inflight_ = 0, guess_inflight_ = 0, warm_inflight_ = 0;
+    int warm_pause_depth_ = 0, max_warm_inflight_ = 1;
+    int64_t warm_idle_ns_ = 25000000LL;
+    std::atomic<int64_t> last_active_ns_{0};
+    std::atomic<bool> warm_paused_{false};
+    static int64_t now_ns() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    std::atomic<bool> quit_{false};
     std::mutex done_mu_;
     std::condition_variable done_cv_;
     uint64_t done_ = 0;

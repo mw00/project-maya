@@ -32,6 +32,7 @@
 #include "ds4_gguf.cuh"       // (--pack-info: the types the kernels take, asked of them)
 #include "ds4_iq.cuh"
 #include "ds4_model.hpp"
+#include "ds4_slot_experts.hpp"
 #include "ds4_packinfo.hpp"
 #include "ds4_watchdog.hpp"
 #include "maya/core/vram_mark.hpp"
@@ -1010,6 +1011,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     }();
     namespace fs = std::filesystem;
     std::filesystem::path slot_dir;
+    const bool slot_experts_on = [] {
+        const char* v = std::getenv("MAYA_DS4_SLOT_EXPERTS");
+        if (v == nullptr || v[0] == '\0') v = std::getenv("DS4_SLOT_EXPERTS");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    const auto slot_exp_geo = m.expert_geometry_fingerprint();
     struct Slot {
         std::vector<int32_t> tokens;
         std::string path;                            // empty: the state is in data (RAM)
@@ -1018,6 +1025,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::vector<int64_t> cks;                     // the positions short of its end it can be taken back at
         std::vector<Pic> pics;                        // the pictures it holds (start, hash; len once it is loaded)
         bool ablated = false;
+        std::vector<std::pair<int, int>> experts;     // WS3: per-conversation non-VRAM expert profile
     };
     std::vector<Slot> slots;
     uint64_t slot_clock = 0, slot_seq = 0;
@@ -1113,6 +1121,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             std::error_code ec;
             std::filesystem::remove(slots[i].path, ec);
             std::filesystem::remove(meta_of(slots[i].path), ec);
+            std::filesystem::remove(maya::ds4::slot_experts_path(slots[i].path), ec);
         }
         slots.erase(slots.begin() + (long) i);
     };
@@ -1191,6 +1200,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             std::fprintf(stderr, "ds4 slots: writing %s failed\n", path.c_str());
             return false;
         }
+        if (slot_experts_on && !s.experts.empty() && slot_exp_geo.first > 0 && slot_exp_geo.second > 0)
+            maya::ds4::slot_experts_write(maya::ds4::slot_experts_path(path), slot_exp_geo.first, slot_exp_geo.second, s.experts);
         s.path = path;
         s.bytes = s.data->size();
         s.data.reset();
@@ -1222,7 +1233,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (slots[i].ablated == cur_abl && slots[i].tokens.size() <= t.size() &&
                 std::equal(slots[i].tokens.begin(), slots[i].tokens.end(), t.begin()))
                 slot_drop(i);
-        slots.push_back({t, "", bytes, ++slot_clock, nullptr, m.check_positions(), {}, cur_abl});
+        slots.push_back({t, "", bytes, ++slot_clock, nullptr, m.check_positions(), {}, cur_abl,
+                         slot_experts_on ? m.export_seq_experts() : std::vector<std::pair<int, int>>{}});
         slots.back().data = buf;
         slots.back().pics.clear();
         for (const auto& k : marks)
@@ -1345,6 +1357,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             std::error_code ec;
             fs::last_write_time(meta_of(slots[best].path), fs::file_time_type::clock::now(), ec);
         }
+        if (slot_experts_on) {
+            m.seed_seq_experts(slots[best].experts);
+            m.warm_hint_experts(slots[best].experts);
+        }
         char msg[256];
         std::string part;
         if (!whole) part = " at token " + std::to_string(len) + " of " + std::to_string(whole_len);
@@ -1461,6 +1477,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 std::vector<int64_t> cks;
                 std::vector<Pic> pics;
                 bool ablated;
+                std::vector<std::pair<int, int>> experts;
                 fs::file_time_type t;
             };
             std::vector<Found> found;
@@ -1470,27 +1487,40 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 if (fn.rfind("slot-", 0) != 0) continue;
                 const bool is_bin = fn.size() > 9 && fn.compare(fn.size() - 4, 4, ".bin") == 0;
                 const bool is_meta = fn.size() > 10 && fn.compare(fn.size() - 5, 5, ".meta") == 0;
-                if (!is_bin && !is_meta) {   // a .tmp an interrupted write left
+                const bool is_exp = fn.size() > 13 && fn.compare(fn.size() - 8, 8, ".experts") == 0;
+                if (!is_bin && !is_meta && !is_exp) {   // a .tmp an interrupted write left
                     std::filesystem::remove(de.path(), ec);
                     continue;
                 }
-                if (!is_meta) continue;      // a .bin is judged by its .meta
+                if (!is_meta) continue;      // a .bin or .experts is judged by its .meta
                 const std::string bin = p.substr(0, p.size() - 5) + ".bin";
-                Found fd{bin, {}, 0, {}, {}, false, fs::last_write_time(de.path(), ec)};
+                const std::string exp_p = maya::ds4::slot_experts_path(bin);
+                Found fd{bin, {}, 0, {}, {}, false, {}, fs::last_write_time(de.path(), ec)};
                 const uint64_t have = fs::exists(bin, ec) ? (uint64_t) fs::file_size(bin, ec) : 0;
                 if (meta_read(p, fd.toks, fd.bytes, fd.cks, fd.pics, fd.ablated) && have == fd.bytes && fd.bytes > 0 &&
-                    slot_age_days(p) <= slot_days)
+                    slot_age_days(p) <= slot_days) {
+                    if (slot_experts_on && slot_exp_geo.first > 0 && slot_exp_geo.second > 0 && fs::exists(exp_p, ec)) {
+                        if (!maya::ds4::slot_experts_read(exp_p, slot_exp_geo.first, slot_exp_geo.second, fd.experts)) {
+                            fd.experts.clear();
+                            std::filesystem::remove(exp_p, ec);
+                        }
+                    }
                     found.push_back(std::move(fd));
-                else {
+                } else {
                     ++refused;
                     std::filesystem::remove(p, ec);
                     std::filesystem::remove(bin, ec);
+                    std::filesystem::remove(exp_p, ec);
                 }
             }
-            for (const auto& de : std::filesystem::directory_iterator(slot_dir, ec)) {   // a .bin without its .meta
+            for (const auto& de : std::filesystem::directory_iterator(slot_dir, ec)) {   // a .bin or .experts without its .meta
                 const std::string p = de.path().string(), fn = de.path().filename().string();
-                if (fn.rfind("slot-", 0) == 0 && fn.size() > 9 && fn.compare(fn.size() - 4, 4, ".bin") == 0 &&
-                    !fs::exists(meta_of(p), ec))
+                if (fn.rfind("slot-", 0) != 0) continue;
+                const bool is_bin = fn.size() > 9 && fn.compare(fn.size() - 4, 4, ".bin") == 0;
+                const bool is_exp = fn.size() > 13 && fn.compare(fn.size() - 8, 8, ".experts") == 0;
+                if (is_bin && !fs::exists(meta_of(p), ec))
+                    std::filesystem::remove(de.path(), ec);
+                else if (is_exp && !fs::exists(p.substr(0, p.size() - 8) + ".meta", ec))
                     std::filesystem::remove(de.path(), ec);
             }
             std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.t < b.t; });
@@ -1498,7 +1528,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             for (auto& fd : found) {
                 total += fd.bytes;
                 slots.push_back({std::move(fd.toks), fd.bin, fd.bytes, ++slot_clock, nullptr, std::move(fd.cks),
-                                 std::move(fd.pics), fd.ablated});
+                                 std::move(fd.pics), fd.ablated, std::move(fd.experts)});
             }
             std::string msg = "folder " + slot_dir.string() + ": " + std::to_string(slots.size()) +
                               " conversation(s) kept from earlier runs (" + gb(total) + ")";

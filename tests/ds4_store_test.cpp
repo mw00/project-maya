@@ -19,6 +19,8 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <thread>
 #include <cstring>
 #include <functional>
 #include <mutex>
@@ -757,6 +759,293 @@ void test_pin_and_runtime_drain(const Model& m) {
 
 }  // namespace
 
+
+// WS3: Test demand > guess > warm priority, lazy warm_q_ non-blocking shrink, sp.warm counter isolation,
+// WarmPause RAII, and multi-threaded AB-BA lock-order stress (begin + guess + shrink + warm_hint + WarmPause).
+static void test_ws3_warm_queue_and_lock_order() {
+    namespace fs = std::filesystem;
+    const fs::path tmp = fs::temp_directory_path() / "ds4_store_ws3_test_tmp";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    const std::string fp = (tmp / "ws3_exp.bin").string();
+    const int NL = 4, NE = 32;
+    const size_t stride = 4096;
+    {
+        std::vector<uint8_t> blob((size_t) NL * (size_t) NE * stride, 0x3C);
+        std::FILE* f = std::fopen(fp.c_str(), "wb");
+        EXPECT(f != nullptr);
+        std::fwrite(blob.data(), 1, blob.size(), f);
+        std::fclose(f);
+    }
+    std::vector<ExpertStore::Geo> geo((size_t) NL);
+    for (int l = 0; l < NL; ++l) {
+        geo[(size_t) l].n_exp = NE;
+        for (int r = 0; r < 3; ++r) {
+            geo[(size_t) l].file[r] = 0;
+            geo[(size_t) l].off[r] = (uint64_t) l * (uint64_t) NE * stride + (uint64_t) r * 1024;
+            geo[(size_t) l].stride[r] = stride;
+            geo[(size_t) l].bytes[r] = 1024;
+        }
+    }
+    const size_t sb = ExpertStore::slot_layout(geo);
+    os::fd_t fd = os::open_par(fp);
+    EXPECT(fd != os::kBadFd);
+
+    // Part A: Lazy allocation + counter isolation + WarmPause + shrink non-blocking
+    {
+        std::atomic<uint64_t> fake_avail{(uint64_t) 16 << 30};
+        ExpertStore::Cfg cfg;
+        cfg.budget = 24 * sb;
+        cfg.chunk_slots = 4;
+        cfg.readers = 2;
+        cfg.policy = ExpertStore::kHyp;
+        cfg.floor = (size_t) 4 << 30;
+        cfg.grow_room = (size_t) 4 << 30;
+        cfg.ram_avail = [&] { return fake_avail.load(); };
+        cfg.warm_idle_ms = 0;
+        ExpertStore st;
+        std::string err;
+        ExpertStore::Files fl; fl.buf = {fd}; fl.paths = {fp};
+        EXPECT(st.init(cfg, geo, fl, err));
+
+        st.set_warm_paused(true);
+        std::vector<std::pair<int, int>> hints;
+        for (int l = 0; l < NL; ++l)
+            for (int e = 0; e < 25; ++e) hints.push_back({l, e});
+        st.warm_hint(hints);
+        EXPECT(st.warm_pending() > 0);
+        EXPECT(st.slots_now() == 0);   // lazy: zero eager slot allocation!
+
+        st.set_warm_paused(false);
+        for (int tries = 0; tries < 500 && st.counts().warm_loaded.load() < 4; ++tries)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        EXPECT(st.counts().warm_loaded.load() >= 4);
+        EXPECT(st.counts().guess_used.load() == 0);
+        EXPECT(st.counts().guess_wasted.load() == 0);
+
+        int hit_e = -1;
+        for (int e = 0; e < 25 && hit_e < 0; ++e)
+            if (st.has(0, e)) hit_e = e;
+        EXPECT(hit_e >= 0);
+        const int64_t hits_before = st.counts().hits.load();
+        const int64_t wu_before = st.counts().warm_used.load();
+        ExpertStore::Hold h;
+        st.begin(0, &hit_e, 1, h);
+        std::vector<int> out;
+        while (st.next(h, out, true)) {}
+        st.release(h);
+        EXPECT(st.counts().warm_used.load() == wu_before + 1);
+        EXPECT(st.counts().hits.load() == hits_before + 1);
+        EXPECT(st.counts().guess_used.load() == 0);
+
+        {
+            ExpertStore::WarmPause wp(&st);
+            fake_avail.store((uint64_t) 1 << 30);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            const size_t before_slots = st.slots_now();
+            st.watch();
+            EXPECT(st.slots_now() < before_slots || before_slots == 0);
+        }
+    }
+
+    // Part B: Strict demand > guess > warm priority on 1 reader
+    {
+        std::mutex om;
+        std::vector<int> order_e;
+        std::atomic<bool> gate{false};
+        ExpertStore::Cfg cfg;
+        cfg.budget = 24 * sb;
+        cfg.chunk_slots = 8;
+        cfg.readers = 1;
+        cfg.max_guess_inflight = 1;
+        cfg.warm_idle_ms = 0;
+        cfg.policy = ExpertStore::kLru;
+        cfg.before_read = [&](const ExpertStore::ReadNote& rn) {
+            if (rn.e == 0 && rn.r == 0) {
+                while (!gate.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (rn.r == 0) {
+                std::lock_guard<std::mutex> lk(om);
+                order_e.push_back(rn.e);
+            }
+        };
+        ExpertStore st;
+        std::string err;
+        ExpertStore::Files fl; fl.buf = {fd}; fl.paths = {fp};
+        EXPECT(st.init(cfg, geo, fl, err));
+        // Pin reader on expert 0
+        int e0 = 0;
+        ExpertStore::Hold h0;
+        st.begin(0, &e0, 1, h0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        // Enqueue warm(3), guess(2), demand(1) while reader is blocked on e0
+        st.warm_hint({{0, 3}});
+        st.guess(0, 2);
+        int e1 = 1;
+        ExpertStore::Hold h1;
+        st.begin(0, &e1, 1, h1);
+        gate.store(true, std::memory_order_release);
+        std::vector<int> out;
+        while (st.next(h0, out, true)) {}
+        st.release(h0);
+        while (st.next(h1, out, true)) {}
+        st.release(h1);
+        for (int tries = 0; tries < 500; ++tries) {
+            {
+                std::lock_guard<std::mutex> lk(om);
+                if (order_e.size() >= 4) break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::lock_guard<std::mutex> lk(om);
+        EXPECT(order_e.size() >= 4);
+        if (order_e.size() >= 4) {
+            EXPECT(order_e[0] == 0);
+            EXPECT(order_e[1] == 1);   // demand before guess
+            EXPECT(order_e[2] == 2);   // guess before warm
+            EXPECT(order_e[3] == 3);   // warm last
+        }
+    }
+
+    // Part C: Multi-threaded lock-order stress test (begin + guess + watch/shrink + warm_hint + WarmPause)
+    {
+        std::atomic<uint64_t> fake_avail{(uint64_t) 16 << 30};
+        ExpertStore::Cfg cfg;
+        cfg.budget = 20 * sb;
+        cfg.chunk_slots = 4;
+        cfg.readers = 4;
+        cfg.max_guess_inflight = 2;
+        cfg.warm_idle_ms = 0;
+        cfg.policy = ExpertStore::kHyp;
+        cfg.floor = (size_t) 4 << 30;
+        cfg.grow_room = (size_t) 4 << 30;
+        cfg.ram_avail = [&] { return fake_avail.load(); };
+        ExpertStore st;
+        std::string err;
+        ExpertStore::Files fl; fl.buf = {fd}; fl.paths = {fp};
+        EXPECT(st.init(cfg, geo, fl, err));
+
+        std::atomic<bool> stop_stress{false};
+        std::thread t_demand([&] {
+            for (int iter = 0; iter < 500; ++iter) {
+                const int l = iter % NL;
+                int es[3] = {(iter * 3) % NE, (iter * 3 + 1) % NE, (iter * 3 + 2) % NE};
+                ExpertStore::Hold h;
+                st.begin(l, es, 3, h);
+                st.guess((l + 1) % NL, (iter * 5) % NE);
+                std::vector<int> out;
+                while (st.next(h, out, true)) {}
+                st.release(h);
+                if ((iter & 7) == 0) st.cancel_stale(l);
+            }
+            stop_stress.store(true);
+        });
+        std::thread t_warm([&] {
+            std::vector<std::pair<int, int>> hl;
+            for (int l = 0; l < NL; ++l)
+                for (int e = 0; e < 16; ++e) hl.push_back({l, e});
+            int k = 0;
+            while (!stop_stress.load()) {
+                st.warm_hint(hl);
+                if ((++k & 3) == 0) {
+                    ExpertStore::WarmPause wp(&st);
+                    std::this_thread::yield();
+                }
+            }
+        });
+        std::thread t_shrink([&] {
+            int k = 0;
+            while (!stop_stress.load()) {
+                fake_avail.store((++k & 1) ? ((uint64_t) 1 << 30) : ((uint64_t) 16 << 30));
+                st.watch();
+                std::this_thread::yield();
+            }
+        });
+        t_demand.join();
+        t_warm.join();
+        t_shrink.join();
+        EXPECT(st.counts().failed.load() == 0);
+    }
+
+    // Part D: Idle quiescence gate (warm_idle_ms = 40 ms prevents mid-decode NVMe head-of-line blocking)
+    {
+        ExpertStore::Cfg cfg;
+        cfg.budget = 24 * sb;
+        cfg.chunk_slots = 4;
+        cfg.readers = 2;
+        cfg.warm_idle_ms = 40;
+        cfg.policy = ExpertStore::kHyp;
+        ExpertStore st;
+        std::string err;
+        ExpertStore::Files fl; fl.buf = {fd}; fl.paths = {fp};
+        EXPECT(st.init(cfg, geo, fl, err));
+        int e0 = 0;
+        ExpertStore::Hold h;
+        st.begin(0, &e0, 1, h);
+        std::vector<int> out;
+        while (st.next(h, out, true)) {}
+        st.release(h);
+        st.warm_hint({{0, 5}, {0, 6}});
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        EXPECT(st.counts().warm_loaded.load() == 0);   // must NOT fire while recently active (<40 ms)
+        for (int tries = 0; tries < 200 && st.counts().warm_loaded.load() < 2; ++tries)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        EXPECT(st.counts().warm_loaded.load() == 2);   // fires automatically once idle >= 40 ms
+    }
+
+    // Part E (BLOCKING-2 regression): GGUF (!exl3_blob) warm read on a non-4096-aligned EOF-adjacent expert
+    {
+        const std::string fp_eof = (tmp / "ws3_gguf_unaligned_eof.bin").string();
+        // 3 matrices x 1024 B starting at off 32 (GGUF 32-byte alignment), total file size = 32 + 3*1024 = 3104 B (< 4096!)
+        const size_t fsz = 32 + 3 * 1024;
+        std::vector<uint8_t> raw(fsz);
+        for (size_t i = 0; i < fsz; ++i) raw[i] = (uint8_t) ((i * 37 + 11) & 0xFF);
+        {
+            std::FILE* f = std::fopen(fp_eof.c_str(), "wb");
+            EXPECT(f != nullptr);
+            std::fwrite(raw.data(), 1, raw.size(), f);
+            std::fclose(f);
+        }
+        std::vector<ExpertStore::Geo> g_eof(1);
+        g_eof[0].n_exp = 1;
+        for (int r = 0; r < 3; ++r) {
+            g_eof[0].file[r] = 0;
+            g_eof[0].off[r] = 32 + (uint64_t) r * 1024;
+            g_eof[0].stride[r] = 3072;
+            g_eof[0].bytes[r] = 1024;
+        }
+        os::fd_t fd_eof = os::open_par(fp_eof);
+        EXPECT(fd_eof != os::kBadFd);
+        ExpertStore::Cfg cfg;
+        cfg.budget = 4 * ExpertStore::slot_layout(g_eof);
+        cfg.chunk_slots = 2;
+        cfg.readers = 1;
+        cfg.warm_idle_ms = 0;
+        cfg.unbuffered = true;
+        ExpertStore st;
+        std::string err;
+        ExpertStore::Files fl; fl.buf = {fd_eof}; fl.paths = {fp_eof};
+        EXPECT(st.init(cfg, g_eof, fl, err));
+        st.warm_hint({{0, 0}});
+        for (int tries = 0; tries < 500 && st.counts().warm_loaded.load() < 1; ++tries)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        EXPECT(st.counts().warm_loaded.load() == 1);
+        EXPECT(st.counts().failed.load() == 0);
+        int sid = st.acquire(0, 0, true);
+        EXPECT(sid >= 0);
+        if (sid >= 0) {
+            for (int r = 0; r < 3; ++r)
+                EXPECT(std::memcmp(st.mat_of(sid, r), raw.data() + 32 + r * 1024, 1024) == 0);
+            st.unpin(sid);
+        }
+        os::close_fd(fd_eof);
+    }
+
+    os::close_fd(fd);
+    fs::remove_all(tmp, ec);
+}
+
 int main(int argc, char** argv) {
     const std::string dir = argc > 1 ? argv[1] : ".";
     Model m;
@@ -853,6 +1142,7 @@ int main(int argc, char** argv) {
     test_put(m);
     test_size_classes(dir);
     test_pin_and_runtime_drain(m);
+    test_ws3_warm_queue_and_lock_order();
     if (failures == 0) std::fprintf(stderr, "ds4_store_test: ALL OK\n");
     else std::fprintf(stderr, "ds4_store_test: %d FAILED\n", failures);
     return failures == 0 ? 0 : 1;
