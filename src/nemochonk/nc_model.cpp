@@ -478,6 +478,10 @@ void model::release_file_mappings() {
     if (mtp_file_) { mtp_file_->unmap_files(); }
 }
 
+void model::release_file_mappings_background(uint64_t piece, std::function<void()> done) {
+    gguf_model_file::unmap_files_background({file_.get(), mtp_file_.get()}, piece, std::move(done));
+}
+
 bool model::has_file_mappings() const {
     return (file_ && file_->is_mapped()) || (mtp_file_ && mtp_file_->is_mapped());
 }

@@ -174,6 +174,8 @@ class model {
     gguf_model_file &       file() { return *file_; }
     const gguf_model_file * mtp_file() const { return mtp_file_.get(); }
     void                    release_file_mappings();
+    // release_file_mappings() with the munmap on a background thread (gguf_model_file::unmap_files_background)
+    void                    release_file_mappings_background(uint64_t piece, std::function<void()> done);
     bool                    has_file_mappings() const;
     bool                    has_mtp() const { return mtp_ok_; }
     const std::string &     mtp_note() const { return mtp_note_; }

@@ -3567,3 +3567,16 @@ the bytes are identical. These settings share one copy and make the pinned buffe
 | `MAYA_NC_KV_HOST_SHARED` | `0` | `1`: one pinned host K/V copy per layer and conversation, written by every TP GPU (identical bytes) and read by all; host RAM for K/V drops to 1/N. |
 | `MAYA_NC_KV_HOST_CHECK` | `0` | `1` (with per-GPU copies): compare the copies every GPU wrote after each append - the premise of the shared copy; run once on new hardware. |
 | `MAYA_NC_HOST_ALLOC` | unset (`cudaHostAlloc` one buffer after another) | `fast`: pinned host K/V buffers made with mmap (huge pages where possible), first-touched on many threads and registered in one call. |
+
+## NemoChonk Nano: faster start and slot-file restore
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_UPLOAD_THREADS` | on with `--tp` | Under `--tp` the weights upload with one thread per GPU (each with its own pinned staging buffer; the weights land where one thread puts them). `0`: one thread, GPU after GPU. |
+| `MAYA_NC_PREFAULT` | `0` | `<threads>`: fault the model file in on that many threads while the GPUs are set up (`min(16, cores / 2)` is a good value). |
+| `MAYA_NC_UNMAP_BG` | `0` | `1`: unmap the model file in the background after the upload, so READY does not wait for it. |
+| `MAYA_NC_SEQ_PREALLOC_BG` | `1` | With `MAYA_NC_SEQ_PREALLOC=1` and `--parallel` above 1: READY after the first conversation's state; the rest are made while idle. `0`: all before READY. |
+| `MAYA_NC_SLOT_CHECK_AT_LOAD` | `0` | `1`: check every kept conversation in the slot file at start (as before); unset, each is checked when it is taken back (a bad one is refused then and the request reads from 0). |
+
+Always: the slot file is read through a mapping and its CRC-32 is computed slice-by-8 (the same CRC value), and the
+startup log has one line per phase with the time since the process started.

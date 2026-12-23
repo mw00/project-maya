@@ -6,6 +6,7 @@
 #include "nc_serve.h"
 
 #include "nc_convo.h"
+#include "nc_startup.h"
 #include "nc_mmproj.h"
 #include "nc_sampler.h"
 #include "nc_vision.h"
@@ -1409,6 +1410,8 @@ struct serve_session::impl {
         uint64_t         used    = 0;       // when this slot was last used
     };
     int                                 n_par = 1;  // conversations at once (1: the path above)
+    size_t                              prealloc_next = 0;  // the next slot whose state is made while idle
+                                                            // (MAYA_NC_SEQ_PREALLOC_BG); slots.size(): none left
     size_t                              il_next = 0;  // prefill interleave: the next reading conversation
     std::vector<std::unique_ptr<mslot>> slots;
     uint64_t                            use_clock = 0;
@@ -3079,6 +3082,19 @@ struct serve_session::impl {
                 if (ch->is_ended()) {
                     return out_broken ? 1 : 0;
                 }
+                if (prealloc_next > 0 && prealloc_next < slots.size()) {   // idle: make the next state
+                    const size_t          i = prealloc_next++;
+                    const clk::time_point t = clk::now();
+                    try {
+                        slots[i]->cv->seq();
+                        say(strf("maya-nemochonk: conversation state %zu made while idle in %s ms", i,
+                                 num(ms_between(t, clk::now()), 1).c_str()));
+                    } catch (const std::exception & e) {
+                        say(std::string("maya-nemochonk: conversation state not made while idle (made on first "
+                                        "use): ") + one_line(e.what()));
+                    }
+                    continue;   // a request that came meanwhile is read first
+                }
                 channel::item w;
                 if (!ch->pop(w)) {
                     return out_broken ? 1 : 0;
@@ -3125,24 +3141,41 @@ int serve_session::run() {
     } else {
         P.cv.load();
     }
-    // MAYA_NC_SEQ_PREALLOC=1 (opt-in): every conversation's sequence made before READY (unset: on first use),
+    nc::startup_phase("saved conversations restored (slot file)");
+    // every conversation's sequence made before READY (MAYA_NC_SEQ_PREALLOC, default 1; 0 = on first use),
     // so a first request does not wait for its state (pinned host KV) to be allocated. After the file's restore,
     // which makes the sequences it fills; a sequence made here is kept by every later clear (convo::drop clears it).
     {
         const char * pe = std::getenv("MAYA_NC_SEQ_PREALLOC");
         if (pe != nullptr && std::string(pe) == "1") {
             const clk::time_point t = clk::now();
+            // with several conversations, only the first state before READY; the rest are made by the worker
+            // while it is idle (one at a time, between waits), or on first use by a request that comes sooner
+            // (MAYA_NC_SEQ_PREALLOC_BG=0: all of them before READY, as before)
+            const char * bg = std::getenv("MAYA_NC_SEQ_PREALLOC_BG");
+            const bool   in_bg = P.n_par > 1 && !(bg != nullptr && std::string(bg) == "0");
             try {
+                int made = 1;
                 if (P.n_par > 1) {
-                    for (auto & sp : P.slots) {
-                        sp->cv->seq();
+                    if (in_bg) {
+                        P.slots[0]->cv->seq();
+                        P.prealloc_next = 1;
+                    } else {
+                        for (auto & sp : P.slots) {
+                            sp->cv->seq();
+                        }
+                        P.prealloc_next = P.slots.size();
+                        made = P.n_par;
                     }
                 } else {
                     P.cv.seq();
                 }
-                P.say(strf("maya-nemochonk: %d conversation state(s) allocated before READY in %s ms "
-                           "(MAYA_NC_SEQ_PREALLOC=1)", std::max(1, P.n_par),
-                           num(ms_between(t, clk::now()), 1).c_str()));
+                P.say(strf("maya-nemochonk: %d conversation state(s) allocated before READY in %s ms%s "
+                           "(MAYA_NC_SEQ_PREALLOC=0: on first use)", made,
+                           num(ms_between(t, clk::now()), 1).c_str(),
+                           in_bg ? strf("; %d more made while idle after READY (MAYA_NC_SEQ_PREALLOC_BG=0: all before)",
+                                        P.n_par - 1).c_str() : ""));
+                nc::startup_phase("conversation states preallocated");
             } catch (const std::exception & e) {
                 P.say(std::string("maya-nemochonk: conversation states not allocated before READY (made on first "
                                   "use): ") + one_line(e.what()));
@@ -3157,6 +3190,7 @@ int serve_session::run() {
         s += l + "\n";
     }
     s += serve_ready_line(P.be, P.opt) + "\n";
+    nc::startup_phase("READY");
     P.emit(s);
     if (P.out_broken) {
         return 1;

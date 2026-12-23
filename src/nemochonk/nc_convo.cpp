@@ -13,6 +13,14 @@
 #include <fstream>
 #include <system_error>
 #include <utility>
+#include <cstdlib>
+#include <string>
+#include <vector>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace nc {
 
@@ -103,24 +111,88 @@ struct reader {
     }
 };
 
+// the kept conversations' file, mapped read-only (Linux) or read into memory
+struct file_view {
+    std::vector<uint8_t> mem;
+    const uint8_t *      map   = nullptr;
+    size_t               bytes = 0;
+    file_view() = default;
+    file_view(const file_view &) = delete;
+    file_view & operator=(const file_view &) = delete;
+    ~file_view() {
+#if defined(__linux__)
+        if (map != nullptr) { munmap(const_cast<uint8_t *>(map), bytes); }
+#endif
+    }
+    bool open(const std::filesystem::path & p, size_t size) {
+        bytes = size;
+#if defined(__linux__)
+        if (size > 0) {
+            const int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                void * m = mmap(nullptr, size, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0);
+                ::close(fd);
+                if (m != MAP_FAILED) {
+                    (void) madvise(m, size, MADV_SEQUENTIAL);
+                    map = static_cast<const uint8_t *>(m);
+                    return true;
+                }
+            }
+        }
+#endif
+        mem.resize(size);
+        std::ifstream f(p, std::ios::binary);
+        f.read((char *) mem.data(), (std::streamsize) mem.size());
+        return (bool) f;
+    }
+    const uint8_t * data() const { return map != nullptr ? map : mem.data(); }
+};
+
+bool slot_check_at_load() {
+    static const bool on = [] {
+        const char * e = std::getenv("MAYA_NC_SLOT_CHECK_AT_LOAD");
+        return e != nullptr && std::string(e) == "1";
+    }();
+    return on;
+}
+
 }  // namespace
 
+// slice-by-8 (the same CRC-32, IEEE 802.3, as the byte-at-a-time table: files written before still
+// read; about 5x faster)
 uint32_t crc32_of(const uint8_t * data, size_t n, uint32_t crc) {
-    static uint32_t table[256];
+    static uint32_t T[8][256];
     static bool     made = [] {
         for (uint32_t i = 0; i < 256; ++i) {
             uint32_t c = i;
             for (int k = 0; k < 8; ++k) {
                 c = (c & 1u) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
             }
-            table[i] = c;
+            T[0][i] = c;
+        }
+        for (uint32_t i = 0; i < 256; ++i) {
+            for (int k = 1; k < 8; ++k) {
+                T[k][i] = (T[k - 1][i] >> 8) ^ T[0][T[k - 1][i] & 0xFFu];
+            }
         }
         return true;
     }();
     (void) made;
     crc = ~crc;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    while (n >= 8) {
+        uint32_t a, b;
+        std::memcpy(&a, data, 4);
+        std::memcpy(&b, data + 4, 4);
+        a ^= crc;
+        crc = T[7][a & 0xFFu] ^ T[6][(a >> 8) & 0xFFu] ^ T[5][(a >> 16) & 0xFFu] ^ T[4][a >> 24] ^
+              T[3][b & 0xFFu] ^ T[2][(b >> 8) & 0xFFu] ^ T[1][(b >> 16) & 0xFFu] ^ T[0][b >> 24];
+        data += 8;
+        n -= 8;
+    }
+#endif
     for (size_t i = 0; i < n; ++i) {
-        crc = table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+        crc = T[0][(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
     }
     return ~crc;
 }
@@ -467,9 +539,10 @@ struct convo::impl {
             live_pics = filter_pics_before(c.pics, (int64_t) live.size());
             for (const kept_point & k : c.pts) {
                 const restore_point rp = be.rp_read(k.bytes.data(), k.bytes.size());
-                if (rp.pos > (int64_t) live.size()) {
+                if (rp.pos > (int64_t) live.size() || rp.pos != k.pos) {   // load no longer checks the position
                     be.rp_free(rp.id);
-                    throw error("a restore point past its conversation");
+                    throw error(rp.pos != k.pos ? "a restore point at another position"
+                                                : "a restore point past its conversation");
                 }
                 add_point(rp, k.root);
             }
@@ -870,16 +943,14 @@ struct convo::impl {
             say("maya-nemochonk: slots: " + o.file + " is not read (its size is unknown or over the cap)");
             return;
         }
-        std::vector<uint8_t> buf((size_t) size);
-        {
-            std::ifstream f(p, std::ios::binary);
-            f.read((char *) buf.data(), (std::streamsize) buf.size());
-            if (!f) {
-                say("maya-nemochonk: slots: could not read " + o.file);
-                return;
-            }
+        // the file is mapped (read once, in place) where it can be; read into memory otherwise
+        file_view fv;
+        if (!fv.open(p, (size_t) size)) {
+            say("maya-nemochonk: slots: could not read " + o.file);
+            return;
         }
-        reader   r{buf.data(), buf.size()};
+        const uint8_t * buf_data = fv.data();
+        reader          r{buf_data, (size_t) size};
         uint32_t n_rec = 0;
         try {
             const uint8_t * magic = r.take(4);
@@ -892,8 +963,8 @@ struct convo::impl {
             const uint32_t kl  = r.u32();
             const uint8_t * kp = r.take(kl);
             n_rec              = r.u32();
-            const size_t   hn  = (size_t) (r.p - buf.data());
-            if (r.u32() != crc32_of(buf.data(), hn)) {
+            const size_t   hn  = (size_t) (r.p - buf_data);
+            if (r.u32() != crc32_of(buf_data, hn)) {
                 throw error("its header is damaged");
             }
             if (std::string((const char *) kp, kl) != o.key) {
@@ -955,18 +1026,23 @@ struct convo::impl {
                 if (q.left != 0) {
                     throw error("bytes past its end");
                 }
-                // what the backend says of the bytes (it checks the model, the geometry and every length)
-                be.seq_read(get_seq(), c.state.data(), c.state.size());
-                const int64_t got = be.seq_len(seq);
-                be.seq_clear(seq);
-                if (got != (int64_t) nh) {
-                    throw error("its state and its history differ in length");
-                }
-                for (const kept_point & k : c.pts) {
-                    const restore_point rp = be.rp_read(k.bytes.data(), k.bytes.size());
-                    be.rp_free(rp.id);
-                    if (rp.pos != k.pos) {
-                        throw error("a restore point at another position");
+                // what the backend says of the bytes (it checks the model, the geometry and every length): 0016 -
+                // when the conversation is taken back (take_back checks the same and refuses it then; the request
+                // reads from 0), not here, so a start does not read every kept state into the GPUs and out again.
+                // MAYA_NC_SLOT_CHECK_AT_LOAD=1: here, as before.
+                if (slot_check_at_load()) {
+                    be.seq_read(get_seq(), c.state.data(), c.state.size());
+                    const int64_t got = be.seq_len(seq);
+                    be.seq_clear(seq);
+                    if (got != (int64_t) nh) {
+                        throw error("its state and its history differ in length");
+                    }
+                    for (const kept_point & k : c.pts) {
+                        const restore_point rp = be.rp_read(k.bytes.data(), k.bytes.size());
+                        be.rp_free(rp.id);
+                        if (rp.pos != k.pos) {
+                            throw error("a restore point at another position");
+                        }
                     }
                 }
             } catch (const std::exception & e) {
