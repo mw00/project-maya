@@ -921,6 +921,9 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
         };
         // this layer's scratch claims (word 1 stays sticky): all slots free, or the group's half (words 8 / 9 hold the
         // claim words that leave a group only its own slots free)
+        const bool dskip_on = il != mtp_il_ && il >= F->disk_skip_layer;
+        const int dskip_from = dskip_on ? F->disk_skip_from : 8;
+        const float dskip_w = dskip_on ? F->disk_skip_w : 0.0f;
         unsigned int* scr = W.scr + (gid == 1 ? 2 : 0);
         const bool fetch_batch_env = win_fetch_batch_env();
         const bool fetch_overlap_env = win_fetch_overlap_env();
@@ -997,7 +1000,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                                   g.norm_w != 0, il, W.x + (size_t) t * E, E, mt, W.sh_g + (size_t) t * FFs,
                                   W.sh_u + (size_t) t * FFs, g.swiglu_shexp, FFs, (uint8_t*) W.sh_hq + (size_t) t * W.sh_hq_s, s,
                                   nullptr, nullptr, 0, nullptr, ah_bias, 0, keep, lane ? win_plan : 0ull, promote_min, 0, 0, t,
-                                  scr, t0 + T, 8, 0.0f, 0.0f, 0, true,
+                                  scr, t0 + T, dskip_from, dskip_w, 0.0f, 0, true,
                                   g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp,
                                   gf::win_scratch_slots());   // glm-dsa L1-4 (B5.1)
                     ++F->expected;
@@ -1023,7 +1026,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                               g.norm_w != 0, il, W.x + (size_t) t * E, E, mt, W.sh_g + (size_t) t * FFs,
                               W.sh_u + (size_t) t * FFs, g.swiglu_shexp, FFs, (uint8_t*) W.sh_hq + (size_t) t * W.sh_hq_s, s,
                               nullptr, nullptr, 0, nullptr, ah_bias, 0, keep, lane ? win_plan : 0ull, promote_min, 0, 0, t,
-                              scr, t0 + T, 8, 0.0f, 0.0f, 0, true,
+                              scr, t0 + T, dskip_from, dskip_w, 0.0f, 0, true,
                               g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp,
                               gf::win_scratch_slots());   // glm-dsa L1-4 (B5.1)
                 ++F->expected;
@@ -1229,6 +1232,9 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
         err = "glm window: a staggered group on the token-by-token path";
         return false;
     }
+    const bool dskip_on = il != mtp_il_ && il >= F->disk_skip_layer;
+    const int dskip_from = dskip_on ? F->disk_skip_from : 8;
+    const float dskip_w = dskip_on ? F->disk_skip_w : 0.0f;
     for (int t = t0; t < t0 + T; ++t) {
         const float* x = W.x + (size_t) t * E;
         const void* xq = (const uint8_t*) W.xq + (size_t) t * W.xq_s;
@@ -1236,7 +1242,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
         gf::moe_route(W.rlog + (size_t) t * g.n_expert, Ly.router_bias, g.n_expert, g.n_exp_used, g.w_scale,
                       g.norm_w != 0, il, x, E, md, W.sh_g + (size_t) t * FFs, W.sh_u + (size_t) t * FFs,
                       g.swiglu_shexp, FFs, F->sh_hq, s, nullptr, nullptr, 0, nullptr, ah_bias, 0, keep,
-                      lane ? F->cpu_plan : 0ull, promote_min, 0, 0, 0, nullptr, 0, 8, 0.0f, 0.0f, 0, true,
+                      lane ? F->cpu_plan : 0ull, promote_min, 0, 0, 0, nullptr, 0, dskip_from, dskip_w, 0.0f, 0, true,
                       g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp);   // glm-dsa L1-4 (B5.1)
         ++F->expected;
         if (!F->all_resident && !F->all_vram_or_helper) {
