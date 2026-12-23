@@ -1770,6 +1770,12 @@ class StrataEngine:
             return getattr(self._tls, "progress", None)
         return self.progress
 
+    def own_prefill_tok_s(self):
+        """This thread's prompt-read rate (tokens/s) from its own PP lines, or None."""
+        if self.multi:
+            return getattr(self._tls, "prefill_tok_s_mean", None)
+        return self.prefill_tok_s_mean
+
     def _parse_done(self, line):
         f = line.split()
         self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
@@ -2241,6 +2247,7 @@ class StrataEngine:
             self._routes[rid] = q
         self._tls.rid = rid
         self._tls.progress = None                       # (own_progress: this request's, from its own PP lines)
+        self._tls.prefill_tok_s_mean = None             # (own_prefill_tok_s: this request's, from its own PP lines)
         self.progress = None
         self.prefill_tok_s_mean = None
         keys = self.sampling_keys(sampling or {}) + f" rid={rid}"
@@ -2325,7 +2332,7 @@ class StrataEngine:
                         self.progress = self._tls.progress = (int(f[2]), int(f[3]),
                                                               int(f[6]) if len(f) >= 7 and f[6].isdigit() else 0,
                                                               float(f[4]) if len(f) >= 5 else 0.0)
-                        self.prefill_tok_s_mean = float(f[5]) if len(f) >= 6 else None
+                        self.prefill_tok_s_mean = self._tls.prefill_tok_s_mean = float(f[5]) if len(f) >= 6 else None
                     if cancel.is_set():
                         return
                     yield None
@@ -3540,6 +3547,7 @@ class RequestStat:
         self.arrived = None                             # when its request came in (it may wait in line a while)
         self.holding = False                            # it has the engine now (False: queued for its turn, or a slice)
         self.progress = None                            # its prompt read (read, total, reused, ms) - its own PP lines
+        self.prefill_tok_s_mean = None                  # its prompt-read rate (tokens/s) - its own PP lines
         self.base = None                                # (time, generated) at the window's start: the rate counts from it
         self.samples = collections.deque(maxlen=4096)   # the samples inside the window, oldest first
 
@@ -4596,17 +4604,20 @@ class Service:
         utils = [g.get("util") for g in now.get("gpus") or []] or [now.get("gpu_util")]
         return any(isinstance(u, (int, float)) and u > STALL_GPU_BUSY for u in utils)
 
+    def _tok_s_locked(self, now):
+        """status_lock held: aggregate decode tok/s over RATE_WINDOW_S across decoding requests, updating peak."""
+        if not self.status.get("busy"):
+            return 0.0
+        rate = sum(r.tok_s(now) for r in self.current_requests)
+        n = sum((r.samples[-1] if r.samples else r.base or (0, 0))[1] for r in self.current_requests)
+        self._note_peak(rate, n, now)
+        return rate
+
     def _tok_s(self):
         """tok/s over the last RATE_WINDOW_S seconds, summed over the requests decoding now.  0.0 while none is.
         Every reading is also the Monitor's live Decode figure, so one above the peak decode becomes the peak."""
         with self.status_lock:
-            if not self.status.get("busy"):
-                return 0.0
-            now = time.time()
-            rate = sum(r.tok_s(now) for r in self.current_requests)
-            n = sum((r.samples[-1] if r.samples else r.base or (0, 0))[1] for r in self.current_requests)
-            self._note_peak(rate, n, now)
-            return rate
+            return self._tok_s_locked(time.time())
 
     def _note_peak(self, tok_s, tokens, when):
         """The Monitor's peak decode (status_lock held): the highest decode rate it has shown - a running answer's live
@@ -4616,26 +4627,62 @@ class Service:
         if tok_s > 0 and tokens >= PEAK_MIN_TOKENS and (peak is None or tok_s > peak["tok_s"]):
             self.totals["peak_decode"] = {"tok_s": tok_s, "tokens": tokens, "time": when}
 
+    def _tok_s_mean_locked(self, now):
+        if not self.status.get("busy"):
+            return 0.0
+        r = self.latest_request if self.latest_request in self.current_requests else None
+        if r is None and self.current_requests:
+            r = next((x for x in reversed(self.live_requests) if x in self.current_requests),
+                     next(iter(self.current_requests)))
+        if r is None or r.first_token is None:
+            return 0.0
+        return r.generated / max(RATE_MIN_SPAN_S, now - r.first_token)
+
     def _tok_s_mean(self):
         """The whole-request mean since the first token (the old formula), kept so the two can be compared."""
         with self.status_lock:
-            s = dict(self.status)
-            r = self.latest_request if self.latest_request in self.current_requests else None
-        if not s.get("busy") or r is None:
-            return 0.0
-        return r.generated / max(RATE_MIN_SPAN_S, time.time() - r.first_token)
+            return self._tok_s_mean_locked(time.time())
+
+    def _sync_latest_locked(self):
+        """status_lock held: keep latest_request and summary status on a still-active request when one ends or yields."""
+        if self.latest_request is not None and self.latest_request.holding and self.latest_request in self.live_requests:
+            return
+        nxt = next((r for r in reversed(self.live_requests) if r.holding), None)
+        self.latest_request = nxt
+        if nxt is not None:
+            self.status.update(phase=nxt.phase, prompt_tokens=nxt.prompt_tokens, generated=nxt.generated,
+                               started=nxt.started if nxt.started is not None else self.status.get("started"),
+                               max_tokens=nxt.max_tokens)
+
+    def _prefill_tok_s_mean_locked(self):
+        """status_lock held: (aggregate reading rate, any_reading).  Sums active readers' per-request rates and drops
+        to (0.0, False) once nothing is reading so a finished reader never lingers while another request writes."""
+        if not self.status.get("busy"):
+            return 0.0, False
+        reading = [r for r in self.live_requests if r.holding and r.first_token is None]
+        if reading:
+            rates = [r.prefill_tok_s_mean for r in reading if r.prefill_tok_s_mean is not None]
+            if rates:
+                return float(sum(rates)), True
+            return getattr(self.engine, "prefill_tok_s_mean", None), True
+        if not self.live_requests and self.latest_request not in self.current_requests:
+            return getattr(self.engine, "prefill_tok_s_mean", None), True
+        return 0.0, False
 
     def _prefill_tok_s_mean(self):
         """Engine-reported mean over newly read tokens, excluding the cached prefix."""
         with self.status_lock:
-            reading = self.status.get("busy") and self.latest_request not in self.current_requests
-        return getattr(self.engine, "prefill_tok_s_mean", None) if reading else 0.0
+            return self._prefill_tok_s_mean_locked()[0]
 
     def metrics(self, all_requests=False) -> dict:
         """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
         the hardware (with a minute of history per series)."""
-        rate = self._tok_s()                            # (first: a live rate above the peak is the peak in `totals`)
+        # Single consistent snapshot under status_lock (including per-request sliding-window rate updates).
         with self.status_lock:
+            now = time.time()
+            rate = self._tok_s_locked(now)              # (first: a live rate above the peak is the peak in `totals`)
+            mean_rate = self._tok_s_mean_locked(now)
+            prefill_rate, any_reading = self._prefill_tok_s_mean_locked()
             s = dict(self.status)
             hist = list(self.history)
             totals = dict(self.totals)
@@ -4643,9 +4690,11 @@ class Service:
             active = self.active
             writing = len(self.current_requests)        # (of the active ones, those past their prompt)
             spec_off = bool(self.current_requests) and all(r.spec_off for r in self.current_requests)
-            live_reqs = list(self.live_requests)        # (every request in the server now: queued, reading or writing)
-        now = time.time()
-        progress = getattr(self.engine, "progress", None)
+            live_rows = [self._live_request(r, now) for r in self.live_requests]
+            latest_progress = (self.latest_request.progress
+                               if self.latest_request is not None and self.latest_request.holding else None)
+            reload = dict(self.reload) if self.reload else None
+        progress = latest_progress if latest_progress is not None else getattr(self.engine, "progress", None)
         # generating while any answer is being written, not only while the latest request is: with --parallel the
         # requests come and go, and the single status used to switch between them (reading, writing, reading...)
         if s.get("busy"):
@@ -4660,8 +4709,8 @@ class Service:
                 "max_tokens": s.get("max_tokens") if s.get("busy") else None,
                 "elapsed_s": round(now - s["started"], 1) if s.get("busy") and s.get("started") else None,
                 "tok_s": round(rate, 1) if state == "generating" else None,
-                "tok_s_mean": round(self._tok_s_mean(), 1) if state == "generating" else None,
-                "prefill_tok_s_mean": getattr(self.engine, "prefill_tok_s_mean", None) if s.get("busy") else None,
+                "tok_s_mean": round(mean_rate, 1) if state == "generating" else None,
+                "prefill_tok_s_mean": prefill_rate if any_reading else None,
                 "tok_s_window_s": RATE_WINDOW_S if state == "generating" else None}
         if state == "reading" and progress:
             live["prompt_read"], live["prompt_total"] = progress[0], progress[1]
@@ -4670,7 +4719,7 @@ class Service:
         # one entry per request in the server now (the Monitor's bars): each its own state - reading its prompt,
         # generating (with its phase) or queued for its turn - and its own figures; the single fields above follow the
         # latest request and switch between conversations when several answer at once
-        live["requests"] = [self._live_request(r, now) for r in live_reqs]
+        live["requests"] = live_rows
         engine = {"model": self.model, "model_label": self.model_label, "max_context": self.engine.max_context,
                   "images": self.vision is not None,
                   **dict(getattr(self.engine, "info", {}) or {}), "maya_version": MAYA_VERSION,
@@ -4681,8 +4730,6 @@ class Service:
             engine["parallel"] = getattr(self.engine, "multi", 0) or 1
         # the drafters on (empty: drafting is off): the Monitor's Speculation says "off", or the draft acceptance
         engine["speculation"] = speculation_modes(engine, lookup=self.lookup)
-        with self.status_lock:
-            reload = dict(self.reload) if self.reload else None
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         # the GLM engine's expert tiers (STAT lines): the latest reading and the recent series for the sparklines
         tiers = None
@@ -4718,6 +4765,7 @@ class Service:
         return {"id": r.id, "state": state, "phase": r.phase, "prompt_tokens": r.prompt_tokens,
                 "prompt_read": pr[0] if pr else None, "prompt_total": pr[1] if pr else None,
                 "prompt_reused": pr[2] if pr else None,
+                "prefill_tok_s_mean": r.prefill_tok_s_mean,
                 "generated": r.generated, "max_tokens": r.max_tokens,
                 "elapsed_s": round(now - since, 1) if since else None,
                 "tok_s": round(r.tok_s(now), 1) if state == "generating" else None}
@@ -5922,6 +5970,7 @@ class Service:
                 hold[1] = False
                 self.status["busy"] = self.active > 0
                 self.status["queued"] += 1
+                self._sync_latest_locked()
             waiting = self.fifo.waiting()
             place = self.fifo.yield_place(units=1)      # in line, and the place free, in one step: behind whoever waits now
             hold[0] = False
@@ -6309,8 +6358,15 @@ class Service:
                             last_print = self._progress(last_print, stat=stat)
                             own = getattr(self.engine, "own_progress", None)   # this request's (multi: not the latest
                             pr = own() if callable(own) else getattr(self.engine, "progress", None)   # of any)
-                            if pr:
-                                stat.progress = pr          # (this request's own prompt read: its Monitor bar)
+                            own_pre = getattr(self.engine, "own_prefill_tok_s", None)
+                            p_rate = (own_pre() if callable(own_pre)
+                                      else getattr(self.engine, "prefill_tok_s_mean", None))
+                            if pr or p_rate is not None:
+                                with self.status_lock:
+                                    if pr:
+                                        stat.progress = pr          # (this request's own prompt read: its Monitor bar)
+                                    if p_rate is not None:
+                                        stat.prefill_tok_s_mean = p_rate
                             yield "ping", ({"total": pr[1], "cache": pr[2], "processed": pr[0],
                                             "time_ms": round(pr[3])} if pr and len(pr) >= 4 else None)
                             continue
@@ -6726,6 +6782,7 @@ class Service:
                     hold[1] = False
                     self.active -= 1
                 self.status["busy"] = self.active > 0
+                self._sync_latest_locked()
             if book is not None and self.savings is not None:
                 self.savings.add(*book[:3], who=book[3])
         was = parser.state

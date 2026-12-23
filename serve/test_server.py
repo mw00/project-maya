@@ -1798,6 +1798,137 @@ class LiveRateBursts(unittest.TestCase):
             pass
         self.assertEqual(svc.live_requests, [])
 
+    def test_metrics_takes_live_request_snapshot_under_status_lock(self):
+        """#2066 concurrency fix: RequestStat.tok_s (which mutates the sliding window) must only be called while
+        Service.status_lock is held during metrics()."""
+        import collections
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.status.update(busy=True)
+        r = RequestStat()
+        r.holding, r.arrived, r.started, r.first_token = True, 100.0, 100.0, 100.5
+        r.prompt_tokens, r.max_tokens, r.generated, r.phase = 64, 256, 40, "answering"
+        r.samples = collections.deque([(101.0, 10), (103.0, 40)])
+        svc.live_requests, svc.current_requests, svc.active, svc.latest_request = [r], {r}, 1, r
+        locked_states = []
+        orig_tok_s = RequestStat.tok_s
+
+        def spy(self_stat, now):
+            locked_states.append(svc.status_lock.locked())
+            return orig_tok_s(self_stat, now)
+
+        RequestStat.tok_s = spy
+        try:
+            live = svc.metrics()["live"]
+        finally:
+            RequestStat.tok_s = orig_tok_s
+        self.assertTrue(locked_states, "RequestStat.tok_s was not invoked during metrics()")
+        self.assertTrue(all(locked_states), f"RequestStat.tok_s called without status_lock: {locked_states}")
+        self.assertEqual(len(live["requests"]), 1)
+        self.assertEqual(live["requests"][0]["state"], "generating")
+
+    def test_overlap_prefill_sum_and_summary_when_newer_request_ends(self):
+        """#2066 summary/history fix: two concurrent readers sum their prefill rates, and when a newer request finishes
+        while an older one is still writing, summary prompt_tokens follows the remaining request and prefill/history
+        rate drops to None/0.0 (never stuck on the finished reader)."""
+        class OverlapEngine(MockEngine):
+            multi = 2
+
+            def __init__(self):
+                super().__init__(ByteTokenizer(), "OK", max_context=CTX)
+                self.tls = threading.local()
+                self.prefill_tok_s_mean = 0.0
+                self.arrived = {n: threading.Event() for n in (20, 40, 60)}
+                self.release = {n: threading.Event() for n in self.arrived}
+                self.reading = {n: threading.Event() for n in self.arrived}
+                self.writing = {n: threading.Event() for n in self.arrived}
+
+            def own_progress(self):
+                return self.tls.progress
+
+            def own_prefill_tok_s(self):
+                return self.tls.rate
+
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                n = len(ids)
+                self.tls.progress = self.progress = (n // 2, n, n // 5, 20.0)
+                self.tls.rate = self.prefill_tok_s_mean = float(n * 10)
+                yield None
+                self.arrived[n].set()
+                if not self.reading[n].wait(5):
+                    raise RuntimeError("Read timeout")
+                if cancel.is_set():
+                    return
+                yield from self.script[:1]
+                self.writing[n].set()
+                if not self.release[n].wait(5):
+                    raise RuntimeError("Write timeout")
+                if not cancel.is_set():
+                    yield from self.script[1:]
+
+        eng = OverlapEngine()
+        svc = Service(eng, eng.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.fifo.set_capacity(2)
+        cancels = {n: threading.Event() for n in eng.arrived}
+        outputs = {}
+
+        def run(n):
+            results = list(svc.run([1] * n, False, [], 32, {"loop_guard": False}, cancels[n]))
+            outputs[n] = [v["finish"] for k, v in results if k == "done"]
+
+        th = {n: threading.Thread(target=run, args=(n,), daemon=True) for n in eng.arrived}
+        for n in (20, 40):
+            th[n].start()
+            self.assertTrue(eng.arrived[n].wait(2))
+        live = svc.metrics()["live"]
+        self.assertEqual(live["state"], "reading")
+        self.assertEqual(live["prefill_tok_s_mean"], 600.0)
+        self.assertEqual(svc._prefill_tok_s_mean(), 600.0)
+
+        eng.reading[20].set()
+        self.assertTrue(eng.writing[20].wait(2))
+        th[60].start()
+        deadline = time.monotonic() + 2
+        while svc.fifo.waiting() == 0 and time.monotonic() < deadline:
+            time.sleep(0.001)
+        self.assertGreater(svc.fifo.waiting(), 0)
+        live = svc.metrics()["live"]
+        self.assertEqual((live["state"], live["active"], live["queued"]), ("generating", 2, 1))
+        self.assertEqual(live["prefill_tok_s_mean"], 400.0)
+        self.assertEqual(svc._prefill_tok_s_mean(), 400.0)
+        self.assertEqual(len(live["requests"]), 3)
+
+        cancels[40].set()
+        eng.reading[40].set()
+        th[40].join(2)
+        self.assertTrue(eng.arrived[60].wait(2))
+        live = svc.metrics()["live"]
+        self.assertEqual(live["prefill_tok_s_mean"], 600.0)
+        self.assertEqual(svc._prefill_tok_s_mean(), 600.0)
+
+        eng.reading[60].set()
+        self.assertTrue(eng.writing[60].wait(2))
+        live = svc.metrics()["live"]
+        self.assertIsNone(live["prefill_tok_s_mean"])
+        self.assertEqual(svc._prefill_tok_s_mean(), 0.0)
+
+        # Newer request 60 finishes while older request 20 is still writing: summary follows 20, prefill stays off
+        eng.release[60].set()
+        th[60].join(2)
+        live = svc.metrics()["live"]
+        self.assertEqual((live["state"], live["active"], live["prompt_tokens"]), ("generating", 1, 20))
+        self.assertIsNone(live["prefill_tok_s_mean"])
+        self.assertEqual(svc._prefill_tok_s_mean(), 0.0)
+        self.assertEqual([r["prompt_tokens"] for r in live["requests"]], [20])
+
+        eng.release[20].set()
+        th[20].join(2)
+        live = svc.metrics()["live"]
+        self.assertEqual((live["state"], live["active"], live["requests"]), ("idle", 0, []))
+        self.assertIsNone(live["prefill_tok_s_mean"])
+        self.assertEqual(svc._prefill_tok_s_mean(), 0.0)
+        self.assertEqual(outputs, {20: ["stop"], 40: ["cancel"], 60: ["stop"]})
+
     def test_no_rate_once_a_request_has_left(self):
         tok = ByteTokenizer()
         svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
