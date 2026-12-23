@@ -355,11 +355,13 @@ export function memoryTopology(m = {}) {
 
 function Tiers({t, eng, hw, gpuMap}) {
   const hy4 = !!(eng && eng.engine_kind === "hy4");
-  // (Hy4-Flash: where its experts live is its start's placement (INFO experts / vram_slots) - shown from the start, before
+  const q4Gpu = !!(eng && eng.engine_kind === "qwen4moe" && !qwen4moeOnCpu(eng) && +eng.experts > 0 &&
+                   (eng.vram_slots != null || eng.expert_slots != null || eng.ram_slots != null));
+  // (Hy4-Flash and GPU Qwen4: where their experts live is known at the start from INFO - shown from the start, before
   //  an answer's readings; the others' from their STAT lines)
-  if (!(t && t.now) && !(hy4 && +eng.experts > 0)) return null;
+  if (!(t && t.now) && !(hy4 && +eng.experts > 0) && !q4Gpu) return null;
   // (STAT lines with no expert tiers - an engine's drafting figures alone: nothing to show here)
-  if (!hy4 && t.now.vram_used == null && t.now.ram_used == null) return null;
+  if (!hy4 && !q4Gpu && t.now.vram_used == null && t.now.ram_used == null) return null;
   const ds4 = !!(eng && eng.engine_kind === "ds4");
   const set = tierSet(eng);
   const n = (t && t.now) || {}, h = (t && t.history) || {};
@@ -395,7 +397,7 @@ function Tiers({t, eng, hw, gpuMap}) {
   const pc = (x) => (100 * x) / total;
   return html`<section class=${`card${stale ? " is-stale" : ""}`} aria-label="Where the experts live">
     <div class="card__head"><span class="card__title">${helper ? "Primary cache and RAM backing" : "Where the experts live"}</span>
-      <span class="card__sub">${age == null ? (hy4 ? `${fmt(total)} routed experts · no answer yet` : "")
+      <span class="card__sub">${age == null ? ((hy4 || q4Gpu) ? `${fmt(total)} routed experts · no answer yet` : "")
         : stale ? `last reading ${ago(age)} ago, from the last answer` : `live · ${fmt(total)} routed experts`}</span></div>
     <div class="tierbar" role="img" aria-label=${hy4 ? `${fmt(pc(vu), 0)}% of the experts in VRAM, ${fmt(pc(ru), 0)}% in RAM, computed on the CPU`
       : `${fmt(pc(vu), 0)}% of the experts in ${vramLabel}, ${fmt(pc(ru), 0)}% in ${ramLabel}, ${fmt(pc(disk), 0)}% on the SSD only`}>
@@ -404,8 +406,8 @@ function Tiers({t, eng, hw, gpuMap}) {
     ${hy4 ? html`<div class="legend">
       <span><i class="sw sw--vram"></i>VRAM <b class="num">${fmt(vu)}</b></span>
       <span><i class="sw sw--ram"></i>RAM, computed on the CPU <b class="num">${fmt(ru)}</b></span></div>` : html`<div class="legend">
-      <span><i class="sw sw--vram"></i>${vramLabel} <b class="num">${fmt(vu)} · ${fmt(vramGb, 1)} GB</b></span>
-      <span><i class="sw sw--ram"></i>${ramLabel} <b class="num">${fmt(ru)} · ${fmt(ramGb, 1)} GB</b></span>
+      <span><i class="sw sw--vram"></i>${vramLabel} <b class="num">${fmt(vu)}${vramGb == null ? "" : ` · ${fmt(vramGb, 1)} GB`}</b></span>
+      <span><i class="sw sw--ram"></i>${ramLabel} <b class="num">${fmt(ru)}${ramGb == null ? "" : ` · ${fmt(ramGb, 1)} GB`}</b></span>
       <span><i class="sw sw--disk"></i>SSD only <b class="num">${fmt(disk)}${diskGb == null ? "" : ` · ${fmt(diskGb, 1)} GB`}</b></span></div>`}
     <div class=${`tiles${set.length === 4 ? " tiles--4" : ""}`}>
       ${set.map((x) => {
@@ -454,14 +456,18 @@ export const gpuName = (g) => {
   const short = raw.replace(/^NVIDIA /, "").replace(/^GeForce /, "").replace(/^AMD /, "").replace(/^Radeon (?=[A-Za-z])/, "");
   return short || raw;
 };
-export function gpuRestLabel(m) {
+export function gpuRestLabel(m, g = null) {
+  const gname = String((g && g.name) || "");
+  if (/\b(AMD|Radeon)\b/i.test(gname)) return "HIP and the rest";
+  if (/\bIntel\b/i.test(gname)) return "SYCL and the rest";
+  if (/\b(NVIDIA|GeForce|RTX|GTX|Tesla|Quadro|A100|H100|H200|B200|L40|V100)\b/i.test(gname)) return "CUDA and the rest";
   const be = String(((m || {}).hardware_static || {}).gpu_backend || ((m || {}).engine || {}).backend || "").toLowerCase();
   if (be === "hip" || be === "amd") return "HIP and the rest";
   if (be === "intel" || be === "sycl") return "SYCL and the rest";
   if (be === "cuda" || be === "nvidia") return "CUDA and the rest";
   const name = String(((m || {}).hardware_static || {}).gpu_name || "");
-  if (/\b(AMD|Radeon)\b/i.test(name)) return "HIP and the rest";
-  if (/\bIntel\b/i.test(name)) return "SYCL and the rest";
+  if (/\b(AMD|Radeon)\b/i.test(name) && !/\b(NVIDIA|GeForce|RTX)\b/i.test(name)) return "HIP and the rest";
+  if (/\bIntel\b/i.test(name) && !/\b(NVIDIA|GeForce|RTX)\b/i.test(name)) return "SYCL and the rest";
   return "CUDA and the rest";
 }
 export function gpuLinkLabel(r) {
@@ -568,10 +574,9 @@ function GpuMap({m}) {
   }
   if (!map || !map.length) return null;
   const eng = m.engine || {}, live = m.live || {}, one = map.length === 1, fold = !one && !plain;
-  const restLabel = gpuRestLabel(m);
   const byIndex = Object.fromEntries(reads.map((r) => [String(r.index), r]));
   const rows = map.map((g) => ({g, key: gpuKey(g), read: one ? null : byIndex[String(g.index)],
-                                segs: plain ? [{key: "used", label: "In use", bytes: g.parts.used}, {key: "free", label: "Free", bytes: g.free}] : gpuSegs(g, eng, restLabel)}));
+                                segs: plain ? [{key: "used", label: "In use", bytes: g.parts.used}, {key: "free", label: "Free", bytes: g.free}] : gpuSegs(g, eng, gpuRestLabel(m, g))}));
   const isOpen = (r) => !plain && (one || r.key === open);
   const sum = (f) => map.reduce((a, g) => a + (f(g) || 0), 0);
   const total = sum((g) => g.total), used = sum((g) => g.total - (g.free || 0));
@@ -579,6 +584,7 @@ function GpuMap({m}) {
   // the key: each part's GB over all the GPUs
   const tot = {}, label = {};
   for (const r of rows) for (const s of r.segs) { tot[s.key] = (tot[s.key] || 0) + s.bytes; label[s.key] = s.label; }
+  if (new Set(rows.map((r) => gpuRestLabel(m, r.g))).size > 1) label.rest = "Driver and the rest";
   // what is happening now: a prompt borrows the pools' tails, the vision encoder GPU 0's
   const vis = map.find((g) => g.vision_lent);
   const lentNow = reading ? sum((g) => !g.vision_lent && g.borrow > 0 && (g.parts || {}).pool > 0 ? Math.min(g.borrow, g.parts.pool) : 0) : 0;

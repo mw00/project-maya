@@ -152,7 +152,7 @@ class FakeServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
 
-def fake_handler(with_metrics: bool, seen: list):
+def fake_handler(with_metrics: bool, seen: list, stream_error=None):
     class H(http.server.BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -184,6 +184,9 @@ def fake_handler(with_metrics: bool, seen: list):
             for i in range(n):
                 c = {"choices": [{"index": 0, "delta": {"content": "x"}, "finish_reason": None}]}
                 self.wfile.write(f"data: {json.dumps(c)}\n\n".encode())
+                if stream_error is not None:
+                    self.wfile.write(f"data: {json.dumps(stream_error)}\n\ndata: [DONE]\n\n".encode())
+                    return
             last = {"choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
                     "usage": {"prompt_tokens": 1000, "completion_tokens": n,
                               "prompt_tokens_details": {"cached_tokens": 400}},
@@ -193,9 +196,9 @@ def fake_handler(with_metrics: bool, seen: list):
 
 
 class RunTest(unittest.TestCase):
-    def go(self, with_metrics):
+    def go(self, with_metrics, stream_error=None):
         seen = []
-        srv = FakeServer(("127.0.0.1", 0), fake_handler(with_metrics, seen))
+        srv = FakeServer(("127.0.0.1", 0), fake_handler(with_metrics, seen, stream_error))
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
             with tempfile.TemporaryDirectory() as d:
@@ -228,6 +231,15 @@ class RunTest(unittest.TestCase):
         self.assertEqual(r["max_context"], int(0.8 * 65536))
         asked = sorted(b2["max_tokens"] for b2 in seen)              # every answer wrote what it asked for
         self.assertEqual(sorted(q["output_tokens"] for q in r["requests"]), asked)
+
+    def test_error_after_first_token_is_not_a_completed_turn(self):
+        event = {"error": {"type": "server_error", "message": "engine stopped"}}
+        rc, r, _ = self.go(with_metrics=False, stream_error=event)
+        self.assertEqual(rc, 1)
+        self.assertGreaterEqual(r["summary"]["errors"], 2)
+        self.assertEqual(r["summary"]["requests"], 0)
+        self.assertIsNone(r["summary"]["latency_median"])
+        self.assertIn("engine stopped", r["requests"][0]["error"])
 
     def test_run_without_metrics_is_client_side_only(self):
         rc, r, _ = self.go(with_metrics=False)

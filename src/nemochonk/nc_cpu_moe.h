@@ -6,6 +6,7 @@
 
 #include "nc_threads.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -38,6 +39,98 @@ int mxfp4_lane_wave_rows(int rows_per_node, int ne, int pool_threads, int unit, 
 
 // Measures real cold-RAM streaming MXFP4 expert throughput (GB/s) on the given worker pool(s) (~3-6 ms).
 double mxfp4_cpu_probe_gbps(thread_pool * const * pools, int n_pools, int L, int Fx);
+
+// Hardware-calibrated cost model for T >= 128 hybrid prefill staging (measured once at load
+// time and frozen for the entire session so repeated uncached prefills and plain/MTP runs
+// always select the exact same GPU/CPU expert split):
+//   Legacy serial model (gpu_wmma_us_per_exp <= 0):
+//     t_gpu(k)        = k * gpu_us_per_exp
+//   Deep-ring overlap model (gpu_wmma_us_per_exp > 0):
+//     hs_u            = prefill_early ? (T * head_us_per_tok) : 0
+//     dma_wall(k)     = (k <= ring_experts) ? k * t_dma
+//                                           : max(hs_u, ring_experts * t_dma) + (k - ring_experts) * t_dma
+//     t_gpu(k)        = max(hs_u + k * t_wmma, dma_wall(k) + min(k, batch_experts) * t_wmma)
+//   CPU side:
+//     t_cpu(rem_e, p) = rem_e * cpu_us_per_exp + p * cpu_us_per_pair
+struct PrefillStageCost {
+    double gpu_us_per_exp      = 0.0;
+    double cpu_us_per_exp      = 0.0;
+    double cpu_us_per_pair     = 0.0;
+    double gpu_wmma_us_per_exp = 0.0;
+    double head_us_per_tok     = 0.0;
+    int    ring_experts        = 0;
+    int    batch_experts       = 8;
+};
+
+// Fits two-term CPU prefill cost (per-expert weight streaming + per-pair compute) from two
+// measured load-time probe batches over n_exp distinct RAM experts with c_lo < c_hi pairs.
+// Falls back cleanly to a pure per-pair rate if probe timing is flat or noisy.
+inline void fit_prefill_cpu_cost(int n_exp, int c_lo, double t_lo_us, int c_hi, double t_hi_us,
+                                 double & out_cpu_us_per_exp, double & out_cpu_us_per_pair) {
+    out_cpu_us_per_exp  = 0.0;
+    out_cpu_us_per_pair = 0.5;
+    if (n_exp <= 0 || c_hi <= 0 || t_hi_us <= 0.0) { return; }
+    if (c_lo > 0 && c_hi > c_lo && t_lo_us > 0.0 && t_hi_us > t_lo_us) {
+        const double slope = (t_hi_us - t_lo_us) / (double) (c_hi - c_lo);
+        const double intercept_per_exp = (t_lo_us - (double) c_lo * slope) / (double) n_exp;
+        if (intercept_per_exp >= 0.0) {
+            out_cpu_us_per_exp  = intercept_per_exp;
+            out_cpu_us_per_pair = std::max(0.25, slope);
+            return;
+        }
+    }
+    out_cpu_us_per_exp  = 0.0;
+    out_cpu_us_per_pair = std::max(0.25, t_hi_us / (double) c_hi);
+}
+
+// Pure deterministic split solver: given active RAM expert pair counts sorted descending
+// (desc_counts[0..n_ram-1]), returns how many heaviest RAM experts k to stage to GPU WMMA
+// to minimize max(t_gpu(k), t_cpu(n_ram - k, total_pairs - staged_pairs)).
+// Returns 0 if staging fewer than min_batch experts is optimal.
+inline int pick_prefill_stage_count(const int32_t * desc_counts, int n_ram, int min_batch,
+                                    const PrefillStageCost & cost,
+                                    bool prefill_early = false, int T = 0) {
+    if (!desc_counts || n_ram < min_batch || min_batch <= 0) { return 0; }
+    int64_t total_pairs = 0;
+    for (int i = 0; i < n_ram; ++i) { total_pairs += desc_counts[i]; }
+    if (total_pairs <= 0) { return 0; }
+    const double gpu_u  = std::max(50.0, cost.gpu_us_per_exp);
+    const double cpu_e  = std::max(0.0,  cost.cpu_us_per_exp);
+    const double cpu_p  = std::max(0.25, cost.cpu_us_per_pair);
+    const bool use_ring = (cost.gpu_wmma_us_per_exp > 0.0);
+    const double t_wmma = use_ring ? std::max(30.0, cost.gpu_wmma_us_per_exp) : 0.0;
+    const double hs_u   = (use_ring && prefill_early && T > 0 && cost.head_us_per_tok > 0.0)
+                              ? ((double) T * cost.head_us_per_tok)
+                              : 0.0;
+    const int ring_e    = std::max(1, cost.ring_experts);
+    const int bat_e     = std::max(1, cost.batch_experts);
+    int best_k = 0;
+    double best_t = std::max(hs_u, (double) n_ram * cpu_e + (double) total_pairs * cpu_p);
+    int64_t staged_p = 0;
+    for (int idx = 0; idx < n_ram; ++idx) {
+        staged_p += desc_counts[idx];
+        const int k = idx + 1;
+        const int rem_e = n_ram - k;
+        double t_gpu = 0.0;
+        if (use_ring) {
+            const double dma_wall = (k <= ring_e)
+                ? ((double) k * gpu_u)
+                : (std::max(hs_u, (double) ring_e * gpu_u) + (double) (k - ring_e) * gpu_u);
+            const double tail_w = (double) std::min(k, bat_e) * t_wmma;
+            t_gpu = std::max(hs_u + (double) k * t_wmma, dma_wall + tail_w);
+        } else {
+            t_gpu = (double) k * gpu_u;
+        }
+        const double t_cpu = (double) rem_e * cpu_e + (double) (total_pairs - staged_p) * cpu_p;
+        const double t_mx  = std::max(t_gpu, t_cpu);
+        if (t_mx < best_t) {
+            best_t = t_mx;
+            best_k = k;
+        }
+        if (t_gpu > t_cpu) { break; }
+    }
+    return (best_k >= min_batch) ? best_k : 0;
+}
 
 // Runs a batch of RAM-resident MXFP4 routed experts on CPU:
 //   out_routed[t, :] = sum_{(u, p) with pair_toks[p] == t}

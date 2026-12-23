@@ -74,7 +74,7 @@ QWEN4MOE_NOT_YET = {"parallel": "Answers at once: Qwen4-35B-A3B answers one requ
                               "yet)"}
 # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): its GGUF read in place with --model, text only, one answer at a time
 NEMOCHONK_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
-NEMOCHONK_KV = ("f16", "q8")
+NEMOCHONK_KV = ("auto", "f16", "q8")
 NEMOCHONK_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "reserve_gb", "prefill_chunk", "cpu_threads")
 NEMOCHONK_OFF = {"parallel": 1, "images": False}
 NEMOCHONK_NOT_YET = {"parallel": "Answers at once: NemoChonk answers one request at a time for now",
@@ -223,7 +223,7 @@ IK2_SMALL_GPU_HINT = ("Inkling 2 Small runs on one GPU or more, up to 8 (the fir
 def ik2_max_gpus(cfg: dict) -> int:
     """The most GPUs the Models page offers an Inkling 2 config: two (Inkling-2-Mini); Inkling-2-Small: as many as its
     engine takes on NVIDIA here (tools/ik2_fit.max_gpus), two at least."""
-    if ik2_size(cfg) == "mini":
+    if not ik2_size(cfg).startswith("small"):   # (Inkling-2-Mini, its GGUF or an EXL3 pack)
         return 2
     return max(2, IK2F.max_gpus("cuda", os.name == "nt", "small")) if cfg.get("backend") != "hip" else 2
 
@@ -651,7 +651,7 @@ def mm3_pack_has(cfg: dict, key: str) -> bool:
 # Mac engine) and maya-qwen4moe (Qwen4-35B-A3B).  Qwen (CYBER-FROST) has none; without a direction file the dashboard
 # shows no switch.  maya-qwen4moe projects on each of its backends - the CPU, CUDA, HIP and SYCL (a config's "intel");
 # a backend outside that list is offered neither the switch nor the flags (the engine would refuse --ablate there).
-ABLATE_FAMILIES = ("deepseek", "minimax", "glm", "ik2", "qwen4moe")
+ABLATE_FAMILIES = ("deepseek", "minimax", "glm", "ik2", "qwen4moe", "nemochonk")
 # and the backends it projects on (a config's "backend"; Intel Arc's is "intel", its engine flag --backend sycl)
 QWEN4MOE_ABLATE_BACKENDS = ("cpu", "cuda", "hip", "intel", "sycl")
 # a model repo's direction file (phase 2: fitted and shipped by us): <Model>-refusal-direction.gguf - a control vector
@@ -734,7 +734,7 @@ def _choices(cfg: dict) -> dict:
         #  the engine says; Intel: plain decoding for now, as GLM's and Inkling's there)
         mtp = qwen4moe_has_mtp(cfg) is not False and cfg.get("backend") != "intel"
         return {"draft": ["auto", "mtp", "none"] if mtp else ["none"], "images": qwen4moe_pictures(cfg),
-                "kv": list(QWEN4MOE_KV)}
+                "kv": list(QWEN4MOE_KV) + (["custom"] if Q4S.custom_kv_args(cfg.get("args")) else [])}
     if family(cfg) == "nemochonk":
         mtp = nemochonk_has_mtp(cfg) is not False
         return {"draft": ["auto", "mtp", "none"] if mtp else ["none"], "images": nemochonk_has_mmproj(cfg),
@@ -811,14 +811,14 @@ def settings_of(cfg: dict) -> dict:
         #  instead of claiming the setup's default - review, 4 Dec 2026)
         kv = str(flag(args, "--kv", "f16")).lower()
         kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
-        out.update(images=qwen4moe_pictures(cfg), parallel=1, kv=kv,
+        out.update(images=qwen4moe_pictures(cfg), parallel=1, kv="custom" if Q4S.custom_kv_args(args) else kv,
                    draft="none" if cfg.get("backend") == "intel" else qwen4moe_draft_of(args),   # (D3: none there)
                    reserve_gb=_float(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "nemochonk":
-        kv = str(flag(args, "--kv", "f16")).lower()
-        kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
+        kv = str(flag(args, "--kv", "auto")).lower()
+        kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16" if kv in ("f16", "fp16") else "auto"
         out.update(images=nemochonk_pictures(cfg), parallel=1, kv=kv, draft=nemochonk_draft_of(args),
                    reserve_gb=_float(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
@@ -1032,10 +1032,16 @@ def apply(cfg: dict, settings: dict) -> dict:
             n = len(set(gpus))
             args = set_flag(args, "--gpus", ",".join(str(i) for i in range(n))) if n > 1 else drop_flag(args, "--gpus")
         kv = str(s.get("kv") or "f16").lower()         # (no setting: the engine's own F16 - settings_of's figure)
-        if kv not in ("f16", "fp16", "q8", "q8_0", "int8"):
-            raise ValueError("KV cache: Q8 (int8, the default) or F16")
-        kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
-        args = set_flag(args, "--kv", kv) if kv == "q8" or "--kv" in args else args
+        if kv != "custom" or "custom" not in can["kv"]:
+            if kv not in ("f16", "fp16", "q8", "q8_0", "int8"):
+                raise ValueError("KV cache: Q8 (int8, the default) or F16")
+            kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
+            if "custom" in can["kv"]:
+                for name in Q4S.KV_PROFILE_FLAGS:
+                    args = drop_flag(args, name)
+                args += ["--kv", kv]
+            elif kv == "q8" or "--kv" in args:
+                args = set_flag(args, "--kv", kv)
         shown = "none" if cfg.get("backend") == "intel" else qwen4moe_draft_of(args)   # (as settings_of shows it)
         if "draft" in settings and settings["draft"] != shown:   # (written where it changes)
             if settings["draft"] not in can["draft"]:
@@ -1066,10 +1072,10 @@ def apply(cfg: dict, settings: dict) -> dict:
             elif not s.get("images") and cur_mm:
                 out["mmproj_off"] = cur_mm
                 args = drop_flag(args, "--mmproj")
-        kv = str(s.get("kv") or "f16").lower()
-        if kv not in ("f16", "fp16", "q8", "q8_0", "int8"):
-            raise ValueError("KV cache: F16 or Q8 (int8)")
-        kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
+        kv = str(s.get("kv") or "auto").lower()
+        if kv not in ("auto", "f16", "fp16", "q8", "q8_0", "int8"):
+            raise ValueError("KV cache: auto, F16 or Q8 (int8)")
+        kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16" if kv in ("f16", "fp16") else "auto"
         args = set_flag(args, "--kv", kv)
         shown = nemochonk_draft_of(args)
         if "draft" in settings and settings["draft"] != shown:
@@ -1513,7 +1519,7 @@ def describe(path: Path, running: str | None) -> dict:
                                           if k != "need_gib"}
                                  for c in ctxs} for kv in IK2F.KV_BYTES} if vram else None,
                    ik2_kv_bytes=IK2F.KV_BYTES)
-        if size != "mini":   # (Inkling-2-Small: its GPU line, two GPUs to pick, its drafter's name - MTP)
+        if size.startswith("small"):   # (Inkling-2-Small: its GPU line, two GPUs to pick, its drafter's name - MTP)
             own.update(ik2_size=size, ik2_gpu_hint=IK2_SMALL_GPU_HINT, ik2_drafter="MTP", ik2_max_gpus=ik2_max_gpus(cfg),
                        ik2_verdict=ik2_small_verdicts(cfg, vram, ctxs))
     elif family(cfg) == "ling":

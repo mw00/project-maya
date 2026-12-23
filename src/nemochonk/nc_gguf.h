@@ -27,6 +27,12 @@ struct error : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
+// Thrown when a GPU probe times out with work potentially still in flight or hits a sticky/poisoned
+// context error; callers should avoid blocking GPU teardown / atexit sync on the suspect context.
+struct unsafe_gpu_error : error {
+    using error::error;
+};
+
 // GGUF metadata value types, numbered as in the file format.
 enum class gv : uint32_t {
     u8 = 0, i8 = 1, u16 = 2, i16 = 3, u32 = 4, i32 = 5, f32 = 6, boolean = 7,
@@ -139,6 +145,10 @@ public:
     size_t              mapped_part_count() const { return parts_.size(); }
     const uint8_t *     part_data(size_t i) const;
     uint64_t            part_size(size_t i) const;
+    bool                is_mapped() const;
+    // Releases all OS file mappings (UnmapViewOfFile/CloseHandle on Windows, munmap on POSIX) and nulls every
+    // tensor's data pointer while keeping parsed metadata (KVs, shapes, paths, byte counts) intact. Idempotent.
+    void                unmap_files();
     size_t              n_skipped() const { return n_skipped_; }  // numbered parts skipped for a given PLE table
     // what the loader did beyond reading one file (an extra file, a replaced table, a skipped part), one line each
     const std::vector<std::string> & notes() const { return notes_; }

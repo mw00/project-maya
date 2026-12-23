@@ -3,13 +3,16 @@
 // FP32 CPU reference forward pass of the NemoChonk model over GGUF block formats (Q8_0, MXFP4, F16, F32, ...).
 #include "nc_ref.h"
 
+#include "nc_ablate_capture.h"
 #include "nc_quant.h"
+#include "nc_steer.h"
 #include "nc_threads.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -158,6 +161,8 @@ struct ref_engine::impl {
     float   rms_eps = 0.0f, ln_eps = 0.0f, attn_scale = 0.0f, idx_scale = 0.0f;
     uint32_t n_gdp = 0, n_sparse = 0;
     uint32_t kv_type = T_F32;
+    bool    kv_auto = false;
+    int64_t kv_switch = 524288;
     bool    mtp_ok = false;
 
     struct layer_ref {
@@ -196,6 +201,7 @@ struct ref_engine::impl {
     };
     struct seq_state {
         int64_t len = 0;
+        uint32_t kv_mode = T_F32;
         std::vector<gdp_state> gdp;
         std::vector<kv_state>  kv;
         kv_state               mtp_kv;
@@ -203,6 +209,7 @@ struct ref_engine::impl {
         vecf                   draft_h;
     };
     std::vector<std::unique_ptr<seq_state>> seqs;
+    steer_table ablate_tbl;
 
     impl(const model & mm, const ref_options & o) : m(mm), hp(mm.hp), mdl(mm), opt(o), tp(o.n_threads) {
         E = hp.n_embd;
@@ -222,9 +229,16 @@ struct ref_engine::impl {
         ln_eps = hp.ln_eps;
         attn_scale = 1.0f / std::sqrt((float) D);
         idx_scale = 1.0f / (std::sqrt((float) Id) * std::sqrt((float) Ih));
-        kv_type = o.kv_type;
+        kv_auto = o.kv_auto;
+        kv_switch = o.kv_switch > 0 ? o.kv_switch : 524288;
+        if (const char * ev = std::getenv("MAYA_NC_KV_AUTO_THRESHOLD"); ev && *ev) {
+            char * end = nullptr;
+            const long long v = std::strtoll(ev, &end, 10);
+            if (end == ev + std::strlen(ev) && v > 0) { kv_switch = (int64_t) v; }
+        }
+        kv_type = kv_auto ? T_F16 : o.kv_type;
         if (kv_type != T_F32 && kv_type != T_F16 && kv_type != T_Q8_0) {
-            throw error("CPU backend: unsupported KV type (use f32, f16 or q8)");
+            throw error("CPU backend: unsupported KV type (use auto, f32, f16 or q8)");
         }
         if (L <= 0 || Vh <= 0 || gdp_vd <= 0 || Vh * G != gdp_vd) { throw error("invalid NemoChonk geometry"); }
         mtp_ok = o.mtp && m.has_mtp();
@@ -331,8 +345,28 @@ struct ref_engine::impl {
         return *seqs[(size_t) seq];
     }
 
+    uint32_t idx_kv_mode() const { return kv_auto ? T_F16 : kv_type; }
+
+    void convert_seq_f16_to_q8(seq_state & st) const {
+        if (st.kv_mode == T_Q8_0) { return; }
+        for (auto & ks : st.kv) {
+            for (int64_t r = 0; r < ks.n; ++r) {
+                round_kv_vec(T_Q8_0, ks.k.data() + (size_t) (r * D), D);
+                round_kv_vec(T_Q8_0, ks.v.data() + (size_t) (r * Vd), Vd);
+            }
+        }
+        if (mtp_ok) {
+            for (int64_t r = 0; r < st.mtp_kv.n; ++r) {
+                round_kv_vec(T_Q8_0, st.mtp_kv.k.data() + (size_t) (r * D), D);
+                round_kv_vec(T_Q8_0, st.mtp_kv.v.data() + (size_t) (r * Vd), Vd);
+            }
+        }
+        st.kv_mode = T_Q8_0;
+    }
+
     void init_state(seq_state & st) const {
         st.len = 0;
+        st.kv_mode = kv_auto ? T_F16 : kv_type;
         st.gdp.assign(n_gdp, gdp_state{});
         st.kv.assign(n_sparse, kv_state{});
         st.mtp_kv = kv_state{};
@@ -522,8 +556,8 @@ struct ref_engine::impl {
         matmul(l.wo, onorm.data(), dv, T, out, E);
     }
 
-    void sparse_forward_on_kv(layer_ref & l, kv_state & ks, int64_t old_len, const float * x, int64_t T,
-                              float * out) {
+    void sparse_forward_on_kv(layer_ref & l, kv_state & ks, uint32_t seq_kv_mode, int64_t old_len, const float * x,
+                              int64_t T, float * out) {
         const int64_t qdim = H * D;
         const int64_t adim = H * Vd;
         std::vector<float> q((size_t) (T * qdim));
@@ -572,9 +606,9 @@ struct ref_engine::impl {
             std::memcpy(kd, k.data() + t * D, (size_t) D * sizeof(float));
             std::memcpy(vd, v.data() + t * Vd, (size_t) Vd * sizeof(float));
             std::memcpy(id, idx_k_norm.data() + t * Id, (size_t) Id * sizeof(float));
-            round_kv_vec(kv_type, kd, D);
-            round_kv_vec(kv_type, vd, Vd);
-            round_kv_vec(kv_type, id, Id);
+            round_kv_vec(seq_kv_mode, kd, D);
+            round_kv_vec(seq_kv_mode, vd, Vd);
+            round_kv_vec(idx_kv_mode(), id, Id);
         }
         ks.n += T;
 
@@ -646,7 +680,7 @@ struct ref_engine::impl {
     }
 
     void sparse_forward(layer_ref & l, seq_state & st, int64_t old_len, const float * x, int64_t T, float * out) {
-        sparse_forward_on_kv(l, st.kv[(size_t) l.sparse_index], old_len, x, T, out);
+        sparse_forward_on_kv(l, st.kv[(size_t) l.sparse_index], st.kv_mode, old_len, x, T, out);
     }
 
     void moe_forward(layer_ref & l, const float * ffn_in, const float * shortcut_norm, int64_t T, float * out) {
@@ -769,7 +803,7 @@ struct ref_engine::impl {
         if (l.ffn == ffn_kind::moe) { shortcut_in = res; }
         std::vector<float> normed_attn((size_t) (T * E)), attn_out((size_t) (T * E));
         rms_norm_rows(res.data(), l.attn_norm, T, normed_attn.data());
-        sparse_forward_on_kv(l, st.mtp_kv, st.mtp_kv.n, normed_attn.data(), T, attn_out.data());
+        sparse_forward_on_kv(l, st.mtp_kv, st.kv_mode, st.mtp_kv.n, normed_attn.data(), T, attn_out.data());
         for (int64_t i = 0; i < T * E; ++i) { res[(size_t) i] += attn_out[(size_t) i]; }
         if (l.ffn != ffn_kind::none) {
             std::vector<float> normed_ffn((size_t) (T * E)), ffn_out((size_t) (T * E));
@@ -799,8 +833,30 @@ struct ref_engine::impl {
     }
 
     void forward_one(seq_state & st, const int32_t * tokens, const float * embd, int64_t T, ref_logits want,
-                     std::vector<float> & logits_out) {
+                     std::vector<float> & logits_out, bool ablate) {
         if (T <= 0) { return; }
+        if (kv_auto && st.kv_mode == T_F16 && st.len + T > kv_switch) {
+            if (st.len < kv_switch) {
+                const int64_t t1 = kv_switch - st.len;
+                const int64_t t2 = T - t1;
+                std::vector<float> l1, l2;
+                forward_one(st, tokens, embd, t1, want == ref_logits::all ? ref_logits::all : ref_logits::none, l1, ablate);
+                convert_seq_f16_to_q8(st);
+                forward_one(st, tokens ? tokens + t1 : nullptr, embd ? embd + t1 * E : nullptr, t2, want, l2, ablate);
+                if (want == ref_logits::all) {
+                    logits_out.swap(l1);
+                    logits_out.insert(logits_out.end(), l2.begin(), l2.end());
+                } else if (want == ref_logits::last) {
+                    logits_out.swap(l2);
+                }
+                return;
+            }
+            convert_seq_f16_to_q8(st);
+        }
+        const bool capturing = ablate && ablate_capture_on();
+        const ablate_capture_mode cap_mode = capturing ? ablate_capture_get_mode() : ablate_capture_mode::writes;
+        const bool do_ablate = ablate && !capturing && ablate_tbl.n_embd == (int32_t) E &&
+                               ablate_tbl.scale.size() == hp.n_layer;
         const int64_t old_len = st.len;
         if (mtp_ok) {
             truncate_kv(st.mtp_kv, std::max<int64_t>(0, old_len - 1));
@@ -832,8 +888,32 @@ struct ref_engine::impl {
         std::vector<float> ffn_out((size_t) (T * E));
         std::vector<float> act((size_t) (T * std::max<int64_t>(Fx, hp.n_ff.empty() ? 0 : *std::max_element(hp.n_ff.begin(), hp.n_ff.end()))));
 
+        std::vector<float> cap_row;
+        if (capturing) { cap_row.assign((size_t) E, 0.0f); }
+        auto capture_streams = [&](const vecf * factors) {
+            const float * stm = streams.data() + (size_t) (T - 1) * (size_t) S * (size_t) E;
+            if (factors != nullptr && (int64_t) factors->size() == S) {
+                for (int64_t i = 0; i < E; ++i) {
+                    float acc = 0.0f;
+                    for (int64_t s = 0; s < S; ++s) { acc += (*factors)[(size_t) s] * stm[(size_t) s * (size_t) E + (size_t) i]; }
+                    cap_row[(size_t) i] = acc;
+                }
+            } else {
+                const float inv_s = 1.0f / (float) S;
+                for (int64_t i = 0; i < E; ++i) {
+                    float acc = 0.0f;
+                    for (int64_t s = 0; s < S; ++s) { acc += stm[(size_t) s * (size_t) E + (size_t) i]; }
+                    cap_row[(size_t) i] = acc * inv_s;
+                }
+            }
+            ablate_capture_record(T, cap_row.data(), E);
+        };
+
         for (uint32_t il = 0; il < hp.n_layer; ++il) {
             layer_ref & l = layers[il];
+            if (capturing && cap_mode != ablate_capture_mode::writes) {
+                capture_streams(cap_mode == ablate_capture_mode::read ? &l.hc_attn_read : nullptr);
+            }
             // attention read
             wide_read(streams.data(), T, l.hc_attn_read, l.attn_norm, x.data());
             if (l.ffn == ffn_kind::moe) {
@@ -845,7 +925,17 @@ struct ref_engine::impl {
             } else {
                 sparse_forward(l, st, old_len, x.data(), T, mixer_out.data());
             }
+            if (capturing && cap_mode == ablate_capture_mode::writes) {
+                ablate_capture_record(T, mixer_out.data() + (size_t) (T - 1) * (size_t) E, E);
+            } else if (do_ablate) {
+                steer_rows(ablate_tbl, (int64_t) il, mixer_out.data(), T, E);
+            }
             wide_write(streams.data(), T, l.hc_attn_ret, l.hc_attn_write, mixer_out.data());
+            if (capturing && cap_mode != ablate_capture_mode::writes) {
+                capture_streams((cap_mode == ablate_capture_mode::read && l.ffn != ffn_kind::none)
+                                    ? &l.hc_ffn_read
+                                    : nullptr);
+            }
             if (l.ffn != ffn_kind::none) {
                 wide_read(streams.data(), T, l.hc_ffn_read, l.ffn_norm, ffn_in.data());
                 if (l.ffn == ffn_kind::dense) {
@@ -856,7 +946,15 @@ struct ref_engine::impl {
                 } else {
                     moe_forward(l, ffn_in.data(), shortcut.data(), T, ffn_out.data());
                 }
+                if (capturing && cap_mode == ablate_capture_mode::writes) {
+                    ablate_capture_record(T, ffn_out.data() + (size_t) (T - 1) * (size_t) E, E);
+                } else if (do_ablate) {
+                    steer_rows(ablate_tbl, (int64_t) il, ffn_out.data(), T, E);
+                }
                 wide_write(streams.data(), T, l.hc_ffn_ret, l.hc_ffn_write, ffn_out.data());
+            } else if (capturing && cap_mode == ablate_capture_mode::writes) {
+                std::fill(cap_row.begin(), cap_row.end(), 0.0f);
+                ablate_capture_record(T, cap_row.data(), E);
             }
         }
         st.len += T;
@@ -952,7 +1050,7 @@ std::vector<uint8_t> ref_engine::seq_save(int32_t seq) const {
     w.u64((uint64_t) P.E); w.u64((uint64_t) P.S); w.u64((uint64_t) P.hp.n_layer);
     w.u64((uint64_t) P.n_gdp); w.u64((uint64_t) P.n_sparse);
     w.u64((uint64_t) P.G); w.u64((uint64_t) P.K); w.u64((uint64_t) P.Vh); w.u64((uint64_t) P.D); w.u64((uint64_t) P.Id);
-    w.u32(P.kv_type);
+    w.u32(st.kv_mode);
     w.u32(P.mtp_ok ? 1u : 0u);
     w.u64((uint64_t) st.len);
     for (const auto & g : st.gdp) {
@@ -994,7 +1092,14 @@ void ref_engine::seq_load(int32_t seq, const void * data, size_t n_bytes) {
     for (uint64_t g : geo) {
         if (r.u64() != g) { throw error("sequence state: saved for a model of another geometry"); }
     }
-    if (r.u32() != P.kv_type) { throw error("sequence state: saved with another KV type"); }
+    const uint32_t saved_kv = r.u32();
+    if (P.kv_auto) {
+        if (saved_kv != T_F16 && saved_kv != T_Q8_0) {
+            throw error("sequence state: saved with another KV type");
+        }
+    } else if (saved_kv != P.kv_type) {
+        throw error("sequence state: saved with another KV type");
+    }
     if (r.u32() != (P.mtp_ok ? 1u : 0u)) {
         throw error("sequence state: saved with MTP " + std::string(P.mtp_ok ? "off" : "on"));
     }
@@ -1003,6 +1108,7 @@ void ref_engine::seq_load(int32_t seq, const void * data, size_t n_bytes) {
     impl::seq_state st;
     P.init_state(st);
     st.len = (int64_t) len;
+    st.kv_mode = saved_kv;
     const uint64_t ch = (uint64_t) P.hp.gdp_channels();
     for (auto & g : st.gdp) {
         r.f32v(g.conv_hist, 3 * ch);
@@ -1039,7 +1145,7 @@ std::vector<uint8_t> ref_engine::seq_save_fixed(int32_t seq) const {
     w.u64((uint64_t) P.E); w.u64((uint64_t) P.S); w.u64((uint64_t) P.hp.n_layer);
     w.u64((uint64_t) P.n_gdp); w.u64((uint64_t) P.n_sparse);
     w.u64((uint64_t) P.G); w.u64((uint64_t) P.K); w.u64((uint64_t) P.Vh); w.u64((uint64_t) P.D); w.u64((uint64_t) P.Id);
-    w.u32(P.kv_type);
+    w.u32(st.kv_mode);
     w.u32(P.mtp_ok ? 1u : 0u);
     w.u64((uint64_t) st.len);
     for (const auto & g : st.gdp) {
@@ -1064,7 +1170,14 @@ int64_t ref_engine::fixed_n_tokens(const void * data, size_t n_bytes) const {
     for (uint64_t g : geo) {
         if (r.u64() != g) { throw error("restore point: saved for a model of another geometry"); }
     }
-    if (r.u32() != P.kv_type) { throw error("restore point: saved with another KV type"); }
+    const uint32_t saved_kv = r.u32();
+    if (P.kv_auto) {
+        if (saved_kv != T_F16 && saved_kv != T_Q8_0) {
+            throw error("restore point: saved with another KV type");
+        }
+    } else if (saved_kv != P.kv_type) {
+        throw error("restore point: saved with another KV type");
+    }
     if (r.u32() != (P.mtp_ok ? 1u : 0u)) {
         throw error("restore point: saved with MTP " + std::string(P.mtp_ok ? "off" : "on"));
     }
@@ -1102,10 +1215,13 @@ void ref_engine::seq_cut_load(int32_t seq, const void * data, size_t n_bytes) {
     reader r{(const uint8_t *) data, n_bytes};
     r.u32(); r.u32();
     for (int i = 0; i < 10; ++i) { r.u64(); }
-    r.u32();
+    const uint32_t saved_kv = r.u32();
     r.u32();
     const uint64_t len = r.u64();
     if (len > (uint64_t) INT32_MAX) { throw error("sequence state: invalid sequence length"); }
+    if (P.kv_auto && dst.kv_mode == T_F16 && saved_kv == T_Q8_0) {
+        P.convert_seq_f16_to_q8(dst);
+    }
     impl::seq_state st;
     P.init_state(st);
     st.len = (int64_t) len;
@@ -1129,6 +1245,19 @@ void ref_engine::seq_cut_load(int32_t seq, const void * data, size_t n_bytes) {
     dst.gdp = std::move(st.gdp);
 }
 
+void ref_engine::set_ablate(const steer_table & table) {
+    if (table.kind != steer_kind::ablation || table.n_embd != (int32_t) p_->E ||
+        table.scale.size() != p_->hp.n_layer ||
+        table.dir.size() != (size_t) p_->hp.n_layer * (size_t) p_->E) {
+        throw error("ref_engine: invalid ablation steer_table shape");
+    }
+    p_->ablate_tbl = table;
+}
+
+void ref_engine::clear_ablate() {
+    p_->ablate_tbl = steer_table{};
+}
+
 void ref_engine::forward(const std::vector<ref_span> & spans, ref_output * out) {
     if (out) { out->logits.clear(); }
     for (const ref_span & sp : spans) {
@@ -1145,7 +1274,7 @@ void ref_engine::forward(const std::vector<ref_span> & spans, ref_output * out) 
             }
         }
         std::vector<float> rows;
-        p_->forward_one(st, sp.tokens, sp.embd, sp.n, sp.logits, rows);
+        p_->forward_one(st, sp.tokens, sp.embd, sp.n, sp.logits, rows, sp.ablate);
         if (out && sp.logits != ref_logits::none) { out->logits.push_back(std::move(rows)); }
     }
 }

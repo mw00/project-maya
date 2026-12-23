@@ -4,6 +4,7 @@
 // state: GDP convolution history and recurrent matrix per GDP block, and K/V + indexer keys per sparse-MQA block.
 #pragma once
 
+#include "nc_backend.h"
 #include "nc_model.h"
 
 #include <cstdint>
@@ -16,9 +17,11 @@ namespace nc {
 enum class ref_logits { none, last, all };
 
 struct ref_options {
-    int      n_threads = 0;     // 0: physical cores
+    int      n_threads = 0;      // 0: physical cores
     uint32_t n_ubatch  = 512;
-    uint32_t kv_type   = T_F32; // T_F32, T_F16 or T_Q8_0
+    uint32_t kv_type   = T_F32;  // T_F32, T_F16 or T_Q8_0 (starting type when kv_auto is true)
+    bool     kv_auto   = false;  // start f16, convert K/V in place to q8 past kv_switch (idx_k stays f16)
+    int64_t  kv_switch = 524288; // live-length threshold for kv_auto (overridable by MAYA_NC_KV_AUTO_THRESHOLD)
     bool     mtp       = false;
 };
 
@@ -28,6 +31,7 @@ struct ref_span {
     const int32_t * tokens = nullptr;
     const float *   embd   = nullptr;  // optional n rows of n_embd floats (in place of tokens)
     ref_logits      logits = ref_logits::last;
+    bool            ablate = false;
 };
 
 struct ref_output {
@@ -63,6 +67,10 @@ class ref_engine {
     std::vector<uint8_t> seq_save_fixed(int32_t seq) const;
     int64_t              fixed_n_tokens(const void * data, size_t n_bytes) const;
     void                 seq_cut_load(int32_t seq, const void * data, size_t n_bytes);
+
+    // Refusal-direction ablation table (empty when off).
+    void set_ablate(const steer_table & table);
+    void clear_ablate();
 
     // Runs the spans in order. Throws nc::error on bad input.
     void forward(const std::vector<ref_span> & spans, ref_output * out = nullptr);

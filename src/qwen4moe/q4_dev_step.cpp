@@ -11,6 +11,7 @@
 #include "q4_dev_ple.h"
 #include "q4_gguf.h"
 #include "q4_model.h"
+#include "q4_kvarn.h"
 #include "q4_quant.h"
 #include "q4_rope_math.h"
 #include "q4_threads.h"
@@ -544,6 +545,12 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
         active     = q4_step_plan(dims);
     }
 
+    const bool              do_tok     = !embd && opt_.tok_rows;
+    const q4::gguf_tensor * te         = do_tok ? m_.w().tok_embd : nullptr;
+    const uint64_t          te_rb      = do_tok ? q4::row_bytes(te->type, E) : 0;
+    const bool              do_tok_raw = do_tok && opt_.tok_raw_ok && T >= 32 && te != nullptr && te_rb > 0 &&
+                                         te_rb < (uint64_t) E * 4u;
+
     q4_step h;
     h.T     = (int32_t) T;
     h.n0    = (int32_t) n0;
@@ -554,6 +561,9 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
         h.flags |= q4_step_embd;
     } else if (opt_.tok_rows) {
         h.flags |= q4_step_tok_rows;
+        if (do_tok_raw) {
+            h.flags |= q4_step_tok_raw;
+        }
     }
     h.n_pools       = kpool_ > 0 ? (int32_t) ((n0 + T) / kpool_) : 0;
     h.pool0         = kpool_ > 0 ? (int32_t) (n0 / kpool_) : 0;
@@ -582,11 +592,9 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
     {
         auto *                  rope     = reinterpret_cast<float *>(rec + h.off_rope);
         auto *                  embd_dst = reinterpret_cast<float *>(rec + h.off_embd);
+        uint8_t *               embd_raw = rec + h.off_embd;
         auto *                  mtp_dst  = lay_.dims.mtp_embd ? reinterpret_cast<float *>(rec + lay_.off_mtp_embd) : nullptr;
-        const bool              do_tok   = !embd && opt_.tok_rows;
         const bool              do_mtp   = lay_.dims.mtp_embd && do_tok;
-        const q4::gguf_tensor * te       = do_tok ? m_.w().tok_embd : nullptr;
-        const uint64_t          te_rb    = do_tok ? q4::row_bytes(te->type, E) : 0;
         const q4::gguf_tensor * mte      = do_mtp ? m_.w().mtp_tok_embd : nullptr;
         const uint64_t          mte_rb   = do_mtp ? q4::row_bytes(mte->type, E) : 0;
 
@@ -595,7 +603,10 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
                 int32_t prope[4];
                 q4_input_pos(rp_, embd, pin_.data() + i * 4, prope);
                 q4_rope_row(rp_, prope, rope + i * n_rot);
-                if (do_tok) {
+                if (do_tok_raw) {
+                    std::memcpy(embd_raw + (uint64_t) i * te_rb, te->data + (uint64_t) in.tokens[i] * te_rb,
+                                (size_t) te_rb);
+                } else if (do_tok) {
                     q4::dequantize_row(te->type, te->data + (uint64_t) in.tokens[i] * te_rb, embd_dst + i * E, E);
                 }
                 if (do_mtp) {
@@ -624,6 +635,8 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
         if (embd) {
             n_embd_bytes = (size_t) (T * E) * 4;
             std::memcpy(embd_dst, in.embd, n_embd_bytes);
+        } else if (do_tok_raw) {
+            n_embd_bytes = (size_t) ((uint64_t) T * te_rb);
         } else if (do_tok) {
             n_embd_bytes = (size_t) (T * E) * 4;
         }
@@ -973,14 +986,66 @@ uint64_t q4_kv_row_bytes(uint32_t kv_type, int32_t hd) {
 }
 
 q4_kv_layout q4_plan_kv(const q4::hparams & hp, int32_t il0, int32_t il1, bool mtp, uint32_t kv_type) {
+    using F = q4::kv_format;
+    if (kv_type != q4::T_F32 && kv_type != q4::T_F16 && kv_type != q4::T_Q8_0) {
+        fail("unsupported KV type");
+    }
+    const F f = kv_type == q4::T_F32 ? F::f32 : kv_type == q4::T_F16 ? F::f16 : F::q8;
+    return q4_plan_kv(hp, il0, il1, mtp, {f, f}, 1, 1);
+}
+
+q4_kv_layout q4_plan_kv(const q4::hparams & hp, int32_t il0, int32_t il1, bool mtp, const q4::kv_config & cfg,
+                        int64_t n_ctx, int32_t max_append, int32_t resident) {
+    if (n_ctx < 1 || n_ctx > INT32_MAX || max_append < 1) {
+        fail("invalid KV context or append size");
+    }
+    q4::kv_options opts;
+    opts.base_k = cfg.k;
+    opts.base_v = cfg.v;
+    opts.tail = cfg.tail;
+    opts.fit_iters = cfg.fit_iters;
+    q4::kv_config checked;
+    if (const auto reason = opts.resolve(n_ctx, checked); !reason.empty()) {
+        fail(reason);
+    }
+    using F = q4::kv_format;
     q4_kv_layout L;
-    L.kv_type        = kv_type;
+    L.kv_type = cfg.k == F::f32 ? q4::T_F32 : cfg.k == F::f16 ? q4::T_F16 : q4::T_Q8_0;
+    const int bits = q4::kvarn_bits(cfg.k);
+    if (bits && hp.head_dim % 128 != 0) {
+        fail("KVarN needs a multiple of 128 channels per head");
+    }
+    if (bits || cfg.tail) {
+        // Prep writes the whole batch before its first query. Reserve another group
+        // for speculative rewind and, for KVarN, one for the open group.
+        const int64_t need = std::min(n_ctx, int64_t(max_append) + cfg.tail + 128 + (bits ? 128 : 0));
+        L.ring_cells = 1;
+        while (L.ring_cells < need) {
+            L.ring_cells *= 2;
+        }
+    }
     const int32_t kp = has_qsa(hp) ? (int32_t) hp.kpool : 0;
     L.page_cells     = kp > 0 ? (int32_t) std::lcm(256, kp) : 256;
+    if (resident) {
+        if (resident < 0 || L.kv_type != q4::T_Q8_0 || kp != 4) {
+            fail("KV streaming requires a positive resident count, quantized KV and four-token QSA pools");
+        }
+        L.clock_off.assign(hp.n_layer_all, q4_none);
+        L.clocks.resize(hp.n_layer_all);
+    }
+    L.formats.resize(hp.n_layer_all);
     L.k_off.assign(hp.n_layer_all, q4_none);
     L.v_off.assign(hp.n_layer_all, q4_none);
     L.kp_off.assign(hp.n_layer_all, q4_none);
-    const uint64_t rb   = q4_kv_row_bytes(kv_type, (int32_t) hp.head_dim);
+    L.ring_k_off.assign(hp.n_layer_all, q4_none);
+    L.ring_v_off.assign(hp.n_layer_all, q4_none);
+    const uint64_t rb = q4_kv_row_bytes(L.kv_type, (int32_t) hp.head_dim);
+    const auto span = [&](int plane_bits, bool q4) -> uint64_t {
+        if (plane_bits) {
+            return uint64_t(L.page_cells / 128) * (hp.head_dim / 128) * q4::kvarn::tile_bytes(plane_bits);
+        }
+        return uint64_t(L.page_cells) * (q4 ? q4::row_bytes(q4::T_Q4_0, hp.head_dim) : rb);
+    };
     uint64_t       at   = 0;
     const auto     part = [&](uint64_t bytes) {
         const uint64_t off = at;
@@ -991,13 +1056,36 @@ q4_kv_layout q4_plan_kv(const q4::hparams & hp, int32_t il0, int32_t il1, bool m
         if (hp.is_recr[il]) {
             continue;
         }
-        const uint64_t kv = (uint64_t) L.page_cells * hp.n_head_kv[il] * rb;
-        L.k_off[il]       = part(kv);
-        L.v_off[il]       = part(kv);
+        auto & format = L.formats[il];
+        format = cfg;
+        // Speculative MTP rows can be rewritten individually, even within a sealed group.
+        if (il >= hp.n_layer && bits) {
+            format.k = format.v = bits <= 4 ? F::q4_0 : F::q8;
+        }
+        const int kb = q4::kvarn_bits(format.k), vb = q4::kvarn_bits(format.v);
+        const bool k4 = format.k == F::q4_0, v4 = format.v == F::q4_0;
+        if (resident) {
+            auto & cache = L.clocks[il];
+            cache = q4::kv_clock::layout::make((int)n_ctx, resident, hp.n_head_kv[il], hp.head_dim,
+                                                kb, vb, k4, v4);
+            if (!cache.bytes || !hp.is_qsa(il)) {
+                fail("KV streaming requires 256-wide QSA attention layers");
+            }
+            L.clock_off[il] = L.clock_slot_bytes;
+            L.clock_slot_bytes += cache.bytes;
+        }
+        L.k_off[il] = part(hp.n_head_kv[il] * span(kb, k4));
+        L.v_off[il] = part(hp.n_head_kv[il] * span(vb, v4));
+        if (kb || format.tail) {
+            const uint64_t bytes = align_up(uint64_t(L.ring_cells) * hp.n_head_kv[il] * hp.head_dim * 2, 256);
+            L.ring_k_off[il] = L.ring_slot_bytes;
+            L.ring_v_off[il] = L.ring_slot_bytes + bytes;
+            L.ring_slot_bytes += 2 * bytes;
+        }
         if (hp.is_qsa(il)) {
             // the pooled keys, in the KV type (3.6)
             L.kp_off[il] = part((uint64_t) (L.page_cells / kp) *
-                                q4_kv_row_bytes(kv_type, (int32_t) hp.indexer_head_size));
+                                q4_kv_row_bytes(L.kv_type, (int32_t) hp.indexer_head_size));
         }
     }
     L.page_bytes = std::max<uint64_t>(at, 256);

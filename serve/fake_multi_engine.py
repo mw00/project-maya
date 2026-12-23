@@ -10,6 +10,8 @@ FAKE_MULTI_GATE=<file> (with FAKE_MULTI_INTERLEAVE): a prompt read stops one pie
 PP line a piece - until the file exists (at most 60 s); once it exists the read then running ends with its next piece and the later
 ones run as without the gate: a test holds a long read open for exactly as long as it needs on a fast or a slow PC
 instead of sizing it in sleeps.
+FAKE_MULTI_KEYS=<file>: every GEN's keys (the words between the max_new and the ids) are appended to the file, one line
+a request: a test reads what the server sent (slot=<n>, rid=<id>, ...).
 
     serve/fake_multi_engine.py --serve <n>        (StrataEngine starts it as it starts `strata`)
 """
@@ -50,6 +52,9 @@ def reader():
             continue
         if f[0] == "GEN":
             keys = dict(x.split("=", 1) for x in f[2:-1] if "=" in x)
+            if os.environ.get("FAKE_MULTI_KEYS"):
+                with open(os.environ["FAKE_MULTI_KEYS"], "a") as kf:
+                    kf.write(" ".join(f[2:-1]) + "\n")
             rid = int(keys["rid"])
             ids = [int(x) for x in f[-1].split(",")]
             with lock:

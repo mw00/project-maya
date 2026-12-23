@@ -1309,6 +1309,53 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
             print(f"[maya] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
 
 
+_HOST_OOM_RE = re.compile(
+    r"std::bad_alloc|\b(?:cudaHostAlloc|cudaMallocHost|hipHostMalloc|hipHostAlloc|malloc_host|"
+    r"VirtualAlloc|posix_memalign)\b|ZE_RESULT_ERROR_OUT_OF_HOST_MEMORY|"
+    r"\bout of host memory\b|\bhost (?:memory|buffer|allocation)\b|"
+    r"\bsystem ram\b|\bpinned host\b|\bpagefile\b|\bcommit limit\b|\bmmap failed\b",
+    re.I,
+)
+_RECOVERED_WARN_RE = re.compile(
+    r"\bWARNING\b|can fail with out of memory|stages them as before|falling back|recovered|skipped",
+    re.I,
+)
+_GPU_OOM_DIRECT = re.compile(
+    r"cudaErrorMemoryAllocation|hipErrorOutOfMemory|CL_MEM_OBJECT_ALLOCATION_FAILURE|"
+    r"ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY|PI_ERROR_OUT_OF_DEVICE_MEMORY|UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY|"
+    r"this GPU is full|scratch did not allocate|"
+    r"\b(?:cudaMalloc|hipMalloc|cudaMallocAsync|hipMallocAsync)\b.*"
+    r"(?:out of memory|cudaErrorMemoryAllocation|hipErrorOutOfMemory|memory allocation)",
+    re.I,
+)
+_GPU_OOM_CTX = re.compile(
+    r"\b(?:cuda\d*|hip|sycl|level[\s_-]?zero|gpu\s*\d*|vram|cublas|rocblas|exl3|launch)\b",
+    re.I,
+)
+_GPU_OOM_EXPLICIT_DEV_TEXT = re.compile(r"\bout of (?:gpu|device|video)\s+memory\b|\bout of vram\b", re.I)
+_GPU_OOM_TEXT = re.compile(r"\bout of memory\b", re.I)
+
+
+def gpu_oom_line(tail: str) -> str:
+    """Return the last terminal engine log line indicating GPU VRAM exhaustion, or '' if none (#1912)."""
+    for raw in reversed(tail.splitlines()):
+        ln = raw.strip()
+        if not ln:
+            continue
+        # Stop at the previous completed request so earlier warnings cannot mask a later unrelated exit.
+        if "[maya] done:" in ln or ln.startswith("DONE "):
+            break
+        if "[maya]" in ln or "dmesg" in ln or "running out of RAM" in ln:
+            continue
+        if _RECOVERED_WARN_RE.search(ln) or _HOST_OOM_RE.search(ln):
+            continue
+        if _GPU_OOM_DIRECT.search(ln) or _GPU_OOM_EXPLICIT_DEV_TEXT.search(ln):
+            return ln
+        if _GPU_OOM_TEXT.search(ln) and _GPU_OOM_CTX.search(ln):
+            return ln
+    return ""
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -1351,6 +1398,8 @@ class StrataEngine:
         self.vram = []                   # VRAM lines: what each part holds on its GPU (the Monitor's GPU map)
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total, reuse, ms) prompt progress while a prompt is read, from PP lines
+        self.stat = None                 # latest STAT line (cleared on reload/restart so Monitor tiers never go stale)
+        self.stat_history = collections.deque(maxlen=120)
         try:                             # a ready-made engine's BUILD.json says its version
             self.info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
         except (OSError, ValueError):
@@ -1561,19 +1610,29 @@ class StrataEngine:
                     "failed - not a lack of RAM; a fresh engine starts with the next request. "
                     + (f"Its log line: {hit[:600]} - please" if hit else "The lines above in its log name it; please")
                     + " report it at github.com/mw00/project-maya/issues.")
-        if rc == 1:   # (#1306: an engine that stops itself names why in its last line, "maya-ik2: ..." - not a lack of RAM)
-            hit = next((ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), "")
-            if re.match(r"maya-[\w.-]+: \S", hit):
-                return ("The engine stopped itself with an error, not for a lack of RAM; a fresh engine starts with "
-                        f"the next request. Its log line: {hit[:600]} - please report it at "
-                        "github.com/mw00/project-maya/issues.")
-        if rc in (-11, 3221225477, -1073741819):   # (#1533: SIGSEGV, Windows' 0xC0000005 - a crash, not a lack of RAM)
+        if rc in (-11, 3221225477, -1073741819):   # (#1533: SIGSEGV, Windows' 0xC0000005 - definitive crash beats earlier log lines)
             kind = "a segmentation fault (SIGSEGV)" if rc == -11 else "an access violation (0xC0000005)"
             hit = next((ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), "")
             return (f"The engine crashed with {kind} - a bug, not a lack of RAM; a fresh engine starts with the "
                     "next request. " + (f"Its last log line: {hit[:600]} - please" if hit else "Please")
                     + " report it at github.com/mw00/project-maya/issues with its log, the model, the settings and "
                     "maya-report.txt.")
+        if rc == 1:   # (#1306: terminal engine diagnostic takes priority over any earlier warning)
+            hit = next((ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), "")
+            if re.match(r"maya-[\w.-]+: \S", hit):
+                if gpu_oom_line(hit):
+                    return ("The engine ran out of GPU VRAM (not system RAM); a fresh engine starts with the next request. "
+                            f"Its log line: {hit[:600]} - raise --vram-reserve-mib / --reserve-mib, close other programs "
+                            "using the GPU, or lower --max-context.")
+                return ("The engine stopped itself with an error, not for a lack of RAM; a fresh engine starts with "
+                        f"the next request. Its log line: {hit[:600]} - please report it at "
+                        "github.com/mw00/project-maya/issues.")
+        if rc != -9:   # (#1912: explicit GPU VRAM OOM is not a system RAM kill; SIGKILL -9 stays Linux's RAM OOM killer)
+            oom = gpu_oom_line(tail)
+            if oom:
+                return ("The engine ran out of GPU VRAM (not system RAM); a fresh engine starts with the next request. "
+                        f"Its log line: {oom[:600]} - raise --vram-reserve-mib / --reserve-mib, close other programs "
+                        "using the GPU, or lower --max-context.")
         return ("The usual cause is running out of RAM: Linux then ends the biggest program (check: sudo dmesg | "
                 "grep -i -E 'killed process|out of memory'); Windows slows down instead. Close other programs or use a "
                 "smaller model (Q2_0 / IQ2_XS).")
@@ -2161,6 +2220,9 @@ class StrataEngine:
         self.progress = None
         self.prefill_tok_s_mean = None
         keys = self.sampling_keys(sampling or {}) + f" rid={rid}"
+        slot = (sampling or {}).get("id_slot")           # llama.cpp's id_slot: this conversation only (GEN slot=<n>)
+        if isinstance(slot, int) and not isinstance(slot, bool) and slot >= 0:
+            keys += f" slot={slot}"
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         done = False
         try:
@@ -2990,6 +3052,14 @@ def child_env(cfg: dict) -> dict:
     # engine settings the config carries (AMD: the GEMM tuning table), under BOTH names: env_in left the config with the
     # older MAYA_ one, and some of the engines' settings are read by their MAYA_ name alone (issue #686)
     maya_names.export_env(env, cfg.get("env"))
+    # Intel Arc SYCL on Linux/WSL2: enable Level Zero immediate command lists by default when the user has not set
+    # them (neither in the shell environment nor in cfg["env"]). Windows is left untouched.
+    _sycl_args = cfg.get("args") or []
+    _is_sycl = (cfg.get("backend") in ("intel", "sycl") or
+                ("--backend" in _sycl_args[:-1] and _sycl_args[_sycl_args.index("--backend") + 1] == "sycl"))
+    if _is_sycl and sys.platform.startswith("linux"):
+        env.setdefault("UR_L0_USE_IMMEDIATE_COMMANDLISTS", "1")
+        env.setdefault("SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS", "1")
     # DeepSeek's fast prompt reading (the config's "fast_prefill", the Models page's switch, --fast-prefill on|off):
     # the long prompt's skip as a per-layer cone in maya-ds4 (DS4_YOCO_CONE).  Opt-in - the same sums, but a kernel's
     # choice goes by its row count, so the bits (and an answer) can shift slightly; a config without it: the engine's
@@ -3399,8 +3469,8 @@ def speculation_modes(info: dict, dspark=None, lookup=None) -> list:
             return float(v) > 0
         except (TypeError, ValueError):
             return False
-    if info.get("engine_kind") in ("ling", "nemochonk") and "spec" in info:
-        # (maya-ling / maya-nemochonk INFO spec=: what its start decided - mtp+lookup, mtp, lookup or off/none;
+    if info.get("engine_kind") in ("ling", "nemochonk", "qwen4moe") and "spec" in info:
+        # (maya-ling / maya-nemochonk / maya-qwen4moe INFO spec=: what its start decided - mtp+lookup, mtp, lookup or off/none;
         #  mtp= alone only says whether the draft block is loaded)
         return [{"mtp": "MTP", "lookup": "Lookup"}[p] for p in str(info["spec"]).split("+") if p in ("mtp", "lookup")]
     modes = []
@@ -3432,6 +3502,11 @@ class RequestStat:
     def __init__(self):
         self.first_token = None
         self.spec_off = False                           # it asked for no drafting (spec=1)
+        self.generated = 0
+        self.phase = "reading the prompt"
+        self.prompt_tokens = 0
+        self.started = None
+        self.max_tokens = None
         self.base = None                                # (time, generated) at the window's start: the rate counts from it
         self.samples = collections.deque(maxlen=4096)   # the samples inside the window, oldest first
 
@@ -3660,6 +3735,22 @@ class Service:
         if n is not None and not (isinstance(top, int) and top >= n):
             raise ValueError("logprobs: this model's engine does not report token log-probabilities (the DeepSeek "
                              "engine does - update Maya (./maya.sh --setup) if it is that one)")
+        # id_slot (llama.cpp's): pin the request to one conversation (GEN slot=<n>); only engines that advertise
+        # INFO slot=1 honour it - others would silently ignore it
+        slot = req.get("id_slot")
+        if slot is not None:
+            if isinstance(slot, bool) or not isinstance(slot, int) or slot < -1:
+                raise ValueError("id_slot: an integer >= 0 (or -1 for auto) is needed")
+            if slot >= 0:
+                info = getattr(self.engine, "info", None) or {}
+                if info.get("slot") != 1:
+                    eng = info.get("engine_kind") or info.get("engine") or "this engine"
+                    raise ValueError(f"id_slot is not supported by {eng}")
+                n_slots = getattr(self.engine, "multi", 0) or 1
+                if slot >= n_slots:
+                    raise ValueError(
+                        f"id_slot={slot} is out of range (this engine has {n_slots} "
+                        f"conversation{'s' if n_slots != 1 else ''}: 0..{n_slots - 1})")
 
     def _is_deepseek_1214(self) -> bool:
         """Select DeepSeek-V4.1-Flash-1214's span-based tokenization (keeps 1017 models unchanged)."""
@@ -4405,12 +4496,22 @@ class Service:
         """The hardware sampler behind GET /metrics (serve/telemetry.py), recording this server's tok/s too."""
         if getattr(self, "telemetry", None) is None:
             from serve.telemetry import Telemetry
+            extra_amd, extra_nv = None, None
+            if getattr(self.engine, "mixed_on", False):
+                mcfg = getattr(self.engine, "mixed_cfg", None) or {}
+                h_be = mcfg.get("helper_backend") or ("cuda" if getattr(self, "backend", None) == "hip" else "hip")
+                h_gpu = int(mcfg.get("gpu", 0) or 0)
+                if h_be == "hip":
+                    extra_amd = [h_gpu]
+                elif h_be == "cuda":
+                    extra_nv = [h_gpu]
             self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
                                                     "prefill_tok_s_mean": self._prefill_tok_s_mean()},
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
                                        amd=getattr(self, "backend", None) == "hip",
                                        intel=getattr(self, "backend", None) == "intel",
+                                       extra_amd=extra_amd, extra_nv=extra_nv,
                                        busy=lambda: bool(self.active or self.status.get("busy") or self.status.get("queued")))
             if isinstance(self.engine, StrataEngine):
                 self.engine.gpu_busy = self._gpu_busy     # the stall watchdog's third sign of work
@@ -4488,7 +4589,7 @@ class Service:
             r = self.latest_request if self.latest_request in self.current_requests else None
         if not s.get("busy") or r is None:
             return 0.0
-        return s["generated"] / max(1e-6, time.time() - r.first_token)
+        return r.generated / max(RATE_MIN_SPAN_S, time.time() - r.first_token)
 
     def _prefill_tok_s_mean(self):
         """Engine-reported mean over newly read tokens, excluding the cached prefix."""
@@ -4566,11 +4667,15 @@ class Service:
         if not report:
             return None
         proc = getattr(self.engine, "proc", None)
+        part = getattr(self.engine, "part", None)
         v = self.vision
         vproc = getattr(v, "proc", None) if v is not None else None
         lent = v is not None and getattr(v, "lend", None) is not None and (vproc is not None or getattr(v, "owed", False))
         listed = {pid for c in cards or [] for pid in c.get("procs") or {}}
-        return gpu_map.view(report, cards, nvml_pids(proc.pid if proc is not None else None, listed),
+        eng_pids = set(nvml_pids(proc.pid if proc is not None else None, listed) or ())
+        if part is not None:
+            eng_pids |= set(nvml_pids(part.pid, listed) or ())
+        return gpu_map.view(report, cards, eng_pids or None,
                             nvml_pids(vproc.pid if vproc is not None else None, listed), lent)
 
     # the GLM engine's live STAT values (StrataEngine._parse_stat) exported as gauges: key -> help
@@ -5098,11 +5203,14 @@ class Service:
             body = parser.malformed.pop(0)
             print(f"[maya] a malformed tool call, sent on as written instead of failing the answer "
                   f"({len(body)} characters): {body!r}", flush=True)
+        while getattr(parser, "implied", None):
+            print(f"[maya] {parser.implied.pop(0)}", flush=True)
 
     def _note(self, n, evs, stat):
         with self.status_lock:
             s = self.status
             s["generated"] = n
+            stat.generated = n
             now = time.time()
             if stat.first_token is None:
                 stat.first_token = now
@@ -5110,31 +5218,47 @@ class Service:
             stat.note(now, n)                           # this request's window over the last RATE_WINDOW_S
             for ev in evs:
                 if ev.kind == "reasoning":
-                    s["phase"] = "thinking"
+                    s["phase"] = stat.phase = "thinking"
                 elif ev.kind == "content":
-                    s["phase"] = "answering"
+                    s["phase"] = stat.phase = "answering"
                 elif ev.kind == "tool_start":
-                    s["phase"], s["tool"] = f"writing a tool call: {ev.call.name}", ev.call.name
+                    s["phase"] = stat.phase = f"writing a tool call: {ev.call.name}"
+                    s["tool"] = ev.call.name
                 elif ev.kind == "tool_call":
-                    s["phase"] = "tool call complete"
+                    s["phase"] = stat.phase = "tool call complete"
                 s["tail"] = (s["tail"] + (ev.text or ""))[-600:]
 
-    def _progress(self, last_print, every=1.0):
+    def _progress(self, last_print, every=1.0, stat=None):
         """A progress line in the server window every `every` seconds while a request runs."""
         now = time.time()
         if now - last_print < every:
             return last_print
         with self.status_lock:
-            s = dict(self.status)
-            r = self.latest_request if self.latest_request in self.current_requests else None
-        el = now - s.get("started", now)
-        if r is None:
-            pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused prefix counts
-            done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{s.get('prompt_tokens', 0):,}"   # as read (#29)
+            if stat is not None:
+                started = stat.started if stat.started is not None else now
+                prompt_tokens = stat.prompt_tokens
+                max_tokens = stat.max_tokens
+                phase = stat.phase
+                generated = stat.generated
+                first_token = stat.first_token
+            else:
+                s = self.status
+                r = self.latest_request if self.latest_request in self.current_requests else None
+                started = s.get("started", now)
+                prompt_tokens = s.get("prompt_tokens", 0)
+                max_tokens = s.get("max_tokens")
+                phase = s.get("phase", "reading the prompt")
+                generated = r.generated if r is not None else s.get("generated", 0)
+                first_token = r.first_token if r is not None else None
+        el = now - started
+        if first_token is None:
+            own = getattr(self.engine, "own_progress", None)
+            pr = own() if stat is not None and callable(own) else getattr(self.engine, "progress", None)
+            done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{prompt_tokens:,}"   # as read (#29)
             print(f"[maya] reading the prompt: {done} tokens, {el:.0f} s so far", flush=True)
         else:
-            rate = s["generated"] / max(1e-6, now - r.first_token)
-            print(f"[maya] {s['phase']}: {s['generated']} of max {s.get('max_tokens')} tokens, {rate:.1f} tok/s, "
+            rate = generated / max(RATE_MIN_SPAN_S, now - first_token)
+            print(f"[maya] {phase}: {generated} of max {max_tokens} tokens, {rate:.1f} tok/s, "
                   f"{el:.0f} s", flush=True)
         return now
 
@@ -5889,6 +6013,9 @@ class Service:
                     self.touch_telemetry()
                     counted = hold[1] = True
                     my_started = self.status["started"]
+                    stat.started = my_started
+                    stat.prompt_tokens = len(ids)
+                    stat.max_tokens = max_new
                     self.last_request_at = time.time()
                 before = getattr(self.engine, "last", None)
                 last_print = time.time()
@@ -6067,7 +6194,7 @@ class Service:
                 try:
                     for t in gen:
                         if t is None:                   # heartbeat while the engine is quiet
-                            last_print = self._progress(last_print)
+                            last_print = self._progress(last_print, stat=stat)
                             own = getattr(self.engine, "own_progress", None)   # this request's (multi: not the latest
                             pr = own() if callable(own) else getattr(self.engine, "progress", None)   # of any)
                             yield "ping", ({"total": pr[1], "cache": pr[2], "processed": pr[0],
@@ -6270,7 +6397,7 @@ class Service:
                             reasoning_tokens += note_tokens if parser.noted else 0
                             note_tokens = 0
                         self._note(n, evs, stat)
-                        last_print = self._progress(last_print)
+                        last_print = self._progress(last_print, stat=stat)
                         for ev in evs:
                             if ev.kind == "content" and join is not None:
                                 # the continuation after a keep: in the client's text it starts a new paragraph (its
@@ -6563,10 +6690,15 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
 
 
 # ------------------------------------------------------------------------------------------------ MCP tool loop
+MCP_LIMIT_NOTE = ("Not run: this answer has used its {n} rounds of tool calls. Answer the user now from the earlier "
+                  "results, and say what is still unknown.")
+
+
 def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
                  mcp_names):
     """Service.run with the MCP tools executed here: the model writes a call to an MCP tool, the server runs it, adds
-    the call and its result to the conversation and lets the model continue - up to `max_rounds` times.  Yields what
+    the call and its result to the conversation and lets the model continue - up to `max_rounds` times, then once more
+    with MCP_LIMIT_NOTE as the result of the calls it still wrote, so the turn ends in an answer.  Yields what
     Service.run yields (text, thinking, the request's own tool calls) plus ("mcp", {...}) for the tool activity, and
     one ("done", ...) at the very end with the output tokens of every round.
 
@@ -6574,7 +6706,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
     turn as always (the client answers it).  MCP calls written in the same answer are then not run (their results
     could not reach the model before the client's)."""
     max_rounds = int(hub.settings["max_rounds"])
-    total, rounds, done = 0, 0, None
+    total, rounds, done, final = 0, 0, None, False
     messages = list(messages)
     while True:
         text, reasoning, calls, own_calls = [], [], [], 0
@@ -6599,17 +6731,22 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
             yield kind, x
         total += done["completion_tokens"]
         run_them = calls and not own_calls and done["finish"] == "stop" and not cancel.is_set()
-        if run_them and rounds >= max_rounds:
+        capped = run_them and rounds >= max_rounds
+        if capped and not final:
             yield "mcp", {"event": "limit", "max_rounds": max_rounds}
-            run_them = False
-        if not run_them:
+        if not run_them or capped:
             for c in calls:                              # announced, never run: close them in the client's view
                 yield "mcp", {"event": "result", "id": c.id, "ok": False, "skipped": True, "text": "not run",
                               "chars": 0, "truncated": False, "ms": 0}
-            break
+            if not capped or final:
+                break
+            # At the limit the model still wants tools: its calls get a note in place of a result and it writes one
+            # more answer from what it has (the same tools stay in the prompt, so the cached prefix is reused).
+            # Calls in that last answer are not run.
+            final = True
         rounds += 1
-        results = []
-        for c in calls:
+        results = [MCP_LIMIT_NOTE.format(n=max_rounds)] * len(calls) if final else []
+        for c in [] if final else calls:
             s, tool = hub.routes().get(c.name, (None, c.name))
             yield "mcp", {"event": "call", "id": c.id, "name": c.name, "server": s.name if s else None,
                           "tool": tool, "arguments": c.arguments, "round": rounds}
@@ -8255,11 +8392,12 @@ def make_handler(svc: Service):
 
         def _update(self):
             # It replaces the server's files and restarts it for every client: only the app's own page
-            self._body()
+            body = self._body()
             if not self._own_page("an update can be started"):
                 return
             try:
-                state = svc.updater.start(svc)
+                req = json.loads(body or b"{}")
+                state = svc.updater.start(svc, expected=req)
             except ValueError as e:
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return

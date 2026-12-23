@@ -139,7 +139,7 @@ class AblateStep(unittest.TestCase):
 
     def test_every_model_has_its_own_repo_and_name(self):
         self.assertEqual(set(maya.ABLATE_DIRECTIONS), {"glm", "glm-dsa", "deepseek", "deepseek-1214", "minimax", "ik2",
-                                                     "qwen4moe"})
+                                                     "qwen4moe", "nemochonk"})
         self.assertEqual(maya.ABLATE_DIRECTIONS["deepseek-1214"],   # (1214: its own direction file, its own repo)
                          ("DeepSeek-V4.1-Flash-1214", "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF"))
         for model, repo in maya.ABLATE_DIRECTIONS.values():

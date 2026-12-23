@@ -40,7 +40,7 @@ class cpu_backend final : public backend {
         info_.n_ctx = opt.n_ctx;
         info_.n_seq_max = opt.n_seq_max;
         info_.n_threads = ref_.n_threads();
-        info_.kv_type = opt.kv == "f16" ? "f16" : opt.kv == "q8" ? "q8" : "f32";
+        info_.kv_type = opt.kv == "auto" ? "auto" : opt.kv == "f16" ? "f16" : opt.kv == "q8" ? "q8" : "f32";
         uint64_t moe_layers = 0;
         for (uint32_t il = 0; il < hp.n_layer; ++il) {
             if (hp.n_ff_exp[il]) { ++moe_layers; }
@@ -147,6 +147,7 @@ class cpu_backend final : public backend {
             sp.embd   = in.embd ? (in.embd + done * (int64_t) info_.n_embd) : nullptr;
             sp.logits = opt.logits == logits_mode::all ? ref_logits::all
                         : (opt.logits == logits_mode::last && last ? ref_logits::last : ref_logits::none);
+            sp.ablate = opt.ablate;
             ref_output out;
             ref_.forward({sp}, sp.logits == ref_logits::none ? nullptr : &out);
             counters_.inputs += (uint64_t) sp.n;
@@ -235,6 +236,21 @@ class cpu_backend final : public backend {
         return restore_point{id, pos, (uint64_t) n};
     }
 
+    bool steering(steer_kind kind) const override {
+        return kind == steer_kind::ablation;
+    }
+    void set_steer(const steer_table & table) override {
+        if (table.kind != steer_kind::ablation) {
+            throw error("cpu backend: only refusal-direction ablation steering is supported");
+        }
+        ref_.set_ablate(table);
+    }
+    void clear_steer(steer_kind kind) override {
+        if (kind == steer_kind::ablation) {
+            ref_.clear_ablate();
+        }
+    }
+
     int32_t draft(int32_t seq, int32_t last, int32_t n_max, float p_min, std::vector<int32_t> & out) override {
         std::vector<float> p;
         return draft_p(seq, last, n_max, p_min, out, p);
@@ -264,10 +280,11 @@ class cpu_backend final : public backend {
         r.n_threads = o.n_threads;
         r.n_ubatch = o.n_ubatch;
         r.mtp = o.mtp;
-        if (o.kv == "f16") { r.kv_type = T_F16; }
+        if (o.kv == "auto") { r.kv_auto = true; r.kv_type = T_F16; }
+        else if (o.kv == "f16") { r.kv_type = T_F16; }
         else if (o.kv == "q8") { r.kv_type = T_Q8_0; }
         else if (o.kv == "f32") { r.kv_type = T_F32; }
-        else { throw error("--kv needs f16, q8 or f32"); }
+        else { throw error("--kv needs auto, f16, q8 or f32"); }
         return r;
     }
 

@@ -17,6 +17,7 @@ namespace nc {
 struct CpuIqMoeScratch {
     std::vector<uint8_t> xq;         // quantized latent activations [T, x_act_bytes]
     std::vector<uint8_t> hq;         // quantized hidden activations [n_pairs, h_act_bytes]
+    std::vector<float>   up_f;       // split-band up activations [n_pairs, Fx] when RB < 256 for q8_K
     std::vector<float>   slot_out;   // [n_pairs, L]
     std::vector<int32_t> exp_ord;    // LPT-sorted expert order [n_uniq]
     std::vector<int32_t> tok_cnt;    // [T]
@@ -26,6 +27,11 @@ struct CpuIqMoeScratch {
 
 // Returns human-readable name of the active runtime-selected CPU IQ SIMD tier ("AVX2+FMA" or "scalar").
 const char * iq_cpu_tier_name();
+
+// Compares every IQ3_S CPU tier this machine supports (AVX-512 BW+VNNI, AVX-512 VBMI) bit for bit against the
+// AVX2 tier on synthetic blocks (1-4 tokens, zero-block skipping on and off, odd row ranges). Returns the number of
+// mismatching outputs (0 = identical), or -1 when no AVX-512 tier is available. Prints details when verbose.
+int iq_cpu_tier_selftest(bool verbose);
 
 // True when `type` is supported by iq_moe_cpu_batch (all IQ/K expert types + MXFP4).
 bool iq_cpu_expert_supported(uint32_t type);

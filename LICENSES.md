@@ -1,13 +1,12 @@
 # Licences of Project Maya
 
-Project Maya is open source under the MIT License (the root [LICENSE](LICENSE)). One part is not: the Qwen4 engine,
-`maya-qwen4moe`, has its own licence, the **Project Maya Attribution License 1.0**. This page says which paths are
-under which licence. Where a file or a directory carries a licence of its own, that licence applies to it.
+The root [MIT License](LICENSE) covers Project Maya except for the paths and third-party materials listed below.
+The Qwen4 and Mistral 5 Nano engines use the **Project Maya Attribution License 1.0**.
+The terms are identical. Each engine has its own Attribution Notice.
 
-## The Qwen4 engine: Project Maya Attribution License 1.0
+## Engines under the Project Maya Attribution License 1.0
 
-The engine and everything that belongs to it alone are under the Project Maya Attribution License 1.0 (SPDX
-identifier `LicenseRef-Maya-Attribution-1.0`):
+The following paths use the SPDX identifier `LicenseRef-Maya-Attribution-1.0`.
 
 | Path | Its licence text |
 | --- | --- |
@@ -17,25 +16,35 @@ identifier `LicenseRef-Maya-Attribution-1.0`):
 | `docs/qwen4moe/` — its documents | [docs/qwen4moe/LICENSE](docs/qwen4moe/LICENSE) |
 | `tools/qwen4moe_*.py` and `tools/test_qwen4moe_*.py` | the text in [src/qwen4moe/LICENSE](src/qwen4moe/LICENSE) |
 | `cmake/qwen4moe.cmake` | the text in [src/qwen4moe/LICENSE](src/qwen4moe/LICENSE) |
+| `src/nemochonk/` — the Mistral 5 Nano engine | [src/nemochonk/LICENSE](src/nemochonk/LICENSE) |
+| `tests/nemochonk/` — its tests and fixtures | [tests/nemochonk/LICENSE](tests/nemochonk/LICENSE) |
+| `tools/nemochonk/` — its tools, except the upstream chat template | [tools/nemochonk/LICENSE](tools/nemochonk/LICENSE) |
+| `tools/nemochonk_*.py` and `tools/test_setup_nemochonk.py` | [src/nemochonk/LICENSE](src/nemochonk/LICENSE) |
+| `include/maya/sycl_compat/nemochonk/` — engine-specific Intel support | [src/nemochonk/LICENSE](src/nemochonk/LICENSE) |
+| `cmake/nemochonk.cmake` | [src/nemochonk/LICENSE](src/nemochonk/LICENSE) |
 
 One file under `tools/qwen4/` is not the engine's own: `tools/qwen4/chat_template.jinja` is a verbatim copy of
 llama.cpp's `models/templates/Qwen4-35B-A3B.jinja` at `c1ba741d`, so it stays under llama.cpp's MIT notice
 ([ref/llama.cpp-qwen4/LICENSE](ref/llama.cpp-qwen4/LICENSE)), as `third_party/ggml/ggml-common.h` does below.
 
-The four `LICENSE` files hold the same text, byte for byte; [src/qwen4moe/LICENSE](src/qwen4moe/LICENSE) is the one
-the engine's build embeds and `maya-qwen4moe --licence` prints. Contributing to these paths is described in
-[CONTRIBUTING.md](CONTRIBUTING.md#qwen4-engine-contributions).
+The Mistral model weights and upstream `tools/nemochonk/chat_template.jinja` retain their upstream terms.
+See the [Mistral model card](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview).
+
+Each engine embeds its own source directory’s licence. Run `maya-qwen4moe --licence` or
+`maya-nemochonk --licence` to print it. See [CONTRIBUTING.md](CONTRIBUTING.md#qwen4-engine-contributions)
+for the contribution terms.
 
 ### The Attribution Notice
 
-The licence (condition 2) asks any program, product or service that includes the engine, or is derived from it, and
-is distributed or made available to others to display this notice wherever it describes itself or its engines:
+Condition 2 requires the applicable notice in the first section of the README, on the website’s main page if
+present, in the user interface and in release notes or announcements as specified in the licence.
 
 > Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
 
-It may be translated and the link shown as a hyperlink, but it must not be shortened or altered otherwise.
-`maya-qwen4moe --version` prints it as its second line, and Maya's engine information page shows it while the Qwen4
-engine runs.
+> Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+
+Each engine prints its notice on the second line of `--version`. The notice may be translated and the link
+shown as a hyperlink. It must otherwise remain intact.
 
 ## Everything else: MIT
 
@@ -44,9 +53,9 @@ particular:
 
 - `serve/` — the shared server (the dashboard, the OpenAI-compatible API, the engines' glue, the `qwen4*` modules
   included): MIT.
-- `maya.py`, `maya.sh`, `tools/maya_quants.py`, `tools/` generally (except the Qwen4 paths listed above), the
+- `maya.py`, `maya.sh`, `tools/maya_quants.py`, `tools/` generally (except the engine paths listed above), the
   scripts and the workflows: MIT.
-- `include/`, `src/` outside `src/qwen4moe/` — the other engines: MIT.
+- Shared headers and other engine code outside the paths listed above remain MIT.
 - `ref/` — the vendored llama.cpp reference (MIT, llama.cpp PR 33626 at `c1ba741d`): its own notices.
 
 ### third_party/

@@ -86,13 +86,19 @@ struct backend_memory {
     uint64_t restore_points = 0; // every restore point held
     uint64_t vram_used     = 0;
     uint64_t ram_used      = 0;
+    uint64_t experts_vram_bytes = 0;  // routed-expert bytes in VRAM (for STAT vram_gb)
+    uint64_t experts_ram_bytes  = 0;  // routed-expert bytes in RAM (for STAT ram_gb)
+    uint64_t experts_ssd_bytes  = 0;  // routed-expert bytes on SSD only (for STAT disk_gb)
 };
 
 // Counters since the backend was made, for the DONE line (fields 9-10) and STAT. Read before and after a request.
 struct backend_counters {
-    uint64_t expert_hits    = 0;  // expert-cache hits (0 without an expert cache)
-    uint64_t expert_lookups = 0;  // expert-cache lookups
-    uint64_t inputs         = 0;  // inputs run through the trunk
+    uint64_t expert_hits     = 0;  // routed-expert VRAM hits
+    uint64_t expert_lookups  = 0;  // total routed-expert lookups
+    uint64_t expert_ram_hits = 0;  // routed experts served from RAM (CPU lane or PCIe)
+    uint64_t expert_ssd_hits = 0;  // routed experts staged from SSD/file
+    uint64_t expert_promos   = 0;  // routed experts promoted into VRAM
+    uint64_t inputs          = 0;  // inputs run through the trunk
 };
 
 enum class logits_mode : uint8_t {
@@ -201,6 +207,13 @@ class backend {
     virtual const backend_info & info() const = 0;
     virtual backend_memory       memory() const = 0;
     virtual backend_counters     counters() const = 0;
+    // True while the backend may still read mapped GGUF pages from the nc::model it was created with.
+    // Backends that copied every weight they need out of the file mappings return false so the caller
+    // can safely call model::release_file_mappings() to drop mapped pages from the working set / RSS.
+    virtual bool                 needs_file_mappings() const { return true; }
+    // Per-GPU VRAM breakdown lines ("VRAM dev=... pci=... total=... free=... weights=... kv=... pool=...")
+    // for the Monitor's "What fills the GPU" map (serve/gpu_map.py). Empty on CPU backends.
+    virtual std::vector<std::string> vram_report(int64_t /*ctx*/) const { return {}; }
 
     // --- sequences ----------------------------------------------------------------------------------------------
     // A new empty sequence, its id. Throws when n_seq_max sequences exist.
@@ -383,6 +396,10 @@ class backend {
         out.clear();
         return false;
     }
+
+    // True when the last seq_append paid a one-time warmup cost (e.g. CUDA/HIP graph capture & instantiation)
+    // so adaptive draft timing skips recording that spike as steady-state verify latency.
+    virtual bool last_step_warmup() const { return false; }
 };
 
 // --- the backends ----------------------------------------------------------------------------------------------
@@ -392,8 +409,8 @@ struct cpu_backend_options {
     int64_t     n_ctx     = 4096;  // inputs a sequence may hold
     int32_t     n_seq_max = 4;     // sequences at once
     uint32_t    n_ubatch  = 512;   // inputs per forward micro-batch
-    bool        mtp       = false; // ignored (no MTP block in this engine)
-    std::string kv        = "f32"; // "f32", "f16" or "q8"
+    bool        mtp       = false; // enable MTP drafter when the model has one
+    std::string kv        = "f32"; // "auto", "f32", "f16" or "q8"
 };
 
 // The FP32 CPU reference (nc_ref) as a backend: the correctness baseline, slow on a big model. Its restore points

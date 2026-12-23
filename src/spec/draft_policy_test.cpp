@@ -70,6 +70,19 @@ int main() {
         for (int i = 0; i < 30; ++i) p.observe(true, 16, 2, 40, cost(16));   // then they stop holding
         check(!p.trust(4, 15, 40), "trust: withdrawn once its drafts stop holding");
     }
+    {
+        DraftPolicy p(16);
+        p.set_context(512);
+        for (int i = 0; i < 6; ++i) p.observe_cost(16, 80.0);
+        const double short_before = p.cost_ms(16);
+        p.set_context(70000);
+        for (int i = 0; i < 6; ++i) p.observe_cost(16, 140.0);
+        const double long_cost = p.cost_ms(16);
+        p.set_context(512);
+        const double short_after = p.cost_ms(16);
+        check(short_after == short_before && long_cost > short_before + 30.0,
+              "set_context before observe_cost keeps >=64K costs out of <8K band");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

@@ -3273,6 +3273,86 @@ void test_decode_trims(cudaStream_t s) {
     test_markov_q8(s);
 }
 
+// ---------------------------------------------------------------- a layer split's hand-off, two devices
+// The producer puts `bytes` into a host-mapped row and flags it; the consumer waits for the flag and copies it into its
+// own device, the same exchange maya-ds4's layer split makes for every window and chunk (xfer_put / xfer_get).  Each
+// round's bytes are compared; the host transport (MAYA_SYCL_MULTI_DEVICE=1 on Intel) must complete every round.
+void test_handoff(int da, int db, int rounds) {
+    namespace sd = maya::ds4;
+    const int devs[2] = {da, db};
+    for (const size_t bytes : {(size_t) 64 << 10, (size_t) 1 << 20, (size_t) 8 << 20, (size_t) 64 << 20}) {
+        void* h = nullptr;
+        CU(cudaHostAlloc(&h, bytes + 64, cudaHostAllocMapped | cudaHostAllocPortable));
+        std::memset(h, 0, bytes + 64);
+        unsigned* flag = nullptr;
+        CU(cudaHostAlloc(&flag, 64, cudaHostAllocMapped | cudaHostAllocPortable));
+        *flag = 0;
+        unsigned* ack = nullptr;
+        CU(cudaHostAlloc(&ack, 64, cudaHostAllocMapped | cudaHostAllocPortable));
+        *ack = 0;
+        float *src = nullptr, *dst = nullptr;
+        unsigned* cnt = nullptr;
+        cudaStream_t st[2] = {nullptr, nullptr};
+        for (int m = 0; m < 2; ++m) {
+            CU(cudaSetDevice(devs[m]));
+            CU(cudaStreamCreate(&st[m]));
+        }
+        CU(cudaSetDevice(devs[0]));
+        CU(cudaMalloc(&src, bytes));
+        CU(cudaMalloc(&cnt, 4));
+        CU(cudaMemset(cnt, 0, 4));
+        CU(cudaSetDevice(devs[1]));
+        CU(cudaMalloc(&dst, bytes));
+        std::vector<uint8_t> pat(bytes), got(bytes);
+        int bad = 0;
+        for (int r = 1; r <= rounds && !bad; ++r) {
+            for (size_t i = 0; i < bytes; ++i) pat[i] = (uint8_t) (i * 2654435761u ^ (unsigned) r * 2246822519u);
+            CU(cudaSetDevice(devs[0]));
+            CU(cudaMemcpy(src, pat.data(), bytes, cudaMemcpyHostToDevice));
+            sd::Xfer put;
+            put.n = 1;
+            put.src[0] = src;
+            put.dst[0] = h;
+            put.bytes[0] = bytes;
+            sd::Xfer get = put;
+            get.src[0] = h;
+            get.dst[0] = dst;
+            std::thread cons([&] {
+                CU(cudaSetDevice(devs[1]));
+                sd::xfer_get(get, flag, (unsigned) r, st[1]);
+                CU(cudaStreamSynchronize(st[1]));
+                sd::set_flag(ack, (unsigned) r, st[1]);
+            });
+            std::thread prod([&] {
+                CU(cudaSetDevice(devs[0]));
+                if (r > 1) sd::wait_flags(ack, 1, 32, (unsigned) r - 1, st[0]);
+                sd::xfer_put(put, flag, (unsigned) r, cnt, st[0]);
+            });
+            prod.join();
+            cons.join();
+            CU(cudaMemcpy(got.data(), dst, bytes, cudaMemcpyDeviceToHost));
+            if (std::memcmp(got.data(), pat.data(), bytes) != 0) {
+                std::printf("hand-off %zu bytes: round %d differs\n", bytes, r);
+                bad = 1;
+            }
+        }
+        if (bad) ++g_fail;
+        std::printf("hand-off of %zu bytes, %d rounds %s\n", bytes, rounds, bad ? "FAIL" : "ok");
+        for (int m = 0; m < 2; ++m) {
+            CU(cudaSetDevice(devs[m]));
+            CU(cudaStreamDestroy(st[m]));
+        }
+        CU(cudaSetDevice(devs[0]));
+        CU(cudaFree(src));
+        CU(cudaFree(cnt));
+        CU(cudaSetDevice(devs[1]));
+        CU(cudaFree(dst));
+        CU(cudaFreeHost(h));
+        CU(cudaFreeHost(flag));
+        CU(cudaFreeHost(ack));
+    }
+}
+
 // ---------------------------------------------------------------- a group of two's chunk all-reduce (ds4_kernels.cu)
 // Two GPUs, a thread and a stream each, the rows and flags host-mapped as maya-ds4's hmap leaves them (mapped,
 // portable, zeroed).  allreduce as before (xfer_put + ar_sum_kernel) and DS4_AR2 1 / 2 (ar2_kernel), interleaved on one
@@ -3752,6 +3832,11 @@ int main(int argc, char** argv) {
     }
     if (argc >= 4 && std::strcmp(argv[1], "--ar") == 0) {   // <device> <device> [rows]: a group of two's all-reduce
         test_ar2(std::atoi(argv[2]), std::atoi(argv[3]), argc >= 5 ? std::atoi(argv[4]) : 30720);
+        std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (argc >= 4 && std::strcmp(argv[1], "--handoff") == 0) {  // <device> <device> [rounds]: a layer split's xfer_put/get
+        test_handoff(std::atoi(argv[2]), std::atoi(argv[3]), argc >= 5 ? std::atoi(argv[4]) : 200);
         std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
         return g_fail ? 1 : 0;
     }

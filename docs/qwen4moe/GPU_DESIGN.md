@@ -1390,6 +1390,46 @@ Q4X_HD float q4x_roundf(float x);    // C roundf (half away from zero): t = trun
   dozen helpers.
 - AdaptiveCpp ignores `reqd_sub_group_size`: it is not a build compiler for the kernels.
 
+### 5.7 Metal
+
+- Target: Metal Shading Language 4.1 (macOS 27 or newer) on an Apple GPU of family Apple7 or newer (M1 and later).
+  MSL 4.1 has generic pointers and references (no address space needed), so the bodies of `gpu/q4k_*.h` compile as
+  written. `src/qwen4moe/metal/q4_metal.h` (the twin of `sycl/q4_sycl.h`) gives `q4_item` from the entry point's
+  attributes, `Q4_WARP` 32 (every pipeline is checked for a SIMD width of 32), the entry-point macros `Q4M_ENTRY` /
+  `Q4M_ENTRY_NOLDS` and the C math names; `q4_gpu.h` maps the primitives onto `simd_shuffle*`, `simd_ballot`,
+  `threadgroup_barrier`, `simdgroup_barrier` and generic `metal::atomic_*` (one call for device and group-local
+  memory). Host-only code in a shared header sits behind `#if !defined(__METAL_VERSION__)`.
+- The library: `metal/q4m_kernels.metal` includes every entry file `metal/q4m_<family>.metal` (the work-group sizes of
+  the `gpu/q4g_*.cu` launchers). `tools/qwen4/metal_flatten.py` makes one source of it (includes inlined, a guard per
+  file, `constant` on program-scope `constexpr` variables, `#line` kept) which the build embeds; the backend compiles
+  it with the runtime compiler at its start (about 4 s cold, 0.04 s from Metal's cache), with `MTLMathModeSafe`,
+  precise functions and `#pragma METAL fp contract(off)` (the safe mode alone still fuses `a*b + c`: measured).
+  Argument structs arrive as bytes at buffer 0 (a struct with a pointer table is no valid buffer type, a generic
+  reference to it is); `q4m_sizes` checks every struct's size and alignment under both compilers at start.
+- The context (`metal/q4m_ctx.h/.mm`): one device, two queues, each one concurrent compute encoder with a memory
+  barrier after every dispatch and command buffers chained by the queue's shared event; buffers shared, untracked and
+  resident through one `MTLResidencySet`; `alloc(device)` returns the GPU address (what the structs hold),
+  `alloc(host_pinned)` the CPU address, `host_mapped` is refused (unified memory: device memory is RAM already).
+  Copies and fills are kernels on the queue; pageable uploads go through a 16 MiB staging ring. `graphs` is false
+  (eager steps).
+- The launchers (`metal/q4m_launch.h`, `metal/q4m_backend.cpp`): plain C++ over `q4m_ops_base::launch`, with the
+  grids, work-group sizes and group-local bytes of the CUDA launchers; they read the host side of the body headers
+  through the emulation's definitions of the device names. FITQ and its 8-bit group-128 repack have no Metal kernels
+  (a FITQ model is refused before the upload); the backend runs the canonical bodies only.
+- 32 KiB of group-local memory (CUDA's launches assume 48): the canonical GEMM's x tile drops its pad
+  (`Q4K_GEMM_PAD` 0: exactly 32 KiB for 16 columns of 512 values), and `gdn_wy` runs the scan (the WY form's
+  matrices take 34 KiB). Each keeps the bits.
+- The norm runs a row per work-group of 256 threads (`q4m_norm_row`): one 16-group sums the squares in the canonical
+  order (`q4k_sumsq16`), the whole group stores the values. `q4k_norm` leaves a row to one 16-group, which an Apple GPU
+  runs latency-bound (a row of 2048 values: 70 us against 12 us). The same bits.
+- `Q4_PROF=1`: every dispatch in a command buffer of its own and a table of GPU time per kernel at the end (copies
+  and fills by size class); `Q4_PROF=2`: the host's encoding and waiting time.
+- Subnormals: Apple GPUs flush FP32 subnormal inputs, intermediates and results to zero (measured on the M4 Max:
+  division and square root are IEEE apart from that, on all 4,194,304 probe inputs). The canonical bits therefore hold
+  wherever no value of a computation is subnormal; the MXFP4 decoder builds a subnormal E8M0 scale from two normal
+  factors on Metal, so its values stay exact. The Metal tests compare a subnormal as the zero of its sign and leave
+  out the special-value cases that plant subnormals.
+
 ## 6. Several GPUs, expert tiers, graphs, MTP
 
 ### 6.1 Layer split first
@@ -1512,6 +1552,15 @@ A canonical result that differs from the emulation on a GPU is a portability bug
 flushed subnormal); the probe kernel of 5.4 narrows it down. What no machine covers stays compile-checked (plan
 section 8).
 
+### 7.6 Metal tests
+
+On a Mac with an Apple7 GPU under macOS 27 (`MAYA_ENABLE_METAL`, `tests/qwen4moe/metal/`): `test_ctx_metal` (the
+context), `test_mm_metal` (every decoder, GEMV and GEMM of `Q4_WTYPES` bit for bit against `q4::dequantize_row` and
+`q4c_gemv_row`, the 128-thread norm), `test_backend_metal` (G12's suite against `make_cpu_backend`), and
+`test_<family>_metal` for attn, decode, elem, gdn, gemm, gemv, hc, head, moe, norm, ple, qsa and selftest: the shared
+test sources with their host side built as the emulation and their kernels launched on the GPU through
+`tests/qwen4moe/metal/q4t_metal.h`. Without such a GPU every one of them exits 77 (skipped).
+
 ## 8. Work breakdown
 
 Each package owns its files; nobody else edits them. Shared headers change only through their owner: `q4_gpu.h`,
@@ -1537,6 +1586,7 @@ on random A35-shaped layers before freezing them (4.0). Order: G0 → G1, G2
 | G11 Head and MTP | `gpu/q4a_head.h`, `gpu/q4k_head.h` (embed, mtp_in, draft_pick), `gpu/q4g_head.cu`, `sycl/q4s_head.cpp` | `gpu/test_head.cpp` | logits N(1e-5) with F32 KV; F16 and Q8_0 KV the targets of 4.0; draft tokens S against `ref_engine::mtp_draft` |
 | G12 Backend | `q4_dev_backend.cpp`, `q4_dev_forward.cpp`, `q4_dev_lane.cpp`, `gpu/q4g_backend.cu`, `sycl/q4s_backend.cpp` | `gpu/test_backend.cpp`; the serve contract tests on the emulated GPU backend | the `q4_backend.h` contract; end to end on the tiny models: against `make_cpu_backend` with F32 KV, logits N(1e-5); with F16 and Q8_0 KV against the oracle runs of 4.0 (same cache type, flash attention off, no rotation; `make_cpu_backend` keeps FP32 KV and is no target there), bars measured from them; argmax equal where the margin is above 1e-3; chunked = one-shot, restore = fresh, copy, draft; all at widths 16, 32, 64; then Step 9 |
 | G13 Vision tower | (plan 4.9) its own design, after 3.1b | | |
+| G14 Metal | `metal/q4_metal.h`, `metal/q4m_*.metal`, `metal/q4m_ctx.h/.mm`, `metal/q4m_launch.h`, `metal/q4m_backend.cpp`, `tools/qwen4/metal_flatten.py` | `metal/test_ctx_metal.mm`, `metal/test_mm_metal.cpp`, `metal/test_backend_metal.cpp`, `metal/test_<family>_metal.cpp` | the G2 to G12 bars on an Apple GPU (B against the CPU twins wherever no value is subnormal); the real model against `make_cpu_backend` with `MAYA_Q4_CPU_LANE=off` |
 
 ## 9. Issues and open questions
 

@@ -1,0 +1,627 @@
+// Project Maya - qwen4moe
+//
+// metal/q4m_backend.cpp - the Metal q4_dev_ops (docs/qwen4moe/GPU_DESIGN.md 3.1, 3.10, 5.7; row G12 of section 8), the
+// twin of gpu/q4g_backend.cu and sycl/q4s_backend.cpp: the device context of metal/q4m_ctx.h plus a launcher per
+// kernel family, and make_gpu_dev_ops / make_gpu_backend for a build that links q4_metal (Q4_WITH_METAL;
+// maya-qwen4moe --backend metal). Every family runs the canonical body of the other backends (the Metal entry points
+// of metal/q4m_*.metal over the shared gpu/q4k_*.h), with the grids, work-group sizes and group-local bytes of
+// gpu/q4g_*.cu, so the schedule (q4_dev_forward.cpp) runs unchanged on an Apple GPU and a step has the bits of the
+// CUDA, HIP and SYCL canonical paths. The fallback kernels of q4_dev_fb run from the same bodies (gpu/q4k_fb.h).
+//
+// Plain C++: the Metal objects stay behind q4m_ops_base::launch. The launchers read the host side of the body headers
+// (the q4a_check_* refusals, the grids and the group-local sizes); the host compiler needs a definition of every name
+// a body uses to parse those headers, and takes them from the CPU emulation's (gpu/q4_gpu_emu.h: plain C++). The Metal
+// compiler is the only one that compiles the bodies for this backend.
+//
+// Metal's 32 KiB of group-local memory: the canonical GEMM's x tile drops its padding (Q4K_GEMM_PAD 0, gpu/q4k_gemm.h)
+// and gdn_wy runs the scan (the WY form's matrices take 34 KiB). The norm runs a row per work-group (q4m_norm_row).
+// All of these keep the bits. FITQ and its 8-bit group-128 repack have no Metal kernels yet: make_gpu_backend refuses
+// a FITQ model before any upload.
+
+#if !defined(Q4_GPU_EMU)
+#    define Q4_GPU_EMU 1  // the host side of the body headers (see above); no body is compiled here
+#endif
+#if !defined(Q4_EMU_WARP)
+#    define Q4_EMU_WARP 32
+#endif
+#define Q4K_GEMM_PAD 0  // the Metal library's tile (metal/q4m_mm.metal compiles q4k_gemm.h with Q4_GPU_METAL)
+
+#include "../gpu/q4a_selftest.h"
+#include "../gpu/q4k_attn.h"
+#include "../gpu/q4k_decode.h"
+#include "../gpu/q4k_elem.h"
+#include "../gpu/q4k_fb.h"
+#include "../gpu/q4k_gdn.h"
+#include "../gpu/q4k_gemm.h"
+#include "../gpu/q4k_gemv.h"
+#include "../gpu/q4k_hc.h"
+#include "../gpu/q4k_head.h"
+#include "../gpu/q4k_moe.h"
+#include "../gpu/q4k_norm.h"
+#include "../gpu/q4k_ple.h"
+#include "../gpu/q4k_qsa.h"
+#include "../gpu/q4k_selftest.h"
+#include "../q4_dev_forward.h"
+#include "q4m_ctx.h"
+#include "q4m_launch.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+// the work-group sizes of the Metal entry points (metal/q4m_*.metal; the q4g_*_nt of the CUDA launchers)
+constexpr int q4m_decode_nt         = 64;
+constexpr int q4m_gemv_small_nt     = 64;    // q4m_gemv64_*
+constexpr int q4m_gemv_small_rows   = 1024;  // outputs up to this many rows take it (measured on the M4 Max)
+constexpr int q4m_norm_row_nt       = 256;  // q4m_norm_row
+constexpr int q4m_hc_nt             = 256;
+constexpr int q4m_moe_nt            = 256;
+constexpr int q4m_moe_small_nt      = 64;
+constexpr int q4m_attn_nt           = 256;
+constexpr int q4m_qsa_pool_nt       = 64;
+constexpr int q4m_qsa_score_nt      = 256;
+constexpr int q4m_qsa_topk_nt       = 512;
+constexpr int q4m_gdn_nt            = Q4K_GDN_NT;
+constexpr int q4m_gdn_c             = Q4A_GDN_WY_C;
+constexpr int q4m_ple_nt            = 256;
+constexpr int q4m_ple_conv_nt       = 256;
+constexpr int q4m_embed_nt          = 64;
+constexpr int q4m_mtp_in_nt         = 128;
+constexpr int q4m_draft_pick_nt     = 512;
+constexpr int q4m_draft_pick_p1_nt  = 512;
+constexpr int q4m_draft_pick_p1_nb  = 64;
+constexpr int q4m_draft_pick_p2_nt  = 256;
+
+unsigned cdiv(int64_t n, int64_t d) {
+    return (unsigned) ((n + d - 1) / d);
+}
+
+// the name of a weight type in the entry points' names (q4m_gemv_Q4_K_1, ...): nullptr for a type of no Metal kernel
+const char * type_name(uint32_t type) {
+    switch (type) {
+#define Q4M_CASE(T) \
+    case q4::T_##T: return #T;
+        Q4_WTYPES(Q4M_CASE)
+#undef Q4M_CASE
+        default: return nullptr;
+    }
+}
+
+// "<family>_<TYPE>" (or "<family>_<TYPE>_<n>"); throws q4::error naming the family for a type without a Metal kernel
+std::string typed(const char * family, uint32_t type, int n = -1) {
+    const char * t = type_name(type);
+    if (t == nullptr) {
+        throw q4::error(std::string("Metal backend: ") + family + ": no kernel for weight type " +
+                        std::to_string(type) +
+                        (type == q4::T_FITQ || type == q4::T_I8G128 ? " (FITQ weights are not supported on Metal yet)"
+                                                                     : ""));
+    }
+    std::string s = std::string(family) + "_" + t;
+    if (n >= 0) {
+        s += "_" + std::to_string(n);
+    }
+    return s;
+}
+
+const char * fb_name(int32_t op) {
+    switch (op) {
+        case q4fb_embed: return "q4m_fb_embed";
+        case q4fb_tap: return "q4m_fb_tap";
+        case q4fb_mtp_cat: return "q4m_fb_mtp_cat";
+        case q4fb_cell_pos: return "q4m_fb_cell_pos";
+        case q4fb_moe_x: return "q4m_fb_moe_x";
+        case q4fb_moe_comb: return "q4m_fb_moe_comb";
+        case q4fb_moe_comb_bf16: return "q4m_fb_moe_comb_bf16";
+        default: return nullptr;
+    }
+}
+
+const char * elem_name(int32_t op) {
+    switch (op) {
+#define Q4M_CASE(O) \
+    case q4_elem_##O: return "q4m_elem_" #O;
+        Q4M_CASE(copy)
+        Q4M_CASE(scale)
+        Q4M_CASE(add)
+        Q4M_CASE(mul)
+        Q4M_CASE(sigmoid)
+        Q4M_CASE(silu)
+        Q4M_CASE(mul_sigmoid)
+        Q4M_CASE(swiglu)
+#undef Q4M_CASE
+        default: return nullptr;
+    }
+}
+
+// a launch: an exception that is not q4::error becomes one naming the family (3.9)
+template <class F> void run(const char * fam, F && f) {
+    try {
+        f();
+    } catch (const q4::error &) {
+        throw;
+    } catch (const std::exception & e) {
+        throw q4::error(std::string("Metal backend: ") + fam + ": " + e.what());
+    }
+}
+
+}  // namespace
+
+// ================================================================================================================
+// the launchers (metal/q4m_launch.h)
+
+bool q4m_type_supported(uint32_t type) {
+    return type_name(type) != nullptr;
+}
+
+void q4m_decode_rows(q4m_ops_base & o, const q4_launch & l, const q4a_decode & d) {
+    q4a_check_decode(d);
+    if (d.n_rows == 0 || d.n_experts == 0) {
+        return;
+    }
+    o.launch(l, typed("q4m_decode_rows", d.w.type).c_str(), q4m_grid{ (unsigned) d.n_rows, (unsigned) d.n_experts, 1u },
+             q4m_decode_nt, 0, d);
+}
+
+void q4m_gemv(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a) {
+    q4a_check_mm(a, "gemv");
+    if (a.w.n_out == 0) {
+        return;
+    }
+    // a narrow output (a decode column): 64 threads a work-group, four rows each, so the rows spread over more of the
+    // GPU's cores (q4m_gemv64_*: the same row per 16-group, the same bits)
+    if (q4_gemv_tc(a.T) == 1 && a.w.n_out <= q4m_gemv_small_rows) {
+        o.launch(l, typed("q4m_gemv64", a.w.type, 1).c_str(), q4m_grid{ cdiv(a.w.n_out, q4m_gemv_small_nt / 16), 1u, 1u },
+                 q4m_gemv_small_nt, 0, a);
+        return;
+    }
+    o.launch(l, typed("q4m_gemv", a.w.type, q4_gemv_tc(a.T)).c_str(), q4m_grid{ cdiv(a.w.n_out, 16), 1u, 1u },
+             Q4_GEMV_NT, 0, a);
+}
+
+void q4m_gemm(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a) {
+    q4a_check_gemm(a, "gemm");
+    if (a.w.n_out == 0) {
+        return;
+    }
+    // a grouped launch (4.7) has one work-group per 16-column block of every tile (<= 64 columns: four blocks)
+    const unsigned gy  = a.tiles != nullptr ? (unsigned) (4 * a.n_tiles) : cdiv(a.T, 16);
+    const size_t   lds = (size_t) 16 * (size_t) q4k_gemm_xcol(q4_seg_len(a.w.n_in)) * sizeof(float);
+    o.launch(l, typed("q4m_gemm", a.w.type).c_str(), q4m_grid{ cdiv(a.w.n_out, 16), gy, 1u }, Q4_GEMM_NT, lds, a);
+}
+
+void q4m_quant_q8(q4m_ops_base & o, const q4_launch & l, const q4a_mm & a) {
+    q4a_check_mm(a, "quant_q8");
+    const int nb = a.w.n_in / 32;
+    o.launch(l, "q4m_quant_q8", q4m_grid{ cdiv(nb, Q4_GEMV_NT / 16), (unsigned) a.T, 1u }, Q4_GEMV_NT, 0, a);
+}
+
+// one work-group of 256 threads a row (q4m_norm_row, metal/q4m_norm.metal): the canonical sum by one 16-group, the
+// stores by the whole group; the bits of q4k_norm, which leaves a row to one 16-group (latency-bound on an Apple GPU)
+void q4m_norm(q4m_ops_base & o, const q4_launch & l, const q4a_norm & a) {
+    q4a_check_norm(a);
+    if (a.rows == 0) {
+        return;
+    }
+    o.launch(l, "q4m_norm_row", q4m_grid{ (unsigned) a.rows, 1u, 1u }, q4m_norm_row_nt, 16, a);
+}
+
+void q4m_rope(q4m_ops_base & o, const q4_launch & l, const q4a_rope & a) {
+    q4a_check_rope(a);
+    if (a.rows == 0) {
+        return;
+    }
+    o.launch(l, "q4m_rope", q4m_grid{ q4a_rope_groups_x(a), q4a_rope_groups_y(a), 1u }, q4k_norm_nt, 0, a);
+}
+
+void q4m_elem(q4m_ops_base & o, const q4_launch & l, const q4a_elem & a) {
+    q4a_check_elem(a);
+    if (a.rows == 0 || a.n == 0) {
+        return;
+    }
+    const char * name = elem_name(a.op);
+    if (name == nullptr) {
+        throw q4::error("Metal backend: elem: unknown op " + std::to_string(a.op));
+    }
+    o.launch(l, name, q4m_grid{ q4a_elem_groups_x(a), q4a_elem_groups_y(a), 1u }, q4k_elem_nt, 0, a);
+}
+
+void q4m_steer(q4m_ops_base & o, const q4_launch & l, const q4a_steer & a) {
+    q4a_check_steer(a);
+    if (a.rows == 0 || a.n == 0 || a.scale == 0.0f) {
+        return;
+    }
+    o.launch(l, "q4m_steer", q4m_grid{ q4a_steer_groups(a), 1u, 1u }, q4k_steer_nt, 0, a);
+}
+
+void q4m_hc_up_mix(q4m_ops_base & o, const q4_launch & l, const q4a_hc_mix & a) {
+    q4a_check_hc_mix(a);
+    o.launch(l, typed("q4m_hc_up_mix", a.w_up.type).c_str(), q4m_grid{ cdiv(a.n_embd, 16), (unsigned) a.T, 1u },
+             q4m_hc_nt, 0, a);
+}
+
+void q4m_hc_combine(q4m_ops_base & o, const q4_launch & l, const q4a_hc_combine & a) {
+    q4a_check_hc_combine(a);
+    const int64_t n = (int64_t) a.T * a.hc * a.n_embd;
+    o.launch(l, "q4m_hc_combine", q4m_grid{ cdiv(n, q4m_hc_nt), 1u, 1u }, q4m_hc_nt, 0, a);
+}
+
+void q4m_router(q4m_ops_base & o, const q4_launch & l, const q4a_router & a) {
+    q4a_check_router(a);
+    o.launch(l, "q4m_router", q4m_grid{ (unsigned) a.T, 1u, 1u }, q4m_moe_nt,
+             q4a_router_lds(q4m_moe_nt, a.ne, a.k0, a.n_groups), a);
+}
+
+void q4m_moe_count(q4m_ops_base & o, const q4_launch & l, const q4a_moe & a) {
+    q4a_check_moe_dispatch(a);
+    if (a.zero_counts) {
+        o.fill(l, a.counts, 0, (size_t) a.n_expert * sizeof(int32_t));  // in order: after the earlier work
+    }
+    o.launch(l, "q4m_moe_count", q4m_grid{ (unsigned) a.T, 1u, 1u }, q4m_moe_small_nt, 0, a);
+}
+
+void q4m_moe_scan(q4m_ops_base & o, const q4_launch & l, const q4a_moe & a) {
+    q4a_check_moe_dispatch(a);
+    o.launch(l, "q4m_moe_scan", q4m_grid{ 1u, 1u, 1u }, q4m_moe_nt, q4k_moe_scan_lds(q4m_moe_nt), a);
+}
+
+void q4m_moe_fill(q4m_ops_base & o, const q4_launch & l, const q4a_moe & a) {
+    q4a_check_moe_dispatch(a);
+    o.launch(l, "q4m_moe_fill", q4m_grid{ (unsigned) a.T, 1u, 1u }, q4m_moe_small_nt, 0, a);
+}
+
+void q4m_moe_up(q4m_ops_base & o, const q4_launch & l, const q4a_moe & a) {
+    q4a_check_moe(a);
+    if (a.k_il == 0) {
+        return;
+    }
+    o.launch(l, typed("q4m_moe_up", q4a_moe_gu_type(a)).c_str(),
+             q4m_grid{ cdiv(a.n_ff, 16), (unsigned) a.k_il, (unsigned) a.T }, q4m_moe_nt, 0, a);
+}
+
+// The slots' d rows in parallel into the lane buffer (q4m_moe_down_dec_*), then the combine in slot order
+// (q4m_moe_combine): the arithmetic of q4k_moe_down, which runs a row's slots one after another. The lane buffer holds
+// the CPU lane's rows of the slots whose expert is not resident (those the device pass skips).
+void q4m_moe_down(q4m_ops_base & o, const q4_launch & l, const q4a_moe & a) {
+    q4a_check_moe(a);
+    if (a.k_il == 0) {
+        return;
+    }
+    if (a.lane != nullptr && a.ldlane >= a.n_embd) {
+        o.launch(l, typed("q4m_moe_down_dec", a.down.type).c_str(),
+                 q4m_grid{ cdiv(a.n_embd, 16), (unsigned) (a.T * a.k_il), 1u }, q4m_moe_nt, 0, a);
+        o.launch(l, "q4m_moe_combine", q4m_grid{ cdiv(a.n_embd, 16), (unsigned) a.T, 1u }, q4m_moe_nt, 0, a);
+        return;
+    }
+    o.launch(l, typed("q4m_moe_down", a.down.type).c_str(), q4m_grid{ cdiv(a.n_embd, 16), (unsigned) a.T, 1u },
+             q4m_moe_nt, 0, a);
+}
+
+void q4m_moe_up_slots(q4m_ops_base & o, const q4_launch & l, const q4a_moe & a) {
+    q4a_check_moe_dispatch(a);
+    if (a.k_il == 0) {
+        return;
+    }
+    o.launch(l, typed("q4m_moe_up_slots", q4a_moe_gu_type(a)).c_str(),
+             q4m_grid{ cdiv(a.n_ff, 16), (unsigned) (a.T * a.k_il), 1u }, q4m_moe_nt, 0, a);
+}
+
+void q4m_moe_down_slots(q4m_ops_base & o, const q4_launch & l, const q4a_moe & a) {
+    q4a_check_moe_dispatch(a);
+    if (a.k_il == 0) {
+        return;
+    }
+    o.launch(l, typed("q4m_moe_down_slots", a.down.type).c_str(),
+             q4m_grid{ cdiv(a.n_embd, 16), (unsigned) (a.T * a.k_il), 1u }, q4m_moe_nt, 0, a);
+}
+
+void q4m_moe_combine(q4m_ops_base & o, const q4_launch & l, const q4a_moe & a) {
+    q4a_check_moe(a);
+    if (a.k_il == 0) {
+        return;
+    }
+    o.launch(l, "q4m_moe_combine", q4m_grid{ cdiv(a.n_embd, 16), (unsigned) a.T, 1u }, q4m_moe_nt, 0, a);
+}
+
+void q4m_attn_prep(q4m_ops_base & o, const q4_launch & l, const q4a_attn_prep & a) {
+    const uint64_t lds  = q4k_attn_prep_check(a);
+    const int      rows = a.nh + 2 * a.kv.nkv + a.ih;
+    o.launch(l, "q4m_attn_prep", q4m_grid{ cdiv(rows, 16), (unsigned) a.seq.T_cap, 1u }, q4m_attn_nt, (size_t) lds,
+             a);
+}
+
+// per sub-batch of ta tokens: the partial slots, then their merge
+void q4m_attn(q4m_ops_base & o, const q4_launch & l, const q4a_attn & a0, int ta) {
+    const uint64_t lds = q4k_attn_args_check(a0, ta);
+    for (int t0 = 0; t0 < a0.seq.T_cap; t0 += ta) {
+        q4a_attn  a = a0;
+        const int n = a0.seq.T_cap - t0 < ta ? a0.seq.T_cap - t0 : ta;
+        a.t0        = t0;
+        o.launch(l, "q4m_attn", q4m_grid{ (unsigned) a.ns_max, (unsigned) a.kv.nkv, (unsigned) n }, q4m_attn_nt,
+                 (size_t) lds, a);
+        o.launch(l, "q4m_attn_merge", q4m_grid{ (unsigned) a.nh, (unsigned) n, 1u }, q4m_attn_nt,
+                 (size_t) (q4a_attn_slots * 4), a);
+    }
+}
+
+void q4m_qsa_pool(q4m_ops_base & o, const q4_launch & l, const q4a_qsa_pool & a, int pools_cap) {
+    const uint64_t lds = q4k_qsa_pool_check(a, pools_cap);
+    if (pools_cap > 0) {
+        o.launch(l, "q4m_qsa_pool", q4m_grid{ cdiv(pools_cap, 4), 1u, 1u }, q4m_qsa_pool_nt, (size_t) lds, a);
+    }
+    const unsigned gx = cdiv(a.seq.T_cap, 4);
+    o.launch(l, "q4m_qsa_tail", q4m_grid{ gx > 0u ? gx : 1u, 1u, 1u }, q4m_qsa_pool_nt, (size_t) (lds / 2), a);
+}
+
+// per sub-batch of ta tokens: the scores of every pool, then the top-k
+void q4m_qsa_select(q4m_ops_base & o, const q4_launch & l, const q4a_qsa_sel & a0, int max_pools, int ta) {
+    const uint64_t lds = q4k_qsa_sel_check(a0, max_pools, ta);
+    const unsigned gx  = (unsigned) (q4a_kpool_pad(max_pools) / 64);
+    for (int t0 = 0; t0 < a0.seq.T_cap; t0 += ta) {
+        q4a_qsa_sel a = a0;
+        const int   n = a0.seq.T_cap - t0 < ta ? a0.seq.T_cap - t0 : ta;
+        a.t0          = t0;
+        o.launch(l, "q4m_qsa_score", q4m_grid{ gx, (unsigned) n, 1u }, q4m_qsa_score_nt, (size_t) lds, a);
+        o.launch(l, "q4m_qsa_topk", q4m_grid{ (unsigned) n, 1u, 1u }, q4m_qsa_topk_nt, (size_t) q4k_topk_lds, a);
+    }
+}
+
+void q4m_gdn_conv(q4m_ops_base & o, const q4_launch & l, const q4a_gdn & a) {
+    q4a_check_gdn(a, "conv");
+    o.launch(l, "q4m_gdn_conv", q4m_grid{ cdiv(q4a_gdn_cd(a), q4m_gdn_nt), cdiv(a.seq.T_cap, Q4K_GDN_CONV_TT), 1u },
+             q4m_gdn_nt, 0, a);
+}
+
+void q4m_gdn_prep(q4m_ops_base & o, const q4_launch & l, const q4a_gdn & a) {
+    q4a_check_gdn(a, "prep");
+    const unsigned gx = std::max(cdiv(2 * a.Hk, q4m_gdn_nt / 16), cdiv(a.Hv, q4m_gdn_nt));
+    o.launch(l, "q4m_gdn_prep", q4m_grid{ gx, (unsigned) a.seq.T_cap, 1u }, q4m_gdn_nt, 0, a);
+}
+
+void q4m_gdn_scan(q4m_ops_base & o, const q4_launch & l, const q4a_gdn & a) {
+    q4a_check_gdn(a, "scan");
+    const char * name = a.S == 16 ? "q4m_gdn_scan_1" : a.S == 32 ? "q4m_gdn_scan_2" : a.S == 64 ? "q4m_gdn_scan_4"
+                      : a.S == 128 ? "q4m_gdn_scan_8" : "q4m_gdn_scan_16";  // 256 (q4a_check_gdn)
+    o.launch(l, name, q4m_grid{ cdiv((int64_t) a.Hv * a.S, q4m_gdn_nt / 16), 1u, 1u }, q4m_gdn_nt,
+             q4k_gdn_scan_lds_bytes(a.S), a);
+}
+
+// The WY chunked form asks 34 KiB of group-local memory for its two 64 x 65 matrices, more than an Apple GPU has
+// (32 KiB): there the sequential scan runs instead, which leaves the same state and outputs as the reference
+// (bit for bit its CPU twin; the WY form is a faster way to the same values, within its N(1e-6) bar)
+void q4m_gdn_wy(q4m_ops_base & o, const q4_launch & l, const q4a_gdn & a) {
+    q4a_check_gdn(a, "wy");
+    if (q4k_gdn_wy_mat_lds_bytes() > o.info(l.dev).lds_max) {
+        q4m_gdn_scan(o, l, a);
+        return;
+    }
+    o.launch(l, "q4m_gdn_wy_mat", q4m_grid{ cdiv(a.seq.T_cap, q4m_gdn_c), (unsigned) a.Hv, 1u }, q4m_gdn_nt,
+             q4k_gdn_wy_mat_lds_bytes(), a);
+    const char * name = a.S == 16 ? "q4m_gdn_wy_state_1" : a.S == 32 ? "q4m_gdn_wy_state_2"
+                      : a.S == 64 ? "q4m_gdn_wy_state_4" : "q4m_gdn_wy_state_8";  // 128 (q4a_check_gdn)
+    o.launch(l, name, q4m_grid{ cdiv((int64_t) a.Hv * a.S, q4m_gdn_nt / 16), 1u, 1u }, q4m_gdn_nt,
+             q4k_gdn_wy_state_lds_bytes(a.S), a);
+}
+
+void q4m_gdn_out(q4m_ops_base & o, const q4_launch & l, const q4a_gdn & a) {
+    q4a_check_gdn(a, "out");
+    o.launch(l, "q4m_gdn_out", q4m_grid{ cdiv(a.Hv, q4m_gdn_nt / 16), (unsigned) a.seq.T_cap, 1u }, q4m_gdn_nt, 0, a);
+}
+
+void q4m_ple_gate(q4m_ops_base & o, const q4_launch & l, const q4a_ple & a) {
+    q4a_check_ple(a);
+    if (q4a_ple_gate_vec_ok(a)) {
+        o.launch(l, "q4m_ple_gate_vec", q4m_grid{ (unsigned) a.seq.T_cap, 1u, 1u }, q4k_ple_gate_vec_nt,
+                 q4k_ple_gate_vec_lds, a);
+        return;
+    }
+    const int32_t rows = a.seq.T_cap * a.hc;
+    o.launch(l, "q4m_ple_gate", q4m_grid{ cdiv(rows, q4m_ple_nt / 16), 1u, 1u }, q4m_ple_nt, 0, a);
+}
+
+void q4m_ple_conv(q4m_ops_base & o, const q4_launch & l, const q4a_ple & a) {
+    q4a_check_ple_conv(a);
+    const int32_t d = a.hc * a.n_embd;
+    if (q4a_ple_conv_2d_ok(a)) {
+        o.launch(l, "q4m_ple_conv_2d", q4m_grid{ cdiv(d >> 2, q4k_ple_conv2d_nt), q4a_ple_conv_2d_gy(a), 1u },
+                 q4k_ple_conv2d_nt, 0, a);
+        o.launch(l, "q4m_ple_conv_hist", q4m_grid{ cdiv(d, q4m_ple_conv_nt), 1u, 1u }, q4m_ple_conv_nt, 0, a);
+        return;
+    }
+    o.launch(l, "q4m_ple_conv", q4m_grid{ cdiv(d, q4m_ple_conv_nt), 1u, 1u }, q4m_ple_conv_nt, 0, a);
+}
+
+// T is not read here: the record is device memory, and the work-groups past the live inputs return (the grid is the
+// record's capacity). Without a table the record carries the rows and the F32 instance only copies.
+void q4m_embed(q4m_ops_base & o, const q4_launch & l, const q4a_head & a) {
+    q4a_check_embed(a);
+    int            qk = 0, bytes = 0;
+    const uint32_t type = q4d_block_of(a.embd.type, qk, bytes) ? a.embd.type : (uint32_t) q4::T_F32;
+    o.launch(l, typed("q4m_embed", type).c_str(), q4m_grid{ (unsigned) (a.seq.T_cap > 0 ? a.seq.T_cap : 1), 1u, 1u },
+             q4m_embed_nt, 0, a);
+}
+
+void q4m_mtp_in(q4m_ops_base & o, const q4_launch & l, const q4a_head & a) {
+    q4a_check_mtp_in(a);
+    o.launch(l, "q4m_mtp_in", q4m_grid{ (unsigned) ((a.seq.T_cap > 0 ? a.seq.T_cap : 1) * a.hc), 1u, 1u },
+             q4m_mtp_in_nt, (size_t) Q4_RED_FLOATS(q4m_mtp_in_nt) * sizeof(float), a);
+}
+
+void q4m_draft_pick(q4m_ops_base & o, const q4_launch & l, const q4a_head & a) {
+    q4a_check_draft_pick(a);
+    if (a.scratch != nullptr && a.n_vocab >= 4096) {
+        o.launch(l, "q4m_draft_pick_p1", q4m_grid{ (unsigned) q4m_draft_pick_p1_nb, 1u, 1u }, q4m_draft_pick_p1_nt,
+                 q4k_draft_pick_p1_lds_bytes(q4m_draft_pick_p1_nt), a);
+        o.launch(l, "q4m_draft_pick_p2", q4m_grid{ 1u, 1u, 1u }, q4m_draft_pick_p2_nt,
+                 q4k_draft_pick_p2_lds_bytes(q4m_draft_pick_p2_nt), a);
+        return;
+    }
+    o.launch(l, "q4m_draft_pick", q4m_grid{ 1u, 1u, 1u }, q4m_draft_pick_nt, q4k_draft_pick_lds_bytes(q4m_draft_pick_nt),
+             a);
+}
+
+void q4m_selftest(q4m_ops_base & o, const q4_launch & l, const q4a_selftest & a) {
+    if (a.n_groups < 1 || (a.nt != 64 && a.nt != 128 && a.nt != 256 && a.nt != 512)) {
+        throw q4::error("Metal backend: selftest: " + std::to_string(a.n_groups) + " work-groups of " +
+                        std::to_string(a.nt) + " threads (64, 128, 256 or 512)");
+    }
+    o.launch(l, ("q4m_selftest_" + std::to_string(a.nt)).c_str(), q4m_grid{ (unsigned) a.n_groups, 1u, 1u }, a.nt,
+             q4k_selftest_lds_bytes(a.nt), a);
+}
+
+namespace {
+
+// ================================================================================================================
+// the ops object: q4_dev_ops over the launchers above, and q4_dev_fb (the fallback kernels, the path switches)
+
+class q4m_ops final : public q4m_ops_base, public q4_dev_fb {
+  public:
+    explicit q4m_ops(const std::vector<int> & devices) : q4m_ops_base(devices) {}
+
+    void fb(const q4_launch & l, const q4a_fb & a) override {
+        run("fallback", [&] {
+            if (a.seq.step == nullptr || a.seq.T_cap <= 0) {
+                throw q4::error("Metal backend: the fallback kernel has no step record");
+            }
+            const char * name = fb_name(a.op);
+            if (name == nullptr) {
+                throw q4::error("Metal backend: unknown fallback op " + std::to_string(a.op));
+            }
+            const int64_t Tc = a.seq.T_cap;
+            int64_t       X = a.n, Y = Tc;
+            switch (a.op) {
+                case q4fb_embed: Y = Tc * a.hc; break;
+                case q4fb_mtp_cat: X = (int64_t) 2 * a.n; Y = Tc * a.hc; break;
+                case q4fb_cell_pos: X = 3; break;
+                case q4fb_moe_x: Y = Tc * (a.k_il > 1 ? a.k_il : 1); break;
+                default: break;
+            }
+            launch(l, name, q4m_grid{ cdiv(X, q4fb_nt), (unsigned) Y, 1u }, q4fb_nt, 0, a);
+        });
+    }
+    void set_fast(bool on) override { fast_ = on; }
+    void reserve_fast(int dev, uint64_t floats) override {
+        (void) dev;
+        (void) floats;
+    }
+
+    // a grouped launch (the prefill MoE's expert blocks, 4.7) and a prompt (T > 8, contiguous columns): the canonical
+    // GEMM (bit for bit the GEMV's column); shorter cuts and gathered columns: the GEMV, 8 columns a launch
+    void mm(const q4_launch & l, const q4a_mm & a) override {
+        if (a.T <= 0 || a.w.n_out == 0) {
+            return;
+        }
+        run("mm", [&] {
+            if (a.tiles != nullptr || (a.T > 8 && a.cols == nullptr)) {
+                q4m_gemm(*this, l, a);
+                return;
+            }
+            for (int32_t t0 = 0; t0 < a.T; t0 += 8) {
+                q4a_mm k = a;
+                k.T      = a.T - t0 < 8 ? a.T - t0 : 8;
+                if (a.cols != nullptr) {
+                    k.cols = a.cols + t0;
+                } else {
+                    k.x = a.x + (int64_t) t0 * a.ldx;
+                    k.y = a.y + (int64_t) t0 * a.ldy;
+                    if (a.y2 != nullptr) {
+                        k.y2 = a.y2 + (int64_t) t0 * a.ldy2;
+                    }
+                    if (a.col_scale != nullptr) {
+                        k.col_scale = a.col_scale + t0;
+                    }
+                }
+                q4m_gemv(*this, l, k);
+            }
+        });
+    }
+    void quant_q8(const q4_launch & l, const q4a_mm & a) override { run("quant_q8", [&] { q4m_quant_q8(*this, l, a); }); }
+    void decode_rows(const q4_launch & l, const q4a_mm & a) override {
+        run("decode_rows", [&] { q4m_decode_rows(*this, l, q4a_decode_all(a)); });
+    }
+    void norm(const q4_launch & l, const q4a_norm & a) override { run("norm", [&] { q4m_norm(*this, l, a); }); }
+    void rope(const q4_launch & l, const q4a_rope & a) override { run("rope", [&] { q4m_rope(*this, l, a); }); }
+    void elem(const q4_launch & l, const q4a_elem & a) override { run("elem", [&] { q4m_elem(*this, l, a); }); }
+    void steer(const q4_launch & l, const q4a_steer & a) override { run("steer", [&] { q4m_steer(*this, l, a); }); }
+    void hc_up_mix(const q4_launch & l, const q4a_hc & a) override {
+        run("hc_up_mix", [&] { q4m_hc_up_mix(*this, l, a.mix); });
+    }
+    void hc_combine(const q4_launch & l, const q4a_hc & a) override {
+        run("hc_combine", [&] { q4m_hc_combine(*this, l, a.combine); });
+    }
+    void router(const q4_launch & l, const q4a_router & a) override { run("router", [&] { q4m_router(*this, l, a); }); }
+    void moe_count(const q4_launch & l, const q4a_moe & a) override {
+        run("moe_count", [&] { q4m_moe_count(*this, l, a); });
+    }
+    void moe_scan(const q4_launch & l, const q4a_moe & a) override { run("moe_scan", [&] { q4m_moe_scan(*this, l, a); }); }
+    void moe_fill(const q4_launch & l, const q4a_moe & a) override { run("moe_fill", [&] { q4m_moe_fill(*this, l, a); }); }
+    void moe_up(const q4_launch & l, const q4a_moe & a) override { run("moe_up", [&] { q4m_moe_up(*this, l, a); }); }
+    void moe_down(const q4_launch & l, const q4a_moe & a) override { run("moe_down", [&] { q4m_moe_down(*this, l, a); }); }
+    void attn_prep(const q4_launch & l, const q4a_attn_prep & a) override {
+        run("attn_prep", [&] { q4m_attn_prep(*this, l, a); });
+    }
+    void qsa_pool(const q4_launch & l, const q4a_qsa & q) override {
+        run("qsa_pool", [&] { q4m_qsa_pool(*this, l, q.pool, q.pools_cap); });
+    }
+    // the scores and the top-k of every sub-batch (qsa_topk is part of this launcher, as on SYCL)
+    void qsa_score(const q4_launch & l, const q4a_qsa & q) override {
+        run("qsa_score", [&] { q4m_qsa_select(*this, l, q.sel, q.max_pools, q4a_attn_ta); });
+    }
+    // attention over every sub-batch, each followed by its merge (attn_merge is part of this launcher)
+    void attn(const q4_launch & l, const q4a_attn & a) override { run("attn", [&] { q4m_attn(*this, l, a, q4a_attn_ta); }); }
+    void gdn_conv(const q4_launch & l, const q4a_gdn & a) override { run("gdn_conv", [&] { q4m_gdn_conv(*this, l, a); }); }
+    void gdn_prep(const q4_launch & l, const q4a_gdn & a) override { run("gdn_prep", [&] { q4m_gdn_prep(*this, l, a); }); }
+    void gdn_scan(const q4_launch & l, const q4a_gdn & a) override { run("gdn_scan", [&] { q4m_gdn_scan(*this, l, a); }); }
+    void gdn_wy(const q4_launch & l, const q4a_gdn & a) override { run("gdn_wy", [&] { q4m_gdn_wy(*this, l, a); }); }
+    void gdn_out(const q4_launch & l, const q4a_gdn & a) override { run("gdn_out", [&] { q4m_gdn_out(*this, l, a); }); }
+    void ple_gate(const q4_launch & l, const q4a_ple & a) override { run("ple_gate", [&] { q4m_ple_gate(*this, l, a); }); }
+    void ple_conv(const q4_launch & l, const q4a_ple & a) override { run("ple_conv", [&] { q4m_ple_conv(*this, l, a); }); }
+    void embed(const q4_launch & l, const q4a_head & a) override { run("embed", [&] { q4m_embed(*this, l, a); }); }
+    void mtp_in(const q4_launch & l, const q4a_head & a) override { run("mtp_in", [&] { q4m_mtp_in(*this, l, a); }); }
+    void draft_pick(const q4_launch & l, const q4a_head & a) override {
+        run("draft_pick", [&] { q4m_draft_pick(*this, l, a); });
+    }
+    void selftest(const q4_launch & l, const q4a_selftest & a) override {
+        run("selftest", [&] { q4m_selftest(*this, l, a); });
+    }
+
+    // the families the launchers above run inside another (as on SYCL): the schedule never calls them
+    void qsa_topk(const q4_launch &, const q4a_qsa &) override { not_built("qsa_topk", "qsa_score runs the top-k"); }
+    void attn_merge(const q4_launch &, const q4a_attn &) override { not_built("attn_merge", "attn runs the merge"); }
+
+  private:
+    [[noreturn]] static void not_built(const char * fam, const char * why) {
+        throw q4::error(std::string("Metal backend: the ") + fam + " kernels are not launched on their own (" + why +
+                        ")");
+    }
+
+    bool fast_ = false;  // the schedule's fast-path switch (the canonical bodies run either way, for now)
+};
+
+}  // namespace
+
+namespace q4 {
+
+std::unique_ptr<q4_dev_ops> make_gpu_dev_ops(const gpu_backend_options & opt) {
+    return std::unique_ptr<q4_dev_ops>(new q4m_ops(opt.devices));
+}
+
+std::vector<q4_dev_info> probe_gpu_devices() {
+    return q4m_probe_devices();
+}
+
+std::unique_ptr<backend> make_gpu_backend(const model & m, const gpu_backend_options & opt) {
+    // refused before the device, the kernel library and the weights' upload
+    if (m.file().is_fitq()) {
+        throw q4::error("Metal backend: the model has FITQ weights, and the Metal backend has no FITQ kernels: use a "
+                        "GGUF quant of the model");
+    }
+    return make_dev_backend(m, opt, make_gpu_dev_ops(opt));
+}
+
+}  // namespace q4

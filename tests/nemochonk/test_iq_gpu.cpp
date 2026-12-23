@@ -19,6 +19,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -336,8 +337,148 @@ bool run_cpu_tests() {
             all_ok &= test_cpu_iq_pair(p0, p1, pr.first, pr.second, T, 2);
         }
     }
+
+    // Targeted check of the 64-row q8_K CPU split path (split_q8k == true):
+    // exercises n_uniq in {1, 3, 4}, Fx in {256, 768, 4096} (up to n_sb_fx=16 / sb_rem[64] boundary),
+    // and uneven pair counts per expert (1, 3, 7, 9, 13, 17 -> non-multiples of c_step).
+    {
+        nc::thread_pool p_wide(8);
+        nc::thread_pool * pools[1] = { &p_wide };
+        nc::CpuIqMoeScratch scratch;
+        struct SplitCase { uint32_t up_t; uint32_t dn_t; int n_uniq; int Fx; std::vector<int> pairs_per_exp; };
+        const SplitCase cases[] = {
+            { nc::T_IQ2_S,   nc::T_IQ2_S,   1,  256, { 1 } },
+            { nc::T_IQ3_XXS, nc::T_IQ3_XXS, 3,  768, { 3, 7, 13 } },
+            { nc::T_IQ3_S,   nc::T_IQ2_S,   4,  768, { 1, 9, 5, 17 } },
+            { nc::T_IQ2_XS,  nc::T_IQ3_XXS, 1, 4096, { 11 } },
+        };
+        for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+            const auto & sc = cases[ci];
+            const int L = 256, Fx = sc.Fx, n_uniq = sc.n_uniq;
+            int T = 0;
+            for (int c : sc.pairs_per_exp) { T = std::max(T, c); }
+            Rng rng(0x5A170000ull ^ (uint64_t) ci * 997ull);
+            const size_t up_rb = nc::row_bytes(sc.up_t, (uint64_t) L);
+            const size_t dn_rb = nc::row_bytes(sc.dn_t, (uint64_t) Fx);
+            const size_t up_es = (size_t) Fx * up_rb;
+            const size_t dn_es = (size_t) L * dn_rb;
+            std::vector<uint8_t> W_up = make_random_weights(sc.up_t, n_uniq * Fx, L, rng.next_u64());
+            std::vector<uint8_t> W_dn = make_random_weights(sc.dn_t, n_uniq * L, Fx, rng.next_u64());
+            std::vector<const uint8_t *> up_p(n_uniq), dn_p(n_uniq);
+            for (int u = 0; u < n_uniq; ++u) {
+                up_p[u] = W_up.data() + (size_t) u * up_es;
+                dn_p[u] = W_dn.data() + (size_t) u * dn_es;
+            }
+            const uint8_t * const * up_arr[1] = { up_p.data() };
+            const uint8_t * const * dn_arr[1] = { dn_p.data() };
+
+            std::vector<float> latent((size_t) T * (size_t) L);
+            for (float & v : latent) { v = rng.next_f32(-1.1f, 1.1f); }
+            std::vector<int32_t> exp_off(n_uniq + 1, 0), pair_toks;
+            std::vector<float>   pair_wts;
+            for (int u = 0; u < n_uniq; ++u) {
+                for (int p = 0; p < sc.pairs_per_exp[(size_t) u]; ++p) {
+                    pair_toks.push_back(p % T);
+                    pair_wts.push_back(rng.next_f32(0.15f, 0.85f));
+                }
+                exp_off[u + 1] = (int32_t) pair_toks.size();
+            }
+
+            // FP32 reference
+            std::vector<float> ref_out((size_t) T * (size_t) L, 0.0f);
+            std::vector<float> wrow_up(L), wrow_dn(Fx), h_tmp(Fx);
+            for (int u = 0; u < n_uniq; ++u) {
+                for (int p = exp_off[u]; p < exp_off[u + 1]; ++p) {
+                    const int t = pair_toks[p];
+                    const float wt = pair_wts[p];
+                    const float * x = latent.data() + (size_t) t * (size_t) L;
+                    for (int r = 0; r < Fx; ++r) {
+                        nc::dequantize_row(sc.up_t, up_p[u] + (size_t) r * up_rb, wrow_up.data(), L);
+                        double acc = 0.0;
+                        for (int i = 0; i < L; ++i) { acc += (double) wrow_up[i] * (double) x[i]; }
+                        h_tmp[r] = clamped_relu2((float) acc);
+                    }
+                    float * dst = ref_out.data() + (size_t) t * (size_t) L;
+                    for (int r = 0; r < L; ++r) {
+                        nc::dequantize_row(sc.dn_t, dn_p[u] + (size_t) r * dn_rb, wrow_dn.data(), Fx);
+                        double acc = 0.0;
+                        for (int i = 0; i < Fx; ++i) { acc += (double) wrow_dn[i] * (double) h_tmp[i]; }
+                        dst[r] += wt * (float) acc;
+                    }
+                }
+            }
+
+            std::vector<float> got_out((size_t) T * (size_t) L, 0.0f);
+            nc::iq_moe_cpu_batch(pools, 1, scratch, sc.up_t, sc.dn_t, n_uniq,
+                                 up_arr, dn_arr, exp_off.data(), pair_toks.data(), pair_wts.data(),
+                                 latent.data(), got_out.data(), T, L, Fx);
+            const ErrStats st = compare_vecs(got_out.data(), ref_out.data(), got_out.size());
+            if (!(st.rms_rel < 0.025f)) {
+                std::fprintf(stderr,
+                             "FAIL CPU split_q8k case %zu (%s/%s, n_uniq=%d, Fx=%d): rms_rel=%.5f max_abs=%.5f\n",
+                             ci, nc::type_name(sc.up_t), nc::type_name(sc.dn_t), n_uniq, Fx, st.rms_rel, st.max_abs);
+                all_ok = false;
+            }
+        }
+    }
     std::printf("CPU IQ MoE tests: %s\n", all_ok ? "PASS" : "FAIL");
     return all_ok;
+}
+
+void bench_cpu_iq(int n_threads) {
+    const int L = 768, Fx = 4096, n_exp = 8;
+    const uint32_t types[] = {nc::T_IQ3_S, nc::T_IQ3_XXS, nc::T_IQ2_S, nc::T_IQ2_XS, nc::T_IQ2_XXS};
+    nc::thread_pool pool(n_threads > 0 ? n_threads : 6);
+    nc::thread_pool * pools[1] = {&pool};
+    nc::CpuIqMoeScratch scratch;
+    std::printf("CPU IQ MoE bench (tier=%s, threads=%d, L=%d, Fx=%d, n_exp=%d):\n",
+                nc::iq_cpu_tier_name(), pool.size(), L, Fx, n_exp);
+    for (uint32_t t : types) {
+        const size_t up_rb = nc::row_bytes(t, (uint64_t) L);
+        const size_t dn_rb = nc::row_bytes(t, (uint64_t) Fx);
+        const size_t up_es = (size_t) Fx * up_rb;
+        const size_t dn_es = (size_t) L * dn_rb;
+        std::vector<uint8_t> W_up = make_random_weights(t, n_exp * Fx, L, 0x101ull ^ t);
+        std::vector<uint8_t> W_dn = make_random_weights(t, n_exp * L, Fx, 0x202ull ^ t);
+        std::vector<const uint8_t *> up_p(n_exp), dn_p(n_exp);
+        for (int e = 0; e < n_exp; ++e) {
+            up_p[e] = W_up.data() + (size_t) e * up_es;
+            dn_p[e] = W_dn.data() + (size_t) e * dn_es;
+        }
+        const uint8_t * const * up_arr[1] = {up_p.data()};
+        const uint8_t * const * dn_arr[1] = {dn_p.data()};
+        const double bytes = (double) n_exp * (double) (up_es + dn_es);
+        for (int T : {1, 4}) {
+            std::vector<int32_t> exp_off(n_exp + 1), pair_toks;
+            std::vector<float>   pair_wts;
+            exp_off[0] = 0;
+            for (int e = 0; e < n_exp; ++e) {
+                for (int tok = 0; tok < T; ++tok) {
+                    pair_toks.push_back(tok);
+                    pair_wts.push_back(0.25f);
+                }
+                exp_off[e + 1] = (int32_t) pair_toks.size();
+            }
+            std::vector<float> lat((size_t) T * (size_t) L, 0.2f);
+            std::vector<float> out((size_t) T * (size_t) L, 0.0f);
+            // Warmup + timed reps
+            nc::iq_moe_cpu_batch(pools, 1, scratch, t, t, n_exp, up_arr, dn_arr,
+                                 exp_off.data(), pair_toks.data(), pair_wts.data(),
+                                 lat.data(), out.data(), T, L, Fx);
+            double best_ms = 1e30;
+            for (int rep = 0; rep < 5; ++rep) {
+                const auto t0 = std::chrono::steady_clock::now();
+                nc::iq_moe_cpu_batch(pools, 1, scratch, t, t, n_exp, up_arr, dn_arr,
+                                     exp_off.data(), pair_toks.data(), pair_wts.data(),
+                                     lat.data(), out.data(), T, L, Fx);
+                const double ms = (double) std::chrono::duration_cast<std::chrono::microseconds>(
+                                      std::chrono::steady_clock::now() - t0).count() * 1e-3;
+                if (ms < best_ms) { best_ms = ms; }
+            }
+            std::printf("  %-8s T=%d: %6.2f ms (%.1f GB/s eff, %.2f MB)\n",
+                        nc::type_name(t), T, best_ms, (bytes / 1e6) / best_ms, bytes / 1e6);
+        }
+    }
 }
 
 // ================================================================================================
@@ -911,15 +1052,26 @@ bool run_gpu_tests(int dev) {
 }  // namespace
 
 int main(int argc, char ** argv) {
-    int  dev      = 0;
-    bool cpu_only = false;
+    int  dev       = 0;
+    int  threads   = 0;
+    bool cpu_only  = false;
+    bool bench_cpu = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a(argv[i]);
         if (a == "--device" && i + 1 < argc) {
             dev = std::atoi(argv[++i]);
+        } else if (a == "--threads" && i + 1 < argc) {
+            threads = std::atoi(argv[++i]);
         } else if (a == "--cpu-only") {
             cpu_only = true;
+        } else if (a == "--bench-cpu") {
+            bench_cpu = true;
         }
+    }
+
+    if (bench_cpu) {
+        bench_cpu_iq(threads);
+        return 0;
     }
 
     bool ok = run_cpu_tests();

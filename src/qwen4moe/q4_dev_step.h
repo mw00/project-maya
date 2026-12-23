@@ -12,6 +12,10 @@
 
 #pragma once
 
+// The Metal compiler (src/qwen4moe/metal/) reads the step record's header only: q4_step, its flags, q4_none.
+#if !defined(__METAL_VERSION__)
+#include "q4_kv_clock.h"
+#include "q4_kv_config.h"
 #include "q4_dev_ple.h"  // q4_ple_table
 
 #include <array>
@@ -27,6 +31,7 @@ class thread_pool;
 }  // namespace q4
 
 class q4_ple_cache;
+#endif  // !__METAL_VERSION__
 
 // ================================================================================================================
 // the step record (design 3.8)
@@ -39,6 +44,7 @@ enum : int32_t {
     q4_step_window     = 16,  // record intermediate state snapshots after inputs 0 .. T-2 on the device
     q4_step_win_rows   = 32,  // a window's norms run one token at a time (devices whose fast norm changes with the row count)
     q4_step_argmax     = 64,  // device-side greedy argmax over output head (skips full logit D2H)
+    q4_step_tok_raw    = 128, // off_embd holds raw quantised tok_embd rows [T][row_bytes] for GPU decode
 };
 
 // Built by the host, copied to the device once per step at the start of the record; the arrays follow it, 16-byte
@@ -64,6 +70,8 @@ struct q4_step {
 static_assert(sizeof(q4_step) == 60, "q4_step: the record header is 15 four-byte fields");
 
 constexpr uint32_t q4_step_header_bytes = 64;  // the header's room at the start of a record
+
+#if !defined(__METAL_VERSION__)
 
 // What a record has room for.
 struct q4_step_dims {
@@ -220,6 +228,7 @@ struct q4_step_input {
 
 struct q4_step_options {
     bool              tok_rows     = false;    // decode token rows on the host into off_embd (3.3)
+    bool              tok_raw_ok   = false;    // allow compact raw tok_embd rows in off_embd for GPU decode (T >= 32)
     bool              mtp_tok_rows = false;    // decode separate MTP token rows into off_mtp_embd when mtp_tok_embd != tok_embd
     bool              zero_tail    = true;     // zero trailing padding past T (false for GPU decode hot path)
     bool              ple_prefetch = true;     // fetch and pin a step's PLE rows through the cache before the gather
@@ -296,7 +305,11 @@ class q4_step_builder {
 // ================================================================================================================
 // the per-sequence state block and the KV pages (design 3.6, 3.7, 4.14)
 
+#endif  // !__METAL_VERSION__
+
 constexpr uint64_t q4_none = ~(uint64_t) 0;  // "not on this device"
+
+#if !defined(__METAL_VERSION__)
 
 // One slot of the per-sequence state block on one device (a sequence or a restore point), every part 256-byte
 // aligned: per GDN layer the conv window [cd][dc - 1] then the state [Hv][S][S] (row j value dim, column i key dim),
@@ -318,18 +331,32 @@ q4_state_layout q4_plan_state(const q4::hparams & hp, int32_t il0, int32_t il1, 
                               uint32_t kv_type);
 
 // One KV page: page_cells cells of every attention layer of the device (and the MTP layer when it is there): K and V
-// [page_cells][nkv] rows of hd values of kv_type, and for QSA layers the pooled keys [page_cells / kp] rows of idim
-// values of kv_type (design 3.6: the indexer keys are kept in the KV type).
+// in separate spans. KVarN packs [group][head][slice] tiles, other formats store [cell][head] rows.
+// The QSA indexer uses kv_type independently of the K/V encoding.
 struct q4_kv_layout {
     int32_t               page_cells = 0;  // lcm(256, kp)
     uint64_t              page_bytes = 0;
     uint32_t              kv_type    = 1;  // T_F16, T_Q8_0 or T_F32
     std::vector<uint64_t> k_off, v_off;    // per layer (n_layer_all entries; q4_none elsewhere)
     std::vector<uint64_t> kp_off;          // per QSA layer
+    std::vector<q4::kv_config> formats;    // effective K/V formats and tail per attention layer
+    uint64_t clock_slot_bytes = 0;
+    std::vector<uint64_t> clock_off;
+    std::vector<q4::kv_clock::layout> clocks;
+    uint32_t ring_cells = 0;
+    uint64_t ring_slot_bytes = 0;          // separate from page memory, one contiguous region per slot
+    std::vector<uint64_t> ring_k_off, ring_v_off;
+
+    uint64_t vram_per_slot(uint64_t pages) const {
+        return ring_slot_bytes + (clock_slot_bytes ? clock_slot_bytes : pages * page_bytes);
+    }
 };
 
 // Throws q4::error for a KV type other than F16, Q8_0 or F32, or a head (or indexer head) size Q8_0 cannot hold.
 q4_kv_layout q4_plan_kv(const q4::hparams & hp, int32_t il0, int32_t il1, bool mtp, uint32_t kv_type);
+
+q4_kv_layout q4_plan_kv(const q4::hparams & hp, int32_t il0, int32_t il1, bool mtp, const q4::kv_config & cfg,
+                        int64_t n_ctx, int32_t max_append, int32_t resident = 0);
 
 // Bytes of one K or V row of hd values (F16, Q8_0 or F32).
 uint64_t q4_kv_row_bytes(uint32_t kv_type, int32_t hd);
@@ -364,3 +391,4 @@ class q4_kv_pages {
     std::vector<int32_t> tab_, count_, free_;
     uint64_t             version_ = 0;
 };
+#endif  // !__METAL_VERSION__

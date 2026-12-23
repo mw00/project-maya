@@ -104,6 +104,16 @@ void iq_gpu_quant_x_q8(const float * x, int x_stride, int8_t * xq, float * xd,
                        int n_in, int rows, void * stream);
 
 // Standalone self-test helper: builds CSR grouping (uniq_eids, exp_off, sorted_pairs, d_n_uniq) on GPU.
+// Tiled grouped MoE dp4a kernels for prompt reading on CUDA GPUs without WMMA (IQ3_S): up (down = false; y is the
+// [pair][n_out] clamped-ReLU^2 output) or down (down = true; y is slot_out, scaled by wts). Same inputs as the
+// grouped launchers above.
+bool iq_gpu_tiled_supported(uint32_t type);
+void iq_gpu_launch_moe_grouped_tiled_dp4a(uint32_t type, bool down, const uint8_t * W, const uint8_t * const * table,
+                                          uint64_t expert_stride, int n_in, int n_out, int k, int max_u,
+                                          const int32_t * uniq_eids, const int32_t * exp_off,
+                                          const int32_t * sorted_pairs, const int32_t * d_n_uniq, const float * wts,
+                                          const void * xq, const float * xd, float * y, bool wave_local,
+                                          void * stream);
 void iq_gpu_group_pairs(const int32_t * ids, int n_pairs, int n_exp,
                         int32_t * uniq_eids, int32_t * exp_off, int32_t * sorted_pairs,
                         int32_t * d_n_uniq, void * stream);

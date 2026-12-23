@@ -1,0 +1,328 @@
+# CLI Flags & Key Settings Reference
+
+A complete reference for command-line flags and key environment variables across Project Maya's launcher (`./maya.sh` / `START-MAYA.bat` / `maya.py`), HTTP server (`serve/server.py`), and every Maya engine binary.
+
+For the exhaustive list of low-level `MAYA_*` tuning variables and JSON config keys, see [docs/SETTINGS.md](SETTINGS.md). For first-time setup walkthroughs, see [docs/SETUP.md](SETUP.md).
+
+## Contents
+
+- [How Maya's CLI layers work](#how-mayas-cli-layers-work)
+- [Cross-Engine Support Matrix](#cross-engine-support-matrix)
+- [Launcher CLI Flags (`maya.sh` / `maya.py`)](#launcher-cli-flags-mayash--mayapy)
+  - [Model & Setup](#model--setup)
+  - [Context & KV Cache](#context--kv-cache)
+  - [Memory, GPUs & Offloading](#memory-gpus--offloading)
+  - [Server & Concurrency](#server--concurrency)
+  - [Speed, Drafting & Calibration](#speed-drafting--calibration)
+  - [Building & Packaging](#building--packaging)
+  - [Benchmarking & Diagnostics](#benchmarking--diagnostics)
+- [HTTP Server Flags (`serve/server.py`) & API Options](#http-server-flags-serveserverpy--api-options)
+- [Engine-Specific Flags & Key Environment Variables](#engine-specific-flags--key-environment-variables)
+  - [`maya-nemochonk` (Mistral 5 Nano)](#maya-nemochonk-mistral-5-nano)
+  - [`maya-qwen4moe` (Qwen4-35B-A3B)](#maya-qwen4moe-qwen4-35b-a3b)
+  - [`maya-ds4` (DeepSeek-V4.1-Flash)](#maya-ds4-deepseek-v41-flash)
+  - [`maya-hy4` (Hy4-Flash)](#maya-hy4-hy4-flash)
+  - [`maya-ik2` (Inkling 2 Mini & Small)](#maya-ik2-inkling-2-mini--small)
+  - [`maya-ling` (Ling-3.2-air)](#maya-ling-ling-32-air)
+  - [`maya-mm3` (MiniMax-M3.1-Flash)](#maya-mm3-minimax-m31-flash)
+  - [`maya` (GLM-5.3-Flash & GLM-5.3)](#maya-glm-53-flash--glm-53)
+  - [`maya-metal` & `maya-mm3-metal` (Apple Silicon, experimental)](#maya-metal--maya-mm3-metal-apple-silicon-experimental)
+- [Known Current Limitations](#known-current-limitations)
+
+---
+
+## How Maya's CLI layers work
+
+1. **Launcher (`./maya.sh` on Linux/macOS, `START-MAYA.bat` on Windows, both running `maya.py`):** Sets up models, compiles engines, writes `maya-<model>.json`, and launches the dashboard and API server.
+   - **Setup flags** (such as `--model`, `--context`, `--kv`, `--ablation`, `--fast-drafting`) are saved into `maya-<model>.json`. When starting an already-installed config, setup flags are ignored unless you also pass `--setup`.
+   - **Start flags** (such as `--port`, `--host`, `--api-key`, `--gpus`, `--config`) apply directly on start. A few runtime flags (`--parallel`, `--vram-reserve-mib`, `--drafting`, `--mmap-experts`, `--fast-prefill`, `--mixed-gpus`) also update the active config when passed on start.
+2. **HTTP Server (`serve/server.py`):** Exposes the web dashboard, OpenAI-compatible `/v1/*` API, Anthropic-compatible `/v1/messages`, `/v1/responses`, and Maya's model API (`/api/*`). Normally started automatically by `maya.py`.
+3. **Engine binaries (`maya`, `maya-ds4`, `maya-mm3`, `maya-hy4`, `maya-ik2`, `maya-ling`, `maya-qwen4moe`, `maya-nemochonk`, `maya-metal`):** Speak Maya's stdio protocol (`--serve`) or run one-shot generation, perplexity/KLD scoring, and diagnostics directly.
+
+---
+
+## Cross-Engine Support Matrix
+
+| Feature / Flag | `maya` (GLM) | `maya-ds4` (DeepSeek) | `maya-mm3` (MiniMax) | `maya-hy4` (Hy4) | `maya-ik2` (Inkling 2) | `maya-ling` (Ling 3.2) | `maya-qwen4moe` (Qwen4) | `maya-nemochonk` (Mistral 5 Nano) | `maya-metal` (Apple Silicon) |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`--serve`** (server protocol) | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
+| **`--parallel N`** (concurrent requests) | 1–8 | 1–8 | 1–8 | No (1) | 1–8 (Mini only) | No (1) | Yes | Yes | No (1) |
+| **`id_slot`** (API slot pinning, v1.2.31+) | No | No | No | No | No | No | No | Yes | No |
+| **Context flag** | `--max-context` | `--max-context` | `--max-context` | `--max-context` | `--max-context` / `--ctx` | `--max-context` / `--ctx` | `--max-context` / `--ctx` | `--max-context` / `--ctx` | `--max-context` |
+| **KV cache precision** | `--kv` (`fp16`, `int8`, `q4_0`, `k8v4`) | Env / auto | `--kv-cache` (`bf16`, `int8`, `fp8`, `fp4`, `K,V`) | `--kv` (`auto`, `f16`, `q8`) | Env (`IK2_KV_*`) | `--kv` (`fp16`, `q8`) | `--kv` (`f16`, `q8`) | `--kv` (`auto`, `f16`, `q8`, `f32`) | `--kv-f16`, `--kv-f32` |
+| **KV streaming** (`--kv-streaming` / `--kv-resident`) | Yes | No | Yes | Yes (+ `--kv-spill`) | Yes | No | Ignored (compat) | Yes | No |
+| **RAM cap / budget flag** | Env (`MAYA_GLM_RAM_GB`) | `--ssd-cache` / `--mmap-experts` | `--cache-gb` | `--pin-experts` / `--pin-engram` | `--cache-gb` | `--pin-ram-gib`, `--ram-cap-gib` | Env | `--ram-gb` | `--expert-gb` |
+| **VRAM reserve flag** | `--vram-reserve-mib` | `--reserve-mib` | `--reserve-gb` | `--reserve-gb` | Env | `--reserve-gb` | `--reserve-gb` | `--reserve-gb` | `--expert-gb` |
+| **Drafting** | MTP, DFlash2 (`--dflash`), suffix | DSpark (`--dspark`), suffix | DSpark (`--dspark`), suffix | MTP, DFly2 (`--drafting`), lookup | MTP / DSpark (`--draft`) | MTP (`--drafting`, `--spec-k`), lookup | MTP + lookup (`--drafting`) | MTP + lookup (`--drafting`) | MTP, DFlash2 (`--dflash`) |
+| **`--repeatable`** (deterministic parity) | Env / seed | Yes (v1.2.31+) | Deterministic cuBLAS | No | No | Yes | Yes | Yes (v1.2.32+) | No |
+| **Session parking (`*_SLOT_KEEP`)** | `MAYA_GLM_SLOT_KEEP` | `MAYA_DS4_SLOT_KEEP` | No | `MAYA_HY4_SLOT_KEEP` | No | `--restore-dir` | `MAYA_Q4_SLOT_KEEP` | `MAYA_NC_SLOT_KEEP` (CPU + GPU) | No |
+| **Refusal ablation (`--ablate`)** | Yes | Yes | Yes | No | Yes | No | Yes | Yes | No |
+| **Vision (images)** | `--vision` (5.3-Flash) | `--vision` | `--vision` | `--vision` | `--image-token` | `--mmproj` / `--vision` | `--mmproj` | `--mmproj` | No (text only) |
+| **Backends** | CUDA, HIP, Intel (exp.) | CUDA, HIP, Intel (1214 exp.) | CUDA, HIP | CUDA, HIP, Intel (exp.) | CUDA, HIP, Intel | CUDA, HIP | CUDA, HIP, Intel, CPU | CUDA, HIP, Intel, CPU | Metal, CPU |
+
+---
+
+## Launcher CLI Flags (`maya.sh` / `maya.py`)
+
+Run `./maya.sh <flags>` on Linux/macOS or `START-MAYA.bat <flags>` on Windows.
+
+### Model & Setup
+
+| Flag | Values / Type | Default | What it does |
+| --- | --- | --- | --- |
+| `--setup` | flag | off | Re-run setup instead of starting the currently installed model. Required to apply setup-time flags (`--context`, `--model`, `--kv`, `--ablation`, etc.) to an existing install. |
+| `--model MODEL` | setup id | asked interactively | Select a model and quant directly (e.g. `glm-maya-s`, `deepseek-1214-maya-xs`, `minimax-maya-xs`, `hy4-flash-maya-xs`, `ling-3.2-air-maya-s`, `nemochonk-maya-l`, `qwen4-fitq-4.0bpw`, `inkling-2-mini`, `inkling-2-small`). See [docs/MODELS.md](MODELS.md) for all IDs. |
+| `--backend BACKEND` | `cuda`, `hip`, `metal`, `intel`, `cpu` | auto-detected | Choose the compute backend. `metal` is experimental (Apple Silicon, text only). `intel` targets discrete Intel Arc GPUs (A/B-series, >=8 GB). `cpu` builds CPU-only for Qwen4 or Mistral 5 Nano. |
+| `--config FILE` | path to JSON | most recently used | Start, benchmark (`--bench`), or report (`--report`) using a specific installed `maya-<model>.json` config. |
+| `--models-dir DIR` | directory path | `../Maya-data/models` | Base directory where downloaded models are stored (one subfolder per model). Use a fast NVMe SSD. |
+| `--model-dir DIR` | directory path | unset | Use existing local model files for DeepSeek, MiniMax, Hy4, Qwen-3.8, or EXL3 folders. Must be writable so the pack can be written inside it. |
+| `--gguf-dir DIR\|FILE` | path | auto-scanned in `~/models*` | Use existing local GLM-5.3-Flash GGUF files (folder or first shard). Must be writable. |
+| `--import-model FOLDER` | directory path | unset | Scan `FOLDER` (any filenames or subfolders) for Maya's published files by size and SHA-256, and move them into the models directory. |
+| `--copy` | flag | off | Used with `--import-model`: copy files across drives instead of moving them, leaving originals intact. |
+| `--download-model` | flag | off (prompts `y/N`) | Download model files automatically without asking for confirmation. |
+| `--no-vision` | flag | off (vision enabled) | Text-only setup: skip downloading and building the image encoder (saves ~1.1 GB+ depending on model). |
+| `--ablation MODE` | `on`, `off` | `on` (new config) | Setup flag for GLM, DeepSeek, MiniMax, and Inkling 2 Mini: `on` loads the refusal direction (each API request still opts in via `ablate`, off by default); `off` leaves it out completely. |
+| `--yes` | flag | off | Accept all recommended interactive prompts automatically. Model downloads still require `--download-model`. |
+| `--plain` | flag | off | Run setup in plain text (line-by-line prompts) instead of the full-screen TUI. |
+| `--check` | flag | off | Check hardware, drivers, and toolchain on this machine, then exit without building or starting. |
+| `--no-start` | flag | off | Complete setup (or calibration), then exit without starting the server/dashboard. |
+
+#### Model-Specific Quant & Component Selectors
+
+| Flag | Values | Model / Notes |
+| --- | --- | --- |
+| `--ds4-quant QUANT` | `maya-s`, `maya-m`, `maya-xs`, `exl3-2.25`, `1214-maya-xs`, `1214-maya-s`, `1214-maya-m`, `1214-gguf-q4`, `1214-gguf-q8`, `1214-exl3`, `1214-exl3-3.5` | DeepSeek-V4.1-Flash quant selection (equivalent to `--model deepseek-*`). Retired 1017 keys (`exl3`, `exl3-3.5`, etc.) still work when passed explicitly. |
+| `--mm3-quant QUANT` | `maya-xs` (`gguf-xs`), `maya-s` (`gguf-s`), `exl3` | MiniMax-M3.1-Flash quant selection. |
+| `--hy4-quant QUANT` | `maya-xs`, `maya-s`, `maya-m`, `maya-l`, `q4_k_m` | Hy4-Flash quant selection (`q4_k_m` is Tencent's AngelSlim GGUF). |
+| `--qwen-quant QUANT` | `q5_k_m`, `ud-iq2_xs` | Qwen-3.8-Flash-Next quant selection. |
+| `--qwen4moe-quant QUANT` | Any offered Qwen4 GGUF/FITQ quant name | Qwen4-35B-A3B quant selection (default: largest that fits GPU + context). |
+| `--qwen4moe-engram TABLE` | `Q8_0`, `Q4_K_M`, ..., `own` | Qwen4 n-gram (PLE) table source; `own` uses the quant's own table shard. |
+| `--qwen4moe-mtp CHOICE` | `q8`, `builtin` | Qwen4 MTP drafter: `q8` (2.0 GB Q8_0 file, default for GGUFs and all-VRAM FITQ) or `builtin` (embedded MTP block). |
+| `--qwen4moe-vision CHOICE` | `BF16`, `F32`, `off`, etc. | Qwen4 vision projector (`mmproj`) precision or `off` for text-only. |
+| `--nemochonk-quant QUANT` | `maya-s`, `maya-m`, `maya-l` | Mistral 5 Nano quant selection (`maya-l` lossless ~60 GB, `maya-m` IQ3_S ~46 GB, `maya-s` IQ2_M ~39 GB). |
+
+### Context & KV Cache
+
+| Flag | Values / Type | Default | What it does |
+| --- | --- | --- | --- |
+| `--context N` | integer (tokens) | `32768` (GLM, Mistral 5 Nano) / `65536` (DeepSeek, MiniMax, Hy4, Qwen-3.8) | Context window size in tokens. Setup flag: saved into `maya-<model>.json` (use `--setup --context N` to change an existing install). |
+| `--kv FORMAT` | `auto`, `f16`, `q8` | `auto` | Mistral 5 Nano (`maya-nemochonk`) KV cache format: `auto` uses F16 up to 512K then switches in-place to Q8; `f16` or `q8` pins that precision. |
+| `--qwen4moe-kv FORMAT` | `q8` (`int8`), `f16` | `q8` | Qwen4-35B-A3B KV cache format: `q8` (~half the VRAM of F16) or `f16`. |
+
+### Memory, GPUs & Offloading
+
+| Flag | Values / Type | Default | What it does |
+| --- | --- | --- | --- |
+| `--gpu ID` | integer | auto | Run on a single specific GPU (CUDA: `nvidia-smi` index; HIP: KFD topology order on Linux, `hipInfo` order on Windows). |
+| `--gpus LIST` | comma-separated IDs (e.g. `0,1,2`) | auto | Split model layers across up to 16 GPUs. |
+| `--vram-reserve-mib N` | integer (MiB, `>= 0`) | `700` (GLM), `600` (DeepSeek), `1024` (MiniMax), `715` (Hy4) | VRAM left free per GPU for the driver, desktop, and other apps. Saved into the config even when passed on start. Increase on Windows (e.g. `2048`) if the driver spills VRAM to system RAM. |
+| `--mmap-experts MODE` | `auto`, `on`, `off` | `auto` | DeepSeek: `auto`/`on` reads non-VRAM experts in place from files via mmap; `off` copies them into RAM (with `DS4_REQUIRE_ALL_RAM=1` for all experts). Updates the config on start. |
+| `--mixed-gpus MODE` | `on`, `off`, `helper`, `split`, or `LAYERS` | auto-measured on first start | Experimental (Linux, DeepSeek & GLM): combine an AMD GPU and an NVIDIA card. `on` uses both in the model's preferred layout; `split` or a layer count puts the first layers on the discrete card; `off` uses the AMD GPU alone. |
+| `--force-fit` | flag | off | GLM-5.3-Flash: proceed with setup even when the fit check estimates the quant will not fit on a single NVIDIA card (warns instead of stopping). |
+
+### Server & Concurrency
+
+| Flag | Values / Type | Default | What it does |
+| --- | --- | --- | --- |
+| `--host ADDR` | IP / hostname | `127.0.0.1` | Bind address for the dashboard and API. Use `0.0.0.0` to allow LAN/remote access (always pair with `--api-key`). |
+| `--port N` | integer | `8080` | TCP port for the web dashboard and API. |
+| `--api-key KEY` | string | unset | Require `Authorization: Bearer <KEY>` or `x-api-key: <KEY>` on API endpoints and the dashboard. |
+| `--parallel N` | `1`–`8` | `1` | Decode up to `N` concurrent requests together (GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Inkling 2 Mini; also supported on `maya-qwen4moe` and `maya-nemochonk`). Each extra slot takes context VRAM from the expert cache. MiniMax disables KV streaming and DSpark when `N > 1`; Inkling 2 Mini disables drafting when `N > 1`. |
+| `--env KEY=VALUE` | repeatable | none | Persist an engine environment variable into `maya-<model>.json` (e.g. `--env MAYA_GLM_RAM_HEADROOM_GB=4`). Can be passed multiple times. |
+
+### Speed, Drafting & Calibration
+
+| Flag | Values / Type | Default | What it does |
+| --- | --- | --- | --- |
+| `--draft TYPE` | `mtp`, `dflash2` | `mtp` | GLM drafter choice: `mtp` uses the model's built-in MTP block; `dflash2` downloads and uses the DFlash2 block drafter (NVIDIA RTX 30/A100+, Apple Silicon, or single AMD Ryzen AI Max APU). |
+| `--drafting MODE` | `measure`, `on`, `off`, `mtp`, `dfly2` | `measure` (with `--yes`) / asked | Control speculative drafting. `measure` benchmarks on your hardware and keeps drafting only if faster; `on`/`off` forces it without measuring. On Hy4-Flash, `mtp`/`dfly2` selects a specific drafter; on Qwen4, `on`/`mtp` enables MTP. Updates config on start. |
+| `--fast-drafting MODE` | `on`, `off` | `off` (asked where applicable) | Hy4-Flash setup flag for small GPUs: `on` switches KV cache to 8-bit so the DFly2 drafter fits alongside the requested context (faster decode, slight wording difference). |
+| `--fast-prefill MODE` | `on`, `off` | `off` | DeepSeek: enable per-layer cone prefill skipping (`DS4_YOCO_CONE=1`) for faster long-prompt reading (answers can shift slightly). Updates config on start. |
+| `--calibrate` | flag | off | Measure and save optimal CPU-lane settings (PCIe share, CPU threads; on DeepSeek also tensor-parallel groups), then start the model (add `--no-start` to tune only). |
+| `--speed-calibration` | flag | off | Measure sustained decode speed with vs. without the drafter (DFlash2 or DSpark), keep the faster choice, then start the model. |
+| `--no-speed-calibration` | flag | off | Alias for `--drafting on`: enable drafting without running the speed calibration. |
+| `--ds4-calibrate-layout` | flag | off | With `--setup` on Linux AMD DeepSeek GGUF: benchmark single, split, and helper layouts and keep the fastest confirmed layout (`--gpu`/`--gpus` take priority). |
+
+### Building & Packaging
+
+| Flag | Values / Type | Default | What it does |
+| --- | --- | --- | --- |
+| `--nvcc PATH` | path to `nvcc` | newest compatible | Specify which CUDA `nvcc` compiler to use when building engines. |
+| `--host-compiler PATH` | compiler binary | system default | C++ host compiler passed to `nvcc` (e.g. `g++-12` when the system `g++` is newer than CUDA supports). |
+| `--llama-dir DIR` | directory path | auto-fetched | Use a local `llama.cpp` checkout at the pinned commit instead of downloading its source. |
+| `--rebuild` | flag | off | Force recompiling the engine binary. |
+| `--full-build-output` | flag | off | Print full compiler output to the terminal instead of one progress line per step (same as `MAYA_BUILD_OUTPUT=full`). |
+| `--repack` | flag | off | Rebuild the engine's model pack from the source GGUF/EXL3 files. |
+
+### Benchmarking & Diagnostics
+
+| Flag | Values / Type | Default | What it does |
+| --- | --- | --- | --- |
+| `--bench` | flag | off | Run the standard benchmark on the installed model (3 greedy 256-token decode prompts + 2K/8K prefill) and write `maya-bench.txt`. Stop any running server first. |
+| `--compare BUILD` | folder or git ref | unset | With `--bench`: run an alternated A/B benchmark against another Maya folder or git ref (checks exactness first, then speed). |
+| `--bench-rounds N` | integer | `2` | With `--bench --compare`: number of alternated rounds per build. |
+| `--bench-smoke` | flag | off | With `--bench`: quick smoke check (2 short answers, no 2K/8K prefill) to verify loading and output. |
+| `--bench-wait MIN` | float (minutes) | `10.0` | With `--bench`: minutes to wait for a quiet machine before aborting (`0` refuses immediately). |
+| `--bench-lock-ok` | flag | off | With `--bench`: allow running when a manual GPU lock is already held (same as `MAYA_BENCH_LOCK_OK=1`). |
+| `--bench-tokens FILE` | path | unset | With `--bench`: save each request's greedy token IDs to a JSON file for parity comparisons. |
+| `--bench-text-ref REF` | git ref | current tree | With `--bench`: slice the 2K/8K prefill prompts from a fixed git ref's docs so prompts stay identical across commits. |
+| `--bench-export PATH` | path | unset | With `--bench` (or `--export-bench`): write a privacy-sanitized local JSON (`schema_version: 1`) and Markdown (`.md`) benchmark export to local `PATH` (directory, file stem, `.json`, or `.md`; refuses to overwrite existing files). No automatic submission; local paths only; strips paths, usernames, hostnames, IPs, GPU UUIDs/serials, PCI addresses, prompts, outputs, and raw logs. |
+| `--export-bench [PATH]` | optional path | `maya-bench.txt` | Export an existing local `maya-bench.txt` (or `maya-bench-results.txt`) to privacy-sanitized local JSON + Markdown without re-running the benchmark. Optional `PATH` may be an existing local result `.txt` file or a local output path; combine with `--bench-export OUT` to specify both. No automatic submission; local paths only. |
+| `--report` | flag | off | Write `maya-report.txt` (hardware, setup config, recent speed lines) for attaching to GitHub issues. Sends nothing over the network. |
+
+---
+
+## HTTP Server Flags (`serve/server.py`) & API Options
+
+`maya.py` launches `serve/server.py` automatically, but you can invoke it directly for custom automation or systemd services:
+
+```sh
+.venv/bin/python serve/server.py --engine maya --config maya-<model>.json --port 8080
+```
+
+| Flag | Values / Type | Default | What it does |
+| --- | --- | --- | --- |
+| `--engine TYPE` | `maya`, `mock` | `mock` | Engine backend (`maya` runs the real binary from `--config`; `mock` serves scripted replies for UI/API testing). |
+| `--config FILE` | JSON path | required for `maya` | Engine config JSON written by setup (`exe`, `args`, `cwd`, `tokenizer`, `model_name`, `env`, etc.). |
+| `--host ADDR` | IP / hostname | config `host` or `127.0.0.1` | Listen address (`0.0.0.0` for network access; pair with `--api-key`). |
+| `--port N` | integer | `8095` | HTTP listen port (`maya.py` passes `8080` by default). |
+| `--gpu SPEC` | `0` or `0,2` | config `gpu` | Override GPU index or comma-separated multi-GPU list. |
+| `--tokenizer DIR` | directory path | config `tokenizer` or `pack/full/tokenizer` | Tokenizer directory (falls back to a byte tokenizer in `mock` mode). |
+| `--open` | flag | off | Open the local web dashboard in the default browser once the model is ready. |
+| `--idle-unload SECONDS` | float (`0` = never) | config `idle_unload_s` or `0` | Unload the engine after `SECONDS` of inactivity to free VRAM and RAM; the next request reloads it automatically. |
+| `--fit-max-tokens` | flag | off (returns HTTP 400) | Clamp `max_tokens` to remaining context instead of rejecting with 400 (also `"fit_max_tokens": true` in config). |
+| `--api-key KEYS` | comma-separated keys | `$MAYA_API_KEY` | Require authentication on `/v1/*` (`Authorization: Bearer ...` or `x-api-key`). |
+| `--mcp-config FILE` | JSON path | config `mcp_servers` | Load MCP servers in Claude Desktop's `{"mcpServers": {...}}` format for web chat tool calling. |
+| `--script TEXT` | repeatable string | short greeting | For `--engine mock`: canned responses returned in order (last one repeats). |
+| `--parent-pipe` | flag | off | Internal flag used by `maya.py`: stop the server cleanly when stdin closes or the parent exits. |
+
+### Key Server Environment Variables & Request Fields
+
+- **`id_slot` (API request field, v1.2.31+):** Optional integer in OpenAI/chat completion requests to pin a request to a specific `--parallel` conversation slot (`0..N-1`), or `-1` for automatic prefix matching. Prevents unrelated short requests from evicting a long active conversation's KV cache. Supported on **`maya-nemochonk`** (which advertises `INFO slot=1`); cleanly rejected with HTTP 400 on engines without slot pinning.
+- **`UR_L0_USE_IMMEDIATE_COMMANDLISTS=1` (Intel Arc on Linux/WSL2):** Automatically defaulted to `1` (along with `SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS=1`) by both `maya.py` and `serve/server.py` on Linux/WSL2 Intel Arc SYCL spawns unless explicitly set in your shell or config `env`. Windows is left untouched. Set `0` to revert to batched command lists.
+- **`MAYA_API_KEY`:** Default value for `--api-key`.
+- **`MAYA_SERVER_LOG`:** Path to tee server stdout/stderr (defaults to the config's `log` field; set `0` for terminal only).
+- **`MAYA_ENGINE_QUIT_S`:** Grace period in seconds (default `50`) for the engine to flush parked sessions on shutdown before force-stopping.
+
+---
+
+## Engine-Specific Flags & Key Environment Variables
+
+All engine binaries accept `--help` for their built-in flag summary and `--serve` for Maya's stdio server protocol. For the complete environment-variable catalog, see [docs/SETTINGS.md](SETTINGS.md).
+
+### `maya-nemochonk` (Mistral 5 Nano)
+
+**Binary:** `maya-nemochonk` (`src/nemochonk/nc_main.cpp`) · **Backends:** `cpu`, `cuda`, `hip`, `sycl`
+
+- **Model & hardware:** `--model` / `--gguf` / `-m FILE`, `--backend cpu|cuda|hip|sycl`, `--gpus 0,1`, `--discrete-only` (ignore iGPU/APU when discrete GPUs are present), `--layer-split auto|N0,N1`, `--reserve-gb G`, `--ram-gb N` (RAM cap in GiB for offloaded experts), `--expert-cache auto|MIB`, `--cpu-threads N`.
+- **Context & KV cache:** `--max-context` / `--ctx N`, `--kv auto|f16|q8|f32` (`auto` keeps F16 up to 512K, then switches in-place to Q8), `--kv-streaming auto|on|off`, `--kv-resident N`, `--prefill-chunk N` / `--prefill auto|N`, `--parallel N`, `--prompt-cache N` (0–64 restore points).
+- **Drafting & vision:** `--drafting auto|on|off|mtp|lookup|mtp+lookup`, `--mtp FILE`, `--spec-min-p P`, `--mmproj FILE`, `--vision-cpu`, `--vision-threads N`.
+- **Ablation & one-shot:** `--ablate FILE`, `--ablate-default on|off`, `--ablate-layer N`, `--ablate-scale F`, `--ids` / `--prompt-ids` / `--tokens`, `-n` / `--n-predict N`, `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--seed`, `--greedy`, `--print-text`, `--no-stop`, `--repeatable` (**v1.2.32+**: deterministic across starts — fixed `draft_policy` curve + fixed prefill seeds + no startup BW probe/runtime promotion), `--info`, `--backends`, `--version`, `--license`.
+- **Key environment variables:**
+  - `MAYA_NC_REPEATABLE=1` (**v1.2.32+**): Same as `--repeatable` (off by default, zero speed cost to default runs). Freezes `draft_policy` to its fixed cost curve, uses fixed prefill stage cost seeds, skips `MAYA_NC_BW_PROBE`, and disables runtime expert promotion/rebalancing/hot-swapping.
+  - `MAYA_NC_CPU_FLOW=0` (**v1.2.31+**): Use the two-pass CPU-lane path (all up bands, then all down bands) instead of the default single-socket flow pipeline (`1`). Useful on multi-core CPUs where the flow pipeline decodes slowly; outputs match the default.
+  - `MAYA_NC_KV_AUTO_THRESHOLD`: Token threshold for `--kv auto` F16 → Q8 conversion (default `524288`).
+  - `MAYA_NC_TP`: Control tensor parallelism on multi-GPU setups (`0` forces layer split, `1` enables TP).
+  - `MAYA_NC_CPU_MOE`: Override automatic CPU-lane vs. PCIe expert streaming (`0` disables CPU MoE).
+  - `MAYA_NC_HOT_SWAP`: Enable/disable dynamic hot-expert VRAM swapping (default `1` when staging).
+  - `MAYA_NC_P2P_PROBE`: Control multi-GPU P2P round-trip probing.
+  - `MAYA_NC_SLOT_KEEP=1` (plus `MAYA_NC_SLOT_CAP`, `MAYA_NC_SLOT_MIN`, `MAYA_NC_SLOT_MIB`, `MAYA_NC_SLOT_FILE`, `MAYA_NC_SLOT_FILE_MIB`; `MAYA_Q4_SLOT_*` aliases also accepted): Park idle conversations (KV cache + GDP recurrent state + restore points) in RAM on session switches and persist to `.ncslots` on disk across restarts (CPU, CUDA, HIP, and SYCL backends).
+  - `id_slot`: Supported in API requests when running with `--parallel N` (**v1.2.31+**).
+
+### `maya-qwen4moe` (Qwen4-35B-A3B)
+
+**Binary:** `maya-qwen4moe` (`src/qwen4moe/q4_main.cpp`) · **Backends:** `cpu`, `cuda`, `hip`, `sycl` · **Full switch list:** [docs/qwen4moe/SWITCHES.md](qwen4moe/SWITCHES.md)
+
+- **Model & placement:** `--model` / `--gguf` / `-m FILE`, `--ple FILE` (separate n-gram table), `--mtp FILE` (separate Q8_0 MTP drafter), `--mmproj FILE`, `--backend cpu|cuda|hip|sycl`, `--gpus L`, `--layer-split auto|N0,N1`, `--reserve-gb G`, `--cpu-threads N`.
+- **Context, concurrency & drafting:** `--max-context` / `--ctx N` (default up to `32768`), `--kv f16|q8`, `--prefill-chunk N` / `--prefill auto|N` (default `512`), `--parallel N`, `--prompt-cache N` (default `8`), `--drafting auto|on|off|mtp|lookup|mtp+lookup`, `--spec-min-p P` (default `0.5`).
+- **Calibration, ablation & parity:** `--cal-file FILE`, `--ignore-cal`, `--recalibrate`, `--repeatable` (bit-exact across runs/lanes; forces FP32 prefill residual), `--ablate FILE` (`--ablate-default`, `--ablate-layer`, `--ablate-scale`), `--control-vector FILE`, `--control-vector-scaled`, `--control-vector-layer-range A B`, `--cvec-mode add|project`, `--cvec-dir per-layer|single:L`.
+- **Scoring & diagnostics:** `--info`, `--check-file`, `--ppl FILE`, `--kld FILE`, `--kld-save OUT`, `--chunks N`, `--bench-lane [LAYER]`, `--parts-check`, `--parts N`, `--dump-logits FILE`, `--encode-image` / `--dump-image` / `--size WxH`.
+- **Key environment variables:**
+  - `MAYA_Q4_SLOT_KEEP=1` (plus `MAYA_Q4_SLOT_CAP`, `MAYA_Q4_SLOT_MIN`, `MAYA_Q4_SLOT_MIB`, `MAYA_Q4_SLOT_FILE`, `MAYA_Q4_SLOT_FILE_MIB`): Park idle conversations in RAM/disk and persist across restarts.
+  - `MAYA_Q4_SNAPSHOTS`, `MAYA_Q4_SNAPSHOT_MIB`, `MAYA_Q4_SNAPSHOT_EVERY`, `MAYA_Q4_SNAPSHOT_WRITTEN`: Prompt restore-point budget and cadence.
+  - `MAYA_Q4_RES16`: CUDA prompt residual precision (`2`/`fp16` default, `1`/`bf16`, `0` FP32; ignored under `--repeatable`).
+  - `MAYA_Q4_GPU_PEER=0`: Disable direct GPU-to-GPU peer copies and stage through host RAM.
+  - `MAYA_Q4_POOL_SPIN_US`: CPU thread-pool spin-wait before sleep (`0` default).
+  - `MAYA_Q4_WATCHDOG_S`: Watchdog timeout in seconds (default `1800`, `0` off).
+
+### `maya-ds4` (DeepSeek-V4.1-Flash)
+
+**Binary:** `maya-ds4` (`src/ds4/ds4_main.cpp`) · **Backends:** CUDA, HIP, Intel SYCL (1214 experimental)
+
+- **Model & placement:** `--pack DIR`, `--gpus 0,1,...`, `--tp N` (tensor-parallel group size), `--layer-split`, `--max-context N`, `--reserve-mib N`, `--vram-experts F`, `--cpu-threads N`, `--threads on|off`, `--mmap-experts on|off|auto`, `--ssd-cache GB|auto|off`, `--ssd-policy lru|lfu`, `--expert-profile FILE|none`, `--no-expert-cache`, `--profile-readonly`, `--profile-out OUT`.
+- **Concurrency, drafting & parity:** `--parallel N` (`1`–`8`), `--prefill-chunk N`, `--dspark on|off|none`, `--dspark-conf F`, `--suffix-draft N`, `--vision on|off`, `--experts N` (lossy: route top-N only), **`--repeatable`** (**v1.2.31+**: pins expert placement with `--no-expert-cache`, no PCIe lane split, read-only profile, and enables last-token decode windowing for deterministic solo and concurrent parity).
+- **Ablation & diagnostics:** `--ablate FILE` (`--ablate-layer`, `--ablate-scale`, `--ablate-default`), `--pack-info`, `--profile-run FILE`, `--spec-eval FILE`, `--ppl FILE`, `--sampler-test N`, `--multi-check`, `--parts-check`, `--marks-check`, `--graphs-check`, `--version`.
+- **Key environment variables:**
+  - `MAYA_DS4_SLOT_KEEP=1` & `MAYA_DS4_KEEP_THINKING=1`: Park conversations across turns/restarts and keep `reasoning_content` in tool-less chats so prefix reuse hits.
+  - `MAYA_DS4_LAST_WINDOW=1` (**fixed in v1.2.31**): Evaluate the prompt's final token in its own 1-token decode window (auto-enabled under `--repeatable` or `MAYA_DS4_LANE_PARITY=1`; set `0` to disable).
+  - `DS4_YOCO_CONE=1`: Fast long-prompt prefill cone (set via `--fast-prefill on`).
+  - `DS4_REQUIRE_ALL_RAM=1`: Fail instead of spilling experts to SSD when `--mmap-experts off`.
+  - `DS4_INDEX_TC=1`: Run MLA indexer scores on matrix/tensor cores (AMD).
+
+### `maya-hy4` (Hy4-Flash)
+
+**Binary:** `maya-hy4` (`src/hy4/hy4_main.cpp`) · **Backends:** CUDA, HIP, Intel SYCL (experimental)
+
+- **Model & placement:** `--pack DIR`, `--gpus LIST`, `--layer-split auto|LIST`, `--tp auto|N`, `--main-gpu ID`, `--max-context N`, `--reserve-gb G`, `--vram-experts F`, `--cpu-threads N`, `--pin-experts`, `--pin-engram`, `--gpu-fetch`, `--profile FILE`, `--profile-out FILE`, `--room-report`.
+- **KV cache & prefill:** `--kv auto|f16|q8`, `--kv-streaming auto|on|off`, `--kv-resident N`, `--kv-spill auto|on|off`, `--kv-spill-dir DIR`, `--chunk auto|N`, `--snap-every N`.
+- **Drafting & vision:** `--drafting auto|on|off|mtp|dfly2`, `--mtp`, `--dfly2`, `--draft N`, `--draft-floor F`, `--draft-more N`, `--draft-sure F`, `--draft-streak N`, `--lookup on|off`, `--lookup-max N`, `--lookup-match N`, `--lookup-hot N`, `--vision on|off`.
+- **Diagnostics:** `--kld FILE`, `--kld-topk FILE`, `--kld-save OUT`, `--chunks N`, `--bench-lane LAYER`, `--bench-experts N`, `--bench-tokens N`, `--trace N`, `--verbose`.
+- **Key environment variables:**
+  - `MAYA_HY4_SLOT_KEEP=1`: Park conversations across switches and restarts.
+  - `HY4_LOOKUP=0|1`: Toggle prompt-lookup copy drafting.
+
+### `maya-ik2` (Inkling 2 Mini & Small)
+
+**Binary:** `maya-ik2` (`src/ik2/ik2_main.cu`) · **Backends:** CUDA, HIP, Intel SYCL
+
+- **Model & runtime:** `--model FILE`, `--gpus N` (number of GPUs), `--max-context` / `--ctx N` (default `262144`), `--cache-gb G` (default `60`), `--threads N` (default `8`), `--chunk N` (default `2048`), `--parallel N` (Mini all-VRAM single-GPU), `--kv-streaming auto|on|off`, `--kv-resident N`, `--draft FILE`, `--drafting`, `--image-token ID` (default `200054`), `--eos ID,...`.
+- **Ablation & diagnostics:** `--ablate FILE` (`--ablate-layer`, `--ablate-scale`, `--ablate-default`), `--tokens IDS|@FILE`, `--gen N`, `--dump FILE`, `--check-sampling`, `--serve`, `--serve-ik2`.
+- **Key environment variables:** `IK2_NUMA_BALANCE=1` (keep kernel AutoNUMA default), `IK2_SPLIT_EARLY`, `IK2_ARC_TUNE`, `IK2_HFETCH`, `IK2_PART`, `IK2_TWO_GRAPH` (see [docs/SETTINGS.md](SETTINGS.md#inkling-2-small) and [docs/INKLING2.md](INKLING2.md)).
+
+### `maya-ling` (Ling-3.2-air)
+
+**Binary:** `maya-ling` (`src/ling/ling_main.cu`) · **Backends:** CUDA, HIP
+
+- **Model & placement:** `--gguf` / `--model` / `-m FILE`, `--gpus` / `--device LIST`, `--layer-split N0,N1`, `--auto-sort-gpus` / `--no-auto-sort-gpus`, `--offload auto|gpu|mix|cpu`, `--mix-k-gpu N`, `--expert-vram-gib F`, `--pin-ram-gib F`, `--ram-cap-gib F`, `--reserve-gb F`, `--cpu-threads N`, `--direct` / `--no-direct`, `--no-graph`, `--no-cache-warm`, `--no-promo`.
+- **Context, prefill & drafting:** `--ctx` / `--max-context N`, `--kv fp16|q8`, `--prefill-chunk N`, `--prefill-block N`, `--ep` / `--no-ep`, `--drafting auto|on|off`, `--mtp`, `--spec-k 0|1|2|3|auto`, `--draft-floor F` (default `0.50`), `--draft-cum F` (default `0.25`), `--lookup on|off`, `--lookahead on|off`, `--mmproj PATH`, `--vision off`.
+- **Parity, profiles & restore:** `--repeatable`, `--lane-parity`, `--profile PATH`, `--profile-out PATH`, `--no-profile`, `--cal-file PATH`, `--recalibrate`, `--restore-dir DIR`, `--restore-dir-max-mb N`.
+- **Diagnostics:** `--mtp-check`, `--bench-lane`, `--dump-decode-logits PATH`, `--prompt-ids FILE`, `--prompt TEXT`, `--n-predict N`, `--temp`, `--top-k`, `--top-p`, `--seed`, `--print-text`, `--no-stop`. See [docs/LING.md](LING.md).
+
+### `maya-mm3` (MiniMax-M3.1-Flash)
+
+**Binary:** `maya-mm3` (`src/mm3/mm3_main.cpp`) · **Backends:** CUDA, HIP
+
+- **Model & placement:** `--pack DIR`, `--gpus LIST`, `--layer-split auto|L,L,...`, `--tp 1|2|4`, `--tp-chunk N`, `--tp-ffn-rows N`, `--max-context N`, `--cache-gb X`, `--reserve-gb X`, `--staging N`, `--resident-cap N`, `--cpu-threads N`, `--no-pin-pool`, `--no-fast-decode`, `--no-promote`, `--promote-lag N`, `--expert-profile FILE`, `--profile FILE`, `--profile-out FILE`.
+- **KV cache & concurrency:** `--kv-cache F|K,V` (`bf16`, `int8`, `fp8`, `fp4`, or e.g. `k8v4`; default `int8`), `--kv-rot` / `--kv-rotate on|off`, `--kv-streaming on|off`, `--kv-resident N`, `--parallel N` (`1`–`8`), `--chunk N`.
+- **Drafting, vision & ablation:** `--dspark on|off`, `--dspark-conf F` (default `0.7`), `--dspark-cost X`, `--suffix-draft N`, `--vision on|off`, `--vision-gpu ID`, `--ablate FILE` (`--ablate-layer`, `--ablate-scale`, `--ablate-default`).
+- **Calibration & diagnostics:** `--prefill-gemm blas|hipblaslt|auto`, `--prefill-tune FILE`, `--no-prefill-tune`, `--calibrate-prefill OUT.json`, `--calibrate-decode OUT.json`, `--score REF`, `--write-ref OUT`, `--ppl N`, `--rows-check G`, `--verbose`.
+- **Key environment variables:** `CUBLAS_WORKSPACE_CONFIG` (auto-set to `:4096:8` for deterministic cuBLAS if unset), `MAYA_MM3_TIMER_MS` (Windows timer resolution, default `1`). See [docs/SETTINGS.md](SETTINGS.md#minimax-m31-flash).
+
+### `maya` (GLM-5.3-Flash & GLM-5.3)
+
+**Binary:** `maya` (`src/program/generate.cpp`) · **Backends:** CUDA, HIP, Intel SYCL (experimental)
+
+- **Model & placement:** `--glm-pack DIR` (or `--pack DIR`), `--layer-split`, `--split-device`, `--expert-cache auto|N`, `--vram-reserve-mib N` (default `700`), `--vram-reserve-later-mib N`, `--glm-ram-resident`, `--glm-ram-slack N`, `--mmap-experts`, `--expert-profile FILE`, `--expert-profile-save FILE`, `--expert-profile-save-every N`, `--pcie-frac`, `--pcie-mode`, `--pool-workers N`.
+- **Context, KV cache & concurrency:** `--max-context N`, `--kv fp16|int8|q4_0|k8v4`, `--kv-streaming on|off`, `--kv-resident N`, `--parallel N` (`1`–`8`), `--prefill`, `--prompt-cache`, `--prompt-cache-root DIR`, `--prompt-cache-every N`.
+- **Drafting, vision & ablation:** `--mtp`, `--mtp-window`, `--mtp-max-t`, `--dflash GGUF`, `--spec`, `--spec-min-p P`, `--suffix-draft`, `--vision`, `--ablate GGUF` (`--ablate-layer`, `--ablate-scale`, `--ablate-default`), `--control-vector` (`--control-vector-scaled`, `--control-vector-layer-range`, `--cvec-mode`, `--cvec-dir`).
+- **Key environment variables:**
+  - `MAYA_GLM_SLOT_KEEP=1` & `MAYA_GLM_SLOT_DAYS` (default `7`): Park conversations on disk across engine restarts.
+  - `MAYA_GLM_RAM_GB` / `MAYA_GLM_RAM_HEADROOM_GB` / `MAYA_GLM_RAM_RESIDENT=1`: Control pinned RAM expert tier sizing.
+  - `MAYA_GLM_NO_MTP=1`, `MAYA_GLM_NO_SPEC=1`, `MAYA_GLM_DFLASH`: Control drafting.
+  - `MAYA_GLM_KV_RESIDENT`, `MAYA_GLM_PREFIX_CUT`, `MAYA_GLM_KDA_GRAPH`: KV streaming, system-prompt prefix caching, and experimental KDA graph capture. See [docs/SETTINGS.md](SETTINGS.md).
+
+### `maya-metal` & `maya-mm3-metal` (Apple Silicon, experimental)
+
+**Binaries:** `maya-metal` (`src/metal/main.cpp`), `maya-mm3-metal` (`src/metal/mm3_main.cpp`) · **Docs:** [docs/METAL.md](METAL.md)
+
+- `maya-metal`: `--gguf FILE`, `--serve`, `--max-context N` (default `32768`), `--ubatch N` (default `2048`), `--attn-chunk N`, `--expert-gb X`, `--pool-slots N`, `--io-threads N` (default `16`), `--expert-profile FILE`, `--expert-profile-save FILE`, `--threads N`, `--kv-f16`, `--kv-f32`, `--no-mtp`, `--dflash FILE`, `--cpu`, `--ids LIST`, `--n N`, `--dump DIR`.
+- `maya-mm3-metal`: `--gguf FILE`, `--serve`, `--max-context N`, `--ubatch N`, `--cpu`, `--ids LIST`, `--n N`.
+
+---
+
+## Known Current Limitations
+
+- **`id_slot` API slot pinning (v1.2.31+):** Currently supported on `maya-nemochonk` only; requests specifying `id_slot >= 0` on other engines return a clear HTTP 400 error rather than silently ignoring the slot.
+- **`--parallel N` restrictions:** Supported on GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash (disables KV streaming and DSpark while `N > 1`), Inkling 2 Mini (single-GPU all-VRAM only; disables drafting while `N > 1`), Qwen4-35B-A3B, and Mistral 5 Nano. Hy4-Flash, Ling-3.2-air, Inkling 2 Small, and Qwen-3.8-Flash-Next serve one request at a time.
+- **Intel Arc (`--backend intel`):** Discrete Arc GPUs (A/B-series, >=8 GB) only; integrated Intel graphics are not supported. On Linux/WSL2, `UR_L0_USE_IMMEDIATE_COMMANDLISTS=1` is auto-enabled by `maya.py` and `serve/server.py`.
+- **Apple Silicon (`--backend metal`):** Experimental, text-only, unit-tested on CI macOS runners.

@@ -1,5 +1,6 @@
 """DeepSeek-V4.1-Flash on Intel Arc (maya-ds4's SYCL build): the setup's quant list, its refusal of the others, the
 config it writes (backend, the Arc runtime's environment, experimental), its config file name and the WSL2 pack folder."""
+import json
 import sys
 import tempfile
 import unittest
@@ -155,7 +156,10 @@ class AheadOfTime(unittest.TestCase):
                            ("Intel(R) Arc(TM) A770 Graphics", "intel_gpu_acm_g10"),
                            ("Intel(R) Arc(TM) A580 Graphics", "intel_gpu_acm_g10"),
                            ("Intel(R) Arc(TM) A380 Graphics", "intel_gpu_acm_g11"),
+                           ("Intel(R) Arc(TM) Pro B70 Graphics", "intel_gpu_bmg_g31"),
+                           ("Intel(R) Arc(TM) Pro B65 Graphics", "intel_gpu_bmg_g31"),
                            ("Intel Arc (Battlemage, e20b)", "intel_gpu_bmg_g21"),
+                           ("Intel Arc (Battlemage, e223)", "intel_gpu_bmg_g31"),
                            ("Intel Arc (Alchemist, 56a0)", "intel_gpu_acm_g10"),
                            ("Intel(R) UHD Graphics 770", None)):
             self.assertEqual(maya.intel_ds4_aot_target({"gpus": [{"name": name}]}), want, name)
@@ -193,6 +197,7 @@ class LinuxRuntime(unittest.TestCase):
             maya.check_pc(args(check=True), "deepseek", True, "1214-maya-xs")
         check.assert_called_once()
         self.assertIn("pictures", check.call_args.kwargs["what"])
+        self.assertEqual(check.call_args.kwargs["family"], "deepseek")
 
     def test_unreadable_version_said_not_refused(self):
         with patch.object(maya, "WIN", False), patch.object(maya, "intel_linux_runtime", return_value=None), \
@@ -216,6 +221,76 @@ class LinuxRuntime(unittest.TestCase):
                     patch.object(maya, "qwen4_fitq_runs_here", return_value=False):
                 maya.choose_intel_model(args(model=None), {})
             self.assertTrue(any(maya.Q.SHOWN["deepseek"] in r[0] for r in rows))
+
+
+class IntelConfigEnv(unittest.TestCase):
+    """DeepSeek on Intel: one card keeps the Arc runtime; several cards add the multi-device layer for the layer split."""
+    def test_one_card(self):
+        env = maya.intel_ds4_config([0], {"MAYA_SYCL_MULTI_DEVICE": "1"})
+        self.assertNotIn("MAYA_SYCL_MULTI_DEVICE", env)
+        for k, v in maya.INTEL_RUNTIME_ENV.items():
+            self.assertEqual(env.get(k), v, k)
+        self.assertEqual(env.get("MAYA_DS4_WATCHDOG_S"), str(maya.INTEL_DS4_WATCHDOG_S))
+
+    def test_two_cards(self):
+        env = maya.intel_ds4_config([0, 1], {})
+        self.assertEqual(env.get("MAYA_SYCL_MULTI_DEVICE"), "1")
+        self.assertEqual(env.get("MAYA_DS4_WATCHDOG_S"), str(maya.INTEL_DS4_WATCHDOG_S))
+
+    def test_nonzero_single_card(self):
+        env = maya.intel_ds4_config([1], {})
+        self.assertEqual(env.get("MAYA_SYCL_MULTI_DEVICE"), "1")
+        self.assertEqual(env.get("MAYA_DS4_WATCHDOG_S"), str(maya.INTEL_DS4_WATCHDOG_S))
+
+
+class TwoCardConfig(unittest.TestCase):
+    """Two Intel cards: gpu [0,1], --tp 1 (the layer split), --gpus, MAYA_SYCL_MULTI_DEVICE; one card at 0 leaves them out."""
+    ARC = {"index": 0, "name": "Intel Arc (Battlemage, e223)", "vram_gb": 32.0, "discrete": True, "vendor": "intel"}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.pack = self.root / "pack"
+        (self.pack / "tokenizer").mkdir(parents=True)
+
+    def write(self, pc):
+        with patch.object(maya, "ROOT", self.root), patch.object(maya, "DS4_EXE", self.root / "maya-ds4"), \
+                patch.object(maya, "CAL_STORE", self.root / "cal.json"), patch.object(maya, "say"), \
+                patch.object(maya, "step"), patch.object(maya, "ok"), patch.object(maya, "warn"), \
+                patch.object(maya.S, "say"), patch.object(maya, "read_json", return_value={}), \
+                patch.object(maya, "saved_calibration", return_value=None), \
+                patch.object(maya, "ds4_seed_profile", return_value=False), \
+                patch.object(maya.CDS, "has_drafter", return_value=False), \
+                patch.object(maya, "ds4_pack_has_vision", return_value=False):
+            p = maya.write_config_ds4(args(no_vision=True), pc, {}, self.pack, 32768, self.root, self.root,
+                                      quant="1214-maya-xs", vision=False)
+        return p, json.loads(p.read_text(encoding="utf-8"))
+
+    def test_two_cards(self):
+        pc = {"backend": "intel", "gpus": [self.ARC, dict(self.ARC, index=1)], "archs": []}
+        p, cfg = self.write(pc)
+        self.assertEqual(cfg["gpu"], [0, 1])
+        self.assertEqual(cfg["args"][cfg["args"].index("--tp") + 1], "1")
+        self.assertEqual(cfg["args"][cfg["args"].index("--gpus") + 1], "0,1")
+        self.assertEqual(cfg["env"].get("MAYA_SYCL_MULTI_DEVICE"), "1")
+        self.assertEqual(cfg["backend"], "intel")
+
+    def test_one_card(self):
+        pc = {"backend": "intel", "gpus": [self.ARC], "archs": []}
+        _, cfg = self.write(pc)
+        self.assertEqual(cfg["gpu"], [0])
+        self.assertEqual(cfg["args"][cfg["args"].index("--tp") + 1], "1")
+        self.assertNotIn("--gpus", cfg["args"])
+        self.assertNotIn("MAYA_SYCL_MULTI_DEVICE", cfg.get("env") or {})
+
+    def test_nonzero_single_card(self):
+        pc = {"backend": "intel", "gpus": [dict(self.ARC, index=1)], "archs": []}
+        _, cfg = self.write(pc)
+        self.assertEqual(cfg["gpu"], [1])
+        self.assertEqual(cfg["args"][cfg["args"].index("--tp") + 1], "1")
+        self.assertEqual(cfg["args"][cfg["args"].index("--gpus") + 1], "1")
+        self.assertEqual(cfg["env"].get("MAYA_SYCL_MULTI_DEVICE"), "1")
 
 
 class ConfigPath(unittest.TestCase):
