@@ -1669,20 +1669,20 @@ bool own(int type) {
                 const char* e = std::getenv("DS4_IQ2V");
                 return e == nullptr || std::atoi(e) != 0;
             }();
-            bool vok[4] = {false, v_on && isa().avx2, v_on && isa().avx2 && isa().vnni256 && kc::iq2v::vnni_form(),
-                           v_on && isa().z512};
-            for (int v = 1; v <= 3; ++v)
+            bool vok[5] = {false, v_on && isa().avx2, v_on && isa().avx2 && isa().vnni256 && kc::iq2v::vnni_form(),
+                           v_on && isa().z512, v_on && isa().avx2};   // (4: AVX2, grid by scalar loads - Zen 3's best)
+            for (int v = 1; v <= 4; ++v)
                 if (vok[v]) {
                     gv = v;
                     vok[v] = own_check(type);
                     gv = 0;
                 }
-            double tvs[4] = {1e30, 1e30, 1e30, 1e30};
+            double tvs[5] = {1e30, 1e30, 1e30, 1e30, 1e30};
             for (int it = 0; it < 5; ++it)
-                for (int v = 1; v <= 3; ++v)
+                for (int v = 1; v <= 4; ++v)
                     if (vok[v]) tvs[v] = std::min(tvs[v], time_variant(type, 2 + v, nt, &big));
             int best = 0;
-            for (int v = 1; v <= 3; ++v) {
+            for (int v = 1; v <= 4; ++v) {
                 if (vok[v] && tvs[v] < tv) tv = tvs[v], best = v;
                 vrep += " v" + std::to_string(v) + " " + (vok[v] ? std::to_string((int) tvs[v]) : std::string("-"));
             }
