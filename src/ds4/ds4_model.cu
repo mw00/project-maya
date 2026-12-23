@@ -1118,6 +1118,8 @@ struct Chunk {
         int sto = -1;                                  // (the RAM store) its slot, pinned while copied out of it
         int cps = -1;                                  // (DS4_FLOW_COPY_DMA, NH parts) its copy's slot: each matrix's
                                                        // rows DMA'd from the NUMA part holding them (flow_copy_parts)
+        const uint8_t* lent_tp_src = nullptr;          // (DS4_LENT_RAM_GB, tp_lend) member part in lc_arena
+        size_t lent_tp_bytes = 0;
         std::atomic<int> left{0};                      // parts still being read
         std::atomic<bool> bad{false};
     };
@@ -9916,9 +9918,14 @@ struct Model::Impl {
             return;
         }
         // (DS4_LENT_RAM_GB: a lent expert's own RAM copy - DMA'd from where it lies, no disk)
-        if (!in_ram && lc_arena != nullptr && l.nm == 1 && !l.lent_copy.empty() && l.lent_copy[(size_t) e] >= 0) {
+        if (!in_ram && lc_arena != nullptr && !l.lent_copy.empty() && l.lent_copy[(size_t) e] >= 0) {
             const uint8_t* p = lc_arena + (size_t) l.lent_copy[(size_t) e] * lc_stride;
-            for (int r = 0; r < 3; ++r) it.src[r] = p + l.lay.trellis[r] + mx_read_off(l, mi, r);
+            if (l.nm == 1) {
+                for (int r = 0; r < 3; ++r) it.src[r] = p + l.lay.trellis[r] + mx_read_off(l, mi, r);
+            } else {
+                it.lent_tp_src = p + lent_member_off(l, mi);
+                it.lent_tp_bytes = unit(member(l, mi));
+            }
             ++c.it_ram;
             return;
         }
@@ -10264,8 +10271,14 @@ struct Model::Impl {
                 ++c.chk_n;
             }
             // (staging holds the member's gate / up rows only - a read's and, since #377, a copy's)
-            if (it.cps >= 0 ? !flow_copy_parts(l, it.cps, c.ring + r * c.ring_stride, c.cs)
-                            : !flow_copy(l, it.mi, it.src, false, c.ring + r * c.ring_stride, c.down, c.cs, it.dpart)) {
+            const bool copy_ok = it.lent_tp_src != nullptr
+                                     ? cudaMemcpyAsync(c.ring + r * c.ring_stride, it.lent_tp_src, it.lent_tp_bytes,
+                                                       cudaMemcpyHostToDevice, c.cs) == cudaSuccess
+                                 : it.cps >= 0
+                                     ? flow_copy_parts(l, it.cps, c.ring + r * c.ring_stride, c.cs)
+                                     : flow_copy(l, it.mi, it.src, false, c.ring + r * c.ring_stride, c.down, c.cs,
+                                                 it.dpart);
+            if (!copy_ok) {
                 const cudaError_t e = cudaGetLastError();   // (none: the uneven split's member without its down scratch)
                 err = "the flow's copy of layer " + std::to_string(it.il) + " expert " + std::to_string(it.e) + ": " +
                       (e != cudaSuccess ? cudaGetErrorString(e) : "no down scratch for the uneven split's member");
@@ -29676,10 +29689,18 @@ struct Model::Impl {
         const double gb = v != nullptr ? std::atof(v) : 0.0;
         if (!(gb > 0)) return true;
         bool any = false;
-        for (const auto& cp : chunks) any = any || (cp != nullptr && cp->borrow && !cp->tp_lend && !cp->x3_lend);
+        for (const auto& cp : chunks) any = any || (cp != nullptr && cp->borrow && !cp->x3_lend);
         if (!any) return true;
-        for (const Layer& l : L)
-            if (!l.mtp && l.nm == 1 && l.lay.fmt == gg::kFmtMXFP4) lc_stride = std::max(lc_stride, l.blob);
+        for (const Layer& l : L) {
+            if (l.mtp || l.lay.fmt != gg::kFmtMXFP4) continue;
+            if (l.nm == 1) {
+                lc_stride = std::max(lc_stride, l.blob);
+            } else {
+                size_t tot = 0;
+                for (int m = 0; m < l.nm; ++m) tot += align256(unit(member(l, m)));
+                lc_stride = std::max(lc_stride, tot);
+            }
+        }
         if (lc_stride == 0) return true;
         lc_stride = (lc_stride + 4095) & ~(size_t) 4095;
         lc_n = (int) ((size_t) (gb * 1073741824.0) / lc_stride);
@@ -29800,6 +29821,88 @@ struct Model::Impl {
             if (o.verbose)
                 std::fprintf(stderr, "ds4: lent experts' RAM copies: CUDA%d took %lld (%.2f GB) in %.0f ms, %d of %d places used\n",
                              d.id, (long long) n, bytes / 1e9, now_ms() - t0, lc_used, lc_n);
+        }
+        return true;
+    }
+    size_t lent_member_off(const Layer& l, int m) const {
+        size_t off = 0;
+        for (int j = 0; j < m; ++j) off += align256(unit(member(l, j)));
+        return off;
+    }
+    // (DS4_LENT_RAM_GB, DS4_TP_BORROW) before any lending device's buffers overwrite slots: copy each TP layer's
+    // evicted member parts into lc_arena in parallel across all group devices (false: drop copies cleanly)
+    bool lent_take_tp(int C) {
+        std::vector<int> pv_new(L.size(), 0);
+        for (size_t il = 0; il < L.size(); ++il) pv_new[il] = L[il].n_slots;
+        for (size_t di = 0; di < chunks.size(); ++di) {
+            if (chunks[di] == nullptr || !chunks[di]->borrow || !chunks[di]->tp_lend) continue;
+            const Dev& d = devs[di];
+            Chunk& c = *chunks[di];
+            const size_t need = lay_chunk(c, C, nullptr, 2);
+            const size_t b0 = (d.tail_bytes - need) & ~(size_t) 255;
+            for (const Layer& l : L) {
+                if (l.mtp || l.nm <= 1 || l.n_main >= l.n_slots || l.lay.fmt != gg::kFmtMXFP4) continue;
+                for (int m = 0; m < l.nm; ++m) {
+                    const Layer& x = member(l, m);
+                    if (x.dev != (int) di) continue;
+                    const int keep = tail_keep((size_t) (x.xbase - d.tail), align256(unit(x)), d.tail_step, b0,
+                                               l.n_slots - l.n_main);
+                    pv_new[(size_t) l.il] = std::min(pv_new[(size_t) l.il], l.n_main + keep);
+                }
+            }
+        }
+        const double t0 = now_ms();
+        int64_t n = 0, bytes = 0;
+        std::vector<char> used(devs.size(), 0);
+        for (Layer& l : L) {
+            if (l.mtp || l.nm <= 1 || l.n_main >= l.n_slots || l.lay.fmt != gg::kFmtMXFP4) continue;
+            const int pv = pv_new[(size_t) l.il];
+            if (pv >= l.n_slots) continue;
+            if (l.lent_copy.empty()) l.lent_copy.assign((size_t) l.n_exp, -1);
+            for (int e = 0; e < l.n_exp; ++e) {
+                const int sl = l.slot[(size_t) e];
+                if (sl < pv) continue;
+                int k = l.lent_copy[(size_t) e];
+                if (k < 0) {
+                    k = lc_grab();
+                    if (k < 0) continue;
+                    uint8_t* base = lc_arena + (size_t) k * lc_stride;
+                    for (int m = 0; m < l.nm; ++m) {
+                        const Layer& x = member(l, m);
+                        const Dev& dv = devs[(size_t) x.dev];
+                        const size_t u = unit(x);
+                        if (cudaSetDevice(dv.id) != cudaSuccess ||
+                            cudaMemcpyAsync(base + lent_member_off(l, m), sat(l, x, sl, u), u,
+                                            cudaMemcpyDeviceToHost, dv.st) != cudaSuccess) {
+                            std::fprintf(stderr, "ds4: DS4_LENT_RAM_GB: a TP copy out of its slot failed\n");
+                            return false;
+                        }
+                        used[(size_t) x.dev] = 1;
+                        bytes += (int64_t) u;
+                    }
+                    lc_owner[(size_t) k] = {l.il, e};
+                    l.lent_copy[(size_t) e] = k;
+                    ++n;
+                }
+                lc_stamp[(size_t) k] = lc_gen;
+            }
+        }
+        if (n > 0 && lend_fault("take")) {
+            std::fprintf(stderr, "ds4: DS4_TEST_LEND_FAULT=take: this TP lend's copies fail (%lld queued)\n",
+                         (long long) n);
+            return false;
+        }
+        for (size_t di = 0; di < devs.size(); ++di)
+            if (used[di] && (cudaSetDevice(devs[di].id) != cudaSuccess ||
+                             cudaStreamSynchronize(devs[di].st) != cudaSuccess))
+                return false;
+        if (n > 0) {
+            lc_taken += n;
+            lc_taken_bytes += bytes;
+            lc_taken_ms += now_ms() - t0;
+            if (o.verbose)
+                std::fprintf(stderr, "ds4: lent experts' RAM copies (TP): took %lld (%.2f GB) in %.0f ms, %d of %d places used\n",
+                             (long long) n, bytes / 1e9, now_ms() - t0, lc_used, lc_n);
         }
         return true;
     }
@@ -30526,6 +30629,11 @@ struct Model::Impl {
         if (tp)
             for (Layer& l : L) l.pv_n = l.n_slots;
         ++lc_gen;
+        if (tp && lc_arena != nullptr && !lent_take_tp(C) && !lent_drop()) {
+            lend_broken = true;
+            err = std::string("the prompt path's room (TP lent RAM): ") + kLendBroken;
+            return false;
+        }
         for (size_t di = 0; di < chunks.size(); ++di) {
             if (chunks[di] == nullptr || !chunks[di]->borrow) continue;
             Dev& d = devs[di];
@@ -30613,7 +30721,7 @@ struct Model::Impl {
             if (l.mtp || l.pv_n >= l.n_slots || l.lay.fmt != gg::kFmtMXFP4) continue;
             for (int e = 0; e < l.n_exp; ++e)
                 if (l.slot[(size_t) e] >= l.pv_n &&
-                    !(lc_arena != nullptr && l.nm == 1 && !l.lent_copy.empty() && l.lent_copy[(size_t) e] >= 0))
+                    !(lc_arena != nullptr && !l.lent_copy.empty() && l.lent_copy[(size_t) e] >= 0))
                     for (int r = 0; r < 3; ++r)   // (DS4_LENT_RAM_GB: one with a RAM copy goes back from it, not read)
                         rg.push_back({pk.fds[(size_t) l.mx_file[r]], l.mx_off[r] + (uint64_t) e * l.mx_stride[r],
                                       (uint64_t) mx_part_bytes(l, r)});
@@ -30870,27 +30978,59 @@ struct Model::Impl {
             std::vector<char> used(devs.size(), 0);
             for (const Job& j : jobs) {
                 Layer& l = L[(size_t) j.layer];
-                const int k = l.nm == 1 && !l.lent_copy.empty() ? l.lent_copy[(size_t) j.e] : -1;
+                const int k = !l.lent_copy.empty() ? l.lent_copy[(size_t) j.e] : -1;
                 if (k < 0) {
                     rest.push_back(j);
                     continue;
                 }
-                const Dev& dv = devs[(size_t) l.dev];
                 const uint8_t* src = lc_arena + (size_t) k * lc_stride;
-                if (lc_check) {   // (each copy against the file, before it goes back)
-                    std::vector<uint8_t> file(l.blob);
-                    if (!read_mx_file(l, j.e, file.data()) || std::memcmp(file.data(), src, l.blob) != 0)
-                        std::fprintf(stderr, "ds4 DS4_CHECK_LEND: MISMATCH: RAM copy of layer %d expert %d\n", l.il, j.e);
+                if (l.nm == 1) {
+                    const Dev& dv = devs[(size_t) l.dev];
+                    if (lc_check) {   // (each copy against the file, before it goes back)
+                        std::vector<uint8_t> file(l.blob);
+                        if (!read_mx_file(l, j.e, file.data()) || std::memcmp(file.data(), src, l.blob) != 0)
+                            std::fprintf(stderr, "ds4 DS4_CHECK_LEND: MISMATCH: RAM copy of layer %d expert %d\n", l.il, j.e);
+                    }
+                    if (cudaSetDevice(dv.id) != cudaSuccess ||
+                        cudaMemcpyAsync(sat(l, l, l.slot[(size_t) j.e], l.blob), src, l.blob, cudaMemcpyHostToDevice,
+                                        dv.st) != cudaSuccess) {
+                        broken = true;
+                        break;
+                    }
+                    used[(size_t) l.dev] = 1;
+                    lc_bytes += l.blob;
+                } else {
+                    std::vector<uint8_t> file;
+                    std::vector<uint8_t> half;
+                    if (lc_check) {
+                        file.resize(l.blob);
+                        if (!read_mx_file(l, j.e, file.data()))
+                            std::fprintf(stderr, "ds4 DS4_CHECK_LEND: READ FAIL: layer %d expert %d\n", l.il, j.e);
+                    }
+                    for (int m = 0; m < l.nm; ++m) {
+                        const Layer& x = member(l, m);
+                        const Dev& dv = devs[(size_t) x.dev];
+                        const size_t u = unit(x);
+                        const uint8_t* ms = src + lent_member_off(l, m);
+                        if (lc_check && !file.empty()) {
+                            half.resize(u);
+                            blob_to_half(l, file.data(), m, half.data());
+                            if (std::memcmp(half.data(), ms, u) != 0)
+                                std::fprintf(stderr, "ds4 DS4_CHECK_LEND: MISMATCH: TP RAM copy layer %d expert %d m %d\n",
+                                             l.il, j.e, m);
+                        }
+                        if (cudaSetDevice(dv.id) != cudaSuccess ||
+                            cudaMemcpyAsync(sat(l, x, l.slot[(size_t) j.e], u), ms, u, cudaMemcpyHostToDevice,
+                                            dv.st) != cudaSuccess) {
+                            broken = true;
+                            break;
+                        }
+                        used[(size_t) x.dev] = 1;
+                        lc_bytes += u;
+                    }
+                    if (broken) break;
                 }
-                if (cudaSetDevice(dv.id) != cudaSuccess ||
-                    cudaMemcpyAsync(sat(l, l, l.slot[(size_t) j.e], l.blob), src, l.blob, cudaMemcpyHostToDevice,
-                                    dv.st) != cudaSuccess) {
-                    broken = true;
-                    break;
-                }
-                used[(size_t) l.dev] = 1;
                 done.push_back(j);
-                lc_bytes += l.blob;
             }
             for (size_t di = 0; di < devs.size(); ++di)
                 if (used[di] && (cudaSetDevice(devs[di].id) != cudaSuccess || cudaStreamSynchronize(devs[di].st) != cudaSuccess))
