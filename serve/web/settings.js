@@ -11,7 +11,8 @@ import {DEFAULTS, LEVELS, P, PENALTIES, PRESETS, S, confirmDialog, copyText, emi
         themeChoice, thinkTitles, toast} from "./state.js";
 import {usd} from "./sidebar.js";
 import {GLM_KV_BYTES, nemochonkLiveKv, QWEN4MOE_KV_BYTES, confirmContext, confirmPort, ctxEstimate, ctxHint, ctxStops, fetchReport, loadCtxInfo, loadMcp, loadPortInfo, loadShared,
-        budgetError, loadThinkBudget, nemochonkOnCpu, qwen4moeOnCpu, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared} from "./server.js";
+        budgetError, loadThinkBudget, nemochonkOnCpu, qwen4moeOnCpu, saveThinkBudget, loadTime, loadUpdate, saveShared, startUpdate, syncShared,
+        loadGlobalSettings, saveGlobalSetting} from "./server.js";
 import {ablateOf, chatInstructions, clearBrowser, estimateTokens, setAblate, updateCtxMeter} from "./chats.js";
 import {codeBlock, onCodeClick} from "./md.js";
 import {openModelSheet} from "./models.js";
@@ -21,6 +22,7 @@ import {CtxSlider, Icon, Kbd, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
 const GROUPS = [
   {label: "General", items: [{id: "general", label: "Appearance", icon: "settings"},
                              {id: "chat", label: "Chat defaults", icon: "gauge"},
+                             {id: "recovery", label: "Engine recovery", icon: "refresh"},
                              {id: "instr", label: "Global instructions", icon: "edit"}]},
   {label: "Integrations", items: [{id: "connect", label: "Connect your tools", icon: "link"},
                                   {id: "tools", label: "MCP tools", icon: "tool"}]},
@@ -250,6 +252,19 @@ function ChatDefaults() {
       syncShared();
       toast("success", "Back to the defaults", "The model's recommended settings.");
     }}>Reset to the defaults</button></div>`;
+}
+
+// ------------------------------------------------------------------ Engine recovery (Maya's own settings: global-settings.json)
+function Recovery() {
+  const g = S.globalSettings, on = !!(g && g.reload_on_crash);
+  return html`<${Head} title="Engine recovery"
+      intro="What Maya does when the engine's own state is broken: a GPU fault it caught (an illegal memory access), or its conversation slots stuck (2 sequences exist already).">
+    <${Group}>
+    <${Row} label="Reload the engine after a crash"
+        sub="The next request starts a fresh engine (a minute or so) instead of failing until Maya is restarted. One setting for every model, kept in global-settings.json beside the configs; MAYA_RELOAD_ON_CRASH in the start script wins over it.">
+      <${Switch} label="Reload the engine after a crash" on=${on} disabled=${!g}
+        onChange=${(v) => saveGlobalSetting("reload_on_crash", v)}/><//><//>
+    ${g ? null : html`<p class="set-note">This server does not say its settings, so nothing can be changed from here.</p>`}`;
 }
 
 // ------------------------------------------------------------------ Instructions
@@ -640,7 +655,7 @@ function About() {
 }
 
 // ------------------------------------------------------------------ the dialog
-const BODIES = {general: General, chat: ChatDefaults, instr: Instructions, connect: Connect,
+const BODIES = {general: General, chat: ChatDefaults, recovery: Recovery, instr: Instructions, connect: Connect,
                 tools: Tools, usage: Usage, savings: Savings, data: Data, about: About};
 export function SettingsDialog() {
   const box = useRef(null), body = useRef(null);
@@ -649,7 +664,7 @@ export function SettingsDialog() {
   // a phone: the list of pages first (as opened from the sidebar or Ctrl+,), a page when a link names one
   const [list, setList] = useState(() => isPhone() && (!S.settings || S.settings === "general"));
   useEffect(() => {
-    loadShared(); loadMcp(); loadCtxInfo(); loadPortInfo(); loadThinkBudget(); loadUpdate();
+    loadShared(); loadMcp(); loadCtxInfo(); loadPortInfo(); loadThinkBudget(); loadUpdate(); loadGlobalSettings();
     const ret = document.activeElement;
     setTimeout(() => { const b = box.current && box.current.querySelector(".set-nav [aria-current=page]"); if (b) b.focus(); }, 0);
     return () => { if (ret && ret.focus && document.contains(ret)) ret.focus(); };
