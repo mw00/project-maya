@@ -38,7 +38,7 @@ void iq_gpu_launch_moe_down_dp4a(uint32_t type, const uint8_t * W, const uint8_t
 
 // Grouped multi-token MoE up projection (dp4a, handles T >= 2 up to C = 2048/4096):
 // Reads each active expert's weights once per 16-token chunk. Supports wave_local for SYCL staged waves.
-// T (default 0 = unknown) enables the MAYA_NC_IQ_SMALL_T dispatch override (R4): when set and T <= 32 with
+// T (default 0 = unknown) enables the MAYA_NC_IQ_SMALL_T dispatch (R4, default on, 0: off): at T <= 32 with
 // avg pairs/expert <= 2, the lean CM<=2 small kernel is used instead of the register-fat CM=16 kernel.
 void iq_gpu_launch_moe_up_grouped_dp4a(uint32_t type, const uint8_t * W, const uint8_t * const * table,
                                        uint64_t expert_stride, int n_in, int n_out, int k, int max_u,

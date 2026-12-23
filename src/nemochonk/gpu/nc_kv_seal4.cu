@@ -1046,6 +1046,17 @@ void seal4_cut_slots_dev(const Seal4SlotTab * tabs, int n_layers, int row, int k
         tabs, n_layers, row, keep);
 }
 
+int seal4_splits(int rows, int nh, size_t part_floats) {
+    static const int cfg = []() {
+        const char * e = std::getenv("MAYA_NC_SEAL4_SPLITS");
+        const int v = e != nullptr ? std::atoi(e) : 0;
+        return v >= 1 && v <= kSealStepSplits ? v : 0;
+    }();
+    int n = cfg > 0 ? cfg : (rows <= kSealStepRows ? kSealStepSplits : 8);
+    while (n > 1 && static_cast<size_t>(rows) * static_cast<size_t>(nh) * static_cast<size_t>(n) * kSealPartFloats > part_floats) { n >>= 1; }
+    return n;
+}
+
 void seal4_attn_256(const Seal4State & st, const float * q_all, const int32_t * sel_ids,
                     int T, int nh, int nkv, int topk, float attn_scale,
                     int64_t pos0_imm, const int64_t * d_pos0, int pos_offset,

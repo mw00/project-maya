@@ -119,10 +119,19 @@ void seal4_append_slots_dev(Seal4SlotTab * tab_d, int n_slots, const float * k, 
 // the sealing the dropped rows caused (the FP16 ring still has those tokens). tabs: one table per layer.
 void seal4_cut_slots_dev(const Seal4SlotTab * tabs, int n_layers, int row, int keep, void * stream);
 
+// How many blocks share one row of attention. Each walks its part of the 2048 tokens one after another, so a decode step
+// with its few rows waits for memory and not for the cores: on a V100, 77K tokens deep, 64 blocks a row take 45-58 us a
+// layer for 1-5 rows and 8 blocks 320-500 us. One number for every step size, so that a row's result does not depend on
+// the rows beside it. Prompt chunks have rows enough: 8. MAYA_NC_SEAL4_SPLITS sets both. Less if `part_floats` is short.
+inline constexpr int    kSealStepRows   = 16;
+inline constexpr int    kSealStepSplits = 64;
+inline constexpr size_t kSealPartFloats = 258u;
+int seal4_splits(int rows, int nh, size_t part_floats);
+
 // Fused Seal4 MQA/GQA sparse/dense attention for hd == 256, nkv == 1 (NemoChonk geometry).
 // `sel_ids`: [T, topk] when do_sel == true, else nullptr (attends [0, pos0 + t + 1)).
 // `scratch`: required when n_splits > 1, size >= T * nh * n_splits * 258 floats.
-// `n_splits`: <= 1 writes directly to `out`; > 1 writes partials to `scratch` and launches merge.
+// `n_splits`: from seal4_splits(); <= 1 writes directly to `out`; > 1 writes partials to `scratch` and launches merge.
 void seal4_attn_256(const Seal4State & st, const float * q_all, const int32_t * sel_ids,
                     int T, int nh, int nkv, int topk, float attn_scale,
                     int64_t pos0_imm, const int64_t * d_pos0, int pos_offset,

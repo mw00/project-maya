@@ -73,7 +73,8 @@ static inline int iq_grid_for(int n, int block) { return (n + block - 1) / block
 // PR-4 Volta IQ kernel opt-ins. Each env var is read exactly once (function-local static, thread-safe
 // initialization) so there is zero per-launch getenv overhead. All default OFF (legacy behavior):
 //   MAYA_NC_IQ_VEC_UNPACK    vectorized Q3_K/Q4_K unpack loads in decode8 (R7, bit-identical math)
-//   MAYA_NC_IQ_SMALL_T       grouped dp4a dispatch on actual T, not max_u cap (R4)
+//   MAYA_NC_IQ_SMALL_T       (default ON, =0 off) grouped dp4a dispatch on actual T, not max_u cap (R4, bit-identical math):
+//                            a decode step of 13+ rows has more than 128 expert groups, nearly all of one row
 //   MAYA_NC_IQ_WMMA_DB       register-prefetched double-buffered CUDA WMMA grouped kernel (R2)
 //   MAYA_NC_IQ_FAST_M1       (default OFF since 2026-12-20; =1 opt-in) dedicated m<=2 Q3_K/Q4_K grouped dp4a path
 //   MAYA_NC_MOE_MARLIN       (default OFF opt-in; =1 enables) MARLIN-GEMV-DP4A repacked persistent grouped MoE (Q3_K/Q4_K)
@@ -90,8 +91,11 @@ static bool nc_iq_vec_unpack_enabled() {
 }
 
 static bool nc_iq_small_t_enabled() {
-    static const int on = nc_iq_env_on("MAYA_NC_IQ_SMALL_T") ? 1 : 0;
-    return on != 0;
+    static const bool on = [] {
+        const char * v = std::getenv("MAYA_NC_IQ_SMALL_T");
+        return v == nullptr || *v == '\0' || nc_iq_env_on("MAYA_NC_IQ_SMALL_T");
+    }();
+    return on;
 }
 
 static bool nc_iq_wmma_db_enabled() {

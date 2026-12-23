@@ -3485,9 +3485,19 @@ unset.
 - `MAYA_NC_SEAL4_TAIL_RING` (default `1`, `0` turns it off): with `--kv seal4 --kv-streaming on` and the index in VRAM, a conversation's
   newest K/V live in the part of its index buffer that it has not grown into yet, so attention reads them from VRAM and not
   from host RAM. Uses no extra VRAM; the ring shrinks as the conversation grows, down to `--kv-resident` near the full context.
+- `MAYA_NC_SEAL4_RING_LEND` (default `1`, `0` turns it off): a conversation too long for that takes the free ends of unused
+  conversations' index buffers as well (K in one, V in another), so that all of its K/V can be in VRAM. A lender gets its buffer
+  back when it is used again. `MAYA_NC_RING_IDLE_MS` (default `3000`): how long a conversation is quiet before it lends.
+- `MAYA_NC_SEAL4_SPLITS` (default: 64 for up to 16 rows, 8 for prompt chunks; `1`-`64` sets both): over how many GPU blocks the
+  attention of one row is spread with `--kv seal4`. More is faster for few rows, which wait for memory and not for the cores.
+- `MAYA_NC_IQ_SMALL_T` (default `1`, `0` turns it off): decode steps of 13 rows and more keep the lean expert kernels.
 - `MAYA_NC_TOPK_SLOTS_SPLIT` (default `1`) and `MAYA_NC_STEP_NUCLEUS` (default `1`): with several conversations in one decode step, the
   index's top-k runs over the whole GPU, and sampled requests are drawn from a candidate list made on the GPU instead of a copy
   of every logit. Same tokens either way; `0` turns one off.
+- `MAYA_NC_PAR_DRAFT=1` with `--parallel N` and `--drafting lookup`: under tensor parallelism on CUDA the drafts of all conversations
+  run as extra rows of the one shared decode step (`MAYA_NC_STEP_WINDOWS`, default `1`; `0`: each conversation verifies its own, one after
+  another). The server measures what a row costs and takes the drafts that raise the conversations' speeds together, so nobody waits long for
+  another one's drafts. `MAYA_NC_DRAFT_LOG=1` logs that every 256 steps.
 - `MAYA_NC_KV_NUMA` (default `1`, Linux): each GPU's host K/V mirror is allocated in the RAM of its own CPU socket.
 
 ## NemoChonk Nano: repeatable mode (`--repeatable` / `MAYA_NC_REPEATABLE`)

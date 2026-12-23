@@ -21211,6 +21211,7 @@ struct Workspace {
     float * routed = nullptr, * routed_norm = nullptr, * latent = nullptr, * routed_out = nullptr;
     float * router_logits = nullptr, * scores_idx = nullptr, * scores_attn = nullptr, * logits = nullptr;
     float * mqa_part_o = nullptr, * mqa_part_ml = nullptr;
+    size_t  mqa_part_fl = 0;
     uint8_t * seal4_stage_k = nullptr, * seal4_stage_v = nullptr;
     size_t    seal4_stage_bytes = 0;
     uint2 * ar_dma_d = nullptr;
@@ -25743,6 +25744,11 @@ class cuda_backend final : public backend {
         auto mqa_cap_for = [&](int bm, int idx_cap) -> int {
             return (bm >= 256) ? 64 : std::max<int>(kStepBatchLogitRows, std::min<int>(idx_cap, 32));
         };
+        // floats of mqa_part_o: the split-K partials, and with --kv seal4 those of a decode step's rows (seal4_splits)
+        auto mqa_part_fl = [&](int cap, int64_t h_w) -> size_t {
+            const size_t a = (size_t) cap * (size_t) h_w * (size_t) kMqaSplits * (size_t) Vd_;
+            return kv_mode_ == 3 ? std::max(a, (size_t) kSealStepRows * (size_t) h_w * (size_t) kSealStepSplits * kSealPartFloats) : a;
+        };
         const bool ar_f16_plan = (env_flag("MAYA_NC_AR_F16") != 0);
         auto ws_bytes_for_dev = [&](size_t di_idx, int bm, uint64_t score_budget) -> uint64_t {
             const DevCtx & d   = devs_[di_idx];
@@ -25813,7 +25819,7 @@ class cuda_backend final : public backend {
             const size_t attn_fl  = (size_t) idx_cap * sc_str + (size_t) (h_w * topk_) +
                                     topk_cap * (size_t) topk_ +
                                     topk_cap * (2048u + 4u + 2u * (size_t) kTopkMaxP) +
-                                    (size_t) mqa_cap * (size_t) h_w * (size_t) kMqaSplits * ((size_t) Vd_ + 2u);
+                                    mqa_part_fl(mqa_cap, h_w) + (size_t) mqa_cap * (size_t) h_w * (size_t) kMqaSplits * 2u;
             const size_t log_fl   = tp_ ? (size_t) std::max<int>(kVerifyWindow, kStepBatchLogitRows) * (size_t) d.sh.v_n
                                         : (di_idx == 0 ? (size_t) std::max<int>(kVerifyWindow, kStepBatchLogitRows) * hp.n_vocab : 1u);
             const uint64_t ar_f4_est = (((uint64_t) bm * (uint64_t) std::max<int64_t>({S_ * E_, L_ + E_, 1}) + 3ull) / 4ull);
@@ -26413,7 +26419,8 @@ class cuda_backend final : public backend {
             w.idx_topk_hist    = reinterpret_cast<uint32_t *>(w.take_i(topk_cap * 2048u));
             w.idx_topk_state   = reinterpret_cast<uint32_t *>(w.take_i(topk_cap * 4u));
             w.idx_topk_counts  = reinterpret_cast<uint32_t *>(w.take_i(topk_cap * (size_t) (2 * kTopkMaxP)));
-            w.mqa_part_o       = w.take((size_t) w.mqa_batch_cap * (size_t) h_w * (size_t) kMqaSplits * (size_t) Vd_);
+            w.mqa_part_fl      = mqa_part_fl(w.mqa_batch_cap, h_w);
+            w.mqa_part_o       = w.take(w.mqa_part_fl);
             w.mqa_part_ml      = w.take((size_t) w.mqa_batch_cap * (size_t) h_w * (size_t) kMqaSplits * 2u);
             if (kv_stream_on_ && kv_mode_ == 3 && env_flag("MAYA_NC_SEAL4_STAGE") != 0) {
                 const size_t sb = (size_t) seal4_pool_bytes(seal4_blocks_for(n_ctx_), 1, (int) D_);
@@ -40859,17 +40866,7 @@ class cuda_backend final : public backend {
                 } else
 #endif
                 {
-                    static const int s4_split_cfg = []() {
-                        const char * e = std::getenv("MAYA_NC_SEAL4_SPLITS");
-                        const int v = e ? std::atoi(e) : 8;
-                        return (v >= 1 && v <= kMqaSplits) ? v : 8;
-                    }();
-                    int s_splits = std::min(s4_split_cfg, kMqaSplits);
-                    const size_t part_cap = (size_t) w.mqa_batch_cap * (size_t) H_loc * (size_t) kMqaSplits * (size_t) Vd_;
-                    while (s_splits > 1 &&
-                           (size_t) tb * (size_t) H_loc * (size_t) s_splits * 258u > part_cap) {
-                        s_splits >>= 1;
-                    }
+                    const int s_splits = seal4_splits(tb, H_loc, w.mqa_part_fl);
                     float * s_scr = (s_splits > 1) ? w.mqa_part_o : nullptr;
                     seal4_attn_256(staged_s4, w.qkv + (size_t) t0 * (size_t) qdim_loc, sel_d,
                                    tb, H_loc, 1, (int) topk_, attn_scale_, pos0, d_p, t0,
@@ -43158,11 +43155,7 @@ class cuda_backend final : public backend {
             NCCK(cudaGetLastError());
             launch_topk_slots(w, tab_d, B, st);
             if (seal4_slots) {
-                int n_splits = (B >= 16) ? 1 : 8;
-                while (n_splits > 1 &&
-                       (size_t) B * (size_t) n_splits * 258u > (size_t) w.mqa_batch_cap * 16u * 256u) {
-                    n_splits >>= 1;
-                }
+                const int n_splits = seal4_splits(B, H_loc, w.mqa_part_fl);
                 float * scr = (n_splits > 1) ? w.mqa_part_o : nullptr;
                 seal4_attn_256_slots_dev(stab_d, B, w.qkv, w.sel, H_loc, 1, (int) topk_, attn_scale_, n_splits, scr,
                                          w.attn_out, st);
@@ -43641,11 +43634,7 @@ class cuda_backend final : public backend {
             NCCK(cudaGetLastError());
             launch_topk_slots(w, tab_d, B, st);
             if (seal4_slots) {
-                int n_splits = (B >= 16) ? 1 : 8;
-                while (n_splits > 1 &&
-                       (size_t) B * (size_t) n_splits * 258u > (size_t) w.mqa_batch_cap * 16u * 256u) {
-                    n_splits >>= 1;
-                }
+                const int n_splits = seal4_splits(B, H_loc, w.mqa_part_fl);
                 float * scr = (n_splits > 1) ? w.mqa_part_o : nullptr;
                 seal4_attn_256_slots(stab, w.qkv, w.sel, H_loc, 1, (int) topk_, attn_scale_, n_splits, scr,
                                      w.attn_out, st);
