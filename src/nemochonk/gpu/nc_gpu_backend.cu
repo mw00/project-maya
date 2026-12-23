@@ -29997,23 +29997,42 @@ class cuda_backend final : public backend {
         {
             DevCtx & d0 = devs_[0];
             cudaSetDevice(d0.runtime);
+            // The streams start as S equal copies: send one over the host and copy it on each GPU, as the solo path does.
+            static const bool one_en = (env_flag("MAYA_NC_BCAST_ONE") != 0);
+            const bool one = one_en && use_dma_ar && h_ar_out_ != nullptr &&
+                             (size_t) T <= (size_t) S_ * (size_t) std::max<int64_t>(1, ar_mapped_cap_ > 0 ? (int64_t) ar_mapped_cap_ : (int64_t) batch_max_);
+            float *   emb_dst = one ? d0.ws.x : d0.ws.streams;
+            const int emb_s   = one ? 1 : (int) S_;
             NCCK(cudaMemcpyAsync(d0.ws.d_tokens, toks.data(), (size_t) T * sizeof(int32_t),
                                  cudaMemcpyHostToDevice, d0.stream));
             if (token_embd_.type == T_Q8_0) {
                 embed_tokens_q8_0_kernel<<<dim3((unsigned) grid_for((int) (E_ / 32), 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
-                    token_embd_.d, token_embd_.rb, d0.ws.d_tokens, d0.ws.streams, (int) E_, (int) S_);
+                    token_embd_.d, token_embd_.rb, d0.ws.d_tokens, emb_dst, (int) E_, emb_s);
             } else if (token_embd_.type == T_Q6_K) {
-                iq_gpu_launch_embed_tokens_q6_k(token_embd_.d, token_embd_.rb, d0.ws.d_tokens, d0.ws.streams, (int) E_, (int) S_, T, d0.stream);
+                iq_gpu_launch_embed_tokens_q6_k(token_embd_.d, token_embd_.rb, d0.ws.d_tokens, emb_dst, (int) E_, emb_s, T, d0.stream);
             } else if (token_embd_.type == T_BF16) {
                 embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
                     reinterpret_cast<const uint16_t *>(token_embd_.d), token_embd_.rb, d0.ws.d_tokens,
-                    d0.ws.streams, (int) E_, (int) S_);
+                    emb_dst, (int) E_, emb_s);
             } else {
                 embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
                     reinterpret_cast<const float *>(token_embd_.d), token_embd_.rb, d0.ws.d_tokens,
-                    d0.ws.streams, (int) E_, (int) S_);
+                    emb_dst, (int) E_, emb_s);
             }
-            if (use_dma_ar && h_ar_out_ != nullptr) {
+            NCCK(cudaGetLastError());
+            if (one) {
+                const size_t bytes = (size_t) te * sizeof(float);
+                const int    fblk  = std::min(1024, grid_for(te4, 256));
+                NCCK(cudaMemcpyAsync(h_ar_out_, d0.ws.x, bytes, cudaMemcpyDeviceToHost, d0.stream));
+                NCCK(cudaStreamSynchronize(d0.stream));
+                for (int di = 0; di < tp_n_; ++di) {
+                    DevCtx & d = devs_[(size_t) di];
+                    cudaSetDevice(d.runtime);
+                    if (di > 0) { NCCK(cudaMemcpyAsync(d.ws.x, h_ar_out_, bytes, cudaMemcpyHostToDevice, d.stream)); }
+                    fanout_streams_f4_kernel<<<fblk, 256, 0, d.stream>>>(d.ws.x, d.ws.streams, e4, (int) S_, T);
+                    NCCK(cudaGetLastError());
+                }
+            } else if (use_dma_ar && h_ar_out_ != nullptr) {
                 tp_bcast_streams_dma(T);
             } else {
                 tp_bcast_write_f4_kernel<<<1, 512, 0, d0.stream>>>(
