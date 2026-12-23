@@ -2901,6 +2901,52 @@ class LifecycleEngine(MockEngine):
         self.running = True
 
 
+class RestartFailure(unittest.TestCase):
+    """A restart that fails answers 503 with the reason (RuntimeError or OSError off ensure_engine): before, it
+    escaped do_POST's catch list and socketserver closed the socket with no answer."""
+
+    class DeadRestart(LifecycleEngine):
+        def __init__(self, *a, exc=None, **k):
+            super().__init__(*a, **k)
+            self.restart_exc = exc or RuntimeError("the engine exited before it was ready (test)")
+
+        def restart(self):
+            self.restarts += 1
+            raise self.restart_exc
+
+    def test_failed_restart_is_a_503(self):
+        tok = ByteTokenizer()
+        for exc in (RuntimeError("the engine exited before it was ready (test)"),
+                    FileNotFoundError("the engine binary is gone (test)")):
+            with self.subTest(exc=type(exc).__name__):
+                eng = self.DeadRestart(tok, "</think>\n\nok", max_context=CTX, exc=exc)
+                eng.running = False                      # it died in an earlier request: this one restarts it
+                svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                httpd = serve(svc, port=0)
+                base = f"http://127.0.0.1:{httpd.server_address[1]}"
+                try:
+                    req = urllib.request.Request(
+                        base + "/v1/chat/completions",
+                        data=json.dumps({"model": "m", "max_tokens": 8,
+                                         "messages": [{"role": "user", "content": "hi"}]}).encode(),
+                        headers={"Content-Type": "application/json"})
+                    try:
+                        with urllib.request.urlopen(req, timeout=30) as r:
+                            code, text = r.status, r.read().decode()
+                    except urllib.error.HTTPError as e:
+                        with e:
+                            code, text = e.code, e.read().decode()
+                    body = json.loads(text)
+                    self.assertEqual(code, 503, text)
+                    self.assertEqual(body["error"]["type"], "server_error")
+                    self.assertIn("the engine could not be started", body["error"]["message"])
+                    self.assertIn(str(exc), body["error"]["message"])
+                    self.assertEqual(eng.restarts, 1)
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+
+
 class IdleUnload(unittest.TestCase):
     """--idle-unload / "idle_unload_s": the engine ends when nothing runs or waits, and the next request starts it."""
 

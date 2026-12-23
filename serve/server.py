@@ -8360,6 +8360,13 @@ def make_handler(svc: Service):
                     self._json(ENGINE_ERROR_STATUS, engine_error_body(e, anthropic=path == "/v1/messages"))
             except EngineDied as e:
                 self._fail(503, "server_error", died_text(e))
+            except (RuntimeError, OSError) as e:
+                # (an engine restart that failed raises one of these off ensure_engine - the engine's own #351
+                #  promised the next request "starts it again or says why it cannot": this is the says-why half.
+                #  /models/load and /api/chat already caught it; without the clause the connection closed with no
+                #  answer, and an SDK cannot tell a restart failure from a crashed server)
+                traceback.print_exc()
+                self._fail(503, "server_error", f"the engine could not be started ({e})")
             except TemplateError as e:
                 # the chat template refusing the request it was handed (a message with an unknown role, or no role:
                 # serve/chat_template.jinja's raise_exception).  jinja2's exception is no ValueError, so it escaped
