@@ -2105,9 +2105,85 @@ struct GateUpK {
         else pdl_launch(mx_gate_up_kernel<NE, false>, grid, kThreads, 0, s, m);
     }
 };
+// 2-rows-per-warp variant of mx_down_kernel: loads hq/hd once per row pair, bit-exact 32-lane warp_sum order
+template <int NE, bool ST>
+__global__ void __launch_bounds__(kThreads) mx_down_rows2_kernel(const MxArgs a) {
+    pdl_wait();
+    pdl_trigger();
+    __shared__ __align__(16) uint32_t stage[kWarps][2][32 * kMxBytes / 4];
+    __shared__ int es[NE];
+    const uint8_t* blob;
+    int m0, m1;
+    if (!mx_group(a, blockIdx.y, blob, m0, m1)) return;
+    const int wp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * kWarps + wp) * 2;
+    const int row1 = row0 + 1;
+    const size_t rb = mx_row_bytes(a.n_ff);
+    const uint8_t* d0 = blob + a.tr[2] + (size_t) row0 * rb;
+    const uint8_t* d1 = d0 + rb;
+    const int nb = a.n_ff / kMxBlock;
+    for (int mm = m0; mm < m1; mm += NE) {
+        const int ne = min(NE, m1 - mm);
+        __syncthreads();
+        if ((int) threadIdx.x < ne) es[threadIdx.x] = a.grp_ptr != nullptr ? a.grp_ent[mm + threadIdx.x] : mm + threadIdx.x;
+        __syncthreads();
+        if (row0 >= a.n_embd) continue;
+        const bool has1 = row1 < a.n_embd;
+        float ad0[NE], ad1[NE];
+#pragma unroll
+        for (int i = 0; i < NE; ++i) ad0[i] = ad1[i] = 0.0f;
+        Fetch<kMxBytes> F0, F1;
+        if (ST) {
+            F0.load(d0, 0, min(32, nb));
+            if (has1) F1.load(d1, 0, min(32, nb));
+        }
+        for (int b0 = 0; b0 < nb; b0 += 32) {
+            const int nbk = min(32, nb - b0), b = b0 + lane;
+            if (ST) {
+                F0.store(stage[wp][0]);
+                if (has1) F1.store(stage[wp][1]);
+                if (b0 + 32 < nb) {
+                    F0.load(d0, b0 + 32, min(32, nb - b0 - 32));
+                    if (has1) F1.load(d1, b0 + 32, min(32, nb - b0 - 32));
+                }
+            }
+            if (lane >= nbk) continue;
+            uint4 q0, q1;
+            const float dd0 = e8m0_half(ST ? mx_words_s(stage[wp][0], lane, q0) : mx_words_g(d0 + (size_t) b * kMxBytes, q0));
+            const float dd1 = has1 ? e8m0_half(ST ? mx_words_s(stage[wp][1], lane, q1) : mx_words_g(d1 + (size_t) b * kMxBytes, q1)) : 0.0f;
+#pragma unroll
+            for (int i = 0; i < NE; ++i)
+                if (i < ne) {
+                    const int4* hp = (const int4*) (a.hq + (size_t) es[i] * a.n_ff + (size_t) b * kMxBlock);
+                    const int4 ha = hp[0], hb = hp[1];
+                    const float hdv = a.hd[(size_t) es[i] * nb + b];
+                    ad0[i] = fmaf(dd0 * hdv, (float) mx_dot(q0, ha, hb), ad0[i]);
+                    if (has1) ad1[i] = fmaf(dd1 * hdv, (float) mx_dot(q1, ha, hb), ad1[i]);
+                }
+        }
+#pragma unroll
+        for (int i = 0; i < NE; ++i)
+            if (i < ne) {
+                const float v0 = warp_sum(ad0[i]);
+                const float v1 = has1 ? warp_sum(ad1[i]) : 0.0f;
+                if (lane == 0) {
+                    a.part[(size_t) es[i] * a.n_embd + row0] = v0;
+                    if (has1) a.part[(size_t) es[i] * a.n_embd + row1] = v1;
+                }
+            }
+    }
+}
 template <int NE>
 struct DownK {
     static void run(const MxArgs& m, dim3 grid, cudaStream_t s) {
+        if constexpr (NE == 1 || NE == 8) {
+            if ((m.n_embd & 1) == 0 && (grid.x & 1u) == 0) {
+                const dim3 g2(grid.x / 2, grid.y);
+                if (mx_row_bytes(m.n_ff) % 4 == 0) pdl_launch(mx_down_rows2_kernel<NE, true>, g2, kThreads, 0, s, m);
+                else pdl_launch(mx_down_rows2_kernel<NE, false>, g2, kThreads, 0, s, m);
+                return;
+            }
+        }
         if (mx_row_bytes(m.n_ff) % 4 == 0) pdl_launch(mx_down_kernel<NE, true>, grid, kThreads, 0, s, m);
         else pdl_launch(mx_down_kernel<NE, false>, grid, kThreads, 0, s, m);
     }
