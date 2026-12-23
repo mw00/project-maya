@@ -20,7 +20,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 56 flags here, 54 in the plan.
 - hy4: 54 flags here, 48 in the plan.
 - distinct flags: 270 here, 264 in the plan.
-- docs/SETTINGS.md: 824 rows of its setting tables name a setting (ds4 273, hy4 128, ik2 83, ling 1, maya 238, mm3 45, shared 56); 1 more names none and is not an item (`Models page: Refusal ablation`). 715 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (715).
+- docs/SETTINGS.md: 825 rows of its setting tables name a setting (ds4 273, hy4 128, ik2 83, ling 1, maya 238, mm3 45, shared 57); 1 more names none and is not an item (`Models page: Refusal ablation`). 716 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (716).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 175, serve/server.py 20, serve/models.py 60.
 
 Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
@@ -799,7 +799,7 @@ The model APIs (OpenAI, Anthropic, Responses, Maya) with streaming, tool calls, 
 
 The server's timing of an engine: a stalled engine, QUIT's wait, WRAP's, fair slices between conversations (PAUSE) - server side: maya-qwen4moe answers STOP, PAUSE, WRAP and QUIT at the next step (PROTOCOL.md 5.3)
 
-- docs/SETTINGS.md: 4 rows: `MAYA_ENGINE_QUIT_S`, `MAYA_ENGINE_STALL_S`, `MAYA_ENGINE_WRAP_S`, `MAYA_FAIR_SLICE_S`
+- docs/SETTINGS.md: 5 rows: `MAYA_ENGINE_QUIT_S`, `MAYA_ENGINE_STALL_S`, `MAYA_ENGINE_WRAP_S`, `MAYA_FAIR_SLICE_S`, `MAYA_START_TIMEOUT_S`
 
 ### server-family
 
@@ -1648,6 +1648,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_ENGINE_QUIT_S` | shared | server-engine-timing |
 | `MAYA_ENGINE_WRAP_S` | shared | server-engine-timing |
 | `MAYA_FAIR_SLICE_S` | shared | server-engine-timing |
+| `MAYA_START_TIMEOUT_S` | shared | server-engine-timing |
 | `MAYA_LATE_CLOSE` | shared | thinking-soft |
 | `MAYA_LOOP_GUARD` | shared | server-apis |
 | `MAYA_LOOP_GUARD_COLLAPSE_MAX` | shared | server-apis |
