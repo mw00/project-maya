@@ -107,6 +107,27 @@ These settings change what the engine chooses (put them in the config with `--en
 | `MAYA_GLM_READ_CHUNKS` | 8 | the experts read from the SSD while it answers (and a prompt's): each part of one in this many pieces at once, 1-16. The best size depends on the drive, its driver and the CPU - 8 on a Linux NVMe, 4 on a Windows laptop's Intel RST RAID (decode +15%) - and the tuning measures 4 and 2 against 8 when part of the model lives on the SSD |
 | `MAYA_GLM_STREAM_FETCH` | on | an expert the decode reads from the SSD goes to the GPU piece by piece as its `MAYA_GLM_READ_CHUNKS` pieces land, instead of after the whole read - the copy hides behind the read; the same answers. GGUF packs, up to 10 pieces a part. A V100, Maya-S24 with an 8 GB RAM tier on a 32 GB PC (~59 disk reads a token): decode +2-34% (6 of 6 pairs, ~+22% on average); every expert in RAM: unchanged. `0` = after the whole read (before v1.1.39) |
 | `MAYA_GLM_PREFILL_W16_CACHE` | off | `1`: prompts (`EXL3`, 1 GPU, multi-sub-batch chunks) widen the prompt FP16 weight scratch `w16` up to `4 * d_inner * n_embd` elements when doing so keeps the same chunk size and prestage count, reconstructing each layer's KDA / DSA / shared-expert EXL3 weights once per chunk instead of once per sub-batch; temporarily borrows extra bytes from the expert pool's tail during prompts, which can shift resident experts and change answers |
+| `MAYA_GLM_COMPACT_DSA` | off | `1` enables compact DSA scratch carving during prefill |
+| `MAYA_GLM_NO_OUTPC` | off | `1` skips allocating the unused prefill `out_pc` buffer |
+| `MAYA_GLM_ALIAS_MF` | off | `1` aliases MoE `mf` scratch over dead prefill staging |
+| `MAYA_GLM_RETURN_RESTORE` | on | `0` disables restoring full-card resident experts when returning from prefill to decode |
+| `MAYA_GLM_PREFILL_SUB_GROW` | on | `0` disables adaptive mixer sub-chunk growth on EXL3 prefill |
+| `MAYA_GLM_KDA_FUSED_QKV` | on | `0` disables fused FP16 QKV projection + conv1d + QK norm in KDA prefill |
+| `MAYA_GLM_KDA_SPLIT` | 2 | KDA recurrence split factor (`2`, `4`, `8`, or `0` to disable split recurrence) |
+| `MAYA_GLM_KDA_CHUNK`, `MAYA_GLM_KDA_CHUNK_FP32` | off | `1` enables chunked KDA recurrence (FP16 or FP32) |
+| `MAYA_GLM_DENSE_FULL_T` | on | `0` disables full-T dense layer prefill GEMM path |
+| `MAYA_GLM_SHEXP_FUSED_GU` | on | `0` disables fused FP16 gate+up shared-expert prefill GEMM |
+| `MAYA_GLM_HC_FUSED` | off | `1` enables fused hyper-connection prefill kernels |
+| `MAYA_GLM_HC_UPDATE_MIX` | on | `0` disables fused `hc_update_mix` prefill path |
+| `MAYA_GLM_RES_QKV`, `MAYA_GLM_RES_QKV_RESERVE_MB` | on, 240 | `0` disables prefill resident QKV caching; reserve headroom in MB |
+| `MAYA_GLM_PREFILL_W16_INNER`, `MAYA_GLM_PREFILL_W16_INNER_SEL` | on, off | EXL3 inner-weight FP16 prefill staging (`W16_INNER=0` disables; `W16_INNER_SEL=1` selects non-fused projections only) |
+| `MAYA_GLM_EXL3_ROT` | on | `0` disables rotated EXL3 dense prefill GEMM path |
+| `MAYA_GLM_EXL3_ROT_F16_ACC` | off | `1` uses FP16 accumulation in rotated EXL3 prefill GEMM (can change last bits) |
+| `MAYA_GLM_EXL3_BLAS_F16_ACC` | off | `1` uses cuBLAS FP16 accumulation for EXL3 MoE prefill GEMMs (can change last bits) |
+| `MAYA_GLM_PREFILL_F16_PRE_ACC` | off | `1` uses FP16 accumulation for pre-cached prefill HGEMMs (can change last bits) |
+| `MAYA_EXL3_TC_PREROT_GU`, `MAYA_EXL3_TC_PREROT_DOWN` | on, on | `0` disables pre-rotated EXL3 TC gate+up input or pre-rotated down handoff in GLM prefill |
+| `MAYA_GLM_HOP_BF16` | off | `1` enables BF16 stage-to-stage hop transport across PP cards during prefill (can change last bits) |
+| `MAYA_GLM_PREFILL_SERIAL` | off | `1` disables multi-stage pipeline overlap during PP prefill |
 | `MAYA_GLM_KDA_WARP` | 0 (default split) | CUDA `sm_80+` KDA prefill recurrence kernel selector: `1` = warp-per-column 8-token tiled shuffle reduction (32 regs, 0 spills), `2` = warp4 split, `3` = cp.async warp8, `4`/`8` = multi-column warp kernels |
 | `MAYA_GLM_MLA_F16_ACC` | off | CUDA `sm_80+` `MAYA_GLM_PREFILL_ATTN=mma64`: `1` = FP16 tensor-core accumulator (`mma.sync.m16n8k16.f16`) in `mla_attn_mma64_kernel` (higher throughput on consumer Ampere/Ada/Blackwell; can change last bits) |
 | `MAYA_GLM_PREFILL_CHUNK` | unset | `--prefill N` from the environment (the older setting; it wins over the config's `--prefill`) |
