@@ -28613,6 +28613,8 @@ class cuda_backend final : public backend {
     }
     void seq_free(int32_t seq) override {
         need(seq);
+        ring_unlend(*seqs_[(size_t) seq]);
+        ring_return(*seqs_[(size_t) seq]);
         drop_seq_graphs(seqs_[(size_t) seq].get());
         free_seq(*seqs_[(size_t) seq]);
         seqs_[(size_t) seq].reset();
@@ -28623,6 +28625,8 @@ class cuda_backend final : public backend {
         drain_mixed_helper_if_needed();
         SeqGpu & s = *seqs_[(size_t) seq];
         s.len = 0;
+        s.ring_rows = 0;
+        ring_return(s);
         s.kv_mode = kv_auto_ ? 1 : kv_mode_;
         s.vw_active = false;
         for (auto & g : s.gdp) {
@@ -31193,7 +31197,12 @@ class cuda_backend final : public backend {
         int64_t vw_len0 = 0;
         int64_t vw_n = 0;
         int     vw_row = -1;  // >= 0: the window is a batched step's, its first row there
-        int64_t ring_bound = 0;  // the K/V ring lies behind this many index rows (0: in k0 / v0)
+        int64_t ring_bound = 0;  // part of the K/V ring lies behind this many own index rows (0: none does)
+        // K/V rings in other sequences' index buffers (ring_fit): whose this one uses, and who uses this one's.
+        SeqGpu * lender[2] = {nullptr, nullptr};
+        SeqGpu * lent_to   = nullptr;
+        int64_t  ring_rows = 0;  // the inputs the last ring_fit() made room for: some may not be appended yet
+        std::chrono::steady_clock::time_point ring_used{}, ring_tried{};
     };
     // One sequence's decode step inside a batched step_batch (see step_batch()): pos0 is its length before the step.
     struct BatchSlot {
@@ -33405,60 +33414,130 @@ class cuda_backend final : public backend {
         }
     }
 
-    // The K/V ring of a streamed seal4 cache in the free end of the sequence's own index buffer. That buffer has rows for
+    // The K/V ring of a streamed seal4 cache in the free ends of index buffers. A sequence's index buffer has rows for
     // the whole context in VRAM (4-bit keys: 72 B a row against 288 B of K and V); a sequence of 77K tokens in a 256K
     // context leaves room for its newest ~45K tokens of K/V, which attention then reads from VRAM and not over PCIe.
-    // The ring starts behind ring_bound index rows and moves up (smaller, refilled from the host mirror) as the
-    // sequence grows; near the full context it is the small ring of --kv-resident again. Needs no VRAM of its own.
-    int64_t tail_ring_blocks(int64_t bound) const {
-        const uint64_t ib = idx_buf_bytes_for(n_ctx_), at = tail_ring_at(bound);
-        return at < ib ? (int64_t) ((ib - at) / (2u * seal4_pool_bytes(1, 1, (int) D_))) : 0;
-    }
+    // When that is not all of them, sequences that are not in use lend the free ends of theirs: K in one buffer, V in
+    // another, 130K tokens of an empty one. The own part starts behind ring_bound index rows and moves up (smaller,
+    // refilled from the host mirror) as the sequence grows; a lender that is used again gets its buffer back first. With
+    // no room at all it is the small ring of --kv-resident. Needs no VRAM of its own.
     uint64_t tail_ring_at(int64_t bound) const {
         return ((uint64_t) bound * (uint64_t) kv_row_bytes(idx_kv_mode(), Id_) + 255u) & ~uint64_t(255u);
     }
+    // Index rows to keep clear for a sequence of n inputs (in steps: a move costs a refill; 8192 rows of a 256K context,
+    // with 2048 more kept clear), and the blocks of one pool, K or V, that fit behind them.
+    int64_t tail_bound(int64_t n) const {
+        const int64_t step = std::max<int64_t>(64, std::min<int64_t>(8192, n_ctx_ / 32));
+        return std::min<int64_t>(n_ctx_, (n + std::max<int64_t>(64, step / 4) + step - 1) / step * step);
+    }
+    int64_t tail_bound(const SeqGpu & st) const { return tail_bound(std::max(st.len, st.ring_rows)); }
+    int64_t tail_blocks(int64_t bound) const {
+        const uint64_t ib = idx_buf_bytes_for(n_ctx_), at = tail_ring_at(bound);
+        return at < ib ? (int64_t) ((ib - at) / seal4_pool_bytes(1, 1, (int) D_)) : 0;
+    }
 
-    // Called before st is made n_end inputs long: keeps the ring clear of the index rows. refill = false: the caller
-    // writes the sequence anew and fills the ring itself.
-    void ring_fit(SeqGpu & st, int64_t n_end, bool refill = true) {
-        static const bool on = (env_flag("MAYA_NC_SEAL4_TAIL_RING") != 0);
-        if (!on || !kv_stream_on_ || kv_mode_ != 3 || kv_idx_host_ || D_ != Vd_ || st.kv.empty()) { return; }
-        // A move costs one refill, so in steps: 8192 rows of a 256K context, with 2048 more kept clear.
-        const int64_t step  = std::max<int64_t>(64, std::min<int64_t>(8192, n_ctx_ / 32));
-        const int64_t guard = std::max<int64_t>(64, step / 4);
-        const int64_t base  = seal4_blocks_for(kv_res_);
-        const int64_t bound = std::min<int64_t>(n_ctx_, (n_end + guard + step - 1) / step * step);
-        const int64_t have  = st.kv[0].seal4.ring_blocks;
-        const int64_t next  = std::max<int64_t>(base, tail_ring_blocks(bound));
-        const bool    must  = st.ring_bound > 0 && n_end + 64 > st.ring_bound;
-        const bool    gain  = have * kSealBlockToks < n_end && next >= have + have / 4;
-        if (!must && !gain) { return; }
-        const bool    tail  = next > base;
-        const int64_t keep  = refill ? st.len : 0;
+    // Puts st's K/V ring into the free ends of `kb`'s and `vb`'s index buffers (st itself or a lender; both nullptr: the
+    // ring it was allocated with), `blocks` long, and fills it for `keep` inputs.
+    void ring_place(SeqGpu & st, SeqGpu * kb, SeqGpu * vb, int64_t bound, int64_t blocks, int64_t keep) {
         drop_seq_graphs(&st);
+        for (SeqGpu *& l : st.lender) { if (l != nullptr) { l->lent_to = nullptr; l = nullptr; } }
+        const size_t bb = seal4_pool_bytes(1, 1, (int) D_);
         for_each_dev_parallel([&](int di) {
             for (size_t i = 0; i < (size_t) sparse_count_; ++i) {
                 SeqGpu::KvSt & kv = *copies_of_kv(st, i)[(size_t) di];
                 cudaSetDevice(devs_[(size_t) kv.di].runtime);
                 if (i == 0 || !tp_) { NCCK(cudaDeviceSynchronize()); }
-                kv.k = tail ? kv.idx_k + tail_ring_at(bound) : kv.k0;
-                kv.v = tail ? kv.k + seal4_pool_bytes(next, 1, (int) D_) : kv.v0;
-                seal4_assign_aux(kv.seal4, kv.k, kv.v, kv.hd_k, kv.hd_v, kv.seal4_aux, 1, (int) D_, next);
+                auto end_of = [&](SeqGpu & s) {
+                    return copies_of_kv(s, i)[(size_t) di]->idx_k + tail_ring_at(&s == &st ? bound : tail_bound(s));
+                };
+                kv.k = kb != nullptr ? end_of(*kb) : kv.k0;
+                kv.v = vb != nullptr ? end_of(*vb) + (kb == vb ? (size_t) blocks * bb : 0u) : kv.v0;
+                seal4_assign_aux(kv.seal4, kv.k, kv.v, kv.hd_k, kv.hd_v, kv.seal4_aux, 1, (int) D_, blocks);
                 // whole blocks as the mirror has them; the ones past sealed_until are not read
                 if (keep > 0) { seal4_refill_ring(kv, keep, seal4_blocks_for(keep) * kSealBlockToks); }
             }
         });
-        st.ring_bound = tail ? bound : 0;
-        static bool said = false;
-        if (tail && !said) {
-            said = true;
-            std::fprintf(stderr, "nemochonk: seal4 ring in the free end of the index buffer: %lld tokens of K/V in VRAM at %lld "
-                         "(--kv-resident %lld; MAYA_NC_SEAL4_TAIL_RING=0: off)\n",
-                         (long long) (next * kSealBlockToks), (long long) n_end, (long long) kv_res_);
-        }
+        st.ring_bound = (kb == &st || vb == &st) ? bound : 0;
+        int n = 0;
+        for (SeqGpu * l : {kb, vb}) { if (l != nullptr && l != &st) { l->lent_to = &st; st.lender[n++] = l; } }
         if (std::getenv("MAYA_NC_RING_DEBUG") != nullptr) {
-            std::fprintf(stderr, "ring_fit: n_end=%lld bound=%lld blocks %lld -> %lld refill=%d\n", (long long) n_end,
-                         (long long) st.ring_bound, (long long) have, (long long) next, refill ? 1 : 0);
+            std::fprintf(stderr, "ring: %d lender(s), bound %lld, %lld blocks, %lld inputs kept\n", n, (long long) st.ring_bound,
+                         (long long) blocks, (long long) keep);
+        }
+    }
+    int64_t ring_base_blocks() const { return seal4_blocks_for(kv_res_); }
+
+    // Before a sequence goes away, or its buffer is needed: nobody else's ring is in it, and it uses nobody's.
+    void ring_unlend(SeqGpu & st) {
+        if (SeqGpu * b = st.lent_to) {
+            // the borrower's own end takes the ring, as if there were no lenders
+            const int64_t bound = tail_bound(*b);
+            const int64_t own   = tail_blocks(bound) / 2;
+            const bool    tail  = own > ring_base_blocks();
+            ring_place(*b, tail ? b : nullptr, tail ? b : nullptr, bound, tail ? own : ring_base_blocks(), b->len);
+            b->ring_tried = std::chrono::steady_clock::now();
+        }
+    }
+    void ring_return(SeqGpu & st) {
+        if (st.lender[0] != nullptr) { ring_place(st, nullptr, nullptr, 0, ring_base_blocks(), 0); }
+    }
+
+    // Called before st is made n_end inputs long: keeps the ring clear of the index rows. refill = false: the caller
+    // writes the sequence anew and fills the ring itself.
+    void ring_fit(SeqGpu & st, int64_t n_end, bool refill = true) {
+        static const bool on   = (env_flag("MAYA_NC_SEAL4_TAIL_RING") != 0);
+        static const bool lend = (env_flag("MAYA_NC_SEAL4_RING_LEND") != 0);
+        if (!on || !kv_stream_on_ || kv_mode_ != 3 || kv_idx_host_ || D_ != Vd_ || st.kv.empty()) { return; }
+        const auto now = std::chrono::steady_clock::now();
+        st.ring_used = now;
+        st.ring_rows = n_end;
+        if (st.lent_to != nullptr) { ring_unlend(st); }
+        const int64_t have = st.kv[0].seal4.ring_blocks;
+        const bool    must = st.ring_bound > 0 && n_end + 64 > st.ring_bound;
+        const bool    want = have * kSealBlockToks < n_end;
+        if (!must && !want) { return; }
+        const int64_t bound = tail_bound(n_end);
+        const int64_t need  = seal4_blocks_for(bound);
+        const int64_t base  = ring_base_blocks();
+        const int64_t own   = tail_blocks(bound);
+        SeqGpu *      kb    = &st;
+        SeqGpu *      vb    = &st;
+        int64_t       next  = own / 2;
+        if (lend && next < need && (must || now - st.ring_tried > std::chrono::milliseconds(500))) {
+            st.ring_tried = now;
+            static const int64_t idle_ms = [] {
+                const char * e = std::getenv("MAYA_NC_RING_IDLE_MS");
+                return e != nullptr && *e ? (int64_t) std::atoll(e) : (int64_t) 3000;
+            }();
+            SeqGpu * d[2]  = {nullptr, nullptr};
+            int64_t  db[2] = {0, 0};
+            for (const auto & q : seqs_) {
+                if (!q || q.get() == &st || q->kv.empty()) { continue; }
+                if (q->lent_to != nullptr && q->lent_to != &st) { continue; }
+                if (q->len > 0 && now - q->ring_used < std::chrono::milliseconds(idle_ms)) { continue; }
+                const int64_t b = tail_blocks(tail_bound(*q));
+                if (b > db[0]) { d[1] = d[0]; db[1] = db[0]; d[0] = q.get(); db[0] = b; }
+                else if (b > db[1]) { d[1] = q.get(); db[1] = b; }
+            }
+            const int64_t one = std::min(own, db[0]), two = db[1];  // K behind the own rows and V in a lender's; both in lenders'
+            if (d[1] != nullptr && two > next && two >= one) { kb = d[0]; vb = d[1]; next = two; }
+            else if (d[0] != nullptr && one > next) { vb = d[0]; next = one; }
+        }
+        if (next <= base) { kb = vb = nullptr; next = base; }
+        if (!must && next < have + have / 4) { return; }
+        for (SeqGpu * l : {kb, vb}) {  // a lender's own ring leaves its index buffer, and it lends nobody's
+            if (l == nullptr || l == &st) { continue; }
+            if (l->ring_bound > 0 || l->lender[0] != nullptr) { ring_place(*l, nullptr, nullptr, 0, base, l->len); }
+        }
+        const bool first = st.lender[0] == nullptr && (kb != &st || vb != &st) && kb != nullptr;
+        ring_place(st, kb, vb, bound, next, refill ? st.len : 0);
+        static bool said[2] = {false, false};
+        if (kb != nullptr && !said[first ? 1 : 0]) {
+            said[first ? 1 : 0] = true;
+            std::fprintf(stderr, "nemochonk: seal4 ring in the free end of %s: %lld tokens of K/V in VRAM at %lld "
+                         "(--kv-resident %lld; %s=0: off)\n", first ? "unused sequences' index buffers" : "the index buffer",
+                         (long long) (next * kSealBlockToks), (long long) n_end, (long long) kv_res_,
+                         first ? "MAYA_NC_SEAL4_RING_LEND" : "MAYA_NC_SEAL4_TAIL_RING");
         }
     }
 
