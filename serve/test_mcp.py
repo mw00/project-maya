@@ -5,6 +5,7 @@ the fake MCP server in serve/mcp_fake_server.py (no GPU, no pack, no MCP SDK).
 """
 from __future__ import annotations
 
+import http.server
 import json
 import os
 import sys
@@ -19,7 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import mcp_fake_server as fake  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.mcp import McpCancelled, McpHub, hub_from_config  # noqa: E402
+from serve.mcp import HttpTransport, McpCancelled, McpError, McpHub, hub_from_config  # noqa: E402
 from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -199,6 +200,64 @@ class HttpClient(unittest.TestCase):
         self.assertIn("timed out", r["text"])
         self.assertEqual(self.hub.servers["down"].status, "failed")
         self.assertIn("could not reach", self.hub.servers["down"].error)
+
+
+class HttpClientFaults(unittest.TestCase):
+    """A server whose HTTP answer goes wrong below urllib (http.client's HTTPExceptions are not OSError): the call
+    must end as a McpError.  Before, the fault escaped _post's except lists, the slot got neither msg nor error and
+    _wait's `"error" in msg` raised TypeError on the None."""
+
+    @staticmethod
+    def _serve(handler):
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        return httpd, f"http://127.0.0.1:{httpd.server_address[1]}/mcp"
+
+    def test_incomplete_read_is_an_mcp_error(self):
+        # Content-Length overstates the body (the server goes away mid-answer) -> http.client.IncompleteRead
+        class Lie(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "200")
+                self.end_headers()
+                self.wfile.write(b'{"jsonrpc":"2.0","id":1,')
+                self.close_connection = True
+
+        httpd, url = self._serve(Lie)
+        try:
+            with self.assertRaises(McpError) as cm:
+                HttpTransport("lie", {"url": url}).request("tools/list", {}, 2)
+            self.assertIn("could not reach", str(cm.exception))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_bad_status_line_is_an_mcp_error(self):
+        # an answer that is no HTTP status line -> http.client.BadStatusLine, on a request and a notification alike
+        class Garbage(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                self.wfile.write(b"NOT HTTP AT ALL\r\n\r\n")
+                self.close_connection = True
+
+        httpd, url = self._serve(Garbage)
+        try:
+            t = HttpTransport("garbage", {"url": url})
+            with self.assertRaises(McpError):
+                t.request("tools/list", {}, 2)
+            with self.assertRaises(McpError):
+                t.notify("notifications/initialized")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 class Config(unittest.TestCase):
