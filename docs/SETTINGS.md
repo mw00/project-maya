@@ -3482,6 +3482,13 @@ unset.
 - `MAYA_NC_RESERVE_GB_LIST=<g0>,<g1>,...` (default unset): `--reserve-gb` for each GPU.
 - `MAYA_NC_SEAL4_STAGE` (default `1`, `0` turns it off): with `--kv seal4 --kv-streaming on`, prompt chunks copy the blocks they need from host RAM
   into a small VRAM stage first (about 71 MiB per GPU on the 95B model). Long prompts read faster.
+- `MAYA_NC_PAR_LAUNCH` (default `1`, `0` turns it off): a prompt chunk's attention and GDP work is launched from one host thread per GPU,
+  so that the last GPU does not start late and the others do not wait for it.
+- `MAYA_NC_AR_EARLY` (default `1`, `0` turns it off): with the host all-reduce, a GPU copies its next part out as soon as it is computed, while
+  the host still adds up the last one. Uses a second pair of host buffers per GPU.
+- `MAYA_NC_BCAST_ONE` (default `1`, `0` turns it off): a packed prompt chunk sends one copy of its embeddings to each GPU, which makes its
+  residual streams from it, instead of one copy per stream.
+- `MAYA_NC_RP_REUSE` (default `1`, `0` turns it off): a new restore point takes the host buffer of one that was freed, not fresh memory.
 - `MAYA_NC_SEAL4_TAIL_RING` (default `1`, `0` turns it off): with `--kv seal4 --kv-streaming on` and the index in VRAM, a conversation's
   newest K/V live in the part of its index buffer that it has not grown into yet, so attention reads them from VRAM and not
   from host RAM. Uses no extra VRAM; the ring shrinks as the conversation grows, down to `--kv-resident` near the full context.
