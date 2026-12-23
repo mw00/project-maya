@@ -1,3 +1,4 @@
+#if !defined(MAYA_USE_HIP)
 // src/kernels/cuda/glm_prompt_dsa_engine.cuh - dsa_indexer: glm_prompt_dsa.cuh for glm_prefill.cu, one plan per
 // (device, stream). Included inside glm_batch.cu's namespace, after dsa_score / dsa_select. Same cells and n_sel.
 // MAYA_GLM_PROMPT_DSA=0: the pair. MAYA_GLM_PROMPT_DSA_CHECK=n: the first n calls run both on the same inputs and
@@ -6,14 +7,18 @@
 
 namespace pdsa_engine {
 
-constexpr int kGrowPools = 32768;   // the plan grows in steps of 128K positions (a 1M prompt: <= 8 regrowths)
+constexpr int kGrowPools = 4096;   // the plan grows in steps of 128K positions (a 1M prompt: <= 8 regrowths)
 
 struct Slot {
     int dev = -1;
     cudaStream_t s = nullptr;
     pdsa::Plan pl{};
     bool ready = false;
-    bool bad = false;   // its plan failed once: the pair from then on (no set-up and free on every call)
+    bool meta_ready = false;
+    int meta_sms = 0;
+    bool meta_half = false;
+    unsigned* meta_stats = nullptr;
+    bool bad = false;   // fatal init failure (e.g. attribute opt-in); transient OOM is non-sticky
 };
 
 // this device takes the path: sm_80+ and a block's shared-memory opt-in holds score_smem(true) (RTX 30 / 40 / 50: 99 KB
@@ -64,6 +69,39 @@ inline Slot* slot(cudaStream_t s) {
     return x;
 }
 
+// Lightweight metadata init (16 bytes VRAM) for zero-allocation external scratch path
+inline bool ensure_meta(Slot* x) {
+    if (x->meta_ready) return true;
+    int dev = 0, sms = 0, optin = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    const bool half = (size_t) optin < pdsa::score_smem();
+    const int sm = (int) pdsa::score_smem(half), ss = (int) pdsa::select_smem();
+    const cudaFuncAttribute at = cudaFuncAttributeMaxDynamicSharedMemorySize;
+    cudaError_t e = half ? cudaFuncSetAttribute(pdsa::score_kernel<3, 2, true>, at, sm)
+                         : cudaFuncSetAttribute(pdsa::score_kernel<>, at, sm);
+    if (e == cudaSuccess) e = cudaFuncSetAttribute(pdsa::select_kernel<1>, at, ss);
+    if (e == cudaSuccess) e = cudaFuncSetAttribute(pdsa::select_kernel<2>, at, ss);
+    if (e == cudaSuccess) e = cudaFuncSetAttribute(pdsa::select_kernel<4>, at, ss);
+    if (e == cudaSuccess) e = cudaFuncSetAttribute(pdsa::select_kernel<8>, at, ss);
+    if (e == cudaSuccess) e = cudaFuncSetAttribute(pdsa::select_kernel<16>, at, ss);
+    if (e == cudaSuccess) e = cudaMalloc(&x->meta_stats, 4 * sizeof(unsigned));
+    if (e == cudaSuccess) e = cudaMemset(x->meta_stats, 0, 4 * sizeof(unsigned));
+    if (e != cudaSuccess) {
+        cudaGetLastError();
+        if (x->meta_stats) { cudaFree(x->meta_stats); x->meta_stats = nullptr; }
+        return false;
+    }
+    x->meta_sms = sms;
+    x->meta_half = half;
+    x->meta_ready = true;
+    return true;
+}
+
 // a plan holding max_vis pools and T tokens (grown on demand); false: no memory for it (the pair runs)
 inline bool ensure(Slot* x, int max_vis, int T) {
     if (x->ready && max_vis <= x->pl.max_pools && T <= x->pl.max_T) return true;
@@ -77,7 +115,6 @@ inline bool ensure(Slot* x, int max_vis, int T) {
     if (pdsa::init(x->pl, pools, toks) != cudaSuccess) {
         cudaGetLastError();
         pdsa::release(x->pl);
-        x->bad = true;
         static std::atomic<bool> told{false};
         if (!told.exchange(true))
             std::fprintf(stderr, "glm prefill: prompt DSA indexer: no VRAM for a %d-pool plan; dsa_score + dsa_select stay\n", pools);
@@ -106,7 +143,7 @@ inline Check& check_state() {
 
 bool dsa_indexer(const float* iq, const float* pooled, const float* iw, int key_dim, int idx_heads, int p0,
                      int kpool, int T, int max_vis, float* score, int score_ld, int top_pools_max, int tail,
-                     int n_sel_max, int* cells, int* n_sel, cudaStream_t s) {
+                     int n_sel_max, int* cells, int* n_sel, cudaStream_t s, uint16_t* ext_scratch, int64_t ext_scratch_elems) {
     namespace oe = pdsa_engine;
     static const bool on = [] {
         const char* e = std::getenv("MAYA_GLM_PROMPT_DSA");
@@ -120,7 +157,28 @@ bool dsa_indexer(const float* iq, const float* pooled, const float* iw, int key_
         std::fprintf(stderr, "glm prefill: prompt DSA indexer in one pass (MAYA_GLM_PROMPT_DSA)%s\n",
                      oe::check_state().left > 0 ? ", checking its cells against dsa_score + dsa_select" : "");
     oe::Slot* x = oe::slot(s);
-    if (x == nullptr || x->bad || !oe::ensure(x, std::max(max_vis, 1), T)) return false;
+    if (x == nullptr || x->bad) return false;
+    const int need_pools = std::max(max_vis, 1);
+    const int gld = (need_pools + pdsa::kGroup - 1) / pdsa::kGroup;
+    const size_t k16_b = (((size_t) need_pools * pdsa::kKey * sizeof(__half)) + 255u) & ~255u;
+    const size_t gmax_b = (((size_t) T * (size_t) gld * sizeof(unsigned)) + 255u) & ~255u;
+    const size_t ext_b = ext_scratch != nullptr && ext_scratch_elems > 0 ? (size_t) ext_scratch_elems * sizeof(uint16_t) : 0u;
+    pdsa::Plan ext_pl{};
+    const pdsa::Plan* use_pl = nullptr;
+    if (ext_b >= k16_b + gmax_b && oe::ensure_meta(x)) {
+        ext_pl.sms = x->meta_sms;
+        ext_pl.max_pools = need_pools;
+        ext_pl.max_T = T;
+        ext_pl.gld = gld;
+        ext_pl.k16 = reinterpret_cast<__half*>(ext_scratch);
+        ext_pl.gmax = reinterpret_cast<unsigned*>(reinterpret_cast<uint8_t*>(ext_scratch) + k16_b);
+        ext_pl.stats = x->meta_stats;
+        ext_pl.half = x->meta_half;
+        use_pl = &ext_pl;
+    } else {
+        if (!oe::ensure(x, need_pools, T)) return false;
+        use_pl = &x->pl;
+    }
     oe::Check& ck = oe::check_state();
     const bool chk = ck.left > 0;
     if (chk) {   // the pair first, its cells and n_sel kept aside
@@ -143,7 +201,7 @@ bool dsa_indexer(const float* iq, const float* pooled, const float* iw, int key_
         cudaMemcpyAsync(ck.cells, cells, need * sizeof(int), cudaMemcpyDeviceToDevice, s);
         cudaMemcpyAsync(ck.n_sel, n_sel, (size_t) T * sizeof(int), cudaMemcpyDeviceToDevice, s);
     }
-    if (pdsa::score_select(x->pl, iq, pooled, nullptr, iw, key_dim, idx_heads, p0, kpool, T, max_vis, score,
+    if (pdsa::score_select(*use_pl, iq, pooled, nullptr, iw, key_dim, idx_heads, p0, kpool, T, max_vis, score,
                                 score_ld, top_pools_max, tail, n_sel_max, cells, n_sel, s) != cudaSuccess) {
         cudaGetLastError();   // not sticky: the caller runs the pair (it overwrites anything written)
         return false;
@@ -172,3 +230,5 @@ bool dsa_indexer(const float* iq, const float* pooled, const float* iw, int key_
     }
     return true;
 }
+
+#endif
