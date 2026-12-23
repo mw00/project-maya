@@ -314,7 +314,19 @@ class backend {
             ao.logits_out = s.logits_out;
             ao.cvec       = s.cvec;
             ao.ablate     = s.ablate;
+            std::vector<top_nucleus> nuc;
+            if (s.nucleus_out != nullptr) {
+                ao.want_nucleus  = true;
+                ao.nucleus_out   = &nuc;
+                ao.nucleus_top_k = s.nucleus_top_k;
+                ao.nucleus_top_p = s.nucleus_top_p;
+                ao.nucleus_min_p = s.nucleus_min_p;
+                s.logits_out->clear();
+            }
             append(s.seq, one, ao);
+            if (nuc.size() == 1u) {
+                *s.nucleus_out = nuc[0];
+            }
         }
     }
 

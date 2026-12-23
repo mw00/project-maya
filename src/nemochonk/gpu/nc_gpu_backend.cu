@@ -28817,7 +28817,7 @@ class cuda_backend final : public backend {
                 std::fprintf(stderr, "nemochonk: step_batch serial fallback (append loop): %s (B=%zu tp=%d)\n", why,
                              in.size(), tp_ ? 1 : 0);
             }
-            step_serial(in);
+            backend::step_batch(in);  // one at a time
         };
         if (env_flag("MAYA_NC_STEP_BATCH") != 1 || mtp_) {
             serial_fallback(mtp_ ? "MTP mode (step_batch unsupported)" : "MAYA_NC_STEP_BATCH!=1", 0);
@@ -45247,37 +45247,6 @@ class cuda_backend final : public backend {
 #endif
     }
 
-    // One sequence at a time (a batch of one, or a setting the batched step does not cover).
-    void step_serial(const std::vector<step_input> & in) {
-        for (const step_input & s : in) {
-            if (s.seq < 0 || s.logits_out == nullptr) { continue; }
-            seq_input one;
-            one.n      = 1;
-            one.tokens = &s.token;
-            append_options ao;
-            ao.logits     = logits_mode::last;
-            ao.logits_out = s.logits_out;
-            ao.cvec       = s.cvec;
-            ao.ablate     = s.ablate;
-            std::vector<top_nucleus> nuc;
-            if (s.nucleus_out != nullptr && nucleus_slots_on()) {
-                ao.want_nucleus  = true;
-                ao.nucleus_out   = &nuc;
-                ao.nucleus_top_k = s.nucleus_top_k;
-                ao.nucleus_top_p = s.nucleus_top_p;
-                ao.nucleus_min_p = s.nucleus_min_p;
-                s.logits_out->clear();
-            }
-            append(s.seq, one, ao);
-            if (nuc.size() == 1u) { *s.nucleus_out = nuc[0]; }
-        }
-    }
-
-    static bool nucleus_slots_on() {
-        static const bool on = (env_flag("MAYA_NC_STEP_NUCLEUS") != 0);
-        return on;
-    }
-
     // The most likely tokens of the batched step's rows, from the logits still on the cards (TP: each holds a slice
     // of the vocabulary). have[j] = 1: row j's caller got its top_nucleus (or argmax) and needs no whole row. A row
     // with a non-finite value, or one whose cut reaches past top_nucleus::kMax tokens, stays 0 and is copied whole.
@@ -45285,7 +45254,7 @@ class cuda_backend final : public backend {
 #if defined(MAYA_USE_SYCL)
         (void) chunk; (void) B; (void) have;
 #else
-        if (!tp_ || !nucleus_slots_on()) { return; }
+        if (!tp_) { return; }
         bool any = false;
         for (int j = 0; j < B; ++j) { any = any || chunk[j].in->nucleus_out != nullptr; }
         if (!any) { return; }

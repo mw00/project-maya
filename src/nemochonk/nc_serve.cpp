@@ -105,6 +105,12 @@ int64_t env_sched_i64(const char * name, int64_t fallback) {
     return x < 0 ? 0 : (int64_t) x;
 }
 
+// MAYA_NC_STEP_NUCLEUS=0: sample from whole rows of logits instead of the backend's list of the likely tokens
+bool step_nucleus_on() {
+    static const bool on = (std::getenv("MAYA_NC_STEP_NUCLEUS") == nullptr || env_sched_flag("MAYA_NC_STEP_NUCLEUS"));
+    return on;
+}
+
 // a message for an ERR line or the log: one line
 std::string one_line(std::string s) {
     for (char & c : s) {
@@ -3275,7 +3281,7 @@ struct serve_session::impl {
                                           s.r.sp.frequency_penalty == 0.0f && s.r.sp.presence_penalty == 0.0f);
                 if (pure_greedy) {
                     si.argmax_out = &s.pre_argmax;
-                } else if (!s.want_lp && !s.st_on && s.smp->nucleus_eligible()) {
+                } else if (step_nucleus_on() && !s.want_lp && !s.st_on && s.smp->nucleus_eligible()) {
                     si.nucleus_out   = &s.nuc;
                     si.nucleus_top_k = s.r.sp.top_k;
                     si.nucleus_top_p = s.r.sp.top_p;
