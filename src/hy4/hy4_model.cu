@@ -1184,6 +1184,205 @@ struct Model::Impl {
         }
     }
     Stats st;
+
+    // ---- PR2 multi-conversation (opt-in, --parallel N; N=1 keeps the original engine byte-for-byte) ----
+    // Per-slot session state: the live Impl fields below are single bare fields; seq_bind() swaps a slot's
+    // set into them.  Process-wide scratch (Gpu arenas/streams, hot.win/score, df.x/e0/.../top) is shared.
+    int n_seq_ = 1;                      // Model::n_seq()
+    size_t cache_copies() const { return n_seq_ > 1 ? (size_t) n_seq_ : 1; }   // (PR2) cache sets to plan for; N=1 -> 1
+    int cur_ = 0;                        // the bound slot
+    struct SessionCache {
+        uint16_t* kv = nullptr;          // latent cache (a row a position, or the SWA layer's ring)
+        float* pooled = nullptr;         // indexer pooled keys
+        float* ivg = nullptr;            // indexer value|gate ring
+        int* tag = nullptr;              // (tiered) VRAM ring slot -> position tags
+        uint16_t* hrows = nullptr;       // (tiered) rows in pinned host
+        int64_t hi = 0;                  // (tiered) one past the highest position stored
+    };
+    struct SessionState {
+        std::vector<SessionCache> caches;   // parallel to cache_layers_
+        float* hring = nullptr;             // the trunk's final-state ring (MTP/draft input)
+        int64_t end = 0, ring_lo = 0, mtp_done = 0, mtp_apos = -1;
+        int mtp_atok = -1;
+        std::vector<int> tokens;            // Engram n-gram history
+        std::vector<SnapPoint> snaps;
+        std::vector<uint8_t*> snap_host;
+        size_t snap_bytes = 0;
+        std::vector<Model::Image> imgs;
+        Stats st;
+        int* snap = nullptr;                // DFly2: last trunk forward's picked keys
+        int* snap_nk = nullptr;
+        int64_t snap_p0 = -1;               // ... and its position cursor
+        int snap_T = 0;
+        bool hot_rec = false;               // HY4_HOT: last token window, not yet settled
+        std::vector<int> hot_pend;
+        std::vector<char> hot_pend_on;
+        int64_t hot_pend_pos = 0;
+        int hot_pend_T = 0;
+    };
+    std::vector<SessionState> sessions_;
+    std::vector<Layer*> cache_layers_;      // the layers whose kv/pooled/ivg/tag/hrows/hi follow the bound slot
+    std::vector<uint16_t*> slot_host_;      // per-slot pinned KV host rows (freed in ~Impl)
+    // A DFly2 draft layer borrows its trunk layer's latent cache; after a swap its kv/tag/... must name the bound slot's.
+    void ext_rebind() {
+        if (!df.on) return;
+        for (int i = 0; i < df.n && (size_t) i < df.L.size() && (size_t) i < df.tgt.size(); ++i) {
+            Layer& l = df.L[(size_t) i];
+            if (!l.ext) continue;
+            const int tgt = df.tgt[(size_t) i];
+            if (tgt >= 0 && tgt < g.n_layer) {
+                const Layer& t = L[(size_t) tgt];
+                l.kv = t.kv; l.ring = t.ring; l.res = t.res;
+                l.tag = t.tag; l.hrows = t.hrows; l.hi = t.hi;
+            }
+        }
+    }
+#define HY4_SESSION_FIELDS_PLAIN(X)   \
+    X(hring,      hring)              \
+    X(end,        end)                \
+    X(ring_lo,    ring_lo)            \
+    X(mtp_done,   mtp_done)           \
+    X(mtp_apos,   mtp_apos)           \
+    X(mtp_atok,   mtp_atok)           \
+    X(tokens,     tokens)             \
+    X(snaps,      snaps)              \
+    X(snap_host,  snap_host)          \
+    X(snap_bytes, snap_bytes)         \
+    X(imgs,       imgs)               \
+    X(st,         st)
+#define HY4_SESSION_FIELDS_DF(X)      \
+    X(snap,       df.snap)            \
+    X(snap_nk,    df.snap_nk)         \
+    X(snap_p0,    df.snap_p0)         \
+    X(snap_T,     df.snap_T)
+#define HY4_SESSION_FIELDS_HOT(X)     \
+    X(hot_rec,    hot.rec)            \
+    X(hot_pend,   hot.pend)           \
+    X(hot_pend_on,hot.pend_on)        \
+    X(hot_pend_pos,hot.pend_pos)      \
+    X(hot_pend_T, hot.pend_T)
+    void save_state(SessionState& S) {
+        S.caches.resize(cache_layers_.size());
+        for (size_t k = 0; k < cache_layers_.size(); ++k) {
+            const Layer& l = *cache_layers_[k];
+            S.caches[k] = SessionCache{l.kv, l.pooled, l.ivg, l.tag, l.hrows, l.hi};
+        }
+#define X(s, l) S.s = l;
+        HY4_SESSION_FIELDS_PLAIN(X)
+        HY4_SESSION_FIELDS_DF(X)
+        HY4_SESSION_FIELDS_HOT(X)
+#undef X
+    }
+    void apply_state(const SessionState& S) {
+        for (size_t k = 0; k < cache_layers_.size() && k < S.caches.size(); ++k) {
+            Layer& l = *cache_layers_[k];
+            l.kv = S.caches[k].kv; l.pooled = S.caches[k].pooled; l.ivg = S.caches[k].ivg;
+            l.tag = S.caches[k].tag; l.hrows = S.caches[k].hrows; l.hi = S.caches[k].hi;
+        }
+#define X(s, l) l = S.s;
+        HY4_SESSION_FIELDS_PLAIN(X)
+        HY4_SESSION_FIELDS_DF(X)
+        HY4_SESSION_FIELDS_HOT(X)
+#undef X
+        ext_rebind();
+    }
+    // Allocate one more full set of caches per extra slot, after the load's ordinary allocation.  N=1 is a no-op.
+    bool session_alloc(std::string& err) {
+        if (n_seq_ <= 1) return true;
+        cache_layers_.clear();
+        auto add = [&](Layer& l) { if (l.kv != nullptr || l.pooled != nullptr || l.ivg != nullptr) cache_layers_.push_back(&l); };
+        for (Layer& l : L) add(l);
+        for (auto& ml : TL) for (Layer& l : ml) add(l);
+        for (auto& hl : hel) for (auto& ml : hl.L) for (Layer& l : ml) add(l);
+        add(M);
+        sessions_.assign((size_t) n_seq_, SessionState{});
+        save_state(sessions_[0]);
+        const size_t pooled_b = ((size_t) (o.max_ctx / g.ix_kpool) + 1) * (size_t) g.ix_dim * pool_b();
+        const size_t ivg_b = (size_t) ring * 2 * (size_t) g.ix_dim * pool_b();
+        const size_t hring_b = (size_t) ring * (size_t) g.n_embd;
+        for (int s = 1; s < n_seq_; ++s) {
+            SessionState& S = sessions_[(size_t) s];
+            S.hot_pend = sessions_[0].hot_pend;
+            S.hot_pend_on = sessions_[0].hot_pend_on;
+            S.hot_pend_pos = sessions_[0].hot_pend_pos;
+            S.hot_pend_T = sessions_[0].hot_pend_T;
+            S.caches.resize(cache_layers_.size());
+            for (size_t k = 0; k < cache_layers_.size(); ++k) {
+                const Layer& src = *cache_layers_[k];
+                Gpu& gp = G[(size_t) src.gpu];
+                CK(cudaSetDevice(gp.dev));   // (Gpu::alloc is a bare cudaMalloc on the current device)
+                SessionCache& c = S.caches[k];
+                const size_t kv_b = src.res > 0 ? (size_t) src.res * kv_rb()
+                                  : (src.ring > 0 ? (size_t) src.ring * kv_rb() : (size_t) o.max_ctx * kv_rb());
+                if ((src.kv && !gp.alloc(c.kv, kv_b / 2, err)) ||
+                    (src.pooled && !gp.alloc(c.pooled, pooled_b / 4, err)) ||
+                    (src.ivg && !gp.alloc(c.ivg, ivg_b / 4, err))) {
+                    err = "--parallel " + std::to_string(n_seq_) + ": no VRAM for conversation " + std::to_string(s) + "'s caches: " + err;
+                    return false;
+                }
+                if (c.kv) CK(cudaMemcpy(c.kv, src.kv, kv_b, cudaMemcpyDeviceToDevice));
+                if (c.pooled) CK(cudaMemcpy(c.pooled, src.pooled, pooled_b, cudaMemcpyDeviceToDevice));
+                if (c.ivg) CK(cudaMemcpy(c.ivg, src.ivg, ivg_b, cudaMemcpyDeviceToDevice));
+                if (src.res > 0) {   // (tiered) own ring tags + pinned host rows; spill stays off in multi
+                    if (src.tag && !gp.alloc(c.tag, (size_t) src.res, err)) {
+                        err = "--parallel " + std::to_string(n_seq_) + ": no VRAM for conversation " + std::to_string(s) + "'s KV tags: " + err;
+                        return false;
+                    }
+                    if (c.tag) CK(cudaMemset(c.tag, 0xff, sizeof(int) * (size_t) src.res));
+                    const size_t hb = (spill() ? (size_t) sp_res + (size_t) sp_m * sp_f : (size_t) o.max_ctx) * kv_rb();
+                    uint16_t* h = nullptr;
+                    if (cudaHostAlloc((void**) &h, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                        cudaGetLastError();
+                        err = "--parallel " + std::to_string(n_seq_) + ": no pinned host memory for conversation " + std::to_string(s) + "'s KV rows";
+                        return false;
+                    }
+                    c.hrows = h; slot_host_.push_back(h); c.hi = 0;
+                }
+            }
+            {
+                Gpu& hg = G[(size_t) head_gpu];
+                CK(cudaSetDevice(hg.dev));
+                if (!hg.alloc(S.hring, hring_b, err)) {
+                    err = "--parallel " + std::to_string(n_seq_) + ": no VRAM for conversation " + std::to_string(s) + "'s state ring: " + err;
+                    return false;
+                }
+                CK(cudaMemcpy(S.hring, hring, hring_b * sizeof(float), cudaMemcpyDeviceToDevice));   // (PR2) hring_b is float elements, not bytes
+            }
+            if (df.on) {
+                Gpu& hg = G[(size_t) head_gpu];
+                CK(cudaSetDevice(hg.dev));
+                const size_t snb = (size_t) df.n * (size_t) W * ((size_t) g.ix_top_k + g.ix_kpool);
+                const size_t snkb = (size_t) df.n * (size_t) W;
+                if (!hg.alloc(S.snap, snb, err) || !hg.alloc(S.snap_nk, snkb, err)) {
+                    err = "--parallel " + std::to_string(n_seq_) + ": no VRAM for conversation " + std::to_string(s) + "'s DFly2 snapshot: " + err;
+                    return false;
+                }
+                CK(cudaMemset(S.snap, 0, snb * sizeof(int)));
+                CK(cudaMemset(S.snap_nk, 0, snkb * sizeof(int)));
+            }
+        }
+        apply_state(sessions_[0]);
+        return true;
+    }
+    bool session_finish(std::string& err) {
+        if (n_seq_ <= 1) return true;
+        (void) err;
+        const Stats st0 = st;
+        for (SessionState& S : sessions_) {
+            S.end = 0; S.ring_lo = 0; S.mtp_done = 0; S.mtp_apos = -1; S.mtp_atok = -1;
+            S.tokens.clear(); S.snaps.clear(); S.snap_host.clear(); S.snap_bytes = 0; S.imgs.clear(); S.st = st0;
+            S.snap_p0 = -1; S.snap_T = 0;
+            S.hot_rec = false; S.hot_pend_pos = 0; S.hot_pend_T = 0;
+            // (hot.pend / hot.pend_on are fixed-size buffers (hot_init: n_layer*W*n_used / n_layer): keep the size and
+            //  clear the values - clear() leaves hot_count()/hot_settle() indexing empty vectors)
+            std::fill(S.hot_pend.begin(), S.hot_pend.end(), 0);
+            std::fill(S.hot_pend_on.begin(), S.hot_pend_on.end(), char(0));
+            for (SessionCache& c : S.caches) c.hi = 0;
+        }
+        cur_ = 0;
+        apply_state(sessions_[0]);
+        return true;
+    }
     std::vector<std::string> info;
     // the web app's map of the GPUs (serve/gpu_map.py): a VRAM line a GPU - its total and free memory now, the bytes of
     // each part (Gpu::vbytes; the MTP pass's own scratch, hm, the drafter's), the routed experts' slots it holds (a
@@ -1363,6 +1562,8 @@ struct Model::Impl {
         if (sh[0].h_pmap) cudaFreeHost(sh[0].h_pmap);
         if (sh[0].h_pmap2) cudaFreeHost(sh[0].h_pmap2);
         for (uint16_t* p : kv_host)
+            if (p) cudaFreeHost(p);
+        for (uint16_t* p : slot_host_)   // (PR2) per-slot pinned KV rows
             if (p) cudaFreeHost(p);
         for (int* p : sp_host)
             if (p) cudaFreeHost(p);
@@ -1943,7 +2144,7 @@ struct Model::Impl {
     double kv_host_bytes() const {
         int nix = 1;
         for (int il = 0; il < g.n_layer; ++il) nix += g.swa[(size_t) il] ? 0 : 1;
-        return (double) nix * (double) o.max_ctx * (double) kv_rb();
+        return (double) nix * (double) o.max_ctx * (double) kv_rb() * (double) cache_copies();   // (PR2) one pinned row set per conversation
     }
     // (--kv-streaming auto) whether the RAM holds `host` bytes of rows beside the system's headroom (the larger of
     // 8 GB and a tenth of the RAM; HY4_RAM_HEADROOM_GB sets it) - left: what it has for them
@@ -1983,10 +2184,10 @@ struct Model::Impl {
         for (const auto& [n, t] : pk.t)
             if (n.compare(0, pre.size(), pre) == 0 && n.find("_exps.") == std::string::npos)
                 b += t.bytes + 256 + (il < g.n_layer && t.type == "BF16" ? t.bytes : 0);   // (BF16: F32 in VRAM, mat())
-        if (g.swa[(size_t) il]) b += (size_t) ring * kv_rb();
+        if (g.swa[(size_t) il]) b += (size_t) ring * kv_rb() * cache_copies();
         else
-            b += ix_rows_bytes() + (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b() +
-                 (size_t) ring * 2 * g.ix_dim * pool_b();
+            b += cache_copies() * (ix_rows_bytes() + (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b() +
+                 (size_t) ring * 2 * g.ix_dim * pool_b());
         return b;
     }
     size_t expert_bytes(int il) const {
@@ -2006,10 +2207,10 @@ struct Model::Impl {
                 if (il < g.n_layer && t.type == "BF16" && n.find("_exps.") == std::string::npos) b += t.bytes;
             }
         // caches
-        if (g.swa[(size_t) il]) b += (size_t) ring * kv_rb();
+        if (g.swa[(size_t) il]) b += (size_t) ring * kv_rb() * cache_copies();
         else
-            b += ix_rows_bytes() + (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b() +
-                 (size_t) ring * 2 * g.ix_dim * pool_b();
+            b += cache_copies() * (ix_rows_bytes() + (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b() +
+                 (size_t) ring * 2 * g.ix_dim * pool_b());
         return b;
     }
     // the buffers a GPU allocates for a forward (scratch()): the chunk's activations (Tc rows), the token path's int8
@@ -2279,8 +2480,11 @@ struct Model::Impl {
             if (n.compare(0, pre.size(), pre) == 0) file += (double) t.bytes + 256;
         const Tensor* ot = pk.get("output.weight");
         const double head = ot && ot->type == "BF16" ? (double) g.n_vocab * (double) iq::row_bytes(iq::kQ4_K, g.n_embd) : 0;
+        // (PR2) each extra conversation owns a DFly2 pick snapshot (df.snap/snap_nk); dfly_bytes() counts one.
+        const double snaps = (double) (cache_copies() - 1) * (double) pk.num("dfly_layers") * (double) W *
+                             (double) (g.ix_top_k + g.ix_kpool + 1) * 4;
         return dfly_bytes(file, head, (long long) pk.num("dfly_layers"), W, g.ix_top_k + g.ix_kpool, g.n_embd,
-                          (long long) pk.num("dfly_ff"));
+                          (long long) pk.num("dfly_ff")) + snaps;
     }
     // the MTP block's VRAM on the head's GPU (a pack that has the block, while the plan counts it - mtp_room, load's
     // choice: with drafting on and off alike, as the DFly2 drafter's; else 0): its matrices rounded to Q8_0 and a
@@ -2698,7 +2902,7 @@ struct Model::Impl {
         }
         const Tensor* ot = pk.get("output.weight");
         double head_b = (ot ? (double) ot->bytes : 0) + (double) g.n_vocab * W * 4 + (64u << 20) +
-                        (double) ring * g.n_embd * 4;   // (the states' ring)
+                        (double) ring * g.n_embd * 4 * (double) cache_copies();   // (the states' ring)
         head_b += draft_plan_bytes();
         L.resize((size_t) g.n_layer);
         free_b[(size_t) main_gi] -= head_b;   // (the head and the MTP block on the main GPU)
@@ -2991,7 +3195,7 @@ struct Model::Impl {
             kv_q8 = q8_try;
             o.kv_resident = kv_res_try;
             double head_b = (ot ? (double) ot->bytes : 0.0) + (double) g.n_vocab * W * 4 + (64u << 20) +
-                            (double) ring * g.n_embd * 4 + draft_plan_bytes();
+                            (double) ring * g.n_embd * 4 * (double) cache_copies() + draft_plan_bytes();
             double dsum = 0;
             for (int il = 0; il < g.n_layer; ++il) dsum += (double) dense_bytes(il);
             const double pb = kv_res() > 0 ? (double) pick_bytes() : 0.0;
@@ -3238,7 +3442,7 @@ struct Model::Impl {
         // =k: k units each), fewer where its VRAM (beyond the head's on the main GPU) holds fewer
         const Tensor* ot0 = pk.get("output.weight");
         double head_b0 = (ot0 ? (double) ot0->bytes : 0) + (double) g.n_vocab * W * 4 + (64u << 20) +
-                         (double) ring * g.n_embd * 4;
+                         (double) ring * g.n_embd * 4 * (double) cache_copies();
         head_b0 += draft_plan_bytes();
         if (own) head_b0 += (double) scratch_bytes();   // (the MTP pass's own scratch: a whole chunk's buffers)
         double exp_all = 0;   // (every routed expert's bytes)
@@ -3295,17 +3499,17 @@ struct Model::Impl {
                 b += ex ? (experts ? (double) t.bytes * expert_share(il, 1) * 1.02 + 4096 : 0.0)
                         : sp ? (double) t.bytes / N * 1.02 + 4096 : (double) t.bytes * (half ? 0.5 : 1.0) + 256;
             }
-            if (g.swa[(size_t) il]) b += (double) ring * kv_rb();
+            if (g.swa[(size_t) il]) b += (double) ring * kv_rb() * (double) cache_copies();
             else
-                b += (double) ix_rows_bytes() + (double) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b() +
-                     (double) ring * 2 * g.ix_dim * pool_b();
+                b += (double) cache_copies() * ((double) ix_rows_bytes() + (double) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b() +
+                     (double) ring * 2 * g.ix_dim * pool_b());
             return b;
         };
         double need = 0;
         for (int il = 0; il < g.n_layer; ++il) need += member_bytes(il, true);
         const Tensor* ot = pk.get("output.weight");
         double head_b = (ot ? (double) ot->bytes : 0) + (double) g.n_vocab * W * 4 + (64u << 20) +
-                        (double) ring * g.n_embd * 4;
+                        (double) ring * g.n_embd * 4 * (double) cache_copies();
         head_b += draft_plan_bytes();
         if (own) head_b += (double) scratch_bytes();
         head_tp = false;
@@ -4632,6 +4836,35 @@ struct Model::Impl {
     bool load(const Options& opt, std::string& err) {
         const double t0 = now_s();
         o = opt;
+        // (PR2) set the conversation count BEFORE plan(): every cache/ring byte formula scales by
+        // cache_copies() = n_seq_ (N=1 -> 1), so expert placement must reserve all N cache sets here.
+        n_seq_ = std::max(1, o.parallel);
+        if (n_seq_ > 1) {   // (PR2) --parallel N: features that are single-conversation today are refused, not half-shared
+            if (o.tp > 1) {
+                err = "--parallel N: tensor parallel is not supported with multiple conversations (--tp 0)";
+                return false;
+            }
+            if (o.tp < 0) o.tp = 0;   // (--parallel: the layers split over the GPUs; tensor parallel is not tried)
+            if (o.snap_every > 0) {
+                err = "--parallel N: --snap-every (restore points) is not supported with multiple conversations";
+                return false;
+            }
+            if (o.kv_spill > 0) {
+                err = "--parallel N: --kv-spill is not supported with multiple conversations";
+                return false;
+            }
+            const char* fv = std::getenv("HY4_FETCH");
+            const bool f_off = o.gpu_fetch.empty() || o.gpu_fetch == "0" || o.gpu_fetch == "off";
+            if (!f_off || (fv && *fv && std::strcmp(fv, "0") != 0 && std::strcmp(fv, "off") != 0)) {
+                err = "--parallel N: --gpu-fetch / HY4_FETCH is not supported with multiple conversations";
+                return false;
+            }
+            const char* kg = std::getenv("HY4_KV_GROW");
+            if (kg && *kg && std::atoi(kg) != 0) {
+                err = "--parallel N: HY4_KV_GROW is not supported with multiple conversations";
+                return false;
+            }
+        }
         if (o.trial) {   // (a drafting trial's load: nothing written)
             o.room_report = false;
             o.profile_out.clear();
@@ -10962,7 +11195,7 @@ struct Model::Impl {
         };
 
         // Helper split Lead + Peer HIP/CUDA Graph fast path for token windows (T <= W).
-        if (hs_graph_on && hs_on && !hs_host && T <= W && want >= 0 && want <= T && !prof && !wprof && !do_hs_prof && !dump &&
+        if (hs_graph_on && hs_on && !hs_host && n_seq_ <= 1 && T <= W && want >= 0 && want <= T && !prof && !wprof && !do_hs_prof && !dump &&
             !inject && !mtp_eager && !df.on && !head_tp && G[(size_t) hs_lead].heads_one >= 0) {
             bool all_unwrapped = true;
             for (const Layer& l : L)
@@ -11459,6 +11692,7 @@ struct Model::Impl {
             return true;
         };
         if (std::atoi(env) == 0) return off("HY4_PP=" + std::string(env));
+        if (n_seq_ > 1) return off("--parallel N (one decode loop for every conversation)");
         if (tp > 1) return off("tensor parallel");
         if (Tc <= W) return off("no prompt chunks (--chunk at the token window)");
         int a = -1, b = -1;
@@ -12630,6 +12864,19 @@ bool Model::load(const Options& o, std::string& err) {
     }
     if (!m->load(o, err)) return false;
     if (o.trial) return true;   // (a drafting trial: its own short warm-up, hy4_main.cpp)
+    // (PR2) --parallel N: the extra conversations' cache sets, after the load's own allocations.  N=1 is a no-op;
+    // every path out of the warm-up below (HY4_NO_WARMUP, a token window too short, the ordinary end) calls this,
+    // so N>1 never serves with an empty session table.
+    auto pr2_slots = [&]() -> bool {
+        if (m->n_seq_ <= 1) return true;
+        if (m->spill()) {
+            err = "--parallel N: --kv-spill is not supported with multiple conversations (spill state is shared)";
+            return false;
+        }
+        if (!m->session_alloc(err)) return false;
+        if (!m->session_finish(err)) return false;
+        return true;
+    };
     // the GPU fetch's auto (Impl::Fetch): the lane, gpu and mix timed on the same short decode, the fastest kept (the
     // lane unless another is 3% faster) and remembered; then the state as loaded.  First the decode's tokens: a greedy
     // one from the BOS on the lane, untimed - it pays what only a PC's first decode of them pays (the Engram rows they
@@ -13010,11 +13257,11 @@ bool Model::load(const Options& o, std::string& err) {
         return true;
     };
     // (the restore points start after the warm-up and the measuring: their forwards are not a client's sequence)
-    if (std::getenv("HY4_NO_WARMUP")) return measure() && m->snap_setup(err);
+    if (std::getenv("HY4_NO_WARMUP")) return measure() && m->snap_setup(err) && pr2_slots();
     const double t0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     const Stats keep = m->st;
     const int T = std::min<int64_t>(m->Tc, m->o.max_ctx - 8), V = m->g.n_vocab;
-    if (T < 2) return true;
+    if (T < 2) return pr2_slots();
     std::vector<int> ids((size_t) std::max(T, hy4::k::kMaxWin), m->g.bos >= 0 && m->g.bos < V ? m->g.bos : 0);
     std::vector<float> lg((size_t) hy4::k::kMaxWin * V);
     m->hot.quiet = true;   // (HY4_HOT: the warm-up's routes not counted)
@@ -13071,8 +13318,10 @@ bool Model::load(const Options& o, std::string& err) {
     std::snprintf(buf, sizeof buf, "INFO warmed up in %.1f s (a prompt chunk, a token window, a draft%s)", t1 - t0,
                   m->vis ? ", a picture" : "");
     m->info.push_back(buf);
-    return measure() && measure_pc() && m->snap_setup(err) &&
-           m->pp_init(err);   // (HY4_PP: gates, buffers and INFO line - after the warm-up)
+    if (!(measure() && measure_pc() && m->snap_setup(err) &&
+          m->pp_init(err)))   // (HY4_PP: gates, buffers and INFO line - after the warm-up)
+        return false;
+    return pr2_slots();   // (PR2) --parallel N: after all allocations, each extra conversation's cache/cursor set
 }
 
 bool Model::resumable(int64_t pos) const {
@@ -13080,6 +13329,25 @@ bool Model::resumable(int64_t pos) const {
     return ring_holds(pos, m->end, m->ring_lo, m->ring, (int64_t) std::max(m->g.n_swa, m->g.ix_kpool) - 1);
 }
 int64_t Model::end() const { return m->end; }
+// (PR2) multi-conversation binding: N=1 (the default) never touches a cache pointer or cursor.
+int Model::n_seq() const { return m->n_seq_; }
+void Model::sync_all() {
+    if (m->n_seq_ <= 1) return;
+    int dev0 = 0;
+    cudaGetDevice(&dev0);
+    for (Gpu& gp : m->G) { cudaSetDevice(gp.dev); cudaDeviceSynchronize(); }
+    if (m->hm.s) { cudaSetDevice(m->hm.dev); cudaDeviceSynchronize(); }
+    cudaSetDevice(dev0);
+}
+void Model::seq_bind(int s) {
+    Impl& I = *m;
+    if (I.n_seq_ <= 1 || s == I.cur_) return;
+    if (s < 0 || s >= I.n_seq_) return;
+    I.mtp_settle();   // (PR2) a queued MTP pass writes shared scratch: settle it before the live state changes
+    I.save_state(I.sessions_[(size_t) I.cur_]);
+    I.apply_state(I.sessions_[(size_t) s]);
+    I.cur_ = s;
+}
 int64_t Model::restore(const int* ids, int64_t upto, std::string& err) { return m->snap_restore(ids, upto, err); }
 
 // ---- conversations kept aside (hy4_main.cpp's MAYA_HY4_SLOT_*; DeepSeek's slot_save / slot_load, #356).  A slot, by
@@ -13519,6 +13787,9 @@ void Model::answered(int64_t end) {
     if (m->hot.on && !m->hot.quiet) m->hot_settle(end < 0 ? m->o.max_ctx : end);
 }
 void Model::idle() {
+    // (PR2) N>1: hot_rebalance/grow_set are process-wide and keyed to the bound slot's cursor; a
+    // rebalance mid-conversation would move experts under other live slots. Skip it for N>1.
+    if (m->n_seq_ > 1) return;
     std::string err;
     if (m->hot.on && !m->hot.quiet && !m->hot_rebalance(m->hot.max_swaps, err))
         std::fprintf(stderr, "maya-hy4: HY4_HOT: %s\n", err.c_str());
@@ -13531,7 +13802,7 @@ int Model::vocab() const { return m->g.n_vocab; }
 int Model::row_top(int r) const { return m->row_top(r); }
 int64_t Model::max_ctx() const { return m->o.max_ctx; }
 int Model::chunk() const { return m->Tc; }
-bool Model::pipelines(int n) const { return m->pp_would(n); }
+bool Model::pipelines(int n) const { return m->n_seq_ > 1 ? false : m->pp_would(n); }   // (PR2) HY4_PP is single-conversation
 int Model::tensor_parallel() const { return std::max(1, m->tp); }
 bool Model::draft(int tok, int64_t pos, int n, float floor, std::vector<int>& d, std::vector<float>& c,
                   std::string& err, int base, float sure) {
