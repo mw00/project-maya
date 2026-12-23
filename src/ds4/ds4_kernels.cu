@@ -3,6 +3,7 @@
 #include "ds4_kernels.cuh"
 #include "ds4_ar_plan.hpp"
 #include "ds4_cpu_prefill_state.hpp"
+#include "ds4_index_tc_policy.hpp"
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
 #include "ds4_pdl.cuh"
 #if defined(MAYA_DS4_HAS_SM120A) && !defined(MAYA_USE_HIP)
@@ -7613,6 +7614,11 @@ int index_tc_env_val() {
     }();
     return v;
 }
+int index_tc_min_n() {
+    static const int v = resolve_index_tc_min_n(std::getenv("MAYA_DS4_INDEX_TC_MIN_N"),
+                                                std::getenv("DS4_INDEX_TC_MIN_N"));
+    return v;
+}
 bool index_tc_want() {
     const int tc_env = index_tc_env_val();
 #if defined(MAYA_USE_HIP)
@@ -7651,6 +7657,7 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
     // CUDA: explicit opt-in via DS4_INDEX_TC=1 (compute capability 8.0+) or DS4_INDEX_SM120A=1 (sm_120a).
     const int tc_env = index_tc_env_val();
     const bool tc_ok = index_tc_want();
+    const int min_n = index_tc_min_n();
 #if defined(MAYA_USE_HIP)
     if (tc_env == 0 && tc && kfmt == kKvFp4p) {
         static std::atomic<bool> said{false};
@@ -7671,7 +7678,7 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
         }
     }
 #endif
-    if (tc && tc_ok && kfmt == kKvFp4p && !lim.tree_on) {   // (the tensor cores: a block a tile, looping, ~2 blocks an SM)
+    if (tc && index_tc_admits(tc_ok, n, min_n) && kfmt == kKvFp4p && !lim.tree_on) {   // (the tensor cores: a block a tile, looping, ~2 blocks an SM)
         static std::atomic<uint64_t> opted{0}, capable{0};   // (capable: compute capability 8.0+, CUDA - mma's int8; gfx11)
         static int sms[64] = {};
         int dev = 0;
@@ -7688,7 +7695,10 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
                 cudaFuncSetAttribute(index_score_tc_kernel<5>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_tc_smem<5>());
                 cudaFuncSetAttribute(index_score_tc_kernel<6>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) index_tc_smem<6>());
                 capable.fetch_or(1ull << dev);
-                std::fprintf(stderr, "ds4: CUDA%d indexer scores on int8 tensor cores (DS4_INDEX_TC=1)\n", dev);
+                if (min_n > 0)
+                    std::fprintf(stderr, "ds4: CUDA%d indexer scores on int8 tensor cores (DS4_INDEX_TC=1, min_N=%d)\n", dev, min_n);
+                else
+                    std::fprintf(stderr, "ds4: CUDA%d indexer scores on int8 tensor cores (DS4_INDEX_TC=1)\n", dev);
             } else {
                 std::fprintf(stderr, "ds4: CUDA%d indexer scores on CUDA cores (DS4_INDEX_TC=1 needs compute capability 8.0+)\n", dev);
             }
@@ -7771,8 +7781,8 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
 }
 
 // whether the portable multi-conversation index_score_rows matches single-run index_score dispatch on this device
-bool index_rows_ok() {
-    if (index_tc_want()) return false;
+bool index_rows_ok(int n) {
+    if (!index_tc_allows_batched_rows(index_tc_want(), n, index_tc_min_n())) return false;
 #if defined(MAYA_DS4_HAS_SM120A) && !defined(MAYA_USE_HIP)
     if (index_tc_env_val() != 0 && sm120a::device_ready()) return false;
 #endif
@@ -7791,7 +7801,7 @@ bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int
         return false;
     }
     if (n <= 0 || T < 1 || T > kWin) return false;
-    if (!index_rows_ok() || index_sm120a_want(kfmt, n, T, true)) return false;
+    if (!index_rows_ok(n) || index_sm120a_want(kfmt, n, T, true)) return false;
     const size_t smem = (size_t) (heads * hd + heads) * sizeof(float);
     const dim3 grid(cdiv(n, kThreads), T);
     if (kfmt == kKvFp4p)
