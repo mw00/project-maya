@@ -2216,7 +2216,7 @@ bool persist_dev_default() {
             (void) cudaGetLastError();
             return false;
         }
-        v = major >= 8 ? 2 : 1;
+        v = major >= 7 ? 2 : 1;
         known[dev].store((signed char) v, std::memory_order_relaxed);
     }
     return v == 2;
@@ -2273,14 +2273,29 @@ static bool gu_pair() {
 }
 // (down_kernel's PAIR form for the token windows' experts - default on on HIP with MAYA_IQ_DN_PAIR=0 off-switch; opt-in elsewhere)
 static bool dn_pair() {
-    static const bool on = [] {
+    static const int env = [] {
         const char* v = std::getenv("MAYA_IQ_DN_PAIR");
-#if defined(MAYA_USE_HIP)
-        if (v == nullptr || v[0] == '\0') return true;
-#endif
-        return parse_dn_pair_env(v);
+        if (v == nullptr || v[0] == '\0') return -1;
+        return parse_dn_pair_env(v) ? 1 : 0;
     }();
-    return on;
+    if (env >= 0) return env != 0;
+#if defined(MAYA_USE_HIP)
+    return true;
+#else
+    static std::atomic<signed char> known[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    int v = known[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        int major = 0, minor = 0;
+        const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        if (!ok) (void) cudaGetLastError();
+        v = ok && major == 7 && minor == 0 ? 2 : 1;
+        known[dev].store((signed char) v, std::memory_order_relaxed);
+    }
+    return v == 2;
+#endif
 }
 template <int T, int NE, int EPI = 0>
 void launch_gu(const Args& a, dim3 grid, cudaStream_t s) {
@@ -2326,7 +2341,7 @@ void launch_dn(const Args& a, dim3 grid, cudaStream_t s) {
 #if DS4_IQ_PERSIST_BUILD
     if constexpr (kPersist<T, 0>)
         if (persist_plain<T>()) {
-            if constexpr (T == kIQ1_S && NE >= 1 && NE <= 8 && kDnRW == 2) {
+            if constexpr ((T == kIQ1_S || (T == kIQ2_S && NE > 1)) && NE >= 1 && NE <= 8 && kDnRW == 2) {
                 if (dn_pair() && dn_pair_shape_ok(grid.x, a.n_ff)) {
                     constexpr auto KP = down_kernel<T, NE, 1, false, 4, true, true>;
                     pdl_launch(KP, persist_blocks<KP>((long long) (grid.x / 2) * grid.y), kThreads, 0, s, a,
@@ -2352,7 +2367,7 @@ void launch_dn(const Args& a, dim3 grid, cudaStream_t s) {
     //  16 evenly, e.g. DS4's 2304 -> 72 sub-blocks: RW 2 ran 5 iterations with lanes 8-15 idle on the last, PAIR's
     //  8 lanes/row runs 9 full iterations)
     if constexpr ((dn_pair_type_ok(T, NE, kIQ3_XXS, kIQ3_S) ||
-                   ((T == kIQ1_S || T == kIQ2_XXS) && NE > 1 && NE <= 8)) && kDnRW == 2) {
+                   ((T == kIQ1_S || T == kIQ2_XXS || T == kIQ2_S) && NE > 1 && NE <= 8)) && kDnRW == 2) {
         if (dn_pair() && dn_pair_shape_ok(grid.x, a.n_ff)) {
             pdl_launch(down_kernel<T, NE, 1, false, 4, false, true>, dim3(grid.x / 2, grid.y), kThreads, 0, s, a,
                        (int) grid.y);
@@ -2368,8 +2383,35 @@ static bool ne56() {
     static const bool on = !(std::getenv("MAYA_IQ_NE56") && std::getenv("MAYA_IQ_NE56")[0] == '0');
     return on;
 }
+static int ne_cap() {
+    static const int env = [] {
+        const char* v = std::getenv("MAYA_IQ_NE_CAP");
+        if (v == nullptr) v = std::getenv("DS4_IQ_NE_CAP");
+        if (v == nullptr || v[0] == '\0') return -1;
+        return std::max(0, std::atoi(v));
+    }();
+    if (env >= 0) return env;
+#if !defined(MAYA_USE_HIP)
+    static std::atomic<signed char> known[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return 0; }
+    int v = known[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        int major = 0, minor = 0;
+        const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        if (!ok) (void) cudaGetLastError();
+        v = ok && major == 7 && minor == 0 ? 4 : -1;
+        known[dev].store((signed char) v, std::memory_order_relaxed);
+    }
+    return v > 0 ? v : 0;
+#else
+    return 0;
+#endif
+}
 template <int T, int EPI = 0>
 void gu_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
+    if (const int c = ne_cap(); c > 0 && ne > c) ne = c;
     if (ne <= 1) launch_gu<T, 1, EPI>(a, grid, s);
     else if (ne <= 4) launch_gu<T, 4, EPI>(a, grid, s);
     else if (ne <= 5 && ne56()) launch_gu<T, 5, EPI>(a, grid, s);
@@ -2379,6 +2421,7 @@ void gu_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
 }
 template <int T>
 void dn_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
+    if (const int c = ne_cap(); c > 0 && ne > c) ne = c;
     if (ne <= 1) launch_dn<T, 1>(a, grid, s);
     else if (ne <= 4) launch_dn<T, 4>(a, grid, s);
     else if (ne <= 5 && ne56()) launch_dn<T, 5>(a, grid, s);
