@@ -1403,6 +1403,7 @@ struct serve_session::impl {
         bool             fresh   = false;   // logits holds the row to pick from
         std::vector<int32_t>          live;  // the decoder's provisional inputs, separate from the committed prefix
         draft_policy                  policy;
+        uint64_t                      policy_gen = 0;
         std::unique_ptr<spec_decoder> dec;
         uint64_t         used    = 0;       // when this slot was last used
     };
@@ -1410,6 +1411,8 @@ struct serve_session::impl {
     std::vector<std::unique_ptr<mslot>> slots;
     uint64_t                            use_clock = 0;
     draft_policy                        dpol;
+    uint64_t                            dpol_gen    = 0;
+    uint64_t                            dpol_rounds = 0;
 
     // the watchdog (1.6): the last progress (steady-clock ns), the request it watches (< 0: none), writes under way
     std::atomic<int64_t>    wd_last{0};
@@ -2416,8 +2419,11 @@ struct serve_session::impl {
         // cannot be stored for a request that has ended (a client that reuses the rid)
         ch->done_rid(rid);
         emit(tail);
-        if (!opt.repeatable && s.err.empty() && s.dec && dst.rounds_all() > 0) {
-            dpol = s.policy;
+        if (!opt.repeatable && s.err.empty() && s.stopped_by == halt::none && s.dec && dst.rounds_all() > 0 &&
+            (s.policy_gen == dpol_gen || dst.rounds_all() >= dpol_rounds)) {
+            dpol        = s.policy;
+            dpol_rounds = dst.rounds_all();
+            ++dpol_gen;
         }
         s.dec.reset();
         s.live.clear();
@@ -2543,9 +2549,10 @@ struct serve_session::impl {
     }
 
     // The slot outlives every callback. Only inputs retained after verification reach the prefix cache.
-    void begin_drafts(mslot & s) {
-        s.live   = s.cv->live();
-        s.policy = opt.repeatable ? draft_policy() : dpol;
+    void begin_drafts(mslot & s, int32_t round_cap = -1) {
+        s.live       = s.cv->live();
+        s.policy     = opt.repeatable ? draft_policy() : dpol;
+        s.policy_gen = dpol_gen;
         s.policy.set_repeatable(opt.repeatable);
         decode_setup ds;
         ds.be           = &be;
@@ -2586,11 +2593,12 @@ struct serve_session::impl {
             }
         };
         s.dec.reset(new spec_decoder(ds));
+        s.dec->set_round_cap(round_cap);
         s.dec->begin(s.logits.data());
     }
 
     // Finish a whole verification window (including rollback) before another slot reuses backend scratch.
-    void draft_step(mslot & s) {
+    void draft_step(mslot & s, int32_t round_cap = -1) {
         s.round_base = be.counters();
         s.stopped_by = halted_rid(s.rid);
         if (s.stopped_by != halt::none || out_broken) {
@@ -2599,8 +2607,9 @@ struct serve_session::impl {
         }
         if (!s.dec) {
             s.fresh = false;
-            begin_drafts(s);
+            begin_drafts(s, round_cap);
         } else {
+            s.dec->set_round_cap(round_cap);
             s.dec->round();
         }
         if (s.dec->done()) {
@@ -2752,10 +2761,7 @@ struct serve_session::impl {
                 continue;
             }
             if (s.r.draft.on()) {
-                if (s.dec) {
-                    s.dec->set_round_cap(round_cap);
-                }
-                run_step(s, [&] { draft_step(s); });
+                run_step(s, [&] { draft_step(s, round_cap); });
             } else if (s.fresh) {
                 run_step(s, [&] { decode_step(s); });
             }

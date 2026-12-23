@@ -628,17 +628,31 @@ class TestNemoChonkFrontend(unittest.TestCase):
         self.assertNotIn("_think_open", eng_old.calls[0])
 
         # _resumed_sampling adjusts _think_open cleanly across slice/resume boundaries.
-        base = {"_think_budget": 10, "_think_soft": 6, "_think_open": sp["[THINK]"], "_think_end": sp["[/THINK]"]}
+        base = {"_think_budget": 10, "_think_soft": 6, "_think_open": sp["[THINK]"], "_think_end": sp["[/THINK]"],
+                "_think_stops": [1, 2], "_engine_nc_soft": True}
         r_before = Service._resumed_sampling(base, [1, 2])
         self.assertEqual(r_before["_think_open"], sp["[THINK]"])
         self.assertEqual(r_before["_think_budget"], 10)
+        self.assertTrue(r_before.get("_engine_nc_soft"))
         r_inside = Service._resumed_sampling(base, [1, sp["[THINK]"], 4, 5, 6])
         self.assertNotIn("_think_open", r_inside)
         self.assertEqual(r_inside["_think_budget"], 7)
         self.assertEqual(r_inside["_think_soft"], 3)
+        self.assertTrue(r_inside.get("_engine_nc_soft"))
         r_closed = Service._resumed_sampling(base, [sp["[THINK]"], 4, sp["[/THINK]"], 9])
         self.assertNotIn("_think_open", r_closed)
         self.assertNotIn("_think_budget", r_closed)
+        self.assertNotIn("_engine_nc_soft", r_closed)
+
+        # Prompt already ending in [THINK] omits _think_open so the engine tracks think_budget immediately.
+        eng_open = CapturingEng(gen[1:], {"engine_kind": "nemochonk", "think_open": "1", "think_soft": "1"})
+        svc_open = Service(eng_open, self.tok, self.tpl, model_name="nemochonk-nano-95b")
+        svc_open.think_budget = 16
+        list(svc_open.run(ids + [sp["[THINK]"]], thinking, t, mnew, {}, cancel=threading.Event()))
+        self.assertEqual(len(eng_open.calls), 1)
+        self.assertNotIn("_think_open", eng_open.calls[0])
+        self.assertEqual(eng_open.calls[0].get("_think_end"), sp["[/THINK]"])
+        self.assertGreater(eng_open.calls[0].get("_think_budget", 0), 0)
 
 
 if __name__ == "__main__":

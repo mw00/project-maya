@@ -5363,6 +5363,7 @@ class Service:
             smp.pop("_think_end_also", None)
             smp.pop("_think_soft", None)
             smp.pop("_think_stops", None)
+            smp.pop("_engine_nc_soft", None)
         else:
             topen = (sampling or {}).get("_think_open")
             if isinstance(topen, int) and not isinstance(topen, bool) and topen >= 0:
@@ -5693,7 +5694,8 @@ class Service:
         # the next goes on with it (the engine's own close, its think_budget, comes later, for reasoning with none).
         # Not for a Qwen4 engine that closes it there itself (GEN think_soft: qwen4moe_chat.engine_closes_thinking)
         soft, think_end = (sampling or {}).get("_think_soft"), (sampling or {}).get("_think_end")
-        engine_nc_soft = (sampling or {}).get("_think_open") is not None and bool((sampling or {}).get("_think_stops"))
+        engine_nc_soft = bool((sampling or {}).get("_engine_nc_soft")) or (
+            (sampling or {}).get("_think_open") is not None and bool((sampling or {}).get("_think_stops")))
         soft_text = self._guard_piece() if isinstance(soft, int) and isinstance(think_end, int) and \
             not engine_nc_soft and \
             not qwen4moe_chat.engine_closes_thinking(self.template, sampling, getattr(self.engine, "info", None)) \
@@ -6106,7 +6108,11 @@ class Service:
                     info = getattr(self.engine, "info", None) or {}
                     if info.get("think_open") == "1" and self.think_open_id is not None and self.think_end_id is not None:
                         sampling = {**(sampling or {}), "_think_budget": think_budget,
-                                    "_think_end": self.think_end_id, "_think_open": self.think_open_id}
+                                    "_think_end": self.think_end_id}
+                        # A prompt already ending in [THINK] starts open: omit _think_open so the engine tracks
+                        # think_budget immediately instead of waiting for a second [THINK].
+                        if not (ids and ids[-1] == self.think_open_id):
+                            sampling["_think_open"] = self.think_open_id
                         if soft is not None:
                             sampling["_think_soft"] = soft
                             stops = getattr(self, "_think_stops", None)
@@ -6114,6 +6120,7 @@ class Service:
                                 stops = self._think_stops = think_stop_tables(self.tok)
                             if stops:
                                 sampling["_think_stops"] = stops
+                                sampling["_engine_nc_soft"] = True
                     else:
                         sampling = {**(sampling or {}),
                                     "_think_nc": {"open": self.think_open_id, "end": self.think_end_id,
@@ -6331,7 +6338,7 @@ class Service:
                                 # the same keys for the same reason.
                                 sampling = {k: v for k, v in (sampling or {}).items()
                                             if k not in ("_think_budget", "_think_soft", "_think_open", "_think_end",
-                                                         "_think_stops", "_think_nc")}
+                                                         "_think_stops", "_engine_nc_soft", "_think_nc")}
                             steer = self.tok.encode(loop_guard.keep_steer(think_restarts)) if thinks else []
                             seg["next"] = list(seg["prompt"]) + seg["ids"] + ids_k + steer
                             # (reason_said stays: the restarts are one continuous thinking, and a call the model
@@ -6369,7 +6376,7 @@ class Service:
                                     ids_k, thinks = [*ids_k, self.think_end_id], False
                                     sampling = {k: v for k, v in (sampling or {}).items()
                                                 if k not in ("_think_budget", "_think_soft", "_think_open", "_think_end",
-                                                             "_think_stops", "_think_nc")}
+                                                             "_think_stops", "_engine_nc_soft", "_think_nc")}
                                 steer = self.tok.encode(loop_guard.keep_steer(kept)) if thinks else []
                                 seg["next"] = list(seg["prompt"]) + seg["ids"] + ids_k + steer
                                 sampling = loop_guard.block_sampling(sampling, kept)
