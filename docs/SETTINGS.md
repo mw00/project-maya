@@ -1577,6 +1577,7 @@ log says `ds4: CPU lane iq2_xs rows: AVX-512` when they apply.
 | --- | --- | --- |
 | `DS4_IQ512` | by CPU (above) | `1`: these rows for every call of the three types wherever the CPU runs them (tests: `ds4_iq512_rows_test` checks them against ggml-cpu); `0`: never |
 | `DS4_FAST_IQ1S`, `DS4_FAST_IQ1M`, `DS4_FAST_IQ2XXS` | on (when CPU supports it and bit-exact check passes; `IQ2_XXS` also DRAM-stream timed against `iq2v`/`native`) | `0`: disable the AVX-512 VNNI fused gate/up and down CPU-lane rows (`src/kernels/cpu/iq1v_rows.cpp`, bit-identical to ggml-cpu's dot) for that quant type; `1`: enable without timing |
+| `DS4_IQ3SV2`, `DS4_IQ3V6`, `DS4_IQ2V4` | off (`0`) | Opt-in AVX-512 VNNI gather CPU-lane rows (`src/kernels/cpu/iq3v_rows.cpp`, bit-identical to ggml-cpu's dot) for x86-64 CPUs with AVX-512 F/BW/VL/DQ/VNNI + BMI2 but without VBMI/BITALG (Cascade Lake Xeons): `DS4_IQ3SV2` (`IQ3_S` v2), `DS4_IQ3V6` (`IQ3_XXS` v6), `DS4_IQ2V4` (`IQ2_XXS` / `IQ2_S` v4). `1`: include in start-up bit-exact check and DRAM-stream timing; `2`: force after passing the bit-exact check (useful where single-thread timing favors AVX2 while all-core decode favors AVX-512 VNNI) |
 
 ## DeepSeek: a GEMV call's int8 inputs rounded in one launch
 
