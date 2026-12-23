@@ -4032,8 +4032,24 @@ __global__ void __launch_bounds__(kThreads, 2) gate_up_kernel(const GArgs a) {
 // sums - a block owns one expert, up to eight of its routed rows and 128 outputs; no host bounds readback, no expanded
 // weights.  AMD runs them (no tensor-core port yet), and NVIDIA before sm_80 (V100, T4, RTX 20: the tensor-core
 // kernels below need mma.m16n8k16), which had no prompt path for EXL3 experts before.
+// hip_set_kernel / wmma_set_kernel's share of SetArgs: the fields they read, leaving out MixedLayouts (~3.9 KB) and
+// host/launcher-only pointers so kernel parameters stay far under the 4 KB Pascal (sm_6x) limit.
+struct KSet {
+    const uint8_t* wbase;
+    size_t stride;
+    ExpertLayout lay;
+    const int* bounds;
+    int row0, n_embd, n_ff;
+    float limit;
+};
+static KSet kset(const SetArgs& a) {
+    return KSet{a.wbase, a.stride, a.lay, a.bounds, a.row0, a.n_embd, a.n_ff, a.limit};
+}
+static_assert(sizeof(KSet) + 5 * sizeof(void*) + 3 * sizeof(int) <= 4096,
+              "hip_set_kernel / wmma_set_kernel parameters must fit the 4 KB Pascal (sm_6x) allows");
+
 template <int K2, int cb, bool gate_up>
-__global__ void __launch_bounds__(kThreads) hip_set_kernel(SetArgs a, const float* x, int ldx,
+__global__ void __launch_bounds__(kThreads) hip_set_kernel(KSet a, const float* x, int ldx,
                                                         const int* idx, uint16_t* h, int ldh,
                                                         float* y, int ldy) {
     __shared__ __align__(16) BlockSmem<K2> sm;
@@ -4174,7 +4190,7 @@ __device__ void hip_scalar_gemv(const uint32_t* __restrict__ tr, int ld, int tc0
 }
 
 template <int K2, int cb, bool gate_up, int NR>
-__global__ void __launch_bounds__(kThreads) hip_scalar_set_kernel(SetArgs a, const float* x, int ldx,
+__global__ void __launch_bounds__(kThreads) hip_scalar_set_kernel(KSet a, const float* x, int ldx,
                                                           const int* idx, uint16_t* h, int ldh,
                                                           float* y, int ldy) {
     __shared__ __align__(16) HipScalarSmem<K2, NR> sm;
@@ -4655,8 +4671,8 @@ __device__ void block_gemm_w(const uint32_t* __restrict__ tr, int ld, int tc0, i
 
 // a block's rows [row, row + nc) of one expert (gemm(r, in): part r's NR-row product, its out): gate / up into h
 // through the clamped swiglu, or down into y - hip_set_kernel's arithmetic around the product
-template <int NR, bool gate_up, bool GateReg = false, class Gemm>
-__device__ __forceinline__ void set_rows_w(const SetArgs& a, Gemm&& gemm, const uint16_t* svh0, const uint16_t* svh1,
+template <int NR, bool gate_up, bool GateReg = false, class Args, class Gemm>
+__device__ __forceinline__ void set_rows_w(const Args& a, Gemm&& gemm, const uint16_t* svh0, const uint16_t* svh1,
                                            const uint16_t* svh2, const float* x, int ldx, const int* idx, uint16_t* h,
                                            int ldh, float* y, int ldy, int row, int nc, int g, float* gate) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -4718,7 +4734,7 @@ __device__ __forceinline__ void set_rows_w(const SetArgs& a, Gemm&& gemm, const 
 }
 
 template <int K2, int cb, bool gate_up, int NR, bool Perm, bool Shaped = false>
-__device__ __forceinline__ void wmma_set_body(const SetArgs& a, const float* x, int ldx, const int* idx, uint16_t* h,
+__device__ __forceinline__ void wmma_set_body(const KSet& a, const float* x, int ldx, const int* idx, uint16_t* h,
                                               int ldh, float* y, int ldy) {
 #if defined(EXL3_WMMA_RDNA4)
     __shared__ __align__(16) Rdna4Smem<NR> sm;
@@ -4748,7 +4764,7 @@ __device__ __forceinline__ void wmma_set_body(const SetArgs& a, const float* x, 
                                       x, ldx, idx, h, ldh, y, ldy, row, nc, g, gate);
 }
 template <int K2, int cb, bool gate_up, int NR, bool Perm = false>
-__global__ void __launch_bounds__(kThreads) wmma_set_kernel(SetArgs a, const float* x, int ldx, const int* idx,
+__global__ void __launch_bounds__(kThreads) wmma_set_kernel(KSet a, const float* x, int ldx, const int* idx,
                                                          uint16_t* h, int ldh, float* y, int ldy) {
     wmma_set_body<K2, cb, gate_up, NR, Perm>(a, x, ldx, idx, h, ldh, y, ldy);
 }
@@ -4756,20 +4772,20 @@ __global__ void __launch_bounds__(kThreads) wmma_set_kernel(SetArgs a, const flo
 // gfx11's shaped prompt kernels (wmma_shape): the same, with the compiler fitting the registers to 8 waves a SIMD
 template <int K2, int cb, bool gate_up, int NR, bool Perm>
 __global__ void __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(8)))
-wmma_set8_kernel(SetArgs a, const float* x, int ldx, const int* idx, uint16_t* h, int ldh, float* y, int ldy) {
+wmma_set8_kernel(KSet a, const float* x, int ldx, const int* idx, uint16_t* h, int ldh, float* y, int ldy) {
     wmma_set_body<K2, cb, gate_up, NR, Perm, true>(a, x, ldx, idx, h, ldh, y, ldy);
 }
 // ... 64-row blocks fitted to 6 waves a SIMD: their LDS (~41 KB) lets three blocks a WGP run, 6 waves, and the decoded
 // tile feeds four activation tiles (-7 to -12 % kernel time from 128 rows a set against 32-row blocks at 8 waves)
 template <int K2, int cb, bool gate_up, int NR, bool Perm>
 __global__ void __launch_bounds__(kThreads) __attribute__((amdgpu_waves_per_eu(6)))
-wmma_set6_kernel(SetArgs a, const float* x, int ldx, const int* idx, uint16_t* h, int ldh, float* y, int ldy) {
+wmma_set6_kernel(KSet a, const float* x, int ldx, const int* idx, uint16_t* h, int ldh, float* y, int ldy) {
     wmma_set_body<K2, cb, gate_up, NR, Perm, true>(a, x, ldx, idx, h, ldh, y, ldy);
 }
 #endif
 
 template <int cb, bool gate_up, int NR>
-__global__ void __launch_bounds__(kThreads) wmma_set_mix_kernel(SetArgs a, KMix mx, const float* x, int ldx,
+__global__ void __launch_bounds__(kThreads) wmma_set_mix_kernel(KSetMix a, KMix mx, const float* x, int ldx,
                                                              const int* idx, uint16_t* h, int ldh, float* y,
                                                              int ldy) {
 #if defined(EXL3_WMMA_RDNA4)
@@ -4860,9 +4876,9 @@ static bool hip_scalar_set(const SetArgs& a, const float* x, int ldx, const int*
         const int nr = hip_scalar::rows(mode, GU, a.max_rows, gu_min, down_min);
         if (nr == 8) return false;
         const dim3 grid((a.max_rows + nr - 1) / nr, (GU ? a.n_ff : a.n_embd) / kCols, a.n_exp);
-        if (nr == 12) hip_scalar_set_kernel<K2, cb, GU, 12><<<grid, kThreads, 0, s>>>(a, x, ldx, idx, h, ldh, y, ldy);
-        else if (nr == 16) hip_scalar_set_kernel<K2, cb, GU, 16><<<grid, kThreads, 0, s>>>(a, x, ldx, idx, h, ldh, y, ldy);
-        else hip_scalar_set_kernel<K2, cb, GU, 24><<<grid, kThreads, 0, s>>>(a, x, ldx, idx, h, ldh, y, ldy);
+        if (nr == 12) hip_scalar_set_kernel<K2, cb, GU, 12><<<grid, kThreads, 0, s>>>(kset(a), x, ldx, idx, h, ldh, y, ldy);
+        else if (nr == 16) hip_scalar_set_kernel<K2, cb, GU, 16><<<grid, kThreads, 0, s>>>(kset(a), x, ldx, idx, h, ldh, y, ldy);
+        else hip_scalar_set_kernel<K2, cb, GU, 24><<<grid, kThreads, 0, s>>>(kset(a), x, ldx, idx, h, ldh, y, ldy);
         return true;
     }
     return false;
@@ -4874,7 +4890,7 @@ template <int K2, int cb> struct RunHipGateUp {
         if (hip_scalar_set<K2, cb, true>(a, x, ldx, idx, h, ldh, nullptr, 0, s)) return;
 #endif
         hip_set_kernel<K2, cb, true><<<dim3((a.max_rows + kTok - 1) / kTok, a.n_ff / kCols, a.n_exp), kThreads, 0, s>>>
-            (a, x, ldx, idx, h, ldh, nullptr, 0);
+            (kset(a), x, ldx, idx, h, ldh, nullptr, 0);
     }
 };
 template <int K2, int cb> struct RunHipDown {
@@ -4883,7 +4899,7 @@ template <int K2, int cb> struct RunHipDown {
         if (hip_scalar_set<K2, cb, false>(a, nullptr, 0, nullptr, const_cast<uint16_t*>(h), ldh, y, ldy, s)) return;
 #endif
         hip_set_kernel<K2, cb, false><<<dim3((a.max_rows + kTok - 1) / kTok, a.n_embd / kCols, a.n_exp), kThreads, 0, s>>>
-            (a, nullptr, 0, nullptr, const_cast<uint16_t*>(h), ldh, y, ldy);
+            (kset(a), nullptr, 0, nullptr, const_cast<uint16_t*>(h), ldh, y, ldy);
     }
 };
 template <int K2, int cb> struct RunHipRows {
@@ -6755,10 +6771,10 @@ template <int K2, int cb> struct RunWmmaGateUp {
                     constexpr int NR = decltype(nr)::value;
                     const dim3 grid((a.max_rows + NR - 1) / NR, a.n_ff / kCols, a.n_exp);
                     if constexpr (decltype(w6)::value)
-                        wmma_set6_kernel<K2, cb, true, NR, true><<<grid, kThreads, 0, s>>>(a, x, ldx, idx, h, ldh,
+                        wmma_set6_kernel<K2, cb, true, NR, true><<<grid, kThreads, 0, s>>>(kset(a), x, ldx, idx, h, ldh,
                                                                                             nullptr, 0);
                     else
-                        wmma_set8_kernel<K2, cb, true, NR, true><<<grid, kThreads, 0, s>>>(a, x, ldx, idx, h, ldh,
+                        wmma_set8_kernel<K2, cb, true, NR, true><<<grid, kThreads, 0, s>>>(kset(a), x, ldx, idx, h, ldh,
                                                                                             nullptr, 0);
                 };
                 if (a.max_rows >= 128) go(std::integral_constant<int, 64>{}, std::true_type{});
@@ -6770,7 +6786,7 @@ template <int K2, int cb> struct RunWmmaGateUp {
         with_rows([&](auto nr) {
             constexpr int NR = decltype(nr)::value;
             wmma_set_kernel<K2, cb, true, NR><<<dim3((a.max_rows + NR - 1) / NR, a.n_ff / kCols, a.n_exp), kThreads, 0,
-                                                s>>>(a, x, ldx, idx, h, ldh, nullptr, 0);
+                                                s>>>(kset(a), x, ldx, idx, h, ldh, nullptr, 0);
         });
     }
 };
@@ -6784,10 +6800,10 @@ template <int K2, int cb> struct RunWmmaDown {
                     const dim3 grid((a.max_rows + NR - 1) / NR, a.n_embd / kCols, a.n_exp);
                     if constexpr (decltype(w6)::value)
                         wmma_set6_kernel<K2, cb, false, NR, true><<<grid, kThreads, 0, s>>>(
-                            a, nullptr, 0, nullptr, const_cast<uint16_t*>(h), ldh, y, ldy);
+                            kset(a), nullptr, 0, nullptr, const_cast<uint16_t*>(h), ldh, y, ldy);
                     else
                         wmma_set8_kernel<K2, cb, false, NR, true><<<grid, kThreads, 0, s>>>(
-                            a, nullptr, 0, nullptr, const_cast<uint16_t*>(h), ldh, y, ldy);
+                            kset(a), nullptr, 0, nullptr, const_cast<uint16_t*>(h), ldh, y, ldy);
                 };
                 if (a.max_rows >= 128) go(std::integral_constant<int, 64>{}, std::true_type{});
                 else if (a.max_rows >= 64) go(std::integral_constant<int, 32>{}, std::false_type{});
@@ -6798,7 +6814,7 @@ template <int K2, int cb> struct RunWmmaDown {
         with_rows([&](auto nr) {
             constexpr int NR = decltype(nr)::value;
             wmma_set_kernel<K2, cb, false, NR><<<dim3((a.max_rows + NR - 1) / NR, a.n_embd / kCols, a.n_exp), kThreads,
-                                                 0, s>>>(a, nullptr, 0, nullptr, const_cast<uint16_t*>(h), ldh, y, ldy);
+                                                 0, s>>>(kset(a), nullptr, 0, nullptr, const_cast<uint16_t*>(h), ldh, y, ldy);
         });
     }
 };
@@ -6834,7 +6850,7 @@ void set_gate_up(const SetArgs& sa, const float* x, int ldx, const int* row_idx,
                     constexpr int NR = decltype(nr)::value;
                     wmma_set_mix_kernel<decltype(cb)::value, true, NR>
                         <<<dim3((sa.max_rows + NR - 1) / NR, sa.n_ff / kCols, sa.n_exp), kThreads, 0, s>>>(
-                            sa, k, x, ldx, row_idx, h16, ldh, nullptr, 0);
+                            ksetmix(sa), k, x, ldx, row_idx, h16, ldh, nullptr, 0);
                 });
             });
             launch_check("set_gate_up (mixed, matrix cores)");
@@ -6959,7 +6975,7 @@ void set_down(const SetArgs& sa, const uint16_t* h16, int ldh, float* y, int ldy
                     constexpr int NR = decltype(nr)::value;
                     wmma_set_mix_kernel<decltype(cb)::value, false, NR>
                         <<<dim3((sa.max_rows + NR - 1) / NR, sa.n_embd / kCols, sa.n_exp), kThreads, 0, s>>>(
-                            sa, k, nullptr, 0, nullptr, const_cast<uint16_t*>(h16), ldh, y, ldy);
+                            ksetmix(sa), k, nullptr, 0, nullptr, const_cast<uint16_t*>(h16), ldh, y, ldy);
                 });
             });
             launch_check("set_down (mixed, matrix cores)");

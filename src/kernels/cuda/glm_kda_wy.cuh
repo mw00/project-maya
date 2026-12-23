@@ -370,8 +370,8 @@ kda_wy_state_kernel(const float* __restrict__ v, const float* __restrict__ g2_ra
             const __half2 h01 = __floats2half2_rn(f.x * inv_s, f.y * inv_s);
             const __half2 h23 = __floats2half2_rn(f.z * inv_s, f.w * inv_s);
             uint2 u;
-            __builtin_memcpy(&u.x, &h01, 4);
-            __builtin_memcpy(&u.y, &h23, 4);
+            memcpy(&u.x, &h01, 4);
+            memcpy(&u.y, &h23, 4);
             *reinterpret_cast<uint2*>(&sS_f16[r * 136 + c4i * 4]) = u;
         }
     }
@@ -444,8 +444,8 @@ kda_wy_state_kernel(const float* __restrict__ v, const float* __restrict__ g2_ra
             const __half2 h01 = __floats2half2_rn(d.x * inv_scale_W, d.y * inv_scale_W);
             const __half2 h23 = __floats2half2_rn(d.z * inv_scale_W, d.w * inv_scale_W);
             uint2 u;
-            __builtin_memcpy(&u.x, &h01, 4);
-            __builtin_memcpy(&u.y, &h23, 4);
+            memcpy(&u.x, &h01, 4);
+            memcpy(&u.y, &h23, 4);
             *reinterpret_cast<uint2*>(&sD[r * 136 + col4 * 4]) = u;
         }
         __syncthreads();
@@ -488,8 +488,8 @@ kda_wy_state_kernel(const float* __restrict__ v, const float* __restrict__ g2_ra
             const __half2 h01 = __floats2half2_rn(dv.x * inv_scale_D, dv.y * inv_scale_D);
             const __half2 h23 = __floats2half2_rn(dv.z * inv_scale_D, dv.w * inv_scale_D);
             uint2 u;
-            __builtin_memcpy(&u.x, &h01, 4);
-            __builtin_memcpy(&u.y, &h23, 4);
+            memcpy(&u.x, &h01, 4);
+            memcpy(&u.y, &h23, 4);
             *reinterpret_cast<uint2*>(&sD[r * 136 + col4 * 4]) = u;
         }
         if (tid < 128) {
@@ -545,8 +545,8 @@ kda_wy_state_kernel(const float* __restrict__ v, const float* __restrict__ g2_ra
                 const __half2 h01 = __floats2half2_rn(o0 * inv * nw.x * dsigmoid(gv.x), o1 * inv * nw.y * dsigmoid(gv.y));
                 const __half2 h23 = __floats2half2_rn(o2 * inv * nw.z * dsigmoid(gv.z), o3 * inv * nw.w * dsigmoid(gv.w));
                 uint2 u;
-                __builtin_memcpy(&u.x, &h01, 4);
-                __builtin_memcpy(&u.y, &h23, 4);
+                memcpy(&u.x, &h01, 4);
+                memcpy(&u.y, &h23, 4);
                 reinterpret_cast<uint2*>(out16)[base4] = u;
             }
         }
