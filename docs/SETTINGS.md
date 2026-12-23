@@ -3215,6 +3215,27 @@ A request's `spec` (0 / 1) turns the drafts off or on for it.
 | `HY4_INJECT`, `HY4_INJECT_FROM`, `HY4_SAVE` | off | debugging: a layer's inputs taken from a reference dump to compare one layer at a time |
 | `HY4_VISION_FP16` | on on HIP `gfx906`/`gfx10`, else off | `1`: run `maya-hy4` vision tower GEMMs in IEEE FP16 (`CUDA_R_16F` with NaN-preserving `[-65504, 65504]` clamp and GPU-side BF16->FP16 stage conversion) where hardware BF16 BLAS is unavailable; `0`: keep BF16 (`CUDA_R_16BF`) |
 
+### Hy4-Flash: host-backed helper split (`HY4_SPLIT_HELPER` + `HY4_HS_HOST`)
+
+With `HY4_SPLIT_HELPER=1`, the Lead+Helper split runs dense/KV/head on the lead GPU and routed experts on the helper GPU
+(all in VRAM). `HY4_HS_HOST=1` (opt-in, default off) adds a host-backed capacity tier for helpers whose VRAM cannot hold
+every cold expert: a bounded number of cold-expert VRAM slots per layer (see `INFO helper split host:`) plus one pinned
+host copy of every expert blob per MoE layer (used on demand for the cold ones), fetched on demand through the same
+`fetch_resolve`/`fetch_copy` path as
+`--gpu-fetch gpu`. Token windows fetch misses into the slot cache; prompt chunks copy used misses into staging slots,
+with the first pass optionally overlapped against the slot experts' compute. `HY4_HS_PROMPT_PREFETCH=1` enables that
+prompt first-pass overlap (opt-in, default off, only active on the host path). Without `HY4_HS_HOST` the all-in-VRAM
+helper split is unchanged byte for byte.
+
+`HY4_HS_STAGE_STATIC=1` (opt-in, default off) makes helper-host ping-pong prompt chunks build one static host-expert
+list per layer from the synchronized slot tables, stage the layer's host weights once per prompt chunk into `gp.stage`,
+and reuse them across both halves instead of re-copying for each half; non-PP prompts and token windows keep the original
+path. `HY4_HS_STAGE_SLOTS=N` changes the helper-host stage capacity only when `HY4_HS_STAGE_STATIC=1` (default 160,
+clamped 16..256); with static off the old `kStage`/TP capacity is unchanged. Host metadata uses per-layer pinned host
+buffers plus per-layer device copies and a pair of events to order the first fetch, the stage use, and the next layer's
+prefetch; the static path drains both helper streams on exit. If a chunk's host-expert count exceeds the stage capacity,
+that chunk falls back to the original path. The default static-off path is unchanged byte for byte.
+
 ### Hy4-Flash: conversations kept (an agent's parent and workers on one model)
 
 Hy4-Flash's engine holds one conversation, like DeepSeek's before its [conversations kept](#deepseek-conversations-kept-an-agents-parent-and-workers-on-one-model):

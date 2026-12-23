@@ -189,6 +189,8 @@ struct FetchLayer {
                                  //  lowest scored expert not picked in the window when it scores higher)
     const unsigned long long* hptr = nullptr;   // [n_exp] each expert's blob in pinned RAM, as this GPU addresses it
     uint8_t* vram = nullptr;     // the layer's VRAM slots
+    const int* own = nullptr;    // [n_exp] host-backed helper: each expert's owner unit (-1: none here); null: no filter
+    int unit = 0;                // this unit's id; here = (own == nullptr || own[e] == unit)
     size_t blob = 0;
     int n_res = 0, n_exp = 0;
 };
