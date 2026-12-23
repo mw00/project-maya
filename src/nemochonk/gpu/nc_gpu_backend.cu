@@ -16,6 +16,7 @@
 #include "nc_uma_plan.h"
 #include "nc_threads.h"
 #include "nc_tiers.h"
+#include "nc_vision.h"
 #include "gpu/nc_pdl.cuh"
 #include "gpu/nc_peer_vmm.hpp"
 #include "gpu/nc_p2p_probe.h"
@@ -19453,6 +19454,8 @@ struct Workspace {
     std::vector<float *>       allocs;
     std::vector<nc_sumexp_t *> allocs_d;
     std::vector<int32_t *>     allocs_i;
+    void *                     vision_shared_d = nullptr;
+    size_t                     vision_shared_bytes = 0;
     uint64_t                   bytes = 0;
     float * take(size_t floats) {
         float * p = nullptr;
@@ -23974,8 +23977,13 @@ class cuda_backend final : public backend {
                 ? std::max<size_t>(((size_t) batch_max_ * std::max<uint32_t>(1, k_) * (size_t) fx_w + 1u) / 2u,
                                    (size_t) std::min(batch_max_, 32) * std::max<uint32_t>(1, k_) * (size_t) fx_w)
                 : (size_t) batch_max_ * std::max<uint32_t>(1, k_) * (size_t) fx_w;
+            const size_t x16_floats        = (size_t) batch_max_ * ((x16_max_in + 1u) / 2u);
             cudaSetDevice(d.runtime);
             Workspace & w = d.ws;
+            w.idx_score_stride = (int) ((n_ctx_ + 3u) & ~3u);
+            w.idx_batch_cap    = idx_batch_max_;
+            w.mqa_batch_cap    = mqa_cap_for(batch_max_, idx_batch_max_);
+            const size_t scores_idx_floats = (size_t) w.idx_batch_cap * (size_t) w.idx_score_stride;
 #if defined(MAYA_USE_SYCL)
             w.streams = w.take((size_t) batch_max_ * S_ * E_);
             w.x = w.take((size_t) batch_max_ * E_);
@@ -24033,19 +24041,6 @@ class cuda_backend final : public backend {
                 }
             }
 #else
-            // Persistent across phases within a layer / step
-            w.streams     = w.take((size_t) batch_max_ * S_ * E_);
-            w.x           = w.take((size_t) batch_max_ * E_);
-            w.shortcut    = w.take((size_t) batch_max_ * E_);
-            w.ffn_in      = w.take((size_t) batch_max_ * E_);
-            // mixer, ffn_out, and hidden have strictly disjoint lifetimes
-            w.mixer       = w.take((size_t) batch_max_ * E_);
-            w.ffn_out     = w.mixer;
-            w.hidden      = w.mixer;
-            // final_mixed is only used in MTP where streams[0..batch_max_*E_) holds h_in
-            w.final_mixed = (S_ >= 2u) ? (w.streams + (size_t) batch_max_ * E_)
-                                       : w.take((size_t) batch_max_ * E_);
-
             // Phase-pooled scratch arena shared across mutually exclusive GDP, Sparse Attn, and FFN/MoE phases
             size_t off = 0;
             const size_t o_qkv   = off; off += align64((size_t) batch_max_ * qkv_sz);
@@ -24098,8 +24093,42 @@ class cuda_backend final : public backend {
             const size_t o_rout    = moe_split;
             const size_t c2_end    = moe_split + align64((size_t) batch_max_ * E_);
             const size_t moe_end   = std::max(c1_end, c2_end);
+            const size_t scratch_fl = std::max({gdp_end, sp_end, moe_end});
 
-            float * scratch   = w.take(std::max({gdp_end, sp_end, moe_end}));
+            // Pack the strictly-transient per-step workspace tensors into one contiguous slab so the
+            // on-demand GPU vision encoder can borrow this idle VRAM between text forward passes.
+            size_t voff = 0;
+            const size_t vo_streams     = voff; voff += align64((size_t) batch_max_ * S_ * E_);
+            const size_t vo_x           = voff; voff += align64((size_t) batch_max_ * E_);
+            const size_t vo_shortcut    = voff; voff += align64((size_t) batch_max_ * E_);
+            const size_t vo_ffn_in      = voff; voff += align64((size_t) batch_max_ * E_);
+            const size_t vo_mixer       = voff; voff += align64((size_t) batch_max_ * E_);
+            const size_t vo_final_mixed = voff;
+            if (S_ < 2u) { voff += align64((size_t) batch_max_ * E_); }
+            const size_t vo_scratch     = voff; voff += align64(scratch_fl);
+            const size_t vo_x16         = voff; voff += align64(x16_floats);
+            const size_t vo_scores_idx  = voff; voff += align64(scores_idx_floats);
+
+            float * vslab        = w.take(voff);
+            w.vision_shared_d     = vslab;
+            w.vision_shared_bytes = voff * sizeof(float);
+
+            // Persistent across phases within a layer / step
+            w.streams     = vslab + vo_streams;
+            w.x           = vslab + vo_x;
+            w.shortcut    = vslab + vo_shortcut;
+            w.ffn_in      = vslab + vo_ffn_in;
+            // mixer, ffn_out, and hidden have strictly disjoint lifetimes
+            w.mixer       = vslab + vo_mixer;
+            w.ffn_out     = w.mixer;
+            w.hidden      = w.mixer;
+            // final_mixed is only used in MTP where streams[0..batch_max_*E_) holds h_in
+            w.final_mixed = (S_ >= 2u) ? (w.streams + (size_t) batch_max_ * E_)
+                                       : (vslab + vo_final_mixed);
+
+            float * scratch   = vslab + vo_scratch;
+            w.x16             = reinterpret_cast<__half *>(vslab + vo_x16);
+            w.scores_idx      = vslab + vo_scores_idx;
             w.qkv             = scratch + o_qkv;
             w.conv            = scratch + o_conv;
             w.gate            = scratch + o_gate;
@@ -24187,19 +24216,17 @@ class cuda_backend final : public backend {
             w.lat_xd = w.take((size_t) lat_q8_cap * std::max<size_t>(1u, (size_t) L_ / 32u));
 #endif
             w.x16_scale = w.take((size_t) batch_max_);
-            const size_t x16_floats = (size_t) batch_max_ * ((x16_max_in + 1u) / 2u);
             const size_t dma_elems  = tp_ ? (size_t) batch_max_ * (size_t) std::max<int64_t>({L_ + E_, E_, 1}) : 0u;
             const size_t dma_elems1 = tp_ ? (size_t) batch_max_ * (size_t) std::max<int64_t>({L_, E_, 1}) : 0u;
             const size_t dma_f4     = (dma_elems + 3u) / 4u;
             const size_t dma_f4_1   = (dma_elems1 + 3u) / 4u;
             const size_t dma_blks   = (dma_elems + 255u) / 256u;
             const size_t dma_blks1  = (dma_elems1 + 255u) / 256u;
+#if defined(MAYA_USE_SYCL)
             // Keep x16 and ping-pong ar_dma_d[0..1] disjoint so GEMM/MoE and DMA AllReduce overlap concurrently.
-            w.x16 = reinterpret_cast<__half *>(w.take(x16_floats));
-            w.idx_score_stride = (int) ((n_ctx_ + 3u) & ~3u);
-            w.idx_batch_cap    = idx_batch_max_;
-            w.mqa_batch_cap    = mqa_cap_for(batch_max_, idx_batch_max_);
-            w.scores_idx       = w.take((size_t) w.idx_batch_cap * (size_t) w.idx_score_stride);
+            w.x16              = reinterpret_cast<__half *>(w.take(x16_floats));
+            w.scores_idx       = w.take(scores_idx_floats);
+#endif
             w.scores_attn      = w.take((size_t) (h_w * topk_));
             const size_t topk_cap = (size_t) std::max(w.idx_batch_cap, kVerifyWindow);
             w.sel              = w.take_i(topk_cap * (size_t) topk_);
@@ -25746,6 +25773,11 @@ class cuda_backend final : public backend {
             }
         }
         load_stage_.release();
+        for (const auto & d : devs_) {
+            if (d.ws.vision_shared_d != nullptr && d.ws.vision_shared_bytes > 0) {
+                vision_set_shared_scratch(d.runtime, d.ws.vision_shared_d, d.ws.vision_shared_bytes);
+            }
+        }
     }
 
     ~cuda_backend() override {
@@ -25929,6 +25961,11 @@ class cuda_backend final : public backend {
             for (int b = 0; b < DevCtx::kStageMaxBanks; ++b) {
                 if (d.ev_stage_h2d[b]) { cudaEventDestroy(d.ev_stage_h2d[b]); d.ev_stage_h2d[b] = nullptr; }
                 if (d.ev_stage_done[b]) { cudaEventDestroy(d.ev_stage_done[b]); d.ev_stage_done[b] = nullptr; }
+            }
+            if (d.ws.vision_shared_d != nullptr) {
+                vision_clear_shared_scratch(d.runtime, d.ws.vision_shared_d);
+                d.ws.vision_shared_d     = nullptr;
+                d.ws.vision_shared_bytes = 0;
             }
             for (float * p : d.ws.allocs) { if (p) cudaFree(p); }
             for (nc_sumexp_t * p : d.ws.allocs_d) { if (p) cudaFree(p); }
