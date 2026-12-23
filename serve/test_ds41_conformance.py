@@ -1390,6 +1390,46 @@ class DsmlNestedAndMalformed(unittest.TestCase):
                 self.assertIn(val, args["command"])
                 self.assertEqual(args.get("timeoutMs"), 40000)
 
+    def test_a_qwen_style_mixed_sample_produces_valid_arguments(self):
+        """(r1 §4 family A / r4's DSH verbatim sample) a model mixing Qwen's XML parameter form into
+        a DSML value: no DSML tokens around it, the rewriter passes it as the value's data - the
+        arguments the client assembles must be valid JSON (the pre-#030 chimera these retries fed
+        on was not)."""
+        val = ('timeout 25 ssh -o BatchMode=yes host 2>&1 | tail -45""\n'
+               '<parameter name="timeoutMs">\n40000\n</parameter>"}')
+        text = ("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Bash\">\n"
+                f'<｜DSML｜ parameter name="command" string="true">{val}</｜DSML｜ parameter>\n'
+                '</｜DSML｜ invoke>\n</｜DSML｜ calls>')
+        for step in (1, 7, len(text)):
+            with self.subTest(step=step):
+                parser = OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, dsml=True)
+                evs = []
+                for i in range(0, len(text), step):
+                    evs.extend(parser.feed(text[i:i + step]))
+                evs += parser.finish()
+                args = json.loads("".join(e.text for e in evs if e.kind == "tool_args"))
+                self.assertIn("tail -45", args["command"])        # the whole mixed text: the value
+
+    def test_the_salvage_reads_a_native_dsml_call_at_the_reasoning_end(self):
+        """(r3 nit 4 / r2 §3.1) the server's salvage of a call written in the thinking: with the
+        reasoning keeping its native DSML now, the salvage's end test takes the native closing tag
+        too, and re-reading the reasoning through a fresh parser yields the call."""
+        from serve.server import CALL_END as SRV_CALL_END  # the salvage's own spelling
+        from serve.frontend import DSML
+        thought = ('I need the log.\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Bash\">\n'
+                   '<｜DSML｜ parameter name=\"command\" string=\"true\">tail -45 log</｜DSML｜ parameter>\n'
+                   '</｜DSML｜ invoke>\n</｜DSML｜ calls>')
+        native_end = "</" + DSML + " calls>"
+        # the salvage gate: the reasoning ends with the call, in either spelling
+        self.assertTrue(thought.rstrip().endswith((SRV_CALL_END, native_end)))
+        again = OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, dsml=True)
+        calls = [e for e in again.feed(thought) + again.finish() if e.kind == "tool_call"]
+        self.assertEqual(len(calls), 1)
+        args = calls[0].call.arguments if hasattr(calls[0], "call") else calls[0].arguments
+        if isinstance(args, str):
+            args = json.loads(args)
+        self.assertEqual(args, {"command": "tail -45 log"})
+
     def test_a_lone_invoke_with_a_paired_parameter_keeps_the_later_parameters(self):
         """(r4 E1) a lone invoke opener whose own closing tag never comes, with a paired parameter
         inside: the value ends at the nested closer (the reference rule), the outer call's later
