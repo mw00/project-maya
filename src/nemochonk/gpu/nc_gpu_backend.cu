@@ -28228,8 +28228,12 @@ class cuda_backend final : public backend {
                                              //  else hands back)
             const bool plain   = opt.progress && !opt.verify_window && !opt.ablate && opt.logits != logits_mode::all &&
                                  !rebalance_prompt_;
-            const bool want_sb = lm_lend_S_ > 0 && in.n > (int64_t) lm_base_S_ * (int64_t) batch_max_;
-            const bool want_fl = fl_C_ > 0 && in.n > (int64_t) batch_max_ && len0 + in.n >= fl_min_;
+            // MAYA_NC_LEND_STEP_MIN=N (opt-in): only a step of at least N new tokens borrows - a follow-up's short
+            // delta on a long context would take the room, demote, copy and promote the experts back for a few
+            // hundred tokens, and decode after it on the placement the take and give left
+            const int64_t step_min = lend_step_min();
+            const bool want_sb = lm_lend_S_ > 0 && in.n > (int64_t) lm_base_S_ * (int64_t) batch_max_ && in.n >= step_min;
+            const bool want_fl = fl_C_ > 0 && in.n > (int64_t) batch_max_ && len0 + in.n >= fl_min_ && in.n >= step_min;
             const bool lend    = plain && (want_sb || want_fl);
             lend_take = lend && !lm_lent_;
             lend_give = !lend && lm_lent_;
@@ -29230,6 +29234,13 @@ class cuda_backend final : public backend {
     // (per device - the cards, then the helper at tp_n_ - per parity: ids | set up | set down | restore up | down)
     int          fl_C_   = 0;
     int64_t      fl_min_ = 32768;
+    static int64_t lend_step_min() {   // MAYA_NC_LEND_STEP_MIN (0: unset)
+        static const int64_t v = [] {
+            const char * e = std::getenv("MAYA_NC_LEND_STEP_MIN");
+            return e ? std::max<int64_t>(0, std::strtoll(e, nullptr, 10)) : (int64_t) 0;
+        }();
+        return v;
+    }
     size_t       fl_eb_  = 0;            // an expert's slot: its up then its down (the largest MoE block's)
     bool         fl_init_ = false;
     // (each slab in chunks of kFlChunk experts: the freed expert slabs are not one contiguous range)
