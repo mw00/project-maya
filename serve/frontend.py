@@ -1294,7 +1294,8 @@ class DsmlRewriter:
 
     def __init__(self):
         self.buf = ""
-        self.in_calls = self.in_param = False
+        self.in_calls = self.in_param = self.in_invoke = False
+        self.param_depth = 0
         self.parameter_text = ""
         self.parameter_string = False
 
@@ -1306,28 +1307,114 @@ class DsmlRewriter:
 
     CLOSER = "</" + DSML + " parameter>"    # the only structural token inside a value
 
+    _OP_PARAM = "<" + DSML + " parameter"
+    _OP_INVOKE = "<" + DSML + " invoke"
+    _CL_INVOKE = "</" + DSML + " invoke>"
+
+    def _find_param_open(self, s: str, start: int = 0) -> int:
+        """The next complete parameter opener at/after start (-1: none)."""
+        i = s.find(self._OP_PARAM, start)
+        while i >= 0:
+            nxt = s[i + len(self._OP_PARAM):i + len(self._OP_PARAM) + 1]
+            if nxt and not (nxt.isspace() or nxt == ">"):
+                i = s.find(self._OP_PARAM, i + 1)
+                continue
+            return i
+        return -1
+
+    def _param_value_step(self):
+        """(#030) One decision inside a parameter value: a chunk of the value's data, or None when
+        nothing can be decided yet (a partial tag is held).  A quoted call is a nested block only as
+        a whole: an invoke opener pairs with a closing invoke tag whose region is parameter-balanced;
+        an unbalanced region's unmatched parameter closer is the outer value's own, and a lone invoke
+        or parameter tag stays literal data (the conformance tests' reference rule)."""
+        buf = self.buf
+        closer = buf.find(self.CLOSER)
+        inv = buf.find(self._OP_INVOKE)
+        while inv >= 0:
+            nxt = buf[inv + len(self._OP_INVOKE):inv + len(self._OP_INVOKE) + 1]
+            if nxt and not (nxt.isspace() or nxt == ">"):
+                inv = buf.find(self._OP_INVOKE, inv + 1)
+                continue
+            break
+        if inv >= 0 and (closer < 0 or inv < closer):
+            cl_inv = buf.find(self._CL_INVOKE, inv)
+            if cl_inv < 0:
+                return self._hold_from(inv)   # the block's closing tag has not arrived yet
+            region = buf[inv:cl_inv + len(self._CL_INVOKE)]
+            opens, p = 0, self._find_param_open(region)
+            while p >= 0:
+                opens += 1
+                p = self._find_param_open(region, p + 1)
+            closes = region.count(self.CLOSER)
+            if closes <= opens:
+                # parameter-balanced: the whole quoted call is the value's own data
+                end = cl_inv + len(self._CL_INVOKE)
+                data, self.buf = buf[:end], buf[end:]
+                return self._plain(data)
+            # unbalanced: the value ends at the region's first unmatched parameter closer; the invoke
+            # tag before it (and everything else up to that closer) is data
+            unmatched = -1
+            depth, k, opens_at = 0, self._find_param_open(region), []
+            while k >= 0:
+                opens_at.append(k)
+                k = self._find_param_open(region, k + 1)
+            c = region.find(self.CLOSER)
+            while c >= 0:
+                while opens_at and opens_at[0] < c:
+                    depth += 1
+                    opens_at.pop(0)
+                if depth == 0:
+                    unmatched = c
+                    break
+                depth -= 1
+                c = region.find(self.CLOSER, c + len(self.CLOSER))
+            if unmatched >= 0:
+                end = inv + unmatched
+                data, self.buf = buf[:end], buf[end + len(self.CLOSER):]
+                return self._plain(data) + self._close()
+        if closer >= 0:
+            data, self.buf = buf[:closer], buf[closer + len(self.CLOSER):]
+            return self._plain(data) + self._close()
+        return self._hold_tail()
+
+    def _hold_from(self, pos: int):
+        if pos:
+            data, self.buf = self.buf[:pos], self.buf[pos:]
+            return self._plain(data)
+        return None
+
+    def _hold_tail(self):
+        buf = self.buf
+        hold = 0
+        k = buf.rfind("<")
+        while k >= 0:
+            tail = buf[k:]
+            if ">" not in tail and (self.CLOSER.startswith(tail) or self._OP_INVOKE.startswith(tail)
+                                    or tail.startswith("<" + DSML)):
+                hold = len(tail)
+                break
+            k = buf.rfind("<", 0, k)
+        if len(buf) > hold:
+            data, self.buf = buf[:len(buf) - hold], buf[len(buf) - hold:]
+            return self._plain(data)
+        return None
+
     def feed(self, text: str) -> str:
         self.buf += text
         out = []
         while self.buf:
             if self.in_param:
-                # Inside a parameter value the only structural token is the complete closing tag - the
-                # reference decoder's rule (it reads until that exact token). A "<" in the value is
-                # argument data (a literal DSML tag, or a partial closer prefix): scanning for tags here
-                # let a value ending in "</｜DSML｜ para" glue onto the real closing tag and swallow the
-                # whole rest of the call into the argument.
-                i = self.buf.find(self.CLOSER)
-                if i < 0:
-                    hold = max((n for n in range(1, min(len(self.CLOSER), len(self.buf)) + 1)
-                                if self.buf.endswith(self.CLOSER[:n])), default=0)
-                    if len(self.buf) > hold:            # a suffix that may still grow into the closer: held
-                        out.append(self._plain(self.buf[:len(self.buf) - hold]))
-                        self.buf = self.buf[len(self.buf) - hold:]
-                    break
-                if i:
-                    out.append(self._plain(self.buf[:i]))
-                self.buf = self.buf[i + len(self.CLOSER):]
-                out.append(self._close())
+                # (#030) Inside a parameter value the reference decoder's rule reads until the first closing
+                # tag - which flattened a nested call quoted in the value into the outer call's arguments.
+                # A quoted call is a nested block only as a whole: an "<｜DSML｜ invoke" opener pairs with a
+                # closing invoke tag AFTER it whose region is parameter-balanced (every parameter closer in
+                # it matched by an opener of its own - the outer value's own closer is what makes a lone
+                # invoke or parameter tag, as the conformance tests have it, literal data instead).
+                moved = self._param_value_step()
+                if moved is None:
+                    break                    # nothing decided: a partial tag is held in self.buf
+                out.append(moved)
                 continue
             i = self.buf.find("<")
             if i < 0:
@@ -1359,6 +1446,7 @@ class DsmlRewriter:
         """The parameter's closing tag: end the value - a streamed string's closing quote (its pieces went
         out as they were written), or a raw value whole, escaped (see _tag)."""
         self.in_param = False
+        self.param_depth = 0
         if self.parameter_string:
             self.parameter_text = ""
             return '"' + ARG_VAL_END
@@ -1383,11 +1471,24 @@ class DsmlRewriter:
         attrs = dict(_DSML_ATTR.findall(body))
         if kind == "calls":
             self.in_calls = not closing
+            if closing and self.in_invoke:
+                self.in_invoke = False
+                return CALL_END
             return ""
         if kind == "invoke":
-            return "</tool_call>" if closing else CALL_START + attrs.get("name", "")
+            if closing:
+                if not self.in_invoke:
+                    return ""
+                self.in_invoke = False
+                return CALL_END
+            # (#030) an invoke left open when the next one opens: the first call ends there (made
+            # good), not swallowed - the model losing a closing tag must not lose the call after it
+            out = CALL_END if self.in_invoke else ""
+            self.in_invoke = True
+            return out + CALL_START + attrs.get("name", "")
         if kind == "parameter":
             self.in_param = not closing
+            self.param_depth = 1 if not closing else 0
             if closing:
                 # A JSON string can contain a literal legacy parser delimiter
                 # (e.g. a tool writing an XML example). JSON's Unicode escape
@@ -2631,6 +2732,8 @@ class OutputParser:
         if self.finished:
             return []
         if self.dsml is not None:
+            if self.state == "reasoning" and isinstance(self.dsml, DsmlRewriter):
+                return self._feed(delta)   # keep the model's own DSML in reasoning (never the GLM rewrite)
             delta = self.dsml.feed(delta)
         return self._feed(delta)
 
@@ -2691,6 +2794,10 @@ class OutputParser:
                 self.buf = after
                 self.state, self.lead = "content", True
                 self.fence, self.line, self.ticks = "", "", 0
+                if isinstance(self.dsml, DsmlRewriter):
+                    # (only the DSML rewriter is bypassed while reasoning - its text arrives raw;
+                    # the other rewriters were fed all along, their buf is already rewritten)
+                    self.buf = self.dsml.feed(self.buf)
             elif self.state == "content":
                 if self.lead and self.dsml is None:              # legacy GLM/Qwen newline policy
                     stripped = self.buf.lstrip("\n" if self.q4 is None else qwen4moe_chat.SPACE)

@@ -159,7 +159,7 @@ def hy4_tool_pictures_noted(messages: list) -> list:
                                   if isinstance(i, dict) and i.get("type") in ("image", "video") else i for i in c]}
         out.append(m)
     return out
-from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, THINK_AGAIN, ChatTemplate, Event, OutputParser,  # noqa: E402
+from serve.frontend import (CALL_END, CALL_START, DSML, MINIMAX_NS, THINK_AGAIN, ChatTemplate, Event, OutputParser,  # noqa: E402
                             EFFORT_WORDS, QWEN_EFFORT, anthropic_to_messages, check_messages, config_effort,
                             deepseek_effort_kwargs,
                             deepseek_images,
@@ -6459,7 +6459,7 @@ class Service:
                         # sequence on an empty answer keeps its old meaning: an empty answer, not this note)
                         salvaged = False
                         thought = "".join(reason_said)
-                        if not called and thought.rstrip().endswith(CALL_END):
+                        if not called and thought.rstrip().endswith((CALL_END, "</" + DSML + " calls>")):
                             # only a call the reasoning ENDS with: one it wrote and then went on reasoning past is a
                             # draft it thought better of (or a quoted example of this server's own syntax), not a call
                             # it meant to make - and never one the loop guard just blocked (blocked's own key)

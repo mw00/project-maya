@@ -1307,3 +1307,67 @@ class DeepSeek1214Tokenization(_CleanToolOrders):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DsmlNestedAndMalformed(unittest.TestCase):
+    """#030: a value quoting a nested DSML block, an invoke left open when the next opens, and the
+    reasoning keeping its own DSML (never the GLM rewrite) - the blind first-closer rule flattened
+    a nested call into the outer one's arguments, swallowed the call after an unclosed invoke, and
+    leaked the internal GLM dialect into clients' histories (the model then mimicked it)."""
+
+    TOOLS = [{"name": "Bash", "parameters": {"command": {"type": "string"},
+                                            "timeoutMs": {"type": "integer"}}}]
+
+    def parse(self, text, thinking=False):
+        parser = OutputParser(thinking=thinking, tools=self.TOOLS, stream_tools=True, dsml=True,
+                              token_only_end=thinking)
+        events = []
+        for i in range(0, len(text), 7):
+            events.extend(parser.feed(text[i:i + 7]))
+        if thinking:
+            events += parser.close_reasoning()
+        return events + parser.finish()
+
+    def args_of(self, events):
+        return "".join(e.text for e in events if e.kind == "tool_args")
+
+    def test_nested_block_stays_in_the_value(self):
+        nested = dsml('<｜DSML｜ parameter name="command" string="true">run '
+                      '<｜DSML｜ invoke name="Bash"><｜DSML｜ parameter name="command" string="true">tail -45 log'
+                      '</｜DSML｜ parameter><｜DSML｜ parameter name="timeoutMs">40000</｜DSML｜ parameter>'
+                      '</｜DSML｜ invoke></｜DSML｜ parameter>', name="Bash")
+        events = self.parse(nested)
+        args = json.loads(self.args_of(events))
+        self.assertIn("run <｜DSML｜ invoke", args["command"])       # the whole nested block: the value's data
+        self.assertNotIn("timeoutMs", args)                          # not flattened into the outer call
+        self.assertNotIn("```", "".join(e.text for e in events if e.kind == "content"))  # no fence leak
+
+    def test_an_invoke_left_open_ends_at_the_next_one(self):
+        two = ("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Bash\">\n"
+               "<｜DSML｜ parameter name=\"command\" string=\"true\">first</｜DSML｜ parameter>\n"
+               "<｜DSML｜ invoke name=\"Bash\">\n"
+               "<｜DSML｜ parameter name=\"command\" string=\"true\">second</｜DSML｜ parameter>\n"
+               "</｜DSML｜ invoke>\n</｜DSML｜ calls>")
+        events = self.parse(two)
+        self.assertEqual(len([e for e in events if e.kind == "tool_call"]), 2)   # not swallowed
+        self.assertIn('"first"', self.args_of(events))
+        self.assertIn('"second"', self.args_of(events))
+
+    def test_reasoning_keeps_its_own_dsml(self):
+        text = ("I need the log.\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Bash\">\n"
+                "<｜DSML｜ parameter name=\"command\" string=\"true\">tail -45 log</｜DSML｜ parameter>\n"
+                "</｜DSML｜ invoke>\n</｜DSML｜ calls>")
+        events = self.parse(text, thinking=True)
+        reasoning = "".join(e.text for e in events if e.kind == "reasoning")
+        self.assertIn("<｜DSML｜ invoke", reasoning)                 # the model's own text, kept
+        from serve.frontend import ARG_KEY, CALL_START               # the GLM rewrite's dialect
+        self.assertNotIn(CALL_START + "Bash", reasoning)             # never the GLM rewrite
+        self.assertNotIn(ARG_KEY, reasoning)
+        # the same text parses as a call when it is the answer's (the salvage re-reads it so)
+        again = OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, dsml=True)
+        calls = [e for e in again.feed(reasoning) + again.finish() if e.kind == "tool_call"]
+        self.assertEqual(len(calls), 1)
+        args = calls[0].call.arguments if hasattr(calls[0], "call") else calls[0].arguments
+        if isinstance(args, str):
+            args = json.loads(args)
+        self.assertEqual(args, {"command": "tail -45 log"})
