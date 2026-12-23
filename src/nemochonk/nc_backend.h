@@ -213,6 +213,12 @@ struct step_input {
     int32_t              seq        = -1;      // an existing sequence
     int32_t              token      = 0;       // one input appended to it (a decode step: one token)
     std::vector<float> * logits_out = nullptr; // resized to n_vocab floats: the row of that input
+    // Optional: the row's most likely tokens (append_options::nucleus_out). ok = true when the backend filled it for
+    // the cut below; logits_out is then left empty. Otherwise logits_out has the row. Set ok = false before the call.
+    top_nucleus *        nucleus_out   = nullptr;
+    int32_t              nucleus_top_k = 0;
+    float                nucleus_top_p = 1.0f;
+    float                nucleus_min_p = 0.0f;
     int32_t *            argmax_out = nullptr; // optional: if set for all slots in a TP step_batch, GPU argmax skips logits D2H (-2 on non-finite)
     bool                 cvec       = false;   // this entry's input runs with the loaded control vector
     bool                 ablate     = false;   // ... with the refusal direction projected out (append_options::ablate):

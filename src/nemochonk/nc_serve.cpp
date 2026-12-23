@@ -1427,6 +1427,7 @@ struct serve_session::impl {
         prompt_plan                             plan;        // its pieces (a picture's rows among the text's tokens)
         bool             cvec_on = false, ablate_on = false;  // its request's steering (the single path's rule)
         int32_t          pending    = -1;      // the token written, not yet appended (the batched step)
+        top_nucleus      nuc;                  // its row as the most likely tokens only (ok: `logits` is empty)
         int32_t          pre_argmax = -1;      // GPU argmax result from step_batch (-1: none, -2: non-finite)
         bool             fresh   = false;   // logits holds the row to pick from
         uint64_t         used    = 0;       // when this slot was last used
@@ -2615,12 +2616,21 @@ struct serve_session::impl {
 
     // One decode step: a token picked from the row, its T (and LP, STAT), then the end checks; else it is held for the
     // batched step (every conversation's token appended in one call)
+    // The next token from the row's most likely ones: the backend checked that the request's cut lies inside them.
+    static int32_t nucleus_token(mslot & s) {
+        int32_t    tok = -1;
+        const bool got = s.smp->sample_nucleus(s.nuc, tok);
+        s.nuc.ok       = false;
+        return got ? tok : -1;
+    }
+
     void decode_step(mslot & s, bool pre_sampled = false, bool pre_finite = true, int32_t pre_tok = -1) {
         s.fresh = false;
-        if (!pre_sampled && s.logits.size() != n_vocab) {
+        const bool have_nuc = !pre_sampled && s.nuc.ok;  // finite, checked where it was made
+        if (!pre_sampled && !have_nuc && s.logits.size() != n_vocab) {
             throw error(strf("the backend gave %zu logits for a vocabulary of %u", s.logits.size(), n_vocab));
         }
-        if (!(pre_sampled ? pre_finite : finite_row_of(s.logits))) {
+        if (!(pre_sampled ? pre_finite : have_nuc || finite_row_of(s.logits))) {
             const int64_t at = (int64_t) s.cv->live().size();
             s.cv->drop();
             throw error(strf("non-finite logits (NaN or infinity) at position %lld: the conversation's state was "
@@ -2636,7 +2646,9 @@ struct serve_session::impl {
             if (!pre_sampled && s.st_on) {
                 starts_mask(s);
             }
-            tok = pre_sampled ? pre_tok : s.smp->sample(s.logits.data(), s.want_lp ? &s.lp : nullptr);
+            tok = pre_sampled ? pre_tok
+                  : have_nuc  ? nucleus_token(s)
+                              : s.smp->sample(s.logits.data(), s.want_lp ? &s.lp : nullptr);
             if (tok < 0) {
                 throw error("every token is banned (logit_bias): nothing can be written");
             }
@@ -2644,6 +2656,7 @@ struct serve_session::impl {
         if (forced && s.want_lp) {
             s.smp->logprobs(s.logits.data(), tok, s.lp);
         }
+        s.nuc.ok = false;  // a forced token leaves the row unused
         s.smp->accept(tok);
         if (s.st_on) {
             s.st_written.push_back(tok);
@@ -3256,11 +3269,17 @@ struct serve_session::impl {
                 si.token      = s.pending;
                 si.logits_out = &s.logits;
                 s.pre_argmax  = -1;
+                s.nuc.ok      = false;
                 const bool pure_greedy = (s.r.sp.temperature <= 0.0f && !s.want_lp && !s.st_on &&
                                           s.r.sp.logit_bias.empty() && s.r.sp.repeat_penalty == 1.0f &&
                                           s.r.sp.frequency_penalty == 0.0f && s.r.sp.presence_penalty == 0.0f);
                 if (pure_greedy) {
                     si.argmax_out = &s.pre_argmax;
+                } else if (!s.want_lp && !s.st_on && s.smp->nucleus_eligible()) {
+                    si.nucleus_out   = &s.nuc;
+                    si.nucleus_top_k = s.r.sp.top_k;
+                    si.nucleus_top_p = s.r.sp.top_p;
+                    si.nucleus_min_p = s.r.sp.min_p;
                 }
                 si.cvec       = s.cvec_on;  // each conversation with its own setting (a batch may mix them)
                 si.ablate     = s.ablate_on;
@@ -3302,7 +3321,7 @@ struct serve_session::impl {
             mslot & s = *sp;
             if (s.rid >= 0 && s.ph == mslot::ph::decode && s.fresh && !s.dec) {
                 ready_dec.push_back(&s);
-                if (s.pre_argmax == -1) { any_need_cpu = true; }
+                if (s.pre_argmax == -1 && !s.nuc.ok) { any_need_cpu = true; }
             }
         }
         if (any_need_cpu && ready_dec.size() >= 2) {
@@ -3320,6 +3339,7 @@ struct serve_session::impl {
                     pre_ok[i]  = 1;
                     return;
                 }
+                if (s.nuc.ok) { pre_tok[i] = nucleus_token(s); pre_ok[i] = 1; return; }
                 if (s.logits.size() != n_vocab) { return; }
                 const bool fin = finite_row_of(s.logits);
                 pre_fin[i] = fin ? 1 : 0;
@@ -3448,6 +3468,7 @@ struct serve_session::impl {
         if (why.empty()) {
             try {
                 s.smp->reset(tmp.sp, tmp.has_seed ? tmp.seed : sampler::entropy_seed());
+                s.nuc.ok = false;
             } catch (const std::exception & e) {
                 why = e.what();
             }

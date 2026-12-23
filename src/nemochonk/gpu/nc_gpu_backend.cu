@@ -89,6 +89,9 @@ static inline void nc_win_prefetch_ranges(const void * const * ptrs, const size_
 #endif
 #else
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #endif
 
 #include <algorithm>
@@ -13061,6 +13064,13 @@ __global__ void indexer_topk_batched_kernel(const float * __restrict__ scores, i
     }
 }
 
+// Rows visible to query t: consecutive positions of one sequence, or (d_pos_slots) each slot's own length + 1.
+__device__ __forceinline__ int nc_topk_n_vis(int n_vis_base, int t_base, int t, const int64_t * d_pos0,
+                                             const int64_t * d_pos_slots) {
+    if (d_pos_slots) { return (int) (d_pos_slots[t] + 1); }
+    return d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t);
+}
+
 __device__ __forceinline__ void nc_topk_slice(int n_vis, int P, int p, int & lo, int & hi) {
     const int n4 = (n_vis + 3) >> 2;
     const int c4 = (n4 + P - 1) / P;
@@ -13077,14 +13087,15 @@ __global__ void indexer_topk_hist_kernel(const float * __restrict__ scores, int 
                                          int n_vis_base, int t_base, int n_sel,
                                          uint32_t * __restrict__ g_hist,
                                          const uint32_t * __restrict__ state,
-                                         const int64_t * __restrict__ d_pos0 = nullptr) {
+                                         const int64_t * __restrict__ d_pos0 = nullptr,
+                                         const int64_t * __restrict__ d_pos_slots = nullptr) {
     __shared__ uint32_t sh_hist[2048];
     const int p     = (int) blockIdx.x;
     const int t     = (int) blockIdx.y;
     const int P     = (int) gridDim.x;
     const int tid   = (int) threadIdx.x;
     const int lane  = tid & 31;
-    const int n_vis = d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t);
+    const int n_vis = nc_topk_n_vis(n_vis_base, t_base, t, d_pos0, d_pos_slots);
     if (n_vis <= n_sel) { return; }
 
     int lo = 0, hi = 0;
@@ -13159,13 +13170,14 @@ __global__ void indexer_topk_select_kernel(int n_vis_base, int t_base, int n_sel
                                            uint32_t * __restrict__ g_hist,
                                            uint32_t * __restrict__ state,
                                            int32_t * __restrict__ sel,
-                                           const int64_t * __restrict__ d_pos0 = nullptr) {
+                                           const int64_t * __restrict__ d_pos0 = nullptr,
+                                           const int64_t * __restrict__ d_pos_slots = nullptr) {
     __shared__ uint32_t s_warp_cnt[16];
     const int t     = (int) blockIdx.y;
     const int tid   = (int) threadIdx.x;
     const int warp  = tid >> 5;
     const int lane  = tid & 31;
-    const int n_vis = d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t);
+    const int n_vis = nc_topk_n_vis(n_vis_base, t_base, t, d_pos0, d_pos_slots);
 
     constexpr int shift  = (PASS == 0) ? 21 : ((PASS == 1) ? 10 : 0);
     constexpr int n_bins = (PASS == 2) ? 1024 : 2048;
@@ -13241,7 +13253,8 @@ __global__ void indexer_topk_count_kernel(const float * __restrict__ scores, int
                                           int n_vis_base, int t_base, int n_sel,
                                           const uint32_t * __restrict__ state,
                                           uint32_t * __restrict__ counts,
-                                          const int64_t * __restrict__ d_pos0 = nullptr) {
+                                          const int64_t * __restrict__ d_pos0 = nullptr,
+                                          const int64_t * __restrict__ d_pos_slots = nullptr) {
     __shared__ uint32_t s_gt[8];
     __shared__ uint32_t s_eq[8];
     const int p     = (int) blockIdx.x;
@@ -13250,7 +13263,7 @@ __global__ void indexer_topk_count_kernel(const float * __restrict__ scores, int
     const int tid   = (int) threadIdx.x;
     const int warp  = tid >> 5;
     const int lane  = tid & 31;
-    const int n_vis = d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t);
+    const int n_vis = nc_topk_n_vis(n_vis_base, t_base, t, d_pos0, d_pos_slots);
     if (n_vis <= n_sel) { return; }
 
     int lo = 0, hi = 0;
@@ -13308,7 +13321,8 @@ __global__ void indexer_topk_scatter_kernel(const float * __restrict__ scores, i
                                             const uint32_t * __restrict__ state,
                                             const uint32_t * __restrict__ counts,
                                             int32_t * __restrict__ sel,
-                                            const int64_t * __restrict__ d_pos0 = nullptr) {
+                                            const int64_t * __restrict__ d_pos0 = nullptr,
+                                            const int64_t * __restrict__ d_pos_slots = nullptr) {
     __shared__ uint32_t s_warp[16];
     const int p     = (int) blockIdx.x;
     const int t     = (int) blockIdx.y;
@@ -13316,7 +13330,7 @@ __global__ void indexer_topk_scatter_kernel(const float * __restrict__ scores, i
     const int tid   = (int) threadIdx.x;
     const int warp  = tid >> 5;
     const int lane  = tid & 31;
-    const int n_vis = d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t);
+    const int n_vis = nc_topk_n_vis(n_vis_base, t_base, t, d_pos0, d_pos_slots);
     if (n_vis <= n_sel) { return; }
 
     const uint32_t * cnts = counts + (size_t) t * (size_t) (2 * kTopkMaxP);
@@ -20409,6 +20423,10 @@ __device__ __forceinline__ uint64_t nc_dev_pow2_neg_q40(double y) {
 
 __global__ void logits_nf_max_part_kernel(const float * __restrict__ logits, int n_vocab,
                                           float * __restrict__ part_max, uint32_t * __restrict__ d_nf) {
+    const int row = (int) blockIdx.y;  // several rows in one launch: rows are n_vocab apart
+    logits   += (size_t) row * (size_t) n_vocab;
+    part_max += (size_t) row * (size_t) gridDim.x;
+    d_nf     += row;
     __shared__ float    s_mx[256];
     __shared__ uint32_t s_nf[256];
     const int tid = (int) threadIdx.x;
@@ -20441,6 +20459,12 @@ __global__ void logits_nf_max_reduce_kernel(const float * __restrict__ part_max,
                                             volatile float * __restrict__ h_max_out,
                                             volatile uint32_t * __restrict__ h_nf_out,
                                             float * __restrict__ d_max_out = nullptr) {
+    const int row = (int) blockIdx.y;  // several rows in one launch
+    part_max  += (size_t) row * (size_t) n_parts;
+    d_nf      += row;
+    h_max_out += row;
+    h_nf_out  += row;
+    if (d_max_out != nullptr) { d_max_out += row; }
     if (threadIdx.x == 0u) {
         float mx = -3.402823466e+38f;
         for (int p = 0; p < n_parts; ++p) {
@@ -20456,6 +20480,12 @@ __global__ void logits_q40_hist_kernel(const float * __restrict__ logits, int n_
                                        unsigned long long * __restrict__ d_q40_sum, uint32_t * __restrict__ d_hist,
                                        const float * __restrict__ d_lmax_ptr = nullptr,
                                        const uint32_t * __restrict__ d_nf_ptr = nullptr) {
+    const int row = (int) blockIdx.y;  // several rows in one launch: rows are n_vocab apart
+    logits    += (size_t) row * (size_t) n_vocab;
+    d_q40_sum += row;
+    d_hist    += (size_t) row * 256u;
+    if (d_lmax_ptr != nullptr) { d_lmax_ptr += row; }
+    if (d_nf_ptr != nullptr) { d_nf_ptr += row; }
     __shared__ uint64_t s_sum[256];
     __shared__ uint32_t sh[256];
     __shared__ float    s_lmax;
@@ -20501,6 +20531,10 @@ __global__ void logits_q40_hist_kernel(const float * __restrict__ logits, int n_
 
 __global__ void logits_hist_thresh_kernel(uint32_t * __restrict__ d_hist, int k_want,
                                           float * __restrict__ d_thresh, uint32_t * __restrict__ d_cnt) {
+    const int row = (int) blockIdx.y;
+    d_hist   += (size_t) row * 256u;
+    d_thresh += row;
+    d_cnt    += row;
     if (threadIdx.x == 0u) {
         uint32_t acc = 0u;
         int      cut = 255;
@@ -20520,6 +20554,13 @@ __global__ void logits_q40_collect_kernel(const float * __restrict__ logits, int
                                           uint32_t * __restrict__ d_cnt,
                                           const float * __restrict__ d_lmax_ptr = nullptr,
                                           const uint32_t * __restrict__ d_nf_ptr = nullptr) {
+    const int row = (int) blockIdx.y;  // several rows in one launch: rows are n_vocab apart
+    logits    += (size_t) row * (size_t) n_vocab;
+    d_thresh  += row;
+    out_cands += (size_t) row * (size_t) kNucCandCap;
+    d_cnt     += row;
+    if (d_lmax_ptr != nullptr) { d_lmax_ptr += row; }
+    if (d_nf_ptr != nullptr) { d_nf_ptr += row; }
     __shared__ float    s_lmax;
     __shared__ float    s_thresh;
     __shared__ uint32_t s_bad;
@@ -20555,6 +20596,11 @@ __global__ void logits_q40_copy_meta_kernel(const unsigned long long * __restric
                                             const uint32_t * __restrict__ d_cnt,
                                             volatile uint64_t * __restrict__ h_q40_out,
                                             volatile uint32_t * __restrict__ h_cnt_out) {
+    const int row = (int) blockIdx.y;
+    d_q40_sum += row;
+    d_cnt     += row;
+    h_q40_out += row;
+    h_cnt_out += row;
     if (threadIdx.x == 0u) {
         *h_q40_out = (uint64_t) (*d_q40_sum);
         *h_cnt_out = *d_cnt;
@@ -20572,6 +20618,36 @@ using nc::nc_pdl_trigger;
 #if !defined(MAYA_USE_SYCL)
 using nc::pdl_launch;
 #endif
+
+// While it lives, pages this thread allocates come from the RAM next to a GPU (preferred, not forced: the other node
+// still serves when that one is full). Without it a pinned buffer lands on whichever socket the thread runs on, and a
+// GPU of the other socket reads it over the link between them. MAYA_NC_KV_NUMA=0: off. Linux only.
+struct gpu_node_scope {
+    bool set = false;
+    explicit gpu_node_scope(int runtime) {
+#if defined(__linux__) && defined(SYS_set_mempolicy) && !defined(MAYA_USE_SYCL)
+        const char * e = std::getenv("MAYA_NC_KV_NUMA");
+        if (e != nullptr && std::strcmp(e, "0") == 0) { return; }
+        char bus[32] = {};
+        if (cudaDeviceGetPCIBusId(bus, (int) sizeof(bus), runtime) != cudaSuccess) { cudaGetLastError(); return; }
+        for (char * c = bus; *c; ++c) { *c = (char) std::tolower((unsigned char) *c); }
+        std::ifstream f(std::string("/sys/bus/pci/devices/") + bus + "/numa_node");
+        int node = -1;
+        if (!(f >> node) || node < 0 || node >= 64) { return; }
+        const unsigned long mask = 1ul << node;
+        set = syscall(SYS_set_mempolicy, 1 /* MPOL_PREFERRED */, &mask, sizeof(mask) * 8u + 1u) == 0;
+#else
+        (void) runtime;
+#endif
+    }
+    ~gpu_node_scope() {
+#if defined(__linux__) && defined(SYS_set_mempolicy) && !defined(MAYA_USE_SYCL)
+        if (set) { (void) syscall(SYS_set_mempolicy, 0 /* MPOL_DEFAULT */, nullptr, 0ul); }
+#endif
+    }
+    gpu_node_scope(const gpu_node_scope &) = delete;
+    gpu_node_scope & operator=(const gpu_node_scope &) = delete;
+};
 
 static uint64_t host_mem_available_bytes() {
 #if defined(_WIN32)
@@ -20986,6 +21062,9 @@ static constexpr int kVerifyWindow = 8;
 // rows in run_step_batch_tp_impl): 16 rows x n_vocab x 4B (~8 MiB over the 8-row verify window at
 // 262144 vocab). TP=4 C=12 then runs ONE pass (T=12, MARLIN-DENSE-WMMA range) instead of 8+4.
 static constexpr int kStepBatchLogitRows = 48;
+// Rows of one GPU candidate extraction (extract_nucleus_slots), and its blocks per row.
+static constexpr int kNucRows  = 16;
+static constexpr int kNucParts = 64;
 
 struct DevMat {
     uint8_t *      d = nullptr;
@@ -26268,21 +26347,21 @@ class cuda_backend final : public backend {
                 // run_step_batch_tp_impl writes row j at logits + j*v_n, then step_batch copies it out).
                 const size_t lsz = (size_t) std::max<int>(kVerifyWindow, kStepBatchLogitRows) * (size_t) d.sh.v_n;
                 w.logits      = w.take(lsz);
-                w.part_max    = w.take(256);
+                w.part_max    = w.take((size_t) std::max(256, kNucRows * kNucParts));
                 w.part_id     = w.take_i(256);
                 w.part_sum    = w.take_d(256);
                 w.mx_scalar   = w.take(1);
                 w.ptop_scalar = w.take(1);
                 w.id_scalar   = w.take_i(1);
 #if !defined(MAYA_USE_SYCL)
-                w.d_nf         = reinterpret_cast<uint32_t *>(w.take_i((size_t) kVerifyWindow));
-                w.d_nuc_hist   = reinterpret_cast<uint32_t *>(w.take_i((size_t) kVerifyWindow * 256u));
-                w.d_nuc_cnt    = reinterpret_cast<uint32_t *>(w.take_i((size_t) kVerifyWindow));
-                w.d_q40_sum    = reinterpret_cast<unsigned long long *>(w.take_d((size_t) kVerifyWindow));
-                w.d_nuc_thresh = w.take((size_t) kVerifyWindow);
-                w.d_nuc_lmax   = w.take((size_t) kVerifyWindow);
+                w.d_nf         = reinterpret_cast<uint32_t *>(w.take_i((size_t) kNucRows));
+                w.d_nuc_hist   = reinterpret_cast<uint32_t *>(w.take_i((size_t) kNucRows * 256u));
+                w.d_nuc_cnt    = reinterpret_cast<uint32_t *>(w.take_i((size_t) kNucRows));
+                w.d_q40_sum    = reinterpret_cast<unsigned long long *>(w.take_d((size_t) kNucRows));
+                w.d_nuc_thresh = w.take((size_t) kNucRows);
+                w.d_nuc_lmax   = w.take((size_t) kNucRows);
                 w.d_nuc_cands  = nullptr;
-                NCCK(cudaMemset(w.d_nuc_hist, 0, (size_t) kVerifyWindow * 256u * sizeof(uint32_t)));
+                NCCK(cudaMemset(w.d_nuc_hist, 0, (size_t) kNucRows * 256u * sizeof(uint32_t)));
 #endif
             } else {
                 w.logits = w.take(di_idx == 0 ? (size_t) std::max<int>(kVerifyWindow, kStepBatchLogitRows) * hp.n_vocab : 1u);
@@ -26307,11 +26386,11 @@ class cuda_backend final : public backend {
             }
 #if !defined(MAYA_USE_SYCL)
             if (tp_ || di_idx == 0) {
-                NCCK(cudaHostAlloc(&d.h_nuc_max, (size_t) kVerifyWindow * sizeof(float), tp_mapped_flags));
-                NCCK(cudaHostAlloc(&d.h_nuc_nf, (size_t) kVerifyWindow * sizeof(uint32_t), tp_mapped_flags));
-                NCCK(cudaHostAlloc(&d.h_nuc_q40, (size_t) kVerifyWindow * sizeof(uint64_t), tp_mapped_flags));
-                NCCK(cudaHostAlloc(&d.h_nuc_cnt, (size_t) kVerifyWindow * sizeof(uint32_t), tp_mapped_flags));
-                NCCK(cudaHostAlloc(&d.h_nuc_cands, (size_t) kVerifyWindow * (size_t) kNucCandCap * sizeof(nc::top_logit),
+                NCCK(cudaHostAlloc(&d.h_nuc_max, (size_t) kNucRows * sizeof(float), tp_mapped_flags));
+                NCCK(cudaHostAlloc(&d.h_nuc_nf, (size_t) kNucRows * sizeof(uint32_t), tp_mapped_flags));
+                NCCK(cudaHostAlloc(&d.h_nuc_q40, (size_t) kNucRows * sizeof(uint64_t), tp_mapped_flags));
+                NCCK(cudaHostAlloc(&d.h_nuc_cnt, (size_t) kNucRows * sizeof(uint32_t), tp_mapped_flags));
+                NCCK(cudaHostAlloc(&d.h_nuc_cands, (size_t) kNucRows * (size_t) kNucCandCap * sizeof(nc::top_logit),
                                    tp_mapped_flags));
                 NCCK(cudaHostGetDevicePointer(&d.d_nuc_max, d.h_nuc_max, 0));
                 NCCK(cudaHostGetDevicePointer(&d.d_nuc_nf, d.h_nuc_nf, 0));
@@ -28831,7 +28910,7 @@ class cuda_backend final : public backend {
                 std::fprintf(stderr, "nemochonk: step_batch serial fallback (append loop): %s (B=%zu tp=%d)\n", why,
                              in.size(), tp_ ? 1 : 0);
             }
-            backend::step_batch(in);
+            step_serial(in);
         };
         if (env_flag("MAYA_NC_STEP_BATCH") != 1 || mtp_) {
             serial_fallback(mtp_ ? "MTP mode (step_batch unsupported)" : "MAYA_NC_STEP_BATCH!=1", 0);
@@ -28848,6 +28927,7 @@ class cuda_backend final : public backend {
             bs.token      = s.token;
             bs.logits_out = s.logits_out;
             bs.argmax_out = s.argmax_out;
+            bs.in = &s;
             bs.st = nullptr;  // resolved to the sequence's SeqGpu in the validation loop below
             slots.push_back(bs);
         }
@@ -29147,8 +29227,11 @@ class cuda_backend final : public backend {
                     *chunk[j].argmax_out = nf ? -2 : (best_i == 0x7fffffff ? -1 : best_i);
                 }
             } else {
+                // Rows the sampler can draw from their most likely tokens need no whole row on the host.
+                std::vector<uint8_t> have((size_t) B, 0);
+                extract_nucleus_slots(chunk, B, have);
                 for (int j = 0; j < B; ++j) {
-                    chunk[j].logits_out->resize((size_t) nv);
+                    if (!have[(size_t) j]) { chunk[j].logits_out->resize((size_t) nv); }
                 }
                 // Logits out (cont.): enqueue one async D2H per (device, slot) on that device's own stream
                 // (same stream order + disjoint vocab slices as the old per-(slot,device) blocking copies,
@@ -29159,6 +29242,7 @@ class cuda_backend final : public backend {
                     cudaSetDevice(d.runtime);
                     const TpShard & sh = d.sh;
                     for (int j = 0; j < B; ++j) {
+                        if (have[(size_t) j]) { continue; }
                         NCCK(cudaMemcpyAsync(chunk[j].logits_out->data() + (size_t) sh.v0,
                                              d.ws.logits + (size_t) j * (size_t) sh.v_n,
                                              (size_t) sh.v_n * sizeof(float), cudaMemcpyDeviceToHost, d.stream));
@@ -31003,6 +31087,7 @@ class cuda_backend final : public backend {
         int32_t                token = 0;
         std::vector<float> *   logits_out = nullptr;
         int32_t *              argmax_out = nullptr;
+        const step_input *     in = nullptr;  // the caller's entry (its nucleus request)
         int64_t                pos0 = 0;
     };
     // One validated span inside a packed prefill (see step_prefill_batch): n contiguous rows starting at row0
@@ -32624,6 +32709,7 @@ class cuda_backend final : public backend {
             cudaSetDevice(devs_[di].runtime);
             uint8_t * h_base = nullptr;
             void * d_base = nullptr;
+            const gpu_node_scope near_gpu(devs_[di].runtime);
             if (cudaHostAlloc(&h_base, dev_b, flags) != cudaSuccess || !h_base) {
                 cudaGetLastError();
                 break;
@@ -40134,8 +40220,9 @@ class cuda_backend final : public backend {
 
     void launch_indexer_topk(Workspace & w, const float * scores, int score_stride,
                              int n_vis_base, int t_base, int tb, int topk, int32_t * sel,
-                             const int64_t * d_p, cudaStream_t st, int P, bool pass0_fused) {
-        if (P <= 1 && !pass0_fused) {
+                             const int64_t * d_p, cudaStream_t st, int P, bool pass0_fused,
+                             const int64_t * d_pos_slots = nullptr) {
+        if (P <= 1 && !pass0_fused && d_pos_slots == nullptr) {
             indexer_topk_batched_kernel<<<dim3(1u, (unsigned) tb, 1u), 512, 0, st>>>(
                 scores, score_stride, n_vis_base, t_base, topk, sel, d_p);
             NCCK(cudaGetLastError());
@@ -40146,30 +40233,51 @@ class cuda_backend final : public backend {
         const dim3 g_1(1u, (unsigned) tb, 1u);
         if (!pass0_fused) {
             indexer_topk_hist_kernel<0><<<g_p, 256, 0, st>>>(
-                scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, d_p);
+                scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, d_p, d_pos_slots);
             NCCK(cudaGetLastError());
         }
         indexer_topk_select_kernel<0><<<g_1, 512, 0, st>>>(
-            n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, sel, d_p);
+            n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, sel, d_p, d_pos_slots);
         NCCK(cudaGetLastError());
         indexer_topk_hist_kernel<1><<<g_p, 256, 0, st>>>(
-            scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, d_p);
+            scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, d_p, d_pos_slots);
         NCCK(cudaGetLastError());
         indexer_topk_select_kernel<1><<<g_1, 512, 0, st>>>(
-            n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, sel, d_p);
+            n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, sel, d_p, d_pos_slots);
         NCCK(cudaGetLastError());
         indexer_topk_hist_kernel<2><<<g_p, 256, 0, st>>>(
-            scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, d_p);
+            scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, d_p, d_pos_slots);
         NCCK(cudaGetLastError());
         indexer_topk_select_kernel<2><<<g_1, 512, 0, st>>>(
-            n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, sel, d_p);
+            n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, sel, d_p, d_pos_slots);
         NCCK(cudaGetLastError());
         indexer_topk_count_kernel<<<g_p, 256, 0, st>>>(
-            scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_state, w.idx_topk_counts, d_p);
+            scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_state, w.idx_topk_counts, d_p, d_pos_slots);
         NCCK(cudaGetLastError());
         indexer_topk_scatter_kernel<<<g_p, 256, 0, st>>>(
-            scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_state, w.idx_topk_counts, sel, d_p);
+            scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_state, w.idx_topk_counts, sel, d_p, d_pos_slots);
         NCCK(cudaGetLastError());
+    }
+
+    // The top-k of B independent slots. One block per slot scans the whole context by itself (0.5 ms a layer at 77K,
+    // with 80 SMs idle), so the scan is split over the card like a single sequence's. Same picks in the same order.
+    void launch_topk_slots(Workspace & w, const BatchKvTab * tab_d, int B, cudaStream_t st) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        static const bool split = (env_flag("MAYA_NC_TOPK_SLOTS_SPLIT") != 0);
+        const int P = split ? pick_topk_splits(w, B, 0, /*use_d_pos0=*/true) : 1;
+        if (P > 1) {
+            const int64_t * d_pos = reinterpret_cast<const int64_t *>(
+                reinterpret_cast<const uint8_t *>(tab_d) + offsetof(BatchKvTab, pos));
+            launch_indexer_topk(w, w.scores_idx, w.idx_score_stride, 0, 0, B, (int) topk_, w.sel, nullptr, st, P,
+                                false, d_pos);
+            return;
+        }
+        indexer_topk_slots_kernel<<<B, 256, 0, st>>>(
+            w.scores_idx, w.idx_score_stride, tab_d, (int) topk_, w.sel);
+        NCCK(cudaGetLastError());
+#else
+        (void) w; (void) tab_d; (void) B; (void) st;
+#endif
     }
 
     void run_sparse_attn_core(SeqGpu::KvSt & kv, Workspace & w, int H_loc, int64_t pos0, int T,
@@ -42649,9 +42757,7 @@ class cuda_backend final : public backend {
             indexer_scores_slots_kernel<<<dim3((unsigned) idx_blocks, (unsigned) B, 1u), 256, 0, st>>>(
                 w.idx_q, w.idx_w, tab_d, w.scores_idx, w.idx_score_stride, (int) Ih_, (int) Id_, idx_mode);
             NCCK(cudaGetLastError());
-            indexer_topk_slots_kernel<<<B, 256, 0, st>>>(
-                w.scores_idx, w.idx_score_stride, tab_d, (int) topk_, w.sel);
-            NCCK(cudaGetLastError());
+            launch_topk_slots(w, tab_d, B, st);
             if (seal4_slots) {
                 int n_splits = (B >= 16) ? 1 : 8;
                 while (n_splits > 1 &&
@@ -43137,9 +43243,7 @@ class cuda_backend final : public backend {
             indexer_scores_slots_kernel<<<dim3((unsigned) idx_blocks, (unsigned) B, 1u), 256, 0, st>>>(
                 w.idx_q, w.idx_w, tab_d, w.scores_idx, w.idx_score_stride, (int) Ih_, (int) Id_, idx_mode);
             NCCK(cudaGetLastError());
-            indexer_topk_slots_kernel<<<B, 256, 0, st>>>(
-                w.scores_idx, w.idx_score_stride, tab_d, (int) topk_, w.sel);
-            NCCK(cudaGetLastError());
+            launch_topk_slots(w, tab_d, B, st);
             if (seal4_slots) {
                 int n_splits = (B >= 16) ? 1 : 8;
                 while (n_splits > 1 &&
@@ -45050,6 +45154,142 @@ class cuda_backend final : public backend {
                 w.d_q40_sum + r, w.d_nuc_cnt + r, d.d_nuc_q40 + r, d.d_nuc_cnt + r);
         }
         NCCK(cudaGetLastError());
+#endif
+    }
+
+    // One sequence at a time (a batch of one, or a setting the batched step does not cover).
+    void step_serial(const std::vector<step_input> & in) {
+        for (const step_input & s : in) {
+            if (s.seq < 0 || s.logits_out == nullptr) { continue; }
+            seq_input one;
+            one.n      = 1;
+            one.tokens = &s.token;
+            append_options ao;
+            ao.logits     = logits_mode::last;
+            ao.logits_out = s.logits_out;
+            ao.cvec       = s.cvec;
+            ao.ablate     = s.ablate;
+            std::vector<top_nucleus> nuc;
+            if (s.nucleus_out != nullptr && nucleus_slots_on()) {
+                ao.want_nucleus  = true;
+                ao.nucleus_out   = &nuc;
+                ao.nucleus_top_k = s.nucleus_top_k;
+                ao.nucleus_top_p = s.nucleus_top_p;
+                ao.nucleus_min_p = s.nucleus_min_p;
+                s.logits_out->clear();
+            }
+            append(s.seq, one, ao);
+            if (nuc.size() == 1u) { *s.nucleus_out = nuc[0]; }
+        }
+    }
+
+    static bool nucleus_slots_on() {
+        static const bool on = (env_flag("MAYA_NC_STEP_NUCLEUS") != 0);
+        return on;
+    }
+
+    // The most likely tokens of the batched step's rows, from the logits still on the cards (TP: each holds a slice
+    // of the vocabulary). have[j] = 1: row j's caller got its top_nucleus (or argmax) and needs no whole row. A row
+    // with a non-finite value, or one whose cut reaches past top_nucleus::kMax tokens, stays 0 and is copied whole.
+    void extract_nucleus_slots(const BatchSlot * chunk, int B, std::vector<uint8_t> & have) {
+#if defined(MAYA_USE_SYCL)
+        (void) chunk; (void) B; (void) have;
+#else
+        if (!tp_ || !nucleus_slots_on()) { return; }
+        bool any = false;
+        for (int j = 0; j < B; ++j) { any = any || chunk[j].in->nucleus_out != nullptr; }
+        if (!any) { return; }
+        for (int r0 = 0; r0 < B; r0 += kNucRows) {
+            const int  n = std::min(kNucRows, B - r0);
+            const dim3 g_p((unsigned) kNucParts, (unsigned) n, 1u), g_1(1u, (unsigned) n, 1u);
+            auto sync_all = [&] {
+                for (int di = 0; di < tp_n_; ++di) {
+                    cudaSetDevice(devs_[(size_t) di].runtime);
+                    NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
+                }
+            };
+            for (int di = 0; di < tp_n_; ++di) {
+                DevCtx &           d = devs_[(size_t) di];
+                Workspace &        w = d.ws;
+                const cudaStream_t st = d.stream;
+                const int          nv_loc = (int) d.sh.v_n;
+                const float *      rows = w.logits + (size_t) r0 * (size_t) nv_loc;
+                cudaSetDevice(d.runtime);
+                NCCK(cudaMemsetAsync(w.d_nf, 0, (size_t) n * sizeof(uint32_t), st));
+                logits_nf_max_part_kernel<<<g_p, 256, 0, st>>>(rows, nv_loc, w.part_max, w.d_nf);
+                logits_nf_max_reduce_kernel<<<g_1, 1, 0, st>>>(w.part_max, kNucParts, w.d_nf, d.d_nuc_max, d.d_nuc_nf);
+                NCCK(cudaGetLastError());
+            }
+            sync_all();
+            float lmax[kNucRows];
+            for (int r = 0; r < n; ++r) {
+                float mx = -3.402823466e+38f;
+                bool  ok = true;
+                for (int di = 0; di < tp_n_; ++di) {
+                    const DevCtx & d = devs_[(size_t) di];
+                    ok = ok && d.h_nuc_nf[r] == 0u && std::isfinite(d.h_nuc_max[r]);
+                    mx = std::max(mx, d.h_nuc_max[r]);
+                }
+                lmax[r] = ok ? mx : std::numeric_limits<float>::quiet_NaN();  // the kernels below skip the row
+            }
+            for (int di = 0; di < tp_n_; ++di) {
+                DevCtx &           d = devs_[(size_t) di];
+                Workspace &        w = d.ws;
+                const cudaStream_t st = d.stream;
+                const int          nv_loc = (int) d.sh.v_n;
+                const float *      rows = w.logits + (size_t) r0 * (size_t) nv_loc;
+                cudaSetDevice(d.runtime);
+                NCCK(cudaMemcpyAsync(w.d_nuc_lmax, lmax, (size_t) n * sizeof(float), cudaMemcpyHostToDevice, st));
+                NCCK(cudaMemsetAsync(w.d_q40_sum, 0, (size_t) n * sizeof(unsigned long long), st));
+                logits_q40_hist_kernel<<<g_p, 256, 0, st>>>(rows, nv_loc, 0.0f, w.d_q40_sum, w.d_nuc_hist, w.d_nuc_lmax);
+                logits_hist_thresh_kernel<<<g_1, 1, 0, st>>>(w.d_nuc_hist, top_nucleus::kMax, w.d_nuc_thresh, w.d_nuc_cnt);
+                logits_q40_collect_kernel<<<g_p, 256, 0, st>>>(rows, nv_loc, (int) d.sh.v0, 0.0f, w.d_nuc_thresh,
+                                                               d.d_nuc_cands, w.d_nuc_cnt, w.d_nuc_lmax);
+                logits_q40_copy_meta_kernel<<<g_1, 1, 0, st>>>(w.d_q40_sum, w.d_nuc_cnt, d.d_nuc_q40, d.d_nuc_cnt);
+                NCCK(cudaGetLastError());
+            }
+            sync_all();
+            std::vector<top_logit> merged;
+            for (int r = 0; r < n; ++r) {
+                const BatchSlot & bs = chunk[r0 + r];
+                if (!std::isfinite(lmax[r]) || (bs.in->nucleus_out == nullptr && bs.argmax_out == nullptr)) { continue; }
+                uint64_t total1 = 0ull;
+                bool     fits = true;
+                merged.clear();
+                for (int di = 0; di < tp_n_; ++di) {
+                    const DevCtx & d   = devs_[(size_t) di];
+                    const uint32_t cnt = d.h_nuc_cnt[r];
+                    if (cnt > (uint32_t) kNucCandCap) { fits = false; break; }
+                    total1 += d.h_nuc_q40[r];
+                    const top_logit * base = d.h_nuc_cands + (size_t) r * (size_t) kNucCandCap;
+                    merged.insert(merged.end(), base, base + cnt);
+                }
+                const int keep = std::min<int>((int) merged.size(), top_nucleus::kMax);
+                if (!fits || keep <= 0 || total1 == 0ull) { continue; }
+                std::partial_sort(merged.begin(), merged.begin() + keep, merged.end(),
+                                  [](const top_logit & a, const top_logit & b) {
+                                      return a.v > b.v || (a.v == b.v && a.id < b.id);
+                                  });
+                if (bs.argmax_out != nullptr) {
+                    *bs.argmax_out = merged[0].id;
+                    have[(size_t) (r0 + r)] = 1;
+                    continue;
+                }
+                top_nucleus tn;
+                tn.lmax   = lmax[r];
+                tn.total1 = total1;
+                tn.n      = keep;
+                tn.ok     = true;
+                std::copy(merged.begin(), merged.begin() + keep, tn.top);
+                if (!sampler::nucleus_covers(tn, bs.in->nucleus_top_k, bs.in->nucleus_top_p, bs.in->nucleus_min_p,
+                                             (int32_t) m_.hp.n_vocab)) {
+                    continue;
+                }
+                *bs.in->nucleus_out = tn;
+                bs.logits_out->clear();
+                have[(size_t) (r0 + r)] = 1;
+            }
+        }
 #endif
     }
 
