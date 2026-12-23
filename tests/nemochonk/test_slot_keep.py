@@ -22,6 +22,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -49,14 +50,26 @@ class ServeClient:
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, env=env,
         )
-        assert self.p.stdin is not None and self.p.stdout is not None
+        assert self.p.stdin is not None and self.p.stdout is not None and self.p.stderr is not None
+        # Drain stderr continuously so long multi-turn runs cannot block on Windows' 4 KiB pipe buffer.
+        self._stderr_chunks: list[str] = []
+        self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+        self._stderr_thread.start()
         while True:
             line = self.p.stdout.readline()
             if not line:
-                err = self.p.stderr.read() if self.p.stderr else ""
-                raise RuntimeError(f"maya-nemochonk exited before READY:\n{err}")
+                raise RuntimeError(f"maya-nemochonk exited before READY:\n{self._collect_stderr()}")
             if line.startswith("READY "):
                 break
+
+    def _drain_stderr(self) -> None:
+        assert self.p.stderr is not None
+        for chunk in iter(lambda: self.p.stderr.read(4096), ""):
+            self._stderr_chunks.append(chunk)
+
+    def _collect_stderr(self) -> str:
+        self._stderr_thread.join(timeout=5)
+        return "".join(self._stderr_chunks)
 
     def gen(self, ids: list[int], max_new: int = 6) -> tuple[list[int], int, float]:
         assert self.p.stdin is not None and self.p.stdout is not None
@@ -69,8 +82,7 @@ class ServeClient:
         while True:
             out = self.p.stdout.readline()
             if not out:
-                err = self.p.stderr.read() if self.p.stderr else ""
-                raise RuntimeError(f"maya-nemochonk EOF during GEN:\n{err}")
+                raise RuntimeError(f"maya-nemochonk EOF during GEN:\n{self._collect_stderr()}")
             if out.startswith("T "):
                 toks.append(int(out.split()[1]))
             elif out.startswith("ERR "):
@@ -91,7 +103,7 @@ class ServeClient:
         while True:
             out = self.p.stdout.readline()
             if not out:
-                raise RuntimeError(f"maya-nemochonk EOF during GEN:\n{self.p.stderr.read()}")
+                raise RuntimeError(f"maya-nemochonk EOF during GEN:\n{self._collect_stderr()}")
             f = out.split()
             if f[0] == "T" and int(f[1]) == rid:
                 toks.append(int(f[2]))
@@ -103,10 +115,13 @@ class ServeClient:
     def quit_and_read_stderr(self) -> str:
         assert self.p.stdin is not None and self.p.stderr is not None
         if self.p.poll() is None:
-            self.p.stdin.write("QUIT\n")
-            self.p.stdin.flush()
+            try:
+                self.p.stdin.write("QUIT\n")
+                self.p.stdin.flush()
+            except OSError:
+                pass
             self.p.wait(timeout=30)
-        return self.p.stderr.read()
+        return self._collect_stderr()
 
 
 def run_case(exe: str, gguf: pathlib.Path, backend: str, label: str, kv: str, drafting: str,
