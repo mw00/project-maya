@@ -271,7 +271,7 @@ DEVICE_TABLE = re.compile(r"^__device__[ \t]+(?:__align__[ \t]*\((\d+)\)[ \t]*)?
 
 # kernel-folder conditions that stay AMD's (whole AMD kernels and AMD API calls behind a plain MAYA_USE_HIP): by line,
 # checked to be such a condition - a source that moved stops the pass instead of changing what Intel compiles
-KEEP_AMD = {"src/kernels/cuda/glm_batch.cu": (384, 2102, 3026, 3037, 3452), "src/kernels/cuda/glmd_batch.cu": (1691, 1883),
+KEEP_AMD = {"src/kernels/cuda/glm_batch.cu": (910, 3492, 4446, 4481, 5022), "src/kernels/cuda/glmd_batch.cu": (1691, 1883),
             "src/kernels/cuda/glmd_dec.cu": (271,), "src/kernels/cuda/glmd_volta_idx.cu": (23,),
             "src/kernels/cuda/glm_fast.cu": (12, 42, 1468, 2336, 4734, 4883, 5196, 5225, 5685, 5701, 5721, 5754, 5774, 5802,
                                              5812, 5841, 5862, 5891, 6710, 6917, 7255, 7271, 7345, 7674, 8180,
@@ -358,12 +358,12 @@ LINE_PATCH = {
     ),
     "src/kernels/cuda/exl3.cu": (   # (AMD's empty register pins keeping dot4_acc_exact's order: Intel's build never
                                     #  reorders float sums - -fp-model=precise, no contraction - so nothing to pin)
-        (600, 'asm volatile("" : "+v"(p));', "    ;", True),
-        (602, 'asm volatile("" : "+v"(p));', "    ;", True),
-        (604, 'asm volatile("" : "+v"(p));', "    ;", True),
-        (606, 'asm volatile("" : "+v"(p));', "    ;", True),
+        (629, 'asm volatile("" : "+v"(p));', "    ;", True),
+        (631, 'asm volatile("" : "+v"(p));', "    ;", True),
+        (633, 'asm volatile("" : "+v"(p));', "    ;", True),
+        (635, 'asm volatile("" : "+v"(p));', "    ;", True),
         # (maya-ds4's EXL3 window: its wait for the host's answer - host_wait, as above)
-        (4868, "win_wait_kernel<<<1, 32, 0, s>>>(a.wait_ptr, a.wait_val);",
+        (6446, "win_wait_kernel<<<1, 32, 0, s>>>(a.wait_ptr, a.wait_val);",
          "::maya::sycl_compat::ds4::host_wait(s, a.wait_ptr, a.wait_val);"),
     ),
     "src/ds4/ds4_gguf.cu": (   # (the tensor-core Q8 GEMV's launches: a template call in the bytes argument, in
@@ -391,14 +391,14 @@ LINE_PATCH = {
         (44, "#ifndef MAYA_PREFILL_MMQ", "#if 0   // (Intel: src/platform/sycl_glm_prompt_q8.cpp)", True),
     ),
     "src/core/glm_prefill.cu": (   # (the setup's "not built" exit: the Intel build has its own products)
-        (1331, "if (!mmq::built()) {", "if (false) {"),
+        (1613, "if (!mmq::built()) {", "if (false) {"),
         # (--prefill auto: the largest chunk that keeps the minimum prestage slots, as glm-dsa on one GPU - not the
         # largest beside a whole prestage ring; maya_glm_sycl.h, big_chunk)
-        (1562, "if (g_.arch == GlmArch::GlmDsa && n_parts_ == 1 && !ring_set && ring_max > kPreMinSlots)",
+        (1846, "if (g_.arch == GlmArch::GlmDsa && n_parts_ == 1 && !ring_set && ring_max > kPreMinSlots)",
          "if ((g_.arch == GlmArch::GlmDsa || maya::sycl_compat::glm::big_chunk()) && n_parts_ == 1 && !ring_set && "
          "ring_max > kPreMinSlots)"),
         # (the prompt path's CPU lane: off on Linux unless asked - maya_glm_sycl.h, prefill_cpu_on)
-        (3086, "return v == nullptr || std::atoi(v) != 0;", "return maya::sycl_compat::glm::prefill_cpu_on(v);"),
+        (3719, "return v == nullptr || std::atoi(v) != 0;", "return maya::sycl_compat::glm::prefill_cpu_on(v);"),
     ),
     "src/core/glm_prefill_dsa.cu": (   # (the tile products' checks and their clamp: none on Intel)
         (202, "#if defined(MAYA_USE_HIP)", "#if defined(MAYA_GPU_PORTABLE)"),
@@ -411,7 +411,7 @@ LINE_PATCH = {
          "else idx_score_kernel<false><<<blocks, kScoreThreads, smem, (cudaStream_t) stream>>>(a);"),
     ),
     "src/kernels/cuda/glm_batch.cu": (   # (the prompt attention in an Intel shape, the same sums: sycl_glm_prompt_attn.cpp)
-        (3448, "mla_attn_kernel<<<grid, 256, kF32Smem, s>>>(",
+        (4960, "mla_attn_kernel<<<grid, 256, kF32Smem, s>>>(",
          "if (maya::sycl_compat::glm::prompt_attn(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, T, ctx, s, lat_q8)) "
          "return; mla_attn_kernel<<<grid, 256, kF32Smem, s>>>("),
     ),
@@ -489,7 +489,7 @@ _DS4_AMD = {"src/ds4/ds4_kernels.cu": (2157, 7374, 7736, 8164, 8188, 8385),
             # (the EXL3 kernels maya-ds4 runs: AMD's byte-sum / permute / funnel-shift builtins, its packed 16-bit
             #  multiplies, its address-space cast, its gfx11 prompt kernels - Intel takes CUDA's plain forms there and
             #  AMD's portable kernels everywhere else, its per-arch choices answered "not that arch": maya_ds4_sycl.h)
-            "src/kernels/cuda/exl3.cu": (95, 106, 132, 168, 187, 469, 3532, 4973, 5001),
+            "src/kernels/cuda/exl3.cu": (101, 112, 138, 174, 193, 498, 4734, 6551, 6579),
             "src/ds4/ds4_gguf.cu": (1367, 1507),
             "src/ds4/ds4_model.cu": (2482, 3253, 5556, 5688, 5721, 5735, 5828, 7775, 7960, 8820, 8860, 8919, 8952,
                                      10428, 12745, 21854, 26423, 26497, 27449, 27538, 32133)}
