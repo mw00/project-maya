@@ -131,7 +131,7 @@ struct MoeArgs {
     float limit = 0.0f;   // 0: no clamp
 };
 void moe_gate_up(const MoeArgs& a, const float* x, float* h, cudaStream_t s);
-void moe_down(const MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s);
+void moe_down(const MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s, cudaEvent_t sh_ready = nullptr);
 
 /// A verify window's routed experts, each distinct expert read once for all the tokens it serves (after exllamav3's
 /// fused MoE, which runs the slots that picked one expert as the rows of one tile): T tokens' plans [T][8] grouped by
@@ -204,6 +204,10 @@ struct SetArgs {
     // Optional pre-rotated h16 handoff (CUDA TC set_gate_up + set_down, K2 <= 8): set_gate_up applies down's suh[2]
     // and had128 once in its epilogue so set_down skips load_suh4 + had128 across all D/128 output column blocks.
     bool pre_rot_down = false;
+    const int* h_bounds = nullptr;   // optional host mirror of bounds[0..n_exp] for compact TC tile worklist
+    uint16_t* gu_x0 = nullptr;       // optional scratch [nrows * n_embd] FP16 pre-rotated x*suh0
+    uint16_t* gu_x1 = nullptr;       // optional scratch [nrows * n_embd] FP16 pre-rotated x*suh1
+    const uint16_t* x16 = nullptr;   // optional FP16 input rows [T * ldx] (2x less gather BW than F32 x)
 };
 /// h[local row] = FP16 clamped swiglu of gate and up over x[row_idx[local row]] (F32 rows, ldx floats apart).
 void set_gate_up(const SetArgs& a, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh, cudaStream_t s);
@@ -222,14 +226,26 @@ void reconstruct_inner_rows(const Mat& m, uint16_t* dst, cudaStream_t s);
 /// floats a row): an EXL3 matrix's rotated input rows, as the decode kernels rotate theirs.
 void rows_rot_f16(const float* x, int ldx, const int* idx, int nrows, int ncols, const uint16_t* suh, uint16_t* out,
                   cudaStream_t s);
+/// Same rotation as rows_rot_f16, reading contiguous/strided FP16 rows (ldx halves a row).
+void rows_rot_f16_from_f16(const uint16_t* x16, int ldx, int nrows, int ncols, const uint16_t* suh, uint16_t* out,
+                           cudaStream_t s);
 /// Pair of rotated input rows (gate & up) reading each scattered x[idx[r]] once.
 void rows_rot_f16_pair(const float* x, int ldx, const int* idx, int nrows, int ncols, const uint16_t* suh0,
                        const uint16_t* suh1, uint16_t* out0, uint16_t* out1, cudaStream_t s);
 /// Fused rows_rot_out(gate) + rows_rot_out(up) + clamped SwiGLU + rows_rot_f16(down) in one warp-per-128-cols pass.
 void rows_rot_swiglu_rot_f16(const float* gu, int ldg, int nrows, int nff, const uint16_t* sv_g, const uint16_t* sv_u,
                              const uint16_t* su_d, float limit, uint16_t* h16, cudaStream_t s);
+void rows_rot_swiglu_rot_f16_from_f16(const uint16_t* gu16, int ldg, int nrows, int nff, const uint16_t* sv_g,
+                                      const uint16_t* sv_u, const uint16_t* su_d, float limit, uint16_t* h16,
+                                      cudaStream_t s);
+void rows_rot_swiglu_rot_f16_2buf(const uint16_t* g16, const uint16_t* u16, int nrows, int nff,
+                                  const uint16_t* sv_g, const uint16_t* sv_u, const uint16_t* su_d, float limit,
+                                  uint16_t* h16, cudaStream_t s);
 /// y[r][c] = H(y_r)[c] * svh[c] in place for r < nrows, c < ncols (each 128 values one block; ldy floats a row).
 void rows_rot_out(float* y, int ldy, int nrows, int ncols, const uint16_t* svh, cudaStream_t s);
+/// Same rotation as rows_rot_out, reading FP16 y16 (ld16 halves/row) and writing FP32 y (ldy floats/row).
+void rows_rot_out_f16_to_f32(const uint16_t* y16, int ld16, float* y, int ldy, int nrows, int ncols,
+                             const uint16_t* svh, cudaStream_t s);
 /// The decoded W' alone, row-major [k][n] F16 bits (tests).
 void reconstruct_inner(const Mat& m, uint16_t* dst, cudaStream_t s);
 

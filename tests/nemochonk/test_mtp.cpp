@@ -170,10 +170,16 @@ int main(int argc, char ** argv) {
     }
     nc::model_load_options opt;
     std::string dump_row;
+    bool expect_dedup    = false;
+    bool expect_distinct = false;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--dump-row" && i + 1 < argc) {
             dump_row = argv[++i];
+        } else if (arg == "--expect-dedup") {
+            expect_dedup = true;
+        } else if (arg == "--expect-distinct") {
+            expect_distinct = true;
         } else if (opt.mtp_path.empty()) {
             opt.mtp_path = arg;
         }
@@ -182,6 +188,14 @@ int main(int argc, char ** argv) {
     std::unique_ptr<nc::model> m = nc::model::load(argv[1], opt);
     if (!m->has_mtp()) {
         std::cerr << "model has no MTP\n";
+        return 1;
+    }
+    if (expect_dedup && (m->mtp_token_embd != m->token_embd || m->mtp_output != m->output)) {
+        std::cerr << "expected identical sidecar token_embd/output to deduplicate to trunk tensors (#2052)\n";
+        return 1;
+    }
+    if (expect_distinct && (m->mtp_token_embd == m->token_embd || m->mtp_output != m->output)) {
+        std::cerr << "expected perturbed sidecar token_embd to stay distinct while identical output deduplicates (#2052)\n";
         return 1;
     }
 

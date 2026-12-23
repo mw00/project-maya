@@ -2107,7 +2107,8 @@
     "setting:MAYA_ENGINE_STALL_S",
     "setting:MAYA_ENGINE_QUIT_S",
     "setting:MAYA_ENGINE_WRAP_S",
-    "setting:MAYA_FAIR_SLICE_S"
+    "setting:MAYA_FAIR_SLICE_S",
+    "setting:MAYA_START_TIMEOUT_S"
    ],
    "status": "done",
    "qwen4moe": [
@@ -2421,6 +2422,7 @@
     "branch:serve/server.py:*.__init__",
     "branch:serve/server.py:*.set_context",
     "branch:serve/server.py:Service._save_context",
+    "branch:serve/server.py:Service.metrics",
     "branch:serve/server.py:child_env"
    ],
    "status": "partial: set_context rewrites --max-context, the flag a Qwen4 config carries, so a context change restarts the engine with it, and the dashboard's reload is tested with a fake engine (serve/test_qwen4moe_restart.py); child_env passes no Qwen4 measured files yet and there is no hot file to read: 3B (serve/server.py: child_env with the measured files of 3A's calibration, ctx)",

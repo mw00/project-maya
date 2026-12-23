@@ -21,6 +21,29 @@ export function status(plain = false) {
   if (S.updateWatch) return {tone: "info", text: "Updating"};
   if (S.reload) return {tone: "info", text: "Reloading"};
   if (!m) return {tone: "muted", text: "Connecting…"};
+  // the requests themselves (live.requests: the server's per-request bars): writing, reading, or only waiting - counted
+  // from them, not from the single status that follows the latest request and switches between them (--parallel)
+  const rows = Array.isArray(live.requests) ? live.requests : null;
+  if (rows && rows.length) {
+    const writing = rows.filter((r) => r.state === "generating").length;
+    const reading = rows.filter((r) => r.state === "reading").length;
+    const liveN = writing + reading;                   // (holding the engine: the queued ones are counted below)
+    const queue = live.queued > 0 && !plain ? ` · ${fmt(live.queued)} queued` : "";
+    if (liveN > 0) {
+      if (writing) {
+        const rate = live.tok_s != null ? live.tok_s
+          : rows.reduce((s, r) => s + (r.state === "generating" ? r.tok_s || 0 : 0), 0);
+        return {tone: "accent", text: (rate && !plain ? `Writing · ${fmt(rate, 1)} tok/s` : "Writing")
+          + (liveN > 1 && !plain ? ` · ${liveN} at once` : "") + queue};
+      }
+      let pct = null;
+      if (!plain && reading === 1) {
+        const r = rows.find((x) => x.state === "reading");
+        if (r.prompt_total) pct = Math.round((100 * (r.prompt_read || 0)) / r.prompt_total);
+      }
+      return {tone: "info", text: (pct != null ? `Reading · ${pct}%` : "Reading") + queue};
+    }
+  }
   if (live.queued > 0) return {tone: "warn", text: `${live.queued} queued`};
   if (live.state === "reading") {
     const pct = live.prompt_total && !plain ? Math.round((100 * live.prompt_read) / live.prompt_total) : null;

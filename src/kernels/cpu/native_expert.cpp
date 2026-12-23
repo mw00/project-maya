@@ -69,6 +69,8 @@ bool rows_match_ggml(RowsFn fn, int type, std::initializer_list<int> nts = {2, 5
                 word = (word & 0x0fff) | (((d >> (4 * j)) & 15) << 12);
                 std::memcpy(&w[o + 48 + 2 * j], &word, sizeof word);
             }
+        } else if (t == GGML_TYPE_Q3_K) {
+            std::memcpy(&w[o + 108], &d, sizeof d);
         } else {
             std::memcpy(&w[o], &d, sizeof d);
         }

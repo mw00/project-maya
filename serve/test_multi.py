@@ -524,5 +524,85 @@ class AStoppedLongPrompt(unittest.TestCase):
         self.assertEqual(got, [500, 501, 502])
 
 
+class EchoTok:
+    """A tokenizer for fake_multi_engine's answers: a prompt id k comes back as k + 1000, which decodes to a letter."""
+    SPECIALS: list = []
+
+    def encode(self, text, parse_special=False, plain=()):
+        return [ord(c) - 97 for c in text if "a" <= c <= "z"]
+
+    def decode(self, ids, errors="replace"):
+        return "".join(chr(97 + (int(t) % 26)) for t in ids)
+
+
+class LiveRequests(unittest.TestCase):
+    """Every engine that answers several conversations at once (READY multi=<n>) speaks the one tagged protocol:
+    T / PP / DONE <rid> ... (GLM, DeepSeek, MiniMax, Inkling 2, Qwen4, NemoChonk - docs/qwen4moe/PROTOCOL.md 3.4,
+    serve/test_qwen4moe_multi.py).  Served through Service, /metrics' live.requests lists one entry per request: its
+    own state, its own prompt progress (its own PP lines, own_progress) and its own tokens - the Monitor draws a bar
+    each, where the single live fields switch between the requests when several answer at once (--parallel)."""
+
+    def test_one_row_per_request_through_the_multi_engine(self):
+        from serve.frontend import ChatTemplate
+        from serve.server import Service
+        os.environ["FAKE_MULTI_INTERLEAVE"] = "20"     # prompts read a piece at a time, a PP line each
+        try:
+            engine = StrataEngine(script_exe(FAKE), ["2"])
+        finally:
+            del os.environ["FAKE_MULTI_INTERLEAVE"]
+        tok = EchoTok()
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.fifo.set_capacity(engine.multi)
+        snaps, out = [], {}
+
+        def one(name, n):
+            out[name] = sum(1 for kind, _x in svc.run(list(range(n)), False, None, 300, {}, threading.Event())
+                            if kind == "done")
+
+        def watch(stop):
+            while not stop.is_set():
+                live = svc.metrics()["live"]
+                snaps.append((live, live.get("requests") or []))
+                time.sleep(0.005)
+
+        stop = threading.Event()
+        watcher = threading.Thread(target=watch, args=(stop,))
+        threads = [threading.Thread(target=one, args=item) for item in (("a", 1250), ("b", 3200))]
+        watcher.start()
+        [t.start() for t in threads]
+        [t.join(60) for t in threads]
+        stop.set()
+        watcher.join(5)
+        engine.close()
+        self.assertEqual(out, {"a": 1, "b": 1})
+        rows = [r for _l, rs in snaps for r in rs]
+        two = next(((l, rs) for l, rs in snaps if len(rs) >= 2), None)
+        self.assertIsNotNone(two, "never saw two requests in live.requests at once")
+        _l, rs = two
+        self.assertEqual({r["prompt_tokens"] for r in rs}, {1250, 3200})    # (each its own prompt)
+        self.assertEqual(len({r["id"] for r in rs}), 2)                    # (each its own key)
+        self.assertTrue({"reading", "generating"} <= {r["state"] for r in rows},
+                        {r["state"] for r in rows})
+        gen = [r for r in rows if r["state"] == "generating"]
+        self.assertTrue(gen, "no generating row was seen")
+        self.assertTrue(any(r["generated"] > 0 and r["tok_s"] is not None for r in gen))
+        for r in gen:
+            self.assertEqual(r["max_tokens"], 300)
+            self.assertGreaterEqual(r["generated"], 1)
+        reading = [r for r in rows if r["state"] == "reading" and r["prompt_read"] is not None]
+        self.assertTrue(reading, "no per-request prompt progress (own PP lines) reached live.requests")
+        for r in reading:                                                    # its own read, never the other's
+            self.assertEqual(r["prompt_total"], r["prompt_tokens"], r)
+            self.assertLessEqual(r["prompt_read"], r["prompt_total"])
+        for r in rows:                                                       # a reading one not read yet: no figures
+            if r["state"] == "reading" and r["prompt_read"] is None:
+                self.assertIsNone(r["prompt_total"], r)
+        self.assertTrue(any(l["state"] == "reading" for l, _rs in snaps))     # the single status: reading, generating
+        self.assertTrue(any(l["state"] == "generating" for l, _rs in snaps))
+        after = svc.metrics()["live"]
+        self.assertEqual(after["requests"], [])
+        self.assertEqual((after["state"], svc.live_requests), ("idle", []))
+
+
 if __name__ == "__main__":
     unittest.main()

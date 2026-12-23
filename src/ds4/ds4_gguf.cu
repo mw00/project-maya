@@ -1134,6 +1134,85 @@ __global__ void __launch_bounds__(128) mx_combine_kernel(const CombArgs a) {
                 a.sh_out != nullptr ? a.sh_out[(size_t) t * a.n_embd + r] : 0.0f);
 }
 
+// Vectorized float4 bit-exact mx_combine_kernel: 4x fewer blocks, shared plan_ptr/plan_w metadata,
+// and 128-bit coalesced reads of device partials and host-mapped CPU-lane partials.
+__global__ void __launch_bounds__(128) mx_combine_f4_kernel(const CombArgs a) {
+    pdl_wait();
+    pdl_trigger();
+    const int t = blockIdx.y;
+    const int r4 = blockIdx.x * 128 + threadIdx.x;
+    __shared__ int s_pm, s_cf;
+    __shared__ unsigned char s_has[8];
+    __shared__ float s_w[8];
+    if (threadIdx.x == 0) {
+        s_pm = a.cpu_pmask != nullptr ? a.cpu_pmask[t] : 0;
+        s_cf = a.cpu_flag != nullptr ? a.cpu_flag[t] : 0;
+    }
+    if (threadIdx.x < a.k) {
+        const int e = t * 8 + threadIdx.x;
+        s_has[threadIdx.x] = a.plan_ptr[e] != 0ull ? 1 : 0;
+        s_w[threadIdx.x] = a.plan_w[e];
+    }
+    __syncthreads();
+    const int n4 = a.n_embd >> 2;
+    if (r4 >= n4) return;
+    const int pm = s_pm;
+    const int k = a.k;
+    float mx = 0.0f, my = 0.0f, mz = 0.0f, mw = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (i >= k) break;
+        const float w = s_w[i];
+        float4 p;
+        if (s_has[i]) {
+            const int e = t * 8 + i;
+            p = ((const float4*) (a.part + (size_t) e * a.n_embd))[r4];
+        } else if ((pm >> i) & 1) {
+            const int e = t * 8 + i;
+            p = ((const float4*) (a.cpu_picks + (size_t) e * a.cpu_pick_stride))[r4];
+        } else {
+            p = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        mx = __fmaf_rn(w, p.x, mx);
+        my = __fmaf_rn(w, p.y, my);
+        mz = __fmaf_rn(w, p.z, mz);
+        mw = __fmaf_rn(w, p.w, mw);
+    }
+    if (s_cf) {
+        const float4 cp = ((const float4*) (a.cpu_part + (size_t) t * a.cpu_stride))[r4];
+        mx = __fadd_rn(mx, cp.x);
+        my = __fadd_rn(my, cp.y);
+        mz = __fadd_rn(mz, cp.z);
+        mw = __fadd_rn(mw, cp.w);
+    }
+    if (a.sh_out != nullptr) {
+        const float4 sh = ((const float4*) (a.sh_out + (size_t) t * a.n_embd))[r4];
+        mx = __fadd_rn(mx, sh.x);
+        my = __fadd_rn(my, sh.y);
+        mz = __fadd_rn(mz, sh.z);
+        mw = __fadd_rn(mw, sh.w);
+    } else {
+        mx = __fadd_rn(mx, 0.0f);
+        my = __fadd_rn(my, 0.0f);
+        mz = __fadd_rn(mz, 0.0f);
+        mw = __fadd_rn(mw, 0.0f);
+    }
+    ((float4*) (a.out + (size_t) t * a.out_stride))[r4] = make_float4(mx, my, mz, mw);
+}
+
+static inline void launch_mx_combine(const CombArgs& c, int T, cudaStream_t s) {
+    auto a16 = [](const void* p) { return p == nullptr || (((uintptr_t) p) & 15u) == 0u; };
+    const bool f4 = (c.k <= 8) && ((c.n_embd & 3) == 0) && ((c.out_stride & 3) == 0) &&
+                    ((c.cpu_stride & 3) == 0) && ((c.cpu_pick_stride & 3) == 0) &&
+                    a16(c.part) && a16(c.cpu_part) && a16(c.cpu_picks) && a16(c.sh_out) && a16(c.out);
+    if (f4) {
+        const int n4 = c.n_embd >> 2;
+        pdl_launch(mx_combine_f4_kernel, dim3((unsigned) ((n4 + 127) / 128), (unsigned) T), 128, 0, s, c);
+    } else {
+        pdl_launch(mx_combine_kernel, dim3((unsigned) ((c.n_embd + 127) / 128), (unsigned) T), 128, 0, s, c);
+    }
+}
+
 __global__ void mx_wait_kernel(const unsigned* p, unsigned v) {
     pdl_wait();
     if (threadIdx.x != 0) return;
@@ -1541,10 +1620,19 @@ Scratch* scratch(cudaStream_t s) {
     Scratch sc;
     const size_t nx = (size_t) kMaxEnt * kMaxEmbd, nh = (size_t) kMaxEnt * 8 * kMaxEmbd,
                  nm = (size_t) x3::kMaxMvJobs * x3::kMaxMvCols * kMaxQK;
-    if (cudaMalloc(&sc.part, (size_t) 8 * kMaxEmbd * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&sc.xq, nx) != cudaSuccess || cudaMalloc(&sc.xd, nx / 32 * 4) != cudaSuccess ||
-        cudaMalloc(&sc.hq, nh) != cudaSuccess || cudaMalloc(&sc.hd, nh / 32 * 4) != cudaSuccess ||
-        cudaMalloc(&sc.mq, nm) != cudaSuccess || cudaMalloc(&sc.md, nm / 32 * 4) != cudaSuccess) {
+    // (each on its own: a chain left the ones that had succeeded allocated, and the failure is not
+    //  cached - every later call allocated a fresh set beside them, faster and faster into OOM)
+    const auto alloc = [](auto* p, size_t bytes) { return cudaMalloc((void**) p, bytes) == cudaSuccess; };
+    bool ok = alloc(&sc.part, (size_t) 8 * kMaxEmbd * sizeof(float));
+    if (ok) ok = alloc(&sc.xq, nx);
+    if (ok) ok = alloc(&sc.xd, nx / 32 * 4);
+    if (ok) ok = alloc(&sc.hq, nh);
+    if (ok) ok = alloc(&sc.hd, nh / 32 * 4);
+    if (ok) ok = alloc(&sc.mq, nm);
+    if (ok) ok = alloc(&sc.md, nm / 32 * 4);
+    if (!ok) {
+        cudaFree(sc.part); cudaFree(sc.xq); cudaFree(sc.xd); cudaFree(sc.hq);
+        cudaFree(sc.hd); cudaFree(sc.mq); cudaFree(sc.md);   // (cudaFree of nullptr is a no-op)
         fail("scratch: cudaMalloc failed");
         return nullptr;
     }
@@ -1552,7 +1640,10 @@ Scratch* scratch(cudaStream_t s) {
 }
 
 bool mx_geometry(const char* who, int k, int n_embd, int n_ff) {
-    if (k < 1 || k > 8 || n_embd % BN != 0 || n_ff % BN != 0 || n_embd > kMaxEmbd || n_ff % kMxBlock != 0) {
+    // (n_ff too: the win path's hq/hd scratch is kMaxEnt x kMaxEmbd, and win_experts writes T*8 rows
+    //  of n_ff bytes into it - an n_ff above kMaxEmbd wrote past the buffer into its neighbours)
+    if (k < 1 || k > 8 || n_embd % BN != 0 || n_ff % BN != 0 || n_embd > kMaxEmbd || n_ff > kMaxEmbd ||
+        n_ff % kMxBlock != 0) {
         std::fprintf(stderr, "ds4 gguf %s: geometry not covered (k %d n_embd %d n_ff %d)\n", who, k, n_embd, n_ff);
         g_errors.fetch_add(1, std::memory_order_relaxed);
         return false;
@@ -2105,9 +2196,85 @@ struct GateUpK {
         else pdl_launch(mx_gate_up_kernel<NE, false>, grid, kThreads, 0, s, m);
     }
 };
+// 2-rows-per-warp variant of mx_down_kernel: loads hq/hd once per row pair, bit-exact 32-lane warp_sum order
+template <int NE, bool ST>
+__global__ void __launch_bounds__(kThreads) mx_down_rows2_kernel(const MxArgs a) {
+    pdl_wait();
+    pdl_trigger();
+    __shared__ __align__(16) uint32_t stage[kWarps][2][32 * kMxBytes / 4];
+    __shared__ int es[NE];
+    const uint8_t* blob;
+    int m0, m1;
+    if (!mx_group(a, blockIdx.y, blob, m0, m1)) return;
+    const int wp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * kWarps + wp) * 2;
+    const int row1 = row0 + 1;
+    const size_t rb = mx_row_bytes(a.n_ff);
+    const uint8_t* d0 = blob + a.tr[2] + (size_t) row0 * rb;
+    const uint8_t* d1 = d0 + rb;
+    const int nb = a.n_ff / kMxBlock;
+    for (int mm = m0; mm < m1; mm += NE) {
+        const int ne = min(NE, m1 - mm);
+        __syncthreads();
+        if ((int) threadIdx.x < ne) es[threadIdx.x] = a.grp_ptr != nullptr ? a.grp_ent[mm + threadIdx.x] : mm + threadIdx.x;
+        __syncthreads();
+        if (row0 >= a.n_embd) continue;
+        const bool has1 = row1 < a.n_embd;
+        float ad0[NE], ad1[NE];
+#pragma unroll
+        for (int i = 0; i < NE; ++i) ad0[i] = ad1[i] = 0.0f;
+        Fetch<kMxBytes> F0, F1;
+        if (ST) {
+            F0.load(d0, 0, min(32, nb));
+            if (has1) F1.load(d1, 0, min(32, nb));
+        }
+        for (int b0 = 0; b0 < nb; b0 += 32) {
+            const int nbk = min(32, nb - b0), b = b0 + lane;
+            if (ST) {
+                F0.store(stage[wp][0]);
+                if (has1) F1.store(stage[wp][1]);
+                if (b0 + 32 < nb) {
+                    F0.load(d0, b0 + 32, min(32, nb - b0 - 32));
+                    if (has1) F1.load(d1, b0 + 32, min(32, nb - b0 - 32));
+                }
+            }
+            if (lane >= nbk) continue;
+            uint4 q0, q1;
+            const float dd0 = e8m0_half(ST ? mx_words_s(stage[wp][0], lane, q0) : mx_words_g(d0 + (size_t) b * kMxBytes, q0));
+            const float dd1 = has1 ? e8m0_half(ST ? mx_words_s(stage[wp][1], lane, q1) : mx_words_g(d1 + (size_t) b * kMxBytes, q1)) : 0.0f;
+#pragma unroll
+            for (int i = 0; i < NE; ++i)
+                if (i < ne) {
+                    const int4* hp = (const int4*) (a.hq + (size_t) es[i] * a.n_ff + (size_t) b * kMxBlock);
+                    const int4 ha = hp[0], hb = hp[1];
+                    const float hdv = a.hd[(size_t) es[i] * nb + b];
+                    ad0[i] = fmaf(dd0 * hdv, (float) mx_dot(q0, ha, hb), ad0[i]);
+                    if (has1) ad1[i] = fmaf(dd1 * hdv, (float) mx_dot(q1, ha, hb), ad1[i]);
+                }
+        }
+#pragma unroll
+        for (int i = 0; i < NE; ++i)
+            if (i < ne) {
+                const float v0 = warp_sum(ad0[i]);
+                const float v1 = has1 ? warp_sum(ad1[i]) : 0.0f;
+                if (lane == 0) {
+                    a.part[(size_t) es[i] * a.n_embd + row0] = v0;
+                    if (has1) a.part[(size_t) es[i] * a.n_embd + row1] = v1;
+                }
+            }
+    }
+}
 template <int NE>
 struct DownK {
     static void run(const MxArgs& m, dim3 grid, cudaStream_t s) {
+        if constexpr (NE == 1 || NE == 8) {
+            if ((m.n_embd & 1) == 0 && (grid.x & 1u) == 0) {
+                const dim3 g2(grid.x / 2, grid.y);
+                if (mx_row_bytes(m.n_ff) % 4 == 0) pdl_launch(mx_down_rows2_kernel<NE, true>, g2, kThreads, 0, s, m);
+                else pdl_launch(mx_down_rows2_kernel<NE, false>, g2, kThreads, 0, s, m);
+                return;
+            }
+        }
         if (mx_row_bytes(m.n_ff) % 4 == 0) pdl_launch(mx_down_kernel<NE, true>, grid, kThreads, 0, s, m);
         else pdl_launch(mx_down_kernel<NE, false>, grid, kThreads, 0, s, m);
     }
@@ -2203,7 +2370,7 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     c.out_stride = (size_t) a.n_embd;
     c.k = a.k;
     c.n_embd = a.n_embd;
-    pdl_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), 1), 128, 0, s, c);
+    launch_mx_combine(c, 1, s);
     check("moe_down");
 }
 
@@ -2224,7 +2391,7 @@ bool win_experts_combine(const x3::WinArgs& a, cudaStream_t s) {
     c.out_stride = a.out_stride;
     c.k = a.k;
     c.n_embd = a.n_embd;
-    pdl_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), (unsigned) a.T), 128, 0, s, c);
+    launch_mx_combine(c, a.T, s);
     check("win_experts_combine");
     return true;
 }

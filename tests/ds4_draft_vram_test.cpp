@@ -377,6 +377,71 @@ void test_checkpoint_snap_protects_non_snapshot_draft_allowance_and_effective_fr
           "617 MiB effective free accepts 5 marks when drafting is off");
 }
 
+void test_checkpoint_snap_default_reserve_and_warmed_drafting() {
+    using namespace maya::ds4;
+    using namespace maya::vramlate;
+    constexpr size_t kMiB = (size_t) 1u << 20;
+    const size_t res_def = 600u * kMiB;
+    const size_t draft_res = 128u * kMiB;
+
+    // Default reserve (!asked, late==0): deducts kSpare (128 MiB) -> 472 MiB floor (monotonic in free VRAM).
+    check(checkpoint_snap_effective_reserve(res_def, 0u, false, kSpare) == 472u * kMiB,
+          "default reserve with late==0 allows kSpare slack for startup + snapshots");
+    // Explicit --vram-reserve (asked==true) or active vram-late pad (late>0) keep full reserve untouched.
+    check(checkpoint_snap_effective_reserve(res_def, 0u, true, kSpare) == res_def,
+          "explicit --vram-reserve keeps full reserve");
+    check(checkpoint_snap_effective_reserve(res_def, 64u * kMiB, false, kSpare) == res_def,
+          "active vram-late pad keeps full reserve");
+    check(checkpoint_snap_effective_reserve(128u * kMiB, 0u, false, kSpare) == 128u * kMiB,
+          "reserve == kSpare is never reduced");
+    check(checkpoint_snap_effective_reserve(64u * kMiB, 0u, false, kSpare) == 64u * kMiB,
+          "reserve < kSpare is never reduced");
+    check(checkpoint_snap_effective_reserve(200u * kMiB, 0u, false, kSpare) == kSpare,
+          "default reserve never drops below kSpare");
+
+    // Outstanding drafting reserve drops to 0 only after runtime drafting/verify have warmed once.
+    check(checkpoint_snap_outstanding_draft_reserve(draft_res, false) == draft_res,
+          "unwarmed drafting protects full draft_reserve");
+    check(checkpoint_snap_outstanding_draft_reserve(draft_res, true) == 0u,
+          "warmed drafting does not double-charge already-materialized scratch");
+
+    // DeepSeek-V4.1-Flash geometry (40 layers, win=128, win_rb=528, 3 kv_src ratio=2): snap1 ~= 2.60 MiB.
+    std::vector<SnapLayerSpec> v41;
+    v41.reserve(40);
+    for (int il = 0; il < 40; ++il)
+        v41.push_back(SnapLayerSpec{0, (il == 2 || il == 8 || il == 14) ? 2 : 0, 0});
+
+    // Startup on default 600 MiB reserve with 39 MiB post-plan startup take -> 689 MiB free (unwarmed):
+    // 3 live positions (~7.8 MiB) fit cleanly while still keeping 472 + 125.4 = 597.4 MiB protected.
+    const size_t eff_def = checkpoint_snap_effective_reserve(res_def, 0u, false, kSpare);
+    const auto keep_cold = checkpoint_snap_keep_bytes(
+        v41, {eff_def}, {checkpoint_snap_outstanding_draft_reserve(draft_res, false)}, 128, 528, 512);
+    check(checkpoint_snap_fits_room(v41, {689u * kMiB}, keep_cold, 3, 128, 528, 512),
+          "689 MiB free on default 600 MiB reserve fits 3 V4.1-Flash marks before drafting");
+    // Desktop VRAM spike leaving 509 MiB free is still rejected before drafting warms.
+    check(!checkpoint_snap_fits_room(v41, {509u * kMiB}, keep_cold, 3, 128, 528, 512),
+          "509 MiB free still rejects unwarmed marks to protect full draft_reserve");
+
+    // Explicit --vram-reserve 380 (with 32-MiB late step leaving 528 MiB at load) after Request 1 consumed 110 MiB -> 418 MiB free:
+    // warmed drafting allows 1 extra win=1024 mark (21 MiB) while still blocking 5 marks (105 MiB).
+    std::vector<SnapLayerSpec> w1024;
+    w1024.reserve(40);
+    for (int il = 0; il < 40; ++il) w1024.push_back(SnapLayerSpec{0, il < 6 ? 16 : 0, 0});
+    const size_t res_exp = 380u * kMiB;
+    const auto keep_warm = checkpoint_snap_keep_bytes(
+        w1024, {checkpoint_snap_effective_reserve(res_exp, 320u * kMiB, true, kSpare)},
+        {checkpoint_snap_outstanding_draft_reserve(draft_res, true)}, 1024, 528, 512);
+    check(checkpoint_snap_fits_room(w1024, {418u * kMiB}, keep_warm, 1, 1024, 528, 512),
+          "warmed explicit 380 MiB reserve at 418 MiB free accepts 1 mark (21 MiB)");
+    check(!checkpoint_snap_fits_room(w1024, {418u * kMiB}, keep_warm, 5, 1024, 528, 512),
+          "warmed explicit 380 MiB reserve at 418 MiB free still rejects 5 marks (105 MiB)");
+
+    // Mixed multi-GPU: dev0 has late==0 (default slack -> 472 MiB), dev1 has late==64 MiB (full 600 MiB).
+    check(checkpoint_snap_effective_reserve(res_def, 0u, false, kSpare) == 472u * kMiB &&
+              checkpoint_snap_effective_reserve(res_def, 64u * kMiB, false, kSpare) == 600u * kMiB,
+          "multi-GPU applies default-reserve slack per device independently");
+}
+
 }  // namespace
 
 int main() {
@@ -387,6 +452,7 @@ int main() {
     test_vram_late_interaction_no_double_count_and_no_oscillation();
     test_multi_mark_checkpoint_snapshots_per_owner_and_no_double_charge();
     test_checkpoint_snap_protects_non_snapshot_draft_allowance_and_effective_free();
+    test_checkpoint_snap_default_reserve_and_warmed_drafting();
     if (g_fail != 0) {
         std::fprintf(stderr, "ds4_draft_vram_test: %d failure(s)\n", g_fail);
         return 1;

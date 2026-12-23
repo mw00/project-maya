@@ -28237,7 +28237,7 @@ class cuda_backend final : public backend {
         hc_head_read_ = float_view(*m_.hc_head_read, di, uploaded);
         if (mtp_) {
             const gguf_tensor * me = m_.mtp_token_embd ? m_.mtp_token_embd : m_.token_embd;
-            if ((token_embd_on_host_ || token_embd_mapped_d_ != nullptr) && me == m_.token_embd) {
+            if (me == m_.token_embd) {
                 mtp_token_embd_ = token_embd_;
                 mtp_token_embd_on_host_ = token_embd_on_host_;
             } else {

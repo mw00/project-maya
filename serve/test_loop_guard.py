@@ -1833,5 +1833,94 @@ class Memo(unittest.TestCase):
         self.assertEqual(bad, [])
 
 
+
+class AnthropicDeepSeekHistory(unittest.TestCase):
+    """Anthropic clients on a DeepSeek template: tool results arrive as tool_result blocks inside a user message's
+    content_blocks (not role "tool"), and the guard's across-turn protection must read them."""
+
+    def req(self, n=3, result="same output", text=None):
+        msgs = [{"role": "user", "content": "find it"}]
+        for i in range(n):
+            msgs.append({"role": "assistant", "content": [{"type": "tool_use", "id": f"t{i}", "name": "Bash",
+                                                           "input": {"command": "ls"}}]})
+            turn = [{"type": "tool_result", "tool_use_id": f"t{i}", "content": result}]
+            if text is not None:
+                turn.append({"type": "text", "text": text})
+            msgs.append({"role": "user", "content": turn})
+        return {"model": "m", "messages": msgs, "tools": [{"name": "Bash", "description": "d",
+                                                           "input_schema": {"type": "object"}}]}
+
+    def test_tool_repeat_blocked_and_collapse(self):
+        from serve.frontend import anthropic_to_messages
+        msgs, _, _ = anthropic_to_messages(self.req(3), deepseek=True)
+        self.assertEqual(LG.tool_repeat(msgs), LG.ToolRepeat("Bash", 3))
+        self.assertEqual(LG.tool_blocked(msgs), {})
+        msgs5, _, _ = anthropic_to_messages(self.req(LG.TOOL_BLOCK), deepseek=True)
+        self.assertEqual(len(LG.tool_blocked(msgs5)), 1)
+        self.assertTrue(LG.echoes(msgs))
+        c = LG.collapse(msgs)
+        self.assertEqual((c.rounds, len(c.messages)), (2, 3))     # (the first round stays, the two repeats go)
+
+    def test_conv_chars_counts_content_blocks(self):
+        from serve.frontend import anthropic_to_messages
+        msgs, _, _ = anthropic_to_messages(self.req(3, result="x" * 100_000), deepseek=True)
+        self.assertGreater(LG.conv_chars(msgs), LG.COLLAPSE_MAX_CHARS)
+        self.assertTrue(LG._conv_over(msgs, LG.COLLAPSE_MAX_CHARS))
+        self.assertIsNone(LG.collapse(msgs))                       # #702: over the limit, the prompt stays whole
+        self.assertEqual(LG.conv_chars(msgs[:1]), len("find it"))  # (a plain user message reads the same as before)
+
+    def test_text_blocks_go_on_and_results_do_not_reset(self):
+        from serve.frontend import anthropic_to_messages
+        msgs, _, _ = anthropic_to_messages(
+            {"model": "m", "messages": [{"role": "user", "content": [{"type": "text", "text": "continue"}]}]},
+            deepseek=True)
+        self.assertTrue(LG.go_on(msgs[-1]))
+        msgs, _, _ = anthropic_to_messages(self.req(2, text="continue"), deepseek=True)
+        self.assertEqual(len(LG._tool_history(msgs)[0]), 2)        # ("continue" beside results does not reset)
+        msgs, _, _ = anthropic_to_messages(self.req(2, text="try something else"), deepseek=True)
+        self.assertEqual(LG._tool_history(msgs)[0], [])            # (a real user message does)
+
+
+class MalformedHistory(unittest.TestCase):
+    """Malformed request shapes reach the guard: it must not raise out of a request preparation."""
+
+    def test_non_string_reasoning_does_not_crash_collapse(self):
+        p = "This is a repeated paragraph of the model text."
+        msgs = [{"role": "user", "content": "hi"}] + [{"role": "assistant", "content": p}] * 3 + \
+            [{"role": "assistant", "content": "", "reasoning_content": ["x"]}]
+        self.assertTrue(LG.echoes(msgs))
+        self.assertIsNotNone(LG.collapse(msgs))
+
+    def test_malformed_tool_calls_do_not_crash(self):
+        from serve.frontend import openai_to_messages
+        for tc in ([{"function": "x"}], [{"function": 5}], [5], ["x"], "nope", [{"function": {"name": "a"}}]):
+            with self.subTest(tc=tc):
+                msgs = [{"role": "user", "content": "hi"},
+                        {"role": "assistant", "content": "", "tool_calls": tc},
+                        {"role": "user", "content": "go"}]
+                self.assertEqual(LG._tool_history(msgs)[0], [])
+                self.assertIsNone(LG.tool_repeat(msgs))
+                self.assertEqual(LG.tool_blocked(msgs), {})
+                for deepseek in (False, True):
+                    req = {"messages": [{"role": "user", "content": "hi"},
+                                        {"role": "assistant", "content": "", "tool_calls": tc}]}
+                    openai_to_messages(req, deepseek=deepseek)     # (no exception)
+
+
+class BlockSampling(unittest.TestCase):
+    def test_escalation_adds_one_step_per_blocked_call(self):
+        smp = {"temperature": 1.0}
+        got = []
+        for tries in (2, 3, 4, 5):
+            smp = LG.block_sampling(smp, tries)
+            got.append(smp["temperature"])
+        for value, want in zip(got, (1.15, 1.30, 1.45, LG.BLOCK_HEAT_MAX)):
+            self.assertAlmostEqual(value, want, places=6)
+        smp = {"temperature": 0.7}
+        smp = LG.block_sampling(LG.block_sampling(smp, 2), 3)
+        self.assertAlmostEqual(smp["temperature"], 1.30, places=6)
+        self.assertEqual(LG.block_sampling({"top_k": 5}, 1), {"top_k": 5})
+
+
 if __name__ == "__main__":
     unittest.main()

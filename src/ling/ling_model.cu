@@ -937,6 +937,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         gp.d_iota = (int*) dev_alloc(gp, (size_t) o_.ctx * sizeof(int));
         k::fill_iota(gp.d_iota, o_.ctx, gp.s);
         k::mla_dec_wmma_init();
+        hy::rms_reserve();   // (#2053: pre-allocate per-device rms_wsum_buf before any decode graph capture)
 
         gp.fxs.eptr = (unsigned long long*) dev_alloc(gp, (size_t) c.n_expert * sizeof(unsigned long long));
         gp.fxs.who = (int*) dev_alloc(gp, (size_t) Wcap * 16 * sizeof(int));
