@@ -9,6 +9,7 @@ dense/embeddings), then checks every available GPU backend against `--backend cp
   3. Serve + MTP greedy parity (drafting=off == drafting=mtp, ds_offered > 0)
   4. Forced RAM offload (MAYA_NC_CPU_MOE=0 copy/stage path AND MAYA_NC_CPU_MOE=1 CPU IQ MoE)
   5. Forced 3-tier VRAM + RAM + SSD offload with hot-cache promotion
+  6. Prompt chunks of every width from 2 to 16 rows
 """
 from __future__ import annotations
 
@@ -302,9 +303,10 @@ def write_tiny_iq_gguf(out_path: pathlib.Path, moe_pairs: list[tuple[str, str]],
 
 
 def dump_logits(engine: str, gguf: pathlib.Path, backend: str, ids: str, out: pathlib.Path,
-                extra_env: dict[str, str] | None = None, gpu: str = "0") -> np.ndarray:
+                extra_env: dict[str, str] | None = None, gpu: str = "0",
+                extra_args: list[str] | None = None) -> np.ndarray:
     cmd = [engine, "--model", str(gguf), "--ids", ids, "-n", "0", "--kv", "f32",
-           "--dump-logits", str(out), "--max-context", "128", "--backend", backend]
+           "--dump-logits", str(out), "--max-context", "128", "--backend", backend] + (extra_args or [])
     if backend in ("cuda", "hip", "sycl"):
         cmd += ["--gpus", gpu]
     env = os.environ.copy()
@@ -413,6 +415,20 @@ def main() -> int:
                     pass_m = top_ok and kl_s < 5e-3 and kl_l < 5e-3
                     print(f"  {be:4s} {mname:10s}: kl_short={kl_s:.3e} kl_long={kl_l:.3e} top_ok={top_ok} -> {'PASS' if pass_m else 'FAIL'}")
                     ok = ok and pass_m
+
+                # Kernels are picked by the rows in a chunk, up to 16 by the exact number: every width against the same
+                # tokens one at a time on the same GPU.
+                bad = []
+                for n in range(2, 17):
+                    ids = long_ids.split(",")[:n]
+                    ref_n = dump_logits(a.engine, gguf, be, ",".join(ids), d / f"{name}-{be}-{n}-one.bin", gpu=a.gpu,
+                                        extra_args=["--prefill-chunk", "1"])
+                    got_n = dump_logits(a.engine, gguf, be, ",".join(ids), d / f"{name}-{be}-{n}.bin", gpu=a.gpu)
+                    kl_n = kl_div(ref_n, got_n)
+                    if not kl_n < 1e-3:
+                        bad.append(f"{n} (kl {kl_n:.2g})")
+                print(f"  {be:4s} chunks of 2..16 rows: {'PASS' if not bad else 'FAIL at ' + ', '.join(bad)}")
+                ok = ok and not bad
 
                 plain, _ = run_serve_gen(a.engine, gguf, be, "off", "GEN 10 temperature=0 1,2,3,4,5", gpu=a.gpu)
                 mtp, dp = run_serve_gen(a.engine, gguf, be, "mtp",
