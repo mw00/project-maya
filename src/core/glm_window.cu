@@ -2184,10 +2184,11 @@ bool Glm5Model::win_head_split(int t, int sl, const float* hx, float* lg, std::s
 bool Glm5Model::mtp_head_split(void* o0, cudaStream_t s) {
     gf::MvJob* o = (gf::MvJob*) o0;
     FastState* F = fast_;
+    if (!head_split_ready()) return false;
     Glm5Model* h = head_helper_;
     const int E = g_.n_embd, hi = F->mtp_dv - head_c0_;
     const auto hw = h->ws_map_.find("output.weight.hi");
-    if (!head_split_ready() || hi <= 0 || hw == h->ws_map_.end() || hw->second.type != o->type || o->type == 0)
+    if (hi <= 0 || hw == h->ws_map_.end() || hw->second.type != o->type || o->type == 0)
         return false;
     const size_t xq_b = (size_t) E / 32 * 36, xf_b = (size_t) E * sizeof(float), lg_b = (size_t) hi * sizeof(float);
     if (hd_ev_in_ == nullptr) {

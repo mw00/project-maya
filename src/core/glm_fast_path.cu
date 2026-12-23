@@ -842,6 +842,18 @@ namespace {
 void cpu_win_alloc(Glm5Model::FastState* F, const Glm5Geometry& g, bool exl3);   // (after X3Rows)
 }  // namespace
 
+namespace {
+// #860: 2-GPU splits default to the v1.1.51 path (whole head, host sampling, synchronous draft).
+// Opt-in MAYA_GLM_2GPU_V51=0 unlocks the 3+-GPU path (draft vocab, on-device pick, draft-ahead).
+bool glm_2gpu_v51(int n_parts) {
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_GLM_2GPU_V51");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return n_parts == 2 && on;
+}
+}  // namespace
+
 bool Glm5Model::fast_setup(std::string& err) {
     cudaSetDevice(dev_);
     auto* F = new FastState();
@@ -1285,8 +1297,8 @@ bool Glm5Model::fast_setup(std::string& err) {
         }
     }
     // (the draft vocabulary's rows for the speculative decode on a split of 3+ GPUs; a two-GPU split drafts over the
-    // whole head, as up to v1.1.51 - #860)
-    if (mtp_il_ >= 0 && F->mtp_dv == 0 && F->mtp_emb_h == nullptr && n_parts_ != 2 &&
+    // whole head, as up to v1.1.51 - #860; opt-in MAYA_GLM_2GPU_V51=0 unlocks the 3+-GPU path on 2-GPU splits)
+    if (mtp_il_ >= 0 && F->mtp_dv == 0 && F->mtp_emb_h == nullptr && !glm_2gpu_v51(n_parts_) &&
         ws_map_.find("output.weight") != ws_map_.end() &&
         ws_map_.at("output.weight").type < (int) GGML_TYPE_COUNT) {
         mtp_draft_setup(false);
@@ -8522,7 +8534,7 @@ bool Glm5Model::fast_mtp(int64_t p, int32_t next_tok, std::string& err, int step
     // whole head, #860.)  3+ GPUs (decode_spec asks nothing): the draft vocabulary while the answer stays in it, the
     // whole head while it does not - mtp_out_ (decode_spec keeps it) under decode_mtp's 2%.  One GPU: the caller's
     // choice (decode_mtp's own rule on mtp_out_; mtp_draft asks for the vocabulary)
-    sub = (sub || (!full_head && !sample_draft_on && n_parts_ > 2 && mtp_out_ < 0.02)) && F->mtp_dv > 0;
+    sub = (sub || (!full_head && !sample_draft_on && (n_parts_ > 2 || (n_parts_ == 2 && !glm_2gpu_v51(n_parts_))) && mtp_out_ < 0.02)) && F->mtp_dv > 0;
     mtp_hx_pos_ = -1;   // head_x becomes the block's own hidden state
     if (next_tok < 0) {
         if (F->mtp_emb == nullptr || step < 1) {
@@ -9125,7 +9137,7 @@ int Glm5Model::mtp_draft(int32_t next_tok, std::string& err) {
     // (the vocabulary everywhere but on a two-GPU split, whatever the answer's script: the prompt's cache fill and the
     // tests read this draft, not a decode; MAYA_GLM_MTP_FULL_HEAD=1 still asks for the whole head)
     static const bool full_head = maya::platform::env_switch("MAYA_GLM_MTP_FULL_HEAD");
-    if (!t->fast_mtp(t->pos_ - 1, next_tok, err, 0, t->n_parts_ != 2 && !full_head)) {
+    if (!t->fast_mtp(t->pos_ - 1, next_tok, err, 0, !glm_2gpu_v51(t->n_parts_) && !full_head)) {
         cudaSetDevice(dev_);
         return -1;
     }
@@ -9459,7 +9471,7 @@ bool Glm5Model::spec_tail(Glm5Model* head, int64_t p, std::string& err) {
     cudaMemcpyAsync(state_, head->spec_hop_h_[sl], hop, cudaMemcpyHostToDevice, F->cs);
     if (!fast_layers(p, true, err)) return false;
     // (a two-GPU split picks with the argmax here and samples on the host after it, as up to v1.1.51 - decode_spec, #860)
-    const bool pick_here = n_parts_ != 2;
+    const bool pick_here = !glm_2gpu_v51(n_parts_);
     const auto enqueue_pick = [&](Glm5Model* m, FastState* FL) {
         if (pick_here && m->mtp_sample_ != nullptr && FL->spec_q != nullptr) {
             maya::kernels::sample_verify(m->sc_ + m->sc_logits, 1, (int) g.n_vocab, *m->mtp_sample_,
@@ -9806,7 +9818,7 @@ bool Glm5Model::decode_spec(maya::kernels::SamplerParams& sp, int64_t max_new, c
     // the draft vocabulary (#795) stay with the splits of three GPUs or more they were measured on: since they came,
     // a two-GPU split (RTX PRO 5000 + RTX 4090, Windows) decoded at 0.1 tok/s and then failed with an illegal memory
     // access, where v1.1.51 and MAYA_GLM_NO_SPEC=1 did not.
-    const bool v51 = n_parts_ == 2;
+    const bool v51 = glm_2gpu_v51(n_parts_);
     const bool tail_samples = !v51 && !sp.greedy && sp.penalty_last_n <= 0;
     const bool sample_hook = tail_samples || spec_sample;   // (3+ GPUs: tail_samples - spec_sample is one of them)
     struct MtpSampleOff {   // fast_mtp / spec_tail draw only inside this request's decode
