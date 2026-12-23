@@ -1140,9 +1140,11 @@ spec_decoder::spec_decoder(const decode_setup & s) : s_(s), dp_(s.draft) {
     if (adaptive_ && !dp_.window_explicit && s_.be->info().verify_window > eff_window_) {
         eff_window_ = std::min<int32_t>(SPEC_MAX, s_.be->info().verify_window);
     }
-    n_cur_      = std::min<int32_t>(2, eff_window_ - 1);
-    think_open_ = s_.think_end >= 0;
-    rp_.id      = -1;
+    n_cur_        = std::min<int32_t>(2, eff_window_ - 1);
+    think_open_   = s_.think_end >= 0 && s_.think_open < 0;
+    think_closed_ = false;
+    think_n_      = 0;
+    rp_.id        = -1;
     live0_      = s_.live->size();
     if (eff_window_ > 1) {
         hist_.assign(s_.prompt, s_.prompt + s_.n_prompt);
@@ -1280,7 +1282,7 @@ bool spec_decoder::consume_top(const top_logit * t, int64_t at) {
 }
 
 bool spec_decoder::forced_now() const {
-    return think_open_ && ((s_.think_budget >= 0 && n_gen_ >= s_.think_budget) || (s_.wrap && s_.wrap()));
+    return think_open_ && ((s_.think_budget >= 0 && think_n_ >= s_.think_budget) || (s_.wrap && s_.wrap()));
 }
 
 // The rest of a step whose token is known: sampled, forced, a draft kept by the verify step, or a residual's draw.
@@ -1295,8 +1297,16 @@ bool spec_decoder::write_token(const float * row, int64_t at, int32_t tok, bool 
     }
     ++n_gen_;
     last_tok_ = tok;
-    if (tok == s_.think_end || (s_.think_also >= 0 && tok == s_.think_also)) {
-        think_open_ = false;  // (think_end_also ends the reasoning, and its budget, too)
+    if (!think_open_) {
+        if (!think_closed_ && s_.think_end >= 0 && s_.think_open >= 0 && tok == s_.think_open) {
+            think_open_ = true;
+            think_n_    = 0;
+        }
+    } else if (tok == s_.think_end || (s_.think_also >= 0 && tok == s_.think_also)) {
+        think_open_   = false;  // (think_end_also ends the reasoning, and its budget, too)
+        think_closed_ = true;
+    } else {
+        ++think_n_;
     }
     if (s_.wrote) {
         s_.wrote(tok);
@@ -1476,6 +1486,9 @@ const spec_decoder::plan & spec_decoder::prepare_round(bool shared) {
     }
     const int64_t room = s_.max_new - n_gen_ - 1;  // tokens the drafts' rows could still write
     int32_t       hard_max = eff_window_ > 1 ? (int32_t) std::min<int64_t>((shared ? std::min(SPEC_MAX, step_rows) : eff_window_) - 1, room) : 0;
+    if (round_cap_ >= 0 && !dp_.window_explicit) {
+        hard_max = std::min<int32_t>(hard_max, round_cap_);
+    }
     if (hard_max > 0 && s_.sync_every > 0) {  // the round may hold up to the next multiple, not past it
         const int64_t held = (int64_t) (s_.live->size() - live0_);
         const int64_t next = (held / s_.sync_every + 1) * s_.sync_every;
@@ -1648,7 +1661,7 @@ const spec_decoder::plan & spec_decoder::prepare_round(bool shared) {
     } else {
         plan_.logits = logits_mode::all;
         const int32_t vw    = s_.be->info().verify_window;
-        plan_.verify_window = shared || (s_.allow_verify_window && vw >= 2 && plan_.input.size() >= 2 && plan_.input.size() <= (size_t) vw);
+        plan_.verify_window = shared || (vw >= 2 && plan_.input.size() >= 2 && plan_.input.size() <= (size_t) vw);
         if (plan_.verify_window) {
             rp_drop();
         } else if (rp_.id < 0 || rp_.pos != (int64_t) s_.live->size()) {

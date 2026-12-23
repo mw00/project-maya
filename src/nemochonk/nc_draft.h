@@ -365,12 +365,12 @@ struct decode_setup {
     size_t                 n_prompt = 0;
     int64_t                max_new  = 1;
     int64_t                think_budget = -1;   // -1: none
+    int32_t                think_open   = -1;   // -1: open at start when think_end >= 0; >= 0: opens on this id
     int32_t                think_end    = -1;   // -1: none
     int32_t                think_also   = -1;   // another id that ends the reasoning (-1: none)
     bool                   want_lp      = false;
     bool                   cvec         = false;  // every append steers with the loaded control vector (append_options)
     bool                   ablate       = false;  // every append projects the loaded refusal direction out
-    bool                   allow_verify_window = true;  // false when verifying multiple slots via step_prefill_batch
     draft_params           draft;               // (mtp is dropped when the backend has no MTP head)
     draft_policy *         policy   = nullptr;  // optional persistent policy across requests (serve_session)
     std::vector<drafter *> more;                // further draft sources (a trained drafter), asked before the others
@@ -418,6 +418,8 @@ class spec_decoder {
     const plan & prepare() { return prepare_round(false); }
     void         finish(const std::vector<float> & rows);
     void         round();
+    // Optional per-round draft cap for multi-slot scheduling (-1: uncapped; ignored when window_explicit).
+    void         set_round_cap(int32_t max_drafts) { round_cap_ = max_drafts; }
 
     // The same two halves for a step several requests share (step_input::more). prepare_shared() proposes all the
     // drafts it has, without asking whether they pay: the caller knows the step's other rows, and cuts them with
@@ -482,9 +484,12 @@ class spec_decoder {
     bool         done_   = false;
     const char * finish_ = "cancel";
     int          halt_   = 0;
-    int64_t      n_gen_  = 0;
-    bool         think_open_ = false;
-    int32_t      pending_    = -1;
+    int64_t      n_gen_        = 0;
+    bool         think_open_   = false;
+    bool         think_closed_ = false;
+    int64_t      think_n_      = 0;
+    int32_t      round_cap_    = -1;
+    int32_t      pending_      = -1;
     int32_t      last_tok_   = -1;
 
     std::vector<int32_t> hist_;   // the prompt and everything written

@@ -3494,9 +3494,8 @@ unset.
 - `MAYA_NC_TOPK_SLOTS_SPLIT` (default `1`) and `MAYA_NC_STEP_NUCLEUS` (default `1`): with several conversations in one decode step, the
   index's top-k runs over the whole GPU, and sampled requests are drawn from a candidate list made on the GPU instead of a copy
   of every logit. Same tokens either way; `0` turns one off.
-- `MAYA_NC_PAR_DRAFT=1` with `--parallel N` and `--drafting lookup`: under tensor parallelism on CUDA the drafts of all conversations
-  run as extra rows of the one shared decode step (`MAYA_NC_STEP_WINDOWS`, default `1`; `0`: each conversation verifies its own, one after
-  another). The server measures what a row costs and takes the drafts that raise the conversations' speeds together, so nobody waits long for
+- `MAYA_NC_STEP_WINDOWS` (default `1`; `0`: each conversation verifies its own drafts, one after another): with `--parallel N` and
+  `--drafting lookup`, under tensor parallelism on CUDA, the drafts of all conversations run as extra rows of the one shared decode step. The server measures what a row costs and takes the drafts that raise the conversations' speeds together, so nobody waits long for
   another one's drafts. `MAYA_NC_DRAFT_LOG=1` logs that every 256 steps.
 - `MAYA_NC_KV_NUMA` (default `1`, Linux): each GPU's host K/V mirror is allocated in the RAM of its own CPU socket.
 

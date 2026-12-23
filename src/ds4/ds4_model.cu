@@ -27979,8 +27979,11 @@ struct Model::Impl {
                     if (use_hp && l.hp_slot[(size_t) e] >= 0) continue;
                     l.host_list.push_back(e);
                 }
-            if (heat_ord && l.il >= 0 && (size_t) (l.il + 1) * (size_t) g.n_exp <= prof.size()) {
-                const uint32_t* pr = prof.data() + (size_t) l.il * (size_t) g.n_exp;
+            // (the experts' outputs are summed in the virtual slots' order: with --no-expert-cache by the profile as
+            //  loaded, not the hits this process added since - as flow_spec does - else a run does not repeat itself)
+            const std::vector<uint32_t>& hp = o.expert_cache ? prof : prof_load;
+            if (heat_ord && l.il >= 0 && (size_t) (l.il + 1) * (size_t) g.n_exp <= hp.size()) {
+                const uint32_t* pr = hp.data() + (size_t) l.il * (size_t) g.n_exp;
                 std::stable_sort(l.host_list.begin(), l.host_list.end(),
                                  [&](int a, int b) { return pr[a] > pr[b]; });
             }

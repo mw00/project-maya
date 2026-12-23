@@ -100,6 +100,16 @@ struct backend_counters {
     uint64_t expert_ssd_hits = 0;  // routed experts staged from SSD/file
     uint64_t expert_promos   = 0;  // routed experts promoted into VRAM
     uint64_t inputs          = 0;  // inputs run through the trunk
+
+    // Accumulate only the intervals during which this sequence ran.
+    void add_delta(const backend_counters & before, const backend_counters & after) {
+        expert_hits     += after.expert_hits     - before.expert_hits;
+        expert_lookups  += after.expert_lookups  - before.expert_lookups;
+        expert_ram_hits += after.expert_ram_hits - before.expert_ram_hits;
+        expert_ssd_hits += after.expert_ssd_hits - before.expert_ssd_hits;
+        expert_promos   += after.expert_promos   - before.expert_promos;
+        inputs          += after.inputs          - before.inputs;
+    }
 };
 
 enum class logits_mode : uint8_t {
@@ -230,6 +240,7 @@ struct step_input {
     bool                 cvec       = false;   // this entry's input runs with the loaded control vector
     bool                 ablate     = false;   // ... with the refusal direction projected out (append_options::ablate):
                                                // each entry is its own conversation, so a batch may mix the settings
+    backend_counters *   usage      = nullptr; // optional: add the counters of this entry alone
 };
 
 class backend {
@@ -333,9 +344,13 @@ class backend {
                 ao.nucleus_min_p = s.nucleus_min_p;
                 s.logits_out->clear();
             }
+            const backend_counters before = s.usage ? counters() : backend_counters();
             append(s.seq, one, ao);
             if (nuc.size() == 1u) {
                 *s.nucleus_out = nuc[0];
+            }
+            if (s.usage) {
+                s.usage->add_delta(before, counters());
             }
         }
     }
