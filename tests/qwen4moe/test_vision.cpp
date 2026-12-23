@@ -1430,7 +1430,8 @@ void part_tower() {
 }
 
 void part_cancel() {
-    const tiny_mmproj M  = make_tiny(tiny_spec{});
+    const tiny_spec   spec{};
+    const tiny_mmproj M  = make_tiny(spec);
     const auto        mp = q4::mmproj::load(save_tiny(M));
     q4::vision_tower  tw(*mp, vopts(1, false));
     const q4::rgb_image img = make_rgb(16, 12, 21);
@@ -1444,8 +1445,8 @@ void part_cancel() {
     };
     const q4::vision_output same = tw.encode(img, 3, &never_stop);
     CHECK(same_bits(ref.embd, same.embd) && ref.pos == same.pos);
-    CHECKF(calls_false == 1 + M.spec.n_layer, "expected %d cancel polls (entry + %d layers), got %d",
-           1 + M.spec.n_layer, M.spec.n_layer, calls_false);
+    CHECKF(calls_false == 1 + spec.n_layer, "expected %d cancel polls (entry + %d layers), got %d",
+           1 + spec.n_layer, spec.n_layer, calls_false);
 
     // immediate cancel stops before the first block
     int calls_imm = 0;
