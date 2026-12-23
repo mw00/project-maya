@@ -28911,9 +28911,10 @@ class cuda_backend final : public backend {
     // devices, transferring streams between stages (run_step_batch_pp_impl).
     // Anything unsupported falls back to the serial base implementation, which preserves append() semantics exactly.
     void step_batch(const std::vector<step_input> & in) override {
+        if (!any_offload_) { sync_exp_stats(); }
         // step_input::usage of a step that ran as one: every entry gets an equal share of what it counted.
         struct shared_use {
-            const cuda_backend &            be;
+            cuda_backend &                  be;
             const std::vector<step_input> & in;
             const backend_counters          at;
             bool                            on = true;
@@ -28921,6 +28922,7 @@ class cuda_backend final : public backend {
                 uint64_t left = 0;
                 for (const step_input & s : in) { left += s.usage != nullptr; }
                 if (!on || left == 0) { return; }
+                if (!be.any_offload_) { be.sync_exp_stats(); }  // (host counts only: nothing here can throw)
                 backend_counters rest;
                 rest.add_delta(at, be.counters_);
                 for (const step_input & s : in) {
