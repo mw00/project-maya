@@ -1749,6 +1749,13 @@ class StrataEngine:
             return getattr(self._tls, "progress", None)
         return self.progress
 
+    def own_prefill_tok_s(self):
+        """The prefill rate of the request this thread runs, from its own PP lines: with several conversations at once
+        (multi) the shared `prefill_tok_s_mean` may be another request's line."""
+        if self.multi:
+            return getattr(self._tls, "prefill_tok_s_mean", None)
+        return self.prefill_tok_s_mean
+
     def _parse_done(self, line):
         f = line.split()
         self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
@@ -2220,6 +2227,7 @@ class StrataEngine:
             self._routes[rid] = q
         self._tls.rid = rid
         self._tls.progress = None                       # (own_progress: this request's, from its own PP lines)
+        self._tls.prefill_tok_s_mean = None             # (own_prefill_tok_s: this request's, from its own PP lines)
         self.progress = None
         self.prefill_tok_s_mean = None
         keys = self.sampling_keys(sampling or {}) + f" rid={rid}"
@@ -2304,7 +2312,8 @@ class StrataEngine:
                         self.progress = self._tls.progress = (int(f[2]), int(f[3]),
                                                               int(f[6]) if len(f) >= 7 and f[6].isdigit() else 0,
                                                               float(f[4]) if len(f) >= 5 else 0.0)
-                        self.prefill_tok_s_mean = float(f[5]) if len(f) >= 6 else None
+                        own_rate = float(f[5]) if len(f) >= 6 else None
+                        self.prefill_tok_s_mean = self._tls.prefill_tok_s_mean = own_rate
                     if cancel.is_set():
                         return
                     yield None
@@ -3500,14 +3509,23 @@ def request_spec_off(sampling) -> bool:
 
 class RequestStat:
     """One request's live figures: when its first answer token came (None while it reads the prompt) and its
-    (time, generated) samples over RATE_WINDOW_S for the live decode rate."""
+    (time, generated) samples over RATE_WINDOW_S for the live decode rate, plus its prompt read, reuse and prefill
+    rate for the Monitor's per-request Context rows."""
 
     def __init__(self):
+        self.live_id = None                             # stable row id in GET /metrics (assigned by Service when it starts)
+        self.slot = None                                # parallel conversation slot 0..multi-1 while on the engine
+        self.queued = False                             # queued again after a fair slice, not on the engine now
         self.first_token = None
         self.spec_off = False                           # it asked for no drafting (spec=1)
         self.generated = 0
         self.phase = "reading the prompt"
         self.prompt_tokens = 0
+        self.prompt_read = 0
+        self.prompt_total = 0
+        self.prompt_reused = None
+        self.prefill_tok_s_mean = None                  # engine-reported mean over newly read tokens, latest PP line
+        self.prefill_peak = None                        # highest such rate seen while this request's prompt was read
         self.started = None
         self.max_tokens = None
         self.base = None                                # (time, generated) at the window's start: the rate counts from it
@@ -3567,6 +3585,8 @@ class Service:
         self.status = {"busy": False, "queued": 0}      # GET /status: what the model is doing right now
         self.active = 0                                 # requests with the engine now (several: READY multi=<n>)
         self.current_requests: set[RequestStat] = set()  # the requests decoding now: first token to the end of run()
+        self.running_requests: set[RequestStat] = set()  # every request in work: assigned a place to the end of run()
+        self._request_ids = itertools.count(1)           # stable live_id for each request in GET /metrics
         self.latest_request: RequestStat | None = None  # the request that last got the engine
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
@@ -4594,48 +4614,128 @@ class Service:
             return 0.0
         return r.generated / max(RATE_MIN_SPAN_S, time.time() - r.first_token)
 
+    def _slot_for_locked(self, sampling) -> int | None:
+        """The conversation slot for a request taking an engine place, with status_lock held: `id_slot` when the
+        request pins one, else the lowest free place among the active requests.  None for one conversation and for a
+        request queued again by a fair slice (it holds no place)."""
+        places = int(getattr(self.engine, "multi", 0) or 1)
+        if places <= 1:
+            return None
+        pin = (sampling or {}).get("id_slot")
+        if isinstance(pin, int) and not isinstance(pin, bool) and 0 <= pin < places:
+            return pin
+        busy = {r.slot for r in self.running_requests if not r.queued and r.slot is not None}
+        for slot in range(places):
+            if slot not in busy:
+                return slot
+        return None
+
     def _prefill_tok_s_mean(self):
-        """Engine-reported mean over newly read tokens, excluding the cached prefix."""
+        """Engine-reported mean over newly read tokens, excluding the cached prefix, summed over prompts being read
+        now.  A request that has its first token no longer counts: its reading is over, even if the engine's shared
+        last PP line (or another request's) still holds a rate."""
         with self.status_lock:
-            reading = self.status.get("busy") and self.latest_request not in self.current_requests
-        return getattr(self.engine, "prefill_tok_s_mean", None) if reading else 0.0
+            running = list(self.running_requests)
+            if running:
+                reading = [r for r in running if not r.queued and r.first_token is None]
+                if not reading:
+                    return 0.0
+                vals = [r.prefill_tok_s_mean for r in reading
+                        if isinstance(r.prefill_tok_s_mean, (int, float)) and not isinstance(r.prefill_tok_s_mean, bool)]
+                if vals:
+                    return sum(vals)
+                if len(reading) == 1 and not getattr(self.engine, "multi", 0):
+                    return getattr(self.engine, "prefill_tok_s_mean", None)
+                return None
+            # legacy fallback for fixtures that only set latest_request/current_requests (no Service-driven run)
+            legacy = self.status.get("busy") and self.latest_request not in self.current_requests
+            return getattr(self.engine, "prefill_tok_s_mean", None) if legacy else 0.0
 
     def metrics(self, all_requests=False) -> dict:
         """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
         the hardware (with a minute of history per series)."""
         rate = self._tok_s()                            # (first: a live rate above the peak is the peak in `totals`)
+        now = time.time()
+        progress = getattr(self.engine, "progress", None)
         with self.status_lock:
             s = dict(self.status)
-            answering = self.latest_request in self.current_requests
             hist = list(self.history)
             totals = dict(self.totals)
             guard = dict(self.loop_guard_counts, on=bool(self.loop_guard))   # (what the loop guard did since start)
             active = self.active
-            writing = len(self.current_requests)        # (of the active ones, those past their prompt)
             spec_off = bool(self.current_requests) and all(r.spec_off for r in self.current_requests)
-        now = time.time()
-        progress = getattr(self.engine, "progress", None)
-        if s.get("busy") and not answering:
-            state = "reading"
-        elif s.get("busy"):
-            state = "generating"
+            running = sorted(self.running_requests, key=lambda r: (r.live_id is None, r.live_id or 0, r.started or 0))
+            live_rows, on_engine = [], []
+            for r in running:
+                row_state = "queued" if r.queued else "reading" if r.first_token is None else "generating"
+                live_rows.append({
+                    "id": r.live_id, "slot": r.slot, "state": row_state, "phase": r.phase,
+                    "prompt_tokens": r.prompt_tokens, "prompt_read": r.prompt_read, "prompt_total": r.prompt_total,
+                    "prompt_reused": r.prompt_reused, "generated": r.generated, "max_tokens": r.max_tokens,
+                    "started": r.started, "elapsed_s": round(now - r.started, 1) if r.started else None,
+                    "prefill_tok_s_mean": r.prefill_tok_s_mean, "prefill_peak": r.prefill_peak,
+                    "spec_off": r.spec_off})
+                if not r.queued:
+                    on_engine.append(r)
+            live_rows.sort(key=lambda row: (row["slot"] is None,
+                                            row["slot"] if row["slot"] is not None else 0,
+                                            row["id"] if row["id"] is not None else 0))
+            rep = None
+            if running:
+                writing_rows = [r for r in on_engine if r.first_token is not None]
+                reading_rows = [r for r in on_engine if r.first_token is None]
+                writing, reading = len(writing_rows), len(reading_rows)
+                if writing_rows:
+                    state = "generating"
+                elif reading_rows:
+                    state = "reading"
+                else:
+                    state = "generating" if active else "unloaded" if self.unloaded else "idle"
+                rep = (writing_rows or reading_rows)[-1] if (writing_rows or reading_rows) else None
+            else:
+                # legacy fallback for fixtures that only set latest_request/current_requests (no Service-driven run)
+                answering = self.latest_request in self.current_requests
+                if s.get("busy") and not answering:
+                    state = "reading"
+                elif s.get("busy"):
+                    state = "generating"
+                else:
+                    state = "unloaded" if self.unloaded else "idle"
+                writing = len(self.current_requests)        # (of the active ones, those past their prompt)
+                reading = 0
+        if rep is not None:
+            live_phase, live_prompt, live_generated = rep.phase, rep.prompt_tokens, rep.generated
+            live_max_tokens = rep.max_tokens
+            live_elapsed = round(now - rep.started, 1) if rep.started else None
+            live_prompt_read = rep.prompt_read if state == "reading" else None
+            live_prompt_total = rep.prompt_total if state == "reading" else None
+            live_prompt_reused = rep.prompt_reused
+        elif running:
+            live_phase = live_prompt = live_generated = live_max_tokens = live_elapsed = None
+            live_prompt_read = live_prompt_total = live_prompt_reused = None
         else:
-            state = "unloaded" if self.unloaded else "idle"
+            live_phase = s.get("phase") if s.get("busy") else None
+            live_prompt = s.get("prompt_tokens") if s.get("busy") else None
+            live_generated = s.get("generated") if s.get("busy") else None
+            live_max_tokens = s.get("max_tokens") if s.get("busy") else None
+            live_elapsed = round(now - s["started"], 1) if s.get("busy") and s.get("started") else None
+            live_prompt_read = live_prompt_total = None
+            if state == "reading" and progress:
+                live_prompt_read, live_prompt_total = progress[0], progress[1]
+            # the prompt the conversation cache already held (the Monitor's Context bar), from the engine's PP lines
+            live_prompt_reused = progress[2] if s.get("busy") and progress and len(progress) > 2 else None
+        prefill = self._prefill_tok_s_mean() if (reading > 0 or (not running and state == "reading")) else None
         live = {"state": state, "queued": s.get("queued", 0), "active": active,   # (answering at once: --parallel)
-                "writing": writing, "spec_off": spec_off,   # (the request(s) running asked for no drafting)
-                "phase": s.get("phase") if s.get("busy") else None,
-                "prompt_tokens": s.get("prompt_tokens") if s.get("busy") else None,
-                "prompt_read": None, "prompt_total": None, "generated": s.get("generated") if s.get("busy") else None,
-                "max_tokens": s.get("max_tokens") if s.get("busy") else None,
-                "elapsed_s": round(now - s["started"], 1) if s.get("busy") and s.get("started") else None,
+                "writing": writing, "reading": reading, "spec_off": spec_off,
+                "requests": live_rows,
+                "phase": live_phase, "prompt_tokens": live_prompt,
+                "prompt_read": live_prompt_read, "prompt_total": live_prompt_total,
+                "prompt_reused": live_prompt_reused, "generated": live_generated,
+                "max_tokens": live_max_tokens, "elapsed_s": live_elapsed,
                 "tok_s": round(rate, 1) if state == "generating" else None,
                 "tok_s_mean": round(self._tok_s_mean(), 1) if state == "generating" else None,
-                "prefill_tok_s_mean": getattr(self.engine, "prefill_tok_s_mean", None) if s.get("busy") else None,
+                "prefill_tok_s_mean": prefill,
                 "tok_s_window_s": RATE_WINDOW_S if state == "generating" else None}
-        if state == "reading" and progress:
-            live["prompt_read"], live["prompt_total"] = progress[0], progress[1]
-        # the prompt the conversation cache already held (the Monitor's Context bar), from the engine's PP lines
-        live["prompt_reused"] = progress[2] if s.get("busy") and progress and len(progress) > 2 else None
         engine = {"model": self.model, "model_label": self.model_label, "max_context": self.engine.max_context,
                   "images": self.vision is not None,
                   **dict(getattr(self.engine, "info", {}) or {}), "maya_version": MAYA_VERSION,
@@ -5861,6 +5961,8 @@ class Service:
             with self.status_lock:
                 mine = dict(self.status)
                 stat.clear()                            # queued again: not decoding, so no part of the live rate
+                stat.queued = True
+                stat.slot = None
                 self.active -= 1
                 hold[1] = False
                 self.status["busy"] = self.active > 0
@@ -5885,6 +5987,8 @@ class Service:
                 self.active += 1
                 self.touch_telemetry()
                 hold[1] = True
+                stat.slot = self._slot_for_locked(sampling)
+                stat.queued = False
                 self.status.update({k: mine[k] for k in ("busy", "phase", "prompt_tokens", "started", "tool", "tail",
                                                          "max_tokens") if k in mine},
                                    generated=len(produced))
@@ -6041,9 +6145,13 @@ class Service:
                     self.touch_telemetry()
                     counted = hold[1] = True
                     my_started = self.status["started"]
+                    stat.live_id = next(self._request_ids)
+                    stat.slot = self._slot_for_locked(sampling)
+                    stat.queued = False
                     stat.started = my_started
                     stat.prompt_tokens = len(ids)
                     stat.max_tokens = max_new
+                    self.running_requests.add(stat)
                     self.last_request_at = time.time()
                 before = getattr(self.engine, "last", None)
                 last_print = time.time()
@@ -6242,6 +6350,17 @@ class Service:
                             last_print = self._progress(last_print, stat=stat)
                             own = getattr(self.engine, "own_progress", None)   # this request's (multi: not the latest
                             pr = own() if callable(own) else getattr(self.engine, "progress", None)   # of any)
+                            own_rate = getattr(self.engine, "own_prefill_tok_s", None)
+                            rate = own_rate() if callable(own_rate) else getattr(self.engine, "prefill_tok_s_mean", None)
+                            with self.status_lock:
+                                if pr:
+                                    if len(pr) >= 2:
+                                        stat.prompt_read, stat.prompt_total = pr[0], pr[1]
+                                    if len(pr) >= 3:
+                                        stat.prompt_reused = pr[2]
+                                if stat.first_token is None and isinstance(rate, (int, float)) and not isinstance(rate, bool):
+                                    stat.prefill_tok_s_mean = float(rate)
+                                    stat.prefill_peak = max(stat.prefill_peak or 0.0, float(rate))
                             yield "ping", ({"total": pr[1], "cache": pr[2], "processed": pr[0],
                                             "time_ms": round(pr[3])} if pr and len(pr) >= 4 else None)
                             continue
@@ -6576,6 +6695,7 @@ class Service:
             book = None                                 # (the savings' count: after the lock, it writes a file)
             with self.status_lock:
                 self.current_requests.discard(stat)
+                self.running_requests.discard(stat)
                 if counted:
                     # only this request's DONE counts: same object means no DONE arrived (death, error, disconnect);
                     # over all its engine calls (#1058: a continuation's DONE alone read the whole answer as cached)

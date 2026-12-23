@@ -119,6 +119,47 @@ class Engine(unittest.TestCase):
         self.assertEqual({p[1] for p in seen["short"] if p}, {800})
         self.assertIsNone(seen["short"][0])               # its wait's heartbeat: no read of its own yet
 
+    def test_each_request_reads_its_own_prefill_rate(self):
+        """While the long prompt is read, the short queued request's heartbeat has no prefill rate of its own even
+        though the engine's shared prefill_tok_s_mean holds the long request's PP line; once it reads, its own rate
+        comes from its PP lines (own_prefill_tok_s), not the shared attribute."""
+        import serve.server as srv
+        tmp = tempfile.mkdtemp(prefix="maya-test-rate-gate-")
+        gate = Path(tmp) / "go"
+        os.environ["FAKE_MULTI_INTERLEAVE"] = "20"
+        os.environ["FAKE_MULTI_GATE"] = str(gate)
+        quiet0, srv.REQUEST_QUIET_S = srv.REQUEST_QUIET_S, 10.0
+        try:
+            engine = StrataEngine(script_exe(FAKE), ["2"])
+        finally:
+            del os.environ["FAKE_MULTI_GATE"]
+        try:
+            seen: dict[str, list] = {}
+
+            def one(name, n, delay):
+                time.sleep(delay)
+                got = seen.setdefault(name, [])
+                for t in engine.generate(list(range(n)), 3, {}, threading.Event()):
+                    if t is None:
+                        got.append((engine.own_progress(), engine.own_prefill_tok_s(), engine.prefill_tok_s_mean))
+                        if name == "short" and not gate.exists():
+                            gate.touch()
+
+            ths = [threading.Thread(target=one, args=("long", 34000, 0.0)),
+                   threading.Thread(target=one, args=("short", 800, 0.3))]
+            [t.start() for t in ths]
+            [t.join(60) for t in ths]
+        finally:
+            engine.close()
+            srv.REQUEST_QUIET_S = quiet0
+            del os.environ["FAKE_MULTI_INTERLEAVE"]
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertIsNone(seen["short"][0][0])
+        self.assertIsNone(seen["short"][0][1], "the queued request took the long read's shared prefill rate")
+        self.assertEqual(seen["short"][0][2], 1000.0)     # the engine-wide last PP line is the long request's
+        self.assertEqual({r for p, r, _g in seen["long"] if p}, {1000.0})
+        self.assertEqual({r for p, r, _g in seen["short"] if p}, {1000.0})
+
     def test_id_slot_goes_to_the_engine_as_slot(self):
         """A request's llama.cpp-style `id_slot` pins it to one conversation: the GEN line carries slot=<n>. A request
         without one, a negative one or a boolean sends no slot= (the engine picks the conversation as before)."""
