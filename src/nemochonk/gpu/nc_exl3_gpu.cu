@@ -1271,12 +1271,24 @@ struct KDj {
     size_t svh, suh;                  // byte offsets in the blob
     int n_in, n_out, ns, relu2;
     int x_stride, y_stride;
+    int rbase;                        // (MAYA_NC_DENSE_FOLD, ns > 1) the job's first output block's ticket in cnt
 };
 struct KDense {
     KDj j[kNcDenseJobs];
     int blk_end[kNcDenseJobs];        // a job's last block + 1 (the reduce: its last output block + 1, split jobs only)
     int T;
+    unsigned* cnt;                    // (MAYA_NC_DENSE_FOLD) an output block's tickets: its slices done; null: the
+                                      // reduce kernel runs after the launch
 };
+
+// (MAYA_NC_DENSE_FOLD) a slice's sums written by another block of the launch, read past this compute unit's caches
+__device__ __forceinline__ float nc_ld_part(const float* p) {
+#if defined(MAYA_USE_HIP)
+    return __hip_atomic_load(const_cast<float*>(p), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    return *(const volatile float*) p;
+#endif
+}
 
 // one warp: an activation's 128 outputs of a block - (H(red) * svh), through the squared ReLU when the matrix feeds
 // one - to its row y: the columns c00 on, or the rows perm names
@@ -1324,6 +1336,30 @@ __global__ void EXL3_BOUNDS(kMinBlocksMv<K2>) nc_dense_mv_kernel(const KDense b)
     const int half = threadIdx.x >> 7, col = threadIdx.x & 127;
     for (int c = half; c < nc; c += 2)
         J.part[((size_t) c * J.ns + sp) * J.n_out + g * kCols + col] = sm.out[c * kCols + col];
+    if (b.cnt == nullptr) return;
+    // (MAYA_NC_DENSE_FOLD) the output block's last slice to finish adds its ns slices in order and runs the epilogue:
+    // nc_dense_reduce_kernel's sums and order, without its launch; the ticket goes back to 0 for the next launch
+    __shared__ unsigned last;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence();
+        unsigned* tk = b.cnt + J.rbase + g;
+        last = atomicAdd(tk, 1u) == (unsigned) (J.ns - 1) ? 1u : 0u;
+        if (last) *(volatile unsigned*) tk = 0u;
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    for (int c = half; c < nc; c += 2) {
+        const float* p = J.part + (size_t) c * J.ns * J.n_out + g * kCols + col;
+        float s = nc_ld_part(p);
+        for (int i = 1; i < J.ns; ++i) s = __fadd_rn(s, nc_ld_part(p + (size_t) i * J.n_out));
+        sm.out[c * kCols + col] = s;
+    }
+    __syncthreads();
+    if (warp < nc)
+        nc_dense_out(sm.out + warp * kCols, (const uint16_t*) (blob + J.svh) + g * kCols, J.relu2 != 0,
+                     J.perm != nullptr ? J.perm + g * kCols : nullptr, J.y + (size_t) warp * J.y_stride, g * kCols);
 }
 
 // grid (the split jobs' output blocks, T), 128 threads: a block's ns slices added in order, then the epilogue
@@ -1749,6 +1785,19 @@ void exl3_gpu_launch_dense(const exl3_dense_job* jobs, int n_jobs, int T, int wa
     const cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
     bool   done[64] = {};
     size_t part_used = 0;
+    // MAYA_NC_DENSE_FOLD=1 (opt-in): a split matrix's reduce in its last slice's block (nc_dense_mv_kernel), not a
+    // second launch - the same sums in the same order.  Its tickets: the scratch's last kFoldCnt words (zeroed at
+    // allocation; every ticket goes back to 0)
+    static const bool fold = [] {
+        const char* v = std::getenv("MAYA_NC_DENSE_FOLD");
+        return v != nullptr && std::atoi(v) > 0;
+    }();
+    constexpr size_t kFoldCnt = 4096;
+    unsigned* cnt = nullptr;
+    if (fold && part != nullptr && part_floats > 2 * kFoldCnt) {
+        part_floats -= kFoldCnt;
+        cnt = reinterpret_cast<unsigned*>(part + part_floats);
+    }
     if (n_jobs > 64) { throw nc::error("nc_exl3_gpu: too many dense jobs"); }
     for (int first = 0; first < n_jobs; ++first) {
         if (done[first]) { continue; }
@@ -1756,6 +1805,7 @@ void exl3_gpu_launch_dense(const exl3_dense_job* jobs, int n_jobs, int T, int wa
         const int k2 = nc_exl3_k2(jobs[first].type);
         KDense b{}, r{};
         b.T = r.T = T;
+        b.cnt = cnt;
         int n = 0, blocks = 0, rblocks = 0;
         for (int i = first; i < n_jobs && n < kNcDenseJobs; ++i) {
             const exl3_dense_job& q = jobs[i];
@@ -1788,6 +1838,7 @@ void exl3_gpu_launch_dense(const exl3_dense_job* jobs, int n_jobs, int T, int wa
                 if (ns < 2) { ns = 1; }
             }
             J.ns = ns;
+            J.rbase = rblocks;
             if (ns > 1) {
                 J.part = part + part_used;
                 part_used += (size_t) T * (size_t) ns * (size_t) q.n_out;
@@ -1803,10 +1854,13 @@ void exl3_gpu_launch_dense(const exl3_dense_job* jobs, int n_jobs, int T, int wa
             b.blk_end[i] = blocks;
             r.blk_end[i] = rblocks;
         }
+        if (rblocks > (int) kFoldCnt && cnt != nullptr) {
+            throw nc::error("nc_exl3_gpu: too many split output blocks for MAYA_NC_DENSE_FOLD");
+        }
         if (!dispatch_dense<RunDenseMv>(k2, b, blocks, s)) {
             throw nc::error("nc_exl3_gpu: dense K not covered");
         }
-        if (rblocks > 0) {
+        if (rblocks > 0 && cnt == nullptr) {
             const dim3 grid((unsigned) rblocks, (unsigned) T);
             nc_dense_reduce_kernel<<<grid, kCols, 0, s>>>(r);
         }
