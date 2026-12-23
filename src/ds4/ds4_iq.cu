@@ -678,7 +678,19 @@ template <int T>
 __device__ __forceinline__ void deq8(const uint8_t* __restrict__ row, int kb, int p, const uint32_t* tab, float* w) {
     const int ib = kb & 7;
     const uint8_t* b = row + (size_t) (kQK<T> == 32 ? kb : kb >> 3) * Ty<T>::B;
-    if constexpr (T == kIQ2_XXS) {
+    if constexpr (T == kMXFP4) {
+        static constexpr signed char kMxLut[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+        const uint32_t e = b[0];
+        const float dl = __uint_as_float(e < 2 ? 0x00200000u << e : (e - 1) << 23);
+        const int b0 = (p & 1) * 8, hn = p >> 1;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t c = b[1 + b0 + j];
+            w[j] = (float) kMxLut[hn ? (c >> 4) : (c & 15u)] * dl;
+        }
+        (void) ib;
+        (void) tab;
+    } else if constexpr (T == kIQ2_XXS) {
         const uint8_t* q = b + 2 + 8 * ib;
         const uint32_t a1 = ld2(q + 4);
         const uint2 g = ((const uint2*) tab)[q[p]];
@@ -3723,11 +3735,16 @@ static unsigned grid_for(long long items) {
     return (unsigned) std::max<long long>(1, std::min<long long>(4096, (items + kThreads - 1) / kThreads));
 }
 bool f16_rows(int type, const uint8_t* w, int k, int n, uint16_t* dst, int ldd, cudaStream_t s) {
-    if (k % block_values(type) != 0 || k % 32 != 0 || n < 1 || ldd % 8 != 0 || ((uintptr_t) dst & 15) != 0)
+    const int bv = type == kMXFP4 ? 32 : block_values(type);
+    if (k % bv != 0 || k % 32 != 0 || n < 1 || ldd % 8 != 0 || ((uintptr_t) dst & 15) != 0)
         return false;
     const unsigned blocks = grid_for((long long) n * (k / 8));
 #define FR_(T) pdl_launch(f16_rows_kernel<T>, blocks, kThreads, 0, s, w, k, n, dst, ldd)
-    DS4_IQ_SWITCH_MV(type, FR_)
+    if (type == kMXFP4) {
+        FR_(kMXFP4);
+    } else {
+        DS4_IQ_SWITCH_MV(type, FR_)
+    }
 #undef FR_
     return cudaGetLastError() == cudaSuccess;
 }
