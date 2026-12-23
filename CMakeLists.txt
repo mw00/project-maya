@@ -1634,6 +1634,13 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     target_include_directories(ds4_iq_host_test PRIVATE third_party/ggml)
     target_link_libraries(ds4_iq_host_test PRIVATE maya_kernels_cpu)
     add_test(NAME ds4_iq_host_test COMMAND ds4_iq_host_test)
+    # the CPU lane's IQ2_XXS / IQ2_S rows' Zen 3 AVX2 form (form 4 / 14: one index load a chunk, the grid by scalar
+    # table loads) against form 1 / 11 and ggml-cpu's dot, bit for bit; one thread, no GPU; exits 77 without AVX2 + FMA
+    add_executable(ds4_iq2v_rows_test tests/ds4_iq2v_rows_test.cpp)
+    target_include_directories(ds4_iq2v_rows_test PRIVATE third_party/ggml)
+    target_link_libraries(ds4_iq2v_rows_test PRIVATE maya_kernels_cpu)
+    add_test(NAME ds4_iq2v_rows_test COMMAND ds4_iq2v_rows_test)
+    set_tests_properties(ds4_iq2v_rows_test PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
     add_executable(ds4_reader_cpus_test tests/ds4_reader_cpus_test.cpp)
     target_include_directories(ds4_reader_cpus_test PRIVATE src)
     add_test(NAME ds4_reader_cpus_test COMMAND ds4_reader_cpus_test)
