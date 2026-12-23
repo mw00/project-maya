@@ -940,6 +940,22 @@ int run(int argc, char ** argv) {
                                    (std::getenv("MAYA_NC_VISION_CPU") == nullptr ||
                                     std::string(std::getenv("MAYA_NC_VISION_CPU")) != "1");
             if (want_vgpu) { vision_gpu = a.gpus.empty() ? 0 : a.gpus[0]; }
+            // MAYA_NC_VISION_GPU=N: run the on-demand vision tower on GPU N (CUDA device id, as in --gpus) instead of
+            // the first GPU, e.g. one with more VRAM left after the weights
+            if (const char * vg = std::getenv("MAYA_NC_VISION_GPU"); want_vgpu && vg && *vg) {
+                char *     end = nullptr;
+                const long n   = std::strtol(vg, &end, 10);
+                if (end != vg && *end == '\0' && n >= 0 && n <= (long) std::numeric_limits<int>::max()) {
+                    if (!a.gpus.empty() && std::find(a.gpus.begin(), a.gpus.end(), (int) n) == a.gpus.end()) {
+                        say("maya-nemochonk: MAYA_NC_VISION_GPU=" + std::to_string(n) +
+                            " is not one of --gpus; ignored");
+                    } else {
+                        vision_gpu = (int) n;
+                    }
+                } else {
+                    say(std::string("maya-nemochonk: MAYA_NC_VISION_GPU=") + vg + " is not a GPU number; ignored");
+                }
+            }
             say("maya-nemochonk: vision mmproj " + a.mmproj_path + ": " + vision_proj->describe() +
                 (vision_gpu >= 0 ? (" (on-demand GPU " + std::to_string(vision_gpu) + ", 0 MiB resident)") : " (CPU)"));
         } catch (const std::exception & e) {

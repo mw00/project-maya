@@ -314,6 +314,14 @@
    "tested_on": "-"
   },
   {
+   "id": "nc-vision-gpu",
+   "feature": "NemoChonk Nano's vision tower on a chosen GPU (MAYA_NC_VISION_GPU)",
+   "covers": [
+    "setting:MAYA_NC_VISION_GPU"
+   ],
+   "status": "n/a: maya-nemochonk's own on-demand vision tower (an opt-in)"
+  },
+  {
    "id": "kv-spill",
    "feature": "The K/V spilled to disk (--kv-spill, --kv-spill-dir)",
    "covers": [

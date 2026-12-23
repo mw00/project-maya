@@ -3493,3 +3493,13 @@ unset.
 |---|---|---|
 | `--repeatable` / `MAYA_NC_REPEATABLE=1` | off | Opt-in cross-start repeatability for `maya-nemochonk` (zero speed cost to default runs): freezes `draft_policy` to its fixed cost curve and deterministic draft step cost (ignoring wall-clock `draft_ms`/`verify_ms` so greedy MTP chooses identical draft windows across starts), replaces load-time wall-clock `PrefillStageCost` microbenchmarks with deterministic fixed seeds, skips the startup multi-GPU bandwidth probe (`MAYA_NC_BW_PROBE`), and disables runtime expert promotion/rebalancing/hot-swapping (`promote_enabled_ = false`, `rebalance_every_ = 0`, `hot_swap_ = false`) |
 | `MAYA_NC_DRAFT_PROG_CONF=1` | `0` (off) | Opt-in progressive per-step confidence schedule for sampled MTP drafting (applied identically in both nucleus and full-row paths: step 1 capped at `0.22`, step 2 unchanged, step 3+ floored at `0.65`, still honouring `spec_n_min` free steps). Off by default so explicit and default `spec_min_p` thresholds are honoured verbatim; automatically ignored whenever `--spec-min-p` / `spec_min_p` is set explicitly or `--repeatable` / `MAYA_NC_REPEATABLE=1` is active. Note: enabling this changes the number of sampled draft proposals and therefore the RNG draw order for acceptance/residual sampling on fixed seeds, while preserving the exact target sampling distribution |
+
+## NemoChonk Nano: the vision tower's GPU (`MAYA_NC_VISION_GPU`, opt-in)
+
+With `--mmproj`, NemoChonk Nano's vision tower runs on demand on a GPU (its weights are uploaded per picture, nothing
+stays resident) - the first GPU of `--gpus` unless `--vision-cpu` is given. On several GPUs the first one is often the
+fullest. This setting picks another one. Nothing changes while it is unset.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_VISION_GPU` | unset (the first GPU of `--gpus`) | `N`: run the vision tower on CUDA device `N` (numbered as in `--gpus`). The load line `vision mmproj ... (on-demand GPU N, 0 MiB resident)` shows the choice; a value that is not a number, or a GPU outside `--gpus`, is ignored with a log line. No effect with `--vision-cpu` or the CPU backend. |
