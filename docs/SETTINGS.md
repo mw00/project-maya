@@ -3482,6 +3482,13 @@ unset.
 - `MAYA_NC_RESERVE_GB_LIST=<g0>,<g1>,...` (default unset): `--reserve-gb` for each GPU.
 - `MAYA_NC_SEAL4_STAGE` (default `1`, `0` turns it off): with `--kv seal4 --kv-streaming on`, prompt chunks copy the blocks they need from host RAM
   into a small VRAM stage first (about 71 MiB per GPU on the 95B model). Long prompts read faster.
+- `MAYA_NC_SEAL4_TAIL_RING` (default `1`, `0` turns it off): with `--kv seal4 --kv-streaming on` and the index in VRAM, a conversation's
+  newest K/V live in the part of its index buffer that it has not grown into yet, so attention reads them from VRAM and not
+  from host RAM. Uses no extra VRAM; the ring shrinks as the conversation grows, down to `--kv-resident` near the full context.
+- `MAYA_NC_TOPK_SLOTS_SPLIT` (default `1`) and `MAYA_NC_STEP_NUCLEUS` (default `1`): with several conversations in one decode step, the
+  index's top-k runs over the whole GPU, and sampled requests are drawn from a candidate list made on the GPU instead of a copy
+  of every logit. Same tokens either way; `0` turns one off.
+- `MAYA_NC_KV_NUMA` (default `1`, Linux): each GPU's host K/V mirror is allocated in the RAM of its own CPU socket.
 
 ## NemoChonk Nano: repeatable mode (`--repeatable` / `MAYA_NC_REPEATABLE`)
 

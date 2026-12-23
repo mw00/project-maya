@@ -20619,12 +20619,13 @@ using nc::nc_pdl_trigger;
 using nc::pdl_launch;
 #endif
 
-// While it lives, pages this thread allocates come from the RAM next to a GPU (preferred, not forced: the other node
-// still serves when that one is full). Without it a pinned buffer lands on whichever socket the thread runs on, and a
+// While it lives, pages this thread allocates come from the RAM next to a GPU. Forced when the node has the room, counting
+// its page cache, which only a forced allocation reclaims (a model file just read usually fills the node); preferred
+// otherwise. Without it a pinned buffer lands on whichever socket the thread runs on, and a
 // GPU of the other socket reads it over the link between them. MAYA_NC_KV_NUMA=0: off. Linux only.
 struct gpu_node_scope {
     bool set = false;
-    explicit gpu_node_scope(int runtime) {
+    explicit gpu_node_scope(int runtime, uint64_t bytes) {
 #if defined(__linux__) && defined(SYS_set_mempolicy) && !defined(MAYA_USE_SYCL)
         const char * e = std::getenv("MAYA_NC_KV_NUMA");
         if (e != nullptr && std::strcmp(e, "0") == 0) { return; }
@@ -20635,16 +20636,27 @@ struct gpu_node_scope {
         int node = -1;
         if (!(f >> node) || node < 0 || node >= 64) { return; }
         const unsigned long mask = 1ul << node;
-        set = syscall(SYS_set_mempolicy, 1 /* MPOL_PREFERRED */, &mask, sizeof(mask) * 8u + 1u) == 0;
+        std::ifstream mi("/sys/devices/system/node/node" + std::to_string(node) + "/meminfo");
+        uint64_t    room_kb = 0;
+        std::string line;
+        while (std::getline(mi, line)) {
+            for (const char * key : {"MemFree:", "Active(file):", "Inactive(file):"}) {
+                const size_t at = line.find(std::string(" ") + key);
+                if (at != std::string::npos) { room_kb += std::strtoull(line.c_str() + at + 1 + std::strlen(key), nullptr, 10); }
+            }
+        }
+        const int policy = room_kb * 1024ull >= bytes + (3ull << 30) ? 2 /* MPOL_BIND */ : 1 /* MPOL_PREFERRED */;
+        set = syscall(SYS_set_mempolicy, policy, &mask, sizeof(mask) * 8u + 1u) == 0;
 #else
-        (void) runtime;
+        (void) runtime; (void) bytes;
 #endif
     }
-    ~gpu_node_scope() {
+    void end() {
 #if defined(__linux__) && defined(SYS_set_mempolicy) && !defined(MAYA_USE_SYCL)
-        if (set) { (void) syscall(SYS_set_mempolicy, 0 /* MPOL_DEFAULT */, nullptr, 0ul); }
+        if (set) { (void) syscall(SYS_set_mempolicy, 0 /* MPOL_DEFAULT */, nullptr, 0ul); set = false; }
 #endif
     }
+    ~gpu_node_scope() { end(); }
     gpu_node_scope(const gpu_node_scope &) = delete;
     gpu_node_scope & operator=(const gpu_node_scope &) = delete;
 };
@@ -28507,111 +28519,7 @@ class cuda_backend final : public backend {
     }
     void seq_free(int32_t seq) override {
         need(seq);
-        const SeqGpu * sp = seqs_[(size_t) seq].get();
-        for (auto it = tp_graphs_.begin(); it != tp_graphs_.end(); ) {
-            if (it->first.seq == sp) {
-                for (int d = 0; d < tp_n_; ++d) {
-                    if (it->second.execs[d]) {
-                        cudaSetDevice(devs_[(size_t) d].runtime);
-                        cudaGraphExecDestroy(it->second.execs[d]);
-                    }
-                }
-                it = tp_graphs_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        for (auto it = mtp_graphs_.begin(); it != mtp_graphs_.end(); ) {
-            if (it->first.seq == sp) {
-                for (int d = 0; d < tp_n_; ++d) {
-                    if (it->second.execs[d]) {
-                        cudaSetDevice(devs_[(size_t) d].runtime);
-                        cudaGraphExecDestroy(it->second.execs[d]);
-                    }
-                }
-                it = mtp_graphs_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        for (auto it = pipe_graphs_.begin(); it != pipe_graphs_.end(); ) {
-            if (it->first.seq == sp) {
-                for (size_t s = 0; s < it->second.execs.size(); ++s) {
-                    if (it->second.execs[s]) {
-                        const int di = s < pipe_segs_.size() ? pipe_segs_[s].di : 0;
-                        cudaSetDevice(devs_[(size_t) di].runtime);
-                        cudaGraphExecDestroy(it->second.execs[s]);
-                    }
-                }
-                if (it->second.head_exec) {
-                    cudaSetDevice(devs_[0].runtime);
-                    cudaGraphExecDestroy(it->second.head_exec);
-                }
-                it = pipe_graphs_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        drain_mixed_helper_if_needed();
-        for (auto it = mixed_graphs_.begin(); it != mixed_graphs_.end(); ) {
-            if (it->first.seq == sp) {
-                if (it->second.lead_exec) {
-                    cudaSetDevice(devs_[0].runtime);
-                    cudaGraphExecDestroy(it->second.lead_exec);
-                }
-                if (it->second.helper_exec && helper_di_ >= 0) {
-                    cudaSetDevice(devs_[(size_t) helper_di_].runtime);
-                    cudaGraphExecDestroy(it->second.helper_exec);
-                }
-                it = mixed_graphs_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        for (auto it = mtp_mixed_graphs_.begin(); it != mtp_mixed_graphs_.end(); ) {
-            if (it->first.seq == sp) {
-                if (it->second.lead_exec) {
-                    cudaSetDevice(devs_[0].runtime);
-                    cudaGraphExecDestroy(it->second.lead_exec);
-                }
-                if (it->second.helper_exec && helper_di_ >= 0) {
-                    cudaSetDevice(devs_[(size_t) helper_di_].runtime);
-                    cudaGraphExecDestroy(it->second.helper_exec);
-                }
-                it = mtp_mixed_graphs_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        for (auto it = mtp_pipe_graphs_.begin(); it != mtp_pipe_graphs_.end(); ) {
-            if (it->first.seq == sp) {
-                if (it->second) {
-                    cudaSetDevice(devs_[0].runtime);
-                    cudaGraphExecDestroy(it->second);
-                }
-                it = mtp_pipe_graphs_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        for (auto it = cpu_moe_layer_graphs_.begin(); it != cpu_moe_layer_graphs_.end(); ) {
-            if (it->first.seq == sp) {
-                cudaSetDevice(devs_[(size_t) it->second.di].runtime);
-                if (it->second.exec) { cudaGraphExecDestroy(it->second.exec); }
-                it = cpu_moe_layer_graphs_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        for (auto it = cpu_moe_full_graphs_.begin(); it != cpu_moe_full_graphs_.end(); ) {
-            if (it->first.seq == sp) {
-                cudaSetDevice(devs_[0].runtime);
-                if (it->second.exec) { cudaGraphExecDestroy(it->second.exec); }
-                it = cpu_moe_full_graphs_.erase(it);
-            } else {
-                ++it;
-            }
-        }
+        drop_seq_graphs(seqs_[(size_t) seq].get());
         free_seq(*seqs_[(size_t) seq]);
         seqs_[(size_t) seq].reset();
         live_.erase(std::find(live_.begin(), live_.end(), seq));
@@ -28669,6 +28577,7 @@ class cuda_backend final : public backend {
         const SeqGpu & a = *seqs_[(size_t) src];
         SeqGpu & b = *seqs_[(size_t) dst];
         if (&a == &b) { return; }
+        ring_fit(b, a.len, /*refill=*/false);
         b.len = a.len;
         b.kv_mode = a.kv_mode;
         for (size_t i = 0; i < a.gdp.size(); ++i) {
@@ -28693,14 +28602,11 @@ class cuda_backend final : public backend {
                 }
                 const int64_t total_blks = seal4_blocks_for(n_rows);
                 if (kv_stream_on_) {
-                    const int64_t nv_blks = std::min<int64_t>(total_blks, ka.seal4.ring_blocks);
-                    const size_t pb = seal4_pool_bytes(nv_blks, 1, (int) D_);
                     const size_t hpb = seal4_pool_bytes(total_blks, 1, (int) D_);
-                    NCCK(cudaMemcpy(kb.k, ka.k, pb, cudaMemcpyDeviceToDevice));
-                    NCCK(cudaMemcpy(kb.v, ka.v, pb, cudaMemcpyDeviceToDevice));
                     NCCK(cudaDeviceSynchronize());
                     std::memcpy(kb.h_k, ka.h_k, hpb);
                     std::memcpy(kb.h_v, ka.h_v, hpb);
+                    seal4_refill_ring(kb, n_rows, total_blks * kSealBlockToks);  // the rings may differ in size
                     if (kv_idx_host_) { std::memcpy(kb.h_idx_k, ka.h_idx_k, (size_t) n_rows * rb_i); }
                     else { NCCK(cudaMemcpy(kb.idx_k, ka.idx_k, (size_t) n_rows * rb_i, cudaMemcpyDeviceToDevice)); }
                 } else {
@@ -28790,6 +28696,7 @@ class cuda_backend final : public backend {
             throw error("append: invalid verify_window size");
         }
         st.vw_active = false;
+        ring_fit(st, len0 + in.n);
         append_result r;
         int64_t step = opt.chunk > 0 ? opt.chunk
                                      : std::max<int64_t>({1, (int64_t) opt_.n_ubatch, (int64_t) batch_max_});
@@ -29049,7 +28956,10 @@ class cuda_backend final : public backend {
             int B = (int) std::min<size_t>((size_t) lim, slots.size() - off);
             if (slots.size() - off - (size_t) B == 1 && B > 1) { --B; }  // never leave a 1-slot tail chunk
             const BatchSlot * chunk = slots.data() + off;
-            for (int j = 0; j < B; ++j) { maybe_switch_kv_auto(*chunk[j].st, 1); }
+            for (int j = 0; j < B; ++j) {
+                maybe_switch_kv_auto(*chunk[j].st, 1);
+                ring_fit(*chunk[j].st, chunk[j].pos0 + 1);
+            }
             if (!tp_) {
                 // PP/single-GPU chunk: run_step_batch_pp_impl reads each layer's weights once for all B rows
                 // (run_moe accounts host_vram_hits_ itself, unlike the TP dev path, so no manual tally here).
@@ -29509,6 +29419,7 @@ class cuda_backend final : public backend {
         // mode across the batch, with seal4 pointers present where mode 3 needs them.
         for (const PackedSpan & sp : spans) {
             maybe_switch_kv_auto(*sp.st, sp.n);
+            ring_fit(*sp.st, sp.st->len + sp.n);
         }
         {
             int kv_mode0 = -1;
@@ -30678,6 +30589,7 @@ class cuda_backend final : public backend {
         const size_t n_kv = (size_t) sparse_count_ + (mtp_ ? 1u : 0u);
         const size_t rb_i = kv_row_bytes(idx_kv_mode(), Id_);
         const size_t sink_b = 2u * (((size_t) kSealSinkToks * (size_t) D_ * 2u + 15u) & ~size_t(15u));  // K and V
+        ring_fit(b, n, /*refill=*/false);
         b.kv_mode = a.kv_mode;
         for_each_dev_parallel([&](int di) {
             for (size_t i = 0; i < n_kv; ++i) {
@@ -31061,6 +30973,7 @@ class cuda_backend final : public backend {
         struct KvSt {
             int di = 0;
             uint8_t * k = nullptr, * v = nullptr, * idx_k = nullptr;
+            uint8_t * k0 = nullptr, * v0 = nullptr;  // k and v as allocated (ring_fit moves k and v)
             uint8_t * h_k = nullptr, * h_v = nullptr, * hd_k = nullptr, * hd_v = nullptr, * h_idx_k = nullptr;
             bool h_k_pooled = false, h_v_pooled = false;
             void * seal4_aux = nullptr;
@@ -31080,6 +30993,7 @@ class cuda_backend final : public backend {
         bool    vw_active = false;
         int64_t vw_len0 = 0;
         int64_t vw_n = 0;
+        int64_t ring_bound = 0;  // the K/V ring lies behind this many index rows (0: in k0 / v0)
     };
     // One sequence's decode step inside a batched step_batch (see step_batch()): pos0 is its length before the step.
     struct BatchSlot {
@@ -32709,8 +32623,15 @@ class cuda_backend final : public backend {
             cudaSetDevice(devs_[di].runtime);
             uint8_t * h_base = nullptr;
             void * d_base = nullptr;
-            const gpu_node_scope near_gpu(devs_[di].runtime);
-            if (cudaHostAlloc(&h_base, dev_b, flags) != cudaSuccess || !h_base) {
+            gpu_node_scope near_gpu(devs_[di].runtime, (uint64_t) dev_b);
+            cudaError_t    he = cudaHostAlloc(&h_base, dev_b, flags);
+            if (he != cudaSuccess && near_gpu.set) {  // the node had less than it said: from anywhere
+                cudaGetLastError();
+                near_gpu.end();
+                he = cudaHostAlloc(&h_base, dev_b, flags);
+            }
+            near_gpu.end();
+            if (he != cudaSuccess || !h_base) {
                 cudaGetLastError();
                 break;
             }
@@ -32748,6 +32669,8 @@ class cuda_backend final : public backend {
             NCCK(cudaMalloc(&kv.v, vb ? vb : 1u));
             if (kb) { NCCK(cudaMemset(kv.k, 0, kb)); }
             if (vb) { NCCK(cudaMemset(kv.v, 0, vb)); }
+            kv.k0 = kv.k;
+            kv.v0 = kv.v;
 #if defined(MAYA_USE_HIP)
             const unsigned int kv_host_flags = cudaHostAllocMapped | cudaHostAllocPortable | hipHostMallocCoherent;
 #else
@@ -32870,8 +32793,9 @@ class cuda_backend final : public backend {
     void free_seq(SeqGpu & s) {
         auto free_kv_one = [&](SeqGpu::KvSt & kv) {
             cudaSetDevice(devs_[(size_t) kv.di].runtime);
-            if (kv.k) { cudaFree(kv.k); kv.k = nullptr; }
-            if (kv.v) { cudaFree(kv.v); kv.v = nullptr; }
+            if (kv.k0) { cudaFree(kv.k0); }
+            if (kv.v0) { cudaFree(kv.v0); }
+            kv.k = kv.v = kv.k0 = kv.v0 = nullptr;
             if (kv.h_k) {
                 if (kv.h_k_pooled && (size_t) kv.di < kv_host_pool_.size()) {
                     kv_host_pool_[(size_t) kv.di].push_back({kv.h_k, kv.hd_k});
@@ -33164,6 +33088,171 @@ class cuda_backend final : public backend {
         seal4_set_sealed_until(kv.seal4, (int32_t) until, nullptr);
         NCCK(cudaGetLastError());
         kv.n = n;
+    }
+
+    // The graphs captured for one sequence hold its buffer addresses.
+    void drop_seq_graphs(const SeqGpu * sp) {
+        for (auto it = tp_graphs_.begin(); it != tp_graphs_.end(); ) {
+            if (it->first.seq == sp) {
+                for (int d = 0; d < tp_n_; ++d) {
+                    if (it->second.execs[d]) {
+                        cudaSetDevice(devs_[(size_t) d].runtime);
+                        cudaGraphExecDestroy(it->second.execs[d]);
+                    }
+                }
+                it = tp_graphs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = mtp_graphs_.begin(); it != mtp_graphs_.end(); ) {
+            if (it->first.seq == sp) {
+                for (int d = 0; d < tp_n_; ++d) {
+                    if (it->second.execs[d]) {
+                        cudaSetDevice(devs_[(size_t) d].runtime);
+                        cudaGraphExecDestroy(it->second.execs[d]);
+                    }
+                }
+                it = mtp_graphs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = pipe_graphs_.begin(); it != pipe_graphs_.end(); ) {
+            if (it->first.seq == sp) {
+                for (size_t s = 0; s < it->second.execs.size(); ++s) {
+                    if (it->second.execs[s]) {
+                        const int di = s < pipe_segs_.size() ? pipe_segs_[s].di : 0;
+                        cudaSetDevice(devs_[(size_t) di].runtime);
+                        cudaGraphExecDestroy(it->second.execs[s]);
+                    }
+                }
+                if (it->second.head_exec) {
+                    cudaSetDevice(devs_[0].runtime);
+                    cudaGraphExecDestroy(it->second.head_exec);
+                }
+                it = pipe_graphs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        drain_mixed_helper_if_needed();
+        for (auto it = mixed_graphs_.begin(); it != mixed_graphs_.end(); ) {
+            if (it->first.seq == sp) {
+                if (it->second.lead_exec) {
+                    cudaSetDevice(devs_[0].runtime);
+                    cudaGraphExecDestroy(it->second.lead_exec);
+                }
+                if (it->second.helper_exec && helper_di_ >= 0) {
+                    cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+                    cudaGraphExecDestroy(it->second.helper_exec);
+                }
+                it = mixed_graphs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = mtp_mixed_graphs_.begin(); it != mtp_mixed_graphs_.end(); ) {
+            if (it->first.seq == sp) {
+                if (it->second.lead_exec) {
+                    cudaSetDevice(devs_[0].runtime);
+                    cudaGraphExecDestroy(it->second.lead_exec);
+                }
+                if (it->second.helper_exec && helper_di_ >= 0) {
+                    cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+                    cudaGraphExecDestroy(it->second.helper_exec);
+                }
+                it = mtp_mixed_graphs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = mtp_pipe_graphs_.begin(); it != mtp_pipe_graphs_.end(); ) {
+            if (it->first.seq == sp) {
+                if (it->second) {
+                    cudaSetDevice(devs_[0].runtime);
+                    cudaGraphExecDestroy(it->second);
+                }
+                it = mtp_pipe_graphs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = cpu_moe_layer_graphs_.begin(); it != cpu_moe_layer_graphs_.end(); ) {
+            if (it->first.seq == sp) {
+                cudaSetDevice(devs_[(size_t) it->second.di].runtime);
+                if (it->second.exec) { cudaGraphExecDestroy(it->second.exec); }
+                it = cpu_moe_layer_graphs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = cpu_moe_full_graphs_.begin(); it != cpu_moe_full_graphs_.end(); ) {
+            if (it->first.seq == sp) {
+                cudaSetDevice(devs_[0].runtime);
+                if (it->second.exec) { cudaGraphExecDestroy(it->second.exec); }
+                it = cpu_moe_full_graphs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    // The K/V ring of a streamed seal4 cache in the free end of the sequence's own index buffer. That buffer has rows for
+    // the whole context in VRAM (4-bit keys: 72 B a row against 288 B of K and V); a sequence of 77K tokens in a 256K
+    // context leaves room for its newest ~45K tokens of K/V, which attention then reads from VRAM and not over PCIe.
+    // The ring starts behind ring_bound index rows and moves up (smaller, refilled from the host mirror) as the
+    // sequence grows; near the full context it is the small ring of --kv-resident again. Needs no VRAM of its own.
+    int64_t tail_ring_blocks(int64_t bound) const {
+        const uint64_t ib = idx_buf_bytes_for(n_ctx_), at = tail_ring_at(bound);
+        return at < ib ? (int64_t) ((ib - at) / (2u * seal4_pool_bytes(1, 1, (int) D_))) : 0;
+    }
+    uint64_t tail_ring_at(int64_t bound) const {
+        return ((uint64_t) bound * (uint64_t) kv_row_bytes(idx_kv_mode(), Id_) + 255u) & ~uint64_t(255u);
+    }
+
+    // Called before st is made n_end inputs long: keeps the ring clear of the index rows. refill = false: the caller
+    // writes the sequence anew and fills the ring itself.
+    void ring_fit(SeqGpu & st, int64_t n_end, bool refill = true) {
+        static const bool on = (env_flag("MAYA_NC_SEAL4_TAIL_RING") != 0);
+        if (!on || !kv_stream_on_ || kv_mode_ != 3 || kv_idx_host_ || D_ != Vd_ || st.kv.empty()) { return; }
+        // A move costs one refill, so in steps: 8192 rows of a 256K context, with 2048 more kept clear.
+        const int64_t step  = std::max<int64_t>(64, std::min<int64_t>(8192, n_ctx_ / 32));
+        const int64_t guard = std::max<int64_t>(64, step / 4);
+        const int64_t base  = seal4_blocks_for(kv_res_);
+        const int64_t bound = std::min<int64_t>(n_ctx_, (n_end + guard + step - 1) / step * step);
+        const int64_t have  = st.kv[0].seal4.ring_blocks;
+        const int64_t next  = std::max<int64_t>(base, tail_ring_blocks(bound));
+        const bool    must  = st.ring_bound > 0 && n_end + 64 > st.ring_bound;
+        const bool    gain  = have * kSealBlockToks < n_end && next >= have + have / 4;
+        if (!must && !gain) { return; }
+        const bool    tail  = next > base;
+        const int64_t keep  = refill ? st.len : 0;
+        drop_seq_graphs(&st);
+        for_each_dev_parallel([&](int di) {
+            for (size_t i = 0; i < (size_t) sparse_count_; ++i) {
+                SeqGpu::KvSt & kv = *copies_of_kv(st, i)[(size_t) di];
+                cudaSetDevice(devs_[(size_t) kv.di].runtime);
+                if (i == 0 || !tp_) { NCCK(cudaDeviceSynchronize()); }
+                kv.k = tail ? kv.idx_k + tail_ring_at(bound) : kv.k0;
+                kv.v = tail ? kv.k + seal4_pool_bytes(next, 1, (int) D_) : kv.v0;
+                seal4_assign_aux(kv.seal4, kv.k, kv.v, kv.hd_k, kv.hd_v, kv.seal4_aux, 1, (int) D_, next);
+                // whole blocks as the mirror has them; the ones past sealed_until are not read
+                if (keep > 0) { seal4_refill_ring(kv, keep, seal4_blocks_for(keep) * kSealBlockToks); }
+            }
+        });
+        st.ring_bound = tail ? bound : 0;
+        static bool said = false;
+        if (tail && !said) {
+            said = true;
+            std::fprintf(stderr, "nemochonk: seal4 ring in the free end of the index buffer: %lld tokens of K/V in VRAM at %lld "
+                         "(--kv-resident %lld; MAYA_NC_SEAL4_TAIL_RING=0: off)\n",
+                         (long long) (next * kSealBlockToks), (long long) n_end, (long long) kv_res_);
+        }
+        if (std::getenv("MAYA_NC_RING_DEBUG") != nullptr) {
+            std::fprintf(stderr, "ring_fit: n_end=%lld bound=%lld blocks %lld -> %lld refill=%d\n", (long long) n_end,
+                         (long long) st.ring_bound, (long long) have, (long long) next, refill ? 1 : 0);
+        }
     }
 
     // fn(device index) for every device, on a thread each (host copies of a long cache: one memcpy per NUMA side)
@@ -33678,6 +33767,7 @@ class cuda_backend final : public backend {
             NCCK(cudaDeviceSynchronize());
         }
         upload_gdp_bytes(st, data, gdp_offs);
+        ring_fit(st, (int64_t) len, /*refill=*/false);
         if (s4) {
             if (mtp_) { kv_offs.push_back(mtp_offs); }
             for_each_dev_parallel([&](int di) {
