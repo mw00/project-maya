@@ -20,10 +20,10 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 56 flags here, 54 in the plan.
 - hy4: 54 flags here, 48 in the plan.
 - distinct flags: 270 here, 264 in the plan.
-- docs/SETTINGS.md: 854 rows of its setting tables name a setting (ds4 273, hy4 128, ik2 83, ling 1, maya 238, mm3 45, shared 86); 1 more names none and is not an item (`Models page: Refusal ablation`). 745 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (745).
+- docs/SETTINGS.md: 856 rows of its setting tables name a setting (ds4 273, hy4 128, ik2 83, ling 1, maya 238, mm3 45, shared 88); 1 more names none and is not an item (`Models page: Refusal ablation`). 747 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (747).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 178, serve/server.py 21, serve/models.py 60.
 
-Rows: 121 (done 32, partial 23, planned 35, open 2, n/a 29).
+Rows: 122 (done 32, partial 23, planned 35, open 2, n/a 30).
 
 ## 2. The rows
 
@@ -105,6 +105,7 @@ Rows: 121 (done 32, partial 23, planned 35, open 2, n/a 29).
 | `nc-kv-host-shared` | NemoChonk Nano's one pinned host K/V copy shared by every TP GPU, fast pinned buffers | - | n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning | - | - | - | - | - | - | - |
 | `nc-kv-stage` | NemoChonk Nano's KV staging: a long prompt chunk's streamed K/V history staged in VRAM (MAYA_NC_KV_STAGE, MAYA_NC_KV_STAGE_ROWS, MAYA_NC_KV_PIECES, MAYA_NC_KV_IDX_HOST) | - | n/a: maya-nemochonk's own prompt path for its sparse attention (a CUDA-only opt-in); maya-qwen4moe has its own KV streaming (kv-streaming) | - | - | - | - | - | - | - |
 | `nc-parallel-batch` | NemoChonk Nano's --parallel extras: batched TP decode steps, prefill interleave, states before READY, a cap on drafting conversations | - | n/a: maya-nemochonk's own multi-conversation serve loop and TP step (opt-ins); maya-qwen4moe has its own --parallel path | - | - | - | - | - | - | - |
+| `nc-prefix-share` | NemoChonk Nano's prefix share across conversations | - | n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning | - | - | - | - | - | - | - |
 | `nc-startup` | NemoChonk Nano's faster start: per-GPU upload threads, prefault, background unmap, states while idle, slot check at take-back | - | n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning | - | - | - | - | - | - | - |
 | `nc-tp-idx0` | NemoChonk Nano's TP sparse index on GPU 0 only, selections broadcast over P2P (MAYA_NC_TP_IDX0) | - | n/a: maya-nemochonk's own sparse indexer under tensor parallel (a CUDA-only opt-in) | - | - | - | - | - | - | - |
 | `numa` | NUMA placement of the CPU lane and its memory | maya, ds4, ik2 | partial: the OS layer reads the host's NUMA nodes, CPU groups and affinity and is tested (tests/qwen4moe/test_os.cpp test_numa / test_groups / test_affinity); nothing places the CPU lane or its memory yet - the layer is not linked into the engine: GPU backend (G12), 3A (NUMA placement) | `file:src/qwen4moe/q4_os.h` | `tests/qwen4moe/test_os.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
@@ -676,6 +677,12 @@ NemoChonk Nano's KV staging: a long prompt chunk's streamed K/V history staged i
 NemoChonk Nano's --parallel extras: batched TP decode steps, prefill interleave, states before READY, a cap on drafting conversations
 
 - docs/SETTINGS.md: 5 rows: `MAYA_NC_BATCH`, `MAYA_NC_BATCH_NUCLEUS`, `MAYA_NC_PAR_DRAFT_MAX`, `MAYA_NC_PREFILL_INTERLEAVE`, `MAYA_NC_SEQ_PREALLOC`
+
+### nc-prefix-share
+
+NemoChonk Nano's prefix share across conversations
+
+- docs/SETTINGS.md: 2 rows: `MAYA_NC_PREFIX_SHARE`, `MAYA_NC_PREFIX_WAIT`
 
 ### nc-startup
 
@@ -2642,6 +2649,13 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_NC_UNMAP_BG` | shared | nc-startup |
 | `MAYA_NC_SEQ_PREALLOC_BG` | shared | nc-startup |
 | `MAYA_NC_SLOT_CHECK_AT_LOAD` | shared | nc-startup |
+
+#### NemoChonk Nano: prefix share across conversations (`MAYA_NC_PREFIX_SHARE`, opt-in)
+
+| Setting | Engine | Row |
+| --- | --- | --- |
+| `MAYA_NC_PREFIX_SHARE` | shared | nc-prefix-share |
+| `MAYA_NC_PREFIX_WAIT` | shared | nc-prefix-share |
 
 ### 4.5 Branches on a family, an engine_kind or a program name
 

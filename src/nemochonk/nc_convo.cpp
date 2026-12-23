@@ -205,10 +205,12 @@ struct convo::impl {
         uint64_t bytes = 0;
         bool     root  = false;
         bool     prot  = false;  // the current prompt's len - 1 or last-turn point: given up just before the root
+        bool     canon = false;  // its state is the one a read from 0 gives (convo::read's canon)
     };
     struct kept_point {
-        int64_t              pos  = 0;
-        bool                 root = false;
+        int64_t              pos   = 0;
+        bool                 root  = false;
+        bool                 canon = false;  // (not in the file: a point read back from it is not shared)
         std::vector<uint8_t> bytes;
     };
     struct kept_conv {
@@ -251,6 +253,9 @@ struct convo::impl {
     // the steering setting the live and kept conversations were read with (set_steer); 0 = none
     uint32_t steer_key  = 0;
     bool     steer_seen = false;
+    // the live state is the one a read of its inputs from 0 gives, bit for bit (every input read in canonical
+    // prompt steps: convo::read); an empty sequence is
+    bool     canon_state = true;
 
     impl(backend & b, const convo_options & opt, log_fn l) : be(b), o(opt), log(std::move(l)) {
         io       = be.state_io();
@@ -343,7 +348,7 @@ struct convo::impl {
 
     // Keeps a point the backend took (room was made for it); a backend that says more than it planned is held to the
     // budget at once, the new point given up last.
-    void add_point(const restore_point & rp, bool root, bool prot = false, int passes = 3) {
+    void add_point(const restore_point & rp, bool root, bool prot = false, int passes = 3, bool canon = false) {
         for (size_t i = 0; i < pts.size(); ++i) {
             if (pts[i].pos == rp.pos) {  // (a newer copy of the same state)
                 free_point(i);
@@ -355,7 +360,7 @@ struct convo::impl {
             be.rp_free(rp.id);
             return;
         }
-        pts.push_back(point{rp.id, rp.pos, ++tick, bytes, root, prot});
+        pts.push_back(point{rp.id, rp.pos, ++tick, bytes, root, prot, canon});
         pts_bytes += bytes;
         while (over(0, 0) && evict_one(pts.size() - 1, passes)) {
         }
@@ -365,7 +370,7 @@ struct convo::impl {
     }
 
     // takes a point at the live sequence's length, room made first (by the points evict_one's passes may give up)
-    void take_here(bool root, bool prot = false, int passes = 3) {
+    void take_here(bool root, bool prot = false, int passes = 3, bool canon = false) {
         const int64_t  len  = (int64_t) live.size();
         const uint64_t cost = cost_at(len);
         if (!points_on() || len <= 0 || cost > o.points_bytes) {
@@ -380,7 +385,7 @@ struct convo::impl {
         if (!make_room(1, cost, passes)) {
             return;
         }
-        add_point(be.rp_take(get_seq()), root, prot, passes);
+        add_point(be.rp_take(get_seq()), root, prot, passes, canon);
     }
 
     static std::vector<picture_mark> filter_pics_before(const std::vector<picture_mark> & pics, int64_t len) {
@@ -498,8 +503,9 @@ struct convo::impl {
             be.seq_write(seq, c.state);
             for (const point & p : pts) {
                 kept_point k;
-                k.pos  = p.pos;
-                k.root = p.root;
+                k.pos   = p.pos;
+                k.root  = p.root;
+                k.canon = p.canon;
                 be.rp_write(p.id, k.bytes);
                 c.pts.push_back(std::move(k));
             }
@@ -522,7 +528,8 @@ struct convo::impl {
             be.seq_clear(seq);
             live.clear();
             live_pics.clear();
-            pinned = false;
+            pinned      = false;
+            canon_state = true;
         }
     }
 
@@ -544,8 +551,9 @@ struct convo::impl {
                     throw error(rp.pos != k.pos ? "a restore point at another position"
                                                 : "a restore point past its conversation");
                 }
-                add_point(rp, k.root);
+                add_point(rp, k.root, false, 3, k.canon);
             }
+            canon_state = false;  // (0019: its end was not marked; its points carry their own)
         } catch (...) {
             free_all_points();
             live.clear();
@@ -637,7 +645,8 @@ struct convo::impl {
             for (point & p : pts) {
                 if (p.pos == at_live) {
                     be.seq_restore(seq, p.id);
-                    p.used = ++tick;
+                    p.used      = ++tick;
+                    canon_state = p.canon;
                     break;
                 }
             }
@@ -650,6 +659,9 @@ struct convo::impl {
             free_all_points();
         } else if (live.empty()) {
             free_all_points();
+        }
+        if (live.empty()) {
+            canon_state = true;  // (a sequence that holds nothing)
         }
         const int64_t reused = (int64_t) live.size();
         live_pics            = filter_pics_before(live_pics, reused);
@@ -666,31 +678,52 @@ struct convo::impl {
             picture_here = picture_here || p.start == reused;
         }
         if (reused > 0 && (reused == n - 1 || picture_here) && !have) {
-            take_here(false, reused == n - 1);
+            take_here(false, reused == n - 1, 3, canon_state);
         }
         plan(ids, mk, reused, snap_at, picture_reuse_cap(live_pics, pics), pics);
         return reused;
     }
 
-    void plan(const std::vector<int32_t> & ids, const convo_marks & mk, int64_t from, std::vector<int64_t> & at,
-              int64_t picture_cap, const std::vector<picture_mark> & pics) {
-        at.clear();
+    // the share anchor (convo_options::share): the first turn token, share_least in or more
+    int64_t anchor_of(const std::vector<int32_t> & ids) const {
+        if (!o.share || o.turn_id < 0) {
+            return -1;
+        }
+        const int64_t n = (int64_t) ids.size();
+        for (int64_t i = 0; i < n; ++i) {
+            if (ids[(size_t) i] == o.turn_id) {
+                return (i >= o.share_least && i < n - 1) ? i : -1;
+            }
+        }
+        return -1;
+    }
+
+    struct cand_t {
+        int64_t p    = 0;
+        bool    root = false;
+    };
+    // The points a read of ids from sel_from takes, in their order of priority, within the budget (an empty one: the
+    // live points are not counted); *last_out: the last turn token's position (-1: none). No state changes.
+    void select(const std::vector<int32_t> & ids, const convo_marks & mk, int64_t sel_from, std::vector<cand_t> & out,
+                int64_t * last_out, int64_t picture_cap = 0, const std::vector<picture_mark> * pics = nullptr) const {
+        out.clear();
+        *last_out = -1;
         if (!points_on()) {
             return;
         }
-        const int64_t                         n = (int64_t) ids.size();
-        std::vector<std::pair<int64_t, bool>> cand;
+        const int64_t        n = (int64_t) ids.size();
+        std::vector<cand_t>  cand;
         auto want = [&](int64_t p, bool root) {
-            if (p <= from || p > n - 1 || p <= 0) {
+            if (p <= sel_from || p > n - 1 || p <= 0) {
                 return;
             }
             for (auto & c : cand) {
-                if (c.first == p) {
-                    c.second = c.second || root;
+                if (c.p == p) {
+                    c.root = c.root || root;
                     return;
                 }
             }
-            cand.emplace_back(p, root);
+            cand.push_back(cand_t{p, root});
         };
         want(n - 1, false);
         int64_t second = -1, last = -1, seen = 0;
@@ -704,11 +737,13 @@ struct convo::impl {
                 }
             }
         }
+        *last_out = last;
         want(mk.shared > 0 ? mk.shared : second, true);
-        want(last, false);
-        for (point & p : pts) {  // the points the next turn goes on from: given up after the others (written ones too)
-            p.prot = p.prot || p.pos == n - 1 || (last > 0 && p.pos == last);
+        const int64_t anchor = anchor_of(ids);  // (-1 without MAYA_NC_PREFIX_SHARE: the plan as before)
+        if (anchor > 0) {
+            want(anchor, true);
         }
+        want(last, false);
         for (int32_t m : mk.marks) {
             want(m, false);
         }
@@ -720,34 +755,61 @@ struct convo::impl {
         if (picture_cap > 0) {
             want(picture_cap, false);
         }
-        for (const picture_mark & p : pics) {
-            if (p.start != picture_cap) {
-                want(p.start, false);
+        if (pics != nullptr) {
+            for (const picture_mark & p : *pics) {
+                if (p.start != picture_cap) {
+                    want(p.start, false);
+                }
             }
         }
         if (o.every > 0 && n >= 2) {
             int64_t p = ((n - 2) / o.every) * o.every;
-            for (int k = 0; p > from && k < o.points_max; p -= o.every, ++k) {
+            for (int k = 0; p > sel_from && k < o.points_max; p -= o.every, ++k) {
                 want(p, false);
             }
         }
         // within the budget, in that order of priority
         uint64_t total = 0;
         for (const auto & c : cand) {
-            if ((int64_t) at.size() >= o.points_max) {
+            if ((int64_t) out.size() >= o.points_max) {
                 break;
             }
-            const uint64_t b = cost_at(c.first);
+            const uint64_t b = cost_at(c.p);
             if (b > o.points_bytes || total > o.points_bytes - b) {
                 continue;
             }
             total += b;
-            at.push_back(c.first);
-            if (c.second) {
-                plan_roots.push_back(c.first);
+            out.push_back(c);
+        }
+    }
+
+    // sel_from (0019): the points are chosen as a read from sel_from chooses them (the shared start reads from 0:
+    // the same steps after it), then those at or before `from` are left out; -1: from.
+    void plan(const std::vector<int32_t> & ids, const convo_marks & mk, int64_t from, std::vector<int64_t> & at,
+              int64_t picture_cap, const std::vector<picture_mark> & pics, int64_t sel_from = -1) {
+        at.clear();
+        if (!points_on()) {
+            return;
+        }
+        const int64_t       n = (int64_t) ids.size();
+        std::vector<cand_t> sel;
+        int64_t             last = -1;
+        select(ids, mk, sel_from < 0 ? from : sel_from, sel, &last, picture_cap, &pics);
+        for (point & p : pts) {  // the points the next turn goes on from: given up after the others (written ones too)
+            p.prot = p.prot || p.pos == n - 1 || (last > 0 && p.pos == last);
+        }
+        uint64_t total = 0;
+        for (const auto & c : sel) {
+            if (c.p <= from) {
+                continue;
             }
-            if (c.first == n - 1 || c.first == last) {
-                plan_prot.push_back(c.first);
+            total += cost_at(c.p);
+            at.push_back(c.p);
+            if (c.root) {
+                plan_roots.push_back(c.p);
+            }
+            if (c.p == n - 1 || c.p == last) {
+                plan_prot.push_back(c.p);
             }
         }
         std::sort(at.begin(), at.end());
@@ -758,14 +820,16 @@ struct convo::impl {
         }
     }
 
-    void read(const std::vector<int32_t> & ids, int64_t from, int64_t n_done, const std::vector<restore_point> & rps) {
+    void read(const std::vector<int32_t> & ids, int64_t from, int64_t n_done, const std::vector<restore_point> & rps,
+              bool canon = false) {
         live.insert(live.end(), ids.begin() + (ptrdiff_t) from, ids.begin() + (ptrdiff_t) (from + n_done));
         live_pics = filter_pics_before(pending_pics, (int64_t) live.size());
+        canon_state = canon_state && canon;
         for (size_t i = 0; i < rps.size(); ++i) {
             const bool root = std::find(plan_roots.begin(), plan_roots.end(), rps[i].pos) != plan_roots.end();
             const bool prot = std::find(plan_prot.begin(), plan_prot.end(), rps[i].pos) != plan_prot.end();
             try {
-                add_point(rps[i], root, prot);
+                add_point(rps[i], root, prot, 3, canon_state && rps[i].pos == (int64_t) live.size());
             } catch (...) {
                 for (size_t k = i + 1; k < rps.size(); ++k) {
                     be.rp_free(rps[k].id);
@@ -773,13 +837,18 @@ struct convo::impl {
                 throw;
             }
         }
-        plan_roots.clear();
-        plan_prot.clear();
+        if (!o.share) {
+            // (as before. 0019: kept until the next prompt is planned - cleared here, only a point inside the
+            // prompt's first step was marked root or protected, and the anchor is past the first step)
+            plan_roots.clear();
+            plan_prot.clear();
+        }
     }
 
     void written(int32_t tok) {
         live.push_back(tok);
         ++written_n;
+        canon_state = false;  // a written token is appended in a decode step, not a prompt step
         if (o.written_every > 0 && written_n % o.written_every == 0) {
             take_here(false, false, 1);  // gives up only points that are neither root nor the prompt's len - 1 or
                                          // last turn: a long answer keeps where the next turn goes on from
@@ -790,7 +859,8 @@ struct convo::impl {
         live.clear();
         live_pics.clear();
         pending_pics.clear();
-        pinned = false;
+        pinned      = false;
+        canon_state = true;
         free_all_points();
         if (seq >= 0) {
             try {
@@ -1090,8 +1160,8 @@ int64_t convo::prepare(const std::vector<int32_t> & ids, const convo_marks & m, 
 }
 
 void convo::read(const std::vector<int32_t> & ids, int64_t from, int64_t n_done,
-                 const std::vector<restore_point> & rps) {
-    p_->read(ids, from, n_done, rps);
+                 const std::vector<restore_point> & rps, bool canon) {
+    p_->read(ids, from, n_done, rps, canon);
 }
 
 void convo::written(int32_t tok) {
@@ -1162,6 +1232,163 @@ int64_t convo::reach_of(const std::vector<int32_t> & ids) const {
     return r;
 }
 
+// --- this change: prefix share across conversations -----------------------------------------------------
+
+int64_t convo::share_anchor(const std::vector<int32_t> & ids) const {
+    return p_->anchor_of(ids);
+}
+
+uint32_t convo::steer_key() const {
+    return p_->steer_key;
+}
+
+namespace {
+int64_t lcp_of(const std::vector<int32_t> & a, const std::vector<int32_t> & b, int64_t cap) {
+    const int64_t m = std::min<int64_t>({(int64_t) a.size(), (int64_t) b.size(), cap});
+    int64_t       i = 0;
+    while (i < m && a[(size_t) i] == b[(size_t) i]) {
+        ++i;
+    }
+    return i;
+}
+}  // namespace
+
+int64_t convo::share_find(const std::vector<int32_t> & ids, const std::vector<picture_mark> & pics, uint32_t steer,
+                          share_ref & ref) const {
+    const impl & P = *p_;
+    ref            = share_ref();
+    if (!P.o.share) {
+        return 0;
+    }
+    const int64_t n    = (int64_t) ids.size();
+    int64_t       best = 0;
+    // the live conversation's points (its sequence still holds their inputs: a point past a cut is freed)
+    if (P.seq >= 0 && !P.live.empty() && P.steer_key == steer) {
+        const int64_t m   = lcp_of(P.live, ids, std::max<int64_t>(0, picture_reuse_cap(P.live_pics, pics)));
+        const int64_t len = P.be.seq_len(P.seq);
+        for (size_t i = 0; i < P.pts.size(); ++i) {
+            const auto & q = P.pts[i];
+                if (q.root && q.canon && q.pos <= m && q.pos < n - 1 && q.pos <= len && q.pos > best) {
+                best = q.pos;
+                ref  = share_ref{q.pos, -1, i};
+            }
+        }
+    }
+    // the kept ones' (never steered: a steered conversation is not set aside)
+    if (P.io && steer == 0) {
+        for (size_t c = 0; c < P.kept.size(); ++c) {
+            const auto &  kc = P.kept[c];
+            const int64_t m  = lcp_of(kc.hist, ids, std::max<int64_t>(0, picture_reuse_cap(kc.pics, pics)));
+            for (size_t i = 0; i < kc.pts.size(); ++i) {
+                const auto & q = kc.pts[i];
+                if (q.root && q.canon && q.pos <= m && q.pos < n - 1 && q.pos > best) {
+                    best = q.pos;
+                    ref  = share_ref{q.pos, (int) c, i};
+                }
+            }
+        }
+    }
+    return best;
+}
+
+int64_t convo::prepare_shared(const std::vector<int32_t> & ids, const convo_marks & mk,
+                              std::vector<int64_t> & snap_at, const std::vector<picture_mark> & pics, convo & src,
+                              const share_ref & ref, const std::vector<int64_t> & sched) {
+    impl & P = *p_;
+    impl & S = *src.p_;
+    if (&P == &S || ref.pos <= 0 || !P.points_on()) {
+        return -1;
+    }
+    // the point, and every point a read from 0 takes before it, must start one of the steps a read from 0 reads in:
+    // then the shared state is the one this prompt read from 0 would have there, and so are the steps after it
+    auto starts = [&](int64_t p) { return std::binary_search(sched.begin(), sched.end(), p); };
+    if (!starts(ref.pos)) {
+        return -1;
+    }
+    {
+        std::vector<impl::cand_t> sel;
+        int64_t                   last = -1;
+        P.select(ids, mk, 0, sel, &last, picture_reuse_cap(impl::filter_pics_before(pics, ref.pos), pics), &pics);
+        for (const auto & c : sel) {
+            if (c.p < ref.pos && !starts(c.p)) {
+                return -1;
+            }
+        }
+    }
+    if (ref.kept < 0 ? ref.point >= S.pts.size() || S.pts[ref.point].pos != ref.pos
+                     : (size_t) ref.kept >= S.kept.size() || ref.point >= S.kept[(size_t) ref.kept].pts.size() ||
+                           S.kept[(size_t) ref.kept].pts[ref.point].pos != ref.pos) {
+        return -1;
+    }
+
+    snap_at.clear();
+    P.plan_roots.clear();
+    P.plan_prot.clear();
+    P.written_n = 0;
+    P.get_seq();
+    for (auto & q : P.pts) {
+        q.prot = false;
+    }
+    // this conversation's live state: a prompt that does not go on from it (prepare's r_live == 0)
+    const bool keep_on = P.io && (P.o.keep_max > 0 || P.pinned);
+    if (!P.live.empty() && keep_on && (P.pinned || ((int64_t) P.live.size() >= P.o.keep_min && P.o.keep_max > 0))) {
+        P.set_aside(true);
+    }
+    if (!P.live.empty() || P.be.seq_len(P.seq) != 0) {
+        P.free_all_points();
+        P.be.seq_clear(P.seq);
+        P.live.clear();
+        P.live_pics.clear();
+        P.pinned = false;
+    }
+    P.free_all_points();
+    try {
+        if (ref.kept < 0) {
+            auto & q = S.pts[ref.point];
+            P.be.seq_copy_prefix(S.seq, P.seq, ref.pos);
+            P.be.seq_restore(P.seq, q.id);
+            q.used = ++S.tick;
+            P.live.assign(ids.begin(), ids.begin() + (ptrdiff_t) ref.pos);
+            P.canon_state = true;
+            P.take_here(true, false, 3, true);  // this conversation's own copy of the point (root, canonical)
+        } else {
+            auto &       kc = S.kept[(size_t) ref.kept];
+            const auto & kq = kc.pts[ref.point];
+            P.be.seq_read(P.seq, kc.state.data(), kc.state.size());
+            if (P.be.seq_len(P.seq) != (int64_t) kc.hist.size()) {
+                throw error(fmt("it holds %lld inputs, its history %zu", (long long) P.be.seq_len(P.seq),
+                                kc.hist.size()));
+            }
+            const restore_point rp = P.be.rp_read(kq.bytes.data(), kq.bytes.size());
+            if (rp.pos != kq.pos) {
+                P.be.rp_free(rp.id);
+                throw error("a restore point at another position");
+            }
+            try {
+                P.be.seq_restore(P.seq, rp.id);
+            } catch (...) {
+                P.be.rp_free(rp.id);
+                throw;
+            }
+            kc.used = ++S.tick;
+            P.live.assign(ids.begin(), ids.begin() + (ptrdiff_t) ref.pos);
+            P.canon_state = true;
+            P.add_point(rp, true, false, 3, true);
+        }
+        if (P.be.seq_len(P.seq) != ref.pos) {
+            throw error(fmt("the copy holds %lld inputs, not %lld", (long long) P.be.seq_len(P.seq),
+                            (long long) ref.pos));
+        }
+    } catch (...) {
+        P.drop();
+        throw;
+    }
+    P.live_pics    = impl::filter_pics_before(pics, ref.pos);
+    P.pending_pics = pics;
+    P.plan(ids, mk, ref.pos, snap_at, picture_reuse_cap(P.live_pics, pics), pics, 0);
+    return ref.pos;
+}
+
 size_t convo::kept() const {
     return p_->kept.size();
 }
@@ -1178,6 +1405,29 @@ std::vector<int64_t> convo::point_positions() const {
 
 uint64_t convo::point_bytes() const {
     return p_->pts_bytes;
+}
+
+// in-flight prefix share (see nc_convo.h)
+int share_wait_for(const share_reader & me, const std::vector<share_reader> & rs) {
+    if (me.ids == nullptr || me.anchor <= 0 || !me.ok || (int64_t) me.ids->size() <= me.anchor) {
+        return -1;
+    }
+    int best = -1;
+    for (size_t i = 0; i < rs.size(); ++i) {
+        const share_reader & r = rs[i];
+        if (&r == &me || r.ids == nullptr || r.ids == me.ids || !r.ok || r.anchor != me.anchor ||
+            r.steer != me.steer || r.at >= me.anchor || r.arrive >= me.arrive ||
+            (int64_t) r.ids->size() <= me.anchor) {
+            continue;
+        }
+        if (!std::equal(r.ids->begin(), r.ids->begin() + me.anchor, me.ids->begin())) {
+            continue;
+        }
+        if (best < 0 || r.arrive < rs[(size_t) best].arrive) {
+            best = (int) i;
+        }
+    }
+    return best;
 }
 
 }  // namespace nc

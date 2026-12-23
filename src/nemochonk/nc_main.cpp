@@ -1310,6 +1310,19 @@ int run(int argc, char ** argv) {
                      so.interleave_rounds, so.interleave_pct));
         }
     }
+    // prefix share across conversations (opt-in until measured on the GPUs)
+    if (a.parallel > 1 && env_i64("MAYA_NC_PREFIX_SHARE", 0, 1, 0) == 1) {
+        if (so.turn_id < 0 || so.snapshots_max <= 0) {
+            say("maya-nemochonk: prefix share off: it needs the turn token and restore points");
+        } else {
+            so.prefix_share = true;
+            so.prefix_wait  = env_i64("MAYA_NC_PREFIX_WAIT", 0, 1, 1) == 1;
+            say(strf("maya-nemochonk: prefix share on (MAYA_NC_PREFIX_SHARE=1): a prompt starts from any conversation's "
+                     "point at the end of its system prompt (the first [INST], %d tokens in or more); prompt steps end "
+                     "there; %s", 1024, so.prefix_wait ? "a prompt whose system prompt is being read waits for that read "
+                     "(MAYA_NC_PREFIX_WAIT=0: reads it too)" : "no waiting for a read in progress (MAYA_NC_PREFIX_WAIT=0)"));
+        }
+    }
     if (vision_proj) {
         const auto & vhp    = vision_proj->hp();
         so.vision_proj      = vision_proj;
