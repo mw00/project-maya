@@ -76,6 +76,35 @@ std::string num(double v, int decimals) {
     return strf("%.*f", decimals, v);
 }
 
+// Budgeted-scheduling env flags (read once at serve start, in the impl ctor): unset/invalid keeps the
+// serve_options fallback; a negative token count clamps to 0 (legacy unlimited).
+bool env_sched_flag(const char * name) {
+    const char * e = std::getenv(name);
+    if (e == nullptr || *e == '\0') {
+        return false;
+    }
+    const std::string v(e);
+    if (v == "true" || v == "yes") {
+        return true;
+    }
+    char *            end = nullptr;
+    const long long   x   = std::strtoll(e, &end, 10);
+    return end != e && x != 0;
+}
+
+int64_t env_sched_i64(const char * name, int64_t fallback) {
+    const char * e = std::getenv(name);
+    if (e == nullptr || *e == '\0') {
+        return fallback;
+    }
+    char *          end = nullptr;
+    const long long x   = std::strtoll(e, &end, 10);
+    if (end == e) {
+        return fallback;
+    }
+    return x < 0 ? 0 : (int64_t) x;
+}
+
 // a message for an ERR line or the log: one line
 std::string one_line(std::string s) {
     for (char & c : s) {
@@ -773,6 +802,12 @@ struct channel {
     }
 
     // Several conversations: the worker takes what waits without blocking while a conversation runs.
+    // a line is there to be taken
+    bool waiting() {
+        std::lock_guard<std::mutex> lk(m);
+        return !q.empty();
+    }
+
     bool try_pop(item & it) {
         std::lock_guard<std::mutex> lk(m);
         if (q.empty()) {
@@ -1408,11 +1443,20 @@ struct serve_session::impl {
         uint64_t         used    = 0;       // when this slot was last used
     };
     int                                 n_par = 1;  // conversations at once (1: the path above)
+    convo_pool                          pool;       // (opt.keep_shared) what they share
     std::vector<std::unique_ptr<mslot>> slots;
     uint64_t                            use_clock = 0;
     draft_policy                        dpol;
     uint64_t                            dpol_gen    = 0;
     uint64_t                            dpol_rounds = 0;
+
+    // Budgeted mixed scheduling for multi_round (opt-in; seeded from serve_options, MAYA_NC_* env read
+    // once in the ctor). All off/0: legacy round (full prefill_chunk per prompting slot, then decode).
+    bool    sched_decode_first   = false;
+    int64_t sched_prefill_budget = 0;  // per-round prompt-token cap across slots (0: unlimited)
+    double  sched_par_share      = 0.0;  // MAYA_NC_PAR_SHARE: decode time per prompt time in a round (0: one decode step)
+    int64_t sched_mixed_chunk    = 0;  // per-chunk cap while any slot decodes (0: opt.prefill_chunk)
+    size_t  sched_cursor         = 0;  // next prompting slot to serve first (round-robin fairness)
 
     // the watchdog (1.6): the last progress (steady-clock ns), the request it watches (< 0: none), writes under way
     std::atomic<int64_t>    wd_last{0};
@@ -1450,6 +1494,20 @@ struct serve_session::impl {
         if (opt.prefill_chunk < 1) {
             throw error("serve: the prompt step must be at least one token");
         }
+        // Budgeted scheduling: serve_options seeds it, the MAYA_NC_* env (read once here, at serve
+        // start, never per round) overrides it when set.
+        sched_decode_first   = opt.decode_first;
+        sched_prefill_budget = std::max<int64_t>(0, opt.prefill_budget);
+        sched_mixed_chunk    = std::max<int64_t>(0, opt.mixed_chunk);
+        sched_par_share      = std::max(0.0, opt.par_share);
+        if (const char * v = std::getenv("MAYA_NC_PAR_SHARE"); v != nullptr && *v != '\0') {
+            sched_par_share = std::max(0.0, std::atof(v));
+        }
+        if (std::getenv("MAYA_NC_DECODE_FIRST") != nullptr) {
+            sched_decode_first = env_sched_flag("MAYA_NC_DECODE_FIRST");
+        }
+        sched_prefill_budget = env_sched_i64("MAYA_NC_PREFILL_BUDGET", sched_prefill_budget);
+        sched_mixed_chunk    = env_sched_i64("MAYA_NC_MIXED_CHUNK", sched_mixed_chunk);
         end_mask.assign(n_vocab, 0);
         for (int32_t id : opt.end_ids) {
             if (id < 0 || (uint32_t) id >= n_vocab) {
@@ -1469,7 +1527,8 @@ struct serve_session::impl {
                 mslot & s = *slots.back();
                 s.smp.reset(new sampler((int32_t) std::max<uint32_t>(1, n_vocab)));
                 // the first conversation keeps the conversations set aside in the file; the others in RAM only
-                s.cv.reset(new convo(be, convo_options_of(opt, i == 0), [this](const std::string & x) { say(x); }));
+                s.cv.reset(new convo(be, convo_options_of(opt, i == 0), [this](const std::string & x) { say(x); },
+                                     opt.keep_shared ? &pool : nullptr));
                 s.end_mask = end_mask;
                 s.logits.reserve(n_vocab);
                 s.used = ++use_clock;
@@ -1478,9 +1537,19 @@ struct serve_session::impl {
             say(strf("maya-nemochonk: %d conversations at once (--parallel): a GEN carries rid=<id>, its lines are tagged "
                      "with it; STOP <rid> / PAUSE <rid> end that one, a bare STOP / WRAP every one",
                      n_par));
+            if (opt.keep_shared) {
+                say("maya-nemochonk: the conversations share the ones set aside and their prompts' common prefixes "
+                    "(MAYA_NC_SLOT_SHARE=0 turns it off)");
+            }
             if (!opt.keep_file.empty()) {
                 say(strf("maya-nemochonk: kept conversations are written to %s from the first conversation's state; the "
                          "others keep theirs in RAM", opt.keep_file.c_str()));
+            }
+            if (sched_decode_first || sched_prefill_budget > 0 || sched_mixed_chunk > 0) {
+                say(strf("maya-nemochonk: budgeted scheduling on: decode_first=%d prefill_budget=%lld mixed_chunk=%lld "
+                         "(prompt_chunk=%lld)",
+                         sched_decode_first ? 1 : 0, (long long) sched_prefill_budget, (long long) sched_mixed_chunk,
+                         (long long) opt.prefill_chunk));
             }
         }
     }
@@ -1495,6 +1564,7 @@ struct serve_session::impl {
         c.keep_max      = o.keep_max;
         c.keep_bytes    = o.keep_bytes;
         c.keep_min      = o.keep_min;
+        c.keep_points   = o.keep_points;
         c.file          = keep_file ? o.keep_file : std::string();
         c.key           = keep_file ? o.keep_key : std::string();
         c.file_bytes    = o.keep_file_bytes;
@@ -1583,7 +1653,7 @@ struct serve_session::impl {
         uint64_t kept = 0;
         if (n_par > 1) {
             for (const auto & sp : slots) {
-                kept += sp->cv->kept_bytes();
+                kept = opt.keep_shared ? sp->cv->kept_bytes() : kept + sp->cv->kept_bytes();
             }
         } else {
             kept = cv.kept_bytes();
@@ -2255,7 +2325,30 @@ struct serve_session::impl {
     // conversations on one number each (a chat on 0, background work on 1) is never taken for another's by the prefix
     // choice: a short shared prefix (the system prompt's start) would otherwise send an unrelated prompt to the
     // conversation whose state it overwrites.
+    // keep_shared: the longest prefix decides only when the prompt goes on with that conversation (at least half of it
+    // stays). A prompt that shares just its start (another agent with the same system prompt) takes the least recently
+    // used one instead, where convo::prepare copies the shared start in and sets aside what was there.
     mslot * slot_for(const std::vector<int32_t> & ids, int32_t pin = -1) {
+        if (opt.keep_shared && pin < 0) {
+            mslot * cont = nullptr, * lru = nullptr;
+            int64_t cont_n = 0;
+            for (auto & sp : slots) {
+                if (sp->rid >= 0) {
+                    continue;
+                }
+                const int64_t held = (int64_t) sp->cv->live().size();
+                const int64_t r    = sp->cv->reach(ids);
+                if (r > cont_n && 2 * r >= held) {
+                    cont   = sp.get();
+                    cont_n = r;
+                }
+                if (lru == nullptr || (held == 0) > (lru->cv->live().empty()) ||
+                    ((held == 0) == lru->cv->live().empty() && sp->used < lru->used)) {
+                    lru = sp.get();
+                }
+            }
+            return cont != nullptr ? cont : lru;
+        }
         mslot * best     = nullptr;
         size_t  best_pre = 0;
         for (size_t i = 0; i < slots.size(); ++i) {
@@ -2427,14 +2520,14 @@ struct serve_session::impl {
         }
         s.dec.reset();
         s.live.clear();
-        s.rid       = -1;
-        s.ph        = mslot::ph::free;
-        s.prepared  = false;
-        s.pending   = -1;
-        s.fresh     = false;
         s.err.clear();
         s.finish     = "cancel";
         s.stopped_by = halt::none;
+        s.ph         = mslot::ph::free;
+        s.rid        = -1;
+        s.pending    = -1;
+        s.prepared   = false;
+        s.fresh      = false;
         s.used       = ++use_clock;
     }
 
@@ -2472,14 +2565,16 @@ struct serve_session::impl {
         }
     }
 
-    // One prompt step: the next chunk of ids, a PP line, and on the last one the row the first token is picked from
-    void prompt_step(mslot & s) {
+    // One prompt step: the next chunk of ids, a PP line, and on the last one the row the first token is picked from.
+    // chunk_cap > 0 caps this step's chunk below opt.prefill_chunk (budgeted scheduling); 0 is the legacy chunk.
+    // Returns the prompt tokens appended this step (0 when the slot was halted before appending).
+    int64_t prompt_step(mslot & s, int64_t chunk_cap = 0) {
         const halt h = halted_rid(s.rid);
         if (h != halt::none) {
             s.stopped_by = h;
             s.finish     = "cancel";
             slot_end(s);
-            return;
+            return 0;
         }
         if (!s.prepared) {
             // the steering setting the conversation is read with: a change starts it over (as in the single path)
@@ -2500,8 +2595,11 @@ struct serve_session::impl {
         if (pc == nullptr) {
             throw error(strf("serve: the prompt's plan does not cover input %lld", (long long) off));
         }
-        const int64_t chunk = std::min<int64_t>(std::max<int64_t>(1, opt.prefill_chunk),
-                                                std::min(total - s.off, pc->at + pc->n - off));
+        int64_t chunk = std::min<int64_t>(std::max<int64_t>(1, opt.prefill_chunk),
+                                          std::min(total - s.off, pc->at + pc->n - off));
+        if (chunk_cap > 0) {
+            chunk = std::max<int64_t>(1, std::min(chunk, chunk_cap));
+        }
         append_options ao;
         ao.logits     = logits_mode::last;
         ao.logits_out = &s.logits;
@@ -2530,7 +2628,7 @@ struct serve_session::impl {
                   num(s.prompt_ms > 0.0 ? (double) s.off * 1000.0 / s.prompt_ms : 0.0, 1).c_str(),
                   (long long) s.reused));
         if (s.off < total) {
-            return;  // the rest at its next turn: another conversation's step in between
+            return ar.n_done;  // the rest at its next turn: another conversation's step in between
         }
         s.read  = s.off;
         s.t_dec = clk::now();
@@ -2546,6 +2644,7 @@ struct serve_session::impl {
         s.smp->accept(s.r.ids.data(), s.r.ids.size());
         s.ph    = mslot::ph::decode;
         s.fresh = true;
+        return ar.n_done;
     }
 
     decode_setup slot_setup(mslot & s) {
@@ -2686,23 +2785,76 @@ struct serve_session::impl {
         s.pending = tok;
     }
 
-    // One prompt chunk per reader, one batch of plain pending tokens, then one decode turn per active slot.
-    void multi_round() {
+    // The prompt phase of a turn. Legacy (no budget, no mixed chunk): one full prefill_chunk per
+    // prompting slot, in slot order - zero behavior change. Budgeted (MAYA_NC_PREFILL_BUDGET /
+    // MAYA_NC_MIXED_CHUNK): at most sched_prefill_budget prompt tokens in total this phase, each
+    // chunk additionally capped to sched_mixed_chunk while any slot is decoding, starting after the
+    // slot served last round (sched_cursor) so a long prompt never starves the ones behind it.
+    // run_step keeps wd_req on the rid actually executing; stop/cancel is still prompt_step's first check.
+    void multi_prompt_phase() {
+        const size_t n = slots.size();
+        if (n == 0) {
+            return;
+        }
+        if (sched_prefill_budget <= 0 && sched_mixed_chunk <= 0) {
+            for (auto & sp : slots) {
+                mslot & s = *sp;
+                if (s.rid >= 0 && s.ph == mslot::ph::prompt) {
+                    run_step(s, [&] { (void) prompt_step(s); });
+                }
+            }
+            return;
+        }
+        bool any_decode = false;
+        for (auto & sp : slots) {
+            any_decode = any_decode || (sp->rid >= 0 && sp->ph == mslot::ph::decode);
+        }
+        int64_t remaining = sched_prefill_budget > 0 ? sched_prefill_budget : INT64_MAX;
+        const size_t start = sched_cursor % n;
+        size_t       last  = start;
+        bool         served = false;
+        for (size_t k = 0; k < n && remaining > 0; ++k) {
+            const size_t idx = (start + k) % n;
+            mslot &      s   = *slots[idx];
+            if (s.rid < 0 || s.ph != mslot::ph::prompt) {
+                continue;
+            }
+            int64_t cap = 0;
+            if (any_decode && sched_mixed_chunk > 0) {
+                cap = sched_mixed_chunk;
+            }
+            if (sched_prefill_budget > 0) {
+                cap = cap > 0 ? std::min(cap, remaining) : remaining;
+            }
+            int64_t did = 0;
+            run_step(s, [&] { did = prompt_step(s, cap); });
+            last   = idx;
+            served = true;
+            if (did > 0) {
+                remaining -= std::min(remaining, did);
+            }
+        }
+        if (served) {
+            sched_cursor = (last + 1) % n;
+        }
+    }
+
+    // The decode phase of a turn: the held tokens in one batched step, then a token each. The batch
+    // is never split - only prefill is sliced (see multi_prompt_phase). wd_req names the batch's
+    // first owner during step_batch, then each fresh slot as its token is picked.
+    void multi_decode_phase() {
         bool any_prompt = false;
         for (auto & sp : slots) {
             mslot & s = *sp;
             if (s.rid >= 0 && s.ph == mslot::ph::prompt) {
-                run_step(s, [&] { prompt_step(s); });
-                if (s.rid >= 0 && s.ph == mslot::ph::prompt) {
-                    any_prompt = true;
-                }
+                any_prompt = true;
             }
         }
         std::vector<step_input> items;
         std::vector<mslot *>    owners;
         for (auto & sp : slots) {
             mslot & s = *sp;
-            if (s.rid >= 0 && s.ph == mslot::ph::decode && s.pending >= 0) {
+            if (s.rid >= 0 && s.ph == mslot::ph::decode && s.pending >= 0 && !s.dec) {
                 int32_t seq_id = -1;
                 try {
                     seq_id = s.cv->seq();
@@ -2770,6 +2922,36 @@ struct serve_session::impl {
             } else if (s.fresh) {
                 run_step(s, [&] { decode_step(s); });
             }
+        }
+    }
+
+    // A turn: legacy is a prompt chunk each, then the held tokens in one batched step, then a token
+    // each. With MAYA_NC_DECODE_FIRST the decode phase runs first, so decoding slots advance one
+    // token per round regardless of how much prompt work the budget admits behind them; a slot that
+    // finishes its prompt in this round's prompt phase emits its first token next round.
+    void multi_round() {
+        if (sched_decode_first) {
+            multi_decode_phase();
+            multi_prompt_phase();
+        } else {
+            bool prompting = false;
+            for (auto & sp : slots) {
+                prompting = prompting || (sp->rid >= 0 && sp->ph == mslot::ph::prompt);
+            }
+            const clk::time_point t_prompt = clk::now();
+            multi_prompt_phase();
+            const clk::time_point t_decode = clk::now();
+            // the decoding slots get sched_par_share times as long as this round's prompt chunks took; a new
+            // request that waits ends it, so it waits no longer than for the chunk itself
+            const double budget_ms = prompting ? sched_par_share * ms_between(t_prompt, t_decode) : 0.0;
+            bool         decoding  = true;
+            do {
+                multi_decode_phase();
+                decoding = false;
+                for (auto & sp : slots) {
+                    decoding = decoding || (sp->rid >= 0 && sp->ph == mslot::ph::decode);
+                }
+            } while (decoding && !out_broken && !ch->waiting() && ms_between(t_decode, clk::now()) < budget_ms);
         }
         // the watchdog (1.6): a request it watched is over, and no other one is running, so there is nothing to watch
         // (the single path's `watch` disarms at its request's end: an idle engine must not look like a hang)
@@ -2918,6 +3100,7 @@ struct serve_session::impl {
         s.snap_at.clear();
         s.pending = -1;
         s.fresh   = false;
+        s.dec.reset();
         s.ph      = mslot::ph::prompt;
         s.used    = ++use_clock;
     }
