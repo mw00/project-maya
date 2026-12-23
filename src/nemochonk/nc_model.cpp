@@ -391,6 +391,30 @@ bool has_mtp_probe(const gguf_model_file & f, uint32_t il) {
     return f.tensor(p + "nextn.eh_proj.weight") != nullptr || f.tensor("mtp_linear.weight") != nullptr;
 }
 
+bool same_tensor_bytes(const gguf_tensor * a, const gguf_tensor * b) {
+    if (a == nullptr || b == nullptr) {
+        return false;
+    }
+    if (a == b) {
+        return true;
+    }
+    if (a->type != b->type || a->n_dims != b->n_dims || a->nbytes != b->nbytes) {
+        return false;
+    }
+    for (uint32_t d = 0; d < 4; ++d) {
+        if (a->ne[d] != b->ne[d]) {
+            return false;
+        }
+    }
+    if (a->nbytes == 0) {
+        return true;
+    }
+    if (a->data == nullptr || b->data == nullptr) {
+        return false;
+    }
+    return std::memcmp(a->data, b->data, (size_t) a->nbytes) == 0;
+}
+
 std::unique_ptr<gguf_model_file> open_mtp_file(const std::string & mpath, const gguf_model_file & f,
                                                const hparams & hp, hparams & mhp) {
     std::unique_ptr<gguf_model_file> mf = gguf_model_file::open(mpath);
@@ -848,10 +872,10 @@ std::unique_ptr<model> model::load(const std::string & path, const model_load_op
             layer_tensors mtp_l;
             load_sparse_and_ffn(*mf, mhp, mhp.n_layer, /*is_mtp=*/true, mtp_l);
             if (const gguf_tensor * te = opt_in(*mf, "token_embd.weight", {E, hp.n_vocab})) {
-                m->mtp_token_embd = te;
+                m->mtp_token_embd = same_tensor_bytes(te, m->token_embd) ? m->token_embd : te;
             }
             if (const gguf_tensor * to = opt_in(*mf, "output.weight", {E, hp.n_vocab})) {
-                m->mtp_output = to;
+                m->mtp_output = same_tensor_bytes(to, m->output) ? m->output : to;
             }
             hp.n_nextn = 1;
             hp.n_layer_all = hp.n_layer + 1;

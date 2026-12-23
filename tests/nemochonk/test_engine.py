@@ -107,6 +107,17 @@ def main() -> int:
             subprocess.run([a.mtp_test, str(trunk_gguf)], check=True)
             print("Running nc_test_mtp (explicit --mtp)...")
             subprocess.run([a.mtp_test, str(trunk_gguf), str(sidecar_gguf)], check=True)
+            # #2052: sidecar carrying identical token_embd/output deduplicates to trunk; perturbed token_embd stays distinct
+            dup_sidecar = d / "mtp-dup-globals.gguf"
+            make_tiny_gguf.write_tiny_gguf(trunk_gguf, seed=0, mtp=True, mtp_sidecar=dup_sidecar,
+                                           mtp_include_globals=True)
+            print("Running nc_test_mtp (sidecar identical globals dedup #2052)...")
+            subprocess.run([a.mtp_test, str(trunk_gguf), str(dup_sidecar), "--expect-dedup"], check=True)
+            diff_sidecar = d / "mtp-diff-embd.gguf"
+            make_tiny_gguf.write_tiny_gguf(trunk_gguf, seed=0, mtp=True, mtp_sidecar=diff_sidecar,
+                                           mtp_include_globals=True, mtp_perturb_embd=True)
+            print("Running nc_test_mtp (sidecar perturbed embd stays distinct #2052)...")
+            subprocess.run([a.mtp_test, str(trunk_gguf), str(diff_sidecar), "--expect-distinct"], check=True)
 
         # Serve protocol test with MTP
         for backend in [b for b in ("cpu", "cuda", "hip", "sycl") if b in backends]:
