@@ -50,8 +50,7 @@ from collections import Counter
 from typing import Callable, NamedTuple
 
 P_MIN = 8               # the shortest block: shorter loops (one token, "0, 0, 0") repeat a multiple of it in 8..15
-P_MAX = 2048            # the longest: a loop of whole paragraphs or a plan written again (Maya-S thought a ~1,170-
-                        # token plan four times); answers without a loop hold back and cost the same as with 400
+P_MAX = 4096            # maximum block length by default (MAYA_LOOP_P_MAX overrides this per detector)
 SHORT_BELOW = 32        # blocks under this many tokens must repeat REPS_SHORT times, longer ones REPS_LONG times
 REPS_SHORT = 4
 REPS_LONG = 3
@@ -196,6 +195,15 @@ class StormDetector:
         return hit
 
 
+def configured_period() -> int:
+    """Read at construction so the service can supply the setting after module import."""
+    try:
+        period = int(os.environ.get("MAYA_LOOP_P_MAX", P_MAX))
+    except ValueError:
+        return P_MAX
+    return period if P_MIN <= period <= 65536 else P_MAX
+
+
 class LoopDetector:
     """The tail's exact periodicity, updated a token at a time.  `runs[p]` is how many tokens in a row (to the last
     one) equal the token p before them; p is a loop's period once its run covers the copies it needs (`need[p]`).
@@ -203,10 +211,12 @@ class LoopDetector:
     every other run ends - so the work a token is the number of times its id occurred in the last P_MAX tokens.
     `hold` is the longest run now: the tokens that could still turn out to be a loop's repeats."""
 
-    def __init__(self, p_min: int = P_MIN, p_max: int = P_MAX, min_span: int = MIN_SPAN,
+    def __init__(self, p_min: int = P_MIN, p_max: int | None = None, min_span: int = MIN_SPAN,
                  reps_short: int = REPS_SHORT, reps_long: int = REPS_LONG, short_below: int = SHORT_BELOW,
                  reps_short_think: int = REPS_SHORT_THINK, reps_long_think: int = REPS_LONG_THINK,
                  min_span_think: int = MIN_SPAN_THINK):
+        if p_max is None:
+            p_max = configured_period()
         self.p_min, self.p_max = p_min, p_max
         self.need = [0] * (p_max + 1)           # the run a period needs in the answer ...
         self.need_think = [0] * (p_max + 1)     # ... and in the thinking (more copies)

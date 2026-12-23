@@ -150,6 +150,46 @@ class Detection(unittest.TestCase):
         self.assertGreaterEqual(firsts[0] + 1, 3 * len(block))
 
 
+class PeriodLimit(unittest.TestCase):
+    def test_legacy_limit_and_long_reasoning_loops(self):
+        with mock.patch.dict(os.environ, {"MAYA_LOOP_P_MAX": "2048"}):
+            short = LG.LoopDetector()
+            self.assertEqual(LG.LoopDetector(p_max=512).p_max, 512)
+            legacy = LG.LoopDetector()
+            self.assertTrue(any(legacy.push(t, True) for t in list(range(2048)) * 4))
+        self.assertEqual(short.p_max, 2048)
+        self.assertFalse(any(short.push(t, True) for t in list(range(2177)) * 5))
+        with mock.patch.dict(os.environ, {"MAYA_LOOP_P_MAX": "4096"}):
+            for period in (1621, 2048, 2177, 2473, 2555, 2853, 4096):
+                det = LG.LoopDetector()
+                ids = list(range(period)) * 4
+                self.assertFalse(any(det.push(t, True) for t in ids[:-1]))
+                self.assertEqual(det.push(ids[-1], True).period, period)
+
+        over = LG.LoopDetector(p_max=4096)
+        self.assertFalse(any(over.push(t, True) for t in list(range(4097)) * 5))
+
+    def test_server_config_applies_after_import(self):
+        from serve.server import apply_server_env
+        with mock.patch.dict(os.environ):
+            apply_server_env({"env": {"MAYA_LOOP_P_MAX": "2345"}})
+            self.assertEqual(LG.LoopGuard().det.p_max, 2345)
+
+    def test_similar_blocks_with_distinct_markers(self):
+        det = LG.LoopDetector(p_max=4096)
+        for i in range(6):
+            self.assertFalse(any(det.push(t, True) for t in [5000 + i] + list(range(2500))))
+
+    def test_default_and_invalid_values(self):
+        self.assertEqual(LG.P_MAX, 4096)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("MAYA_LOOP_P_MAX", None)
+            self.assertEqual(LG.LoopGuard().det.p_max, 4096)
+        for value in ("", "0", "-1", "7", "65537", "invalid"):
+            with mock.patch.dict(os.environ, {"MAYA_LOOP_P_MAX": value}):
+                self.assertEqual(LG.LoopGuard().det.p_max, 4096)
+
+
 class Policy(unittest.TestCase):
     def loop_ids(self, n=12):
         return list(range(100, 100 + 20)) * n
