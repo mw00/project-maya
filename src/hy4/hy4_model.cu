@@ -19,6 +19,9 @@
 #include "hy4_tp_hot.hpp"
 #include "hy4_load_threads.hpp"
 
+#if defined(MAYA_HY4_RDNA_FUSED)
+#include "maya/prefill/moe_fused_rdna4.hpp"
+#endif
 #include "hy4_kernels.cuh"
 #include "hy4_lane.hpp"
 #include "hy4_lend.hpp"
@@ -494,6 +497,10 @@ struct Gpu {
     //  load's carve's bytes; D_W the decode carve's (HY4_LEND); stage_b the staging slots' bytes where scratch()
     //  carved them, 0: not in the arena)
     size_t cT = 0, full_b = 0, D_W = 0, stage_b = 0;
+#if defined(MAYA_HY4_RDNA_FUSED)
+    void* rdna_tiles_p = nullptr;
+    size_t rdna_tiles_n = 0;
+#endif
     // a window's activations
     float *x = nullptr, *cur = nullptr, *post = nullptr, *xa = nullptr, *qa = nullptr, *qr = nullptr, *q = nullptr;
     float *qcat = nullptr, *kvr = nullptr, *o = nullptr, *ob = nullptr, *g = nullptr, *y = nullptr, *xf = nullptr;
@@ -1540,6 +1547,9 @@ struct Model::Impl {
             if (gp.ps_ev_done) cudaEventDestroy(gp.ps_ev_done);
             if (gp.ps_s) cudaStreamDestroy(gp.ps_s);
             for (void* p : gp.allocs) cudaFree(p);
+#if defined(MAYA_HY4_RDNA_FUSED)
+            if (gp.rdna_tiles_p) cudaFree(gp.rdna_tiles_p);
+#endif
             if (gp.blas) cublasDestroy(gp.blas);
             if (gp.ev) cudaEventDestroy(gp.ev);
             if (gp.evf) cudaEventDestroy(gp.evf);
@@ -9726,6 +9736,39 @@ struct Model::Impl {
         a.tg = l.tg;
         a.td = l.td;
         a.act = iq::kActSwiglu;
+#if defined(MAYA_HY4_RDNA_FUSED)
+        // (HY4_RDNA_FUSED=1, a prompt's sets of HY4_FUSED_MIN_T tokens or more (default 256): the GLM prompt's fused int8
+        //  experts on the matrix cores - the rows rounded to int8 per 32 values in gp.sy until the down writes it, H
+        //  in gp.sh16's rows; answers change slightly)
+        if (rdna_fused_on() && T >= rdna_fused_min_t() && ne <= 512 && maya::prefill::rdna4::shape_ok(lat, l.ffe) &&
+            maya::prefill::rdna4::supported(l.tg, l.td)) {
+            const int rows = b[(size_t) ne];
+            void* tiles = rdna_tiles(gp, rows, ne);
+            if (tiles != nullptr && rows > 0) {
+                maya::prefill::rdna4::Geometry geo;
+                geo.gu_type = l.tg;
+                geo.d_type = l.td;
+                geo.gu_row = iq::row_bytes(l.tg, lat);
+                geo.d_row = iq::row_bytes(l.td, l.ffe);
+                geo.gate_off = l.tr[0];
+                geo.up_off = l.tr[1];
+                geo.down_off = l.tr[2];
+                geo.limit = a.limit;
+                geo.n_embd = lat;
+                geo.n_ff = l.ffe;
+                geo.h_ld = (size_t) l.ffe * 2;
+                maya::prefill::rdna4::quantize_rows(gp.lat, lat, gp.stok, rows, lat, gp.sy, s);
+                maya::prefill::rdna4::experts_gate_up(a.wbase, a.stride, geo, ne, gp.bounds, b.data(), tiles, gp.sy, nullptr,
+                                                      gp.sh16, s);
+                part(gp, "experts: gate / up sets", T);
+                maya::prefill::rdna4::experts_down(a.wbase, a.stride, geo, ne, gp.bounds, b.data(), tiles, gp.sh16, gp.sy, s);
+                part(gp, "experts: down sets", T);
+                k::moe_combine(gp.sy, gp.srow, gp.rw, T, nu, lat, gp.latout, s, accumulate);
+                part(gp, "experts: combine", T);
+                return true;
+            }
+        }
+#endif
         // the busy experts (HY4_FAT_ROWS=N: of N rows or more, default 256; 0 off; NVIDIA): decoded to FP16 once
         // and multiplied by cuBLAS - the tiles run at ~27 TFLOP/s whatever an expert's rows, the library's GEMM at
         // ~48 with 512 rows (a V100, Hy4's 1536 x 1536 experts: 32 experts of 512 rows 8.4 -> 5.8 ms, the same at 256,
@@ -9789,6 +9832,34 @@ struct Model::Impl {
         return true;
     }
 
+#if defined(MAYA_HY4_RDNA_FUSED)
+    static bool rdna_fused_on() {
+        static const bool env = std::getenv("HY4_RDNA_FUSED") && std::atoi(std::getenv("HY4_RDNA_FUSED")) != 0;
+        return env && maya::prefill::rdna4::available();
+    }
+    static int rdna_fused_min_t() {
+        static const int n = std::getenv("HY4_FUSED_MIN_T") ? std::max(1, std::atoi(std::getenv("HY4_FUSED_MIN_T"))) : 256;
+        return n;
+    }
+    // the fused experts' tile list per GPU: (rows / 64 + experts) entries of int2, grown when a set needs more
+    static void* rdna_tiles(Gpu& gp, int rows, int n_exp) {
+        const size_t need = ((size_t) rows / 64 + (size_t) n_exp + 8) * 2 * sizeof(int);
+        if (need > gp.rdna_tiles_n) {
+            if (gp.rdna_tiles_p != nullptr) {
+                cudaDeviceSynchronize();
+                cudaFree(gp.rdna_tiles_p);
+            }
+            gp.rdna_tiles_p = nullptr;
+            gp.rdna_tiles_n = 0;
+            if (cudaMalloc(&gp.rdna_tiles_p, need) != cudaSuccess) {
+                cudaGetLastError();
+                return nullptr;
+            }
+            gp.rdna_tiles_n = need;
+        }
+        return gp.rdna_tiles_p;
+    }
+#endif
     static int fat_rows() {
         static const int n = std::getenv("HY4_FAT_ROWS") ? std::max(0, std::atoi(std::getenv("HY4_FAT_ROWS"))) : 0;
         return n;
