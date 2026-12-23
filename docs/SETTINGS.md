@@ -3532,3 +3532,27 @@ These settings make that faster. Each one is off while unset.
 Also with `--parallel`: a request now goes to the conversation whose live **or set-aside** state reaches furthest
 into its prompt, so a returning conversation finds the state it parked in another slot. `MAYA_NC_TP_IDX0=1` now also
 works with `--parallel` above 1 (GPU 0 holds every conversation's index).
+
+## NemoChonk Nano: index pool, index owner per conversation, load-time buffers (with `MAYA_NC_TP_IDX0=1`)
+
+With `MAYA_NC_TP_IDX0=1` (opt-in) the trunk's sparse index lives on one GPU per conversation. These settings refine
+that and size the load around it. Without `MAYA_NC_TP_IDX0=1` nothing here changes, except the two default rows
+marked *always*.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_IDX_OWNERS` | unset (every conversation's index on GPU 0) | `g0,g1,...`: the GPU holding each conversation slot's index (one number per `--parallel` slot). |
+| `MAYA_NC_MTP_IDX_OWN` | `1` | With `MAYA_NC_IDX_OWNERS`: the MTP layer's index on the owner GPU only too; `0` keeps it on every GPU. |
+| `MAYA_NC_IDX_POOL` | `1` | With `MAYA_NC_TP_IDX0=1`: the index rows live in a shared, paged VRAM pool (CUDA VMM) with a host-RAM spill tier instead of one full-context buffer per conversation; spilled rows are read back exactly. `0`: per-conversation buffers. |
+| `MAYA_NC_IDX_POOL_MIB` | planned | `m0,m1,...`: the pool's VRAM per GPU, MiB (default: all VRAM left after the prompt batch, up to every conversation's whole context). |
+| `MAYA_NC_IDX_POOL_FLOOR_TOKENS` | one full context | The rows the pool keeps in VRAM in total before the load plan takes room from it. |
+| `MAYA_NC_IDX_POOL_MIN_TOKENS` | unset | The same floor per conversation instead of in total. |
+| `MAYA_NC_KV_RESIDENT_CLAMP` | `1` | With the pool: shrink `--kv-resident` (down to 8192 rows) when the pool could not keep its floor otherwise; `0` keeps the window. The load logs the change. |
+| `MAYA_NC_KV_STAGE_EAGER` | `1` | With `MAYA_NC_KV_STAGE=1`: make the planned staging and chunk-attention buffers at load, not at the first long prompt. |
+| `MAYA_NC_KV_STAGE_SHRINK` | `1` | With `MAYA_NC_KV_STAGE=1`: a GPU that cannot get its staging buffer falls back to halved sizes (down to 8192 rows) instead of turning staging off everywhere. |
+| `MAYA_NC_WS_ALIAS` | `0` | `1` (CUDA, TP): a smaller prompt workspace - buffers that are never live together share memory. The same values either way. |
+| `MAYA_NC_BATCH_3072` | `1` | With `MAYA_NC_WS_ALIAS=1` and the pool: plan a 3072-row prompt batch between 4096 and 2048. |
+| `MAYA_NC_GRAPH_MAX_PER_SEQ` | `24` (*always*) | At most this many TP / MTP CUDA graphs per conversation, least recently used dropped first; a capture that failed out of memory is retried after graphs are freed. |
+
+*Always* also: the prompt-workspace size follows the load plan (it counts the reserve, KV staging, the pool and the
+conversation states once each), and the load logs a VRAM ledger per GPU.

@@ -496,6 +496,9 @@ struct convo::impl {
         plan_prot.clear();
         written_n = 0;
         get_seq();
+        if (!live.empty()) {
+            be.seq_idx_restore(seq);   // admission - this conversation's index rows back in VRAM (never refuses)
+        }
         for (point & p : pts) {
             p.prot = false;  // (the last prompt's; plan() marks this one's)
         }

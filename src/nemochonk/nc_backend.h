@@ -337,6 +337,18 @@ class backend {
         return 0;
     }
 
+    // --- index pool (optional; this change) ------------------------------------------------------------------
+    // A backend that pages a sequence's indexer cache between VRAM and host RAM. These only move rows between tiers:
+    // a sequence's tokens never depend on where its rows are, and none of them refuses or fails for lack of room.
+    // Moves seq's index rows to the host tier (a conversation that will sit idle).
+    virtual void seq_idx_evict(int32_t seq) { (void) seq; }
+    // Brings seq's index rows back to VRAM, taking blocks from idle sequences when the pool is full (admission).
+    virtual void seq_idx_restore(int32_t seq) { (void) seq; }
+    // The share of seq's index rows in VRAM (1 without a pool).
+    virtual double seq_idx_resident(int32_t seq) const { (void) seq; return 1.0; }
+    // One line about the pool for logs, empty without one.
+    virtual std::string idx_pool_info() const { return {}; }
+
     // --- state as bytes (optional; docs/qwen4moe/STATE.md) ------------------------------------------------------
     // True when the four calls below work.
     virtual bool state_io() const { return false; }
