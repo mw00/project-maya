@@ -2548,50 +2548,55 @@ struct serve_session::impl {
         s.fresh = true;
     }
 
+    decode_setup slot_setup(mslot & s) {
+        decode_setup ds;
+        ds.first_pos    = s.plan.next_pos;
+        ds.tag          = std::to_string(s.rid) + " ";
+        ds.stat_every   = opt.stat_every;
+        ds.policy       = &s.policy;
+        ds.draft        = s.r.draft;
+        ds.be           = &be;
+        ds.seq          = s.cv->seq();
+        ds.live         = &s.live;
+        ds.end_mask     = s.end_mask.data();
+        ds.smp          = s.smp.get();
+        ds.prompt       = s.r.ids.data();
+        ds.n_prompt     = s.r.ids.size();
+        ds.cvec         = s.cvec_on;
+        ds.ablate       = s.ablate_on;
+        ds.want_lp      = s.want_lp;
+        ds.max_new      = s.r.max_new;
+        ds.think_open   = s.r.think_open;
+        ds.think_end    = s.r.think_end;
+        ds.think_also   = s.r.think_also;
+        ds.think_budget = s.r.think_budget;
+        ds.sync_every   = opt.snapshot_written;
+        ds.stat_extra   = [this, &s] { return slot_stat(s); };
+        ds.wrote        = [&s](int32_t tok) { slot_wrote(s, tok); };
+        ds.emit         = [this](const std::string & line) { emit(line); };
+        ds.wrap         = [this, &s] { return s.soft_close || ch->wrap_of(s.rid); };
+        ds.halted       = [this, &s] {
+            s.stopped_by = halted_rid(s.rid);
+            return (s.stopped_by != halt::none || out_broken) ? 1 : 0;
+        };
+        if (s.st_on) {
+            ds.shape = [this, &s](const float * row) { return starts_mask(s, row); };
+        }
+        ds.held = [&s](const std::vector<int32_t> & now) {
+            for (size_t i = s.cv->live().size(); i < now.size(); ++i) {
+                s.cv->written(now[i]);
+            }
+        };
+        return ds;
+    }
+
     // The slot outlives every callback. Only inputs retained after verification reach the prefix cache.
     void begin_drafts(mslot & s, int32_t round_cap = -1) {
         s.live       = s.cv->live();
         s.policy     = opt.repeatable ? draft_policy() : dpol;
         s.policy_gen = dpol_gen;
         s.policy.set_repeatable(opt.repeatable);
-        decode_setup ds;
-        ds.be           = &be;
-        ds.seq          = s.cv->seq();
-        ds.live         = &s.live;
-        ds.smp          = s.smp.get();
-        ds.end_mask     = s.end_mask.data();
-        ds.prompt       = s.r.ids.data();
-        ds.n_prompt     = s.r.ids.size();
-        ds.max_new      = s.r.max_new;
-        ds.think_budget = s.r.think_budget;
-        ds.think_open   = s.r.think_open;
-        ds.think_end    = s.r.think_end;
-        ds.think_also   = s.r.think_also;
-        ds.want_lp      = s.want_lp;
-        ds.cvec         = s.cvec_on;
-        ds.ablate       = s.ablate_on;
-        ds.draft        = s.r.draft;
-        ds.policy       = &s.policy;
-        ds.first_pos    = s.plan.next_pos;
-        ds.tag          = std::to_string(s.rid) + " ";
-        ds.stat_every   = opt.stat_every;
-        ds.emit         = [this](const std::string & line) { emit(line); };
-        ds.halted       = [this, &s] {
-            s.stopped_by = halted_rid(s.rid);
-            return s.stopped_by != halt::none || out_broken ? 1 : 0;
-        };
-        ds.wrap = [this, &s] { return s.soft_close || ch->wrap_of(s.rid); };
-        if (s.st_on) {
-            ds.shape = [this, &s](const float * row) { return starts_mask(s, row); };
-        }
-        ds.wrote = [&s](int32_t tok) { slot_wrote(s, tok); };
-        ds.stat_extra = [this, &s] { return slot_stat(s); };
-        ds.sync_every = opt.snapshot_written;
-        ds.held = [&s](const std::vector<int32_t> & now) {
-            for (size_t i = s.cv->live().size(); i < now.size(); ++i) {
-                s.cv->written(now[i]);
-            }
-        };
+        decode_setup ds = slot_setup(s);
         s.dec.reset(new spec_decoder(ds));
         s.dec->set_round_cap(round_cap);
         s.dec->begin(s.logits.data());
