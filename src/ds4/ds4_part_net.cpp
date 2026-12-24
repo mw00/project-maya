@@ -110,6 +110,11 @@ bool Conn::connect_device(const std::string& path, std::string& err) {
 }
 
 bool Conn::wait_ready(short events, int& left_ms) {
+#if defined(_WIN32)
+    (void) events;
+    (void) left_ms;
+    return false;
+#else
     if (left_ms <= 0) return false;
     pollfd p{};
     p.fd = (int) fd_;
@@ -123,6 +128,7 @@ bool Conn::wait_ready(short events, int& left_ms) {
     if (errno == EINTR) return true;
     left_ms = 0;
     return false;
+#endif
 }
 
 bool Conn::connect(const std::string& host, int port, int timeout_ms, std::string& err) {
@@ -256,6 +262,7 @@ bool Conn::send_all(const void* p, size_t n) {
 #endif
     while (n > 0) {
         const int k = (int) std::min<size_t>(n, stream_ ? (size_t) 16384 : (size_t) 1 << 24);
+#if !defined(_WIN32)
         if (stream_ && timeout_ms_ > 0) {
             int left = (int) std::chrono::duration_cast<std::chrono::milliseconds>(
                            deadline - std::chrono::steady_clock::now()).count();
@@ -270,6 +277,7 @@ bool Conn::send_all(const void* p, size_t n) {
                 return false;
             }
         }
+#endif
 #if defined(_WIN32)
         const int r = (int) ::send((sock_t) fd_, c, k, 0);
 #else
@@ -303,6 +311,7 @@ bool Conn::recv_all(void* p, size_t n) {
 #endif
     while (n > 0) {
         const int k = (int) std::min<size_t>(n, stream_ ? (size_t) 1 << 20 : (size_t) 1 << 24);
+#if !defined(_WIN32)
         if (stream_ && timeout_ms_ > 0) {
             int left = (int) std::chrono::duration_cast<std::chrono::milliseconds>(
                            deadline - std::chrono::steady_clock::now()).count();
@@ -317,6 +326,7 @@ bool Conn::recv_all(void* p, size_t n) {
                 return false;
             }
         }
+#endif
 #if defined(_WIN32)
         const int r = (int) ::recv((sock_t) fd_, c, k, 0);
 #else

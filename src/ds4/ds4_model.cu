@@ -24765,18 +24765,22 @@ struct Model::Impl {
     }
     bool draft_multi(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
                      std::vector<std::vector<float>>& conf, std::string& err) {
-        if (part_link()) return part_draft_multi(sv, ys, n, out, conf, err);
         out.assign((size_t) std::max(0, n), {});
         conf.assign((size_t) std::max(0, n), {});
-        if (!can_draft_multi(sv, n)) {
-            err = "draft_multi: these conversations do not draft in one pass";
-            return false;
-        }
         const double t0 = now_ms();
         drafts_q = false;
-        seq_park();   // (every conversation's position in sqs)
-        const bool ok = draft_multi_(sv, ys, n, out, conf, err);
-        seq_unpark();
+        bool ok = false;
+        if (part_link()) {
+            ok = part_draft_multi(sv, ys, n, out, conf, err);
+        } else {
+            if (!can_draft_multi(sv, n)) {
+                err = "draft_multi: these conversations do not draft in one pass";
+                return false;
+            }
+            seq_park();   // (every conversation's position in sqs)
+            ok = draft_multi_(sv, ys, n, out, conf, err);
+            seq_unpark();
+        }
         for (int c = 0; c < n && max_drafts > 0; ++c)
             if ((int) out[(size_t) c].size() > max_drafts) {
                 out[(size_t) c].resize((size_t) max_drafts);
@@ -36071,7 +36075,7 @@ struct Model::Impl {
                 err = "pipelined decode: a remote part step needs its rows' samples";
                 return false;
             }
-            if (n < 1 || n > kWin) {
+            if (n < 1 || n > 8) {
                 err = "a pipelined step of " + std::to_string(n) + " rows";
                 return false;
             }

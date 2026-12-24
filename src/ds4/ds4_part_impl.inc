@@ -1188,6 +1188,23 @@ bool part_pipe_spec_out(int slot, const int* sv, const int* lens, const int64_t*
     }
     return true;
 }
+void part_verify_fail_batch(int cur_seq) {
+    for (const MRun& r : *mr_cur) {
+        SeqState& q = sqs[(size_t) r.seq];
+        if (r.open || r.seq == cur_seq) {
+            q.pos = r.p0;
+            if ((int64_t) q.toks.size() > r.p0) q.toks.resize((size_t) r.p0);
+            if ((int64_t) q.ctoks.size() > r.p0) q.ctoks.resize((size_t) r.p0);
+        }
+        q.slot_held = false;
+        q.state_dirty = true;
+    }
+    mr_cur->clear();
+    mrows.clear();
+    n_logits = 0;
+    logits_all = false;
+    chunk_logits.clear();
+}
 bool part_pipe_spec_complete(int slot, std::vector<Model::PipeSpecResult>& res, std::string& err) {
     res.clear();
     if (slot < 0 || slot > 1) {
@@ -1250,6 +1267,7 @@ bool part_pipe_spec_complete(int slot, std::vector<Model::PipeSpecResult>& res, 
         MRun& mr = (*mr_cur)[(size_t) i];
         mr.open = false;
         if (!rollback_run(i, res[(size_t) i].accepted + 1, err)) {
+            part_verify_fail_batch(mr.seq);
             rb_ok = false;
             break;
         }
@@ -1314,6 +1332,7 @@ bool part_verify_multi(int i, const std::vector<int>& drafts, float temperature,
     seq_park();
     mr.open = false;
     if (!rollback_run(i, m + 1, err)) {
+        part_verify_fail_batch(mr.seq);
         seq_unpark();
         return false;
     }
@@ -1776,13 +1795,13 @@ std::string part_session() {
                 inner.push_back({a, r.get<uint8_t>() != 0});
             }
             const int64_t p0 = r.get<int64_t>();
-            const int64_t pos_before = pos;
-            chunks_pos_before = pos_before;
             const uint8_t* tq = r.bytes((size_t) std::max(0, n) * 4);
             bool run_ok = false;
             if (r.bad || tq == nullptr) ok = false, err = "a bad run of chunks";
             else if (!part_bind_seq(seq, err)) ok = false;
-            else if (p0 != pos) ok = false, err = "a run at " + std::to_string(p0) + ", the part at " + std::to_string(pos);
+            const int64_t pos_before = pos;
+            chunks_pos_before = pos_before;
+            if (ok && p0 != pos) ok = false, err = "a run at " + std::to_string(p0) + ", the part at " + std::to_string(pos);
             if (ok && fail.empty()) {
                 std::vector<int> t((size_t) n);
                 std::memcpy(t.data(), tq, (size_t) n * 4);
@@ -2226,8 +2245,9 @@ std::string part_session() {
                             const Model::PipeSample& sm = sps[(size_t) i];
                             std::vector<int> d;
                             std::vector<float> c;
+                            const uint64_t next_counter = sm.counter + (uint64_t) rs[i].m + 1;
                             if (!draft(rs[i].next, d, c, err, sm.temperature, sm.top_p, sm.top_k, sm.min_p, sm.seed,
-                                       sm.counter, std::max(0, sm.draft_max), sm.draft_conf, sm.draft_cum, 0)) {
+                                       next_counter, std::max(0, sm.draft_max), sm.draft_conf, sm.draft_cum, 0)) {
                                 ok = false;
                                 break;
                             }
