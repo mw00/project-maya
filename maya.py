@@ -8515,27 +8515,28 @@ def mixed_start_engine(c: dict):
 
 
 def set_nemochonk_mixed_gpus(cfg: dict, value: str | None) -> None:
-    """--mixed-gpus on|off into a NemoChonk config on CUDA or AMD HIP (two-direction remote helper over /dev/shm)."""
+    """--mixed-gpus on|off into a NemoChonk config on CUDA, AMD HIP or Intel SYCL (the remote helper over shared
+    memory: /dev/shm on Linux, a named section on Windows)."""
     if value is None:
         return
     be = cfg.get("backend")
-    lead_label = "NVIDIA GPU" if be == "cuda" else "AMD GPU" if be == "hip" else "selected GPU"
+    lead_label = {"cuda": "NVIDIA GPU", "hip": "AMD GPU", "intel": "Intel Arc GPU"}.get(be, "selected GPU")
     if value == "off":
         cfg["mixed_gpus"] = False
         ok(f"two GPUs: off (--mixed-gpus off: the model runs on the {lead_label} alone; --mixed-gpus on turns it on again)")
         return
-    if be not in ("hip", "cuda"):
-        warn("--mixed-gpus for NemoChonk is for a CUDA or AMD HIP config with the other vendor's GPU beside it: "
+    if be not in ("hip", "cuda", "intel"):
+        warn("--mixed-gpus for NemoChonk is for a CUDA, AMD HIP or Intel SYCL config with another vendor's GPU beside it: "
              "not this config")
         return
     if value not in ("on", "helper"):
         say(f"  (NemoChonk uses the remote-helper two-GPU layout: --mixed-gpus {value} is taken as on)")
     cfg["mixed_gpus"] = True
     from serve import mixed_gpus as MG
-    helper_be = "hip" if be == "cuda" else "cuda"
-    helper_label = "AMD GPU" if helper_be == "hip" else "NVIDIA card"
+    helper_be = MG._helper_backend(cfg)
+    helper_label = {"hip": "AMD GPU", "intel": "Intel Arc GPU", "cuda": "NVIDIA card"}.get(helper_be, helper_be.upper())
     ok(f"two GPUs: on (--mixed-gpus; NemoChonk leads on the {lead_label}, the {helper_label} computes MoE experts "
-       "over /dev/shm; --mixed-gpus off turns it off)")
+       "over shared memory; --mixed-gpus off turns it off)")
     exe = Path(MG.helper_exe(cfg))
     if not exe.is_file():
         hint = (f"{ME} --setup --model nemochonk or {ME} --backend hip --setup --model nemochonk builds it"

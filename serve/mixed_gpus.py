@@ -120,6 +120,15 @@ def amd_listed() -> bool:
     return False
 
 
+def intel_listed() -> bool:
+    """A discrete Intel Arc card (setup.intel_gpus: Arc; none when setup cannot be read)."""
+    try:
+        import setup as S
+        return bool(S.intel_gpus())
+    except Exception:  # noqa: BLE001 - no reading of the adapters: none
+        return False
+
+
 def windows() -> bool:
     return os.name == "nt"
 
@@ -128,20 +137,46 @@ def cuda_exe(cfg: dict) -> str:
     return cfg.get("mixed_exe") or str(Path(cfg["exe"]).resolve().parents[1] / "build-cuda" / Path(cfg["exe"]).name)
 
 
+def _helper_backend(cfg: dict) -> str:
+    """The other vendor's backend for a NemoChonk two-GPU run: mixed_helper_backend when set, else the other vendor's
+    card that is present (AMD HIP, then Intel Arc), else 'hip' as before."""
+    be = cfg.get("backend")
+    if be == "cuda":
+        want = str(cfg.get("mixed_helper_backend") or "").lower()
+        if want in ("hip", "intel"):
+            return want
+        if amd_listed():
+            return "hip"
+        if intel_listed():
+            return "intel"
+        return "hip"
+    return "cuda"
+
+
 def helper_exe(cfg: dict) -> str:
     if cfg.get("mixed_exe"):
         return cfg["mixed_exe"]
-    build_dir = "build-hip" if cfg.get("backend") == "cuda" else "build-cuda"
-    return str(Path(cfg["exe"]).resolve().parents[1] / build_dir / Path(cfg["exe"]).name)
+    root = Path(cfg["exe"]).resolve().parents[1]
+    hb = _helper_backend(cfg)
+    if hb == "intel":
+        build_dir = "build-sycl"
+    elif hb == "hip":
+        build_dir = "build-hip"
+    else:
+        build_dir = "build-cuda"
+        if not (root / build_dir / Path(cfg["exe"]).name).is_file():
+            build_dir = "build"            # (the default CUDA build folder on a PC set up for CUDA)
+    return str(root / build_dir / Path(cfg["exe"]).name)
 
 
 def _pair_ok(cfg: dict, eng: str | None) -> tuple[bool, str | None]:
-    """Check whether (engine, backend) is a supported CUDA+AMD cross-vendor pair."""
+    """Check whether (engine, backend) is a supported cross-vendor pair: CUDA+AMD, or NemoChonk with an Intel Arc
+    (SYCL) helper (Windows and Linux; the engine's remote helper is shared memory on both)."""
     be = cfg.get("backend")
     if eng == "maya-nemochonk":
-        if be in ("hip", "cuda"):
+        if be in ("hip", "cuda", "intel"):
             return True, None
-        return False, "a NemoChonk config on CUDA or AMD HIP only"
+        return False, "a NemoChonk config on CUDA, AMD HIP or Intel SYCL only"
     if be == "hip" and eng is not None:
         return True, None
     return False, "a DeepSeek config on the AMD GPU only"
@@ -164,18 +199,24 @@ def auto_found(cfg: dict) -> bool:
     (DeepSeek on HIP + NVIDIA CUDA card; or NemoChonk on HIP + NVIDIA CUDA card OR CUDA + AMD HIP GPU)
     and the partner backend build of its engine present."""
     eng = engine_of(cfg)
-    if windows() or eng is None or not READY[eng] or _skip_managed_partner(cfg):
+    if eng is None or not READY[eng] or _skip_managed_partner(cfg):
+        return False
+    if windows() and eng != "maya-nemochonk":
         return False
     ok, _ = _pair_ok(cfg, eng)
     if not ok:
         return False
-    partner_ok = amd_listed() if cfg.get("backend") == "cuda" else nvidia_listed()
+    if eng == "maya-nemochonk":
+        hb = _helper_backend(cfg)
+        partner_ok = {"hip": amd_listed, "intel": intel_listed, "cuda": nvidia_listed}.get(hb, lambda: False)()
+    else:
+        partner_ok = amd_listed() if cfg.get("backend") == "cuda" else nvidia_listed()
     return partner_ok and Path(helper_exe(cfg)).is_file()
 
 
 def why_not(cfg: dict) -> str | None:
     """Why this config cannot run on both GPUs here (None: it can) - the setup's speed check asks first."""
-    if windows():
+    if windows() and engine_of(cfg) != "maya-nemochonk":
         return "Linux only"
     eng = engine_of(cfg)
     ok, why = _pair_ok(cfg, eng)
@@ -185,12 +226,21 @@ def why_not(cfg: dict) -> str | None:
         return f"not for {ENGINES[eng]} yet: its engine runs on the AMD GPU alone for now (its two-GPU run comes later)"
     if int(cfg.get("parallel") or 1) > 1:
         return "not with --parallel"
+    if eng == "maya-nemochonk" and cfg.get("backend") == "intel":
+        if not nvidia_listed():
+            return "no NVIDIA card answers nvidia-smi"
+        if not Path(helper_exe(cfg)).is_file():
+            return f"no CUDA build of {eng} at {helper_exe(cfg)} (set mixed_exe in the config)"
+        return None
     if cfg.get("backend") == "cuda":
-        if not amd_listed():
+        if eng == "maya-nemochonk" and _helper_backend(cfg) == "intel":
+            if not intel_listed():
+                return "no Intel Arc card found"
+        elif not amd_listed():
             return "no AMD ROCm/HIP GPU found"
         if not Path(helper_exe(cfg)).is_file():
-            return (f"no HIP build of {eng} at {helper_exe(cfg)} "
-                    "(maya --setup --model nemochonk or maya --backend hip --setup --model nemochonk builds it)")
+            return (f"no helper build of {eng} at {helper_exe(cfg)} "
+                    "(set mixed_exe in the config, or build the partner backend's engine)")
     else:
         if not nvidia_listed():
             return "no NVIDIA card answers nvidia-smi"
@@ -236,7 +286,7 @@ def config_of(cfg: dict) -> dict | None:
         return None
     if eng == "maya-nemochonk":
         be = cfg.get("backend")
-        helper_be = "hip" if be == "cuda" else "cuda"
+        helper_be = _helper_backend(cfg)
         experts = str(cfg.get("mixed_helper_experts", "auto")).lower()
         if experts not in ("auto", "hot", "cold"):
             print(f"[maya] two GPUs: mixed_helper_experts {experts!r} is not \"auto\", \"hot\" or \"cold\" - auto", flush=True)
@@ -351,7 +401,8 @@ def engine_class(base, wait_gpu_release):
 
         def _fall(self, why: str, again: bool = True):
             self.mixed_off = why
-            lead_name = "NVIDIA GPU" if (getattr(self, "mixed_cfg", None) or {}).get("lead_backend") == "cuda" else "AMD GPU"
+            lead_names = {"cuda": "NVIDIA GPU", "hip": "AMD GPU", "intel": "Intel Arc GPU"}
+            lead_name = lead_names.get((getattr(self, "mixed_cfg", None) or {}).get("lead_backend"), "lead GPU")
             print(f"[maya] two GPUs (--mixed-gpus): {why} - the model runs on the {lead_name} alone" +
                   (" from here (it loads all its layers now; Maya's next start tries both GPUs again)" if again else ""),
                   flush=True)
@@ -359,12 +410,13 @@ def engine_class(base, wait_gpu_release):
         def _start_mixed(self, spawn):
             exe, args, cwd, log, env = spawn
             m = self.mixed_cfg
-            if os.name == "nt":
+            is_nc = m.get("engine") == "maya-nemochonk" or "maya-nemochonk" in Path(str(exe)).name
+            if os.name == "nt" and not is_nc:
                 raise Unavailable("not on Windows yet (no shared-memory path between the two engines there)", False)
             if "--parallel" in args[:-1] and int(args[args.index("--parallel") + 1]) > 1:
                 raise Unavailable("it runs one conversation at a time, and this config has --parallel "
                                   f"{args[args.index('--parallel') + 1]}", False)
-            if m.get("engine") == "maya-nemochonk" or "maya-nemochonk" in Path(str(exe)).name:
+            if is_nc:
                 return self._start_nemochonk_helper(spawn)
             if not Path(m["exe"]).is_file():
                 raise Unavailable(f"no CUDA build of maya-ds4 at {m['exe']} (mixed_exe in the config names another)",
@@ -494,12 +546,16 @@ def engine_class(base, wait_gpu_release):
                   "model on the AMD GPU alone", flush=True)
 
         def _start_nemochonk_helper(self, spawn):
-            """Cross-vendor CUDA + AMD (HIP) remote helper for maya-nemochonk over POSIX /dev/shm."""
+            """Cross-vendor remote helper for maya-nemochonk over shared memory (POSIX /dev/shm, Windows Local\\section):
+            CUDA/HIP + Intel SYCL helper, AMD + NVIDIA, any two builds of the engine on one PC."""
             exe, args, cwd, log, env = spawn
             m = self.mixed_cfg
-            helper_be = m.get("helper_backend") or ("hip" if m.get("lead_backend") == "cuda" else "cuda")
-            lead_label = "NVIDIA CUDA GPU" if helper_be == "hip" else "AMD HIP GPU"
-            helper_label = "AMD HIP GPU" if helper_be == "hip" else "NVIDIA CUDA GPU"
+            lead_be = m.get("lead_backend") or ("cuda" if m.get("helper_backend") == "hip" else "hip")
+            helper_be = m.get("helper_backend") or ("hip" if lead_be == "cuda" else "cuda")
+            labels = {"cuda": "NVIDIA CUDA GPU", "hip": "AMD HIP GPU", "intel": "Intel Arc (SYCL) GPU"}
+            lead_label = labels.get(lead_be, lead_be)
+            helper_label = labels.get(helper_be, helper_be)
+            helper_eng = {"intel": "sycl"}.get(helper_be, helper_be)
             if not Path(m["exe"]).is_file():
                 raise Unavailable(f"no {helper_be.upper()} build of maya-nemochonk at {m['exe']} "
                                   "(mixed_exe in the config names another)", False)
@@ -516,13 +572,22 @@ def engine_class(base, wait_gpu_release):
             if helper_be == "cuda":
                 henv.pop("HIP_VISIBLE_DEVICES", None)
                 henv.pop("ROCR_VISIBLE_DEVICES", None)
+                henv.pop("ONEAPI_DEVICE_SELECTOR", None)
                 henv["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
                 henv["CUDA_VISIBLE_DEVICES"] = str(m["gpu"])
+            elif helper_be == "intel":
+                henv.pop("CUDA_VISIBLE_DEVICES", None)
+                henv.pop("HIP_VISIBLE_DEVICES", None)
+                henv.pop("ROCR_VISIBLE_DEVICES", None)
+                henv["ONEAPI_DEVICE_SELECTOR"] = f"level_zero:{int(m['gpu'])}"
+                henv.setdefault("ZES_ENABLE_SYSMAN", "1")
+                henv.setdefault("SYCL_CACHE_PERSISTENT", "1")
             else:
                 henv.pop("CUDA_VISIBLE_DEVICES", None)
                 henv.pop("HIP_VISIBLE_DEVICES", None)
+                henv.pop("ONEAPI_DEVICE_SELECTOR", None)
                 henv["ROCR_VISIBLE_DEVICES"] = str(m["gpu"])
-            hargs = [m["exe"], "--backend", helper_be, "--model", model_path,
+            hargs = [m["exe"], "--backend", helper_eng, "--model", model_path,
                      "--rhelper-serve", name, "--gpus", "0"]
             if mtp_path:
                 hargs.extend(["--mtp", mtp_path])
@@ -538,10 +603,10 @@ def engine_class(base, wait_gpu_release):
 
             part_log = (str(Path(log).with_suffix("")) + ".helper.log") if log else os.devnull
             self.part_log = part_log
+            hkw = {} if os.name == "nt" else {"preexec_fn": helper_pre}
             with open(part_log, "a", encoding="utf-8") as plog:
                 self.part = subprocess.Popen(hargs, cwd=cwd, stdin=subprocess.DEVNULL,
-                                             stdout=plog, stderr=subprocess.STDOUT, env=henv,
-                                             preexec_fn=helper_pre)
+                                             stdout=plog, stderr=subprocess.STDOUT, env=henv, **hkw)
             lenv = run_env_clean(env or os.environ)
             lenv["MAYA_NC_RHELPER"] = name
             experts = m.get("experts") or "auto"
