@@ -22,6 +22,7 @@
 #include "ds4_pdl.cuh"   // (MAYA_DS4_GRAPHS: the launch hooks the window's graphs journal through)
 #include "../core/ablate_capture.hpp"   // (MAYA_ABLATE_CAPTURE: the direction fitting's read-out)
 #include "ds4_engram_io.hpp"
+#include "ds4_engram_check.hpp"
 #include "ds4_draft_placement.hpp"
 #include "ds4_draft_vram.hpp"
 #include "ds4_embedding_f16.hpp"
@@ -634,23 +635,31 @@ struct Pack {
         }
         char magic[4];
         int32_t hdr[6];
-        bool ok = std::fread(magic, 1, 4, e) == 4 && std::memcmp(magic, "DSE1", 4) == 0 &&
+        std::error_code ec;
+        const uint64_t flen = std::filesystem::file_size(d + "/engram.bin", ec);
+        bool ok = !ec && std::fread(magic, 1, 4, e) == 4 && std::memcmp(magic, "DSE1", 4) == 0 &&
                   std::fread(hdr, 4, 6, e) == 6;
         if (ok) {
-            eg_vocab = hdr[0], eg_layers = hdr[1], eg_ngram = hdr[2], eg_heads = hdr[3], eg_hd = hdr[4], eg_pad = hdr[5];
-            const int cols = (eg_ngram - 1) * eg_heads;
-            eg_map.resize((size_t) eg_vocab);
-            eg_mult.resize((size_t) eg_layers * eg_ngram);
-            eg_primes.resize((size_t) eg_layers * cols);
-            eg_off.resize((size_t) eg_layers * cols);
-            ok = std::fread(eg_map.data(), 4, eg_map.size(), e) == eg_map.size() &&
-                 std::fread(eg_mult.data(), 8, eg_mult.size(), e) == eg_mult.size() &&
-                 std::fread(eg_primes.data(), 8, eg_primes.size(), e) == eg_primes.size() &&
-                 std::fread(eg_off.data(), 8, eg_off.size(), e) == eg_off.size();
+            uint64_t cols = 0;
+            ok = engram_header_ok(hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], flen, cols) &&
+                 cols <= (uint64_t) INT_MAX;
+            if (ok) {
+                eg_vocab = hdr[0], eg_layers = hdr[1], eg_ngram = hdr[2], eg_heads = hdr[3], eg_hd = hdr[4],
+                eg_pad = hdr[5];
+                const int cols_i = (int) cols;
+                eg_map.resize((size_t) eg_vocab);
+                eg_mult.resize((size_t) eg_layers * eg_ngram);
+                eg_primes.resize((size_t) eg_layers * cols_i);
+                eg_off.resize((size_t) eg_layers * cols_i);
+                ok = std::fread(eg_map.data(), 4, eg_map.size(), e) == eg_map.size() &&
+                     std::fread(eg_mult.data(), 8, eg_mult.size(), e) == eg_mult.size() &&
+                     std::fread(eg_primes.data(), 8, eg_primes.size(), e) == eg_primes.size() &&
+                     std::fread(eg_off.data(), 8, eg_off.size(), e) == eg_off.size();
+            }
         }
         std::fclose(e);
         if (!ok) {
-            err = d + "/engram.bin: unreadable";
+            err = d + "/engram.bin: unreadable or damaged header";
             return false;
         }
         return true;
@@ -5537,6 +5546,24 @@ struct Model::Impl {
                   std::to_string(g.ix_hd) + ", experts per token " + std::to_string(g.k_exp) + ")";
             return false;
         }
+        if (pk.eg_vocab != g.vocab || (int) g.eg_layers.size() != pk.eg_layers) {
+            err = o.pack + "/ds4.txt and engram.bin: Engram geometry does not match (vocab " +
+                  std::to_string(g.vocab) + " vs " + std::to_string(pk.eg_vocab) + ", layers " +
+                  std::to_string(g.eg_layers.size()) + " vs " + std::to_string(pk.eg_layers) + ")";
+            return false;
+        }
+        for (size_t i = 0; i < g.eg_layers.size(); ++i) {
+            const int id = g.eg_layers[i];
+            if (id < 0 || id >= g.nl) {
+                err = o.pack + "/ds4.txt: Engram layer " + std::to_string(id) + " out of range";
+                return false;
+            }
+            for (size_t j = 0; j < i; ++j)
+                if (g.eg_layers[j] == id) {
+                    err = o.pack + "/ds4.txt: Engram layer " + std::to_string(id) + " listed twice";
+                    return false;
+                }
+        }
         freqs_win = rope_freqs(g.rd, 0, g.rope_theta, g.factor, g.beta_fast, g.beta_slow);
         freqs_comp = rope_freqs(g.rd, g.orig_ctx, g.comp_theta, g.factor, g.beta_fast, g.beta_slow);
 
@@ -7219,6 +7246,10 @@ struct Model::Impl {
             for (int li = 0; li < pk.eg_layers; ++li) {
                 eg_win.emplace_back(new EgBatch());
                 const Tensor* tw = pk.get("layers." + std::to_string(g.eg_layers[(size_t) li]) + ".engram.embed.weight");
+                if (tw == nullptr) {
+                    err = "Engram layer " + std::to_string(g.eg_layers[(size_t) li]) + ": table missing";
+                    return false;
+                }
                 const bool q6k = tw != nullptr && tw->dtype == "Q6_K", iq4 = tw != nullptr && tw->dtype == "IQ4_NL";
                 const bool q5k = tw != nullptr && tw->dtype == "Q5_K";   // (unsloth's UD-IQ2_XXS, UD-Q2_K_XL)
                 const bool fi8 = tw != nullptr && tw->dtype == "FITQ_INT8ROW";
