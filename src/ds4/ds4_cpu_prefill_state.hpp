@@ -590,6 +590,8 @@ bool drain_streams_bounded(const StreamRange& streams, QueryFn&& query_stream, W
                 break;
             }
             if (std::chrono::steady_clock::now() >= deadline) {
+                if (!notified)
+                    std::fprintf(stderr, "ds4: stream drain deadline expired while a stream was still pending\n");
                 report_err();
                 if (stop_on_error) return false;
                 break;
