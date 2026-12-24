@@ -20699,6 +20699,106 @@ __global__ void tp_online_local_kernel(const float * __restrict__ part_max, cons
 }
 
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+// ---- MAYA_NC_MTP_HEAD_ROWS: the head of a batched draft depth for all of its chains in one read of the matrix.
+// A batched draft step ran gemv_bf16_output_fused_cuda_kernel once a chain, each a read of this GPU's whole head (or
+// draft list). This kernel takes the T (2..8) hidden rows x[t * x_stride ..] at once: gemm_bf16_mma_rows_kernel's
+// tensor-core product, 32 matrix rows a pass of a block, and for each hidden row the running (maximum, its row,
+// sum of exp(v - maximum)) the fused kernel keeps, without writing the logits. Block b leaves row t's summary in
+// part_*[t * part_stride + b]; tp_online_local_rows_kernel makes each row's summary of this GPU from them.
+// The products are summed in another order than the one-row kernel's, so a logit differs in its last bits.
+// Grid: at most part_stride blocks (a block takes rows b * 32, (b + grid) * 32, ...), 256 threads.
+__global__ __launch_bounds__(256) void gemv_bf16_output_online_rows_kernel(
+    const uint16_t * __restrict__ W, const float * __restrict__ x, int x_stride, int n_out, int n_in, int T,
+    float * __restrict__ part_max, int32_t * __restrict__ part_id, nc_sumexp_t * __restrict__ part_sum,
+    int part_stride) {
+    __shared__ float   red[8 * 32 * 8];
+    __shared__ float   s_v[256], s_s[256];
+    __shared__ int32_t s_i[256];
+    const int tid = (int) threadIdx.x;
+    const int r   = tid >> 3, col = tid & 7;   // the thread's matrix row of a pass and its hidden row
+    float   bv = -3.402823466e+38f, bs = 0.0f;
+    int32_t bi = 0x7fffffff;
+    for (int row0 = (int) blockIdx.x * 32; row0 < n_out; row0 += (int) gridDim.x * 32) {
+        nc_bf16_mma_rows<2>(W, x, x_stride, n_out, n_in, T, row0, red);
+        __syncthreads();
+        if (row0 + r < n_out && col < T) {
+            float v = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) { v += red[((size_t) w * 32u + (size_t) r) * 8u + col]; }
+            const int32_t idx = row0 + r;
+            if (isfinite(v)) {
+                if (bi == 0x7fffffff) { bv = v; bi = idx; bs = 1.0f; }
+                else if (v > bv) { bs = bs * __expf(bv - v) + 1.0f; bv = v; bi = idx; }
+                else { if (v == bv && idx < bi) { bi = idx; } bs += __expf(v - bv); }
+            }
+        }
+        __syncthreads();   // red is written again
+    }
+    s_v[tid] = bv; s_i[tid] = bi; s_s[tid] = bs;
+    __syncthreads();
+    if (tid < 8 && tid < T) {
+        float   fv = -3.402823466e+38f, fs = 0.0f;
+        int32_t fi = 0x7fffffff;
+        for (int q = 0; q < 32; ++q) {
+            const float   rv = s_v[q * 8 + tid];
+            const int32_t ri = s_i[q * 8 + tid];
+            const float   rs = s_s[q * 8 + tid];
+            if (ri == 0x7fffffff) { continue; }
+            if (fi == 0x7fffffff) { fv = rv; fi = ri; fs = rs; }
+            else if (rv > fv) { fs = fs * __expf(fv - rv) + rs; fv = rv; fi = ri; }
+            else { if (rv == fv && ri < fi) { fi = ri; } fs += rs * __expf(rv - fv); }
+        }
+        const size_t at = (size_t) tid * (size_t) part_stride + blockIdx.x;
+        part_max[at] = fv;
+        part_id[at]  = fi;
+        part_sum[at] = (nc_sumexp_t) fs;
+    }
+}
+
+// MAYA_NC_MTP_HEAD_ROWS: tp_online_local_kernel for the n_rows rows of gemv_bf16_output_online_rows_kernel in one
+// launch (a thread a row; 32 threads): row t's summary of this GPU to out_*[t], then the flag.
+__global__ void tp_online_local_rows_kernel(const float * __restrict__ part_max, const int32_t * __restrict__ part_id,
+                                            const nc_sumexp_t * __restrict__ part_sum, int part_stride, int n_parts,
+                                            int n_rows, int id_offset, volatile float * __restrict__ out_val,
+                                            volatile int32_t * __restrict__ out_id,
+                                            volatile nc_sumexp_t * __restrict__ out_sum,
+                                            volatile uint32_t * __restrict__ flag, const uint32_t * __restrict__ d_seq,
+                                            uint32_t seq_off, const int32_t * __restrict__ id_map) {
+    const int t = (int) threadIdx.x;
+    if (blockIdx.x == 0u && t < n_rows) {
+        float       bv = -3.402823466e+38f;
+        int32_t     bi = 0x7fffffff;
+        nc_sumexp_t bs = (nc_sumexp_t) 0;
+        for (int p = 0; p < n_parts; ++p) {
+            const size_t      at = (size_t) t * (size_t) part_stride + (size_t) p;
+            const float       rv = part_max[at];
+            const int32_t     ri = part_id[at];
+            const nc_sumexp_t rs = part_sum[at];
+            if (ri != 0x7fffffff) {
+                if (bi == 0x7fffffff) { bv = rv; bi = ri; bs = rs; }
+                else if (rv > bv) { bs = bs * exp((double) (bv - rv)) + rs; bv = rv; bi = ri; }
+                else { if (rv == bv && ri < bi) { bi = ri; } bs += rs * exp((double) (rv - bv)); }
+            }
+        }
+        out_val[t] = bv;
+        out_id[t]  = (bi == 0x7fffffff) ? 0x7fffffff : (id_map != nullptr ? id_map[bi] : (bi + id_offset));
+        out_sum[t] = bs;
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (blockIdx.x == 0u && t == 0 && flag && d_seq) { nc_sys_store_u32(flag, (*d_seq) + seq_off); }
+}
+
+// MAYA_NC_MTP_HEAD_ROWS: n rows of E floats, row j from src + rows.r[j] * E, to dst + j * E
+struct NcRows8 { int32_t r[8]; };
+__global__ void nc_gather_rows_kernel(const float * __restrict__ src, float * __restrict__ dst, int E, NcRows8 rows) {
+    const float * s = src + (size_t) rows.r[blockIdx.y] * (size_t) E;
+    float *       d = dst + (size_t) blockIdx.y * (size_t) E;
+    for (int i = (int) (blockIdx.x * blockDim.x + threadIdx.x); i < E; i += (int) (gridDim.x * blockDim.x)) { d[i] = s[i]; }
+}
+#endif
+
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
 // The draft head (MAYA_NC_MTP_DRAFT_VOCAB, tensor parallel): one row of this GPU's own shard of the head copied into
 // a row of its draft head, and that row's token id set. On the GPU's stream, so a draft step launched before it reads
 // the old row with the old token and one launched after it the new row with the new token: a real token either way.
@@ -30851,6 +30951,40 @@ class cuda_backend final : public backend {
                     const int32_t * id_map = dh_use ? dhead_[(size_t) di].map : nullptr;
                     const int      parts  = std::min(256, std::max(1, (nv_loc + 255) / 256));
                     cudaSetDevice(dv.runtime);
+                    // MAYA_NC_MTP_HEAD_ROWS=1: the depth's chains in one read of the head (the one-row kernel reads
+                    // it once a chain). The hidden rows must lie one after the other: at depth 0 a chain's catch-up
+                    // rows lie between them, so they are gathered first. The gathered rows and the kernel's
+                    // per-block summaries lie in the logits buffer, which this path does not use.
+                    static const bool head_rows_env = (env_flag("MAYA_NC_MTP_HEAD_ROWS") == 1);
+                    const size_t hr_x_fl = (size_t) 8 * (size_t) E_, hr_need_fl = hr_x_fl + 4u * 2048u;
+                    if (head_rows_env && !want_full_logits && tf32_ok_ && !w.integrated && n_slot >= 2 && n_slot <= 8 &&
+                        out_m.type == T_BF16 && (E_ & 15) == 0 && w.logits != nullptr &&
+                        hr_need_fl <= (size_t) kVerifyWindow * (size_t) dv.sh.v_n) {
+                        NcRows8 rows{};
+                        bool    in_order = true;
+                        for (int j = 0; j < n_slot; ++j) {
+                            rows.r[j] = ch[(size_t) slot_of[(size_t) j]].row;
+                            in_order  = in_order && rows.r[j] == rows.r[0] + j;
+                        }
+                        const float * hx = w.hidden + (size_t) rows.r[0] * (size_t) E_;
+                        if (!in_order) {
+                            nc_gather_rows_kernel<<<dim3(4u, (unsigned) n_slot), 256, 0, dv.stream>>>(
+                                w.hidden, w.logits, (int) E_, rows);
+                            hx = w.logits;
+                        }
+                        float *       hr_pm = w.logits + hr_x_fl;
+                        int32_t *     hr_pi = reinterpret_cast<int32_t *>(hr_pm + 2048);
+                        nc_sumexp_t * hr_ps = reinterpret_cast<nc_sumexp_t *>(hr_pm + 4096);
+                        const int     hr_g  = std::min(256, std::max(1, (nv_loc + 31) / 32));
+                        gemv_bf16_output_online_rows_kernel<<<hr_g, 256, 0, dv.stream>>>(
+                            reinterpret_cast<const uint16_t *>(out_m.d), hx, (int) E_, nv_loc, (int) E_, n_slot,
+                            hr_pm, hr_pi, hr_ps, 256);
+                        tp_online_local_rows_kernel<<<1, 32, 0, dv.stream>>>(
+                            hr_pm, hr_pi, hr_ps, 256, hr_g, n_slot, (int) dv.sh.v0, dv.d_tp_v, dv.d_tp_id, dv.d_tp_sum,
+                            dv.d_ar_f, w.d_seq, sync_off, id_map);
+                        NCCK(cudaGetLastError());
+                        continue;
+                    }
                     for (int j = 0; j < n_slot; ++j) {
                         float *    h    = w.hidden + (size_t) ch[(size_t) slot_of[(size_t) j]].row * (size_t) E_;
                         const bool last = j + 1 == n_slot;
