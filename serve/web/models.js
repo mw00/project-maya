@@ -778,6 +778,11 @@ function nemochonkFields(m, d, s, ch, gpus) {
         hint=${("One number for every GPU, or one per GPU in GPU order: GPU 0, GPU 1 → 2,4 (2 GB free on GPU 0, 4 GB on GPU 1). For the driver, the desktop, VR or other programs. Empty: the engine's own." + (cpu ? ` ${QWEN4MOE_CPU}` : ""))}
         warn=${reserveList(d.reserve_gb) ? null : "A number of GB, or one per GPU in order (e.g. 2,4), or empty for the default."}>
         <${GBList} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
+      html`<${Row} label="Expert cache" flag="--expert-cache" changed=${ch("expert_cache")}
+        hint="VRAM on this model's GPU kept for the routed experts, in MiB. Auto takes all that fits. Lower it to move experts onto the helper GPU (in a mixed run, the other card)."
+        below=${(() => { const ec = AutoOr({label: "Expert cache", k: "expert_cache", d, dflt: 19000, unit: "MiB", subLabel: "VRAM for experts on this model's GPU (MiB)"}); return ec.below; })()}
+        warn=${whole(d.expert_cache) ? null : "A whole number of MiB, or Auto."}>
+        ${(() => { const ec = AutoOr({label: "Expert cache", k: "expert_cache", d, dflt: 19000, unit: "MiB", subLabel: "VRAM for experts on this model's GPU (MiB)"}); return ec.ctl; })()}<//>`,
       html`<${Row} label="KV cache" flag=${d.kv === "custom" ? null : "--kv"} changed=${ch("kv")}
         hint=${s.kv === "custom" ? "Choosing Auto, F16 or Q8 replaces all custom cache options, including the precision tail."
           : cpu ? `The CPU always keeps its cache in RAM at full precision (FP32, ${fmt(bytes / slots)} bytes per token per conversation).`
