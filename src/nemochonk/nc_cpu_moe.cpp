@@ -1310,6 +1310,15 @@ void mxfp4_moe_cpu_batch_impl(const MxCpuOps & ops,
                     const int p0 = exp_off[u];
                     const int p1 = exp_off[u + 1];
                     const uint8_t * W = up_ptrs[X][u];
+                    if (j + 1 < j1) {
+                        const int nu  = ord[(int) ((j + 1) / GB)];
+                        const int nr0 = (int) ((j + 1) % GB) * RB;
+                        const int nnr = std::min(fx_h - nr0, RB);
+                        const uint8_t * nW = up_ptrs[X][nu] + (size_t) nr0 * up_rb;
+                        for (size_t po = 0; po < (size_t) nnr * up_rb; po += 128) {
+                            __builtin_prefetch(nW + po, 0, 1);
+                        }
+                    }
 
                     for (int c0 = p0; c0 < p1; c0 += 8) {
                         const int c = std::min(8, p1 - c0);
@@ -1352,6 +1361,15 @@ void mxfp4_moe_cpu_batch_impl(const MxCpuOps & ops,
                     const int p0 = exp_off[u];
                     const int p1 = exp_off[u + 1];
                     const uint8_t * W = dn_ptrs[X][u];
+                    if (j + 1 < j1) {
+                        const int nu  = ord[(int) ((j + 1) / DB)];
+                        const int nr0 = (int) ((j + 1) % DB) * RD;
+                        const int nnr = std::min(l_h - nr0, RD);
+                        const uint8_t * nW = dn_ptrs[X][nu] + (size_t) nr0 * dn_rb;
+                        for (size_t po = 0; po < (size_t) nnr * dn_rb; po += 128) {
+                            __builtin_prefetch(nW + po, 0, 1);
+                        }
+                    }
 
                     for (int c0 = p0; c0 < p1; c0 += 8) {
                         const int c = std::min(8, p1 - c0);
