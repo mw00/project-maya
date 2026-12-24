@@ -578,7 +578,8 @@
     "setting:MAYA_PREFILL_LEND_PCT",
     "setting:MAYA_GLM_LEND_PARK_LRU",
     "setting:DS4_LENT_RAM_GB",
-    "setting:DS4_CHECK_LEND"
+    "setting:DS4_CHECK_LEND",
+    "setting:MAYA_HY4_LEND_FAULT"
    ],
    "status": "planned: GPU backend (G12), 3A (The prompt path borrows expert-pool room); --prefill here is the chunk size (row prefill-chunk), not GLM's room borrowing",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
@@ -1669,6 +1670,7 @@
     "flag:--parallel",
     "key:active",
     "key:parallel",
+    "key:rid",
     "gen:rid",
     "setting:MAYA_PAR_MAX",
     "setting:MAYA_GLM_SEQS",

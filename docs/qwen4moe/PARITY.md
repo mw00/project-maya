@@ -12,16 +12,16 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 
 | | maya | ds4 | mm3 | hy4 | ik2 | ling | distinct |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| flags (this tool) | 129 | 56 | 57 | 54 | 24 | 63 | 270 |
+| flags (this tool) | 129 | 56 | 57 | 55 | 24 | 63 | 270 |
 | flags (plan 3C) | 129 | 54 | 57 | 48 | 24 | 63 | 264 |
-| INFO / STAT keys | 46 | 84 | 39 | 42 | 42 | 48 | 139 |
-| GEN keys | 24 | 30 | 18 | 14 | 16 | 18 | 42 |
+| INFO / STAT keys | 46 | 84 | 39 | 44 | 42 | 48 | 140 |
+| GEN keys | 24 | 30 | 18 | 15 | 16 | 18 | 42 |
 
 - ds4: 56 flags here, 54 in the plan.
-- hy4: 54 flags here, 48 in the plan.
+- hy4: 55 flags here, 48 in the plan.
 - distinct flags: 270 here, 264 in the plan.
-- docs/SETTINGS.md: 857 rows of its setting tables name a setting (ds4 276, hy4 129, ik2 83, ling 1, maya 241, mm3 45, shared 82); 1 more names none and is not an item (`Models page: Refusal ablation`). 748 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (748).
-- Branches on a family, an engine_kind or an engine's program name: maya.py 178, serve/server.py 21, serve/models.py 60.
+- docs/SETTINGS.md: 868 rows of its setting tables name a setting (ds4 276, hy4 140, ik2 83, ling 1, maya 241, mm3 45, shared 82); 1 more names none and is not an item (`Models page: Refusal ablation`). 759 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (759).
+- Branches on a family, an engine_kind or an engine's program name: maya.py 179, serve/server.py 21, serve/models.py 60.
 
 Rows: 120 (done 32, partial 23, planned 35, open 2, n/a 28).
 
@@ -115,7 +115,7 @@ Rows: 120 (done 32, partial 23, planned 35, open 2, n/a 28).
 | `ple-table` | A large per-token table read lazily from the SSD / mmap with a row cache and read-ahead: Qwen4's PLE table (maya --ple-gguf, --ple-io, --ple-row-cache, --ple-inflight); ds4's and hy4's Engram tables are the same kind of table | maya, ds4, hy4 | partial: the PLE (n-gram) table is read from the model's file set - the mapped GGUF, its own file found beside the model or one of its parts - and gives the same logits bit for bit (src/qwen4moe/q4_model.cpp, tests/qwen4moe/test_files.cpp find / good); a lazy row cache with read-ahead over the SSD (--ple-io, --ple-row-cache, --ple-inflight) is GPU backend (G12), 3A | `file:src/qwen4moe/q4_model.cpp` | `tests/qwen4moe/test_files.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
 | `prefill-chunk` | Chunked prefill: prompt tokens per step (--prefill-chunk, --chunk), a PP progress line each, STOP looked at between chunks | maya, ds4, mm3, hy4, ik2, ling | done | `--prefill-chunk`, `--prefill` | `tests/qwen4moe/test_serve.cpp`, `serve/test_qwen4moe_contract.py` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
 | `prefill-gemm` | The prompt's GEMM backend and its tuning (mm3 --prefill-gemm blas\|hipblaslt\|auto, --prefill-tune; ling --prefill-block) | mm3, ling | planned: GPU backend (G12), 4.1 (our own quantised GEMM / GEMM kernels for the prompt) and 3B (HIP with hipBLASLt, optional) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
-| `prefill-lend` | The prompt path borrows expert-pool room (--prefill auto, MAYA_PREFILL_LEND_PCT); INFO prefill_batched | maya, ds4, ling | planned: GPU backend (G12), 3A (The prompt path borrows expert-pool room); --prefill here is the chunk size (row prefill-chunk), not GLM's room borrowing | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
+| `prefill-lend` | The prompt path borrows expert-pool room (--prefill auto, MAYA_PREFILL_LEND_PCT); INFO prefill_batched | maya, ds4, hy4, ling | planned: GPU backend (G12), 3A (The prompt path borrows expert-pool room); --prefill here is the chunk size (row prefill-chunk), not GLM's room borrowing | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
 | `prefix-reuse` | Prefix reuse between requests: the positions a prompt shares with the conversation's cache are not read again (DONE reused); maya's switch that turns reuse off so that every prompt is read from token 0 (MAYA_GLM_NO_REUSE) | maya, ds4, mm3, hy4, ik2, ling | partial: prefix reuse is built and reported (DONE reused; tests/qwen4moe/test_serve.cpp test_cache and the contract test) on the restore points of tests/qwen4moe/test_convo.cpp; a switch that turns reuse off for a cold measurement (GEN cold=1) is not built: 3A (Checks and measurements) | `code:src/qwen4moe/q4_serve.cpp:reused` | `tests/qwen4moe/test_serve.cpp`, `serve/test_qwen4moe_contract.py` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
 | `quality-modes` | Quality measurements against a reference: --ppl, --kld (--kld-save, --kld-topk, --chunks), --score / --write-ref | ds4, mm3, hy4 | planned: GPU backend (G12) where the model is; 3A (--ppl and --kld on the real model in Step 8, against llama.cpp c1ba741d); D3: check modes may follow the merge | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
 | `qwen4-tokenizer` | The tokenizer on the server's side: the qwen4 pre-tokenizer, the prompt memo (MAYA_PROMPT_MEMO) | ds4 | done | `file:serve/qwen4_tokenizer.py`, `code:serve/server.py:load_qwen4_tokenizer` | `serve/test_qwen4_tokenizer.py`, `serve/test_qwen4_tokenizer_load.py` | n/a (server side) | n/a (server side) | n/a (server side) | Linux: in CI (python job); Windows: not run for Qwen4 yet | Sun (CPU, x86-64) and CI (ubuntu-latest) |
@@ -426,7 +426,7 @@ A helper GPU for the experts VRAM leaves over (ds4 MAYA_DS4_HELPER*, GLM's exper
 maya-hy4's own switches
 
 - Flags: `--pin-engram` (hy4), `--pin-experts` (hy4)
-- docs/SETTINGS.md: 66 rows: `--lookup, HY4_LOOKUP`, `HY4_ATTN_TC, HY4_ATTN_FLASH, HY4_SOFTMAX_WARP, HY4_ATTN_PAD8`, `HY4_ATTN_WMMA, HY4_IX_WMMA`, `HY4_CREW_SPIN_MS`, `HY4_DENSE_MAX`, `HY4_DUMP`, `HY4_EV_POLL_US`, `HY4_FAT_ROWS`, `HY4_GEMV_OLD, HY4_GROUP_SERIAL, HY4_TOP1_ONE, HY4_HC_ONE, HY4_ROUTER_WARP, HY4_TP_SUM_EACH, HY4_TP_HAND0, HY4_TP_HAND_INLINE, HY4_MTP_EAGER, HY4_EG_SERIAL, HY4_ATTN_OLD, HY4_HC_ROWS`, `HY4_INJECT, HY4_INJECT_FROM, HY4_SAVE`, `HY4_IX_FORK, HY4_ATTN_FORK`, `HY4_IX_GEMM, HY4_IX_GEMM_FROM`, `HY4_IX_SPLIT, HY4_IX_SPLIT_FROM`, `HY4_LAST_ALONE`, `HY4_LAT16`, `HY4_LOGIT_HASH`, `HY4_LT`, `HY4_LT_STORE`, `HY4_MEASURE, HY4_MEASURE_IDS, HY4_MEASURE_S`, `HY4_NARROW`, `HY4_NO_WARMUP`, `HY4_PF_ATTN_EARLY, HY4_PF_SMALL`, `HY4_PF_BLOCKS`, `HY4_PP`, `HY4_PP_KEEP_MB`, `HY4_PREFETCH`, `HY4_PROF`, `HY4_PSTREAM`, `HY4_PULL_BLOCKS, HY4_PUB_BLOCKS`, `HY4_Q4X`, `HY4_Q4X_GB`, `HY4_Q8_FUSE, HY4_FFN_FORK, HY4_EG_EARLY, HY4_GEMV56, HY4_GEMV_AHEAD, HY4_GROUP_PAR2, HY4_RMS_AHEAD, MAYA_IQ_MV56, MAYA_IQ_NE56, MAYA_IQ_DN_RW4, MAYA_IQ_Q8_WIDE`, `HY4_ROUTE`, `HY4_ROUTER_SORT`, `HY4_ROW_TOP_HOST`, `HY4_SPARSE, HY4_SPARSE_SUB, HY4_SPARSE_FRAC`, `HY4_STREAM_PIPE`, `HY4_SUM_PER`, `HY4_TP_CHECK`, `HY4_TP_DOWN`, `HY4_TP_EV, HY4_TP_EV_M`, `HY4_TP_EXPERTS`, `HY4_TP_F32`, `HY4_TP_FFN0_FAST`, `HY4_TP_HEAD`, `HY4_TP_HEAD_UNITS`, `HY4_TP_HELPER`, `HY4_TP_HOT`, `HY4_TP_LANE`, `HY4_TP_LATENT_SUM`, `HY4_TP_MIXED`, `HY4_TP_NO_STAGGER, HY4_TP_ONE_BLOCK, HY4_TP_PULL_MAIN`, `HY4_TP_PROF`, `HY4_TP_PSTREAM`, `HY4_TP_PSTREAM_ASYNC`, `HY4_TP_RESPECT_AFFINITY`, `HY4_TP_SKIP_SUM, HY4_TP_SKIP_COPY`, `HY4_TP_STAGE_REUSE`, `HY4_TP_STAGE_SLOTS`, `HY4_TP_SUM_STREAM`, `MAYA_IQ_DN_PAIR`, `MAYA_IQ_MV8`, `MAYA_IQ_MV_REG`, `MAYA_IQ_MV_REG_MIN, MAYA_IQ_MV_REG_THREADS`, `MAYA_IQ_MV_RW`, `MAYA_IQ_MV_SPLIT16, HY4_GROUP_CAP, HY4_WARM_WINDOWS`
+- docs/SETTINGS.md: 76 rows: `--lookup, HY4_LOOKUP`, `HY4_ATTN_4BIT_FAST`, `HY4_ATTN_FLASH_4BIT`, `HY4_ATTN_TC, HY4_ATTN_FLASH, HY4_SOFTMAX_WARP, HY4_ATTN_PAD8`, `HY4_ATTN_WIN_WMMA, HY4_ATTN_WIN_F16, HY4_ATTN_WMMA_G`, `HY4_ATTN_WMMA, HY4_IX_WMMA`, `HY4_CREW_SPIN_MS`, `HY4_DENSE_MAX`, `HY4_DUMP`, `HY4_EV_POLL_US`, `HY4_FAT_ROWS`, `HY4_GEMV_OLD, HY4_GROUP_SERIAL, HY4_TOP1_ONE, HY4_HC_ONE, HY4_ROUTER_WARP, HY4_TP_SUM_EACH, HY4_TP_HAND0, HY4_TP_HAND_INLINE, HY4_MTP_EAGER, HY4_EG_SERIAL, HY4_ATTN_OLD, HY4_HC_ROWS`, `HY4_INJECT, HY4_INJECT_FROM, HY4_SAVE`, `HY4_IX_FORK, HY4_ATTN_FORK`, `HY4_IX_GEMM, HY4_IX_GEMM_FROM`, `HY4_IX_SPLIT, HY4_IX_SPLIT_FROM`, `HY4_LAST_ALONE`, `HY4_LAT16`, `HY4_LEND`, `HY4_LEND_ASYNC`, `HY4_LEND_LOG`, `HY4_LEND_MTP`, `HY4_LEND_NOSTAGE`, `HY4_LEND_THREADS`, `HY4_LOGIT_HASH`, `HY4_LT`, `HY4_LT_STORE`, `HY4_MEASURE, HY4_MEASURE_IDS, HY4_MEASURE_S`, `HY4_NARROW`, `HY4_NO_WARMUP`, `HY4_PF_ATTN_EARLY, HY4_PF_SMALL`, `HY4_PF_BLOCKS`, `HY4_PP`, `HY4_PP_KEEP_MB`, `HY4_PREFETCH`, `HY4_PROF`, `HY4_PSTREAM`, `HY4_PULL_BLOCKS, HY4_PUB_BLOCKS`, `HY4_Q4X`, `HY4_Q4X_GB`, `HY4_Q8_FUSE, HY4_FFN_FORK, HY4_EG_EARLY, HY4_GEMV56, HY4_GEMV_AHEAD, HY4_GROUP_PAR2, HY4_RMS_AHEAD, MAYA_IQ_MV56, MAYA_IQ_NE56, MAYA_IQ_DN_RW4, MAYA_IQ_Q8_WIDE`, `HY4_RDNA_FUSED, HY4_FUSED_MIN_T`, `HY4_ROUTE`, `HY4_ROUTER_SORT`, `HY4_ROW_TOP_HOST`, `HY4_SPARSE, HY4_SPARSE_SUB, HY4_SPARSE_FRAC`, `HY4_STREAM_PIPE`, `HY4_SUM_PER`, `HY4_TP_CHECK`, `HY4_TP_DOWN`, `HY4_TP_EV, HY4_TP_EV_M`, `HY4_TP_EXPERTS`, `HY4_TP_F32`, `HY4_TP_FFN0_FAST`, `HY4_TP_HEAD`, `HY4_TP_HEAD_UNITS`, `HY4_TP_HELPER`, `HY4_TP_HOT`, `HY4_TP_LANE`, `HY4_TP_LATENT_SUM`, `HY4_TP_MIXED`, `HY4_TP_NO_STAGGER, HY4_TP_ONE_BLOCK, HY4_TP_PULL_MAIN`, `HY4_TP_PROF`, `HY4_TP_PSTREAM`, `HY4_TP_PSTREAM_ASYNC`, `HY4_TP_RESPECT_AFFINITY`, `HY4_TP_SKIP_SUM, HY4_TP_SKIP_COPY`, `HY4_TP_STAGE_REUSE`, `HY4_TP_STAGE_SLOTS`, `HY4_TP_SUM_STREAM`, `MAYA_IQ_DN_PAIR`, `MAYA_IQ_MV8`, `MAYA_IQ_MV_REG`, `MAYA_IQ_MV_REG_MIN, MAYA_IQ_MV_REG_THREADS`, `MAYA_IQ_MV_RW`, `MAYA_IQ_MV_SPLIT16, HY4_GROUP_CAP, HY4_WARM_WINDOWS`
 
 ### identity
 
@@ -532,7 +532,7 @@ maya.py's server command per family: the model flag, the missing-file check, the
 
 maya.py's setup per family: the family chosen, its title, set_up_<family>, the Intel gates in the setup, the model option - the qwen4moe family: choose_family (--model qwen4, --qwen4moe-quant, a folder or GGUF through tools/qwen4moe_detect.py), its title, set_up_qwen4moe's steps, the Intel gates and the model option
 
-- Branches: 38 in `maya.py:_set_up`, `maya.py:choose_model`, `maya.py:main`, `maya.py:model_option`, `maya.py:set_up_ds4`, `maya.py:set_up_ik2`, `maya.py:set_up_ling`, `maya.py:set_up_nemochonk`, `maya.py:set_up_qwen4moe`, `maya.py:set_up_qwen`, `maya.py:setup_title`
+- Branches: 39 in `maya.py:_set_up`, `maya.py:choose_model`, `maya.py:main`, `maya.py:model_option`, `maya.py:set_up_ds4`, `maya.py:set_up_ik2`, `maya.py:set_up_ling`, `maya.py:set_up_nemochonk`, `maya.py:set_up_qwen4moe`, `maya.py:set_up_qwen`, `maya.py:setup_title`
 
 ### layer-split
 
@@ -700,9 +700,9 @@ Drafters with their own trained weights: DFlash / DFlash2 (maya), DSpark (ds4, m
 
 Several conversations at once (--parallel N, READY multi=, GEN rid=); batched rows per part; the server's MAYA_PAR_MAX; maya.py's parallel checks; INFO / STAT active, parallel
 
-- Flags: `--parallel` (maya, ds4, mm3, ik2)
-- INFO / STAT keys: `active` (maya, ds4, mm3, ik2), `parallel` (ik2)
-- GEN keys: `rid` (maya, ds4, mm3, ik2)
+- Flags: `--parallel` (maya, ds4, mm3, hy4, ik2)
+- INFO / STAT keys: `active` (maya, ds4, mm3, ik2), `parallel` (hy4, ik2), `rid` (hy4)
+- GEN keys: `rid` (maya, ds4, mm3, hy4, ik2)
 - docs/SETTINGS.md: 10 rows: `--parallel`, `IK2_PAR_DECODE_PCT`, `MAYA_GLM_MULTI_ROOM, MAYA_GLM_MULTI_BOUNDARY, MAYA_GLM_MULTI_SPEC`, `MAYA_GLM_PREFILL_INTERLEAVE`, `MAYA_GLM_ROWS_ATTN`, `MAYA_GLM_ROWS_BATCH`, `MAYA_GLM_ROWS_SMALL`, `MAYA_GLM_SEQS, MAYA_GLM_SEQ_CTX`, `MAYA_GLM_SPLIT_ROWS`, `MAYA_PAR_MAX`
 - Branches: 10 in `maya.py:check_parallel`, `maya.py:parallel_ok`
 
@@ -756,7 +756,7 @@ The prompt path borrows expert-pool room (--prefill auto, MAYA_PREFILL_LEND_PCT)
 
 - Flags: `--no-prefill-borrow` (maya), `--prefill` (maya, ling)
 - INFO / STAT keys: `prefill_batched` (maya)
-- docs/SETTINGS.md: 7 rows: `--prefill`, `--prefill`, `--prefill`, `DS4_CHECK_LEND`, `DS4_LENT_RAM_GB`, `MAYA_GLM_LEND_PARK_LRU`, `MAYA_PREFILL_LEND_PCT, MAYA_GLM_PREFILL_MB`
+- docs/SETTINGS.md: 8 rows: `--prefill`, `--prefill`, `--prefill`, `DS4_CHECK_LEND`, `DS4_LENT_RAM_GB`, `MAYA_GLM_LEND_PARK_LRU`, `MAYA_HY4_LEND_FAULT`, `MAYA_PREFILL_LEND_PCT, MAYA_GLM_PREFILL_MB`
 
 ### prefix-reuse
 
@@ -1155,7 +1155,7 @@ Windows: the pinned and commit caps reported (INFO gpu_commit_capped_gb, pagefil
 | `--offload` | ling | expert-vram-tier |
 | `--pack` | maya, ds4, mm3, hy4 | model-pack |
 | `--pack-info` | ds4 | model-info |
-| `--parallel` | maya, ds4, mm3, ik2 | parallel |
+| `--parallel` | maya, ds4, mm3, hy4, ik2 | parallel |
 | `--part-from` | ds4 | part-server |
 | `--part-serve` | ds4 | part-server |
 | `--parts-check` | ds4 | check-modes |
@@ -1340,7 +1340,7 @@ A key's kind: INFO or STAT (a line that starts with the word), fragment (a piece
 | `mtp` | maya (INFO/fragment), hy4 (INFO), ling (INFO) | mtp-drafting |
 | `mtp_max` | maya (INFO) | mtp-drafting |
 | `pagefile_hint_gb` | maya (INFO), ds4 (INFO) | windows-commit |
-| `parallel` | ik2 (INFO) | parallel |
+| `parallel` | hy4 (INFO), ik2 (INFO) | parallel |
 | `path` | ik2 (INFO) | ik2-path-info |
 | `pcie` | ds4 (fragment), mm3 (fragment) | pcie-cpu-split |
 | `pcie_frac` | maya (INFO) | pcie-cpu-split |
@@ -1356,6 +1356,7 @@ A key's kind: INFO or STAT (a line that starts with the word), fragment (a piece
 | `ram_slots` | maya (INFO/STAT), mm3 (INFO), ling (INFO/STAT) | experts-info |
 | `ram_used` | maya (STAT), ds4 (fragment), mm3 (STAT), ik2 (fragment), ling (STAT) | expert-tier-stats |
 | `reserve_short` | maya (INFO), ds4 (INFO), mm3 (INFO), hy4 (INFO) | late-reserve |
+| `rid` | hy4 (fragment) | parallel |
 | `room_drafter` | hy4 (fragment) | room-report |
 | `room_gpus` | hy4 (fragment) | room-report |
 | `room_joint` | hy4 (fragment) | room-report |
@@ -1428,7 +1429,7 @@ Keys whose name the engine fills in at run time (checked by hand; the rows of th
 | `penalty_present` | maya, ds4, mm3, hy4, ling | sampling |
 | `penalty_repeat` | maya, ds4, mm3, hy4, ling | sampling |
 | `read_chunks` | maya | request-tuning-keys |
-| `rid` | maya, ds4, mm3, ik2 | parallel |
+| `rid` | maya, ds4, mm3, hy4, ik2 | parallel |
 | `seed` | maya, ds4, mm3, hy4, ik2, ling | sampling |
 | `shared` | ds4, ling | restore-points |
 | `spec` | maya, ds4, mm3, hy4, ik2, ling | request-tuning-keys |
@@ -2373,10 +2374,19 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `HY4_LAST_ALONE` | hy4 | hy4-internals |
 | `HY4_PP` | hy4 | hy4-internals |
 | `HY4_PP_KEEP_MB` | hy4 | hy4-internals |
+| `HY4_LEND` | hy4 | hy4-internals |
+| `HY4_LEND_MTP` | hy4 | hy4-internals |
+| `HY4_LEND_NOSTAGE` | hy4 | hy4-internals |
+| `HY4_LEND_THREADS` | hy4 | hy4-internals |
+| `HY4_LEND_ASYNC` | hy4 | hy4-internals |
+| `HY4_LEND_LOG` | hy4 | hy4-internals |
+| `MAYA_HY4_LEND_FAULT` | hy4 | prefill-lend |
 | `HY4_DRAFT_FILE, HY4_DRAFT_MEASURE` | hy4 | other-drafters |
 | `HY4_FETCH, --gpu-fetch` | hy4 | expert-vram-tier |
 | `HY4_LANE_RESERVE, HY4_LANE_RESERVE_CORES` | hy4 | cpu-lane |
 | `HY4_ATTN_WMMA, HY4_IX_WMMA` | hy4 | hy4-internals |
+| `HY4_RDNA_FUSED, HY4_FUSED_MIN_T` | hy4 | hy4-internals |
+| `HY4_ATTN_WIN_WMMA, HY4_ATTN_WIN_F16, HY4_ATTN_WMMA_G` | hy4 | hy4-internals |
 | `HY4_IX_GEMM, HY4_IX_GEMM_FROM` | hy4 | hy4-internals |
 | `HY4_SPARSE, HY4_SPARSE_SUB, HY4_SPARSE_FRAC` | hy4 | hy4-internals |
 | `HY4_IX_SPLIT, HY4_IX_SPLIT_FROM` | hy4 | hy4-internals |
@@ -2384,6 +2394,8 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `HY4_EG_RANDOM` | hy4 | ple-table |
 | `HY4_EG_WILLNEED` | hy4 | ple-table |
 | `HY4_ATTN_TC, HY4_ATTN_FLASH, HY4_SOFTMAX_WARP, HY4_ATTN_PAD8` | hy4 | hy4-internals |
+| `HY4_ATTN_4BIT_FAST` | hy4 | hy4-internals |
+| `HY4_ATTN_FLASH_4BIT` | hy4 | hy4-internals |
 | `HY4_KV_GROW` | hy4 | kv-streaming |
 | `HY4_STREAM_PIPE` | hy4 | hy4-internals |
 | `HY4_FAT_ROWS` | hy4 | hy4-internals |
@@ -2685,7 +2697,7 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `setup_title` | `FAMILY_TITLE.get(fam, Q.MODEL.get(fam, "")) [lookup]` | - | launcher-setup |
 | `maya.py` | `setup_title` | `Q.MODEL.get(fam, "") [lookup]` | - | launcher-setup |
 | `maya.py` | `parallel_ok` | `family == "ik2" [family]` | ik2 | parallel |
-| `maya.py` | `parallel_ok` | `family in PARALLEL_FAMILIES [family]` | ds4, maya, mm3, qwen4moe | parallel |
+| `maya.py` | `parallel_ok` | `family in PARALLEL_FAMILIES [family]` | ds4, hy4, maya, mm3, qwen4moe | parallel |
 | `maya.py` | `check_parallel` | `family == "ik2" [family]` | ik2 | parallel |
 | `maya.py` | `check_parallel` | `family == "deepseek" [family]` | ds4 | parallel |
 | `maya.py` | `check_parallel` | `family == "hy4" [family]` | hy4 | parallel |
@@ -2816,6 +2828,7 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `main` | `mixed_family(cfg) is None [family]` | - | launcher-setup |
 | `maya.py` | `main` | `config_family(cfg) != "deepseek" [family]` | ds4 | launcher-setup |
 | `maya.py` | `main` | `exl3_folder_family(a.model_dir) is None [family]` | - | launcher-setup |
+| `maya.py` | `main` | `config_family(prev) == "hy4" [family]` | hy4 | launcher-setup |
 | `maya.py` | `main` | `config_family(prev) == "hy4" [family]` | hy4 | launcher-setup |
 | `serve/server.py` | `hy4_hot_file` | `pack.name == "maya-hy4" [program]` | hy4 | server-family |
 | `serve/server.py` | `<masked>Engine.__init__` | `Path(str(exe)).stem.lower() == "maya-hy4" [program]` | hy4 | server-family |
