@@ -20429,6 +20429,16 @@ __global__ void nc_dhead_put_kernel(const uint16_t * __restrict__ src, uint16_t 
     for (int i = (int) threadIdx.x; i < n_in; i += (int) blockDim.x) { dst[i] = src[i]; }
     if (threadIdx.x == 0u) { *id_slot = id; }
 }
+// the same from a packed Q8_0 shard: the row's values (int8 times its block's FP16 scale) rounded to BF16
+__global__ void nc_dhead_put_q8_kernel(const int8_t * __restrict__ q, const uint16_t * __restrict__ d,
+                                       uint16_t * __restrict__ dst, int n_in, int32_t * __restrict__ id_slot,
+                                       int32_t id) {
+    for (int i = (int) threadIdx.x; i < n_in; i += (int) blockDim.x) {
+        const float v = (float) q[i] * __half2float(__ushort_as_half(d[i >> 5]));
+        dst[i] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
+    }
+    if (threadIdx.x == 0u) { *id_slot = id; }
+}
 #endif
 
 // Packs router_ids + router_wts + latent into one contiguous buffer for a single small D2H DMA (SYCL/fallback)
@@ -30634,10 +30644,10 @@ class cuda_backend final : public backend {
         if (v <= 0) { return 0; }
         const gguf_tensor * ht = dhead_src(m);
         const int64_t       V  = (int64_t) m.hp.n_vocab;
-        if (ht == nullptr || ht->type != T_BF16 || (int64_t) ht->ne[0] != (int64_t) E_ || (int64_t) ht->ne[1] != V ||
-            E_ > 4096 || (E_ & 7) != 0) {
-            std::fprintf(stderr, "nemochonk: MAYA_NC_MTP_DRAFT_VOCAB: the tensor-parallel draft head needs a BF16 "
-                                 "output head; the drafts read the whole head\n");
+        if (ht == nullptr || (ht->type != T_BF16 && !(ht->type == T_Q8_0 && (E_ & 31) == 0)) ||
+            (int64_t) ht->ne[0] != (int64_t) E_ || (int64_t) ht->ne[1] != V || E_ > 4096 || (E_ & 7) != 0) {
+            std::fprintf(stderr, "nemochonk: MAYA_NC_MTP_DRAFT_VOCAB: the tensor-parallel draft head needs a BF16 or "
+                                 "Q8_0 output head; the drafts read the whole head\n");
             return 0;
         }
         int dyn = 2048;
@@ -30665,9 +30675,18 @@ class cuda_backend final : public backend {
         const gguf_tensor * ht = dhead_src(m);
         const int64_t       V  = (int64_t) m.hp.n_vocab;
         const size_t        rb = (size_t) E_ * 2u;
+        // a Q8_0 head: the draft head's rows are its values rounded to BF16 (drafts only: every written token
+        // still comes from the model's own head)
+        const bool          q8 = (ht->type == T_Q8_0);
+        const size_t        src_rb = q8 ? (size_t) (E_ >> 5) * 34u : rb;
         for (int di = 0; di < tp_n_; ++di) {   // the spare rows are copied from the GPU's shard: as the file has it
             const DevMat & om = mtp_output_shared_ ? devs_[(size_t) di].output_tp : mtp_output_tp_[(size_t) di];
-            if (om.type != T_BF16 || om.rb != rb || om.d == nullptr) { return; }
+            if (q8 ? (om.type != T_Q8_0 || om.q8_q == nullptr || om.q8_d == nullptr)
+                   : (om.type != T_BF16 || om.rb != rb || om.d == nullptr)) {
+                std::fprintf(stderr, "nemochonk: MAYA_NC_MTP_DRAFT_VOCAB: the head's shards are not as the file has "
+                                     "them; the drafts read the whole head\n");
+                return;
+            }
         }
         const size_t          need = (size_t) dh_k_ + (size_t) tp_n_ * (size_t) dh_dyn_;
         std::vector<int32_t>  ids;
@@ -30713,7 +30732,24 @@ class cuda_backend final : public backend {
             const size_t rows = h.hmap.size();
             hb.resize(rows * rb);
             for (size_t r = 0; r < rows; ++r) {
-                std::memcpy(hb.data() + r * rb, ht->data + (size_t) h.hmap[r] * rb, rb);
+                const uint8_t * sr = ht->data + (size_t) h.hmap[r] * src_rb;
+                if (!q8) {
+                    std::memcpy(hb.data() + r * rb, sr, rb);
+                    continue;
+                }
+                uint8_t * dr = hb.data() + r * rb;
+                for (int64_t b = 0; b < (E_ >> 5); ++b) {
+                    const uint8_t * sb = sr + (size_t) b * 34u;
+                    const float     dv = nc::fp16_to_fp32((uint16_t) ((uint16_t) sb[0] | ((uint16_t) sb[1] << 8)));
+                    for (int k = 0; k < 32; ++k) {
+                        const float v = (float) (int8_t) sb[2 + k] * dv;
+                        uint32_t    u;
+                        std::memcpy(&u, &v, sizeof(u));
+                        u += 0x7fffu + ((u >> 16) & 1u);   // to BF16, nearest even
+                        const uint16_t o = (uint16_t) (u >> 16);
+                        std::memcpy(dr + ((size_t) b * 32u + (size_t) k) * 2u, &o, 2);
+                    }
+                }
             }
             cudaSetDevice(devs_[(size_t) di].runtime);
             uint8_t * w = nullptr;
@@ -30778,9 +30814,17 @@ class cuda_backend final : public backend {
             h.hmap[row]                  = t;
             dh_in_[(size_t) t]           = 1;
             cudaSetDevice(d.runtime);
+            if (om.type == T_Q8_0) {
+                const size_t sr = (size_t) ((int64_t) t - d.sh.v0);
+                nc_dhead_put_q8_kernel<<<1, 256, 0, d.stream>>>(
+                    reinterpret_cast<const int8_t *>(om.q8_q) + sr * (size_t) E_,
+                    reinterpret_cast<const uint16_t *>(om.q8_d) + sr * (size_t) (E_ >> 5),
+                    reinterpret_cast<uint16_t *>(h.mat.d + row * (size_t) h.mat.rb), (int) E_, h.map + row, t);
+            } else {
             nc_dhead_put_kernel<<<1, 256, 0, d.stream>>>(
                 reinterpret_cast<const uint16_t *>(om.d + (size_t) ((int64_t) t - d.sh.v0) * (size_t) om.rb),
                 reinterpret_cast<uint16_t *>(h.mat.d + row * (size_t) h.mat.rb), (int) E_, h.map + row, t);
+            }
             NCCK(cudaGetLastError());
         }
     }
