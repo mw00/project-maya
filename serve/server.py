@@ -4899,7 +4899,10 @@ class Service:
         listed = {pid for c in cards or [] for pid in c.get("procs") or {}}
         eng_pids = set(nvml_pids(proc.pid if proc is not None else None, listed) or ())
         if part is not None:
-            eng_pids |= set(nvml_pids(part.pid, listed) or ())
+            part_pids = set(nvml_pids(part.pid, listed) or ())
+            eng_pids |= part_pids
+            if getattr(self.engine, "helper_mode", False) and hasattr(self.engine, "helper_vram") and part.poll() is None:
+                report = gpu_map.with_helper(report, self.engine.helper_vram, cards, part_pids)
         return gpu_map.view(report, cards, eng_pids or None,
                             nvml_pids(vproc.pid if vproc is not None else None, listed), lent)
 

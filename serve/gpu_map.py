@@ -43,6 +43,22 @@ def pci_key(s: str | None) -> str | None:
         return None
 
 
+def with_helper(report: list[dict], helper: dict | None, cards, pids: set) -> list[dict]:
+    """Put a separate engine's card in the lead's device namespace. Both engines can call their card 0."""
+    if helper is None:
+        # Older helpers have no VRAM line. Show the live card without counting context bytes as experts.
+        matches = [c for c in cards or [] if c.get("pci") and pids.intersection(c.get("procs") or {})]
+        if len(matches) != 1:
+            return report
+        helper = {"pci": matches[0]["pci"]}
+    # A lead that already forwards this PCI address owns its breakdown. Keep those rows together,
+    # but never let merge() add them to a different card with the same backend-local ordinal.
+    lead = [r for r in report if r.get("pci") != helper["pci"]]
+    remote = [r for r in report if r.get("pci") == helper["pci"]] or [helper]
+    dev = max((r["dev"] for r in lead), default=-1) + 1
+    return lead + [dict(r, dev=dev) for r in remote]
+
+
 def merge(lines: list[dict]) -> list[dict]:
     """One entry a device: two parts of a split on one card add up (the device's own figures are taken once)."""
     by: dict[int, dict] = {}
