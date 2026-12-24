@@ -4429,8 +4429,8 @@ struct Model::Impl {
             return mat_fitq(d, pre, *fe, m, err, acct, part, np, cols, rot, r0, rn);
         if (const Tensor* tw = pk.get(pre + ".weight"); tw != nullptr && gguf_dense(tw->dtype))
             return mat_bf16(d, pre, *tw, m, err, acct, part, np, cols, r0, rn);
-        if (r0 >= 0) {   // (an explicit range: a BF16 / Q8_0 matrix's only - an EXL3 one splits by split128's rot)
-            err = pre + ": an explicit range of a matrix that is not BF16 or Q8_0";
+        if (r0 >= 0 && np <= 1) {   // (an explicit range requires np > 1)
+            err = pre + ": an explicit range requires np > 1";
             return false;
         }
         const Tensor* tr = pk.get(pre + ".trellis");
@@ -4452,12 +4452,21 @@ struct Model::Impl {
         if (np > 1) {
             const int whole = cols ? m.n : m.k;
             int at = 0, w = 0;
-            if (whole % 128 != 0 || whole / 128 < np) {
-                err = pre + ": " + std::to_string(whole) + (cols ? " columns" : " rows") + " do not split in " +
-                      std::to_string(np) + " parts of 128-blocks";
-                return false;
+            if (r0 >= 0) {
+                if (r0 % 128 != 0 || rn <= 0 || rn % 128 != 0 || r0 + rn > whole) {
+                    err = pre + ": explicit EXL3 range not aligned to 128-blocks";
+                    return false;
+                }
+                at = r0;
+                w = rn;
+            } else {
+                if (whole % 128 != 0 || whole / 128 < np) {
+                    err = pre + ": " + std::to_string(whole) + (cols ? " columns" : " rows") + " do not split in " +
+                          std::to_string(np) + " parts of 128-blocks";
+                    return false;
+                }
+                split128(whole, np, part, at, w, rot);
             }
-            split128(whole, np, part, at, w, rot);
             std::vector<uint8_t> t0(tr->bytes), u0(su->bytes), v0(sv->bytes);
             if (!pk.read(*tr, t0.data()) || !pk.read(*su, u0.data()) || !pk.read(*sv, v0.data())) {
                 err = pre + ": read failed";
@@ -5959,6 +5968,14 @@ struct Model::Impl {
             }
             tp_uneven = std::strcmp(v, "1") == 0;
         }
+        bool tp_exl3_uneven = false;
+        if (const char* v = ds4_env("DS4_TP_EXL3_UNEVEN")) {
+            if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
+                err = std::string("DS4_TP_EXL3_UNEVEN=") + v + ": 1 or 0";
+                return false;
+            }
+            tp_exl3_uneven = std::strcmp(v, "1") == 0;
+        }
         // A width --tp asked for that the pack's shapes do not split in falls back to the widest that does, with the
         // log line below - the layer split at the bottom of it, as it always did - and the warning above saying so.
         // Configs written by earlier setups carry such a --tp (write_config_ds4 put 2 on every two-GPU DeepSeek
@@ -6075,6 +6092,10 @@ struct Model::Impl {
                              tp, g.ff, blk, fa, fb);
             } else
                 tp_uneven = false;
+        } else if (tp > 1 && (tp_exl3_uneven || !tp_shares().empty() || !tp_auto.empty())) {
+            ffn_blk = 128;
+            tp_blk = 128;
+            tp_uneven = g.ff % 128 == 0 && g.ff / 128 >= tp;
         } else
             tp_uneven = false;
         // the groups: runs of tp devices of one kind (their memory, within a small share: ds4_tp_kind.hpp, #1276), a
@@ -6608,7 +6629,7 @@ struct Model::Impl {
                 x.ah0 = ha < 0 ? 0 : ha * x.ahn;
                 x.ogn = ha < 0 ? 0 : g.o_groups / na;
                 x.og0 = ha < 0 ? 0 : ha * x.ogn;
-                if (gguf_x && tp_uneven) {   // (DS4_TP_GGUF_UNEVEN: whole blocks, the odd ones round the members)
+                if (tp_uneven) {   // (DS4_TP_GGUF_UNEVEN / DS4_TP_EXL3_UNEVEN: whole blocks, or uneven TP shares)
                     if (const std::vector<int>* b = tp_auto_parts(l)) {   // (#766: the parts from the members' rooms)
                         int sum = 0, before = 0;
                         for (int j = 0; j < l.nm; ++j) {
@@ -10657,15 +10678,33 @@ struct Model::Impl {
             // of the shared expert's FFN; the rest whole)
             const int nm = l0.nm, na = g.heads / std::max(1, l.ahn), ha = l.ah0 / std::max(1, l.ahn);
             const std::string& P = l.name;
-            // (DS4_TP_GGUF_UNEVEN: the shared expert split at the member's own FFN range, as the routed experts -
-            //  which needs it as wide as theirs)
-            const int sr0 = nm > 1 && ((tp_uneven && l0.lay.fmt == gg::kFmtMXFP4) || l0.lay.fmt == fq::kFmtFITQ) ? l.ff0 : -1;
+            // (DS4_TP_GGUF_UNEVEN / DS4_TP_EXL3_UNEVEN / FITQ: the shared expert split at the member's own FFN range,
+            //  as the routed experts - which needs it as wide as theirs)
+            const int sr0 = nm > 1 && ((tp_uneven && (l0.lay.fmt == gg::kFmtMXFP4 || l0.lay.fmt == 0)) || l0.lay.fmt == fq::kFmtFITQ) ? l.ff0 : -1;
             if (sr0 >= 0) {
-                const Tensor* sw = pk.get(P + "ffn.shared_experts.w1.weight");
-                if (sw == nullptr || sw->shape.size() != 2 || (int) sw->shape[0] != g.ff) {
-                    err = "layer " + std::to_string(l.il) + ": DS4_TP_GGUF_UNEVEN needs the shared expert as wide as "
-                          "the routed ones (" + std::to_string(g.ff) + ")";
-                    return false;
+                if (l0.lay.fmt == gg::kFmtMXFP4) {
+                    const Tensor* sw = pk.get(P + "ffn.shared_experts.w1.weight");
+                    if (sw == nullptr || sw->shape.size() != 2 || (int) sw->shape[0] != g.ff) {
+                        err = "layer " + std::to_string(l.il) + ": DS4_TP_GGUF_UNEVEN needs the shared expert as wide as "
+                              "the routed ones (" + std::to_string(g.ff) + ")";
+                        return false;
+                    }
+                } else if (l0.lay.fmt == 0) {
+                    const Tensor* sw = pk.get(P + "ffn.shared_experts.w1.weight");
+                    if (sw != nullptr && gguf_dense(sw->dtype)) {
+                        if (sw->shape.size() != 2 || (int) sw->shape[0] != g.ff) {
+                            err = "layer " + std::to_string(l.il) + ": uneven EXL3 TP needs the shared expert as wide as "
+                                  "the routed ones (" + std::to_string(g.ff) + ")";
+                            return false;
+                        }
+                    } else {
+                        const Tensor* st = pk.get(P + "ffn.shared_experts.w1.trellis");
+                        if (st == nullptr || st->shape.size() != 3 || (int) st->shape[1] * 16 != g.ff) {
+                            err = "layer " + std::to_string(l.il) + ": uneven EXL3 TP needs the shared expert as wide as "
+                                  "the routed ones (" + std::to_string(g.ff) + ")";
+                            return false;
+                        }
+                    }
                 }
             }
             const std::string A = P + "attn.";
@@ -11022,7 +11061,7 @@ struct Model::Impl {
             for (const TpTrimLayer& item : tl) b += item.member_bytes[mi] * (double) item.n_vram;
             std::fprintf(stderr, "ds4: CUDA%d: %d expert slots fewer, its own parts' bytes (%.2f GB) in its room "
                                  "(%.2f GB)%s\n", devs[(size_t) dv].id, trimmed[mi], b / 1e9, own[mi] / 1e9,
-                         tp_uneven ? " (DS4_TP_GGUF_UNEVEN)" : "");
+                         tp_uneven ? (pk.gguf ? " (DS4_TP_GGUF_UNEVEN)" : " (DS4_TP_EXL3_UNEVEN)") : "");
         }
         return true;
     }
@@ -11257,7 +11296,7 @@ struct Model::Impl {
     template <class UC>
     void tp_auto_plan(int gi, const std::vector<double>& mroom, bool charged, const UC& ucount) {
         const int nm = (int) groups[(size_t) gi].mem.size();
-        if (nm < 2 || (int) mroom.size() != nm || charged || helper_id >= 0 || !pk.gguf || ffn_blk <= 0 ||
+        if (nm < 2 || (int) mroom.size() != nm || charged || helper_id >= 0 || (!pk.gguf && !tp_uneven) || ffn_blk <= 0 ||
             tp_shares_off() || !tp_shares().empty())
             return;
         const int unit_v = std::max(ffn_blk, 128);
@@ -11268,17 +11307,15 @@ struct Model::Impl {
         int nl = 0;
         for (const Layer& l : L) {
             if (l.grp != gi || l.mtp) continue;
-            if (l.nm != nm || l.n_cls != 1 || l.lay.fmt != gg::kFmtMXFP4) return;
+            if (l.nm != nm || l.n_cls != 1 || (pk.gguf && l.lay.fmt != gg::kFmtMXFP4)) return;
             ++nl;
             want += ucount(l) * l.n_exp;
             mean += ucount(l);
             for (int m = 0; m < nm; ++m) {
                 const Layer& x = member(l, m);
                 mine[(size_t) m] += (double) unit(x);
-                for (const char* w : {"w1", "w2", "w3"}) {
-                    const auto it = pk.t.find(l.name + "ffn.shared_experts." + w + ".weight");
-                    if (it != pk.t.end()) sh[(size_t) m] += (double) it->second.bytes * x.ffn / g.ff;
-                }
+                for (const char* w : {"w1", "w2", "w3"})
+                    sh[(size_t) m] += (double) mat_bytes(l.name + "ffn.shared_experts." + w) * x.ffn / g.ff;
             }
         }
         if (nl == 0) return;
@@ -20993,8 +21030,9 @@ struct Model::Impl {
         if (tp_uneven)
             std::fprintf(stderr,
                          "ds4: helper CUDA%d: %d of its layers tensor-parallel, %d of its experts theirs - each pick's "
-                         "whole expert added once, on the group's lead before the all-reduce (DS4_TP_GGUF_UNEVEN)\n",
-                         helper_id, tp_layers, tp_experts);
+                         "whole expert added once, on the group's lead before the all-reduce (%s)\n",
+                         helper_id, tp_layers, tp_experts,
+                         pk.gguf ? "DS4_TP_GGUF_UNEVEN" : "DS4_TP_EXL3_UNEVEN");
         std::fprintf(stderr,
                      "ds4: helper CUDA%d holds %d experts (%.1f of %.1f GB): %.1f%% of the routing the layer devices' "
                      "VRAM leaves over, by the profile (each layer's share)\n",
