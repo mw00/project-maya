@@ -3535,8 +3535,14 @@ version, geometry, and KV format match. Works on all backends (CPU, CUDA, HIP, a
 - `MAYA_NC_SLOT_CAP` (default `4`, `0..64`): maximum number of parked conversations kept in RAM besides the live one (LRU eviction).
 - `MAYA_NC_SLOT_MIN` (default `1024`): minimum unshared tokens a conversation must have before it is parked on a switch.
 - `MAYA_NC_SLOT_MIB` (default `0`, unlimited): RAM cap in MiB for parked conversations (evicts least-recently-used first; at least one conversation is kept).
-- `MAYA_NC_SLOT_FILE` (default `<model>.ncslots`): path to the on-disk persistence file written at `QUIT` and read at startup.
+- `MAYA_NC_SLOT_FILE` (default `<model>.ncslots`): path to the on-disk persistence file written at `QUIT` and read at startup. `off` keeps conversations in RAM only.
 - `MAYA_NC_SLOT_FILE_MIB` (default `16384`): maximum size in MiB of the `.ncslots` file.
+- `MAYA_NC_SLOT_POINTS` (default `0` = all, `0..64`): how many restore points a parked conversation keeps. Each one is a copy of
+  the GDP recurrent state (about 32 MB on the 95B model), so with many parked conversations a small number saves most of the RAM.
+- `MAYA_NC_SLOT_SHARE` (default `1` with `--parallel` above 1): the slots of a parallel server share one set of parked
+  conversations. A request continues the conversation it belongs to on whichever slot is free, and a new conversation that
+  only shares its beginning with another one (the same system prompt) starts from a copy of that beginning, which leaves the
+  other conversation whole. `0` gives every slot its own set, as before.
 
 The legacy `MAYA_Q4_SLOT_KEEP`, `MAYA_Q4_SLOT_CAP`, `MAYA_Q4_SLOT_MIN`, `MAYA_Q4_SLOT_MIB`, `MAYA_Q4_SLOT_FILE`, and
 `MAYA_Q4_SLOT_FILE_MIB` names continue to work as fallbacks whenever the corresponding `MAYA_NC_SLOT_*` variable is
@@ -3548,3 +3554,79 @@ unset.
 |---|---|---|
 | `--repeatable` / `MAYA_NC_REPEATABLE=1` | off | Opt-in cross-start repeatability for `maya-nemochonk` (zero speed cost to default runs): freezes `draft_policy` to its fixed cost curve and deterministic draft step cost (ignoring wall-clock `draft_ms`/`verify_ms` so greedy MTP chooses identical draft windows across starts), replaces load-time wall-clock `PrefillStageCost` microbenchmarks with deterministic fixed seeds, skips the startup multi-GPU bandwidth probe (`MAYA_NC_BW_PROBE`), and disables runtime expert promotion/rebalancing/hot-swapping (`promote_enabled_ = false`, `rebalance_every_ = 0`, `hot_swap_ = false`) |
 | `MAYA_NC_DRAFT_PROG_CONF=1` | `0` (off) | Opt-in progressive per-step confidence schedule for sampled MTP drafting (applied identically in both nucleus and full-row paths: step 1 capped at `0.22`, step 2 unchanged, step 3+ floored at `0.65`, still honouring `spec_n_min` free steps). Off by default so explicit and default `spec_min_p` thresholds are honoured verbatim; automatically ignored whenever `--spec-min-p` / `spec_min_p` is set explicitly or `--repeatable` / `MAYA_NC_REPEATABLE=1` is active. Note: enabling this changes the number of sampled draft proposals and therefore the RNG draw order for acceptance/residual sampling on fixed seeds, while preserving the exact target sampling distribution |
+
+## NemoChonk Nano: the vision tower's GPU (`MAYA_NC_VISION_GPU`, opt-in)
+
+With `--mmproj`, NemoChonk Nano's vision tower runs on demand on a GPU (its weights are uploaded per picture, nothing
+stays resident) - the first GPU of `--gpus` unless `--vision-cpu` is given. On several GPUs the first one is often the
+fullest. This setting picks another one. Nothing changes while it is unset.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_VISION_GPU` | unset (the first GPU of `--gpus`) | `N`: run the vision tower on CUDA device `N` (numbered as in `--gpus`). The load line `vision mmproj ... (on-demand GPU N, 0 MiB resident)` shows the choice; a value that is not a number, or a GPU outside `--gpus`, is ignored with a log line. No effect with `--vision-cpu` or the CPU backend. |
+
+## NemoChonk Nano: SSD-tier prefill acceleration (`MAYA_NC_SSD_*`)
+
+| Setting | Default | What it does |
+|---|---|---|
+| `MAYA_NC_SSD_THREADS` | `min(max(8, cores), 12)` on Windows, `min(cores, 8)` on POSIX | Number of persistent worker threads in `nc::tiers::SsdIoPool` (`1..32`) used for offset-sorted parallel SSD expert reads |
+| `MAYA_NC_SSD_HOST_MOE=1` | `0` (off) | Opt-in prefill path (`T >= 32`, single-NUMA host pool) that routes already-staged tier-2 SSD experts in `ssd_ring_up_h` through the host CPU/hybrid MoE lane instead of reading mapped host memory over PCIe inside grouped GPU WMMA kernels |
+| `MAYA_NC_SSD_PREFETCH=1` | `0` (off) | Opt-in double-buffered asynchronous layer `L+1` SSD expert prefetch for single-GPU non-TP prefills (`T >= 256`). Sizes the SSD staging ring into two disjoint half-banks (up to `768` slots) so layer `L+1` reads from NVMe while GPU/CPU compute layer `L` |
+
+## NemoChonk Nano: KV staging for long prompts (`MAYA_NC_KV_STAGE`, CUDA, opt-in)
+
+With `--kv-streaming on` the K / V rows live in pinned host RAM and only the newest `--kv-resident` rows sit in VRAM.
+A long prompt chunk then reads the selected history over PCIe row by row, which is slow. With `MAYA_NC_KV_STAGE=1`
+each prompt chunk copies the layer's history from the pinned copy into a VRAM staging buffer in large transfers, and
+the tensor-core attention kernels read it from there. When the history is larger than the buffer, it is streamed
+through the buffer in pieces: each query's selected positions are sorted once, every piece attends to the selected
+positions inside its own range, and the pieces are folded into one running softmax (FlashAttention's m, l, O), so the
+staging buffer stays a fixed size however long the context grows. Decode and prompts that fit in the resident window do
+not change, and nothing changes while `MAYA_NC_KV_STAGE` is unset. The planner holds the staging buffer in each GPU's
+budget up front, so the layer split / tensor-parallel shares are sized around it.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_KV_STAGE` | unset (off) | `1`: stage a prompt chunk's K / V history in VRAM as above. CUDA only (HIP and SYCL builds keep the per-row path); needs `--kv-streaming on`, not `--kv auto` or KVarN/`q8+pt`. Opt-in because it holds VRAM per GPU and the pieces change the order of the softmax's sums (prompt answers can differ in the last bits; greedy output matched word for word in our checks) |
+| `MAYA_NC_KV_STAGE_ROWS` | 65536 (the whole context when `MAYA_NC_KV_PIECES=0`) | rows each GPU's staging buffer holds (capped at the context). With F16 K / V, 64K rows hold 64 MiB on each GPU (the engine logs it in its `kv-stage plan:` line). Raise it to stage a longer history whole; a smaller buffer costs more pieces per chunk, not more VRAM |
+| `MAYA_NC_KV_PIECES` | `1` (when staging is on) | `0`: no pieces, a history larger than the staging buffer is read per row from host RAM as without staging (an A/B switch). Pieces need F16 K / V (`--kv f16`), 256-wide heads and a CUDA GPU with tensor cores (sm_70 or newer); other layouts read per row |
+| `MAYA_NC_KV_IDX_HOST` | unset (off) | `1`: with `--kv-streaming on`, keep the indexer's key cache in host RAM too (frees its VRAM; the indexer then reads it over PCIe). Without it the planner moves it to host RAM only when the layer's KV would not fit |
+
+Measured on 3x RTX 3090 (PCIe, P2P), `--tp 3`, Mistral 5 Nano MXFP4, 1M-token context, K / V streamed,
+`--kv-resident 8192`: prompt reading at 337K tokens 491 tok/s with per-row host reads, 2,277 tok/s with
+`MAYA_NC_KV_STAGE=1` (pieces). At 768K context: 3,246 tok/s at 98K tokens, 2,206 tok/s at 352K tokens. Decode is the
+same (92-94 tok/s at 337K tokens). Greedy (temperature 0) output matched word for word with staging off.
+
+## NemoChonk Nano: the TP index on GPU 0 only (`MAYA_NC_TP_IDX0`, CUDA, opt-in)
+
+Under tensor parallel (`--tp N`) every GPU keeps a full copy of the sparse indexer's key cache, 2 GiB per GPU at
+1M context. With this setting only GPU 0 keeps it: GPU 0 scores the rows and picks each query's top-k, and pushes
+the picks over P2P to the other GPUs, which attend to their own heads with them. The other GPUs get that VRAM back
+(the load line says how much) for weights, the KV ring or a longer context.
+
+A prompt chunk then reads its picked rows with the chunked attention kernel of `MAYA_NC_KV_PIECES` on every GPU:
+from VRAM, or with `--kv-streaming on` past the resident window, from host RAM through a staging buffer (64K rows,
+as with `MAYA_NC_KV_STAGE`, made even when that is unset). That kernel sums in another order than the default one,
+so logprobs differ by a few hundredths and a near-tie between two tokens can flip. Hence opt-in.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_TP_IDX0` | `0` | `1`: keep the TP trunk's sparse index on GPU 0 only and broadcast the selections. Used with F16 K/V (`--kv f16`), the index in VRAM, tensor-core CUDA GPUs (sm_70+) and 2-4 GPUs with classic full-mesh P2P between them (including `--parallel` above 1, where GPU 0 holds every conversation's index); otherwise the index stays replicated (without P2P the load says so). CUDA only. |
+
+## NemoChonk Nano: several conversations at once (`--parallel`, opt-in extras)
+
+With `--parallel N` the server keeps N conversations. Each turn it reads a prompt chunk for every conversation that
+is reading, then advances every decoding conversation by one token; by default those tokens run one after another.
+These settings make that faster. Each one is off while unset.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_BATCH` | `0` | `1`: under tensor parallel (CUDA, non-extended KV), the decoding conversations' tokens go through the layers as one batch of rows: weight GEMMs, MoE and all-reduces run once for all of them; the KV store, indexer/top-k (with `MAYA_NC_TP_IDX0` support), sparse attention and recurrence run per row on that row's conversation, with MTP catch-up supported. Up to 8 rows (the verify window). A batch of rows rounds differently than single rows, so logprobs differ by a few hundredths (and depend on which conversations share a step). |
+| `MAYA_NC_BATCH_NUCLEUS` | `1` | With `MAYA_NC_BATCH=1`: rows whose sampler takes the compact top-k/top-p summary get it from the GPU, as the one-conversation path does. `0` copies every row's logits (the reference). |
+| `MAYA_NC_PREFILL_INTERLEAVE` | unset (off) | `<tokens>[,<rounds>[,<pct>]]`: while another conversation decodes, read one prompt a turn (in turn), in chunks of at most `<tokens>` (`0`: the normal chunk), then at least `<rounds>` decode rounds, more while they take under `<pct>`% (default 25) of the turn. Keeps decoding conversations moving while a long prompt arrives. `0`: off. |
+| `MAYA_NC_SEQ_PREALLOC` | `0` | `1`: make every conversation's state (pinned host K/V, VRAM ring) before READY, so the first request to each slot does not wait for it. |
+| `MAYA_NC_PAR_DRAFT_MAX` | `0` | `1`-`8`: with `--parallel` above 1, drafting runs only while at most this many conversations decode; with more, no conversation drafts and every one's single token goes through the batched step (`MAYA_NC_BATCH` makes that one step on the TP path). `0` (default): every conversation drafts, as upstream does. |
+
+Also with `--parallel`: when slot sharing is off, a request goes to the conversation whose live or set-aside state
+reaches furthest into its prompt, so a returning conversation finds the state it parked in another slot.
+`MAYA_NC_TP_IDX0=1` also works with `--parallel` above 1 (GPU 0 holds every conversation's index).

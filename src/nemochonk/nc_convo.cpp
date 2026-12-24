@@ -125,15 +125,8 @@ uint32_t crc32_of(const uint8_t * data, size_t n, uint32_t crc) {
     return ~crc;
 }
 
-struct convo::impl {
-    struct point {
-        int32_t  id    = -1;
-        int64_t  pos   = 0;
-        uint64_t used  = 0;
-        uint64_t bytes = 0;
-        bool     root  = false;
-        bool     prot  = false;  // the current prompt's len - 1 or last-turn point: given up just before the root
-    };
+// What the conversations of one engine share (convo_pool): the ones set aside, their clock, and each other.
+struct convo_pool::state {
     struct kept_point {
         int64_t              pos  = 0;
         bool                 root = false;
@@ -155,12 +148,42 @@ struct convo::impl {
             return b;
         }
     };
+    std::vector<kept_conv>     kept;
+    uint64_t                   kept_b = 0;
+    uint64_t                   tick   = 0;
+    std::vector<convo::impl *> peers;
+    bool                       shared = false;
+};
+
+convo_pool::convo_pool() : s_(new state()) {
+    s_->shared = true;
+}
+convo_pool::~convo_pool() = default;
+
+struct convo::impl {
+    struct point {
+        int32_t  id    = -1;
+        int64_t  pos   = 0;
+        uint64_t used  = 0;
+        uint64_t bytes = 0;
+        bool     root  = false;
+        bool     prot  = false;  // the current prompt's len - 1 or last-turn point: given up just before the root
+    };
+    using kept_point = convo_pool::state::kept_point;
+    using kept_conv  = convo_pool::state::kept_conv;
 
     backend &     be;
     convo_options o;
     log_fn        log;
-    bool          io       = false;
-    uint64_t      fallback = 1;  // a point's size when the backend does not say
+
+    // the conversations set aside: this conversation's own, or the ones every conversation of the engine shares
+    std::shared_ptr<convo_pool::state> pool;
+    std::vector<kept_conv> &           kept;
+    uint64_t &                         kept_b;
+    uint64_t &                         tick;
+
+    bool     io       = false;
+    uint64_t fallback = 1;  // a point's size when the backend does not say
 
     int32_t                   seq = -1;
     std::vector<int32_t>      live;
@@ -168,22 +191,23 @@ struct convo::impl {
     std::vector<picture_mark> pending_pics;
     std::vector<point>        pts;
     uint64_t             pts_bytes = 0;
-    uint64_t             tick      = 0;
     bool                 pinned    = false;
     int64_t              written_n = 0;
     std::vector<int64_t> plan_roots;  // the root points planned for the read in flight
     std::vector<int64_t> plan_prot;   // its len - 1 and last-turn points
 
-    std::vector<kept_conv> kept;
-    uint64_t               kept_b = 0;
     // the steering setting the live and kept conversations were read with (set_steer); 0 = none
     uint32_t steer_key  = 0;
     bool     steer_seen = false;
 
-    impl(backend & b, const convo_options & opt, log_fn l) : be(b), o(opt), log(std::move(l)) {
+    impl(backend & b, const convo_options & opt, log_fn l, std::shared_ptr<convo_pool::state> p)
+        : be(b), o(opt), log(std::move(l)), pool(std::move(p)), kept(pool->kept), kept_b(pool->kept_b),
+          tick(pool->tick) {
         io       = be.state_io();
         fallback = std::max<uint64_t>(1, be.memory().state_per_seq);
+        pool->peers.push_back(this);
     }
+    ~impl() { pool->peers.erase(std::find(pool->peers.begin(), pool->peers.end(), this)); }
 
     void say(const std::string & s) {
         if (log) {
@@ -413,6 +437,22 @@ struct convo::impl {
         }
     }
 
+    // The points a conversation set aside takes along, at most keep_points: where its next turn goes on from (the last
+    // prompt's len - 1 and last turn), its root, then the latest. (Each is a full recurrent state: tens of MiB.)
+    std::vector<point> points_to_keep() const {
+        std::vector<point> v = pts;
+        if (o.keep_points <= 0 || v.size() <= (size_t) o.keep_points) {
+            return v;
+        }
+        std::sort(v.begin(), v.end(), [](const point & a, const point & b) {
+            const int ra = a.prot ? 0 : a.root ? 1 : 2, rb = b.prot ? 0 : b.root ? 1 : 2;
+            return ra != rb ? ra < rb : a.pos > b.pos;
+        });
+        v.resize((size_t) o.keep_points);
+        std::sort(v.begin(), v.end(), [](const point & a, const point & b) { return a.pos < b.pos; });
+        return v;
+    }
+
     // Sets the live conversation aside as bytes. move: the live sequence is emptied (its points freed); else a copy
     // is kept and the live one goes on as it is.
     void set_aside(bool move) {
@@ -424,7 +464,7 @@ struct convo::impl {
             c.hist = live;
             c.pics = filter_pics_before(live_pics, (int64_t) live.size());
             be.seq_write(seq, c.state);
-            for (const point & p : pts) {
+            for (const point & p : points_to_keep()) {
                 kept_point k;
                 k.pos  = p.pos;
                 k.root = p.root;
@@ -456,7 +496,7 @@ struct convo::impl {
 
     // The live sequence becomes c (taken out of the list by the caller). Throws after cleaning up: the live
     // sequence is then empty.
-    void take_back(kept_conv c) {
+    void take_back(const kept_conv & c) {
         free_all_points();
         try {
             be.seq_read(get_seq(), c.state.data(), c.state.size());
@@ -488,6 +528,40 @@ struct convo::impl {
                 pts.size()));
     }
 
+    // The live sequence becomes src's first `at` inputs (src has a point there). false: nothing of src was taken, the
+    // live sequence is empty.
+    bool fork_from(impl & src, int64_t at, bool keep_on) {
+        const point * sp = nullptr;
+        for (const point & p : src.pts) {
+            sp = p.pos == at ? &p : sp;
+        }
+        if (sp == nullptr) {
+            return false;
+        }
+        const int32_t rp = sp->id;
+        const bool    root = sp->root;
+        if (keep_on && ((int64_t) live.size() >= o.keep_min || pinned)) {
+            set_aside(true);
+        }
+        free_all_points();
+        live.clear();
+        live_pics.clear();
+        pinned = false;
+        try {
+            be.seq_fork(src.get_seq(), get_seq(), rp);
+        } catch (const std::exception & e) {
+            say(std::string("maya-nemochonk: slots: a shared prefix could not be copied (read from 0): ") + e.what());
+            be.seq_clear(get_seq());
+            return true;  // (the live one is gone already: an empty conversation goes on)
+        }
+        live.assign(src.live.begin(), src.live.begin() + (ptrdiff_t) at);
+        live_pics = filter_pics_before(src.live_pics, at);
+        take_here(root);
+        say(fmt("maya-nemochonk: slots: copied the first %lld tokens of another conversation (%zu tokens)",
+                (long long) at, src.live.size()));
+        return true;
+    }
+
     // --- the prompt path ---------------------------------------------------------------------------------------
     int64_t prepare(const std::vector<int32_t> & ids, const convo_marks & mk, std::vector<int64_t> & snap_at,
                     bool cold, const std::vector<picture_mark> & pics) {
@@ -507,7 +581,7 @@ struct convo::impl {
         // a kept conversation that goes further (never for a cold request: every prompt is read from token 0)
         size_t  best   = SIZE_MAX;
         int64_t r_best = r_live;
-        if (io && !cold) {
+        if (io && !cold && (steer_key == 0 || !pool->shared)) {
             for (size_t i = 0; i < kept.size(); ++i) {
                 int64_t       at = -1;
                 const int64_t r  = reach(kept[i].hist, kept_positions(kept[i]), ids, &at,
@@ -519,7 +593,33 @@ struct convo::impl {
             }
         }
         const bool keep_on = io && (o.keep_max > 0 || pinned);
-        if (best != SIZE_MAX) {
+
+        // a kept conversation that this prompt would cut (it shares only its start)
+        const bool partial = pool->shared && best != SIZE_MAX && (int64_t) kept[best].hist.size() - r_best >= o.keep_min;
+
+        // another conversation of the engine shares more of the prompt (the same system prompt and tools): its state
+        // there is copied, and it goes on undisturbed
+        impl *  src    = nullptr;
+        int64_t src_at = 0;
+        if (pool->shared && !cold && points_on()) {
+            for (impl * p : pool->peers) {
+                if (p == this || p->seq < 0 || p->live.empty() || p->steer_key != steer_key) {
+                    continue;
+                }
+                int64_t       at  = -1;
+                const int64_t cap = std::min<int64_t>(picture_reuse_cap(p->live_pics, pics),
+                                                      (int64_t) p->live.size() - 1);  // (a point, never its open end)
+                const int64_t r   = reach(p->live, p->live_positions(), ids, &at, cap);
+                if (at > 0 && r > src_at && r >= r_best && r >= (partial ? r_live : r_best) + o.keep_min) {
+                    src    = p;
+                    src_at = r;
+                }
+            }
+        }
+        if (src != nullptr && fork_from(*src, src_at, keep_on)) {
+            r_live  = (int64_t) live.size();
+            at_live = -1;
+        } else if (best != SIZE_MAX) {
             kept_conv c = std::move(kept[best]);
             kept_b -= std::min(kept_b, c.bytes());
             kept.erase(kept.begin() + (ptrdiff_t) best);
@@ -533,7 +633,11 @@ struct convo::impl {
                 pinned = false;
             }
             try {
-                take_back(std::move(c));
+                take_back(c);
+                if (partial) {  // (only its start is used: it stays for its own next turn)
+                    kept_b += c.bytes();
+                    kept.push_back(std::move(c));
+                }
             } catch (const std::exception & e) {
                 say(std::string("maya-nemochonk: slots: a kept conversation was refused (read from 0): ") + e.what());
             }
@@ -657,12 +761,25 @@ struct convo::impl {
         }
         // within the budget, in that order of priority
         uint64_t total = 0;
+        // (shared: the root points held stay - other conversations start from them - so the plan leaves them their room)
+        size_t   roots   = 0;
+        uint64_t roots_b = 0;
+        for (const point & p : pts) {
+            if (pool->shared && p.root) {
+                ++roots;
+                roots_b += p.bytes;
+            }
+        }
+        if (roots >= (size_t) std::max(0, o.points_max) || roots_b >= o.points_bytes) {
+            roots   = 0;
+            roots_b = 0;
+        }
         for (const auto & c : cand) {
-            if ((int64_t) at.size() >= o.points_max) {
+            if ((int64_t) (at.size() + roots) >= o.points_max) {
                 break;
             }
             const uint64_t b = cost_at(c.first);
-            if (b > o.points_bytes || total > o.points_bytes - b) {
+            if (b > o.points_bytes - roots_b || total > o.points_bytes - roots_b - b) {
                 continue;
             }
             total += b;
@@ -985,7 +1102,8 @@ struct convo::impl {
     }
 };
 
-convo::convo(backend & be, const convo_options & o, log_fn log) : p_(new impl(be, o, std::move(log))) {}
+convo::convo(backend & be, const convo_options & o, log_fn log, convo_pool * pool)
+    : p_(new impl(be, o, std::move(log), pool ? pool->s_ : std::make_shared<convo_pool::state>())) {}
 
 convo::~convo() {
     try {
@@ -1003,6 +1121,23 @@ const std::vector<int32_t> & convo::live() const {
 
 int32_t convo::seq() {
     return p_->get_seq();
+}
+
+int64_t convo::reach(const std::vector<int32_t> & ids) const {
+    int64_t at = -1;
+    return impl::reach(p_->live, p_->live_positions(), ids, &at);
+}
+
+int64_t convo::reach_of(const std::vector<int32_t> & ids) const {
+    const impl & P  = *p_;
+    int64_t      at = -1;
+    int64_t      r  = impl::reach(P.live, P.live_positions(), ids, &at);
+    if (P.io) {
+        for (const impl::kept_conv & c : P.kept) {
+            r = std::max(r, impl::reach(c.hist, impl::kept_positions(c), ids, &at));
+        }
+    }
+    return r;
 }
 
 int64_t convo::prepare(const std::vector<int32_t> & ids, const convo_marks & m, std::vector<int64_t> & snap_at,
@@ -1024,7 +1159,7 @@ void convo::set_steer(uint32_t key) {
     if (!P.steer_seen) {
         P.steer_seen = true;
         P.steer_key  = key;
-        if (key != 0 && !P.kept.empty()) {  // (the file keeps no record of a conversation's setting)
+        if (key != 0 && !P.kept.empty() && !P.pool->shared) {  // (the file keeps no record of a conversation's setting)
             while (!P.kept.empty()) {
                 P.kept_erase(P.kept.size() - 1);
             }
@@ -1035,9 +1170,12 @@ void convo::set_steer(uint32_t key) {
     if (key == P.steer_key) {
         return;
     }
-    const size_t n = P.kept.size();
-    P.steer_key    = key;
+    P.steer_key = key;
     P.drop();
+    if (P.pool->shared) {  // (the shared ones were all read without steering, and only such a prompt takes one back)
+        return;
+    }
+    const size_t n = P.kept.size();
     while (!P.kept.empty()) {
         P.kept_erase(P.kept.size() - 1);
     }

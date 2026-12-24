@@ -314,6 +314,55 @@
    "tested_on": "-"
   },
   {
+   "id": "nc-vision-gpu",
+   "feature": "NemoChonk Nano's vision tower on a chosen GPU (MAYA_NC_VISION_GPU)",
+   "covers": [
+    "setting:MAYA_NC_VISION_GPU"
+   ],
+   "status": "n/a: maya-nemochonk's own on-demand vision tower (an opt-in)"
+  },
+  {
+   "id": "nc-ssd-prefill",
+   "feature": "NemoChonk Nano SSD-tier prefill acceleration (MAYA_NC_SSD_THREADS, MAYA_NC_SSD_HOST_MOE, MAYA_NC_SSD_PREFETCH)",
+   "covers": [
+    "setting:MAYA_NC_SSD_THREADS",
+    "setting:MAYA_NC_SSD_HOST_MOE",
+    "setting:MAYA_NC_SSD_PREFETCH"
+   ],
+   "status": "n/a: maya-nemochonk's own SSD-tier expert staging and opt-in prefill acceleration"
+  },
+  {
+   "id": "nc-kv-stage",
+   "feature": "NemoChonk Nano's KV staging: a long prompt chunk's streamed K/V history staged in VRAM (MAYA_NC_KV_STAGE, MAYA_NC_KV_STAGE_ROWS, MAYA_NC_KV_PIECES, MAYA_NC_KV_IDX_HOST)",
+   "covers": [
+    "setting:MAYA_NC_KV_STAGE",
+    "setting:MAYA_NC_KV_STAGE_ROWS",
+    "setting:MAYA_NC_KV_PIECES",
+    "setting:MAYA_NC_KV_IDX_HOST"
+   ],
+   "status": "n/a: maya-nemochonk's own prompt path for its sparse attention (a CUDA-only opt-in); maya-qwen4moe has its own KV streaming (kv-streaming)"
+  },
+  {
+   "id": "nc-tp-idx0",
+   "feature": "NemoChonk Nano's TP sparse index on GPU 0 only, selections broadcast over P2P (MAYA_NC_TP_IDX0)",
+   "covers": [
+    "setting:MAYA_NC_TP_IDX0"
+   ],
+   "status": "n/a: maya-nemochonk's own sparse indexer under tensor parallel (a CUDA-only opt-in)"
+  },
+  {
+   "id": "nc-parallel-batch",
+   "feature": "NemoChonk Nano's --parallel extras: batched TP decode steps, prefill interleave, states before READY, a cap on drafting conversations",
+   "covers": [
+    "setting:MAYA_NC_BATCH",
+    "setting:MAYA_NC_BATCH_NUCLEUS",
+    "setting:MAYA_NC_PREFILL_INTERLEAVE",
+    "setting:MAYA_NC_SEQ_PREALLOC",
+    "setting:MAYA_NC_PAR_DRAFT_MAX"
+   ],
+   "status": "n/a: maya-nemochonk's own multi-conversation serve loop and TP step (opt-ins); maya-qwen4moe has its own --parallel path"
+  },
+  {
    "id": "kv-spill",
    "feature": "The K/V spilled to disk (--kv-spill, --kv-spill-dir)",
    "covers": [

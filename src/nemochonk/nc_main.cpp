@@ -958,6 +958,22 @@ int run(int argc, char ** argv) {
                                    (std::getenv("MAYA_NC_VISION_CPU") == nullptr ||
                                     std::string(std::getenv("MAYA_NC_VISION_CPU")) != "1");
             if (want_vgpu) { vision_gpu = a.gpus.empty() ? 0 : a.gpus[0]; }
+            // MAYA_NC_VISION_GPU=N: run the on-demand vision tower on GPU N (CUDA device id, as in --gpus) instead of
+            // the first GPU, e.g. one with more VRAM left after the weights
+            if (const char * vg = std::getenv("MAYA_NC_VISION_GPU"); want_vgpu && vg && *vg) {
+                char *     end = nullptr;
+                const long n   = std::strtol(vg, &end, 10);
+                if (end != vg && *end == '\0' && n >= 0 && n <= (long) std::numeric_limits<int>::max()) {
+                    if (!a.gpus.empty() && std::find(a.gpus.begin(), a.gpus.end(), (int) n) == a.gpus.end()) {
+                        say("maya-nemochonk: MAYA_NC_VISION_GPU=" + std::to_string(n) +
+                            " is not one of --gpus; ignored");
+                    } else {
+                        vision_gpu = (int) n;
+                    }
+                } else {
+                    say(std::string("maya-nemochonk: MAYA_NC_VISION_GPU=") + vg + " is not a GPU number; ignored");
+                }
+            }
             say("maya-nemochonk: vision mmproj " + a.mmproj_path + ": " + vision_proj->describe() +
                 (vision_gpu >= 0 ? (" (on-demand GPU " + std::to_string(vision_gpu) + ", 0 MiB resident)") : " (CPU)"));
         } catch (const std::exception & e) {
@@ -1195,8 +1211,11 @@ int run(int argc, char ** argv) {
     const int64_t  keep_mib = env_i64_alias("MAYA_NC_SLOT_MIB", "MAYA_Q4_SLOT_MIB", 0, INT64_C(1) << 40, 0);
     const int64_t  file_mib = env_i64_alias("MAYA_NC_SLOT_FILE_MIB", "MAYA_Q4_SLOT_FILE_MIB", 1, INT64_C(1) << 40, 16384);
     const int64_t  watchdog = env_i64("MAYA_Q4_WATCHDOG_S", 0, 7 * 86400, 1800);
+    const int      keep_points = (int) env_i64("MAYA_NC_SLOT_POINTS", 0, 64, 0);
+    const bool     keep_shared = keep_on && a.parallel > 1 && env_i64("MAYA_NC_SLOT_SHARE", 0, 1, 1) == 1;
     const char *   file_env = env_str_alias("MAYA_NC_SLOT_FILE", "MAYA_Q4_SLOT_FILE");
-    const std::string keep_file = file_env ? std::string(file_env) : a.model + ".ncslots";
+    const std::string keep_file = !file_env ? a.model + ".ncslots"
+                                            : std::string(file_env) == "off" ? std::string() : std::string(file_env);
 
     nc::serve_options so;
     so.arch = hp.arch;
@@ -1225,6 +1244,8 @@ int run(int argc, char ** argv) {
     so.keep_max = keep_on ? keep_cap : 0;
     so.keep_bytes = keep_mib > 0 ? (uint64_t) keep_mib << 20 : UINT64_MAX;
     so.keep_min = keep_min;
+    so.keep_points = keep_points;
+    so.keep_shared = keep_shared;
     if (keep_on) {
         so.keep_file = keep_file;
         so.keep_file_bytes = (uint64_t) file_mib << 20;
@@ -1239,6 +1260,40 @@ int run(int argc, char ** argv) {
         if (vf.tokens[i] == "[INST]") { so.turn_id = (int32_t) i; break; }
     }
     if (a.parallel > 1) { so.parallel = a.parallel; }
+    // MAYA_NC_PAR_DRAFT_MAX=<n> (opt-in): drafting with --parallel is on as it is; with it set, only while at most n
+    // conversations decode, else every one's token goes through the batched step; 0 (unset): always draft
+    if (a.parallel > 1 && (so.draft.mtp || so.draft.lookup)) {
+        so.par_draft_max = (int) env_i64("MAYA_NC_PAR_DRAFT_MAX", 0, 8, 0);
+        if (so.par_draft_max > 0) {
+            say(strf("maya-nemochonk: drafting with %d conversations at once: %s while at most %d decode, else "
+                     "batched steps (MAYA_NC_PAR_DRAFT_MAX=%d)",
+                     a.parallel, so.spec.c_str(), so.par_draft_max, so.par_draft_max));
+        }
+    }
+    // prefill interleave (opt-in): MAYA_NC_PREFILL_INTERLEAVE=<tokens>[,<rounds>[,<pct>]]; unset: default turns
+    if (const char * iv = std::getenv("MAYA_NC_PREFILL_INTERLEAVE"); a.parallel > 1 && iv && *iv) {
+        so.interleave_tokens = 0;
+        so.interleave_rounds = 1;
+        so.interleave_pct    = 25;
+        {
+            long long t = 0, r = 1, pc = 0;
+            const int got = std::sscanf(iv, "%lld,%lld,%lld", &t, &r, &pc);
+            if (got >= 1 && t < 0) { t = -1; }
+            if (got == 1 && t == 0 && std::string(iv) == "0") { t = -1; }  // "0": off, default turns
+            so.interleave_tokens = got >= 1 ? (int64_t) t : 0;
+            so.interleave_rounds = got >= 2 ? (int) std::max<long long>(1, std::min<long long>(r, 1024)) : 1;
+            so.interleave_pct    = got >= 3 ? (int) std::max<long long>(0, std::min<long long>(pc, 90)) : 25;
+        }
+        if (so.interleave_tokens < 0) {
+            say("maya-nemochonk: prefill interleave off (MAYA_NC_PREFILL_INTERLEAVE=0)");
+        } else {
+            say(strf("maya-nemochonk: prefill interleave: one prompt read a turn while others decode, chunks of %s, "
+                     "then %d decode round(s), more up to %d%% of the time (MAYA_NC_PREFILL_INTERLEAVE=<tokens>,"
+                     "<rounds>,<pct>; 0 = off)",
+                     so.interleave_tokens > 0 ? std::to_string((long long) so.interleave_tokens).c_str() : "the prompt step",
+                     so.interleave_rounds, so.interleave_pct));
+        }
+    }
     if (vision_proj) {
         const auto & vhp    = vision_proj->hp();
         so.vision_proj      = vision_proj;

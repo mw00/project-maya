@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <vector>
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
@@ -784,6 +785,65 @@ static vision_gpu_encode_fn g_vision_gpu_encode = nullptr;
 
 void vision_set_gpu_encoder(vision_gpu_encode_fn fn) {
     g_vision_gpu_encode = fn;
+}
+
+namespace {
+
+struct vision_shared_entry {
+    int    gpu_device = -1;
+    void * ptr        = nullptr;
+    size_t bytes      = 0;
+};
+
+struct vision_shared_registry {
+    std::mutex                       mu;
+    std::vector<vision_shared_entry> entries;
+};
+
+vision_shared_registry & shared_registry() {
+    static vision_shared_registry reg;
+    return reg;
+}
+
+}  // namespace
+
+void vision_set_shared_scratch(int gpu_device, void * ptr, size_t bytes) {
+    auto & reg = shared_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    reg.entries.erase(
+        std::remove_if(reg.entries.begin(), reg.entries.end(),
+                       [gpu_device](const vision_shared_entry & e) { return e.gpu_device == gpu_device; }),
+        reg.entries.end());
+    if (gpu_device >= 0 && ptr != nullptr && bytes > 0) {
+        reg.entries.push_back(vision_shared_entry{gpu_device, ptr, bytes});
+    }
+}
+
+void vision_clear_shared_scratch(int gpu_device, const void * expected_ptr) {
+    auto & reg = shared_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    reg.entries.erase(
+        std::remove_if(reg.entries.begin(), reg.entries.end(),
+                       [gpu_device, expected_ptr](const vision_shared_entry & e) {
+                           return e.gpu_device == gpu_device &&
+                                  (expected_ptr == nullptr || e.ptr == expected_ptr);
+                       }),
+        reg.entries.end());
+}
+
+bool vision_get_shared_scratch(int gpu_device, void *& ptr, size_t & bytes) {
+    auto & reg = shared_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    for (const auto & e : reg.entries) {
+        if (e.gpu_device == gpu_device && e.ptr != nullptr && e.bytes > 0) {
+            ptr   = e.ptr;
+            bytes = e.bytes;
+            return true;
+        }
+    }
+    ptr   = nullptr;
+    bytes = 0;
+    return false;
 }
 
 vision_output vision_tower::encode_chw_cpu(const float * chw, int32_t width, int32_t height, int32_t p0,

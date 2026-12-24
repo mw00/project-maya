@@ -413,9 +413,13 @@ struct VisGpuArena {
     int                   dev = 0;
     cudaStream_t          stream = nullptr;
     bool                  launched = false;
+    uint8_t *             shared_base = nullptr;
+    size_t                shared_bytes = 0;
+    size_t                shared_off = 0;
     std::vector<void *>   allocs;
 
-    explicit VisGpuArena(int d) : dev(d) {}
+    explicit VisGpuArena(int d, void * shared = nullptr, size_t sbytes = 0)
+        : dev(d), shared_base(static_cast<uint8_t *>(shared)), shared_bytes(sbytes) {}
 
     ~VisGpuArena() {
         (void) cudaSetDevice(dev);
@@ -433,11 +437,20 @@ struct VisGpuArena {
             err = "cudaMalloc: allocation size overflow";
             return false;
         }
+        const size_t bytes = count * sizeof(T);
+        if (shared_base != nullptr) {
+            const size_t aligned_off = (shared_off + 255u) & ~size_t(255u);
+            if (aligned_off <= shared_bytes && bytes <= shared_bytes - aligned_off) {
+                ptr = reinterpret_cast<T *>(shared_base + aligned_off);
+                shared_off = aligned_off + bytes;
+                return true;
+            }
+        }
         void * p = nullptr;
-        const cudaError_t e = cudaMalloc(&p, count * sizeof(T));
+        const cudaError_t e = cudaMalloc(&p, bytes);
         if (e != cudaSuccess) {
             (void) cudaGetLastError();
-            err = std::string("cudaMalloc(") + std::to_string(count * sizeof(T)) + "): " + cudaGetErrorString(e);
+            err = std::string("cudaMalloc(") + std::to_string(bytes) + "): " + cudaGetErrorString(e);
             return false;
         }
         allocs.push_back(p);
@@ -569,33 +582,75 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
     });
     const int half = hd / 2;
 
-    // Decide GPU vs CPU up front from free VRAM (including the final adapter outputs d_mid/d_out)
-    // so tight-VRAM cards fall back cleanly before touching GPU allocations.
+    // Alias strictly disjoint activation buffers (CHW/patches, Q/K/V, attn_out, FFN gate/up/out, adapter mid/out)
+    // into 5 reusable FP32 slots (~551 MiB total for 1540x1540 instead of ~794 MiB) and borrow the text backend's
+    // idle workspace slab when available so GPU vision needs minimal or zero extra free VRAM.
+    const size_t slot_elems = std::max<size_t>({
+        (size_t) N * (size_t) D,
+        (size_t) N * (size_t) patch_in,
+        (size_t) 3u * (size_t) height * (size_t) width,
+        (size_t) ffn_chunk * (size_t) F,
+        (size_t) N_m * (size_t) n_out,
+    });
+    auto align256 = [](size_t b) -> size_t { return (b + 255u) & ~size_t(255u); };
+
+    void * shared_ptr   = nullptr;
+    size_t shared_bytes = 0u;
+    (void) vision_get_shared_scratch(gpu_device, shared_ptr, shared_bytes);
+
+    // Decide GPU vs CPU up front from free VRAM (accounting for borrowed shared scratch).
     {
-        const size_t f32_elems =
-            (size_t) 3u * (size_t) height * (size_t) width +
-            (size_t) N * (size_t) patch_in +
-            (size_t) 6u * (size_t) N * (size_t) D +
-            (size_t) 2u * (size_t) ffn_chunk * (size_t) F +
-            (size_t) 2u * (size_t) N * (size_t) half +
-            (size_t) D + (size_t) n_out +
-            (size_t) 2u * (size_t) N_m * (size_t) n_out;
-        const size_t need_bytes = f32_elems * sizeof(float) + max_w_elems * sizeof(uint16_t);
-        const size_t headroom   = (size_t) 32u << 20;
-        size_t free_b = 0, total_b = 0;
-        const cudaError_t me = cudaMemGetInfo(&free_b, &total_b);
-        if (me == cudaSuccess && total_b > 0 && free_b < need_bytes + headroom) {
-            (void) cudaGetLastError();
-            err = "insufficient free VRAM (" + std::to_string(free_b >> 20) + " MiB free, need " +
-                  std::to_string((need_bytes + headroom + ((size_t) 1u << 20) - 1u) >> 20) + " MiB)";
-            return false;
+        const size_t req_sizes[10] = {
+            slot_elems * sizeof(float),
+            slot_elems * sizeof(float),
+            slot_elems * sizeof(float),
+            slot_elems * sizeof(float),
+            slot_elems * sizeof(float),
+            max_w_elems * sizeof(uint16_t),
+            (size_t) N * (size_t) half * sizeof(float),
+            (size_t) N * (size_t) half * sizeof(float),
+            (size_t) D * sizeof(float),
+            (size_t) n_out * sizeof(float),
+        };
+        size_t sim_off = 0u;
+        size_t overflow_bytes = 0u;
+        for (size_t sz : req_sizes) {
+            if (shared_ptr != nullptr) {
+                const size_t aoff = align256(sim_off);
+                if (aoff <= shared_bytes && sz <= shared_bytes - aoff) {
+                    sim_off = aoff + sz;
+                    continue;
+                }
+            }
+            overflow_bytes += sz;
         }
-        if (me != cudaSuccess) {
-            (void) cudaGetLastError();
+        if (overflow_bytes > 0u) {
+            const size_t headroom = (size_t) 32u << 20;
+            size_t free_b = 0, total_b = 0;
+            const cudaError_t me = cudaMemGetInfo(&free_b, &total_b);
+            if (me == cudaSuccess && total_b > 0 && free_b < overflow_bytes + headroom) {
+                (void) cudaGetLastError();
+                err = "insufficient free VRAM (" + std::to_string(free_b >> 20) + " MiB free, need " +
+                      std::to_string((overflow_bytes + headroom + ((size_t) 1u << 20) - 1u) >> 20) + " MiB)";
+                return false;
+            }
+            if (me != cudaSuccess) {
+                (void) cudaGetLastError();
+            }
         }
     }
 
-    VisGpuArena arena(gpu_device);
+    if (shared_ptr != nullptr) {
+        // Guarantee any prior text-inference stream work touching the shared workspace slab has completed.
+        ce = cudaDeviceSynchronize();
+        if (ce != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = std::string("cudaDeviceSynchronize(vision_shared): ") + cudaGetErrorString(ce);
+            return false;
+        }
+    }
+
+    VisGpuArena arena(gpu_device, shared_ptr, shared_bytes);
     ce = cudaStreamCreateWithFlags(&arena.stream, cudaStreamNonBlocking);
     if (ce != cudaSuccess) {
         (void) cudaGetLastError();
@@ -604,43 +659,45 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
     }
     cudaStream_t st = arena.stream;
 
-    float *    d_chw       = nullptr;
-    float *    d_patches   = nullptr;
     float *    d_x         = nullptr;
     float *    d_h         = nullptr;
-    float *    d_q         = nullptr;
-    float *    d_k         = nullptr;
-    float *    d_v         = nullptr;
-    float *    d_attn_out  = nullptr;
-    float *    d_ffn_gate  = nullptr;
-    float *    d_ffn_up    = nullptr;
+    float *    d_s0        = nullptr;
+    float *    d_s1        = nullptr;
+    float *    d_s2        = nullptr;
     float *    d_cos       = nullptr;
     float *    d_sin       = nullptr;
     float *    d_norm_w    = nullptr;
     float *    d_bias_w    = nullptr;
-    float *    d_mid       = nullptr;
-    float *    d_out       = nullptr;
     uint16_t * d_w_buf     = nullptr;
 
-    if (!arena.alloc(d_chw, (size_t) 3u * (size_t) height * (size_t) width, err) ||
-        !arena.alloc(d_patches, (size_t) N * (size_t) patch_in, err) ||
-        !arena.alloc(d_x, (size_t) N * (size_t) D, err) ||
-        !arena.alloc(d_h, (size_t) N * (size_t) D, err) ||
-        !arena.alloc(d_q, (size_t) N * (size_t) D, err) ||
-        !arena.alloc(d_k, (size_t) N * (size_t) D, err) ||
-        !arena.alloc(d_v, (size_t) N * (size_t) D, err) ||
-        !arena.alloc(d_attn_out, (size_t) N * (size_t) D, err) ||
-        !arena.alloc(d_ffn_gate, (size_t) ffn_chunk * (size_t) F, err) ||
-        !arena.alloc(d_ffn_up, (size_t) ffn_chunk * (size_t) F, err) ||
+    if (!arena.alloc(d_x, slot_elems, err) ||
+        !arena.alloc(d_h, slot_elems, err) ||
+        !arena.alloc(d_s0, slot_elems, err) ||
+        !arena.alloc(d_s1, slot_elems, err) ||
+        !arena.alloc(d_s2, slot_elems, err) ||
+        !arena.alloc(d_w_buf, max_w_elems, err) ||
         !arena.alloc(d_cos, (size_t) N * (size_t) half, err) ||
         !arena.alloc(d_sin, (size_t) N * (size_t) half, err) ||
         !arena.alloc(d_norm_w, (size_t) D, err) ||
-        !arena.alloc(d_bias_w, (size_t) n_out, err) ||
-        !arena.alloc(d_mid, (size_t) N_m * (size_t) n_out, err) ||
-        !arena.alloc(d_out, (size_t) N_m * (size_t) n_out, err) ||
-        !arena.alloc(d_w_buf, max_w_elems, err)) {
+        !arena.alloc(d_bias_w, (size_t) n_out, err)) {
         return false;
     }
+
+    // Disjoint-lifetime aliases into d_s0 / d_s1 / d_s2 / d_h:
+    //   Stage 0 (patch pack):  d_chw=d_s0, d_patches=d_s1 -> patch_conv -> d_h -> ln_pre -> d_x
+    //   Stage 1 (attention):   d_h=rmsnorm(d_x) -> d_q=d_s0, d_k=d_s1, d_v=d_s2 -> attn_out=d_h -> wo -> d_s0 -> +d_x
+    //   Stage 2 (SwiGLU FFN):  d_h=rmsnorm(d_x) -> gate=d_s1, up=d_s2 -> w2 -> d_s0 -> +d_x
+    //   Stage 4 (merger):      d_x -> unfold d_s0 -> merger -> d_h
+    //   Stage 5 (adapter):     d_adapter_in (d_h or d_x) -> d_mid=d_s1 -> d_out=d_s2
+    float * d_chw      = d_s0;
+    float * d_patches  = d_s1;
+    float * d_q        = d_s0;
+    float * d_k        = d_s1;
+    float * d_v        = d_s2;
+    float * d_ffn_gate = d_s1;
+    float * d_ffn_up   = d_s2;
+    float * d_mid      = d_s1;
+    float * d_out      = d_s2;
 
     // Upload CHW image and precompute 2D RoPE cos/sin on host (double precision -> float, zero FP64 on GPU)
     arena.launched = true;
@@ -714,16 +771,16 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
         vis_rope2d_kernel<<<N, 256, 0, st>>>(d_q, d_k, d_cos, d_sin, H, hd);
         if (hd == 128) {
             vis_flash_attn_hd128_kernel<<<dim3((unsigned) vis_grid_for(N, 8), (unsigned) H, 1u), 256, 0, st>>>(
-                d_q, d_k, d_v, d_attn_out, N, D, attn_scale);
+                d_q, d_k, d_v, d_h, N, D, attn_scale);
         } else {
             vis_flash_attn_generic_kernel<<<dim3((unsigned) vis_grid_for(N, 8), (unsigned) H, 1u), 256, 0, st>>>(
-                d_q, d_k, d_v, d_attn_out, N, D, hd, attn_scale);
+                d_q, d_k, d_v, d_h, N, D, hd, attn_scale);
         }
         ce = cudaGetLastError();
         if (ce != cudaSuccess) { err = std::string("vis_attn: ") + cudaGetErrorString(ce); return false; }
 
-        if (!do_gemm(*l.wo, d_attn_out, D, d_h, D, D, D, N)) { return false; }
-        vis_add_kernel<<<vis_grid_for(N * D, 256), 256, 0, st>>>(d_x, d_h, N * D);
+        if (!do_gemm(*l.wo, d_h, D, d_s0, D, D, D, N)) { return false; }
+        vis_add_kernel<<<vis_grid_for(N * D, 256), 256, 0, st>>>(d_x, d_s0, N * D);
 
         // Pre-FFN RMSNorm + chunked SwiGLU FFN (upload w1, w3, w2 once per layer; chunk activations to ~24 MiB)
         if (!upload_vec_f32(*l.ffn_norm, d_norm_w, st, err)) { return false; }
@@ -740,13 +797,13 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
         for (int t0 = 0; t0 < N; t0 += ffn_chunk) {
             const int tb = std::min(ffn_chunk, N - t0);
             const float * hb = d_h + (size_t) t0 * (size_t) D;
-            float *       ob = d_attn_out + (size_t) t0 * (size_t) D;
+            float *       ob = d_s0 + (size_t) t0 * (size_t) D;
             if (!run_bf16_gemm(d_w1, hb, D, d_ffn_gate, F, F, D, tb, st, err)) { return false; }
             if (!run_bf16_gemm(d_w3, hb, D, d_ffn_up, F, F, D, tb, st, err)) { return false; }
             vis_silu_mul_kernel<<<vis_grid_for(tb * F, 256), 256, 0, st>>>(d_ffn_gate, d_ffn_up, tb * F);
             if (!run_bf16_gemm(d_w2, d_ffn_gate, F, ob, D, D, F, tb, st, err)) { return false; }
         }
-        vis_add_kernel<<<vis_grid_for(N * D, 256), 256, 0, st>>>(d_x, d_attn_out, N * D);
+        vis_add_kernel<<<vis_grid_for(N * D, 256), 256, 0, st>>>(d_x, d_s0, N * D);
         ce = cudaGetLastError();
         if (ce != cudaSuccess) { err = std::string("vis_ffn: ") + cudaGetErrorString(ce); return false; }
         if (hooks && hooks->progress) {
