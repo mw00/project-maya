@@ -363,6 +363,25 @@
    "status": "n/a: maya-nemochonk's own multi-conversation serve loop and TP step (opt-ins); maya-qwen4moe has its own --parallel path"
   },
   {
+   "id": "nc-idx-pool",
+   "feature": "NemoChonk Nano's index pool with host spill, index owner per conversation, load-time KV-stage buffers, workspace sizing, graph cap",
+   "covers": [
+    "setting:MAYA_NC_IDX_OWNERS",
+    "setting:MAYA_NC_MTP_IDX_OWN",
+    "setting:MAYA_NC_IDX_POOL",
+    "setting:MAYA_NC_IDX_POOL_MIB",
+    "setting:MAYA_NC_IDX_POOL_FLOOR_TOKENS",
+    "setting:MAYA_NC_IDX_POOL_MIN_TOKENS",
+    "setting:MAYA_NC_KV_RESIDENT_CLAMP",
+    "setting:MAYA_NC_KV_STAGE_EAGER",
+    "setting:MAYA_NC_KV_STAGE_SHRINK",
+    "setting:MAYA_NC_WS_ALIAS",
+    "setting:MAYA_NC_BATCH_3072",
+    "setting:MAYA_NC_GRAPH_MAX_PER_SEQ"
+   ],
+   "status": "n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning"
+  },
+  {
    "id": "kv-spill",
    "feature": "The K/V spilled to disk (--kv-spill, --kv-spill-dir)",
    "covers": [
