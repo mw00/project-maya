@@ -900,6 +900,12 @@ struct convo::impl {
         }
     }
 
+    void reset_plan(std::vector<int64_t> & at) {
+        at.clear();
+        plan_roots.clear();
+        plan_prot.clear();
+    }
+
     // sel_from (0019): the points are chosen as a read from sel_from chooses them (the shared start reads from 0:
     // the same steps after it), then those at or before `from` are left out; -1: from.
     void plan(const std::vector<int32_t> & ids, const convo_marks & mk, int64_t from, std::vector<int64_t> & at,
@@ -915,25 +921,27 @@ struct convo::impl {
         for (point & p : pts) {  // the points the next turn goes on from: given up after the others (written ones too)
             p.prot = p.prot || p.pos == n - 1 || (last > 0 && p.pos == last);
         }
-        uint64_t total = 0;
-        for (const auto & c : sel) {
-            if (c.p <= from) {
-                continue;
-            }
-            total += cost_at(c.p);
-            at.push_back(c.p);
-            if (c.root) {
-                plan_roots.push_back(c.p);
-            }
-            if (c.p == n - 1 || c.p == last) {
-                plan_prot.push_back(c.p);
+        const auto is_protected = [n, last](int64_t pos) { return pos == n - 1 || pos == last; };
+        uint64_t   needed_bytes = 0;
+        for (const cand_t & c : sel) {
+            if (c.p > from) {
+                const int64_t pos = c.p;
+                at.push_back(pos);
+                needed_bytes += cost_at(pos);
+                if (is_protected(pos)) {
+                    plan_prot.push_back(pos);
+                }
+                if (c.root) {
+                    plan_roots.push_back(pos);
+                }
             }
         }
+        if (at.empty()) {
+            return;
+        }
         std::sort(at.begin(), at.end());
-        if (!at.empty() && !make_room(at.size(), total)) {
-            at.clear();  // (cannot happen: the plan fits an empty budget)
-            plan_roots.clear();
-            plan_prot.clear();
+        if (!make_room(at.size(), needed_bytes)) {
+            reset_plan(at);  // (cannot happen: the plan fits an empty budget)
         }
     }
 
