@@ -74,7 +74,8 @@ QWEN4MOE_NOT_YET = {"images": "Images: Qwen4 needs its vision projector (--mmpro
 # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): one conversation by default.
 NEMOCHONK_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
 NEMOCHONK_KV = ("auto", "f16", "q8")
-NEMOCHONK_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads")
+NEMOCHONK_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads",
+                  "expert_cache")
 NEMOCHONK_OFF = {"images": False}
 NEMOCHONK_NOT_YET = {"images": "Images: this NemoChonk config has no vision projector (--mmproj)"}
 QWEN_KV =("fp16", "int8", "k8v4", "q4_0")                        # the Qwen path's --kv
@@ -908,6 +909,8 @@ def settings_of(cfg: dict) -> dict:
         out.update(images=nemochonk_pictures(cfg), parallel=_int(flag(args, "--parallel"), 1), kv=kv,
                    draft=nemochonk_draft_of(args),
                    reserve_gb=_reserve_gb_out(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
+                   expert_cache=(None if str(flag(args, "--expert-cache") or "").strip().lower() in ("", "auto")
+                                 else _int(flag(args, "--expert-cache"))),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "ik2":                           # (maya-ik2's own defaults where the config names none)
@@ -1226,6 +1229,9 @@ def apply(cfg: dict, settings: dict) -> dict:
                                  if settings["draft"] in ("mtp", "mtp+lookup") else "Unknown Mistral drafting mode")
             mode = "off" if settings["draft"] == "none" else settings["draft"]
             args = set_flag(args, "--drafting", mode)
+            if "expert_cache" in settings:
+                ec = _num(s, "expert_cache", 0, 1000000, "Expert cache")
+                args = set_flag(args, "--expert-cache", ec) if ec is not None else drop_flag(args, "--expert-cache")
             if isinstance(out.get("installer"), dict):
                 out["installer"]["drafting"] = mode
         v = _reserve_gb_each(s, "reserve_gb", max(1, len(set(gpus))), "VRAM kept free")
@@ -2163,11 +2169,24 @@ def listing(root: Path, running: str | None) -> dict:
     backend = next((m["backend"] for m in models if m["running"]), models[0]["backend"] if models else "cuda")
     gpus = machine_gpus(backend)
     seen = {g["index"] for g in gpus}
+    nv_extra: dict = {}
+    nv_solo = None
+    if backend == "intel":                       # (the NVIDIA card a mixed run uses as the experts helper: name it)
+        try:
+            import setup as SU2
+            nv_extra = {int(g["index"]): g for g in (SU2.gpus() or [])}
+            nv_solo = next(iter(nv_extra.values()), None) if len(nv_extra) == 1 else None
+        except Exception:  # noqa: BLE001 - no nvidia-smi: plain placeholders as before
+            nv_extra = {}
     for m in models:                                   # (a GPU a config names that the PC does not list now)
         for i in m["settings"]["gpus"]:
             if i not in seen:
                 seen.add(i)
-                gpus.append({"index": i, "name": None, "vram_gb": None})
+                nv = nv_extra.get(i) or nv_solo or {}
+                nm = nv.get("name")
+                if nm and backend == "intel":
+                    nm += " (experts helper)"
+                gpus.append({"index": i, "name": nm, "vram_gb": nv.get("vram_gb")})
     return {"models": models, "gpus": sorted(gpus, key=lambda g: g["index"]), "contexts": CONTEXTS}
 
 
