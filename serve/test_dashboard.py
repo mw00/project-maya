@@ -904,6 +904,44 @@ console.log(JSON.stringify({
         self.assertIn("GB of GPU 1 sit idle", got["both"])
         self.assertTrue(got["plain"].endswith("GB of GPU 0 are free: a restart gives the pools about 400 more experts."))
 
+    def test_glimmer_gpu_map_draws_no_expert_pool(self):
+        # maya-glimmer is dense (no routed experts): its VRAM lines carry weights / KV / compute buffers / drafter and
+        # no pool - the GPU map draws no Expert pool row for it (an engine with experts still gets one), and its
+        # drafter is named DFlash2
+        got = self.node("""
+const {gpuSegs} = await import(web + "/monitor.js");
+const G = 2 ** 30;
+const gl = {engine_kind: "glimmer", dflash: 1, max_context: 524288};
+const g = {dev: 0, total: 24 * G, free: 1 * G, ctx: 524288, layers: [0, 27], slots: 0,
+           parts: {weights: 13 * G, kv: 3 * G, act: 4 * G, drafter: 3 * G, pool: 0, rest: 1 * G}};
+const segs = gpuSegs(g, gl);
+const other = gpuSegs({dev: 0, total: 24 * G, free: 4 * G, parts: {weights: G, kv: 0, pool: 9 * G}}, {engine_kind: "glm-fast"});
+console.log(JSON.stringify({keys: segs.map((s) => s.key), labels: segs.map((s) => s.label),
+  other: other.map((s) => s.key)}));""")
+        self.assertEqual(got["keys"], ["weights", "kv", "act", "drafter", "rest", "free"])
+        self.assertEqual(got["labels"][0], "Model weights")
+        self.assertEqual(got["labels"][3], "Drafter (DFlash2)")
+        self.assertIn("pool", got["other"])
+
+    def test_glimmer_models_page_images_switch(self):
+        # maya-glimmer's Models page: the Images switch (--mmproj) is offered where the config reads a projector
+        got = self.node("""
+const md = await import(web + "/models.js");
+md.MS.data = {gpus: [{index: 0, name: "NVIDIA GeForce RTX 3090", vram_gb: 24},
+                     {index: 1, name: "NVIDIA GeForce RTX 3090", vram_gb: 24}]};
+const m = {file: "maya-glimmer.json", family: "glimmer", backend: "cuda", model: "muse-glimmer-1.5-30b", quant: "Q8_0",
+  command: {args: ["--serve", "--model", "/m.gguf", "--draft", "/d.gguf", "--mmproj", "/mm.gguf"]},
+  settings: {context: 524288, draft: "auto", images: true, gpus: [0, 1], kv: "f16", prefill_chunk: "", cpu_threads: ""},
+  choices: {draft: ["auto", "off"], images: true, context_range: {min: 4096, max: 1048576}}};
+const groups = md.fieldsOf(m, m.settings);
+const rows = groups.flatMap((g) => g.rows);
+const img = rows.find((r) => r && r.props && r.props.label === "Images");
+console.log(JSON.stringify({flags: rows.map((r) => r && r.props && r.props.flag).filter(Boolean),
+  hint: img && img.props.hint, on: img && img.props.children && img.props.children.props ? img.props.children.props.on : null}));""", fields=True)
+        self.assertIn("--mmproj", got["flags"])
+        self.assertIn("vision tower", got["hint"] or "")
+        self.assertIs(got["on"], True)
+
     def test_amd_tb_apu_labels_and_names(self):
         # "What fills the GPUs" on AMD/Thunderbolt/APU vs NVIDIA: TB link format, built-in APU, HIP vs CUDA rest label,
         # and AMD card names never stripped to an empty string

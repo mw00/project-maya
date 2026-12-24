@@ -165,7 +165,8 @@ BAILINGMOE2_PATTERN = (
     r"|\s+"
 )
 
-O200K = ("gpt-4o", "inkling", "inkling2")
+O200K = ("gpt-4o", "inkling", "inkling2", "llama4")   # ("llama4": Muse Glimmer 1.5's GGUF pre - llama.cpp maps it
+                                                           #  to LLAMA_VOCAB_PRE_TYPE_GPT4O, src/llama-vocab.cpp)
 
 # Tekken (Mistral NemoChonk / Mistral 5) "tekken-num3": llama.cpp src/llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3
 # (the groups are written non-capturing so findall returns the piece strings).
@@ -187,7 +188,7 @@ class Tokenizer:
         # unknown scheme is REFUSED rather than silently tokenized with the wrong splits.
         if pre not in ("qwen35", "glm4", "glm5", "deepseek3", "minimax", "hy_v4", "bailingmoe2", "tekken-num3", "tekken") + O200K:
             raise ValueError("the %r pre-tokenizer is not transcribed; known: qwen35, glm4, glm5, deepseek3, minimax, "
-                             "hy_v4, gpt-4o, inkling, inkling2" % pre)
+                             "hy_v4, gpt-4o, inkling, inkling2, llama4" % pre)
         # glm4/glm5 set ignore_merges: an exact vocab hit emits the whole pre-token piece.  `gpt-4o` (Inkling 2's: its
         # tokenizer.json's one Split with GPT-4o's o200k regex - MINIMAX_PATTERN - and no normalizer, its BPE with
         # ignore_merges; also named "inkling": O200K) the same

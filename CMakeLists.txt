@@ -1,4 +1,4 @@
-﻿# Maya engine - top-level build (P1.S1).
+# Maya engine - top-level build (P1.S1).
 #
 # Targets (phase-1 Ă‚Â§P1.S1): `maya_artifact` (no CUDA dependency), `tests`.  `maya_plan` and the C++
 # `strata-pack` are added when their sources exist - a target with no sources would make the build graph
@@ -71,6 +71,12 @@ endif()
 option(MAYA_NEMOCHONK_ONLY "Build only maya-nemochonk (the NemoChonk engine)" OFF)
 if(MAYA_NEMOCHONK_ONLY)
   include(cmake/nemochonk.cmake)
+  return()
+endif()
+# the Muse Glimmer engine alone (text only, on a llama.cpp build): cmake/glimmer.cmake, then no other target
+option(MAYA_GLIMMER_ONLY "Build only maya-glimmer (the Muse Glimmer engine)" OFF)
+if(MAYA_GLIMMER_ONLY)
+  include(cmake/glimmer.cmake)
   return()
 endif()
 option(MAYA_PREFILL_MMQ "Build the GGML MMQ prompt path for HIP (a HIP build needs it)" OFF)
@@ -3119,6 +3125,8 @@ include(cmake/glm_dsa.cmake OPTIONAL)
 include(cmake/qwen4moe.cmake)
 # the NemoChonk engine (maya-nemochonk)
 include(cmake/nemochonk.cmake)
+# the Muse Glimmer engine (maya-glimmer)
+include(cmake/glimmer.cmake OPTIONAL)
 if(MAYA_CPU_X86 AND MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "IntelLLVM|Clang")
   # (icx / clang-cl on Windows take MSVC's switches but, as clang, want each instruction set named:
   #  /arch:AVX512 has no VNNI / VBMI / BITALG, /arch:AVX2 has no AVX-VNNI, /arch:AVX has no F16C)

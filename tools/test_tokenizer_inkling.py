@@ -27,8 +27,9 @@ class InklingPre(unittest.TestCase):
     CORPUS = ["hello world", "hello world 123456 and 9876", "I'M you're THEY'LL", "UTF-8: héllo, combining é",
               "tabs\tand\nnewlines\r\n  spaces   ", "emoji 👍🏽 and CJK 你好世界", "x = f(a)->b; // done"]
 
-    def test_every_name(self):   # (gpt-4o and inkling: unsloth's conversions; inkling2: llama.cpp master's, Mini's files)
-        self.assertEqual(O200K, ("gpt-4o", "inkling", "inkling2"))
+    def test_every_name(self):   # (gpt-4o and inkling: unsloth's conversions; inkling2: llama.cpp master's, Mini's files;
+        #   llama4: Muse Glimmer's GGUF pre - llama.cpp maps it to GPT4O)
+        self.assertEqual(O200K, ("gpt-4o", "inkling", "inkling2", "llama4"))
         tokens, merges = tiny_vocab()
         tks = [Tokenizer(tokens, merges, pre=p) for p in O200K]
         for tk in tks:

@@ -392,6 +392,7 @@ function fieldsOf(m, d) {
   if (m.family === "ling") return lingFields(m, d, s, ch, gpus);
   if (m.family === "qwen4moe") return qwen4moeFields(m, d, s, ch, gpus);
   if (m.family === "nemochonk") return nemochonkFields(m, d, s, ch, gpus);
+  if (m.family === "glimmer") return glimmerFields(m, d, s, ch, gpus);
   if (glm) {
     const ec = AutoOr({label: "Expert cache", k: "expert_cache", d, dflt: 1200, unit: "experts", subLabel: "Experts in the first GPU's pool"});
     const pf = AutoOr({label: "Prompt chunk", k: "prefill", d, dflt: 8192, unit: "tokens", subLabel: "Tokens a prompt is read in at a time"});
@@ -790,6 +791,40 @@ function nemochonkFields(m, d, s, ch, gpus) {
         <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
       html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")}
         hint=${cpu ? "The threads that compute the model. Empty: the engine picks (one a physical core)." : "The threads that compute the experts VRAM does not hold. Empty: the engine picks (one a physical core)."}
+        warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
+        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
+  ];
+}
+
+// Muse Glimmer 1.5 30B (maya-glimmer): its own settings - context, the DFlash2 drafter (auto/off, when the config's
+// args carry --draft), the KV cache's format, prompt chunk and CPU threads; text only, one answer at a time.
+const GLIMMER_KV_BYTES = { f16: 13312, q8: 6656 };
+function glimmerFields(m, d, s, ch, gpus) {
+  const kb = GLIMMER_KV_BYTES, kv = d.kv === "q8" ? "q8" : "f16";
+  const canDraft = (m.choices.draft || []).includes("auto");
+  return [
+    {label: "Model", rows: [
+      contextRow(m, d, ch, {vram: kb[kv]}, ["kv"]),
+      html`<${Row} label="Drafting" flag="--drafting" changed=${ch("draft")}
+        hint=${canDraft ? "DFlash2 speculative decoding: the drafter proposes 16-token blocks for the model to check; the same answers, much faster. Off decodes token by token."
+          : "No DFlash2 drafter in this config's arguments (add --draft <file> to its args): plain decoding."}>
+        <${Seg} label="Drafting" value=${d.draft} options=${canDraft ? [{id: "auto", label: "DFlash2"}, {id: "off", label: "Off"}] : [{id: "off", label: "Off"}]} onChange=${(v) => setDraft({draft: v})}/><//>`,
+      html`<${Row} label="Images" flag="--mmproj" changed=${ch("images")}
+        hint=${m.choices.images ? "Reads pictures in chats through llama.cpp's vision tower (the pack's mmproj, on the CPU; holds 0 MiB of VRAM between pictures). Off reads text only."
+          : "This config has no vision projector (no --mmproj, and no mmproj-*.gguf beside its model file)."}>
+        <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
+      html`<${Row} label="Answers at once" hint="Coming soon: Muse Glimmer answers one request at a time for now."/>`]},
+    {label: "GPUs and memory", rows: [gpus,
+      html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
+        hint="F16 (the default): the sharper cache. Q8 (int8 rows): about half the KV memory at long contexts.">
+        <${Seg} label="KV cache" value=${kv} options=${[{id: "f16", label: "F16"}, {id: "q8", label: "Q8"}]} onChange=${(v) => setDraft({kv: v})}/><//>`]},
+    {label: "Speed", rows: [
+      html`<${Row} label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")}
+        hint="The prompt tokens one pass reads at most, from 16 to 65,536: larger reads long prompts faster, a stop waits for the pass. Empty: the engine's own."
+        warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
+        <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
+      html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")}
+        hint="The threads that sample and tokenize on the CPU. Empty: the engine's own (8 in the setup)."
         warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
         <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
   ];

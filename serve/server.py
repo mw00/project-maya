@@ -64,8 +64,10 @@ from serve import attach, mixed_gpus  # noqa: E402
 from serve import glm_link  # noqa: E402  GLM on an AMD APU + an NVIDIA card ("mixed_gpus")
 from serve import qwen4moe_vision  # noqa: E402  Qwen4: its own Qwen3-VL tower runs in maya-qwen4moe
 from serve import nemochonk_vision  # noqa: E402  NemoChonk: its Pixtral tower runs in maya-nemochonk
+from serve import glimmer_vision  # noqa: E402  Muse Glimmer: llama.cpp's mtmd tower (ViT-G/14 mmproj) runs in maya-glimmer
 
-ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision, qwen4moe_vision.Vision, nemochonk_vision.Vision)  # the engines that run their vision
+ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision, qwen4moe_vision.Vision, nemochonk_vision.Vision,
+                 glimmer_vision.Vision)  # the engines that run their vision
 #                                                          tower themselves (hy4_vision.Vision is an mm3_vision.Vision)
 HY4_TEXT_ONLY = "Hy4-Flash with its pictures off"         # (no vision tower loaded: the errors' name for it)
 HY4_LANE_FILE = ROOT / "data" / "hy4-cpu-lane.txt"        # (maya-hy4's 4-bit copies' verdict on this PC: child_env)
@@ -2152,6 +2154,7 @@ class StrataEngine:
         except OSError:                                  # the pipe is gone: the engine died (not the client)
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
         done = False
+        n_out = 0                                         # tokens yielded: 0 -> a request stopped early is still reading
         heard, stall = time.monotonic(), {}               # the last line's time; the stall watchdog's samples
         # logprobs: a token is held until its LP line, which the engine writes right after its T line (an engine that
         # writes none for it: the token goes on at the next other line, without them)
@@ -2163,6 +2166,7 @@ class StrataEngine:
                 except queue.Empty:
                     if lp_wait is not None:
                         t, lp_wait = lp_wait, None
+                        n_out += 1
                         yield t
                     if cancel.is_set():
                         return
@@ -2181,6 +2185,7 @@ class StrataEngine:
                 stall.clear()
                 if lp_wait is not None and not line.startswith("LP "):
                     t, lp_wait = lp_wait, None
+                    n_out += 1
                     yield t
                 if line.startswith("T "):
                     if cancel.is_set():
@@ -2191,10 +2196,12 @@ class StrataEngine:
                     if want_lp:
                         lp_wait = LpToken(engine_token(line[2:]))
                     else:
+                        n_out += 1
                         yield engine_token(line[2:])
                 elif line.startswith("LP "):
                     if lp_wait is not None:
                         t, lp_wait = lp_attach(lp_wait, line.split()[1:]), None
+                        n_out += 1
                         yield t
                 elif line.startswith("PP "):
                     f = line.split()
@@ -2231,7 +2238,13 @@ class StrataEngine:
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
                 if self.can_stop:
                     try:
-                        self.proc.stdin.write("STOP\n")
+                        # nothing yielded yet: the request was still READING its prompt (or had just finished).  PAUSE
+                        # keep keeps what was read with the conversation (the engine's kept state), so the client's
+                        # next turn - usually the same prompt, sent again - goes on from there; STOP would throw
+                        # the read away and the retry would read the whole prompt from token 0 again (a prompt whose
+                        # read is cut off by a client timeout started over on every retry)
+                        keep = n_out == 0 and self.can_pause
+                        self.proc.stdin.write("PAUSE keep\n" if keep else "STOP\n")
                         self.proc.stdin.flush()
                     except OSError:
                         pass
@@ -2358,6 +2371,7 @@ class StrataEngine:
             keys += f" slot={slot}"
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         done = False
+        n_out = 0                                         # tokens yielded: 0 -> a request stopped early is still reading
         try:
             try:
                 self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
@@ -2383,6 +2397,7 @@ class StrataEngine:
                     waited_from = time.monotonic()
                     if lp_wait is not None:
                         t, lp_wait = lp_wait, None
+                        n_out += 1
                         yield t
                     if cancel.is_set():
                         return
@@ -2417,6 +2432,7 @@ class StrataEngine:
                 f = line.split()
                 if lp_wait is not None and not line.startswith("LP "):
                     t, lp_wait = lp_wait, None
+                    n_out += 1
                     yield t
                 if line.startswith("T "):
                     if cancel.is_set():
@@ -2424,10 +2440,12 @@ class StrataEngine:
                     if want_lp:
                         lp_wait = LpToken(engine_token(f[2]))
                     else:
+                        n_out += 1
                         yield engine_token(f[2])
                 elif line.startswith("LP "):
                     if lp_wait is not None:
                         t, lp_wait = lp_attach(lp_wait, f[2:]), None
+                        n_out += 1
                         yield t
                 elif line.startswith("PP "):
                     if len(f) >= 4 and f[2].isdigit() and f[3].isdigit():
@@ -2451,7 +2469,12 @@ class StrataEngine:
         finally:
             if not done:                                  # the consumer stopped early: stop this request, drain it
                 try:
-                    self.proc.stdin.write(f"STOP {rid}\n")
+                    # nothing yielded yet: the request was still READING its prompt.  PAUSE <rid> keep stops it at its
+                    # next chunk and keeps what it read with the conversation, so the next turn (usually the same
+                    # prompt, sent again) goes on from there; a STOP would drop the read and the retry would start
+                    # over from token 0 (a long prompt cut off by a client timeout read itself again every time)
+                    keep = n_out == 0 and self.can_pause
+                    self.proc.stdin.write(f"PAUSE {rid} keep\n" if keep else f"STOP {rid}\n")
                     self.proc.stdin.flush()
                 except OSError:
                     pass
@@ -3778,6 +3801,10 @@ class Service:
                             (_special_ids("<｜hy_end%s｜>" % template.hy4_tag) +
                              _special_ids("<｜hy_start%s｜>" % template.hy4_tag)
                              if getattr(template, "hy4", False) else []))
+        if getattr(template, "glimmer", False):
+            # Muse Glimmer 1.5 ends its turn with <|eot|> (Maya's parser reads <|eom|> / <|eot|> itself); the engine
+            # stops at <|eot|> as its EOG token too, so without it here a finished turn came back as "length"
+            self.stop_ids |= set(_special_ids("<|eot|>") + _special_ids("<|end_of_text|>"))
         # DeepSeek's turn openers: where its last user turn starts and its system prompt ends (MAYA_DS4_RESTORE_POINTS)
         self.ds_user_id = (_special_ids("<｜User｜>") or [None])[0]
         self.ds_system_id = (_special_ids("<｜System｜>") or [None])[0]
@@ -3824,6 +3851,8 @@ class Service:
         # <|observation|>), and its tokenizer names them by their GGUF keys - all of stop_ids then
         sid = getattr(tokenizer, "special_ids", None) or {}
         self.eos_ids = {sid["eos"]} if isinstance(sid.get("eos"), int) else set(self.stop_ids)
+        if getattr(template, "glimmer", False):
+            self.eos_ids |= set(_special_ids("<|eot|>"))     # (a turn's own end: not a quoted marker in the reasoning)
         # Qwen4: the engine's own end set (INFO eos) is eos_ids and joins the stop ids; its turns: the restore points
         self.q4_turns = qwen4moe_chat.Turns(tokenizer) if getattr(template, "qwen4", False) else None
         if self.q4_turns is not None:
@@ -5142,6 +5171,10 @@ class Service:
                     starts = self._call_openings(tools)
             elif getattr(self.template, "nemochonk", False):
                 prefill = "[TOOL_CALLS]" + (f"{force}[ARGS]" if force else "")
+            elif getattr(self.template, "glimmer", False):
+                # Muse Glimmer 1.5: the recipient header of the call's message (a named tool's is complete; any tool's
+                # opens the recipient for the model to name); the ATEM call block follows from the model
+                prefill = " to=" + (force + "<|message|>" if force else "")
             else:
                 prefill = CALL_START + (force if glm_calls else "\n" + (f"<function={force}>\n" if force else ""))
         if not prefill and not tools and getattr(self.template, "inkling", False) and \
@@ -5185,6 +5218,7 @@ class Service:
                               "Qwen4" if isinstance(self.vision, qwen4moe_vision.Vision) else
                               "NemoChonk" if (isinstance(self.vision, nemochonk_vision.Vision)
                                               or getattr(self.template, "nemochonk", False)) else
+                              "Muse Glimmer" if isinstance(self.vision, glimmer_vision.Vision) else
                               "DeepSeek-V4.1-Flash")
                              + " reads pictures, not videos")
         ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x / Hy4: the model's own ids)
@@ -5360,7 +5394,8 @@ class Service:
         level included), for measuring its prompt without running it."""
         messages, tools, kw = openai_to_messages(req, deepseek=getattr(self.template, "deepseek", False), glm_dsa=getattr(self.template, "glm_dsa", False), inkling=getattr(self.template, "inkling", False),
                                                  qwen4=getattr(self.template, "qwen4", False),
-                                                 nemochonk=getattr(self.template, "nemochonk", False))
+                                                 nemochonk=getattr(self.template, "nemochonk", False),
+                                                 glimmer=getattr(self.template, "glimmer", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
         if req.get("strata_mcp") is True and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
@@ -5403,7 +5438,8 @@ class Service:
         messages, tools, kw = self.chat_prompt(req)
         if getattr(self.template, "deepseek", False) or isinstance(self.vision, (mm3_vision.Vision,
                                                                                qwen4moe_vision.Vision,
-                                                                               nemochonk_vision.Vision)):
+                                                                               nemochonk_vision.Vision,
+                                                                               glimmer_vision.Vision)):
             # (DeepSeek, MiniMax, Qwen4: the engine's own vision tower - a picture's span is its resize's)
             sources = (deepseek_images(messages) if getattr(self.template, "deepseek", False)
                        else [src for kind, src in media_of(messages) if kind == "image"])
@@ -5789,6 +5825,8 @@ class Service:
             call_end = "</tool_calls%s>" % self.template.hy4_tag
         elif getattr(self.template, "nemochonk", False):
             call_end = "</s>"
+        elif getattr(self.template, "glimmer", False):
+            call_end = "</atem:function_calls>"
         out = {}
         for key, rep in blocked.items():
             call = {"id": "call_loop_guard", "type": "function",
@@ -6161,7 +6199,8 @@ class Service:
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
             # is the answer's, not the reasoning's; NemoChonk opens its reasoning itself with [THINK])
             nemochonk = getattr(self.template, "nemochonk", False)
-            t_init = False if (nemochonk and in_thinking is None) else (
+            glimmer = getattr(self.template, "glimmer", False)
+            t_init = False if ((nemochonk and in_thinking is None) or glimmer) else (
                 thinking if in_thinking is None else thinking and in_thinking)
             return OutputParser(thinking=t_init, tools=tools,
                                 stream_tools=True, dsml=getattr(self.template, "deepseek", False),
@@ -6172,6 +6211,7 @@ class Service:
                                 minimax=getattr(self.template, "minimax", False),
                                 inkling=getattr(self.template, "inkling", False),
                                 nemochonk=nemochonk,
+                                glimmer=glimmer,
                                 strict_tools=responses, single_tool=single_tool,
                                 unions=getattr(self.template, "glm_dsa", False), inkling_note=note,
                                 qwen4=getattr(self.template, "qwen4", False),
@@ -7928,7 +7968,8 @@ def make_handler(svc: Service):
             svc.check_request(oreq)
             messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                      qwen4=getattr(svc.template, "qwen4", False),
-                                                     nemochonk=getattr(svc.template, "nemochonk", False))
+                                                     nemochonk=getattr(svc.template, "nemochonk", False),
+                                                     glimmer=getattr(svc.template, "glimmer", False))
             max_new = int(oreq.get("max_tokens") or 0)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq))
             if kw.get("_prefill"):
@@ -8279,7 +8320,8 @@ def make_handler(svc: Service):
                     if getattr(svc.template, "forced_thinking", False):
                         rec["reasoning_effort"] = QWEN_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
                     if getattr(svc.template, "hy4", False) or getattr(svc.template, "ling", False) or \
-                            getattr(svc.template, "qwen4", False) or getattr(svc.template, "nemochonk", False):
+                            getattr(svc.template, "qwen4", False) or getattr(svc.template, "nemochonk", False) or \
+                            getattr(svc.template, "glimmer", False):
                         rec["reasoning_effort"] = svc.template.effort_shown(svc.default_effort) or \
                             rec["reasoning_effort"]
                 # Hy4-flash alone: its two levels (the page offers these and no others)
@@ -8847,7 +8889,8 @@ def make_handler(svc: Service):
             # Shared thinking defaults must be resolved by the same normalizer as request values.
             messages, tools, kw = openai_to_messages(sampling, glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                      qwen4=getattr(svc.template, "qwen4", False),
-                                                     nemochonk=getattr(svc.template, "nemochonk", False))
+                                                     nemochonk=getattr(svc.template, "nemochonk", False),
+                                                     glimmer=getattr(svc.template, "glimmer", False))
             max_new = int(sampling.get("max_completion_tokens") or sampling.get("max_tokens") or 0)
             events = None
             svc.embeddings.path = None
@@ -8885,7 +8928,8 @@ def make_handler(svc: Service):
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                      qwen4=getattr(svc.template, "qwen4", False),
-                                                     nemochonk=getattr(svc.template, "nemochonk", False))
+                                                     nemochonk=getattr(svc.template, "nemochonk", False),
+                                                     glimmer=getattr(svc.template, "glimmer", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
@@ -8998,7 +9042,8 @@ def make_handler(svc: Service):
             svc.check_request(req)                             # a bad sampling field: a 400, now
             messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                         qwen4=getattr(svc.template, "qwen4", False),
-                                                        nemochonk=getattr(svc.template, "nemochonk", False))
+                                                        nemochonk=getattr(svc.template, "nemochonk", False),
+                                                        glimmer=getattr(svc.template, "glimmer", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
             if kw.get("_prefill"):                             # a required tool call starts the answer
@@ -9763,6 +9808,14 @@ def main() -> int:
                                              picture_dir("maya-nemochonk-pictures-"), Vision.load)
             print(f"[maya] images: NemoChonk's vision tower runs in the engine on demand (0 MiB resident), up to "
                   f"{vision.g.max_size}x{vision.g.max_size} ({vision.g.max_tokens} tokens) a picture", flush=True)
+        elif vision is None and not vcfg and engine.info.get("vision") == "glimmer":
+            # Muse Glimmer (maya-glimmer): llama.cpp's mtmd tower (the mmproj ViT-G/14), on the CPU, when a picture
+            # arrives; the server resizes the pictures to the merged-patch grid and writes the GENI file
+            vision = glimmer_vision.Vision(glimmer_vision.Geometry.from_info(engine.info),
+                                           picture_dir("maya-glimmer-pictures-"), Vision.load)
+            print(f"[maya] images: Muse Glimmer's vision tower runs in the engine, on the CPU, up to "
+                  f"{vision.g.max_pixels} pixels ({vision.g.max_tokens} tokens) a picture; nothing of it is kept on "
+                  "a GPU", flush=True)
         elif vision is None and not vcfg and engine.info.get("vision") == "off":
             # (DeepSeek-V4.1: its tower did not load - the engine's NOTE line above says why; no pictures offered)
             print("[maya] images: OFF - pictures are refused until the vision tower loads (see the line above)",
@@ -9815,7 +9868,8 @@ def main() -> int:
         if getattr(svc.template, "forced_thinking", False):   # (CYBER-FROST: Qwen's words, low / medium / xhigh)
             level = QWEN_EFFORT.get(level, level)
         if getattr(svc.template, "hy4", False) or getattr(svc.template, "ling", False) or \
-                getattr(svc.template, "qwen4", False) or getattr(svc.template, "nemochonk", False):
+                getattr(svc.template, "qwen4", False) or getattr(svc.template, "nemochonk", False) or \
+                getattr(svc.template, "glimmer", False):
             level = svc.template.effort_shown(svc.default_effort) or level
         print(f"[maya] thinking level when a request names none: {level}"
               f"{'' if level in (svc.default_effort, f'{svc.default_effort} of 100') else f' (the config says {svc.default_effort})'}",

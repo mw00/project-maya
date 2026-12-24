@@ -12,6 +12,7 @@ ones run as without the gate: a test holds a long read open for exactly as long 
 instead of sizing it in sleeps.
 FAKE_MULTI_KEYS=<file>: every GEN's keys (the words between the max_new and the ids) are appended to the file, one line
 a request: a test reads what the server sent (slot=<n>, rid=<id>, ...).
+FAKE_MULTI_CTRL=<file>: every STOP / PAUSE line the server sends is appended to the file, one line each.
 
     serve/fake_multi_engine.py --serve <n>        (StrataEngine starts it as it starts `strata`)
 """
@@ -46,9 +47,13 @@ def reader():
         if f[0] == "QUIT":
             quit_.set()
             return
-        if f[0] == "STOP" and len(f) > 1:
-            with lock:
-                stops.add(int(f[1]))
+        if f[0] in ("STOP", "PAUSE") and len(f) > 1:
+            if os.environ.get("FAKE_MULTI_CTRL"):       # (what the server sent: a test reads it)
+                with open(os.environ["FAKE_MULTI_CTRL"], "a") as cf:
+                    cf.write(line.rstrip("\r\n") + "\n")
+            if f[1].isdigit():
+                with lock:
+                    stops.add(int(f[1]))
             continue
         if f[0] == "GEN":
             keys = dict(x.split("=", 1) for x in f[2:-1] if "=" in x)

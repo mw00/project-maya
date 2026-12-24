@@ -253,6 +253,34 @@ class Interleaved(unittest.TestCase):
         self.assertEqual(out["long"], [i + 1000 for i in range(500, 600)])
         self.assertEqual(self.engine._routes, {})
 
+    def test_a_stop_during_its_read_keeps_what_was_read(self):
+        # nothing yielded yet: the client went away while the prompt was being read.  The server asks the engine to
+        # PAUSE <rid> keep (the engine keeps the read so far with the conversation) instead of STOP (which drops it):
+        # the next request of that conversation goes on from where the read got to, not from token 0 again
+        d = tempfile.mkdtemp(prefix="maya-ctrl-")
+        ctrl = os.path.join(d, "ctrl.txt")
+        os.environ["FAKE_MULTI_INTERLEAVE"] = "20"
+        os.environ["FAKE_MULTI_CTRL"] = ctrl
+        try:
+            engine = StrataEngine(script_exe(FAKE), ["3"])
+        finally:
+            del os.environ["FAKE_MULTI_INTERLEAVE"]
+            os.environ.pop("FAKE_MULTI_CTRL", None)
+        try:
+            gen = engine.generate(list(range(3000)), 5, {}, threading.Event())   # 150 pieces of 20
+            for _ in range(3):
+                next(gen)                              # its GEN line is out, its read has begun
+            gen.close()                                # the client goes away mid-read
+            with open(ctrl, encoding="utf-8") as f:
+                sent = f.read().splitlines()
+            self.assertEqual(len(sent), 1, sent)
+            self.assertRegex(sent[0], r"^PAUSE \d+ keep$")
+            self.assertEqual(engine.last.get("finish"), "cancel")
+            self.assertEqual(engine.last.get("generated", 0), 0)
+            self.assertEqual(engine._routes, {})
+        finally:
+            engine.close()
+
     def test_prompts_arriving_during_a_read_queue_behind_it(self):
         out = {}
 

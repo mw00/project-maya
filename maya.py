@@ -8941,11 +8941,12 @@ def server_command(cfg_path: Path, a) -> tuple:
     ling = config_family(cfg) == "ling"                # (maya-ling too: --gguf, the file or its first shard)
     q4 = config_family(cfg) == "qwen4moe"              # (maya-qwen4moe too: --model, its GGUF read in place)
     nc = config_family(cfg) == "nemochonk"             # (maya-nemochonk too: --model, its GGUF read in place)
-    flag = (("--gguf" if metal else "--glm-pack") if config_family(cfg) == "glm" else "--model" if ik2 or q4 or nc else
+    gl = config_family(cfg) == "glimmer"              # (maya-glimmer too: --model, its GGUF read in place)
+    flag = (("--gguf" if metal else "--glm-pack") if config_family(cfg) == "glm" else "--model" if ik2 or q4 or nc or gl else
             "--gguf" if ling else "--pack")            # (maya-ds4 and maya-mm3: --pack)
     pack = Path(args[args.index(flag) + 1]) if flag in args[:-1] else None       # (Metal: the first GGUF file)
     for p, what in ((Path(cfg.get("exe", "")), "the engine"),
-                    (pack, "the model's GGUF file" if metal or ik2 or ling or q4 or nc else "the pack"),
+                    (pack, "the model's GGUF file" if metal or ik2 or ling or q4 or nc or gl else "the pack"),
                     (Path(cfg.get("tokenizer", "")) / "vocab.json", "the tokenizer")):
         if p is None or not p.exists():
             fail(f"{cfg_path.name}: {what} is missing ({p})", f"run {ME} --setup to repair it")
@@ -8966,7 +8967,7 @@ def server_command(cfg_path: Path, a) -> tuple:
         for s in shard_set(pack):
             if not s.exists():
                 fail(f"{cfg_path.name}: the model's file {s.name} is missing ({s.parent})", f"run {ME} --setup to repair it")
-    src = None if metal or ik2 or q4 else pack_source(pack)
+    src = None if metal or ik2 or q4 or gl else pack_source(pack)
     if src is not None and src != EXL3_GGUF and all(s.exists() for s in shard_set(pack.parent / src)):
         why = pack_stale(pack, shard_set(pack.parent / src))
         if why is not None:
@@ -9466,7 +9467,7 @@ def bench_exe(cfg: dict) -> Path:
     exe_for_target every build step uses, so this can't drift out of sync with either."""
     return exe_for_target({"deepseek": "maya-ds4", "minimax": "maya-mm3", "hy4": "maya-hy4",
                            "ik2": "maya-ik2", "ling": "maya-ling", "qwen4moe": "maya-qwen4moe",
-                           "nemochonk": "maya-nemochonk"}.get(config_family(cfg), "maya"))
+                           "nemochonk": "maya-nemochonk", "glimmer": "maya-glimmer"}.get(config_family(cfg), "maya"))
 
 
 
@@ -9513,6 +9514,11 @@ def bench_chat(family: str, tokenizer_dir: Path):
         except Exception:  # noqa: BLE001 - a template the server's renderer does not take: the same turns, written out
             return Q4S.thinking_off
         return lambda q: tpl.render([{"role": "user", "content": q}], enable_thinking=False)
+    if family == "glimmer":    # (Muse Glimmer: its template at the lowest effort, the answer's message opened - it
+        from serve.frontend import ChatTemplate   #  has no thinking off; the server renders thinking off as low)
+        path = Path(tokenizer_dir) / "chat_template.jinja"
+        tpl = ChatTemplate(path if path.exists() else ROOT / "tools" / "glimmer" / "chat_template.jinja")
+        return lambda q: tpl.render([{"role": "user", "content": q}], enable_thinking=False) + " to=user<|message|>"
     return "[gMASK]<sop><|user|>\n{}<|assistant|>\n</think>".format
 
 

@@ -516,9 +516,11 @@ function gpuLayers(g, eng) {
 }
 // the KV cache streams from RAM only beyond its VRAM window (DeepSeek's engine: a window as long as the context)
 const kvWindow = (eng, ctx) => (+eng.kv_resident > 0 && +eng.kv_resident < ctx ? +eng.kv_resident : 0);
-function gpuSegs(g, eng, restLabel = "CUDA and the rest") {
+// (maya-glimmer is a dense model: its VRAM lines have no expert pool - the pool row is not drawn for it)
+const denseEngine = (eng) => !!(eng && eng.engine_kind === "glimmer");
+export function gpuSegs(g, eng, restLabel = "CUDA and the rest") {
   const p = g.parts || {}, draft = eng.dflash ? "DFlash2" : +eng.mtp ? "MTP" : dsparkEngine(eng) ? "DSpark" : "";
-  return GPU_PARTS.filter((d) => (p[d.key] || 0) > 0 || d.key === "pool" || d.key === "kv")
+  return GPU_PARTS.filter((d) => (p[d.key] || 0) > 0 || (d.key === "pool" && !denseEngine(eng)) || d.key === "kv")
     .map((d) => ({key: d.key, bytes: p[d.key] || 0,
                   label: d.key === "drafter" && draft ? `Drafter (${draft})` : d.key === "rest" ? restLabel : d.label}))
     .concat([{key: "free", label: "Free", bytes: g.free || 0}]);
@@ -544,13 +546,13 @@ function gpuDetail(g, segs, m) {
   const inUse = live.state !== "idle" ? (live.prompt_tokens || 0) + (live.generated || 0)
               : last ? (last.prompt_tokens || 0) + (last.output_tokens || 0) : 0;
   const sub = {
-    weights: "attention, shared experts and the other dense tensors",
+    weights: denseEngine(eng) ? "attention, FFN and the other dense tensors" : "attention, shared experts and the other dense tensors",
     kv: (kvWindow(eng, ctx) ? `${ctxfmt(kvWindow(eng, ctx))} of ${ctxfmt(ctx)} positions here, the rest in RAM` : `${ctxfmt(ctx)} positions`) +
         (inUse ? ` · ${kfmt(inUse)} in use` : "") + (g.kv_ram ? ` · ${gb(g.kv_ram)} GB pinned in RAM` : ""),
-    act: "one token's working buffers",
+    act: denseEngine(eng) ? "llama.cpp's compute buffers: a prompt chunk and the drafts' verify batch" : "one token's working buffers",
     prompt: "a long prompt's chunks: their working buffers and the ring the CPU lane's experts stream through",
     tp: g.tp_n > 1 ? `the copies a group of ${g.tp_n} GPUs needs: the tensors each of them holds whole, and its layers' KV cache` : "",
-    drafter: [g.drafter ? `weights ${gb(g.drafter, 2)} GB` : "", g.window ? `verify window ${gb(g.window, 2)} GB` : ""].filter(Boolean).join(" · "),
+    drafter: [g.drafter ? `${denseEngine(eng) ? "weights and its KV cache" : "weights"} ${gb(g.drafter, 2)} GB` : "", g.window ? `verify window ${gb(g.window, 2)} GB` : ""].filter(Boolean).join(" · "),
     pool: [g.slots ? `${fmt(g.slots)} expert slots` : "", g.borrow ? `prompts borrow up to ${gb(g.borrow)} GB of it` : ""].filter(Boolean).join(" · "),
     helper: "separate helper expert pool; CPU backing available for fallback",
     vision: g.vision_lent ? "the pool's tail, while it encodes" : g.vision_own ? "the vision tower, in the engine's process" : "its own process",
@@ -610,6 +612,13 @@ function GpuMap({m}) {
   const lentNow = reading ? sum((g) => !g.vision_lent && g.borrow > 0 && (g.parts || {}).pool > 0 ? Math.min(g.borrow, g.parts.pool) : 0) : 0;
   const now = vis ? `The vision encoder has ${gb(vis.parts.vision || vis.lendable)} GB of ${one ? "the" : `${gpuLabel(vis)}'s`} expert pool while it encodes.`
             : lentNow ? `Reading a prompt: the expert pool${one ? " lends" : "s lend"} it up to ${gb(lentNow)} GB (hatched).` : "";
+  // weights held on the host: the token embedding table (always), and any layers the start left on the CPU
+  // (--gpu-layers / a card too small): those run from RAM, or from the model file's pages when RAM is short
+  const cpuL = +eng.cpu_layers || 0, hostGiB = (+eng.host_mib || 0) / 1024;
+  const gpuL = map.reduce((a, g) => a + (g.layers && g.layers[0] >= 0 ? Math.max(0, g.layers[1] - g.layers[0]) : 0), 0);
+  const hostNote = cpuL > 0
+    ? `${fmt(cpuL)} of ${fmt(cpuL + gpuL)} layers run on the CPU: ${gb(hostGiB)} GB of weights in RAM (read from the model file's pages when RAM is short).`
+    : hostGiB >= 0.2 ? `${gb(hostGiB)} GB of weights stay in system RAM: the token embedding table, one row looked up per token.` : "";
   // advice: memory the expert pool could have at the next start
   const complete = eng.expert_slots && eng.experts && eng.expert_slots >= eng.experts;
   const more = (g, b) => (g.slots && g.parts.pool ? Math.max(0, Math.floor(b / (g.parts.pool / g.slots))) : 0);
@@ -664,6 +673,7 @@ function GpuMap({m}) {
       })}
     </div>
     ${now ? html`<p class="card__note">${now}</p>` : null}
+    ${hostNote ? html`<p class="card__note">${hostNote}</p>` : null}
     ${advice ? html`<p class="card__note card__note--tip">${advice}</p>` : null}
     ${tip ? html`<div class="gputip" role="tooltip" style=${`left:${tip.x}px;top:${tip.y}px`}>${tip.text}</div>` : null}
   </section>`;
@@ -717,7 +727,7 @@ function Hardware({m, gpuEach}) {
               : [tbLabel, hw.gpu_pcie_rx_mb == null ? "" : `to GPU ${rate(hw.gpu_pcie_rx_mb)}` + (hw.gpu_pcie_gen && gen && hw.gpu_pcie_gen < gen ? ` · idle Gen${hw.gpu_pcie_gen}` : "")].filter(Boolean).join(" · ")],
     cpu: [hw.cpu == null ? null : fmt(hw.cpu), "%", st.threads ? `${st.cores ? `${st.cores} cores · ` : ""}${st.threads} threads` : ""],
     cputemp: [hw.cpu_temp == null ? null : fmt(hw.cpu_temp), "°C", hw.cpu_temp == null ? "no CPU sensor" : "the hottest sensor"],
-    ram: [hw.ram_used == null ? null : gb(hw.ram_used), hw.ram_total ? `/ ${gb(hw.ram_total, 0)} GB` : "GB", [ramUnifiedSub, eng.ram_gb ? `${fmt(+eng.ram_gb, 1)} GB pinned for experts` : ""].filter(Boolean).join(" · ")],
+    ram: [hw.ram_used == null ? null : gb(hw.ram_used), hw.ram_total ? `/ ${gb(hw.ram_total, 0)} GB` : "GB", [ramUnifiedSub, eng.ram_gb ? `${fmt(+eng.ram_gb, 1)} GB pinned for experts` : "", +eng.host_mib > 0 ? `${fmt(+eng.host_mib / 1024, 1)} GB of model weights in RAM` : ""].filter(Boolean).join(" · ")],
     disk: hw.disk_read_mb == null ? [null, "", st.psutil ? "" : "needs psutil (setup installs it)"]
       : [big ? fmt(hw.disk_read_mb / 1024, 2) : fmt(hw.disk_read_mb, hw.disk_read_mb < 10 ? 1 : 0), big ? "GB/s" : "MB/s",
          hw.disk_write_mb == null ? "" : `write ${fmt(hw.disk_write_mb, 1)} MB/s`],
