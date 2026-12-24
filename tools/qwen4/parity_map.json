@@ -115,6 +115,45 @@
    "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)"
   },
   {
+   "id": "q4-helper-cold",
+   "feature": "Opt-in Qwen4 cold expert helper with mutually measured GGUF identity and helper monitoring",
+   "covers": [
+    "setting:MAYA_Q4_RHELPER*"
+   ],
+   "status": "partial: wire v5 and execution contract v1; off by default; exact-FD fs-verity single GGUF, fused F32 routed experts, repeatable trunk-only cold execution, one device and sequence, drafting off and zero RAM tier; unsupported identity/execution fails closed on helper, soft local lead fallback unless strict; FITQ, external assets, separate gate/up, hot mode and same-generation reattachment refused; native GPU parity and throughput remain unqualified",
+   "qwen4moe": [
+    "--rhelper",
+    "--rhelper-serve",
+    "--rhelper-mode",
+    "env:MAYA_Q4_RHELPER",
+    "env:MAYA_Q4_RHELPER_SERVE",
+    "env:MAYA_Q4_RHELPER_MODE",
+    "env:MAYA_Q4_RHELPER_TIMEOUT_S",
+    "env:MAYA_Q4_RHELPER_STRICT",
+    "env:MAYA_Q4_RHELPER_JOB_TIMEOUT_MS",
+    "env:MAYA_Q4_RHELPER_VERITY",
+    "file:src/qwen4moe/q4_rhelper.h",
+    "file:src/qwen4moe/q4_rhelper_identity.h"
+   ],
+   "test": [
+    "tests/qwen4moe/test_rhelper_transport.cpp",
+    "tests/qwen4moe/test_rhelper_identity.cpp",
+    "tests/qwen4moe/test_rhelper_startup.cpp",
+    "tests/qwen4moe/test_verity.cpp",
+    "tests/qwen4moe/gpu/test_rhelper.cpp",
+    "tests/qwen4moe/gpu/test_rhelper_forward.cpp",
+    "tests/qwen4moe/gpu/test_rhelper_schedule.cpp",
+    "tests/qwen4moe/gpu/test_rhelper_status.cpp",
+    "tests/qwen4moe/cli/vision_device.cpp",
+    "serve/test_dashboard.py"
+   ],
+   "cuda": "host transport implemented; needs maintainer coverage (no hardware)",
+   "hip": "host transport implemented; source compatibility check only; needs maintainer coverage (no hardware)",
+   "sycl": "host transport implemented; Intel source-pass check only; needs maintainer coverage (no hardware)",
+   "os": "Linux: real fs-verity scratch fixtures, subprocess IPC and CPU-emulated whole-forward tests; other OSes: helper refused (host syntax/stub probes only)",
+   "tested_on": "Linux CPU and width-32 GPU-kernel emulation; independent helper exec, live attachment and nonzero remote lookups asserted on tiny measured GGUF; singleton engine-order reserve and scalar/vector scratch-floor regressions; no native GPU coverage"
+  },
+  {
    "id": "version-help",
    "feature": "--version and --help",
    "covers": [

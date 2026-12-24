@@ -956,6 +956,13 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
                   num((double) bi.experts_ram_bytes / k_gib, 2).c_str(),
                   num((double) bi.experts_file_bytes / k_gib, 2).c_str());
     }
+    if (bi.rh) {
+        // the cross-vendor helper's card (serve/web/monitor.js reads these before the first STAT arrives; the
+        // card's human name comes from the VRAM line's NVML join, so no spaces here)
+        constexpr double k_gib = (double) (1ull << 30);
+        l += strf(" helper=1 helper_experts=%llu helper_gb=%s helper_dead=%d",
+                  (unsigned long long) bi.rh_experts, num((double) bi.rh_bytes / k_gib, 2).c_str(), bi.rh_dead ? 1 : 0);
+    }
     if (opt.vision_proj) {
         // what the server needs to write a picture's tokens and its pixels' size (3.3, serve/qwen4moe_vision.py)
         l += strf(" vision_patch=%d vision_merge=%d vision_min_pixels=%d vision_max_pixels=%d vision_on=%s",
@@ -1582,10 +1589,11 @@ struct serve_session::impl {
         const uint64_t         dram  = c.ram_fetches >= c0_dec.ram_fetches ? c.ram_fetches - c0_dec.ram_fetches : 0;
         const uint64_t         ddsk  = c.disk_fetches >= c0_dec.disk_fetches ? c.disk_fetches - c0_dec.disk_fetches : 0;
         const uint64_t         dpro  = c.promotions >= c0_dec.promotions ? c.promotions - c0_dec.promotions : 0;
+        const uint64_t         drh   = c.rh_fetches >= c0_dec.rh_fetches ? c.rh_fetches - c0_dec.rh_fetches : 0;
         const double           inv   = n_gen > 0 ? 1.0 / (double) n_gen : 0.0;
         const double           hit   = dl > 0 ? (double) dh / (double) dl
                                               : (bi.experts_vram >= bi.experts_total ? 1.0 : 0.0);
-        return strf(" vram_hit=%s ram_fetch=%s disk=%s promo=%s vram_used=%llu vram_slots=%llu ram_used=%llu "
+        std::string s = strf(" vram_hit=%s ram_fetch=%s disk=%s promo=%s vram_used=%llu vram_slots=%llu ram_used=%llu "
                     "ram_slots=%llu vram_gb=%s ram_gb=%s disk_gb=%s",
                     num(hit, 4).c_str(), num((double) dram * inv, 2).c_str(), num((double) ddsk * inv, 2).c_str(),
                     num((double) dpro * inv, 2).c_str(), (unsigned long long) bi.experts_vram,
@@ -1593,6 +1601,12 @@ struct serve_session::impl {
                     (unsigned long long) bi.experts_ram, num((double) bi.experts_vram_bytes / k_gib, 2).c_str(),
                     num((double) bi.experts_ram_bytes / k_gib, 2).c_str(),
                     num((double) bi.experts_file_bytes / k_gib, 2).c_str());
+        if (bi.rh) {
+            // the helper's share of the steps' expert picks (serve/web/monitor.js TIER_SETS.qwen4moe)
+            s += strf(" helper_fetch=%s helper_dead=%d",
+                      num((double) drh * inv, 2).c_str(), bi.rh_dead ? 1 : 0);
+        }
+        return s;
     }
 
     static std::pair<uint64_t, uint64_t> done_hits_lookups(const backend_counters & c0,
@@ -2900,10 +2914,17 @@ int serve_session::run() {
                                  : bi.name == "metal" ? "Metal"
                                                       : "CUDA";
         for (const backend_vram & v : bi.vram) {
-            P.say(strf("%s%d VRAM before the expert pool: total %s GB, weights %s GB, state/KV (%lld ctx) %s GB",
-                       tag, v.dev, num((double) v.total / k_gib, 2).c_str(),
-                       num((double) (v.weights + v.drafter) / k_gib, 2).c_str(), (long long) v.ctx,
-                       num((double) v.kv / k_gib, 2).c_str()));
+            if (v.dev >= bi.gpus && v.pool > 0 && v.weights == 0) {
+                // the remote helper's card: it holds no dense weights, only the lead's complement of experts
+                P.say(strf("%s%d VRAM the remote helper's expert pool: total %s GB, experts %s GB (%llu experts)",
+                           tag, v.dev, num((double) v.total / k_gib, 2).c_str(),
+                           num((double) v.pool / k_gib, 2).c_str(), (unsigned long long) v.slots));
+            } else {
+                P.say(strf("%s%d VRAM before the expert pool: total %s GB, weights %s GB, state/KV (%lld ctx) %s GB",
+                           tag, v.dev, num((double) v.total / k_gib, 2).c_str(),
+                           num((double) (v.weights + v.drafter) / k_gib, 2).c_str(), (long long) v.ctx,
+                           num((double) v.kv / k_gib, 2).c_str()));
+            }
             s += strf("VRAM dev=%d pci=%s%s total=%llu free=%llu weights=%llu kv=%llu kv_ram=%llu act=%llu "
                       "drafter=%llu window=0 pool=%llu tail=0 borrow=0 vision=0 slots=%llu layers=%d-%d ctx=%lld\n",
                       v.dev, v.pci.empty() ? "-" : v.pci.c_str(), v.integrated ? " integrated=1" : "",

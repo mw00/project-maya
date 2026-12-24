@@ -641,6 +641,20 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         }
     }
 
+    if (opt.experts_only) {
+        // The helper's serve computes nothing but the routed experts' jobs: demote every non-expert MATRIX to the
+        // host tier so it stays an mmap view (never uploaded, never read) and the device budget carries the
+        // complement instead of dense weights the serve would never use. The accounting below skips host-kind
+        // tensors, so head_bytes and the per-layer fixed needs become zero without further special cases. The
+        // small vec tensors (norms, conv1d) stay on the device: the view builder looks uploaded vecs up by host
+        // pointer, and the serve's job kernels never read them anyway.
+        for (q4w_tensor & e : p.tensors) {
+            if (!e.experts && e.kind == q4w_kind::raw) {
+                e.kind = q4w_kind::host;
+            }
+        }
+    }
+
     // ---- placement: layer ranges (6.1), then the routed experts' tiers (6.2)
     const int n_dev = p.n_dev;
     p.head_dev      = n_dev - 1;

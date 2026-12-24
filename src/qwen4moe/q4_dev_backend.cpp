@@ -23,6 +23,8 @@
 
 #include "gpu/q4a_attn.h"
 #include "gpu/q4a_head.h"
+#include "gpu/q4a_moe.h"
+#include "gpu/q4a_norm.h"
 #include "q4_ablate_capture.h"
 #include "q4_cal.h"
 #include "q4_fitq_scratch.h"
@@ -36,6 +38,7 @@
 #include "q4_model.h"
 #include "q4_kv_state.h"
 #include "q4_mixed_history.h"
+#include "q4_rhelper.h"
 #include "q4_threads.h"
 
 #include <algorithm>
@@ -410,7 +413,22 @@ class dev_backend final : public q4::backend {
         fb_->set_fast(false);
         fb_->set_kernels2(false);
 
-        const q4_mem_knobs        knobs = q4_mem_knobs_env();
+        const q4_mem_knobs        knobs_env = q4_mem_knobs_env();
+        q4_mem_knobs              knobs     = knobs_env;
+        if (opt.experts_ram_pct >= 0) {
+            knobs.experts_ram_pct = opt.experts_ram_pct;
+        }
+        if (opt.experts_vram_pct >= 0) {
+            knobs.experts_vram_pct = opt.experts_vram_pct;
+        }
+        if (!opt.rhelper_serve.empty() || !opt.expert_hot.empty()) {
+            // the helper itself runs with no RAM expert tier: it holds the lead's complement and nothing else,
+            // and a RAM tier there would only pin experts the lead never asks it for. (The factory clears
+            // rhelper_serve before place() runs, so the serve also identifies itself by its expert_hot order.)
+            // The LEAD may keep a RAM tier (MAYA_Q4_GPU_EXPERTS_RAM): its pinned-RAM experts count as lead-owned
+            // in the published mask, so they neither grow the helper's complement nor lie about residency.
+            knobs.experts_ram_pct = 0;
+        }
         const q4::os::memory_info mi    = q4::os::query_memory();
         uint64_t                  min_avail = UINT64_MAX;
         for (int d = 0; d < n_dev_; ++d) {
@@ -472,6 +490,29 @@ class dev_backend final : public q4::backend {
                 rec.set("chunk", std::to_string(Tc_));
                 std::string warn;
                 q4::cal_put(opt.cal_file, rec, &warn, gpu_key);
+            }
+        }
+        // Cross-vendor two-GPU remote helper (lead side, q4_rhelper.h): the shared region is opened here, before
+        // the memory plan, so the helper can attach while the weights upload. Cold mode: the plan runs with no
+        // RAM expert tier (the knobs above), every routed expert outside this card's VRAM belongs to the helper,
+        // and the drive tier keeps them only for the failover of a dead helper.
+        if (!opt.rhelper.empty()) {
+            if (opt.rhelper_mode != 0) {
+                throw error("GPU backend: --rhelper-mode hot is not built (the cross-vendor helper runs cold mode)");
+            }
+            if (n_dev_ != 1) {
+                throw error("GPU backend: the remote helper currently serves a single-GPU lead only");
+            }
+            if (hp.n_expert_used.empty() || hp.n_expert_used[0] < 1) {
+                throw error("GPU backend: the model has no routed experts for a remote helper");
+            }
+            rh_.reset(new q4::Q4RhRegion());
+            std::string rh_err;
+            const auto identity = q4::q4_rh_identity(m, opt);
+            if (!rh_->open_lead(opt.rhelper, hp.n_layer, hp.n_expert, hp.n_embd, (uint32_t) hp.n_expert_used[0],
+                                (uint32_t) Tc_, opt.mtp ? 1u : 0u, q4::Q4_RH_MODE_COLD, rh_err, &identity)) {
+                rh_.reset();
+                throw error("GPU backend: " + rh_err);
             }
         }
         n_s_     = opt.n_seq_max;
@@ -811,7 +852,31 @@ class dev_backend final : public q4::backend {
                     }
                 }
             }
-        }
+            if (rh_active_ && rh_ != nullptr && rh_->hdr != nullptr) {
+                // the Monitor's map: the helper's card joins the lead's in the VRAM lines (dev >= the lead's device
+                // count marks it), and INFO's helper keys carry the same facts for the tiers card before the first
+                // STAT. The complement's bytes are THIS plan's file tier (the serve's own file tier also holds
+                // experts it never serves, so its figure would overstate the pool). This runs after the handshake.
+                info_.rh          = true;
+                info_.rh_desc     = rh_->hdr->helper_desc;
+                info_.rh_pci      = rh_->hdr->helper_pci;
+                info_.rh_experts  = rh_remote_;
+                info_.rh_bytes    = plan_.file_bytes;
+                info_.rh_total    = rh_->hdr->helper_vram_total;
+                info_.rh_free     = rh_->hdr->helper_vram_free;
+                q4::backend_vram  hv;
+                hv.dev        = n_dev_;
+                hv.pci        = info_.rh_pci;
+                hv.total      = info_.rh_total;
+                hv.free       = info_.rh_free;
+                hv.pool       = info_.rh_bytes;
+                hv.slots      = rh_remote_;
+                hv.layer_a    = 0;
+                hv.layer_b    = (int32_t) hp.n_layer;
+                hv.ctx        = 0;
+                info_.vram.push_back(hv);
+            }
+            }
         info_.embd_input         = true;
         info_.mtp                = mtp_;
         info_.verify_window      = win_cap_;
@@ -889,6 +954,121 @@ class dev_backend final : public q4::backend {
         }
     }
 
+    // The lead's side of the rhelper handshake (q4_rhelper.h): publish which routed experts this card holds in
+    // VRAM (cold mode: the helper loads the complement), wait for the helper to answer, and check that it holds
+    // exactly the complement — a helper with a different set would leave some picks on no GPU at all.
+    void rhelper_lead_publish() {
+        q4::Q4RhRegion &    rh = *rh_;
+        const q4::hparams & hp = m_.hp();
+        (void) hp;
+        const uint32_t total_layers = rh.cfg.total_layers();
+        if (plan_.n_planned < total_layers) {
+            throw error("GPU backend: the remote helper expects more layers than the lead plans (the MTP block?)");
+        }
+        uint64_t remote = 0;
+        for (uint32_t il = 0; il < total_layers; ++il) {
+            for (uint32_t e = 0; e < rh.cfg.n_exp; ++e) {
+                const size_t  x        = (size_t) il * (size_t) rh.cfg.n_exp + (size_t) e;
+                // the helper serves only what this lead cannot compute locally: VRAM-resident experts and
+                // RAM-tier experts (the lead reads those from pinned memory, and the union stays truthful if
+                // the swap machinery later moves one between VRAM and RAM). File-tier experts are the helper's.
+                const q4w_tier tier      = tiers_->tier((int) il, (int64_t) e);
+                const uint8_t  in_lead   = tier != q4w_tier::file ? 1u : 0u;
+                rh.lead_vram_mask[x]     = in_lead;
+                rh.expert_order[x]       = (uint16_t) e;  // (cold mode takes the whole complement; the order is unused)
+                remote += in_lead == 0u ? 1u : 0u;
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+        rh.hdr->bits_ready.store(1u, std::memory_order_release);
+        {
+            uint64_t ones = 0;
+            for (size_t x = 0; x < (size_t) total_layers * rh.cfg.n_exp; ++x) {
+                ones += rh.lead_vram_mask[x] != 0u ? 1u : 0u;
+            }
+            std::fprintf(stderr,
+                         "maya-qwen4moe: rhelper lead %s: tiers vram %llu ram %llu file %llu, mask ones %llu of %u\n",
+                         rh.name.c_str(), (unsigned long long) tiers_->n_vram(),
+                         (unsigned long long) tiers_->n_ram(), (unsigned long long) tiers_->n_file(),
+                         (unsigned long long) ones, total_layers * rh.cfg.n_exp);
+        }
+        if (remote == 0) {
+            // every routed expert fits this card: the dispatch stays dormant (the helper waits for jobs that
+            // never come and leaves on the lead's quit)
+            std::fprintf(stderr, "maya-qwen4moe: remote helper %s: every routed expert is in the lead's VRAM, "
+                                 "the dispatch stays idle\n", rh.name.c_str());
+            rh.hdr->quit.store(1, std::memory_order_release); // no helper allocation is needed
+            return;
+        }
+        int timeout_s = 900;
+        if (const char * te = std::getenv("MAYA_Q4_RHELPER_TIMEOUT_S"); te != nullptr && *te != '\0') {
+            const int v = std::atoi(te);
+            if (v >= 1 && v <= 3600) {
+                timeout_s = v;
+            }
+        }
+        // The handshake, soft by default: a helper that cannot attach (absent, still loading past the timeout, or
+        // refusing the complement) leaves this lead running its own drive tier — exactly the no-helper path —
+        // with a loud warning. MAYA_Q4_RHELPER_STRICT=1 turns every attach failure into a start failure instead.
+        const bool strict = []() {
+            const char * e = std::getenv("MAYA_Q4_RHELPER_STRICT");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        const auto attach_fail = [&](const std::string & why) {
+            if (strict) {
+                throw error("GPU backend: the remote helper did not attach: " + why);
+            }
+            std::fprintf(stderr, "maya-qwen4moe: WARNING - remote helper %s: %s; running without it (the drive "
+                                 "tier serves the experts outside this card's VRAM)\n",
+                         rh.name.c_str(), why.c_str());
+            rh_.reset();
+        };
+        const auto t0 = std::chrono::steady_clock::now();
+        while (rh.hdr->helper_ready.load(std::memory_order_acquire) == 0u) {
+            std::string identity_error;
+            if (rh.hdr->identity_ready.load(std::memory_order_acquire) &&
+                !q4::q4_rh_accept_identity(rh, identity_error)) {
+                attach_fail(identity_error);
+                return;
+            }
+            if (rh.hdr->dead.load(std::memory_order_acquire) != 0u) {
+                attach_fail("the helper refused the complement or died before answering");
+                return;
+            }
+            if (std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count() >=
+                timeout_s) {
+                attach_fail("no answer within " + std::to_string(timeout_s) + " s (start it with --rhelper-serve " +
+                            rh.name + ")");
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        if (!rh.hdr->identity_accepted.load(std::memory_order_acquire)) {
+            attach_fail("helper identity was not mutually accepted");
+            return;
+        }
+        for (uint32_t il = 0; il < total_layers; ++il) {
+            for (uint32_t e = 0; e < rh.cfg.n_exp; ++e) {
+                const size_t  x    = (size_t) il * (size_t) rh.cfg.n_exp + (size_t) e;
+                const uint8_t want = rh.lead_vram_mask[x] != 0u ? 0u : 1u;
+                if (rh.helper_mask[x] != want) {
+                    attach_fail("the helper holds a different expert set than the lead's complement (cold mode "
+                                "needs every expert outside the lead's VRAM on the helper); free VRAM on the "
+                                "helper or shift the split with MAYA_Q4_GPU_EXPERTS_VRAM");
+                    return;
+                }
+            }
+        }
+        rh_active_ = true;
+        rh_remote_ = remote;
+        rh.hdr->lead_ready.store(1u, std::memory_order_release);
+        std::fprintf(stderr, "maya-qwen4moe: remote helper %s attached: %s, %llu of %llu routed experts "
+                             "(%.2f GiB) serve the lead's complement\n",
+                     rh.name.c_str(), rh.hdr->helper_desc, (unsigned long long) remote,
+                     (unsigned long long) (uint64_t) total_layers * rh.cfg.n_exp,
+                     (double) plan_.file_bytes / (double) (1ull << 30));
+    }
+
     ~dev_backend() override {
         // MAYA_Q4_GPU_RAM_EXPERTS_STATS=1: what the host's side of the RAM-held experts cost, one line at the end
         if (const char * e = std::getenv("MAYA_Q4_GPU_RAM_EXPERTS_STATS"); e != nullptr && std::atoi(e) != 0) {
@@ -911,6 +1091,10 @@ class dev_backend final : public q4::backend {
                                      "draft steps %c\n", sides.c_str(), lane_side_[1][1] ? '1' : '0');
             }
             use_line("at the end");
+        }
+        if (rh_ && rh_->hdr != nullptr) {
+            // the helper (if any) leaves its serve loop on this and exits cleanly
+            rh_->hdr->quit.store(1u, std::memory_order_release);
         }
         free_all();
     }
@@ -981,7 +1165,16 @@ class dev_backend final : public q4::backend {
         }
     }
 
-    const q4::backend_info & info() const override { return info_; }
+    const q4::backend_info & info() const override {
+        // The terminal state is attachment lifetime, never a resettable counter.
+        if (info_.rh && !info_.rh_dead) {
+            info_.rh_dead = rh_ && rh_->hdr &&
+                            (rh_->hdr->dead.load(std::memory_order_acquire) != 0u ||
+                             rh_->hdr->quit.load(std::memory_order_acquire) != 0u);
+            for (const dev_part & pt : parts_) info_.rh_dead = info_.rh_dead || pt.f.rh_dead;
+        }
+        return info_;
+    }
 
     q4::backend_memory memory() const override {
         q4::backend_memory b;
@@ -1052,6 +1245,10 @@ class dev_backend final : public q4::backend {
         c.ram_fetches     = rf;
         c.disk_fetches    = tiers_->file_reads();
         c.promotions      = tiers_->swaps();
+        if (rh_ != nullptr && rh_active_ && rh_->hdr != nullptr) {
+            c.rh_fetches = rh_->hdr->helper_pick_hits.load(std::memory_order_relaxed);
+            c.rh_lookups = rh_->hdr->helper_pick_seen.load(std::memory_order_relaxed);
+        }
         return c;
     }
 
@@ -2361,6 +2558,309 @@ class dev_backend final : public q4::backend {
         return (int32_t) out.size();
     }
 
+    // The helper side of the cross-vendor remote helper (q4_rhelper.h, cold mode). This card holds exactly the
+    // complement of the lead's VRAM experts (checked against the mask the lead published); the loop serves one
+    // MoE job at a time until the lead quits. A job is one layer's picks: the tokens' FFN rows, the whole
+    // [T][k0] selection and weights in the job's shm slot. The pairs whose expert is not on this card are
+    // skipped by the kernels (their table entries are null); the per-token weighted sums of the held ones go
+    // back into the slot's output buffer, and the lead adds them into its own MoE output. Returns when the
+    // lead quits; throws (after marking the region dead) on a malformed job or a compute failure.
+    void rhelper_serve_loop(q4::Q4RhRegion & rh) {
+        dev_part &          pt = parts_[0];
+        const q4::hparams & hp = m_.hp();
+        const int64_t       E  = hp.n_embd;
+        const int64_t       k0 = hp.n_expert_used.empty() ? 1 : hp.n_expert_used[0];
+        const int64_t       ne = hp.n_expert;
+        const uint32_t      total_layers = rh.cfg.total_layers();
+        if ((uint32_t) Tc_ < rh.cfg.max_T) {
+            throw error("rhelper-serve: the workspace chunk is smaller than the lead's (--rhelper-serve needs "
+                        "--prefill-chunk of at least the lead's chunk)");
+        }
+        if (plan_.n_planned < total_layers || (size_t) total_layers > plan_.dev.layers.size()) {
+            throw error("rhelper-serve: the lead plans layers this helper did not plan (the MTP block?)");
+        }
+        // this card must hold every expert of the lead's complement (cold mode), and only those: an expert the
+        uint64_t remote_wanted = 0;
+        for (size_t x = 0; x < (size_t) total_layers * (size_t) ne; ++x) {
+            remote_wanted += rh.lead_vram_mask[x] == 0u ? 1u : 0u;
+        }
+        // lead itself holds must not be computed here, or its contribution would be summed twice. The plan
+        // fills VRAM by hot order, so it may have pulled lead-owned experts in beside the complement whenever
+        // the budget allowed — their table entries are zeroed here (the bytes stay, the kernels skip them) and
+        // the effective held set below is what the handshake publishes.
+        std::fprintf(stderr,
+                     "maya-qwen4moe: rhelper-serve %s: plan: n_planned %u, experts vram %llu ram %llu file %llu, "
+                     "dev vram %.2f GiB, card free %.2f of %.2f GiB\n",
+                     rh.name.c_str(), plan_.n_planned, (unsigned long long) tiers_->n_vram(),
+                     (unsigned long long) tiers_->n_ram(), (unsigned long long) tiers_->n_file(),
+                     (double) plan_.dev_bytes[0] / (double) (1ull << 30),
+                     (double) pt.di.mem_free / (double) (1ull << 30),
+                     (double) pt.di.mem_total / (double) (1ull << 30));
+        // Publish this card's expert capacity as a hint for the lead's NEXT plan (the lead plans before the
+        // handshake, so it cannot know this card's room in the same generation): the achieved device bytes are
+        // what this plan filled, which estimates room for a complement of similar experts. A stale hint can
+        // cause refusal; the lead falls back unless strict, and a later generation publishes a new hint.
+        // An explicit lead RAM limit can still leave a complement larger than this capacity.
+        {
+            std::string cap_path = std::string("/dev/shm/") + rh.name + ".capacity";
+            std::FILE * capf     = std::fopen(cap_path.c_str(), "w");
+            if (capf != nullptr) {
+                std::fprintf(capf, "%llu\n", (unsigned long long) plan_.dev_bytes[0]);
+                std::fclose(capf);
+            }
+        }
+        uint64_t held = 0;
+        for (uint32_t il = 0; il < total_layers; ++il) {
+            const q4w_layer & L = plan_.dev.layers[(size_t) il];
+            for (int64_t e = 0; e < ne; ++e) {
+                const size_t x    = (size_t) il * (size_t) ne + (size_t) e;
+                const bool   want = rh.lead_vram_mask[x] == 0u;
+                const bool   in_v = tiers_ != nullptr && tiers_->tier((int) il, e) == q4w_tier::vram;
+                if (want && !in_v) {
+                    // the complement does not fit this card: mark the region dead (the lead's handshake ends at
+                    // once and it runs its own drive tier) and park until the lead quits — a restart would only
+                    // re-load the model to refuse again, and an exited helper would leave the next lead waiting
+                    rh.hdr->dead.store(1u, std::memory_order_release);
+                    std::fprintf(stderr,
+                                 "maya-qwen4moe: rhelper-serve %s: the lead's complement does not fit this card "
+                                 "(%llu experts wanted; expert %d of layer %d is the first miss). Serving "
+                                 "nothing; parked until the lead quits. Free this card's VRAM or shift the split "
+                                 "with MAYA_Q4_GPU_EXPERTS_VRAM on the lead.\n",
+                                 rh.name.c_str(), (unsigned long long) remote_wanted, (int) e, (int) il);
+                    // Park until the lead quits — but also escape when the region object is gone (st_nlink
+                    // 0): a restarted lead takes the name over by unlinking the stale object, so the next
+                    // lead generation needs this process to exit and be restarted to serve the new region.
+                    while (rh.hdr->quit.load(std::memory_order_acquire) == 0u) {
+                        if (rh.generation_replaced()) {
+                            break;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                    }
+                    return;
+                }
+                if (!want && in_v) {
+                    if (L.gate_up_exps.experts == nullptr || L.down_exps.experts == nullptr) {
+                        throw error("rhelper-serve: layer " + std::to_string(il) + " has resident experts but no "
+                                    "device table (the plan is inconsistent)");
+                    }
+                    ops_->fill(pt.L, const_cast<void *>(static_cast<const void *>(L.gate_up_exps.experts + e)), 0,
+                               sizeof(const uint8_t *));
+                    ops_->fill(pt.L, const_cast<void *>(static_cast<const void *>(L.down_exps.experts + e)), 0,
+                               sizeof(const uint8_t *));
+                }
+                rh.helper_mask[x] = want ? 1u : 0u;
+                held += want ? 1u : 0u;
+            }
+        }
+        ops_->sync(pt.L);
+        // the workspace: the job's inputs and the expert passes' buffers (owned here; freed with the process)
+        int64_t nff_max = 1;
+        for (uint32_t il = 0; il < total_layers && (size_t) il < hp.n_ff_exp.size(); ++il) {
+            nff_max = std::max<int64_t>(nff_max, hp.n_ff_exp[il]);
+        }
+        const uint64_t bf = sizeof(float);
+        struct scratch {
+            void *  p = nullptr;
+            uint64_t bytes = 0;
+        };
+        std::vector<scratch> keep;
+        auto take_dev = [&](uint64_t bytes, const char * what) -> uint8_t * {
+            void * p = ops_->alloc(pt.dev, (size_t) bytes, q4_mem::device);
+            if (p == nullptr) {
+                throw error(std::string("rhelper-serve: the helper's card has no room for ") + what);
+            }
+            keep.push_back({p, bytes});
+            return static_cast<uint8_t *>(p);
+        };
+        float * cur = reinterpret_cast<float *>(take_dev((uint64_t) Tc_ * (uint64_t) E * bf, "the job's inputs"));
+        float * act = reinterpret_cast<float *>(
+            take_dev((uint64_t) Tc_ * (uint64_t) k0 * (uint64_t) (2 * nff_max) * bf, "the experts' gate/up rows"));
+        float * lane = reinterpret_cast<float *>(
+            take_dev((uint64_t) Tc_ * (uint64_t) k0 * (uint64_t) E * bf, "the down rows"));
+        float * sums = reinterpret_cast<float *>(take_dev((uint64_t) Tc_ * (uint64_t) E * bf, "the sums"));
+        float * shz  = reinterpret_cast<float *>(take_dev((uint64_t) Tc_ * (uint64_t) E * bf, "the zero shared rows"));
+        void *  null_tab = take_dev((uint64_t) ne * sizeof(const uint8_t *), "the null expert table");
+        int32_t * counts_i = reinterpret_cast<int32_t *>(take_dev((uint64_t) ne * sizeof(int32_t), "the counts"));
+        const int32_t ntile_cap = q4a_moe_tile_cap((int32_t) Tc_, (int32_t) k0, (int32_t) ne);
+        int32_t * tiles_i = reinterpret_cast<int32_t *>(
+            take_dev((uint64_t) 3 * (uint64_t) ntile_cap * sizeof(int32_t), "the tiles"));
+        int32_t * bucket_i = reinterpret_cast<int32_t *>(
+            take_dev((uint64_t) Tc_ * (uint64_t) k0 * sizeof(int32_t), "the slot lists"));
+        int32_t * invb_i = reinterpret_cast<int32_t *>(
+            take_dev((uint64_t) Tc_ * (uint64_t) k0 * sizeof(int32_t), "the inverse slot lists"));
+        ops_->fill(pt.L, shz, 0, (size_t) ((uint64_t) Tc_ * (uint64_t) E) * bf);
+        ops_->fill(pt.L, null_tab, 0, (size_t) ((uint64_t) ne * sizeof(const uint8_t *)));
+        ops_->sync(pt.L);
+        // publish this card's state and answer the lead
+        rh.hdr->helper_vram_total  = pt.di.mem_total;
+        rh.hdr->helper_vram_free   = pt.di.mem_free;
+        rh.hdr->helper_vram_bytes  = plan_.file_bytes;  // the complement's expert bytes: the lead's Monitor reads it
+        rh.hdr->helper_exps_held   = held;
+        rh.hdr->helper_integrated  = pt.di.integrated ? 1u : 0u;
+        std::snprintf(rh.hdr->helper_pci, sizeof(rh.hdr->helper_pci), "%s", pt.di.pci.c_str());
+        std::snprintf(rh.hdr->helper_desc, sizeof(rh.hdr->helper_desc), "%s (%s)",
+                      pt.di.backend.c_str(), pt.di.name.c_str());
+        std::atomic_thread_fence(std::memory_order_release);
+        rh.hdr->helper_ready.store(1u, std::memory_order_release);
+        // the fast grouped pass asks the backend for its prompt-fast state (the lead's run() sets it per step)
+        fb_->set_prompt_fast(true);
+        uint64_t next_seq = 1;
+        for (;;) {
+            uint32_t wspins = 0u;
+            while (rh.hdr->job_seq.load(std::memory_order_acquire) < next_seq) {
+                if (rh.hdr->quit.load(std::memory_order_acquire) != 0u) {
+                    return;  // the lead is shutting down
+                }
+                if ((++wspins & 1023u) == 0u) {
+                    if (rh.generation_replaced()) return; // the original lead was killed; drop this GPU allocation
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                } else {
+                    q4::q4_rh_cpu_relax();
+                }
+            }
+            const uint64_t obs   = rh.hdr->job_seq.load(std::memory_order_acquire);
+            const size_t   jslot = (size_t) ((next_seq - 1ull) & (q4::kQ4RhJobSlots - 1ull));
+            const q4::Q4RhJob job = rh.jobs[jslot];
+            std::string jerr;
+            if (!q4::q4_rh_validate_job(rh.cfg, job, next_seq, obs, jerr) ||
+                !q4::q4_rh_validate_router_ids(rh.slot_ids[job.data_slot], job.T, rh.cfg.k, rh.cfg.n_exp, jerr)) {
+                rh.hdr->dead.store(1u, std::memory_order_release);
+                throw error("rhelper-serve: " + jerr);
+            }
+            if ((job.flags & q4::kQ4RhFlagPromote) != 0u) {
+                rh.hdr->dead.store(1u, std::memory_order_release);
+                throw error("rhelper-serve: a promote command reached a cold-mode helper");
+            }
+            const int32_t  il = job.layer_idx;
+            const int64_t  Tj = job.T;
+            const uint32_t ds = job.data_slot;
+            uint64_t       pick_hits = 0;
+            const int32_t * ids = rh.slot_ids[ds];
+            for (int64_t p = 0; p < Tj * k0; ++p) {
+                const int32_t eid = ids[p];
+                if (eid >= 0 && (uint32_t) eid < (uint32_t) ne &&
+                    rh.helper_mask[(size_t) il * (size_t) ne + (size_t) eid] != 0u) {
+                    ++pick_hits;
+                }
+            }
+            const bool any_hit = pick_hits != 0;
+            if (!any_hit) {
+                std::memset(rh.slot_out[ds], 0, (size_t) ((uint64_t) Tj * (uint64_t) E) * bf);
+                rh.jobs[jslot].flags |= q4::kQ4RhFlagZeroOut;
+                rh.hdr->helper_pick_seen.fetch_add((uint64_t) Tj * (uint64_t) k0, std::memory_order_release);
+                rh.hdr->done_seq.store(next_seq, std::memory_order_release);
+                ++next_seq;
+                continue;
+            }
+            ops_->copy(pt.L, cur, rh.slot_lat[ds], (size_t) ((uint64_t) Tj * (uint64_t) E) * bf);
+            ops_->copy(pt.L, pt.f.dev_i32, rh.slot_ids[ds], (size_t) ((uint64_t) Tj * (uint64_t) k0) * sizeof(int32_t));
+            ops_->copy(pt.L, pt.f.dev_f32, rh.slot_wts[ds], (size_t) ((uint64_t) Tj * (uint64_t) k0) * bf);
+            q4a_moe e{};
+            {
+                const q4w_layer & L = plan_.dev.layers[(size_t) il];
+                e.gate_up = L.gate_up_exps;
+                e.down    = L.down_exps;
+                e.cur     = cur;
+                e.ldx     = (int32_t) E;
+                e.T       = (int32_t) Tj;
+                e.sel     = pt.f.dev_i32;
+                e.lsel    = (int32_t) k0;
+                e.k0      = (int32_t) k0;
+                e.k_il    = (int32_t) k0;
+                e.wts     = pt.f.dev_f32;
+                e.lwt     = (int32_t) k0;
+                e.act     = act;
+                e.lda     = (int32_t) (2 * L.n_ff);
+                e.lane    = lane;
+                e.ldlane  = (int32_t) E;
+                e.sh      = shz;
+                e.ldh     = (int32_t) E;
+                e.out     = sums;
+                e.ldo     = (int32_t) E;
+                e.n_ff    = L.n_ff;
+                e.n_embd  = (int32_t) E;
+                e.n_expert = (int32_t) ne;
+            }
+            if (Tj > 8) {
+                // the chunk's grouped pass (4.7): the slots bucketed by expert, one grouped GEMM of the gate/up
+                // rows, the swiglu, one grouped GEMM of the down rows into the lane buffer; the tiles of experts
+                // not on this card are skipped by their null table entries
+                e.counts     = counts_i;
+                e.tiles      = tiles_i;
+                e.bucket     = bucket_i;
+                e.inv_bucket = invb_i;
+                e.n_tiles    = ntile_cap;
+                e.zero_counts = 1;
+                ops_->moe_count(pt.L, e);
+                ops_->moe_scan(pt.L, e);
+                ops_->moe_fill(pt.L, e);
+                if (!q4_dev_moe_pf_up(*ops_, pt.L, e)) {
+                    // Bucket entries address expert slots, not token rows. Expand the token inputs
+                    // into slot order first; the grouped GEMM can then gather its bucket indices.
+                    for (int64_t t = 0; t < Tj; ++t) {
+                        for (int64_t j = 0; j < k0; ++j) {
+                            ops_->copy(pt.L, lane + (t * k0 + j) * E, cur + t * E, (size_t) E * sizeof(float));
+                        }
+                    }
+                    q4a_mm a{};
+                    a.w       = e.gate_up;
+                    a.x       = lane;
+                    a.ldx     = (int32_t) E;
+                    a.y       = act;
+                    a.ldy     = (int32_t) (2 * e.n_ff);
+                    a.T       = (int32_t) (Tj * k0);
+                    a.cols    = bucket_i;
+                    a.tiles   = tiles_i;
+                    a.n_tiles = ntile_cap;
+                    ops_->mm(pt.L, a);
+                    q4a_elem sw{};
+                    sw.op   = q4_elem_swiglu;
+                    sw.a    = act;
+                    sw.lda  = (int32_t) (2 * e.n_ff);
+                    sw.b    = act + e.n_ff;
+                    sw.ldb  = (int32_t) (2 * e.n_ff);
+                    sw.y    = act;
+                    sw.ldy  = (int32_t) (2 * e.n_ff);
+                    sw.rows = Tj * k0;
+                    sw.n    = e.n_ff;
+                    ops_->elem(pt.L, sw);
+                }
+                // the pairs of experts not on this card must contribute nothing: their down rows stay zero
+                ops_->fill(pt.L, lane, 0, (size_t) ((uint64_t) Tj * (uint64_t) k0 * (uint64_t) E) * bf);
+                q4a_mm d{};
+                d.w       = e.down;
+                d.x       = act;
+                d.ldx     = (int32_t) (2 * e.n_ff);
+                d.y       = lane;
+                d.ldy     = (int32_t) E;
+                d.T       = (int32_t) (Tj * k0);
+                d.cols    = bucket_i;
+                d.tiles   = tiles_i;
+                d.n_tiles = ntile_cap;
+                ops_->mm(pt.L, d);
+                // the sums: a canonical down pass over a table with no expert on it takes every slot's row from
+                // the lane buffer and adds the (zero) shared rows: sums[t] = sum_j wts[t][j] * lane[t*k0+j]
+                q4a_moe ec = e;
+                ec.down.experts = static_cast<const uint8_t * const *>(null_tab);
+                ec.counts = nullptr;
+                ec.tiles = nullptr;
+                ec.bucket = nullptr;
+                ec.inv_bucket = nullptr;
+                ops_->moe_down(pt.L, ec);
+            } else {
+                // a decode job runs the per-slot pass: the held experts' dots, the rest read their zero rows
+                ops_->fill(pt.L, lane, 0, (size_t) ((uint64_t) Tj * (uint64_t) k0 * (uint64_t) E) * bf);
+                ops_->moe_up(pt.L, e);
+                ops_->moe_down(pt.L, e);
+            }
+            ops_->copy(pt.L, rh.slot_out[ds], sums, (size_t) ((uint64_t) Tj * (uint64_t) E) * bf);
+            rh.hdr->helper_pick_seen.fetch_add((uint64_t) Tj * (uint64_t) k0, std::memory_order_release);
+            rh.hdr->helper_pick_hits.fetch_add(pick_hits, std::memory_order_release);
+            rh.hdr->done_seq.store(next_seq, std::memory_order_release);
+            ++next_seq;
+        }
+    }
+
   private:
     struct dev_part {
         int                   dev = 0;
@@ -3177,6 +3677,34 @@ class dev_backend final : public q4::backend {
             knobs.kv_ram = 1;
             knobs.kv_vram_ctx = -1;
         }
+        if (opt_.experts_ram_pct >= 0) {
+            knobs.experts_ram_pct = opt_.experts_ram_pct;
+        }
+        if (opt_.experts_vram_pct >= 0) {
+            knobs.experts_vram_pct = opt_.experts_vram_pct;
+        }
+        if (!opt_.expert_hot.empty()) {
+            // The helper itself runs with no RAM expert tier (the ctor says why; this is the placement that
+            // actually builds the plan, so the forcing belongs here as well).
+            knobs.experts_ram_pct = 0;
+        }
+        if (!opt_.rhelper.empty()) {
+            // The serve publishes expert capacity as a hint for the lead's next plan. Without a hint, pin
+            // nothing; a hint only reduces, never raises, the configured RAM limit. A complement that still
+            // exceeds helper capacity is refused, with local fallback unless strict mode is requested.
+            std::FILE * capf =
+                std::fopen((std::string("/dev/shm/") + opt_.rhelper + ".capacity").c_str(), "r");
+            if (capf != nullptr) {
+                unsigned long long v = 0;
+                if (std::fscanf(capf, "%llu", &v) == 1 && v > (64ull << 20) && v < (1ull << 40)) {
+                    knobs.rhelper_capacity = v;
+                }
+                std::fclose(capf);
+            }
+            if (knobs.rhelper_capacity == UINT64_MAX) {
+                knobs.rhelper_capacity = 0;  // a helper is configured; without a hint, pin nothing this generation
+            }
+        }
         const q4::os::memory_info mi = q4::os::query_memory();
         // Placement by use (q4_dev_tiers.h): without a profile named in the environment, the one this PC learned
         // for this model is read for the first placement and written back when the backend closes. It lives beside
@@ -3594,8 +4122,21 @@ class dev_backend final : public q4::backend {
                          (dis[0].backend == "hip" && dis[0].arch.compare(0, 7, "gfx1100") == 0));
         }
         wo.layer_counts = layer_counts;
-        // experts are traded between VRAM and RAM across the layers of a device: a layer wholly in VRAM needs its
-        // table too, or it can never give one up
+        wo.hot          = opt_.expert_hot;  // (empty unless the caller names an order; the rhelper serve does)
+        if (!opt_.expert_hot.empty() || !opt_.rhelper_serve.empty()) {
+            // the serve computes only the routed experts' jobs: its plan carries no dense weights at all, so its
+            // VRAM holds the lead's complement instead of matrices it would never read. (The factory clears
+            // rhelper_serve before place() runs — the serve identifies itself here by its expert_hot order.)
+            wo.experts_only = true;
+        }
+        if (!opt_.rhelper_serve.empty() || !opt_.rhelper.empty()) {
+            std::fprintf(stderr, "maya-qwen4moe: rhelper plan: vram_reserve %.2f GiB\n",
+                         (double) opt_.vram_reserve / (double) (1ull << 30));
+        }
+        // Helper complement masking requires tables even when a layer initially
+        // fits wholly in VRAM: the helper nulls lead-owned entries.
+        if (wo.experts_only) wo.expert_tables = true;
+        // Swaps require tables for layers that can exchange experts across tiers.
         wo.expert_tables_partial = swap_on_;
 
         q4_stream_pins           streaming;
@@ -3616,6 +4157,15 @@ class dev_backend final : public q4::backend {
             kraw_ram[0]      = ms.kraw_ram;
             hot              = ms.hot;
             notes            = ms.notes;
+            if (!opt_.rhelper_serve.empty() || !opt_.rhelper.empty() || !opt_.expert_hot.empty()) {
+                std::fprintf(stderr, "maya-qwen4moe: rhelper plan: usable %.2f GiB, budget %.2f GiB, ram_experts "
+                                     "%.2f GiB, ring %.2f GiB\n",
+                             (double) ms.usable / (double) (1ull << 30), (double) ms.budget / (double) (1ull << 30),
+                             (double) ms.ram_experts / (double) (1ull << 30), (double) ms.ring / (double) (1ull << 30));
+                for (const std::string & n : ms.notes) {
+                    std::fprintf(stderr, "maya-qwen4moe: rhelper plan note: %s\n", n.c_str());
+                }
+            }
         } else {
             std::vector<uint64_t> each;
             if (!opt_.vram_reserve_each.empty()) {
@@ -3672,6 +4222,9 @@ class dev_backend final : public q4::backend {
         // the picks reach the host through the selection log when experts are placed by use: only the drive/unpinned
         // staging ring (or a profile asked for without it) needs them inside the step
         const bool host_sel = tiers_->needs_prepare() || (!tiers_->profile_out.empty() && !swap_on_);
+        if (rh_) {
+            rhelper_lead_publish();  // the VRAM mask, the handshake with the helper, and whether the dispatch runs
+        }
 
         // Allocate per-device runtime buffers and populate each part's q4_fwd.
         const uint64_t b_ptab  = sizeof(int32_t) * (uint64_t) n_s_ * (uint64_t) max_pg_;
@@ -3767,6 +4320,9 @@ class dev_backend final : public q4::backend {
             pt.f.do_head   = pt.has_head;
             pt.f.mtp       = pt.has_mtp;
             pt.f.tiers     = tiers_.get();
+            pt.f.rh        = rh_.get();
+            pt.f.rh_on     = rh_active_;
+            pt.f.rh_terminal = &info_.rh_dead;
 
             pt.rec_slots.resize((size_t) pipe_slots_, nullptr);
             for (int s = 0; s < pipe_slots_; ++s) {
@@ -6787,7 +7343,8 @@ class dev_backend final : public q4::backend {
     std::vector<int32_t>             attn_layers_;
     std::vector<int32_t>             gdn_layers_;
     std::vector<int32_t>             mtp_layers_;
-    q4::backend_info                 info_;
+    mutable q4::backend_info         info_;
+    uint64_t                         rh_remote_ = 0;  // the attached helper's complement (the publish counts it)
     q4::backend_counters             counters_;
     // RAM-held FITQ experts on the host (setup_ram_experts)
     std::unique_ptr<q4_lane_pool>    lane_pool_;
@@ -6821,6 +7378,10 @@ class dev_backend final : public q4::backend {
     int32_t *                        sel_pin_      = nullptr;
     uint8_t *                        draft_pin_    = nullptr;
     std::string                      ram_note_;    // what was decided, for the start line
+    // the cross-vendor two-GPU remote helper (q4_rhelper.h): the lead's shared region, and whether the
+    // helper attached and holds a non-empty complement (the dispatch runs only then)
+    std::unique_ptr<q4::Q4RhRegion>  rh_        = nullptr;
+    bool                             rh_active_ = false;
 };
 
 }  // namespace
@@ -6829,7 +7390,131 @@ namespace q4 {
 
 std::unique_ptr<backend> make_dev_backend(const model & m, const gpu_backend_options & opt,
                                           std::unique_ptr<q4_dev_ops> ops) {
-    return std::unique_ptr<backend>(new dev_backend(m, opt, std::move(ops)));
+    const auto checked = q4_rh_lead_options(m, opt, ops ? ops->n_devices() : 0);
+    return std::unique_ptr<backend>(new dev_backend(m, checked, std::move(ops)));
+}
+
+// The helper process's entry (q4_dev.h): attach to the lead's shared region, wait for its expert mask, size
+// this helper's card for the complement, run the engine's init (which places exactly the complement in VRAM),
+// and serve jobs until the lead quits.
+void run_gpu_rhelper_serve(const model & m, const gpu_backend_options & opt, const std::string & shm_name) {
+    if (opt.devices.size() > 1) {
+        throw error("rhelper-serve: helper identity requires exactly one GPU with --gpus (omitted: runtime-local device 0)");
+    }
+    if (opt.vram_reserve_each.size() > 1) {
+        throw error("rhelper-serve: reserve list requires exactly one entry for the singleton helper GPU");
+    }
+    const auto identity = q4_rh_identity(m, opt); // before IPC, GPU factory, or weight planning/upload
+    const hparams & hp = m.hp();
+    if (hp.n_expert == 0 || hp.n_expert_used.empty() || hp.n_expert_used[0] < 1) {
+        throw error("rhelper-serve: the model has no routed experts for a remote helper");
+    }
+    int timeout_s = 300;
+    if (const char * te = std::getenv("MAYA_Q4_RHELPER_TIMEOUT_S"); te != nullptr && *te != '\0') {
+        const int v = std::atoi(te);
+        if (v >= 1 && v <= 3600) {
+            timeout_s = v;
+        }
+    }
+    Q4RhRegion rh;
+    std::string rh_err;
+    if (!rh.open_helper(shm_name, hp.n_layer, hp.n_expert, hp.n_embd, (uint32_t) hp.n_expert_used[0], timeout_s,
+                        rh_err, &identity)) {
+        throw error(rh_err);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    while (!rh.hdr->identity_accepted.load(std::memory_order_acquire)) {
+        if (rh.hdr->quit.load(std::memory_order_acquire)) return;
+        if (rh.hdr->dead.load(std::memory_order_acquire) || rh.generation_replaced())
+            throw error("helper identity: lead refused or abandoned the proof");
+        if (std::chrono::steady_clock::now() - t0 >= std::chrono::seconds(timeout_s))
+            throw error("helper identity: timed out waiting for lead proof acceptance");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    while (rh.hdr->bits_ready.load(std::memory_order_acquire) == 0u) {
+        if (rh.hdr->quit.load(std::memory_order_acquire) != 0u || rh.generation_replaced()) {
+            rh.close();
+            return;
+        }
+        if (std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count() >=
+            timeout_s) {
+            rh.close();
+            throw error("rhelper-serve: timed out waiting for the lead's expert mask");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    // the complement's size, for the log line (the mask is static in cold mode)
+    uint64_t remote = 0;
+    for (uint32_t il = 0; il < rh.cfg.total_layers(); ++il) {
+        for (uint32_t e = 0; e < rh.cfg.n_exp; ++e) {
+            remote += rh.lead_vram_mask[(size_t) il * (size_t) rh.cfg.n_exp + (size_t) e] == 0u ? 1u : 0u;
+        }
+    }
+    if (remote == 0) {
+        std::fprintf(stderr, "maya-qwen4moe: rhelper-serve %s: the lead holds every routed expert; serving "
+                             "nothing, waiting for the lead's quit\n", rh.name.c_str());
+        while (rh.hdr->quit.load(std::memory_order_acquire) == 0u) {
+            if (rh.generation_replaced()) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        rh.close();
+        return;
+    }
+    gpu_backend_options g = opt;
+    if (g.devices.empty()) g.devices = {0}; // one runtime-local device, never every visible card
+    g.n_seq_max    = 1;
+    g.n_ctx        = std::min<int64_t>(opt.n_ctx > 0 ? opt.n_ctx : 4096, 4096);
+    g.n_ubatch     = std::max<uint32_t>(opt.n_ubatch, rh.cfg.max_T);
+    g.mtp          = rh.cfg.has_mtp != 0;
+    g.kv_type      = "f16";
+    g.verify_window = 0;
+    // Scratch and the runtime arena grow with the lead's chunk. Honor a
+    // larger user reserve rather than spending that requested headroom.
+    const uint64_t scratch_reserve = (512ull << 20) + (uint64_t) rh.cfg.max_T * (256ull << 10);
+    // Reserve lists follow engine order, not physical ordinals (e.g. --gpus 1).
+    // Normalize both forms so a stale list cannot override the scratch floor.
+    g.vram_reserve = std::max(q4_reserve_for_device(opt.vram_reserve, opt.vram_reserve_each, 0), scratch_reserve);
+    g.vram_reserve_each = {g.vram_reserve};
+    g.experts_ram_pct  = 0;
+    g.experts_vram_pct = 100;  // the plan takes everything that fits, the complement's experts first in the hot
+                               // order; the loop's zeroing removes the lead-owned ones that squeezed in beside
+    g.rhelper.clear();
+    g.rhelper_serve.clear();
+    // the plan must place exactly the complement in VRAM: the complement's experts first in the hot order, so
+    // the VRAM tier takes them before anything else (the check in rhelper_serve_loop refuses a card that did
+    // not end up with exactly the complement)
+    g.expert_hot.reserve((size_t) rh.cfg.total_layers() * rh.cfg.n_exp);
+    for (uint32_t il = 0; il < rh.cfg.total_layers(); ++il) {
+        for (uint32_t e = 0; e < rh.cfg.n_exp; ++e) {
+            if (rh.lead_vram_mask[(size_t) il * (size_t) rh.cfg.n_exp + (size_t) e] == 0u) {
+                g.expert_hot.push_back(il * rh.cfg.n_exp + e);
+            }
+        }
+    }
+    for (uint32_t il = 0; il < rh.cfg.total_layers(); ++il) {
+        for (uint32_t e = 0; e < rh.cfg.n_exp; ++e) {
+            if (rh.lead_vram_mask[(size_t) il * (size_t) rh.cfg.n_exp + (size_t) e] != 0u) {
+                g.expert_hot.push_back(il * rh.cfg.n_exp + e);
+            }
+        }
+    }
+    std::fprintf(stderr, "maya-qwen4moe: rhelper-serve %s: loading %llu of %llu routed experts (the lead's "
+                         "complement) on this card\n",
+                 rh.name.c_str(), (unsigned long long) remote,
+                 (unsigned long long) (uint64_t) rh.cfg.total_layers() * rh.cfg.n_exp);
+    std::unique_ptr<q4_dev_ops> ops = make_gpu_dev_ops(g);
+    if (!ops || ops->n_devices() != 1) {
+        rh.hdr->dead.store(1u, std::memory_order_release);
+        throw error("rhelper-serve: exactly one GPU is required by the identity execution contract");
+    }
+    std::unique_ptr<backend> be = make_dev_backend(m, g, std::move(ops));
+    dev_backend *            db = dynamic_cast<dev_backend *>(be.get());
+    if (db == nullptr) {
+        rh.hdr->dead.store(1u, std::memory_order_release);
+        throw error("rhelper-serve: the GPU backend did not build");
+    }
+    db->rhelper_serve_loop(rh);  // returns only when the lead quits
+    rh.close();
 }
 
 }  // namespace q4

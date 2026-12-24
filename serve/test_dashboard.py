@@ -1246,7 +1246,7 @@ console.log(JSON.stringify(out));""".replace("HEALTH", json.dumps(health)))
         self.assertEqual(got["set"], "ram_fetch,disk,promo")
         self.assertIn("computed on the CPU or copied to the GPU", got["subs"][0])
         self.assertTrue(got["tip"].startswith("Most experts run on the CPU"))
-        self.assertEqual(got["shares"], {"vu": 12000, "ru": 8000, "total": 20480, "disk": 480, "vramGb": 9.5,
+        self.assertEqual(got["shares"], {"vu": 12000, "ru": 8000, "hu": 0, "helperGb": None, "total": 20480, "disk": 480, "vramGb": 9.5,
                                          "ramGb": 6.3, "diskGb": 0.4})
         self.assertIsNone(got["glmShares"]["diskGb"])                     # (the others' disk_gb, as before)
         self.assertEqual(got["sets"], ["ram_fetch,disk,promo,engram_ms", "ram_fetch,disk,promo", "promo,ram_fetch,disk",
@@ -1440,11 +1440,11 @@ console.log(JSON.stringify(out));""".replace("HEALTH", json.dumps(health)).repla
                                                             "auto")} <= {lv for lv, _ in got["levels"]})
         self.assertEqual(template.thinking_levels(), [lv for lv, _ in got["levels"]])
         # the Monitor: maya-qwen4moe's GPU-path STAT tiers; no "more VRAM" advice where it computes on the CPU
-        self.assertEqual(got["set"], "ram_fetch,disk,promo")
-        self.assertIn("page cache or SSD", got["subs"][1])
+        self.assertEqual(got["set"], "ram_fetch,helper_fetch,disk,promo")
+        self.assertIn("page cache or SSD", got["subs"][2])
         self.assertEqual(got["tipCpu"], "")
         self.assertTrue(got["tipGpu"].startswith("Most experts run on the CPU"))
-        self.assertEqual(got["shares"], {"vu": 4000, "ru": 6000, "total": 10240, "disk": 240, "vramGb": None,
+        self.assertEqual(got["shares"], {"vu": 4000, "ru": 6000, "hu": 0, "helperGb": None, "total": 10240, "disk": 240, "vramGb": None,
                                          "ramGb": None, "diskGb": None})
         self.assertEqual(got["sets"], ["ram_fetch,disk,promo,engram_ms", "ram_fetch,disk,promo", "promo,ram_fetch,disk",
                                        "cpu,engram_ms", "ram_fetch,cpu", "ram_fetch,disk,promo", "ram_fetch,disk,promo"])
@@ -1508,7 +1508,7 @@ const now = 1000;
 const liveSpec = sv.speculationView({engine: gpu, live: {state: "generating", elapsed_s: 5, spec_off: false},
   tiers: {now: {time: now - 1, draft_acc: 30, draft_off: 40}}}, now);
 console.log(JSON.stringify({preGpu: sv.tierShares({}, gpu), preCpu: sv.tierShares({}, cpu), liveSpec}));""")
-        self.assertEqual(q4_live["preGpu"], {"vu": 6464, "ru": 3776, "total": 10240, "disk": 0,
+        self.assertEqual(q4_live["preGpu"], {"vu": 6464, "ru": 3776, "hu": 0, "helperGb": None, "total": 10240, "disk": 0,
                                              "vramGb": 9.85, "ramGb": 5.76, "diskGb": 0.0})
         self.assertEqual(q4_live["preCpu"]["vu"], 0)
         self.assertEqual(q4_live["liveSpec"]["state"], "kept")
@@ -1689,6 +1689,26 @@ console.log(JSON.stringify({m1: sv.ctxStopsIn(r1m, 131072), m256: sv.ctxStopsIn(
         self.assertEqual(got["none"], [])
         self.assertEqual(got["win"], "Up to 32K the whole cache stays in VRAM.")
         self.assertTrue(got["past"].startswith("≈ 1.5 GB of RAM for the context"), got["past"])
+
+    def test_qwen4_helper_terminal_status_and_tiers(self):
+        got = self.node("""
+const eng = {engine_kind: "qwen4moe", backend: "cuda", gpus: 1, helper: 1, helper_dead: "0",
+             experts: 32, vram_slots: 8, ram_slots: 8, helper_experts: 16, helper_gb: "2"};
+console.log(JSON.stringify({
+  live: sv.tierShares({}, eng),
+  infoDead: sv.tierShares({}, {...eng, helper_dead: "1"}),
+  statDead: sv.tierShares({helper_dead: 1}, eng),
+  zeroStat: sv.tierShares({helper_dead: 0}, {...eng, helper_dead: "1"}),
+  off: sv.tierShares({}, {...eng, helper: 0}),
+}));""")
+        self.assertEqual((got["live"]["hu"], got["live"]["disk"], got["live"]["helperGb"]), (16, 0, 2))
+        for key in ("infoDead", "statDead", "zeroStat"):
+            self.assertEqual((got[key]["hu"], got[key]["disk"], got[key]["helperGb"]), (0, 16, None))
+        self.assertEqual(got["off"]["hu"], 0)
+        # The card must use the same INFO-or-STAT terminal predicate as the bar.
+        js = (ROOT / "serve/web/monitor.js").read_text(encoding="utf-8")
+        self.assertIn("helperUnavailable(n, eng)", js)
+        self.assertIn("helperDead ? (q4 ?", js)
 
     def test_monitor_uma_topology_and_ram_tier_kind(self):
         # Automatic unified / carve-out / mixed / discrete detection and owned vs OS page-cache RAM classification

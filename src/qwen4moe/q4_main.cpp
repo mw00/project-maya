@@ -290,6 +290,11 @@ struct args {
     std::vector<int>         layer_split_vals; // --layer-split manual counts or boundaries (empty: auto)
     double                   vram_gb = 0.0;    // --reserve-gb: VRAM left free on each card, GiB (0: backend default)
     std::vector<double>      vram_gb_each;     // --reserve-gb A,B,...: one value per GPU, in the engine's device order
+    // the cross-vendor two-GPU remote helper (q4_rhelper.h): --rhelper NAME leads, --rhelper-serve NAME serves,
+    // --rhelper-mode auto|cold|hot (auto and cold are the same thing today; hot is not built yet)
+    std::string              rhelper;
+    std::string              rhelper_serve;
+    std::string              rhelper_mode = "auto";
     std::vector<std::string> glm_only;  // GLM's flags the Models page may write (PROTOCOL.md 1.1): ignored
     // the one-shot greedy mode (q4_modes): --ids / --prompt-ids, --tokens, -n, --dump-logits; --repeatable
     bool                 ids_mode   = false;
@@ -403,6 +408,11 @@ const char * const USAGE =
     "  --gpus L, --reserve-gb G[,...], --layer-split V   GPU placement: card ids (0,1), reserve per card in GiB (G for\n"
     "                                              every card, or one per card in GPU order, e.g. 8,0), layer split\n"
     "                                              (auto, per-card counts like 20,20, or split boundaries; unused on CPU)\n"
+    "  --rhelper NAME           the cross-vendor two-GPU remote helper, lead side: the experts outside this card's\n"
+    "                           VRAM are computed by the helper process serving NAME over /dev/shm (Linux, GPU only)\n"
+    "  --rhelper-serve NAME     the helper side: hold the lead's complement of routed experts on this card and serve\n"
+    "                           its jobs until the lead quits (start it before, or after, the lead)\n"
+    "  --rhelper-mode M         auto or cold (the same today) or hot (not built yet)\n"
     "  --profile F              the expert profile (a GPU backend's; the CPU backend keeps none, ignored)\n"
     "  --vram-reserve-mib N, --expert-cache V, --dflash F\n"
     "                           GLM's flags (a config the Models page wrote for GLM): ignored, one log line each\n"
@@ -918,6 +928,31 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 }
             }
             a.gpu_only.push_back(f + " " + v);
+        } else if (f == "--rhelper" || f == "--rhelper-serve") {
+            // the cross-vendor two-GPU remote helper: NAME names the /dev/shm region both processes open
+            if (!value(v)) {
+                return f + " needs the shared memory name, like maya-rh";
+            }
+            if (v.size() < 2 || v.size() > 100 ||
+                v.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") !=
+                    std::string::npos) {
+                return f + " needs a plain name (letters, digits, _ and -), like maya-rh";
+            }
+            if (f == "--rhelper") {
+                a.rhelper = v;
+            } else {
+                a.rhelper_serve = v;
+            }
+            a.gpu_only.push_back(f + " " + v);
+        } else if (f == "--rhelper-mode") {
+            if (!value(v)) {
+                return "--rhelper-mode needs auto, cold or hot";
+            }
+            if (v != "auto" && v != "cold" && v != "hot") {
+                return "--rhelper-mode needs auto, cold or hot";
+            }
+            a.rhelper_mode = v;
+            a.gpu_only.push_back(f + " " + v);
         } else if (f == "--vram-reserve-mib" || f == "--expert-cache" || f == "--dflash") {
             // The Models page takes an exe it does not know for GLM's and may write these into a maya-qwen4moe
             // config (serve/models.py apply()): taken with their value and ignored
@@ -1283,10 +1318,17 @@ int run(int argc, char ** argv) {
         std::cout.flush();
         return n_bad == 0 ? 0 : 1;
     }
+    // Resolve the helper-only entry point before checking whether the command
+    // has an action. The CLI flag continues to take precedence over the env.
+    if (a.rhelper_serve.empty()) {
+        if (const char * name = std::getenv("MAYA_Q4_RHELPER_SERVE"); name != nullptr && *name != '\0') {
+            a.rhelper_serve = name;
+        }
+    }
     const bool measures = !a.ppl.empty() || !a.kld.empty() || a.bench_lane || !a.encode_image.empty();
-    if (!a.serve && !a.info && !a.ids_mode && !measures) {
+    if (!a.serve && !a.info && !a.ids_mode && !measures && a.rhelper_serve.empty()) {
         return fail("nothing to do: give --serve (the stdio protocol), --info, --ids / --tokens, --ppl, --kld, "
-                    "--bench-lane or --encode-image", 2);
+                    "--bench-lane, --encode-image or --rhelper-serve", 2);
     }
     if (a.ids_mode && (a.serve || a.info || measures)) {
         return fail(a.ids_flag + " is a one-shot run of its own: not with --serve, --info, --ppl, --kld, --bench-lane "
@@ -1460,6 +1502,13 @@ int run(int argc, char ** argv) {
             g.per_slot_verify = a.serve && a.parallel > 1 && with_win && a.drafting != "auto" &&
                                 a.drafting != "off" &&
                                 (g.devices.empty() ? q4::probe_gpu_devices().size() : g.devices.size()) > 1;
+            g.rhelper      = a.rhelper;
+            if (!a.rhelper.empty()) {
+                const char * ve = std::getenv("MAYA_Q4_RHELPER_VERITY");
+                g.rhelper_verity = ve && std::string(ve) == "1";
+                if (g.rhelper_verity) g.experts_ram_pct = 0; // checked explicit zero-RAM contract below
+            }
+            g.rhelper_mode = a.rhelper_mode == "hot" ? 1 : 0;
             if (!a.ignore_cal) {  // what the backend measures on this PC at its start is kept with the rest
                 g.cal_file = a.cal_file;
             }
@@ -1491,13 +1540,44 @@ int run(int argc, char ** argv) {
                     "CPU reference", 2);
     }
 
+    // Resolve helper roles BEFORE the first file probe. In the immutable opt-in
+    // branch the exact retained FD is measured before any mapping or parsing.
+    if (a.rhelper.empty()) {
+        if (const char * e = std::getenv("MAYA_Q4_RHELPER"); e && *e) a.rhelper = e;
+    }
+    if (a.rhelper_serve.empty()) {
+        if (const char * e = std::getenv("MAYA_Q4_RHELPER_SERVE"); e && *e) a.rhelper_serve = e;
+    }
+    std::unique_ptr<q4::model> m;
+    const auto t_load = std::chrono::steady_clock::now();
+    if (!a.rhelper.empty() || !a.rhelper_serve.empty()) {
+        try {
+            const char * ve = std::getenv("MAYA_Q4_RHELPER_VERITY");
+            const char * ram = std::getenv("MAYA_Q4_GPU_EXPERTS_RAM");
+            if (!ve || std::string(ve) != "1") throw q4::error("helper identity: explicit MAYA_Q4_RHELPER_VERITY=1 is required");
+            if (!a.ple.empty() || !a.mtp.empty() || !a.repeatable || a.parallel != 1 || a.drafting != "off" ||
+                !ram || std::string(ram) != "0")
+                throw q4::error("helper identity: require embedded assets, --repeatable, --drafting off, one sequence, MAYA_Q4_GPU_EXPERTS_RAM=0");
+            if (!a.rhelper.empty() && !a.rhelper_serve.empty()) throw q4::error("helper identity: lead and serve roles conflict");
+            m = q4::model::load_verity(a.model);
+        } catch (const std::exception & e) {
+            const char * strict = std::getenv("MAYA_Q4_RHELPER_STRICT");
+            if (!a.rhelper_serve.empty() || (strict && std::string(strict) == "1")) return fail(e.what(), 1);
+            say(std::string("maya-qwen4moe: WARNING - ") + e.what() + "; ordinary local fallback (helper disabled)");
+            a.rhelper.clear();
+            // Prevent the later compatibility resolution from re-enabling an
+            // environment-only request after this explicit identity refusal.
+        }
+    }
     // what the file is: anything but a Qwen4 MoE model is refused with exit code 2
     try {
         std::vector<std::string>             probe = {a.model};     // (with --ple: the table part may be absent)
         if (!a.ple.empty()) {
             probe.push_back(a.ple);
         }
-        std::unique_ptr<q4::gguf_model_file> f = q4::gguf_model_file::open(probe);
+        std::unique_ptr<q4::gguf_model_file> probe_file;
+        if (!m) probe_file = q4::gguf_model_file::open(probe);
+        const q4::gguf_model_file * f = m ? &m->file() : probe_file.get();
         std::string                          arch, pre, tmpl;
         uint32_t                             experts = 0, blocks = 0, nextn = 0;
         if (!f->get("general.architecture", arch)) {
@@ -1529,10 +1609,9 @@ int run(int argc, char ** argv) {
         return fail(e.what(), 1);
     }
 
-    std::unique_ptr<q4::model> m;
-    const auto                 t_load = std::chrono::steady_clock::now();
     try {
-        if (a.ple.empty() && a.mtp.empty()) {
+        if (m) { /* already measured and parsed; do not reopen by pathname */ }
+        else if (a.ple.empty() && a.mtp.empty()) {
             m = q4::model::load(a.model);
         } else {                                     // (--ple / --mtp: extra files alongside the model)
             q4::model_files files;
@@ -1651,6 +1730,58 @@ int run(int argc, char ** argv) {
 
     if (a.kv_override && (hp.head_dim != 256 || a.kv_override->tail > ctx)) {
         return fail("packed KV requires 256-wide heads and a tail within the model context", 2);
+    }
+
+    // the cross-vendor two-GPU remote helper (q4_rhelper.h): the flags with their environment fallbacks, then the
+    // helper process's own mode: it serves the lead's complement of routed experts and exits when the lead quits
+    if (a.rhelper_mode == "auto") {
+        if (const char * e = std::getenv("MAYA_Q4_RHELPER_MODE"); e != nullptr && *e != '\0') {
+            a.rhelper_mode = e;
+        }
+    }
+    if (a.rhelper_mode != "auto" && a.rhelper_mode != "cold" && a.rhelper_mode != "hot") {
+        return fail("--rhelper-mode (and MAYA_Q4_RHELPER_MODE) need auto, cold or hot", 2);
+    }
+    if (!a.rhelper.empty() && !a.rhelper_serve.empty()) {
+        return fail("--rhelper and --rhelper-serve are the two sides of one helper: a process leads or serves, "
+                    "not both", 2);
+    }
+    if (!a.rhelper.empty() || !a.rhelper_serve.empty()) {
+        if (a.backend != gpu_name) {
+            return fail("the remote helper runs on the GPU backend (--backend " + gpu_name + ")", 2);
+        }
+        if (a.rhelper_mode == "hot") {
+            return fail("--rhelper-mode hot is not built yet; the cross-vendor helper runs cold mode", 2);
+        }
+    }
+    if (!a.rhelper_serve.empty()) {
+#if defined(Q4_WITH_CUDA) || defined(Q4_WITH_HIP) || defined(Q4_WITH_SYCL) || defined(Q4_WITH_METAL)
+        q4::gpu_backend_options g;
+        g.n_ctx      = ctx;
+        g.n_seq_max  = 1;
+        g.kv_type    = a.kv;
+        g.mtp        = false; // v1 identity contract is trunk-only (embedded MTP is not selected)
+        g.repeatable = a.repeatable;
+        g.rhelper_verity = true; // preflight above measured this model under explicit opt-in
+        g.experts_ram_pct = 0;
+        if (a.vram_gb > 0.0) {
+            g.vram_reserve = (uint64_t) (a.vram_gb * (double) (1u << 30));
+        }
+        for (double gb : a.vram_gb_each) {
+            g.vram_reserve_each.push_back((uint64_t) (gb * (double) (1u << 30)));
+        }
+        if (!a.gpus_wanted.empty()) {
+            g.devices = a.gpus_wanted;
+        }
+        try {
+            q4::run_gpu_rhelper_serve(*m, g, a.rhelper_serve);  // returns when the lead quits
+        } catch (const std::exception & e) {
+            return fail(e.what(), 1);
+        }
+        return 0;
+#else
+        return fail("--rhelper-serve needs a GPU build of maya-qwen4moe", 2);
+#endif
     }
 
     // the knobs (MAYA_Q4_SNAPSHOT_MIB's default is the backend's: one sequence at the full context)

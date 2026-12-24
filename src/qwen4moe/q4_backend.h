@@ -93,9 +93,17 @@ struct backend_info {
     uint64_t    experts_vram_bytes = 0;  // total trunk expert bytes resident in VRAM
     uint64_t    experts_ram_bytes  = 0;  // total trunk expert bytes resident in RAM
     uint64_t    experts_file_bytes = 0;  // total trunk expert bytes kept only on drive/file
-    std::vector<backend_vram> vram;      // per-GPU VRAM map emitted before READY
+    std::vector<backend_vram> vram;      // per-GPU VRAM map emitted before READY (the helper's card last)
     bool        embd_input         = false;  // append() takes embedding rows (pictures)
     bool        mtp                = false;  // draft() works
+    bool        rh                 = false;  // a remote helper is attached (INFO helper=1)
+    bool        rh_dead            = false;  // terminal helper failure; placement/capacity stay available as history
+    std::string rh_desc;                      // its card, as the helper published it ("cuda (NVIDIA GeForce RTX 2070)")
+    std::string rh_pci;                       // its PCI address (the Monitor joins it with NVML's card)
+    uint64_t    rh_experts       = 0;  // the experts it holds (the lead's complement)
+    uint64_t    rh_bytes         = 0;  // their bytes
+    uint64_t    rh_total         = 0;  // its card's memory
+    uint64_t    rh_free          = 0;  // its card's free memory at attach
     int32_t     verify_window      = 0;      // max inputs of one on-device verify-window append (0: none)
     bool        fast_greedy_argmax = false;  // append() can return exact greedy argmax IDs without copying full logits
 };
@@ -121,6 +129,8 @@ struct backend_counters {
     uint64_t ram_fetches    = 0;  // routed expert selections served from RAM
     uint64_t disk_fetches   = 0;  // actual drive-tier expert reads (ring misses)
     uint64_t promotions     = 0;  // experts promoted into VRAM
+    uint64_t rh_fetches     = 0;  // routed expert selections the remote helper served (0 without --rhelper)
+    uint64_t rh_lookups     = 0;  // routed expert selections the helper's jobs carried in total
 };
 
 enum class logits_mode : uint8_t {

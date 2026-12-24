@@ -3,7 +3,7 @@
 import {html, useRef, useState} from "./preact.js";
 import {GIB, ago, ctxfmt, fmt, gb, isPhone, kfmt, rate, store} from "./lib.js";
 import {S, copyText, emit, toast} from "./state.js";
-import {fetchReport, liveRows, nemochonkOnCpu, qwen4moeOnCpu, reqAll, speculationView, tierShares} from "./server.js";
+import {fetchReport, helperUnavailable, liveRows, nemochonkOnCpu, qwen4moeOnCpu, reqAll, speculationView, tierShares} from "./server.js";
 import {newChat} from "./chats.js";
 import {setSide, status} from "./sidebar.js";
 import {Icon} from "./ui.js";
@@ -279,9 +279,12 @@ const TIER_SETS = {
   // the experts VRAM does not hold, taken from RAM (computed on the CPU or copied to the GPU), those read from the model
   // file (through the page cache or from the SSD: read in place, the engine cannot tell which), and those moved into VRAM
   // - a token.  Its CPU backend sends none of them: the card stays hidden there (server.js' qwen4moeOnCpu, from INFO
-  // backend=)
+  // backend=).  With the cross-vendor helper attached, the experts its second GPU computed join the tiers (helper_fetch,
+  // STAT helper_fetch=, INFO helper=1) and its card joins the GPU map (the engine's VRAM lines, the helper's last).
   qwen4moe: [
     {key: "ram_fetch", label: "From RAM", unit: "/tok", digits: 2, tone: "info", sub: "experts taken from RAM, computed on the CPU or copied to the GPU"},
+    {key: "helper_fetch", label: "Run on the helper GPU", unit: "/tok", digits: 2, tone: "info",
+     sub: "experts the second GPU (the remote helper) computed"},
     {key: "disk", label: "From the model file", unit: "/tok", digits: 2, tone: "warn", sub: "experts read from the model file (page cache or SSD)"},
     {key: "promo", label: "Promoted", unit: "/tok", digits: 2, sub: "experts moved into VRAM"},
   ],
@@ -386,12 +389,15 @@ function Tiers({t, eng, hw, gpuMap}) {
   const ds4 = !!(eng && eng.engine_kind === "ds4");
   const set = tierSet(eng);
   const n = (t && t.now) || {}, h = (t && t.history) || {};
-  const helper = ds4 && ((n.helper_held || 0) > 0 || (n.helper || 0) > 0 || +eng.helper_allocated_bytes > 0);
-  const helperHeld = n.helper_held != null ? n.helper_held : +eng.helper_slots || 0;
+  const q4 = !!(eng && eng.engine_kind === "qwen4moe");
+  const helper = ds4 && ((n.helper_held || 0) > 0 || (n.helper || 0) > 0 || +eng.helper_allocated_bytes > 0) ||
+                 q4 && (+eng.helper || 0) > 0;
+  const helperHeld = n.helper_held != null ? n.helper_held : +eng.helper_slots || +eng.helper_experts || 0;
+  const helperDead = helperUnavailable(n, eng);
   const age = n.time ? Math.max(0, Date.now() / 1000 - n.time) : null;
   const stale = age != null && age > 30;               // a reading from the last answer, not live
   // VRAM, RAM and the rest on the SSD - DeepSeek's (maya-ds4) the same keys: its RAM the copies or the OS page cache
-  const {vu, ru, total, disk, vramGb, ramGb, diskGb} = tierShares(n, eng || {});
+  const {vu, ru, hu, total, disk, vramGb, ramGb, helperGb, diskGb} = tierShares(n, eng || {});
   const rKind = ramTierKind(n, eng || {});
   const topo = memoryTopology({hardware: hw, gpu_map: gpuMap});
   const vramLabel = helper ? "Primary VRAM" : topo.mode === "unified" ? "GPU (unified)" : "VRAM";
@@ -421,15 +427,17 @@ function Tiers({t, eng, hw, gpuMap}) {
       <span class="card__sub">${age == null ? ((hy4 || q4Gpu || ncGpu) ? `${fmt(total)} routed experts · no answer yet` : "")
         : stale ? `last reading ${ago(age)} ago, from the last answer` : `live · ${fmt(total)} routed experts`}</span></div>
     <div class="tierbar" role="img" aria-label=${hy4 ? `${fmt(pc(vu), 0)}% of the experts in VRAM, ${fmt(pc(ru), 0)}% in RAM, computed on the CPU`
+      : hu > 0 ? `${fmt(pc(vu), 0)}% of the experts in ${vramLabel}, ${fmt(pc(hu), 0)}% on the helper GPU, ${fmt(pc(ru), 0)}% in ${ramLabel}, ${fmt(pc(disk), 0)}% on the SSD only`
       : `${fmt(pc(vu), 0)}% of the experts in ${vramLabel}, ${fmt(pc(ru), 0)}% in ${ramLabel}, ${fmt(pc(disk), 0)}% on the SSD only`}>
-      <span class="tierbar__vram" style=${`flex-grow:${vu}`}></span><span class="tierbar__ram" style=${`flex-grow:${ru}`}></span>
+      <span class="tierbar__vram" style=${`flex-grow:${vu}`}></span>${hu > 0 ? html`<span class="tierbar__helper" style=${`flex-grow:${hu}`}></span>` : ""}<span class="tierbar__ram" style=${`flex-grow:${ru}`}></span>
       <span class="tierbar__disk" style=${`flex-grow:${disk}`}></span></div>
     ${hy4 ? html`<div class="legend">
       <span><i class="sw sw--vram"></i>VRAM <b class="num">${fmt(vu)}</b></span>
       <span><i class="sw sw--ram"></i>RAM, computed on the CPU <b class="num">${fmt(ru)}</b></span></div>` : html`<div class="legend">
       <span><i class="sw sw--vram"></i>${vramLabel} <b class="num">${fmt(vu)}${vramGb == null ? "" : ` · ${fmt(vramGb, 1)} GB`}</b></span>
+      ${hu > 0 ? html`<span><i class="sw sw--helper"></i>Helper GPU <b class="num">${fmt(hu)}${helperGb == null ? "" : ` · ${fmt(helperGb, 1)} GB`}</b></span>` : ""}
       <span><i class="sw sw--ram"></i>${ramLabel} <b class="num">${fmt(ru)}${ramGb == null ? "" : ` · ${fmt(ramGb, 1)} GB`}</b></span>
-      <span><i class="sw sw--disk"></i>SSD only <b class="num">${fmt(disk)}${diskGb == null ? "" : ` · ${fmt(diskGb, 1)} GB`}</b></span></div>`}
+      <span><i class="sw sw--disk"></i>SSD only <b class="num">${fmt(disk)}${diskGb == null || disk == 0 ? "" : ` · ${fmt(diskGb, 1)} GB`}</b></span></div>`}
     <div class=${`tiles${set.length === 4 ? " tiles--4" : ""}`}>
       ${set.map((x) => {
         const v = n[x.key];
@@ -450,9 +458,11 @@ function Tiers({t, eng, hw, gpuMap}) {
           <${Spark} values=${(h[x.key] || []).map((y) => (y == null ? 0 : y))} tone=${x.tone || ""}/></div>`;
       })}
     </div>
-    ${helper ? html`<p class="card__note">${n.helper_dead ? "Helper unavailable; its selections fall back to the CPU."
+    ${helper ? html`<p class="card__note">${helperDead ? (q4 ? "Helper unavailable; its selections fall back to the lead's own tiers."
+                                                                     : "Helper unavailable; its selections fall back to the CPU.")
+      : q4 ? `Helper GPU: ${fmt(helperHeld)} experts${eng.helper_gb == null ? "" : ` (${fmt(+eng.helper_gb, 1)} GB)`} compute the picks the primary VRAM misses; the bar shows them as their own tier.`
       : `Helper GPU: ${fmt(helperHeld)} profiled cached experts${n.helper == null ? "" : ` · ${fmt(n.helper, 2)} selections / evaluated token`}.`}
-      The bar shows primary VRAM and RAM backing. The helper pool is separate; CPU backing remains available for fallback.</p>` : null}
+      ${q4 ? "" : "The bar shows primary VRAM and RAM backing. The helper pool is separate; CPU backing remains available for fallback."}</p>` : null}
     ${memNote ? html`<p class="card__note">${memNote}</p>` : null}
     ${tip ? html`<p class="card__note">${tip}</p>` : null}
   </section>`;

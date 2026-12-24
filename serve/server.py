@@ -4665,7 +4665,9 @@ class Service:
         if getattr(self, "telemetry", None) is None:
             from serve.telemetry import Telemetry
             extra_amd, extra_nv = None, None
-            if getattr(self.engine, "mixed_on", False):
+            if getattr(self, "rhelper_extra_nv", None):
+                extra_nv = list(self.rhelper_extra_nv)   # the cross-vendor helper's card (the qwen4moe rhelper)
+            elif getattr(self.engine, "mixed_on", False):
                 mcfg = getattr(self.engine, "mixed_cfg", None) or {}
                 h_be = mcfg.get("helper_backend") or ("cuda" if getattr(self, "backend", None) == "hip" else "hip")
                 h_gpu = int(mcfg.get("gpu", 0) or 0)
@@ -9866,6 +9868,20 @@ def main() -> int:
     if cfg.get("backend") == "hip":                      # (Windows: the Monitor finds the engine's cards with its hipInfo)
         from serve import telemetry
         telemetry.HIP_BIN_DIRS = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
+    # The cross-vendor remote helper (--rhelper NAME in the args): its NVIDIA card joins the Monitor's hardware
+    # readings and the GPU map (the engine's VRAM lines carry its PCI; the telemetry matches by PCI). Numbered as
+    # nvidia-smi does. None of this on other backends: the helper runs there as another card of the same vendor.
+    args_l = cfg.get("args") or []
+    if cfg.get("backend") == "hip" and "--rhelper" in args_l:
+        try:
+            q = subprocess.run(["nvidia-smi", "--query-gpu=index", "--format=csv,noheader,nounits"],
+                               capture_output=True, text=True, timeout=10)
+            idx = [int(x) for x in q.stdout.split() if x.strip().isdigit()]
+            if idx:
+                svc.rhelper_extra_nv = idx
+                print(f"[maya] the remote helper's card(s) join the Monitor: NVIDIA {idx}", flush=True)
+        except (OSError, subprocess.SubprocessError) as e:
+            print(f"[maya] nvidia-smi for the helper's card failed ({e}); the Monitor may not show it", flush=True)
     svc.model_label = maya_quants.config_label(cfg)     # (configs of every release: by their installer record)
     retired = maya_quants.retired_notice(cfg)
     if retired and not os.environ.get("MAYA_DS4_RETIRED_NOTED"):

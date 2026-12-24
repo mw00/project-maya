@@ -8,6 +8,7 @@
 #include "../../../src/qwen4moe/q4_main.cpp"
 #undef serve_session
 #undef main
+#include "../q4t_verity.h"
 
 namespace {
 std::vector<int> selected;
@@ -17,6 +18,9 @@ bool expected_gpu = false;
 uint64_t expected_keep_free = 512ull << 20;
 bool encoding = false;
 int encode_calls = 0;
+bool helper_launch_expected = false;
+int helper_calls = 0;
+q4::gpu_backend_options helper_options;
 
 void check(bool ok, const char * why) {
     if (!ok) {
@@ -57,6 +61,14 @@ std::unique_ptr<backend> make_gpu_backend(const model & m, const gpu_backend_opt
     c.n_seq_max = opt.n_seq_max;
     c.mtp = opt.mtp;
     return make_cpu_backend(m, c);
+}
+
+// This harness replaces the GPU process boundary as well as the GPU factory.
+// A helper must never be launched by ordinary vision startup.
+void run_gpu_rhelper_serve(const model &, const gpu_backend_options & opt, const std::string &) {
+    ::check(helper_launch_expected, "ordinary vision startup must not enter the helper role");
+    ++helper_calls;
+    helper_options = opt;
 }
 
 void register_vision_gpu() { set_vision_gpu(unused_runner); }
@@ -173,5 +185,34 @@ int main() {
         encoding = false;
     }
     std::printf("vision device selection: %d failures\n", failures);
+#if defined(Q4T_HAS_VERITY)
+    if (q4t::verity_enabled()) {
+        q4t::verity_fixture fixture(model);
+        setenv("MAYA_Q4_RHELPER_VERITY", "1", 1);
+        setenv("MAYA_Q4_GPU_EXPERTS_RAM", "0", 1);
+        helper_launch_expected = true;
+        for (const std::string reserve : {"3", "8,0", "0,8"}) {
+            helper_calls = 0;
+            std::vector<std::string> args = {"helper-reserve-cli-test", "--model", fixture.path,
+                "--rhelper-serve", "cli-reserve-test", "--repeatable", "--drafting", "off",
+                "--parallel", "1", "--ignore-cal", "--backend", gpu, "--gpus", "1",
+                "--reserve-gb", reserve};
+            std::vector<char *> argv;
+            for (auto & arg : args) argv.push_back(&arg[0]);
+            argv.push_back(nullptr);
+            check(::run((int)args.size(), argv.data()) == 0, "helper CLI startup failed");
+            check(helper_calls == 1, "helper CLI must reach helper boundary exactly once");
+            check(helper_options.devices == std::vector<int>{1}, "helper CLI lost explicit singleton 1");
+            check(helper_options.vram_reserve == (reserve == "3" ? 3ull << 30 : 512ull << 20),
+                  "helper CLI changed scalar reserve semantics");
+            const std::vector<uint64_t> expected = reserve == "3" ? std::vector<uint64_t>{} :
+                reserve == "8,0" ? std::vector<uint64_t>{8ull << 30, 0} : std::vector<uint64_t>{0, 8ull << 30};
+            check(helper_options.vram_reserve_each == expected, "helper CLI dropped or reordered reserve list");
+        }
+        helper_launch_expected = false;
+        unsetenv("MAYA_Q4_RHELPER_VERITY");
+        unsetenv("MAYA_Q4_GPU_EXPERTS_RAM");
+    }
+#endif
     return failures ? 1 : 0;
 }

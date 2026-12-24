@@ -313,6 +313,28 @@ void test_kv_place() {
               "RAM %d %%: ring %llu, %llu bytes on the drive", pct, (unsigned long long) s.ring,
               (unsigned long long) p2.file_bytes);
     }
+    // A published helper-capacity hint must not override an explicit zero-RAM limit.
+    // Even when the helper cannot hold the overflow, the unsupported RAM path stays closed.
+    k.experts_ram_pct  = 0;
+    k.rhelper_capacity = 1;
+    q4w_plan no_ram;
+    const q4_mem_split helper = q4_mem_plan(*m, wo, di, 0, 0, need, k, no_ram);
+    CHECK(no_ram.ram_bytes == 0 && helper.ram_experts == 0 && no_ram.file_bytes > 0,
+          "helper capacity overrode explicit zero RAM: %llu RAM, %llu file",
+          (unsigned long long) no_ram.ram_bytes, (unsigned long long) no_ram.file_bytes);
+    q4w_plan multi_no_ram;
+    q4_dev_info multi_di = di;
+    multi_di.mem_total = multi_di.mem_free;
+    q4w_options multi_wo = wo;
+    const int layers_first = (int) m->hp().n_layer / 2;
+    multi_wo.layer_counts = {layers_first, (int) m->hp().n_layer - layers_first};
+    const std::vector<q4_dev_info> dis(2, multi_di);
+    const std::vector<q4_mem_need> needs(2, need);
+    const q4_mem_split_multi multi = q4_mem_plan_multi(*m, multi_wo, dis, 0, 0, needs, k, multi_no_ram);
+    CHECK(multi_no_ram.ram_bytes == 0 && multi.ram_experts == 0 && multi_no_ram.file_bytes > 0,
+          "multi-device helper capacity overrode explicit zero RAM: %llu RAM, %llu file",
+          (unsigned long long) multi_no_ram.ram_bytes, (unsigned long long) multi_no_ram.file_bytes);
+    k.rhelper_capacity = UINT64_MAX;
     std::printf("ring kept: ok\n");
 }
 

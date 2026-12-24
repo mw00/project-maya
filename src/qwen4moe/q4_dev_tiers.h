@@ -38,6 +38,11 @@ struct q4_mem_knobs {
     std::vector<uint64_t> vram_caps;      // per-device caps when MAYA_Q4_GPU_VRAM_MIB is comma-separated
     int                   experts_vram_pct = -1;  // -1: as the budget allows
     int                   experts_ram_pct  = -1;  // -1: as the pin budget allows
+    // The remote helper's expert capacity in device bytes (a hint the serve publishes for the lead's NEXT plan).
+    // UINT64_MAX: no helper — the env pct rules. 0: configured helper with unknown capacity — pin nothing.
+    // > 0: cap RAM to overflow beyond the reported capacity, without raising an explicit RAM limit. The
+    // remaining file tier may still be too large for the helper and require refusal/fallback.
+    uint64_t              rhelper_capacity = UINT64_MAX;
     int                   kv_ram           = -1;  // -1: auto; 0 never; 1 always
     int                   kv_vram_ctx      = -1;  // -1: unset; >= 0: positions whose KV pages stay in VRAM (rest in RAM)
     int                   mtp_vram         = -1;  // -1: auto (Pascal only); 0 off; 1 pin MTP layer experts in VRAM

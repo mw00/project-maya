@@ -15,6 +15,7 @@
 // The Metal compiler (src/qwen4moe/metal/) reads only the type ids and q4_i8g128_row_bytes: the kernels name types by
 // these ids, and the rest of the reader is host code.
 #if !defined(__METAL_VERSION__)
+#    include <array>
 #    include <cstddef>
 #    include <cstdint>
 #    include <memory>
@@ -111,6 +112,23 @@ struct gguf_tensor {
 
 class mapped_file;
 
+// Kernel-measured digest of an immutable, retained file description. This is
+// content identity, not a publisher signature or authorization decision.
+struct gguf_verity_identity {
+    uint32_t version = 0;
+    uint16_t algorithm = 0, size = 0;
+    uint64_t file_bytes = 0;
+    std::array<uint8_t, 64> digest{};
+    bool valid() const {
+        return version == 1 && file_bytes &&
+               ((algorithm == 1 && size == 32) || (algorithm == 2 && size == 64));
+    }
+    bool operator==(const gguf_verity_identity & x) const {
+        return valid() && x.valid() && version == x.version && algorithm == x.algorithm && size == x.size &&
+               file_bytes == x.file_bytes && digest == x.digest;
+    }
+};
+
 // the tensor a PLE table file (convert_hf_to_gguf.py --ple-only) holds, and nothing else
 extern const char * const k_ple_table_tensor;  // "per_layer_token_embd.weight"
 
@@ -132,6 +150,10 @@ public:
     static std::unique_ptr<gguf_model_file> open(const std::vector<std::string> & paths);
     // Opens one file on its own: split keys are not followed (a part of a split model reads as that part alone).
     static std::unique_ptr<gguf_model_file> open_file(const std::string & path);
+    // Narrow identity opt-in: one verity-protected GGUF, no split discovery,
+    // FITQ resolution or external files. Measurement precedes mmap and parsing.
+    // Never enables fs-verity and never reopens the measured pathname.
+    static std::unique_ptr<gguf_model_file> open_verity(const std::string & path);
     // Opens a FITQ 1.0 model folder or .fitq file and exposes it through the standard gguf_model_file view.
     static std::unique_ptr<gguf_model_file> open_fitq(const std::string & path);
     ~gguf_model_file();
@@ -177,12 +199,14 @@ public:
     bool get_key_or_arr(const std::string & key, std::vector<float> & out, size_t n) const;
 
     bool                is_fitq() const { return fitq_ != nullptr; }
+    const gguf_verity_identity & verity_identity() const { return verity_; }
 
     const std::vector<gguf_tensor> & tensors() const { return tensors_; }
     const gguf_tensor *              tensor(const std::string & name) const;
 
 private:
     gguf_model_file();
+    static std::unique_ptr<gguf_model_file> open_one(const std::string & path, bool require_verity);
     friend struct fitq_view_builder;
 
     std::string                                  path_;
@@ -198,6 +222,7 @@ private:
     std::vector<gguf_tensor>                     tensors_;
     std::unordered_map<std::string, size_t>      tensor_index_;
     std::unique_ptr<fitq_backing>                fitq_;
+    gguf_verity_identity                         verity_;
 };
 
 // The names of the regular files in a directory (UTF-8 on every OS), sorted; empty when it cannot be read.

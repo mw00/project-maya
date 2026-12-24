@@ -3514,6 +3514,21 @@ See [Choosing the GPU cache](QWEN4.md#choosing-the-gpu-cache) for KVarN, FP16 ta
 | `MAYA_Q4_GPU_PEER` | unset (probe each GPU pair) | Multi-GPU CUDA / HIP: after enabling peer access between GPUs, `maya-qwen4moe` probes each pair with a 1 MiB round-trip copy and disables peer access in both directions when a PCIe fabric silently reads back zeros (ACS/IOMMU), staging copies through the host instead. `0` or `off` forces host-staged copies for every pair (same answers; useful for troubleshooting or A/B checks). Single-GPU runs ignore it |
 | `MAYA_Q4_RES16` | unset (`2` / `fp16`) | CUDA `maya-qwen4moe` prompt fast path: stores the prefill residual stream in 16-bit (`2` or `fp16` for FP16, `1` or `bf16` for BF16) to cut memory bandwidth during prompt reading; `0` keeps the full FP32 residual stream. Ignored under `--repeatable` (which always uses FP32) |
 | `MAYA_Q4_POOL_SPIN_US` | `0` | Opt-in microseconds (`0..1000000`) that `maya-qwen4moe`'s CPU thread pool spins before sleeping on a condition variable between jobs (`0`: sleep immediately, default) |
+| `MAYA_Q4_RHELPER`, `MAYA_Q4_RHELPER_SERVE` | unset (off) | Fallback names for `--rhelper NAME` (lead) and `--rhelper-serve NAME` (helper). Review-only Linux GPU transport; choose exactly one role per process. The helper holds the lead's complement of routed experts. Both peers require matching builds with **wire v5**, explicit verity opt-in and the restricted execution contract below; older wire versions cannot attach. Without either role the feature is off. See the [cold transport contract](qwen4moe/RHELPER.md) |
+| `MAYA_Q4_RHELPER_VERITY` | unset (off) | Exactly `1` opts into an already fs-verity-protected single GGUF with embedded assets, measured on the retained FD before mapping/parsing. Does not enable fs-verity or accept unprotected weights. Requires `qwen4exp`, F32 routed experts with **fused gate/up**, `--repeatable --drafting off --parallel 1`, `MAYA_Q4_GPU_EXPERTS_RAM=0`, cold placement, one lead device and one helper device. FITQ, separate gate/up, quantized routed tensors, split GGUF, external PLE/MTP, active MTP, RAM lanes and explicit layer splits/hot orders are refused. Mutual measured-asset, resolved-selection and numerical-contract comparison/acknowledgement precedes the helper GPU factory. Embedded MTP bytes are covered but MTP execution is not selected. Unsupported identity/execution uses ordinary local lead fallback unless strict; helper serve always rejects. Feature-off behavior is unchanged |
+| `MAYA_Q4_RHELPER_MODE` | `auto` (cold) | Fallback for `--rhelper-mode auto|cold`; both use cold placement. `hot` is recognized but rejected as not implemented. The explicit flag takes precedence unless it is `auto` |
+| `MAYA_Q4_RHELPER_TIMEOUT_S` | `900` | Lead waits `1..3600` seconds for the helper's readiness handshake; out-of-range values leave the default. On failure it warns and uses its own drive tier, unless strict mode is enabled |
+| `MAYA_Q4_RHELPER_STRICT` | `0` | Exactly `1` makes unsupported/missing identity or execution proof, or a failed helper attachment, a lead startup error. Otherwise identity/execution refusal disables the helper and preserves ordinary local options; attachment failure falls back to the lead's drive tier. Helper serve always rejects unsupported proofs, independently of this setting |
+| `MAYA_Q4_RHELPER_JOB_TIMEOUT_MS` | `30000` | Timeout for one helper job acknowledgement; accepted range `100..600000` milliseconds (out-of-range values leave the default) |
+
+The helper planner leaves at least `max(--reserve-gb, 512 MiB + max_T * 256 KiB)`
+outside its weight/state plan for scratch and runtime growth. Reserve lists are in engine
+order, not physical GPU order: a singleton helper uses entry 0 even for `--gpus 1`,
+rejects lists with multiple entries before IPC/GPU construction, and normalizes
+both scalar and vector reserves to the scratch-adjusted floor. The identity proof
+establishes immutable asset/selection agreement under the negotiated numerical
+semantics, not model authenticity or executable attestation. CPU-emulated checks
+are not native CUDA/HIP/SYCL qualification; this helper remains review-only.
 
 ## NemoChonk Nano: the CPU lane's flow pipeline
 
