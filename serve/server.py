@@ -3854,11 +3854,6 @@ class Service:
         """A request's sampling fields and logit_bias, checked (a ValueError is the 400) and kept in the form the engine
         line takes, before anything is sent.  A logit_bias needs an engine that applies it (INFO logit_bias=1): an
         older one would answer as if it had none."""
-        if self.nc_tool_thinking:
-            # The client cannot override the native close or supply a second protocol's thinking settings.
-            for key in list(req):
-                if key.startswith("_think_") or key == "_engine_nc_soft":
-                    req.pop(key)
         check_request_sampling(req)
         tb = request_think_budget(req)
         if tb is not None:
@@ -4007,14 +4002,11 @@ class Service:
 
     def with_shared(self, req: dict, api: str) -> dict:
         """The request with the shared thinking level and max tokens filled in where it has none of its own."""
-        if self.nc_tool_thinking and api == "openai":
-            # An explicit False must disable reasoning even when a shared level is set.
-            reasoning = req.get("reasoning")
-            nested = reasoning.get("effort") if isinstance(reasoning, dict) else None
-            for value in (req.get("reasoning_effort"), nested):
-                if value is not None and value != "":
-                    req = {**req, "reasoning_effort": "none" if value is False else value}
-                    break
+        if self.nc_tool_thinking and api == "openai" and req.get("tools") and req.get("reasoning_effort") is False:
+            # A forced call must stay on the original prefill path even with a shared thinking level.
+            choice = req.get("tool_choice")
+            if choice == "required" or (isinstance(choice, dict) and choice.get("type") == "function"):
+                req = {**req, "reasoning_effort": "none"}
         s = self.shared
         if not s:
             return req
@@ -4026,7 +4018,7 @@ class Service:
         if effort:
             if api == "openai":
                 ctk = req.get("chat_template_kwargs") if isinstance(req.get("chat_template_kwargs"), dict) else {}
-                if not req.get("reasoning_effort") and (self.nc_tool_thinking or not req.get("reasoning")) and \
+                if not req.get("reasoning_effort") and not req.get("reasoning") and \
                         "enable_thinking" not in ctk and "reasoning_effort" not in ctk:
                     req["reasoning_effort"] = effort
                     filled = True
@@ -5118,7 +5110,7 @@ class Service:
             return None
         openings = [[sp["[TOOL_CALLS]"], *self.tok.encode(n), sp["[ARGS]"]] for n in names]
         # Open, one reasoning token, close, the longest opening, {} and EOS.
-        if max_new and 0 < max_new < max(map(len, openings)) + 6:
+        if max_new and 0 < max_new < max(map(len, openings), default=0) + 6:
             return None
         return openings
 
@@ -5156,13 +5148,14 @@ class Service:
         after = None
         if self.nc_tool_thinking and force is not None and tools:
             names = [t["name"] for t in tools if isinstance(t, dict) and isinstance(t.get("name"), str) and t["name"]]
-            if len(names) != len(tools) or (force and force not in names):
-                raise ValueError("tool_choice must name a declared function")
-            if force:
-                tools = [t for t in tools if t.get("name") == force]
-                names = [force]
-            given["_nc_names"] = names
-            after = self._nc_openings(names, kwargs, max_new)
+            allowed = [force] if force else names
+            after = self._nc_openings(allowed, kwargs, max_new)
+            if after is not None:
+                if len(names) != len(tools) or (force and force not in names):
+                    raise ValueError("tool_choice must name a declared function")
+                if force:
+                    tools = [t for t in tools if t["name"] == force]
+                given["_nc_names"] = allowed
         if force is not None and tools and not after:
             kwargs["enable_thinking"] = False
             if getattr(self.template, "qwen4", False):   # (its template refuses an effort beside thinking off)
@@ -6218,6 +6211,9 @@ class Service:
         responses = (sampling or {}).get("_responses") is True
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
         nc_names = (sampling or {}).get("_nc_names")
+        if nc_names:
+            # Only the engine controls the native close during forced reasoning.
+            sampling = {k: v for k, v in sampling.items() if not k.startswith("_think_") and k != "_engine_nc_soft"}
         glm = getattr(self.template, "glm_effort", False) or getattr(self.template, "glm_dsa", False)
         reject_tool_protocol = glm and (sampling or {}).get("_api") in ("openai", "web")
         def new_parser(in_thinking=None, note=False):

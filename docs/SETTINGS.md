@@ -3472,10 +3472,10 @@ those already take the two-pass path.
 |---|---|---|
 | `MAYA_NC_TOOL_THINKING` | off | Set to `1` in the server environment or the run config's `env` to allow reasoning before OpenAI required or named calls and Anthropic `any` or `tool` calls. |
 
-Rebuild `maya-nemochonk` for the one-pass path. The server keeps the call prefill on older engines, with thinking
-disabled or when the output limit is too small for both steps. Reasoning streams as usual. Forced calls are sent
-only after the server checks their names and JSON arguments. A truncated call ends at the token limit.
-Invalid output at EOS produces an engine error (HTTP 422 or a stream error).
+Rebuild `maya-nemochonk` to use this option. With thinking disabled, an older engine or too few output tokens,
+the server keeps the original call prefill, tool list and streaming behavior. Automatic tool choice is unchanged.
+When reasoning precedes a forced call, reasoning streams immediately. The server checks call names and JSON
+arguments before sending calls. Invalid output at EOS produces an engine error (HTTP 422 or a stream error).
 
 ## NemoChonk Nano: session parking (`MAYA_NC_SLOT_KEEP`)
 

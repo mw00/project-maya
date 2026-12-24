@@ -158,8 +158,15 @@ class TestNemoChonkFrontend(unittest.TestCase):
         self.assertEqual(first.call.arguments, {"x": {"y": 7}})
         self.assertEqual(parser.finish(), [])
         for options in ({"reasoning_effort": "none"}, {"chat_template_kwargs": {"enable_thinking": False}},
-                        {"limit": 4}):
-            self.assertEqual(prepare(**options)[-1]["_prefill"], "[TOOL_CALLS]ping[ARGS]")
+                        {"limit": 4}, {"tool_choice": "auto", "reasoning_effort": False},
+                        {"tools": [], "reasoning": {"summary": "auto"}}):
+            with self.subTest(options=options):
+                svc.shared = {"reasoning_effort": "low"}
+                svc.nc_tool_thinking = False
+                baseline = prepare(**options)
+                svc.nc_tool_thinking = True
+                self.assertEqual(prepare(**options), baseline)
+        svc.shared = {}
         svc.default_effort = "none"
         self.assertFalse(prepare()[1])
         svc.shared = {"reasoning_effort": "low"}
@@ -169,8 +176,13 @@ class TestNemoChonkFrontend(unittest.TestCase):
         with self.assertRaises(ValueError):
             prepare(reasoning_effort="bogus")
         eng.info = {"think_open": 1}
-        self.assertFalse(prepare()[1])
-        self.assertFalse(prepare()[-1].get("_starts_after"))
+        ids, thinking, tools, n, kw = prepare()
+        self.assertFalse(thinking)
+        self.assertIn("weather", self.tok.decode(ids))
+        self.assertEqual(kw["_prefill"], "[TOOL_CALLS]ping[ARGS]")
+        eng.out_ids = self.tok.encode('{"x": 7}') + [sp["</s>"]]
+        events = [e.kind for k, e in svc.run(ids, thinking, tools, n, kw, threading.Event()) if k == "event"]
+        self.assertIn("tool_args", events)
 
     def test_forced_thinking_http(self):
         import urllib.request
