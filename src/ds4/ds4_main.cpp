@@ -2479,6 +2479,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             std::vector<int> got;             // a round's tokens still to write, the last first
             maya::ds4::LogprobRow tok_lp;   // (logprobs=<k>: tok's row, and got's rows as got)
             std::vector<maya::ds4::LogprobRow> got_lp;
+            // MAYA_DS4_PIPE_SPEC: the part's raw drafts/confidences for the token they follow (praw_tok)
+            std::vector<int> praw;
+            std::vector<float> pconf;
+            int praw_tok = -1;
         };
         const int nseq = m.seq_count();
         std::vector<long long> seq_rid((size_t) nseq, -1);   // the request in each conversation (-1: idle)
@@ -2847,25 +2851,204 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // Drained - every group's step waited for and its tokens picked - before anything else uses the model (bind).
         struct PipeGroup {
             int slot = 0;
+            bool spec = false;
             std::vector<Act*> acts;
             std::vector<char> closing;
+            std::vector<std::vector<int>> sent;   // (spec: the drafts each conversation's window sent)
+            std::vector<std::vector<float>> sent_conf;
+            std::vector<int> lens;
         };
         std::deque<PipeGroup> pipe_q;   // in flight, oldest first (two at most)
         const int pipe_min = std::max(2, env_count("MAYA_DS4_PIPE_MIN", 4));
+        const bool pipe_remote = m.pipe_remote_part();   // (the head and sampler live on the part)
+        const bool pipe_spec_on = [&] {
+            const char* v = read_env("MAYA_DS4_PIPE_SPEC");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        const bool use_pipe_spec = pipe_spec_on && spec && m.pipe_remote_part() && m.draft_block() > 0;
+        const int pipe_min_eff = use_pipe_spec ? 2 : pipe_min;
+        const bool pipe_trace = [&] {
+            const char* v = read_env("MAYA_DS4_PIPE_TRACE");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        double pipe_tr_put = 0, pipe_tr_wait = 0, pipe_tr_rows = 0, pipe_tr_last = 0;
+        double pipe_cost_last = 0;
+        long long pipe_tr_n = 0;
+        if (pipe_spec_on)
+            std::fprintf(stderr, "maya ds4 serve: MAYA_DS4_PIPE_SPEC=%s (pipelined speculative groups over the part)\n",
+                         use_pipe_spec ? "on" : "off (needs MAYA_DS4_PIPE=1 front, DSpark and a remote part)");
+        const auto pipe_sample_of = [](const Act* a) {
+            maya::ds4::Model::PipeSample s;
+            const Req& r = a->r;
+            s.temperature = r.temperature;
+            s.top_p = r.top_p;
+            s.top_k = r.top_k;
+            s.min_p = r.min_p;
+            s.seed = r.seed;
+            s.counter = a->counter;
+            s.pen_n = r.pen_n < 0 ? INT_MAX : r.pen_n;
+            s.pen_repeat = std::isfinite(r.pen_repeat) && r.pen_repeat > 0.0f ? r.pen_repeat : 1.0f;
+            s.pen_freq = std::isfinite(r.pen_freq) ? r.pen_freq : 0.0f;
+            s.pen_present = std::isfinite(r.pen_present) ? r.pen_present : 0.0f;
+            return s;
+        };
         const auto pipe_put = [&](const std::vector<Act*>& grp) -> bool {
             PipeGroup pg;
             pg.slot = pipe_q.empty() ? 0 : pipe_q.back().slot ^ 1;
-            std::vector<int> sv, tv;
-            for (Act* a : grp) {
-                sv.push_back(a->seq);
-                tv.push_back(a->tok);
-                pg.closing.push_back(close_think(*a) ? 1 : 0);
-            }
+            pg.spec = use_pipe_spec;
+            std::vector<int> sv;
+            std::vector<maya::ds4::Model::PipeSample> sps;
+            sps.reserve(grp.size());
+            bool ok = false;
             const maya::ds4::Stats ps0 = m.stats();
-            const bool pok = m.pipe_submit(pg.slot, sv.data(), tv.data(), (int) grp.size(), err);
+            if (!pg.spec) {
+                std::vector<int> tv;
+                for (Act* a : grp) {
+                    sv.push_back(a->seq);
+                    tv.push_back(a->tok);
+                    pg.closing.push_back(close_think(*a) ? 1 : 0);
+                    sps.push_back(pipe_sample_of(a));
+                }
+                ok = m.pipe_submit(pg.slot, sv.data(), tv.data(), (int) grp.size(), sps.data(), err);
+            } else {
+                const int n = (int) grp.size();
+                const int share = std::max(2, m.verify_max() / std::max(1, n));
+                std::vector<std::vector<int>> rows((size_t) n), raw_d((size_t) n);
+                std::vector<std::vector<float>> raw_c((size_t) n);
+                std::vector<const int*> tp((size_t) n, nullptr);
+                pg.sent.resize((size_t) n);
+                pg.sent_conf.resize((size_t) n);
+                pg.lens.assign((size_t) n, 1);
+                std::vector<int> room_all((size_t) n, 1), rooms((size_t) n, 1), tok((size_t) n, -1);
+                std::vector<char> tried((size_t) n, 0);
+                for (int i = 0; i < n; ++i) {
+                    Act& a = *grp[(size_t) i];
+                    const Req& r = a.r;
+                    int room = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.seq_pos(a.seq));
+                    const bool cl = close_think(a);
+                    if (cl) room = 1;
+                    else if (a.in_think)
+                        room = (int) r.soft_room(std::min<long long>(room, r.think_budget - a.produced), a.produced);
+                    pg.closing.push_back(cl ? 1 : 0);
+                    room_all[(size_t) i] = room;
+                    rooms[(size_t) i] = std::min(room, share);
+                    const bool try_spec = r.spec < 0 ? spec : r.spec != 0;
+                    const bool raw_ok = a.praw_tok == a.tok && !a.praw.empty();
+                    if (raw_ok) {
+                        raw_d[(size_t) i] = std::move(a.praw);
+                        raw_c[(size_t) i] = std::move(a.pconf);
+                    }
+                    a.praw.clear();
+                    a.pconf.clear();
+                    a.praw_tok = -1;
+                    tok[(size_t) i] = a.tok;
+                    tried[(size_t) i] = (!cl && room > 1 && try_spec && raw_ok) ? 1 : 0;
+                }
+                // DS4_DRAFT_COST: plan the group's windows together by their measured frame cost (as the sync
+                // --parallel path does); fall back to the fixed conf/cum cut when policy is off or n == 1.
+                static const bool pipe_policy = [] {
+                    const char* v = std::getenv("MAYA_DS4_PIPE_DRAFT_POLICY");
+                    return v != nullptr && std::atoi(v) != 0;
+                }();
+                maya::spec::DraftPolicy* sp =
+                    pipe_policy && dc != nullptr && n >= 2
+                        ? &dc->shared[(size_t) (std::min(n, (int) dc->shared.size() + 1) - 2)]
+                        : nullptr;
+                std::vector<std::vector<double>> qs((size_t) n);
+                std::vector<const double*> pq;
+                std::vector<int> plen, pcap, pix;
+                int fixed_rows = 0;
+                double fixed_tok = 0.0;
+                for (int i = 0; i < n; ++i) {
+                    Act& a = *grp[(size_t) i];
+                    const Req& r = a.r;
+                    std::vector<int>& d = raw_d[(size_t) i];
+                    std::vector<float>& c = raw_c[(size_t) i];
+                    if (!tried[(size_t) i]) {
+                        ++fixed_rows;
+                        fixed_tok += 1.0;
+                        continue;
+                    }
+                    const int room = rooms[(size_t) i];
+                    const float cmin = r.conf >= 0 ? r.conf : conf_min;
+                    if (sp != nullptr && r.cum < 0) {
+                        int k = 0;
+                        while (k < (int) d.size() && k < room_all[(size_t) i] - 1 &&
+                               k < maya::spec::DraftPolicy::kMaxT - 1 && c[(size_t) k] >= cmin)
+                            ++k;
+                        qs[(size_t) i].resize((size_t) k);
+                        dc->alone.chain(c.data(), k, qs[(size_t) i].data());
+                        pq.push_back(qs[(size_t) i].data());
+                        plen.push_back(k);
+                        pcap.push_back(room_all[(size_t) i]);
+                        pix.push_back(i);
+                        continue;
+                    }
+                    const float cum_min = r.cum >= 0 ? r.cum : dspark_cum_default();
+                    const int maxd = std::max(0, std::min(room - 1, std::min(share - 1, (int) d.size())));
+                    int keep = 0;
+                    float cum = 1.0f;
+                    while (keep < maxd && c[(size_t) keep] >= cmin && (cum *= c[(size_t) keep]) >= cum_min)
+                        ++keep;
+                    d.resize((size_t) keep);
+                    c.resize((size_t) keep);
+                    if (sp != nullptr) {
+                        qs[(size_t) i].resize((size_t) keep);
+                        dc->alone.chain(c.data(), keep, qs[(size_t) i].data());
+                        fixed_rows += keep + 1;
+                        fixed_tok += maya::spec::DraftPolicy::tokens(qs[(size_t) i].data(), keep);
+                    }
+                }
+                if (sp != nullptr) {
+                    int64_t ctx = 0;
+                    for (Act* a : grp) ctx = std::max<int64_t>(ctx, m.seq_pos(a->seq));
+                    sp->set_context(ctx);
+                    std::vector<int> prow(pix.size(), 1);
+                    sp->plan(pq.data(), plen.data(), pcap.data(), (int) pix.size(), m.verify_max(), fixed_rows, fixed_tok,
+                             prow.data());
+                    for (size_t j = 0; j < pix.size(); ++j) {
+                        const int i = pix[j];
+                        raw_d[(size_t) i].resize((size_t) (prow[j] - 1));
+                        raw_c[(size_t) i].resize((size_t) (prow[j] - 1));
+                    }
+                }
+                (void) tok;
+                for (int i = 0; i < n; ++i) {
+                    Act& a = *grp[(size_t) i];
+                    const Req& r = a.r;
+                    if (!tried[(size_t) i]) {
+                        raw_d[(size_t) i].clear();
+                        raw_c[(size_t) i].clear();
+                    }
+                    pg.sent[(size_t) i] = raw_d[(size_t) i];
+                    pg.sent_conf[(size_t) i] = raw_c[(size_t) i];
+                    rows[(size_t) i].reserve((size_t) 1 + pg.sent[(size_t) i].size());
+                    rows[(size_t) i].push_back(tok[(size_t) i]);
+                    rows[(size_t) i].insert(rows[(size_t) i].end(), pg.sent[(size_t) i].begin(),
+                                            pg.sent[(size_t) i].end());
+                    pg.lens[(size_t) i] = (int) rows[(size_t) i].size();
+                    tp[(size_t) i] = rows[(size_t) i].data();
+                    sv.push_back(a.seq);
+                    sps.push_back(pipe_sample_of(&a));
+                    maya::ds4::Model::PipeSample& sm = sps.back();
+                    const bool cl = pg.closing[(size_t) i] != 0;
+                    const bool try_spec = r.spec < 0 ? spec : r.spec != 0;
+                    sm.draft_max = (!cl && room_all[(size_t) i] > 1 && try_spec)
+                                       ? std::max(0, std::min(room_all[(size_t) i] - 1, share - 1))
+                                       : 0;
+                    sm.draft_conf = r.conf >= 0 ? r.conf : conf_min;
+                    sm.draft_cum = r.cum >= 0 ? r.cum : dspark_cum_default();
+                }
+                const double tput0 = pipe_trace ? now_ms() : 0.0;
+                ok = m.pipe_spec_submit(pg.slot, sv.data(), tp.data(), pg.lens.data(), n, sps.data(), err);
+                if (pipe_trace) {
+                    pipe_tr_put += now_ms() - tput0;
+                    for (int x : pg.lens) pipe_tr_rows += x;
+                }
+            }
             const maya::ds4::Stats ps1 = m.stats();
             for (Act* a : grp) add_step_stats(*a, ps0, ps1, grp.size() > 1);
-            if (!pok) {
+            if (!ok) {
                 std::fprintf(stderr, "ds4: %s\n", err.c_str());
                 fault_why = err;
                 for (Act* a : grp) {
@@ -2883,6 +3066,81 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             PipeGroup pg = std::move(pipe_q.front());
             pipe_q.pop_front();
             const maya::ds4::Stats pc0 = m.stats();
+            if (pg.spec) {
+                std::vector<maya::ds4::Model::PipeSpecResult> res;
+                const double twait0 = pipe_trace ? now_ms() : 0.0;
+                const bool ok = m.pipe_spec_complete(pg.slot, res, err);
+                const maya::ds4::Stats pc1 = m.stats();
+                for (Act* a : pg.acts) {
+                    a->exp_tot += pc1.experts - pc0.experts;
+                    a->exp_cpu += pc1.cpu_experts - pc0.cpu_experts;
+                    a->store_hits += pc1.store_hits - pc0.store_hits;
+                    a->store_misses += pc1.store_misses - pc0.store_misses;
+                    a->stream_exp += pc1.stream_experts - pc0.stream_experts;
+                    a->store_wait_ms += pc1.store_wait_ms - pc0.store_wait_ms;
+                    a->engram_ms += pc1.engram_ms - pc0.engram_ms;
+                }
+                if (!ok) {
+                    std::fprintf(stderr, "ds4: %s\n", err.c_str());
+                    fault_why = err;
+                }
+                const double tcost = dc != nullptr ? now_ms() : 0.0;
+                if (dc != nullptr && ok) {
+                    if (pg.acts.size() >= 2 && pipe_cost_last > 0) {
+                        const double dt = tcost - pipe_cost_last;
+                        int rows_all = 0;
+                        for (int x : pg.lens) rows_all += x;
+                        const size_t idx = (size_t) (std::min((int) pg.acts.size(), (int) dc->shared.size() + 1) - 2);
+                        if (dt > 0 && rows_all > 0) dc->shared[idx].observe_cost(rows_all, dt);
+                    }
+                    pipe_cost_last = tcost;
+                }
+                if (pipe_trace) {
+                    pipe_tr_wait += now_ms() - twait0;
+                    ++pipe_tr_n;
+                    if (pipe_tr_n % 64 == 0) {
+                        const double now = now_ms();
+                        const double period = pipe_tr_last > 0 ? (now - pipe_tr_last) / 64.0 : 0.0;
+                        pipe_tr_last = now;
+                        std::fprintf(stderr,
+                                     "maya ds4 pipe spec trace: frames=64 put_ms=%.2f wait_ms=%.2f period_ms=%.2f "
+                                     "rows=%.2f\n", pipe_tr_put / 64.0, pipe_tr_wait / 64.0, period,
+                                     pipe_tr_rows / 64.0);
+                        pipe_tr_put = pipe_tr_wait = pipe_tr_rows = 0;
+                    }
+                }
+                for (size_t i = 0; i < pg.acts.size(); ++i) {
+                    Act& a = *pg.acts[i];
+                    a.inflight = false;
+                    if (!ok || i >= res.size()) {
+                        a.finish = "cancel";
+                        a.done = true;
+                        continue;
+                    }
+                    const maya::ds4::Model::PipeSpecResult& rr = res[i];
+                    const int sent_n = i < pg.sent.size() ? (int) pg.sent[i].size() : 0;
+                    const int macc = std::max(0, std::min(rr.accepted, sent_n));
+                    if (dc != nullptr && sent_n > 0 && i < pg.sent_conf.size() && !pg.sent_conf[i].empty())
+                        dc->alone.observe_drafts(pg.sent_conf[i].data(), sent_n, macc);
+                    const bool cl = pg.closing[i] != 0;
+                    const int nxt = cl ? a.r.think_end : rr.next;
+                    a.praw = std::move(rr.drafts);
+                    a.pconf = std::move(rr.conf);
+                    a.praw_tok = (!cl && nxt == rr.next) ? nxt : -1;
+                    a.counter += (unsigned long long) macc + 1;
+                    a.d_off += (long long) sent_n;
+                    a.d_acc += (long long) macc;
+                    a.cool = false;
+                    std::vector<int> got;
+                    got.reserve((size_t) macc + 1);
+                    for (int k = 0; k < macc; ++k) got.push_back(pg.sent[i][(size_t) k]);
+                    got.push_back(nxt);
+                    std::reverse(got.begin(), got.end());
+                    a.got = std::move(got);
+                    next_tok(a);
+                }
+                return;
+            }
             const bool ok = m.pipe_complete(pg.slot, err);
             const maya::ds4::Stats pc1 = m.stats();
             for (Act* a : pg.acts) {
@@ -2907,7 +3165,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     a.done = true;
                     continue;
                 }
-                penalties(a.r);
+                if (!pipe_remote) penalties(a.r);   // (remote part sampled each row with its own penalties in its step)
                 m.set_logprobs(a.r.logprobs, pg.closing[i] ? a.r.think_end : -1);
                 a.tok = m.pipe_sample(pg.slot, (int) i, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed,
                                       a.counter++);
@@ -2997,7 +3255,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             // pipelined rounds (MAYA_DS4_PIPE, above): this round's ready conversations submitted, the older group taken
             size_t in_air = 0;
             for (const PipeGroup& pg : pipe_q) in_air += pg.acts.size();
-            bool pipe_go = need.size() + in_air >= (size_t) pipe_min && m.pipe_ready();
+            bool pipe_go = need.size() + in_air >= (size_t) pipe_min_eff && m.pipe_ready();
             for (size_t i = 0; pipe_go && i < acts.size(); ++i) {
                 const Act& a = *acts[i];
                 if (!a.reading && !a.done && (a.r.logprobs >= 0 || !a.r.bias.empty())) pipe_go = false;
@@ -3031,6 +3289,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 return;
             }
             pipe_drain();   // (not pipelined: any group in flight first)
+            for (Act* a : need) {   // (a sync round replaces any pending pipelined-spec draft state)
+                a->praw.clear();
+                a->pconf.clear();
+                a->praw_tok = -1;
+            }
             if (need.size() == 1) {   // alone (or the last of several still running): its rounds, as with one conversation
                 Act& a = *need[0];
                 bind(a.seq);
@@ -4479,6 +4742,7 @@ int main(int argc, char** argv) {
     float temp = 0.0f;   // the CLI's sampling (0: greedy)
     unsigned long long cli_seed = 1;
     int part_port = 0;
+    std::string part_device;   // --part-device /dev/tbstreamN: USB4 stream pair instead of TCP
     bool mixed_plan = false;   // (--mixed-plan: the front's layer count for this GPU, printed; nothing loaded)
     bool serve_mode = false, multi_check = false, parts_check = false, marks_check = false, describe = false, dspark_set = false;
     std::string prof_run, prof_out, spec_eval_path;
@@ -4605,6 +4869,7 @@ int main(int argc, char** argv) {
         else if (a == "--remote-part") o.remote_part = val("--remote-part");   // the pool: host:port of the part server
         else if (a == "--part-from") o.part_from = (int) num("--part-from", 1, 1000, true);   // the pool: a part's first layer
         else if (a == "--part-serve") part_port = (int) num("--part-serve", 1, 65535, true);  // the pool: serve as a part
+        else if (a == "--part-device") part_device = val("--part-device");  // the pool: serve as a part over USB4 /dev/tbstreamN
         else if (a == "--mixed-plan") mixed_plan = true;   // (serve/mixed_gpus.py: how many layers this GPU takes)
         else if (a == "--parallel") o.seqs = (int) num("--parallel", 1, 8, true);   // (--serve: conversations at once)
         else if (a == "--multi-check") multi_check = true;   // (tests: --parallel's rows against each alone)
@@ -4664,12 +4929,10 @@ int main(int argc, char** argv) {
         std::printf("MIXED_PLAN %d %s\n", k, msg.c_str());
         return 0;
     }
-    if (!o.remote_part.empty() && o.seqs > 1) {
-        std::fprintf(stderr, "maya-ds4: --remote-part runs one conversation: --parallel %d is not covered\n", o.seqs);
-        return 2;
-    }
-    if (o.pack.empty() || (!serve_mode && part_port == 0 && ids_s.empty() && enc_rgb.empty() && ppl.empty() && prof_run.empty() &&
-                           spec_eval_path.empty())) {
+    // --remote-part with --parallel N runs the N conversations through the link together (the part is started with the
+    // same --parallel N); a part server itself has no --remote-part, so this check only applies to a front
+    if (o.pack.empty() || (!serve_mode && part_port == 0 && part_device.empty() && ids_s.empty() && enc_rgb.empty() &&
+                           ppl.empty() && prof_run.empty() && spec_eval_path.empty())) {
         usage();
         return 2;
     }
@@ -4710,8 +4973,12 @@ int main(int argc, char** argv) {
 #endif
     }
     o.vision_only = !enc_rgb.empty();
-    if (part_port > 0 && o.part_from <= 0) {
-        std::fprintf(stderr, "maya-ds4: --part-serve needs --part-from <the first layer it runs>\n");
+    if (part_port > 0 && !part_device.empty()) {
+        std::fprintf(stderr, "maya-ds4: --part-serve and --part-device are exclusive\n");
+        return 2;
+    }
+    if ((part_port > 0 || !part_device.empty()) && o.part_from <= 0) {
+        std::fprintf(stderr, "maya-ds4: --part-serve/--part-device needs --part-from <the first layer it runs>\n");
         return 2;
     }
     // Prompt-only runs (--ppl without DS4_PPL_STEP=1, --profile-run) never decode a token;
@@ -4772,8 +5039,8 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
-    if (part_port > 0) {   // the pool's part server: the front's layers come over the link
-        if (!m.part_serve(part_port, err)) {
+    if (part_port > 0 || !part_device.empty()) {   // the pool's part server: the front's layers come over the link
+        if (!m.part_serve(part_port, part_device, err)) {
             std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
             return 1;
         }

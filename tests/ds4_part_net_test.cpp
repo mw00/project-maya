@@ -98,5 +98,11 @@ int main() {
             CHECK(!invalid.listen(0, err));
         }
     }
+    // A missing USB4 stream device fails cleanly (no fd left open, an error message).
+    {
+        Conn missing;
+        CHECK(!missing.connect_device("/dev/tbstream-does-not-exist", err));
+        CHECK(!err.empty() && !missing.ok());
+    }
     return 0;
 }

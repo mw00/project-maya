@@ -33,6 +33,13 @@ enum Op : uint32_t {
     kBye = 18,
     kShm = 19,       // a front on the part's own PC: the name and size of the shared memory its chunks' rows go through
     kChunkShm = 20,  // a chunk whose rows wait in a slot of that memory: the slot, the bytes, then kChunk's header
+    kStepRuns = 21,  // --parallel over the link: a multi-conversation step (one token each, or verify windows)
+    kVerdictMulti = 22, // a multi step's verify window: the part judges its drafts, keeps / undoes its rows, seeds its drafter
+    kSampleMulti = 23,  // a multi step's row: the part samples from its logits
+    kDraftMulti = 24,   // the DSpark drafter for n conversations in one pass
+    kAblate = 25,       // per-conversation abliteration switch (mirrored)
+    kPipeStep = 26,     // MAYA_DS4_PIPE over the link: a group's step + sampling args; reply carries its tokens
+    kPipeSpec = 27,     // MAYA_DS4_PIPE_SPEC over the link: a group's verify windows, verdicts + next drafts
     kReply = 100,
 };
 
@@ -44,6 +51,9 @@ public:
     Conn& operator=(const Conn&) = delete;
     // the front: connect to host:port within timeout_ms
     bool connect(const std::string& host, int port, int timeout_ms, std::string& err);
+    // USB4 stream transport (Linux /dev/tbstreamN): open a long-lived stream device; both ends open their paired
+    // device (the driver completes the USB4 path) - no listen/accept, the same fd is the whole connection.
+    bool connect_device(const std::string& path, std::string& err);
     // the part server: listen on port, then accept() one front at a time
     bool listen(int port, std::string& err);
     bool accept(std::string& err);
@@ -61,8 +71,11 @@ public:
 private:
     bool send_all(const void* p, size_t n);
     bool recv_all(void* p, size_t n);
+    bool wait_ready(short events, int& left_ms);
     long long fd_ = -1, lfd_ = -1;
     uint32_t allowed_peer_ = 0;   // listener's front, in network byte order (0: any)
+    bool stream_ = false;   // fd_ is a /dev/tbstreamN character device, not a TCP socket
+    int timeout_ms_ = 0;
     std::string err_, peer_;
 };
 

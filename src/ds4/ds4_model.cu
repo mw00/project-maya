@@ -1340,6 +1340,9 @@ struct Layer {
     // the window's raw rows (kv, then score) to replay the accepted ones
     uint8_t* ring_bak = nullptr;
     float *c_snap = nullptr, *c_rows = nullptr;
+    // MAYA_DS4_PIPE_SPEC: a second set for slot 1, so two verify windows of the front are in flight at once
+    uint8_t *ring_bak0 = nullptr, *ring_bak1 = nullptr;
+    float *c_snap0 = nullptr, *c_snap1 = nullptr, *c_rows0 = nullptr, *c_rows1 = nullptr;
     unsigned long long* vram_tab = nullptr;     // device [n_exp]
     std::vector<std::array<x3::Mat, 3>> vm;     // expert -> its gate, up, down as EXL3 views of its VRAM blob
     std::vector<uint64_t> region_off;           // expert -> file region (offset, bytes, file)
@@ -7707,9 +7710,16 @@ struct Model::Impl {
             return false;
         }
         if (!o.remote_part.empty()) {   // a front: the part's layers run there while the link lives
-            const size_t c = o.remote_part.rfind(':');
-            part_host = o.remote_part.substr(0, c);
-            part_port = c == std::string::npos ? 8092 : std::atoi(o.remote_part.c_str() + c + 1);
+            part_device.clear();
+            if (o.remote_part.rfind("usb4:", 0) == 0) {   // usb4:/dev/tbstreamN (a USB4 stream pair)
+                part_device = o.remote_part.substr(5);
+                part_host = "usb4";
+                part_port = 0;
+            } else {
+                const size_t c = o.remote_part.rfind(':');
+                part_host = o.remote_part.substr(0, c);
+                part_port = c == std::string::npos ? 8092 : std::atoi(o.remote_part.c_str() + c + 1);
+            }
             if (const char* v = std::getenv("MAYA_POOL_TIMEOUT_MS")) part_timeout_ms = std::max(1000, std::atoi(v));
             std::string e;
             bool linked = part_connect(e);
@@ -10633,11 +10643,24 @@ struct Model::Impl {
         if (spec_bufs() && !l.mtp) {   // (a verify window's backups: the rows and states a rejected draft undoes)
             // (--parallel: a multi step's verify windows share the window's rows - the ring's backups and the
             //  compressor's rows by row - and each its own compressor snapshot, one a conversation)
+            const char* pv = std::getenv("MAYA_DS4_PIPE");
+            if (pv == nullptr) pv = std::getenv("DS4_PIPE");
+            const bool pipe_alloc = pv != nullptr && std::strcmp(pv, "1") == 0;
             if (!dalloc(d, l.ring_bak, (size_t) kWin * win_rb(), err)) return false;
-            if (l.kv_src && l.ratio > 1 &&
-                (!dalloc(d, l.c_snap, (size_t) 2 * l.ratio * g.hd * (size_t) std::max(1, o.seqs), err) ||
-                 !dalloc(d, l.c_rows, (size_t) 2 * kWin * g.hd, err)))
-                return false;
+            l.ring_bak0 = l.ring_bak;
+            if (pipe_alloc && !dalloc(d, l.ring_bak1, (size_t) kWin * win_rb(), err)) return false;
+            if (l.kv_src && l.ratio > 1) {
+                if (!dalloc(d, l.c_snap, (size_t) 2 * l.ratio * g.hd * (size_t) std::max(1, o.seqs), err) ||
+                    !dalloc(d, l.c_rows, (size_t) 2 * kWin * g.hd, err))
+                    return false;
+                l.c_snap0 = l.c_snap;
+                l.c_rows0 = l.c_rows;
+                if (pipe_alloc) {
+                    if (!dalloc(d, l.c_snap1, (size_t) 2 * l.ratio * g.hd * (size_t) std::max(1, o.seqs), err) ||
+                        !dalloc(d, l.c_rows1, (size_t) 2 * kWin * g.hd, err))
+                        return false;
+                }
+            }
         }
         return dalloc(d, l.vram_tab, (size_t) l.n_exp, err, acct);
     }
@@ -14926,7 +14949,11 @@ struct Model::Impl {
 
     void reset() {
         const bool skip_gpu = is_drain_broken();
-        if (!skip_gpu && part_link()) part_mirror(part::kReset, part::Writer());
+        if (!skip_gpu && part_link()) {
+            part::Writer w;
+            w.put<int32_t>(part_seq());
+            part_mirror(part::kReset, w);
+        }
         pos = 0;
         toks.clear();
         ctoks.clear();
@@ -14961,6 +14988,7 @@ struct Model::Impl {
         if (!snap_into(ck[slot & 1])) return;
         if (part_link()) {
             part::Writer w;
+            w.put<int32_t>(part_seq());
             w.put<int32_t>(slot);
             part_mirror(part::kCheckpoint, w);
         }
@@ -15039,6 +15067,7 @@ struct Model::Impl {
         }
         if (part_link()) {
             part::Writer w;
+            w.put<int32_t>(part_seq());
             w.put<uint8_t>(shared ? 1 : 0);
             part_mirror(part::kMark, w);
         }
@@ -19266,7 +19295,7 @@ struct Model::Impl {
             Dev& d = devs[di];
             const Layer *first = nullptr, *last = nullptr;
             for (const Layer& l0 : L)
-                if (!l0.mtp && !away(l0.il))
+                if (!l0.mtp && !away(l0.il))   // (a split part/front: the other PC's layers are not loaded here)
                     for (int m = 0; m < l0.nm; ++m)
                         if (member(l0, m).dev == (int) di) {
                             if (first == nullptr) first = &member(l0, m);
@@ -19419,7 +19448,7 @@ struct Model::Impl {
             const Layer* last = nullptr;
             bool kind_held[5] = {}, kind_run[5] = {};   // (by the attention's GEMVs: 2, 3 or 4)
             for (const Layer& l0 : L)
-                if (!l0.mtp && !away(l0.il))
+                if (!l0.mtp && !away(l0.il))   // (a split part/front: the other PC's layers are not loaded here)
                     for (int m = 0; m < l0.nm; ++m)
                         if (member(l0, m).dev == (int) di) {
                             const Layer& x = member(l0, m);
@@ -19717,7 +19746,7 @@ struct Model::Impl {
             Dev& d = devs[di];
             std::vector<const Layer*> ls;
             for (const Layer& l0 : L)
-                if (!l0.mtp && !away(l0.il))
+                if (!l0.mtp && !away(l0.il))   // (a split part/front: the other PC's layers are not loaded here)
                     for (int mm = 0; mm < l0.nm; ++mm)
                         if (member(l0, mm).dev == (int) di) ls.push_back(&member(l0, mm));
             if (ls.empty()) continue;
@@ -24736,6 +24765,7 @@ struct Model::Impl {
     }
     bool draft_multi(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
                      std::vector<std::vector<float>>& conf, std::string& err) {
+        if (part_link()) return part_draft_multi(sv, ys, n, out, conf, err);
         out.assign((size_t) std::max(0, n), {});
         conf.assign((size_t) std::max(0, n), {});
         if (!can_draft_multi(sv, n)) {
@@ -34154,13 +34184,17 @@ struct Model::Impl {
             if (!started || L0.back) {
                 started = true;
                 if (part_srv && il == part_lo) {   // (a part server: the front's rows)
-                    if (part_cur == nullptr) {
-                        err = "pool: a window without the front's rows";
-                        return false;
+                    if (part_mr_cur != nullptr) {   // (--parallel: a multi step's per-run rows, then the combined hand-off)
+                        if (!part_multi_input(di, T, s, err)) return false;
+                    } else {
+                        if (part_cur == nullptr) {
+                            err = "pool: a window without the front's rows";
+                            return false;
+                        }
+                        if (!part_src_h2d(*part_cur, di, s, err) ||
+                            !part_hand_h2d(*part_cur, hand_xfer(nullptr, d, T, false), T, s, err))
+                            return false;
                     }
-                    if (!part_src_h2d(*part_cur, di, s, err) ||
-                        !part_hand_h2d(*part_cur, hand_xfer(nullptr, d, T, false), T, s, err))
-                        return false;
                 } else if (il == 0) {
                     CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) T * D * 2, cudaMemcpyHostToDevice, s));
                     embed(d.emb_rows, T, d.h, D, H, s);
@@ -35863,6 +35897,17 @@ struct Model::Impl {
         bool open = false;   // (its verdict not taken yet: verify_multi)
     };
     std::vector<MRun> mruns;
+    std::vector<MRun> pipe_mruns[2];   // (MAYA_DS4_PIPE_SPEC: each pipelined spec slot's windows)
+    std::vector<MRun>* mr_cur = &mruns;
+    // MAYA_DS4_PIPE_SPEC: point the layers' verify backups at slot 0's or slot 1's set
+    void spec_slot_select(int s) {
+        for (Layer& l : L) {
+            if (l.mtp) continue;
+            l.ring_bak = (s == 1 && l.ring_bak1 != nullptr) ? l.ring_bak1 : l.ring_bak0;
+            l.c_snap = (s == 1 && l.c_snap1 != nullptr) ? l.c_snap1 : l.c_snap0;
+            l.c_rows = (s == 1 && l.c_rows1 != nullptr) ? l.c_rows1 : l.c_rows0;
+        }
+    }
 
     // ---- pipelined decode (MAYA_DS4_PIPE=1): a layer split's GPUs at once, two groups of conversations in flight.
     // A step's work is queued on each GPU's own stream and the split's hand-off ordered by an event, so a second
@@ -35901,9 +35946,20 @@ struct Model::Impl {
         return on;
     }
     bool pipe_ready() const {
-        if (!pipe_setting() || sqs.empty() || par || lend_broken || is_drain_broken() || groups.size() < 2 ||
-            helper_n > 0 || dump_h != nullptr || dump_d != nullptr)
+        if (!pipe_setting() || sqs.empty() || lend_broken || is_drain_broken() || helper_n > 0 ||
+            dump_h != nullptr || dump_d != nullptr)
             return false;
+        if (part_link()) {
+            // Two-rig pipeline: the front's local layers and the remote part's layers overlap across two groups of
+            // conversations (group B front while group A part).  One local GPU, one layer per layer slot.  The pool
+            // requires the threads path (par), so forward_par runs each group's local layers in turn.
+            for (int il = 0; il < g.nl; ++il) {
+                if (away(il)) continue;
+                if (L[(size_t) il].nm != 1) return false;
+            }
+            return true;
+        }
+        if (par || groups.size() < 2) return false;
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         if (peer_ar_failed.load(std::memory_order_relaxed)) return false;
 #endif
@@ -36001,10 +36057,44 @@ struct Model::Impl {
         }
     }
     // one token into each of n conversations in slot s's step, queued behind the other slot's without waiting for it
-    bool pipe_submit(int s, const int* sv, const int* tv, int n, std::string& err) {
+    bool pipe_submit(int s, const int* sv, const int* tv, int n, const Model::PipeSample* samples, std::string& err) {
         if (!pipe_ready()) {
             err = "pipelined decode is off (MAYA_DS4_PIPE=1, a layer split, every trunk layer host-free on its GPU)";
             return false;
+        }
+        if (part_link()) {
+            if (s < 0 || s > 1 || part_pipe_slots[s].live) {
+                err = "pipelined decode: slot " + std::to_string(s) + " is in flight";
+                return false;
+            }
+            if (samples == nullptr) {
+                err = "pipelined decode: a remote part step needs its rows' samples";
+                return false;
+            }
+            if (n < 1 || n > kWin) {
+                err = "a pipelined step of " + std::to_string(n) + " rows";
+                return false;
+            }
+            if (part_pipe_slots[s ^ 1].live &&
+                std::any_of(part_pipe_slots[s ^ 1].seqs.begin(), part_pipe_slots[s ^ 1].seqs.end(),
+                            [&](int c) { return std::find(sv, sv + n, c) != sv + n; })) {
+                err = "pipelined decode: a conversation in both pipelined steps";
+                return false;
+            }
+            std::vector<const int*> tp((size_t) n);
+            for (int i = 0; i < n; ++i) tp[(size_t) i] = &tv[i];
+            const std::vector<int> lens((size_t) n, 1);
+            part_pipe_active_slot = s;
+            part_pipe_active_samples = samples;
+            const bool ok = step_runs(sv, tp.data(), lens.data(), n, false, err);
+            part_pipe_active_slot = -1;
+            part_pipe_active_samples = nullptr;
+            if (!ok) return false;
+            part_pipe_slots[s].live = true;
+            part_pipe_slots[s].n = n;
+            part_pipe_slots[s].seqs.assign(sv, sv + n);
+            part_pipe_slots[s].toks.clear();
+            return true;
         }
         if (!pipe_make(err)) return false;
         if (s < 0 || s > 1 || pslot[s].live) {
@@ -36115,11 +36205,110 @@ struct Model::Impl {
         seq_unpark();
         return true;
     }
+    // MAYA_DS4_PIPE_SPEC over a remote part: one group's verify windows (toks[i][0..lens[i])) through the front's
+    // layers, sent to the part without waiting; the part judges each window, restores its state and drafts the next
+    // round for the group while the front runs the other group's layers.  Slot s's own verify backups and mruns stay
+    // intact until pipe_spec_complete(s) takes the reply and restores the front's state per window.
+    bool pipe_spec_submit(int s, const int* sv, const int* const* toks, const int* lens, int n,
+                          const Model::PipeSample* samples, std::string& err) {
+        if (!pipe_ready()) {
+            err = "pipelined decode is off (MAYA_DS4_PIPE=1, a layer split, every trunk layer host-free on its GPU)";
+            return false;
+        }
+        if (!part_link()) {
+            err = "pipelined speculative decode: a remote part only";
+            return false;
+        }
+        if (!spec_bufs()) {
+            err = "pipelined speculative decode: without its verify backups";
+            return false;
+        }
+        if (s < 0 || s > 1 || part_pipe_slots[s].live) {
+            err = "pipelined decode: slot " + std::to_string(s) + " is in flight";
+            return false;
+        }
+        if (samples == nullptr || toks == nullptr || lens == nullptr || n < 1 || n > std::max(1, o.seqs)) {
+            err = "pipelined speculative decode: a bad group";
+            return false;
+        }
+        int T = 0;
+        for (int i = 0; i < n; ++i) {
+            if (toks[i] == nullptr || lens[i] < 1 || lens[i] > kWin) {
+                err = "pipelined speculative decode: a bad window";
+                return false;
+            }
+            T += lens[i];
+        }
+        if (T < 1 || T > kWin) {
+            err = "a pipelined step of " + std::to_string(T) + " rows";
+            return false;
+        }
+        const PartPipeSlot& other = part_pipe_slots[s ^ 1];
+        for (int i = 0; i < n; ++i) {
+            if (sv[i] < 0 || sv[i] >= (int) sqs.size()) {
+                err = "conversation " + std::to_string(sv[i]) + " out of range";
+                return false;
+            }
+            for (int u = 0; u < i; ++u)
+                if (sv[u] == sv[i]) {
+                    err = "conversation " + std::to_string(sv[i]) + " twice in a pipelined step";
+                    return false;
+                }
+            if (other.live && std::find(other.seqs.begin(), other.seqs.end(), sv[i]) != other.seqs.end()) {
+                err = "conversation " + std::to_string(sv[i]) + " in both pipelined steps";
+                return false;
+            }
+            for (int j = 0; j < lens[i]; ++j)
+                if (toks[i][j] < 0 || toks[i][j] >= g.vocab) {
+                    err = "token " + std::to_string(toks[i][j]) + " out of range";
+                    return false;
+                }
+            if (seq_pos(sv[i]) + lens[i] > o.max_context) {
+                err = "the context is full";
+                return false;
+            }
+        }
+        mr_cur = &pipe_mruns[s];
+        part_pipe_spec_slot = s;
+        part_pipe_spec_samples = samples;
+        spec_slot_select(s);
+        const bool ok = step_runs(sv, toks, lens, n, true, err);
+        spec_slot_select(0);
+        part_pipe_spec_slot = -1;
+        part_pipe_spec_samples = nullptr;
+        mr_cur = &mruns;
+        if (!ok) return false;
+        part_pipe_slots[s].live = true;
+        part_pipe_slots[s].n = n;
+        part_pipe_slots[s].seqs.assign(sv, sv + n);
+        part_pipe_slots[s].lens.assign(lens, lens + n);
+        part_pipe_slots[s].toks.clear();
+        return true;
+    }
+    bool pipe_spec_complete(int s, std::vector<Model::PipeSpecResult>& res, std::string& err) {
+        if (s < 0 || s > 1) {
+            err = "pipelined speculative decode: slot " + std::to_string(s);
+            return false;
+        }
+        if (!part_link()) {
+            err = "pipelined speculative decode: a remote part only";
+            return false;
+        }
+        const bool ok = part_pipe_spec_complete(s, res, err);
+        if (!ok) part_failed = true;
+        return ok;
+    }
     // slot s's step done: its conversations' positions past their token (its rows' logits for pipe_sample)
     bool pipe_complete(int s, std::string& err) {
         if (s < 0 || s > 1) {
             err = "pipelined decode: slot " + std::to_string(s);
             return false;
+        }
+        if (part_link()) {
+            if (!part_pipe_slots[s].live) return true;
+            const bool ok = part_pipe_reply(s, err);
+            if (!ok) part_failed = true;
+            return ok;
         }
         PipeSlot& p = pslot[s];
         if (!p.live) return true;
@@ -36161,6 +36350,11 @@ struct Model::Impl {
     int pipe_sample(int s, int row, float temperature, float top_p, int top_k, float min_p, uint64_t seed,
                     uint64_t counter) {
         if (is_drain_broken() || s < 0 || s > 1) return -1;
+        if (part_link()) {
+            const PartPipeSlot& ps = part_pipe_slots[s];
+            if (ps.live || row < 0 || row >= (int) ps.seqs.size() || row >= (int) ps.toks.size()) return -1;
+            return ps.toks[(size_t) row];
+        }
         PipeSlot& p = pslot[s];
         if (p.live || row < 0 || row >= (int) p.seqs.size() || pipe_st == nullptr) return -1;
         const int sid = p.seqs[(size_t) row];
@@ -36296,10 +36490,10 @@ struct Model::Impl {
         WinPlan& wp = wplan;
         wp.nrow = T;
         std::vector<int> tk((size_t) T);
-        mruns.assign((size_t) n, MRun{});
+        mr_cur->assign((size_t) n, MRun{});
         for (int i = 0, t = 0; i < n; ++i) {
             SeqState& q = sqs[(size_t) sv[i]];
-            MRun& r = mruns[(size_t) i];
+            MRun& r = (*mr_cur)[(size_t) i];
             r.seq = sv[i];
             r.r0 = t;
             r.n = lens[i];
@@ -36318,6 +36512,7 @@ struct Model::Impl {
         const double te = now_ms();
         const int64_t eg_w0 = eg_wait_ns.load();
         for (int li = 0; li < pk.eg_layers; ++li) {
+            if (li < (int) g.eg_layers.size() && away(g.eg_layers[(size_t) li])) continue;   // (the pool: not here)
             EgBatch& b = *eg_win[(size_t) li];
             if (b.live) eg_finish(b);
             eg_issue(0, T, li, nullptr, b, true, true, false, &wp);
@@ -36347,7 +36542,28 @@ struct Model::Impl {
             if (b->live) eg_finish(*b);
         st.engram_ms += (double) (eg_wait_ns.load() - eg_w0) / 1e6;
         eg_stats();
-        if (ok) {
+        if (ok && part_link()) {   // (--parallel over the link: the part runs the rows' rest, its head and its drafter)
+            std::vector<int64_t> p0s((size_t) n);
+            for (int i = 0; i < n; ++i) p0s[(size_t) i] = (*mr_cur)[(size_t) i].p0;
+            if (part_pipe_spec_slot >= 0) {
+                if (!spec || part_pipe_spec_samples == nullptr) {
+                    err = "pool: a bad pipelined spec step";
+                    ok = false;
+                } else
+                    ok = part_pipe_spec_out(part_pipe_spec_slot, sv, lens, p0s.data(), n, T, tk,
+                                            part_pipe_spec_samples, err);
+            } else if (part_pipe_active_slot >= 0) {
+                if (spec || part_pipe_active_samples == nullptr) {
+                    err = "pool: a bad pipelined step";
+                    ok = false;
+                } else
+                    ok = part_pipe_step_out(part_pipe_active_slot, false, sv, lens, p0s.data(), n, T, tk,
+                                            part_pipe_active_samples, err);
+            } else
+                ok = part_step_runs_out(spec, sv, lens, p0s.data(), n, T, tk, err);
+            if (!ok) part_failed = true;
+        }
+        if (ok && !part_link()) {
             Dev& d = devs[(size_t) head_dev];
             const cudaError_t de = cudaSetDevice(d.id);
             const double th = now_ms();
@@ -36362,7 +36578,7 @@ struct Model::Impl {
                 ok = false;
             }
         }
-        if (ok) {
+        if (ok && !part_link()) {
             prof_collect(false);
             // Stage batch positions until every row's drafter seeding succeeds so a seed failure leaves
             // no sequence advanced and no failed batch row sampleable.
@@ -36373,18 +36589,29 @@ struct Model::Impl {
             if (g.n_mtp > 0 && !spec) seq_point(sq_bound, true);
         }
         if (ok) {
-            if (!spec) {
+            if (part_link()) {
+                prof_collect(false);
                 for (int i = 0; i < n; ++i) sqs[(size_t) sv[i]].pos += lens[i];
                 mrows.assign(wp.rseq, wp.rseq + T);
+                if (spec) n_logits = 0;
+                st.tokens += T;
+                cache_tick(T);
+                if (g.n_mtp > 0 && !spec) seq_point(sq_bound, true);
             } else {
-                // Keep initial positions and withhold sampleable rows until verify_multi() finishes seeding each window.
-                n_logits = 0;
+                prof_collect(false);
+                if (!spec) {
+                    for (int i = 0; i < n; ++i) sqs[(size_t) sv[i]].pos += lens[i];
+                    mrows.assign(wp.rseq, wp.rseq + T);
+                } else {
+                    // Keep initial positions and withhold sampleable rows until verify_multi() finishes seeding each window.
+                    n_logits = 0;
+                }
+                st.tokens += T;
+                const double ht_tick_start = host_timing ? now_ms() : 0;
+                cache_tick(T);
+                if (host_timing) ht_tick = now_ms() - ht_tick_start;
             }
-            st.tokens += T;
-            const double ht_tick_start = host_timing ? now_ms() : 0;
-            cache_tick(T);
-            if (host_timing) ht_tick = now_ms() - ht_tick_start;
-        } else {   // (a layer, sync, or seed failure after mutation: invalidate every participating sequence)
+        } else {   // (a layer, sync, seed or part failure after mutation: invalidate every participating sequence)
             for (int i = 0; i < n; ++i) {
                 SeqState& q = sqs[(size_t) sv[i]];
                 if ((int64_t) q.toks.size() > q.pos) q.toks.resize((size_t) q.pos);
@@ -36392,7 +36619,7 @@ struct Model::Impl {
                 q.slot_held = false;
                 q.state_dirty = true;
             }
-            mruns.clear();
+            mr_cur->clear();
             mrows.clear();
             n_logits = 0;
             logits_all = false;
@@ -36426,11 +36653,13 @@ struct Model::Impl {
             err = kDrainBroken;
             return false;
         }
-        if (i < 0 || i >= (int) mruns.size() || !mruns[(size_t) i].open) {
+        if (part_link())
+            return part_verify_multi(i, drafts, temperature, top_p, top_k, min_p, seed, counter, accepted, next, err);
+        if (i < 0 || i >= (int) mr_cur->size() || !(*mr_cur)[(size_t) i].open) {
             err = "verify_multi: no verify window " + std::to_string(i);
             return false;
         }
-        MRun& r = mruns[(size_t) i];
+        MRun& r = (*mr_cur)[(size_t) i];
         if ((r.seq == sq_bound ? state_dirty : sqs[(size_t) r.seq].state_dirty)) {
             err = kStateDirty;
             return false;
@@ -36573,7 +36802,7 @@ struct Model::Impl {
     // rollback() for a multi step's verify window (parked: its conversation's state in sqs): restores GPU rings/compressors
     // to the first `keep` rows; caller commits q.pos/toks/ctoks only after verification and drafter seeding succeed.
     bool rollback_run(int i, int keep, std::string& err) {
-        const MRun& r = mruns[(size_t) i];
+        const MRun& r = (*mr_cur)[(size_t) i];
         SeqState& q = sqs[(size_t) r.seq];
         if (keep < r.n) {
             std::vector<RingBatch> rb(devs.size());
@@ -36622,7 +36851,9 @@ struct Model::Impl {
         return true;
     }
     int sample_multi(int row, float temperature, float top_p, int top_k, float min_p, uint64_t seed, uint64_t counter) {
-        if (is_drain_broken() || row < 0 || row >= (int) mrows.size() || row >= n_logits) return -1;
+        if (is_drain_broken()) return -1;
+        if (part_link()) return part_sample_multi(row, temperature, top_p, top_k, min_p, seed, counter);
+        if (row < 0 || row >= (int) mrows.size() || row >= n_logits) return -1;
         const int sid = mrows[(size_t) row];
         if (sid == sq_bound ? state_dirty : sqs[(size_t) sid].state_dirty) return -1;
         Dev& d = devs[(size_t) head_dev];
@@ -36952,7 +37183,9 @@ bool Model::step(int token, bool logits, std::string& err) {
     const int64_t p0 = p.pos;
     return pool_guard(p, p0, false, err, [&] { return p.step(token, logits, err); });
 }
-bool Model::part_serve(int port, std::string& err) { return p_->part_serve(port, err); }
+bool Model::part_serve(int port, const std::string& device, std::string& err) {
+    return p_->part_serve(port, device, err);
+}
 bool Model::rhelper_serve(std::string& err) { return p_->rhelper_serve(err); }
 std::string Model::pool_line() const { return p_->pc != nullptr && !p_->part_srv ? p_->part_stats() : std::string(); }
 bool Model::pool_front() const { return p_->front_only; }
@@ -37397,7 +37630,16 @@ int Model::seq_count() const { return p_->seq_count(); }
 void Model::seq_bind(int s) { p_->seq_bind(s); }
 bool Model::ablate_loaded() const { return !p_->abl_on.empty(); }
 void Model::set_ablate(bool on) {
-    if (!p_->abl_on.empty()) p_->abl_on[(size_t) (p_->sqs.empty() ? 0 : p_->sq_bound)] = on ? 1 : 0;
+    if (!p_->abl_on.empty()) {
+        const int s = p_->sqs.empty() ? 0 : p_->sq_bound;
+        p_->abl_on[(size_t) s] = on ? 1 : 0;
+        if (p_->part_link()) {
+            part::Writer w;
+            w.put<int32_t>(s);
+            w.put<uint8_t>(on ? 1 : 0);
+            p_->part_mirror(part::kAblate, w);
+        }
+    }
 }
 bool Model::ablating() const {
     return !p_->abl_on.empty() && p_->abl_on[(size_t) (p_->sqs.empty() ? 0 : p_->sq_bound)] != 0;
@@ -37415,10 +37657,19 @@ bool Model::step_multi_spec(const int* seqs, const int* const* toks, const int* 
     return p_->step_runs(seqs, toks, lens, n, true, err);
 }
 bool Model::pipe_ready() const { return p_->pipe_ready(); }
-bool Model::pipe_submit(int slot, const int* seqs, const int* tokens, int n, std::string& err) {
-    return p_->pipe_submit(slot, seqs, tokens, n, err);
+bool Model::pipe_remote_part() const { return p_->part_link(); }
+bool Model::pipe_submit(int slot, const int* seqs, const int* tokens, int n, const PipeSample* samples,
+                        std::string& err) {
+    return p_->pipe_submit(slot, seqs, tokens, n, samples, err);
 }
 bool Model::pipe_complete(int slot, std::string& err) { return p_->pipe_complete(slot, err); }
+bool Model::pipe_spec_submit(int slot, const int* seqs, const int* const* toks, const int* lens, int n,
+                             const PipeSample* samples, std::string& err) {
+    return p_->pipe_spec_submit(slot, seqs, toks, lens, n, samples, err);
+}
+bool Model::pipe_spec_complete(int slot, std::vector<PipeSpecResult>& res, std::string& err) {
+    return p_->pipe_spec_complete(slot, res, err);
+}
 bool Model::pipe_tick_due() const { return p_->pipe_tick_due(); }
 void Model::pipe_tick() { p_->pipe_tick(); }
 int Model::pipe_sample(int slot, int row, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter) {
@@ -37461,7 +37712,11 @@ bool Model::restore(int64_t limit) {
     return ok;
 }
 void Model::pin() {
-    if (p_->pin() && p_->part_link()) p_->part_mirror(part::kPin, part::Writer());
+    if (p_->pin() && p_->part_link()) {
+        part::Writer w;
+        w.put<int32_t>(p_->part_seq());
+        p_->part_mirror(part::kPin, w);
+    }
 }
 void Model::mark(bool shared) { p_->mark(shared); }
 int Model::marks_cap() const { return Impl::marks_cap(); }

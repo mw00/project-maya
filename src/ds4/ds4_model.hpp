@@ -341,6 +341,17 @@ public:
     /// its conversation's tokens; the conversation keeps y and the accepted drafts, and its drafter rings are seeded
     /// with them.  The bound conversation stays bound.
     bool step_multi_spec(const int* seqs, const int* const* toks, const int* lens, int n, std::string& err);
+    /// One row's sampling settings for a pipelined step whose head and sampler live on a remote part.
+    struct PipeSample {
+        float temperature = 0.0f, top_p = 1.0f, min_p = 0.0f;
+        int top_k = 0;
+        uint64_t seed = 0, counter = 0;
+        int pen_n = 0;
+        float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
+        // MAYA_DS4_PIPE_SPEC: the per-conversation cut the part's drafter may apply lazily (0 draft_max: skip)
+        int draft_max = -1;
+        float draft_conf = 0.0f, draft_cum = 0.0f;
+    };
     /// Pipelined decode (MAYA_DS4_PIPE=1) on a layer split: two of step_multi's steps in flight, each GPU taking them in
     /// turn, so the split's GPUs run at once.  pipe_ready(): the setting is on, the model is split across GPUs and every
     /// trunk layer is host-free on its GPU.  pipe_submit(slot, ...): one token into each of n distinct conversations
@@ -348,9 +359,26 @@ public:
     /// waits for that step, the conversations' positions past it; then pipe_sample(slot, i, ...) for each row i as
     /// sample_multi's.  No drafter rings are seeded (a conversation drafting alone later seeds them as it goes).  While a
     /// slot is in flight nothing else may use the model; the bound conversation stays bound.
+    /// With a remote part link: pipe_submit sends the front's layers for the group (and its per-row samples) and returns
+    /// once the frame is sent; the part runs its layers, head and sampler as soon as it arrives, while the front runs
+    /// the next group's layers.  pipe_complete waits for that group's reply (its tokens); pipe_sample returns the token.
     bool pipe_ready() const;
-    bool pipe_submit(int slot, const int* seqs, const int* tokens, int n, std::string& err);
+    bool pipe_remote_part() const;
+    bool pipe_submit(int slot, const int* seqs, const int* tokens, int n, const PipeSample* samples, std::string& err);
     bool pipe_complete(int slot, std::string& err);
+    /// MAYA_DS4_PIPE_SPEC=1: pipelined speculative groups over a remote part.  pipe_spec_submit(slot, ...): n
+    /// conversations' verify windows (toks[i][0] = y, lens[i] rows; a lens of 1 is a plain token of that conversation
+    /// that the part then drafts after) through the front's layers and sent to the part; the part runs its layers,
+    /// verifies each window, keeps/undoes its state and drafts the next round for the group.  pipe_spec_complete(slot):
+    /// waits for the reply, restores the front's state per window and returns each conversation's verdict + raw drafts.
+    struct PipeSpecResult {
+        int accepted = 0, next = -1;
+        std::vector<int> drafts;
+        std::vector<float> conf;
+    };
+    bool pipe_spec_submit(int slot, const int* seqs, const int* const* toks, const int* lens, int n,
+                          const PipeSample* samples, std::string& err);
+    bool pipe_spec_complete(int slot, std::vector<PipeSpecResult>& res, std::string& err);
     // (layers on the CPU lane) the expert cache's tick is due; pipe_tick runs it - with no pipelined step in flight
     bool pipe_tick_due() const;
     void pipe_tick();
@@ -436,7 +464,8 @@ public:
 
     void save_profile() const;
     /// The pool's part server: answers one front at a time on port (never returns unless the port cannot be used).
-    bool part_serve(int port, std::string& err);
+    /// A non-empty device (USB4 /dev/tbstreamN) opens that stream pair instead of listening on a TCP port.
+    bool part_serve(int port, const std::string& device, std::string& err);
     /// MAYA_MIXED_HELPER (DS4_RHELPER_SERVE=<name>): computes a lead engine's experts its VRAM leaves over, until it ends.
     bool rhelper_serve(std::string& err);
     /// The pool's line for the logs ("" when not a front).
