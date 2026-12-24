@@ -19,6 +19,8 @@
 #include "ds4_cpu_prefill_state.hpp"
 #include "ds4_ablate.hpp"
 #include "ds4_fly.hpp"
+#include "ds4_rsd.hpp"
+#include "ds4_rsd_vocab.hpp"
 #include "ds4_pdl.cuh"   // (MAYA_DS4_GRAPHS: the launch hooks the window's graphs journal through)
 #include "../core/ablate_capture.hpp"   // (MAYA_ABLATE_CAPTURE: the direction fitting's read-out)
 #include "ds4_engram_io.hpp"
@@ -2103,6 +2105,31 @@ struct Model::Impl {
     // verify()'s rule - a point at the draft for the drafter's argmax; and the chain they were drawn with (verify()
     // checks it is its own)
     maya::kernels::SpecList* d_specq = nullptr;
+    int* d_rsd_drafts = nullptr;                          // on head_dev: [kWin] draft IDs (bonus row = -1)
+    maya::kernels::VerifyRowDiag* d_vdiag = nullptr;      // on head_dev: [kWin] GPU verify diagnostics
+    RsdVocab rsd_vocab;
+    RsdCfg rsd_cfg;
+    RsdStats rsd_stats;
+    bool rsd_suppressed = false;
+    mutable uint64_t rsd_last_logged_tw = 0;
+    void log_rsd_stats(bool force = false) const {
+        if (!rsd_cfg.enabled || !rsd_cfg.stats || rsd_stats.think_windows == 0) return;
+        if (!force && (rsd_stats.think_windows == rsd_last_logged_tw || (rsd_stats.think_windows & 255ull) != 0ull)) return;
+        rsd_last_logged_tw = rsd_stats.think_windows;
+        std::fprintf(stderr, "ds4 rsd: think_wins=%llu drafts=%llu exact=%llu relaxed=%llu (fly=%llu tok=%llu) unlocked=%llu "
+                     "blk(span=%llu tok=%llu ent=%llu rank=%llu prob=%llu smp=%llu bdg=%llu con=%llu) mean_drift=%.3f\n",
+                     (unsigned long long) rsd_stats.think_windows, (unsigned long long) rsd_stats.think_drafts,
+                     (unsigned long long) rsd_stats.exact_kept, (unsigned long long) rsd_stats.relaxed,
+                     (unsigned long long) rsd_stats.relaxed_fly, (unsigned long long) rsd_stats.relaxed_tok,
+                     (unsigned long long) rsd_stats.unlocked,
+                     (unsigned long long) rsd_stats.blk_span, (unsigned long long) rsd_stats.blk_tokflag,
+                     (unsigned long long) rsd_stats.blk_entropy, (unsigned long long) rsd_stats.blk_rank,
+                     (unsigned long long) rsd_stats.blk_prob, (unsigned long long) rsd_stats.blk_sample,
+                     (unsigned long long) rsd_stats.blk_budget, (unsigned long long) rsd_stats.blk_consec,
+                     rsd_stats.relaxed > 0 ? rsd_stats.sum_drift / (double) rsd_stats.relaxed : 0.0);
+    }
+    std::vector<maya::kernels::VerifyRowDiag> h_vdiag;
+    int h_rsd_drafts[kWin] = {};
     std::vector<maya::kernels::SpecList> h_specq = std::vector<maya::kernels::SpecList>(kWin);
     bool drafts_q = false;
     float dq_temp = 0.0f, dq_top_p = 1.0f, dq_min_p = 0.0f;
@@ -2462,8 +2489,14 @@ struct Model::Impl {
     // (pos, toks, ctoks, ck, mk, slot_held) and its device buffers in the layers and the sources; seq_park() moves that
     // host state here (a multi step reads every conversation's from here), seq_unpark() back.  Every conversation's
     // device pointers stay here, the bound one's too.
+    struct SeqTrack {
+        uint64_t prefill_epoch = 0;
+        RsdSeqState rsd;
+    };
+    SeqTrack seq_trk;
     struct SeqState {
         int64_t pos = 0;
+        SeqTrack trk;
         std::vector<int32_t> toks, ctoks;
         Check ck[3];
         std::vector<Check> mk;
@@ -3519,6 +3552,7 @@ struct Model::Impl {
     }
 
     ~Impl() {
+        log_rsd_stats(true);
 #if !defined(MAYA_USE_HIP)
         if (!devs.empty() && d_dev >= 0 && (size_t) d_dev < devs.size()) cudaSetDevice(devs[(size_t) d_dev].id);
         mtp_graphs.clear([](cudaGraphExec_t exec) { cudaGraphExecDestroy(exec); });
@@ -6812,7 +6846,9 @@ struct Model::Impl {
                 return false;
             if (g.n_mtp > 0 && !dalloc(d, d.tap, (size_t) tap_cap * D, err)) return false;
             if (g.n_mtp > 0 && (int) di == head_dev && !dalloc(d, d_confv, kWin, err)) return false;
-            if (spec_bufs() && (int) di == head_dev && (!dalloc(d, d_ints, 64, err) || !dalloc(d, d_specq, kWin, err)))
+            if (spec_bufs() && (int) di == head_dev &&
+                (!dalloc(d, d_ints, 64, err) || !dalloc(d, d_specq, kWin, err) ||
+                 !dalloc(d, d_rsd_drafts, kWin, err) || !dalloc(d, d_vdiag, kWin, err)))
                 return false;
             CK(cudaEventCreateWithFlags(&d.ev_out, cudaEventDisableTiming));
             cudaSetDevice(d.id);
@@ -7337,6 +7373,24 @@ struct Model::Impl {
             c_yd.resize((size_t) lane_nm * S * E);   // (a tensor-parallel layer's: each member's part a block)
         }
         // the experts: VRAM slots in what each device has left (after the PCIe lane's staging slots), the rest on the host
+        // Opt-in <think>-scoped Guarded RSD (fail-closed if tokenizer or <think>/</think> missing).
+        if (!o.vision_only && head_dev >= 0) {
+            rsd_cfg = rsd_parse_env(o.rsd_think.empty() ? nullptr : o.rsd_think.c_str(), ds4_env);
+            if (rsd_cfg.enabled) {
+                std::string vw;
+                if (!rsd_vocab.load_from_pack(o.pack, g.vocab, rsd_cfg.think_open_override, rsd_cfg.think_end_override, &vw)) {
+                    std::fprintf(stderr, "ds4 rsd: disabled (fail-closed: %s)\n", vw.c_str());
+                    rsd_cfg.enabled = false;
+                } else {
+                    h_vdiag.resize(kWin);
+                    std::fprintf(stderr, "ds4 rsd: <think>-scoped guarded RSD ON (alpha=%.2f min_p=%.2f typ=%.2f/%.2f Hmax=%.1f "
+                                 "fly=%.3f/%.3f mode=%d beta=%.2f budget=%.1f guards=0x%x think=[%d,%d])\n",
+                                 rsd_cfg.alpha, rsd_cfg.min_p, rsd_cfg.typ_eps, rsd_cfg.typ_delta, rsd_cfg.max_entropy,
+                                 rsd_cfg.fly_ratio, rsd_cfg.fly_min_p, (int) rsd_cfg.sample_mode, rsd_cfg.sample_beta,
+                                 rsd_cfg.drift_budget, (unsigned) rsd_cfg.guard_mask, rsd_vocab.think_open_id, rsd_vocab.think_end_id);
+                }
+            }
+        }
         if (!lane_alloc(err)) return false;
         if (!place_experts(err)) return false;
         if (helper_id >= 0 && !helper_select(err)) return false;
@@ -14877,6 +14931,8 @@ struct Model::Impl {
         mk.clear();
         q.slot_held = slot_held;
         q.state_dirty = state_dirty;
+        q.trk = std::move(seq_trk);
+        seq_trk = SeqTrack{};
         toks.clear();
         ctoks.clear();
     }
@@ -14890,6 +14946,8 @@ struct Model::Impl {
         q.mk.clear();
         slot_held = q.slot_held;
         state_dirty = q.state_dirty;
+        seq_trk = std::move(q.trk);
+        q.trk = SeqTrack{};
         q.toks.clear();
         q.ctoks.clear();
     }
@@ -14938,6 +14996,7 @@ struct Model::Impl {
         slot_held = false;
         ck[0].pos = ck[1].pos = ck[2].pos = -1;
         mk.clear();
+        ++seq_trk.prefill_epoch;
         if (skip_gpu) return;
         for (Layer& l0 : L)
             for (int m = 0; m < l0.nm; ++m) {
@@ -15162,6 +15221,7 @@ struct Model::Impl {
         pos = c.pos;
         toks.resize((size_t) pos);
         ctoks.resize((size_t) pos);
+        ++seq_trk.prefill_epoch;
         n_logits = 0;
         logits_all = false;
         chunk_logits.clear();
@@ -15569,6 +15629,7 @@ struct Model::Impl {
         logits_all = false;
         chunk_logits.clear();
         state_dirty = false;
+        ++seq_trk.prefill_epoch;
         for (size_t i = 0; i < (size_t) pos; ++i)
             // (a picture's token: no Engram rows, its look-back stops at it - as ctok() says it while the span is fed)
             ctoks[i] = img_tok >= 0 && toks[i] == img_tok
@@ -25473,8 +25534,10 @@ struct Model::Impl {
         for (int i = 0; i < n; ++i) tk[i + 1] = drafts[(size_t) i];
         spec_win = true;
         graphs_step = true;   // (MAYA_DS4_GRAPHS: a verify window's shape, its own buckets)
+        const bool want_rsd = rsd_cfg.enabled && rsd_vocab.ok && !rsd_suppressed && d_rsd_drafts != nullptr &&
+                              d_vdiag != nullptr && n > 0 && T <= kWin && T <= (int) h_vdiag.size();
         const bool fast_greedy = temperature <= 0.0f && head_nm() > 1 && hg_slots != nullptr && lp_k < 0 &&
-                                 cur_bias == nullptr && pen_n <= 0 && fly_cfg().window <= 0;
+                                 cur_bias == nullptr && pen_n <= 0 && fly_cfg().window <= 0 && !want_rsd;
         const double tv = now_ms();
         bool ok;
         {
@@ -25520,12 +25583,30 @@ struct Model::Impl {
                 sp.logit_bias = cur_bias;
                 int h = 0;
                 const int* hr = pen_rows(p0 + 1, T, sp, h);
-                maya::kernels::sample_tokens(hd.logits, T, V, hr, h, sp, d_ints + 16, hd.st);   // (the T rows at once)
-                CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
+                if (want_rsd) {
+                    for (int i = 0; i < n; ++i) h_rsd_drafts[i] = drafts[(size_t) i];
+                    h_rsd_drafts[n] = -1;
+                    CK(cudaMemcpyAsync(d_rsd_drafts, h_rsd_drafts, (size_t) T * sizeof(int), cudaMemcpyHostToDevice, hd.st));
+                    maya::kernels::sample_verify_greedy_diag(hd.logits, T, V, sp, d_rsd_drafts, d_ints + 16, d_vdiag, hd.st, hr, h);
+                    CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
+                    CK(cudaMemcpyAsync(h_vdiag.data(), d_vdiag, (size_t) T * sizeof(maya::kernels::VerifyRowDiag),
+                                       cudaMemcpyDeviceToHost, hd.st));
+                } else {
+                    maya::kernels::sample_tokens(hd.logits, T, V, hr, h, sp, d_ints + 16, hd.st);   // (the T rows at once)
+                    CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
+                }
                 if (!peer_ok()) return false;
                 CK(cudaStreamSynchronize(hd.st));
                 while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
-                if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), 0.0f, hd.logits, hd);
+                bool rsd_in_think_g = false;
+                if (want_rsd) {
+                    seq_trk.rsd.sync_to(rsd_vocab, toks.data(), p0, y, seq_trk.prefill_epoch, rsd_cfg);
+                    rsd_in_think_g = seq_trk.rsd.think.in_think;
+                    m = rsd_extend(m, n, drafts.data(), h_vdiag.data(), 0.0f, rsd_vocab, rsd_cfg, seq_trk.rsd, &rsd_stats);
+                    log_rsd_stats(false);
+                }
+                if (fly_cfg().window > 0 && !(want_rsd && (rsd_in_think_g || seq_trk.rsd.think.in_think)) && m < n)
+                    m = fly_apply(m, n, h_idx, drafts.data(), 0.0f, hd.logits, hd);
                 next = h_idx[m];
             }
         } else {
@@ -25557,12 +25638,27 @@ struct Model::Impl {
             sp.logit_bias = cur_bias;
             int h = 0;
             const int* hr = pen_rows(p0 + 1, n, sp, h);
-            maya::kernels::sample_verify(hd.logits, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
-            CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
+            if (want_rsd) {
+                maya::kernels::sample_verify_diag(hd.logits, n, V, sp, d_specq, d_ints + 32, d_ints + 16, d_vdiag, hd.st, hr, h);
+                CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
+                CK(cudaMemcpyAsync(h_vdiag.data(), d_vdiag, (size_t) n * sizeof(maya::kernels::VerifyRowDiag),
+                                   cudaMemcpyDeviceToHost, hd.st));
+            } else {
+                maya::kernels::sample_verify(hd.logits, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
+                CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
+            }
             if (!peer_ok()) return false;
             CK(cudaStreamSynchronize(hd.st));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
-            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, hd.logits, hd);
+            bool rsd_in_think_s = false;
+            if (want_rsd) {
+                seq_trk.rsd.sync_to(rsd_vocab, toks.data(), p0, y, seq_trk.prefill_epoch, rsd_cfg);
+                rsd_in_think_s = seq_trk.rsd.think.in_think;
+                m = rsd_extend(m, n, drafts.data(), h_vdiag.data(), temperature, rsd_vocab, rsd_cfg, seq_trk.rsd, &rsd_stats);
+                log_rsd_stats(false);
+            }
+            if (fly_cfg().window > 0 && !(want_rsd && (rsd_in_think_s || seq_trk.rsd.think.in_think)) && m < n)
+                m = fly_apply(m, n, h_idx, drafts.data(), temperature, hd.logits, hd);
             next = m < n ? h_idx[m]
                          : sample_row(n, temperature, top_p, top_k, min_p, seed, counter + (uint64_t) n, cur_bias,
                                       p0 + 1 + n);
@@ -36483,13 +36579,38 @@ struct Model::Impl {
             sp.logit_bias = cur_bias;
             int h = 0;
             const int* hr = pen_rows(r.p0 + 1, r.n, sp, h, &q.toks);
-            maya::kernels::sample_tokens(lg, r.n, V, hr, h, sp, d_ints + 16, hd.st);
-            if (!check_cuda(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) r.n * 4, cudaMemcpyDeviceToHost, hd.st),
-                            "verify_multi: cudaMemcpyAsync"))
-                return false;
+            const bool want_rsd_m = rsd_cfg.enabled && rsd_vocab.ok && !rsd_suppressed && d_rsd_drafts != nullptr &&
+                                    d_vdiag != nullptr && n > 0 && r.n <= kWin && n + 1 == r.n && r.n <= (int) h_vdiag.size();
+            if (want_rsd_m) {
+                for (int k = 0; k < n; ++k) h_rsd_drafts[k] = drafts[(size_t) k];
+                h_rsd_drafts[n] = -1;
+                if (!check_cuda(cudaMemcpyAsync(d_rsd_drafts, h_rsd_drafts, (size_t) r.n * sizeof(int), cudaMemcpyHostToDevice, hd.st),
+                                "verify_multi: cudaMemcpyAsync(d_rsd_drafts)"))
+                    return false;
+                maya::kernels::sample_verify_greedy_diag(lg, r.n, V, sp, d_rsd_drafts, d_ints + 16, d_vdiag, hd.st, hr, h);
+                if (!check_cuda(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) r.n * 4, cudaMemcpyDeviceToHost, hd.st),
+                                "verify_multi: cudaMemcpyAsync") ||
+                    !check_cuda(cudaMemcpyAsync(h_vdiag.data(), d_vdiag, (size_t) r.n * sizeof(maya::kernels::VerifyRowDiag),
+                                                cudaMemcpyDeviceToHost, hd.st), "verify_multi: cudaMemcpyAsync(vdiag)"))
+                    return false;
+            } else {
+                maya::kernels::sample_tokens(lg, r.n, V, hr, h, sp, d_ints + 16, hd.st);
+                if (!check_cuda(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) r.n * 4, cudaMemcpyDeviceToHost, hd.st),
+                                "verify_multi: cudaMemcpyAsync"))
+                    return false;
+            }
             if (!check_cuda(cudaStreamSynchronize(hd.st), "verify_multi: cudaStreamSynchronize")) return false;
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
-            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), 0.0f, lg, hd);
+            bool rsd_th_mg = false;
+            if (want_rsd_m) {
+                const int y_m = q.toks[(size_t) r.p0];
+                q.trk.rsd.sync_to(rsd_vocab, q.toks.data(), r.p0, y_m, q.trk.prefill_epoch, rsd_cfg);
+                rsd_th_mg = q.trk.rsd.think.in_think;
+                m = rsd_extend(m, n, drafts.data(), h_vdiag.data(), 0.0f, rsd_vocab, rsd_cfg, q.trk.rsd, &rsd_stats);
+                log_rsd_stats(false);
+            }
+            if (fly_cfg().window > 0 && !(want_rsd_m && (rsd_th_mg || q.trk.rsd.think.in_think)) && m < n)
+                m = fly_apply(m, n, h_idx, drafts.data(), 0.0f, lg, hd);
             next = h_idx[m];
         } else {   // (the drafter's argmax: q a point at each draft - verify()'s rule)
             maya::kernels::SamplerParams sp;
@@ -36517,14 +36638,34 @@ struct Model::Impl {
                     return false;
                 int h = 0;
                 const int* hr = pen_rows(r.p0 + 1, n, sp, h, &q.toks);
-                maya::kernels::sample_verify(lg, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
-                if (!check_cuda(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st),
-                                "verify_multi: cudaMemcpyAsync(verdict)"))
-                    return false;
+                const bool want_rsd_ms = rsd_cfg.enabled && rsd_vocab.ok && !rsd_suppressed && d_vdiag != nullptr &&
+                                         n > 0 && n <= kWin && n <= (int) h_vdiag.size();
+                if (want_rsd_ms) {
+                    maya::kernels::sample_verify_diag(lg, n, V, sp, d_specq, d_ints + 32, d_ints + 16, d_vdiag, hd.st, hr, h);
+                    if (!check_cuda(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st),
+                                    "verify_multi: cudaMemcpyAsync(verdict)") ||
+                        !check_cuda(cudaMemcpyAsync(h_vdiag.data(), d_vdiag, (size_t) n * sizeof(maya::kernels::VerifyRowDiag),
+                                                    cudaMemcpyDeviceToHost, hd.st), "verify_multi: cudaMemcpyAsync(vdiag)"))
+                        return false;
+                } else {
+                    maya::kernels::sample_verify(lg, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
+                    if (!check_cuda(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st),
+                                    "verify_multi: cudaMemcpyAsync(verdict)"))
+                        return false;
+                }
                 if (!check_cuda(cudaStreamSynchronize(hd.st), "verify_multi: cudaStreamSynchronize(verdict)"))
                     return false;
                 while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
-                if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, lg, hd);
+                bool rsd_th_ms = false;
+                if (want_rsd_ms) {
+                    const int y_m = q.toks[(size_t) r.p0];
+                    q.trk.rsd.sync_to(rsd_vocab, q.toks.data(), r.p0, y_m, q.trk.prefill_epoch, rsd_cfg);
+                    rsd_th_ms = q.trk.rsd.think.in_think;
+                    m = rsd_extend(m, n, drafts.data(), h_vdiag.data(), temperature, rsd_vocab, rsd_cfg, q.trk.rsd, &rsd_stats);
+                    log_rsd_stats(false);
+                }
+                if (fly_cfg().window > 0 && !(want_rsd_ms && (rsd_th_ms || q.trk.rsd.think.in_think)) && m < n)
+                    m = fly_apply(m, n, h_idx, drafts.data(), temperature, lg, hd);
             }
             if (m < n) next = h_idx[m];
             else {   // (every draft kept: the row after them, as sample_row's - its counter counter + n)
@@ -37009,6 +37150,7 @@ int Model::mixed_plan(const std::string& pack, int reserve_mib, double margin_gb
 std::string Model::where() const { return p_->where(); }
 bool Model::feed(const int* tokens, int n, int logits_rows, std::string& err, int after) {
     Impl& p = *p_;
+    ++p.seq_trk.prefill_epoch;
     const int64_t p0 = p.pos;
     return pool_guard(p, p0, false, err, [&] { return feed_(tokens, n, logits_rows, err, after); });
 }
@@ -37043,6 +37185,7 @@ bool Model::feed_(const int* tokens, int n, int logits_rows, std::string& err, i
 }
 bool Model::feed_mark(const int* tokens, int n, int logits_rows, int slot, std::string& err) {
     Impl& p = *p_;
+    ++p.seq_trk.prefill_epoch;
     const int64_t p0 = p.pos;
     return pool_guard(p, p0, false, err, [&] { return feed_mark_(tokens, n, logits_rows, slot, err); });
 }
@@ -37085,6 +37228,7 @@ bool Model::feed_marks(const int* tokens, int n, int logits_rows, int slot,
     if (inner.empty())
         return slot >= 0 ? feed_mark(tokens, n, logits_rows, slot, err) : feed(tokens, n, logits_rows, err);
     Impl& p = *p_;
+    ++p.seq_trk.prefill_epoch;
     const int64_t p0 = p.pos;
     return pool_guard(p, p0, false, err, [&] { return feed_marks_(tokens, n, logits_rows, slot, inner, err); });
 }
@@ -37241,6 +37385,7 @@ bool Model::feed_release(std::string& err) {
 }
 bool Model::feed_part(const FeedPlan& plan, const int* tokens, int k0, int k1, std::string& err) {
     Impl& p = *p_;
+    ++p.seq_trk.prefill_epoch;
     const int64_t p0 = p.pos;
     return pool_guard(p, p0, false, err, [&] { return feed_part_(plan, tokens, k0, k1, err); });
 }
@@ -37485,6 +37630,7 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::str
 std::string Model::slot_identity() const { return p_->slot_identity(); }
 std::string Model::slot_identity_for(bool ablated) const { return p_->slot_identity_for(ablated); }
 void Model::graphs_arm(bool on) { p_->graphs_arm(on); }
+void Model::set_rsd_suppressed(bool off) { p_->rsd_suppressed = off; }
 unsigned Model::graphs_windows() const {
 #if !defined(MAYA_USE_HIP)
     return p_->graphs_launched;

@@ -178,17 +178,18 @@ constexpr uint64_t kSpecDraftKey = 0x5bd1e9955bd1e995ull, kSpecAcceptKey = 0x9e3
 // one block of 1024 threads per row (the launches below): the bound keeps every mode at 64 registers a thread, so a
 // block fits the 64K-register file - unbounded, sm_75 (Turing) compiled the draft mode to 68 and its launch failed
 // ("too many resources requested for launch") wherever the NextN block sat on a Turing card
-template <int MODE>
+template <int MODE, bool DIAG = false>
 __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__ logits, int n_vocab, int n_tokens,
                                const int* __restrict__ history, int history_len, const SamplerParams p,
-                               int* __restrict__ out, SpecList* __restrict__ ql, const int* __restrict__ draft) {
+                               int* __restrict__ out, SpecList* __restrict__ ql, const int* __restrict__ draft,
+                               VerifyRowDiag* __restrict__ diag_out = nullptr) {
     const int t = blockIdx.x;
     if (t >= n_tokens) return;
     const float* l = logits + (size_t) t * n_vocab;
 
     // Temperature is needed by BOTH stages below, so it is computed here; the chain still APPLIES it after
     // the truncation filters - the survivors are chosen on the raw logits and only then scaled.
-    const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
+    const float inv_t = (MODE == 3) ? 1.0f : (p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f);
 
     // The penalty window is the last `penalty_last_n` entries of this row's history (disabled at this
     // launch: `sample_tokens` refuses a non-zero `penalty_last_n` without a history buffer).
@@ -222,7 +223,7 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
     // top_k in 1..64 is taken as given; 0 ("off") and anything wider mean the widest shortlist the kernel
     // keeps, 64.  Every row writes out[t]: a verify window reads all of them.
     const int KMAX = 64;
-    int k = (p.top_k > 0 && p.top_k < KMAX) ? p.top_k : KMAX;
+    int k = (MODE == 3) ? KMAX : ((p.top_k > 0 && p.top_k < KMAX) ? p.top_k : KMAX);
     if (k > n_vocab) k = n_vocab;
 
     // ---- top_k: an exact RADIX SELECT, then a rank sort of the k survivors.  The order is the serial one:
@@ -406,6 +407,7 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
     // threads computing it redundantly cost more than the whole selection above)
     if (threadIdx.x != 0) return;
     int n_keep = k;
+    if constexpr (MODE != 3) {
     float mx = sel_logit[0];
     for (int i = 1; i < k; ++i) mx = fmaxf(mx, sel_logit[i]);
     if (p.top_p < 1.0f) {
@@ -429,6 +431,7 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
         for (int i = 0; i < n_keep; ++i)
             if (sel_logit[i] < thresh) { n_keep = i; break; }
     }
+    }
     // temperature only: the penalties were applied once, before the selection (issue #53: they were applied a
     // second time here, after the temperature scaling - llama.cpp's chain has one penalties stage)
     auto scaled = [&](int i) { return sel_logit[i] * inv_t; };
@@ -447,7 +450,13 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
         if (threadIdx.x == 0) out[t] = pick;
     } else {
         double w[KMAX];   // the kept list's probabilities, as the plain draw computes them
-        for (int i = 0; i < n_keep; ++i) w[i] = exp((double) scaled(i) - (double) smx) / sum;
+        const bool sum_ok = (sum > 0.0) && isfinite(sum);
+        if (sum_ok) {
+            for (int i = 0; i < n_keep; ++i) w[i] = exp((double) scaled(i) - (double) smx) / sum;
+        } else {
+            w[0] = 1.0;
+            for (int i = 1; i < n_keep; ++i) w[i] = 0.0;
+        }
         // the plain draw over w with a given uniform (MODE 0's loop)
         auto draw = [&](float u) -> int {
             double cum = 0.0;
@@ -463,9 +472,44 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
             q->n = n_keep;
             for (int i = 0; i < n_keep; ++i) { q->ids[i] = sel_ids[i]; q->p[i] = w[i]; }
             out[t] = draw(philox_uniform(p.seed ^ kSpecDraftKey, p.counter + (uint64_t) t));
+        } else if constexpr (MODE == 3) {
+            // Greedy argmax with unified top-64 (T_eval=1.0) diagnostics on thread 0.
+            // Exact match to sampler_greedy_kernel on all-(-inf)/NaN rows: index 0 wins.
+            const bool top1_ok = isfinite(sel_logit[0]) || sel_logit[0] > 0.0f;
+            const int top1 = top1_ok ? sel_ids[0] : 0;
+            out[t] = top1;
+            if constexpr (DIAG) {
+                const int d = draft != nullptr ? draft[t] : -1;
+                double pd = 0.0;
+                int d_rank = KMAX;
+                if (top1_ok && d >= 0) {
+                    for (int i = 0; i < n_keep; ++i) {
+                        if (sel_ids[i] == d) { pd = w[i]; d_rank = i; break; }
+                    }
+                }
+                double ent = 0.0;
+                if (top1_ok) {
+                    for (int i = 0; i < n_keep; ++i) {
+                        if (w[i] > 1e-30) ent -= w[i] * log(w[i]);
+                    }
+                }
+                const double pm = top1_ok ? w[0] : 0.0;
+                if (diag_out != nullptr) {
+                    VerifyRowDiag& dg = diag_out[t];
+                    dg.pick = top1;
+                    dg.top1 = top1;
+                    dg.p_draft = (float) pd;
+                    dg.p_max = (float) pm;
+                    dg.q_draft = (d >= 0) ? 1.0f : 0.0f;
+                    dg.entropy = (float) ent;
+                    dg.rank = d_rank;
+                    dg.u_accept = 0.0f;
+                    dg.log_ratio = (d >= 0) ? (float) log(fmax(pm, 1e-12) / fmax(pd, 1e-12)) : 0.0f;
+                }
+            }
         } else {
             const SpecList* q = ql + t;
-            const int d = draft[t];
+            const int d = draft != nullptr ? draft[t] : -1;
             const int qn = q->n < KMAX ? q->n : KMAX;
             auto qof = [&](int id) -> double {
                 for (int j = 0; j < qn; ++j)
@@ -473,13 +517,17 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
                 return 0.0;
             };
             double pd = 0.0;
-            for (int i = 0; i < n_keep; ++i)
-                if (sel_ids[i] == d) { pd = w[i]; break; }
-            const double qd = qof(d);
+            int d_rank = KMAX;
+            if (d >= 0) {
+                for (int i = 0; i < n_keep; ++i)
+                    if (sel_ids[i] == d) { pd = w[i]; d_rank = i; break; }
+            }
+            const double qd = (d >= 0) ? qof(d) : 0.0;
+            const float u_acc = (qd > 0.0) ? philox_uniform(p.seed ^ kSpecAcceptKey, p.counter + (uint64_t) t) : 0.0f;
             int pick = -1;
             if (qd <= 0.0) {
                 pick = draw(philox_uniform(p.seed, p.counter + (uint64_t) t));   // not a draft from q: the plain draw
-            } else if ((double) philox_uniform(p.seed ^ kSpecAcceptKey, p.counter + (uint64_t) t) * qd < pd) {
+            } else if ((double) u_acc * qd < pd) {
                 pick = d;                                                        // kept: probability min(1, p(d)/q(d))
             } else {
                 // rejected: a draw from max(0, p - q), renormalised - over p's kept list (p is 0 outside it)
@@ -503,6 +551,25 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
                 }
             }
             out[t] = pick;
+            if constexpr (DIAG) {
+                double ent = 0.0;
+                for (int i = 0; i < n_keep; ++i) {
+                    if (w[i] > 1e-30) ent -= w[i] * log(w[i]);
+                }
+                const double pm = w[0];
+                if (diag_out != nullptr) {
+                    VerifyRowDiag& dg = diag_out[t];
+                    dg.pick = pick;
+                    dg.top1 = sel_ids[0];
+                    dg.p_draft = (float) pd;
+                    dg.p_max = (float) pm;
+                    dg.q_draft = (float) qd;
+                    dg.entropy = (float) ent;
+                    dg.rank = d_rank;
+                    dg.u_accept = u_acc;
+                    dg.log_ratio = (d >= 0) ? (float) log(fmax(pm, 1e-12) / fmax(pd, 1e-12)) : 0.0f;
+                }
+            }
         }
     }
 }
@@ -528,8 +595,8 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     } else {
         // The same block-per-token shape: the selection's k argmax rounds reduce inside the block.  See
         // `sampler_kernel`'s header for what the old one-thread-per-token launch cost.
-        sampler_kernel<0><<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
-            logits, n_vocab, n_tokens, history, history_len, p, out, nullptr, nullptr);
+        sampler_kernel<0, false><<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
+            logits, n_vocab, n_tokens, history, history_len, p, out, nullptr, nullptr, nullptr);
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -563,8 +630,8 @@ void sample_draft(const float* logits, int n_tokens, int n_vocab, const SamplerP
                   void* stream) {
     if (n_tokens <= 0) return;
     spec_check("sample_draft", n_tokens, n_vocab, p);
-    sampler_kernel<1><<<(unsigned) n_tokens, 1024, 0, (cudaStream_t) stream>>>(logits, n_vocab, n_tokens, nullptr, 0,
-                                                                                p, out, q, nullptr);
+    sampler_kernel<1, false><<<(unsigned) n_tokens, 1024, 0, (cudaStream_t) stream>>>(logits, n_vocab, n_tokens, nullptr, 0,
+                                                                                p, out, q, nullptr, nullptr);
     spec_launched("sample_draft", stream);
 }
 
@@ -574,10 +641,40 @@ void sample_verify(const float* logits, int n_tokens, int n_vocab, const Sampler
     const bool pen = p.penalty_last_n > 0 && history != nullptr && history_len > 0;
     spec_check("sample_verify", n_tokens, n_vocab, p, pen);
     const unsigned shmem = pen ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned) : 0;   // the penalty bitmap
-    sampler_kernel<2><<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
+    sampler_kernel<2, false><<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
         logits, n_vocab, n_tokens, pen ? history : nullptr, pen ? history_len : 0, p, out, const_cast<SpecList*>(q),
-        draft);
+        draft, nullptr);
     spec_launched("sample_verify", stream);
+}
+
+void sample_verify_diag(const float* logits, int n_tokens, int n_vocab, const SamplerParams& p, const SpecList* q,
+                        const int* draft, int* out, VerifyRowDiag* diag, void* stream,
+                        const int* history, int history_len) {
+    if (n_tokens <= 0) return;
+    const bool pen = p.penalty_last_n > 0 && history != nullptr && history_len > 0;
+    spec_check("sample_verify_diag", n_tokens, n_vocab, p, pen);
+    const unsigned shmem = pen ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned) : 0;
+    sampler_kernel<2, true><<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
+        logits, n_vocab, n_tokens, pen ? history : nullptr, pen ? history_len : 0, p, out, const_cast<SpecList*>(q),
+        draft, diag);
+    spec_launched("sample_verify_diag", stream);
+}
+
+void sample_verify_greedy_diag(const float* logits, int n_tokens, int n_vocab, const SamplerParams& p,
+                               const int* draft, int* out, VerifyRowDiag* diag, void* stream,
+                               const int* history, int history_len) {
+    if (n_tokens <= 0) return;
+    const bool pen = p.penalty_last_n > 0 && history != nullptr && history_len > 0;
+    if ((p.penalty_last_n > 0 && !pen) || n_vocab <= 0) {
+        std::fprintf(stderr, "sample_verify_greedy_diag: bad args (penalty_last_n %d, n_vocab %d)\n",
+                     p.penalty_last_n, n_vocab);
+        std::exit(1);
+    }
+    const unsigned shmem = pen ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned) : 0;
+    sampler_kernel<3, true><<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
+        logits, n_vocab, n_tokens, pen ? history : nullptr, pen ? history_len : 0, p, out, nullptr,
+        draft, diag);
+    spec_launched("sample_verify_greedy_diag", stream);
 }
 
 }  // namespace maya::kernels
