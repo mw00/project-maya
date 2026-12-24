@@ -52,6 +52,7 @@ struct Options {
     // gives way, 0 lru, 1 lfu
     double ssd_cache_gb = 0.0;
     int ssd_policy = 0;
+    std::string rsd_think;            // (--rsd-think / DS4_RSD_THINK: off|conservative|balanced|aggressive|custom)
     int experts = 0;                  // routed experts a token takes: the router's top n, renormalised (0: the model's)
     bool dspark = true;              // load the DSpark drafter (the checkpoint's mtp.* blocks) for speculative decoding
     float dspark_conf = 0.5f;         // a draft is verified while its confidence (sigmoid) is at least this
@@ -435,6 +436,7 @@ public:
     void set_images(std::vector<Image> images);
 
     void save_profile() const;
+    void set_rsd_suppressed(bool off);
     /// The pool's part server: answers one front at a time on port (never returns unless the port cannot be used).
     bool part_serve(int port, std::string& err);
     /// MAYA_MIXED_HELPER (DS4_RHELPER_SERVE=<name>): computes a lead engine's experts its VRAM leaves over, until it ends.

@@ -73,6 +73,33 @@ void sample_draft(const float* logits, int n_tokens, int n_vocab, const SamplerP
 void sample_verify(const float* logits, int n_tokens, int n_vocab, const SamplerParams& p, const SpecList* q,
                    const int* draft, int* out, void* stream, const int* history = nullptr, int history_len = 0);
 
+// Compact per-row GPU verification diagnostics (36 bytes/row; avoids D2H full-vocab logits copies).
+// Computed strictly on thread 0 after penalties, logit_bias, top_k (KMAX=64), top_p, min_p, and temperature.
+struct VerifyRowDiag {
+    int32_t pick = -1;       // exact lossless verifier pick (greedy argmax or Leviathan residual draw)
+    int32_t top1 = -1;       // target argmax token ID on the post-filter shortlist
+    float   p_draft = 0.0f;  // target prob p_t(d_k) on post-filter top-64 support (0 if outside)
+    float   p_max = 0.0f;    // target max prob p_t(top1) on same support
+    float   q_draft = 0.0f;  // drafter prob q(d_k) (1.0 for point drafts / greedy; 0 if non-draft)
+    float   entropy = 0.0f;  // target Shannon entropy H_64(p_t) in nats on unified top-64 support
+    int32_t rank = 64;       // 0-based rank of d_k (0 = top1; >= 64 if outside shortlist)
+    float   u_accept = 0.0f; // exact Philox uniform drawn in sample_verify (monotone coupling)
+    float   log_ratio = 0.0f;// ln(p_max / max(p_draft, 1e-12f))
+};
+static_assert(sizeof(VerifyRowDiag) == 36, "VerifyRowDiag must be 36 bytes");
+
+// Sampled verify with per-row GPU diagnostics (MODE=2, DIAG=true). Bit-identical picks to sample_verify.
+// `diag` (n_tokens) is a DEVICE pointer.
+void sample_verify_diag(const float* logits, int n_tokens, int n_vocab, const SamplerParams& p, const SpecList* q,
+                        const int* draft, int* out, VerifyRowDiag* diag, void* stream,
+                        const int* history = nullptr, int history_len = 0);
+
+// Greedy verify with unified top-64 (T_eval=1.0) per-row GPU diagnostics (MODE=3, DIAG=true).
+// Runs on all T = n + 1 rows (pass draft[n] = -1 for the bonus row). Bit-identical picks to greedy sample_tokens.
+void sample_verify_greedy_diag(const float* logits, int n_tokens, int n_vocab, const SamplerParams& p,
+                               const int* draft, int* out, VerifyRowDiag* diag, void* stream,
+                               const int* history = nullptr, int history_len = 0);
+
 // The penalty-history rows of a verify window, on the host: row t of `out` (T rows of `h` slots) is the last `h`
 // tokens of `tail[0..n_tail)` followed by `window[0..t]`, most recent LAST, -1 in the unused front slots.
 // `tail` is what the state consumed before the window, `window[0]` the fed-back token and `window[1..]` the
