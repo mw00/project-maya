@@ -22,6 +22,7 @@
 #include "ds4_pdl.cuh"   // (MAYA_DS4_GRAPHS: the launch hooks the window's graphs journal through)
 #include "../core/ablate_capture.hpp"   // (MAYA_ABLATE_CAPTURE: the direction fitting's read-out)
 #include "ds4_engram_io.hpp"
+#include "ds4_engram_check.hpp"
 #include "ds4_draft_placement.hpp"
 #include "ds4_draft_vram.hpp"
 #include "ds4_embedding_f16.hpp"
@@ -634,21 +635,14 @@ struct Pack {
         }
         char magic[4];
         int32_t hdr[6];
-        std::fseek(e, 0, SEEK_END);
-        const long flen = std::ftell(e);
-        std::fseek(e, 0, SEEK_SET);
-        bool ok = std::fread(magic, 1, 4, e) == 4 && std::memcmp(magic, "DSE1", 4) == 0 &&
+        std::error_code ec;
+        const uint64_t flen = std::filesystem::file_size(d + "/engram.bin", ec);
+        bool ok = !ec && std::fread(magic, 1, 4, e) == 4 && std::memcmp(magic, "DSE1", 4) == 0 &&
                   std::fread(hdr, 4, 6, e) == 6;
         if (ok) {
-            const int64_t ev = hdr[0], el = hdr[1], en = hdr[2], eh = hdr[3], ehd = hdr[4], ep = hdr[5];
-            ok = flen >= 28 && ev > 0 && ev <= (1ll << 30) && el >= 0 && el <= (1ll << 20) &&
-                 en >= 2 && en <= 8 && eh > 0 && eh <= (1ll << 16) && ehd > 0 && ehd <= (1ll << 16) &&
-                 ep >= 0 && ep < ev;
-            const uint64_t cols = ok ? (uint64_t) (en - 1) * (uint64_t) eh : 0;
-            const uint64_t need = ok
-                ? 28u + 4u * (uint64_t) ev + 8u * (uint64_t) el * (uint64_t) en + 16u * (uint64_t) el * cols
-                : 0;
-            ok = ok && need == (uint64_t) flen;
+            uint64_t cols = 0;
+            ok = engram_header_ok(hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], flen, cols) &&
+                 cols <= (uint64_t) INT_MAX;
             if (ok) {
                 eg_vocab = hdr[0], eg_layers = hdr[1], eg_ngram = hdr[2], eg_heads = hdr[3], eg_hd = hdr[4],
                 eg_pad = hdr[5];
@@ -5558,11 +5552,18 @@ struct Model::Impl {
                   std::to_string(g.eg_layers.size()) + " vs " + std::to_string(pk.eg_layers) + ")";
             return false;
         }
-        for (int id : g.eg_layers)
+        for (size_t i = 0; i < g.eg_layers.size(); ++i) {
+            const int id = g.eg_layers[i];
             if (id < 0 || id >= g.nl) {
                 err = o.pack + "/ds4.txt: Engram layer " + std::to_string(id) + " out of range";
                 return false;
             }
+            for (size_t j = 0; j < i; ++j)
+                if (g.eg_layers[j] == id) {
+                    err = o.pack + "/ds4.txt: Engram layer " + std::to_string(id) + " listed twice";
+                    return false;
+                }
+        }
         freqs_win = rope_freqs(g.rd, 0, g.rope_theta, g.factor, g.beta_fast, g.beta_slow);
         freqs_comp = rope_freqs(g.rd, g.orig_ctx, g.comp_theta, g.factor, g.beta_fast, g.beta_slow);
 
