@@ -1133,6 +1133,7 @@ struct Chunk {
     std::vector<int64_t> stage_item;         // staging slot -> the item last read into it (-1: none)
     std::vector<cudaEvent_t> stage_ev, ring_fill, ring_free;   // a staging slot's DMA out; a ring slot's DMA in, its use
     int spec_k = -1, spec_il = -1, n_spec = 0;   // the likely items queued last: (chunk, layer), how many, from where
+    bool rh_hold = false;   // (a cold lead with DS4_RHELPER_PROMPT where the link is staged: this (chunk, layer) leaves the helper's experts out of its stream)
     size_t spec_begin = 0;
     std::vector<int> fl_layers, fl_T;        // the device's trunk layers in order; the run's chunk sizes
     int fl_yoco = -1;                        // Run::yoco / ck / cr: what a layer's chunk streams for
@@ -9988,6 +9989,7 @@ struct Model::Impl {
         int* vs = member(l, mi).vs_pin;
         c.spec_k = k;
         c.spec_il = il;
+        c.rh_hold = rh_p_chunk(l, c, T) && !l.helper.empty();
         c.spec_begin = c.base + c.items.size();
         // (the likely ones lead the layer's virtual slots, and the experts' outputs are summed in that order: with
         //  --no-expert-cache from the profile as loaded, not the hits this process added since)
@@ -10007,7 +10009,7 @@ struct Model::Impl {
             if (!early) break;
             const double p = sum > 0 ? pr[e] / sum : 0.0;
             const double q = p >= 1.0 ? 1.0 : 1.0 - std::exp(picks * std::log1p(-p));
-            if (q >= spec_q && spec_q <= 1.0) cand.push_back({q, e});
+            if (q >= spec_q && spec_q <= 1.0 && !rh_p_hold(l, c, e)) cand.push_back({q, e});
         }
         std::stable_sort(cand.begin(), cand.end(), [](const std::pair<double, int>& a, const std::pair<double, int>& b) {
             return a.first > b.first;
@@ -10019,6 +10021,12 @@ struct Model::Impl {
             vs[x.second] = l.pv_n + j++;
             is[(size_t) x.second] = 1;
         }
+        if (c.rh_hold)   // (the helper's experts last: flow_layer's batch bounds step over slots with no rows)
+            for (int e : l.host_list)
+                if (!is[(size_t) e] && l.helper[(size_t) e] == nullptr) {
+                    vs[e] = l.pv_n + j++;
+                    is[(size_t) e] = 1;   // (numbered already: the loop after takes the helper's alone)
+                }
         for (int e : l.host_list)
             if (!is[(size_t) e]) vs[e] = l.pv_n + j++;
         for (const auto& x : cand) flow_push(c, l, mi, k, x.second, vs[x.second]);
@@ -10036,7 +10044,9 @@ struct Model::Impl {
         }
         for (int e : l.host_list) {   // (index order: their virtual slots ascending)
             const int v = vs[e];
-            if (v >= l.pv_n + c.n_spec && b[(size_t) v + 1] > b[(size_t) v]) flow_push(c, l, mi, k, e, v);
+            if (v >= l.pv_n + c.n_spec && b[(size_t) v + 1] > b[(size_t) v] &&
+                !rh_p_hold(l, c, e))
+                flow_push(c, l, mi, k, e, v);
         }
     }
     // the next (chunk, layer) of the device after (k, il) in the run's order that streams experts (false: none) - a
@@ -26297,6 +26307,7 @@ struct Model::Impl {
     bool layer_chunk(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, Streamer& S, std::string& err,
                      bool kv_only = false) {
         Layer& l = member(L0, mi);
+        [[maybe_unused]] RhPHeld rh_let;   // (DS4_RHELPER_PROMPT on a layer split: the helper's block is let go wherever this layer ends)
         Dev& d = devs[(size_t) l.dev];
         Chunk& c = *chunks[(size_t) l.dev];
         cudaSetDevice(d.id);
@@ -27230,6 +27241,10 @@ struct Model::Impl {
         const CpuPrefillGroupPlan cpu_plan = plan_group_cpu_prefill(cpcfg, cp_members.data(), nm);
         const bool cpu_ok = cpu_plan.use_cpu && grp.cpre != nullptr && T <= grp.cpre->C;
         const bool rhp = mi == 0 && rh_p_ok(L0, c, T);
+        if (rh_cold && rhp != c.rh_hold) {
+            err = "a helper in another engine: it stopped between a prompt chunk's stream and its layer";
+            return false;
+        }
         const bool hpp = mi == 0 && hp_layer_ok(L0, c);
         HelperPrompt* stage = hpp ? &hp_by_dev[(size_t) l.dev] : nullptr;
         const bool side = hpp && hp_overlap && adaptive_helper() && o.seqs == 1 && d.st2 != nullptr;
@@ -35179,7 +35194,7 @@ struct Model::Impl {
             const int m1 = nx1 != nullptr ? std::max(1, std::min(kAhead1, nx1->k_exp + ahead_extra)) : 0;
             // (MAYA_MIXED_HELPER's lead: request into this GPU's mirror, then copied out by DMA - a discrete GPU's own
             //  stores into host memory crawl over a narrow link)
-            Req* const preq = rh_mir() && lead ? rh_dreq : reqs + slot;
+            Req* const preq = rh_mir() && lead ? rh_dreq[rh_di(s)] : reqs + slot;
             RoutePair rp;
             if (nx1 != nullptr) {
                 rp.logits = d.glog;
@@ -35332,8 +35347,8 @@ struct Model::Impl {
                     if ((lead || lane_m) && !zc_nowait && !rhd && !late) wait_seq(&resps[slot].seq, sq, s);
                     if (rh_mir() && lead) {   // (MAYA_MIXED_HELPER's lead: the answer in by DMA, read from this GPU)
                         if (!(rhd ? rh_help_in(slot, sq, T, s, err) : rh_resp_in(slot, T, s, err))) return false;
-                        ma.cpu_part = rh_dresp->part[0];
-                        ma.cpu_flag = rhd ? rh_ones : &rh_dresp->cpu[0];
+                        ma.cpu_part = rh_dresp[rh_di(s)]->part[0];
+                        ma.cpu_flag = rhd ? rh_ones[rh_di(s)] : &rh_dresp[rh_di(s)]->cpu[0];
                     }
                     prof_mark(d, 4);
                     if (fq_m) {
@@ -35398,13 +35413,13 @@ struct Model::Impl {
                         wa.wait_val = sq;
                         wa.cpu_part = helper_res + (size_t) slot * kWin * (size_t) D;
                         wa.cpu_stride = (size_t) D;
-                        wa.cpu_flag = rh_ones;
+                        wa.cpu_flag = rh_ones[rh_di(s)];
                     } else {
                         if (!rhd) wait_seq(&resps[slot].seq, sq, s);
                         if (!(rhd ? rh_help_in(slot, sq, T, s, err) : rh_resp_in(slot, T, s, err))) return false;
                         wa.wait_ptr = nullptr;
-                        wa.cpu_part = &rh_dresp->part[0][0];
-                        wa.cpu_flag = rhd ? rh_ones : rh_dresp->cpu;
+                        wa.cpu_part = &rh_dresp[rh_di(s)]->part[0][0];
+                        wa.cpu_flag = rhd ? rh_ones[rh_di(s)] : rh_dresp[rh_di(s)]->cpu;
                     }
                 }
                 wa.x = d.x;
