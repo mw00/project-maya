@@ -507,8 +507,8 @@ def args_key(v) -> str:
     return _same(v)
 
 
-GO_ON = re.compile(r"(?i)\s*(please\s+)?(continue|proceed|go on|go ahead|keep going|carry on|resume|next|ok(ay)?|"
-                   r"yes|y|sure|do it)\s*[.!]*\s*")
+GO_ON = re.compile(r"(?i)\s*(?:(please\s+)?(continue|proceed|go on|go ahead|keep going|carry on|resume|next|ok(ay)?|"
+                   r"yes|y|sure|do it)|继续(吧|执行)?|接着(做|往下)?|好的?|[?？>》]+)\s*[.!。！]*\s*")
 
 
 def _text(c) -> str:
@@ -603,10 +603,78 @@ def _tool_result_tail(m: dict) -> bool:
     return m.get("role") == "tool" or (m.get("role") == "user" and bool(_result_blocks(m)))
 
 
+_HARNESS_XML = re.compile(
+    r"<(system-reminder|environment_details|user-prompt-submit-hook)\b[^>]*>.*?</\1>",
+    re.I | re.S,
+)
+_HARNESS_STEP_TIME = re.compile(
+    r"(?m)^Time sampled while preparing turn \d+(?:, step \d+)?:[^\n]*"
+    r"(?:\nBrowser time zone for this request:[^\n]*)?"
+    r"(?:\nElapsed since the preceding [^\n]*)?"
+)
+_HARNESS_TOOL_REPEAT = re.compile(
+    r"(?ms)^Repeated tool call detected:\n- tool: [^\n]+\n- consecutive_calls: \d+\n.*?"
+    r"(?:enough evidence has been gathered\.|\Z)"
+)
+_HARNESS_TOOL_PROSE = re.compile(
+    r"(?m)^You are repeating the exact same tool call with identical arguments\."
+    r" Carefully analyze the previous result before calling again:[^\n]*"
+)
+_HARNESS_MEMORY = re.compile(
+    r"(?m)^Relevant [^\n]*memory was retrieved automatically for the latest human input\."
+    r"[^\n]*\n\{[^\n]*\}"
+)
+
+
+def _strip_harness_notes(text: str) -> str:
+    """`text` without client-injected harness reminders (<system-reminder>, step clocks, repeat-tool warnings,
+    auto-retrieved memory blocks) that accompany turns without the user speaking."""
+    if not text:
+        return ""
+    if "<" in text:
+        text = _HARNESS_XML.sub("", text)
+    if "Time sampled while preparing turn " in text:
+        text = _HARNESS_STEP_TIME.sub("", text)
+    if "Repeated tool call detected:" in text:
+        text = _HARNESS_TOOL_REPEAT.sub("", text)
+    if "You are repeating the exact same tool call" in text:
+        text = _HARNESS_TOOL_PROSE.sub("", text)
+    if "memory was retrieved automatically for the latest human input." in text:
+        text = _HARNESS_MEMORY.sub("", text)
+    return text
+
+
+def _harness_role(m: dict) -> bool:
+    """A non-user system/developer/reminder message (including one frontend._late_system_to_user rewrote in place)."""
+    return m.get("role") in ("system", "developer", "latest_reminder") or bool(m.get("_system"))
+
+
+def _user_text(m: dict) -> str:
+    """A user message's human-written text, with harness-injected reminder blocks stripped out."""
+    return "" if _harness_role(m) else _strip_harness_notes(_msg_text(m)).strip()
+
+
+def _harness_msg(m: dict) -> bool:
+    """A message injected by the client harness rather than the user: a system/developer/latest_reminder turn, or a
+    user turn carrying no tool results whose non-empty text consists solely of harness reminder blocks."""
+    if _harness_role(m):
+        return True
+    if m.get("role") != "user" or _result_blocks(m):
+        return False
+    raw = _msg_text(m).strip()
+    return bool(raw) and not _strip_harness_notes(raw).strip()
+
+
 def go_on(m: dict) -> bool:
     """A user message that only says to go on ("continue", "proceed", "ok"): it says nothing new, so it does not
     start the count over (a user's "continue" set GLM-5.3 off on the same loop again, twice)."""
-    return bool(GO_ON.fullmatch(_msg_text(m)))
+    return not _harness_role(m) and bool(GO_ON.fullmatch(_user_text(m)))
+
+
+def ends_with_go_on(messages: list[dict]) -> bool:
+    """Does the conversation end with a user's "continue" (ignoring trailing harness notes)?"""
+    tail = next((m for m in reversed(messages) if not _harness_msg(m)), None)
+    return tail is not None and tail.get("role") == "user" and not _result_blocks(tail) and go_on(tail)
 
 
 def _gist_plain(result: str) -> str:
@@ -630,6 +698,8 @@ def _tool_history(messages: list[dict]) -> tuple[list[tuple], list[list[tuple]]]
     (empty when an assistant turn had no calls or did not receive all of its results)."""
     calls, rounds, pending, cur = [], [], [], []
     for m in messages:
+        if _harness_msg(m):
+            continue
         role = m.get("role")
         if role == "user":
             results = _result_blocks(m)
@@ -640,8 +710,8 @@ def _tool_history(messages: list[dict]) -> tuple[list[tuple], list[list[tuple]]]
                 if not pending:
                     rounds.append(cur)
                     cur = []
-            text = _msg_text(m)
-            if not go_on(m) and (not results or text.strip()):   # the user spoke: not this loop
+            text = _user_text(m)
+            if not go_on(m) and (not results or text):   # the user spoke: not this loop
                 calls, rounds, pending, cur = [], [], [], []
         elif role == "assistant":
             if pending:                         # an incomplete round breaks any consecutive batch run
@@ -733,7 +803,10 @@ def tool_repeat(messages: list[dict]) -> ToolRepeat | None:
     message, with the same arguments, and got the same result each time (_times) - or part of a repeated multi-call
     batch across consecutive assistant turns (_batch)?  A command run again after an edit gives another result, a
     poll that finally changes another one too: neither counts."""
-    if not messages or not _tool_result_tail(messages[-1]):
+    tail = next((m for m in reversed(messages) if not _harness_msg(m)), None)
+    if tail is None or not _tool_result_tail(tail):
+        return None
+    if tail.get("role") == "user" and _user_text(tail) and not go_on(tail):
         return None
     calls, rounds = _tool_history(messages)
     if not calls:
@@ -906,9 +979,16 @@ def _round_keys(messages: list[dict], i: int) -> tuple[list[tuple], int]:
         m = messages[j]
         results = [("", _res(m.get("content")))] if m.get("role") == "tool" else _result_blocks(m)
         if not results:
+            if _harness_msg(m):
+                j += 1
+                continue
             break
+        if m.get("role") == "user" and _user_text(m) and not go_on(m):
+            break                               # real user text alongside results: collapse() must keep it
         used, pending = _pair_results(pending, results)
         keys.extend(u[:3] for u in used)
+        j += 1
+    while j < len(messages) and keys and _harness_msg(messages[j]):
         j += 1
     return keys, j
 
@@ -1086,14 +1166,13 @@ def answers_user(messages: list[dict]) -> bool:
     answer that carries a tool result is a tool result, with text beside it or not: an Anthropic client's user turn
     of tool_result blocks and text arrives as tool messages then a user message (DeepSeek's: one user message whose
     content_blocks hold the tool_result blocks)."""
-    if not messages or messages[-1].get("role") != "user":
+    tail = next((m for m in reversed(messages) if not _harness_msg(m)), None)
+    if tail is None or tail.get("role") != "user":
         return False
     for m in reversed(messages):
         if m.get("role") == "assistant":
             break
-        blocks = m.get("content_blocks")
-        if m.get("role") == "tool" or (isinstance(blocks, list) and any(
-                isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks)):
+        if _tool_result_tail(m):
             return False
     return True
 

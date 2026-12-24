@@ -761,8 +761,10 @@ def _late_system_to_user(messages: list[dict]) -> list[dict]:
     """The chat template takes a system message only at the start ("System message must be at the beginning").
     Clients also send them mid-conversation - Claude Code's hook context as {"role": "system"} after the first user
     turn, some OpenAI clients a late "developer" message (issue #56) - so those become user messages, in place:
-    merging them into the first one would change the prompt's start and cost the conversation cache every turn."""
-    return [dict(m, role="user") if m.get("role") == "system" and i > 0 else m for i, m in enumerate(messages)]
+    merging them into the first one would change the prompt's start and cost the conversation cache every turn.
+    `_system` tells the loop guard that this turn is harness context, not the user speaking."""
+    return [dict(m, role="user", _system=True) if m.get("role") == "system" and i > 0 else m
+            for i, m in enumerate(messages)]
 
 
 _TOOL_ORDERS: "OrderedDict[frozenset, tuple]" = OrderedDict()   # a set of tool names -> the order it first came in
