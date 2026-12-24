@@ -4215,9 +4215,15 @@ void attention(const float* q, int T, int H, int kv_lora, int n_rot, const uint1
         static int logged[4] = {0, 0, 0, 0};
         if (!logged[fmt]) {
             logged[fmt] = 1;
+            const size_t tc_smem =
+#if !defined(MAYA_USE_HIP)
+                kTcSmem;
+#else
+                0;
+#endif
             std::fprintf(stderr, "maya-hy4 kv: %s rows (%d B), attn tile %d, tc smem %zu B, 4bit fast=%d\n",
                          kv_quant::fmt_name((kv_quant::KvFmt) fmt), rb,
-                         hb == 32 || hb == 16 || old ? kTile : (kc == kKCmin ? kTile2 : kTile), kTcSmem,
+                         hb == 32 || hb == 16 || old ? kTile : (kc == kKCmin ? kTile2 : kTile), tc_smem,
                          fast4 ? 1 : 0);
         }
     }
