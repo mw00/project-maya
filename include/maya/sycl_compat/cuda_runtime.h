@@ -245,11 +245,17 @@ inline sycl::queue& default_queue() {
     return q;
 }
 
-// The ordinal of a device among those MAYA_GLM_INTEL_DEVICES names (-1: none, or not that way of running).
+// The ordinal of a device among the cards the engine was given: those MAYA_GLM_INTEL_DEVICES names, or - under
+// MAYA_SYCL_MULTI_DEVICE - the platform's GPUs in their order, which are --gpus' ordinals (-1: one card, the one the
+// runtime picks).  It is what tells cudaStreamWaitEvent that an event is another card's, whose wait the host does: a
+// command list made to wait for it is a fault the card's driver aborts on - its own words on two Arc Pro B60 with
+// compute-runtime 26.44: "Abort was called ... cmdlist_hw.inl" - at DeepSeek's first hand-off of decode
+// (Model::Impl::replicate), and at this layer's tests/sycl_two_devices.cpp under MAYA_SYCL_MULTI_DEVICE.
 inline int sycl_device_index(const sycl::device& d) {
-    if (!glm_devices()) return -1;
-    for (int i = 0; i < (int) sycl_devices().size(); ++i)
-        if (sycl_devices()[(size_t) i] == d) return i;
+    const std::vector<sycl::device>* named = glm_devices() ? &sycl_devices() : multi_device() ? &device_list() : nullptr;
+    if (named == nullptr) return -1;
+    for (int i = 0; i < (int) named->size(); ++i)
+        if ((*named)[(size_t) i] == d) return i;
     return -1;
 }
 
