@@ -1939,6 +1939,38 @@ class Ablate(unittest.TestCase):
         self.assertEqual(M.flag(on["args"], "--ablate-default"), "off")
         self.assertFalse(M.settings_of(M.apply(on, {"ablate": False}))["ablate"])
 
+    def test_nemochonk_kv_streaming_setting(self):
+        """--kv-streaming on|off and --kv-resident: the Models page's KV streaming switch (off: all in VRAM; on: the
+        newest positions in VRAM and the full history in pinned RAM)."""
+        cfg = {
+            "exe": str(self.d / "maya-nemochonk"),
+            "backend": "cuda",
+            "gpu": [0, 1],
+            "args": ["--serve", "--backend", "cuda", "--model", str(self.d / "nc.gguf"), "--max-context", "262144",
+                     "--kv", "f16", "--gpus", "0,1", "--kv-streaming", "off", "--kv-resident", "65536"],
+            "installer": {"family": "nemochonk", "nemochonk_quant": "maya-s", "mtp": "builtin", "drafting": "auto"},
+        }
+        self.assertTrue(M.choices(cfg)["kv_streaming"])
+        s = M.settings_of(cfg)
+        self.assertEqual((s["kv_streaming"], s["kv_resident"]), (False, 65536))
+        on = M.apply(cfg, {"kv_streaming": True, "kv_resident": 32768})
+        self.assertEqual(M.flag(on["args"], "--kv-streaming"), "on")
+        self.assertEqual(M.flag(on["args"], "--kv-resident"), "32768")
+        self.assertEqual((M.settings_of(on)["kv_streaming"], M.settings_of(on)["kv_resident"]), (True, 32768))
+        self.assertEqual(M.apply(on, M.settings_of(on))["args"], on["args"])       # (the page's round trip)
+        auto = M.apply(cfg, {"kv_streaming": True, "kv_resident": ""})            # (empty: the engine's own)
+        self.assertEqual(M.flag(auto["args"], "--kv-streaming"), "on")
+        self.assertIsNone(M.flag(auto["args"], "--kv-resident"))
+        off = M.apply(on, {"kv_streaming": False})
+        self.assertEqual(M.flag(off["args"], "--kv-streaming"), "off")
+        self.assertEqual(M.flag(off["args"], "--kv-resident"), "32768")            # (kept: ignored while off)
+        bare = {**cfg, "args": [a for a in cfg["args"] if a not in ("--kv-streaming", "off")]}
+        self.assertFalse(M.settings_of(bare)["kv_streaming"])                      # (auto/absent shows off)
+        self.assertIsNone(M.flag(M.apply(bare, {"kv_streaming": False})["args"], "--kv-streaming"))  # (auto left alone)
+        self.assertEqual(M.flag(M.apply(bare, {"kv_streaming": True})["args"], "--kv-streaming"), "on")
+        with self.assertRaisesRegex(ValueError, "Positions kept in VRAM"):
+            M.apply(cfg, {"kv_streaming": True, "kv_resident": 10})
+
 
 if __name__ == "__main__":
     unittest.main()
