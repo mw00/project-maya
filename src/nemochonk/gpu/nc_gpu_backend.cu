@@ -18348,6 +18348,10 @@ __global__ void tp_ar_rs_kernel(TpArBuf ar, int mi, const uint32_t * __restrict_
 //   peers' local HBM2 and polls its own local HBM2 flags.
 // - Small payloads (n4 <= 4096, decode T <= 4): 1-stage direct push (cuts cross-GPU barriers in half: 160 -> 80/tok).
 // - Large payloads (n4 > 4096, prefill): 2-stage push-only reduce-scatter + all-gather across all GPU links symmetrically.
+// - Slots: the 1-stage form has no acknowledgement - a GPU ends its kernel once it holds its peers' rows, whether or not
+//   they have read its own. A late peer's rows stay whole because the next all-reduce uses the other slot (seq_off & 1)
+//   and cannot end before every peer has started it. So consecutive all-reduces of a pass must lie on offsets of
+//   different parity; offsets set aside between them come in even counts (nc::ar_bc_reserve).
 template <int MODE>
 __global__ void tp_ar_p2p_push_kernel(TpArBuf ar, int mi, const uint32_t * __restrict__ d_seq, uint32_t seq_off,
                                       float * __restrict__ x1, int n1_f4, float * __restrict__ x2, int n2_f4,
@@ -42236,7 +42240,8 @@ class cuda_backend final : public backend {
             }
             if (idx0_ && layers_tp_[il][0].mixer != mixer_kind::gdp) {   // MAYA_NC_TP_IDX0: this layer's broadcasts
                 bc_base_ = sync_off;
-                sync_off += (T > kVerifyWindow && !use_d_pos0) ? 1u : (uint32_t) T + 1u;
+                // An even count, so that this layer's all-reduce takes the other slot than the one before it
+                sync_off += ar_bc_reserve((T > kVerifyWindow && !use_d_pos0) ? 1u : (uint32_t) T + 1u);
             }
             for (int di = 0; di < tp_n_; ++di) {
                 DevCtx & d = devs_[(size_t) di];
