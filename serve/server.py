@@ -9859,7 +9859,10 @@ def main() -> int:
         print(f"[maya] {retired}", flush=True)
     svc.ik2_hidden_think = bool(getattr(svc.template, "inkling", False)) and not maya_quants.is_ik2_mini(cfg)
     if (cfg.get("mixed_gpus_active") or two_gpus) and svc.model_label:   # (the dashboard shows it: both GPUs on)
-        svc.model_label += " · AMD + NVIDIA"
+        _mc = getattr(engine, "mixed_cfg", None) or {}
+        _names = {"cuda": "NVIDIA", "hip": "AMD", "intel": "Intel"}
+        _lb, _hb = _names.get(_mc.get("lead_backend") or cfg.get("backend")), _names.get(_mc.get("helper_backend"))
+        svc.model_label += f" · {_lb} + {_hb}" if _lb and _hb else " · AMD + NVIDIA"
     if a.config:
         svc.config_path = str(Path(a.config).resolve())  # a context change from the dashboard is saved there
         p = Path(svc.config_path)                        # the tokens it serves, and what its API would have charged
