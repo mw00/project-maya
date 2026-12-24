@@ -95,147 +95,83 @@ class TestNemoChonkFrontend(unittest.TestCase):
         self.tpl = ChatTemplate(TPL_PATH)
         self.tok = NemoTok()
 
-    def test_forced_thinking(self):
-        from serve.server import StrataEngine, EngineFault
-        sp = self.tok.special_tokens
-        eng = MockEng([])
-        eng.info = {"think_open": 1, "starts_after": 1}
-        svc = Service(eng, self.tok, self.tpl)
-        svc.nc_tool_thinking = False
-        svc.default_effort = "high"
-        req = {"messages": [{"role": "user", "content": "use weather"}],
-               "tools": [{"name": n, "parameters": {"type": "object"}} for n in ("ping", "ping2", "weather")],
-               "tool_choice": {"type": "function", "function": {"name": "ping"}}}
-
-        def prepare(limit=256, **overrides):
-            body = svc.with_shared({**req, **overrides}, "openai")
-            m, t, kw = openai_to_messages(body, nemochonk=True)
-            ids, thinking, n = svc.prepare(m, t, kw, limit)
-            return ids, thinking, t, n, kw
-
-        self.assertFalse(prepare()[1])
-        svc.nc_tool_thinking = True
-        ids, thinking, tools, n, kw = prepare()
-        self.assertTrue(thinking)
-        self.assertEqual(ids[-1], sp["[/INST]"])
-        self.assertEqual(kw["_starts"], [[sp["[THINK]"]]])
-        opening = [sp["[TOOL_CALLS]"], *self.tok.encode("ping"), sp["[ARGS]"]]
-        self.assertEqual(kw["_starts_after"], [opening])
-        self.assertIn(" starts_after=", StrataEngine.sampling_keys(kw))
-        partial = {**kw, "_think_open": sp["[THINK]"], "_think_end": sp["[/THINK]"], "_think_budget": 20}
-        plan = [sp["[THINK]"], 42]
-        inside = svc._resumed_sampling(partial, plan)
-        self.assertIsNone(inside["_starts"])
-        self.assertEqual(inside["_starts_after"], [opening])
-        resumed = svc._resumed_sampling(partial, plan + [sp["[/THINK]"], *opening[:2]])
-        self.assertIsNone(resumed["_starts_after"])
-        self.assertEqual(resumed["_starts"], [opening[2:]])
-        self.assertEqual(len(prepare(tool_choice="required")[-1]["_starts_after"]), 3)
-        with self.assertRaises(ValueError):
-            prepare(tool_choice={"type": "function", "function": {"name": "unknown"}})
-
-        def answer(tail, end=True):
-            eng.out_ids = [sp["[THINK]"], *self.tok.encode("plan [/THINK]"), sp["[/THINK]"], *tail]
-            if end:
-                eng.out_ids.append(sp["</s>"])
-            return list(svc.run(ids, thinking, tools, len(eng.out_ids), kw, threading.Event()))
-
-        good = opening + self.tok.encode('{"x": 7}')
-        events = [v for k, v in answer(good) if k == "event"]
-        self.assertEqual("".join(e.text for e in events if e.kind == "reasoning"), "plan [/THINK]")
-        self.assertEqual([(e.call.name, e.call.arguments) for e in events if e.kind != "reasoning"],
-                         [("ping", {"x": 7})])
-        for bad in ([], self.tok.encode("text"), good[:-1], good + self.tok.encode('[TOOL_CALLS]weather[ARGS]{}')):
-            with self.assertRaises(EngineFault):
-                answer(bad)
-        self.assertEqual(answer(good[:-1], False)[-1][1]["finish"], "length")
-        second = opening + self.tok.encode('{"x": 8}')
-        calls = [e.call.arguments for k, e in answer(good + second) if k == "event" and e.kind == "tool_call"]
-        self.assertEqual(calls, [{"x": 7}, {"x": 8}])
-        parser = OutputParser(thinking=False, nemochonk=True, nc_names=["ping"], single_tool=True)
-        self.assertEqual(parser.feed('[TOOL_CALLS]ping[ARGS]{"x": {"y": 7}'), [])
-        first, = parser.feed('}[TOOL_CALLS]ping[ARGS]{"x": 8}')
-        self.assertEqual(first.call.arguments, {"x": {"y": 7}})
-        self.assertEqual(parser.finish(), [])
-        for options in ({"reasoning_effort": "none"}, {"chat_template_kwargs": {"enable_thinking": False}},
-                        {"limit": 4}, {"tool_choice": "auto", "reasoning_effort": False},
-                        {"tools": [], "reasoning": {"summary": "auto"}}):
-            with self.subTest(options=options):
-                svc.shared = {"reasoning_effort": "low"}
-                svc.nc_tool_thinking = False
-                baseline = prepare(**options)
-                svc.nc_tool_thinking = True
-                self.assertEqual(prepare(**options), baseline)
-        svc.shared = {}
-        svc.default_effort = "none"
-        self.assertFalse(prepare()[1])
-        svc.shared = {"reasoning_effort": "low"}
-        self.assertIn('"reasoning_effort": "max"', self.tok.decode(prepare(reasoning_effort="max")[0]))
-        self.assertIn('"reasoning_effort": "high"', self.tok.decode(prepare(reasoning={"effort": "high"})[0]))
-        self.assertFalse(prepare(reasoning_effort=False, reasoning={"effort": "high"})[1])
-        with self.assertRaises(ValueError):
-            prepare(reasoning_effort="bogus")
-        eng.info = {"think_open": 1}
-        ids, thinking, tools, n, kw = prepare()
-        self.assertFalse(thinking)
-        self.assertIn("weather", self.tok.decode(ids))
-        self.assertEqual(kw["_prefill"], "[TOOL_CALLS]ping[ARGS]")
-        eng.out_ids = self.tok.encode('{"x": 7}') + [sp["</s>"]]
-        events = [e.kind for k, e in svc.run(ids, thinking, tools, n, kw, threading.Event()) if k == "event"]
-        self.assertIn("tool_args", events)
-
-    def test_forced_thinking_http(self):
+    def test_required_chat_thinking(self):
         import urllib.request
-        from serve.server import serve, anthropic_collect, openai_collect
-        sp = self.tok.special_tokens
-        generated = [sp["[THINK]"], *self.tok.encode("plan"), sp["[/THINK]"], sp["[TOOL_CALLS]"],
-                     *self.tok.encode("ping"), sp["[ARGS]"], *self.tok.encode('{"x": 7}'), sp["</s>"]]
-        eng = BudgetMockEng(generated[:-1], [], think_end_id=sp["[/THINK]"], eos_id=sp["</s>"])
-        eng.info = {"think_open": 1, "starts_after": 1}
-        svc = Service(eng, self.tok, self.tpl)
+        from serve.server import CTX_SLACK, StrataEngine, openai_collect, serve
+
+        tok, sp = self.tok, self.tok.special_tokens
+        opening = [sp["[TOOL_CALLS]"], *tok.encode("ping"), sp["[ARGS]"]]
+        args = tok.encode('{"x": 7}') + [sp["</s>"]]
+        plan = [sp["[THINK]"], *tok.encode("plan"), sp["[/THINK]"]]
+
+        class Engine(MockEng):
+            info = {"think_open": 1, "starts_after": 1}
+
+            def generate(self, ids, max_new, sampling, cancel):
+                self.prompt, self.prompt_len = tok.decode(ids), len(ids)
+                self.keys = StrataEngine.sampling_keys(sampling)
+                prefill = sampling.get("_prefill")
+                body = args if prefill == "[TOOL_CALLS]ping[ARGS]" else opening[1:] + args if prefill else plan + opening + args
+                yield from body[:max_new]
+
+        eng = Engine([])
+        svc = Service(eng, tok, self.tpl)
         svc.nc_tool_thinking = True
+        svc.shared = {"reasoning_effort": "high"}
         httpd = serve(svc, port=0)
         self.addCleanup(httpd.server_close)
         self.addCleanup(httpd.shutdown)
-        base = f"http://127.0.0.1:{httpd.server_port}/v1/"
-        for api in ("chat/completions", "messages"):
-            for stream in (False, True):
-                with self.subTest(api=api, stream=stream):
-                    body = {"messages": [{"role": "user", "content": "ping"}], "stream": stream,
-                            "max_tokens": 256, "_starts_after": [[1]], "_think_end_also": 42}
-                    if api == "messages":
-                        body.update(tools=[{"name": "ping", "input_schema": {"type": "object"}}],
-                                    tool_choice={"type": "tool", "name": "ping"}, output_config={"effort": "high"})
-                    else:
-                        body.update(tools=[{"type": "function", "function": {"name": "ping"}}],
-                                    tool_choice="required", reasoning_effort="high")
-                    eng.calls.clear()
-                    req = urllib.request.Request(base + api, json.dumps(body).encode(), {"Content-Type": "application/json"})
-                    with urllib.request.urlopen(req, timeout=10) as r:
-                        if stream:
-                            events = [json.loads(line[6:]) for line in r if line.startswith(b"data: ") and b"[DONE]" not in line]
-                            reply = anthropic_collect((e["type"], e) for e in events) if api == "messages" else openai_collect(events)
-                        else:
-                            reply = json.load(r)
-                    self.assertEqual(len(eng.calls), 1)
-                    sampling = eng.calls[0][2]
-                    self.assertEqual(sampling["_starts_after"][0][0], sp["[TOOL_CALLS]"])
-                    self.assertNotIn("_think_end_also", sampling)
-                    if api == "messages":
-                        self.assertEqual(reply["stop_reason"], "tool_use")
-                        plan, tool = reply["content"]
-                        self.assertEqual((plan["thinking"], tool["name"], tool["input"]), ("plan", "ping", {"x": 7}))
-                        self.assertTrue(tool["id"])
-                        self.assertEqual(reply["usage"]["output_tokens"], len(generated))
-                    else:
-                        choice, = reply["choices"]
-                        self.assertEqual(choice["finish_reason"], "tool_calls")
-                        self.assertEqual(choice["message"]["reasoning_content"], "plan")
-                        tool, = choice["message"]["tool_calls"]
-                        self.assertTrue(tool["id"])
-                        self.assertEqual(tool["function"]["name"], "ping")
-                        self.assertEqual(json.loads(tool["function"]["arguments"]), {"x": 7})
-                        self.assertEqual(reply["usage"]["completion_tokens"], len(generated))
+        tool = {"name": "ping", "parameters": {"type": "object"}}
+        body = {"messages": [{"role": "user", "content": "ping"}], "max_tokens": 256,
+                "tools": [{"type": "function", "function": tool}], "tool_choice": "required"}
+
+        def post(data, path="chat/completions"):
+            url = f"http://127.0.0.1:{httpd.server_port}/v1/{path}"
+            req = urllib.request.Request(url, json.dumps(data).encode(), {"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                if not data.get("stream"):
+                    return json.load(r)
+                chunks = [json.loads(line[6:]) for line in r if line.startswith(b"data: ") and b"[DONE]" not in line]
+                self.assertGreater(sum(bool(c["choices"] and c["choices"][0]["delta"].get("tool_calls"))
+                                       for c in chunks), 1)
+                return openai_collect(chunks)
+
+        for stream in (False, True):
+            reply = post(dict(body, stream=stream, reasoning_effort="high"))
+            self.assertIn(f' starts={sp["[THINK]"]}', eng.keys)
+            self.assertIn(" starts_after=" + ",".join(map(str, opening)), eng.keys)
+            choice, = reply["choices"]
+            self.assertEqual(choice["finish_reason"], "tool_calls")
+            self.assertEqual(choice["message"]["reasoning_content"], "plan")
+            call, = choice["message"]["tool_calls"]
+            self.assertEqual(call["function"]["name"], "ping")
+            self.assertEqual(json.loads(call["function"]["arguments"]), {"x": 7})
+
+        for options in ({"tool_choice": "auto"}, {"tool_choice": {"type": "function", "function": {"name": "ping"}}},
+                        {"reasoning_effort": False}, {"reasoning_effort": "none"}, {"max_tokens": 4},
+                        {"chat_template_kwargs": {"enable_thinking": False}}):
+            svc.nc_tool_thinking = False
+            post({**body, **options})
+            baseline = eng.prompt, eng.keys
+            svc.nc_tool_thinking = True
+            post({**body, **options})
+            self.assertEqual((eng.prompt, eng.keys), baseline, options)
+
+        post(dict(body, tool_choice={"type": "any"}, tools=[{"name": "ping", "input_schema": tool["parameters"]}]),
+             "messages")
+        self.assertTrue(eng.prompt.endswith("[TOOL_CALLS]"))
+        post(dict(model=svc.model, input="ping", tools=[dict(tool, type="function")], tool_choice="required",
+                  max_output_tokens=256, store=False), "responses")
+        self.assertTrue(eng.prompt.endswith("[TOOL_CALLS]"))
+        eng.info = {"think_open": 1}
+        post(body)
+        self.assertTrue(eng.prompt.endswith("[TOOL_CALLS]"))
+        eng.max_context = CTX_SLACK + eng.prompt_len + 3
+        eng.info["starts_after"] = 1
+        svc.fit_max_tokens = True
+        for limit in (256, 0):
+            post(dict(body, max_tokens=limit))
+            self.assertTrue(eng.prompt.endswith("[TOOL_CALLS]"))
 
     def test_template_flags_and_levels(self):
         self.assertTrue(self.tpl.nemochonk)
