@@ -11,6 +11,28 @@ Major multi-GPU, concurrency, memory, and startup release for Mistral 5 Nano (Ne
 Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
 Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
 
+### Local API access log (`access_log`: keep everything, silent)
+- **Local only, invisible to the endpoint's users** (no response header, no API field, no dashboard route): every
+  `/v1/*` and `/api/chat`/`/api/generate` request gets one JSON line in `api-access.jsonl` beside the run config
+  (`"access_log": true`; `MAYA_ACCESS_LOG` overrides, `0` off): time, peer/forwarded IP, path, HTTP status, a
+  generation's figures (finish, prompt/reused/output tokens, timings), and the hashes/lengths of the kept prompt
+  and answer. **Nothing is deleted**: every unique request body and every response is kept as a readable file
+  (`<timestamp>_<sha256>.json/.txt/.bin`) in `api-access-bodies/` and `api-access-responses/` - code blocks and
+  all. A repeat of the exact same data is logged with `body_new/resp_new: false` and stores no second copy. The
+  optional caps (rotation, trimming, body_max) exist but are off (0). The context rides a thread-local, never the
+  request dict; the line is written in the handler's finish(), with the answer kept too. Tests:
+  `serve/test_access_log.py`. The running server needs its process restarted to load this
+  (`serve/access_log.py`, `serve/server.py`).
+
+### Reload on crash (`reload_on_crash`, PR #2154)
+- **Settings › Engine recovery** ("Reload the engine after a crash", on by default; `global-settings.json` beside the
+  run configs; `MAYA_RELOAD_ON_CRASH=0` in the environment turns it off): after an engine error that leaves the
+  engine's own state broken - a sticky CUDA fault (`illegal memory access`, `device-side assert`, `unspecified launch
+  failure`, ...) or leaked sequence slots (`GPU backend: N sequences exist already`) - the next request starts a fresh
+  engine instead of every request failing until Maya is restarted.
+- **`maya-qwen4moe` ends itself (exit 3) after a sticky CUDA fault**, like `maya-ds4`, so the next request starts a
+  fresh engine even with reload on crash off.
+
 ### Headline Features
 - **Mistral 5 Nano fast startup & slot-file restore (`#2129`):** Adds opt-in per-GPU weight upload threads (`MAYA_NC_UPLOAD_THREADS=1`), mmap prefault (`MAYA_NC_PREFAULT`), background unmap (`MAYA_NC_UNMAP_BG=1`), slice-by-8 CRC, and memory-mapped `.ncslots` restore. Note: `MAYA_NC_UPLOAD_THREADS=1` is a boolean opt-in (`0`/`1`; setting `1` spawns 1 upload thread per TP GPU).
 - **Mistral 5 Nano bit-identical prefix sharing (`#2130`):** Opt-in `MAYA_NC_PREFIX_SHARE=1` (with `MAYA_NC_PREFIX_WAIT=1`) reuses KV state for matching prompt prefixes across concurrent conversations with bit-identical output.

@@ -59,6 +59,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
+from serve import access_log  # noqa: E402  (the local API access log: silent, a repeated body stored once)
 from serve import ds4_vision, gpu_map, hy4_vision, ling_vision, loop_guard, mm3_vision, model_api, model_pull, models, savings  # noqa: E402
 from serve import attach, mixed_gpus  # noqa: E402
 from serve import glm_link  # noqa: E402  GLM on an AMD APU + an NVIDIA card ("mixed_gpus")
@@ -3732,6 +3733,7 @@ class Service:
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
         self.config_path = None                          # the run config (a context change is saved into it)
         self.savings = None                              # serve/savings.py's Ledger: what the API would have charged
+        self.access = None                              # serve/access_log.py's local API request log (off unless configured)
         self.model_dir = None                            # the model's folder (free disk on the dashboard)
         self.pack_model_name = None                      # GGUF general.name recorded in ds4.txt (1017 vs 1214)
         self.model_label = None                          # what runs, as users see it: "MiniMax M3.1 · Maya-XS"
@@ -6880,6 +6882,10 @@ class Service:
                             if src in last}),
                         "loop_guard": guards[0].summary() if guards and guards[0].events else None}
                     self.history.append(row)
+                    acc = access_log.current()              # this request's context (the handler's thread)
+                    if acc is not None:
+                        acc["row"] = row                    # the local access log writes its line in finish(),
+                                                            # with the answer kept beside the prompt
                     t = self.totals
                     self._note_peak(row["decode_tok_s"], n, started)
                     t["requests"] += 1
@@ -7632,9 +7638,36 @@ def make_handler(svc: Service):
 
         def send_response(self, code, message=None):
             self.answer_started = True
+            ctx = getattr(self, "_access_ctx", None)
+            if ctx is not None:
+                ctx["status"] = code                    # the access log's line, when this request has one
             super().send_response(code, message)
 
+        def finish(self):
+            """The request is over: keep the answer it got and write its access-log line (a generation's row was
+            parked on the context; a 400, a 401, a poll has none). Nothing here goes to the client."""
+            try:
+                ctx = getattr(self, "_access_ctx", None)
+                if ctx is not None and svc.access is not None:
+                    svc.access.capture_response(ctx)
+                    svc.access.note(ctx)
+            except Exception:
+                pass
+            finally:
+                if svc.access is not None:
+                    svc.access.clear()
+                super().finish()
+
         def _body(self) -> bytes:
+            """The body, and the access log's copy of it (stored once per unique hash; nothing about it goes
+            to the client)."""
+            body = self._body_raw()
+            ctx = getattr(self, "_access_ctx", None)
+            if ctx is not None and svc.access is not None:
+                svc.access.store_body(ctx, body)
+            return body
+
+        def _body_raw(self) -> bytes:
             """The request body: Content-Length checked first (a bad one is a 400, one over body_limit() a 413 before
             anything is read), or a Transfer-Encoding: chunked one from a relay that does not buffer it."""
             limit = body_limit()
@@ -8181,6 +8214,8 @@ def make_handler(svc: Service):
 
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
+            if svc.access is not None and path.startswith("/v1/"):
+                self._access_ctx = svc.access.begin(self)   # /v1/models and the rest: the local access log too
             if not getattr(svc, "web_ui", True) and (path in ("", "/web") or path.startswith(("/web/", "/fonts/"))):
                 # "web_ui": false (an API-only server, #1089): no page and none of its files, as any unknown path; the
                 # API, /health and the page's data routes (each behind the API key when one is set) as before
@@ -8429,9 +8464,11 @@ def make_handler(svc: Service):
         def do_POST(self):
             TURN.clear() if TURN_TRACE else None
             turn_mark("http")
-            if not self._authorized() or self._foreign_page():
-                return
             path = self.path.split("?")[0].rstrip("/")   # issue #55: Claude Code posts /v1/messages?beta=true
+            if svc.access is not None and (path.startswith("/v1/") or path in ("/api/chat", "/api/generate")):
+                self._access_ctx = svc.access.begin(self)   # the local access log (silent: no header, no field)
+            if not self._authorized() or self._foreign_page():
+                return                                  # even a 401 gets its line (the log begins above)
             try:
                 if path in ("/models/load", "/models/unload"):
                     self._llamacpp_model(path.rsplit("/", 1)[1])
@@ -9860,6 +9897,9 @@ def main() -> int:
     svc.ik2_hidden_think = bool(getattr(svc.template, "inkling", False)) and not maya_quants.is_ik2_mini(cfg)
     if (cfg.get("mixed_gpus_active") or two_gpus) and svc.model_label:   # (the dashboard shows it: both GPUs on)
         svc.model_label += " · AMD + NVIDIA"
+    svc.access = access_log.from_config(cfg, a.config)   # the local access log (MAYA_ACCESS_LOG / "access_log")
+    if svc.access is not None:
+        print(f"[maya] access log: {svc.access.path} (local only; a repeated body is stored once)", flush=True)
     if a.config:
         svc.config_path = str(Path(a.config).resolve())  # a context change from the dashboard is saved there
         p = Path(svc.config_path)                        # the tokens it serves, and what its API would have charged
