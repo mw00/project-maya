@@ -7667,6 +7667,22 @@ struct Model::Impl {
         // the experts: VRAM slots in what each device has left (after the PCIe lane's staging slots), the rest on the host
         if (!lane_alloc(err)) return false;
         if (!place_experts(err)) return false;
+        // (adoption guard, after the placement and the chunk buffers settled: the pool frees the KV reserve for the expert
+        //  cache; a default recent-slot count takes it back - measured 1230 experts in VRAM with the default 32 vs 2582
+        //  with DS4_RECENT=0.  Warn only where the default really applies and a layer keeps recent slots: recent_n is 0
+        //  on TP2 (no default there), and the chunk-buffer fallback and small-slot layers both leave it unused)
+        {
+            const char* rv = std::getenv("DS4_RECENT");
+            char* rend = nullptr;
+            const bool recent_zero = rv != nullptr && *rv != 0 && std::strtod(rv, &rend) == 0.0 && rend != rv && *rend == 0;
+            int rc_layers = 0;
+            for (const Layer& l : L)
+                if (!l.mtp && l.rc_n > 0) rc_layers++;
+            if (kv_pool_on && recent_n > 0 && rc_layers > 0 && !recent_zero)
+                std::fprintf(stderr, "ds4: WARNING: the KV pool is on and DS4_RECENT is not set to 0 (recent slots: %d): "
+                                     "DS4_RECENT=32 negates most of the KV pool's VRAM gain (measured 1230 vs 2582 experts "
+                                     "in VRAM); set DS4_RECENT=0\n", recent_n);
+        }
         if (helper_id >= 0 && !helper_select(err)) return false;
         if (file_experts) {
             uint64_t cpu_need = 0;
@@ -12245,6 +12261,13 @@ struct Model::Impl {
                                      "(DS4_TP_BORROW)\n", d.id, cap / 1e9, k, chunk);
             }
         }
+        // (adoption guard: with the KV pool's freed VRAM the borrowed room can hold the largest chunk, and a prompt that
+        //  fits one chunk runs as one piece - concurrent prompts are then read one after another.  --prefill-chunk 12800
+        //  keeps them interleaved; the chunk itself is left as it is, the warning only says so)
+        if (kv_pool_on && o.prefill_chunk < 0 && std::getenv("DS4_CHUNK") == nullptr && chunk > 16384)
+            std::fprintf(stderr, "ds4: WARNING: the KV pool is on and the prompt chunk grew to %d tokens (borrowed room): "
+                                 "a prompt that fits one chunk runs as one piece, so concurrent prompts serialize (measured "
+                                 "8x29K: 148 s vs 110-126 s with --prefill-chunk 12800); pass --prefill-chunk 12800\n", chunk);
         // (DS4_RECENT_FIT: the split against the default rule's - the layers it gave recent slots, the statics now and by
         //  the default, the bytes of the experts that left the statics: each keeps a copy in RAM for the CPU lane)
         struct {
