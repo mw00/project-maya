@@ -340,6 +340,7 @@ enum VramPart { kVWeights = 0, kVKv, kVPool, kVDrafter, kVPrompt, kVParts };
 thread_local int t_vpart = kVWeights;
 thread_local bool t_tp_cap = false;
 thread_local int t_tp_cap_npool = 0;
+thread_local bool t_tp_cap_ix_all = false;
 thread_local const unsigned* t_tp_vbase = nullptr;
 struct VPart {
     int prev;
@@ -3508,14 +3509,15 @@ struct Model::Impl {
             for (int i : mem) have = std::min(have, free_b[(size_t) i] - (i == head_gpu ? head_b : 0.0));
             if (ot && ot->type == "BF16" && head_gpu != mem[0] && !(e && std::atoi(e) == 0) &&
                 !std::getenv("HY4_DUMP") && !std::getenv("HY4_INJECT")) {
-                // (the head's GPU: bandwidth-proportional share when it receives hcur inline before members' head GEMV;
-                //  HY4_TP_HEAD_UNITS overrides its share in members' shares)
+                // (the head's GPU starts ~30 us after member 0 publishes hcur, so scale its share to ~0.78x its
+                //  measured bandwidth ratio vs a member so head_gpu finishes just before the members without a tail
+                //  stall; HY4_TP_HEAD_UNITS overrides its share in member-units)
                 const char* hu = std::getenv("HY4_TP_HEAD_UNITS");
                 const double mbw = G[(size_t) mem[0]].bw, hbw = G[(size_t) head_gpu].bw;
-                const int auto_hw =
-                    (mbw > 0.0 && hbw > mbw * 1.4) ? std::max(1, std::min(4, (int) std::lround(hbw / mbw * 0.95))) : 1;
-                const int hw = hu ? std::max(1, std::atoi(hu)) : auto_hw;
-                const int ru = g.n_vocab / (N + hw) / 8 * 8;
+                const double auto_hw =
+                    (mbw > 0.0 && hbw > mbw * 1.25) ? std::min(2.0, std::max(1.0, (hbw / mbw) * 0.78)) : 1.0;
+                const double hw = hu ? std::max(1.0, std::atof(hu)) : auto_hw;
+                const int ru = (int) ((double) g.n_vocab / ((double) N + hw)) / 8 * 8;
                 const double slice = (double) ru * g.n_embd * 2 + (double) W * ru * 4 +
                                      (double) g.hc * g.hc * g.n_embd * 4 + (double) (1u << 20) +
                                      (mtp_counted() ? (double) ru * iq::row_bytes(iq::kQ4_K, g.n_embd) : 0.0);
@@ -4097,9 +4099,10 @@ struct Model::Impl {
                                                       {n.hca_base, 2 * hc}, {n.hca_scale, 2}, {n.attn_norm, E},
                                                       {n.q_a_norm, (size_t) g.q_lora}, {n.kv_a_norm, (size_t) g.kv_lora},
                                                       {n.sinks, (size_t) n.H}};
+        const bool skip_ixqb = t_tp_cap && t_tp_cap_ix_all;
         pf_queue(gp, {a ? &n.q_a : nullptr, a ? &n.kv_a : nullptr, a ? &n.gate : nullptr, a && n.ix ? &n.ix_k : nullptr,
-                      b ? &n.q_b : nullptr, b && n.ix ? &n.ix_q_b : nullptr, b ? &n.k_b : nullptr, b ? &n.v_b : nullptr,
-                      b ? &n.wo : nullptr}, after, first);
+                      b ? &n.q_b : nullptr, (b && n.ix && !skip_ixqb) ? &n.ix_q_b : nullptr, b ? &n.k_b : nullptr,
+                      b ? &n.v_b : nullptr, b ? &n.wo : nullptr}, after, first);
     }
     // An Engram layer of a tensor-parallel member's token window: its lookup rows, their norm and their GEMV (25 MB of
     // weights every member reads, and nothing of the layer's state) go on the side stream behind the layer before's FFN
@@ -6612,9 +6615,18 @@ struct Model::Impl {
         //  the window's rows and v_b reads KL = 512 quantized values a head)
         const bool vb8 = f8 && KL == 512 && l.v_b.k == KL && l.v_b.type != kF32 && l.v_b.type != kBF16;
         bool vb_pre = false;
+        bool ix_joined = true;
         if (l.ix) {
             // the indexer: its query, the window's pooling rows, the groups they complete, every token's picks
             const int D = g.ix_dim, IH = g.ix_heads, KP = g.ix_kpool;
+            const int npool_ld = (int) (o.max_ctx / KP + 1), maxk = g.ix_top_k + KP;
+            const int top = g.ix_top_k / KP - 1;
+            // When every token in the window sees <= top pools (pos < ix_top_k), ix_select deterministically picks all
+            // positions [0..pos] without reading scores; skip query-side indexer GEMVs (ix_q_b, rope(iq), ix_proj,
+            // ix_score) while still updating l.ivg/l.pooled on s4 so longer context transitions seamlessly.
+            const bool ix_all = !dump && !inject && !ix_check && !hs_capturing &&
+                                (t_tp_cap ? t_tp_cap_ix_all : ((p0 + T - 1) / KP <= top));
+            const bool ix_fast = ix_all && T <= W && !l.wrapped();
             Gpu gi = gp;   // (the indexer's view: its stream and its GEMVs' int8 scratch when forked, else gp's)
             if (fork) {
                 gi.s = gp.s4;
@@ -6623,9 +6635,12 @@ struct Model::Impl {
             }
             const cudaStream_t si = gi.s;
             bool joined = !fork;
-            // (forked: qr's int8 rows are the norm's second copy; ik's are its norm's own, forked or not)
-            ok = ok && mm(gi, l.ix_q_b, gp.qr, g.q_lora, T, gp.iq, (size_t) IH * D, 1.0f, fork && fork8 && qr_pre);
-            k::rope(gp.iq, T, IH, D, (size_t) IH * D, D - R, R, gp.pos, l.base, si);
+            ix_joined = joined;
+            if (!ix_all) {
+                // (forked: qr's int8 rows are the norm's second copy; ik's are its norm's own, forked or not)
+                ok = ok && mm(gi, l.ix_q_b, gp.qr, g.q_lora, T, gp.iq, (size_t) IH * D, 1.0f, fork && fork8 && qr_pre);
+                k::rope(gp.iq, T, IH, D, (size_t) IH * D, D - R, R, gp.pos, l.base, si);
+            }
             const bool ik_pre = k::rmsnorm(gp.ik, D, T, D, l.ix_k_norm, g.eps, gp.ik, D, si, q8o(f8, gi.xq, gi.xd));
             dbg("indexer_k", l.il, gp, gp.ik, T, D);
             ok = ok && mm_multi(gi, {{&l.ix_val, gp.ivt, (size_t) 2 * D}, {&l.ix_gate, gp.ivt + D, (size_t) 2 * D}}, gp.ik,
@@ -6641,15 +6656,16 @@ struct Model::Impl {
             else if (g1 > g0)
                 k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
                            l.pooled, si, kv_q8);
-            ok = ok && mm(gi, l.ix_proj, gp.xa, E, T, gp.wt, IH, 1.0f / std::sqrt((float) D * IH));
-            dbg("indexer_weights", l.il, gp, gp.wt, T, IH);
+            if (!ix_all) {
+                ok = ok && mm(gi, l.ix_proj, gp.xa, E, T, gp.wt, IH, 1.0f / std::sqrt((float) D * IH));
+                dbg("indexer_weights", l.il, gp, gp.wt, T, IH);
+            }
             if (!kv_q8) dbg("indexer_pool_k", l.il, gp, l.pooled, (size_t) g1, D);
             part(gp, "attn: the indexer's projections and pools", T);
-            const int npool_ld = (int) (o.max_ctx / KP + 1), maxk = g.ix_top_k + KP;
-            const int top = g.ix_top_k / KP - 1;
             // the prompt path's scores as GEMMs past ix_gemm_from (ix_score_gemm): the pooled keys in F16 for them -
             // an 8-bit cache's are, an F32 cache's rounded into wband once a call (the pools the chunk sees)
-            const bool gemm = ix_gemm != 0 && T > W && p0 + T > (int64_t) ix_gemm_from && (ix_gemm == 16 || !kv_q8) &&
+            const bool gemm = !ix_all && ix_gemm != 0 && T > W && p0 + T > (int64_t) ix_gemm_from &&
+                              (ix_gemm == 16 || !kv_q8) &&
                               (kv_q8 || ix_gemm == 32 || (size_t) (last / KP + 1) * D <= gp.wband_n);
             const uint16_t* pk16 = (const uint16_t*) l.pooled;
             if (gemm && ix_gemm == 16 && !kv_q8) {
@@ -6658,6 +6674,17 @@ struct Model::Impl {
             }
             // a sub-batch's picks (tokens t0 .. t0 + ts - 1, each seeing more than `top` pools): scores, then the top
             auto pick = [&](int t0, int ts) {
+                if (ix_fast) {
+                    // Contiguous [0..pos[t]]: set knk[t] = pos[t] + 1 only; skip ix_select key writes completely.
+                    k::pos_plus1(gp.pos + t0, ts, gp.knk + t0, s);
+                    return;
+                }
+                if (ix_all) {
+                    // Direct contiguous selection on main stream s (independent of s4's pool update!)
+                    k::ix_select(gp.score, npool_ld, ts, gp.pos + t0, KP, top, gp.keys + (size_t) t0 * maxk, maxk,
+                                 gp.knk + t0, s);
+                    return;
+                }
                 const int n_pool = (t_tp_cap && T <= W)
                                        ? t_tp_cap_npool
                                        : ((hs_capturing && T <= W) ? hs_cap_npool : (int) ((p0 + t0 + ts - 1) / KP));
@@ -6698,7 +6725,7 @@ struct Model::Impl {
                                                       l.pooled, gp.pos + t0, KP, n_pool, gp.score, npool_ld, si, kv_q8);
                 if (!by_gemm && !by_wmma)
                     k::ix_score(gp.iq + (size_t) t0 * IH * D, gp.wt + (size_t) t0 * IH, ts, IH, D, l.pooled,
-                                gp.pos + t0, KP, n_pool, gp.score, npool_ld, si, kv_q8);
+                                gp.pos + t0, KP, n_pool, gp.score, npool_ld, si, kv_q8, ix_check ? 0 : top);
                 k::ix_select(gp.score, npool_ld, ts, gp.pos + t0, KP, top, gp.keys + (size_t) t0 * maxk, maxk,
                              gp.knk + t0, si);
             };
@@ -6735,7 +6762,17 @@ struct Model::Impl {
                 // (the DFly2 drafter reads this layer's picks of the last accepted position: a token window's rows, a
                 //  prompt chunk's last - the keys are final here, split over the cards or not)
                 const int dsl = df.on && (T <= W || t0 + ts == T) ? df.slot(l.il) : -1;
-                if (dsl >= 0) ok = ok && dfly_snap(dsl, gp, T, p0, err, tpm);
+                if (dsl >= 0) {
+                    if (ix_fast) {
+                        if (tp <= 1 || tpm == 0) {
+                            df.snap_p0 = p0;
+                            df.snap_T = T;
+                            df.tp_snap_nr = 0;
+                        }
+                    } else {
+                        ok = ok && dfly_snap(dsl, gp, T, p0, err, tpm);
+                    }
+                }
                 const int64_t span = p0 + t0 + ts;
                 if (fl_on) {   // (every token over its own picks: one launch for the sub-batches in a row)
                     if (fl_b != t0) flush_flash();
@@ -6821,7 +6858,8 @@ struct Model::Impl {
                 }
                 {
                     const bool vo = vb8 && t0 == 0 && ts == T;
-                    k::attention(gp.qcat + (size_t) t0 * H * KR, ts, H, KL, R, l.kv, 0, gp.keys + (size_t) t0 * maxk, maxk,
+                    k::attention(gp.qcat + (size_t) t0 * H * KR, ts, H, KL, R, l.kv, 0,
+                                 ix_fast ? nullptr : (gp.keys + (size_t) t0 * maxk), ix_fast ? 0 : maxk,
                                  nullptr, gp.knk + t0, maxk, scale, l.sinks, gp.ws, gp.o + (size_t) t0 * H * KL, s, kv_q8,
                                  q8o(vo, gp.xq, gp.xd));
                     vb_pre = vb_pre || vo;
@@ -6880,10 +6918,11 @@ struct Model::Impl {
                     }
                     pick(t0, ts);
                     part(gp, "attn: the indexer's scores and picks", T);
-                    if (!joined) {   // (the indexer forked - a token window: its picks made, the attention after them)
+                    if (!joined && !ix_all) {   // (the indexer forked - a token window: its picks made, the attention after them)
                         CK(cudaEventRecord(gp.evj, gp.s4));
                         CK(cudaStreamWaitEvent(s, gp.evj, 0));
                         joined = true;
+                        ix_joined = true;
                     }
                     attend(t0, ts);
                     part(gp, "attn: gathering kernel", T);
@@ -6931,6 +6970,11 @@ struct Model::Impl {
                                            q8o(f8 && (H * g.v_mla) % 32 == 0 && l.wo.k == H * g.v_mla, gp.xq, gp.xd));
         dbg("attn_gated", l.il, gp, gp.ob, T, (size_t) H * g.v_mla);
         ok = ok && mm(gp, l.wo, gp.ob, (size_t) H * g.v_mla, T, gp.y, E, 1.0f, wo_pre);
+        if (!ix_joined) {
+            CK(cudaEventRecord(gp.evj, gp.s4));
+            CK(cudaStreamWaitEvent(s, gp.evj, 0));
+            ix_joined = true;
+        }
         part(gp, "attn: gate and output", T);
         if (!ok) err = "layer " + std::to_string(l.il) + ": a GEMV the kernels do not take";
         return ok;
@@ -10516,7 +10560,8 @@ struct Model::Impl {
                 cudaEvent_t pe[6] = {};
                 if (dpr) for (int k = 0; k < 6; ++k) cudaEventCreate(&pe[k]);
                 if (dpr) cudaEventRecord(pe[0], s);
-                k::dfly_expand_keys(df.snap, df.snap_nk, df.n, W, 0, maxk, 0, T, df.keys, df.ldk, df.nk, s, df.ctl);
+                k::dfly_expand_keys(df.snap, df.snap_nk, df.n, W, 0, maxk, 0, T, df.keys, df.ldk, df.nk, s, df.ctl,
+                                    (dump || inject || ix_check) ? 0 : g.ix_top_k);
                 k::dfly_prep_block(df.ctl, df.tok_d, tok_type, tok_ld, df.mask, E, T, g.n_vocab, hring, df.x, df.e0,
                                    df.hl_tmp, hg.pos, s);
                 const bool f8_1 = q8f(1);
@@ -10732,7 +10777,8 @@ struct Model::Impl {
         // Fallback / dump path (host embeddings or HY4_DFLY_DUMP)
         // Build each drafter layer's key lists directly on the GPU (no D2H/sync/H2D round-trip unless dumping)
         if (!dmp) {
-            k::dfly_expand_keys(df.snap, df.snap_nk, df.n, W, (int) row, maxk, (int) pos, T, df.keys, df.ldk, df.nk, s);
+            k::dfly_expand_keys(df.snap, df.snap_nk, df.n, W, (int) row, maxk, (int) pos, T, df.keys, df.ldk, df.nk, s,
+                                nullptr, (dump || inject || ix_check) ? 0 : g.ix_top_k);
         } else {
             df_pk.resize((size_t) df.n * maxk);
             df_hk.resize((size_t) df.n * W * df.ldk);
@@ -12809,7 +12855,8 @@ struct Model::Impl {
             for (const Layer& l : Ls)
                 if (!l.dense && l.partial()) { all_res = false; break; }
             if (all_res) {
-                const uint64_t gkey = (uint64_t) T;
+                const bool ix_all = g.ix_top_k > 0 && g.ix_kpool > 0 && p0 + T <= (int64_t) g.ix_top_k;
+                const uint64_t gkey = (uint64_t) T | (ix_all ? 0x100ull : 0ull);
                 auto it = gp.tp_graphs.find(gkey);
                 if (it == gp.tp_graphs.end()) {
                     const double tg0 = now_s();
@@ -12819,6 +12866,7 @@ struct Model::Impl {
                     if (cap_ok) {
                         t_tp_cap = true;
                         t_tp_cap_npool = -1;
+                        t_tp_cap_ix_all = ix_all;
                         t_tp_vbase = gp.vbase;
                         gp.hc_part_ready = false;
                         gp.eg_armed = -1;
@@ -12859,6 +12907,7 @@ struct Model::Impl {
                         }
                         t_tp_cap = false;
                         t_tp_cap_npool = 0;
+                        t_tp_cap_ix_all = false;
                         t_tp_vbase = nullptr;
                         const cudaError_t e_end = cudaStreamEndCapture(gp.s, &gr);
                         if (cap_ok && e_end == cudaSuccess && gr != nullptr &&
@@ -12889,7 +12938,7 @@ struct Model::Impl {
                     if (m == 0) {
                         st.experts += (int64_t) (g.n_layer - g.n_dense_lead) * T * g.n_used;
                         if (df.on && df.tp_shadow) {
-                            df.tp_snap_nr = T;
+                            df.tp_snap_nr = ix_all ? 0 : T;
                             df.snap_p0 = p0;
                             df.snap_T = T;
                         }
@@ -13112,6 +13161,7 @@ struct Model::Impl {
             }
         }
         ev_on = tp_ev;
+        const double fwd_t0 = now_s();
         const int pq = T > W ? 1 : 0;   // (HY4_TP_PROF's kind)
         const int H = (int) hel.size();
         if (tp_prof && tp_lq.empty()) {
@@ -13409,7 +13459,7 @@ struct Model::Impl {
                 ++tp_ln;
             }
         }
-        if (!ok || k::errors() || k::wait_timeouts()) {
+        if (!ok || k::errors() || (now_s() - fwd_t0 > 5.0 && k::wait_timeouts())) {
             if (err.empty()) err = "tensor parallel: a member's sums did not come (a kernel failed, or a GPU stalled)";
             tp_broken = true;
             return false;

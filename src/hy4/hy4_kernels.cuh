@@ -245,7 +245,7 @@ void kv_copy_rows(const uint8_t* cache, uint8_t* dst, const int* pos, int T, siz
 /// Each token's scores over the pools it sees (g < nv[t] = pos[t] / kpool): score[t][g] = sum_h relu(q[t][h] . pk[g])
 /// wt[t][h]; -inf beyond.  q [T][heads][dim], wt [T][heads]; score rows ld apart, n_pool columns
 void ix_score(const float* q, const float* wt, int T, int heads, int dim, const float* pooled, const int* pos, int kpool,
-              int n_pool, float* score, size_t ld, cudaStream_t s, bool f16 = false);
+              int n_pool, float* score, size_t ld, cudaStream_t s, bool f16 = false, int top = 0);
 /// ... on an RDNA GPU's matrix cores (attn_wmma_on's devices; 16 heads of 128; HY4_IX_WMMA=0 off): the pools rounded
 /// to F16, the products of a split query, in another order - the prompt path past the exact span alone.  false: not
 /// taken (ix_score then)
@@ -259,6 +259,8 @@ void ix_reduce(const float* S, size_t ldS, const float* wt, int T, int heads, co
 /// own group's positions up to itself -> keys[t][0 .. nk[t]), ldk apart
 void ix_select(const float* score, size_t ld, int T, const int* pos, int kpool, int top, int* keys, int ldk, int* nk,
                cudaStream_t s);
+/// Fill out[t] = pos[t] + 1 for t < T (used when ix_all selects all contiguous [0..pos[t]] without ix_select).
+void pos_plus1(const int* pos, int T, int* out, cudaStream_t s);
 /// Tensor parallel's exchange of those picks: ix_pack writes the min(nv, top) picked pools of T tokens as 16-bit
 /// numbers into wire (mapped host memory, rows ldw apart - a multiple of 8) and fences them for the host; ix_unpack
 /// makes keys[t][0 .. nk[t]) again from such rows (read past every cache) - ix_select's own keys, the tail its own
@@ -270,7 +272,7 @@ void ix_unpack(const uint16_t* wire, int ldw, int T, const int* pos, int kpool, 
 /// each row j < T gets the picks in [0, pos) in order followed by pos .. pos + j, into keys[i][j][0..ldk) and nk[i][j].
 /// When ctl != nullptr, reads pos = ctl[1] and row = ctl[2] from device memory (CUDA-graph safe).
 void dfly_expand_keys(const int* snap, const int* snap_nk, int n_layers, int W, int row, int maxk, int pos, int T,
-                      int* keys, int ldk, int* nk, cudaStream_t s, const int* ctl = nullptr);
+                      int* keys, int ldk, int* nk, cudaStream_t s, const int* ctl = nullptr, int ix_all_max = 0);
 /// DFly2.1 confidence head: out[0] = sigmoid(dot(h[0..E), w[0..E)) + dot(lc[0..R), w[E..E+R)) + b[0]).
 /// When top != nullptr && out_id != nullptr, also records argmax id from top[0] into *out_id and prob into *out_conf.
 void dfly_conf_prob(const float* h, int E, const float* lc, int R, const float* w, const float* b, float* out,

@@ -3366,15 +3366,17 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
         static const bool q4k_mma_on = !(std::getenv("MAYA_IQ_Q4K_MMA") && std::atoi(std::getenv("MAYA_IQ_Q4K_MMA")) == 0);
         if (q4k_mma_on && sm80_ok() && max_c >= 4 && max_c <= 8) {
             const int sms = dev_sm_count();
-            const int min_n_req = sms > 0 ? sms * 64 : 4096;
+            const int min_blocks = sms > 0 ? sms * 4 : 256;
             bool ok = true;
             int max_k = 0;
+            int64_t total_blocks = 0;
             for (int i = 0; ok && i < nj; ++i) {
-                ok = J.j[i].n >= min_n_req && J.j[i].k >= 256 && J.j[i].k <= 4096 && (J.j[i].k & 255) == 0 &&
+                ok = J.j[i].n >= 16 && J.j[i].k >= 256 && J.j[i].k <= 4096 && (J.j[i].k & 255) == 0 &&
                      (J.j[i].ld & 15) == 0 && ((uintptr_t) J.j[i].w & 15) == 0;
                 max_k = std::max(max_k, J.j[i].k);
+                total_blocks += (J.j[i].n + 15) / 16;
             }
-            if (ok) {
+            if (ok && total_blocks >= min_blocks) {
                 const int wk = max_k <= 1024 ? 4 : 8;
                 const size_t sm = ((size_t) 16 * (size_t) (max_k / 32) + (size_t) wk * 128) * sizeof(float);
                 if (sm <= 48000) {

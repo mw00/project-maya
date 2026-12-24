@@ -475,6 +475,22 @@ static bool sm80_on() {
     }
     return v == 2;
 }
+static int dev_sm_count_k() {
+    static std::atomic<int> known[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
+    int v = known[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        int sms = 0;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            sms = -1;
+        }
+        v = sms > 0 ? sms : -1;
+        known[dev].store(v, std::memory_order_relaxed);
+    }
+    return v > 0 ? v : 0;
+}
 #endif
 template <typename W>
 void gemv(const W* w, size_t ld, int k, int n, const float* x, size_t ldx, int ncol, float* y, size_t ldy, float alpha,
@@ -483,13 +499,21 @@ void gemv(const W* w, size_t ld, int k, int n, const float* x, size_t ldx, int n
 #if !defined(MAYA_USE_HIP)
     if constexpr (std::is_same_v<W, uint16_t>) {
         static const bool bf16_mma = !(std::getenv("HY4_BF16_MMA") && std::atoi(std::getenv("HY4_BF16_MMA")) == 0);
-        if (bf16_mma && ncol >= 4 && ncol <= 8 && n >= 128 && n <= 1024 && k >= 1024 && (k & 15) == 0 &&
+        if (bf16_mma && ncol >= 4 && ncol <= 8 && k >= 1024 && (k & 15) == 0 &&
             (ld & 1) == 0 && (ldx & 1) == 0 && (((uintptr_t) w & 3u) == 0u) && (((uintptr_t) x & 7u) == 0u) &&
             sm80_on()) {
-            gemv_bf16_mma_hilo_kernel<12><<<(unsigned) ((n + 15) / 16), 384, 0, s>>>(
-                w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
-            check("gemv_bf16_mma");
-            return;
+            if (n >= 128 && n <= 1024) {
+                gemv_bf16_mma_hilo_kernel<12><<<(unsigned) ((n + 15) / 16), 384, 0, s>>>(
+                    w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
+                check("gemv_bf16_mma");
+                return;
+            }
+            if (n >= 4096 && dev_sm_count_k() >= 64) {
+                gemv_bf16_mma_hilo_kernel<8><<<(unsigned) ((n + 15) / 16), 256, 0, s>>>(
+                    w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
+                check("gemv_bf16_mma");
+                return;
+            }
         }
     }
 #endif
@@ -1313,7 +1337,7 @@ __global__ void __launch_bounds__(32 * HB) attn_kernel(const float* __restrict__
         const int nt = min(kTile, k1 - kt);
         __syncthreads();
         if ((int) threadIdx.x < nt) {
-            const int p = keys ? keys[(size_t) t * ldk + kt + threadIdx.x] : lo[t] + kt + (int) threadIdx.x;
+            const int p = keys ? keys[(size_t) t * ldk + kt + threadIdx.x] : (lo ? lo[t] : 0) + kt + (int) threadIdx.x;
             rows[threadIdx.x] = ring > 0 ? p % ring : p;
         }
         __syncthreads();
@@ -1400,7 +1424,7 @@ __global__ void __launch_bounds__(256) attn2_kernel(const float* __restrict__ q,
         const int nt = min(kTile2, k1 - kt);
         __syncthreads();
         if ((int) threadIdx.x < nt) {
-            const int p = keys ? keys[(size_t) t * ldk + kt + threadIdx.x] : lo[t] + kt + (int) threadIdx.x;
+            const int p = keys ? keys[(size_t) t * ldk + kt + threadIdx.x] : (lo ? lo[t] : 0) + kt + (int) threadIdx.x;
             rows[threadIdx.x] = ring > 0 ? p % ring : p;
         }
         __syncthreads();
@@ -1748,7 +1772,7 @@ __global__ void __launch_bounds__(256) attn_tc_kernel(const float* __restrict__ 
         const int r = i / 72, w = i % 72;
         uint4 u = make_uint4(0u, 0u, 0u, 0u);
         if (r < nr) {
-            const int p = keys ? keys[(size_t) t * ldk + k0 + r] : lo[t] + k0 + r, row = ring > 0 ? p % ring : p;
+            const int p = keys ? keys[(size_t) t * ldk + k0 + r] : (lo ? lo[t] : 0) + k0 + r, row = ring > 0 ? p % ring : p;
             if (!Q8) {
                 u = ((const uint4*) cache_v)[(size_t) row * 72 + w];
             } else {
@@ -1866,14 +1890,14 @@ __global__ void __launch_bounds__(256) attn_tc_mt_kernel(const float* __restrict
     const int c = blockIdx.x, tg = blockIdx.y, tid = threadIdx.x, wp = tid >> 5;
     const int t0 = tg * MT;
     const int nt_live = min(MT, T - t0);
-    const int lo0 = lo[t0];
+    const int lo0 = lo ? lo[t0] : 0;
     int hi_max = 0;
 #pragma unroll
     for (int dt = 0; dt < MT; ++dt)
-        if (dt < nt_live) hi_max = max(hi_max, lo[t0 + dt] + nk[t0 + dt]);
+        if (dt < nt_live) hi_max = max(hi_max, (lo ? lo[t0 + dt] : 0) + nk[t0 + dt]);
     const int k_start = lo0 + c * kKCmin;
     if (k_start >= hi_max) {
-        if (tid < 16) {
+        if (ring > 0 && tid < 16) {
             const int dt = tid / H_PER, h = tid % H_PER;
             if (dt < nt_live) {
                 float* o = ws + (((size_t) (t0 + dt) * H + h) * nchunk + c) * (512 + 2);
@@ -1950,7 +1974,7 @@ __global__ void __launch_bounds__(256) attn_tc_mt_kernel(const float* __restrict
         const int row16 = tid >> 4, r = tid & 15;
         const int dt = row16 / H_PER, h = row16 % H_PER;
         const bool live = dt < nt_live;
-        const int tlo = live ? lo[t0 + dt] : 0;
+        const int tlo = (live && lo) ? lo[t0 + dt] : 0;
         const int thi = live ? (tlo + nk[t0 + dt]) : 0;
         float v[2];
 #pragma unroll
@@ -2005,8 +2029,249 @@ __global__ void __launch_bounds__(256) attn_tc_mt_kernel(const float* __restrict
     for (int i = tid; i < 16 * 512; i += 256) {
         const int row16 = i >> 9, d = i & 511;
         const int dt = row16 / H_PER, h = row16 % H_PER;
-        if (dt < nt_live)
+        if (dt < nt_live && (ring > 0 || k_start < nk[t0 + dt]))
             ws[(((size_t) (t0 + dt) * H + h) * nchunk + c) * (512 + 2) + 2 + d] = outst[row16 * kTcLdO + d];
+    }
+}
+// Multi-token shared-KV FP16 Tensor Core attention for indexed layers (`keys != nullptr`, `ring == 0`) when H == 4
+// (4 tokens x 4 heads = 16 WMMA rows). Uses a single-warp ballot at runtime to detect whether all live tokens in the
+// 4-token group share the same key indices in chunk `c` (100% of chunks for pos < ix_top_k and most chunks even at
+// long sparse context); falls back cleanly to exact per-token attention inside the same kernel for divergent chunks.
+template <bool Q8>
+__global__ void __launch_bounds__(256) attn_tc_ix4_kernel(const float* __restrict__ q, int T, int H,
+                                                          const void* __restrict__ cache_v,
+                                                          const int* __restrict__ keys, int ldk,
+                                                          const int* __restrict__ nk, float scale, int nchunk,
+                                                          float* __restrict__ ws, int rb) {
+    namespace wm = nvcuda::wmma;
+    constexpr int H_PER = 4, MT = 4;
+    extern __shared__ __align__(128) uint8_t smem[];
+    __half* tile = (__half*) smem;
+    float* outst = (float*) smem;
+    float* sp = (float*) (smem + kTcUnionB);
+    float* S = sp + 8 * 2 * 256;
+    __half* Ph = (__half*) (S + 16 * 33);
+    __half* Pl = Ph + 16 * kTcLdP;
+    __shared__ int s_shared;
+    __shared__ int s_rk[kKCmin];
+
+    const int c = blockIdx.x, tg = blockIdx.y, tid = threadIdx.x, wp = tid >> 5, lane = tid & 31;
+    const int t0 = tg * MT;
+    const int nt_live = min(MT, T - t0);
+    int hi_max = 0, dt_ref = 0;
+#pragma unroll
+    for (int dt = 0; dt < MT; ++dt) {
+        if (dt < nt_live) {
+            const int n_dt = nk[t0 + dt];
+            if (n_dt > hi_max) { hi_max = n_dt; dt_ref = dt; }
+        }
+    }
+    const int k0 = c * kKCmin;
+    if (k0 >= hi_max) return;
+    const int nr_max = min(kKCmin, hi_max - k0);
+
+    if (wp == 0) {
+        const int rk = (lane < nr_max) ? keys[(size_t) (t0 + dt_ref) * ldk + k0 + lane] : -1;
+        s_rk[lane] = rk;
+        bool ok = true;
+#pragma unroll
+        for (int dt = 0; dt < MT; ++dt) {
+            if (dt < nt_live && k0 + lane < nk[t0 + dt]) {
+                if (keys[(size_t) (t0 + dt) * ldk + k0 + lane] != rk) ok = false;
+            }
+        }
+        const int all_ok = __all_sync(0xffffffffu, ok);
+        if (lane == 0) s_shared = all_ok;
+    }
+    __syncthreads();
+
+    if (s_shared) {
+        for (int i = tid; i < 16 * 576; i += 256) {
+            const int row16 = i / 576, d = i % 576;
+            const int dt = row16 / H_PER, h = row16 % H_PER;
+            const float v = (dt < nt_live) ? q[((size_t) (t0 + dt) * H + h) * 576 + d] : 0.0f;
+            const __half hi = __float2half_rn(v);
+            tile[row16 * kTcLd + d] = hi;
+            tile[(16 + row16) * kTcLd + d] = __float2half_rn(v - __half2float(hi));
+        }
+        __syncthreads();
+        const int nks = wp < 4 ? 5 : 4;
+        wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> qa[5], qb[5];
+#pragma unroll
+        for (int j = 0; j < 5; ++j)
+            if (j < nks) {
+                const int d0 = 16 * (j < 4 ? wp + 8 * j : 32 + wp);
+                wm::load_matrix_sync(qa[j], tile + d0, kTcLd);
+                wm::load_matrix_sync(qb[j], tile + 16 * kTcLd + d0, kTcLd);
+            }
+        __syncthreads();
+        for (int i = tid; i < kKCmin * 72; i += 256) {
+            const int r = i / 72, w = i % 72;
+            uint4 u = make_uint4(0u, 0u, 0u, 0u);
+            if (r < nr_max) {
+                const int row = s_rk[r];
+                if (!Q8) {
+                    u = ((const uint4*) cache_v)[(size_t) row * 72 + w];
+                } else {
+                    const uint8_t* rp = (const uint8_t*) cache_v + (size_t) row * rb;
+                    if (w < 64) {
+                        const uint2 b = *(const uint2*) (rp + 8 * w);
+                        const float d = __half2float(__ushort_as_half(*(const uint16_t*) (rp + 512 + 2 * (w >> 2))));
+                        const uint32_t bw[2] = {b.x, b.y};
+                        __half2 o[4];
+#pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            o[j] = __floats2half2_rn(d * (float) (int8_t) ((bw[j >> 1] >> (16 * (j & 1))) & 0xff),
+                                                     d * (float) (int8_t) ((bw[j >> 1] >> (16 * (j & 1) + 8)) & 0xff));
+                        u = *(const uint4*) o;
+                    } else {
+                        u = *(const uint4*) (rp + 544 + 16 * (w - 64));
+                    }
+                }
+            }
+            *((uint4*) (tile + r * kTcLd) + w) = u;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int tl = 0; tl < 2; ++tl) {
+            wm::fragment<wm::accumulator, 16, 16, 16, float> acc;
+            wm::fill_fragment(acc, 0.0f);
+#pragma unroll
+            for (int j = 0; j < 5; ++j)
+                if (j < nks) {
+                    const int d0 = 16 * (j < 4 ? wp + 8 * j : 32 + wp);
+                    wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::col_major> kb;
+                    wm::load_matrix_sync(kb, tile + 16 * tl * kTcLd + d0, kTcLd);
+                    wm::mma_sync(acc, qa[j], kb, acc);
+                    wm::mma_sync(acc, qb[j], kb, acc);
+                }
+            wm::store_matrix_sync(sp + (wp * 2 + tl) * 256, acc, 16, wm::mem_row_major);
+        }
+        __syncthreads();
+        {
+            const int row16 = tid >> 4, r = tid & 15;
+            const int dt = row16 / H_PER, h = row16 % H_PER;
+            const bool live = dt < nt_live;
+            const int n_dt = live ? nk[t0 + dt] : 0;
+            float v[2];
+#pragma unroll
+            for (int tl = 0; tl < 2; ++tl) {
+                float a = 0.0f;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) a += sp[(w * 2 + tl) * 256 + row16 * 16 + r];
+                v[tl] = (live && k0 + 16 * tl + r < n_dt) ? a * scale : -INFINITY;
+            }
+            float mx = fmaxf(v[0], v[1]);
+#pragma unroll
+            for (int k = 8; k >= 1; k >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, k));
+            float sum = 0.0f;
+#pragma unroll
+            for (int tl = 0; tl < 2; ++tl) {
+                const float p = (isfinite(v[tl]) && isfinite(mx)) ? expf(v[tl] - mx) : 0.0f;
+                sum += p;
+                const __half ph = __float2half_rn(p);
+                Ph[row16 * kTcLdP + 16 * tl + r] = ph;
+                Pl[row16 * kTcLdP + 16 * tl + r] = __float2half_rn(p - __half2float(ph));
+            }
+#pragma unroll
+            for (int k = 8; k >= 1; k >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, k);
+            if (r == 0 && live && k0 < n_dt) {
+                float* o = ws + (((size_t) (t0 + dt) * H + h) * nchunk + c) * (512 + 2);
+                o[0] = mx;
+                o[1] = sum;
+            }
+        }
+        __syncthreads();
+        wm::fragment<wm::accumulator, 16, 16, 16, float> ov[4];
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) wm::fill_fragment(ov[nt], 0.0f);
+#pragma unroll
+        for (int kt = 0; kt < 2; ++kt) {
+            wm::fragment<wm::matrix_a, 16, 16, 16, __half, wm::row_major> pa, pb;
+            wm::load_matrix_sync(pa, Ph + 16 * kt, kTcLdP);
+            wm::load_matrix_sync(pb, Pl + 16 * kt, kTcLdP);
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                wm::fragment<wm::matrix_b, 16, 16, 16, __half, wm::row_major> vb;
+                wm::load_matrix_sync(vb, tile + 16 * kt * kTcLd + wp * 64 + nt * 16, kTcLd);
+                wm::mma_sync(ov[nt], pa, vb, ov[nt]);
+                wm::mma_sync(ov[nt], pb, vb, ov[nt]);
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) wm::store_matrix_sync(outst + wp * 64 + nt * 16, ov[nt], kTcLdO, wm::mem_row_major);
+        __syncthreads();
+        for (int i = tid; i < 16 * 512; i += 256) {
+            const int row16 = i >> 9, d = i & 511;
+            const int dt = row16 / H_PER, h = row16 % H_PER;
+            if (dt < nt_live && k0 < nk[t0 + dt])
+                ws[(((size_t) (t0 + dt) * H + h) * nchunk + c) * (512 + 2) + 2 + d] = outst[row16 * kTcLdO + d];
+        }
+        return;
+    }
+
+    // Divergent sparse keys fallback: exact per-token FP32 accumulation (reusing tile smem, 1 warp/head for H=4)
+    for (int dt = 0; dt < nt_live; ++dt) {
+        const int t = t0 + dt, n_dt = nk[t];
+        if (k0 >= n_dt) continue;
+        const int nr = min(kKCmin, n_dt - k0);
+        for (int i = tid; i < nr * 72; i += 256) {
+            const int r = i / 72, w = i % 72;
+            const int row = keys[(size_t) t * ldk + k0 + r];
+            uint4 u;
+            if (!Q8) {
+                u = ((const uint4*) cache_v)[(size_t) row * 72 + w];
+            } else {
+                const uint8_t* rp = (const uint8_t*) cache_v + (size_t) row * rb;
+                if (w < 64) {
+                    const uint2 b = *(const uint2*) (rp + 8 * w);
+                    const float d = __half2float(__ushort_as_half(*(const uint16_t*) (rp + 512 + 2 * (w >> 2))));
+                    const uint32_t bw[2] = {b.x, b.y};
+                    __half2 o[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        o[j] = __floats2half2_rn(d * (float) (int8_t) ((bw[j >> 1] >> (16 * (j & 1))) & 0xff),
+                                                 d * (float) (int8_t) ((bw[j >> 1] >> (16 * (j & 1) + 8)) & 0xff));
+                    u = *(const uint4*) o;
+                } else {
+                    u = *(const uint4*) (rp + 544 + 16 * (w - 64));
+                }
+            }
+            *((uint4*) (tile + r * kTcLd) + w) = u;
+        }
+        __syncthreads();
+        if (wp < H_PER) {
+            const int h = wp;
+            const float* qp = q + ((size_t) t * H + h) * 576;
+            float qr[18];
+#pragma unroll
+            for (int j = 0; j < 18; ++j) qr[j] = qp[lane + j * 32];
+            float scores[kKCmin];
+            float mx = -INFINITY;
+            for (int r = 0; r < nr; ++r) {
+                float s = 0.0f;
+                const __half* kr = tile + r * kTcLd;
+#pragma unroll
+                for (int j = 0; j < 18; ++j) s = fmaf(qr[j], __half2float(kr[lane + j * 32]), s);
+                s = warp_sum(s) * scale;
+                scores[r] = s;
+                mx = fmaxf(mx, s);
+            }
+            float den = 0.0f, acc[16] = {};
+            for (int r = 0; r < nr; ++r) {
+                const float p = expf(scores[r] - mx);
+                den += p;
+                const __half* vr = tile + r * kTcLd;
+#pragma unroll
+                for (int j = 0; j < 16; ++j) acc[j] = fmaf(p, __half2float(vr[lane + j * 32]), acc[j]);
+            }
+            float* o = ws + (((size_t) t * H + h) * nchunk + c) * (512 + 2);
+            if (lane == 0) { o[0] = mx; o[1] = den; }
+#pragma unroll
+            for (int j = 0; j < 16; ++j) o[2 + lane + j * 32] = acc[j];
+        }
+        __syncthreads();
     }
 }
 #endif
@@ -3360,7 +3625,8 @@ template <typename P, int TB>
 __global__ void __launch_bounds__(256) ix_score_tiled_kernel(const float* __restrict__ q, const float* __restrict__ wt,
                                                              int T, const P* __restrict__ pooled,
                                                              const int* __restrict__ pos, int kpool, int n_pool,
-                                                             float* __restrict__ score, size_t ld) {
+                                                             float* __restrict__ score, size_t ld, int top = 0) {
+    if (top > 0 && (pos[T - 1] / kpool) <= top) return;
     constexpr int GP = 256 / TB;
     __shared__ float sp[GP][33];
     __shared__ float sq[TB][16][32];
@@ -3560,6 +3826,11 @@ __global__ void __launch_bounds__(1024) ix_select_kernel(const float* __restrict
     const int p = pos[t], nv = p / kpool;
     const float* sc = score + (size_t) t * ld;
     int* kt = keys + (size_t) t * ldk;
+    if (nv <= top) {
+        for (int i = tid; i <= p; i += nth) kt[i] = i;
+        if (tid == 0) nk[t] = p + 1;
+        return;
+    }
     const int nsel = min(nv, top);
     uint32_t thr = 0;   // the threshold key: every key > thr picked, then ties at thr
     int take_eq = 0;    // ... how many of the ties
@@ -4072,14 +4343,20 @@ __global__ void __launch_bounds__(256) dfly_conf_prob_kernel(const float* __rest
     }
 }
 
+__global__ void pos_plus1_kernel(const int* __restrict__ pos, int T, int* __restrict__ out) {
+    const int t = threadIdx.x;
+    if (t < T) out[t] = pos[t] + 1;
+}
+
 // DFly2 drafter's per-layer key lists built directly on the GPU (replaces D2H + CPU dfly_keys + H2D):
 // 1 block (256 threads) per drafter layer; compacts snap[i][row][0..np) in [0, pos) into shared memory, then fills
 // keys[i][j] = valid picks + [pos .. pos + j] and nk[i][j] = n + j + 1 for j < T.
+// When ix_all_max > 0 && pos <= ix_all_max, all positions [0, pos) are deterministically selected without reading snap.
 __global__ void __launch_bounds__(256) dfly_expand_keys_kernel(const int* __restrict__ snap,
                                                                const int* __restrict__ snap_nk, int W, int row,
                                                                int maxk, int pos, int T, int* __restrict__ keys,
                                                                int ldk, int* __restrict__ nk,
-                                                               const int* __restrict__ ctl) {
+                                                               const int* __restrict__ ctl, int ix_all_max) {
     extern __shared__ int sh_picks[];
     __shared__ int s_warp[8];
     __shared__ int s_total;
@@ -4088,6 +4365,16 @@ __global__ void __launch_bounds__(256) dfly_expand_keys_kernel(const int* __rest
         row = ctl[2];
     }
     const int i = blockIdx.x, tid = threadIdx.x, nth = blockDim.x;
+    if (ix_all_max > 0 && pos <= ix_all_max) {
+        const int n = min(pos, ldk - T);
+        for (int j = 0; j < T; ++j) {
+            int* dst = keys + ((size_t) i * W + (size_t) j) * ldk;
+            for (int k = tid; k < n; k += nth) dst[k] = k;
+            if (tid <= j) dst[n + tid] = pos + tid;
+            if (tid == 0) nk[(size_t) i * W + j] = n + j + 1;
+        }
+        return;
+    }
     const int lane = tid & 31, wp = tid >> 5;
     const int np = min(maxk, max(0, snap_nk[(size_t) i * W + row]));
     const int* src = snap + ((size_t) i * W + (size_t) row) * maxk;
@@ -4403,6 +4690,10 @@ bool attn_tc_on(int T = 0) {
                         cudaFuncSetAttribute(attn_tc_mt_kernel<true, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                              (int) kTcSmem) == cudaSuccess &&
                         cudaFuncSetAttribute(attn_tc_mt_kernel<false, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             (int) kTcSmem) == cudaSuccess &&
+                        cudaFuncSetAttribute(attn_tc_ix4_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             (int) kTcSmem) == cudaSuccess &&
+                        cudaFuncSetAttribute(attn_tc_ix4_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                              (int) kTcSmem) == cudaSuccess;
         if (!ok) (void) cudaGetLastError();
         v = ok ? 2 : 1;
@@ -4446,11 +4737,11 @@ void attention(const float* q, int T, int H, int kv_lora, int n_rot, const uint1
         if (q8) attn_tc_kernel<true><<<g16, 256, kTcSmem, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, nchunk, ws, rb);
         else attn_tc_kernel<false><<<g16, 256, kTcSmem, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, nchunk, ws, 0);
 #endif
-    } else if (kc == kKCmin && keys == nullptr && ring > 0 && T >= 2 && (H == 8 || H == 4) &&
+    } else if (kc == kKCmin && keys == nullptr && (ring > 0 || lo == nullptr) && T >= 2 && (H == 8 || H == 4) &&
                attn_tc_on(std::max(T, 4))) {
 #if !defined(MAYA_USE_HIP)
         const int mt = 16 / H;
-        mt_extra = mt - 1;
+        mt_extra = ring > 0 ? (mt - 1) : 0;
         nchunk = (max_keys + mt_extra + kc - 1) / kc;
         const dim3 gmt((unsigned) nchunk, (unsigned) ((T + mt - 1) / mt), 1);
         if (H == 8) {
@@ -4460,6 +4751,12 @@ void attention(const float* q, int T, int H, int kv_lora, int n_rot, const uint1
             if (q8) attn_tc_mt_kernel<true, 4><<<gmt, 256, kTcSmem, s>>>(q, T, H, cache, ring, lo, nk, scale, nchunk, ws, rb);
             else attn_tc_mt_kernel<false, 4><<<gmt, 256, kTcSmem, s>>>(q, T, H, cache, ring, lo, nk, scale, nchunk, ws, 0);
         }
+#endif
+    } else if (kc == kKCmin && keys != nullptr && ring == 0 && T >= 2 && H == 4 && attn_tc_on(std::max(T, 4))) {
+#if !defined(MAYA_USE_HIP)
+        const dim3 gix((unsigned) nchunk, (unsigned) ((T + 3) / 4), 1);
+        if (q8) attn_tc_ix4_kernel<true><<<gix, 256, kTcSmem, s>>>(q, T, H, cache, keys, ldk, nk, scale, nchunk, ws, rb);
+        else attn_tc_ix4_kernel<false><<<gix, 256, kTcSmem, s>>>(q, T, H, cache, keys, ldk, nk, scale, nchunk, ws, 0);
 #endif
     } else {
         if (q8) attn2_kernel<true><<<grid, 256, 0, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, nchunk, kc, ws, rb);
@@ -4804,7 +5101,7 @@ void kv_copy_rows(const uint8_t* cache, uint8_t* dst, const int* pos, int T, siz
     check("kv_copy_rows");
 }
 void ix_score(const float* q, const float* wt, int T, int heads, int dim, const float* pooled, const int* pos, int kpool,
-              int n_pool, float* score, size_t ld, cudaStream_t s, bool f16) {
+              int n_pool, float* score, size_t ld, cudaStream_t s, bool f16, int top) {
     if (n_pool == 0 || T <= 0) return;
     if (dim % 8 || heads > 16) {
         std::fprintf(stderr, "maya-hy4 ix_score: %d heads of %d (16 at most, a multiple of 8)\n", heads, dim);
@@ -4816,18 +5113,18 @@ void ix_score(const float* q, const float* wt, int T, int heads, int dim, const 
         if (T >= 4) {
             constexpr int TB = 4, GP = 256 / TB;
             const dim3 grid(n_pool < 0 ? gx_dyn : (unsigned) ((n_pool + GP - 1) / GP), (unsigned) ((T + TB - 1) / TB));
-            if (f16) ix_score_tiled_kernel<__half, TB><<<grid, 256, 0, s>>>(q, wt, T, (const __half*) pooled, pos, kpool, n_pool, score, ld);
-            else ix_score_tiled_kernel<float, TB><<<grid, 256, 0, s>>>(q, wt, T, pooled, pos, kpool, n_pool, score, ld);
+            if (f16) ix_score_tiled_kernel<__half, TB><<<grid, 256, 0, s>>>(q, wt, T, (const __half*) pooled, pos, kpool, n_pool, score, ld, top);
+            else ix_score_tiled_kernel<float, TB><<<grid, 256, 0, s>>>(q, wt, T, pooled, pos, kpool, n_pool, score, ld, top);
         } else if (T >= 2) {
             constexpr int TB = 2, GP = 256 / TB;
             const dim3 grid(n_pool < 0 ? gx_dyn : (unsigned) ((n_pool + GP - 1) / GP), (unsigned) ((T + TB - 1) / TB));
-            if (f16) ix_score_tiled_kernel<__half, TB><<<grid, 256, 0, s>>>(q, wt, T, (const __half*) pooled, pos, kpool, n_pool, score, ld);
-            else ix_score_tiled_kernel<float, TB><<<grid, 256, 0, s>>>(q, wt, T, pooled, pos, kpool, n_pool, score, ld);
+            if (f16) ix_score_tiled_kernel<__half, TB><<<grid, 256, 0, s>>>(q, wt, T, (const __half*) pooled, pos, kpool, n_pool, score, ld, top);
+            else ix_score_tiled_kernel<float, TB><<<grid, 256, 0, s>>>(q, wt, T, pooled, pos, kpool, n_pool, score, ld, top);
         } else {
             constexpr int TB = 1, GP = 256 / TB;
             const dim3 grid(n_pool < 0 ? gx_dyn : (unsigned) ((n_pool + GP - 1) / GP), 1);
-            if (f16) ix_score_tiled_kernel<__half, TB><<<grid, 256, 0, s>>>(q, wt, T, (const __half*) pooled, pos, kpool, n_pool, score, ld);
-            else ix_score_tiled_kernel<float, TB><<<grid, 256, 0, s>>>(q, wt, T, pooled, pos, kpool, n_pool, score, ld);
+            if (f16) ix_score_tiled_kernel<__half, TB><<<grid, 256, 0, s>>>(q, wt, T, (const __half*) pooled, pos, kpool, n_pool, score, ld, top);
+            else ix_score_tiled_kernel<float, TB><<<grid, 256, 0, s>>>(q, wt, T, pooled, pos, kpool, n_pool, score, ld, top);
         }
         check("ix_score");
         return;
@@ -4879,11 +5176,16 @@ void ix_unpack(const uint16_t* wire, int ldw, int T, const int* pos, int kpool, 
     ix_unpack_kernel<<<T, 256, (size_t) (top + 7) / 8 * 16, s>>>(wire, ldw, pos, kpool, top, keys, ldk, nk);
     check("ix_unpack");
 }
+void pos_plus1(const int* pos, int T, int* out, cudaStream_t s) {
+    if (T <= 0) return;
+    pos_plus1_kernel<<<1, 32, 0, s>>>(pos, T, out);
+    check("pos_plus1");
+}
 void dfly_expand_keys(const int* snap, const int* snap_nk, int n_layers, int W, int row, int maxk, int pos, int T,
-                      int* keys, int ldk, int* nk, cudaStream_t s, const int* ctl) {
+                      int* keys, int ldk, int* nk, cudaStream_t s, const int* ctl, int ix_all_max) {
     if (n_layers <= 0 || T <= 0) return;
     dfly_expand_keys_kernel<<<n_layers, 256, (size_t) maxk * sizeof(int), s>>>(snap, snap_nk, W, row, maxk, pos, T,
-                                                                               keys, ldk, nk, ctl);
+                                                                               keys, ldk, nk, ctl, ix_all_max);
     check("dfly_expand_keys");
 }
 void dfly_conf_prob(const float* h, int E, const float* lc, int R, const float* w, const float* b, float* out,
