@@ -308,8 +308,8 @@ const decimal = (v) => v === "" || v == null || /^\s*(\d+\.?\d*|\.\d+)\s*$/.test
 // (a decimal, or one per GPU in order: --reserve-gb 8,0 on every engine that has it)
 const reserveList = (v) => v === "" || v == null || /^\s*(\d+\.?\d*|\.\d+)(\s*,\s*(\d+\.?\d*|\.\d+)){0,15}\s*$/.test(String(v));
 
-function Row({label, flag, hint, changed, children, below, warn}) {
-  return html`<div class="mdl-field">
+function Row({label, flag, hint, changed, children, below, warn, off}) {
+  return html`<div class=${`mdl-field${off ? " mdl-field--off" : ""}`}>
     <div class="mdl-field__top">
       <span class="mdl-field__text"><span class="mdl-field__name"><span>${label}</span>${flag ? html`<code>${flag}</code>` : null}
         ${changed ? html`<i class="mdl-dot" role="img" aria-label="changed" title="Changed, not saved yet"></i>` : null}</span>
@@ -376,8 +376,8 @@ function ablateRow(m, d) {
   const off = !c.available && !d.ablate;
   return html`<${Row} k="ablate" label="Refusal ablation" flag="--ablate" changed=${!same(d.ablate, m.settings.ablate)} off=${off}
     hint=${c.available ? "The default for chats and apps that do not choose: projects the model's refusal direction out of its answers. Takes effect at once, no restart."
-      : `Not available: ${c.why}.`}>
-    <${Switch} label="Refusal ablation" on=${!!d.ablate} disabled=${!c.available && !d.ablate}
+      : `Not available for this model: ${c.why}.`}>
+    <${Switch} label="Refusal ablation" on=${!!d.ablate} disabled=${off}
       onChange=${(v) => setDraft({ablate: v})}/><//>`;
 }
 
@@ -474,10 +474,10 @@ function rawFieldsOf(m, d) {
           hint=${m.choices.kv_streaming === false ? "Not available for this model: the whole KV cache stays in VRAM."
             : kvk ? `The attention cache's latent rows live in RAM, ${fmt((kvb - kvk) / 1024)} KB a token, with a window of them in VRAM; the indexer's keys stay in VRAM. Without a window the engine streams only when the whole cache does not fit. Off: all of it in VRAM.`
             : "The attention cache lives in RAM, 12 KB a token, with a window of it in VRAM. Off: all of it in VRAM."}
-          below=${d.kv_streaming ? html`<div class="mdl-sub"><span>Positions each layer keeps in VRAM (--kv-resident)</span>
+          below=${d.kv_streaming && m.choices.kv_streaming !== false ? html`<div class="mdl-sub"><span>Positions each layer keeps in VRAM (--kv-resident)</span>
             <${Num} label="Positions each layer keeps in VRAM" value=${d.kv_resident} ph="32768" unit="tokens" on=${(v) => setDraft({kv_resident: v})}/></div>` : null}
           warn=${whole(d.kv_resident) ? null : "A whole number, or empty for 32,768."}>
-          <${Switch} label="KV streaming" on=${d.kv_streaming} onChange=${(v) => setDraft({kv_streaming: v})}/><//>`].filter(Boolean)},
+          <${Switch} label="KV streaming" on=${d.kv_streaming} disabled=${m.choices.kv_streaming === false} onChange=${(v) => setDraft({kv_streaming: v})}/><//>`].filter(Boolean)},
     ];
   }
   const dspark = m.choices.draft.includes("dspark");
