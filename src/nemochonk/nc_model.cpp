@@ -261,10 +261,7 @@ void read_hparams(const gguf_model_file & f, const std::string & path, hparams &
     }
     uint32_t ffe = 0;
     for (uint32_t v : hp.n_ff_exp) {
-        if (v) {
-            if (!ffe) { ffe = v; }
-            else if (v != ffe) { throw error("MoE layers disagree on expert width"); }
-        }
+        if (v > ffe) { ffe = v; }
     }
     hp.n_ff_exp_value = ffe;
     if (!ffe) { throw error("NemoChonk model has no MoE layers"); }
@@ -375,10 +372,11 @@ void load_sparse_and_ffn(const gguf_model_file & f, const hparams & hp, uint32_t
             l.ffn_latent_down = &need_in(f, p + "ffn_latent_down.weight", {E, L});
             l.ffn_latent_up = &need_in(f, p + "ffn_latent_up.weight", {L, E});
             l.ffn_routed_norm = &need_in(f, p + "ffn_routed_norm.weight", {L});
+            const int64_t Fs = hp.n_ff_exp_value;
             l.ffn_up_exps = &need_in(f, p + "ffn_up_exps.weight", {L, F, hp.n_expert});
             l.ffn_down_exps = &need_in(f, p + "ffn_down_exps.weight", {F, L, hp.n_expert});
-            l.ffn_up_shexp = &need_in(f, p + "ffn_up_shexp.weight", {E, F});
-            l.ffn_down_shexp = &need_in(f, p + "ffn_down_shexp.weight", {F, E});
+            l.ffn_up_shexp = &need_in(f, p + "ffn_up_shexp.weight", {E, Fs});
+            l.ffn_down_shexp = &need_in(f, p + "ffn_down_shexp.weight", {Fs, E});
             check_float_vector(*l.ffn_pre_exp_norm, "tensor");
             check_float_vector(*l.ffn_exp_probs_b, "tensor");
             check_float_vector(*l.ffn_routed_norm, "tensor");
