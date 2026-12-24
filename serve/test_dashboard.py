@@ -1051,6 +1051,24 @@ console.log(JSON.stringify(out));""")
         self.assertEqual(got["old"], "Writing · 9.5 tok/s · 2 at once")
         self.assertEqual(got["idle"], "Idle · 32K context")
 
+    def test_nemochonk_expert_homes_show_from_info_before_any_answer(self):
+        # Nano (maya-nemochonk): the INFO line carries the experts' homes (expert_slots in VRAM, ram_slots in RAM) - the
+        # Monitor's "Where the experts live" card shows from the start, before the first STAT reading; a STAT wins once
+        # it arrives; the CPU backend keeps no GPU placement (the card stays off there).
+        got = self.node("""
+const m = await import(web + "/monitor.js");
+const eng = {engine_kind: "nemochonk", backend: "cuda", experts: 14336, expert_slots: 12993, ram_slots: 1343,
+             vram_gb: "24.64", ram_gb: "2.59"};
+const info = sv.tierShares({}, eng);
+const stat = sv.tierShares({vram_used: 12000, ram_used: 2336, vram_gb: 22.9, ram_gb: 4.6}, eng);
+const cpu = sv.tierShares({}, {engine_kind: "nemochonk", backend: "cpu", experts: 14336, expert_slots: 0, ram_slots: 14336});
+console.log(JSON.stringify({info, stat, cpu, set: m.tierSet(eng).map((x) => x.key)}));""")
+        self.assertEqual((got["info"]["vu"], got["info"]["ru"], got["info"]["total"], got["info"]["disk"]), (12993, 1343, 14336, 0))
+        self.assertEqual((got["info"]["vramGb"], got["info"]["ramGb"]), (24.64, 2.59))
+        self.assertEqual((got["stat"]["vu"], got["stat"]["ru"]), (12000, 2336))    # (a STAT reading wins)
+        self.assertEqual(got["cpu"]["vu"], 0)                                     # (no GPU placement guessed on the CPU backend)
+        self.assertEqual(got["set"], ["ram_fetch", "disk", "promo"])
+
     def test_qwen_file_reads_are_named_for_what_they_count_and_the_ssd_tip_needs_ssd_only_experts(self):
         # Mercury's Monitor, Qwen3.8 UD-IQ2_XS on 1x V100: 13,199 experts in VRAM, 11,377 in pinned RAM, none on the SSD
         # alone - but 8.23 experts a token read from the model file; the card said "From SSD" and advised more RAM

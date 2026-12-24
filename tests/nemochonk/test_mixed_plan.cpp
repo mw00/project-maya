@@ -174,6 +174,16 @@ void test_homogeneous_and_overrides() {
     std::cout << "[PASS] Homogeneous & overrides (off / lead_exp_pct=0)\n";
 }
 
+void test_reserve_per_gpu() {
+    // (--reserve-gb: one value for every GPU, or one per GPU in order)
+    const std::vector<uint64_t> none;
+    assert(nc::reserve_for_device(2 * GiB, none, 0) == 2 * GiB);
+    const std::vector<uint64_t> split = {8 * GiB, 0};
+    assert(nc::reserve_for_device(2 * GiB, split, 0) == 8 * GiB);
+    assert(nc::reserve_for_device(2 * GiB, split, 1) == 0);
+    std::cout << "[PASS] --reserve-gb: one value for every GPU, or one per GPU\n";
+}
+
 void test_hot_ranking() {
     std::vector<uint64_t> hits = {5, 100, 20, 100, 0};
     auto ord = nc::rank_experts_by_hits(5, hits);
@@ -189,6 +199,7 @@ int main() {
     test_small_discrete_hybrid();
     test_windows_commit_clamp();
     test_homogeneous_and_overrides();
+    test_reserve_per_gpu();
     test_hot_ranking();
     std::cout << "ALL MIXED PLANNER TESTS PASSED\n";
     return 0;

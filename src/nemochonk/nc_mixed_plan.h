@@ -97,6 +97,11 @@ inline uint64_t compute_device_budget(bool integrated, uint64_t dev_free, uint64
     return std::min(dev_budget, host_safe);
 }
 
+// The VRAM kept free on GPU i (--reserve-gb): one value for every GPU, or one per GPU in order (e.g. 8,0).
+inline uint64_t reserve_for_device(uint64_t every_gpu, const std::vector<uint64_t> & per_gpu, size_t i) {
+    return per_gpu.empty() ? every_gpu : (i < per_gpu.size() ? per_gpu[i] : every_gpu);
+}
+
 // Rank expert indices [0..n_exp-1] by descending hit count (stable tie-break by index).
 // If hits is empty or size != n_exp, returns identity order 0..n_exp-1.
 inline std::vector<uint32_t> rank_experts_by_hits(uint32_t n_exp, const std::vector<uint64_t> & hits) {

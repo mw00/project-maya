@@ -120,7 +120,7 @@ class Manifest(unittest.TestCase):
         self.assertIn("hy4", maya.FAMILIES)
         self.assertEqual(maya.FAMILY_TITLE["hy4"], "Hy4-Flash")
         self.assertIn("maya-hy4", maya.ENGINE_PROCESSES)
-        self.assertNotIn("hy4", maya.PARALLEL_FAMILIES)
+        self.assertIn("hy4", maya.PARALLEL_FAMILIES)
         for t in maya.HY4_PACK_TOOLS:
             self.assertTrue((ROOT / t).is_file(), t)
 
@@ -450,9 +450,8 @@ class Picker(unittest.TestCase):
         named.assert_called_once_with("Hy4-Flash")
         steps.assert_called_once()
 
-    def test_parallel_is_refused(self):
-        with patch.object(maya, "fail", fail), self.assertRaisesRegex(Failed, "Hy4-Flash serves one request at a time"):
-            maya.check_parallel(args(parallel=2), "hy4")
+    def test_parallel_is_accepted(self):
+        maya.check_parallel(args(parallel=2), "hy4")                  # (--parallel: N conversations at once)
         maya.check_parallel(args(), "hy4")                            # (not asked: nothing)
 
 
@@ -741,6 +740,20 @@ class Fit(unittest.TestCase):
         self.assertEqual(maya.hy4_fit_need_gib(small, 32768, True), 7.1)                       # (measured: no margin)
         self.assertAlmostEqual(maya.hy4_fit_need_gib(small, 65536, True) - maya.hy4_need_gib(small, 65536, True),
                                maya.HY4_FIT_MARGIN_GIB)
+
+    def test_4bit_cache_rows_and_fit(self):
+        """--kv nvfp4/rq4: 400-byte latent rows (the indexer's rows stay F32), explicit only, and the fit counts them."""
+        self.assertEqual((maya.HY4_KV_4BIT_ROW, maya.HY4_KV_FMT_BYTES["nvfp4"], maya.HY4_KV_FMT_BYTES["rq4"]),
+                         (400, 6864, 6864))
+        small = XS["layouts"]["8gb"]["plan"]
+        for c in (16384, 32768):
+            self.assertLess(maya.hy4_need_gib(small, c, "nvfp4"), maya.hy4_need_gib(small, c, True))
+            self.assertEqual(maya.hy4_need_gib(small, c, "nvfp4"), maya.hy4_need_gib(small, c, "rq4"))
+        f = self.fit(8, ctx_wanted=16384, kv="nvfp4")
+        self.assertEqual((f["kv"], f["args"][-2:]), ("nvfp4", ["--kv", "nvfp4"]))
+        self.assertEqual(maya.hy4_stream_ram_gib(32768, "nvfp4") * 2**30, 13 * 32768 * 400)
+        self.assertLess(maya.hy4_cache_bytes(32768, 256, "nvfp4"), maya.hy4_cache_bytes(32768, 256, "q8"))
+
 
     def test_contexts_count_on_8_bit_rows_only_where_f16_does_not_fit(self):
         f = self.fit(8, ctx_wanted=8192)                   # (fits with F16 rows: the plan it had, nothing changes)
@@ -1323,6 +1336,14 @@ class Config(unittest.TestCase):
         old = {"args": ["--pack", "/old", "--reserve-gb", "0.5", "--chunk", "256"], "installer": {"layout": "8gb"}}
         self.assertNotIn("--reserve-gb", self.write(old=old)["args"])   # (back on the standard layout: the engine's)
 
+    def test_parallel_given_and_kept(self):
+        c = self.write(args(parallel=3))
+        self.assertEqual((c["args"][c["args"].index("--parallel") + 1], c["args"].count("--parallel")), ("3", 1))
+        old = {"args": ["--pack", "/old", "--max-context", "4096", "--parallel", "2"],
+               "installer": {"family": "hy4", "layout": "standard"}}
+        a = self.write(old=old)["args"]
+        self.assertEqual(a[a.index("--parallel") + 1], "2")
+
     def test_host_and_key_given(self):
         c = self.write(args(host="0.0.0.0", api_key="s3", port=9001))
         self.assertEqual((c["host"], c["api_key"], c["port"]), ("0.0.0.0", "s3", 9001))
@@ -1508,7 +1529,8 @@ class Steps(unittest.TestCase):
         text = " ".join(out.getvalue().split())
         self.assertIn("--hy4-quant {maya-xs,maya-s,maya-m,maya-l,q4_k_m}", text)
         self.assertIn("hy4-flash-maya-xs", text)
-        self.assertIn("Hy4-Flash serve one request at a time", text)
+        self.assertNotIn("Hy4-Flash serve one request at a time", text)
+        self.assertIn("Hy4-Flash: one decode step of each conversation", text)
 
 
 
@@ -2649,6 +2671,7 @@ class Dashboard(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             cfg = hy4_cfg(Path(t))
             self.assertEqual(M.choices(cfg), {"draft": ["auto", "mtp", "none"], "images": False,
+                                              "kv": ["auto", "q8", "nvfp4", "rq4"],
                                               "ablate": {"available": False, "why": "not available for this model"}})
             s = M.settings_of(cfg)
             self.assertEqual((s["draft"], s["tp"], s["reserve_gb"], s["prefill_chunk"], s["images"]),
@@ -2662,7 +2685,10 @@ class Dashboard(unittest.TestCase):
                              ["--pack", str(M.pack_of(cfg)), "--max-context", "262144"])
             back = M.apply(out, {"draft": "mtp", "tp": "auto", "reserve_gb": None, "prefill_chunk": None})
             self.assertEqual(back["args"], ["--pack", str(M.pack_of(cfg)), "--max-context", "131072", "--mtp"])
-            for bad in ({"kv": "int8"}, {"parallel": 2}, {"images": True}, {"expert_cache": 100}):
+            par2 = M.apply(cfg, {"parallel": 2})
+            self.assertEqual((M.flag(par2["args"], "--parallel"), M.settings_of(par2)["parallel"]), ("2", 2))
+            self.assertEqual(M.flag(M.apply(par2, {"parallel": 1})["args"], "--parallel"), "1")
+            for bad in ({"kv": "int8"}, {"images": True}, {"expert_cache": 100}):
                 with self.assertRaises(ValueError, msg=bad):
                     M.apply(cfg, bad)
             with self.assertRaises(ValueError):

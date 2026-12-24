@@ -103,6 +103,28 @@ struct serve_options {
     int64_t              n_ctx          = 0;     // READY's context; 0: the backend's n_ctx
     int                  parallel       = 1;     // conversations at once: READY's multi=<n>; 1: one, no multi=
     int64_t              prefill_chunk  = 4096;   // prompt inputs per step: one PP line each, STOP looked at between
+    // Budgeted mixed scheduling (multi_round, --parallel > 1 only; opt-in, default off = legacy round).
+    // MAYA_NC_DECODE_FIRST=1: run the batched decode step before prompt chunks each round.
+    // MAYA_NC_PREFILL_BUDGET=<tokens>: per-round cap on total prompt tokens across all prompting slots
+    //   (0: unlimited/legacy); a persistent round-robin cursor keeps long prompts fair.
+    // MAYA_NC_MIXED_CHUNK=<tokens>: per-chunk cap while any slot is decoding (0: prefill_chunk).
+    // MAYA_NC_PAR_SHARE=<x>: after a round's prompt chunks the decoding slots keep going for x times as long as those
+    //   chunks took (0: one step a round; 1: equal time). Without decode_first only.
+    // The env values are read once at serve start (serve_session ctor) and override these fields when set.
+    bool                 decode_first    = false;
+    int64_t              prefill_budget  = 0;
+    int64_t              mixed_chunk     = 0;
+    double               par_share       = 0.0;
+    // --parallel: a new prompt is read while other conversations decode (MAYA_NC_PREFILL_INTERLEAVE). < 0: off (keeps
+    // the default / budgeted scheduling above); 0: chunks of prefill_chunk; n: at most n tokens a chunk while another
+    // conversation decodes. One reading conversation a turn (in turn), then interleave_rounds decode rounds at least,
+    // and more while their time is under interleave_pct % of the turn.
+    int64_t              interleave_tokens = -1;
+    int                  interleave_rounds = 1;
+    int                  interleave_pct    = 0;
+    // --parallel above 1 drafts (each conversation its own decode loop and draft policy); par_draft_max > 0
+    // (MAYA_NC_PAR_DRAFT_MAX): only while at most that many conversations decode, else plain batched steps for every one.
+    int                  par_draft_max     = 0;
     std::vector<int32_t> end_ids;                // the end set (4.4): INFO eos=
     int                  stat_every     = 8;     // a STAT line after every n-th T (0: none)
     int                  snapshots_max  = 8;     // restore points kept (0: none, a prompt is reused only from the
@@ -116,11 +138,21 @@ struct serve_options {
                                                  // last turn (-1: none)
     int                  keep_max       = 0;     // conversations set aside besides the live one (0: none; PAUSE
                                                  // keep's still is, with backend::state_io)
+    int                  keep_points    = 0;     // restore points one of them takes along (0: all)
+    bool                 keep_shared    = false; // --parallel: one list for every conversation, prefixes copied between them
     uint64_t             keep_bytes     = UINT64_MAX;  // the RAM they may hold together
     int64_t              keep_min       = 1024;  // the shortest conversation set aside (tokens)
     std::string          keep_file;              // where they are written at the end and read at the start ("": none)
     std::string          keep_key;               // the identity that file must carry (engine, model, settings)
     uint64_t             keep_file_bytes = UINT64_MAX;  // the most that file may hold
+    // MAYA_NC_PREFIX_SHARE, --parallel above 1: a prompt starts from another conversation's root
+    // point at the end of its system prompt (live or kept, busy or not) when its own state reaches less; prompt steps
+    // end at that point (so a read from 0 and a read from the point take the same steps after it), and only points
+    // read in those steps are shared (the state a read from 0 gives, bit for bit).
+    bool                 prefix_share   = false;
+    // MAYA_NC_PREFIX_WAIT, with prefix_share: a new prompt whose system prompt another conversation
+    // is reading right now waits for that read to reach the shared point, then starts from it
+    bool                 prefix_wait    = true;
     bool                 no_reuse       = false;  // every prompt is read from 0 (MAYA_NC_NO_REUSE: cold measurements;
                                                  // state, restore points and kept conversations are still kept)
     int                  logprobs_max   = 20;    // INFO logprobs: the most LP alternatives (0: no LP lines, a

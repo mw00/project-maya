@@ -497,9 +497,19 @@ std::vector<float> tensor_f32(const gguf_tensor & t) {
     return out;
 }
 
+model::~model() {
+    if (unmap_bg_thread_.joinable()) { unmap_bg_thread_.join(); }
+}
+
 void model::release_file_mappings() {
+    if (unmap_bg_thread_.joinable()) { unmap_bg_thread_.join(); }
     if (file_) { file_->unmap_files(); }
     if (mtp_file_) { mtp_file_->unmap_files(); }
+}
+
+void model::release_file_mappings_background(uint64_t piece, std::function<void()> done) {
+    if (unmap_bg_thread_.joinable()) { unmap_bg_thread_.join(); }
+    unmap_bg_thread_ = gguf_model_file::unmap_files_background({file_.get(), mtp_file_.get()}, piece, std::move(done));
 }
 
 bool model::has_file_mappings() const {

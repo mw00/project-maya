@@ -287,6 +287,7 @@ struct kv_stream_plan_input {
     bool     all_integrated   = false;
     bool     has_mixed_pair   = false;
     bool     force_offload    = false;   // explicit --expert-cache-mib / MAYA_NC_GPU_EXPERTS_VRAM
+    bool     force_idx_host   = false;   // MAYA_NC_KV_IDX_HOST=1: explicit --kv-streaming on keeps the indexer cache in host RAM
     int      kv_mode          = 1;       // 0: f32, 1: f16, 2: q8
     bool     kv_auto          = false;
     int64_t  kv_switch        = 524288;
@@ -941,8 +942,8 @@ inline kv_stream_plan_result plan_kv_streaming(const kv_stream_plan_input & in) 
     if (in.kv_stream_req == 1) {
         const int64_t R = requested > 0 ? requested : 32768;
         if (in.n_ctx > R) {
-            bool idx_host = false;
-            if (mand_overflow) {
+            bool idx_host = in.force_idx_host;
+            if (mand_overflow && !idx_host) {
                 const uint64_t new_l_vram = kv_vram_per_layer(R, false);
                 const uint64_t saved_l    = kv_full_layer_b > new_l_vram ? (kv_full_layer_b - new_l_vram) : 0ull;
                 const auto     cand_pf    = detail::preflight_kv_placement(in, new_l_vram, saved_l, kv_vram_per_layer(R, false, true));
