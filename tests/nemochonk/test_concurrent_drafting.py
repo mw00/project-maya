@@ -121,6 +121,26 @@ def batch_with_reuse(proc, requests, *, single=False):
     raise RuntimeError("Engine exited with active requests")
 
 
+def check_after_think(p, info, a, b, *, single=False):
+    assert info.get("starts_after") == "1", info
+    prefix = "starts=11 think_open=11 think_end=13 think_budget=6 starts_after=14,15,"
+    hard = ([7] * 8, 24, prefix + "16;14,15,17 spec=4 spec_mtp=0 suffix_draft=2 logit_bias=7:100,17:50")
+    natural = ([6] * 8, 24, prefix + "18 spec=4 spec_min_p=0 logit_bias=13:100")
+    expected = {a: [11] + [7] * 6 + [13, 14, 15, 17, 7], b: [11, 13, 14, 15, 18, 13]}
+    if single:
+        soft = ([7] * 8, 24, prefix + "16 think_soft=2 think_stop=7 logit_bias=7:100")
+        tokens, _, _ = batch(p, {a: soft}, single=True)
+        assert tokens[a][:8] == [11, 7, 7, 13, 14, 15, 16, 7], tokens
+        for rid, req in ((a, hard), (b, natural)):
+            tokens, _, _ = batch(p, {rid: req}, single=True)
+            assert tokens[rid][:len(expected[rid])] == expected[rid], tokens
+    else:
+        tokens, _, finish = batch(p, {a: hard, b: natural}, cancel=a)
+        assert finish[a] == "cancel" and tokens[b][:6] == expected[b], (finish, tokens)
+        tokens, _, _ = batch(p, {a: natural, b: hard})
+        assert tokens[a][:6] == expected[b] and tokens[b][:12] == expected[a], tokens
+
+
 def check_concurrent_drafting(exe, weights, backend, slots=2, gpus="0"):
     # Unequal lengths, non-contiguous request IDs and different sequence content.
     ids = [71 + 17 * i for i in range(slots)]
@@ -130,6 +150,7 @@ def check_concurrent_drafting(exe, weights, backend, slots=2, gpus="0"):
             for i, rid in enumerate(ids)}
     with engine(exe, weights, backend, "off", 1, gpus) as (p, info_off):
         assert info_off.get("think_open") == "1", info_off
+        check_after_think(p, info_off, a, b, single=True)
         refs = {rid: batch(p, {rid: req}, single=True)[0][rid] for rid, req in reqs.items()}
         assert all(len(refs[rid]) == reqs[rid][1] for rid in ids)
         # Reference outputs for native think_open (hard budget, direct answer, soft close, and long prompt).
@@ -219,10 +240,12 @@ def check_concurrent_drafting(exe, weights, backend, slots=2, gpus="0"):
         tokens, stats, _ = batch(p, {a: long_req, b: (reqs[b][0], reqs[b][1], "spec_min_p=0")})
         assert tokens[a] == ref_long and tokens[b] == refs[b], (tokens[a], ref_long)
         assert int(stats[a]["offered"]) > 0 and int(stats[b]["offered"]) > 0, stats
+        check_after_think(p, info, a, b)
     with engine(exe, weights, backend, "off", slots, gpus) as (p, info):
         assert info.get("mtp") == "0" and info.get("lookup") == "0", info
         tokens, stats, _ = batch(p, reqs)
         assert tokens == refs and all(int(v["offered"]) == 0 for v in stats.values())
+        check_after_think(p, info, a, b)
     print(f"PASS {backend} {slots} slots, MTP, lookup, plain, STOP and reuse", flush=True)
 
 

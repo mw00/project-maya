@@ -2389,7 +2389,9 @@ class OutputParser:
                  dsml: bool = False, strict_tools: bool = False, single_tool: bool = False, minimax: bool = False,
                  token_only_end: bool = False, unions: bool = False, inkling: bool = False,
                  inkling_note: bool = False, quoted_think_end: bool = False, qwen4: bool = False,
-                 reject_tool_protocol: bool = False, nemochonk: bool = False):
+                 reject_tool_protocol: bool = False, nemochonk: bool = False, nc_names=None):
+        self.nc_names = nc_names
+        self.nc_body = [] if nc_names else None
         self.state = "reasoning" if thinking else "content"
         # token_only_end: the vocabulary has the end of thinking as a token (DeepSeek's), so only that token closes the
         # reasoning - the text "</think>" in it does not (a model that quotes the tag while it talks about it, as in
@@ -2831,6 +2833,11 @@ class OutputParser:
     def feed(self, delta: str) -> list[Event]:
         if self.finished:
             return []
+        # A forced call cannot use the tolerant streaming rewrite: it can repair partial JSON
+        # and announce a second, disallowed name before the server sees the complete call.
+        if self.nc_names and self.state == "content" and delta != THINK_AGAIN:
+            self.nc_body.append(delta)
+            return []
         if self.dsml is not None:
             if self.state == "reasoning" and isinstance(self.dsml, DsmlRewriter):
                 return self._feed(delta)   # keep the model's own DSML in reasoning (never the GLM rewrite)
@@ -3083,10 +3090,36 @@ class OutputParser:
             qwen4moe_chat.encodable(json.dumps(args, ensure_ascii=False))
             self.scall.arguments = args
 
+    def _nc_calls(self) -> list[Event]:
+        """Validate all forced calls before publishing any of them, including on SSE."""
+        text = "".join(self.nc_body).strip()
+        calls = []
+        decoder = json.JSONDecoder()
+        while text:
+            if not text.startswith(NC_CALL) or (calls and self.single_tool):
+                return []
+            name, marker, tail = text[len(NC_CALL):].partition(NC_ARGS)
+            if not marker or name not in self.nc_names:
+                return []
+            tail = tail.lstrip()
+            try:
+                args, end = decoder.raw_decode(tail)
+                if not isinstance(args, dict):
+                    return []
+                json.dumps(args, allow_nan=False, ensure_ascii=False).encode("utf-8")
+            except (ValueError, RecursionError):
+                return []
+            calls.append(Event("tool_call", call=ToolCall(name, args)))
+            text = tail[end:].lstrip()
+        return calls
+
     def finish(self) -> list[Event]:
         """End of generation: flush whatever is held (an unterminated tool call is returned as content)."""
         if self.finished:
             return []
+        if self.nc_names:
+            self.finished = True
+            return self._nc_calls()
         out = self._feed(self.dsml.finish()) if self.dsml is not None else []
         if self.state == "reasoning" and self.quoted_think_end and self.buf:
             out += self._feed("", final=True)

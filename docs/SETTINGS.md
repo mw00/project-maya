@@ -3466,6 +3466,17 @@ usual run-to-run differences. Try `0` if your CPU lane decodes slowly: on a 14-c
 Maya-M from 47.3 to 50.4 tok/s. Prefill is unchanged: prompts route to more than 64 distinct experts per layer, and
 those already take the two-pass path.
 
+## NemoChonk Nano: thinking before required tool calls
+
+| Setting | Default | What it does |
+|---|---|---|
+| `MAYA_NC_TOOL_THINKING` | off | Set to `1` in the server environment or the run config's `env` to allow reasoning before OpenAI required or named calls and Anthropic `any` or `tool` calls. Chat Completions also accepts `thinking_effort` after `reasoning_effort` and `reasoning.effort` in precedence. |
+
+Rebuild `maya-nemochonk` for the one-pass path. The server keeps the call prefill on older engines, with thinking
+disabled or when the output limit is too small for both steps. Reasoning streams as usual. Forced calls are sent
+only after the server checks their names, count and JSON arguments. A truncated call ends at the token limit.
+Invalid output at EOS produces an engine error (HTTP 422 or a stream error).
+
 ## NemoChonk Nano: session parking (`MAYA_NC_SLOT_KEEP`)
 
 When serving with `--parallel 1` (or switching conversations on a slot), setting `MAYA_NC_SLOT_KEEP=1` parks the

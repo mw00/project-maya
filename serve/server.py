@@ -822,6 +822,11 @@ def think_stop_tables(tok) -> str:
     return f" think_stop={j(stop)} think_weak={j(weak)} think_dig={j(dig)}" if stop or weak else ""
 
 
+def tool_sampling(kw):
+    """Only Service.prepare may supply the engine's tool constraints, never the request body."""
+    return {k: kw.get(k) for k in ("_prefill", "_starts", "_starts_after", "_nc_names")}
+
+
 def openings_left(starts: list[list[int]], written: list[int]) -> list[list[int]] | None:
     """GEN's starts= (the answer opens with one of these sequences: Service.prepare) for a later engine call of the
     same answer, after its tokens `written`: what the sequences it still matches have left - None once one is written
@@ -2027,9 +2032,10 @@ class StrataEngine:
         bias = sampling.get("logit_bias")      # {id: bias}, checked by the handler (logit_bias_of)
         bias_key = (" logit_bias=" + ",".join(f"{int(i)}:{float(b):g}" for i, b in sorted(bias.items()))
                     if isinstance(bias, dict) and bias else "")
-        starts = sampling.get("_starts")      # (Service.prepare: the answer opens with one of these)
-        if starts:
-            bias_key += " starts=" + ";".join(",".join(str(int(i)) for i in q) for q in starts)
+        for key in ("starts", "starts_after"):
+            starts = sampling.get("_" + key)
+            if starts:
+                bias_key += f" {key}=" + ";".join(",".join(str(int(i)) for i in q) for q in starts)
         penalty_keys = StrataEngine.penalty_keys(sampling)
         if isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) <= 0.0:
             # temperature 0 is greedy: the engine reads temperature=0 as that whatever else the line says, and no other
@@ -3697,6 +3703,8 @@ class Service:
         self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
         self.default_effort = None                    # the run config's `reasoning_effort`: a request without one
+        self.nc_tool_thinking = getattr(template, "nemochonk", False) and (
+            os.environ.get("MAYA_NC_TOOL_THINKING", "").strip().lower() in ("1", "true", "on", "yes"))
         self.shared = {}                              # the web app's Chat settings for every client (POST /settings)
         self.shared_path = None                       # where they are kept between starts (next to the config)
         self.fifo = FairLock()
@@ -3846,6 +3854,11 @@ class Service:
         """A request's sampling fields and logit_bias, checked (a ValueError is the 400) and kept in the form the engine
         line takes, before anything is sent.  A logit_bias needs an engine that applies it (INFO logit_bias=1): an
         older one would answer as if it had none."""
+        if self.nc_tool_thinking:
+            # The client cannot override the native close or supply a second protocol's thinking settings.
+            for key in list(req):
+                if key.startswith("_think_") or key == "_engine_nc_soft":
+                    req.pop(key)
         check_request_sampling(req)
         tb = request_think_budget(req)
         if tb is not None:
@@ -3994,6 +4007,14 @@ class Service:
 
     def with_shared(self, req: dict, api: str) -> dict:
         """The request with the shared thinking level and max tokens filled in where it has none of its own."""
+        if self.nc_tool_thinking and api == "openai":
+            # Resolve the alias before shared defaults. False explicitly disables reasoning.
+            reasoning = req.get("reasoning")
+            nested = reasoning.get("effort") if isinstance(reasoning, dict) else None
+            for value in (req.get("reasoning_effort"), nested, req.get("thinking_effort")):
+                if value is not None and value != "":
+                    req = {**req, "reasoning_effort": "none" if value is False else value}
+                    break
         s = self.shared
         if not s:
             return req
@@ -4005,7 +4026,7 @@ class Service:
         if effort:
             if api == "openai":
                 ctk = req.get("chat_template_kwargs") if isinstance(req.get("chat_template_kwargs"), dict) else {}
-                if not req.get("reasoning_effort") and not req.get("reasoning") and \
+                if not req.get("reasoning_effort") and (self.nc_tool_thinking or not req.get("reasoning")) and \
                         "enable_thinking" not in ctk and "reasoning_effort" not in ctk:
                     req["reasoning_effort"] = effort
                     filled = True
@@ -5079,6 +5100,28 @@ class Service:
             return None
         return [self.tok.encode(n) + [seg] for n in names]
 
+    def _nc_openings(self, names, kwargs, max_new):
+        """Open thinking first, then constrain the call on the same GEN, if the engine can do both."""
+        if kwargs.get("enable_thinking") is False:
+            return None
+        if "reasoning_effort" not in kwargs and self.default_effort and \
+                effort_kwargs(self.default_effort).get("enable_thinking") is False:
+            return None
+        info = getattr(self.engine, "info", None) or {}
+        if any(info.get(k) not in (1, "1") for k in ("starts_after", "think_open")):
+            if not getattr(self, "_nc_warned", False):
+                print("[maya] rebuild maya-nemochonk for thinking before forced calls; using call prefill", flush=True)
+                self._nc_warned = True
+            return None
+        sp = getattr(self.tok, "special_tokens", None) or {}
+        if self.think_open_id is None or self.think_end_id is None or "[TOOL_CALLS]" not in sp or "[ARGS]" not in sp:
+            return None
+        openings = [[sp["[TOOL_CALLS]"], *self.tok.encode(n), sp["[ARGS]"]] for n in names]
+        # Open, one reasoning token, close, the longest opening, {} and EOS.
+        if max_new and 0 < max_new < max(map(len, openings)) + 6:
+            return None
+        return openings
+
     def _think_after(self, tools) -> list[list[int]] | None:
         """Inkling 2, what may follow its thinking when the budget closes it (GEN's starts=, the engine's pick among
         them): its text segment, or a call to any of the request's tools - so a request with tools is still free to
@@ -5092,7 +5135,8 @@ class Service:
     def prepare(self, messages, tools, kwargs, max_new=None, cancel=None, guard=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  A tool_choice that requires a call ("_force_tool": "" any, else the tool's name)
-        starts the answer with the call's opening, thinking off; that text goes back in kwargs["_prefill"] for run().
+        normally prefills the call's opening with thinking off. NemoChonk can instead constrain the opening
+        after reasoning (GEN starts_after).
         With the loop guard (`guard`, else the server's) a tool call the model keeps making with the same result gets
         a note after that result (_tool_repeat); one it made again after TOOL_NUDGES such notes is blocked in this
         answer (kwargs["_blocked"] for run(), _block_suffixes); and in a conversation that repeats itself an answer
@@ -5109,7 +5153,17 @@ class Service:
             messages = self._collapse(messages) + noted[len(messages):]
         given, force = kwargs, kwargs.get("_force_tool")
         kwargs = {k: v for k, v in kwargs.items() if k != "_force_tool"}
-        if force is not None and tools:
+        after = None
+        if self.nc_tool_thinking and force is not None and tools:
+            names = [t["name"] for t in tools if isinstance(t, dict) and isinstance(t.get("name"), str) and t["name"]]
+            if len(names) != len(tools) or (force and force not in names):
+                raise ValueError("tool_choice must name a declared function")
+            if force:
+                tools = [t for t in tools if t.get("name") == force]
+                names = [force]
+            given["_nc_names"] = names
+            after = self._nc_openings(names, kwargs, max_new)
+        if force is not None and tools and not after:
             kwargs["enable_thinking"] = False
             if getattr(self.template, "qwen4", False):   # (its template refuses an effort beside thinking off)
                 kwargs.pop("reasoning_effort", None)
@@ -5124,7 +5178,10 @@ class Service:
             # asked_max).  It goes to run() with the request, as _think_resume does
             given["_think_max"] = True if own_level == "max" and self.template.think_level(kwargs) == "max" else None
         prefill, starts = "", None
-        if force is not None and tools:
+        if after:
+            starts = [[self.think_open_id]]
+            given["_starts_after"] = after
+        elif force is not None and tools:
             # GLM's form opens with the tool's name, Qwen's with <function=NAME>, DeepSeek's DSML with its calls block
             glm_calls = "<arg_key>" in self.template.source
             if getattr(self.template, "deepseek", False):
@@ -5347,7 +5404,7 @@ class Service:
             max_new = max(1, room)          # --fit-max-tokens: a shorter completion beats a 400
         # (Inkling 2's hidden thinking: the answer starts in the reasoning, as with thinking on - run() hides it)
         thinking = kwargs.get("enable_thinking", True) is not False or given.get("_prefill") == IK2_HIDDEN_THINK
-        if thinking and self.think_end_id is not None:
+        if thinking and self.think_end_id is not None and not after:
             # (the engine ends at its EOS token: a marker the model quotes inside its thinking would end the turn
             # there - run() goes on from the quote with THINK_NOTE, if the template opens the next thinking)
             resume = self._keep_suffix(tools, kwargs, THINK_NOTE)
@@ -5571,6 +5628,14 @@ class Service:
     def _resumed_sampling(sampling, produced):
         """The sampling for an engine call that goes on after `produced`: the thinking budget counts from where it got
         to (and is gone once the thinking was closed)."""
+        if produced and (sampling or {}).get("_starts"):
+            # A fair slice may resume inside the reasoning or partway through the call's opening.
+            after, end = sampling.get("_starts_after"), sampling.get("_think_end")
+            if after and end in produced:
+                tail = produced[produced.index(end) + 1:]
+                sampling = {**sampling, "_starts_after": None, "_starts": openings_left(after, tail)}
+            else:
+                sampling = {**sampling, "_starts": openings_left(sampling["_starts"], produced)}
         nc = (sampling or {}).get("_think_nc")
         if isinstance(nc, dict) and nc.get("end") in produced:
             smp = dict(sampling)
@@ -5910,7 +5975,6 @@ class Service:
         of its own ends and the request's own sampling follows; or the answer ends there (LOOP_STOP).  Until then the
         engine calls and their sampling are the ones without it."""
         produced, cur, left, smp = [], list(ids), max_new, sampling
-        starts0 = (sampling or {}).get("_starts")       # (the answer's opening, Service.prepare: its first call's)
         segments = []                                   # each slice's DONE (engine.last), summed at the end
         sent = 0                                        # produced[:sent] went to the caller (the guard holds the rest)
         # the thinking budget closed at a sentence's or line's end (THINK_GRACE, #613): past `soft` tokens of
@@ -5937,8 +6001,6 @@ class Service:
         nc_piece = self._guard_piece() if nc_cfg is not None else None
         while True:
             last0 = getattr(self.engine, "last", None)
-            if produced and starts0:   # (a later call - a fair slice, a restart - goes on after the opening)
-                smp = {**(smp or {}), "_starts": openings_left(starts0, produced)}
             smp_call, n_call = guard.sampling(smp, len(produced), left) if guard is not None else (smp, left)
             gen = self.engine.generate(cur, n_call, smp_call, cancel, embeddings=emb) if emb else \
                 self.engine.generate(cur, n_call, smp_call, cancel)
@@ -6155,6 +6217,11 @@ class Service:
             sampling = {**defaults, **req_values}
         responses = (sampling or {}).get("_responses") is True
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
+        nc_names = (sampling or {}).get("_nc_names")
+        if nc_names:
+            choice = sampling.get("tool_choice")
+            single_tool = sampling.get("parallel_tool_calls") is False or (
+                isinstance(choice, dict) and choice.get("disable_parallel_tool_use") is True)
         glm = getattr(self.template, "glm_effort", False) or getattr(self.template, "glm_dsa", False)
         reject_tool_protocol = glm and (sampling or {}).get("_api") in ("openai", "web")
         def new_parser(in_thinking=None, note=False):
@@ -6171,7 +6238,7 @@ class Service:
                                                   or getattr(self.template, "glm_dsa", False)),
                                 minimax=getattr(self.template, "minimax", False),
                                 inkling=getattr(self.template, "inkling", False),
-                                nemochonk=nemochonk,
+                                nemochonk=nemochonk, nc_names=nc_names,
                                 strict_tools=responses, single_tool=single_tool,
                                 unions=getattr(self.template, "glm_dsa", False), inkling_note=note,
                                 qwen4=getattr(self.template, "qwen4", False),
@@ -6312,8 +6379,9 @@ class Service:
                 nc_small = nc_capped and req_budget is None and not effective_budget and bool(max_new) and \
                     int(max_new) <= NC_THINK_RESERVE_LIMIT
                 nc_explicit = (req_budget is not None and req_budget > 0) or explicit_reserve
+                after = (sampling or {}).get("_starts_after")
                 nc_think = is_nc and self.think_open_id is not None and self.think_end_id is not None and (
-                    nc_explicit or (nc_capped and (effective_budget > 0 or nc_small)))
+                    bool(after) or nc_explicit or (nc_capped and (effective_budget > 0 or nc_small)))
                 budgeted = budgeted or ink_think or nc_think
                 # The thinking budget is the request's (`thinking_budget` / `reasoning_budget`) when set, else the
                 # config's ("thinking_budget"); a request's max_tokens (or the context left) lowers it only when that
@@ -6338,6 +6406,13 @@ class Service:
                         think_budget, max_new, len(self.think_close_ids) + 1 if ink_think else 1,
                         reserve_answer=bool(getattr(self.template, "qwen4", False)) or (nc_think and nc_capped),
                         answer_reserve=req_reserve)
+                if after:
+                    # Even an uncapped request must fit the close, the longest name and arguments.
+                    room = max_new - max(map(len, after)) - 2  # [THINK] and [/THINK]
+                    reserve = min(32, max(3, room // 2))  # arguments and EOS
+                    think_budget = max(1, min(think_budget, room - reserve))
+                    if soft is not None:
+                        soft = min(soft, think_budget)
                 if ink_think:
                     # (the engine closes the segment in its decode, GEN's think_*: StrataEngine.sampling_keys; the
                     #  forced tokens are the segment's end and the next message's opening, then its pick among `after`:
@@ -6510,7 +6585,7 @@ class Service:
                             for ev in parser.release():  # (Inkling's held note: the answer's text, as before)
                                 answered = answered or ev.kind != "reasoning"
                                 yield "event", ev
-                            if not answered:             # (a model with no end-of-thinking token, still thinking)
+                            if not answered and not nc_names:  # (a model with no end-of-thinking token, still thinking)
                                 said_note = True
                                 yield "event", Event("content", LOOP_STOP_NOTE)
                             break
@@ -6753,7 +6828,14 @@ class Service:
                     for ev in with_lp(parser.release(), was):
                         answered = answered or ev.kind != "reasoning"
                         yield "event", ev
-                    if finish == "stop" and not answered and not said_note and (reason_said or think_restarts):
+                    if nc_names:
+                        final = parser.finish()
+                        if finish == "stop" and not cancel.is_set():
+                            if not final:
+                                raise EngineFault("NemoChonk did not complete a valid call matching tool_choice")
+                            for ev in final:
+                                yield "event", ev
+                    elif finish == "stop" and not answered and not said_note and (reason_said or think_restarts):
                         # DeepSeek writes the call it means to make in its thinking and can end the turn there: the
                         # reasoning holds a whole <tool_call>, the answer holds nothing, and an agent client sees a
                         # turn that did nothing.  A call is read out of what the model wrote there - a fresh parser,
@@ -7099,8 +7181,9 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                                         for c in calls]})
         messages += [{"role": "tool", "tool_call_id": c.id, "content": r} for c, r in zip(calls, results)]
         # a required tool call applies to the first answer only: after the tools ran, the model answers freely
-        kw = {k: v for k, v in kw.items() if k not in ("_force_tool", "_prefill", "_blocked", "_starts")}
-        sampling = {k: v for k, v in (sampling or {}).items() if k not in ("_prefill", "_starts")}
+        clear = set(tool_sampling(kw))
+        kw = {k: v for k, v in kw.items() if k not in clear and k not in ("_force_tool", "_blocked")}
+        sampling = {k: v for k, v in (sampling or {}).items() if k not in clear}
         ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, guard=svc._loop_guard_on(sampling))
         sampling["_blocked"] = kw.get("_blocked")
         sampling["_think_resume"] = kw.get("_think_resume")
@@ -7931,8 +8014,7 @@ def make_handler(svc: Service):
                                                      nemochonk=getattr(svc.template, "nemochonk", False))
             max_new = int(oreq.get("max_tokens") or 0)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq))
-            if kw.get("_prefill"):
-                oreq = {**oreq, "_prefill": kw["_prefill"], "_starts": kw.get("_starts")}
+            oreq.update(tool_sampling(kw))
             oreq = {**oreq, "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume"),
                     "_think_max": kw.get("_think_max"),         # (GLM-5.3: Max's long budget, Service.asked_max)
                     "_think_after": kw.get("_think_after")}      # (Inkling 2: what may follow a closed thinking)
@@ -8856,9 +8938,7 @@ def make_handler(svc: Service):
                     raise ValueError("generation was cancelled before preparation")
                 ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, cancel=cancel,
                                                      guard=svc._loop_guard_on(sampling))
-                if kw.get("_prefill"):
-                    sampling["_prefill"] = kw["_prefill"]
-                    sampling["_starts"] = kw.get("_starts")
+                sampling.update(tool_sampling(kw))
                 sampling["_blocked"] = kw.get("_blocked")
                 sampling["_think_resume"] = kw.get("_think_resume")
                 sampling["_think_max"] = kw.get("_think_max")          # (GLM-5.3: Max's long budget, Service.asked_max)
@@ -8899,8 +8979,7 @@ def make_handler(svc: Service):
             turn_mark("prepare_start")
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
             turn_mark("prepared")
-            if kw.get("_prefill"):                             # a required tool call starts the answer
-                req = {**req, "_prefill": kw["_prefill"], "_starts": kw.get("_starts")}
+            req = {**req, **tool_sampling(kw)}
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
             req = {**req, "_think_resume": kw.get("_think_resume")}
             req = {**req, "_think_max": kw.get("_think_max")}          # (GLM-5.3: Max's long budget, Service.asked_max)
@@ -9001,8 +9080,7 @@ def make_handler(svc: Service):
                                                         nemochonk=getattr(svc.template, "nemochonk", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
-            if kw.get("_prefill"):                             # a required tool call starts the answer
-                req = {**req, "_prefill": kw["_prefill"], "_starts": kw.get("_starts")}
+            req = {**req, **tool_sampling(kw)}
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
             req = {**req, "_think_resume": kw.get("_think_resume")}
             req = {**req, "_think_max": kw.get("_think_max")}          # (GLM-5.3: Max's long budget, Service.asked_max)
@@ -9075,7 +9153,7 @@ class Server(ThreadingHTTPServer):
 SERVER_ENV = ("MAYA_ENGINE_STALL_S", "MAYA_REQUEST_QUIET_S", "MAYA_DRAIN_S", "MAYA_HTTP_BACKLOG",
               "MAYA_MAX_BODY_MIB", "MAYA_FAIR_SLICE_S", "MAYA_DS4_KEEP_THINKING",
               "MAYA_SERVER_LOG", "MAYA_GLM_THINK_RESERVE", "MAYA_GLM_ROLE_STOP", "MAYA_LOOP_GUARD", "MAYA_QUEUE_PING_S",
-              "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE", "MAYA_GLM_ANSWER_RESERVE",
+              "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE", "MAYA_GLM_ANSWER_RESERVE", "MAYA_NC_TOOL_THINKING",
               "MAYA_REUSE_CHECK") + RESPONSE_ENV_KEYS + \
     tuple(maya_names.read_as(k) for k in ("MAYA_DS4_RESTORE_POINTS", "MAYA_DS4_RESTORE_TAIL"))
 
