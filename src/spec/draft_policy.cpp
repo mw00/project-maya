@@ -32,12 +32,12 @@ constexpr double kOutlierW = 0.25;    // and then as this much of a round
 constexpr double kStale = 256.0;      // rounds without a measurement after which a size's cost is taken again
 constexpr double kTryOdds = 0.5;      // a size not known well enough is tried while its drafts all hold this often
 constexpr double kOddsDecay = 0.995;  // the block drafts' acceptance table: older drafts fade (per cell)
-constexpr double kFitDecay = 0.985;   // affine cost fit: older rounds fade (~67-round window)
+constexpr double kFitDecay = 0.985;   // cost curve fit: older rounds fade (~67-round window)
 constexpr double kFitSpike = 1.5;     // cold-miss spike clamp relative to predicted round cost
-constexpr double kLamSpike = 4.0;     // glitch-only cap for throughput EMA (preserves true recurring SSD bursts)
-constexpr double kFitMinN = 8.0;      // minimum unweighted decayed observations before fitted slope & Dinkelbach
+constexpr double kFitMinN = 8.0;      // minimum unweighted decayed observations before fitted curve & Dinkelbach
 constexpr double kFitMinVarX = 0.25;  // scale-invariant weighted variance of (rows - 1) for slope identifiability
 constexpr double kFitPriorSlope = 0.35; // initial slope ratio c1/c0 (matches kShape[2]-kShape[1]) before enough spread
+constexpr double kQuadRidge = 160.0;  // ridge penalty (rows^4) shrinking noisy curvature back to linear
 constexpr double kLamDecay = 0.98;    // global throughput EMA (tok/ms) for Dinkelbach sizing
 
 double unit(double c) { return c > 0.0 ? std::min(c, 1.0) : 0.0; }   // (NaN: 0)
@@ -157,8 +157,18 @@ void DraftPolicy::set_context(long long pos) {
             const Fit& sf = fit_[(size_t) src];
             if (sf.n > 0.0 && sf.sw > 0.0 && fit_[(size_t) b].n == 0.0) {
                 const double sc = std::min(1.0, 2.0 / sf.n);
-                fit_[(size_t) b] = {sf.n * sc, sf.sw * sc, sf.sx * sc, sf.sxx * sc, sf.sy * sc, sf.sxy * sc,
-                                    sf.ew_tok * sc, sf.ew_ms * sc};
+                Fit& dst = fit_[(size_t) b];
+                dst.n      = sf.n * sc;
+                dst.sw     = sf.sw * sc;
+                dst.sx     = sf.sx * sc;
+                dst.sxx    = sf.sxx * sc;
+                dst.sxxx   = sf.sxxx * sc;
+                dst.sxxxx  = sf.sxxxx * sc;
+                dst.sy     = sf.sy * sc;
+                dst.sxy    = sf.sxy * sc;
+                dst.sxxy   = sf.sxxy * sc;
+                dst.ew_tok = sf.ew_tok * sc;
+                dst.ew_ms  = sf.ew_ms * sc;
             }
             break;
         }
@@ -186,27 +196,69 @@ bool DraftPolicy::stale(int rows) const {
     return cost_n_[(size_t) band_][rows] > 0 && rounds_ - last_[(size_t) band_][rows] > kStale;
 }
 
-bool DraftPolicy::fit_params(int band, double& c0, double& c1) const {
+bool DraftPolicy::fit_curve(int band, double curve[kMaxT + 1], double& c0, double& c1, double* d_out,
+                            bool* fit_ready_out) const {
     const Fit& f = fit_[(size_t) band];
+    if (d_out != nullptr) *d_out = 0.0;
+    if (fit_ready_out != nullptr) *fit_ready_out = false;
     if (!(f.n > 0.0) || !(f.sw > 0.0)) return false;
+    curve[0] = 0.0;
     const double my = f.sy / f.sw, mx = f.sx / f.sw;
-    const double det = f.sw * f.sxx - f.sx * f.sx;
-    const double var_x = det / (f.sw * f.sw);
-    if (f.n >= kFitMinN && var_x > kFitMinVarX) {
-        c1 = (f.sw * f.sxy - f.sx * f.sy) / det;
-        c1 = std::clamp(c1, 0.0, my / std::max(mx, 1.0));
-        c0 = std::max(0.2 * my, my - c1 * mx);
-    } else {
+    if (!std::isfinite(my) || !(my > 0.0) || !std::isfinite(mx)) return false;
+    const double e2 = f.sxx / f.sw, e3 = f.sxxx / f.sw, e4 = f.sxxxx / f.sw;
+    const double ey1 = f.sxy / f.sw, ey2 = f.sxxy / f.sw;
+    const double m2 = std::max(0.0, e2 - mx * mx);
+    const bool ready = f.n >= kFitMinN && m2 > kFitMinVarX;
+    if (fit_ready_out != nullptr) *fit_ready_out = ready;
+    if (!ready) {
         c0 = my / (1.0 + kFitPriorSlope * mx);
         c1 = kFitPriorSlope * c0;
+        for (int r = 1; r <= kMaxT; ++r) curve[r] = c0 + c1 * (double) (r - 1);
+        return true;
     }
+    // Centered ridge-regularized convex-or-linear quadratic fit y(x) = my + b*u + d*(u^2 - m2), u = x - mx, d >= 0.
+    const double m3 = e3 - 3.0 * mx * e2 + 2.0 * mx * mx * mx;
+    const double m4 = std::max(0.0, e4 - 4.0 * mx * e3 + 6.0 * mx * mx * e2 - 3.0 * mx * mx * mx * mx);
+    const double r1 = ey1 - mx * my;
+    const double r2 = (ey2 - 2.0 * mx * ey1 + mx * mx * my) - m2 * my;
+    const double a11 = m2, a12 = m3, a22 = std::max(0.0, m4 - m2 * m2) + kQuadRidge / f.sw;
+    const double det = a11 * a22 - a12 * a12;
+    double b = r1 / m2, d = 0.0;
+    if (det > 1e-12) {
+        b = (a22 * r1 - a12 * r2) / det;
+        d = (a11 * r2 - a12 * r1) / det;
+    }
+    // Exact KKT projection onto convex-or-linear (d >= 0) and non-decreasing linear fallback (b >= 0 when d == 0).
+    if (!std::isfinite(d) || d < 0.0) {
+        d = 0.0;
+        b = r1 / m2;
+    }
+    if (!std::isfinite(b)) {
+        b = 0.0;
+        d = 0.0;
+    }
+    if (d == 0.0 && b < 0.0) b = 0.0;
+
+    double raw[kMaxT + 1];
+    for (int r = 1; r <= kMaxT; ++r) {
+        const double u = (double) (r - 1) - mx;
+        raw[r] = my + b * u + d * (u * u - m2);
+    }
+    const int mid = std::clamp((int) std::llround(mx) + 1, 1, kMaxT);
+    const double floor_ms = std::max(1e-3, 0.05 * my);
+    curve[mid] = std::max(floor_ms, raw[mid]);
+    for (int r = mid + 1; r <= kMaxT; ++r) curve[r] = std::max(curve[r - 1], raw[r]);
+    for (int r = mid - 1; r >= 1; --r) curve[r] = std::clamp(raw[r], floor_ms, curve[r + 1]);
+    c0 = curve[1];
+    c1 = std::max(0.0, b);
+    if (d_out != nullptr) *d_out = d;
     return true;
 }
 
 double DraftPolicy::row_ms(int rows) const {
     rows = std::clamp(rows, 1, kMaxT);
-    double c0 = 0.0, c1 = 0.0;
-    if (fit_params(band_, c0, c1)) return c0 + c1 * (double) (rows - 1);
+    double curve[kMaxT + 1], c0 = 0.0, c1 = 0.0;
+    if (fit_curve(band_, curve, c0, c1)) return curve[rows];
     return cost_ms(rows);
 }
 
@@ -230,17 +282,19 @@ void DraftPolicy::plan(const double* const* q, const int* len, const int* cap, i
         rows[i] = 1;
     }
     const int base = fixed_rows + n;
-    if (base >= max_rows) return;   // (no row left for a draft)
+    if (n <= 0 || base >= max_rows) return;   // (no row left for a draft)
     // the drafts in the order they are likeliest to hold, across the windows (a window's chain only falls, so its
     // own order is kept): for every size of the step, its first drafts are the most tokens that size can commit
     const Fit& f = fit_[(size_t) band_];
-    const double var_x = f.sw > 0.0 ? (f.sw * f.sxx - f.sx * f.sx) / (f.sw * f.sw) : 0.0;
-    const bool fit_ready = f.n >= kFitMinN && var_x > kFitMinVarX;
+    double curve[kMaxT + 1], c0 = 0.0, c1 = 0.0;
+    bool fit_ready = false;
+    const bool has_curve = fit_curve(band_, curve, c0, c1, nullptr, &fit_ready);
+    const auto r_ms = [&](int r) { return has_curve ? curve[std::clamp(r, 1, kMaxT)] : cost_ms(r); };
     const bool use_dink = fit_ready && f.ew_ms > 0.0 && f.ew_tok > 0.0;
     const double lam = use_dink ? f.ew_tok / f.ew_ms : 0.0;
     std::vector<int> order;
     double tok = fixed_tokens + n;
-    double best_v = use_dink ? (tok - lam * row_ms(base)) : (tok / row_ms(base));
+    double best_v = use_dink ? (tok - lam * r_ms(base)) : (tok / r_ms(base));
     int best_r = base;
     for (int r = base; r < max_rows;) {
         int bi = -1;
@@ -253,12 +307,12 @@ void DraftPolicy::plan(const double* const* q, const int* len, const int* cap, i
         ++at[(size_t) bi];
         tok += bq;
         ++r;
-        const double v = use_dink ? (tok - lam * row_ms(r)) : (tok / row_ms(r));
+        const double v = use_dink ? (tok - lam * r_ms(r)) : (tok / r_ms(r));
         if (v > best_v) best_v = v, best_r = r;
     }
     const int planned = best_r - base;
     for (int j = 0; j < planned; ++j) ++rows[order[(size_t) j]];
-    // While the affine slope is not yet identifiable (too few observations or low spread in rows), add one
+    // While the cost curve is not yet identifiable (too few observations or low spread in rows), add one
     // confident draft beyond the plan so the fit observes larger window sizes without per-bucket blacklisting.
     if (!fit_ready && planned < (int) order.size()) {
         const int i = order[(size_t) planned];
@@ -276,29 +330,36 @@ void DraftPolicy::observe_cost(int rows, double ms, double committed) {
     rows = std::clamp(rows, 1, kMaxT);
     rounds_ += 1.0;
     if (!std::isfinite(ms) || !(ms > 0.0)) return;
-    // Smooth per-band affine fit c0 + c1*(rows - 1) with cold-burst clamping;
-    // mean-centered leverage damping attenuates rare T=16 lookup spikes without starving --parallel.
+    // Smooth per-band convex-or-linear cost fit with cold-burst clamping; thresholded tail damping attenuates
+    // extreme T=16 lookup jumps while keeping normal DSpark window spreads (dx <= 4) unweighted.
     Fit& f = fit_[(size_t) band_];
     const double x = (double) (rows - 1);
+    const bool has_mean = f.n >= 1.0 && f.sw > 0.0;
+    const double mx = has_mean ? f.sx / f.sw : x;
+    const double my = has_mean ? f.sy / f.sw : 0.0;
     const double pred = f.n >= 4.0 ? row_ms(rows) : 0.0;
     double ms_fit = ms;
     double wf = 1.0;
-    if (pred > 0.0 && ms > kFitSpike * pred) {
+    if (pred > 0.0 && ms > kFitSpike * pred && !(x <= mx && ms <= my)) {
         ms_fit = kFitSpike * pred;
         wf = kOutlierW;
     }
-    const double dx = f.n >= 1.0 && f.sw > 0.0 ? std::max(0.0, x - f.sx / f.sw) : 0.0;
-    const double w_lev = wf / (1.0 + 0.20 * dx * dx);
-    f.n   = kFitDecay * f.n   + wf;
-    f.sw  = kFitDecay * f.sw  + w_lev;
-    f.sx  = kFitDecay * f.sx  + w_lev * x;
-    f.sxx = kFitDecay * f.sxx + w_lev * x * x;
-    f.sy  = kFitDecay * f.sy  + w_lev * ms_fit;
-    f.sxy = kFitDecay * f.sxy + w_lev * x * ms_fit;
+    const double dx = has_mean ? std::max(0.0, x - mx) : 0.0;
+    const double dx_far = std::max(0.0, dx - 4.0);
+    const double w_lev = wf / (1.0 + 0.50 * dx_far * dx_far);
+    const double x2 = x * x, x3 = x2 * x, x4 = x2 * x2;
+    f.n     = kFitDecay * f.n     + wf;
+    f.sw    = kFitDecay * f.sw    + w_lev;
+    f.sx    = kFitDecay * f.sx    + w_lev * x;
+    f.sxx   = kFitDecay * f.sxx   + w_lev * x2;
+    f.sxxx  = kFitDecay * f.sxxx  + w_lev * x3;
+    f.sxxxx = kFitDecay * f.sxxxx + w_lev * x4;
+    f.sy    = kFitDecay * f.sy    + w_lev * ms_fit;
+    f.sxy   = kFitDecay * f.sxy   + w_lev * x * ms_fit;
+    f.sxxy  = kFitDecay * f.sxxy  + w_lev * x2 * ms_fit;
     if (std::isfinite(committed) && committed > 0.0) {
-        const double ms_lam = pred > 0.0 ? std::min(ms, kLamSpike * pred) : ms;
-        f.ew_tok = kLamDecay * f.ew_tok + committed;
-        f.ew_ms  = kLamDecay * f.ew_ms  + ms_lam;
+        f.ew_tok = kLamDecay * f.ew_tok + wf * committed;
+        f.ew_ms  = kLamDecay * f.ew_ms  + wf * ms_fit;
     }
     // Also maintain raw per-size EMA for cost_text() diagnostics.
     double& c = cost_[(size_t) band_][rows];
@@ -338,12 +399,18 @@ std::string DraftPolicy::cost_text() const {
                 row += b;
             }
         if (row.empty()) continue;
-        double c0 = 0.0, c1 = 0.0;
-        if (fit_params(k, c0, c1)) {
-            char fb[96];
+        double curve[kMaxT + 1], c0 = 0.0, c1 = 0.0, qd = 0.0;
+        if (fit_curve(k, curve, c0, c1, &qd)) {
+            char fb[128];
             const Fit& f = fit_[(size_t) k];
-            if (f.ew_ms > 0.0)
+            const bool has_q = qd >= 0.005;
+            if (f.ew_ms > 0.0 && has_q)
+                std::snprintf(fb, sizeof fb, " [fit %.1f+%.1f*(T-1) q=%.2f lam=%.1f/s]", c0, c1, qd,
+                              1000.0 * f.ew_tok / f.ew_ms);
+            else if (f.ew_ms > 0.0)
                 std::snprintf(fb, sizeof fb, " [fit %.1f+%.1f*(T-1) lam=%.1f/s]", c0, c1, 1000.0 * f.ew_tok / f.ew_ms);
+            else if (has_q)
+                std::snprintf(fb, sizeof fb, " [fit %.1f+%.1f*(T-1) q=%.2f]", c0, c1, qd);
             else
                 std::snprintf(fb, sizeof fb, " [fit %.1f+%.1f*(T-1)]", c0, c1);
             row += fb;

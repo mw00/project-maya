@@ -172,6 +172,86 @@ int main() {
         p3.plan(qs3, lens3, caps3, 3, 16, 0, 0.0, out3);
         check(out3[0] == 4 && out3[1] == 2 && out3[2] == 2, "par3 (T=9..15) + inf/NaN: converges cleanly and ignores non-finite inputs");
     }
+    {
+        // Convex VRAM+CPU curve: shallow T=1..3 (VRAM hits), steep T=4..6 (CPU-lane misses).
+        // Quadratic fit + thresholded dx_far must keep T=4 (cutoff ~0.72) and cut T=5 (cutoff ~1.00).
+        DraftPolicy p(16);
+        const double cvx[7] = {0.0, 10.0, 11.0, 12.0, 16.0, 24.0, 34.0};
+        for (int i = 0; i < 20; ++i)
+            for (int t = 1; t <= 6; ++t) p.observe_cost(t, cvx[t], 1.0 + 0.7 * (t - 1));
+        const double q[5] = {0.92, 0.85, 0.80, 0.72, 0.50};
+        check(p.window(q, 5, 6) == 4, "convex VRAM+CPU curve: keeps T=4 and cuts steep T=5..6 CPU-lane cliff");
+        const double q_hi[5] = {0.96, 0.95, 0.94, 0.93, 0.50};
+        check(p.window(q_hi, 5, 6) == 4, "convex VRAM+CPU curve: unweighted dx<=4 keeps T=5 cutoff above 0.93");
+    }
+    {
+        // Stochastic 2.33x CPU-lane misses (> kFitSpike=1.5): unified (wf, ms_fit) in ew_tok/ew_ms removes double bias.
+        DraftPolicy p(16);
+        for (int i = 0; i < 80; ++i) {
+            const int t = 2 + (i % 4);   // T=2..5
+            const double base = 10.0 + 2.0 * (t - 1);
+            const bool miss = ((i / 4) % 4) == 0;   // 25% 2.33x spikes uniformly across all T=2..5
+            p.observe_cost(t, miss ? 2.33 * base : base, 1.0 + 0.75 * (t - 1));
+        }
+        // Consistent lam*c1 ~ 0.39 (vs ~0.32 under unweighted ew_ms): draft at 0.35 must be cut, 0.65 kept.
+        const double q[4] = {0.95, 0.85, 0.65, 0.35};
+        check(p.window(q, 4, 6) == 4, "stochastic 2.33x misses: consistent lam/c1 avoids double-biased over-extension");
+    }
+    {
+        // Convex --parallel 4 curve (T=4: 35, T=8: 55, T=12: 95, T=16: 155): local slope > my/mx must not be flattened.
+        DraftPolicy p(16);
+        for (int i = 0; i < 25; ++i) {
+            p.observe_cost(4, 35.0, 4.0);
+            p.observe_cost(8, 55.0, 7.2);
+            p.observe_cost(12, 95.0, 9.6);
+            p.observe_cost(16, 155.0, 11.2);
+        }
+        const double q4[4] = {0.92, 0.80, 0.65, 0.50};
+        const double* qs4[4] = {q4, q4, q4, q4};
+        const int lens4[4] = {4, 4, 4, 4}, caps4[4] = {6, 6, 6, 6};
+        int out4[4] = {1, 1, 1, 1};
+        p.plan(qs4, lens4, caps4, 4, 16, 0, 0.0, out4);
+        const int sum4 = out4[0] + out4[1] + out4[2] + out4[3];
+        check(sum4 <= 10 && sum4 >= 8, "convex --parallel 4 curve: tightens window well below linear over-extension");
+    }
+    {
+        // Mildly concave curve must keep strictly non-negative curvature (d >= 0 KKT) with no 0-ms right-tail plateau.
+        DraftPolicy p(16);
+        const double cc[7] = {0.0, 20.0, 38.0, 52.0, 62.0, 68.0, 70.0};
+        for (int i = 0; i < 20; ++i)
+            for (int t = 1; t <= 6; ++t) p.observe_cost(t, cc[t], 1.0 + 0.7 * (t - 1));
+        const double q_tail[12] = {0.95, 0.90, 0.85, 0.80, 0.75, 0.70, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15};
+        check(p.window(q_tail, 12, 16) <= 7, "concave curve: d>=0 KKT prevents 0-ms extrapolation plateau past T=6");
+    }
+    {
+        // Closed-loop cold start on high-confidence convex drafts (hitting T=4..6 before fit_ready) followed by
+        // medium-confidence prose: left-tail spike guard !(x <= mx && ms <= my) prevents clamping normal T=2..3
+        // observations into a T=1 collapse.
+        DraftPolicy p(16);
+        const double cvx[7] = {0.0, 10.0, 11.0, 12.0, 16.0, 24.0, 34.0};
+        const double q0[5] = {0.97, 0.95, 0.93, 0.90, 0.85};
+        const double q1[5] = {0.95, 0.92, 0.88, 0.30, 0.10};
+        for (int r = 0; r < 100; ++r) {
+            const double* q = (r % 2 == 0) ? q0 : q1;
+            const int t = p.window(q, 5, 6);
+            double tok = 1.0;
+            for (int i = 0; i < t - 1; ++i) tok += q[i];
+            p.observe_cost(t, cvx[t], tok);
+        }
+        const double qp[5] = {0.95, 0.90, 0.85, 0.30, 0.10};
+        int last_t = 0;
+        for (int r = 0; r < 20; ++r) {
+            const int t = p.window(qp, 5, 6);
+            double tok = 1.0;
+            for (int i = 0; i < t - 1; ++i) tok += qp[i];
+            p.observe_cost(t, cvx[t], tok);
+            last_t = t;
+        }
+        const int wp = p.window(qp, 5, 6);
+        const int w0 = p.window(q0, 5, 6);
+        check(last_t >= 3 && last_t <= 4 && wp >= 3 && wp <= 4 && w0 >= 3 && w0 <= 4,
+              "closed-loop cold-start convex: recovers cleanly without left-tail spike-clamp collapse");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }
