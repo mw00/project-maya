@@ -21875,7 +21875,7 @@ class cuda_backend final : public backend {
         const uint64_t idx_score_row_b = (uint64_t) ((n_ctx_ + 3u) & ~3u) * sizeof(float);
         mixed_batch_margin_config mixed_bcfg;
         mixed_bcfg.base_batch_max = kBatchMax;
-        mixed_bcfg.max_batch_max  = 2048;
+        mixed_bcfg.max_batch_max  = 4096;
 #if defined(MAYA_USE_HIP)
         const uint64_t idx_sel_row_b   = (uint64_t) topk_ * sizeof(int32_t);
         const uint64_t idx_pre_res_b   = (n_ctx_ > 0)
@@ -21892,7 +21892,7 @@ class cuda_backend final : public backend {
             mixed_bcfg.enabled           = true;
             mixed_bcfg.per_tok_bytes     = per_tok_f * sizeof(float);
             mixed_bcfg.idx_pre_res_bytes = idx_pre_res_b;
-            mixed_bcfg.target_batch_cap  = (int) std::min<int64_t>(2048, std::max<int64_t>(kBatchMax, (int64_t) opt.n_ubatch));
+            mixed_bcfg.target_batch_cap  = (int) std::min<int64_t>(4096, std::max<int64_t>(kBatchMax, (int64_t) opt.n_ubatch));
             if (const char * bm_env = std::getenv("MAYA_NC_BATCH_MAX")) {
                 mixed_bcfg.has_explicit_batch_max = true;
                 mixed_bcfg.explicit_batch_max     = std::atoi(bm_env);
@@ -24607,13 +24607,30 @@ class cuda_backend final : public backend {
                         const uint64_t up_ps = up_st / (uint64_t) l_nh;
                         const uint64_t dn_ps = dn_st / (uint64_t) l_nh;
                         for (int X = 0; X < l_nh; ++X) {
-                            l0.up_ram_parts[X] = alloc_aligned64((size_t) n_ram * (size_t) up_ps);
-                            l0.dn_ram_parts[X] = alloc_aligned64((size_t) n_ram * (size_t) dn_ps);
+                            const size_t ub_p = (size_t) n_ram * (size_t) up_ps;
+                            const size_t db_p = (size_t) n_ram * (size_t) dn_ps;
+                            l0.up_ram_parts[X] = alloc_aligned64(ub_p);
+                            l0.dn_ram_parts[X] = alloc_aligned64(db_p);
                             if (!l0.up_ram_parts[X] || !l0.dn_ram_parts[X]) {
                                 throw error("maya-nemochonk: MAYA_NC_TP_CPU=1 failed to allocate CPU-RAM expert buffer");
                             }
                             host_plain_allocs_.push_back(l0.up_ram_parts[X]);
                             host_plain_allocs_.push_back(l0.dn_ram_parts[X]);
+                            if (tp_cpu_ram_registered_) {
+                                const unsigned int reg_flags = cudaHostRegisterPortable | cudaHostRegisterReadOnly;
+                                if (cudaHostRegister(l0.up_ram_parts[X], ub_p, reg_flags) == cudaSuccess) {
+                                    tp_cpu_reg_ptrs_.push_back(l0.up_ram_parts[X]);
+                                } else {
+                                    cudaGetLastError();
+                                    tp_cpu_ram_registered_ = false;
+                                }
+                                if (tp_cpu_ram_registered_ && cudaHostRegister(l0.dn_ram_parts[X], db_p, reg_flags) == cudaSuccess) {
+                                    tp_cpu_reg_ptrs_.push_back(l0.dn_ram_parts[X]);
+                                } else if (tp_cpu_ram_registered_) {
+                                    cudaGetLastError();
+                                    tp_cpu_ram_registered_ = false;
+                                }
+                            }
                         }
                         std::function<void(int64_t, int64_t)> copy_fns[nc::kMaxNumaPools];
                         for (int X = 0; X < l_nh; ++X) {
@@ -24671,6 +24688,50 @@ class cuda_backend final : public backend {
                 tp_cpu_stop_ = false;
                 tp_cpu_busy_ = false;
                 tp_cpu_err_  = nullptr;
+                if (const char * sp = std::getenv("MAYA_NC_TP_CPU_STAGE_PCT"); sp && *sp) {
+                    tp_cpu_stage_pct_ = std::max(0, std::min(100, std::atoi(sp)));
+                }
+                if (const char * mt = std::getenv("MAYA_NC_TP_CPU_STAGE_MIN_T"); mt && *mt) {
+                    tp_cpu_stage_min_t_ = std::max(64, std::min(1024, std::atoi(mt)));
+                }
+                if (tp_cpu_stage_pct_ > 0 && tp_cpu_ram_registered_ && batch_max_ >= 128 && !moe_ils.empty()) {
+                    const LayerGpu & ls0 = layers_tp_[moe_ils[0]][0];
+                    const uint64_t s_up_st = ls0.up_stride;
+                    const uint64_t s_dn_st = ls0.dn_stride;
+                    const uint64_t bank_up_b = (uint64_t) kTpStageBatch * s_up_st;
+                    const uint64_t bank_dn_b = (uint64_t) kTpStageBatch * s_dn_st;
+                    const uint64_t bank_tot_b = bank_up_b + bank_dn_b;
+                    bool fits_all = (bank_tot_b > 0);
+                    for (int di = 0; di < tp_n_ && fits_all; ++di) {
+                        size_t fr = 0, tot = 0;
+                        cudaSetDevice(devs_[(size_t) di].runtime);
+                        cudaMemGetInfo(&fr, &tot);
+                        if ((uint64_t) fr < (uint64_t) kTpStageBanks * bank_tot_b + (96ull << 20)) {
+                            fits_all = false;
+                        }
+                    }
+                    if (fits_all) {
+                        const size_t pair_bytes = (size_t) batch_max_ * (size_t) k_ * sizeof(int32_t);
+                        for (int di = 0; di < tp_n_; ++di) {
+                            cudaSetDevice(devs_[(size_t) di].runtime);
+                            for (int b = 0; b < kTpStageBanks; ++b) {
+                                NCCK(cudaMalloc(&tp_cpu_stage_up_[di][b], (size_t) bank_up_b));
+                                NCCK(cudaMalloc(&tp_cpu_stage_dn_[di][b], (size_t) bank_dn_b));
+                                push_alloc(di, tp_cpu_stage_up_[di][b]);
+                                push_alloc(di, tp_cpu_stage_dn_[di][b]);
+                                NCCK(cudaEventCreateWithFlags(&tp_cpu_stage_ev_[di][b], cudaEventDisableTiming));
+                                tp_cpu_stage_pending_[di][b] = false;
+                            }
+                            NCCK(cudaHostAlloc(&tp_cpu_stage_pairs_[di], pair_bytes, cudaHostAllocDefault));
+                            host_pinned_allocs_.push_back(tp_cpu_stage_pairs_[di]);
+                        }
+                        tp_cpu_stage_ready_ = true;
+                        std::fprintf(stderr,
+                                     "maya-nemochonk: tp-cpu: %d-GPU zero-copy prefill staging ON (min_T=%d, stage_pct=%d%%, %d banks x %d experts/GPU, %.1f MiB/GPU)\n",
+                                     tp_n_, tp_cpu_stage_min_t_, tp_cpu_stage_pct_, kTpStageBanks, kTpStageBatch,
+                                     (double) ((uint64_t) kTpStageBanks * bank_tot_b) / (1024.0 * 1024.0));
+                    }
+                }
                 tp_cpu_worker_ = std::thread([this]() { tp_cpu_worker_fn(); });
                 std::fprintf(stderr, "maya-nemochonk: tp-cpu: %d GPUs TP; whole trunk experts: %llu VRAM / %llu RAM (CPU %dT/%dN, room=%d MiB)\n",
                              tp_n_, (unsigned long long) tp_cpu_vram_exps_, (unsigned long long) tp_cpu_ram_exps_,
@@ -28095,6 +28156,15 @@ class cuda_backend final : public backend {
         for (int b = 0; b < 2; ++b) {
             if (tp_cpu_ev_h2d_[b]) { cudaEventDestroy(tp_cpu_ev_h2d_[b]); tp_cpu_ev_h2d_[b] = nullptr; }
         }
+        for (int di = 0; di < kMaxTpDevs; ++di) {
+            for (int b = 0; b < kTpStageBanks; ++b) {
+                if (tp_cpu_stage_ev_[di][b]) { cudaEventDestroy(tp_cpu_stage_ev_[di][b]); tp_cpu_stage_ev_[di][b] = nullptr; }
+            }
+        }
+        for (void * rp : tp_cpu_reg_ptrs_) {
+            (void) cudaHostUnregister(rp);
+        }
+        tp_cpu_reg_ptrs_.clear();
         shutdown_ssd_prefetch();
         if (mixed_helper_ && !profile_path_.empty() && counters_.expert_lookups > 0 &&
             env_flag("MAYA_NC_PROFILE_READONLY") != 1) {
@@ -30086,6 +30156,19 @@ class cuda_backend final : public backend {
     bool tp_ = false;
     bool tp_cpu_ = false;
     int  tp_cpu_room_mib_ = 2560;
+    static constexpr int kTpStageBatch = 8;
+    static constexpr int kTpStageBanks = 3;
+    bool tp_cpu_ram_registered_ = true;
+    bool tp_cpu_stage_ready_ = false;
+    int  tp_cpu_stage_pct_ = 75;
+    int  tp_cpu_stage_min_t_ = 256;
+    std::vector<void *> tp_cpu_reg_ptrs_;
+    uint8_t *   tp_cpu_stage_up_[kMaxTpDevs][kTpStageBanks] = {};
+    uint8_t *   tp_cpu_stage_dn_[kMaxTpDevs][kTpStageBanks] = {};
+    cudaEvent_t tp_cpu_stage_ev_[kMaxTpDevs][kTpStageBanks] = {};
+    bool        tp_cpu_stage_pending_[kMaxTpDevs][kTpStageBanks] = {};
+    int32_t *   tp_cpu_stage_pairs_[kMaxTpDevs] = {};
+    std::vector<int32_t> tp_cpu_skip_owner_;
     uint64_t tp_cpu_vram_exps_ = 0;
     uint64_t tp_cpu_ram_exps_  = 0;
     int32_t * tp_cpu_ids_h_ = nullptr;
@@ -30150,7 +30233,7 @@ class cuda_backend final : public backend {
                     std::fill(tp_cpu_slot_of_.begin(), tp_cpu_slot_of_.end(), -1);
                     for (int p = 0; p < n_pairs; ++p) {
                         const int32_t e = tp_cpu_ids_h_[p];
-                        if (e < 0 || e >= (int32_t) n_exp_ || l0.tp_cpu_owner[(size_t) e] >= 0) { continue; }
+                        if (e < 0 || e >= (int32_t) n_exp_ || l0.tp_cpu_owner[(size_t) e] >= 0 || (!tp_cpu_skip_owner_.empty() && tp_cpu_skip_owner_[(size_t) e] >= 0)) { continue; }
                         if (tp_cpu_slot_of_[(size_t) e] < 0) {
                             tp_cpu_slot_of_[(size_t) e] = (int32_t) tp_cpu_uniq_e_.size();
                             tp_cpu_uniq_e_.push_back(e);
@@ -30161,7 +30244,7 @@ class cuda_backend final : public backend {
                         tp_cpu_cnt_.assign((size_t) n_u, 0);
                         for (int p = 0; p < n_pairs; ++p) {
                             const int32_t e = tp_cpu_ids_h_[p];
-                            if (e >= 0 && e < (int32_t) n_exp_ && tp_cpu_slot_of_[(size_t) e] >= 0) {
+                            if (e >= 0 && e < (int32_t) n_exp_ && (tp_cpu_skip_owner_.empty() || tp_cpu_skip_owner_[(size_t) e] < 0) && tp_cpu_slot_of_[(size_t) e] >= 0) {
                                 ++tp_cpu_cnt_[(size_t) tp_cpu_slot_of_[(size_t) e]];
                             }
                         }
@@ -30173,7 +30256,7 @@ class cuda_backend final : public backend {
                         tp_cpu_sorted_pairs_.resize((size_t) total_sel);
                         for (int p = 0; p < n_pairs; ++p) {
                             const int32_t e = tp_cpu_ids_h_[p];
-                            if (e >= 0 && e < (int32_t) n_exp_ && tp_cpu_slot_of_[(size_t) e] >= 0) {
+                            if (e >= 0 && e < (int32_t) n_exp_ && (tp_cpu_skip_owner_.empty() || tp_cpu_skip_owner_[(size_t) e] < 0) && tp_cpu_slot_of_[(size_t) e] >= 0) {
                                 const int u = tp_cpu_slot_of_[(size_t) e];
                                 tp_cpu_sorted_pairs_[(size_t) tp_cpu_cur_[(size_t) u]++] = p;
                             }

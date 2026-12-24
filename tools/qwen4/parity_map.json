@@ -2597,7 +2597,9 @@
    "feature": "NemoChonk multi-dGPU tensor parallel with whole VRAM experts and NUMA CPU-RAM overflow (MAYA_NC_TP_CPU)",
    "covers": [
     "setting:MAYA_NC_TP_CPU",
-    "setting:MAYA_NC_TP_CPU_ROOM_MIB"
+    "setting:MAYA_NC_TP_CPU_ROOM_MIB",
+    "setting:MAYA_NC_TP_CPU_STAGE_PCT",
+    "setting:MAYA_NC_TP_CPU_STAGE_MIN_T"
    ],
    "status": "n/a: maya-nemochonk's own opt-in multi-dGPU TP + CPU offload path"
   }
