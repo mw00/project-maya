@@ -24408,7 +24408,7 @@ class cuda_backend final : public backend {
                 }
             }
 
-#if !defined(MAYA_USE_SYCL)
+#if 1  // (rhelper lead handshake compiled for SYCL too: remote helper over shared memory works there)
             // Cross-vendor CUDA/HIP POSIX SHM remote helper handshake (before RAM/SSD planning so Lead
             // avoids duplicating Helper-owned experts into host RAM).
             std::vector<uint32_t> layer_rh_cnt(n_layer_, 0);
