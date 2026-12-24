@@ -2837,6 +2837,12 @@ class OutputParser:
         # and announce a second, disallowed name before the server sees the complete call.
         if self.nc_names and self.state == "content" and delta != THINK_AGAIN:
             self.nc_body.append(delta)
+            # Responses in single-tool mode stops as soon as the first object is complete.
+            if self.single_tool and "}" in delta:
+                calls = self._nc_calls()
+                if calls:
+                    self.finished = True
+                    return calls
             return []
         if self.dsml is not None:
             if self.state == "reasoning" and isinstance(self.dsml, DsmlRewriter):
@@ -3096,7 +3102,7 @@ class OutputParser:
         calls = []
         decoder = json.JSONDecoder()
         while text:
-            if not text.startswith(NC_CALL) or (calls and self.single_tool):
+            if not text.startswith(NC_CALL):
                 return []
             name, marker, tail = text[len(NC_CALL):].partition(NC_ARGS)
             if not marker or name not in self.nc_names:
@@ -3110,6 +3116,8 @@ class OutputParser:
             except (ValueError, RecursionError):
                 return []
             calls.append(Event("tool_call", call=ToolCall(name, args)))
+            if self.single_tool:
+                break
             text = tail[end:].lstrip()
         return calls
 

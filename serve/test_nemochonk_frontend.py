@@ -149,9 +149,14 @@ class TestNemoChonkFrontend(unittest.TestCase):
             with self.assertRaises(EngineFault):
                 answer(bad)
         self.assertEqual(answer(good[:-1], False)[-1][1]["finish"], "length")
-        kw["parallel_tool_calls"] = False
-        with self.assertRaises(EngineFault):
-            answer(good + good)
+        second = opening + self.tok.encode('{"x": 8}')
+        calls = [e.call.arguments for k, e in answer(good + second) if k == "event" and e.kind == "tool_call"]
+        self.assertEqual(calls, [{"x": 7}, {"x": 8}])
+        parser = OutputParser(thinking=False, nemochonk=True, nc_names=["ping"], single_tool=True)
+        self.assertEqual(parser.feed('[TOOL_CALLS]ping[ARGS]{"x": {"y": 7}'), [])
+        first, = parser.feed('}[TOOL_CALLS]ping[ARGS]{"x": 8}')
+        self.assertEqual(first.call.arguments, {"x": {"y": 7}})
+        self.assertEqual(parser.finish(), [])
         for options in ({"reasoning_effort": "none"}, {"chat_template_kwargs": {"enable_thinking": False}},
                         {"limit": 4}):
             self.assertEqual(prepare(**options)[-1]["_prefill"], "[TOOL_CALLS]ping[ARGS]")

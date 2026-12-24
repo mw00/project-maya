@@ -6218,10 +6218,6 @@ class Service:
         responses = (sampling or {}).get("_responses") is True
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
         nc_names = (sampling or {}).get("_nc_names")
-        if nc_names:
-            choice = sampling.get("tool_choice")
-            single_tool = sampling.get("parallel_tool_calls") is False or (
-                isinstance(choice, dict) and choice.get("disable_parallel_tool_use") is True)
         glm = getattr(self.template, "glm_effort", False) or getattr(self.template, "glm_dsa", False)
         reject_tool_protocol = glm and (sampling or {}).get("_api") in ("openai", "web")
         def new_parser(in_thinking=None, note=False):
@@ -6831,7 +6827,7 @@ class Service:
                     if nc_names:
                         final = parser.finish()
                         if finish == "stop" and not cancel.is_set():
-                            if not final:
+                            if not final and not called:
                                 raise EngineFault("NemoChonk did not complete a valid call matching tool_choice")
                             for ev in final:
                                 yield "event", ev

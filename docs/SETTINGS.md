@@ -3474,7 +3474,7 @@ those already take the two-pass path.
 
 Rebuild `maya-nemochonk` for the one-pass path. The server keeps the call prefill on older engines, with thinking
 disabled or when the output limit is too small for both steps. Reasoning streams as usual. Forced calls are sent
-only after the server checks their names, count and JSON arguments. A truncated call ends at the token limit.
+only after the server checks their names and JSON arguments. A truncated call ends at the token limit.
 Invalid output at EOS produces an engine error (HTTP 422 or a stream error).
 
 ## NemoChonk Nano: session parking (`MAYA_NC_SLOT_KEEP`)
