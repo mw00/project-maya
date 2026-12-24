@@ -32,6 +32,7 @@ static void part_close(sock_t s) { ::close(s); }
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 
@@ -76,13 +77,58 @@ Conn::~Conn() {
 }
 
 void Conn::close() {
+    if (fd_ >= 0 && !stream_) {
 #if defined(_WIN32)
-    if (fd_ >= 0) shutdown((sock_t) fd_, SD_BOTH);
+        shutdown((sock_t) fd_, SD_BOTH);
 #else
-    if (fd_ >= 0) shutdown((sock_t) fd_, SHUT_RDWR);
+        shutdown((sock_t) fd_, SHUT_RDWR);
 #endif
+    }
     if (fd_ >= 0) part_close((sock_t) fd_);
     fd_ = -1;
+    stream_ = false;
+    timeout_ms_ = 0;
+}
+
+bool Conn::connect_device(const std::string& path, std::string& err) {
+#if defined(_WIN32)
+    (void) path;
+    err = "USB4 streams (/dev/tbstreamN): Linux only";
+    return false;
+#else
+    close();
+    const int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        err = "cannot open USB4 stream " + path + " (" + std::strerror(errno) + ")";
+        return false;
+    }
+    fd_ = (long long) fd;
+    stream_ = true;
+    peer_ = "usb4:" + path;
+    return true;
+#endif
+}
+
+bool Conn::wait_ready(short events, int& left_ms) {
+#if defined(_WIN32)
+    (void) events;
+    (void) left_ms;
+    return false;
+#else
+    if (left_ms <= 0) return false;
+    pollfd p{};
+    p.fd = (int) fd_;
+    p.events = events;
+    const int r = ::poll(&p, 1, left_ms);
+    if (r > 0) return true;
+    if (r == 0) {
+        left_ms = 0;
+        return false;
+    }
+    if (errno == EINTR) return true;
+    left_ms = 0;
+    return false;
+#endif
 }
 
 bool Conn::connect(const std::string& host, int port, int timeout_ms, std::string& err) {
@@ -194,7 +240,8 @@ bool Conn::accept(std::string& err) {
 }
 
 void Conn::set_timeout(int ms) {
-    if (fd_ < 0) return;
+    timeout_ms_ = std::max(0, ms);
+    if (fd_ < 0 || stream_) return;
 #if defined(_WIN32)
     DWORD t = (DWORD) ms;
     setsockopt((sock_t) fd_, SOL_SOCKET, SO_RCVTIMEO, (const char*) &t, sizeof t);
@@ -208,12 +255,41 @@ void Conn::set_timeout(int ms) {
 
 bool Conn::send_all(const void* p, size_t n) {
     const char* c = (const char*) p;
+#if !defined(_WIN32)
+    const auto deadline = timeout_ms_ > 0
+                               ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms_)
+                               : std::chrono::steady_clock::time_point{};
+#endif
     while (n > 0) {
-        const int k = (int) std::min<size_t>(n, (size_t) 1 << 24);
-#if defined(MSG_NOSIGNAL)
-        const int r = (int) ::send((sock_t) fd_, c, k, MSG_NOSIGNAL);   // (a peer gone: an error here, no SIGPIPE)
-#else
+        const int k = (int) std::min<size_t>(n, stream_ ? (size_t) 16384 : (size_t) 1 << 24);
+#if !defined(_WIN32)
+        if (stream_ && timeout_ms_ > 0) {
+            int left = (int) std::chrono::duration_cast<std::chrono::milliseconds>(
+                           deadline - std::chrono::steady_clock::now()).count();
+            if (!wait_ready(POLLOUT, left) && left <= 0) {
+                err_ = "send timed out";
+                close();
+                return false;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                err_ = "send timed out";
+                close();
+                return false;
+            }
+        }
+#endif
+#if defined(_WIN32)
         const int r = (int) ::send((sock_t) fd_, c, k, 0);
+#else
+        const long long r = stream_ ? (long long) ::write((sock_t) fd_, c, (size_t) k)
+                                    :
+#if defined(MSG_NOSIGNAL)
+                                      (long long) ::send((sock_t) fd_, c, k, MSG_NOSIGNAL)
+#else
+                                      (long long) ::send((sock_t) fd_, c, k, 0)
+#endif
+            ;
+        if (r < 0 && errno == EINTR) continue;
 #endif
         if (r <= 0) {
             err_ = "send failed (" + std::to_string(part_errno()) + ")";
@@ -228,9 +304,36 @@ bool Conn::send_all(const void* p, size_t n) {
 
 bool Conn::recv_all(void* p, size_t n) {
     char* c = (char*) p;
+#if !defined(_WIN32)
+    const auto deadline = timeout_ms_ > 0
+                               ? std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms_)
+                               : std::chrono::steady_clock::time_point{};
+#endif
     while (n > 0) {
-        const int k = (int) std::min<size_t>(n, (size_t) 1 << 24);
+        const int k = (int) std::min<size_t>(n, stream_ ? (size_t) 1 << 20 : (size_t) 1 << 24);
+#if !defined(_WIN32)
+        if (stream_ && timeout_ms_ > 0) {
+            int left = (int) std::chrono::duration_cast<std::chrono::milliseconds>(
+                           deadline - std::chrono::steady_clock::now()).count();
+            if (!wait_ready(POLLIN, left) && left <= 0) {
+                err_ = "receive timed out";
+                close();
+                return false;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                err_ = "receive timed out";
+                close();
+                return false;
+            }
+        }
+#endif
+#if defined(_WIN32)
         const int r = (int) ::recv((sock_t) fd_, c, k, 0);
+#else
+        const long long r = stream_ ? (long long) ::read((sock_t) fd_, c, (size_t) k)
+                                    : (long long) ::recv((sock_t) fd_, c, k, 0);
+        if (r < 0 && errno == EINTR) continue;
+#endif
         if (r <= 0) {
             err_ = r == 0 ? "the link closed" : "receive failed or timed out (" + std::to_string(part_errno()) + ")";
             close();

@@ -1261,13 +1261,15 @@
   },
   {
    "id": "part-server",
-   "feature": "A networked part server: layers served by another PC (ds4 --remote-part, --part-from, --part-serve)",
+   "feature": "A networked part server: layers served by another PC (ds4 --remote-part, --part-from, --part-serve, --part-device)",
    "covers": [
     "flag:--remote-part",
     "flag:--part-from",
     "flag:--part-serve",
     "setting:MAYA_POOL_BIND",
-    "setting:MAYA_POOL_PEER"
+    "setting:MAYA_POOL_PEER",
+    "flag:--part-device",
+    "setting:--part-device"
    ],
    "status": "planned: GPU backend (G12), 3A (Mixed vendors: a networked part server); D3 lets it follow the merge as \"not yet\"",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",

@@ -12,15 +12,15 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 
 | | maya | ds4 | mm3 | hy4 | ik2 | ling | distinct |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| flags (this tool) | 129 | 56 | 57 | 54 | 24 | 63 | 270 |
+| flags (this tool) | 129 | 57 | 57 | 54 | 24 | 63 | 271 |
 | flags (plan 3C) | 129 | 54 | 57 | 48 | 24 | 63 | 264 |
 | INFO / STAT keys | 46 | 84 | 39 | 42 | 42 | 48 | 139 |
 | GEN keys | 24 | 30 | 18 | 14 | 16 | 18 | 42 |
 
-- ds4: 56 flags here, 54 in the plan.
+- ds4: 57 flags here, 54 in the plan.
 - hy4: 54 flags here, 48 in the plan.
-- distinct flags: 270 here, 264 in the plan.
-- docs/SETTINGS.md: 843 rows of its setting tables name a setting (ds4 276, hy4 129, ik2 83, ling 1, maya 241, mm3 45, shared 68); 1 more names none and is not an item (`Models page: Refusal ablation`). 734 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (734).
+- distinct flags: 271 here, 264 in the plan.
+- docs/SETTINGS.md: 845 rows of its setting tables name a setting (ds4 278, hy4 129, ik2 83, ling 1, maya 241, mm3 45, shared 68); 1 more names none and is not an item (`Models page: Refusal ablation`). 734 of the rows name an environment variable, 100 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (734).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 178, serve/server.py 21, serve/models.py 60.
 
 Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
@@ -104,7 +104,7 @@ Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
 | `numa` | NUMA placement of the CPU lane and its memory | maya, ds4, ik2 | partial: the OS layer reads the host's NUMA nodes, CPU groups and affinity and is tested (tests/qwen4moe/test_os.cpp test_numa / test_groups / test_affinity); nothing places the CPU lane or its memory yet - the layer is not linked into the engine: GPU backend (G12), 3A (NUMA placement) | `file:src/qwen4moe/q4_os.h` | `tests/qwen4moe/test_os.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
 | `other-drafters` | Drafters with their own trained weights: DFlash / DFlash2 (maya), DSpark (ds4, mm3), DFly2 (hy4), ik2's drafter | maya, ds4, mm3, hy4, ik2, ling | n/a: each needs drafter weights trained for its model and none exists for Qwen4 (3A); maya-qwen4moe has the drafting rounds, the DP line's ds_* source and the layer tap (backend::tap_layers / tap_read, on the CPU backend) so that one can be added; INFO dspark, dflash, dfly2 are never written (PROTOCOL.md 8.1); --dflash is taken and ignored (a Models-page config) | - | - | - | - | - | - | - |
 | `parallel` | Several conversations at once (--parallel N, READY multi=, GEN rid=); batched rows per part; the server's MAYA_PAR_MAX; maya.py's parallel checks; INFO / STAT active, parallel | maya, ds4, mm3, hy4, ik2, ling | planned: GPU backend (G12), 3A (--parallel, several requests at once; batched rows per part) and 3B (maya.py: parallel); --parallel N is accepted today and runs one conversation (a NOTE says so) | `--parallel` | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
-| `part-server` | A networked part server: layers served by another PC (ds4 --remote-part, --part-from, --part-serve) | ds4 | planned: GPU backend (G12), 3A (Mixed vendors: a networked part server); D3 lets it follow the merge as "not yet" | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
+| `part-server` | A networked part server: layers served by another PC (ds4 --remote-part, --part-from, --part-serve, --part-device) | ds4 | planned: GPU backend (G12), 3A (Mixed vendors: a networked part server); D3 lets it follow the merge as "not yet" | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
 | `pcie-cpu-split` | The PCIe/CPU split: the share of a missed expert's work the CPU takes, reported (INFO pcie_frac, pcie_share, cpu_experts) and tunable per request | maya, ds4, mm3, ling | planned: GPU backend (G12), 3A (The PCIe/CPU split reported, INFO pcie_frac, and tunable per request) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
 | `ple-ab` | maya's A/B arms and fault injection for its PLE reads | maya | n/a: maya's debug switches (an A/B arm, a fault injection, an ablation) | - | - | - | - | - | - | - |
 | `ple-table` | A large per-token table read lazily from the SSD / mmap with a row cache and read-ahead: Qwen4's PLE table (maya --ple-gguf, --ple-io, --ple-row-cache, --ple-inflight); ds4's and hy4's Engram tables are the same kind of table | maya, ds4, hy4 | partial: the PLE (n-gram) table is read from the model's file set - the mapped GGUF, its own file found beside the model or one of its parts - and gives the same logits bit for bit (src/qwen4moe/q4_model.cpp, tests/qwen4moe/test_files.cpp find / good); a lazy row cache with read-ahead over the SSD (--ple-io, --ple-row-cache, --ple-inflight) is GPU backend (G12), 3A | `file:src/qwen4moe/q4_model.cpp` | `tests/qwen4moe/test_files.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
@@ -673,10 +673,10 @@ Several conversations at once (--parallel N, READY multi=, GEN rid=); batched ro
 
 ### part-server
 
-A networked part server: layers served by another PC (ds4 --remote-part, --part-from, --part-serve)
+A networked part server: layers served by another PC (ds4 --remote-part, --part-from, --part-serve, --part-device)
 
-- Flags: `--part-from` (ds4), `--part-serve` (ds4), `--remote-part` (ds4)
-- docs/SETTINGS.md: 2 rows: `MAYA_POOL_BIND`, `MAYA_POOL_PEER`
+- Flags: `--part-device` (ds4), `--part-from` (ds4), `--part-serve` (ds4), `--remote-part` (ds4)
+- docs/SETTINGS.md: 4 rows: `--part-device`, `--remote-part`, `MAYA_POOL_BIND`, `MAYA_POOL_PEER`
 
 ### pcie-cpu-split
 
@@ -1121,6 +1121,7 @@ Windows: the pinned and commit caps reported (INFO gpu_commit_capped_gb, pagefil
 | `--pack` | maya, ds4, mm3, hy4 | model-pack |
 | `--pack-info` | ds4 | model-info |
 | `--parallel` | maya, ds4, mm3, ik2 | parallel |
+| `--part-device` | ds4 | part-server |
 | `--part-from` | ds4 | part-server |
 | `--part-serve` | ds4 | part-server |
 | `--parts-check` | ds4 | check-modes |
@@ -1767,6 +1768,8 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | --- | --- | --- |
 | `MAYA_POOL_BIND` | ds4 | part-server |
 | `MAYA_POOL_PEER` | ds4 | part-server |
+| `--remote-part` | ds4 | part-server |
+| `--part-device` | ds4 | part-server |
 
 #### DeepSeek: which way a prompt goes, and its buffers
 

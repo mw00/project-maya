@@ -796,6 +796,10 @@ context shares the memory beside the model among the N conversations.
   | --- | --- | --- |
   | `MAYA_DS4_PIPE` | off (0) | `1`: pipelined decode on a layer split, as above; the log says `pipelined decode (MAYA_DS4_PIPE)` when it first runs |
   | `MAYA_DS4_PIPE_MIN` | 4 | the requests running at once from which the rounds are pipelined (2 or more) |
+  | `MAYA_DS4_PIPE_SPEC` | off (0) | with `MAYA_DS4_PIPE=1` on a remote part (`--remote-part`): also pipeline the group's speculative verify windows over the part (needs DSpark on the part; the part drafts the next round while the front runs the other group's layers). On two Strix Halo nodes over USB4 (DeepSeek-V4.1-Flash-1214 Maya-XS, 1M context, `--parallel 8`), `--bench`: decode 36.5 tok/s, prefill 495 / 672 tok/s at 2K / 8K |
+  | `MAYA_DS4_PIPE_TRACE` | off (0) | `1`: print a stderr line every 64 pipelined replies with the put/wait times and rows (`maya ds4 pipe spec trace: ...`) |
+  | `MAYA_DS4_PIPE_DRAFT_POLICY` | off (0) | `1`: with `MAYA_DS4_PIPE_SPEC`, plan a group's draft windows together through the draft-cost policy (as the sync `--parallel` path does with `MAYA_DS4_DRAFT_COST`) |
+  | `MAYA_DS4_PIPE_DRAFT_SINGLE` | off (0) | `1` (part side): draft a pipelined speculative group's conversations one at a time instead of one multi-draft pass |
 - **What it gains:** real questions through the server, against the same questions one after another (each alone,
   with the DSpark drafter): x1.57 tokens a second in all for two at once and x1.26 for four on a V100 32 GB with most
   of Maya-XS's experts in RAM. Each conversation brings its own experts, so where VRAM holds only part of them they
@@ -1101,11 +1105,17 @@ that. It applies to prompts of ~3,700 new tokens or more, on one GPU (several GP
 
 With `--mixed-gpus split` both engines run on the same PC. The launcher keeps their TCP link on `127.0.0.1`.
 For a split across PCs, set both addresses on the engine running `--part-serve`, or leave both unset.
+On two Linux PCs joined by a USB4 cable, the link can run over the native USB4 stream devices instead of TCP:
+the part starts with `--part-serve` omitted and `--part-device /dev/tbstreamN`, the front with
+`--remote-part usb4:/dev/tbstreamN` (the paired stream device on each PC). Both sides need the same `--parallel N`
+for several conversations; the stream writes are chunked at 16 KiB.
 
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_POOL_BIND` | all IPv4 interfaces | Local IPv4 address to listen on, e.g. `192.0.2.2`. The front connects to this address with `--remote-part`. |
 | `MAYA_POOL_PEER` | any front | Source IPv4 address of the front as seen by the part, e.g. `192.0.2.1`. The part closes other connections and keeps listening. |
+| `--remote-part usb4:/dev/tbstreamN` (maya-ds4) | TCP `host:port` | Front side of a USB4 stream link: open `/dev/tbstreamN` (Linux only; the USB4 stream pair replaces the TCP connection, so `MAYA_POOL_BIND`/`MAYA_POOL_PEER` do not apply) |
+| `--part-device /dev/tbstreamN` (maya-ds4) | unset (TCP `--part-serve`) | Part side of a USB4 stream link: serve the part's layers over `/dev/tbstreamN` instead of listening on a TCP port; needs `--part-from` |
 
 Use numeric addresses, not host names, `0.0.0.0` or `255.255.255.255`. An incomplete or invalid pair stops the
 listener from starting. The address check neither authenticates the front nor encrypts the link; use a trusted network.
