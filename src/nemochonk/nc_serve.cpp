@@ -1511,6 +1511,8 @@ struct serve_session::impl {
         prompt_plan                             plan;        // its pieces (a picture's rows among the text's tokens)
         bool             cvec_on = false, ablate_on = false;  // its request's steering (the single path's rule)
         int32_t          pending = -1;      // the token written, not yet appended (the batched step)
+        int64_t          ride_left = 0;     // MAYA_NC_FOLLOWUP_BATCH: the prompt's tokens that still ride in batched
+                                            // steps (pending is the next of them, not a written token)
         bool             fresh   = false;   // logits holds the row to pick from
         std::vector<int32_t>          live;  // the decoder's provisional inputs, separate from the committed prefix
         draft_policy                  policy;
@@ -2723,6 +2725,7 @@ struct serve_session::impl {
         s.ph         = mslot::ph::free;
         s.rid        = -1;
         s.pending    = -1;
+        s.ride_left  = 0;
         s.prepared   = false;
         s.fresh      = false;
         s.used       = ++use_clock;
@@ -2732,6 +2735,10 @@ struct serve_session::impl {
     void slot_error(mslot & s, const std::string & what) {
         if (s.rid < 0) {
             return;
+        }
+        if (s.ride_left > 0) {  // MAYA_NC_FOLLOWUP_BATCH: its prompt was still being read
+            s.ride_left = 0;
+            s.ph        = mslot::ph::prompt;
         }
         if (s.ph != mslot::ph::decode) {
             s.prompt_ms = ms_between(s.t0, clk::now());
@@ -2903,6 +2910,98 @@ struct serve_session::impl {
         return true;
     }
 
+    // --- MAYA_NC_FOLLOWUP_BATCH=N (default off): a short follow-up rides in the batched steps ---------------------
+    // A prompt that goes on from its conversation's state with at most N new tokens (a turn's closing token, the
+    // answer's start after the reasoning) was read by a prompt pass of its own while every decoding conversation
+    // waited. With the setting, and while another conversation decodes, its new tokens are appended as plain rows of
+    // the batched decode steps instead, one a step: the conversation is put in the decode phase with the prompt's
+    // next token as its held token, the round builders take it for a written one, and plain_done() below tells them
+    // apart. The last row's logits are the row the first token is picked from, as the prompt pass's were. The rows
+    // are the ones a decode step makes of the same tokens (a written token re-read as a prompt gives the same
+    // sequence); against the prompt pass only the order of floating-point sums differs.
+    // A restore point the prompt's plan has among them is taken when its token is in, as the prompt pass takes it.
+    // Not taken (the prompt pass as before): no conversation decodes, the sequence is empty, the tokens are not
+    // plain text at the sequence's next positions (a picture's rows, positions of their own), or the share anchor
+    // lies inside them.
+    bool ride_starts(mslot & s, const prompt_plan::piece & pc, int64_t total, int64_t off) {
+        if (opt.followup_batch <= 0 || s.off != 0 || s.reused <= 0 || total < 1 || total > opt.followup_batch ||
+            pc.tokens == nullptr || pc.pos != nullptr || pc.at + pc.n != (int64_t) s.r.ids.size() ||
+            off + total != (int64_t) s.r.ids.size() || (opt.prefix_share && s.anchor > off)) {
+            return false;
+        }
+        bool others = false;
+        for (auto & op : slots) {
+            others = others || (op.get() != &s && op->rid >= 0 && op->ph == mslot::ph::decode);
+        }
+        if (!others) {
+            return false;
+        }
+        s.ride_left = total;
+        s.pending   = s.r.ids[(size_t) off];
+        s.fresh     = false;
+        s.ph        = mslot::ph::decode;
+        s.t_dec     = clk::now();  // (set again when the last of them is in)
+        ++fu_rides;
+        return true;
+    }
+    uint64_t fu_rides = 0;
+    // its prompt's last tokens are still riding: its held token is the prompt's, no draft loop starts yet
+    static bool rides(const mslot & s) { return s.ride_left > 0; }
+
+    // A plain row of a batched step is in its sequence: a written token - or the next token of a riding prompt
+    // (above), and after its last one the conversation stands where prompt_step leaves it
+    void plain_done(mslot & s) {
+        if (s.ride_left <= 0) {
+            s.cv->written(s.pending);  // the token is in the sequence now
+            s.pending = -1;
+            s.fresh   = true;
+            return;
+        }
+        const int64_t off = s.reused + s.off;
+        std::vector<restore_point> snaps;  // the plan's point after this token (at most one)
+        for (int64_t q : s.snap_at) {
+            if (q == off + 1 && snaps.empty()) {
+                snaps.push_back(be.rp_take(s.cv->seq()));
+            }
+        }
+        s.cv->read(s.r.ids, off, 1, snaps, false);  // (not a prompt step: the state is no shareable one)
+        ++s.off;
+        --s.ride_left;
+        s.read      = s.off;
+        s.prompt_ms = ms_between(s.t0, clk::now());
+        emit(strf("PP %lld %lld %lld %s %s %lld\n", (long long) s.rid, (long long) (s.reused + s.off),
+                  (long long) s.n, num(s.prompt_ms, 1).c_str(),
+                  num(s.prompt_ms > 0.0 ? (double) s.off * 1000.0 / s.prompt_ms : 0.0, 1).c_str(),
+                  (long long) s.reused));
+        const halt h = halted_rid(s.rid);
+        if (h != halt::none) {
+            s.ride_left  = 0;
+            s.pending    = -1;
+            s.ph         = mslot::ph::prompt;  // (it ends as a prompt that was stopped: no decode time)
+            s.stopped_by = h;
+            s.finish     = "cancel";
+            slot_end(s);
+            return;
+        }
+        if (s.ride_left > 0) {
+            s.pending = s.r.ids[(size_t) (off + 1)];
+            return;
+        }
+        s.pending = -1;
+        s.t_dec   = clk::now();
+        if (s.logits.size() != n_vocab) {
+            throw error(strf("the backend gave %zu logits for a vocabulary of %u", s.logits.size(), n_vocab));
+        }
+        if (!finite_row_of(s.logits)) {
+            const int64_t n = s.n;
+            s.cv->drop();
+            throw error(strf("non-finite logits (NaN or infinity) after the prompt's %lld tokens: the "
+                             "conversation's state was dropped", (long long) n));
+        }
+        s.smp->accept(s.r.ids.data(), s.r.ids.size());
+        s.fresh = true;
+    }
+
     // One prompt step: the next chunk of ids, a PP line, and on the last one the row the first token is picked from.
     // chunk_cap > 0 caps this step's chunk below opt.prefill_chunk (budgeted scheduling); 0 is the legacy chunk.
     // Returns the prompt tokens appended this step (0 when the slot was halted before appending).
@@ -2914,6 +3013,7 @@ struct serve_session::impl {
             slot_end(s);
             return 0;
         }
+        const bool first = !s.prepared;
         if (!s.prepared) {
             // the steering setting the conversation is read with: a change starts it over (as in the single path)
             s.cv->set_steer((s.cvec_on ? 1u : 0u) | (s.ablate_on ? 2u : 0u));
@@ -2966,6 +3066,9 @@ struct serve_session::impl {
         }
         if (opt.prefix_share && s.anchor > off) {
             chunk = std::min<int64_t>(chunk, s.anchor - off);  // a step ends at the share anchor
+        }
+        if (first && ride_starts(s, *pc, total, off)) {
+            return 0;
         }
         append_options ao;
         ao.logits     = logits_mode::last;
@@ -3367,7 +3470,7 @@ struct serve_session::impl {
             if (s.rid < 0 || s.ph != mslot::ph::decode) {
                 continue;
             }
-            if (s.r.draft.on()) {
+            if (s.r.draft.on() && !rides(s)) {
                 bd_own_step(s, [&] {
                     s.stopped_by = halted_rid(s.rid);
                     if (s.stopped_by != halt::none || out_broken) {
@@ -3619,7 +3722,7 @@ struct serve_session::impl {
             if (bd || s.rid < 0 || s.ph != mslot::ph::decode) {
                 continue;
             }
-            if (batch_drafts && s.r.draft.on()) {
+            if (batch_drafts && s.r.draft.on() && !rides(s)) {
                 bool    take = false;
                 int32_t tok  = -1;
                 run_step(s, [&] { take = plain_draft_item(s, tok); });
@@ -3714,20 +3817,18 @@ struct serve_session::impl {
                         continue;
                     }
                     try {
-                        s.cv->written(s.pending);  // the token is in the sequence now
+                        plain_done(s);
                     } catch (const std::exception & e) {
                         slot_error(s, e.what());
                         continue;
                     }
-                    s.pending = -1;
-                    s.fresh   = true;
                 }
             }
         }
         const int32_t round_cap = any_prompt ? 2 : (n_active_draft >= 4 ? 3 : (n_active_draft >= 2 ? 4 : -1));
         for (auto & sp : slots) {
             mslot & s = *sp;
-            if (s.rid < 0 || s.ph != mslot::ph::decode) {
+            if (s.rid < 0 || s.ph != mslot::ph::decode || rides(s)) {
                 continue;
             }
             if (s.r.draft.on()) {
@@ -3948,6 +4049,7 @@ struct serve_session::impl {
         s.ablate_on = opt.ablate_loaded && (s.r.has_ablate ? s.r.ablate : opt.ablate_default);
         s.snap_at.clear();
         s.pending = -1;
+        s.ride_left = 0;
         s.fresh   = false;
         s.dec.reset();
         s.ph      = mslot::ph::prompt;
