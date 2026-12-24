@@ -6,6 +6,7 @@
 #include "nc_serve.h"
 
 #include "nc_convo.h"
+#include "nc_startup.h"
 #include "nc_mmproj.h"
 #include "nc_sampler.h"
 #include "nc_vision.h"
@@ -775,6 +776,12 @@ struct channel {
         return h;
     }
 
+    // Whether a halt is waiting for this conversation, without taking it (halt_of takes it, once only)
+    bool halt_pending(int64_t rid) {
+        std::lock_guard<std::mutex> lk(m);
+        return halt_of_rid.count(rid) > 0;
+    }
+
     // WRAP <rid>: its thinking is to be closed at the next token (it stays set for the rest of that request)
     bool wrap_of(int64_t rid) {
         std::lock_guard<std::mutex> lk(m);
@@ -1442,12 +1449,23 @@ struct serve_session::impl {
         uint64_t                      policy_gen = 0;
         std::unique_ptr<spec_decoder> dec;
         uint64_t         used    = 0;       // when this slot was last used
+        // the prompt's share anchor (-1: none) and the steps a read of it from 0 starts at (ending
+        // with its length): a step read as one of them keeps the conversation's state shareable
+        int64_t                       anchor = -1;
+        std::vector<int64_t>          sched;
+        // arrival order, and the request it waits for (it reads the same system prompt; -1: none)
+        uint64_t                      arrive  = 0;
+        int64_t                       wait_on = -1;
+        clk::time_point               t_wait;
     };
     int                                 n_par = 1;  // conversations at once (1: the path above)
+    size_t                              prealloc_next = 0;  // the next slot whose state is made while idle
+                                                            // (MAYA_NC_SEQ_PREALLOC_BG); slots.size(): none left
     size_t                              il_next = 0;  // prefill interleave: the next reading conversation
     convo_pool                          pool;       // (opt.keep_shared) what they share
     std::vector<std::unique_ptr<mslot>> slots;
     uint64_t                            use_clock = 0;
+    uint64_t                            arrive_clock = 0;
     draft_policy                        dpol;
     uint64_t                            dpol_gen    = 0;
     uint64_t                            dpol_rounds = 0;
@@ -1570,6 +1588,7 @@ struct serve_session::impl {
         c.file          = keep_file ? o.keep_file : std::string();
         c.key           = keep_file ? o.keep_key : std::string();
         c.file_bytes    = o.keep_file_bytes;
+        c.share         = o.prefix_share && o.parallel > 1;
         return c;
     }
 
@@ -2353,6 +2372,15 @@ struct serve_session::impl {
         }
         mslot * best     = nullptr;
         size_t  best_pre = 0;
+        // a start any conversation can be given (a shared root point) is not a reason to take the one that holds
+        // it: its own conversation stays, and the least recently used one takes the prompt (with a copy of the point)
+        size_t share_pre = 0;
+        if (opt.prefix_share && pin < 0) {
+            for (const auto & sp : slots) {
+                share_ref ref;
+                share_pre = std::max<size_t>(share_pre, (size_t) sp->cv->share_find(ids, {}, sp->cv->steer_key(), ref));
+            }
+        }
         for (size_t i = 0; i < slots.size(); ++i) {
             mslot & s = *slots[i];
             if (s.rid >= 0 || (pin >= 0 && (size_t) pin != i)) {
@@ -2360,7 +2388,10 @@ struct serve_session::impl {
             }
             // how far the prompt goes on from this conversation's live state or one it set aside (a
             // returning conversation finds its parked state whichever conversation it parked in)
-            const size_t pre = (size_t) std::max<int64_t>(0, s.cv->reach_of(ids));
+            size_t pre = (size_t) std::max<int64_t>(0, s.cv->reach_of(ids));
+            if (pre <= share_pre) {
+                pre = 0;  // (0019)
+            }
             if (best == nullptr || pre > best_pre || (pre == best_pre && s.used < best->used)) {
                 best     = &s;
                 best_pre = pre;
@@ -2377,6 +2408,12 @@ struct serve_session::impl {
         }
         bool wrap = false;
         return ch->halt_of(rid, wrap);
+    }
+
+    // As halted_rid, but the halt stays for the step that acts on it: a check that only decides something else (a
+    // stopped conversation never waits for a shared prefix) must not take the STOP, or the request runs on unstopped
+    bool halt_waiting(int64_t rid) const {
+        return ch->ending.load() != 0 || ch->halt_pending(rid);
     }
 
     std::string lp_text(const mslot & s, int32_t tok) const {
@@ -2565,6 +2602,147 @@ struct serve_session::impl {
         }
     }
 
+    // --- prefix share ----------------------------------------------------------------------------
+    // The steps a read of the prompt from 0 takes (prompt_step without the interleave's cap): prefill_chunk at most,
+    // ending at a piece's end (a picture's rows) and at the share anchor.
+    void share_schedule(mslot & s) {
+        s.anchor = s.cv->share_anchor(s.r.ids);
+        s.sched.clear();
+        const int64_t n   = (int64_t) s.r.ids.size();
+        const int64_t c   = std::max<int64_t>(1, opt.prefill_chunk);
+        int64_t       pos = 0;
+        size_t        pi  = 0;
+        while (pos < n) {
+            s.sched.push_back(pos);
+            int64_t end = std::min<int64_t>(pos + c, n);
+            while (pi < s.plan.pieces.size() && s.plan.pieces[pi].at + s.plan.pieces[pi].n <= pos) {
+                ++pi;
+            }
+            if (pi < s.plan.pieces.size() && pos >= s.plan.pieces[pi].at) {
+                end = std::min<int64_t>(end, s.plan.pieces[pi].at + s.plan.pieces[pi].n);
+            }
+            if (s.anchor > pos) {
+                end = std::min<int64_t>(end, s.anchor);
+            }
+            pos = std::max<int64_t>(end, pos + 1);
+        }
+        s.sched.push_back(n);
+    }
+
+    // Starts the prompt from another conversation's shared root point when that goes further than this
+    // conversation's own state (live or kept) reaches; -1: not (the caller prepares as usual).
+    int64_t share_from_other(mslot & s) {
+        const int64_t own  = std::max<int64_t>(0, s.cv->reach_of(s.r.ids));
+        const uint32_t key = s.cv->steer_key();
+        mslot *   src  = nullptr;
+        share_ref best;
+        size_t    src_i = 0;
+        for (size_t i = 0; i < slots.size(); ++i) {
+            mslot & o = *slots[i];
+            if (&o == &s) {
+                continue;
+            }
+            share_ref     ref;
+            const int64_t p = o.cv->share_find(s.r.ids, s.plan.pictures, key, ref);
+            if (p > own && p > best.pos) {
+                best  = ref;
+                src   = &o;
+                src_i = i;
+            }
+        }
+        if (src == nullptr) {
+            return -1;
+        }
+        const clk::time_point t = clk::now();
+        try {
+            const int64_t r = s.cv->prepare_shared(s.r.ids, s.r.marks, s.snap_at, s.plan.pictures, *src->cv, best,
+                                                   s.sched);
+            if (r > 0) {
+                say(strf("maya-nemochonk: prefix shared from conversation %zu%s: %lld tokens reused (%.1f ms)%s", src_i,
+                         best.kept >= 0 ? " (a kept one)" : "", (long long) r, ms_between(t, clk::now()),
+                         s.wait_on >= 0 ? strf(", after waiting %.1f ms for its read", ms_between(s.t_wait, t)).c_str()
+                                        : ""));
+            }
+            return r;
+        } catch (const std::exception & e) {
+            say(std::string("maya-nemochonk: prefix share failed (the prompt is read as usual): ") + e.what());
+            return -1;
+        }
+    }
+
+    // --- in-flight prefix share ------------------------------------------------------------------
+    // A prompt not prepared yet whose system prompt another conversation is reading right now waits for that read to
+    // reach the share anchor, then starts from its point instead of reading the system prompt again.
+    // True: skip this conversation's prompt step this turn. A cancelled one never waits (its step ends it).
+    share_reader reader_of(const mslot & o) const {
+        share_reader r;
+        r.ids    = &o.r.ids;
+        r.anchor = o.prepared ? o.anchor : o.cv->share_anchor(o.r.ids);
+        r.at     = o.prepared ? o.reused + o.off : 0;
+        r.arrive = o.arrive;
+        r.steer  = (o.cvec_on ? 1u : 0u) | (o.ablate_on ? 2u : 0u);
+        // any cap under the prompt chunk makes the steps non-canonical: no shareable point
+        r.ok = (opt.interleave_tokens <= 0 || opt.interleave_tokens >= opt.prefill_chunk) &&
+               (sched_prefill_budget <= 0 || sched_prefill_budget >= opt.prefill_chunk) &&
+               (sched_mixed_chunk <= 0 || sched_mixed_chunk >= opt.prefill_chunk);
+        for (const picture_mark & pm : o.plan.pictures) {
+            r.ok = r.ok && pm.start >= r.anchor;
+        }
+        return r;
+    }
+
+    bool share_waits(mslot & s) {
+        if (!opt.prefix_share || !opt.prefix_wait || s.prepared || s.rid < 0 || s.ph != mslot::ph::prompt ||
+            opt.no_reuse || s.r.cold || halt_waiting(s.rid)) {
+            return false;
+        }
+        const share_reader me = reader_of(s);
+        if (me.anchor <= 0 || !me.ok) {
+            return false;
+        }
+        // a start is already there (its own state, or a shareable point any conversation holds): no wait
+        if (s.cv->reach_of(s.r.ids) >= me.anchor) {
+            return false;
+        }
+        for (const auto & op : slots) {
+            share_ref ref;
+            if (op.get() != &s && op->cv->share_find(s.r.ids, s.plan.pictures, me.steer, ref) >= me.anchor) {
+                return false;
+            }
+        }
+        std::vector<share_reader> rs;
+        std::vector<mslot *>      who;
+        for (const auto & op : slots) {
+            if (op.get() != &s && op->rid >= 0 && op->ph == mslot::ph::prompt) {
+                rs.push_back(reader_of(*op));
+                who.push_back(op.get());
+            }
+        }
+        const int k = share_wait_for(me, rs);
+        if (k < 0) {
+            if (s.wait_on >= 0) {
+                say(strf("maya-nemochonk: request %lld waited %.1f ms but no shared point came (the reader ended or "
+                         "its point is gone): it reads its prompt itself", (long long) s.rid,
+                         ms_between(s.t_wait, clk::now())));
+                s.wait_on = -1;
+            }
+            return false;
+        }
+        if (s.wait_on != who[(size_t) k]->rid) {
+            if (s.wait_on < 0) {
+                s.t_wait = clk::now();
+            }
+            s.wait_on = who[(size_t) k]->rid;
+            size_t ci = 0;
+            for (size_t i = 0; i < slots.size(); ++i) {
+                ci = slots[i].get() == who[(size_t) k] ? i : ci;
+            }
+            say(strf("maya-nemochonk: waiting for conversation %zu to finish reading the shared prefix (%lld tokens)", ci,
+                     (long long) me.anchor));
+        }
+        return true;
+    }
+
     // One prompt step: the next chunk of ids, a PP line, and on the last one the row the first token is picked from.
     // chunk_cap > 0 caps this step's chunk below opt.prefill_chunk (budgeted scheduling); 0 is the legacy chunk.
     // Returns the prompt tokens appended this step (0 when the slot was halted before appending).
@@ -2579,8 +2757,18 @@ struct serve_session::impl {
         if (!s.prepared) {
             // the steering setting the conversation is read with: a change starts it over (as in the single path)
             s.cv->set_steer((s.cvec_on ? 1u : 0u) | (s.ablate_on ? 2u : 0u));
-            s.reused   = s.cv->prepare(s.r.ids, s.r.marks, s.snap_at, opt.no_reuse || s.r.cold, s.plan.pictures);
+            s.reused = -1;
+            if (opt.prefix_share) {
+                share_schedule(s);
+                if (!(opt.no_reuse || s.r.cold)) {
+                    s.reused = share_from_other(s);
+                }
+            }
+            if (s.reused < 0) {
+                s.reused = s.cv->prepare(s.r.ids, s.r.marks, s.snap_at, opt.no_reuse || s.r.cold, s.plan.pictures);
+            }
             s.prepared = true;
+            s.wait_on  = -1;
         }
         const int64_t total = (int64_t) s.r.ids.size() - s.reused;
         const int64_t off   = s.reused + s.off;  // the id index the next input is
@@ -2599,6 +2787,9 @@ struct serve_session::impl {
                                           std::min(total - s.off, pc->at + pc->n - off));
         if (chunk_cap > 0 && pc->tokens) {
             chunk = std::max<int64_t>(1, std::min(chunk, chunk_cap));
+        }
+        if (opt.prefix_share && s.anchor > off) {
+            chunk = std::min<int64_t>(chunk, s.anchor - off);  // a step ends at the share anchor
         }
         append_options ao;
         ao.logits     = logits_mode::last;
@@ -2619,7 +2810,15 @@ struct serve_session::impl {
         snaps_between(s.snap_at, off, off + chunk, ao.snap_at);
         s.logits.clear();
         const append_result ar = be.append(s.cv->seq(), pin, ao);
-        s.cv->read(s.r.ids, off, ar.n_done, ar.snaps);
+        bool canon = false;  // this step is the one a read from 0 takes here, no point inside it
+        if (opt.prefix_share && ar.n_done == chunk) {
+            const auto it = std::lower_bound(s.sched.begin(), s.sched.end(), off);
+            canon = it != s.sched.end() && *it == off && it + 1 != s.sched.end() && *(it + 1) == off + chunk;
+            for (int64_t q : ao.snap_at) {
+                canon = canon && q == off + chunk;
+            }
+        }
+        s.cv->read(s.r.ids, off, ar.n_done, ar.snaps, canon);
         s.off += ar.n_done;
         s.read      = s.off;
         s.prompt_ms = ms_between(s.t0, clk::now());
@@ -2798,10 +2997,20 @@ struct serve_session::impl {
             return;
         }
         if (sched_prefill_budget <= 0 && sched_mixed_chunk <= 0) {
+            std::vector<mslot *> waiting;
             for (auto & sp : slots) {
                 mslot & s = *sp;
                 if (s.rid >= 0 && s.ph == mslot::ph::prompt) {
+                    if (share_waits(s)) {
+                        waiting.push_back(&s);
+                        continue;
+                    }
                     run_step(s, [&] { (void) prompt_step(s); });
+                }
+            }
+            for (mslot * w : waiting) {
+                if (w->rid >= 0 && w->ph == mslot::ph::prompt && !share_waits(*w)) {
+                    run_step(*w, [&] { (void) prompt_step(*w); });
                 }
             }
             return;
@@ -2814,10 +3023,15 @@ struct serve_session::impl {
         const size_t start = sched_cursor % n;
         size_t       last  = start;
         bool         served = false;
+        std::vector<size_t> waiting_idx;
         for (size_t k = 0; k < n && remaining > 0; ++k) {
             const size_t idx = (start + k) % n;
             mslot &      s   = *slots[idx];
             if (s.rid < 0 || s.ph != mslot::ph::prompt) {
+                continue;
+            }
+            if (share_waits(s)) {
+                waiting_idx.push_back(idx);
                 continue;
             }
             int64_t cap = 0;
@@ -2834,6 +3048,19 @@ struct serve_session::impl {
             if (did > 0) {
                 remaining -= std::min(remaining, did);
             }
+        }
+        for (size_t idx : waiting_idx) {
+            if (remaining <= 0) { break; }
+            mslot & s = *slots[idx];
+            if (s.rid < 0 || s.ph != mslot::ph::prompt || share_waits(s)) { continue; }
+            int64_t cap = 0;
+            if (any_decode && sched_mixed_chunk > 0) { cap = sched_mixed_chunk; }
+            if (sched_prefill_budget > 0) { cap = cap > 0 ? std::min(cap, remaining) : remaining; }
+            int64_t did = 0;
+            run_step(s, [&] { did = prompt_step(s, cap); });
+            last   = idx;
+            served = true;
+            if (did > 0) { remaining -= std::min(remaining, did); }
         }
         if (served) {
             sched_cursor = (last + 1) % n;
@@ -3029,7 +3256,7 @@ struct serve_session::impl {
                 mslot * pick = nullptr;
                 for (size_t k = 0; k < slots.size() && pick == nullptr; ++k) {
                     mslot & s = *slots[(il_next + k) % slots.size()];
-                    if (s.rid >= 0 && s.ph == mslot::ph::prompt) {
+                    if (s.rid >= 0 && s.ph == mslot::ph::prompt && !share_waits(s)) {
                         pick    = &s;
                         il_next = (il_next + k + 1) % slots.size();
                     }
@@ -3227,6 +3454,8 @@ struct serve_session::impl {
         s.dec.reset();
         s.ph      = mslot::ph::prompt;
         s.used    = ++use_clock;
+        s.arrive  = ++arrive_clock;
+        s.wait_on = -1;
     }
 
     // The worker with several conversations: the lines that wait, then a turn
@@ -3253,6 +3482,19 @@ struct serve_session::impl {
             if (!busy) {
                 if (ch->is_ended()) {
                     return out_broken ? 1 : 0;
+                }
+                if (prealloc_next > 0 && prealloc_next < slots.size()) {   // idle: make the next state
+                    const size_t          i = prealloc_next++;
+                    const clk::time_point t = clk::now();
+                    try {
+                        slots[i]->cv->seq();
+                        say(strf("maya-nemochonk: conversation state %zu made while idle in %s ms", i,
+                                 num(ms_between(t, clk::now()), 1).c_str()));
+                    } catch (const std::exception & e) {
+                        say(std::string("maya-nemochonk: conversation state not made while idle (made on first "
+                                        "use): ") + one_line(e.what()));
+                    }
+                    continue;   // a request that came meanwhile is read first
                 }
                 channel::item w;
                 if (!ch->pop(w)) {
@@ -3300,24 +3542,41 @@ int serve_session::run() {
     } else {
         P.cv.load();
     }
-    // MAYA_NC_SEQ_PREALLOC=1 (opt-in): every conversation's sequence made before READY (unset: on first use),
+    nc::startup_phase("saved conversations restored (slot file)");
+    // MAYA_NC_SEQ_PREALLOC=1 (opt-in, default 0): conversation state(s) made before READY (unset: on first use),
     // so a first request does not wait for its state (pinned host KV) to be allocated. After the file's restore,
     // which makes the sequences it fills; a sequence made here is kept by every later clear (convo::drop clears it).
     {
         const char * pe = std::getenv("MAYA_NC_SEQ_PREALLOC");
         if (pe != nullptr && std::string(pe) == "1") {
             const clk::time_point t = clk::now();
+            // with several conversations, only the first state before READY; the rest are made by the worker
+            // while it is idle (one at a time, between waits), or on first use by a request that comes sooner
+            // (MAYA_NC_SEQ_PREALLOC_BG=0: all of them before READY, as before)
+            const char * bg = std::getenv("MAYA_NC_SEQ_PREALLOC_BG");
+            const bool   in_bg = P.n_par > 1 && !(bg != nullptr && std::string(bg) == "0");
             try {
+                int made = 1;
                 if (P.n_par > 1) {
-                    for (auto & sp : P.slots) {
-                        sp->cv->seq();
+                    if (in_bg) {
+                        P.slots[0]->cv->seq();
+                        P.prealloc_next = 1;
+                    } else {
+                        for (auto & sp : P.slots) {
+                            sp->cv->seq();
+                        }
+                        P.prealloc_next = P.slots.size();
+                        made = P.n_par;
                     }
                 } else {
                     P.cv.seq();
                 }
-                P.say(strf("maya-nemochonk: %d conversation state(s) allocated before READY in %s ms "
-                           "(MAYA_NC_SEQ_PREALLOC=1)", std::max(1, P.n_par),
-                           num(ms_between(t, clk::now()), 1).c_str()));
+                P.say(strf("maya-nemochonk: %d conversation state(s) allocated before READY in %s ms%s "
+                           "(MAYA_NC_SEQ_PREALLOC=1)", made,
+                           num(ms_between(t, clk::now()), 1).c_str(),
+                           in_bg ? strf("; %d more made while idle after READY (MAYA_NC_SEQ_PREALLOC_BG=0: all before)",
+                                        P.n_par - 1).c_str() : ""));
+                nc::startup_phase("conversation states preallocated");
             } catch (const std::exception & e) {
                 P.say(std::string("maya-nemochonk: conversation states not allocated before READY (made on first "
                                   "use): ") + one_line(e.what()));
@@ -3332,6 +3591,7 @@ int serve_session::run() {
         s += l + "\n";
     }
     s += serve_ready_line(P.be, P.opt) + "\n";
+    nc::startup_phase("READY");
     P.emit(s);
     if (P.out_broken) {
         return 1;

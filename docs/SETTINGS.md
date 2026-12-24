@@ -3630,3 +3630,58 @@ These settings make that faster. Each one is off while unset.
 Also with `--parallel`: when slot sharing is off, a request goes to the conversation whose live or set-aside state
 reaches furthest into its prompt, so a returning conversation finds the state it parked in another slot.
 `MAYA_NC_TP_IDX0=1` also works with `--parallel` above 1 (GPU 0 holds every conversation's index).
+
+## NemoChonk Nano: index pool, index owner per conversation, load-time buffers (with `MAYA_NC_TP_IDX0=1`)
+
+With `MAYA_NC_TP_IDX0=1` (opt-in) the trunk's sparse index lives on one GPU per conversation. These settings refine
+that and size the load around it. Without `MAYA_NC_TP_IDX0=1` nothing here changes, except the two default rows
+marked *always*.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_IDX_OWNERS` | unset (every conversation's index on GPU 0) | `g0,g1,...`: the GPU holding each conversation slot's index (one number per `--parallel` slot). |
+| `MAYA_NC_MTP_IDX_OWN` | `1` | With `MAYA_NC_IDX_OWNERS`: the MTP layer's index on the owner GPU only too; `0` keeps it on every GPU. |
+| `MAYA_NC_IDX_POOL` | `1` | With `MAYA_NC_TP_IDX0=1`: the index rows live in a shared, paged VRAM pool (CUDA VMM) with a host-RAM spill tier instead of one full-context buffer per conversation; spilled rows are read back exactly. `0`: per-conversation buffers. |
+| `MAYA_NC_IDX_POOL_MIB` | planned | `m0,m1,...`: the pool's VRAM per GPU, MiB (default: all VRAM left after the prompt batch, up to every conversation's whole context). |
+| `MAYA_NC_IDX_POOL_FLOOR_TOKENS` | one full context | The rows the pool keeps in VRAM in total before the load plan takes room from it. |
+| `MAYA_NC_IDX_POOL_MIN_TOKENS` | unset | The same floor per conversation instead of in total. |
+| `MAYA_NC_KV_RESIDENT_CLAMP` | `1` | With the pool: shrink `--kv-resident` (down to 8192 rows) when the pool could not keep its floor otherwise; `0` keeps the window. The load logs the change. |
+| `MAYA_NC_KV_STAGE_EAGER` | `1` | With `MAYA_NC_KV_STAGE=1`: make the planned staging and chunk-attention buffers at load, not at the first long prompt. |
+| `MAYA_NC_KV_STAGE_SHRINK` | `1` | With `MAYA_NC_KV_STAGE=1`: a GPU that cannot get its staging buffer falls back to halved sizes (down to 8192 rows) instead of turning staging off everywhere. |
+| `MAYA_NC_WS_ALIAS` | `0` | `1` (CUDA, TP): a smaller prompt workspace - buffers that are never live together share memory. The same values either way. |
+| `MAYA_NC_BATCH_3072` | `1` | With `MAYA_NC_WS_ALIAS=1` and the pool: plan a 3072-row prompt batch between 4096 and 2048. |
+| `MAYA_NC_GRAPH_MAX_PER_SEQ` | `24` (*always*) | At most this many TP / MTP CUDA graphs per conversation, least recently used dropped first; a capture that failed out of memory is retried after graphs are freed. |
+
+*Always* also: the prompt-workspace size follows the load plan (it counts the reserve, KV staging, the pool and the
+conversation states once each), and the load logs a VRAM ledger per GPU.
+
+## NemoChonk Nano: one shared host K/V copy for every TP GPU (`MAYA_NC_KV_HOST_SHARED`, opt-in)
+
+With `--kv-streaming on` under `--tp`, every GPU keeps its own pinned host copy of the K/V history it streams, although
+the bytes are identical. These settings share one copy and make the pinned buffers faster to set up.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_KV_HOST_SHARED` | `0` | `1`: one pinned host K/V copy per layer and conversation, written by every TP GPU (identical bytes) and read by all; host RAM for K/V drops to 1/N. |
+| `MAYA_NC_KV_HOST_CHECK` | `0` | `1` (with per-GPU copies): compare the copies every GPU wrote after each append - the premise of the shared copy; run once on new hardware. |
+| `MAYA_NC_HOST_ALLOC` | unset (`cudaHostAlloc` one buffer after another) | `fast`: pinned host K/V buffers made with mmap (huge pages where possible), first-touched on many threads and registered in one call. |
+
+## NemoChonk Nano: faster start and slot-file restore
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_UPLOAD_THREADS` | `0` | `1`: under `--tp`, upload weights with one thread per GPU (each with its own pinned staging buffer; weights land where one thread puts them). `0` (default): one thread, GPU after GPU. |
+| `MAYA_NC_PREFAULT` | `0` | `<threads>`: fault the model file in on that many threads while the GPUs are set up (`min(16, cores / 2)` is a good value). |
+| `MAYA_NC_UNMAP_BG` | `0` | `1`: unmap the model file in the background after the upload, so READY does not wait for it. |
+| `MAYA_NC_SEQ_PREALLOC_BG` | `1` | With `MAYA_NC_SEQ_PREALLOC=1` and `--parallel` above 1: READY after the first conversation's state; the rest are made while idle. `0`: all before READY. |
+| `MAYA_NC_SLOT_CHECK_AT_LOAD` | `1` | `1` (default): check every kept conversation in the slot file at start; `0` (opt-in): defer backend state checks until a kept conversation is taken back (a bad one is refused then and the request reads from 0). |
+
+Always: the slot file is read through a mapping and its CRC-32 is computed slice-by-8 (the same CRC value), and the
+startup log has one line per phase with the time since the process started.
+
+## NemoChonk Nano: prefix share across conversations (`MAYA_NC_PREFIX_SHARE`, opt-in)
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_PREFIX_SHARE` | `0` | `1` (with `--parallel` above 1): a new prompt that starts with another conversation's prompt (e.g. the same system prompt) starts from a copy of that conversation's state at the shared point instead of reading it again. Only points a read from 0 would also reach (prompt steps end at the share point) are shared, so the state is bit-identical to reading the prompt; with `--kv-streaming on` the new conversation's VRAM ring is filled from its own host rows. |
+| `MAYA_NC_PREFIX_WAIT` | `1` | With `MAYA_NC_PREFIX_SHARE=1`: prompts that arrive together and share a system prompt wait for the first one to read it, then start from its state. `0`: each reads its own. |

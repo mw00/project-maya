@@ -14,6 +14,8 @@
 #include <cstring>
 #include <limits>
 #include <sstream>
+#include <system_error>
+#include <thread>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -425,6 +427,20 @@ public:
     }
 
     ~mapped_file() { close(); }
+
+    // munmap in pieces of `piece` bytes (the mapping start is page-aligned and `piece` a page multiple, so each
+    // piece starts on a page; the last one's length is rounded up by the kernel), then close as usual
+    void unmap_in_pieces(uint64_t piece) {
+#ifndef _WIN32
+        if (addr_ && piece > 0) {
+            for (uint64_t o = 0; o < size_; o += piece) {
+                munmap(addr_ + o, (size_t) std::min<uint64_t>(piece, size_ - o));
+            }
+            addr_ = nullptr;
+        }
+#endif
+        close();
+    }
 
     mapped_file(const mapped_file &) = delete;
     mapped_file & operator=(const mapped_file &) = delete;
@@ -974,6 +990,45 @@ void gguf_model_file::unmap_files() {
     for (gguf_tensor & t : tensors_) {
         t.data = nullptr;
     }
+}
+
+std::thread gguf_model_file::unmap_files_background(const std::vector<gguf_model_file *> & files, uint64_t piece,
+                                                    std::function<void()> done) {
+    std::vector<std::unique_ptr<mapped_file>> parts;
+    for (gguf_model_file * f : files) {
+        if (!f) { continue; }
+        for (auto & p : f->parts_) {
+            if (p) { parts.push_back(std::move(p)); }
+        }
+        f->parts_.clear();
+        for (gguf_tensor & t : f->tensors_) {
+            t.data = nullptr;
+        }
+    }
+    piece = std::max<uint64_t>(UINT64_C(1) << 20, piece & ~(uint64_t) 0xFFFFF);   // a whole MiB, so a page multiple
+#ifdef _WIN32
+    parts.clear();
+    if (done) { done(); }
+    return {};
+#else
+    struct job {
+        std::vector<std::unique_ptr<mapped_file>> parts;
+        uint64_t                                  piece;
+        std::function<void()>                     done;
+        void run() {
+            for (auto & p : parts) { p->unmap_in_pieces(piece); }
+            parts.clear();
+            if (done) { done(); }
+        }
+    };
+    auto j = std::make_shared<job>(job{std::move(parts), piece, std::move(done)});
+    try {
+        return std::thread([j]() { j->run(); });
+    } catch (const std::system_error &) {   // no thread: unmap here, as unmap_files() does
+        j->run();
+        return {};
+    }
+#endif
 }
 
 const gguf_kv * gguf_model_file::kv(const std::string & key) const {

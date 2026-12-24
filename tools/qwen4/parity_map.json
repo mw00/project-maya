@@ -363,6 +363,56 @@
    "status": "n/a: maya-nemochonk's own multi-conversation serve loop and TP step (opt-ins); maya-qwen4moe has its own --parallel path"
   },
   {
+   "id": "nc-idx-pool",
+   "feature": "NemoChonk Nano's index pool with host spill, index owner per conversation, load-time KV-stage buffers, workspace sizing, graph cap",
+   "covers": [
+    "setting:MAYA_NC_IDX_OWNERS",
+    "setting:MAYA_NC_MTP_IDX_OWN",
+    "setting:MAYA_NC_IDX_POOL",
+    "setting:MAYA_NC_IDX_POOL_MIB",
+    "setting:MAYA_NC_IDX_POOL_FLOOR_TOKENS",
+    "setting:MAYA_NC_IDX_POOL_MIN_TOKENS",
+    "setting:MAYA_NC_KV_RESIDENT_CLAMP",
+    "setting:MAYA_NC_KV_STAGE_EAGER",
+    "setting:MAYA_NC_KV_STAGE_SHRINK",
+    "setting:MAYA_NC_WS_ALIAS",
+    "setting:MAYA_NC_BATCH_3072",
+    "setting:MAYA_NC_GRAPH_MAX_PER_SEQ"
+   ],
+   "status": "n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning"
+  },
+  {
+   "id": "nc-kv-host-shared",
+   "feature": "NemoChonk Nano's one pinned host K/V copy shared by every TP GPU, fast pinned buffers",
+   "covers": [
+    "setting:MAYA_NC_KV_HOST_SHARED",
+    "setting:MAYA_NC_KV_HOST_CHECK",
+    "setting:MAYA_NC_HOST_ALLOC"
+   ],
+   "status": "n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning"
+  },
+  {
+   "id": "nc-startup",
+   "feature": "NemoChonk Nano's faster start: per-GPU upload threads, prefault, background unmap, states while idle, slot check at take-back",
+   "covers": [
+    "setting:MAYA_NC_UPLOAD_THREADS",
+    "setting:MAYA_NC_PREFAULT",
+    "setting:MAYA_NC_UNMAP_BG",
+    "setting:MAYA_NC_SEQ_PREALLOC_BG",
+    "setting:MAYA_NC_SLOT_CHECK_AT_LOAD"
+   ],
+   "status": "n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning"
+  },
+  {
+   "id": "nc-prefix-share",
+   "feature": "NemoChonk Nano's prefix share across conversations",
+   "covers": [
+    "setting:MAYA_NC_PREFIX_SHARE",
+    "setting:MAYA_NC_PREFIX_WAIT"
+   ],
+   "status": "n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning"
+  },
+  {
    "id": "kv-spill",
    "feature": "The K/V spilled to disk (--kv-spill, --kv-spill-dir)",
    "covers": [

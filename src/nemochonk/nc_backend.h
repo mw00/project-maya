@@ -243,6 +243,14 @@ class backend {
     virtual void    seq_clear(int32_t seq) = 0;
     // dst (an existing sequence) becomes a copy of src: the same inputs and state. src == dst does nothing.
     virtual void    seq_copy(int32_t src, int32_t dst) = 0;
+    // prefix share: dst becomes a copy of src's first `len` inputs (src holds at least len), its
+    // uncuttable part left as it is until the caller's seq_restore(dst, rp) with a point at `len` taken over src's
+    // first len inputs. The default copies all of src (the seq_restore then cuts it back); a backend that can copy
+    // fewer rows does.
+    virtual void    seq_copy_prefix(int32_t src, int32_t dst, int64_t len) {
+        (void) len;
+        seq_copy(src, dst);
+    }
     // The inputs the sequence holds.
     virtual int64_t seq_len(int32_t seq) const = 0;
 
@@ -343,6 +351,18 @@ class backend {
         out.clear();
         return 0;
     }
+
+    // --- index pool (optional; this change) ------------------------------------------------------------------
+    // A backend that pages a sequence's indexer cache between VRAM and host RAM. These only move rows between tiers:
+    // a sequence's tokens never depend on where its rows are, and none of them refuses or fails for lack of room.
+    // Moves seq's index rows to the host tier (a conversation that will sit idle).
+    virtual void seq_idx_evict(int32_t seq) { (void) seq; }
+    // Brings seq's index rows back to VRAM, taking blocks from idle sequences when the pool is full (admission).
+    virtual void seq_idx_restore(int32_t seq) { (void) seq; }
+    // The share of seq's index rows in VRAM (1 without a pool).
+    virtual double seq_idx_resident(int32_t seq) const { (void) seq; return 1.0; }
+    // One line about the pool for logs, empty without one.
+    virtual std::string idx_pool_info() const { return {}; }
 
     // --- state as bytes (optional; docs/qwen4moe/STATE.md) ------------------------------------------------------
     // True when the four calls below work.
