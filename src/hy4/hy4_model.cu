@@ -1454,7 +1454,7 @@ struct Model::Impl {
         for (Layer& l : L) add(l);
         for (auto& ml : TL) for (Layer& l : ml) add(l);
         for (auto& hl : hel) for (auto& ml : hl.L) for (Layer& l : ml) add(l);
-        add(M);
+        add(M); if (df.on && df.tp_shadow) for (Layer& l : df.L) add(l);
         sessions_.assign((size_t) n_seq_, SessionState{});
         save_state(sessions_[0]);
         const size_t pooled_b = ((size_t) (o.max_ctx / g.ix_kpool) + 1) * (size_t) g.ix_dim * pool_b();
@@ -2656,7 +2656,7 @@ struct Model::Impl {
                              (double) (g.ix_top_k + g.ix_kpool + 1) * 4;
         // (PR4) streamed KV gathers the drafter's picked rows into df.pick [W * (maxk + W)] on head_gpu.
         const double pick_b = kv_res() > 0 ? (double) W * (double) (g.ix_top_k + g.ix_kpool + W) * (double) kv_rb() : 0.0;
-        const double sh_kv = shadow_kv ? (double) pk.num("dfly_layers") * (double) o.max_ctx * (double) kv_rb() : 0;
+        const double sh_kv = shadow_kv ? (double) pk.num("dfly_layers") * (double) o.max_ctx * (double) kv_rb() * (double) cache_copies() : 0;
         return dfly_bytes(file, head, (long long) pk.num("dfly_layers"), W, g.ix_top_k + g.ix_kpool, g.n_embd,
                           (long long) pk.num("dfly_ff")) + snaps + pick_b + sh_kv;
     }
