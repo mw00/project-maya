@@ -19568,7 +19568,7 @@ __global__ void pack_rhelper_req_graph_kernel(const int32_t * __restrict__ rids,
     }
 }
 
-#if !defined(_WIN32)
+#if !defined(MAYA_USE_SYCL)
 __global__ void rh_signal_done_u64_kernel(volatile uint64_t * __restrict__ done_seq, uint64_t seq,
                                           const uint32_t * __restrict__ bad_id_flag,
                                           volatile uint32_t * __restrict__ dead_flag) {
