@@ -8,6 +8,7 @@ special about it. Back to the [README](../README.md).
 - [GLM-5.3 (744B)](#glm-53-744b)
 - [DeepSeek-V4.1-Flash-1017](#deepseek-v41-flash-1017)
 - [MiniMax-M3.1-Flash](#minimax-m31-flash)
+- [Hy4.1-Flash](#hy41-flash)
 - [Hy4-Flash](#hy4-flash)
 - [Inkling-2-Mini](#inkling-2-mini)
 - [Inkling-2-Small](#inkling-2-small)
@@ -217,6 +218,17 @@ pictures and drafting, on NVIDIA and AMD alike.
   own numbers in the monitor.
 
 Its engine settings: [SETTINGS.md](SETTINGS.md#minimax-m31-flash).
+
+## Hy4.1-Flash
+
+**[Hy4.1-Flash](https://huggingface.co/tencent/Hy4.1-flash)** (Tencent's Hy4.1-flash; 220 B parameters: 155.5 B language
+backbone with 512 experts a layer, 63.5 B of n-gram "Engram" tables, and a vision encoder) uses the same `maya-hy4`
+engine family as Hy4-Flash.
+
+- **Status:** the shared 63.4 GB FP8 Engram n-gram table, scales file, and vision projector (`mmproj`) are already live
+  on **[peasantsmith/Hy4.1-Flash-Maya-GGUF](https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF)**.
+- **Maya quants:** `Maya-XS`, `Maya-S`, `Maya-M`, and `Maya-L` GGUFs are being quantized and uploaded today; exact sizes,
+  quality scores, and `--setup` model IDs will be added here as each file lands.
 
 ## Hy4-Flash
 

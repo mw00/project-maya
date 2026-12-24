@@ -143,6 +143,19 @@ Also in setup: turboderp EXL3 quants (`EXL3-3.05bpw`, `EXL3-4.05bpw`). More in [
 
 </details>
 
+<details><summary><b>Hy4.1-Flash</b> · 220 B · from ~108 GB · up to 1M · pictures (GGUFs uploading today)</summary>
+
+[tencent/Hy4.1-flash](https://huggingface.co/tencent/Hy4.1-flash) · NVIDIA and AMD support pictures (AMD on Windows is experimental). Shared 63.4 GB Engram n-gram table and vision encoder are already live on [peasantsmith/Hy4.1-Flash-Maya-GGUF](https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF). Maya-XS, Maya-S, Maya-M and Maya-L GGUFs are uploading today; setup IDs will be added as files land.
+
+| Quant | Expected size | Notes |
+| --- | ---: | --- |
+| **Maya-XS** | ~108 GB (~45 + table) | Uploading today; ~56-64 GB RAM + VRAM |
+| **Maya-S** | ~116 GB (~53 + table) | Uploading today; ~68-80 GB RAM + VRAM (cards from 12 GB) |
+| **Maya-M** | ~132 GB (~68 + table) | Uploading today; ~80-96 GB RAM + VRAM (cards from 12 GB) |
+| **Maya-L** | ~153 GB (~90 + table) | Uploading today; ~104-128 GB RAM + VRAM (cards from 12 GB) |
+
+</details>
+
 <details><summary><b>Hy4-Flash</b> · 220 B · from 108.2 GB · up to 1M · pictures</summary>
 
 [tencent/Hy4-flash](https://huggingface.co/tencent/Hy4-flash) · NVIDIA and AMD support pictures (AMD on Windows is experimental). Intel Arc preview is text only. All sizes share a 63.4 GB n-gram table on NVMe.
