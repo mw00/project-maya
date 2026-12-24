@@ -112,6 +112,9 @@
 #include <thread>
 #if defined(__AVX2__)
 #include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #endif
 
 #include "hy4_kernels.cuh"
@@ -724,7 +727,13 @@ struct Weights {
             const int m3 = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(row + i + 24), vcut, _CMP_GE_OQ));
             unsigned mask = (unsigned) m0 | ((unsigned) m1 << 8) | ((unsigned) m2 << 16) | ((unsigned) m3 << 24);
             while (mask) {
+#if defined(_MSC_VER)
+                unsigned long b_ul = 0;
+                _BitScanForward(&b_ul, mask);
+                const int b = (int) b_ul;
+#else
                 const int b = __builtin_ctz(mask);
+#endif
                 mask &= mask - 1u;
                 const int id = i + b;
                 const float e = exp_neg((row[id] - m) * inv_t);
