@@ -812,6 +812,16 @@
             }
             l.helper_tab = (unsigned long long*) p;
         }
+        // The remote engine doesn't enter the normal serve loop. Publish its expert pool before the lead
+        // can announce READY, so the Monitor has the allocation in bytes, separate from the CUDA context.
+        char pci[32] = {};
+        size_t fr = 0, tot = 0;
+        if (cudaDeviceGetPCIBusId(pci, sizeof pci, helper_id) == cudaSuccess && mem_info(&fr, &tot) == cudaSuccess) {
+            std::printf("VRAM dev=%d pci=%s total=%zu free=%zu helper=%zu\n", helper_id, pci, tot, fr, devs[0].experts);
+            std::fflush(stdout);
+        } else {
+            (void) cudaGetLastError();
+        }
         std::atomic_thread_fence(std::memory_order_release);
         rh_hdr->helper_ready = 1;
         std::fprintf(stderr, "ds4: helper engine: %lld experts for the lead\n", took);

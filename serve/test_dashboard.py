@@ -624,6 +624,44 @@ class GpuMap(unittest.TestCase):
         eng.vram = []
         self.assertIsNone(svc.metrics()["gpu_map"])             # (an engine without VRAM lines: no card)
 
+    def test_remote_helper_has_its_own_card_even_when_both_engines_call_it_zero(self):
+        from types import SimpleNamespace
+        tok = ByteTokenizer()
+        eng = MockEngine(tok, "hi")
+        eng.proc = SimpleNamespace(pid=100)
+        eng.part = SimpleNamespace(pid=200, poll=lambda: None)
+        eng.helper_mode = True
+        eng.vram = [self.r, dict(self.r, dev=1, pci="0000:02:00")]
+        row = self.gm.parse(f"VRAM dev=0 pci=00000000:C5:00.0 total={24 * GB} free={12 * GB} helper={8 * GB}")
+        eng.helper_vram = row
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cards = [self.card(24 * GB, {100: 23 * GB}), self.card(24 * GB, {}, index=1, pci="0000:02:00"),
+                 dict(index=2, name="helper", pci="0000:c5:00", total=24 * GB, used=13 * GB,
+                      procs={200: 9 * GB, 300: 3 * GB})]
+        svc.telemetry = SimpleNamespace(snapshot=lambda: {"now": {"vram": cards}, "history": {}, "static": {}})
+        a, b, h = svc.metrics()["gpu_map"]
+        self.assertEqual((a["parts"]["helper"], b["parts"]["helper"]), (0, 0))
+        self.assertEqual((h["index"], h["name"], h["parts"]["helper"]), (2, "helper", 8 * GB))
+        self.assertEqual((h["free"], h["parts"]["other"], h["parts"]["rest"]), (11 * GB, 3 * GB, 2 * GB))
+        self.assertEqual((len(eng.vram), row["dev"]), (2, 0))  # snapshots don't change either engine's report
+        self.assertEqual(len(svc._gpu_map([])), 3)  # start's measurement works without NVML
+        eng.vram.append(row)                   # the lead already forwards the helper's local dev=0
+        self.assertEqual(svc.metrics()["gpu_map"], [a, b, h])
+        eng.vram.pop()
+        eng.helper_vram = None
+        legacy = svc.metrics()["gpu_map"]
+        self.assertEqual(len(legacy), 3)
+        self.assertEqual(legacy[-1]["parts"]["helper"], 0)  # no guesses from process memory
+        self.assertEqual(len(svc._gpu_map(cards[:2])), 2)
+        eng.helper_mode = False
+        self.assertEqual(len(svc.metrics()["gpu_map"]), 2)
+        eng.helper_mode = True
+        del eng.helper_vram
+        self.assertEqual(len(svc.metrics()["gpu_map"]), 2)  # a different engine without helper VRAM reporting
+        eng.helper_vram = row
+        eng.part.poll = lambda: 1
+        self.assertEqual(len(svc.metrics()["gpu_map"]), 2)
+
     def test_apu_shared_memory_totals_add_up_without_blaming_other_programs(self):
         # Sun's Gorgon Halo APU: engine's VRAM line may report the 512 MiB carve-out while its expert pool lives in
         # GTT (106.4 GiB) and telemetry counts VRAM + GTT (109.6 / 176.5 GiB). The bar's parts + free must equal total,
