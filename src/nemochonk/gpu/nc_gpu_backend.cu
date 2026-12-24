@@ -44511,7 +44511,8 @@ class cuda_backend final : public backend {
         }
         NCCK(cudaGetLastError());
         if (!fused_rl) {
-            const bool reuse_sc = (T > 8 && l.ffn_gate_inp.type == l.ffn_latent_down.type &&
+            const bool reuse_sc = (T <= 8) ||
+                                  (T > 8 && l.ffn_gate_inp.type == l.ffn_latent_down.type &&
                                    (l.ffn_gate_inp.type == T_BF16 || l.ffn_gate_inp.type == T_Q8_0));
             launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, reuse_sc, st);
         }
@@ -44900,16 +44901,16 @@ class cuda_backend final : public backend {
                     tail_ok = try_launch_bf16_fused(w, pt, w.x, (int) E_, (int) E_, B, st);
                 }
                 if (!tail_ok) {
-                    launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) sh.g_n, B, false, st);
-                    launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (sh.g_n * R_), B, false, st);
+                    launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) sh.g_n, B, true, st);
+                    launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (sh.g_n * R_), B, true, st);
                 }
             } else {
                 launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, ch_loc, B, false, st);
-                launch_gemm(w, l.wk, w.x, (int) E_, w.qkv + sh.gdp_d, ch_loc, B, false, st);
-                launch_gemm(w, l.wv, w.x, (int) E_, w.qkv + sh.gdp_d + R_ * sh.gdp_d, ch_loc, B, false, st);
-                launch_gemm(w, l.wgate, w.x, (int) E_, w.gate, (int) sh.gdp_v, B, false, st);
-                launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) sh.g_n, B, false, st);
-                launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (sh.g_n * R_), B, false, st);
+                launch_gemm(w, l.wk, w.x, (int) E_, w.qkv + sh.gdp_d, ch_loc, B, true, st);
+                launch_gemm(w, l.wv, w.x, (int) E_, w.qkv + sh.gdp_d + R_ * sh.gdp_d, ch_loc, B, true, st);
+                launch_gemm(w, l.wgate, w.x, (int) E_, w.gate, (int) sh.gdp_v, B, true, st);
+                launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) sh.g_n, B, true, st);
+                launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (sh.g_n * R_), B, true, st);
             }
         }
         const int G_loc = (int) sh.g_n;
@@ -44986,8 +44987,8 @@ class cuda_backend final : public backend {
             if (launch_gemm_multi(w, w.x, (int) E_, (int) E_, B, smats, sys, slds, 5, st)) {
                 fused_sp = true;
             } else if (launch_gemm_multi(w, w.x, (int) E_, (int) E_, B, smats, sys, slds, 3, st)) {
-                launch_gemm(w, l.idx_k, w.x, (int) E_, w.idx_k_raw, (int) Id_, B, false, st);
-                launch_gemm(w, l.idx_proj, w.x, (int) E_, w.idx_w, (int) Ih_, B, false, st);
+                launch_gemm(w, l.idx_k, w.x, (int) E_, w.idx_k_raw, (int) Id_, B, true, st);
+                launch_gemm(w, l.idx_proj, w.x, (int) E_, w.idx_w, (int) Ih_, B, true, st);
                 fused_sp = true;
             } else if (B <= 8 && l.wk.type == T_BF16 && l.wv.type == T_BF16 &&
                        l.idx_k.type == T_BF16 && l.idx_proj.type == T_BF16) {
@@ -45003,10 +45004,10 @@ class cuda_backend final : public backend {
                     pt.cum_out[i + 1] = pt.cum_out[i] + pt.n_out[i];
                 }
                 if (!try_launch_bf16_fused(w, pt, w.x, (int) E_, (int) E_, B, st)) {
-                    launch_gemm(w, l.wk, w.x, (int) E_, w.k, (int) D_, B, false, st);
-                    launch_gemm(w, l.wv, w.x, (int) E_, w.v, (int) Vd_, B, false, st);
-                    launch_gemm(w, l.idx_k, w.x, (int) E_, w.idx_k_raw, (int) Id_, B, false, st);
-                    launch_gemm(w, l.idx_proj, w.x, (int) E_, w.idx_w, (int) Ih_, B, false, st);
+                    launch_gemm(w, l.wk, w.x, (int) E_, w.k, (int) D_, B, true, st);
+                    launch_gemm(w, l.wv, w.x, (int) E_, w.v, (int) Vd_, B, true, st);
+                    launch_gemm(w, l.idx_k, w.x, (int) E_, w.idx_k_raw, (int) Id_, B, true, st);
+                    launch_gemm(w, l.idx_proj, w.x, (int) E_, w.idx_w, (int) Ih_, B, true, st);
                 }
                 fused_sp = true;
             }
