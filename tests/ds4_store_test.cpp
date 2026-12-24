@@ -160,12 +160,14 @@ struct Mk {
     bool direct = true;
     Gate* gate = nullptr;
     std::function<uint64_t()> avail;
+    int max_guess_inflight = 0;
 };
 bool make_store(const Model& m, const Mk& k, ExpertStore& st) {
     ExpertStore::Cfg c;
     c.chunk_slots = k.chunk;
     c.policy = k.policy;
     c.readers = k.readers;
+    c.max_guess_inflight = k.max_guess_inflight;
     c.ram_avail = k.avail;
     if (k.gate != nullptr) c.before_read = [g = k.gate](const ExpertStore::ReadNote& n) { g->hook(n); };
     // (the slot's size first: a store of one slot says it)
@@ -320,6 +322,34 @@ void test_lfu(const Model& m) {
     EXPECT(!st.has(1, 3) && st.has(1, 4) && st.has(1, 0) && st.has(1, 2));
     ask(st, m, 1, {6});   // G: E or F, both 1: E the older
     EXPECT(!st.has(1, 4) && st.has(1, 5));
+}
+
+void test_hyp(const Model& m) {
+    Mk k;
+    k.slots = 4;
+    k.policy = ExpertStore::kHyp;
+    ExpertStore st;
+    EXPECT(make_store(m, k, st));
+    // Expert 0 gets heat 2 early then ages while 1, 2, 3 keep gaining heat and recency.
+    for (int e : {0, 0, 1, 2, 3}) ask(st, m, 1, {e});
+    // acquire(..., false) must not refresh expert 0's recency or heat.
+    const int s0 = st.acquire(1, 0, false);
+    EXPECT(s0 >= 0);
+    st.unpin(s0);
+    // After 5 rounds, expert 0 has heat/(age+1) = 2/19 while 1, 2, 3 have 6/3, 6/2, and 6/1.
+    for (int round = 0; round < 5; ++round)
+        for (int e : {1, 2, 3}) ask(st, m, 1, {e});
+    ask(st, m, 1, {4});
+    EXPECT(!st.has(1, 0) && st.has(1, 1) && st.has(1, 2) && st.has(1, 3) && st.has(1, 4));
+    // Pinning 3 slots forces eviction of the single unpinned slot (fallback path if sampling hits pinned slots).
+    const std::vector<int> three = {1, 2, 3};
+    ExpertStore::Hold h;
+    st.begin(1, three.data(), 3, h);
+    std::vector<int> out;
+    while (st.next(h, out, true)) {}
+    ask(st, m, 1, {5});
+    EXPECT(st.has(1, 1) && st.has(1, 2) && st.has(1, 3) && st.has(1, 5) && !st.has(1, 4));
+    st.release(h);
 }
 
 void test_pinned(const Model& m) {
@@ -743,9 +773,81 @@ int main(int argc, char** argv) {
     test_direct_efault(m);
     test_lru(m);
     test_lfu(m);
+    test_hyp(m);
     test_pinned(m);
     test_queue(m);
     test_preload(m);
+    {   // preload heats and guess warm-slot guard (LFU)
+        Mk k;
+        k.slots = 2;
+        k.policy = ExpertStore::kLfu;
+        ExpertStore st;
+        EXPECT(make_store(m, k, st));
+        const std::vector<std::pair<int, int>> list = {{0, 1}, {0, 2}};
+        const std::vector<float> heats = {4.0f, 2.0f};
+        EXPECT(st.preload(list, 0, &heats) == 2);
+        EXPECT(!st.guess(0, 3));   // both slots have heat >= 1.0: speculative guess must not evict them
+        EXPECT(st.has(0, 1) && st.has(0, 2));
+        // Demand read of (0, 3) still evicts the colder preloaded slot (0, 2) whose heat is 2.0 < 4.0.
+        const int d = 3;
+        ExpertStore::Hold h;
+        st.begin(0, &d, 1, h);
+        std::vector<int> out;
+        while (st.next(h, out, true)) {}
+        st.release(h);
+        EXPECT(st.has(0, 1) && st.has(0, 3) && !st.has(0, 2));
+    }
+    {   // kHyp guess eviction protects freshly-touched slots, evicts aged cold slots, and recycles unused guesses first.
+        Mk k;
+        k.slots = 16;
+        k.chunk = 16;
+        k.policy = ExpertStore::kHyp;
+        ExpertStore st;
+        EXPECT(make_store(m, k, st));
+        std::vector<std::pair<int, int>> list;
+        std::vector<float> heats;
+        for (int l = 0; l < 2; ++l)
+            for (int e = 0; e < 8; ++e) { list.push_back({l, e}); heats.push_back(2.0f); }
+        EXPECT(st.preload(list, 0, &heats) == 16);
+        for (int t = 0; t < 8; ++t) {
+            int s = st.acquire(0, 0, true);
+            EXPECT(s >= 0);
+            st.unpin(s);
+        }
+        EXPECT(st.guess(2, 0));
+        EXPECT(wait_for([&] { return st.has(2, 0); }));
+        EXPECT(st.has(0, 0));
+        EXPECT(st.guess(2, 1));
+        EXPECT(wait_for([&] { return st.has(2, 1); }));
+        EXPECT(st.counts().guess_wasted.load() >= 1);
+    }
+    {   // max_guess_inflight holds guess reads until in-flight demand reads finish.
+        Gate gate;
+        gate.close(0, 0);
+        Mk k;
+        k.slots = 16;
+        k.chunk = 16;
+        k.readers = 4;
+        k.gate = &gate;
+        k.max_guess_inflight = 2;
+        ExpertStore st;
+        EXPECT(make_store(m, k, st));
+        const int d = 0;
+        ExpertStore::Hold h;
+        st.begin(0, &d, 1, h);
+        EXPECT(wait_for([&] { return gate.count() >= 1; }));
+        EXPECT(st.guess(1, 0));
+        EXPECT(st.guess(1, 1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        int guess_seen = 0;
+        for (const auto& n : gate.seen()) if (n.guess) ++guess_seen;
+        EXPECT(guess_seen == 0);
+        gate.open(0, 0);
+        std::vector<int> out;
+        while (st.next(h, out, true)) {}
+        st.release(h);
+        EXPECT(wait_for([&] { return st.has(1, 0) && st.has(1, 1); }));
+    }
     test_shrink(m);
     test_split(m);
     test_put(m);

@@ -5013,9 +5013,13 @@ __global__ void __launch_bounds__(512) route_ahead_kernel(const float* __restric
     const int t = blockIdx.x;
     logits += (size_t) t * 1024;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const float l = logits[i];
-        const float sp = l > 20.0f ? l : log1pf(expf(l));
-        bs[i] = sqrtf(sp) + bias[i];
+        if (bias != nullptr) {
+            const float l = logits[i];
+            const float sp = l > 20.0f ? l : log1pf(expf(l));
+            bs[i] = sqrtf(sp) + bias[i];
+        } else {
+            bs[i] = logits[i];
+        }
     }
     __syncthreads();
     const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
@@ -5087,6 +5091,7 @@ __device__ __forceinline__ void route_pair_arrive(const RoutePair& a) {
     __threadfence_system();
     a.req->na[0] = a.na0;
     a.req->na[1] = a.na1;
+    a.req->na[2] = 0;
     a.req->T = a.T;
     __threadfence_system();
     *(volatile unsigned*) &a.req->seq = a.seq;
@@ -5244,12 +5249,13 @@ __global__ void __launch_bounds__(512) route_pair_kernel(const RoutePair a) {
     route_pair_arrive(a);
 }
 
-__global__ void publish_kernel(Req* req, int T, unsigned seq, int na0, int na1, Resp* resp, int* cpu_any,
+__global__ void publish_kernel(Req* req, int T, unsigned seq, int na0, int na1, int na2, Resp* resp, int* cpu_any,
                                const unsigned* host_done) {
     pdl_wait();
     pdl_trigger();
     req->na[0] = na0;
     req->na[1] = na1;
+    req->na[2] = na2;
     req->T = T;
     const bool chk_self = resp != nullptr && cpu_any != nullptr;
     int any = 1;
@@ -6991,14 +6997,14 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl,
                    unsigned vl, int na0, int na1, Resp* resp, int* cpu_any, const unsigned* host_done,
-                   unsigned* count, float prior) {
+                   unsigned* count, float prior, int na2) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: req - the mailbox's ring slot - and the request's sequence)
     if (req == nullptr || host_done == nullptr) resp = nullptr;
     if (resp == nullptr) cpu_any = nullptr;
     const ResidentSkip rs = resident_skip();
     pdl_launch(route_publish_kernel, T, 512, 0, s, logits, bias, n, k, route_scale, vram, x, dim, idx, w, plan_ptr, req,
                vl != 0 ? bias_vl : nullptr, vl, cpu_any, rs.w, rs.k, count, prior > 0.0f ? prior : 0.0f);
-    if (req != nullptr) pdl_launch(publish_kernel, 1, 1, 0, s, req, T, seq, na0, na1, resp, cpu_any, host_done);
+    if (req != nullptr) pdl_launch(publish_kernel, 1, 1, 0, s, req, T, seq, na0, na1, na2, resp, cpu_any, host_done);
 }
 void route_ahead(const float* logits, const float* bias, int n, int m, int T, Req* req, int off, cudaStream_t s) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: req - the mailbox's ring slot)
@@ -7026,7 +7032,7 @@ bool route_pair(const RoutePair& a, cudaStream_t s) {
     raw_launch(route_pair_kernel, dim3(2, (unsigned) b.T), 512, 0, s, b);
     if (cudaGetLastError() != cudaSuccess) return false;   // (a routing that did not go in is never published)
     if (b.pub_cnt != nullptr) return true;   // (DS4_PUB_FOLD: published by the launch's last block)
-    raw_launch(publish_kernel, 1, 1, 0, s, a.req, a.T, a.seq, a.na0, a.na1, (Resp*) nullptr, (int*) nullptr,
+    raw_launch(publish_kernel, 1, 1, 0, s, a.req, a.T, a.seq, a.na0, a.na1, 0, (Resp*) nullptr, (int*) nullptr,
                (const unsigned*) nullptr);
     return cudaGetLastError() == cudaSuccess;
 }

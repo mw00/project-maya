@@ -66,7 +66,7 @@ public:
         std::vector<os::fd_t> buf, direct;
         std::vector<std::string> paths;
     };
-    enum Policy { kLru = 0, kLfu = 1 };
+    enum Policy { kLru = 0, kLfu = 1, kHyp = 2 };
     /// (tests) a read about to start
     struct ReadNote {
         int layer, e, r;
@@ -83,6 +83,7 @@ public:
         int readers = 8;                       // reading threads
         float decay = 0.9f;                    // lfu: a layer's heats x decay every `decay_every` asks of the layer
         int decay_every = 256;
+        int hyp_k = 64;                        // hyp: random candidates sampled per eviction (O(1))
         // (Windows) each reader its own FILE_FLAG_NO_BUFFERING handles (os::open_unbuffered) - Windows' unbuffered
         // reads of a mapped file take a slow path (ds4_os.hpp), so off by default there: the buffered handles
         bool unbuffered = false;
@@ -91,6 +92,7 @@ public:
         std::function<uint8_t*(void*, size_t)> map_chunk;   // optional: pin & map chunk for GPU zero-copy -> device ptr
         std::function<void(void*)> unmap_chunk;             // optional: unpin chunk before os::anon_free
         size_t pin_budget = 0;                              // optional max bytes to pin (0: unlimited)
+        int max_guess_inflight = 0;                         // 0: unlimited; >0: cap guess reads & run only when demand_inflight==0
     };
     /// counters (any thread): asks served from a slot, asks read (or not: no_slot), the lookahead's guesses (asked for
     /// later, given up unasked, dropped unread), slots given up for another expert, reads failed, experts put, bytes
@@ -407,42 +409,50 @@ public:
         h.st.assign((size_t) n, kNone);
         h.given.assign((size_t) n, 0);
         if (!covers(layer)) return;
-        std::lock_guard<std::mutex> lk(mu_);
-        for (int i = 0; i < n; ++i) {
-            const int e = es[i];
-            if (e < 0 || e >= geo_[(size_t) layer].n_exp) continue;
-            ask(layer, e);
-            int s = where_[(size_t) layer][(size_t) e];
-            if (s >= 0) {
-                settle(s);   // (a failed read lets its slot go)
-                s = where_[(size_t) layer][(size_t) e];
-            }
-            if (s >= 0) {
-                Slot& sp = slots_[(size_t) s];
-                if (sp.guess) {
-                    counts_.guess_used.fetch_add(1, std::memory_order_relaxed);
-                    sp.guess = false;
-                    if (sp.state == kLoading) promote(s);
-                } else if (sp.state == kReady) {
-                    counts_.hits.fetch_add(1, std::memory_order_relaxed);
+        bool queued = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (int i = 0; i < n; ++i) {
+                const int e = es[i];
+                if (e < 0 || e >= geo_[(size_t) layer].n_exp) continue;
+                ask(layer, e);
+                int s = where_[(size_t) layer][(size_t) e];
+                if (s >= 0) {
+                    settle(s);   // (a failed read lets its slot go)
+                    s = where_[(size_t) layer][(size_t) e];
                 }
-                ++sp.pin;
-                unlink(s);
-                link_back(s);
+                if (s >= 0) {
+                    Slot& sp = slots_[(size_t) s];
+                    if (sp.guess) {
+                        counts_.guess_used.fetch_add(1, std::memory_order_relaxed);
+                        sp.guess = false;
+                        if (sp.state == kLoading) promote(s);
+                    } else if (sp.state == kReady) {
+                        counts_.hits.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    ++sp.pin;
+                    sp.last_ask = ++ask_clock_;
+                    if (cfg_.policy != kHyp) {
+                        unlink(s);
+                        link_back(s);
+                    }
+                    h.slot[(size_t) i] = s;
+                    h.st[(size_t) i] = sp.state == kReady ? kHit : kMiss;
+                    continue;
+                }
+                counts_.misses.fetch_add(1, std::memory_order_relaxed);
+                s = take_slot(cls_of_[(size_t) layer], true);
+                if (s < 0) {
+                    counts_.no_slot.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                fill(s, layer, e, false, 1, false, false);
+                queued = true;
                 h.slot[(size_t) i] = s;
-                h.st[(size_t) i] = sp.state == kReady ? kHit : kMiss;
-                continue;
+                h.st[(size_t) i] = kMiss;
             }
-            counts_.misses.fetch_add(1, std::memory_order_relaxed);
-            s = take_slot(cls_of_[(size_t) layer], true);
-            if (s < 0) {
-                counts_.no_slot.fetch_add(1, std::memory_order_relaxed);
-                continue;
-            }
-            fill(s, layer, e, false, 1, false);
-            h.slot[(size_t) i] = s;
-            h.st[(size_t) i] = kMiss;
         }
+        if (queued) q_cv_.notify_all();
     }
     /// The hold's experts not handed out yet that can be computed now, into `out`: the held ones and the ones without
     /// a slot at once, a miss once its read has landed (failed: kNone, read it in place).  wait: until there is at least
@@ -518,7 +528,11 @@ public:
         if (!covers(layer) || e < 0 || e >= geo_[(size_t) layer].n_exp) return false;
         std::lock_guard<std::mutex> lk(mu_);
         if (where_[(size_t) layer][(size_t) e] >= 0) return false;
-        const int s = take_slot(cls_of_[(size_t) layer], true);
+        if (cfg_.max_guess_inflight > 0) {
+            std::lock_guard<std::mutex> qk(q_mu_);
+            if (guess_q_.size() >= (size_t) cfg_.max_guess_inflight * 4) return false;
+        }
+        const int s = take_slot(cls_of_[(size_t) layer], true, true);
         if (s < 0) return false;
         fill(s, layer, e, true, 0, false);
         counts_.guesses.fetch_add(1, std::memory_order_relaxed);
@@ -564,7 +578,7 @@ public:
     /// Reads the experts of `list` (layer, expert; hottest first) into free slots - none given up for them - and
     /// returns once they are in: the first ones that fit, `leave` slots left over.  Each later one is put before the
     /// earlier ones in the policy's order, so the coldest is the first to give way.  Returns how many were read.
-    size_t preload(const std::vector<std::pair<int, int>>& list, size_t leave) {
+    size_t preload(const std::vector<std::pair<int, int>>& list, size_t leave, const std::vector<float>* heats = nullptr) {
         std::vector<int> mine;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -575,10 +589,13 @@ public:
                 if (where_[(size_t) layer][(size_t) e] >= 0) continue;
                 const int s = take_slot(cls_of_[(size_t) layer], false);
                 if (s < 0) continue;
-                fill(s, layer, e, false, 0, true);
+                fill(s, layer, e, false, 0, true, false);
+                if (heats != nullptr && k < heats->size() && (*heats)[k] > heat_[(size_t) layer][(size_t) e])
+                    heat_[(size_t) layer][(size_t) e] = (*heats)[k];
                 mine.push_back(s);
             }
         }
+        if (!mine.empty()) q_cv_.notify_all();
         for (;;) {
             uint64_t seen;
             {
@@ -639,7 +656,7 @@ public:
 
     /// (layer, e) here and read: its slot pinned (an ask - the policy sees it), else -1.  mat_of() reads it until
     /// unpin().  Nothing is read for an expert not here.
-    int acquire(int layer, int e) {
+    int acquire(int layer, int e, bool touch = true) {
         if (!covers(layer) || e < 0 || e >= geo_[(size_t) layer].n_exp) return -1;
         std::lock_guard<std::mutex> lk(mu_);
         const int s = where_[(size_t) layer][(size_t) e];
@@ -647,16 +664,21 @@ public:
         settle(s);
         Slot& sp = slots_[(size_t) s];
         if (sp.state != kReady || sp.layer != layer || sp.e != e) return -1;
-        ask(layer, e);
+        if (touch) ask(layer, e);
         if (sp.guess) {
             counts_.guess_used.fetch_add(1, std::memory_order_relaxed);
             sp.guess = false;
-        } else {
+        } else if (touch) {
             counts_.hits.fetch_add(1, std::memory_order_relaxed);
         }
         ++sp.pin;
-        unlink(s);
-        link_back(s);
+        if (touch) {
+            sp.last_ask = ++ask_clock_;
+            if (cfg_.policy != kHyp) {
+                unlink(s);
+                link_back(s);
+            }
+        }
         return s;
     }
     const uint8_t* mat_of(int s, int r) const {
@@ -670,6 +692,43 @@ public:
     }
     bool is_pinned_slot(int s) const {
         return s >= 0 && slots_[(size_t) s].dev_base != nullptr;
+    }
+    /// Strictly non-mutating speculative pin for WS2b PreStage: pins a kReady GPU-pinned slot WITHOUT modifying
+    /// hits, guess_used, ask(), heat_, last_ask, or LRU eviction order so speculative misses never pollute stats.
+    int try_pin_pinned(int layer, int e) {
+        if (!covers(layer) || e < 0 || e >= geo_[(size_t) layer].n_exp) return -1;
+        std::lock_guard<std::mutex> lk(mu_);
+        int s = where_[(size_t) layer][(size_t) e];
+        if (s < 0) return -1;
+        settle(s);
+        s = where_[(size_t) layer][(size_t) e];
+        if (s < 0) return -1;
+        Slot& sp = slots_[(size_t) s];
+        if (sp.state != kReady || sp.layer != layer || sp.e != e || sp.dev_base == nullptr) return -1;
+        ++sp.pin;
+        return s;
+    }
+    /// Record a confirmed cache hit for a speculatively pinned WS2b PreStage expert that was actually routed:
+    /// updates hits/guess_used, ask()/heat_, last_ask, and LRU position so hot PreStage experts are never evicted.
+    void touch_hit(int layer, int e) {
+        if (!covers(layer) || e < 0 || e >= geo_[(size_t) layer].n_exp) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        const int s = where_[(size_t) layer][(size_t) e];
+        if (s < 0) return;
+        Slot& sp = slots_[(size_t) s];
+        if (sp.state != kReady || sp.layer != layer || sp.e != e) return;
+        ask(layer, e);
+        if (sp.guess) {
+            counts_.guess_used.fetch_add(1, std::memory_order_relaxed);
+            sp.guess = false;
+        } else {
+            counts_.hits.fetch_add(1, std::memory_order_relaxed);
+        }
+        sp.last_ask = ++ask_clock_;
+        if (cfg_.policy != kHyp) {
+            unlink(s);
+            link_back(s);
+        }
     }
     void unpin(int s) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -792,6 +851,7 @@ private:
         int layer = -1, e = -1, pin = 0;
         uint8_t state = kFree;              // (mu_)
         bool guess = false;                 // read on a guess, not asked for since
+        uint64_t last_ask = 0;
         int prev = -1, next = -1;           // the policy's order (oldest first): every slot not free
         std::atomic<int> left{0};           // its matrices' reads still to land
         std::atomic<bool> bad{false};       // a read failed
@@ -832,7 +892,7 @@ private:
     }
     void ask(int layer, int e) {   // (lfu's heat)
         heat_[(size_t) layer][(size_t) e] += 1.0f;
-        if (cfg_.policy == kLfu && cfg_.decay_every > 0 && ++asks_[(size_t) layer] % (uint64_t) cfg_.decay_every == 0)
+        if ((cfg_.policy == kLfu || cfg_.policy == kHyp) && cfg_.decay_every > 0 && ++asks_[(size_t) layer] % (uint64_t) cfg_.decay_every == 0)
             for (float& x : heat_[(size_t) layer]) x *= cfg_.decay;
     }
     // the slot empty again (its expert forgotten, its place in the order gone)
@@ -876,12 +936,13 @@ private:
         q_cv_.notify_all();
     }
     // slot s takes (layer, e): its three reads queued (mu_ held).  front: first in the policy's order (preload)
-    void fill(int s, int layer, int e, bool guess, int pin, bool front) {
+    void fill(int s, int layer, int e, bool guess, int pin, bool front, bool notify = true) {
         Slot& sp = slots_[(size_t) s];
         sp.layer = layer;
         sp.e = e;
         sp.pin = pin;
         sp.guess = guess;
+        sp.last_ask = ++ask_clock_;
         sp.state = kLoading;
         sp.bad.store(false, std::memory_order_relaxed);
         sp.left.store(3, std::memory_order_release);
@@ -906,7 +967,7 @@ private:
                 (guess ? guess_q_ : demand_q_).push_back(j);
             }
         }
-        q_cv_.notify_all();
+        if (notify) q_cv_.notify_all();
         counts_.bytes.fetch_add((int64_t) (g.bytes[0] + g.bytes[1] + g.bytes[2]), std::memory_order_relaxed);
     }
     // a chunk more for class k, while the budget and the free RAM allow (mu_ held)
@@ -953,9 +1014,50 @@ private:
     }
     // the slot to give up in class k: the oldest unpinned read one (lru), or of those the lowest heat (lfu).
     // -1: none - or a landed read failed on the way and freed its slot (mu_ held)
-    int victim(int k) {
+    float hyp_score(const Slot& sp) const {
+        const uint64_t age = ask_clock_ >= sp.last_ask ? ask_clock_ - sp.last_ask + 1 : 1;
+        return heat_[(size_t) sp.layer][(size_t) sp.e] / (float) age;
+    }
+    int victim(int k, bool for_guess = false) {
         SClass& sc = classes_[(size_t) k];
-        int best = -1;
+        if (cfg_.policy == kHyp && sc.nalloc > 0) {
+            const int n_sample = std::max(1, std::min(256, cfg_.hyp_k));
+            int best = -1, best_g = -1;
+            float bs = 0.0f, bgs = 0.0f;
+            for (int i = 0; i < n_sample; ++i) {
+                hyp_rng_ ^= hyp_rng_ << 13;
+                hyp_rng_ ^= hyp_rng_ >> 7;
+                hyp_rng_ ^= hyp_rng_ << 17;
+                const int s = (int) (sc.first + (hyp_rng_ % sc.nalloc));
+                Slot& sp = slots_[(size_t) s];
+                if (sp.state == kLoading) {
+                    settle(s);
+                    if (!sc.free.empty()) return -1;
+                }
+                if (sp.state == kReady && sp.pin == 0) {
+                    const float scv = hyp_score(sp);
+                    if (for_guess && sp.guess && (best_g < 0 || scv < bgs)) {
+                        best_g = s;
+                        bgs = scv;
+                    }
+                    if (best < 0 || scv < bs) {
+                        best = s;
+                        bs = scv;
+                    }
+                }
+            }
+            if (for_guess) {
+                if (best_g >= 0) return best_g;
+                if (best >= 0) {
+                    const Slot& sb = slots_[(size_t) best];
+                    const uint64_t age = ask_clock_ >= sb.last_ask ? ask_clock_ - sb.last_ask + 1 : 1;
+                    if (age * 8 >= sc.nalloc || heat_[(size_t) sb.layer][(size_t) sb.e] < 1.0f) return best;
+                }
+                return -1;
+            }
+            if (best >= 0) return best;
+        }
+        int best = -1, best_g = -1;
         float bh = 0.0f;
         for (int s = sc.head; s >= 0;) {
             Slot& sp = slots_[(size_t) s];
@@ -966,23 +1068,30 @@ private:
             }
             if (sp.state == kReady && sp.pin == 0) {
                 if (cfg_.policy == kLru) return s;
-                const float h = heat_[(size_t) sp.layer][(size_t) sp.e];
+                if (for_guess && sp.guess && best_g < 0) best_g = s;
+                const float h = (cfg_.policy == kHyp && !for_guess) ? hyp_score(sp)
+                                                                    : heat_[(size_t) sp.layer][(size_t) sp.e];
                 if (best < 0 || h < bh) {
                     best = s;
                     bh = h;
+                    if (!for_guess && bh <= 0.0f) return best;   // heat is non-negative: first 0.0 wins ties
                 }
             }
             s = nx;
         }
+        if (for_guess) {
+            if (best_g >= 0) return best_g;   // recycle an unasked guess before touching a warm slot
+            if (best >= 0 && bh >= 1.0f) return -1;   // protect actively warm LFU slots from speculative guesses
+        }
         return best;
     }
     // a slot for a new expert of class k: a free one, a new chunk's, or (evict) one given up (mu_ held); -1: none
-    int take_slot(int k, bool evict) {
+    int take_slot(int k, bool evict, bool for_guess = false) {
         if (k < 0 || (size_t) k >= classes_.size()) return -1;
         SClass& sc = classes_[(size_t) k];
         if (sc.free.empty()) grow(k);
         if (sc.free.empty() && evict) {
-            const int v = victim(k);
+            const int v = victim(k, for_guess);
             if (v >= 0) {
                 if (slots_[(size_t) v].guess) counts_.guess_wasted.fetch_add(1, std::memory_order_relaxed);
                 counts_.evicted.fetch_add(1, std::memory_order_relaxed);
@@ -1105,20 +1214,42 @@ private:
         std::vector<char> tried;
         for (;;) {
             Job j;
+            bool is_guess_job = false;
             {
                 std::unique_lock<std::mutex> lk(q_mu_);
-                q_cv_.wait(lk, [&] { return quit_ || !demand_q_.empty() || !guess_q_.empty(); });
+                q_cv_.wait(lk, [&] {
+                    if (quit_ || !demand_q_.empty()) return true;
+                    if (guess_q_.empty()) return false;
+                    return cfg_.max_guess_inflight <= 0 ||
+                           (demand_inflight_ == 0 && guess_inflight_ < cfg_.max_guess_inflight);
+                });
                 if (quit_) break;
-                std::deque<Job>& q = !demand_q_.empty() ? demand_q_ : guess_q_;
-                j = q.front();
-                q.pop_front();
+                if (!demand_q_.empty()) {
+                    j = demand_q_.front();
+                    demand_q_.pop_front();
+                    ++demand_inflight_;
+                    is_guess_job = false;
+                } else {
+                    j = guess_q_.front();
+                    guess_q_.pop_front();
+                    ++guess_inflight_;
+                    is_guess_job = true;
+                }
             }
             if (cfg_.before_read) cfg_.before_read(ReadNote{j.layer, j.e, j.r, j.guess, j.dst, j.off, j.len});
             const bool ok = read(j, own, tried);
+            bool wake_guess = false;
+            {
+                std::lock_guard<std::mutex> lk(q_mu_);
+                if (is_guess_job) --guess_inflight_;
+                else --demand_inflight_;
+                wake_guess = cfg_.max_guess_inflight > 0 && !guess_q_.empty() &&
+                             demand_inflight_ == 0 && guess_inflight_ < cfg_.max_guess_inflight;
+            }
+            if (wake_guess) q_cv_.notify_all();
             Slot& sp = slots_[(size_t) j.slot];
             if (!ok) sp.bad.store(true, std::memory_order_release);
-            sp.left.fetch_sub(1, std::memory_order_acq_rel);
-            landed();
+            if (sp.left.fetch_sub(1, std::memory_order_acq_rel) == 1) landed();
         }
         for (os::fd_t f : own) os::close_fd(f);
     }
@@ -1146,6 +1277,7 @@ private:
     std::mutex q_mu_;
     std::condition_variable q_cv_;
     std::deque<Job> demand_q_, guess_q_;
+    int demand_inflight_ = 0, guess_inflight_ = 0;
     bool quit_ = false;
     std::mutex done_mu_;
     std::condition_variable done_cv_;
@@ -1156,6 +1288,8 @@ private:
     std::condition_variable w_cv_;
     bool w_quit_ = false;
     std::thread w_th_;
+    uint64_t ask_clock_ = 0;
+    uint64_t hyp_rng_ = 0x9e3779b97f4a7c15ull;
     Counts counts_;
 };
 

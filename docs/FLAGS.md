@@ -294,7 +294,7 @@ python tools/nemochonk/kv_quick.py --control $control --engine build/nc/maya-nem
 
 **Binary:** `maya-ds4` (`src/ds4/ds4_main.cpp`) · **Backends:** CUDA, HIP, Intel SYCL (1214 experimental)
 
-- **Model & placement:** `--pack DIR`, `--gpus 0,1,...`, `--tp N` (tensor-parallel group size), `--layer-split`, `--max-context N`, `--reserve-mib N`, `--vram-experts F`, `--cpu-threads N`, `--threads on|off`, `--mmap-experts on|off|auto`, `--ssd-cache GB|auto|off`, `--ssd-policy lru|lfu`, `--expert-profile FILE|none`, `--no-expert-cache`, `--profile-readonly`, `--profile-out OUT`.
+- **Model & placement:** `--pack DIR`, `--gpus 0,1,...`, `--tp N` (tensor-parallel group size), `--layer-split`, `--max-context N`, `--reserve-mib N`, `--vram-experts F`, `--cpu-threads N`, `--threads on|off`, `--mmap-experts on|off|auto`, `--ssd-cache GB|auto|off`, `--ssd-policy lru|lfu`, `--ahead-pred FILE`, `--ahead-pred-min-par N`, `--expert-profile FILE|none`, `--no-expert-cache`, `--profile-readonly`, `--profile-out OUT`.
 - **Concurrency, drafting & parity:** `--parallel N` (`1`–`8`), `--prefill-chunk N`, `--dspark on|off|none`, `--dspark-conf F`, `--suffix-draft N`, `--vision on|off`, `--experts N` (lossy: route top-N only), **`--repeatable`** (**v1.2.31+**: pins expert placement with `--no-expert-cache`, no PCIe lane split, read-only profile, and enables last-token decode windowing for deterministic solo and concurrent parity).
 - **Ablation & diagnostics:** `--ablate FILE` (`--ablate-layer`, `--ablate-scale`, `--ablate-default`), `--pack-info`, `--profile-run FILE`, `--spec-eval FILE`, `--ppl FILE`, `--sampler-test N`, `--multi-check`, `--parts-check`, `--marks-check`, `--graphs-check`, `--version`.
 - **Key environment variables:**
