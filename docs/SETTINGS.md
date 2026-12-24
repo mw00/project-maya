@@ -3758,6 +3758,7 @@ Both need `MAYA_NC_TP_IDX0=1` and the index pool.
 | `MAYA_NC_IDX_POOL_FOCUS_GPU` | the planner's pick | With `MAYA_NC_IDX_POOL_FOCUS=1`: which GPU. |
 | `MAYA_NC_IDX_TIMING` | unset | Debug: per-chunk index timing lines. |
 | `MAYA_NC_IDX_SEL_DUMP` | unset | Debug, `<file>`: a per-query hash of the selected rows (with `MAYA_NC_GRAPH=0`). |
+| `MAYA_NC_ROUTER_BF16=1` | off | CUDA, tensor parallel: an expert router stored as FP32 whose every value is exactly a BF16 value also gets a BF16 copy (3 MB a layer and GPU for NemoChonk Nano), and steps of up to 8 rows run it in one launch with the latent projection. The weights are the same; prompt steps are unchanged. A router with any other value keeps the FP32 path. |
 
 ## NemoChonk Nano: the prompt lookup through JSON escaping (`MAYA_NC_LOOKUP_JSON`)
 
