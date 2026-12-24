@@ -158,11 +158,11 @@ class TestNemoChonkFrontend(unittest.TestCase):
         svc.default_effort = "none"
         self.assertFalse(prepare()[1])
         svc.shared = {"reasoning_effort": "low"}
-        self.assertIn('"reasoning_effort": "max"', self.tok.decode(prepare(thinking_effort="max")[0]))
-        self.assertTrue(prepare(reasoning={"effort": "high"}, thinking_effort="bogus")[1])
-        self.assertFalse(prepare(reasoning_effort=False, thinking_effort="high")[1])
+        self.assertIn('"reasoning_effort": "max"', self.tok.decode(prepare(reasoning_effort="max")[0]))
+        self.assertIn('"reasoning_effort": "high"', self.tok.decode(prepare(reasoning={"effort": "high"})[0]))
+        self.assertFalse(prepare(reasoning_effort=False, reasoning={"effort": "high"})[1])
         with self.assertRaises(ValueError):
-            prepare(thinking_effort="bogus")
+            prepare(reasoning_effort="bogus")
         eng.info = {"think_open": 1}
         self.assertFalse(prepare()[1])
         self.assertFalse(prepare()[-1].get("_starts_after"))
@@ -191,7 +191,7 @@ class TestNemoChonkFrontend(unittest.TestCase):
                                     tool_choice={"type": "tool", "name": "ping"}, output_config={"effort": "high"})
                     else:
                         body.update(tools=[{"type": "function", "function": {"name": "ping"}}],
-                                    tool_choice="required", thinking_effort="high")
+                                    tool_choice="required", reasoning_effort="high")
                     eng.calls.clear()
                     req = urllib.request.Request(base + api, json.dumps(body).encode(), {"Content-Type": "application/json"})
                     with urllib.request.urlopen(req, timeout=10) as r:

@@ -4008,10 +4008,10 @@ class Service:
     def with_shared(self, req: dict, api: str) -> dict:
         """The request with the shared thinking level and max tokens filled in where it has none of its own."""
         if self.nc_tool_thinking and api == "openai":
-            # Resolve the alias before shared defaults. False explicitly disables reasoning.
+            # An explicit False must disable reasoning even when a shared level is set.
             reasoning = req.get("reasoning")
             nested = reasoning.get("effort") if isinstance(reasoning, dict) else None
-            for value in (req.get("reasoning_effort"), nested, req.get("thinking_effort")):
+            for value in (req.get("reasoning_effort"), nested):
                 if value is not None and value != "":
                     req = {**req, "reasoning_effort": "none" if value is False else value}
                     break

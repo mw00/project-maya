@@ -3470,7 +3470,7 @@ those already take the two-pass path.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `MAYA_NC_TOOL_THINKING` | off | Set to `1` in the server environment or the run config's `env` to allow reasoning before OpenAI required or named calls and Anthropic `any` or `tool` calls. Chat Completions also accepts `thinking_effort` after `reasoning_effort` and `reasoning.effort` in precedence. |
+| `MAYA_NC_TOOL_THINKING` | off | Set to `1` in the server environment or the run config's `env` to allow reasoning before OpenAI required or named calls and Anthropic `any` or `tool` calls. |
 
 Rebuild `maya-nemochonk` for the one-pass path. The server keeps the call prefill on older engines, with thinking
 disabled or when the output limit is too small for both steps. Reasoning streams as usual. Forced calls are sent
