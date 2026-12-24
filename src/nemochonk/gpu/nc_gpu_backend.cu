@@ -15,6 +15,7 @@
 #include "nc_kv_stream_plan.h"
 #include "nc_uma_plan.h"
 #include "nc_threads.h"
+#include "nc_startup.h"
 #include "nc_tiers.h"
 #include "nc_vision.h"
 #include "gpu/nc_pdl.cuh"
@@ -112,6 +113,7 @@ static inline void nc_win_prefetch_ranges(const void * const * ptrs, const size_
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <exception>
 #include <system_error>
 #include <mutex>
 #include <set>
@@ -20798,6 +20800,7 @@ class cuda_backend final : public backend {
   public:
     cuda_backend(const model & m, const cuda_backend_options & opt) : m_(m), opt_(opt) {
         const hparams & hp = m.hp;
+        nc::startup_phase("backend init begins");
         E_ = hp.n_embd;
         S_ = hp.hc_mult;
         H_ = hp.n_head;
@@ -22505,6 +22508,7 @@ class cuda_backend final : public backend {
                 }
                 kv_ram_planned_bytes_ *= (kv_host_shared_ ? 1 : tp_n_);
                 tp_w_ = tp_w;
+                nc::startup_phase("CUDA devices up and TP plan made");
                 for (int d = 0; d < N_dev; ++d) {
                     TpShard & sh = devs_[(size_t) d].sh;
                     sh.g0 = g0v[(size_t) d]; sh.g_n = gnv[(size_t) d];
@@ -22543,12 +22547,18 @@ class cuda_backend final : public backend {
             if (*po) { profile_out_path_ = po; }
         }
         exp_counts_.assign((size_t) total_layers_all * (size_t) n_exp_, 0);
+        // the weight upload can run one thread per GPU (MAYA_NC_UPLOAD_THREADS): allocation records under a lock
+        std::mutex up_alloc_m;
+        auto push_alloc = [&](int di, uint8_t * p) {
+            std::lock_guard<std::mutex> lk(up_alloc_m);
+            allocs_.emplace_back(di, p);
+        };
         auto upload_raw_dev = [&](const gguf_tensor & t, int di, uint64_t & up) -> uint8_t * {
             cudaSetDevice(devs_[(size_t) di].runtime);
             uint8_t * p = nullptr;
             NCCK(cudaMalloc(&p, t.nbytes ? t.nbytes : 1));
             if (t.nbytes) { upload_h2d_chunked(p, direct_file_for(t), t.data, t.file_offset, (size_t) t.nbytes); }
-            allocs_.emplace_back(di, p);
+            push_alloc(di, p);
             up += t.nbytes;
             return p;
         };
@@ -22559,7 +22569,7 @@ class cuda_backend final : public backend {
             float * p = nullptr;
             NCCK(cudaMalloc(&p, v.size() * sizeof(float)));
             NCCK(cudaMemcpy(p, v.data(), v.size() * sizeof(float), cudaMemcpyHostToDevice));
-            allocs_.emplace_back(di, reinterpret_cast<uint8_t *>(p));
+            push_alloc(di, reinterpret_cast<uint8_t *>(p));
             up += v.size() * sizeof(float);
             return p;
         };
@@ -22573,14 +22583,13 @@ class cuda_backend final : public backend {
             float * p = nullptr;
             NCCK(cudaMalloc(&p, d.size() * sizeof(float)));
             NCCK(cudaMemcpy(p, d.data(), d.size() * sizeof(float), cudaMemcpyHostToDevice));
-            allocs_.emplace_back(di, reinterpret_cast<uint8_t *>(p));
+            push_alloc(di, reinterpret_cast<uint8_t *>(p));
             up += d.size() * sizeof(float);
             return p;
         };
         // Repack Q8_0 rows into 16B-aligned [int8 q[n_out, n_in], fp16 d[n_out, n_in/32]] for 100%-BW streaming int4 loads
         // across CUDA, HIP (Halo/XTX), and SYCL (Arc B580).
-        std::vector<uint8_t> q8_pack_tmp;
-        std::vector<uint8_t> q8_src_tmp;
+        thread_local std::vector<uint8_t> q8_src_tmp;   // one per upload thread (the pack buffer is thread_local below)
         auto upload_q8_packed = [&](const uint8_t * src_base, size_t src_row_stride, int64_t n_in, int64_t n_out,
                                     int di, uint64_t & up, int n_blocks = 1, int64_t block_rows = 0,
                                     size_t block_stride = 0) -> DevMat {
@@ -22595,6 +22604,7 @@ class cuda_backend final : public backend {
             const size_t  d_off   = (q_bytes + 15u) & ~15u;
             const size_t  d_bytes = (size_t) n_out * (size_t) nb * 2u;
             const size_t  tot     = d_off + d_bytes;
+            thread_local std::vector<uint8_t> q8_pack_tmp;   // one per upload thread
             if (q8_pack_tmp.size() < tot) { q8_pack_tmp.resize(tot); }
             uint8_t * dst_q = q8_pack_tmp.data();
             uint8_t * dst_d = q8_pack_tmp.data() + d_off;
@@ -22619,7 +22629,7 @@ class cuda_backend final : public backend {
             uint8_t * p = nullptr;
             NCCK(cudaMalloc(&p, tot ? tot : 1));
             if (tot) { NCCK(cudaMemcpy(p, q8_pack_tmp.data(), tot, cudaMemcpyHostToDevice)); }
-            allocs_.emplace_back(di, p);
+            push_alloc(di, p);
             up += tot;
             dm.d    = p;
             dm.q8_q = reinterpret_cast<const int4 *>(p);
@@ -22653,7 +22663,7 @@ class cuda_backend final : public backend {
             uint8_t * p = nullptr;
             NCCK(cudaMalloc(&p, nb ? nb : 1));
             if (nb) { NCCK(cudaMemcpy(p, tp->data + (size_t) row0 * rb, nb, cudaMemcpyHostToDevice)); }
-            allocs_.emplace_back(di, p);
+            push_alloc(di, p);
             up += nb;
             dm.d = p;
             dm.type = tp->type;
@@ -22681,7 +22691,7 @@ class cuda_backend final : public backend {
                 NCCK(cudaMemcpy2D(p, rb_loc, tp->data + off_b, rb_full, rb_loc, (size_t) tp->ne[1],
                                 cudaMemcpyHostToDevice));
             }
-            allocs_.emplace_back(di, p);
+            push_alloc(di, p);
             up += nb;
             dm.d = p;
             dm.type = tp->type;
@@ -22710,7 +22720,7 @@ class cuda_backend final : public backend {
                                 (size_t) block_rows * rb, (size_t) slice_rows * rb, (size_t) n_blocks,
                                 cudaMemcpyHostToDevice));
             }
-            allocs_.emplace_back(di, p);
+            push_alloc(di, p);
             up += nb;
             dm.d = p;
             dm.type = tp->type;
@@ -22728,7 +22738,7 @@ class cuda_backend final : public backend {
             const size_t nb = (size_t) cnt * sizeof(float);
             NCCK(cudaMalloc(&p, nb ? nb : 4));
             if (nb) { NCCK(cudaMemcpy(p, v.data() + off, nb, cudaMemcpyHostToDevice)); }
-            allocs_.emplace_back(di, reinterpret_cast<uint8_t *>(p));
+            push_alloc(di, reinterpret_cast<uint8_t *>(p));
             up += nb;
             return p;
         };
@@ -22756,7 +22766,7 @@ class cuda_backend final : public backend {
             const size_t nb = out.size() * sizeof(float);
             NCCK(cudaMalloc(&p, nb));
             NCCK(cudaMemcpy(p, out.data(), nb, cudaMemcpyHostToDevice));
-            allocs_.emplace_back(di, reinterpret_cast<uint8_t *>(p));
+            push_alloc(di, reinterpret_cast<uint8_t *>(p));
             up += nb;
             return p;
         };
@@ -22990,14 +23000,14 @@ class cuda_backend final : public backend {
                                         cudaMemcpyHostToDevice));
                         NCCK(cudaMemcpy(const_cast<const uint8_t **>(l.dn_table_d), l.dn_ptrs_h.data(), tbytes,
                                         cudaMemcpyHostToDevice));
-                        allocs_.emplace_back(di, reinterpret_cast<uint8_t *>(const_cast<const uint8_t **>(l.up_table_d)));
-                        allocs_.emplace_back(di, reinterpret_cast<uint8_t *>(const_cast<const uint8_t **>(l.dn_table_d)));
+                        push_alloc(di, reinterpret_cast<uint8_t *>(const_cast<const uint8_t **>(l.up_table_d)));
+                        push_alloc(di, reinterpret_cast<uint8_t *>(const_cast<const uint8_t **>(l.dn_table_d)));
                         NCCK(cudaMalloc(&l.exp_tier_d, (size_t) n_exp_));
                         NCCK(cudaMemcpy(l.exp_tier_d, l.exp_tier.data(), (size_t) n_exp_, cudaMemcpyHostToDevice));
-                        allocs_.emplace_back(di, l.exp_tier_d);
+                        push_alloc(di, l.exp_tier_d);
                         NCCK(cudaMalloc(&l.exp_counts_d, (size_t) n_exp_ * sizeof(uint32_t)));
                         NCCK(cudaMemset(l.exp_counts_d, 0, (size_t) n_exp_ * sizeof(uint32_t)));
-                        allocs_.emplace_back(di, reinterpret_cast<uint8_t *>(l.exp_counts_d));
+                        push_alloc(di, reinterpret_cast<uint8_t *>(l.exp_counts_d));
                         uploaded_vram += 2u * tbytes + (size_t) n_exp_ * (1u + sizeof(uint32_t));
                     } else if (use_mixed_layer && n_helper > 0) {
                         // Mixed Lead + Helper expert split (profile-ranked hot experts on Lead, rest on Helper)
@@ -23051,8 +23061,8 @@ class cuda_backend final : public backend {
                                                    order.data(), n_vram, is_identity);
                             upload_experts_to_vram(dn_vram_d, l.dn_df, l.h_dn_src, l.dn_file_off, l.dn_stride,
                                                    order.data(), n_vram, is_identity);
-                            allocs_.emplace_back(di, up_vram_d);
-                            allocs_.emplace_back(di, dn_vram_d);
+                            push_alloc(di, up_vram_d);
+                            push_alloc(di, dn_vram_d);
                             uploaded_vram += ub + db;
                             for (uint32_t j = 0; j < n_vram; ++j) {
                                 const uint32_t e = order[j];
@@ -23095,8 +23105,8 @@ class cuda_backend final : public backend {
                                                        order.data() + n_vram, n_helper, is_identity);
                                 upload_experts_to_vram(h_dn_d, l.dn_df, l.h_dn_src, l.dn_file_off, l.dn_stride,
                                                        order.data() + n_vram, n_helper, is_identity);
-                                allocs_.emplace_back(helper_di_, h_up_d);
-                                allocs_.emplace_back(helper_di_, h_dn_d);
+                                push_alloc(helper_di_, h_up_d);
+                                push_alloc(helper_di_, h_dn_d);
                                 uploaded_vram += ub + db;
                                 for (uint32_t j = 0; j < n_helper; ++j) {
                                     const uint32_t e = order[n_vram + j];
@@ -23114,8 +23124,8 @@ class cuda_backend final : public backend {
                                             l.helper_up_ptrs_h.data(), tbytes, cudaMemcpyHostToDevice));
                             NCCK(cudaMemcpy(const_cast<const uint8_t **>(l.helper_dn_table_d),
                                             l.helper_dn_ptrs_h.data(), tbytes, cudaMemcpyHostToDevice));
-                            allocs_.emplace_back(helper_di_, reinterpret_cast<uint8_t *>(const_cast<const uint8_t **>(l.helper_up_table_d)));
-                            allocs_.emplace_back(helper_di_, reinterpret_cast<uint8_t *>(const_cast<const uint8_t **>(l.helper_dn_table_d)));
+                            push_alloc(helper_di_, reinterpret_cast<uint8_t *>(const_cast<const uint8_t **>(l.helper_up_table_d)));
+                            push_alloc(helper_di_, reinterpret_cast<uint8_t *>(const_cast<const uint8_t **>(l.helper_dn_table_d)));
                             uploaded_vram += 2u * tbytes;
                         }
 
@@ -23182,8 +23192,8 @@ class cuda_backend final : public backend {
                                         cudaMemcpyHostToDevice));
                         NCCK(cudaMemcpy(const_cast<const uint8_t **>(l.dn_table_d), l.dn_ptrs_h.data(), tbytes,
                                         cudaMemcpyHostToDevice));
-                        allocs_.emplace_back(di, reinterpret_cast<uint8_t *>(const_cast<const uint8_t **>(l.up_table_d)));
-                        allocs_.emplace_back(di, reinterpret_cast<uint8_t *>(const_cast<const uint8_t **>(l.dn_table_d)));
+                        push_alloc(di, reinterpret_cast<uint8_t *>(const_cast<const uint8_t **>(l.up_table_d)));
+                        push_alloc(di, reinterpret_cast<uint8_t *>(const_cast<const uint8_t **>(l.dn_table_d)));
                         uploaded_vram += 2u * tbytes;
 
                         // Per-layer packed exchange slot (single D2H DMA + zero-copy hit tracking)
@@ -23267,8 +23277,8 @@ class cuda_backend final : public backend {
                                                        ord.data(), n_vram, !has_hot);
                                 upload_experts_to_vram(l.dn_vram_d, l.dn_df, l.h_dn_src, l.dn_file_off, l.dn_stride,
                                                        ord.data(), n_vram, !has_hot);
-                                allocs_.emplace_back(di, l.up_vram_d);
-                                allocs_.emplace_back(di, l.dn_vram_d);
+                                push_alloc(di, l.up_vram_d);
+                                push_alloc(di, l.dn_vram_d);
                                 uploaded_vram += ub + db;
                                 l.n_vram_slots = n_vram;
                                 l.n_vram = n_vram;
@@ -23584,8 +23594,8 @@ class cuda_backend final : public backend {
                                                         NCCK(cudaMalloc(reinterpret_cast<void **>(&l.dn_table_dec_d), tb));
                                                         NCCK(cudaMemcpy(const_cast<const uint8_t **>(l.up_table_dec_d), up_dec.data(), tb, cudaMemcpyHostToDevice));
                                                         NCCK(cudaMemcpy(const_cast<const uint8_t **>(l.dn_table_dec_d), dn_dec.data(), tb, cudaMemcpyHostToDevice));
-                                                        allocs_.emplace_back(di, reinterpret_cast<uint8_t *>(const_cast<const uint8_t **>(l.up_table_dec_d)));
-                                                        allocs_.emplace_back(di, reinterpret_cast<uint8_t *>(const_cast<const uint8_t **>(l.dn_table_dec_d)));
+                                                        push_alloc(di, reinterpret_cast<uint8_t *>(const_cast<const uint8_t **>(l.up_table_dec_d)));
+                                                        push_alloc(di, reinterpret_cast<uint8_t *>(const_cast<const uint8_t **>(l.dn_table_dec_d)));
                                                         l.up_ptrs_dec_h = std::move(up_dec);
                                                         l.dn_ptrs_dec_h = std::move(dn_dec);
                                                         uploaded_vram += 2u * tb;
@@ -23723,14 +23733,14 @@ class cuda_backend final : public backend {
                                         cudaMemcpyHostToDevice));
                         NCCK(cudaMemcpy(const_cast<const uint8_t **>(l.dn_table_d), l.dn_ptrs_h.data(), tbytes,
                                         cudaMemcpyHostToDevice));
-                        allocs_.emplace_back(di, reinterpret_cast<uint8_t *>(const_cast<const uint8_t **>(l.up_table_d)));
-                        allocs_.emplace_back(di, reinterpret_cast<uint8_t *>(const_cast<const uint8_t **>(l.dn_table_d)));
+                        push_alloc(di, reinterpret_cast<uint8_t *>(const_cast<const uint8_t **>(l.up_table_d)));
+                        push_alloc(di, reinterpret_cast<uint8_t *>(const_cast<const uint8_t **>(l.dn_table_d)));
                         NCCK(cudaMalloc(&l.exp_tier_d, (size_t) n_exp_));
                         NCCK(cudaMemcpy(l.exp_tier_d, l.exp_tier.data(), (size_t) n_exp_, cudaMemcpyHostToDevice));
-                        allocs_.emplace_back(di, l.exp_tier_d);
+                        push_alloc(di, l.exp_tier_d);
                         NCCK(cudaMalloc(&l.exp_counts_d, (size_t) n_exp_ * sizeof(uint32_t)));
                         NCCK(cudaMemset(l.exp_counts_d, 0, (size_t) n_exp_ * sizeof(uint32_t)));
-                        allocs_.emplace_back(di, reinterpret_cast<uint8_t *>(l.exp_counts_d));
+                        push_alloc(di, reinterpret_cast<uint8_t *>(l.exp_counts_d));
                         uploaded_vram += 2u * tbytes + (size_t) n_exp_ * (1u + sizeof(uint32_t));
                     }
                 }
@@ -23738,19 +23748,31 @@ class cuda_backend final : public backend {
         };
 
         if (tp_) {
-            auto upload_tp_layer = [&](const layer_tensors & t, uint32_t il, int g_idx, int s_idx,
-                                       std::vector<LayerGpu> & dst_vec) {
+            // per layer, what every device's share needs (made in order, before any upload thread starts)
+            struct TpLayerPlan { std::vector<int64_t> fd0_l, fdn_l; };
+            auto plan_tp_layer = [&](const layer_tensors & t, uint32_t il, std::vector<LayerGpu> & dst_vec) {
                 dst_vec.resize((size_t) tp_n_);
-                std::vector<int64_t> fd0_l, fdn_l;
+                TpLayerPlan pl;
                 if (t.ffn == ffn_kind::dense) {
                     const int64_t fw = hp.n_ff[il];
                     const int64_t l_bs = std::max<int64_t>(32, tensor_block(t.ffn_down));
                     const int64_t fa = (l_bs > 64) ? l_bs : ((fw >= 64 * (int64_t) tp_n_ && (fw % 64) == 0) ? 64 : l_bs);
-                    if (!split_aligned(fw, fa, tp_w_, fd0_l, fdn_l, 1)) {
+                    if (!split_aligned(fw, fa, tp_w_, pl.fd0_l, pl.fdn_l, 1)) {
                         throw error("cuda backend: unable to split dense FFN width across TP devices");
                     }
                 }
-                for (int di = 0; di < tp_n_; ++di) {
+                return pl;
+            };
+            // one upload thread per GPU (opt-in MAYA_NC_UPLOAD_THREADS=1; default 0: one thread, device after device)
+            const char * ut_env = std::getenv("MAYA_NC_UPLOAD_THREADS");
+            const bool up_threads = tp_n_ > 1 && ut_env != nullptr && std::string(ut_env) == "1";
+            // one device's share of one layer; `uploaded_vram` here is the caller's counter (its own per thread)
+            auto upload_tp_layer_dev = [&](const layer_tensors & t, uint32_t il, int g_idx, int s_idx,
+                                           std::vector<LayerGpu> & dst_vec, const TpLayerPlan & pl, int di,
+                                           uint64_t & uploaded_vram) {
+                const std::vector<int64_t> & fd0_l = pl.fd0_l;
+                const std::vector<int64_t> & fdn_l = pl.fdn_l;
+                {
                     const uint64_t b0_di = uploaded_vram;
                     const TpShard & sh = devs_[(size_t) di].sh;
                     LayerGpu & l = dst_vec[(size_t) di];
@@ -23830,7 +23852,7 @@ class cuda_backend final : public backend {
                             NCCK(cudaMalloc(&p_up, (size_t) n_exp_ * up_st_loc));
                             NCCK(cudaMemcpy2D(p_up, up_st_loc, t.ffn_up_exps->data + (size_t) sh.fx0 * up_rb,
                                             up_st_full, up_st_loc, (size_t) n_exp_, cudaMemcpyHostToDevice));
-                            allocs_.emplace_back(di, p_up);
+                            push_alloc(di, p_up);
                             uploaded_vram += (uint64_t) n_exp_ * up_st_loc;
                             l.ffn_up_exps = {p_up, t.ffn_up_exps->type, L_, sh.fx_n, up_rb, up_st_loc};
 
@@ -23843,7 +23865,7 @@ class cuda_backend final : public backend {
                             NCCK(cudaMemcpy2D(p_dn, dn_rb_loc, t.ffn_down_exps->data + dn_off_b,
                                             dn_rb_full, dn_rb_loc, (size_t) n_exp_ * (size_t) L_,
                                             cudaMemcpyHostToDevice));
-                            allocs_.emplace_back(di, p_dn);
+                            push_alloc(di, p_dn);
                             uploaded_vram += (uint64_t) n_exp_ * dn_st_loc;
                             l.ffn_down_exps = {p_dn, t.ffn_down_exps->type, sh.fx_n, L_, dn_rb_loc, dn_st_loc};
                         }
@@ -23859,7 +23881,7 @@ class cuda_backend final : public backend {
                         devs_[(size_t) di].vram_weights += (d_di > exp_b) ? (d_di - exp_b) : 0u;
                     }
                 }
-                if (host_regs_.regions.empty() && t.ffn == ffn_kind::moe) {
+                if (!up_threads && host_regs_.regions.empty() && t.ffn == ffn_kind::moe) {
                     if (t.ffn_up_exps && t.ffn_up_exps->data) {
                         tiers::drop_clean_pages(t.ffn_up_exps->data, t.ffn_up_exps->nbytes);
                     }
@@ -23868,8 +23890,17 @@ class cuda_backend final : public backend {
                     }
                 }
             };
+            auto upload_tp_layer = [&](const layer_tensors & t, uint32_t il, int g_idx, int s_idx,
+                                       std::vector<LayerGpu> & dst_vec) {
+                const TpLayerPlan pl = plan_tp_layer(t, il, dst_vec);
+                for (int di = 0; di < tp_n_; ++di) {
+                    upload_tp_layer_dev(t, il, g_idx, s_idx, dst_vec, pl, di, uploaded_vram);
+                }
+            };
 
             layers_tp_.resize(n_layer_);
+            struct TpJob { const layer_tensors * t; uint32_t il; int g_idx, s_idx; std::vector<LayerGpu> * dst; TpLayerPlan pl; };
+            std::vector<TpJob> tp_jobs;
             for (uint32_t il = 0; il < n_layer_; ++il) {
                 const layer_tensors & t = m.layers[il];
                 int g_idx = -1, s_idx = -1;
@@ -23880,11 +23911,56 @@ class cuda_backend final : public backend {
                     exp_vram_cnt += n_exp_;
                 }
                 total_model_bytes += layer_bytes[il];
-                upload_tp_layer(t, il, g_idx, s_idx, layers_tp_[il]);
+                if (up_threads) {
+                    tp_jobs.push_back({&t, il, g_idx, s_idx, &layers_tp_[il], plan_tp_layer(t, il, layers_tp_[il])});
+                } else {
+                    upload_tp_layer(t, il, g_idx, s_idx, layers_tp_[il]);
+                }
             }
             if (mtp_) {
                 total_model_bytes += mtp_mand_bytes + mtp_exp_bytes;
-                upload_tp_layer(m.layers[n_layer_], n_layer_, -1, -1, mtp_tp_);
+                if (up_threads) {
+                    tp_jobs.push_back({&m.layers[n_layer_], n_layer_, -1, -1, &mtp_tp_, plan_tp_layer(m.layers[n_layer_], n_layer_, mtp_tp_)});
+                } else {
+                    upload_tp_layer(m.layers[n_layer_], n_layer_, -1, -1, mtp_tp_);
+                }
+            }
+            if (up_threads) {
+                std::vector<uint64_t>           up_dev((size_t) tp_n_, 0);
+                std::vector<std::exception_ptr> up_err((size_t) tp_n_);
+                std::vector<std::thread>        up_th;
+                for (int di = 0; di < tp_n_; ++di) {
+                    up_th.emplace_back([&, di] {
+                        try {
+                            cudaSetDevice(devs_[(size_t) di].runtime);
+                            for (const TpJob & j : tp_jobs) {
+                                upload_tp_layer_dev(*j.t, j.il, j.g_idx, j.s_idx, *j.dst, j.pl, di, up_dev[(size_t) di]);
+                            }
+                            NCCK(cudaDeviceSynchronize());
+                            std::fprintf(stderr, "maya-nemochonk: startup: GPU%d weights uploaded (%.2f GiB) at %.0f ms\n",
+                                         di, (double) up_dev[(size_t) di] / (double) (1ull << 30), nc::startup_ms());
+                        } catch (...) {
+                            up_err[(size_t) di] = std::current_exception();
+                        }
+                    });
+                }
+                for (auto & th : up_th) { th.join(); }
+                for (auto & e : up_err) {
+                    if (e) { std::rethrow_exception(e); }
+                }
+                for (uint64_t u : up_dev) { uploaded_vram += u; }
+                if (host_regs_.regions.empty()) {
+                    for (const TpJob & j : tp_jobs) {
+                        if (j.t->ffn == ffn_kind::moe) {
+                            if (j.t->ffn_up_exps && j.t->ffn_up_exps->data) {
+                                tiers::drop_clean_pages(j.t->ffn_up_exps->data, j.t->ffn_up_exps->nbytes);
+                            }
+                            if (j.t->ffn_down_exps && j.t->ffn_down_exps->data) {
+                                tiers::drop_clean_pages(j.t->ffn_down_exps->data, j.t->ffn_down_exps->nbytes);
+                            }
+                        }
+                    }
+                }
             }
             if (token_embd_mapped_d_ != nullptr) {
                 token_embd_.d             = token_embd_mapped_d_;
@@ -27326,14 +27402,16 @@ class cuda_backend final : public backend {
                 mtp_files_.clear();
             }
         }
-        load_stage_.release();
+        load_stage_release_all();
         for (const auto & d : devs_) {
             if (d.ws.vision_shared_d != nullptr && d.ws.vision_shared_bytes > 0) {
                 vision_set_shared_scratch(d.runtime, d.ws.vision_shared_d, d.ws.vision_shared_bytes);
             }
         }
+        nc::startup_phase("weights uploaded");
         stage_eager();   // planned prompt buffers before anything else takes the room
         pool_create();   // every index block (VRAM pools, host tier) made at load
+        nc::startup_phase("prompt stage buffers and index pool made");
     }
 
     ~cuda_backend() override {
@@ -30542,7 +30620,22 @@ class cuda_backend final : public backend {
         }
         ~LoadStageBuf() { release(); }
     };
-    LoadStageBuf load_stage_;
+    // one staging buffer per upload thread (the TP weight upload runs a thread per GPU)
+    std::mutex load_stage_m_;
+    std::vector<std::pair<std::thread::id, std::unique_ptr<LoadStageBuf>>> load_stage_bufs_;
+    LoadStageBuf & load_stage() {
+        const std::thread::id me = std::this_thread::get_id();
+        std::lock_guard<std::mutex> lk(load_stage_m_);
+        for (auto & pr : load_stage_bufs_) {
+            if (pr.first == me) { return *pr.second; }
+        }
+        load_stage_bufs_.emplace_back(me, std::make_unique<LoadStageBuf>());
+        return *load_stage_bufs_.back().second;
+    }
+    void load_stage_release_all() {
+        std::lock_guard<std::mutex> lk(load_stage_m_);
+        load_stage_bufs_.clear();
+    }
     std::vector<std::unique_ptr<tiers::DirectFile>> m_files_, mtp_files_;
 
     void open_direct_files() {
@@ -30589,16 +30682,17 @@ class cuda_backend final : public backend {
         if (nbytes == 0) { return; }
         const bool allow_drop = host_regs_.regions.empty();
         const bool use_dio    = (df != nullptr && df->is_open() && df->is_direct());
+        LoadStageBuf & ls = load_stage();
         if (use_dio || (allow_drop && nbytes >= (64u << 10))) {
-            load_stage_.ensure(nbytes);
-            if (load_stage_.ptr != nullptr && load_stage_.cap > 0) {
+            ls.ensure(nbytes);
+            if (ls.ptr != nullptr && ls.cap > 0) {
                 size_t off = 0;
                 while (off < nbytes) {
-                    const size_t chunk = std::min<size_t>(load_stage_.cap, nbytes - off);
+                    const size_t chunk = std::min<size_t>(ls.cap, nbytes - off);
                     tiers::read_slice_no_cache(use_dio ? df : nullptr,
                                                mmap_src ? (mmap_src + off) : nullptr,
-                                               file_off + off, load_stage_.ptr, chunk, allow_drop);
-                    NCCK(cudaMemcpy(static_cast<uint8_t *>(dst_d) + off, load_stage_.ptr, chunk,
+                                               file_off + off, ls.ptr, chunk, allow_drop);
+                    NCCK(cudaMemcpy(static_cast<uint8_t *>(dst_d) + off, ls.ptr, chunk,
                                     cudaMemcpyHostToDevice));
                     off += chunk;
                 }
@@ -30623,9 +30717,10 @@ class cuda_backend final : public backend {
         }
         const bool allow_drop = host_regs_.regions.empty();
         const bool use_dio    = (df != nullptr && df->is_open() && df->is_direct());
-        load_stage_.ensure((size_t) count * (size_t) stride);
-        if (load_stage_.ptr != nullptr && load_stage_.cap >= (size_t) stride) {
-            const uint32_t max_batch = (uint32_t) std::min<uint64_t>(count, load_stage_.cap / stride);
+        LoadStageBuf & ls = load_stage();
+        ls.ensure((size_t) count * (size_t) stride);
+        if (ls.ptr != nullptr && ls.cap >= (size_t) stride) {
+            const uint32_t max_batch = (uint32_t) std::min<uint64_t>(count, ls.cap / stride);
             std::vector<uint32_t> batch_pos;
             batch_pos.reserve(max_batch);
             uint32_t j = 0;
@@ -30643,10 +30738,10 @@ class cuda_backend final : public backend {
                     tiers::read_slice_no_cache(use_dio ? df : nullptr,
                                                mmap_src ? (mmap_src + (size_t) e * (size_t) stride) : nullptr,
                                                file_off + (uint64_t) e * stride,
-                                               load_stage_.ptr + (size_t) k * (size_t) stride,
+                                               ls.ptr + (size_t) k * (size_t) stride,
                                                (size_t) stride, allow_drop);
                 }
-                NCCK(cudaMemcpy(dst_d + (size_t) j * (size_t) stride, load_stage_.ptr,
+                NCCK(cudaMemcpy(dst_d + (size_t) j * (size_t) stride, ls.ptr,
                                 (size_t) bn * (size_t) stride, cudaMemcpyHostToDevice));
                 j += bn;
             }

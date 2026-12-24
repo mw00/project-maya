@@ -11,6 +11,7 @@
 #include "nc_quant.h"
 #include "nc_sampler.h"
 #include "nc_serve.h"
+#include "nc_startup.h"
 #include "nc_steer.h"
 #include "nc_threads.h"
 #include "nc_vision.h"
@@ -20,6 +21,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -40,6 +42,8 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -458,6 +462,66 @@ int64_t env_i64_alias(const char * primary, const char * fallback, int64_t lo, i
     return env_i64(fallback, lo, hi, def);
 }
 
+// startup: the model file's pages mapped in by several threads while CUDA starts, before the weight
+// upload reads them. The upload's copies fault the 60 GB mapping in page by page (6.2 s on one thread, measured;
+// 0.85 s on 8, nasowaffle, warm page cache), so it starts on pages already mapped. Reads only: the bytes the upload
+// copies are the file's, as before. MAYA_NC_PREFAULT=<threads> (opt-in; 0 / unset = off; min(16, cores / 2) is a good value).
+// Joined before the mappings are released (join(), or the destructor on an early return).
+struct map_prefault {
+    using clk_t = std::chrono::steady_clock::time_point;
+    std::vector<std::thread> th;
+    std::atomic<size_t>      next{0};
+    std::atomic<bool>        stop{false};
+    std::vector<std::pair<const uint8_t *, uint64_t>> pieces;
+
+    void start(const nc::model & m) {
+        const unsigned hw  = std::max(1u, std::thread::hardware_concurrency());
+        const int64_t  def = std::min<int64_t>(16, std::max<int64_t>(1, (int64_t) hw / 2));
+        const int64_t  n   = env_i64("MAYA_NC_PREFAULT", 0, 256, 0);   // opt-in
+        (void) def;
+        if (n <= 0) { return; }
+        const uint64_t piece = UINT64_C(64) << 20;
+        auto add = [&](const nc::gguf_model_file * f) {
+            if (!f) { return; }
+            for (size_t i = 0; i < f->mapped_part_count(); ++i) {
+                const uint8_t * d = f->part_data(i);
+                const uint64_t  z = f->part_size(i);
+                for (uint64_t o = 0; d && o < z; o += piece) { pieces.push_back({d + o, std::min(piece, z - o)}); }
+            }
+        };
+        add(&m.file());
+        add(m.mtp_file());
+        if (pieces.empty()) { return; }
+        const clk_t t0 = std::chrono::steady_clock::now();
+        for (int64_t k = 0; k < n; ++k) {
+            try {
+                th.emplace_back([this, t0, n]() {
+                    uint64_t sum = 0;
+                    for (size_t i; !stop.load(std::memory_order_relaxed) && (i = next.fetch_add(1)) < pieces.size();) {
+                        const volatile uint8_t * d = pieces[i].first;
+                        for (uint64_t o = 0; o < pieces[i].second; o += 4096) { sum += d[o]; }
+                        if (i + 1 == pieces.size()) {
+                            std::fprintf(stderr, "maya-nemochonk: startup: model file pages mapped in (%lld threads) "
+                                                 "in %.0f ms, at %.0f ms\n", (long long) n,
+                                         std::chrono::duration<double, std::milli>(
+                                             std::chrono::steady_clock::now() - t0).count(), nc::startup_ms());
+                        }
+                    }
+                    (void) sum;
+                });
+            } catch (const std::system_error &) {
+                break;   // fewer threads (none: the upload faults the pages in itself, as before)
+            }
+        }
+    }
+    void join() {
+        stop.store(true);
+        for (auto & t : th) { if (t.joinable()) { t.join(); } }
+        th.clear();
+    }
+    ~map_prefault() { join(); }
+};
+
 const char * env_str_alias(const char * primary, const char * fallback) {
     const char * e = std::getenv(primary);
     if (e && *e) { return e; }
@@ -725,12 +789,16 @@ int run(int argc, char ** argv) {
             return fail(a.model + " is not a NemoChonk model: its architecture is \"" + arch + "\", expected \"nemochonk\"", 2);
         }
     }
+    nc::startup_phase("GGUF header checked");
     const auto t_load = std::chrono::steady_clock::now();
     nc::model_load_options mopt;
     mopt.mtp_path = a.mtp;
     mopt.require_mtp = (a.drafting == "mtp" || a.drafting == "mtp+lookup");
     try { m = nc::model::load(a.model, mopt); }
     catch (const std::exception & e) { return fail(e.what(), 1); }
+    nc::startup_phase("model file parsed and mapped");
+    map_prefault prefault;   // destroyed (joined) before m
+    prefault.start(*m);
     const nc::hparams & hp = m->hp;
     const auto shape_error = nc::kv_validate_shape(a.kv, hp);
     if (!shape_error.empty()) { return fail(shape_error, 2); }
@@ -892,6 +960,7 @@ int run(int argc, char ** argv) {
             c.rhelper_name = a.rhelper;
             c.rhelper_mode = a.rhelper_mode;
             be = nc::make_cuda_backend(*m, c);
+            nc::startup_phase("backend ready (CUDA init, planner, weight upload, buffers)");
 #endif
         }
     } catch (const nc::unsafe_gpu_error & e) {
@@ -964,8 +1033,18 @@ int run(int argc, char ** argv) {
         }
     }
 
+    if (!a.mmproj_path.empty()) { nc::startup_phase("vision mmproj read"); }
+    prefault.join();   // (done long before: it only has to be over before the pages are unmapped)
     if (!be->needs_file_mappings()) {
-        m->release_file_mappings();
+        // the munmap on a background thread (4.3 s for the 60 GB file, measured) - the serve start goes on
+        // meanwhile (opt-in: MAYA_NC_UNMAP_BG=1; unset: here, as before).
+        if (env_i64("MAYA_NC_UNMAP_BG", 0, 1, 0) != 0) {
+            m->release_file_mappings_background(UINT64_C(256) << 20,
+                                                [] { nc::startup_phase("model file unmapped (background)"); });
+        } else {
+            m->release_file_mappings();
+            nc::startup_phase("model file unmapped");
+        }
     }
 
     bool ablate_loaded = false;
@@ -1302,6 +1381,7 @@ int run(int argc, char ** argv) {
                  (long long) file_mib, be->state_io() ? 1 : 0));
     }
     try {
+        nc::startup_phase("serve options set");
         nc::serve_session s(*be, so, std::cin, std::cout, std::cerr);
         const int rc = s.run();
         if (rc != 0) {

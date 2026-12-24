@@ -392,6 +392,18 @@
    "status": "n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning"
   },
   {
+   "id": "nc-startup",
+   "feature": "NemoChonk Nano's faster start: per-GPU upload threads, prefault, background unmap, states while idle, slot check at take-back",
+   "covers": [
+    "setting:MAYA_NC_UPLOAD_THREADS",
+    "setting:MAYA_NC_PREFAULT",
+    "setting:MAYA_NC_UNMAP_BG",
+    "setting:MAYA_NC_SEQ_PREALLOC_BG",
+    "setting:MAYA_NC_SLOT_CHECK_AT_LOAD"
+   ],
+   "status": "n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning"
+  },
+  {
    "id": "kv-spill",
    "feature": "The K/V spilled to disk (--kv-spill, --kv-spill-dir)",
    "covers": [
