@@ -21,6 +21,7 @@
 #include "ds4_fly.hpp"
 #include "ds4_pdl.cuh"   // (MAYA_DS4_GRAPHS: the launch hooks the window's graphs journal through)
 #include "../core/ablate_capture.hpp"   // (MAYA_ABLATE_CAPTURE: the direction fitting's read-out)
+#include "ds4_elastic.hpp"   // (MAYA_DS4_VRAM_ELASTIC: the experts' room given back between requests)
 #include "ds4_engram_io.hpp"
 #include "ds4_draft_placement.hpp"
 #include "ds4_draft_vram.hpp"
@@ -1268,6 +1269,8 @@ struct Layer {
     x3::MixedLayouts mix;
     int n_vram = 0;
     uint8_t* vram_base = nullptr;
+    elastic::Arena el;                          // (MAYA_DS4_VRAM_ELASTIC) vram_base's memory, in pieces
+    int el_full = 0;                            // the slots the load gave the layer (0: it cannot be resized)
     std::vector<int> slot;                      // expert -> VRAM slot or -1
     std::vector<int> ram;                       // expert -> RAM-tier slot or -1 (a GGUF's in-place experts; empty: none)
     std::vector<uint8_t*> host;                 // expert -> host (non-null: on the CPU lane; its halves in hh)
@@ -3630,6 +3633,7 @@ struct Model::Impl {
         }
         rc_cv.notify_all();
         if (rc_th.joinable()) rc_th.join();
+        elastic_close();
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
             for (void* p : d.allocs) cudaFree(p);
@@ -7736,6 +7740,7 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4 pool: %s - every layer runs here\n", e.c_str());
             }
         }
+        elastic_init();     // (MAYA_DS4_VRAM_ELASTIC)
         late_check(true);   // (#1026: what the start took after the experts' plan, against the reserve)
         return true;
     }
@@ -12037,6 +12042,7 @@ struct Model::Impl {
             bool on_uma = false;
             for (int m = 0; m < l.nm; ++m) on_uma = on_uma || devs[(size_t) member(l, m).dev].integrated;
             const bool can_shrink = !is_x3_lend && on_uma;
+            const bool in_pieces = elastic_layer(l);   // (MAYA_DS4_VRAM_ELASTIC)
             // If a member of this layer already ran tight on an earlier layer, clamp proactively to what fits now
             if (can_shrink && want_main > 0) {
                 bool any_tight = false;
@@ -12066,6 +12072,11 @@ struct Model::Impl {
                     Dev& d = devs[(size_t) x.dev];
                     (void) cudaSetDevice(d.id);
                     void* v = nullptr;
+                    if (in_pieces && elastic_open(x, d, (size_t) want_main * unit(x))) {
+                        d.experts += (size_t) want_main * unit(x);
+                        x.vram_base = x.el.base;
+                        continue;
+                    }
                     const bool tight = dev_tight[(size_t) x.dev];
                     const int tries = can_shrink ? (tight ? 1 : 2) : 5;
                     const int ws = can_shrink ? 1 : 3;
@@ -12086,7 +12097,8 @@ struct Model::Impl {
                     Dev& d = devs[(size_t) x.dev];
                     (void) cudaSetDevice(d.id);
                     if (x.vram_base != nullptr) {
-                        (void) cudaFree(x.vram_base);
+                        if (x.el.ok()) elastic::close(x.el);
+                        else (void) cudaFree(x.vram_base);
                         if (!d.allocs.empty() && d.allocs.back() == (void*) x.vram_base) d.allocs.pop_back();
                         d.experts -= (size_t) want_main * unit(x);
                         x.vram_base = nullptr;
@@ -13218,7 +13230,7 @@ struct Model::Impl {
     // of the card (not another program's), in steps of 32 MiB; written when it moves by 32 MiB or more, and a reserve
     // found short is said (once a step)
     void late_check(bool loaded) {
-        if (late_fixed() != nullptr) return;
+        if (late_fixed() != nullptr || elastic_small) return;   // (room given to another program is not this engine's)
         int cur = 0;
         if (cudaGetDevice(&cur) != cudaSuccess) (void) cudaGetLastError();
         const std::string f = late_file();
@@ -18689,6 +18701,8 @@ struct Model::Impl {
                                  "DS4_SETTLE_MS=%.0f)\n",
                          (long long) (st.swaps - s0), now_ms() - t0, rounds, settle_ms());
     }
+
+#include "ds4_elastic.inc"
 
     // lookahead's thread: the ranges the CPU lane asked for, read in (os::prefetch) off the lane, which computes
     void prefetch_loop() {
@@ -37276,6 +37290,13 @@ bool Model::feed_part_(const FeedPlan& plan, const int* tokens, int k0, int k1, 
 int Model::prompt_chunk() const { return p_->chunk; }
 int Model::pipeline_stages() const { return std::max(1, (int) p_->groups.size()); }
 int Model::reserve_short_mib() const { return p_->reserve_short_mib; }
+bool Model::vram_reserve(int64_t mib, std::string& line, std::string& err) {
+    if (p_->broken()) {
+        err = "VRAM: the engine is ending after a GPU error";
+        return false;
+    }
+    return p_->vram_reserve(mib, line, err);
+}
 void Model::set_progress(std::function<void(int64_t)> f) { p_->progress = std::move(f); }
 void Model::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }
 void Model::set_yield(std::function<bool()> f) { p_->yield_to = std::move(f); }

@@ -1525,6 +1525,12 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       target_link_libraries(ds4_fitq_gpu_test PRIVATE maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target}
                             ${_maya_gpu_blas_target} Threads::Threads)
     endif()
+    if(NOT MAYA_ENABLE_HIP)
+      # MAYA_DS4_VRAM_ELASTIC's arena (src/ds4/ds4_elastic.hpp): the pieces given back and taken again, the kept bytes
+      # unchanged, the free VRAM the driver reports; and the plan, without a GPU (--plan) (built by name)
+      add_executable(ds4_elastic_test EXCLUDE_FROM_ALL tests/ds4_elastic_test.cu)
+      target_link_libraries(ds4_elastic_test PRIVATE ${_maya_gpu_runtime_target})
+    endif()
     if(NOT WIN32)   # mmap / mbind (NUMA)
       add_executable(ds4_cpu_bench tests/ds4_cpu_bench.cpp)
       target_link_libraries(ds4_cpu_bench PRIVATE maya_kernels_cpu)

@@ -3747,6 +3747,8 @@ class Service:
         self.keep_alive_s = None                          # a request's keep_alive (None: idle_unload_s; -1: never)
         self.puller = None                               # serve/model_pull.py: the one model download (the Models page, /api/pull)
         self.unloaded = False                            # the engine was ended by the idle unload (not by a crash)
+        self.vram_reserve: int | None = None             # POST /v1/vram's MiB, sent again after an engine start
+        self.vram_state: dict = {}                       # what the engine last answered to it
         self._engine_start = threading.Lock()            # ensure_engine: one start, also with --parallel's requests
         self.updater = Updater(MAYA_VERSION)             # About > Updates: a newer release, and updating to it
         # The ids that end an answer server-side.  A string that is not a special token in this vocabulary
@@ -4064,6 +4066,7 @@ class Service:
                       "(a minute or two) ...", flush=True)
             self.engine.restart()
             self.unloaded = False
+            self._vram_again()
             with self.status_lock:
                 self.last_request_at = time.time()
             # the FIFO's places are the conversations the restarted engine reports: a start that came back with other
@@ -4101,6 +4104,55 @@ class Service:
             print(f"[maya] model unloaded{f' after {idle_for:.0f} s idle' if idle_for else ''} (GPU memory and the "
                   "RAM tier given back); the next request loads it again", flush=True)
             return "unloaded"
+        finally:
+            self.fifo.release()
+
+    def _vram_command(self, mib: int | None) -> dict:
+        """The engine's VRAM command (the caller holds every place of the FIFO, or is starting the engine) -> what it
+        holds now; ValueError with the engine's reason when it refuses (nothing changed)."""
+        if not hasattr(self.engine, "command"):
+            raise ValueError("this engine cannot give VRAM back while it runs")
+        line = self.engine.command("VRAM " + ("default" if mib is None else str(mib)), "VRAMSET", timeout=180.0)
+        kv = dict(x.split("=", 1) for x in line.split()[1:] if "=" in x)
+
+        def per(key):
+            return [int(x) for x in kv.get(key, "").split(",") if x.lstrip("-").isdigit()]
+
+        free, held, full = per("free_mib"), per("experts_mib"), per("experts_full_mib")
+        devices = {str(d): {"free_mib": f, "experts_mib": h, "experts_full_mib": m}
+                   for d, f, h, m in zip(per("gpus"), free, held, full)}
+        used = [d["free_mib"] for d in devices.values() if d["experts_full_mib"]]
+        self.vram_state = {"reserve_mib": int(kv.get("reserve_mib", 0)), "expert_slots": int(kv.get("expert_slots", 0)),
+                           "expert_slots_full": int(kv.get("expert_slots_full", 0)),
+                           "vram_free_mib": min(used) if used else None, "per_device": devices}
+        return {"status": "ok", **self.vram_state, "moved_out": int(kv.get("moved_out", 0)),
+                "moved_in": int(kv.get("moved_in", 0)), "ms": int(kv.get("ms", 0))}
+
+    def _vram_again(self):
+        """After an engine start: the room another program was promised (POST /v1/vram), again."""
+        if self.vram_reserve is None:
+            self.vram_state = {}
+            return
+        try:
+            self._vram_command(self.vram_reserve)
+        except (ValueError, RuntimeError) as e:
+            print(f"[maya] the VRAM reserve ({self.vram_reserve} MiB) was not applied: {e}", flush=True)
+
+    def set_vram(self, mib: int | None, wait_s: float = 300.0) -> dict:
+        """POST /v1/vram: keep `mib` MiB of VRAM free on the experts' GPUs for another program (None: the experts' room
+        as the engine started with it).  After the requests in flight; the ones that come meanwhile wait behind it.
+        TimeoutError when those did not end within `wait_s`."""
+        if not self.fifo.acquire(timeout=wait_s):        # every place: nothing runs while the experts move
+            raise TimeoutError(f"a request is still running (waited {wait_s:.0f} s)")
+        try:
+            if hasattr(self.engine, "alive") and not self.engine.alive():
+                self.vram_reserve = mib
+                return {"status": "not loaded", "reserve_mib": mib, "note": "applied when the model loads"}
+            out = self._vram_command(mib)
+            self.vram_reserve = mib
+            print(f"[maya] VRAM: {out['expert_slots']} of {out['expert_slots_full']} expert slots held, "
+                  f"{out['vram_free_mib']} MiB free ({out['ms'] / 1000.0:.1f} s)", flush=True)
+            return out
         finally:
             self.fifo.release()
 
@@ -4212,6 +4264,8 @@ class Service:
             places = max(1, int(getattr(self.engine, "multi", 0) or 1))   # the reloaded engine's conversations
             if places != self.fifo.capacity:
                 self.fifo.set_capacity(places)
+            if not hasattr(self.engine, "alive") or self.engine.alive():
+                self._vram_again()
             if err is None:
                 self._save_context(n)
                 print(f"[maya] the model runs with a {n}-token context now", flush=True)
@@ -5060,6 +5114,7 @@ class Service:
                                    "places": self.fifo.capacity},
                          "last_request_at": int(last_at) if last_at else None},
             "last_timings": last_t,
+            **({"vram": dict(self.vram_state)} if self.vram_state else {}),   # (POST /v1/vram's last answer)
             "machine": {
                 "at": int(time.time()),
                 "gpu": {"name": static.get("gpu_name"), "used_mib": scaled(hw.get("gpu_mem_used"), 2 ** 20),
@@ -8451,6 +8506,9 @@ def make_handler(svc: Service):
                 if path == "/v1/strata/cancel":
                     self._job_cancel()
                     return
+                if path == "/v1/vram":
+                    self._vram()
+                    return
                 if path == "/api/context":
                     self._context()
                     return
@@ -8655,6 +8713,30 @@ def make_handler(svc: Service):
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                 return
             self._json(202, {"reload": reload})
+
+        def _vram(self):
+            """POST /v1/vram {"reserve_mib": N | null}: the experts give VRAM back for another program, or take it again."""
+            body = self._body()
+            if not self._own_page("the VRAM reserve can be changed"):
+                return
+            try:
+                req = json.loads(body or b"{}")
+                if not isinstance(req, dict) or "reserve_mib" not in req:
+                    raise ValueError("reserve_mib is missing: the MiB of VRAM to leave free, or null for the start's room")
+                n = req["reserve_mib"]
+                if n is not None and (isinstance(n, bool) or not isinstance(n, int) or not 0 <= n < 10 ** 8):
+                    raise ValueError("reserve_mib is a whole number of MiB, 0 or more, or null")
+                out = svc.set_vram(n)
+            except EngineDied as e:
+                self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                return
+            except ValueError as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                return
+            except TimeoutError as e:
+                self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
+                return
+            self._json(200, out)
 
         def _port(self):
             # It moves the server for every client, so only the app's own page may ask for it

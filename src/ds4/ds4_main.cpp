@@ -857,6 +857,25 @@ void lp_out(long long rid, int tok, const maya::ds4::LogprobRow& row) {
     if (row.id == tok) std::printf("%s\n", maya::ds4::lp_line(rid, row).c_str());
 }
 
+// VRAM <MiB> | VRAM default (between requests, MAYA_DS4_VRAM_ELASTIC=1): that much VRAM left free on every GPU the experts
+// are on, or the experts' room as the load gave it -> "VRAMSET ..." and the Monitor's VRAM lines, or ERR (nothing changed)
+void vram_line(maya::ds4::Model& m, const std::string& line) {
+    const std::string a = line.size() > 5 ? line.substr(5) : "";
+    long long mib = -1;
+    bool ok = a == "default";
+    if (!ok && !a.empty() && a.size() <= 9 && a.find_first_not_of("0123456789") == std::string::npos) {
+        mib = std::atoll(a.c_str());
+        ok = true;
+    }
+    std::string out, err;
+    if (!ok) err = "VRAM: expected VRAM <MiB to leave free> or VRAM default";
+    else if (m.vram_reserve(mib, out, err))
+        for (const std::string& i : m.info_lines())
+            if (i.rfind("VRAM ", 0) == 0) std::printf("%s\n", i.c_str());
+    std::printf("%s\n", err.empty() ? out.c_str() : ("ERR " + err).c_str());
+    std::fflush(stdout);
+}
+
 // the serve watchdog (#539, #494): a request whose heartbeat - its prompt's progress, its tokens, the steps between -
 // stops for MAYA_DS4_WATCHDOG_S seconds (600; 0: off) ends the engine with a line saying where each device's thread
 // was, and the server starts it again for the next request (a run that never ends otherwise holds every request behind
@@ -2239,8 +2258,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         beat();
         g_busy.store(true);
         const bool geni = line.rfind("GENI ", 0) == 0;
+        if (line == "VRAM" || line.rfind("VRAM ", 0) == 0) {
+            g_busy.store(false);   // (no request: no watchdog)
+            vram_line(m, line);
+            continue;
+        }
         if (!geni && line.rfind("GEN ", 0) != 0) {
-            std::printf("ERR unsupported command '%s' (GEN, GENI, STOP and QUIT)\n", line.substr(0, line.find(' ')).c_str());
+            std::printf("ERR unsupported command '%s' (GEN, GENI, STOP, VRAM and QUIT)\n", line.substr(0, line.find(' ')).c_str());
             std::fflush(stdout);
             continue;
         }
@@ -3484,8 +3508,17 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 reap(true);
                 waiting.push_back(ln);
                 admit_waiting();
+            } else if (ln == "VRAM" || ln.rfind("VRAM ", 0) == 0) {
+                reap(true);
+                if (!acts.empty() || !waiting.empty()) {
+                    std::printf("ERR VRAM: a request is running or waiting\n");
+                    std::fflush(stdout);
+                } else {
+                    g_busy.store(false);   // (no request: no watchdog)
+                    vram_line(m, ln);
+                }
             } else {
-                std::printf("ERR unsupported command '%s' (GEN, GENI, STOP and QUIT)\n",
+                std::printf("ERR unsupported command '%s' (GEN, GENI, STOP, VRAM and QUIT)\n",
                             ln.substr(0, ln.find(' ')).c_str());
                 std::fflush(stdout);
             }

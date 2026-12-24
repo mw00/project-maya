@@ -313,6 +313,10 @@ public:
     void begin_request();
     /// (#1026) > 0: this start came out short of --reserve-mib; the next keeps this many MiB beside it (its file)
     int reserve_short_mib() const;
+    // (MAYA_DS4_VRAM_ELASTIC=1, between requests with none running) the routed experts give VRAM back, or take it again,
+    // until `mib` MiB are free on every GPU they are on; mib < 0: the slots the load gave them, as far as there is room.
+    // line: "VRAMSET key=value ...", what is held now.  False (err): refused, nothing changed
+    bool vram_reserve(int64_t mib, std::string& line, std::string& err);
     int64_t pos() const;
     int64_t max_context() const;
     int vocab() const;
