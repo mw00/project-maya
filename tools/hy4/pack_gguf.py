@@ -368,9 +368,20 @@ def drafter_geometry(d: Gguf, geo: dict) -> dict:
     for il in targets:
         if not 0 <= il < geo["n_layer"] or geo["swa"][il] or not geo["indexer"][il]:
             raise SystemExit("%s: its target layer %d is no indexed layer of this model" % (name, il))
-    if kv.get(a + "mtp_fusion", "slot0") != "slot0" or not kv.get(a + "hidden_correction", True):
-        raise SystemExit("%s: mtp_fusion %r / hidden_correction %r - maya-hy4 runs the slot0 fusion with the hidden "
-                         "correction" % (name, kv.get(a + "mtp_fusion"), kv.get(a + "hidden_correction")))
+    fusion = kv.get(a + "mtp_fusion")
+    if fusion is None:
+        fusion = "fuse012" if (kv.get(a + "use_mtp_fuse012", False) or DFLY_PREFIX + "mtp_fusion.gate1" in t) else "slot0"
+    if fusion not in ("slot0", "fuse012"):
+        raise SystemExit("%s: mtp_fusion %r - maya-hy4 runs slot0 or fuse012 fusion" % (name, fusion))
+    has_lc_t = DFLY_PREFIX + "logit_correction.down_proj.weight" in t
+    lc_raw = kv.get(a + "logit_correction", kv.get(a + "enable_logit_correction"))
+    hc_raw = kv.get(a + "hidden_correction", kv.get(a + "enable_hidden_correction"))
+    lc = has_lc_t if lc_raw is None else bool(lc_raw)
+    hc = (not lc) if hc_raw is None else bool(hc_raw)
+    if hc == lc:
+        raise SystemExit("%s: hidden_correction %r / logit_correction %r - exactly one correction mode is required" %
+                         (name, hc, lc))
+    sample_anchor = bool(kv.get(a + "sample_from_anchor", False))
     E, km, vm = geo["n_embd"], geo["k_mla"], geo["v_mla"]
     nope = km - geo["rope_dim"]
     ff = None
@@ -390,15 +401,94 @@ def drafter_geometry(d: Gguf, geo: dict) -> dict:
         if up is None or list(up[1])[:1] != [E] or (ff is not None and up[1][1] != ff):
             raise SystemExit("%s: %smlp.up_proj.weight is %s" % (name, p, list(up[1]) if up else "missing"))
         ff = int(up[1][1])
-    for tn in ("mtp_fusion.eh_proj.weight", "mtp_fusion.gate", "final_norm.weight", "hidden_correction.gate_proj.weight",
-               "hidden_correction.down_proj.weight"):
+    req = ["mtp_fusion.eh_proj.weight", "mtp_fusion.gate", "final_norm.weight"]
+    if fusion == "fuse012":
+        req += ["mtp_fusion.gate1", "mtp_fusion.gate2"]
+    if hc:
+        req += ["hidden_correction.gate_proj.weight", "hidden_correction.down_proj.weight"]
+    else:
+        req += ["logit_correction.hidden_norm.weight", "logit_correction.embed_norm.weight",
+                "logit_correction.gate_proj.weight", "logit_correction.up_proj.weight",
+                "logit_correction.down_proj.weight", "logit_correction.out_proj.weight"]
+    for tn in req:
         if DFLY_PREFIX + tn not in t:
             raise SystemExit("%s: lacks %s%s" % (name, DFLY_PREFIX, tn))
+    if fusion == "fuse012":
+        for tn in ("mtp_fusion.gate1", "mtp_fusion.gate2"):
+            dims = list(t[DFLY_PREFIX + tn][1])
+            if dims != [E]:
+                raise SystemExit("%s: %s%s is %s, [%d] expected" % (name, DFLY_PREFIX, tn, dims, E))
+    lc_rank, lc_slots = 0, 0
+    if lc:
+        g_dims = list(t[DFLY_PREFIX + "logit_correction.gate_proj.weight"][1])
+        u_dims = list(t[DFLY_PREFIX + "logit_correction.up_proj.weight"][1])
+        d_dims = list(t[DFLY_PREFIX + "logit_correction.down_proj.weight"][1])
+        o_typ, o_dims = t[DFLY_PREFIX + "logit_correction.out_proj.weight"]
+        o_dims = list(o_dims)
+        if len(g_dims) != 2 or g_dims[0] != 2 * E or u_dims != g_dims:
+            raise SystemExit("%s: logit_correction.gate/up_proj shapes %s / %s, expected [%d, ci]" %
+                             (name, g_dims, u_dims, 2 * E))
+        ci = int(g_dims[1])
+        if ci < 32 or ci % 32 or len(d_dims) != 2 or d_dims[0] != ci:
+            raise SystemExit("%s: logit_correction.down_proj shape %s invalid for ci=%d" % (name, d_dims, ci))
+        lc_rank = int(d_dims[1])
+        kv_rank = kv.get(a + "logit_correction_rank")
+        if kv_rank is not None and int(kv_rank) != lc_rank:
+            raise SystemExit("%s: logit_correction_rank %r disagrees with down_proj rank %d" % (name, kv_rank, lc_rank))
+        if lc_rank < 32 or lc_rank % 32 or o_dims != [lc_rank, geo["n_vocab"]]:
+            raise SystemExit("%s: logit_correction.out_proj shape %s, expected [%d, %d] (rank multiple of 32)" %
+                             (name, o_dims, lc_rank, geo["n_vocab"]))
+        tname, per, _ = TYPES[o_typ]
+        if lc_rank % per != 0:
+            raise SystemExit("%s: logit_correction.out_proj.weight is %s (block %d), which does not divide rank %d "
+                             "(use Q8_0 or BF16)" % (name, tname, per, lc_rank))
+        ss = t.get(DFLY_PREFIX + "logit_correction.slot_scale")
+        if ss is not None:
+            ss_dims = list(ss[1])
+            if len(ss_dims) != 1 or ss_dims[0] < 1:
+                raise SystemExit("%s: logit_correction.slot_scale shape %s invalid" % (name, ss_dims))
+            lc_slots = int(ss_dims[0])
+            kv_slots = kv.get(a + "logit_correction_num_slots")
+            if kv_slots is not None and int(kv_slots) != lc_slots:
+                raise SystemExit("%s: logit_correction_num_slots %r disagrees with slot_scale [%d]" %
+                                 (name, kv_slots, lc_slots))
+    conf_head, conf_lc = 0, 0
+    cp = t.get(DFLY_PREFIX + "confidence_head.proj.weight")
+    cb = t.get(DFLY_PREFIX + "confidence_head.proj.bias")
+    if cp is not None and cb is not None:
+        cp_dims, cb_dims = list(cp[1]), list(cb[1])
+        in_dim = cp_dims[0] if (len(cp_dims) == 1 or (len(cp_dims) == 2 and cp_dims[1] == 1)) else -1
+        if cb_dims != [1] or in_dim not in ((E, E + lc_rank) if lc else (E,)):
+            raise SystemExit("%s: confidence_head.proj weight %s / bias %s invalid" % (name, cp_dims, cb_dims))
+        conf_head = 1
+        conf_lc = 1 if (lc and in_dim == E + lc_rank) else 0
     mask = int(kv.get(a + "mask_token_id", -1))
     if not 0 <= mask < geo["n_vocab"] or heads < 1 or ff % 256:
         raise SystemExit("%s: mask token %d, %d heads, an FFN of %d - not a drafter maya-hy4 runs" % (name, mask, heads, ff))
-    return {"dfly_layers": n, "dfly_heads": heads, "dfly_ff": ff, "dfly_targets": targets, "dfly_mask": mask,
-            "dfly_tokens": int(kv.get(a + "num_speculative_tokens", 5))}
+    def_tok = kv.get(a + "num_speculative_tokens")
+    if def_tok is None:
+        bs = kv.get(a + "block_size")
+        def_tok = (int(bs) - 1) if bs is not None else (lc_slots if lc_slots > 0 else 5)
+    tokens = int(def_tok)
+    if lc_slots > 0:
+        tokens = min(tokens, lc_slots)
+    if tokens < 1:
+        raise SystemExit("%s: num_speculative_tokens %d must be positive" % (name, tokens))
+    out = {"dfly_layers": n, "dfly_heads": heads, "dfly_ff": ff, "dfly_targets": targets, "dfly_mask": mask,
+           "dfly_tokens": tokens}
+    if fusion != "slot0":
+        out["dfly_fusion"] = fusion
+    if sample_anchor:
+        out["dfly_sample_anchor"] = 1
+    if lc:
+        out["dfly_lc_rank"] = lc_rank
+        if lc_slots > 0:
+            out["dfly_lc_slots"] = lc_slots
+    if conf_head:
+        out["dfly_conf_head"] = 1
+        if conf_lc:
+            out["dfly_conf_lc"] = 1
+    return out
 
 
 # the keys a trunk and its MTP block must agree on (the block's matrices have the trunk's shapes), and the per-block ones

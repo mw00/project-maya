@@ -274,11 +274,19 @@ class Shape:
         self.layers = n_layers
 
 
-def fusion(w: Weights, emb_tok: np.ndarray, emb_mask: np.ndarray, h_last: np.ndarray, n: int, q8: bool) -> np.ndarray:
+def fusion(w: Weights, emb_tok: np.ndarray, emb_mask: np.ndarray, h_last: np.ndarray, n: int, q8: bool,
+           sample_anchor: bool = False) -> np.ndarray:
     p = PREFIX + "mtp_fusion."
-    x = np.concatenate([emb_tok[None], np.repeat(emb_mask[None], n, axis=0)]).astype(F32)
+    n_mask = (n - 1) if sample_anchor else n
+    x = emb_tok[None].astype(F32) if n_mask <= 0 else np.concatenate(
+        [emb_tok[None], np.repeat(emb_mask[None], n_mask, axis=0)]).astype(F32)
     c = np.concatenate([rms(x[0], w.get(p + "enorm.weight")), rms(h_last, w.get(p + "hnorm.weight"))])
-    x[0] += w.get(p + "gate") * mv(w.get(p + "eh_proj.weight"), c, q8)
+    fused = mv(w.get(p + "eh_proj.weight"), c, q8)
+    x[0] += w.get(p + "gate") * fused
+    if w.has(p + "gate1") and x.shape[0] > 1:
+        x[1] += w.get(p + "gate1") * fused
+    if w.has(p + "gate2") and x.shape[0] > 2:
+        x[2] += w.get(p + "gate2") * fused
     return x
 
 
@@ -331,17 +339,44 @@ def correct(w: Weights, h_row: np.ndarray, emb_prev: np.ndarray, q8: bool) -> np
     return (h_row + mv(w.get(p + "down_proj.weight"), f, q8)).astype(F32)
 
 
-def head(model: Weights, name: str, hc: np.ndarray, q8: bool, chunk: int = 8192) -> tuple:
-    """(argmax, its softmax probability) of name @ hc, the matrix read a chunk of rows at a time."""
+def logit_correct_low(w: Weights, h_row: np.ndarray, emb_prev: np.ndarray, slot: int, q8: bool) -> np.ndarray:
+    p = PREFIX + "logit_correction."
+    c = np.concatenate([rms(h_row, w.get(p + "hidden_norm.weight")), rms(emb_prev, w.get(p + "embed_norm.weight"))])
+    f = silu(mv(w.get(p + "gate_proj.weight"), c, q8)) * mv(w.get(p + "up_proj.weight"), c, q8)
+    low = mv(w.get(p + "down_proj.weight"), f, q8)
+    if w.has(p + "slot_scale"):
+        low = (low * w.get(p + "slot_scale")[slot]).astype(F32)
+    return low.astype(F32)
+
+
+def confidence_head(w: Weights, h_row: np.ndarray, lc_low: np.ndarray | None = None) -> float:
+    p = PREFIX + "confidence_head."
+    pw = w.get(p + "proj.weight").reshape(-1)
+    pb = float(w.get(p + "proj.bias").reshape(-1)[0])
+    inp = np.concatenate([h_row, lc_low]) if (lc_low is not None and pw.size == h_row.size + lc_low.size) else h_row
+    z = float(pw.astype(np.float64) @ inp.astype(np.float64)) + pb
+    return float(1.0 / (1.0 + np.exp(-z)))
+
+
+def head_logits(model: Weights, name: str, vec: np.ndarray, q8: bool, chunk: int = 8192) -> np.ndarray:
     n, _ = model.shape(name)
-    x = q8in(hc) if q8 else hc.astype(F32)
+    x = q8in(vec) if q8 else vec.astype(F32)
     logits = np.empty(n, F32)
     for r0 in range(0, n, chunk):
         r1 = min(n, r0 + chunk)
         logits[r0:r1] = model.rows(name, r0, r1) @ x
+    return logits
+
+
+def top1_prob(logits: np.ndarray) -> tuple:
     best = int(np.argmax(logits))
     z = logits.astype(np.float64) - float(logits[best])
     return best, float(1.0 / np.exp(z).sum())
+
+
+def head(model: Weights, name: str, hc: np.ndarray, q8: bool, chunk: int = 8192) -> tuple:
+    """(argmax, its softmax probability) of name @ hc, the matrix read a chunk of rows at a time."""
+    return top1_prob(head_logits(model, name, hc, q8, chunk))
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -368,10 +403,14 @@ class Dump:
             if k:
                 self.meta[k] = v.split()
         self.tok, self.pos, self.n = (int(self.meta[k][0]) for k in ("tok", "pos", "n"))
+        self.sample_anchor = int(self.meta.get("sample_anchor", ["0"])[0]) != 0
+        self.T = int(self.meta.get("T", [str(self.n if self.sample_anchor else self.n + 1)])[0])
+        self.lc = int(self.meta.get("lc", ["0"])[0]) != 0
         self.q8 = int(self.meta.get("q8", ["0"])[0]) != 0
         self.mask = int(self.meta.get("mask", ["-1"])[0])
         self.drafts = [int(x) for x in self.meta.get("drafts", [])]
         self.conf = [float(x) for x in self.meta.get("conf", [])]
+        self.conf_head = [float(x) for x in self.meta.get("conf_head", [])]
 
     def has(self, name: str) -> bool:
         return (self.path / name).exists()
@@ -389,14 +428,17 @@ def run(a) -> int:
     w = Weights([a.drafter])
     d = Dump(pathlib.Path(a.dump))
     sh = Shape(w)
-    R = d.n + 1
+    is_lc = d.lc or w.has(PREFIX + "logit_correction.down_proj.weight")
+    sample_anchor = d.sample_anchor
+    slot_offset = 0 if sample_anchor else 1
+    R = d.T
     q8 = a.q8_inputs
     mode = a.block_rows or ("dump" if d.q8 else "own")
-    print("tok %d pos %d n %d (the dump's q8 %d); %d layers, E %d, %d heads; q8 inputs %s, the block's rows: %s%s" %
-          (d.tok, d.pos, d.n, d.q8, sh.layers, sh.E, sh.H, "on" if q8 else "off", mode,
+    print("tok %d pos %d n %d T %d (lc %d, anchor %d, q8 %d); %d layers, E %d, %d heads; q8 inputs %s, the block's rows: %s%s" %
+          (d.tok, d.pos, d.n, R, int(is_lc), int(sample_anchor), d.q8, sh.layers, sh.E, sh.H, "on" if q8 else "off", mode,
            ", each stage from the dump's input" if a.from_dump else ""))
     emb = d.read("emb.f32", "<f4", sh.E)
-    x = fusion(w, emb[0], emb[1], d.read("h_last.f32", "<f4"), d.n, q8)
+    x = fusion(w, emb[0], emb[1], d.read("h_last.f32", "<f4"), d.n, q8, sample_anchor=sample_anchor)
     worst = 0.0
 
     def check(name: str, mine: np.ndarray, cols: int, dtype: str = "<f4") -> np.ndarray:
@@ -405,7 +447,7 @@ def run(a) -> int:
             return mine
         ref = d.read(name, dtype, cols)
         worst = max(worst, diff(name.split(".")[0], mine, ref))
-        return ref.astype(F32) if a.from_dump and dtype == "<f4" else mine
+        return ref.reshape(mine.shape).astype(F32) if a.from_dump and dtype == "<f4" else mine
 
     x = check("x0.f32", x, sh.E)
     for i in range(sh.layers):
@@ -432,19 +474,36 @@ def run(a) -> int:
     if model is not None and not (table and heads):
         print("token_embd.weight / %s: missing from --model-gguf or of a type this port does not read - step 0's "
               "state alone" % a.head)
-    steps = max(len(d.drafts), sum(1 for s in range(d.n) if d.has("hc_%d.f32" % s)))
+    stem = "lc_%d.f32" if is_lc else "hc_%d.f32"
+    steps = max(len(d.drafts), sum(1 for s in range(d.n) if d.has(stem % s)))
     steps = max(1, min(steps, d.n, len(d.drafts) + 1)) if table else 1
     mine, same = [], 0
+    has_ch = w.has(PREFIX + "confidence_head.proj.weight") and w.has(PREFIX + "confidence_head.proj.bias")
     for s in range(steps):
         prev = emb[0] if s == 0 else model.rows("token_embd.weight", d.drafts[s - 1], d.drafts[s - 1] + 1)[0]
-        hc = check("hc_%d.f32" % s, correct(w, h[s + 1], prev, q8), sh.E)
+        hrow = h[slot_offset + s]
+        if not is_lc:
+            hc = check("hc_%d.f32" % s, correct(w, hrow, prev, q8), sh.E)
+            if heads:
+                t, pr = head(model, a.head, hc, q8)
+        else:
+            lc_rank = w.shape(PREFIX + "logit_correction.down_proj.weight")[0]
+            low = check("lc_%d.f32" % s, logit_correct_low(w, hrow, prev, s, q8), lc_rank)
+            if heads:
+                base_lg = head_logits(model, a.head, hrow, q8)
+                delta = head_logits(w, PREFIX + "logit_correction.out_proj.weight", low, q8)
+                t, pr = top1_prob(base_lg + delta)
         if heads:
-            t, pr = head(model, a.head, hc, q8)
             mine.append(t)
             theirs = d.drafts[s] if s < len(d.drafts) else None
             same += t == theirs
-            print("draft %d: the port's %d (p %.4f), the dump's %s%s%s" %
-                  (s, t, pr, theirs, " (conf %.4f)" % d.conf[s] if s < len(d.conf) else "",
+            ch_str = ""
+            if has_ch:
+                pch = confidence_head(w, hrow if is_lc else hc, low if is_lc else None)
+                dch = (" / dump %.4f" % d.conf_head[s]) if s < len(d.conf_head) else ""
+                ch_str = " [conf_head %.4f%s]" % (pch, dch)
+            print("draft %d: the port's %d (p %.4f), the dump's %s%s%s%s" %
+                  (s, t, pr, theirs, " (conf %.4f)" % d.conf[s] if s < len(d.conf) else "", ch_str,
                    "" if t == theirs else "  DIFFERENT"))
     if heads:
         print("drafts: the port's %s, the dump's %s - %d of %d the same" % (mine, d.drafts, same, len(mine)))
@@ -680,6 +739,40 @@ def selftest() -> int:
     lg = W["output.weight"].astype(np.float64) @ hc
     said("the correction and the head", hc.shape == (E,) and t == int(np.argmax(lg)) and
          abs(pr - np.exp(lg[t]) / np.exp(lg).sum()) < 1e-5)
+
+    # DFly2.1: fuse012 + sample_from_anchor + rank-32 logit_correction + slot_scale + confidence_head([E+rank])
+    lc_rank = 32
+    W21 = dict(W)
+    W21.update({
+        PREFIX + "mtp_fusion.gate1": g1(E),
+        PREFIX + "mtp_fusion.gate2": g1(E),
+        PREFIX + "logit_correction.hidden_norm.weight": g1(E),
+        PREFIX + "logit_correction.embed_norm.weight": g1(E),
+        PREFIX + "logit_correction.gate_proj.weight": m(E, 2 * E),
+        PREFIX + "logit_correction.up_proj.weight": m(E, 2 * E),
+        PREFIX + "logit_correction.down_proj.weight": m(lc_rank, E),
+        PREFIX + "logit_correction.out_proj.weight": m(50, lc_rank),
+        PREFIX + "logit_correction.slot_scale": np.array([0.8, 0.9, 1.1, 1.0], F32),
+        PREFIX + "confidence_head.proj.weight": m(1, E + lc_rank),
+        PREFIX + "confidence_head.proj.bias": np.array([-0.25], F32),
+    })
+    w21 = Dict(W21)
+    x21 = fusion(w21, emb[0], emb[1], hl, 4, False, sample_anchor=True)
+    said("DFly2.1 fuse012 + anchor width", x21.shape == (4, E) and
+         not np.array_equal(x21[0], emb[0]) and not np.array_equal(x21[1], emb[1]) and
+         not np.array_equal(x21[2], emb[1]) and np.array_equal(x21[3], emb[1]))
+    low0 = logit_correct_low(w21, h[0], emb[0], 0, False)
+    lg_base = head_logits(w21, "output.weight", h[0], False, chunk=16)
+    lg_delta = head_logits(w21, PREFIX + "logit_correction.out_proj.weight", low0, False, chunk=16)
+    t21, pr21 = top1_prob(lg_base + lg_delta)
+    lg_ref = (W21["output.weight"].astype(np.float64) @ h[0] +
+              W21[PREFIX + "logit_correction.out_proj.weight"].astype(np.float64) @ low0)
+    pch = confidence_head(w21, h[0], low0)
+    z_ref = float(W21[PREFIX + "confidence_head.proj.weight"].reshape(-1).astype(np.float64) @
+                  np.concatenate([h[0], low0]).astype(np.float64) + W21[PREFIX + "confidence_head.proj.bias"][0])
+    said("DFly2.1 logit_corr + conf_head", low0.shape == (lc_rank,) and t21 == int(np.argmax(lg_ref)) and
+         abs(pr21 - np.exp(lg_ref[t21]) / np.exp(lg_ref).sum()) < 1e-5 and
+         abs(pch - 1.0 / (1.0 + np.exp(-z_ref))) < 1e-6)
     print("self-test: %s" % ("all ok" if ok else "FAILED"))
     return 0 if ok else 1
 

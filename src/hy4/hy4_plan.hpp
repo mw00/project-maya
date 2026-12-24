@@ -256,11 +256,14 @@ inline void dfly_k_b(const float* k, int nope, int kv_lora, float* out) {
 /// The bytes the drafter takes on the head's GPU beside its matrices (`file`: its tensors' bytes in the pack): the
 /// drafts' copy of the output head (`head`: its bytes, 0 when the model's own head serves), the picks kept from the
 /// trunk's last window and the query block's key lists (`layers` trunk layers, `win` rows, lists of `maxk` + `win`
-/// positions), its rows and its FFN's (`win` rows of `n_embd` and of `ff`).
+/// positions), its rows and its FFN's (`win` rows of `n_embd` and of `ff`), plus DFly2.1's batched `base_logits`
+/// and low-rank scratch when `lc_rank > 0`.
 inline double dfly_bytes(double file, double head, long long layers, long long win, long long maxk, long long n_embd,
-                         long long ff) {
+                         long long ff, long long lc_rank = 0, long long n_vocab = 0, long long lc_slots = 0) {
+    const long long lc_n = lc_rank > 0 ? (lc_slots > 0 && lc_slots < win ? lc_slots : win) : 0;
+    const double lc_buf = lc_rank > 0 ? ((double) lc_n * (double) n_vocab + (double) lc_rank) * 4.0 : 0.0;
     return file + head + (double) layers * (double) win * (double) (2 * maxk + win + 2) * 4 +
-           (double) win * (double) (8 * n_embd + 3 * ff) * 4 + (double) (8u << 20);
+           (double) win * (double) (8 * n_embd + 3 * ff) * 4 + lc_buf + (double) (8u << 20);
 }
 
 }  // namespace hy4

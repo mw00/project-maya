@@ -420,6 +420,10 @@ int main() {
         CHECK(o[0] == 1 && o[1] == 5 && o[2] == 2 && o[3] == 6 && o[6] == 4 && o[7] == 8);
         CHECK(hy4::dfly_bytes(1e9, 2e8, 5, 16, 2112, 3072, 9216) > 1.2e9 &&
               hy4::dfly_bytes(1e9, 2e8, 5, 16, 2112, 3072, 9216) < 1.25e9);
+        // DFly2.1 adds batched base_logits (min(win, lc_slots) * vocab * 4) + lc_rank * 4
+        const double b2 = hy4::dfly_bytes(1e9, 2e8, 5, 16, 2112, 3072, 9216);
+        const double b21 = hy4::dfly_bytes(1e9, 2e8, 5, 16, 2112, 3072, 9216, 128, 120832, 7);
+        CHECK(std::fabs((b21 - b2) - (7.0 * 120832.0 + 128.0) * 4.0) < 1.0);
     }
     // the experts in VRAM (INFO vram_slots): the layer split's own map; tensor parallel's members' and helpers' maps,
     // an expert held when any of them holds a slice of it (its blocks round the members: every expert on some member)
