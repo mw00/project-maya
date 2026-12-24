@@ -4355,5 +4355,36 @@ class GlmLateClose(unittest.TestCase):
         self.assertEqual(msg["reasoning_content"], "rlate work ")
 
 
+class ContextCommands(unittest.TestCase):
+    """The shared launcher and persistence agree on Qwen4's context aliases."""
+
+    def test_qwen4_reload_and_persistence_replace_all_context_aliases(self):
+        import tempfile
+        from serve import models
+
+        for flags in (["--ctx", "32768", "--max-context", "65536", "--ctx", "98304"],
+                      ["--max-context", "32768", "--max-context", "65536"],
+                      ["--ctx", "32768"], []):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as d:
+                args = ["--serve", "--drafting", "lookup"] + flags
+                cfg = {"exe": "/build/maya-qwen4moe", "args": args, "gpu": [], "sentinel": "unchanged"}
+                eng = StrataEngine.__new__(StrataEngine)
+                eng.spawn = (cfg["exe"], list(args), d, None, {"sentinel": "unchanged"})
+                eng.set_context(131072)
+                rewritten = eng.spawn[1]
+                self.assertNotIn("--ctx", rewritten)
+                self.assertEqual(rewritten.count("--max-context"), 1)
+                self.assertEqual(models.settings_of({**cfg, "args": rewritten})["context"], 131072)
+                self.assertEqual(eng.spawn[0::2], (cfg["exe"], d, {"sentinel": "unchanged"}))
+                path = Path(d) / "run.json"
+                path.write_text(json.dumps(cfg))
+                Service._save_context(types.SimpleNamespace(config_path=str(path)), 131072)
+                saved = json.loads(path.read_text())
+                self.assertEqual(saved["args"], rewritten)
+                self.assertEqual(saved["installer"]["as_set_up"], models.settings_of(cfg))
+                self.assertEqual(saved["sentinel"], "unchanged")
+                self.assertEqual(cfg["args"], args)
+
+
 if __name__ == "__main__":
     unittest.main()

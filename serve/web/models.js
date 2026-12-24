@@ -685,10 +685,11 @@ export function qwen4moeBackend(args) {
   const b = i >= 0 && i + 1 < a.length ? a[i + 1].toLowerCase() : "cpu";
   return {cpu: "CPU", cuda: "CUDA", hip: "HIP", sycl: "SYCL"}[b] || b.toUpperCase();
 }
-export const qwen4moeDraftFlag = (draft) => ({auto: "auto", mtp: "mtp"}[draft] || "off");
+export const qwen4moeDraftFlag = (draft) => draft === "none" ? "off" : draft;
 export function qwen4moeDraftOptions(choices, now) {
   const ids = (choices && choices.draft) || [];
-  return [{id: "auto", label: "Auto"}, {id: "mtp", label: "MTP"}, {id: "none", label: "Off"}]
+  return [{id: "auto", label: "Auto"}, {id: "on", label: "On"}, {id: "mtp", label: "MTP"},
+          {id: "lookup", label: "Lookup"}, {id: "mtp+lookup", label: "MTP + lookup"}, {id: "none", label: "Off"}]
     .filter((o) => o.id === "none" || ids.includes(o.id) || o.id === now);   // (the config's own stays shown)
 }
 function qwen4moeFields(m, d, s, ch, gpus) {
@@ -704,9 +705,9 @@ function qwen4moeFields(m, d, s, ch, gpus) {
         ? `Here the model runs ${fit.mode_name === "unified memory" ? "in unified memory" : "in " + fit.mode_name} mode: ${fit.speed}. It is never too big to offer - where the memory does not hold it, its experts are read from the drive, slower.`
         : "The memory this PC has at the context above; a quant is never refused as too big."}/>`,
       html`<${Row} label="Drafting" flag=${"--drafting " + qwen4moeDraftFlag(d.draft)} changed=${ch("draft")}
-        hint=${(mtp ? "The model's own MTP layer drafts a few tokens for the model to check: the same answers. Auto measures once on this PC whether drafting is faster, and keeps the faster. Off decodes token by token."
-            : m.backend === "intel" ? "Intel GPUs decode token by token for now." : "This model file has no MTP layer: it decodes token by token.") +
-          (cpu ? " The CPU backend drafts nothing yet: the choice applies once the engine runs on a GPU." : "")}>
+        hint=${m.backend === "intel" ? "Intel GPUs decode token by token for now." :
+          "Auto uses the engine's calibration or default for one conversation; above one it uses plain batching. " +
+          "Lookup uses matching prompt tokens. On requests lookup plus MTP when available." + (mtp ? "" : " No MTP layer was found.")}>
         <${Seg} label="Drafting" value=${d.draft} options=${qwen4moeDraftOptions(m.choices, s.draft)} onChange=${(v) => setDraft({draft: v})}/><//>`,
       html`<${Row} label="Images" flag="--mmproj" changed=${ch("images")}
         hint=${m.choices.images ? "Reads pictures in chats using the vision projector (its tower runs in the engine on the CPU; holds 0 MiB of VRAM between pictures). Off reads text only."
@@ -727,9 +728,9 @@ function qwen4moeFields(m, d, s, ch, gpus) {
         <${Seg} label="KV cache" value=${kv} options=${m.choices.kv.map((id) => ({id, label: id === "custom" ? "Custom" : id.toUpperCase()}))} onChange=${(v) => setDraft({kv: v})}/><//>`]},
     {label: "Speed", rows: [
       html`<${Row} label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")}
-        hint="The prompt tokens one pass reads at most, from 16 to 65,536: larger reads long prompts faster, a stop waits for the pass. Empty: the engine's own, 512."
+        hint="The prompt tokens one pass reads at most, from 1 to 2,147,483,647: larger reads long prompts faster, a stop waits for the pass. Empty: the engine-selected default. An existing --prefill auto stays unchanged until you choose a number."
         warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
-        <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="512" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
+        <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
       html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")}
         hint=${cpu ? "The threads that compute the model. Empty: the engine picks (one a physical core)." : "The threads that compute the experts VRAM does not hold. Empty: the engine picks (one a physical core)."}
         warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>

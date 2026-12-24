@@ -1583,7 +1583,9 @@ class StrataEngine:
         """The next start's context: --max-context in the command (restart() runs it)."""
         exe, args, cwd, log, env = self.spawn
         args = list(args)
-        if "--max-context" in args[:-1]:
+        if models.family({"exe": str(exe)}) == "qwen4moe":
+            args = models.qwen4moe_context_args(args, n)
+        elif "--max-context" in args[:-1]:
             args[args.index("--max-context") + 1] = str(int(n))
         elif "--ctx" in args[:-1] and Path(str(exe)).name.startswith("maya-ling"):   # (maya-ling's own name for it)
             args[args.index("--ctx") + 1] = str(int(n))
@@ -3258,12 +3260,12 @@ def child_env(cfg: dict) -> dict:
                 env["IK2_DRAFT_IDS"] = str(ids)
     # Qwen4-35B-A3B (maya-qwen4moe --drafting auto): the requests its first start measures drafting on - a chat, a
     # code and a plain one in the model's own template, its own tokenizer's ids, written once in the data folder.
-    # Only for auto: any other --drafting already says what to draft with (off on the CPU, the MTP block on a GPU)
+    # Only for auto: every other --drafting already says what to draft with.
     if models.family(cfg) == "qwen4moe" and "MAYA_Q4_DRAFT_IDS" not in env:
         args = cfg.get("args") or []
         # (a config that names no mode: the engine's own default, auto - a config written by anything but today's
         #  setup starts in auto too, and the engine ignores the ids in every other mode)
-        how = args[args.index("--drafting") + 1] if "--drafting" in args[:-1] else "auto"
+        how = models.qwen4moe_draft_of(args)
         if how == "auto":
             ids = qwen4_draft_ids(cfg)
             if ids is not None:
@@ -4237,7 +4239,9 @@ class Service:
             if "as_set_up" not in inst:                  #  the Models page's Reset - as models.save keeps it)
                 inst["as_set_up"] = models.settings_of(cfg)
             args = list(cfg.get("args") or [])
-            if "--max-context" in args[:-1]:
+            if models.family(cfg) == "qwen4moe":
+                args = models.qwen4moe_context_args(args, n)
+            elif "--max-context" in args[:-1]:
                 args[args.index("--max-context") + 1] = str(int(n))
             elif "--ctx" in args[:-1] and models.family(cfg) == "ling":   # (maya-ling's own name for it)
                 args[args.index("--ctx") + 1] = str(int(n))

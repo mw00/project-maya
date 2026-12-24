@@ -1336,7 +1336,10 @@ class Settings(unittest.TestCase):
                 self.assertNotIn("--reserve-gb", M.apply(split, {"reserve_gb": ""})["args"])
                 own = {**split, "args": M.set_flag(list(split["args"]), "--reserve-gb", "2, 4")}   # (typed by hand)
                 self.assertEqual(M.settings_of(own)["reserve_gb"], "2,4")
-                self.assertEqual(M.flag(M.apply(own, {"reserve_gb": "2,4"})["args"], "--reserve-gb"), "2,4")
+                # Qwen keeps a semantically unchanged command verbatim, including list whitespace.
+                expected = "2, 4" if name == "qwen4moe" else "2,4"
+                self.assertEqual(M.flag(M.apply(own, {"reserve_gb": "2,4"})["args"], "--reserve-gb"), expected)
+                self.assertEqual(M.flag(M.apply(own, {"reserve_gb": "3,4"})["args"], "--reserve-gb"), "3,4")
                 single = M.apply(cfg, {"gpus": [0]})
                 with self.assertRaisesRegex(ValueError, "2 values for 1 GPU"):
                     M.apply(single, {"reserve_gb": "8,0"})

@@ -295,6 +295,20 @@ slots. With multiple GPUs and a verification window per slot, the engine can ver
 slots together. Each slot proposes tokens and handles acceptance and rollback independently. With a shared
 window, slots take turns completing the whole drafting step.
 
+Models → Engine settings offers Auto, On, MTP, Lookup, MTP + lookup and Off. Lookup needs no MTP
+layer; On requests lookup plus MTP when available. MTP-only choices require a detected built-in or external
+MTP drafter (an unreadable model leaves the final check to the engine). Intel configurations continue to offer
+Off only. Saving an unchanged drafting selection preserves the existing command, including repeated flags;
+changing it writes one `--drafting` value. The last existing `--drafting` flag is the effective selection.
+This changes the editor, not the engine's default or drafting implementation; no performance gain is implied.
+
+The editor reads the last context flag across `--ctx` and `--max-context`, and the last prompt-chunk flag
+across `--prefill-chunk` and `--prefill`. Saving unchanged fields preserves these aliases and repeated flags;
+an explicit edit writes one canonical `--max-context` or `--prefill-chunk`. Prompt chunks accept the CLI's
+whole-number range, 1–2,147,483,647. `--prefill auto` appears as empty (the engine-selected default) and is kept
+on an unchanged save; clearing a numeric chunk removes both aliases to restore the engine default.
+Context reload and persistence likewise replace both context aliases when the size is changed.
+
 To split layers across two GPUs, add `--gpus 0,1 --layer-split auto`. Each device holds the cache
 for its layers across all slots. See the [stdio protocol](qwen4moe/PROTOCOL.md) for request IDs and counters.
 
