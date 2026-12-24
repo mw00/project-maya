@@ -1142,12 +1142,17 @@ def apply(cfg: dict, settings: dict) -> dict:
             if not NCKV.profile(args, int(flag(args, "--max-context")), flag(args, "--backend", "cpu")):
                 raise ValueError("No custom NemoChonk KV cache in this configuration")
         else:
-            kv = NCKV.normalize(s.get("kv") or "auto")
-            if kv not in NEMOCHONK_KV:
-                raise ValueError("KV cache: auto, F16 or Q8 (int8)")
-            if "custom" in can["kv"]:
-                args = NCKV.without_profile(args)
-            args = set_flag(args, "--kv", kv)
+            cur_kv = str(flag(args, "--kv", "auto")).lower()
+            want_kv = str(s.get("kv") or cur_kv).lower()
+            # A form that does not know about a custom/unknown KV mode falls back to "auto";
+            # never silently erase that mode on an unrelated settings save.
+            if not (want_kv == "auto" and cur_kv not in ("auto", "f16", "fp16", "q8", "q8_0", "int8", "f32")):
+                kv = NCKV.normalize(want_kv)
+                if kv not in NEMOCHONK_KV:
+                    raise ValueError("KV cache: auto, F16 or Q8 (int8)")
+                if "custom" in can["kv"]:
+                    args = NCKV.without_profile(args)
+                args = set_flag(args, "--kv", kv)
         # The dashboard submits the whole form. Keep a larger CLI value unchanged on unrelated saves.
         current = _int(flag(args, "--parallel"), 1)
         if "parallel" in settings and _int(settings["parallel"]) != current:
