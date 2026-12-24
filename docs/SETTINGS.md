@@ -2139,6 +2139,49 @@ completion timing can still change CPU/GPU execution placement and model numeric
 Use `DS4_CHECK_SWAPS=1` for byte checks against the model files during validation;
 leave those checks off for timing measurements.
 
+## DeepSeek: VRAM given to another program while the engine runs (`MAYA_DS4_VRAM_ELASTIC`)
+
+The experts take all the VRAM the rest of the model leaves, so a program that needs the GPU for a while (an image or video
+model, a game) had to wait for a restart with a larger `--reserve-mib`. With `MAYA_DS4_VRAM_ELASTIC=1` the engine gives
+slots of its expert cache back between requests and takes them again later:
+
+```
+curl -X POST http://localhost:8080/v1/vram -H "Content-Type: application/json" -d '{"reserve_mib": 16384}'
+curl -X POST http://localhost:8080/v1/vram -H "Content-Type: application/json" -d '{"reserve_mib": null}'
+```
+
+- `reserve_mib` is the free VRAM wanted on **every** GPU the experts are on, whoever holds the rest. A larger number than is
+  free gives slots back, a smaller one takes them again. `null` is the start's room, as far as it is free: call it when the
+  other program has ended.
+- The coldest experts leave first. Each gets a pinned copy in RAM like the ones the load made, and the CPU lane computes it;
+  the answers stay the model's, decode is slower while fewer experts are in VRAM. The RAM is given back when they return.
+- The weights, the KV cache, the prompt buffers, the drafter and the kept conversations stay, so there is a limit: a layer
+  keeps its recent slots and two more. `vram_free_mib` in the answer says what is free now: compare it with what was asked.
+- The call waits for the requests in flight (up to 300 s, then `409`); the ones that come meanwhile wait behind it. It is
+  refused with nothing changed (`400`, the reason) when the RAM does not hold the experts that would leave.
+- The server sends the last `reserve_mib` again after it started the engine again (an idle unload, a crash). A server
+  restart forgets it.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `MAYA_DS4_VRAM_ELASTIC` | off (`0`) | `1`: the trunk layers' expert arenas are mapped in pieces, and `POST /v1/vram` (the engine's `VRAM <MiB>` / `VRAM default` between requests) resizes them. CUDA builds, a GGUF, the CPU lane's experts copied into RAM in one part (`--mmap-experts off`), no helper GPU. Otherwise the log says why it is off and the endpoint answers `400`. |
+| `MAYA_DS4_VRAM_PIECE_MIB` | `8` | the pieces' size: a layer gives back whole pieces, so on average half a piece a layer and GPU stays held. |
+
+On 2x RTX 4090 D 48 GB with an EPYC 7452 (22 CPU-lane threads), DeepSeek-V4.1-Flash-1214 unsloth UD-IQ3_XXS at `--tp 2
+--parallel 2` and a 1M context (4,912 experts in VRAM at the start; the experts not in VRAM on the CPU lane), decode in
+tok/s, one start with the room changed between the rows:
+
+| Free on each GPU | Experts in VRAM | Four short prompts | A 114K-token prompt | Two at once, each | Extra RAM |
+|---|---|---|---|---|---|
+| 1 GiB (the start) | 4,912 | 59.7 | 67.3 | 37.1 | - |
+| 8 GiB | 3,771 | 54.8 | 60.9 | 34.3 | 16 GB |
+| 16 GiB | 2,570 | 48.9 | 53.3 | 29.6 | 33 GB |
+| 24 GiB | 1,371 | 42.2 | 42.2 | 23.1 | 50 GB |
+| `null` after it | 4,907 | 63.7 | - | 37.9 | - |
+
+A step of 8 GiB took 9-10 s, 1 -> 24 GiB 25-28 s, all of it back 10-15 s. The most this model could free was 33 GiB a GPU.
+With `DS4_CHECK_SWAPS=1` every layer is compared with the model file after each change.
+
 ## DeepSeek: the starting expert profile
 
 The engine keeps how often each expert was routed in `<pack>/expert-profile.bin`: at a start the most-routed experts
