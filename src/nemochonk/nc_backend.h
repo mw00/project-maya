@@ -219,6 +219,11 @@ struct step_input {
     std::vector<nc::top_nucleus> * nucleus_out   = nullptr;
 };
 
+// The sequence offsets a tensor-parallel pass sets aside for an attention layer's selection broadcasts, rounded up to an
+// even count. The P2P all-reduce picks its buffer slot by its offset's parity, and two all-reduces in a row must not
+// share a slot: a GPU still summing the first would read the second's rows.
+inline uint32_t ar_bc_reserve(uint32_t n) { return n + (n & 1u); }
+
 class backend {
   public:
     virtual ~backend() = default;

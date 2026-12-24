@@ -18,6 +18,10 @@ add_executable(nc_test_kv_config test_kv_config.cpp)
 target_include_directories(nc_test_kv_config PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../src/nemochonk")
 add_test(NAME nc_test_kv_config COMMAND nc_test_kv_config)
 
+add_executable(nc_test_ar_slots test_ar_slots.cpp)
+target_include_directories(nc_test_ar_slots PRIVATE "${CMAKE_CURRENT_LIST_DIR}/../../src/nemochonk")
+add_test(NAME nc_test_ar_slots COMMAND nc_test_ar_slots)
+
 if(MAYA_ENABLE_CUDA AND TARGET nc_gpu)
   add_executable(nc_test_kvarn_state test_kvarn_state.cpp)
   target_link_libraries(nc_test_kvarn_state PRIVATE nc_gpu nc_core)
