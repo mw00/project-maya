@@ -3559,6 +3559,9 @@ unset.
 | `MAYA_NC_DRAFT_PROG_CONF=1` | `0` (off) | Opt-in progressive per-step confidence schedule for sampled MTP drafting (applied identically in both nucleus and full-row paths: step 1 capped at `0.22`, step 2 unchanged, step 3+ floored at `0.65`, still honouring `spec_n_min` free steps). Off by default so explicit and default `spec_min_p` thresholds are honoured verbatim; automatically ignored whenever `--spec-min-p` / `spec_min_p` is set explicitly or `--repeatable` / `MAYA_NC_REPEATABLE=1` is active. Note: enabling this changes the number of sampled draft proposals and therefore the RNG draw order for acceptance/residual sampling on fixed seeds, while preserving the exact target sampling distribution |
 | `MAYA_NC_TP_CPU` | `0` (off) | Opt-in tensor-parallel mode across 2+ discrete GPUs for models too large for VRAM: keeps whole routed experts in VRAM across the GPUs up to budget and overflows the rest into multi-NUMA host RAM on an overlapped background CPU worker (`nc::mxfp4_moe_cpu_batch`). |
 | `MAYA_NC_TP_CPU_ROOM_MIB` | `2560` | Per-GPU VRAM headroom in MiB reserved when placing whole trunk routed experts under `MAYA_NC_TP_CPU=1`. |
+| `MAYA_NC_RAM_SKIP_W` | `0` (off) | Opt-in lossy decode (`T<=8`) CPU-lane tail-skip under `MAYA_NC_TP_CPU=1`: drops RAM-resident picks whose routing weight is below this threshold (VRAM experts and prefill `T>8` are never skipped). |
+| `MAYA_NC_RAM_SKIP_FROM` | `0` | First layer index eligible for `MAYA_NC_RAM_SKIP_W`. |
+| `MAYA_NC_RAM_SKIP_TO` | `999` | Last layer index (inclusive) eligible for `MAYA_NC_RAM_SKIP_W`. |
 
 ## NemoChonk Nano: the vision tower's GPU (`MAYA_NC_VISION_GPU`, opt-in)
 

@@ -22968,7 +22968,7 @@ class cuda_backend final : public backend {
         if (const char * p = std::getenv("MAYA_NC_EXPERT_PROFILE")) {
             hot_order_ = tiers::load_expert_hot_order(p, total_layers_all, n_exp_);
         }
-        if (!tp_ && !mixed_helper_ && hot_order_.empty()) {
+        if ((!tp_ || tp_cpu_) && !mixed_helper_ && hot_order_.empty()) {
             init_profile_path();
             load_expert_profile();
         }
@@ -24548,7 +24548,13 @@ class cuda_backend final : public backend {
                     l0.tp_cpu_owner.assign(n_exp_, -1);
                     l0.ram_slot_of.assign(n_exp_, -1);
                     std::vector<uint32_t> ord(n_exp_);
-                    for (uint32_t e = 0; e < n_exp_; ++e) { ord[e] = e; }
+                    const size_t prof_idx = (size_t) il;
+                    if (hot_order_.size() >= (prof_idx + 1u) * (size_t) n_exp_) {
+                        const size_t base = prof_idx * (size_t) n_exp_;
+                        for (uint32_t j = 0; j < n_exp_; ++j) { ord[j] = hot_order_[base + j]; }
+                    } else {
+                        for (uint32_t e = 0; e < n_exp_; ++e) { ord[e] = e; }
+                    }
                     uint32_t cursor = 0;
                     const size_t tbytes = (size_t) n_exp_ * sizeof(const uint8_t *);
                     for (int di = 0; di < tp_n_; ++di) {
@@ -24671,6 +24677,21 @@ class cuda_backend final : public backend {
                 tp_cpu_stop_ = false;
                 tp_cpu_busy_ = false;
                 tp_cpu_err_  = nullptr;
+                if (const char * rw = std::getenv("MAYA_NC_RAM_SKIP_W"); rw && *rw) {
+                    const float v = (float) std::atof(rw);
+                    if (v > 0.0f && v < 1.0f) { tp_cpu_ram_skip_w_ = v; }
+                }
+                if (const char * rf = std::getenv("MAYA_NC_RAM_SKIP_FROM"); rf && *rf) {
+                    tp_cpu_ram_skip_from_ = std::max(0, std::atoi(rf));
+                }
+                if (const char * rt = std::getenv("MAYA_NC_RAM_SKIP_TO"); rt && *rt) {
+                    tp_cpu_ram_skip_to_ = std::max(0, std::atoi(rt));
+                }
+                if (tp_cpu_ram_skip_w_ > 0.0f) {
+                    std::fprintf(stderr,
+                                 "maya-nemochonk: tp-cpu: MAYA_NC_RAM_SKIP_W=%.3f (layers %d..%d, decode T<=8, lossy)\n",
+                                 tp_cpu_ram_skip_w_, tp_cpu_ram_skip_from_, tp_cpu_ram_skip_to_);
+                }
                 tp_cpu_worker_ = std::thread([this]() { tp_cpu_worker_fn(); });
                 std::fprintf(stderr, "maya-nemochonk: tp-cpu: %d GPUs TP; whole trunk experts: %llu VRAM / %llu RAM (CPU %dT/%dN, room=%d MiB)\n",
                              tp_n_, (unsigned long long) tp_cpu_vram_exps_, (unsigned long long) tp_cpu_ram_exps_,
@@ -28099,7 +28120,7 @@ class cuda_backend final : public backend {
         if (mixed_helper_ && !profile_path_.empty() && counters_.expert_lookups > 0 &&
             env_flag("MAYA_NC_PROFILE_READONLY") != 1) {
             save_expert_profile();
-        } else if (any_offload_ && !mixed_helper_ && !profile_path_.empty() &&
+        } else if ((any_offload_ || tp_cpu_) && !mixed_helper_ && !profile_path_.empty() &&
                    env_flag("MAYA_NC_PROFILE_READONLY") != 1) {
             save_offload_expert_profile_blended();
         }
@@ -30085,7 +30106,10 @@ class cuda_backend final : public backend {
     bool mtp_ = false;
     bool tp_ = false;
     bool tp_cpu_ = false;
-    int  tp_cpu_room_mib_ = 2560;
+    int   tp_cpu_room_mib_ = 2560;
+    float tp_cpu_ram_skip_w_ = 0.0f;
+    int   tp_cpu_ram_skip_from_ = 0;
+    int   tp_cpu_ram_skip_to_ = 999;
     uint64_t tp_cpu_vram_exps_ = 0;
     uint64_t tp_cpu_ram_exps_  = 0;
     int32_t * tp_cpu_ids_h_ = nullptr;
@@ -30145,12 +30169,24 @@ class cuda_backend final : public backend {
                 const int n_pairs = T * (int) k_;
                 float * out = tp_cpu_routed_buf_[buf];
                 std::memset(out, 0, (size_t) T * (size_t) L_ * sizeof(float));
+                const size_t prof_base = (size_t) il * (size_t) n_exp_;
+                const bool do_prof = (prof_base + (size_t) n_exp_ <= exp_counts_.size());
+                const bool do_skip = (T <= 8 && tp_cpu_ram_skip_w_ > 0.0f &&
+                                      (int) il >= tp_cpu_ram_skip_from_ && (int) il <= tp_cpu_ram_skip_to_);
                 if (l0.n_ram > 0) {
+                    auto keep_pick = [&](int p) -> bool {
+                        const int32_t e = tp_cpu_ids_h_[p];
+                        if (e < 0 || e >= (int32_t) n_exp_) { return false; }
+                        if (do_prof) { ++exp_counts_[prof_base + (size_t) e]; }
+                        if (l0.tp_cpu_owner[(size_t) e] >= 0) { return false; }
+                        if (do_skip && tp_cpu_wts_h_[p] < tp_cpu_ram_skip_w_) { return false; }
+                        return true;
+                    };
                     tp_cpu_uniq_e_.clear();
                     std::fill(tp_cpu_slot_of_.begin(), tp_cpu_slot_of_.end(), -1);
                     for (int p = 0; p < n_pairs; ++p) {
+                        if (!keep_pick(p)) { continue; }
                         const int32_t e = tp_cpu_ids_h_[p];
-                        if (e < 0 || e >= (int32_t) n_exp_ || l0.tp_cpu_owner[(size_t) e] >= 0) { continue; }
                         if (tp_cpu_slot_of_[(size_t) e] < 0) {
                             tp_cpu_slot_of_[(size_t) e] = (int32_t) tp_cpu_uniq_e_.size();
                             tp_cpu_uniq_e_.push_back(e);
@@ -30161,7 +30197,9 @@ class cuda_backend final : public backend {
                         tp_cpu_cnt_.assign((size_t) n_u, 0);
                         for (int p = 0; p < n_pairs; ++p) {
                             const int32_t e = tp_cpu_ids_h_[p];
-                            if (e >= 0 && e < (int32_t) n_exp_ && tp_cpu_slot_of_[(size_t) e] >= 0) {
+                            if (e >= 0 && e < (int32_t) n_exp_ && l0.tp_cpu_owner[(size_t) e] < 0 &&
+                                (!do_skip || tp_cpu_wts_h_[p] >= tp_cpu_ram_skip_w_) &&
+                                tp_cpu_slot_of_[(size_t) e] >= 0) {
                                 ++tp_cpu_cnt_[(size_t) tp_cpu_slot_of_[(size_t) e]];
                             }
                         }
@@ -30173,7 +30211,9 @@ class cuda_backend final : public backend {
                         tp_cpu_sorted_pairs_.resize((size_t) total_sel);
                         for (int p = 0; p < n_pairs; ++p) {
                             const int32_t e = tp_cpu_ids_h_[p];
-                            if (e >= 0 && e < (int32_t) n_exp_ && tp_cpu_slot_of_[(size_t) e] >= 0) {
+                            if (e >= 0 && e < (int32_t) n_exp_ && l0.tp_cpu_owner[(size_t) e] < 0 &&
+                                (!do_skip || tp_cpu_wts_h_[p] >= tp_cpu_ram_skip_w_) &&
+                                tp_cpu_slot_of_[(size_t) e] >= 0) {
                                 const int u = tp_cpu_slot_of_[(size_t) e];
                                 tp_cpu_sorted_pairs_[(size_t) tp_cpu_cur_[(size_t) u]++] = p;
                             }
