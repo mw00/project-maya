@@ -1480,20 +1480,6 @@ struct Model::Impl {
             return false;
         }
         if (t_round_bf16 && m.type != kBF16 && m.type != kF32 && m.type != kF16) ++t_mtp_kept;
-        // a BF16 matrix (not the output head, which has its own BF16 paths): the same values as F32 in VRAM - the token
-        // path's GEMV sums them in the same order, and the prompt path's GEMM takes F32 weights (BF16 it does not)
-        if (m.type == kBF16 && n != "output.weight") {
-            const size_t nv = (size_t) m.k * (size_t) m.n * (size_t) m.batch;
-            std::vector<float> f(nv);
-            bf16_to_f32((const uint16_t*) pk.data(*t), nv, f.data());
-            float* d = nullptr;
-            if (!gp.alloc(d, nv, err)) return false;
-            CK(cudaMemcpy(d, f.data(), nv * 4, cudaMemcpyHostToDevice));
-            m.w = (const uint8_t*) d;
-            m.type = kF32;
-            m.ld = (size_t) m.k * 4;
-            return true;
-        }
         void* v = nullptr;
         if (!upload(gp, *t, v, err)) return false;
         m.w = (const uint8_t*) v;
@@ -1582,18 +1568,6 @@ struct Model::Impl {
         m.k = c1 - c0;
         m.n = r1 - r0;
         m.batch = b1 - b0;
-        if (type == kBF16 && n != "output.weight") {   // (as mat(): a BF16 matrix's part as F32 in VRAM; the head's own)
-            const size_t nv = h.size() / 2;
-            std::vector<float> f(nv);
-            bf16_to_f32((const uint16_t*) h.data(), nv, f.data());
-            float* d = nullptr;
-            if (!gp.alloc(d, nv, err)) return false;
-            CK(cudaMemcpy(d, f.data(), nv * 4, cudaMemcpyHostToDevice));
-            m.w = (const uint8_t*) d;
-            m.type = kF32;
-            m.ld = (size_t) m.k * 4;
-            return true;
-        }
         uint8_t* d = nullptr;
         if (!gp.alloc(d, h.size(), err)) return false;
         CK(cudaMemcpy(d, h.data(), h.size(), cudaMemcpyHostToDevice));
@@ -1966,8 +1940,7 @@ struct Model::Impl {
         size_t b = 0;
         const std::string pre = "blk." + std::to_string(il) + ".";
         for (const auto& [n, t] : pk.t)
-            if (n.compare(0, pre.size(), pre) == 0 && n.find("_exps.") == std::string::npos)
-                b += t.bytes + 256 + (il < g.n_layer && t.type == "BF16" ? t.bytes : 0);   // (BF16: F32 in VRAM, mat())
+            if (n.compare(0, pre.size(), pre) == 0 && n.find("_exps.") == std::string::npos) b += t.bytes + 256;
         if (g.swa[(size_t) il]) b += (size_t) ring * kv_rb();
         else
             b += ix_rows_bytes() + (size_t) (o.max_ctx / g.ix_kpool + 1) * g.ix_dim * pool_b() +
@@ -1985,11 +1958,7 @@ struct Model::Impl {
         size_t b = 0;
         const std::string pre = "blk." + std::to_string(il) + ".";
         for (const auto& [n, t] : pk.t)
-            if (n.compare(0, pre.size(), pre) == 0) {
-                b += t.bytes + 256;
-                // (a trunk layer's BF16 matrices sit in VRAM as F32 - mat(); the MTP block's are rounded to Q8_0)
-                if (il < g.n_layer && t.type == "BF16" && n.find("_exps.") == std::string::npos) b += t.bytes;
-            }
+            if (n.compare(0, pre.size(), pre) == 0) b += t.bytes + 256;
         // caches
         if (g.swa[(size_t) il]) b += (size_t) ring * kv_rb();
         else
@@ -3910,8 +3879,8 @@ struct Model::Impl {
             !mat_part(gp, p + "attn_gate.weight", l.gate, err, E, Hall * vm, 1, h0 * vm, h1 * vm, 0, E, 0, 1))
             return false;
         for (const Mat* m : {&l.q_a, &l.q_b, &l.kv_a, &l.k_b, &l.v_b, &l.wo, &l.gate})
-            if (m->type == kBF16 || m->type == kF16 || m->type == kF8) {
-                err = p + ": an attention matrix in BF16 / F16 / F8 (maya-hy4 runs F32 or ggml's block types there)";
+            if (m->type == kF16 || m->type == kF8) {
+                err = p + ": an attention matrix in F16 / F8 (maya-hy4 runs F32, BF16 or ggml's block types there)";
                 return false;
             }
         if (l.mtp && (!f32(gp, p + "nextn.enorm.weight", l.enorm, err, E) ||
@@ -5620,17 +5589,25 @@ struct Model::Impl {
             return cublasSgemm(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, M.n, T, M.k, &alpha, (const float*) M.w,
                                (int) (M.ld / 4), x, (int) ldx, &beta, y, (int) ldy) == CUBLAS_STATUS_SUCCESS;
         }
-        if (M.type == kBF16 && M.f32_src) {   // (an F32 tensor kept as BF16: its F32 values back, the same SGEMM)
-            const size_t nv = (size_t) M.k * (size_t) M.n;
-            if (nv * 4 > gp.wband_n * sizeof(uint16_t)) return false;
-            k::bf16_to_f32((const uint16_t*) M.w, (float*) gp.wband, nv, gp.s);
-            if (!gp.blas)
-                return k::rdna_gemm_f32_tn((const float*) gp.wband, M.k, M.n, M.k, x, (int) ldx, T, y, (int) ldy,
-                                           alpha, beta, gp.s);
-            return cublasSgemm(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, M.n, T, M.k, &alpha, (const float*) gp.wband, M.k, x,
-                               (int) ldx, &beta, y, (int) ldy) == CUBLAS_STATUS_SUCCESS;
+        if (M.type == kBF16) {
+            const int band = (int) std::max<size_t>(1, (gp.wband_n / 2) / (size_t) M.k);
+            for (int r0 = 0; r0 < M.n; r0 += band) {
+                const int nb = std::min(band, M.n - r0);
+                k::bf16_to_f32((const uint16_t*) (M.w + (size_t) r0 * M.ld), (float*) gp.wband, (size_t) nb * M.k,
+                               gp.s);
+                if (!gp.blas) {
+                    if (!k::rdna_gemm_f32_tn((const float*) gp.wband, M.k, nb, M.k, x, (int) ldx, T, y + r0, (int) ldy,
+                                             alpha, beta, gp.s))
+                        return false;
+                    continue;
+                }
+                if (cublasSgemm(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, nb, T, M.k, &alpha, (const float*) gp.wband, M.k, x,
+                                (int) ldx, &beta, y + r0, (int) ldy) != CUBLAS_STATUS_SUCCESS)
+                    return false;
+            }
+            return true;
         }
-        if (M.type == kBF16 || M.type == kF16 || !iq::mv_supported(M.type)) return false;
+        if (M.type == kF16 || !iq::mv_supported(M.type)) return false;
         if (!(gp.x16_multi && gp.x16_made == x && gp.x16_ld == ldx && gp.x16_T == T && gp.x16_k == M.k)) {
             k::to_f16(x, ldx, T, M.k, gp.xh16, (size_t) M.k, gp.s);
             gp.x16_made = gp.x16_multi ? x : nullptr;
@@ -5669,6 +5646,44 @@ struct Model::Impl {
     // a 3D matrix head by head: y head h = M[h] x head h; x [T][H][..] (ldt, ldh), y + h ldyh, columns ldyt apart
     bool mm_heads(Gpu& gp, const Mat& M, const float* x, size_t ldt, size_t ldh, int T, int H, float* y, size_t ldyt,
                   size_t ldyh, bool pre = false) {
+        if (M.type == kBF16) {
+            if (T > W) {
+                const float one = 1.0f, zero = 0.0f;
+                const size_t per = (size_t) M.n * (size_t) M.k;
+                if (per * (size_t) H <= gp.wband_n / 2) {
+                    k::bf16_to_f32((const uint16_t*) M.w, (float*) gp.wband, per * (size_t) H, gp.s);
+                    if (!gp.blas) {
+                        for (int h = 0; h < H; ++h)
+                            if (!k::rdna_gemm_f32_tn((const float*) gp.wband + (size_t) h * per, M.k, M.n, M.k,
+                                                     x + (size_t) h * ldh, (int) ldt, T, y + (size_t) h * ldyh,
+                                                     (int) ldyt, one, zero, gp.s))
+                                return false;
+                        return true;
+                    }
+                    return cublasSgemmStridedBatched(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, M.n, T, M.k, &one,
+                                                     (const float*) gp.wband, M.k, (long long) per, x, (int) ldt,
+                                                     (long long) ldh, &zero, y, (int) ldyt, (long long) ldyh,
+                                                     H) == CUBLAS_STATUS_SUCCESS;
+                }
+                for (int h = 0; h < H; ++h) {
+                    if (per > gp.wband_n / 2) return false;
+                    k::bf16_to_f32((const uint16_t*) (M.w + (size_t) h * M.n * M.ld), (float*) gp.wband, per, gp.s);
+                    if (!gp.blas) {
+                        if (!k::rdna_gemm_f32_tn((const float*) gp.wband, M.k, M.n, M.k, x + (size_t) h * ldh,
+                                                 (int) ldt, T, y + (size_t) h * ldyh, (int) ldyt, one, zero, gp.s))
+                            return false;
+                    } else if (cublasSgemm(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, M.n, T, M.k, &one,
+                                           (const float*) gp.wband, M.k, x + (size_t) h * ldh, (int) ldt, &zero,
+                                           y + (size_t) h * ldyh, (int) ldyt) != CUBLAS_STATUS_SUCCESS)
+                        return false;
+                }
+                return true;
+            }
+            for (int h = 0; h < H; ++h)
+                k::gemv_bf16w((const uint16_t*) (M.w + (size_t) h * M.n * M.ld), M.ld / 2, M.k, M.n,
+                              x + (size_t) h * ldh, ldt, T, y + (size_t) h * ldyh, ldyt, 1.0f, gp.s);
+            return true;
+        }
         if (M.type == kF32) {
             if (T > W) {
                 const float one = 1.0f, zero = 0.0f;
