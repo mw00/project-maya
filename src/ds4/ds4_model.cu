@@ -634,23 +634,38 @@ struct Pack {
         }
         char magic[4];
         int32_t hdr[6];
+        std::fseek(e, 0, SEEK_END);
+        const long flen = std::ftell(e);
+        std::fseek(e, 0, SEEK_SET);
         bool ok = std::fread(magic, 1, 4, e) == 4 && std::memcmp(magic, "DSE1", 4) == 0 &&
                   std::fread(hdr, 4, 6, e) == 6;
         if (ok) {
-            eg_vocab = hdr[0], eg_layers = hdr[1], eg_ngram = hdr[2], eg_heads = hdr[3], eg_hd = hdr[4], eg_pad = hdr[5];
-            const int cols = (eg_ngram - 1) * eg_heads;
-            eg_map.resize((size_t) eg_vocab);
-            eg_mult.resize((size_t) eg_layers * eg_ngram);
-            eg_primes.resize((size_t) eg_layers * cols);
-            eg_off.resize((size_t) eg_layers * cols);
-            ok = std::fread(eg_map.data(), 4, eg_map.size(), e) == eg_map.size() &&
-                 std::fread(eg_mult.data(), 8, eg_mult.size(), e) == eg_mult.size() &&
-                 std::fread(eg_primes.data(), 8, eg_primes.size(), e) == eg_primes.size() &&
-                 std::fread(eg_off.data(), 8, eg_off.size(), e) == eg_off.size();
+            const int64_t ev = hdr[0], el = hdr[1], en = hdr[2], eh = hdr[3], ehd = hdr[4], ep = hdr[5];
+            ok = flen >= 28 && ev > 0 && ev <= (1ll << 30) && el >= 0 && el <= (1ll << 20) &&
+                 en >= 2 && en <= 8 && eh > 0 && eh <= (1ll << 16) && ehd > 0 && ehd <= (1ll << 16) &&
+                 ep >= 0 && ep < ev;
+            const uint64_t cols = ok ? (uint64_t) (en - 1) * (uint64_t) eh : 0;
+            const uint64_t need = ok
+                ? 28u + 4u * (uint64_t) ev + 8u * (uint64_t) el * (uint64_t) en + 16u * (uint64_t) el * cols
+                : 0;
+            ok = ok && need == (uint64_t) flen;
+            if (ok) {
+                eg_vocab = hdr[0], eg_layers = hdr[1], eg_ngram = hdr[2], eg_heads = hdr[3], eg_hd = hdr[4],
+                eg_pad = hdr[5];
+                const int cols_i = (int) cols;
+                eg_map.resize((size_t) eg_vocab);
+                eg_mult.resize((size_t) eg_layers * eg_ngram);
+                eg_primes.resize((size_t) eg_layers * cols_i);
+                eg_off.resize((size_t) eg_layers * cols_i);
+                ok = std::fread(eg_map.data(), 4, eg_map.size(), e) == eg_map.size() &&
+                     std::fread(eg_mult.data(), 8, eg_mult.size(), e) == eg_mult.size() &&
+                     std::fread(eg_primes.data(), 8, eg_primes.size(), e) == eg_primes.size() &&
+                     std::fread(eg_off.data(), 8, eg_off.size(), e) == eg_off.size();
+            }
         }
         std::fclose(e);
         if (!ok) {
-            err = d + "/engram.bin: unreadable";
+            err = d + "/engram.bin: unreadable or damaged header";
             return false;
         }
         return true;
@@ -5537,6 +5552,17 @@ struct Model::Impl {
                   std::to_string(g.ix_hd) + ", experts per token " + std::to_string(g.k_exp) + ")";
             return false;
         }
+        if (pk.eg_vocab != g.vocab || (int) g.eg_layers.size() != pk.eg_layers) {
+            err = o.pack + "/ds4.txt and engram.bin: Engram geometry does not match (vocab " +
+                  std::to_string(g.vocab) + " vs " + std::to_string(pk.eg_vocab) + ", layers " +
+                  std::to_string(g.eg_layers.size()) + " vs " + std::to_string(pk.eg_layers) + ")";
+            return false;
+        }
+        for (int id : g.eg_layers)
+            if (id < 0 || id >= g.nl) {
+                err = o.pack + "/ds4.txt: Engram layer " + std::to_string(id) + " out of range";
+                return false;
+            }
         freqs_win = rope_freqs(g.rd, 0, g.rope_theta, g.factor, g.beta_fast, g.beta_slow);
         freqs_comp = rope_freqs(g.rd, g.orig_ctx, g.comp_theta, g.factor, g.beta_fast, g.beta_slow);
 
@@ -7219,6 +7245,10 @@ struct Model::Impl {
             for (int li = 0; li < pk.eg_layers; ++li) {
                 eg_win.emplace_back(new EgBatch());
                 const Tensor* tw = pk.get("layers." + std::to_string(g.eg_layers[(size_t) li]) + ".engram.embed.weight");
+                if (tw == nullptr) {
+                    err = "Engram layer " + std::to_string(g.eg_layers[(size_t) li]) + ": table missing";
+                    return false;
+                }
                 const bool q6k = tw != nullptr && tw->dtype == "Q6_K", iq4 = tw != nullptr && tw->dtype == "IQ4_NL";
                 const bool q5k = tw != nullptr && tw->dtype == "Q5_K";   // (unsloth's UD-IQ2_XXS, UD-Q2_K_XL)
                 const bool fi8 = tw != nullptr && tw->dtype == "FITQ_INT8ROW";
