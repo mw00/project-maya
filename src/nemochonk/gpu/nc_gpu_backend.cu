@@ -121,6 +121,7 @@ static inline void nc_win_prefetch_ranges(const void * const * ptrs, const size_
 #include <system_error>
 #include <mutex>
 #include <set>
+#include <future>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -35058,7 +35059,185 @@ class cuda_backend final : public backend {
         return {len, kv_res_, rb_k, rb_v};
     }
 
+    // MAYA_NC_RP_PINNED=1 (default off; CUDA, tensor parallel): a restore point's state copy through pinned memory.
+    // A restore point holds every DeltaProduct layer's recurrent state and conv history (30 MiB for NemoChonk Nano).
+    // It was read with two synchronous cudaMemcpy calls a layer and GPU into pageable memory - 192 calls, one after
+    // the other, each waiting for its GPU: about 85 ms on 3 GPUs, during which no conversation steps. With the
+    // setting each GPU's pieces are copied with cudaMemcpyAsync on its stream into one pinned staging buffer (all
+    // GPUs at once), the streams are waited for once, and the point's bytes are put together from the staging
+    // buffers on the host: the same bytes at the same offsets. A restore (seq_restore) goes the same way back.
+    // Pinned RAM: the size of one restore point in all (a third a GPU), made on first use.
+    mutable int     rp_pin_ = -1;                        // the env, read once (0 also after a failed allocation)
+    mutable float * rp_stage_[kMaxTpDevs] = {};          // a GPU's pieces, layer after layer: conv history, state
+    mutable bool    rp_pin_said_ = false;
+    mutable std::future<std::vector<uint8_t>> rp_spare_;   // an empty buffer of a point's size, its pages touched
+    size_t rp_stage_floats(int di) const {
+        const TpShard & sh = devs_[(size_t) di].sh;
+        return (size_t) gdp_count_ * ((size_t) 3 * (size_t) (4 * sh.gdp_d + 3 * sh.gdp_v) + (size_t) (sh.g_n * Vh_ * K_));
+    }
+    bool rp_pinned_on() const {
+        if (rp_pin_ < 0) {
+            rp_pin_ = (env_flag("MAYA_NC_RP_PINNED") == 1 && tp_ && tp_n_ <= kMaxTpDevs) ? 1 : 0;
+            // the direct assembly needs the GPUs' shards to tile every range in order (they do: a split of the whole)
+            int64_t d0 = 0, v0 = 0, g0 = 0;
+            for (int di = 0; di < tp_n_ && rp_pin_ == 1; ++di) {
+                const TpShard & sh = devs_[(size_t) di].sh;
+                if ((int64_t) sh.gdp_d0 != d0 || (int64_t) sh.gdp_v0 != v0 || (int64_t) sh.g0 != g0) { rp_pin_ = 0; }
+                d0 += (int64_t) sh.gdp_d; v0 += (int64_t) sh.gdp_v; g0 += (int64_t) sh.g_n;
+            }
+            if (rp_pin_ == 1 && (d0 != (int64_t) GdpD_ || v0 != (int64_t) GdpV_ || g0 != (int64_t) G_ ||
+                                 (size_t) (4 * GdpD_ + 3 * GdpV_) != (size_t) m_.hp.gdp_channels())) {
+                rp_pin_ = 0;
+            }
+            for (int di = 0; di < tp_n_ && rp_pin_ == 1; ++di) {
+                cudaSetDevice(devs_[(size_t) di].runtime);
+                void * p = nullptr;
+                if (cudaHostAlloc(&p, std::max<size_t>(1, rp_stage_floats(di)) * sizeof(float), cudaHostAllocPortable) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    rp_pin_ = 0;   // (what was made stays allocated)
+                    std::fprintf(stderr, "nemochonk: MAYA_NC_RP_PINNED: no pinned memory for the staging buffers; restore "
+                                 "points are copied as before\n");
+                } else {
+                    rp_stage_[di] = static_cast<float *>(p);
+                }
+            }
+            if (rp_pin_ == 1 && !rp_pin_said_) {
+                rp_pin_said_ = true;
+                double mib = 0.0;
+                for (int di = 0; di < tp_n_; ++di) { mib += (double) rp_stage_floats(di) * 4.0 / 1048576.0; }
+                std::fprintf(stderr, "nemochonk: restore points through pinned memory on: a point's state is copied on every "
+                             "GPU's stream at once, %.1f MiB pinned (MAYA_NC_RP_PINNED)\n", mib);
+            }
+        }
+        return rp_pin_ == 1;
+    }
+    void rp_streams_wait() const {
+        for (int di = 0; di < tp_n_; ++di) {
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
+        }
+    }
+    // append_gdp_bytes through the staging buffers: the same bytes
+    void append_gdp_bytes_pinned(const SeqGpu & st, std::vector<uint8_t> & out) const {
+        const size_t conv_n  = (size_t) 3 * (size_t) m_.hp.gdp_channels();
+        const size_t s_n     = (size_t) G_ * (size_t) Vh_ * (size_t) K_;
+        const size_t ch_full = (size_t) (4 * GdpD_ + 3 * GdpV_);
+        for (int di = 0; di < tp_n_; ++di) {
+            const DevCtx & d = devs_[(size_t) di];
+            const size_t ch_loc = (size_t) (4 * d.sh.gdp_d + 3 * d.sh.gdp_v);
+            const size_t s_loc  = (size_t) (d.sh.g_n * Vh_ * K_);
+            float * dst = rp_stage_[di];
+            cudaSetDevice(d.runtime);
+            for (uint32_t gi = 0; gi < gdp_count_; ++gi) {
+                const auto & g = st.gdp[(size_t) gi * (size_t) tp_n_ + (size_t) di];
+                NCCK(cudaMemcpyAsync(dst, g.conv_hist, 3u * ch_loc * sizeof(float), cudaMemcpyDeviceToHost, d.stream));
+                dst += 3u * ch_loc;
+                NCCK(cudaMemcpyAsync(dst, g.s, s_loc * sizeof(float), cudaMemcpyDeviceToHost, d.stream));
+                dst += s_loc;
+            }
+        }
+        rp_streams_wait();
+        const size_t per = 16u + (conv_n + s_n) * sizeof(float);
+        size_t       at  = out.size();
+        out.resize(at + (size_t) gdp_count_ * per);
+        for (uint32_t gi = 0; gi < gdp_count_; ++gi) {
+            const uint64_t cn = (uint64_t) conv_n, sn = (uint64_t) s_n;
+            uint8_t * conv = out.data() + at + 8u;                               // (byte offsets: memcpy only)
+            uint8_t * ss   = conv + conv_n * sizeof(float) + 8u;
+            std::memcpy(out.data() + at, &cn, 8);
+            std::memcpy(conv + conv_n * sizeof(float), &sn, 8);
+            for (int di = 0; di < tp_n_; ++di) {
+                const TpShard & sh = devs_[(size_t) di].sh;
+                const size_t ch_loc = (size_t) (4 * sh.gdp_d + 3 * sh.gdp_v);
+                const size_t s_loc  = (size_t) (sh.g_n * Vh_ * K_);
+                const float * src_l = rp_stage_[di] + (size_t) gi * (3u * ch_loc + s_loc);
+                std::memcpy(ss + (size_t) sh.g0 * (size_t) Vh_ * (size_t) K_ * sizeof(float), src_l + 3u * ch_loc,
+                            s_loc * sizeof(float));
+                for (size_t slot = 0; slot < 3u; ++slot) {
+                    const float * src = src_l + slot * ch_loc;
+                    uint8_t *     dst = conv + slot * ch_full * sizeof(float);
+                    std::memcpy(dst + (size_t) sh.gdp_d0 * sizeof(float), src, (size_t) sh.gdp_d * sizeof(float));
+                    for (int r = 0; r < 3; ++r) {
+                        std::memcpy(dst + ((size_t) GdpD_ + (size_t) r * GdpD_ + (size_t) sh.gdp_d0) * sizeof(float),
+                                    src + sh.gdp_d + (size_t) r * sh.gdp_d, (size_t) sh.gdp_d * sizeof(float));
+                    }
+                    for (int r = 0; r < 3; ++r) {
+                        std::memcpy(dst + ((size_t) 4 * GdpD_ + (size_t) r * GdpV_ + (size_t) sh.gdp_v0) * sizeof(float),
+                                    src + 4 * sh.gdp_d + (size_t) r * sh.gdp_v, (size_t) sh.gdp_v * sizeof(float));
+                    }
+                }
+            }
+            at += per;
+        }
+    }
+    // upload_gdp_bytes through the staging buffers: the same bytes to the same places, waited for before it returns
+    void upload_gdp_bytes_pinned(SeqGpu & st, const uint8_t * data, const std::vector<std::pair<size_t, size_t>> & offs) {
+        const size_t ch_full = (size_t) (4 * GdpD_ + 3 * GdpV_);
+        for (int di = 0; di < tp_n_; ++di) {
+            const DevCtx & d = devs_[(size_t) di];
+            const TpShard & sh = d.sh;
+            const size_t ch_loc = (size_t) (4 * sh.gdp_d + 3 * sh.gdp_v);
+            const size_t s_loc  = (size_t) (sh.g_n * Vh_ * K_);
+            cudaSetDevice(d.runtime);
+            for (uint32_t gi = 0; gi < gdp_count_; ++gi) {
+                float *         dst_l = rp_stage_[di] + (size_t) gi * (3u * ch_loc + s_loc);
+                const uint8_t * conv  = data + offs[(size_t) gi].first;
+                const uint8_t * ss    = data + offs[(size_t) gi].second;
+                for (size_t slot = 0; slot < 3u; ++slot) {
+                    const uint8_t * src = conv + slot * ch_full * sizeof(float);
+                    float *         dst = dst_l + slot * ch_loc;
+                    std::memcpy(dst, src + (size_t) sh.gdp_d0 * sizeof(float), (size_t) sh.gdp_d * sizeof(float));
+                    for (int r = 0; r < 3; ++r) {
+                        std::memcpy(dst + sh.gdp_d + (size_t) r * sh.gdp_d,
+                                    src + ((size_t) GdpD_ + (size_t) r * GdpD_ + (size_t) sh.gdp_d0) * sizeof(float),
+                                    (size_t) sh.gdp_d * sizeof(float));
+                    }
+                    for (int r = 0; r < 3; ++r) {
+                        std::memcpy(dst + 4 * sh.gdp_d + (size_t) r * sh.gdp_v,
+                                    src + ((size_t) 4 * GdpD_ + (size_t) r * GdpV_ + (size_t) sh.gdp_v0) * sizeof(float),
+                                    (size_t) sh.gdp_v * sizeof(float));
+                    }
+                }
+                std::memcpy(dst_l + 3u * ch_loc, ss + (size_t) sh.g0 * (size_t) Vh_ * (size_t) K_ * sizeof(float),
+                            s_loc * sizeof(float));
+                auto & g = st.gdp[(size_t) gi * (size_t) tp_n_ + (size_t) di];
+                NCCK(cudaMemcpyAsync(g.conv_hist, dst_l, 3u * ch_loc * sizeof(float), cudaMemcpyHostToDevice, d.stream));
+                NCCK(cudaMemcpyAsync(g.s, dst_l + 3u * ch_loc, s_loc * sizeof(float), cudaMemcpyHostToDevice, d.stream));
+            }
+        }
+        rp_streams_wait();
+    }
+
+    // MAYA_NC_RP_PINNED_CHECK=1 (debug, slow): every point taken through the staging buffers is read again the old
+    // way and compared byte for byte; after every restore the state is read back the old way and compared with the
+    // point's bytes.
+    mutable uint64_t rp_chk_n_ = 0, rp_chk_bad_ = 0;
+    void rp_check(const char * what, const uint8_t * a, const uint8_t * b, size_t n) const {
+        ++rp_chk_n_;
+        if (std::memcmp(a, b, n) != 0 && rp_chk_bad_++ < 20) {
+            std::fprintf(stderr, "nemochonk: restore point check: DIFFERENCE in a %s (%zu bytes)\n", what, n);
+        }
+        if (rp_chk_n_ <= 2 || rp_chk_n_ % 16 == 0) {
+            std::fprintf(stderr, "nemochonk: restore point check: %llu compared, %llu differ\n",
+                         (unsigned long long) rp_chk_n_, (unsigned long long) rp_chk_bad_);
+        }
+    }
     void append_gdp_bytes(const SeqGpu & st, std::vector<uint8_t> & out) const {
+        if (tp_ && rp_pinned_on()) {
+            static const bool chk = (env_flag("MAYA_NC_RP_PINNED_CHECK") == 1);
+            const size_t at = out.size();
+            append_gdp_bytes_pinned(st, out);
+            if (chk) {
+                std::vector<uint8_t> ref;
+                append_gdp_bytes_plain(st, ref);
+                if (ref.size() != out.size() - at) { ref.assign(out.size() - at, 0xa5); }   // (a difference)
+                rp_check("point taken", out.data() + at, ref.data(), ref.size());
+            }
+            return;
+        }
+        append_gdp_bytes_plain(st, out);
+    }
+    void append_gdp_bytes_plain(const SeqGpu & st, std::vector<uint8_t> & out) const {
         auto put_u64 = [&](uint64_t v) { append_raw_bytes(out, &v, 8); };
         auto put_f32v = [&](const std::vector<float> & v) {
             put_u64((uint64_t) v.size());
@@ -35109,6 +35288,16 @@ class cuda_backend final : public backend {
     }
 
     void upload_gdp_bytes(SeqGpu & st, const uint8_t * data, const std::vector<std::pair<size_t, size_t>> & offs) {
+        if (tp_ && rp_pinned_on()) {
+            static const bool chk = (env_flag("MAYA_NC_RP_PINNED_CHECK") == 1);
+            upload_gdp_bytes_pinned(st, data, offs);
+            if (chk && !offs.empty()) {   // (the layers lie one after another from the first one's count)
+                std::vector<uint8_t> ref;
+                append_gdp_bytes_plain(st, ref);
+                rp_check("restore", data + offs[0].first - 8u, ref.data(), ref.size());
+            }
+            return;
+        }
         const size_t conv_n = (size_t) 3 * (size_t) m_.hp.gdp_channels();
         const size_t s_n = (size_t) G_ * (size_t) Vh_ * (size_t) K_;
         std::vector<float> conv(conv_n), ss(s_n);
@@ -35157,7 +35346,25 @@ class cuda_backend final : public backend {
     // Restore points retain the live originals even after the device ring wraps.
     std::vector<uint8_t> serialize_fixed(const SeqGpu & st) const {
         std::vector<uint8_t> out;
-        out.reserve(rp_bytes_at(st.len));
+        if (tp_ && rp_pinned_on()) {
+            // the point's own memory: 30 MiB of fresh pages cost 20 ms of page faults when taken here (measured), so
+            // a helper thread keeps one empty buffer of that size touched and ready; the next one is started at once
+            const size_t cap = (size_t) rp_bytes_at(st.len) + 64u;
+            if (rp_spare_.valid() && rp_spare_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+                out = rp_spare_.get();
+            }
+            out.reserve(cap);
+            if (!rp_spare_.valid()) {
+                rp_spare_ = std::async(std::launch::async, [cap] {
+                    std::vector<uint8_t> v;
+                    v.resize(cap);   // (every page written)
+                    v.clear();
+                    return v;
+                });
+            }
+        } else {
+            out.reserve(rp_bytes_at(st.len));
+        }
         auto u32 = [&](uint32_t v) { append_raw_bytes(out, &v, 4); };
         auto u64 = [&](uint64_t v) { append_raw_bytes(out, &v, 8); };
         u32(kGpuFixedMagic);
