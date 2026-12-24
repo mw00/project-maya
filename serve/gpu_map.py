@@ -86,7 +86,13 @@ def view(report: list[dict], cards: list[dict] | None, engine_pid, vision_pid=No
     by_pci = {c.get("pci"): c for c in cards if c.get("pci")}
     out = []
     for k, r in enumerate(merge(report)):
-        card = by_pci.get(r.get("pci")) or (cards[k] if k < len(cards) and not by_pci else None)
+        card = by_pci.get(r.get("pci"))
+        if card is None and not r.get("pci"):
+            # (a device the PCI list cannot name - the Intel SYCL lead beside an NVIDIA card: its card entry has no pci)
+            card = cards[k] if k < len(cards) and not cards[k].get("pci") else \
+                next((c for c in cards if not c.get("pci")), None)
+        if card is None and not by_pci:
+            card = cards[k] if k < len(cards) else None
         total = (card or {}).get("total") or r.get("total", 0)
         used = (card or {}).get("used")
         procs = (card or {}).get("procs") or {}
