@@ -27,6 +27,8 @@
 #include <cuda_fp16.h>
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
 #include <cuda_bf16.h>
+#include "nc_kvarn_store.cuh"
+#include "nc_kvarn_attn.cuh"
 #include <mma.h>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
 // Pascal sm_60 (Tesla P100) has no hardware dp4a; emulate signed/unsigned 4-byte dot product via vmad.
@@ -19873,7 +19875,22 @@ class cuda_backend final : public backend {
         n_ctx_ = opt.n_ctx;
         n_seq_max_ = opt.n_seq_max;
         if (n_ctx_ <= 0 || n_seq_max_ <= 0) { throw error("cuda backend: bad context or sequence count"); }
-        if (opt.kv == "auto") {
+        if (opt.kv_cfg.extended() || opt.kv == "kvarn" || opt.kv == "q8+pt") {
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
+            throw error("KVarN and Q8 precision tails require CUDA");
+#else
+            kv_cfg_ = opt.kv_cfg;
+            if (!kv_cfg_.extended() || opt.kv != (kv_cfg_.packed() ? "kvarn" : "q8+pt")) {
+                throw error("cuda backend: inconsistent KV descriptor");
+            }
+            if (auto msg = kv_cfg_.validate(n_ctx_, "cuda"); !msg.empty()) { throw error(msg); }
+            if (auto msg = kv_validate_shape(kv_cfg_, hp); !msg.empty()) { throw error(msg); }
+            kv_mode_ = 2;  // Index keys, MTP and the Q8+PT base all use Q8.
+            kv_str_ = kv_cfg_.identity();
+            // The current append stays in the workspace until attention finishes.
+            kv_ring_rows_ = kv_cfg_.ring_rows(n_ctx_, kVerifyWindow);
+#endif
+        } else if (opt.kv == "auto") {
             kv_auto_ = true;
             kv_mode_ = 1;  // starts in f16, converts K/V in place to q8 past kv_switch_ (idx_k stays f16)
             kv_str_  = "auto";
@@ -20094,11 +20111,8 @@ class cuda_backend final : public backend {
         add_f_bytes(m.output_norm, global_bytes);
         add_f_bytes(m.hc_head_read, global_bytes);
         const uint64_t gdp_state_bytes = (uint64_t) (3 * (int64_t) hp.gdp_channels() + G_ * Vh_ * K_) * sizeof(float) * n_seq_max_;
-        const uint64_t kv_full_k_b     = kv_buf_bytes_for(n_ctx_, D_);
-        const uint64_t kv_full_v_b     = kv_buf_bytes_for(n_ctx_, Vd_);
-        const uint64_t kv_full_i_b     = idx_buf_bytes_for(n_ctx_);
-        const uint64_t kv_full_layer_b = (kv_full_k_b + kv_full_v_b + kv_full_i_b) * (uint64_t) n_seq_max_;
-        uint64_t       kv_state_bytes  = kv_full_layer_b;
+        uint64_t kv_state_bytes = kv_layer_bytes(true) * n_seq_max_;
+        uint64_t mtp_state_bytes = mtp_ ? kv_layer_bytes(false) * n_seq_max_ : 0;
         uint32_t       n_sparse_trunk  = 0;
         std::vector<uint64_t> layer_cost(n_layer_), layer_mand_cost(n_layer_);
         uint64_t total_exp_bytes = mtp_ ? mtp_exp_bytes : 0;
@@ -20401,7 +20415,7 @@ class cuda_backend final : public backend {
 #endif
         const uint64_t ws_margin_n = (192ull << 20) + vw_max_bytes;
         const uint64_t helper_ws_margin = (256ull << 20);
-        uint64_t gpu0_fixed = global_bytes + ws_margin_0 + (mtp_ ? mtp_mand_bytes + kv_state_bytes : 0);
+        uint64_t gpu0_fixed = global_bytes + ws_margin_0 + (mtp_ ? mtp_mand_bytes + mtp_state_bytes : 0);
         uint64_t total_mand_est = 0;
         uint64_t total_full_est = mtp_ ? mtp_exp_bytes : 0;
         for (uint32_t il = 0; il < n_layer_; ++il) {
@@ -20520,8 +20534,8 @@ class cuda_backend final : public backend {
         // when it fits cleanly), placing the full linear K/V history in pinned mapped RAM.
         // In auto mode, activates when mandatory weights+KV do not fit OR when CPU offload is active and
         // trading KV VRAM buys a substantial share of VRAM expert slots (never on unified-memory APUs).
+        bool tp_backing_fits = true;
         {
-            const uint64_t n_kv_layers = (uint64_t) n_sparse_trunk + (mtp_ ? 1ull : 0ull);
             std::vector<mixed_device_desc> pre_devs(devs_.size());
             for (size_t di = 0; di < devs_.size(); ++di) {
                 pre_devs[di].runtime_id       = devs_[di].runtime;
@@ -20553,6 +20567,8 @@ class cuda_backend final : public backend {
                     ? (global_bytes - m.token_embd->nbytes)
                     : global_bytes;
             kv_stream_plan_input kpi;
+            kpi.kv_cfg = kv_cfg_;
+            kpi.ring_rows = kv_ring_rows_;
             kpi.kv_stream_req    = kv_stream_req;
             kpi.kv_resident_req  = kv_resident_req;
             kpi.n_ctx            = (int64_t) n_ctx_;
@@ -20602,15 +20618,14 @@ class cuda_backend final : public backend {
                 kv_stream_on_ = true;
                 kv_res_       = kpr.resident_rows;
                 kv_idx_host_  = kpr.idx_host;
-                const uint64_t new_kv_vram_layer =
-                    (kv_buf_bytes_for(kv_res_, D_) + kv_buf_bytes_for(kv_res_, Vd_) +
-                     (kv_idx_host_ ? 0ull : kv_full_i_b)) * (uint64_t) n_seq_max_;
-                const uint64_t old_kv_vram_layer = kv_state_bytes;
-                const uint64_t saved_per_layer = old_kv_vram_layer > new_kv_vram_layer
-                                                     ? (old_kv_vram_layer - new_kv_vram_layer) : 0ull;
-                kv_state_bytes = new_kv_vram_layer;
+                const uint64_t total_old_vram = n_sparse_trunk * kv_state_bytes + mtp_state_bytes;
+                kv_state_bytes = kv_layer_bytes(true) * n_seq_max_;
+                gpu0_fixed -= mtp_state_bytes;
+                mtp_state_bytes = mtp_ ? kv_layer_bytes(false) * n_seq_max_ : 0;
+                gpu0_fixed += mtp_state_bytes;
                 kv_ram_planned_bytes_ = kpr.ram_bytes;
-                if (mtp_ && gpu0_fixed >= saved_per_layer) { gpu0_fixed -= saved_per_layer; }
+                // Auto placement first prices a layer split. TP replicates its entire mapped backing.
+                tp_backing_fits = kv_stream_req == 1 || kpr.ram_bytes <= host_kv_cap / devs_.size();
                 total_mand_est = 0;
                 total_full_est = mtp_ ? mtp_exp_bytes : 0;
                 for (uint32_t il = 0; il < n_layer_; ++il) {
@@ -20620,8 +20635,7 @@ class cuda_backend final : public backend {
                     total_mand_est     += layer_mand_cost[il];
                     total_full_est     += layer_cost[il];
                 }
-                const uint64_t total_old_vram = old_kv_vram_layer * n_kv_layers;
-                const uint64_t total_new_vram = new_kv_vram_layer * n_kv_layers;
+                const uint64_t total_new_vram = n_sparse_trunk * kv_state_bytes + mtp_state_bytes;
                 const uint64_t total_saved    = total_old_vram > total_new_vram ? (total_old_vram - total_new_vram) : 0ull;
                 uint64_t avg_pair = 0;
                 if (n_exp_ > 0 && total_exp_bytes > 0) {
@@ -20714,7 +20728,7 @@ class cuda_backend final : public backend {
             mc.mtp              = mtp_;
             mc.mtp_mand_bytes   = mtp_ ? mtp_mand_bytes : 0ull;
             mc.mtp_exp_bytes    = mtp_ ? mtp_exp_bytes : 0ull;
-            mc.mtp_kv_bytes     = mtp_ ? kv_state_bytes : 0ull;
+            mc.mtp_kv_bytes     = mtp_state_bytes;
             if (mtp_ && m.layers[n_layer_].ffn == ffn_kind::moe && n_exp_ > 0) {
                 mc.mtp_pair_bytes = mtp_exp_bytes / (uint64_t) n_exp_;
             }
@@ -20849,7 +20863,7 @@ class cuda_backend final : public backend {
                                  (Fx_ == 0 || ((Fx_ % fx_align) == 0 && (Fx_ / fx_align) >= N_dev)) &&
                                  (Fdense_ == 0 || ((Fdense_ % fd_align) == 0 && (Fdense_ / fd_align) >= N_dev)) &&
                                  (hp.n_vocab % (uint32_t) v_align) == 0 && (hp.n_vocab / (uint32_t) v_align) >= (uint32_t) N_dev);
-        if (tp_env != 0 && tp_dims_ok) {
+        if (tp_env != 0 && tp_dims_ok && tp_backing_fits) {
             uint64_t tp_s_gdp = 0, tp_s_sparse = 0, tp_s_dense = 0, tp_s_exp = 0, tp_s_vocab = 0;
             uint64_t tp_replicated_bytes = 0;
             uint32_t trunk_gdp = 0, trunk_sparse = 0;
@@ -20911,7 +20925,7 @@ class cuda_backend final : public backend {
                 if ((int) parsed.size() == N_dev) { tp_w = std::move(parsed); }
             }
             std::vector<uint64_t> fixed_d((size_t) N_dev, 0);
-            const uint64_t sparse_kv_tot = (uint64_t) (trunk_sparse + (mtp_ ? 1u : 0u)) * kv_state_bytes;
+            const uint64_t sparse_kv_tot = (uint64_t) trunk_sparse * kv_state_bytes + mtp_state_bytes;
             for (int d = 0; d < N_dev; ++d) {
                 const uint64_t ws_base = (d == 0) ? (128ull << 20) : (96ull << 20);
                 const uint64_t g0_x = (d == 0) ? (m.token_embd->nbytes + (32ull << 20) +
@@ -21056,6 +21070,7 @@ class cuda_backend final : public backend {
             if (tp_fits) {
                 tp_ = true;
                 tp_n_ = N_dev;
+                kv_ram_planned_bytes_ *= tp_n_;
                 tp_w_ = tp_w;
                 for (int d = 0; d < N_dev; ++d) {
                     TpShard & sh = devs_[(size_t) d].sh;
@@ -23647,18 +23662,13 @@ class cuda_backend final : public backend {
                 else { ++gdp_on_dev[d]; }
             }
         }
-        if (mtp_) {
-            if (tp_) {
-                for (size_t d = 0; d < devs_.size(); ++d) { ++sp_on_dev[d]; }
-            } else {
-                ++sp_on_dev[0];
-            }
-        }
+
         const uint64_t safety = cpu_moe_ ? (384ull << 20) : (160ull << 20);
         std::vector<uint64_t> dev_avail(devs_.size(), 0);
         for (size_t di_idx = 0; di_idx < devs_.size(); ++di_idx) {
             cudaSetDevice(devs_[di_idx].runtime);
-            const uint64_t kv_need = (uint64_t) sp_on_dev[di_idx] * kv_state_bytes;
+            const uint64_t kv_need = (uint64_t) sp_on_dev[di_idx] * kv_state_bytes +
+                                     (tp_ || di_idx == 0 ? mtp_state_bytes : 0);
             const uint64_t vw_need = (uint64_t) kVerifyWindow * (uint64_t) gdp_on_dev[di_idx] *
                                      ((uint64_t) (3 * (int64_t) hp.gdp_channels() + G_ * Vh_ * K_) * sizeof(float)) /
                                      (uint64_t) std::max<int>(1, tp_ ? tp_n_ : 1);
@@ -23858,6 +23868,7 @@ class cuda_backend final : public backend {
             }
             idx_score_budget = raw_wmma_ok ? idx_budget_wmma : 0ull;
         }
+        kv_ring_rows_ = kv_cfg_.ring_rows(n_ctx_, kVerifyWindow);
         idx_batch_max_ = idx_cap_for(batch_max_, idx_score_budget);
 #if defined(MAYA_USE_HIP)
         const unsigned int tp_mapped_flags = cudaHostAllocMapped | cudaHostAllocPortable | hipHostMallocCoherent;
@@ -25490,7 +25501,7 @@ class cuda_backend final : public backend {
             if (ar_p2p_vmm_) { desc += "-vmm"; }
             desc += ar_f16_ ? "-f16)" : "-f32)";
             if (mtp_) { desc += " +MTP"; }
-            if (kv_auto_ || kv_stream_on_) {
+            if (kv_cfg_.extended() || kv_auto_ || kv_stream_on_) {
                 desc += " [kv: " + kv_str_ + (kv_stream_on_ ? ("/stream " + std::to_string(kv_res_) + ", idx=" + (kv_idx_host_ ? "ram" : "vram")) : "") + "]";
             }
 #if defined(MAYA_USE_SYCL)
@@ -25521,7 +25532,7 @@ class cuda_backend final : public backend {
             }
             desc += "]";
             if (mtp_) { desc += " +MTP"; }
-            if (kv_auto_ || kv_stream_on_) {
+            if (kv_cfg_.extended() || kv_auto_ || kv_stream_on_) {
                 desc += " [kv: " + kv_str_ + (kv_stream_on_ ? ("/stream " + std::to_string(kv_res_) + ", idx=" + (kv_idx_host_ ? "ram" : "vram")) : "") + "]";
             }
             info_.description = desc;
@@ -25584,7 +25595,7 @@ class cuda_backend final : public backend {
             desc += " [" + ::maya::sycl_compat::nc::gemm_product_line() + "]";
             if (!devs_.empty() && devs_[0].ws.sycl_xmx_ok) { desc += " [xmx]"; }
 #endif
-            if (kv_auto_ || kv_stream_on_) {
+            if (kv_cfg_.extended() || kv_auto_ || kv_stream_on_) {
                 std::string ktag = " [kv: " + kv_str_;
                 if (kv_stream_on_) {
                     ktag += "/stream " + std::to_string(kv_res_) + ", idx=" + (kv_idx_host_ ? "ram" : "vram");
@@ -25608,11 +25619,9 @@ class cuda_backend final : public backend {
                                    (uint64_t) (3 * (int64_t) hp.gdp_channels() + G_ * Vh_ * K_) * sizeof(float) +
                                    (mtp_ ? (uint64_t) E_ * sizeof(float) : 0ull);
         mem_.state_per_seq = state_per;
-        const uint64_t eff_kv_per_layer_tok =
-            (n_ctx_ > 0) ? ((kv_full_k_b + kv_full_v_b + kv_full_i_b) + (uint64_t) n_ctx_ - 1ull) / (uint64_t) n_ctx_
-                         : (uint64_t) (kv_row_bytes(kv_mode_, D_) + kv_row_bytes(kv_mode_, Vd_) +
-                                       kv_row_bytes(idx_kv_mode(), Id_));
-        mem_.kv_per_input = (uint64_t) (sparse_count_ * (uint32_t) tp_n_ + (mtp_ ? 1u : 0u)) * eff_kv_per_layer_tok;
+        const uint64_t slot_kv = sparse_count_ * kv_layout(n_ctx_, true).total() +
+                                 (mtp_ ? kv_layout(n_ctx_, false).total() : 0);
+        mem_.kv_per_input = (slot_kv * tp_n_ + n_ctx_ - 1) / n_ctx_;
         mem_.vram_used = weights_bytes_ + (rh_disc_vram ? rhelper_vram_bytes_ : 0ull);
         mem_.ram_used = ram_bytes_;
         {
@@ -25651,7 +25660,8 @@ class cuda_backend final : public backend {
             mem_.experts_ram_bytes  = er_b;
             mem_.experts_ssd_bytes  = es_b;
         }
-        rp_bytes_ = 100 + 16ull * gdp_count_ + state_per;
+        rp_bytes_ = 104 + 16ull * gdp_count_ + state_per + (mtp_ ? 8 : 0);
+        if (kv_cfg_.extended()) { rp_bytes_ += kv_cfg_.identity().size(); }
         {
             bool need_map = (env_flag("MAYA_NC_KEEP_MMAP") == 1) ||
                             !host_regs_.regions.empty() ||
@@ -26007,7 +26017,15 @@ class cuda_backend final : public backend {
             const uint64_t rb_kv = (uint64_t) (kv_row_bytes(s->kv_mode, D_) + kv_row_bytes(s->kv_mode, Vd_));
             r.sequences += mem_.state_per_seq;
             seq_vram    += mem_.state_per_seq;
-            auto add_kv = [&](int64_t n) {
+            auto add_kv = [&](int64_t n, bool trunk) {
+                if (trunk && kv_cfg_.extended()) {
+                    const auto full = kv_cfg_.bytes(n, std::min(n, kv_ring_rows_));
+                    const auto resident = kv_cfg_.bytes(kv_stream_on_ ? std::min(n, kv_res_) : n, 0);
+                    r.sequences += full.total();
+                    seq_vram += resident.k + resident.v + full.fp16_k + full.fp16_v + (kv_idx_host_ ? 0 : full.index);
+                    seq_ram += (kv_stream_on_ ? full.k + full.v : 0) + (kv_idx_host_ ? full.index : 0);
+                    return;
+                }
                 r.sequences += (uint64_t) n * (rb_kv + rb_i);
                 if (kv_stream_on_) {
                     const uint64_t nv = (uint64_t) std::min<int64_t>(n, kv_res_);
@@ -26017,10 +26035,10 @@ class cuda_backend final : public backend {
                     seq_vram += (uint64_t) n * (rb_kv + rb_i);
                 }
             };
-            for (auto & kv : s->kv) { add_kv(kv.n); }
+            for (auto & kv : s->kv) { add_kv(kv.n, true); }
             if (mtp_) {
                 const int64_t mn = std::max<int64_t>(0, s->len - 1);
-                add_kv(mn);
+                for (int di = 0; di < tp_n_; ++di) { add_kv(mn, false); }
             }
         }
         r.restore_points = 0;
@@ -26037,11 +26055,10 @@ class cuda_backend final : public backend {
         int cur_dev = -1;
         (void) cudaGetDevice(&cur_dev);
         const int64_t report_ctx = (ctx > 0) ? ctx : (int64_t) n_ctx_;
-        const uint64_t kv_full_kv_b = kv_buf_bytes_for((int64_t) n_ctx_, D_) + kv_buf_bytes_for((int64_t) n_ctx_, Vd_);
-        const uint64_t kv_res_kv_b  = kv_stream_on_ ? (kv_buf_bytes_for(kv_res_, D_) + kv_buf_bytes_for(kv_res_, Vd_)) : kv_full_kv_b;
-        const uint64_t kv_idx_b     = idx_buf_bytes_for((int64_t) n_ctx_);
-        const uint64_t kv_layer_b     = kv_res_kv_b + (kv_idx_host_ ? 0ull : kv_idx_b);
-        const uint64_t kv_ram_layer_b = (kv_stream_on_ ? kv_full_kv_b : 0ull) + (kv_idx_host_ ? kv_idx_b : 0ull);
+        const uint64_t kv_layer_b = kv_layer_bytes(true);
+        const uint64_t kv_ram_layer_b = kv_layer_bytes(true, true);
+        const uint64_t mtp_layer_b = mtp_ ? kv_layer_bytes(false) : 0;
+        const uint64_t mtp_ram_layer_b = mtp_ ? kv_layer_bytes(false, true) : 0;
         for (size_t di = 0; di < devs_.size(); ++di) {
             const DevCtx & d = devs_[di];
             size_t fr = (size_t) d.free_bytes, tot = (size_t) d.total_bytes;
@@ -26069,9 +26086,9 @@ class cuda_backend final : public backend {
                 const uint64_t conv_b = (uint64_t) 3 * (uint64_t) (4 * d.sh.gdp_d + 3 * d.sh.gdp_v) * sizeof(float);
                 const uint64_t s_b = (uint64_t) d.sh.g_n * (uint64_t) Vh_ * (uint64_t) K_ * sizeof(float);
                 kv_b = (uint64_t) n_seq_max_ *
-                       ((uint64_t) (sparse_count_ + (mtp_ ? 1u : 0u)) * kv_layer_b +
+                       ((uint64_t) sparse_count_ * kv_layer_b + mtp_layer_b +
                         (uint64_t) gdp_count_ * (conv_b + s_b));
-                kv_ram_b = (uint64_t) n_seq_max_ * (uint64_t) (sparse_count_ + (mtp_ ? 1u : 0u)) * kv_ram_layer_b;
+                kv_ram_b = (uint64_t) n_seq_max_ * (sparse_count_ * kv_ram_layer_b + mtp_ram_layer_b);
                 slots = (int64_t) info_.experts_total;
                 la = 0;
                 lb = (int) n_layer_;
@@ -26109,11 +26126,12 @@ class cuda_backend final : public backend {
                         }
                     }
                 }
-                if (mtp_ && di == 0) { ++n_sp_di; }
+
                 const uint64_t conv_b = (uint64_t) 3 * (uint64_t) m_.hp.gdp_channels() * sizeof(float);
                 const uint64_t s_b = (uint64_t) G_ * Vh_ * K_ * sizeof(float);
-                kv_b = (uint64_t) n_seq_max_ * ((uint64_t) n_sp_di * kv_layer_b + (uint64_t) n_gdp_di * (conv_b + s_b));
-                kv_ram_b = (uint64_t) n_seq_max_ * (uint64_t) n_sp_di * kv_ram_layer_b;
+                kv_b = (uint64_t) n_seq_max_ * (n_sp_di * kv_layer_b + (di == 0 ? mtp_layer_b : 0) +
+                                                n_gdp_di * (conv_b + s_b));
+                kv_ram_b = (uint64_t) n_seq_max_ * (n_sp_di * kv_ram_layer_b + (di == 0 ? mtp_ram_layer_b : 0));
             }
             const uint64_t act_b = d.ws.bytes + d.vram_stage;
             char b[512];
@@ -26316,6 +26334,13 @@ class cuda_backend final : public backend {
         const SeqGpu & a = *seqs_[(size_t) src];
         SeqGpu & b = *seqs_[(size_t) dst];
         if (&a == &b) { return; }
+        drain_mixed_helper_if_needed();
+        if (mtp_) {
+            if (tp_) { flush_mtp_tp(*seqs_[(size_t) src]); }
+            else { flush_mtp_pipe(*seqs_[(size_t) src]); }
+        }
+        if (kv_cfg_.extended()) { sync_state_devices(); }
+        b.vw_active = false;
         b.len = a.len;
         b.kv_mode = a.kv_mode;
         for (size_t i = 0; i < a.gdp.size(); ++i) {
@@ -26332,21 +26357,28 @@ class cuda_backend final : public backend {
             kb.n = n_rows;
             if (n_rows <= 0) { return; }
             cudaSetDevice(devs_[(size_t) ka.di].runtime);
+            const auto blocks = kv_blocks(n_rows, ka.ring_k != nullptr, rb_k, rb_v);
+            if (ka.ring_k) {
+                visit_live(ka, n_rows, [&](bool key, const uint16_t * src_ring, size_t bytes) {
+                    const auto offset = src_ring - (key ? ka.ring_k : ka.ring_v);
+                    NCCK(cudaMemcpy((key ? kb.ring_k : kb.ring_v) + offset, src_ring, bytes, cudaMemcpyDeviceToDevice));
+                });
+            }
             if (kv_stream_on_) {
-                const int64_t nv = std::min<int64_t>(n_rows, kv_res_);
-                NCCK(cudaMemcpy(kb.k, ka.k, (size_t) nv * rb_k, cudaMemcpyDeviceToDevice));
-                NCCK(cudaMemcpy(kb.v, ka.v, (size_t) nv * rb_v, cudaMemcpyDeviceToDevice));
+                const int64_t nv = std::min(blocks.count, blocks.window);
+                NCCK(cudaMemcpy(kb.k, ka.k, (size_t) nv * blocks.k, cudaMemcpyDeviceToDevice));
+                NCCK(cudaMemcpy(kb.v, ka.v, (size_t) nv * blocks.v, cudaMemcpyDeviceToDevice));
                 NCCK(cudaDeviceSynchronize());
-                std::memcpy(kb.h_k, ka.h_k, (size_t) n_rows * rb_k);
-                std::memcpy(kb.h_v, ka.h_v, (size_t) n_rows * rb_v);
+                std::memcpy(kb.h_k, ka.h_k, (size_t) blocks.count * blocks.k);
+                std::memcpy(kb.h_v, ka.h_v, (size_t) blocks.count * blocks.v);
                 if (kv_idx_host_) {
                     std::memcpy(kb.h_idx_k, ka.h_idx_k, (size_t) n_rows * rb_i);
                 } else {
                     NCCK(cudaMemcpy(kb.idx_k, ka.idx_k, (size_t) n_rows * rb_i, cudaMemcpyDeviceToDevice));
                 }
             } else {
-                NCCK(cudaMemcpy(kb.k, ka.k, (size_t) n_rows * rb_k, cudaMemcpyDeviceToDevice));
-                NCCK(cudaMemcpy(kb.v, ka.v, (size_t) n_rows * rb_v, cudaMemcpyDeviceToDevice));
+                NCCK(cudaMemcpy(kb.k, ka.k, (size_t) blocks.count * blocks.k, cudaMemcpyDeviceToDevice));
+                NCCK(cudaMemcpy(kb.v, ka.v, (size_t) blocks.count * blocks.v, cudaMemcpyDeviceToDevice));
                 NCCK(cudaMemcpy(kb.idx_k, ka.idx_k, (size_t) n_rows * rb_i, cudaMemcpyDeviceToDevice));
             }
         };
@@ -26357,8 +26389,6 @@ class cuda_backend final : public backend {
             copy_kv_st(ka, kb, ka.n);
         }
         if (mtp_) {
-            if (tp_) { flush_mtp_tp(*seqs_[(size_t) src]); }
-            else { flush_mtp_pipe(*seqs_[(size_t) src]); }
             const int64_t mn = std::max<int64_t>(0, a.len - 1);
             b.mtp_pend_toks.clear();
             b.mtp_pend_from_pos0 = false;
@@ -26375,6 +26405,7 @@ class cuda_backend final : public backend {
                 NCCK(cudaMemcpy(b.last_h, a.last_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice));
             }
         }
+        finish_state_transfers();
     }
     int64_t seq_len(int32_t seq) const override { need(seq); return seqs_[(size_t) seq]->len; }
 
@@ -26606,6 +26637,7 @@ class cuda_backend final : public backend {
             else { flush_mtp_pipe(st); }
         }
         if (st.len <= 0) { throw error("a restore point needs a sequence that holds inputs"); }
+        if (kv_cfg_.extended()) { sync_state_devices(); }
         std::vector<uint8_t> bytes = serialize_fixed(st);
         const int32_t id = next_rp_++;
         RpData & d = rps_[id];
@@ -26626,7 +26658,7 @@ class cuda_backend final : public backend {
         }
         load_fixed(st, it->second.bytes);
     }
-    uint64_t rp_bytes_at(int64_t) const override { return rp_bytes_; }
+    uint64_t rp_bytes_at(int64_t pos) const override { return rp_bytes_ + live_bytes(pos); }
     bool state_io() const override { return true; }
     void seq_write(int32_t seq, std::vector<uint8_t> & out) const override {
         need(seq);
@@ -26983,6 +27015,7 @@ class cuda_backend final : public backend {
         struct KvSt {
             int di = 0;
             uint8_t * k = nullptr, * v = nullptr, * idx_k = nullptr;
+            uint16_t * ring_k = nullptr, * ring_v = nullptr;  // Extended trunk layers only.
             uint8_t * h_k = nullptr, * h_v = nullptr, * hd_k = nullptr, * hd_v = nullptr, * h_idx_k = nullptr;
             int64_t n = 0;
         };
@@ -27120,6 +27153,25 @@ class cuda_backend final : public backend {
     int64_t GdpD_ = 0, GdpV_ = 0, R_ = 3, L_ = 0, Fx_ = 0, Fdense_ = 0;
     uint32_t n_layer_ = 0, n_exp_ = 0, k_ = 0, topk_ = 0;
     float rms_eps_ = 0, ln_eps_ = 0, attn_scale_ = 0, idx_scale_ = 0;
+    kv_config kv_cfg_;
+    int64_t kv_ring_rows_ = 0;
+
+    kv_buffer_bytes kv_layout(int64_t rows, bool trunk, bool backing = false) const {
+        const int64_t ring = backing ? 0 : kv_ring_rows_;
+        if (trunk && kv_cfg_.extended()) {
+            auto bytes = kv_cfg_.bytes(rows, ring);
+            bytes.index = idx_buf_bytes_for(n_ctx_);
+            return bytes;
+        }
+        return {kv_buf_bytes_for(rows, D_), kv_buf_bytes_for(rows, Vd_), idx_buf_bytes_for(n_ctx_), 0, 0};
+    }
+
+    uint64_t kv_layer_bytes(bool trunk, bool host = false) const {
+        const auto bytes = kv_layout(host || !kv_stream_on_ ? n_ctx_ : kv_res_, trunk, host);
+        const uint64_t payload = host && !kv_stream_on_ ? 0 : bytes.total() - bytes.index;
+        return payload + (host == kv_idx_host_ ? bytes.index : 0);
+    }
+
     int kv_mode_ = 0;
     bool kv_auto_ = false;
     int64_t kv_switch_ = 524288;
@@ -27609,6 +27661,8 @@ class cuda_backend final : public backend {
     int32_t * d_draft_id_ = nullptr;
     float * h_draft_ptop_ = nullptr;
     float * d_draft_ptop_ = nullptr;
+    // Graphs are local to this backend. Its ordered pair, fit and tail are immutable.
+    // Only the active base mode (auto conversion) varies within a sequence.
     struct TpGraphKey {
         const SeqGpu * seq = nullptr;
         int            T = 0;
@@ -28251,15 +28305,17 @@ class cuda_backend final : public backend {
 
     void restore_kv_ring_slots(SeqGpu::KvSt & kv, int64_t keep_len, int64_t old_len, int mode, cudaStream_t stream = 0) {
         if (!kv_stream_on_ || kv_res_ <= 0 || keep_len >= old_len || keep_len <= 0) { return; }
-        const int64_t old_lo = (old_len > kv_res_) ? (old_len - kv_res_) : 0;
-        const int64_t new_lo = (keep_len > kv_res_) ? (keep_len - kv_res_) : 0;
+        const auto layout = kv_blocks(keep_len, kv.ring_k != nullptr, kv_row_bytes(mode, D_), kv_row_bytes(mode, Vd_));
+        const int64_t window = layout.window;
+        keep_len = layout.count;
+        if (kv.ring_k && kv_cfg_.packed()) { old_len /= 128; }
+        const int64_t old_lo = std::max<int64_t>(0, old_len - window);
+        const int64_t new_lo = std::max<int64_t>(0, keep_len - window);
         const int64_t r_end  = std::min<int64_t>(keep_len, old_lo);
         if (new_lo >= r_end) { return; }
         const int blocks = (int) std::min<int64_t>(r_end - new_lo, 4096);
-        const size_t rb_k = kv_row_bytes(mode, D_);
-        const size_t rb_v = kv_row_bytes(mode, Vd_);
-        kv_restore_ring_kernel<<<blocks, 256, 0, stream>>>(kv.k, kv.hd_k, new_lo, r_end, kv_res_, rb_k);
-        kv_restore_ring_kernel<<<blocks, 256, 0, stream>>>(kv.v, kv.hd_v, new_lo, r_end, kv_res_, rb_v);
+        kv_restore_ring_kernel<<<blocks, 256, 0, stream>>>(kv.k, kv.hd_k, new_lo, r_end, window, layout.k);
+        kv_restore_ring_kernel<<<blocks, 256, 0, stream>>>(kv.v, kv.hd_v, new_lo, r_end, window, layout.v);
         NCCK(cudaGetLastError());
     }
 
@@ -28351,15 +28407,23 @@ class cuda_backend final : public backend {
         s.gdp.resize((size_t) gdp_count_ * (size_t) tp_n_);
         s.kv.resize((size_t) sparse_count_ * (size_t) tp_n_);
         const int64_t vram_rows = kv_stream_on_ ? kv_res_ : n_ctx_;
-        const size_t kb = (size_t) kv_buf_bytes_for(vram_rows, D_);
-        const size_t vb = (size_t) kv_buf_bytes_for(vram_rows, Vd_);
-        const size_t ib = (size_t) idx_buf_bytes_for(n_ctx_);
-        const size_t hkb = kv_stream_on_ ? (size_t) kv_buf_bytes_for(n_ctx_, D_) : 0u;
-        const size_t hvb = kv_stream_on_ ? (size_t) kv_buf_bytes_for(n_ctx_, Vd_) : 0u;
-        auto alloc_kv_one = [&](SeqGpu::KvSt & kv, int di) {
+        struct KvAlloc {
+            int trunk = 0, mtp = 0;
+            unsigned long long k = 0, v = 0, index = 0, fp16 = 0, mtp_kv = 0, gpu = 0, host = 0;
+        };
+        std::vector<KvAlloc> allocated(devs_.size());
+        auto alloc_kv_one = [&](SeqGpu::KvSt & kv, int di, bool trunk) {
+            const auto device = kv_layout(vram_rows, trunk);
+            const auto host = kv_layout(n_ctx_, trunk, true);
+            const size_t kb = device.k, vb = device.v, ib = device.index;
+            const size_t hkb = host.k, hvb = host.v;
             kv.di = di;
             kv.n = 0;
             cudaSetDevice(devs_[(size_t) di].runtime);
+            if (device.fp16_k) {
+                NCCK(cudaMalloc(&kv.ring_k, device.fp16_k));
+                NCCK(cudaMalloc(&kv.ring_v, device.fp16_v));
+            }
             NCCK(cudaMalloc(&kv.k, kb ? kb : 1u));
             NCCK(cudaMalloc(&kv.v, vb ? vb : 1u));
             if (kb) { NCCK(cudaMemset(kv.k, 0, kb)); }
@@ -28385,6 +28449,21 @@ class cuda_backend final : public backend {
                 NCCK(cudaMalloc(&kv.idx_k, ib ? ib : 1u));
                 if (ib) { NCCK(cudaMemset(kv.idx_k, 0, ib)); }
             }
+            // Count requested bytes after allocation, once for each mapped buffer.
+            auto & a = allocated[(size_t) di];
+            const size_t host_k = kv.h_k ? hkb : 0, host_v = kv.h_v ? hvb : 0;
+            a.gpu += device.total() - (kv.h_idx_k ? ib : 0);
+            a.host += host_k + host_v + (kv.h_idx_k ? ib : 0);
+            if (trunk) {
+                ++a.trunk;
+                a.k += kb + host_k;
+                a.v += vb + host_v;
+                a.index += ib;
+                a.fp16 += device.fp16_k + device.fp16_v;
+            } else {
+                ++a.mtp;
+                a.mtp_kv += device.total() + host_k + host_v;
+            }
         };
         if (tp_) {
             for (uint32_t il = 0; il < n_layer_; ++il) {
@@ -28404,7 +28483,7 @@ class cuda_backend final : public backend {
                         NCCK(cudaMalloc(&g.s, s_bytes));
                         NCCK(cudaMemset(g.s, 0, s_bytes));
                     } else {
-                        alloc_kv_one(s.kv[(size_t) l0.sparse_index * (size_t) tp_n_ + (size_t) di], di);
+                        alloc_kv_one(s.kv[(size_t) l0.sparse_index * (size_t) tp_n_ + (size_t) di], di, true);
                     }
                 }
             }
@@ -28427,7 +28506,7 @@ class cuda_backend final : public backend {
             for (uint32_t il = 0; il < n_layer_; ++il) {
                 const LayerGpu & l = layers_[il];
                 if (l.mixer != mixer_kind::sparse) { continue; }
-                alloc_kv_one(s.kv[(size_t) l.sparse_index], l.di);
+                alloc_kv_one(s.kv[(size_t) l.sparse_index], l.di, true);
             }
         }
         if (mtp_) {
@@ -28438,7 +28517,7 @@ class cuda_backend final : public backend {
                 s.prev_h_tp.assign((size_t) tp_n_, nullptr);
                 s.draft_h_tp.assign((size_t) tp_n_, nullptr);
                 for (int di = 0; di < tp_n_; ++di) {
-                    alloc_kv_one(s.mtp_kv_tp[(size_t) di], di);
+                    alloc_kv_one(s.mtp_kv_tp[(size_t) di], di, false);
                     cudaSetDevice(devs_[(size_t) di].runtime);
                     NCCK(cudaMalloc(&s.last_h_tp[(size_t) di], (1 + kVerifyWindow) * hb));
                     NCCK(cudaMalloc(&s.prev_h_tp[(size_t) di], hb));
@@ -28451,7 +28530,7 @@ class cuda_backend final : public backend {
                 s.prev_h  = s.prev_h_tp[0];
                 s.draft_h = s.draft_h_tp[0];
             } else {
-                alloc_kv_one(s.mtp_kv, 0);
+                alloc_kv_one(s.mtp_kv, 0, false);
                 cudaSetDevice(devs_[0].runtime);
                 NCCK(cudaMalloc(&s.last_h, (1 + kVerifyWindow) * hb));
                 NCCK(cudaMalloc(&s.prev_h, hb));
@@ -28461,10 +28540,21 @@ class cuda_backend final : public backend {
                 NCCK(cudaMemset(s.draft_h, 0, hb));
             }
         }
+        for (int di = 0; di < (int) allocated.size(); ++di) {
+            const auto & a = allocated[(size_t) di];
+            std::fprintf(stderr,
+                         "nemochonk: KV_ALLOC dev=%d rank=%d tp_n=%d trunk=%d mtp=%d ctx=%lld resident=%lld "
+                         "ring=%lld idx_host=%d k=%llu v=%llu index=%llu fp16=%llu mtp_kv=%llu gpu=%llu host=%llu\n",
+                         devs_[(size_t) di].runtime, tp_ ? di : 0, tp_n_, a.trunk, a.mtp,
+                         (long long) n_ctx_, (long long) vram_rows, (long long) kv_ring_rows_, (int) kv_idx_host_,
+                         a.k, a.v, a.index, a.fp16, a.mtp_kv, a.gpu, a.host);
+        }
     }
     void free_seq(SeqGpu & s) {
         auto free_kv_one = [&](SeqGpu::KvSt & kv) {
             cudaSetDevice(devs_[(size_t) kv.di].runtime);
+            if (kv.ring_k) { cudaFree(kv.ring_k); kv.ring_k = nullptr; }
+            if (kv.ring_v) { cudaFree(kv.ring_v); kv.ring_v = nullptr; }
             if (kv.k) { cudaFree(kv.k); kv.k = nullptr; }
             if (kv.v) { cudaFree(kv.v); kv.v = nullptr; }
             if (kv.h_k) { cudaFreeHost(kv.h_k); kv.h_k = nullptr; kv.hd_k = nullptr; }
@@ -28518,6 +28608,100 @@ class cuda_backend final : public backend {
         const size_t old = out.size();
         out.resize(old + n);
         std::memcpy(out.data() + old, p, n);
+    }
+
+    // Deferred MTP and mapped KV writes may still be running on non-default streams.
+    void sync_state_devices() const {
+        for (size_t di = 0; di < devs_.size(); ++di) {
+            cudaSetDevice(devs_[di].runtime);
+            NCCK(cudaDeviceSynchronize());
+        }
+    }
+
+    // Nonblocking compute streams do not wait for default-stream copies or ring restores.
+    void finish_state_transfers() const {
+        for (const auto & dev : devs_) {
+            NCCK(cudaSetDevice(dev.runtime));
+            NCCK(cudaStreamSynchronize(0));
+        }
+    }
+
+    // Extended NCRF v3 and NCSG v2 bind the codec after the length field.
+    // Capacity and stream placement are local and can change across restarts.
+    void append_codec(std::vector<uint8_t> & out) const {
+        if (!kv_cfg_.extended()) { return; }
+        const auto id = kv_cfg_.identity();
+        append_raw_bytes(out, id.data(), id.size());
+    }
+
+    void check_codec(const uint8_t * data, size_t n, size_t & off) const {
+        if (!kv_cfg_.extended()) { return; }
+        const auto id = kv_cfg_.identity();
+        if (n - off < id.size() || std::memcmp(data + off, id.data(), id.size())) {
+            throw error("state: incompatible KV configuration");
+        }
+        off += id.size();
+    }
+
+    // A packed group influenced by any discarded row is no longer sealed.
+    // Keep originals for both the open group and the preceding precision tail.
+    int64_t live_rows(int64_t len) const {
+        if (!kv_cfg_.extended()) { return 0; }
+        return std::min<int64_t>(len, kv_cfg_.tail + (kv_cfg_.packed() ? len % 128 : 0));
+    }
+    uint64_t live_bytes(int64_t len) const {
+        return (uint64_t) live_rows(len) * sparse_count_ * (D_ + Vd_) * sizeof(uint16_t);
+    }
+
+    template<class Visit>
+    void visit_live(const SeqGpu::KvSt & kv, int64_t len, Visit visit) const {
+        cudaSetDevice(devs_[(size_t) kv.di].runtime);
+        for (auto ring : {kv.ring_k, kv.ring_v}) {
+            for (int64_t row = len - live_rows(len); row < len;) {
+                const int64_t slot = row % kv_ring_rows_;
+                const int64_t count = std::min(len - row, kv_ring_rows_ - slot);
+                visit(ring == kv.ring_k, ring + slot * D_, (size_t) count * D_ * sizeof(uint16_t));
+                row += count;
+            }
+        }
+    }
+
+    void append_live(const SeqGpu & st, std::vector<uint8_t> & out) const {
+        if (!live_bytes(st.len)) { return; }
+        size_t off = out.size();
+        out.resize(off + live_bytes(st.len));
+        for (uint32_t si = 0; si < sparse_count_; ++si) {
+            visit_live(st.kv[(size_t) si * (tp_ ? tp_n_ : 1)], st.len, [&](bool, const uint16_t * src, size_t bytes) {
+                NCCK(cudaMemcpy(out.data() + off, src, bytes, cudaMemcpyDeviceToHost));
+                off += bytes;
+            });
+        }
+    }
+
+    void upload_live(SeqGpu & st, int64_t len, const uint8_t * src) const {
+        if (!live_bytes(len)) { return; }
+        const int ranks = tp_ ? tp_n_ : 1;
+        for (uint32_t si = 0; si < sparse_count_; ++si) {
+            for (int di = 0; di < ranks; ++di) {
+                const uint8_t * p = src;
+                visit_live(st.kv[(size_t) si * ranks + di], len, [&](bool, uint16_t * dst, size_t bytes) {
+                    NCCK(cudaMemcpy(dst, p, bytes, cudaMemcpyHostToDevice));
+                    p += bytes;
+                });
+            }
+            src += live_bytes(len) / sparse_count_;
+        }
+    }
+
+    struct KvBlocks {
+        int64_t count, window;
+        size_t k, v;
+    };
+    KvBlocks kv_blocks(int64_t len, bool trunk, size_t rb_k, size_t rb_v) const {
+        if (trunk && kv_cfg_.packed()) {
+            return {len / 128, kv_res_ / 128, 2 * kv_tile_bytes(kv_cfg_.k_bits), 2 * kv_tile_bytes(kv_cfg_.v_bits)};
+        }
+        return {len, kv_res_, rb_k, rb_v};
     }
 
     void append_gdp_bytes(const SeqGpu & st, std::vector<uint8_t> & out) const {
@@ -28616,20 +28800,21 @@ class cuda_backend final : public backend {
         }
     }
 
-    // serialize GDP states (and MTP last_h) for a restore point (NCRF v2 layout)
+    // Restore points retain the live originals even after the device ring wraps.
     std::vector<uint8_t> serialize_fixed(const SeqGpu & st) const {
         std::vector<uint8_t> out;
-        out.reserve(128);
+        out.reserve(rp_bytes_at(st.len));
         auto u32 = [&](uint32_t v) { append_raw_bytes(out, &v, 4); };
         auto u64 = [&](uint64_t v) { append_raw_bytes(out, &v, 8); };
         u32(kGpuFixedMagic);
-        u32(kGpuFixedVersion);
+        u32(kGpuFixedVersion + kv_cfg_.extended());
         u64((uint64_t) E_); u64((uint64_t) S_); u64((uint64_t) n_layer_); u64((uint64_t) gdp_count_);
         u64((uint64_t) sparse_count_); u64((uint64_t) G_); u64((uint64_t) K_); u64((uint64_t) Vh_);
         u64((uint64_t) D_); u64((uint64_t) Id_);
         u32((uint32_t) st.kv_mode);
         u32(mtp_ ? 1u : 0u);
         u64((uint64_t) st.len);
+        append_codec(out);
         append_gdp_bytes(st, out);
         if (mtp_) {
             std::vector<float> lh((size_t) E_);
@@ -28639,6 +28824,7 @@ class cuda_backend final : public backend {
             u64((uint64_t) lh.size());
             append_raw_bytes(out, lh.data(), lh.size() * sizeof(float));
         }
+        append_live(st, out);
         return out;
     }
 
@@ -28654,7 +28840,7 @@ class cuda_backend final : public backend {
             if (n - off < 8u) { throw error("restore point: truncated"); }
             uint64_t v; std::memcpy(&v, data + off, 8); off += 8; return v;
         };
-        if (rd32() != kGpuFixedMagic || rd32() != kGpuFixedVersion) {
+        if (rd32() != kGpuFixedMagic || rd32() != kGpuFixedVersion + kv_cfg_.extended()) {
             throw error("restore point: bad magic or version");
         }
         const uint64_t want_geo[10] = {
@@ -28673,6 +28859,7 @@ class cuda_backend final : public backend {
         }
         if (rd32() != (mtp_ ? 1u : 0u)) { throw error("restore point: MTP mode mismatch"); }
         const uint64_t len = rd64();
+        check_codec(data, n, off);
         if (len > (uint64_t) INT32_MAX) { throw error("restore point: length out of range"); }
         const uint64_t conv_n = (uint64_t) 3 * (uint64_t) m_.hp.gdp_channels();
         const uint64_t s_n = (uint64_t) G_ * (uint64_t) Vh_ * (uint64_t) K_;
@@ -28697,7 +28884,7 @@ class cuda_backend final : public backend {
             if (lh_off_out) { *lh_off_out = off; }
             off += (size_t) hlen * 4u;
         }
-        if (off != n) { throw error("restore point: trailing bytes"); }
+        if (n - off != live_bytes(len)) { throw error("restore point: unexpected live KV size"); }
         if (kv_mode_out) { *kv_mode_out = saved_kv_mode; }
         return (int64_t) len;
     }
@@ -28711,6 +28898,8 @@ class cuda_backend final : public backend {
         if (kv_auto_ && st.kv_mode == 1 && saved_kv_mode == 2) {
             convert_seq_f16_to_q8(st);
         }
+        if (kv_cfg_.extended()) { sync_state_devices(); }
+        upload_live(st, saved_len, b.data() + b.size() - live_bytes(saved_len));
         upload_gdp_bytes(st, b.data(), gdp_offs);
         if (mtp_) {
             const uint8_t * lh_src = b.data() + lh_off;
@@ -28744,15 +28933,10 @@ class cuda_backend final : public backend {
                 truncate_kv_st(st.mtp_kv, mn, st.kv_mode, 0);
             }
         }
-        if (kv_stream_on_) {
-            for (size_t di = 0; di < devs_.size(); ++di) {
-                cudaSetDevice(devs_[di].runtime);
-                NCCK(cudaStreamSynchronize(0));
-            }
-        }
+        finish_state_transfers();
     }
 
-    // serialize full GPU sequence state (GDP + native KV + optional MTP state) in NCSG v1 layout
+    // Full state stores only sealed blocks, followed by live originals after MTP.
     void serialize_seq(const SeqGpu & st, std::vector<uint8_t> & out) const {
         const size_t orig_sz = out.size();
         const int64_t len = st.len;
@@ -28767,16 +28951,14 @@ class cuda_backend final : public backend {
         const int64_t mn = mtp_ ? std::max<int64_t>(0, len - 1) : 0;
 
         // Synchronize devices so host-mapped streaming/indexer buffers and device buffers are coherent.
-        for (size_t di = 0; di < devs_.size(); ++di) {
-            cudaSetDevice(devs_[di].runtime);
-            NCCK(cudaDeviceSynchronize());
-        }
-
+        sync_state_devices();
         const uint64_t conv_n = (uint64_t) 3 * (uint64_t) m_.hp.gdp_channels();
         const uint64_t s_n = (uint64_t) G_ * (uint64_t) Vh_ * (uint64_t) K_;
-        const uint64_t kv_layer_payload = 32ull + (uint64_t) len * (uint64_t) (rb_k + rb_v + rb_i);
+        const auto trunk = kv_blocks(len, true, rb_k, rb_v);
+        const uint64_t kv_layer_payload = 32ull + trunk.count * (trunk.k + trunk.v) + len * rb_i;
         const uint64_t gdp_layer_payload = 16ull + (conv_n + s_n) * 4ull;
-        uint64_t total_est = 4u * 6u + 8u * 12u
+        uint64_t total_est = 4u * 6u + 8u * 12u + live_bytes(len)
+                             + (kv_cfg_.extended() ? kv_cfg_.identity().size() : 0)
                              + (uint64_t) gdp_count_ * gdp_layer_payload
                              + (uint64_t) sparse_count_ * kv_layer_payload;
         if (mtp_) {
@@ -28791,8 +28973,9 @@ class cuda_backend final : public backend {
                 if (kv.n < n_rows) {
                     throw error("sequence state: internal K/V length shorter than sequence");
                 }
-                const size_t kb = (size_t) n_rows * rb_k;
-                const size_t vb = (size_t) n_rows * rb_v;
+                const auto blocks = kv_blocks(n_rows, kv.ring_k != nullptr, rb_k, rb_v);
+                const size_t kb = blocks.count * blocks.k;
+                const size_t vb = blocks.count * blocks.v;
                 const size_t ib = (size_t) n_rows * rb_i;
                 u64((uint64_t) n_rows);
                 cudaSetDevice(devs_[(size_t) kv.di].runtime);
@@ -28829,7 +29012,7 @@ class cuda_backend final : public backend {
             };
 
             u32(kGpuStateMagic);
-            u32(kGpuStateVersion);
+            u32(kGpuStateVersion + kv_cfg_.extended());
             u64((uint64_t) E_); u64((uint64_t) S_); u64((uint64_t) n_layer_);
             u64((uint64_t) gdp_count_); u64((uint64_t) sparse_count_);
             u64((uint64_t) G_); u64((uint64_t) K_); u64((uint64_t) Vh_);
@@ -28839,6 +29022,7 @@ class cuda_backend final : public backend {
             u32(mtp_ ? 1u : 0u);
             u32(0u);
             u64((uint64_t) len);
+            append_codec(out);
 
             append_gdp_bytes(st, out);
 
@@ -28861,6 +29045,7 @@ class cuda_backend final : public backend {
                 const SeqGpu::KvSt & mkv = tp_ ? st.mtp_kv_tp[0] : st.mtp_kv;
                 append_kv_one(mkv, mn);
             }
+            append_live(st, out);
         } catch (...) {
             out.resize(orig_sz);
             throw;
@@ -28871,27 +29056,28 @@ class cuda_backend final : public backend {
                          const uint8_t * src_i, size_t rb_k, size_t rb_v, size_t rb_i) {
         cudaSetDevice(devs_[(size_t) kv.di].runtime);
         if (n_rows > 0) {
-            const size_t kb = (size_t) n_rows * rb_k;
-            const size_t vb = (size_t) n_rows * rb_v;
+            const auto blocks = kv_blocks(n_rows, kv.ring_k != nullptr, rb_k, rb_v);
+            const size_t kb = (size_t) blocks.count * blocks.k;
+            const size_t vb = (size_t) blocks.count * blocks.v;
             const size_t ib = (size_t) n_rows * rb_i;
             if (kv_stream_on_) {
                 std::memcpy(kv.h_k, src_k, kb);
                 std::memcpy(kv.h_v, src_v, vb);
-                if (kv_res_ > 0) {
-                    const int64_t ring_lo = (n_rows > kv_res_) ? (n_rows - kv_res_) : 0;
-                    const int64_t count   = n_rows - ring_lo;
-                    const int64_t slot0   = ring_lo % kv_res_;
-                    const int64_t n1      = std::min<int64_t>(count, kv_res_ - slot0);
+                if (blocks.window > 0 && blocks.count > 0) {
+                    const int64_t ring_lo = (blocks.count > blocks.window) ? (blocks.count - blocks.window) : 0;
+                    const int64_t count   = blocks.count - ring_lo;
+                    const int64_t slot0   = ring_lo % blocks.window;
+                    const int64_t n1      = std::min<int64_t>(count, blocks.window - slot0);
                     const int64_t n2      = count - n1;
-                    NCCK(cudaMemcpy(kv.k + (size_t) slot0 * rb_k, kv.h_k + (size_t) ring_lo * rb_k,
-                                    (size_t) n1 * rb_k, cudaMemcpyHostToDevice));
-                    NCCK(cudaMemcpy(kv.v + (size_t) slot0 * rb_v, kv.h_v + (size_t) ring_lo * rb_v,
-                                    (size_t) n1 * rb_v, cudaMemcpyHostToDevice));
+                    NCCK(cudaMemcpy(kv.k + (size_t) slot0 * blocks.k, kv.h_k + (size_t) ring_lo * blocks.k,
+                                    (size_t) n1 * blocks.k, cudaMemcpyHostToDevice));
+                    NCCK(cudaMemcpy(kv.v + (size_t) slot0 * blocks.v, kv.h_v + (size_t) ring_lo * blocks.v,
+                                    (size_t) n1 * blocks.v, cudaMemcpyHostToDevice));
                     if (n2 > 0) {
-                        NCCK(cudaMemcpy(kv.k, kv.h_k + (size_t) (ring_lo + n1) * rb_k,
-                                        (size_t) n2 * rb_k, cudaMemcpyHostToDevice));
-                        NCCK(cudaMemcpy(kv.v, kv.h_v + (size_t) (ring_lo + n1) * rb_v,
-                                        (size_t) n2 * rb_v, cudaMemcpyHostToDevice));
+                        NCCK(cudaMemcpy(kv.k, kv.h_k + (size_t) (ring_lo + n1) * blocks.k,
+                                        (size_t) n2 * blocks.k, cudaMemcpyHostToDevice));
+                        NCCK(cudaMemcpy(kv.v, kv.h_v + (size_t) (ring_lo + n1) * blocks.v,
+                                        (size_t) n2 * blocks.v, cudaMemcpyHostToDevice));
                     }
                 }
             } else {
@@ -28928,7 +29114,7 @@ class cuda_backend final : public backend {
         };
 
         if (rd32() != kGpuStateMagic) { throw error("sequence state: not a state of this engine"); }
-        if (rd32() != kGpuStateVersion) { throw error("sequence state: unsupported version"); }
+        if (rd32() != kGpuStateVersion + kv_cfg_.extended()) { throw error("sequence state: unsupported version"); }
         const uint64_t want_geo[11] = {
             (uint64_t) E_, (uint64_t) S_, (uint64_t) n_layer_, (uint64_t) gdp_count_,
             (uint64_t) sparse_count_, (uint64_t) G_, (uint64_t) K_, (uint64_t) Vh_,
@@ -28960,6 +29146,7 @@ class cuda_backend final : public backend {
             throw error(strf_("sequence state: it holds %llu inputs; the context holds %lld",
                               (unsigned long long) len, (long long) n_ctx_));
         }
+        check_codec(data, n, off);
         const size_t rb_k = kv_row_bytes(saved_kv_mode, D_);
         const size_t rb_v = kv_row_bytes(saved_kv_mode, Vd_);
         const size_t rb_i = kv_row_bytes(saved_idx_mode, Id_);
@@ -28994,8 +29181,9 @@ class cuda_backend final : public backend {
         struct KvOffs { size_t k = 0, v = 0, i = 0; };
         std::vector<KvOffs> kv_offs;
         kv_offs.reserve(sparse_count_);
-        const uint64_t expect_kb = len * (uint64_t) rb_k;
-        const uint64_t expect_vb = len * (uint64_t) rb_v;
+        const auto trunk = kv_blocks(len, true, rb_k, rb_v);
+        const uint64_t expect_kb = trunk.count * trunk.k;
+        const uint64_t expect_vb = trunk.count * trunk.v;
         const uint64_t expect_ib = len * (uint64_t) rb_i;
         for (uint32_t si = 0; si < sparse_count_; ++si) {
             if (rd64() != len) { throw error("sequence state: K/V length differs from the cell count"); }
@@ -29020,13 +29208,11 @@ class cuda_backend final : public backend {
             mtp_offs.v = take_bytes(want_mn * (uint64_t) rb_v, "MTP V");
             mtp_offs.i = take_bytes(want_mn * (uint64_t) rb_i, "MTP indexer K");
         }
-        if (off != n) { throw error("sequence state: trailing bytes"); }
+        if (n - off != live_bytes(len)) { throw error("sequence state: unexpected live KV size"); }
 
         // Phase 2: all bytes validated; synchronize devices before updating buffers.
-        for (size_t di = 0; di < devs_.size(); ++di) {
-            cudaSetDevice(devs_[di].runtime);
-            NCCK(cudaDeviceSynchronize());
-        }
+        sync_state_devices();
+        upload_live(st, len, data + off);
         upload_gdp_bytes(st, data, gdp_offs);
         for (uint32_t si = 0; si < sparse_count_; ++si) {
             const uint8_t * sk = data + kv_offs[(size_t) si].k;
@@ -29060,6 +29246,7 @@ class cuda_backend final : public backend {
                 upload_kv_bytes(st.mtp_kv, (int64_t) want_mn, mk, mv, mi, rb_k, rb_v, rb_i);
             }
         }
+        finish_state_transfers();
         st.len = (int64_t) len;
         st.kv_mode = saved_kv_mode;
         st.mtp_pend_toks.clear();
@@ -35159,6 +35346,27 @@ class cuda_backend final : public backend {
         NCCK(cudaGetLastError());
     }
 
+    void store_sparse_rows(SeqGpu::KvSt & kv, Workspace & w, int64_t pos0, const int64_t * d_p,
+                           int T, int mode, cudaStream_t st) {
+        const int64_t res = kv_stream_on_ ? kv_res_ : 0;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        if (kv.ring_k) {
+            NCCK(kvarn::prepare(kv.ring_k, kv.ring_v, kv_ring_rows_, w.k, w.v, pos0, d_p, T,
+                               kv.k, kv.v, kv_cfg_.k_bits, kv_cfg_.v_bits, kv_cfg_.fit_iters,
+                               kv.hd_k, kv.hd_v, res, st));
+        }
+#endif
+        if (!kv.ring_k || !kv_cfg_.packed()) {
+            kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), (unsigned) T, 1), 32, 0, st>>>(
+                kv.k, w.k, (int) D_, mode, pos0, d_p, kv.hd_k, res, T);
+            kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), (unsigned) T, 1), 32, 0, st>>>(
+                kv.v, w.v, (int) Vd_, mode, pos0, d_p, kv.hd_v, res, T);
+        }
+        kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, st>>>(
+            kv.idx_k, w.idx_k_norm, (int) Id_, idx_kv_mode(), pos0, d_p, nullptr, 0, T);
+        NCCK(cudaGetLastError());
+    }
+
     void run_sparse_attn_core(SeqGpu::KvSt & kv, Workspace & w, int H_loc, int64_t pos0, int T,
                               bool use_sel, bool use_d_pos0, cudaStream_t st, int kv_mode) {
         const int       mode     = kv_mode;
@@ -35203,6 +35411,7 @@ class cuda_backend final : public backend {
                 }
                 tb = std::max(1, max_tb);
             }
+            if (kv.ring_k) { tb = std::min(tb, w.mqa_batch_cap); }
             if (do_sel) {
                 if (fast_idx) {
                     const int  n_vis_mx = (int) (pos0 + t0 + tb);
@@ -35283,6 +35492,18 @@ class cuda_backend final : public backend {
                 }
             }
             const int32_t * sel_d = do_sel ? w.sel : nullptr;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            if (kv.ring_k) {
+                static_assert(kMqaSplits == kvarn::attn::splits);
+                NCCK(kvarn::attention(kv.k, kv.v, k_ram, v_ram, kv_res, kv.ring_k, kv.ring_v, kv_ring_rows_,
+                                      kv_cfg_.k_bits, kv_cfg_.v_bits, kv_cfg_.tail,
+                                      w.qkv + (size_t) t0 * qdim_loc, sel_d, (int) topk_,
+                                      w.attn_out + (size_t) t0 * adim_loc, w.mqa_part_o, w.mqa_part_ml,
+                                      H_loc, pos0, d_p, T, t0, tb, attn_scale_, st, w.k, w.v));
+                t0 += tb;
+                continue;
+            }
+#endif
             if (fast_mqa) {
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
                 static const bool no_mqa_wmma    = (env_flag("MAYA_NC_NO_MQA_WMMA") == 1);
@@ -35380,6 +35601,12 @@ class cuda_backend final : public backend {
             }
             t0 += tb;
         }
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        // All sub-batches must finish reading the previous tail before it wraps.
+        if (kv.ring_k) {
+            NCCK(kvarn::retain(kv.ring_k, kv.ring_v, kv_ring_rows_, w.k, w.v, pos0, d_p, T, st));
+        }
+#endif
     }
 
     void run_sparse_kv(LayerGpu & l, SeqGpu::KvSt & kv, Workspace & w, int64_t pos0, int T, cudaStream_t st = 0,
@@ -35451,21 +35678,15 @@ class cuda_backend final : public backend {
         NCCK(cudaGetLastError());
 
         const int mode = kv_mode;
-        const int idx_mode = idx_kv_mode();
         const int64_t * d_p = use_d_pos0 ? w.d_pos0 : nullptr;
-        uint8_t * k_ram_w = kv_stream_on_ ? kv.hd_k : nullptr;
-        uint8_t * v_ram_w = kv_stream_on_ ? kv.hd_v : nullptr;
-        const int64_t kv_res = kv_stream_on_ ? kv_res_ : 0;
-        kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.k, w.k, (int) D_, mode, pos0, d_p, k_ram_w, kv_res, T);
-        kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.v, w.v, (int) Vd_, mode, pos0, d_p, v_ram_w, kv_res, T);
-        kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, pos0, d_p, nullptr, 0, T);
-        NCCK(cudaGetLastError());
+        store_sparse_rows(kv, w, pos0, d_p, T, mode, st);
         if (!use_d_pos0) { kv.n = pos0 + T; }
 
 #if defined(MAYA_USE_HIP)
+        const int idx_mode = idx_kv_mode();
+        uint8_t * k_ram_w = kv.hd_k;
+        uint8_t * v_ram_w = kv.hd_v;
+        const int64_t kv_res = kv_stream_on_ ? kv_res_ : 0;
         static const bool no_hip_wmma_mqa = (env_flag("MAYA_NC_NO_HIP_WMMA_MQA") == 1);
         const int64_t ring_lo_batch = (kv_res > 0 && pos0 + (int64_t) T > kv_res)
                                           ? (pos0 + (int64_t) T - kv_res) : 0;
@@ -36718,18 +36939,7 @@ class cuda_backend final : public backend {
         NCCK(cudaGetLastError());
 
         const int mode = kv_mode;
-        const int idx_mode = idx_kv_mode();
-        const int64_t * d_p = use_d_pos0 ? w.d_pos0 : nullptr;
-        uint8_t * k_ram_w = kv_stream_on_ ? kv.hd_k : nullptr;
-        uint8_t * v_ram_w = kv_stream_on_ ? kv.hd_v : nullptr;
-        const int64_t kv_res = kv_stream_on_ ? kv_res_ : 0;
-        kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.k, w.k, (int) D_, mode, pos0, d_p, k_ram_w, kv_res, T);
-        kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.v, w.v, (int) Vd_, mode, pos0, d_p, v_ram_w, kv_res, T);
-        kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, st>>>(
-            kv.idx_k, w.idx_k_norm, (int) Id_, idx_mode, pos0, d_p, nullptr, 0, T);
-        NCCK(cudaGetLastError());
+        store_sparse_rows(kv, w, pos0, use_d_pos0 ? w.d_pos0 : nullptr, T, mode, st);
 
         run_sparse_attn_core(kv, w, (int) sh.h_n, pos0, T, use_sel, use_d_pos0, st, mode);
         launch_gemm(w, l.wo, w.attn_out, adim_loc, w.mixer, (int) E_, T, false, st);

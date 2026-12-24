@@ -1213,9 +1213,39 @@ void test_remote_helper_excludes_local_mixed_helper_above_32k() {
           "APU+dGPU with remote helper honors explicit --kv-streaming off above 32K");
 }
 
+void test_packed_trunk_and_q8_mtp() {
+    constexpr uint64_t rows = 32768, slots = 2, ring = 384, resident = 384;
+    constexpr uint64_t packed = 24 + 32 * (3 + 6);
+    constexpr uint64_t index = 136, q8 = 544;
+    auto in = make_nc_case(rows, slots, true, 2, false, GiB, GiB, 0, 0, 0, 0, 0, 0, GiB);
+    in.kv_cfg = {"kvarn", 3, 6, 128, 16};
+    in.ring_rows = in.kv_cfg.ring_rows(rows);
+    in.kv_resident_req = 257;
+    in.total_mand_est = slots * 8 * ((packed + index) * rows + ring * 1024);
+    in.gpu0_fixed = slots * (q8 + index) * rows;
+    check(nc::kv_stream_full_layer_bytes(in) * 8 == in.total_mand_est, "trunk includes FP16 ring");
+    check(!nc::plan_kv_streaming(in).enable, "packed resident placement fits");
+
+    // At this exact budget only the packed trunk and Q8 MTP fit, including all device indices.
+    const auto savings = slots * (8 * packed + q8) * (rows - resident);
+    in.sum_budgets = in.gpu0_budget = in.total_mand_est + in.gpu0_fixed - savings;
+    in.host_kv_cap = slots * (8 * packed + q8) * rows;
+    const auto r = nc::plan_kv_streaming(in);
+    check(r.enable && !r.idx_host && r.resident_rows == resident, "auto-fit rounds packed window to groups");
+    check(r.ram_bytes == in.host_kv_cap && r.saved_vram_bytes == savings, "host backing excludes FP16 ring");
+    --in.host_kv_cap;
+    check(!nc::plan_kv_streaming(in).enable, "respect host cap with Q8 MTP backing");
+    in.kv_stream_req = 1;
+    --in.sum_budgets;
+    const auto h = nc::plan_kv_streaming(in);
+    check(h.enable && h.idx_host && h.ram_bytes == slots * (8 * packed + q8 + 9 * index) * rows,
+          "host index storage counted once per layer and slot");
+}
+
 }  // namespace
 
 int main() {
+    test_packed_trunk_and_q8_mtp();
     test_2x12gb_maya_l_128k_keeps_kv_resident();
     test_2x12gb_maya_m_128k_keeps_kv_resident();
     test_2x12gb_maya_l_256k_keeps_kv_resident();

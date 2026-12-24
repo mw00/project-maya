@@ -985,6 +985,7 @@ QWEN4_PASCAL_MIN_CC = 60                           # (cmake/qwen4moe.cmake build
 
 # NemoChonk-Nano-95B-A7B-Preview (the "nemochonk" family, engine maya-nemochonk): lossless Maya-L GGUF read in place
 # (MXFP4 routed experts + BF16 dense, inline MTP, 1M trained context; NVIDIA sm_70+, AMD HIP, Intel Arc SYCL).
+import nemochonk_kv as NCKV  # noqa: E402  (tools/)
 NEMOCHONK = Q.MODEL["nemochonk"]
 NEMOCHONK_SHOWN = Q.SHOWN["nemochonk"]
 NEMOCHONK_EXE = BUILD / ("maya-nemochonk.exe" if WIN else "maya-nemochonk")
@@ -1009,25 +1010,23 @@ NEMOCHONK_KEPT_FLAGS = ("--cpu-threads", "--reserve-gb", "--prefill-chunk", "--r
 
 
 def nemochonk_normalize_kv(kv: str | None) -> str:
-    v = str(kv or "auto").lower()
-    if v in ("q8", "q8_0", "int8"):
-        return "q8"
-    if v in ("f16", "fp16"):
-        return "f16"
-    return "auto"
+    return NCKV.normalize(kv or "auto")
 
 
-def nemochonk_kv_bytes(ctx: int, kv: str = "auto", layers: int = 9) -> int:
-    """Planned KV + sparse-indexer cache bytes for NemoChonk at ctx tokens across `layers` sparse layers (8 trunk + 1 MTP).
-    In `auto` mode, K/V is sized for max(f16 at min(ctx, 512K), q8 at ctx) and indexer keys stay in f16."""
+def nemochonk_kv_bytes(ctx: int, kv: str | NCKV.Profile = "auto", layers: int = 9) -> int:
+    """One full resident copy per slot, including the sparse index and optional MTP layer."""
     n = max(0, int(ctx))
-    mode = nemochonk_normalize_kv(kv)
-    if mode == "f16":
+    if isinstance(kv, NCKV.Profile) and (kv.k or kv.tail):
+        return kv.bytes(n, 8, mtp=layers > 8)
+    mode = kv.base if isinstance(kv, NCKV.Profile) else nemochonk_normalize_kv(kv)
+    if mode == "f32":
+        per_layer = n * 2560
+    elif mode == "f16":
         per_layer = n * (NEMOCHONK_KV_F16_ROW + NEMOCHONK_IDX_F16_ROW)
     elif mode == "q8":
         per_layer = n * (NEMOCHONK_KV_Q8_ROW + NEMOCHONK_IDX_Q8_ROW)
     else:
-        kv_part = max(min(n, NEMOCHONK_KV_AUTO_SWITCH) * NEMOCHONK_KV_F16_ROW, n * NEMOCHONK_KV_Q8_ROW)
+        kv_part = max(min(n, NEMOCHONK_KV_AUTO_SWITCH + 16) * NEMOCHONK_KV_F16_ROW, n * NEMOCHONK_KV_Q8_ROW)
         idx_part = n * NEMOCHONK_IDX_F16_ROW
         per_layer = kv_part + idx_part
     return int(layers) * per_layer
@@ -1942,8 +1941,8 @@ INTEL_GLM_HELD = "maya (Intel): the model is held:"   # (the engine's start line
 INTEL_GLM_QUESTION = "What is 2 + 2? Answer with the number only."   # (a setup's first start asks it once)
 INTEL_MODELS_ONLY = (f"Maya's Intel backend runs {IK2_SHOWN}, {QWEN4_SHOWN}, and {INTEL_GLM_SHOWN}, "
                      f"{Q.shown('hy4', 'maya-xs')} and {Q.SHOWN['deepseek']} Maya-XS / Maya-S as experiments, only for "
-                     f"now (a discrete Arc card; {QWEN4_SHOWN}, {NEMOCHONK_SHOWN} and {Q.SHOWN['deepseek']} 1214 "
-                     f"Maya-XS / Maya-S also across several): set it up "
+                     f"now (a discrete Arc card; {QWEN4_SHOWN}, {NEMOCHONK_SHOWN}, {INTEL_GLM_SHOWN} and "
+                     f"{Q.SHOWN['deepseek']} 1214 Maya-XS / Maya-S also across several): set it up "
                      f"with --model {IK2_MODEL_NAME}, --model "
                      f"{Q4S.setup_id(Q4S.DEFAULT_QUANT)}, --model {INTEL_GLM_ID}, --model {Q.setup_id('hy4', 'maya-xs')}, "
                      f"--model {Q.setup_id('deepseek', '1214-maya-xs')} or --model {Q.setup_id('deepseek', '1214-maya-s')}")
@@ -2192,8 +2191,8 @@ def intel_glm_fit(a, models: Path, quant: str) -> None:
 
 def intel_glm_config(cfg: dict, env: dict) -> dict:
     """GLM-5.3-Flash's config on Intel: the backend, the cache kept in VRAM (no KV streaming there yet), one
-    conversation, no drafter - and its environment: INTEL_GLM_ENV and the Arc runtime's, under `env` (an --env given
-    now wins).  The environment to write."""
+    conversation, no drafter - and its environment: INTEL_GLM_ENV, the Arc runtime's and, across several cards, the
+    engine's multi-device layer, under `env` (an --env given now wins).  The environment to write."""
     cfg["backend"] = "intel"
     args = cfg["args"]
     set_arg(args, "--kv-streaming", "off")
@@ -2201,7 +2200,9 @@ def intel_glm_config(cfg: dict, env: dict) -> dict:
         while flag_ in args:
             i = args.index(flag_)
             del args[i:i + 2]
-    return {**INTEL_RUNTIME_ENV, **INTEL_GLM_ENV, **env}
+    multi = len(cfg.get("gpu") or []) > 1
+    return {**INTEL_RUNTIME_ENV, **INTEL_GLM_ENV,
+            **({"MAYA_SYCL_MULTI_DEVICE": "1"} if multi else {}), **env}
 
 
 def intel_glm_first_start(cfg_path: Path, a) -> None:
@@ -2465,9 +2466,9 @@ def check_intel_pc(a, glm: bool = False, what: str = "text only, one conversatio
     """The Intel backend's PC check: a discrete Arc card (S.intel_verdict: a processor's own Intel GPU is refused in
     words), Intel's oneAPI DPC++ compiler (icx / icpx), on Windows Visual Studio's Build Tools, the RAM the
     experts outside the VRAM are kept in.  Nothing asks nvidia-smi.  glm (GLM-5.3-Flash there): the RAM is only said
-    - what it means for that model is intel_glm_fit's line.  family: Qwen4-35B-A3B, NemoChonk and DeepSeek-V4.1-Flash
-    split the model across every usable Arc card by default (--gpu / --gpus pick cards); the other Intel engines run
-    one."""
+    - what it means for that model is intel_glm_fit's line.  family: Qwen4-35B-A3B, NemoChonk, GLM-5.3-Flash
+    Maya-XS and DeepSeek-V4.1-Flash split the model across every usable Arc card by default (--gpu / --gpus pick
+    cards); the other Intel engines run one."""
     if not WIN and not sys.platform.startswith("linux"):
         fail("Maya's Intel backend runs on Windows and Linux")
     found = S.intel_gpus()
@@ -2481,7 +2482,7 @@ def check_intel_pc(a, glm: bool = False, what: str = "text only, one conversatio
                   f"{S.INTEL_MIN_VRAM_GB:.0f} GB or more" +
                   ("; under WSL2 the card is asked from Windows (powershell.exe must be reachable from WSL)"
                    if S.is_wsl() and not found else ""))
-    multi = family in ("qwen4moe", "nemochonk", "deepseek")
+    multi = family in ("qwen4moe", "nemochonk", "deepseek", "glm")
     if ik2_gpus_asked(a) > 1 and not multi:
         fail("Maya's Intel backend runs this model on one GPU for now: pick one (--gpu N)")
     asked = intel_gpus_asked(a, usable)
@@ -2955,7 +2956,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
              "what to use instead")
     if a.backend == "intel":
         if intel_glm_asked(a, family):                 # (GLM-5.3-Flash Maya-XS: experimental there)
-            return check_intel_pc(a, glm=True)
+            return check_intel_pc(a, glm=True, family=family)
         if hy4:                                        # (Hy4-Flash's Maya sizes: experimental there, text only)
             return check_intel_pc(a, glm=True)
         if ds4:                                        # (DeepSeek-V4.1-Flash: experimental there, Windows only; the RAM
@@ -6733,7 +6734,7 @@ def glm_config_path(pc: dict, quant: str) -> Path:
 # the environment settings the GLM setup itself writes (or leaves out) by the PC and GPUs chosen - a setup again works
 # them out anew instead of keeping the config before's
 GLM_SETUP_ENV = ("MAYA_GLM_RESERVE_MB", "MAYA_VRAM_RESERVE_SETUP_MB", "MAYA_GLM_RAM_HEADROOM_GB", "MAYA_GLM_SPLIT",
-                 "MAYA_GLM_MTP_DECODE",
+                 "MAYA_GLM_MTP_DECODE", "MAYA_SYCL_MULTI_DEVICE",
                  "MAYA_GLM_PARALLEL_LOAD", "MAYA_GLM_PREFILL_SUB", "MAYA_GLM_PREFILL_MB", "MAYA_HIPBLASLT_TUNING")
 
 # the server's own settings, set in a config by hand (or with --port / --host / --api-key at a setup): every model's
@@ -16577,7 +16578,7 @@ def nemochonk_default_drafting(pc: dict) -> str:
     return "auto"
 
 
-def nemochonk_platform_args(pc: dict, gguf: Path, ctx: int, kv: str, drafting: str,
+def nemochonk_platform_args(pc: dict, gguf: Path, ctx: int, kv: str | NCKV.Profile, drafting: str,
                             mmproj: Path | None = None, engine_flags: set[str] | None = None) -> list[str]:
     """Build maya-nemochonk --serve CLI arguments using each backend lane's validated setup values:
     - CUDA (V100 1/2/3 GPU & RTX): --backend cuda, --gpus 0..N-1 when N>1, --drafting off on 1-GPU offload else auto.
@@ -16588,9 +16589,9 @@ def nemochonk_platform_args(pc: dict, gguf: Path, ctx: int, kv: str, drafting: s
     backend = pc.get("backend", "cuda")
     eng_backend = {"cuda": "cuda", "hip": "hip", "intel": "sycl"}.get(backend, "cpu")
     gpus = pc.get("gpus") or []
-    norm_kv = nemochonk_normalize_kv(kv)
     args = ["--serve", "--backend", eng_backend, "--model", str(gguf),
-            "--max-context", str(ctx), "--kv", norm_kv]
+            "--max-context", str(ctx)]
+    args.extend(kv.args if isinstance(kv, NCKV.Profile) else ["--kv", nemochonk_normalize_kv(kv)])
     if eng_backend == "sycl":
         # (SYCL ordinals are the engine's own: no CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES renumbering applies)
         args += ["--gpus", ",".join(str(int(g["index"])) for g in (gpus or [{"index": 0}]))]
@@ -16624,7 +16625,7 @@ def nemochonk_tokenizer_step(a, home: Path, gguf: Path) -> Path:
     return out
 
 
-def write_config_nemochonk(a, pc: dict, meta: dict | None, gguf: Path, tok: Path, ctx: int, kv: str, drafting: str,
+def write_config_nemochonk(a, pc: dict, meta: dict | None, gguf: Path, tok: Path, ctx: int, kv: str | NCKV.Profile, drafting: str,
                            models_root: Path, home: Path, mmproj: Path | None, prev: dict,
                            key: str | None = "maya-l") -> Path:
     """Write maya-nemochonk-maya-l.json (or maya-nemochonk.json for a user's own GGUF) and its run script."""
@@ -16635,6 +16636,8 @@ def write_config_nemochonk(a, pc: dict, meta: dict | None, gguf: Path, tok: Path
     gpus = [int(g["index"]) for g in pc.get("gpus") or []]
     flags = nemochonk_engine_flags(NEMOCHONK_EXE)
     use_mmproj = mmproj if (mmproj is not None and not getattr(a, "no_vision", False)) else None
+    if not getattr(a, "kv", None) and old:
+        kv = NCKV.profile(old.get("args") or [], ctx, pc.get("backend", "cuda")) or kv
     args = nemochonk_platform_args(pc, gguf, ctx, kv, drafting, mmproj=use_mmproj, engine_flags=flags)
     kept = keep_args([str(x) for x in old.get("args") or []], args, NEMOCHONK_KEPT_FLAGS)
     if getattr(a, "parallel", None) is not None:
@@ -16820,17 +16823,22 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
                      (c.get("installer") or {}).get("nemochonk_quant") == key), {})
         inst = prev.get("installer") or {}
     prev_args = [str(x) for x in (prev.get("args") or [])]
-    prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
-    prev_kv = prev_args[prev_args.index("--kv") + 1] if "--kv" in prev_args[:-1] else "auto"
+    prev_size = flag_value(prev_args, "--max-context") or flag_value(prev_args, "--ctx")
+    prev_ctx = int(prev_size) if prev_size else None
     models_root = (Path(a.models_dir).expanduser().resolve() if getattr(a, "models_dir", None) else
                    Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
     d = (Path(a.model_dir).expanduser().resolve() if getattr(a, "model_dir", None) else
          Path(inst["model_dir"]) if inst.get("model_dir") else models_root / NEMOCHONK)
     models_root, d = nemochonk_wsl_setup(a, models_root, d, key, inst)
     kv_given = getattr(a, "kv", None)
-    kv = nemochonk_normalize_kv(kv_given) if kv_given else "auto"
     ctx = choose_context(a, prev_ctx, NEMOCHONK_CONTEXTS, NEMOCHONK_DEFAULT_CONTEXT)
-    if not kv_given and str(prev_kv).lower() in ("q8", "q8_0", "int8"):
+    target = ROOT / f"{Q.config_stem('nemochonk', key)}.json"
+    saved = (read_json(target).get("args") or []) if target.exists() else prev_args
+    try:
+        kv = nemochonk_normalize_kv(kv_given) if kv_given else NCKV.profile(saved, ctx, pc["backend"]) or "auto"
+    except ValueError as exc:
+        fail(f"Invalid NemoChonk cache: {exc}")
+    if not kv_given and kv == "auto" and str(flag_value(saved, "--kv")).lower() in ("q8", "q8_0", "int8"):
         ok("KV cache switched from Q8 to AUTO (F16 up to 512K, then Q8; pass --kv q8 to force Q8)")
     draft_given = getattr(a, "drafting", None)
     saved = flag_value(prev_args, "--drafting") if prev.get("backend") == pc.get("backend") else None
@@ -16838,7 +16846,9 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
     slots = getattr(a, "parallel", None) or parallel_of(prev)
     layers = 8 if drafting in ("off", "lookup") else 9
     kv_gib = slots * nemochonk_kv_bytes(ctx, kv, layers) / (1 << 30)
-    ok(f"model: {Q.shown('nemochonk', key)} ({context_label(ctx)}, {kv.upper()} cache ~{kv_gib:.2f} GiB, drafting {drafting})")
+    bound = "up to " if isinstance(kv, NCKV.Profile) and (kv.k or kv.tail) else ""
+    label = " ".join(kv.args) if isinstance(kv, NCKV.Profile) else kv.upper()
+    ok(f"model: {Q.shown('nemochonk', key)} ({context_label(ctx)}, {label} cache {bound}~{kv_gib:.2f} GiB, drafting {drafting})")
     ok(f"model folder: {d}")
 
     own_gguf, _ = nemochonk_find_gguf_and_mmproj(d, key) if getattr(a, "model_dir", None) else (None, None)
@@ -17467,7 +17477,8 @@ def main() -> int:
                 f"{'cards' if len(pc['gpus']) > 1 else 'card'} (experimental). Run {ME} --backend intel "
                 f"--model nemochonk-maya-l to set it up.")
         elif a.backend == "intel" and a.model == INTEL_GLM_QUANT:
-            say(f"This PC can run {INTEL_GLM_SHOWN} on its Intel Arc card (experimental). Run {ME} --backend intel "
+            say(f"This PC can run {INTEL_GLM_SHOWN} on its Intel Arc "
+                f"{'cards' if len(pc['gpus']) > 1 else 'card'} (experimental). Run {ME} --backend intel "
                 f"--model {INTEL_GLM_ID} to set it up.")
         elif a.backend == "intel" and ds4:
             say(f"This PC can run {Q.shown('deepseek', quant)} on its Intel Arc "

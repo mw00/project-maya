@@ -94,17 +94,22 @@ def write_tiny_gguf(out_path: pathlib.Path, seed: int = 0, pattern: str = "M-M*E
                     mtp: bool = False,
                     mtp_sidecar: pathlib.Path | None = None,
                     mtp_include_globals: bool = False,
-                    mtp_perturb_embd: bool = False) -> dict:
+                    mtp_perturb_embd: bool = False,
+                    *, kvarn: bool = False) -> dict:
     sharing = ",".join("full" if c == "*" else "off" for c in pattern)
     params = S.make_params(
         pattern=pattern, sharing=sharing,
-        dim=16, hidden_dim=32, head_dim=128, n_heads=2, n_kv_heads=1, vocab_size=32,
+        dim=16, hidden_dim=32, head_dim=256 if kvarn else 128,
+        n_heads=16 if kvarn else 2, n_kv_heads=1, vocab_size=32,
         gdp_heads=2, gdp_qk_dim=128, gdp_v_dim=64, gdp_householders=3, gdp_conv=4,
-        index_topk=3, index_heads=2, index_dim=4,
+        index_topk=2048 if kvarn else 3, index_heads=4 if kvarn else 2, index_dim=128 if kvarn else 4,
         moe_experts=8, moe_topk=3, moe_intermediate=64, moe_latent=32, moe_shared=1,
         routed_scale=3.16, router_bias_space="score", num_residuals=3, max_forget=0.1,
         mtp=mtp,
     )
+    if kvarn:
+        # Allow selected reads past the longest tail and ring wrap without a 1M-row cache.
+        params["max_position_embeddings"] = 8192
     if write_checkpoint is not None:
         S.write_checkpoint(write_checkpoint, params, seed=seed)
     tensors = S.make_weights(params, seed=seed)
@@ -347,6 +352,7 @@ def main():
     ap.add_argument("out", help="output GGUF path")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--pattern", default="M-M*E*E*EME")
+    ap.add_argument("--kvarn", action="store_true", help="use 16x256 MQA and a 4x128 top-2048 indexer")
     ap.add_argument("--checkpoint", default=None, help="also write the matching safetensors checkpoint dir")
     ap.add_argument("--mtp", action="store_true", help="include inline MTP block")
     ap.add_argument("--mtp-sidecar", default=None, help="write MTP block to separate mtp-*.gguf")
@@ -354,7 +360,8 @@ def main():
     p = write_tiny_gguf(pathlib.Path(a.out), a.seed, a.pattern,
                         pathlib.Path(a.checkpoint) if a.checkpoint else None,
                         mtp=a.mtp or bool(a.mtp_sidecar),
-                        mtp_sidecar=pathlib.Path(a.mtp_sidecar) if a.mtp_sidecar else None)
+                        mtp_sidecar=pathlib.Path(a.mtp_sidecar) if a.mtp_sidecar else None,
+                        kvarn=a.kvarn)
     print("wrote", a.out)
 
 

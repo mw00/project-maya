@@ -253,7 +253,9 @@ def geometry(kv: dict, vocab: int) -> dict:
 
 # DeepSeek-V4.1-Flash's own DSpark geometry (its checkpoint's config.json - the drafter drafter_pack.py builds is that
 # checkpoint's), for a GGUF of it that leaves the keys out: ISTA's GSQ-RCO carries only the target layers (#500), and a
-# drafter packed with block size 0 loads, VRAM and all, and never drafts.  The trunk it is for, as the GGUF gives it.
+# drafter packed with block size 0 loads, VRAM and all, and never drafts.  V41_FLASH_TRUNK["n_routed_experts"] is the
+# full trunk's upper bound: expert-pruned trunks carry 0 < n_routed_experts <= 384 while keeping hidden_size == 5120,
+# num_hidden_layers == 40, and the same DSpark drafter.
 DSPARK_KEYS = ("dspark_block_size", "dspark_noise_token_id", "dspark_markov_rank", "dspark_n_routed_experts",
                "dspark_num_experts_per_tok", "dspark_target_layer_ids")
 DSPARK_V41_FLASH = {"dspark_block_size": 5, "dspark_noise_token_id": 128799, "dspark_markov_rank": 256,
@@ -281,7 +283,12 @@ def dspark_fill(geo: dict, info: dict, vocab: int):
     fill = {k: own[k] for k in missing if own.get(k)}
     src = "the drafter's .json" if fill else ""
     rest = [k for k in missing if k not in fill]
-    flash = all(geo.get(k) == v for k, v in V41_FLASH_TRUNK.items()) and vocab > DSPARK_V41_FLASH["dspark_noise_token_id"]
+    n_exp = geo.get("n_routed_experts")
+    # Expert-pruned V4.1-Flash trunks keep the same hidden size, layer count, and DSpark drafter.
+    flash = (geo.get("hidden_size") == V41_FLASH_TRUNK["hidden_size"]
+             and geo.get("num_hidden_layers") == V41_FLASH_TRUNK["num_hidden_layers"]
+             and type(n_exp) is int and 0 < n_exp <= V41_FLASH_TRUNK["n_routed_experts"]
+             and vocab > DSPARK_V41_FLASH["dspark_noise_token_id"])
     if rest and flash and drafter_experts(info) in (None, DSPARK_V41_FLASH["dspark_n_routed_experts"]):
         fill.update({k: DSPARK_V41_FLASH[k] for k in rest})
         src += (" and " if src else "") + "DeepSeek-V4.1-Flash's own values"

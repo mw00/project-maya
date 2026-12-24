@@ -701,8 +701,13 @@ function qwen4moeFields(m, d, s, ch, gpus) {
             : m.backend === "intel" ? "Intel GPUs decode token by token for now." : "This model file has no MTP layer: it decodes token by token.") +
           (cpu ? " The CPU backend drafts nothing yet: the choice applies once the engine runs on a GPU." : "")}>
         <${Seg} label="Drafting" value=${d.draft} options=${qwen4moeDraftOptions(m.choices, s.draft)} onChange=${(v) => setDraft({draft: v})}/><//>`,
-      html`<${Row} label="Images" hint="Coming soon: Qwen4-35B-A3B reads text only for now (its vision tower is not in the engine yet)."/>`,
-      html`<${Row} label="Answers at once" hint="Coming soon: Qwen4-35B-A3B answers one request at a time for now."/>`]},
+      html`<${Row} label="Images" flag="--mmproj" changed=${ch("images")}
+        hint=${m.choices.images ? "Reads pictures in chats using the vision projector (its tower runs in the engine on the CPU; holds 0 MiB of VRAM between pictures). Off reads text only."
+          : "This Qwen4 config was set up without its vision projector (--mmproj): the setup adds it."}>
+        <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
+      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+        hint="Up to 8. Each extra conversation keeps its own context's cache in VRAM, which the experts give up. With more than one, Auto drafting leaves drafting off: pick MTP to draft several conversations.">
+        <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,
       html`<${Row} label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
         hint=${"Per GPU, beyond the engine's plan: for the driver, the desktop and other programs. Empty: the engine's own." + (cpu ? ` ${QWEN4MOE_CPU}` : "")}
@@ -727,6 +732,9 @@ function qwen4moeFields(m, d, s, ch, gpus) {
 
 function nemochonkFields(m, d, s, ch, gpus) {
   const backend = qwen4moeBackend(m.command && m.command.args), cpu = backend === "CPU";
+  const kvOptions = (m.choices.kv || ["auto", "f16", "q8"]).map((id) => ({
+    id, label: id === "custom" ? "Custom" : id === "auto" ? "Auto" : id.toUpperCase(),
+  }));
   const mtp = m.choices.draft.includes("mtp");
   const slots = Number(d.parallel) || 1;
   const options = [{id: "auto", label: "Auto"}, {id: "mtp", label: "MTP"}, {id: "lookup", label: "Lookup"},
@@ -741,7 +749,7 @@ function nemochonkFields(m, d, s, ch, gpus) {
     none: "Each chat generates one token at a time without drafting.",
   }[d.draft];
   const withMtp = mtp && d.draft !== "none" && d.draft !== "lookup";
-  const bytes = nemochonkKvPerToken(cpu ? "cpu" : d.kv, slots, withMtp, d.context);
+  const bytes = !cpu && d.kv === "custom" ? 0 : nemochonkKvPerToken(cpu ? "cpu" : d.kv, slots, withMtp, d.context);
   return [
     {label: "Model", rows: [
       contextRow(m, d, ch, cpu ? {host: bytes} : {vram: bytes}, ["kv", "parallel", "draft"]),
@@ -763,10 +771,11 @@ function nemochonkFields(m, d, s, ch, gpus) {
         hint=${"Per GPU, beyond the engine's plan: for the driver, the desktop and other programs. Empty: the engine's own." + (cpu ? ` ${QWEN4MOE_CPU}` : "")}
         warn=${decimal(d.reserve_gb) ? null : "A number of GB, or empty for the default."}>
         <${Dec} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
-      html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
-        hint=${cpu ? `The CPU always keeps its cache in RAM at full precision (FP32, ${fmt(bytes / slots)} bytes per token per conversation).`
+      html`<${Row} label="KV cache" flag=${d.kv === "custom" ? null : "--kv"} changed=${ch("kv")}
+        hint=${s.kv === "custom" ? "Choosing Auto, F16 or Q8 replaces all custom cache options, including the precision tail."
+          : cpu ? `The CPU always keeps its cache in RAM at full precision (FP32, ${fmt(bytes / slots)} bytes per token per conversation).`
           : "Auto uses F16 up to 512K tokens and Q8 beyond that. Q8 leaves more GPU memory for experts."}>
-        <${Seg} label="KV cache" value=${d.kv} options=${[{id: "auto", label: "Auto"}, {id: "f16", label: "F16"}, {id: "q8", label: "Q8"}]} onChange=${(v) => setDraft({kv: v})}/><//>`]},
+        <${Seg} label="KV cache" value=${d.kv} options=${kvOptions} onChange=${(v) => setDraft({kv: v})}/><//>`]},
     {label: "Speed", rows: [
       html`<${Row} label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")}
         hint="The prompt tokens one pass reads at most, from 16 to 65,536: larger reads long prompts faster, a stop waits for the pass. Empty: the engine's own."

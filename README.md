@@ -231,6 +231,7 @@ Every row says which Maya release it was measured on.
 | Machine | Model | Decode (writing the answer) | Prefill (reading your prompt) | Release | By |
 | --- | --- | ---: | ---: | --- | --- |
 | **8x RTX 5090 32 GB**, Xeon Gold 6530, 1 TB RAM | Maya-S, 512K context, `--parallel 4` | **184.2 tokens/s** | 2510 tokens/s | v1.1.34 | @etevrfed34-commits (#585) |
+| **4x RTX 4090 24 GB** (PCIe 4.0 x16, BAR1 P2P, 300 W each, `--tp 2`), 2x Xeon Platinum 8380, 251 GB RAM, SSD | Maya-S of 1214 (IQ4_NL Engram in RAM), 1M context, `--parallel 4`, DSpark (API bench) | **130-211 tokens/s** (code; 108-132 prose; 170-187 at 362K, 172 at 728K) | **6,168-6,845 tokens/s** (128K-362K cold; 5,890 at 728K) | v1.2.35 + #1845, #2007, #2012, #2044, #2045, #2096 + local patches | @oscarlius |
 | **1x RTX PRO 6000 Blackwell 96 GB** (PCIe 5.0 x16), Core i9-14900K, 192 GB RAM, Windows 11 | Maya-S of 1214, 256K context, DSpark (API bench) | **100.7 tokens/s** (short; 88.4 at 80K) | **5,053 tokens/s** (80K cold) | v1.2.21 | @DikiyLifter (#1801) |
 | **10x RTX 3090 24 GB** (tensor parallel 2, PCIe 4.0 x4 each, 200 W), Xeon (24 threads), 64 GB RAM | EXL3 2.9 bpw, 1M context | **97.0 tokens/s** | 2390 tokens/s (128K) | v1.1.28 | @DoktorMincs (#494) |
 | **2x RTX 3090 24 GB + 1x RTX PRO 5000 Blackwell 48 GB**, EPYC 7302P, 224 GB DDR4-2666, Arch Linux | Maya-XS, 1M context, DSpark | **91.3 tokens/s** | 1344 tokens/s (716 at 2K) | v1.1.93 | @apriori (#1552) |
@@ -309,6 +310,7 @@ Every row says which Maya release it was measured on.
 | --- | --- | ---: | ---: | --- | --- |
 | **3x Tesla V100 32 GB** (PCIe 3.0 x16 each), 2x Xeon Gold 6138, 183 GB RAM | Maya-XS / Maya-S, 32K context, MTP drafting | **88.7 / 84.2 tokens/s** | 1607 / 1566 tokens/s | v1.1.68 | maintainer |
 | **RTX 3090 24 GB** (PCIe 4.0 x16) + **RTX 3080 20 GB** (PCIe 4.0 x4), Ryzen 9 9900X, 128 GB DDR5, Linux | Maya-S, 32K context, MTP drafting | 73.6 tokens/s | 590 tokens/s (473 at 2K) | v1.1.84 | @gappoi001-droid (#1356) |
+| **4x RTX 4090 24 GB** (PCIe 4.0 x16, 275 W each, `--tp 4`), 2x Xeon Platinum 8380, 251 GB RAM, Linux | Maya-L, 64K context, drafting off (API bench) | **72.9 tokens/s** (98.2 warm multi-turn) | **4,119 tokens/s** (8K; 3,406 at 32K) | v1.1.84 + #1348-#1373, #1727 | @oscarlius |
 | **3x RX 7900 XTX 24 GB** (PCIe 3.0 x8/x16/x8), i9-10980XE, 188 GB DDR4, Linux | Maya-S, 32K context, tensor parallel over 3 GPUs | 43.9-48.2 tokens/s | 1053 tokens/s | v1.1.68 | @Antero128 (#1055) |
 | **RTX 5090 32 GB** (PCIe 5.0 x16) + **RTX 4090 24 GB** (PCIe 4.0 x4 riser), Core i7-13700K, 153 GB RAM, Linux | Maya-L, 1M context, MTP drafting | 24.2 tokens/s | 376 tokens/s (212 at 2K) | v1.1.71 | @CDC6600 (#1110) |
 | **RTX 4090 24 GB** (PCIe 4.0 x16), Ryzen 5 5600X, 128 GB RAM, Linux | Maya-L, 32K context | 23 tokens/s | 420 tokens/s | v1.1.71 | @lodos2005 (#1101) |
@@ -516,7 +518,7 @@ starts it again right away.
 - **Mac with Apple Silicon (experimental, GLM-5.3-Flash only):** `./maya.sh --backend metal` (on a Mac, `./maya.sh`
   picks Metal by itself) - see [docs/METAL.md](docs/METAL.md). Built and unit-tested on GitHub's Macs, not yet tested
   by us with the real model (we have no Mac): if you run it, please tell us how it went in an issue.
-- **Intel Arc (preview):** Inkling 2 Mini, Qwen4-35B-A3B and Mistral 5 Nano, and as experimental GLM-5.3-Flash · Maya-XS, Hy4-Flash · Maya-XS and DeepSeek V4.1 1214 · Maya-XS / Maya-S (`--model deepseek-1214-maya-xs` or `--model deepseek-1214-maya-s`), on a discrete Arc card (A-series or B-series, 8 GB of VRAM or more; Qwen4-35B-A3B and Mistral 5 Nano also split across several Arc cards) on Windows or on
+- **Intel Arc (preview):** Inkling 2 Mini, Qwen4-35B-A3B and Mistral 5 Nano, and as experimental GLM-5.3-Flash · Maya-XS, Hy4-Flash · Maya-XS and DeepSeek V4.1 1214 · Maya-XS / Maya-S (`--model deepseek-1214-maya-xs` or `--model deepseek-1214-maya-s`), on a discrete Arc card (A-series or B-series, 8 GB of VRAM or more; Qwen4-35B-A3B, Mistral 5 Nano, NemoChonk Nano, GLM-5.3-Flash · Maya-XS and DeepSeek V4.1 1214 · Maya-XS / Maya-S also split across several Arc cards) on Windows or on
   Linux through WSL2; `START-MAYA.bat` / `./setup.sh` picks it by itself on a PC without an NVIDIA or supported AMD card
   (`--backend intel`). It needs Intel's oneAPI DPC++/C++ compiler; oneMKL from the same installer gives full prompt-reading speed (optional) - see the
   v1.1.90, v1.1.93, v1.1.94 and v1.2.1 entries in [CHANGELOG.md](CHANGELOG.md). Integrated Intel graphics are not supported. Tested by us on one Arc B580.

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "nc_backend.h"
+#include "nc_kv_config.h"
 #include "nc_model.h"
 
 #include <cstdint>
@@ -19,7 +20,8 @@ struct cuda_backend_options {
     int64_t             n_ctx     = 4096;
     int32_t             n_seq_max = 1;
     uint32_t            n_ubatch  = 512;
-    std::string         kv        = "f16";  // auto, f16, q8, f32
+    std::string         kv        = "f16";  // auto, f16, q8, f32, kvarn, q8+pt
+    kv_config           kv_cfg;             // resolved trunk format for kvarn and q8+pt
     std::string         kv_streaming = "auto";  // auto, on, off
     int64_t             kv_resident  = 0;       // 0: auto, >0: resident VRAM ring rows per sparse layer
     uint64_t            vram_reserve = 512ull << 20;
