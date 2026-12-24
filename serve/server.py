@@ -5202,11 +5202,12 @@ class Service:
         looping = bool(blocked) or bool(on and loop_guard.echoes(messages))
         asked = messages                            # (the request's own, before the prompt leaves anything out)
         if on:
-            noted = self._tool_repeat(messages)
-            if blocked and len(noted) == len(messages) and messages and messages[-1].get("role") == "user" \
-                    and loop_guard.go_on(messages[-1]):     # "continue": which calls stay blocked, said at once
-                noted = messages + [{"role": "user", "content": loop_guard.blocked_note(blocked)}]
-            messages = self._collapse(messages) + noted[len(messages):]
+            tail_rem = messages[-1:] if messages and messages[-1].get("role") == "latest_reminder" else []
+            base = messages[:-1] if tail_rem else messages
+            noted = self._tool_repeat(base)
+            if blocked and len(noted) == len(base) and loop_guard.ends_with_go_on(base):
+                noted = base + [{"role": "user", "content": loop_guard.blocked_note(blocked)}]
+            messages = self._collapse(base) + noted[len(base):] + tail_rem
         given, force = kwargs, kwargs.get("_force_tool")
         kwargs = {k: v for k, v in kwargs.items() if k != "_force_tool"}
         if force is not None and tools:
