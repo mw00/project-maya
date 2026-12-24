@@ -3203,6 +3203,30 @@ __global__ void ix_unpack_kernel(const uint16_t* wire, int ldw, const int* __res
     for (int k = threadIdx.x; k < ntail; k += blockDim.x) kt[nsel * kpool + k] = nv * kpool + k;
     if (threadIdx.x == 0) nk[t] = nsel * kpool + ntail;
 }
+// DFly2.1 confidence head: 1 block (256 threads), out[0] = sigmoid(dot([h, lc], w) + b[0]).
+__global__ void __launch_bounds__(256) dfly_conf_prob_kernel(const float* __restrict__ h, int E,
+                                                             const float* __restrict__ lc, int R,
+                                                             const float* __restrict__ w, const float* __restrict__ b,
+                                                             float* __restrict__ out) {
+    float acc = 0.0f;
+    for (int i = (int) threadIdx.x; i < E; i += 256) acc += h[i] * w[i];
+    if (lc && R > 0)
+        for (int i = (int) threadIdx.x; i < R; i += 256) acc += lc[i] * w[E + i];
+    __shared__ float s_sum[8];
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+    const int lane = (int) threadIdx.x & 31, warp = (int) threadIdx.x >> 5;
+    if (lane == 0) s_sum[warp] = acc;
+    __syncthreads();
+    if (warp == 0) {
+        float v = lane < 8 ? s_sum[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+        if (lane == 0) {
+            const float z = v + b[0];
+            out[0] = 1.0f / (1.0f + expf(-z));
+        }
+    }
+}
+
 // DFly2 drafter's per-layer key lists built directly on the GPU (replaces D2H + CPU dfly_keys + H2D):
 // 1 block (256 threads) per drafter layer; compacts snap[i][row][0..np) in [0, pos) into shared memory, then fills
 // keys[i][j] = valid picks + [pos .. pos + j] and nk[i][j] = n + j + 1 for j < T.
@@ -3935,6 +3959,11 @@ void dfly_expand_keys(const int* snap, const int* snap_nk, int n_layers, int W, 
     dfly_expand_keys_kernel<<<n_layers, 256, (size_t) maxk * sizeof(int), s>>>(snap, snap_nk, W, row, maxk, pos, T,
                                                                                keys, ldk, nk);
     check("dfly_expand_keys");
+}
+void dfly_conf_prob(const float* h, int E, const float* lc, int R, const float* w, const float* b, float* out,
+                    cudaStream_t s) {
+    dfly_conf_prob_kernel<<<1, 256, 0, s>>>(h, E, lc, R, w, b, out);
+    check("dfly_conf_prob");
 }
 void attn_softmax(const float* S, size_t ldS, int T, int H, int nkr, int k0, const int* pos, int window,
                   const float* mask, size_t ldm, float scale, const float* sinks, uint16_t* P, size_t ldP,

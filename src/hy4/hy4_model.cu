@@ -717,18 +717,27 @@ struct Model::Impl {
     // and the hidden correction before the head.  One pass proposes up to W - 1 tokens.
     struct Dfly {
         bool on = false;
-        int n = 0, H = 0, mask = -1, n_def = 5, ff = 0, ldk = 0;
+        bool fuse012 = false, lc = false, sample_from_anchor = false, own_lm_head = false, conf_head = false,
+             conf_with_lc = false, tp_shadow = false;
+        int n = 0, H = 0, mask = -1, n_def = 5, ff = 0, ldk = 0, lc_rank = 0, lc_slots = 0;
         std::vector<int> tgt;
         std::vector<Layer> L;
-        float *enorm = nullptr, *hnorm = nullptr, *fgate = nullptr, *fin_norm = nullptr, *c_hnorm = nullptr,
-              *c_enorm = nullptr;
-        Mat eh_proj, c_gate, c_up, c_down;
+        float *enorm = nullptr, *hnorm = nullptr, *fgate = nullptr, *fgate1 = nullptr, *fgate2 = nullptr,
+              *fin_norm = nullptr, *c_hnorm = nullptr, *c_enorm = nullptr, *conf_w = nullptr, *conf_b = nullptr;
+        Mat eh_proj, c_gate, c_up, c_down, c_out, lm_head;
+        std::vector<float> slot_scale;
         // the block's rows [W][E] (x), its first row's embedding (e0), a 2 E input row (in), a row (t), the normed
-        // states [W][E] (h), the correction's gate | up (cg) and product (ch), the FFN's own scratch (gu, hd), top1's
+        // states [W][E] (h), the correction's gate | up (cg) and product (ch), logit correction's low-rank vector and
+        // delta, the FFN's own scratch (gu, hd), top1 + confidence head's 3 floats (top)
         float *x = nullptr, *e0 = nullptr, *in = nullptr, *t = nullptr, *h = nullptr, *cg = nullptr, *ch = nullptr,
-              *gu = nullptr, *hd = nullptr, *top = nullptr;
+              *lc_low = nullptr, *lc_delta = nullptr, *gu = nullptr, *hd = nullptr, *top = nullptr;
         float* ws = nullptr;                    // (the attention's partial sums, when the GPU's own is too small)
         float* h_emb = nullptr;                 // pinned [W][E]
+        // tensor parallel shadow KV & picks staging (member 0 -> pinned host -> head_gpu)
+        uint8_t* h_kv = nullptr;                // pinned [n][Tc][kv_rb()]
+        int *h_snap = nullptr, *h_snap_nk = nullptr;   // pinned [n][W][maxk], [n][W]
+        cudaEvent_t ev_tp = nullptr;
+        int tp_snap_nr = 0;
         // each trunk layer's picks of its last window's rows [n][W][maxk] and their counts [n][W] (device), the
         // window's first position and rows (a prompt chunk: its last row alone); the query block's lists (device)
         int *snap = nullptr, *snap_nk = nullptr, *keys = nullptr, *nk = nullptr;
@@ -1345,6 +1354,10 @@ struct Model::Impl {
         if (h_pos) cudaFreeHost(h_pos);
         if (h_emb) cudaFreeHost(h_emb);
         if (df.h_emb) cudaFreeHost(df.h_emb);
+        if (df.h_kv) cudaFreeHost(df.h_kv);
+        if (df.h_snap) cudaFreeHost(df.h_snap);
+        if (df.h_snap_nk) cudaFreeHost(df.h_snap_nk);
+        if (df.ev_tp) cudaEventDestroy(df.ev_tp);
         if (sh[0].h_ids) cudaFreeHost(sh[0].h_ids);
         if (h_who) cudaFreeHost(h_who);
         if (sh[0].h_w) cudaFreeHost(sh[0].h_w);
@@ -2222,16 +2235,23 @@ struct Model::Impl {
     // the DFly2 drafter's VRAM on the head's GPU (a pack that has it, while the plan counts it - df_room, load's
     // choice: with drafting on and off alike; else 0): hy4_plan.hpp's dfly_bytes over the pack's tensors
     bool df_room = false;
-    double dfly_plan_bytes() const {
+    double dfly_plan_bytes(bool shadow_kv = false) const {
         if (!df_room || pk.num("dfly_layers") < 1) return 0;
+        const char* bf_env = std::getenv("HY4_DFLY_BF16");
+        const bool keep_bf16 = bf_env && std::atoi(bf_env) != 0;
         double file = 0;
         const std::string pre = "model.dfly_layers.";
         for (const auto& [n, t] : pk.t)
-            if (n.compare(0, pre.size(), pre) == 0) file += (double) t.bytes + 256;
+            if (n.compare(0, pre.size(), pre) == 0)
+                file += (!keep_bf16 && t.type == "BF16" ? 0.56 : 1.0) * (double) t.bytes + 256;
+        const bool own_head = pk.num("dfly_own_lm_head") > 0;
         const Tensor* ot = pk.get("output.weight");
-        const double head = ot && ot->type == "BF16" ? (double) g.n_vocab * (double) iq::row_bytes(iq::kQ4_K, g.n_embd) : 0;
+        const double head = !own_head && ot && ot->type == "BF16"
+                                ? (double) g.n_vocab * (double) iq::row_bytes(iq::kQ4_K, g.n_embd)
+                                : 0;
+        const double sh_kv = shadow_kv ? (double) pk.num("dfly_layers") * (double) o.max_ctx * (double) kv_rb() : 0;
         return dfly_bytes(file, head, (long long) pk.num("dfly_layers"), W, g.ix_top_k + g.ix_kpool, g.n_embd,
-                          (long long) pk.num("dfly_ff"));
+                          (long long) pk.num("dfly_ff")) + sh_kv;
     }
     // the MTP block's VRAM on the head's GPU (a pack that has the block, while the plan counts it - mtp_room, load's
     // choice: with drafting on and off alike, as the DFly2 drafter's; else 0): its matrices rounded to Q8_0 and a
@@ -2273,7 +2293,9 @@ struct Model::Impl {
     }
     // the drafters' room on the head's GPU: one drafter at a time (--mtp or --dfly2), so the larger of the two the plan
     // counts - with either of them on, or none, the plan is the same
-    double draft_plan_bytes() const { return std::max(mtp_plan_bytes(), dfly_plan_bytes()); }
+    double draft_plan_bytes(bool shadow_kv = false) const {
+        return std::max(mtp_plan_bytes(), dfly_plan_bytes(shadow_kv));
+    }
     bool plan(std::string& err) {
         int ndev = 0;
         CK(cudaGetDeviceCount(&ndev));
@@ -3115,7 +3137,7 @@ struct Model::Impl {
         const Tensor* ot0 = pk.get("output.weight");
         double head_b0 = (ot0 ? (double) ot0->bytes : 0) + (double) g.n_vocab * W * 4 + (64u << 20) +
                          (double) ring * g.n_embd * 4;
-        head_b0 += draft_plan_bytes();
+        head_b0 += draft_plan_bytes(head_gpu != mem[0]);
         if (own) head_b0 += (double) scratch_bytes();   // (the MTP pass's own scratch: a whole chunk's buffers)
         double exp_all = 0;   // (every routed expert's bytes)
         for (const auto& [n, t] : pk.t)
@@ -3182,7 +3204,7 @@ struct Model::Impl {
         const Tensor* ot = pk.get("output.weight");
         double head_b = (ot ? (double) ot->bytes : 0) + (double) g.n_vocab * W * 4 + (64u << 20) +
                         (double) ring * g.n_embd * 4;
-        head_b += draft_plan_bytes();
+        head_b += draft_plan_bytes(head_gpu != mem[0]);
         if (own) head_b += (double) scratch_bytes();
         head_tp = false;
         {   // (the head's rows over the members too, where their VRAM holds a share: HY4_TP_HEAD=0: the head's GPU alone)
@@ -6096,6 +6118,15 @@ struct Model::Impl {
         if (!afork)
             k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, kv_q8,
                         l.hs());
+        if (df.on && df.tp_shadow && tpm == 0 && !l.ext) {
+            const int dsl = df.slot(l.il);
+            if (dsl >= 0) {
+                const size_t rb = kv_rb();
+                CK(cudaMemcpyAsync(df.h_kv + ((size_t) dsl * (size_t) Tc + (size_t) gp.row0) * rb,
+                                   (const uint8_t*) l.kv + (size_t) p0 * rb, (size_t) T * rb, cudaMemcpyDeviceToHost,
+                                   s));
+            }
+        }
         if (l.res > 0) l.hi = std::max(l.hi, p0 + T);
         Deq dq;
         // q: q_pe rotated in place, q_nope into the latent space through k_b, both side by side in qcat
@@ -6232,7 +6263,7 @@ struct Model::Impl {
                 // (the DFly2 drafter reads this layer's picks of the last accepted position: a token window's rows, a
                 //  prompt chunk's last - the keys are final here, split over the cards or not)
                 const int dsl = df.on && (T <= W || t0 + ts == T) ? df.slot(l.il) : -1;
-                if (dsl >= 0) ok = ok && dfly_snap(dsl, gp, T, p0, err);
+                if (dsl >= 0) ok = ok && dfly_snap(dsl, gp, T, p0, err, tpm);
                 const int64_t span = p0 + t0 + ts;
                 if (fl_on) {   // (every token over its own picks: one launch for the sub-batches in a row)
                     if (fl_b != t0) flush_flash();
@@ -6371,7 +6402,7 @@ struct Model::Impl {
                         const int dsl = df.on && t0 + ts == T ? df.slot(l.il) : -1;
                         if (dsl >= 0) {
                             pick(t0, ts);
-                            ok = ok && dfly_snap(dsl, gp, T, p0, err);
+                            ok = ok && dfly_snap(dsl, gp, T, p0, err, tpm);
                         }
                         continue;
                     }
@@ -9606,15 +9637,23 @@ struct Model::Impl {
         return true;
     }
 
-    // ------------------------------------------------------------ the DFly2 drafter
+    // ------------------------------------------------------------ the DFly2 / DFly2.1 drafter
     // A trunk layer's picks kept for the drafter (slot i; gp.keys / gp.knk hold the window's): a token window's rows, a
-    // prompt chunk's last row
-    bool dfly_snap(int i, Gpu& gp, int T, int64_t p0, std::string& err) {
+    // prompt chunk's last row (under TP, member 0 alone)
+    bool dfly_snap(int i, Gpu& gp, int T, int64_t p0, std::string& err, int tpm = -1) {
+        if (tp > 1 && tpm != 0) return true;
         const size_t maxk = (size_t) g.ix_top_k + g.ix_kpool;
-        int *sk = df.snap + (size_t) i * W * maxk, *sn = df.snap_nk + (size_t) i * W;
         const int r0 = T <= W ? 0 : T - 1, nr = T <= W ? T : 1;
-        CK(cudaMemcpyAsync(sk, gp.keys + (size_t) r0 * maxk, sizeof(int) * nr * maxk, cudaMemcpyDeviceToDevice, gp.s));
-        CK(cudaMemcpyAsync(sn, gp.knk + r0, sizeof(int) * nr, cudaMemcpyDeviceToDevice, gp.s));
+        if (df.tp_shadow) {
+            int *sk = df.h_snap + (size_t) i * W * maxk, *sn = df.h_snap_nk + (size_t) i * W;
+            CK(cudaMemcpyAsync(sk, gp.keys + (size_t) r0 * maxk, sizeof(int) * nr * maxk, cudaMemcpyDeviceToHost, gp.s));
+            CK(cudaMemcpyAsync(sn, gp.knk + r0, sizeof(int) * nr, cudaMemcpyDeviceToHost, gp.s));
+            df.tp_snap_nr = nr;
+        } else {
+            int *sk = df.snap + (size_t) i * W * maxk, *sn = df.snap_nk + (size_t) i * W;
+            CK(cudaMemcpyAsync(sk, gp.keys + (size_t) r0 * maxk, sizeof(int) * nr * maxk, cudaMemcpyDeviceToDevice, gp.s));
+            CK(cudaMemcpyAsync(sn, gp.knk + r0, sizeof(int) * nr, cudaMemcpyDeviceToDevice, gp.s));
+        }
         df.snap_p0 = p0 + r0;
         df.snap_T = nr;
         return true;
@@ -9634,9 +9673,19 @@ struct Model::Impl {
         df.n = (int) pk.num("dfly_layers");
         df.H = (int) pk.num("dfly_heads");
         df.mask = (int) pk.num("dfly_mask", -1);
-        df.n_def = std::max(1, std::min(W - 1, (int) pk.num("dfly_tokens", 5)));
         df.ff = (int) pk.num("dfly_ff");
         df.tgt = pk.ints("dfly_targets");
+        df.fuse012 = pk.str("dfly_fusion") == "fuse012";
+        df.lc = pk.num("dfly_lc") > 0;
+        df.lc_rank = (int) pk.num("dfly_lc_rank");
+        df.lc_slots = (int) pk.num("dfly_lc_slots");
+        df.sample_from_anchor = pk.num("dfly_sample_from_anchor") > 0;
+        df.own_lm_head = pk.num("dfly_own_lm_head") > 0;
+        df.conf_head = pk.num("dfly_conf_head") > 0;
+        df.conf_with_lc = pk.num("dfly_conf_with_lc") > 0;
+        int max_tok = df.sample_from_anchor ? W : W - 1;
+        if (df.lc && df.lc_slots > 0) max_tok = std::min(max_tok, df.lc_slots);
+        df.n_def = std::max(1, std::min(max_tok, (int) pk.num("dfly_tokens", 5)));
         if (df.n < 1) {
             err = "--dfly2: this pack has no DFly2 drafter (the drafter's file - a GGUF of general.type drafter - beside "
                   "the model's, then tools/hy4/pack_gguf.py again)";
@@ -9645,44 +9694,52 @@ struct Model::Impl {
         const size_t sff = (size_t) (hg.sFF ? hg.sFF : g.n_ff);
         const size_t qk = std::max({(size_t) hg.sH * vm, sff, (size_t) hg.sH * KL, (size_t) g.q_lora, (size_t) E});
         if ((int) df.tgt.size() != df.n || df.H < 1 || df.H > hg.sH || df.mask < 0 || df.mask >= g.n_vocab ||
-            df.ff < 256 || df.ff % 256 || (size_t) df.ff > qk || (size_t) 2 * E > qk) {
+            df.ff < 256 || df.ff % 256 || (size_t) df.ff > qk || (size_t) 2 * E > qk ||
+            (df.lc && (df.lc_rank < 32 || df.lc_rank % 32))) {
             err = "--dfly2: a drafter geometry maya-hy4 does not run (the pack's dfly_* lines)";
             return false;
         }
         // (a layout the drafter does not run in yet: no drafts, said so - the model itself is unchanged)
         std::string why;
-        if (tp > 1) why = "tensor parallel";
         for (int i = 0; i < df.n; ++i) {
             const int il = df.tgt[(size_t) i];
-            if (il < 0 || il >= g.n_layer || !L[(size_t) il].ix || L[(size_t) il].ring != 0 || df.slot(il) != i) {
+            const Layer& tl = tp > 1 ? TL[0][(size_t) il] : L[(size_t) il];
+            if (il < 0 || il >= g.n_layer || !tl.ix || tl.ring != 0 || df.slot(il) != i) {
                 err = "--dfly2: the drafter reads layer " + std::to_string(il) + ", which is no indexed layer of this model";
                 return false;
             }
-            if (why.empty() && L[(size_t) il].gpu != head_gpu)
+            if (tp <= 1 && why.empty() && L[(size_t) il].gpu != head_gpu)
                 why = "layer " + std::to_string(il) + " on GPU " + std::to_string(G[(size_t) L[(size_t) il].gpu].dev) +
                       ", the head on GPU " + std::to_string(hg.dev);
         }
         if (!why.empty()) {
             info.push_back("INFO the DFly2 drafter runs with the layers it reads (" + pk.str("dfly_targets") +
-                           ") and the head on one GPU, without tensor parallel (here: " + why +
-                           "): decoding without drafts");
+                           ") and the head on one GPU (here: " + why + "): decoding without drafts");
             return true;
         }
+        df.tp_shadow = tp > 1 && !head_member();
         const std::string top = "model.dfly_layers.";
-        t_round_bf16 = true;   // (a BF16 drafter: its matrices rounded to Q8_0, as the MTP block's)
+        const char* bf_env = std::getenv("HY4_DFLY_BF16");
+        const bool keep_bf16 = bf_env && std::atoi(bf_env) != 0;
+        t_round_bf16 = !keep_bf16;   // (a BF16 drafter: its matrices rounded to Q8_0, as the MTP block's; HY4_DFLY_BF16=1 keeps BF16)
         struct Unround {
             ~Unround() { t_round_bf16 = false; }
         } unround;
         df.L.resize((size_t) df.n);
         for (int i = 0; i < df.n; ++i) {
             Layer& l = df.L[(size_t) i];
+            const Layer& tl = tp > 1 ? TL[0][(size_t) df.tgt[(size_t) i]] : L[(size_t) df.tgt[(size_t) i]];
             const std::string p = top + std::to_string(i) + ".", a = p + "self_attn.";
             l.il = g.n_layer + 1 + i;
             l.gpu = head_gpu;
             l.H = df.H;
             l.ext = l.dense = true;
-            l.base = L[(size_t) df.tgt[(size_t) i]].base;   // (its trunk layer's RoPE: its rows sit in that cache)
-            l.kv = L[(size_t) df.tgt[(size_t) i]].kv;
+            l.base = tl.base;   // (its trunk layer's RoPE: its rows sit in that cache)
+            if (df.tp_shadow) {
+                if (!hg.alloc(l.kv, (size_t) o.max_ctx * kv_rb() / 2, err)) return false;
+            } else {
+                l.kv = tl.kv;
+            }
             l.ring = 0;
             if (!f32(hg, p + "input_layernorm.weight", l.attn_norm, err, E) ||
                 !f32(hg, p + "post_attention_layernorm.weight", l.ffn_norm, err, E) ||
@@ -9711,7 +9768,7 @@ struct Model::Impl {
                 return false;
             }
             const uint8_t* src = pk.data(*t);
-            const bool bf = type == kBF16;
+            const bool bf = type == kBF16 && !keep_bf16;
             const size_t vld = bf ? row_bytes(8, KL) : ld;
             std::vector<uint8_t> hv((size_t) df.H * vm * vld), hk((size_t) df.H * KL * row_bytes(8, nope));
             std::vector<float> kf((size_t) nope * KL), tf((size_t) df.H * KL * nope);
@@ -9731,7 +9788,7 @@ struct Model::Impl {
             l.v_b.w = dv, l.v_b.type = bf ? 8 : type, l.v_b.k = KL, l.v_b.n = vm, l.v_b.batch = df.H, l.v_b.ld = vld;
             l.k_b.w = dk, l.k_b.type = 8, l.k_b.k = nope, l.k_b.n = KL, l.k_b.batch = df.H, l.k_b.ld = row_bytes(8, nope);
             for (const Mat* m : {&l.q_a, &l.q_b, &l.kv_a, &l.v_b, &l.wo, &l.gate, &l.ffn_gate, &l.ffn_up, &l.ffn_down})
-                if (!iq::mv_supported(m->type)) {
+                if (m->type != kBF16 && !iq::mv_supported(m->type)) {
                     err = p + ": a matrix type the drafter's kernels do not take (ggml's block types, or BF16)";
                     return false;
                 }
@@ -9739,34 +9796,72 @@ struct Model::Impl {
         if (!f32(hg, top + "mtp_fusion.enorm.weight", df.enorm, err, E) ||
             !f32(hg, top + "mtp_fusion.hnorm.weight", df.hnorm, err, E) ||
             !f32(hg, top + "mtp_fusion.gate", df.fgate, err, E) ||
+            (df.fuse012 && (!f32(hg, top + "mtp_fusion.gate1", df.fgate1, err, E) ||
+                            !f32(hg, top + "mtp_fusion.gate2", df.fgate2, err, E))) ||
             !f32(hg, top + "final_norm.weight", df.fin_norm, err, E) ||
-            !f32(hg, top + "hidden_correction.hidden_norm.weight", df.c_hnorm, err, E) ||
-            !f32(hg, top + "hidden_correction.embed_norm.weight", df.c_enorm, err, E) ||
-            !mat(hg, top + "mtp_fusion.eh_proj.weight", df.eh_proj, err, 2 * E, E) ||
-            !mat(hg, top + "hidden_correction.gate_proj.weight", df.c_gate, err, 2 * E) ||
-            !mat(hg, top + "hidden_correction.up_proj.weight", df.c_up, err, 2 * E, df.c_gate.n) ||
-            !mat(hg, top + "hidden_correction.down_proj.weight", df.c_down, err, df.c_gate.n, E))
+            !mat(hg, top + "mtp_fusion.eh_proj.weight", df.eh_proj, err, 2 * E, E))
             return false;
+        if (df.lc) {
+            if (!f32(hg, top + "logit_correction.hidden_norm.weight", df.c_hnorm, err, E) ||
+                !f32(hg, top + "logit_correction.embed_norm.weight", df.c_enorm, err, E) ||
+                !mat(hg, top + "logit_correction.gate_proj.weight", df.c_gate, err, 2 * E) ||
+                !mat(hg, top + "logit_correction.up_proj.weight", df.c_up, err, 2 * E, df.c_gate.n) ||
+                !mat(hg, top + "logit_correction.down_proj.weight", df.c_down, err, df.c_gate.n, df.lc_rank) ||
+                !mat(hg, top + "logit_correction.out_proj.weight", df.c_out, err, df.lc_rank, g.n_vocab))
+                return false;
+            if (df.lc_slots > 0) {
+                const Tensor* st = need(top + "logit_correction.slot_scale", err);
+                if (!st || st->type != "F32" || (int) (st->bytes / 4) != df.lc_slots) {
+                    err = top + "logit_correction.slot_scale: F32[" + std::to_string(df.lc_slots) + "] expected";
+                    return false;
+                }
+                df.slot_scale.resize((size_t) df.lc_slots);
+                std::memcpy(df.slot_scale.data(), pk.data(*st), (size_t) df.lc_slots * sizeof(float));
+            }
+        } else {
+            if (!f32(hg, top + "hidden_correction.hidden_norm.weight", df.c_hnorm, err, E) ||
+                !f32(hg, top + "hidden_correction.embed_norm.weight", df.c_enorm, err, E) ||
+                !mat(hg, top + "hidden_correction.gate_proj.weight", df.c_gate, err, 2 * E) ||
+                !mat(hg, top + "hidden_correction.up_proj.weight", df.c_up, err, 2 * E, df.c_gate.n) ||
+                !mat(hg, top + "hidden_correction.down_proj.weight", df.c_down, err, df.c_gate.n, E))
+                return false;
+        }
         const int ci = df.c_gate.n;
-        if (ci % 32 || (size_t) ci > qk || !iq::mv_supported(df.eh_proj.type) || !iq::mv_supported(df.c_gate.type) ||
-            !iq::mv_supported(df.c_up.type) || !iq::mv_supported(df.c_down.type)) {
+        auto mv_ok = [](int ty) { return ty == kBF16 || iq::mv_supported(ty); };
+        if (ci % 32 || (size_t) ci > qk || !mv_ok(df.eh_proj.type) || !mv_ok(df.c_gate.type) ||
+            !mv_ok(df.c_up.type) || !mv_ok(df.c_down.type) || (df.lc && !mv_ok(df.c_out.type))) {
             err = "--dfly2: the drafter's fusion / correction matrices are not ones maya-hy4 runs";
             return false;
         }
-        // the drafts' head: as the MTP block's (the model's BF16 head rounded to Q4_K; HY4_DRAFT_HEAD=q8: Q8_0)
-        const char* dh = std::getenv("HY4_DRAFT_HEAD");
-        if (out.type == kBF16 && !(dh && std::string(dh) == "q8")) {
-            if (!draft_head_q4k(hg, err)) return false;
-        } else if (out.type == kBF16) {
-            if (!mat(hg, "output.weight", out_draft, err, g.n_embd, g.n_vocab)) return false;
+        if (df.own_lm_head) {
+            if (!mat(hg, top + "lm_head.weight", df.lm_head, err, E, g.n_vocab)) return false;
+            if (!mv_ok(df.lm_head.type)) {
+                err = "--dfly2: lm_head.weight type is not supported";
+                return false;
+            }
+        } else {
+            // the drafts' head: as the MTP block's (the model's BF16 head rounded to Q4_K; HY4_DRAFT_HEAD=q8: Q8_0)
+            const char* dh = std::getenv("HY4_DRAFT_HEAD");
+            if (out.type == kBF16 && !(dh && std::string(dh) == "q8")) {
+                if (!draft_head_q4k(hg, err)) return false;
+            } else if (out.type == kBF16) {
+                if (!mat(hg, "output.weight", out_draft, err, g.n_embd, g.n_vocab)) return false;
+            }
+            if (!out_draft) out_draft = out;
         }
-        if (!out_draft) out_draft = out;
+        if (df.conf_head) {
+            const int conf_in = E + (df.conf_with_lc && df.lc ? df.lc_rank : 0);
+            if (!f32(hg, top + "confidence_head.proj.weight", df.conf_w, err, conf_in) ||
+                !f32(hg, top + "confidence_head.proj.bias", df.conf_b, err, 1))
+                return false;
+        }
         df.ldk = (int) maxk + W;
         const size_t e = (size_t) E, w = (size_t) W;
         if (!hg.alloc(df.x, w * e, err) || !hg.alloc(df.e0, e, err) || !hg.alloc(df.in, 2 * e, err) ||
             !hg.alloc(df.t, e, err) || !hg.alloc(df.h, w * e, err) || !hg.alloc(df.cg, 2 * (size_t) ci, err) ||
             !hg.alloc(df.ch, (size_t) ci, err) || !hg.alloc(df.gu, w * 2 * df.ff, err) ||
-            !hg.alloc(df.hd, w * df.ff, err) || !hg.alloc(df.top, 2, err) ||
+            !hg.alloc(df.hd, w * df.ff, err) || !hg.alloc(df.top, 3, err) ||
+            (df.lc && (!hg.alloc(df.lc_low, (size_t) df.lc_rank, err) || !hg.alloc(df.lc_delta, (size_t) g.n_vocab, err))) ||
             !hg.alloc(df.snap, (size_t) df.n * w * maxk, err) || !hg.alloc(df.snap_nk, (size_t) df.n * w, err) ||
             !hg.alloc(df.keys, (size_t) df.n * w * df.ldk, err) || !hg.alloc(df.nk, (size_t) df.n * w, err))
             return false;
@@ -9774,12 +9869,22 @@ struct Model::Impl {
             !hg.alloc(df.ws, k::attn_ws_floats(W, df.H, KL, df.ldk), err))
             return false;
         CK(cudaMallocHost(&df.h_emb, sizeof(float) * w * e));
+        if (df.tp_shadow) {
+            CK(cudaMallocHost(&df.h_kv, (size_t) df.n * (size_t) Tc * kv_rb()));
+            CK(cudaMallocHost(&df.h_snap, sizeof(int) * (size_t) df.n * w * maxk));
+            CK(cudaMallocHost(&df.h_snap_nk, sizeof(int) * (size_t) df.n * w));
+            CK(cudaSetDevice(G[(size_t) mem[0]].dev));
+            CK(cudaEventCreateWithFlags(&df.ev_tp, cudaEventDisableTiming));
+            CK(cudaSetDevice(hg.dev));
+        }
         df.vram = hg.used - used0;
         df.on = true;
-        char buf[240];
-        std::snprintf(buf, sizeof buf, "INFO the DFly2 drafter (drafts): %d layers over the caches of the trunk's layers %s, "
-                      "%.2f GB on GPU %d (up to %d tokens a pass)", df.n, pk.str("dfly_targets").c_str(),
-                      (double) df.vram / 1e9, hg.dev, W - 1);
+        char buf[320];
+        std::snprintf(buf, sizeof buf, "INFO the DFly%s drafter (drafts): %d layers over the caches of the trunk's "
+                      "layers %s%s, %.2f GB on GPU %d (up to %d tokens a pass%s)",
+                      df.lc || df.fuse012 ? "2.1" : "2", df.n, pk.str("dfly_targets").c_str(),
+                      df.tp_shadow ? " (TP shadow KV)" : "", (double) df.vram / 1e9, hg.dev, max_tok,
+                      keep_bf16 ? ", BF16" : "");
         info.push_back(buf);
         return true;
     }
@@ -9816,18 +9921,23 @@ struct Model::Impl {
         dfly_file(name, h.data(), h.size() * 2, false, hg.s);
     }
     // Up to n drafts after `tok` at position pos (the caches hold every position before it, the picks kept are those
-    // of the window that held pos - 1): one pass over the query block [tok, mask x n] at pos .. pos + n, then each
-    // draft from its row's state, corrected by the token before it; stops after a draft below `floor`.  The block's
-    // latent rows go into the trunk layers' caches at pos .. pos + n: the trunk rewrites a position's row before it
-    // reads it, so they are never read by it.
+    // of the window that held pos - 1): one pass over the query block [tok, mask x (T - 1)] at pos .. pos + T - 1
+    // (T = n when sample_from_anchor, else n + 1), then each draft from its row's state, corrected by the token before
+    // it (hidden correction for DFly2, low-rank logit correction for DFly2.1); stops after a draft below `floor`.
     std::vector<int> df_pk, df_hk, df_hn;
     bool dfly_draft(int tok, int64_t pos, int n, float floor, std::vector<int>& d, std::vector<float>& conf,
                     std::string& err) {
         d.clear();
         conf.clear();
         if (!df.on || n <= 0 || pos < 1) return true;
-        n = std::min(n, W - 1);
-        if (pos + n >= o.max_ctx) n = (int) std::max<int64_t>(0, o.max_ctx - pos - 1);
+        int nmax = df.sample_from_anchor ? W : W - 1;
+        if (df.lc && df.lc_slots > 0) nmax = std::min(nmax, df.lc_slots);
+        n = std::min(n, nmax);
+        if (df.sample_from_anchor) {
+            if (pos + n > o.max_ctx) n = (int) std::max<int64_t>(0, o.max_ctx - pos);
+        } else {
+            if (pos + n >= o.max_ctx) n = (int) std::max<int64_t>(0, o.max_ctx - pos - 1);
+        }
         const int64_t row = pos - 1 - df.snap_p0;
         if (n <= 0 || df.snap_p0 < 0 || row < 0 || row >= df.snap_T) return true;   // (no picks of pos - 1: no drafts)
         if (tok < 0 || tok >= g.n_vocab) {
@@ -9837,7 +9947,8 @@ struct Model::Impl {
         Gpu& hg = G[(size_t) head_gpu];
         CK(cudaSetDevice(hg.dev));
         cudaStream_t s = hg.s;
-        const int E = g.n_embd, T = n + 1, maxk = g.ix_top_k + g.ix_kpool, ci = df.c_gate.n;
+        const int E = g.n_embd, T = df.sample_from_anchor ? n : n + 1, maxk = g.ix_top_k + g.ix_kpool, ci = df.c_gate.n;
+        const int slot0 = df.sample_from_anchor ? 0 : 1;
         const size_t rb = sizeof(float) * (size_t) E;
         const bool dmp = dfly_dump != nullptr && df.rounds == (std::getenv("HY4_DFLY_DUMP_ROUND") ? std::atoll(std::getenv("HY4_DFLY_DUMP_ROUND")) : 0);
         ++df.rounds;
@@ -9868,21 +9979,27 @@ struct Model::Impl {
         }
         // the block: the token's embedding, then the mask's
         tok_row(tok_type, tok_embd + (size_t) tok * tok_ld, E, df.h_emb);
-        tok_row(tok_type, tok_embd + (size_t) df.mask * tok_ld, E, df.h_emb + E);
-        for (int t = 2; t < T; ++t) std::memcpy(df.h_emb + (size_t) t * E, df.h_emb + E, rb);
+        if (T > 1) {
+            tok_row(tok_type, tok_embd + (size_t) df.mask * tok_ld, E, df.h_emb + E);
+            for (int t = 2; t < T; ++t) std::memcpy(df.h_emb + (size_t) t * E, df.h_emb + E, rb);
+        }
         CK(cudaMemcpyAsync(df.x, df.h_emb, rb * T, cudaMemcpyHostToDevice, s));
         CK(cudaMemcpyAsync(df.e0, df.x, rb, cudaMemcpyDeviceToDevice, s));
         for (int t = 0; t < T; ++t) h_pos[t] = (int) (pos + t);
         CK(cudaMemcpyAsync(hg.pos, h_pos, sizeof(int) * T, cudaMemcpyHostToDevice, s));
-        // the trunk's state at pos - 1 into the first row
+        // the trunk's state at pos - 1 into the first row (and rows 1..2 under fuse012)
         const float* hl = hring + (size_t) ((pos - 1) % ring) * E;
         k::rmsnorm(df.x, E, 1, E, df.enorm, g.eps, df.in, 2 * (size_t) E, s);
         k::rmsnorm(hl, E, 1, E, df.hnorm, g.eps, df.in + E, 2 * (size_t) E, s);
         bool ok = mm(hg, df.eh_proj, df.in, 2 * (size_t) E, 1, df.t, E);
         k::addmul(df.x, df.t, df.fgate, (size_t) E, s);
+        if (df.fuse012) {
+            if (T > 1) k::addmul(df.x + (size_t) E, df.t, df.fgate1, (size_t) E, s);
+            if (T > 2) k::addmul(df.x + 2 * (size_t) E, df.t, df.fgate2, (size_t) E, s);
+        }
         if (dmp) {
             dfly_file("h_last.f32", hl, rb, true, s);
-            dfly_file("emb.f32", df.h_emb, rb * 2, false, s);
+            dfly_file("emb.f32", df.h_emb, rb * std::min(T, 2), false, s);
             dfly_file("x0.f32", df.x, rb * T, true, s);
         }
         std::swap(hg.gu, df.gu);   // (the FFN's width is the drafter's own)
@@ -9918,41 +10035,104 @@ struct Model::Impl {
         }
         k::rmsnorm(df.x, E, T, E, df.fin_norm, g.eps, df.h, E, s);
         if (dmp) dfly_file("h.f32", df.h, rb * T, true, s);
-        // each draft: its row's state corrected by the token before it, then the head
-        for (int i = 0; i < n; ++i) {
-            const float* hrow = df.h + (size_t) (i + 1) * E;
-            const float* prev = df.e0;
-            if (i > 0) {
-                tok_row(tok_type, tok_embd + (size_t) d.back() * tok_ld, E, df.h_emb);
-                CK(cudaMemcpyAsync(df.t, df.h_emb, rb, cudaMemcpyHostToDevice, s));
-                prev = df.t;
-            }
-            k::rmsnorm(hrow, E, 1, E, df.c_hnorm, g.eps, df.in, 2 * (size_t) E, s);
-            k::rmsnorm(prev, E, 1, E, df.c_enorm, g.eps, df.in + E, 2 * (size_t) E, s);
-            ok = mm_multi(hg, {{&df.c_gate, df.cg, (size_t) ci}, {&df.c_up, df.cg + ci, (size_t) ci}}, df.in, 2 * (size_t) E, 1);
-            k::swiglu(df.cg, df.cg + ci, (size_t) ci, 1, ci, df.ch, (size_t) ci, s);
-            ok = ok && mm(hg, df.c_down, df.ch, (size_t) ci, 1, df.t, E);
-            k::add(df.t, hrow, (size_t) E, s);
-            ok = ok && mm(hg, out_draft, df.t, E, 1, hg.logits, g.n_vocab);
+        const Mat& head_m = df.own_lm_head ? df.lm_head : out_draft;
+        if (df.lc) {
+            // DFly2.1: batch base_logits for all n slots in one pass over the LM head, then sequentially add each
+            // slot's low-rank logit correction using the previous drafted token's embedding.
+            ok = mm(hg, head_m, df.h + (size_t) slot0 * E, E, n, hg.logits, g.n_vocab);
             if (!ok) {
-                err = "the DFly2 drafter's correction / head: a GEMV the kernels do not take";
+                err = "the DFly2.1 drafter's head: a GEMV the kernels do not take";
                 return false;
             }
-            k::top1(hg.logits, g.n_vocab, df.top, s);
-            float r[2];
-            CK(cudaMemcpyAsync(r, df.top, sizeof r, cudaMemcpyDeviceToHost, s));
-            CK(cudaStreamSynchronize(s));
-            if (dmp) dfly_file("hc_" + std::to_string(i) + ".f32", df.t, rb, true, s);
-            int id;
-            std::memcpy(&id, &r[0], 4);
-            if (!draft_id_ok(id)) break;
-            d.push_back(id);
-            conf.push_back(r[1]);
-            if (r[1] < floor) break;
+            for (int i = 0; i < n; ++i) {
+                const float* hrow = df.h + (size_t) (slot0 + i) * E;
+                const float* prev = df.e0;
+                if (i > 0) {
+                    tok_row(tok_type, tok_embd + (size_t) d.back() * tok_ld, E, df.h_emb);
+                    CK(cudaMemcpyAsync(df.t, df.h_emb, rb, cudaMemcpyHostToDevice, s));
+                    prev = df.t;
+                }
+                k::rmsnorm(hrow, E, 1, E, df.c_hnorm, g.eps, df.in, 2 * (size_t) E, s);
+                k::rmsnorm(prev, E, 1, E, df.c_enorm, g.eps, df.in + E, 2 * (size_t) E, s);
+                ok = mm_multi(hg, {{&df.c_gate, df.cg, (size_t) ci}, {&df.c_up, df.cg + ci, (size_t) ci}}, df.in,
+                              2 * (size_t) E, 1);
+                k::swiglu(df.cg, df.cg + ci, (size_t) ci, 1, ci, df.ch, (size_t) ci, s);
+                const float ss = i < (int) df.slot_scale.size() ? df.slot_scale[(size_t) i] : 1.0f;
+                ok = ok && mm(hg, df.c_down, df.ch, (size_t) ci, 1, df.lc_low, (size_t) df.lc_rank, ss);
+                ok = ok && mm(hg, df.c_out, df.lc_low, (size_t) df.lc_rank, 1, df.lc_delta, g.n_vocab);
+                if (!ok) {
+                    err = "the DFly2.1 drafter's logit correction: a GEMV the kernels do not take";
+                    return false;
+                }
+                float* row_logits = hg.logits + (size_t) i * g.n_vocab;
+                k::add(row_logits, df.lc_delta, (size_t) g.n_vocab, s);
+                k::top1(row_logits, g.n_vocab, df.top, s);
+                if (df.conf_head)
+                    k::dfly_conf_prob(hrow, E, df.conf_with_lc ? df.lc_low : nullptr,
+                                      df.conf_with_lc ? df.lc_rank : 0, df.conf_w, df.conf_b, df.top + 2, s);
+                float r[3] = {};
+                CK(cudaMemcpyAsync(r, df.top, sizeof(float) * (df.conf_head ? 3 : 2), cudaMemcpyDeviceToHost, s));
+                CK(cudaStreamSynchronize(s));
+                if (dmp) {
+                    dfly_file("lc_low_" + std::to_string(i) + ".f32", df.lc_low,
+                              sizeof(float) * (size_t) df.lc_rank, true, s);
+                    dfly_file("logits_" + std::to_string(i) + ".f32", row_logits,
+                              sizeof(float) * (size_t) g.n_vocab, true, s);
+                }
+                int id;
+                std::memcpy(&id, &r[0], 4);
+                const float p = df.conf_head ? r[2] : r[1];
+                if (!draft_id_ok(id)) break;
+                d.push_back(id);
+                conf.push_back(p);
+                if (p < floor) break;
+            }
+        } else {
+            // DFly2.0: each draft's hidden state corrected by the token before it, then the head
+            for (int i = 0; i < n; ++i) {
+                const float* hrow = df.h + (size_t) (slot0 + i) * E;
+                const float* prev = df.e0;
+                if (i > 0) {
+                    tok_row(tok_type, tok_embd + (size_t) d.back() * tok_ld, E, df.h_emb);
+                    CK(cudaMemcpyAsync(df.t, df.h_emb, rb, cudaMemcpyHostToDevice, s));
+                    prev = df.t;
+                }
+                k::rmsnorm(hrow, E, 1, E, df.c_hnorm, g.eps, df.in, 2 * (size_t) E, s);
+                k::rmsnorm(prev, E, 1, E, df.c_enorm, g.eps, df.in + E, 2 * (size_t) E, s);
+                ok = mm_multi(hg, {{&df.c_gate, df.cg, (size_t) ci}, {&df.c_up, df.cg + ci, (size_t) ci}}, df.in,
+                              2 * (size_t) E, 1);
+                k::swiglu(df.cg, df.cg + ci, (size_t) ci, 1, ci, df.ch, (size_t) ci, s);
+                ok = ok && mm(hg, df.c_down, df.ch, (size_t) ci, 1, df.t, E);
+                k::add(df.t, hrow, (size_t) E, s);
+                ok = ok && mm(hg, head_m, df.t, E, 1, hg.logits, g.n_vocab);
+                if (!ok) {
+                    err = "the DFly2 drafter's correction / head: a GEMV the kernels do not take";
+                    return false;
+                }
+                k::top1(hg.logits, g.n_vocab, df.top, s);
+                if (df.conf_head) k::dfly_conf_prob(df.t, E, nullptr, 0, df.conf_w, df.conf_b, df.top + 2, s);
+                float r[3] = {};
+                CK(cudaMemcpyAsync(r, df.top, sizeof(float) * (df.conf_head ? 3 : 2), cudaMemcpyDeviceToHost, s));
+                CK(cudaStreamSynchronize(s));
+                if (dmp) dfly_file("hc_" + std::to_string(i) + ".f32", df.t, rb, true, s);
+                int id;
+                std::memcpy(&id, &r[0], 4);
+                const float p = df.conf_head ? r[2] : r[1];
+                if (!draft_id_ok(id)) break;
+                d.push_back(id);
+                conf.push_back(p);
+                if (p < floor) break;
+            }
         }
         if (dmp) {
             std::string m = "tok " + std::to_string(tok) + "\npos " + std::to_string(pos) + "\nn " + std::to_string(n) +
-                            "\nq8 " + std::to_string(kv_q8 ? 1 : 0) + "\nmask " + std::to_string(df.mask) + "\ndrafts";
+                            "\nT " + std::to_string(T) + "\nq8 " + std::to_string(kv_q8 ? 1 : 0) +
+                            "\nmask " + std::to_string(df.mask) +
+                            "\nfuse012 " + std::to_string(df.fuse012 ? 1 : 0) +
+                            "\nlc " + std::to_string(df.lc ? 1 : 0) +
+                            "\nsample_from_anchor " + std::to_string(df.sample_from_anchor ? 1 : 0) +
+                            "\nown_lm_head " + std::to_string(df.own_lm_head ? 1 : 0) +
+                            "\nconf_head " + std::to_string(df.conf_head ? 1 : 0) + "\ndrafts";
             for (int x : d) m += " " + std::to_string(x);
             m += "\nconf";
             for (float x : conf) m += " " + std::to_string(x);
@@ -11798,6 +11978,7 @@ struct Model::Impl {
             mark(m, gp, l.il, 6);
         }
         // (member 0: the final state to the head's GPU before its own rows of the head - that GPU's part starts sooner)
+        if (m == 0 && df.on && df.tp_shadow) CK(cudaEventRecord(df.ev_tp, gp.s));
         if (m == 0 && !head_member()) k::publish(gp.x, tp_xo, nx, tp_cnt[0], tp_fx, xv, gp.s);
         if (head_tp && want > 0 && !member_head(m, gp, T, want, logits_out, xv, err)) return false;
         if (m != 0) return true;
@@ -12074,6 +12255,24 @@ struct Model::Impl {
             if (!head_tail(ids, T, p0, want, logits_out, err)) ok = false;
         }
         crew->wait();
+        if (ok && df.on && df.tp_shadow) {
+            Gpu& hg = G[(size_t) head_gpu];
+            CK(cudaSetDevice(hg.dev));
+            CK(cudaStreamWaitEvent(hg.s, df.ev_tp, 0));
+            const size_t rb = kv_rb(), maxk = (size_t) g.ix_top_k + g.ix_kpool;
+            for (int i = 0; i < df.n; ++i) {
+                CK(cudaMemcpyAsync((uint8_t*) df.L[(size_t) i].kv + (size_t) p0 * rb,
+                                   df.h_kv + (size_t) i * (size_t) Tc * rb, (size_t) T * rb,
+                                   cudaMemcpyHostToDevice, hg.s));
+                if (df.tp_snap_nr > 0) {
+                    CK(cudaMemcpyAsync(df.snap + (size_t) i * W * maxk, df.h_snap + (size_t) i * W * maxk,
+                                       sizeof(int) * (size_t) df.tp_snap_nr * maxk, cudaMemcpyHostToDevice, hg.s));
+                    CK(cudaMemcpyAsync(df.snap_nk + (size_t) i * W, df.h_snap_nk + (size_t) i * W,
+                                       sizeof(int) * (size_t) df.tp_snap_nr, cudaMemcpyHostToDevice, hg.s));
+                }
+            }
+            df.tp_snap_nr = 0;
+        }
         const double tl1 = tp_prof ? now_s() : 0.0;
         if (ok && head_tp && want > 0) {   // (every member's rows of the logits in the caller's buffer)
             const double t0 = now_s();
@@ -12944,10 +13143,15 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
     };
     for (int il = 0; il < I.g.n_layer && ok; ++il) {
         std::vector<Layer*> copies;
-        if (I.tp > 1)
+        if (I.tp > 1) {
             for (auto& tl : I.TL) copies.push_back(&tl[(size_t) il]);
-        else
+            if (I.df.on && I.df.tp_shadow) {
+                const int dsl = I.df.slot(il);
+                if (dsl >= 0) copies.push_back(&I.df.L[(size_t) dsl]);
+            }
+        } else {
             copies.push_back(&I.L[(size_t) il]);
+        }
         layer(copies);
     }
     if (I.M.mtp && ok) layer({&I.M});

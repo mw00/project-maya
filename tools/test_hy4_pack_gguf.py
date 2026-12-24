@@ -731,10 +731,51 @@ class DrafterFileTest(unittest.TestCase):
         for over, words in (({"embedding_length": (4, 2 * D)}, "not this model's drafter"),
                             ({"attention.kv_lora_rank": (4, 32)}, "not this model's drafter"),
                             ({"mask_token_id": (4, 100000)}, "mask token 100000"),
-                            ({"mtp_fusion": (8, "all")}, "slot0 fusion"),
-                            ({"hidden_correction": (7, False)}, "slot0 fusion")):
+                            ({"mtp_fusion": (8, "all")}, "slot0 or fuse012"),
+                            ({"hidden_correction": (7, False)}, "slot0 or fuse012")):
             drafter(self.root / self.NAME, kv_over=over)
             self.refused(words)
+
+    def test_dfly21_drafter(self):
+        """DFly2.1: fuse012 + logit_correction (Q4_0) + sample_from_anchor + own lm_head + confidence_head."""
+        p = "model.dfly_layers."
+        v = len(byte_alphabet()) + len(SPECIAL) + 1
+        kv = {"general.architecture": (8, DFLY), "general.type": (8, "drafter"),
+              f"{DFLY}.block_count": (4, 2), f"{DFLY}.embedding_length": (4, D),
+              f"{DFLY}.attention.head_count": (4, DH), f"{DFLY}.attention.q_lora_rank": (4, 128),
+              f"{DFLY}.attention.kv_lora_rank": (4, 64), f"{DFLY}.target_kv_layers": (9, (5, [0, 2])),
+              f"{DFLY}.target_index_layers": (9, (5, [0, 2])), f"{DFLY}.mask_token_id": (4, MASK),
+              f"{DFLY}.num_speculative_tokens": (4, 7), f"{DFLY}.mtp_fusion": (8, "fuse012"),
+              f"{DFLY}.hidden_correction": (7, False), f"{DFLY}.logit_correction": (7, True),
+              f"{DFLY}.sample_from_anchor": (7, True), f"{DFLY}.has_own_lm_head": (7, True),
+              f"{DFLY}.confidence_head": (7, True), f"{DFLY}.confidence_head_with_lc": (7, True)}
+        ts = []
+        for i in range(2):
+            q = f"{p}{i}.self_attn."
+            ts += [(q + "q_a_proj.weight", 30, [D, 128]), (q + "q_b_proj.weight", 30, [128, DH * 96]),
+                   (q + "kv_a_proj_with_mqa.weight", 30, [D, 96]), (q + "kv_b_proj.weight", 30, [64, DH * 128]),
+                   (q + "linear_gate.weight", 30, [D, DH * 64]), (q + "o_proj.weight", 30, [DH * 64, D]),
+                   (q + "learnable_sink_param", 0, [DH]), (f"{p}{i}.mlp.up_proj.weight", 30, [D, DFF])]
+        ts += [(p + "mtp_fusion.eh_proj.weight", 30, [2 * D, D]), (p + "mtp_fusion.gate", 0, [D]),
+               (p + "mtp_fusion.gate1", 0, [D]), (p + "mtp_fusion.gate2", 0, [D]), (p + "final_norm.weight", 0, [D]),
+               (p + "logit_correction.hidden_norm.weight", 0, [D]), (p + "logit_correction.embed_norm.weight", 0, [D]),
+               (p + "logit_correction.gate_proj.weight", 2, [2 * D, D]),
+               (p + "logit_correction.up_proj.weight", 2, [2 * D, D]),
+               (p + "logit_correction.down_proj.weight", 2, [D, 64]),
+               (p + "logit_correction.out_proj.weight", 2, [64, v]),
+               (p + "logit_correction.slot_scale", 0, [7]),
+               (p + "lm_head.weight", 30, [D, v]),
+               (p + "confidence_head.proj.weight", 0, [D + 64, 1]),
+               (p + "confidence_head.proj.bias", 0, [1])]
+        gguf(self.root / "Hy41-drafter.dfly2", kv, ts)
+        r = pack(self.root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        geo, _, t = self.read()
+        self.assertEqual((geo["dfly_fusion"], geo["dfly_lc"], geo["dfly_lc_rank"], geo["dfly_lc_slots"],
+                          geo["dfly_sample_from_anchor"], geo["dfly_own_lm_head"], geo["dfly_conf_head"],
+                          geo["dfly_conf_with_lc"], geo["dfly_tokens"]),
+                         ("fuse012", "1", "64", "7", "1", "1", "1", "1", "7"))
+        self.assertEqual(t[p + "logit_correction.out_proj.weight"][0], "Q4_0")
 
     def test_tensor_shapes(self):
         for over, words in (({"1.self_attn.q_b_proj.weight": [128, DH * 96 + 32]}, "expected"),
