@@ -20,10 +20,10 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 56 flags here, 54 in the plan.
 - hy4: 59 flags here, 48 in the plan.
 - distinct flags: 270 here, 264 in the plan.
-- docs/SETTINGS.md: 935 rows of its setting tables name a setting (ds4 281, hy4 146, ik2 85, ling 1, maya 241, mm3 45, shared 136); 1 more names none and is not an item (`Models page: Refusal ablation`). 826 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (826).
+- docs/SETTINGS.md: 937 rows of its setting tables name a setting (ds4 281, hy4 146, ik2 85, ling 1, maya 241, mm3 45, shared 138); 1 more names none and is not an item (`Models page: Refusal ablation`). 828 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (828).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 179, serve/server.py 21, serve/models.py 60.
 
-Rows: 131 (done 32, partial 23, planned 35, open 2, n/a 39).
+Rows: 132 (done 32, partial 23, planned 35, open 2, n/a 40).
 
 ## 2. The rows
 
@@ -115,6 +115,7 @@ Rows: 131 (done 32, partial 23, planned 35, open 2, n/a 39).
 | `nc-ssd-prefill` | NemoChonk Nano SSD-tier prefill acceleration (MAYA_NC_SSD_THREADS, MAYA_NC_SSD_HOST_MOE, MAYA_NC_SSD_PREFETCH) | - | n/a: maya-nemochonk's own SSD-tier expert staging and opt-in prefill acceleration | - | - | - | - | - | - | - |
 | `nc-startup` | NemoChonk Nano's faster start: per-GPU upload threads, prefault, background unmap, states while idle, slot check at take-back | - | n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning | - | - | - | - | - | - | - |
 | `nc-think-off` | NemoChonk Nano's opt-in thinking-off prefill for Mistral 5 Nano (MAYA_NC_THINK_OFF) | - | n/a: server-side opt-in for Mistral 5 Nano's chat template (which has no off level); maya-qwen4moe's template has native enable_thinking=false | - | - | - | - | - | - | - |
+| `nc-tp-cpu` | NemoChonk multi-dGPU tensor parallel with whole VRAM experts and NUMA CPU-RAM overflow (MAYA_NC_TP_CPU) | - | n/a: maya-nemochonk's own opt-in multi-dGPU TP + CPU offload path | - | - | - | - | - | - | - |
 | `nc-tp-idx0` | NemoChonk Nano's TP sparse index on GPU 0 only, selections broadcast over P2P (MAYA_NC_TP_IDX0) | - | n/a: maya-nemochonk's own sparse indexer under tensor parallel (a CUDA-only opt-in) | - | - | - | - | - | - | - |
 | `nc-vision-gpu` | NemoChonk Nano's vision tower GPU choice and picture cache budget (MAYA_NC_VISION_GPU, MAYA_NC_VISION_CACHE_MIB) | - | n/a: maya-nemochonk's own on-demand vision tower and host picture cache | - | - | - | - | - | - | - |
 | `numa` | NUMA placement of the CPU lane and its memory | maya, ds4, ik2 | partial: the OS layer reads the host's NUMA nodes, CPU groups and affinity and is tested (tests/qwen4moe/test_os.cpp test_numa / test_groups / test_affinity); nothing places the CPU lane or its memory yet - the layer is not linked into the engine: GPU backend (G12), 3A (NUMA placement) | `file:src/qwen4moe/q4_os.h` | `tests/qwen4moe/test_os.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
@@ -746,6 +747,12 @@ NemoChonk Nano's faster start: per-GPU upload threads, prefault, background unma
 NemoChonk Nano's opt-in thinking-off prefill for Mistral 5 Nano (MAYA_NC_THINK_OFF)
 
 - docs/SETTINGS.md: 1 row: `MAYA_NC_THINK_OFF`
+
+### nc-tp-cpu
+
+NemoChonk multi-dGPU tensor parallel with whole VRAM experts and NUMA CPU-RAM overflow (MAYA_NC_TP_CPU)
+
+- docs/SETTINGS.md: 2 rows: `MAYA_NC_TP_CPU`, `MAYA_NC_TP_CPU_ROOM_MIB`
 
 ### nc-tp-idx0
 
@@ -2705,6 +2712,8 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | --- | --- | --- |
 | `--repeatable, MAYA_NC_REPEATABLE` | shared | repeatable |
 | `MAYA_NC_DRAFT_PROG_CONF` | shared | draft-length |
+| `MAYA_NC_TP_CPU` | shared | nc-tp-cpu |
+| `MAYA_NC_TP_CPU_ROOM_MIB` | shared | nc-tp-cpu |
 
 #### NemoChonk Nano: the vision tower's GPU (`MAYA_NC_VISION_GPU`, opt-in)
 
