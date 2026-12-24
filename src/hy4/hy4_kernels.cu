@@ -2731,6 +2731,14 @@ __global__ void engram_rows_kernel(const uint8_t* __restrict__ rows, const float
     const float rr = 1.0f / sqrtf(ss / (float) dim + eps);
     if (i < dim) r[((size_t) t * cols + col) * dim + i] = v * rr * ln[(size_t) col * dim + i] * valid[t];
 }
+__global__ void engram_rows_bf16_kernel(const uint16_t* __restrict__ rows, const float* __restrict__ valid, int cols,
+                                        int dim, const float* __restrict__ ln, float eps, float* __restrict__ r) {
+    const int col = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
+    float v = i < dim ? __uint_as_float((uint32_t) rows[((size_t) t * cols + col) * dim + i] << 16) : 0.0f;
+    const float ss = block_sum(v * v);
+    const float rr = 1.0f / sqrtf(ss / (float) dim + eps);
+    if (i < dim) r[((size_t) t * cols + col) * dim + i] = v * rr * ln[(size_t) col * dim + i] * valid[t];
+}
 __global__ void engram_mix_kernel(float* __restrict__ x, const float* __restrict__ kv, const float* __restrict__ kv_b,
                                   int hc, int E, const float* __restrict__ egate, const float* __restrict__ gamma,
                                   const float* __restrict__ hcs, const float* __restrict__ valid, float eps) {
@@ -3820,10 +3828,15 @@ void dup_rows_q8(const int8_t* q, const float* d, int rows, int k, int8_t* q2, f
     check("dup_rows_q8");
 }
 void engram_rows(const uint8_t* rows, const float* valid, int T, int cols, int dim, const float* lookup_norm, float eps,
-                 float* r, cudaStream_t s, const float* scale) {
+                 float* r, cudaStream_t s, const float* scale, bool bf16) {
     const int th = (dim + 31) / 32 * 32;
-    engram_rows_kernel<<<dim3((unsigned) cols, (unsigned) T), th, 0, s>>>(rows, valid, cols, dim, lookup_norm, eps, r,
-                                                                         scale);
+    if (bf16) {
+        engram_rows_bf16_kernel<<<dim3((unsigned) cols, (unsigned) T), th, 0, s>>>(
+            (const uint16_t*) rows, valid, cols, dim, lookup_norm, eps, r);
+    } else {
+        engram_rows_kernel<<<dim3((unsigned) cols, (unsigned) T), th, 0, s>>>(rows, valid, cols, dim, lookup_norm, eps,
+                                                                              r, scale);
+    }
     check("engram_rows");
 }
 void engram_mix(float* x, const float* kv, const float* kv_b, int T, int hc, int E, const float* egate,

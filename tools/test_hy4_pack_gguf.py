@@ -26,7 +26,7 @@ MTP = HERE / "hy4" / "mtp_gguf.py"
 ARCH = "hy_v4_flash"
 
 # ggml type -> (values a block, bytes a block)
-BLOCK = {0: (1, 4), 8: (32, 34), 12: (256, 144), 30: (1, 2), 43: (1, 1)}
+BLOCK = {0: (1, 4), 2: (32, 18), 8: (32, 34), 12: (256, 144), 30: (1, 2), 43: (1, 1)}
 TAG = ":6124c78e"
 D, NL, ROWS, HD = 256, 3, 64, 32
 SPECIAL = ["<｜hy_start%s｜>" % TAG, "<｜hy_end%s｜>" % TAG, "<think%s>" % TAG, "</think%s>" % TAG,
@@ -200,6 +200,70 @@ class PackTest(unittest.TestCase):
         self.assertEqual(float(geo["engram_eps"]), 0.0078125)
         (self.root / "x.engram-scales.bf16").write_bytes(b"\0" * (2 * ROWS - 2))
         self.assertNotEqual(pack(self.root).returncode, 0)
+
+    def test_q4_0_and_bf16_engram(self):
+        """Q4_0 routed experts and BF16 Engram table (Hy4.1-flash-INT4 lossless GGUF) pack cleanly."""
+        root = pathlib.Path(self.tmp.name) / "hy41"
+        root.mkdir(parents=True, exist_ok=True)
+        # Build a clean single-shard GGUF with Q4_0 (type 2) and BF16 Engram (type 30)
+        tokens = byte_alphabet() + SPECIAL + ["hi"]
+        vocab = len(tokens)
+        types = [1] * 256 + [3] * len(SPECIAL) + [1]
+        a = lambda k: ARCH + "." + k  # noqa: E731
+        kv = {
+            "general.architecture": (8, ARCH), "general.type": (8, "model"),
+            a("block_count"): (4, 3), a("nextn_predict_layers"): (4, 0),
+            a("attention.head_count"): (9, (4, [4, 8, 8])), a("attention.head_count_kv"): (4, 1),
+            a("attention.sliding_window_pattern"): (9, (7, [False, True, True])),
+            a("attention.indexer.types"): (9, (7, [True, False, False])),
+            a("swiglu_clamp_exp"): (9, (6, [10.0, 10.0, 10.0])),
+            a("embedding_length"): (4, D), a("vocab_size"): (4, vocab), a("context_length"): (4, 4096),
+            a("feed_forward_length"): (4, 512), a("leading_dense_block_count"): (4, 1),
+            a("expert_count"): (4, 4), a("expert_used_count"): (4, 2), a("expert_feed_forward_length"): (4, 256),
+            a("expert_shared_count"): (4, 1), a("expert_latent_length"): (4, 128),
+            a("expert_weights_scale"): (6, 4.0), a("expert_weights_norm"): (7, True), a("expert_gating_func"): (4, 2),
+            a("attention.layer_norm_rms_epsilon"): (6, 1e-5),
+            a("attention.q_lora_rank"): (4, 128), a("attention.kv_lora_rank"): (4, 64),
+            a("attention.key_length_mla"): (4, 96), a("attention.value_length_mla"): (4, 64),
+            a("rope.dimension_count"): (4, 32), a("rope.freq_base"): (6, 1e7), a("rope.freq_base_swa"): (6, 1e4),
+            a("attention.sliding_window"): (4, 512),
+            a("attention.indexer.head_count"): (4, 4), a("attention.indexer.key_length"): (4, 128),
+            a("attention.indexer.top_k"): (4, 2048), a("attention.indexer.kpool"): (4, 4),
+            a("attention.indexer.kpool_select_tail"): (7, True),
+            a("hyper_connection.count"): (4, 4), a("hyper_connection.epsilon"): (6, 1e-6),
+            a("hyper_connection.magnitude"): (6, 2.0),
+            a("ple.layers"): (9, (5, [1])), a("ple.ngram_size"): (4, 3), a("ple.heads_per_ngram"): (4, 2),
+            a("embedding_length_per_layer_input"): (4, HD),
+            a("ple.layer_multipliers"): (9, (11, [7, -3, 1 << 40])),
+            a("ple.head_offsets"): (9, (5, [0, 11, 24, 41])), a("ple.head_vocab_sizes"): (9, (5, [11, 13, 17, 19])),
+            a("engram.token_map"): (9, (5, list(range(vocab - 5)))), a("engram.pad_token_id"): (4, 3),
+            "tokenizer.ggml.model": (8, "gpt2"), "tokenizer.ggml.pre": (8, "hy_v4"),
+            "tokenizer.ggml.tokens": (9, (8, tokens)), "tokenizer.ggml.token_type": (9, (5, types)),
+            "tokenizer.ggml.merges": (9, (8, ["h i"])),
+            "tokenizer.ggml.bos_token_id": (4, 256), "tokenizer.ggml.eos_token_id": (4, 257),
+            "tokenizer.chat_template": (8, TEMPLATE),
+        }
+        tensors = [
+            ("token_embd.weight", 30, [D, vocab]),
+            ("output.weight", 0, [D, vocab]),
+            ("output_norm.weight", 0, [D]),
+            ("output_hc_fn.weight", 0, [4 * D, 4]),
+            ("blk.0.attn_q_a.weight", 30, [D, 128]),
+            ("blk.1.attn_q_a.weight", 30, [D, 128]),
+            ("blk.2.attn_q_a.weight", 30, [D, 128]),
+            ("blk.1.ffn_gate_exps.weight", 2, [128, 256, 4]),
+            ("blk.1.ffn_down_exps.weight", 2, [256, 128, 4]),
+            ("per_layer_token_embd.weight", 30, [HD, ROWS]),
+        ]
+        gguf(root / "Hy4.1-flash-INT4.gguf", kv, tensors)
+        r = pack(root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        t = {ln.split()[1]: ln.split()[2:] for ln in (root / "maya-hy4" / "tensors.txt").read_text().splitlines()
+             if ln.startswith("t ")}
+        self.assertEqual(t["blk.1.ffn_gate_exps.weight"][0], "Q4_0")
+        self.assertEqual(int(t["blk.1.ffn_gate_exps.weight"][3]), (128 // 32) * 18 * 256 * 4)
+        self.assertEqual(t["per_layer_token_embd.weight"][0], "BF16")
+        self.assertEqual(int(t["per_layer_token_embd.weight"][3]), HD * ROWS * 2)
 
     def test_geometry_and_tensors(self):
         r = pack(self.root)

@@ -80,10 +80,10 @@ constexpr int W = k::kMaxWin;
 
 int type_id(const std::string& s) {
     static const std::pair<const char*, int> names[] = {
-        {"F32", 0},      {"F16", 1},     {"Q8_0", 8},     {"Q2_K", 10},  {"Q3_K", 11},    {"Q4_K", 12},
-        {"Q5_K", 13},    {"Q6_K", 14},   {"IQ2_XXS", 16}, {"IQ2_XS", 17}, {"IQ3_XXS", 18}, {"IQ1_S", 19},
-        {"IQ4_NL", 20},  {"IQ3_S", 21},  {"IQ2_S", 22},   {"IQ4_XS", 23}, {"IQ1_M", 29},   {"BF16", 30},
-        {"F8_E4M3", 43}};
+        {"F32", 0},      {"F16", 1},     {"Q4_0", 2},     {"Q8_0", 8},     {"Q2_K", 10},  {"Q3_K", 11},
+        {"Q4_K", 12},    {"Q5_K", 13},   {"Q6_K", 14},    {"IQ2_XXS", 16}, {"IQ2_XS", 17}, {"IQ3_XXS", 18},
+        {"IQ1_S", 19},   {"IQ4_NL", 20}, {"IQ3_S", 21},   {"IQ2_S", 22},   {"IQ4_XS", 23}, {"IQ1_M", 29},
+        {"BF16", 30},    {"F8_E4M3", 43}};
     for (const auto& [n, i] : names)
         if (s == n) return i;
     return -1;
@@ -923,7 +923,7 @@ struct Model::Impl {
     // the blocks a unit's slice of layer il's experts holds, and the blocks an expert is (0: not a routed layer)
     int slice_blocks(int il, int& B) const {
         const Tensor* td = pk.get("blk." + std::to_string(il) + ".ffn_down_exps.weight");
-        const int bv = td ? iq::block_values(type_id(td->type)) : 0;
+        const int bv = td ? std::max(iq::block_values(type_id(td->type)), 64) : 0;
         B = bv > 0 ? g.n_ff_exp / bv : 0;
         return B > 0 && U > 0 ? (U >= B ? 1 : (B + U - 1) / U) : 0;
     }
@@ -1002,8 +1002,12 @@ struct Model::Impl {
     const uint8_t* tok_embd = nullptr;   // (host: the file's rows, decoded a token at a time - tok_row)
     int tok_type = -1;
     size_t tok_ld = 0;
-    const uint8_t* eg_table = nullptr;   // (host: the Engram table's F8 rows)
+    const uint8_t* eg_table = nullptr;   // (host: the Engram table's F8 or BF16 rows)
     size_t eg_bytes = 0;
+    size_t eg_elem_bytes() const {
+        const Tensor* tt = pk.get("per_layer_token_embd.weight");
+        return tt && tt->type == "BF16" ? 2 : 1;
+    }
     std::thread eg_populator;            // (its pages mapped in the background)
     int ring = 0;
     int Tc = W;                          // a forward's chunk at most (the prompt path's; W: the token path's alone)
@@ -1613,7 +1617,7 @@ struct Model::Impl {
     }
     // a member's share [f0, f1) of an FFN width ff whose down matrix is of type td: whole blocks, as even as they go
     static void width_part(int ff, int td, int m, int N, int& f0, int& f1) {
-        const int bv = iq::block_values(td), nb = ff / bv;
+        const int bv = (td == kF32 || td == kBF16 || td == kF16) ? 32 : iq::block_values(td), nb = ff / bv;
         f0 = (int) ((int64_t) nb * m / N) * bv;
         f1 = (int) ((int64_t) nb * (m + 1) / N) * bv;
     }
@@ -3906,8 +3910,8 @@ struct Model::Impl {
             !mat_part(gp, p + "attn_gate.weight", l.gate, err, E, Hall * vm, 1, h0 * vm, h1 * vm, 0, E, 0, 1))
             return false;
         for (const Mat* m : {&l.q_a, &l.q_b, &l.kv_a, &l.k_b, &l.v_b, &l.wo, &l.gate})
-            if (m->type == kF32 || m->type == kBF16 || m->type == kF16 || m->type == kF8) {
-                err = p + ": an attention matrix in F32 / BF16 / F16 (maya-hy4 runs ggml's block types there)";
+            if (m->type == kBF16 || m->type == kF16 || m->type == kF8) {
+                err = p + ": an attention matrix in BF16 / F16 / F8 (maya-hy4 runs F32 or ggml's block types there)";
                 return false;
             }
         if (l.mtp && (!f32(gp, p + "nextn.enorm.weight", l.enorm, err, E) ||
@@ -4263,7 +4267,7 @@ struct Model::Impl {
     bool expert_slices(Layer& l, Gpu& gp, std::string& err, int m, int N, const uint8_t* sg, const uint8_t* su,
                        const uint8_t* sd, int w = 1) {
         VPart vpart(kVPool);
-        const int lat = g.n_lat, ff = g.n_ff_exp, bv = iq::block_values(l.td), B = ff / bv;
+        const int lat = g.n_lat, ff = g.n_ff_exp, bv = std::max(iq::block_values(l.td), 64), B = ff / bv;
         const size_t rg = iq::row_bytes(l.tg, lat), gb = rg * (size_t) ff;      // (a gate / up row, an expert's)
         const size_t bd = iq::row_bytes(l.td, bv), rd = iq::row_bytes(l.td, ff), db = rd * (size_t) lat;
         auto al = [](size_t b) { return (b + 255) / 256 * 256; };
@@ -4410,7 +4414,7 @@ struct Model::Impl {
                take(gp.pos, 3 * T) && take(gp.keys, A * maxk) && take(gp.knk, A) &&
                take(gp.iq, A * g.ix_heads * g.ix_dim) && take(gp.ik, A * g.ix_dim) &&
                take(gp.ivt, A * 2 * g.ix_dim) && take(gp.wt, A * g.ix_heads) &&
-               take(gp.score, (size_t) kSub * npool) && take(gp.eg_rows, A * egc) &&
+               take(gp.score, (size_t) kSub * npool) && take(gp.eg_rows, A * egc * eg_elem_bytes()) &&
                take(gp.eg_valid, A) && take(gp.eg_r, A * egc) &&
                (eg_scale == nullptr || take(gp.eg_sc, A * (size_t) std::max(1, pk.eg.cols()))) &&
                take(gp.eg_kvo, A * (hc + 1) * E) && take(gp.hcur, T * E) &&
@@ -4919,8 +4923,10 @@ struct Model::Impl {
         if (pk.eg.modules > 0) {
             const Tensor* tt = need("per_layer_token_embd.weight", err);
             if (!tt) return false;
-            if (tt->type != "F8_E4M3" || tt->n(0) != pk.eg.head_dim || tt->n(1) < pk.eg.rows) {
-                err = "per_layer_token_embd: " + tt->type + " (F8_E4M3 rows of the Engram head dim expected)";
+            const size_t egeb = tt->type == "BF16" ? 2 : 1;
+            if ((tt->type != "F8_E4M3" && tt->type != "BF16") || tt->n(0) != pk.eg.head_dim || tt->n(1) < pk.eg.rows ||
+                tt->bytes < (size_t) pk.eg.rows * (size_t) pk.eg.head_dim * egeb) {
+                err = "per_layer_token_embd: " + tt->type + " (F8_E4M3 or BF16 rows of the Engram head dim expected)";
                 return false;
             }
             eg_table = pk.data(*tt);
@@ -5144,7 +5150,7 @@ struct Model::Impl {
         // host staging
         CK(cudaMallocHost(&h_x, sizeof(float) * Tc * g.hc * g.n_embd));
         CK(cudaMallocHost(&h_eg, (size_t) std::max(1, pk.eg.modules) * Tc * std::max(1, pk.eg.cols()) *
-                                     std::max(1, pk.eg.head_dim)));
+                                     std::max(1, pk.eg.head_dim) * eg_elem_bytes()));
         CK(cudaMallocHost(&h_valid, sizeof(float) * Tc));
         CK(cudaMallocHost(&h_pos, sizeof(int) * 3 * Tc));
         // the routed experts in VRAM (INFO vram_slots): the layer split's per layer (n_res); tensor parallel's L holds
@@ -5663,6 +5669,28 @@ struct Model::Impl {
     // a 3D matrix head by head: y head h = M[h] x head h; x [T][H][..] (ldt, ldh), y + h ldyh, columns ldyt apart
     bool mm_heads(Gpu& gp, const Mat& M, const float* x, size_t ldt, size_t ldh, int T, int H, float* y, size_t ldyt,
                   size_t ldyh, bool pre = false) {
+        if (M.type == kF32) {
+            if (T > W) {
+                const float one = 1.0f, zero = 0.0f;
+                const long long stride_a = (long long) M.n * (long long) (M.ld / 4);
+                if (!gp.blas) {
+                    for (int h = 0; h < H; ++h)
+                        if (!k::rdna_gemm_f32_tn((const float*) (M.w + (size_t) h * M.n * M.ld), (int) (M.ld / 4), M.n,
+                                                 M.k, x + (size_t) h * ldh, (int) ldt, T, y + (size_t) h * ldyh,
+                                                 (int) ldyt, one, zero, gp.s))
+                            return false;
+                    return true;
+                }
+                return cublasSgemmStridedBatched(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, M.n, T, M.k, &one,
+                                                 (const float*) M.w, (int) (M.ld / 4), stride_a, x, (int) ldt,
+                                                 (long long) ldh, &zero, y, (int) ldyt, (long long) ldyh,
+                                                 H) == CUBLAS_STATUS_SUCCESS;
+            }
+            for (int h = 0; h < H; ++h)
+                k::gemv_f32w((const float*) (M.w + (size_t) h * M.n * M.ld), M.ld / 4, M.k, M.n, x + (size_t) h * ldh,
+                             ldt, T, y + (size_t) h * ldyh, ldyt, 1.0f, gp.s);
+            return true;
+        }
         if (T > W) {   // (one strided batched GEMM over the heads: every head's matrix decoded to F16 at once)
             const size_t per = (size_t) M.n * M.k;
             if (per * H > gp.wband_n) return false;
@@ -9054,12 +9082,13 @@ struct Model::Impl {
     void engram_row(int e, int t, int64_t p0) {
         const Engram& eg = pk.eg;
         const int n = eg.ngram, cols = eg.cols(), hd = eg.head_dim;
+        const size_t rb = (size_t) hd * eg_elem_bytes();
         const uint64_t* mult = eg.mult.data() + (size_t) e * n;
         const uint64_t* primes = eg.primes.data() + (size_t) e * cols;
         const uint64_t* offs = eg.offsets.data() + (size_t) e * cols;
         // (HY4_PP: a pipelined chunk's lookups into its Engram set - eg_wslot 1: pp.eg2's, an odd chunk's where
         //  stage 1 holds Engram layers; 0 as before)
-        uint8_t* dst = (eg_wslot ? pp.eg2 : h_eg) + (size_t) e * Tc * cols * hd;
+        uint8_t* dst = (eg_wslot ? pp.eg2 : h_eg) + (size_t) e * Tc * cols * rb;
         float* const v_dst = eg_wslot ? pp.valid2 : h_valid;
         float* const s_dst = eg_wslot ? pp.egs2 : h_egs;
         auto cid = [&](int t) -> int64_t {
@@ -9081,7 +9110,7 @@ struct Model::Impl {
                 for (int h = 0; h < eg.heads; ++h) {
                     const int col = (oo - 1) * eg.heads + h;
                     const uint64_t row = rolling % primes[col] + offs[col];
-                    std::memcpy(dst + ((size_t) t * cols + col) * hd, eg_table + row * (uint64_t) hd, (size_t) hd);
+                    std::memcpy(dst + ((size_t) t * cols + col) * rb, eg_table + row * (uint64_t) rb, rb);
                     float sc = 1.0f;
                     if (eg_scale != nullptr) {
                         uint16_t sb;
@@ -9094,7 +9123,7 @@ struct Model::Impl {
                         const int64_t rec[4] = {e, p, col, (int64_t) row};
                         std::fwrite(rec, 8, 4, eg_dump);
                         std::fwrite(&sc, 4, 1, eg_dump);
-                        std::fwrite(eg_table + row * (uint64_t) hd, 1, (size_t) hd, eg_dump);
+                        std::fwrite(eg_table + row * (uint64_t) rb, 1, rb, eg_dump);
                     }
                 }
             }
@@ -9114,6 +9143,7 @@ struct Model::Impl {
 #if !defined(_WIN32)
         const Engram& eg = pk.eg;
         const int n = eg.ngram, hd = eg.head_dim;
+        const size_t rb = (size_t) hd * eg_elem_bytes();
         auto cid = [&](int tk) -> int64_t {
             return tk < 0 || tk >= eg.vocab ? -1 : (int64_t) eg.token_map[(size_t) tk];
         };
@@ -9134,8 +9164,8 @@ struct Model::Impl {
             for (int h = 0; h < eg.heads; ++h) {
                 const int col = (oo - 1) * eg.heads + h;
                 const uint64_t row = rolling % primes[col] + offs[col];
-                const uintptr_t a = (uintptr_t) (eg_table + row * (uint64_t) hd), b = a & ~(uintptr_t) 4095;
-                (void) madvise((void*) b, (a - b) + (size_t) hd, MADV_WILLNEED);
+                const uintptr_t a = (uintptr_t) (eg_table + row * (uint64_t) rb), b = a & ~(uintptr_t) 4095;
+                (void) madvise((void*) b, (a - b) + rb, MADV_WILLNEED);
             }
         }
 #else
@@ -9190,17 +9220,19 @@ struct Model::Impl {
         const cudaStream_t se = ge.s;
         // (HY4_PP: the calling stage's chunk's Engram set - pp.eg2's for shost().eg_slot 1; else as before)
         const bool e2 = shost().eg_slot != 0;
+        const size_t eb = eg_elem_bytes();
         const uint8_t* const r_eg = e2 ? pp.eg2 : h_eg;
         const float* const r_valid = e2 ? pp.valid2 : h_valid;
         const float* const r_egs = e2 ? pp.egs2 : h_egs;
-        CK(cudaMemcpyAsync(gp.eg_rows, r_eg + ((size_t) l.eg * Tc + (size_t) r0) * cols * hd, (size_t) T * cols * hd,
-                           cudaMemcpyHostToDevice, se));
+        CK(cudaMemcpyAsync(gp.eg_rows, r_eg + ((size_t) l.eg * Tc + (size_t) r0) * cols * hd * eb,
+                           (size_t) T * cols * hd * eb, cudaMemcpyHostToDevice, se));
         CK(cudaMemcpyAsync(gp.eg_valid, r_valid + r0, sizeof(float) * T, cudaMemcpyHostToDevice, se));
         const float eps = eg_eps;
         if (eg_scale != nullptr)
             CK(cudaMemcpyAsync(gp.eg_sc, r_egs + ((size_t) l.eg * Tc + (size_t) r0) * cols, sizeof(float) * T * cols,
                                cudaMemcpyHostToDevice, se));
-        k::engram_rows(gp.eg_rows, gp.eg_valid, T, cols, hd, l.eg_lookup, eps, gp.eg_r, se, eg_scale ? gp.eg_sc : nullptr);
+        k::engram_rows(gp.eg_rows, gp.eg_valid, T, cols, hd, l.eg_lookup, eps, gp.eg_r, se, eg_scale ? gp.eg_sc : nullptr,
+                       eb == 2);
         dbg("engram_rows_normed", l.il, gp, gp.eg_r, T, (size_t) cols * hd);
         if (!mm(ge, l.eg_kv, gp.eg_r, (size_t) cols * hd, T, gp.eg_kvo, (size_t) (g.hc + 1) * E)) {
             err = "engram_kv: a GEMV the kernels do not take";
@@ -11059,7 +11091,7 @@ struct Model::Impl {
         }
         if (pp.eg_two) {
             const size_t egb = (size_t) std::max(1, pk.eg.modules) * Tc * std::max(1, pk.eg.cols()) *
-                               std::max(1, pk.eg.head_dim);
+                               std::max(1, pk.eg.head_dim) * eg_elem_bytes();
             pin(pp.eg2, egb);
             pin(pp.valid2, sizeof(float) * Tc);
             if (h_egs) pin(pp.egs2, sizeof(float) * (size_t) pk.eg.modules * Tc * pk.eg.cols());
@@ -11613,7 +11645,7 @@ struct Model::Impl {
         v.ik += r * (size_t) g.ix_dim;
         v.ivt += r * 2 * (size_t) g.ix_dim;
         v.wt += r * (size_t) g.ix_heads;
-        v.eg_rows += r * egc;
+        v.eg_rows += r * egc * eg_elem_bytes();
         v.eg_valid += r;
         if (v.eg_sc) v.eg_sc += r * (size_t) pk.eg.cols();
         v.eg_r += r * egc;

@@ -221,7 +221,7 @@ void dup_rows_q8(const int8_t* q, const float* d, int rows, int k, int8_t* q2, f
 /// RMS-normed (eps) times lookup_norm [cols][dim], times valid.  scale [T][cols] (or none): each row's own scale, its
 /// values the codes times it (a table of per-row scaled codes with its scales beside it)
 void engram_rows(const uint8_t* rows, const float* valid, int T, int cols, int dim, const float* lookup_norm, float eps,
-                 float* r, cudaStream_t s, const float* scale = nullptr);
+                 float* r, cudaStream_t s, const float* scale = nullptr, bool bf16 = false);
 /// kv [T][(hc + 1) E] (the fused key / value projection, without its bias kv_b [(hc + 1) E]) -> x[t][s] += delta, for
 /// the tokens with valid[t]: delta[s][d] = rms(value + b)[d] gamma[d] (gate[s] + hc_scale[s][d]),
 /// gate[s] = sigmoid(sign(dot) sqrt(max(|dot|, 1e-6))), dot = sum_d rms(x[s])[d] rms(key[s])[d] egate[s][d] / sqrt(E)
