@@ -775,7 +775,7 @@ double q_dot(int type, const uint8_t* row, int k, const float* x) {
 const char* tn(int t) { return gg::type_name(t); }
 const int kQTypes[] = {gg::iq::kIQ2_XXS, gg::iq::kIQ2_S, gg::iq::kIQ3_XXS, gg::iq::kIQ3_S, gg::iq::kIQ4_XS,
                        gg::iq::kQ2_K,    gg::iq::kQ3_K, gg::iq::kQ4_K,    gg::iq::kIQ1_S, gg::iq::kIQ1_M,
-                       gg::iq::kIQ4_NL,  gg::iq::kIQ2_XS,  gg::iq::kQ5_K,  gg::iq::kQ6_K};   // (the last three: dense
+                       gg::iq::kIQ4_NL,  gg::iq::kQ2_0, gg::iq::kIQ2_XS,  gg::iq::kQ5_K,  gg::iq::kQ6_K};   // (the last three: dense
                                                                                              //  weights / other GGUFs'
                                                                                              //  experts)
 
@@ -1523,6 +1523,78 @@ void test_experts_q(int D, int F, int tg, int td, cudaStream_t s) {
     cudaFree(dpart), cudaFree(dwo);
 }
 
+// Q2_0's 64-value blocks: non-256 multiple-of-64 widths on GPU (k=320, TP=2 n_ff/2=1152), and clean refusals when
+// k % 64 != 0 (k=96)
+void test_q2_0_widths(cudaStream_t s) {
+    constexpr int T = gg::iq::kQ2_0;
+    check_rows(T, q_rand(T, 24, 320), 320, 24, "rows Q2_0 (k=320) = ggml's (kernels, tiles, f16_rows)", s);
+    for (int nc : {1, 3, 16}) {
+        const int k = 320, n = 136;
+        std::vector<uint8_t> wq = q_rand(T, n, k);
+        const size_t xcs = (size_t) k + 8;
+        std::vector<float> x(xcs * nc), bias(n);
+        for (auto& v : x) v = frand();
+        for (auto& v : bias) v = frand(0.1f);
+        float *dx = dev(x), *db = dev(bias), *dy = dev(std::vector<float>((size_t) n * nc));
+        uint8_t* dw = dev(wq);
+        x3::Mat m;
+        m.fmt = gg::kFmtGG;
+        m.gg_type = T;
+        m.raw = dw;
+        m.k = k;
+        m.n = n;
+        x3::MvJob j;
+        j.m = &m;
+        j.xf = dx;
+        j.y = dy;
+        j.bias = db;
+        j.alpha = 0.5f;
+        j.ncol = nc;
+        j.xf_cs = xcs;
+        j.y_cs = n;
+        if (!gg::mv(&j, 1, s)) ++g_fail;
+        CU(cudaStreamSynchronize(s));
+        std::vector<float> y = host(dy, (size_t) n * nc);
+        std::vector<double> want((size_t) n * nc);
+        for (int c = 0; c < nc; ++c) {
+            const std::vector<float> xr = q8_round(x.data() + c * xcs, k);
+            for (int r = 0; r < n; ++r)
+                want[(size_t) c * n + r] = 0.5 * q_dot(T, wq.data() + r * gg::type_row_bytes(T, k), k, xr.data()) + bias[r];
+        }
+        char what[96];
+        std::snprintf(what, sizeof(what), "mv Q2_0 (k=320), %d activations", nc);
+        expect(what, y.data(), want.data(), want.size(), 2e-5);
+        cudaFree(dx), cudaFree(db), cudaFree(dy), cudaFree(dw);
+    }
+    test_experts_q(512, 1152, T, T, s);
+    test_experts_q(320, 320, T, T, s);
+    // Refusals when k % 64 != 0 (k = 96: whole Q8_0 blocks of 32, not whole Q2_0 blocks of 64)
+    const int errs0 = gg::launch_errors();
+    const bool r_dec = gg::iq::decode_values(T, nullptr, 96, 4, nullptr, nullptr, s);
+    const bool r_f16 = gg::iq::f16_rows(T, nullptr, 96, 4, nullptr, 96, s);
+    gg::iq::MvJob mj{};
+    mj.type = T;
+    mj.k = 96;
+    mj.n = 4;
+    mj.ncol = 1;
+    const bool r_mv = gg::iq::mv(&mj, 1, s);
+    gg::iq::Args ga{};
+    ga.tg = T;
+    ga.n_embd = 96;
+    ga.n_ff = 256;
+    const bool r_gu = gg::iq::gate_up(ga, 1, 1, s);
+    gg::iq::Args da{};
+    da.td = T;
+    da.n_embd = 256;
+    da.n_ff = 96;
+    const bool r_dn = gg::iq::down(da, 1, 1, s);
+    const bool refused = !r_dec && !r_f16 && !r_mv && !r_gu && !r_dn && gg::launch_errors() == errs0;
+    if (!refused) ++g_fail;
+    std::printf("%-52s %s  dec=%d f16=%d mv=%d gu=%d dn=%d errs=%d\n", "Q2_0 refuses k=96 (not % 64)",
+                refused ? "ok  " : "FAIL", (int) r_dec, (int) r_f16, (int) r_mv, (int) r_gu, (int) r_dn,
+                gg::launch_errors() - errs0);
+}
+
 // the role pairs the tests take: every type as gate / up and as down
 const std::pair<int, int> kQPairs[] = {
     {gg::iq::kIQ2_XXS, gg::iq::kIQ3_XXS}, {gg::iq::kIQ2_S, gg::iq::kIQ3_S},  {gg::iq::kIQ3_XXS, gg::iq::kIQ3_S},
@@ -1532,7 +1604,10 @@ const std::pair<int, int> kQPairs[] = {
     // (MXFP4 beside a low-bit role: orcarouter's Mix-256G - IQ3 gate / ups over MXFP4 downs, and the other way round)
     {gg::iq::kIQ3_XXS, gg::kTypeMXFP4},   {gg::kTypeMXFP4, gg::iq::kIQ3_S},   {gg::iq::kIQ2_S, gg::kTypeMXFP4},
     // (IQ4_NL: blocks of 32 values - alone, and beside the 256-value types in either role)
-    {gg::iq::kIQ4_NL, gg::iq::kIQ4_NL},   {gg::iq::kIQ4_NL, gg::iq::kIQ2_S},   {gg::iq::kIQ1_M, gg::iq::kIQ4_NL}};
+    {gg::iq::kIQ4_NL, gg::iq::kIQ4_NL},   {gg::iq::kIQ4_NL, gg::iq::kIQ2_S},   {gg::iq::kIQ1_M, gg::iq::kIQ4_NL},
+    // (Q2_0: blocks of 64 values - alone, and beside 256-value / MXFP4 types in either role)
+    {gg::iq::kQ2_0, gg::iq::kQ2_0},       {gg::iq::kQ2_0, gg::iq::kIQ2_XXS},   {gg::iq::kIQ2_XXS, gg::iq::kQ2_0},
+    {gg::iq::kQ2_0, gg::kTypeMXFP4},      {gg::kTypeMXFP4, gg::iq::kQ2_0}};
 constexpr int kQPairIQ1 = 9;   // (the first IQ1 pair)
 // the (gate / up, down) pairs unsloth's UD GGUFs of DeepSeek-V4.1-Flash put in one layer that kQPairs leaves out (their
 // headers, UD-IQ1_S .. UD-Q3_K_XL: each layer's gate and up share a type) - run in the default set and alone (--ud)
@@ -3959,6 +4034,7 @@ int main(int argc, char** argv) {
     test_decode_trims(s);
     for (const auto& pr : kQPairs) test_experts_q(512, 256, pr.first, pr.second, s);
     for (const auto& pr : kUDPairs) test_experts_q(512, 256, pr.first, pr.second, s);
+    test_q2_0_widths(s);
     test_persist(s);
     test_lanes(s);
     test_lane_parity_all(s);

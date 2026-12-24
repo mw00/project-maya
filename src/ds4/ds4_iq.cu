@@ -76,6 +76,7 @@ template <> struct Ty<kIQ3_XXS> { static constexpr int B = 98, TAB = 256, MIN = 
 template <> struct Ty<kIQ3_S> { static constexpr int B = 110, TAB = 512, MIN = 0; };
 template <> struct Ty<kIQ4_XS> { static constexpr int B = 136, TAB = 4, MIN = 0; };
 template <> struct Ty<kIQ4_NL> { static constexpr int B = 18, TAB = 4, MIN = 0; };   // (32 values a block: d, 16 bytes)
+template <> struct Ty<kQ2_0> { static constexpr int B = 18, TAB = 0, MIN = 0; };     // (64 values a block: d, 16 bytes of 4x 2-bit codes)
 template <> struct Ty<kQ4_K> { static constexpr int B = 144, TAB = 0, MIN = 1; };
 template <> struct Ty<kQ5_K> { static constexpr int B = 176, TAB = 0, MIN = 1; };   // (a GGUF's dense weights in Q5_K)
 template <> struct Ty<kQ2_K> { static constexpr int B = 84, TAB = 0, MIN = 1; };
@@ -90,12 +91,14 @@ template <> struct Ty<kQ8_0> { static constexpr int B = 34, TAB = 0, MIN = 0; };
 // sets take it too
 constexpr int kMXFP4 = 39;
 template <> struct Ty<kMXFP4> { static constexpr int B = 17, TAB = 0, MIN = 0; };
-template <int T> constexpr int kQK = T == kMXFP4 || T == kQ8_0 || T == kIQ4_NL ? 32 : 256;   // values a block
+template <int T> constexpr int kQK = T == kMXFP4 || T == kQ8_0 || T == kIQ4_NL ? 32 : T == kQ2_0 ? 64 : 256;   // values a block
+template <int T> constexpr int kSubShift = kQK<T> == 32 ? 0 : kQK<T> == 64 ? 1 : 3;   // sub-block (32) -> block index
 static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_s) == 82 && sizeof(block_iq3_xxs) == 98 &&
                   sizeof(block_iq3_s) == 110 && sizeof(block_iq4_xs) == 136 && sizeof(block_q4_K) == 144 &&
                   sizeof(block_q2_K) == 84 && sizeof(block_q3_K) == 110 && sizeof(block_iq1_s) == 50 &&
                   sizeof(block_iq1_m) == 56 && sizeof(block_iq2_xs) == 74 && sizeof(block_q5_K) == 176 &&
-                  sizeof(block_q6_K) == 210 && sizeof(block_q8_0) == 34 && sizeof(block_iq4_nl) == 18,
+                  sizeof(block_q6_K) == 210 && sizeof(block_q8_0) == 34 && sizeof(block_iq4_nl) == 18 &&
+                  sizeof(block_q2_0) == 18,
               "ggml's block sizes");
 static_assert(IQ1S_DELTA == 0.125f && IQ1M_DELTA == 0.125f, "IQ1's delta: the codes 8 g +- 1 below");
 
@@ -247,7 +250,7 @@ __device__ __forceinline__ void iq1_decode(const Raw1& r, int kb, const uint32_t
 template <int T, bool CT = false>
 __device__ __forceinline__ void decode(const uint8_t* __restrict__ row, int kb, const uint32_t* tab, Sub& s) {
     const int ib = kb & 7;
-    const uint8_t* b = row + (size_t) (kQK<T> == 32 ? kb : kb >> 3) * Ty<T>::B;
+    const uint8_t* b = row + (size_t) (kb >> kSubShift<T>) * Ty<T>::B;
     if constexpr (T == kMXFP4) {   // codes: value j in byte j's low nibble, j + 16 in its high one (any alignment)
         const uint32_t t[4] = {0x03020100u, 0x0C080604u, 0xFDFEFF00u, 0xF4F8FAFCu};   // ggml's kvalues_mxfp4
 #pragma unroll
@@ -350,6 +353,20 @@ __device__ __forceinline__ void decode(const uint8_t* __restrict__ row, int kb, 
         s.s0 = s.s1 = 1;
         s.d = h2f(b);
         (void) ib;
+    } else if constexpr (T == kQ2_0) {   // a block of 64 (b: block kb >> 1): d, qs[16], 4x 2-bit codes/byte -> (q - 1) * d
+        const uint8_t* qs = b + 2 + 8 * (kb & 1);   // 18-byte blocks: 2-byte aligned
+        const uint32_t w0 = ld2(qs), w1 = ld2(qs + 4);
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const uint32_t c = ((t < 4 ? w0 : w1) >> (8 * (t & 3))) & 0xFFu;
+            const uint32_t u = (c & 3u) | (((c >> 2) & 3u) << 8) | (((c >> 4) & 3u) << 16) | (((c >> 6) & 3u) << 24);
+            // borrow-free per-byte (q - 1) for q in 0..3 -> int8 {-1, 0, +1, +2}
+            s.q[t] = (int) (((u | 0x80808080u) - 0x01010101u) ^ 0x80808080u);
+        }
+        s.s0 = s.s1 = 1;
+        s.d = h2f(b);
+        (void) ib;
+        (void) tab;
     } else if constexpr (T == kQ4_K) {
         int sc, m;
         q4k_scale(b + 4, ib, sc, m);
@@ -677,7 +694,7 @@ __device__ __forceinline__ float sub_dot_q6k_u6(const Sub& s, const int4& xa, co
 template <int T>
 __device__ __forceinline__ void deq8(const uint8_t* __restrict__ row, int kb, int p, const uint32_t* tab, float* w) {
     const int ib = kb & 7;
-    const uint8_t* b = row + (size_t) (kQK<T> == 32 ? kb : kb >> 3) * Ty<T>::B;
+    const uint8_t* b = row + (size_t) (kb >> kSubShift<T>) * Ty<T>::B;
     if constexpr (T == kMXFP4) {
         static constexpr signed char kMxLut[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
         const uint32_t e = b[0];
@@ -758,6 +775,12 @@ __device__ __forceinline__ void deq8(const uint8_t* __restrict__ row, int kb, in
         const int8_t* kv = (const int8_t*) tab;
 #pragma unroll
         for (int j = 0; j < 8; ++j) w[j] = dl * (float) kv[p < 2 ? qs[j] & 15 : qs[j] >> 4];
+        (void) ib;
+    } else if constexpr (T == kQ2_0) {   // (block kb >> 1: 64 values, half kb & 1, piece p = 8 values = 2 bytes)
+        const float dl = h2f(b);
+        const uint8_t* qs = b + 2 + 8 * (kb & 1) + 2 * p;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) w[j] = dl * (float) ((int) ((qs[j >> 2] >> (2 * (j & 3))) & 3) - 1);
         (void) ib;
     } else if constexpr (T == kQ4_K) {
         int sc, m;
@@ -2142,6 +2165,7 @@ bool tc_ok() {
         case kIQ1_S: F(kIQ1_S); break;     \
         case kIQ1_M: F(kIQ1_M); break;     \
         case kIQ4_NL: F(kIQ4_NL); break;   \
+        case kQ2_0: F(kQ2_0); break;       \
         default: return false;       \
     }
 // ... and the dense matrices' types beside them (the GEMVs, the FP16 rows, decode_values)
@@ -2541,7 +2565,7 @@ void launch_light(const SetArgs& a, const LightBuf& b, cudaStream_t s) {
 }
 // a set's gate and up of different types (SetArgs::tu): two passes, the gate's sums in graw between them
 bool split_gu(const SetArgs& a) { return a.tu != 0 && a.tu != a.tg; }
-// the gate / up's inputs (the up's own type too) and the down's in whole blocks of their types (256 values; IQ4_NL's 32)
+// the gate / up's inputs (the up's own type too) and the down's in whole blocks of their types (256; Q2_0's 64; IQ4_NL's 32)
 bool k_whole(int n_embd, int n_ff, int tg, int tu, int td) {
     return n_embd % block_values(tg) == 0 && (tu == 0 || n_embd % block_values(tu) == 0) && n_ff % block_values(td) == 0;
 }
@@ -3043,6 +3067,7 @@ int block_bytes(int t) {
         case kIQ1_S: return Ty<kIQ1_S>::B;
         case kIQ1_M: return Ty<kIQ1_M>::B;
         case kIQ4_NL: return Ty<kIQ4_NL>::B;
+        case kQ2_0: return Ty<kQ2_0>::B;
         default: return 0;
     }
 }
@@ -3064,6 +3089,7 @@ const char* name(int t) {
         case kIQ1_S: return "IQ1_S";
         case kIQ1_M: return "IQ1_M";
         case kIQ4_NL: return "IQ4_NL";
+        case kQ2_0: return "Q2_0";
         default: return "?";
     }
 }
@@ -3502,8 +3528,8 @@ maya::prefill::rdna4::Geometry fused_geo(const SetArgs& a, size_t h_ld) {
     maya::prefill::rdna4::Geometry g;
     g.gu_type = a.tg;
     g.d_type = a.td;
-    g.gu_row = (size_t) (a.n_embd / 256) * (size_t) block_bytes(a.tg);
-    g.d_row = (size_t) (a.n_ff / 256) * (size_t) block_bytes(a.td);
+    g.gu_row = row_bytes(a.tg, a.n_embd);
+    g.d_row = row_bytes(a.td, a.n_ff);
     g.gate_off = a.tr[0];
     g.up_off = a.tr[1];
     g.down_off = a.tr[2];

@@ -4,7 +4,7 @@
 //     every value of IQ1_M blocks decoded through it (codes, scales, d / 8: the products the kernels take) equal to
 //     ggml's own dequantize_row_iq1_m bit for bit - blocks that take every entry of the table, and random ones;
 //   - IQ1_S's codes the same way (the grid and the delta's bias the device's IQ1_S decode takes);
-//   - IQ4_NL experts on the CPU lane (iq_cpu_gate_up / iq_cpu_down, as the engine calls them) bit for bit ggml-cpu's
+//   - IQ4_NL and Q2_0 experts on the CPU lane (iq_cpu_gate_up / iq_cpu_down, as the engine calls them) bit for bit ggml-cpu's
 //     own dot, alone and beside other types, DeepSeek-V4.1-Flash's geometry, a tensor-parallel member's (n_ff 1152)
 //     and a small one, 1 to 16 tokens a call, whole matrices and row ranges that start mid-way.
 #include "../src/ds4/ds4_gguf_cpu.hpp"
@@ -293,6 +293,39 @@ void test_iq4nl_lane(std::mt19937& rng) {
     }
 }
 
+void test_q2_0_lane(std::mt19937& rng) {
+    const int act = gg::iq_cpu_act_type(GGML_TYPE_Q2_0);
+    if (act != GGML_TYPE_Q8_0) {
+        std::printf("FAIL: Q2_0's CPU-lane activation type %d (ggml's vec_dot_type is Q8_0)\n", act);
+        ++g_fail;
+        return;
+    }
+    struct Case {
+        int tg, td, E, FF;
+        std::vector<int> nts;
+    };
+    const Case cases[] = {
+        {GGML_TYPE_Q2_0, GGML_TYPE_Q2_0, 1024, 512, {1, 2, 3, 5, 8, 9, 16}},
+        {GGML_TYPE_Q2_0, GGML_TYPE_Q2_0, 5120, 2304, {1, 4}},
+        {GGML_TYPE_Q2_0, GGML_TYPE_Q2_0, 5120, 1152, {1, 3}},   // (even TP=2 share: 1152 = 18 x 64)
+        {GGML_TYPE_Q2_0, GGML_TYPE_IQ2_XXS, 1024, 512, {1, 4}},
+        {GGML_TYPE_IQ3_S, GGML_TYPE_Q2_0, 1024, 512, {1, 4}},
+    };
+    for (const Case& c : cases) {
+        int bad = 0, n = 0;
+        for (int nt : c.nts) {
+            bad += check_lane(c.tg, c.td, c.E, c.FF, nt, 0, c.FF, 0, c.E, nt % 2 ? 10.0f : 0.0f, rng);   // whole matrices
+            bad += check_lane(c.tg, c.td, c.E, c.FF, nt, 37, 37 + 64, 5, 5 + 129, 0.0f, rng);           // ranges mid-way
+            n += 2;
+        }
+        if (bad) ++g_fail;
+        char what[96];
+        std::snprintf(what, sizeof what, "CPU lane %s/%s %dx%d = ggml-cpu's dot (%d calls)", ggml_type_name((ggml_type) c.tg),
+                      ggml_type_name((ggml_type) c.td), c.E, c.FF, n);
+        std::printf("%-60s %s  %d results differ\n", what, bad ? "FAIL" : "ok  ", bad);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -301,6 +334,7 @@ int main() {
     test_iq1m(rng);
     test_iq1s(rng);
     test_iq4nl_lane(rng);
+    test_q2_0_lane(rng);
     std::printf("ds4_iq_host_test: %s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
     return g_fail ? 1 : 0;
 }

@@ -18,7 +18,7 @@ PACK = HERE / "ds4" / "pack_gguf.py"
 ARCH = "deepseek41"
 
 # ggml type -> (values a block, bytes a block)
-BLOCK = {0: (1, 4), 8: (32, 34), 14: (256, 210), 20: (32, 18), 30: (1, 2)}
+BLOCK = {0: (1, 4), 8: (32, 34), 14: (256, 210), 20: (32, 18), 30: (1, 2), 42: (64, 18)}
 D, HD, ROWS = 256, 256, 64
 
 
@@ -342,6 +342,67 @@ class PackGgufTablesAndPlanTest(unittest.TestCase):
             (pre / "model-00001-of-00002.gguf").write_bytes((m / "model-00001-of-00002.gguf").read_bytes()[:100])
             cut = run_pack("--model", str(pre), "--dry-run", "--sizes", str(root / "sizes.json"))
             self.assertIn("header ends past the bytes there", cut.stderr)
+
+    def test_q2_0_routed_experts_packed(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            m = root / "q2_0"
+            tensors = trunk_tensors() + [
+                ("blk.1.engram_embd.weight", 14, [HD, ROWS]),
+                ("blk.0.ffn_gate_exps.weight", 42, [D, D, 2]),
+                ("blk.0.ffn_up_exps.weight", 42, [D, D, 2]),
+                ("blk.0.ffn_down_exps.weight", 42, [D, D, 2]),
+            ]
+            write_gguf(m / "model-00001-of-00001.gguf", base_kv(split_count=1), tensors)
+            out = root / "pack-q2_0"
+            p = run_pack("--model", str(m), "--out", str(out))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            _, pt = parse_tensors_txt(out / "tensors.txt")
+            want_bytes = (D * D // 64) * 18
+            for e in (0, 1):
+                for r in ("w1", "w3", "w2"):
+                    dt, fi, _, nb, shape = pt[f"layers.0.ffn.experts.{e}.{r}.weight"]
+                    self.assertEqual((dt, fi, nb, shape), ("Q2_0", 0, want_bytes, [D, D]))
+
+    def test_q2_0_engram_table_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            m = root / "q2_0-eg"
+            write_gguf(m / "model-00001-of-00001.gguf", base_kv(split_count=1),
+                       trunk_tensors() + [("blk.1.engram_embd.weight", 42, [HD, ROWS])])
+            p = run_pack("--model", str(m), "--out", str(root / "out"))
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("is in Q2_0 - the engine reads tables in Q6_K, Q5_K, IQ4_NL, MXFP8", p.stderr)
+
+    def test_q2_0_partial_block_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            m = root / "q2_0-partial"
+            tensors = trunk_tensors() + [
+                ("blk.1.engram_embd.weight", 14, [HD, ROWS]),
+                ("blk.0.ffn_gate_exps.weight", 42, [96, D, 2]),
+            ]
+            # 96 is divisible by 32 (Q8_0/IQ4_NL) but not by 64 (Q2_0)
+            write_gguf(m / "model-00001-of-00001.gguf", base_kv(split_count=1), tensors)
+            p = run_pack("--model", str(m), "--out", str(root / "out"))
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("rows of 96 are not whole Q2_0 blocks", p.stderr)
+
+    def test_q2_0_dense_tensor_packed(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            m = root / "q2_0-dense"
+            tensors = trunk_tensors() + [
+                ("blk.1.engram_embd.weight", 14, [HD, ROWS]),
+                ("blk.0.ffn_gate_shexp.weight", 42, [D, D]),
+            ]
+            write_gguf(m / "model-00001-of-00001.gguf", base_kv(split_count=1), tensors)
+            out = root / "pack-q2_0-dense"
+            p = run_pack("--model", str(m), "--out", str(out))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            _, pt = parse_tensors_txt(out / "tensors.txt")
+            dt, fi, _, nb, shape = pt["layers.0.ffn.shared_experts.w1.weight"]
+            self.assertEqual((dt, fi, nb, shape), ("Q2_0", 0, (D * D // 64) * 18, [D, D]))
 
 
 def write_safetensors(path: pathlib.Path, tensors: list):
