@@ -3466,6 +3466,15 @@ usual run-to-run differences. Try `0` if your CPU lane decodes slowly: on a 14-c
 Maya-M from 47.3 to 50.4 tok/s. Prefill is unchanged: prompts route to more than 64 distinct experts per layer, and
 those already take the two-pass path.
 
+## NemoChonk Nano: thinking before required tool calls
+
+| Setting | Default | What it does |
+|---|---|---|
+| `MAYA_NC_TOOL_THINKING` | off | Set to `1` to let NemoChonk reason before a Chat Completions call with `tool_choice: "required"`. |
+
+Rebuild `maya-nemochonk` to use this option. With thinking disabled, an older engine or too few output tokens,
+the server keeps the original call prefill. Other tool choices and endpoints are unchanged.
+
 ## NemoChonk Nano: session parking (`MAYA_NC_SLOT_KEEP`)
 
 When serving with `--parallel 1` (or switching conversations on a slot), setting `MAYA_NC_SLOT_KEEP=1` parks the

@@ -95,6 +95,84 @@ class TestNemoChonkFrontend(unittest.TestCase):
         self.tpl = ChatTemplate(TPL_PATH)
         self.tok = NemoTok()
 
+    def test_required_chat_thinking(self):
+        import urllib.request
+        from serve.server import CTX_SLACK, StrataEngine, openai_collect, serve
+
+        tok, sp = self.tok, self.tok.special_tokens
+        opening = [sp["[TOOL_CALLS]"], *tok.encode("ping"), sp["[ARGS]"]]
+        args = tok.encode('{"x": 7}') + [sp["</s>"]]
+        plan = [sp["[THINK]"], *tok.encode("plan"), sp["[/THINK]"]]
+
+        class Engine(MockEng):
+            info = {"think_open": 1, "starts_after": 1}
+
+            def generate(self, ids, max_new, sampling, cancel):
+                self.prompt, self.prompt_len = tok.decode(ids), len(ids)
+                self.keys = StrataEngine.sampling_keys(sampling)
+                prefill = sampling.get("_prefill")
+                body = args if prefill == "[TOOL_CALLS]ping[ARGS]" else opening[1:] + args if prefill else plan + opening + args
+                yield from body[:max_new]
+
+        eng = Engine([])
+        svc = Service(eng, tok, self.tpl)
+        svc.nc_tool_thinking = True
+        svc.shared = {"reasoning_effort": "high"}
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        tool = {"name": "ping", "parameters": {"type": "object"}}
+        body = {"messages": [{"role": "user", "content": "ping"}], "max_tokens": 256,
+                "tools": [{"type": "function", "function": tool}], "tool_choice": "required"}
+
+        def post(data, path="chat/completions"):
+            url = f"http://127.0.0.1:{httpd.server_port}/v1/{path}"
+            req = urllib.request.Request(url, json.dumps(data).encode(), {"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                if not data.get("stream"):
+                    return json.load(r)
+                chunks = [json.loads(line[6:]) for line in r if line.startswith(b"data: ") and b"[DONE]" not in line]
+                self.assertGreater(sum(bool(c["choices"] and c["choices"][0]["delta"].get("tool_calls"))
+                                       for c in chunks), 1)
+                return openai_collect(chunks)
+
+        for stream in (False, True):
+            reply = post(dict(body, stream=stream, reasoning_effort="high"))
+            self.assertIn(f' starts={sp["[THINK]"]}', eng.keys)
+            self.assertIn(" starts_after=" + ",".join(map(str, opening)), eng.keys)
+            choice, = reply["choices"]
+            self.assertEqual(choice["finish_reason"], "tool_calls")
+            self.assertEqual(choice["message"]["reasoning_content"], "plan")
+            call, = choice["message"]["tool_calls"]
+            self.assertEqual(call["function"]["name"], "ping")
+            self.assertEqual(json.loads(call["function"]["arguments"]), {"x": 7})
+
+        for options in ({"tool_choice": "auto"}, {"tool_choice": {"type": "function", "function": {"name": "ping"}}},
+                        {"reasoning_effort": False}, {"reasoning_effort": "none"}, {"max_tokens": 4},
+                        {"chat_template_kwargs": {"enable_thinking": False}}):
+            svc.nc_tool_thinking = False
+            post({**body, **options})
+            baseline = eng.prompt, eng.keys
+            svc.nc_tool_thinking = True
+            post({**body, **options})
+            self.assertEqual((eng.prompt, eng.keys), baseline, options)
+
+        post(dict(body, tool_choice={"type": "any"}, tools=[{"name": "ping", "input_schema": tool["parameters"]}]),
+             "messages")
+        self.assertTrue(eng.prompt.endswith("[TOOL_CALLS]"))
+        post(dict(model=svc.model, input="ping", tools=[dict(tool, type="function")], tool_choice="required",
+                  max_output_tokens=256, store=False), "responses")
+        self.assertTrue(eng.prompt.endswith("[TOOL_CALLS]"))
+        eng.info = {"think_open": 1}
+        post(body)
+        self.assertTrue(eng.prompt.endswith("[TOOL_CALLS]"))
+        eng.max_context = CTX_SLACK + eng.prompt_len + 3
+        eng.info["starts_after"] = 1
+        svc.fit_max_tokens = True
+        for limit in (256, 0):
+            post(dict(body, max_tokens=limit))
+            self.assertTrue(eng.prompt.endswith("[TOOL_CALLS]"))
+
     def test_template_flags_and_levels(self):
         self.assertTrue(self.tpl.nemochonk)
         self.assertTrue(self.tpl.keeps_thinking)

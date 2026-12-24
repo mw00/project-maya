@@ -272,6 +272,7 @@ struct gen_req {
     bool                 cold = false;       // cold=1: reuse off for this request (every prompt read from 0)
     int32_t              slot = -1;          // slot=<n>: only conversation n (0-based) may take this request; -1: any
     std::vector<std::vector<int32_t>> starts;  // starts= (3.2): the answer opens with one of these
+    std::vector<std::vector<int32_t>> starts_after;  // starts_after=: openings after the reasoning closes
     draft_params         draft;              // the start's drafting with this request's keys over it
 
     void reset() {
@@ -300,6 +301,14 @@ struct gen_req {
         cold       = false;
         slot       = -1;
         starts.clear();
+        starts_after.clear();
+    }
+
+    // Only committed tokens reach wrote(), including between two rows of a speculative verify.
+    void closed_thinking(bool & active, std::vector<int32_t> & written) {
+        starts = std::move(starts_after);
+        written.clear();
+        active = true;
     }
 };
 
@@ -520,8 +529,9 @@ std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_m
                     }
                 }
             }
-        } else if (k == "starts") {  // ids;ids;...: the answer opens with one of these sequences (3.2)
-            r.starts.clear();
+        } else if (k == "starts" || k == "starts_after") {  // ids;ids;... (3.2)
+            auto & openings = k == "starts" ? r.starts : r.starts_after;
+            openings.clear();
             const char * p = val.data();
             const char * e = val.data() + val.size();
             while (!val.empty()) {
@@ -539,7 +549,7 @@ std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_m
                         return bad(strf("the id %d is outside the vocabulary (0..%u)", id, n_vocab - 1).c_str());
                     }
                 }
-                r.starts.push_back(std::move(one));
+                openings.push_back(std::move(one));
                 if (q == e) {
                     break;
                 }
@@ -573,6 +583,9 @@ std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_m
                 return e2;
             }
         }
+    }
+    if (!r.starts_after.empty() && r.think_end < 0) {
+        return "starts_after requires think_end";
     }
     // A request can disable either source, but cannot enable a source absent at startup.
     r.draft.mtp    = r.draft.mtp && draft.mtp;
@@ -975,7 +988,7 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
                   num((double) bm.experts_vram_bytes / gib, 2).c_str(),
                   num((double) bm.experts_ram_bytes / gib, 2).c_str());
     }
-    l += strf(" vision=%s spec=%s mtp=%d lookup=%d logit_bias=1 starts=1 think_soft=1 think_open=1 slot=1",
+    l += strf(" vision=%s spec=%s mtp=%d lookup=%d logit_bias=1 starts=1 starts_after=1 think_soft=1 think_open=1 slot=1",
               opt.vision_proj ? "nemochonk" : "none",
               token_safe(opt.spec).c_str(), opt.mtp ? 1 : 0, opt.draft.lookup ? 1 : 0);
     if (opt.vision_proj) {
@@ -2100,7 +2113,7 @@ struct serve_session::impl {
                         return stopped_by != halt::none || out_broken ? 1 : 0;
                     };
                     ds.wrap = [&]() { return soft_close || ch->wrap_at.load() == idx; };
-                    if (st_on) {
+                    if (st_on || !r.starts_after.empty()) {
                         ds.shape = [&](const float * row) -> const float * {
                             return st_on ? starts_mask(r, row) : row;
                         };
@@ -2120,6 +2133,10 @@ struct serve_session::impl {
                             think_open   = false;  // (6.2: think_end_also ends the reasoning, and its budget, too)
                             think_closed = true;
                             soft_close   = false;
+                            if (!r.starts_after.empty()) {
+                                r.closed_thinking(st_on, st_written);
+                                return;  // the close is not part of the opening
+                            }
                         } else {
                             ++think_written;
                             if (r.think_soft >= 0 && think_written >= r.think_soft &&
@@ -2336,6 +2353,10 @@ struct serve_session::impl {
             s.think_open   = false;
             s.think_closed = true;
             s.soft_close   = false;
+            if (!r.starts_after.empty()) {
+                s.r.closed_thinking(s.st_on, s.st_written);
+                return;
+            }
         } else {
             ++s.think_n;
             if (r.think_soft >= 0 && s.think_n >= r.think_soft &&
@@ -2579,7 +2600,7 @@ struct serve_session::impl {
             s.stopped_by = halted_rid(s.rid);
             return (s.stopped_by != halt::none || out_broken) ? 1 : 0;
         };
-        if (s.st_on) {
+        if (s.st_on || !s.r.starts_after.empty()) {
             ds.shape = [this, &s](const float * row) { return starts_mask(s, row); };
         }
         ds.held = [&s](const std::vector<int32_t> & now) {

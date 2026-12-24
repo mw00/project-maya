@@ -1795,6 +1795,14 @@
    "status": "n/a: another model's thinking tokens (Inkling 2)"
   },
   {
+   "id": "nc-tool-thinking",
+   "feature": "NemoChonk reasoning before a required tool call (MAYA_NC_TOOL_THINKING)",
+   "covers": [
+    "setting:MAYA_NC_TOOL_THINKING"
+   ],
+   "status": "n/a: another model's thinking tokens (NemoChonk)"
+  },
+  {
    "id": "starts",
    "feature": "GEN starts=: the answer opens with one of these sequences (the server's required tool call); INFO starts",
    "covers": [
