@@ -381,7 +381,7 @@ LINE_PATCH = {
     ),
     "src/ds4/ds4_iq.cu": (   # (the gate / up's PAIR form for IQ3_XXS's token form alone: on Intel not RW 1's bits -
                              #  hy4_experts_test's token vs window form - so the token form takes the window's RW 1)
-        (2318, "(T == kIQ2_XXS || (T == kIQ3_XXS && NE == 1))", "(T == kIQ2_XXS)"),
+        (2812, "(T == kIQ2_XXS || T == kQ4_0 || (T == kIQ3_XXS && NE == 1))", "(T == kIQ2_XXS || T == kQ4_0)"),
     ),
     "src/program/generate.cpp": (   # (the start's plain line: how the model is held)
         (1150, "const auto st = model.fast_stats();",

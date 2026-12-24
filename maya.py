@@ -831,14 +831,19 @@ QWEN_QUANTS = ("q5_k_m", QWEN_UD)
 # turn).  Each Maya size in <models
 # folder>/<its full name> (a layout of it: <name>-8GB), its config maya-hy4-flash-maya-xs.json; the Q4_K_M in <models
 # folder>/Hy4-flash, its config maya-hy4-flash.json.
-HY4 = Q.MODEL["hy4"]                               # "Hy4-Flash" (its id: the installer record, --model)
+HY4 = Q.MODEL["hy4"]                               # "Hy4-Flash" (legacy id: CLI / existing installs)
 HY4_SHOWN = Q.SHOWN["hy4"]
+HY41 = Q.HY41                                      # "Hy4.1-Flash" (current picker / catalog model)
+HY41_SHOWN = Q.HY41_SHOWN
 HY4_EXE = BUILD / ("maya-hy4.exe" if WIN else "maya-hy4")
 HY4_MANIFEST = ROOT / "tools" / "hy4" / "download.json"
+HY41_MANIFEST = ROOT / "tools" / "hy4" / "download_41.json"
 HY4_PACK_TOOLS = ("tools/hy4/pack_gguf.py", "tools/ds4/pack_gguf.py", "tools/strata_tokenizer.py")
 HY4_PACK = "maya-hy4"                              # (the pack's folder in the model's: hy4.txt, tensors.txt, tokenizer/)
-HY4_QUANTS = {k: Q.full_name("hy4", k) for f, k, _, _ in Q.QUANTS if f == "hy4"}   # "maya-xs": "Hy4-Flash-Maya-XS" ...
-HY4_Q4 = "q4_k_m"                                  # Tencent's own Q4_K_M (AngelSlim): the table's "others"
+HY4_QUANTS = {k: Q.full_name("hy4", k) for f, k, _, _ in Q.QUANTS if f == "hy4"}   # "41-maya-xs": "Hy4.1-Flash-Maya-XS", "maya-xs": "Hy4-Flash-Maya-XS" ...
+HY41_QUANTS = {k: Q.full_name("hy4", k) for f, k, _, _ in Q.QUANTS if f == "hy4" and k in Q.HY41_QUANTS}
+HY4_LEGACY_QUANTS = {k: Q.full_name("hy4", k) for f, k, _, _ in Q.QUANTS if f == "hy4" and k not in Q.HY41_QUANTS}
+HY4_Q4 = "q4_k_m"                                  # Tencent's own Q4_K_M (AngelSlim): the legacy table's "others"
 HY4_MIN_CC = 70                                    # (built and run on V100 sm_70, RTX 30 and RTX 50)
 HY4_Q4_TESTED_CC = 80                              # (the Q4_K_M with its drafts has run on RTX 30 and RTX 50 cards: Ampere on)
 # (a Maya quant: every context up to the model's own reach, 1M, that fits the cards' VRAM - hy4_fit; the cache has no
@@ -863,7 +868,8 @@ HY4_DFLY2_EXTRA = 32 << 20
 #  within HY4_DRAFT_TIE, where this rule stays; until it runs, the rule: the faster for the size on the V100 measured
 #  (32 and 16 GB, server answers of code and chat, greedy and sampled): XS DFly2 (+10-20% over the block), S the block
 #  (+5-35% on chat), L a tie (DFly2 ahead on greedy code, the block on sampled chat: the block kept); M not measured)
-HY4_DRAFT_RULE = {"maya-xs": "dfly2", "maya-s": "mtp", "maya-m": "mtp", "maya-l": "mtp"}
+HY4_DRAFT_RULE = {"41-maya-xs": "dfly2", "41-maya-s": "mtp", "41-maya-m": "mtp", "41-maya-l": "mtp",
+                  "maya-xs": "dfly2", "maya-s": "mtp", "maya-m": "mtp", "maya-l": "mtp"}
 HY4_DRAFT_TIE = 0.02
 HY4_DRAFT_PROBE = {"mixed": True, "tokens": 512, "answer": 128, "warm": 32}
 HY4_VISION_GIB = 0.81                              # (the engine's room for its largest picture, 2048 x 2048: 828 MB of the main GPU while it is read)
@@ -890,6 +896,17 @@ def hy4_kv_fmt(kv: bool | str | None = False) -> str:
     k = str(kv or "f16").lower()
     return k if k in HY4_KV_ROW_BYTES else "f16"
 HY4_MODEL_NAME = "hy4-flash"
+HY41_MODEL_NAME = "hy4.1-flash"
+
+
+def hy4_is_41(quant: str | None) -> bool:
+    """Whether `quant` names a Hy4.1-Flash quant (41-maya-xs/s/m/l) rather than legacy Hy4-Flash."""
+    return str(quant or "").lower() in Q.HY41_QUANTS
+
+
+def hy4_manifest_path(quant: str | None = None) -> Path:
+    """The download manifest for `quant`: tools/hy4/download_41.json for Hy4.1-Flash, download.json for legacy Hy4-Flash."""
+    return HY41_MANIFEST if hy4_is_41(quant) else HY4_MANIFEST
 HY4_SAMPLING, HY4_EFFORT = Q.MODEL_DEFAULTS["hy4"]  # (Tencent's card: temperature 0.9, top-p 1.0; its template's High)
 HY4_PROFILE = ROOT / "data" / "expert-profile-hy4.bin"
 HY4_STANDARD = "standard"                          # the layout a size's own "files" and "plan" are
@@ -3349,7 +3366,7 @@ def config_family(cfg: dict) -> str:
 
 
 # each model's name on the setup's screen, under its logo (Qwen's: the model, whichever of its files - never its id)
-FAMILY_TITLE = {**{k: v for k, v in Q.MODEL.items() if k in FAMILIES}, "qwen": "Qwen-3.8-Flash-Next"}
+FAMILY_TITLE = {**{k: v for k, v in Q.MODEL.items() if k in FAMILIES}, "qwen": "Qwen-3.8-Flash-Next", "hy4": HY41}
 
 
 def setup_title(cfg: dict) -> str:
@@ -3401,7 +3418,7 @@ def choose_family(a, prev: dict) -> str:
     is the default."""
     if a.model:
         return "deepseek" if a.model == DS4 else "minimax" if a.model == MM3 else "qwen" if a.model == QWEN else \
-            "hy4" if a.model == HY4 else "ik2" if a.model == IK2 else "ling" if a.model == LING else \
+            "hy4" if a.model in (HY4, HY41) else "ik2" if a.model == IK2 else "ling" if a.model == LING else \
             "qwen4moe" if a.model == QWEN4 else "nemochonk" if a.model == NEMOCHONK else "glm"
     if getattr(a, "qwen_quant", None):                 # (--qwen-quant alone: Qwen's files named)
         return "qwen"
@@ -3476,24 +3493,19 @@ def choose_family(a, prev: dict) -> str:
         at = keys.index("qwen") + 1
         rows.insert(at, (QWEN4_SHOWN, None, qwen4_about()))
         keys = keys[:at] + ("qwen4moe",) + keys[at:]
-    # Hy4-Flash, the last row: Maya's own sizes that are uploaded (hy4_published), then Tencent's own Q4_K_M;
-    # --model / --hy4-quant name it either way (AMD under Windows: experimental - check_pc says so)
-    hy4s = [k for k in HY4_QUANTS if hy4_published(k)]
-    q4 = hy4_entry() if hy4_published(HY4_Q4) else None
-    if default == "hy4" or hy4s or q4:
-        rows.append((HY4, None,
-                     "Tencent's Hy4-flash (220B with its n-gram tables; 512 experts, 16 a token) on its own engine"
+    # Hy4.1-Flash (replaces legacy Hy4-Flash in the default picker; legacy hy4-flash-* IDs still work via --model /
+    # --hy4-quant): Maya's own sizes that are uploaded (hy4_published); AMD under Windows: experimental - check_pc says so
+    hy41s = [k for k in HY41_QUANTS if hy4_published(k)]
+    if default == "hy4" or hy41s:
+        rows.append((HY41, None,
+                     "Tencent's Hy4.1-flash (220B with its n-gram tables; 512 experts, 16 a token) on its own engine"
                      + (", in Maya's own GGUF quants: " +
-                        ", ".join(f"{HY4_QUANTS[k]} ({hy4_entry(k)['download_gb']:.0f} GB)" for k in hy4s)
-                        if hy4s else "") +
+                        ", ".join(f"{HY41_QUANTS[k]} ({hy4_entry(k)['download_gb']:.0f} GB)" for k in hy41s)
+                        if hy41s else "") +
                      "; NVIDIA from V100 on, Linux or Windows, or AMD on Linux (Strix Halo / Gorgon Halo, Radeon "
                      "cards) - under Windows experimental; what is not a routed expert in VRAM, the experts that do "
                      "not fit computed on the CPU, the n-gram table read from the SSD; tool calls, thinking High or "
-                     "Off; pictures (its vision tower, where the VRAM has room for one beside the model)." +
-                     (f" Or Tencent's own Q4_K_M (AngelSlim; {q4['download_gb']:.0f} GB, about {q4['memory_gb']:.0f} GB "
-                      f"of VRAM and RAM together{here}): with MTP drafting, tensor parallel across equal GPUs (the "
-                      "fastest one holds the head and the drafts), up to a 256K context - run on NVIDIA RTX 30 / A100 "
-                      "and newer, Linux." if q4 else "")))
+                     "Off; pictures (its vision tower, where the VRAM has room for one beside the model)."))
     else:
         keys = tuple(k for k in keys if k != "hy4")
     # Ling-3.2-air: its row once a size's files can be downloaded (ling_published), or where it was set up before
@@ -12681,29 +12693,30 @@ def hy4_on_hub(repo: str, rel: str, size: int, sha: str, revision: str = "main")
 
 def hy4_layout_hub(quant: str, layout: str):
     """hy4_on_hub for the trunk of a layout the table marks "published": "hub"."""
-    man = read_json(HY4_MANIFEST)
+    man = read_json(hy4_manifest_path(quant))
     lay = hy4_layouts(hy4_quant_table(quant)).get(layout) or {}
     rel, (size, sha) = next(iter(lay["files"].items()))
     return hy4_on_hub(man.get("repo", ""), rel, size, sha)
 
 
 def hy4_quant_table(quant: str) -> dict:
-    """The manifest's entry of a size ("maya-xs" -> its "Hy4-Flash-Maya-XS") or of another set it lists ("q4_k_m":
-    Tencent's own Q4_K_M from AngelSlim, its "others"); {} for one it does not list."""
-    man = read_json(HY4_MANIFEST)
+    """The manifest's entry of a size ("41-maya-xs" -> "Hy4.1-Flash-Maya-XS", legacy "maya-xs" -> "Hy4-Flash-Maya-XS")
+    or of another set it lists ("q4_k_m": Tencent's own Q4_K_M from AngelSlim, its "others"); {} for one it does not list."""
+    man = read_json(hy4_manifest_path(quant))
     if quant == HY4_Q4:
         return (man.get("others") or {}).get(HY4_Q4) or {}
     return (man.get("quants") or {}).get(HY4_QUANTS.get(quant, "")) or {}
 
 
 def hy4_published(quant: str, layout: str = HY4_STANDARD) -> bool:
-    """Whether a size's files are uploaded: download.json names the repo's commit ("revision") and the size has files
-    with their sizes and sha256 (the n-gram table's too) - the one switch for the setup's list and the dashboard's.
-    Tencent's own Q4_K_M: its repo and the commit it is pinned at beside them."""
-    man = read_json(HY4_MANIFEST)
+    """Whether a size's files are uploaded: the manifest names the repo's commit ("revision") and the size has files
+    with their sizes and sha256 (the n-gram table's and any engram_scales too) - the one switch for the setup's list
+    and the dashboard's.  Tencent's own Q4_K_M: its repo and the commit it is pinned at beside them."""
+    man = read_json(hy4_manifest_path(quant))
     q = hy4_quant_table(quant)
     lay = hy4_layouts(q).get(layout)
-    files = list((lay or {}).get("files", {}).values()) + list((man.get("ngram") or {}).values())
+    files = (list((lay or {}).get("files", {}).values()) + list((man.get("ngram") or {}).values()) +
+             list((man.get("engram_scales") or {}).values()))
     return bool(man.get("revision")) and bool(lay) and bool(man.get("ngram")) and \
         (quant != HY4_Q4 or bool(q.get("repo") and q.get("revision"))) and \
         all(isinstance(v, list) and len(v) == 2 and v[0] and v[1] for v in files) and \
@@ -12711,33 +12724,52 @@ def hy4_published(quant: str, layout: str = HY4_STANDARD) -> bool:
 
 
 def hy4_entry(quant: str = HY4_Q4, layout: str = HY4_STANDARD) -> dict:
-    """A set of Hy4-Flash's files (download.json) as a MODELS entry (offer_download's form): its trunk and the n-gram
-    table, their sizes and sha256, the repo's folder, the VRAM + RAM that hold it (memory_gb), its "plan" (hy4_fit),
-    the name of its folder in the models folder ("dir") - a layout's: that layout's trunk, in a folder of its own.
-    The n-gram table is one file for every set, from Maya's repo at the table's commit ("sources": where it is not in
-    the trunk's folder of the repo).  No quant named: Tencent's own Q4_K_M from AngelSlim - its trunk from their repo
-    at the commit it is pinned at, "mtp": the set has the model's MTP block (it drafts), "theirs": the n-gram shard of
-    their own set, taken as it is where a folder already has it."""
-    man = read_json(HY4_MANIFEST)
+    """A set of Hy4.1-Flash / Hy4-Flash files (download_41.json / download.json) as a MODELS entry (offer_download's
+    form): its trunk, the n-gram table (and BF16 engram_scales where present), their sizes and sha256, the repo's
+    folder, the VRAM + RAM that hold it (memory_gb), its "plan" (hy4_fit), and the name of its folder in the models
+    folder ("dir") - a layout's: that layout's trunk, in a folder of its own.
+    The n-gram table (and engram_scales) are shared across every size of that model version ("sources": where not in
+    the trunk's folder of the repo).  No quant named: legacy Tencent Q4_K_M from AngelSlim."""
+    mpath = hy4_manifest_path(quant)
+    man = read_json(mpath)
     if not isinstance(man.get("quants"), dict) or not man.get("repo") or not man.get("ngram"):
-        fail(f"{HY4_MANIFEST} is missing or damaged", "restore it (git checkout tools/hy4/download.json)")
+        fail(f"{mpath} is missing or damaged", f"restore it (git checkout tools/hy4/{mpath.name})")
     q4 = quant == HY4_Q4
+    is41 = hy4_is_41(quant)
+    label = HY41 if is41 else HY4
     q = hy4_quant_table(quant)
     if q4 and not (q.get("files") and q.get("repo") and q.get("revision")):
-        fail(f"{HY4_MANIFEST} is missing or damaged", "restore it (git checkout tools/hy4/download.json)")
+        fail(f"{mpath} is missing or damaged", f"restore it (git checkout tools/hy4/{mpath.name})")
     lay = hy4_layouts(q).get(layout)
     if not lay:
-        offered = [Q.setup_id("hy4", k) for k in HY4_QUANTS if hy4_layouts(hy4_quant_table(k))]
+        pool = HY41_QUANTS if is41 else HY4_LEGACY_QUANTS
+        offered = [Q.setup_id("hy4", k) for k in pool if hy4_layouts(hy4_quant_table(k))]
         fail(f"{Q.shown('hy4', quant)} is not available yet" + ("" if layout == HY4_STANDARD else f" in its {layout} layout"),
              "the sizes there are now: " + (", ".join(offered) or "none"))
     files = {hy4_local_name(k): v for k, v in lay["files"].items()}
     hub_names = {hy4_local_name(k): Path(k).name for k in lay["files"] if hy4_local_name(k) != Path(k).name}
     folder = Path(next(iter(lay["files"]))).parent.as_posix()
-    npath, nfile = next(iter(man["ngram"].items()))
-    nname, nfolder = Path(npath).name, Path(npath).parent.as_posix()
-    files[nname] = nfile                               # (the trunk first, the n-gram table last: the set's order)
     rev = man.get("revision") or ""
     repo = q.get("repo") or man["repo"]
+    sources, source_folders = {}, {}
+    npath, nfile = next(iter(man["ngram"].items()))
+    nname, nfolder = hy4_local_name(npath), Path(npath).parent.as_posix()
+    files[nname] = nfile                               # (the trunk first, the n-gram table next: the set's order)
+    if nname != Path(npath).name:
+        hub_names[nname] = Path(npath).name
+    if nfolder != folder or repo != man["repo"]:       # (a layout's folder or shared Engram/ folder; another repo's set)
+        sources[nname] = (man["repo"], rev)
+        source_folders[nname] = "" if nfolder == "." else nfolder
+    shared = [nname]
+    for spath, sfile in (man.get("engram_scales") or {}).items():
+        sname, sfolder = hy4_local_name(spath), Path(spath).parent.as_posix()
+        files[sname] = sfile
+        shared.append(sname)
+        if sname != Path(spath).name:
+            hub_names[sname] = Path(spath).name
+        if sfolder != folder or repo != man["repo"]:
+            sources[sname] = (man["repo"], rev)
+            source_folders[sname] = "" if sfolder == "." else sfolder
     # (a layout uploaded after the release is at a later commit than the table's: the one the Hub answered with,
     #  its file still checked against the table's sha256)
     trunk_rev = q["revision"] if q4 else \
@@ -12745,7 +12777,7 @@ def hy4_entry(quant: str = HY4_Q4, layout: str = HY4_STANDARD) -> dict:
         if rev and lay.get("published") == "hub" else rev
     about = q.get("about", "GGUF") + (f"; {lay['about']}" if lay["about"] else "")
     m = {"about": (f"{HY4} in AngelSlim's GGUF ({about}); {q.get('license', 'the repo license applies')}" if q4 else
-                   f"Maya's quant of {HY4} ({about}); {man.get('license', 'Tencent Hy License')}"),
+                   f"Maya's quant of {label} ({about}); {man.get('license', 'Tencent Hy License')}"),
          "format": "hy4-gguf", "repo": repo, "revision": trunk_rev, "folder": "" if folder == "." else folder,
          "files": {k: v[0] for k, v in files.items()}, "sha256": {k: v[1] for k, v in files.items()},
          "ngram": nname, "ngram_gb": nfile[0] / 1e9, "download_gb": sum(v[0] for v in files.values()) / 1e9,
@@ -12753,11 +12785,13 @@ def hy4_entry(quant: str = HY4_Q4, layout: str = HY4_STANDARD) -> dict:
          "mtp": bool(q.get("mtp")), "theirs": {k: list(v) for k, v in (q.get("theirs") or {}).items()},
          "earlier": {k: list(v) for k, v in (man.get("was") or {}).items() if k in files},
          "dir": q.get("dir") if q4 else HY4_QUANTS[quant] + ("" if layout == HY4_STANDARD else f"-{layout.upper()}")}
+    if len(shared) > 1:
+        m["shared"] = shared
     if hub_names:
         m["hub_names"] = hub_names
-    if nfolder != folder or repo != man["repo"]:       # (a layout's folder of the repo has its trunk only; another repo's set)
-        m["sources"] = {nname: (man["repo"], rev)}
-        m["source_folders"] = {nname: "" if nfolder == "." else nfolder}
+    if sources:
+        m["sources"] = sources
+        m["source_folders"] = source_folders
     return m
 
 
@@ -12940,7 +12974,7 @@ def hy4_config_need_gib(quant: str, layout: str, ctx: int, chunk: int | None = N
     if reserve_gb is not None and "reserve_gb" in plan:
         need += float(reserve_gb) - float(plan["reserve_gb"])
     # (one drafter at a time: the engine counts the larger room of the two a pack holds, with drafting on and off)
-    return need + max(hy4_mtp_gib(int(chunk or plan.get("chunk") or 1024)) if mtp and quant != HY4_Q4 else 0.0,
+    return need + max(hy4_mtp_gib(int(chunk or plan.get("chunk") or 1024), quant=quant) if mtp and quant != HY4_Q4 else 0.0,
                       hy4_dfly2_gib(quant) if dfly2 else 0.0)
 
 
@@ -13424,7 +13458,7 @@ def hy4_fit(q: dict, gpus: list, ctx_wanted: int | None = None, used: dict | Non
 def hy4_layout_in(d: Path, quant: str) -> str | None:
     """The layout whose trunk is in a folder - under its name, or one it had before (the table's "was": both layouts'
     trunks had the same name then) - by its size, or None."""
-    was = read_json(HY4_MANIFEST).get("was") or {}
+    was = read_json(hy4_manifest_path(quant)).get("was") or {}
     for name, lay in hy4_layouts(hy4_quant_table(quant)).items():
         for rel, (size, _) in lay["files"].items():
             for n in [hy4_local_name(rel)] + list(was.get(hy4_local_name(rel)) or []):
@@ -13442,32 +13476,27 @@ def hy4_for_pcs(quant: str, memory_gb: float) -> str:
 
 
 def choose_hy4_quant(a, prev: dict) -> str:
-    """--hy4-quant (--model hy4-flash-maya-xs, hy4-flash-q4_k_m), else asked: Maya's sizes that are uploaded first - by
-    this PC's memory the one recommended (fit_recommendation) - then Tencent's own Q4_K_M (AngelSlim).  Nothing to
-    choose from: the one set up before, else the smallest size (with --model-dir: its files)."""
+    """--hy4-quant (--model hy4.1-flash-maya-xs, or legacy hy4-flash-maya-xs / hy4-flash-q4_k_m), else asked:
+    Hy4.1-Flash's sizes that are uploaded - by this PC's memory the one recommended (fit_recommendation).  Nothing to
+    choose from: the one set up before, else the smallest Hy4.1-Flash size (with --model-dir: its files)."""
     if getattr(a, "hy4_quant", None):
         return a.hy4_quant
-    keys = [k for k in HY4_QUANTS if hy4_published(k)]
-    others = [HY4_Q4] if hy4_published(HY4_Q4) else []
+    keys = [k for k in HY41_QUANTS if hy4_published(k)]
     before = (prev.get("installer") or {}).get("hy4_quant")
-    if not keys + others:
-        return before if before in HY4_QUANTS else next(iter(HY4_QUANTS))
-    if len(keys + others) == 1:
-        return (keys + others)[0]
+    if not keys:
+        return before if before in HY4_QUANTS else next(iter(HY41_QUANTS))
+    if len(keys) == 1:
+        return keys[0]
     total, _ = mem_gb()
-    m = {k: hy4_entry(k) for k in keys + others}
+    m = {k: hy4_entry(k) for k in keys}
     rec = fit_recommendation({k: m[k]["memory_gb"] for k in keys}, setup_gpus(a), total) if keys else None
-    order = sorted(keys, key=lambda k: k != rec) + others
+    order = sorted(keys, key=lambda k: k != rec)
     default = before if before in order else rec if rec in order else order[0]
     rows = [(Q.shown("hy4", k, m[k]["download_gb"]), "recommended" if k == rec else None,
              f"Maya's quant: {hy4_quant_table(k).get('about', 'GGUF')}; " + hy4_for_pcs(k, m[k]["memory_gb"]))
-            for k in order if k != HY4_Q4]
-    rows += [(Q.shown("hy4", k, m[k]["download_gb"]), None,
-              f"Tencent's own Q4_K_M (AngelSlim): {hy4_quant_table(k).get('about', 'GGUF')}; about "
-              f"{m[k]['memory_gb']:.0f} GB of VRAM and RAM together; with MTP drafting - run on NVIDIA RTX 30 / A100 "
-              "and newer, Linux") for k in others]
-    pick = choose(f"Which files of {HY4}?", ["Maya's GGUF quants of it, on NVIDIA from V100 on or AMD (Linux; Windows experimental), and "
-                                           "Tencent's own:"],
+            for k in order]
+    pick = choose(f"Which files of {HY41}?", ["Maya's GGUF quants of Hy4.1-Flash, on NVIDIA from V100 on or AMD "
+                                             "(Linux; Windows experimental):"],
                   rows, order.index(default), a.yes or getattr(a, "check", False))
     return order[pick]
 
@@ -13525,18 +13554,21 @@ def hy4_model_step(a, d: Path, quant: str, layout: str = HY4_STANDARD, models: P
     for f in files:   # (a folder filled before the files' names carried their quant type: the same file, linked)
         if not f.exists() and was.get(f.name):
             link_published(f, m["files"][f.name], m["sha256"][f.name], [d / o for o in was[f.name]])
-    if not ngram.exists() and models is not None:
-        link_published(ngram, m["files"][ngram.name], m["sha256"][ngram.name],
-                       [p for n in [ngram.name] + was.get(ngram.name, []) for p in hy4_places(models, n)])
+    for sname in (m.get("shared") or [ngram.name]):
+        sf = d / sname
+        if not sf.exists() and models is not None and sname in m["files"]:
+            link_published(sf, m["files"][sname], m["sha256"][sname],
+                           [p for n in [sname] + was.get(sname, []) for p in hy4_places(models, n)])
     missing = [f for f in files if file_incomplete(m, f)]
     if missing and not hy4_published(quant, layout):
+        label = HY41 if hy4_is_41(quant) else HY4
         if len(missing) < len(files):                  # (a folder with a part of the set: which file, and its size)
             what = ", ".join(("the n-gram table " if f == ngram else "") + f"{f.name} ({m['files'][f.name] / 1e9:.1f} GB)"
                              + ("" if file_incomplete(m, f) == "missing" else f": {file_incomplete(m, f)}")
                              for f in missing)
             fail(f"{name} is not published yet, and {d} does not have all of its files - missing: {what}",
-                 f"both files must be in the folder ({', '.join(f.name for f in files)}); the n-gram table is the "
-                 f"same file for every size: a copy another {HY4} folder under the models folder has is linked by "
+                 f"all files must be in the folder ({', '.join(f.name for f in files)}); the n-gram table is the "
+                 f"same file for every size: a copy another {label} folder under the models folder has is linked by "
                  "itself (--models-dir <that models folder>)")
         fail(f"{name} is not published yet (and {missing[0]} is {file_incomplete(m, missing[0])})",
              f"with its files in a folder: {ME} --setup --model {Q.setup_id('hy4', quant)} --model-dir <folder>")
@@ -13557,18 +13589,18 @@ def hy4_model_step(a, d: Path, quant: str, layout: str = HY4_STANDARD, models: P
 
 
 def hy4_vision_entry(quant: str = HY4_Q4) -> dict | None:
-    """A set's vision tower - its mmproj file (download.json's "vision") - as a MODELS entry (offer_download's form):
-    Maya's own Q8_0 file, one for every Maya size, from Maya's repo at the table's commit; AngelSlim's BF16 for
-    Tencent's own Q4_K_M, from their repo at the commit it is pinned at.  "name": the file's.  None: the table has
-    none."""
-    man = read_json(HY4_MANIFEST)
+    """A set's vision tower - its mmproj file (download_41.json / download.json "vision") - as a MODELS entry
+    (offer_download's form): Maya's own Q8_0 file, one for every Maya size, from Maya's repo at the table's commit;
+    AngelSlim's BF16 for legacy Tencent Q4_K_M.  "name": the file's.  None: the table has none."""
+    man = read_json(hy4_manifest_path(quant))
     q = hy4_quant_table(quant) if quant == HY4_Q4 else man
     src = q.get("vision") or {}
     if not src or not q.get("repo"):
         return None
+    label = HY41 if hy4_is_41(quant) else HY4
     path, (size, sha) = next(iter(src.items()))
     name, folder = Path(path).name, Path(path).parent.as_posix()
-    return {"about": f"{HY4}'s vision tower (mmproj, {'BF16, AngelSlim' if quant == HY4_Q4 else 'Q8_0'}); "
+    return {"about": f"{label}'s vision tower (mmproj, {'BF16, AngelSlim' if quant == HY4_Q4 else 'Q8_0'}); "
                      f"{q.get('license', 'Tencent Hy License')}",
             "format": "hy4-gguf", "repo": q["repo"], "revision": q.get("revision") or "main",
             "folder": "" if folder == "." else folder, "files": {name: size}, "sha256": {name: sha},
@@ -13648,16 +13680,17 @@ def _hy4_mtp_spec(man: dict, key: str, rev_key: str, vram_scale: float, about: s
     return e
 
 
-def hy4_mtp_entries() -> list[dict]:
-    """Every MTP block entry listed in download.json, in preference order (quantized Q3_K first, then BF16)."""
-    man = read_json(HY4_MANIFEST)
+def hy4_mtp_entries(quant: str | None = None) -> list[dict]:
+    """Every MTP block entry listed in the manifest for `quant`, in preference order (quantized Q3_K first, then BF16)."""
+    man = read_json(hy4_manifest_path(quant))
+    label = HY41 if hy4_is_41(quant) else HY4
     out = []
     q3k = _hy4_mtp_spec(man, "mtp_q3k", "mtp_q3k_revision", HY4_MTP_QUANT_VRAM,
-                        f"{HY4}'s MTP draft block (Q3_K routed experts, Q8_0 matrices)")
+                        f"{label}'s MTP draft block (Q3_K routed experts, Q8_0 matrices)")
     if q3k is not None:
         out.append(q3k)
     bf16 = _hy4_mtp_spec(man, "mtp", "mtp_revision", HY4_MTP_VRAM,
-                         f"{HY4}'s MTP draft block (Tencent's, BF16, as in AngelSlim's GGUF)")
+                         f"{label}'s MTP draft block (Tencent's, BF16, as in AngelSlim's GGUF)")
     if bf16 is not None:
         out.append(bf16)
     return out
@@ -13679,16 +13712,17 @@ def _hy4_mtp_present(e: dict, d: Path | None, models: Path | None) -> bool:
     return False
 
 
-def hy4_mtp_entry(d: Path | None = None, models: Path | None = None) -> dict | None:
-    """The draft block of Maya's sizes - Tencent's MTP block in a file of its own (download.json's "mtp" / "mtp_q3k":
+def hy4_mtp_entry(d: Path | None = None, models: Path | None = None, quant: str | None = None) -> dict | None:
+    """The draft block of Maya's sizes - Tencent's MTP block in a file of its own (manifest's "mtp" / "mtp_q3k":
     one file for every size, in Maya's repo) - as a MODELS entry (offer_download's form).  Once "mtp_q3k_revision" is
     set, the quantized Q3_K block is the default; before then a local Q3_K copy already on disk (in d or models) is
     taken, and otherwise the published BF16 block is returned.  None: the table has none."""
-    man = read_json(HY4_MANIFEST)
+    man = read_json(hy4_manifest_path(quant))
+    label = HY41 if hy4_is_41(quant) else HY4
     q3k = _hy4_mtp_spec(man, "mtp_q3k", "mtp_q3k_revision", HY4_MTP_QUANT_VRAM,
-                        f"{HY4}'s MTP draft block (Q3_K routed experts, Q8_0 matrices)")
+                        f"{label}'s MTP draft block (Q3_K routed experts, Q8_0 matrices)")
     bf16 = _hy4_mtp_spec(man, "mtp", "mtp_revision", HY4_MTP_VRAM,
-                         f"{HY4}'s MTP draft block (Tencent's, BF16, as in AngelSlim's GGUF)")
+                         f"{label}'s MTP draft block (Tencent's, BF16, as in AngelSlim's GGUF)")
     if q3k is not None and (q3k["published"] or _hy4_mtp_present(q3k, d, models)):
         return q3k
     return bf16 if bf16 is not None else q3k
@@ -13702,17 +13736,17 @@ def hy4_mtp_entry_gib(e: dict | None, chunk: int = 1024) -> float:
     return (e["files"][e["name"]] * scale + int(chunk or 1024) * 3072 * 20) / 2**30
 
 
-def hy4_mtp_gib(chunk: int = 1024) -> float:
+def hy4_mtp_gib(chunk: int = 1024, quant: str | None = None) -> float:
     """The VRAM (GiB) the draft block of Maya's sizes takes on the main GPU, as the engine counts it: its matrices
     (BF16 rounded to Q8_0 at 0.56x, or an already-quantized block at 1.0x) and a prompt chunk of its rows (five F32
     rows a token: src/hy4/hy4_plan.hpp's mtp_rows_bytes).  0 where the table has no block."""
-    return hy4_mtp_entry_gib(hy4_mtp_entry(), chunk)
+    return hy4_mtp_entry_gib(hy4_mtp_entry(quant=quant), chunk)
 
 
 def hy4_pack_mtp_file(pack: Path) -> str | None:
     """The name of the MTP block's own file a pack reads (tensors.txt's `file` lines), or None (a set with the block
     inside, or without one)."""
-    names = {e["name"] for e in hy4_mtp_entries()}
+    names = {e["name"] for e in hy4_mtp_entries() + hy4_mtp_entries("41-maya-xs")}
     if not names:
         return None
     try:
@@ -13732,16 +13766,17 @@ def hy4_mtp_step(a, d: Path, quant: str, models: Path | None = None, entry: dict
     """The draft block's file in d for a Maya size, or None (no drafts: said in step 7).  A file the folder has is
     taken; else it is hard-linked from another Hy4-Flash folder here that has it (one file for every size), else
     downloaded once it is published (asked like the model).  Checked against its sha256 (once, then remembered)."""
-    e = entry if entry is not None else hy4_mtp_entry(d=d, models=models)
+    e = entry if entry is not None else hy4_mtp_entry(d=d, models=models, quant=quant)
     if e is None or quant == HY4_Q4:
         return None
     f = d / e["name"]
     if file_incomplete(e, f) and models is not None:
         link_published(f, e["files"][f.name], e["sha256"][f.name], hy4_places(models, f.name))
     if file_incomplete(e, f) and e["published"]:
-        offer_download(a, f"{HY4}'s draft block ({e['download_gb']:.1f} GB, one file for every size)", d, [f], e)
+        label = HY41 if hy4_is_41(quant) else HY4
+        offer_download(a, f"{label}'s draft block ({e['download_gb']:.1f} GB, one file for every size)", d, [f], e)
     if file_incomplete(e, f) and entry is None:
-        for alt in hy4_mtp_entries():
+        for alt in hy4_mtp_entries(quant):
             if alt["name"] == e["name"]:
                 continue
             af = d / alt["name"]
@@ -13765,13 +13800,14 @@ def hy4_dfly2_entry(quant: str) -> dict | None:
     drafts with its MTP block)."""
     if quant == HY4_Q4:
         return None
-    man = read_json(HY4_MANIFEST)
+    man = read_json(hy4_manifest_path(quant))
     src = hy4_quant_table(quant).get("drafter") or {}
     if not src or not man.get("repo"):
         return None
+    label = HY41 if hy4_is_41(quant) else HY4
     path, (size, sha) = next(iter(src.items()))
     name, folder = Path(path).name, Path(path).parent.as_posix()
-    return {"about": f"{HY4}'s DFly2 drafter for {Q.shown('hy4', quant)}; {man.get('license', 'Tencent Hy License')}",
+    return {"about": f"{label}'s DFly2 drafter for {Q.shown('hy4', quant)}; {man.get('license', 'Tencent Hy License')}",
             "format": "hy4-gguf", "repo": man["repo"], "revision": man.get("revision") or "main",
             "folder": "" if folder == "." else folder, "files": {name: size}, "sha256": {name: sha},
             "download_gb": size / 1e9, "name": name, "published": bool(man.get("revision"))}
@@ -13826,7 +13862,7 @@ def hy4_mtp_need_gib(quant: str, fit: dict, entry: dict | None = None) -> float:
     a pack the engine counts the larger room once (one drafter at a time): the block's."""
     plan = (hy4_layouts(hy4_quant_table(quant)).get(fit.get("layout") or HY4_STANDARD) or {}).get("plan") or {}
     chunk = int(fit.get("chunk") or plan.get("chunk") or 1024)
-    gib = hy4_mtp_entry_gib(entry, chunk) if entry is not None else hy4_mtp_gib(chunk)
+    gib = hy4_mtp_entry_gib(entry, chunk) if entry is not None else hy4_mtp_gib(chunk, quant=quant)
     return hy4_drafter_need_gib(plan, fit, gib)
 
 
@@ -13848,8 +13884,8 @@ def hy4_fast_drafting_fit(quant: str, gpus: list, fit: dict, used: dict | None =
             fit.get("kv_streaming") or hy4_dfly2_entry(quant) is None:
         return None
     usable = float(fit.get("usable") or 0)
-    if fit.get("layout") == HY4_STANDARD and hy4_mtp_entry() is not None and \
-            float(fit.get("need") or 0) + hy4_mtp_gib(int(fit.get("chunk") or 1024)) <= usable:
+    if fit.get("layout") == HY4_STANDARD and hy4_mtp_entry(quant=quant) is not None and \
+            float(fit.get("need") or 0) + hy4_mtp_gib(int(fit.get("chunk") or 1024), quant=quant) <= usable:
         return None                                    # (the MTP block fits: the default drafts with it)
     f8 = hy4_fit(hy4_quant_table(quant), gpus, fit["context"], used=used, layout=fit.get("layout"),
                  pictures=bool(fit.get("vision", True)), ram_gb=ram_gb, drafter=hy4_dfly2_gib(quant), kv="q8")
@@ -13923,7 +13959,8 @@ def hy4_pack_step(a, d: Path, files: list, vis: Path | None = None, mtp: Path | 
     say("  Indexing every tensor of the GGUF files (the weights stay where they are) and the tokenizer ...")
     run([sys.executable, str(ROOT / "tools" / "hy4" / "pack_gguf.py"), "--model", str(d), "--out", str(pack),
          "--mmproj", vis.name if vis is not None else "none", "--mtp", mtp.name if mtp is not None else "none",
-         "--drafter", dfly.name if dfly is not None else "none", "--files"] + [f.name for f in files])
+         "--drafter", dfly.name if dfly is not None else "none", "--files"] +
+        [f.name for f in files if f.suffix == ".gguf"])
     missing = [f for f in need if not (pack / f).exists()]
     if missing:
         fail(f"the pack builder did not write {pack / missing[0]}", "the reason is in the messages above")
@@ -13983,8 +14020,8 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         put = set_vram_reserve(args, "hy4", a.vram_reserve_mib)
         rmark = (mark_reserve, None, False)
         ok(f"VRAM kept free on each GPU: {a.vram_reserve_mib} MiB (--vram-reserve-mib: {put})")
-    inst = {"family": "hy4", "hy4_quant": quant, "quant": HY4_QUANTS.get(quant, HY4), "layout": fit["layout"],
-            "drafting": "on" if drafting else "off"}
+    inst = {"family": "hy4", "hy4_quant": quant, "quant": HY4_QUANTS.get(quant, HY41 if hy4_is_41(quant) else HY4),
+            "layout": fit["layout"], "drafting": "on" if drafting else "off"}
     if quant != HY4_Q4 and hy4_pack_mtp_file(pack):    # (a Maya size with the draft block: "off" is then a choice)
         inst["draft_block"] = True
     if quant != HY4_Q4 and hy4_pack_dfly2_file(pack):  # (... with the DFly2 drafter: the same)
@@ -14004,7 +14041,8 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     inst.update(extra or {})                         # (draft_choice: auto = both fit, the speed calibration picks)
     sampling, effort = Q.model_defaults({"installer": inst})   # (the model's own, every setup: its card's)
     cfg = {"exe": str(HY4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
-           "model_name": HY4_MODEL_NAME, "gpu": [g["index"] for g in pc["gpus"]],
+           "model_name": HY41_MODEL_NAME if hy4_is_41(quant) else HY4_MODEL_NAME,
+           "gpu": [g["index"] for g in pc["gpus"]],
            "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port,
            **({"backend": pc["backend"]} if pc.get("backend") in ("hip", "intel") else {})}
@@ -14038,7 +14076,7 @@ def hy4_smaller_fit(quant: str, gpus: list, pictures: bool = True) -> tuple[str,
     """Where `quant` does not fit these cards even at its smallest context: the largest smaller Maya size that does
     (hy4_fit) and that the setup offers - its files published, the layout it takes there too: (key, layout), or None.
     Another set of files (Tencent's Q4_K_M): any Maya size."""
-    keys = list(HY4_QUANTS)
+    keys = list(HY41_QUANTS if hy4_is_41(quant) else HY4_LEGACY_QUANTS)
     for k in reversed(keys[:keys.index(quant)] if quant in keys else keys):
         q = hy4_quant_table(k)
         if not hy4_layouts(q) or not hy4_published(k):
@@ -14069,7 +14107,7 @@ def hy4_fit_step(a, pc: dict, quant: str, prev_ctx: int | None = None, have=None
     fit = hy4_fit(q, pc["gpus"], a.context, layout=forced, pictures=not a.no_vision, name=name, ram_gb=ram, drafter=dg,
                   kv=kv)
     if "error" not in fit and hy4_layouts(q)[fit["layout"]].get("published") == "hub" and not forced and \
-            read_json(HY4_MANIFEST).get("revision") and \
+            read_json(hy4_manifest_path(quant)).get("revision") and \
             not (have and hy4_layout_in(have(fit["layout"]), quant) == fit["layout"]):
         hub = hy4_layout_hub(quant, fit["layout"])     # (no folder here has this layout's file: is it uploaded?)
         std = hy4_layouts(q).get(HY4_STANDARD)
@@ -14147,8 +14185,8 @@ def hy4_fast_drafting_step(a, pc: dict, quant: str, fit: dict, before: bool = Fa
                    else "at this context the cache is in 8-bit rows by default already" if fit.get("kv") == "q8"
                    else "at this context the cache's older rows live in RAM" if fit.get("kv_streaming")
                    else "the MTP block drafts here, with the default's answers"
-                   if fit.get("layout") == HY4_STANDARD and hy4_mtp_entry() is not None and
-                   float(fit.get("need") or 0) + hy4_mtp_gib(int(fit.get("chunk") or 1024)) <= usable
+                   if fit.get("layout") == HY4_STANDARD and hy4_mtp_entry(quant=quant) is not None and
+                   float(fit.get("need") or 0) + hy4_mtp_gib(int(fit.get("chunk") or 1024), quant=quant) <= usable
                    else f"even with the cache in 8-bit rows the DFly2 drafter has no room at this context "
                         f"({usable:.1f} GB free)")
             (warn if want == "on" else ok)(f"faster drafting: not set up - {why}; the default start")
@@ -14248,7 +14286,7 @@ def set_up_hy4(a, prev: dict) -> Path | None:
     if intel:   # (an Arc card: text only, plain decoding - pictures and the drafters not run there yet)
         if quant == HY4_Q4:
             fail(f"{name} on Intel: only Maya's sizes are run there for now",
-                 f"{ME} --backend intel --setup --model {Q.setup_id('hy4', 'maya-xs')}")
+                 f"{ME} --backend intel --setup --model {Q.setup_id('hy4', '41-maya-xs')}")
         warn(f"{name} on Intel is run by Maya's team on an Arc B580 12 GB (Windows, WSL2), not yet on other Arc cards: "
              "experimental, text only, drafting with the DFly2 drafter - tell us how it goes in an issue")
         a.no_vision = True
@@ -14341,9 +14379,10 @@ def set_up_hy4(a, prev: dict) -> Path | None:
     usable = float(fit.get("usable") or 0)
     # (the engine loads the block only where its room leaves the start as it is but for the experts' places - the
     #  cache's rows, KV streaming - and counts that room with drafting off too: hy4_mtp_need_gib)
-    mtp_e = hy4_mtp_entry(d=d, models=models) if quant != HY4_Q4 else None
-    mtp_e_override = mtp_e if (mtp_e is not None and mtp_e != hy4_mtp_entry()) else None
-    mtp_gib_fn = (lambda chunk=1024: hy4_mtp_entry_gib(mtp_e_override, chunk)) if mtp_e_override is not None else hy4_mtp_gib
+    mtp_e = hy4_mtp_entry(d=d, models=models, quant=quant) if quant != HY4_Q4 else None
+    mtp_e_override = mtp_e if (mtp_e is not None and mtp_e != hy4_mtp_entry(quant=quant)) else None
+    mtp_gib_fn = (lambda chunk=1024: hy4_mtp_entry_gib(mtp_e_override, chunk)) if mtp_e_override is not None else \
+        (lambda chunk=1024: hy4_mtp_gib(chunk, quant=quant))
     if intel:
         mtp_why = "the MTP block is not run on Intel GPUs yet (the DFly2 drafter is)"
     elif quant != HY4_Q4 and mtp_e is not None and how != "dfly2":
@@ -17037,7 +17076,7 @@ def model_option(a) -> str | None:
     hit = Q.resolve(a.model, list(glm_downloads()))   # (GLM-5.3's downloads included)
     if hit is None:
         return (f"--model {a.model}: not a model Maya knows - one of " + ", ".join(named_quants()) +
-                f", {DS4}, {MM3}, {HY4}, cyber-frost = {QWEN_SHOWN}, qwen4 = {QWEN4_SHOWN}, nemochonk = {NEMOCHONK_SHOWN}, "
+                f", {DS4}, {MM3}, {HY41}, cyber-frost = {QWEN_SHOWN}, qwen4 = {QWEN4_SHOWN}, nemochonk = {NEMOCHONK_SHOWN}, "
                 f"{Q.IK2_IDS[0]} = {IK2_SHOWN}, {Q.IK2_SMALL_IDS[0]} = {IK2_SMALL_SHOWN}, or a GLM-5.3-Flash download: " + ", ".join(MODELS))
     family, key = hit
     if family == "glm":
@@ -17138,7 +17177,7 @@ def main() -> int:
     ap.add_argument("--model", metavar="MODEL",
                     help="which model and files (default: asked): a Maya quant - "
                          + ", ".join(named_quants()) +
-                         f" - or {DS4} / {MM3} / {HY4} (their files asked, or --ds4-quant / --mm3-quant / --hy4-quant), "
+                         f" - or {DS4} / {MM3} / {HY41} (their files asked, or --ds4-quant / --mm3-quant / --hy4-quant), "
                          f"cyber-frost = {QWEN_SHOWN}, {Q.IK2_IDS[0]} = {IK2_SHOWN} (Maya-L; an install of unsloth's "
                          f"UD-Q4_K_XL keeps it: {Q.IK2_IDS[3]} / {Q.IK2_IDS[4]} name one), "
                          f"{Q.IK2_SMALL_IDS[0]} = {IK2_SMALL_SHOWN} (IQ2_XXS-mix where it fits, else IQ1_S-mix: "
@@ -17169,11 +17208,10 @@ def main() -> int:
                          "from V100 on and on AMD; with --model-dir: the files you have (the same as --model "
                          "minimax-maya-xs / minimax-maya-s)")
     ap.add_argument("--hy4-quant", choices=list(HY4_QUANTS) + [HY4_Q4],
-                    help=f"{HY4}'s files, Maya's own GGUF quants of it (NVIDIA from V100 on, Linux or Windows; AMD on Linux, "
-                         "and under Windows experimental): maya-xs = Hy4-Flash-Maya-XS (routed experts in 2 bits), maya-s / maya-m / "
-                         "maya-l once they are published; q4_k_m = Tencent's own Q4_K_M from AngelSlim, with MTP "
-                         "drafting (--drafting off: without; run on RTX 30 / A100 and newer, Linux); with "
-                         "--model-dir: the files you have (the same as --model hy4-flash-maya-xs, hy4-flash-q4_k_m ...)")
+                    help=f"{HY41}'s files, Maya's own GGUF quants of it (NVIDIA from V100 on, Linux or Windows; AMD on Linux, "
+                         "and under Windows experimental): 41-maya-xs / 41-maya-s / 41-maya-m / 41-maya-l (same as --model "
+                         "hy4.1-flash-maya-xs ...); legacy Hy4-Flash ids (maya-xs / maya-s / maya-m / maya-l / q4_k_m, "
+                         "or --model hy4-flash-maya-xs ...) still work when passed explicitly")
     ap.add_argument("--qwen-quant", choices=list(QWEN_QUANTS),
                     help=f"Qwen3.8-Flash-Next's files: q5_k_m = {Q.shown('qwen', 'q5_k_m')} (peasantsmith's GGUF), "
                          f"{QWEN_UD} = Qwen3.8-Flash-Next in unsloth's UD-IQ2_XS GGUF (~81 GB with its vision tower; the same as --model "

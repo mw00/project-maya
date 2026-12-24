@@ -27,8 +27,10 @@ import maya  # noqa: E402
 import maya_quants as Q  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-TABLE = json.loads((ROOT / "tools" / "hy4" / "download.json").read_text(encoding="utf-8"))   # (as committed)
-MANIFEST = dict(TABLE, revision="")                # the table before anything is uploaded: no revision
+TABLE = json.loads((ROOT / "tools" / "hy4" / "download.json").read_text(encoding="utf-8"))   # (legacy Hy4-Flash)
+TABLE41 = json.loads((ROOT / "tools" / "hy4" / "download_41.json").read_text(encoding="utf-8"))  # (Hy4.1-Flash)
+MANIFEST = dict(TABLE, revision="")                # the legacy table before anything is uploaded: no revision
+MANIFEST41 = dict(TABLE41, revision="")            # Hy4.1-Flash before trunks are pinned
 XS = MANIFEST["quants"]["Hy4-Flash-Maya-XS"]
 HUB_COMMIT = "c" * 40
 _hub = patch.object(maya, "hy4_on_hub", lambda *a, **k: HUB_COMMIT)   # (the 8 GB-card file: uploaded, unless a test says)
@@ -84,9 +86,33 @@ def manifest(revision="0" * 40, hub=True, only=("Hy4-Flash-Maya-XS",), **quants)
     return man
 
 
-def with_manifest(man):
+def manifest41(revision="0" * 40, only=("Hy4.1-Flash-Maya-XS",), **quants):
+    """Hy4.1-Flash table with a revision and real-sized synthetic trunk entries for unit tests."""
+    man = json.loads(json.dumps(TABLE41))
+    man["revision"] = revision
+    sizes = {"Hy4.1-Flash-Maya-XS": 45 * 10**9, "Hy4.1-Flash-Maya-S": 53 * 10**9,
+             "Hy4.1-Flash-Maya-M": 68 * 10**9, "Hy4.1-Flash-Maya-L": 90 * 10**9}
+    for name, q in man["quants"].items():
+        if only is not None and name not in only:
+            man["quants"][name] = {"files": {}}
+        else:
+            rel = next(iter(q["files"]))
+            q["files"][rel] = [sizes[name], "a" * 64]
+    man["quants"].update(quants)
+    return man
+
+
+def with_manifest(man, man41=None):
     real = maya.read_json
-    return patch.object(maya, "read_json", lambda p: man if Path(p) == maya.HY4_MANIFEST else real(p))
+
+    def fake(p):
+        p = Path(p)
+        if p == maya.HY4_MANIFEST:
+            return man
+        if p == maya.HY41_MANIFEST and man41 is not None:
+            return man41
+        return real(p)
+    return patch.object(maya, "read_json", fake)
 
 
 class Manifest(unittest.TestCase):
@@ -95,7 +121,8 @@ class Manifest(unittest.TestCase):
         self.assertEqual(MANIFEST["repo"], "peasantsmith/Hy4-Flash-Maya-GGUF")
         self.assertIn("LICENSE.hy4-flash", MANIFEST["license"])
         self.assertTrue((ROOT / "LICENSE.hy4-flash").is_file())
-        self.assertEqual(sorted(MANIFEST["quants"]), sorted(maya.HY4_QUANTS.values()))   # (every size has its entry)
+        self.assertEqual(sorted(MANIFEST["quants"]), sorted(maya.HY4_LEGACY_QUANTS.values()))   # (every legacy size has its entry)
+        self.assertEqual(sorted(TABLE41["quants"]), sorted(maya.HY41_QUANTS.values()))          # (every Hy4.1 size has its entry)
         files = dict(XS["files"], **XS["layouts"]["8gb"]["files"], **MANIFEST["ngram"])
         self.assertEqual(len(files), 3)
         for name, (size, sha) in files.items():
@@ -112,17 +139,60 @@ class Manifest(unittest.TestCase):
 
     def test_names_and_defaults(self):
         self.assertEqual(maya.HY4, "Hy4-Flash")
-        self.assertEqual(maya.HY4_QUANTS, {"maya-xs": "Hy4-Flash-Maya-XS", "maya-s": "Hy4-Flash-Maya-S",
-                                           "maya-m": "Hy4-Flash-Maya-M", "maya-l": "Hy4-Flash-Maya-L"})
+        self.assertEqual(maya.HY41, "Hy4.1-Flash")
+        self.assertEqual(maya.HY41_QUANTS, {"41-maya-xs": "Hy4.1-Flash-Maya-XS", "41-maya-s": "Hy4.1-Flash-Maya-S",
+                                            "41-maya-m": "Hy4.1-Flash-Maya-M", "41-maya-l": "Hy4.1-Flash-Maya-L"})
+        self.assertEqual(maya.HY4_LEGACY_QUANTS, {"maya-xs": "Hy4-Flash-Maya-XS", "maya-s": "Hy4-Flash-Maya-S",
+                                                  "maya-m": "Hy4-Flash-Maya-M", "maya-l": "Hy4-Flash-Maya-L"})
         self.assertEqual(maya.HY4_CONTEXTS, [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576])   # (up to the model's 1M)
-        self.assertEqual((maya.HY4_MIN_CC, maya.HY4_TESTED_CONTEXT, maya.HY4_MODEL_NAME), (70, 32768, "hy4-flash"))
+        self.assertEqual((maya.HY4_MIN_CC, maya.HY4_TESTED_CONTEXT, maya.HY4_MODEL_NAME, maya.HY41_MODEL_NAME),
+                         (70, 32768, "hy4-flash", "hy4.1-flash"))
         self.assertEqual((maya.HY4_SAMPLING, maya.HY4_EFFORT), ({"temperature": 0.9, "top_p": 1.0}, "high"))
         self.assertIn("hy4", maya.FAMILIES)
-        self.assertEqual(maya.FAMILY_TITLE["hy4"], "Hy4-Flash")
+        self.assertEqual(maya.FAMILY_TITLE["hy4"], "Hy4.1-Flash")
         self.assertIn("maya-hy4", maya.ENGINE_PROCESSES)
         self.assertIn("hy4", maya.PARALLEL_FAMILIES)
         for t in maya.HY4_PACK_TOOLS:
             self.assertTrue((ROOT / t).is_file(), t)
+
+    def test_hy41_manifest_and_shared_files(self):
+        """Hy4.1-Flash manifest points to live shared files on peasantsmith/Hy4.1-Flash-Maya-GGUF and holds
+        zero-size TODO placeholders for trunks until uploads finish."""
+        self.assertEqual(TABLE41["name"], "Hy4.1-Flash")
+        self.assertEqual(TABLE41["repo"], "peasantsmith/Hy4.1-Flash-Maya-GGUF")
+        self.assertEqual(TABLE41["revision"], "")
+        self.assertEqual([k for k in maya.HY41_QUANTS if maya.hy4_published(k)], [])
+        self.assertEqual(TABLE41["ngram"], {
+            "Engram/Hy4.1-Flash-engram-00002-of-00002.gguf_file": [
+                63360616160, "c05b98537a3753f2084b158a028435f0df41edf52452a21344790a17868def88"]})
+        self.assertEqual(TABLE41["engram_scales"], {
+            "Engram/Hy4.1-Flash-engram-scales.bf16": [
+                1320012832, "93d1419ee6328e04dcbcc9e1a68028022c5336d3dd9336c6f7f8aac376ba503d"]})
+        self.assertEqual(TABLE41["vision"], {
+            "vision/mmproj-Hy4.1-Flash.gguf": [
+                784524128, "5fc9852580978978cff90a49485b3ad0d8d4daf6c8970114bcedc4e694895d44"]})
+        with with_manifest(TABLE, manifest41("b" * 40, only=None)):
+            self.assertEqual([k for k in maya.HY41_QUANTS if maya.hy4_published(k)],
+                             ["41-maya-xs", "41-maya-s", "41-maya-m", "41-maya-l"])
+            e = maya.hy4_entry("41-maya-xs")
+            self.assertEqual(e["repo"], "peasantsmith/Hy4.1-Flash-Maya-GGUF")
+            self.assertEqual(e["dir"], "Hy4.1-Flash-Maya-XS")
+            self.assertEqual(list(e["files"]), [
+                "Hy4.1-Flash-Maya-XS-IQ2_XXS-00001-of-00002.gguf",
+                "Hy4.1-Flash-engram-00002-of-00002.gguf",
+                "Hy4.1-Flash-engram-scales.bf16"])
+            self.assertEqual(e["hub_names"], {
+                "Hy4.1-Flash-engram-00002-of-00002.gguf": "Hy4.1-Flash-engram-00002-of-00002.gguf_file"})
+            base = f"https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF/resolve/{'b' * 40}/"
+            self.assertEqual(maya.file_url(e, "Hy4.1-Flash-engram-00002-of-00002.gguf"),
+                             base + "Engram/Hy4.1-Flash-engram-00002-of-00002.gguf_file")
+            self.assertEqual(maya.file_url(e, "Hy4.1-Flash-engram-scales.bf16"),
+                             base + "Engram/Hy4.1-Flash-engram-scales.bf16")
+            v = maya.hy4_vision_entry("41-maya-xs")
+            self.assertEqual(v["name"], "mmproj-Hy4.1-Flash.gguf")
+            self.assertEqual(maya.file_url(v, "mmproj-Hy4.1-Flash.gguf"), base + "vision/mmproj-Hy4.1-Flash.gguf")
+            self.assertIsNone(maya.hy4_mtp_entry(quant="41-maya-xs"))
+            self.assertIsNone(maya.hy4_dfly2_entry("41-maya-xs"))
 
     def test_exe(self):
         for win, name in ((False, "maya-hy4"), (True, "maya-hy4.exe")):
@@ -162,14 +232,14 @@ class Published(unittest.TestCase):
     """One table switches the sizes on: a size is offered once "revision" is set and it has files with sha256."""
 
     def test_nothing_until_the_revision_is_pinned(self):
-        with with_manifest(MANIFEST):
+        with with_manifest(MANIFEST, MANIFEST41):
             self.assertEqual([k for k in maya.HY4_QUANTS if maya.hy4_published(k)], [])
 
     def test_as_committed(self):
-        """The table of this release: Maya-XS, S, M and L on, at one pinned commit of the repo; the 8 GB-card layout
-        at the same commit (the Hub is not asked)."""
+        """Legacy Hy4-Flash table stays pinned for explicit CLI / installed configs; Hy4.1-Flash waits on trunks."""
         self.assertRegex(TABLE["revision"], r"^[0-9a-f]{40}$")
-        self.assertEqual([k for k in maya.HY4_QUANTS if maya.hy4_published(k)], ["maya-xs", "maya-s", "maya-m", "maya-l"])
+        self.assertEqual([k for k in maya.HY4_LEGACY_QUANTS if maya.hy4_published(k)], ["maya-xs", "maya-s", "maya-m", "maya-l"])
+        self.assertEqual([k for k in maya.HY41_QUANTS if maya.hy4_published(k)], [])
         q = TABLE["quants"]
         self.assertFalse(any("published" in v for v in q.values()))   # (no size switched off)
         self.assertEqual({n[-1]: list(q["Hy4-Flash-Maya-" + n]["files"].items()) for n in ("S", "M", "L")}, {
@@ -242,7 +312,7 @@ class Published(unittest.TestCase):
         with with_manifest(manifest(only=None, hub=False, **{"Hy4-Flash-Maya-S": empty})):
             self.assertFalse(maya.hy4_published("maya-s"))            # (no size and sha256)
         with with_manifest(manifest("d" * 40, only=None, hub=False)):
-            self.assertEqual([k for k in maya.HY4_QUANTS if maya.hy4_published(k)],
+            self.assertEqual([k for k in maya.HY4_LEGACY_QUANTS if maya.hy4_published(k)],
                              ["maya-xs", "maya-s", "maya-m", "maya-l"])
             e = maya.hy4_entry("maya-s")
             trunk = "Hy4-Flash-Maya-S-IQ2_S-00001-of-00002.gguf"
@@ -311,70 +381,72 @@ class Published(unittest.TestCase):
 
     def test_with_a_revision(self):
         with with_manifest(manifest()):
-            self.assertEqual([k for k in maya.HY4_QUANTS if maya.hy4_published(k)], ["maya-xs"])
+            self.assertEqual([k for k in maya.HY4_LEGACY_QUANTS if maya.hy4_published(k)], ["maya-xs"])
             self.assertTrue(maya.hy4_published("maya-xs", "8gb"))
             self.assertFalse(maya.hy4_published("maya-xs", "4gb"))
         s = {"about": "x", "memory_gb": 80, "files": {"Maya-S/Hy4-Flash-Maya-S-00001-of-00002.gguf": [7, "a" * 64]}}
         with with_manifest(manifest(**{"Hy4-Flash-Maya-S": s})):      # (a size switched on by the table alone)
-            self.assertEqual([k for k in maya.HY4_QUANTS if maya.hy4_published(k)], ["maya-xs", "maya-s"])
+            self.assertEqual([k for k in maya.HY4_LEGACY_QUANTS if maya.hy4_published(k)], ["maya-xs", "maya-s"])
             self.assertEqual(maya.hy4_entry("maya-s")["dir"], "Hy4-Flash-Maya-S")
         s["files"] = {"Maya-S/x.gguf": [7, ""]}                       # (no sha256 yet: not offered)
         with with_manifest(manifest(**{"Hy4-Flash-Maya-S": s})):
             self.assertFalse(maya.hy4_published("maya-s"))
 
     def test_the_servers_view(self):
-        """serve/model_pull.py lists maya.hy4_entry(k) of the published sizes, with their download_gb."""
-        with with_manifest(manifest()):
-            got = {k: maya.hy4_entry(k) for k in maya.HY4_QUANTS if maya.hy4_published(k)}
-        self.assertEqual(list(got), ["maya-xs"])
-        self.assertAlmostEqual(got["maya-xs"]["download_gb"], 108.1, places=1)
+        """serve/model_pull.py lists maya.hy4_entry(k) of the published Hy4.1-Flash sizes, with their download_gb."""
+        with with_manifest(TABLE, manifest41()):
+            got = {k: maya.hy4_entry(k) for k in maya.HY41_QUANTS if maya.hy4_published(k)}
+        self.assertEqual(list(got), ["41-maya-xs"])
+        self.assertAlmostEqual(got["41-maya-xs"]["download_gb"], (45 * 10**9 + 63360616160 + 1320012832) / 1e9, places=1)
 
     def test_choice(self):
         a = args()
         self.assertEqual(maya.choose_hy4_quant(args(hy4_quant="maya-m"), {}), "maya-m")
-        with with_manifest(MANIFEST):                                 # (none uploaded: the smallest, with --model-dir)
-            self.assertEqual(maya.choose_hy4_quant(a, {}), "maya-xs")
+        self.assertEqual(maya.choose_hy4_quant(args(hy4_quant="41-maya-m"), {}), "41-maya-m")
+        with with_manifest(MANIFEST, MANIFEST41):                     # (none uploaded: smallest Hy4.1, with --model-dir)
+            self.assertEqual(maya.choose_hy4_quant(a, {}), "41-maya-xs")
             self.assertEqual(maya.choose_hy4_quant(a, {"installer": {"hy4_quant": "maya-s"}}), "maya-s")
-        with with_manifest(manifest()):
-            self.assertEqual(maya.choose_hy4_quant(a, {}), "maya-xs")  # (one uploaded: no question)
-        s = {"about": "experts 3 bits", "memory_gb": 80, "files": {"Maya-S/s-00001-of-00002.gguf": [70 * 10**9, "a" * 64]}}
+        with with_manifest(TABLE, manifest41()):
+            self.assertEqual(maya.choose_hy4_quant(a, {}), "41-maya-xs")  # (one uploaded: no question)
         seen = {}
 
         def choose(title, intro, rows, default, auto):
             seen.update(rows=rows, default=default)
             return default
+        s41 = {"about": "experts 3 bits", "memory_gb": 80,
+               "files": {"Maya-S/Hy4.1-Flash-Maya-S-IQ2_S-00001-of-00002.gguf": [53 * 10**9, "a" * 64]}}
         for ram, want in ((64.0, "Maya-XS"), (128.0, "Maya-S")):      # (by this PC's memory: fit_recommendation)
-            with with_manifest(manifest(**{"Hy4-Flash-Maya-S": s})), patch.object(maya, "choose", choose), \
+            with with_manifest(TABLE, manifest41(**{"Hy4.1-Flash-Maya-S": s41})), \
+                    patch.object(maya, "choose", choose), \
                     patch.object(maya, "mem_gb", return_value=(ram, ram)), \
                     patch.object(maya.S, "gpus", return_value=[card(16)]):
                 picked = maya.choose_hy4_quant(a, {})
-            self.assertEqual(Q.shown("hy4", picked), f"Hy4-Flash · {want}")
+            self.assertEqual(Q.shown("hy4", picked), f"Hy4.1-Flash · {want}")
             self.assertEqual(seen["rows"][0][1], "recommended")
-            self.assertTrue(all(r[0].startswith("Hy4-Flash · ") for r in seen["rows"]))
-        # the table as committed: XS, S, M and L, the one recommended by this PC's RAM + VRAM first; each row says the
-        # PCs the size is for as the model card does (no speeds)
+            self.assertTrue(all(r[0].startswith("Hy4.1-Flash · ") for r in seen["rows"]))
+        # all 4 Hy4.1-Flash sizes published: XS, S, M and L, recommended first; legacy Hy4-Flash hidden from picker
+        man41_all = manifest41(only=None)
         for ram, vram, want in ((32.0, 8, "XS"), (64.0, 8, "XS"), (64.0, 12, "XS"), (64.0, 16, "S"), (48.0, 24, "S"),
                                 (64.0, 24, "M"), (96.0, 16, "M"), (96.0, 24, "L"), (128.0, 32, "L"), (128.0, 8, "XS")):
-            with with_manifest(TABLE), patch.object(maya, "choose", choose), \
+            with with_manifest(TABLE, man41_all), patch.object(maya, "choose", choose), \
                     patch.object(maya, "mem_gb", return_value=(ram, ram)), \
                     patch.object(maya.S, "gpus", return_value=[card(vram)]):
                 picked = maya.choose_hy4_quant(a, {})
-            self.assertEqual(picked, "maya-" + want.lower(), (ram, vram))
+                picked_gb = maya.hy4_entry(picked)["download_gb"]
+            self.assertEqual(picked, "41-maya-" + want.lower(), (ram, vram))
             rows = {r[0].split(" (")[0]: r for r in seen["rows"]}
-            self.assertEqual(sorted(rows), ["Hy4-Flash · Maya-L", "Hy4-Flash · Maya-M", "Hy4-Flash · Maya-S", "Hy4-Flash · Maya-XS",
-                                            "Hy4-Flash · Q4_K_M"])
-            self.assertEqual(seen["rows"][0][:2], (Q.shown("hy4", picked, maya.hy4_entry(picked)["download_gb"]), "recommended"))
-            self.assertIn("for PCs with 56-64 GB of RAM + VRAM", rows["Hy4-Flash · Maya-XS"][2])
-            self.assertIn("IQ3_XXS (3 bits) on layers 24-41", rows["Hy4-Flash · Maya-S"][2])
-            self.assertIn("for PCs with 68-80 GB of RAM + VRAM", rows["Hy4-Flash · Maya-S"][2])
-            self.assertIn("IQ3_XXS (3 bits)", rows["Hy4-Flash · Maya-M"][2])
-            self.assertIn("for PCs with 80-96 GB of RAM + VRAM", rows["Hy4-Flash · Maya-M"][2])
-            self.assertIn("for PCs with 104-128 GB of RAM + VRAM", rows["Hy4-Flash · Maya-L"][2])
+            self.assertEqual(sorted(rows), ["Hy4.1-Flash · Maya-L", "Hy4.1-Flash · Maya-M", "Hy4.1-Flash · Maya-S",
+                                            "Hy4.1-Flash · Maya-XS"])
+            self.assertEqual(seen["rows"][0][:2], (Q.shown("hy4", picked, picked_gb), "recommended"))
+            self.assertIn("for PCs with 56-64 GB of RAM + VRAM", rows["Hy4.1-Flash · Maya-XS"][2])
+            self.assertIn("for PCs with 68-80 GB of RAM + VRAM", rows["Hy4.1-Flash · Maya-S"][2])
+            self.assertIn("for PCs with 80-96 GB of RAM + VRAM", rows["Hy4.1-Flash · Maya-M"][2])
+            self.assertIn("for PCs with 104-128 GB of RAM + VRAM", rows["Hy4.1-Flash · Maya-L"][2])
             self.assertFalse(any("tok/s" in r[2] or "tokens/s" in r[2] for r in seen["rows"]))
 
 
 class Picker(unittest.TestCase):
-    def rows(self, a=None, prev=None, man=None):
+    def rows(self, a=None, prev=None, man=None, man41=None):
         got = {}
 
         def pick(title, intro, opts, default, yes, *x):
@@ -382,7 +454,7 @@ class Picker(unittest.TestCase):
             return default
         a = a or args(model=None)
         with patch.object(maya, "choose", pick), patch.object(maya.S, "gpus", return_value=[]), \
-                with_manifest(man or MANIFEST):
+                with_manifest(man or MANIFEST, man41 if man41 is not None else MANIFEST41):
             got["family"] = maya.choose_family(a, prev or {})
         return got
 
@@ -390,6 +462,7 @@ class Picker(unittest.TestCase):
         with patch.object(maya, "qwen4_fitq_runs_here", return_value=True):
             got = self.rows()
         self.assertNotIn("Hy4-Flash", got["rows"])
+        self.assertNotIn("Hy4.1-Flash", got["rows"])
         self.assertEqual(got["rows"][0], "Qwen4-35B-A3B")            # (FITQ live: Qwen4 first and recommended)
         self.assertEqual(got["rows"][-5:], ["Qwen-3.8-Flash-Next", "Ling-3.2-air", "NemoChonk Nano 95B-A7B",
                                             "Inkling 2 Small", "Inkling 2 Mini"])       # (Inkling-2-Mini's preview the last row)
@@ -398,12 +471,12 @@ class Picker(unittest.TestCase):
             self.assertEqual(self.rows()["family"], "glm")
 
     def test_listed_once_published(self):
-        got = self.rows(man=manifest())
-        self.assertEqual(got["rows"][-5:], ["Hy4-Flash", "Ling-3.2-air", "NemoChonk Nano 95B-A7B", "Inkling 2 Small", "Inkling 2 Mini"])
-        about = got["about"]["Hy4-Flash"]
-        for part in ("Tencent's Hy4-flash", "Hy4-Flash-Maya-XS (108 GB)", "NVIDIA from V100 on", "Linux or Windows",
-                     "pictures (its vision tower", "thinking High or Off", "tool calls", "Tencent's own Q4_K_M (AngelSlim",
-                     "MTP drafting"):
+        got = self.rows(man41=manifest41())
+        self.assertEqual(got["rows"][-5:], ["Hy4.1-Flash", "Ling-3.2-air", "NemoChonk Nano 95B-A7B", "Inkling 2 Small", "Inkling 2 Mini"])
+        self.assertNotIn("Hy4-Flash", got["rows"])
+        about = got["about"]["Hy4.1-Flash"]
+        for part in ("Tencent's Hy4.1-flash", "Hy4.1-Flash-Maya-XS (110 GB)", "NVIDIA from V100 on", "Linux or Windows",
+                     "pictures (its vision tower", "thinking High or Off", "tool calls"):
             self.assertIn(part, about)
         self.assertNotIn("Max", about)
         self.assertNotIn("Maya-S", about)                             # (only the sizes that are uploaded)
@@ -412,20 +485,24 @@ class Picker(unittest.TestCase):
         self.assertIn("under Windows experimental", about)
         for win in (False, True):                                     # (AMD: Linux, and Windows - experimental)
             with patch.object(maya, "WIN", win):
-                self.assertIn("Hy4-Flash", self.rows(args(model=None, backend="hip"), man=manifest())["rows"])
+                self.assertIn("Hy4.1-Flash", self.rows(args(model=None, backend="hip"), man41=manifest41())["rows"])
 
     def test_the_setup_before(self):
         prev = {"exe": "/b/maya-hy4", "args": ["--pack", "/p"], "installer": {"family": "hy4"}}
         got = self.rows(prev=prev)                                    # (set up from a folder before the upload)
-        self.assertEqual((got["rows"][-5], got["family"]), ("Hy4-Flash", "hy4"))
+        self.assertEqual((got["rows"][-5], got["family"]), ("Hy4.1-Flash", "hy4"))
 
     def test_named(self):
         self.assertEqual(maya.choose_family(args(model=maya.HY4), {}), "hy4")
+        self.assertEqual(maya.choose_family(args(model=maya.HY41), {}), "hy4")
         self.assertEqual(maya.choose_family(args(model=None, hy4_quant="maya-xs"), {}), "hy4")
+        self.assertEqual(maya.choose_family(args(model=None, hy4_quant="41-maya-xs"), {}), "hy4")
         self.assertEqual(maya.choose_family(args(model=maya.MM3), {}), "minimax")
 
     def test_model_option(self):
-        for typed, key in (("hy4-flash-maya-xs", "maya-xs"), ("HY4-FLASH-MAYA-S", "maya-s"),
+        for typed, key in (("hy4.1-flash-maya-xs", "41-maya-xs"), ("HY4.1-FLASH-MAYA-S", "41-maya-s"),
+                           ("Hy4.1-Flash-Maya-L", "41-maya-l"), ("Hy4.1-Flash", None),
+                           ("hy4-flash-maya-xs", "maya-xs"), ("HY4-FLASH-MAYA-S", "maya-s"),
                            ("Hy4-Flash-Maya-L", "maya-l"), ("Hy4-Flash", None)):
             a = args(model=typed)
             self.assertIsNone(maya.model_option(a), typed)
@@ -447,7 +524,7 @@ class Picker(unittest.TestCase):
                 patch.object(maya.S, "model_named") as named, \
                 patch.object(maya, "set_up_hy4", return_value=Path("x")) as steps:
             self.assertEqual(maya.set_up(args(), {}), Path("x"))
-        named.assert_called_once_with("Hy4-Flash")
+        named.assert_called_once_with("Hy4.1-Flash")
         steps.assert_called_once()
 
     def test_parallel_is_accepted(self):
@@ -1527,7 +1604,7 @@ class Steps(unittest.TestCase):
                 self.assertRaises(SystemExit):
             maya.main()
         text = " ".join(out.getvalue().split())
-        self.assertIn("--hy4-quant {maya-xs,maya-s,maya-m,maya-l,q4_k_m}", text)
+        self.assertIn("--hy4-quant {41-maya-xs,41-maya-s,41-maya-m,41-maya-l,maya-xs,maya-s,maya-m,maya-l,q4_k_m}", text)
         self.assertIn("hy4-flash-maya-xs", text)
         self.assertNotIn("Hy4-Flash serve one request at a time", text)
         self.assertIn("Hy4-Flash: one decode step of each conversation", text)
@@ -1725,7 +1802,7 @@ class Drafts(unittest.TestCase):
                   patch.object(maya, "build_step", lambda a, pc, llama, target: {"lib_dirs": []}),
                   patch.object(maya, "rotational", return_value=False), patch.object(maya, "configs", return_value=[]),
                   patch.object(maya, "run", run), patch.object(maya, "write_run_script", lambda p, port: "run"),
-                  patch.object(maya, "hy4_mtp_gib", lambda chunk=1024: 3.95), patch.object(maya, "offer_download", offer)):
+                  patch.object(maya, "hy4_mtp_gib", lambda chunk=1024, **kw: 3.95), patch.object(maya, "offer_download", offer)):
             st.enter_context(p)
         with st:
             a = args(model="hy4-flash-maya-xs", model_dir=str(d), no_vision=True, **({"yes": False} if choose else {}),
@@ -2413,7 +2490,7 @@ class Names(unittest.TestCase):
             c = hy4_cfg(Path(t) / "b")
             self.assertEqual((Q.config_key(c), Q.config_label(c)), ("q4_k_m", "Hy4-Flash · Q4_K_M"))
             self.assertEqual(Q.model_defaults(c), ({"temperature": 0.9, "top_p": 1.0}, "high"))
-            self.assertEqual(maya.setup_title(c), "Hy4-Flash")
+            self.assertEqual(maya.setup_title(c), "Hy4.1-Flash")
 
     def test_model_option_and_family_choice(self):
         a = type("A", (), {"model": "hy4-flash", "mm3_quant": None})()
@@ -2423,23 +2500,24 @@ class Names(unittest.TestCase):
         self.assertEqual(maya.choose_family(b, {}), "hy4")
 
     def test_the_setups_picker(self):
-        """The model picker: Hy4-flash's row before Inkling-2-Mini's (the last), one row a family (the picker's keys
-        and its rows line up)."""
+        """The model picker: Hy4.1-Flash's row before Ling-3.2-air's (when Hy4.1-Flash is published), one row a family
+        (the picker's keys and its rows line up)."""
         rows = []
 
         def pick(title, intro, opts, default, yes, *x):
             rows.extend(opts)
-            return len(opts) - 5                       # (Hy4-flash's row: before Ling-3.2-air's, NemoChonk's and Inkling 2's two)
+            return len(opts) - 5                       # (Hy4.1-Flash's row: before Ling-3.2-air's, NemoChonk's and Inkling 2's two)
         a = type("A", (), {"model": None, "gguf_dir": None, "draft": None, "model_dir": None, "yes": True})()
-        with patch.object(maya, "choose", pick), patch.object(maya.S, "gpus", return_value=[]):
+        with patch.object(maya, "choose", pick), patch.object(maya.S, "gpus", return_value=[]), \
+                with_manifest(TABLE, manifest41()):
             self.assertEqual(maya.choose_family(a, {}), "hy4")
-        self.assertEqual(len(rows), len(maya.FAMILIES) + 6)   # (GLM-5.3 (744B): a row of the "glm" family; Ling-3.2-air's row, there once a size can be downloaded; NemoChonk's row, its download list published; Inkling-2-Small's, of the "ik2" family; Qwen4-35B-A3B's, its download list published; DeepSeek-V4.1-Flash-1214's, of the "deepseek" family, its files pinned)
+        self.assertEqual(len(rows), len(maya.FAMILIES) + 6)
         self.assertIn(maya.DS4_1214, [r[0] for r in rows])
         label, note, about = rows[-5]
-        self.assertEqual(label, "Hy4-Flash")
-        self.assertIn("Q4_K_M", about)
+        self.assertEqual(label, "Hy4.1-Flash")
+        self.assertIn("Hy4.1-Flash-Maya-XS", about)
         self.assertIn("pictures", about)
-        self.assertEqual(maya.FAMILY_TITLE["hy4"], "Hy4-Flash")
+        self.assertEqual(maya.FAMILY_TITLE["hy4"], "Hy4.1-Flash")
 
 
 class Setup(unittest.TestCase):

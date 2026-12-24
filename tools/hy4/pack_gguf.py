@@ -199,9 +199,9 @@ def geometry(kv: dict) -> dict:
 
 
 def engram_scales(model: pathlib.Path, rows: int):
-    """The Engram table's row scales beside the set (a table of per-row scaled codes: <name>.engram-scales.bf16, one
-    BF16 a row) - its name, or None.  A file of another size is not this table's: refused."""
-    found = sorted(model.glob("*.engram-scales.bf16"))
+    """The Engram table's row scales beside the set (a table of per-row scaled codes: <name>.engram-scales.bf16 or
+    <name>-engram-scales.bf16, one BF16 a row) - its name, or None.  A file of another size is not this table's: refused."""
+    found = sorted(set(model.glob("*.engram-scales.bf16")) | set(model.glob("*-engram-scales.bf16")))
     if not found:
         return None
     if len(found) > 1 or found[0].stat().st_size != rows * 2:

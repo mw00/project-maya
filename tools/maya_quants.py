@@ -413,6 +413,10 @@ QUANTS = (
     ("deepseek", "maya-m", "Maya-M", "deepseek-maya-m"),
     ("minimax", "gguf-xs", "Maya-XS", "minimax-maya-xs"),
     ("minimax", "gguf-s", "Maya-S", "minimax-maya-s"),
+    ("hy4", "41-maya-xs", "Maya-XS", "hy4.1-flash-maya-xs"),
+    ("hy4", "41-maya-s", "Maya-S", "hy4.1-flash-maya-s"),
+    ("hy4", "41-maya-m", "Maya-M", "hy4.1-flash-maya-m"),
+    ("hy4", "41-maya-l", "Maya-L", "hy4.1-flash-maya-l"),
     ("hy4", "maya-xs", "Maya-XS", "hy4-flash-maya-xs"),
     ("hy4", "maya-s", "Maya-S", "hy4-flash-maya-s"),
     ("hy4", "maya-m", "Maya-M", "hy4-flash-maya-m"),
@@ -496,15 +500,30 @@ DS4_1017_RETIRED = ("gguf-q8", "gguf-q4", "gguf-iq1_s", "gguf-iq1_m", "gguf-iq2_
 DS4_1214_RETIRED = ("1214-gguf-iq1_s", "1214-gguf-iq1_m", "1214-gguf-iq2_xxs", "1214-gguf-q2_k_xl",
                     "1214-gguf-iq3_xxs", "1214-gguf-iq3_s", "1214-gguf-q3_k_xl")
 DS4_RETIRED = DS4_1017_RETIRED + DS4_1214_RETIRED
+# Hy4.1-Flash (replaces legacy Hy4-Flash in the default model picker and catalog; legacy hy4-flash-* IDs still work
+# when explicitly passed on CLI or already installed)
+HY41 = "Hy4.1-Flash"
+HY41_SHOWN = "Hy4.1-Flash"
+HY41_QUANTS = ("41-maya-xs", "41-maya-s", "41-maya-m", "41-maya-l")
+HY4_LEGACY_QUANTS = ("maya-xs", "maya-s", "maya-m", "maya-l", "q4_k_m")
+HY41_MODEL_ALIASES = ("hy4.1-flash", "hy4.1", "hy41-flash", "hy41")
+HY41_ALIASES = {
+    "hy41-flash-maya-xs": "41-maya-xs", "hy4.1-maya-xs": "41-maya-xs",
+    "hy41-flash-maya-s": "41-maya-s", "hy4.1-maya-s": "41-maya-s",
+    "hy41-flash-maya-m": "41-maya-m", "hy4.1-maya-m": "41-maya-m",
+    "hy41-flash-maya-l": "41-maya-l", "hy4.1-maya-l": "41-maya-l",
+}
 MODEL_KEY = {("deepseek", "1214-maya-xs"): DS4_1214, ("deepseek", "1214-maya-s"): DS4_1214,
              ("deepseek", "1214-maya-m"): DS4_1214,
-             **{(f, k): DS4_1214 for f, k, _, _ in DS4_1214_EXL3_QUANTS}}
+             **{(f, k): DS4_1214 for f, k, _, _ in DS4_1214_EXL3_QUANTS},
+             **{("hy4", k): HY41 for k in HY41_QUANTS}}
 SHOWN_KEY = {("deepseek", "1214-maya-xs"): DS4_1214_SHOWN,
              ("deepseek", "1214-maya-s"): DS4_1214_SHOWN,
              ("deepseek", "1214-maya-m"): DS4_1214_SHOWN,
              ("deepseek", "1214-gguf"): DS4_1214_SHOWN,
              **{(f, k): DS4_1214_SHOWN for f, k, _, _ in DS4_1214_UD_QUANTS},
              **{(f, k): DS4_1214_SHOWN for f, k, _, _ in DS4_1214_EXL3_QUANTS},
+             **{("hy4", k): HY41_SHOWN for k in HY41_QUANTS},
              ("qwen", "ud-iq2_xs"): "Qwen-3.8-Flash-Next",
              ("ik2", "iq2_xxs-mix"): "Inkling 2 Small",   # (Inkling 2's other size: its own name on screen)
              ("ik2", "iq1_s-mix"): "Inkling 2 Small"}
@@ -642,7 +661,9 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
         return "qwen", "ud-iq2_xs"
     if low in HY4_IDS:
         return "hy4", "q4_k_m"
-    if low == "hy4":                                   # (the model by its short name: its files then asked)
+    if low in HY41_ALIASES:
+        return "hy4", HY41_ALIASES[low]
+    if low == "hy4" or low in HY41_MODEL_ALIASES:      # (the model by its short name or Hy4.1-Flash: its files then asked)
         return "hy4", None
     if low in IK2_IDS:                                 # (Inkling-2-Mini: the model, or one of its file sets)
         return "ik2", IK2_FILE_IDS.get(low)
@@ -782,11 +803,9 @@ def config_key(cfg: dict) -> str | None:
     if fam == "minimax":
         return inst.get("mm3_quant") or "exl3"
     if fam == "hy4":
-        return inst.get("hy4_quant") or "maya-xs"
+        return str(inst.get("hy4_quant") or "maya-xs").lower()
     if fam == "qwen":   # (its keys are lower case: a hand-edited "UD-IQ2_XS" is the same files and the same name)
         return str(inst.get("qwen_quant") or "q5_k_m").lower()
-    if fam == "hy4":
-        return str(inst.get("hy4_quant") or "q4_k_m").lower()
     if fam == "ik2":
         return str(inst.get("ik2_quant") or IK2_UNSLOTH).lower()   # (a record without one: before Maya's file)
     if fam == "ling":                                  # (a Maya size's key, "maya-s"; a GGUF of the user's own: none)

@@ -405,46 +405,53 @@ class OtherQuantsTest(unittest.TestCase):
             self.assertIsNone(maya.model_option(a), ident)
 
     def test_hy4_only_its_published_sizes_on_nvidia(self):
-        """Hy4-Flash: a size is listed once its files are uploaded (the setup's data), on NVIDIA from V100 on,
-        AMD HIP and Intel Arc - not on a Mac; pulled by its setup id."""
+        """Hy4.1-Flash replaces legacy Hy4-Flash in the catalog: a size is listed once its files are uploaded
+        (the setup's data), on NVIDIA from V100 on, AMD HIP and Intel Arc - not on a Mac; pulled by its setup id.
+        Legacy hy4-flash-* IDs stay hidden from the catalog but still work when pulled explicitly."""
         hy4 = lambda rows: {m["id"]: m for m in rows if m["family"] == "hy4"}   # noqa: E731
-        with mock.patch.object(model_pull, "_hy4_downloads", return_value={}):
+        with mock.patch.object(model_pull, "_hy4_downloads", return_value={}), \
+                mock.patch.object(model_pull, "_hy4_legacy_ids", return_value=set()):
             self.assertEqual(hy4(self.cat()), {})                              # (nothing uploaded: nothing offered)
             with self.assertRaises(ValueError):
-                model_pull.Puller(self.root, lambda i, c: []).start("hy4-flash-maya-xs", None)
-        up = {"maya-xs": {"download_gb": 78.44, "memory_gb": 84, "files": {"a.gguf": 1}, "sha256": {"a.gguf": "0" * 64},
-                          "repo": "peasantsmith/Hy4-Flash-Maya-GGUF", "revision": "abc"}}
+                model_pull.Puller(self.root, lambda i, c: []).start("hy4.1-flash-maya-xs", None)
+        up = {"41-maya-xs": {"download_gb": 109.46, "memory_gb": 52, "files": {"a.gguf": 1}, "sha256": {"a.gguf": "0" * 64},
+                             "repo": "peasantsmith/Hy4.1-Flash-Maya-GGUF", "revision": "abc"}}
         with mock.patch.object(model_pull, "_hy4_downloads", return_value=up):
             got = hy4(self.cat())
-            self.assertEqual(list(got), ["hy4-flash-maya-xs"])                 # (S, M, L: not uploaded)
-            self.assertEqual(got["hy4-flash-maya-xs"], {
-                "id": "hy4-flash-maya-xs", "family": "hy4", "name": "Hy4-Flash · Maya-XS", "group": "maya", "by": "Maya",
-                "note": "reads pictures", "installed": False, "size_gb": 78.4})
-            self.assertIn("hy4-flash-maya-xs", hy4(self.cat(ccs=(70,))))
-            self.assertIn("hy4-flash-maya-xs", hy4(self.cat(ccs=())))          # (no GPU readable: the setup's check says)
+            self.assertEqual(list(got), ["hy4.1-flash-maya-xs"])               # (S, M, L: not uploaded; legacy hidden)
+            self.assertNotIn("hy4-flash-maya-xs", got)
+            self.assertEqual(got["hy4.1-flash-maya-xs"], {
+                "id": "hy4.1-flash-maya-xs", "family": "hy4", "name": "Hy4.1-Flash · Maya-XS", "group": "maya", "by": "Maya",
+                "note": "reads pictures", "installed": False, "size_gb": 109.5})
+            self.assertIn("hy4.1-flash-maya-xs", hy4(self.cat(ccs=(70,))))
+            self.assertIn("hy4.1-flash-maya-xs", hy4(self.cat(ccs=())))        # (no GPU readable: the setup's check says)
             self.assertEqual(hy4(self.cat(ccs=(61,))), {})                     # (Pascal: before maya-hy4's kernels)
-            self.assertIn("hy4-flash-maya-xs", hy4(self.cat("hip", ())))
+            self.assertIn("hy4.1-flash-maya-xs", hy4(self.cat("hip", ())))
             intel_hy4 = hy4(self.cat("intel", ()))
-            self.assertIn("hy4-flash-maya-xs", intel_hy4)
-            self.assertIn("text only", intel_hy4["hy4-flash-maya-xs"]["note"])
+            self.assertIn("hy4.1-flash-maya-xs", intel_hy4)
+            self.assertIn("text only", intel_hy4["hy4.1-flash-maya-xs"]["note"])
             self.assertEqual(hy4(self.cat("metal", ())), {})
-            (self.root / "maya-hy4-flash-maya-xs.json").write_text(json.dumps(
-                {"exe": "maya-hy4", "args": ["--pack", "p"], "installer": {"family": "hy4", "hy4_quant": "maya-xs"}}))
-            self.assertTrue(hy4(self.cat())["hy4-flash-maya-xs"]["installed"])
-        cmd = model_pull.setup_command("hy4-flash-maya-xs", {"installer": {"models_dir": "/m"}})
-        self.assertEqual(cmd[cmd.index("--model"):cmd.index("--download-model")], ["--model", "hy4-flash-maya-xs"])
+            (self.root / "maya-hy4.1-flash-maya-xs.json").write_text(json.dumps(
+                {"exe": "maya-hy4", "args": ["--pack", "p"], "installer": {"family": "hy4", "hy4_quant": "41-maya-xs"}}))
+            self.assertTrue(hy4(self.cat())["hy4.1-flash-maya-xs"]["installed"])
+        cmd = model_pull.setup_command("hy4.1-flash-maya-xs", {"installer": {"models_dir": "/m"}})
+        self.assertEqual(cmd[cmd.index("--model"):cmd.index("--download-model")], ["--model", "hy4.1-flash-maya-xs"])
+        legacy_cmd = model_pull.setup_command("hy4-flash-maya-xs", {"installer": {"models_dir": "/m"}})
+        self.assertEqual(legacy_cmd[legacy_cmd.index("--model"):legacy_cmd.index("--download-model")],
+                         ["--model", "hy4-flash-maya-xs"])
+        self.assertIn("hy4-flash-maya-xs", model_pull._hy4_legacy_ids())
 
     def test_hy4_downloads_read_from_the_setup(self):
-        """_hy4_downloads: maya.py's own table - the published sizes only; a setup without it offers none."""
+        """_hy4_downloads: maya.py's own Hy4.1-Flash table - the published sizes only; a setup without it offers none."""
         sys.path.insert(0, str(model_pull.ROOT))
         import maya
-        entry = {"download_gb": 78.4, "memory_gb": 84, "files": {}, "sha256": {}, "repo": "r", "revision": "c"}
-        with mock.patch.object(maya, "HY4_QUANTS", {"maya-xs": "Hy4-Flash-Maya-XS", "maya-s": "Hy4-Flash-Maya-S"},
+        entry = {"download_gb": 109.5, "memory_gb": 52, "files": {}, "sha256": {}, "repo": "r", "revision": "c"}
+        with mock.patch.object(maya, "HY41_QUANTS", {"41-maya-xs": "Hy4.1-Flash-Maya-XS", "41-maya-s": "Hy4.1-Flash-Maya-S"},
                                create=True), \
-                mock.patch.object(maya, "hy4_published", lambda k: k == "maya-xs", create=True), \
+                mock.patch.object(maya, "hy4_published", lambda k: k == "41-maya-xs", create=True), \
                 mock.patch.object(maya, "hy4_entry", lambda k: dict(entry, key=k), create=True):
-            self.assertEqual(model_pull._hy4_downloads(), {"maya-xs": dict(entry, key="maya-xs")})
-        with mock.patch.object(maya, "HY4_QUANTS", {"maya-xs": "x"}, create=True), \
+            self.assertEqual(model_pull._hy4_downloads(), {"41-maya-xs": dict(entry, key="41-maya-xs")})
+        with mock.patch.object(maya, "HY41_QUANTS", {"41-maya-xs": "x"}, create=True), \
                 mock.patch.object(maya, "hy4_published", mock.Mock(side_effect=SystemExit(1)), create=True):
             self.assertEqual(model_pull._hy4_downloads(), {})
 

@@ -4752,7 +4752,7 @@ __global__ void __launch_bounds__(256) add_argmax_p2_kernel(const float* __restr
     }
 }
 
-// Fused DFly2.1 LC prep: 2 blocks run concurrently — block 0 norms hrow into xq[0..E-1],
+// Fused DFly2.1 LC prep: 2 blocks run concurrently - block 0 norms hrow into xq[0..E-1],
 // block 1 embeds *id_ptr (or reads e0) and norms into xq[E..2E-1], directly in Q8_0.
 __global__ void __launch_bounds__(256) dfly_lc_prep_q8_kernel(const float* __restrict__ hrow,
                                                               const float* __restrict__ hnorm,
@@ -6664,7 +6664,7 @@ p2p_rs_ag_bf16_kernel(int me, int n_peers, float* __restrict__ buf, int n, P2PAr
     const int p = (WPP == 1) ? grp : ((me + grp) % n_peers);
     const int slice = n / n_peers;
     const int slice8 = slice >> 3;
-    // Phase 1: Reduce-Scatter — rotated peer mapping (me + grp) % n_peers avoids N-to-1 PCIe receiver incast
+    // Phase 1: Reduce-Scatter - rotated peer mapping (me + grp) % n_peers avoids N-to-1 PCIe receiver incast
     if (grp < n_peers) {
         const float4* s4 = (const float4*) (buf + (size_t) p * slice);
         const float4* pl4 = plus ? (const float4*) (plus + (size_t) p * slice) : nullptr;
@@ -6740,7 +6740,7 @@ p2p_rs_ag_bf16_kernel(int me, int n_peers, float* __restrict__ buf, int n, P2PAr
         my_ag[i] = out;
     }
     __syncthreads();
-    // Phase 3: All-Gather — rotated peer broadcast
+    // Phase 3: All-Gather - rotated peer broadcast
     if (grp < n_peers && p != me) {
         uint4* d4 = (uint4*) (a.ag_buf[p] + slot_off + (size_t) me * slice);
         for (int i = subw * 32 + lane; i < slice8; i += WPP * 32) d4[i] = my_ag[i];

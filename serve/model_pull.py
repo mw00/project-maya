@@ -330,14 +330,25 @@ def _ds4_1214_download(key: str) -> dict | None:
 
 
 def _hy4_downloads() -> dict:
-    """Hy4-Flash's downloads, by the setup's key ("maya-xs"): the sizes whose files are uploaded (maya.hy4_published),
-    each as maya.hy4_entry says it - a size is listed the day its files are, by the setup's data alone."""
+    """Hy4.1-Flash's downloads, by the setup's key ("41-maya-xs"): the sizes whose files are uploaded
+    (maya.hy4_published), each as maya.hy4_entry says it - replaces legacy Hy4-Flash in the catalog."""
     try:
         sys.path.insert(0, str(ROOT))
         import maya                                    # (the setup's own table; nothing runs on import)
-        return {k: maya.hy4_entry(k) for k in maya.HY4_QUANTS if maya.hy4_published(k)}
+        return {k: maya.hy4_entry(k) for k in maya.HY41_QUANTS if maya.hy4_published(k)}
     except (Exception, SystemExit):  # noqa: BLE001 - a manifest not readable: not offered
         return {}
+
+
+def _hy4_legacy_ids() -> set:
+    """Legacy Hy4-Flash setup ids (hy4-flash-maya-*) accepted by /api/pull when requested explicitly, though hidden
+    from /api/catalog (replaced by Hy4.1-Flash)."""
+    try:
+        sys.path.insert(0, str(ROOT))
+        import maya
+        return {Q.setup_id("hy4", k) for k in maya.HY4_LEGACY_QUANTS if maya.hy4_published(k) and Q.setup_id("hy4", k)}
+    except (Exception, SystemExit):  # noqa: BLE001
+        return set()
 
 
 def _qwen4_downloads() -> dict:
@@ -541,6 +552,8 @@ class Puller:
         backend = (cfg or {}).get("backend") or "cuda"
         ccs = _nvidia_ccs(backend)
         manual = {i for i, fam, key, _ in MANUAL_OTHER if _offered(fam, key, backend, ccs)}
+        if backend != "metal" and (backend in ("hip", "intel") or not ccs or max(ccs) >= HY4_MIN_CC):
+            manual |= _hy4_legacy_ids()
         ident = str(ident or "").strip().lower()
         ident = ident.removesuffix(":latest")
         if ident not in known and ident not in manual:
