@@ -136,7 +136,7 @@ void usage() {
                  "           [--suffix-draft N]\n"
                  "           [--vision on|off] [--mmap-experts on|off|auto] [--experts N (lossy: the router's top N)]\n"
                  "           [--parallel N (--serve: N conversations at once)]\n"
-                 "           [--ssd-cache GB|auto|off [--ssd-policy lru|lfu]]   (the in-place experts in a RAM store; opt-in)\n"
+                 "           [--ssd-cache GB|auto|off [--ssd-policy lru|lfu|hyp]]   (the in-place experts in a RAM store; opt-in)\n"
                  "           [--ablate DIRECTION.gguf|ADAPTER.gguf [--ablate-layer N] [--ablate-scale F]\n"
                  "            [--ablate-default on|off]]   (--serve: GEN ablate=0|1 per request)\n"
                  "           (--ids I,J,... | @FILE [--images FILE] [--n N] [--dump-logits FILE] | --ppl FILE | --serve\n"
@@ -1555,6 +1555,16 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             std::snprintf(b, sizeof b, " store_hit=%.3f store_miss=%.3f store_wait_ms=%.3f",
                           (double) (s.store_hits - s_dec.store_hits) / fed, (double) (s.store_misses - s_dec.store_misses) / fed,
                           (s.store_wait_ms - s_dec.store_wait_ms) / fed);
+            out += b;
+            std::snprintf(b, sizeof b,
+                          " store_guess=%.3f store_guse=%.3f store_gwaste=%.3f store_cancel=%.3f store_evict=%.3f store_noslot=%.3f store_put=%.3f",
+                          (double) (s.store_guesses - s_dec.store_guesses) / fed,
+                          (double) (s.store_guess_used - s_dec.store_guess_used) / fed,
+                          (double) (s.store_guess_wasted - s_dec.store_guess_wasted) / fed,
+                          (double) (s.store_cancelled - s_dec.store_cancelled) / fed,
+                          (double) (s.store_evicted - s_dec.store_evicted) / fed,
+                          (double) (s.store_no_slot - s_dec.store_no_slot) / fed,
+                          (double) (s.store_put - s_dec.store_put) / fed);
             out += b;
         }
         if (s.helper_held > 0) {   // (DS4_HELPER: experts a token the helper GPU computed, the CPU lane for it after
@@ -4553,11 +4563,11 @@ int main(int argc, char** argv) {
             }
         } else if (a == "--ssd-policy") {
             const std::string v = val("--ssd-policy");
-            if (v != "lru" && v != "lfu") {
-                std::fprintf(stderr, "--ssd-policy needs lru or lfu, not \"%s\"\n", v.c_str());
+            if (v != "lru" && v != "lfu" && v != "hyp" && v != "hyperbolic") {
+                std::fprintf(stderr, "--ssd-policy needs lru, lfu, or hyp, not \"%s\"\n", v.c_str());
                 return 2;
             }
-            o.ssd_policy = v == "lfu" ? 1 : 0;
+            o.ssd_policy = (v == "hyp" || v == "hyperbolic") ? 2 : v == "lfu" ? 1 : 0;
         } else if (a == "--experts") o.experts = (int) num("--experts", 1, 256, true);
         else if (a == "--images") images = val("--images");
         else if (a == "--encode-image") enc_rgb = val("--encode-image");

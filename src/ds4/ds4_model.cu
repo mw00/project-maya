@@ -10229,7 +10229,7 @@ struct Model::Impl {
                 // (the RAM store holds a file item's expert: copied out of its slot by io as a RAM-tier one is - the
                 //  same bytes, no read - and pinned until the copy has landed; DS4_STORE_FLOW=0: read as before)
                 if (store_flow && it.ram == nullptr && it.hsrc == nullptr && it.keep == nullptr && store_reads(l, it.e))
-                    it.sto = store->acquire(l.il, it.e);
+                    it.sto = store->acquire(l.il, it.e, false);
                 int nj = 0;
                 for (int r = 0; r < 3; ++r) {
                     if (it.sto >= 0) {
@@ -12562,9 +12562,20 @@ struct Model::Impl {
         c.budget = (size_t) bytes;
         c.floor = (size_t) (std::max(0.0, store_env("DS4_STORE_FLOOR_GB", 4.0)) * 1e9);
         c.grow_room = std::max(c.floor, (size_t) (std::max(0.0, store_env("DS4_STORE_GROW_GB", 8.0)) * 1e9));
-        c.policy = o.ssd_policy == 1 ? ExpertStore::kLfu : ExpertStore::kLru;
-        if (const char* v = ds4_env("DS4_STORE_POLICY"))   // (beside the flag's default)
-            if (o.ssd_policy == 0 && std::string(v) == "lfu") c.policy = ExpertStore::kLfu;
+        c.policy = o.ssd_policy == 2 ? ExpertStore::kHyp
+                 : o.ssd_policy == 1 ? ExpertStore::kLfu
+                                     : ExpertStore::kLru;
+        if (const char* v = ds4_env("DS4_STORE_POLICY")) {   // explicit env overrides CLI flag for A/B sweeps
+            const std::string pol(v);
+            if (pol == "hyp" || pol == "hyperbolic") c.policy = ExpertStore::kHyp;
+            else if (pol == "lfu") c.policy = ExpertStore::kLfu;
+            else if (pol == "lru") c.policy = ExpertStore::kLru;
+        }
+        const double def_dec = c.policy == ExpertStore::kHyp ? 0.98 : (double) c.decay;
+        const double dec = store_env("DS4_STORE_DECAY", def_dec);
+        if (std::isfinite(dec) && dec > 0.0 && dec <= 1.0) c.decay = (float) dec;
+        c.decay_every = std::max(0, (int) store_env("DS4_STORE_DECAY_EVERY", (double) c.decay_every));
+        c.hyp_k = std::max(1, std::min(256, (int) store_env("DS4_STORE_HYP_K", (double) c.hyp_k)));
         c.readers = std::max(1, std::min(64, (int) store_env("DS4_STORE_THREADS", 8.0)));
 #if defined(_WIN32)
         c.unbuffered = store_env("DS4_STORE_UNBUFFERED", 0.0) != 0;   // (Windows: the buffered handles by default)
@@ -12710,7 +12721,7 @@ struct Model::Impl {
         std::fprintf(stderr, "ds4: RAM store (--ssd-cache): up to %zu experts across %zu size classes (avg %.1f MB, %.1f GB; "
                              "the CPU lane reads %zu in place), %s, %d readers, %s; below %.1f GB of free RAM it gives RAM back\n",
                      store->slots_max(), store->num_classes(), avg_sb / 1e6, store->budget_bytes() / 1e9, lane,
-                     c.policy == ExpertStore::kLfu ? "lfu" : "lru", c.readers,
+                     c.policy == ExpertStore::kHyp ? "hyp" : c.policy == ExpertStore::kLfu ? "lfu" : "lru", c.readers,
                      direct ? "reads past the page cache" : "reads through the page cache (no unbuffered handle)",
                      c.floor / 1e9);
         if (store_env("DS4_STORE_PRELOAD", 1.0) != 0) {
@@ -12729,10 +12740,26 @@ struct Model::Impl {
             }
             for (const auto& x : unseen)
                 if (store->covers(x.first)) list.push_back(x);
+            std::vector<float> heats;
+            if (!prof.empty()) {
+                uint32_t max_p = 0;
+                for (const auto& x : list) {
+                    const size_t idx = (size_t) x.first * g.n_exp + x.second;
+                    if (idx < prof.size() && prof[idx] > max_p) max_p = prof[idx];
+                }
+                if (max_p > 0) {
+                    heats.reserve(list.size());
+                    for (const auto& x : list) {
+                        const size_t idx = (size_t) x.first * g.n_exp + x.second;
+                        const uint32_t cnt = idx < prof.size() ? prof[idx] : 0u;
+                        heats.push_back(4.0f * (float) cnt / (float) max_p);
+                    }
+                }
+            }
             const double t0 = now_ms();
             struct RelPinSen { std::function<void()>& f; ~RelPinSen() { if (f) f(); } } rel_pin_guard{rel_pin_sen};
             if (arm_pin_sen) arm_pin_sen();
-            const size_t n = store->preload(list, 0);
+            const size_t n = store->preload(list, 0, heats.empty() ? nullptr : &heats);
             if (rel_pin_sen) rel_pin_sen();
             std::fprintf(stderr, "ds4: RAM store: %zu experts read in at load (%.1f GB, %.1f s) - the profile's hottest "
                                  "CPU-lane experts first (%zu)%s\n",
@@ -17588,6 +17615,7 @@ struct Model::Impl {
         st.store_no_slot = c.no_slot.load(std::memory_order_relaxed);
         st.store_guesses = c.guesses.load(std::memory_order_relaxed);
         st.store_guess_used = c.guess_used.load(std::memory_order_relaxed);
+        st.store_guess_wasted = c.guess_wasted.load(std::memory_order_relaxed);
         st.store_cancelled = c.cancelled.load(std::memory_order_relaxed);
         st.store_put = c.put.load(std::memory_order_relaxed);
         st.store_evicted = c.evicted.load(std::memory_order_relaxed);
@@ -18743,8 +18771,8 @@ struct Model::Impl {
                 std::memset(rk, 0, 1024);
                 ahead_for[(size_t) j] = seq + (unsigned) a;
             }
-            for (int t = 0; t < T; ++t)
-                for (int i = 0; i < m; ++i) {
+            for (int i = 0; i < m; ++i)
+                for (int t = 0; t < T; ++t) {
                     const int e = r.ahead[t][(a - 1) * kAhead1 + i];
                     if (e < 0 || e >= n.n_exp || e >= (int) n.slot.size()) continue;
                     fl[e] |= a == 2 ? 4 : (i < n.k_exp ? 3 : 2);
