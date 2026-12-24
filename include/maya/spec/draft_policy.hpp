@@ -91,8 +91,9 @@ public:
 private:
     static int bucket(int match);
     double mtp_tokens(int t) const;
-    bool fit_params(int band, double& c0, double& c1) const;
-    double row_ms(int rows) const;     // smooth affine cost estimate c0 + c1*(rows - 1) for this context band
+    bool fit_curve(int band, double curve[kMaxT + 1], double& c0, double& c1, double* d_out = nullptr,
+                   bool* fit_ready_out = nullptr) const;
+    double row_ms(int rows) const;     // smooth monotone convex-or-linear cost estimate for this context band
     double sample_cap(int rows) const; // a round time counts as this at most (twice what the size is known to cost)
     bool stale(int rows) const;        // measured, but not for kStale rounds
 
@@ -106,7 +107,8 @@ private:
     std::array<std::array<double, kMaxT + 1>, kBands> last_{};              // the round each size was last measured
     struct Fit {
         double n = 0.0;
-        double sw = 0.0, sx = 0.0, sxx = 0.0, sy = 0.0, sxy = 0.0;
+        double sw = 0.0, sx = 0.0, sxx = 0.0, sxxx = 0.0, sxxxx = 0.0;
+        double sy = 0.0, sxy = 0.0, sxxy = 0.0;
         double ew_tok = 0.0, ew_ms = 0.0;
     };
     std::array<Fit, kBands> fit_{};

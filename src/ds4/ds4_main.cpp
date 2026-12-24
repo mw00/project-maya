@@ -459,9 +459,10 @@ struct DraftCost {
 // tok.  dc (DS4_DRAFT_COST, above): how many of the drafts by their cost
 bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, float temperature, float top_p, int top_k,
            float min_p, unsigned long long seed, unsigned long long& counter, std::vector<int>& out, int& offered,
-           int& accepted, std::string& err, float cum_min = -1.0f, Lookup* lk = nullptr, DraftCost* dc = nullptr) {
+           int& accepted, std::string& err, float cum_min = -1.0f, Lookup* lk = nullptr, DraftCost* dc = nullptr, bool* made_none = nullptr) {
     out.clear();
     offered = accepted = 0;
+    if (made_none != nullptr) *made_none = false;
     const double t0 = now_ms();
     int match = 0;
     const bool drafter = spec && room > 1 && m.draft_block() > 0;
@@ -520,6 +521,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             while (n < (int) drafts.size() && n < room - 1 && n < maya::spec::DraftPolicy::kMaxT - 1 &&
                    conf[(size_t) n] >= eff_conf)
                 ++n;
+            if (made_none != nullptr) *made_none = (n == 0);
             double q[maya::spec::DraftPolicy::kMaxT];
             dc->alone.chain(conf.data(), n, q);
             keep = dc->alone.window(q, n, room) - 1;
@@ -2341,9 +2343,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 const bool try_spec = (r.spec < 0 ? spec : r.spec != 0) && !cool;
                 m.set_logprobs(r.logprobs, close_think ? r.think_end : -1);
                 if (lk != nullptr) lk->trust_req = r.trust;
+                bool mn = false;
                 if (!round(m, tok, room, try_spec, r.conf >= 0 ? r.conf : conf_min, r.temperature, r.top_p, r.top_k,
                            r.min_p, r.seed, counter, got,
-                           off, acc, err, r.cum, r.lookup == 0 ? nullptr : lk, dc)) {
+                           off, acc, err, r.cum, r.lookup == 0 ? nullptr : lk, dc, &mn)) {
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
                     fault_why = err + " - after " + std::to_string(produced) + " tokens, at position " +
                                 std::to_string(m.pos()) + " of a " + std::to_string(m.max_context()) +
@@ -2355,7 +2358,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 }
                 d_off += off;
                 d_acc += acc;
-                cool = (dc == nullptr || r.cum >= 0) && try_spec && off == 0;
+                cool = try_spec && off == 0 && (dc == nullptr || r.cum >= 0 || mn);
                 if (close_think && !got.empty()) got.back() = r.think_end;   // (room 1: one token, not fed yet)
                 std::reverse(got.begin(), got.end());
                 if (r.logprobs >= 0) got_lp = lp_take(m, got.size());
@@ -3047,9 +3050,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 const bool try_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
                 const long long lw0 = L ? L->windows : 0, lo0 = L ? L->offered : 0, la0 = L ? L->accepted : 0;
                 const maya::ds4::Stats rs0 = m.stats();
+                bool mn = false;
                 const bool rok = round(m, a.tok, room, try_spec, a.r.conf >= 0 ? a.r.conf : conf_min, a.r.temperature,
                                        a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed, a.counter, a.got, off, acc, err,
-                                       a.r.cum, L, dc);
+                                       a.r.cum, L, dc, &mn);
                 add_step_stats(a, rs0, m.stats(), false);
                 if (!rok) {
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
@@ -3064,7 +3068,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         a.lk_off += L->offered - lo0;
                         a.lk_acc += L->accepted - la0;
                     }
-                    a.cool = (dc == nullptr || a.r.cum >= 0) && try_spec && off == 0;
+                    a.cool = try_spec && off == 0 && (dc == nullptr || a.r.cum >= 0 || mn);
                     if (closing && !a.got.empty()) a.got.back() = a.r.think_end;
                     std::reverse(a.got.begin(), a.got.end());
                     if (a.r.logprobs >= 0) a.got_lp = lp_take(m, a.got.size());
@@ -3201,6 +3205,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 std::vector<int> plen, pcap, pix;
                 int fixed_rows = 0;
                 double fixed_tok = 0.0;
+                std::vector<uint8_t> made_none((size_t) nn, 0);
                 for (int i = 0; i < nn && !failed; ++i) {
                     if (!tried[(size_t) i]) {
                         const int fr = 1 + (lk_trusted[(size_t) i] ? (int) drafts[(size_t) i].size() : 0);
@@ -3215,6 +3220,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     const float raw_cmin = a.r.conf >= 0 ? a.r.conf : conf_min;
                     if (sp != nullptr && a.r.cum < 0) {
                         const float cmin = raw_cmin >= 0.0f ? raw_cmin : 0.05f;
+                        const float cool_floor = raw_cmin >= 0.0f ? raw_cmin : 0.5f;
+                        if (d.empty() || conf.empty() || room_all[(size_t) i] <= 1 || !(conf[0] >= cool_floor))
+                            made_none[(size_t) i] = 1;
                         int n = 0;
                         while (n < (int) d.size() && n < room_all[(size_t) i] - 1 &&
                                n < maya::spec::DraftPolicy::kMaxT - 1 && conf[(size_t) n] >= cmin)
@@ -3294,7 +3302,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                                    a.counter++);
                             if (closing[(size_t) i]) a.tok = a.r.think_end;
                             if (a.r.logprobs >= 0) a.tok_lp = lp_take(m, 1).back();
-                            a.cool = (dc == nullptr || a.r.cum >= 0) && tried[(size_t) i] != 0;
+                            a.cool = tried[(size_t) i] != 0 && (dc == nullptr || a.r.cum >= 0 || made_none[(size_t) i]);
                         }
                         toks_all = nn;
                         stepped = true;
@@ -3344,7 +3352,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                             a.counter += (unsigned long long) acc + 1;
                             a.d_off += (long long) d.size();
                             a.d_acc += acc;
-                            a.cool = (dc == nullptr || a.r.cum >= 0) && tried[(size_t) i] && d.empty();
+                            a.cool = tried[(size_t) i] && d.empty() && (dc == nullptr || a.r.cum >= 0 || made_none[(size_t) i]);
                             a.got.assign(d.begin(), d.begin() + acc);
                             a.got.push_back(next);
                             if (closing[(size_t) i]) a.got.back() = a.r.think_end;
@@ -5088,15 +5096,16 @@ int main(int argc, char** argv) {
             if (got.empty()) {
                 int off = 0, acc = 0;
                 const bool try_spec = spec && !cool;
+                bool mn = false;
                 if (!round(m, tok, n - (int) out.size(), try_spec, eff_dspark_conf, temp, 1.0f, temp > 0 ? 64 : 1, 0.0f,
-                           cli_seed, counter, got, off, acc, err, -1.0f, lk.get(), dc.get())) {
+                           cli_seed, counter, got, off, acc, err, -1.0f, lk.get(), dc.get(), &mn)) {
                     std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
                     return 1;
                 }
                 d_off += off;
                 d_acc += acc;
                 ++rounds;
-                cool = dc == nullptr && try_spec && off == 0;
+                cool = try_spec && off == 0 && (dc == nullptr || mn);
                 std::reverse(got.begin(), got.end());
             }
             tok = got.back();
