@@ -2478,6 +2478,7 @@ struct Model::Impl {
     std::vector<SeqState> sqs;   // empty: one conversation (Options::seqs 1)
 
     // ---- shared VMM KV pool (opt-in: MAYA_DS4_KV_POOL=1 + MAYA_DS4_KV_POOL_TOKENS) ----
+#if !defined(MAYA_USE_HIP)
     struct KvPoolArr {
         uint8_t* va = nullptr;
         size_t gran = 0, row_bytes = 0, rows_per_chunk = 0, chunks_total = 0, mapped = 0;
@@ -2786,6 +2787,37 @@ struct Model::Impl {
         }
         return true;
     }
+#else  // HIP: CUDA VMM is not available - the pool is not built; the switches are refused at load, the hooks are no-ops
+    struct KvPoolArr {
+        uint8_t* va = nullptr;
+    };
+    struct KvPoolSlot {
+        std::vector<std::vector<KvPoolArr>> ckv, ik;
+    };
+    bool kv_pool_on = false;
+    uint64_t kv_pool_granule = 1;
+    std::vector<KvPoolSlot> kv_pool_slots;
+    std::vector<uint8_t> kv_pool_pending_reset;
+    bool kv_pool_init(std::string& err) {
+        const char* on = ds4_env("DS4_KV_POOL");
+        if (on != nullptr && std::atoi(on) != 0) {
+            err = "MAYA_DS4_KV_POOL needs CUDA VMM; not built for HIP";
+            return false;
+        }
+        return true;
+    }
+    bool kv_pool_arr_reserve(KvPoolArr&, int, size_t, size_t, uint8_t*& out, std::string& err) {
+        out = nullptr;
+        err = "MAYA_DS4_KV_POOL needs CUDA VMM; not built for HIP";
+        return false;
+    }
+    bool kv_pool_ensure(int, uint64_t, std::string&) { return true; }
+    void kv_pool_set_state(int, bool, bool) {}
+    bool kv_pool_take_preempted(int) { return false; }
+    size_t kv_pool_mapped_bytes(size_t) const { return 0; }
+    size_t kv_pool_mapped_total() const { return 0; }
+    void kv_pool_note_changed(bool) {}
+#endif
     int sq_bound = 0;
     std::vector<int> sq_base;
     std::vector<int> mrows;      // the last multi step's rows' conversations (sample_multi)
