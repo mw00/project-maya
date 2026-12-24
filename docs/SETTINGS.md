@@ -1742,6 +1742,7 @@ largest where the CPU lane runs many experts, and nothing where VRAM already hol
 | --- | --- | --- |
 | `MAYA_DS4_DENSE_REQ` | off | `q5_k`, `q4_k` or `iq4_xs`: the Q8_0 dense matrices below re-quantized to that type at load (changes the answers a little). The GPU kernels are in every build; the conversion needs the native-experts build (ggml) - without it the matrices stay Q8_0, with a log line |
 | `MAYA_DS4_DENSE_REQ_MATCH` | `attn.wq_b,attn.wo_a,attn.wo_b` | the matrices it takes: a comma-separated list, a tensor whose name contains one of them |
+| `MAYA_DS4_IQ4XS_IMMA` | off | `1`: CUDA compute capability 8.0+ int8 tensor-core (`mma.sync.m16n8k32`) GEMV/GEMM for `IQ4_XS` dense matrices (`MAYA_DS4_DENSE_REQ=iq4_xs` or native `IQ4_XS` dense packs; `k >= 1024`, `k % 256 == 0`, `n % 16 == 0`; `2`: also `k < 1024`). Repacked in host memory at load (zero extra VRAM, on-disk cache unchanged; last FP32 bits may differ from `ds4_iq`'s dp4a reduction order); falls back to the dp4a path on older GPUs, AMD HIP, and Intel SYCL (alias `DS4_IQ4XS_IMMA`) |
 
 ## DeepSeek: projecting a direction out (`--ablate`)
 

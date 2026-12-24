@@ -5,6 +5,7 @@
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
 
 #include "ds4_iq.cuh"
+#include "ds4_imma4.cuh"
 #include "ds4_numerics.cuh"
 #include "ds4_par_exp.h"   // (DS4_LANE_PARITY: the CPU lane's MXFP4 rows reproduce this SwiGLU bit for bit)
 
@@ -1916,7 +1917,7 @@ size_t row_stride(const x3::Mat& m) {   // values (BF16) or bytes (MXFP4, Q8_0, 
     if (m.ld > 0) return (size_t) m.ld;
     return m.fmt == kFmtMXFP4 ? mx_row_bytes(m.k)
            : m.fmt == kFmtQ8_0 ? q8_row_bytes(m.k)
-           : m.fmt == kFmtGG   ? type_row_bytes(m.gg_type, m.k)
+           : (m.fmt == kFmtGG || m.fmt == kFmtImma4) ? type_row_bytes(m.gg_type, m.k)
                                : (size_t) m.k;
 }
 // whether a layer's gate / up (gu) or its down is MXFP4 - these kernels - or a low-bit type (ds4_iq's)
@@ -2069,6 +2070,11 @@ x3::Mat view(const x3::Mat& m, int c0, int nc) {
     x3::Mat v = m;
     const size_t ld = row_stride(m);
     v.ld = (int) ld;
+    if (m.fmt == kFmtImma4 && !imma4::view_aligned(c0, nc, m.n)) {
+        v.raw = nullptr;
+        v.n = 0;
+        return v;
+    }
     v.raw = m.fmt != kFmtBF16 ? (const void*) ((const uint8_t*) m.raw + (size_t) c0 * ld)
                               : (const void*) ((const uint16_t*) m.raw + (size_t) c0 * ld);
     v.n = nc;
@@ -2084,13 +2090,15 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
     bool vec[3] = {true, true, true};
     iq::MvJob IJ[x3::kMaxMvJobs];   // the low-bit ones (ds4_iq: a launch a type)
     int nij = 0;
+    iq::MvJob MJ[x3::kMaxMvJobs];   // the repacked IQ4_XS IMMA ones (ds4_imma4)
+    int nmj = 0;
     Q8Round QR;   // (the jobs' int8 inputs: one launch before the GEMVs, an input read by several jobs rounded once)
     QR.batch = q8_batch();
     QR.share = q8_share();
     for (int i = 0; i < n; ++i) {
         const x3::MvJob& q = jobs[i];
         const x3::Mat& m = *q.m;
-        if (m.fmt == kFmtGG) {   // the activations rounded to int8 (job i's rows of the scratch), then ds4_iq's GEMV
+        if (m.fmt == kFmtGG || m.fmt == kFmtImma4) {   // the activations rounded to int8, then ds4_iq / ds4_imma4 GEMV
             Scratch* sc = scratch(s);
             if (sc == nullptr || m.raw == nullptr || q.xf == nullptr || q.y == nullptr || q.ncol < 1 ||
                 q.ncol > x3::kMaxMvCols || m.k > kMaxQK || type_row_bytes(m.gg_type, m.k) == 0) {
@@ -2102,9 +2110,15 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
             const size_t at = (size_t) i * x3::kMaxMvCols * kMaxQK;
             // (per 32: a dense matrix - the CPU lane computes only experts, so Q8_K's rounding, a scale per 256, would only
             //  lose precision here)
-            iq::MvJob& b = IJ[nij++];
-            QR.add(q.xf, q.ncol > 1 ? q.xf_cs : (size_t) m.k, q.ncol, m.k, sc->mq + at, sc->md + at / 32, b.xq, b.xd,
-                   s);
+            iq::MvJob& b = (m.fmt == kFmtImma4) ? MJ[nmj++] : IJ[nij++];
+            if (m.fmt == kFmtImma4 && pre != nullptr && q.xf == pre->x && m.k == pre->k && q.ncol == pre->rows &&
+                (q.ncol == 1 || q.xf_cs == (size_t) m.k)) {
+                b.xq = pre->q;
+                b.xd = pre->d;
+            } else {
+                QR.add(q.xf, q.ncol > 1 ? q.xf_cs : (size_t) m.k, q.ncol, m.k, sc->mq + at, sc->md + at / 32, b.xq, b.xd,
+                       s);
+            }
             b.w = (const uint8_t*) m.raw;
             b.ld = row_stride(m);
             b.type = m.gg_type;
@@ -2166,11 +2180,21 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s, const PreQ8* pre) {
         fail("mv: a low-bit job not covered");
         return false;
     }
+    if (nmj > 0 && !imma4::mv(MJ, nmj, s)) {
+        fail("mv: an imma4 job not covered");
+        return false;
+    }
     check("mv");
     return true;
 }
 
 void rows(const x3::Mat& m, uint16_t* dst, bool bf16, cudaStream_t s) {
+    if (m.fmt == kFmtImma4 && m.raw != nullptr && !bf16) {
+        if (!imma4::f16_rows(m.gg_type, (const uint8_t*) m.raw, m.k, m.n, dst, m.k, s))
+            fail("rows: an imma4 type not covered");
+        check("rows");
+        return;
+    }
     if (m.fmt == kFmtGG && m.raw != nullptr && !bf16) {   // (a low-bit dense matrix: ds4_iq's FP16 values of it)
         if (!iq::f16_rows(m.gg_type, (const uint8_t*) m.raw, m.k, m.n, dst, m.k, s)) fail("rows: a low-bit type not covered");
         check("rows");

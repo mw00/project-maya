@@ -35,6 +35,7 @@
 #include "ds4_fitq_cpu.hpp"
 #include "ds4_fitq_pack.hpp"
 #include "ds4_iq.cuh"
+#include "ds4_imma4.cuh"
 #include "ds4_kernels.cuh"
 #include "ds4_lane_parity.hpp"
 #include "ds4_lane_quant.hpp"
@@ -4246,13 +4247,24 @@ struct Model::Impl {
                 }
             }
         }
+        const int eff_gg_type = req ? rq : (lb > 0 ? lb : 0);
+        bool imma4_packed = false;
+        if (gg::imma4::shape_enabled(eff_gg_type, n, k, d.id) &&
+            w.size() == gg::imma4::packed_bytes(eff_gg_type, n, k)) {
+            std::vector<uint8_t> packed(w.size());
+            if (gg::imma4::repack_host(eff_gg_type, w.data(), n, k, packed.data())) {
+                w.swap(packed);
+                imma4_packed = true;
+                imma4_packed_n.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
         uint8_t* dp = nullptr;
         if (!dalloc(d, dp, w.size(), err, acct)) return false;
         cudaSetDevice(d.id);
         CK(cudaMemcpy(dp, w.data(), w.size(), cudaMemcpyHostToDevice));
         m = x3::Mat{};
-        m.fmt = req ? gg::kFmtGG : is_q8 ? gg::kFmtQ8_0 : lb > 0 ? gg::kFmtGG : gg::kFmtBF16;
-        m.gg_type = req ? rq : lb > 0 ? lb : 0;
+        m.fmt = imma4_packed ? gg::kFmtImma4 : req ? gg::kFmtGG : is_q8 ? gg::kFmtQ8_0 : lb > 0 ? gg::kFmtGG : gg::kFmtBF16;
+        m.gg_type = eff_gg_type;
         m.raw = dp;
         m.k = k;
         m.n = n;
@@ -4263,6 +4275,7 @@ struct Model::Impl {
     // (MAYA_DS4_DENSE_REQ) the ggml type a dense matrix `pre` is re-quantized to, -1: kept as it is
     double dense_req_saved = 0, dense_req_ms = 0;
     int dense_req_n = 0, dense_req_cached = 0;
+    std::atomic<int> imma4_packed_n{0};
     std::string dense_req_why;   // (the last reason a matrix stayed Q8_0, logged once)
     // (MAYA_DS4_DENSE_REQ in a config; DS4_DENSE_REQ also taken)
     static const char* dense_req_env(const char* name) {
@@ -8980,7 +8993,8 @@ struct Model::Impl {
     static bool can_cache_mat_f16(const x3::Mat& m) {
         if (m.k <= 0 || m.n <= 0) return false;
         if (m.fmt == 0) return m.trellis != nullptr;
-        if (m.fmt == gg::kFmtBF16 || m.fmt == gg::kFmtQ8_0 || m.fmt == gg::kFmtGG) return m.raw != nullptr;
+        if (m.fmt == gg::kFmtBF16 || m.fmt == gg::kFmtQ8_0 || m.fmt == gg::kFmtGG || m.fmt == gg::kFmtImma4)
+            return m.raw != nullptr;
         return false;   // FITQ and other formats stay on the three-way gemm() path
     }
     static bool reconstruct_cache_mat_f16(const x3::Mat& m, int c0, int nc, uint16_t* dst, cudaStream_t s) {
@@ -14470,6 +14484,12 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4: MAYA_DS4_DENSE_REQ: %d dense matrices re-quantized (%d from the pack's cache), %.2f GB "
                                      "fewer, %.1f s\n",
                              dense_req_n, dense_req_cached, dense_req_saved / 1e9, dense_req_ms / 1000.0);
+            if (imma4_packed_n.load(std::memory_order_relaxed) > 0 && d.id == devs[0].id)
+                std::fprintf(stderr, "ds4: MAYA_DS4_IQ4XS_IMMA=%d: %d IQ4_XS dense matrices packed for sm_80+ IMMA\n",
+                             gg::imma4::env_mode(), imma4_packed_n.load(std::memory_order_relaxed));
+            else if (gg::imma4::env_mode() > 0 && !gg::imma4::device_ok(d.id))
+                std::fprintf(stderr, "ds4: CUDA%d MAYA_DS4_IQ4XS_IMMA: requires compute capability >= 8.0, falling back to dp4a\n",
+                             d.id);
             if (fitq_q8_n.load(std::memory_order_relaxed) > 0 && d.id == devs[0].id)
                 std::fprintf(stderr, "ds4: FITQ F32 -> Q8_0 dense: %d matrices quantized, %.2f GB VRAM saved (opt-in DS4_FITQ_DENSE_Q8=1)\n",
                              fitq_q8_n.load(std::memory_order_relaxed),
@@ -25828,7 +25848,8 @@ struct Model::Impl {
                         add(m.trellis, (size_t) m.k * (size_t) m.n * (size_t) m.k2 / 16);
                     else if (m.raw != nullptr && m.fmt == 1)   // (a GGUF's BF16 matrix: [n][ld or k])
                         add(m.raw, (size_t) m.n * (size_t) (m.ld > 0 ? m.ld : m.k) * 2);
-                    else if (m.raw != nullptr && (m.fmt == gg::kFmtQ8_0 || m.fmt == gg::kFmtGG) && m.ld > 0)
+                    else if (m.raw != nullptr && (m.fmt == gg::kFmtQ8_0 || m.fmt == gg::kFmtGG || m.fmt == gg::kFmtImma4) &&
+                             m.ld > 0)
                         add(m.raw, (size_t) m.n * (size_t) m.ld);
                     else if (m.raw != nullptr && m.fmt == fq::kFmtFITQ) {   // FITQ 1.0 dense streams
                         const auto& fd = *reinterpret_cast<const fq::FitqMatDesc*>(m.raw);
