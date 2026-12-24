@@ -752,7 +752,7 @@ NemoChonk Nano's opt-in thinking-off prefill for Mistral 5 Nano (MAYA_NC_THINK_O
 
 NemoChonk multi-dGPU tensor parallel with whole VRAM experts and NUMA CPU-RAM overflow (MAYA_NC_TP_CPU)
 
-- docs/SETTINGS.md: 2 rows: `MAYA_NC_TP_CPU`, `MAYA_NC_TP_CPU_ROOM_MIB`
+- docs/SETTINGS.md: 5 rows: `MAYA_NC_RAM_SKIP_FROM`, `MAYA_NC_RAM_SKIP_TO`, `MAYA_NC_RAM_SKIP_W`, `MAYA_NC_TP_CPU`, `MAYA_NC_TP_CPU_ROOM_MIB`
 
 ### nc-tp-idx0
 
@@ -2714,6 +2714,9 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_NC_DRAFT_PROG_CONF` | shared | draft-length |
 | `MAYA_NC_TP_CPU` | shared | nc-tp-cpu |
 | `MAYA_NC_TP_CPU_ROOM_MIB` | shared | nc-tp-cpu |
+| `MAYA_NC_RAM_SKIP_W` | shared | nc-tp-cpu |
+| `MAYA_NC_RAM_SKIP_FROM` | shared | nc-tp-cpu |
+| `MAYA_NC_RAM_SKIP_TO` | shared | nc-tp-cpu |
 
 #### NemoChonk Nano: the vision tower's GPU (`MAYA_NC_VISION_GPU`, opt-in)
 
