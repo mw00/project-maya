@@ -2103,15 +2103,24 @@ bool imma_ok(int max_c) {
 #else
     const int min_c = imma_min_cols();
     if (min_c <= 0 || max_c < min_c || max_c > 16) return false;
-    static int cc[16] = {};   // (per device: sm_80 and later)
+    // (per device: sm_80 and later, and the body the device loaded compiled for sm_80 or later - a binary built for
+    //  older archs alone holds the stub, which a newer card would run from its PTX)
+    static std::atomic<int> cc[16] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
-    if (cc[dev] == 0) {
+    int ok = cc[dev].load(std::memory_order_relaxed);
+    if (ok == 0) {
         int major = 0;
-        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-        cc[dev] = major >= 8 ? 1 : -1;
+        cudaFuncAttributes fa{};
+        ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 8 &&
+             cudaFuncGetAttributes(&fa, mv_q5k_imma_kernel<1>) == cudaSuccess && fa.ptxVersion >= 80 &&
+             fa.binaryVersion >= 80 ? 1 : -1;
+        if (ok < 0 && major >= 8)
+            std::fprintf(stderr, "ds4: DS4_Q5K_IMMA: off on CUDA%d - this build has no sm_80+ kernel (CMAKE_CUDA_ARCHITECTURES)\n",
+                         dev);
+        cc[dev].store(ok, std::memory_order_relaxed);
     }
-    return cc[dev] > 0;
+    return ok > 0;
 #endif
 }
 
