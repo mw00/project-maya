@@ -421,9 +421,9 @@ the experts do not all fit in VRAM, answers with a drafter can differ from answe
 
 | HIP compiler definition | Default | Effect |
 | --- | --- | --- |
-| `MAYA_A58_MX_FIXED_FRAGMENT` | `0` | `1`: load only the eight elements each lane supplies to MXFP4 expert WMMA on gfx1201. Other targets retain the original path. |
+| `MAYA_DS4_MXFP4_WMMA_FIXED_FRAGMENT` | `0` | `1`: load only the eight elements each lane supplies to MXFP4 expert WMMA on gfx1201. Other targets retain the original path. |
 
-Pass `-DMAYA_A58_MX_FIXED_FRAGMENT=1` in `CMAKE_HIP_FLAGS` and rebuild. This is not a runtime environment variable.
+Pass `-DMAYA_DS4_MXFP4_WMMA_FIXED_FRAGMENT=1` in `CMAKE_HIP_FLAGS` and rebuild. This is not a runtime environment variable.
 
 ## DeepSeek: CPU-lane jobs
 

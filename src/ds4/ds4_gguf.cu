@@ -1449,12 +1449,12 @@ __global__ void __launch_bounds__(kThreads) mx_set_tc_kernel(const SetK a) {
 // tiles in shared memory as F16, F32 accumulation - each lane gives its row / column's 16 values of a k-step (gfx12:
 // its half of them), and holds 8 of the 16 x 16 results (rows 2 i + hi on gfx11, 8 hi + i on gfx12; column lane % 16)
 // gfx1201 experiment: load only the half each lane supplies to the same F16 WMMA.
-#ifndef MAYA_A58_MX_FIXED_FRAGMENT
-#define MAYA_A58_MX_FIXED_FRAGMENT 0
+#ifndef MAYA_DS4_MXFP4_WMMA_FIXED_FRAGMENT
+#define MAYA_DS4_MXFP4_WMMA_FIXED_FRAGMENT 0
 #endif
-static_assert(MAYA_A58_MX_FIXED_FRAGMENT == 0 || MAYA_A58_MX_FIXED_FRAGMENT == 1,
-              "MAYA_A58_MX_FIXED_FRAGMENT must be 0 or 1");
-#if defined(__gfx1201__) && MAYA_A58_MX_FIXED_FRAGMENT
+static_assert(MAYA_DS4_MXFP4_WMMA_FIXED_FRAGMENT == 0 || MAYA_DS4_MXFP4_WMMA_FIXED_FRAGMENT == 1,
+              "MAYA_DS4_MXFP4_WMMA_FIXED_FRAGMENT must be 0 or 1");
+#if defined(__gfx1201__) && MAYA_DS4_MXFP4_WMMA_FIXED_FRAGMENT
 constexpr int kMxFragElems = 8;
 #else
 constexpr int kMxFragElems = 16;
@@ -1462,7 +1462,7 @@ constexpr int kMxFragElems = 16;
 using mx_fragment = _Float16 __attribute__((ext_vector_type(kMxFragElems)));
 using f8v = float __attribute__((ext_vector_type(8)));
 __device__ __forceinline__ f8v set_wmma(mx_fragment a, mx_fragment b, f8v c) {
-#if defined(__gfx1201__) && MAYA_A58_MX_FIXED_FRAGMENT
+#if defined(__gfx1201__) && MAYA_DS4_MXFP4_WMMA_FIXED_FRAGMENT
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
 #elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
     defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
