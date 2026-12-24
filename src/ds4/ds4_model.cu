@@ -1782,7 +1782,7 @@ struct Model::Impl {
             return false;
         }
         if (any_run_abort_signal()) {
-            err = "chunk run aborted";
+            err = chunk_sig.abort_reason();
             return false;
         }
         err = kHalted;
@@ -8378,7 +8378,7 @@ struct Model::Impl {
             CK(cudaStreamCreateWithPriority(&c.ar_s, cudaStreamNonBlocking, hi_prio));
             CK(cudaStreamCreateWithPriority(&c.ar_aux2.s2, cudaStreamNonBlocking, hi_prio));
             for (cudaEvent_t& e : c.ar_aux2.ev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
-            CK(cudaStreamCreateWithFlags(&c.src_st, cudaStreamNonBlocking));
+            CK(cudaStreamCreateWithPriority(&c.src_st, cudaStreamNonBlocking, hi_prio));
             CK(cudaEventCreateWithFlags(&c.src_done, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&c.ar_go, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&c.ar_done, cudaEventDisableTiming));
@@ -10376,7 +10376,7 @@ struct Model::Impl {
         int v_done = 0;
         while (c.n_comp < le) {
             if (any_run_abort_signal()) {
-                err = "chunk run aborted";
+                err = chunk_sig.abort_reason();
                 return false;
             }
             // a batch's bounds are fixed by the stream alone (bmax items, never across the ring's end), never by what
@@ -10386,7 +10386,7 @@ struct Model::Impl {
             if (!flow_pump(c, err)) return false;
             if (c.n_dma < i1) {   // not all of the batch landed: wait for a read, or for a staging slot's copy
                 if (any_run_abort_signal()) {
-                    err = "chunk run aborted";
+                    err = chunk_sig.abort_reason();
                     return false;
                 }
                 const double tw = now_ms();
@@ -27148,7 +27148,7 @@ struct Model::Impl {
                         for (int r : sr.readers) {
                             unsigned* ap = sr.x_ack + ((size_t) slot * devs.size() + (size_t) r) * 32;
                             if (!chunk_sig.register_wait(ap, 1, 32, wp.win - 2)) {
-                                err = "chunk run aborted";
+                                err = chunk_sig.abort_reason();
                                 return false;
                             }
                             wait_flags_dma(ap, 1, 32, wp.win - 2, s);
@@ -27788,7 +27788,7 @@ struct Model::Impl {
         if (c.flow && pump_wait)
             while ((c.ev_bounds != nullptr ? cudaEventQuery(c.ev_bounds) : cudaStreamQuery(s)) == cudaErrorNotReady) {
                 if (chunk_sig.is_aborted()) {
-                    err = "chunk run aborted";
+                    err = chunk_sig.abort_reason();
                     return false;
                 }
                 if (!flow_pump(c, err)) return false;
@@ -27797,7 +27797,7 @@ struct Model::Impl {
         if (c.ev_bounds != nullptr) CK(cudaEventSynchronize(c.ev_bounds));
         else CK(cudaStreamSynchronize(s));
         if (chunk_sig.is_aborted()) {
-            err = "chunk run aborted";
+            err = chunk_sig.abort_reason();
             return false;
         }
         std::vector<int> b((size_t) n_vs + 1, 0);
@@ -28845,7 +28845,7 @@ struct Model::Impl {
             }
             if (x.n > 0) {
                 if (!chunk_sig.register_wait(sr.flag(sl), 1, 32, run.seq[(size_t) kk])) {
-                    err = "chunk run aborted";
+                    err = chunk_sig.abort_reason();
                     return false;
                 }
                 xfer_get_dma(x, sr.flag(sl), run.seq[(size_t) kk], st);
@@ -28871,6 +28871,7 @@ struct Model::Impl {
             late_async_used = false;
         };
         const auto take_late = [&](bool need_now = false) -> bool {
+            if (need_now) sync_late_src();
             if (!late.empty()) {
                 const bool use_async = async_late_src && !need_now && c.src_st != nullptr && c.src_done != nullptr;
                 cudaStream_t st = use_async ? c.src_st : s;
@@ -28883,7 +28884,6 @@ struct Model::Impl {
                     cudaEventRecord(chunk_done[(size_t) late_k], st) == cudaSuccess)
                     chunk_rec[(size_t) late_k].store(1, std::memory_order_release);
             }
-            if (need_now) sync_late_src();
             return true;
         };
         const bool trunk_participant_hand = trunk_participant && yc_active && !c.flow && !part_srv && !part_link();
@@ -28930,7 +28930,7 @@ struct Model::Impl {
             Chunk& a = *chunks[(size_t) L[(size_t) hand_il_in - 1].dev];
             const int nprev = L[(size_t) hand_il_in - 1].nm;
             if (chunk_sig.is_aborted()) {
-                err = "chunk run aborted";
+                err = chunk_sig.abort_reason();
                 return false;
             }
             if (a.hand_flag[pslot] == nullptr) return true;
@@ -28954,14 +28954,14 @@ struct Model::Impl {
                     if ((sl & 1) == 0) {
                         unsigned* fp = a.hand_flag[pslot] + (size_t) seg * 32;
                         if (!chunk_sig.register_wait(fp, 1, 32, pwin)) {
-                            err = "chunk run aborted";
+                            err = chunk_sig.abort_reason();
                             return false;
                         }
                         wait_flags_dma(fp, 1, 32, pwin, c.hand_st);
                     }
                 } else if (sl == 0) {
                     if (!chunk_sig.register_wait(a.hand_flag[pslot], nprev, 32, pwin)) {
-                        err = "chunk run aborted";
+                        err = chunk_sig.abort_reason();
                         return false;
                     }
                     wait_flags_dma(a.hand_flag[pslot], nprev, 32, pwin, c.hand_st);
@@ -28988,7 +28988,7 @@ struct Model::Impl {
         };
         for (int k = 0; k < nk; ++k) {
             if (chunk_sig.is_aborted()) {
-                err = "chunk run aborted";
+                err = chunk_sig.abort_reason();
                 return false;
             }
             if (run_yields) {
@@ -29001,7 +29001,7 @@ struct Model::Impl {
                     }
             }
             if (chunk_sig.is_aborted()) {
-                err = "chunk run aborted";
+                err = chunk_sig.abort_reason();
                 return false;
             }
             if (trunk_participant && !chunk_go(k)) {
@@ -29060,7 +29060,7 @@ struct Model::Impl {
             }
             for (int il = 0; il < g.nl; ++il) {
                 if (chunk_sig.is_aborted()) {
-                    err = "chunk run aborted";
+                    err = chunk_sig.abort_reason();
                     return false;
                 }
                 if (halt_now()) return halt_end(di, err);   // (one GPU: after the layer it is on)
@@ -29134,7 +29134,7 @@ struct Model::Impl {
                                 for (int seg = 0; seg < 4; ++seg) {
                                     unsigned* fp = a.hand_flag[slot] + (size_t) seg * 32;
                                     if (!chunk_sig.register_wait(fp, 1, 32, wp.win)) {
-                                        err = "chunk run aborted";
+                                        err = chunk_sig.abort_reason();
                                         return false;
                                     }
                                     wait_flags_dma(fp, 1, 32, wp.win, s);
@@ -29156,7 +29156,7 @@ struct Model::Impl {
                                 }
                             } else {
                                 if (!chunk_sig.register_wait(a.hand_flag[slot], nprev, 32, wp.win)) {
-                                    err = "chunk run aborted";
+                                    err = chunk_sig.abort_reason();
                                     return false;
                                 }
                                 wait_flags_dma(a.hand_flag[slot], nprev, 32, wp.win, s);
@@ -29171,7 +29171,7 @@ struct Model::Impl {
                             }
                         } else {
                             if (!chunk_sig.register_wait(a.hand_flag[slot], 1, 32, wp.win)) {
-                                err = "chunk run aborted";
+                                err = chunk_sig.abort_reason();
                                 return false;
                             }
                             xfer_get(chunk_xfer(a.hand[slot], c, T, false, hr0, hrows, hcand), a.hand_flag[slot], wp.win, s);
@@ -29267,7 +29267,7 @@ struct Model::Impl {
                             if (k >= 2 && run.runs(k - 2, il + 1)) {
                                 unsigned* ap = lc.hand_ack + (size_t) slot * 8 * 32;
                                 if (!chunk_sig.register_wait(ap, nnext, 32, wp.win - 2)) {
-                                    err = "chunk run aborted";
+                                    err = chunk_sig.abort_reason();
                                     return false;
                                 }
                                 wait_flags_dma(ap, nnext, 32, wp.win - 2, c.hand_st);
@@ -29317,7 +29317,7 @@ struct Model::Impl {
                             if (k >= 2 && run.runs(k - 2, il + 1)) {
                                 unsigned* ap = lc.hand_ack + (size_t) slot * 8 * 32;
                                 if (!chunk_sig.register_wait(ap, nnext, 32, wp.win - 2)) {
-                                    err = "chunk run aborted";
+                                    err = chunk_sig.abort_reason();
                                     return false;
                                 }
                                 wait_flags_dma(ap, nnext, 32, wp.win - 2, s);
@@ -29365,7 +29365,7 @@ struct Model::Impl {
                         if (k >= 2 && run.runs(k - 2, il + 1)) {
                             unsigned* ap = c.hand_ack + (size_t) slot * 8 * 32;
                             if (!chunk_sig.register_wait(ap, nnext, 32, wp.win - 2)) {
-                                err = "chunk run aborted";
+                                err = chunk_sig.abort_reason();
                                 return false;
                             }
                             wait_flags(ap, nnext, 32, wp.win - 2, s);
@@ -32036,7 +32036,20 @@ struct Model::Impl {
         std::vector<std::string> errs(devs.size());
         halted = false;
         admission.reset_run();
-        chunk_sig.reset_run();
+        std::chrono::seconds host_wait{};
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        // On a multi-group CUDA layer split (--tp 1 or --tp N, including n@g back splits), cuBLAS
+        // can lazily load a cubin for a remainder slab or unseen chunk length. A pending cross-group
+        // stream wait on that GPU can then block cuLibraryGetModule behind libcublasLt's global lock
+        // while upstream GPUs wait on the same lock (#1948, #2105). Observe each cross-group signal
+        // on the host before queuing its stream wait.
+        if (groups.size() > 1 && !part_srv && !part_link()) {
+            const char* v = std::getenv("DS4_XFER_TIMEOUT_S");
+            const int seconds = (v != nullptr && *v != '\0') ? std::atoi(v) : 600;
+            if (seconds > 0) host_wait = std::chrono::seconds(seconds);
+        }
+#endif
+        chunk_sig.reset_run(host_wait);
         for (auto& G : groups) {
             if (G.cpre) G.cpre->drain();
             if (G.hred) G.hred->drain();
@@ -32317,7 +32330,7 @@ struct Model::Impl {
             return false;
         }
         if (run_aborted) {
-            err = "chunk run aborted";
+            err = chunk_sig.abort_reason();
             return false;
         }
         const bool yielded = !part_run && admission.yielding.load(std::memory_order_acquire);
