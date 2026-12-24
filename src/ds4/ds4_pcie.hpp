@@ -136,6 +136,26 @@ inline bool baseline_lane_off(const std::string& forced, const std::string& pers
     return forced.empty() && persisted == "off";
 }
 
+/// Whether a negative single-token whole-step verdict (TokAB) should preserve the device's PCIe lane for zero-copy
+/// verify-window streaming (writing "<scope> | tok_ab" = "off" instead of disabling "<scope> | lane"). Matches
+/// lane_take_win(), which ignores tok_ab.verdict < 0 when ln_zc is active, and prevents a temporary DS4_STREAM_WIN=0
+/// run on a one-GPU zero-copy setup from poisoning normal restarts.
+inline bool tok_ab_keeps_lane(bool ln_win, bool ln_zc, bool dev_has_win, bool ln_one = false, int win_env = -1) {
+    return (ln_win || (ln_one && win_env == 0)) && ln_zc && dev_has_win;
+}
+
+/// Whether a persisted single-token TokAB "off" verdict applies on startup (bypassed by DS4_STREAM_FORCE).
+inline bool tok_ab_persisted_off(const std::string& forced, const std::string& persisted) {
+    return forced.empty() && persisted == "off";
+}
+
+/// Whether startup restoration of a persisted TokAB "off" verdict should also persist "<scope> | lane" = "off" so the
+/// next start reclaims staging VRAM. Only when zero-copy verify windows no longer keep the lane, the one-GPU path is
+/// off (e.g., after one_gpu_plan wrote "| one" = "off"), and neither DS4_STREAM_WIN nor DS4_STREAM_ZC is overridden.
+inline bool tok_ab_reclaim_lane(bool keep_lane, bool ln_one, int win_env, int zc_env) {
+    return !keep_lane && !ln_one && win_env < 0 && zc_env < 0;
+}
+
 /// ZC-all becomes usable only after the copies and their pinning actually exist. An empty/all-zero slot table, an
 /// explicit forced route, and the hold-for-tests mode are all inert, including for the subordinate no-wait setting.
 inline bool zc_all_usable(bool requested, bool forced, bool hold, bool zc, const std::vector<char>& pinned_slots) {

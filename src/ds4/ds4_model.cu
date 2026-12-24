@@ -7694,6 +7694,7 @@ struct Model::Impl {
             calibrate_paths();
         lane_setup();
         one_gpu_plan();   // (#496: the one-GPU path kept only where something streams)
+        tok_ab_setup();
         if (o.verbose) std::fprintf(stderr, "ds4: loaded in %.1f s\n%s", (now_ms() - t0) / 1000.0, describe().c_str());
         reset();
         blas_warm_start();
@@ -23151,6 +23152,12 @@ struct Model::Impl {
     std::atomic<bool> tok_ab_off{false};   // this step: the split takes no experts (the check's CPU-lane-only turn;
                                            // read by serve_lane's thread)
     double tok_ab_t0 = 0;
+    std::vector<char> ln_dev_retimed;      // per-device flag set by lane_setup_gpus when a class was freshly timed
+    bool lane_dev_has_win(int di) const {
+        for (const LaneCls& K : ln_cls)
+            if (K.dev == di && K.win) return true;
+        return false;
+    }
     bool tok_ab_active() const {
         static const bool on = [] {
             const char* v = std::getenv("DS4_STREAM_TOKEN_AB");
@@ -23187,19 +23194,84 @@ struct Model::Impl {
         A.n[0] = A.n[1] = 0;
         A.verdict = pcie::ab_window(A.wins, A.good, A.bad, gain, ab_tie_keeps());   // (see ab_tie_keeps)
         if (A.verdict == 0) return;
-        std::fprintf(stderr, "ds4: PCIe lane: decode measured whole steps with the split against the CPU lane alone: "
-                             "%.2f against %.2f ms a token (%+.1f%%) -> %s\n", m1, m0, -100.0 * gain,
-                     A.verdict > 0 ? (gain >= 0.03 ? "it streams" : "it keeps streaming (not slower)")
-                                   : "it no longer streams (kept for the next start)");
+        bool any_win_live = false;
         if (A.verdict < 0) {
             tok_ab_off = true;
             std::vector<int> seen;
+            const int win_env = env_tri("DS4_STREAM_WIN");
             for (const LaneCls& C : ln_cls)
                 if (C.stream && std::find(seen.begin(), seen.end(), C.dev) == seen.end()) {
                     seen.push_back(C.dev);
-                    if (!ln_zc_all_live) lane_put(lane_scope_key(C.dev) + " | lane", "off");
+                    const bool dev_win = lane_dev_has_win(C.dev);
+                    if (ln_win && ln_zc && dev_win) any_win_live = true;
+                    if (!ln_zc_all_live) {
+                        if (pcie::tok_ab_keeps_lane(ln_win, ln_zc, dev_win, ln_one, win_env))
+                            lane_put(lane_scope_key(C.dev) + " | tok_ab", "off");
+                        else
+                            lane_put(lane_scope_key(C.dev) + " | lane", "off");
+                    }
                 }
         }
+        std::fprintf(stderr, "ds4: PCIe lane: decode measured whole steps with the split against the CPU lane alone: "
+                             "%.2f against %.2f ms a token (%+.1f%%) -> %s\n", m1, m0, -100.0 * gain,
+                     A.verdict > 0 ? (gain >= 0.03 ? "it streams" : "it keeps streaming (not slower)")
+                                   : any_win_live
+                                         ? "single-token steps no longer stream (verify windows still stream in place; "
+                                           "kept for the next start)"
+                                         : "it no longer streams (kept for the next start)");
+    }
+    // Restore or invalidate a persisted single-token TokAB verdict after one_gpu_plan() settles ln_one/ln_win/ln_zc.
+    void tok_ab_setup() {
+        const bool hold = lane_env() != nullptr && std::atoi(lane_env()) == 2;
+        if (hold || !ln_force.empty() || ln_zc_all_live || ln_file.empty() || ln_dev.empty()) return;
+        bool any_on = false, any_retimed = false;
+        for (size_t di = 0; di < ln_dev.size(); ++di) {
+            if (!ln_dev[di].on) continue;
+            any_on = true;
+            if (di < ln_dev_retimed.size() && ln_dev_retimed[di]) any_retimed = true;
+        }
+        if (!any_on) return;
+        if (any_retimed) {
+            for (size_t di = 0; di < ln_dev.size(); ++di) {
+                if (!ln_dev[di].on) continue;
+                const std::string tk = lane_scope_key((int) di) + " | tok_ab";
+                if (!pcie::cal_get(ln_file, tk).empty()) lane_put(tk, "");
+            }
+            return;
+        }
+        if (!tok_ab_active()) return;
+        bool any_tok_off = false;
+        for (size_t di = 0; di < ln_dev.size(); ++di)
+            if (ln_dev[di].on &&
+                pcie::tok_ab_persisted_off(ln_force, pcie::cal_get(ln_file, lane_scope_key((int) di) + " | tok_ab")))
+                any_tok_off = true;
+        if (!any_tok_off) return;
+        tok_ab.verdict = -1;
+        tok_ab_off.store(true);
+        const int win_env = env_tri("DS4_STREAM_WIN"), zc_env = env_tri("DS4_STREAM_ZC");
+        bool any_win_live = false, any_reclaimed = false;
+        for (size_t di = 0; di < ln_dev.size(); ++di) {
+            if (!ln_dev[di].on) continue;
+            const bool dev_win = lane_dev_has_win((int) di);
+            if (ln_win && ln_zc && dev_win) any_win_live = true;
+            const bool keep = pcie::tok_ab_keeps_lane(ln_win, ln_zc, dev_win, ln_one, win_env);
+            if (pcie::tok_ab_reclaim_lane(keep, ln_one, win_env, zc_env)) {
+                const std::string sk = lane_scope_key((int) di);
+                lane_put(sk + " | lane", "off");
+                const std::string tk = sk + " | tok_ab";
+                if (!pcie::cal_get(ln_file, tk).empty()) lane_put(tk, "");
+                any_reclaimed = true;
+            }
+        }
+        if (any_win_live)
+            std::fprintf(stderr, "ds4: PCIe lane: single-token steps do not stream (kept from lane-times.txt; "
+                                 "verify windows still stream in place)\n");
+        else if (ln_win && !ln_zc)
+            std::fprintf(stderr, "ds4: PCIe lane: decode streaming is off (kept from lane-times.txt%s)\n",
+                         any_reclaimed ? "; next start frees staging slots" : "");
+        else
+            std::fprintf(stderr, "ds4: PCIe lane: single-token steps do not stream (kept from lane-times.txt%s)\n",
+                         any_reclaimed ? "; next start frees staging slots" : "");
     }
 
     // decode's own timing of a class's lanes (GLM's lane_retime): the start-up timing is one moment, each lane alone;
@@ -23417,6 +23489,7 @@ struct Model::Impl {
         // Allocation and expert placement have already followed the baseline lane decision. Only real pinned copies may
         // widen ordinary streaming now; without one, every experimental setting and calibration write stays inert.
         ln_zc_all_live = pcie::zc_all_usable(ln_zc_all, !ln_force.empty(), hold, ln_zc, zc_slot);
+        ln_dev_retimed.assign(ln_dev.size(), 0);
         ln_layer.assign(L.size(), -1);
         ln_win_layer.assign(L.size(), -1);
         std::vector<int> cls_of(L.size(), -1);
@@ -23577,6 +23650,7 @@ struct Model::Impl {
                 if (ok) {
                     D.mode_set = true;
                     timed = true;
+                    if ((size_t) C.dev < ln_dev_retimed.size()) ln_dev_retimed[(size_t) C.dev] = 1;
                     if (ln_force.empty()) lane_put(C.key, lane_vals(C));
                 } else {
                     std::fprintf(stderr, "ds4: PCIe lane: CUDA%d %s: timing failed - the CPU lane alone\n", d.id,
