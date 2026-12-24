@@ -75,11 +75,16 @@ public:
     /// with the CPU lane, whose workers a token window's spinning helpers would take the cores from.  A prompt chunk's
     /// sums keep the helpers.  (A no-op where HY4_SUM_PER is set.)
     void windows_solo(bool on);
+    /// Deterministic part addition order for stream_bf16() (fastest members first so host threads overlap summing with
+    /// slower GPUs; empty resets to 0, 1, ..., n_parts-1).
+    void set_order(const std::vector<int>& ord);
 
 private:
     void run(size_t a0, size_t a1) const;
     std::vector<std::thread> th_;
-    std::atomic<unsigned> gen_{0}, done_{0};
+    std::atomic<uint64_t> gen_act_{0};
+    std::atomic<unsigned> done_{0};
+    std::atomic<int> sleeping_{0};
     std::atomic<bool> quit_{false};
     std::mutex mu_;
     std::condition_variable cv_;
@@ -106,6 +111,7 @@ private:
     const std::function<bool()>* stopf_ = nullptr;
     mutable std::atomic<bool> stop_{false};
     mutable double t_last_ = 0.0;
+    std::vector<int> order_;
     void go(size_t n);
 };
 

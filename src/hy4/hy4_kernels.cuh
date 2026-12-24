@@ -53,7 +53,7 @@ void rms_reserve();
 ///   head: the same with fn [hc][hc E], scale[0], base[hc] and no post
 bool hc_pre(const float* x, int T, int hc, int E, const float* fn, const float* scale, const float* base, float eps,
             float hc_eps, float mag, float* cur, float* post, cudaStream_t s, const float* norm_w = nullptr,
-            float norm_eps = 0.0f, bool fn_by_element = false, Q8Out q8 = {});
+            float norm_eps = 0.0f, bool fn_by_element = false, Q8Out q8 = {}, bool part_ready = false);
 /// (fn_by_element, both: fn laid out by element - [hc E][its rows], the rows a multiple of 4 - not by row: an element's
 ///  weights side by side, read in 16-byte loads; the same sums)
 void hc_head(const float* x, int T, int hc, int E, const float* fn, const float* scale, const float* base, float eps,
@@ -67,6 +67,10 @@ void hc_post(float* x, int T, int hc, int E, const float* y, const float* post, 
 /// written there too, null: not)
 void hc_post_norm(float* x, int T, int hc, int E, const float* y, const float* post, const float* w, float eps,
                   cudaStream_t s, float* yo = nullptr);
+/// Fused hc_post_norm + next hc_pre's partial reduction (eliminates the separate hc_part pass and residual re-read).
+/// Returns true when the partial buffer was populated (pass part_ready=true to the immediately following hc_pre).
+bool hc_post_norm_part(float* x, int T, int hc, int E, const float* y, const float* post, const float* w, float eps,
+                       const float* next_fn, bool fn_by_element, cudaStream_t s);
 /// (hc_pre with norm_w: cur is the RMS norm of the mix with that weight - the layer's attn_norm / ffn_norm folded in)
 
 /// RoPE (ggml's NORM: consecutive pairs) in place over dims [off, off + n_rot) of every head: x[t][h][ld], h < nh,
@@ -233,6 +237,11 @@ void engram_mix(float* x, const float* kv, const float* kv_b, int T, int hc, int
 /// (f16: pooled and the ivg ring hold F16 values - --kv q8's -, their rows half as many floats apart)
 void ix_pool(const float* ivg, int ring, int g0, int n, int kpool, int dim, const float* ape, const float* w, float eps,
              int n_rot, float base, float* pooled, cudaStream_t s, bool f16 = false);
+/// CUDA-graph-safe ix_pool reading g0 = pos[0] / kpool, g1 = (pos[T-1] + 1) / kpool on device.
+void ix_pool_dev(const float* ivg, int ring, const int* pos, int T, int kpool, int dim, const float* ape, const float* w,
+                 float eps, int n_rot, float base, float* pooled, cudaStream_t s, bool f16 = false);
+/// CUDA-graph-safe copy of T KV cache rows at positions pos[0..T-1] into contiguous dst (device or mapped host).
+void kv_copy_rows(const uint8_t* cache, uint8_t* dst, const int* pos, int T, size_t rb, cudaStream_t s);
 /// Each token's scores over the pools it sees (g < nv[t] = pos[t] / kpool): score[t][g] = sum_h relu(q[t][h] . pk[g])
 /// wt[t][h]; -inf beyond.  q [T][heads][dim], wt [T][heads]; score rows ld apart, n_pool columns
 void ix_score(const float* q, const float* wt, int T, int heads, int dim, const float* pooled, const int* pos, int kpool,
@@ -277,6 +286,19 @@ void dfly_prep_block(const int* ctl, const uint8_t* tok_d, int tok_type, size_t 
 void dfly_record_slot(const float* top, int* out_id, float* out_conf, cudaStream_t s);
 /// Fused argmax_i (a[i] + b[i]) for i in [0, n) -> *out_id (-1 on NaN), using 256 bytes of ws_val[64] + ws_idx[64].
 void add_argmax(const float* a, const float* b, int n, float* ws_val, int* ws_idx, int* out_id, cudaStream_t s);
+// Fused DFly2.1 LC prep: 2-block launch computing rmsnorm(hrow, hnorm)->xq[0..E-1] and
+// rmsnorm(id_ptr ? embed(*id_ptr) : e0, enorm)->xq[E..2E-1] directly into Q8_0 (zero intermediate DRAM round-trips).
+void dfly_lc_prep_q8(const float* hrow, const float* hnorm, const float* e0, const uint8_t* tok_d, int tok_type,
+                     size_t tok_ld, const int* id_ptr, int n_vocab, const float* enorm, int E, float eps,
+                     int8_t* xq, float* xd, cudaStream_t s);
+// 1-block fused embed(*id_ptr or e0) + rmsnorm(enorm) -> Q8_0 (used with split-half batched hrow pre-pass).
+void dfly_lc_enorm_q8(const float* e0, const uint8_t* tok_d, int tok_type, size_t tok_ld, const int* id_ptr,
+                      int n_vocab, const float* enorm, int E, float eps, int8_t* xq, float* xd, cudaStream_t s);
+// Fused DFly2.1 LC c_out (Q4_0, R<=256, R%32==0) + add_argmax(row_logits + delta) -> out_id[0].
+void dfly_cout_argmax_q40(const uint8_t* w, size_t ld, int R, int n_vocab, const float* lc_low,
+                          const float* row_logits, float* ws_val, int* ws_idx, int* out_id, cudaStream_t s);
+// Brief compute throughput probe on the current device (returns relative T-ops/s, > 0 on success).
+double probe_compute();
 
 /// The prompt path's attention as two GEMMs (the model's cuBLAS calls) and this between them: S [T H][nkr] (rows ldS
 /// apart) the scores of tokens t (positions pos[t]) and heads h against the keys at positions k0 .. k0 + nkr - 1 ->
@@ -330,17 +352,33 @@ void moe_combine(const float* y, const int* row_of, const float* w, int T, int n
 /// wait_flag: the wait alone; set_flag: *flag = v after the stream's work before it.  The waits give up after a minute
 /// (an error: errors() counts it), so no device spins for good.
 void publish(const float* src, float* dst, size_t n, unsigned* counter, unsigned* flag, unsigned v, cudaStream_t s,
-             const float* plus = nullptr);
+             const float* plus = nullptr, const unsigned* v_base = nullptr);
 void publish_bf16(const float* src, uint16_t* dst, size_t n, unsigned* counter, unsigned* flag, unsigned v,
-                  cudaStream_t s, const float* plus = nullptr);
-void wait_pull_bf16(const unsigned* flag, unsigned v, float* dst, const uint16_t* src, size_t n, cudaStream_t s);
+                  cudaStream_t s, const float* plus = nullptr, const unsigned* v_base = nullptr);
+void wait_pull_bf16(const unsigned* flag, unsigned v, float* dst, const uint16_t* src, size_t n, cudaStream_t s,
+                    const unsigned* v_base = nullptr);
+/// Direct GPU-to-GPU P2P Reduce-Scatter + All-Gather in BF16 (2..8 peers, double-buffered by sequence parity,
+/// optional fused `plus` addend and optional non-P2P Helper partial `h_part` / `h_flag` in pinned host memory).
+struct P2PArgs {
+    uint16_t* rs_buf[8] = {};
+    unsigned* rs_flg[8] = {};
+    uint16_t* ag_buf[8] = {};
+    unsigned* ag_flg[8] = {};
+    size_t slot_elems = 0;
+};
+void p2p_rs_ag_bf16(int me, int n_peers, float* buf, size_t n, const P2PArgs& a, unsigned v, cudaStream_t s,
+                    const float* plus = nullptr, const uint16_t* h_part = nullptr, const unsigned* h_flag = nullptr,
+                    const unsigned* v_base = nullptr);
 /// AMD under Windows (HIP): the runtime holds queued launches and copies back until the host waits on the GPU - the
 /// work queued on `s` submitted now (cudaStreamQuery, which does not wait), as maya-ds4's and maya-mm3's own.  Where
 /// the host or another GPU waits for a flag this stream sets, or the host works beside the GPU, the work must not sit
 /// in the queue.  Elsewhere (Linux, and NVIDIA on Windows) nothing.  HY4_WIN_SUBMIT=0: off (A/B tests)
 void submit(cudaStream_t s);
-void wait_pull(const unsigned* flag, unsigned v, float* dst, const float* src, size_t n, cudaStream_t s);
-void wait_flag(const unsigned* flag, unsigned v, cudaStream_t s);
+void wait_pull(const unsigned* flag, unsigned v, float* dst, const float* src, size_t n, cudaStream_t s,
+               const unsigned* v_base = nullptr);
+void wait_pull_bytes(const unsigned* flag, unsigned v, uint8_t* dst, const uint8_t* src, size_t bytes, cudaStream_t s,
+                     const unsigned* v_base = nullptr);
+void wait_flag(const unsigned* flag, unsigned v, cudaStream_t s, const unsigned* v_base = nullptr);
 // A prefetch: the ranges' bytes read once (a word a 32-byte line, the ranges in their order) and nothing made of them -
 // the GPU's cache then holds the last of them that fit it, for the kernels that read them next (a tensor-parallel
 // member's GEMVs of a layer's dense weights, read here while its partial sum goes through the host)
@@ -361,7 +399,7 @@ struct Prefetch {
     }
 };
 void prefetch(const Prefetch& j, unsigned* sink, cudaStream_t s, int max_blocks = 0, int lines = 8);
-void set_flag(unsigned* flag, unsigned v, cudaStream_t s);
+void set_flag(unsigned* flag, unsigned v, cudaStream_t s, const unsigned* v_base = nullptr);
 /// dst = a (na words) | b (nb) | c (nc), 4-byte words; split3 the other way
 void pack3(const void* a, size_t na, const void* b, size_t nb, const void* c, size_t nc, void* dst, cudaStream_t s);
 void split3(const void* src, void* a, size_t na, void* b, size_t nb, void* c, size_t nc, cudaStream_t s);
@@ -380,9 +418,14 @@ void wait_pull_req(const unsigned* flag, unsigned v, const float* src, float* la
 /// Q8_0 compressed token-window request wire: quantizes `lat` once on Lead into both local (q_out, d_out) and compact
 /// mapped host packet (3.4x smaller PCIe write); Helper pulls straight into local (q_out, d_out), skipping q8_rows on both.
 void publish_req_q8(const float* lat, const int* ids, const float* rw, int T, int lat_dim, int nu, float* dst,
-                    unsigned* flag, unsigned v, int8_t* q_out, float* d_out, bool dup, cudaStream_t s);
+                    unsigned* flag, unsigned v, int8_t* q_out, float* d_out, bool dup, cudaStream_t s,
+                    const unsigned* v_base = nullptr);
+void publish_route_q8(const int8_t* q_in, const float* d_in, bool dup_in, const int* ids, const float* rw, int T,
+                      int lat_dim, int nu, float* dst, unsigned* flag, unsigned v, cudaStream_t s,
+                      const unsigned* v_base = nullptr);
 void wait_pull_req_q8(const unsigned* flag, unsigned v, const float* src, int8_t* q_out, float* d_out, bool dup,
-                      int* ids, float* rw, int T, int lat_dim, int nu, cudaStream_t s);
+                      int* ids, float* rw, int T, int lat_dim, int nu, cudaStream_t s,
+                      const unsigned* v_base = nullptr);
 void publish_1blk(const float* src, float* dst, size_t n, unsigned* flag, unsigned v, cudaStream_t s);
 bool wait_pull_add(const unsigned* flag, unsigned v, const float* src, float* dst_add, size_t n, cudaStream_t s,
                    Q8Out q8 = {});
@@ -444,6 +487,19 @@ void top1_part(const float* row, int n, float* out, cudaStream_t s);
 /// rows of n values, ld apart: each row's largest value's index (of equals the lowest, as a walk from the first) plus
 /// i0 at out[2 r] (as bits) and the value at out[2 r + 1] - the index -1 where the row has a NaN or nothing above -inf
 void row_top(const float* x, int rows, int n, size_t ld, int i0, float* out, cudaStream_t s);
+/// Per-row draft token ids passed by value to row_sample_part (-1 for rows without a draft)
+struct DraftIds {
+    int id[kMaxWin];
+};
+/// Per-GPU exact plain-sampling reduction (temperature > 0, no penalties/top_k/top_p/min_p):
+/// writes 8 floats per row to `out`: [0]=m_p, [1]=Z_p, [2]=draft_logit_p (-inf if outside [i0, i0+n)),
+/// [3]=top1_g, [4]=bits(top1_id), [5]=top2_g, [6]=bits(top2_id), [7]=bits(arg_id; -1 on NaN).
+void row_sample_part(const float* x, int rows, int n, size_t ld, int i0, float temperature, uint64_t seed,
+                     DraftIds drafts, float* out, cudaStream_t s);
+/// Per-GPU top-K candidate extraction (1 <= top_k <= 64) for non-penalised top_k/top_p/min_p sampling without
+/// copying full logits to the host. Writes 130 floats per row (65 pairs): pair 0 = (bits(count), m_p), pairs
+/// 1..count = (bits(global_id), logit). count = -1 indicates NaN / fallback.
+void row_topk_part(const float* x, int rows, int n, size_t ld, int i0, int top_k, float* out, cudaStream_t s);
 /// (tests) hc_pre writes its mixes [T][2 hc] here too (null: not)
 void set_mix_out(float* p);
 /// A launch failure since the last call (printed); 0 none
