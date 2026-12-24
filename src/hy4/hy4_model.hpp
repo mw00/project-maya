@@ -119,10 +119,26 @@ public:
     Model(const Model&) = delete;
     Model& operator=(const Model&) = delete;
 
+    struct SampleSpec {
+        float temperature = 0.0f;
+        uint64_t seed = 0;
+        int n_draft = 0;
+        int top_k = 0;   // 0: Gumbel-Max plain sampling; 1..64: GPU top-K candidate extraction
+        int drafts[16] = {};
+    };
+    struct SampleRow {
+        double p_draft = 0.0;
+        int draw_all = -1;
+        int draw_skip = -1;
+        bool ok = false;
+    };
+
     bool load(const Options& o, std::string& err);
     /// ids at positions pos0 .. pos0 + n - 1 (the caches hold the positions before pos0: resumable(pos0)); logits_out
-    /// (if given) gets the logits of the last `want` positions, [want][vocab] F32
-    bool forward(const int* ids, int n, int64_t pos0, int want, float* logits_out, std::string& err);
+    /// (if given) gets the logits of the last `want` positions, [want][vocab] F32. When `samp` is provided and
+    /// `logits_out` is null, runs exact GPU-side Gumbel-Max plain sampling without copying logits to the host.
+    bool forward(const int* ids, int n, int64_t pos0, int want, float* logits_out, std::string& err,
+                 const SampleSpec* samp = nullptr);
     /// The MTP block's drafts (Options::mtp): up to n tokens after `tok` at position pos (the caches hold the positions
     /// before it), each MTP step's top token and its probability, stopping after one below `floor`.  A forward keeps
     /// the block's caches in step with the trunk's (every forward runs it over its tokens), so the drafts after an
@@ -198,6 +214,14 @@ public:
     /// by the GPUs that computed the row's parts (tensor parallel with the head over the members); -1: not known, the
     /// caller's own walk over the row
     int row_top(int r) const;
+    /// True when the engine computes row_top on the GPUs (so greedy callers may pass logits_out=nullptr)
+    bool has_row_top() const;
+    /// True when the engine supports GPU-side exact plain sampling (SampleSpec with logits_out=nullptr)
+    bool has_row_sample() const;
+    /// Result of GPU-side exact plain sampling for wanted row r of the last forward
+    SampleRow row_sample(int r) const;
+    /// Merged GPU top-K candidates (1 <= top_k <= 64) for wanted row r; returns false on fallback/error
+    bool row_topk(int r, std::vector<std::pair<int, float>>& out) const;
     int64_t max_ctx() const;
     /// the most tokens a forward reads at once (the prompt path's chunk): a prompt in calls of this many reports its
     /// progress between them

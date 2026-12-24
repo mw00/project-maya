@@ -110,6 +110,9 @@
 #include <mutex>
 #include <random>
 #include <thread>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 #include "hy4_kernels.cuh"
 #include "hy4_lane.hpp"
@@ -697,34 +700,86 @@ inline float exp_neg(float x) {   // x <= 0
 struct Weights {
     int top = 0;
     double z = 0;
-    std::vector<float> e;
+    float m = 0, inv_t = 1.0f, cut = 0;
+    const float* rptr = nullptr;
+    std::vector<int> idx;
+    std::vector<float> wt;
     void of(const float* row, int V, float temperature, int top_known = -1) {
         top = top_known >= 0 ? top_known : argmax(row, V);
-        e.resize((size_t) V);
-        const float m = row[top], it = 1.0f / temperature;
-        float* w = e.data();
-        for (int i = 0; i < V; ++i) w[i] = exp_neg((row[i] - m) * it);
-        float part[16] = {0};
-        int i = 0;
-        for (; i + 16 <= V; i += 16)
-            for (int j = 0; j < 16; ++j) part[j] += w[i + j];
+        rptr = row;
+        m = row[top];
+        inv_t = 1.0f / temperature;
+        // exp(-28) = 6.9e-13 (below F32 precision): skip the ~99.5% of vocab with negligible probability mass
+        cut = m - 28.0f * temperature;
+        idx.clear();
+        wt.clear();
         double sz = 0;
-        for (int j = 0; j < 16; ++j) sz += part[j];
-        for (; i < V; ++i) sz += w[i];
+        int i = 0;
+#if defined(__AVX2__)
+        const __m256 vcut = _mm256_set1_ps(cut);
+        for (; i + 32 <= V; i += 32) {
+            const int m0 = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(row + i), vcut, _CMP_GE_OQ));
+            const int m1 = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(row + i + 8), vcut, _CMP_GE_OQ));
+            const int m2 = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(row + i + 16), vcut, _CMP_GE_OQ));
+            const int m3 = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(row + i + 24), vcut, _CMP_GE_OQ));
+            unsigned mask = (unsigned) m0 | ((unsigned) m1 << 8) | ((unsigned) m2 << 16) | ((unsigned) m3 << 24);
+            while (mask) {
+                const int b = __builtin_ctz(mask);
+                mask &= mask - 1u;
+                const int id = i + b;
+                const float e = exp_neg((row[id] - m) * inv_t);
+                idx.push_back(id);
+                wt.push_back(e);
+                sz += (double) e;
+            }
+        }
+#else
+        for (; i + 16 <= V; i += 16) {
+            int any = 0;
+            for (int j = 0; j < 16; ++j) any |= (row[i + j] >= cut);
+            if (!any) continue;
+            for (int j = 0; j < 16; ++j) {
+                const float v = row[i + j];
+                if (v >= cut) {
+                    const float e = exp_neg((v - m) * inv_t);
+                    idx.push_back(i + j);
+                    wt.push_back(e);
+                    sz += (double) e;
+                }
+            }
+        }
+#endif
+        for (; i < V; ++i) {
+            const float v = row[i];
+            if (v >= cut) {
+                const float e = exp_neg((v - m) * inv_t);
+                idx.push_back(i);
+                wt.push_back(e);
+                sz += (double) e;
+            }
+        }
         z = sz;
     }
-    double p(int t) const { return e[(size_t) t] / z; }
+    double p(int t) const {
+        const float v = rptr[t];
+        if (v < cut) return 0.0;
+        return (double) exp_neg((v - m) * inv_t) / z;
+    }
     // a draw (u in [0, 1)), without `skip` (renormalised; -1: none)
     int draw(double u, int skip = -1) const {
-        double tot = z - (skip >= 0 ? e[(size_t) skip] : 0.0);
+        double skip_w = 0.0;
+        if (skip >= 0 && rptr[skip] >= cut) skip_w = (double) exp_neg((rptr[skip] - m) * inv_t);
+        double tot = z - skip_w;
         if (!(tot > 0)) return top;
         double target = u * tot, acc = 0;
         int last = top;
-        for (int i = 0; i < (int) e.size(); ++i) {
-            if (i == skip) continue;
-            acc += e[(size_t) i];
-            last = i;
-            if (acc > target) return i;
+        const size_t n = idx.size();
+        for (size_t k = 0; k < n; ++k) {
+            const int id = idx[k];
+            if (id == skip) continue;
+            acc += (double) wt[k];
+            last = id;
+            if (acc > target) return id;
         }
         return last;
     }
@@ -732,6 +787,9 @@ struct Weights {
 inline bool plain_sampling(const mm3::sample::Req& r) {
     return r.temperature > 0.0f && !mm3::sample::penalised(r) && !(r.top_k > 0) && !(r.top_p < 1.0f) &&
            !(r.min_p > 0.0f);
+}
+inline bool greedy_top(const mm3::sample::Req& r) {
+    return !(r.temperature > 0.0f) && !mm3::sample::penalised(r);
 }
 
 // The copy drafts (--lookup on|off, on; HY4_LOOKUP=0 off): where an answer repeats text it has seen - its prompt or
@@ -1553,9 +1611,16 @@ static DecodeRound decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::ve
         static const bool lk_log = std::getenv("HY4_LOOKUP_LOG") != nullptr;   // (debugging: a line a step)
         // (PR2-2b) keep lgw local (pin/unpin exactly once per request, as the baseline). Hoisting it changed
         // pin lifetime and perturbed cross-request draft behaviour; restore the byte-identical path.
-        const int win_rows = std::max(spec ? n_draft + n_more + 1 : 0, lk.on ? lk.cap_max + 1 : 0);
+        static const bool gpu_samp_on = !(std::getenv("HY4_GPU_SAMPLE") && std::atoi(std::getenv("HY4_GPU_SAMPLE")) == 0);
+        const bool skip_lg = greedy_top(r) && m.has_row_top();
+        const bool gpu_samp = !skip_lg && gpu_samp_on && plain_sampling(r) && m.has_row_sample();
+        const bool gpu_topk = !skip_lg && !gpu_samp && gpu_samp_on && r.temperature > 0.0f &&
+                              !mm3::sample::penalised(r) && r.top_k > 0 && r.top_k <= 64 && m.has_row_sample();
+        const bool no_lg = skip_lg || gpu_samp || gpu_topk;
+        const int win_rows = no_lg ? 0 : std::max(spec ? n_draft + n_more + 1 : 0, lk.on ? lk.cap_max + 1 : 0);
         std::vector<float> lgw((size_t) win_rows * m.vocab());
-        Unpin lgw_unpin{lgw.data(), hy4::Model::pin(lgw.data(), lgw.size() * sizeof(float))};
+        Unpin lgw_unpin{lgw.data(), win_rows > 0 && hy4::Model::pin(lgw.data(), lgw.size() * sizeof(float))};
+        std::vector<std::pair<int, float>> gpu_cands;
         std::string fail;
         // one token out: false when the answer ends with it (an end token, max_new, the context)
         auto emit = [&](int t) -> bool {
@@ -1601,13 +1666,32 @@ static DecodeRound decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::ve
             }
             if (k == 0) {
                 extra.seen(0, 0, n_draft);
-                if (!m.forward(&tok, 1, pos, 1, lg.data(), err)) {
+                hy4::Model::SampleSpec ss;
+                if (gpu_samp || gpu_topk) {
+                    ss.temperature = r.temperature;
+                    ss.seed = rng();
+                    ss.n_draft = 0;
+                    ss.top_k = gpu_topk ? r.top_k : 0;
+                }
+                if (!m.forward(&tok, 1, pos, 1, no_lg ? nullptr : lg.data(), err,
+                               (gpu_samp || gpu_topk) ? &ss : nullptr)) {
                     fail = err;
                     ended = true;
                     break;
                 }
                 state.push_back(tok);
-                if (plain_sampling(r)) {
+                if (skip_lg) {
+                    const int t = m.row_top(0);
+                    tok = t >= 0 ? t : 0;
+                } else if (gpu_samp) {
+                    const auto sr = m.row_sample(0);
+                    tok = sr.ok && sr.draw_all >= 0 ? sr.draw_all : 0;
+                } else if (gpu_topk) {
+                    if (m.row_topk(0, gpu_cands))
+                        tok = mm3::sample::draw(mm3::sample::dist_c(std::move(gpu_cands), {}, {}, r, state), rng);
+                    else
+                        tok = 0;
+                } else if (plain_sampling(r)) {
                     wts.of(lg.data(), m.vocab(), r.temperature, m.row_top(0));
                     tok = wts.draw(std::uniform_real_distribution<double>(0.0, 1.0)(rng));
                 } else {
@@ -1621,7 +1705,16 @@ static DecodeRound decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::ve
             }
             std::vector<int> win(1, tok);
             win.insert(win.end(), drafts.begin(), drafts.begin() + k);
-            if (!m.forward(win.data(), k + 1, pos, k + 1, lgw.data(), err)) {
+            hy4::Model::SampleSpec ss;
+            if (gpu_samp || gpu_topk) {
+                ss.temperature = r.temperature;
+                ss.seed = rng();
+                ss.n_draft = k;
+                ss.top_k = gpu_topk ? r.top_k : 0;
+                for (int i = 0; i < k; ++i) ss.drafts[i] = drafts[(size_t) i];
+            }
+            if (!m.forward(win.data(), k + 1, pos, k + 1, no_lg ? nullptr : lgw.data(), err,
+                           (gpu_samp || gpu_topk) ? &ss : nullptr)) {
                 fail = err;
                 ended = true;
                 break;
@@ -1632,7 +1725,76 @@ static DecodeRound decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::ve
             bool more = true;
             int next = -1;
             const bool plain = plain_sampling(r);
-            for (int i = 0; i <= k && more && plain; ++i) {   // (plain sampling: the rows' weights, no copies)
+            for (int i = 0; i <= k && more && skip_lg; ++i) {
+                const int best = m.row_top(i);
+                if (i == k) {
+                    next = best >= 0 ? best : 0;
+                    break;
+                }
+                const int x = drafts[(size_t) i];
+                if (best != x) {
+                    next = best >= 0 ? best : 0;
+                    break;
+                }
+                ++d_acc;
+                if (in.stop.load()) {
+                    finish = "cancel";
+                    more = false;
+                    break;
+                }
+                if (in_think && x == r.think_end) in_think = false;
+                more = emit(x);
+                state.push_back(x);
+            }
+            for (int i = 0; i <= k && more && gpu_samp; ++i) {
+                const auto sr = m.row_sample(i);
+                std::uniform_real_distribution<double> u01(0.0, 1.0);
+                if (i == k) {
+                    next = sr.ok && sr.draw_all >= 0 ? sr.draw_all : 0;
+                    break;
+                }
+                const int x = drafts[(size_t) i];
+                if (!(sr.ok && u01(rng) < sr.p_draft)) {
+                    next = sr.ok && sr.draw_skip >= 0 ? sr.draw_skip : 0;
+                    break;
+                }
+                ++d_acc;
+                if (in.stop.load()) {
+                    finish = "cancel";
+                    more = false;
+                    break;
+                }
+                if (in_think && x == r.think_end) in_think = false;
+                more = emit(x);
+                state.push_back(x);
+            }
+            for (int i = 0; i <= k && more && gpu_topk; ++i) {
+                std::vector<std::pair<int, double>> d;
+                if (m.row_topk(i, gpu_cands)) d = mm3::sample::dist_c(std::move(gpu_cands), {}, {}, r, state);
+                else d = {{0, 1.0}};
+                if (i == k) {
+                    next = mm3::sample::draw(d, rng);
+                    break;
+                }
+                const int x = drafts[(size_t) i];
+                double px = 0;
+                for (const auto& [t, q] : d)
+                    if (t == x) px = q;
+                if (!(std::uniform_real_distribution<double>(0.0, 1.0)(rng) < px)) {
+                    next = mm3::sample::draw(d, rng, x);
+                    break;
+                }
+                ++d_acc;
+                if (in.stop.load()) {
+                    finish = "cancel";
+                    more = false;
+                    break;
+                }
+                if (in_think && x == r.think_end) in_think = false;
+                more = emit(x);
+                state.push_back(x);
+            }
+            for (int i = 0; i <= k && more && !no_lg && plain; ++i) {   // (plain sampling: the rows' weights, no copies)
                 wts.of(lgw.data() + (size_t) i * m.vocab(), m.vocab(), r.temperature, m.row_top(i));
                 std::uniform_real_distribution<double> u01(0.0, 1.0);
                 if (i == k) {
@@ -1654,7 +1816,7 @@ static DecodeRound decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::ve
                 more = emit(x);
                 state.push_back(x);
             }
-            for (int i = 0; i <= k && more && !plain; ++i) {
+            for (int i = 0; i <= k && more && !no_lg && !plain; ++i) {
                 const auto d = row_dist(lgw.data() + (size_t) i * m.vocab(), m.vocab(), r, state, m.row_top(i));
                 if (i == k) {   // every draft kept: the model's token after them
                     next = mm3::sample::draw(d, rng);
@@ -2241,7 +2403,7 @@ bool trial_answer(hy4::Model& m, const std::vector<int>& p, int gen, const Draft
             while (k < (int) drafts.size() && confs[(size_t) k] >= floor) ++k;
             std::vector<int> win(1, tok);
             win.insert(win.end(), drafts.begin(), drafts.begin() + k);
-            if (!m.forward(win.data(), k + 1, pos, k + 1, lg.data(), err)) return false;
+            if (!m.forward(win.data(), k + 1, pos, k + 1, m.has_row_top() ? nullptr : lg.data(), err)) return false;
             pos += 1;
             int i = 0;
             for (; i < k; ++i) {
@@ -2885,7 +3047,7 @@ int main(int argc, char** argv) {
             std::vector<int> win(1, tok);
             win.insert(win.end(), drafts.begin(), drafts.begin() + k);
             const double tb = now();
-            if (!m.forward(win.data(), k + 1, pos, k + 1, lw.data(), err)) {
+            if (!m.forward(win.data(), k + 1, pos, k + 1, m.has_row_top() ? nullptr : lw.data(), err)) {
                 std::fprintf(stderr, "maya-hy4: %s\n", err.c_str());
                 return 1;
             }
