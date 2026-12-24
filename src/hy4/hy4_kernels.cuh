@@ -259,11 +259,24 @@ void ix_unpack(const uint16_t* wire, int ldw, int T, const int* pos, int kpool, 
                cudaStream_t s);
 /// DFly2 drafter's per-layer key lists built directly on the GPU from snap[i][row][0..snap_nk[i][row]):
 /// each row j < T gets the picks in [0, pos) in order followed by pos .. pos + j, into keys[i][j][0..ldk) and nk[i][j].
+/// When ctl != nullptr, reads pos = ctl[1] and row = ctl[2] from device memory (CUDA-graph safe).
 void dfly_expand_keys(const int* snap, const int* snap_nk, int n_layers, int W, int row, int maxk, int pos, int T,
-                      int* keys, int ldk, int* nk, cudaStream_t s);
+                      int* keys, int ldk, int* nk, cudaStream_t s, const int* ctl = nullptr);
 /// DFly2.1 confidence head: out[0] = sigmoid(dot(h[0..E), w[0..E)) + dot(lc[0..R), w[E..E+R)) + b[0]).
+/// When top != nullptr && out_id != nullptr, also records argmax id from top[0] into *out_id and prob into *out_conf.
 void dfly_conf_prob(const float* h, int E, const float* lc, int R, const float* w, const float* b, float* out,
-                    cudaStream_t s);
+                    cudaStream_t s, const float* top = nullptr, int* out_id = nullptr, float* out_conf = nullptr);
+/// Dequantize token embedding row *id_ptr (on device, Q8_0 or BF16) into F32 out[0..E).
+void dfly_embed_from_dev(const uint8_t* tok_d, int tok_type, size_t tok_ld, const int* id_ptr, int E, int n_vocab,
+                         float* out, cudaStream_t s);
+/// Prepare DFly query block on device from ctl[4] = {tok, pos, row, ring_idx}:
+/// x[0] = e0 = embed(tok), x[1..T-1] = embed(mask_id), pos_out[t] = pos + t, hl_out = hring[ring_idx].
+void dfly_prep_block(const int* ctl, const uint8_t* tok_d, int tok_type, size_t tok_ld, int mask_id, int E, int T,
+                     int n_vocab, const float* hring, float* x, float* e0, float* hl_out, int* pos_out, cudaStream_t s);
+/// Record top1 argmax id and prob from device top[2] into *out_id and *out_conf (no host sync).
+void dfly_record_slot(const float* top, int* out_id, float* out_conf, cudaStream_t s);
+/// Fused argmax_i (a[i] + b[i]) for i in [0, n) -> *out_id (-1 on NaN), using 256 bytes of ws_val[64] + ws_idx[64].
+void add_argmax(const float* a, const float* b, int n, float* ws_val, int* ws_idx, int* out_id, cudaStream_t s);
 
 /// The prompt path's attention as two GEMMs (the model's cuBLAS calls) and this between them: S [T H][nkr] (rows ldS
 /// apart) the scores of tokens t (positions pos[t]) and heads h against the keys at positions k0 .. k0 + nkr - 1 ->
@@ -318,6 +331,9 @@ void moe_combine(const float* y, const int* row_of, const float* w, int T, int n
 /// (an error: errors() counts it), so no device spins for good.
 void publish(const float* src, float* dst, size_t n, unsigned* counter, unsigned* flag, unsigned v, cudaStream_t s,
              const float* plus = nullptr);
+void publish_bf16(const float* src, uint16_t* dst, size_t n, unsigned* counter, unsigned* flag, unsigned v,
+                  cudaStream_t s, const float* plus = nullptr);
+void wait_pull_bf16(const unsigned* flag, unsigned v, float* dst, const uint16_t* src, size_t n, cudaStream_t s);
 /// AMD under Windows (HIP): the runtime holds queued launches and copies back until the host waits on the GPU - the
 /// work queued on `s` submitted now (cudaStreamQuery, which does not wait), as maya-ds4's and maya-mm3's own.  Where
 /// the host or another GPU waits for a flag this stream sets, or the host works beside the GPU, the work must not sit
@@ -349,6 +365,9 @@ void set_flag(unsigned* flag, unsigned v, cudaStream_t s);
 /// dst = a (na words) | b (nb) | c (nc), 4-byte words; split3 the other way
 void pack3(const void* a, size_t na, const void* b, size_t nb, const void* c, size_t nc, void* dst, cudaStream_t s);
 void split3(const void* src, void* a, size_t na, void* b, size_t nb, void* c, size_t nc, cudaStream_t s);
+/// Same as pack3/split3, packing the first segment (na F32 values, na even) as BF16 (na/2 uint32 words) over the wire.
+void pack3_bf16(const float* a, size_t na, const void* b, size_t nb, const void* c, size_t nc, void* dst, cudaStream_t s);
+void split3_bf16(const void* src, float* a, size_t na, void* b, size_t nb, void* c, size_t nc, cudaStream_t s);
 /// Heterogeneous Lead + Expert-Helper mailbox (single-block coherent zero-copy for token windows):
 /// publish_req: Lead writes (lat[T*lat_dim], ids[T*nu], rw[T*nu]) to mapped host `dst` and sets *flag = v.
 /// wait_pull_req: Helper waits for *flag >= v and pulls (lat, ids, rw) with fresh loads.

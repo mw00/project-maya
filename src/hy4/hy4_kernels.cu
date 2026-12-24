@@ -3203,11 +3203,142 @@ __global__ void ix_unpack_kernel(const uint16_t* wire, int ldw, const int* __res
     for (int k = threadIdx.x; k < ntail; k += blockDim.x) kt[nsel * kpool + k] = nv * kpool + k;
     if (threadIdx.x == 0) nk[t] = nsel * kpool + ntail;
 }
+// Helper: decode element i of a Q8_0 (type 8) or BF16 (type 30) embedding row on device.
+__device__ __forceinline__ float dfly_decode_tok_elem(const uint8_t* row, int tok_type, int i) {
+    if (tok_type == 8) {
+        const uint8_t* blk = row + (size_t) (i >> 5) * 34;
+        uint16_t dh = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
+        __half hh;
+        memcpy(&hh, &dh, 2);
+        return __half2float(hh) * (float) (int8_t) blk[2 + (i & 31)];
+    }
+    const uint16_t b = ((const uint16_t*) row)[i];
+    const uint32_t u = (uint32_t) b << 16;
+    return __uint_as_float(u);
+}
+
+__global__ void __launch_bounds__(256) dfly_embed_from_dev_kernel(const uint8_t* __restrict__ tok_d, int tok_type,
+                                                                  size_t tok_ld, const int* __restrict__ id_ptr, int E,
+                                                                  int n_vocab, float* __restrict__ out) {
+    int id = id_ptr[0];
+    if (id < 0 || id >= n_vocab) id = 0;
+    const uint8_t* row = tok_d + (size_t) id * tok_ld;
+    for (int i = (int) threadIdx.x; i < E; i += 256) out[i] = dfly_decode_tok_elem(row, tok_type, i);
+}
+
+__global__ void __launch_bounds__(256) dfly_prep_block_kernel(const int* __restrict__ ctl,
+                                                              const uint8_t* __restrict__ tok_d, int tok_type,
+                                                              size_t tok_ld, int mask_id, int E, int T, int n_vocab,
+                                                              const float* __restrict__ hring, float* __restrict__ x,
+                                                              float* __restrict__ e0, float* __restrict__ hl_out,
+                                                              int* __restrict__ pos_out) {
+    const int t = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    int id = t == 0 ? ctl[0] : mask_id;
+    if (id < 0 || id >= n_vocab) id = 0;
+    const uint8_t* row = tok_d + (size_t) id * tok_ld;
+    float* dst = x + (size_t) t * E;
+    if (t == 0) {
+        if (tid < T) pos_out[tid] = ctl[1] + tid;
+        const float* hr = hring + (size_t) ctl[3] * E;
+        for (int i = tid; i < E; i += 256) {
+            const float v = dfly_decode_tok_elem(row, tok_type, i);
+            dst[i] = v;
+            e0[i] = v;
+            hl_out[i] = hr[i];
+        }
+    } else {
+        for (int i = tid; i < E; i += 256) dst[i] = dfly_decode_tok_elem(row, tok_type, i);
+    }
+}
+
+__global__ void __launch_bounds__(256) add_argmax_p1_kernel(const float* __restrict__ a, const float* __restrict__ b,
+                                                            int n, float* __restrict__ ws_val, int* __restrict__ ws_idx) {
+    float best = -INFINITY;
+    int bi = 0x7fffffff;
+    int nan = 0;
+    const int n4 = n >> 2;
+    const float4* a4 = (const float4*) a;
+    const float4* b4 = (const float4*) b;
+    for (int i = (int) (blockIdx.x * blockDim.x + threadIdx.x); i < n4; i += (int) (gridDim.x * blockDim.x)) {
+        const float4 va = a4[i], vb = b4[i];
+        const float v0 = va.x + vb.x, v1 = va.y + vb.y, v2 = va.z + vb.z, v3 = va.w + vb.w;
+        nan |= (v0 != v0) | (v1 != v1) | (v2 != v2) | (v3 != v3);
+        const int base = i << 2;
+        if (v0 > best) best = v0, bi = base;
+        if (v1 > best) best = v1, bi = base + 1;
+        if (v2 > best) best = v2, bi = base + 2;
+        if (v3 > best) best = v3, bi = base + 3;
+    }
+    if (blockIdx.x == 0) {
+        for (int i = (n4 << 2) + (int) threadIdx.x; i < n; i += (int) blockDim.x) {
+            const float v = a[i] + b[i];
+            nan |= (v != v);
+            if (v > best) best = v, bi = i;
+        }
+    }
+    nan = __syncthreads_or(nan);
+    const int lane = (int) threadIdx.x & 31, warp = (int) threadIdx.x >> 5;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ob = __shfl_xor_sync(0xffffffffu, best, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ob > best || (ob == best && oi < bi)) best = ob, bi = oi;
+    }
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    if (lane == 0) sv[warp] = best, si[warp] = bi;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int k = 1; k < 8; ++k)
+            if (sv[k] > sv[0] || (sv[k] == sv[0] && si[k] < si[0])) sv[0] = sv[k], si[0] = si[k];
+        ws_val[blockIdx.x] = sv[0];
+        ws_idx[blockIdx.x] = nan ? -1 : si[0];
+    }
+}
+
+__global__ void __launch_bounds__(64) add_argmax_p2_kernel(const float* __restrict__ ws_val,
+                                                           const int* __restrict__ ws_idx, int nb,
+                                                           int* __restrict__ out_id) {
+    const int tid = (int) threadIdx.x;
+    float best = tid < nb ? ws_val[tid] : -INFINITY;
+    int bi = tid < nb ? ws_idx[tid] : 0x7fffffff;
+    int nan = (tid < nb && bi < 0) ? 1 : 0;
+    if (bi < 0) bi = 0x7fffffff;
+    nan = __syncthreads_or(nan);
+    const int lane = tid & 31, warp = tid >> 5;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ob = __shfl_xor_sync(0xffffffffu, best, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ob > best || (ob == best && oi < bi)) best = ob, bi = oi;
+    }
+    __shared__ float sv[2];
+    __shared__ int si[2];
+    if (lane == 0) sv[warp] = best, si[warp] = bi;
+    __syncthreads();
+    if (tid == 0) {
+        if (sv[1] > sv[0] || (sv[1] == sv[0] && si[1] < si[0])) sv[0] = sv[1], si[0] = si[1];
+        out_id[0] = (nan || si[0] == 0x7fffffff) ? -1 : si[0];
+    }
+}
+
+__global__ void __launch_bounds__(32) dfly_record_slot_kernel(const float* __restrict__ top, int* __restrict__ out_id,
+                                                              float* __restrict__ out_conf) {
+    if (threadIdx.x == 0) {
+        int id;
+        memcpy(&id, top, 4);
+        out_id[0] = id;
+        out_conf[0] = top[1];
+    }
+}
+
 // DFly2.1 confidence head: 1 block (256 threads), out[0] = sigmoid(dot([h, lc], w) + b[0]).
 __global__ void __launch_bounds__(256) dfly_conf_prob_kernel(const float* __restrict__ h, int E,
                                                              const float* __restrict__ lc, int R,
                                                              const float* __restrict__ w, const float* __restrict__ b,
-                                                             float* __restrict__ out) {
+                                                             float* __restrict__ out, const float* __restrict__ top,
+                                                             int* __restrict__ out_id, float* __restrict__ out_conf) {
     float acc = 0.0f;
     for (int i = (int) threadIdx.x; i < E; i += 256) acc += h[i] * w[i];
     if (lc && R > 0)
@@ -3222,7 +3353,14 @@ __global__ void __launch_bounds__(256) dfly_conf_prob_kernel(const float* __rest
         for (int off = 4; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
         if (lane == 0) {
             const float z = v + b[0];
-            out[0] = 1.0f / (1.0f + expf(-z));
+            const float p = 1.0f / (1.0f + expf(-z));
+            if (out) out[0] = p;
+            if (out_conf) out_conf[0] = p;
+            if (top && out_id) {
+                int id;
+                memcpy(&id, top, 4);
+                out_id[0] = id;
+            }
         }
     }
 }
@@ -3233,10 +3371,15 @@ __global__ void __launch_bounds__(256) dfly_conf_prob_kernel(const float* __rest
 __global__ void __launch_bounds__(256) dfly_expand_keys_kernel(const int* __restrict__ snap,
                                                                const int* __restrict__ snap_nk, int W, int row,
                                                                int maxk, int pos, int T, int* __restrict__ keys,
-                                                               int ldk, int* __restrict__ nk) {
+                                                               int ldk, int* __restrict__ nk,
+                                                               const int* __restrict__ ctl) {
     extern __shared__ int sh_picks[];
     __shared__ int s_warp[8];
     __shared__ int s_total;
+    if (ctl) {
+        pos = ctl[1];
+        row = ctl[2];
+    }
     const int i = blockIdx.x, tid = threadIdx.x, nth = blockDim.x;
     const int lane = tid & 31, wp = tid >> 5;
     const int np = min(maxk, max(0, snap_nk[(size_t) i * W + row]));
@@ -3954,16 +4097,39 @@ void ix_unpack(const uint16_t* wire, int ldw, int T, const int* pos, int kpool, 
     check("ix_unpack");
 }
 void dfly_expand_keys(const int* snap, const int* snap_nk, int n_layers, int W, int row, int maxk, int pos, int T,
-                      int* keys, int ldk, int* nk, cudaStream_t s) {
+                      int* keys, int ldk, int* nk, cudaStream_t s, const int* ctl) {
     if (n_layers <= 0 || T <= 0) return;
     dfly_expand_keys_kernel<<<n_layers, 256, (size_t) maxk * sizeof(int), s>>>(snap, snap_nk, W, row, maxk, pos, T,
-                                                                               keys, ldk, nk);
+                                                                               keys, ldk, nk, ctl);
     check("dfly_expand_keys");
 }
 void dfly_conf_prob(const float* h, int E, const float* lc, int R, const float* w, const float* b, float* out,
-                    cudaStream_t s) {
-    dfly_conf_prob_kernel<<<1, 256, 0, s>>>(h, E, lc, R, w, b, out);
+                    cudaStream_t s, const float* top, int* out_id, float* out_conf) {
+    dfly_conf_prob_kernel<<<1, 256, 0, s>>>(h, E, lc, R, w, b, out, top, out_id, out_conf);
     check("dfly_conf_prob");
+}
+void dfly_embed_from_dev(const uint8_t* tok_d, int tok_type, size_t tok_ld, const int* id_ptr, int E, int n_vocab,
+                         float* out, cudaStream_t s) {
+    dfly_embed_from_dev_kernel<<<1, 256, 0, s>>>(tok_d, tok_type, tok_ld, id_ptr, E, n_vocab, out);
+    check("dfly_embed_from_dev");
+}
+void dfly_prep_block(const int* ctl, const uint8_t* tok_d, int tok_type, size_t tok_ld, int mask_id, int E, int T,
+                     int n_vocab, const float* hring, float* x, float* e0, float* hl_out, int* pos_out, cudaStream_t s) {
+    if (T <= 0) return;
+    dfly_prep_block_kernel<<<T, 256, 0, s>>>(ctl, tok_d, tok_type, tok_ld, mask_id, E, T, n_vocab, hring, x, e0, hl_out,
+                                             pos_out);
+    check("dfly_prep_block");
+}
+void dfly_record_slot(const float* top, int* out_id, float* out_conf, cudaStream_t s) {
+    dfly_record_slot_kernel<<<1, 32, 0, s>>>(top, out_id, out_conf);
+    check("dfly_record_slot");
+}
+void add_argmax(const float* a, const float* b, int n, float* ws_val, int* ws_idx, int* out_id, cudaStream_t s) {
+    if (n <= 0) return;
+    const int nb = std::max(1, std::min(64, (n + 2047) / 2048));
+    add_argmax_p1_kernel<<<nb, 256, 0, s>>>(a, b, n, ws_val, ws_idx);
+    add_argmax_p2_kernel<<<1, 64, 0, s>>>(ws_val, ws_idx, nb, out_id);
+    check("add_argmax");
 }
 void attn_softmax(const float* S, size_t ldS, int T, int H, int nkr, int k0, const int* pos, int window,
                   const float* mask, size_t ldm, float scale, const float* sinks, uint16_t* P, size_t ldP,
@@ -4274,6 +4440,60 @@ __global__ void publish_kernel(const float4* __restrict__ src, float4* dst, size
         __threadfence_system();
     }
 }
+__device__ __forceinline__ uint16_t f32_to_bf16_rn(float f) {
+    uint32_t u = __float_as_uint(f);
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7fffu + lsb;
+    return (uint16_t) (u >> 16);
+}
+__global__ void publish_bf16_kernel(const float4* __restrict__ src, uint4* dst, size_t n8, unsigned* counter,
+                                    unsigned* flag, unsigned v, const float4* __restrict__ plus) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n8; i += (size_t) gridDim.x * blockDim.x) {
+        float4 a0 = src[2 * i], a1 = src[2 * i + 1];
+        if (plus != nullptr) {
+            const float4 b0 = plus[2 * i], b1 = plus[2 * i + 1];
+            a0.x += b0.x; a0.y += b0.y; a0.z += b0.z; a0.w += b0.w;
+            a1.x += b1.x; a1.y += b1.y; a1.z += b1.z; a1.w += b1.w;
+        }
+        uint4 p;
+        p.x = (uint32_t) f32_to_bf16_rn(a0.x) | ((uint32_t) f32_to_bf16_rn(a0.y) << 16);
+        p.y = (uint32_t) f32_to_bf16_rn(a0.z) | ((uint32_t) f32_to_bf16_rn(a0.w) << 16);
+        p.z = (uint32_t) f32_to_bf16_rn(a1.x) | ((uint32_t) f32_to_bf16_rn(a1.y) << 16);
+        p.w = (uint32_t) f32_to_bf16_rn(a1.z) | ((uint32_t) f32_to_bf16_rn(a1.w) << 16);
+        dst[i] = p;
+    }
+    __threadfence_system();
+    __syncthreads();
+    __shared__ bool last;
+    if (threadIdx.x == 0) last = atomicAdd(counter, 1u) == gridDim.x - 1;
+    __syncthreads();
+    if (last && threadIdx.x == 0) {
+        *counter = 0u;
+        __threadfence_system();
+        *(volatile unsigned*) flag = v;
+        __threadfence_system();
+    }
+}
+__global__ void wait_pull_bf16_kernel(const unsigned* flag, unsigned v, float4* __restrict__ dst, const float4* src,
+                                      size_t n8) {
+    wait_for(flag, v);
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n8; i += (size_t) gridDim.x * blockDim.x) {
+        const float4 raw = maya::kernels::ld_fresh_v(src + i);
+        const uint32_t px = __float_as_uint(raw.x), py = __float_as_uint(raw.y);
+        const uint32_t pz = __float_as_uint(raw.z), pw = __float_as_uint(raw.w);
+        float4 a0, a1;
+        a0.x = __uint_as_float((px & 0xffffu) << 16);
+        a0.y = __uint_as_float(px & 0xffff0000u);
+        a0.z = __uint_as_float((py & 0xffffu) << 16);
+        a0.w = __uint_as_float(py & 0xffff0000u);
+        a1.x = __uint_as_float((pz & 0xffffu) << 16);
+        a1.y = __uint_as_float(pz & 0xffff0000u);
+        a1.z = __uint_as_float((pw & 0xffffu) << 16);
+        a1.w = __uint_as_float(pw & 0xffff0000u);
+        dst[2 * i] = a0;
+        dst[2 * i + 1] = a1;
+    }
+}
 __global__ void wait_pull_kernel(const unsigned* flag, unsigned v, float4* __restrict__ dst, const float4* src,
                                  size_t n4) {
     wait_for(flag, v);
@@ -4351,6 +4571,21 @@ void publish(const float* src, float* dst, size_t n, unsigned* counter, unsigned
     check("publish");
     submit(s);
 }
+void publish_bf16(const float* src, uint16_t* dst, size_t n, unsigned* counter, unsigned* flag, unsigned v,
+                  cudaStream_t s, const float* plus) {
+    if (n % 8) {
+        std::fprintf(stderr, "maya-hy4 publish_bf16: %zu values (a multiple of 8 expected)\n", n);
+        g_err.fetch_add(1);
+        return;
+    }
+    const size_t n8 = n / 8;
+    static const size_t pub_blocks = std::getenv("HY4_PUB_BLOCKS") ? (size_t) std::atoll(std::getenv("HY4_PUB_BLOCKS")) : 3;
+    const int blocks = (int) std::max<size_t>(1, std::min<size_t>(std::max<size_t>(1, pub_blocks), (n8 + 255) / 256));
+    publish_bf16_kernel<<<blocks, 256, 0, s>>>((const float4*) src, (uint4*) dst, n8, counter, flag, v,
+                                               (const float4*) plus);
+    check("publish_bf16");
+    submit(s);
+}
 void prefetch(const Prefetch& j, unsigned* sink, cudaStream_t s, int max_blocks, int lines) {
     if (j.n <= 0 || j.pre[j.n] == 0) return;
     // (a thread a few lines: 16 thousand threads and more read 5 MB at the memory's speed, 4 thousand at half of it;
@@ -4381,6 +4616,17 @@ void wait_pull(const unsigned* flag, unsigned v, float* dst, const float* src, s
     wait_pull_kernel<<<blocks, 256, 0, s>>>(flag, v, (float4*) dst, (const float4*) src, n4);
     check("wait_pull");
 }
+void wait_pull_bf16(const unsigned* flag, unsigned v, float* dst, const uint16_t* src, size_t n, cudaStream_t s) {
+    if (n % 8) {
+        std::fprintf(stderr, "maya-hy4 wait_pull_bf16: %zu values (a multiple of 8 expected)\n", n);
+        g_err.fetch_add(1);
+        return;
+    }
+    const size_t n8 = n / 8;
+    const int blocks = (int) std::max<size_t>(1, std::min<size_t>(pull_blocks(), (n8 + 255) / 256));
+    wait_pull_bf16_kernel<<<blocks, 256, 0, s>>>(flag, v, (float4*) dst, (const float4*) src, n8);
+    check("wait_pull_bf16");
+}
 void wait_flag(const unsigned* flag, unsigned v, cudaStream_t s) {
     wait_flag_kernel<<<1, 32, 0, s>>>(flag, v);
     check("wait_flag");
@@ -4410,6 +4656,47 @@ void split3(const void* src, void* a, size_t na, void* b, size_t nb, void* c, si
     pack3_kernel<<<(unsigned) std::max<size_t>(1, std::min<size_t>(1024, (n + 255) / 256)), 256, 0, s>>>(
         (const unsigned*) a, na, (const unsigned*) b, nb, (const unsigned*) c, nc, (unsigned*) src, 1);
     check("split3");
+}
+__global__ void pack3_bf16_kernel(const float* __restrict__ a, size_t na2, const unsigned* __restrict__ b, size_t nb,
+                                  const unsigned* __restrict__ c, size_t nc, unsigned* __restrict__ dst) {
+    const size_t n = na2 + nb + nc;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
+        if (i < na2) {
+            const float v0 = a[2 * i], v1 = a[2 * i + 1];
+            dst[i] = (unsigned) f32_to_bf16_rn(v0) | ((unsigned) f32_to_bf16_rn(v1) << 16);
+        } else if (i < na2 + nb) {
+            dst[i] = b[i - na2];
+        } else {
+            dst[i] = c[i - na2 - nb];
+        }
+    }
+}
+__global__ void split3_bf16_kernel(const unsigned* __restrict__ src, float* __restrict__ a, size_t na2,
+                                   unsigned* __restrict__ b, size_t nb, unsigned* __restrict__ c, size_t nc) {
+    const size_t n = na2 + nb + nc;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) {
+        const unsigned w = src[i];
+        if (i < na2) {
+            a[2 * i] = __uint_as_float((w & 0xffffu) << 16);
+            a[2 * i + 1] = __uint_as_float(w & 0xffff0000u);
+        } else if (i < na2 + nb) {
+            b[i - na2] = w;
+        } else {
+            c[i - na2 - nb] = w;
+        }
+    }
+}
+void pack3_bf16(const float* a, size_t na, const void* b, size_t nb, const void* c, size_t nc, void* dst, cudaStream_t s) {
+    const size_t na2 = na / 2, n = na2 + nb + nc;
+    pack3_bf16_kernel<<<(unsigned) std::max<size_t>(1, std::min<size_t>(1024, (n + 255) / 256)), 256, 0, s>>>(
+        a, na2, (const unsigned*) b, nb, (const unsigned*) c, nc, (unsigned*) dst);
+    check("pack3_bf16");
+}
+void split3_bf16(const void* src, float* a, size_t na, void* b, size_t nb, void* c, size_t nc, cudaStream_t s) {
+    const size_t na2 = na / 2, n = na2 + nb + nc;
+    split3_bf16_kernel<<<(unsigned) std::max<size_t>(1, std::min<size_t>(1024, (n + 255) / 256)), 256, 0, s>>>(
+        (const unsigned*) src, a, na2, (unsigned*) b, nb, (unsigned*) c, nc);
+    check("split3_bf16");
 }
 __global__ void __launch_bounds__(256) pack16_kernel(const float* __restrict__ x, int E, uint16_t* __restrict__ h,
                                                      float* __restrict__ sc) {

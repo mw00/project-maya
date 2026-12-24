@@ -356,6 +356,155 @@ bool Summer::stream(float* dst, const float* parts, int n_parts, size_t stride, 
     if (t_last != nullptr) *t_last = t_last_;
     return !stop_.load(std::memory_order_relaxed);
 }
+#if HY4_X86
+__attribute__((target("avx2"))) void bf16_load_avx2(const uint16_t* src, float* dst, size_t m) {
+    size_t k = 0;
+    for (; k + 8 <= m; k += 8) {
+        const __m128i h = _mm_loadu_si128((const __m128i*) (src + k));
+        const __m256i u = _mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16);
+        _mm256_storeu_ps(dst + k, _mm256_castsi256_ps(u));
+    }
+    for (; k < m; ++k) {
+        const uint32_t u = (uint32_t) src[k] << 16;
+        std::memcpy(dst + k, &u, 4);
+    }
+}
+__attribute__((target("avx2"))) void bf16_add_avx2(const uint16_t* src, float* acc, size_t m) {
+    size_t k = 0;
+    for (; k + 8 <= m; k += 8) {
+        const __m128i h = _mm_loadu_si128((const __m128i*) (src + k));
+        const __m256 v = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16));
+        _mm256_storeu_ps(acc + k, _mm256_add_ps(_mm256_loadu_ps(acc + k), v));
+    }
+    for (; k < m; ++k) {
+        const uint32_t u = (uint32_t) src[k] << 16;
+        float v;
+        std::memcpy(&v, &u, 4);
+        acc[k] += v;
+    }
+}
+__attribute__((target("avx2"))) void bf16_store_avx2(const float* acc, uint16_t* dst, size_t m) {
+    const __m256i c7fff = _mm256_set1_epi32(0x7fff);
+    const __m256i c1 = _mm256_set1_epi32(1);
+    const __m256i mask = _mm256_set1_epi32(0xffff);
+    size_t k = 0;
+    for (; k + 8 <= m; k += 8) {
+        __m256i u = _mm256_castps_si256(_mm256_loadu_ps(acc + k));
+        __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(u, 16), c1);
+        u = _mm256_srli_epi32(_mm256_add_epi32(_mm256_add_epi32(u, c7fff), lsb), 16);
+        u = _mm256_and_si256(u, mask);
+        const __m128i lo = _mm256_castsi256_si128(u);
+        const __m128i hi = _mm256_extracti128_si256(u, 1);
+        _mm_storeu_si128((__m128i*) (dst + k), _mm_packus_epi32(lo, hi));
+    }
+    for (; k < m; ++k) {
+        uint32_t u;
+        std::memcpy(&u, acc + k, 4);
+        u += 0x7fffu + ((u >> 16) & 1u);
+        dst[k] = (uint16_t) (u >> 16);
+    }
+}
+#endif
+void Summer::run_stream_bf16(size_t a0, size_t a1) const {
+    const size_t m = a1 > a0 ? a1 - a0 : 0;
+    if (m == 0) return;
+    static thread_local std::vector<float> accv;
+    if (accv.size() < m) accv.resize(m);
+    float* acc = accv.data();
+    const bool caller = a0 == 0;
+    const int total = n_parts_ + n_extra_;
+    for (int j = 0; j < total; ++j) {
+        const volatile unsigned* f = flags_ + (size_t) j * fstride_;
+        for (long spin = 0; (int) (*f - v_) < 0; ++spin) {
+            HY4_PAUSE();
+            if ((spin & 0xfff) == 0xfff) {
+                if (stop_.load(std::memory_order_relaxed)) return;
+                if (caller && (spin & 0xffff) == 0xffff && (*stopf_)()) {
+                    stop_.store(true, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (caller && j == total - 1)
+            t_last_ = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        const uint16_t* pj = parts16_ + (size_t) j * stride_ + a0;
+        if (j == 0) {
+#if HY4_X86
+            if (g_f16c) {
+                bf16_load_avx2(pj, acc, m);
+                continue;
+            }
+#endif
+            for (size_t k = 0; k < m; ++k) {
+                const uint32_t u = (uint32_t) pj[k] << 16;
+                std::memcpy(acc + k, &u, 4);
+            }
+        } else if (j < n_parts_) {
+#if HY4_X86
+            if (g_f16c) {
+                bf16_add_avx2(pj, acc, m);
+                continue;
+            }
+#endif
+            for (size_t k = 0; k < m; ++k) {
+                const uint32_t u = (uint32_t) pj[k] << 16;
+                float v;
+                std::memcpy(&v, &u, 4);
+                acc[k] += v;
+            }
+        } else if (a0 < n_short_) {
+            const size_t ms = std::min(m, n_short_ - a0);
+#if HY4_X86
+            if (g_f16c) {
+                bf16_add_avx2(pj, acc, ms);
+                continue;
+            }
+#endif
+            for (size_t k = 0; k < ms; ++k) {
+                const uint32_t u = (uint32_t) pj[k] << 16;
+                float v;
+                std::memcpy(&v, &u, 4);
+                acc[k] += v;
+            }
+        }
+    }
+    uint16_t* dst = out16_ + a0;
+#if HY4_X86
+    if (g_f16c) {
+        bf16_store_avx2(acc, dst, m);
+        return;
+    }
+#endif
+    for (size_t k = 0; k < m; ++k) {
+        uint32_t u;
+        std::memcpy(&u, acc + k, 4);
+        u += 0x7fffu + ((u >> 16) & 1u);
+        dst[k] = (uint16_t) (u >> 16);
+    }
+}
+bool Summer::stream_bf16(uint16_t* dst, const uint16_t* parts, int n_parts, size_t stride, size_t n, int n_extra,
+                         size_t n_short, const volatile unsigned* flags, size_t fstride, unsigned v,
+                         const std::function<bool()>& stop, double* t_last) {
+    mode_ = 5;
+    out16_ = dst;
+    parts16_ = parts;
+    n_parts_ = n_parts;
+    n_extra_ = n_extra;
+    n_short_ = std::min(n_short, n);
+    stride_ = stride;
+    n_ = n;
+    flags_ = flags;
+    fstride_ = fstride;
+    v_ = v;
+    stopf_ = &stop;
+    stop_.store(false, std::memory_order_relaxed);
+    t_last_ = 0.0;
+    go(n);
+    mode_ = 0;
+    if (t_last != nullptr) *t_last = t_last_;
+    return !stop_.load(std::memory_order_relaxed);
+}
 void Summer::run(size_t a0, size_t a1) const {
     if (mode_ == 3) {
         run16(a0, a1);
@@ -363,6 +512,10 @@ void Summer::run(size_t a0, size_t a1) const {
     }
     if (mode_ == 4) {
         run_stream(a0, a1);
+        return;
+    }
+    if (mode_ == 5) {
+        run_stream_bf16(a0, a1);
         return;
     }
     if (mode_ != 0) {   // (add(): dst = src, or dst += src)
@@ -419,7 +572,7 @@ void Summer::windows_solo(bool on) {
 }
 void Summer::go(size_t n) {
     const int threads = (int) th_.size() + 1;
-    if (th_.empty() || (mode_ == 4 && solo_) || (mode_ != 3 && n < 2 * kPerThread) || (mode_ == 3 && n < 4)) {   // (a token's few thousand values: the caller alone)
+    if (th_.empty() || ((mode_ == 4 || mode_ == 5) && solo_) || (mode_ != 3 && n < 2 * kPerThread) || (mode_ == 3 && n < 4)) {   // (a token's few thousand values: the caller alone)
         per_ = n;
         run(0, n);
         return;

@@ -63,6 +63,10 @@ public:
     bool stream(float* dst, const float* parts, int n_parts, size_t stride, size_t n, int n_extra, size_t n_short,
                 const volatile unsigned* flags, size_t fstride, unsigned v, const std::function<bool()>& stop,
                 double* t_last = nullptr);
+    /// Same as stream(), reading/writing BF16 (uint16_t) wire buffers while accumulating in full F32.
+    bool stream_bf16(uint16_t* dst, const uint16_t* parts, int n_parts, size_t stride, size_t n, int n_extra,
+                     size_t n_short, const volatile unsigned* flags, size_t fstride, unsigned v,
+                     const std::function<bool()>& stop, double* t_last = nullptr);
     /// F16 rows (pack16_rows' form): out row r = the sum of the parts' rows (part j's at parts + j * stride rows of E,
     /// its factor at scales + j * sstride), in part order, in F32, packed back to F16 with its own factor (out, osc)
     void sum16(uint16_t* out, float* osc, const uint16_t* parts, const float* scales, int n_parts, size_t stride,
@@ -95,6 +99,7 @@ private:
     int E_ = 0;
     void run16(size_t r0, size_t r1) const;
     void run_stream(size_t a0, size_t a1) const;
+    void run_stream_bf16(size_t a0, size_t a1) const;
     const volatile unsigned* flags_ = nullptr;   // (stream()'s)
     size_t fstride_ = 0;
     unsigned v_ = 0;
