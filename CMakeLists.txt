@@ -3103,6 +3103,10 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(ds4_store_test PRIVATE maya_warnings Threads::Threads)
   add_test(NAME ds4_store_test COMMAND ds4_store_test ${CMAKE_CURRENT_BINARY_DIR})
   set_tests_properties(ds4_store_test PROPERTIES TIMEOUT 120)
+
+  add_executable(ds4_slot_experts_test tests/ds4_slot_experts_test.cpp)
+  target_include_directories(ds4_slot_experts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ds4 ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  add_test(NAME ds4_slot_experts_test COMMAND ds4_slot_experts_test)
 endif()
 
 if(MAYA_BUILD_TESTS)

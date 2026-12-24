@@ -1357,7 +1357,7 @@ any other I/O. `--ssd-cache` gives that RAM to a store of whole experts instead:
   unbuffered reads fail - some USB bridges refuse them - is read through the page cache from then on, and the log says
   so; on Windows through the files' ordinary handles, so there the page cache still sees the reads - see
   `DS4_STORE_UNBUFFERED`);
-- when it is full, `--ssd-policy` decides which expert gives way: `lru` the least recently asked for, `lfu` the least
+- when it is full, `--ssd-policy` decides which expert gives way: `lru` the least recently asked for, `hyp` the lowest heat divided by age since last ask, `lfu` the least
   asked for lately (its count decays); never one a token is computing;
 - at load it is filled with the profile's hottest CPU-lane experts, then (`DS4_STORE_SPARE`) with the VRAM experts the
   profile counts least - the ones the expert cache gives back to the CPU lane first - and an expert that leaves VRAM is
@@ -1387,7 +1387,10 @@ The `DS4_STORE_*` settings go in a config's `"env"`, or as `MAYA_DS4_STORE_*` in
 | Setting | Default | |
 | --- | --- | --- |
 | `--ssd-cache GB\|auto\|off` (or `DS4_STORE_GB`) | off | the store's size in GB, at most every expert it could hold; `auto`: the free RAM at load (after VRAM's experts and any RAM copies) less `DS4_STORE_ROOM_GB`, not started under 4 GB |
-| `--ssd-policy lru\|lfu` (or `DS4_STORE_POLICY`) | `lru` | which expert gives way when it is full |
+| `--ssd-policy lru\|lfu\|hyp` (or `DS4_STORE_POLICY`) | `lru` | which expert gives way when it is full (`hyp` / `hyperbolic`: sampled hyperbolic decay score) |
+| `DS4_STORE_DECAY` | `0.9` (`0.98` for `hyp`) | heat multiplier applied every `DS4_STORE_DECAY_EVERY` asks of a layer (valid range `(0, 1]`). |
+| `DS4_STORE_DECAY_EVERY` | `256` | Number of asks in a layer between heat decays (`0` disables decay). |
+| `DS4_STORE_HYP_K` | `64` | Number of random slots sampled per eviction under `hyp` (1 to 256). |
 | `DS4_STORE_ROOM_GB` | 12 | `auto` leaves this much of the free RAM to the system and the owner's programs |
 | `DS4_STORE_FLOOR_GB` | 4 | below this much free RAM the store gives chunks back |
 | `DS4_STORE_GROW_GB` | 8 | a new chunk only while this much RAM stays free beside it |
@@ -1398,9 +1401,13 @@ The `DS4_STORE_*` settings go in a config's `"env"`, or as `MAYA_DS4_STORE_*` in
 | `DS4_STORE_SPLIT` | 1 | `0`: a token waits for all its reads, then computes its experts at once |
 | `DS4_STORE_FLOW` | 1 | `0`: a prompt's chunks read every expert from the files, as without the store |
 | `DS4_STORE_AHEAD` | 0 | `1`: the lookahead's guesses for the next layers are read into the store behind every demand read, a guess still queued once the token is past its layer dropped. Off: with the store the guesses are not read at all (never into the page cache) |
+| `DS4_STORE_MAX_GUESS_INFLIGHT` | 3 | cap on concurrent speculative guess read jobs when `DS4_STORE_AHEAD=1`; pauses guess dispatch while any demand read is in flight (`0` disables the cap) |
+| `DS4_STORE_AHEAD_MIN_ACC` | `0.60` when `DS4_STORE_AHEAD=1`, else `0` | minimum per-layer/rank online EWMA hit rate required to keep queuing cold-miss guesses after 16 samples (`0` disables the gate) |
 | `DS4_STORE_PIN` | 0 | `1` (opt-in, single discrete GPU with PCIe lane): GPU-pin and map store chunks for zero-copy PCIe streaming in place; unpinned store experts stay on the CPU lane, and runtime pin/unmap work is deferred to `begin_request()` after stream sync so `watch()` never deadlocks with GPU spin-wait kernels |
 | `DS4_STORE_PIN_GB` | store budget | cap in GB on how much of the store `DS4_STORE_PIN=1` pins |
 | `DS4_PIN_HEADROOM_GB` | 10 | Windows (`DS4_STORE_PIN=1`): live available physical RAM headroom kept unpinned alongside the 75% total-RAM WDDM pin guard |
+| `DS4_SLOT_EXPERTS` | `1` | `1` / `0`: save `.experts` frequent non-VRAM expert sidecars beside KV slots and queue lazy background warmup on slot resume |
+| `DS4_WARM_IDLE_MS` | `25` | minimum milliseconds since last demand read before background `.experts` warmup issues disk reads |
 | `DS4_STORE_UNBUFFERED` | 0 | Windows: `1` reads with `FILE_FLAG_NO_BUFFERING`, a handle a reading thread; Windows' unbuffered reads of a file the engine also maps take a slow path, so measure it first |
 | `MAYA_DS4_AHEAD_EXL3` | 0 | (the lookahead, not the store) `1`: an EXL3 pack read in place (`--mmap-experts on`) gets the decode's lookahead too - the next layer's guessed experts that the CPU lane will read from the files are read ahead (each its file region) while this layer computes, as a GGUF's are; the same outputs. Off: an EXL3 pack's experts are read when the CPU lane computes them (`DS4_AHEAD_EXL3=1` works too) |
 
