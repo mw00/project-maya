@@ -972,9 +972,6 @@ int run(int argc, char ** argv) {
             c.gpu_arch = a.gpu_arch;
             c.n_threads = a.cpu_threads;
             c.repeatable = repeatable;
-            if (!a.rhelper.empty() && a.backend == "sycl") {
-                return fail("--rhelper is supported for CUDA and HIP backends only", 2);
-            }
             c.rhelper_name = a.rhelper;
             c.rhelper_mode = a.rhelper_mode;
             be = nc::make_cuda_backend(*m, c);

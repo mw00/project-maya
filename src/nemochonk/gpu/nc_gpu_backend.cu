@@ -45176,9 +45176,9 @@ int cuda_kv_convert_self_test(int device_id, std::ostream & out) {
 }
 
 int run_cuda_rhelper_serve(const model & m, const cuda_backend_options & opt, const std::string & shm_name) {
-#if defined(MAYA_USE_SYCL) || defined(_WIN32)
+#if defined(MAYA_USE_SYCL)
     (void) m; (void) opt; (void) shm_name;
-    throw error("rhelper-serve: cross-vendor remote helper is supported on Linux CUDA and HIP builds only");
+    throw error("rhelper-serve: cross-vendor remote helper is supported on CUDA and HIP builds only");
 #else
     const hparams & hp = m.hp;
     const uint32_t n_layer = hp.n_layer;
