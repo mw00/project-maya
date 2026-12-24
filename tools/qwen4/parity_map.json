@@ -382,6 +382,16 @@
    "status": "n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning"
   },
   {
+   "id": "nc-kv-host-shared",
+   "feature": "NemoChonk Nano's one pinned host K/V copy shared by every TP GPU, fast pinned buffers",
+   "covers": [
+    "setting:MAYA_NC_KV_HOST_SHARED",
+    "setting:MAYA_NC_KV_HOST_CHECK",
+    "setting:MAYA_NC_HOST_ALLOC"
+   ],
+   "status": "n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning"
+  },
+  {
    "id": "kv-spill",
    "feature": "The K/V spilled to disk (--kv-spill, --kv-spill-dir)",
    "covers": [

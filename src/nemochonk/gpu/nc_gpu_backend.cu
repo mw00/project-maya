@@ -112,6 +112,9 @@ static inline void nc_win_prefetch_ranges(const void * const * ptrs, const size_
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <system_error>
+#include <mutex>
+#include <set>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -139,6 +142,98 @@ using nc::pdl_launch;
             throw nc::error(_msg);                                                                   \
         }                                                                                            \
     } while (0)
+
+// fast pinned host buffers for the streamed K/V. cudaHostAlloc + memset pins and zeroes page by page
+// on one thread (~1 GiB/s); an anonymous mmap is already zero, takes transparent huge pages, can be first-touched
+// on many threads and then registered (pinned, mapped, portable) in one call (opt-in: MAYA_NC_HOST_ALLOC=fast; else cudaHostAlloc as before).
+// Every buffer made here is freed with nc_host_free (which also frees a cudaHostAlloc'd one).
+#if defined(__linux__) && !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+static std::mutex                         g_nc_host_reg_m;
+static std::unordered_map<void *, size_t> g_nc_host_reg;   // mmap'd + registered buffers and their sizes
+#endif
+
+static bool nc_host_alloc_legacy() {
+    static const bool legacy = [] {
+        const char * e = std::getenv("MAYA_NC_HOST_ALLOC");
+        return !(e != nullptr && std::string(e) == "fast");   // opt-in: MAYA_NC_HOST_ALLOC=fast
+    }();
+    return legacy;
+}
+
+// zeroed, pinned, device-mapped, portable host memory; touch_threads: first-touch threads (1 when the caller is
+// already running several of these at once)
+static cudaError_t nc_host_alloc_zeroed(void ** out, size_t bytes, unsigned int legacy_flags, unsigned touch_threads) {
+#if defined(__linux__) && !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    if (!nc_host_alloc_legacy() && bytes >= ((size_t) 16 << 20)) {
+        void * p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p != MAP_FAILED) {
+            (void) madvise(p, bytes, MADV_HUGEPAGE);
+            const size_t   huge  = (size_t) 2 << 20;
+            const unsigned nt    = std::max(1u, touch_threads);
+            const size_t   chunk = ((bytes + nt - 1) / nt + huge - 1) & ~(huge - 1);
+            auto touch = [p, bytes](size_t b, size_t e) {
+                volatile char * c = static_cast<volatile char *>(p);
+                for (size_t o = b; o < e && o < bytes; o += 4096) { c[o] = 0; }   // a write: a real (zero) page
+            };
+            if (nt == 1) {
+                touch(0, bytes);
+            } else {
+                std::vector<std::thread> th;
+                size_t spawned_end = 0;
+                for (unsigned i = 0; i < nt; ++i) {
+                    const size_t b = (size_t) i * chunk;
+                    if (b >= bytes) { break; }
+                    const size_t e = std::min(bytes, b + chunk);
+                    try {
+                        th.emplace_back(touch, b, e);
+                        spawned_end = e;
+                    } catch (const std::system_error &) {
+                        touch(b, bytes);
+                        spawned_end = bytes;
+                        break;
+                    }
+                }
+                if (spawned_end < bytes) { touch(spawned_end, bytes); }
+                for (auto & t : th) { t.join(); }
+            }
+            if (cudaHostRegister(p, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) {
+                std::lock_guard<std::mutex> lk(g_nc_host_reg_m);
+                g_nc_host_reg[p] = bytes;
+                *out = p;
+                return cudaSuccess;
+            }
+            (void) cudaGetLastError();
+            munmap(p, bytes);
+        }
+    }
+#else
+    (void) touch_threads;
+#endif
+    const cudaError_t e = cudaHostAlloc(out, bytes ? bytes : 1u, legacy_flags);
+    if (e == cudaSuccess && bytes) { std::memset(*out, 0, bytes); }
+    return e;
+}
+
+static void nc_host_free(void * p) {
+    if (p == nullptr) { return; }
+#if defined(__linux__) && !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    size_t bytes = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_nc_host_reg_m);
+        auto it = g_nc_host_reg.find(p);
+        if (it != g_nc_host_reg.end()) {
+            bytes = it->second;
+            g_nc_host_reg.erase(it);
+        }
+    }
+    if (bytes) {
+        cudaHostUnregister(p);
+        munmap(p, bytes);
+        return;
+    }
+#endif
+    cudaFreeHost(p);
+}
 
 __device__ __forceinline__ float nc_e2m1_x2(int code) {
     const int m = code & 7;
@@ -22366,11 +22461,49 @@ class cuda_backend final : public backend {
                                  "%s; context %lld rows each\n", ol.c_str(),
                                  mtp_own_ ? ", MTP index on the owner too" : "", bl.c_str(), (long long) n_ctx_);
                 }
-                if (kv_stream_on_ && kv_ram_planned_bytes_ > 0) {   // each GPU keeps its own host K/V copy
-                    std::fprintf(stderr, "nemochonk: KV RAM with tensor parallel: %.2f GiB pinned (%d host copies)\n",
-                                 (double) kv_ram_planned_bytes_ * (double) N_dev / (double) (1ull << 30), N_dev);
+                // every GPU computes bit-identical K/V rows (replicated MQA K/V from the same all-reduced hidden
+                // state with the same kernels), so one pinned host copy per layer can serve them all. Each GPU keeps
+                // writing its rows into the shared copy (identical bytes, so the order of the writes does not matter)
+                // and keeps reading what its own stream wrote earlier - no new cross-GPU synchronization.
+                {
+                    const int  sh_env = env_flag("MAYA_NC_KV_HOST_SHARED");
+                    const bool chk    = env_flag("MAYA_NC_KV_HOST_CHECK") == 1;
+                    bool same_dev = true;
+                    std::string why;
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
+                    same_dev = false; why = "not on this backend";
+#else
+                    cudaDeviceProp p0{};
+                    if (cudaGetDeviceProperties(&p0, devs_[0].runtime) != cudaSuccess) { same_dev = false; }
+                    for (int d = 1; d < N_dev && same_dev; ++d) {
+                        cudaDeviceProp pd{};
+                        if (cudaGetDeviceProperties(&pd, devs_[(size_t) d].runtime) != cudaSuccess ||
+                            std::strcmp(pd.name, p0.name) != 0 || pd.major != p0.major || pd.minor != p0.minor ||
+                            pd.multiProcessorCount != p0.multiProcessorCount) {
+                            same_dev = false; why = "the GPUs are not all the same model";
+                        }
+                    }
+                    cudaGetLastError();
+#endif
+                    if (sh_env == 1 && kv_stream_on_ && !kv_auto_ && !kv_cfg_.extended() && N_dev > 1 && same_dev && !chk) {
+                        kv_host_shared_ = true;
+                    } else if (sh_env == 1) {
+                        if (chk)                    { why = "MAYA_NC_KV_HOST_CHECK=1 keeps the per-GPU copies to compare them"; }
+                        else if (!kv_stream_on_)    { why = "K/V streaming is off"; }
+                        else if (kv_auto_)          { why = "the automatic f16->q8 K/V switch converts host copies in place"; }
+                        else if (kv_cfg_.extended()){ why = "extended KVarN/tail KV layout is active"; }
+                        std::fprintf(stderr, "nemochonk: MAYA_NC_KV_HOST_SHARED=1 ignored: %s\n", why.empty() ? "?" : why.c_str());
+                    }
+                    kv_host_check_ = chk && kv_stream_on_ && !kv_cfg_.extended() && N_dev > 1;
                 }
-                kv_ram_planned_bytes_ *= tp_n_;
+                if (kv_stream_on_ && kv_ram_planned_bytes_ > 0) {   // pinned host K/V actually allocated
+                    const int copies = kv_host_shared_ ? 1 : N_dev;
+                    std::fprintf(stderr, "nemochonk: KV RAM with tensor parallel: %.2f GiB pinned (%d host cop%s%s)\n",
+                                 (double) kv_ram_planned_bytes_ * (double) copies / (double) (1ull << 30), copies,
+                                 copies == 1 ? "y" : "ies", kv_host_shared_ ? ", shared by every GPU: MAYA_NC_KV_HOST_SHARED"
+                                                                               : (kv_host_check_ ? ", compared after each prompt: MAYA_NC_KV_HOST_CHECK" : ""));
+                }
+                kv_ram_planned_bytes_ *= (kv_host_shared_ ? 1 : tp_n_);
                 tp_w_ = tp_w;
                 for (int d = 0; d < N_dev; ++d) {
                     TpShard & sh = devs_[(size_t) d].sh;
@@ -27873,8 +28006,14 @@ class cuda_backend final : public backend {
                 NCCK(cudaMemcpy(kb.k, ka.k, (size_t) nv * blocks.k, cudaMemcpyDeviceToDevice));
                 NCCK(cudaMemcpy(kb.v, ka.v, (size_t) nv * blocks.v, cudaMemcpyDeviceToDevice));
                 NCCK(cudaDeviceSynchronize());
-                std::memcpy(kb.h_k, ka.h_k, (size_t) blocks.count * blocks.k);
-                std::memcpy(kb.h_v, ka.h_v, (size_t) blocks.count * blocks.v);
+                if (!kb.h_alias) {   // a shared host copy is copied once, by GPU 0's KvSt
+                    if (kv_host_shared_) {
+                        for (int dq = 0; dq < tp_n_; ++dq) { cudaSetDevice(devs_[(size_t) dq].runtime); NCCK(cudaDeviceSynchronize()); }
+                        cudaSetDevice(devs_[(size_t) ka.di].runtime);
+                    }
+                    std::memcpy(kb.h_k, ka.h_k, (size_t) blocks.count * blocks.k);
+                    std::memcpy(kb.h_v, ka.h_v, (size_t) blocks.count * blocks.v);
+                }
                 if (ka.no_idx || kb.no_idx) {
                 } else if (kv_idx_host_) {
                     std::memcpy(kb.h_idx_k, ka.h_idx_k, (size_t) n_rows * rb_i);
@@ -28063,6 +28202,7 @@ class cuda_backend final : public backend {
         if (done == in.n && !want_argmax && !got_fast && opt.logits_out && opt.logits != logits_mode::none) {
             opt.logits_out->swap(rows_);
         }
+        if (kv_host_check_ && done > 0) { kv_host_check(st, len0, len0 + done); }
         sync_exp_stats();
         guard.armed = false;
         return r;
@@ -28705,6 +28845,7 @@ class cuda_backend final : public backend {
             bool no_idx = false;   // this GPU holds no index rows
             int  own = 0;          // GPU that holds this conversation's index rows (idx0 mode)
             int64_t pool_rows = -1;   // index rows mapped from the pool (-1: contiguous buffer)
+            bool h_alias = false;     // h_k/h_v belong to GPU 0's KvSt of this layer (one shared host copy)
         };
         // one reserved range per owner-held index layer, its pages mapped from the pool (block id or -1)
         struct IdxMap { uint8_t * va = nullptr; size_t va_bytes = 0; std::vector<int> pg; };
@@ -28903,6 +29044,8 @@ class cuda_backend final : public backend {
     int64_t kv_res_ = 0;
     bool kv_idx_host_ = false;
     uint64_t kv_ram_planned_bytes_ = 0;
+    bool kv_host_shared_ = false;   // one pinned host K/V copy per layer shared by every TP GPU
+    bool kv_host_check_  = false;   // MAYA_NC_KV_HOST_CHECK=1 compares the per-GPU host copies after each append
     std::string kv_str_;
     std::vector<DevCtx> devs_;
     std::vector<LayerGpu> layers_;
@@ -29605,6 +29748,9 @@ class cuda_backend final : public backend {
             }
         }
         counters_.inputs += (uint64_t) v.size();
+        if (kv_host_check_) {
+            for (size_t j = 0; j < v.size(); ++j) { kv_host_check(*grp[j].st, grp[j].pos0, grp[j].pos0 + 1); }
+        }
         sync_exp_stats();
         if (any_usage) {
             // the rows ran as one pass: each conversation that asks gets an equal share of the pass's counters (the
@@ -30962,13 +31108,18 @@ class cuda_backend final : public backend {
             unsigned long long k = 0, v = 0, index = 0, fp16 = 0, mtp_kv = 0, gpu = 0, host = 0;
         };
         std::vector<KvAlloc> allocated(devs_.size());
-        auto alloc_kv_one = [&](SeqGpu::KvSt & kv, int di, bool trunk) {
+        std::vector<HostKvPending> host_pending;
+        std::set<const SeqGpu::KvSt *> host_pending_set;
+        std::vector<std::pair<SeqGpu::KvSt *, const SeqGpu::KvSt *>> host_alias;
+        unsigned int host_flags = 0;
+        auto alloc_kv_one = [&](SeqGpu::KvSt & kv, int di, bool trunk, const SeqGpu::KvSt * share = nullptr) {
             const auto device = kv_layout(vram_rows, trunk);
             const auto host = kv_layout(n_ctx_, trunk, true);
             const size_t kb = device.k, vb = device.v, ib = device.index;
             const size_t hkb = host.k, hvb = host.v;
             kv.di = di;
             kv.n = 0;
+            kv.h_alias = false;
             cudaSetDevice(devs_[(size_t) di].runtime);
             if (device.fp16_k) {
                 NCCK(cudaMalloc(&kv.ring_k, device.fp16_k));
@@ -30983,13 +31134,15 @@ class cuda_backend final : public backend {
 #else
             const unsigned int kv_host_flags = cudaHostAllocMapped | cudaHostAllocPortable;
 #endif
-            if (kv_stream_on_) {
-                NCCK(cudaHostAlloc(&kv.h_k, hkb ? hkb : 1u, kv_host_flags));
-                NCCK(cudaHostAlloc(&kv.h_v, hvb ? hvb : 1u, kv_host_flags));
-                NCCK(cudaHostGetDevicePointer(&kv.hd_k, kv.h_k, 0));
-                NCCK(cudaHostGetDevicePointer(&kv.hd_v, kv.h_v, 0));
-                if (hkb) { std::memset(kv.h_k, 0, hkb); }
-                if (hvb) { std::memset(kv.h_v, 0, hvb); }
+            bool owns_host_kv = false;
+            if (kv_stream_on_ && share != nullptr && (share->h_k != nullptr || host_pending_set.count(share))) {
+                host_alias.emplace_back(&kv, share);   // GPU 0's copy, mapped here once it exists (below)
+                kv.h_alias = true;
+            } else if (kv_stream_on_) {
+                host_pending.push_back({&kv, hkb, hvb});   // made below, all of the sequence's buffers at once
+                host_pending_set.insert(&kv);
+                host_flags = kv_host_flags;
+                owns_host_kv = true;
             }
             if (kv.no_idx || (pool_on_ && kv.idx0)) {   // a pooled index gets its range in pool_alloc_seq
                 kv.idx_k = nullptr;
@@ -31003,7 +31156,7 @@ class cuda_backend final : public backend {
             }
             // Count requested bytes after allocation, once for each mapped buffer.
             auto & a = allocated[(size_t) di];
-            const size_t host_k = kv.h_k ? hkb : 0, host_v = kv.h_v ? hvb : 0;
+            const size_t host_k = owns_host_kv ? hkb : 0u, host_v = owns_host_kv ? hvb : 0u;
             const bool   idx_omitted = kv.no_idx || (pool_on_ && kv.idx0);
             const size_t idx_gpu  = (idx_omitted || kv.h_idx_k) ? 0u : ib;
             const size_t idx_host = (!idx_omitted && kv.h_idx_k) ? ib : 0u;
@@ -31055,7 +31208,8 @@ class cuda_backend final : public backend {
                         kvr.idx0 = idx0_;
                         kvr.own = s.own;
                         kvr.no_idx = idx0_ && di != s.own;
-                        alloc_kv_one(kvr, di, true);
+                        alloc_kv_one(kvr, di, true, (kv_host_shared_ && di > 0)
+                                                        ? &s.kv[(size_t) l0.sparse_index * (size_t) tp_n_] : nullptr);
                     }
                 }
             }
@@ -31093,7 +31247,8 @@ class cuda_backend final : public backend {
                         SeqGpu::KvSt & mk = s.mtp_kv_tp[(size_t) di];
                         mk.idx0 = true; mk.own = s.own; mk.no_idx = di != s.own;
                     }
-                    alloc_kv_one(s.mtp_kv_tp[(size_t) di], di, false);
+                    alloc_kv_one(s.mtp_kv_tp[(size_t) di], di, false,
+                                 (kv_host_shared_ && di > 0) ? &s.mtp_kv_tp[0] : nullptr);
                     cudaSetDevice(devs_[(size_t) di].runtime);
                     NCCK(cudaMalloc(&s.last_h_tp[(size_t) di], (1 + kVerifyWindow) * hb));
                     NCCK(cudaMalloc(&s.prev_h_tp[(size_t) di], hb));
@@ -31116,6 +31271,7 @@ class cuda_backend final : public backend {
                 NCCK(cudaMemset(s.draft_h, 0, hb));
             }
         }
+        alloc_host_kv(host_pending, host_alias, host_flags);
         for (int di = 0; di < (int) allocated.size(); ++di) {
             const auto & a = allocated[(size_t) di];
             std::fprintf(stderr,
@@ -31126,6 +31282,71 @@ class cuda_backend final : public backend {
                          a.k, a.v, a.index, a.fp16, a.mtp_kv, a.gpu, a.host);
         }
     }
+    struct HostKvPending {
+        SeqGpu::KvSt * kv = nullptr;
+        size_t         hkb = 0;
+        size_t         hvb = 0;
+    };
+    // the sequence's pinned host K/V buffers, made on several threads at once (each one zeroed and
+    // registered by nc_host_alloc_zeroed), then the device pointers and the shared copy's aliases (MAYA_NC_HOST_ALLOC=fast).
+    // Unset: one after another with cudaHostAlloc + memset, as before.
+    void alloc_host_kv(const std::vector<HostKvPending> & pending,
+                       const std::vector<std::pair<SeqGpu::KvSt *, const SeqGpu::KvSt *>> & alias,
+                       unsigned int flags) {
+        if (pending.empty() && alias.empty()) { return; }
+        struct req { void ** dst; size_t bytes; int runtime; cudaError_t err; };
+        std::vector<req> reqs;
+        reqs.reserve(pending.size() * 2u);
+        for (const HostKvPending & p : pending) {
+            const int rt = devs_[(size_t) p.kv->di].runtime;
+            reqs.push_back({reinterpret_cast<void **>(&p.kv->h_k), p.hkb, rt, cudaSuccess});
+            reqs.push_back({reinterpret_cast<void **>(&p.kv->h_v), p.hvb, rt, cudaSuccess});
+        }
+        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+        const unsigned nw = nc_host_alloc_legacy() ? 1u : std::min<unsigned>((unsigned) reqs.size(), std::max(1u, std::min(16u, hw / 2)));
+        if (nw <= 1) {
+            for (auto & r : reqs) {
+                cudaSetDevice(r.runtime);
+                r.err = nc_host_alloc_zeroed(r.dst, r.bytes, flags, std::max(1u, std::min(16u, hw / 2)));
+            }
+        } else {
+            std::atomic<size_t> next{0};
+            std::vector<std::thread> th;
+            for (unsigned w = 0; w < nw; ++w) {
+                try {
+                    th.emplace_back([&] {
+                        for (size_t i = next.fetch_add(1); i < reqs.size(); i = next.fetch_add(1)) {
+                            cudaSetDevice(reqs[i].runtime);
+                            reqs[i].err = nc_host_alloc_zeroed(reqs[i].dst, reqs[i].bytes, flags, 1u);
+                        }
+                    });
+                } catch (const std::system_error &) {
+                    break;
+                }
+            }
+            if (th.empty()) {
+                for (auto & r : reqs) {
+                    cudaSetDevice(r.runtime);
+                    r.err = nc_host_alloc_zeroed(r.dst, r.bytes, flags, 1u);
+                }
+            } else {
+                for (auto & t : th) { t.join(); }
+            }
+        }
+        for (auto & r : reqs) { NCCK(r.err); }
+        for (const HostKvPending & p : pending) {
+            cudaSetDevice(devs_[(size_t) p.kv->di].runtime);
+            NCCK(cudaHostGetDevicePointer(&p.kv->hd_k, p.kv->h_k, 0));
+            NCCK(cudaHostGetDevicePointer(&p.kv->hd_v, p.kv->h_v, 0));
+        }
+        for (const auto & a : alias) {   // GPU 0's copy, mapped on this GPU too
+            cudaSetDevice(devs_[(size_t) a.first->di].runtime);
+            a.first->h_k = a.second->h_k;
+            a.first->h_v = a.second->h_v;
+            NCCK(cudaHostGetDevicePointer(&a.first->hd_k, a.first->h_k, 0));
+            NCCK(cudaHostGetDevicePointer(&a.first->hd_v, a.first->h_v, 0));
+        }
+    }
     void free_seq(SeqGpu & s) {
         pool_free_seq(s);   // unmaps the index pages, returns the blocks, frees the ranges (idx_k -> null)
         auto free_kv_one = [&](SeqGpu::KvSt & kv) {
@@ -31134,8 +31355,12 @@ class cuda_backend final : public backend {
             if (kv.ring_v) { cudaFree(kv.ring_v); kv.ring_v = nullptr; }
             if (kv.k) { cudaFree(kv.k); kv.k = nullptr; }
             if (kv.v) { cudaFree(kv.v); kv.v = nullptr; }
-            if (kv.h_k) { cudaFreeHost(kv.h_k); kv.h_k = nullptr; kv.hd_k = nullptr; }
-            if (kv.h_v) { cudaFreeHost(kv.h_v); kv.h_v = nullptr; kv.hd_v = nullptr; }
+            if (kv.h_alias) {   // GPU 0's KvSt owns the shared host copy
+                kv.h_k = kv.h_v = kv.hd_k = kv.hd_v = nullptr;
+                kv.h_alias = false;
+            }
+            if (kv.h_k) { nc_host_free(kv.h_k); kv.h_k = nullptr; kv.hd_k = nullptr; }
+            if (kv.h_v) { nc_host_free(kv.h_v); kv.h_v = nullptr; kv.hd_v = nullptr; }
             if (kv.h_idx_k) {
                 cudaFreeHost(kv.h_idx_k);
                 kv.h_idx_k = nullptr;
@@ -31633,6 +31858,41 @@ class cuda_backend final : public backend {
         }
     }
 
+    // MAYA_NC_KV_HOST_CHECK=1 (per-GPU copies kept): are the host K/V rows [lo, hi) every GPU wrote identical?
+    // This is the premise MAYA_NC_KV_HOST_SHARED rests on; run it once on new hardware before sharing the copy.
+    void kv_host_check(SeqGpu & st, int64_t lo, int64_t hi) {
+        if (!tp_ || hi <= lo) { return; }
+        for (int dq = 0; dq < tp_n_; ++dq) { cudaSetDevice(devs_[(size_t) dq].runtime); NCCK(cudaDeviceSynchronize()); }
+        const size_t rb_k = kv_row_bytes(st.kv_mode, D_), rb_v = kv_row_bytes(st.kv_mode, Vd_);
+        uint64_t bad = 0, rows = 0;
+        auto cmp = [&](const SeqGpu::KvSt & a, const SeqGpu::KvSt & b) {
+            const int64_t h = std::min<int64_t>(hi, std::min<int64_t>(a.n, b.n));
+            if (!a.h_k || !b.h_k || h <= lo) { return; }
+            for (int64_t r = lo; r < h; ++r) {
+                ++rows;
+                if (std::memcmp(a.h_k + (size_t) r * rb_k, b.h_k + (size_t) r * rb_k, rb_k) != 0 ||
+                    std::memcmp(a.h_v + (size_t) r * rb_v, b.h_v + (size_t) r * rb_v, rb_v) != 0) { ++bad; }
+            }
+        };
+        for (uint32_t si = 0; si < sparse_count_; ++si) {
+            for (int d = 1; d < tp_n_; ++d) {
+                cmp(st.kv[(size_t) si * (size_t) tp_n_], st.kv[(size_t) si * (size_t) tp_n_ + (size_t) d]);
+            }
+        }
+        uint64_t mrows = rows;
+        for (int d = 1; d < (int) st.mtp_kv_tp.size(); ++d) { cmp(st.mtp_kv_tp[0], st.mtp_kv_tp[(size_t) d]); }
+        mrows = rows - mrows;
+        kv_check_rows_ += rows; kv_check_bad_ += bad;
+        if (bad > 0 || hi - lo > (int64_t) kVerifyWindow) {
+            std::fprintf(stderr, "nemochonk: kv host check: rows %lld..%lld: %llu of %llu GPU-pair rows differ (%llu MTP); "
+                         "total %llu of %llu differ%s\n", (long long) lo, (long long) hi,
+                         (unsigned long long) bad, (unsigned long long) rows, (unsigned long long) mrows,
+                         (unsigned long long) kv_check_bad_, (unsigned long long) kv_check_rows_,
+                         kv_check_bad_ ? " - do NOT use MAYA_NC_KV_HOST_SHARED on this machine" : " - identical");
+        }
+    }
+    uint64_t kv_check_rows_ = 0, kv_check_bad_ = 0;
+
     void upload_kv_bytes(SeqGpu::KvSt & kv, int64_t n_rows, const uint8_t * src_k, const uint8_t * src_v,
                          const uint8_t * src_i, size_t rb_k, size_t rb_v, size_t rb_i) {
         cudaSetDevice(devs_[(size_t) kv.di].runtime);
@@ -31642,22 +31902,28 @@ class cuda_backend final : public backend {
             const size_t vb = (size_t) blocks.count * blocks.v;
             const size_t ib = (size_t) n_rows * rb_i;
             if (kv_stream_on_) {
-                std::memcpy(kv.h_k, src_k, kb);
-                std::memcpy(kv.h_v, src_v, vb);
+                if (!kv.h_alias) {   // a shared host copy is written once, by GPU 0's KvSt
+                    std::memcpy(kv.h_k, src_k, kb);
+                    std::memcpy(kv.h_v, src_v, vb);
+                }
+                // the ring is filled from the source bytes (identical to the host copy) so it does not depend on
+                // the order the GPUs' KvSts are restored in
+                const uint8_t * hk = kv.h_alias ? src_k : kv.h_k;
+                const uint8_t * hv = kv.h_alias ? src_v : kv.h_v;
                 if (blocks.window > 0 && blocks.count > 0) {
                     const int64_t ring_lo = (blocks.count > blocks.window) ? (blocks.count - blocks.window) : 0;
                     const int64_t count   = blocks.count - ring_lo;
                     const int64_t slot0   = ring_lo % blocks.window;
                     const int64_t n1      = std::min<int64_t>(count, blocks.window - slot0);
                     const int64_t n2      = count - n1;
-                    NCCK(cudaMemcpy(kv.k + (size_t) slot0 * blocks.k, kv.h_k + (size_t) ring_lo * blocks.k,
+                    NCCK(cudaMemcpy(kv.k + (size_t) slot0 * blocks.k, hk + (size_t) ring_lo * blocks.k,
                                     (size_t) n1 * blocks.k, cudaMemcpyHostToDevice));
-                    NCCK(cudaMemcpy(kv.v + (size_t) slot0 * blocks.v, kv.h_v + (size_t) ring_lo * blocks.v,
+                    NCCK(cudaMemcpy(kv.v + (size_t) slot0 * blocks.v, hv + (size_t) ring_lo * blocks.v,
                                     (size_t) n1 * blocks.v, cudaMemcpyHostToDevice));
                     if (n2 > 0) {
-                        NCCK(cudaMemcpy(kv.k, kv.h_k + (size_t) (ring_lo + n1) * blocks.k,
+                        NCCK(cudaMemcpy(kv.k, hk + (size_t) (ring_lo + n1) * blocks.k,
                                         (size_t) n2 * blocks.k, cudaMemcpyHostToDevice));
-                        NCCK(cudaMemcpy(kv.v, kv.h_v + (size_t) (ring_lo + n1) * blocks.v,
+                        NCCK(cudaMemcpy(kv.v, hv + (size_t) (ring_lo + n1) * blocks.v,
                                         (size_t) n2 * blocks.v, cudaMemcpyHostToDevice));
                     }
                 }
