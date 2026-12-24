@@ -133,7 +133,7 @@ void usage() {
                  "maya-ds4 --pack <model>/maya-ds4 [--gpus 0,1,...] [--max-context N] [--reserve-mib N]\n"
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--no-expert-cache] [--repeatable] [--verbose]\n"
                  "           [--tp N] [--threads on|off] [--prefill-chunk N] [--dspark on|off|none] [--dspark-conf F]\n"
-                 "           [--suffix-draft N]\n"
+                 "           [--suffix-draft N] [--rsd-think off|conservative|balanced|aggressive|custom]\n"
                  "           [--vision on|off] [--mmap-experts on|off|auto] [--experts N (lossy: the router's top N)]\n"
                  "           [--parallel N (--serve: N conversations at once)]\n"
                  "           [--ssd-cache GB|auto|off [--ssd-policy lru|lfu]]   (the in-place experts in a RAM store; opt-in)\n"
@@ -4616,6 +4616,7 @@ int main(int argc, char** argv) {
         else if (a == "--profile-readonly") o.profile_readonly = true;
         else if (a == "--spec-eval") spec_eval_path = val("--spec-eval");
         else if (a == "--sampler-test") sampler_n = (int) num("--sampler-test", 50, 1e6, true);
+        else if (a == "--rsd-think") o.rsd_think = val("--rsd-think");
         else if (a == "--layer-split") (void) val("--layer-split");   // the server's (this engine balances its own split)
         else if (a == "--help" || a == "-h") {
             usage();
@@ -4792,9 +4793,11 @@ int main(int argc, char** argv) {
             std::ifstream f(ids_s.substr(1));
             ids_s.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
         }
+        m.set_rsd_suppressed(true);
         return sampler_test(m, parse_ids(ids_s), sampler_n, cli_seed);
     }
-    if (multi_check) return check_multi(m, parse_ids(ids_s), std::max(2, n));
+    if (o.repeatable) m.set_rsd_suppressed(true);
+    if (multi_check) { m.set_rsd_suppressed(true); return check_multi(m, parse_ids(ids_s), std::max(2, n)); }
     if (parts_check) return check_parts(m, parse_ids(ids_s), std::max(2, n));
     if (marks_check) return check_marks(m, parse_ids(ids_s), std::max(2, n));
     if (!ppl.empty()) {   // --ppl FILE: a line a sequence of ids (BOS + text), each in one forward, tokens 2.. scored
