@@ -74,7 +74,8 @@ QWEN4MOE_NOT_YET = {"images": "Images: Qwen4 needs its vision projector (--mmpro
 # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): one conversation by default.
 NEMOCHONK_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
 NEMOCHONK_KV = ("auto", "f16", "q8")
-NEMOCHONK_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads")
+NEMOCHONK_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads",
+                  "kv_streaming", "kv_resident")
 NEMOCHONK_OFF = {"images": False}
 NEMOCHONK_NOT_YET = {"images": "Images: this NemoChonk config has no vision projector (--mmproj)"}
 QWEN_KV =("fp16", "int8", "k8v4", "q4_0")                        # the Qwen path's --kv
@@ -753,7 +754,8 @@ def _choices(cfg: dict) -> dict:
         mtp = nemochonk_has_mtp(cfg) is not False
         return {"draft": ["auto", "mtp", "lookup", "mtp+lookup", "none"] if mtp else ["auto", "lookup", "none"],
                 "images": nemochonk_has_mmproj(cfg),
-                "kv": list(NEMOCHONK_KV) + (["custom"] if NCKV.custom(cfg.get("args") or []) else [])}
+                "kv": list(NEMOCHONK_KV) + (["custom"] if NCKV.custom(cfg.get("args") or []) else []),
+                "kv_streaming": True}   # (the Models page's KV streaming switch: --kv-streaming on|off)
     if family(cfg) == "ik2" and cfg.get("backend") == "intel":   # (Intel: plain decoding, text only for now)
         return {"draft": ["none"], "images": False}
     if family(cfg) == "ik2":                           # (images: the setup's maya-vision entry, on or kept off)
@@ -836,6 +838,8 @@ def settings_of(cfg: dict) -> dict:
         out.update(images=nemochonk_pictures(cfg), parallel=_int(flag(args, "--parallel"), 1), kv=kv,
                    draft=nemochonk_draft_of(args),
                    reserve_gb=_float(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
+                   kv_streaming=str(flag(args, "--kv-streaming") or "").lower() == "on",
+                   kv_resident=_int(flag(args, "--kv-resident")),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "ik2":                           # (maya-ik2's own defaults where the config names none)
@@ -1112,6 +1116,18 @@ def apply(cfg: dict, settings: dict) -> dict:
             if "custom" in can["kv"]:
                 args = NCKV.without_profile(args)
             args = set_flag(args, "--kv", kv)
+        if "kv_streaming" in settings:
+            # (--kv-streaming on: the whole cache history in pinned RAM, the newest positions in VRAM; off: all in VRAM)
+            # (the engine's own default, auto/absent, is left alone: a page that shows it off does not force it)
+            want = bool(settings.get("kv_streaming"))
+            cur = str(flag(args, "--kv-streaming") or "").lower()
+            if want and cur != "on":
+                args = set_flag(args, "--kv-streaming", "on")
+            elif not want and cur == "on":
+                args = set_flag(args, "--kv-streaming", "off")
+            kr = _num(s, "kv_resident", 256, 1048576, "Positions kept in VRAM")
+            if want:
+                args = set_flag(args, "--kv-resident", kr) if kr is not None else drop_flag(args, "--kv-resident")
         # The dashboard submits the whole form. Keep a larger CLI value unchanged on unrelated saves.
         current = _int(flag(args, "--parallel"), 1)
         if "parallel" in settings and _int(settings["parallel"]) != current:

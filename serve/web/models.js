@@ -752,7 +752,9 @@ function nemochonkFields(m, d, s, ch, gpus) {
   const bytes = !cpu && d.kv === "custom" ? 0 : nemochonkKvPerToken(cpu ? "cpu" : d.kv, slots, withMtp, d.context);
   return [
     {label: "Model", rows: [
-      contextRow(m, d, ch, cpu ? {host: bytes} : {vram: bytes}, ["kv", "parallel", "draft"]),
+      contextRow(m, d, ch, cpu ? {host: bytes} : d.kv_streaming ? (Number(d.kv_resident) ? {win: Number(d.kv_resident), whole: true, ram: bytes} : {}) : {vram: bytes},
+        ["kv", "parallel", "draft", "kv_streaming", "kv_resident"],
+        null, d.kv_streaming ? "KV streaming: the full cache history stays in pinned RAM, only the newest positions in VRAM." : null),
       html`<${Row} label="Drafting" flag=${"--drafting " + (d.draft === "none" ? "off" : d.draft)} changed=${ch("draft")}
         hint=${draftHint + (d.draft === "none" ? "" : " The full model checks every proposal.")}>
         <${Seg} label="Drafting" value=${d.draft} options=${options} onChange=${(v) => setDraft({draft: v})}/><//>`,
@@ -775,7 +777,14 @@ function nemochonkFields(m, d, s, ch, gpus) {
         hint=${s.kv === "custom" ? "Choosing Auto, F16 or Q8 replaces all custom cache options, including the precision tail."
           : cpu ? `The CPU always keeps its cache in RAM at full precision (FP32, ${fmt(bytes / slots)} bytes per token per conversation).`
           : "Auto uses F16 up to 512K tokens and Q8 beyond that. Q8 leaves more GPU memory for experts."}>
-        <${Seg} label="KV cache" value=${d.kv} options=${kvOptions} onChange=${(v) => setDraft({kv: v})}/><//>`]},
+        <${Seg} label="KV cache" value=${d.kv} options=${kvOptions} onChange=${(v) => setDraft({kv: v})}/><//>`,
+      html`<${Row} label="KV streaming" flag="--kv-streaming" changed=${ch("kv_streaming", "kv_resident")}
+        hint=${d.kv_streaming ? "The full cache history is kept in pinned RAM, only the newest positions in VRAM: for a context VRAM cannot hold (slower than all in VRAM)."
+          : "Off: the whole KV cache in VRAM (the best). On: the full history in pinned RAM, the newest positions in VRAM."}
+        below=${d.kv_streaming ? html`<div class="mdl-sub"><span>Positions each layer keeps in VRAM (--kv-resident)</span>
+          <${Num} label="Positions each layer keeps in VRAM" value=${d.kv_resident} ph="auto" unit="tokens" on=${(v) => setDraft({kv_resident: v})}/></div>` : null}
+        warn=${whole(d.kv_resident) ? null : "A whole number, or empty for the engine's own."}>
+        <${Switch} label="KV streaming" on=${d.kv_streaming} onChange=${(v) => setDraft({kv_streaming: v})}/><//>`]},
     {label: "Speed", rows: [
       html`<${Row} label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")}
         hint="The prompt tokens one pass reads at most, from 16 to 65,536: larger reads long prompts faster, a stop waits for the pass. Empty: the engine's own."
