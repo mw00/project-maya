@@ -16,9 +16,11 @@ import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate  # noqa: E402
+from serve import server  # noqa: E402
 from serve.server import EngineDied, MockEngine, Service, StrataEngine, make_handler  # noqa: E402
 from serve.test_ds4_restore_points import Tok  # noqa: E402
 from serve.test_multi import script_exe  # noqa: E402
@@ -65,6 +67,10 @@ for line in sys.stdin:
 
 class Vram(unittest.TestCase):
     def setUp(self):
+        # (serve/test_stop.py ends servers in this process: an engine started after that is ended at once)
+        ending = mock.patch.object(server, "_ENDING", [False])
+        ending.start()
+        self.addCleanup(ending.stop)
         self.dir = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.dir, True)
         self.log = self.dir / "vram-engine.py.log"
