@@ -145,6 +145,14 @@ struct serve_options {
     std::string          keep_file;              // where they are written at the end and read at the start ("": none)
     std::string          keep_key;               // the identity that file must carry (engine, model, settings)
     uint64_t             keep_file_bytes = UINT64_MAX;  // the most that file may hold
+    // MAYA_NC_PREFIX_SHARE, --parallel above 1: a prompt starts from another conversation's root
+    // point at the end of its system prompt (live or kept, busy or not) when its own state reaches less; prompt steps
+    // end at that point (so a read from 0 and a read from the point take the same steps after it), and only points
+    // read in those steps are shared (the state a read from 0 gives, bit for bit).
+    bool                 prefix_share   = false;
+    // MAYA_NC_PREFIX_WAIT, with prefix_share: a new prompt whose system prompt another conversation
+    // is reading right now waits for that read to reach the shared point, then starts from it
+    bool                 prefix_wait    = true;
     bool                 no_reuse       = false;  // every prompt is read from 0 (MAYA_NC_NO_REUSE: cold measurements;
                                                  // state, restore points and kept conversations are still kept)
     int                  logprobs_max   = 20;    // INFO logprobs: the most LP alternatives (0: no LP lines, a

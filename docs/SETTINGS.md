@@ -3623,3 +3623,10 @@ the bytes are identical. These settings share one copy and make the pinned buffe
 
 Always: the slot file is read through a mapping and its CRC-32 is computed slice-by-8 (the same CRC value), and the
 startup log has one line per phase with the time since the process started.
+
+## NemoChonk Nano: prefix share across conversations (`MAYA_NC_PREFIX_SHARE`, opt-in)
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_PREFIX_SHARE` | `0` | `1` (with `--parallel` above 1): a new prompt that starts with another conversation's prompt (e.g. the same system prompt) starts from a copy of that conversation's state at the shared point instead of reading it again. Only points a read from 0 would also reach (prompt steps end at the share point) are shared, so the state is bit-identical to reading the prompt; with `--kv-streaming on` the new conversation's VRAM ring is filled from its own host rows. |
+| `MAYA_NC_PREFIX_WAIT` | `1` | With `MAYA_NC_PREFIX_SHARE=1`: prompts that arrive together and share a system prompt wait for the first one to read it, then start from its state. `0`: each reads its own. |

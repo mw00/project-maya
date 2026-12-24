@@ -404,6 +404,15 @@
    "status": "n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning"
   },
   {
+   "id": "nc-prefix-share",
+   "feature": "NemoChonk Nano's prefix share across conversations",
+   "covers": [
+    "setting:MAYA_NC_PREFIX_SHARE",
+    "setting:MAYA_NC_PREFIX_WAIT"
+   ],
+   "status": "n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning"
+  },
+  {
    "id": "kv-spill",
    "feature": "The K/V spilled to disk (--kv-spill, --kv-spill-dir)",
    "covers": [

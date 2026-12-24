@@ -243,6 +243,14 @@ class backend {
     virtual void    seq_clear(int32_t seq) = 0;
     // dst (an existing sequence) becomes a copy of src: the same inputs and state. src == dst does nothing.
     virtual void    seq_copy(int32_t src, int32_t dst) = 0;
+    // prefix share: dst becomes a copy of src's first `len` inputs (src holds at least len), its
+    // uncuttable part left as it is until the caller's seq_restore(dst, rp) with a point at `len` taken over src's
+    // first len inputs. The default copies all of src (the seq_restore then cuts it back); a backend that can copy
+    // fewer rows does.
+    virtual void    seq_copy_prefix(int32_t src, int32_t dst, int64_t len) {
+        (void) len;
+        seq_copy(src, dst);
+    }
     // The inputs the sequence holds.
     virtual int64_t seq_len(int32_t seq) const = 0;
 

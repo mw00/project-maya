@@ -28043,20 +28043,54 @@ class cuda_backend final : public backend {
             process_expert_hits_and_rebalance(0, /*force_boundary=*/true);
         }
     }
-    void seq_copy(int32_t src, int32_t dst) override {
+    void seq_copy(int32_t src, int32_t dst) override { seq_copy_rows(src, dst, -1); }
+    // only the first len rows (the caller's seq_restore puts the uncuttable part at len). Checked
+    // before anything changes: src holds len inputs, its K/V is still in the mode a new sequence starts in (no
+    // auto f16->q8 switch: copied q8 rows are not what reading those inputs again gives), and its MTP rows reach
+    // len - 1 (the point at len flushed them; nothing is flushed here, so src is never touched).
+    void seq_copy_prefix(int32_t src, int32_t dst, int64_t len) override {
+        need(src); need(dst);
+        const SeqGpu & a = *seqs_[(size_t) src];
+        if (len <= 0 || len > a.len) {
+            throw error(strf_("seq_copy_prefix: %lld inputs of a sequence that holds %lld", (long long) len,
+                              (long long) a.len));
+        }
+        if (a.kv_mode != (kv_auto_ ? 1 : kv_mode_)) {
+            throw error("seq_copy_prefix: the source's K/V switched type");
+        }
+        if (mtp_) {
+            const int64_t mn = len - 1;
+            if (tp_) {
+                for (const auto & kv : a.mtp_kv_tp) {
+                    if (kv.n < mn) { throw error("seq_copy_prefix: the source's MTP rows are not flushed"); }
+                }
+            } else if (a.mtp_kv.n < mn) {
+                throw error("seq_copy_prefix: the source's MTP rows are not flushed");
+            }
+        }
+        if (kv_cfg_.extended()) {
+            seq_copy(src, dst);
+            return;
+        }
+        seq_copy_rows(src, dst, len);
+    }
+    void seq_copy_rows(int32_t src, int32_t dst, int64_t lim) {
         need(src); need(dst);
         const SeqGpu & a = *seqs_[(size_t) src];
         SeqGpu & b = *seqs_[(size_t) dst];
         if (&a == &b) { return; }
         drain_mixed_helper_if_needed();
-        if (mtp_) {
+        const bool    part = lim >= 0;
+        const int64_t L    = part ? std::min<int64_t>(lim, a.len) : a.len;
+        auto rows_of = [&](int64_t n) { return part ? std::min<int64_t>(n, L) : n; };
+        if (mtp_ && !part) {   // a prefix copy never flushes src (seq_copy_prefix checked its rows reach len - 1)
             if (tp_) { flush_mtp_tp(*seqs_[(size_t) src]); }
             else { flush_mtp_pipe(*seqs_[(size_t) src]); }
         }
         if (kv_cfg_.extended()) { sync_state_devices(); }
-        idx_ensure(b, a.len);   // dst's index pages (and its owner, when empty) before anything changes
+        idx_ensure(b, L);   // dst's index pages (and its owner, when empty) before anything changes
         b.vw_active = false;
-        b.len = a.len;
+        b.len = L;
         b.kv_mode = a.kv_mode;
         for (size_t i = 0; i < a.gdp.size(); ++i) {
             const auto & ga = a.gdp[i];
@@ -28068,6 +28102,10 @@ class cuda_backend final : public backend {
         const size_t rb_k = kv_row_bytes(a.kv_mode, D_);
         const size_t rb_v = kv_row_bytes(a.kv_mode, Vd_);
         const size_t rb_i = kv_row_bytes(idx_kv_mode(), Id_);
+        // the VRAM ring holds row r at slot r % kv_res. A full copy takes src's ring as it is. A prefix copy
+        // (part) cannot: once src has written past the prefix, its slots hold src's newer rows, not dst's rows. So a
+        // prefix copy fills dst's ring afterwards from dst's own host rows (ring_fix below), exactly as a rewind does.
+        std::vector<SeqGpu::KvSt *> ring_fix;
         auto copy_kv_st = [&](const SeqGpu::KvSt & ka, SeqGpu::KvSt & kb, int64_t n_rows) {
             kb.n = n_rows;
             if (n_rows <= 0) { return; }
@@ -28080,9 +28118,13 @@ class cuda_backend final : public backend {
                 });
             }
             if (kv_stream_on_) {
-                const int64_t nv = std::min(blocks.count, blocks.window);
-                NCCK(cudaMemcpy(kb.k, ka.k, (size_t) nv * blocks.k, cudaMemcpyDeviceToDevice));
-                NCCK(cudaMemcpy(kb.v, ka.v, (size_t) nv * blocks.v, cudaMemcpyDeviceToDevice));
+                if (!part) {
+                    const int64_t nv = std::min(blocks.count, blocks.window);
+                    NCCK(cudaMemcpy(kb.k, ka.k, (size_t) nv * blocks.k, cudaMemcpyDeviceToDevice));
+                    NCCK(cudaMemcpy(kb.v, ka.v, (size_t) nv * blocks.v, cudaMemcpyDeviceToDevice));
+                } else {
+                    ring_fix.push_back(&kb);
+                }
                 NCCK(cudaDeviceSynchronize());
                 if (!kb.h_alias) {   // a shared host copy is copied once, by GPU 0's KvSt
                     if (kv_host_shared_) {
@@ -28112,17 +28154,17 @@ class cuda_backend final : public backend {
             const auto & ka = a.kv[i];
             auto & kb = b.kv[i];
             if (ka.di != kb.di) { throw error("cuda backend: seq_copy across devices"); }
-            copy_kv_st(ka, kb, ka.n);
+            copy_kv_st(ka, kb, rows_of(ka.n));
         }
         if (tp_ && idx0_ && a.own != b.own) {   // owners differ - copy_kv_st skipped the index; move it over
             for (uint32_t si = 0; si < sparse_count_; ++si) {
                 const SeqGpu::KvSt & ia = idx_kv_of(a, (int) si, tp_, tp_n_, mtp_own_);
                 SeqGpu::KvSt & ib = idx_kv_of(b, (int) si, tp_, tp_n_, mtp_own_);
-                copy_idx_rows(ia.idx_k, ia.di, ib.idx_k, ib.di, ia.n);
+                copy_idx_rows(ia.idx_k, ia.di, ib.idx_k, ib.di, rows_of(ia.n));
             }
         }
         if (mtp_) {
-            const int64_t mn = std::max<int64_t>(0, a.len - 1);
+            const int64_t mn = std::max<int64_t>(0, L - 1);
             b.mtp_pend_toks.clear();
             b.mtp_pend_from_pos0 = false;
             if (tp_) {
@@ -28141,6 +28183,21 @@ class cuda_backend final : public backend {
                 copy_kv_st(a.mtp_kv, b.mtp_kv, mn);
                 cudaSetDevice(devs_[0].runtime);
                 NCCK(cudaMemcpy(b.last_h, a.last_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice));
+            }
+        }
+        if (!ring_fix.empty()) {   // every host row is in place now (shared host copies included)
+            for (SeqGpu::KvSt * kv : ring_fix) {
+                if (kv->n <= 0) { continue; }
+                cudaSetDevice(devs_[(size_t) kv->di].runtime);
+                const int64_t lo = (kv->n > kv_res_) ? (kv->n - kv_res_) : 0;
+                const int blocks = (int) std::min<int64_t>(kv->n - lo, 4096);
+                kv_restore_ring_kernel<<<blocks, 256>>>(kv->k, kv->hd_k, lo, kv->n, kv_res_, rb_k);
+                kv_restore_ring_kernel<<<blocks, 256>>>(kv->v, kv->hd_v, lo, kv->n, kv_res_, rb_v);
+                NCCK(cudaGetLastError());
+            }
+            for (int dq = 0; dq < (int) devs_.size(); ++dq) {
+                cudaSetDevice(devs_[(size_t) dq].runtime);
+                NCCK(cudaDeviceSynchronize());
             }
         }
         finish_state_transfers();
