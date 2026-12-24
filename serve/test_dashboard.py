@@ -771,6 +771,9 @@ class Offline(unittest.TestCase):
             if p.suffix not in (".js", ".css", ".html", ".svg", ".webmanifest"):
                 continue
             for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+                # The unmodified Mermaid distribution carries this attribution in a comment.
+                if p.name == "mermaid-vendor.min.js" and line.startswith("Adapted from https://github.com/mermaid-js/zenuml-core "):
+                    continue
                 if remote.search(line) and "w3.org/" not in line:
                     found.append(f"{p.relative_to(ROOT)}:{n}: {line.strip()[:120]}")
         self.assertEqual(found, [])
@@ -779,6 +782,10 @@ class Offline(unittest.TestCase):
         self.assertIn("The MIT License", (self.WEB / "preact.js").read_text(encoding="utf-8")[:3000])
         self.assertIn("Apache License, Version 2.0", (self.WEB / "preact.js").read_text(encoding="utf-8")[:3000])
         self.assertIn("ISC License", (self.WEB / "LICENSE.lucide.txt").read_text(encoding="utf-8"))
+        self.assertIn("The MIT License", (self.WEB / "LICENSE.mermaid.txt").read_text(encoding="utf-8"))
+        import hashlib
+        self.assertEqual(hashlib.sha256((self.WEB / "mermaid-vendor.min.js").read_bytes()).hexdigest(),
+                         "bf855332d909c8a5ec994c173e012110dea009ff1fc5d562cd736a76d4971bc5")
         self.assertTrue((self.WEB / "fonts" / "OFL.txt").is_file())
         index = (self.WEB.parent / "web" / "index.html").read_text(encoding="utf-8")
         self.assertNotIn("fonts.googleapis", index)
@@ -818,6 +825,26 @@ class PageLogic(unittest.TestCase):
                                timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_mermaid_controls_only_for_complete_fences(self):
+        got = self.node("""
+const md = await import(web + "/md.js");
+const fence = String.fromCharCode(96).repeat(3), source = "flowchart TD\\nA[<script>] --> B";
+const done = md.markdown(fence + "mermaid\\n" + source + "\\n" + fence);
+const streaming = md.markdown(fence + "mermaid\\n" + source);
+const normal = md.markdown(fence + "python\\nprint(1)\\n" + fence);
+console.log(JSON.stringify({done, streaming, normal, ext: md.CODE_EXT.mermaid}));
+""")
+        self.assertIn("data-mermaid-complete", got["done"])
+        self.assertIn("data-mermaid-toggle", got["done"])
+        self.assertIn("data-mermaid-svg", got["done"])
+        self.assertIn("data-mermaid-png", got["done"])
+        self.assertIn("&lt;script&gt;", got["done"])
+        self.assertNotIn("<script>", got["done"])
+        self.assertNotIn("data-mermaid-action", got["streaming"])
+        self.assertNotIn("data-mermaid-action", got["normal"])
+        self.assertIn("data-code-copy", got["normal"])
+        self.assertEqual(got["ext"], "mmd")
 
     def test_glm53_keeps_its_own_chat_defaults(self):
         # GLM-5.3 (744B, "glm-5.3") and GLM-5.3-Flash shared "maya.sampling" before v1.1.59: the 744B gets its own
