@@ -1476,6 +1476,11 @@ struct serve_session::impl {
     int64_t sched_prefill_budget = 0;  // per-round prompt-token cap across slots (0: unlimited)
     double  sched_par_share      = 0.0;  // MAYA_NC_PAR_SHARE: decode time per prompt time in a round (0: one decode step)
     int64_t sched_mixed_chunk    = 0;  // per-chunk cap while any slot decodes (0: opt.prefill_chunk)
+    int64_t sched_mixed_chunk_solo = 0;  // cap when exactly 1 reader + >=5 writers (MAYA_NC_MIXED_CHUNK_SOLO)
+    double  sched_par_share_solo  = 0.0; // share for that case (MAYA_NC_PAR_SHARE_SOLO; 0: use sched_par_share)
+    double  sched_par_share_solo_long = 0.0; // share once the lone reader's remaining prompt is long
+    int64_t sched_solo_min_writers = 5;        // MAYA_NC_SOLO_MIN_WRITERS: minimum decoders for the solo-reader rule
+    int64_t sched_mixed_long_prompt = 80000;  // MAYA_NC_MIXED_LONG_PROMPT: remaining tokens that count as a long prompt
     size_t  sched_cursor         = 0;  // next prompting slot to serve first (round-robin fairness)
 
     // the watchdog (1.6): the last progress (steady-clock ns), the request it watches (< 0: none), writes under way
@@ -1528,6 +1533,17 @@ struct serve_session::impl {
         }
         sched_prefill_budget = env_sched_i64("MAYA_NC_PREFILL_BUDGET", sched_prefill_budget);
         sched_mixed_chunk    = env_sched_i64("MAYA_NC_MIXED_CHUNK", sched_mixed_chunk);
+        sched_mixed_chunk_solo = std::max<int64_t>(0, env_sched_i64("MAYA_NC_MIXED_CHUNK_SOLO", 0));
+        sched_par_share_solo = std::max(0.0, [&] {
+            const char * v = std::getenv("MAYA_NC_PAR_SHARE_SOLO");
+            return v != nullptr && *v != '\0' ? std::atof(v) : 0.0;
+        }());
+        sched_par_share_solo_long = std::max(0.0, [&] {
+            const char * v = std::getenv("MAYA_NC_PAR_SHARE_SOLO_LONG");
+            return v != nullptr && *v != '\0' ? std::atof(v) : 0.0;
+        }());
+        sched_solo_min_writers = std::max<int64_t>(1, env_sched_i64("MAYA_NC_SOLO_MIN_WRITERS", 5));
+        sched_mixed_long_prompt = std::max<int64_t>(1, env_sched_i64("MAYA_NC_MIXED_LONG_PROMPT", 80000));
         end_mask.assign(n_vocab, 0);
         for (int32_t id : opt.end_ids) {
             if (id < 0 || (uint32_t) id >= n_vocab) {
@@ -3015,10 +3031,15 @@ struct serve_session::impl {
             }
             return;
         }
-        bool any_decode = false;
+        int n_readers = 0, n_decode = 0;
         for (auto & sp : slots) {
-            any_decode = any_decode || (sp->rid >= 0 && sp->ph == mslot::ph::decode);
+            if (sp->rid >= 0 && sp->ph == mslot::ph::prompt) { ++n_readers; }
+            if (sp->rid >= 0 && sp->ph == mslot::ph::decode) { ++n_decode; }
         }
+        const bool any_decode = n_decode > 0;
+        const int64_t mixed_chunk =
+            (sched_mixed_chunk_solo > 0 && n_readers == 1 && n_decode >= sched_solo_min_writers)
+                ? sched_mixed_chunk_solo : sched_mixed_chunk;
         int64_t remaining = sched_prefill_budget > 0 ? sched_prefill_budget : INT64_MAX;
         const size_t start = sched_cursor % n;
         size_t       last  = start;
@@ -3035,8 +3056,8 @@ struct serve_session::impl {
                 continue;
             }
             int64_t cap = 0;
-            if (any_decode && sched_mixed_chunk > 0) {
-                cap = sched_mixed_chunk;
+            if (any_decode && mixed_chunk > 0) {
+                cap = mixed_chunk;
             }
             if (sched_prefill_budget > 0) {
                 cap = cap > 0 ? std::min(cap, remaining) : remaining;
@@ -3054,7 +3075,7 @@ struct serve_session::impl {
             mslot & s = *slots[idx];
             if (s.rid < 0 || s.ph != mslot::ph::prompt || share_waits(s)) { continue; }
             int64_t cap = 0;
-            if (any_decode && sched_mixed_chunk > 0) { cap = sched_mixed_chunk; }
+            if (any_decode && mixed_chunk > 0) { cap = mixed_chunk; }
             if (sched_prefill_budget > 0) { cap = cap > 0 ? std::min(cap, remaining) : remaining; }
             int64_t did = 0;
             run_step(s, [&] { did = prompt_step(s, cap); });
@@ -3286,15 +3307,30 @@ struct serve_session::impl {
             multi_prompt_phase();
         } else {
             bool prompting = false;
+            int  n_readers = 0, n_decode = 0;
+            int64_t max_reader_rem = 0;
             for (auto & sp : slots) {
-                prompting = prompting || (sp->rid >= 0 && sp->ph == mslot::ph::prompt);
+                if (sp->rid < 0) { continue; }
+                if (sp->ph == mslot::ph::prompt) {
+                    prompting = true; ++n_readers;
+                    max_reader_rem = std::max<int64_t>(
+                        max_reader_rem, (int64_t) sp->r.ids.size() - sp->reused - sp->off);
+                } else if (sp->ph == mslot::ph::decode) {
+                    ++n_decode;
+                }
             }
             const clk::time_point t_prompt = clk::now();
             multi_prompt_phase();
             const clk::time_point t_decode = clk::now();
-            // the decoding slots get sched_par_share times as long as this round's prompt chunks took; a new
-            // request that waits ends it, so it waits no longer than for the chunk itself
-            const double budget_ms = prompting ? sched_par_share * ms_between(t_prompt, t_decode) : 0.0;
+            // One long reader next to many writers: spend more of each round on writer decode
+            // (paired with MAYA_NC_MIXED_CHUNK_SOLO), but protect TTFT once its remaining
+            // prompt crosses MAYA_NC_MIXED_LONG_PROMPT.
+            double share = sched_par_share;
+            if (n_readers == 1 && n_decode >= sched_solo_min_writers && sched_par_share_solo > 0.0) {
+                share = (max_reader_rem > sched_mixed_long_prompt && sched_par_share_solo_long > 0.0)
+                    ? sched_par_share_solo_long : sched_par_share_solo;
+            }
+            const double budget_ms = prompting ? share * ms_between(t_prompt, t_decode) : 0.0;
             bool         decoding  = true;
             do {
                 (void) multi_decode_phase();
