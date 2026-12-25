@@ -20,7 +20,10 @@
 // device's business, so the tests treat any NaN as equal to any NaN (as tests/qwen4moe/test_quant.cpp does).
 //
 // Blocks are read byte by byte (little-endian fields assembled from bytes): a block may sit at any address (MXFP4
-// blocks are 17 bytes, Q5_0's 32-bit field is at offset 2). Wide aligned loads are a GEMV concern for later.
+// blocks are 17 bytes, Q5_0's 32-bit field is at offset 2). On Metal the decoders of the element types, Q8_0 and
+// Q6_K read runs of bytes with the widest load their address allows (q4d_bytes: 4- or 2-byte words, else bytes): the
+// same bytes, so the same values; an Apple GPU spends an instruction per byte load, and a byte at a time left the
+// GEMV and the expert passes waiting on loads.
 //
 // Lattice and value tables (IQ grids, IQ4 / FP4 values, sign codes) come from third_party/ggml/ggml-common.h, the
 // format's definition (MIT, the ggml authors), as device constants: GGML_COMMON_IMPL_CUDA / _HIP / _SYCL, and the
@@ -42,7 +45,9 @@
 #if defined(GGML_COMMON_IMPL)
 #    error "q4k_decode.h: ggml-common.h was included before with a host flavour; include q4k_decode.h first"
 #endif
-#if defined(Q4_GPU_HIP)
+#if defined(Q4_GPU_METAL)
+#    define GGML_COMMON_IMPL_METAL  // the tables in Metal's constant address space
+#elif defined(Q4_GPU_HIP)
 #    define GGML_COMMON_IMPL_HIP
 #elif defined(Q4_GPU_SYCL)
 #    define GGML_COMMON_IMPL_SYCL
@@ -63,6 +68,38 @@ Q4_DEV uint32_t q4d_le16(const uint8_t * p) {
 
 Q4_DEV uint32_t q4d_le32(const uint8_t * p) {
     return q4d_le16(p) | (q4d_le16(p + 2) << 16);
+}
+
+// K consecutive bytes at p into o (K a multiple of 4). Metal: the widest aligned loads p allows (Apple GPUs issue one
+// load per byte otherwise); elsewhere byte by byte.
+template <int K>
+Q4_DEV void q4d_bytes(const uint8_t * p, uint8_t (&o)[K]) {
+#if defined(Q4_GPU_METAL)
+    if ((((uintptr_t) p) & 3u) == 0u) {
+        Q4_UNROLL
+        for (int k = 0; k < K / 4; ++k) {
+            const uint32_t w = reinterpret_cast<const uint32_t *>(p)[k];
+            o[4 * k]         = (uint8_t) w;
+            o[4 * k + 1]     = (uint8_t) (w >> 8);
+            o[4 * k + 2]     = (uint8_t) (w >> 16);
+            o[4 * k + 3]     = (uint8_t) (w >> 24);
+        }
+        return;
+    }
+    if ((((uintptr_t) p) & 1u) == 0u) {
+        Q4_UNROLL
+        for (int k = 0; k < K / 2; ++k) {
+            const uint32_t w = reinterpret_cast<const uint16_t *>(p)[k];
+            o[2 * k]         = (uint8_t) w;
+            o[2 * k + 1]     = (uint8_t) (w >> 8);
+        }
+        return;
+    }
+#endif
+    Q4_UNROLL
+    for (int k = 0; k < K; ++k) {
+        o[k] = p[k];
+    }
 }
 
 // FP16 bits to FP32, exact; the same bits as q4::fp16_to_fp32: a NaN keeps its payload and is made quiet, a
@@ -156,6 +193,15 @@ template <> struct q4d<q4::T_F32> {
     static constexpr int QK = 1, BYTES = 4, RUN = 32;
     template <int N> static Q4_DEV void run(const uint8_t * b, int i0, float (&v)[N]) {
         const uint8_t * p = b + 4 * i0;
+#if defined(Q4_GPU_METAL)
+        if ((((uintptr_t) p) & 3u) == 0u) {  // a float at a time (see q4d_bytes)
+            Q4_UNROLL
+            for (int j = 0; j < N; ++j) {
+                v[j] = reinterpret_cast<const float *>(p)[j];
+            }
+            return;
+        }
+#endif
         Q4_UNROLL
         for (int j = 0; j < N; ++j) {
             v[j] = q4_as_f32(q4d_le32(p + 4 * j));
@@ -167,6 +213,15 @@ template <> struct q4d<q4::T_F16> {
     static constexpr int QK = 1, BYTES = 2, RUN = 32;
     template <int N> static Q4_DEV void run(const uint8_t * b, int i0, float (&v)[N]) {
         const uint8_t * p = b + 2 * i0;
+#if defined(Q4_GPU_METAL)
+        if ((((uintptr_t) p) & 1u) == 0u) {  // a half's bits at a time (see q4d_bytes)
+            Q4_UNROLL
+            for (int j = 0; j < N; ++j) {
+                v[j] = q4d_f16(reinterpret_cast<const uint16_t *>(p)[j]);
+            }
+            return;
+        }
+#endif
         Q4_UNROLL
         for (int j = 0; j < N; ++j) {
             v[j] = q4d_f16(q4d_le16(p + 2 * j));
@@ -178,6 +233,15 @@ template <> struct q4d<q4::T_BF16> {
     static constexpr int QK = 1, BYTES = 2, RUN = 32;
     template <int N> static Q4_DEV void run(const uint8_t * b, int i0, float (&v)[N]) {
         const uint8_t * p = b + 2 * i0;
+#if defined(Q4_GPU_METAL)
+        if ((((uintptr_t) p) & 1u) == 0u) {  // a BF16's bits at a time (see q4d_bytes)
+            Q4_UNROLL
+            for (int j = 0; j < N; ++j) {
+                v[j] = q4_as_f32((uint32_t) reinterpret_cast<const uint16_t *>(p)[j] << 16);
+            }
+            return;
+        }
+#endif
         Q4_UNROLL
         for (int j = 0; j < N; ++j) {
             v[j] = q4_as_f32(q4d_le16(p + 2 * j) << 16);
@@ -258,6 +322,17 @@ template <> struct q4d<q4::T_Q8_0> {
     static constexpr int QK = 32, BYTES = 34, RUN = 32;
     template <int N> static Q4_DEV void run(const uint8_t * b, int i0, float (&v)[N]) {
         const float d = q4d_f16(q4d_le16(b));
+#if defined(Q4_GPU_METAL)
+        if constexpr (N % 4 == 0) {  // the codes in words (see q4d_bytes)
+            uint8_t q[N];
+            q4d_bytes<N>(b + 2 + i0, q);
+            Q4_UNROLL
+            for (int j = 0; j < N; ++j) {
+                v[j] = (float) (int) (int8_t) q[j] * d;
+            }
+            return;
+        }
+#endif
         Q4_UNROLL
         for (int j = 0; j < N; ++j) {
             v[j] = (float) (int) (int8_t) b[2 + i0 + j] * d;
@@ -281,11 +356,23 @@ template <> struct q4d<q4::T_IQ4_NL> {
 template <> struct q4d<q4::T_MXFP4> {
     static constexpr int QK = 32, BYTES = 17, RUN = 32;
     template <int N> static Q4_DEV void run(const uint8_t * b, int i0, float (&v)[N]) {
+#if defined(Q4_GPU_METAL)
+        // codes 0 and 1 make a subnormal scale, which an Apple GPU reads as zero: there the scale is two normal
+        // factors, 2^(c - 64) * 2^-64 (both products exact, so the same bits wherever the value itself is normal)
+        const uint32_t c  = b[0];
+        const float    d  = q4d_e8m0_half(c >= 2u ? c : c + 64u);
+        const float    d2 = c >= 2u ? 1.0f : q4_as_f32(0x1f800000u);  // 2^-64
+        Q4_UNROLL
+        for (int j = 0; j < N; ++j) {
+            v[j] = ((float) kvalues_mxfp4[q4d_nib32(b + 1, i0 + j)] * d) * d2;
+        }
+#else
         const float d = q4d_e8m0_half(b[0]);
         Q4_UNROLL
         for (int j = 0; j < N; ++j) {
             v[j] = (float) kvalues_mxfp4[q4d_nib32(b + 1, i0 + j)] * d;
         }
+#endif
     }
 };
 
@@ -417,6 +504,28 @@ template <> struct q4d<q4::T_Q6_K> {
     template <int N> static Q4_DEV void run(const uint8_t * b, int i0, float (&v)[N]) {
         constexpr int R = q4d_runs<N, RUN>::R;
         const float   d = q4d_f16(q4d_le16(b + 208));
+#if defined(Q4_GPU_METAL)
+        if constexpr (R % 4 == 0) {  // a run's low and high bytes in words (see q4d_bytes); R values share h, qq
+            Q4_UNROLL
+            for (int r = 0; r < N; r += R) {
+                const float ds = d * (float) (int) (int8_t) b[192 + ((i0 + r) >> 4)];
+                const int   i  = i0 + r;
+                const int   h  = i >> 7;
+                const int   qq = (i >> 5) & 3;
+                const int   l  = i & 31;
+                uint8_t     lo[R], hi[R];
+                q4d_bytes<R>(b + 64 * h + l + ((qq & 1) << 5), lo);
+                q4d_bytes<R>(b + 128 + 32 * h + l, hi);
+                Q4_UNROLL
+                for (int j = 0; j < R; ++j) {
+                    const uint32_t lo4 = ((uint32_t) lo[j] >> ((qq >> 1) << 2)) & 15u;
+                    const uint32_t hi2 = ((uint32_t) hi[j] >> (2 * qq)) & 3u;
+                    v[r + j]           = ds * (float) ((int) (lo4 | (hi2 << 4)) - 32);
+                }
+            }
+            return;
+        }
+#endif
         Q4_UNROLL
         for (int r = 0; r < N; r += R) {
             const float ds = d * (float) (int) (int8_t) b[192 + ((i0 + r) >> 4)];
@@ -559,8 +668,8 @@ template <> struct q4d<q4::T_IQ3_S> {
         for (int k = 0; k < N; k += G) {
             const int      i     = i0 + k;
             const int      l     = (i >> 3) & 3;
-            const int      half  = (i >> 2) & 1;
-            const uint32_t idx   = (uint32_t) b[2 + 16 * p + 8 * t + 2 * l + half] | ((hb << (8 - 2 * l - half)) & 256u);
+            const int      hsel  = (i >> 2) & 1;
+            const uint32_t idx   = (uint32_t) b[2 + 16 * p + 8 * t + 2 * l + hsel] | ((hb << (8 - 2 * l - hsel)) & 256u);
             const uint32_t grid  = iq3s_grid[idx];
             const uint32_t signs = b[74 + 8 * p + 4 * t + l];
             Q4_UNROLL
@@ -707,6 +816,7 @@ Q4_DEV void q4k_decode_rows(const q4_item & it, unsigned char * lds, const q4a_d
     }
 }
 
+#if !defined(__METAL_VERSION__)  // the host side: the Metal compiler reads only the kernels above
 // ----------------------------------------------------------------------------------------------------------------
 // host side of the launchers (gpu/q4g_decode.cu, sycl/q4s_decode.cpp)
 
@@ -781,3 +891,4 @@ void q4g_decode_rows(q4g_stream_t s, const q4a_mm & a);
 bool q4g_decode_supported(uint32_t type);
 void q4g_decode_check();  // at context creation (rule R4): every instance runs NT threads on the current device
 #endif
+#endif  // !__METAL_VERSION__

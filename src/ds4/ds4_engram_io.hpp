@@ -12,6 +12,7 @@
 #include <sys/resource.h>
 #endif
 
+#include "ds4_engram_pin.hpp"
 #include "ds4_os.hpp"
 
 #include <algorithm>
@@ -23,6 +24,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -167,26 +169,73 @@ public:
             os::close_fd(fd); err = "Engram RAM: range exceeds the file"; return false;
         }
         void* raw = ::mmap(nullptr, length, PROT_READ, MAP_SHARED, (int) fd, (off_t) begin);
-        os::close_fd(fd);
-        if (raw == MAP_FAILED) { err = "Engram RAM: mmap failed"; return false; }
         uint8_t* base = (uint8_t*) raw;
-        const size_t chunk = 256ull << 20;
-        for (size_t pos = 0; pos < length; pos += chunk) {
-            if (::mlock(base + pos, std::min(chunk, length - pos)) != 0) {
-                // (#836: the distro default of 8 MB fails at the first chunk; say what the limit is and the durable fix)
-                std::string lim = "unknown";
-                struct rlimit rl{};
-                if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0)
-                    lim = rl.rlim_cur == RLIM_INFINITY ? "unlimited" : std::to_string((unsigned long long) rl.rlim_cur >> 10) + " KiB";
-                err = "Engram RAM: mlock failed: " + std::string(std::strerror(errno)) +
-                      "; check available RAM and RLIMIT_MEMLOCK (ulimit -l is " + lim + "; to raise it for good add "
-                      "'<user> soft memlock unlimited' and '<user> hard memlock unlimited' to a file in "
-                      "/etc/security/limits.d/ and log in again)";
-                ::munlock(base, length); ::munmap(base, length); return false;
-            }
+        const size_t chunk = EngramPinPlan::kChunk;
+        auto lock_failed = [&](int code) {
+            // (#836: the distro default of 8 MB fails at the first chunk; say what the limit is and the durable fix)
+            std::string lim = "unknown";
+            struct rlimit rl{};
+            if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0)
+                lim = rl.rlim_cur == RLIM_INFINITY ? "unlimited" : std::to_string((unsigned long long) rl.rlim_cur >> 10) + " KiB";
+            err = "Engram RAM: mlock failed: " + std::string(std::strerror(code)) +
+                  "; check available RAM and RLIMIT_MEMLOCK (ulimit -l is " + lim + "; to raise it for good add "
+                  "'<user> soft memlock unlimited' and '<user> hard memlock unlimited' to a file in "
+                  "/etc/security/limits.d/ and log in again)";
+        };
+        auto progress = [&](size_t pos) {
             if ((pos / chunk) % 32 == 0 || pos + chunk >= length)
                 std::fprintf(stderr, "ds4: Engram RAM file %d locked %.2f / %.2f GB\n", file,
                              (double) std::min(pos + chunk, length) / 1e9, (double) length / 1e9);
+        };
+#if defined(__linux__)
+        const char* v = std::getenv("MAYA_DS4_ENGRAM_PIN_THREADS");
+        const int pin_threads = parse_engram_pin_threads(v ? v : std::getenv("DS4_ENGRAM_PIN_THREADS"));
+        if (pin_threads > 1 && raw != MAP_FAILED) {
+            // Concurrent mlock calls serialize on the mmap write lock. Only pread runs in parallel.
+            std::atomic<int> read_error{0};
+            auto prefetch = [&](uint64_t at, size_t size, const std::atomic<bool>& abort) {
+                constexpr size_t kScratch = 1u << 20;
+                thread_local std::unique_ptr<uint8_t[]> buf(new uint8_t[kScratch]);
+                if (abort) return false;
+                (void) ::posix_fadvise((int) fd, (off_t) at, (off_t) size, POSIX_FADV_WILLNEED);
+                while (size) {
+                    if (abort) return false;
+                    const ssize_t got = ::pread((int) fd, buf.get(), std::min(size, kScratch), (off_t) at);
+                    if (got < 0 && errno == EINTR) continue;
+                    if (got <= 0) { read_error = got < 0 ? errno : EIO; return false; }
+                    at += (size_t) got;
+                    size -= (size_t) got;
+                }
+                return true;
+            };
+            int lock_error = 0;
+            auto pin = [&](size_t pos, size_t size) {
+                if (::mlock(base + pos, size) != 0) { lock_error = errno; return false; }
+                progress(pos);
+                return true;
+            };
+            auto rollback = [&] { ::munlock(base, length); ::munmap(base, length); };
+            const EngramPinPlan plan(begin, length, pin_threads);
+            const bool ok = EngramPinWindow::run(plan, prefetch, pin, rollback);
+            os::close_fd(fd);
+            if (!ok) {
+                if (lock_error) lock_failed(lock_error);
+                else if (read_error) err = "Engram RAM: pread failed: " + std::string(std::strerror(read_error));
+                else err = "Engram RAM: cannot start prefetch workers";
+                return false;
+            }
+        } else
+#endif
+        {
+            os::close_fd(fd);
+            if (raw == MAP_FAILED) { err = "Engram RAM: mmap failed"; return false; }
+            for (size_t pos = 0; pos < length; pos += chunk) {
+                if (::mlock(base + pos, std::min(chunk, length - pos)) != 0) {
+                    lock_failed(errno);
+                    ::munlock(base, length); ::munmap(base, length); return false;
+                }
+                progress(pos);
+            }
         }
         ram_.push_back({file, off, n, base, length, (size_t) (off - begin)});
         return true;
@@ -554,6 +603,10 @@ public:
         const int file = b.reads[(size_t) job.rows[0]].file;
         const bool direct = file >= 0 && (size_t) file < direct_.size() && direct_[(size_t) file];
         bool ok = false;
+        if (file < 0 || file >= (int) paths_.size()) {   // (as read()'s fd(): a pack's row may name a
+            for (int i : job.rows) b.ok[(size_t) i] = 0; //  file that is not among the opened ones)
+            return;
+        }
         if (direct) {
             os::fd_t& u = ufds[(size_t) file];
             if (u == os::kBadFd) u = os::open_unbuffered(paths_[(size_t) file]);

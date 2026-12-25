@@ -1,4 +1,5 @@
 // Host CPU-only unit tests for HY4_TP_PSTREAM coalesced pinned-pool DMA planner
+// and HY4_TP_PSTREAM_ASYNC overlap/synchronization planner
 // (src/hy4/hy4_tp_pstream.hpp; no GPU).
 #include "../src/hy4/hy4_tp_pstream.hpp"
 
@@ -63,6 +64,209 @@ int verify_coalesced_transfer(const std::vector<int>& req, const std::vector<int
     return 0;
 }
 
+int test_async_parser_and_eligibility() {
+    // Strict opt-in parser: only exact "1" enables HY4_TP_PSTREAM_ASYNC.
+    CHECK(!hy4::parse_tp_pstream_async(nullptr));
+    CHECK(!hy4::parse_tp_pstream_async(""));
+    CHECK(!hy4::parse_tp_pstream_async("0"));
+    CHECK(!hy4::parse_tp_pstream_async("2"));
+    CHECK(!hy4::parse_tp_pstream_async("true"));
+    CHECK(!hy4::parse_tp_pstream_async("1 "));
+    CHECK(hy4::parse_tp_pstream_async("1"));
+
+    // Exhaustive 32-case truth table for tp_pstream_async_eligible.
+    for (int mask = 0; mask < 32; ++mask) {
+        const bool async_opt = (mask & 1) != 0;
+        const bool share = (mask & 2) != 0;
+        const bool tp_ps_on = (mask & 4) != 0;
+        const bool has_ps_mem = (mask & 8) != 0;
+        const bool is_prompt = (mask & 16) != 0;
+        const bool got = hy4::tp_pstream_async_eligible(async_opt, share, tp_ps_on, has_ps_mem, is_prompt);
+        CHECK(got == (mask == 31));
+    }
+
+    // Pass synchronization planner: sync mode always uses main stream & syncs after every pass.
+    for (size_t total : {size_t{1}, size_t{8}, size_t{20}}) {
+        const auto p = hy4::plan_tp_pstream_async_pass(false, 0, 8, total);
+        CHECK(!p.use_async_stream);
+        CHECK(!p.signal_compute_wait);
+        CHECK(p.sync_compute_after);
+        CHECK(!p.leave_pending);
+    }
+
+    // Single-pass async: async stream, event handoff, skip blocking sync on s, leave pending guard.
+    {
+        const auto p = hy4::plan_tp_pstream_async_pass(true, 0, 12, 12);
+        CHECK(p.use_async_stream);
+        CHECK(p.signal_compute_wait);
+        CHECK(!p.sync_compute_after);
+        CHECK(p.leave_pending);
+    }
+
+    // Multi-pass async: earlier passes sync s before reusing gp.stage/gp.pmap; final pass leaves pending.
+    {
+        const auto p0 = hy4::plan_tp_pstream_async_pass(true, 0, 16, 25);
+        CHECK(p0.use_async_stream);
+        CHECK(p0.signal_compute_wait);
+        CHECK(p0.sync_compute_after);
+        CHECK(!p0.leave_pending);
+
+        const auto p1 = hy4::plan_tp_pstream_async_pass(true, 16, 9, 25);
+        CHECK(p1.use_async_stream);
+        CHECK(p1.signal_compute_wait);
+        CHECK(!p1.sync_compute_after);
+        CHECK(p1.leave_pending);
+    }
+
+    return 0;
+}
+
+// Simulates multi-layer TP execution with alternating single-pass, multi-pass, empty,
+// and sync-fallback layers to verify stream/event dependency invariants and bit-identical
+// staged payloads between synchronous HY4_TP_PSTREAM=1 and HY4_TP_PSTREAM_ASYNC=1.
+int test_async_multilayer_stream_model() {
+    constexpr int kExperts = 32;
+    constexpr size_t kBlob = 79;
+    std::mt19937 rng(0x20261214);
+
+    // Logical stream/event tracker for one GPU rank across layers.
+    bool ps_pending = false;
+    bool pmap_h_in_flight = false;
+    bool stage_in_use_by_compute = false;
+    int synced_passes_async = 0;
+    int skipped_sync_passes_async = 0;
+
+    for (int layer = 0; layer < 2048; ++layer) {
+        const bool has_ps_mem = (rng() % 11) != 0;   // occasionally simulate non-pinned fallback layer
+        const bool is_prompt = (rng() % 9) != 0;
+        const bool share = (rng() % 7) != 0;
+        const bool own_ids = (layer & 1) != 0;
+        const bool ps_async = hy4::tp_pstream_async_eligible(true, share, true, has_ps_mem, is_prompt);
+        const int sc = 4 + static_cast<int>(rng() % 13);
+
+        if (!is_prompt || !share) {
+            // Token step or non-share layer retires prior compute stream before returning.
+            stage_in_use_by_compute = false;
+            continue;
+        }
+
+        // Pre-resident-experts_sets routing event + wait on gp.ps_s.
+        if (ps_async) {
+            // ps_ev_route recorded on s AFTER prior layer's experts_sets and current router;
+            // gp.ps_s waits on ps_ev_route before touching gp.stage/gp.pmap.
+            stage_in_use_by_compute = false;
+        }
+
+        // Entry into experts_streamed(): drain prior pending pmap_h H2D before touching pmap_h.
+        if (ps_pending) {
+            pmap_h_in_flight = false;
+            ps_pending = false;
+        }
+        if (own_ids && ps_async) {
+            // cudaStreamSynchronize(gp.ps_s) completes gp.ids D2H without waiting for resident experts_sets.
+            pmap_h_in_flight = false;
+        }
+
+        // Build random owned set & routed missing set for this layer.
+        std::vector<int> pool(kExperts);
+        for (int i = 0; i < kExperts; ++i) pool[i] = i;
+        std::shuffle(pool.begin(), pool.end(), rng);
+        const int n_own = 1 + static_cast<int>(rng() % 20);
+        std::vector<int> owned(pool.begin(), pool.begin() + n_own);
+        std::sort(owned.begin(), owned.end());
+
+        std::array<int, kExperts> ps_of{};
+        ps_of.fill(-1);
+        std::vector<std::uint8_t> ps_mem(static_cast<size_t>(n_own) * kBlob);
+        std::vector<std::uint8_t> reference(static_cast<size_t>(kExperts) * kBlob);
+        for (size_t i = 0; i < reference.size(); ++i) {
+            reference[i] = static_cast<std::uint8_t>(((layer * 13 + i * 7) ^ (i >> 3)) & 0xFF);
+        }
+        for (int q = 0; q < n_own; ++q) {
+            ps_of[owned[q]] = q;
+            std::memcpy(ps_mem.data() + static_cast<size_t>(q) * kBlob,
+                        reference.data() + static_cast<size_t>(owned[q]) * kBlob, kBlob);
+        }
+
+        std::vector<int> u;
+        if ((rng() % 13) != 0) {
+            for (int e : owned)
+                if (rng() & 1) u.push_back(e);
+        }
+
+        std::vector<std::uint8_t> stage_sync(static_cast<size_t>(sc) * kBlob, 0);
+        std::vector<std::uint8_t> stage_async(static_cast<size_t>(sc) * kBlob, 0);
+        std::array<int, kExperts> pmap_sync{}, pmap_async{};
+
+        for (size_t p0 = 0; p0 < u.size(); p0 += static_cast<size_t>(sc)) {
+            const int np = static_cast<int>(std::min(u.size() - p0, static_cast<size_t>(sc)));
+            const auto ap = hy4::plan_tp_pstream_async_pass(ps_async && has_ps_mem, p0, np, u.size());
+
+            // Must NEVER overwrite pmap_h while prior async H2D still reads it,
+            // nor overwrite gp.stage from async stream gp.ps_s while compute stream s still reads it
+            // (sync fallback copies run on compute stream s itself and are FIFO-ordered after prior compute).
+            CHECK(!pmap_h_in_flight);
+            if (ap.use_async_stream) {
+                CHECK(!stage_in_use_by_compute);
+            } else {
+                stage_in_use_by_compute = false;
+            }
+
+            // Sync reference path
+            for (int i = 0; i < np; ++i) {
+                const int e = u[p0 + static_cast<size_t>(i)];
+                std::memcpy(stage_sync.data() + static_cast<size_t>(i) * kBlob,
+                            reference.data() + static_cast<size_t>(e) * kBlob, kBlob);
+            }
+            pmap_sync.fill(-1);
+            for (int i = 0; i < np; ++i) pmap_sync[u[p0 + static_cast<size_t>(i)]] = i;
+
+            // Async / pinned coalesced path
+            if (has_ps_mem) {
+                std::vector<hy4::PinnedCopyRun> runs;
+                CHECK(hy4::coalesce_pinned_runs(u.data() + p0, np, ps_of.data(), n_own, 0, runs));
+                for (const hy4::PinnedCopyRun& r : runs) {
+                    std::memcpy(stage_async.data() + static_cast<size_t>(r.dst_slot) * kBlob,
+                                ps_mem.data() + static_cast<size_t>(r.src_slot) * kBlob,
+                                static_cast<size_t>(r.count) * kBlob);
+                }
+            } else {
+                for (int i = 0; i < np; ++i) {
+                    const int e = u[p0 + static_cast<size_t>(i)];
+                    std::memcpy(stage_async.data() + static_cast<size_t>(i) * kBlob,
+                                reference.data() + static_cast<size_t>(e) * kBlob, kBlob);
+                }
+            }
+            pmap_async.fill(-1);
+            for (int i = 0; i < np; ++i) pmap_async[u[p0 + static_cast<size_t>(i)]] = i;
+
+            if (ap.use_async_stream) {
+                CHECK(ap.signal_compute_wait);
+                pmap_h_in_flight = true;
+            }
+            // experts_sets on s waits on ps_ev_done, then reads gp.stage & gp.pmap bit-identically.
+            CHECK(std::memcmp(stage_async.data(), stage_sync.data(), static_cast<size_t>(np) * kBlob) == 0);
+            CHECK(pmap_async == pmap_sync);
+            stage_in_use_by_compute = true;
+
+            if (ap.sync_compute_after) {
+                stage_in_use_by_compute = false;
+                pmap_h_in_flight = false;
+                ps_pending = false;
+                if (ap.use_async_stream) ++synced_passes_async;
+            } else {
+                CHECK(ap.leave_pending);
+                ps_pending = true;
+                ++skipped_sync_passes_async;
+            }
+        }
+    }
+
+    CHECK(synced_passes_async > 0);
+    CHECK(skipped_sync_passes_async > 0);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -111,6 +315,9 @@ int main() {
         CHECK(verify_coalesced_transfer(req, owned, stage_base, capacity, 113, 0) == 0);
     }
 
-    std::printf("hy4_tp_pstream_test: 4 full payloads + negative + 2048 randomized checks passed (memcmp==0)\n");
+    CHECK(test_async_parser_and_eligibility() == 0);
+    CHECK(test_async_multilayer_stream_model() == 0);
+
+    std::printf("hy4_tp_pstream_test: 4 full payloads + negative + 2048 coalesced + 32 eligibility + 2048 async stream checks passed (memcmp==0)\n");
     return 0;
 }

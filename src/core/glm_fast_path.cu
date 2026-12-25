@@ -823,6 +823,36 @@ void read_slice(const Glm5Model::Shard& sh, uint64_t off, size_t len, uint8_t* d
 #endif
 }
 
+// [off, off + len) of a shard through its buffered fd: MAYA_GLM_TP_SLICE_READ=2's down reads. Here the page cache
+// is the point, not something to dodge - all members stream the same whole-down spans in the same file order and
+// it serves everyone after the first touch; whoever finishes a batch last evicts its spans (fast_warm), so the
+// cache never grows past a batch on a host whose RAM is mostly the pinned tiers. The mapping as the fallback,
+// like read_slice's (its pages are the same cached ones).
+void read_slice_cached(const Glm5Model::Shard& sh, uint64_t off, size_t len, uint8_t* dst) {
+#ifndef _WIN32
+    size_t done = 0;
+    while (done < len) {
+        const ssize_t r = pread(sh.fd, dst + done, len - done, (off_t) (off + done));
+        if (r <= 0) {
+            if (sh.base == nullptr) {   // the views went after the load (pack_release_views): nothing to fall back to
+                std::fprintf(stderr, "glm fast: a cached expert read of %s failed - MAYA_GLM_KEEP_MAP=1 keeps the "
+                                     "mapping to fall back to\n", sh.path.c_str());
+                std::abort();
+            }
+            std::memcpy(dst + done, sh.base + off + done, len - done);
+            return;
+        }
+        done += (size_t) r;
+    }
+#else   // no posix_fadvise to keep it bounded: the load runs mode 1's shape here (tp_slice_mode)
+    if (sh.base == nullptr) {
+        std::fprintf(stderr, "glm fast: a cached expert read of %s has no mapping\n", sh.path.c_str());
+        std::abort();
+    }
+    std::memcpy(dst, sh.base + off, len);
+#endif
+}
+
 }  // namespace glmfast
 
 using glmfast::read_slice;
@@ -2648,7 +2678,7 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
                              ? "legacy-f32 (v1.1.8's kernels, the weights decoded in FP32: the same bits)"
                              : "the kernels MAYA_GLM_EXL3_DECODE names");
     }
-    if (!F->helper.open(device, g_.n_embd, g_.n_ff_exp, regions, err, exl3_helper, dev_)) return false;
+    if (!F->helper.open(device, g_.n_embd, g_.n_ff_exp, regions, err, exl3_helper, dev_)) { F->mark_helper_failed(err); return false; }
     // (an EXL3 layer's experts on the helper: mul1's, not the MTP layer's - the layers whose answer the device adds,
     // cpu_fmt.n_ff > 0 as the CPU lane sets it; the others stay with the trunk's PCIe fetch)
     const auto exl3_ok = [&](const FastState::Layer& ly) { return ly.exl3 && !ly.mtp && ly.xl.cb == 2; };
@@ -2681,7 +2711,7 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
         for (const auto& R : F->rc) tier_bytes += (size_t) R.n * R.stride;
         requested = std::max(requested, tier_bytes);
     }
-    if (!F->helper.reserve(F->n_keys, requested, err)) return false;
+    if (!F->helper.reserve(F->n_keys, requested, err)) { F->mark_helper_failed(err); return false; }
     std::stable_sort(ranked.begin(), ranked.end(), [&](int a, int b) { return F->usage[(size_t) a] > F->usage[(size_t) b]; });
     int resident = 0;
     for (int key : ranked) {
@@ -2691,7 +2721,7 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
         const int rs = F->ram_of[(size_t) key];
         const uint8_t* host = rs >= 0 ? R.slot((size_t) rs) : F->stage[0];
         if (rs < 0) for (int role = 0; role < 3; ++role) fast_read_part(il, e, role, F->stage[0], 0, 1);
-        if (!F->helper.insert(key, host, F->L[(size_t) il].blob, R.stride, err)) return false;
+        if (!F->helper.insert(key, host, F->L[(size_t) il].blob, R.stride, err)) { F->mark_helper_failed(err); return false; }
         if (F->helper.integrated()) R.st[(size_t) rs] = FastState::kRHelper;
         ++resident;
     }
@@ -2921,8 +2951,10 @@ bool Glm5Model::fast_helper_check(std::string& err) {
                         std::to_string(il));
         if (!(Ly.exl3 ? F->helper.compute_exl3(Ly.xl, g.swiglu_exp, n, keys, w, x.data(), got.data(), err)
                       : F->helper.compute(Ly.gu_type, Ly.d_type, Ly.down_off, g.swiglu_exp, n, keys, w, x.data(),
-                                          got.data(), err)))
+                                          got.data(), err))) {
+            F->mark_helper_failed(err);
             return fail("");
+        }
         if (!glmfast::cuda_ok(cudaSetDevice(dev_), "GLM helper check device", err)) return fail("");
         double d2 = 0.0, r2 = 0.0;
         bool finite = true;
@@ -2956,6 +2988,7 @@ bool Glm5Model::fast_helper_check(std::string& err) {
 bool Glm5Model::fast_helper_adapt(std::string& err) {
     FastState* F = fast_;
     if (F->helper.device() < 0 || F->bg_hold) return true;
+    if (!F->helper_ok(err)) return false;
     auto primary = F->slot_of;
     for (const auto& m : F->bg) if (m.up) primary[(size_t) m.key] = m.vslot;
     // A pending RAM read/copy is not a candidate until it lands.
@@ -2973,7 +3006,11 @@ bool Glm5Model::fast_helper_adapt(std::string& err) {
         const int rs = F->ram_of[(size_t) s.in];
         const uint8_t* src = rs >= 0 ? R.slot((size_t) rs) : F->stage[0];
         if (rs < 0) for (int role = 0; role < 3; ++role) fast_read_part(il, s.in % g_.n_expert, role, F->stage[0], 0, 1);
-        if (!F->helper.replace(s.out, s.in, src, err)) return false;
+        if (!F->helper.replace(s.out, s.in, src, err)) {
+            F->mark_helper_failed(err);
+            F->helper_ok(err);
+            return false;
+        }
         if (F->helper.integrated()) {
             const int dst = F->ram_of[(size_t) s.out];
             if (rs >= 0) {
@@ -3526,9 +3563,8 @@ void Glm5Model::win_helper_merged(int il, int nb, const gf::MoeRequest* const* r
                 const uint8_t* b = rs >= 0 && (RC.st[(size_t) rs] == FastState::kRHold ||
                                                RC.st[(size_t) rs] == FastState::kRHelper)
                                        ? RC.slot((size_t) rs) : nullptr;
-                if (b == nullptr || !hlink::in_shared(b, ly.blob)) {   // (not expected: then the whole window per token)
-                    F->helper_error = "glm link window: a helper expert outside the shared RAM tier";
-                    F->helper_failed.store(true, std::memory_order_release);
+                if (b == nullptr || !hlink::in_shared(b, ly.blob)) {   // Fallback runs per token when unexpected.
+                    F->mark_helper_failed("glm link window: a helper expert outside the shared RAM tier");
                     b = nullptr;
                 }
                 if (b == nullptr) continue;
@@ -3556,15 +3592,17 @@ void Glm5Model::win_helper_merged(int il, int nb, const gf::MoeRequest* const* r
             rw[j * K + i] = rq[j]->w[i];
         }
     bool posted = false;
-    if (rows > 0) {
+    std::string h_err;
+    if (rows > 0 && !F->helper_failed.load(std::memory_order_acquire)) {
         uint64_t* hk = F->helper.pf_ptrs();
         int32_t* hc = F->helper.pf_cnts();
         for (int u = 0; u < nu; ++u) hk[u] = (uint64_t) (uintptr_t) ublob[u], hc[u] = u_n[u];
         float* x = F->helper.pf_x();
         for (int j = 0; j < nb; ++j) std::memcpy(x + (size_t) j * E, rq[j]->x, (size_t) E * sizeof(float));
-        posted = F->helper.pf_post(ly.gu_type, ly.d_type, ly.down_off, g.swiglu_exp, g.arch == GlmArch::GlmDsa, nb, K,
-                                   nu, rows, 0, F->helper_error);
-        if (!posted) F->helper_failed.store(true, std::memory_order_release);
+        posted = !F->helper_fault_hit(h_err) &&
+                 F->helper.pf_post(ly.gu_type, ly.d_type, ly.down_off, g.swiglu_exp, g.arch == GlmArch::GlmDsa, nb, K,
+                                   nu, rows, 0, h_err);
+        if (!posted) F->mark_helper_failed(h_err);
     }
     // the CPU lane's experts meanwhile (each token's own, in its plan order)
     static thread_local std::vector<float> cpu_buf;
@@ -3577,9 +3615,9 @@ void Glm5Model::win_helper_merged(int il, int nb, const gf::MoeRequest* const* r
             cpu_ne += cn[j];
         }
     bool got = posted;
-    if (posted && !F->helper.pf_wait(F->helper_error)) {
+    if (posted && !F->helper.pf_wait(h_err)) {
         got = false;
-        F->helper_failed.store(true, std::memory_order_release);
+        F->mark_helper_failed(h_err);
     }
     const float* out = F->helper.pf_out();
     for (int j = 0; j < nb; ++j) {
@@ -3591,8 +3629,10 @@ void Glm5Model::win_helper_merged(int il, int nb, const gf::MoeRequest* const* r
     }
     std::atomic_thread_fence(std::memory_order_release);
     for (int j = 0; j < nb; ++j) ans[j]->seq = seq[j];
-    F->helper_experts.fetch_add((uint64_t) rows, std::memory_order_relaxed);
-    F->helper_routes.fetch_add(rows > 0, std::memory_order_relaxed);
+    // Count only calls posted and completed while the helper remained healthy.
+    const bool counted = got && !F->helper_failed.load(std::memory_order_acquire);
+    F->helper_experts.fetch_add(counted ? (uint64_t) rows : 0, std::memory_order_relaxed);
+    F->helper_routes.fetch_add(counted && rows > 0, std::memory_order_relaxed);
     F->helper_us.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
                                std::chrono::steady_clock::now() - t0).count(), std::memory_order_relaxed);
     if (cpu_ne > 0) {
@@ -3639,10 +3679,11 @@ void Glm5Model::win_helper_multi(int il, int nb, const gf::MoeRequest* const* rq
         }
     }
     bool posted = false;
+    std::string h_err;
     if (rows > 0 && !F->helper_failed.load(std::memory_order_acquire)) {
-        posted = F->helper.win_post(ly.gu_type, ly.d_type, ly.down_off, g.swiglu_exp, nb, hn, hkeys, hw, hx,
-                                    F->helper_error);
-        if (!posted) F->helper_failed.store(true, std::memory_order_release);
+        posted = !F->helper_fault_hit(h_err) &&
+                 F->helper.win_post(ly.gu_type, ly.d_type, ly.down_off, g.swiglu_exp, nb, hn, hkeys, hw, hx, h_err);
+        if (!posted) F->mark_helper_failed(h_err);
     }
     // the CPU lane's experts meanwhile (each token's own, in its plan order)
     static thread_local std::vector<float> cpu_buf;
@@ -3658,9 +3699,9 @@ void Glm5Model::win_helper_multi(int il, int nb, const gf::MoeRequest* const* rq
     for (int j = 0; j < nb; ++j)
         if (hn[j] == 0) std::fill_n(ans[j]->part, E, 0.0f);
     bool got = posted;
-    if (posted && !F->helper.win_wait(nb, hn, hout, F->helper_error)) {
+    if (posted && !F->helper.win_wait(nb, hn, hout, h_err)) {
         got = false;
-        F->helper_failed.store(true, std::memory_order_release);
+        F->mark_helper_failed(h_err);
     }
     for (int j = 0; j < nb; ++j) {
         float* p = ans[j]->part;
@@ -3670,8 +3711,10 @@ void Glm5Model::win_helper_multi(int il, int nb, const gf::MoeRequest* const* rq
     }
     std::atomic_thread_fence(std::memory_order_release);
     for (int j = 0; j < nb; ++j) ans[j]->seq = seq[j];
-    F->helper_experts.fetch_add((uint64_t) rows, std::memory_order_relaxed);
-    F->helper_routes.fetch_add(rows > 0, std::memory_order_relaxed);
+    // Count only calls posted and completed while the helper remained healthy.
+    const bool counted = got && !F->helper_failed.load(std::memory_order_acquire);
+    F->helper_experts.fetch_add(counted ? (uint64_t) rows : 0, std::memory_order_relaxed);
+    F->helper_routes.fetch_add(counted && rows > 0, std::memory_order_relaxed);
     F->helper_us.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
                                std::chrono::steady_clock::now() - t0).count(), std::memory_order_relaxed);
     if (cpu_ne > 0) {
@@ -5374,10 +5417,12 @@ bool Glm5Model::fast_warm(std::string& err) {
         const auto& nb = pack_layers_[(size_t) b.il];
         const int shard_a = na.x_cb >= 0 ? na.x_shard[(size_t) a.e * 9] : na.gate_shard;
         const uint64_t off_a = na.x_cb >= 0 ? na.x_off[(size_t) a.e * 9]
-                                            : na.gate_off + (uint64_t) a.e * F->L[(size_t) a.il].gu_bytes;
+                                            : na.gate_off + (uint64_t) a.e * (tp_on() ? F->L[(size_t) a.il].src_gu
+                                                                                       : F->L[(size_t) a.il].gu_bytes);
         const int shard_b = nb.x_cb >= 0 ? nb.x_shard[(size_t) b.e * 9] : nb.gate_shard;
         const uint64_t off_b = nb.x_cb >= 0 ? nb.x_off[(size_t) b.e * 9]
-                                            : nb.gate_off + (uint64_t) b.e * F->L[(size_t) b.il].gu_bytes;
+                                            : nb.gate_off + (uint64_t) b.e * (tp_on() ? F->L[(size_t) b.il].src_gu
+                                                                                       : F->L[(size_t) b.il].gu_bytes);
         return std::make_pair(shard_a, off_a) < std::make_pair(shard_b, off_b);
     });
     for (size_t i = 0; i < jobs.size(); ++i) n_moved += jobs[i].dst != slot_order[i];
@@ -5386,6 +5431,12 @@ bool Glm5Model::fast_warm(std::string& err) {
     for (const auto& j : jobs) total_bytes += F->L[(size_t) j.il].blob;
     int last_pct = -1;
     std::vector<glmwarm::Piece> pc;   // glm-dsa B8.1: a file-order batch's reads
+#ifdef __linux__   // MAYA_GLM_TP_SLICE_READ=2: the members' identical whole-down reads dedup in the page cache
+    const bool tps_down_cached = tp_on() && glmfast::tp_slice_mode() >= 2;
+#else
+    const bool tps_down_cached = false;   // no posix_fadvise: mode 2 runs mode 1's shape (tp_slice_mode)
+#endif
+    if (tps_down_cached) glmfast::tp_warm_batches((jobs.size() + 7) / 8);   // one arrival counter per batch
     for (size_t b = 0; b < jobs.size(); b += 8) {
         const int nb = (int) std::min<size_t>(8, jobs.size() - b);
         const auto piece = [&](int job) {   // (glm-dsa B8.1: named - the file-order warm-up calls it too)
@@ -5402,6 +5453,19 @@ bool Glm5Model::fast_warm(std::string& err) {
                 const uint64_t so = role == 0   ? nl.gate_off + (uint64_t) J.e * Ly.src_gu
                                     : role == 1 ? nl.up_off + (uint64_t) J.e * Ly.src_gu
                                                 : nl.down_off + (uint64_t) J.e * Ly.src_dn;
+                if (glmfast::tp_slice_reads()) {   // MAYA_GLM_TP_SLICE_READ: this member's bytes only - gate and up
+                    glmfast::TpSliceRange r[2];    // land in the blob's layout, the down's whole source rows stage
+                    glmfast::tp_gate_up_ranges(Ly, r);   // after it (gu_bytes <= src_gu keeps the two apart) and
+                    uint8_t* base = F->stage[(size_t) (job / 3)];   // tp_down_extract cuts them where compact would
+                    if (role != 2) {
+                        const glmfast::TpSliceRange& tr = role == 0 ? r[0] : r[1];
+                        read_slice(sh, so + tr.src_off, tr.len, base + tr.dst_off);
+                    } else if (tps_down_cached)   // =2: the whole span through the buffered fd - four members stream
+                        glmfast::read_slice_cached(sh, so, Ly.src_dn, base + 2 * Ly.src_gu);   // it in file order and
+                    else                                                                // the disk serves the span
+                        read_slice(sh, so, Ly.src_dn, base + 2 * Ly.src_gu);           // once (evicted below)
+                    return;
+                }
                 read_slice(sh, so, role == 2 ? Ly.src_dn : Ly.src_gu,
                            F->stage[(size_t) (job / 3)] + (role == 0 ? 0 : role == 1 ? Ly.src_gu : 2 * Ly.src_gu));
                 return;
@@ -5426,9 +5490,15 @@ bool Glm5Model::fast_warm(std::string& err) {
                     continue;
                 }
                 const uint64_t e = (uint64_t) J.e;
-                pc.push_back(glmwarm::Piece{nl.gate_shard, nl.gate_off + e * Ly.gu_bytes, Ly.gu_bytes, 3 * k});
-                pc.push_back(glmwarm::Piece{nl.up_shard, nl.up_off + e * Ly.gu_bytes, Ly.gu_bytes, 3 * k + 1});
-                pc.push_back(glmwarm::Piece{nl.down_shard, nl.down_off + e * Ly.dn_bytes, Ly.dn_bytes, 3 * k + 2});
+                // the sort keys follow the reads: a TP member strides its experts by the source sizes, and with
+                // MAYA_GLM_TP_SLICE_READ gate/up read only gu_bytes (from f0 * gu_row above the base - a per-layer
+                // constant that cannot reorder); the down keeps its whole-source read either way under TP
+                const bool tps = tp_on(), slc = tps && glmfast::tp_slice_reads();
+                const size_t gstr = tps ? Ly.src_gu : Ly.gu_bytes, glen = slc ? Ly.gu_bytes : gstr;
+                pc.push_back(glmwarm::Piece{nl.gate_shard, nl.gate_off + e * gstr, glen, 3 * k});
+                pc.push_back(glmwarm::Piece{nl.up_shard, nl.up_off + e * gstr, glen, 3 * k + 1});
+                pc.push_back(glmwarm::Piece{nl.down_shard, nl.down_off + e * (tps ? Ly.src_dn : Ly.dn_bytes),
+                                            tps ? Ly.src_dn : Ly.dn_bytes, 3 * k + 2});
             }
             glmwarm::read_order(pc);
             for (const glmwarm::Piece& p : pc) piece(p.job);
@@ -5438,9 +5508,32 @@ bool Glm5Model::fast_warm(std::string& err) {
         } else {
             F->workers->run(nb * 3, piece);
         }
+#ifdef __linux__
+        // MAYA_GLM_TP_SLICE_READ=2: the last member through the batch drops its staged down spans from the page
+        // cache - no disk read of them remains anywhere (the bytes now sit in the members' staging, uploaded
+        // below), and a host whose RAM is mostly the pinned tiers must not accumulate the warm-up's pages.
+        if (tps_down_cached && glmfast::tp_warm_batch_last(b / 8, tp_.n))
+            for (int k = 0; k < nb; ++k) {
+                const Job& J = jobs[b + (size_t) k];
+                const auto& nl = pack_layers_[(size_t) J.il];
+                if (nl.x_cb >= 0) continue;   // EXL3 experts: fast_read_expert_x3 read those, not this fd
+                const Shard& dsh = pack_shards_[(size_t) nl.down_shard];
+                const uint64_t dn = F->L[(size_t) J.il].src_dn;
+                const uint64_t a0 = (nl.down_off + (uint64_t) J.e * dn) & ~(uint64_t) 4095,
+                               a1 = (nl.down_off + ((uint64_t) J.e + 1) * dn + 4095) & ~(uint64_t) 4095;
+                if (dsh.fd >= 0) posix_fadvise(dsh.fd, (off_t) a0, (off_t) (a1 - a0), POSIX_FADV_DONTNEED);
+            }
+#endif
         for (int k = 0; k < nb; ++k) {
             const Job& J = jobs[b + (size_t) k];
-            if (tp_on()) glmfast::tp_compact(F->stage[(size_t) k], F->L[(size_t) J.il], g.n_embd);
+            if (tp_on()) {
+                if (glmfast::tp_slice_reads())   // gate/up are in place already; only the staged down rows get cut
+                    glmfast::tp_down_extract(F->stage[(size_t) k] + 2 * F->L[(size_t) J.il].src_gu,
+                                             F->stage[(size_t) k] + F->L[(size_t) J.il].down_off, F->L[(size_t) J.il],
+                                             g.n_embd);
+                else
+                    glmfast::tp_compact(F->stage[(size_t) k], F->L[(size_t) J.il], g.n_embd);
+            }
             if (J.vram)
                 cudaMemcpyAsync(J.dst, F->stage[(size_t) k], F->L[(size_t) J.il].blob, cudaMemcpyHostToDevice, F->copy);
             done_bytes += F->L[(size_t) J.il].blob;
@@ -6593,6 +6686,7 @@ void Glm5Model::fast_service() {
             if (rq->win > 0 && rq->win < 16 && F->win.ans_h[rq->win] != nullptr) ans = F->win.ans_h[rq->win];
             if (F->helper.device() >= 0) {
                 const auto& ly = F->L[(size_t) rq->layer];
+                std::string h_err;
                 std::fill_n(ans->part, g.n_embd, 0.0f);
                 if (F->helper_overlap) {
                     // MAYA_GLM_HELPER_OVERLAP: the helper's call is queued first - its result copies straight into
@@ -6602,13 +6696,14 @@ void Glm5Model::fast_service() {
                     // posted, so no call is pending at the next route nor at the boundary's helper swaps.
                     bool queued = false;
                     if (!F->helper_failed.load(std::memory_order_acquire) && hn > 0) {
-                        queued = ly.exl3 ? F->helper.enqueue_exl3(ly.xl, g.swiglu_exp, hn, helper_keys, helper_w, rq->x,
-                                                                  ans->part, F->helper_error)
-                                         : F->helper.enqueue(ly.gu_type, ly.d_type, ly.down_off, g.swiglu_exp, hn,
-                                                             helper_keys, helper_w, rq->x, ans->part, F->helper_error);
-                        if (!queued) {   // (as the serial path's failure: no helper part, the CPU lane's still added)
+                        queued = !F->helper_fault_hit(h_err) &&
+                                 (ly.exl3 ? F->helper.enqueue_exl3(ly.xl, g.swiglu_exp, hn, helper_keys, helper_w, rq->x,
+                                                                   ans->part, h_err)
+                                          : F->helper.enqueue(ly.gu_type, ly.d_type, ly.down_off, g.swiglu_exp, hn,
+                                                              helper_keys, helper_w, rq->x, ans->part, h_err));
+                        if (!queued) {   // Clear any partial write; CPU fallback experts still contribute.
                             std::fill_n(ans->part, g.n_embd, 0.0f);
-                            F->helper_failed.store(true, std::memory_order_release);
+                            F->mark_helper_failed(h_err);
                         }
                     }
                     float cpu_part[gf::kMaxEmbd];
@@ -6624,10 +6719,10 @@ void Glm5Model::fast_service() {
                     }
                     if (queued) {
                         const auto w0 = std::chrono::steady_clock::now();
-                        if (!F->helper.wait(F->helper_error)) {
-                            // Retire the request so the main GPU can finish and report the error, not spin forever.
+                        if (!F->helper.wait(h_err)) {
+                            // Retire the request so the main GPU can finish and report the error instead of spinning.
                             std::fill_n(ans->part, g.n_embd, 0.0f);
-                            F->helper_failed.store(true, std::memory_order_release);
+                            F->mark_helper_failed(h_err);
                         } else if (ne > 0) {
                             const double gpu_ms = F->helper.last_gpu_ms();
                             if (gpu_ms >= 0.0)
@@ -6645,14 +6740,18 @@ void Glm5Model::fast_service() {
                     if (ne > 0)
                         for (int j = 0; j < g.n_embd; ++j) ans->part[j] += cpu_part[j];
                 } else {
-                    if (F->helper_failed.load(std::memory_order_acquire) || (hn > 0 &&
-                        !(ly.exl3 ? F->helper.compute_exl3(ly.xl, g.swiglu_exp, hn, helper_keys, helper_w, rq->x, ans->part,
-                                                           F->helper_error)
-                                  : F->helper.compute(ly.gu_type, ly.d_type, ly.down_off, g.swiglu_exp, hn, helper_keys,
-                                                      helper_w, rq->x, ans->part, F->helper_error)))) {
-                        // Retire the request so the main GPU can finish and report the error, not spin forever.
-                        std::fill_n(ans->part, g.n_embd, 0.0f);
-                        F->helper_failed.store(true, std::memory_order_release);
+                    if (hn > 0 && !F->helper_failed.load(std::memory_order_acquire)) {
+                        const bool computed = !F->helper_fault_hit(h_err) &&
+                            (ly.exl3
+                                 ? F->helper.compute_exl3(ly.xl, g.swiglu_exp, hn, helper_keys, helper_w, rq->x,
+                                                          ans->part, h_err)
+                                 : F->helper.compute(ly.gu_type, ly.d_type, ly.down_off, g.swiglu_exp, hn, helper_keys,
+                                                     helper_w, rq->x, ans->part, h_err));
+                        if (!computed) {
+                            // Retire the request so the main GPU can finish and report the error instead of spinning.
+                            std::fill_n(ans->part, g.n_embd, 0.0f);
+                            F->mark_helper_failed(h_err);
+                        }
                     }
                     // Quantize on the CPU only when this route actually has CPU fallback.
                     if (ne > 0) {
@@ -6666,8 +6765,10 @@ void Glm5Model::fast_service() {
                                                std::chrono::steady_clock::now() - cpu_t0).count(), std::memory_order_relaxed);
                     }
                 }
-                F->helper_experts.fetch_add((uint64_t) hn, std::memory_order_relaxed);
-                F->helper_routes.fetch_add(hn > 0, std::memory_order_relaxed);
+                // Count only routes completed while the helper remained healthy.
+                const bool h_counted = hn > 0 && !F->helper_failed.load(std::memory_order_acquire);
+                F->helper_experts.fetch_add(h_counted ? (uint64_t) hn : 0, std::memory_order_relaxed);
+                F->helper_routes.fetch_add(h_counted, std::memory_order_relaxed);
                 F->helper_us.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
                                           std::chrono::steady_clock::now() - t0).count(), std::memory_order_relaxed);
                 std::atomic_thread_fence(std::memory_order_release);
@@ -6890,6 +6991,13 @@ void Glm5Model::fast_ahead_reader() {
 
 // ---------------------------------------------------------------- between tokens
 //
+// Checks every split part for a sticky helper failure; verify-window and DFlash paths have no later fast_boundary.
+bool Glm5Model::helper_chain_ok(std::string& err) const {
+    for (const Glm5Model* m = this; m != nullptr; m = m->split_next_.get())
+        if (m->fast_ != nullptr && !m->fast_->helper_ok(err)) return false;
+    return true;
+}
+
 // Every device idle, the service thread caught up: (1) RAM slots of promoted experts free up, disk reads of the
 // last token become RAM residents; (2) demotions that landed make their RAM copy live and their VRAM slot free;
 // (3) every layer's spares are refilled - from free slots, else by evicting the layer's least-used resident

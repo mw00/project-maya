@@ -95,6 +95,20 @@ class KMap(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(SystemExit):
                 self.check(km, {**ks, name: ks[name] - 1})
 
+    def test_libertaidai_1214_drafter_dense_at_mtp_bits(self):
+        """LibertAIDAI's 1214 quant has the drafter's dense matrices at mtp_bits (K 4), not head_bits (#1729)."""
+        km = {**K_MAP, "mtp_bits": 4, "head_bits": 6}
+        ks = {"head.trellis": 6, "mtp.0.ffn.experts.0.w1.trellis": 4}
+        for matrix in ("ffn.shared_experts.w1", "attn.wq_a", "attn.wkv", "attn.wo_a.slice.0", "main_proj"):
+            ks[f"mtp.0.{matrix}.trellis"] = 4
+        self.assertEqual(self.check(km, ks), len(ks))
+        for name, k in (("mtp.0.attn.wq_a.trellis", 5), ("head.trellis", 4), ("mtp.0.ffn.experts.0.w1.trellis", 6)):
+            with self.subTest(name=name), self.assertRaises(SystemExit):
+                self.check(km, {**ks, name: k})
+        with self.assertRaises(SystemExit) as e:
+            self.check(km, {**ks, "mtp.0.main_proj.trellis": 5})
+        self.assertIn("mtp.0.main_proj.trellis: K 5, the map 6 or 4", str(e.exception))
+
     def test_numeric_shared_override(self):
         km = {**K_MAP, "shared_overrides": {"0": 5}}
         ks = {"layers.0.ffn.shared_experts.w3.trellis": 5}
@@ -335,6 +349,66 @@ class DenseBf16(unittest.TestCase):
             self.assertEqual((fn, dt, shape, nb), ("maya-dense-bf16.safetensors", "BF16", (2, 2), 8))
             n = int.from_bytes((m / "maya-dense-bf16.safetensors").read_bytes()[:8], "little")
             self.assertEqual(off, 8 + n + 8)   # (after "pad": the tensor's own offsets, not the arguments')
+
+
+class EngramWkvOrphan(unittest.TestCase):
+    """#1729: DeepSeek's Engram shards 47 / 48 beside the model carry layers.1/14.engram.wkv.weight in FP8 and its
+    F8_E8M0 scale; beside the quant's own non-FP8 wkv (F16/BF16 or an EXL3 trellis) they left a dense F8_E8M0
+    orphan that --pack-info refused."""
+
+    def main_st(self, own: dict, official: dict, dense: bool = False):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            m = pathlib.Path(td) / "quant"
+            m.mkdir()
+            (m / "config.json").write_text(json.dumps({"text_config": {},
+                                                       "quantization_config": {"quant_method": "exl3"}}))
+            write_st(m / "model-00001-of-00001.safetensors", own)
+            (m / "model.safetensors.index.json").write_text(json.dumps(
+                {"weight_map": {k: "model-00001-of-00001.safetensors" for k in own}}))
+            write_st(m / "model-00047-of-00048.safetensors", official)
+            if dense:
+                write_st(m / "maya-dense-bf16.safetensors", {})
+            seen = {}
+
+            class Reached(Exception):
+                pass
+
+            def stop(s, model, vdir):
+                seen["st"] = s
+                raise Reached
+
+            with patch.object(sys, "argv", ["pack.py", "--model", str(m)]), \
+                    patch.object(pack, "vision_bf16", stop):
+                with self.assertRaises(Reached):
+                    pack.main()
+            return seen["st"]
+
+    OFFICIAL = {"layers.1.engram.wkv.weight": ("F8_E4M3", [2, 2], bytes(4)),
+                "layers.1.engram.wkv.scale": ("F8_E8M0", [2, 2], bytes(4))}
+
+    def test_quant_f16_keeps_its_wkv_and_drops_the_fp8_scale(self):
+        own = {"layers.1.engram.wkv.weight": ("F16", [2, 2], bytes(8)),
+               "layers.1.engram.embed.weight": ("F8_E4M3", [2, 2], bytes(4))}
+        s = self.main_st(own, self.OFFICIAL)
+        self.assertEqual(s.t["layers.1.engram.wkv.weight"][1], "F16")
+        self.assertNotIn("layers.1.engram.wkv.scale", s.t)
+        self.assertEqual(s.t["layers.1.engram.embed.weight"][1], "F8_E4M3")
+
+    def test_quant_exl3_drops_the_official_wkv_fp8_and_scale(self):
+        own = {"layers.1.engram.wkv.trellis": ("I16", [2, 2], bytes(8)),
+               "layers.1.engram.wkv.suh": ("F16", [2], bytes(4)),
+               "layers.1.engram.wkv.svh": ("F16", [2], bytes(4)),
+               "layers.1.engram.wkv.mul1": ("I32", [1], pack.MUL1.to_bytes(4, "little"))}
+        s = self.main_st(own, self.OFFICIAL)
+        self.assertEqual(sorted(k for k in s.t if ".engram.wkv." in k),
+                         ["layers.1.engram.wkv.mul1", "layers.1.engram.wkv.suh",
+                          "layers.1.engram.wkv.svh", "layers.1.engram.wkv.trellis"])
+
+    def test_official_fp8_wkv_alone_is_kept(self):
+        own = {"layers.0.attn.wq_a.trellis": ("I16", [2, 2], bytes(8))}
+        s = self.main_st(own, self.OFFICIAL, dense=True)
+        self.assertEqual(s.t["layers.1.engram.wkv.weight"][1], "F8_E4M3")
+        self.assertEqual(s.t["layers.1.engram.wkv.scale"][1], "F8_E8M0")
 
 
 class VisionBf16(unittest.TestCase):

@@ -84,13 +84,15 @@ struct draft_params {
     float   cum          = 0.0f;   // GEN spec_cum: the cumulative floor, 0..1 (0: off)
     int32_t lookup_min   = 2;      // the shortest suffix the lookup matches (GEN suffix_draft=<n> above 1)
     bool    lookup_trust = false;  // GEN lookup_trust
+    bool    adapt        = false;  // GEN spec_adapt: opt-in adaptive MTP draft length by measured worth (1: on)
 
     bool on() const { return window > 1 && (mtp || lookup); }
 };
 
 // A GEN key of the drafting: returns false when `key` is not one. For one that is, sets the field, or writes why
 // the value cannot be used into `err` (the request is refused). Keys: spec, spec_n_min, spec_min_p, spec_cum,
-// suffix_draft, lookup_trust, and the engine's own spec_mtp=0|1 (the MTP head off / on for this request).
+// suffix_draft, lookup_trust, spec_adapt=0|1, and the engine's own spec_mtp=0|1 (the MTP head off / on for this
+// request).
 bool draft_key(const std::string & key, const std::string & value, draft_params & p, std::string & err);
 
 // "off", "mtp", "lookup" or "mtp+lookup": INFO spec=
@@ -264,6 +266,9 @@ class spec_decoder {
     };
     const plan & prepare();
     void         finish(const std::vector<float> & rows);
+    // Grouped verification keeps each entry's input, positions and output here until finish_batch.
+    append_entry prepare_batch();
+    void         finish_batch(double elapsed_ms);
     void         round();
 
     // After the last round, also after a halt: brings the sequence to the prompt and everything written but the
@@ -299,6 +304,9 @@ class spec_decoder {
     void           rp_drop();
     double rate(draft_source s) const;
     void   cut(draft_proposal & p, bool trusted) const;
+    // The MTP drafts a round offers at most, of n: positions while each is worth its cost (prepare's note)
+    int32_t mtp_len(int32_t n) const;
+    void    note_append(size_t T, double ms);  // an append's time, by its inputs (mtp_len's costs)
 
     decode_setup s_;
     draft_params dp_;
@@ -323,6 +331,12 @@ class spec_decoder {
     draft_proposal       prop_, lk_;
     draft_source         src_   = draft_source::none;
     int32_t              n_cur_ = 2;
+    // mtp_len's measurements: per draft position, the MTP drafts the verify reached and those it kept; the time of
+    // an append of T inputs (a moving average, 0: none yet) and of one MTP draft step
+    uint32_t mtp_seen_[SPEC_MAX] = {}, mtp_kept_[SPEC_MAX] = {};
+    double   append_ms_[SPEC_MAX + 1] = {};
+    double   draft_step_ms_ = 0.0;
+    uint64_t mtp_rounds_    = 0;
 
     mtp_drafter                     mtp_;
     std::unique_ptr<lookup_drafter> lookup_;

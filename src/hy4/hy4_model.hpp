@@ -24,10 +24,16 @@ struct Options {
     std::string pack;
     std::vector<int> gpus;        // empty: every visible GPU
     int64_t max_ctx = 32768;
+    int parallel = 1;             // --parallel N: N independent conversations in one engine (1: the original engine)
     int ring_slack = 16384;       // positions a sliding-window ring keeps beyond its window (how far a rewind may go
                                   // without starting over)
     double reserve_gb = 0.75;     // VRAM each GPU keeps free beyond the plan
+    std::vector<double> reserve_gb_each;   // --reserve-gb A,B,...: one value per GPU, in GPU order (empty: reserve_gb on every GPU)
     bool reserve_given = false;   // (--reserve-gb given: #1026 keeps what the run allocates after the plan beside it)
+    // The VRAM GPU i keeps free (--reserve-gb: one value for every GPU, or one per GPU in order)
+    double reserve_of(size_t i) const {
+        return reserve_gb_each.empty() ? reserve_gb : (i < reserve_gb_each.size() ? reserve_gb_each[i] : reserve_gb);
+    }
     bool pin_experts = false;     // --pin-experts: the routed experts' mapped pages locked in RAM (the CPU lane's
                                   // reads then never fault the page out to the disk; RAM held for the run)
     bool pin_engram = false;      // --pin-engram: the Engram table's mapped pages locked in RAM (same trade)
@@ -50,7 +56,8 @@ struct Options {
                                   // longer reach reads from the last point before the split instead of from 0 (0: none)
     std::vector<int> layer_split; // the first layer of each GPU after the first (empty: fill each GPU in turn)
     int kv = -1;                  // the latent cache's rows: 0 F16, 1 8-bit (the latent int8 in blocks of 32 with F16
-                                  // scales, the rotated part F16; the indexer's rows F16: about 58% of the VRAM), -1
+                                  // scales, the rotated part F16; the indexer's rows F16: about 58% of the VRAM), 2 NVFP4,
+                                  // 3 RQ4 (4-bit, 400B rows; strictly opt-in, auto never chooses them), -1
                                   // auto - F16 where the context fits in VRAM with it, 8-bit rows where it fits
                                   // only with them (any layout: one GPU, the layer split, tensor parallel)
     int kv_streaming = -1;        // KV streaming: 0 off, 1 on, -1 auto (the default) - on where the context does not
@@ -179,6 +186,12 @@ public:
     int64_t ring_rows() const;
     /// The positions processed so far (the next forward's pos0 when continuing)
     int64_t end() const;
+    /// --parallel N (opt-in, default 1): the conversations the engine holds. N=1: the original engine; these no-op.
+    int n_seq() const;
+    /// Drain every GPU's streams/copies before switching which conversation is bound (call between rounds, never inside one).
+    void sync_all();
+    /// Bind conversation s into the live caches/cursors (save current, apply s); no-op when N<=1 or already bound.
+    void seq_bind(int s);
 
     int vocab() const;
     /// Row r of the last forward's logits: its largest value's index (of equals the lowest - the host's argmax), found

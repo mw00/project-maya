@@ -10,7 +10,7 @@ import {api, ctxfmt, esc, fmt, isPhone, modelName, relTime} from "./lib.js";
 import {S, confirmDialog, copyText, emit, toast} from "./state.js";
 import {estimateTokens, newChat} from "./chats.js";
 import {setSide, showView} from "./sidebar.js";
-import {GLM_KV_BYTES, QWEN4MOE_KV_BYTES, confirmContext, ctxHint, ctxStopsIn, loadCtxInfo} from "./server.js";
+import {GLM_KV_BYTES, nemochonkKvPerToken, QWEN4MOE_KV_BYTES, confirmContext, ctxHint, ctxStopsIn, loadCtxInfo} from "./server.js";
 import {CtxSlider, Icon, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
 
 // the page's own state (beside S: nothing else reads it but the model menu's count).  sheet: the model sheet open
@@ -60,11 +60,11 @@ function saidDeleted(x) {
 // (m.shown: the server's own name for a model whose API id does not say it all - GLM-5.3 (744B); others: from the id)
 const shownOf = (m) => m.shown || modelName(m.model);
 const titleOf = (m) => `${shownOf(m)} ${m.quant}`;
-const DRAFTS = {auto: "auto", mtp: "MTP", dflash2: "DFlash2", dspark: "DSpark", dfly2: "DFly2", none: "off"};
+const DRAFTS = {auto: "auto", mtp: "MTP", lookup: "Lookup", "mtp+lookup": "MTP + Lookup", dflash2: "DFlash2", dspark: "DSpark", dfly2: "DFly2", none: "off"};
 const size = (b) => (b >= 1e8 ? `${fmt(b / 1e9, b < 1e10 ? 1 : 0)} GB` : null);
-// where a model computes, as its card and Details say it: Qwen4-35B-A3B's engine by its command (qwen4moeBackend), the
-// others by the setup's backend
-export const backendOf = (m) => (m.family === "qwen4moe" ? qwen4moeBackend(m.command && m.command.args)
+// where a model computes, as its card and Details say it: Qwen4-35B-A3B and NemoChonk by their command (qwen4moeBackend),
+// the others by the setup's backend
+export const backendOf = (m) => (m.family === "qwen4moe" || m.family === "nemochonk" ? qwen4moeBackend(m.command && m.command.args)
   : m.backend === "hip" ? "HIP" : m.backend === "intel" ? "Intel Arc (SYCL)" : m.backend === "metal" ? "Metal" : "CUDA");
 const setUpOn = (w) => {
   const d = w ? new Date(String(w).replace(" ", "T")) : null;
@@ -204,6 +204,7 @@ const DECS = ["reserve_gb", "cache_gb", "dspark_conf"];   // (a decimal: 0.7, 1.
 // a number field that is not a number (tp also takes "auto", Hy4-Flash's default: the server writes no flag for it)
 function badField(k, v) {
   if (k === "tp" && v === "auto") return false;
+  if (k === "reserve_gb" && reserveList(v)) return false;   // (one number, or one per GPU: 8,0)
   return (NUMS.includes(k) && !whole(v)) || (DECS.includes(k) && !decimal(v));
 }
 function toSend(d) {
@@ -278,6 +279,8 @@ async function reloadContext(n) {
 
 const whole = (v) => v === "" || v == null || /^\s*\d+\s*$/.test(String(v));
 const decimal = (v) => v === "" || v == null || /^\s*(\d+\.?\d*|\.\d+)\s*$/.test(String(v));
+// (a decimal, or one per GPU in order: --reserve-gb 8,0 on every engine that has it)
+const reserveList = (v) => v === "" || v == null || /^\s*(\d+\.?\d*|\.\d+)(\s*,\s*(\d+\.?\d*|\.\d+)){0,15}\s*$/.test(String(v));
 
 function Row({label, flag, hint, changed, children, below, warn}) {
   return html`<div class="mdl-field">
@@ -297,6 +300,10 @@ const Num = ({label, value, ph, unit, on}) => html`<span class="mdl-num">
 const Dec = ({label, value, ph, unit, on}) => html`<span class="mdl-num">
   <input class=${`input input--num${decimal(value) ? "" : " is-bad"}`} inputmode="decimal" aria-label=${label} value=${value ?? ""}
     placeholder=${ph} onInput=${(e) => on(e.target.value.replace(",", "."))}/>${unit ? html`<span>${unit}</span>` : null}</span>`;
+// (a decimal, or one per GPU: --reserve-gb "8,0" on every engine that has it)
+const GBList = ({label, value, ph, unit, on}) => html`<span class="mdl-num">
+  <input class=${`input input--num${reserveList(value) ? "" : " is-bad"}`} inputmode="decimal" aria-label=${label} value=${value ?? ""}
+    placeholder=${ph} onInput=${(e) => on(e.target.value)}/>${unit ? html`<span>${unit}</span>` : null}</span>`;
 // a drafter's confidence floor (DeepSeek's and MiniMax's --dspark-conf), shown while it drafts
 const draftConf = (d, ch, dflt) => (d.draft === "dspark" ? html`<${Row} label="Draft confidence" flag="--dspark-conf" changed=${ch("dspark_conf")}
   hint=${`A draft is checked only while the drafter's confidence in it is at least this, from 0 to 1. Lower checks more drafts. Empty: the engine's ${dflt}.`}
@@ -362,8 +369,9 @@ function fieldsOf(m, d) {
       : glm && m.backend === "hip" ? "The setup does not build GLM's image encoder for AMD GPUs (HIP) yet: this model reads text only."
       : glm ? "This model was set up without its image encoder: the setup adds it." : "This pack has no vision tower."}>
     <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`;
-  // (Qwen4-35B-A3B on the CPU: the GPUs are a setting for a build that carries their backend)
-  const gpuHint = m.family === "qwen4moe" && backendOf(m) === "CPU" ? `The GPUs a build that carries their backend will split the model across; none: the engine reads them from the config's --gpus. ${QWEN4MOE_CPU}`
+  // (Qwen4-35B-A3B / NemoChonk on the CPU: the GPUs are a setting for a build that carries their backend)
+  const gpuHint = (m.family === "qwen4moe" || m.family === "nemochonk") && backendOf(m) === "CPU"
+    ? `The GPUs a build that carries their backend will split the model across; none: the engine reads them from the config's --gpus. ${QWEN4MOE_CPU}`
     : "The engine splits the model across the GPUs picked. At least one.";
   const gpus = html`<${Row} label="GPUs" flag="gpu" changed=${ch("gpus")} hint=${gpuHint}
     below=${html`<div class="mdl-gpus">${(MS.data.gpus || []).map((g) => {
@@ -383,6 +391,7 @@ function fieldsOf(m, d) {
   if (m.family === "ik2") return ik2Fields(m, d, ch);
   if (m.family === "ling") return lingFields(m, d, s, ch, gpus);
   if (m.family === "qwen4moe") return qwen4moeFields(m, d, s, ch, gpus);
+  if (m.family === "nemochonk") return nemochonkFields(m, d, s, ch, gpus);
   if (glm) {
     const ec = AutoOr({label: "Expert cache", k: "expert_cache", d, dflt: 1200, unit: "experts", subLabel: "Experts in the first GPU's pool"});
     const pf = AutoOr({label: "Prompt chunk", k: "prefill", d, dflt: 8192, unit: "tokens", subLabel: "Tokens a prompt is read in at a time"});
@@ -493,9 +502,9 @@ function mm3Fields(m, d, s, ch, images, gpus) {
         <${Seg} label="Tensor parallel" value=${Number(d.tp)} options=${tps.map((n) => ({id: n, label: n ? String(n) : "Off"}))}
           onChange=${(v) => setDraft({tp: v})}/><//>`,
       html`<${Row} label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
-        hint="Per GPU, beyond the engine's plan: for the driver, the desktop and other programs. Empty: 1 GB, 0.3 GB with tensor parallel."
-        warn=${decimal(d.reserve_gb) ? null : "A number of GB, or empty for the default."}>
-        <${Dec} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
+        hint="One number for every GPU, or one per GPU in order (e.g. 8,0: the first GPU keeps 8 GB free, the second keeps none) - for the driver, the desktop and other programs. Empty: 1 GB, 0.3 GB with tensor parallel."
+        warn=${reserveList(d.reserve_gb) ? null : "A number of GB, or one per GPU (e.g. 8,0), or empty for the default."}>
+        <${GBList} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
       Number(d.tp) > 0 ? html`<${Row} label="Expert cache" flag="--cache-gb" changed=${ch("cache_gb")}
         hint="With tensor parallel: each GPU's expert cache, at least this. Where memory is tight the engine makes it larger. Empty: 1.5 GB."
         warn=${decimal(d.cache_gb) ? null : "A number of GB, or empty for the default."}>
@@ -642,9 +651,9 @@ function lingFields(m, d, s, ch, gpus) {
         <${Seg} label="Drafting" value=${d.draft} options=${lingDraftOptions()} onChange=${(v) => setDraft({draft: v})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,
       html`<${Row} label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
-        hint="Per GPU, beyond the engine's plan: for the driver, the desktop and other programs. Empty: the engine's own."
-        warn=${decimal(d.reserve_gb) ? null : "A number of GB, or empty for the default."}>
-        <${Dec} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
+        hint="One number for every GPU, or one per GPU in order (e.g. 8,0: the first GPU keeps 8 GB free, the second keeps none) - for the driver, the desktop and other programs. Empty: the engine's own."
+        warn=${reserveList(d.reserve_gb) ? null : "A number of GB, or one per GPU (e.g. 8,0), or empty for the default."}>
+        <${GBList} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
       html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
         hint=${`F16, the default: ${fmt((m.ling_kv_bytes || {}).f16 || 8064)} bytes a context token. 8-bit: ${fmt((m.ling_kv_bytes || {}).q8 || 4704)} bytes a token, more VRAM left to the experts; the engine has no measured choice between the two yet.`}>
         <${Seg} label="KV cache" value=${d.kv} options=${[{id: "f16", label: "F16"}, {id: "q8", label: "8-bit"}]}
@@ -685,13 +694,13 @@ export function qwen4moeDraftOptions(choices, now) {
 function qwen4moeFields(m, d, s, ch, gpus) {
   const cpu = qwen4moeBackend(m.command && m.command.args) === "CPU";
   // (owner, 4 Dec 2026: int8 / Q8_0 rows are the default cache; F16 stays the option)
-  const kb = {...QWEN4MOE_KV_BYTES, ...(m.qwen4moe_kv_bytes || {})}, kv = d.kv === "f16" ? "f16" : "q8";
+  const kb = {...QWEN4MOE_KV_BYTES, ...(m.qwen4moe_kv_bytes || {})}, kv = d.kv || "q8";
   const mtp = m.choices.draft.includes("mtp");
   const fit = ((m.qwen4moe_fit || {})[kv] || {})[String(d.context)];
   return [
     {label: "Model", rows: [
       contextRow(m, d, ch, cpu ? {host: kb.cpu} : {vram: kb[kv]}, cpu ? [] : ["kv"]),
-      html`<${Row} label="Fit" hint=${fit && fit.mode_name
+      html`<${Row} label="Fit" hint=${kv === "custom" ? "No fit estimate for the custom cache in this configuration." : fit && fit.mode_name
         ? `Here the model runs ${fit.mode_name === "unified memory" ? "in unified memory" : "in " + fit.mode_name} mode: ${fit.speed}. It is never too big to offer - where the memory does not hold it, its experts are read from the drive, slower.`
         : "The memory this PC has at the context above; a quant is never refused as too big."}/>`,
       html`<${Row} label="Drafting" flag=${"--drafting " + qwen4moeDraftFlag(d.draft)} changed=${ch("draft")}
@@ -699,17 +708,23 @@ function qwen4moeFields(m, d, s, ch, gpus) {
             : m.backend === "intel" ? "Intel GPUs decode token by token for now." : "This model file has no MTP layer: it decodes token by token.") +
           (cpu ? " The CPU backend drafts nothing yet: the choice applies once the engine runs on a GPU." : "")}>
         <${Seg} label="Drafting" value=${d.draft} options=${qwen4moeDraftOptions(m.choices, s.draft)} onChange=${(v) => setDraft({draft: v})}/><//>`,
-      html`<${Row} label="Images" hint="Coming soon: Qwen4-35B-A3B reads text only for now (its vision tower is not in the engine yet)."/>`,
-      html`<${Row} label="Answers at once" hint="Coming soon: Qwen4-35B-A3B answers one request at a time for now."/>`]},
+      html`<${Row} label="Images" flag="--mmproj" changed=${ch("images")}
+        hint=${m.choices.images ? "Reads pictures in chats using the vision projector (its tower runs in the engine on the CPU; holds 0 MiB of VRAM between pictures). Off reads text only."
+          : "This Qwen4 config was set up without its vision projector (--mmproj): the setup adds it."}>
+        <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
+      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+        hint="Up to 8. Each extra conversation keeps its own context's cache in VRAM, which the experts give up. With more than one, Auto drafting leaves drafting off: pick MTP to draft several conversations.">
+        <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,
       html`<${Row} label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
-        hint=${"Per GPU, beyond the engine's plan: for the driver, the desktop and other programs. Empty: the engine's own." + (cpu ? ` ${QWEN4MOE_CPU}` : "")}
-        warn=${decimal(d.reserve_gb) ? null : "A number of GB, or empty for the default."}>
-        <${Dec} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
+        hint=${("One number for every GPU, or one per GPU in order (e.g. 8,0: the first GPU keeps 8 GB free, the second keeps none) - for the driver, the desktop and other programs. Empty: the engine's own." + (cpu ? ` ${QWEN4MOE_CPU}` : ""))}
+        warn=${reserveList(d.reserve_gb) ? null : "A number of GB, or one per GPU (e.g. 8,0), or empty for the default."}>
+        <${GBList} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
       html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
-        hint=${cpu ? `The attention cache's format on a GPU: Q8, the default, or F16. The CPU backend keeps it in RAM at full precision (FP32, ${fmt(kb.cpu)} bytes a context token) whatever this says.`
+        hint=${s.kv === "custom" ? "Choosing Q8 or F16 replaces the custom cache options in this configuration."
+          : cpu ? `The attention cache's format on a GPU: Q8, the default, or F16. The CPU backend keeps it in RAM at full precision (FP32, ${fmt(kb.cpu)} bytes a context token) whatever this says.`
           : `Q8, the default (int8 rows): about ${fmt(kb.q8)} bytes a context token. F16: about ${fmt(kb.f16)}, the sharper cache, more VRAM taken from the experts.`}>
-        <${Seg} label="KV cache" value=${kv} options=${[{id: "q8", label: "Q8"}, {id: "f16", label: "F16"}]} onChange=${(v) => setDraft({kv: v})}/><//>`]},
+        <${Seg} label="KV cache" value=${kv} options=${m.choices.kv.map((id) => ({id, label: id === "custom" ? "Custom" : id.toUpperCase()}))} onChange=${(v) => setDraft({kv: v})}/><//>`]},
     {label: "Speed", rows: [
       html`<${Row} label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")}
         hint="The prompt tokens one pass reads at most, from 16 to 65,536: larger reads long prompts faster, a stop waits for the pass. Empty: the engine's own, 512."
@@ -722,18 +737,77 @@ function qwen4moeFields(m, d, s, ch, gpus) {
   ];
 }
 
+function nemochonkFields(m, d, s, ch, gpus) {
+  const backend = qwen4moeBackend(m.command && m.command.args), cpu = backend === "CPU";
+  const kvOptions = (m.choices.kv || ["auto", "f16", "q8"]).map((id) => ({
+    id, label: id === "custom" ? "Custom" : id === "auto" ? "Auto" : id.toUpperCase(),
+  }));
+  const mtp = m.choices.draft.includes("mtp");
+  const slots = Number(d.parallel) || 1;
+  const options = [{id: "auto", label: "Auto"}, {id: "mtp", label: "MTP"}, {id: "lookup", label: "Lookup"},
+                   {id: "mtp+lookup", label: "Both"}, {id: "none", label: "Off"}]
+    .filter(({id}) => m.choices.draft.includes(id) || id === s.draft);
+  const draftHint = {
+    auto: mtp ? "Auto uses the model’s MTP layer when available and looks for repeated text in each chat."
+              : "This model has no MTP layer. Auto can still draft from repeated text in each chat.",
+    mtp: "The model’s MTP layer proposes tokens independently for each chat.",
+    lookup: "Lookup proposes text that already appeared in the same chat. It needs no MTP layer.",
+    "mtp+lookup": "Each chat can use MTP and prompt lookup. This choice requires an MTP layer.",
+    none: "Each chat generates one token at a time without drafting.",
+  }[d.draft];
+  const withMtp = mtp && d.draft !== "none" && d.draft !== "lookup";
+  const bytes = !cpu && d.kv === "custom" ? 0 : nemochonkKvPerToken(cpu ? "cpu" : d.kv, slots, withMtp, d.context);
+  return [
+    {label: "Model", rows: [
+      contextRow(m, d, ch, cpu ? {host: bytes} : {vram: bytes}, ["kv", "parallel", "draft"]),
+      html`<${Row} label="Drafting" flag=${"--drafting " + (d.draft === "none" ? "off" : d.draft)} changed=${ch("draft")}
+        hint=${draftHint + (d.draft === "none" ? "" : " The full model checks every proposal.")}>
+        <${Seg} label="Drafting" value=${d.draft} options=${options} onChange=${(v) => setDraft({draft: v})}/><//>`,
+      html`<${Row} label="Images" flag="--mmproj" changed=${ch("images")}
+        hint=${m.choices.images ? "Reads pictures in chats using the vision projector (holds 0 MiB of VRAM between pictures). Off reads text only."
+          : "This model was set up without its vision projector (--mmproj): the setup adds it."}>
+        <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
+      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+        hint=${"Choose 1 to 8 conversations. Each has its own cache in " + (cpu ? "RAM." : "VRAM.") + " The drafting choice applies to every conversation."}
+        warn=${slots > 8 ? "Your manual setting is preserved. Reducing it here selects 8."
+          : slots > 1 && (backend === "CUDA" || backend === "HIP")
+            ? "To use NVIDIA and AMD cards together, choose 1 conversation." : null}>
+        <${Stepper} label="Answers at once" value=${slots} min=${1} max=${8} on=${(v) => setDraft({parallel: Math.min(8, v)})}/><//>`]},
+    {label: "GPUs and memory", rows: [gpus,
+      html`<${Row} label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
+        hint=${("One number for every GPU, or one per GPU in GPU order: GPU 0, GPU 1 → 2,4 (2 GB free on GPU 0, 4 GB on GPU 1). For the driver, the desktop, VR or other programs. Empty: the engine's own." + (cpu ? ` ${QWEN4MOE_CPU}` : ""))}
+        warn=${reserveList(d.reserve_gb) ? null : "A number of GB, or one per GPU in order (e.g. 2,4), or empty for the default."}>
+        <${GBList} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
+      html`<${Row} label="KV cache" flag=${d.kv === "custom" ? null : "--kv"} changed=${ch("kv")}
+        hint=${s.kv === "custom" ? "Choosing Auto, F16 or Q8 replaces all custom cache options, including the precision tail."
+          : cpu ? `The CPU always keeps its cache in RAM at full precision (FP32, ${fmt(bytes / slots)} bytes per token per conversation).`
+          : "Auto uses F16 up to 512K tokens and Q8 beyond that. Q8 leaves more GPU memory for experts."}>
+        <${Seg} label="KV cache" value=${d.kv} options=${kvOptions} onChange=${(v) => setDraft({kv: v})}/><//>`]},
+    {label: "Speed", rows: [
+      html`<${Row} label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")}
+        hint="The prompt tokens one pass reads at most, from 16 to 65,536: larger reads long prompts faster, a stop waits for the pass. Empty: the engine's own."
+        warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
+        <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
+      html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")}
+        hint=${cpu ? "The threads that compute the model. Empty: the engine picks (one a physical core)." : "The threads that compute the experts VRAM does not hold. Empty: the engine picks (one a physical core)."}
+        warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
+        <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
+  ];
+}
+
 // Hy4-flash's (maya-hy4: it stops at a flag it does not know, so only its own are offered; text only).  Its cache's VRAM a
 // context token, on each GPU of a tensor-parallel group: 13 layers keep every position (maya.py's HY4_KV_BYTES)
 // (... and in the smaller rows the engine takes by itself where these do not fit: serve/models.py's kv_small_from;
 //  at a context KV streaming takes - kv_streamed: {ram: bytes a token, win: positions in VRAM} - the line counts RAM)
-const HY4_KV_BYTES = 16640, HY4_KV_SMALL_BYTES = 9568;
+const HY4_KV_BYTES = 16640, HY4_KV_SMALL_BYTES = 9568, HY4_KV_4BIT_BYTES = 6864;
 function hy4Fields(m, d, s, ch, images, gpus) {
   const mtp = m.choices.draft.includes("mtp"), dfly = m.choices.draft.includes("dfly2");
   const tpIds = [...new Set(["auto", 0].concat([s.tp, d.tp].filter((t) => t !== "auto" && t != null).map(Number)))];
+  const kvSmall = d.kv === "q8" || (m.kv_small_from && Number(d.context) >= m.kv_small_from);
+  const kvBytes = d.kv === "nvfp4" || d.kv === "rq4" ? HY4_KV_4BIT_BYTES : kvSmall ? HY4_KV_SMALL_BYTES : HY4_KV_BYTES;
   return [
     {label: "Model", rows: [
-      contextRow(m, d, ch, (m.kv_streamed || {})[String(d.context)] ||
-        {vram: d.kv === "q8" || (m.kv_small_from && Number(d.context) >= m.kv_small_from) ? HY4_KV_SMALL_BYTES : HY4_KV_BYTES}, ["kv"], null,
+      contextRow(m, d, ch, (m.kv_streamed || {})[String(d.context)] || {vram: kvBytes}, ["kv"], null,
         m.context_more ? "A larger context needs more VRAM than this model's GPUs have." : null),
       html`<${Row} label="Drafting" flag=${d.draft === "auto" ? "--drafting auto" : d.draft === "dfly2" ? "--dfly2" : "--mtp"} changed=${ch("draft")}
         hint=${mtp || dfly ? (mtp ? "The model's own MTP block drafts a few tokens for the model to check: the same answers, about twice as fast on code. " : "") +
@@ -743,7 +817,10 @@ function hy4Fields(m, d, s, ch, images, gpus) {
         <${Seg} label="Drafting" value=${d.draft} options=${[...(mtp || dfly ? [{id: "auto", label: "Auto"}] : []), ...(mtp ? [{id: "mtp", label: "MTP"}] : []), ...(dfly ? [{id: "dfly2", label: "DFly2"}] : []), {id: "none", label: "Off"}]}
           onChange=${(v) => setDraft({draft: v})}/><//>`,
       images,
-      html`<${Row} label="Answers at once" hint="Coming soon: Hy4-Flash answers one request at a time for now."/>`]},
+      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+        hint="Up to 8 conversations at once in one engine: each keeps its own context's caches (in VRAM; with KV streaming on, the streamed layers in RAM as for one conversation) and its own answers' state, and each answer is decoded a step at a time in turn. The engine plans for all of them at every start, so a larger N leaves the routed experts less VRAM. Not with --gpu-fetch, --tp above 1, --snap-every, --kv-spill or HY4_KV_GROW."
+        warn=${d.parallel > 1 && d.context * d.parallel > 1048576 ? `${d.parallel} conversations of ${ctxfmt(d.context)} each: a smaller context leaves the experts more VRAM.` : null}>
+        <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,
       html`<${Row} label="Tensor parallel" flag="--tp" changed=${ch("tp")}
         hint="Auto: every layer shared by the largest group of equal GPUs, the fastest GPU holding the head and the drafts; where no group fits, the layers split across the GPUs. Off always splits the layers."
@@ -751,12 +828,12 @@ function hy4Fields(m, d, s, ch, images, gpus) {
         <${Seg} label="Tensor parallel" value=${d.tp} options=${tpIds.map((t) => ({id: t, label: t === "auto" ? "Auto" : t ? String(t) : "Off"}))}
           onChange=${(v) => setDraft({tp: v})}/><//>`,
       html`<${Row} label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
-        hint="Per GPU, beyond the engine's plan: for the driver, the desktop and other programs. Empty: the engine's own."
-        warn=${decimal(d.reserve_gb) ? null : "A number of GB, or empty for the default."}>
-        <${Dec} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
+        hint="One number for every GPU, or one per GPU in order (e.g. 8,0: the first GPU keeps 8 GB free, the second keeps none) - for the driver, the desktop and other programs. Empty: the engine's own."
+        warn=${reserveList(d.reserve_gb) ? null : "A number of GB, or one per GPU (e.g. 8,0), or empty for the default."}>
+        <${GBList} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
       html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
-        hint="Auto, the default: F16 rows where the context fits with them, 8-bit rows only where it needs them. 8-bit: the smaller rows at every context - on a small card they leave room for the DFly2 drafter (the setup's --fast-drafting on): faster drafting, slightly different wording than the default.">
-        <${Seg} label="KV cache" value=${d.kv} options=${[{id: "auto", label: "Auto"}, ...(d.kv === "f16" || s.kv === "f16" ? [{id: "f16", label: "F16"}] : []), {id: "q8", label: "8-bit"}]}
+        hint="Auto, the default: F16 rows where the context fits with them, 8-bit rows only where it needs them. 8-bit: the smaller rows at every context - on a small card they leave room for the DFly2 drafter (the setup's --fast-drafting on): faster drafting, slightly different wording than the default. NVFP4 / RQ4: 4-bit latent rows (400 bytes a row, opt-in; slightly different wording than F16/Q8).">
+        <${Seg} label="KV cache" value=${d.kv} options=${[{id: "auto", label: "Auto"}, ...(d.kv === "f16" || s.kv === "f16" ? [{id: "f16", label: "F16"}] : []), {id: "q8", label: "8-bit"}, {id: "nvfp4", label: "NVFP4"}, {id: "rq4", label: "RQ4"}]}
           onChange=${(v) => setDraft({kv: v})}/><//>`]},
     {label: "Speed", rows: [
       html`<${Row} label="Prompt chunk" flag="--chunk" changed=${ch("prefill_chunk")}
@@ -1184,8 +1261,8 @@ const qwen4moeRow = (c) => c.family === "qwen4moe";
 // DeepSeek-V4.1-Flash-1214's rows (the catalog's section "deepseek-1214"): a heading of their own, Maya's Maya-XS
 // first (recommended), then unsloth's GGUFs - each with Maya's n-gram tables, drafter and vision tower
 const ds1214Row = (c) => c.section === "deepseek-1214";
-export const DS1214_DOWNLOADS = "The newer DeepSeek checkpoint. Maya's own Maya-XS first; unsloth's GGUFs below it, " +
-  "each with Maya's n-gram tables, drafter and vision tower.";
+export const DS1214_DOWNLOADS = "The newer DeepSeek checkpoint. Maya's own Maya-XS, Maya-S and Maya-M first; unsloth's GGUFs and LibertAIDAI's EXL3 quants below them, " +
+  "with Maya's n-gram tables, drafter and vision tower (GGUFs) or DeepSeek's 1214 Engram tables (EXL3).";
 export const DS1214_DOWNLOADS_SOON = "The newer DeepSeek checkpoint in unsloth's GGUFs, each with Maya's n-gram tables, " +
   "drafter and vision tower. Maya's own Maya-XS appears here, recommended, once it is published.";
 export const QWEN4MOE_DOWNLOADS = "FITQ and GGUF quants (including unsloth's and ISTA-DASLab's): the " +
@@ -1230,7 +1307,7 @@ function Card({m}) {
   const loading = r && r.why === "switch" && r.file === m.file;
   // (Qwen4-35B-A3B on the CPU: no GPU computes it - its GPUs are kept for later)
   const chips = [["Context", ctxfmt(s.context)], ["Draft", DRAFTS[s.draft] || s.draft],
-                 ["GPUs", m.family === "qwen4moe" && backendOf(m) === "CPU" ? "none (CPU)" : s.gpus.join(", ") || "–"],
+                 ["GPUs", (m.family === "qwen4moe" || m.family === "nemochonk") && backendOf(m) === "CPU" ? "none (CPU)" : s.gpus.join(", ") || "–"],
                  ["Images", s.images ? "on" : m.choices.text_only || m.family === "ling" || m.family === "qwen4moe" ? "text only" : "off"], ...(s.parallel > 1 ? [["At once", String(s.parallel)]] : [])];
   const about = [backendOf(m), size(m.size), setUpOn(m.written)].filter(Boolean).join(" · ");
   const why = deleteBlock(m);

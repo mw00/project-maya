@@ -60,12 +60,15 @@
 #include "q4_dev_tiers.h"
 #include "q4_model.h"
 #include "q4_quant.h"
+#include "q4t_tiny_fitq.h"
 
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -560,6 +563,160 @@ void test_auto_select_devices() {
     std::printf("auto_select: ok\n");
 }
 
+// Regression (#1869): FITQ batched prefill (`pf`) stays active when drive-tier experts are present, produces
+// bit-exact prompt + decode rows vs all-in-VRAM, and keeps expert-profile pick counts single-counted.
+void test_fitq_drive_prefill() {
+    {  // Predicate checks: FITQ keeps batched prefill with has_drive=true; GGUF keeps !has_drive guard.
+        const uint8_t * dummy_tab[1] = {nullptr};
+        uint8_t         dummy_byte   = 0;
+        q4_wdesc        fitq_tab{};
+        fitq_tab.type    = q4::T_FITQ;
+        fitq_tab.experts = dummy_tab;
+        q4_wdesc gguf_contig{};
+        gguf_contig.type = q4::T_Q8_0;
+        gguf_contig.data = &dummy_byte;
+        q4_wdesc gguf_tab{};
+        gguf_tab.type    = q4::T_Q8_0;
+        gguf_tab.experts = dummy_tab;
+
+        CHECK(q4_dev_forward_moe_batched(12, true, true, fitq_tab),
+              "fitq drive pf: FITQ with tables + has_drive must stay batched");
+        CHECK(q4_dev_forward_moe_batched(12, true, false, fitq_tab),
+              "fitq drive pf: FITQ with tables + !has_drive must stay batched");
+        CHECK(!q4_dev_forward_moe_batched(8, true, true, fitq_tab),
+              "fitq drive pf: T <= 8 must not take batched prefill");
+        CHECK(!q4_dev_forward_moe_batched(12, false, true, fitq_tab),
+              "fitq drive pf: prefill=false must not take batched prefill");
+        CHECK(q4_dev_forward_moe_batched(12, true, false, gguf_contig),
+              "fitq drive pf: contiguous GGUF without drive must stay batched");
+        CHECK(!q4_dev_forward_moe_batched(12, true, true, gguf_contig),
+              "fitq drive pf: contiguous GGUF with has_drive must keep guard");
+        CHECK(!q4_dev_forward_moe_batched(12, true, false, gguf_tab),
+              "fitq drive pf: GGUF with tables stays per-slot");
+        CHECK(!q4_dev_forward_moe_batched(12, true, true, gguf_tab),
+              "fitq drive pf: GGUF with tables + drive stays per-slot");
+    }
+
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::path("/tmp") / ("q4tiers-fitq-" + std::to_string((long) getpid()));
+    const std::string prof = "/tmp/q4tiers-fitq-prof-" + std::to_string((long) getpid()) + ".txt";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    std::remove(prof.c_str());
+
+    q4t::tiny_fitq_opts fo;
+    fo.n_layers = 2;
+    fo.n_expert = 8;
+    fo.n_used   = 2;
+    fo.idx_dim  = 32;  // multiple of 32 for Q8_0 KV
+    fo.mtp      = false;
+    const std::string mdir = q4t::make_tiny_fitq(dir, fo);
+    std::unique_ptr<q4::model> m;
+    try {
+        m = q4::model::load(mdir);
+    } catch (const std::exception & e) {
+        CHECK(false, "fitq drive pf: load failed: %s", e.what());
+        fs::remove_all(dir, ec);
+        return;
+    }
+
+    const int64_t              V = m->hp().n_vocab;
+    const std::vector<int32_t> p = tokens(12, (uint32_t) V, 17);
+    const int                  n_dec = 1;
+    auto make_pf = [&]() {
+        q4::gpu_backend_options go;
+        go.n_ctx      = 512;
+        go.n_seq_max  = 2;
+        go.n_ubatch   = 64;
+        go.kv_type    = "q8";
+        go.prefill    = 1;
+        go.repeatable = false;
+        return q4::make_gpu_backend(*m, go);
+    };
+
+    auto sum_profile = [&](const std::string & path) -> std::vector<uint64_t> {
+        std::vector<uint64_t> sums((size_t) fo.n_layers, 0);
+        std::ifstream f(path);
+        std::string tag;
+        uint64_t np = 0, ne = 0;
+        if (!(f >> tag >> np >> ne) || tag != "q4-expert-profile") {
+            return {};
+        }
+        uint32_t il = 0, ex = 0;
+        uint64_t cnt = 0;
+        while (f >> il >> ex >> cnt) {
+            if (il < sums.size()) {
+                sums[il] += cnt;
+            }
+        }
+        return sums;
+    };
+
+    env_clear();
+    run_out ref;
+    try {
+        auto b = make_pf();
+        CHECK(b->info().experts_ram == 0 && b->info().experts_vram == b->info().experts_total,
+              "fitq drive pf: ref must hold every expert in VRAM");
+        ref = run(*b, p, n_dec, V);
+    } catch (const std::exception & e) {
+        CHECK(false, "fitq drive pf: ref failed: %s", e.what());
+        fs::remove_all(dir, ec);
+        return;
+    }
+
+    struct fcfg {
+        const char * name;
+        const char * vram;
+        const char * ram;
+        const char * kv_ram;
+        bool         expect_ram;
+    };
+    const fcfg cases[] = {
+        {"mixed VRAM+RAM+drive + KV in RAM", "25", "50", "1", true},
+        {"all on drive", "0", "0", nullptr, false},
+    };
+    const uint64_t expect_picks = (uint64_t) (p.size() + (size_t) n_dec) * (uint64_t) fo.n_used;
+    for (const fcfg & c : cases) {
+        env_clear();
+        std::remove(prof.c_str());
+        setenv("MAYA_Q4_GPU_EXPERTS_VRAM", c.vram, 1);
+        setenv("MAYA_Q4_GPU_EXPERTS_RAM", c.ram, 1);
+        if (c.kv_ram) {
+            setenv("MAYA_Q4_GPU_KV_RAM", c.kv_ram, 1);
+        }
+        setenv("MAYA_Q4_EXPERT_PROFILE_OUT", prof.c_str(), 1);
+        try {
+            auto                     b  = make_pf();
+            const run_out            o  = run(*b, p, n_dec, V);
+            const q4::backend_info & bi = b->info();
+            const q4::backend_counters bc = b->counters();
+            CHECK(o.rows == ref.rows && o.toks == ref.toks,
+                  "fitq drive pf (%s): rows differ from all-in-VRAM (rel %.3e)", c.name, rel(o.rows, ref.rows));
+            CHECK(bi.experts_vram + bi.experts_ram < bi.experts_total && bc.expert_lookups > 0 &&
+                      bi.description.find("drive") != std::string::npos,
+                  "fitq drive pf (%s): drive tier not exercised", c.name);
+            CHECK(c.expect_ram ? (bi.experts_ram > 0) : (bi.experts_ram == 0),
+                  "fitq drive pf (%s): unexpected RAM expert count %llu", c.name, (unsigned long long) bi.experts_ram);
+            b.reset();
+            const std::vector<uint64_t> sums = sum_profile(prof);
+            CHECK(sums.size() == (size_t) fo.n_layers, "fitq drive pf (%s): missing profile", c.name);
+            for (size_t il = 0; il < sums.size(); ++il) {
+                CHECK(sums[il] == expect_picks,
+                      "fitq drive pf (%s): layer %zu picks %llu != %llu (double/missed count)",
+                      c.name, il, (unsigned long long) sums[il], (unsigned long long) expect_picks);
+            }
+        } catch (const std::exception & e) {
+            CHECK(false, "fitq drive pf (%s): %s", c.name, e.what());
+        }
+    }
+
+    env_clear();
+    std::remove(prof.c_str());
+    fs::remove_all(dir, ec);
+    std::printf("fitq drive prefill: ok\n");
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -569,6 +726,7 @@ int main(int argc, char ** argv) {
     test_auto_select_devices();
     test_kv_place();
     test_ring_short();
+    test_fitq_drive_prefill();
     if (argc > 1) {  // the models named; Q4T_QUICK=1: Q8_0 KV and its combined setting only (the sanitizer runs)
         const bool quick = std::getenv("Q4T_QUICK") != nullptr;
         for (int i = 1; i < argc; ++i) {

@@ -16,20 +16,21 @@ It first asks which model to set up:
   you already have;
 - **GLM-5.3 (744B)** - Maya's own Maya-XS GGUF (`--model glm-5.3-maya-xs`) or unsloth's UD-IQ2_M GGUF (`--model GLM-5.3-UD-IQ2_M`), on the same engine; [its page](GLM53.md);
 - **GLM-5.3-Flash** - Project Maya's GGUF quants (or turboderp's EXL3 quants), from one GPU up; the steps below;
-- **DeepSeek-V4.1-Flash-1017** - [LibertAIDAI's EXL3 quant at 2.9 bits](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw)
-  (211 GB) or [at 3.5 bits](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw) (258 GB, about
-  280 GB of VRAM and RAM; `--ds4-quant exl3-3.5`, its own folder; a second quant hard-links the Engram tables from the
-  first instead of downloading them), or [turboderp's at 2.25 bits](https://huggingface.co/turboderp/DeepSeek-V4.1-Flash-1017-exl3/tree/2.25bpw)
+- **DeepSeek-V4.1-Flash-1214 / 1017** - [LibertAIDAI's 1214 EXL3 quant at 2.9 bits](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw)
+  (211 GB; `--model deepseek-1214-exl3-2.9bpw` or `--ds4-quant 1214-exl3`) or [at 3.5 bits](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-3.5bpw) (258 GB, about
+  280 GB of VRAM and RAM; `--model deepseek-1214-exl3-3.5bpw` or `--ds4-quant 1214-exl3-3.5`, its own folder; a second 1214 EXL3 quant hard-links the 1214 Engram tables from the
+  first instead of downloading them), and its two Engram tables from [DeepSeek's 1214 repo](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)
+  (203 GB) — or, for 1017, [turboderp's at 2.25 bits](https://huggingface.co/turboderp/DeepSeek-V4.1-Flash-1017-exl3/tree/2.25bpw)
   (159 GB, about 160 GB of VRAM and RAM; `--ds4-quant exl3-2.25`; its vision tower is DeepSeek's own BF16 one,
-  the 0.97 GB a GGUF install shares) and its two Engram tables from [DeepSeek's repo](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)
-  (203 GB), on its own engine (`build/maya-ds4`): Linux, NVIDIA V100 or newer (pictures: RTX 30 / A100 or newer), and AMD. It is fast with about 230 GB
+  the 0.97 GB a GGUF install shares) with [1017's Engram tables](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017),
+  on its own engine (`build/maya-ds4`): Linux, NVIDIA V100 or newer (pictures: RTX 30 / A100 or newer), and AMD. It is fast with about 230 GB
   of VRAM and RAM together; with less, the setup warns and the engine reads the experts that do not fit from the
   model's files on the SSD (`--mmap-experts auto`), much slower - one RTX 3090 with 64 GB of RAM: prompts about 50
   tokens/s, answers 4-5 tokens/s (faster with `--dspark none`). The same steps with these differences: the
   contexts are 32K-1M (256K recommended where the PC's VRAM + RAM hold the model's files, else 64K; 512K and 1M
   take VRAM from the expert cache, and a prompt that long reads
   slowly - the indexer's work grows with the square of its length); step 5 shows both
-  sources and checks every file against its pinned size (and, once downloaded, its sha256: `tools/ds4/download.json`, `download-3.5bpw.json`, `download-2.25bpw.json`);
+  sources and checks every file against its pinned size (and, once downloaded, its sha256: `tools/ds4/download-1214-2.9bpw.json`, `download-1214-3.5bpw.json`, `download-2.25bpw.json`);
   `--model-dir DIR` uses files you already have; the pack is `DIR/maya-ds4/` (`tools/ds4/pack.py`, about a minute);
   pictures need nothing more - the model's own vision tower runs in the engine; the config is `maya-ds4.json`, with
   tensor parallel across pairs of equal GPUs (`--tp 2`). The engine balances its own layer split; `./maya.sh --calibrate`
@@ -38,12 +39,14 @@ It first asks which model to set up:
   config's own `--tp`'s speed; a setting the engine does not start with is left out (`tools/calibrate_ds4_tp.py`; the
   result goes into `maya-ds4.json` and a setup again keeps it).
 
-  Or from [unsloth's GGUFs](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) (`--ds4-quant`; the setup asks):
-  **UD-Q8_K_XL** (508 GB, the default: dense weights BF16, routed experts MXFP4, the Engram tables FP8 - DeepSeek's own
-  formats); its **UD-Q4_K_XL** (501 GB: dense weights Q8_0, less VRAM) is no longer in the setup's list - `--ds4-quant
-  gguf-q4` and an install of it work as before. The same engine reads them in place (the pack is
-  `tools/ds4/pack_gguf.py`'s), from NVIDIA Volta (V100) on: the most-used experts in VRAM, the others read from the
-  GGUF through the OS page cache - from RAM where they fit, from the SSD otherwise - so it runs whatever the memory
+  Or from Maya's own GGUF quants (1214: `deepseek-1214-maya-xs`, `deepseek-1214-maya-s`, `deepseek-1214-maya-m`; 1017: `deepseek-maya-s`,
+  `deepseek-maya-xs`) or unsloth's 1214 GGUFs (`deepseek-1214-ud-*`). Third-party 1017 GGUFs (unsloth's 1017 UD GGUFs
+  and orcarouter's abliterated Mix-128G / Mix-256G) are no longer listed in the setup picker or the Models page, though
+  they still work when added by name (`--ds4-quant`) or by hand, and existing installs keep working. The same engine
+  reads GGUFs in place (the pack is
+  `tools/ds4/pack_gguf.py`'s), from NVIDIA Volta (V100) on, AMD, and Intel Arc (experimental, `deepseek-1214-maya-xs`
+  and `deepseek-1214-maya-s`): the most-used experts in VRAM, the others read from
+  the GGUF through the OS page cache - from RAM where they fit, from the SSD otherwise - so it runs whatever the memory
   (more VRAM and RAM is faster; keep the files on an NVMe SSD; `--mmap-experts off` copies as many of them into RAM as
   fit instead, on huge pages split across the CPU sockets' memory - measured no faster than the page cache). Prompts
   go through in chunks of 8192 tokens, also where tensor parallel falls back to one GPU per layer group (the engine's
@@ -51,7 +54,7 @@ It first asks which model to set up:
   shapes do not split in warns loudly and names the ways out, `MAYA_DS4_TP_ERROR=1` makes it stop at start instead) - before
   v1.1.17 those ran every prompt in windows of 16 tokens,
   an order of magnitude slower on long prompts (a community measurement, 7x RTX 3090, Maya-S read in place: 32K tokens
-  99 tokens/s in windows, 1010 in chunks). The GGUFs have no DSpark drafter and no vision tower.
+  99 tokens/s in windows, 1010 in chunks).
 
   To add an existing three-block, single-pass DeepSeek-V4.1-Flash DSpark GGUF (F32/BF16/MXFP4) to a manual pack:
 
@@ -76,18 +79,6 @@ It first asks which model to set up:
   where the GPUs make whole groups, KV streaming on, MiniMax's sampling (temperature 1.0, top-p 0.95) and thinking level
   Auto; then the DSpark drafter is measured on this PC (`--drafting` chooses without measuring), as DeepSeek's. Its
   settings: [SETTINGS.md](SETTINGS.md#minimax-m31-flash).
-
-  Or orcarouter's [abliterated model](https://huggingface.co/orcarouter/DeepSeek-V4.1-Flash-1017-abliterated-GGUF)
-  (DeepSeek-V4.1-Flash-1017 with its refusal direction taken out of the weights), in two versions:
-  **Mix-128G** (`--ds4-quant abliterated-128g`; experts ~1.6 bits, ~114 GB of VRAM + RAM) and **Mix-256G**
-  (`--ds4-quant abliterated-256g`; experts 2.5-4.25 bits by layer - IQ2_S / IQ3_XXS / IQ3_S / MXFP4 - ~236 GB of
-  VRAM + RAM), in `<models>/DeepSeek-V4.1-Flash-1017-abliterated-GGUF/<version>`; `--ds4-quant abliterated` picks the
-  one your PC holds. Their n-gram table (shard 2, not abliterated) is not downloaded: both read Maya's Q6_K tables
-  (161 GB, in `Engram-Q6_K` beside them - linked from a Maya DeepSeek quant on the same drive, else downloaded once).
-  Its repo is gated: accept its terms on Hugging Face, then set `HF_TOKEN` or run `hf auth login` - the download
-  sends that token (curl reads it from a file only you can read). It is served as `deepseek-v4.1-flash-abliterated`,
-  with DeepSeek's DSpark drafter and vision tower as for unsloth's GGUFs (the drafter only proposes tokens - the model
-  checks each one).
 - **Hy4-Flash** (`--model hy4-flash-maya-xs`, or `--hy4-quant maya-xs`) - Project Maya's own GGUF quant of Tencent's
   Hy4-flash, [Hy4-Flash · Maya-XS](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF) (the model file 44.8 GB
   and one n-gram table of 63.4 GB that every size shares: about 110 GB of disk; Maya-M, 68.4 GB, and Maya-L, 89.5 GB, for PCs with more
@@ -196,6 +187,7 @@ WorkingDirectory=/path/to/maya
 ExecStart=/path/to/maya/maya.sh --config /path/to/maya/maya-<model>.json
 Restart=on-failure
 RestartSec=30
+KillMode=mixed
 TimeoutStartSec=3600
 TimeoutStopSec=600
 
@@ -203,6 +195,10 @@ TimeoutStopSec=600
 WantedBy=multi-user.target
 ```
 
+- **Clean shutdown (`KillMode=mixed`).** systemd's default `KillMode=control-group` sends `SIGTERM` to every process in
+  the unit at once, which ends the engine directly before `maya.py` can send `QUIT` and skips saving parked
+  conversations (`.ncslots` / slot files). `KillMode=mixed` signals `maya.py` first so the engine flushes parked
+  sessions cleanly before exit.
 - **Time to start and stop.** A big model at a long context takes a long time to load (the engine pins its expert tier
   in RAM and warms its caches), and the more context you give it (1M tokens, say), the longer. systemd ends a unit that
   is not up inside `TimeoutStartSec` and starts it again, which then loads again, for ever. Set it well above the
@@ -232,7 +228,7 @@ WantedBy=multi-user.target
 | `--download-model` | download the model without asking (the commands and size are still printed) |
 | `--model NAME` | which model and files, without asking. Maya's quants by their setup id - the model first, then the tier (XS, S, M, L by the experts' bits): `glm-maya-s`, `glm-maya-s24`, `glm-maya-m`, `glm-maya-m-derisked`, `glm-maya-l`, `deepseek-maya-xs`, `deepseek-maya-s`, `deepseek-maya-m`, `minimax-maya-xs`, `minimax-maya-s`, `hy4-flash-maya-xs`, `hy4-flash-maya-m`, `hy4-flash-maya-l`, `ling-3.2-air-maya-s`, `ling-3.2-air-maya-m`, `ling-3.2-air-maya-l`, `inkling-2-mini`, `inkling-2-small`, `inkling-2-small-iq1_s-mix`, `qwen4-fitq-4.0bpw`, `qwen4-ud-q4_k_xl` (or the full name, e.g. `MiniMax-M3.1-Flash-Maya-XS`). Or a model, its files asked: `DeepSeek-V4.1-Flash-1017`, `MiniMax-M3.1-Flash`, `Qwen4-35B-A3B`. The names used before still work: `Maya-S-v2-IQ2_XXS` (GLM-5.3-Flash · Maya-S), `Maya-S24`, `Maya-M`, `Maya-M-Derisked`, `Maya-L`, and `EXL3-3.05bpw` / `EXL3-4.05bpw` / `EXL3-sc_4.10bpw` - turboderp's EXL3 quant of GLM-5.3-Flash at 3.05 or 4.05 bits per weight, or the self-calibrated one at 4.10 with 8-bit attention and shared experts ([3.05bpw](https://huggingface.co/turboderp/GLM-5.3-Flash-exl3/tree/3.05bpw), 125.3 GB; [4.05bpw](https://huggingface.co/turboderp/GLM-5.3-Flash-exl3/tree/4.05bpw), 165.2 GB; [sc_4.10bpw](https://huggingface.co/turboderp/GLM-5.3-Flash-exl3/tree/sc_4.10bpw), 167.8 GB; all with the MTP block) that the engine reads in place from its safetensors: NVIDIA from V100, and AMD; none measured against the FP8 model (`EXL3-sc_4.10bpw` is not in the setup's list: named by hand, or set up before, it works as before) |
 | `--model-dir DIR` | use DeepSeek-V4.1-Flash-1017's files you already have: the folder with a GGUF's shards, or with the EXL3 quant's files and the Engram shards `model-00047-of-00048.safetensors` / `model-00048-of-00048.safetensors` of DeepSeek's repo (it must be writable: the pack goes inside it). Or an EXL3 folder of GLM-5.3-Flash or MiniMax-M3.1-Flash at any bit rate that is not one of the listed downloads (turboderp's other branches, Mia-AiLab's other bit rates): the setup reads the folder's own `config.json` and `model.safetensors.index.json`, checks each file whole by its header, never offers the listed downloads for it, writes a config named after the folder (`maya-<folder>.json`) and uses the folder's own sampling (`generation_config.json`) and chat template (`chat_template.jinja`) - GLM's / MiniMax's where the folder has none. MiniMax: `--model MiniMax-M3.1-Flash --model-dir DIR` is the same |
-| `--ds4-quant Q` | DeepSeek-V4.1-Flash-1017's files: `maya-s`, `maya-xs` (Maya's quants, the same as `--model deepseek-maya-s` / `deepseek-maya-xs`; Maya-S the default), `gguf-q8` (unsloth's UD-Q8_K_XL GGUF), `gguf-q4` (its UD-Q4_K_XL: dense weights Q8_0; not in the setup's list, named by hand), `exl3` (LibertAIDAI's EXL3 quant at 2.9 bits), `exl3-3.5` (its 3.5-bit quant: closer to the original, about 280 GB of VRAM and RAM), `exl3-2.25` (turboderp's EXL3 quant at 2.25 bits: the smallest, about 160 GB of VRAM and RAM), `abliterated-128g` / `abliterated-256g` (orcarouter's abliterated model as its Mix-128G / Mix-256G GGUF, with Maya's Q6_K n-gram tables; `abliterated`: the one this PC holds; a gated repo: `HF_TOKEN` or `hf auth login`); the EXL3 quants need NVIDIA V100 or newer (pictures: RTX 30 / A100 or newer) and are offered only there, and on AMD (as GLM's EXL3 quants there; [docs/EXL3_HIP.md](EXL3_HIP.md)) |
+| `--ds4-quant Q` | DeepSeek-V4.1-Flash-1017's files: `maya-s`, `maya-xs` (Maya's quants, the same as `--model deepseek-maya-s` / `deepseek-maya-xs`; Maya-S the default), `exl3-2.25` (turboderp's EXL3 quant at 2.25 bits: the smallest, about 160 GB of VRAM and RAM). For DeepSeek-V4.1-Flash-1214: `1214-maya-xs` (recommended), `1214-maya-s`, `1214-maya-m`, `1214-gguf-q4`, `1214-gguf-q8`, `1214-exl3` (LibertAIDAI's 1214 EXL3 quant at 2.9 bits, ~230 GB of VRAM and RAM), or `1214-exl3-3.5` (LibertAIDAI's 1214 EXL3 quant at 3.5 bits, ~280 GB of VRAM and RAM) (also `--model deepseek-1214-maya-xs` / `-maya-s` / `-maya-m` / `deepseek-1214-ud-*` / `deepseek-1214-exl3-2.9bpw` / `deepseek-1214-exl3-3.5bpw`); the EXL3 quants need NVIDIA V100 or newer (pictures: RTX 30 / A100 or newer) and are offered only there, and on AMD (as GLM's EXL3 quants there; [docs/EXL3_HIP.md](EXL3_HIP.md)). Third-party 1017 GGUFs, LibertAIDAI's 1017 EXL3 quants (`exl3`, `exl3-3.5`), and unsloth's low- and 3-bit 1214 GGUFs (`UD-IQ1_S` .. `UD-Q3_K_XL`) are no longer listed in the picker, though they still work when named explicitly or in existing installs |
 | `--mm3-quant Q` | MiniMax-M3.1-Flash's files: `exl3` (Mia-AiLab's EXL3 quant at 3.5 bits, NVIDIA), `maya-xs` or `maya-s` (Maya's GGUF quants, the same as `--model minimax-maya-xs` / `minimax-maya-s`; `gguf-xs` / `gguf-s` before) |
 | `--hy4-quant Q` | Hy4-Flash's files: `maya-xs`, `maya-s`, `maya-m`, `maya-l` (Maya's GGUF quants, the same as `--model hy4-flash-maya-xs` ...). With `--model-dir DIR`: the folder with files you already have, checked by size and sha256 |
 | `--no-vision` | text only: no image encoder (DeepSeek, MiniMax: their vision tower off; Qwen-3.8-Flash-Next: no mmproj download) |

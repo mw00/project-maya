@@ -940,15 +940,22 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
                        token_safe(engine_version()).c_str(), token_safe(opt.arch).c_str(),
                        (long long) context_of(be, opt), token_safe(opt.kv).c_str(), std::max(1, bi.n_threads),
                        token_safe(bi.name).c_str()));
-    const bool        par_no_draft = opt.parallel > 1;
-    const std::string spec_str     = par_no_draft ? std::string("none") : token_safe(opt.spec);
-    const bool        mtp_on       = !par_no_draft && opt.mtp;
-    const bool        lookup_on    = !par_no_draft && opt.draft.lookup;
+    const bool mtp_on    = opt.parallel > 1 ? opt.draft.mtp && bi.mtp : opt.mtp;
+    const bool lookup_on = opt.draft.lookup;
+    const std::string spec_str = opt.parallel <= 1 ? token_safe(opt.spec) :
+                                 mtp_on || lookup_on ? draft_choice_name(mtp_on, lookup_on) : "none";
     std::string l = strf("INFO experts=%llu expert_slots=%llu ram_slots=%llu vision=%s spec=%s mtp=%d lookup=%d "
                          "logit_bias=1 starts=1 think_soft=1",
                          (unsigned long long) bi.experts_total, (unsigned long long) bi.experts_vram,
                          (unsigned long long) bi.experts_ram, opt.vision_proj ? "qwen4moe" : "none",
                          spec_str.c_str(), mtp_on ? 1 : 0, lookup_on ? 1 : 0);
+    if (bi.gpus > 0) {
+        constexpr double k_gib = (double) (1ull << 30);
+        l += strf(" gpus=%d vram_slots=%llu vram_gb=%s ram_gb=%s disk_gb=%s", bi.gpus,
+                  (unsigned long long) bi.experts_vram, num((double) bi.experts_vram_bytes / k_gib, 2).c_str(),
+                  num((double) bi.experts_ram_bytes / k_gib, 2).c_str(),
+                  num((double) bi.experts_file_bytes / k_gib, 2).c_str());
+    }
     if (opt.vision_proj) {
         // what the server needs to write a picture's tokens and its pixels' size (3.3, serve/qwen4moe_vision.py)
         l += strf(" vision_patch=%d vision_merge=%d vision_min_pixels=%d vision_max_pixels=%d", opt.vision_patch,
@@ -1360,7 +1367,7 @@ struct serve_session::impl {
         int64_t n = 0, n_gen = 0, reused = 0, read = 0, off = 0;  // prompt length, written, reused, read, read here
         double  prompt_ms = 0.0, decode_ms = 0.0;
         clk::time_point  t0, t_dec;
-        backend_counters c0;
+        backend_counters c0, c0_dec;
         std::string      finish   = "cancel";
         std::string      err;
         halt             stopped_by = halt::none;
@@ -1373,6 +1380,10 @@ struct serve_session::impl {
         bool             cvec_on = false, ablate_on = false;  // its request's steering (the single path's rule)
         int32_t          pending = -1;      // the token written, not yet appended (the batched step)
         bool             fresh   = false;   // logits holds the row to pick from
+        std::vector<int32_t> live;           // decoder's view of the sequence, including provisional inputs
+        bool                 soft_close = false;
+        int32_t              think_prev = -1;
+        std::unique_ptr<spec_decoder> dec;
         uint64_t         used    = 0;       // when this slot was last used
     };
     int                                 n_par = 1;  // conversations at once (1: the path above)
@@ -1556,6 +1567,45 @@ struct serve_session::impl {
                " kv_cap=" + num(kv_cap_mib(be, opt), 3);
     }
 
+    // STAT's GPU expert-tier keys (PROTOCOL.md 10.3, serve/web/monitor.js TIER_SETS.qwen4moe): hit rate, RAM/file
+    // fetches and promotions per token, tier counts and GiB. Empty on the CPU backend.
+    std::string tier_stat(const backend_counters & c0_dec, int64_t n_gen) const {
+        const backend_info & bi = be.info();
+        if (bi.gpus <= 0) {
+            return {};
+        }
+        constexpr double       k_gib = (double) (1ull << 30);
+        const backend_counters c     = be.counters();
+        const uint64_t         dh    = c.vram_hits >= c0_dec.vram_hits ? c.vram_hits - c0_dec.vram_hits : 0;
+        const uint64_t         dl    = c.vram_lookups >= c0_dec.vram_lookups ? c.vram_lookups - c0_dec.vram_lookups : 0;
+        const uint64_t         dram  = c.ram_fetches >= c0_dec.ram_fetches ? c.ram_fetches - c0_dec.ram_fetches : 0;
+        const uint64_t         ddsk  = c.disk_fetches >= c0_dec.disk_fetches ? c.disk_fetches - c0_dec.disk_fetches : 0;
+        const uint64_t         dpro  = c.promotions >= c0_dec.promotions ? c.promotions - c0_dec.promotions : 0;
+        const double           inv   = n_gen > 0 ? 1.0 / (double) n_gen : 0.0;
+        const double           hit   = dl > 0 ? (double) dh / (double) dl
+                                              : (bi.experts_vram >= bi.experts_total ? 1.0 : 0.0);
+        return strf(" vram_hit=%s ram_fetch=%s disk=%s promo=%s vram_used=%llu vram_slots=%llu ram_used=%llu "
+                    "ram_slots=%llu vram_gb=%s ram_gb=%s disk_gb=%s",
+                    num(hit, 4).c_str(), num((double) dram * inv, 2).c_str(), num((double) ddsk * inv, 2).c_str(),
+                    num((double) dpro * inv, 2).c_str(), (unsigned long long) bi.experts_vram,
+                    (unsigned long long) bi.experts_vram, (unsigned long long) bi.experts_ram,
+                    (unsigned long long) bi.experts_ram, num((double) bi.experts_vram_bytes / k_gib, 2).c_str(),
+                    num((double) bi.experts_ram_bytes / k_gib, 2).c_str(),
+                    num((double) bi.experts_file_bytes / k_gib, 2).c_str());
+    }
+
+    static std::pair<uint64_t, uint64_t> done_hits_lookups(const backend_counters & c0,
+                                                           const backend_counters & c0_dec,
+                                                           const backend_counters & c1) {
+        if (c1.vram_lookups > c0_dec.vram_lookups) {
+            return {c1.vram_hits - c0_dec.vram_hits, c1.vram_lookups - c0_dec.vram_lookups};
+        }
+        if (c1.vram_lookups > c0.vram_lookups) {
+            return {c1.vram_hits - c0.vram_hits, c1.vram_lookups - c0.vram_lookups};
+        }
+        return {c1.expert_hits - c0.expert_hits, c1.expert_lookups - c0.expert_lookups};
+    }
+
     void say(const std::string & s) {
         log << s << '\n';
         log.flush();
@@ -1627,7 +1677,8 @@ struct serve_session::impl {
     // A picture's rows at the text position p0: the same arithmetic as --encode-image (the tower's own prepare(), then
     // encode()), kept by the picture's pixels and p0. A miss runs the tower - the one slow step of a request with a
     // picture, said on a NOTE line so the server's log and the watchdog see it.
-    std::shared_ptr<const vision_output> rows_for(const rgb_image & pic, int32_t p0) {
+    std::shared_ptr<const vision_output> rows_for(const rgb_image & pic, int32_t p0,
+                                                  const vision_stop_fn * cancel = nullptr) {
         const std::string key = strf("%016llx:%d", (unsigned long long) picture_digest(pic), (int) p0);
         const auto        it  = pictures_.find(key);
         if (it != pictures_.end()) {
@@ -1638,7 +1689,7 @@ struct serve_session::impl {
         emit(strf("NOTE the vision tower reads a picture of %d x %d pixels (%d x %d after the resize) at position "
                   "%d\n", pic.width, pic.height, prepared.width, prepared.height, (int) p0));
         const clk::time_point          t0 = clk::now();
-        std::shared_ptr<vision_output> out(new vision_output(tower().encode(prepared, p0)));
+        std::shared_ptr<vision_output> out(new vision_output(tower().encode(prepared, p0, cancel)));
         const double                   ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
         if (out->n_rows() <= 0 || (int64_t) out->embd.size() != out->n_rows() * out->n_embd ||
             (int64_t) out->pos.size() != out->n_rows() * 4) {
@@ -1674,8 +1725,13 @@ struct serve_session::impl {
 
     // Lays the request's prompt out (prompt_plan): text tokens, a picture's rows at the positions mtmd gives them,
     // text again. Returns "" or the reason the request is refused. A prompt without pictures is one token piece and
-    // no positions, as every request was before.
-    std::string plan_prompt(const gen_req & r, prompt_plan & plan) {
+    // no positions, as every request was before.  `cancel` (a STOP / PAUSE for the request, QUIT): between pictures and
+    // between the tower's blocks; when it says so the plan stops, *cancelled is set and "" returned.
+    std::string plan_prompt(const gen_req & r, prompt_plan & plan, const vision_stop_fn * cancel = nullptr,
+                            bool * cancelled = nullptr) {
+        if (cancelled) {
+            *cancelled = false;
+        }
         plan = prompt_plan();
         plan.n = (int64_t) r.ids.size();
         if (!r.geni) {
@@ -1705,6 +1761,12 @@ struct serve_session::impl {
         int64_t cursor = 0;
         std::string sig;
         for (size_t i = 0; i < pics.size(); ++i) {
+            if (cancel != nullptr && *cancel && (*cancel)()) {  // (stopped before this picture: no more tower reads)
+                if (cancelled) {
+                    *cancelled = true;
+                }
+                return "";
+            }
             const mmi1_picture & p = pics[i];
             if (p.start < cursor || p.start >= plan.n) {
                 return strf("GENI: picture %zu is placed at %lld: it must lie inside the prompt's %lld ids and after "
@@ -1724,7 +1786,12 @@ struct serve_session::impl {
             }
             std::shared_ptr<const vision_output> out;
             try {
-                out = rows_for(p.image, (int32_t) next);
+                out = rows_for(p.image, (int32_t) next, cancel);
+            } catch (const vision_stopped &) {
+                if (cancelled) {
+                    *cancelled = true;
+                }
+                return "";
             } catch (const std::exception & e) {
                 return std::string("GENI: ") + e.what();
             }
@@ -1806,20 +1873,27 @@ struct serve_session::impl {
             return;
         }
         // the prompt's layout: text tokens, a picture's rows, text again (3.3). A picture is read by the tower here,
-        // before anything is read into the model.
+        // before anything is read into the model; a STOP / PAUSE is looked at between pictures and tower blocks.
         prompt_plan plan;
-        why = plan_prompt(r, plan);
-        if (!why.empty()) {
-            refuse(why, r.n_ids, idx);
-            return;
+        halt        stopped_by = halted(idx);  // a STOP that came with its GEN: nothing is read
+        vision_stop_fn vis_cancel = [&]() {
+            stopped_by = halted(idx);
+            return stopped_by != halt::none || out_broken;
+        };
+        if (stopped_by == halt::none) {
+            why = plan_prompt(r, plan, &vis_cancel);
+            if (!why.empty()) {
+                refuse(why, r.n_ids, idx);
+                return;
+            }
         }
 
         const int64_t          n = (int64_t) r.ids.size();
         const backend_counters c0 = be.counters();
+        backend_counters       c0_dec = c0;
         int64_t                n_gen = 0, reused = 0, read = 0;
         double                 prompt_ms = 0.0, decode_ms = 0.0;
         const char *           finish = "cancel";
-        halt                   stopped_by = halt::none;
         std::string            err;
         clk::time_point        t_dec = t0;
         const bool             want_lp = r.logprobs >= 0;
@@ -1891,6 +1965,7 @@ struct serve_session::impl {
                 }
                 prompt_ms = ms_between(t0, clk::now());
                 t_dec     = clk::now();
+                c0_dec    = be.counters();
                 last_picture_sig = plan.signature;
 
                 if (stopped_by == halt::none && !out_broken && read == n - reused) {
@@ -1919,6 +1994,7 @@ struct serve_session::impl {
                     // reasoning (a PAUSE slice, the loop guard, a fair slice) has that predecessor in the prompt
                     int32_t think_prev    = live.empty() ? -1 : live.back();
                     int64_t think_written = 0;
+                    int64_t dec_gen       = 0;
                     decode_setup ds;
                     ds.be           = &be;
                     ds.seq          = seq;
@@ -1949,6 +2025,7 @@ struct serve_session::impl {
                         };
                     }
                     ds.wrote = [&](int32_t tok) {
+                        ++dec_gen;
                         ++think_written;
                         if (tok == r.think_end || (r.think_also >= 0 && tok == r.think_also)) {
                             think_open = false;  // (6.2: think_end_also ends the reasoning, and its budget, too)
@@ -1963,7 +2040,7 @@ struct serve_session::impl {
                             st_written.push_back(tok);
                         }
                     };
-                    ds.stat_extra = [&]() { return kv_stat(); };
+                    ds.stat_extra = [&]() { return kv_stat() + tier_stat(c0_dec, dec_gen); };
                     // the conversation state follows what the sequence holds; its written-token points need the
                     // sequence at their own length, so no round holds past one of them but at its end
                     ds.sync_every = opt.snapshot_written;
@@ -2043,11 +2120,11 @@ struct serve_session::impl {
         } else if (drafted) {
             tail = dst.dp_line("") + "\n";  // what the drafting did (4.7), right before the DONE
         }
+        const auto hl = done_hits_lookups(c0, c0_dec, c1);
         tail += strf("DONE %lld %lld %s %s %s %llu %llu %lld %llu %llu\n", (long long) n_gen, (long long) n,
                      num(prompt_ms, 1).c_str(), num(decode_ms, 1).c_str(), finish,
                      (unsigned long long) dst.kept_all(), (unsigned long long) dst.offered_all(), (long long) reused,
-                     (unsigned long long) (c1.expert_hits - c0.expert_hits),
-                     (unsigned long long) (c1.expert_lookups - c0.expert_lookups));
+                     (unsigned long long) hl.first, (unsigned long long) hl.second);
         emit(tail);
         ch->done(idx);
     }
@@ -2178,10 +2255,16 @@ struct serve_session::impl {
             say("maya-qwen4moe: error: " + one_line(s.err));
             tail = strf("ERR %lld %s\n", (long long) rid, one_line(s.err).c_str());
         }
-        tail += strf("DONE %lld %lld %lld %s %s %s 0 0 %lld %llu %llu\n", (long long) rid, (long long) s.n_gen,
+        const auto hl = done_hits_lookups(s.c0, s.c0_dec, c1);
+        const draft_stats dst = s.dec ? s.dec->stats() : draft_stats();
+        if (s.err.empty() && s.r.draft.on()) {
+            tail += dst.dp_line(std::to_string(rid) + " ") + "\n";
+        }
+        s.dec.reset();
+        tail += strf("DONE %lld %lld %lld %s %s %s %llu %llu %lld %llu %llu\n", (long long) rid, (long long) s.n_gen,
                      (long long) s.n, num(s.prompt_ms, 1).c_str(), num(s.decode_ms, 1).c_str(), s.finish.c_str(),
-                     (long long) s.reused, (unsigned long long) (c1.expert_hits - s.c0.expert_hits),
-                     (unsigned long long) (c1.expert_lookups - s.c0.expert_lookups));
+                     (unsigned long long) dst.kept_all(), (unsigned long long) dst.offered_all(),
+                     (long long) s.reused, (unsigned long long) hl.first, (unsigned long long) hl.second);
         // the rid is free before its DONE is written (5.2): a control line the client sends after it read the DONE
         // cannot be stored for a request that has ended (a client that reuses the rid)
         ch->done_rid(rid);
@@ -2291,8 +2374,9 @@ struct serve_session::impl {
         if (s.off < total) {
             return;  // the rest at its next turn: another conversation's step in between
         }
-        s.read  = s.off;
-        s.t_dec = clk::now();
+        s.read   = s.off;
+        s.t_dec  = clk::now();
+        s.c0_dec = be.counters();
         if (s.logits.size() != n_vocab) {
             throw error(strf("the backend gave %zu logits for a vocabulary of %u", s.logits.size(), n_vocab));
         }
@@ -2305,6 +2389,106 @@ struct serve_session::impl {
         s.smp->accept(s.r.ids.data(), s.r.ids.size());
         s.ph    = mslot::ph::decode;
         s.fresh = true;
+    }
+
+    // All callbacks survive the turn. A slot owns its sampler, lookup history and rollback state until DONE.
+    void begin_drafts(mslot & s) {
+        s.live       = s.cv->live();
+        s.think_prev = s.live.empty() ? -1 : s.live.back();
+        s.soft_close = false;
+        decode_setup ds;
+        ds.be           = &be;
+        ds.seq          = s.cv->seq();
+        ds.live         = &s.live;
+        ds.smp          = s.smp.get();
+        ds.end_mask     = s.end_mask.data();
+        ds.prompt       = s.r.ids.data();
+        ds.n_prompt     = s.r.ids.size();
+        ds.max_new      = s.r.max_new;
+        ds.think_budget = s.r.think_budget;
+        ds.think_end    = s.r.think_end;
+        ds.think_also   = s.r.think_also;
+        ds.want_lp      = s.want_lp;
+        ds.cvec         = s.cvec_on;
+        ds.ablate       = s.ablate_on;
+        ds.draft        = s.r.draft;
+        ds.first_pos    = s.plan.next_pos;
+        ds.tag          = std::to_string(s.rid) + " ";
+        ds.stat_every   = opt.stat_every;
+        ds.emit         = [this](const std::string & line) { emit(line); };
+        ds.halted       = [this, &s] {
+            s.stopped_by = halted_rid(s.rid);
+            return s.stopped_by != halt::none || out_broken ? 1 : 0;
+        };
+        ds.wrap = [this, &s] { return s.soft_close || ch->wrap_of(s.rid); };
+        if (s.st_on) {
+            ds.shape = [this, &s](const float * row) -> const float * {
+                if (!s.st_on) {
+                    return row;
+                }
+                if (row != s.logits.data()) {
+                    s.logits.assign(row, row + n_vocab);
+                }
+                starts_mask(s);
+                return s.logits.data();
+            };
+        }
+        ds.wrote = [&s](int32_t tok) {
+            ++s.n_gen;
+            const gen_req & r = s.r;
+            if (tok == r.think_end || (r.think_also >= 0 && tok == r.think_also)) {
+                s.think_open = s.soft_close = false;
+            } else if (s.think_open && r.think_soft >= 0 && s.n_gen >= r.think_soft &&
+                       (in_table(r.think_stop, tok) ||
+                        (in_table(r.think_weak, tok) && !in_table(r.think_dig, s.think_prev)))) {
+                s.soft_close = true;
+            }
+            s.think_prev = tok;
+            if (s.st_on) {
+                s.st_written.push_back(tok);
+            }
+        };
+        ds.stat_extra = [this, &s] { return kv_stat() + tier_stat(s.c0_dec, s.n_gen); };
+        ds.sync_every = opt.snapshot_written;
+        ds.held = [&s](const std::vector<int32_t> & now) {
+            for (size_t i = s.cv->live().size(); i < now.size(); ++i) {
+                s.cv->written(now[i]);
+            }
+        };
+        s.dec.reset(new spec_decoder(ds));
+        s.dec->begin(s.logits.data());
+    }
+
+    void draft_done(mslot & s) {
+        if (!s.dec->done()) {
+            return;
+        }
+        if (!s.dec->halt_code()) {
+            s.finish = s.dec->finish_word();
+        }
+        s.dec->settle();
+        slot_end(s);
+    }
+
+    void draft_step(mslot & s, std::vector<append_entry> & batch, std::vector<mslot *> & owners, bool group) {
+        s.stopped_by = halted_rid(s.rid);
+        if (s.stopped_by == halt::none && !out_broken) {
+            if (!s.dec) {
+                s.fresh = false;
+                begin_drafts(s);
+            } else if (group) {
+                batch.push_back(s.dec->prepare_batch());
+                owners.push_back(&s);
+                return;
+            } else {
+                s.dec->round();
+            }
+            return draft_done(s);
+        }
+        if (s.dec) {
+            s.dec->settle();
+        }
+        slot_end(s);
     }
 
     // One decode step: a token picked from the row, its T (and LP, STAT), then the end checks; else it is held for the
@@ -2353,7 +2537,7 @@ struct serve_session::impl {
         if (opt.stat_every > 0 && s.n_gen % opt.stat_every == 0) {
             const double ms = ms_between(s.t_dec, clk::now());
             b += strf("STAT tok_s=%s ms_tok=%s", num(ms > 0.0 ? (double) s.n_gen * 1000.0 / ms : 0.0, 2).c_str(),
-                      num(ms / (double) s.n_gen, 3).c_str()) + kv_stat() + "\n";
+                      num(ms / (double) s.n_gen, 3).c_str()) + kv_stat() + tier_stat(s.c0_dec, s.n_gen) + "\n";
         }
         emit(b);
         if (s.end_mask[(size_t) tok]) {
@@ -2427,10 +2611,44 @@ struct serve_session::impl {
                 }
             }
         }
+        // Only per-sequence windows survive another slot's verify. Keep the solo fast paths for one decoder.
+        const bool group = be.grouped_verify() &&
+                           std::count_if(slots.begin(), slots.end(), [](const auto & sp) { return !!sp->dec; }) > 1;
+        std::vector<append_entry> drafts;
+        owners.clear();
+        if (group) {
+            drafts.reserve(slots.size());
+            owners.reserve(slots.size());
+        }
         for (auto & sp : slots) {
             mslot & s = *sp;
-            if (s.rid >= 0 && s.ph == mslot::ph::decode && s.fresh) {
+            if (s.rid < 0 || s.ph != mslot::ph::decode) {
+                continue;
+            }
+            if (s.r.draft.on()) {
+                run_step(s, [&] { draft_step(s, drafts, owners, group); });
+            } else if (s.fresh) {
                 run_step(s, [&] { decode_step(s); });
+            }
+        }
+        if (!drafts.empty()) {
+            wd_req.store(owners.front()->rid);
+            const auto start = clk::now();
+            try {
+                be.append_batch(drafts);
+            } catch (const std::exception & e) {
+                for (auto * s : owners) slot_error(*s, e.what());
+                owners.clear();
+            } catch (...) {
+                for (auto * s : owners) slot_error(*s, "the grouped verify failed");
+                owners.clear();
+            }
+            const double ms = ms_between(start, clk::now());
+            for (auto * s : owners) {
+                run_step(*s, [&] {
+                    s->dec->finish_batch(ms);
+                    draft_done(*s);
+                });
             }
         }
         // the watchdog (1.6): a request it watched is over, and no other one is running, so there is nothing to watch
@@ -2448,6 +2666,8 @@ struct serve_session::impl {
         gen_req            tmp;
         std::vector<field> fs;
         std::string        why = parse_gen(line, n_vocab, opt.logprobs_max, opt.draft, fs, tmp);
+        tmp.draft.mtp    = tmp.draft.mtp && opt.draft.mtp && be.info().mtp;
+        tmp.draft.lookup = tmp.draft.lookup && opt.draft.lookup;
         if (rid < 0) {
             // (no valid numeric rid: no request to end; the engine says so as an engine-wide line, 3.4, and logs it)
             std::string bad_rid;
@@ -2497,9 +2717,40 @@ struct serve_session::impl {
         }
         s.rid      = rid;
         s.r        = std::move(tmp);
-        // the prompt's layout (3.3): a picture is read by the tower here, before the slot is taken
-        s.plan          = prompt_plan();
-        const std::string plan_why = plan_prompt(s.r, s.plan);
+        // the prompt's layout (3.3): a picture is read by the tower here, before the slot is taken. A STOP / PAUSE for
+        // this request (or QUIT) is looked at between pictures and tower blocks: a stopped one ends at once.
+        s.plan              = prompt_plan();
+        const clk::time_point admit_t0 = clk::now();
+        bool plan_cancelled = false;
+        halt cancel_halt    = halt::none;
+        vision_stop_fn vis_cancel = [&]() {
+            const halt h = halted_rid(rid);
+            if (h != halt::none) {
+                cancel_halt = h;
+            }
+            return h != halt::none || out_broken;
+        };
+        const std::string plan_why = plan_prompt(s.r, s.plan, &vis_cancel, &plan_cancelled);
+        if (plan_cancelled) {
+            const int64_t n_ids   = (int64_t) s.r.ids.size();
+            const double  ms      = ms_between(admit_t0, clk::now());
+            const char *  why_stop = halt_name(cancel_halt);
+            say(strf("qwen4moe serve: prompt %lld tokens (0 reused) in %s ms, 0.0 tok/s; decode 0 tokens in 0.0 ms, "
+                     "0.0 tok/s; cancel%s",
+                     (long long) n_ids, num(ms, 1).c_str(), *why_stop ? strf(" (%s)", why_stop).c_str() : ""));
+            s.r  = gen_req();
+            s.rid = -1;
+            ch->done_rid(rid);
+            emit(strf("DONE %lld 0 %lld %s 0.0 cancel 0 0 0 0 0\n", (long long) rid, (long long) n_ids,
+                      num(ms, 1).c_str()));
+            s.ph         = mslot::ph::free;
+            s.pending    = -1;
+            s.fresh      = false;
+            s.finish     = "cancel";
+            s.stopped_by = halt::none;
+            s.used       = ++use_clock;
+            return;
+        }
         if (!plan_why.empty()) {
             const int64_t n_ids = s.r.n_ids;
             s.r                 = gen_req();
@@ -2537,6 +2788,7 @@ struct serve_session::impl {
         s.t0        = clk::now();
         s.t_dec     = s.t0;
         s.c0        = be.counters();
+        s.c0_dec    = s.c0;
         s.finish    = "cancel";
         s.err.clear();
         s.stopped_by = halt::none;
@@ -2629,6 +2881,27 @@ int serve_session::run() {
     std::string s;
     for (const std::string & l : serve_info_lines(P.be, P.opt)) {
         s += l + "\n";
+    }
+    const backend_info & bi = P.be.info();
+    if (!bi.vram.empty()) {
+        constexpr double k_gib = (double) (1ull << 30);
+        const char *     tag   = bi.name == "hip"     ? "HIP"
+                                 : bi.name == "sycl"  ? "SYCL"
+                                 : bi.name == "metal" ? "Metal"
+                                                      : "CUDA";
+        for (const backend_vram & v : bi.vram) {
+            P.say(strf("%s%d VRAM before the expert pool: total %s GB, weights %s GB, state/KV (%lld ctx) %s GB",
+                       tag, v.dev, num((double) v.total / k_gib, 2).c_str(),
+                       num((double) (v.weights + v.drafter) / k_gib, 2).c_str(), (long long) v.ctx,
+                       num((double) v.kv / k_gib, 2).c_str()));
+            s += strf("VRAM dev=%d pci=%s%s total=%llu free=%llu weights=%llu kv=%llu kv_ram=%llu act=%llu "
+                      "drafter=%llu window=0 pool=%llu tail=0 borrow=0 vision=0 slots=%llu layers=%d-%d ctx=%lld\n",
+                      v.dev, v.pci.empty() ? "-" : v.pci.c_str(), v.integrated ? " integrated=1" : "",
+                      (unsigned long long) v.total, (unsigned long long) v.free, (unsigned long long) v.weights,
+                      (unsigned long long) v.kv, (unsigned long long) v.kv_ram, (unsigned long long) v.act,
+                      (unsigned long long) v.drafter, (unsigned long long) v.pool, (unsigned long long) v.slots,
+                      v.layer_a, v.layer_b, (long long) v.ctx);
+        }
     }
     s += serve_ready_line(P.be, P.opt) + "\n";
     P.emit(s);

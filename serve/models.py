@@ -38,6 +38,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import maya_names  # noqa: E402  (tools/) a setting under either of its names
+import nemochonk_kv as NCKV  # noqa: E402
 import maya_quants  # noqa: E402  (tools/) the quants' names users see, and each config's family
 import qwen4moe_setup as Q4S  # noqa: E402  (tools/) Qwen4-35B-A3B's own: its page figures, no family branch here
 from serve import glm_dsa_product as G53  # noqa: E402  GLM-5.3 (744B, glm-dsa): what its engine serves today
@@ -60,18 +61,22 @@ CONTEXT_FALLBACK_MAX = 262144   # ... and the largest when the model file does n
 #  longer context has been run end to end on it yet, though Qwen4-35B-A3B is trained for 1,048,576.  Raised as the
 #  long-context runs of docs/QWEN4MOE_PLAN.md (steps 8 and 9) pass)
 CONTEXT_TESTED = {"ds4": 1048576, "mm3": 262144, "hy4": 32768, "hy4-q4": 262144, "ik2": 262144, "ling": 262144,
-                  "qwen4moe": 32768}
+                  "qwen4moe": 32768, "nemochonk": 32768}
 CONTEXT_TESTED_DEFAULT = 262144
 # Qwen4-35B-A3B (maya-qwen4moe): the contexts offered - the setup's choices (tools/qwen4moe_setup.py CONTEXTS), up to
 # its 1M reach (past CONTEXT_TESTED the page says untested) - its --kv, its settings, and what its engine does not
 # have yet, said in plain words when a client asks for it (each one's "off": QWEN4MOE_OFF)
 QWEN4MOE_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]   # (owner, 4 Dec 2026: 8K to the native 1M)
 QWEN4MOE_KV = ("q8", "f16")                # (int8 / Q8_0 rows by default, F16 the option - owner, 4 Dec 2026)
-QWEN4MOE_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "reserve_gb", "prefill_chunk", "cpu_threads")
-QWEN4MOE_OFF = {"parallel": 1, "images": False}
-QWEN4MOE_NOT_YET = {"parallel": "Answers at once: Qwen4-35B-A3B answers one request at a time for now",
-                    "images": "Images: Qwen4-35B-A3B reads text only for now (its vision tower is not in the engine "
-                              "yet)"}
+QWEN4MOE_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads")
+QWEN4MOE_OFF = {"images": False}
+QWEN4MOE_NOT_YET = {"images": "Images: Qwen4 needs its vision projector (--mmproj) for pictures, and Intel GPUs do not read them yet"}
+# NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): one conversation by default.
+NEMOCHONK_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
+NEMOCHONK_KV = ("auto", "f16", "q8")
+NEMOCHONK_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads")
+NEMOCHONK_OFF = {"images": False}
+NEMOCHONK_NOT_YET = {"images": "Images: this NemoChonk config has no vision projector (--mmproj)"}
 QWEN_KV =("fp16", "int8", "k8v4", "q4_0")                        # the Qwen path's --kv
 MM3_KV = ("bf16", "int8", "fp8", "fp4")                           # maya-mm3 --kv-cache (one format for K and V)
 # files the setup's quant list (tools/maya_quants.py) does not name, by their config's installer key
@@ -89,20 +94,21 @@ DS4_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "parallel", "draf
 MM3_KEYS = ("context", "images", "gpus", "env", "parallel", "draft", "tp", "kv_cache", "kv_streaming", "kv_resident",
             "cpu_threads", "reserve_gb", "prefill_chunk", "cache_gb", "dspark_conf")
 QWEN_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "draft", "expert_cache", "prefill", "kv", "ram_gb")
-HY4_KEYS = ("context", "images", "gpus", "env", "draft", "tp", "reserve_gb", "prefill_chunk", "cpu_threads", "kv")
+HY4_KEYS = ("context", "images", "gpus", "env", "draft", "tp", "reserve_gb", "prefill_chunk", "cpu_threads", "kv", "parallel")
 HY4_KV_BYTES = 13 * (2 * (512 + 64) + 128 * 4 // 4)   # (maya.py's: its cache a context token, on each GPU of a group)
 HY4_Q4_CONTEXTS = [32768, 65536, 131072, 262144]   # AngelSlim's Q4_K_M: the setup's choices for it (maya.py's HY4_Q4_CONTEXTS)
 # (... and its longer ones, up to the model's 1M, where the cache in the engine's smaller rows is at most this share of
 #  the smallest card's VRAM - maya.py's HY4_Q4_LONG, HY4_Q4_LONG_SHARE, hy4_q4_contexts)
 HY4_Q4_LONG, HY4_Q4_LONG_SHARE = [524288, 1048576], 0.25
 HY4_KV_Q8_BYTES = 13 * (512 + 512 // 32 * 2 + 64 * 2 + 128 * 2 // 4)
-# (KV streaming: the RAM a context token takes - the 13 global layers' rows, F16 or 8-bit - maya.py's hy4_stream_ram_gib)
-HY4_STREAM_RAM_BYTES = {"f16": 13 * (512 + 64) * 2, "q8": 13 * (512 + 512 // 32 * 2 + 64 * 2)}
+HY4_KV_4BIT_BYTES = 13 * (400 + 128 * 4 // 4)   # (nvfp4/rq4: 400-byte latent rows, the indexer's rows stay F32)
+# (KV streaming: the RAM a context token takes - the 13 global layers' rows, F16, 8-bit or 4-bit - maya.py's hy4_stream_ram_gib)
+HY4_STREAM_RAM_BYTES = {"f16": 13 * (512 + 64) * 2, "q8": 13 * (512 + 512 // 32 * 2 + 64 * 2),
+                        "nvfp4": 13 * 400, "rq4": 13 * 400}
 # what maya-hy4 does not have yet, said in plain words when a client asks for it (apply; each one's "off" - HY4_OFF,
 # or nothing - is taken as it is: the page sends back what it was shown)
-HY4_OFF = {"parallel": 1, "kv_streaming": False}
-HY4_NOT_YET = {"parallel": "Answers at once: Hy4-Flash answers one request at a time for now",
-               "kv_cache": "KV cache: Hy4-Flash's cache rows are auto or 8-bit (its setting kv)",
+HY4_OFF = {"kv_streaming": False}
+HY4_NOT_YET = {"kv_cache": "KV cache: Hy4-Flash's cache rows are auto, f16, 8-bit, NVFP4 or RQ4 (its setting kv)",
                "kv_streaming": "KV streaming: Hy4-Flash's engine turns it on by itself where the context needs it",
                "kv_resident": "KV streaming: Hy4-Flash's engine turns it on by itself where the context needs it"}
 # Inkling-2-Mini (maya-ik2): its settings, and what its engine does not have yet - said in
@@ -189,9 +195,9 @@ def pack_of(cfg: dict) -> Path | None:
     args = cfg.get("args") or []
     p = flag(args, "--glm-pack") or flag(args, "--pack")
     # (Inkling 2 reads --model only, as before; maya-ling and maya-qwen4moe also read their GGUF from --gguf or -m)
-    own_gguf = flag(args, "--model") or (family(cfg) in ("ling", "qwen4moe") and
+    own_gguf = flag(args, "--model") or (family(cfg) in ("ling", "qwen4moe", "nemochonk") and
                                          (flag(args, "--gguf") or flag(args, "-m")))
-    if not p and family(cfg) in ("ik2", "ling", "qwen4moe") and own_gguf and cfg.get("tokenizer"):
+    if not p and family(cfg) in ("ik2", "ling", "qwen4moe", "nemochonk") and own_gguf and cfg.get("tokenizer"):
         # (maya-ik2 reads its GGUF in place: the setup's folder beside it - the tokenizer and its sources.json - stands
         #  for the pack, in the model's folder; maya-ling's and maya-qwen4moe's the same)
         return Path(str(cfg["tokenizer"])).parent
@@ -216,7 +222,7 @@ IK2_SMALL_GPU_HINT = ("Inkling 2 Small runs on one GPU or more, up to 8 (the fir
 def ik2_max_gpus(cfg: dict) -> int:
     """The most GPUs the Models page offers an Inkling 2 config: two (Inkling-2-Mini); Inkling-2-Small: as many as its
     engine takes on NVIDIA here (tools/ik2_fit.max_gpus), two at least."""
-    if ik2_size(cfg) == "mini":
+    if not ik2_size(cfg).startswith("small"):   # (Inkling-2-Mini, its GGUF or an EXL3 pack)
         return 2
     return max(2, IK2F.max_gpus("cuda", os.name == "nt", "small")) if cfg.get("backend") != "hip" else 2
 
@@ -347,7 +353,7 @@ def trained_context_of(cfg: dict) -> int | None:
         key, read_it = ("gguf", str(Path(args[args.index("--glm-pack") + 1]).resolve().parent)), trained_context
     elif "--pack" in args[:-1]:
         key, read_it = ("pack", args[args.index("--pack") + 1]), trained_context_ds4
-    elif family(cfg) in ("ling", "qwen4moe") and any(f in args[:-1] for f in ("--gguf", "--model", "-m")):
+    elif family(cfg) in ("ling", "qwen4moe", "nemochonk") and any(f in args[:-1] for f in ("--gguf", "--model", "-m")):
         f = next(f for f in ("--gguf", "--model", "-m") if f in args[:-1])
         gp = Path(args[args.index(f) + 1]).resolve()
         key, read_it = ("gguf", str(gp if gp.is_file() else gp.parent)), trained_context
@@ -469,6 +475,97 @@ def qwen4moe_draft_of(args: list) -> str:
     return "none" if how == "off" else "mtp" if how == "mtp" else "auto"
 
 
+def nemochonk_draft_of(args: list) -> str:
+    """Keep explicit source selections when the dashboard saves the whole form."""
+    how = flag(args, "--drafting", "auto")
+    return "none" if how == "off" else how if how in ("mtp", "lookup", "mtp+lookup") else "auto"
+
+
+_nc_mtp: dict = {}
+
+
+def nemochonk_pictures(cfg: dict) -> bool:
+    """Whether a NemoChonk config reads pictures: its vision file (--mmproj)."""
+    return bool(flag([str(a) for a in cfg.get("args") or []], "--mmproj"))
+
+
+def nemochonk_has_mmproj(cfg: dict) -> bool:
+    """Whether a NemoChonk config has a vision file available (active --mmproj or stashed mmproj_off)."""
+    return nemochonk_pictures(cfg) or (isinstance(cfg.get("mmproj_off"), str) and bool(cfg.get("mmproj_off")))
+
+
+def nemochonk_files(cfg: dict) -> list:
+    """The model files a NemoChonk config reads in place: its GGUF (every numbered part of a split set) and optional --mtp."""
+    args = [str(a) for a in cfg.get("args") or []]
+    f = flag(args, "--model") or flag(args, "--gguf") or flag(args, "-m")
+    out = []
+    if f:
+        gp = Path(f)
+        m = GGUF_PART.match(gp.name)
+        if m:
+            out += [gp.with_name(f"{m.group(1)}-{i:05d}-of-{m.group(3)}.gguf") for i in range(1, int(m.group(3)) + 1)]
+        else:
+            out.append(gp)
+    mtp = flag(args, "--mtp")
+    if mtp:
+        out.append(Path(mtp))
+    return out
+
+
+def nemochonk_has_mtp(cfg: dict) -> bool | None:
+    """Whether a NemoChonk config has an MTP drafter: explicit --mtp, a sidecar mtp-*.gguf beside --model, or
+    an inline MTP block in the GGUF (Maya-L: nextn_predict_layers/num_mtp_layers > 0 or mtp_layers.*/blk.<n>.*).
+    Returns None when the GGUF cannot be read (not on disk yet), matching qwen4moe_has_mtp."""
+    # Older setups also marked a user's own GGUF as builtin. Prefer the actual file when available.
+    declared = True if (cfg.get("installer") or {}).get("mtp") in ("builtin", "inline", True) else None
+    args = [str(a) for a in cfg.get("args") or []]
+    mtp = flag(args, "--mtp")
+    if mtp and Path(mtp).is_file():
+        return True
+    p = qwen4moe_gguf(cfg)
+    if p is None:
+        return declared
+    if p.parent.is_dir():
+        try:
+            if any(p.parent.glob("mtp-*.gguf")):
+                return True
+        except OSError:
+            pass
+    try:
+        st = p.stat()
+    except OSError:
+        return declared
+    key = (str(p), st.st_size, st.st_mtime_ns)
+    if key not in _nc_mtp:
+        try:
+            from gguf_reader import GGUFFile
+            g = GGUFFile(p)
+            md = g.metadata
+            has = int(md.get("nemochonk.nextn_predict_layers") or md.get("nextn_predict_layers")
+                      or md.get("nemochonk.params.num_mtp_layers") or 0) > 0
+            if not has:
+                n_blk = int(md.get("nemochonk.block_count") or 0)
+                prefix = f"blk.{n_blk}." if n_blk > 0 else "blk.40."
+                parts = [p]
+                m = re.match(r"^(.*-)(\d+)(-of-)(\d+)(\.gguf)$", p.name, re.I)
+                if m:
+                    cnt = int(m.group(4))
+                    w = len(m.group(2))
+                    for i in range(2, cnt + 1):
+                        cand = p.parent / f"{m.group(1)}{i:0{w}d}{m.group(3)}{m.group(4)}{m.group(5)}"
+                        if cand.is_file():
+                            parts.append(cand)
+                for part in parts:
+                    gp = g if part == p else GGUFFile(part)
+                    if any(t.name.startswith((prefix, "mtp_layers.")) or "nextn" in t.name for t in gp.tensors):
+                        has = True
+                        break
+            _nc_mtp[key] = has
+        except Exception:  # noqa: BLE001 - not readable: not known
+            return declared
+    return _nc_mtp[key]
+
+
 def qwen4moe_gguf(cfg: dict) -> Path | None:
     """The GGUF a Qwen4-35B-A3B config reads in place (--model, --gguf or -m: one file, or a split model's first
     part)."""
@@ -499,13 +596,29 @@ def qwen4moe_pictures(cfg: dict) -> bool:
     return bool(flag([str(a) for a in cfg.get("args") or []], "--mmproj")) and cfg.get("backend") != "intel"
 
 
+def qwen4moe_has_mmproj(cfg: dict) -> bool:
+    """Whether a Qwen4-35B-A3B config has a vision file available (active --mmproj or stashed mmproj_off, non-Intel)."""
+    return cfg.get("backend") != "intel" and (
+        qwen4moe_pictures(cfg) or (isinstance(cfg.get("mmproj_off"), str) and bool(cfg.get("mmproj_off")))
+    )
+
+
 _q4_mtp: dict = {}
 
 
 def qwen4moe_has_mtp(cfg: dict) -> bool | None:
     """Whether a Qwen4-35B-A3B config's GGUF has its MTP layer - the drafter maya-qwen4moe's --drafting mtp runs (every
     unsloth GGUF has it: nextn_predict_layers 1, blk.40) - by tools/qwen4moe_detect.py's reading of its header; None
-    when that cannot be read (the file not here yet).  Kept per file and its size and time."""
+    when that cannot be read (the file not here yet).  Kept per file and its size and time.
+    An external MTP drafter file named by --mtp (e.g. a FITQ base whose own header has no MTP block) counts as MTP too."""
+    args = [str(a) for a in cfg.get("args") or []]
+    mtp = flag(args, "--mtp")
+    if mtp:
+        try:
+            if Path(mtp).is_file():
+                return True                        # (the engine loads this separate Q8_0 MTP drafter: --drafting mtp)
+        except OSError:
+            pass
     p = qwen4moe_gguf(cfg)
     try:
         st = p.stat() if p is not None else None
@@ -553,7 +666,7 @@ def mm3_pack_has(cfg: dict, key: str) -> bool:
 # Mac engine) and maya-qwen4moe (Qwen4-35B-A3B).  Qwen (CYBER-FROST) has none; without a direction file the dashboard
 # shows no switch.  maya-qwen4moe projects on each of its backends - the CPU, CUDA, HIP and SYCL (a config's "intel");
 # a backend outside that list is offered neither the switch nor the flags (the engine would refuse --ablate there).
-ABLATE_FAMILIES = ("deepseek", "minimax", "glm", "ik2", "qwen4moe")
+ABLATE_FAMILIES = ("deepseek", "minimax", "glm", "ik2", "qwen4moe", "nemochonk")
 # and the backends it projects on (a config's "backend"; Intel Arc's is "intel", its engine flag --backend sycl)
 QWEN4MOE_ABLATE_BACKENDS = ("cpu", "cuda", "hip", "intel", "sycl")
 # a model repo's direction file (phase 2: fitted and shipped by us): <Model>-refusal-direction.gguf - a control vector
@@ -627,7 +740,11 @@ def _choices(cfg: dict) -> dict:
     if family(cfg) == "hy4":                           # (images: the pack's mmproj file)
         # (auto: the engine measures once on this PC which decodes fastest - no drafting or a drafter the pack holds)
         drafters = (["mtp"] if hy4_has_mtp(cfg) else []) + (["dfly2"] if hy4_has_dfly2(cfg) else [])
-        return {"draft": (["auto"] if drafters else []) + drafters + ["none"], "images": hy4_has_vision(cfg)}
+        kv = ["auto", "q8", "nvfp4", "rq4"]
+        if flag(cfg.get("args") or [], "--kv") == "f16":
+            kv.insert(1, "f16")
+        return {"draft": (["auto"] if drafters else []) + drafters + ["none"], "images": hy4_has_vision(cfg),
+                "kv": kv}
     if family(cfg) == "ling":
         args = cfg.get("args") or []
         return {"draft": ["on", "none"], "images": bool(flag(args, "--mmproj")), "kv": ["f16", "q8"]}
@@ -635,8 +752,13 @@ def _choices(cfg: dict) -> dict:
         # (drafting: auto, MTP or none where its GGUF has the MTP layer - unknown, the file not readable: offered,
         #  the engine says; Intel: plain decoding for now, as GLM's and Inkling's there)
         mtp = qwen4moe_has_mtp(cfg) is not False and cfg.get("backend") != "intel"
-        return {"draft": ["auto", "mtp", "none"] if mtp else ["none"], "images": qwen4moe_pictures(cfg),
-                "kv": list(QWEN4MOE_KV)}
+        return {"draft": ["auto", "mtp", "none"] if mtp else ["none"], "images": qwen4moe_has_mmproj(cfg),
+                "kv": list(QWEN4MOE_KV) + (["custom"] if Q4S.custom_kv_args(cfg.get("args")) else [])}
+    if family(cfg) == "nemochonk":
+        mtp = nemochonk_has_mtp(cfg) is not False
+        return {"draft": ["auto", "mtp", "lookup", "mtp+lookup", "none"] if mtp else ["auto", "lookup", "none"],
+                "images": nemochonk_has_mmproj(cfg),
+                "kv": list(NEMOCHONK_KV) + (["custom"] if NCKV.custom(cfg.get("args") or []) else [])}
     if family(cfg) == "ik2" and cfg.get("backend") == "intel":   # (Intel: plain decoding, text only for now)
         return {"draft": ["none"], "images": False}
     if family(cfg) == "ik2":                           # (images: the setup's maya-vision entry, on or kept off)
@@ -671,7 +793,7 @@ def settings_of(cfg: dict) -> dict:
     args = cfg.get("args") or []
     env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()}
     # (maya-ling's and maya-qwen4moe's configs may name the context --ctx; every other model reads --max-context only)
-    ctx_flag = flag(args, "--max-context") or (flag(args, "--ctx") if family(cfg) in ("ling", "qwen4moe") else None)
+    ctx_flag = flag(args, "--max-context") or (flag(args, "--ctx") if family(cfg) in ("ling", "qwen4moe", "nemochonk") else None)
     out = {"context": _int(ctx_flag, 32768), "gpus": gpus_of(cfg), "env": env,
            # (refusal ablation: the default for requests that leave `ablate` out - ablate_default)
            "ablate": ablate_default(cfg)}
@@ -683,16 +805,17 @@ def settings_of(cfg: dict) -> dict:
                    tp=_int(flag(args, "--tp"), 0), kv_cache=flag(args, "--kv-cache", "int8"),
                    kv_streaming=kvs == "on" or (kvs is None and _int(flag(args, "--kv-resident"), 0) > 0),
                    kv_resident=_int(flag(args, "--kv-resident")), cpu_threads=_int(flag(args, "--cpu-threads")),
-                   reserve_gb=_float(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--chunk")),
+                   reserve_gb=_reserve_gb_out(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--chunk")),
                    cache_gb=_float(flag(args, "--cache-gb")), dspark_conf=_float(flag(args, "--dspark-conf")))
         return out
     if family(cfg) == "hy4":                           # (maya-hy4's own defaults where the config names none)
         tp = flag(args, "--tp", "auto")
         out.update(images=flag(args, "--vision") != "off" and hy4_has_vision(cfg),
                    draft=hy4_draft_of(args),
-                   tp="auto" if tp == "auto" else _int(tp, "auto"), reserve_gb=_float(flag(args, "--reserve-gb")),
+                   tp="auto" if tp == "auto" else _int(tp, "auto"), reserve_gb=_reserve_gb_out(flag(args, "--reserve-gb")),
                    prefill_chunk=_int(flag(args, "--chunk")), cpu_threads=_int(flag(args, "--cpu-threads")),
-                   kv=flag(args, "--kv", "auto"))     # (the latent cache's rows: auto, the engine's default)
+                   kv=flag(args, "--kv", "auto"),     # (the latent cache's rows: auto, the engine's default)
+                   parallel=_int(flag(args, "--parallel"), 1))   # (--parallel: n conversations in one engine)
         return out
     if family(cfg) == "ling":                          # (maya-ling's own defaults where the config names none)
         dr = ling_draft_of(args)
@@ -700,7 +823,7 @@ def settings_of(cfg: dict) -> dict:
         kv_norm = LINGF.normalize_kv(kv_raw)
         out.update(images=bool(flag(args, "--mmproj")) and flag(args, "--vision") != "off",
                    kv=kv_norm, draft=dr, parallel=1,
-                   reserve_gb=_float(flag(args, "--reserve-gb")),
+                   reserve_gb=_reserve_gb_out(flag(args, "--reserve-gb")),
                    prefill_chunk=_int(flag(args, "--prefill-chunk")), cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "qwen4moe":                      # (maya-qwen4moe's own defaults where the config names none)
@@ -709,9 +832,16 @@ def settings_of(cfg: dict) -> dict:
         #  instead of claiming the setup's default - review, 4 Dec 2026)
         kv = str(flag(args, "--kv", "f16")).lower()
         kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
-        out.update(images=qwen4moe_pictures(cfg), parallel=1, kv=kv,
+        out.update(images=qwen4moe_pictures(cfg), parallel=_int(flag(args, "--parallel"), 1), kv="custom" if Q4S.custom_kv_args(args) else kv,
                    draft="none" if cfg.get("backend") == "intel" else qwen4moe_draft_of(args),   # (D3: none there)
-                   reserve_gb=_float(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
+                   reserve_gb=_reserve_gb_out(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
+                   cpu_threads=_int(flag(args, "--cpu-threads")))
+        return out
+    if family(cfg) == "nemochonk":
+        kv = "custom" if NCKV.custom(args) else NCKV.normalize(flag(args, "--kv", "auto"))
+        out.update(images=nemochonk_pictures(cfg), parallel=_int(flag(args, "--parallel"), 1), kv=kv,
+                   draft=nemochonk_draft_of(args),
+                   reserve_gb=_reserve_gb_out(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "ik2":                           # (maya-ik2's own defaults where the config names none)
@@ -816,6 +946,36 @@ def _dec(s: dict, key: str, lo: float, hi: float, what: str):
     return v
 
 
+def _reserve_gb_out(v):
+    """--reserve-gb as the Engine settings show it: None, one number for every GPU, or "A,B" (one per GPU, in order)."""
+    if v is None or str(v).strip() == "":
+        return None
+    text = str(v).strip()
+    parts = [p.strip() for p in text.split(",")]
+    nums = [_float(p) for p in parts]
+    if not nums or any(n is None or not (0.0 <= n <= 64.0) for n in nums):
+        return text                                  # (a value the page will flag; settings_of does not judge)
+    return nums[0] if len(nums) == 1 else ",".join(f"{n:g}" for n in nums)
+
+
+def _reserve_gb_each(s: dict, key: str, n_gpus: int, what: str):
+    """--reserve-gb: one number for every GPU, or one per GPU in order (A,B) - a list of floats, None where empty."""
+    v = s.get(key)
+    if v is None or v == "":
+        return None
+    if isinstance(v, bool):
+        raise ValueError(f"{what}: a number, or one per GPU (e.g. 8,0)")
+    out = []
+    for p in str(v).split(","):
+        f = _float(p.strip())
+        if f is None or not (0.0 <= f <= 64.0):
+            raise ValueError(f"{what}: a number from 0 to 64, or one per GPU (e.g. 8,0)")
+        out.append(f)
+    if len(out) > 1 and len(out) != n_gpus:
+        raise ValueError(f"{what}: {len(out)} values for {n_gpus} GPU(s) - one number, or one per GPU")
+    return out
+
+
 def apply(cfg: dict, settings: dict) -> dict:
     """The config with `settings` written into it (a ValueError says what is wrong, nothing changed).  Keys left out
     keep the config's value."""
@@ -824,16 +984,24 @@ def apply(cfg: dict, settings: dict) -> dict:
     fam = family(cfg)
     ds4 = fam == "deepseek"
     known = {"minimax": MM3_KEYS, "deepseek": DS4_KEYS, "qwen": QWEN_KEYS, "hy4": HY4_KEYS, "ik2": IK2_KEYS,
-             "ling": LING_KEYS, "qwen4moe": QWEN4MOE_KEYS}.get(fam, GLM_KEYS)
+             "ling": LING_KEYS, "qwen4moe": QWEN4MOE_KEYS, "nemochonk": NEMOCHONK_KEYS}.get(fam, GLM_KEYS)
     known += ("ablate",)
     if fam == "qwen4moe":                              # (Qwen4-35B-A3B: what its engine does not have yet, said)
-        off = dict(QWEN4MOE_OFF, images=qwen4moe_pictures(cfg))   # (pictures: on where the config reads them)
+        off = dict(QWEN4MOE_OFF, images=qwen4moe_has_mmproj(cfg))   # (pictures: on where the config has --mmproj)
         not_yet = sorted(k for k in set(settings) & set(QWEN4MOE_NOT_YET)
                          if settings[k] not in (None, "") and settings[k] != off.get(k)
                          and not (k == "images" and not settings[k]))
         if not_yet:
             raise ValueError(QWEN4MOE_NOT_YET[not_yet[0]])
         known += tuple(QWEN4MOE_NOT_YET)
+    if fam == "nemochonk":
+        off = dict(NEMOCHONK_OFF, images=nemochonk_has_mmproj(cfg))
+        not_yet = sorted(k for k in set(settings) & set(NEMOCHONK_NOT_YET)
+                         if settings[k] not in (None, "") and settings[k] != off.get(k)
+                         and not (k == "images" and not settings[k]))
+        if not_yet:
+            raise ValueError(NEMOCHONK_NOT_YET[not_yet[0]])
+        known += tuple(NEMOCHONK_NOT_YET)
     if fam == "hy4":
         not_yet = sorted(k for k in set(settings) & set(HY4_NOT_YET)
                          if settings[k] not in (None, "") and settings[k] != HY4_OFF.get(k))
@@ -878,7 +1046,7 @@ def apply(cfg: dict, settings: dict) -> dict:
     # (at least one, but maya-qwen4moe on a PC with no GPU its build takes: the setup writes gpu: [] for that config -
     #  its empty pick stays empty, and a page save may set the GPUs a build that carries their backend will use)
     if not isinstance(gpus, list) or not all(isinstance(g, int) and not isinstance(g, bool) and 0 <= g < 64
-                                             for g in gpus) or (not gpus and (fam != "qwen4moe" or gpus_of(cfg))):
+                                             for g in gpus) or (not gpus and (fam not in ("qwen4moe", "nemochonk") or gpus_of(cfg))):
         raise ValueError("GPUs: pick at least one")
     if gpus != gpus_of(cfg):
         out["gpu"] = sorted(set(gpus))
@@ -904,7 +1072,7 @@ def apply(cfg: dict, settings: dict) -> dict:
     else:
         out.pop("env", None)
 
-    reserve = _num(s, "reserve_mib", 0, 65536, "VRAM kept free") if fam not in ("minimax", "hy4", "ik2", "qwen4moe", "ling") \
+    reserve = _num(s, "reserve_mib", 0, 65536, "VRAM kept free") if fam not in ("minimax", "hy4", "ik2", "qwen4moe", "nemochonk", "ling") \
         else None
     if fam == "qwen4moe":
         # (maya-qwen4moe: --max-context above; the GPUs - --gpus counts the cards the config picks, in their order, as
@@ -914,11 +1082,31 @@ def apply(cfg: dict, settings: dict) -> dict:
         if gpus != gpus_of(cfg):
             n = len(set(gpus))
             args = set_flag(args, "--gpus", ",".join(str(i) for i in range(n))) if n > 1 else drop_flag(args, "--gpus")
+        if "images" in settings:                    # (--mmproj: the pack's vision projector; off stashes it as mmproj_off)
+            cur_mm = flag(args, "--mmproj")
+            if s.get("images") and not cur_mm:
+                saved_mm = out.pop("mmproj_off", None)
+                if not saved_mm:
+                    raise ValueError(QWEN4MOE_NOT_YET["images"])
+                args = set_flag(args, "--mmproj", str(saved_mm))
+            elif not s.get("images") and cur_mm:
+                out["mmproj_off"] = cur_mm
+                args = drop_flag(args, "--mmproj")
+        # (maya-qwen4moe --parallel: n conversations at once - each its own KV cache in VRAM, which the experts give up;
+        #  with N > 1 --drafting auto leaves drafting off (the engine's own rule): choose MTP to draft several)
+        par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
+        args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
         kv = str(s.get("kv") or "f16").lower()         # (no setting: the engine's own F16 - settings_of's figure)
-        if kv not in ("f16", "fp16", "q8", "q8_0", "int8"):
-            raise ValueError("KV cache: Q8 (int8, the default) or F16")
-        kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
-        args = set_flag(args, "--kv", kv) if kv == "q8" or "--kv" in args else args
+        if kv != "custom" or "custom" not in can["kv"]:
+            if kv not in ("f16", "fp16", "q8", "q8_0", "int8"):
+                raise ValueError("KV cache: Q8 (int8, the default) or F16")
+            kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
+            if "custom" in can["kv"]:
+                for name in Q4S.KV_PROFILE_FLAGS:
+                    args = drop_flag(args, name)
+                args += ["--kv", kv]
+            elif kv == "q8" or "--kv" in args:
+                args = set_flag(args, "--kv", kv)
         shown = "none" if cfg.get("backend") == "intel" else qwen4moe_draft_of(args)   # (as settings_of shows it)
         if "draft" in settings and settings["draft"] != shown:   # (written where it changes)
             if settings["draft"] not in can["draft"]:
@@ -926,8 +1114,56 @@ def apply(cfg: dict, settings: dict) -> dict:
                                  else "Drafting: this GGUF has no MTP layer" if settings["draft"] == "mtp"
                                  else "Drafting: auto, MTP or none")
             args = set_flag(args, "--drafting", {"auto": "auto", "mtp": "mtp"}.get(settings["draft"], "off"))
-        v = _dec(s, "reserve_gb", 0, 64, "VRAM kept free")
-        args = set_flag(args, "--reserve-gb", f"{v:g}") if v is not None else drop_flag(args, "--reserve-gb")
+        v = _reserve_gb_each(s, "reserve_gb", max(1, len(set(gpus))), "VRAM kept free")
+        args = set_flag(args, "--reserve-gb", ",".join(f"{x:g}" for x in v)) if v is not None else drop_flag(args, "--reserve-gb")
+        for key, name, lo, hi, what in (("prefill_chunk", "--prefill-chunk", 16, 65536, "Prompt chunk"),
+                                        ("cpu_threads", "--cpu-threads", 1, 512, "CPU threads")):
+            v = _num(s, key, lo, hi, what)
+            args = set_flag(args, name, v) if v is not None else drop_flag(args, name)
+    elif fam == "nemochonk":
+        args = drop_flag(args, "--ctx")
+        if gpus != gpus_of(cfg):
+            n = len(set(gpus))
+            if cfg.get("backend") == "intel":
+                args = set_flag(args, "--gpus", ",".join(str(i) for i in range(max(1, n))))
+            else:
+                args = set_flag(args, "--gpus", ",".join(str(i) for i in range(n))) if n > 1 else drop_flag(args, "--gpus")
+        if "images" in settings:
+            cur_mm = flag(args, "--mmproj")
+            if s.get("images") and not cur_mm:
+                saved_mm = out.pop("mmproj_off", None)
+                if not saved_mm:
+                    raise ValueError(NEMOCHONK_NOT_YET["images"])
+                args = set_flag(args, "--mmproj", str(saved_mm))
+            elif not s.get("images") and cur_mm:
+                out["mmproj_off"] = cur_mm
+                args = drop_flag(args, "--mmproj")
+        if s.get("kv") == "custom":
+            if not NCKV.profile(args, int(flag(args, "--max-context")), flag(args, "--backend", "cpu")):
+                raise ValueError("No custom NemoChonk KV cache in this configuration")
+        else:
+            kv = NCKV.normalize(s.get("kv") or "auto")
+            if kv not in NEMOCHONK_KV:
+                raise ValueError("KV cache: auto, F16 or Q8 (int8)")
+            if "custom" in can["kv"]:
+                args = NCKV.without_profile(args)
+            args = set_flag(args, "--kv", kv)
+        # The dashboard submits the whole form. Keep a larger CLI value unchanged on unrelated saves.
+        current = _int(flag(args, "--parallel"), 1)
+        if "parallel" in settings and _int(settings["parallel"]) != current:
+            par = _num(settings, "parallel", 1, 8, "Answers at once", none_ok=False)
+            args = set_flag(args, "--parallel", par)
+        shown = nemochonk_draft_of(args)
+        if "draft" in settings and settings["draft"] != shown:
+            if settings["draft"] not in can["draft"]:
+                raise ValueError("Drafting: this NemoChonk GGUF has no MTP drafter"
+                                 if settings["draft"] in ("mtp", "mtp+lookup") else "Unknown Mistral drafting mode")
+            mode = "off" if settings["draft"] == "none" else settings["draft"]
+            args = set_flag(args, "--drafting", mode)
+            if isinstance(out.get("installer"), dict):
+                out["installer"]["drafting"] = mode
+        v = _reserve_gb_each(s, "reserve_gb", max(1, len(set(gpus))), "VRAM kept free")
+        args = set_flag(args, "--reserve-gb", ",".join(f"{x:g}" for x in v)) if v is not None else drop_flag(args, "--reserve-gb")
         for key, name, lo, hi, what in (("prefill_chunk", "--prefill-chunk", 16, 65536, "Prompt chunk"),
                                         ("cpu_threads", "--cpu-threads", 1, 512, "CPU threads")):
             v = _num(s, key, lo, hi, what)
@@ -991,18 +1227,46 @@ def apply(cfg: dict, settings: dict) -> dict:
             args = drop_flag(args, "--tp")
         else:
             args = set_flag(args, "--tp", _num(s, "tp", 0, max(2, len(set(gpus))), "Tensor parallel", none_ok=False))
-        v = _dec(s, "reserve_gb", 0, 64, "VRAM kept free")
-        args = set_flag(args, "--reserve-gb", f"{v:g}") if v is not None else drop_flag(args, "--reserve-gb")
+        # (Answers at once: --parallel, n conversations in one engine - written where it changes, 1-8)
+        par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
+        args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
+        if par > 1:   # (what the engine refuses with --parallel N: said here, not at the next start)
+            bad = []
+            tpv = flag(args, "--tp")
+            if tpv not in (None, "auto") and str(tpv) not in ("0", "1"):
+                bad.append("--tp above 1")
+            for fl in ("--gpu-fetch", "--snap-every", "--kv-spill"):
+                v = flag(args, fl)
+                if v is None:
+                    continue
+                if fl == "--gpu-fetch" and str(v).lower() in ("off", "0"):
+                    continue
+                if fl == "--snap-every" and str(v) in ("0", ""):
+                    continue
+                if fl == "--kv-spill" and str(v).lower() == "off":
+                    continue
+                bad.append(fl)
+            envc = out.get("env") or {}
+            if str(envc.get("HY4_FETCH", "off")).strip().lower() not in ("", "off", "0"):
+                bad.append("HY4_FETCH")
+            if str(envc.get("HY4_KV_GROW", "0")).strip().lower() not in ("", "0"):
+                bad.append("HY4_KV_GROW")
+            if bad:
+                raise ValueError("Answers at once: not with " + ", ".join(bad) +
+                                 " (the engine refuses --parallel there)")
+        v = _reserve_gb_each(s, "reserve_gb", max(1, len(set(gpus))), "VRAM kept free")
+        args = set_flag(args, "--reserve-gb", ",".join(f"{x:g}" for x in v)) if v is not None else drop_flag(args, "--reserve-gb")
         ch = _num(s, "prefill_chunk", 64, 65536, "Prompt chunk")
         args = set_flag(args, "--chunk", ch) if ch is not None else drop_flag(args, "--chunk")
         ct = _num(s, "cpu_threads", 1, 512, "CPU threads")
         args = set_flag(args, "--cpu-threads", ct) if ct is not None else drop_flag(args, "--cpu-threads")
         # (the latent cache's rows: auto - the engine's default, F16 where they fit - writes no flag; 8-bit rows (the
         #  setup's opt-in faster drafting: the DFly2 drafter's room on a small card; slightly different wording than
-        #  the default) --kv q8; a config's own --kv f16 stays offered as it is)
+        #  the default) --kv q8; nvfp4 / rq4: the 4-bit rows (400 bytes a row, opt-in); a config's own --kv f16 stays
+        #  offered as it is)
         kv = str(s.get("kv") or "auto")
-        if kv not in ("auto", "q8") and not (kv == "f16" and flag(cfg.get("args") or [], "--kv") == "f16"):
-            raise ValueError("KV cache: auto or 8-bit")
+        if kv not in ("auto", "q8", "nvfp4", "rq4") and not (kv == "f16" and flag(cfg.get("args") or [], "--kv") == "f16"):
+            raise ValueError("KV cache: auto, 8-bit, NVFP4 or RQ4")
         args = drop_flag(args, "--kv") if kv == "auto" else set_flag(args, "--kv", kv)
         # (images: on is the engine's default when the pack has the tower - no flag; off gives its room to the model.
         #  On a card with no room for a picture beside the model the engine itself starts text only and says so)
@@ -1039,8 +1303,8 @@ def apply(cfg: dict, settings: dict) -> dict:
         #  config without its vision file keeps a command without --vision)
         if "images" in settings and bool(settings["images"]) != bool(settings_of(cfg).get("images")):
             args = set_flag(args, "--vision", "on" if s.get("images") else "off")
-        v = _dec(s, "reserve_gb", 0, 64, "VRAM kept free")
-        args = set_flag(args, "--reserve-gb", f"{v:g}") if v is not None else drop_flag(args, "--reserve-gb")
+        v = _reserve_gb_each(s, "reserve_gb", max(1, len(set(gpus))), "VRAM kept free")
+        args = set_flag(args, "--reserve-gb", ",".join(f"{x:g}" for x in v)) if v is not None else drop_flag(args, "--reserve-gb")
         pc = _num(s, "prefill_chunk", 64, 8192, "Prefill chunk")
         args = set_flag(args, "--prefill-chunk", pc) if pc else args
         ct = _num(s, "cpu_threads", 1, 256, "CPU threads")
@@ -1111,8 +1375,9 @@ def apply(cfg: dict, settings: dict) -> dict:
         args = set_flag(args, "--cpu-threads", ct) if ct is not None else drop_flag(args, "--cpu-threads")
         # (empty: the engine's own - --reserve-gb 1.0, 0.3 with --tp; --chunk the prefill calibration's; --cache-gb 1.5,
         #  read with --tp only; --dspark-conf 0.7)
-        for key, name, lo, hi, what in (("reserve_gb", "--reserve-gb", 0, 64, "VRAM kept free"),
-                                        ("cache_gb", "--cache-gb", 0, 256, "Expert cache"),
+        v = _reserve_gb_each(s, "reserve_gb", max(1, len(set(gpus))), "VRAM kept free")
+        args = set_flag(args, "--reserve-gb", ",".join(f"{x:g}" for x in v)) if v is not None else drop_flag(args, "--reserve-gb")
+        for key, name, lo, hi, what in (("cache_gb", "--cache-gb", 0, 256, "Expert cache"),
                                         ("dspark_conf", "--dspark-conf", 0, 1, "Draft confidence")):
             v = _dec(s, key, lo, hi, what)
             args = set_flag(args, name, f"{v:g}") if v is not None else drop_flag(args, name)
@@ -1257,19 +1522,37 @@ def write(path: Path, cfg: dict):
     os.replace(tmp, p)
 
 
-def folder_size(pack: Path | None) -> int | None:
-    """The model's files: its folder's (the GGUF shards beside the pack) and the pack's, one level each."""
-    if pack is None:
+def folder_size(pack: Path | None, cfg: dict | None = None) -> int | None:
+    """The model's files: its folder's (the GGUF shards beside the pack) and the pack's, one level each; for
+    NemoChonk (whose shards live in Maya-L/ and vision/ subfolders), sums its GGUF shards and vision projector."""
+    if pack is None and cfg is None:
         return None
     total = 0
-    for d in (pack.parent, pack):
-        try:
-            with os.scandir(d) as it:
-                for e in it:
-                    if e.is_file(follow_symlinks=False):
-                        total += e.stat(follow_symlinks=False).st_size
-        except OSError:
-            continue
+    seen: set = set()
+    if pack is not None:
+        for d in (pack.parent, pack):
+            try:
+                with os.scandir(d) as it:
+                    for e in it:
+                        if e.is_file(follow_symlinks=False):
+                            try:
+                                p = str(Path(e.path).resolve())
+                            except OSError:
+                                p = e.path
+                            if p not in seen:
+                                seen.add(p)
+                                total += e.stat(follow_symlinks=False).st_size
+            except OSError:
+                continue
+    if cfg is not None and family(cfg) == "nemochonk":
+        for f in nemochonk_files(cfg) + vision_files(cfg):
+            try:
+                p = str(f.resolve())
+                if p not in seen and f.is_file():
+                    seen.add(p)
+                    total += f.stat().st_size
+            except OSError:
+                continue
     return total or None
 
 
@@ -1309,6 +1592,7 @@ def describe(path: Path, running: str | None) -> dict:
     cur = shown_settings(cfg)
     rng = context_range(trained_context_of(cfg), cur.get("context"),
                         {"deepseek": "ds4", "minimax": "mm3", "ik2": "ik2", "ling": "ling", "qwen4moe": "qwen4moe",
+                         "nemochonk": "nemochonk",
                          "hy4": "hy4-q4" if hy4_plain(cfg) else "hy4"}.get(family(cfg), ""))
     hy4_fits = hy4_contexts(cfg) if family(cfg) == "hy4" else []
     ik2 = family(cfg) == "ik2"
@@ -1343,7 +1627,7 @@ def describe(path: Path, running: str | None) -> dict:
                                           if k != "need_gib"}
                                  for c in ctxs} for kv in IK2F.KV_BYTES} if vram else None,
                    ik2_kv_bytes=IK2F.KV_BYTES)
-        if size != "mini":   # (Inkling-2-Small: its GPU line, two GPUs to pick, its drafter's name - MTP)
+        if size.startswith("small"):   # (Inkling-2-Small: its GPU line, two GPUs to pick, its drafter's name - MTP)
             own.update(ik2_size=size, ik2_gpu_hint=IK2_SMALL_GPU_HINT, ik2_drafter="MTP", ik2_max_gpus=ik2_max_gpus(cfg),
                        ik2_verdict=ik2_small_verdicts(cfg, vram, ctxs))
     elif family(cfg) == "ling":
@@ -1382,12 +1666,12 @@ def describe(path: Path, running: str | None) -> dict:
             "quant": quant_label(cfg, path), "backend": cfg.get("backend") or "cuda", "written": inst.get("written"),
             "used": used, "running": running is not None and str(path.resolve()) == str(Path(running).resolve()),
             "port": cfg.get("port"), "script": script, "folder": str(pack.parent) if pack else None,
-            "size": folder_size(pack), "ok": why is None, "missing": why,
+            "size": folder_size(pack, cfg), "ok": why is None, "missing": why,
             "settings": cur, "setup": setup, "choices": choices(cfg), "command": command(cfg),
             # (Hy4-Flash: only the contexts that fit this config's cards - hy4_contexts; the slider ends at the largest)
             "contexts": {"deepseek": DS4_CONTEXTS, "minimax": MM3_CONTEXTS, "qwen": QWEN_CONTEXTS,
                          "hy4": hy4_fits, "ik2": IK2F.CONTEXTS, "ling": LING_CONTEXTS,
-                         "qwen4moe": QWEN4MOE_CONTEXTS}.get(family(cfg), CONTEXTS),
+                         "qwen4moe": QWEN4MOE_CONTEXTS, "nemochonk": NEMOCHONK_CONTEXTS}.get(family(cfg), CONTEXTS),
             # (the Engine settings' Context size slider: the same range as Settings > Model's for this model)
             "context_range": rng}
 
@@ -1590,19 +1874,25 @@ def hy4_room(cfg: dict) -> dict | None:
         mtp = hy4_has_mtp(cfg)
         dfly2 = hy4_has_dfly2(cfg) and (len(set(gpus)) == 1 or "--dfly2" in [str(x) for x in args])
 
-        def one(ctx: int, q8: bool):
+        def one(ctx: int, kv_fmt: bool | str):
             return maya.hy4_config_need_gib(inst.get("hy4_quant") or "", inst.get("layout") or maya.HY4_STANDARD, ctx,
                                             chunk=_int(flag(args, "--chunk")) if own or ctx == cur else None,
-                                            reserve_gb=_float(flag(args, "--reserve-gb")), q8=q8, mtp=mtp, dfly2=dfly2)
+                                            reserve_gb=_float(flag(args, "--reserve-gb")), q8=kv_fmt, mtp=mtp, dfly2=dfly2)
 
         def need_vram(ctx: int):
-            if kv in ("f16", "q8") or one(ctx, False) is None:
-                return one(ctx, kv == "q8")
-            return min(one(ctx, False), one(ctx, True))
+            if kv in ("f16", "q8", "nvfp4", "rq4") or one(ctx, "f16") is None:
+                return one(ctx, kv if kv in ("f16", "q8", "nvfp4", "rq4") else "f16")
+            return min(one(ctx, "f16"), one(ctx, "q8"))
         if need_vram(HY4_CONTEXTS[0]) is None:
             return None
         usable = maya.hy4_usable_gib([cards[i] for i in gpus], hy4_used(gpus))
-        rows = {c: maya.hy4_kv_rows(one(c, False), one(c, True), usable, kv) for c in HY4_CONTEXTS}
+
+        def rows_for(c: int) -> str | None:
+            if kv in ("f16", "q8", "nvfp4", "rq4"):
+                n = one(c, kv)
+                return kv if n is not None and n <= usable else None
+            return maya.hy4_kv_rows(one(c, "f16"), one(c, "q8"), usable, None)
+        rows = {c: rows_for(c) for c in HY4_CONTEXTS}
         # (KV streaming, the engine's --kv-streaming auto: a context the VRAM holds only with the global layers' older
         #  rows in RAM, where this PC's RAM holds them - as the setup's hy4_fit offers it)
         ram = None if flag(args, "--kv-streaming") == "off" else maya.hy4_ram_for_rows(
@@ -1745,12 +2035,14 @@ def hy4_contexts(cfg: dict) -> list:
 def hy4_context_check(cfg: dict, new: dict):
     """apply's: a ValueError where Hy4-Flash's config `new` (cfg with the page's settings) asks for a context that
     does not fit its cards - the engine would stop at every start from then on.  A context up to the config's own on
-    the same cards with the same VRAM kept free passes as it is (the setup worked it out; less never needs more).
-    True: the context fits only with KV streaming (apply then writes --kv-streaming auto)."""
+    the same cards, with the same VRAM kept free and the same KV row format, passes as it is (the setup worked it out;
+    less never needs more).  True: the context fits only with KV streaming (apply then writes --kv-streaming auto)."""
     if hy4_plain(cfg):
         return False
     ctx, cur = _int(flag(new.get("args") or [], "--max-context"), 32768), settings_of(cfg)["context"]
-    same = sorted(set(gpus_of(new))) == sorted(set(gpus_of(cfg))) and         flag(new.get("args") or [], "--reserve-gb") == flag(cfg.get("args") or [], "--reserve-gb")
+    same = sorted(set(gpus_of(new))) == sorted(set(gpus_of(cfg))) and \
+        flag(new.get("args") or [], "--reserve-gb") == flag(cfg.get("args") or [], "--reserve-gb") and \
+        flag(new.get("args") or [], "--kv") == flag(cfg.get("args") or [], "--kv")
     if same and ctx <= cur:
         return False
     room = hy4_room(new)
@@ -2025,8 +2317,9 @@ def vision_files(cfg: dict) -> list:
         v = cfg.get(key)
         if isinstance(v, dict):
             out += [Path(v[k]) for k in ("mmproj", "model") if isinstance(v.get(k), str) and v[k]]
-    mmproj = flag(cfg.get("args") or [], "--mmproj") if family(cfg) == "qwen4moe" else None
-    return out + ([Path(mmproj)] if isinstance(mmproj, str) and mmproj else [])
+    mmproj = flag(cfg.get("args") or [], "--mmproj") if family(cfg) in ("qwen4moe", "nemochonk") else None
+    mm_off = cfg.get("mmproj_off") if family(cfg) == "nemochonk" else None
+    return out + [Path(p) for p in (mmproj, mm_off) if isinstance(p, str) and p]
 
 
 def pack_shards(pack: Path) -> list:
@@ -2090,6 +2383,8 @@ def runs_from(cfg: dict) -> list:
                                 cfg.get("tokenizer")) if isinstance(v, str) and v]
     if family(cfg) == "qwen4moe":                      # (Qwen4: the GGUF it reads in place, every part of a split one)
         found += qwen4moe_files(cfg)
+    elif family(cfg) == "nemochonk":
+        found += nemochonk_files(cfg)
     found += vision_files(cfg)
     return [r for r in map(_res, found) if r is not None]
 
@@ -2239,7 +2534,8 @@ def delete_plan(root: Path, path: Path) -> dict:
                     cal = None
                 if cal is not None and cal.is_file() and _within(cal, folder) and not users(cal):
                     add(cal, "calibration")
-            for f in pack_shards(pack) + (qwen4moe_files(cfg) if family(cfg) == "qwen4moe" else []):
+            extra = qwen4moe_files(cfg) if family(cfg) == "qwen4moe" else nemochonk_files(cfg) if family(cfg) == "nemochonk" else []
+            for f in pack_shards(pack) + extra:
                 u = users(f)
                 if u:
                     held.setdefault(tuple(u), []).append(f)

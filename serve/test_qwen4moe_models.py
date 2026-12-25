@@ -198,7 +198,7 @@ class Reading(Base):
         _, arc = setup_config(self.root, self.models, backend="intel")
         arc["args"] += ["--mmproj", str(self.model / "mmproj-F16.gguf")]
         self.assertEqual((M.choices(arc)["images"], M.settings_of(arc)["images"]), (False, False))
-        with self.assertRaisesRegex(ValueError, "text only"):
+        with self.assertRaisesRegex(ValueError, "vision projector"):
             M.apply(arc, {"images": True})
 
     def test_the_contexts_offered(self):
@@ -221,6 +221,33 @@ class Writing(Base):
         _, cfg = setup_config(self.root, self.models)
         self.assertEqual(M.apply(cfg, {})["args"], cfg["args"])
         self.assertEqual(M.apply(cfg, M.shown_settings(cfg))["args"], cfg["args"])
+
+    def test_custom_cache_survives_unrelated_settings(self):
+        quant_files(self.model)
+        _, cfg = setup_config(self.root, self.models)
+        a = cfg["args"]
+        with self.assertRaises(ValueError):
+            M.apply(cfg, {"kv": "custom"})
+        for fmt in ("f32", "q4_0", "q4", "k8v4", *(f"kvarn{i}" for i in range(2, 9))):
+            a[a.index("--kv") + 1] = fmt
+            self.assertEqual(M.shown_settings(cfg)["kv"], "custom")
+            self.assertEqual(M.apply(cfg, {})["args"], a)
+        legacy = dict(cfg, args=list(a) + ["--kv-streaming", "off", "--kv-resident", "4096"])
+        legacy["args"][legacy["args"].index("--kv") + 1] = "q8"
+        self.assertEqual(M.shown_settings(legacy)["kv"], "q8")
+        self.assertNotIn("custom", M.choices(legacy)["kv"])
+        a[a.index("--kv") + 1] = "kvarn6"
+        a += ["-v", "kvarn4", "--kv-tail", "128"]
+        shown = M.shown_settings(cfg)
+        self.assertEqual(shown["kv"], "custom")
+        self.assertIn("custom", M.choices(cfg)["kv"])
+        self.assertEqual(M.apply(cfg, shown)["args"], a)
+        self.assertEqual(M.apply(cfg, {"context": 65536})["args"], M.set_flag(a, "--max-context", 65536))
+        reset = M.apply(cfg, {"kv": "q8"})["args"]
+        self.assertEqual(reset.count("--kv"), 1)
+        self.assertEqual(M.flag(reset, "--kv"), "q8")
+        self.assertNotIn("-v", reset)
+        self.assertNotIn("--kv-tail", reset)
 
     def test_only_the_engines_own_flags(self):
         quant_files(self.model)
@@ -255,11 +282,15 @@ class Writing(Base):
     def test_what_it_does_not_have_yet(self):
         quant_files(self.model)
         _, cfg = setup_config(self.root, self.models)
-        with self.assertRaisesRegex(ValueError, "one request at a time"):
-            M.apply(cfg, {"parallel": 2})
-        with self.assertRaisesRegex(ValueError, "text only"):
-            M.apply(cfg, {"images": True})
+        with self.assertRaisesRegex(ValueError, "vision projector"):
+            M.apply(cfg, {"images": True})                                 # (set up without --mmproj: the setup adds it)
         M.apply(cfg, {"parallel": 1, "images": False})                     # (what it is: fine)
+        par = M.apply(cfg, {"parallel": 2})                                # (--parallel: the engine's own - offered now)
+        self.assertEqual((M.flag(par["args"], "--parallel"), M.settings_of(par)["parallel"]), ("2", 2))
+        self.assertEqual(M.flag(M.apply(par, {"parallel": 1})["args"], "--parallel"), "1")
+        self.assertEqual(M.apply(cfg, {"parallel": 1}), cfg)               # (one answer: nothing written)
+        with self.assertRaisesRegex(ValueError, "Answers at once"):
+            M.apply(cfg, {"parallel": 9})
         with self.assertRaisesRegex(ValueError, "KV cache: Q8 \\(int8, the default\\) or F16"):
             M.apply(cfg, {"kv": "fp8"})
         for key, bad in (("reserve_gb", 65), ("prefill_chunk", 8), ("cpu_threads", 0)):

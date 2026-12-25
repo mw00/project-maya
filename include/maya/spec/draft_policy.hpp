@@ -80,8 +80,9 @@ public:
     /// size that pays best. q[i]: window i's chain.
     void plan(const double* const* q, const int* len, const int* cap, int n, int max_rows, int fixed_rows,
               double fixed_tokens, int* rows) const;
-    /// After a round or step of the cost-aware window: its rows in all and its time (the drafting included).
-    void observe_cost(int rows, double ms);
+    /// After a round or step of the cost-aware window: its rows in all, its time (the drafting included),
+    /// and optionally the tokens committed (used to track global tok/ms for Dinkelbach window sizing).
+    void observe_cost(int rows, double ms, double committed = 0.0);
     /// After a block drafter's window: its drafts' confidences, how many were verified, how many held.
     void observe_drafts(const float* conf, int offered, int accepted);
     /// The measured cost of every size, by band: "ctx<8K: 1:41.8(12) 2:44.0(30) ..." (the log's line; empty: none).
@@ -90,10 +91,10 @@ public:
 private:
     static int bucket(int match);
     double mtp_tokens(int t) const;
-    double row_ms(int rows) const;     // the cost-aware window's cost of a size (never above a larger fresh one's)
+    bool fit_params(int band, double& c0, double& c1) const;
+    double row_ms(int rows) const;     // smooth affine cost estimate c0 + c1*(rows - 1) for this context band
     double sample_cap(int rows) const; // a round time counts as this at most (twice what the size is known to cost)
     bool stale(int rows) const;        // measured, but not for kStale rounds
-    bool unsure(int rows) const;       // fewer than kProbes rounds, or stale
 
     static constexpr int kOddsPos = 8, kOddsBins = 10;   // accept_rate's table: draft position x confidence tenth
 
@@ -103,6 +104,12 @@ private:
     double rounds_ = 0;                                    // observe_cost() calls so far
     std::array<std::array<double, kMaxT + 1>, kBands> cost_{}, cost_n_{};   // round ms by band and window size
     std::array<std::array<double, kMaxT + 1>, kBands> last_{};              // the round each size was last measured
+    struct Fit {
+        double n = 0.0;
+        double sw = 0.0, sx = 0.0, sxx = 0.0, sy = 0.0, sxy = 0.0;
+        double ew_tok = 0.0, ew_ms = 0.0;
+    };
+    std::array<Fit, kBands> fit_{};
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
     std::array<double, kBuckets> win_{};                   // lookup windows, decayed (trust())

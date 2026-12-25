@@ -830,17 +830,22 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     }
 
     // Allocate trunk decode + window + prefill scratch BEFORE MTP load so trunk plan is 100% invariant to --mtp!
-    const size_t reserve_b = o_.reserve_gb > 0.0 ? (size_t) (o_.reserve_gb * (double) (1ULL << 30)) : 0u;
+    auto reserve_bytes_of = [this](int gi) -> size_t {
+        const double gb = o_.reserve_of((size_t) gi);
+        return gb > 0.0 ? (size_t) (gb * (double) (1ULL << 30)) : 0u;
+    };
     int P = std::max(1, std::min(o_.prefill_chunk, o_.ctx));
     if (o_.repeatable) {
         P = std::min(P, 512);
     } else {
         size_t min_free_b = (size_t) -1;
-        for (const auto& gp : gpus_) {
+        for (int gi = 0; gi < ngpu; ++gi) {
+            const Gpu& gp = gpus_[(size_t) gi];
             set_dev(gp.dev);
             size_t fb = 0, tb = 0;
             if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
-                const size_t eff = fb > reserve_b ? fb - reserve_b : 0u;
+                const size_t reserve_b = reserve_bytes_of(gi);
+                const size_t eff       = fb > reserve_b ? fb - reserve_b : 0u;
                 min_free_b = std::min(min_free_b, eff);
             }
         }
@@ -937,6 +942,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         gp.d_iota = (int*) dev_alloc(gp, (size_t) o_.ctx * sizeof(int));
         k::fill_iota(gp.d_iota, o_.ctx, gp.s);
         k::mla_dec_wmma_init();
+        hy::rms_reserve();   // (#2053: pre-allocate per-device rms_wsum_buf before any decode graph capture)
 
         gp.fxs.eptr = (unsigned long long*) dev_alloc(gp, (size_t) c.n_expert * sizeof(unsigned long long));
         gp.fxs.who = (int*) dev_alloc(gp, (size_t) Wcap * 16 * sizeof(int));
@@ -1024,6 +1030,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         set_dev(gp.dev);
         size_t free_b = 0, total_b = 0;
         CK(cudaMemGetInfo(&free_b, &total_b));
+        const size_t reserve_b   = reserve_bytes_of(gi);
         const size_t eff_free_b = free_b > reserve_b ? free_b - reserve_b : 0u;
         size_t gpu_kv_b = 0;
         for (int il = gp.l0; il < gp.l1; ++il) gpu_kv_b += c.kda[il] ? kda_per_layer : kv_per_mla;
@@ -1035,7 +1042,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         std::fprintf(stderr,
                      "CUDA%d VRAM before the expert pool: used %.2f GiB, free %.2f GiB (reserve %.2f GiB), "
                      "state/KV (%d ctx) %.2f GiB\n",
-                     gp.dev, used_before_gib, eff_free_gib, o_.reserve_gb, o_.ctx, kv_gib);
+                     gp.dev, used_before_gib, eff_free_gib, o_.reserve_of((size_t) gi), o_.ctx, kv_gib);
 
         // Leave 1.25 GiB headroom (includes optional MTP dense+KV ~0.35 GiB on last GPU so MTP never changes trunk plan!)
         const double headroom = 1.25 * (double) (1ULL << 30);
@@ -1064,9 +1071,15 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     total_kv_gb_ = total_kv_b / (double) (1ULL << 30);
 
     {
-        char spb[256];
-        std::snprintf(spb, sizeof spb, "ling start-plan: ctx=%d kv=%s trunk_vram_slots=%zu/%zu reserve_gb=%.2f",
-                      o_.ctx, o_.kv_q8 ? "q8" : "f16", total_vram_experts, total_experts, o_.reserve_gb);
+        std::string res;
+        char        rb[32];
+        for (int gi = 0; gi < ngpu; ++gi) {
+            std::snprintf(rb, sizeof rb, "%s%.2f", gi ? "," : "", o_.reserve_of((size_t) gi));
+            res += rb;
+        }
+        char spb[512];
+        std::snprintf(spb, sizeof spb, "ling start-plan: ctx=%d kv=%s trunk_vram_slots=%zu/%zu reserve_gb=%s",
+                      o_.ctx, o_.kv_q8 ? "q8" : "f16", total_vram_experts, total_experts, res.c_str());
         start_plan_line_ = spb;
         std::fprintf(stderr, "%s\n", start_plan_line_.c_str());
     }
@@ -1137,6 +1150,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         mtp_.h_tmp = (float*) dev_alloc(glast, (size_t) E * sizeof(float));
         size_t fb = 0, tb = 0;
         CK(cudaMemGetInfo(&fb, &tb));
+        const size_t reserve_b = reserve_bytes_of((int) gpus_.size() - 1);
         const size_t eff_fb = fb > reserve_b ? fb - reserve_b : 0u;
         const double mtp_headroom = 0.75 * (double) (1ULL << 30);
         const double mtp_budget = std::max(0.0, (double) eff_fb - mtp_headroom);
@@ -3478,9 +3492,10 @@ void Model::kv_reuse_begin(int pos0, int n) {
     if (off) return;
     const Config& c = c_;
     const int E = c.n_embd;
-    const size_t reserve_b = o_.reserve_gb > 0.0 ? (size_t) (o_.reserve_gb * (double) (1ULL << 30)) : 0u;
     for (int gi = 0; gi < (int) gpus_.size(); ++gi) {
         Gpu& gp = gpus_[(size_t) gi];
+        const double res_gb = o_.reserve_of((size_t) gi);
+        const size_t reserve_b = res_gb > 0.0 ? (size_t) (res_gb * (double) (1ULL << 30)) : 0u;
         int n_mla = 0;
         for (int il = gp.l0; il < gp.l1; ++il)
             if (!layers_[(size_t) il].kda) ++n_mla;

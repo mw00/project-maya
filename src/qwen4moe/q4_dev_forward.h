@@ -14,6 +14,7 @@
 // engine.
 #pragma once
 #include "gpu/q4a_common.h"
+#include "gpu/q4a_fb.h"  // q4a_fb, the q4fb_* ops
 #include "q4_dev.h"
 #include "q4_dev_lane_fitq.h"
 #include "q4_dev_step.h"
@@ -26,34 +27,6 @@
 #include <vector>
 
 class q4_expert_tiers;  // q4_dev_tiers.h
-
-// The fallback kernels (q4_dev_fb::fb). Each op reads the fields its comment names; T, n0 and slot come from the device
-// record (seq), the grid is sized for seq.T_cap, so a captured step replays them (6.3).
-enum : int32_t {
-    q4fb_embed,     // y[t][s][:] = a[t][:]                                       rows T, n = E, hc
-    q4fb_tap,       // y[t][i] = (sum_s a[t][s][i]) * alpha                      T, n = E, hc (backend::tap_read)
-    q4fb_mtp_cat,   // y[t][s][0:n] = a[t][:], y[t][s][n:2n] = b[t][s][:]        (MTP: [enorm(e); hnorm(h_s)]) T, n = E, hc
-    q4fb_cell_pos,  // yi[slot][n0 + t][0..2] = the record's input positions (t, y, x) of input t; n_ctx: yi's cells
-    q4fb_moe_x,         // y[s][:] = a[s / k0][:] (row s of the prefill's gathered FFN input, s a slot) T * k_il, n = E
-    q4fb_moe_comb,      // y[t][:] = sum_j a[t * k0 + j][:] * wts[t][j] + b[t][:]    T, n = E, k_il slots
-    q4fb_moe_comb_bf16, // same as q4fb_moe_comb, with a stored as compact BF16 (uint16_t*) [T*k0][n] (fast mode only)
-    q4fb_n_ops
-};
-
-struct q4a_fb {
-    int32_t       op = 0;
-    q4a_seq       seq{};                  // the step record on the device; T_cap sizes the grid
-    int32_t       n = 0, hc = 1;
-    const float * a = nullptr;            // a row stride of n
-    const float * b = nullptr;
-    float *       y = nullptr;
-    float         alpha = 1.0f;
-    int32_t *     yi = nullptr;           // cell_pos: the cell position table [n_slots][n_ctx][3]
-    int32_t       n_ctx = 0;
-    int32_t       k0 = 0, k_il = 0;       // moe_x, moe_comb: the slots per input, the slots summed (in slot order)
-    const float * wts = nullptr;          // moe_comb: the routing weights [T][lwt]
-    int32_t       lwt = 0;
-};
 
 // The prompt workspace of the tensor-core matrix products (the buffers a prompt-sized step converts its weights
 // and inputs into; gpu/q4g_backend.cu tc_buf), as capacities: what the largest step of a device can ask for.
@@ -251,7 +224,13 @@ struct q4_fwd {
     uint8_t *       rec = nullptr;        // the step record on the device
     uint8_t *       state = nullptr;      // [n_slots] state blocks of sl->slot_bytes
     uint8_t *       win = nullptr;        // verify-window snapshots [win_cap - 1] blocks of sl->slot_bytes
+    uint8_t *       snap_prev = nullptr;  // optional fused restore-point snapshot at token T-2 (1 block of slot_bytes)
     uint8_t *       pages = nullptr;
+    uint8_t *       dma_host = nullptr;
+    const q4_kv_pages * dma_pages = nullptr;
+    uint8_t *       clock_base = nullptr;
+    bool            clock_prefetch = true;
+    uint8_t *       ring = nullptr;       // FP16 precision windows for this partition's slots
     uint8_t *       ram_pages = nullptr;  // hybrid KV: pinned/mapped RAM pool for page p >= vram_pages
     int32_t         vram_pages = 0;       // pages [0 .. vram_pages-1] in `pages`, [vram_pages..] in `ram_pages`
     const int32_t * page_tab = nullptr;   // [n_slots][max_pages]
@@ -270,6 +249,7 @@ struct q4_fwd {
     // taps: per tapped layer the device rows [T_cap][E] of the mean of the HC streams (empty: none)
     std::vector<int32_t> tap_layers;
     std::vector<float *> tap_rows;
+    bool tap_mixed = false; // capture the attention HC mixer output instead of the stream mean
     // optional hook invoked right before the PLE layer runs (overlaps host PLE decode + H2D with earlier layers)
     std::function<void()> before_ple;
 };
@@ -302,6 +282,16 @@ std::vector<int> q4_dev_forward_kept_bufs();
 // read of a RAM-held expert a chunk), or falls to the per-slot path when a table is in the way (one read a pick).
 // Today: FITQ experts yes, GGUF experts no. The memory plan weighs experts in RAM by it (q4_kv_to_ram).
 bool q4_dev_forward_tables_batched(const q4::model & m);
+
+// Whether moe() uses the batched grouped-GEMM prompt path (`pf`) for a chunk of T inputs. FITQ routed experts keep
+// the batched path even when drive-tier experts are present because prepare() stages every selected drive-tier expert
+// into the ring and updates the device pointer tables before `pf` launches; non-FITQ contiguous tables keep the
+// !has_drive guard.
+inline bool q4_dev_forward_moe_batched(int64_t T, bool prefill, bool has_drive, const q4_wdesc & down) {
+    return T > 8 && prefill &&
+           ((down.experts == nullptr && down.data != nullptr && !has_drive) ||
+            (down.type == q4::T_FITQ && down.experts != nullptr));
+}
 
 // The residual stream buffer (B_RES, [T_cap][D] floats) of a forward stage (used for peer hops between devices).
 float * q4_dev_forward_res(q4_fwd & f);

@@ -146,15 +146,18 @@ void band_scalar(const Exl3Part& m, const float* xh, int tc0, int ks0, int ks1, 
 constexpr int kGemmK = 256;
 
 #define EXL3_T EXL3_AVX512
+#define EXL3_USE_W16_PAIR 0
 #define EXL3_BSUM_CONSTS const __m512i ones8 = _mm512_set1_epi8(1), ones16 = _mm512_set1_epi16(1);
 #define EXL3_BSUM(v) _mm512_madd_epi16(_mm512_maddubs_epi16((v), ones8), ones16)
 namespace avx512 {
 #include "exl3_cpu_avx512.inc"
 }  // namespace avx512
+#undef EXL3_USE_W16_PAIR
 #undef EXL3_T
 #undef EXL3_BSUM_CONSTS
 #undef EXL3_BSUM
 #define EXL3_T EXL3_AVX512_VNNI
+#define EXL3_USE_W16_PAIR 0
 #define EXL3_BSUM_CONSTS const __m512i ones8 = _mm512_set1_epi8(1);
 #define EXL3_BSUM(v) _mm512_dpbusd_epi32(_mm512_setzero_si512(), (v), ones8)
 namespace vnni {
@@ -785,12 +788,48 @@ EXL3_AVX2_INLINE void half_pairs(const uint32_t* w, __m256i (&P)[K2]) {
     }
 }
 
-// group G's span: the 32 bits ending at each column's window 3, (b >> sr) | (a << (32 - sr)) per lane
-template <int K2, int G>
+// group G's span: the 32 bits ending at each column's window 3, (b >> sr) | (a << (32 - sr)) per lane.
+// On K2 = 3, 5, 7, even and odd columns always differ by exactly 16 bits (sr = s or s + 16 with 0 <= s < 16).
+// When S is enabled (MAYA_EXL3_AVX2_SHUF=1), fold the 16-bit halfword difference on port 5 first and finish with
+// immediate shifts (vpsrld/vpslld, 1 P0 uop each) instead of per-lane variable shifts (vpsrlvd/vpsllvd, 3 P0 uops each)
+// — and zero shifts when s == 0 (g = 7) or s == 8 (g = 3, pure byte shuffles on port 5).
+template <int K2, int G, bool S = false>
 EXL3_AVX2_INLINE __m256i half_span(const __m256i (&P)[K2]) {
     constexpr const HalfTab<K2>& T = kHalfTab<K2>;
     const __m256i a = _mm256_permutevar8x32_epi32(P[T.pa[G]], _mm256_loadu_si256((const __m256i*) T.ia[G]));
     const __m256i b = _mm256_permutevar8x32_epi32(P[T.pb[G]], _mm256_loadu_si256((const __m256i*) T.ib[G]));
+    if constexpr (S) {
+        constexpr int sr0 = T.sr[G][0], sr1 = T.sr[G][1];
+        constexpr bool alt16 = ((sr0 ^ sr1) == 16) && (T.sr[G][2] == sr0) && (T.sr[G][3] == sr1) &&
+                               (T.sr[G][4] == sr0) && (T.sr[G][5] == sr1) && (T.sr[G][6] == sr0) && (T.sr[G][7] == sr1);
+        if constexpr (alt16) {
+            constexpr int s = sr0 & 15;
+            constexpr int ge_mask = (sr0 >= 16) ? 0x55 : 0xAA;   // 32-bit lane mask where sr == s + 16
+            const __m256i sw16 = _mm256_setr_epi8(
+                2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+                2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
+            const __m256i b_sw = _mm256_shuffle_epi8(b, sw16);
+            const __m256i a_sw = _mm256_shuffle_epi8(a, sw16);
+            const __m256i t = _mm256_blend_epi16(b_sw, a_sw, 0xAA);   // [b_hi, a_lo]
+            const __m256i lo = _mm256_blend_epi32(b, t, ge_mask);
+            if constexpr (s == 0) {
+                return lo;
+            } else if constexpr (s == 8) {
+                const __m256i hi = _mm256_blend_epi32(a, a_sw, ge_mask);
+                constexpr char z = (char) 0x80;
+                const __m256i sh_lo = _mm256_setr_epi8(
+                    1, 2, 3, z, 5, 6, 7, z, 9, 10, 11, z, 13, 14, 15, z,
+                    1, 2, 3, z, 5, 6, 7, z, 9, 10, 11, z, 13, 14, 15, z);
+                const __m256i sh_hi = _mm256_setr_epi8(
+                    z, z, z, 0, z, z, z, 4, z, z, z, 8, z, z, z, 12,
+                    z, z, z, 0, z, z, z, 4, z, z, z, 8, z, z, z, 12);
+                return _mm256_or_si256(_mm256_shuffle_epi8(lo, sh_lo), _mm256_shuffle_epi8(hi, sh_hi));
+            } else {
+                const __m256i hi = _mm256_blend_epi32(a, a_sw, ge_mask);
+                return _mm256_or_si256(_mm256_srli_epi32(lo, s), _mm256_slli_epi32(hi, 32 - s));
+            }
+        }
+    }
     return _mm256_or_si256(_mm256_srlv_epi32(b, _mm256_loadu_si256((const __m256i*) T.sr[G])),
                            _mm256_sllv_epi32(a, _mm256_loadu_si256((const __m256i*) T.sl[G])));
 }
@@ -801,7 +840,7 @@ struct Avx2TileHalf {
     __m256i X[8];   // group g = 2 l + h
     template <int... G>
     EXL3_AVX2_INLINE void spans(const __m256i (&P)[K2], std::integer_sequence<int, G...>) {
-        ((X[G] = half_span<K2, G>(P)), ...);
+        ((X[G] = half_span<K2, G, S>(P)), ...);
     }
     EXL3_AVX2_INLINE void load(const uint32_t* w) {
         __m256i P[K2];
@@ -842,8 +881,7 @@ using Avx2Tile = typename Avx2TileSel<K2, S>::type;
 template <int K2>
 constexpr bool avx2_shuf_any() {
     if constexpr ((K2 & 1) != 0) {
-        for (int jj = 0; jj < 4; ++jj)
-            if (kHalfTab<K2>.dsh[jj] == 8 || kHalfTab<K2>.dsh[jj] == 16) return true;
+        return true;   // half_span immediate-shift / port-5 fold on K2 = 3, 5, 7
     } else {
         constexpr const Avx2Tab<K2 / 2>& T = kAvx2Tab<K2 / 2>;
         for (int r = 0; r < 16; ++r)
@@ -1750,6 +1788,121 @@ void exl3_cpu_band(const Exl3Part& m, const float* xh, float xsum, int c0, float
     float acc[128];
     exl3_cpu_band_acc(m, xh, c0, 0, m.k / 16, acc);
     exl3_cpu_band_out(m, acc, xsum, c0, y);
+}
+
+#if defined(EXL3_X86)
+EXL3_AVX512 void reduce_sum_avx512(const float* base, size_t stride, int count, float* out) {
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps(), a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+    __m512 a4 = _mm512_setzero_ps(), a5 = _mm512_setzero_ps(), a6 = _mm512_setzero_ps(), a7 = _mm512_setzero_ps();
+    for (int q = 0; q < count; ++q) {
+        const float* p = base + (size_t) q * stride;
+        a0 = _mm512_add_ps(a0, _mm512_loadu_ps(p + 0));
+        a1 = _mm512_add_ps(a1, _mm512_loadu_ps(p + 16));
+        a2 = _mm512_add_ps(a2, _mm512_loadu_ps(p + 32));
+        a3 = _mm512_add_ps(a3, _mm512_loadu_ps(p + 48));
+        a4 = _mm512_add_ps(a4, _mm512_loadu_ps(p + 64));
+        a5 = _mm512_add_ps(a5, _mm512_loadu_ps(p + 80));
+        a6 = _mm512_add_ps(a6, _mm512_loadu_ps(p + 96));
+        a7 = _mm512_add_ps(a7, _mm512_loadu_ps(p + 112));
+    }
+    _mm512_storeu_ps(out + 0, a0);
+    _mm512_storeu_ps(out + 16, a1);
+    _mm512_storeu_ps(out + 32, a2);
+    _mm512_storeu_ps(out + 48, a3);
+    _mm512_storeu_ps(out + 64, a4);
+    _mm512_storeu_ps(out + 80, a5);
+    _mm512_storeu_ps(out + 96, a6);
+    _mm512_storeu_ps(out + 112, a7);
+}
+EXL3_AVX2 void reduce_sum_avx2(const float* base, size_t stride, int count, float* out) {
+    __m256 a[16];
+    for (int i = 0; i < 16; ++i) a[i] = _mm256_setzero_ps();
+    for (int q = 0; q < count; ++q) {
+        const float* p = base + (size_t) q * stride;
+        for (int i = 0; i < 16; ++i) a[i] = _mm256_add_ps(a[i], _mm256_loadu_ps(p + i * 8));
+    }
+    for (int i = 0; i < 16; ++i) _mm256_storeu_ps(out + i * 8, a[i]);
+}
+#endif
+
+void exl3_cpu_reduce_sum(const float* base, size_t stride, int count, float* out) {
+#if defined(EXL3_X86)
+    const int t = exl3_cpu_tier();
+    if (t >= 2) { reduce_sum_avx512(base, stride, count, out); return; }
+    if (t == 1) { reduce_sum_avx2(base, stride, count, out); return; }
+#endif
+    for (int cc = 0; cc < 128; ++cc) out[cc] = 0.0f;
+    for (int q = 0; q < count; ++q) {
+        const float* p = base + (size_t) q * stride;
+        for (int cc = 0; cc < 128; ++cc) out[cc] += p[cc];
+    }
+}
+
+#if defined(EXL3_X86)
+EXL3_AVX512 void weighted_sum_avx512(const float* const* ys, const float* ws, int count, int len, float* out) {
+    int e = 0;
+    for (; e + 64 <= len; e += 64) {
+        __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps(), a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+        for (int i = 0; i < count; ++i) {
+            const __m512 w = _mm512_set1_ps(ws[i]);
+            const float* y = ys[i] + e;
+            a0 = _mm512_add_ps(a0, _mm512_mul_ps(w, _mm512_loadu_ps(y + 0)));
+            a1 = _mm512_add_ps(a1, _mm512_mul_ps(w, _mm512_loadu_ps(y + 16)));
+            a2 = _mm512_add_ps(a2, _mm512_mul_ps(w, _mm512_loadu_ps(y + 32)));
+            a3 = _mm512_add_ps(a3, _mm512_mul_ps(w, _mm512_loadu_ps(y + 48)));
+        }
+        _mm512_storeu_ps(out + e + 0, a0);
+        _mm512_storeu_ps(out + e + 16, a1);
+        _mm512_storeu_ps(out + e + 32, a2);
+        _mm512_storeu_ps(out + e + 48, a3);
+    }
+    for (; e + 16 <= len; e += 16) {
+        __m512 a = _mm512_setzero_ps();
+        for (int i = 0; i < count; ++i) a = _mm512_add_ps(a, _mm512_mul_ps(_mm512_set1_ps(ws[i]), _mm512_loadu_ps(ys[i] + e)));
+        _mm512_storeu_ps(out + e, a);
+    }
+    for (; e < len; ++e) {
+        float a = 0.0f;
+        for (int i = 0; i < count; ++i) a += ws[i] * ys[i][e];
+        out[e] = a;
+    }
+}
+EXL3_AVX2 void weighted_sum_avx2(const float* const* ys, const float* ws, int count, int len, float* out) {
+    int e = 0;
+    for (; e + 32 <= len; e += 32) {
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(), a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+        for (int i = 0; i < count; ++i) {
+            const __m256 w = _mm256_set1_ps(ws[i]);
+            const float* y = ys[i] + e;
+            a0 = _mm256_add_ps(a0, _mm256_mul_ps(w, _mm256_loadu_ps(y + 0)));
+            a1 = _mm256_add_ps(a1, _mm256_mul_ps(w, _mm256_loadu_ps(y + 8)));
+            a2 = _mm256_add_ps(a2, _mm256_mul_ps(w, _mm256_loadu_ps(y + 16)));
+            a3 = _mm256_add_ps(a3, _mm256_mul_ps(w, _mm256_loadu_ps(y + 24)));
+        }
+        _mm256_storeu_ps(out + e + 0, a0);
+        _mm256_storeu_ps(out + e + 8, a1);
+        _mm256_storeu_ps(out + e + 16, a2);
+        _mm256_storeu_ps(out + e + 24, a3);
+    }
+    for (; e < len; ++e) {
+        float a = 0.0f;
+        for (int i = 0; i < count; ++i) a += ws[i] * ys[i][e];
+        out[e] = a;
+    }
+}
+#endif
+
+void exl3_cpu_weighted_sum(const float* const* ys, const float* ws, int count, int len, float* out) {
+#if defined(EXL3_X86)
+    const int t = exl3_cpu_tier();
+    if (t >= 2) { weighted_sum_avx512(ys, ws, count, len, out); return; }
+    if (t == 1) { weighted_sum_avx2(ys, ws, count, len, out); return; }
+#endif
+    for (int e = 0; e < len; ++e) {
+        float a = 0.0f;
+        for (int i = 0; i < count; ++i) a += ws[i] * ys[i][e];
+        out[e] = a;
+    }
 }
 
 }  // namespace maya::kernels::cpu

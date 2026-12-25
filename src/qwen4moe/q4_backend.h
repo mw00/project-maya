@@ -57,6 +57,25 @@ namespace q4 {
 
 class model;
 
+// Per-GPU VRAM breakdown after load, for stdout VRAM lines (serve/gpu_map.py: "What fills the GPU").
+struct backend_vram {
+    int32_t     dev        = 0;
+    std::string pci;              // "0000:01:00.0", or empty ("-")
+    bool        integrated = false;
+    uint64_t    total      = 0;
+    uint64_t    free       = 0;
+    uint64_t    weights    = 0;   // dense trunk weights
+    uint64_t    kv         = 0;   // KV cache + state slots + raw indexer keys in VRAM
+    uint64_t    kv_ram     = 0;   // KV pages / raw indexer keys in pinned RAM
+    uint64_t    act        = 0;   // working buffers / scratch / record / logits
+    uint64_t    drafter    = 0;   // MTP block weights
+    uint64_t    pool       = 0;   // routed expert pool on this device
+    uint64_t    slots      = 0;   // routed expert slots on this device
+    int32_t     layer_a    = 0;   // first layer (inclusive)
+    int32_t     layer_b    = 0;   // end layer (exclusive: [layer_a, layer_b))
+    int64_t     ctx        = 0;
+};
+
 // What a backend is and holds, for the engine's start lines and INFO keys (docs/qwen4moe/PROTOCOL.md section 2).
 struct backend_info {
     std::string name;                // "cpu", "cuda", "hip", "sycl"
@@ -67,9 +86,14 @@ struct backend_info {
     int32_t     n_seq_max = 1;       // sequences that can exist at once
     int32_t     n_threads = 0;       // CPU threads it computes with (INFO cpu_threads)
     std::string kv_type;             // what its attention cache stores: "f32", "f16", "q8"
+    int32_t     gpus          = 0;   // GPU device count (>0 on GPU backends)
     uint64_t    experts_total = 0;   // routed experts over every trunk MoE layer (INFO experts)
     uint64_t    experts_vram  = 0;   // of those, held in VRAM (INFO expert_slots)
     uint64_t    experts_ram   = 0;   // held in RAM (INFO ram_slots); the rest are read from the SSD
+    uint64_t    experts_vram_bytes = 0;  // total trunk expert bytes resident in VRAM
+    uint64_t    experts_ram_bytes  = 0;  // total trunk expert bytes resident in RAM
+    uint64_t    experts_file_bytes = 0;  // total trunk expert bytes kept only on drive/file
+    std::vector<backend_vram> vram;      // per-GPU VRAM map emitted before READY
     bool        embd_input         = false;  // append() takes embedding rows (pictures)
     bool        mtp                = false;  // draft() works
     int32_t     verify_window      = 0;      // max inputs of one on-device verify-window append (0: none)
@@ -92,6 +116,11 @@ struct backend_counters {
     uint64_t expert_hits    = 0;  // expert-cache hits (0 without an expert cache)
     uint64_t expert_lookups = 0;  // expert-cache lookups
     uint64_t inputs         = 0;  // inputs run through the trunk
+    uint64_t vram_hits      = 0;  // routed expert selections served from VRAM
+    uint64_t vram_lookups   = 0;  // total routed expert selections (VRAM + RAM + file)
+    uint64_t ram_fetches    = 0;  // routed expert selections served from RAM
+    uint64_t disk_fetches   = 0;  // actual drive-tier expert reads (ring misses)
+    uint64_t promotions     = 0;  // experts promoted into VRAM
 };
 
 enum class logits_mode : uint8_t {
@@ -176,6 +205,13 @@ struct append_result {
     std::vector<restore_point> snaps;       // the restore points taken (in snap_at order)
 };
 
+// One decode plan per distinct sequence. Inputs and output vectors live through append_batch().
+struct append_entry {
+    int32_t        seq = -1;
+    seq_input      in;
+    append_options opt;
+};
+
 // One entry of a batched step: the next input of one sequence, and the logits it wants back.
 struct step_input {
     int32_t              seq        = -1;      // an existing sequence
@@ -213,6 +249,22 @@ class backend {
     // id is outside the vocabulary, or the input is malformed. On a stop the sequence holds exactly the inputs of the
     // completed steps: n_done of them.
     virtual append_result append(int32_t seq, const seq_input & in, const append_options & opt) = 0;
+
+    // Whether several sequences can keep their verification windows open across appends.
+    virtual bool grouped_verify() const { return false; }
+
+    // Each entry owns its outputs. On failure clear the affected sequences as for step_batch().
+    virtual void append_batch(const std::vector<append_entry> & entries) {
+        for (const auto & e : entries) {
+            if (e.opt.progress || !e.opt.snap_at.empty() ||
+                (entries.size() > 1 && e.opt.verify_window && !grouped_verify())) {
+                throw error("append_batch: unsupported progress, restore points or shared verify window");
+            }
+        }
+        for (const auto & e : entries) {
+            append(e.seq, e.in, e.opt);
+        }
+    }
 
     // --- a batched step ------------------------------------------------------------------------------------------
     // One input (a token) appended to each of several sequences and each one's last row of logits, in one call: what
@@ -362,6 +414,16 @@ class backend {
     }
     virtual bool tap_read(int32_t seq, std::vector<float> & out) {
         (void) seq;
+        out.clear();
+        return false;
+    }
+
+    // Enable mixed HC taps on an empty, single-slot target. Replaces tap_layers().
+    // Read [first, seq_len) in token, layer (20,24,28,32,36), embedding order.
+    // Only the last 2048 inputs are available. External prefix loads and deep
+    // rewinds can leave gaps; false means the drafter must skip that prefix.
+    virtual bool dflash_taps() { return false; }
+    virtual bool dflash_read(int32_t, int64_t, std::vector<float> & out) {
         out.clear();
         return false;
     }

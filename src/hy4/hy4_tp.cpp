@@ -26,6 +26,9 @@
 #endif
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #if defined(__x86_64__)   // (GCC / Clang: the F16C sums below; MSVC takes the scalar loop)
 #define HY4_X86 1
 #endif
@@ -224,7 +227,21 @@ __attribute__((target("f16c,avx2"))) void pack16_f16c(const float* acc, int E, f
     for (int k = 0; k + 8 <= E; k += 8)
         _mm_storeu_si128((__m128i*) (out + k), _mm256_cvtps_ph(_mm256_mul_ps(_mm256_loadu_ps(acc + k), vi), 0));
 }
-const bool g_f16c = __builtin_cpu_supports("f16c") && __builtin_cpu_supports("avx2");
+bool has_f16c_avx2() {
+#if defined(_MSC_VER)
+    int r[4];
+    __cpuid(r, 1);
+    const bool f16c = ((r[2] >> 29) & 1) != 0;
+    const bool osx = ((r[2] >> 27) & 1) != 0;
+    const bool avx = ((r[2] >> 28) & 1) != 0;
+    if (!f16c || !osx || !avx || (_xgetbv(0) & 6) != 6) return false;
+    __cpuidex(r, 7, 0);
+    return ((r[1] >> 5) & 1) != 0;
+#else
+    return __builtin_cpu_supports("f16c") && __builtin_cpu_supports("avx2");
+#endif
+}
+const bool g_f16c = has_f16c_avx2();
 #endif
 }  // namespace
 

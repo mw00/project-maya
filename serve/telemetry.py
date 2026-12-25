@@ -1052,6 +1052,8 @@ class _Amd:
         out = {"util": self._int(os.path.join(self.dev, "gpu_busy_percent")),
                "mem_used": mem_used,
                "mem_total": mem_total}
+        if self._integrated and vram_total is not None:
+            out["vram_dedicated"] = vram_total
         if self.hwmon:
             t = self._int(os.path.join(self.hwmon, "temp1_input"))
             out["temp"] = t / 1000.0 if t is not None else None
@@ -1649,7 +1651,7 @@ class _CpuRamFallback:
 # ------------------------------------------------------------------------------------------------ the sampler
 class Telemetry:
     def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False, reader: _Reader | None = None,
-                 start=True, busy=None, intel=False):
+                 start=True, busy=None, intel=False, extra_amd=None, extra_nv=None):
         """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpu_index`: the card the
         engine runs on, numbered as nvidia-smi and NVML number them (by PCI bus); `gpu_indices`: all of them when
         the model is split across several (issue #112) - the gpu_* readings are then their total (memory, power,
@@ -1673,6 +1675,7 @@ class Telemetry:
         idx = list(gpu_indices) if gpu_indices and len(gpu_indices) > 1 else [gpu_index]
         self.nv = None
         self.amd = None                              # [(index, _Amd / _WinGpu)]: AMD cards (sysfs / Windows counters)
+        self.sources = []                            # [(display_idx, kind, hw_idx, reader_or_None)]
         cards = []
         if intel:   # (the Intel backend: an Arc card, read as an AMD one is - no NVML asked)
             self.amd = [(i, intel_card(i)) for i in idx]
@@ -1682,6 +1685,8 @@ class Telemetry:
             self.nv = reader or _reader()
             info = self.nv.call({"op": "info", "idx": idx}) or {}
             cards = [g for g in info.get("gpus") or [] if g and g.get("ok")]
+            for g in cards:
+                self.sources.append((int(g["index"]), "nv", int(g["index"]), None))
             if not cards:
                 # auto-detect: NVML found no card at all - try the amdgpu sysfs (a HIP setup that does not say so)
                 found = [(i, amd_card(i)) for i in idx]
@@ -1690,6 +1695,34 @@ class Telemetry:
         if self.amd is not None:
             self.amd = [(i, g) for i, g in self.amd if g.ok()]
             cards = [{"index": i, "pci": g.pci(), "name": g.name()} for i, g in self.amd]
+            self.sources = [(i, "amd", i, g) for i, g in self.amd]
+        # Cross-vendor mixed GPUs (e.g. CUDA lead + AMD HIP helper, or AMD HIP lead + NVIDIA CUDA helper):
+        if extra_amd:
+            seen_pci = {c.get("pci") for c in cards if c.get("pci")}
+            next_i = (max(int(c["index"]) for c in cards) + 1) if cards else 0
+            for ai in extra_amd:
+                g = amd_card(int(ai))
+                if g.ok() and (not g.pci() or g.pci() not in seen_pci):
+                    cards.append({"index": next_i, "pci": g.pci(), "name": g.name()})
+                    self.sources.append((next_i, "amd", int(ai), g))
+                    if g.pci():
+                        seen_pci.add(g.pci())
+                    next_i += 1
+        if extra_nv:
+            seen_pci = {c.get("pci") for c in cards if c.get("pci")}
+            next_i = (max(int(c["index"]) for c in cards) + 1) if cards else 0
+            if self.nv is None:
+                self.nv = reader or _reader()
+            nv_idx = [int(x) for x in extra_nv]
+            info_nv = self.nv.call({"op": "info", "idx": nv_idx}) or {}
+            for g in info_nv.get("gpus") or []:
+                if g and g.get("ok") and (not g.get("pci") or g.get("pci") not in seen_pci):
+                    hw_i = int(g["index"])
+                    cards.append({"index": next_i, "pci": g.get("pci"), "name": g.get("name")})
+                    self.sources.append((next_i, "nv", hw_i, None))
+                    if g.get("pci"):
+                        seen_pci.add(g.get("pci"))
+                    next_i += 1
         self.idx = [int(g["index"]) for g in cards]
         self.cards = [(int(g["index"]), g.get("pci"), g.get("name")) for g in cards]   # (the GPU map's)
         try:
@@ -1698,10 +1731,15 @@ class Telemetry:
         except ImportError:
             self.ps = None
         self.fallback = _CpuRamFallback()
+        vendors = []
+        for _, kind, _, _ in self.sources:
+            tag = "intel" if (intel and kind == "amd") else ("hip" if kind == "amd" else "cuda")
+            if tag not in vendors:
+                vendors.append(tag)
         self.static = {
             "gpu_name": " + ".join(g.get("name") or "?" for g in cards) if cards else None,
             "gpu_count": len(cards) or 1,
-            "gpu_backend": "intel" if intel else ("hip" if self.amd is not None else ("cuda" if cards else None)),
+            "gpu_backend": "+".join(vendors) if vendors else ("intel" if intel else ("hip" if self.amd is not None else ("cuda" if cards else None))),
             "cpu_name": _cpu_name(),
             "cores": (self.ps.cpu_count(logical=False) if self.ps else None) or None,
             "threads": os.cpu_count(),
@@ -1726,14 +1764,25 @@ class Telemetry:
         return (c.read_bytes - prev[1]) / dt / 2**20, (c.write_bytes - prev[2]) / dt / 2**20
 
     def _gpu_reads(self):
-        """[(index, readings)] of the cards that answered (the reader's, or the sysfs files'; [] when nothing).  An AMD
-        card's processes are not listed (procs None: amdgpu's fdinfo names them, in a layout not read here)."""
-        if not self.idx:
+        """[(index, readings)] of the cards that answered (NVML, amdgpu sysfs, or both for mixed-vendor GPUs)."""
+        if not self.sources:
             return []
-        if self.amd is not None:
-            return [(i, dict(g.read(), procs=None)) for i, g in self.amd]
-        rep = self.nv.call({"op": "read", "idx": self.idx}) or {}
-        return [(i, r) for i, r in zip(self.idx, rep.get("gpus") or []) if isinstance(r, dict)]
+        nv_sources = [(disp_i, hw_i) for disp_i, kind, hw_i, _ in self.sources if kind == "nv"]
+        nv_by_hw: dict[int, dict] = {}
+        if nv_sources and self.nv is not None:
+            hw_list = [hw_i for _, hw_i in nv_sources]
+            rep = self.nv.call({"op": "read", "idx": hw_list}) or {}
+            for hw_i, r in zip(hw_list, rep.get("gpus") or []):
+                if isinstance(r, dict):
+                    nv_by_hw[hw_i] = r
+        out = []
+        for disp_i, kind, hw_i, obj in self.sources:
+            if kind == "nv":
+                if hw_i in nv_by_hw:
+                    out.append((disp_i, nv_by_hw[hw_i]))
+            else:
+                out.append((disp_i, dict(obj.read(), procs=None)))
+        return out
 
     def sample(self):
         s = {}
@@ -1775,12 +1824,16 @@ class Telemetry:
                         entry["pcie_tb_gen"] = r.get("pcie_tb_gen")
                     if r.get("integrated"):
                         entry["integrated"] = True
+                    if r.get("vram_dedicated") is not None:
+                        entry["vram_dedicated"] = r.get("vram_dedicated")
                     s["gpus"].append(entry)
             s.update({f"gpu_{k}": v for k, v in g.items()})
             # each card's memory and the processes holding it, for the Monitor's map of a GPU (serve/gpu_map.py)
             by = dict(reads)
             s["vram"] = [{"index": i, "pci": pci, "name": name, "used": by[i].get("mem_used"),
                           "total": by[i].get("mem_total"),
+                          "integrated": bool(by[i].get("integrated")),
+                          "vram_dedicated": by[i].get("vram_dedicated"),
                           "procs": None if by[i].get("procs") is None else {int(p): b for p, b in by[i]["procs"]}}
                          for i, pci, name in self.cards if i in by]
         if self.ps:

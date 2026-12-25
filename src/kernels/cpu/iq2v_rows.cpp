@@ -19,7 +19,10 @@
 // its three vector ports are the limit); 2 AVX2 + AVX-VNNI, shifted indices, scales by vpshufb, vpdpwssd (Zen 5's
 // best AVX2 form); 3 AVX-512 (F BW VL DQ VBMI BITALG VNNI): a pair of chunks a zmm, the fields by vpmultishiftqb, the
 // sign bytes by vpermi2b from ksigns_iq2xs, a pair's 64 sign bits one vpshufbitqmb, q8 negated under that mask, the
-// scales one vpermb a pair (the zmm's two halves - one chunk each - added at the block's end: ggml's lanes).
+// scales one vpermb a pair (the zmm's two halves - one chunk each - added at the block's end: ggml's lanes);
+// 4 AVX2 without AVX-VNNI, one 32-bit load a chunk for its four indices and the grid's four entries by scalar loads
+// built with vmovq/vpinsrq/vinserti128 (a2g; Zen 3's best: tab4's four byte loads, four broadcast loads and three
+// blends cost more there, and 256-bit integer ops are two uops).
 // Every form gives the same bits (own_check against ggml-cpu's dot, and the lane's own test), so the choice is time only.
 
 #include "maya/kernels/cpu/iq2v_rows.hpp"
@@ -143,13 +146,20 @@ constexpr Tabs kT{};
 #define IQ2A_NS a2
 #define IQ2A_ATTR IQX_TARGET("avx2,fma")
 #define IQ2A_VNNI 0
+#define IQ2A_GR 0
 #include "iq2v_avx2.inc"
 #if defined(IQ2V_AVXVNNI)
 #define IQ2A_NS a2v
 #define IQ2A_ATTR IQX_TARGET("avx2,fma,avxvnni")
 #define IQ2A_VNNI 1
+#define IQ2A_GR 0
 #include "iq2v_avx2.inc"
 #endif
+#define IQ2A_NS a2g
+#define IQ2A_ATTR IQX_TARGET("avx2,fma")
+#define IQ2A_VNNI 0
+#define IQ2A_GR 1
+#include "iq2v_avx2.inc"
 #endif
 
 // ---- the AVX-512 form (3)
@@ -302,16 +312,18 @@ namespace {
 #define IQ2V_ZROWS(f) f<NT>(w, rb, nb, y, o, r0, r1)
 #endif
 
-// rows [r0, r1) of form v for nt tokens, 4 a pass (act: Q8_K rows of n values): v 1-3 IQ2_XXS's forms, 11-13 IQ2_S's
+// rows [r0, r1) of form v for nt tokens, 4 a pass (act: Q8_K rows of n values): v 1-4 IQ2_XXS's forms, 11-14 IQ2_S's
 template <int NT>
 void pass(int v, const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* o, int r0, int r1) {
     if (v >= 11) {   // (IQ2_S: 10 + its form)
+        if (v == 14) return a2g::rows2s<NT, 0>(w, rb, nb, y, o, r0, r1);
         if (v == 13) return IQ2V_ZROWS(rowszs);
 #if defined(IQ2V_AVXVNNI)
         if (v == 12) return a2v::rows2s<NT>(w, rb, nb, y, o, r0, r1);
 #endif
         return a2::rows2s<NT>(w, rb, nb, y, o, r0, r1);
     }
+    if (v == 4) return a2g::rows2<NT, 0, 1>(w, rb, nb, y, o, r0, r1);
     if (v == 3) return IQ2V_ZROWS(rowsz);
 #if defined(IQ2V_AVXVNNI)
     if (v == 2) return a2v::rows2<NT, 0, 0>(w, rb, nb, y, o, r0, r1);

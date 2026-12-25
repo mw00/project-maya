@@ -21,6 +21,8 @@
 #if defined(Q4_GPU_SYCL)
 #    include "../../../src/qwen4moe/sycl/q4s_attn.cpp"
 #    include "../../../src/qwen4moe/sycl/q4s_qsa.cpp"
+#elif defined(Q4_TEST_METAL)  // tests/qwen4moe/metal/test_qsa_metal.cpp: the Metal launchers
+#    include "metal/q4t_metal.h"
 #elif !defined(Q4T_LINKED_LAUNCHERS)
 #    include "../../../src/qwen4moe/gpu/q4g_attn.cu"
 #    include "../../../src/qwen4moe/gpu/q4g_qsa.cu"
@@ -192,6 +194,73 @@ Q4T_CASE(qsa_steps_and_restore) {
                   "%s: restore != fresh (attention)", kv_name(kt));
     }
     q4t::record("qsa one step = steps of one; restore inside a pool = fresh, every KV type", "B", 0, 0,
+                q4t::failures() == 0);
+}
+
+// multi-turn snap_prev: when st.n0 % kp != 0 and c_prev0 < st.n0, leading pool cells [c_prev0, st.n0) must be preserved
+Q4T_CASE(qsa_snap_prev_multiturn) {
+    const int cases[][2] = { { 2, 2 }, { 1, 2 }, { 5, 3 }, { 6, 5 } };
+    for (uint32_t kt : { q4a_kv_f32, q4a_kv_f16, q4a_kv_q8_0 }) {
+        for (const auto & cs : cases) {
+            const int n0 = cs[0], T = cs[1];
+            q4t::attn_dims d;
+            d.kt = kt, d.top_k = 16, d.n_ctx = 256;
+            const uint64_t rbytes = q4a_kv_row_bytes(kt, d.idim);
+            const size_t   live   = (size_t) ((n0 + T - 1) % d.kp) * (size_t) rbytes;
+
+            q4t::attn_env ref(d), got(d);
+            q4t::rng      r1(313 + kt * 17 + n0 * 7 + T), r2(313 + kt * 17 + n0 * 7 + T);
+            q4t::random_weights(ref, r1), q4t::random_weights(got, r2);
+
+            // Turn 1: n0 tokens (st.n0 % kp != 0)
+            const std::vector<int32_t> pos1_r = q4t::random_step(ref, r1, n0);
+            const std::vector<int32_t> pos1_g = q4t::random_step(got, r2, n0);
+            ref.kraw.up();
+            ref.begin_step(n0, pos1_r, nullptr, nullptr);
+            ref.run_device(n0, q4a_attn_ta);
+            ref.n0 += n0;
+            got.kraw.up();
+            got.begin_step(n0, pos1_g, nullptr, nullptr);
+            got.run_device(n0, q4a_attn_ta);
+            got.n0 += n0;
+
+            // Turn 2: ref runs T-1 tokens; got runs T tokens with zero-initialized snap_prev
+            const std::vector<int32_t> pos2_g = q4t::random_step(got, r2, T);
+            std::vector<int32_t>       pos2_r(pos2_g.begin(), pos2_g.begin() + (size_t) (T - 1) * 3);
+            std::copy(got.kraw.h.begin(), got.kraw.h.begin() + (size_t) (T - 1) * d.idim, ref.kraw.h.begin());
+            ref.kraw.up();
+            ref.begin_step(T - 1, pos2_r, nullptr, nullptr);
+            ref.run_device(T - 1, q4a_attn_ta);
+            ref.n0 += T - 1;
+
+            got.kraw.up();
+            got.begin_step(T, pos2_g, nullptr, nullptr);
+            q4t::mirror<uint8_t> snap;
+            snap.alloc((size_t) got.slot_bytes);
+            std::fill(snap.h.begin(), snap.h.end(), 0);
+            snap.up();
+            q4a_qsa_pool pa = got.pool_args(true, T);
+            pa.st.snap_prev = snap.ptr(true);
+#if defined(Q4_GPU_SYCL)
+            q4s_qsa_pool(q4t::queue(), pa, got.lay.pools_cap);
+#else
+            q4g_qsa_pool((q4g_stream_t) 0, pa, got.lay.pools_cap);
+#endif
+            q4t::dev_sync();
+
+            const std::vector<uint8_t> ref_st  = ref.state.down();
+            const std::vector<uint8_t> got_sp  = snap.down();
+            size_t                     mism    = 0;
+            for (size_t i = 0; i < live; ++i) {
+                if (got_sp[i] != ref_st[i]) {
+                    ++mism;
+                }
+            }
+            Q4T_CHECK(mism == 0, "%s n0=%d T=%d: snap_prev differs on %zu/%zu live bytes", kv_name(kt), n0, T, mism,
+                      live);
+        }
+    }
+    q4t::record("qsa multi-turn snap_prev preserves leading pool cells, every KV type", "B", 0, 0,
                 q4t::failures() == 0);
 }
 

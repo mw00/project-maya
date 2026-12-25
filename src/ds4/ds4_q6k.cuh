@@ -10,8 +10,8 @@
 namespace maya::ds4 {
 
 constexpr int kQ6kBytes = 210;
-constexpr int kEngramQ8 = 4;
-constexpr int kEngramQ4 = 5;
+constexpr int kEngramQ8 = 6;
+constexpr int kEngramQ4 = 7;
 constexpr int kQ4BlockBytes = 144;
 constexpr int kQ8BlockBytes = 34;
 

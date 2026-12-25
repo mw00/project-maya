@@ -170,6 +170,16 @@ class Dashboard(unittest.TestCase):
         self.engine.info.update(mtp=1)
         self.assertEqual(json.loads(self.req("GET", "/metrics")[2])["engine"]["speculation"], ["MTP"])
 
+    def test_nemochonk_running_capacity_and_drafters(self):
+        self.engine.info.update(engine_kind="nemochonk", spec="mtp+lookup")
+        self.engine.multi = 4
+        engine = json.loads(self.req("GET", "/metrics")[2])["engine"]
+        self.assertEqual((engine["parallel"], engine["speculation"]), (4, ["MTP", "Lookup"]))
+        self.engine.multi = 0
+        self.engine.info.update(spec="off")
+        engine = json.loads(self.req("GET", "/metrics")[2])["engine"]
+        self.assertEqual((engine["parallel"], engine["speculation"]), (1, []))
+
     def test_stat_lines_carry_the_draft_counts_and_the_ssd_bytes(self):
         # the engines' STAT lines (GLM, CYBER-FROST, DeepSeek, MiniMax): live draft_acc / draft_off and disk_gb reach the
         # Monitor's tiers.now as numbers
@@ -987,6 +997,78 @@ console.log(JSON.stringify({glm: sv.tierShares(n, {experts: 2000}), none: sv.tie
         self.assertIsNone(got["none"]["diskGb"])                                   # (an engine that reports no bytes: the count alone)
         self.assertEqual((got["full"]["disk"], got["full"]["diskGb"]), (0, 0))
 
+    def test_live_requests_are_a_bar_each_when_several_answer_at_once(self):
+        # The Monitor's Right now (and the sidebar's status): one bar per request in the engine now (live.requests) -
+        # each its own state and figures: reading its prompt, writing with its phase, or waiting for its turn - where
+        # the single live fields switch between the requests when several answer at once (--parallel: in and out)
+        got = self.node("""
+const sb = await import(web + "/sidebar.js");
+const live = {state: "generating", active: 2, queued: 1, tok_s: 15.5, requests: [
+  {id: 4, state: "reading", phase: "reading the prompt", prompt_tokens: 10000, prompt_read: 6144, prompt_total: 10000,
+   prompt_reused: 4096, generated: 0, max_tokens: 32768, elapsed_s: 20, tok_s: null},
+  {id: 5, state: "generating", phase: "thinking", prompt_tokens: 500, prompt_read: 500, prompt_total: 500,
+   prompt_reused: 100, generated: 2177, max_tokens: 32768, elapsed_s: 581.2, tok_s: 4.3},
+  {id: 6, state: "queued", phase: "reading the prompt", prompt_tokens: 8000, prompt_read: null, prompt_total: null,
+   prompt_reused: null, generated: 0, max_tokens: 4096, elapsed_s: 65.4, tok_s: null}]};
+const one = {id: 7, state: "generating", phase: "answering", prompt_tokens: 20, prompt_read: 20, prompt_total: 20,
+  prompt_reused: 0, generated: 40, max_tokens: 100, elapsed_s: 5.2, tok_s: 9};
+st.S.conn = "ok"; st.S.health = {max_context: 32768}; st.S.reload = null; st.S.updateWatch = null;
+st.S.metrics = {live};
+const out = {rows: sv.liveRows(live), plain: sv.liveRows({state: "generating", requests: [one]}),
+             none: sv.liveRows({state: "idle"})};
+out.status = sb.status().text; out.statusPlain = sb.status(true).text;
+// one reading its prompt alone: percentage and detail from its own progress
+st.S.metrics = {live: {state: "reading", active: 1, queued: 0, tok_s: null, requests: [
+  {id: 8, state: "reading", phase: "reading the prompt", prompt_tokens: 10000, prompt_read: 6144, prompt_total: 10000,
+   prompt_reused: 4096, generated: 0, max_tokens: 32768, elapsed_s: 20, tok_s: null}]}};
+out.read = sb.status().text; out.readPlain = sb.status(true).text;
+// only a request waiting for its turn
+st.S.metrics = {live: {state: "idle", active: 0, queued: 1, requests: [{id: 9, state: "queued", elapsed_s: 5}]}};
+out.queued = sb.status().text;
+// an older server: no live.requests, the one status as before
+st.S.metrics = {live: {state: "generating", active: 2, queued: 0, tok_s: 9.5}};
+out.old = sb.status().text;
+st.S.metrics = {live: {state: "idle", active: 0, queued: 0}};
+out.idle = sb.status().text;
+console.log(JSON.stringify(out));""")
+        r = got["rows"]
+        self.assertEqual((r[0]["state"], r[0]["label"], r[0]["tone"], r[0]["detail"]), ("reading", "Reading", "info", "6,144 / 10,000 prompt tokens"))
+        self.assertAlmostEqual(r[0]["pct"], 61.44)
+        self.assertEqual((r[1]["state"], r[1]["label"], r[1]["tone"]), ("generating", "Thinking", "accent"))
+        self.assertEqual(r[1]["detail"], "2,177 tokens · 4.3 tok/s · 9 min 41 s")
+        self.assertAlmostEqual(r[1]["pct"], 100 * 2177 / 32768)
+        self.assertEqual((r[2]["state"], r[2]["label"], r[2]["tone"], r[2]["pct"], r[2]["detail"]),
+                         ("queued", "Waiting", "muted", None, "for its turn · 65 s"))
+        self.assertEqual([x["id"] for x in r], [4, 5, 6])             # (each its own key: the bars keep their order)
+        self.assertEqual(got["plain"][0]["label"], "Answering")
+        self.assertEqual(got["plain"][0]["detail"], "40 tokens · 9.0 tok/s · 5.2 s")
+        self.assertEqual(got["none"], [])                              # (an older server - or idle: no rows)
+        self.assertEqual(got["status"], "Writing · 15.5 tok/s · 2 at once · 1 queued")
+        self.assertEqual(got["statusPlain"], "Writing")
+        self.assertEqual(got["read"], "Reading · 61%")
+        self.assertEqual(got["readPlain"], "Reading")
+        self.assertEqual(got["queued"], "1 queued")
+        self.assertEqual(got["old"], "Writing · 9.5 tok/s · 2 at once")
+        self.assertEqual(got["idle"], "Idle · 32K context")
+
+    def test_nemochonk_expert_homes_show_from_info_before_any_answer(self):
+        # Nano (maya-nemochonk): the INFO line carries the experts' homes (expert_slots in VRAM, ram_slots in RAM) - the
+        # Monitor's "Where the experts live" card shows from the start, before the first STAT reading; a STAT wins once
+        # it arrives; the CPU backend keeps no GPU placement (the card stays off there).
+        got = self.node("""
+const m = await import(web + "/monitor.js");
+const eng = {engine_kind: "nemochonk", backend: "cuda", experts: 14336, expert_slots: 12993, ram_slots: 1343,
+             vram_gb: "24.64", ram_gb: "2.59"};
+const info = sv.tierShares({}, eng);
+const stat = sv.tierShares({vram_used: 12000, ram_used: 2336, vram_gb: 22.9, ram_gb: 4.6}, eng);
+const cpu = sv.tierShares({}, {engine_kind: "nemochonk", backend: "cpu", experts: 14336, expert_slots: 0, ram_slots: 14336});
+console.log(JSON.stringify({info, stat, cpu, set: m.tierSet(eng).map((x) => x.key)}));""")
+        self.assertEqual((got["info"]["vu"], got["info"]["ru"], got["info"]["total"], got["info"]["disk"]), (12993, 1343, 14336, 0))
+        self.assertEqual((got["info"]["vramGb"], got["info"]["ramGb"]), (24.64, 2.59))
+        self.assertEqual((got["stat"]["vu"], got["stat"]["ru"]), (12000, 2336))    # (a STAT reading wins)
+        self.assertEqual(got["cpu"]["vu"], 0)                                     # (no GPU placement guessed on the CPU backend)
+        self.assertEqual(got["set"], ["ram_fetch", "disk", "promo"])
+
     def test_qwen_file_reads_are_named_for_what_they_count_and_the_ssd_tip_needs_ssd_only_experts(self):
         # Mercury's Monitor, Qwen3.8 UD-IQ2_XS on 1x V100: 13,199 experts in VRAM, 11,377 in pinned RAM, none on the SSD
         # alone - but 8.23 experts a token read from the model file; the card said "From SSD" and advised more RAM
@@ -1300,6 +1382,7 @@ st.S.metrics = {engine: {...gpu, kv: "q8"}}; out.gpuQ8 = row("KV cache");
 out.specs = ["mtp+lookup", "lookup", "off", "weird"].map((s) => { st.S.metrics = {engine: {...gpu, spec: s}}; return row("Speculation"); });
 st.S.metrics = {engine: {engine_kind: "ling", kv: "f16", spec: "off"}}; out.ling = [row("KV cache"), row("Speculation")];
 out.lingLicence = row("Licence");
+st.S.metrics = {engine: {engine_kind: "nemochonk", kv: "f16"}}; out.ncLicence = row("Licence");
 st.S.metrics = {engine: {engine_kind: "hy4", experts: 100, vram_slots: 40}}; out.hy4 = row("Experts");
 out.kvb = sv.QWEN4MOE_KV_BYTES;
 out.host = sv.ctxHint(32768, {host: sv.QWEN4MOE_KV_BYTES.cpu, now: 32768});
@@ -1369,6 +1452,8 @@ console.log(JSON.stringify(out));""".replace("HEALTH", json.dumps(health)).repla
         self.assertEqual(got["cpu"]["engine"], "Qwen4 MoE (maya-qwen4moe)")
         self.assertEqual(got["cpu"]["licence"], "Qwen4 engine by Peasant Smith / Project Maya - "
                                                "https://github.com/mw00/project-maya")   # (its licence's notice)
+        self.assertEqual(got["ncLicence"], "Mistral 5 Nano engine by Peasant Smith / Project Maya - "
+                                          "https://github.com/mw00/project-maya")
         self.assertIsNone(got["lingLicence"], "another engine's information shows a Qwen4 licence")
         self.assertTrue(got["cpu"]["kv"].startswith("32-bit (FP32), in RAM, as the CPU backend keeps it whatever --kv"))
         self.assertEqual(got["cpuQ8"], got["cpu"]["kv"])                   # (on the CPU --kv changes nothing yet)
@@ -1401,11 +1486,34 @@ console.log(JSON.stringify(out));""".replace("HEALTH", json.dumps(health)).repla
         self.assertEqual(got["ask"], [['<p class="muted">Its cost here: about 5.8 GB of RAM for the context, computed on the '
                                        'CPU.</p>'], []])
         # (every key the page reads for Qwen4 is one maya-qwen4moe prints in its INFO line)
-        info = (ROOT / "src/qwen4moe/q4_serve.cpp").read_text(encoding="utf-8")
-        info = info[info.index('"INFO engine=%s engine_kind=qwen4moe'):info.index("std::string serve_ready_line")]
+        serve_src = (ROOT / "src/qwen4moe/q4_serve.cpp").read_text(encoding="utf-8")
+        info = serve_src[serve_src.index('"INFO engine=%s engine_kind=qwen4moe'):serve_src.index("std::string serve_ready_line")]
         for k in ("engine_kind=qwen4moe", "kv=%s", "experts=%llu", "expert_slots=%llu", "ram_slots=%llu", "spec=%s",
-                  "mtp=%d", "backend=%s"):                     # (backend: the Monitor's CPU / GPU figures, server.js)
+                  "mtp=%d", "backend=%s", "vram_slots=%llu", "vram_gb=%s", "ram_gb=%s", "disk_gb=%s"):
             self.assertIn(k, info)
+        for k in ("vram_hit=", "ram_fetch=", "disk=", "promo=", "vram_used=", "ram_used=", "vram_gb=", "ram_gb=",
+                  "disk_gb=", "VRAM dev="):
+            self.assertIn(k, serve_src)
+        draft_src = (ROOT / "src/qwen4moe/q4_draft.cpp").read_text(encoding="utf-8")
+        for k in ("draft_acc=", "draft_off="):
+            self.assertIn(k, draft_src)
+        # GPU Qwen4: pre-STAT tierShares fallback from INFO and live speculationView from STAT draft_acc/draft_off
+        q4_live = self.node("""
+const gpu = {engine_kind: "qwen4moe", model: "qwen4-35b-a3b", backend: "cuda", kv: "f16", max_context: 131072,
+  experts: 10240, expert_slots: 6464, vram_slots: 6464, ram_slots: 3776,
+  vram_gb: "9.85", ram_gb: "5.76", disk_gb: "0.00", spec: "mtp", mtp: 1, speculation: ["MTP"]};
+const cpu = {engine_kind: "qwen4moe", model: "qwen4-35b-a3b", backend: "cpu", kv: "f16", experts: 10240,
+  expert_slots: 0, ram_slots: 10240, spec: "off", mtp: 0};
+const now = 1000;
+const liveSpec = sv.speculationView({engine: gpu, live: {state: "generating", elapsed_s: 5, spec_off: false},
+  tiers: {now: {time: now - 1, draft_acc: 30, draft_off: 40}}}, now);
+console.log(JSON.stringify({preGpu: sv.tierShares({}, gpu), preCpu: sv.tierShares({}, cpu), liveSpec}));""")
+        self.assertEqual(q4_live["preGpu"], {"vu": 6464, "ru": 3776, "total": 10240, "disk": 0,
+                                             "vramGb": 9.85, "ramGb": 5.76, "diskGb": 0.0})
+        self.assertEqual(q4_live["preCpu"]["vu"], 0)
+        self.assertEqual(q4_live["liveSpec"]["state"], "kept")
+        self.assertEqual(q4_live["liveSpec"]["short"], "75%")
+        self.assertEqual(q4_live["liveSpec"]["detail"], "30 of 40 drafted")
         turbo = (ROOT / "serve/web/turbo.js").read_text(encoding="utf-8")
         self.assertIn('["hy4", "ik2", "ling", "qwen4"].includes(familyOf())', turbo)   # (no expert skipping to promise)
 
@@ -1476,9 +1584,10 @@ console.log(JSON.stringify(out));""", fields=True)
         self.assertIn("never too big to offer", model["Fit"][1])
         self.assertEqual(model["Drafting"][0], "--drafting auto")
         self.assertIn("The CPU backend drafts nothing yet", model["Drafting"][1])
-        self.assertTrue(model["Images"][1].startswith("Coming soon: Qwen4-35B-A3B reads text only"))
-        self.assertTrue(model["Answers at once"][1].startswith("Coming soon"))
-        self.assertIsNone(model["Images"][0])                               # (no switch, no flag: nothing to set yet)
+        self.assertEqual(model["Images"][0], "--mmproj")                       # (a switch now: the vision tower is in the engine)
+        self.assertIn("without its vision projector", model["Images"][1])            # (this config was set up without --mmproj)
+        self.assertEqual(model["Answers at once"][0], "--parallel")
+        self.assertIn("Up to 8", model["Answers at once"][1])
         self.assertIn("The engine runs on the CPU here", mem["GPUs"][1])
         self.assertIn("The engine runs on the CPU here", mem["VRAM kept free"][1])
         self.assertIn("FP32, 47,376 bytes a context token", mem["KV cache"][1])
@@ -1501,17 +1610,17 @@ console.log(JSON.stringify(out));""", fields=True)
         js = (ROOT / "serve/web/models.js").read_text(encoding="utf-8")
         body = js[js.index("function qwen4moeFields"):js.index("\n}\n", js.index("function qwen4moeFields"))]
         flags = {a or b for a, b in re.findall(r'flag=(?:"([^"]+)"|\$\{"([^"]+) ")', body)}
-        self.assertEqual(flags, {"--drafting", "--reserve-gb", "--kv", "--prefill-chunk", "--cpu-threads"})
+        self.assertEqual(flags, {"--drafting", "--mmproj", "--parallel", "--reserve-gb", "--kv", "--prefill-chunk", "--cpu-threads"})
         # (each one a flag maya-qwen4moe takes - its own usage text - and a setting the server writes for it)
         usage = (ROOT / "src/qwen4moe/q4_main.cpp").read_text(encoding="utf-8")
         for f in flags | {"--max-context", "--gpus"}:
             self.assertRegex(usage, r'"  [^"]*' + re.escape(f) + r"\b", f)
         self.assertIn("contextRow(", body)                                  # (--max-context)
         self.assertIn("gpus,", body)                                        # (--gpus: the GPUs row)
-        for word in ("--parallel", "--vision", "--mmproj", "--tp", "--ple", "--mtp", "Switch", "Stepper", "Tensor"):
+        for word in ("--vision", "--tp", "--ple", "--mtp", "Tensor"):
             self.assertNotIn(word, body)
         from serve import models as M
-        sent = {"context", "draft", "gpus", "kv", "reserve_gb", "prefill_chunk", "cpu_threads"}
+        sent = {"context", "images", "draft", "gpus", "kv", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads"}
         self.assertTrue(sent <= set(M.QWEN4MOE_KEYS))
         self.assertEqual(M.QWEN4MOE_KV, ("q8", "f16"))                    # (int8 first: the default)
         self.assertEqual(M.QWEN4MOE_CONTEXTS, [8192, 32768, 65536, 131072, 262144, 524288, 1048576])
@@ -1574,6 +1683,180 @@ console.log(JSON.stringify({m1: sv.ctxStopsIn(r1m, 131072), m256: sv.ctxStopsIn(
         self.assertEqual(got["none"], [])
         self.assertEqual(got["win"], "Up to 32K the whole cache stays in VRAM.")
         self.assertTrue(got["past"].startswith("≈ 1.5 GB of RAM for the context"), got["past"])
+
+    def test_monitor_uma_topology_and_ram_tier_kind(self):
+        # Automatic unified / carve-out / mixed / discrete detection and owned vs OS page-cache RAM classification
+        from serve import gpu_map
+        parsed = gpu_map.parse("VRAM dev=0 pci=0000:49:00.0 integrated=1 total=188978561024 free=106715052852 "
+                               "weights=6846494976 kv=33055744 kv_ram=0 act=1234956288 drafter=4129658880 window=0 "
+                               "pool=54244270080 helper=0 tail=0 borrow=0 vision=0 vision_own=0 prompt=1360433152 "
+                               "tp=0 tp_n=1 slots=7628 ctx=32768 layers=0-39")
+        self.assertEqual(parsed["integrated"], 1)
+        gm = gpu_map.view([parsed], [{"index": 0, "pci": "0000:49:00", "name": "AMD Gorgon Halo",
+                                      "used": 64 << 30, "total": 176 << 30, "integrated": True,
+                                      "vram_dedicated": 512 << 20, "procs": None}], engine_pid=None)
+        self.assertTrue(gm[0]["integrated"])
+        self.assertEqual(gm[0]["vram_dedicated"], 512 << 20)
+        got = self.node("""
+const m = await import(web + "/monitor.js");
+const GiB = 2 ** 30;
+console.log(JSON.stringify({
+  kindCache: m.ramTierKind({ram_used: 800, ram_kind: "cache"}, {engine_kind: "ds4"}),
+  kindOwned: m.ramTierKind({ram_used: 800, ram_kind: "owned"}, {engine_kind: "ds4"}),
+  kindLegacyCache: m.ramTierKind({ram_used: 800}, {engine_kind: "ds4", ram_experts: 0}),
+  kindLegacyOwned: m.ramTierKind({ram_used: 800}, {engine_kind: "ds4", ram_experts: 800}),
+  kindGlm: m.ramTierKind({ram_used: 800}, {engine_kind: "glm-fast"}),
+  haloShared: m.memoryTopology({
+    hardware: {ram_total: 125 * GiB, gpu_mem_total: 120 * GiB, gpu_integrated: true,
+               gpus: [{index: 0, integrated: true, vram_dedicated: 0.5 * GiB, mem_total: 120 * GiB}]},
+  }),
+  haloCarve: m.memoryTopology({
+    hardware: {ram_total: 32 * GiB, gpu_mem_total: 96 * GiB, gpu_integrated: true,
+               gpus: [{index: 0, integrated: true, vram_dedicated: 96 * GiB, mem_total: 96 * GiB}]},
+  }),
+  haloCarve64: m.memoryTopology({
+    hardware: {ram_total: 64 * GiB, gpu_mem_total: 64 * GiB,
+               gpus: [{index: 0, integrated: true, vram_dedicated: 64 * GiB, mem_total: 64 * GiB}]},
+  }),
+  mixed: m.memoryTopology({
+    hardware: {ram_total: 188 * GiB, gpu_mem_total: 200 * GiB,
+               gpus: [{index: 0, integrated: true, vram_dedicated: 0.5 * GiB, mem_total: 176 * GiB},
+                      {index: 1, integrated: false, mem_total: 24 * GiB}]},
+  }),
+  discrete: m.memoryTopology({
+    hardware: {ram_total: 183 * GiB, gpu_mem_total: 32 * GiB,
+               gpus: [{index: 0, mem_total: 32 * GiB}]},
+  }),
+  winViaMap: m.memoryTopology({
+    hardware: {ram_total: 32 * GiB, gpu_mem_total: 96 * GiB},
+    gpu_map: [{dev: 0, integrated: true, total: 96 * GiB}],
+  }),
+}));""")
+        self.assertEqual(got["kindCache"], "cache")
+        self.assertEqual(got["kindOwned"], "owned")
+        self.assertEqual(got["kindLegacyCache"], "cache")
+        self.assertEqual(got["kindLegacyOwned"], "owned")
+        self.assertEqual(got["kindGlm"], "owned")
+        self.assertEqual((got["haloShared"]["mode"], got["haloShared"]["carveOut"]), ("unified", False))
+        self.assertEqual((got["haloCarve"]["mode"], got["haloCarve"]["carveOut"]), ("unified", True))
+        self.assertEqual(got["haloCarve"]["physicalTotal"], (32 + 96) * (2 ** 30))
+        self.assertEqual((got["haloCarve64"]["mode"], got["haloCarve64"]["carveOut"]), ("unified", True))
+        self.assertEqual(got["haloCarve64"]["physicalTotal"], 128 * (2 ** 30))
+        self.assertEqual((got["mixed"]["mode"], got["mixed"]["carveOut"]), ("mixed", False))
+        self.assertEqual((got["discrete"]["mode"], got["discrete"]["carveOut"]), ("discrete", False))
+        self.assertEqual((got["winViaMap"]["mode"], got["winViaMap"]["carveOut"]), ("unified", True))
+
+    def test_nemochonk_ui_models_monitor_settings_and_thinking(self):
+        got = self.node("""
+const lib = await import(web + "/lib.js");
+const mon = await import(web + "/monitor.js");
+const md = await import(web + "/models.js");
+const set = await import(web + "/settings.js");
+const fam = st.setFamily("nemochonk-nano-95b-a7b-preview");
+const titles = st.THINK_TITLES.nemochonk;
+const mCpu = {
+  file: "maya-nemochonk-maya-l.json", family: "nemochonk", backend: "cpu",
+  model: "nemochonk-nano-95b-a7b-preview", quant: "Maya-L",
+  command: {args: ["--serve", "--backend", "cpu", "--model", "/m.gguf", "--mmproj", "/v.gguf", "--kv", "f16"]},
+  settings: {context: 32768, draft: "auto", images: true, gpus: [], kv: "f16", reserve_gb: "", prefill_chunk: "", cpu_threads: ""},
+  choices: {draft: ["auto", "mtp", "none"], images: true, context_range: {min: 4096, max: 1048576}},
+};
+const mHip = {...mCpu, backend: "hip", command: {args: ["--serve", "--backend", "hip", "--model", "/m.gguf"]}};
+md.MS.data = {gpus: [{index: 0, name: "AMD Radeon RX 7900 XTX", vram_gb: 24}]};
+const groups = md.fieldsOf(mCpu, mCpu.settings);
+const byLabel = (m, parallel, label) => md.fieldsOf(m, {...m.settings, parallel})
+  .flatMap((g) => g.rows).find((r) => r?.props?.label === label).props;
+const slots = {
+  cpu: byLabel(mCpu, 2, "Answers at once").hint,
+  gpu: byLabel(mHip, 2, "Answers at once").hint,
+  mixed: byLabel(mHip, 2, "Answers at once").warn,
+  cpuWarning: byLabel(mCpu, 2, "Answers at once").warn,
+  draft: byLabel(mHip, 2, "Drafting").hint,
+  manual: byLabel(mHip, 16, "Answers at once").warn,
+  solo: byLabel(mHip, 1, "Answers at once").warn,
+};
+const flags = groups.flatMap((g) => g.rows).map((r) => r && r.props && r.props.flag).filter(Boolean);
+const custom = {...mCpu, backend: "cuda", command: {args: ["--backend", "cuda", "--k", "kvarn3", "--v", "kvarn6"]},
+  choices: {...mCpu.choices, kv: ["auto", "f16", "q8", "custom"]}, settings: {...mCpu.settings, kv: "custom"}};
+const row = md.fieldsOf(custom, custom.settings).flatMap(g => g.rows).find(r => r?.props?.label === "KV cache");
+const seg = [row.props.children].flat()[0].props;
+st.S.health = {model: "nemochonk-nano-95b-a7b-preview", version: "1.2.24", images: true};
+st.S.metrics = {engine: {engine_kind: "nemochonk", backend: "cpu", kv: "f16", experts: 128, spec: "none", max_context: 32768, trained_context: 1048576, images: true}};
+const cpuFacts = Object.fromEntries(set.facts());
+st.S.metrics = {engine: {engine_kind: "nemochonk", backend: "hip", kv: "f16", experts: 128, expert_slots: 64, ram_slots: 64, spec: "mtp+lookup", parallel: 4, max_context: 32768, trained_context: 1048576, images: true}};
+const hipFacts = Object.fromEntries(set.facts());
+st.S.ctxInfo = {context: 32768};
+const fourChats = sv.ctxEstimate(65536);
+const noHead = sv.nemochonkLiveKv({engine_kind: "nemochonk", backend: "cpu", parallel: 2, spec: "lookup"}, 65536);
+const autoLong = sv.nemochonkKvPerToken("auto", 2, true, 1048576);
+const running = {...custom, running: true, settings: {...custom.settings, parallel: 2}};
+const liveHint = () => byLabel(running, 2, "Context size").below.props.hint;
+st.S.metrics.engine = {...st.S.metrics.engine, backend: "cuda", parallel: 2, mtp: 1,
+  kv: "kvarn3/kvarn6-it16-pt0-d256-i4x128-g128"};
+const liveCustom = liveHint();
+st.S.metrics.engine.kv = "q8-pt1024-d256-i4x128-g128";
+const liveTail = sv.ctxEstimate(32768);
+st.S.ctxInfo = {context: 32768, kv_ctx: 32768, kv_gb: 0.5};
+const measured = liveHint();
+console.log(JSON.stringify({
+  name: lib.modelName("nemochonk-nano-95b-a7b-preview"),
+  shortName: lib.modelName("nemochonk-nano-95b"),
+  fam, thinking: st.THINKING, titles,
+  kv: sv.NEMOCHONK_KV_BYTES,
+  onCpu: sv.nemochonkOnCpu({engine_kind: "nemochonk", backend: "cpu"}),
+  onHip: sv.nemochonkOnCpu({engine_kind: "nemochonk", backend: "hip"}),
+  backCpu: md.backendOf(mCpu), backHip: md.backendOf(mHip),
+  customContext: byLabel(custom, 2, "Context size").below.props.hint,
+  selected: seg.value, options: seg.options.map(o => o.id), hint: row.props.hint,
+  flags, slots,
+  tierKeys: mon.tierSet({engine_kind: "nemochonk"}).map((x) => x.key),
+  tipCpu: mon.tierTip({vram_hit: 0.1}, {engine_kind: "nemochonk", backend: "cpu"}),
+  tipGpu: mon.tierTip({vram_hit: 0.2}, {engine_kind: "nemochonk", backend: "hip"}),
+  cpuFacts, hipFacts, fourChats, noHead, autoLong, liveCustom, liveTail, measured,
+}));""", fields=True)
+        self.assertEqual(got["name"], "NemoChonk Nano 95B-A7B")
+        self.assertEqual(got["shortName"], "NemoChonk Nano 95B")
+        self.assertEqual(got["fam"], "nemochonk")
+        self.assertEqual(got["thinking"], ["low", "high", "max"])
+        self.assertFalse(any("GLM" in v for v in got["titles"].values()))
+        self.assertEqual(got["kv"], {"cpu": 23040, "f16": 11520, "q8": 6120})
+        self.assertTrue(got["onCpu"])
+        self.assertFalse(got["onHip"])
+        self.assertEqual(got["backCpu"], "CPU")
+        self.assertEqual(got["backHip"], "HIP")
+        self.assertEqual(got["selected"], "custom")
+        self.assertEqual(got["options"], ["auto", "f16", "q8", "custom"])
+        self.assertNotIn("GB", got["customContext"])
+        self.assertNotIn("GB", got["liveCustom"])
+        self.assertIsNone(got["liveTail"])
+        self.assertIn("0.5 GB", got["measured"])
+        self.assertIn("precision tail", got["hint"])
+        self.assertIn("in RAM", got["slots"]["cpu"])
+        self.assertIn("in VRAM", got["slots"]["gpu"])
+        self.assertIn("NVIDIA and AMD", got["slots"]["mixed"])
+        self.assertIsNone(got["slots"]["cpuWarning"])
+        self.assertIn("MTP", got["slots"]["draft"])
+        self.assertIn("each chat", got["slots"]["draft"])
+        self.assertIn("every conversation", got["slots"]["gpu"])
+        self.assertIn("preserved", got["slots"]["manual"])
+        self.assertIsNone(got["slots"]["solo"])
+        for want in ("--drafting auto", "--mmproj", "--parallel", "--reserve-gb", "--kv", "--prefill-chunk", "--cpu-threads"):
+            self.assertIn(want, got["flags"])
+        for forbid in ("--dspark", "--mmap-experts", "--tp"):
+            self.assertNotIn(forbid, got["flags"])
+        self.assertEqual(got["tierKeys"], ["ram_fetch", "disk", "promo"])
+        self.assertEqual(got["tipCpu"], "")
+        self.assertIn("PCIe", got["tipGpu"])
+        self.assertEqual(got["cpuFacts"]["Engine"], "NemoChonk (maya-nemochonk)")
+        self.assertIn("FP32", got["cpuFacts"]["KV cache"])
+        self.assertTrue(got["cpuFacts"]["Speculation"].startswith("off"))
+        self.assertIn("F16", got["hipFacts"]["KV cache"])
+        self.assertEqual(got["hipFacts"]["Answers at once"], "4")
+        self.assertIn("MTP", got["hipFacts"]["Speculation"])
+        self.assertEqual(got["fourChats"]["gb"], 4 * 11520 * 65536 / 2**30)
+        self.assertEqual(got["fourChats"]["delta"], 4 * 11520 * 32768 / 2**30)
+        self.assertEqual(got["noHead"], 2 * 8 * 2560)
+        self.assertEqual(got["autoLong"], 2 * 9 * (544 + 256))
 
 
 if __name__ == "__main__":
