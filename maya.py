@@ -868,7 +868,7 @@ HY4_DFLY2_EXTRA = 32 << 20
 #  within HY4_DRAFT_TIE, where this rule stays; until it runs, the rule: the faster for the size on the V100 measured
 #  (32 and 16 GB, server answers of code and chat, greedy and sampled): XS DFly2 (+10-20% over the block), S the block
 #  (+5-35% on chat), L a tie (DFly2 ahead on greedy code, the block on sampled chat: the block kept); M not measured)
-HY4_DRAFT_RULE = {"41-maya-xs": "dfly2", "41-maya-s": "mtp", "41-maya-m": "mtp", "41-maya-l": "mtp",
+HY4_DRAFT_RULE = {"41-maya-xs": "dfly2", "41-maya-s": "dfly2", "41-maya-m": "dfly2", "41-maya-l": "dfly2",
                   "maya-xs": "dfly2", "maya-s": "mtp", "maya-m": "mtp", "maya-l": "mtp"}
 HY4_DRAFT_TIE = 0.02
 HY4_DRAFT_PROBE = {"mixed": True, "tokens": 512, "answer": 128, "warm": 32}
@@ -13803,23 +13803,27 @@ def hy4_mtp_step(a, d: Path, quant: str, models: Path | None = None, entry: dict
 
 
 def hy4_dfly2_entry(quant: str) -> dict | None:
-    """A Maya size's DFly2 drafter - its size entry's "drafter" in download.json: Tencent's draft layers in a GGUF
-    named .dfly2 on the Hub, kept under that name (the pack finds it in the model's folder) - as a MODELS entry
-    (offer_download's form), from Maya's repo at the table's commit.  None: the size has none (Tencent's own Q4_K_M
-    drafts with its MTP block)."""
+    """A Maya size's DFly2 drafter - its size entry's "drafter" in download.json, or the manifest's shared top-level
+    "drafter" in download_41.json (one file for every size, pinned at "drafter_revision" when present, else the
+    table's "revision"): Tencent's draft layers in a GGUF named .dfly2 on the Hub, kept under that name (the pack
+    finds it in the model's folder) - as a MODELS entry (offer_download's form).  None: the size has none (Tencent's
+    own Q4_K_M drafts with its MTP block)."""
     if quant == HY4_Q4:
         return None
     man = read_json(hy4_manifest_path(quant))
-    src = hy4_quant_table(quant).get("drafter") or {}
+    per_size = hy4_quant_table(quant).get("drafter") or {}
+    shared = (not per_size) and bool(man.get("drafter"))
+    src = per_size or (man.get("drafter") or {})
     if not src or not man.get("repo"):
         return None
     label = HY41 if hy4_is_41(quant) else HY4
     path, (size, sha) = next(iter(src.items()))
     name, folder = Path(path).name, Path(path).parent.as_posix()
+    rev = man.get("drafter_revision") if (shared and "drafter_revision" in man) else (man.get("revision") or "")
     return {"about": f"{label}'s DFly2 drafter for {Q.shown('hy4', quant)}; {man.get('license', 'Tencent Hy License')}",
-            "format": "hy4-gguf", "repo": man["repo"], "revision": man.get("revision") or "main",
+            "format": "hy4-gguf", "repo": man["repo"], "revision": rev or "main",
             "folder": "" if folder == "." else folder, "files": {name: size}, "sha256": {name: sha},
-            "download_gb": size / 1e9, "name": name, "published": bool(man.get("revision"))}
+            "download_gb": size / 1e9, "name": name, "published": bool(rev), "shared": shared}
 
 
 def hy4_dfly2_gib(quant: str) -> float:
@@ -13889,8 +13893,9 @@ def hy4_fast_drafting_fit(quant: str, gpus: list, fit: dict, used: dict | None =
     round the cache, so the answers are worded slightly differently from the default's (F16) - only when asked;
     within that start drafting on and off give the same tokens (the drafter's room is counted either way).  None: no
     such trade here."""
+    de = hy4_dfly2_entry(quant)
     if quant == HY4_Q4 or len(gpus or []) != 1 or "error" in fit or fit.get("kv") != "f16" or \
-            fit.get("kv_streaming") or hy4_dfly2_entry(quant) is None:
+            fit.get("kv_streaming") or de is None or not de["published"]:
         return None
     usable = float(fit.get("usable") or 0)
     if fit.get("layout") == HY4_STANDARD and hy4_mtp_entry(quant=quant) is not None and \
@@ -13935,7 +13940,10 @@ def hy4_dfly2_step(a, d: Path, quant: str, models: Path | None = None) -> Path |
     if file_incomplete(e, f) and models is not None:
         link_published(f, e["files"][f.name], e["sha256"][f.name], hy4_places(models, f.name))
     if file_incomplete(e, f) and e["published"]:
-        offer_download(a, f"{HY4}'s DFly2 drafter for this size ({e['download_gb']:.1f} GB)", d, [f], e)
+        label = HY41 if hy4_is_41(quant) else HY4
+        desc = (f"{label}'s DFly2 drafter ({e['download_gb']:.1f} GB, one file for every size)"
+                if e.get("shared") else f"{label}'s DFly2 drafter for this size ({e['download_gb']:.1f} GB)")
+        offer_download(a, desc, d, [f], e)
     if file_incomplete(e, f):
         return None
     if not sha256_checked(f, e["sha256"][f.name]):

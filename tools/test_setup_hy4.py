@@ -171,6 +171,10 @@ class Manifest(unittest.TestCase):
         self.assertEqual(TABLE41["vision"], {
             "vision/mmproj-Hy4.1-Flash.gguf": [
                 784524128, "5fc9852580978978cff90a49485b3ad0d8d4daf6c8970114bcedc4e694895d44"]})
+        self.assertEqual(TABLE41["drafter"], {
+            "drafter/Hy4.1-Flash-drafter.dfly2": [
+                703016096, "364ffbb0d5e0eec7c6276dccf808f1edb1f8b9850acf97af63306253b7baa226"]})
+        self.assertEqual(TABLE41["drafter_revision"], "")
         with with_manifest(TABLE, manifest41("b" * 40, only=None)):
             self.assertEqual([k for k in maya.HY41_QUANTS if maya.hy4_published(k)],
                              ["41-maya-xs", "41-maya-s", "41-maya-m", "41-maya-l"])
@@ -192,7 +196,9 @@ class Manifest(unittest.TestCase):
             self.assertEqual(v["name"], "mmproj-Hy4.1-Flash.gguf")
             self.assertEqual(maya.file_url(v, "mmproj-Hy4.1-Flash.gguf"), base + "vision/mmproj-Hy4.1-Flash.gguf")
             self.assertIsNone(maya.hy4_mtp_entry(quant="41-maya-xs"))
-            self.assertIsNone(maya.hy4_dfly2_entry("41-maya-xs"))
+            dr = maya.hy4_dfly2_entry("41-maya-xs")
+            self.assertEqual((dr["name"], dr["folder"], dr["shared"], dr["published"]),
+                             ("Hy4.1-Flash-drafter.dfly2", "drafter", True, False))
 
     def test_hy41_xs_8gb_layout(self):
         """Hy4.1-Flash Maya-XS 8GB layout is published, renames .gguf_file to .gguf, and auto-selects on 8 GB GPUs."""
@@ -1958,6 +1964,41 @@ class Drafts(unittest.TestCase):
         base = maya.hy4_config_need_gib("maya-xs", "standard", 32768)
         self.assertAlmostEqual(maya.hy4_config_need_gib("maya-xs", "standard", 32768, dfly2=True),
                                base + maya.hy4_dfly2_gib("maya-xs"), places=6)
+
+    def test_hy41_shared_dfly2_drafter(self):
+        """Hy4.1-Flash shares one DFly2.1 drafter across XS/S/M/L, gated on drafter_revision and hard-linked."""
+        for q in ("41-maya-xs", "41-maya-s", "41-maya-m", "41-maya-l"):
+            e = maya.hy4_dfly2_entry(q)
+            self.assertEqual((e["repo"], e["folder"], e["name"], e["shared"], e["published"]),
+                             (TABLE41["repo"], "drafter", "Hy4.1-Flash-drafter.dfly2", True, False))
+            self.assertEqual(e["files"]["Hy4.1-Flash-drafter.dfly2"], 703016096)
+            self.assertAlmostEqual(maya.hy4_dfly2_gib(q), (703016096 + maya.HY4_DFLY2_EXTRA) / 2**30, places=6)
+        base41 = maya.hy4_config_need_gib("41-maya-xs", "standard", 32768)
+        self.assertAlmostEqual(maya.hy4_config_need_gib("41-maya-xs", "standard", 32768, dfly2=True),
+                               base41 + maya.hy4_dfly2_gib("41-maya-xs"), places=6)
+        rev = "f" * 40
+        man41 = json.loads(json.dumps(TABLE41))
+        man41["drafter_revision"] = rev
+        blob = b"hy41-dfly21-drafter"
+        sha = hashlib.sha256(blob).hexdigest()
+        man41["drafter"] = {"drafter/Hy4.1-Flash-drafter.dfly2": [len(blob), sha]}
+        with with_manifest(TABLE, man41):
+            for q in ("41-maya-xs", "41-maya-s", "41-maya-m", "41-maya-l"):
+                e = maya.hy4_dfly2_entry(q)
+                self.assertEqual((e["revision"], e["published"]), (rev, True))
+                self.assertEqual(maya.file_url(e, "Hy4.1-Flash-drafter.dfly2"),
+                                 f"https://huggingface.co/{TABLE41['repo']}/resolve/{rev}/drafter/Hy4.1-Flash-drafter.dfly2")
+            with tempfile.TemporaryDirectory() as td:
+                models = Path(td)
+                xs_dir = models / "Hy4.1-Flash-Maya-XS"
+                s_dir = models / "Hy4.1-Flash-Maya-S"
+                xs_dir.mkdir()
+                s_dir.mkdir()
+                (xs_dir / "Hy4.1-Flash-drafter.dfly2").write_bytes(blob)
+                with patch.object(maya, "offer_download", side_effect=AssertionError("should hard-link, not download")):
+                    got = maya.hy4_dfly2_step(args(), s_dir, "41-maya-s", models)
+                self.assertEqual(got, s_dir / "Hy4.1-Flash-drafter.dfly2")
+                self.assertEqual(got.read_bytes(), blob)
 
     def test_dfly2_where_only_it_fits(self):
         # a 12 GB card: no room for the block, room for the DFly2 drafter - packed, --dfly2, drafting on

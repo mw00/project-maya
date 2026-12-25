@@ -790,6 +790,39 @@ class Settings(unittest.TestCase):
         self.assertEqual((row["family"], row["quant"], row["contexts"]), ("hy4", "Maya-XS", [4096, 8192, 16384, 32768]))
         self.assertEqual(row["context_range"], {"min": 4096, "max": 32768, "trained": 1048576, "tested": 32768})
 
+    def test_hy41_dfly2_settings_and_room(self):
+        """Hy4.1-Flash with its shared DFly2.1 drafter offers auto/dfly2/none and counts drafter VRAM."""
+        p = hy4_cfg(self.d, "maya-hy4.1-flash-maya-xs.json")
+        c = json.loads(p.read_text())
+        pack = M.pack_of(c)
+        (pack / "hy4.txt").write_text(
+            (pack / "hy4.txt").read_text() + "dfly_layers 5\ndfly_lc 1\ndfly_lc_rank 128\n",
+            encoding="utf-8",
+        )
+        c["model_name"] = "hy4.1-flash"
+        c["gpu"] = [0]
+        c["args"] = ["--pack", str(pack), "--max-context", "32768", "--drafting", "auto"]
+        c["installer"].update(hy4_quant="41-maya-xs", quant="Hy4.1-Flash-Maya-XS", dfly2=True)
+        p.write_text(json.dumps(c), encoding="utf-8")
+        cfg = M.read(p)
+        self.assertTrue(M.hy4_has_dfly2(cfg))
+        self.assertFalse(M.hy4_has_mtp(cfg))
+        self.assertEqual(M.choices(cfg)["draft"], ["auto", "dfly2", "none"])
+        self.assertEqual(M.settings_of(cfg)["draft"], "auto")
+        df = M.apply(cfg, {"draft": "dfly2"})
+        self.assertIn("--dfly2", df["args"])
+        self.assertNotIn("--drafting", df["args"])
+        off = M.apply(df, {"draft": "none"})
+        self.assertNotIn("--dfly2", off["args"])
+        cards = [{"index": 0, "name": "GPU", "vram_gb": 24.0}]
+        with mock.patch.object(M, "machine_gpus", return_value=cards), \
+                mock.patch.object(M, "hy4_used", return_value={0: 512}):
+            room = M.hy4_room(cfg)
+            self.assertIsNotNone(room)
+            self.assertIn(32768, room["contexts"])
+            fit = M.hy4_refit(df)
+            self.assertIsNotNone(fit)
+
     def test_hy4_tensor_parallel_auto_round_trip(self):
         """#1249: Hy4-Flash shows tp "auto"; saving it (or going back to it) writes no --tp, a number writes one."""
         cards = mock.patch.object(M, "machine_gpus", return_value=[{"index": i, "name": "V100", "vram_gb": 16.0}
