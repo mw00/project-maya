@@ -1348,6 +1348,23 @@ int run(int argc, char ** argv) {
                      "batched steps (MAYA_NC_PAR_DRAFT_MAX=%d)",
                      a.parallel, so.spec.c_str(), so.par_draft_max, so.par_draft_max));
         }
+        // MAYA_NC_BATCH_DRAFT=mtp (opt-in): while several conversations decode, every one drafts, the MTP head drafts
+        // for all of them in one batched draft and a round's verify windows share one batched step
+        if (const char * bd = std::getenv("MAYA_NC_BATCH_DRAFT"); bd != nullptr && *bd != 0) {
+            if (std::strcmp(bd, "mtp") == 0) {
+                so.batch_draft = true;
+                say(strf("maya-nemochonk: batched drafting on (MAYA_NC_BATCH_DRAFT=mtp): while more than %d "
+                         "conversation%s decode%s, every one drafts, the MTP head drafts for all of them in one batched "
+                         "draft, and a round's verify windows share one batched step of at most %d rows, the drafts "
+                         "taken by expected value; otherwise %s as without the setting",
+                         std::max(1, so.par_draft_max), std::max(1, so.par_draft_max) == 1 ? "" : "s",
+                         std::max(1, so.par_draft_max) == 1 ? "s" : "", std::max(2, (int) bi.verify_window),
+                         so.spec.c_str()));
+            } else if (std::strcmp(bd, "0") != 0) {
+                say(std::string("maya-nemochonk: WARNING - MAYA_NC_BATCH_DRAFT=") + bd +
+                    " is not a mode (mtp): batched drafting stays off");
+            }
+        }
     }
     // prefill interleave (opt-in): MAYA_NC_PREFILL_INTERLEAVE=<tokens>[,<rounds>[,<pct>]]; unset: default turns
     if (const char * iv = std::getenv("MAYA_NC_PREFILL_INTERLEAVE"); a.parallel > 1 && iv && *iv) {

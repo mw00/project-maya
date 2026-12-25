@@ -59,6 +59,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -200,9 +201,19 @@ class mtp_drafter final : public drafter {
     const char * name() const override { return "mtp"; }
     bool         reads_sequence() const override { return true; }
     void         propose(const draft_query & q, draft_proposal & out) override;
+    // batched MTP drafting (MAYA_NC_BATCH_DRAFT=mtp): propose() in two halves around backend::draft_batch(), which
+    // runs several conversations' chains together. batch_begin() fills the chain (n_max 0: nothing for the backend,
+    // batch_end() then proposes alone); batch_end() makes the proposal from what the chain gave: propose()'s
+    // proposal from the same head rows. `out` and the query's sampler and generator must live until batch_end().
+    void         batch_begin(const draft_query & q, draft_chain & c, draft_proposal & out);
+    void         batch_end(const draft_query & q, draft_chain & c, draft_proposal & out);
 
   private:
+    void from_top(const draft_query & q, draft_proposal & out, int32_t steps);
     std::vector<float> p_;
+    int                b_mode_ = 0;  // batch_begin: 0 alone, 1 the head's top tokens, 2 drawn from the head's rows
+    bool               b_ok_ = true, b_any_ = false;
+    float              b_c_ = 1.0f;
 };
 
 // Prompt lookup over the conversation's own tokens.
@@ -431,6 +442,38 @@ class spec_decoder {
     bool         nucleus_request(int32_t & top_k, float & top_p, float & min_p) const;
     void         finish_batched(const std::vector<float> & rows, const std::vector<top_nucleus> & nucs);
     void         add_verify_ms(double ms) { st_.verify_ms += ms; }
+    // batched drafting (MAYA_NC_BATCH_DRAFT; several conversations' verify windows in one batched step):
+    // set_row_cap(n) holds the following plans to n inputs at most (the pending token and n - 1 drafts; 0: no cap).
+    // A plan with drafts, no carry (plan_carry() == 0) and no first positions (plan_placed()) may then be appended
+    // by the caller as a step_input with `more` (its verify_window as the plan says); finish_batched() takes its
+    // rows or summaries, one per input, and cuts the sequence back as finish() does. note_verify_ms() is
+    // add_verify_ms() that also gives the round's policy record its share of the step's time.
+    void         set_row_cap(int32_t rows) { row_cap_ = rows; }
+    const plan & planned() const { return plan_; }
+    size_t       plan_carry() const { return base_; }
+    bool         plan_placed() const { return placed_ || s_.first_pos < 0; }
+    void         note_verify_ms(double ms) {
+        st_.verify_ms += ms;
+        last_verify_ms_ = ms;
+    }
+    // prepare() in two halves, so that the caller can ask the MTP head for several conversations in one
+    // backend::draft_batch(). prepare_split() is prepare() up to the head: it returns false when the round does not
+    // ask the head (the plan is made: planned()), or true with `ask` filled for draft_batch(); prepare_join() then
+    // takes the chain back, with this round's share of the batched draft's time, and makes the plan. The two
+    // together plan what prepare() plans from the same head rows.
+    // set_mtp_ask_cap(n): the head is asked for n drafts at most (0: no cap of its own).
+    // trim_plan(k) cuts the planned round back to its first k drafts (the caller's fit of several rounds to one
+    // step's rows; 0: a round without drafts), before the plan is appended. plan_keep_p() gives, for each planned
+    // draft, the confidence that it and the drafts before it are kept (non-increasing): the head's own for its
+    // drafts, for the lookup's also what its drafts did in this request so far. plan_free(): the first drafts
+    // the request wants whatever their confidence (spec_n_min).
+    bool         prepare_split(draft_chain & ask);
+    const plan & prepare_join(draft_chain & ask, double draft_ms);
+    void         set_mtp_ask_cap(int32_t n) { mtp_ask_cap_ = n; }
+    void         trim_plan(size_t k);
+    void         plan_keep_p(std::vector<float> & out) const;
+    size_t       plan_drafts() const { return prop_.tokens.size(); }
+    size_t       plan_free() const { return std::min(prop_.tokens.size(), (size_t) std::max(0, dp_.n_min)); }
 
     // After the last round, also after a halt: brings the sequence to the prompt and everything written but the
     // last token, and frees the restore point. Not after an exception: abandon() then frees what it can.
@@ -467,6 +510,21 @@ class spec_decoder {
     double rate(draft_source s) const;
     void   cut(draft_proposal & p, bool trusted) const;
     void   record_round(size_t k, size_t kept);
+    // prepare()'s pieces (nc_draft.cpp) and what they hand one another
+    struct prep {
+        int32_t     hard_max = 0, n = 0;
+        bool        use_pol = false, drafting = false, ask = false, have_lk = false;
+        int         lk_take = 0;
+        draft_query qm;             // ask: what the head is asked
+        double      held_ms = 0.0;  // prepare_split: the draft time before the batched draft
+        std::chrono::steady_clock::time_point t;
+    };
+    bool         prepare_ask();
+    void         prepare_head();
+    const plan & prepare_plan();
+    prep         pq_;
+    int32_t      row_cap_     = 0;  // batched drafting: inputs of one plan at most (0: no cap)
+    int32_t      mtp_ask_cap_ = 0;  // ... and drafts the head is asked for at most (0: no cap of its own)
 
     decode_setup s_;
     draft_params dp_;
@@ -522,6 +580,138 @@ class spec_decoder {
     std::vector<top_nucleus>        nuclei_;
     std::chrono::steady_clock::time_point t0_;
 };
+
+// --- batched drafting: fitting several rounds' drafts to one batched step ---------------------------------------------
+// What one conversation's round cost of a batched step, for its draft policy (note_verify_ms): the policy weighs a
+// round with drafts against a plain one, so it must see what its drafts add to the step and not a share of the
+// whole. A step of g conversations without drafts (rows == g) costs base(g), kept as a moving mean; a step with
+// drafts costs that and `extra` for its rows - g draft rows. A conversation with n rows is charged base / g and
+// (n - 1) draft rows of the extra. Before base(g) is known: its rows' share of the step.
+struct bd_cost {
+    static constexpr int kMax = 32;
+    double base[kMax + 1] = {};
+    bool   known[kMax + 1] = {};
+    // a step of `g` conversations and `rows` rows took `ms`
+    void observe(int g, int rows, double ms) {
+        if (g < 1 || g > kMax || rows != g || !(ms > 0.0)) {
+            return;
+        }
+        base[g]  = known[g] ? 0.8 * base[g] + 0.2 * ms : ms;
+        known[g] = true;
+    }
+    // what a conversation with n of the step's rows is charged
+    double charge(int g, int rows, double ms, int n) const {
+        if (g < 1 || rows < g || n < 1) {
+            return ms;
+        }
+        if (rows == g || g > kMax || !known[g]) {
+            return ms * (double) n / (double) rows;
+        }
+        const double b = std::min(base[g], ms);
+        return b / (double) g + (ms - b) * (double) (n - 1) / (double) (rows - g);
+    }
+};
+
+// What a batched round of a given row count takes, learned from the rounds themselves: a moving mean per row count
+// and, from two counts on, the line through them. line() gives the time of a step of `rows` rows and what one more
+// row adds; false while fewer than two row counts were seen or the fit does not rise with the rows.
+struct bd_rows_ms {
+    static constexpr int kMax = 32;
+    double ms[kMax + 1] = {};
+    bool   known[kMax + 1] = {};
+    void   observe(int rows, double t) {
+        if (rows < 1 || rows > kMax || !(t > 0.0) || !std::isfinite(t)) {
+            return;
+        }
+        ms[rows]    = known[rows] ? 0.8 * ms[rows] + 0.2 * t : t;
+        known[rows] = true;
+    }
+    bool line(int rows, double & step_ms, double & row_ms) const {
+        double n = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+        for (int r = 1; r <= kMax; ++r) {
+            if (known[r]) {
+                n += 1.0;
+                sx += r;
+                sy += ms[r];
+                sxx += (double) r * r;
+                sxy += (double) r * ms[r];
+            }
+        }
+        const double den = n * sxx - sx * sx;
+        if (n < 2.0 || !(den > 0.0)) {
+            return false;
+        }
+        const double b = (n * sxy - sx * sy) / den;
+        const double a = (sy - b * sx) / n;
+        step_ms        = a + b * (double) rows;
+        row_ms         = b;
+        return b > 0.0 && step_ms > 0.0;
+    }
+};
+
+// One round's drafts for bd_fit: p[i] is the confidence that drafts 0..i are all kept (spec_decoder::plan_keep_p,
+// non-increasing), n their count, n_free the first of them that are wanted whatever their confidence.
+struct bd_fit_in {
+    const float * p      = nullptr;
+    int           n      = 0;
+    int           n_free = 0;
+};
+
+// The drafts of several rounds that go into one batched step of at most `cap` rows, `base_rows` of which are there
+// whatever the drafts (a row a conversation: its pending token). take[i] becomes the number of round i's drafts
+// that ride, always its first ones. They are taken by expected value: the draft most likely to be kept next (a
+// tie: the round that has fewer so far), while a row is left and the draft pays for its row. It pays when the
+// step's tokens a millisecond rise with it: a step of the rows so far takes step_ms and writes E tokens (a token a
+// conversation, and each draft taken counts its confidence), one more row adds row_ms, so a draft of confidence p
+// pays when (E + p) / (step_ms + row_ms) > E / step_ms. step_ms <= 0 or row_ms <= 0 (not measured yet): every
+// draft pays. A round's first n_free drafts need no pay. Returns the expected tokens of the step.
+inline double bd_fit(const std::vector<bd_fit_in> & in, int cap, int base_rows, double step_ms, double row_ms,
+                     std::vector<int> & take) {
+    take.assign(in.size(), 0);
+    int    rows = base_rows;
+    double e    = (double) base_rows;
+    double t    = step_ms;
+    while (rows < cap) {
+        int   best = -1;
+        float bp   = -1.0f;
+        for (size_t i = 0; i < in.size(); ++i) {
+            const int k = take[i];
+            if (k >= in[i].n || in[i].p == nullptr) {
+                continue;
+            }
+            const float p = in[i].p[k];
+            if (p > bp || (p == bp && best >= 0 && k < take[(size_t) best])) {
+                best = (int) i;
+                bp   = p;
+            }
+        }
+        if (best < 0) {
+            break;
+        }
+        const bool   free_one = take[(size_t) best] < in[(size_t) best].n_free;
+        const double p        = (double) bp;
+        bool         pays     = true;
+        if (!free_one && step_ms > 0.0 && row_ms > 0.0) {
+            pays = p * t > e * row_ms;
+        }
+        if (!pays) {
+            // (the best draft left does not pay: none after it does, but a round's free drafts still come)
+            for (size_t i = 0; i < in.size() && rows < cap; ++i) {
+                while (in[i].p != nullptr && take[i] < in[i].n && take[i] < in[i].n_free && rows < cap) {
+                    e += (double) in[i].p[take[i]];
+                    ++take[i];
+                    ++rows;
+                }
+            }
+            break;
+        }
+        ++take[(size_t) best];
+        ++rows;
+        e += p;
+        t += row_ms > 0.0 ? row_ms : 0.0;
+    }
+    return e;
+}
 
 // --- checks ----------------------------------------------------------------------------------------------------------
 

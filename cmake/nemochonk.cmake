@@ -397,6 +397,12 @@ if(MAYA_NEMOCHONK)
     set_target_properties(nc_test_draft_policy PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
   endif()
 
+  if(EXISTS "${_nc_root}/tests/nemochonk/test_batch_draft.cpp")
+    add_executable(nc_test_batch_draft "${_nc_root}/tests/nemochonk/test_batch_draft.cpp")
+    target_link_libraries(nc_test_batch_draft PRIVATE nc_core)
+    set_target_properties(nc_test_batch_draft PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+  endif()
+
   if(EXISTS "${_nc_root}/tests/nemochonk/test_vision_prefix.cpp")
     add_executable(nc_test_vision_prefix "${_nc_root}/tests/nemochonk/test_vision_prefix.cpp")
     target_link_libraries(nc_test_vision_prefix PRIVATE nc_core)
