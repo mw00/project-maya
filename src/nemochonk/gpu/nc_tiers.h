@@ -9,11 +9,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -603,31 +605,148 @@ struct SsdCopyJob {
     size_t          nbytes = 0;
 };
 
-inline void run_ssd_jobs(const std::vector<SsdCopyJob> & jobs, bool drop_mmap) {
-    if (jobs.empty()) { return; }
-    auto run_one = [drop_mmap](const SsdCopyJob & j) {
+class SsdIoPool {
+  public:
+    SsdIoPool() {
+        const unsigned hw = std::max(2u, std::thread::hardware_concurrency());
+#ifdef _WIN32
+        size_t nt = std::min<size_t>(std::max<size_t>(8u, (size_t) hw), 12u);
+#else
+        size_t nt = std::min<size_t>((size_t) hw, 8u);
+#endif
+        if (const char * ev = std::getenv("MAYA_NC_SSD_THREADS")) {
+            const int v = std::atoi(ev);
+            if (v >= 1 && v <= 32) { nt = (size_t) v; }
+        }
+        workers_.reserve(nt);
+        for (size_t i = 0; i < nt; ++i) {
+            workers_.emplace_back([this]() { worker_loop(); });
+        }
+    }
+
+    ~SsdIoPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_work_.notify_all();
+        for (auto & t : workers_) {
+            if (t.joinable()) { t.join(); }
+        }
+    }
+
+    SsdIoPool(const SsdIoPool &) = delete;
+    SsdIoPool & operator=(const SsdIoPool &) = delete;
+
+    void run(const std::vector<SsdCopyJob> & jobs, const std::vector<size_t> & order, bool drop_mmap) {
+        std::lock_guard<std::mutex> run_lk(run_mu_);
+        const size_t n = order.size();
+        if (n == 0) { return; }
+        const size_t active = std::min(n, workers_.size());
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cur_jobs_       = &jobs;
+            cur_order_      = &order;
+            cur_drop_       = drop_mmap;
+            next_idx_.store(0, std::memory_order_relaxed);
+            active_workers_ = active;
+            remaining_      = active;
+            ++gen_;
+        }
+        cv_work_.notify_all();
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [&]() { return remaining_ == 0; });
+        cur_jobs_  = nullptr;
+        cur_order_ = nullptr;
+    }
+
+  private:
+    static void exec_one(const SsdCopyJob & j, bool drop_mmap) {
+        if (!j.dst || j.nbytes == 0) { return; }
         if (j.df && j.df->is_open() && j.df->read_at(j.dst, j.nbytes, j.file_off)) {
             return;
         }
-        std::memcpy(j.dst, j.mmap_src, j.nbytes);
-        if (drop_mmap) { drop_clean_pages(j.mmap_src, j.nbytes); }
+        if (j.mmap_src) {
+            std::memcpy(j.dst, j.mmap_src, j.nbytes);
+            if (drop_mmap) { drop_clean_pages(j.mmap_src, j.nbytes); }
+        }
+    }
+
+    void worker_loop() {
+        uint64_t seen_gen = 0;
+        for (;;) {
+            const std::vector<SsdCopyJob> * jobs = nullptr;
+            const std::vector<size_t> *     ord  = nullptr;
+            bool drop_mmap = false;
+            bool participate = false;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_work_.wait(lk, [&]() { return stop_ || gen_ != seen_gen; });
+                if (stop_) { return; }
+                seen_gen = gen_;
+                if (active_workers_ > 0) {
+                    --active_workers_;
+                    participate = true;
+                    jobs        = cur_jobs_;
+                    ord         = cur_order_;
+                    drop_mmap   = cur_drop_;
+                }
+            }
+            if (!participate) { continue; }
+            const size_t n = ord->size();
+            for (;;) {
+                const size_t k = next_idx_.fetch_add(1, std::memory_order_relaxed);
+                if (k >= n) { break; }
+                exec_one((*jobs)[(*ord)[k]], drop_mmap);
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (--remaining_ == 0) {
+                    cv_done_.notify_one();
+                }
+            }
+        }
+    }
+
+    std::mutex                      run_mu_;
+    std::mutex                      mu_;
+    std::condition_variable         cv_work_;
+    std::condition_variable         cv_done_;
+    std::vector<std::thread>        workers_;
+    const std::vector<SsdCopyJob> * cur_jobs_       = nullptr;
+    const std::vector<size_t> *     cur_order_      = nullptr;
+    bool                            cur_drop_       = false;
+    std::atomic<size_t>             next_idx_{0};
+    size_t                          active_workers_ = 0;
+    size_t                          remaining_      = 0;
+    uint64_t                        gen_            = 0;
+    bool                            stop_           = false;
+};
+
+inline void run_ssd_jobs(const std::vector<SsdCopyJob> & jobs, bool drop_mmap) {
+    if (jobs.empty()) { return; }
+    auto run_one = [drop_mmap](const SsdCopyJob & j) {
+        if (!j.dst || j.nbytes == 0) { return; }
+        if (j.df && j.df->is_open() && j.df->read_at(j.dst, j.nbytes, j.file_off)) {
+            return;
+        }
+        if (j.mmap_src) {
+            std::memcpy(j.dst, j.mmap_src, j.nbytes);
+            if (drop_mmap) { drop_clean_pages(j.mmap_src, j.nbytes); }
+        }
     };
     if (jobs.size() < 4) {
         for (const auto & j : jobs) { run_one(j); }
         return;
     }
-    const unsigned hw = std::max(2u, std::thread::hardware_concurrency());
-    const size_t nt = std::min<size_t>({jobs.size(), (size_t) hw, 8u});
-    std::vector<std::thread> th;
-    th.reserve(nt);
-    for (size_t t = 0; t < nt; ++t) {
-        th.emplace_back([&jobs, t, nt, &run_one]() {
-            for (size_t i = t; i < jobs.size(); i += nt) {
-                run_one(jobs[i]);
-            }
-        });
-    }
-    for (auto & x : th) { x.join(); }
+    std::vector<size_t> order(jobs.size());
+    for (size_t i = 0; i < jobs.size(); ++i) { order[i] = i; }
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        if (jobs[a].df != jobs[b].df) { return std::less<const DirectFile *>{}(jobs[a].df, jobs[b].df); }
+        return jobs[a].file_off < jobs[b].file_off;
+    });
+    static SsdIoPool pool;
+    pool.run(jobs, order, drop_mmap);
 }
 
 inline std::vector<uint32_t> load_expert_hot_order(const std::string & path, uint32_t n_layers, uint32_t n_expert) {

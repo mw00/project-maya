@@ -1341,7 +1341,8 @@ class DsmlRewriter:
 
     def __init__(self):
         self.buf = ""
-        self.in_calls = self.in_param = False
+        self.in_calls = self.in_param = self.in_invoke = False
+        self._pv = None                     # (#030) a parameter value's quoted-call decision state
         self.parameter_text = ""
         self.parameter_string = False
 
@@ -1353,28 +1354,159 @@ class DsmlRewriter:
 
     CLOSER = "</" + DSML + " parameter>"    # the only structural token inside a value
 
+    _OP_PARAM = "<" + DSML + " parameter"
+    _OP_INVOKE = "<" + DSML + " invoke"
+    _CL_INVOKE = "</" + DSML + " invoke>"
+
+    def _find_tag(self, s: str, tag: str, start: int = 0) -> int:
+        """The next complete `tag` opener at/after start (-1: none): the character after the tag's
+        name must end it (a space, or the tag's '>'), so "<｜DSML｜ parameters" is not one."""
+        i = s.find(tag, start)
+        while i >= 0:
+            nxt = s[i + len(tag):i + len(tag) + 1]
+            if nxt and not (nxt.isspace() or nxt == ">"):
+                i = s.find(tag, i + 1)
+                continue
+            return i
+        return -1
+
+    def _count_region(self, s: str):
+        """The parameter openers and closers of s (its positions kept for the closers)."""
+        opens = []
+        p = self._find_tag(s, self._OP_PARAM)
+        while p >= 0:
+            opens.append(p)
+            p = self._find_tag(s, self._OP_PARAM, p + 1)
+        closes = []
+        c = s.find(self.CLOSER)
+        while c >= 0:
+            closes.append(c)
+            c = s.find(self.CLOSER, c + len(self.CLOSER))
+        return opens, closes
+
+    def _param_value_step(self):
+        """(#030) One decision inside a parameter value: a chunk of the value's data, or None when
+        nothing can be decided yet (a partial tag or an undecided quoted call is held).  The value
+        ends at its first parameter closer - unless that closer is inside a quoted call: an invoke
+        opener whose closing tag follows, whose region is parameter-balanced and whose value still
+        closes after the pair (a quoted call is a nested block only as a whole; a lone invoke or
+        parameter tag stays literal data, the conformance tests' reference rule)."""
+        buf = self.buf
+        if self._pv is None:
+            inv = self._find_tag(buf, self._OP_INVOKE)
+            c1 = buf.find(self.CLOSER)
+            if inv >= 0 and (c1 < 0 or inv < c1):
+                # a quoted call may start here: everything up to the closer after it is data under
+                # every reading - stream it, counting the region's parameters as it goes
+                self._pv = {"held": False, "opens": []}
+                return self._stream_counted(None)
+            if c1 >= 0:
+                data, self.buf = buf[:c1], buf[c1 + len(self.CLOSER):]
+                return self._plain(data) + self._close()
+            return self._hold_tail()
+        if not self._pv["held"]:
+            # the invoke opener is behind us; the value's data streams while its closer is awaited
+            return self._stream_counted(None)
+        # held at the value's candidate closer: the quoted call's own closer decides its meaning
+        q = buf.find(self._CL_INVOKE)
+        if q < 0:
+            return None                     # (held: the value's data is out; this waits for the pair)
+        extra_opens, extra_closes = self._count_region(buf[:q])
+        opens = len(self._pv["opens"]) + len(extra_opens)
+        closes = len(extra_closes)   # (the held closer itself is buf[0]: already among them)
+        q_end = q + len(self._CL_INVOKE)
+        post = buf.find(self.CLOSER, q_end)
+        if closes <= opens and post < 0:
+            return None        # (balanced: a nested reading needs the value's own closer after the
+                               #  pair - it may still be streaming; the value's data is out already)
+        if closes <= opens and post >= 0:
+            # a quoted whole call: everything through its closing tag is the value's own data
+            data, self.buf = buf[:q_end], buf[q_end:]
+            self._pv = None
+            return self._plain(data)
+        # not a quoted call: the value ends at its first closer not matched by an opener - the held
+        # one when no opener precedes it, else the first unmatched one after (the rest, from the
+        # value's closer on, is top-level structure again: the outer call goes on to read it)
+        if not self._pv["opens"]:
+            self.buf = buf[len(self.CLOSER):]
+            self._pv = None
+            return self._close()
+        depth = len(self._pv["opens"]) - 1  # (the held closer matched the last opener before it)
+        for c in extra_closes:
+            if depth == 0:
+                data, self.buf = buf[:c], buf[c + len(self.CLOSER):]
+                self._pv = None
+                return self._plain(data) + self._close()
+            depth -= 1
+        # every closer matched inside the region but the value never closes after the pair: the
+        # region is the value's data after all (the outer call's own closer is still to come)
+        data, self.buf = buf[:q_end], buf[q_end:]
+        self._pv = None
+        return self._plain(data)
+
+    def _stream_counted(self, _):
+        """Stream the value's data up to (not including) its first parameter closer, counting the
+        parameter openers passed (their distances from the closer are kept); hold the closer."""
+        buf = self.buf
+        c1 = buf.find(self.CLOSER)
+        if c1 >= 0:
+            head = buf[:c1]
+            opens, _ = self._count_region(head)
+            self._pv["opens"] += opens
+            self.buf = buf[c1:]
+            self._pv["held"] = True
+            chunk = self._plain(head)
+            return chunk or None
+        # no closer yet: hold a suffix that may still grow into the closer or a DSML tag (an opener
+        # straddling the hold is counted once, whole, when it streams past - never twice: the count
+        # and the data take the same emitted span)
+        head = buf
+        hold = 0
+        k = head.rfind("<")
+        while k >= 0:
+            tail = head[k:]
+            if ">" not in tail and (self.CLOSER.startswith(tail) or self._OP_INVOKE.startswith(tail)
+                                    or tail.startswith("<" + DSML)):
+                hold = len(tail)
+                break
+            k = head.rfind("<", 0, k)
+        emit, self.buf = head[:len(head) - hold], head[len(head) - hold:]
+        opens, _ = self._count_region(emit)
+        self._pv["opens"] += opens
+        chunk = self._plain(emit)
+        return chunk or None
+
+    def _hold_tail(self):
+        buf = self.buf
+        hold = 0
+        k = buf.rfind("<")
+        while k >= 0:
+            tail = buf[k:]
+            if ">" not in tail and (self.CLOSER.startswith(tail) or self._OP_INVOKE.startswith(tail)
+                                    or tail.startswith("<" + DSML)):
+                hold = len(tail)
+                break
+            k = buf.rfind("<", 0, k)
+        if len(buf) > hold:
+            data, self.buf = buf[:len(buf) - hold], buf[len(buf) - hold:]
+            return self._plain(data)
+        return None
+
     def feed(self, text: str) -> str:
         self.buf += text
         out = []
         while self.buf:
             if self.in_param:
-                # Inside a parameter value the only structural token is the complete closing tag - the
-                # reference decoder's rule (it reads until that exact token). A "<" in the value is
-                # argument data (a literal DSML tag, or a partial closer prefix): scanning for tags here
-                # let a value ending in "</｜DSML｜ para" glue onto the real closing tag and swallow the
-                # whole rest of the call into the argument.
-                i = self.buf.find(self.CLOSER)
-                if i < 0:
-                    hold = max((n for n in range(1, min(len(self.CLOSER), len(self.buf)) + 1)
-                                if self.buf.endswith(self.CLOSER[:n])), default=0)
-                    if len(self.buf) > hold:            # a suffix that may still grow into the closer: held
-                        out.append(self._plain(self.buf[:len(self.buf) - hold]))
-                        self.buf = self.buf[len(self.buf) - hold:]
-                    break
-                if i:
-                    out.append(self._plain(self.buf[:i]))
-                self.buf = self.buf[i + len(self.CLOSER):]
-                out.append(self._close())
+                # (#030) Inside a parameter value the reference decoder's rule reads until the first closing
+                # tag - which flattened a nested call quoted in the value into the outer call's arguments.
+                # A quoted call is a nested block only as a whole: an "<｜DSML｜ invoke" opener pairs with a
+                # closing invoke tag AFTER it whose region is parameter-balanced (every parameter closer in
+                # it matched by an opener of its own - the outer value's own closer is what makes a lone
+                # invoke or parameter tag, as the conformance tests have it, literal data instead).
+                moved = self._param_value_step()
+                if moved is None:
+                    break                    # nothing decided: a partial tag is held in self.buf
+                out.append(moved)
                 continue
             i = self.buf.find("<")
             if i < 0:
@@ -1399,8 +1531,15 @@ class DsmlRewriter:
         return "".join(out)
 
     def finish(self) -> str:
+        tail = ""
+        if self._pv is not None and self._pv.get("held") and self.buf.startswith(self.CLOSER):
+            # (a quoted call the stream ended inside: the closer held on to is the value's own;
+            #  the tags after it go through the scanner, as feed's own loop would take them)
+            self.buf = self.buf[len(self.CLOSER):]
+            self._pv = None
+            tail = self._close() + self.feed("")
         rest, self.buf = self.buf, ""
-        return self._plain(rest)
+        return tail + self._plain(rest)
 
     def _close(self) -> str:
         """The parameter's closing tag: end the value - a streamed string's closing quote (its pieces went
@@ -1430,10 +1569,25 @@ class DsmlRewriter:
         attrs = dict(_DSML_ATTR.findall(body))
         if kind == "calls":
             self.in_calls = not closing
+            if closing and self.in_invoke:
+                self.in_invoke = False
+                return CALL_END
             return ""
         if kind == "invoke":
-            return "</tool_call>" if closing else CALL_START + attrs.get("name", "")
+            if closing:
+                if not self.in_invoke:
+                    return ""
+                self.in_invoke = False
+                return CALL_END
+            # (#030) an invoke left open when the next one opens: the first call ends there (made
+            # good), not swallowed - the model losing a closing tag must not lose the call after it
+            out = CALL_END if self.in_invoke else ""
+            self.in_invoke = True
+            return out + CALL_START + attrs.get("name", "")
         if kind == "parameter":
+            if closing and not self.in_param:
+                return ""    # (#030) a stray closer: the value already ended at an earlier one (the
+                             #  model wrote one closer too many), as an unclosed invoke's is dropped
             self.in_param = not closing
             if closing:
                 # A JSON string can contain a literal legacy parser delimiter
@@ -2678,6 +2832,8 @@ class OutputParser:
         if self.finished:
             return []
         if self.dsml is not None:
+            if self.state == "reasoning" and isinstance(self.dsml, DsmlRewriter):
+                return self._feed(delta)   # keep the model's own DSML in reasoning (never the GLM rewrite)
             delta = self.dsml.feed(delta)
         return self._feed(delta)
 
@@ -2738,6 +2894,10 @@ class OutputParser:
                 self.buf = after
                 self.state, self.lead = "content", True
                 self.fence, self.line, self.ticks = "", "", 0
+                if isinstance(self.dsml, DsmlRewriter):
+                    # (only the DSML rewriter is bypassed while reasoning - its text arrives raw;
+                    # the other rewriters were fed all along, their buf is already rewritten)
+                    self.buf = self.dsml.feed(self.buf)
             elif self.state == "content":
                 if self.lead and self.dsml is None:              # legacy GLM/Qwen newline policy
                     stripped = self.buf.lstrip("\n" if self.q4 is None else qwen4moe_chat.SPACE)

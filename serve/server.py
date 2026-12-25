@@ -96,7 +96,7 @@ def hy4_hot_seed(cfg: dict) -> Path | None:
     has no file of its own yet: its first start then places the experts as every start after it.  None: no such set."""
     name = hy4_hot_file(cfg).name
     stem = name[len("hy4-expert-hot-"):-len(".bin")]
-    size = re.match(r"(Hy4-Flash-Maya-[A-Za-z0-9]+)-", stem)
+    size = re.match(r"(Hy4(?:\.1)?-Flash-Maya-[A-Za-z0-9]+)-", stem)
     for s in dict.fromkeys([stem] + ([size.group(1)] if size else [])):
         p = HY4_HOT_SEEDS / f"hy4-expert-hot-{s}.bin"
         if p.is_file():
@@ -159,7 +159,7 @@ def hy4_tool_pictures_noted(messages: list) -> list:
                                   if isinstance(i, dict) and i.get("type") in ("image", "video") else i for i in c]}
         out.append(m)
     return out
-from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, THINK_AGAIN, ChatTemplate, Event, OutputParser,  # noqa: E402
+from serve.frontend import (CALL_END, CALL_START, DSML, MINIMAX_NS, THINK_AGAIN, ChatTemplate, Event, OutputParser,  # noqa: E402
                             EFFORT_WORDS, QWEN_EFFORT, anthropic_to_messages, check_messages, config_effort,
                             deepseek_effort_kwargs,
                             deepseek_images,
@@ -1031,6 +1031,37 @@ PENALTY_WINDOW_MAX = 4096
 SAMPLING_TYPES = (("temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
                   ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
                   ("penalty_last_n", True), ("seed", True))
+
+
+def _whole_token_count(value, name: str) -> int:
+    """Parse a non-negative whole token count from a request field (int or integral float, never bool)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or \
+            value != int(value):
+        raise ValueError(f"{name}: an integer in 0..{maya_quants.THINK_BUDGET_MAX} is needed")
+    n = int(value)
+    if not 0 <= n <= maya_quants.THINK_BUDGET_MAX:
+        raise ValueError(f"{name}: an integer in 0..{maya_quants.THINK_BUDGET_MAX} is needed")
+    return n
+
+
+def request_think_budget(req: dict | None) -> int | None:
+    """Per-request thinking_budget / reasoning_budget (0 = no cap, 1..THINK_BUDGET_MAX = tokens), or None if unset."""
+    if not isinstance(req, dict):
+        return None
+    tb, rb = req.get("thinking_budget"), req.get("reasoning_budget")
+    tb = _whole_token_count(tb, "thinking_budget") if tb is not None else None
+    rb = _whole_token_count(rb, "reasoning_budget") if rb is not None else None
+    if tb is not None and rb is not None and tb != rb:
+        raise ValueError("thinking_budget and reasoning_budget must match when both are set")
+    return tb if tb is not None else rb
+
+
+def request_answer_reserve(req: dict | None) -> int | None:
+    """Per-request answer_reserve (tokens reserved for the final answer within max_tokens), or None if unset."""
+    if not isinstance(req, dict):
+        return None
+    ar = req.get("answer_reserve")
+    return _whole_token_count(ar, "answer_reserve") if ar is not None else None
 
 
 def check_request_sampling(req: dict) -> None:
@@ -3830,6 +3861,14 @@ class Service:
         line takes, before anything is sent.  A logit_bias needs an engine that applies it (INFO logit_bias=1): an
         older one would answer as if it had none."""
         check_request_sampling(req)
+        tb = request_think_budget(req)
+        if tb is not None:
+            req["thinking_budget"] = tb
+            if req.get("reasoning_budget") is not None:
+                req["reasoning_budget"] = tb
+        ar = request_answer_reserve(req)
+        if ar is not None:
+            req["answer_reserve"] = ar
         bias = logit_bias_of(req.get("logit_bias"), len(getattr(self.tok, "tokens", None) or ()) or None)
         if bias and (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
             raise ValueError("logit_bias: this engine does not apply token biases - update Maya (./maya.sh --setup)")
@@ -5529,21 +5568,26 @@ class Service:
 
     @staticmethod
     def lowered_think_budget(budget: int, max_new, forced: int = 1, *,
-                             reserve_answer: bool = False) -> tuple[int, int | None]:
+                             reserve_answer: bool = False,
+                             answer_reserve: int | None = None) -> tuple[int, int | None]:
         """-> (budget, soft) for a request whose output limit is `max_new` (None or 0: none): `forced` tokens of the
-        close count toward that limit (</think>: 1; Inkling 2's segment end, message opening and text segment: 3).  A
+        close count toward that limit (</think>: 1; Inkling 2's segment end, message opening and text segment: 3).  An
+        explicit per-request `answer_reserve` reserves that many tokens within `max_new` (0 = no reserve).  Otherwise, a
         limit of THINK_TINY_LIMIT or less lowers the budget (a side request such as a title must still get an answer:
         a reserve is kept for it); a larger one is the client's cap on the whole output and leaves it unless
-        `reserve_answer` is set (Qwen4: keeps a quarter of `max_new`, 512..8192 tokens, so a client's `max_tokens` at
-        or below the thinking budget still closes the thinking and leaves room for the answer) or
+        `reserve_answer` is set (Qwen4 / NemoChonk: keeps a quarter of `max_new`, 512..8192 tokens, so a client's
+        `max_tokens` at or below the thinking budget still closes the thinking and leaves room for the answer) or
         MAYA_GLM_ANSWER_RESERVE is on.  Otherwise `soft` is the budget at which the reasoning is closed at its next
         sentence or line end, and `budget` the hard one THINK_GRACE tokens later (at most half the room the limit
         leaves after it; no room: no soft, #613)."""
-        if max_new and int(max_new) <= THINK_TINY_LIMIT:
+        if answer_reserve is not None:
+            if max_new and answer_reserve > 0:
+                budget = max(1, min(budget, int(max_new) - int(answer_reserve) - forced))
+        elif max_new and int(max_new) <= THINK_TINY_LIMIT:
             reserve_floor = max(0, int(os.environ.get("MAYA_GLM_THINK_RESERVE", "1024") or 1024))
             reserve = max(int(max_new) // 4, min(reserve_floor, max(1, int(max_new) // 2)))
             return max(1, min(budget, int(max_new) - reserve - forced)), None
-        if max_new and (os.environ.get("MAYA_GLM_ANSWER_RESERVE") or "").strip().lower() in ("1", "true", "on", "yes"):
+        elif max_new and (os.environ.get("MAYA_GLM_ANSWER_RESERVE") or "").strip().lower() in ("1", "true", "on", "yes"):
             reserve = min(max(int(max_new) * 2 // 5, 512), 2048)
             budget = max(1, min(budget, int(max_new) - reserve - forced))
         elif max_new and reserve_answer:
@@ -6271,49 +6315,59 @@ class Service:
                 last_print = time.time()
                 # the thinking budget goes to the engine with the request: a reasoning block still open after that many
                 # tokens is closed there (its next token is </think>) and the answer follows in the same decode
+                req_budget = request_think_budget(sampling)
+                req_reserve = request_answer_reserve(sampling)
+                effective_budget = self.think_budget if req_budget is None else req_budget
+                explicit_reserve = req_budget is None and bool(req_reserve) and bool(max_new)
                 is_nc = bool(getattr(self.template, "nemochonk", False))
                 in_think = bool(thinking) and self.think_end_id is not None and not is_nc   # (tracked with no budget too, #786)
-                budgeted = in_think and self.think_budget > 0   # (0 = no budget: the end token is still tracked)
+                budgeted = in_think and (effective_budget > 0 or explicit_reserve)   # (0 = no budget: the end token is still tracked)
                 # Inkling 2 (no think tags): the server closes a thinking segment itself (_sliced: think_close_ids)
                 # (no budget set - Inkling's default - and a tiny output limit: the limit is the budget, lowered below
                 #  so that a reserve is kept for the answer; without it a small max_tokens or a JSON reply could be
                 #  thought away whole and come back empty, #1397)
-                ink_tiny = not self.think_budget and bool(max_new) and int(max_new) <= THINK_TINY_LIMIT
-                ink_think = bool(thinking) and bool(self.think_close_ids) and (self.think_budget > 0 or ink_tiny) and \
+                ink_tiny = req_budget is None and not effective_budget and bool(max_new) and \
+                    int(max_new) <= THINK_TINY_LIMIT
+                ink_think = bool(thinking) and bool(self.think_close_ids) and \
+                    (effective_budget > 0 or ink_tiny or explicit_reserve) and \
                     (getattr(self.engine, "info", None) or {}).get("think") == 1
                 # NemoChonk ([THINK]...[/THINK]): opens reasoning itself with think_open_id (not in the prompt), so
                 # _sliced tracks thinking only once [THINK] appears and closes with [/THINK] at a sentence end. When
                 # the client caps max_tokens, keep an answer reserve so small caps (<= 4096 etc.) never come back
-                # empty; when uncapped, leave the default output unchanged.
+                # empty; when uncapped, leave the default output unchanged unless a per-request budget/reserve is set.
                 nc_client_cap = int((sampling or {}).get("max_completion_tokens") or
                                     (sampling or {}).get("max_tokens") or 0)
                 nc_room = max(0, self.engine.max_context - CTX_SLACK - len(ids))
                 nc_capped = nc_client_cap > 0 or (bool(max_new) and nc_room > 0 and int(max_new) < nc_room)
-                nc_small = nc_capped and not self.think_budget and bool(max_new) and int(max_new) <= NC_THINK_RESERVE_LIMIT
-                nc_think = is_nc and self.think_open_id is not None and self.think_end_id is not None and \
-                    nc_capped and (self.think_budget > 0 or nc_small)
+                nc_small = nc_capped and req_budget is None and not effective_budget and bool(max_new) and \
+                    int(max_new) <= NC_THINK_RESERVE_LIMIT
+                nc_explicit = (req_budget is not None and req_budget > 0) or explicit_reserve
+                nc_think = is_nc and self.think_open_id is not None and self.think_end_id is not None and (
+                    nc_explicit or (nc_capped and (effective_budget > 0 or nc_small)))
                 budgeted = budgeted or ink_think or nc_think
-                # The thinking budget is the config's ("thinking_budget"); a request's max_tokens (or the context
-                # left) lowers it only when that output limit is tiny, THINK_TINY_LIMIT (1024) tokens or fewer - a
-                # side request such as a title, which must still get an answer: a reserve is kept for it (a quarter,
-                # with a preferred floor of MAYA_GLM_THINK_RESERVE, 1024, capped at half the limit). A larger
-                # limit is the client's cap on the whole output and leaves the budget alone: a chat client's
-                # max_tokens=4096 used to cut the thinking to ~3K tokens and close it while the model was still
-                # reasoning. The forced </think> also consumes one token of max_new, so account for it.
-                think_budget = self.think_budget or (int(max_new) if (ink_think or nc_think) else 0)
+                # The thinking budget is the request's (`thinking_budget` / `reasoning_budget`) when set, else the
+                # config's ("thinking_budget"); a request's max_tokens (or the context left) lowers it only when that
+                # output limit is tiny, THINK_TINY_LIMIT (1024) tokens or fewer - a side request such as a title, which
+                # must still get an answer: a reserve is kept for it (a quarter, with a preferred floor of
+                # MAYA_GLM_THINK_RESERVE, 1024, capped at half the limit). A larger limit is the client's cap on the
+                # whole output and leaves the budget alone: a chat client's max_tokens=4096 used to cut the thinking to
+                # ~3K tokens and close it while the model was still reasoning. The forced </think> also consumes one
+                # token of max_new, so account for it.
+                think_budget = effective_budget or (int(max_new) if budgeted else 0)
                 # GLM-5.3, a request that asks for Max itself (asked_max) while the budget is the default: the long
                 # budget (think_budget_max, 65536; the owner, 2026-11-07) as far as its room allows - max_new (its
                 # max_tokens, or the context left) keeps THINK_LONG_RESERVE for the answer - and never below the
                 # budget every level gets; the limits below apply to it alike
                 top = getattr(self, "think_budget_max", 0)
-                if top > think_budget > 0 and max_new and self.asked_max(sampling):
+                if req_budget is None and top > think_budget > 0 and max_new and self.asked_max(sampling):
                     think_budget = min(top, max(think_budget, int(max_new) - THINK_LONG_RESERVE))
                 soft = None                             # (the budget closed at a sentence's or line's end: _sliced)
                 if budgeted:
                     # Inkling: the forced close is its segment's end, the next message's opening and the text segment
                     think_budget, soft = self.lowered_think_budget(
                         think_budget, max_new, len(self.think_close_ids) + 1 if ink_think else 1,
-                        reserve_answer=bool(getattr(self.template, "qwen4", False)) or (nc_think and nc_capped))
+                        reserve_answer=bool(getattr(self.template, "qwen4", False)) or (nc_think and nc_capped),
+                        answer_reserve=req_reserve)
                 if ink_think:
                     # (the engine closes the segment in its decode, GEN's think_*: StrataEngine.sampling_keys; the
                     #  forced tokens are the segment's end and the next message's opening, then its pick among `after`:
@@ -6738,10 +6792,15 @@ class Service:
                         # sequence on an empty answer keeps its old meaning: an empty answer, not this note)
                         salvaged = False
                         thought = "".join(reason_said)
-                        if not called and thought.rstrip().endswith(CALL_END):
-                            # only a call the reasoning ENDS with: one it wrote and then went on reasoning past is a
-                            # draft it thought better of (or a quoted example of this server's own syntax), not a call
-                            # it meant to make - and never one the loop guard just blocked (blocked's own key)
+                        # (#030/r1 §3.1) the LAST COMPLETE call the reasoning holds is the one the model
+                        # meant, even when the thinking goes on past it - or is cut mid-flight by the
+                        # think budget (an agent's goal loop retried its calls turn after turn because
+                        # the end-of-thinking test below never saw them; the re-read takes the last
+                        # call, so a draft it crossed out loses to the one it wrote after it) - and
+                        # never one the loop guard just blocked (blocked's own key)
+                        _closer = max(thought.rfind(CALL_END), thought.rfind("</" + DSML + " calls>"))
+                        _opener = max(thought.rfind(CALL_START), thought.rfind("<" + DSML + " invoke"))
+                        if not called and _closer > _opener >= 0:
                             last = None
                             for ev in new_parser(False).feed(thought):
                                 if ev.kind == "tool_call":

@@ -290,10 +290,12 @@ uint64_t q4_estimate_model_vram(const q4::model & m, int64_t n_ctx, int32_t n_se
 }
 
 std::vector<int> q4_auto_select_devices(const std::vector<q4_dev_info> & probed, uint64_t need_bytes,
-                                        uint64_t vram_reserve) {
+                                        uint64_t vram_reserve, const std::vector<uint64_t> * vram_reserve_each) {
     if (probed.size() <= 1) {
         return {0};
     }
+    static const std::vector<uint64_t> no_each;
+    const std::vector<uint64_t> &      each = vram_reserve_each != nullptr ? *vram_reserve_each : no_each;
     uint64_t max_disc = 0;
     for (const q4_dev_info & d : probed) {
         if (!d.integrated && d.mem_total > max_disc) {
@@ -302,7 +304,7 @@ std::vector<int> q4_auto_select_devices(const std::vector<q4_dev_info> & probed,
     }
     auto dev_mem = [&](const q4_dev_info & d) -> uint64_t {
         const uint64_t base = d.mem_free > 0 ? d.mem_free : d.mem_total;
-        return sub0(base, vram_reserve);
+        return sub0(base, q4_reserve_for_device(vram_reserve, each, (size_t) (&d - probed.data())));
     };
     const uint64_t min_peer = std::max<uint64_t>(4ull << 30, max_disc / 4);
     std::vector<int> cands;
@@ -629,11 +631,14 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
 
 q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const std::vector<q4_dev_info> & dis,
                                      uint64_t vram_reserve, uint64_t ram_experts_opt,
-                                     const std::vector<q4_mem_need> & needs, const q4_mem_knobs & k, q4w_plan & plan) {
+                                     const std::vector<q4_mem_need> & needs, const q4_mem_knobs & k, q4w_plan & plan,
+                                     const std::vector<uint64_t> * vram_reserve_each) {
     const int n_dev = (int) dis.size();
     if (n_dev < 1 || (int) needs.size() != n_dev) {
         throw error("q4_mem_plan_multi: device and memory-need counts do not match");
     }
+    static const std::vector<uint64_t> no_each;
+    const std::vector<uint64_t> &      each = vram_reserve_each != nullptr ? *vram_reserve_each : no_each;
     q4_mem_split_multi        s;
     const q4::os::memory_info mi = q4::os::query_memory();
     s.usable.resize((size_t) n_dev, 0);
@@ -645,7 +650,8 @@ q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const 
     s.pin_budget = q4::os::pin_budget_for(mi).bytes;
     bool any_integrated = false;
     for (int d = 0; d < n_dev; ++d) {
-        s.usable[(size_t) d] = q4_dev_usable(dis[(size_t) d], vram_reserve, mi, k.cap_for(d));
+        s.usable[(size_t) d] = q4_dev_usable(dis[(size_t) d], q4_reserve_for_device(vram_reserve, each, (size_t) d), mi,
+                                             k.cap_for(d));
         any_integrated       = any_integrated || dis[(size_t) d].integrated;
     }
 

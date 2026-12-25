@@ -314,6 +314,105 @@
    "tested_on": "-"
   },
   {
+   "id": "nc-vision-gpu",
+   "feature": "NemoChonk Nano's vision tower on a chosen GPU (MAYA_NC_VISION_GPU)",
+   "covers": [
+    "setting:MAYA_NC_VISION_GPU"
+   ],
+   "status": "n/a: maya-nemochonk's own on-demand vision tower (an opt-in)"
+  },
+  {
+   "id": "nc-ssd-prefill",
+   "feature": "NemoChonk Nano SSD-tier prefill acceleration (MAYA_NC_SSD_THREADS, MAYA_NC_SSD_HOST_MOE, MAYA_NC_SSD_PREFETCH)",
+   "covers": [
+    "setting:MAYA_NC_SSD_THREADS",
+    "setting:MAYA_NC_SSD_HOST_MOE",
+    "setting:MAYA_NC_SSD_PREFETCH"
+   ],
+   "status": "n/a: maya-nemochonk's own SSD-tier expert staging and opt-in prefill acceleration"
+  },
+  {
+   "id": "nc-kv-stage",
+   "feature": "NemoChonk Nano's KV staging: a long prompt chunk's streamed K/V history staged in VRAM (MAYA_NC_KV_STAGE, MAYA_NC_KV_STAGE_ROWS, MAYA_NC_KV_PIECES, MAYA_NC_KV_IDX_HOST)",
+   "covers": [
+    "setting:MAYA_NC_KV_STAGE",
+    "setting:MAYA_NC_KV_STAGE_ROWS",
+    "setting:MAYA_NC_KV_PIECES",
+    "setting:MAYA_NC_KV_IDX_HOST"
+   ],
+   "status": "n/a: maya-nemochonk's own prompt path for its sparse attention (a CUDA-only opt-in); maya-qwen4moe has its own KV streaming (kv-streaming)"
+  },
+  {
+   "id": "nc-tp-idx0",
+   "feature": "NemoChonk Nano's TP sparse index on GPU 0 only, selections broadcast over P2P (MAYA_NC_TP_IDX0)",
+   "covers": [
+    "setting:MAYA_NC_TP_IDX0"
+   ],
+   "status": "n/a: maya-nemochonk's own sparse indexer under tensor parallel (a CUDA-only opt-in)"
+  },
+  {
+   "id": "nc-parallel-batch",
+   "feature": "NemoChonk Nano's --parallel extras: batched TP decode steps, prefill interleave, states before READY, a cap on drafting conversations",
+   "covers": [
+    "setting:MAYA_NC_BATCH",
+    "setting:MAYA_NC_BATCH_NUCLEUS",
+    "setting:MAYA_NC_PREFILL_INTERLEAVE",
+    "setting:MAYA_NC_SEQ_PREALLOC",
+    "setting:MAYA_NC_PAR_DRAFT_MAX"
+   ],
+   "status": "n/a: maya-nemochonk's own multi-conversation serve loop and TP step (opt-ins); maya-qwen4moe has its own --parallel path"
+  },
+  {
+   "id": "nc-idx-pool",
+   "feature": "NemoChonk Nano's index pool with host spill, index owner per conversation, load-time KV-stage buffers, workspace sizing, graph cap",
+   "covers": [
+    "setting:MAYA_NC_IDX_OWNERS",
+    "setting:MAYA_NC_MTP_IDX_OWN",
+    "setting:MAYA_NC_IDX_POOL",
+    "setting:MAYA_NC_IDX_POOL_MIB",
+    "setting:MAYA_NC_IDX_POOL_FLOOR_TOKENS",
+    "setting:MAYA_NC_IDX_POOL_MIN_TOKENS",
+    "setting:MAYA_NC_KV_RESIDENT_CLAMP",
+    "setting:MAYA_NC_KV_STAGE_EAGER",
+    "setting:MAYA_NC_KV_STAGE_SHRINK",
+    "setting:MAYA_NC_WS_ALIAS",
+    "setting:MAYA_NC_BATCH_3072",
+    "setting:MAYA_NC_GRAPH_MAX_PER_SEQ"
+   ],
+   "status": "n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning"
+  },
+  {
+   "id": "nc-kv-host-shared",
+   "feature": "NemoChonk Nano's one pinned host K/V copy shared by every TP GPU, fast pinned buffers",
+   "covers": [
+    "setting:MAYA_NC_KV_HOST_SHARED",
+    "setting:MAYA_NC_KV_HOST_CHECK",
+    "setting:MAYA_NC_HOST_ALLOC"
+   ],
+   "status": "n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning"
+  },
+  {
+   "id": "nc-startup",
+   "feature": "NemoChonk Nano's faster start: per-GPU upload threads, prefault, background unmap, states while idle, slot check at take-back",
+   "covers": [
+    "setting:MAYA_NC_UPLOAD_THREADS",
+    "setting:MAYA_NC_PREFAULT",
+    "setting:MAYA_NC_UNMAP_BG",
+    "setting:MAYA_NC_SEQ_PREALLOC_BG",
+    "setting:MAYA_NC_SLOT_CHECK_AT_LOAD"
+   ],
+   "status": "n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning"
+  },
+  {
+   "id": "nc-prefix-share",
+   "feature": "NemoChonk Nano's prefix share across conversations",
+   "covers": [
+    "setting:MAYA_NC_PREFIX_SHARE",
+    "setting:MAYA_NC_PREFIX_WAIT"
+   ],
+   "status": "n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning"
+  },
+  {
    "id": "kv-spill",
    "feature": "The K/V spilled to disk (--kv-spill, --kv-spill-dir)",
    "covers": [
@@ -529,7 +628,8 @@
     "setting:MAYA_PREFILL_LEND_PCT",
     "setting:MAYA_GLM_LEND_PARK_LRU",
     "setting:DS4_LENT_RAM_GB",
-    "setting:DS4_CHECK_LEND"
+    "setting:DS4_CHECK_LEND",
+    "setting:MAYA_HY4_LEND_FAULT"
    ],
    "status": "planned: GPU backend (G12), 3A (The prompt path borrows expert-pool room); --prefill here is the chunk size (row prefill-chunk), not GLM's room borrowing",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
@@ -1620,6 +1720,7 @@
     "flag:--parallel",
     "key:active",
     "key:parallel",
+    "key:rid",
     "gen:rid",
     "setting:MAYA_PAR_MAX",
     "setting:MAYA_GLM_SEQS",

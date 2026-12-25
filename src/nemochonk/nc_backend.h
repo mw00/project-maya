@@ -209,6 +209,14 @@ struct step_input {
     bool                 ablate     = false;   // ... with the refusal direction projected out (append_options::ablate):
                                                // each entry is its own conversation, so a batch may mix the settings
     backend_counters *   usage      = nullptr; // optional: add the counters of this entry alone
+    // the compact nucleus summary instead of the row, with append_options' contract: when the summary
+    // covers the entry's top_k / top_p / min_p and the row is finite, nucleus_out gets one summary and logits_out is
+    // left empty; otherwise logits_out gets the row (and nucleus_out stays empty).
+    bool                           want_nucleus  = false;
+    int32_t                        nucleus_top_k = 0;
+    float                          nucleus_top_p = 1.0f;
+    float                          nucleus_min_p = 0.0f;
+    std::vector<nc::top_nucleus> * nucleus_out   = nullptr;
 };
 
 class backend {
@@ -235,6 +243,14 @@ class backend {
     virtual void    seq_clear(int32_t seq) = 0;
     // dst (an existing sequence) becomes a copy of src: the same inputs and state. src == dst does nothing.
     virtual void    seq_copy(int32_t src, int32_t dst) = 0;
+    // prefix share: dst becomes a copy of src's first `len` inputs (src holds at least len), its
+    // uncuttable part left as it is until the caller's seq_restore(dst, rp) with a point at `len` taken over src's
+    // first len inputs. The default copies all of src (the seq_restore then cuts it back); a backend that can copy
+    // fewer rows does.
+    virtual void    seq_copy_prefix(int32_t src, int32_t dst, int64_t len) {
+        (void) len;
+        seq_copy(src, dst);
+    }
     // The inputs the sequence holds.
     virtual int64_t seq_len(int32_t seq) const = 0;
 
@@ -269,6 +285,13 @@ class backend {
             ao.cvec       = s.cvec;
             ao.ablate     = s.ablate;
             const backend_counters before = s.usage ? counters() : backend_counters();
+            if (s.want_nucleus && s.nucleus_out) {   // what the single path asks for
+                ao.want_nucleus  = true;
+                ao.nucleus_top_k = s.nucleus_top_k;
+                ao.nucleus_top_p = s.nucleus_top_p;
+                ao.nucleus_min_p = s.nucleus_min_p;
+                ao.nucleus_out   = s.nucleus_out;
+            }
             append(s.seq, one, ao);
             if (s.usage) {
                 s.usage->add_delta(before, counters());
@@ -284,6 +307,13 @@ class backend {
     // Cuts seq back to the point's length and puts back the state the point holds. seq must hold at least that
     // many inputs, the first of them the same as when the point was taken (the caller's part of the contract).
     virtual void          seq_restore(int32_t seq, int32_t rp) = 0;
+
+    // dst (an existing sequence) becomes the first inputs of src that the restore point covers, in the state the point
+    // holds; src keeps going as it was. The point must be one of src's, src's length at least the point's.
+    virtual void          seq_fork(int32_t src, int32_t dst, int32_t rp) {
+        seq_copy(src, dst);
+        seq_restore(dst, rp);
+    }
 
     // Cuts seq back to `len` inside the active verify window of its last append(..., verify_window=true),
     // restoring the uncuttable state on the device without a host restore point or re-reading kept inputs.
@@ -321,6 +351,18 @@ class backend {
         out.clear();
         return 0;
     }
+
+    // --- index pool (optional; this change) ------------------------------------------------------------------
+    // A backend that pages a sequence's indexer cache between VRAM and host RAM. These only move rows between tiers:
+    // a sequence's tokens never depend on where its rows are, and none of them refuses or fails for lack of room.
+    // Moves seq's index rows to the host tier (a conversation that will sit idle).
+    virtual void seq_idx_evict(int32_t seq) { (void) seq; }
+    // Brings seq's index rows back to VRAM, taking blocks from idle sequences when the pool is full (admission).
+    virtual void seq_idx_restore(int32_t seq) { (void) seq; }
+    // The share of seq's index rows in VRAM (1 without a pool).
+    virtual double seq_idx_resident(int32_t seq) const { (void) seq; return 1.0; }
+    // One line about the pool for logs, empty without one.
+    virtual std::string idx_pool_info() const { return {}; }
 
     // --- state as bytes (optional; docs/qwen4moe/STATE.md) ------------------------------------------------------
     // True when the four calls below work.

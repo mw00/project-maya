@@ -401,7 +401,7 @@ int main() {
                     if (!type && maya::sycl_compat::onemkl_ready()) {   // (oneMKL's product, FP16, where its libraries are)
                         cudaMemcpy(dc, c0.data(), c0.size() * 4, cudaMemcpyHostToDevice);
                         ok_mkl = ok_mkl && maya::sycl_compat::gemm_mkl(q, true, m, n, kk, alpha, da, CUDA_R_16F, ld, 0, db,
-                                                                       ld, 0, beta, dc, m, 0, 1);
+                                                                       ld, 0, beta, dc, CUDA_R_32F, m, 0, 1);
                         cudaStreamSynchronize(s);
                         cudaMemcpy(got.data(), dc, got.size() * 4, cudaMemcpyDeviceToHost);
                         for (size_t i = 0; i < got.size(); ++i) {

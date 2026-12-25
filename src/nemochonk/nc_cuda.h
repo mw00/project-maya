@@ -3,6 +3,7 @@
 #pragma once
 
 #include "nc_backend.h"
+#include "nc_kv_config.h"
 #include "nc_model.h"
 
 #include <cstdint>
@@ -19,7 +20,8 @@ struct cuda_backend_options {
     int64_t             n_ctx     = 4096;
     int32_t             n_seq_max = 1;
     uint32_t            n_ubatch  = 512;
-    std::string         kv        = "f16";  // auto, f16, q8, f32
+    std::string         kv        = "f16";  // auto, f16, q8, f32, kvarn, q8+pt
+    kv_config           kv_cfg;             // resolved trunk format for kvarn and q8+pt
     std::string         kv_streaming = "auto";  // auto, on, off
     int64_t             kv_resident  = 0;       // 0: auto, >0: resident VRAM ring rows per sparse layer
     uint64_t            vram_reserve = 512ull << 20;
@@ -27,6 +29,7 @@ struct cuda_backend_options {
     int64_t             expert_cache_mib = -1;  // -1: auto, 0: none in VRAM, >0: MiB cap across GPUs
     int64_t             ram_gb           = -1;  // -1: auto, 0: none in RAM (SSD tier), >0: GiB cap
     bool                vram_reserve_set = false;  // true when caller explicitly set vram_reserve
+    std::vector<uint64_t> vram_reserve_each;  // empty: vram_reserve on every GPU; else one per GPU in devices order
     bool                discrete_only    = false;  // skip integrated GPUs when devices is empty
     std::string         gpu_arch;                  // optional arch/name substring filter when devices is empty
     int                 n_threads        = 0;      // CPU threads for hybrid RAM-expert lane (0: physical cores)

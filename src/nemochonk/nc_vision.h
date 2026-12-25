@@ -121,6 +121,14 @@ using vision_gpu_encode_fn = bool (*)(const mmproj & mp, const float * chw, int3
 // Kept decoupled from nc_core so CPU-only test binaries link without GPU runtime libraries.
 void vision_set_gpu_encoder(vision_gpu_encode_fn fn);
 
+// Registers an idle GPU scratch slab (e.g. the text backend's transient workspace) that the on-demand
+// GPU vision encoder may borrow while encoding an image, avoiding extra VRAM allocations on tight cards.
+// Callers must ensure no other GPU work touches the slab while vision_tower::encode() runs and must
+// unregister via vision_clear_shared_scratch() before freeing the slab.
+void vision_set_shared_scratch(int gpu_device, void * ptr, size_t bytes);
+void vision_clear_shared_scratch(int gpu_device, const void * expected_ptr = nullptr);
+bool vision_get_shared_scratch(int gpu_device, void *& ptr, size_t & bytes);
+
 #if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP) || defined(NC_WITH_SYCL)
 // On-demand GPU vision encoder (src/nemochonk/gpu/nc_vision_gpu.cu).
 // Allocates transient GPU buffers, streams mmproj weights layer-by-layer, frees all GPU memory before returning.

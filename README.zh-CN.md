@@ -4,38 +4,38 @@
 
 <h1 align="center">Project Maya</h1>
 
-<p align="center"><b>在你自己的 GPU 上运行 GLM-5.3 (744 B)、GLM-5.3-Flash (321 B)、DeepSeek-V4.1-Flash-1214 和 -1017 (748 B)、MiniMax-M3.1-Flash (428 B)、Hy4-Flash (220 B)、Ling-3.2-air (128 B)、Mistral 5 Nano (95 B)、Inkling 2 Small (594 B)、Qwen4-35B-A3B (35 B) 和 Inkling 2 Mini (26 B)</b><br>
-私密且快速 · 1 块到最多 16 块 NVIDIA GPU · 支持 AMD、Intel Arc 和 Windows · 聊天、图片、兼容 OpenAI 和 Anthropic 的 API · 同时处理多个请求</p>
+<p align="center"><b>在你自己的硬件上运行大语言模型。</b><br>
+在浏览器中直接对话，或通过 OpenAI 与 Anthropic API 接入你的工具。<br>
+<a href="https://mayaengine.dev/">mayaengine.dev</a></p>
 
 <p align="center">
-<a href="https://huggingface.co/peasantsmith/GLM-5.3-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/glm.svg" alt="GLM-5.3-Flash Maya downloads"></a>
-<a href="https://huggingface.co/peasantsmith/GLM-5.3-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/glm53.svg" alt="GLM-5.3 Maya downloads"></a>
-<a href="https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/deepseek.svg" alt="DeepSeek-V4.1-Flash Maya downloads"></a>
 <a href="https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/deepseek1214.svg" alt="DeepSeek-V4.1-Flash-1214 Maya downloads"></a>
-<a href="https://huggingface.co/peasantsmith/MiniMax-M3.1-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/minimax.svg" alt="MiniMax-M3.1-Flash Maya downloads"></a>
-<a href="https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/hy4.svg" alt="Hy4-Flash Maya downloads"></a>
-<a href="https://huggingface.co/peasantsmith/Inkling-2-Mini-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/inkling.svg" alt="Inkling 2 Mini Maya downloads"></a>
+<a href="https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/deepseek.svg" alt="DeepSeek-V4.1-Flash-1017 Maya downloads"></a>
+<a href="https://huggingface.co/peasantsmith/GLM-5.3-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/glm53.svg" alt="GLM-5.3 Maya downloads"></a>
 <a href="https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/inkling-small.svg" alt="Inkling 2 Small downloads"></a>
+<a href="https://huggingface.co/peasantsmith/MiniMax-M3.1-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/minimax.svg" alt="MiniMax-M3.1-Flash Maya downloads"></a>
+<a href="https://huggingface.co/peasantsmith/GLM-5.3-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/glm.svg" alt="GLM-5.3-Flash Maya downloads"></a>
+<a href="https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/hy4.svg" alt="Hy4-Flash Maya downloads"></a>
+<a href="https://huggingface.co/peasantsmith/CYBER-FROST-3.8-PS-GUFF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/qwen38.svg" alt="Qwen3.8-Flash-Next downloads"></a>
 <a href="https://huggingface.co/peasantsmith/Ling-3.2-air-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/ling.svg" alt="Ling-3.2-air Maya downloads"></a>
 <a href="https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/nemochonk.svg" alt="Mistral 5 Nano Maya downloads"></a>
 <a href="https://huggingface.co/peasantsmith/Qwen4-35B-A3B-FITQ"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/qwen4.svg" alt="Qwen4-35B-A3B Maya downloads"></a>
-<a href="https://huggingface.co/peasantsmith/CYBER-FROST-3.8-PS-GUFF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/qwen38.svg" alt="Qwen3.8-Flash-Next downloads"></a>
+<a href="https://huggingface.co/peasantsmith/Inkling-2-Mini-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/inkling.svg" alt="Inkling 2 Mini Maya downloads"></a>
 </p>
 
 <p align="center">由 <b>Peasant Smith</b> (<a href="https://github.com/mw00">@mw00</a>) 创建并主导，与 <b><a href="https://github.com/needmorevram">@needmorevram</a></b> 共同维护</p>
 
 <p align="center"><a href="https://github.com/sponsors/mw00"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-ea4aaa?logo=githubsponsors&logoColor=white&style=for-the-badge" alt="Sponsor on GitHub" height="40"></a>
 <a href="https://buymeacoffee.com/peasantsmith"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=black&style=for-the-badge" alt="Buy Me A Coffee" height="32"></a><br>
-<sub>Project Maya 是免费的。如果它在你的电脑上运行良好，欢迎赞助，用于购买测试硬件和支持开发。</sub></p>
+<sub>Project Maya 是免费的。如果它在你的电脑上运行良好，欢迎赞助，用于购买测试硬件和持续开发。</sub></p>
 
-这么大的模型通常需要数据中心。Maya 让你用手头现有的硬件运行其中八个：
-**GLM-5.3**、**GLM-5.3-Flash**、**DeepSeek-V4.1-Flash-1214** 和 **-1017**、**MiniMax-M3.1-Flash**、**Hy4-Flash**、**Ling-3.2-air**、**Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)** 和 **Inkling 2 Small**，以及更小的 **Qwen4-35B-A3B** 和 **Inkling 2 Mini**。每个模型都有专门为它打造的引擎。引擎把你的对话最常用的专家 (experts) 放在 GPU 上，接下来会用到的放在内存里，其余的放在 NVMe 固态硬盘上，并随着聊天不断调整。它会测量你的 GPU、CPU、内存和固态硬盘并自动调优。数据不会离开你的机器。
+Maya 在本地运行推理。视模型而定，它可以使用显存、系统内存以及高速 NVMe 固态硬盘，支持 NVIDIA (1 到 16 块 GPU)、AMD、Intel Arc (预览)、Windows，以及实验性的 Apple Silicon。远程客户端和可选的外部工具可能会将数据发送到你的电脑之外。
 
-- **快：** 两块 RTX 5090 加一块 RTX 4090 最高 149 tokens/s，两块 H100 为 124，四块 RTX 4090 为 118，一块 RTX PRO 6000 为 81，单块 RTX 5090 也能达到 30 以上。[真实用户的实测数据](#how-fast-is-it)。
+- **速度：** 用户实测 GLM-5.3-Flash 在单块 RTX PRO 6000 上达到 81 tokens/s，在两块 RTX 5090 加一块 48 GB RTX 4090 (配合 DFlash2) 上达到 148.6 tokens/s。[查看各配置实测](#有多快)。
 - **接近原版：** Maya 自己的 GLM-5.3-Flash 量化版本保留了 FP8 模型零样本准确率的 97.7-99.2%；DeepSeek V4.1 (1017) · Maya-S 与原版选择相同下一个 token 的概率为 92.6%，MiniMax M3.1 · Maya-S 为 87.6% (各类别平均值)。
-- **接入你的工具：** 兼容 OpenAI 和 Anthropic 的 API，支持工具调用，可直接用于编程智能体。
-- **同时处理多个请求：** GLM-5.3-Flash、DeepSeek-V4.1-Flash (1214 和 1017) 和 MiniMax-M3.1-Flash 最多可同时回答 8 个请求，适合运行多个会话的智能体，或多人共用一台电脑。
-- **开箱即用：** 浏览器里的聊天和实时监控、能读图的模型都支持图片、思考级别、可下载 / 加载 / 删除模型的 Models 页面、Turbo 按钮，以及一条命令完成的安装。
+- **API 与工具：** 兼容 OpenAI 和 Anthropic 的 API，支持工具调用，可直接用于编程智能体。
+- **并发请求：** 受支持的配置最多可同时处理 8 个请求。[查看选项](docs/FLAGS.md)。
+- **内置界面：** 浏览器聊天、实时 Monitor、思考级别、Models 页面、Turbo 按钮以及一条命令完成的安装 (具体功能因模型与后端而异)。
 
 Qwen4 和 Mistral 5 Nano 引擎采用 **Project Maya Attribution License 1.0** ([LICENSES.md](LICENSES.md))。
 
@@ -43,70 +43,261 @@ Qwen4 和 Mistral 5 Nano 引擎采用 **Project Maya Attribution License 1.0** (
 
 *Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya*
 
-## <a name="quick-start"></a>快速开始
+## 快速开始
+
+在 Linux 上运行以下命令。在 Windows 上，克隆仓库后在项目目录中运行 `START-MAYA.bat`。安装程序在下载模型文件前会先征求确认。服务就绪后打开 `http://127.0.0.1:8080`。
 
 ```sh
 git clone https://github.com/mw00/project-maya.git && cd project-maya
 ./setup.sh
 ```
 
-安装程序会询问你想用哪个模型，下载它，一次性构建所有内容，并**启动模型**。然后打开 `http://127.0.0.1:8080`。Windows 请用 `START-MAYA.bat` 代替 `./setup.sh`。详见[安装](#install)。
-
-全部文档：[docs/README.md](docs/README.md)
+更多内容见[安装](#安装) · 全部文档：[docs/README.md](docs/README.md)
 
 ## <a name="the-models"></a><a name="deepseek-v41-flash-1017-new"></a><a name="minimax-m31-flash-new"></a>选择你的模型
 
-每个 Maya 量化版本都以模型名加档位命名：XS、S、M 或 L，按专家保留的位数划分。安装程序会为你的电脑推荐一个；想自己选，请给出它的安装 ID：`./setup.sh --model glm-maya-s24`。
+有 Maya 自有文件时优先从这些文件开始。安装程序会为你的电脑推荐合适的大小。XS、S、M 和 L 是常见档位；FITQ 以及部分其他文件使用不同的命名。
 
-| 模型 | Maya 量化 · 安装 ID | 大小 | 适用场景 |
-| --- | --- | ---: | --- |
-| **[GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash)**<br><sub>zai-org · MIT · 321 B，激活 18 B · 最高 1M 上下文</sub> | **Maya-S** (默认) · `glm-maya-s` | 96.5 GB | 内存池 (内存与显存之和) 较小的电脑 |
-| | Maya-S24 · `glm-maya-s24` | 94.7 GB | 24 GB 及以下的显卡：显卡多出约 1.5 GB 用于专家，解码 +14% |
-| | Maya-XS · `glm-maya-xs` | 73.4 GB | 64 GB 内存加 24 GB 显卡的电脑，128K 上下文 |
-| | Maya-M · `glm-maya-m` | 116 GB | 更大的内存池；面向工具调用和前端代码 |
-| | Maya-M-Derisked · `glm-maya-m-derisked` | 116 GB | 经 [Blackfrost_AI](https://x.com/Blackfrost_AI) 修改权重、减少一刀切拒绝的 Maya-M；实验性 |
-| | Maya-L · `glm-maya-l` | 156.3 GB | 最大的内存池；最接近原版 |
-| **[GLM-5.3](https://huggingface.co/zai-org/GLM-5.3)**<br><sub>zai-org · [自有许可证](https://huggingface.co/zai-org/GLM-5.3) · 744 B，激活 40 B · 最高 1M 上下文 · 仅文本</sub> | **Maya-XS** · `glm-5.3-maya-xs` | 170.0 GB | 192 GB 内存池 (VRAM 与 RAM 合计) 即可容纳整个模型；NVIDIA (V100 及更新) 和 AMD ([详情](docs/GLM53.md)) |
-| | UD-IQ2_M (unsloth) · `GLM-5.3-UD-IQ2_M` | 238.6 GB | 最大的内存池；更接近原始模型 |
-| **[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)**<br><sub>DeepSeek · MIT · 748 B · 最高 1M 上下文 · 可读图片</sub> | **[Maya-XS](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** (推荐) · `deepseek-1214-maya-xs` | 283 GB | 模型、草稿模型和视觉塔约占 121 GB 内存 (n-gram 表留在固态硬盘上)；也可在 Intel Arc 上运行 (实验性) |
-| | **[Maya-S](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** · `deepseek-1214-maya-s` | 316 GB | 更接近原版：约 149 GB 权重加上草稿模型和视觉塔 (约 154 GB 内存；n-gram 表留在固态硬盘上)；也可在 Intel Arc 上运行 (实验性) |
-| | **[Maya-M](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** · `deepseek-1214-maya-m` | 338 GB | 三档中最接近全精度：约 172 GB 权重加上草稿模型和视觉塔 (约 177 GB 内存；n-gram 表留在固态硬盘上) |
-| | unsloth 的 2 个 GGUF，UD-Q4_K_XL 和 UD-Q8_K_XL · `deepseek-1214-ud-q4_k_xl` ... | 含表 459-467 GB | 每个都附带 Maya 的 n-gram 表、草稿模型和视觉塔 |
-| **[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)**<br><sub>DeepSeek · MIT · 748 B</sub> | **Maya-S** (默认) · `deepseek-maya-s` | 340 GB | 任意内存大小：显存和内存放不下的部分从固态硬盘读取 |
-| | Maya-XS (v2) · `deepseek-maya-xs` | 277 GB | 整个模型装进 128 GB 电脑的内存 (Engram 表留在固态硬盘上)；v2 比 v1 更接近原版约 12%，写作速度快约 20% - 再次运行安装程序会提示更新 |
-| **[MiniMax-M3.1-Flash](https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash)**<br><sub>MiniMax · [MiniMax Community License](LICENSE.minimax-m31) · 428 B，激活 23 B · 最高 1M 上下文</sub> | Maya-XS · `minimax-maya-xs` | 93 GB | 整个模型装进 128 GB 电脑的内存 |
-| | Maya-S · `minimax-maya-s` | 122 GB | 更接近原版 |
-| **[Hy4-Flash](https://huggingface.co/tencent/Hy4-flash)**<br><sub>腾讯 · [Tencent Hy License](LICENSE.hy4-flash) · 220 B · 最长 1M 上下文 · 支持图片 · NVIDIA、AMD (Linux)</sub> | Maya-XS · `hy4-flash-maya-xs`<br>Maya-S · `hy4-flash-maya-s`<br>Maya-M · `hy4-flash-maya-m`<br>Maya-L · `hy4-flash-maya-l` | 44.8 GB<br>53.0 GB<br>68.4 GB<br>89.5 GB<br>各加一个共用的 63.4 GB n-gram 表 | 内存与显存合计约 56-64 GB (Maya-XS，8 GB 及以上的显卡)、68-80 GB (Maya-S)、80-96 GB (Maya-M) 或 104-128 GB (Maya-L) 的电脑；Maya-S、Maya-M 和 Maya-L 需要 12 GB 及以上的显卡；n-gram 表留在固态硬盘上 |
-| **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)**<br><sub>Thinking Machines · Apache 2.0 · 26 B · 最高 1M 上下文 · 可读图片 · NVIDIA、Linux 上的 AMD</sub> | [Maya-L](https://huggingface.co/peasantsmith/Inkling-2-Mini-Maya-GGUF) GGUF · `inkling-2-mini` | 17.6 GB | 8 GB 及以上的显卡：放不下的专家留在内存中；24 GB 及以上时整个模型都在显存中 |
-| **[Inkling 2 Small](https://huggingface.co/thinkingmachines/Inkling-2-Small)**<br><sub>Thinking Machines · Apache 2.0 · 594 B，激活 ~17 B · 最高 1M 上下文 · 可读图片 · NVIDIA、Linux 上的 AMD</sub> | [IQ2_XXS-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF) GGUF · `inkling-2-small` | 150 GB | RAM + VRAM 合计约 150 GB 的 PC：一张或多张 12 GB 起的显卡（Linux 上最多 8 张）（放不进显存的专家留在内存中），或 192 GB 的 Ryzen AI Max；模型自带的 MTP 草稿模型 |
-| | [IQ1_S-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF) GGUF · `inkling-2-small-iq1_s-mix` | 129.7 GB | RAM + VRAM 合计约 130 GB 的 PC（150 GB 的文件放不下时，安装程序选择它）；相同的草稿模型，可读图片 |
-| **[Ling-3.2-air](https://huggingface.co/inclusionAI/Ling-3.2-air)**<br><sub>inclusionAI · MIT · 128 B · 每层 512 个专家，每个 token 用 8 个 · 最高 262,144 上下文 · 可读图片 · NVIDIA (Linux 和 Windows)、Linux 上的 AMD</sub> | [Maya-S](https://huggingface.co/peasantsmith/Ling-3.2-air-Maya-GGUF) · `ling-3.2-air-maya-s`<br>Maya-M · `ling-3.2-air-maya-m`<br>Maya-L · `ling-3.2-air-maya-l` | 36.9 GB<br>46.0 GB<br>59.2 GB | 显存 + 内存放得下文件的电脑 (安装程序选能放下的最大一档；显存放不下的部分在 CPU 上计算)；思考开/关、工具调用、用模型自带 MTP 块的草稿 |
-| **[Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)**<br><sub>Mistral AI · Mistral 5 Ecosystem Open-Weight License · 95 B，激活 7 B · 最高 1M 上下文 · 支持图像 · NVIDIA、AMD、Intel Arc (Windows 与 Linux)</sub> | [Maya-L](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) · `nemochonk-maya-l` (无损) | 60.0 GB (+ 3.3 GB 视觉) | 原版权重；两或三张 32 GB GPU (TP=2/3)、96-192 GB Strix/Gorgon Halo、Halo + 独立 Radeon、24 GB Radeon + 内存，或 Intel Arc (12 GB + 内存/SSD)；内置 MTP 草稿、按需图像与可选拒绝消融 |
-| | [Maya-M](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) · `nemochonk-maya-m` (IQ3_S) | 45.9 GB (+ 3.3 GB 视觉) | 适合约 56-64 GB 内存 + 显存的电脑、两张 24-32 GB GPU，或 64-96 GB APU（放得下时默认仍为 Maya-L；相对 Maya-L 的 KL 0.0197）；相同的内置 MTP 草稿、图像与可选拒绝消融 |
-| | [Maya-S](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) · `nemochonk-maya-s` (IQ2_M) | 38.6 GB (+ 3.3 GB 视觉) | 适合约 48-56 GB 内存 + 显存电脑的单文件量化版（放得下时默认仍为 Maya-L；相对 Maya-L 的 KL 0.0444）；相同的内置 MTP 草稿、图像与可选拒绝消融 |
+所列大小包含必需的 n-gram 表。请为视觉文件和草稿模型另留空间。上下文上限取决于硬件。
 
-**哪个模型适合你的电脑？** 请看 [docs/MEMORY.md](docs/MEMORY.md)，里面有每个模型的推荐内存（VRAM 与 RAM 合计）。
+[检查适合你电脑的模型](https://mayaengine.dev/planner/) (部分模型)，或查看[内存与显存](docs/MEMORY.md)和[模型详情](docs/MODELS.md)。如需指定特定文件，请运行 `./setup.sh --setup --model glm-maya-s24`。
 
-它们都能在 V100 / RTX 20 及更新的 NVIDIA 显卡上运行，也支持 AMD 和 Windows (见[你需要什么](#what-you-need))；Hy4-Flash 支持 NVIDIA (Linux 和 Windows) 以及 Linux 上的 AMD (Strix Halo / Gorgon Halo、Radeon 显卡)，在能运行它的每块显卡上都能读取图片 (包括 8 GB 显卡)。DeepSeek 的大小包含其 Engram 表。安装程序还提供 unsloth 的 2 个 DeepSeek-V4.1-Flash-1214 GGUF (UD-Q4_K_XL 和 UD-Q8_K_XL，每个都附带 Maya 的 n-gram 表、草稿模型和视觉塔)、DeepSeek-V4.1-Flash-1017 的 turboderp 和 LibertAIDAI EXL3 量化、Mia-AiLab 的 MiniMax EXL3 量化、turboderp 的 GLM EXL3 量化，以 Q5_K_M GGUF 提供的 Qwen-3.8-Flash-Next (CYBER-FROST)，以及以 unsloth 的 UD-IQ2_XS GGUF 提供的 Qwen-3.8-Flash-Next 本身 (两者都支持图片) ([其设置](docs/SETTINGS.md#qwen-38-flash-next-cyber-frost))。Ling-3.2-air 支持 Linux 和 Windows 上的 NVIDIA (V100 / RTX 20 及更新) (`./maya.sh --setup --model ling-3.2-air-maya-s`；[docs/LING.md](docs/LING.md))。**每个模型的文件、草稿模型、图片和选项：[docs/MODELS.md](docs/MODELS.md)。**
+<details><summary><b>DeepSeek-V4.1-Flash-1214</b> · 748 B · 283 GB 起 · 最高 1M · 图片</summary>
 
-## <a name="quality"></a>质量
+[deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) · 支持 NVIDIA、AMD 和 Intel Arc (预览，仅 XS/S)。所列大小包含留在 NVMe 上的 Engram (n-gram) 表。
 
-Maya 的量化版本由各模型公开发布的权重制作，并与原版对比测量：
+| 量化与安装 ID | 大小 | 说明 |
+| --- | ---: | --- |
+| **[Maya-XS](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** (推荐) · `deepseek-1214-maya-xs` | 283 GB | 约 121 GB 常驻 (建议约 128 GB 内存 + 显存)；Intel Arc 预览 |
+| **[Maya-S](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** · `deepseek-1214-maya-s` | 316 GB | 约 154 GB 常驻 (建议约 192 GB 内存 + 显存)；Intel Arc 预览 |
+| **[Maya-M](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** · `deepseek-1214-maya-m` | 338 GB | 约 177 GB 常驻 (建议约 224 GB 内存 + 显存) |
+| Unsloth `UD-Q4_K_XL` / `UD-Q8_K_XL` | 459-467 GB | `deepseek-1214-ud-q4_k_xl`、`deepseek-1214-ud-q8_k_xl` (含 Maya 的表、草稿模型和视觉塔) |
 
-- **GLM-5.3-Flash · Maya 量化**保留了 FP8 模型零样本准确率的 97.7-99.2%，下一个 token 与原版一致的比例为 83-90% (Maya-L：99.2%，90%)。制作与测量方法：[MAYA-S](bench/results/MAYA-S.md)、[MAYA-S24](bench/results/MAYA-S24.md)、[MAYA-M](bench/results/MAYA-M.md)、[MAYA-L](bench/results/MAYA-L.md)。
-- **DeepSeek V4.1 (1017) · Maya-S** 与原版选择相同下一个 token 的概率为 92.6%。
-- **MiniMax M3.1 · Maya-S** 为 87.6% (各类别平均值)。
-- **Hy4-Flash · Maya 量化** 为 88.5% (Maya-XS) 到 96.6% (Maya-L)，KL 散度从 0.16 降到 0.012；与腾讯自己的 GGUF 的对比图见[模型卡](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF)。
-- **Ling-3.2-air · Maya 量化** 为 88.1% (Maya-S)、91.1% (Maya-M) 和 93.8% (Maya-L)。
-- **Mistral 5 Nano · Maya 量化：** Maya-L 保留原版发布的权重；在留出文本上与 Maya-L 的接近程度（KL 散度，越低越接近）为 Maya-M 0.0197、Maya-S 0.0444，详情见[模型卡](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)。
+安装程序还提供 LibertAIDAI 的 EXL3 量化 (`deepseek-1214-exl3-2.9bpw`、`deepseek-1214-exl3-3.5bpw`)。详见 [docs/MODELS.md](docs/MODELS.md) 和 [docs/INTEL_ARC.md](docs/INTEL_ARC.md)。
 
-更多内容见各模型在 [Hugging Face](https://huggingface.co/peasantsmith) 上的模型卡。
+</details>
 
-## <a name="how-fast-is-it"></a>有多快？
+<details><summary><b>DeepSeek-V4.1-Flash-1017</b> · 748 B · 277 GB 起 · 最高 1M · 图片</summary>
 
-以下是用户在真实机器上的测量结果，大多使用 `./maya.sh --bench` (解码：三次贪心解码的 256 token 回答；预填充：8K token 的提示，除非该行另有说明)。想分享你的结果：先运行 `--bench`，再运行 `--report`，然后发到 [GitHub issue](https://github.com/mw00/project-maya/issues)。
+[deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) · 支持 NVIDIA 和 AMD。所列大小包含留在 NVMe 上的 Engram (n-gram) 表。
 
-每一行都注明了测得结果所用的 Maya 版本。
+| 量化与安装 ID | 大小 | 说明 |
+| --- | ---: | --- |
+| **Maya-S** · `deepseek-maya-s` | 340 GB | 建议 224 GB 内存 + 显存；较小系统可从 NVMe 读取专家 |
+| **Maya-XS (v2)** · `deepseek-maya-xs` | 277 GB | 建议 128 GB 内存 + 显存 |
+
+安装程序还提供 turboderp 的 EXL3 2.25 bpw (`--model DeepSeek-V4.1-Flash-1017 --ds4-quant exl3-2.25`)。详见 [docs/MODELS.md](docs/MODELS.md)。
+
+</details>
+
+<details><summary><b>GLM-5.3</b> · 744 B · 170.0 GB 起 · 最高 1M · 仅文本</summary>
+
+[zai-org/GLM-5.3](https://huggingface.co/zai-org/GLM-5.3) · 激活 40 B · 支持 NVIDIA (V100+) 和 AMD ([详情](docs/GLM53.md))。
+
+| 量化与安装 ID | 大小 | 说明 |
+| --- | ---: | --- |
+| **[Maya-XS](https://huggingface.co/peasantsmith/GLM-5.3-Maya-GGUF)** (推荐) · `glm-5.3-maya-xs` | 170.0 GB | 192 GB 内存池 (显存 + 内存) 可容纳整个模型 |
+| Unsloth `UD-IQ2_M` · `GLM-5.3-UD-IQ2_M` | 238.6 GB | 适合最大的内存池；更接近原版 |
+
+</details>
+
+<details><summary><b>Inkling 2 Small</b> · 594 B · 129.7 GB 起 · 最高 1M · 图片</summary>
+
+[thinkingmachines/Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small) · 激活约 17 B · Linux 上最多 8 块 NVIDIA GPU (Windows 上 1 块)、AMD Radeon (12 GB+) 或 Linux 上的 Ryzen AI Max 192 GB。请为 MTP 草稿模型另留约 3.4 GB ([docs/INKLING2.md](docs/INKLING2.md))。
+
+| 量化与安装 ID | 大小 | 说明 |
+| --- | ---: | --- |
+| **[IQ2_XXS-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF)** (放得下时推荐) · `inkling-2-small-iq2_xxs-mix` | 150 GB | 约 143 GB 常驻 (建议约 160 GB 内存 + 显存) |
+| **[IQ1_S-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF)** · `inkling-2-small-iq1_s-mix` | 129.7 GB | 建议约 140 GB 内存 + 显存；相同的草稿模型和图片支持 |
+
+</details>
+
+<details><summary><b>MiniMax-M3.1-Flash</b> · 428 B · 93 GB 起 · 最高 1M · 图片</summary>
+
+[MiniMaxAI/MiniMax-M3.1-Flash](https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash) · 激活 23 B · 支持 NVIDIA 和 AMD (实验性手动 [Metal](docs/METAL.md) 构建需另行操作)。请为视觉与草稿文件另留约 4 GB。
+
+| 量化与安装 ID | 大小 | 说明 |
+| --- | ---: | --- |
+| **Maya-XS** (推荐) · `minimax-maya-xs` | 93 GB | 建议 128 GB 内存 + 显存 |
+| **Maya-S** (推荐) · `minimax-maya-s` | 122 GB | 建议 160 GB 内存 + 显存；更接近原版 |
+
+安装程序还提供 Mia-AiLab 的 EXL3 (`--model MiniMax-M3.1-Flash --mm3-quant exl3`，197 GB；在极大内存机器上安装程序可能会优先选择 EXL3)。详见 [docs/MODELS.md](docs/MODELS.md)。
+
+</details>
+
+<details><summary><b>GLM-5.3-Flash</b> · 321 B · 73.4 GB 起 · 最高 1M · 图片</summary>
+
+[zai-org/GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) · 激活 18 B · 支持 NVIDIA (V100 / RTX 20+)、AMD、Windows、Intel Arc (预览，仅 XS，仅文本) 以及 Apple Silicon (实验性)。
+
+| 量化与安装 ID | 大小 | 说明 |
+| --- | ---: | --- |
+| **Maya-S** (推荐) · `glm-maya-s` | 96.5 GB | 较小的内存池 (内存 + 显存) |
+| **Maya-S24** · `glm-maya-s24` | 94.7 GB | 24 GB 及以下显卡：显存多出约 1.5 GB 用于专家 |
+| **Maya-XS** · `glm-maya-xs` | 73.4 GB | 64 GB 内存 + 24 GB 显卡，128K 上下文；Intel Arc 预览 (仅文本) |
+| **Maya-M** · `glm-maya-m` | 116 GB | 更大的内存池；面向工具调用与前端代码 |
+| **Maya-M-Derisked** · `glm-maya-m-derisked` | 116 GB | 经 [Blackfrost_AI](https://x.com/Blackfrost_AI) 修改权重的 Maya-M；实验性 |
+| **Maya-L** · `glm-maya-l` | 156.3 GB | 最大的内存池；最接近原版 |
+
+安装程序还提供 turboderp 的 EXL3 量化 (`EXL3-3.05bpw`、`EXL3-4.05bpw`)。详见 [docs/MODELS.md](docs/MODELS.md)。
+
+</details>
+
+<details><summary><b>Hy4-Flash</b> · 220 B · 108.2 GB 起 · 最高 1M · 图片</summary>
+
+[tencent/Hy4-flash](https://huggingface.co/tencent/Hy4-flash) · NVIDIA 和 AMD 支持图片 (Windows 上的 AMD 为实验性)。Intel Arc 预览仅支持文本。所有档位共用一个放在 NVMe 上的 63.4 GB n-gram 表。
+
+| 量化与安装 ID | 大小 | 说明 |
+| --- | ---: | --- |
+| **Maya-XS** · `hy4-flash-maya-xs` | 108.2 GB (44.8 + 表) | 约 56-64 GB 内存 + 显存 (8 GB 及以上显卡) |
+| **Maya-S** · `hy4-flash-maya-s` | 116.4 GB (53.0 + 表) | 约 68-80 GB 内存 + 显存 (12 GB 及以上显卡) |
+| **Maya-M** · `hy4-flash-maya-m` | 131.8 GB (68.4 + 表) | 约 80-96 GB 内存 + 显存 (12 GB 及以上显卡) |
+| **Maya-L** · `hy4-flash-maya-l` | 152.9 GB (89.5 + 表) | 约 104-128 GB 内存 + 显存 (12 GB 及以上显卡) |
+
+安装程序还提供腾讯自己的 Q4_K_M (AngelSlim GGUF)，可在 Linux 上的 NVIDIA RTX 30 / A100+ 上配合 MTP 草稿运行 (`./maya.sh --setup --model hy4-flash-q4_k_m`，[设置](docs/SETTINGS.md#hy4-flash))。
+
+</details>
+
+<details><summary><b>Qwen-3.8-Flash-Next</b> · 180 B · 80 GB 起 · 最高 256K · 图片</summary>
+
+支持 NVIDIA 和 AMD。[设置](docs/SETTINGS.md#qwen-38-flash-next-cyber-frost)
+
+| 量化与安装 ID | 大小 | 推荐内存 + 显存 |
+| --- | ---: | ---: |
+| **CYBER-FROST Q5_K_M** (推荐微调版) · `cyber-frost` | 113 GB | 96 GB |
+| Unsloth `UD-IQ2_XS` (基础模型) · `qwen-ud-iq2_xs` | 80 GB | 64 GB |
+
+</details>
+
+<details><summary><b>Ling-3.2-air</b> · 128 B · 36.9 GB 起 · 最高 256K · 图片</summary>
+
+[inclusionAI/Ling-3.2-air](https://huggingface.co/inclusionAI/Ling-3.2-air) · 每层 512 个专家 (激活 8 个) · 思考开/关、工具调用、MTP 草稿 · 支持 NVIDIA (V100 / RTX 20+，Linux/Windows)、Linux 上的 AMD RDNA 2/3/3.5/4 或 Ryzen AI Max ([docs/LING.md](docs/LING.md))。
+
+| 量化与安装 ID | 大小 | 说明 |
+| --- | ---: | --- |
+| **[Maya-S](https://huggingface.co/peasantsmith/Ling-3.2-air-Maya-GGUF)** · `ling-3.2-air-maya-s` | 36.9 GB | 256K 下建议 48 GB 内存 + 显存 (额外专家在 CPU 上运行) |
+| **Maya-M** · `ling-3.2-air-maya-m` | 46.0 GB | 256K 下建议 56 GB 内存 + 显存 |
+| **Maya-L** · `ling-3.2-air-maya-l` | 59.2 GB | 256K 下建议 68 GB 内存 + 显存；最接近原版 |
+
+</details>
+
+<details><summary><b>Mistral 5 Nano</b> · 95 B · 38.6 GB 起 · 最高 1M · 图片</summary>
+
+[mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · 激活 7 B · 内置 MTP 草稿、按需加载图片、可选拒绝消融 · 支持 NVIDIA、AMD 和 Intel Arc (Windows 和 Linux)。
+
+| 量化与安装 ID | 大小 | 说明 |
+| --- | ---: | --- |
+| **[Maya-L](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (无损，放得下时推荐) · `nemochonk-maya-l` | 60.0 GB (+ 3.3 GB 视觉) | 原版权重：2-3 块 32 GB GPU、96-192 GB Halo、24 GB Radeon + 内存，或 Intel Arc (12 GB + 内存/SSD) |
+| **[Maya-M](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (IQ3_S) · `nemochonk-maya-m` | 45.9 GB (+ 3.3 GB 视觉) | 约 56-64 GB 内存 + 显存、两块 24-32 GB GPU 或 64-96 GB APU (相对 Maya-L 的 KL 0.0197) |
+| **[Maya-S](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (IQ2_M) · `nemochonk-maya-s` | 38.6 GB (+ 3.3 GB 视觉) | 约 48-56 GB 内存 + 显存 (相对 Maya-L 的 KL 0.0444) |
+
+</details>
+
+<details><summary><b>Qwen4-35B-A3B</b> · 35 B · 21.3 GB 起 · 最高 1M · 图片</summary>
+
+[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) · 激活 3 B · 支持 NVIDIA、AMD (Linux)、Intel Arc (预览，仅文本) 和 CPU · MTP 与 n-gram 草稿 · 多 GPU 层拆分。
+
+| 量化与安装 ID | 大小 | 说明 |
+| --- | ---: | --- |
+| **[FITQ 4.0 bpw](https://huggingface.co/peasantsmith/Qwen4-35B-A3B-FITQ)** (推荐) · `qwen4-fitq-4.0bpw` | 30.2 GB (含 10.6 GB 表) | 含草稿模型的单文件；将表放在主机内存时可装入 24 GB GPU ([docs/qwen4moe/FITQ.md](docs/qwen4moe/FITQ.md)) |
+| [Unsloth GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · 例如 `qwen4-ud-q4_k_xl` | 21.3 GB 到 62.3 GB | 从 `UD-IQ1_S` 到 `UD-Q8_K_XL` 共 22 个选项 (`UD-Q4_K_XL` 为 36.2 GB) |
+| [ISTA-DASLab GSQ-RCO GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) · 例如 `qwen4-gsq-rco-iq2_s` | 35.2-38.4 GB (含 21.8 GB 表) | `GSQ-RCO-IQ2_S`、`Q2_K_XL`、`IQ3_XXS`、`IQ3_S`，搭配 Maya 的 Q8_0 n-gram 表 |
+
+</details>
+
+<details><summary><b>Inkling 2 Mini</b> · 26 B · 17.6 GB · 最高 1M · 图片</summary>
+
+[thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) · 支持 NVIDIA (V100 / RTX 20+，8 GB+，最多 8 块 GPU)、Linux 上的 AMD Radeon (12 GB+) 和 Halo，以及 Intel Arc (预览，仅文本) ([docs/INKLING2.md](docs/INKLING2.md))。
+
+| 量化与安装 ID | 大小 | 说明 |
+| --- | ---: | --- |
+| **[Maya-L](https://huggingface.co/peasantsmith/Inkling-2-Mini-Maya-GGUF)** (推荐) · `inkling-2-mini-maya-l` | 17.6 GB | 8 GB 及以上显卡 (额外专家留在内存)；视上下文而定，24 GB 起可全部放入显存 |
+| Unsloth `UD-Q4_K_XL` · `inkling-2-mini-ud-q4_k_xl` | 17.6 GB | v1.1.82 之前的既有安装会继续保留；可按名称选择 |
+
+</details>
+
+## 质量
+
+由各模型公开发布的权重与原版对比测量 (更多内容见各 [Hugging Face](https://huggingface.co/peasantsmith) 模型卡)：
+
+- **DeepSeek V4.1 (1017) · Maya-S：** 与原版选择相同下一个 token 的概率为 92.6%。
+- **MiniMax M3.1 · Maya-S：** 相同下一个 token 概率为 87.6% (各类别平均值)。
+- **GLM-5.3-Flash · Maya 量化：** 保留了 FP8 零样本准确率的 97.7-99.2%；相同下一个 token 概率为 83-90% (Maya-L：99.2%，90%) - [MAYA-S](bench/results/MAYA-S.md)、[MAYA-S24](bench/results/MAYA-S24.md)、[MAYA-M](bench/results/MAYA-M.md)、[MAYA-L](bench/results/MAYA-L.md)。
+- **Hy4-Flash · Maya 量化：** 相同下一个 token 概率为 88.5% (Maya-XS) 到 96.6% (Maya-L)；KL 散度从 0.16 降至 0.012 - [模型卡](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF)。
+- **Ling-3.2-air · Maya 量化：** 相同下一个 token 概率为 88.1% (Maya-S)、91.1% (Maya-M) 和 93.8% (Maya-L)。
+- **Mistral 5 Nano · Maya 量化：** Maya-L 保留原版权重；相对 Maya-L 的 KL 散度为 0.0197 (Maya-M) 和 0.0444 (Maya-S) - [模型卡](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)。
+
+## 有多快？
+
+以下是用户和维护者在自己机器上测得的速度。标准基准测试三次 256-token 回答，并分别在 2K 和 8K 下测试提示读取速度。除非另有说明，表格显示 8K 结果。实际速度会随上下文长度、草稿、并发和本地改动而变化。
+
+要分享结果，请先运行 `./maya.sh --bench`，再运行 `./maya.sh --report`。在将报告附到 [GitHub issue](https://github.com/mw00/project-maya/issues) 前请先检查其中内容。
+
+[按 GPU、模型和量化筛选速度结果](https://mayaengine.dev/benchmarks/)。
+
+<details><summary><b>DeepSeek-V4.1-Flash 速度基准</b></summary>
+
+| 机器 | 模型 | 解码 (写出回答) | 预填充 (读取提示) | 版本 | 提交者 |
+| --- | --- | ---: | ---: | --- | --- |
+| **8x RTX 5090 32 GB**, Xeon Gold 6530, 1 TB RAM | Maya-S, 512K context, `--parallel 4` | **184.2 tokens/s** | 2510 tokens/s | v1.1.34 | @etevrfed34-commits (#585) |
+| **10x RTX 3090 24 GB** (tensor parallel 2, PCIe 4.0 x4 each, 200 W), Xeon (24 threads), 64 GB RAM | EXL3 2.9 bpw, 1M context | **97.0 tokens/s** | 2390 tokens/s (128K) | v1.1.28 | @DoktorMincs (#494) |
+| **2x RTX 3090 24 GB + 1x RTX PRO 5000 Blackwell 48 GB**, EPYC 7302P, 224 GB DDR4-2666, Arch Linux | Maya-XS, 1M context, DSpark | **91.3 tokens/s** | 1344 tokens/s (716 at 2K) | v1.1.93 | @apriori (#1552) |
+| **4x RTX 4090 24 GB** (350 W each), EPYC 7702, 252 GB RAM | Maya-S, 256K context, DSpark | 89.8 tokens/s | 1101 tokens/s (523 at 2K) | v1.1.74 | @morlz (#1096) |
+| **RTX 6000D 85 GB** (PCIe 5.0 x16), Threadripper PRO 9965WX, 251 GB RAM | EXL3 2.9 bpw, 512K context | **89.3 tokens/s** | 1687 tokens/s (2836 at 33K) | v1.1.25 | @Ross-Yang-94 (#423) |
+| **1x RTX 4090 48 GB** (PCIe 4.0 x16), EPYC 9B14, 283 GB RAM | Maya-S, 256K context | 87.9 tokens/s | 1414 tokens/s (450 at 2K) | v1.1.65 | @wangminle (#1021) |
+| **2x A100-SXM4 80 GB**, Xeon Platinum 8360Y, 1 TB RAM | Maya-S, 1M context | **87.4 tokens/s** | 2084 tokens/s | v1.1.34 | @SunYong0821 (#445, #594) |
+| **5x RTX 4090 24 GB** (300 W each), EPYC 7763, 504 GB RAM | Maya-S, 256K context, DSpark | 84.1 tokens/s | 1013 tokens/s (446 at 2K) | v1.1.74 | @morlz (#1096) |
+| **2x RX 7900 XTX 24 GB** (tensor parallel 2, PCIe 4.0 x4 each) + **Radeon 8060S** helper (Ryzen AI Max+ 395, 128 GB), the model on a USB4 NVMe | Maya-XS (v2), 512K context, `DS4_INDEX_TC=1` | **82.5 tokens/s** | 1587 tokens/s (130K; 663 at 8K) | v1.1.50 + #801 | @pepuscz (#797) |
+| **RTX PRO 6000 Blackwell 96 GB** (PCIe 5.0 x16), Ryzen 9 9950X3D, 253 GB RAM, Windows 11 | Maya-S, 256K context | 72.3 tokens/s | 1757 tokens/s | v1.1.43 | @Andrey0710 (#737) |
+| **2x RTX PRO 5000 Blackwell 72 GB**, Ryzen 9 9950X3D, 249 GB DDR5 | Maya-S, 512K context | 68-71 tokens/s (prose), up to 162 (code), tuned | ~3700 tokens/s (42K) | v1.1.28 | @realsquall1980-art (#424) |
+| **4x RTX 4090 24 GB** (PCIe 4.0 x16), 2x Xeon Platinum 8380, 251 GB RAM, SATA SSD | Maya-S, 256K context | **67.5 tokens/s** | 1087 tokens/s (400 at 2K) | v1.1.51 | @oscarlius |
+| **1x A100-SXM4 80 GB**, Xeon Platinum 8360Y, 1 TB RAM | Maya-S, 1M context | 60.2 tokens/s | 241 tokens/s | v1.1.34 | @SunYong0821 (#594) |
+| **3x Tesla V100 32 GB** (PCIe 3.0), 2x Xeon Gold 6138 | Maya-XS of 1214, 256K context, DSpark | 58.3 tokens/s | 842 tokens/s (475 at 2K) | v1.2.17 | maintainer |
+| **2x NVIDIA CMP 170HX 64 GB**, EPYC 7R13, 512 GB RAM | Maya-S, 1M context | 57.4 tokens/s | 360 tokens/s (117 at 2K) | v1.1.58 | @uris-code1 (#961) |
+| **4x AMD Instinct MI100 32 GB** (gfx908, PCIe 4.0 x16 each), EPYC 7402, 252 GB RAM | Maya-XS, 32K context | 51.8 tokens/s | 172 tokens/s | v1.1.22 | @nsaxploit (#396) |
+| **4x RTX 3090 24 GB** (PCIe 3.0, SM clocks capped at 1500 MHz), Threadripper 1950X, 126 GB RAM | Maya-S, 256K context | 50-53 tokens/s (code), 40-43 (prose) | 947 tokens/s (10K), 1954 (90K) | v1.1.26 | @mgabor3141 (#448) |
+| **2x Radeon AI PRO R9700 32 GB** (gfx1201, PCIe x16), EPYC 74F3, 512 GB DDR4 ECC, Linux, ROCm 7.2.1 | Maya-S, 512K context, FP4 KV, DSpark, `--parallel 4 --tp 2`, DMA + DSpark VRAM cap | 49.1 tokens/s (57.4 across 4 streams) | 845 tokens/s (6.7K) | v1.2.13 | @eiknarf88 (#1708) |
+| **2x NVIDIA A40 48 GB** (PCIe 4.0 x16), 2x Xeon Gold 6330, 256 GB RAM, Windows Server 2022 | Maya-S, 256K context | 48.9 tokens/s (tuned) | ~660 tokens/s (3K) | v1.1.28 | @yjyz1011 (#508) |
+| **2x RX 7900 XTX 24 GB** (tensor parallel 2, PCIe 4.0 x4 each) + **Radeon 8060S** helper (Ryzen AI Max+ 395, 128 GB), the model on a USB4 NVMe | turboderp EXL3 2.25 bpw, 1M context, DSpark | 48.6 tokens/s | 650 tokens/s (8K) | v1.1.56 | @pepuscz (#905) |
+| **2x RTX PRO 6000 Blackwell 96 GB** (tensor parallel 2, PCIe 5.0), Core Ultra 7 270K Plus, 188 GB DDR5 | UD-Q8_K_XL, 1M context, DSpark | 48.3 tokens/s | 1245 tokens/s (3360 at 48K) | v1.1.51 | @markrussi (#819) |
+| **RTX 5090 32 GB** (600 W, PCIe 5.0 x16) + **2x RTX 3090 24 GB** (about 297 W each, flat 787 mV curve), Threadripper PRO 9965WX (overclocked, 5.4 GHz on all cores), 255 GB DDR5-6400, Windows 11 | UD-Q3_K_XL, 384K context, DSpark | 47.2 tokens/s | 566 tokens/s (8K) | v1.1.76 | @kyle-see (#1242) |
+| **RTX 4090 24 GB** (PCIe 4.0 x8), Ryzen 9 9950X3D, 192 GB DDR5 | Maya-XS, 64K context | 44.1 tokens/s | 539 tokens/s | v1.1.27 | @naeq (#503) |
+| **4x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon E5-2630 v4, 504 GB RAM | Maya-S / UD-Q4_K_XL / UD-Q8_K_XL, 64K context | 44.0 / 28.6 / 29.7 tokens/s | 592 / 236 / 233 tokens/s | v1.1.49 | @HansStrupat (#785) |
+| **2x RTX 4090 D 48 GB** (300 W each, PCIe 4.0 x16), EPYC 7452, 512 GB RAM | EXL3 2.9 bpw, 256K context, DSpark | 43.7 tokens/s | 1236 tokens/s (669 at 2K) | v1.1.76 | @handmade0octopus (#1006) |
+| **RX 7900 XTX 24 GB** (PCIe 4.0 x4) + **Radeon 8060S** helper (Ryzen AI Max+ 395, 128 GB), the model on a USB4 NVMe | turboderp EXL3 2.25 bpw, 1M context, DSpark | 43.3 tokens/s | 371 tokens/s (8K) | v1.1.56 | @pepuscz (#908) |
+| **1x L40S 48 GB** (vGPU), Xeon Platinum 8580 (a VM, 32 vCPUs), 504 GB RAM | UD-Q8_K_XL, 256K context | 43.2 tokens/s | 1862 tokens/s (174K) | v1.1.32 | @talisp (#577) |
+| **AMD Radeon 8065S** (Ryzen AI Max+ PRO 495, 192 GB, 160 GB of it for the GPU), Windows 11 | orcarouter abliterated Mix-128G, 256K context, DSpark | 43.2 tokens/s | 453 tokens/s | v1.1.37 | @tobitege (#663) |
+| **2x RX 7900 XTX 24 GB** (tensor parallel 2, PCIe 4.0 x4 each) + **Radeon 8060S** helper (Ryzen AI Max+ 395, 128 GB), the model on a USB4 NVMe | Maya-S, 512K context, `DS4_INDEX_TC=1` | 41.7 tokens/s (49.4 after a 130K-token prompt, cached) | 1378 tokens/s (130K; 478 at 8K) | v1.1.48 + #801 | @pepuscz (#797) |
+| **4x RTX 3090 24 GB** (PCIe 4.0 x16), Threadripper PRO 3975WX, 502 GB RAM | UD-Q8_K_XL, 256K context | 37.1 tokens/s | 596 tokens/s | v1.1.50 | @bandito1 (#766) |
+| **4x RX 7900 XT 20 GB** (gfx1100, `--tp 4`, tuned), 2x Xeon E5-2699C v4 (a Dell T7910), 1 TB DDR4-2400 | UD-Q4_K_XL | 35.0 tokens/s | - | v1.1.32 | @Cass67 (#566) |
+| **2x Radeon AI PRO R9700 32 GB** (gfx1201, PCIe 3.0 x16 each), Xeon E5-2690 v4, 126 GB RAM | Maya-XS, 256K context | 34.0 tokens/s | 444 tokens/s | v1.1.55 | @imaginitivename (#890) |
+| **2x RTX 3090 24 GB** (PCIe 4.0 x8, 270 W), Core Ultra 7 265K, 192 GB DDR5 | Maya-S, 1M context, tuned | 33.3 tokens/s | 467 tokens/s | v1.1.35 | @Jellepepe (#614) |
+| **2x Tesla V100 16 GB** (PCIe 3.0 x16), 2x Xeon E5-2696 v4, 128 GB DDR3-1866 | Maya-XS (v2), 256K context, DSpark | 32.0 tokens/s | 420 tokens/s | v1.1.51 | @c200762620-max (#815) |
+| **RTX 5070 12 GB** (PCIe 4.0 x16), EPYC 7302 (4-channel DDR4-2666), 126 GB RAM, Ubuntu 24.04 | Maya-XS of 1214, 128K context, DSpark | 32.0 tokens/s | 1094 tokens/s (459 at 2K) | v1.2.21 | @hugou74130 (#1812) |
+| **Tesla V100 32 GB** (PCIe 3.0 x16, power-capped at 150 W), Xeon E5-2680 v4, 128 GB DDR4-2400 | Maya-XS (v2) | 24.5 tokens/s | 510 tokens/s after `--calibrate` (355 before) | v1.1.61 | @wairentiun (#978) |
+| **Radeon AI PRO R9700 32 GB** (gfx1201, in a Proxmox VM), Ryzen 9 7900 (20 vCPU), 126 GB RAM | Maya-XS (v2), 256K context | 23.9 tokens/s | 686 tokens/s (255 at 2K) | v1.1.65 | @paq85 (#1010) |
+| **3x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon E5-2696 v3, 128 GB DDR3L, Windows 10 | Maya-S, 64K context | 23-26 tokens/s (long answers) | 377 tokens/s | v1.1.26 | @noahark (#450) |
+| **2x RTX 2080 Ti 22 GB** (modded, PCIe 3.0 x16, power-capped at 250 W), 2x Xeon E5-2696 v4, 94 GB RAM | Maya-XS, 128K context | 23.1 tokens/s | 317 tokens/s | v1.1.36 | @NorwinYu (#659) |
+| **2x RTX 4090 24 GB** (PCIe 3.0 + 4.0 x16), 2x Xeon Silver 4309Y, 188 GB RAM | Maya-XS, 64K context | 21.5 tokens/s | 573 tokens/s | v1.1.22 | @fuad00 (#393) |
+| **RTX 4000 Ada 20 GB**, Xeon w7-3455, 255 GB DDR5, Windows 11 | Maya-XS, 256K context | 21.1 tokens/s | 518 tokens/s (20K) | v1.1.29 | @pietroMastro92 (#534) |
+| **2x Tesla V100 32 GB** (PCIe 3.0 x8 each), Ryzen 9 5900XT, 128 GB DDR4-3200 | Maya-S, 64K context | 20.8 tokens/s | 344 tokens/s | v1.1.34 | @pirosap (#586) |
+| **RX 7900 XTX 24 GB** (gfx1100, PCIe 4.0 x16), Core i7-14700KF, 63 GB RAM, ROCm 10.2 | Maya-XS, 64K context, DSpark | 18.4 tokens/s | 395 tokens/s (146 at 2K) | v1.1.46 | @Cayaf89 ([#757](https://github.com/mw00/project-maya/issues/757)) |
+| **2x RTX 5060 Ti 16 GB** (PCIe 4.0 x8 each, 180 W), Threadripper 3970X, 126 GB RAM, Ubuntu Linux | turboderp EXL3 2.25 bpw, 262K context, DSpark | 18.2 tokens/s | 344 tokens/s (122 at 2K) | v1.2.10 | @dWacing (#1676) |
+
+</details>
+
+<details><summary><b>MiniMax-M3.1-Flash 速度基准</b></summary>
+
+| 机器 | 模型 | 解码 (写出回答) | 预填充 (读取提示) | 版本 | 提交者 |
+| --- | --- | ---: | ---: | --- | --- |
+| **RTX PRO 6000 Blackwell 96 GB** (PCIe 5.0 x16), Ryzen 9 9950X3D, 253 GB RAM, Windows 11 | Maya-XS, 256K context, DSpark, refusal ablation on | **78.4 tokens/s** | 1186 tokens/s (1332 at 2K) | v1.1.64 | @Andrey0710 (#1005) |
+| **RTX PRO 6000 Blackwell 96 GB** (PCIe 5.0 x16), Ryzen 9 9950X3D, 253 GB RAM, Windows 11 | Maya-S, 256K context, DSpark | **48.6 tokens/s** | 757 tokens/s | v1.1.43 | @Andrey0710 (#738) |
+| **RTX 3090 24 GB + 8x RTX 5060 Ti 16 GB** (PCIe 3.0 x8 each), 183 GB RAM | EXL3 3.5 bpw, tensor parallel 4 + DSpark, 8K context | 38.2 tokens/s (code), 32.4 (prose) | - | v1.1.27 + #477 | @needmorevram (#477) |
+| **1x L40S 48 GB** (vGPU), Xeon Platinum 8580 (a VM, 32 vCPUs), 504 GB RAM | Maya-S / EXL3 3.55 bpw, 256K context | 23.4 / 16.7 tokens/s | 332 / 273 tokens/s (158K) | v1.1.32 | @talisp (#577) |
+| **2x RTX 3090 24 GB** (power-capped at 230 W), EPYC 7543 (a VM, 32 vCPUs), 224 GB RAM | Maya-S, 200K context, DSpark | 22.0 tokens/s (code), 18.4 (prose) | 163 tokens/s (10K) | v1.1.30 | @noonghunna (#549) |
+| **AMD Radeon 8065S** (Ryzen AI Max+ PRO 495, 192 GB, 160 GB of it for the GPU), Windows 11 | Maya-S, 128K context, DSpark | 21.0 tokens/s | 139 tokens/s | v1.1.37 | @tobitege (#663) |
+| **2x Tesla V100 16 GB** (PCIe 3.0 x16), 2x Xeon E5-2696 v4, 128 GB DDR3-1866 | Maya-XS, 256K context, DSpark | 14.5 tokens/s | 254 tokens/s | v1.1.51 | @c200762620-max (#816) |
+
+</details>
 
 <details><summary><b>GLM-5.3-Flash 速度基准</b></summary>
 
@@ -187,71 +378,6 @@ Maya 的量化版本由各模型公开发布的权重制作，并与原版对比
 
 </details>
 
-<details><summary><b>DeepSeek-V4.1-Flash 速度基准</b></summary>
-
-| 机器 | 模型 | 解码 (写出回答) | 预填充 (读取提示) | 版本 | 提交者 |
-| --- | --- | ---: | ---: | --- | --- |
-| **8x RTX 5090 32 GB**, Xeon Gold 6530, 1 TB RAM | Maya-S, 512K context, `--parallel 4` | **184.2 tokens/s** | 2510 tokens/s | v1.1.34 | @etevrfed34-commits (#585) |
-| **10x RTX 3090 24 GB** (tensor parallel 2, PCIe 4.0 x4 each, 200 W), Xeon (24 threads), 64 GB RAM | EXL3 2.9 bpw, 1M context | **97.0 tokens/s** | 2390 tokens/s (128K) | v1.1.28 | @DoktorMincs (#494) |
-| **2x RTX 3090 24 GB + 1x RTX PRO 5000 Blackwell 48 GB**, EPYC 7302P, 224 GB DDR4-2666, Arch Linux | Maya-XS, 1M context, DSpark | **91.3 tokens/s** | 1344 tokens/s (716 at 2K) | v1.1.93 | @apriori (#1552) |
-| **4x RTX 4090 24 GB** (350 W each), EPYC 7702, 252 GB RAM | Maya-S, 256K context, DSpark | 89.8 tokens/s | 1101 tokens/s (523 at 2K) | v1.1.74 | @morlz (#1096) |
-| **RTX 6000D 85 GB** (PCIe 5.0 x16), Threadripper PRO 9965WX, 251 GB RAM | EXL3 2.9 bpw, 512K context | **89.3 tokens/s** | 1687 tokens/s (2836 at 33K) | v1.1.25 | @Ross-Yang-94 (#423) |
-| **1x RTX 4090 48 GB** (PCIe 4.0 x16), EPYC 9B14, 283 GB RAM | Maya-S, 256K context | 87.9 tokens/s | 1414 tokens/s (450 at 2K) | v1.1.65 | @wangminle (#1021) |
-| **2x A100-SXM4 80 GB**, Xeon Platinum 8360Y, 1 TB RAM | Maya-S, 1M context | **87.4 tokens/s** | 2084 tokens/s | v1.1.34 | @SunYong0821 (#445, #594) |
-| **5x RTX 4090 24 GB** (300 W each), EPYC 7763, 504 GB RAM | Maya-S, 256K context, DSpark | 84.1 tokens/s | 1013 tokens/s (446 at 2K) | v1.1.74 | @morlz (#1096) |
-| **2x RX 7900 XTX 24 GB** (tensor parallel 2, PCIe 4.0 x4 each) + **Radeon 8060S** helper (Ryzen AI Max+ 395, 128 GB), the model on a USB4 NVMe | Maya-XS (v2), 512K context, `DS4_INDEX_TC=1` | **82.5 tokens/s** | 1587 tokens/s (130K; 663 at 8K) | v1.1.50 + #801 | @pepuscz (#797) |
-| **RTX PRO 6000 Blackwell 96 GB** (PCIe 5.0 x16), Ryzen 9 9950X3D, 253 GB RAM, Windows 11 | Maya-S, 256K context | 72.3 tokens/s | 1757 tokens/s | v1.1.43 | @Andrey0710 (#737) |
-| **2x RTX PRO 5000 Blackwell 72 GB**, Ryzen 9 9950X3D, 249 GB DDR5 | Maya-S, 512K context | 68-71 tokens/s (prose), up to 162 (code), tuned | ~3700 tokens/s (42K) | v1.1.28 | @realsquall1980-art (#424) |
-| **4x RTX 4090 24 GB** (PCIe 4.0 x16), 2x Xeon Platinum 8380, 251 GB RAM, SATA SSD | Maya-S, 256K context | **67.5 tokens/s** | 1087 tokens/s (400 at 2K) | v1.1.51 | @oscarlius |
-| **1x A100-SXM4 80 GB**, Xeon Platinum 8360Y, 1 TB RAM | Maya-S, 1M context | 60.2 tokens/s | 241 tokens/s | v1.1.34 | @SunYong0821 (#594) |
-| **3x Tesla V100 32 GB** (PCIe 3.0), 2x Xeon Gold 6138 | Maya-XS of 1214, 256K context, DSpark | 58.3 tokens/s | 842 tokens/s (475 at 2K) | v1.2.17 | maintainer |
-| **2x NVIDIA CMP 170HX 64 GB**, EPYC 7R13, 512 GB RAM | Maya-S, 1M context | 57.4 tokens/s | 360 tokens/s (117 at 2K) | v1.1.58 | @uris-code1 (#961) |
-| **4x AMD Instinct MI100 32 GB** (gfx908, PCIe 4.0 x16 each), EPYC 7402, 252 GB RAM | Maya-XS, 32K context | 51.8 tokens/s | 172 tokens/s | v1.1.22 | @nsaxploit (#396) |
-| **4x RTX 3090 24 GB** (PCIe 3.0, SM clocks capped at 1500 MHz), Threadripper 1950X, 126 GB RAM | Maya-S, 256K context | 50-53 tokens/s (code), 40-43 (prose) | 947 tokens/s (10K), 1954 (90K) | v1.1.26 | @mgabor3141 (#448) |
-| **2x Radeon AI PRO R9700 32 GB** (gfx1201, PCIe x16), EPYC 74F3, 512 GB DDR4 ECC, Linux, ROCm 7.2.1 | Maya-S, 512K context, FP4 KV, DSpark, `--parallel 4 --tp 2`, DMA + DSpark VRAM cap | 49.1 tokens/s (57.4 across 4 streams) | 845 tokens/s (6.7K) | v1.2.13 | @eiknarf88 (#1708) |
-| **2x NVIDIA A40 48 GB** (PCIe 4.0 x16), 2x Xeon Gold 6330, 256 GB RAM, Windows Server 2022 | Maya-S, 256K context | 48.9 tokens/s (tuned) | ~660 tokens/s (3K) | v1.1.28 | @yjyz1011 (#508) |
-| **2x RX 7900 XTX 24 GB** (tensor parallel 2, PCIe 4.0 x4 each) + **Radeon 8060S** helper (Ryzen AI Max+ 395, 128 GB), the model on a USB4 NVMe | turboderp EXL3 2.25 bpw, 1M context, DSpark | 48.6 tokens/s | 650 tokens/s (8K) | v1.1.56 | @pepuscz (#905) |
-| **2x RTX PRO 6000 Blackwell 96 GB** (tensor parallel 2, PCIe 5.0), Core Ultra 7 270K Plus, 188 GB DDR5 | UD-Q8_K_XL, 1M context, DSpark | 48.3 tokens/s | 1245 tokens/s (3360 at 48K) | v1.1.51 | @markrussi (#819) |
-| **RTX 5090 32 GB** (600 W, PCIe 5.0 x16) + **2x RTX 3090 24 GB** (about 297 W each, flat 787 mV curve), Threadripper PRO 9965WX (overclocked, 5.4 GHz on all cores), 255 GB DDR5-6400, Windows 11 | UD-Q3_K_XL, 384K context, DSpark | 47.2 tokens/s | 566 tokens/s (8K) | v1.1.76 | @kyle-see (#1242) |
-| **RTX 4090 24 GB** (PCIe 4.0 x8), Ryzen 9 9950X3D, 192 GB DDR5 | Maya-XS, 64K context | 44.1 tokens/s | 539 tokens/s | v1.1.27 | @naeq (#503) |
-| **4x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon E5-2630 v4, 504 GB RAM | Maya-S / UD-Q4_K_XL / UD-Q8_K_XL, 64K context | 44.0 / 28.6 / 29.7 tokens/s | 592 / 236 / 233 tokens/s | v1.1.49 | @HansStrupat (#785) |
-| **2x RTX 4090 D 48 GB** (300 W each, PCIe 4.0 x16), EPYC 7452, 512 GB RAM | EXL3 2.9 bpw, 256K context, DSpark | 43.7 tokens/s | 1236 tokens/s (669 at 2K) | v1.1.76 | @handmade0octopus (#1006) |
-| **RX 7900 XTX 24 GB** (PCIe 4.0 x4) + **Radeon 8060S** helper (Ryzen AI Max+ 395, 128 GB), the model on a USB4 NVMe | turboderp EXL3 2.25 bpw, 1M context, DSpark | 43.3 tokens/s | 371 tokens/s (8K) | v1.1.56 | @pepuscz (#908) |
-| **1x L40S 48 GB** (vGPU), Xeon Platinum 8580 (a VM, 32 vCPUs), 504 GB RAM | UD-Q8_K_XL, 256K context | 43.2 tokens/s | 1862 tokens/s (174K) | v1.1.32 | @talisp (#577) |
-| **AMD Radeon 8065S** (Ryzen AI Max+ PRO 495, 192 GB, 160 GB of it for the GPU), Windows 11 | orcarouter abliterated Mix-128G, 256K context, DSpark | 43.2 tokens/s | 453 tokens/s | v1.1.37 | @tobitege (#663) |
-| **2x RX 7900 XTX 24 GB** (tensor parallel 2, PCIe 4.0 x4 each) + **Radeon 8060S** helper (Ryzen AI Max+ 395, 128 GB), the model on a USB4 NVMe | Maya-S, 512K context, `DS4_INDEX_TC=1` | 41.7 tokens/s (49.4 after a 130K-token prompt, cached) | 1378 tokens/s (130K; 478 at 8K) | v1.1.48 + #801 | @pepuscz (#797) |
-| **4x RTX 3090 24 GB** (PCIe 4.0 x16), Threadripper PRO 3975WX, 502 GB RAM | UD-Q8_K_XL, 256K context | 37.1 tokens/s | 596 tokens/s | v1.1.50 | @bandito1 (#766) |
-| **4x RX 7900 XT 20 GB** (gfx1100, `--tp 4`, tuned), 2x Xeon E5-2699C v4 (a Dell T7910), 1 TB DDR4-2400 | UD-Q4_K_XL | 35.0 tokens/s | - | v1.1.32 | @Cass67 (#566) |
-| **2x Radeon AI PRO R9700 32 GB** (gfx1201, PCIe 3.0 x16 each), Xeon E5-2690 v4, 126 GB RAM | Maya-XS, 256K context | 34.0 tokens/s | 444 tokens/s | v1.1.55 | @imaginitivename (#890) |
-| **2x RTX 3090 24 GB** (PCIe 4.0 x8, 270 W), Core Ultra 7 265K, 192 GB DDR5 | Maya-S, 1M context, tuned | 33.3 tokens/s | 467 tokens/s | v1.1.35 | @Jellepepe (#614) |
-| **2x Tesla V100 16 GB** (PCIe 3.0 x16), 2x Xeon E5-2696 v4, 128 GB DDR3-1866 | Maya-XS (v2), 256K context, DSpark | 32.0 tokens/s | 420 tokens/s | v1.1.51 | @c200762620-max (#815) |
-| **RTX 5070 12 GB** (PCIe 4.0 x16), EPYC 7302 (4-channel DDR4-2666), 126 GB RAM, Ubuntu 24.04 | Maya-XS of 1214, 128K context, DSpark | 32.0 tokens/s | 1094 tokens/s (459 at 2K) | v1.2.21 | @hugou74130 (#1812) |
-| **Tesla V100 32 GB** (PCIe 3.0 x16, power-capped at 150 W), Xeon E5-2680 v4, 128 GB DDR4-2400 | Maya-XS (v2) | 24.5 tokens/s | 510 tokens/s after `--calibrate` (355 before) | v1.1.61 | @wairentiun (#978) |
-| **Radeon AI PRO R9700 32 GB** (gfx1201, in a Proxmox VM), Ryzen 9 7900 (20 vCPU), 126 GB RAM | Maya-XS (v2), 256K context | 23.9 tokens/s | 686 tokens/s (255 at 2K) | v1.1.65 | @paq85 (#1010) |
-| **3x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon E5-2696 v3, 128 GB DDR3L, Windows 10 | Maya-S, 64K context | 23-26 tokens/s (long answers) | 377 tokens/s | v1.1.26 | @noahark (#450) |
-| **2x RTX 2080 Ti 22 GB** (modded, PCIe 3.0 x16, power-capped at 250 W), 2x Xeon E5-2696 v4, 94 GB RAM | Maya-XS, 128K context | 23.1 tokens/s | 317 tokens/s | v1.1.36 | @NorwinYu (#659) |
-| **2x RTX 4090 24 GB** (PCIe 3.0 + 4.0 x16), 2x Xeon Silver 4309Y, 188 GB RAM | Maya-XS, 64K context | 21.5 tokens/s | 573 tokens/s | v1.1.22 | @fuad00 (#393) |
-| **RTX 4000 Ada 20 GB**, Xeon w7-3455, 255 GB DDR5, Windows 11 | Maya-XS, 256K context | 21.1 tokens/s | 518 tokens/s (20K) | v1.1.29 | @pietroMastro92 (#534) |
-| **2x Tesla V100 32 GB** (PCIe 3.0 x8 each), Ryzen 9 5900XT, 128 GB DDR4-3200 | Maya-S, 64K context | 20.8 tokens/s | 344 tokens/s | v1.1.34 | @pirosap (#586) |
-| **RX 7900 XTX 24 GB** (gfx1100, PCIe 4.0 x16), Core i7-14700KF, 63 GB RAM, ROCm 10.2 | Maya-XS, 64K context, DSpark | 18.4 tokens/s | 395 tokens/s (146 at 2K) | v1.1.46 | @Cayaf89 ([#757](https://github.com/mw00/project-maya/issues/757)) |
-| **2x RTX 5060 Ti 16 GB** (PCIe 4.0 x8 each, 180 W), Threadripper 3970X, 126 GB RAM, Ubuntu Linux | turboderp EXL3 2.25 bpw, 262K context, DSpark | 18.2 tokens/s | 344 tokens/s (122 at 2K) | v1.2.10 | @dWacing (#1676) |
-
-</details>
-
-<details><summary><b>MiniMax-M3.1-Flash 速度基准</b></summary>
-
-| 机器 | 模型 | 解码 (写出回答) | 预填充 (读取提示) | 版本 | 提交者 |
-| --- | --- | ---: | ---: | --- | --- |
-| **RTX PRO 6000 Blackwell 96 GB** (PCIe 5.0 x16), Ryzen 9 9950X3D, 253 GB RAM, Windows 11 | Maya-XS, 256K context, DSpark, refusal ablation on | **78.4 tokens/s** | 1186 tokens/s (1332 at 2K) | v1.1.64 | @Andrey0710 (#1005) |
-| **RTX PRO 6000 Blackwell 96 GB** (PCIe 5.0 x16), Ryzen 9 9950X3D, 253 GB RAM, Windows 11 | Maya-S, 256K context, DSpark | **48.6 tokens/s** | 757 tokens/s | v1.1.43 | @Andrey0710 (#738) |
-| **RTX 3090 24 GB + 8x RTX 5060 Ti 16 GB** (PCIe 3.0 x8 each), 183 GB RAM | EXL3 3.5 bpw, tensor parallel 4 + DSpark, 8K context | 38.2 tokens/s (code), 32.4 (prose) | - | v1.1.27 + #477 | @needmorevram (#477) |
-| **1x L40S 48 GB** (vGPU), Xeon Platinum 8580 (a VM, 32 vCPUs), 504 GB RAM | Maya-S / EXL3 3.55 bpw, 256K context | 23.4 / 16.7 tokens/s | 332 / 273 tokens/s (158K) | v1.1.32 | @talisp (#577) |
-| **2x RTX 3090 24 GB** (power-capped at 230 W), EPYC 7543 (a VM, 32 vCPUs), 224 GB RAM | Maya-S, 200K context, DSpark | 22.0 tokens/s (code), 18.4 (prose) | 163 tokens/s (10K) | v1.1.30 | @noonghunna (#549) |
-| **AMD Radeon 8065S** (Ryzen AI Max+ PRO 495, 192 GB, 160 GB of it for the GPU), Windows 11 | Maya-S, 128K context, DSpark | 21.0 tokens/s | 139 tokens/s | v1.1.37 | @tobitege (#663) |
-| **2x Tesla V100 16 GB** (PCIe 3.0 x16), 2x Xeon E5-2696 v4, 128 GB DDR3-1866 | Maya-XS, 256K context, DSpark | 14.5 tokens/s | 254 tokens/s | v1.1.51 | @c200762620-max (#816) |
-
-</details>
-
 <details><summary><b>Hy4-Flash 速度基准</b></summary>
 
 | 机器 | 模型 | 解码 (写出回答) | 预填充 (读取提示) | 版本 | 提交者 |
@@ -269,14 +395,6 @@ Maya 的量化版本由各模型公开发布的权重制作，并与原版对比
 | 机器 | 模型 | 解码 (写出回答) | 预填充 (读取提示) | 版本 | 提交者 |
 | --- | --- | ---: | ---: | --- | --- |
 | **Radeon AI PRO R9700 32 GB** (gfx1201, in a KVM VM), Ryzen 9 7900 (20 vCPU), 128 GB RAM | Q5_K_M, 256K context | 31.7 tokens/s | 734 tokens/s (526 at 2K) | v1.1.70 | @paq85 (#1093) |
-
-</details>
-
-<details><summary><b>Inkling 2 Mini 速度基准</b></summary>
-
-| 机器 | 模型 | 解码 (写出回答) | 预填充 (读取提示) | 版本 | 提交者 |
-| --- | --- | ---: | ---: | --- | --- |
-| **RX 7900 XTX 24 GB** (gfx1100), Ryzen 7 7800X3D, 32 GB RAM | unsloth UD-Q4_K_XL, 128K context | 109.1 tokens/s | 2267 tokens/s | v1.1.74 | @lazm0 (#1116) |
 
 </details>
 
@@ -326,88 +444,132 @@ Maya 的量化版本由各模型公开发布的权重制作，并与原版对比
 
 </details>
 
-一个 token 约等于 ¾ 个英文单词。随着对话变长，速度保持不变；启动后的最初几次回答最慢，因为缓存还在根据你的使用内容逐步填充。
+<details><summary><b>Qwen4-35B-A3B 速度基准</b></summary>
 
-## <a name="using-it"></a>使用方式
+| 机器 | 模型 | 解码 (写出回答) | 预填充 (读取提示) | 版本 | 提交者 |
+| --- | --- | ---: | ---: | --- | --- |
+| **1x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon Gold 6138, Linux | unsloth UD-IQ1_S, 32K 上下文, 8-bit KV, 关闭草稿 | **94.6 tokens/s** (较 v1.2.5 +4.8%) | 1,655 tokens/s (+11.3%；2K 时 1,926, +13.6%) | v1.2.6 | maintainer |
+| **1x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon Gold 6138, Linux | unsloth UD-IQ1_S, 32K 上下文, 8-bit KV, MTP 草稿 (`--mtp`) | **124.1 tokens/s** (较 v1.2.5 +22.0%) | 1,586 tokens/s (+12.4%；2K 时 1,860, +14.7%) | v1.2.6 | maintainer |
+| **2x Tesla V100 32 GB** (PCIe 3.0 x16, layer split `auto`), 2x Xeon Gold 6138, Linux | unsloth UD-IQ1_S, 32K 上下文, 8-bit KV, 关闭草稿 | **94.0 tokens/s** (较 v1.2.5 单卡 +4.1%) | 2,138 tokens/s (+43.7%；2K 时 2,073, +22.2%) | v1.2.6 | maintainer |
+| **2x Tesla V100 32 GB** (PCIe 3.0 x16, layer split `auto`), 2x Xeon Gold 6138, Linux | unsloth UD-IQ1_S, 32K 上下文, 8-bit KV, MTP 草稿 (`--mtp`) | **124.1 tokens/s** (较 v1.2.5 单卡 +22.0%) | 2,054 tokens/s (+45.6%；2K 时 1,979, +22.0%) | v1.2.6 | maintainer |
+| **3x Tesla V100 32 GB** (PCIe 3.0 x16, layer split `auto`), 2x Xeon Gold 6138, Linux | unsloth UD-IQ1_S, 32K 上下文, 8-bit KV, 关闭草稿 | **92.7 tokens/s** (较 v1.2.5 单卡 +2.7%) | **2,633 tokens/s** (+76.9%；2K 时 2,324, +37.0%) | v1.2.6 | maintainer |
+| **3x Tesla V100 32 GB** (PCIe 3.0 x16, layer split `auto`), 2x Xeon Gold 6138, Linux | unsloth UD-IQ1_S, 32K 上下文, 8-bit KV, MTP 草稿 (`--mtp`) | **123.7 tokens/s** (较 v1.2.5 单卡 +21.6%) | 2,569 tokens/s (+82.1%；2K 时 2,256, +39.1%) | v1.2.6 | maintainer |
+| **AMD Radeon 8065S** (Ryzen AI Max+ PRO 495, 192 GB 统一内存, 160 GB 供 GPU, Gorgon Halo), Linux | unsloth UD-IQ1_S, 32K 上下文, 8-bit KV, 关闭草稿 | 70.7 tokens/s (较 v1.2.5 +25.0%) | **1,777 tokens/s** (+92.7%；2K 时 1,907, +79.3%) | v1.2.6 | maintainer |
+| **AMD Radeon 8065S** (Ryzen AI Max+ PRO 495, 192 GB 统一内存, 160 GB 供 GPU, Gorgon Halo), Linux | unsloth UD-IQ1_S, 32K 上下文, 8-bit KV, MTP 草稿 (`--mtp`) | **106.0 tokens/s** (较 v1.2.5 +38.8%) | 1,677 tokens/s (+89.8%；2K 时 1,809, +76.7%) | v1.2.6 | maintainer |
+| **Intel Arc B580 12 GB**, Core i5-12600T, 64 GB RAM, Windows 11 | unsloth UD-IQ1_S, 32K 上下文, 8-bit KV, 关闭草稿 (默认) | **74.2 tokens/s** (较 v1.2.5 +38.2%) | **1,123 tokens/s** (+118.2%；2K 时 1,243, +78.0%) | v1.2.6 | maintainer |
+| **1x RX 7900 XTX 24 GB** (gfx1100, ROCm 10.1), Ryzen 7 5700X, 31 GB RAM, CachyOS Linux | FITQ 4.0 bpw, 262K 上下文, 8-bit KV, MTP + lookup | **139.0 tokens/s** | **5,519 tokens/s** (2K 时 3,365) | v1.2.14 | @brocasm (#1697) |
+| **2x Quadro RTX 5000 16 GB** (Turing, 各 PCIe 3.0 x16), Xeon W-2133, 94 GB RAM, Linux | FITQ 4.0 bpw, 128K 上下文, 8-bit KV, MTP + lookup | **101.3 tokens/s** | 2,158 tokens/s (2K 时 1,952) | v1.2.11 + 本地补丁 | @arpleasa (#1670) |
+| **2x Intel Arc PRO B70 32 GB** (64 GB 显存), EPYC 7443P, 448 GB DDR, Ubuntu 26.04.1 LTS | FITQ 4.0 bpw, 512K 上下文 | **100.9 tokens/s** | 2,258 tokens/s (2K 时 2,304) | v1.2.12 | @vikcious (#1680) |
+| **1x A100 80 GB**, Intel Xeon (Sapphire Rapids), 256 GiB RAM, RHEL 10 | FITQ 4.0 bpw, 512K 上下文 | **302.0 tokens/s** | 7,694 tokens/s (2K 时 8,562) | v1.2.15 | @rorait (#1714) |
+| **3x Tesla P100 16 GB**, 2x Xeon Gold 6240, 256 GB RAM, Ubuntu 24 | FITQ 4.0 bpw, MTP, 128K 上下文, 8-bit KV | 56.3 tokens/s | 219 tokens/s (2K 时 118) | v1.2.22 | @uris-code1 (#1826) |
+| **Quadro P5200 16 GB** (Pascal, 笔记本: HP ZBook 17 G5, PCIe 3.0 x16), Core i7-8850H, 64 GB DDR4-2667, Windows 11 | FITQ 4.0 bpw, 64K 上下文, 8-bit KV, 贪心解码, 关闭思考 | 31.2 tokens/s | 511 tokens/s (2K 时 585) | v1.2.12 + #1685 | @Haukr777 (#1686) |
+| **1x Quadro P4000 8 GB** (Pascal, PCIe 3.0 x8), Xeon W-2133, 94 GB RAM, Linux | FITQ 4.0 bpw, 128K 上下文, 8-bit KV, MTP + lookup | 29.6 tokens/s | 340 tokens/s (2K 时 387) | v1.2.11 + 本地补丁 | @arpleasa (#1670) |
 
-- **在浏览器里：** 聊天 (保存在你的浏览器中，支持搜索、置顶和文件夹，每个聊天可单独设置指令和思考级别，可编辑和重新生成，支持 HTML 预览)，模型与硬件的实时**监控** (细到每块 GPU 的显存都被什么占用)，可在设置中更改的上下文大小和端口，以及 **Models**：这台机器上已安装的所有模型、切换到另一个模型 (Maya 会用它重新启动)，以及每个模型的引擎设置 (上下文、GPU、草稿、图片、内存)，保存在它的 `maya-<model>.json` 中。
-- **Models 页面：** 目录列出每个 Maya 模型及其大小。可以带进度条下载、加载、卸载正在运行的模型或删除模型，无需命令行。
-- **Turbo：** 模型参数旁边的一个按钮，即可为该模型设置最快的配置 (贪心采样、不思考、跳过专家、最快的草稿方式)。这是用一点质量换速度；关闭后会精确恢复你原来的设置。
-- **已节省：** 侧边栏的 Saved 一行会累计相同 token 若用模型自家 API (DeepSeek、Z.ai、MiniMax 或 Tencent) 会收取的费用 - Maya 从缓存复用的提示按该 API 的缓存价格计算，DeepSeek 的高峰时段按高峰价格计算 - 按模型保存在 `token-savings.json` 中；价格可在 **Settings › Savings** 中修改。
-- **你的应用和编程智能体：** OpenAI 兼容 API 位于 `http://127.0.0.1:8080/v1`，Anthropic 的位于 `http://127.0.0.1:8080/v1/messages` (Claude Code：`ANTHROPIC_BASE_URL=http://127.0.0.1:8080`)。工具调用会随模型书写实时流式返回，请求时指定 (`"return_progress": true`) 还可流式返回长提示的读取进度。允许来自其他地址的网页的地址后，该网页也可以调用它 (`"cors_origins"`，[docs/SETUP.md](docs/SETUP.md#web-pages-on-another-address))。
-- **Responses API：** `/v1/responses` 支持文本 / 图片对话、流式输出、函数工具调用、经模式校验的输出、可取消和重放的后台任务，以及可选的共享内存历史 (`store:true`、`previous_response_id`)。默认不保存响应。选项与限制：[docs/RESPONSES.md](docs/RESPONSES.md)。
-- **模型 API：** `/api/tags`、`/api/ps`、`/api/show`、`/api/chat`、`/api/generate`、`/api/pull` 和 `/api/delete` 可让任何应用或脚本列出、加载、下载和删除模型。请求一个尚未加载的模型会切换到它，`keep_alive` 会在空闲时卸载它。`/models/load`、`/models/unload` 和 `/models/sse` 也默认开启 (`"model_management": false` 可关闭)。
-- **思考：** Off、Low、High (默认) 或 Max，可在设置中或按请求指定；还有一个**思考预算**字段，设置模型在回答前最多可以思考多少个 token。
-- **循环防护：** 默认开启 - 当智能体用同样的结果反复发出同一个工具调用时，会被引导走出循环。
-- **图片：** 在聊天中附加，或通过任一 API 发送图片内容。除 GLM-5.3 仅文本外，每个模型都能读取图片 (各模型的安装细节：[docs/MODELS.md](docs/MODELS.md))。
-- **MCP 工具：** 在配置中列出 MCP 服务器 (`"mcp_servers"`；Claude Desktop 的 `mcpServers` 块可原样使用)，网页聊天中的模型就能调用它们的工具。聊天的 **+** 菜单里有开关。具体行为见 [serve/mcp.py](serve/mcp.py)。
-- **Docker：** 没有官方镜像。[docs/DOCKER.md](docs/DOCKER.md) 是基于某个发布版本构建镜像的方法。
-- **从其他设备访问：** `./maya.sh --setup --host 0.0.0.0 --api-key <secret>`。务必设置密钥。
-- **调优：** `./maya.sh --calibrate` 用 10-15 分钟让引擎适配你的硬件。全部设置：[docs/SETTINGS.md](docs/SETTINGS.md)。
-- <a name="deepseek-engram-prompt-read-ahead"></a><a name="deepseek-conversations-kept"></a><a name="deepseek-loading-the-experts"></a>**各模型自己的选项** - GLM-5.3-Flash 的同时多请求 (`--parallel`)、长上下文和 DFlash2 草稿模型；DeepSeek 的会话保留、专家加载和 Engram 预读；MiniMax 的思考级别：[docs/MODELS.md](docs/MODELS.md)。
+MTP 草稿行对比了 v1.2.6 更新后的 Q8_0 `--mtp` 草稿模型 (草稿窗口 4) 与 v1.2.5 内置的 MTP 草稿模型 (窗口 8)。在 12 GB Intel Arc 显卡上，草稿默认关闭。
 
-## <a name="what-you-need"></a>你需要什么
+</details>
 
-| | |
+<details><summary><b>Inkling 2 Mini 速度基准</b></summary>
+
+| 机器 | 模型 | 解码 (写出回答) | 预填充 (读取提示) | 版本 | 提交者 |
+| --- | --- | ---: | ---: | --- | --- |
+| **RX 7900 XTX 24 GB** (gfx1100), Ryzen 7 7800X3D, 32 GB RAM | unsloth UD-Q4_K_XL, 128K context | 109.1 tokens/s | 2267 tokens/s | v1.1.74 | @lazm0 (#1116) |
+
+</details>
+
+## 使用方式
+
+- **浏览器界面：** 聊天、实时 **Monitor**、**Settings** (上下文、端口、思考级别/预算、节省价格)，以及用于下载、加载、配置或删除模型的 **Models** 页面。
+- **Turbo 与循环防护：** 一键 **Turbo** 以部分质量换取最快设置 (关闭后恢复)；循环防护在受支持的模型上默认开启。
+- **已节省：** 侧边栏会在 `token-savings.json` 中记录估算的 API 费用节省 (可在 **Settings › Savings** 中编辑)。
+- **API 与智能体：** OpenAI (`/v1`)、Anthropic (`/v1/messages`，例如 `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`)、Responses (`/v1/responses`，[docs/RESPONSES.md](docs/RESPONSES.md)) 和 Model API (`/api/tags`、`/api/chat`、`/api/pull` 等)。支持流式工具调用、`"return_progress": true` 和 `"cors_origins"` ([docs/SETUP.md](docs/SETUP.md#web-pages-on-another-address))。
+- **图片、文件与 MCP：** 在聊天或 API 中附加图片、视频 (在受支持的模型上)、PDF 以及办公/文本文档；可选安装 `poppler-utils` 可改善 PDF 解析。GLM-5.3 仅支持文本；Intel Arc 预览在 DeepSeek 1214 上支持图片 (Arc 上的 GLM、Hy4、Qwen4 和 Inkling 2 Mini 仅支持文本)。通过 `"mcp_servers"` 配置 MCP 服务器 ([serve/mcp.py](serve/mcp.py))。
+- **远程与 Docker：** 监听范围超出 localhost 时务必设置 API 密钥 ([docs/SETUP.md](docs/SETUP.md))。暂无官方 Docker 镜像；构建方法见 [docs/DOCKER.md](docs/DOCKER.md)。
+- **调优与选项：** `./maya.sh --calibrate` 会针对你的电脑进行调优 (耗时视模型与存储而定)。<a name="deepseek-engram-prompt-read-ahead"></a><a name="deepseek-conversations-kept"></a><a name="deepseek-loading-the-experts"></a>各模型选项 (包括 DeepSeek Engram 预读、会话保留与专家加载)：[docs/MODELS.md](docs/MODELS.md) · 全部设置：[docs/SETTINGS.md](docs/SETTINGS.md)。
+
+## 命令行参数与设置参考
+
+<details><summary><b>常用 <code>./maya.sh</code> 参数</b> (Windows：<code>START-MAYA.bat</code>)</summary>
+
+| 参数 | 作用 |
 | --- | --- |
-| **GPU** | NVIDIA，计算能力 7.0 或更高 (V100、RTX 20 及更新)：1 块，或最多 16 块共同承载模型。显存越大越快。Pascal (Tesla P40 / P100、GTX 10) 为实验性，尚未验证。**AMD：** RX 7900 XT / XTX、Radeon AI PRO R9700 / RX 9070、Strix Halo 和 Gorgon Halo (Radeon 8060S / 8065S)；RX 6800 / 6900 和 Radeon PRO V620 / W6800 尚未验证；GLM-5.3-Flash、DeepSeek-V4.1-Flash-1017 和 Hy4-Flash 在 AMD 上也能读取图片 - [docs/AMD_MAYA.md](docs/AMD_MAYA.md) |
-| **内存** | 32 GB 即可运行。内存越多，能让更多专家就近存放，速度也越快 |
-| **磁盘** | **一块高速 NVMe 固态硬盘**，空间足够放下模型 (GLM-5.3-Flash · Maya-XS 约 75 GB、GLM-5.3-Flash · Maya-S 约 100 GB、GLM-5.3-Flash · Maya-L 约 160 GB、DeepSeek V4.1 1214 · Maya-XS 约 283 GB、DeepSeek V4.1 1017 · Maya-S 约 350 GB、1214 的 unsloth Q8 GGUF 约 470 GB、MiniMax M3.1 · Maya-XS 约 95 GB、Hy4-Flash · Maya-XS 约 110 GB、MiniMax-M3.1-Flash 的 EXL3 量化约 200 GB)，外加它的图片编码器 (1.1 GB)。不能用机械硬盘 |
-| **系统** | Linux (x86-64；最好带 AVX2 的 CPU)、NVIDIA 驱动、CUDA 12.x (CUDA 13 适用于 RTX 20 及更新，不适用于 V100 或 Pascal)、g++、Python 3.10+。Windows 10/11：[docs/WINDOWS.md](docs/WINDOWS.md)。不支持 WSL2。AMD：ROCm 7 |
+| `--setup --model <id>` | 安装或切换到指定模型/量化 (例如 `glm-maya-s`、`deepseek-1214-maya-xs`、`nemochonk-maya-l`、`qwen4-fitq-4.0bpw`)。 |
+| `--context <N>` | 上下文长度 (token 数；与 `--setup` 搭配可修改已安装模型)。 |
+| `--gpu <id>` / `--gpus <0,1,...>` | 绑定到单块 GPU，或在多块 GPU 上拆分模型层 (受引擎限制)。 |
+| `--parallel <1-8>` | 在 GLM-5.3-Flash、DeepSeek V4.1 Flash、MiniMax M3.1 Flash、Hy4-Flash、Qwen4、Mistral 5 Nano 以及受支持的单卡 Inkling 2 Mini 上处理并发请求。 |
+| `--kv` | Mistral 5 Nano 接受 `auto`、`f16` 或 `q8`。Qwen4 使用 `--qwen4moe-kv`，接受 `f16` 或 `q8`。 |
+| `--vram-reserve-mib <N>` | 为每块 GPU 的驱动和桌面预留的显存 (例如在 Windows 上若显存溢出到内存，可设 `2048`)。 |
+| `--drafting` | 使用 `measure` 实测草稿效果，或直接指定 `on` / `off`。Hy4 还接受 `mtp` 和 `dfly2`。 |
+| `--host 0.0.0.0 --port <N> --api-key <secret>` | 在局域网/网络中提供服务并启用 API 密钥认证。 |
+| `--env KEY=VALUE` | 将引擎环境变量保存到模型配置中 (可重复指定)。 |
+| `--calibrate` / `--bench` / `--report` | 调优 CPU/PCIe 通道、运行标准速度基准，或生成 `maya-report.txt`。 |
 
-安装程序会检查以上所有项目，对缺少的内容打印出确切的命令，并且不会在系统范围内安装任何东西。
+</details>
 
-## <a name="install"></a>安装
+[生成启动命令](https://mayaengine.dev/cli/) · [完整参数参考](docs/FLAGS.md) · [环境变量与调优](docs/SETTINGS.md)
 
-运行[快速开始](#quick-start)中的两条命令并回答几个问题 (按 Enter 即采用推荐选项)。安装程序会在开始每次下载前先展示内容，一次性构建所有内容 (除下载外需要 20-40 分钟)，并**启动模型**。然后打开 `http://127.0.0.1:8080`。Ctrl+C 停止，`./setup.sh` 可立即重新启动。
+## 你需要什么
 
-- **Windows：** 用 `START-MAYA.bat` 代替 `./setup.sh` - 见 [docs/WINDOWS.md](docs/WINDOWS.md)。
-- **AMD：** [docs/AMD_MAYA.md](docs/AMD_MAYA.md)。
-- **Apple Silicon 的 Mac (实验性，仅 GLM-5.3-Flash)：** `./maya.sh --backend metal` (在 Mac 上，`./maya.sh` 会自动选择 Metal) - 见 [docs/METAL.md](docs/METAL.md)。已在 GitHub 的 Mac 上构建并做过单元测试，但我们还没有用真实模型测试过 (我们没有 Mac)：如果你运行了它，请在 issue 中告诉我们结果。
-- **Intel Arc（预览）：** 一块独立 Arc 显卡（A 系列或 B 系列，8 GB 或更多显存）可以运行 Inkling 2 Mini、Qwen4-35B-A3B 和 Mistral 5 Nano；GLM-5.3-Flash · Maya-XS、Hy4-Flash · Maya-XS 和 DeepSeek V4.1 1214 · Maya-XS (`--model deepseek-1214-maya-xs`) 为实验性支持。支持 Windows，或通过 WSL2 的 Linux；`START-MAYA.bat` / `./setup.sh` 会自动选择它（`--backend intel`）。需要 Intel 的 oneAPI DPC++/C++ 编译器；不支持 Intel 核显。详见 [CHANGELOG.md](CHANGELOG.md) 中 v1.1.90、v1.1.93、v1.1.94 和 v1.2.1 的条目。Intel 上的 DeepSeek (自 v1.2.17 起)：Maya 自己的引擎运行 1214 的 Maya-XS GGUF，支持 Windows 和 WSL2，我们在一块 Arc B580 上测试过，两者的 greedy 回答相同；其他 DeepSeek 文件目前仍需 NVIDIA 或 AMD GPU - 见 [docs/INTEL_ARC.md](docs/INTEL_ARC.md)。
-- **更新：** 页面的 **Settings › About and updates**，或 `git pull` 后运行 `./setup.sh`。不会重新下载模型。
-- **用其他方式下载的模型文件** (下载管理器、另一台电脑、Hugging Face 缓存)：`./maya.sh --import-model FOLDER` 会按大小和校验和在 FOLDER 中找到 Maya 的文件 (不管叫什么名字)，并移到正确位置 (FOLDER 在另一个盘上时用 `--copy`；原文件保留)。不匹配的文件不会被动。
-- **所有选项** (GPU、上下文、你已有的模型文件夹、远程访问等)：[docs/SETUP.md](docs/SETUP.md)。
+| 要求 | 需要准备的内容 |
+| --- | --- |
+| **GPU** | **NVIDIA：** 计算能力 7.0+ (V100、RTX 20+)，1 到 16 块 GPU (Pascal 为实验性)。**AMD：** RX 7900 XT/XTX、R9700 / RX 9070、Strix/Gorgon Halo；RX 9060 XT、6700 XT、6800/6900、V620/W6800 尚未验证 - [docs/AMD_MAYA.md](docs/AMD_MAYA.md)。**Intel Arc：** A/B 系列独立显卡，8 GB+ (预览) - [docs/INTEL_ARC.md](docs/INTEL_ARC.md)。**CPU 回退：** Qwen4-35B-A3B。 |
+| **内存** | 至少准备 32 GB 系统内存，并对照你的模型查看[推荐内存与显存](docs/MEMORY.md)。共享内存只计算一次。 |
+| **存储** | 使用高速 NVMe 固态硬盘 (不要使用机械硬盘)。请为模型、它的表、可选的视觉与草稿文件以及构建产物留出空间。 |
+| **系统** | Linux x86-64 (AVX2 最佳)、Python 3.10+、g++。NVIDIA 需要 CUDA 12.x (RTX 20+ 可用 CUDA 13)。AMD 需要 ROCm 7。Windows 10/11：[docs/WINDOWS.md](docs/WINDOWS.md)。除 Intel Arc 外不支持 WSL2。 |
 
-> **启动需要几分钟：** 引擎会为专家层锁定大部分空闲内存 (除了约 6 GB 以外的全部)，所以 Maya 运行期间其他程序可用的内存很少。
+安装程序会检查前置条件并给出修复建议，不会在系统范围内安装任何内容。
 
-## <a name="something-went-wrong"></a>出问题了？
+## 安装
 
-在回答变慢或出现错误之后，立即运行 **`./maya.sh --report`** (Windows：`START-MAYA.bat --report`)，并把生成的 `maya-report.txt` 附到 [GitHub issue](https://github.com/mw00/project-maya/issues) 上。其中包含你的硬件、你的安装设置和引擎的速度日志；不会自动发送到任何地方。引擎自己的日志是 Maya 文件夹中的 `maya-<model>.log`。
+运行[快速开始](#快速开始)中的命令并按提示操作 (按 Enter 接受默认项；下载模型需要输入 `y` 或传 `--download-model`)。首次构建时间取决于硬件和模型；构建完成后，运行 `./setup.sh` 即可启动服务。
 
-- **构建中止** ("nvcc ... cannot build for these GPUs"、"unsupported GNU version"，或缺少 `cuda_profiler_api.h` / `nvtx3/nvToolsExt.h`)：每种情况的解决办法见 [docs/SETUP.md](docs/SETUP.md#if-the-build-fails)。
-- **很慢，而且固态硬盘一直忙：** 空闲内存不够放专家。关闭一些程序或增加内存。
-- **Windows：回答突然慢了好几倍：** 显卡太满，Windows 把显存挪到了内存。多留出一些：`START-MAYA.bat --setup --vram-reserve-mib 2048` ([专家池的大小](docs/SETTINGS.md#the-expert-pools-size))。
-- **Windows 上的 Strix Halo / Gorgon Halo：其他程序内存不足，或安装程序提示页面文件问题：** 按安装程序打印的大小设置页面文件 ([docs/AMD_MAYA.md](docs/AMD_MAYA.md))。
-- **下载中断了：** 再次运行 `./maya.sh`，它会从中断处继续。
-- **端口 8080 被占用：** Maya 已经在运行，或者用 `--port 8081` 再启动一个。Settings > Port 可以永久把 Maya 移到另一个端口 (它会在新端口重新启动)。
+- **平台指南：** [Windows](docs/WINDOWS.md) · [AMD](docs/AMD_MAYA.md) · [Intel Arc (预览)](docs/INTEL_ARC.md) · [Mac Apple Silicon (实验性，带引导的 GLM-5.3-Flash)](docs/METAL.md)
+- **Intel Arc 预览：** 在 Windows 或 WSL2 上支持 Inkling 2 Mini、Qwen4-35B-A3B、Mistral 5 Nano，以及实验性的 GLM-5.3-Flash Maya-XS、Hy4-Flash Maya-XS 和 DeepSeek V4.1 1214 Maya-XS / Maya-S (需要 oneAPI + 可选 oneMKL；不支持核显)。
+- **更新：** 在 **Settings › About and updates** 中更新，或运行 `git pull && ./setup.sh` (已下载的模型会保留)。
+- **导入已有文件：** `./maya.sh --import-model FOLDER` (若原文件在另一块盘上且希望保留，请加 `--copy`)。
+- **全部安装选项：** [docs/SETUP.md](docs/SETUP.md)。
 
-## <a name="support"></a>支持
+> **启动：** 部分模型会占用大量空闲内存。启动时间取决于模型和存储速度。
 
-Project Maya 免费且开源。每个版本在发布前都会在我们自己的 NVIDIA 和 AMD 机器上测试 (Mac 支持目前只在 GitHub 的虚拟 Mac 上测试)，赞助用于购买这些测试硬件 (当前目标：50 位月度赞助者，用于购置一台真正的 Mac 和新的 GPU，让 Maya 在更多硬件上运行良好)、制作新的量化版本和模型，以及更快地修复问题。如果 Maya 帮你省下了云服务账单，请考虑拿出其中的一小部分来赞助 - 谢谢！
+## 出问题了？
+
+在回答变慢或出错后立即运行 **`./maya.sh --report`** (Windows：`START-MAYA.bat --report`)。将 `maya-report.txt` 附到 [GitHub issue](https://github.com/mw00/project-maya/issues) 前请先检查其中内容。引擎日志保存在 `maya-<model>.log`。
+
+<details><summary><b>常见问题与解决方法</b></summary>
+
+- **构建中止** ("nvcc ... cannot build for these GPUs"、"unsupported GNU version"，或缺少 `cuda_profiler_api.h` / `nvtx3/nvToolsExt.h`)：[docs/SETUP.md](docs/SETUP.md#if-the-build-fails)。
+- **速度慢且 SSD 一直忙：** 空闲内存不足以容纳专家。关闭其他程序或增加内存。
+- **Windows：回答突然慢了很多：** 显存溢出到了内存。运行 `START-MAYA.bat --setup --vram-reserve-mib 2048` ([详情](docs/SETTINGS.md#the-expert-pools-size))。
+- **Windows Strix / Gorgon Halo 页面文件警告：** 将页面文件设为安装程序打印的大小 ([docs/AMD_MAYA.md](docs/AMD_MAYA.md))。
+- **下载中断：** 使用最初的同一条安装命令和 `--model` 即可续传。
+- **端口 8080 被占用：** 使用 `--port 8081`，或在 **Settings › Port** 中永久修改。
+
+</details>
+
+## 你的支持 ❤️
+
+Maya 免费且开源，并且会一直如此。它存在的意义，是让每个人都能在家用已有的硬件运行最大的开源模型。赞助者让这一切成为可能：
+
+- **支持更多硬件并运行良好。** 每个版本发布前都会在我们自己的 NVIDIA 和 AMD 机器上测试。Mac 目前仅在 GitHub 的虚拟 Mac 上测试。当前目标是 50 位月度赞助者，足以购置一台真正的 Mac 和更新的 GPU。
+- **更快支持新模型。** 每个新模型与量化版本都需要数小时的 GPU 时间来构建和校验。
+- **更快修复问题**，当你的配置出现故障时能更迅速处理。
+
+如果你喜欢在自己的机器上运行大模型，小小的月度赞助是让 Maya 持续成长的最好方式。谢谢！
 
 <p align="center"><a href="https://github.com/sponsors/mw00"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-ea4aaa?logo=githubsponsors&logoColor=white&style=for-the-badge" alt="Sponsor on GitHub" height="40"></a>
-<a href="https://buymeacoffee.com/peasantsmith"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=black&style=for-the-badge" alt="Buy Me A Coffee" height="32"></a><br>
-<b>Maya 对所有人免费开放。成为赞助者能帮助它一直走下去，也用于购买每个版本测试所用的硬件。谢谢！</b></p>
+<a href="https://buymeacoffee.com/peasantsmith"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=black&style=for-the-badge" alt="Buy Me A Coffee" height="32"></a></p>
 <p align="center">
 <img src="https://cdn.simpleicons.org/dash/008DE4" alt="Dash" title="Dash" height="20" align="top"> <code>Xqp3JtJhCoRvGt8TXpyvS9qvukFGp5EPqd</code><br>
 <img src="https://cdn.simpleicons.org/bitcoin/F7931A" alt="Bitcoin" title="Bitcoin" height="20" align="top"> <code>3BCPYKcCSm4VdjUiRPbxGatqCP9h3bo61f</code><br>
 <img src="https://cdn.simpleicons.org/ethereum/627EEA" alt="Ethereum" title="Ethereum" height="20" align="top"> <code>0xE083E8e8eAb2E899F84c4488A0B6a8e522841Cc2</code>
 </p>
 
-欢迎提交速度报告、错误报告和 pull request：[CONTRIBUTING.md](CONTRIBUTING.md) 说明了最有帮助的方式。
+欢迎提交速度报告、错误报告和 pull request：[CONTRIBUTING.md](CONTRIBUTING.md) 说明了哪些信息最有帮助。
 
-## <a name="credits-and-license"></a>致谢与许可证
+<a name="credits-and-license"></a>
+## 许可证与致谢
 
-- **人员：** Project Maya 由 Peasant Smith ([@mw00](https://github.com/mw00)、[X](https://x.com/PeasantSmith)) 创建并主导，他拥有该项目、其名称和 Maya 模型。[@needmorevram](https://github.com/needmorevram) ([X](https://x.com/needmorevram)) 是共同维护者，贡献了主要功能：DFlash2 草稿、EXL3 支持、KV 流式传输、会话检查点、层拆分搜索、专家画像和 CPU 专家内核，以及为 `maya-ds4` 贡献的 3.5 位 EXL3 选项、4 / 8 块 GPU 上的张量并行和多线程的专家缓存交换 (#276)。同时感谢所有贡献代码和速度报告的人 ([贡献者](https://github.com/mw00/project-maya/graphs/contributors))。
-- **基于 [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp)** (MIT License，Copyright (c) 2023-2026 The ggml authors)：量化格式、CPU 点积以及提示处理路径的 MMQ 内核，均由固定的提交构建 (`third_party/ggml/LICENSE`)。
-- **起步于 [Strata](https://github.com/Niko1221/Strata)** (MIT License，Copyright (c) 2026 Niko1221 and the Strata contributors)。
-- **EXL3 支持**遵循 [exllamav3](https://github.com/turboderp-org/exllamav3) 的格式、码本、CPU 专家内核和分块的张量核心解码 (MIT License，Copyright (c) 2025 Turboderp；`third_party/exllamav3/LICENSE`)。**DFlash2 草稿模型的前向计算**遵循 [beellama.cpp](https://github.com/Anbeeld/beellama.cpp) 的实现 (MIT License，Copyright (c) 2023-2026 The ggml authors、Anbeeld；`third_party/beellama.cpp/LICENSE`)。
-- 模型：[GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) 来自 zai-org (MIT)；Maya 的量化版本和图片编码器文件由 zai-org 公开发布的权重制作，沿用其许可证。[Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) 来自 Mistral AI (Mistral 5 Ecosystem Open-Weight License)；Maya 的量化版本和视觉文件由 Mistral AI 公开发布的权重制作，沿用其许可证。[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) 来自 DeepSeek (MIT)；Maya 的量化版本、其 n-gram 表、草稿模型和视觉塔由 DeepSeek 公开发布的权重制作，沿用其许可证；其他 1214 GGUF 选项来自 [unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF)。[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) 来自 DeepSeek (MIT)；Maya 的量化版本、其 Engram 表和草稿模型由 DeepSeek 公开发布的权重制作，沿用其许可证；视觉塔来自 DeepSeek 的检查点，GGUF 选项来自 [unsloth 的 GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF)，EXL3 选项来自 turboderp ([2.25 bpw](https://huggingface.co/turboderp/DeepSeek-V4.1-Flash-1017-exl3/tree/2.25bpw)) 和 LibertAIDAI ([2.9](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw) 和 [3.5 bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw))。可选的 DFlash2 草稿模型 ([GLM-5.3-Flash-DFlash2-GGUF](https://huggingface.co/Anbeeld/GLM-5.3-Flash-DFlash2-GGUF)，作者 Anbeeld) 采用 CC BY-NC-ND 4.0，仅限非商业使用，只有在你选择时才会下载。
-- 仪表盘的字体：Outfit (SIL Open Font License 1.1，`serve/web/fonts/OFL.txt`)；图标：[Lucide](https://lucide.dev) (ISC License，`serve/web/LICENSE.lucide.txt`)；UI 库：[Preact](https://preactjs.com) (MIT License) 和 [htm](https://github.com/developit/htm) (Apache License 2.0)，连同它们的声明一起打包在 `serve/web/preact.js` 中。
-- Maya 以 [MIT License](LICENSE) 开源；[LICENSE](LICENSE) 和 `third_party/` 中的声明会随每份副本保留。
-
-**Qwen4 · Mistral 5 Nano** — [Project Maya Attribution License 1.0](LICENSES.md) (`LicenseRef-Maya-Attribution-1.0`). 使用这些引擎的程序必须显示相应的署名声明。适用路径见 [LICENSES.md](LICENSES.md)。
+请查看[引擎条款](LICENSES.md)以及[致谢、第三方声明与模型许可证](CREDITS.md)。
 
 ---
 

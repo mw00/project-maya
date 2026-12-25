@@ -1213,9 +1213,56 @@ void test_remote_helper_excludes_local_mixed_helper_above_32k() {
           "APU+dGPU with remote helper honors explicit --kv-streaming off above 32K");
 }
 
+void test_packed_trunk_and_q8_mtp() {
+    constexpr uint64_t rows = 32768, slots = 2, ring = 384, resident = 384;
+    constexpr uint64_t packed = 24 + 32 * (3 + 6);
+    constexpr uint64_t index = 136, q8 = 544;
+    auto in = make_nc_case(rows, slots, true, 2, false, GiB, GiB, 0, 0, 0, 0, 0, 0, GiB);
+    in.kv_cfg = {"kvarn", 3, 6, 128, 16};
+    in.ring_rows = in.kv_cfg.ring_rows(rows);
+    in.kv_resident_req = 257;
+    in.total_mand_est = slots * 8 * ((packed + index) * rows + ring * 1024);
+    in.gpu0_fixed = slots * (q8 + index) * rows;
+    check(nc::kv_stream_full_layer_bytes(in) * 8 == in.total_mand_est, "trunk includes FP16 ring");
+    check(!nc::plan_kv_streaming(in).enable, "packed resident placement fits");
+
+    // At this exact budget only the packed trunk and Q8 MTP fit, including all device indices.
+    const auto savings = slots * (8 * packed + q8) * (rows - resident);
+    in.sum_budgets = in.gpu0_budget = in.total_mand_est + in.gpu0_fixed - savings;
+    in.host_kv_cap = slots * (8 * packed + q8) * rows;
+    const auto r = nc::plan_kv_streaming(in);
+    check(r.enable && !r.idx_host && r.resident_rows == resident, "auto-fit rounds packed window to groups");
+    check(r.ram_bytes == in.host_kv_cap && r.saved_vram_bytes == savings, "host backing excludes FP16 ring");
+    --in.host_kv_cap;
+    check(!nc::plan_kv_streaming(in).enable, "respect host cap with Q8 MTP backing");
+    in.kv_stream_req = 1;
+    --in.sum_budgets;
+    const auto h = nc::plan_kv_streaming(in);
+    check(h.enable && h.idx_host && h.ram_bytes == slots * (8 * packed + q8 + 9 * index) * rows,
+          "host index storage counted once per layer and slot");
+}
+
 }  // namespace
 
+void test_force_idx_host_explicit_on() {
+    // MAYA_NC_KV_IDX_HOST=1 (force_idx_host): an explicit --kv-streaming on keeps the indexer cache in host RAM
+    // even where the planner would leave it in VRAM; without it the placement is unchanged.
+    auto in = make_nc_case(/*n_ctx=*/524288, /*n_seq_max=*/1, /*mtp=*/false, /*kv_mode=*/1, /*kv_auto=*/false,
+                           /*gpu0_budget=*/22500 * MiB, /*sum_budgets=*/45000 * MiB, /*sum_other_ws=*/300 * MiB,
+                           /*global_plus_ws0=*/2800 * MiB, /*mtp_mand_w=*/0, /*trunk_mand_w=*/9 * GiB,
+                           /*trunk_exp_w=*/30 * GiB, /*mtp_exp_w=*/0, /*host_kv_cap=*/48 * GiB);
+    in.kv_stream_req   = 1;
+    in.kv_resident_req = 8192;
+    const auto base = nc::plan_kv_streaming(in);
+    check(base.enable && !base.idx_host, "explicit on, KV fits beside the weights: indexer stays in VRAM");
+    in.force_idx_host = true;
+    const auto forced = nc::plan_kv_streaming(in);
+    check(forced.enable && forced.idx_host && forced.resident_rows == 8192, "force_idx_host: indexer cache in host RAM");
+    check(forced.ram_bytes > base.ram_bytes, "force_idx_host: the indexer cache is counted in host RAM");
+}
+
 int main() {
+    test_packed_trunk_and_q8_mtp();
     test_2x12gb_maya_l_128k_keeps_kv_resident();
     test_2x12gb_maya_m_128k_keeps_kv_resident();
     test_2x12gb_maya_l_256k_keeps_kv_resident();
@@ -1230,6 +1277,7 @@ int main() {
     test_integer_overflow_bounds();
     test_mixed_gpu_explicit_split_helper_off_and_lead_ordering();
     test_remote_helper_excludes_local_mixed_helper_above_32k();
+    test_force_idx_host_explicit_on();
 
     if (g_fail != 0) {
         std::fprintf(stderr, "nc_test_kv_stream_plan: %d FAILURE(S)\n", g_fail);

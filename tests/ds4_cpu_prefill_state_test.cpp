@@ -1761,6 +1761,89 @@ void test_pool_reply_framing_and_reply_disconnect_invalidation() {
     }
 }
 
+// 16. ChunkSignalSync host-wait mode (#1948 / #2105): immediate fast path, multi-rank (--tp 2)
+//     async producer wakeup, bounded timeout with abort broadcast, external abort wakeup, and reset.
+void test_chunk_signal_sync_host_wait_and_timeout() {
+    // Immediate ready flag (multi-rank stride 32): returns immediately without sleeping.
+    {
+        ChunkSignalSync sig;
+        sig.reset_run(std::chrono::milliseconds(200));
+        unsigned flags[2 * 32] = {};
+        ds4_flag_store_release(flags + 0, 5u);
+        ds4_flag_store_release(flags + 32, 5u);
+        CHECK(sig.register_wait(flags, 2, 32, 5u));
+        CHECK(!sig.is_aborted() && !sig.is_timed_out());
+    }
+
+    // Delayed multi-rank (--tp 2) producer writes both rank flags asynchronously.
+    {
+        ChunkSignalSync sig;
+        sig.reset_run(std::chrono::milliseconds(500));
+        unsigned flags[2 * 32] = {};
+        std::thread producer([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            ds4_flag_store_release(flags + 0, 3u);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            ds4_flag_store_release(flags + 32, 3u);
+        });
+        CHECK(sig.register_wait(flags, 2, 32, 3u));
+        producer.join();
+        CHECK(!sig.is_aborted() && !sig.is_timed_out());
+    }
+
+    // Timeout when a peer rank stalls: times out cleanly, reports timeout reason, and wakes other waiters.
+    {
+        ChunkSignalSync sig;
+        sig.reset_run(std::chrono::milliseconds(25));
+        unsigned flags[2 * 32] = {};
+        ds4_flag_store_release(flags + 0, 4u);   // rank 0 arrived, rank 1 stalled at 0
+        unsigned other_flag[32] = {};
+        std::atomic<bool> other_done{false};
+        std::atomic<bool> other_ok{true};
+        const auto t0 = std::chrono::steady_clock::now();
+        std::thread peer([&] {
+            other_ok.store(sig.register_wait(other_flag, 1, 32, 4u), std::memory_order_release);
+            other_done.store(true, std::memory_order_release);
+        });
+        CHECK(!sig.register_wait(flags, 2, 32, 4u));
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        peer.join();
+        CHECK(elapsed_ms >= 20 && elapsed_ms < 500);
+        CHECK(sig.is_timed_out() && sig.is_aborted());
+        CHECK(std::string(sig.abort_reason()) == "chunk hand-off timed out");
+        CHECK(other_done.load(std::memory_order_acquire) && !other_ok.load(std::memory_order_acquire));
+
+        // Reset clears timed_out/aborted and restores registered-wait mode when called with {}.
+        sig.reset_run();
+        CHECK(!sig.is_timed_out() && !sig.is_aborted());
+        CHECK(std::string(sig.abort_reason()) == "chunk run aborted");
+        unsigned reg_flag[32] = {};
+        CHECK(sig.register_wait(reg_flag, 1, 32, 9u));
+        sig.abort_and_wake();
+        CHECK(ds4_flag_load_acquire(reg_flag) == 9u);
+    }
+
+    // External abort_and_wake() wakes a host-waiting worker promptly without marking timed_out.
+    {
+        ChunkSignalSync sig;
+        sig.reset_run(std::chrono::milliseconds(2000));
+        unsigned flags[32] = {};
+        std::thread aborter([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            sig.abort_and_wake();
+        });
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK(!sig.register_wait(flags, 1, 32, 7u));
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        aborter.join();
+        CHECK(elapsed_ms < 500);
+        CHECK(sig.is_aborted() && !sig.is_timed_out());
+        CHECK(std::string(sig.abort_reason()) == "chunk run aborted");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1779,6 +1862,7 @@ int main() {
     test_late_stop_bounded_drain_and_skip_peer_check_on_failure();
     test_speculative_verify_multi_and_pipeline_failure_invalidation();
     test_pool_reply_framing_and_reply_disconnect_invalidation();
+    test_chunk_signal_sync_host_wait_and_timeout();
     std::printf("ds4_cpu_prefill_state_test: ok\n");
     return 0;
 }

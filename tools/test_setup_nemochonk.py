@@ -574,7 +574,7 @@ class NemoChonkPlatformSetup(unittest.TestCase):
                 self.assertNotIn(k, env_mw)
                 self.assertNotIn(k, env_sw)
 
-    def _run_setup_kv(self, ctx: int, kv_arg: str | None = None, prev: dict | None = None):
+    def _run_setup_kv(self, ctx: int, kv_arg: str | None = None, prev: dict | None = None, backend="cpu"):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             nc_home = d / maya.NEMOCHONK
@@ -585,7 +585,7 @@ class NemoChonkPlatformSetup(unittest.TestCase):
             fake_exe = d / "maya-nemochonk"
             fake_exe.write_bytes(b"bin")
             a = SimpleNamespace(
-                model=maya.NEMOCHONK, nemochonk_quant="maya-l", backend="cpu", yes=True,
+                model=maya.NEMOCHONK, nemochonk_quant="maya-l", backend=backend, yes=True,
                 plain=True, no_start=True, no_vision=True, check=False, rebuild=False,
                 model_dir=None, models_dir=str(d), context=ctx, kv=kv_arg, drafting=None,
                 port=8000, host="127.0.0.1", api_key=None, gpu=None, force_download=False,
@@ -599,11 +599,12 @@ class NemoChonkPlatformSetup(unittest.TestCase):
 
             with mock.patch.object(maya, "say"), \
                  mock.patch.object(maya, "ok", side_effect=oks.append), \
+                 mock.patch.object(maya, "ROOT", d), \
                  mock.patch.object(maya, "NEMOCHONK_EXE", fake_exe), \
-                 mock.patch.object(maya, "check_pc", return_value={"backend": "cpu", "gpus": []}), \
+                 mock.patch.object(maya, "check_pc", return_value={"backend": backend, "gpus": []}), \
                  mock.patch.object(maya, "preflight_download", return_value=True), \
                  mock.patch.object(maya, "tools_step", return_value=d / "llama"), \
-                 mock.patch.object(maya, "build_step", return_value={"backend": "cpu"}), \
+                 mock.patch.object(maya, "build_step", return_value={"backend": backend}), \
                  mock.patch.object(maya, "nemochonk_tokenizer_step", return_value=nc_home / "tok"), \
                  mock.patch.object(maya, "file_incomplete", return_value=None), \
                  mock.patch.object(maya, "sha256_checked", return_value=True), \
@@ -613,6 +614,87 @@ class NemoChonkPlatformSetup(unittest.TestCase):
             self.assertEqual(res, d / "cfg.json")
             self.assertEqual(len(written_kv), 1)
             return written_kv[0], oks
+
+    def test_custom_kv_profiles(self):
+        ctx = 524288
+        prefix = ["--backend", "cuda", "--max-context", str(ctx), "--kv-streaming", "auto"]
+        for k in range(2, 9):
+            for v in range(2, 9):
+                for fits in (8, 16):
+                    flags = ["--k", f"kvarn{k}", "--v", f"kvarn{v}", "--kv-tail", "1024",
+                             "--kv-kvarn-iters", str(fits)]
+                    cfg = {"exe": "maya-nemochonk", "args": prefix + flags, "gpu": [0]}
+                    self.assertEqual(models.shown_settings(cfg)["kv"], "custom")
+                    saved = models.apply(cfg, {"cpu_threads": 4})["args"]
+                    self.assertEqual(saved[:len(prefix + flags)], prefix + flags)
+                    profile = maya.NCKV.profile(saved, ctx, "cuda")
+                    self.assertEqual((profile.k, profile.v, profile.fit_iters, profile.tail), (k, v, fits, 1024))
+                    emitted = maya.nemochonk_platform_args({"backend": "cuda"}, Path("test.gguf"), ctx, profile, "off")
+                    self.assertEqual(emitted[emitted.index("--k"):-2], flags)
+                    self.assertNotIn("--kv", emitted)
+                    self.assertEqual(maya.nemochonk_kv_bytes(ctx, profile),
+                                     (980 + 128 * (k + v)) * 2**20 + 8 * 1280 * 1024)
+                    reset = models.apply(cfg, {"kv": "q8"})["args"]
+                    self.assertEqual(reset, prefix + ["--kv", "q8"])
+
+    def test_setup_ring_budget_independent_of_prefill_chunk(self):
+        flags = ["--k", "kvarn7", "--v", "kvarn7", "--kv-tail", "1024"]
+        budget = maya.nemochonk_kv_bytes(32768, "q8") - (8 << 20)
+        for chunk in ("512", "4096"):
+            prev = {"exe": "maya-nemochonk", "args": ["--backend", "cuda", "--prefill-chunk", chunk] + flags}
+            (_, profile), oks = self._run_setup_kv(32768, prev=prev, backend="cuda")
+            self.assertEqual(maya.nemochonk_kv_bytes(32768, profile), budget)
+            self.assertEqual(maya.nemochonk_kv_bytes(32768, profile, 8), budget - 32768 * 680)
+            self.assertTrue(any(f"cache up to ~{budget / (1 << 30):.2f} GiB" in line for line in oks))
+
+    def test_custom_setup_rerun(self):
+        for flags in (["--kv", "q8", "--kv-tail", "128"], ["--k", "kvarn3", "--v", "kvarn7"]):
+            prev = {"exe": "maya-nemochonk", "args": ["--backend", "cuda"] + flags, "gpu": [0]}
+            (_, profile), oks = self._run_setup_kv(32768, prev=prev, backend="cuda")
+            self.assertEqual(list(profile.args), flags)
+            self.assertFalse(any("switched" in line for line in oks))
+            (_, reset), _ = self._run_setup_kv(32768, "q8", prev, backend="cuda")
+            self.assertEqual(reset, "q8")
+            self.assertEqual(models.apply(prev, {"kv": "q8"})["args"].count("--kv-tail"), 0)
+            if profile.k:
+                self.assertEqual(maya.nemochonk_kv_bytes(129, profile),
+                                 8 * (4 * (1536 + 2048 * 10) + 129 * (136 + 1024)) + 129 * 680)
+            else:
+                self.assertEqual(maya.nemochonk_kv_bytes(32768, profile), 9 * 32768 * 680 + 8 * 256 * 1024)
+
+    def test_custom_kv_config_writer(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(maya, "ROOT", Path(td)), \
+             mock.patch.object(maya, "keep_config_backups"), mock.patch.object(maya, "write_run_script"), \
+             mock.patch.object(maya, "nemochonk_engine_flags", return_value=set()), mock.patch.object(maya, "ok"):
+            root = Path(td)
+            target = root / f"{Q.config_stem('nemochonk', 'maya-l')}.json"
+            flags = ["--v", "kvarn2", "--k", "kvarn8", "--kv-kvarn-iters", "8", "--kv-tail", "256"]
+            target.write_text(json.dumps({"args": flags + ["--kv-streaming", "off"]}), encoding="utf-8")
+            pc = {"backend": "cuda", "gpus": [{"index": 0}]}
+            for given in (None, "q8"):
+                a = SimpleNamespace(kv=given, parallel=None, web_ui=None)
+                path = maya.write_config_nemochonk(a, pc, None, root / "m.gguf", root, 8192, given or "auto",
+                                                    "auto", root, root, None, {})
+                args = json.loads(path.read_text(encoding="utf-8"))["args"]
+                self.assertEqual(args[args.index("--max-context") + 2:args.index("--drafting")],
+                                 ["--kv", "q8"] if given else flags)
+                self.assertEqual(maya.flag_value(args, "--kv-streaming"), "off")
+
+    def test_invalid_custom_kv(self):
+        pair = ["--k", "kvarn6", "--v", "kvarn4"]
+        for flags in (pair[:2], pair + ["--kv", "q8"], pair + ["--kv-kvarn-iters", "9"],
+                      ["--kv", "q8", "--kv-kvarn-iters", "16"], ["--kv", "f16", "--kv-tail", "128"],
+                      pair + ["--kv-tail", "1"], pair + ["--kv-tail", "1152"], pair + ["--kv-tail"],
+                      ["--k", "kvarn9", "--v", "kvarn2"], ["--k", "kvarn2", "--v", "q8"]):
+            cfg = {"exe": "maya-nemochonk", "args": ["--backend", "cuda"] + flags, "gpu": [0]}
+            with self.assertRaises(ValueError, msg=flags):
+                models.apply(cfg, {"context": 1024})
+            reset = models.apply(cfg, {"kv": "q8"})["args"]
+            self.assertEqual(reset, ["--backend", "cuda", "--max-context", "32768", "--kv", "q8"])
+        with self.assertRaisesRegex(ValueError, "CUDA"):
+            maya.NCKV.profile(pair, 4096, "hip")
+        with self.assertRaises(SystemExit):
+            self._run_setup_kv(32768, prev={"exe": "maya-nemochonk", "args": pair[:2]}, backend="cuda")
 
     def test_kv_defaults_to_auto_at_every_context(self):
         gguf = Path("/models/NemoChonk-00001-of-00002.gguf")

@@ -198,7 +198,7 @@ class Reading(Base):
         _, arc = setup_config(self.root, self.models, backend="intel")
         arc["args"] += ["--mmproj", str(self.model / "mmproj-F16.gguf")]
         self.assertEqual((M.choices(arc)["images"], M.settings_of(arc)["images"]), (False, False))
-        with self.assertRaisesRegex(ValueError, "text only"):
+        with self.assertRaisesRegex(ValueError, "vision projector"):
             M.apply(arc, {"images": True})
 
     def test_the_contexts_offered(self):
@@ -282,11 +282,15 @@ class Writing(Base):
     def test_what_it_does_not_have_yet(self):
         quant_files(self.model)
         _, cfg = setup_config(self.root, self.models)
-        with self.assertRaisesRegex(ValueError, "one request at a time"):
-            M.apply(cfg, {"parallel": 2})
-        with self.assertRaisesRegex(ValueError, "text only"):
-            M.apply(cfg, {"images": True})
+        with self.assertRaisesRegex(ValueError, "vision projector"):
+            M.apply(cfg, {"images": True})                                 # (set up without --mmproj: the setup adds it)
         M.apply(cfg, {"parallel": 1, "images": False})                     # (what it is: fine)
+        par = M.apply(cfg, {"parallel": 2})                                # (--parallel: the engine's own - offered now)
+        self.assertEqual((M.flag(par["args"], "--parallel"), M.settings_of(par)["parallel"]), ("2", 2))
+        self.assertEqual(M.flag(M.apply(par, {"parallel": 1})["args"], "--parallel"), "1")
+        self.assertEqual(M.apply(cfg, {"parallel": 1}), cfg)               # (one answer: nothing written)
+        with self.assertRaisesRegex(ValueError, "Answers at once"):
+            M.apply(cfg, {"parallel": 9})
         with self.assertRaisesRegex(ValueError, "KV cache: Q8 \\(int8, the default\\) or F16"):
             M.apply(cfg, {"kv": "fp8"})
         for key, bad in (("reserve_gb", 65), ("prefill_chunk", 8), ("cpu_threads", 0)):

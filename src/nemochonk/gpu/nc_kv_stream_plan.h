@@ -6,6 +6,7 @@
 #pragma once
 
 #include "../nc_mixed_plan.h"
+#include "../nc_kv_config.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -286,6 +287,7 @@ struct kv_stream_plan_input {
     bool     all_integrated   = false;
     bool     has_mixed_pair   = false;
     bool     force_offload    = false;   // explicit --expert-cache-mib / MAYA_NC_GPU_EXPERTS_VRAM
+    bool     force_idx_host   = false;   // MAYA_NC_KV_IDX_HOST=1: explicit --kv-streaming on keeps the indexer cache in host RAM
     int      kv_mode          = 1;       // 0: f32, 1: f16, 2: q8
     bool     kv_auto          = false;
     int64_t  kv_switch        = 524288;
@@ -331,9 +333,14 @@ struct kv_stream_plan_input {
     uint64_t                       mtp_pair_bytes   = 0;
     std::vector<uint64_t>          layer_pair_bytes;
     mixed_batch_margin_config      mixed_batch_cfg;
+    kv_config kv_cfg;
+    int64_t ring_rows = 0;  // FP16 history retained on device, independent of append size
 };
 
-inline uint64_t kv_stream_full_layer_bytes(const kv_stream_plan_input & in) {
+inline uint64_t kv_stream_full_layer_bytes(const kv_stream_plan_input & in, bool mtp = false) {
+    if (!mtp && in.kv_cfg.extended()) {
+        return kv_stream_mul_sat(in.kv_cfg.bytes(in.n_ctx, in.ring_rows).total(), in.n_seq_max);
+    }
     const uint64_t kv_full_k_b = kv_stream_buf_bytes(in.n_ctx, in.d_k, in.kv_mode, in.kv_auto, in.kv_switch);
     const uint64_t kv_full_v_b = kv_stream_buf_bytes(in.n_ctx, in.d_v, in.kv_mode, in.kv_auto, in.kv_switch);
     const uint64_t kv_full_i_b = kv_stream_idx_buf_bytes(in.n_ctx, in.d_idx, in.kv_mode, in.kv_auto);
@@ -458,7 +465,7 @@ inline void populate_kv_stream_device_layout(kv_stream_plan_input &             
             const bool is_sp = (il < kpi.layer_is_sparse.size()) ? (kpi.layer_is_sparse[il] != 0) : false;
             mand_cost[il]    = kv_stream_add_sat(kpi.layer_mand_base[il], is_sp ? kv_full_layer_b : 0ull);
         }
-        mp = detail::plan_mixed_for_kv(kpi, kv_full_layer_b, 0ull, mand_cost);
+        mp = detail::plan_mixed_for_kv(kpi, kv_stream_full_layer_bytes(kpi, true), 0ull, mand_cost);
     }
 
     const mixed_plan_result & mplan = mp.plan;
@@ -541,7 +548,12 @@ namespace detail {
 
 inline kv_stream_preflight_state preflight_kv_placement(const kv_stream_plan_input & in,
                                                         uint64_t                     kv_layer_b,
-                                                        uint64_t                     saved_per_layer) {
+                                                        uint64_t                     saved_per_layer,
+                                                        uint64_t                     mtp_layer_b = 0) {
+    if (!mtp_layer_b) { mtp_layer_b = kv_layer_b; }
+    const uint64_t mtp_full = kv_stream_full_layer_bytes(in, true);
+    const uint64_t mtp_saved = in.kv_cfg.extended() ? (mtp_full > mtp_layer_b ? mtp_full - mtp_layer_b : 0)
+                                                     : saved_per_layer;
     kv_stream_preflight_state st;
     const bool has_caps       = (in.expert_cache_mib >= 0 || in.exp_vram_pct >= 0);
     const bool force_offload  = in.force_offload || has_caps;
@@ -567,8 +579,8 @@ inline kv_stream_preflight_state preflight_kv_placement(const kv_stream_plan_inp
         std::vector<uint64_t> eff_bw;
 
         if (!in.mixed_devs.empty()) {
-            const uint64_t                     g0_fixed_cand = candidate_gpu0_fixed(in, kv_layer_b, saved_per_layer);
-            const mixed_plan_with_batch_result mp            = plan_mixed_for_kv(in, kv_layer_b, saved_per_layer, mand_cost);
+            const uint64_t                     g0_fixed_cand = candidate_gpu0_fixed(in, mtp_layer_b, mtp_saved);
+            const mixed_plan_with_batch_result mp            = plan_mixed_for_kv(in, mtp_layer_b, mtp_saved, mand_cost);
             const mixed_plan_result &          mplan         = mp.plan;
             const mixed_model_costs &          mc            = mp.effective_costs;
             if (mplan.active) {
@@ -654,7 +666,7 @@ inline kv_stream_preflight_state preflight_kv_placement(const kv_stream_plan_inp
             for (size_t d = 0; d < eff_budgets.size(); ++d) {
                 uint64_t fixed_d = (d < in.dev_fixed.size()) ? in.dev_fixed[d] : (d == 0 ? in.gpu0_fixed : 0ull);
                 if (d == 0 && in.mtp) {
-                    fixed_d = fixed_d > saved_per_layer ? (fixed_d - saved_per_layer) : 0ull;
+                    fixed_d = fixed_d > mtp_saved ? (fixed_d - mtp_saved) : 0ull;
                 }
                 eff_fixed[d] = fixed_d;
                 if (d < in.dev_bw.size() && in.dev_bw[d] > 0) {
@@ -834,7 +846,7 @@ inline kv_stream_preflight_state preflight_kv_placement(const kv_stream_plan_inp
     // Aggregate fallback when per-device/per-layer vectors are not supplied.
     st.mixed_active = in.has_mixed_pair;
     const uint64_t new_g0 =
-        in.gpu0_fixed > (in.mtp ? saved_per_layer : 0ull) ? (in.gpu0_fixed - (in.mtp ? saved_per_layer : 0ull)) : 0ull;
+        in.gpu0_fixed > (in.mtp ? mtp_saved : 0ull) ? (in.gpu0_fixed - (in.mtp ? mtp_saved : 0ull)) : 0ull;
     const uint64_t trunk_saved = kv_stream_mul_sat(saved_per_layer, in.n_sparse_trunk);
     const uint64_t new_mand    = in.total_mand_est > trunk_saved ? (in.total_mand_est - trunk_saved) : 0ull;
     const uint64_t fixed_sum   = kv_stream_add_sat(new_g0, in.sum_other_ws);
@@ -878,21 +890,36 @@ inline kv_stream_plan_result plan_kv_streaming(const kv_stream_plan_input & in) 
     const uint64_t kv_full_i_b     = kv_stream_idx_buf_bytes(in.n_ctx, in.d_idx, in.kv_mode, in.kv_auto);
     const uint64_t kv_full_layer_b = kv_stream_full_layer_bytes(in);
 
-    auto kv_vram_per_layer = [&](int64_t R, bool idx_host) -> uint64_t {
+    auto kv_vram_per_layer = [&](int64_t R, bool idx_host, bool mtp = false) -> uint64_t {
+        if (!mtp && in.kv_cfg.extended()) {
+            const auto b = in.kv_cfg.bytes(R, in.ring_rows);
+            return kv_stream_mul_sat(b.total() - b.index + (idx_host ? 0 : kv_full_i_b), in.n_seq_max);
+        }
         const uint64_t k_b = kv_stream_buf_bytes(R, in.d_k, in.kv_mode, in.kv_auto, in.kv_switch);
         const uint64_t v_b = kv_stream_buf_bytes(R, in.d_v, in.kv_mode, in.kv_auto, in.kv_switch);
         const uint64_t i_b = idx_host ? 0ull : kv_full_i_b;
         return kv_stream_mul_sat(kv_stream_add_sat(kv_stream_add_sat(k_b, v_b), i_b),
                                  static_cast<uint64_t>(in.n_seq_max));
     };
-    auto kv_ram_per_layer = [&](bool idx_host) -> uint64_t {
+    auto kv_ram_total = [&](bool idx_host) -> uint64_t {
         const uint64_t i_b = idx_host ? kv_full_i_b : 0ull;
-        return kv_stream_mul_sat(kv_stream_add_sat(kv_stream_add_sat(kv_full_k_b, kv_full_v_b), i_b),
-                                 static_cast<uint64_t>(in.n_seq_max));
+        const uint64_t plain = kv_stream_add_sat(kv_stream_add_sat(kv_full_k_b, kv_full_v_b), i_b);
+        uint64_t trunk = plain;
+        if (in.kv_cfg.packed()) {
+            const auto b = in.kv_cfg.bytes(in.n_ctx, 0);
+            trunk = b.k + b.v + i_b;
+        }
+        return kv_stream_mul_sat(kv_stream_add_sat(kv_stream_mul_sat(trunk, in.n_sparse_trunk),
+                                                  in.mtp ? plain : 0), in.n_seq_max);
     };
+    const auto mtp_full = kv_stream_full_layer_bytes(in, true);
+    int64_t requested = in.kv_resident_req;
+    if (in.kv_cfg.packed() && requested > 0 && requested < in.n_ctx) {
+        requested = (requested + 127) / 128 * 128;
+    }
 
     // Preflight full-KV resident placement with actual mixed planner / per-device budgets & split.
-    const kv_stream_preflight_state resident_pf   = detail::preflight_kv_placement(in, kv_full_layer_b, 0ull);
+    const kv_stream_preflight_state resident_pf   = detail::preflight_kv_placement(in, kv_full_layer_b, 0ull, mtp_full);
     const bool                      mand_overflow = !resident_pf.fits;
     out.full_kv_fits                              = resident_pf.fits;
 
@@ -906,18 +933,20 @@ inline kv_stream_plan_result plan_kv_streaming(const kv_stream_plan_input & in) 
         out.idx_host           = idx_host;
         out.suggest_off_hint   = hint && out.full_kv_fits;
         out.reason             = reason;
-        out.saved_vram_bytes   = kv_stream_mul_sat(saved_l, n_kv_layers);
-        out.ram_bytes          = kv_stream_mul_sat(kv_ram_per_layer(idx_host), n_kv_layers);
+        const uint64_t mtp_new = kv_vram_per_layer(R, idx_host, true);
+        out.saved_vram_bytes = kv_stream_add_sat(kv_stream_mul_sat(saved_l, in.n_sparse_trunk),
+                                                 in.mtp && mtp_full > mtp_new ? mtp_full - mtp_new : 0);
+        out.ram_bytes          = kv_ram_total(idx_host);
     };
 
     if (in.kv_stream_req == 1) {
-        const int64_t R = in.kv_resident_req > 0 ? in.kv_resident_req : 32768;
+        const int64_t R = requested > 0 ? requested : 32768;
         if (in.n_ctx > R) {
-            bool idx_host = false;
-            if (mand_overflow) {
+            bool idx_host = in.force_idx_host;
+            if (mand_overflow && !idx_host) {
                 const uint64_t new_l_vram = kv_vram_per_layer(R, false);
                 const uint64_t saved_l    = kv_full_layer_b > new_l_vram ? (kv_full_layer_b - new_l_vram) : 0ull;
-                const auto     cand_pf    = detail::preflight_kv_placement(in, new_l_vram, saved_l);
+                const auto     cand_pf    = detail::preflight_kv_placement(in, new_l_vram, saved_l, kv_vram_per_layer(R, false, true));
                 if (!cand_pf.fits) {
                     idx_host = true;
                 }
@@ -930,9 +959,9 @@ inline kv_stream_plan_result plan_kv_streaming(const kv_stream_plan_input & in) 
     // Auto mode (never auto-enable on unified-memory APUs where VRAM and RAM are the same pool).
     if (in.kv_stream_req < 0 && !in.all_integrated) {
         std::vector<int64_t> cands;
-        if (in.kv_resident_req > 0) {
-            if (in.n_ctx > in.kv_resident_req) {
-                cands.push_back(in.kv_resident_req);
+        if (requested > 0) {
+            if (in.n_ctx > requested) {
+                cands.push_back(requested);
             }
         } else {
             for (int64_t r : {32768LL, 16384LL, 8192LL, 4096LL}) {
@@ -950,14 +979,14 @@ inline kv_stream_plan_result plan_kv_streaming(const kv_stream_plan_input & in) 
             // using the exact same per-card placement preflight before any expert-gain threshold.
             for (int ih = 0; ih < 2; ++ih) {
                 const bool     idx_h    = (ih == 1);
-                const uint64_t ram_need = kv_stream_mul_sat(kv_ram_per_layer(idx_h), n_kv_layers);
+                const uint64_t ram_need = kv_ram_total(idx_h);
                 if (ram_need > in.host_kv_cap) {
                     continue;
                 }
                 for (int64_t R : cands) {
                     const uint64_t new_l   = kv_vram_per_layer(R, idx_h);
                     const uint64_t saved_l = kv_full_layer_b > new_l ? (kv_full_layer_b - new_l) : 0ull;
-                    const auto     cand_pf = detail::preflight_kv_placement(in, new_l, saved_l);
+                    const auto     cand_pf = detail::preflight_kv_placement(in, new_l, saved_l, kv_vram_per_layer(R, idx_h, true));
                     if (cand_pf.fits) {
                         fill_enable(R, idx_h, "auto-fit", false);
                         return out;
@@ -976,16 +1005,16 @@ inline kv_stream_plan_result plan_kv_streaming(const kv_stream_plan_input & in) 
                 kv_stream_mul_sat(kv_stream_mul_sat(kv_full_i_b, static_cast<uint64_t>(in.n_seq_max)), n_kv_layers);
             bool idx_h =
                 (idx_tot >= (512ull << 20)) && (resident_pf.uncapped_free_exp < kv_stream_mul_sat(idx_tot, 3ull));
-            if (idx_h && kv_stream_mul_sat(kv_ram_per_layer(true), n_kv_layers) > in.host_kv_cap) {
+            if (idx_h && kv_ram_total(true) > in.host_kv_cap) {
                 idx_h = false;
             }
-            const uint64_t ram_need = kv_stream_mul_sat(kv_ram_per_layer(idx_h), n_kv_layers);
+            const uint64_t ram_need = kv_ram_total(idx_h);
             if (ram_need > in.host_kv_cap) {
                 return out;
             }
             const uint64_t new_l   = kv_vram_per_layer(R, idx_h);
             const uint64_t saved_l = kv_full_layer_b > new_l ? (kv_full_layer_b - new_l) : 0ull;
-            const auto     cand_pf = detail::preflight_kv_placement(in, new_l, saved_l);
+            const auto     cand_pf = detail::preflight_kv_placement(in, new_l, saved_l, kv_vram_per_layer(R, idx_h, true));
             if (!cand_pf.fits) {
                 return out;
             }

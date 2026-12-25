@@ -53,7 +53,7 @@ _ds4 = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_ds4)
 
 # ggml type -> (name, values a block, bytes a block): the types a Hy4-flash GGUF holds and the engine reads
-TYPES = {0: ("F32", 1, 4), 1: ("F16", 1, 2), 30: ("BF16", 1, 2), 8: ("Q8_0", 32, 34), 43: ("F8_E4M3", 1, 1),
+TYPES = {0: ("F32", 1, 4), 1: ("F16", 1, 2), 2: ("Q4_0", 32, 18), 30: ("BF16", 1, 2), 8: ("Q8_0", 32, 34), 43: ("F8_E4M3", 1, 1),
          10: ("Q2_K", 256, 84), 11: ("Q3_K", 256, 110), 12: ("Q4_K", 256, 144), 13: ("Q5_K", 256, 176),
          14: ("Q6_K", 256, 210), 16: ("IQ2_XXS", 256, 66), 17: ("IQ2_XS", 256, 74), 18: ("IQ3_XXS", 256, 98),
          19: ("IQ1_S", 256, 50), 20: ("IQ4_NL", 32, 18), 21: ("IQ3_S", 256, 110), 22: ("IQ2_S", 256, 82),
@@ -199,9 +199,9 @@ def geometry(kv: dict) -> dict:
 
 
 def engram_scales(model: pathlib.Path, rows: int):
-    """The Engram table's row scales beside the set (a table of per-row scaled codes: <name>.engram-scales.bf16, one
-    BF16 a row) - its name, or None.  A file of another size is not this table's: refused."""
-    found = sorted(model.glob("*.engram-scales.bf16"))
+    """The Engram table's row scales beside the set (a table of per-row scaled codes: <name>.engram-scales.bf16 or
+    <name>-engram-scales.bf16, one BF16 a row) - its name, or None.  A file of another size is not this table's: refused."""
+    found = sorted(set(model.glob("*.engram-scales.bf16")) | set(model.glob("*-engram-scales.bf16")))
     if not found:
         return None
     if len(found) > 1 or found[0].stat().st_size != rows * 2:
@@ -237,8 +237,8 @@ def engram_bytes(kv: dict, tensors: dict, vocab: int) -> tuple:
     if "per_layer_token_embd.weight" not in tensors:
         raise SystemExit("engram: the GGUF names Engram layers but has no per_layer_token_embd table")
     typ, dims = tensors["per_layer_token_embd.weight"][:2]
-    if TYPES[typ][0] != "F8_E4M3" or dims[0] != hd:
-        raise SystemExit("engram: the table is %s %s, maya-hy4 reads F8_E4M3 rows of %d" % (TYPES[typ][0], dims, hd))
+    if TYPES[typ][0] not in ("F8_E4M3", "BF16") or dims[0] != hd:
+        raise SystemExit("engram: the table is %s %s, maya-hy4 reads F8_E4M3 or BF16 rows of %d" % (TYPES[typ][0], dims, hd))
     rows = dims[1]
     for c in range(nm * cols):
         if primes[c] < 2 or offs[c] + primes[c] > rows:
@@ -368,10 +368,13 @@ def drafter_geometry(d: Gguf, geo: dict) -> dict:
     for il in targets:
         if not 0 <= il < geo["n_layer"] or geo["swa"][il] or not geo["indexer"][il]:
             raise SystemExit("%s: its target layer %d is no indexed layer of this model" % (name, il))
-    if kv.get(a + "mtp_fusion", "slot0") != "slot0" or not kv.get(a + "hidden_correction", True):
-        raise SystemExit("%s: mtp_fusion %r / hidden_correction %r - maya-hy4 runs the slot0 fusion with the hidden "
-                         "correction" % (name, kv.get(a + "mtp_fusion"), kv.get(a + "hidden_correction")))
-    E, km, vm = geo["n_embd"], geo["k_mla"], geo["v_mla"]
+    fusion = str(kv.get(a + "mtp_fusion", "slot0"))
+    hc = bool(kv.get(a + "hidden_correction", not kv.get(a + "logit_correction", False)))
+    lc = bool(kv.get(a + "logit_correction", False))
+    if fusion not in ("slot0", "fuse012") or (hc == lc):
+        raise SystemExit("%s: mtp_fusion %r / hidden_correction %r / logit_correction %r - maya-hy4 runs slot0 or "
+                         "fuse012 with either hidden_correction or logit_correction" % (name, fusion, hc, lc))
+    E, km, vm, V = geo["n_embd"], geo["k_mla"], geo["v_mla"], geo["n_vocab"]
     nope = km - geo["rope_dim"]
     ff = None
     for i in range(n):
@@ -390,15 +393,61 @@ def drafter_geometry(d: Gguf, geo: dict) -> dict:
         if up is None or list(up[1])[:1] != [E] or (ff is not None and up[1][1] != ff):
             raise SystemExit("%s: %smlp.up_proj.weight is %s" % (name, p, list(up[1]) if up else "missing"))
         ff = int(up[1][1])
-    for tn in ("mtp_fusion.eh_proj.weight", "mtp_fusion.gate", "final_norm.weight", "hidden_correction.gate_proj.weight",
-               "hidden_correction.down_proj.weight"):
+    req = ["mtp_fusion.eh_proj.weight", "mtp_fusion.gate", "final_norm.weight"]
+    if fusion == "fuse012":
+        req += ["mtp_fusion.gate1", "mtp_fusion.gate2"]
+    if hc:
+        req += ["hidden_correction.gate_proj.weight", "hidden_correction.down_proj.weight"]
+    else:
+        req += ["logit_correction.hidden_norm.weight", "logit_correction.embed_norm.weight",
+                "logit_correction.gate_proj.weight", "logit_correction.up_proj.weight",
+                "logit_correction.down_proj.weight", "logit_correction.out_proj.weight"]
+    for tn in req:
         if DFLY_PREFIX + tn not in t:
             raise SystemExit("%s: lacks %s%s" % (name, DFLY_PREFIX, tn))
     mask = int(kv.get(a + "mask_token_id", -1))
-    if not 0 <= mask < geo["n_vocab"] or heads < 1 or ff % 256:
+    tokens = int(kv.get(a + "num_speculative_tokens", 5))
+    if not 0 <= mask < V or heads < 1 or ff % 256 or tokens < 1:
         raise SystemExit("%s: mask token %d, %d heads, an FFN of %d - not a drafter maya-hy4 runs" % (name, mask, heads, ff))
-    return {"dfly_layers": n, "dfly_heads": heads, "dfly_ff": ff, "dfly_targets": targets, "dfly_mask": mask,
-            "dfly_tokens": int(kv.get(a + "num_speculative_tokens", 5))}
+    out = {"dfly_layers": n, "dfly_heads": heads, "dfly_ff": ff, "dfly_targets": targets, "dfly_mask": mask,
+           "dfly_tokens": tokens}
+    if fusion != "slot0":
+        out["dfly_fusion"] = fusion
+    lc_rank = 0
+    if lc:
+        dn = t[DFLY_PREFIX + "logit_correction.down_proj.weight"][1]
+        op = t[DFLY_PREFIX + "logit_correction.out_proj.weight"][1]
+        lc_rank = int(dn[1])
+        if list(op) != [lc_rank, V] or lc_rank < 32 or lc_rank % 32:
+            raise SystemExit("%s: logit_correction.out_proj.weight is %s ([%d, %d] expected)" % (name, list(op), lc_rank, V))
+        out["dfly_lc"] = 1
+        out["dfly_lc_rank"] = lc_rank
+        ss = t.get(DFLY_PREFIX + "logit_correction.slot_scale")
+        if ss is not None:
+            nslots = int(ss[1][0])
+            if nslots < tokens:
+                raise SystemExit("%s: logit_correction.slot_scale has %d slots for %d tokens" % (name, nslots, tokens))
+            out["dfly_lc_slots"] = nslots
+    if bool(kv.get(a + "sample_from_anchor", False)):
+        out["dfly_sample_from_anchor"] = 1
+    if bool(kv.get(a + "has_own_lm_head", False)):
+        lh = t.get(DFLY_PREFIX + "lm_head.weight")
+        if lh is None or list(lh[1]) != [E, V]:
+            raise SystemExit("%s: lm_head.weight is %s ([%d, %d] expected)" %
+                             (name, list(lh[1]) if lh else "missing", E, V))
+        out["dfly_own_lm_head"] = 1
+    if bool(kv.get(a + "confidence_head", False)):
+        cw = t.get(DFLY_PREFIX + "confidence_head.proj.weight")
+        cb = t.get(DFLY_PREFIX + "confidence_head.proj.bias")
+        c_lc = bool(kv.get(a + "confidence_head_with_lc", False))
+        want_in = E + (lc_rank if (c_lc and lc) else 0)
+        if cw is None or cb is None or int(cw[1][0]) != want_in or int(cb[1][0]) != 1:
+            raise SystemExit("%s: confidence_head.proj is %s / %s ([%d, 1] / [1] expected)" %
+                             (name, list(cw[1]) if cw else "missing", list(cb[1]) if cb else "missing", want_in))
+        out["dfly_conf_head"] = 1
+        if c_lc:
+            out["dfly_conf_with_lc"] = 1
+    return out
 
 
 # the keys a trunk and its MTP block must agree on (the block's matrices have the trunk's shapes), and the per-block ones

@@ -374,11 +374,14 @@ function Tiers({t, eng, hw, gpuMap}) {
   const hy4 = !!(eng && eng.engine_kind === "hy4");
   const q4Gpu = !!(eng && eng.engine_kind === "qwen4moe" && !qwen4moeOnCpu(eng) && +eng.experts > 0 &&
                    (eng.vram_slots != null || eng.expert_slots != null || eng.ram_slots != null));
-  // (Hy4-Flash and GPU Qwen4: where their experts live is known at the start from INFO - shown from the start, before
-  //  an answer's readings; the others' from their STAT lines)
-  if (!(t && t.now) && !(hy4 && +eng.experts > 0) && !q4Gpu) return null;
+  // (NemoChonk: its INFO line has the experts' homes too (expert_slots, ram_slots) - shown before the first answer)
+  const ncGpu = !!(eng && eng.engine_kind === "nemochonk" && !nemochonkOnCpu(eng) && +eng.experts > 0 &&
+                   (eng.expert_slots != null || eng.ram_slots != null));
+  // (Hy4-Flash, GPU Qwen4 and GPU NemoChonk: where their experts live is known at the start from INFO - shown from the
+  //  start, before an answer's readings; the others' from their STAT lines)
+  if (!(t && t.now) && !(hy4 && +eng.experts > 0) && !q4Gpu && !ncGpu) return null;
   // (STAT lines with no expert tiers - an engine's drafting figures alone: nothing to show here)
-  if (!hy4 && !q4Gpu && t.now.vram_used == null && t.now.ram_used == null) return null;
+  if (!hy4 && !q4Gpu && !ncGpu && t.now.vram_used == null && t.now.ram_used == null) return null;
   const ds4 = !!(eng && eng.engine_kind === "ds4");
   const set = tierSet(eng);
   const n = (t && t.now) || {}, h = (t && t.history) || {};
@@ -414,7 +417,7 @@ function Tiers({t, eng, hw, gpuMap}) {
   const pc = (x) => (100 * x) / total;
   return html`<section class=${`card${stale ? " is-stale" : ""}`} aria-label="Where the experts live">
     <div class="card__head"><span class="card__title">${helper ? "Primary cache and RAM backing" : "Where the experts live"}</span>
-      <span class="card__sub">${age == null ? ((hy4 || q4Gpu) ? `${fmt(total)} routed experts · no answer yet` : "")
+      <span class="card__sub">${age == null ? ((hy4 || q4Gpu || ncGpu) ? `${fmt(total)} routed experts · no answer yet` : "")
         : stale ? `last reading ${ago(age)} ago, from the last answer` : `live · ${fmt(total)} routed experts`}</span></div>
     <div class="tierbar" role="img" aria-label=${hy4 ? `${fmt(pc(vu), 0)}% of the experts in VRAM, ${fmt(pc(ru), 0)}% in RAM, computed on the CPU`
       : `${fmt(pc(vu), 0)}% of the experts in ${vramLabel}, ${fmt(pc(ru), 0)}% in ${ramLabel}, ${fmt(pc(disk), 0)}% on the SSD only`}>

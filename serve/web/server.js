@@ -137,10 +137,13 @@ export function tierShares(n, eng = {}) {
     return {vu, ru: total - vu, total, disk: 0, vramGb: null, ramGb: null, diskGb: null};
   }
   const ds4 = eng.engine_kind === "ds4";
-  // Qwen4 GPU placement comes from INFO until the corresponding STAT counts arrive.
+  // Qwen4 and NemoChonk GPU placement comes from INFO until the corresponding STAT counts arrive.
   const q4Gpu = eng.engine_kind === "qwen4moe" && !qwen4moeOnCpu(eng);
-  const q4VramInit = q4Gpu && n.vram_used == null;
-  const q4RamInit = q4Gpu && n.ram_used == null;
+  const ncGpu = eng.engine_kind === "nemochonk" && !nemochonkOnCpu(eng) && +eng.experts > 0 &&
+                (eng.expert_slots != null || eng.ram_slots != null);
+  const infoInit = q4Gpu || ncGpu;
+  const q4VramInit = infoInit && n.vram_used == null;
+  const q4RamInit = infoInit && n.ram_used == null;
   const vu = q4VramInit ? (+(eng.vram_slots ?? eng.expert_slots) || 0) : (n.vram_used || 0);
   const ru = q4RamInit ? (+eng.ram_slots || 0) : (n.ram_used || 0);
   const total = (ds4 ? vu + (n.cpu_n != null ? n.cpu_n : +eng.cpu_experts || 0) : eng.experts) || Math.max(1, vu + ru);
@@ -228,6 +231,8 @@ export function ctxEstimate(n) {
   if (!c.kv_gb || !c.kv_ctx) {
     const eng = S.metrics?.engine;
     if (eng?.engine_kind !== "nemochonk" || !c.context) return null;
+    // Packed caches and rolling tails need the engine's measured allocation.
+    if (!nemochonkOnCpu(eng) && !["auto", "f16", "q8"].includes(eng.kv)) return null;
     const gb = (size) => nemochonkLiveKv(eng, size) * size / 2 ** 30;
     return {gb: gb(n), delta: gb(n) - gb(c.context), vram: nemochonkOnCpu(eng) ? null : +c.vram_gb || null};
   }

@@ -737,7 +737,8 @@ bool supported(int gu, int down) {
 }
 
 bool shape_ok(int n_embd, int n_ff) {
-    return (n_embd == 4096 && n_ff == 2048) || (n_embd == 5120 && n_ff == 2304) || (n_embd == 6144 && n_ff == 2048);
+    return (n_embd == 4096 && n_ff == 2048) || (n_embd == 5120 && n_ff == 2304) || (n_embd == 6144 && n_ff == 2048) ||
+           (n_embd == 1536 && n_ff == 1536);   // (Hy4-Flash's experts)
 }
 
 size_t act_bytes(int64_t rows, int64_t cols) { return (size_t) rows * (size_t) (cols / 64) * AB; }
@@ -764,6 +765,7 @@ void run_experts(const uint8_t* wbase, size_t stride, const Geometry& geo, int n
     if (!ntiles) return;
     const bool ds4 = geo.n_embd == 5120 && geo.n_ff == 2304;   // (DeepSeek-V4.1's experts; else GLM's 4096 / 2048)
     const bool g61 = geo.n_embd == 6144 && geo.n_ff == 2048;   // (GLM-5.3's experts: a linked helper's prompt rows)
+    const bool h15 = geo.n_embd == 1536 && geo.n_ff == 1536;   // (Hy4-Flash's experts)
     // blocks a multiprocessor, measured (hip_prefill_fused_bench): GLM's shape on gfx1151 3 for every pair (Radeon
     // 8060S, 9K-token layer, IQ2_XXS/IQ3_XXS: 184 -> 155 ms; 4 and 5 are slower, 6 between them); elsewhere 3 for
     // IQ2_S / IQ2_XS, else 4 - DeepSeek's shape on every GPU as well (a Radeon 8060S, hip_prefill_fused_bench ds4 at
@@ -771,14 +773,18 @@ void run_experts(const uint8_t* wbase, size_t stride, const Geometry& geo, int n
     const bool halo3 = d.halo && !ds4;
     const int gu_blocks = halo3 || geo.gu_type == T_IQ2_S || geo.gu_type == T_IQ2_XS ? 3 : 4;
     const int dn_blocks = halo3 || geo.d_type == T_IQ2_S ? 3 : 4;
-    const unsigned grid_gu = (unsigned) std::min(ntiles * 32, sms * gu_blocks);
-    const unsigned grid_dn = (unsigned) std::min(ntiles * 32, sms * dn_blocks);
+    // (MAYA_FUSED_GU_BLOCKS / MAYA_FUSED_DN_BLOCKS: blocks a multiprocessor in place of the measured defaults)
+    static const int gu_env = std::getenv("MAYA_FUSED_GU_BLOCKS") ? std::atoi(std::getenv("MAYA_FUSED_GU_BLOCKS")) : 0;
+    static const int dn_env = std::getenv("MAYA_FUSED_DN_BLOCKS") ? std::atoi(std::getenv("MAYA_FUSED_DN_BLOCKS")) : 0;
+    const unsigned grid_gu = (unsigned) std::min(ntiles * 32, sms * (gu_env > 0 ? gu_env : gu_blocks));
+    const unsigned grid_dn = (unsigned) std::min(ntiles * 32, sms * (dn_env > 0 ? dn_env : dn_blocks));
     const auto s = (cudaStream_t) stream;
-    if (!ds4 && !g61 && ((geo.n_embd != 0 && geo.n_embd != 4096) || (geo.n_ff != 0 && geo.n_ff != 2048))) std::abort();
+    if (!ds4 && !g61 && !h15 && ((geo.n_embd != 0 && geo.n_embd != 4096) || (geo.n_ff != 0 && geo.n_ff != 2048))) std::abort();
     auto* tiles = (int2*) tile_scratch;
     make_tiles_kernel<<<1, 256, 0, s>>>(bounds, ne, tiles);
 #define GU(T) (ds4 ? native_kernel<T, true, true, NW_LB, 5120, 2304><<<grid_gu, 256, 0, s>>>(wbase, stride, ntiles, tiles, bounds, geo, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr) \
                  : g61 ? native_kernel<T, true, true, NW_LB, 6144, 2048><<<grid_gu, 256, 0, s>>>(wbase, stride, ntiles, tiles, bounds, geo, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr) \
+                 : h15 ? native_kernel<T, true, true, NW_LB, 1536, 1536><<<grid_gu, 256, 0, s>>>(wbase, stride, ntiles, tiles, bounds, geo, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr) \
                  : native_kernel<T, true, true, NW_LB><<<grid_gu, 256, 0, s>>>(wbase, stride, ntiles, tiles, bounds, geo, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr))
     if (gu) switch (geo.gu_type) {
         case T_IQ2_XXS: GU(T_IQ2_XXS); break;
@@ -793,6 +799,7 @@ void run_experts(const uint8_t* wbase, size_t stride, const Geometry& geo, int n
 #undef GU
 #define DN(T) (ds4 ? native_kernel<T, false, true, NW_LB, 5120, 2304><<<grid_dn, 256, 0, s>>>(wbase, stride, ntiles, tiles, bounds, geo, (const uint8_t*) ha, src, nullptr, out) \
                  : g61 ? native_kernel<T, false, true, NW_LB, 6144, 2048><<<grid_dn, 256, 0, s>>>(wbase, stride, ntiles, tiles, bounds, geo, (const uint8_t*) ha, src, nullptr, out) \
+                 : h15 ? native_kernel<T, false, true, NW_LB, 1536, 1536><<<grid_dn, 256, 0, s>>>(wbase, stride, ntiles, tiles, bounds, geo, (const uint8_t*) ha, src, nullptr, out) \
                  : native_kernel<T, false, true, NW_LB><<<grid_dn, 256, 0, s>>>(wbase, stride, ntiles, tiles, bounds, geo, (const uint8_t*) ha, src, nullptr, out))
     if (!dn) {}
     else if (geo.d_type == T_Q2_0) { DN(T_Q2_0); }

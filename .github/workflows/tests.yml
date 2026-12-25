@@ -124,6 +124,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/ds4_lane_quant_test.cpp -o "$RUNNER_TEMP/ds4_lane_quant_test"
           "$RUNNER_TEMP/ds4_lane_quant_test"
+      - name: DeepSeek tensor-core indexer key-row gate policy (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/ds4_index_tc_policy_test.cpp -o "$RUNNER_TEMP/ds4_index_tc_policy_test"
+          "$RUNNER_TEMP/ds4_index_tc_policy_test"
       - name: Speculative DraftPolicy context-band and lookup cost policy (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude src/spec/draft_policy_test.cpp src/spec/draft_policy.cpp -o "$RUNNER_TEMP/draft_policy_test"
@@ -216,6 +220,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_tp_hot_test.cpp -o "$RUNNER_TEMP/hy4_tp_hot_test"
           "$RUNNER_TEMP/hy4_tp_hot_test"
+      - name: DS4 MTP CUDA graph per-sequence slot policy (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Isrc/ds4 tests/ds4_mtp_graph_policy_test.cpp -o "$RUNNER_TEMP/ds4_mtp_graph_policy_test"
+          "$RUNNER_TEMP/ds4_mtp_graph_policy_test"
       - name: Server tests
         # run test modules in parallel across 4 workers with isolated TMPDIR/HOME and per-module timeout
         timeout-minutes: 14

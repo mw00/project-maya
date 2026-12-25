@@ -111,9 +111,9 @@ void Crew::wait() {
 namespace {
 constexpr size_t kTile = 1024;   // (values a pass of the parts: an accumulator in L1)
 const char* const kPerEnv = std::getenv("HY4_SUM_PER");
-const size_t kPerThread = kPerEnv ? (size_t) std::atol(kPerEnv) : (size_t) 2048;   // (values a thread takes at least:
+const size_t kPerThread = kPerEnv ? (size_t) std::atol(kPerEnv) : (size_t) 3072;   // (values a thread takes at least:
                                                                                     //  below it fewer threads join)
-constexpr double kSpinS = 0.005;      // (a helper spins this long after its last sum, then sleeps)
+constexpr double kSpinS = 0.025;      // (a helper spins this long after its last sum, staying warm across P2P windows)
 constexpr size_t kAddTeam = 65536;    // (add(): values from which the helpers join)
 }  // namespace
 
@@ -121,10 +121,11 @@ Summer::Summer(int helpers, const std::vector<int>& cpus) {
     for (int h = 1; h <= helpers; ++h)
         th_.emplace_back([this, h, cpus] {
             pin_to(cpus);
-            unsigned seen = 0;
+            uint64_t seen = 0;
             auto last = std::chrono::steady_clock::now();
             for (;;) {
-                const unsigned gg = gen_.load(std::memory_order_acquire);
+                const uint64_t ga = gen_act_.load(std::memory_order_acquire);
+                const uint64_t gg = ga >> 16;
                 if (quit_.load(std::memory_order_relaxed)) return;
                 if (gg == seen) {
                     if (std::chrono::duration<double>(std::chrono::steady_clock::now() - last).count() < kSpinS) {
@@ -132,20 +133,25 @@ Summer::Summer(int helpers, const std::vector<int>& cpus) {
                         //  PAUSE is ~140 cycles - longer than a token window's whole sum, which waits for the last helper)
                         for (int i = 0; i < 64; ++i) {
                             HY4_PAUSE();
-                            if (gen_.load(std::memory_order_acquire) != seen) break;
+                            if ((gen_act_.load(std::memory_order_acquire) >> 16) != seen) break;
                         }
                         continue;
                     }
-                    std::unique_lock<std::mutex> lk(mu_);
-                    cv_.wait_for(lk, std::chrono::milliseconds(50),
-                                 [&] { return quit_.load() || gen_.load() != seen; });
+                    sleeping_.fetch_add(1, std::memory_order_seq_cst);
+                    {
+                        std::unique_lock<std::mutex> lk(mu_);
+                        cv_.wait_for(lk, std::chrono::milliseconds(50),
+                                     [&] { return quit_.load() || (gen_act_.load() >> 16) != seen; });
+                    }
+                    sleeping_.fetch_sub(1, std::memory_order_relaxed);
                     continue;
                 }
                 seen = gg;
-                // (every helper takes part in every threaded sum - an empty range past n - so the job's fields are
-                //  only rewritten after each one has read them)
-                run(std::min(n_, per_ * (size_t) h), std::min(n_, per_ * (size_t) (h + 1)));
-                done_.fetch_add(1, std::memory_order_release);
+                const int act = (int) (ga & 0xffffu);
+                if (h < act) {
+                    run(std::min(n_, per_ * (size_t) h), std::min(n_, per_ * (size_t) (h + 1)));
+                    done_.fetch_add(1, std::memory_order_release);
+                }
                 last = std::chrono::steady_clock::now();
             }
         });
@@ -356,6 +362,184 @@ bool Summer::stream(float* dst, const float* parts, int n_parts, size_t stride, 
     if (t_last != nullptr) *t_last = t_last_;
     return !stop_.load(std::memory_order_relaxed);
 }
+#if HY4_X86
+__attribute__((target("avx2"))) void bf16_load_avx2(const uint16_t* src, float* dst, size_t m) {
+    size_t k = 0;
+    for (; k + 8 <= m; k += 8) {
+        const __m128i h = _mm_loadu_si128((const __m128i*) (src + k));
+        const __m256i u = _mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16);
+        _mm256_storeu_ps(dst + k, _mm256_castsi256_ps(u));
+    }
+    for (; k < m; ++k) {
+        const uint32_t u = (uint32_t) src[k] << 16;
+        std::memcpy(dst + k, &u, 4);
+    }
+}
+__attribute__((target("avx2"))) void bf16_add_avx2(const uint16_t* src, float* acc, size_t m) {
+    size_t k = 0;
+    for (; k + 8 <= m; k += 8) {
+        const __m128i h = _mm_loadu_si128((const __m128i*) (src + k));
+        const __m256 v = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16));
+        _mm256_storeu_ps(acc + k, _mm256_add_ps(_mm256_loadu_ps(acc + k), v));
+    }
+    for (; k < m; ++k) {
+        const uint32_t u = (uint32_t) src[k] << 16;
+        float v;
+        std::memcpy(&v, &u, 4);
+        acc[k] += v;
+    }
+}
+__attribute__((target("avx2"))) void bf16_store_avx2(const float* acc, uint16_t* dst, size_t m) {
+    const __m256i c7fff = _mm256_set1_epi32(0x7fff);
+    const __m256i c1 = _mm256_set1_epi32(1);
+    const __m256i mask = _mm256_set1_epi32(0xffff);
+    size_t k = 0;
+    for (; k + 8 <= m; k += 8) {
+        __m256i u = _mm256_castps_si256(_mm256_loadu_ps(acc + k));
+        __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(u, 16), c1);
+        u = _mm256_srli_epi32(_mm256_add_epi32(_mm256_add_epi32(u, c7fff), lsb), 16);
+        u = _mm256_and_si256(u, mask);
+        const __m128i lo = _mm256_castsi256_si128(u);
+        const __m128i hi = _mm256_extracti128_si256(u, 1);
+        _mm_storeu_si128((__m128i*) (dst + k), _mm_packus_epi32(lo, hi));
+    }
+    for (; k < m; ++k) {
+        uint32_t u;
+        std::memcpy(&u, acc + k, 4);
+        u += 0x7fffu + ((u >> 16) & 1u);
+        dst[k] = (uint16_t) (u >> 16);
+    }
+}
+__attribute__((target("avx2"))) void bf16_add_store_avx2(const uint16_t* src, const float* acc, uint16_t* dst,
+                                                         size_t m) {
+    const __m256i c7fff = _mm256_set1_epi32(0x7fff);
+    const __m256i c1 = _mm256_set1_epi32(1);
+    const __m256i mask = _mm256_set1_epi32(0xffff);
+    size_t k = 0;
+    for (; k + 8 <= m; k += 8) {
+        const __m128i h = _mm_loadu_si128((const __m128i*) (src + k));
+        const __m256 v = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16));
+        const __m256 s = _mm256_add_ps(_mm256_loadu_ps(acc + k), v);
+        __m256i u = _mm256_castps_si256(s);
+        __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(u, 16), c1);
+        u = _mm256_srli_epi32(_mm256_add_epi32(_mm256_add_epi32(u, c7fff), lsb), 16);
+        u = _mm256_and_si256(u, mask);
+        const __m128i lo = _mm256_castsi256_si128(u);
+        const __m128i hi = _mm256_extracti128_si256(u, 1);
+        _mm_storeu_si128((__m128i*) (dst + k), _mm_packus_epi32(lo, hi));
+    }
+    for (; k < m; ++k) {
+        const uint32_t us = (uint32_t) src[k] << 16;
+        float vs;
+        std::memcpy(&vs, &us, 4);
+        const float sum = acc[k] + vs;
+        uint32_t u;
+        std::memcpy(&u, &sum, 4);
+        u += 0x7fffu + ((u >> 16) & 1u);
+        dst[k] = (uint16_t) (u >> 16);
+    }
+}
+#endif
+void Summer::set_order(const std::vector<int>& ord) { order_ = ord; }
+void Summer::run_stream_bf16(size_t a0, size_t a1) const {
+    const size_t m = a1 > a0 ? a1 - a0 : 0;
+    if (m == 0) return;
+    static thread_local std::vector<float> accv;
+    if (accv.size() < m) accv.resize(m);
+    float* acc = accv.data();
+    uint16_t* dst = out16_ + a0;
+    const bool caller = a0 == 0;
+    const int total = n_parts_ + n_extra_;
+    const bool use_ord = (int) order_.size() == n_parts_;
+    for (int step = 0; step < total; ++step) {
+        const int j = (step < n_parts_ && use_ord) ? order_[(size_t) step] : step;
+        const volatile unsigned* f = flags_ + (size_t) j * fstride_;
+        for (long spin = 0; (int) (*f - v_) < 0; ++spin) {
+            HY4_PAUSE();
+            if ((spin & 0xfff) == 0xfff) {
+                if (stop_.load(std::memory_order_relaxed)) return;
+                if (caller && (spin & 0xffff) == 0xffff && (*stopf_)()) {
+                    stop_.store(true, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const bool is_last = (step == total - 1);
+        if (caller && is_last)
+            t_last_ = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        const uint16_t* pj = parts16_ + (size_t) j * stride_ + a0;
+        if (step == 0) {
+#if HY4_X86
+            if (g_f16c) { bf16_load_avx2(pj, acc, m); continue; }
+#endif
+            for (size_t k = 0; k < m; ++k) {
+                const uint32_t u = (uint32_t) pj[k] << 16;
+                std::memcpy(acc + k, &u, 4);
+            }
+        } else if (j < n_parts_) {
+#if HY4_X86
+            if (g_f16c) {
+                if (is_last) { bf16_add_store_avx2(pj, acc, dst, m); return; }
+                bf16_add_avx2(pj, acc, m);
+                continue;
+            }
+#endif
+            for (size_t k = 0; k < m; ++k) {
+                const uint32_t u = (uint32_t) pj[k] << 16;
+                float v;
+                std::memcpy(&v, &u, 4);
+                acc[k] += v;
+            }
+        } else if (a0 < n_short_) {
+            const size_t ms = std::min(m, n_short_ - a0);
+#if HY4_X86
+            if (g_f16c) {
+                if (is_last && ms == m) { bf16_add_store_avx2(pj, acc, dst, m); return; }
+                bf16_add_avx2(pj, acc, ms);
+                continue;
+            }
+#endif
+            for (size_t k = 0; k < ms; ++k) {
+                const uint32_t u = (uint32_t) pj[k] << 16;
+                float v;
+                std::memcpy(&v, &u, 4);
+                acc[k] += v;
+            }
+        }
+    }
+#if HY4_X86
+    if (g_f16c) { bf16_store_avx2(acc, dst, m); return; }
+#endif
+    for (size_t k = 0; k < m; ++k) {
+        uint32_t u;
+        std::memcpy(&u, acc + k, 4);
+        u += 0x7fffu + ((u >> 16) & 1u);
+        dst[k] = (uint16_t) (u >> 16);
+    }
+}
+bool Summer::stream_bf16(uint16_t* dst, const uint16_t* parts, int n_parts, size_t stride, size_t n, int n_extra,
+                         size_t n_short, const volatile unsigned* flags, size_t fstride, unsigned v,
+                         const std::function<bool()>& stop, double* t_last) {
+    mode_ = 5;
+    out16_ = dst;
+    parts16_ = parts;
+    n_parts_ = n_parts;
+    n_extra_ = n_extra;
+    n_short_ = std::min(n_short, n);
+    stride_ = stride;
+    n_ = n;
+    flags_ = flags;
+    fstride_ = fstride;
+    v_ = v;
+    stopf_ = &stop;
+    stop_.store(false, std::memory_order_relaxed);
+    t_last_ = 0.0;
+    go(n);
+    mode_ = 0;
+    if (t_last != nullptr) *t_last = t_last_;
+    return !stop_.load(std::memory_order_relaxed);
+}
 void Summer::run(size_t a0, size_t a1) const {
     if (mode_ == 3) {
         run16(a0, a1);
@@ -363,6 +547,10 @@ void Summer::run(size_t a0, size_t a1) const {
     }
     if (mode_ == 4) {
         run_stream(a0, a1);
+        return;
+    }
+    if (mode_ == 5) {
+        run_stream_bf16(a0, a1);
         return;
     }
     if (mode_ != 0) {   // (add(): dst = src, or dst += src)
@@ -419,20 +607,27 @@ void Summer::windows_solo(bool on) {
 }
 void Summer::go(size_t n) {
     const int threads = (int) th_.size() + 1;
-    if (th_.empty() || (mode_ == 4 && solo_) || (mode_ != 3 && n < 2 * kPerThread) || (mode_ == 3 && n < 4)) {   // (a token's few thousand values: the caller alone)
+    if (th_.empty() || ((mode_ == 4 || mode_ == 5) && solo_) || (mode_ != 3 && n < 2 * kPerThread) || (mode_ == 3 && n < 4)) {   // (a token's few thousand values: the caller alone)
         per_ = n;
         run(0, n);
         return;
     }
-    per_ = ((n + (size_t) threads - 1) / (size_t) threads + 15) / 16 * 16;
-    const unsigned d0 = done_.load(std::memory_order_relaxed);
-    {
-        std::lock_guard<std::mutex> lk(mu_);   // (no helper between its check and its sleep)
-        gen_.fetch_add(1, std::memory_order_release);
+    per_ = std::max(kPerThread, ((n + (size_t) threads - 1) / (size_t) threads + 15) / 16 * 16);
+    const int act = std::min(threads, (int) ((n + per_ - 1) / per_));
+    if (act <= 1) {
+        per_ = n;
+        run(0, n);
+        return;
     }
-    cv_.notify_all();
+    const unsigned d0 = done_.load(std::memory_order_relaxed);
+    const uint64_t next_g = (gen_act_.load(std::memory_order_relaxed) >> 16) + 1u;
+    gen_act_.store((next_g << 16) | (uint64_t) act, std::memory_order_seq_cst);
+    if (sleeping_.load(std::memory_order_seq_cst) > 0) {
+        { std::lock_guard<std::mutex> lk(mu_); }
+        cv_.notify_all();
+    }
     run(0, std::min(n, per_));
-    const unsigned want = d0 + (unsigned) th_.size();
+    const unsigned want = d0 + (unsigned) (act - 1);
     while ((int) (done_.load(std::memory_order_acquire) - want) < 0) HY4_PAUSE();
 }
 

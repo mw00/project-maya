@@ -40,6 +40,8 @@ __host__ __device__ constexpr size_t kv_row_bytes(int fmt, int d) {
 
 /// h[t][s][e] = BF16 rows[t][e] for each of the hc streams.
 void embed(const uint16_t* rows_bf16, int T, float* h, int dim, int hc, cudaStream_t s);
+/// h[t][s][e] = BF16 uniq_rows[tok_map[t]][e] for each of the hc streams (deduplicated prompt upload).
+void embed_indexed(const uint16_t* uniq_rows_bf16, const int* tok_map, int T, float* h, int dim, int hc, cudaStream_t s);
 
 /// The per-vector finish: n_vec vectors of len values at x + v * stride, each in order
 ///   norm  (w != null): x = x * rsqrt(mean(x^2) + eps) * w
@@ -279,8 +281,8 @@ struct KeyRows {
 bool index_score_rows(const float* q, const float* w, const KeyRows& k_rows, int heads, int hd, int T, int n,
                       const int* cand, int cand_stride, int blk, const Rows& lim, float* out, long long out_stride,
                       cudaStream_t s, int kfmt = kKvFp4p);
-/// whether index_score_rows serves this device now (the tensor cores' kernel off): false, its caller falls back
-bool index_rows_ok();
+/// whether index_score_rows serves this device for key-row span `n` (0 probes if batched rows can ever run): false, its caller falls back
+bool index_rows_ok(int n = 0);
 /// The top r.k[t] of vals[t][0, r.n[t]) (row t at vals + t * stride): their positions (with candidates
 /// cand[t][i / blk] * blk + i % blk) into out[t][0, k) - those above the k-th value, then of the values equal to it the
 /// first, each run in position order (the same every run).  r.k[t] >= r.n[t] takes them all.
