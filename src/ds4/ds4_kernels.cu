@@ -2335,7 +2335,7 @@ __global__ void __launch_bounds__(kThreads) index_score_sdot4_kernel(
             int32_t dot = 0;
 #pragma unroll
             for (int u = 0; u < 8; ++u) {
-#if defined(__gfx906__)
+#if defined(__gfx906__) || defined(__gfx1030__)
                 dot = __builtin_amdgcn_sdot4(qp[u], k_i32[u], dot, false);
 #else
                 const int32_t qa = qp[u], kb = k_i32[u];
@@ -8005,7 +8005,7 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
             cudaGetDevice(&dev);
             if (!(sdot4_checked.load(std::memory_order_relaxed) >> dev & 1u)) {
                 cudaDeviceProp p{};
-                if (cudaGetDeviceProperties(&p, dev) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx906", 6) == 0) {
+                if (cudaGetDeviceProperties(&p, dev) == cudaSuccess && (std::strncmp(p.gcnArchName, "gfx906", 6) == 0 || std::strncmp(p.gcnArchName, "gfx1030", 7) == 0)) {
                     sdot4_cap.fetch_or(1ull << dev);
                     std::fprintf(stderr, "ds4: GPU%d (%s) the indexer's scores on sdot4 int8 (DS4_INDEX_SDOT4=1)\n", dev,
                                  p.gcnArchName);
