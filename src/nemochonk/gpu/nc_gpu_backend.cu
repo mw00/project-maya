@@ -160,9 +160,22 @@ static std::unordered_map<void *, size_t> g_nc_host_reg;   // mmap'd + registere
 static bool nc_host_alloc_legacy() {
     static const bool legacy = [] {
         const char * e = std::getenv("MAYA_NC_HOST_ALLOC");
-        return !(e != nullptr && std::string(e) == "fast");   // opt-in: MAYA_NC_HOST_ALLOC=fast
+        const std::string v = (e != nullptr) ? e : "";
+        return !(v == "fast" || v == "nostall");   // opt-in: MAYA_NC_HOST_ALLOC=fast (or nostall)
     }();
     return legacy;
+}
+
+// MAYA_NC_HOST_ALLOC=nostall: as "fast", but the buffers are not marked MADV_HUGEPAGE. With the kernel's usual THP
+// setting (defrag "madvise") a marked region makes every first touch that finds no free huge page compact and
+// reclaim memory on the spot before it falls back to small pages. Unmarked, a touch takes a huge page when one is
+// free (THP "always") and a small page at once when none is: the same zeroed, pinned memory.
+static bool nc_host_alloc_nostall() {
+    static const bool on = [] {
+        const char * e = std::getenv("MAYA_NC_HOST_ALLOC");
+        return e != nullptr && std::string(e) == "nostall";
+    }();
+    return on;
 }
 
 // zeroed, pinned, device-mapped, portable host memory; touch_threads: first-touch threads (1 when the caller is
@@ -172,7 +185,7 @@ static cudaError_t nc_host_alloc_zeroed(void ** out, size_t bytes, unsigned int 
     if (!nc_host_alloc_legacy() && bytes >= ((size_t) 16 << 20)) {
         void * p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p != MAP_FAILED) {
-            (void) madvise(p, bytes, MADV_HUGEPAGE);
+            if (!nc_host_alloc_nostall()) { (void) madvise(p, bytes, MADV_HUGEPAGE); }
             const size_t   huge  = (size_t) 2 << 20;
             const unsigned nt    = std::max(1u, touch_threads);
             const size_t   chunk = ((bytes + nt - 1) / nt + huge - 1) & ~(huge - 1);
