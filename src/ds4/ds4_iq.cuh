@@ -180,6 +180,13 @@ bool mv_heads(const MvJob& b, int H, size_t w_stride, size_t xq_stride, size_t x
 void set_mv_rows(int on);
 /// (tests) whether mv_heads packs short rows on the current GPU now (set_mv_rows, else MAYA_IQ_MV_RW, else gfx1100)
 bool mv_rows_on();
+#if defined(MAYA_USE_SYCL)
+/// (tests) iq::mv()'s one-column Q6_K product in the vector API (src/platform/sycl_ds4_mv_q6k.cpp): 1 / 0 on / off
+/// for the calls after it, -1 back to MAYA_DS4_INTEL_MV_Q6K (default: on)
+void set_mv_q6k(int on);
+/// (tests) whether that product goes through the vector API's kernel now
+bool mv_q6k_on();
+#endif
 
 /// (tests) every value of n rows of k (rows row_bytes(type, k) apart, on the device) as the kernels decode them: sub =
 /// the token / window / light kernels' codes times their scales (d s q - m; IQ1_M through the persistent kernels'

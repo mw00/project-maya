@@ -40,6 +40,8 @@
 
 #include "maya/kernels/glm_fast.hpp"
 
+#include "sycl_q6k_frame.hpp"
+
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
 #include "ggml-common.h"
@@ -63,6 +65,8 @@ namespace {
 namespace esimd = sycl::ext::intel::esimd;
 using esimd::simd;
 using maya::kernels::glmf::MvJob;
+using q6k_frame::exact;
+using q6k_frame::words;
 
 constexpr int kQK = 256, kBlockBytes = sizeof(block_q6_K), kFrame = 256, kMaxIn = 1 << 24;
 constexpr size_t kRearrangedBlock = 512;   // a weight block's rearranged activation: 32 and 32 words, 32 and 32 scales
@@ -116,58 +120,6 @@ void rearrange_q6k(sycl::queue& q, const block_q8_1* x, int nb, const Rearranged
             }
         }
     });
-}
-
-// the block's words where its frame puts them: g0 is its first 128 bytes and g1 the next 84 (the high bits, the scales,
-// the block's scale), each read from the word it starts in and the one after when it starts half a word on
-template <int K>
-void words(simd<int, 32> f0, simd<int, 32> f1, bool half, simd<int, 32>& g0, simd<int, 32>& g1) {
-    simd<int, 32> a = 0, b = 0, c = 0, d = 0;
-    a.select<32 - K, 1>(0) = f0.select<32 - K, 1>(K);
-    c.select<22, 1>(0) = f1.select<22, 1>(K);
-    d.select<22, 1>(0) = f1.select<22, 1>(K + 1);
-    b.select<31 - K, 1>(0) = f0.select<31 - K, 1>(K + 1);
-    b.select<K + 1, 1>(31 - K) = f1.select<K + 1, 1>(0);
-    if constexpr (K > 0) a.select<K, 1>(32 - K) = f1.select<K, 1>(0);
-    if (half) {
-        const simd<unsigned, 32> ua = a.bit_cast_view<unsigned>(), ub = b.bit_cast_view<unsigned>();
-        const simd<unsigned, 32> uc = c.bit_cast_view<unsigned>(), ud = d.bit_cast_view<unsigned>();
-        simd<unsigned, 32> t0 = (ua >> 16) | (ub << 16), t1 = (uc >> 16) | (ud << 16);
-        g0 = t0.bit_cast_view<int>();
-        g1 = t1.bit_cast_view<int>();
-    } else {
-        g0 = a;
-        g1 = c;
-    }
-}
-
-// the frame read where its 256 bytes would pass the weights' end (the two last blocks of the last row): sixteen-byte
-// pieces from the frame's start to the block's last byte and not past it; the rest of the frame stays zero
-MAYA_ALWAYS_INLINE void exact(const uint8_t* frame, int r, simd<int, 32>& f0, simd<int, 32>& f1) {
-    f0 = 0;
-    f1 = 0;
-    const int pieces = (r + kBlockBytes) / 16, rest = (r + kBlockBytes) % 16;
-#pragma unroll
-    for (int m = 0; m < 15; ++m) {
-        auto& to = m < 8 ? f0 : f1;
-        if (m < pieces)
-            to.select<4, 1>(4 * (m & 7)) = esimd::block_load<int, 4>((const int*) (frame + 16 * m),
-                                                                   esimd::properties{esimd::alignment<16>});
-    }
-    simd<int, 4> last = 0;
-    const uint8_t* tail = frame + 16 * pieces;
-    int at = 0;
-    if (rest >= 8) {
-        last.select<2, 1>(0) = esimd::block_load<int, 2>((const int*) tail, esimd::properties{esimd::alignment<8>});
-        at = 8;
-    }
-    if (rest % 8 >= 4) {
-        last[at >> 2] = esimd::block_load<int, 1>((const int*) (tail + at), esimd::properties{esimd::alignment<4>})[0];
-        at += 4;
-    }
-    if (rest % 4 == 2)
-        last[at >> 2] = (int) esimd::block_load<short, 1>((const short*) (tail + at), esimd::properties{esimd::alignment<2>})[0];
-    if (rest > 0) f1.select<4, 1>(4 * (pieces & 7)) = last;
 }
 
 // a signed byte of a word, as the int the scale is

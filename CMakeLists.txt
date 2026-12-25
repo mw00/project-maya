@@ -336,11 +336,16 @@ if(MAYA_ENABLE_SYCL)
                                                        src/platform/sycl_glm_prompt_attn_xmx.cpp
                                                        src/platform/sycl_glm_mv_q4k.cpp
                                                        src/platform/sycl_glm_mv_q6k.cpp
+                                                       src/platform/sycl_ds4_mv_q6k.cpp
                                                        src/platform/sycl_glm_hc_wide.cpp
                                                        src/kernels/cuda/glm_v100_stub.cpp)
   # (the prompt attention's Intel form reads the latent rows as the engine's kernel does: the copy's glm_lat8.cuh)
   set_source_files_properties(src/platform/sycl_glm_prompt_attn.cpp PROPERTIES
                               INCLUDE_DIRECTORIES ${_glm_sycl_src}/src/kernels/cuda)
+  # (DeepSeek's Q6_K product in the vector API reads the launcher's job header, and its compatibility header for the
+  #  door's declaration)
+  set_source_files_properties(src/platform/sycl_ds4_mv_q6k.cpp PROPERTIES
+                              INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/src/ds4;${CMAKE_CURRENT_SOURCE_DIR}/include/maya/sycl_compat/ds4")
   target_link_libraries(glm_sycl_kernels PUBLIC glm_sycl_core maya_artifact)
   # (the prompt attention on the matrix units against its reference and its rate: built by name, as the engines are
   #  - tests/sycl_prompt_attn_parity.cpp needs a GPU)

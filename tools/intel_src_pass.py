@@ -353,8 +353,8 @@ LINE_PATCH = {
     ),
     "tests/ds4_gguf_test.cu": (   # (the PCIe lane's test: its fetch kernel polls host flags while it runs - the lane is
                                   #  off on Intel, and a running kernel there does not see the host's writes)
-        (3880, "test_lanes(s);", "std::printf(\"lanes: skip  (the PCIe lane is off on Intel)\\n\");"),
-        (3963, "test_lanes(s);", "std::printf(\"lanes: skip  (the PCIe lane is off on Intel)\\n\");"),
+        (4011, "test_lanes(s);", "std::printf(\"lanes: skip  (the PCIe lane is off on Intel)\\n\");"),
+        (4097, "test_lanes(s);", "std::printf(\"lanes: skip  (the PCIe lane is off on Intel)\\n\");"),
     ),
     "src/kernels/cuda/exl3.cu": (   # (AMD's empty register pins keeping dot4_acc_exact's order: Intel's build never
                                     #  reorders float sums - -fp-model=precise, no contraction - so nothing to pin)

@@ -4632,10 +4632,34 @@ bool set_down(const SetArgs& a, cudaStream_t s) {
     return true;
 }
 
+#if defined(MAYA_USE_SYCL)
+// the one-column Q6_K product through the vector API's kernel (src/platform/sycl_ds4_mv_q6k.cpp):
+// MAYA_DS4_INTEL_MV_Q6K, on unless it is 0
+std::atomic<int> g_mv_q6k{-1};
+
+bool mv_q6k_on() {
+    int m = g_mv_q6k.load(std::memory_order_relaxed);
+    if (m < 0) {
+        const char* e = std::getenv("MAYA_DS4_INTEL_MV_Q6K");
+        m = e != nullptr && e[0] == '0' ? 0 : 1;
+        g_mv_q6k.store(m, std::memory_order_relaxed);
+    }
+    return m != 0;
+}
+void set_mv_q6k(int on) { g_mv_q6k.store(on < 0 ? -1 : on ? 1 : 0, std::memory_order_relaxed); }
+#endif
+
 bool mv(const MvJob* jobs, int n, cudaStream_t s) {
     // the jobs by type, up to kMaxJobs a launch
     bool done[64] = {};
     if (n > 64) return false;
+#if defined(MAYA_USE_SYCL)
+    if (mv_q6k_on()) {   // the one-column Q6_K jobs in the vector API, the rest as before
+        bool taken[64] = {};
+        maya::sycl_compat::ds4::mv_q6k(jobs, n, taken, s);
+        for (int i = 0; i < n; ++i) done[i] = taken[i];
+    }
+#endif
     for (int i = 0; i < n; ++i)
         while (!done[i]) {
             const int t = jobs[i].type;
