@@ -58,6 +58,7 @@
 #include "ds4_q6k.cuh"
 #include "ds4_pool.hpp"
 #include "ds4_path_policy.hpp"
+#include "ds4_yoco_plan.hpp"
 #include "ds4_place.hpp"
 #include "ds4_prefill_stats.hpp"
 #include "ds4_prompt_mem.hpp"
@@ -1606,6 +1607,8 @@ struct WinPlan {
     int snap_t[kSnapN] = {}, snap_ix[kSnapN] = {};
     int eg_slot = -1;       // (a run of chunks, layer-major) the Engram rows' slot (-1: k % 2)
     bool eg_late = false;   // (DS4_EG_LATE) an Engram layer waits for its own table's rows (eg_layer_seq), not the chunk
+    bool src_put_skip = false; // (YOCO mid-chunk cut: first kv_only half defers remote src xfer_put to second half)
+    int src_put_lead = 0;      // (YOCO mid-chunk cut: second half ships [p0 - src_put_lead, p0 + T) in one xfer_put)
     unsigned vl = 0;        // (a window) bit t: token t is inside a picture's span (routed with the image bias)
     // (--parallel, Impl::step_multi) rows of nrow conversations instead of a window of one: row t is conversation
     // rseq[t]'s token at position rpos[t] (0: a window of the bound conversation from p0)
@@ -27472,17 +27475,20 @@ struct Model::Impl {
                     }
                 }
             }
-            if (l.kv_src && ng > 0) {
-                Finish fc;
-                fc.rd = g.rd;
-                fc.pos = (int) (g_first * R);
-                fc.pos_step = R;
-                fc.freqs = freqs;
-                fc.quant = 2;
-                fc.pdst = sr.ckv[(size_t) l.dev] + (size_t) g_first * ckv_rb();
-                fc.pdst_stride = (long long) ckv_rb();
-                finish(const_cast<float*>(latent), ng, HD, HD, fc, s);
-                if (mi == 0 && sr.remote) {   // the new rows for the other groups' readers (slot k % 2, once
+            if (l.kv_src) {
+                if (ng > 0) {
+                    Finish fc;
+                    fc.rd = g.rd;
+                    fc.pos = (int) (g_first * R);
+                    fc.pos_step = R;
+                    fc.freqs = freqs;
+                    fc.quant = 2;
+                    fc.pdst = sr.ckv[(size_t) l.dev] + (size_t) g_first * ckv_rb();
+                    fc.pdst_stride = (long long) ckv_rb();
+                    finish(const_cast<float*>(latent), ng, HD, HD, fc, s);
+                }
+                const YocoSrcPutRange put = yoco_src_put_range(p0, T, R, wp.src_put_skip, wp.src_put_lead);
+                if (mi == 0 && sr.remote && put.emit) {   // the new rows for the other groups' readers (slot k % 2, once
                     const int slot = wp.k % 2;  // they took the chunk before last's)
                     if (wp.k >= 2)
                         for (int r : sr.readers) {
@@ -27494,14 +27500,14 @@ struct Model::Impl {
                             wait_flags_dma(ap, 1, 32, wp.win - 2, s);
                         }
                     Xfer x;
-                    x.src[0] = fc.pdst;
+                    x.src[0] = sr.ckv[(size_t) l.dev] + (size_t) put.g_first * ckv_rb();
                     x.dst[0] = sr.stage(slot);
-                    x.bytes[0] = (size_t) ng * ckv_rb();
+                    x.bytes[0] = (size_t) put.ng * ckv_rb();
                     x.n = 1;
                     if (l.owns_k && srcs[(size_t) l.ik_src].ik[(size_t) l.dev] != nullptr) {
-                        x.src[1] = srcs[(size_t) l.ik_src].ik[(size_t) l.dev] + (size_t) g_first * ik_rb();
+                        x.src[1] = srcs[(size_t) l.ik_src].ik[(size_t) l.dev] + (size_t) put.g_first * ik_rb();
                         x.dst[1] = sr.stage(slot) + x_cap() * ckv_rb();
-                        x.bytes[1] = (size_t) ng * ik_rb();
+                        x.bytes[1] = (size_t) put.ng * ik_rb();
                         x.n = 2;
                     }
                     xfer_put(x, sr.flag(slot), wp.win, d.xcnt, s);
@@ -28786,6 +28792,8 @@ struct Model::Impl {
         if (il == run.yoco) {
             WinPlan w0 = wp;
             w0.snap_n = 0;
+            w0.src_put_skip = true;
+            w0.src_put_lead = 0;
             if (!layer_chunk(L0, mi, p0, r0, w0, S, err, true)) return false;
         }
         Chunk& c = *chunks[(size_t) member(L0, mi).dev];
@@ -28804,6 +28812,8 @@ struct Model::Impl {
         c.cand += (size_t) r0 * cand_stride();
         WinPlan w1 = wp;
         w1.snap_n = 0;
+        w1.src_put_skip = false;
+        w1.src_put_lead = (il == run.yoco) ? r0 : 0;
         for (int i = 0; i < wp.snap_n; ++i)
             if (wp.snap_t[i] >= r0) {
                 w1.snap_t[w1.snap_n] = wp.snap_t[i] - r0;
@@ -31883,8 +31893,7 @@ struct Model::Impl {
         int skip = std::min(n, n + after - keep);
         if (first_mark >= 0) skip = std::min(skip, first_mark - keep);
         // the cone (DS4_YOCO_CONE): layer il's first row, from yl on (empty: none to leave out).
-        // Enabled by default on multi-GPU YOCO prompts when the entire cone fits inside the last chunk
-        // (causally identical receptive field for the final sliding window; DS4_YOCO_CONE=0 disables).
+        // Opt-in via DS4_YOCO_CONE=1 (--fast-prefill on) on both single-GPU and multi-GPU YOCO prompts.
         static const int cone_env = [] {
             const char* v = std::getenv("DS4_YOCO_CONE");
             return v == nullptr ? -1 : (std::atoi(v) != 0 ? 1 : 0);
@@ -31895,8 +31904,8 @@ struct Model::Impl {
         }();
         bool any_flow = false;
         for (const auto& cp : chunks) any_flow = any_flow || (cp != nullptr && cp->flow);
-        const bool multi_cone_ok = (cone_env != 0) && yoco_mcut && !any_flow && !part_srv && !part_link() &&
-                                   groups.size() >= 2 && skip >= kYocoMin && keep <= chunk;
+        const bool multi_cone_ok = yoco_multi_cone_enabled(cone_env, yoco_mcut, any_flow, part_srv, part_link(),
+                                                           groups.size(), skip, kYocoMin, keep, chunk);
         std::vector<int> cone;
         if (yl > 0 && keep == (g.nl - yl) * (g.win - 1) + g.win &&
             ((cone_env == 1 && yoco_one_gpu()) || multi_cone_ok)) {
