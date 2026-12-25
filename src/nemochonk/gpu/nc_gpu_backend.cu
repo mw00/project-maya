@@ -20511,6 +20511,62 @@ __global__ void tp_online_draft_final_kernel(TpArgmaxPtrs p, const uint32_t * __
     }
 }
 
+// batched MTP chain (draft_batch): tp_online_draft_final_kernel for the n_rows chains of one depth. Row r's pick
+// (the head's top token over every GPU's shard, with its probability) goes to res_id[r] / res_p[r] for the host,
+// and to tok_out[r] (GPU 0's token buffer) for the next depth's embedding: no host round trip between the depths.
+// A row that is not finite gives res_id -1 (the host ends its chain there) and token 0, so that a next depth that
+// is already launched still embeds a token.
+__global__ void tp_online_draft_rows_final_kernel(TpArgmaxPtrs p, const uint32_t * __restrict__ d_seq, uint32_t seq_off,
+                                                  int n_rows, int32_t * __restrict__ tok_out,
+                                                  int32_t * __restrict__ res_id, float * __restrict__ res_p) {
+    if (threadIdx.x == 0u) {
+        const uint32_t s = (*d_seq) + seq_off;
+        for (int g = 0; g < p.n_devs; ++g) {
+            nc_wait_flag(const_cast<const uint32_t *>(reinterpret_cast<const volatile uint32_t *>(p.flags[g])), s);
+        }
+        __threadfence_system();
+        for (int r = 0; r < n_rows; ++r) {
+            float       bv = -3.402823466e+38f;
+            int32_t     bi = 0x7fffffff;
+            nc_sumexp_t bs = (nc_sumexp_t) 0;
+            for (int g = 0; g < p.n_devs; ++g) {
+                const float       rv = p.vals[g][r];
+                const int32_t     ri = p.ids[g][r];
+                const nc_sumexp_t rs = p.sums[g][r];
+                if (ri != 0x7fffffff) {
+                    if (bi == 0x7fffffff) {
+                        bv = rv; bi = ri; bs = rs;
+                    } else if (rv > bv) {
+#if defined(MAYA_USE_SYCL)
+                        bs = bs * expf(bv - rv) + rs;
+#else
+                        bs = bs * exp((double) (bv - rv)) + rs;
+#endif
+                        bv = rv; bi = ri;
+                    } else {
+                        if (rv == bv && ri < bi) { bi = ri; }
+#if defined(MAYA_USE_SYCL)
+                        bs += rs * expf(rv - bv);
+#else
+                        bs += rs * exp((double) (rv - bv));
+#endif
+                    }
+                }
+            }
+            const bool ok = bi != 0x7fffffff;
+            res_id[r]  = ok ? bi : -1;
+            res_p[r]   = (ok && bs > (nc_sumexp_t) 0) ? (float) ((nc_sumexp_t) 1 / bs) : 0.0f;
+            tok_out[r] = ok ? bi : 0;
+        }
+    }
+}
+
+// batched MTP chain: the all-reduce sequence base of the next depth, set on the device (a host copy from pageable
+// memory would wait for the stream)
+__global__ void nc_set_u32_kernel(uint32_t * __restrict__ dst, uint32_t v) {
+    if (threadIdx.x == 0u && blockIdx.x == 0u) { *dst = v; }
+}
+
 // --- Exact GPU top_nucleus (matches nc_sampler.cpp::pow2_neg_q40 bit-for-bit) ---
 static constexpr int kNucCandCap = 512;
 
@@ -28160,6 +28216,13 @@ class cuda_backend final : public backend {
             }
         }
 #endif
+        if (bm_res_id_ != nullptr && !devs_.empty()) {   // the batched MTP draft's picks
+            cudaSetDevice(devs_[0].runtime);
+            (void) cudaFree(bm_res_id_);
+            (void) cudaFree(bm_res_p_);
+            bm_res_id_ = nullptr;
+            bm_res_p_  = nullptr;
+        }
         for (size_t di = 0; di < batch_gdp_tabs_.size(); ++di) {
             if (batch_gdp_tabs_[di] || (di < batch_kv_tabs_.size() && batch_kv_tabs_[di])) {
                 cudaSetDevice(devs_[di].runtime);
@@ -28999,6 +29062,7 @@ class cuda_backend final : public backend {
                 if (save_vw) {
                     st.vw_len0 = len0;
                     st.vw_n    = in.n;
+                    st.vw_row0 = 0;
                 }
                 const int32_t * sub_tok  = in.tokens ? (in.tokens + cur) : nullptr;
                 const float *   sub_embd = in.embd ? (in.embd + cur * E_) : nullptr;
@@ -29059,6 +29123,55 @@ class cuda_backend final : public backend {
     // weights (projections, experts, LM head shard) are read once per layer with T = B and one all-reduce per
     // sub-step, while GDP state and sparse KV are per-slot via BatchGdpTab/BatchKvTab (see run_step_batch_tp_impl).
     // Anything unsupported falls back to the serial base implementation, which preserves append() semantics exactly.
+    // The entries one after another (backend::step_batch). Several entries may hold a verify window each (batched
+    // drafting), all open until the caller's window_keep calls after the step, and the gdp state snapshots of a
+    // window's rows are engine-wide (vw_gdp_, written from row 0 by every windowed append): each window's rows are
+    // moved out of the later appends' way, the first window to the top, and its sequence told where (vw_row0).
+    void step_batch_serial(const std::vector<step_input> & in) {
+        int n_win = 0, top = 0;
+        const auto is_win = [](const step_input & s) {
+            return s.seq >= 0 && s.logits_out != nullptr && s.n_more > 0 && s.more != nullptr && s.verify_window;
+        };
+        for (const step_input & s : in) {
+            if (is_win(s)) { ++n_win; top += 1 + (int) s.n_more; }
+        }
+        if (n_win < 2) {
+            backend::step_batch(in);
+            return;
+        }
+        if (top > kVerifyWindow) {
+            throw error(strf_("step_batch: verify windows of %d rows in one step, the backend holds %d", top,
+                              (int) kVerifyWindow));
+        }
+        std::vector<step_input> one(1);
+        for (const step_input & s : in) {
+            one[0] = s;
+            backend::step_batch(one);
+            if (!is_win(s)) { continue; }
+            const int n = 1 + (int) s.n_more;
+            top -= n;
+            SeqGpu & st = *seqs_[(size_t) s.seq];
+            if (!st.vw_active || top <= 0) { continue; }   // (the last window's rows stay at row 0)
+            for (size_t gi = 0; gi < st.gdp.size(); ++gi) {
+                const auto & v = vw_gdp_[gi];
+                cudaSetDevice(devs_[(size_t) v.di].runtime);
+                const cudaStream_t vs = devs_[(size_t) v.di].stream;
+                const size_t cf = v.conv_bytes / sizeof(float), sf = v.s_bytes / sizeof(float);
+                for (int q = n - 1; q >= 0; --q) {   // (from the last row: the two ranges may overlap)
+                    NCCK(cudaMemcpyAsync(v.conv + (size_t) (top + q) * cf, v.conv + (size_t) q * cf, v.conv_bytes,
+                                         cudaMemcpyDeviceToDevice, vs));
+                    NCCK(cudaMemcpyAsync(v.s + (size_t) (top + q) * sf, v.s + (size_t) q * sf, v.s_bytes,
+                                         cudaMemcpyDeviceToDevice, vs));
+                }
+            }
+            st.vw_row0 = top;
+            for (const DevCtx & d : devs_) {   // (before the next append, whatever streams it uses)
+                cudaSetDevice(d.runtime);
+                NCCK(cudaStreamSynchronize(d.stream));
+            }
+        }
+    }
+
     void step_batch(const std::vector<step_input> & in) override {
         if (try_step_batch_bgrp(in)) { return; }
         for (const step_input & s : in) {
@@ -29094,7 +29207,7 @@ class cuda_backend final : public backend {
         } use{*this, in, counters_};
         const auto one_by_one = [&]() {
             use.on = false;  // (it counts each entry's own)
-            backend::step_batch(in);
+            step_batch_serial(in);
         };
         if (env_flag("MAYA_NC_STEP_BATCH") != 1 || !tp_ || mtp_ || kv_cfg_.extended() || idx0_) { one_by_one(); return; }
         std::vector<BatchSlot> slots;
@@ -29104,6 +29217,7 @@ class cuda_backend final : public backend {
             if (s.seq < 0 || s.logits_out == nullptr) { continue; }
             if (first) { cvec0 = s.cvec; ablate0 = s.ablate; first = false; }
             else if (s.cvec != cvec0 || s.ablate != ablate0) { uniform = false; }
+            if (s.n_more > 0 && s.more != nullptr) { uniform = false; }   // (drafts after its token: its own window)
             BatchSlot bs;
             bs.token      = s.token;
             bs.logits_out = s.logits_out;
@@ -29208,9 +29322,10 @@ class cuda_backend final : public backend {
                 auto & g = st.gdp[gi];
                 if (g.di != (int) di) { continue; }
                 const auto & v = vw_gdp_[gi];
-                NCCK(cudaMemcpyAsync(g.conv_hist, v.conv + (size_t) keep_idx * (v.conv_bytes / sizeof(float)),
+                const size_t vrow = (size_t) (st.vw_row0 + keep_idx);
+                NCCK(cudaMemcpyAsync(g.conv_hist, v.conv + vrow * (v.conv_bytes / sizeof(float)),
                                      v.conv_bytes, cudaMemcpyDeviceToDevice, s));
-                NCCK(cudaMemcpyAsync(g.s, v.s + (size_t) keep_idx * (v.s_bytes / sizeof(float)),
+                NCCK(cudaMemcpyAsync(g.s, v.s + vrow * (v.s_bytes / sizeof(float)),
                                      v.s_bytes, cudaMemcpyDeviceToDevice, s));
             }
             if (mtp_ && tp_) {
@@ -29499,6 +29614,364 @@ class cuda_backend final : public backend {
         return (int32_t) out.size();
     }
 
+    // batched MTP chain (MAYA_NC_BATCH_DRAFT=mtp; backend::draft_batch). Several conversations' draft chains run
+    // together: one pass of the MTP head a depth for every chain that is still that deep, instead of one pass a
+    // conversation and draft. A pass is run_mtp_batch_tp_impl's with the batched step's row groups (bgrp_) on the
+    // head's K/V (bgrp_mtp_): the weight GEMMs, the MoE and the all-reduces run once for all rows; the K/V store,
+    // the index selection and the attention run per row on that row's conversation. So each row gets the
+    // arithmetic draft_p() gives it alone, in a pass of more rows.
+    //   depth 0   a group a chain: its pending catch-up rows (what a verify window or a batched step left for the
+    //             next draft: draft_p()'s fused first pass) and its first draft row.
+    //   depth d   a row a chain, on the hidden row its last pass left.
+    // Chains without pick (the head's top token): the pick is made on GPU 0 (tp_online_draft_rows_final_kernel)
+    // and written where the next depth's embedding reads it, every depth is launched at once and the host waits
+    // once, at the end; such a chain runs its n_max steps and is cut at p_min afterwards (the same drafts: a chain
+    // is cut where it would have stopped). With a chain that draws its drafts on the host (pick), the host waits
+    // after every depth, reads the picks and the rows' nucleus summaries, and a chain ends where draft_nucleus()'s
+    // loop ends it.
+    // Every sequence is left as draft_p() leaves it: its pending catch-up made, the head's K/V cut back to the
+    // rows before the pending token. What the batched pass does not cover goes through the calls one by one:
+    // fewer than two chains, another backend build, a failed check below.
+    // VRAM: 1 KiB on GPU 0 (the picks), on first use.
+    void draft_batch(std::vector<draft_chain> & chains) override {
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
+        backend::draft_batch(chains);
+#else
+        static const bool batch_env = (env_flag("MAYA_NC_BATCH") == 1);
+        const int row_cap = std::min(std::min(kRowSetMax, kVerifyWindow), std::min(kBcRecvRows - 1, (int) batch_max_));
+        std::vector<int> act;
+        bool ok = batch_env && tp_ && mtp_ && !kv_cfg_.extended() && K_ == 128 && Vh_ <= 64 && !mtp_tp_.empty();
+        for (size_t i = 0; ok && i < chains.size(); ++i) {
+            const draft_chain & c = chains[i];
+            if (c.seq < 0 || c.n_max <= 0) { continue; }
+            if (c.seq >= (int32_t) seqs_.size() || !seqs_[(size_t) c.seq]) { ok = false; break; }   // the calls throw
+            const SeqGpu & st = *seqs_[(size_t) c.seq];
+            if (st.len <= 0 || st.len + (int64_t) c.n_max > n_ctx_) { ok = false; break; }
+            if (c.last < 0 || (uint32_t) c.last >= info_.n_vocab) { ok = false; break; }
+            if (st.last_h_tp.empty() || st.prev_h_tp.empty() || st.mtp_kv_tp.size() != (size_t) tp_n_) { ok = false; break; }
+            for (int a : act) {
+                if (chains[(size_t) a].seq == c.seq) { ok = false; break; }
+            }
+            act.push_back((int) i);
+        }
+        const int C = (int) act.size();
+        ok = ok && C >= 2 && C <= row_cap && (size_t) C * sizeof(nc_sumexp_t) <= 64u &&
+             !(ws_alias_ && row_cap > ar_rows_cap_);
+        if (ok && bm_res_id_ == nullptr) {
+            cudaSetDevice(devs_[0].runtime);
+            const size_t n = (size_t) kBmDepth * (size_t) kVerifyWindow;
+            if (cudaMalloc(&bm_res_id_, n * sizeof(int32_t)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                bm_res_id_ = nullptr;
+                ok = false;
+            } else if (cudaMalloc(&bm_res_p_, n * sizeof(float)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                (void) cudaFree(bm_res_id_);
+                bm_res_id_ = nullptr;
+                bm_res_p_  = nullptr;
+                ok = false;
+            }
+        }
+        if (!ok) {
+            backend::draft_batch(chains);
+            return;
+        }
+        // the longest chains first: the chains of a depth are then the first ones, and so are their rows
+        std::stable_sort(act.begin(), act.end(), [&](int a, int b) {
+            return chains[(size_t) a].n_max > chains[(size_t) b].n_max;
+        });
+        struct Ch {
+            draft_chain * c = nullptr;
+            SeqGpu *      st = nullptr;
+            int           k = 0;        // pending catch-up rows that ride in depth 0
+            int64_t       n_keep = 0;   // the head's K/V rows when the chain is done
+            int           row = 0;      // its (last) row in the pass just launched
+            int32_t       tok = 0;      // host picks: the token its next step follows
+            bool          live = true;
+        };
+        std::vector<Ch> ch((size_t) C);
+        bool any_pick = false;
+        int  depth    = 0;
+        for (int i = 0; i < C; ++i) {
+            Ch & x = ch[(size_t) i];
+            x.c    = &chains[(size_t) act[(size_t) i]];
+            x.st   = seqs_[(size_t) x.c->seq].get();
+            x.c->tokens.clear();
+            x.c->p.clear();
+            x.c->steps = 0;
+            x.tok      = x.c->last;
+            any_pick   = any_pick || (bool) x.c->pick;
+            depth      = std::max(depth, std::min((int) x.c->n_max, kBmDepth));
+        }
+        const bool stepped = any_pick;   // the host picks: a wait a depth
+        // what draft_p() does before its first pass: the index rows the drafts write, and a pending catch-up that
+        // cannot ride in a pass made now
+        int T0 = 0;
+        for (Ch & x : ch) {
+            SeqGpu & st = *x.st;
+            idx_ensure(st, st.len + (int64_t) x.c->n_max + 1);
+            if (!st.mtp_pend_toks.empty() && !st.mtp_pend_from_pos0 &&
+                (int) st.mtp_pend_toks.size() + 1 <= kVerifyWindow) {
+                x.k = (int) st.mtp_pend_toks.size();
+            } else {
+                flush_mtp_tp(st);
+                x.k = 0;
+            }
+            x.n_keep = std::max<int64_t>(0, st.len - 1);
+            T0 += x.k + 1;
+        }
+        while (T0 > row_cap) {   // more rows than a pass holds: the longest catch-up is made alone
+            Ch * big = nullptr;
+            for (Ch & x : ch) {
+                if (x.k > 0 && (big == nullptr || x.k > big->k)) { big = &x; }
+            }
+            if (big == nullptr) { break; }
+            flush_mtp_tp(*big->st);
+            T0 -= big->k;
+            big->k = 0;
+        }
+        if (!bm_said_) {
+            bm_said_ = true;
+            std::fprintf(stderr, "nemochonk: batched MTP drafts on: the head drafts for several conversations in one pass "
+                         "a depth (MAYA_NC_BATCH_DRAFT=mtp)\n");
+        }
+        const size_t          Eb = (size_t) E_ * sizeof(float);
+        std::vector<BatchGrp> grp;
+        std::vector<int32_t>  toks;
+        std::vector<int>      slot_of;   // the chains of the depth, in row order
+        std::vector<int32_t>  h_id((size_t) kBmDepth * (size_t) kVerifyWindow, -1);
+        std::vector<float>    h_p((size_t) kBmDepth * (size_t) kVerifyWindow, 0.0f);
+        auto sync_all = [&]() {
+            for (int di = 0; di < tp_n_; ++di) {
+                cudaSetDevice(devs_[(size_t) di].runtime);
+                NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
+            }
+        };
+        auto cut_back = [&]() {   // every chain's K/V back to the rows before its pending token, as draft_p() leaves it
+            for (Ch & x : ch) {
+                for (int di = 0; di < tp_n_; ++di) {
+                    cudaSetDevice(devs_[(size_t) di].runtime);
+                    truncate_kv_st(x.st->mtp_kv_tp[(size_t) di], x.n_keep, x.st->kv_mode, devs_[(size_t) di].stream);
+                }
+            }
+        };
+        try {
+            int done = 0;   // depths launched
+            for (int d = 0; d < depth; ++d) {
+                grp.clear();
+                toks.clear();
+                slot_of.clear();
+                int T = 0;
+                for (int i = 0; i < C; ++i) {
+                    Ch &     x  = ch[(size_t) i];
+                    SeqGpu & st = *x.st;
+                    if (!(stepped ? x.live : (int) x.c->n_max > d)) { continue; }
+                    BatchGrp g;
+                    g.st = &st;
+                    g.r0 = T;
+                    if (d == 0) {
+                        const int     k     = x.k;
+                        const int64_t kv_n0 = std::max<int64_t>(0, st.len - (int64_t) k - 1);
+                        for (int di = 0; di < tp_n_; ++di) {
+                            DevCtx & dv = devs_[(size_t) di];
+                            cudaSetDevice(dv.runtime);
+                            truncate_kv_st(st.mtp_kv_tp[(size_t) di], kv_n0, st.kv_mode, dv.stream);
+                            float * dst = dv.ws.streams + (size_t) T * (size_t) E_;
+                            if (k > 0) {
+                                NCCK(cudaMemcpyAsync(dst, st.prev_h_tp[(size_t) di], Eb, cudaMemcpyDeviceToDevice, dv.stream));
+                                if (k > 1) {
+                                    NCCK(cudaMemcpyAsync(dst + E_, verify_hidden(st, (size_t) di), (size_t) (k - 1) * Eb,
+                                                         cudaMemcpyDeviceToDevice, dv.stream));
+                                }
+                            }
+                            NCCK(cudaMemcpyAsync(dst + (size_t) k * (size_t) E_, st.last_h_tp[(size_t) di], Eb,
+                                                 cudaMemcpyDeviceToDevice, dv.stream));
+                        }
+                        toks.insert(toks.end(), st.mtp_pend_toks.begin(), st.mtp_pend_toks.begin() + k);
+                        toks.push_back(x.c->last);
+                        st.mtp_pend_toks.clear();
+                        st.mtp_pend_from_pos0 = false;
+                        g.pos0 = kv_n0;
+                        g.n    = k + 1;
+                    } else {
+                        for (int di = 0; di < tp_n_; ++di) {   // its hidden row of the pass before (before this one's)
+                            DevCtx & dv = devs_[(size_t) di];
+                            cudaSetDevice(dv.runtime);
+                            NCCK(cudaMemcpyAsync(dv.ws.streams + (size_t) T * (size_t) E_,
+                                                 dv.ws.hidden + (size_t) x.row * (size_t) E_, Eb,
+                                                 cudaMemcpyDeviceToDevice, dv.stream));
+                        }
+                        toks.push_back(x.tok);
+                        g.pos0 = st.mtp_kv_tp[0].n;
+                        g.n    = 1;
+                    }
+                    x.row = T + g.n - 1;
+                    T    += g.n;
+                    grp.push_back(g);
+                    slot_of.push_back(i);
+                }
+                const int n_slot = (int) slot_of.size();
+                if (n_slot == 0) { break; }
+                if (T > row_cap) { throw error("nemochonk: batched MTP drafts: a pass of more rows than it holds"); }
+                // the rows' tokens: from the host at depth 0 and when the host picks; else GPU 0 wrote them
+                if (d == 0 || stepped) {
+                    cudaSetDevice(devs_[0].runtime);
+                    NCCK(cudaMemcpyAsync(devs_[0].ws.d_tokens, toks.data(), (size_t) T * sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, devs_[0].stream));
+                }
+                const uint32_t seq_base = ar_seq_base_ + 1u;
+                for (int di = 0; di < tp_n_; ++di) {
+                    DevCtx & dv = devs_[(size_t) di];
+                    cudaSetDevice(dv.runtime);
+                    nc_set_u32_kernel<<<1, 1, 0, dv.stream>>>(dv.ws.d_seq, seq_base);
+                    NCCK(cudaGetLastError());
+                }
+                if (mtp_tp_[0].ffn == ffn_kind::moe && k_ > 0) {
+                    host_vram_hits_    += (uint64_t) T * (uint64_t) k_;
+                    host_vram_lookups_ += (uint64_t) T * (uint64_t) k_;
+                }
+                // the head's pass over the T rows: tokens from GPU 0's buffer, hidden rows from the stream buffers,
+                // positions and K/V by row group; it leaves the final hidden rows in ws.hidden
+                uint32_t sync_off = 0;
+                bgrp_     = &grp;
+                bgrp_mtp_ = true;
+                try {
+                    sync_off = run_mtp_batch_tp_impl(*grp[0].st, nullptr, nullptr, grp[0].pos0, T, /*h_src_mode=*/0,
+                                                     /*want_h_out=*/false, /*want_logits=*/false, /*want_top=*/false,
+                                                     /*use_sel=*/false, /*use_d_pos0=*/true);
+                } catch (...) {
+                    bgrp_     = nullptr;
+                    bgrp_mtp_ = false;
+                    throw;
+                }
+                bgrp_     = nullptr;
+                bgrp_mtp_ = false;
+                for (const BatchGrp & g : grp) {
+                    for (auto & kv : g.st->mtp_kv_tp) { kv.n = g.pos0 + g.n; }
+                }
+                // each chain's row through the sharded output: its top token and that token's probability over
+                // all shards (the summaries read the rows' logits: those are then kept, a row a chain)
+                const bool want_full_logits = stepped && any_pick;
+                // MAYA_NC_MTP_DRAFT_VOCAB: the draft head's rows, as a chain's steps alone read them (the top token
+                // always; the rows kept for the summaries with MAYA_NC_MTP_DRAFT_VOCAB_SAMPLED)
+                const bool dh_use = !dhead_.empty() && (!want_full_logits || dh_nuc_);
+                for (int di = 0; di < tp_n_; ++di) {
+                    DevCtx &       dv     = devs_[(size_t) di];
+                    Workspace &    w      = dv.ws;
+                    const DevMat & out_m  = dh_use ? dhead_[(size_t) di].mat
+                                                   : (mtp_output_shared_ ? dv.output_tp : mtp_output_tp_[(size_t) di]);
+                    const int      nv_loc = dh_use ? (int) out_m.n_out : (int) dv.sh.v_n;
+                    const int32_t * id_map = dh_use ? dhead_[(size_t) di].map : nullptr;
+                    const int      parts  = std::min(256, std::max(1, (nv_loc + 255) / 256));
+                    cudaSetDevice(dv.runtime);
+                    for (int j = 0; j < n_slot; ++j) {
+                        float *    h    = w.hidden + (size_t) ch[(size_t) slot_of[(size_t) j]].row * (size_t) E_;
+                        const bool last = j + 1 == n_slot;
+                        if (!want_full_logits && !w.integrated && out_m.type == T_BF16 && E_ <= 4096 && (E_ & 7) == 0) {
+                            gemv_bf16_output_fused_cuda_kernel<true><<<parts, 256, 0, dv.stream>>>(
+                                reinterpret_cast<const uint16_t *>(out_m.d), h, nv_loc, (int) E_,
+                                w.part_max, w.part_id, w.part_sum);
+                        } else {
+                            float * lg = w.logits + (size_t) j * (size_t) nv_loc;
+                            launch_gemm(w, out_m, h, (int) E_, lg, nv_loc, 1, false, dv.stream);
+                            logits_online_part_kernel<<<parts, 256, 0, dv.stream>>>(
+                                lg, nv_loc, w.part_max, w.part_id, w.part_sum);
+                        }
+                        tp_online_local_kernel<<<1, 1, 0, dv.stream>>>(
+                            w.part_max, w.part_id, w.part_sum, parts, (int) dv.sh.v0,
+                            dv.d_tp_v + j, dv.d_tp_id + j, dv.d_tp_sum + j,
+                            last ? dv.d_ar_f : nullptr, last ? w.d_seq : nullptr, sync_off, id_map);
+                        NCCK(cudaGetLastError());
+                    }
+                }
+                {
+                    const TpArgmaxPtrs aptrs = tp_argmax_ptrs();
+                    cudaSetDevice(devs_[0].runtime);
+                    tp_online_draft_rows_final_kernel<<<1, 32, 0, devs_[0].stream>>>(
+                        aptrs, devs_[0].ws.d_seq, sync_off, n_slot, devs_[0].ws.d_tokens,
+                        bm_res_id_ + (size_t) d * (size_t) kVerifyWindow, bm_res_p_ + (size_t) d * (size_t) kVerifyWindow);
+                    NCCK(cudaGetLastError());
+                    ++sync_off;
+                }
+                ar_seq_base_ += std::max<uint32_t>(1u, sync_off);
+                done = d + 1;
+                if (!stepped) {
+                    for (int j = 0; j < n_slot; ++j) { ++ch[(size_t) slot_of[(size_t) j]].c->steps; }
+                    continue;
+                }
+                // the host picks: wait, read the depth's picks (and the rows' summaries for the chains that draw)
+                sync_all();
+                cudaSetDevice(devs_[0].runtime);
+                NCCK(cudaMemcpy(h_id.data(), bm_res_id_ + (size_t) d * (size_t) kVerifyWindow,
+                                (size_t) n_slot * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                NCCK(cudaMemcpy(h_p.data(), bm_res_p_ + (size_t) d * (size_t) kVerifyWindow,
+                                (size_t) n_slot * sizeof(float), cudaMemcpyDeviceToHost));
+                std::vector<top_nucleus> nucs;
+                const bool got = want_full_logits && extract_nucleus_rows(n_slot, 0, 1.0f, 0.0f, nucs, /*check_cover=*/false, 0, 0,
+                                                              false, dh_use) &&
+                                 nucs.size() == (size_t) n_slot;
+                bool any_live = false;
+                for (int j = 0; j < n_slot; ++j) {
+                    Ch &          x  = ch[(size_t) slot_of[(size_t) j]];
+                    draft_chain & c  = *x.c;
+                    const int32_t id = h_id[(size_t) j];
+                    const float   pt = h_p[(size_t) j];
+                    ++c.steps;
+                    int32_t next = -1;
+                    if (c.pick) {
+                        const top_nucleus * tn = (got && id >= 0 && nucs[(size_t) j].ok) ? &nucs[(size_t) j] : nullptr;
+                        next = c.pick((int32_t) d, tn, tn != nullptr ? pt : 0.0f);
+                    } else if (id >= 0 && pt >= c.p_min) {
+                        c.tokens.push_back(id);
+                        c.p.push_back(pt);
+                        next = id;
+                    }
+                    x.live = next >= 0 && (uint32_t) next < info_.n_vocab && d + 1 < (int) c.n_max;
+                    x.tok  = x.live ? next : 0;
+                    any_live = any_live || x.live;
+                }
+                if (!any_live) { break; }
+            }
+            if (!stepped) {
+                // one wait for every depth, then the picks: a chain is cut where draft_p() ends it
+                sync_all();
+                if (done > 0) {
+                    cudaSetDevice(devs_[0].runtime);
+                    NCCK(cudaMemcpy(h_id.data(), bm_res_id_, (size_t) done * (size_t) kVerifyWindow * sizeof(int32_t),
+                                    cudaMemcpyDeviceToHost));
+                    NCCK(cudaMemcpy(h_p.data(), bm_res_p_, (size_t) done * (size_t) kVerifyWindow * sizeof(float),
+                                    cudaMemcpyDeviceToHost));
+                }
+                for (int i = 0; i < C; ++i) {   // (chain i is row i of every depth it is in)
+                    draft_chain & c = *ch[(size_t) i].c;
+                    for (int d = 0; d < done && d < (int) c.n_max; ++d) {
+                        const int32_t id = h_id[(size_t) d * (size_t) kVerifyWindow + (size_t) i];
+                        const float   pt = h_p[(size_t) d * (size_t) kVerifyWindow + (size_t) i];
+                        if (id < 0 || pt < c.p_min) { break; }
+                        c.tokens.push_back(id);
+                        c.p.push_back(pt);
+                    }
+                }
+            }
+        } catch (...) {
+            bgrp_     = nullptr;
+            bgrp_mtp_ = false;
+            try {
+                for (int di = 0; di < tp_n_; ++di) {
+                    cudaSetDevice(devs_[(size_t) di].runtime);
+                    (void) cudaStreamSynchronize(devs_[(size_t) di].stream);
+                }
+                (void) cudaGetLastError();
+                cut_back();
+            } catch (...) {
+            }
+            throw;
+        }
+        cut_back();
+        sync_exp_stats();
+#endif
+    }
+
     bool draft_row(int32_t seq, int32_t last, bool first, std::vector<float> & row, float & p_top) override {
         row.clear();
         p_top = 0.0f;
@@ -29722,6 +30195,7 @@ class cuda_backend final : public backend {
         bool    vw_active = false;
         int64_t vw_len0 = 0;
         int64_t vw_n = 0;
+        int     vw_row0 = 0;   // the window's first row in the engine-wide vw_gdp_ rows (0 but in a batched step)
     };
     // One sequence's decode step inside a batched step_batch (see step_batch()): pos0 is its length before the step.
     struct BatchSlot {
@@ -30105,6 +30579,7 @@ class cuda_backend final : public backend {
         for (const step_input & s : in) {
             if (s.seq < 0 || s.logits_out == nullptr) { continue; }
             if (s.token >= 0 && s.token < V) { dhead_note(&s.token, 1); }
+            if (s.n_more > 0 && s.more) { dhead_note(s.more, s.n_more); }
         }
 #else
         (void) in;
@@ -30692,7 +31167,23 @@ class cuda_backend final : public backend {
     static constexpr int kBcRecvRows = 16;
     // a batched decode step (MAYA_NC_BATCH=1): one row per sequence, rows go through the layers together; the
     // KV store, indexer, sparse attention and gdp recurrence run per row on that row's sequence.
-    struct BatchGrp { SeqGpu * st = nullptr; int r0 = 0; int64_t pos0 = 0; int n = 1; };   // n: its rows
+    // batched drafting (step_input::more): a group may hold n rows, its sequence's pending token and the drafts
+    // after it (a verify window, vw), which run in order on that sequence as a windowed append's rows do: K/V and
+    // index rows stored at pos0 .. pos0 + n, the gdp convolution and recurrence stepped n times with their per-row
+    // state saved in the engine-wide vw_gdp_ rows at the group's first row (SeqGpu::vw_row0), the hidden rows kept
+    // in the sequence's own verify_hidden rows.
+    struct BatchGrp { SeqGpu * st = nullptr; int r0 = 0; int64_t pos0 = 0; int n = 1; bool vw = false; };
+    // batched MTP chain (draft_batch): the pass's row groups are on the MTP head's K/V, not on a trunk layer's
+    bool bgrp_mtp_ = false;
+    // ... its picks, on GPU 0: kBmDepth depths of kVerifyWindow rows (token ids, probabilities), made on first use
+    static constexpr int kBmDepth = 16;
+    int32_t * bm_res_id_ = nullptr;
+    float *   bm_res_p_  = nullptr;
+    bool      bm_said_   = false;
+    SeqGpu::KvSt & grp_kv(const BatchGrp & g, const LayerGpu & l, int di) const {
+        return bgrp_mtp_ ? g.st->mtp_kv_tp[(size_t) di]
+                         : g.st->kv[(size_t) l.sparse_index * (size_t) tp_n_ + (size_t) di];
+    }
     const std::vector<BatchGrp> * bgrp_ = nullptr;
     uint32_t bc_grp_k0_   = 0;                   // first broadcast slot of the current row group
     int      bc_grp_row0_ = 0;                   // its first row in bc_recv_
@@ -30719,13 +31210,42 @@ class cuda_backend final : public backend {
     // drop_seq_graphs() (owner change, seq_free) destroys the graphs of that conversation's sets.
     // MAYA_NC_BATCH_GRAPH_MAX (default 12): sets kept, least recently used first out. MAYA_NC_BATCH_GRAPH_LOG=1
     // prints every capture with its cost.
+    //
+    // MAYA_NC_BATCH_GRAPH_WIN=1 (default off; with the settings above): a step that holds verify windows (batched
+    // drafting, MAYA_NC_BATCH_DRAFT) is captured too. A graph belongs to a composition: the conversations in row
+    // order and each one's rows (the key: nc::bd_comp_word a conversation). Kernel arguments are copied into a
+    // graph's nodes when they are captured, so what a window adds is treated as the plain rows' are:
+    //   positions       every row reads its group's first position from bg_pos_ ([row]) and adds its place in the
+    //                   group, a constant of the composition: the K/V and index-key stores, the index scores' and
+    //                   top-k's visible rows, the attention's visible rows. A rollback changes the position
+    //                   (window_keep cuts the length back): the next step writes the new one to bg_pos_.
+    //   tokens          the embeddings are launched before the graph, by value, a row each.
+    //   recurrent state each conversation's gdp state and conv history are read and written in place through its
+    //                   own pointers (fingerprint); a window's rows also write the state and history after each
+    //                   row to rows [r0, r0 + n) of the engine's window snapshots (vw_gdp_: pointers in the
+    //                   fingerprint, r0 and n in the composition). window_keep() copies the kept row's snapshot
+    //                   back, outside the graph, from the conversation's vw_row0 - set every step.
+    //   hidden rows     last_h (the group's last row) and, for a window, its rows into the conversation's
+    //                   verify_hidden rows (behind last_h: in the fingerprint): what window_keep and the MTP
+    //                   head's catch-up read.
+    //   selections      a window's rows are scored together with the top-k splits of its last row's length in the
+    //                   fingerprint; the broadcast slots are the rows' own.
+    //   after the step  the rows' logits and summaries, window_keep, the MTP head's deferred catch-up: host code,
+    //                   the same after a replay as after an uncaptured step.
+    // The step's entries run in ascending sequence order (nc::bd_canon_order) with the setting, plain steps too:
+    // the callers' order moves on every round, and a row's result does not depend on its place (rounding apart).
+    // A composition with a window is captured the second time it is seen (kBgWinAfter): a capture costs several
+    // replays' gain. MAYA_NC_BATCH_GRAPH_MAX defaults to 64 with the setting.
     bool     bg_cap_      = false;               // the pass being issued is a batch graph's capture
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-    int      bgraph_      = -1;                  // the env, read once
+    static constexpr int kBgWinAfter = 2;
+    int      bgraph_      = -1;                  // the env, read once (bg_env)
+    int      bgraph_win_  = 0;                   // MAYA_NC_BATCH_GRAPH_WIN=1
+    int      bgraph_max_  = 12;                  // MAYA_NC_BATCH_GRAPH_MAX
     bool     bgraph_oom_  = false;               // a capture failed: uncaptured steps until graphs are freed
-    bool     bgraph_said_ = false;
+    bool     bgraph_said_ = false, bgraph_win_said_ = false;
     int      bgraph_log_  = 0;
-    int64_t * bg_pos_[kMaxTpDevs] = {};          // device: first position of each row of the step
+    int64_t * bg_pos_[kMaxTpDevs] = {};          // device: first position of each row's group in the step
     int64_t  bg_pos_h_[kVerifyWindow] = {};
     struct BgEntry {
         cudaGraphExec_t       execs[kMaxTpDevs] = {};
@@ -30733,11 +31253,23 @@ class cuda_backend final : public backend {
         uint64_t              last_use = 0;
         std::vector<uint64_t> fp;                // everything the captured launches hold by value
     };
-    std::map<std::vector<const void *>, BgEntry> bgraphs_;
+    std::map<std::vector<uint64_t>, BgEntry> bgraphs_;   // by composition (bg_key_)
     std::vector<uint64_t>     bg_fp_;            // the fingerprint of the step being planned
-    std::vector<const void *> bg_key_;
+    std::vector<uint64_t>     bg_key_;           // ... and its composition: (conversation, nc::bd_comp_word) a group
+    bool                      bg_key_win_ = false;   // ... which holds a verify window
+    nc::bd_comp_seen          bg_seen_;          // window compositions seen without a graph
     uint64_t bg_tick_ = 0, bg_caps_ = 0, bg_steps_ = 0, bg_plain_ = 0;   // captures, replayed steps, uncaptured steps
+    uint64_t bg_win_steps_ = 0, bg_win_wait_ = 0;   // of them: replays with a window; steps left to be seen again
     double   bg_cap_ms_ = 0.0;
+    void bg_env() {
+        if (bgraph_ >= 0) { return; }
+        bgraph_ = (env_flag("MAYA_NC_BATCH_GRAPH") == 1 && env_flag("MAYA_NC_GRAPH") != 0) ? 1 : 0;
+        bgraph_log_ = (env_flag("MAYA_NC_BATCH_GRAPH_LOG") == 1) ? 1 : 0;
+        bgraph_win_ = (bgraph_ == 1 && env_flag("MAYA_NC_BATCH_GRAPH_WIN") == 1) ? 1 : 0;
+        const char * e = std::getenv("MAYA_NC_BATCH_GRAPH_MAX");
+        const int v = (e && *e) ? std::atoi(e) : 0;
+        bgraph_max_ = v > 0 ? v : (bgraph_win_ == 1 ? 64 : 12);
+    }
     void bg_destroy(BgEntry & e) {
         for (int d = 0; d < tp_n_; ++d) {
             if (e.execs[d]) {
@@ -30754,9 +31286,16 @@ class cuda_backend final : public backend {
             std::fprintf(stderr, "nemochonk: batch graph: %llu steps replayed, %llu uncaptured, %llu captures (%.1f ms)\n",
                          (unsigned long long) bg_steps_, (unsigned long long) bg_plain_, (unsigned long long) bg_caps_,
                          bg_cap_ms_);
+            if (bgraph_win_ == 1) {
+                std::fprintf(stderr, "nemochonk: batch graph: of them with verify windows: %llu steps replayed, %llu left "
+                             "uncaptured to be seen again\n", (unsigned long long) bg_win_steps_,
+                             (unsigned long long) bg_win_wait_);
+            }
         }
+        const uint64_t conv = (uint64_t) (uintptr_t) sp;
+        if (sp == nullptr) { bg_seen_.clear(); } else { bg_seen_.drop(conv); }
         for (auto it = bgraphs_.begin(); it != bgraphs_.end(); ) {
-            if (sp == nullptr || std::find(it->first.begin(), it->first.end(), sp) != it->first.end()) {
+            if (sp == nullptr || nc::bd_comp_holds(it->first, conv)) {
                 bg_destroy(it->second);
                 it = bgraphs_.erase(it);
             } else {
@@ -30764,45 +31303,75 @@ class cuda_backend final : public backend {
             }
         }
     }
-    // can this step (bgrp_ set, positions known) run as a graph? Fills bg_fp_.
-    bool bg_plan(const std::vector<BatchGrp> & grp, int R) {
-        if (bgraph_ < 0) {
-            bgraph_ = (env_flag("MAYA_NC_BATCH_GRAPH") == 1 && env_flag("MAYA_NC_GRAPH") != 0) ? 1 : 0;
-            bgraph_log_ = (env_flag("MAYA_NC_BATCH_GRAPH_LOG") == 1) ? 1 : 0;
+    void bg_evict_lru() {
+        if (bgraphs_.empty()) { return; }
+        auto lru = bgraphs_.begin();
+        for (auto jt = bgraphs_.begin(); jt != bgraphs_.end(); ++jt) {
+            if (jt->second.last_use < lru->second.last_use) { lru = jt; }
         }
+        bg_destroy(lru->second);
+        bgraphs_.erase(lru);
+    }
+    // can this step (bgrp_ set, positions known) run as a graph? Fills bg_fp_ and bg_key_.
+    bool bg_plan(const std::vector<BatchGrp> & grp, int R) {
+        bg_env();
         if (bgraph_ != 1 || bgraph_oom_ || !tp_ || !idx0_ || Ih_ != 4u) { return false; }
-        if (R < 2 || R > kRowSetMax || R > kVerifyWindow || (int) grp.size() != R || want_tp_dma_ar(R, false)) { return false; }
+        const int G = (int) grp.size();
+        if (R < 2 || R > kRowSetMax || R > kVerifyWindow || G > R || want_tp_dma_ar(R, false)) { return false; }
+        if (G != R && bgraph_win_ != 1) { return false; }   // (a group of several rows: a verify window)
         std::vector<uint64_t> & fp = bg_fp_;
         fp.clear();
+        bg_key_.clear();
+        bg_key_win_ = false;
         fp.push_back((uint64_t) R);
-        for (int i = 0; i < R; ++i) {
+        fp.push_back((uint64_t) topk_);
+        fp.push_back((uint64_t) (kv_stream_on_ ? kv_res_ : 0));
+        int rows = 0;
+        for (int i = 0; i < G; ++i) {
             const BatchGrp & g = grp[(size_t) i];
-            if (g.n != 1 || g.r0 != i || g.pos0 + 1 >= (int64_t) 0x40000000) { return false; }
+            if (g.n < 1 || g.r0 != rows || g.pos0 + g.n >= (int64_t) 0x40000000) { return false; }
+            if (g.n != 1 || g.vw) {
+                // a verify window, as the batched step makes them: its rows kept by window_keep (g.vw)
+                if (bgraph_win_ != 1 || !g.vw || g.n < 2) { return false; }
+                bg_key_win_ = true;
+            }
+            rows += g.n;
             const bool sel = g.pos0 + 1 > (int64_t) topk_;
+            bg_key_.push_back((uint64_t) (uintptr_t) g.st);
+            bg_key_.push_back(nc::bd_comp_word(g.n, g.vw));
             fp.push_back((uint64_t) (uintptr_t) g.st);
             fp.push_back((uint64_t) g.st->kv_mode | ((uint64_t) (sel ? 1 : 0) << 8) |
-                         ((uint64_t) (uint32_t) g.st->own << 16));
+                         ((uint64_t) (g.vw ? 1 : 0) << 10) | ((uint64_t) (uint32_t) g.st->own << 16) |
+                         ((uint64_t) g.n << 48));
             for (int di = 0; di < tp_n_; ++di) {
                 const Workspace & w = devs_[(size_t) di].ws;
                 if (sel) {
                     // the selection's launches as the uncaptured step shapes them: the score grid must have stopped
-                    // growing with the length; the top-k splits (one more every 512 rows up to its cap) are part
-                    // of the fingerprint
+                    // growing with the length (at the group's first row: its later rows see more); the top-k splits
+                    // (one more every 512 rows up to its cap, by the group's rows and its last row's length) are
+                    // part of the fingerprint
                     const int n_vis = (int) (g.pos0 + 1);
                     if (grid_for(n_vis, 8) < std::max(1, w.sm_count * 4)) { return false; }
-                    fp.push_back((uint64_t) pick_topk_splits(w, 1, n_vis, false));
+                    fp.push_back((uint64_t) pick_topk_splits(w, g.n, (int) (g.pos0 + g.n), false));
                 }
+                // (a window's hidden rows go behind this row: verify_hidden)
                 if (di < (int) g.st->last_h_tp.size()) { fp.push_back((uint64_t) (uintptr_t) g.st->last_h_tp[(size_t) di]); }
             }
         }
+        if (rows != R) { return false; }
         for (uint32_t il = 0; il < n_layer_; ++il) {
             for (int di = 0; di < tp_n_; ++di) {
                 LayerGpu & l = layers_tp_[il][(size_t) di];
                 if (l.mixer == mixer_kind::gdp) {
+                    const VwGdp & vw = vw_gdp_[(size_t) l.gdp_index * (size_t) tp_n_ + (size_t) di];
                     for (const BatchGrp & g : grp) {
                         const auto & gg = g.st->gdp[(size_t) l.gdp_index * (size_t) tp_n_ + (size_t) di];
                         fp.push_back((uint64_t) (uintptr_t) gg.conv_hist);
                         fp.push_back((uint64_t) (uintptr_t) gg.s);
+                        if (g.vw) {   // its rows' snapshots: rows [r0, r0 + n) of these
+                            fp.push_back((uint64_t) (uintptr_t) vw.conv);
+                            fp.push_back((uint64_t) (uintptr_t) vw.s);
+                        }
                     }
                     continue;
                 }
@@ -30833,30 +31402,23 @@ class cuda_backend final : public backend {
         return true;
     }
     // the planned step as a graph: captured first when its set has none (or one with another fingerprint), then
-    // replayed. false: no graph could be made, nothing was launched; the caller runs the step uncaptured.
+    // replayed. false: no graph could be made (or the composition waits to be seen again), nothing was launched;
+    // the caller runs the step uncaptured.
     bool bg_run(std::vector<BatchGrp> & grp, const std::vector<int32_t> & toks, int R, uint32_t & used) {
-        static const int lim = [] {
-            const char * e = std::getenv("MAYA_NC_BATCH_GRAPH_MAX");
-            const int v = (e && *e) ? std::atoi(e) : 12;
-            return v > 0 ? v : 12;
-        }();
-        bg_key_.clear();
-        for (const BatchGrp & g : grp) { bg_key_.push_back(g.st); }
         auto it = bgraphs_.find(bg_key_);
+        bool had = false;
         if (it != bgraphs_.end() && it->second.fp != bg_fp_) {
             bg_destroy(it->second);
             bgraphs_.erase(it);
             it = bgraphs_.end();
+            had = true;
         }
         if (it == bgraphs_.end()) {
-            while ((int) bgraphs_.size() >= lim) {
-                auto lru = bgraphs_.begin();
-                for (auto jt = bgraphs_.begin(); jt != bgraphs_.end(); ++jt) {
-                    if (jt->second.last_use < lru->second.last_use) { lru = jt; }
-                }
-                bg_destroy(lru->second);
-                bgraphs_.erase(lru);
+            if (bg_key_win_ && !had && !bg_seen_.note(bg_key_, kBgWinAfter)) {
+                ++bg_win_wait_;
+                return false;
             }
+            while ((int) bgraphs_.size() >= bgraph_max_) { bg_evict_lru(); }
             const auto c0 = std::chrono::steady_clock::now();
             BgEntry ent;
             std::vector<cudaGraph_t> graphs((size_t) tp_n_, nullptr);
@@ -30904,6 +31466,16 @@ class cuda_backend final : public backend {
             if (gerr != cudaSuccess) {
                 (void) cudaGetLastError();
                 bg_destroy(ent);
+                if (bgraph_win_ == 1 && bgraphs_.size() >= 4) {
+                    // with a graph a composition the graphs themselves may have taken the room: half as many are
+                    // kept from now on, and this step runs uncaptured (with fewer than 4 held: as without the setting)
+                    bgraph_max_ = std::max(2, (int) bgraphs_.size() / 2);
+                    std::fprintf(stderr, "nemochonk: batch graph capture/instantiate failed (%s) with %zu sets held; at "
+                                 "most %d are kept from now on (MAYA_NC_BATCH_GRAPH_MAX)\n", cudaGetErrorString(gerr),
+                                 bgraphs_.size(), bgraph_max_);
+                    while ((int) bgraphs_.size() > bgraph_max_) { bg_evict_lru(); }
+                    return false;
+                }
                 if (!bgraph_oom_) {
                     std::fprintf(stderr, "nemochonk: batch graph capture/instantiate failed (%s); batched steps run "
                                  "uncaptured\n", cudaGetErrorString(gerr));
@@ -30922,10 +31494,19 @@ class cuda_backend final : public backend {
                 std::fprintf(stderr, "nemochonk: batch graph on: a batched decode step of plain rows runs as one captured "
                              "graph a GPU (MAYA_NC_BATCH_GRAPH)\n");
             }
+            if (bg_key_win_ && !bgraph_win_said_) {
+                bgraph_win_said_ = true;
+                std::fprintf(stderr, "nemochonk: batch graph on for steps with verify windows: one graph a GPU for each "
+                             "composition of conversations and rows, at most %d kept (MAYA_NC_BATCH_GRAPH_WIN)\n",
+                             bgraph_max_);
+            }
             if (bgraph_log_ == 1) {
-                std::fprintf(stderr, "nemochonk: batch graph: capture %llu, %d conversations, %.1f ms (%.1f ms in all), "
-                             "%zu sets held; %llu steps replayed, %llu uncaptured\n", (unsigned long long) bg_caps_, R, ms,
-                             bg_cap_ms_, bgraphs_.size(), (unsigned long long) bg_steps_, (unsigned long long) bg_plain_);
+                std::string comp;
+                for (const BatchGrp & g : grp) { comp += (comp.empty() ? "" : "+") + std::to_string(g.n); }
+                std::fprintf(stderr, "nemochonk: batch graph: capture %llu, %d conversations (rows %s), %.1f ms (%.1f ms "
+                             "in all), %zu sets held; %llu steps replayed, %llu uncaptured\n",
+                             (unsigned long long) bg_caps_, (int) grp.size(), comp.c_str(), ms, bg_cap_ms_,
+                             bgraphs_.size(), (unsigned long long) bg_steps_, (unsigned long long) bg_plain_);
             }
         }
         it->second.last_use = ++bg_tick_;
@@ -30948,7 +31529,9 @@ class cuda_backend final : public backend {
             }
             NCCK(cudaGetLastError());
         }
-        for (const BatchGrp & g : grp) { bg_pos_h_[g.r0] = g.pos0; }
+        for (const BatchGrp & g : grp) {
+            for (int q = 0; q < g.n; ++q) { bg_pos_h_[g.r0 + q] = g.pos0; }   // (a row adds its place in the group)
+        }
         for (int di = 0; di < tp_n_; ++di) {
             DevCtx & d = devs_[(size_t) di];
             cudaSetDevice(d.runtime);
@@ -30960,6 +31543,7 @@ class cuda_backend final : public backend {
             NCCK(cudaGraphLaunch(it->second.execs[di], d.stream));
         }
         used = it->second.n_syncs;
+        if (bg_key_win_) { ++bg_win_steps_; }
         return true;
     }
 #else
@@ -30983,15 +31567,31 @@ class cuda_backend final : public backend {
             if (s.seq >= 0 && s.logits_out != nullptr) { v.push_back(&s); }
         }
         dhead_note_steps(in);   // MAYA_NC_MTP_DRAFT_VOCAB: the conversations' own tokens
-        bool ok = v.size() >= 2 && (int) v.size() <= kVerifyWindow && (int) v.size() < kBcRecvRows &&
-                  (int64_t) v.size() <= (int64_t) batch_max_ && K_ == 128 && Vh_ <= 64;
+        // batched drafting: an entry may carry drafts after its token (step_input::more): its rows are a verify
+        // window on its sequence. R counts every entry's rows; without drafts R is the entry count.
+        size_t R = 0;
+        const auto n_more_of = [](const step_input & s) { return (s.n_more > 0 && s.more != nullptr) ? (int) s.n_more : 0; };
+        for (const step_input * sp : v) { R += (size_t) 1 + (size_t) n_more_of(*sp); }
+        bool ok = v.size() >= 2 && (int) R <= kVerifyWindow && (int) R < kBcRecvRows &&
+                  (int64_t) R <= (int64_t) batch_max_ && K_ == 128 && Vh_ <= 64;
         for (size_t i = 0; ok && i < v.size(); ++i) {
             const step_input & s = *v[i];
             if (s.ablate) { ok = false; break; }
             if (s.seq >= (int32_t) seqs_.size() || !seqs_[(size_t) s.seq]) { ok = false; break; }
             if (s.token < 0 || (uint32_t) s.token >= info_.n_vocab) { ok = false; break; }
             const SeqGpu & st = *seqs_[(size_t) s.seq];
-            if (st.len + 1 > n_ctx_ || st.vw_active) { ok = false; break; }
+            const int nm = n_more_of(s);
+            if (st.len + 1 + nm > n_ctx_ || st.vw_active) { ok = false; break; }
+            if (nm > 0) {
+                // a window's rows are cut back by window_keep (the K/V cut, the gdp rows of vw_gdp_, the MTP head's
+                // deferred catch-up from the sequence's verify_hidden rows): so it must be a verify window, past
+                // the sequence's first input, and inside one K/V mode
+                if (!s.verify_window || st.len == 0) { ok = false; break; }
+                if (kv_auto_ && st.kv_mode == 1 && st.len < kv_switch_ && st.len + 1 + nm > kv_switch_) { ok = false; break; }
+                for (int q = 0; q < nm; ++q) {
+                    if (s.more[q] < 0 || (uint32_t) s.more[q] >= info_.n_vocab) { ok = false; break; }
+                }
+            }
             for (size_t j = 0; j < i; ++j) {
                 if (v[j]->seq == s.seq) { ok = false; break; }
             }
@@ -31003,19 +31603,35 @@ class cuda_backend final : public backend {
                          std::min(kVerifyWindow, kBcRecvRows - 1));
         }
         ++pool_tick_;
-        for (const step_input * sp : v) {   // index pages for each sequence's new row
+        bg_env();
+        if (bgraph_win_ == 1) {
+            // batch graph with windows: the entries in ascending sequence order, so that the callers' turn order
+            // does not make a composition of every rotation (each entry keeps its rows and its outputs)
+            std::vector<int32_t>  ids;
+            std::vector<uint32_t> order;
+            for (const step_input * sp : v) { ids.push_back(sp->seq); }
+            nc::bd_canon_order(ids.data(), ids.size(), order);
+            std::vector<const step_input *> vs(v.size());
+            for (size_t i = 0; i < v.size(); ++i) { vs[i] = v[order[i]]; }
+            v.swap(vs);
+        }
+        for (const step_input * sp : v) {   // index pages for each sequence's new row(s)
             need(sp->seq);
             SeqGpu & st = *seqs_[(size_t) sp->seq];
-            idx_ensure(st, st.len + 1);
+            idx_ensure(st, st.len + 1 + n_more_of(*sp));
         }
         std::vector<BatchGrp> grp(v.size());
-        std::vector<int32_t>  toks(v.size());
-        for (size_t i = 0; i < v.size(); ++i) {
+        std::vector<int32_t>  toks(R);
+        for (size_t i = 0, r = 0; i < v.size(); ++i) {
             need(v[i]->seq);
+            const int nm = n_more_of(*v[i]);
             grp[i].st = seqs_[(size_t) v[i]->seq].get();
-            grp[i].r0 = (int) i;
+            grp[i].r0 = (int) r;
+            grp[i].n  = 1 + nm;
+            grp[i].vw = nm > 0;
             grp[i].st->vw_active = false;
-            toks[i] = v[i]->token;
+            toks[r++] = v[i]->token;
+            for (int q = 0; q < nm; ++q) { toks[r++] = v[i]->more[q]; }
         }
         last_step_warmup_ = false;
         if (!any_offload_) { sync_exp_stats(); }
@@ -31026,8 +31642,9 @@ class cuda_backend final : public backend {
         const int nv = (int) m_.hp.n_vocab;
         // rows whose decoder takes the compact nucleus path get the GPU summary (the single path's
         // extract_nucleus_rows, the same summary a one-token append gives) instead of a synchronous n_vocab copy and
-        // a CPU pass; a row the summary does not cover, or any non-finite row, gets the full row as before.
-        // MAYA_NC_BATCH_NUCLEUS=0 copies every row (the reference).
+        // a CPU pass; an entry with a row the summary does not cover, or any non-finite row, gets its full rows as
+        // before (a window: all of its rows as summaries or none). MAYA_NC_BATCH_NUCLEUS=0 copies every row (the
+        // reference).
         static const bool batch_nuc_env = (env_flag("MAYA_NC_BATCH_NUCLEUS") != 0);
         std::vector<uint8_t> got_nuc(v.size(), 0);
         bool any_nuc = false;
@@ -31037,14 +31654,17 @@ class cuda_backend final : public backend {
         }
         if (batch_nuc_env && any_nuc) {
             std::vector<top_nucleus> nucs;
-            if (extract_nucleus_rows((int) v.size(), 0, 1.0f, 0.0f, nucs, /*check_cover=*/false) &&
-                nucs.size() == v.size()) {
+            if (extract_nucleus_rows((int) R, 0, 1.0f, 0.0f, nucs, /*check_cover=*/false) && nucs.size() == R) {
                 for (size_t j = 0; j < v.size(); ++j) {
                     const step_input & s = *v[j];
                     if (!s.want_nucleus || !s.nucleus_out) { continue; }
-                    if (!sampler::nucleus_covers(nucs[j], s.nucleus_top_k, s.nucleus_top_p, s.nucleus_min_p,
-                                                 (int32_t) nv)) { continue; }
-                    s.nucleus_out->assign(1, nucs[j]);
+                    bool cov = true;
+                    for (int q = 0; cov && q < grp[j].n; ++q) {
+                        cov = sampler::nucleus_covers(nucs[(size_t) (grp[j].r0 + q)], s.nucleus_top_k, s.nucleus_top_p,
+                                                      s.nucleus_min_p, (int32_t) nv);
+                    }
+                    if (!cov) { continue; }
+                    s.nucleus_out->assign(nucs.begin() + grp[j].r0, nucs.begin() + grp[j].r0 + grp[j].n);
                     s.logits_out->clear();
                     got_nuc[j] = 1;
                 }
@@ -31053,40 +31673,65 @@ class cuda_backend final : public backend {
         for (size_t j = 0; j < v.size(); ++j) {
             if (got_nuc[j]) { continue; }
             std::vector<float> & out = *v[j]->logits_out;
-            out.resize((size_t) nv);
+            out.resize((size_t) grp[j].n * (size_t) nv);
             for (int di = 0; di < tp_n_; ++di) {
                 const TpShard & sh = devs_[(size_t) di].sh;
                 cudaSetDevice(devs_[(size_t) di].runtime);
-                NCCK(cudaMemcpy(out.data() + (size_t) sh.v0, devs_[(size_t) di].ws.logits + j * (size_t) sh.v_n,
-                                (size_t) sh.v_n * sizeof(float), cudaMemcpyDeviceToHost));
+                for (int q = 0; q < grp[j].n; ++q) {
+                    NCCK(cudaMemcpy(out.data() + (size_t) q * (size_t) nv + (size_t) sh.v0,
+                                    devs_[(size_t) di].ws.logits + (size_t) (grp[j].r0 + q) * (size_t) sh.v_n,
+                                    (size_t) sh.v_n * sizeof(float), cudaMemcpyDeviceToHost));
+                }
             }
         }
-        if (mtp_) {   // the MTP head's catch-up for each sequence, as a one-token append does (after the logits)
-            for (size_t j = 0; j < v.size(); ++j) {
-                SeqGpu & st = *grp[j].st;
-                if (grp[j].pos0 == 0) { continue; }
+        for (size_t j = 0; j < v.size(); ++j) {
+            SeqGpu & st = *grp[j].st;
+            if (grp[j].vw) {
+                // a window's sequence is left as a windowed append leaves it: window_keep() can cut it back, and the
+                // MTP head's catch-up over its tokens waits for the next draft (or flush), reading the sequence's
+                // verify_hidden rows (pos0 > 0 was checked)
+                st.vw_len0   = grp[j].pos0;
+                st.vw_n      = grp[j].n;
+                st.vw_row0   = grp[j].r0;
+                st.vw_active = true;
+                if (mtp_) {
+                    st.mtp_pend_toks.assign(toks.begin() + grp[j].r0, toks.begin() + grp[j].r0 + grp[j].n);
+                    st.mtp_pend_from_pos0 = false;
+                }
+            } else if (mtp_ && grp[j].pos0 != 0 && v[j]->mtp_later) {
+                // a plain row of a sequence that drafts: its catch-up waits too (one pending token, as a window
+                // cut back to its first row leaves), so the next draft's pass makes it
+                st.mtp_pend_toks.assign(1, toks[(size_t) grp[j].r0]);
+                st.mtp_pend_from_pos0 = false;
+            } else if (mtp_ && grp[j].pos0 != 0) {
+                // the MTP head's catch-up for the sequence, as a one-token append does (after the logits)
                 for (int di = 0; di < tp_n_; ++di) {
                     DevCtx & d = devs_[(size_t) di];
                     cudaSetDevice(d.runtime);
                     NCCK(cudaMemcpyAsync(d.ws.streams, st.prev_h_tp[(size_t) di], (size_t) E_ * sizeof(float),
                                          cudaMemcpyDeviceToDevice, d.stream));
                 }
-                run_mtp_batch_tp(st, &toks[j], 1, /*h_src_mode=*/0, false, false, false, nullptr, nullptr, nullptr);
+                run_mtp_batch_tp(st, &toks[(size_t) grp[j].r0], 1, /*h_src_mode=*/0, false, false, false, nullptr,
+                                 nullptr, nullptr);
             }
         }
-        counters_.inputs += (uint64_t) v.size();
+        counters_.inputs += (uint64_t) R;
         if (kv_host_check_) {
-            for (size_t j = 0; j < v.size(); ++j) { kv_host_check(*grp[j].st, grp[j].pos0, grp[j].pos0 + 1); }
+            for (size_t j = 0; j < v.size(); ++j) { kv_host_check(*grp[j].st, grp[j].pos0, grp[j].pos0 + grp[j].n); }
         }
         sync_exp_stats();
         if (any_usage) {
-            // the rows ran as one pass: each conversation that asks gets an equal share of the pass's counters (the
-            // remainder to the first rows), so the shares add up to what the pass did
+            // the rows ran as one pass: each conversation that asks gets its share of the pass's counters, so the
+            // shares add up to what the pass did - an equal share (the remainder to the first rows) when every
+            // conversation has one row, else by its rows
             const backend_counters after = counters();
             const uint64_t n = (uint64_t) v.size();
-            auto share = [n](uint64_t before, uint64_t aft, size_t j) {
+            const uint64_t rows = (uint64_t) R;
+            auto share = [&](uint64_t before, uint64_t aft, size_t j) {
                 const uint64_t d = aft - before;
-                return d / n + ((uint64_t) j < d % n ? 1u : 0u);
+                if (rows == n) { return d / n + ((uint64_t) j < d % n ? 1u : 0u); }
+                const uint64_t r0 = (uint64_t) grp[j].r0, r1 = r0 + (uint64_t) grp[j].n;
+                return d * r1 / rows - d * r0 / rows;
             };
             for (size_t j = 0; j < v.size(); ++j) {
                 if (v[j]->usage == nullptr) { continue; }
@@ -31104,11 +31749,11 @@ class cuda_backend final : public backend {
     }
 
     void run_step_batch_tp(std::vector<BatchGrp> & grp, const std::vector<int32_t> & toks) {
-        const int R = (int) grp.size();
-        for (BatchGrp & g : grp) {   // per-sequence work a one-token run_tokens_batch_tp does before its pass
+        const int R = (int) toks.size();   // rows: one per sequence, or more for a sequence with a verify window
+        for (BatchGrp & g : grp) {   // per-sequence work run_tokens_batch_tp does before its pass
             SeqGpu & st = *g.st;
             if (mtp_) { flush_mtp_tp(st); }
-            maybe_switch_kv_auto(st, 1);
+            maybe_switch_kv_auto(st, g.n);
             g.pos0 = st.len;
             if (mtp_) {
                 const int64_t mn = std::max<int64_t>(0, g.pos0 - 1);
@@ -31158,8 +31803,8 @@ class cuda_backend final : public backend {
             NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
         }
         for (BatchGrp & g : grp) {
-            for (auto & kv : g.st->kv) { kv.n = g.pos0 + 1; }
-            g.st->len = g.pos0 + 1;
+            for (auto & kv : g.st->kv) { kv.n = g.pos0 + g.n; }
+            g.st->len = g.pos0 + g.n;
         }
     }
     bool mtp_output_shared_ = false;
@@ -40189,11 +40834,16 @@ class cuda_backend final : public backend {
             bool do_sel = false;
             int  tb     = 0;
             if (use_d_pos0) {
-                if (bg_cap_ && !(T == 1 && Ih_ == 4u && fast_idx)) { throw error("nemochonk: batch graph: unexpected row group"); }
                 do_sel = use_sel;
                 const int fast_idx_cap =
                     std::min(w.idx_batch_cap,
                              std::max(1, (int) (36864u / (((size_t) Ih_ * 128u + (size_t) Ih_) * sizeof(float)))));
+                // batch graph: a plain row, or (MAYA_NC_BATCH_GRAPH_WIN) a verify window's rows scored in one batch,
+                // as the uncaptured step scores them (batch_merge_ok holds a group to min(idx_batch_cap, 16) rows)
+                if (bg_cap_ && !(Ih_ == 4u && fast_idx && T >= 1 && T <= std::min(fast_idx_cap, 16) &&
+                                 (T == 1 || (bgrp_ != nullptr && sel_only_)))) {
+                    throw error("nemochonk: batch graph: unexpected row group");
+                }
                 tb     = std::min(T - t0, do_sel ? fast_idx_cap : kVerifyWindow);
             } else {
                 const int64_t n_vis0 = pos0 + t0 + 1;
@@ -41633,7 +42283,9 @@ class cuda_backend final : public backend {
             for (size_t i = 0; i < bgrp_->size(); ++i) {
                 const BatchGrp & g  = (*bgrp_)[i];
                 auto &           gg = g.st->gdp[(size_t) l.gdp_index * (size_t) tp_n_ + (size_t) di];
-                mg.g[i] = GdpMergeGrp{gg.conv_hist, nullptr, gg.s, nullptr, g.r0, g.n};   // plain rows: no window snapshots
+                // (a window's rows: their state snapshots, rows [r0, r0 + n) of the engine-wide ones)
+                mg.g[i] = GdpMergeGrp{gg.conv_hist, g.vw ? vw.conv + (size_t) g.r0 * (vw.conv_bytes / sizeof(float)) : nullptr,
+                                      gg.s, g.vw ? vw.s + (size_t) g.r0 * (vw.s_bytes / sizeof(float)) : nullptr, g.r0, g.n};
             }
         }
 #endif
@@ -41652,7 +42304,7 @@ class cuda_backend final : public backend {
                     auto & gg = g.st->gdp[(size_t) l.gdp_index * (size_t) tp_n_ + (size_t) di];
                     gdp_conv_batch_kernel<<<grid_for(ch_loc, 256), 256, 0, st>>>(
                         w.qkv + (size_t) g.r0 * ch_loc, l.ssm_conv_w, gg.conv_hist, w.conv + (size_t) g.r0 * ch_loc,
-                        ch_loc, 1, nullptr);
+                        ch_loc, g.n, g.vw ? vw.conv + (size_t) g.r0 * (vw.conv_bytes / sizeof(float)) : nullptr);
                 }
             } else {
                 gdp_conv_batch_kernel<<<grid_for(ch_loc, 256), 256, 0, st>>>(
@@ -41758,7 +42410,8 @@ class cuda_backend final : public backend {
                         gdp_step_reg_batch_kernel<<<dim3((unsigned) sh.g_n, gy, 1u), 256, 0, st>>>(
                             w.conv + (size_t) g.r0 * ch_loc, w.decay + (size_t) g.r0 * sh.g_n,
                             w.beta + (size_t) g.r0 * (sh.g_n * R_), l.ssm_a, l.ssm_dt, gg.s,
-                            w.o_all + (size_t) g.r0 * sh.gdp_v, (int) sh.g_n, (int) Vh_, 1, nullptr, pre_norm);
+                            w.o_all + (size_t) g.r0 * sh.gdp_v, (int) sh.g_n, (int) Vh_, g.n,
+                            g.vw ? vw.s + (size_t) g.r0 * (vw.s_bytes / sizeof(float)) : nullptr, pre_norm);
                     }
                 } else {
                     gdp_step_reg_batch_kernel<<<dim3((unsigned) sh.g_n, gy, 1u), 256, 0, st>>>(
@@ -41818,7 +42471,7 @@ class cuda_backend final : public backend {
                                      std::max(1, (int) (36864u / (((size_t) Ih_ * 128u + (size_t) Ih_) * sizeof(float)))));
         int rows = 0;
         for (const BatchGrp & g : *bgrp_) {
-            const SeqGpu::KvSt & kg = g.st->kv[(size_t) l.sparse_index * (size_t) tp_n_ + (size_t) di];
+            const SeqGpu::KvSt & kg = grp_kv(g, l, di);
             if (!kg.idx0) { return false; }
             if (kg.own < 0 || kg.own >= tp_n_ || g.n < 1 || g.n > idx_cap || g.r0 != rows) { return false; }
             if (g.pos0 + 1 <= (int64_t) topk_ && g.pos0 + g.n > (int64_t) topk_) { return false; }
@@ -41910,7 +42563,7 @@ class cuda_backend final : public backend {
                 NcAttnRows  ar{};
                 bool any_idx = false;
                 for (const BatchGrp & g : *bgrp_) {
-                    SeqGpu::KvSt & kg = g.st->kv[(size_t) l.sparse_index * (size_t) tp_n_ + (size_t) di];
+                    SeqGpu::KvSt & kg = grp_kv(g, l, di);
                     if (kg.pool_rows >= 0 && g.pos0 + g.n > kg.pool_rows) {   // the row must be mapped
                         throw error(strf_("index pool: row %lld not mapped (%lld rows)", (long long) g.pos0, (long long) kg.pool_rows));
                     }
@@ -41948,7 +42601,7 @@ class cuda_backend final : public backend {
                 for (int o = 0; o < tp_n_; ++o) { last_slot[o] = -1; }
                 for (const BatchGrp & g : *bgrp_) {
                     if (!(g.pos0 + 1 > (int64_t) topk_)) { continue; }   // its rows read their first rows: no selection
-                    SeqGpu::KvSt & kg = g.st->kv[(size_t) l.sparse_index * (size_t) tp_n_ + (size_t) di];
+                    SeqGpu::KvSt & kg = grp_kv(g, l, di);
                     if (kg.own != di) { last_slot[kg.own] = g.r0; continue; }
                     w.idx_q = iq0 + (size_t) g.r0 * (size_t) iqdim;
                     w.idx_w = iw0 + (size_t) g.r0 * (size_t) Ih_;
@@ -41988,20 +42641,21 @@ class cuda_backend final : public backend {
 #endif
             for (size_t gi = 0; gi < bgrp_->size(); ++gi) {
                 const BatchGrp & g = (*bgrp_)[gi];
-                SeqGpu::KvSt & kg = g.st->kv[(size_t) l.sparse_index * (size_t) tp_n_ + (size_t) di];
+                SeqGpu::KvSt & kg = grp_kv(g, l, di);
                 const int gm = g.st->kv_mode;
-                kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), 1u, 1), 32, 0, st>>>(
+                const unsigned gn = (unsigned) g.n;   // 1, or a verify window's rows
+                kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), gn, 1), 32, 0, st>>>(
                     kg.k, w.k + (size_t) g.r0 * D_, (int) D_, gm, g.pos0, nullptr,
-                    kv_stream_on_ ? kg.hd_k : nullptr, kv_res_b, 1);
-                kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), 1u, 1), 32, 0, st>>>(
+                    kv_stream_on_ ? kg.hd_k : nullptr, kv_res_b, g.n);
+                kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), gn, 1), 32, 0, st>>>(
                     kg.v, w.v + (size_t) g.r0 * Vd_, (int) Vd_, gm, g.pos0, nullptr,
-                    kv_stream_on_ ? kg.hd_v : nullptr, kv_res_b, 1);
-                if (kg.pool_rows >= 0 && g.pos0 + 1 > kg.pool_rows) {   // the row must be mapped
+                    kv_stream_on_ ? kg.hd_v : nullptr, kv_res_b, g.n);
+                if (kg.pool_rows >= 0 && g.pos0 + g.n > kg.pool_rows) {   // the rows must be mapped
                     throw error(strf_("index pool: row %lld not mapped (%lld rows)", (long long) g.pos0, (long long) kg.pool_rows));
                 }
                 if (!kg.no_idx) {
-                    kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), 1u, 1), 32, 0, st>>>(
-                        kg.idx_k, w.idx_k_norm + (size_t) g.r0 * Id_, (int) Id_, idx_mode_b, g.pos0, nullptr, nullptr, 0, 1);
+                    kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), gn, 1), 32, 0, st>>>(
+                        kg.idx_k, w.idx_k_norm + (size_t) g.r0 * Id_, (int) Id_, idx_mode_b, g.pos0, nullptr, nullptr, 0, g.n);
                 }
                 NCCK(cudaGetLastError());
                 w.qkv      = qkv0 + (size_t) g.r0 * (size_t) qdim_loc;
@@ -42010,7 +42664,7 @@ class cuda_backend final : public backend {
                 w.attn_out = ao0 + (size_t) g.r0 * (size_t) adim_loc;
                 bc_grp_k0_ = (uint32_t) g.r0; bc_grp_row0_ = g.r0;
                 try {
-                    run_sparse_attn_core(kg, w, (int) sh.h_n, g.pos0, 1, false, false, st, gm);
+                    run_sparse_attn_core(kg, w, (int) sh.h_n, g.pos0, g.n, false, false, st, gm);
                 } catch (...) {
                     w.qkv = qkv0; w.idx_q = iq0; w.idx_w = iw0; w.attn_out = ao0; bc_grp_k0_ = 0; bc_grp_row0_ = 0;
                     throw;
@@ -44204,10 +44858,16 @@ class cuda_backend final : public backend {
                         NCCK(cudaMemcpyAsync(verify_hidden(st, di), d.ws.hidden, (size_t) T * E_ * sizeof(float),
                                              cudaMemcpyDeviceToDevice, d.stream));
                     }
-                    if (bgrp_) {   // each sequence keeps its own row's hidden state
+                    if (bgrp_) {   // each sequence keeps its own (last) row's hidden state
                         for (const BatchGrp & g : *bgrp_) {
-                            NCCK(cudaMemcpyAsync(g.st->last_h_tp[(size_t) di], d.ws.hidden + (size_t) g.r0 * E_,
+                            NCCK(cudaMemcpyAsync(g.st->last_h_tp[(size_t) di],
+                                                 d.ws.hidden + (size_t) (g.r0 + g.n - 1) * E_,
                                                  (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, d.stream));
+                            if (g.vw) {   // ... and a window its rows', as a windowed append keeps them
+                                NCCK(cudaMemcpyAsync(verify_hidden(*g.st, (size_t) di), d.ws.hidden + (size_t) g.r0 * E_,
+                                                     (size_t) g.n * E_ * sizeof(float), cudaMemcpyDeviceToDevice,
+                                                     d.stream));
+                            }
                         }
                     } else {
                         NCCK(cudaMemcpyAsync(st.last_h_tp[(size_t) di], d.ws.hidden + (size_t) (T - 1) * E_,

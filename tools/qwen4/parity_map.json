@@ -362,6 +362,9 @@
     "setting:MAYA_NC_BATCH_GRAPH",
     "setting:MAYA_NC_BATCH_GRAPH_MAX",
     "setting:MAYA_NC_BATCH_GRAPH_LOG",
+    "setting:MAYA_NC_BATCH_GRAPH_WIN",
+    "setting:MAYA_NC_BATCH_DRAFT",
+    "setting:MAYA_NC_BATCH_DRAFT_STATS",
     "setting:MAYA_NC_PREFILL_INTERLEAVE",
     "setting:MAYA_NC_SEQ_PREALLOC",
     "setting:MAYA_NC_PAR_DRAFT_MAX"

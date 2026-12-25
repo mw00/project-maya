@@ -127,6 +127,11 @@ struct serve_options {
     // --parallel above 1 drafts (each conversation its own decode loop and draft policy); par_draft_max > 0
     // (MAYA_NC_PAR_DRAFT_MAX): only while at most that many conversations decode, else plain batched steps for every one.
     int                  par_draft_max     = 0;
+    // batched drafting (MAYA_NC_BATCH_DRAFT=mtp): while more than max(1, par_draft_max) conversations decode, every
+    // one drafts, the MTP head drafts for all of them in one backend::draft_batch(), and a round's verify windows
+    // (each conversation's pending token and its drafts) go through ONE batched step, the drafts fitted to its rows
+    // by expected value (nc_draft.h, bd_fit). Otherwise, and when unset, a round is the one above.
+    bool                 batch_draft       = false;
     std::vector<int32_t> end_ids;                // the end set (4.4): INFO eos=
     int                  stat_every     = 8;     // a STAT line after every n-th T (0: none)
     int                  snapshots_max  = 8;     // restore points kept (0: none, a prompt is reused only from the
