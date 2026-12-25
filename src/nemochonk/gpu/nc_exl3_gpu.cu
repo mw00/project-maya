@@ -1177,9 +1177,11 @@ __device__ void nc_block_wmma_s(const uint32_t* __restrict__ tr, int ld, int tc0
                 const uint4 x0 = xr[0], x1 = xr[1];
                 const nc_u8 bw = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
                 c[b] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, __builtin_bit_cast(nc_h16, bw), c[b]);
+                // (the slice's matrix op here, before the next slice's wt stores: unpinned, the compiler decoded all 8
+                //  slices first and ran the 8 matrix ops last, 8 slices x (A + NB B) operands live - 236 VGPRs at NR
+                //  16, spills from 32, 415 ISA; sched_barrier did not hold it)
+                asm volatile("" : "+v"(c[b]) : : "memory");
             }
-            // (no instruction crosses a slice: unscheduled, the unrolled loop hoisted every slice's xb reads, 8 NB
-            //  operands of 8 registers - 236 VGPRs at NR 16 and spills from NR 32, 415)
             __builtin_amdgcn_sched_barrier(0);
         }
         if (q + 1 < nq) {   // (the other buffer: every warp left it at the last iteration's barrier)
