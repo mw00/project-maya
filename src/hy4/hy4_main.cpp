@@ -95,6 +95,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -110,6 +111,17 @@
 #include <mutex>
 #include <random>
 #include <thread>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 #if defined(__AVX2__)
 #include <immintrin.h>
 #if defined(_MSC_VER)
@@ -2776,7 +2788,92 @@ bool pick_drafting(hy4::Options& o, const std::string& how, const std::string& a
     return true;
 }
 
-int main(int argc, char** argv) {
+void hy4_terminate_handler() {
+    try {
+        if (const std::exception_ptr e = std::current_exception()) std::rethrow_exception(e);
+        std::fprintf(stderr, "maya-hy4: terminate called without an active exception\n");
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "maya-hy4: terminate: %s\n", e.what());
+    } catch (...) {
+        std::fprintf(stderr, "maya-hy4: terminate: unknown exception\n");
+    }
+    std::fflush(nullptr);
+    std::_Exit(3);
+}
+
+#if defined(_WIN32)
+void hy4_append_str(char* buf, size_t cap, size_t& pos, const char* s) {
+    while (*s && pos < cap) buf[pos++] = *s++;
+}
+void hy4_append_hex(char* buf, size_t cap, size_t& pos, uint64_t val, int digits) {
+    static const char hex[] = "0123456789ABCDEF";
+    for (int i = digits - 1; i >= 0 && pos < cap; --i) {
+        buf[pos++] = hex[(val >> (i * 4)) & 0xFu];
+    }
+}
+LONG WINAPI hy4_unhandled_exception(EXCEPTION_POINTERS* ep) {
+    char buf[160];
+    size_t pos = 0;
+    const DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0u;
+    const uint64_t addr = (ep && ep->ExceptionRecord) ? (uint64_t) (uintptr_t) ep->ExceptionRecord->ExceptionAddress : 0u;
+    hy4_append_str(buf, sizeof(buf), pos, "maya-hy4: fatal unhandled exception 0x");
+    hy4_append_hex(buf, sizeof(buf), pos, (uint64_t) code, 8);
+    hy4_append_str(buf, sizeof(buf), pos, " at 0x");
+    hy4_append_hex(buf, sizeof(buf), pos, addr, (int) (sizeof(void*) * 2));
+    hy4_append_str(buf, sizeof(buf), pos, "\n");
+    HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+    if (h != nullptr && h != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(h, buf, (DWORD) pos, &written, nullptr);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#else
+void hy4_write_stderr_raw(const char* s) {
+    size_t n = 0;
+    while (s[n] != '\0') ++n;
+    while (n > 0) {
+        const ssize_t w = ::write(2, s, n);
+        if (w <= 0) break;
+        s += w;
+        n -= (size_t) w;
+    }
+}
+void hy4_crash_signal(int sig) {
+    switch (sig) {
+        case SIGSEGV: hy4_write_stderr_raw("maya-hy4: fatal signal SIGSEGV (11)\n"); break;
+        case SIGABRT: hy4_write_stderr_raw("maya-hy4: fatal signal SIGABRT (6)\n"); break;
+        case SIGFPE:  hy4_write_stderr_raw("maya-hy4: fatal signal SIGFPE (8)\n"); break;
+#ifdef SIGBUS
+        case SIGBUS:  hy4_write_stderr_raw("maya-hy4: fatal signal SIGBUS (7)\n"); break;
+#endif
+        default:      hy4_write_stderr_raw("maya-hy4: fatal signal\n"); break;
+    }
+    std::signal(sig, SIG_DFL);
+    std::raise(sig);
+}
+#endif
+
+void install_crash_handlers() {
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
+    std::set_terminate(hy4_terminate_handler);
+#if defined(_WIN32)
+    SetUnhandledExceptionFilter(hy4_unhandled_exception);
+#else
+    struct sigaction sa{};
+    sa.sa_handler = hy4_crash_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESETHAND;
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGABRT, &sa, nullptr);
+    sigaction(SIGFPE, &sa, nullptr);
+#ifdef SIGBUS
+    sigaction(SIGBUS, &sa, nullptr);
+#endif
+#endif
+}
+
+int hy4_main_impl(int argc, char** argv) {
     hy4::Options o;
     std::string ids_arg, kld;
     int gen = 0, chunks = 0;
@@ -3196,4 +3293,19 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "\n");
     }
     return 0;
+}
+
+int main(int argc, char** argv) {
+    install_crash_handlers();
+    try {
+        return hy4_main_impl(argc, argv);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "maya-hy4: fatal exception: %s\n", e.what());
+        std::fflush(stderr);
+        return 1;
+    } catch (...) {
+        std::fprintf(stderr, "maya-hy4: fatal unknown exception\n");
+        std::fflush(stderr);
+        return 1;
+    }
 }

@@ -1521,7 +1521,7 @@ struct Model::Impl {
         k::rmsnorm(y, (size_t) E, T, E, post_w, g.eps, y, (size_t) E, s);
         if (maya::ablcap::on()) {
             if (tpm <= 0) maya::ablcap::put(y, T, E, s);
-        } else {
+        } else if (gp.abl_r != nullptr) {
             k::project_out(y, gp.abl_r, abl_scale, E, T, s);
         }
         if (dump_out != nullptr)
@@ -2844,7 +2844,7 @@ struct Model::Impl {
              (alias_eg_kvo ? 0 : A * (hc + 1) * E) + hcur_rows * E;
         f += sy_floats + W * E + (size_t) W * g.n_vocab;                                       // (the sets' y, head)
         f += W * E / 32;                                                                        // (the side stream's)
-        const size_t qk = std::max({H * (size_t) g.v_mla, ff, H * (size_t) g.kv_lora, (size_t) g.q_lora, egc, E});
+        const size_t qk = std::max({H * (size_t) g.v_mla, ff, H * (size_t) g.kv_row(), (size_t) g.q_lora, egc, E});
         f16 = std::max(A * qk, Ts * std::max({E, lat, ffe_full})) + kBand + 16 * Ts * ffe + (lat16_on ? Ts * lat : 0) +
               ((size_t) ta() < T ? wcache_n() : 0);
         ints = Ts * 16 + 3 * T + A * maxk + A + 2 * 16 * Ts + 1024 + (16 * Ts / 32 + 1024) + 4 * 16 * W + W * qk / 4 +
@@ -5861,7 +5861,7 @@ struct Model::Impl {
         const size_t lat = (size_t) g.n_lat, ff = (size_t) (gp.sFF ? gp.sFF : g.n_ff), ffe_full = (size_t) g.n_ff_exp,
                      ffe = (size_t) (gp.sFFE ? std::min<int>(gp.sFFE, g.n_ff_exp) : g.n_ff_exp), Tp = (size_t) Tc;
         const size_t egc = (size_t) std::max(1, pk.eg.cols()) * std::max(1, pk.eg.head_dim);
-        const size_t qk = std::max({H * (size_t) g.v_mla, ff, H * (size_t) g.kv_lora, (size_t) g.q_lora, egc, E});
+        const size_t qk = std::max({H * (size_t) g.v_mla, ff, H * (size_t) g.kv_row(), (size_t) g.q_lora, egc, E});
         const size_t npool = (size_t) (o.max_ctx / g.ix_kpool + 1);
         const size_t att = gp.helper_only ? 1024 : dense_att_values(kSub, H, (size_t) g.n_swa, (size_t) dense_max);
         // (the attention's, the Engram's and the lead layer's dense FFN's rows: ta() in the load's carve;
@@ -6858,7 +6858,6 @@ struct Model::Impl {
             }
         }
         if (n_partial == 0 && !o.profile_out.empty()) CK(cudaMallocHost(&sh[0].h_ids, sizeof(int) * Tc * 16));
-        init_fp8_arena();
         if (n_partial > 0) {
             lane = std::make_unique<Lane>(o.cpu_threads);
             const bool want_map = [&] {
@@ -7070,6 +7069,8 @@ struct Model::Impl {
                 info.push_back(vb);
             }
         }
+        // Allocate optional FP8/NVFP4 dense weight cache only after staging, fetch, peer, and vision setup.
+        init_fp8_arena();
 #if defined(_WIN32) && defined(MAYA_USE_HIP)
         // AMD under Windows: the load's legacy-stream work (the counters' and the indexer pools' cudaMemset) finished
         // before any of the non-blocking streams' - nothing orders the two, and Windows' HIP submits queued work only
@@ -7373,8 +7374,35 @@ struct Model::Impl {
         } else {
             for (size_t gi = 0; gi < G.size(); ++gi) scan_layers((int) gi, L);
         }
-        // Initialize cublasLt handles + query free VRAM; use identical min cap across all TP members (zero divergence!)
-        const size_t safety_b = 224u << 20;
+        // Initialize cublasLt handles + query free VRAM; respect --reserve-gb, unlent vision room, and --parallel N
+        // extra session caches, using identical min cap across all TP members (zero divergence!)
+        const size_t base_safety_b = 224u << 20;
+        std::vector<size_t> extra_sess_b(G.size(), 0);
+        if (n_seq_ > 1) {
+            const size_t extra = (size_t) (n_seq_ - 1);
+            const size_t pooled_b = ((size_t) (o.max_ctx / g.ix_kpool) + 1) * (size_t) g.ix_dim * pool_b();
+            const size_t ivg_b = (size_t) ring * 2 * (size_t) g.ix_dim * pool_b();
+            auto add_layer = [&](const Layer& l) {
+                if (l.gpu < 0 || (size_t) l.gpu >= G.size()) return;
+                size_t b = 0;
+                if (l.kv) {
+                    const size_t kv_b = l.res > 0 ? (size_t) l.res * kv_rb()
+                                      : (l.ring > 0 ? (size_t) l.ring * kv_rb() : (size_t) o.max_ctx * kv_rb());
+                    b += kv_b;
+                }
+                if (l.pooled) b += pooled_b;
+                if (l.ivg) b += ivg_b;
+                if (l.res > 0 && l.tag) b += sizeof(int) * (size_t) l.res;
+                extra_sess_b[(size_t) l.gpu] += b * extra;
+            };
+            for (const Layer& l : L) add_layer(l);
+            for (const auto& ml : TL) for (const Layer& l : ml) add_layer(l);
+            for (const auto& hl : hel) for (const auto& ml : hl.L) for (const Layer& l : ml) add_layer(l);
+            add_layer(M);
+            if (df.on && df.tp_shadow) for (const Layer& l : df.L) add_layer(l);
+            if (hring && head_gpu >= 0 && (size_t) head_gpu < G.size())
+                extra_sess_b[(size_t) head_gpu] += sizeof(float) * (size_t) ring * (size_t) g.n_embd * extra;
+        }
         std::vector<size_t> avail(G.size(), 0);
         for (size_t gi = 0; gi < G.size(); ++gi) {
             Gpu& gp = G[gi];
@@ -7412,6 +7440,9 @@ struct Model::Impl {
             if (!gp.fp8_algos) gp.fp8_algos = std::make_shared<std::map<Gpu::LtKey, cublasLtMatmulAlgo_t>>();
             if (!gp.fp8_wcache) gp.fp8_wcache = std::make_shared<std::map<const uint8_t*, Gpu::Fp8Entry>>();
             if (wcache_on && gp.blas_lt && gp.fp8_sa) {
+                const size_t reserve_b = (size_t) (std::max(0.0, o.reserve_of(gi)) * (1024.0 * 1024.0 * 1024.0));
+                const size_t vis_b = (vis && !vis_lent && (int) gi == head_gpu && vis_room > 0.0) ? (size_t) vis_room : 0;
+                const size_t safety_b = std::max(base_safety_b, reserve_b) + extra_sess_b[gi] + vis_b;
                 size_t fr = 0, tot = 0;
                 if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr > safety_b) avail[gi] = fr - safety_b;
             }
@@ -13479,7 +13510,7 @@ struct Model::Impl {
                         }
                         const bool sh_bf16_out =
 #if !defined(MAYA_USE_HIP)
-                            !ablating() && T >= 64 &&
+                            gp.defer && tp_x_bf16_plan(tp) && !head_member() && !ablating() && T >= 64 &&
                             ((T & 3) == 0
 #if defined(MAYA_HY4_HAS_SM120A)
                              || (can_nvfp4_mat(gp, l.sh_down, T) && can_nvfp4_mat(gp, l.rup, T))
@@ -13533,7 +13564,7 @@ struct Model::Impl {
                         }
                         const bool sh_bf16_out =
 #if !defined(MAYA_USE_HIP)
-                            !ablating() && T >= 64 &&
+                            gp.defer && tp_x_bf16_plan(tp) && !head_member() && !ablating() && T >= 64 &&
                             ((T & 3) == 0
 #if defined(MAYA_HY4_HAS_SM120A)
                              || (can_nvfp4_mat(gp, l.sh_down, T) && can_nvfp4_mat(gp, l.rup, T))
