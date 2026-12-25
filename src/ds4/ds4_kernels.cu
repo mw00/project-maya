@@ -7479,7 +7479,7 @@ void hc_mix_split_bf16(const float* h, const uint16_t* fn16, int hcdim, int n_mi
 }
 void hc_pre_norm(const float* h, const float* mix, const float* w, int dim, int hc, int T, float eps, float* x,
                  cudaStream_t s, uint16_t* x16) {
-    if (hc == 4 && dim <= 8192) {
+    if (hc == 4 && dim <= 8192 && T > 16) {
         if ((dim & 7) == 0 && (((uintptr_t) h | (uintptr_t) x | (uintptr_t) w) & 31u) == 0u &&
             (x16 == nullptr || ((uintptr_t) x16 & 15u) == 0u)) {
             pdl_launch(hc_pre_norm4_vec8_kernel, T, 256, 0, s, h, mix, w, dim, eps, x, x16);
