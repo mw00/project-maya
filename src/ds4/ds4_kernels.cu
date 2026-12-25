@@ -9857,5 +9857,51 @@ void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, in
     }
 }
 
+namespace {
+
+__global__ void __launch_bounds__(kThreads) cpu_light_gather_kernel(float* __restrict__ hx,
+                                                                    const float* __restrict__ x,
+                                                                    const int* __restrict__ row_tok,
+                                                                    const int* __restrict__ prow, int dim) {
+    const int p = blockIdx.y;
+    const int t = row_tok[prow[p]];
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < dim; e += gridDim.x * blockDim.x)
+        hx[(size_t) p * dim + e] = x[(size_t) t * dim + e];
+}
+
+__global__ void __launch_bounds__(kThreads) cpu_light_add_kernel(float* __restrict__ acc,
+                                                                 const float* __restrict__ hy,
+                                                                 const int* __restrict__ lidx,
+                                                                 const int* __restrict__ pos,
+                                                                 const float* __restrict__ w, int k, int dim) {
+    const int e = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (e >= dim) return;
+    bool any = false;
+    for (int i = 0; i < k; ++i) {
+        const int r = pos[(size_t) t * kPicks + i];
+        any = any || (r >= 0 && lidx[r] >= 0);
+    }
+    if (!any) return;
+    float a = acc[(size_t) t * dim + e];
+    for (int i = 0; i < k; ++i) {
+        const int r = pos[(size_t) t * kPicks + i];
+        const int p = r >= 0 ? lidx[r] : -1;
+        if (p >= 0) a = __fmaf_rn(w[(size_t) t * kPicks + i], hy[(size_t) p * dim + e], a);
+    }
+    acc[(size_t) t * dim + e] = a;
+}
+
+}  // namespace
+
+void cpu_light_gather(float* hx, const float* x, const int* row_tok, const int* prow, int n, int dim, cudaStream_t s) {
+    if (n > 0) cpu_light_gather_kernel<<<dim3(cdiv(dim, kThreads * 4), n), kThreads, 0, s>>>(hx, x, row_tok, prow, dim);
+}
+
+void cpu_light_add(float* acc, const float* hy, const int* lidx, const int* pos, const float* w, int T, int k, int dim,
+                   cudaStream_t s) {
+    if (T > 0) cpu_light_add_kernel<<<dim3(cdiv(dim, kThreads), T), kThreads, 0, s>>>(acc, hy, lidx, pos, w, k, dim);
+}
+
 }  // namespace maya::ds4
 
