@@ -66,6 +66,15 @@ const size = (b) => (b >= 1e8 ? `${fmt(b / 1e9, b < 1e10 ? 1 : 0)} GB` : null);
 // the others by the setup's backend
 export const backendOf = (m) => (m.family === "qwen4moe" || m.family === "nemochonk" ? qwen4moeBackend(m.command && m.command.args)
   : m.backend === "hip" ? "HIP" : m.backend === "intel" ? "Intel Arc (SYCL)" : m.backend === "metal" ? "Metal" : "CUDA");
+// the GPUs row's cards: the list of THIS model's own backend - a CUDA config its NVIDIA cards, an Intel config its
+// Arc cards (the server sends every engine's list: models.py listing's gpus_by_backend). The running backend's list
+// stays `gpus` for an older server, or for a config that computes on the CPU (its GPUs are kept for a GPU build).
+const BK_OF = {"CUDA": "cuda", "HIP": "hip", "Intel Arc (SYCL)": "intel"};
+export const gpusFor = (m) => {
+  const by = (MS.data && MS.data.gpus_by_backend) || {};
+  const own = by[BK_OF[backendOf(m)] || ""];
+  return own !== undefined ? own : ((MS.data && MS.data.gpus) || []);
+};
 const setUpOn = (w) => {
   const d = w ? new Date(String(w).replace(" ", "T")) : null;
   return d && !Number.isNaN(d.getTime()) ? `set up ${d.toLocaleDateString([], {month: "short", day: "numeric"})}` : null;
@@ -372,14 +381,14 @@ function rawFieldsOf(m, d) {
       : glm ? "This model was set up without its image encoder: the setup adds it." : "This pack has no vision tower."}>
     <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`;
   // (Qwen4-35B-A3B / NemoChonk on the CPU: the GPUs are a setting for a build that carries their backend)
-  const anyHelper = (MS.data.gpus || []).some((g) => /\(experts helper\)/.test(g.name || ""));
+  const anyHelper = gpusFor(m).some((g) => /\(experts helper\)/.test(g.name || ""));
   const gpuHint = (m.family === "qwen4moe" || m.family === "nemochonk") && backendOf(m) === "CPU"
     ? `The GPUs a build that carries their backend will split the model across; none: the engine reads them from the config's --gpus. ${QWEN4MOE_CPU}`
     : (anyHelper && m.family === "nemochonk"
       ? "Pick the GPU(s) for the model. In a mixed Intel Arc + NVIDIA run the Arc leads and the NVIDIA card shown as experts helper computes the routed experts automatically; the card's Engine selector picks a single-vendor config instead."
       : "The engine splits the model across the GPUs picked. At least one.");
   let gpus = html`<${Row} k="gpus" label="GPUs" flag="gpu" changed=${ch("gpus")} hint=${gpuHint}
-    below=${html`<div class="mdl-gpus">${(MS.data.gpus || []).map((g) => {
+    below=${html`<div class="mdl-gpus">${gpusFor(m).map((g) => {
       const on = d.gpus.includes(g.index);
       if (/\(experts helper\)/.test(g.name || "")) {   // (the mixed run's helper card: not a lead GPU you tick)
         return html`<span class="mdl-gpu is-helper" title="Experts helper: used automatically in a mixed run; not a lead GPU">
@@ -671,7 +680,7 @@ function ik2Fields(m, d, ch) {
     return d.gpus.length >= (m.ik2_max_gpus || 2) ? [...d.gpus.slice(0, -1), i] : [...d.gpus, i];
   };
   const gpu = html`<${Row} k="gpus" label="GPUs" flag="gpu" changed=${ch("gpus")} hint=${m.ik2_gpu_hint || "Inkling 2 Mini runs on one GPU for now: NVIDIA 8 GB or more, AMD 12 GB or more (experts that do not fit stay in RAM), a Ryzen AI Max APU with 24 GB."}
-    below=${html`<div class="mdl-gpus" role=${two ? "group" : "radiogroup"} aria-label="GPU">${(MS.data.gpus || []).map((g) => {
+    below=${html`<div class="mdl-gpus" role=${two ? "group" : "radiogroup"} aria-label="GPU">${gpusFor(m).map((g) => {
       const on = two ? d.gpus.includes(g.index) : d.gpus.length === 1 && d.gpus[0] === g.index;
       return html`<button type="button" role=${two ? "checkbox" : "radio"} aria-checked=${String(on)} class="mdl-gpu" onClick=${() => setDraft({gpus: pick(g.index)})}>
         <span class="mdl-gpu__box">${on ? html`<${Icon} name="check" sm/>` : null}</span>

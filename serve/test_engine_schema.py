@@ -169,3 +169,58 @@ class UniversalPage(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+GPU_JS = r"""
+import fs from "node:fs";
+import path from "node:path";
+import {pathToFileURL} from "node:url";
+const noop = () => {};
+const el = new Proxy({}, {get: (t, k) => (k in t ? t[k] : k === "dataset" || k === "style" ? (t[k] = {})
+  : k === "classList" ? (t[k] = {add: noop, remove: noop, toggle: noop}) : noop)});
+globalThis.matchMedia = () => ({matches: false, addEventListener: noop, addListener: noop});
+globalThis.localStorage = {getItem: () => null, setItem: noop, removeItem: noop};
+globalThis.sessionStorage = globalThis.localStorage;
+globalThis.document = {documentElement: el, body: el, head: el, addEventListener: noop, querySelector: () => null,
+                       createElement: () => el};
+globalThis.window = globalThis; globalThis.addEventListener = noop;
+globalThis.location = {href: "http://x/", hash: "", search: "", pathname: "/"};
+const web = process.argv[2];
+fs.appendFileSync(path.join(web, "models.js"), "\nexport {fieldsOf};\n");
+const md = await import(pathToFileURL(path.join(web, "models.js")).href);
+const m = (backend) => ({file: "maya-x.json", family: "nemochonk", backend, running: false, model: "x", quant: "Q",
+  settings: {context: 32768, draft: "auto", images: false, gpus: [0], kv: "auto", parallel: 1, reserve_gb: null,
+             prefill_chunk: null, cpu_threads: null, expert_cache: null, env: {}, ablate: false},
+  choices: {draft: ["auto", "mtp", "none"], images: false, kv: ["auto", "f16", "q8"]},
+  command: {exe: "maya-nemochonk", args: ["--serve", "--backend", backend]}, not_yet: {}});
+md.MS.data = {gpus: [{index: 0, name: "Intel Arc Pro B70", vram_gb: 32}],
+              gpus_by_backend: {cuda: [{index: 0, name: "NVIDIA GeForce RTX 3090", vram_gb: 24}],
+                                intel: [{index: 0, name: "Intel Arc Pro B70", vram_gb: 32}],
+                                hip: [{index: 0, name: "AMD Radeon RX 7900 XTX", vram_gb: 24}]}};
+const out = {cuda: md.gpusFor(m("cuda")).map((g) => g.name), intel: md.gpusFor(m("intel")).map((g) => g.name),
+             hip: md.gpusFor(m("hip")).map((g) => g.name)};
+// (an older server has no gpus_by_backend: the running backend's list, as before)
+md.MS.data = {gpus: [{index: 0, name: "NVIDIA GeForce RTX 3090", vram_gb: 24}]};
+out.old = md.gpusFor(m("cuda")).map((g) => g.name);
+console.log(JSON.stringify(out));
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "Node.js is not installed")
+class PerBackendGpus(unittest.TestCase):
+    """A config's GPUs row lists the cards of ITS backend (a CUDA config the NVIDIA ones, an Intel one the Arc
+    ones), from the server's gpus_by_backend - not the running model's backend list."""
+
+    def test_gpus_for_the_models_own_backend(self):
+        with tempfile.TemporaryDirectory() as d:
+            web = Path(d) / "web"
+            shutil.copytree(ROOT / "serve" / "web", web)
+            (Path(d) / "t.mjs").write_text(GPU_JS, encoding="utf-8")
+            r = subprocess.run(["node", str(Path(d) / "t.mjs"), str(web)], capture_output=True, encoding="utf-8",
+                               timeout=120)
+        if r.returncode != 0:
+            raise AssertionError(r.stderr[-2000:])
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(got["cuda"], ["NVIDIA GeForce RTX 3090"])
+        self.assertEqual(got["intel"], ["Intel Arc Pro B70"])
+        self.assertEqual(got["hip"], ["AMD Radeon RX 7900 XTX"])
+        self.assertEqual(got["old"], ["NVIDIA GeForce RTX 3090"])

@@ -2187,7 +2187,11 @@ def listing(root: Path, running: str | None) -> dict:
                 if nm and backend == "intel":
                     nm += " (experts helper)"
                 gpus.append({"index": i, "name": nm, "vram_gb": nv.get("vram_gb")})
-    return {"models": models, "gpus": sorted(gpus, key=lambda g: g["index"]), "contexts": CONTEXTS}
+    # every engine's own GPU list: a config's GPUs row shows the cards of ITS backend (a CUDA config its NVIDIA cards,
+    # an Intel one its Arc cards), not the running model's (whose backend the main `gpus` list follows)
+    by_backend = {b: (gpus if b == backend else machine_gpus(b)) for b in ("cuda", "intel", "hip")}
+    return {"models": models, "gpus": sorted(gpus, key=lambda g: g["index"]), "gpus_by_backend": by_backend,
+            "contexts": CONTEXTS}
 
 
 def own_defaults(path: Path) -> bool:
