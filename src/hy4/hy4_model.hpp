@@ -49,10 +49,10 @@ struct Options {
                                   // in pinned host memory, so a prompt that leaves the sequence where the rings no
                                   // longer reach reads from the last point before the split instead of from 0 (0: none)
     std::vector<int> layer_split; // the first layer of each GPU after the first (empty: fill each GPU in turn)
-    int kv = -1;                  // the latent cache's rows: 0 F16, 1 8-bit (the latent int8 in blocks of 32 with F16
-                                  // scales, the rotated part F16; the indexer's rows F16: about 58% of the VRAM), -1
-                                  // auto - F16 where the context fits in VRAM with it, 8-bit rows where it fits
-                                  // only with them (any layout: one GPU, the layer split, tensor parallel)
+    int kv = 1;                   // the latent cache's rows: 0 F16, 1 8-bit (default; the latent int8 in blocks of 32
+                                  // with F16 scales, the rotated part F16; the indexer's rows F16: about 58% of the
+                                  // VRAM), -1 auto - F16 where the context fits in VRAM with it, 8-bit rows where it
+                                  // fits only with them (any layout: one GPU, the layer split, tensor parallel)
     int kv_streaming = -1;        // KV streaming: 0 off, 1 on, -1 auto (the default) - on where the context does not
                                   // fit in the VRAM without it (after 8-bit rows and no picture's room: a start that
                                   // failed before), or, with HY4_KV_MORE=1 (opt-in), where it gives every layer more

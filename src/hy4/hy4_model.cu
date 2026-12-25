@@ -2962,9 +2962,12 @@ struct Model::Impl {
                         tn += "; in 8-bit rows: " + t8;
                     }
                     // (--kv-streaming auto: the indexed layers' rows beyond the ring in RAM - one copy there, shared by
-                    //  the members - before a smaller group or the CPU lane: F16 rows, then 8-bit where --kv auto allows)
+                    //  the members - before a smaller group or the CPU lane: F16 rows, then 8-bit where --kv auto allows.
+                    //  When head_gpu is separate from TP members (n < ndev), DFly2 uses its own full flat shadow KV on
+                    //  head_gpu (sized in draft_plan_bytes(true)) so KV streaming on the members is fully compatible!)
+                    const bool dfly_shadow_ok = (n < (int) devs.size()) && o.kv_spill <= 0;
                     if (o.kv_streaming < 0 && !kv_auto_set && o.kv_resident == 0 && kv_auto_n > 0 &&
-                        dfly_plan_bytes() <= 0) {
+                        (dfly_plan_bytes() <= 0 || dfly_shadow_ok)) {
                         o.kv_resident = kv_auto_n;
                         double left = 0;
                         if (kv_res() > 0) {
@@ -8253,7 +8256,7 @@ struct Model::Impl {
         if (!afork)
             k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, kv_q8,
                         l.hs());
-        if (df.on && df.tp_shadow && tpm == 0 && !l.ext) {
+        if (df.on && df.tp_shadow && tpm == 0 && !l.ext && l.res == 0) {
             const int dsl = df.slot(l.il);
             if (dsl >= 0) {
                 const size_t rb = kv_rb();
@@ -12429,7 +12432,8 @@ struct Model::Impl {
     }
     bool dfly_load(std::string& err) {
         VPart vpart(kVDrafter);
-        if (kv_res() > 0) {   // (its layers read the trunk's cache rows in VRAM, not a streamed layer's ring or host rows)
+        const bool will_shadow = tp > 1 && !head_member() && !spill();
+        if (kv_res() > 0 && !will_shadow) {   // (non-shadow DFly2 reads trunk cache rows in VRAM only)
             info.push_back("INFO the DFly2 drafter is off with KV streaming (it reads the trunk's cache rows in VRAM "
                            "only): decoding without drafts");
             return true;
@@ -12626,7 +12630,7 @@ struct Model::Impl {
         }
         df.ldk = (int) maxk + W;
         const size_t e = (size_t) E, w = (size_t) W;
-        if (!hg.alloc(df.x, w * e, err) || !hg.alloc(df.e0, e, err) || !hg.alloc(df.in, 2 * e, err) ||
+        if (!hg.alloc(df.x, w * e, err) || !hg.alloc(df.e0, e, err) || !hg.alloc(df.in, std::max<size_t>(2, w) * e, err) ||
             !hg.alloc(df.t, e, err) || !hg.alloc(df.h, w * e, err) || !hg.alloc(df.cg, 2 * (size_t) ci, err) ||
             !hg.alloc(df.cg_h, w * 2 * (size_t) ci, err) || !hg.alloc(df.ch, (size_t) ci, err) || !hg.alloc(df.gu, w * 2 * df.ff, err) ||
             !hg.alloc(df.hd, w * df.ff, err) || !hg.alloc(df.top, 3, err) ||
@@ -16393,8 +16397,11 @@ struct Model::Impl {
             CK(cudaStreamWaitEvent(sh, df.ev_tp, 0));
             const size_t rb = kv_rb(), maxk = (size_t) g.ix_top_k + g.ix_kpool;
             for (int i = 0; i < df.n; ++i) {
-                CK(cudaMemcpyAsync((uint8_t*) df.L[(size_t) i].kv + (size_t) p0 * rb,
-                                   df.h_kv + (size_t) i * (size_t) Tc * rb, (size_t) T * rb,
+                const Layer& tl = TL[0][(size_t) df.tgt[(size_t) i]];
+                const uint8_t* src_kv = (tl.res > 0 && tl.hrows && !tl.hidx)
+                                            ? ((const uint8_t*) tl.hrows + (size_t) p0 * rb)
+                                            : (df.h_kv + (size_t) i * (size_t) Tc * rb);
+                CK(cudaMemcpyAsync((uint8_t*) df.L[(size_t) i].kv + (size_t) p0 * rb, src_kv, (size_t) T * rb,
                                    cudaMemcpyHostToDevice, sh));
                 if (df.tp_snap_nr > 0) {
                     CK(cudaMemcpyAsync(df.snap + (size_t) i * W * maxk, df.h_snap + (size_t) i * W * maxk,
