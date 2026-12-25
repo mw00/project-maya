@@ -839,6 +839,38 @@ class AmdWindows(unittest.TestCase):
         self.assertEqual(r, {"util": 55.5, "mem_used": 90 << 30, "mem_shared": 2 << 30})
         self.assertEqual(T.win_gpu_reading({}, self.LUID), {"util": None, "mem_used": None, "mem_shared": None})
 
+    # ADL's PMLog sensors of an RX 9070 at idle (driver 32.0.32031): clocks, temperatures, fan, activity, the PCIe
+    # link (40: Gen counted from 0, 41: lanes) and the board's power (73); no ASIC power (23) on RDNA 4
+    RX9070 = {1: 29, 2: 36, 8: 30, 9: 52, 14: 0, 15: 0, 19: 4, 20: 1, 21: 274, 27: 31, 40: 3, 41: 16, 73: 13}
+
+    class FakeAdl:
+        def __init__(self, sensors):
+            self.s = sensors
+
+        def sensors(self):
+            return self.s
+
+    def test_adl_reading(self):
+        self.assertEqual(T.adl_reading(self.RX9070),
+                         {"temp": 30.0, "power": 13.0, "pcie_gen": 4, "pcie_gen_max": 4, "pcie_width": 16})
+        # the width is its own sensor: an x8 slot is Gen4 x8, not a lower generation
+        self.assertEqual(T.adl_reading({**self.RX9070, 41: 8})["pcie_width"], 8)
+        self.assertEqual(T.adl_reading({**self.RX9070, 41: 8})["pcie_gen"], 4)
+        # an older card: the ASIC power (23) when there is no board power (73)
+        self.assertEqual(T.adl_reading({8: 61, 23: 187, 40: 2, 41: 16}),
+                         {"temp": 61.0, "power": 187.0, "pcie_gen": 3, "pcie_gen_max": 3, "pcie_width": 16})
+        self.assertEqual(T.adl_reading({}), {})
+        self.assertEqual(T.adl_reading({73: 0, 40: 9, 41: 0}), {})   # no power, a generation out of range, no lanes
+
+    def test_card_reads_adl(self):
+        g = T._WinGpu(0, adapters=self.ADAPTERS, pdh=self.FakePdh(self.VALUES), adl=self.FakeAdl(self.RX9070))
+        r = g.read()
+        self.assertEqual((r["util"], r["temp"], r["power"], r["pcie_gen"], r["pcie_width"]), (55.5, 30.0, 13.0, 4, 16))
+        # fake adapters and no ADL given: no driver is asked, the fields are absent as before
+        r = T._WinGpu(0, adapters=self.ADAPTERS, pdh=self.FakePdh(self.VALUES)).read()
+        self.assertNotIn("temp", r)
+        self.assertNotIn("pcie_gen", r)
+
     def test_card_by_amd_index(self):
         g = T._WinGpu(0, adapters=self.ADAPTERS, pdh=self.FakePdh(self.VALUES))
         self.assertTrue(g.ok())
