@@ -1229,11 +1229,11 @@ def apply(cfg: dict, settings: dict) -> dict:
                                  if settings["draft"] in ("mtp", "mtp+lookup") else "Unknown Mistral drafting mode")
             mode = "off" if settings["draft"] == "none" else settings["draft"]
             args = set_flag(args, "--drafting", mode)
-            if "expert_cache" in settings:
-                ec = _num(s, "expert_cache", 0, 1000000, "Expert cache")
-                args = set_flag(args, "--expert-cache", ec) if ec is not None else drop_flag(args, "--expert-cache")
             if isinstance(out.get("installer"), dict):
                 out["installer"]["drafting"] = mode
+        if "expert_cache" in settings:
+            ec = _num(s, "expert_cache", 0, 1000000, "Expert cache")
+            args = set_flag(args, "--expert-cache", ec) if ec is not None else drop_flag(args, "--expert-cache")
         v = _reserve_gb_each(s, "reserve_gb", max(1, len(set(gpus))), "VRAM kept free")
         args = set_flag(args, "--reserve-gb", ",".join(f"{x:g}" for x in v)) if v is not None else drop_flag(args, "--reserve-gb")
         for key, name, lo, hi, what in (("prefill_chunk", "--prefill-chunk", 16, 65536, "Prompt chunk"),
