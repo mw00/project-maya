@@ -20,10 +20,10 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 56 flags here, 54 in the plan.
 - hy4: 55 flags here, 48 in the plan.
 - distinct flags: 270 here, 264 in the plan.
-- docs/SETTINGS.md: 890 rows of its setting tables name a setting (ds4 276, hy4 140, ik2 83, ling 1, maya 241, mm3 45, shared 104); 1 more names none and is not an item (`Models page: Refusal ablation`). 781 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (781).
+- docs/SETTINGS.md: 894 rows of its setting tables name a setting (ds4 276, hy4 140, ik2 83, ling 1, maya 241, mm3 45, shared 108); 1 more names none and is not an item (`Models page: Refusal ablation`). 785 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (785).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 179, serve/server.py 21, serve/models.py 60.
 
-Rows: 124 (done 32, partial 23, planned 35, open 2, n/a 32).
+Rows: 125 (done 32, partial 23, planned 35, open 2, n/a 33).
 
 ## 2. The rows
 
@@ -104,6 +104,7 @@ Rows: 124 (done 32, partial 23, planned 35, open 2, n/a 32).
 | `nc-idx-pool` | NemoChonk Nano's index pool with host spill, index owner per conversation, load-time KV-stage buffers, workspace sizing, graph cap | - | n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning | - | - | - | - | - | - | - |
 | `nc-kv-host-shared` | NemoChonk Nano's one pinned host K/V copy shared by every TP GPU, fast pinned buffers | - | n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning | - | - | - | - | - | - | - |
 | `nc-kv-stage` | NemoChonk Nano's KV staging: a long prompt chunk's streamed K/V history staged in VRAM (MAYA_NC_KV_STAGE, MAYA_NC_KV_STAGE_ROWS, MAYA_NC_KV_PIECES, MAYA_NC_KV_IDX_HOST) | - | n/a: maya-nemochonk's own prompt path for its sparse attention (a CUDA-only opt-in); maya-qwen4moe has its own KV streaming (kv-streaming) | - | - | - | - | - | - | - |
+| `nc-mtp-draft-vocab` | NemoChonk Nano's short output head for the tensor-parallel MTP drafts | - | n/a: maya-nemochonk's own engine path (opt-in, CUDA); maya-qwen4moe has its own | - | - | - | - | - | - | - |
 | `nc-parallel-batch` | NemoChonk Nano's --parallel extras: batched TP decode steps, prefill interleave, states before READY, a cap on drafting conversations | - | n/a: maya-nemochonk's own multi-conversation serve loop and TP step (opt-ins); maya-qwen4moe has its own --parallel path | - | - | - | - | - | - | - |
 | `nc-prefix-share` | NemoChonk Nano's prefix share across conversations | - | n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning | - | - | - | - | - | - | - |
 | `nc-ssd-prefill` | NemoChonk Nano SSD-tier prefill acceleration (MAYA_NC_SSD_THREADS, MAYA_NC_SSD_HOST_MOE, MAYA_NC_SSD_PREFETCH) | - | n/a: maya-nemochonk's own SSD-tier expert staging and opt-in prefill acceleration | - | - | - | - | - | - | - |
@@ -672,6 +673,12 @@ NemoChonk Nano's one pinned host K/V copy shared by every TP GPU, fast pinned bu
 NemoChonk Nano's KV staging: a long prompt chunk's streamed K/V history staged in VRAM (MAYA_NC_KV_STAGE, MAYA_NC_KV_STAGE_ROWS, MAYA_NC_KV_PIECES, MAYA_NC_KV_IDX_HOST)
 
 - docs/SETTINGS.md: 4 rows: `MAYA_NC_KV_IDX_HOST`, `MAYA_NC_KV_PIECES`, `MAYA_NC_KV_STAGE`, `MAYA_NC_KV_STAGE_ROWS`
+
+### nc-mtp-draft-vocab
+
+NemoChonk Nano's short output head for the tensor-parallel MTP drafts
+
+- docs/SETTINGS.md: 4 rows: `MAYA_NC_MTP_DRAFT_VOCAB`, `MAYA_NC_MTP_DRAFT_VOCAB_DYN`, `MAYA_NC_MTP_DRAFT_VOCAB_FILE`, `MAYA_NC_MTP_DRAFT_VOCAB_SAMPLED`
 
 ### nc-parallel-batch
 
@@ -2714,6 +2721,15 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | --- | --- | --- |
 | `MAYA_NC_PREFIX_SHARE` | shared | nc-prefix-share |
 | `MAYA_NC_PREFIX_WAIT` | shared | nc-prefix-share |
+
+#### NemoChonk Nano: a short output head for the drafts (`MAYA_NC_MTP_DRAFT_VOCAB`)
+
+| Setting | Engine | Row |
+| --- | --- | --- |
+| `MAYA_NC_MTP_DRAFT_VOCAB` | shared | nc-mtp-draft-vocab |
+| `MAYA_NC_MTP_DRAFT_VOCAB_FILE` | shared | nc-mtp-draft-vocab |
+| `MAYA_NC_MTP_DRAFT_VOCAB_DYN` | shared | nc-mtp-draft-vocab |
+| `MAYA_NC_MTP_DRAFT_VOCAB_SAMPLED` | shared | nc-mtp-draft-vocab |
 
 ### 4.5 Branches on a family, an engine_kind or a program name
 

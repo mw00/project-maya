@@ -19146,7 +19146,9 @@ __global__ void tp_online_local_kernel(const float * __restrict__ part_max, cons
                                        const nc_sumexp_t * __restrict__ part_sum, int n_parts, int id_offset,
                                        volatile float * __restrict__ out_val, volatile int32_t * __restrict__ out_id,
                                        volatile nc_sumexp_t * __restrict__ out_sum, volatile uint32_t * __restrict__ flag,
-                                       const uint32_t * __restrict__ d_seq, uint32_t seq_off) {
+                                       const uint32_t * __restrict__ d_seq, uint32_t seq_off,
+                                       const int32_t * __restrict__ id_map = nullptr) {
+    // id_map (the draft head, MAYA_NC_MTP_DRAFT_VOCAB): the rows are a gathered list, row r is token id_map[r]
     if (threadIdx.x == 0u) {
         float       bv = -3.402823466e+38f;
         int32_t     bi = 0x7fffffff;
@@ -19176,13 +19178,24 @@ __global__ void tp_online_local_kernel(const float * __restrict__ part_max, cons
             }
         }
         out_val[0] = bv;
-        out_id[0]  = (bi == 0x7fffffff) ? 0x7fffffff : (bi + id_offset);
+        out_id[0]  = (bi == 0x7fffffff) ? 0x7fffffff : (id_map != nullptr ? id_map[bi] : (bi + id_offset));
         out_sum[0] = bs;
         if (flag && d_seq) {
             nc_sys_store_u32(flag, (*d_seq) + seq_off);
         }
     }
 }
+
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+// The draft head (MAYA_NC_MTP_DRAFT_VOCAB, tensor parallel): one row of this GPU's own shard of the head copied into
+// a row of its draft head, and that row's token id set. On the GPU's stream, so a draft step launched before it reads
+// the old row with the old token and one launched after it the new row with the new token: a real token either way.
+__global__ void nc_dhead_put_kernel(const uint16_t * __restrict__ src, uint16_t * __restrict__ dst, int n_in,
+                                    int32_t * __restrict__ id_slot, int32_t id) {
+    for (int i = (int) threadIdx.x; i < n_in; i += (int) blockDim.x) { dst[i] = src[i]; }
+    if (threadIdx.x == 0u) { *id_slot = id; }
+}
+#endif
 
 // Packs router_ids + router_wts + latent into one contiguous buffer for a single small D2H DMA (SYCL/fallback)
 // or direct coherent mapped-host write with trailing system-scope sequence flag (zero D2H DMA / zero event wait).
@@ -22082,13 +22095,17 @@ class cuda_backend final : public backend {
             const uint64_t idx0_save = idx0_try ? std::min<uint64_t>(sparse_kv_tot,
                                                    idx_per_seq * (uint64_t) n_seq_max_) : 0ull;
             std::vector<uint64_t> fixed_wo((size_t) N_dev, 0ull);
+            uint64_t dhead_b = 0;   // MAYA_NC_MTP_DRAFT_VOCAB: a GPU's draft head, part of its fixed demand (0: off)
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            dhead_b = dhead_plan(m, N_dev);
+#endif
             for (int d = 0; d < N_dev; ++d) {
                 const uint64_t ws_base = (d == 0) ? (128ull << 20) : (96ull << 20);
                 const uint64_t g0_x = (d == 0) ? (m.token_embd->nbytes + (32ull << 20) +
                                                   (mtp_ && m.mtp_token_embd && m.mtp_token_embd != m.token_embd
                                                        ? m.mtp_token_embd->nbytes : 0ull))
                                                : 0ull;
-                fixed_wo[(size_t) d] = tp_replicated_bytes + sparse_kv_tot - idx0_save + ws_base + g0_x;
+                fixed_wo[(size_t) d] = tp_replicated_bytes + sparse_kv_tot - idx0_save + ws_base + g0_x + dhead_b;
             }
             // the prompt workspace for the target batch is part of each GPU's fixed demand, so the pool, the
             // --kv-resident window and the weight split are all planned around it (before, the pool took everything
@@ -24013,6 +24030,9 @@ class cuda_backend final : public backend {
                     total_model_bytes += m.mtp_output->nbytes;
                     mtp_output_shared_ = false;
                 }
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+                dhead_build(m);   // MAYA_NC_MTP_DRAFT_VOCAB: the drafts' short head (the model's own stays whole)
+#endif
             }
         } else {
             layer_dev_.assign(n_layer_, 0);
@@ -28240,6 +28260,9 @@ class cuda_backend final : public backend {
         if (opt.verify_window && (in.n < 2 || in.n > kVerifyWindow)) {
             throw error("append: invalid verify_window size");
         }
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        if (in.tokens) { dhead_note(in.tokens, in.n); }   // MAYA_NC_MTP_DRAFT_VOCAB: the conversation's own tokens
+#endif
         ++pool_tick_;
         if (in.n > 0) { idx_ensure(st, len0 + in.n); }   // index pages for the new rows, before any change
         st.vw_active = false;
@@ -28864,6 +28887,12 @@ class cuda_backend final : public backend {
         }
         if (tp_) {
             int32_t best = -1;
+            // MAYA_NC_MTP_DRAFT_VOCAB: the summary is the draft head's rows' (the tokens the draw can give and
+            // their sum): the distribution the caller builds from it is the one it draws the draft from
+            bool dh_rows = false;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            dh_rows = !dhead_.empty() && dh_nuc_;
+#endif
             if (first && !st.mtp_pend_toks.empty() && !st.mtp_pend_from_pos0 &&
                 (int) st.mtp_pend_toks.size() + 1 <= kVerifyWindow) {
                 const int k = (int) st.mtp_pend_toks.size();
@@ -28888,7 +28917,7 @@ class cuda_backend final : public backend {
                 st.mtp_pend_from_pos0 = false;
                 run_mtp_batch_tp(st, fused_toks.data(), k + 1, /*h_src_mode=*/0, /*want_h_out=*/true,
                                  /*want_logits=*/true, /*want_top=*/true, &best, &p_top,
-                                 /*embd=*/nullptr, /*want_full_logits=*/true);
+                                 /*embd=*/nullptr, /*want_full_logits=*/true, dh_rows);
             } else {
                 if (first) {
                     flush_mtp_tp(st);
@@ -28903,11 +28932,12 @@ class cuda_backend final : public backend {
                 }
                 run_mtp_batch_tp(st, &last, 1, /*h_src_mode=*/1, /*want_h_out=*/true,
                                  /*want_logits=*/true, /*want_top=*/true, &best, &p_top,
-                                 /*embd=*/nullptr, /*want_full_logits=*/true);
+                                 /*embd=*/nullptr, /*want_full_logits=*/true, dh_rows);
             }
             if (best < 0) { return false; }
             std::vector<top_nucleus> nucs;
-            if (!extract_nucleus_rows(1, 0, 1.0f, 0.0f, nucs, /*check_cover=*/false) || nucs.empty()) {
+            if (!extract_nucleus_rows(1, 0, 1.0f, 0.0f, nucs, /*check_cover=*/false, 0, 0, false, dh_rows) ||
+                nucs.empty()) {
                 return false;
             }
             out = nucs[0];
@@ -29193,6 +29223,210 @@ class cuda_backend final : public backend {
     std::vector<std::vector<LayerGpu>> layers_tp_;
     std::vector<LayerGpu> mtp_tp_;
     std::vector<DevMat> mtp_output_tp_;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    // The draft head (MAYA_NC_MTP_DRAFT_VOCAB with tensor parallelism). A draft step reads the whole head: every
+    // GPU its shard of n_vocab rows. Here every GPU also holds a gathered copy of the rows of a short list of
+    // likely tokens, its share of it, and the draft steps (the top token and its confidence; the compact summary
+    // a request with a sample draws from) read those rows instead. Only the drafts: the model's own head, which
+    // every written token comes from, is never this one.
+    //   the list     MAYA_NC_MTP_DRAFT_VOCAB entries of MAYA_NC_MTP_DRAFT_VOCAB_FILE (int32 token ids, the most
+    //                likely first; without a file the token ids in order), entry i on GPU i % tp_n_
+    //   the spare    MAYA_NC_MTP_DRAFT_VOCAB_DYN more rows a GPU (2048): the list's next entries at first, then, as
+    //                a ring, the tokens the conversations hold that the head lacks (dhead_note: prompts and written
+    //                tokens), each on the GPU whose shard of the whole head has its row (copied there on the GPU)
+    // Every row is always a real token and no token has two rows, so the confidence is the softmax over the tokens
+    // of the head: a little above the whole vocabulary's.
+    struct DraftHead {
+        DevMat               mat;             // rows x E_, BF16
+        int32_t *            map = nullptr;   // the row's token id (device)
+        std::vector<int32_t> hmap;            // the same on the host
+        int                  n_base = 0, n_dyn = 0, next = 0;
+    };
+    std::vector<DraftHead> dhead_;        // a GPU each; empty: off
+    std::vector<uint8_t>   dh_in_;        // token id: a row of some GPU's draft head holds it
+    int                    dh_k_ = 0;     // list entries (set by dhead_plan)
+    int                    dh_dyn_ = 0;   // spare rows a GPU
+    bool                   dh_nuc_ = false;   // a request with a sample draws from the draft head's summary too
+
+    static const gguf_tensor * dhead_src(const model & m) {
+        return (m.mtp_output && m.mtp_output != m.output) ? m.mtp_output : m.output;
+    }
+    static uint64_t dhead_rows(int k, int dyn, int n_dev, int di) {
+        return (uint64_t) (k / n_dev + (di < k % n_dev ? 1 : 0)) + (uint64_t) dyn;
+    }
+    // The plan: reads the settings, returns the bytes a GPU needs for its draft head (0: off).
+    uint64_t dhead_plan(const model & m, int n_dev) {
+        dh_k_   = 0;
+        dh_dyn_ = 0;
+        const char * e = std::getenv("MAYA_NC_MTP_DRAFT_VOCAB");
+        if (e == nullptr || !*e || !mtp_ || repeatable_ || n_dev < 2 || n_dev > kMaxTpDevs) { return 0; }
+        const int v = std::atoi(e);
+        if (v <= 0) { return 0; }
+        const gguf_tensor * ht = dhead_src(m);
+        const int64_t       V  = (int64_t) m.hp.n_vocab;
+        if (ht == nullptr || ht->type != T_BF16 || (int64_t) ht->ne[0] != (int64_t) E_ || (int64_t) ht->ne[1] != V ||
+            E_ > 4096 || (E_ & 7) != 0) {
+            std::fprintf(stderr, "nemochonk: MAYA_NC_MTP_DRAFT_VOCAB: the tensor-parallel draft head needs a BF16 "
+                                 "output head; the drafts read the whole head\n");
+            return 0;
+        }
+        int dyn = 2048;
+        if (const char * de = std::getenv("MAYA_NC_MTP_DRAFT_VOCAB_DYN"); de && *de) {
+            dyn = std::min(16384, std::max(0, std::atoi(de)));
+        }
+        const int k = std::max(1024, v) & ~7;
+        if ((int64_t) k + (int64_t) n_dev * dyn >= V) { return 0; }   // nothing shorter than the head itself
+        dh_k_   = k;
+        dh_dyn_ = dyn;
+        return dhead_rows(k, dyn, n_dev, 0) * ((uint64_t) E_ * 2u + sizeof(int32_t));
+    }
+    void dhead_free() {
+        for (size_t di = 0; di < dhead_.size(); ++di) {
+            cudaSetDevice(devs_[di].runtime);
+            if (dhead_[di].mat.d) { (void) cudaFree(dhead_[di].mat.d); }
+            if (dhead_[di].map) { (void) cudaFree(dhead_[di].map); }
+        }
+        dhead_.clear();
+        dh_in_.clear();
+    }
+    // The load: the list, then every GPU's rows from the model file's head (the bytes its shard was uploaded from).
+    void dhead_build(const model & m) {
+        if (dh_k_ <= 0 || !tp_ || tp_n_ < 2 || !mtp_) { return; }
+        const gguf_tensor * ht = dhead_src(m);
+        const int64_t       V  = (int64_t) m.hp.n_vocab;
+        const size_t        rb = (size_t) E_ * 2u;
+        for (int di = 0; di < tp_n_; ++di) {   // the spare rows are copied from the GPU's shard: as the file has it
+            const DevMat & om = mtp_output_shared_ ? devs_[(size_t) di].output_tp : mtp_output_tp_[(size_t) di];
+            if (om.type != T_BF16 || om.rb != rb || om.d == nullptr) { return; }
+        }
+        const size_t          need = (size_t) dh_k_ + (size_t) tp_n_ * (size_t) dh_dyn_;
+        std::vector<int32_t>  ids;
+        std::vector<uint8_t>  in((size_t) V, 0);
+        ids.reserve(need);
+        auto add = [&](int64_t t) {
+            if (t >= 0 && t < V && !in[(size_t) t] && ids.size() < need) {
+                in[(size_t) t] = 1;
+                ids.push_back((int32_t) t);
+            }
+        };
+        size_t       from_file = 0;
+        const char * path      = std::getenv("MAYA_NC_MTP_DRAFT_VOCAB_FILE");
+        if (path != nullptr && *path) {
+            std::FILE * f = std::fopen(path, "rb");
+            if (f == nullptr) {
+                std::fprintf(stderr, "nemochonk: MAYA_NC_MTP_DRAFT_VOCAB_FILE: cannot read %s; the drafts read the "
+                                     "whole head\n", path);
+                return;
+            }
+            int32_t buf[4096];
+            size_t  got = 0;
+            while (ids.size() < need && (got = std::fread(buf, sizeof(int32_t), 4096, f)) > 0) {
+                for (size_t i = 0; i < got; ++i) { add(buf[i]); }
+            }
+            std::fclose(f);
+            from_file = ids.size();
+        }
+        for (int64_t t = 0; t < V && ids.size() < need; ++t) { add(t); }   // then, or without a file: the ids in order
+        if (ids.size() < need) { return; }
+        std::vector<DraftHead> hs((size_t) tp_n_);
+        std::vector<uint8_t>   hb;
+        uint64_t               bytes = 0;
+        bool                   ok = true;
+        for (int di = 0; ok && di < tp_n_; ++di) {
+            DraftHead & h = hs[(size_t) di];
+            for (size_t i = (size_t) di; i < (size_t) dh_k_; i += (size_t) tp_n_) { h.hmap.push_back(ids[i]); }
+            h.n_base = (int) h.hmap.size();
+            h.n_dyn  = dh_dyn_;
+            for (int j = 0; j < dh_dyn_; ++j) {
+                h.hmap.push_back(ids[(size_t) dh_k_ + (size_t) di * (size_t) dh_dyn_ + (size_t) j]);
+            }
+            const size_t rows = h.hmap.size();
+            hb.resize(rows * rb);
+            for (size_t r = 0; r < rows; ++r) {
+                std::memcpy(hb.data() + r * rb, ht->data + (size_t) h.hmap[r] * rb, rb);
+            }
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            uint8_t * w = nullptr;
+            ok = cudaMalloc(&w, rows * rb) == cudaSuccess;
+            if (ok) {
+                h.mat.d = w;
+                ok = cudaMalloc(&h.map, rows * sizeof(int32_t)) == cudaSuccess &&
+                     cudaMemcpy(w, hb.data(), rows * rb, cudaMemcpyHostToDevice) == cudaSuccess &&
+                     cudaMemcpy(h.map, h.hmap.data(), rows * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess;
+            }
+            h.mat.type          = T_BF16;
+            h.mat.n_in          = (int64_t) E_;
+            h.mat.n_out         = (int64_t) rows;
+            h.mat.rb            = rb;
+            h.mat.expert_stride = rows * rb;
+            bytes += rows * (rb + sizeof(int32_t));
+        }
+        dhead_ = std::move(hs);
+        if (!ok) {
+            (void) cudaGetLastError();
+            dhead_free();
+            std::fprintf(stderr, "nemochonk: MAYA_NC_MTP_DRAFT_VOCAB: no VRAM for the draft head; the drafts read the "
+                                 "whole head\n");
+            return;
+        }
+        dh_in_  = std::move(in);
+        dh_nuc_ = env_flag("MAYA_NC_MTP_DRAFT_VOCAB_SAMPLED") != 0;
+        for (int di = 0; di < tp_n_; ++di) {   // freed with the weights
+            const uint64_t b = (uint64_t) dhead_[(size_t) di].hmap.size() * (rb + sizeof(int32_t));
+            devs_[(size_t) di].vram_drafter += b;
+            allocs_.emplace_back(di, dhead_[(size_t) di].mat.d);
+            allocs_.emplace_back(di, reinterpret_cast<uint8_t *>(dhead_[(size_t) di].map));
+        }
+        std::fprintf(stderr, "nemochonk: draft head on: %d of %lld tokens (%zu from %s) + %d spare rows a GPU for the "
+                             "conversations' own, %.1f MiB a GPU; drafts only, the model's head is whole "
+                             "(MAYA_NC_MTP_DRAFT_VOCAB)\n",
+                     dh_k_, (long long) V, std::min(from_file, (size_t) dh_k_),
+                     from_file > 0 ? "MAYA_NC_MTP_DRAFT_VOCAB_FILE" : "no file: token ids in order", dh_dyn_,
+                     (double) bytes / (double) tp_n_ / 1048576.0);
+    }
+    // The conversations' own tokens: those the draft head lacks take a spare row of the GPU whose shard has them,
+    // the newest of a call first and at most a ring's worth a GPU.
+    void dhead_note(const int32_t * toks, int64_t n) {
+        if (dhead_.empty() || dh_dyn_ <= 0 || toks == nullptr) { return; }
+        int put[kMaxTpDevs] = {};
+        for (int64_t i = n - 1; i >= 0; --i) {
+            const int32_t t = toks[i];
+            if (t < 0 || (size_t) t >= dh_in_.size() || dh_in_[(size_t) t]) { continue; }
+            int di = 0;
+            for (; di < tp_n_; ++di) {
+                const TpShard & sh = devs_[(size_t) di].sh;
+                if ((int64_t) t >= sh.v0 && (int64_t) t < sh.v0 + sh.v_n) { break; }
+            }
+            if (di >= tp_n_ || put[di] >= dh_dyn_) { continue; }
+            ++put[di];
+            DevCtx &       d   = devs_[(size_t) di];
+            DraftHead &    h   = dhead_[(size_t) di];
+            const DevMat & om  = mtp_output_shared_ ? d.output_tp : mtp_output_tp_[(size_t) di];
+            const size_t   row = (size_t) h.n_base + (size_t) h.next;
+            h.next = (h.next + 1) % h.n_dyn;
+            dh_in_[(size_t) h.hmap[row]] = 0;
+            h.hmap[row]                  = t;
+            dh_in_[(size_t) t]           = 1;
+            cudaSetDevice(d.runtime);
+            nc_dhead_put_kernel<<<1, 256, 0, d.stream>>>(
+                reinterpret_cast<const uint16_t *>(om.d + (size_t) ((int64_t) t - d.sh.v0) * (size_t) om.rb),
+                reinterpret_cast<uint16_t *>(h.mat.d + row * (size_t) h.mat.rb), (int) E_, h.map + row, t);
+            NCCK(cudaGetLastError());
+        }
+    }
+#endif
+    void dhead_note_steps(const std::vector<step_input> & in) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        if (dhead_.empty() || dh_dyn_ <= 0) { return; }
+        const int32_t V = (int32_t) info_.n_vocab;
+        for (const step_input & s : in) {
+            if (s.seq < 0 || s.logits_out == nullptr) { continue; }
+            if (s.token >= 0 && s.token < V) { dhead_note(&s.token, 1); }
+        }
+#else
+        (void) in;
+#endif
+    }
     LayerGpu mtp_layer_;
     bool mtp_ = false;
     bool tp_ = false;
@@ -29797,6 +30031,7 @@ class cuda_backend final : public backend {
         for (const step_input & s : in) {
             if (s.seq >= 0 && s.logits_out != nullptr) { v.push_back(&s); }
         }
+        dhead_note_steps(in);   // MAYA_NC_MTP_DRAFT_VOCAB: the conversations' own tokens
         bool ok = v.size() >= 2 && (int) v.size() <= kVerifyWindow && (int) v.size() < kBcRecvRows &&
                   (int64_t) v.size() <= (int64_t) batch_max_ && K_ == 128 && Vh_ <= 64;
         for (size_t i = 0; ok && i < v.size(); ++i) {
@@ -41354,7 +41589,11 @@ class cuda_backend final : public backend {
 
     uint32_t run_mtp_batch_tp_impl(SeqGpu & st, const int32_t * tokens, const float * embd, int64_t pos0, int T,
                                    int h_src_mode, bool want_h_out, bool want_logits, bool want_top,
-                                   bool use_sel, bool use_d_pos0, bool want_full_logits = false) {
+                                   bool use_sel, bool use_d_pos0, bool want_full_logits = false,
+                                   bool dh_rows = false) {
+        // dh_rows (with want_full_logits): the logits kept are the draft head's rows, for the compact summary of a
+        // request with a sample (draft_nucleus); a top token alone (no want_full_logits) reads the draft head whenever
+        // there is one, in a captured graph as in a plain step
         uint32_t sync_off = 0;
         const bool use_dma_ar = want_tp_dma_ar(T, use_d_pos0);
         if (ws_alias_ && !use_dma_ar && T > ar_rows_cap_) {   // wsshrink: never true (want_tp_dma_ar and tp_ar_rows_cap share their rule)
@@ -41675,8 +41914,18 @@ class cuda_backend final : public backend {
                                      cudaMemcpyDeviceToDevice, d.stream));
             }
             if (want_logits) {
-                const DevMat & out_m = mtp_output_shared_ ? d.output_tp : mtp_output_tp_[(size_t) di];
-                const int nv_loc = (int) d.sh.v_n;
+                const DevMat *  out_p  = mtp_output_shared_ ? &d.output_tp : &mtp_output_tp_[(size_t) di];
+                int             nv_loc = (int) d.sh.v_n;
+                const int32_t * id_map = nullptr;   // the draft head: the row's token (else row + the shard's first)
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+                if (!dhead_.empty() && want_top && (!want_full_logits || dh_rows)) {
+                    const DraftHead & dh = dhead_[(size_t) di];
+                    out_p  = &dh.mat;
+                    nv_loc = (int) dh.mat.n_out;
+                    id_map = dh.map;
+                }
+#endif
+                const DevMat & out_m = *out_p;
                 const int parts = std::min(256, std::max(1, (nv_loc + 255) / 256));
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
                 if (want_top && !want_full_logits && !w.integrated && out_m.type == T_BF16 && E_ <= 4096 && (E_ & 7) == 0) {
@@ -41685,7 +41934,7 @@ class cuda_backend final : public backend {
                         w.part_max, w.part_id, w.part_sum);
                     tp_online_local_kernel<<<1, 1, 0, d.stream>>>(
                         w.part_max, w.part_id, w.part_sum, parts, (int) d.sh.v0,
-                        d.d_tp_v, d.d_tp_id, d.d_tp_sum, d.d_ar_f, w.d_seq, sync_off);
+                        d.d_tp_v, d.d_tp_id, d.d_tp_sum, d.d_ar_f, w.d_seq, sync_off, id_map);
                 } else
 #endif
                 {
@@ -41695,7 +41944,7 @@ class cuda_backend final : public backend {
                             w.logits, nv_loc, w.part_max, w.part_id, w.part_sum);
                         tp_online_local_kernel<<<1, 1, 0, d.stream>>>(
                             w.part_max, w.part_id, w.part_sum, parts, (int) d.sh.v0,
-                            d.d_tp_v, d.d_tp_id, d.d_tp_sum, d.d_ar_f, w.d_seq, sync_off);
+                            d.d_tp_v, d.d_tp_id, d.d_tp_sum, d.d_ar_f, w.d_seq, sync_off, id_map);
                     }
                 }
             }
@@ -41715,7 +41964,7 @@ class cuda_backend final : public backend {
     void run_mtp_batch_tp(SeqGpu & st, const int32_t * tokens, int T, int h_src_mode, bool want_h_out,
                           bool want_logits, bool want_top, int32_t * best_id_out = nullptr,
                           float * p_top_out = nullptr, const float * embd = nullptr,
-                          bool want_full_logits = false) {
+                          bool want_full_logits = false, bool dh_rows = false) {
         if (T <= 0) { return; }
         if (!mtp_tp_.empty() && mtp_tp_[0].ffn == ffn_kind::moe && k_ > 0) {
             host_vram_hits_    += (uint64_t) T * (uint64_t) k_;
@@ -41736,7 +41985,7 @@ class cuda_backend final : public backend {
         const uint8_t use_sel = (pos0 + 1 > (int64_t) topk_) ? 1u : 0u;
         const uint8_t flag_k  = (uint8_t) ((h_src_mode & 1) | (want_h_out ? 2 : 0));
         const uint8_t mode_k  = (uint8_t) ((want_logits ? 1 : 0) | (want_top ? 2 : 0) |
-                                           (want_full_logits ? 4 : 0));
+                                           (want_full_logits ? 4 : 0) | (dh_rows ? 8 : 0));
         bool ran_graph = false;
         if (can_graph) {
             TpGraphKey key{&st, T, use_sel, flag_k, mode_k, 0u, (uint8_t) st.kv_mode};
@@ -41756,7 +42005,7 @@ class cuda_backend final : public backend {
                 if (gerr == cudaSuccess) {
                     ent.n_syncs = run_mtp_batch_tp_impl(st, tokens, nullptr, pos0, T, h_src_mode, want_h_out,
                                                         want_logits, want_top, use_sel != 0, /*use_d_pos0=*/true,
-                                                        want_full_logits);
+                                                        want_full_logits, dh_rows);
                 }
                 for (int di = 0; di < cap_n; ++di) {
                     cudaSetDevice(devs_[(size_t) di].runtime);
@@ -41823,7 +42072,7 @@ class cuda_backend final : public backend {
             }
             const uint32_t used = run_mtp_batch_tp_impl(st, tokens, embd, pos0, T, h_src_mode, want_h_out,
                                                         want_logits, want_top, use_sel != 0, /*use_d_pos0=*/false,
-                                                        want_full_logits);
+                                                        want_full_logits, dh_rows);
             ar_seq_base_ += std::max<uint32_t>(1u, used);
             for (int di = 0; di < tp_n_; ++di) {
                 cudaSetDevice(devs_[(size_t) di].runtime);
@@ -42829,14 +43078,28 @@ class cuda_backend final : public backend {
     bool extract_nucleus_rows(int n_rows, int32_t top_k, float top_p, float min_p,
                               std::vector<top_nucleus> & out, bool check_cover,
                               cudaStream_t st0 = 0, int eff_nv_override = 0,
-                              bool already_enqueued = false) {
+                              bool already_enqueued = false, bool dh_rows = false) {
+        // dh_rows (tensor parallel, MAYA_NC_MTP_DRAFT_VOCAB): the rows kept are the draft head's - a GPU's logits
+        // are of its draft rows, the candidates' ids its row numbers, mapped to tokens here before the merge
         out.clear();
 #if defined(MAYA_USE_SYCL)
         (void) n_rows; (void) top_k; (void) top_p; (void) min_p; (void) check_cover; (void) st0; (void) eff_nv_override; (void) already_enqueued;
+        (void) dh_rows;
         return false;
 #else
         if (n_rows <= 0 || n_rows > kVerifyWindow) { return false; }
         const int nd = tp_ ? tp_n_ : 1;
+        std::vector<const std::vector<int32_t> *> dh_map;   // a GPU's row -> token (empty: the whole head)
+#if !defined(MAYA_USE_HIP)
+        if (dh_rows && nd > 1 && dhead_.size() == (size_t) nd) {
+            for (int di = 0; di < nd; ++di) { dh_map.push_back(&dhead_[(size_t) di].hmap); }
+        }
+#endif
+        if (dh_rows && dh_map.empty()) { return false; }
+        auto loc_rows = [&](int di) -> int {
+            if (!dh_map.empty()) { return (int) dh_map[(size_t) di]->size(); }
+            return tp_ ? (int) devs_[(size_t) di].sh.v_n : (int) m_.hp.n_vocab;
+        };
         float lmax[kVerifyWindow];
         if (nd == 1) {
             DevCtx & d = devs_[0];
@@ -42860,7 +43123,7 @@ class cuda_backend final : public backend {
             DevCtx & d = devs_[(size_t) di];
             Workspace & w = d.ws;
             const cudaStream_t st = tp_ ? d.stream : st0;
-            const int nv_loc = tp_ ? (int) d.sh.v_n : (int) m_.hp.n_vocab;
+            const int nv_loc = loc_rows(di);
             const int parts  = std::min(256, std::max(1, (nv_loc + 255) / 256));
             cudaSetDevice(d.runtime);
             NCCK(cudaMemsetAsync(w.d_nf, 0, (size_t) n_rows * sizeof(uint32_t), st));
@@ -42892,8 +43155,8 @@ class cuda_backend final : public backend {
             DevCtx & d = devs_[(size_t) di];
             Workspace & w = d.ws;
             const cudaStream_t st = tp_ ? d.stream : st0;
-            const int nv_loc = tp_ ? (int) d.sh.v_n : (int) m_.hp.n_vocab;
-            const int id_off = tp_ ? (int) d.sh.v0 : 0;
+            const int nv_loc = loc_rows(di);
+            const int id_off = (tp_ && dh_map.empty()) ? (int) d.sh.v0 : 0;
             const int parts  = std::min(256, std::max(1, (nv_loc + 255) / 256));
             cudaSetDevice(d.runtime);
             NCCK(cudaMemsetAsync(w.d_q40_sum, 0, (size_t) n_rows * sizeof(unsigned long long), st));
@@ -42933,6 +43196,17 @@ class cuda_backend final : public backend {
                 total1 += d.h_nuc_q40[r];
                 const top_logit * base = d.h_nuc_cands + (size_t) r * (size_t) kNucCandCap;
                 merged.insert(merged.end(), base, base + cnt);
+                if (!dh_map.empty()) {
+                    const std::vector<int32_t> & mp = *dh_map[(size_t) di];
+                    for (size_t q = merged.size() - cnt; q < merged.size(); ++q) {
+                        const int32_t rr = merged[q].id;
+                        if (rr < 0 || (size_t) rr >= mp.size()) {
+                            out.clear();
+                            return false;
+                        }
+                        merged[q].id = mp[(size_t) rr];
+                    }
+                }
             }
             const int keep = std::min<int>((int) merged.size(), top_nucleus::kMax);
             if (keep <= 0 || total1 == 0ull) {
