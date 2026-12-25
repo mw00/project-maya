@@ -434,6 +434,23 @@
    "status": "n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning"
   },
   {
+   "id": "nc-idx-fast",
+   "feature": "NemoChonk Nano's fused index scoring with exact top-k, and the adaptive index stripe across GPUs",
+   "covers": [
+    "setting:MAYA_NC_IDX_FAST",
+    "setting:MAYA_NC_IDX_FAST_ROWS",
+    "setting:MAYA_NC_IDX_FAST_TPC",
+    "setting:MAYA_NC_IDX_STRIPE",
+    "setting:MAYA_NC_IDX_STRIPE_AT",
+    "setting:MAYA_NC_IDX_STRIPE_XROWS",
+    "setting:MAYA_NC_IDX_POOL_FOCUS",
+    "setting:MAYA_NC_IDX_POOL_FOCUS_GPU",
+    "setting:MAYA_NC_IDX_TIMING",
+    "setting:MAYA_NC_IDX_SEL_DUMP"
+   ],
+   "status": "n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning"
+  },
+  {
    "id": "kv-spill",
    "feature": "The K/V spilled to disk (--kv-spill, --kv-spill-dir)",
    "covers": [

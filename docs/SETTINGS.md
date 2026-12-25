@@ -3704,3 +3704,20 @@ choose among fewer tokens: a draft outside the list is a draft not made, never a
 | `MAYA_NC_MTP_DRAFT_VOCAB_FILE=<path>` | unset (the token ids in order) | Tensor parallel: the list, int32 token ids, the most likely first; the first `K` distinct ones are taken (and the next ones fill the spare rows at first). `data/draft-vocab-nemochonk.bin` is the list for NemoChonk's Tekken tokenizer: the control tokens, then 131,044 tokens by frequency in public text (English and multilingual prose and chat, source code, documentation, JSON and tool calls; `tools/nemochonk/draft_vocab_build.py` builds and checks one). Without a file the list is the first `K` token ids, which for this tokenizer is a poor list (its ids are spread over many scripts): on held-out public text the first 32,768 ids hold about 84% of the tokens, the file's first 32,768 about 95%, its first 65,536 98 to 99%. |
 | `MAYA_NC_MTP_DRAFT_VOCAB_DYN=<rows>` | `2048` | Tensor parallel: spare rows a GPU (`0..16384`) for the tokens of the conversations themselves - a prompt's and the written tokens that the list lacks (names, identifiers, another language) take a row, the oldest giving way; the row is copied on the GPU from its shard of the head. Shared by all conversations. `0`: the list alone. |
 | `MAYA_NC_MTP_DRAFT_VOCAB_SAMPLED=0` | on | Tensor parallel: a request with a sample (temperature above 0) that draws its drafts from the head's distribution keeps the whole head. On, its drafts are drawn from the distribution over the short head's tokens, and that same distribution is the q of its accept test (a draft stands with probability min(1, p/q), else the token is drawn from the normalised max(0, p - q), p being the model's own distribution over the whole vocabulary), so the written tokens keep the model's distribution exactly. |
+
+## NemoChonk Nano: fused index scoring and the index stripe (`MAYA_NC_IDX_FAST`, `MAYA_NC_IDX_STRIPE`, opt-in)
+
+Both need `MAYA_NC_TP_IDX0=1` and the index pool.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_IDX_FAST` | `0` | `1`: a prompt chunk's index scores are computed and reduced to each query's top-k in one streaming pass (exact top-k, same picks), instead of writing every score first. |
+| `MAYA_NC_IDX_FAST_ROWS` | 1024 | Tuning: query rows per pass of the fused kernel (32-4096). |
+| `MAYA_NC_IDX_FAST_TPC` | planned | Tuning: threads per query of the fused kernel. |
+| `MAYA_NC_IDX_STRIPE` | `0` | `1`: a conversation's index starts on its owner GPU; past `MAYA_NC_IDX_STRIPE_AT` rows, new pool blocks go to the other GPUs, every GPU scores its own rows and the per-GPU top-k lists are merged exactly. Long conversations then use every GPU's pool. |
+| `MAYA_NC_IDX_STRIPE_AT` | `262144` | Rows on the owner before new blocks go to the other GPUs. |
+| `MAYA_NC_IDX_STRIPE_XROWS` | planned | Rows of the cross-GPU merge buffers. |
+| `MAYA_NC_IDX_POOL_FOCUS` | `0` | `1`: make one GPU's pool large enough for one whole context (weights move off it); new conversations start there. |
+| `MAYA_NC_IDX_POOL_FOCUS_GPU` | the planner's pick | With `MAYA_NC_IDX_POOL_FOCUS=1`: which GPU. |
+| `MAYA_NC_IDX_TIMING` | unset | Debug: per-chunk index timing lines. |
+| `MAYA_NC_IDX_SEL_DUMP` | unset | Debug, `<file>`: a per-query hash of the selected rows (with `MAYA_NC_GRAPH=0`). |
