@@ -836,4 +836,10 @@ void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, in
                     cudaStream_t s, const ArAux& aux, const ArHcFused* hc = nullptr, bool* hc_done = nullptr,
                     cudaStream_t d2h_src_s = nullptr, int ev_slot = 0, bool input_is_f16 = false);
 
+/// Gather packed routing rows into pinned host memory for DS4_PROMPT_CPU_LIGHT.
+void cpu_light_gather(float* hx, const float* x, const int* row_tok, const int* prow, int n, int dim, cudaStream_t s);
+/// Accumulate CPU-computed off-pool light expert outputs back into acc before all-reduce (DS4_PROMPT_CPU_LIGHT).
+void cpu_light_add(float* acc, const float* hy, const int* lidx, const int* pos, const float* w, int T, int k, int dim,
+                   cudaStream_t s);
+
 }  // namespace maya::ds4
