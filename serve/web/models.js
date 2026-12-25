@@ -370,16 +370,24 @@ function fieldsOf(m, d) {
       : glm ? "This model was set up without its image encoder: the setup adds it." : "This pack has no vision tower."}>
     <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`;
   // (Qwen4-35B-A3B / NemoChonk on the CPU: the GPUs are a setting for a build that carries their backend)
+  const anyHelper = (MS.data.gpus || []).some((g) => /\(experts helper\)/.test(g.name || ""));
   const gpuHint = (m.family === "qwen4moe" || m.family === "nemochonk") && backendOf(m) === "CPU"
     ? `The GPUs a build that carries their backend will split the model across; none: the engine reads them from the config's --gpus. ${QWEN4MOE_CPU}`
-    : "The engine splits the model across the GPUs picked. At least one.";
+    : (anyHelper && m.family === "nemochonk"
+      ? "Pick the GPU(s) for the model. In a mixed Intel Arc + NVIDIA run the Arc leads and the NVIDIA card shown as experts helper computes the routed experts automatically; the card's Engine selector picks a single-vendor config instead."
+      : "The engine splits the model across the GPUs picked. At least one.");
   const gpus = html`<${Row} label="GPUs" flag="gpu" changed=${ch("gpus")} hint=${gpuHint}
     below=${html`<div class="mdl-gpus">${(MS.data.gpus || []).map((g) => {
       const on = d.gpus.includes(g.index);
+      if (/\(experts helper\)/.test(g.name || "")) {   // (the mixed run's helper card: not a lead GPU you tick)
+        return html`<span class="mdl-gpu is-helper" title="Experts helper: used automatically in a mixed run; not a lead GPU">
+          <span class="mdl-gpu__box">${html`<${Icon} name="info" sm/>`}</span>
+          <span><b>GPU ${g.index} \u00b7 helper</b><span>${[shortGpu((g.name || "").replace(" (experts helper)", "")), g.vram_gb ? `${fmt(g.vram_gb)} GB` : null].filter(Boolean).join(" \u00b7 ")}</span></span></span>`;
+      }
       return html`<button type="button" role="checkbox" aria-checked=${String(on)} class="mdl-gpu"
         onClick=${() => { if (on && d.gpus.length === 1) return; setDraft({gpus: on ? d.gpus.filter((x) => x !== g.index) : [...d.gpus, g.index].sort((a, b) => a - b)}); }}>
         <span class="mdl-gpu__box">${on ? html`<${Icon} name="check" sm/>` : null}</span>
-        <span><b>GPU ${g.index}</b><span>${[shortGpu(g.name), g.vram_gb ? `${fmt(g.vram_gb)} GB` : null].filter(Boolean).join(" · ") || "on this PC"}</span></span></button>`;
+        <span><b>GPU ${g.index}</b><span>${[shortGpu(g.name), g.vram_gb ? `${fmt(g.vram_gb)} GB` : null].filter(Boolean).join(" \u00b7 ") || "on this PC"}</span></span></button>`;
     })}</div>`}/>`;
   const reserve = html`<${Row} label="VRAM kept free" flag=${glm ? "--vram-reserve-mib" : "--reserve-mib"} changed=${ch("reserve_mib")}
     hint=${glm ? "For the driver, the desktop and other programs. Empty: 700 MiB." : "Per GPU, for the driver, the desktop and other programs. Empty: the engine's own."}

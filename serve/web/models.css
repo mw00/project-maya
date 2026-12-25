@@ -223,3 +223,12 @@
 .mdl-variants { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px 0 2px; }
 .mdl-variants__lbl { font-size: 12px; opacity: .6; text-transform: uppercase; letter-spacing: .04em; }
 
+
+/* engine picker: the selected engine stands out from the card background */
+.mdl-variants .btn { border: 1px solid color-mix(in srgb, var(--st-accent) 45%, transparent); background: color-mix(in srgb, var(--st-accent) 10%, transparent); }
+.mdl-variants .btn:hover { background: color-mix(in srgb, var(--st-accent) 22%, transparent); }
+.mdl-variants .btn.is-on { background: var(--st-accent); color: #fff; border-color: var(--st-accent); font-weight: 600; }
+/* the mixed run's helper GPU: a locked info chip, not a lead GPU you can tick */
+.mdl-gpu.is-helper { cursor: default; border-style: dashed; opacity: .85; }
+.mdl-gpu.is-helper .mdl-gpu__box { border-color: var(--st-ink-muted); background: transparent; }
+
