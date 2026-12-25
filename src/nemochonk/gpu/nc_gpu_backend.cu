@@ -166,6 +166,7 @@ static bool nc_host_alloc_legacy() {
     return legacy;
 }
 
+#if defined(__linux__) && !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
 // MAYA_NC_HOST_ALLOC=nostall: as "fast", but the buffers are not marked MADV_HUGEPAGE. With the kernel's usual THP
 // setting (defrag "madvise") a marked region makes every first touch that finds no free huge page compact and
 // reclaim memory on the spot before it falls back to small pages. Unmarked, a touch takes a huge page when one is
@@ -177,6 +178,7 @@ static bool nc_host_alloc_nostall() {
     }();
     return on;
 }
+#endif
 
 // zeroed, pinned, device-mapped, portable host memory; touch_threads: first-touch threads (1 when the caller is
 // already running several of these at once)
