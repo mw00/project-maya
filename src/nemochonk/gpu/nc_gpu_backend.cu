@@ -20776,6 +20776,10 @@ static void nc_moe_up_grouped(bool has_wmma, int T, uint32_t type, const uint8_t
     if (nc_moe_tiled(has_wmma, T, type)) {
         iq_gpu_launch_moe_grouped_tiled_dp4a(type, false, W, table, expert_stride, n_in, n_out, k, max_u, uniq_eids,
                                              exp_off, sorted_pairs, d_n_uniq, nullptr, xq, xd, y, wave_local, stream);
+    } else if (!has_wmma && T <= 8 &&
+               iq_gpu_staged_supported(type, false, n_in, n_out, W, table, expert_stride)) {
+        iq_gpu_launch_moe_staged_dp4a(false, W, expert_stride, n_in, n_out, k, max_u, uniq_eids, exp_off, sorted_pairs,
+                                      d_n_uniq, nullptr, xq, xd, y, wave_local, stream);
     } else {
         iq_gpu_launch_moe_up_grouped_dp4a(type, W, table, expert_stride, n_in, n_out, k, max_u, uniq_eids, exp_off,
                                           sorted_pairs, d_n_uniq, xq, xd, y, wave_local, stream);
@@ -20790,6 +20794,10 @@ static void nc_moe_down_grouped(bool has_wmma, int T, uint32_t type, const uint8
     if (nc_moe_tiled(has_wmma, T, type)) {
         iq_gpu_launch_moe_grouped_tiled_dp4a(type, true, W, table, expert_stride, n_in, n_out, 0, max_u, uniq_eids,
                                              exp_off, sorted_pairs, d_n_uniq, wts, xq, xd, slot_out, wave_local, stream);
+    } else if (!has_wmma && T <= 8 &&
+               iq_gpu_staged_supported(type, true, n_in, n_out, W, table, expert_stride)) {
+        iq_gpu_launch_moe_staged_dp4a(true, W, expert_stride, n_in, n_out, 0, max_u, uniq_eids, exp_off, sorted_pairs,
+                                      d_n_uniq, wts, xq, xd, slot_out, wave_local, stream);
     } else {
         iq_gpu_launch_moe_down_grouped_dp4a(type, W, table, expert_stride, n_in, n_out, max_u, uniq_eids, exp_off,
                                             sorted_pairs, d_n_uniq, wts, xq, xd, slot_out, wave_local, stream);
@@ -33812,6 +33820,15 @@ class cuda_backend final : public backend {
         const int group_min_t = rhelper_small_t ? 9
                               : ((up_tbl != nullptr && !mixed_helper_) ? 2
                                  : (mixed_helper_ && mixed_grp_mtp != 0) ? 2 : 9);
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        // Without WMMA the staged IQ3_S kernels unpack each expert once for every token routed to it: group from T = 1.
+        const bool staged_all = !rhelper_small_t && !w.has_wmma && up_tbl == nullptr && dn_tbl == nullptr && !mixed_helper_ && T <= 8 &&
+            iq_gpu_staged_supported(up_m.type, false, (int) L_, (int) Fx_, up_m.d, nullptr, up_m.expert_stride) &&
+            iq_gpu_staged_supported(dn_m.type, true, (int) Fx_, (int) L_, dn_m.d, nullptr, dn_m.expert_stride);
+        const int group_min = staged_all ? 1 : group_min_t;
+#else
+        const int group_min = group_min_t;
+#endif
         float * dn_slot_out = skip_reduce ? routed_out_d : w.buf_a;
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
         const bool cuda_any_iq = (up_m.type != T_MXFP4 || dn_m.type != T_MXFP4);
@@ -33891,7 +33908,7 @@ class cuda_backend final : public backend {
             }
         } else
 #endif
-        if (T >= group_min_t && (L_ % 256) == 0 && (Fx_ % 256) == 0 && n_exp_ <= 512) {
+        if (T >= group_min && (L_ % 256) == 0 && (Fx_ % 256) == 0 && n_exp_ <= 512) {
             const int n_pairs = T * (int) k_;
             const int cap_u   = (max_owned > 0 && max_owned < (int) n_exp_) ? max_owned : (int) n_exp_;
             const int max_u   = std::min<int>(cap_u, n_pairs);
@@ -40807,7 +40824,11 @@ class cuda_backend final : public backend {
             }
         } else
 #endif
-        if (T >= 3 && (!w.has_wmma || T <= 32 ||
+        if ((T >= 3 || (!w.has_wmma && T <= 8 &&
+                        iq_gpu_staged_supported(l.ffn_up_exps.type, false, (int) L_, (int) fx_loc, l.ffn_up_exps.d,
+                                                nullptr, l.ffn_up_exps.expert_stride) &&
+                        iq_gpu_staged_supported(l.ffn_down_exps.type, true, (int) fx_loc, (int) L_, l.ffn_down_exps.d,
+                                                nullptr, l.ffn_down_exps.expert_stride))) && (!w.has_wmma || T <= 32 ||
 #if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
                        true
 #else
