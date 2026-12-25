@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 
@@ -46,6 +47,41 @@ constexpr size_t kWs = 16u << 20;        // cuBLAS workspace
 
 __device__ __forceinline__ float bf(uint16_t b) { return __uint_as_float((uint32_t) b << 16); }
 __device__ __forceinline__ uint16_t bfr(float f) { return bf16_rn(f); }
+__device__ __forceinline__ uint16_t pack16(float f, int to_f16) {
+#if !defined(MAYA_USE_HIP)
+    if (to_f16) return __half_as_ushort(__float2half_rn(bf(bfr(f))));
+#else
+    (void) to_f16;
+#endif
+    return bfr(f);
+}
+
+__global__ void bf16_to_f16_inplace_kernel(uint16_t* __restrict__ p, size_t n) {
+#if !defined(MAYA_USE_HIP)
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) p[i] = __half_as_ushort(__float2half_rn(bf(p[i])));
+#else
+    (void) p; (void) n;
+#endif
+}
+
+// Pre-Ampere CUDA GPUs (< sm_80, e.g., Volta sm_70 / Turing sm_75) lack native BF16 Tensor Cores and emulate
+// CUDA_R_16BF GEMMs on FP32 CUDA cores (~9x slower than FP16 Tensor Cores). Convert streamed weights and
+// intermediate activations to FP16 in-place (zero extra VRAM) and accumulate in FP32, while keeping the final
+// aligner output in BF16. Override with DS4_VISION_FP16=0|1 (or MAYA_DS4_VISION_FP16=0|1).
+bool vision_use_fp16(int dev) {
+#if defined(MAYA_USE_HIP)
+    (void) dev;
+    return false;
+#else
+    const char* v = std::getenv("DS4_VISION_FP16");
+    if (v == nullptr) v = std::getenv("MAYA_DS4_VISION_FP16");
+    if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
+    int major = 8;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+    return major < 8;
+#endif
+}
 
 __device__ float block_reduce(float v, bool is_max) {
     __shared__ float red[32];
@@ -71,12 +107,13 @@ __device__ float block_reduce(float v, bool is_max) {
 }
 
 // patch i of the gh x gw grid: its 3 x p x p values, channel-major (the reference's reshape / permute)
-__global__ void patchify_kernel(const uint8_t* __restrict__ rgb, int width, int gw, int p, uint16_t* __restrict__ out) {
+__global__ void patchify_kernel(const uint8_t* __restrict__ rgb, int width, int gw, int p, uint16_t* __restrict__ out,
+                                int to_f16) {
     const int i = blockIdx.x, e = threadIdx.x, pp = p * p;
     if (e >= 3 * pp) return;
     const int c = e / pp, r = e % pp, y = (i / gw) * p + r / p, x = (i % gw) * p + r % p;
     const float u = (float) rgb[((size_t) y * width + x) * 3 + c];
-    out[(size_t) i * 3 * pp + e] = bfr(__fdiv_rn(__fsub_rn(__fdiv_rn(u, 255.0f), 0.5f), 0.5f));
+    out[(size_t) i * 3 * pp + e] = pack16(__fdiv_rn(__fsub_rn(__fdiv_rn(u, 255.0f), 0.5f), 0.5f), to_f16);
 }
 
 // x[r] += y[r] (y null: nothing) + bias
@@ -92,20 +129,21 @@ __global__ void add_rows_kernel(float* __restrict__ x, const float* __restrict__
 }
 
 __global__ void rmsnorm_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w, int dim, float eps,
-                               uint16_t* __restrict__ out) {
+                               uint16_t* __restrict__ out, int to_f16) {
     const int r = blockIdx.x;
     const float* xr = x + (size_t) r * dim;
     float ss = 0.0f;
     for (int e = threadIdx.x; e < dim; e += blockDim.x) ss += xr[e] * xr[e];
     ss = block_reduce(ss, false);
     const float rs = rsqrtf(ss / (float) dim + eps);
-    for (int e = threadIdx.x; e < dim; e += blockDim.x) out[(size_t) r * dim + e] = bfr(bf(w[e]) * (xr[e] * rs));
+    for (int e = threadIdx.x; e < dim; e += blockDim.x) out[(size_t) r * dim + e] = pack16(bf(w[e]) * (xr[e] * rs), to_f16);
 }
 
 // a piece's rows of wqkv's output (+ bias, rounded to BF16 as the reference's linear) into qkv, q and k rotated: the
 // head's first half pairs with its second; frequency j < hd / 4 turns with the patch's row, the rest with its column
 __global__ void qkv_rope_kernel(const float* __restrict__ y, const uint16_t* __restrict__ bias, int r0, int gw,
-                                const float* __restrict__ inv_freq, int heads, int hd, uint16_t* __restrict__ qkv) {
+                                const float* __restrict__ inv_freq, int heads, int hd, uint16_t* __restrict__ qkv,
+                                int to_f16) {
     const int r = blockIdx.x, gr = r0 + r, dim = heads * hd, half = hd / 2, nf = hd / 4;
     const int row = gr / gw, col = gr % gw;
     const float* yr = y + (size_t) r * 3 * dim;
@@ -116,13 +154,14 @@ __global__ void qkv_rope_kernel(const float* __restrict__ y, const uint16_t* __r
         const float x2 = bf(bfr(yr[base + d + half] + bf(bias[base + d + half])));
         float sn, cs;
         sincosf((float) (d < nf ? row : col) * inv_freq[d % nf], &sn, &cs);
-        o[base + d] = bfr(x1 * cs - x2 * sn);
-        o[base + d + half] = bfr(x2 * cs + x1 * sn);
+        o[base + d] = pack16(x1 * cs - x2 * sn, to_f16);
+        o[base + d + half] = pack16(x2 * cs + x1 * sn, to_f16);
     }
-    for (int e = 2 * dim + threadIdx.x; e < 3 * dim; e += blockDim.x) o[e] = bfr(yr[e] + bf(bias[e]));
+    for (int e = 2 * dim + threadIdx.x; e < 3 * dim; e += blockDim.x) o[e] = pack16(yr[e] + bf(bias[e]), to_f16);
 }
 
-__global__ void __launch_bounds__(kSmT) softmax_kernel(const float* __restrict__ s, int n, uint16_t* __restrict__ p) {
+__global__ void __launch_bounds__(kSmT) softmax_kernel(const float* __restrict__ s, int n, uint16_t* __restrict__ p,
+                                                       int to_f16) {
     const float* sr = s + (size_t) blockIdx.x * n;
     uint16_t* pr = p + (size_t) blockIdx.x * n;
     float v[kSmPer];
@@ -145,16 +184,16 @@ __global__ void __launch_bounds__(kSmT) softmax_kernel(const float* __restrict__
 #pragma unroll
     for (int k = 0; k < kSmPer; ++k) {
         const int e = threadIdx.x + k * kSmT;
-        if (e < n) pr[e] = bfr(v[k] * inv);
+        if (e < n) pr[e] = pack16(v[k] * inv, to_f16);
     }
 }
 
 // mid = silu(gate) * up, gate | up the halves of w1's row (BF16 steps, as the reference's)
-__global__ void silu_mul_kernel(const float* __restrict__ y, int inter, uint16_t* __restrict__ mid) {
+__global__ void silu_mul_kernel(const float* __restrict__ y, int inter, uint16_t* __restrict__ mid, int to_f16) {
     const int r = blockIdx.y, e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= inter) return;
     const float gt = bf(bfr(y[(size_t) r * 2 * inter + e])), up = bf(bfr(y[(size_t) r * 2 * inter + inter + e]));
-    mid[(size_t) r * inter + e] = bfr(bf(bfr(gt / (1.0f + expf(-gt)))) * up);
+    mid[(size_t) r * inter + e] = pack16(bf(bfr(gt / (1.0f + expf(-gt)))) * up, to_f16);
 }
 
 // the aligner's input: block (bi, bj) of the m x m patches as one row, value c * m * m + kh * m + kw (F.unfold's
@@ -170,22 +209,24 @@ __global__ void unfold_kernel(const uint16_t* __restrict__ xn, int gh, int gw, i
 
 // out = act(bf16(y + bias)): GELU (erf) or none
 __global__ void bias_act_kernel(const float* __restrict__ y, const uint16_t* __restrict__ bias, int n, int gelu,
-                                uint16_t* __restrict__ out) {
+                                uint16_t* __restrict__ out, int to_f16) {
     const int r = blockIdx.y, e = blockIdx.x * blockDim.x + threadIdx.x;
     if (e >= n) return;
     float v = bf(bfr(y[(size_t) r * n + e] + bf(bias[e])));
     if (gelu) v = 0.5f * v * (1.0f + erff(v * 0.70710678118654752f));
-    out[(size_t) r * n + e] = bfr(v);
+    out[(size_t) r * n + e] = pack16(v, to_f16);
 }
 
 int cdiv(int a, int b) { return (a + b - 1) / b; }
 
 // y[r][o] = alpha * sum_k x[r][k] W[o][k] (row-major W [out][in] with row stride ldw, x [rows][ldx], y [rows][ldy])
 bool gemm(cublasHandle_t h, const uint16_t* W, int ldw, const uint16_t* x, int ldx, void* y, cudaDataType yt, int ldy,
-          int rows, int in, int out, float alpha, std::string& err) {
+          int rows, int in, int out, float alpha, bool use_f16, std::string& err) {
     const float beta = 0.0f;
-    VB(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, out, rows, in, &alpha, W, CUDA_R_16BF, ldw, x, CUDA_R_16BF, ldx, &beta,
-                    y, yt, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+    const cudaDataType at = use_f16 ? CUDA_R_16F : CUDA_R_16BF;
+    const auto algo = use_f16 ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT;
+    VB(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, out, rows, in, &alpha, W, at, ldw, x, at, ldx, &beta,
+                    y, yt, ldy, CUBLAS_COMPUTE_32F, algo));
     return true;
 }
 
@@ -541,6 +582,16 @@ bool VisionTower::run(const uint8_t* rgb, int width, int height, uint8_t* room, 
         VK(cudaEventRecord((cudaEvent_t) copied_[k], cs));
         return true;
     };
+    const bool use_f16 = vision_use_fp16(dev_);
+    const int f16i = use_f16 ? 1 : 0;
+    const cudaDataType dt16 = use_f16 ? CUDA_R_16F : CUDA_R_16BF;
+    const auto algo16 = use_f16 ? CUBLAS_GEMM_DEFAULT_TENSOR_OP : CUBLAS_GEMM_DEFAULT;
+    auto to_f16_inplace = [&](uint16_t* ptr, size_t n_el) {
+        if (!use_f16 || n_el == 0) return;
+        const unsigned blocks = (unsigned) ((n_el + kT - 1) / kT);
+        bf16_to_f16_inplace_kernel<<<blocks, kT, 0, s>>>(ptr, n_el);
+    };
+    if (use_f16) to_f16_inplace(pe_w_, (size_t) D * 3 * P * P);
     size_t pi = 0;   // the piece being used
     auto take = [&]() -> const uint16_t* {   // the next piece's slot, once its copy is in (the one after it started)
         const int k = (int) (pi % 2);
@@ -549,6 +600,7 @@ bool VisionTower::run(const uint8_t* rgb, int width, int height, uint8_t* room, 
             err = "vision: waiting for a weight copy failed";
             return nullptr;
         }
+        if (use_f16) to_f16_inplace(slot_[k], pcs[pi].n);
         return slot_[k];
     };
     auto done = [&]() {   // the piece's work is queued: its slot is free once that ran
@@ -559,8 +611,8 @@ bool VisionTower::run(const uint8_t* rgb, int width, int height, uint8_t* room, 
 
     // the patches
     VK(cudaMemcpyAsync(rgb_, rgb, (size_t) N * 3 * P * P, cudaMemcpyHostToDevice, s));
-    patchify_kernel<<<N, 3 * P * P, 0, s>>>(rgb_, width, gw, P, patch_);
-    if (!gemm(h, pe_w_, 3 * P * P, patch_, 3 * P * P, x_, CUDA_R_32F, D, N, 3 * P * P, D, 1.0f, err)) return false;
+    patchify_kernel<<<N, 3 * P * P, 0, s>>>(rgb_, width, gw, P, patch_, f16i);
+    if (!gemm(h, pe_w_, 3 * P * P, patch_, 3 * P * P, x_, CUDA_R_32F, D, N, 3 * P * P, D, 1.0f, use_f16, err)) return false;
     add_rows_kernel<<<N, kT, 0, s>>>(x_, nullptr, 0, pe_b_, D);
 
     const float scale = 1.0f / std::sqrt((float) hd);
@@ -569,59 +621,59 @@ bool VisionTower::run(const uint8_t* rgb, int width, int height, uint8_t* room, 
         const uint16_t* wqkv = take();
         if (wqkv == nullptr) return false;
         const uint16_t *wo = wqkv + (size_t) H3 * D, *w1 = wo + (size_t) D * D, *w2 = w1 + (size_t) 2 * I * D;
-        rmsnorm_kernel<<<N, kT, 0, s>>>(x_, n1_[l], D, g.eps, xn_);
+        rmsnorm_kernel<<<N, kT, 0, s>>>(x_, n1_[l], D, g.eps, xn_, f16i);
         for (int r0 = 0; r0 < N; r0 += rb_) {
             const int nr = std::min(rb_, N - r0);
-            if (!gemm(h, wqkv, D, xn_ + (size_t) r0 * D, D, y_, CUDA_R_32F, H3, nr, D, H3, 1.0f, err)) return false;
-            qkv_rope_kernel<<<nr, kT, 0, s>>>(y_, bqkv_[l], r0, gw, inv_freq_, g.heads, hd, qkv_);
+            if (!gemm(h, wqkv, D, xn_ + (size_t) r0 * D, D, y_, CUDA_R_32F, H3, nr, D, H3, 1.0f, use_f16, err)) return false;
+            qkv_rope_kernel<<<nr, kT, 0, s>>>(y_, bqkv_[l], r0, gw, inv_freq_, g.heads, hd, qkv_, f16i);
         }
         for (int q0 = 0; q0 < N; q0 += qb) {
             const int nq = std::min(qb, N - q0);
             const float one = 1.0f, zero = 0.0f;
             for (int hh = 0; hh < g.heads; ++hh) {
                 // S^T (keys x queries, column-major) = K Q^T: row-major S [query][key]
-                VB(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, N, nq, hd, &scale, qkv_ + D + hh * hd, CUDA_R_16BF, H3,
-                                qkv_ + (size_t) q0 * H3 + hh * hd, CUDA_R_16BF, H3, &zero, s_, CUDA_R_32F, N,
-                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
-                softmax_kernel<<<nq, kSmT, 0, s>>>(s_, N, p_);
+                VB(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, N, nq, hd, &scale, qkv_ + D + hh * hd, dt16, H3,
+                                qkv_ + (size_t) q0 * H3 + hh * hd, dt16, H3, &zero, s_, CUDA_R_32F, N,
+                                CUBLAS_COMPUTE_32F, algo16));
+                softmax_kernel<<<nq, kSmT, 0, s>>>(s_, N, p_, f16i);
                 // O^T (hd x queries) = V^T P^T: row-major O [query][head's hd] at column hh * hd
-                VB(cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, hd, nq, N, &one, qkv_ + 2 * D + hh * hd, CUDA_R_16BF, H3,
-                                p_, CUDA_R_16BF, N, &zero, o_ + hh * hd, CUDA_R_16BF, D, CUBLAS_COMPUTE_32F,
-                                CUBLAS_GEMM_DEFAULT));
+                VB(cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, hd, nq, N, &one, qkv_ + 2 * D + hh * hd, dt16, H3,
+                                p_, dt16, N, &zero, o_ + hh * hd, dt16, D, CUBLAS_COMPUTE_32F,
+                                algo16));
             }
-            if (!gemm(h, wo, D, o_, D, y_, CUDA_R_32F, D, nq, D, D, 1.0f, err)) return false;
+            if (!gemm(h, wo, D, o_, D, y_, CUDA_R_32F, D, nq, D, D, 1.0f, use_f16, err)) return false;
             add_rows_kernel<<<nq, kT, 0, s>>>(x_ + (size_t) q0 * D, y_, D, bo_[l], D);
         }
-        rmsnorm_kernel<<<N, kT, 0, s>>>(x_, n2_[l], D, g.eps, xn_);
+        rmsnorm_kernel<<<N, kT, 0, s>>>(x_, n2_[l], D, g.eps, xn_, f16i);
         for (int r0 = 0; r0 < N; r0 += rb_) {
             const int nr = std::min(rb_, N - r0);
-            if (!gemm(h, w1, D, xn_ + (size_t) r0 * D, D, y_, CUDA_R_32F, 2 * I, nr, D, 2 * I, 1.0f, err)) return false;
-            silu_mul_kernel<<<dim3(cdiv(I, kT), nr), kT, 0, s>>>(y_, I, mid_);
-            if (!gemm(h, w2, I, mid_, I, y_, CUDA_R_32F, D, nr, I, D, 1.0f, err)) return false;
+            if (!gemm(h, w1, D, xn_ + (size_t) r0 * D, D, y_, CUDA_R_32F, 2 * I, nr, D, 2 * I, 1.0f, use_f16, err)) return false;
+            silu_mul_kernel<<<dim3(cdiv(I, kT), nr), kT, 0, s>>>(y_, I, mid_, f16i);
+            if (!gemm(h, w2, I, mid_, I, y_, CUDA_R_32F, D, nr, I, D, 1.0f, use_f16, err)) return false;
             add_rows_kernel<<<nr, kT, 0, s>>>(x_ + (size_t) r0 * D, y_, D, nullptr, D);
         }
         done();
     }
-    rmsnorm_kernel<<<N, kT, 0, s>>>(x_, norm_, D, g.eps, xn_);
+    rmsnorm_kernel<<<N, kT, 0, s>>>(x_, norm_, D, g.eps, xn_, f16i);
 
     // the aligner
     unfold_kernel<<<L, kT, 0, s>>>(xn_, gh, gw, M, D, n_w, un_);
     for (int o0 = 0; o0 < g.out; o0 += r1) {
         const uint16_t* w = take();
         if (w == nullptr) return false;
-        if (!gemm(h, w, in1, un_, in1, y_ + o0, CUDA_R_32F, g.out, L, in1, std::min(r1, g.out - o0), 1.0f, err))
+        if (!gemm(h, w, in1, un_, in1, y_ + o0, CUDA_R_32F, g.out, L, in1, std::min(r1, g.out - o0), 1.0f, use_f16, err))
             return false;
         done();
     }
-    bias_act_kernel<<<dim3(cdiv(g.out, kT), L), kT, 0, s>>>(y_, al1_b_, g.out, 1, a16_);
+    bias_act_kernel<<<dim3(cdiv(g.out, kT), L), kT, 0, s>>>(y_, al1_b_, g.out, 1, a16_, f16i);
     for (int o0 = 0; o0 < g.out; o0 += r2) {
         const uint16_t* w = take();
         if (w == nullptr) return false;
-        if (!gemm(h, w, g.out, a16_, g.out, y_ + o0, CUDA_R_32F, g.out, L, g.out, std::min(r2, g.out - o0), 1.0f, err))
+        if (!gemm(h, w, g.out, a16_, g.out, y_ + o0, CUDA_R_32F, g.out, L, g.out, std::min(r2, g.out - o0), 1.0f, use_f16, err))
             return false;
         done();
     }
-    bias_act_kernel<<<dim3(cdiv(g.out, kT), L), kT, 0, s>>>(y_, al2_b_, g.out, 0, outb_);
+    bias_act_kernel<<<dim3(cdiv(g.out, kT), L), kT, 0, s>>>(y_, al2_b_, g.out, 0, outb_, 0);
     rows.resize((size_t) L * g.out);
     VK(cudaMemcpyAsync(rows.data(), outb_, rows.size() * 2, cudaMemcpyDeviceToHost, s));
     VK(cudaStreamSynchronize(s));
