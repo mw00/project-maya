@@ -4685,7 +4685,7 @@ struct Model::Impl {
                 }
                 if (all_p2p) {
                     tp_p2p = {};
-                    tp_p2p.slot_elems = (size_t) max_t * E;
+                    tp_p2p.slot_elems = std::max((size_t) max_t * E, (size_t) tp * E);
                     bool alloc_ok = true;
                     for (int j = 0; j < tp && alloc_ok; ++j) {
                         Gpu& gp = G[(size_t) mem[(size_t) j]];

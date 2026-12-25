@@ -295,7 +295,7 @@ LINE_PATCH = {
         (6777, "s_warp[tid] = wa - s_warp[tid];", "if (tid < 8) s_warp[tid] = wa - s_warp[tid];"),
         (9519, "__device__ unsigned g_wait_timeouts = 0;",
          "#define g_wait_timeouts (::maya::sycl_compat::hy4::wait_timeouts.get())", True),
-        (11724, "cudaMemcpyFromSymbol(&n, g_wait_timeouts, sizeof n) != cudaSuccess", "true"),
+        (11820, "cudaMemcpyFromSymbol(&n, g_wait_timeouts, sizeof n) != cudaSuccess", "true"),
     ),
     "src/ds4/ds4_pdl.cuh": (   # (a kernel through a pointer: none on Intel - pdl_calls makes every call a plain launch)
         (187, "kernel<<<grid, block, smem, s>>>(std::forward<A>(args)...);",
@@ -493,7 +493,7 @@ _DS4_AMD = {"src/ds4/ds4_kernels.cu": (2258, 7625, 7996, 8424, 8448, 8645),
             "src/ds4/ds4_gguf.cu": (1447, 1587),
             "src/ds4/ds4_model.cu": (2525, 3296, 5598, 5730, 5763, 5777, 5870, 7818, 8006, 8907, 8947, 9006, 9039,
                                      10515, 12967, 22166, 27053, 27127, 28082, 28171, 32774)}
-KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (2841, 5035, 7423, 8677, 12352),
+KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (2841, 5035, 7423, 8677, 12448),
                  "src/hy4/hy4_kernels.cuh": (593,),
                  "src/hy4/hy4_model.cu": (755, 2721, 5030, 5151, 6866, 12507, 12521, 13312),
                  "src/hy4/hy4_vision.cu": (427, 456, 768, 797, 811),

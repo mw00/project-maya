@@ -9926,12 +9926,108 @@ p2p_rs_ag_bf16_kernel(int me, int n_peers, float* __restrict__ buf, int n, P2PAr
                                       __uint_as_float((pk.w & 0xffffu) << 16), __uint_as_float(pk.w & 0xffff0000u));
     }
 }
+// Single-hop Direct All-to-All P2P AllReduce in BF16 for small payloads (e.g. T=1 decode, n=3072 -> 6 KB/peer):
+// Cuts 2 PCIe P2P barriers (RS + AG = 168 barriers/token) in half to 1 barrier (84 barriers/token) on PCIe-connected
+// GPUs while keeping exact rank-order (0..n_peers-1) FP32 reduction across all ranks and only 1 BF16 rounding.
+__global__ void __launch_bounds__(256)
+p2p_a2a_bf16_kernel(int me, int n_peers, float* __restrict__ buf, int n, P2PArgs a, unsigned v,
+                    const float* __restrict__ plus, const uint16_t* __restrict__ h_part, const unsigned* h_flag,
+                    const unsigned* v_base) {
+    __shared__ uint4 local_pk[512];   // up to 4096 BF16 elements (8 KB SMEM)
+    const unsigned tv = v_base ? (*v_base + v) : v;
+    const size_t slot_off = (size_t) (tv & 1u) * a.slot_elems;
+    const int tid = (int) threadIdx.x, wp = tid >> 5, lane = tid & 31;
+    const int n8 = n >> 3;
+    // Stage own BF16 payload once into shared memory (zero self global-memory round-trip)
+    const float4* s4 = (const float4*) buf;
+    const float4* pl4 = (const float4*) plus;
+    for (int i = tid; i < n8; i += 256) {
+        float4 v0 = s4[2 * i], v1 = s4[2 * i + 1];
+        if (pl4 != nullptr) {
+            const float4 b0 = pl4[2 * i], b1 = pl4[2 * i + 1];
+            v0.x += b0.x; v0.y += b0.y; v0.z += b0.z; v0.w += b0.w;
+            v1.x += b1.x; v1.y += b1.y; v1.z += b1.z; v1.w += b1.w;
+        }
+        uint4 pk;
+        pk.x = (uint32_t) f32_to_bf16_rn(v0.x) | ((uint32_t) f32_to_bf16_rn(v0.y) << 16);
+        pk.y = (uint32_t) f32_to_bf16_rn(v0.z) | ((uint32_t) f32_to_bf16_rn(v0.w) << 16);
+        pk.z = (uint32_t) f32_to_bf16_rn(v1.x) | ((uint32_t) f32_to_bf16_rn(v1.y) << 16);
+        pk.w = (uint32_t) f32_to_bf16_rn(v1.z) | ((uint32_t) f32_to_bf16_rn(v1.w) << 16);
+        local_pk[i] = pk;
+    }
+    __syncthreads();
+    // Phase 1 (only P2P hop): broadcast full payload to all remote peers in parallel (rotated to avoid PCIe incast)
+    const int n_rem = n_peers - 1;
+    const int wpp = 8 / n_rem;   // n_peers=2: 8 warps, 3: 4 warps/peer, 4: 2 warps/peer
+    const int grp = wp / wpp;
+    const int subw = wp - grp * wpp;
+    if (grp < n_rem) {
+        const int p = (me + 1 + grp) % n_peers;
+        uint4* d4 = (uint4*) (a.rs_buf[p] + slot_off + (size_t) me * n);
+        for (int i = subw * 32 + lane; i < n8; i += wpp * 32) d4[i] = local_pk[i];
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (tid < n_rem) {
+        const int p = (me + 1 + tid) % n_peers;
+        st_flag_rel_sys(&a.rs_flg[p][me], tv);
+    }
+    __syncthreads();
+    if (tid < n_rem) {
+        const int p = (me + 1 + tid) % n_peers;
+        p2p_wait_spin(&a.rs_flg[me][p], tv, 8u);
+    } else if (tid == n_rem && h_flag != nullptr) {
+        p2p_wait_spin(h_flag, tv, 32u);
+    }
+    __syncthreads();
+    // Phase 2: local FP32 reduction in fixed rank order 0..n_peers-1 (bit-identical across every rank)
+    const uint16_t* my_rs = a.rs_buf[me] + slot_off;
+    const float4* h_sl4 = (const float4*) h_part;
+    float4* dst4 = (float4*) buf;
+    for (int i = tid; i < n8; i += 256) {
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+        for (int q = 0; q < n_peers; ++q) {
+            const uint4 pk = (q == me) ? local_pk[i] : ((const uint4*) (my_rs + (size_t) q * n))[i];
+            acc0 += __uint_as_float((pk.x & 0xffffu) << 16);
+            acc1 += __uint_as_float(pk.x & 0xffff0000u);
+            acc2 += __uint_as_float((pk.y & 0xffffu) << 16);
+            acc3 += __uint_as_float(pk.y & 0xffff0000u);
+            acc4 += __uint_as_float((pk.z & 0xffffu) << 16);
+            acc5 += __uint_as_float(pk.z & 0xffff0000u);
+            acc6 += __uint_as_float((pk.w & 0xffffu) << 16);
+            acc7 += __uint_as_float(pk.w & 0xffff0000u);
+        }
+        if (h_sl4 != nullptr) {
+            const float4 raw = maya::kernels::ld_fresh_v(h_sl4 + i);
+            const uint32_t px = __float_as_uint(raw.x), py = __float_as_uint(raw.y);
+            const uint32_t pz = __float_as_uint(raw.z), pw = __float_as_uint(raw.w);
+            acc0 += __uint_as_float((px & 0xffffu) << 16);
+            acc1 += __uint_as_float(px & 0xffff0000u);
+            acc2 += __uint_as_float((py & 0xffffu) << 16);
+            acc3 += __uint_as_float(py & 0xffff0000u);
+            acc4 += __uint_as_float((pz & 0xffffu) << 16);
+            acc5 += __uint_as_float(pz & 0xffff0000u);
+            acc6 += __uint_as_float((pw & 0xffffu) << 16);
+            acc7 += __uint_as_float(pw & 0xffff0000u);
+        }
+        dst4[2 * i] = make_float4(acc0, acc1, acc2, acc3);
+        dst4[2 * i + 1] = make_float4(acc4, acc5, acc6, acc7);
+    }
+}
 void p2p_rs_ag_bf16(int me, int n_peers, float* buf, size_t n, const P2PArgs& a, unsigned v, cudaStream_t s,
                     const float* plus, const uint16_t* h_part, const unsigned* h_flag, const unsigned* v_base) {
     if (n_peers < 2 || n_peers > 8 || (n % (size_t) (n_peers * 8)) != 0 || n > a.slot_elems) {
         std::fprintf(stderr, "maya-hy4 p2p_rs_ag_bf16: invalid shape n=%zu peers=%d slot=%zu\n", n, n_peers,
                      a.slot_elems);
         g_err.fetch_add(1);
+        return;
+    }
+    static const bool a2a_on = !(std::getenv("HY4_TP_P2P_A2A") && std::atoi(std::getenv("HY4_TP_P2P_A2A")) == 0);
+    if (a2a_on && n_peers <= 4 && n <= 4096 && n * (size_t) n_peers <= a.slot_elems) {
+        p2p_a2a_bf16_kernel<<<1, 256, 0, s>>>(me, n_peers, buf, (int) n, a, v, plus, h_part, h_flag, v_base);
+        check("p2p_a2a_bf16");
+        submit(s);
         return;
     }
     const size_t slice8 = (n / (size_t) n_peers) >> 3;
