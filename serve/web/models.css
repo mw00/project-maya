@@ -213,3 +213,13 @@
   .mdl-facts { grid-template-columns: 1fr; gap: 2px; }
   .mdl-facts dd { margin-bottom: 8px; }
 }
+
+/* disabled (grayed out) setting rows: not available for this model */
+.mdl-field--off { opacity: .55; }
+.mdl-field--off .mdl-field__ctl { pointer-events: none; }
+
+
+/* one model card, an engine picker when it has a config per engine */
+.mdl-variants { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px 0 2px; }
+.mdl-variants__lbl { font-size: 12px; opacity: .6; text-transform: uppercase; letter-spacing: .04em; }
+

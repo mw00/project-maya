@@ -1301,7 +1301,34 @@ function Leftovers({L}) {
 }
 
 // ------------------------------------------------------------------ a model's card
-function Card({m}) {
+function groupModels(list) {
+  const by = new Map();
+  for (const m of list) {
+    const k = [m.family, m.model, m.quant].join("|");
+    if (!by.has(k)) by.set(k, []);
+    by.get(k).push(m);
+  }
+  return [...by.values()];
+}
+
+// One card per model + quant, even when it has a config per engine (e.g. NemoChonk on CUDA or on Intel Arc SYCL): the
+// card's Engine picker chooses the config the card's actions (Switch, Engine settings, ...) target; running wins by default.
+function ModelCard({ms}) {
+  const key = [ms[0].family, ms[0].model, ms[0].quant].join("|");
+  const running = ms.find((x) => x.running);
+  const chosen = (MS.pick && MS.pick[key]) || (running && running.file) ||
+    (ms.slice().sort((a, b) => (b.used || 0) - (a.used || 0))[0] || ms[0]).file;
+  const m = ms.find((x) => x.file === chosen) || ms[0];
+  const engines = ms.length > 1 ? html`<div class="mdl-variants" role="group" aria-label="Engine">
+    <span class="mdl-variants__lbl">Engine</span>
+    ${ms.map((v) => html`<button type="button" class=${`btn btn--ghost btn--sm${v.file === m.file ? " is-on" : ""}`}
+      aria-pressed=${String(v.file === m.file)} title=${v.file}
+      onClick=${() => { MS.pick = {...(MS.pick || {}), [key]: v.file}; emit(); }}>${backendOf(v)}${v.running ? " \u00b7 running" : ""}</button>`)}
+  </div>` : null;
+  return html`<${Card} m=${m} engines=${engines}/>`;
+}
+
+function Card({m, engines = null}) {
   const s = m.settings, r = MS.restart, sheet = MS.sheet && MS.sheet.file === m.file ? MS.sheet.tab : null;
   const stopping = m.running && r && r.why === "switch", restarting = m.running && r && r.why === "settings";
   const loading = r && r.why === "switch" && r.file === m.file;
@@ -1323,6 +1350,7 @@ function Card({m}) {
         : !m.ok ? html`<span class="pill pill--warn" title=${m.missing || ""}>${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span>`
         : html`<button type="button" class="btn btn--secondary btn--sm" disabled=${!!r} onClick=${() => switchTo(m)}><${Icon} name="swap" sm/>Switch to this</button>`}
     </div>
+    ${engines}
     <div class="mdl-chips">${chips.map(([k, v]) => html`<span class="mdl-chip"><span>${k}</span><b>${v}</b></span>`)}</div>
     ${m.missing && !m.running ? html`<div class="mdl-warn">It can't start: ${m.missing}. Run the setup again to repair it (<code>./maya.sh --setup</code>).</div>` : null}
     <div class="mdl-card__foot">
@@ -1386,7 +1414,7 @@ export function ModelsPage() {
       ${MS.err && !D ? html`<div class="card mon__wait">${MS.err}</div>`
         : !D ? html`<div class="card mon__wait">Reading the models…</div>`
         : !D.models.length ? html`<div class="card mon__wait">No model is set up in this folder yet. The setup writes one: <code>./maya.sh --setup</code> (Windows: <code>START-MAYA.bat --setup</code>)</div>`
-        : D.models.map((m) => html`<${Card} m=${m} key=${m.file}/>`)}
+        : groupModels(D.models).map((ms) => html`<${ModelCard} ms=${ms} key=${ms.map((x) => x.file).join("+")}/>`)}
       ${D ? html`<${Leftovers} L=${D.leftovers}/>` : null}
       ${D && D.models.length ? html`<p class="mdl-foot"><${Icon} name="info" sm/><span>${D.restarts
         ? "Switching, or saving the running model's engine settings, starts Maya again through its start script, as a port change does. Each model keeps its own chat settings."
