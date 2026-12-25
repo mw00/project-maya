@@ -3,7 +3,7 @@
 (CYBER-FROST) on your own GPU(s).  Qwen-3.8-Flash-Next (CYBER-FROST): CUDA from V100 on and HIP, Linux and Windows, pictures too.
 Hy4-Flash: CUDA from V100 on, Linux and Windows, pictures too (Tencent's own Q4_K_M with its MTP drafting: run on
 RTX 30 / A100 and newer, Linux).
-GLM-5.3-Flash: CUDA on Linux and Windows; HIP: gfx1100/gfx1201/gfx1151 (gfx1030/gfx1031/gfx1200: experimental, not
+GLM-5.3-Flash: CUDA on Linux and Windows; HIP: gfx1100/gfx1201/gfx1151 (gfx1030/gfx1031/gfx1102/gfx1200: experimental, not
 validated), Linux and Windows, text only; Metal: experimental, macOS on Apple Silicon, GLM-5.3-Flash only, text only,
 one conversation at a time.  DeepSeek-V4.1-Flash-1017 and MiniMax-M3.1-Flash: CUDA from V100 on, Linux
 and Windows; on HIP too (their GGUFs and their EXL3 quants).
@@ -33,7 +33,7 @@ no tuning step - it balances its own split):
 
   1. checks the PC: NVIDIA GPU(s) of compute capability 7.0+ (6.x, Pascal: experimental), driver, CUDA toolkit (nvcc),
      the C++ compiler (g++; on Windows Visual Studio's Build Tools - 2019/2022 always, 2026 with CUDA 13.2+), CMake,
-     RAM, CPU; HIP checks AMD gfx1100/gfx1201/gfx1151 (and experimental gfx1030/gfx1031/gfx1200) and ROCm 7 instead
+     RAM, CPU; HIP checks AMD gfx1100/gfx1201/gfx1151 (and experimental gfx1030/gfx1031/gfx1102/gfx1200) and ROCm 7 instead
      (on Windows AMD's ROCm SDK wheels in .venv, offered when they are not there)
   2. asks: which GPUs (one, or several that split the layers), how much context, which model to download (GLM-5.3-Flash ·
      Maya-S, Maya-S24, Maya-M, Maya-M-Derisked or Maya-L; or turboderp's EXL3 quant at 3.05 or 4.05 bits or the
@@ -113,9 +113,7 @@ VALIDATED_CC = 70                                  # ... Volta (V100) and newer 
 SMALL_GPU_SHARE = 0.25                             # choose_gpus: a card under this share of the biggest one's VRAM is left out
 MAX_GPUS = 16                                     # the layer split's parts at most (glm_model.hpp, kMaxParts)
 HIP_ARCHS = ("gfx1100", "gfx1201", "gfx1151")        # Maya also supports Strix Halo (unified memory)
-HIP_ARCHS_UNVALIDATED = ("gfx1030", "gfx1031", "gfx1200")  # RDNA 2 (RX 6700 XT, RX 6800 / 6900, PRO V620 / W6800) and
-                                                   # RDNA 4 (RX 9060 XT), experimental: not validated on a card yet;
-                                                   # compiled only when such a GPU is chosen
+HIP_ARCHS_UNVALIDATED = ("gfx1030", "gfx1031", "gfx1102", "gfx1200")  # RDNA 2 (RX 6700 XT, RX 6800 / 6900, PRO V620 / W6800), RDNA 3 (RX 7600 XT) and RDNA 4 (RX 9060 XT), experimental: not validated on a card yet; compiled only when such a GPU is chosen
 HIP_ARCHS_WAVE64 = ("gfx908", "gfx90a", "gfx906", "gfx942", "gfx950")  # CDNA 1 (MI100), CDNA 2 (MI200 / MI210),
                                                    # Vega 20 (gfx906), CDNA 3 (MI300X / MI325X), CDNA 4 (MI350X / MI355X): wave64, run
                                                    # through the hip_compat layer's logical-32-lane half-wavefront warp mapping; experimental
@@ -1780,7 +1778,7 @@ def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False, ds4: boo
                  "container, expose /sys/class/kfd and /dev/kfd) - see docs/AMD_MAYA.md")
         fail("no supported AMD GPU found", "this port targets RX 7900 XT / XTX (gfx1100), RX 9070 / AI PRO R9700 "
              "(gfx1201), and Strix Halo / Gorgon Halo, Radeon 8050S / 8060S / 8065S (gfx1151); experimental, not "
-             "validated yet: RX 9060 XT (gfx1200), RX 6700 XT (gfx1031), RX 6800 / 6900, Radeon PRO V620 / W6800 "
+             "validated yet: RX 7600 XT (gfx1102), RX 9060 XT (gfx1200), RX 6700 XT (gfx1031), RX 6800 / 6900, Radeon PRO V620 / W6800 "
              "(gfx1030)")
     if WIN and hipinfo and all(g.get("source") == "registry" for g in found):
         warn(f"ROCm's hipInfo sees no AMD GPU (the list above is Windows'): the engine cannot start until it does - "
@@ -4552,6 +4550,14 @@ def hip_toolchain(pc: dict) -> tuple:
                        key=lambda p: [int(x) for x in re.findall(r"\d+", p.parent.parent.name)])
         if found:
             env["HIP_DEVICE_LIB_PATH"] = str(found[-1])
+    # Ubuntu can leave ROCm headers in /usr/include/hip while ROCM_PATH points at /opt/rocm; the /usr
+    # header set can be incompatible with the selected compiler. Prefer the selected root's own headers.
+    if not WIN and root != Path("/usr") and (root / "include/hip").is_dir() \
+            and Path("/usr/include/hip").is_dir():
+        include_path = str(root / "include")
+        old = env.get("CPLUS_INCLUDE_PATH")
+        env["CPLUS_INCLUDE_PATH"] = (include_path + os.pathsep + old) if old else include_path
+
     return root, clang, bindir, env
 
 
@@ -17161,7 +17167,7 @@ def main() -> int:
     stop_signals()            # (SIGTERM / SIGHUP stop it as Ctrl+C does: the server it runs with it)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--backend", choices=["cuda", "hip", "metal", "intel", "cpu"],
-                    help="GPU backend (HIP: gfx1100/gfx1201/gfx1151 and experimental gfx1030/gfx1031/gfx1200 on Linux and Windows; Metal: experimental, "
+                    help="GPU backend (HIP: gfx1100/gfx1201/gfx1151 and experimental gfx1030/gfx1031/gfx1102/gfx1200 on Linux and Windows; Metal: experimental, "
                          "Apple Silicon Macs, text only; the default on a Mac; Intel: experimental, a discrete Arc "
                          "card, Inkling-2-Mini, Qwen4-35B-A3B, NemoChonk-Nano-95B-A7B-Preview, and GLM-5.3-Flash Maya-XS as an experiment; "
                          "cpu: CPU-only build for Qwen4-35B-A3B or NemoChonk-Nano-95B-A7B-Preview)")
