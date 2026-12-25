@@ -7046,6 +7046,46 @@ struct Model::Impl {
         if (lane && !fetch_pending()) route_start();
         st.experts_vram = n_res;
         st.experts_all = n_all;
+#if defined(MAYA_USE_SYCL)
+        {
+            // Pre-load SYCL device bundles (ds4_iq, hy4_kernels) and oneMKL XMX GEMM kernels using the already-created
+            // gp.blas and gp.wband so the first prompt pays no lazy module/JIT stall and zero extra VRAM is consumed.
+            const char* pw = std::getenv("HY4_SYCL_PREWARM");
+            if (!o.trial && (pw == nullptr || pw[0] == '\0' || std::atoi(pw) != 0)) {
+                for (Gpu& gp : G) {
+                    if (!gp.wband || gp.wband_n < 262144) continue;
+                    (void) cudaSetDevice(gp.dev);
+                    uint8_t* wbuf = (uint8_t*) gp.wband;
+                    (void) cudaMemsetAsync(wbuf, 0, (size_t) 524288, gp.s);
+                    (void) iq::f16_rows(iq::kQ6_K, wbuf, 256, 4, (uint16_t*) (wbuf + 4096), 256, gp.s);
+                    (void) iq::f16_rows(iq::kIQ2_XXS, wbuf, 256, 4, (uint16_t*) (wbuf + 4096), 256, gp.s);
+                    (void) iq::f16_rows(iq::kQ8_0, wbuf, 256, 4, (uint16_t*) (wbuf + 4096), 256, gp.s);
+                    k::to_f16((const float*) (wbuf + 8192), 64, 4, 64, (uint16_t*) (wbuf + 4096), 64, gp.s);
+                    if (gp.blas) {
+                        const float one = 1.0f, zero = 0.0f;
+                        const uint16_t* a16 = (const uint16_t*) (wbuf + 4096);
+                        const uint16_t* b16 = (const uint16_t*) (wbuf + 135168);
+                        uint16_t* c16 = (uint16_t*) (wbuf + 266240);
+                        float* c32 = (float*) (wbuf + 266240);
+                        (void) cublasGemmEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, 64, 64, 64, &one, a16, CUDA_R_16F, 64,
+                                            b16, CUDA_R_16F, 64, &zero, c16, CUDA_R_16F, 64, CUBLAS_COMPUTE_32F,
+                                            CUBLAS_GEMM_DEFAULT);
+                        (void) cublasGemmEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, 256, 128, 256, &one, a16, CUDA_R_16F, 256,
+                                            b16, CUDA_R_16F, 256, &zero, c16, CUDA_R_16F, 256, CUBLAS_COMPUTE_32F,
+                                            CUBLAS_GEMM_DEFAULT);
+                        (void) cublasGemmEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, 256, 128, 256, &one, a16, CUDA_R_16F, 256,
+                                            b16, CUDA_R_16F, 256, &zero, c32, CUDA_R_32F, 256, CUBLAS_COMPUTE_32F,
+                                            CUBLAS_GEMM_DEFAULT);
+                        (void) cublasGemmEx(gp.blas, CUBLAS_OP_N, CUBLAS_OP_N, 64, 64, 64, &one, a16, CUDA_R_16F, 64,
+                                            b16, CUDA_R_16F, 64, &zero, c32, CUDA_R_32F, 64, CUBLAS_COMPUTE_32F,
+                                            CUBLAS_GEMM_DEFAULT);
+                    }
+                    (void) cudaStreamSynchronize(gp.s);
+                }
+                (void) cudaGetLastError();
+            }
+        }
+#endif
         // the layer split's hand-offs between GPUs: peer copies where they are safe and arrive right, else through host
         // memory
         if (!peer_setup(err)) return false;
@@ -9795,6 +9835,7 @@ struct Model::Impl {
             if (!q4x_file.empty() && !(again && std::atoi(again) != 0)) memo = q4x_memo_get(q4x_file, q4x_key);
         }
         if (memo.found && !memo.kept) {
+            route.probe_lane_us = memo.us_without;
             std::snprintf(buf, sizeof buf, "INFO CPU lane: no 4-bit copies of its experts - not faster on this PC "
                           "(measured %s: an expert run %.1f us with them, %.1f us without; ", memo.date.c_str(),
                           memo.us_with, memo.us_without);
@@ -9803,6 +9844,7 @@ struct Model::Impl {
         }
         std::string line;
         if (memo.found) {
+            route.probe_lane_us = memo.us_with > 0 ? memo.us_with : memo.us_without;
             std::snprintf(buf, sizeof buf, "INFO CPU lane: the 4-bit copies kept, as measured on this PC (%s: an expert "
                           "run %.1f us with them, %.1f us without) - ", memo.date.c_str(), memo.us_with,
                           memo.us_without);
@@ -9814,6 +9856,7 @@ struct Model::Impl {
             //  be pinned before its first job - a thread it starts would inherit that one core)
             std::thread([&] { probed = q4x_probe(*lane, L[(size_t) probe_l].cex, g.n_expert, ms_f, ms_q); }).join();
             if (!probed) return;
+            route.probe_lane_us = ms_f * 1000.0 / 16.0;
             const bool faster = ms_q < 0.95 * ms_f;
             std::snprintf(buf, sizeof buf, "INFO CPU lane: a call of 16 experts %.2f ms from the file, %.2f ms as 4-bit "
                           "copies - ", ms_f, ms_q);
@@ -10021,6 +10064,7 @@ struct Model::Impl {
         bool any = false;                // (a layer whose prompt chunks choose: a CPU lane layer, not shared out)
         std::string file, key, desc;     // (the memo's file and this PC's line: empty file, not remembered)
         double lane_us = 15.0;           // the lane's microseconds an expert-token
+        double probe_lane_us = 0.0;      // load-time q4x_probe lane rate (us/expert-token)
         std::vector<double> str_us;      // [GPU] streaming microseconds a MB (0: no such layer on it)
         std::vector<int> layers;         // [GPU] its choosing layers
         // the turns: timed calls a side (lane: entries and seconds; stream: MB and seconds a GPU), the window before
@@ -10193,6 +10237,19 @@ struct Model::Impl {
                 return;
             }
         }
+#if defined(MAYA_USE_SYCL)
+        if (!(again && std::atoi(again) != 0) && G.size() == 1 && r.layers[0] > 0 && G[0].h2d_gbs >= 4.0) {
+            r.lane_us = r.probe_lane_us > 0.0 ? r.probe_lane_us : 65.0;
+            r.str_us[0] = 1000.0 / G[0].h2d_gbs * 1.45;
+            r.mode = 1;
+            char buf[220];
+            std::snprintf(buf, sizeof buf, "INFO prompt route: seeded from load probes (CPU lane %.1f us/expert-token, "
+                          "GPU 0 streams %.0f us/MB at %.1f GB/s H2D; HY4_ROUTE_MEASURE=1 measures)",
+                          r.lane_us, r.str_us[0], G[0].h2d_gbs);
+            info.push_back(buf);
+            return;
+        }
+#endif
         r.mode = 0;
         info.push_back(std::string("INFO prompt route: measured on this PC while prompts are read (a chunk's experts "
                                    "outside VRAM streamed to the GPU or on the CPU lane, in turns, until the times "
@@ -10661,6 +10718,13 @@ struct Model::Impl {
             const double tf = now_s();
             lane->parallel_for(l.ps_m, [&](int q) { ps_fill(l, q, l.ps_ex[(size_t) q]); });
             ps.fill_s += now_s() - tf;
+#if defined(MAYA_USE_SYCL)
+            if (l.cex.step == 0 && l.cex.blobp == nullptr) {
+                mm3::os::drop_mapped(l.cex.gate, (size_t) g.n_expert * l.cex.g_stride);
+                mm3::os::drop_mapped(l.cex.up, (size_t) g.n_expert * l.cex.g_stride);
+                mm3::os::drop_mapped(l.cex.down, (size_t) g.n_expert * l.cex.d_stride);
+            }
+#endif
         }
 #if !defined(MAYA_USE_SYCL)
         {   // (registered from several threads: page by page work in the driver)
@@ -12781,7 +12845,15 @@ struct Model::Impl {
     }
 #endif
     static int fat_rows() {
-        static const int n = std::getenv("HY4_FAT_ROWS") ? std::max(0, std::atoi(std::getenv("HY4_FAT_ROWS"))) : 0;
+        static const int n = [] {
+            const char* v = std::getenv("HY4_FAT_ROWS");
+            if (v && *v) return std::max(0, std::atoi(v));
+#if defined(MAYA_USE_SYCL)
+            return 64;
+#else
+            return 0;
+#endif
+        }();
         return n;
     }
     // one busy expert of a set (slot e: its rows r0 .. r0 + n of the sorted ones) as FP16 GEMMs in the weight band:
@@ -12983,6 +13055,7 @@ struct Model::Impl {
         const CpuExperts& cx = l.cex;
         const size_t gb = cx.g_stride, db = cx.d_stride;
         const int npass = (int) ((u.size() + half - 1) / half);
+        std::vector<int> hb_buf[2];
         auto fill = [&](int p) -> bool {   // (pass p's experts into its half of the bounce, on the lane's threads)
             const int b = p & 1;
             const size_t p0 = (size_t) p * half;
@@ -13019,9 +13092,21 @@ struct Model::Impl {
                 }
             }
             sst().stream_ms += (now_s() - tc) * 1e3;
+            int* ph = b ? S.h_pmap2 : S.h_pmap;
+            int* pd = b ? gp.pmap2 : gp.pmap;
+            for (int e = 0; e < ne; ++e) ph[e] = -1;
+            for (int i = 0; i < np; ++i) ph[u[p0 + (size_t) i]] = i;
+            auto& hb = hb_buf[b];
+            hb.assign((size_t) np + 1, 0);
+            for (int i = 0; i < T * g.n_used; ++i) {
+                const int sl = ph[S.h_ids[i]];
+                if (sl >= 0) ++hb[(size_t) sl + 1];
+            }
+            for (int i = 0; i < np; ++i) hb[(size_t) i + 1] += hb[(size_t) i];
             CK(cudaStreamWaitEvent(gp.cs, gp.ev_used[b], 0));   // (its slots: the sets two passes back done)
             CK(cudaMemcpyAsync(gp.stage + (size_t) b * half * l.blob, bounce, (size_t) np * l.blob,
                                cudaMemcpyHostToDevice, gp.cs));
+            CK(cudaMemcpyAsync(pd, ph, sizeof(int) * ne, cudaMemcpyHostToDevice, gp.cs));
             CK(cudaEventRecord(gp.ev_in[b], gp.cs));
             return true;
         };
@@ -13031,20 +13116,9 @@ struct Model::Impl {
             const int b = p & 1;
             const size_t p0 = (size_t) p * half;
             const int np = (int) std::min(u.size() - p0, (size_t) half);
-            if (p >= 2) CK(cudaEventSynchronize(gp.ev_used[b]));
-            int* ph = b ? S.h_pmap2 : S.h_pmap;
             int* pd = b ? gp.pmap2 : gp.pmap;
-            for (int e = 0; e < ne; ++e) ph[e] = -1;
-            for (int i = 0; i < np; ++i) ph[u[p0 + (size_t) i]] = i;
-            std::vector<int> hb((size_t) np + 1, 0);
-            for (int i = 0; i < T * g.n_used; ++i) {
-                const int sl = ph[S.h_ids[i]];
-                if (sl >= 0) ++hb[(size_t) sl + 1];
-            }
-            for (int i = 0; i < np; ++i) hb[(size_t) i + 1] += hb[(size_t) i];
             CK(cudaStreamWaitEvent(s, gp.ev_in[b], 0));
-            CK(cudaMemcpyAsync(pd, ph, sizeof(int) * ne, cudaMemcpyHostToDevice, s));
-            if (!experts_sets(l, gp, T, err, pd, gp.stage + (size_t) b * half * l.blob, np, true, false, hb.data())) return false;
+            if (!experts_sets(l, gp, T, err, pd, gp.stage + (size_t) b * half * l.blob, np, true, false, hb_buf[b].data())) return false;
             CK(cudaEventRecord(gp.ev_used[b], s));
             sst().streamed += np;
             if (p + 1 < npass) {
@@ -13052,10 +13126,12 @@ struct Model::Impl {
                 if (!fill(p + 1)) return false;
             }
         }
-        // (the bounce's halves and the host maps are the next call's: their copies done)
+        // (the bounce's halves and the host maps are the next call's: their DMA copies done; compute overlaps across layers)
         CK(cudaEventSynchronize(gp.ev_in[0]));
         CK(cudaEventSynchronize(gp.ev_in[1]));
+#if !defined(MAYA_USE_SYCL)
         CK(cudaStreamSynchronize(s));
+#endif
         return true;
     }
 
@@ -13653,7 +13729,10 @@ struct Model::Impl {
                         const double ts = now_s();
                         ok = ok && experts_streamed(l, gp, T, err);
                         streamed = true;
-                        if (S.route_side == 1 && ok) route_add(l, 1, now_s() - ts, S.route_amount);
+                        if (S.route_side == 1 && ok) {
+                            CK(cudaStreamSynchronize(s));
+                            route_add(l, 1, now_s() - ts, S.route_amount);
+                        }
                         S.route_side = -1;
                     }
                 }

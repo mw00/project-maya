@@ -3754,7 +3754,7 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
             if (v == nullptr || v[0] == '\0') return -1;
             return std::atoi(v) != 0 ? 1 : 0;
         }();
-#if defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
         const bool lpr8_on = lpr8_env < 0 ? true : (lpr8_env != 0);
 #else
         const bool lpr8_on = lpr8_env < 0 ? sm70_dev() : (lpr8_env != 0);
@@ -3782,7 +3782,7 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
             if (v == nullptr || v[0] == '\0') return -1;
             return std::atoi(v) != 0 ? 1 : 0;
         }();
-#if defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
         const bool q8_lpr16_on = q8_lpr16_env < 0 ? true : (q8_lpr16_env != 0);
 #else
         const bool q8_lpr16_on = q8_lpr16_env < 0 ? sm70_dev() : (q8_lpr16_env != 0);
