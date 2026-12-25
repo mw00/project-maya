@@ -5,8 +5,8 @@
 //   * `ngram_rows` - the HOST hash.  Sixteen row indices per token from the last three token ids, computed
 //     with 64-bit multiply/xor and no tensor op at all.  `qwen4exp.cpp` L1092-1124, where the source says
 //     outright that it is host-side because "ggml has no int64 and no xor".
-//   * `PleTable`  - the row gather.  `per_layer_token_embd.weight` is IQ4_NL and is NOT IN THE PACK: it is
-//     51.2e9 elements (28.8 GB) in the ORIGINAL second GGUF shard, and it is the only tensor this engine
+//   * `PleTable`  - the row gather.  `per_layer_token_embd.weight` is IQ4_NL, Q8_0 or Q5_0 and is NOT IN THE
+//     PACK: it is 51.2e9 elements (28.8-54.4 GB) in its own GGUF shard, and it is the only tensor this engine
 //     reads from the GGUF rather than from the canonical pack.
 //
 // THE HASH IS THE ONE PLACE IN THIS MODEL WHERE A WRONG BIT IS SILENTLY PLAUSIBLE.  Every one of its
@@ -41,10 +41,32 @@ inline constexpr int NG_HIST = (PLE_CONV_KERNEL - 1) * NGRAM_SIZE;       // 9
 inline constexpr int32_t TOKEN_NULL = -1;       // LLAMA_TOKEN_NULL
 inline constexpr float NG_RMS_EPS = 1e-6f;
 
-// The table: [160, 320001536] IQ4_NL.  ne0 = 160 is the FAST axis, so one row is 160 contiguous elements =
-// 5 blocks of 32 at 18 bytes = 90 bytes.  The head-slowest flatten then makes 16 rows exactly n_embd = 2560.
+// The table: [160, 320001536].  ne0 = 160 is the FAST axis, so one row is 160 contiguous elements.  The row's
+// storage type comes from the GGUF header: IQ4_NL (5 x 18-byte blocks = 90 B, unsloth's UD-IQ2_XS and
+// UD-Q4_K_XL), Q8_0 (5 x 34-byte blocks = 170 B), or Q5_0 (5 x 22-byte blocks = 110 B, orcarouter's Q4_K_M).
 inline constexpr uint64_t PLE_TABLE_ROWS = 320001536ull;
-inline constexpr int PLE_ROW_BYTES = (PLE_HEAD_DIM / 32) * 18;           // 90
+
+/// The PLE table's storage formats, dispatched from the GGUF tensor type.
+enum class PleRowFmt { IQ4_NL, Q8_0, Q5_0 };
+
+/// PLE_HEAD_DIM / 32: the 32-value blocks in one PLE table row (5).
+inline constexpr int PLE_ROW_BLOCKS = PLE_HEAD_DIM / 32;
+
+/// Bytes per row of a PLE table in `fmt`.
+inline constexpr int ple_row_bytes(PleRowFmt fmt) {
+    switch (fmt) {
+        case PleRowFmt::IQ4_NL: return PLE_ROW_BLOCKS * 18;    // 90
+        case PleRowFmt::Q8_0:   return PLE_ROW_BLOCKS * 34;    // 170
+        case PleRowFmt::Q5_0:   return PLE_ROW_BLOCKS * 22;    // 110
+    }
+    return 0;
+}
+
+/// The legacy IQ4_NL row size, for code that predates the format dispatch.
+inline constexpr int PLE_ROW_BYTES = ple_row_bytes(PleRowFmt::IQ4_NL);   // 90
+
+/// The widest supported PLE row, for the raw row buffers.
+inline constexpr int PLE_MAX_ROW_BYTES = ple_row_bytes(PleRowFmt::Q8_0);   // 170
 
 /// The artifact's own hash constants, transcribed from `docs/gguf-dump-shard1.txt`:
 ///
@@ -96,6 +118,17 @@ int iq4nl_code(int code);
 /// a perfectly plausible embedding of the wrong 160 values.
 void iq4nl_dequant_row(const uint8_t* row, float* out160);
 
+/// One 170-byte Q8_0 row -> 160 floats.  Five 32-value blocks of 34 bytes (2-byte delta, 32 int8 quants);
+/// the dequant is `x_i = q_i * d`, int8 q.
+void q8_0_dequant_row(const uint8_t* row, float* out160);
+
+/// One 110-byte Q5_0 row -> 160 floats.  Five 32-value blocks of 22 bytes (2-byte delta, 4-byte high bits,
+/// 16 bytes of low nibbles); `x_i = (q_i - 16) * d`.  orcarouter's Q4_K_M stores the PLE table in this format.
+void q5_0_dequant_row(const uint8_t* row, float* out160);
+
+/// Dequantize one PLE row of `fmt` into 160 floats.
+void ple_dequant_row(PleRowFmt fmt, const uint8_t* row, float* out160);
+
 /// How the table's rows are read (plan v0.3 P2). `Direct` is the default: unbuffered 4 KiB reads from the SSD,
 /// so the table never occupies RAM or the OS file cache. `Mmap` is the earlier memory-mapped path, kept as the
 /// A/B arm; it returns the same bytes.
@@ -108,7 +141,7 @@ enum class PleIo { Direct, Mmap };
 struct PleIoOptions {
     PleIo mode = PleIo::Direct;
     uint32_t max_inflight = 64;      ///< outstanding SSD reads (decode needs 16; prefill chunks use more)
-    uint64_t cache_rows = 1u << 20;  ///< bounded row cache: 1,048,576 rows x 90 B ~ 95 MB; 0 disables
+    uint64_t cache_rows = 1u << 20;  ///< bounded row cache: 1M rows ~95 MB IQ4_NL, ~170 MB Q8_0, ~110 MB Q5_0; 0 disables
     bool io_thread = true;           ///< reads submitted by a worker thread, not the caller
 };
 

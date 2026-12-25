@@ -237,7 +237,7 @@ bool dq_rows(DsaRef& R, const WRef& w, int64_t r0, int64_t nr, int64_t cols, flo
         maya::kernels::iq_dequant_f32(w.type, (const uint8_t*) w.p + (size_t) r0 * rb, n, out, st);
         return cuda_ok(cudaGetLastError(), "iq_dequant_f32", err);
     }
-    // no device dequantizer (Q2_K, Q4_1, Q5_1, ...): ggml's own to_float on the host, synchronously
+    // no device dequantizer: ggml's own to_float on the host, synchronously
     const ggml_type_traits* tt = ggml_get_type_traits((ggml_type) w.type);
     if (tt == nullptr || tt->to_float == nullptr) {
         err = "glm-dsa ref: no dequantizer for ggml type " + std::to_string(w.type);

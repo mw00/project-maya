@@ -7,6 +7,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "iq_scale_k4.cuh"
 
 #include <cstdio>
 #include <cstdlib>
@@ -28,11 +29,6 @@ __device__ __forceinline__ void put(H16* o, int i, float v) { o[i].v = __half_as
 __device__ __forceinline__ void put(float* o, int i, float v) { o[i] = v; }
 
 __constant__ int8_t kv_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-
-__device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q, int& d, int& m) {
-    if (j < 4) { d = q[j] & 63; m = q[j + 4] & 63; }
-    else { d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4); m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4); }
-}
 
 // One 32-element group `g` (row-major over the whole slice); `out` points at that group's 32 outputs.
 template <int TYPE, typename T>
@@ -101,7 +97,7 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 144;
         const int gi = gi_in_row % 8, j64 = gi / 2, hi = gi % 2;
         const float d = h2f(b), dmin = h2f(b + 2);
-        int sc, m;
+        uint8_t sc, m;
         scale_min_k4(gi, b + 4, sc, m);
         const float d1 = d * (float) sc, m1 = dmin * (float) m;
         const uint8_t* q = b + 16 + 32 * j64;
@@ -110,7 +106,7 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 176;
         const int gi = gi_in_row % 8, j64 = gi / 2, hi = gi % 2;
         const float d = h2f(b), dmin = h2f(b + 2);
-        int sc, m;
+        uint8_t sc, m;
         scale_min_k4(gi, b + 4, sc, m);
         const float d1 = d * (float) sc, m1 = dmin * (float) m;
         const uint8_t* qh = b + 16;
@@ -197,7 +193,7 @@ __global__ void dequant_k_f16_kernel(const uint8_t* __restrict__ blocks, int64_t
         const uint8_t* b = blocks + (row0 + r) * row_bytes + (c8 / 32) * 144;
         const int j64 = gi / 2, hi = gi % 2;
         const float d = h2f(b), dmin = h2f(b + 2);
-        int sc, m;
+        uint8_t sc, m;
         scale_min_k4(gi, b + 4, sc, m);
         const float d1 = d * (float) sc, m1 = dmin * (float) m;
         const uint8_t* q = b + 16 + 32 * j64;
@@ -210,7 +206,7 @@ __global__ void dequant_k_f16_kernel(const uint8_t* __restrict__ blocks, int64_t
         const uint8_t* b = blocks + (row0 + r) * row_bytes + (c8 / 32) * 176;
         const int j64 = gi / 2, hi = gi % 2;
         const float d = h2f(b), dmin = h2f(b + 2);
-        int sc, m;
+        uint8_t sc, m;
         scale_min_k4(gi, b + 4, sc, m);
         const float d1 = d * (float) sc, m1 = dmin * (float) m;
         const uint8_t* qh = b + 16;

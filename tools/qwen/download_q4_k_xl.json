@@ -1,0 +1,23 @@
+{
+ "_": "Qwen3.8-Flash-Next (Qwen/Qwen3.8-Flash-Next, architecture qwen4exp) in unsloth's UD-Q4_K_XL GGUF, on the `maya` engine's Qwen path as CYBER-FROST runs. Four shards: 1 the metadata and tokenizer, 2-3 the weights (routed gate/up experts Q4_K in 47 layers and Q5_K in blk.2; down Q5_1 in 43 layers and Q8_0 in blk.2/4/30/46/47), 4 the n-gram table alone (IQ4_NL, [160, 320001536]). The MTP head (a separate GGUF: tools/mtp_from_gguf.py builds the drafter from its blk.48) is the same file UD-IQ2_XS uses, from the unsloth repo root. Every file is pinned by revision, size and sha256.",
+ "name": "Qwen3.8-Flash-Next-UD-Q4_K_XL",
+ "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+ "revision": "f5d175de2cf7f720d45d6064019a81fcf056e986",
+ "folder": "UD-Q4_K_XL",
+ "license": "Qwen Community License 1.0 (LICENSE.qwen-community-1.0)",
+ "about": "Q4_K gate/up experts (47 of 48 layers), Q5_K gate/up (blk.2), Q5_1 down (43 layers) and Q8_0 down (5 layers), IQ4_NL PLE table, 180B parameters, 10 of 512 experts a token",
+ "memory_gb": 83,
+ "files": {
+  "Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf": [10946618, "acc44040f74d0e55fb89c3967056cce5dbda1bcc52e909c3ba6fc72b5e9c0858"],
+  "Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf": [49720539552, "45792ae869072d8229384c51c7c73dd959e191505252b41dd71852d9746f5ce4"],
+  "Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf": [32803030176, "8c76e79d444b16a663d9c8db54e585ed3b1da13eebd2619c37b0c355da803c82"],
+  "Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf": [28800138432, "5de8b5dbf89409acc39468decafd4a4a95b13c29d88a14b0356107897829ec36"],
+  "mtp-Qwen3.8-Flash-Next-Q8_0.gguf": [4137429120, "58a47d6a216307e9b97172d5bfdc3436a8994b632f5e436b9bb6edf8951da8d1"]
+ },
+ "ngram": "Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf",
+ "mtp": "mtp-Qwen3.8-Flash-Next-Q8_0.gguf",
+ "sources": {
+  "mtp-Qwen3.8-Flash-Next-Q8_0.gguf": {"repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+   "revision": "d96201194f103c906994f283f504209dc8d2a10c", "folder": ""}
+ }
+}
