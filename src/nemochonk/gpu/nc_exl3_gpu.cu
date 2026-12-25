@@ -1148,6 +1148,7 @@ __device__ void nc_block_wmma_s(const uint32_t* __restrict__ tr, int ld, int tc0
             float xv[4], xs[4];
             chunk_load(in[j], suh, k0, lane, xv, xs);
             chunk_store(xv, xs, lane, sm.xb + (warp + 8 * j) * kNcXS);
+            __builtin_amdgcn_sched_barrier(0);   // (one pair's loads live at a time)
         }
     __syncthreads();
     nc_f8 c[NB];
@@ -1177,6 +1178,9 @@ __device__ void nc_block_wmma_s(const uint32_t* __restrict__ tr, int ld, int tc0
                 const nc_u8 bw = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
                 c[b] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, __builtin_bit_cast(nc_h16, bw), c[b]);
             }
+            // (no instruction crosses a slice: unscheduled, the unrolled loop hoisted every slice's xb reads, 8 NB
+            //  operands of 8 registers - 236 VGPRs at NR 16 and spills from NR 32, 415)
+            __builtin_amdgcn_sched_barrier(0);
         }
         if (q + 1 < nq) {   // (the other buffer: every warp left it at the last iteration's barrier)
             __half* xn = sm.xb + ((q + 1) & 1) * (NR * kNcXS);
@@ -1186,6 +1190,7 @@ __device__ void nc_block_wmma_s(const uint32_t* __restrict__ tr, int ld, int tc0
                     float xv[4], xs[4];
                     chunk_load(in[j], suh, k0 + (q + 1) * kCols, lane, xv, xs);
                     chunk_store(xv, xs, lane, xn + (warp + 8 * j) * kNcXS);
+                    __builtin_amdgcn_sched_barrier(0);
                 }
 #pragma unroll
             for (int s = 0; s < 8; ++s)
