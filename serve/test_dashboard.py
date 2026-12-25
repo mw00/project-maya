@@ -1530,9 +1530,11 @@ const out = {be: [[], ["--serve", "--backend", "cuda"], ["--backend", "hip"], ["
   beOf: [{family: "ik2", backend: "cuda"}, {family: "ik2", backend: "hip"}, {family: "ik2", backend: "intel"},
          {family: "glm", backend: "metal"}, {family: "qwen4moe", command: {args: ["--backend", "sycl"]}}]
     .map((x) => md.backendOf(x)),
-  opts: [[["auto", "mtp", "none"], "auto"], [["none"], "auto"], [["none"], "none"], [["auto", "mtp", "none"], "mtp"]]
+  opts: [[["auto", "mtp", "none"], "auto"], [["none"], "auto"], [["none"], "none"], [["auto", "mtp", "none"], "mtp"],
+         [["auto", "on", "mtp", "lookup", "mtp+lookup", "none"], "lookup"],
+         [["auto", "on", "lookup", "none"], "on"]]
     .map(([d, now]) => md.qwen4moeDraftOptions({draft: d}, now).map((o) => o.id + ":" + o.label)),
-  flag: ["auto", "mtp", "none"].map((d) => md.qwen4moeDraftFlag(d)), downloads: md.QWEN4MOE_DOWNLOADS};
+  flag: ["auto", "on", "mtp", "lookup", "mtp+lookup", "none"].map((d) => md.qwen4moeDraftFlag(d)), downloads: md.QWEN4MOE_DOWNLOADS};
 // its Engine settings as the sheet builds them (the rows, their flags and lines): a config the setup writes today (no
 // --backend: the CPU) at 128K, and one on a GPU with the 8-bit cache (the default - owner, 4 Dec 2026)
 md.MS.data = {gpus: [{index: 0, name: "NVIDIA GeForce RTX 3090", vram_gb: 24}]};
@@ -1569,8 +1571,10 @@ console.log(JSON.stringify(out));""", fields=True)
         self.assertEqual(got["be"], ["CPU", "CUDA", "HIP", "SYCL", "CPU", "CPU"])
         self.assertEqual(got["beOf"], ["CUDA", "HIP", "Intel Arc (SYCL)", "Metal", "SYCL"])
         self.assertEqual(got["opts"], [["auto:Auto", "mtp:MTP", "none:Off"], ["auto:Auto", "none:Off"], ["none:Off"],
-                                       ["auto:Auto", "mtp:MTP", "none:Off"]])
-        self.assertEqual(got["flag"], ["auto", "mtp", "off"])
+                                       ["auto:Auto", "mtp:MTP", "none:Off"],
+                                       ["auto:Auto", "on:On", "mtp:MTP", "lookup:Lookup", "mtp+lookup:MTP + lookup", "none:Off"],
+                                       ["auto:Auto", "on:On", "lookup:Lookup", "none:Off"]])
+        self.assertEqual(got["flag"], ["auto", "on", "mtp", "lookup", "mtp+lookup", "off"])
         self.assertIn("in place (no pack)", got["downloads"])
         rows = {t: {r[0]: r[1:] for r in rs} for t, rs in got["cpu"]}
         self.assertEqual([t for t, _ in got["cpu"]], ["Model", "GPUs and memory", "Speed"])
@@ -1583,7 +1587,7 @@ console.log(JSON.stringify(out));""", fields=True)
         self.assertIn("in resident mode: the fastest: every weight stays on the GPU", model["Fit"][1])
         self.assertIn("never too big to offer", model["Fit"][1])
         self.assertEqual(model["Drafting"][0], "--drafting auto")
-        self.assertIn("The CPU backend drafts nothing yet", model["Drafting"][1])
+        self.assertIn("Lookup uses matching prompt tokens", model["Drafting"][1])
         self.assertEqual(model["Images"][0], "--mmproj")                       # (a switch now: the vision tower is in the engine)
         self.assertIn("without its vision projector", model["Images"][1])            # (this config was set up without --mmproj)
         self.assertEqual(model["Answers at once"][0], "--parallel")
@@ -1593,7 +1597,9 @@ console.log(JSON.stringify(out));""", fields=True)
         self.assertIn("FP32, 47,376 bytes a context token", mem["KV cache"][1])
         self.assertIn("Q8, the default", mem["KV cache"][1])
         self.assertEqual(mem["options"][1], "q8,f16")
-        self.assertIn("Empty: the engine's own, 512.", speed["Prompt chunk"][1])
+        self.assertIn("Empty: the engine-selected default.", speed["Prompt chunk"][1])
+        self.assertIn("from 1 to 2,147,483,647", speed["Prompt chunk"][1])
+        self.assertIn("--prefill auto", speed["Prompt chunk"][1])
         self.assertIn("one a physical core", speed["CPU threads"][1])
         gpu = {t: {r[0]: r[1:] for r in rs} for t, rs in got["gpu"]}
         self.assertEqual(gpu["Model"]["slider"][1], "≈ 0.4 GB of GPU memory for the context, taken from the experts.")

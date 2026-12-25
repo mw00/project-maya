@@ -1991,23 +1991,35 @@
     "key:image_start",
     "key:image_end",
     "setting:HY4_VISION_*",
+    "setting:MAYA_Q4_VISION_GPU",
+    "setting:MAYA_Q4_VISION_GEMM",
+    "setting:MAYA_Q4_VISION_GPU_REQUIRED",
+    "setting:MAYA_Q4_VISION_KEEP_FREE_MIB",
     "setting:MAYA_DS4_VISION_RESIDENT",
     "setting:MAYA_VIDEO_MAX_FRAMES",
     "branch:serve/server.py:vision_plan"
    ],
-   "status": "partial: the Qwen3-VL tower and the mmproj reader are built on the CPU (src/qwen4moe/q4_vision.cpp, q4_mmproj.cpp) and oracle-tested against libmtmd (tests/qwen4moe/test_vision.cpp); the engine takes no --vision / --mmproj, INFO sends vision=none and GENI is refused (q4_serve.cpp), and the tower's VRAM (vision_room, --vision-gpu) and video are 3A (Vision), 4.9",
+   "status": "partial: --mmproj enables the existing Qwen3-VL CPU tower and GENI image input. Opt-in --vision-gpu on / MAYA_Q4_VISION_GPU adds CUDA/HIP patch embedding, blocks and merger with per-image CPU fallback; GPU rounding can change answers. No hardware parity or speed claim for this boundary",
    "qwen4moe": [
     "code:src/qwen4moe/q4_vision.h:class vision_tower",
-    "file:src/qwen4moe/q4_mmproj.cpp"
+    "file:src/qwen4moe/q4_mmproj.cpp",
+    "file:src/qwen4moe/gpu/q4g_vision.cu",
+    "--vision-gpu",
+    "env:MAYA_Q4_VISION_GPU",
+    "env:MAYA_Q4_VISION_GEMM",
+    "env:MAYA_Q4_VISION_GPU_REQUIRED",
+    "env:MAYA_Q4_VISION_KEEP_FREE_MIB"
    ],
-   "note": "video goes through the same tower (3A); vision_lend is the row vision-lend",
-   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
-   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
-   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
-   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "note": "CPU remains the default, including repeatable and non-CUDA/HIP backends; GPU_REQUIRED and KEEP_FREE_MIB are serving-only. Cancellation propagates without CPU retry. vision_lend is the row vision-lend",
+   "cuda": "GPU runner implemented; FP22 where supported or canonical GEMM; needs real GPU build, parity and benchmarks",
+   "hip": "same GPU runner with canonical GEMM by default; FP22 opt-in; needs real GPU build, parity and benchmarks",
+   "sycl": "CPU tower only; GPU vision is gated off",
+   "os": "Linux CPU and CPU emulation verified locally; Windows and Apple hardware untested",
+   "tested_on": "Linux x86-64 CPU tests and canonical GPU emulation at subgroup widths 16, 32, 64; no GPU/service run",
    "test": [
-    "tests/qwen4moe/test_vision.cpp"
+    "tests/qwen4moe/test_vision.cpp",
+    "tests/qwen4moe/gpu/test_vision_gpu.cpp",
+    "serve/test_server.py"
    ]
   },
   {

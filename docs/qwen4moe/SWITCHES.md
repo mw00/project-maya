@@ -16,6 +16,17 @@ Which defaults apply is printed on the engine's start line (`maya-qwen4moe: back
 `hmma1688:` with `on`, `off` or `fallback`), where the routed experts are and how they are placed, and what is lent to
 them.
 
+## Pictures
+
+| Switch | Values (default first) | What it does |
+|---|---|---|
+| `MAYA_Q4_VISION_GPU` | `off`, `on` | `on`: with the CUDA or HIP backend, the vision tower's patch embedding, blocks and merger run on the first selected GPU, with VRAM taken only while a picture is read (the CPU tower reads a picture the GPU cannot: a weight type it lacks, or too little free VRAM). The rows differ from the CPU tower's by float rounding, so answers about pictures can change; hence off by default. `--repeatable` and an explicit backend other than CUDA or HIP keep the CPU tower. The engine option `--vision-gpu on\|off` overrides it. Applies to `--serve` and `--encode-image` |
+| `MAYA_Q4_VISION_GEMM` | `auto`, `fp22`, `canonical` | With the GPU tower: `auto` uses FP22 where supported on CUDA, and canonical on HIP. `fp22` opts in on HIP WMMA hardware; `canonical` forces the canonical GEMM. |
+
+Serving-only controls: `MAYA_Q4_VISION_GPU_REQUIRED=1` rejects GPU fallback (does not enable GPU vision); `MAYA_Q4_VISION_KEEP_FREE_MIB=64..65536` explicitly overrides the transient reserve, including spending part of the text planner's reserve. See [SETTINGS.md](../SETTINGS.md#qwen4-35b-a3b).
+
+Engine option: `--reserve-gb G` (default 0: 512 MiB) also sizes the picture buffers. G GiB stay free, at least 64 MiB; the attention tile budget halves from 128 MiB down to 4 MiB as needed, and if the buffers still do not fit, the CPU reads the picture.
+
 ## Memory: where the experts and the cache go
 
 These act when the model does not fit in VRAM whole. They apply to FITQ and to the GGUF quants alike, unless a row says
