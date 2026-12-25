@@ -3239,7 +3239,7 @@ struct Model::Impl {
                     TL.clear();
                     for (Gpu& gp : G) {
                         gp.sH = 64;
-                        gp.sFF = 0;
+                        gp.sFF = gp.sFFE = 0, gp.helper_only = false;
                     }
                 };
                 // the MTP block's pass over a prompt chunk beside the next chunk: on a scratch of its own on the head's
@@ -6190,7 +6190,7 @@ struct Model::Impl {
                 L.clear();
                 for (Gpu& gp : G) {
                     gp.sH = 64;
-                    gp.sFF = 0;
+                    gp.sFF = gp.sFFE = 0, gp.helper_only = false;
                 }
                 kv_fmt = kv_fmt_of(o.kv);
                 vgeo = vgeo0;
