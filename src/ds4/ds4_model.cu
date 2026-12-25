@@ -15948,6 +15948,70 @@ struct Model::Impl {
         const uint16_t* r = tk == img_tok ? image_row(p) : nullptr;
         return r != nullptr ? r : embed_pinned + (size_t) tk * g.dim;
     }
+    // Upload prompt chunk embeddings to device and expand into c.h. For chunks with duplicate tokens,
+    // deduplicates text embedding rows into c.emb_host[slot] + a trailing int32 index map (zero extra
+    // RAM/VRAM, bit-exact) and broadcasts on the GPU via embed_indexed().
+    bool upload_chunk_embed(Chunk& c, int slot, int64_t p0, int T, int D, int H, cudaStream_t s, std::string& err) {
+        const size_t row_b = (size_t) D * 2;
+        const size_t cap_b = (size_t) c.C * row_b;
+        const bool try_dedup = T >= 128 && cap_b >= (size_t) T * 4 + 256;
+        if (try_dedup) {
+            // Fast open-addressed hash table (size = next power of 2 >= 2*T) mapping token id -> unique row index.
+            int hsz = 256;
+            while (hsz < T * 2) hsz <<= 1;
+            const int hmask = hsz - 1;
+            std::vector<int> hkey((size_t) hsz, -1);
+            std::vector<int> hval((size_t) hsz, 0);
+            std::vector<int> tmap((size_t) T);
+            std::vector<const uint16_t*> urows;
+            urows.reserve((size_t) T);
+            const int max_u = (T * 4) / 5;   // require >= 20% H2D byte savings
+            bool ok = true;
+            for (int t = 0; t < T; ++t) {
+                const int64_t pos = p0 + t;
+                const int tk = toks[(size_t) pos];
+                const uint16_t* img_r = (tk == img_tok) ? image_row(pos) : nullptr;
+                if (img_r != nullptr) {
+                    const int u = (int) urows.size();
+                    if (u > max_u) { ok = false; break; }
+                    urows.push_back(img_r);
+                    tmap[(size_t) t] = u;
+                    continue;
+                }
+                int slot_h = (int) (((uint32_t) tk * 2654435761u) >> 16) & hmask;
+                while (hkey[(size_t) slot_h] != -1 && hkey[(size_t) slot_h] != tk) slot_h = (slot_h + 1) & hmask;
+                if (hkey[(size_t) slot_h] == tk) {
+                    tmap[(size_t) t] = hval[(size_t) slot_h];
+                } else {
+                    const int u = (int) urows.size();
+                    if (u > max_u) { ok = false; break; }
+                    hkey[(size_t) slot_h] = tk;
+                    hval[(size_t) slot_h] = u;
+                    urows.push_back(embed_pinned + (size_t) tk * D);
+                    tmap[(size_t) t] = u;
+                }
+            }
+            const size_t u_cnt = urows.size();
+            const size_t map_off = ((u_cnt * row_b) + 255u) & ~(size_t) 255u;
+            const size_t tot_b = map_off + (size_t) T * 4;
+            if (ok && u_cnt > 0 && tot_b <= cap_b) {
+                uint8_t* hbuf = reinterpret_cast<uint8_t*>(c.emb_host[slot]);
+                for (size_t u = 0; u < u_cnt; ++u) std::memcpy(hbuf + u * row_b, urows[u], row_b);
+                std::memcpy(hbuf + map_off, tmap.data(), (size_t) T * 4);
+                CK(cudaMemcpyAsync(c.emb, c.emb_host[slot], tot_b, cudaMemcpyHostToDevice, s));
+                CK(cudaEventRecord(c.emb_ev[slot], s));
+                const int* d_map = reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(c.emb) + map_off);
+                embed_indexed(c.emb, d_map, T, c.h, D, H, s);
+                return true;
+            }
+        }
+        for (int t = 0; t < T; ++t)
+            std::memcpy(c.emb_host[slot] + (size_t) t * D, emb_row(p0 + t, toks[(size_t) (p0 + t)]), row_b);
+        CK(cudaMemcpyAsync(c.emb, c.emb_host[slot], (size_t) T * row_b, cudaMemcpyHostToDevice, s));
+        CK(cudaEventRecord(c.emb_ev[slot], s));
+        embed(c.emb, T, c.h, D, H, s);
+        return true;
+    }
     bool in_image(int64_t p) const { return img_tok >= 0 && toks[(size_t) p] == img_tok && image_row(p) != nullptr; }
     // the Engram's compressed id of token tk at p (-1: a picture's, which no n-gram spans)
     int32_t ctok(int64_t p, int tk) const {
@@ -28534,12 +28598,7 @@ struct Model::Impl {
                 }
                 if (li == 0) {   // the chunk's input: its embedding rows
                     if (k >= 2) CK(cudaEventSynchronize(c.emb_ev[slot]));
-                    for (int t = 0; t < T; ++t)
-                        std::memcpy(c.emb_host[slot] + (size_t) t * D, emb_row(p0 + t, toks[(size_t) (p0 + t)]),
-                                    (size_t) D * 2);
-                    CK(cudaMemcpyAsync(c.emb, c.emb_host[slot], (size_t) T * D * 2, cudaMemcpyHostToDevice, s));
-                    CK(cudaEventRecord(c.emb_ev[slot], s));
-                    embed(c.emb, T, c.h, D, H, s);
+                    if (!upload_chunk_embed(c, slot, p0, T, D, H, s, err)) return false;
                     init_pre(c.pre, T, s);
                 } else {   // or its state after the layer before
                     const Xfer x = chunk_xfer(c.lm_state + (size_t) k * hb, c, T, false);
@@ -29085,12 +29144,7 @@ struct Model::Impl {
                         if (!part_hand_h2d(*prx_hold[k % 2], chunk_xfer(nullptr, c, T, false), T, s, err)) return false;
                     } else if (il == 0) {
                         if (k >= 2) CK(cudaEventSynchronize(c.emb_ev[slot]));
-                        for (int t = 0; t < T; ++t)
-                            std::memcpy(c.emb_host[slot] + (size_t) t * D, emb_row(p0 + t, toks[(size_t) (p0 + t)]),
-                                        (size_t) D * 2);
-                        CK(cudaMemcpyAsync(c.emb, c.emb_host[slot], (size_t) T * D * 2, cudaMemcpyHostToDevice, s));
-                        CK(cudaEventRecord(c.emb_ev[slot], s));
-                        embed(c.emb, T, c.h, D, H, s);
+                        if (!upload_chunk_embed(c, slot, p0, T, D, H, s, err)) return false;
                         init_pre(c.pre, T, s);
                         c.h_inv_valid = false;
                     } else {

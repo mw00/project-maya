@@ -514,14 +514,14 @@ __device__ __forceinline__ void chunk_load(const Xin& x, const uint16_t* __restr
     const int base = k0 + lane * 4;
     if (x.f != nullptr) {
         if (((uintptr_t) x.f & 15u) == 0u) {
-            const float4 f4 = *reinterpret_cast<const float4*>(x.f + base);
+            const float4 f4 = __ldg(reinterpret_cast<const float4*>(x.f + base));
             v[0] = f4.x;
             v[1] = f4.y;
             v[2] = f4.z;
             v[3] = f4.w;
         } else {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) v[i] = x.f[base + i];
+            for (int i = 0; i < 4; ++i) v[i] = __ldg(x.f + base + i);
         }
     } else {
         const Q81* b = x.q + base / 32;
@@ -530,7 +530,7 @@ __device__ __forceinline__ void chunk_load(const Xin& x, const uint16_t* __restr
         for (int i = 0; i < 4; ++i) v[i] = d * (float) b->qs[base % 32 + i];
     }
     if (((uintptr_t) suh & 7u) == 0u) {
-        const uint2 u = *reinterpret_cast<const uint2*>(suh + base);
+        const uint2 u = __ldg(reinterpret_cast<const uint2*>(suh + base));
         const __half2* h2 = reinterpret_cast<const __half2*>(&u);
         const float2 f0 = __half22float2(h2[0]);
         const float2 f1 = __half22float2(h2[1]);
@@ -540,7 +540,7 @@ __device__ __forceinline__ void chunk_load(const Xin& x, const uint16_t* __restr
         s[3] = f1.y;
     } else {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) s[i] = h2f(suh[base + i]);
+        for (int i = 0; i < 4; ++i) s[i] = h2f(__ldg(suh + base + i));
     }
 }
 #if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
@@ -2734,42 +2734,51 @@ __device__ __forceinline__ void decode_shfl_word(uint32_t w_me, int lane, uint32
 
 __device__ __forceinline__ void load_suh4(const uint16_t* __restrict__ suhp, float (&sc)[4]) {
     if (((uintptr_t) suhp & 7u) == 0u) {
-        const uint2 u = *reinterpret_cast<const uint2*>(suhp);
+        const uint2 u = __ldg(reinterpret_cast<const uint2*>(suhp));
         const __half2* h2 = reinterpret_cast<const __half2*>(&u);
         const float2 f0 = __half22float2(h2[0]);
         const float2 f1 = __half22float2(h2[1]);
         sc[0] = f0.x; sc[1] = f0.y; sc[2] = f1.x; sc[3] = f1.y;
     } else {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) sc[i] = h2f(suhp[i]);
+        for (int i = 0; i < 4; ++i) sc[i] = h2f(__ldg(suhp + i));
     }
 }
 
 __device__ __forceinline__ void load_x4(const float* __restrict__ xf, const int* __restrict__ idx,
                                         const __half* __restrict__ xh, int ldx, int r, int c, float (&v)[4]) {
     if (xf != nullptr) {
-        const float* src = xf + (size_t) idx[r] * ldx + c;
+        const float* src = xf + (size_t) __ldg(idx + r) * ldx + c;
         if (((uintptr_t) src & 15u) == 0u) {
-            const float4 f4 = *reinterpret_cast<const float4*>(src);
+            const float4 f4 = __ldg(reinterpret_cast<const float4*>(src));
             v[0] = f4.x; v[1] = f4.y; v[2] = f4.z; v[3] = f4.w;
         } else {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) v[i] = src[i];
+            for (int i = 0; i < 4; ++i) v[i] = __ldg(src + i);
         }
     } else {
         const __half* src = xh + (size_t) r * ldx + c;
         if (((uintptr_t) src & 7u) == 0u) {
-            const uint2 u = *reinterpret_cast<const uint2*>(src);
+            const uint2 u = __ldg(reinterpret_cast<const uint2*>(src));
             const __half2* h2 = reinterpret_cast<const __half2*>(&u);
             const float2 f0 = __half22float2(h2[0]);
             const float2 f1 = __half22float2(h2[1]);
             v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
         } else {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) v[i] = __half2float(src[i]);
+            for (int i = 0; i < 4; ++i) v[i] = __half2float(__ldg(src + i));
         }
     }
 }
+
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+__device__ __forceinline__ void ld256_nc_u32(const void* p, uint4& lo, uint4& hi) {
+    asm volatile("ld.global.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];\n"
+                 : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w),
+                   "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+                 : "l"(p));
+}
+#endif
 
 // A[r][j] = FP16(H(x_r * suh)[j]), j < 128, for the block's rows (zero past nrows).  x_r: F32 row idx[r] of xf (ldx)
 // when xf is given, else FP16 row r of xh (ldx).  Every warp, BM / 8 rows each.
@@ -2917,13 +2926,27 @@ __global__ void __launch_bounds__(kThreads, 2) gemm_kernel(const GArgs a) {
     for (int k0 = 0; k0 < a.k; k0 += 128) {
         __syncthreads();
         if constexpr (kPreRot) {
-            const int r_in = threadIdx.x >> 4, c8 = (threadIdx.x & 15) * 8;
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+            if (((uintptr_t) a.xh & 31u) == 0u && (a.ldx & 15) == 0) {
+                const int r_in = threadIdx.x >> 3, c16 = (threadIdx.x & 7) * 16;
 #pragma unroll
-            for (int rr = r_in; rr < BM_T; rr += 16) {
-                const uint4 v = (rr < nrows)
-                                    ? *reinterpret_cast<const uint4*>(a.xh + (size_t) (r0 + rr) * a.ldx + k0 + c8)
-                                    : make_uint4(0u, 0u, 0u, 0u);
-                *reinterpret_cast<uint4*>(A + rr * AP + c8) = v;
+                for (int rr = r_in; rr < BM_T; rr += 32) {
+                    uint4 lo = make_uint4(0u, 0u, 0u, 0u), hi = make_uint4(0u, 0u, 0u, 0u);
+                    if (rr < nrows) ld256_nc_u32(a.xh + (size_t) (r0 + rr) * a.ldx + k0 + c16, lo, hi);
+                    *reinterpret_cast<uint4*>(A + rr * AP + c16) = lo;
+                    *reinterpret_cast<uint4*>(A + rr * AP + c16 + 8) = hi;
+                }
+            } else
+#endif
+            {
+                const int r_in = threadIdx.x >> 4, c8 = (threadIdx.x & 15) * 8;
+#pragma unroll
+                for (int rr = r_in; rr < BM_T; rr += 16) {
+                    const uint4 v = (rr < nrows)
+                                        ? __ldg(reinterpret_cast<const uint4*>(a.xh + (size_t) (r0 + rr) * a.ldx + k0 + c8))
+                                        : make_uint4(0u, 0u, 0u, 0u);
+                    *reinterpret_cast<uint4*>(A + rr * AP + c8) = v;
+                }
             }
         } else {
             load_a<BM_T>(a.xf, a.idx, a.xh, a.ldx, r0, nrows, k0, suh, A);
