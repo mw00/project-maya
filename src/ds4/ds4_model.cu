@@ -2060,6 +2060,7 @@ struct Model::Impl {
     int d_dev = 0;                    // the drafter's first block's device
     std::vector<int> draft_dev;       // DS4_DRAFT_DEV: each block's member of the drafter's group (draft_devs; empty: the lead)
     std::vector<int> draft_vram;      // DS4_DRAFT_VRAM: each block's VRAM experts at most (draft_caps; empty: all)
+    std::vector<int> ay_hot_cap;      // per layer (L index) the auto-yield hot cap when that branch placed it, else -1
     // DS4_FLOW_HELPER=1: the prompt's streamed experts the helper holds in its pool (not its recent slots', which
     // their fills rewrite) copied into staging out of the helper's memory instead of read from the model's files - the
     // same bytes, so the same results; the decode is not touched.  DS4_FLOW_HELPER_CHECK=N: the load's first N prompt
@@ -11383,6 +11384,24 @@ struct Model::Impl {
             err = "a mixed-precision EXL3 quant (experts at different K in a layer) runs on one GPU for now";
             return false;
         }
+        // Opt-in DSpark auto-yield: when the trunk's routed experts fit less than the threshold before the
+        // DSpark blocks take room, keep DSpark's routed experts on CPU/RAM (or a small hot cap) so the trunk gets
+        // the VRAM. Default off; an explicit MAYA_DS4_DRAFT_VRAM cap wins over the auto rule.
+        const char* ay_env = ds4_env("DS4_DSPARK_AUTO_YIELD");
+        const bool ay_enabled = ay_env != nullptr && *ay_env != '\0' && std::atoi(ay_env) != 0;
+        double ay_threshold = 0.60;
+        if (const char* v = ds4_env("DS4_DSPARK_AUTO_YIELD_THRESHOLD")) {
+            char* endp = nullptr;
+            const double t = std::strtod(v, &endp);
+            // whole string only: "0.5x" keeps the default (the other DS4 number settings do the same)
+            if (endp != v && *endp == '\0' && std::isfinite(t) && t > 0.0) ay_threshold = std::min(1.0, t);
+        }
+        int ay_hot = 0;
+        if (const char* v = ds4_env("DS4_DSPARK_AUTO_YIELD_HOT")) {
+            char* endp = nullptr;
+            const long h = std::strtol(v, &endp, 10);
+            if (endp != v && *endp == '\0' && h > 0) ay_hot = (int) std::min(h, 1000000L);
+        }
         // a lending device (Chunk::borrow) whose experts' room would hardly hold the prompt path's (a GPU with little
         // left for experts, --vram-experts near 0): its own room after all, taken before the experts' as before
         for (size_t di = 0; di < devs.size() && chunk > 0; ++di) {
@@ -11466,6 +11485,7 @@ struct Model::Impl {
             if (commit_charged(d)) room = commit_room();
         const double room0 = room;
         if (!draft_caps(err)) return false;   // (DS4_DRAFT_VRAM: the blocks' caps, before any is placed)
+        ay_hot_cap.assign(L.size(), -1);
         // per group: what its tightest member has left (each member holds its part of every VRAM expert of the
         // group's layers, its unit bytes a slot - counted at the members' mean: an uneven split's odd blocks go round
         // the members layer by layer, so each member's total comes to about the mean's)
@@ -11567,10 +11587,46 @@ struct Model::Impl {
             for (const Layer& l : L)
                 if (l.grp == (int) gi && l.mtp && l.n_cls == 1)
                     for (int e = 0; e < l.n_exp; ++e) dseen = dseen || prof[(size_t) l.il * g.n_exp + e] > 0;
+            // Measure the trunk's VRAM fit BEFORE the DSpark blocks take room. If enabled and the fit is
+            // below the threshold (and no explicit DSpark per-block cap), keep DSpark's routed experts off VRAM
+            // (or a small hot cap) so the main trunk gets the room instead.
+            double main_want = 0.0, mtp_want = 0.0;
+            for (const Layer& l : L) {
+                if (l.grp != (int) gi || away(l.il) || l.n_cls != 1) continue;
+                if (l.mtp) mtp_want += (double) ucount(l) * l.n_exp;
+                else main_want += (double) ucount(l) * l.n_exp;
+            }
+            const double main_budget = mroom.empty() ? 0.0 : *std::min_element(mroom.begin(), mroom.end());
+            const double main_fit = dspark_main_fit(main_budget, main_want);
+            DsparkAutoYieldInput ayi;
+            ayi.enabled = ay_enabled;
+            ayi.explicit_cap = !draft_vram.empty();
+            ayi.main_budget = main_budget;
+            ayi.main_want = main_want;
+            ayi.threshold = ay_threshold;
+            // (mroom empty: a group with no member room to index by bm(l) - main_budget is 0 and the auto rule would
+            //  read the fit as 0, so the empty room must not select the auto branch that indexes mroom)
+            const bool auto_yield = !mroom.empty() && dspark_auto_yield(ayi);
+            if (mtp_want > 0.0 && (o.verbose || ay_enabled)) {
+                std::fprintf(stderr,
+                             "ds4: DSpark VRAM plan group %zu: main fit %.3f (budget %.2f GB / want %.2f GB), DSpark "
+                             "want %.2f GB, auto_yield=%d threshold %.2f hot %d%s -> %s\n",
+                             gi, main_fit, main_budget / 1e9, main_want / 1e9, mtp_want / 1e9, ay_enabled ? 1 : 0,
+                             ay_threshold, ay_hot, ayi.explicit_cap ? " (explicit MAYA_DS4_DRAFT_VRAM wins)" : "",
+                             auto_yield ? "move DSpark experts to CPU/RAM" : "keep current placement");
+            }
             // (DS4_DRAFT_VRAM: each block's hottest up to its cap, as room goes - the profile's rule below not asked)
             if (rh_only()) {   // (MAYA_MIXED_HELPER's experts-only helper: the lead runs its drafter, none here)
                 for (Layer& l : L)
                     if (l.grp == (int) gi && l.mtp && l.n_cls == 1) l.n_vram = 0;
+            } else if (auto_yield) {
+                for (Layer& l : L)
+                    if (l.grp == (int) gi && l.mtp && l.n_cls == 1) {
+                        const int keep = dspark_auto_yield_keep(ay_hot, l.n_exp, mroom[bm(l)], ucount(l));
+                        l.n_vram = keep;
+                        mroom[bm(l)] -= (double) keep * ucount(l);
+                        ay_hot_cap[(size_t) (&l - &L[0])] = ay_hot;
+                    }
             } else if (mroom.size() == 1 || !dseen || std::getenv("DS4_PLACE_UNIFORM") != nullptr || !draft_vram.empty()) {
                 for (Layer& l : L)   // all of them, as room goes (DS4_DRAFT_VRAM: up to vram_cap)
                     if (l.grp == (int) gi && l.mtp && l.n_cls == 1) {
@@ -11711,11 +11767,13 @@ struct Model::Impl {
                 }
             }
             if (o.verbose) {
-                int nv = 0, ne = 0;
+                int nv = 0, ne = 0, nvm = 0;
                 for (const Layer& l : L)
-                    if (l.grp == (int) gi) nv += l.n_vram, ne += l.n_exp;
-                std::fprintf(stderr, "ds4: group %zu (%zu GPUs): %.2f GB a member for experts, %d of %d in VRAM\n", gi,
-                             groups[gi].mem.size(), budget / 1e9, nv, ne);
+                    if (l.grp == (int) gi) nv += l.n_vram, ne += l.n_exp, nvm += l.mtp ? l.n_vram : 0;
+                std::fprintf(stderr,
+                             "ds4: group %zu (%zu GPUs): %.2f GB a member for experts, %d of %d in VRAM (%d trunk, %d "
+                             "DSpark)\n",
+                             gi, groups[gi].mem.size(), budget / 1e9, nv, ne, nv - nvm, nvm);
                 for (const Layer& l : L)
                     if (l.grp == (int) gi && std::getenv("DS4_PLACE_DEBUG"))
                         std::fprintf(stderr, "  layer %d%s: blob %.2f MB, mean unit %.2f MB, member 0 %.2f MB, %d of %d\n",
@@ -12283,11 +12341,16 @@ struct Model::Impl {
                                      "%d), %d experts stay in VRAM (the default: %d)\n",
                              recent_fit, recent_n, fit_note.now, fit_note.def);
         }
-        for (const Layer& l : L)   // (DS4_DRAFT_VRAM: what each block kept - its slots, the cache's spare among them)
-            if (l.mtp && !draft_vram.empty())
+        for (const Layer& l : L)   // (DS4_DRAFT_VRAM or the auto-yield hot cap: what each block kept)
+            if (l.mtp && (!draft_vram.empty() || (size_t) (&l - &L[0]) < ay_hot_cap.size() &&
+                                                     ay_hot_cap[(size_t) (&l - &L[0])] >= 0)) {
+                const bool dv = !draft_vram.empty();   // (else the auto-yield's hot cap)
+                const int hot = (size_t) (&l - &L[0]) < ay_hot_cap.size() ? ay_hot_cap[(size_t) (&l - &L[0])] : -1;
                 std::fprintf(stderr, "ds4: DSpark block %d: %d of its %d experts' slots in VRAM, at most %d "
-                                     "(DS4_DRAFT_VRAM), the profile's hottest; the rest on the CPU lane\n",
-                             l.il - g.nl, l.n_slots, l.n_exp, vram_cap(l));
+                                     "(%s), the profile's hottest; the rest on the CPU lane\n",
+                             l.il - g.nl, l.n_slots, l.n_exp, dv ? vram_cap(l) : hot,
+                             dv ? "DS4_DRAFT_VRAM" : "auto-yield hot");
+            }
         return true;
     }
 
@@ -14439,6 +14502,7 @@ struct Model::Impl {
         for (size_t di = 0; di < devs.size(); ++di) {
             const Dev& d = devs[di];
             int a = -1, b = -1, ev = 0, et = 0, a2 = -1;   // (a2: where its group's second run of layers starts)
+            int evm = 0;                                    // (of ev: the drafter's blocks - the rest is the trunk's)
             for (const Layer& l : L)
                 for (int m = 0; m < l.nm; ++m)
                     if (member(l, m).dev == (int) di) {
@@ -14447,6 +14511,7 @@ struct Model::Impl {
                         b = l.il;
                         ev += l.n_vram;
                         et += l.n_exp;
+                        if (l.mtp) evm += l.n_vram;
                     }
             char two[40] = "";
             if (a2 > a) {
@@ -14482,10 +14547,10 @@ struct Model::Impl {
                              (double) fitq_q8_saved.load(std::memory_order_relaxed) / 1e9);
             char line[384];
             std::snprintf(line, sizeof line,
-                          "ds4: CUDA%d layers %s[%d, %d]%s%s%s: weights %.2f GB, experts %.2f GB (%d of %d in VRAM), caches "
-                          "%.2f GB, %s\n",
-                          d.id, two, a, b, tp, (int) di == head_dev ? " + head" : "", dr, d.weights / 1e9, d.experts / 1e9, ev, et,
-                          d.caches / 1e9, frs);
+                          "ds4: CUDA%d layers %s[%d, %d]%s%s%s: weights %.2f GB, experts %.2f GB (%d of %d in VRAM: %d "
+                          "trunk, %d DSpark), caches %.2f GB, %s\n",
+                          d.id, two, a, b, tp, (int) di == head_dev ? " + head" : "", dr, d.weights / 1e9, d.experts / 1e9,
+                          ev, et, ev - evm, evm, d.caches / 1e9, frs);
             s << line;
         }
         int nh = 0;
