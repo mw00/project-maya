@@ -221,3 +221,14 @@ a:hover { color: var(--st-ink); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 1ms !important; transition-duration: 1ms !important; }
 }
+
+/* Mermaid uses the existing code-block toolbar, including on narrow screens. */
+.code[data-mermaid-complete] .code__head { height: auto; min-height: 40px; flex-wrap: wrap; padding-block: 4px; gap: 2px; }
+.code[data-mermaid-complete] .code__actions { flex-wrap: wrap; }
+.code[data-mermaid-complete] .code__btn:disabled { opacity: .5; cursor: default; }
+.code.is-mermaid-preview [data-code-wrap], .code.is-mermaid-preview [data-code-download] { display: none; }
+.mermaid__image { display: block; max-width: 100%; height: auto; margin: 12px auto; padding: 0 12px; box-sizing: border-box; }
+.mermaid__image[data-diagram-theme="light"] { background: #fff; border-radius: 6px; padding: 12px; }
+.mermaid__image[hidden], .mermaid__status[hidden], .code pre[hidden] { display: none; }
+.mermaid__status { padding: 8px 14px; color: var(--st-code-dim); font-size: var(--st-fs-xs); overflow-wrap: anywhere; }
+.mermaid-renderer { position: fixed; left: -20000px; top: 0; width: 1200px; height: 800px; border: 0; visibility: hidden; pointer-events: none; }

@@ -58,6 +58,12 @@ particular:
 - Shared headers and other engine code outside the paths listed above remain MIT.
 - `ref/` - the vendored llama.cpp reference (MIT, llama.cpp PR 33626 at `c1ba741d`): its own notices.
 
+- `serve/web/mermaid-vendor.min.js` — the unmodified Mermaid 13.0.0 browser distribution (MIT; see
+  [LICENSE.mermaid.txt](serve/web/LICENSE.mermaid.txt) and the third-party notices embedded at the start of the bundle).
+  Source: [mermaid-js/mermaid](https://github.com/mermaid-js/mermaid), npm package `mermaid@13.0.0`,
+  `dist/mermaid.min.js`, SHA-256 `bf855332d909c8a5ec994c173e012110dea009ff1fc5d562cd736a76d4971bc5`.
+  No npm or internet access is required by an installed Maya instance.
+
 ### third_party/
 
 Each directory under `third_party/` is under the notice it carries, and those notices apply to its files only:
