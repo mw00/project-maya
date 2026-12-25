@@ -8327,12 +8327,12 @@ struct Model::Impl {
         int vt_stride = 0;
     };
     // (attn_flash on the prompt path: NVIDIA sm_80+ on by default, HY4_ATTN_FLASH=0 off)
-    static bool flash_on() {
+    static bool flash_on(const Gpu& gp) {
 #if defined(MAYA_USE_HIP)
-        return false;
+        (void) gp; return false;
 #else
-        static const bool on = !(std::getenv("HY4_ATTN_FLASH") && std::atoi(std::getenv("HY4_ATTN_FLASH")) == 0);
-        return on;
+        static const int env = std::getenv("HY4_ATTN_FLASH") ? std::atoi(std::getenv("HY4_ATTN_FLASH")) : -1;
+        return env == 0 ? false : (env > 0 ? gp.cc >= 70 : gp.cc >= 80);
 #endif
     }
     // (4-bit flash: opt-in.  HY4_ATTN_FLASH_4BIT is the flash-specific override; when it is
@@ -8924,10 +8924,10 @@ struct Model::Impl {
             false;
 #endif
         const bool fl_swa_check =
-            !l.ix && !l.ext && T > W && !l.wrapped() && flash_on() && !attn_fp8_env &&
+            !l.ix && !l.ext && T > W && !l.wrapped() && flash_on(gp) && !attn_fp8_env &&
             ((int) kv_fmt < 2 || (H % 32 == 0 && flash_4bit_on())) &&
             (H >= 16 || (std::getenv("HY4_ATTN_FLASH") && std::atoi(std::getenv("HY4_ATTN_FLASH")) > 0));
-        const bool fl_ix_check = l.ix && T > W && !l.wrapped() && flash_on() && !attn_fp8_env &&
+        const bool fl_ix_check = l.ix && T > W && !l.wrapped() && flash_on(gp) && !attn_fp8_env &&
                                  ((int) kv_fmt < 2 || (H % 32 == 0 && flash_4bit_on())) &&
                                  ((H % 32 == 0) || (!split_ov_done && (p0 + T - 1) / ix_KP <= ix_top));
         // Inside dense_max on sm_80+ with H <= 8, dense attn_prompt with FP16 qcat/o + large sub-batch is much faster
@@ -9107,9 +9107,9 @@ struct Model::Impl {
             };
             // (NVIDIA, the prompt path: the sub-batches [fl_a, fl_b) waiting for one attn_flash launch - attend; a
             //  sub-batch's 64 tokens are 64 blocks, too few for the GPU)
-            const bool fl_on = T > W && !l.wrapped() && flash_on() && !attn_fp8_ok && (H % 32 == 0) &&
+            const bool fl_on = T > W && !l.wrapped() && flash_on(gp) && !attn_fp8_ok && (H % 32 == 0) &&
                                ((int) kv_fmt < 2 || flash_4bit_on());
-            const bool fl_dense = T > W && !l.wrapped() && flash_on() && !attn_fp8_ok &&
+            const bool fl_dense = T > W && !l.wrapped() && flash_on(gp) && !attn_fp8_ok &&
                                   ((int) kv_fmt < 2 || (H % 32 == 0 && flash_4bit_on()));
             int fl_a = 0, fl_b = 0;
             auto flush_flash = [&] {
@@ -9359,7 +9359,7 @@ struct Model::Impl {
             if (afork) CK(cudaStreamWaitEvent(s, gp.evj, 0));   // (the cache's rows and the gate: before the attention)
             // (NVIDIA, the prompt path: use large dynamic sub-batch attn_prompt with aligned pad8 + 16F TC for SWA when
             //  H <= 8 (2.5x faster than 1-block/SM attn_flash_mt!), or attn_flash when H >= 16 / HY4_ATTN_FLASH=1)
-            const bool fl_swa = T > W && !l.wrapped() && flash_on() && !attn_fp8_ok &&
+            const bool fl_swa = T > W && !l.wrapped() && flash_on(gp) && !attn_fp8_ok &&
                                 ((int) kv_fmt < 2 || (H % 32 == 0 && flash_4bit_on())) &&
                                 (H >= 16 || (std::getenv("HY4_ATTN_FLASH") && std::atoi(std::getenv("HY4_ATTN_FLASH")) > 0));
             const bool fl = fl_swa && k::attn_flash(gp.qcat, T, H, KL, R, l.kv, l.ring, nullptr, 0, nullptr, gp.pos,
@@ -9444,7 +9444,7 @@ struct Model::Impl {
             ix_joined = true;
         }
         part(gp, "attn: gate and output", T);
-        if (!ok) err = "layer " + std::to_string(l.il) + ": a GEMV the kernels do not take";
+        if (!ok && err.empty()) err = "layer " + std::to_string(l.il) + ": a GEMV the kernels do not take";
         return ok;
     }
 
