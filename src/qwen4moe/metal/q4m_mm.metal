@@ -25,6 +25,32 @@ constant constexpr int q4m_gemv_small_nt = 64;
 #define Q4M_GEMV64(T) Q4M_ENTRY(q4m_gemv64_##T##_1, q4m_gemv_small_nt, q4a_mm, q4k_gemv<q4m_gemv_small_nt, q4::T_##T, 1>)
 Q4_WTYPES(Q4M_GEMV64)
 #undef Q4M_GEMV64
+// and at 2 to 8 columns (a verify step) for the element types (the router's F32, the indexer's BF16): one column a
+// row of work-groups (grid y = T), each the T = 1 body on its column. Measured on the M4 Max at the router's 256 x
+// 2048, a launch of TC columns in each lane took twice the T = 1 time from TC = 3 on; a column's chains and sums are
+// the same at any TC, so the same bits.
+template <uint32_t TYPE>
+void q4m_gemv64c(const q4_item & it, unsigned char * lds, const q4a_mm & a) {
+    const int t0 = it.by();
+    q4a_mm    k  = a;
+    k.T          = 1;
+    if (a.col_scale != nullptr) {
+        k.col_scale = a.col_scale + t0;  // the launch column's scale (q4k_mm_store reads col_scale[t])
+    }
+    if (a.cols != nullptr) {
+        k.cols = a.cols + t0;
+    } else {
+        k.x = a.x + (int64_t) t0 * a.ldx;
+        k.y = a.y + (int64_t) t0 * a.ldy;
+        if (a.y2 != nullptr) {
+            k.y2 = a.y2 + (int64_t) t0 * a.ldy2;
+        }
+    }
+    q4k_gemv<q4m_gemv_small_nt, TYPE, 1>(it, lds, k);
+}
+#define Q4M_GEMV64C(T) Q4M_ENTRY(q4m_gemv64c_##T, q4m_gemv_small_nt, q4a_mm, q4m_gemv64c<q4::T_##T>)
+Q4M_GEMV64C(F32) Q4M_GEMV64C(BF16) Q4M_GEMV64C(F16)
+#undef Q4M_GEMV64C
 
 #define Q4M_GEMV_Q8_TC(T, TC) \
     Q4M_ENTRY(q4m_gemv_q8_##T##_##TC, Q4_GEMV_NT, q4a_mm, q4k_gemv_q8<Q4_GEMV_NT, q4::T_##T, TC>)

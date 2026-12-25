@@ -131,7 +131,9 @@ struct q4w_tensor {
     const float *           host_vec = nullptr;  // vec: the host copy
     const q4_fitq_slice_desc * host_fitq = nullptr;  // T_FITQ: host slice descriptors (unique key per tensor)
     // filled by q4w_upload
-    uint8_t *               dptr = nullptr;      // the device copy (raw: every resident expert; vec: the floats)
+    uint8_t *               dptr = nullptr;      // the device copy (raw: every resident expert; vec: the floats), or
+                                                 // the file's own bytes when mapped
+    bool                    mapped = false;      // raw: the device reads the bytes in the mapped file (map_host)
     std::vector<uint8_t *>  expert_ptrs;         // experts with only some resident: per-expert device slots
     void *                  dtable = nullptr;    // and the device table of their pointers ([n_expert], nullptr = not)
     void *                  lane_dtable = nullptr;  // T_FITQ experts: a second table for the steps that leave the
@@ -201,7 +203,10 @@ struct q4w_plan {
     std::deque<std::vector<float>>              host_vecs;  // the host copies of the vec tensors (stable addresses)
     std::deque<std::vector<q4_fitq_slice_desc>> host_fitq;  // the host copies of T_FITQ slice descriptors
     std::vector<uint64_t>                       max_alloc;  // per-device max allocation limit (0: no limit)
-    std::vector<std::pair<int, void *>>         allocs;     // device allocations of q4w_upload (dev, pointer)
+    std::vector<std::pair<int, void *>>         allocs;     // device allocations of q4w_upload (dev, pointer),
+                                                            // map_host's addresses among them
+    std::vector<uint64_t>                       mapped_bytes;  // after q4w_upload: per device, the tensor bytes read
+                                                               // in the mapped file instead of copied (map_host)
     const uint8_t *                             bp4_head_dptr      = nullptr;
     int32_t                                     bp4_head_n_out     = 0;
     float                                       bp4_head_max_lo_n2 = 0.0f;
@@ -227,8 +232,10 @@ bool q4w_same_matrix(const q4::gguf_tensor * a, const q4::gguf_tensor * b);
 
 // Allocates the device memory of the plan and copies every resident tensor from the mapped file unchanged (pinned
 // staging chunks of chunk_bytes, two of them in flight on each device's copy queue), the vectors and the expert tables;
-// then fills plan.dev. Returns when every copy is done. Throws q4::error (what was allocated stays in plan.allocs for
-// q4w_release).
+// then fills plan.dev. On a device that offers q4_dev_ops::map_host, the tensors whose bytes go up unchanged (no
+// conversion or repack, every expert of the tensor resident) are read in the mapped file instead: map_host takes the
+// ranges of the file that hold them, and nothing of them is copied. Returns when every copy is done. Throws q4::error
+// (what was allocated stays in plan.allocs for q4w_release).
 void q4w_upload(q4_dev_ops & ops, q4w_plan & plan, uint64_t chunk_bytes = 64ull << 20);
 
 // Frees the device memory of q4w_upload (the plan's device views are cleared).

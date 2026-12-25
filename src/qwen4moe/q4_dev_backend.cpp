@@ -690,8 +690,11 @@ class dev_backend final : public q4::backend {
             return s;
         };
         if (n_dev_ == 1) {
+            const uint64_t mapped = plan_.mapped_bytes.empty() ? 0 : plan_.mapped_bytes[0];
             info_.description = di0.name + " (" + fmt_caps(parts_[0].di) + "), " + opt_.kv_type + " KV, weights " +
-                                fmt_mib(plan_.dev_bytes.empty() ? 0 : plan_.dev_bytes[0]) + " in VRAM, step 1 kernels";
+                                fmt_mib(plan_.dev_bytes.empty() ? 0 : plan_.dev_bytes[0]) + " in VRAM" +
+                                (mapped > 0 ? " (" + fmt_mib(mapped) + " of them read in the mapped file)" : "") +
+                                ", step 1 kernels";
         } else {
             info_.description = std::to_string(n_dev_) + " GPUs: ";
             for (int d = 0; d < n_dev_; ++d) {

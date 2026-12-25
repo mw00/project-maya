@@ -14,6 +14,7 @@
 #include "q4m_structs.h"
 
 #include <IOKit/IOKitLib.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -23,7 +24,9 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <mutex>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 
 namespace {
@@ -101,6 +104,14 @@ static_assert(k_msl_4_1 == MTLLanguageVersion4_1, "MTLLanguageVersion4_1 is (4 <
 constexpr size_t k_stage_bytes = (size_t) 16 << 20;  // the staging ring of pageable uploads
 constexpr size_t k_args_bytes  = (size_t) 4 << 20;   // the ring of argument structs above setBytes' 4 KiB
 constexpr size_t k_set_bytes   = 4096;               // setBytes' limit
+// A queue's work goes to the GPU in pieces, so the GPU starts while the host encodes the rest of a step: the open
+// command buffer is committed at the first barrier after k_piece_first dispatches once the queue has drained, and each
+// later piece takes k_piece_grow times the dispatches of the one before (up to k_piece_max). A fence orders a piece
+// before the command buffer after it, in the barrier's place: a wait for the queue's shared event there costs the GPU
+// tens of microseconds a command buffer.
+constexpr uint32_t k_piece_first = 16;
+constexpr uint32_t k_piece_grow  = 4;
+constexpr uint32_t k_piece_max   = 1024;
 
 }  // namespace
 
@@ -109,7 +120,7 @@ struct q4m_ops_base::impl {
     id<MTLLibrary>       lib;
     id<MTLResidencySet>  resident;
     q4_dev_info          di;
-    uint64_t             n_launches = 0;
+    uint64_t             n_launches = 0, n_barriers = 0;
     std::unordered_map<std::string, id<MTLComputePipelineState>> pso;
 
     // Q4_PROF=1 (as on SYCL): every dispatch in a command buffer of its own, waited for, and its GPU time added to its
@@ -132,7 +143,8 @@ struct q4m_ops_base::impl {
     double   host_launch_s = 0.0, host_wait_s = 0.0;
     uint64_t n_commits = 0, n_drains = 0;
 
-    // allocations by GPU address and by CPU address (pinned memory is passed around by its CPU address)
+    // allocations by GPU address and by CPU address (pinned memory is passed around by its CPU address); a buffer of
+    // map_host is kept by the GPU address map_host returned, with the bytes asked for (its own buffer is whole pages)
     std::map<uint64_t, mem_block> by_gpu;
     std::map<uint64_t, uint64_t>  cpu_to_gpu;
     bool                          resident_dirty = false;
@@ -144,9 +156,21 @@ struct q4m_ops_base::impl {
         id<MTLCommandBuffer>         cb;            // open command buffer, or nil
         id<MTLComputeCommandEncoder> enc;           // open encoder on cb, or nil
         id<MTLCommandBuffer>         last;          // the last committed one
+        std::vector<id<MTLCommandBuffer>> unchecked;  // committed before last and not yet checked for an error
+        id<MTLFence>                 fence;         // updated at the end of a piece, waited for after it
+        bool                         after_piece = false;  // last is a piece: ev does not cover it yet
+        uint32_t                     n_open = 0;    // dispatches encoded on cb
+        uint32_t                     piece  = k_piece_first;  // the dispatches cb takes before it is committed
         std::vector<std::pair<id<MTLSharedEvent>, uint64_t>> waits;  // to encode at the start of the next one
+        std::vector<std::pair<id<MTLSharedEvent>, uint64_t>> cb_waits;  // the other queue's values cb waits for
         mem_block                    args;          // the ring of large argument structs
         size_t                       args_pos = 0;
+        // the launches encoded since the last barrier (or since the encoder began): the ranges they named, whether
+        // one of them writes, whether one named nothing
+        std::vector<q4m_access::span> pend;
+        bool                          pend_write   = false;
+        bool                          pend_all     = false;
+        bool                          pend_weights = false;  // one of them reads weight rows it does not name
     };
     queue_state qs[q4_n_queues];
 
@@ -160,7 +184,10 @@ struct q4m_ops_base::impl {
     std::unordered_map<int, event_rec> events;
     int                                next_event = 1;
 
-    std::string async_error;  // the first failed command buffer, reported by the next call that checks
+    // the first failed command buffer, reported by the next call that checks; set on the host thread and by the
+    // command buffers' completion handlers (a Metal thread), so under err_mu
+    std::mutex  err_mu;
+    std::string async_error;
 
     queue_state & q(const q4_launch & l) {
         if (l.dev != 0) {
@@ -172,10 +199,20 @@ struct q4m_ops_base::impl {
         return qs[l.queue];
     }
 
+    void note_error(const std::string & e) {
+        std::lock_guard<std::mutex> g(err_mu);
+        if (async_error.empty()) {
+            async_error = e;
+        }
+    }
+
     void check_async() {
-        if (!async_error.empty()) {
-            const std::string e = async_error;
-            async_error.clear();
+        std::string e;
+        {
+            std::lock_guard<std::mutex> g(err_mu);
+            e.swap(async_error);
+        }
+        if (!e.empty()) {
             ctx_fail(e);
         }
     }
@@ -249,25 +286,33 @@ struct q4m_ops_base::impl {
 
     id<MTLComputeCommandEncoder> encoder(queue_state & s) {
         commit_residency();
+        bool wait_fence = false;
         if (s.cb == nil) {
             s.cb = [s.q commandBufferWithUnretainedReferences];
             if (s.cb == nil) {
                 ctx_fail("no command buffer");
             }
             // the queue's order: after the command buffer before this one (untracked buffers order nothing by
-            // themselves), and after the events event_wait asked for
-            if (s.committed > 0) {
+            // themselves; a piece by the fence, any other by the event), and after the events event_wait asked for
+            if (s.after_piece) {
+                wait_fence    = true;
+                s.after_piece = false;
+            } else if (s.committed > 0) {
                 [s.cb encodeWaitForEvent:s.ev value:s.committed];
             }
             for (auto & w : s.waits) {
                 [s.cb encodeWaitForEvent:w.first value:w.second];
             }
+            s.cb_waits.swap(s.waits);
             s.waits.clear();
         }
         if (s.enc == nil) {
             s.enc = [s.cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             if (s.enc == nil) {
                 ctx_fail("no compute encoder");
+            }
+            if (wait_fence) {
+                [s.enc waitForFence:s.fence];
             }
         }
         return s.enc;
@@ -276,7 +321,9 @@ struct q4m_ops_base::impl {
     // Commit the open command buffer (signalling the queue's next event value); returns that value (or the last one).
     uint64_t commit(queue_state & s) {
         if (s.cb == nil) {
-            if (!s.waits.empty()) {  // waits with no work after them still order what comes later: encode them now
+            // waits with no work after them still order what comes later, and a piece needs the event's next value
+            // after it: encode them now
+            if (!s.waits.empty() || s.after_piece) {
                 encoder(s);
             } else {
                 return s.committed;
@@ -286,19 +333,99 @@ struct q4m_ops_base::impl {
             [s.enc endEncoding];
             s.enc = nil;
         }
+        pend_clear(s);  // the next command buffer starts after this one ends (its event wait)
         const uint64_t v = s.committed + 1;
         [s.cb encodeSignalEvent:s.ev value:v];
+        // The other queue's values this command buffer waits for are waited for here, on the host, before it is
+        // committed, so no command buffer waits for the other queue on the GPU: macOS's GPU watchdog fails one that
+        // does when the wait is long (kIOGPUCommandBufferCallbackErrorTimeout; measured on the M4 Max: a wait for one
+        // command buffer of 6.7 s fails, of 3.5 s passes), and the copy queue's PLE upload of a prompt step waits for
+        // the whole step before it (about 7 s at 512 tokens: the second step of a 2,000-token prompt failed).
+        // Every value event_wait names was committed by event_record, so it comes (a failed command buffer sets it).
+        for (auto & w : s.cb_waits) {
+            wait_value(w.first, w.second);
+        }
+        s.cb_waits.clear();
+        // A failed command buffer (the GPU watchdog's timeout, a fault) signals nothing: its error is noted, and the
+        // value is set from here, so the queue's next command buffers and event_done's callers (q4_dev_wait) go on
+        // and the next check reports the error, where they would otherwise wait for the value for ever.
+        id<MTLSharedEvent> ev   = s.ev;
+        impl *             self = this;
+        [s.cb addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+          if (cb.status == MTLCommandBufferStatusError) {
+              self->note_error("a command buffer failed: " + ns_err(cb.error));
+              if (ev.signaledValue < v) {
+                  ev.signaledValue = v;
+              }
+          }
+        }];
         [s.cb commit];
-        ++n_commits;
-        s.last      = s.cb;
-        s.cb        = nil;
+        committed_cb(s);
         s.committed = v;
         return v;
     }
 
+    // the host waits until ev reaches v: polled, first busily, then with sleeps (the GPU's work runs meanwhile)
+    static void wait_value(id<MTLSharedEvent> ev, uint64_t v) {
+        const auto t0 = std::chrono::steady_clock::now();
+        while (ev.signaledValue < v) {
+            const auto dt = std::chrono::steady_clock::now() - t0;
+            if (dt > std::chrono::microseconds(50)) {
+                std::this_thread::sleep_for(dt < std::chrono::milliseconds(2) ? std::chrono::microseconds(20)
+                                                                               : std::chrono::microseconds(200));
+            }
+        }
+    }
+
+    // Commit the open command buffer as a piece of the work: no event value, the fence orders what follows it.
+    void commit_piece(queue_state & s) {
+        [s.enc updateFence:s.fence];
+        [s.enc endEncoding];
+        s.enc = nil;
+        pend_clear(s);  // the next command buffer starts after this one ends (its fence wait)
+        // the other queue's values it waits for: on the host, as in commit
+        for (auto & w : s.cb_waits) {
+            wait_value(w.first, w.second);
+        }
+        s.cb_waits.clear();
+        // A failed piece: its error is noted and the value of the commit after it (the first to signal one) is set,
+        // as in commit, in case the command buffers after it wait on its fence for ever.
+        id<MTLSharedEvent> ev   = s.ev;
+        const uint64_t     v    = s.committed + 1;
+        impl *             self = this;
+        [s.cb addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+          if (cb.status == MTLCommandBufferStatusError) {
+              self->note_error("a command buffer failed: " + ns_err(cb.error));
+              if (ev.signaledValue < v) {
+                  ev.signaledValue = v;
+              }
+          }
+        }];
+        [s.cb commit];
+        committed_cb(s);
+        s.after_piece = true;
+    }
+
+    void committed_cb(queue_state & s) {
+        ++n_commits;
+        if (s.last != nil) {
+            s.unchecked.push_back(s.last);
+            if (s.unchecked.size() >= 64) {  // a queue that has not drained for long: check the finished ones now
+                size_t k = 0;
+                while (k < s.unchecked.size() && s.unchecked[k].status >= MTLCommandBufferStatusCompleted) {
+                    check_cb(s.unchecked[k++]);
+                }
+                s.unchecked.erase(s.unchecked.begin(), s.unchecked.begin() + (std::ptrdiff_t) k);
+            }
+        }
+        s.last   = s.cb;
+        s.cb     = nil;
+        s.n_open = 0;
+    }
+
     void check_cb(id<MTLCommandBuffer> cb) {
-        if (cb != nil && cb.status == MTLCommandBufferStatusError && async_error.empty()) {
-            async_error = "a command buffer failed: " + ns_err(cb.error);
+        if (cb != nil && cb.status == MTLCommandBufferStatusError) {
+            note_error("a command buffer failed: " + ns_err(cb.error));
         }
     }
 
@@ -309,9 +436,15 @@ struct q4m_ops_base::impl {
             [s.last waitUntilCompleted];
             host_wait_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             ++n_drains;
+            for (id<MTLCommandBuffer> c : s.unchecked) {  // before last on the queue: finished, or about to be
+                [c waitUntilCompleted];
+                check_cb(c);
+            }
+            s.unchecked.clear();
             check_cb(s.last);
             s.last = nil;
         }
+        s.piece    = k_piece_first;  // the GPU is idle: the next step's first piece starts it soon
         s.args_pos = 0;
         check_async();
     }
@@ -348,8 +481,50 @@ struct q4m_ops_base::impl {
         return it->second;
     }
 
+    static void pend_clear(queue_state & s) {
+        s.pend.clear();
+        s.pend_write   = false;
+        s.pend_all     = false;
+        s.pend_weights = false;
+    }
+
+    // Whether a launch touching acc (nullptr: memory it does not name) must wait for the launches since the last
+    // barrier: it reads what one of them writes, or writes what one of them reads or writes (q4m_ctx.h, "Order").
+    static bool must_wait(const queue_state & s, const q4m_access * acc) {
+        if (s.pend_all) {
+            return true;
+        }
+        if (acc == nullptr || acc->unnamed) {
+            return !s.pend.empty();
+        }
+        if ((acc->reads_weights && s.pend_write) || (acc->writes_weights && s.pend_weights)) {
+            return true;
+        }
+        for (int i = 0; i < acc->n; ++i) {
+            const q4m_access::span & a = acc->s[i];
+            for (const q4m_access::span & p : s.pend) {
+                if (a.lo < p.hi && p.lo < a.hi && (a.write || p.write)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    void pend_add(queue_state & s, const q4m_access * acc) {
+        if (acc == nullptr || acc->unnamed) {
+            s.pend_all = true;
+            return;
+        }
+        for (int i = 0; i < acc->n; ++i) {
+            s.pend.push_back(acc->s[i]);
+            s.pend_write = s.pend_write || acc->s[i].write;
+        }
+        s.pend_weights = s.pend_weights || acc->reads_weights;
+    }
+
     void dispatch(queue_state & s, const char * name, q4m_grid g, int nt, size_t lds, const void * args,
-                  size_t args_bytes) {
+                  size_t args_bytes, const q4m_access * acc) {
         if (g.x == 0 || g.y == 0 || g.z == 0) {
             return;
         }
@@ -357,7 +532,14 @@ struct q4m_ops_base::impl {
             ctx_fail(std::string("kernel ") + name + ": " + std::to_string(lds) + " bytes of group-local memory, the " +
                      "device has " + std::to_string(di.lds_max));
         }
-        id<MTLComputePipelineState>  ps  = pipeline(name, nt);
+        id<MTLComputePipelineState> ps = pipeline(name, nt);
+        // A piece: once the open command buffer holds its dispatches, it is committed where this launch needs a
+        // barrier (the fence after the piece orders it as the barrier would), so the GPU runs it while the host
+        // encodes the next, and launches that may overlap stay in one encoder.
+        if (s.cb != nil && s.enc != nil && s.n_open >= s.piece && must_wait(s, acc)) {
+            commit_piece(s);
+            s.piece = std::min(s.piece * k_piece_grow, k_piece_max);
+        }
         id<MTLComputeCommandEncoder> enc = encoder(s);
         [enc setComputePipelineState:ps];
         if (args_bytes <= k_set_bytes) {
@@ -387,8 +569,13 @@ struct q4m_ops_base::impl {
         if (lds > 0) {
             [enc setThreadgroupMemoryLength:(lds + 15) & ~(size_t) 15 atIndex:0];
         }
+        if (must_wait(s, acc)) {  // (after the ring's drain above, which ends the launches before it)
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            ++n_barriers;
+            pend_clear(s);
+        }
         [enc dispatchThreadgroups:MTLSizeMake(g.x, g.y, g.z) threadsPerThreadgroup:MTLSizeMake((NSUInteger) nt, 1, 1)];
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];  // the next call sees this one's writes (in order)
+        pend_add(s, acc);
         ++n_launches;
         if (prof && !prof_host) {
             id<MTLCommandBuffer> cb = s.cb;
@@ -404,13 +591,17 @@ struct q4m_ops_base::impl {
             pl.s += cb.GPUEndTime - cb.GPUStartTime;
             ++pl.calls;
         }
+        if (s.cb != nil) {
+            ++s.n_open;
+        }
     }
 
     void prof_print() {
         if (prof_host) {
-            std::fprintf(stderr, "prof host: %llu launches, %.1f ms encoding them, %llu command buffers, %llu drains "
-                                 "waiting %.1f ms\n", (unsigned long long) n_launches, host_launch_s * 1e3,
-                         (unsigned long long) n_commits, (unsigned long long) n_drains, host_wait_s * 1e3);
+            std::fprintf(stderr, "prof host: %llu launches, %llu barriers, %.1f ms encoding them, %llu command "
+                                 "buffers, %llu drains waiting %.1f ms\n", (unsigned long long) n_launches,
+                         (unsigned long long) n_barriers, host_launch_s * 1e3, (unsigned long long) n_commits,
+                         (unsigned long long) n_drains, host_wait_s * 1e3);
             return;
         }
         if (!prof || prof_by.empty()) {
@@ -441,7 +632,10 @@ struct q4m_ops_base::impl {
         a.dst = reinterpret_cast<uint8_t *>(dst_gpu);
         a.src = reinterpret_cast<const uint8_t *>(src_gpu);
         a.n   = n;
-        dispatch(s, "q4m_copy", bytes_grid(n), q4m_bytes_nt, 0, &a, sizeof a);
+        q4m_access acc;
+        acc.rd(a.src, n).wr(a.dst, n);
+        acc.writes_weights = true;
+        dispatch(s, "q4m_copy", bytes_grid(n), q4m_bytes_nt, 0, &a, sizeof a, &acc);
     }
 
     void init_library() {
@@ -532,9 +726,10 @@ q4m_ops_base::q4m_ops_base(const std::vector<int> & devices) : p_(new impl) {
             ctx_fail("residency set: " + ns_err(err));
         }
         for (auto & s : m.qs) {
-            s.q  = [m.dev newCommandQueue];
-            s.ev = [m.dev newSharedEvent];
-            if (s.q == nil || s.ev == nil) {
+            s.q     = [m.dev newCommandQueue];
+            s.ev    = [m.dev newSharedEvent];
+            s.fence = [m.dev newFence];
+            if (s.q == nil || s.ev == nil || s.fence == nil) {
                 ctx_fail("no command queue");
             }
             [s.q addResidencySet:m.resident];
@@ -649,6 +844,42 @@ void q4m_ops_base::release(int dev, void * p, q4_mem kind) {
     }
 }
 
+void * q4m_ops_base::map_host(int dev, const void * p, size_t n) {
+    if (dev != 0) {
+        ctx_fail("device " + std::to_string(dev) + ": a Mac has one GPU (device 0)");
+    }
+    if (p == nullptr || n == 0) {
+        return nullptr;
+    }
+    // the whole pages around the bytes: newBufferWithBytesNoCopy takes a page-aligned start and length, and the
+    // mapping holds those pages
+    const uintptr_t page = (uintptr_t) getpagesize();
+    const uintptr_t a    = (uintptr_t) p;
+    const uintptr_t base = a & ~(page - 1);
+    const uintptr_t end  = (a + n + page - 1) & ~(page - 1);
+    if (end - base > p_->di.max_alloc) {
+        return nullptr;
+    }
+    @autoreleasepool {
+        mem_block b;
+        b.buf = [p_->dev newBufferWithBytesNoCopy:reinterpret_cast<void *>(base)
+                                           length:(NSUInteger) (end - base)
+                                          options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
+                                      deallocator:nil];
+        if (b.buf == nil) {
+            return nullptr;
+        }
+        b.gpu  = b.buf.gpuAddress + (uint64_t) (a - base);
+        b.cpu  = static_cast<uint8_t *>(b.buf.contents) + (a - base);
+        b.n    = n;
+        b.kind = q4_mem::device;
+        [p_->resident addAllocation:b.buf];
+        p_->resident_dirty = true;
+        p_->by_gpu.emplace(b.gpu, b);
+        return reinterpret_cast<void *>(b.gpu);
+    }
+}
+
 void q4m_ops_base::copy(const q4_launch & l, void * dst, const void * src, size_t n) {
     if (n == 0) {
         return;
@@ -708,7 +939,10 @@ void q4m_ops_base::fill(const q4_launch & l, void * dst, int byte, size_t n) {
             a.dst  = reinterpret_cast<uint8_t *>(d.gpu);
             a.n    = n;
             a.byte = (uint32_t) (byte & 0xff);
-            p_->dispatch(s, "q4m_fill", impl::bytes_grid(n), q4m_bytes_nt, 0, &a, sizeof a);
+            q4m_access acc;
+            acc.wr(a.dst, n);
+            acc.writes_weights = true;
+            p_->dispatch(s, "q4m_fill", impl::bytes_grid(n), q4m_bytes_nt, 0, &a, sizeof a, &acc);
         } else {
             p_->drain(s);
             std::memset(dst, byte, n);
@@ -790,10 +1024,10 @@ void q4m_ops_base::graph_free(int graph) {
 }
 
 void q4m_ops_base::launch(const q4_launch & l, const char * name, q4m_grid grid, int nt, size_t lds, const void * args,
-                          size_t args_bytes) {
+                          size_t args_bytes, const q4m_access * acc) {
     const auto t0 = std::chrono::steady_clock::now();
     @autoreleasepool {
-        p_->dispatch(p_->q(l), name, grid, nt, lds, args, args_bytes);
+        p_->dispatch(p_->q(l), name, grid, nt, lds, args, args_bytes, acc);
     }
     p_->host_launch_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -814,6 +1048,10 @@ void * q4m_ops_base::host_view(const void * p) const {
 
 uint64_t q4m_ops_base::launches() const {
     return p_->n_launches;
+}
+
+uint64_t q4m_ops_base::barriers() const {
+    return p_->n_barriers;
 }
 
 int q4m_ops_base::live_events() const {
