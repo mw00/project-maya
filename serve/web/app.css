@@ -161,6 +161,8 @@
              background: transparent; color: var(--st-ink); font-size: 17px; font-weight: 600; white-space: nowrap; }
 .model-btn .st-icon { color: var(--st-ink-muted); }
 .model-btn:hover, .model-btn.is-open { background: var(--st-surface-2); }
+.chat-model-select { min-width: 0; width: min(32vw, 280px); text-overflow: ellipsis; }
+.chat-head--float .chat-model-select { flex: 1; width: 0; height: 44px; font-size: 16px; }
 .model-menu { padding: 8px; border-radius: var(--st-r-lg); }
 .model-menu__card { display: flex; align-items: center; gap: 12px; padding: 8px 10px 12px; }
 .model-menu__card > span:last-child { display: flex; flex-direction: column; min-width: 0; line-height: 1.3; }

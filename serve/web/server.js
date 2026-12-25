@@ -8,8 +8,11 @@ let onHealth = () => {};
 export const whenHealth = (f) => { onHealth = f; };
 export async function loadHealth() {
   try {
+    const config = S.metrics?.engine?.config;
     const h = await (await fetch("health")).json();
     S.health = h;
+    S.healthConfig = config && config === S.metrics?.engine?.config &&
+      S.metrics?.swap?.state !== "loading" && S.metrics.engine.model === h.model ? config : null;
     // the server's recommended settings for this model (its run config) replace the built-in defaults, and are what the
     // chat uses until its user picks settings of their own
     const d = h.defaults || {};
@@ -39,8 +42,29 @@ export async function loadHealth() {
 }
 
 // ------------------------------------------------------------------ the live metrics (the Monitor, the status, the meter)
-let fails = 0, keyWarned = false, mcpTick = 0;
+let fails = 0, keyWarned = false, mcpTick = 0, modelSnapshot = "";
+export const activeSwitch = () => S.metrics?.swap?.state === "loading" ? S.metrics.swap : null;
 export const reqAll = {on: false};       // the request table: the last 12, or every one the server keeps
+export const reqOpen = {id: null, body: null, state: "idle"};
+let promptFetch = 0;
+export function closeRequestPrompt() {
+  ++promptFetch;
+  reqOpen.id = null; reqOpen.body = null; reqOpen.state = "idle"; emit();
+}
+export async function loadRequestPrompt(id) {
+  const seq = ++promptFetch;
+  reqOpen.id = id; reqOpen.body = null; reqOpen.state = "loading"; emit();
+  let body;
+  try {
+    const r = await fetch(`metrics/requests/${encodeURIComponent(id)}`, {headers: headers(), cache: "no-store"});
+    body = await r.json();
+    if (!r.ok) body = {error: typeof body.error === "string" ? body.error : `HTTP ${r.status}`};
+    else if (body.id !== id) body = {error: "Request identity mismatch"};
+  } catch (e) { body = {error: e.message}; }
+  // Check AFTER the body await, and use a generation as well as an id (close/reopen may reuse it).
+  if (seq !== promptFetch || reqOpen.id !== id) return;
+  reqOpen.body = body; reqOpen.state = "done"; emit();
+}
 export async function poll() {
   try {
     const r = await fetch(reqAll.on ? "metrics?requests=all" : "metrics", {headers: headers()});
@@ -51,6 +75,15 @@ export async function poll() {
       S.metrics = await r.json();
       S.conn = "ok";
       fails = 0;
+      const {engine, swap} = S.metrics;
+      const snapshot = JSON.stringify([engine?.config, swap?.state, swap?.target]);
+      if (snapshot !== modelSnapshot) {
+        modelSnapshot = snapshot;
+        window.dispatchEvent(new Event("maya:models"));
+      }
+      if (!activeSwitch() && engine?.model && (engine.model !== S.health.model ||
+          engine.config !== S.healthConfig ||
+          (engine.model_label || "") !== (S.health.model_label || ""))) await loadHealth();
       const rl = S.metrics.reload;
       if (rl && (rl.state === "waiting" || rl.state === "running")) watchReload();
     } else {

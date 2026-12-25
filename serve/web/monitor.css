@@ -192,6 +192,15 @@ button.gpurow__line:hover, .gpurow.is-open button.gpurow__line { background: var
 .table th:first-child, .table td:first-child { padding-left: 0; }
 .table th:last-child, .table td:last-child { padding-right: 0; }
 .table .strong { color: var(--st-ink); font-weight: 600; }
+.reqrow__switch { display: block; color: var(--st-ink-muted); white-space: nowrap; }
+.reqrow { cursor: pointer; }
+.reqrow:hover, .reqrow.is-open { background: var(--st-surface-3); }
+.reqrow__toggle { display: block; margin-left: auto; }
+.table .reqrow__prompt td { text-align: left; }
+.reqrow__prompt-head { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-bottom: 8px; }
+.reqrow__prompt-head span { color: var(--st-ink-muted); }
+.reqrow__pre { max-height: 360px; max-width: 100%; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+               margin: 0; padding: 12px; background: var(--st-surface-3); border-radius: var(--st-r-sm); text-align: left; }
 
 @media (max-width: 767px) {
   .mon__page { padding: calc(78px + max(10px, env(safe-area-inset-top))) 16px 40px; gap: 16px; }

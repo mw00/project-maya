@@ -2,8 +2,27 @@
 // streamed (and taken back up from the server after a reload or a dropped connection), stopping, editing, regenerating,
 // attachments, the context meter and the Markdown export.
 import {SPRITE, api, coarse, ctxfmt, db, download, fmt, headers, store, uid} from "./lib.js";
-import {P, PENALTIES, S, confirmDialog, defaultSystem, emit, levelFor, modelId, prefsKey, promptDialog, toast} from "./state.js";
+import {P, PENALTIES, S, busyFor, confirmDialog, defaultSystem, emit, levelFor, modelId, prefsKey, promptDialog, toast} from "./state.js";
 import {mcpOn} from "./server.js";
+import {canQueue, residentTarget, selectChatModel, targetError, targetHealth, targetModel} from "./chat-target.js";
+
+export function chooseChatModel(id) {
+  if (!selectChatModel(id)) return;
+  persist();
+  updateCtxMeter();
+}
+export const chatBlocked = () => canQueue() ? !!busyFor() : !!S.busy;
+export const reloadBlocks = () => !!S.reload && !canQueue();
+export function chatRequestStatus() {
+  const b = busyFor();
+  if (!b) return "";
+  if (b.hint) return b.hint;
+  if (!b.job) {
+    const phase = S.metrics?.swap?.phase;
+    return `${phase === "loading" || phase === "cold_load" ? "Loading model for" : "Queued for"} ${b.msg.model}`;
+  }
+  return "";
+}
 
 // ------------------------------------------------------------------ the chats' list
 let dbBroken = false;                 // IndexedDB unavailable (some private windows): localStorage, without pictures
@@ -16,7 +35,7 @@ export const titleOf = (msgs) => {
 export const chatTitle = (c) => c.title || (c.messages.length ? titleOf(c.messages) : "New chat");
 export function newChatObj() {
   return {id: uid(), title: "", created: Date.now(), updated: Date.now(), messages: [], system: defaultSystem(), thinking: P.thinking,
-          thinkingFor: modelId()};
+          thinkingFor: modelId(), ...(canQueue() ? {targetModel: targetModel(null)} : {})};
 }
 // the thinking level this chat asks for: its own (the box's speedometer), else the Settings default
 // (a level the running model does not have - a chat from MiniMax's "Auto" on GLM - is the default's)
@@ -68,7 +87,7 @@ export const levelLeftAtDefault = (c = S.current) => !!(S.health && S.health.thi
 
 const slim = (c) => ({...c, messages: c.messages.map((m) => ({...m, images: (m.images || []).map((i) => ({name: i.name}))}))});
 export async function persist(c = S.current) {
-  if (!c || !c.messages.length) return;
+  if (!c || (!canQueue() && !c.messages.length)) return;
   if (!S.chats.includes(c)) S.chats.unshift(c);
   const plain = JSON.parse(JSON.stringify(c));    // no transient fields (the streaming cache is not enumerable)
   try {
@@ -104,7 +123,13 @@ export async function loadChats() {
     }
   }
   try { localStorage.removeItem("maya.chat"); localStorage.removeItem("strata.chat"); } catch (e) { /* ignore */ }
-  for (const c of chats) for (const m of c.messages) if (!m.id) m.id = uid();
+  for (const c of chats) for (const m of c.messages) {
+    if (!m.id) m.id = uid();
+    if (m.pending && !m.job) {
+      delete m.pending;
+      m.error = "This queued request was interrupted before the server returned an answer ID. It was not resubmitted. Retry explicitly if needed.";
+    }
+  }
   chats.sort((a, b) => b.updated - a.updated);
   S.chats = chats;
   const want = store.get("current-chat", null);
@@ -137,7 +162,7 @@ export function newChat() {
   focusInput();
 }
 export async function deleteChat(c) {
-  if (S.busy && S.busy.chat === c) { toast("warn", "Still writing", "Stop the answer first."); return; }
+  if (busyFor(c)) { toast("warn", "Still writing", "Stop the answer first."); return; }
   S.chats = S.chats.filter((x) => x !== c);
   try { if (!dbBroken) await db.del(c.id); } catch (e) { /* ignore */ }
   if (dbBroken) {
@@ -245,7 +270,7 @@ export function apiMessages(chat, msgs = chat.messages, light = false) {
         ...imgs.map((i) => i.kind === "video" ? {type: "video_url", video_url: {url: light ? "data:," : i.url}}
                                               : {type: "image_url", image_url: {url: light ? "data:," : i.url}})] : text});
     } else if (!m.error) {
-      out.push(...assistantMessages(m));
+      out.push(...assistantMessages(m, chat));
     }
   }
   return out;
@@ -255,8 +280,8 @@ export function apiMessages(chat, msgs = chat.messages, light = false) {
 // A model whose template keeps past thinking (the server's `history_thinking`: Qwen3.x) gets each answer's reasoning back
 // too, as `reasoning_content` - the conversation then reads exactly as the model wrote it, so the next message goes on
 // from where the engine is instead of reading the whole answer again (and it is the template's own default rendering).
-function assistantMessages(m) {
-  const reasoning = S.health && S.health.history_thinking && m.reasoning ? m.reasoning : "";
+function assistantMessages(m, chat) {
+  const reasoning = targetHealth(chat).history_thinking && m.reasoning ? m.reasoning : "";
   const think = (s) => s.trim() ? {reasoning_content: s} : {};
   const ran = (m.tools || []).filter((t) => t.round != null && t.result != null && t.state !== "skipped");
   // (an answer stopped before its text - while the model thought - goes back empty: without it the model reads two
@@ -298,17 +323,23 @@ export function estimateTokens(msgs, c = S.current) {   // an older server witho
 }
 // while an answer is written in the open chat: the server's live count (every poll)
 export function liveCtx() {
+  // The resident's singleton live row cannot identify one of several browser requests.
+  if (canQueue()) return null;
   const live = S.metrics && S.metrics.live;
   if (!S.busy || S.busy.chat !== S.current || !live || live.state === "idle" || live.prompt_tokens == null) return null;
   return {tokens: live.prompt_tokens + (live.generated || 0), approx: false, why: "This request"};
 }
 export function updateCtxMeter() {
   clearTimeout(ctxTimer);
+  ++ctxSeq;
   if (liveCtx()) return;
   const msgs = draftChat();
   if (!msgs.length) { ctxKey = null; S.ctx = {tokens: null, approx: false, why: ""}; emit(); return; }
   ctxTimer = setTimeout(async () => {
     const c = S.current;
+    if (!residentTarget(c)) {
+      S.ctx = {tokens: estimateTokens(msgs, c), approx: true, why: "Selected model (estimated)"}; emit(); return;
+    }
     const body = {messages: apiMessages(c, msgs, true), reasoning_effort: thinkingOf(c)};
     if (mcpOn()) body.strata_mcp = true;
     const key = JSON.stringify(body);
@@ -323,7 +354,7 @@ export function updateCtxMeter() {
       tokens = estimateTokens(msgs);
       approx = true;
     }
-    if (seq !== ctxSeq || liveCtx()) return;      // typed on, or an answer started meanwhile
+    if (seq !== ctxSeq || c !== S.current || liveCtx()) return;
     ctxKey = key;
     S.ctx = {tokens, approx, why: "This chat"};
     emit();
@@ -331,7 +362,7 @@ export function updateCtxMeter() {
 }
 // what the meter shows now: {tokens, approx, why, max, pct, level, title} or null
 export function ctxMeter() {
-  const max = S.health.max_context, c = liveCtx() || S.ctx;
+  const max = targetHealth().max_context, c = liveCtx() || S.ctx;
   if (!max || c.tokens == null) return null;
   const pct = Math.min(100, (100 * c.tokens) / max);
   return {...c, max, pct, level: pct >= 95 ? "danger" : pct >= 80 ? "warn" : "",
@@ -394,11 +425,11 @@ const sleepOrVisible = (ms) => new Promise((ok) => {
   const tm = setTimeout(go, ms);
   document.addEventListener("visibilitychange", go);
 });
-const setHint = (t) => { S.hint = t || ""; emit(); };
 
 // One answer, streamed: a new one (POST), or - after a page reload - the one still running on the server (resumeJob)
 export async function answer(resumeJob = null) {
   const chat = S.current, messages = chat.messages;
+  if (busyFor(chat)) return;
   let m;
   if (resumeJob) {
     m = messages[messages.length - 1];
@@ -408,33 +439,39 @@ export async function answer(resumeJob = null) {
     messages.push(m);
   }
   const controller = new AbortController();
-  S.busy = {controller, msg: m, chat, job: resumeJob || undefined};
+  const busy = {controller, msg: m, chat, job: resumeJob || undefined, hint: ""};
+  S.answers.set(chat.id, busy);
+  const hint = (text) => { busy.hint = text; emit(); };
   emit();
   scrollDown(true);
 
   let body = null;
   if (!resumeJob) {
-    body = {model: S.health.model, messages: apiMessages(chat, messages.slice(0, -1)), stream: true, reasoning_effort: thinkingOf(chat)};
-    if (P.temperature > 0) {
-      // (top-k and min-p go even when off - 0: no top-k cut, no min-p - else the run config's or the shared ones applied
-      //  while the page said "off")
-      Object.assign(body, {temperature: +P.temperature, top_p: +P.top_p, top_k: Math.max(0, +P.top_k || 0),
-                           min_p: Math.max(0, +P.min_p || 0)});
-    } else {
-      body.temperature = 0;
+    body = {model: targetModel(chat), messages: apiMessages(chat, messages.slice(0, -1)), stream: true};
+    m.model = body.model;
+    if (canQueue()) chat.targetModel = body.model;
+    if (residentTarget(chat)) {
+      body.reasoning_effort = thinkingOf(chat);
+      if (P.temperature > 0) {
+        // Explicit zeroes keep the run config from enabling a filter the UI says is off.
+        Object.assign(body, {temperature: +P.temperature, top_p: +P.top_p, top_k: Math.max(0, +P.top_k || 0),
+                             min_p: Math.max(0, +P.min_p || 0)});
+      } else {
+        body.temperature = 0;
+      }
+      for (const k of PENALTIES) if (P[k] !== "" && P[k] != null && Number.isFinite(+P[k])) body[k] = +P[k];
+      if (P.seed) body.seed = +P.seed;
+      if (P.max) body.max_tokens = +P.max;
+      const abl = ablateOf(chat);
+      if (abl !== null) body.ablate = abl;
+      if (levelLeftAtDefault(chat)) body.strata_level_default = true;
     }
-    // the penalties the user set (blank: none sent - no model has any as a standard)
-    for (const k of PENALTIES) if (P[k] !== "" && P[k] != null && Number.isFinite(+P[k])) body[k] = +P[k];
-    if (P.seed) body.seed = +P.seed;
-    if (P.max) body.max_tokens = +P.max;
-    const abl = ablateOf(chat);                    // (only with a direction loaded: else the body as before)
-    if (abl !== null) body.ablate = abl;
-    if (mcpOn()) body.strata_mcp = true;           // this server may run MCP tools for it
-    // the server keeps the answer running if this connection drops (a phone's screen sleeping mid-answer, or a reload):
-    // the page reconnects to it by id and carries on from the last chunk it read (strata_resume)
+    if (mcpOn()) body.strata_mcp = true;
+    // Admission may wait before any job ID exists. Never replay this POST automatically.
+    // Once the first ID arrives, reconnect only to that server-owned StreamJob.
     body.strata_resume = true;
-    if (levelLeftAtDefault(chat)) body.strata_level_default = true;   // (GLM-5.3: not its user's own Max)
   }
+  if (!resumeJob) { m.pending = true; saveChat(chat); }
   let firstAt = null, thinkStart = null, usage = null, pending = false, lastPaint = 0, jobId = resumeJob, nRecv = 0, finished = false;
   let ended = false;                               // a repaint queued while streaming must not land after the end
   let keep = false;                                // given up on the connection, not the answer: its id stays for later
@@ -472,7 +509,7 @@ export async function answer(resumeJob = null) {
         nRecv++;
         if (j.id && !jobId) {
           jobId = j.id;
-          S.busy.job = jobId;
+          busy.job = jobId;
           m.job = jobId;
           m.pending = true;
           saveChat(chat);                                     // a reload can take this answer back up
@@ -504,7 +541,7 @@ export async function answer(resumeJob = null) {
   // coming back to it (or a reload) takes the answer up again
   const follow = async (gone) => {
     let t0 = Date.now();
-    setHint(resumeJob ? "Taking the answer back up…" : "Connection lost - reconnecting to the answer…");
+    hint(resumeJob ? "Taking the answer back up…" : "Connection lost - reconnecting to the answer…");
     for (;;) {
       if (controller.signal.aborted) throw new DOMException("stopped", "AbortError");
       try {
@@ -512,7 +549,7 @@ export async function answer(resumeJob = null) {
                                {headers: headers(false), signal: controller.signal});
         if (r2.status === 404) throw gone;
         if (r2.ok) {
-          setHint("");
+          hint("");
           t0 = Date.now();                         // (it reached the answer: the 10 minutes count from here again)
           await consume(r2);
           if (finished) return;
@@ -555,7 +592,6 @@ export async function answer(resumeJob = null) {
       toast("error", "Connection lost", m.error, 6000);
     } else { m.error = e.message || String(e); toast("error", "The request failed", m.error, 6000); }
   }
-  if (S.hint && !S.reload) S.hint = "";
   if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
   const n = usage ? usage.completion_tokens : null;
   if (usage) m.usage = {prompt: usage.prompt_tokens, completion: usage.completion_tokens,
@@ -566,7 +602,7 @@ export async function answer(resumeJob = null) {
   else { delete m.pending; delete m.job; delete m.lost; }
   if (m._md) m._md = null;
   ended = true;
-  S.busy = null;
+  if (S.answers.get(chat.id) === busy) S.answers.delete(chat.id);
   saveChat(chat);
   emit();
   if (chat === S.current) { scrollDown(); updateCtxMeter(); }
@@ -576,7 +612,7 @@ export async function answer(resumeJob = null) {
 // connection was given up on (lost) only when the reader comes back - a reload, its chat opened, the page shown again
 export function resumePending(again = false) {
   const ms = S.current.messages, m = ms[ms.length - 1];
-  if (!S.busy && m && m.role === "assistant" && m.pending && m.job && (again || !m.lost)) answer(m.job);
+  if (!chatBlocked() && m && m.role === "assistant" && m.pending && m.job && (again || !m.lost)) answer(m.job);
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) resumePending(true); });
 if (typeof globalThis.addEventListener === "function")              // the network back (a phone off Wi-Fi a while)
@@ -584,8 +620,10 @@ if (typeof globalThis.addEventListener === "function")              // the netwo
 
 export async function send() {
   const text = S.draft.trim();
-  if (S.reload) { toast("info", "The model is reloading", "Send it once the new context size is loaded."); return; }
-  if ((!text && !S.attachments.length) || S.busy) return;
+  const bad = submissionError();
+  if (bad) { toast("error", "Cannot send to this model", bad); return; }
+  if (reloadBlocks()) { toast("info", "The model is reloading", "Send it once the new context size is loaded."); return; }
+  if ((!text && !S.attachments.length) || chatBlocked()) return;
   const c = S.current;
   if (S.editIndex != null) c.messages.splice(S.editIndex);       // the edited message and every answer after it
   c.messages.push({id: uid(), role: "user", text, images: S.attachments.filter((a) => a.kind !== "file"),
@@ -601,13 +639,15 @@ export async function send() {
 }
 export function regenerate() {
   const ms = S.current.messages;
-  if (S.busy || S.reload) return;
+  if (chatBlocked() || reloadBlocks()) return;
+  const bad = submissionError(S.current, []);
+  if (bad) { toast("error", "Cannot send to this model", bad); return; }
   while (ms.length && ms[ms.length - 1].role === "assistant") ms.pop();
   if (!ms.length) return;
   answer();
 }
 export function editMessage(i) {
-  if (S.busy) { toast("warn", "Still writing", "Stop the answer first."); return; }
+  if (chatBlocked()) { toast("warn", "Still writing", "Stop the answer first."); return; }
   const m = S.current.messages[i];
   S.editIndex = i;
   S.draft = m.text || "";
@@ -625,7 +665,7 @@ export function cancelEdit(clear = true) {
   updateCtxMeter();
 }
 export function stopAnswer() {
-  const b = S.busy;
+  const b = busyFor();
   if (!b) return;
   // the server runs a dropped answer on, so Stop says so explicitly (then the stream ends with it)
   if (b.job) fetch("v1/strata/cancel", {method: "POST", headers: headers(true), body: JSON.stringify({id: b.job})}).catch(() => {});
@@ -633,9 +673,18 @@ export function stopAnswer() {
 }
 
 // ------------------------------------------------------------------ attachments: the + menu, a drop, a pasted picture, any file
+function submissionError(chat = S.current, attachments = S.attachments) {
+  const bad = targetError(chat);
+  if (bad) return bad;
+  const h = targetHealth(chat);
+  const images = [...chat.messages.flatMap((m) => m.images || []), ...attachments.filter((a) => a.kind !== "file")];
+  if (images.some((i) => i.kind === "video") && !h.videos) return "The selected model cannot read this chat's video attachments.";
+  if (images.some((i) => i.kind !== "video") && !h.images) return "The selected model cannot read this chat's image attachments. Remove them or select an image-capable model.";
+  return "";
+}
 const TEXT_EXT = /\.(txt|md|markdown|rst|tex|py|pyi|ipynb|js|mjs|cjs|ts|tsx|jsx|vue|svelte|json|jsonl|csv|tsv|log|ya?ml|toml|ini|cfg|conf|env|xml|html?|css|scss|less|c|cc|cpp|cxx|h|hh|hpp|cu|cuh|rs|go|java|kt|kts|swift|rb|php|pl|lua|r|jl|scala|sql|sh|bash|zsh|fish|ps1|psm1|bat|cmd|diff|patch|gradle|cmake|mk|dockerfile|gitignore|proto|graphql)$/i;
 // the server says how big a text file the context holds (health.max_text_file: about 4 bytes a token); 512 KB before it did
-const textLimit = () => S.health.max_text_file || 512 * 1024;
+const textLimit = () => targetHealth().max_text_file || (targetHealth().max_context ? targetHealth().max_context * 4 : 512 * 1024);
 const sizeLabel = (n) => n >= 1048576 ? `${(n / 1048576).toFixed(n >= 10485760 ? 0 : 1)} MB` : `${Math.round(n / 1024)} KB`;
 function isTextFile(f) {
   return f.type.startsWith("text/") || /json|xml|javascript|yaml|toml|x-sh|x-python/.test(f.type) ||
@@ -654,19 +703,20 @@ function asDataUrl(f, kind) {
   r.readAsDataURL(f);
 }
 export function addFiles(files) {
+  const h = targetHealth();
   for (const f of files) {
     if (f.type.startsWith("image/")) {
       // (a model with no vision tower at all - GLM-5.3, the server's text_only - has no setting that turns images on)
-      if (!S.health.images && S.health.text_only) { toast("warn", "Text only", `${f.name}: this model reads text only - it has no vision tower to read pictures.`); continue; }
-      if (!S.health.images) { toast("warn", "Images are off", "This model runs without images: Models › Engine settings turns them on when it can."); continue; }
+      if (!h.images && h.text_only) { toast("warn", "Text only", `${f.name}: this model reads text only - it has no vision tower to read pictures.`); continue; }
+      if (!h.images) { toast("warn", "Images are off", "The selected model has no enabled image capability. Check Models › Engine settings."); continue; }
       if (f.size > 20e6) { toast("warn", "Picture too large", `${f.name} is over 20 MB.`); continue; }
       asDataUrl(f, "image");
       continue;
     }
     if (f.type.startsWith("video/")) {
-      if (!S.health.videos) {
-        toast("warn", "Videos are not read here", S.health.images ? `${f.name}: this model reads pictures, not videos.`
-          : S.health.text_only ? `${f.name}: this model reads text only - it has no vision tower.`
+      if (!h.videos) {
+        toast("warn", "Videos are not read here", h.images ? `${f.name}: this model reads pictures, not videos.`
+          : h.text_only ? `${f.name}: this model reads text only - it has no vision tower.`
           : `${f.name}: this model runs without images or videos (Models › Engine settings turns images on when it can).`);
         continue;
       }
@@ -676,7 +726,7 @@ export function addFiles(files) {
     }
     if (!isTextFile(f)) { addViaServer(f); continue; }
     if (f.size > textLimit()) {
-      const ctx = S.health.max_context;
+      const ctx = h.max_context;
       toast("warn", "File too large", `${f.name} (${sizeLabel(f.size)}) is over the limit for this model's ${ctx ? ctxfmt(ctx) + "-token " : ""}context ` +
         `(${sizeLabel(textLimit())}).${ctx ? " A larger context size in Settings raises it; or attach a part of the file." : ""}`);
       continue;
@@ -695,6 +745,7 @@ export function addFiles(files) {
 // one file read by the server: its text arrives as an ordinary text part, a scanned PDF's pages as pictures for the
 // vision path like any attached image; the toast says what came of it, and anything unreadable says why
 export async function addViaServer(f) {
+  if (!residentTarget()) { toast("warn", "Document conversion unavailable for this target", "Attach a plain text file, or wait until this model is loaded. Conversion currently uses the running model's limits."); return; }
   if (f.size > ATTACH_MAX) { toast("warn", "File too large", `${f.name} is over ${sizeLabel(ATTACH_MAX)}.`); return; }
   let j;
   try {
@@ -730,7 +781,7 @@ export function exportChat(c = S.current) {
     `\`\`\`json\n${JSON.stringify(t.arguments || {}, null, 2)}\n\`\`\`\n\n\`\`\`\n${t.result}\n\`\`\`\n\n</details>\n\n`).join("");
   const head = `# ${chatTitle(c)}\n\n` + (c.system ? `> Instructions: ${c.system.replace(/\n/g, " ")}\n\n` : "");
   const md = head + c.messages.map((m) => m.role === "user" ? `## You\n\n${m.text}\n` :
-    `## ${S.health.model}\n\n${m.reasoning ? `<details><summary>Thinking</summary>\n\n${m.reasoning}\n\n</details>\n\n` : ""}${tools(m)}${m.text || m.error || ""}\n`).join("\n");
+    `## ${m.model || c.targetModel || S.health.model}\n\n${m.reasoning ? `<details><summary>Thinking</summary>\n\n${m.reasoning}\n\n</details>\n\n` : ""}${tools(m)}${m.text || m.error || ""}\n`).join("\n");
   download(`maya-chat-${new Date(c.updated || Date.now()).toISOString().slice(0, 16).replace(/[:T]/g, "-")}.md`, md, "text/markdown");
 }
 

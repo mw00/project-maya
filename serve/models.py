@@ -43,7 +43,7 @@ import maya_quants  # noqa: E402  (tools/) the quants' names users see, and each
 import qwen4moe_setup as Q4S  # noqa: E402  (tools/) Qwen4-35B-A3B's own: its page figures, no family branch here
 from serve import glm_dsa_product as G53  # noqa: E402  GLM-5.3 (744B, glm-dsa): what its engine serves today
 
-SWITCH_FILE = ".maya-switch.json"           # the server's note to maya.py: start this config next (a switch)
+SWITCH_FILE = ".maya-switch.json"           # legacy switch/settings restart handoff when residency is off
 DELETE_FILE = ".maya-delete.json"           # ... and to the next server: delete this config (it was the one running)
 CONTEXTS = [8192, 32768, 65536, 131072]       # the setup's choices (a config's own size is offered too)
 DS4_CONTEXTS = [32768, 65536, 131072, 262144, 524288, 1048576]   # ... for DeepSeek (maya.py's DS4_CONTEXTS)
@@ -2715,3 +2715,31 @@ def delete_leftover(root: Path, path) -> dict:
     else:
         p.unlink()
     return {"deleted": str(p), "freed": item["bytes"]}
+
+
+
+def remember_config(path: Path):
+    """Publish only after READY; an interrupted write leaves the previous basename intact."""
+    import tempfile
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(path.name.encode('utf8'))
+            f.flush()
+            os.fsync(f.fileno())
+            f.close()
+            os.replace(tmp, path.parent / '.maya-current-config')
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def current_config(default: Path):
+    try:
+        name = (default.parent / '.maya-current-config').read_text(encoding='utf8').strip()
+        p = default.parent / name
+        if (p.name == name and p.match('maya-*.json') and not p.is_symlink()
+                and p.is_file() and read(p).get('exe')):
+            return p
+    except (OSError, ValueError, AttributeError):
+        pass
+    return default

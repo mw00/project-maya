@@ -1256,8 +1256,7 @@
     "setting:MAYA_Q4_GPU_PEER",
     "setting:MAYA_LINK_PICK",
     "setting:MAYA_GLM_PARALLEL_LOAD",
-    "branch:serve/server.py:engine_args",
-    "branch:serve/server.py:main"
+    "branch:serve/server.py:engine_args"
    ],
    "status": "planned: GPU backend (G12), 3A (Multi-GPU: layer split, the split search, P2P token states); --layer-split is accepted (the server may add it) and unused on the CPU backend",
    "qwen4moe": [
@@ -2202,6 +2201,30 @@
    "status": "n/a: one engine's start-up switch (a cache warm-up of its own kernels)"
   },
   {
+   "id": "residency-admission",
+   "feature": "Experimental listener-local model switching, bounded admission, independent resident-model batching and shared runtime startup/preflight",
+   "covers": [
+    "setting:MAYA_MODEL_SWITCHING",
+    "setting:MAYA_MODEL_BATCH",
+    "setting:MAYA_MODEL_BATCH_MAX",
+    "setting:MAYA_MODEL_BATCH_WAIT_S",
+    "setting:MAYA_HOLD_S",
+    "setting:MAYA_HOLD_MAX",
+    "setting:MAYA_DRAIN_S",
+    "branch:serve/server.py:prepare_runtime",
+    "branch:serve/server.py:build_runtime",
+    "branch:serve/server.py:engine_spawn_from_config"
+   ],
+   "status": "partial: off by default; CPU/mock coverage only. Maintainer GPU parity, end-to-end swaps and repeated matched before/after hardware measurements remain required before enablement",
+   "qwen4moe": ["file:serve/residency.py", "code:serve/server.py:build_runtime"],
+   "test": ["serve/test_model_batch.py", "serve/test_models.py", "serve/test_server.py", "serve/test_response_jobs.py"],
+   "cuda": "not exercised in this standalone smoke test",
+   "hip": "not exercised in this standalone smoke test",
+   "sycl": "not exercised in this standalone smoke test",
+   "os": "Linux: offline CPU/mock tests; Windows: not run",
+   "tested_on": "isolated CPU/mock extraction only; not a hardware performance claim"
+  },
+  {
    "id": "server-engine-timing",
    "feature": "The server's timing of an engine: a stalled engine, QUIT's wait, WRAP's, fair slices between conversations (PAUSE)",
    "covers": [
@@ -2233,6 +2256,7 @@
    "feature": "The server's own settings, the same for every engine: HTTP, the web UI, model management, sensors",
    "covers": [
     "setting:MAYA_HTTP_BACKLOG",
+    "setting:MAYA_MONITOR_PROMPTS",
     "setting:MAYA_MODEL_MANAGEMENT",
     "setting:MAYA_IDLE_UNLOAD_S",
     "setting:MAYA_WEB_UI",
@@ -2520,7 +2544,7 @@
    "feature": "serve/server.py per family: the hot file of hy4, the --ctx rewrite of ling, child_env's measured files",
    "covers": [
     "branch:serve/server.py:hy4_hot_file",
-    "branch:serve/server.py:*.__init__",
+    "branch:serve/server.py:*._initialize",
     "branch:serve/server.py:*.set_context",
     "branch:serve/server.py:Service._save_context",
     "branch:serve/server.py:Service.metrics",

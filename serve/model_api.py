@@ -40,18 +40,30 @@ def public_name(path: Path) -> str:
     return Path(path).name.removesuffix(".json")
 
 
-def find_config(root: Path, name) -> Path | None:
-    """The installed model's config a request names: its API name, with or without ":latest", .json, or the leading
-    "maya-"; None when nothing matches."""
+def find_config(root: Path, name, *, live_alias=None) -> Path | None:
+    """The installed model's config a request names: its API name, with or without ":latest", .json, the leading
+    "maya-", or the served model_name (the config's "model_name" - what OpenAI clients send in the model field);
+    None when nothing matches."""
     n = str(name or "").strip()
     n = n.removesuffix(":latest").removesuffix(".json")
     if not n or "/" in n or "\\" in n or n.startswith("."):
         return None
-    for p in models.config_paths(root):
-        stem = p.name.removesuffix(".json")
-        if n in (stem, stem.removeprefix("maya-")):
+    paths = models.config_paths(root)
+    for p in paths:
+        if n == public_name(p):
             return p
-    return None
+    live = Path(live_alias[1]) if live_alias and n == live_alias[0] else None
+    if live is None:
+        for p in paths:
+            if n == public_name(p).removeprefix("maya-"):
+                return p
+    aliases = {p.resolve(): p for p in paths if models.read(p).get("model_name") == n}
+    if live is not None:
+        aliases[live.resolve()] = live
+    if len(aliases) > 1:
+        raise ValueError(f"ambiguous model alias {n!r}; use a canonical config name: "
+                         + ", ".join(sorted(p.stem for p in aliases.values())))
+    return next(iter(aliases.values()), None)
 
 
 def _iso(t) -> str:

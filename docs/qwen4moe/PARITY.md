@@ -12,24 +12,24 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 
 | | maya | ds4 | mm3 | hy4 | ik2 | ling | distinct |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| flags (this tool) | 129 | 56 | 57 | 55 | 24 | 63 | 270 |
+| flags (this tool) | 129 | 56 | 57 | 59 | 24 | 63 | 270 |
 | flags (plan 3C) | 129 | 54 | 57 | 48 | 24 | 63 | 264 |
-| INFO / STAT keys | 46 | 84 | 39 | 44 | 42 | 48 | 140 |
-| GEN keys | 24 | 30 | 18 | 15 | 16 | 18 | 42 |
+| INFO / STAT keys | 46 | 84 | 39 | 46 | 42 | 48 | 140 |
+| GEN keys | 24 | 30 | 18 | 16 | 16 | 18 | 42 |
 
 - ds4: 56 flags here, 54 in the plan.
-- hy4: 55 flags here, 48 in the plan.
+- hy4: 59 flags here, 48 in the plan.
 - distinct flags: 270 here, 264 in the plan.
-- docs/SETTINGS.md: 890 rows of its setting tables name a setting (ds4 276, hy4 140, ik2 83, ling 1, maya 241, mm3 45, shared 104); 1 more names none and is not an item (`Models page: Refusal ablation`). 781 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (781).
-- Branches on a family, an engine_kind or an engine's program name: maya.py 179, serve/server.py 21, serve/models.py 60.
+- docs/SETTINGS.md: 900 rows of its setting tables name a setting (ds4 276, hy4 142, ik2 83, ling 1, maya 241, mm3 45, shared 112); 1 more names none and is not an item (`Models page: Refusal ablation`). 791 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (791).
+- Branches on a family, an engine_kind or an engine's program name: maya.py 179, serve/server.py 22, serve/models.py 60.
 
-Rows: 124 (done 32, partial 23, planned 35, open 2, n/a 32).
+Rows: 125 (done 32, partial 24, planned 35, open 2, n/a 32).
 
 ## 2. The rows
 
 | Row | Feature | Engines | Status | maya-qwen4moe | Test | CUDA | HIP | SYCL | OS | Tested on |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `ablation` | Refusal ablation: a direction projected out (--ablate, --ablate-default, --ablate-layer, --ablate-scale), per request (GEN ablate), INFO ablate / ablate_default; the server's ABLATE_FAMILIES | maya, ds4, mm3, ik2 | done | `--ablate`, `--ablate-default`, `--ablate-layer`, `--ablate-scale`, `key:ablate`, `key:ablate_default`, `gen:ablate` | `tests/qwen4moe/test_steer.cpp`, `tests/qwen4moe/gpu/test_steer_dev.cpp`, `serve/test_qwen4moe_models.py`, `tools/test_setup_ablate.py`, `tools/test_setup_qwen4moe.py` | q4_dev_ops::steer (gpu/q4k_elem.h q4k_steer): both writes of every layer, every path (token, verify windows, prompt chunks, --parallel rows) | the same kernels as CUDA (gpu/q4k_elem.h, built for HIP) | sycl/q4s_elem.cpp: the same projection | Linux and Windows (the SYCL backend on Windows 11) | 7 Dec 2026, the shipped direction file: Jupiter V100 32 GB (CUDA sm_70) UD-Q4_K_XL and UD-IQ1_S, Sun Radeon 8065S (HIP gfx1151) UD-IQ1_S, Uranus Arc B580 (SYCL, Windows 11) UD-IQ1_S - tools/ablate_fit.py eval (refusals 99-100% -> 1-2%, verdict ok), the loop check 0/5, and a request without ablate gives the same token ids as no direction file (drafting off on all three, MTP drafting too on Jupiter and Sun) |
+| `ablation` | Refusal ablation: a direction projected out (--ablate, --ablate-default, --ablate-layer, --ablate-scale), per request (GEN ablate), INFO ablate / ablate_default; the server's ABLATE_FAMILIES | maya, ds4, mm3, hy4, ik2 | done | `--ablate`, `--ablate-default`, `--ablate-layer`, `--ablate-scale`, `key:ablate`, `key:ablate_default`, `gen:ablate` | `tests/qwen4moe/test_steer.cpp`, `tests/qwen4moe/gpu/test_steer_dev.cpp`, `serve/test_qwen4moe_models.py`, `tools/test_setup_ablate.py`, `tools/test_setup_qwen4moe.py` | q4_dev_ops::steer (gpu/q4k_elem.h q4k_steer): both writes of every layer, every path (token, verify windows, prompt chunks, --parallel rows) | the same kernels as CUDA (gpu/q4k_elem.h, built for HIP) | sycl/q4s_elem.cpp: the same projection | Linux and Windows (the SYCL backend on Windows 11) | 7 Dec 2026, the shipped direction file: Jupiter V100 32 GB (CUDA sm_70) UD-Q4_K_XL and UD-IQ1_S, Sun Radeon 8065S (HIP gfx1151) UD-IQ1_S, Uranus Arc B580 (SYCL, Windows 11) UD-IQ1_S - tools/ablate_fit.py eval (refusals 99-100% -> 1-2%, verdict ok), the loop check 0/5, and a request without ablate gives the same token ids as no direction file (drafting off on all three, MTP drafting too on Jupiter and Sun) |
 | `amd-hip-setup` | The AMD setup with a ROCm older than 7 | - | planned: GPU backend (G12), 3A (AMD HIP: Linux and Windows) and 3B (maya.py: backends, the setup) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
 | `arena-mib` | INFO arena_mib: the RAM pinned for the GPU, for the server's low-RAM warning | maya | planned: GPU backend (G12), 3A (INFO arena_mib) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
 | `bench-lane` | Benchmarks of the CPU lane and the experts (--bench-lane, hy4 --bench-experts, --bench-tokens) | hy4, ling | planned: 3A (Checks and measurements: --bench-lane); the CPU lane's bench exists as its own program (tests/qwen4moe/bench_cpu_lane.cpp, built by cmake/qwen4moe.cmake, run by hand), not as the engines' switch | `file:tests/qwen4moe/bench_cpu_lane.cpp` | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
@@ -125,6 +125,7 @@ Rows: 124 (done 32, partial 23, planned 35, open 2, n/a 32).
 | `qwen4-tokenizer` | The tokenizer on the server's side: the qwen4 pre-tokenizer, the prompt memo (MAYA_PROMPT_MEMO) | ds4 | done | `file:serve/qwen4_tokenizer.py`, `code:serve/server.py:load_qwen4_tokenizer` | `serve/test_qwen4_tokenizer.py`, `serve/test_qwen4_tokenizer_load.py` | n/a (server side) | n/a (server side) | n/a (server side) | Linux: in CI (python job); Windows: not run for Qwen4 yet | Sun (CPU, x86-64) and CI (ubuntu-latest) |
 | `repeatable` | Repeatable greedy across requests and starts: lane parity (--lane-parity, --repeatable) | maya, ds4, ling | partial: --repeatable is accepted (q4_main.cpp says the CPU backend has one canonical path) and every CPU lane gives the same bits (tests/qwen4moe/test_cpu_lane.cpp, tests/qwen4moe/test_ref.cpp); lane parity between the CPU and the GPU lanes (--lane-parity) is GPU backend (G12), 3A | `--repeatable` | `tests/qwen4moe/test_cpu_lane.cpp`, `tests/qwen4moe/test_ref.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
 | `request-tuning-keys` | The per-request tuning keys calibration measures with (GEN pcie_frac spec_min_p spec_cum suffix_draft lookup_trust cpu_threads read_chunks miss_skip_w miss_skip_from spec spec_n_min) | maya, ds4, mm3, hy4, ik2, ling | partial: the drafting keys spec, spec_n_min, spec_min_p, spec_cum, suffix_draft and lookup_trust are read and checked (a bad value refused; test_draft.cpp); pcie_frac, cpu_threads, read_chunks, miss_skip_w and miss_skip_from are taken and ignored until calibration and the GPU tiers use them: 3A (GEN keys: the per-request tuning keys that calibration measures with) | `gen:spec`, `gen:spec_n_min`, `gen:spec_min_p`, `gen:spec_cum`, `gen:suffix_draft`, `gen:lookup_trust` | `tests/qwen4moe/test_draft.cpp` | CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6) | CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6) | CPU reference only: the SYCL backend drafts nothing yet (backend::draft, 4.7) | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9) |
+| `residency-admission` | Experimental listener-local model switching, bounded admission, independent resident-model batching and shared runtime startup/preflight | ds4, ik2, ling | partial: off by default; CPU/mock coverage only. Maintainer GPU parity, end-to-end swaps and repeated matched before/after hardware measurements remain required before enablement | `file:serve/residency.py`, `code:serve/server.py:build_runtime` | `serve/test_model_batch.py`, `serve/test_models.py`, `serve/test_server.py`, `serve/test_response_jobs.py` | not exercised in this standalone smoke test | not exercised in this standalone smoke test | not exercised in this standalone smoke test | Linux: offline CPU/mock tests; Windows: not run | isolated CPU/mock extraction only; not a hardware performance claim |
 | `restore-points` | Restore points inside a prompt and the restore positions the server sends (marks, tail, shared) | ds4, ling | done | `gen:marks`, `gen:tail`, `gen:shared` | `tests/qwen4moe/test_convo.cpp`, `tests/qwen4moe/test_serve.cpp`, `serve/test_qwen4moe_shared.py` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
 | `room-report` | A room report: where the memory goes (hy4 --room-report; INFO room_*) | hy4 | planned: GPU backend (G12), 3A (Windows: a room report, --room-report) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
 | `sampling` | Sampling per request: temperature, top_p, top_k, min_p, the repeat / frequency / presence penalties over penalty_last_n, seed | maya, ds4, mm3, hy4, ik2, ling | done | `gen:temperature`, `gen:top_p`, `gen:top_k`, `gen:min_p`, `gen:penalty_repeat`, `gen:penalty_freq`, `gen:penalty_present`, `gen:penalty_last_n`, `gen:seed` | `tests/qwen4moe/test_sampler.cpp`, `tests/qwen4moe/test_serve.cpp` | CPU sampler; the GPU sampler: 4.5 | CPU sampler; the GPU sampler: 4.5 | CPU sampler; the GPU sampler: 4.5 / 4.7 | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9) |
@@ -160,9 +161,9 @@ Rows: 124 (done 32, partial 23, planned 35, open 2, n/a 32).
 
 Refusal ablation: a direction projected out (--ablate, --ablate-default, --ablate-layer, --ablate-scale), per request (GEN ablate), INFO ablate / ablate_default; the server's ABLATE_FAMILIES - the direction file: Qwen4-35B-A3B-refusal-direction.gguf (tools/qwen4/download.json "ablate"; fitted on UD-Q4_K_XL at layer 26, maya.ablate.scale 1.75)
 
-- Flags: `--ablate` (maya, ds4, mm3, ik2), `--ablate-default` (maya, ds4, mm3, ik2), `--ablate-layer` (maya, ds4, mm3, ik2), `--ablate-scale` (maya, ds4, mm3, ik2)
-- INFO / STAT keys: `ablate` (maya, ds4, mm3, ik2), `ablate_default` (maya, ds4, mm3, ik2)
-- GEN keys: `ablate` (maya, ds4, mm3, ik2)
+- Flags: `--ablate` (maya, ds4, mm3, hy4, ik2), `--ablate-default` (maya, ds4, mm3, hy4, ik2), `--ablate-layer` (maya, ds4, mm3, hy4, ik2), `--ablate-scale` (maya, ds4, mm3, hy4, ik2)
+- INFO / STAT keys: `ablate` (maya, ds4, mm3, hy4, ik2), `ablate_default` (maya, ds4, mm3, hy4, ik2)
+- GEN keys: `ablate` (maya, ds4, mm3, hy4, ik2)
 - docs/SETTINGS.md: 8 rows: `--ablate`, `--ablate, args`, `--ablate-default`, `--ablate-layer`, `--ablate-layer, --ablate`, `--ablate-scale`, `--ablate-scale, --ablate`, `ablate`
 - Branches: 4 in `serve/models.py:ablate_args`, `serve/models.py:ablate_choice`
 
@@ -544,7 +545,7 @@ Layer split across GPUs (--layer-split auto\|<first layers>), a split search, P2
 
 - Flags: `--layer-split` (maya, ds4, mm3, hy4, ling), `--split-device` (maya)
 - docs/SETTINGS.md: 7 rows: `--layer-split`, `MAYA_GLM_P2P`, `MAYA_GLM_PARALLEL_LOAD`, `MAYA_GLM_SPLIT`, `MAYA_GLM_SPLIT_CARDS`, `MAYA_LINK_PICK`, `MAYA_Q4_GPU_PEER`
-- Branches: 8 in `serve/server.py:engine_args`, `serve/server.py:main`
+- Branches: 2 in `serve/server.py:engine_args`
 
 ### ling-ab
 
@@ -761,7 +762,7 @@ A large per-token table read lazily from the SSD / mmap with a row cache and rea
 
 - Flags: `--ple-gguf` (maya), `--ple-inflight` (maya), `--ple-io` (maya), `--ple-row-cache` (maya)
 - INFO / STAT keys: `eg_cache_cap` (ds4), `eg_cache_row_bytes` (ds4), `eg_cache_rows` (ds4), `eg_lookup_hits` (ds4), `eg_lookup_reads` (ds4), `eg_lookup_rows` (ds4), `eg_prefetch_hits` (ds4), `eg_prefetch_io_ms` (ds4), `eg_prefetch_reads` (ds4), `eg_prefetch_rows` (ds4), `eg_prefetch_wait_ms` (ds4), `engram_layers` (ds4), `engram_lookups` (ds4), `engram_ms` (ds4, hy4)
-- docs/SETTINGS.md: 11 rows: `DS4_EG_ZONE_KB`, `DS4_ENGRAM_PREFETCH`, `DS4_ENGRAM_PREFETCH_CHUNKS`, `DS4_ENGRAM_RAM`, `HY4_EG_ASYNC`, `HY4_EG_POPULATE`, `HY4_EG_RANDOM`, `HY4_EG_WILLNEED`, `HY4_ENGRAM_EPS`, `HY4_ENGRAM_SCALES`, `MAYA_DS4_EG_RANDOM`
+- docs/SETTINGS.md: 13 rows: `DS4_EG_ZONE_KB`, `DS4_ENGRAM_PREFETCH`, `DS4_ENGRAM_PREFETCH_CHUNKS`, `DS4_ENGRAM_RAM`, `HY4_EG_ASYNC`, `HY4_EG_POPULATE`, `HY4_EG_RANDOM`, `HY4_EG_WILLNEED`, `HY4_ENGRAM_EPS`, `HY4_ENGRAM_LRU_MB`, `HY4_ENGRAM_ODIRECT`, `HY4_ENGRAM_SCALES`, `MAYA_DS4_EG_RANDOM`
 
 ### prefill-chunk
 
@@ -818,6 +819,13 @@ The per-request tuning keys calibration measures with (GEN pcie_frac spec_min_p 
 - GEN keys: `cpu_threads` (maya), `lookup_trust` (ds4, mm3), `miss_skip_from` (maya), `miss_skip_w` (maya), `pcie_frac` (maya), `read_chunks` (maya), `spec` (maya, ds4, mm3, hy4, ik2, ling), `spec_cum` (maya, ds4, ling), `spec_min_p` (maya, ds4, mm3, hy4), `spec_n_min` (maya), `suffix_draft` (ds4, mm3, ling)
 - docs/SETTINGS.md: 1 row: `MAYA_GLM_READ_CHUNKS`
 
+### residency-admission
+
+Experimental listener-local model switching, bounded admission, independent resident-model batching and shared runtime startup/preflight
+
+- docs/SETTINGS.md: 7 rows: `MAYA_DRAIN_S`, `MAYA_HOLD_MAX`, `MAYA_HOLD_S`, `MAYA_MODEL_BATCH`, `MAYA_MODEL_BATCH_MAX`, `MAYA_MODEL_BATCH_WAIT_S`, `MAYA_MODEL_SWITCHING`
+- Branches: 7 in `serve/server.py:build_runtime`, `serve/server.py:engine_spawn_from_config`, `serve/server.py:prepare_runtime`
+
 ### restore-points
 
 Restore points inside a prompt and the restore positions the server sends (marks, tail, shared) - GEN marks= / tail= / shared= are parsed (q4_serve.cpp) and planned into restore points (q4_convo.cpp); the server derives them with qwen4moe_chat.Turns (serve/test_qwen4moe_shared.py)
@@ -868,13 +876,13 @@ The server's timing of an engine: a stalled engine, QUIT's wait, WRAP's, fair sl
 
 serve/server.py per family: the hot file of hy4, the --ctx rewrite of ling, child_env's measured files
 
-- Branches: 9 in `serve/server.py:<masked>Engine.__init__`, `serve/server.py:<masked>Engine.set_context`, `serve/server.py:Service._save_context`, `serve/server.py:Service.metrics`, `serve/server.py:child_env`, `serve/server.py:hy4_hot_file`
+- Branches: 9 in `serve/server.py:<masked>Engine._initialize`, `serve/server.py:<masked>Engine.set_context`, `serve/server.py:Service._save_context`, `serve/server.py:Service.metrics`, `serve/server.py:child_env`, `serve/server.py:hy4_hot_file`
 
 ### server-own
 
 The server's own settings, the same for every engine: HTTP, the web UI, model management, sensors
 
-- docs/SETTINGS.md: 6 rows: `MAYA_CPU_SENSOR_ROOT`, `MAYA_HTTP_BACKLOG, MAYA_MAX_BODY_MIB`, `MAYA_IDLE_UNLOAD_S`, `MAYA_MODEL_MANAGEMENT`, `MAYA_NO_OPEN`, `MAYA_WEB_UI`
+- docs/SETTINGS.md: 7 rows: `MAYA_CPU_SENSOR_ROOT`, `MAYA_HTTP_BACKLOG, MAYA_MAX_BODY_MIB`, `MAYA_IDLE_UNLOAD_S`, `MAYA_MODEL_MANAGEMENT`, `MAYA_MONITOR_PROMPTS`, `MAYA_NO_OPEN`, `MAYA_WEB_UI`
 
 ### spec-follow
 
@@ -1011,10 +1019,10 @@ Windows: the pinned and commit caps reported (INFO gpu_commit_capped_gb, pagefil
 
 | Flag | Engines | Row |
 | --- | --- | --- |
-| `--ablate` | maya, ds4, mm3, ik2 | ablation |
-| `--ablate-default` | maya, ds4, mm3, ik2 | ablation |
-| `--ablate-layer` | maya, ds4, mm3, ik2 | ablation |
-| `--ablate-scale` | maya, ds4, mm3, ik2 | ablation |
+| `--ablate` | maya, ds4, mm3, hy4, ik2 | ablation |
+| `--ablate-default` | maya, ds4, mm3, hy4, ik2 | ablation |
+| `--ablate-layer` | maya, ds4, mm3, hy4, ik2 | ablation |
+| `--ablate-scale` | maya, ds4, mm3, hy4, ik2 | ablation |
 | `--adapt-every` | maya | expert-hot-cache |
 | `--adapt-swaps` | maya | expert-hot-cache |
 | `--auto-sort-gpus` | ling | gpu-auto-sort |
@@ -1288,8 +1296,8 @@ A key's kind: INFO or STAT (a line that starts with the word), fragment (a piece
 
 | Key | Engines (kind) | Row |
 | --- | --- | --- |
-| `ablate` | maya (INFO), ds4 (INFO), mm3 (INFO), ik2 (INFO) | ablation |
-| `ablate_default` | maya (INFO), ds4 (INFO), mm3 (INFO), ik2 (INFO) | ablation |
+| `ablate` | maya (INFO), ds4 (INFO), mm3 (INFO), hy4 (INFO), ik2 (INFO) | ablation |
+| `ablate_default` | maya (INFO), ds4 (INFO), mm3 (INFO), hy4 (INFO), ik2 (INFO) | ablation |
 | `active` | maya (STAT), ds4 (fragment), mm3 (STAT), ik2 (STAT) | parallel |
 | `ahead_hit` | ds4 (fragment) | expert-tier-stats |
 | `ahead_pf` | ds4 (fragment) | expert-tier-stats |
@@ -1437,7 +1445,7 @@ Keys whose name the engine fills in at run time (checked by hand; the rows of th
 
 | GEN key | Engines | Row |
 | --- | --- | --- |
-| `ablate` | maya, ds4, mm3, ik2 | ablation |
+| `ablate` | maya, ds4, mm3, hy4, ik2 | ablation |
 | `cold` | ds4 | check-modes |
 | `cpu_threads` | maya | request-tuning-keys |
 | `cvec` | maya | control-vectors |
@@ -1719,8 +1727,16 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_WATCHDOG_S` | shared | watchdog |
 | `MAYA_DS4_WATCHDOG_S` | ds4 | watchdog |
 | `MAYA_HTTP_BACKLOG, MAYA_MAX_BODY_MIB` | shared | server-own |
+| `MAYA_MONITOR_PROMPTS` | shared | server-own |
 | `MAYA_ENGINE_QUIT_S` | shared | server-engine-timing |
 | `MAYA_ENGINE_WRAP_S` | shared | server-engine-timing |
+| `MAYA_MODEL_SWITCHING` | shared | residency-admission |
+| `MAYA_MODEL_BATCH` | shared | residency-admission |
+| `MAYA_MODEL_BATCH_MAX` | shared | residency-admission |
+| `MAYA_MODEL_BATCH_WAIT_S` | shared | residency-admission |
+| `MAYA_HOLD_S` | shared | residency-admission |
+| `MAYA_HOLD_MAX` | shared | residency-admission |
+| `MAYA_DRAIN_S` | shared | residency-admission |
 | `MAYA_FAIR_SLICE_S` | shared | server-engine-timing |
 | `MAYA_START_TIMEOUT_S` | shared | server-engine-timing |
 | `MAYA_LATE_CLOSE` | shared | thinking-soft |
@@ -2479,6 +2495,8 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `HY4_TP_SKIP_SUM, HY4_TP_SKIP_COPY` | hy4 | hy4-internals |
 | `HY4_ENGRAM_EPS` | hy4 | ple-table |
 | `HY4_ENGRAM_SCALES` | hy4 | ple-table |
+| `HY4_ENGRAM_ODIRECT` | hy4 | ple-table |
+| `HY4_ENGRAM_LRU_MB` | hy4 | ple-table |
 | `HY4_EG_POPULATE` | hy4 | ple-table |
 | `HY4_DRAFT_HEAD` | hy4 | other-drafters |
 | `HY4_GEMV_OLD, HY4_GROUP_SERIAL, HY4_TOP1_ONE, HY4_HC_ONE, HY4_ROUTER_WARP, HY4_TP_SUM_EACH, HY4_TP_HAND0, HY4_TP_HAND_INLINE, HY4_MTP_EAGER, HY4_EG_SERIAL, HY4_ATTN_OLD, HY4_HC_ROWS` | hy4 | hy4-internals |
@@ -2901,9 +2919,10 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `main` | `config_family(prev) == "hy4" [family]` | hy4 | launcher-setup |
 | `maya.py` | `main` | `config_family(prev) == "hy4" [family]` | hy4 | launcher-setup |
 | `serve/server.py` | `hy4_hot_file` | `pack.name == "maya-hy4" [program]` | hy4 | server-family |
-| `serve/server.py` | `<masked>Engine.__init__` | `Path(str(exe)).stem.lower() == "maya-hy4" [program]` | hy4 | server-family |
+| `serve/server.py` | `<masked>Engine._initialize` | `Path(str(exe)).stem.lower() == "maya-hy4" [program]` | hy4 | server-family |
 | `serve/server.py` | `<masked>Engine.set_context` | `"--ctx" in args[:-1] and Path(str(exe)).name.startswith("maya-ling") [program]` | ling | server-family |
 | `serve/server.py` | `vision_plan` | `models.family(cfg) != "ik2" [family]` | ik2 | vision |
+| `serve/server.py` | `engine_spawn_from_config` | `models.family(cfg) == 'qwen4moe' [family]` | qwen4moe | residency-admission |
 | `serve/server.py` | `engine_args` | `len(gl) > 1 and models.family(cfg) in ("qwen4moe", "nemochonk") and cfg.get("backend") not in ("metal", "intel") [family]` | qwen4moe | layer-split |
 | `serve/server.py` | `engine_args` | `len(gl) > 1 and "--layer-split" not in args and models.family(cfg) not in ("ik2", "ling") [family]` | ik2, ling | layer-split |
 | `serve/server.py` | `child_env` | `models.family(cfg) == "glm" [family]` | maya | server-family |
@@ -2915,20 +2934,20 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `serve/server.py` | `Service.metrics` | `engine.get("engine_kind") == "nemochonk" [engine_kind]` | - | server-family |
 | `serve/server.py` | `Service._qwen4moe_guard` | `info.get("engine_kind") == "qwen4moe" [engine_kind]` | qwen4moe | server-apis |
 | `serve/server.py` | `ds4_one_gpu_switch_note` | `models.family(cfg) != "deepseek" or cfg.get("backend") != "hip" or len(gpu_list(cfg)) > 1 [family]` | ds4 | mixed-vendors |
-| `serve/server.py` | `main` | `len(gpu_list(cfg)) > 1 and models.family(cfg) != "ik2" [family]` | ik2 | layer-split |
-| `serve/server.py` | `main` | `models.family(cfg) == "ik2" [family]` | ik2 | layer-split |
-| `serve/server.py` | `main` | `models.family(cfg) == "ling" [family]` | ling | layer-split |
-| `serve/server.py` | `main` | `models.family(cfg) == "ling" and target_p.is_file() [family]` | ling | layer-split |
-| `serve/server.py` | `main` | `models.family(cfg) in ("qwen4moe", "nemochonk") [family]` | qwen4moe | layer-split |
-| `serve/server.py` | `main` | `models.family(cfg) == "deepseek" [family]` | ds4 | layer-split |
+| `serve/server.py` | `prepare_runtime` | `models.family(cfg) == "ling" [family]` | ling | residency-admission |
+| `serve/server.py` | `prepare_runtime` | `models.family(cfg) == "ling" and target_p.is_file() [family]` | ling | residency-admission |
+| `serve/server.py` | `prepare_runtime` | `models.family(cfg) in ("qwen4moe", "nemochonk") [family]` | qwen4moe | residency-admission |
+| `serve/server.py` | `prepare_runtime` | `models.family(cfg) == "deepseek" [family]` | ds4 | residency-admission |
+| `serve/server.py` | `build_runtime` | `len(gpu_list(cfg)) > 1 and models.family(cfg) != "ik2" [family]` | ik2 | residency-admission |
+| `serve/server.py` | `build_runtime` | `models.family(cfg) == "ik2" [family]` | ik2 | residency-admission |
 | `serve/models.py` | `pack_of` | `family(cfg) in ("ling", "qwen4moe", "nemochonk") [family]` | ling, qwen4moe | models-family |
 | `serve/models.py` | `pack_of` | `not p and family(cfg) in ("ik2", "ling", "qwen4moe", "nemochonk") and own_gguf and cfg.get("tokenizer") [family]` | ik2, ling, qwen4moe | models-family |
 | `serve/models.py` | `trained_context_of` | `family(cfg) in ("ling", "qwen4moe", "nemochonk") and any(f in args[:-1] for f in ("--gguf", "--model", "-m")) [family]` | ling, qwen4moe | models-family |
 | `serve/models.py` | `context_range` | `CONTEXT_TESTED.get(engine_kind, CONTEXT_TESTED_DEFAULT) [lookup]` | - | models-family |
-| `serve/models.py` | `ablate_choice` | `fam not in ABLATE_FAMILIES or (fam == "glm" and cfg.get("backend") == "metal") or ( fam == "qwen4moe" and (cfg.get("backend") or "cuda") not in QWEN4MOE_ABLATE_BACKENDS) [family]` | ds4, ik2, maya, mm3, qwen4moe | ablation |
+| `serve/models.py` | `ablate_choice` | `fam not in ABLATE_FAMILIES or (fam == "glm" and cfg.get("backend") == "metal") or ( fam == "qwen4moe" and (cfg.get("backend") or "cuda") not in QWEN4MOE_ABLATE_BACKENDS) [family]` | ds4, hy4, ik2, maya, mm3, qwen4moe | ablation |
 | `serve/models.py` | `ablate_choice` | `fam == "qwen4moe" [family]` | qwen4moe | ablation |
 | `serve/models.py` | `ablate_choice` | `fam == "minimax" and (_int(flag(cfg.get("args") or [], "--tp"), 0) or 0) > 0 [family]` | mm3 | ablation |
-| `serve/models.py` | `ablate_args` | `p is None or family(cfg) not in ABLATE_FAMILIES or (family(cfg) == "glm" and cfg.get("backend") == "metal") or ( family(cfg) == "qwen4moe" and (cfg.get("backend") or "cuda") not in QWEN4MOE_ABLATE_... [family]` | ds4, ik2, maya, mm3, qwen4moe | ablation |
+| `serve/models.py` | `ablate_args` | `p is None or family(cfg) not in ABLATE_FAMILIES or (family(cfg) == "glm" and cfg.get("backend") == "metal") or ( family(cfg) == "qwen4moe" and (cfg.get("backend") or "cuda") not in QWEN4MOE_ABLATE_... [family]` | ds4, hy4, ik2, maya, mm3, qwen4moe | ablation |
 | `serve/models.py` | `_choices` | `family(cfg) == "minimax" [family]` | mm3 | models-family |
 | `serve/models.py` | `_choices` | `family(cfg) == "deepseek" [family]` | ds4 | models-family |
 | `serve/models.py` | `_choices` | `family(cfg) == "hy4" [family]` | hy4 | models-family |

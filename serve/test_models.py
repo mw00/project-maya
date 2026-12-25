@@ -1565,6 +1565,18 @@ class Page(Served):
         s, b = self.req("POST", "/api/models/switch", {"file": self.other.name})
         self.assertEqual(s, 400)                                              # (already starting again)
 
+    def test_switch_in_place(self):
+        self.svc.enable_residency(mock.Mock(engine='mock', script=['</think>hello'], idle_unload=None,
+                                             gpu=None, tokenizer='missing', fit_max_tokens=False))
+        os.environ['MAYA_RESTART_ON_UPDATE'] = '1'
+        with mock.patch.object(SV.os, '_exit') as ex:
+            status, out = self.req('POST', '/api/models/switch', {'file': self.other.name})
+            self.assertEqual((status, out['to'], out['restarts']), (202, self.other.name, False))
+            self.assertEqual(self.svc.residency.wait(), self.other.name)
+            self.assertFalse((self.d / M.SWITCH_FILE).exists())
+            ex.assert_not_called()
+        self.assertEqual(self.req('POST','/api/models/switch',{'file':self.other.name})[0],400)                                              # (already starting again)
+
     def test_switch_writes_the_models_own_defaults(self):
         """A switch to a config without its model's sampling and level (an older setup's), or with another model's,
         writes the model's own into it (the setup's MODEL_DEFAULTS), the config before kept beside it."""
@@ -1936,6 +1948,27 @@ class DeletePage(Served):
         s, b = self.req("GET", "/api/models")
         self.assertEqual((b["deleted"]["deleted"], [m["file"] for m in b["models"]]), (self.cfg.name, [self.other.name]))
 
+    def test_the_running_one_after_a_switch_in_place(self):
+        os.environ["MAYA_RESTART_ON_UPDATE"] = "1"
+        self.svc.enable_residency(mock.Mock(engine='mock', script=['</think>hello'], idle_unload=None,
+                                             gpu=None, tokenizer='missing', fit_max_tokens=False))
+        with mock.patch.object(Service, "_restart_into") as restart:
+            s, b = self.req("POST", "/api/models/delete", {"file": self.cfg.name, "dry_run": True})
+            self.assertEqual((s, b["running"]), (200, True))
+            s, b = self.req("POST", "/api/models/delete", {"file": self.cfg.name})       # (no model to switch to)
+            self.assertEqual(s, 400)
+            s, b = self.req("POST", "/api/models/delete", {"file": self.cfg.name, "then": self.cfg.name})
+            self.assertEqual(s, 400)                                                     # (not itself)
+            self.assertFalse((self.d / M.DELETE_FILE).exists())
+            s, b = self.req("POST", "/api/models/delete", {"file": self.cfg.name, "then": self.other.name})
+        self.assertEqual((s, b["deleting"], b["to"]), (202, self.cfg.name, self.other.name))
+        restart.assert_not_called()
+        self.assertEqual(self.svc.residency.wait(), self.other.name)
+        self.assertFalse(self.cfg.exists() or (self.d / M.DELETE_FILE).exists())
+        self.assertEqual((self.svc.deleted["deleted"], self.svc.deleted["model"]), (self.cfg.name, "glm-5.3-flash"))
+        s, b = self.req("GET", "/api/models")
+        self.assertEqual((b["deleted"]["deleted"], [m["file"] for m in b["models"]]), (self.cfg.name, [self.other.name]))
+
     def test_a_switch_that_did_not_happen_deletes_nothing(self):
         note = {"config": str(self.cfg.resolve()), "files": True, "time": time.time()}
         (self.d / M.DELETE_FILE).write_text(json.dumps(note))
@@ -2128,3 +2161,255 @@ class Ablate(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CurrentConfig(unittest.TestCase):
+    def test_last_success_survives_interrupted_commit(self):
+        with tempfile.TemporaryDirectory() as d:
+            default, other = (Path(d) / f'maya-{k}.json' for k in ('a','b'))
+            for p in (default, other):
+                p.write_text('{"exe":"engine"}')
+            self.assertTrue(hasattr(M, 'remember_config'))
+            M.remember_config(other)
+            with mock.patch('os.replace', side_effect=OSError), self.assertRaises(OSError):
+                M.remember_config(default)
+            self.assertEqual(M.current_config(default), other)
+            other.unlink()
+            self.assertEqual(M.current_config(default), default)
+
+
+class LiveSwap(Served):
+    def test_concurrent_named_inference_survives_slow_drain(self):
+        import concurrent.futures
+        import threading
+
+        self.svc.model_management = True
+        self.svc.enable_residency(mock.Mock(engine='mock', script=['hello'], idle_unload=None,
+                                             gpu=None, tokenizer='missing', fit_max_tokens=False))
+        g = self.svc.residency
+        g.timeout = .15
+        payload = {'model': self.other.stem, 'messages': [{'role': 'user', 'content': 'hello'}]}
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            with g.admit(threading.Event()):
+                requests = [pool.submit(self.req, 'POST', '/v1/chat/completions', payload) for _ in range(2)]
+                with g.cv:
+                    self.assertTrue(g.cv.wait_for(lambda: len(g.queue) == 2, 1))
+                time.sleep(g.timeout * 2)
+                self.assertFalse(any(f.done() for f in requests))
+                live = self.req("GET", "/metrics")[1]
+                self.assertEqual(live["swap"]["phase"], "draining")
+                queued = live["queued"]
+                self.assertEqual([r["model"] for r in queued], [M.read(self.other)["model_name"]] * 2)
+                self.assertEqual(len({r["id"] for r in queued}), 2)
+                self.assertTrue(all(r["switch_s"] == r["load_s"] == 0 for r in queued),
+                                "waiting for prior inference to drain is not loading")
+            for f in requests:
+                status, result = f.result(timeout=3)
+                self.assertEqual(status, 200, result)
+                self.assertEqual(result['model'], M.read(self.other)['model_name'])
+        self.assertEqual(g.queue, [])
+        rows = self.req("GET", "/metrics")[1]["requests"]
+        self.assertEqual({r["id"] for r in rows}, {r["id"] for r in queued})
+        self.assertGreater(g.switch_total, 0)
+        for row in rows:
+            self.assertAlmostEqual(row["switch_s"], g.switch_total, delta=.002)
+            self.assertEqual(row["load_s"], 0)
+
+    def test_prompt_ids_use_new_tokenizer_after_warm_switch(self):
+        from serve.test_prompt_memo import service, ids_both
+
+        old, fresh = service('glm'), service('minimax')
+        for field in ('tok', 'template', 'literals'):
+            setattr(self.svc, field, getattr(old, field))
+        messages = [{'role': 'user', 'content': 'Say hello.'}]
+        with mock.patch.dict(os.environ, {'MAYA_PROMPT_MEMO': '1'}):
+            self.svc.render_ids(messages, None, {})
+            self.assertTrue(self.svc._prompt_memo.usable())
+            self.svc.model_management = True
+            self.svc.enable_residency(SV.argparse.Namespace(engine='mock', gpu=None, fit_max_tokens=False,
+                                                           idle_unload=None, script=None))
+            with mock.patch.object(SV, 'build_runtime', return_value=fresh):
+                status, out = self.req('POST', '/models/load', {'model': self.other.stem})
+            self.assertEqual(status, 200, out)
+            full, memo = ids_both(self.svc, messages, None)
+            self.assertEqual(memo, full)
+
+    def test_listener_and_pointer(self):
+        import threading
+        self.svc.model_management = True
+        self.assertTrue(hasattr(self.svc, 'enable_residency'))
+        self.svc.enable_residency(mock.Mock(engine='mock', script=['</think>hello'], idle_unload=None,
+                                             gpu=None, tokenizer='missing', fit_max_tokens=False))
+        self.assertEqual({row['id'] for row in self.req('GET','/v1/models')[1]['data']},
+                         {self.other.stem, self.cfg.stem, self.svc.model})
+        sock = self.httpd.socket.fileno()
+        with mock.patch.object(SV.os, '_exit') as ex:
+            status, out = self.req('POST','/models/load',{'model':self.other.stem})
+            self.assertEqual(status, 200, out)
+            self.assertEqual(M.current_config(self.cfg), self.other)
+            self.assertEqual(self.httpd.socket.fileno(), sock)
+            self.assertEqual(self.req('POST','/v1/chat/completions',{'model':self.cfg.stem,
+                'messages':[{'role':'user','content':'hello'}]})[0], 200)
+            self.assertEqual(self.svc.config_path, str(self.cfg))
+            ex.assert_not_called()
+
+
+    def test_http_hold_limits_and_failed_worker(self):
+        import threading
+        self.svc.model_management = True
+        self.svc.enable_residency(mock.Mock(engine='mock', script=['</think>hello'], idle_unload=None,
+                                             gpu=None, tokenizer='missing', fit_max_tokens=False))
+        g = self.svc.residency
+        release = threading.Event()
+        self.addCleanup(release.set)
+        def fail(name):
+            release.wait(5)
+            raise RuntimeError('engine refused')
+        g.swap = fail
+        g.load(self.other.name)
+        g.timeout = .05
+        def refused(reason):
+            request = urllib.request.Request(self.base+'/v1/chat/completions', data=json.dumps({
+                'messages':[{'role':'user','content':'hello'}]}).encode())
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                urllib.request.urlopen(request, timeout=2)
+            with err.exception as result:
+                self.assertEqual((result.code,result.headers['Retry-After']), (503,'30'))
+                self.assertIn(reason, result.read().decode())
+        refused('deadline')
+        g.limit = 0
+        refused('full')
+        g.limit = 2
+        release.set()
+        with g.cv:
+            self.assertTrue(g.cv.wait_for(lambda: g.state=='failed', 2))
+        refused('engine refused')
+        self.assertEqual(M.current_config(self.cfg), self.cfg)
+
+    def test_bad_preflight_does_not_disable_the_running_engine(self):
+        self.svc.model_management = True
+        self.svc.enable_residency(mock.Mock(engine='maya', script=['</think>hello'], idle_unload=None,
+                                             gpu=None, tokenizer='missing', fit_max_tokens=False))
+        status, _ = self.req('POST','/models/load',{'model':self.other.stem})
+        self.assertEqual(status, 400)
+        self.assertEqual(self.svc.residency.state, 'ready')
+        self.assertEqual(self.svc.config_path, str(self.cfg))
+
+
+    def test_idle_return_and_explicit_load_share_one_worker(self):
+        import threading
+        self.svc.model_management = True
+        self.svc.enable_residency(mock.Mock(engine='mock', script=['</think>hello'], idle_unload=None,
+                                             gpu=None, tokenizer='missing', fit_max_tokens=False))
+        engine = self.svc.engine
+        running = True
+
+        def close():
+            nonlocal running
+            running = False
+
+        def restart():
+            nonlocal running
+            running = True
+
+        engine.close = mock.Mock(side_effect=close)
+        engine.restart = mock.Mock(side_effect=restart)
+        engine.alive = lambda: running
+        g = self.svc.residency
+        with g.admit(threading.Event()):
+            self.assertEqual(self.svc.unload(), 'busy')
+        self.assertEqual(self.req('POST','/models/unload',{'model': self.cfg.stem})[0],200)
+        self.assertTrue(self.svc.unloaded)
+        self.assertEqual(g.state, 'unloaded')
+        self.assertEqual(self.req('POST','/models/load',{'model': self.cfg.stem})[0],200)
+        self.assertEqual(g.state, 'ready')
+        engine.close.assert_called_once()
+        engine.restart.assert_called_once()
+        self.assertTrue(engine.alive())
+        self.assertFalse(self.svc.unloaded)
+        self.assertIs(self.svc.engine, engine)
+
+
+    def test_exact_config_id_beats_newer_model_name_alias(self):
+        from serve.model_api import find_config
+        cfg = M.read(self.other)
+        cfg['model_name'] = self.cfg.stem
+        self.other.write_text(json.dumps(cfg))
+        os.utime(self.cfg, (1, 1))
+        os.utime(self.other, (2, 2))
+        self.assertEqual(find_config(self.d, self.cfg.stem), self.cfg)
+
+
+    def test_management_off_keeps_inference_on_current_model(self):
+        self.svc.model_management = False
+        self.svc.enable_residency(mock.Mock(engine='mock', script=['</think>hello'], idle_unload=None,
+                                             gpu=None, tokenizer='missing', fit_max_tokens=False))
+        code, reply = self.req('POST', '/v1/chat/completions', {'model': self.other.stem,
+                              'messages': [{'role': 'user', 'content': 'hello'}]})
+        self.assertEqual(code, 200, reply)
+        self.assertEqual(self.svc.config_path, str(self.cfg))
+        self.assertEqual(self.req('POST', '/models/load', {'model': self.other.stem})[0], 404)
+
+
+    def test_installed_catalog_has_parity_metadata_and_noncolliding_legacy_alias(self):
+        self.svc.model_management = True
+        self.svc.enable_residency(mock.Mock(engine='mock', script=['</think>hello'], idle_unload=None,
+                                             gpu=None, tokenizer='missing', fit_max_tokens=False))
+        (self.d / 'maya-unprepared.json').write_text('{}')
+        external = self.req('GET', '/v1/models')[1]['data']
+        self.assertEqual(self.req('GET', '/models')[1]['data'], external)
+        rows = {row['id']: row for row in external}
+        self.assertEqual(set(rows), {self.cfg.stem, self.other.stem, self.svc.model})
+        row = rows[self.other.stem]
+        self.assertEqual(row['context_length'], 65536)
+        self.assertEqual(row['architecture']['input_modalities'], ['text'])
+        self.assertEqual(row['status']['value'], 'unloaded')
+        self.assertEqual(rows[self.cfg.stem]['context_length'], self.svc.engine.max_context)
+        self.assertEqual(rows[self.svc.model]['status']['value'], 'loaded')
+        with urllib.request.urlopen(self.base + '/models/sse', timeout=2) as res:
+            self.assertEqual(json.loads(res.readline().removeprefix(b'data: '))['data'], external)
+
+
+    def test_advertised_live_alias_does_not_route_to_short_alias(self):
+        self.svc.model_management = True
+        self.svc.enable_residency(mock.Mock(engine='mock', script=['</think>hello'], idle_unload=None,
+                                             gpu=None, tokenizer='missing', fit_max_tokens=False))
+        self.svc.model = self.other.stem.removeprefix('maya-')
+        code, reply = self.req('POST', '/v1/chat/completions', {'model': self.svc.model,
+                              'messages': [{'role': 'user', 'content': 'hello'}]})
+        self.assertEqual(code, 200, reply)
+        self.assertEqual(self.svc.config_path, str(self.cfg))
+
+    def test_dashboard_swap_progress_and_request_model_history(self):
+        import threading
+        self.svc.model_management = True
+        self.svc.enable_residency(mock.Mock(engine='mock', script=['</think>hello'], idle_unload=None,
+                                             gpu=None, tokenizer='missing', fit_max_tokens=False))
+        gate = self.svc.residency
+        release = threading.Event()
+        original = self.svc.model
+        swap = gate.swap
+
+        def delayed(target):
+            if not release.wait(5):
+                raise RuntimeError('test did not release switch')
+            return swap(target)
+
+        gate.swap = delayed
+        req = {'messages': [{'role': 'user', 'content': 'hello'}]}
+        self.assertEqual(self.req('POST', '/v1/chat/completions', req)[0], 200)
+        try:
+            self.assertTrue(self.req('GET', '/api/models')[1]['can_switch_in_place'])
+            code, out = self.req('POST', '/api/models/switch', {'file': self.other.name})
+            self.assertEqual((code, out['switching']), (202, True))
+            snap = self.req('GET', '/api/models')[1]
+            self.assertEqual((snap['swap']['state'], snap['swap']['target'], snap['running']),
+                             ('loading', self.other.name, self.cfg.name))
+        finally:
+            release.set()
+        self.assertEqual(gate.wait(), self.other.name)
+        snap = self.req('GET', '/api/models')[1]
+        self.assertEqual((snap['swap']['state'], snap['running']), ('ready', self.other.name))
+        self.assertEqual(self.req('POST', '/v1/chat/completions', req)[0], 200)
+        recent = self.req('GET', '/metrics')[1]['requests']
+        self.assertEqual([x['model'] for x in recent[:2]], [self.svc.model, original])

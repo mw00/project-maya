@@ -44,7 +44,7 @@ class BackgroundJobs:
         job["next"] += 1
         self._cv.notify_all()
 
-    def submit(self, owner, initial, inputs, work):
+    def submit(self, owner, initial, inputs, work, *, release=None):
         size = len(json.dumps({"response": initial, "input": inputs}, ensure_ascii=False).encode())
         if size > self.limits["JOB_INPUT_BYTES"]:
             raise JobError(413, "background request exceeds the input snapshot limit")
@@ -57,7 +57,7 @@ class BackgroundJobs:
             owned = sum(k[0] == owner and not j["done"] for k, j in self._jobs.items())
             if active >= self.limits["JOB_ENTRIES"] or owned >= self.limits["JOB_OWNER_ENTRIES"]:
                 raise JobError(429, "background queue is at capacity")
-            job = {"owner": owner, "response": copy.deepcopy(initial), "input": inputs, "work": work,
+            job = {"owner": owner, "response": copy.deepcopy(initial), "input": inputs, "work": work, "release": release,
                    "events": deque(), "bytes": 0, "next": 0, "cancel": threading.Event(),
                    "cancel_requested": False, "done": False, "ended": None,
                    "deadline": time.monotonic() + self.limits["JOB_TIMEOUT_S"]}
@@ -125,6 +125,10 @@ class BackgroundJobs:
         except ValueError:
             pass
         self._metrics[response["status"]] += 1
+        # Runs for completed workers as well as jobs cancelled/expired while queued.
+        release = job.pop("release", None)
+        if release is not None:
+            release()
         self._cv.notify_all()
 
     def _run(self):

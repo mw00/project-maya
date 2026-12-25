@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from serve import runtime_process
 
 PLAN_TIMEOUT_S = 180
 PLAN_SETTLE_S = 90   # (back on both GPUs: how long the NVIDIA card may take to free the front's memory)
@@ -323,13 +324,25 @@ def plan(exe: str, pack: str, env: dict, cwd: str | None) -> tuple[int, str]:
     return int(m.group(1)), m.group(2)
 
 
-def engine_class(base, wait_gpu_release):
+def engine_class(base, wait_gpu_release, track_spawned=None):
     """The server's engine class for a two-GPU config: `base` (StrataEngine) with the second engine beside it."""
 
     class MixedEngine(base):
         mixed_off = None   # why the two-GPU run stopped (then: the HIP GPU alone until Maya starts again)
 
         def __init__(self, exe, args, cwd=None, log=None, env=None, mixed=None):
+            self.part = None
+            try:
+                self._initialize_mixed(exe, args, cwd, log, env, mixed)
+            except BaseException:
+                try:
+                    runtime_process.abort(getattr(self, 'proc', None))
+                finally:
+                    runtime_process.abort(self.part, grace=0)
+                    self.part = None
+                raise
+
+        def _initialize_mixed(self, exe, args, cwd, log, env, mixed):
             if mixed is not None:
                 self.mixed_cfg = mixed
             self.mixed_on, self.part, self._closed, self.helper_mode = False, None, False, False
@@ -340,14 +353,23 @@ def engine_class(base, wait_gpu_release):
                     self.spawn = spawn   # (restart / set_context: the HIP engine's command, both engines start from it)
                     return
                 except Unavailable as e:
-                    p = getattr(self, "proc", None)   # (a front that started: ended before the AMD GPU loads alone)
-                    if p is not None and p.poll() is None:
-                        p.kill()
-                        p.wait(timeout=20)
-                        wait_gpu_release(p.pid)
-                    self._stop_part()
+                    self._abort_mixed_start()
                     self._fall(str(e), e.again)
             base.__init__(self, *spawn)
+
+        def _abort_mixed_start(self):
+            """Dispose both failed owned groups before constructing the fallback.
+
+            A leader may already have exited while its native children still
+            hold allocations/pipes. Do not use poll() as the disposal boundary.
+            """
+            p = getattr(self, "proc", None)
+            try:
+                runtime_process.abort(p)
+                if p is not None:
+                    wait_gpu_release(p.pid)
+            finally:
+                self._stop_part()
 
         def _fall(self, why: str, again: bool = True):
             self.mixed_off = why
@@ -404,9 +426,11 @@ def engine_class(base, wait_gpu_release):
             part_log = (str(Path(log).with_suffix("")) + ".part.log") if log else os.devnull
             self.part_log = part_log
             with open(part_log, "a", encoding="utf-8") as plog:
-                self.part = subprocess.Popen([exe, *common, "--part-from", str(k), "--part-serve", str(port)], cwd=cwd,
+                self.part = runtime_process.popen([exe, *common, "--part-from", str(k), "--part-serve", str(port)], cwd=cwd,
                                              stdin=subprocess.DEVNULL, stdout=plog, stderr=subprocess.STDOUT, env=part_env,
                                              preexec_fn=end_with_parent if os.name != "nt" else None)
+            if track_spawned is not None:
+                track_spawned(self.part)
             front = strip_flags(common, {"--reserve-mib": 1})
             front = set_flag(front, "--remote-part", f"{SPLIT_HOST}:{port}")
             front = set_flag(front, "--mmap-experts", "on")   # (its own experts all in VRAM: none copied into RAM)
@@ -468,9 +492,11 @@ def engine_class(base, wait_gpu_release):
             part_log = (str(Path(log).with_suffix("")) + ".helper.log") if log else os.devnull
             self.part_log = part_log
             with open(part_log, "a", encoding="utf-8") as plog:
-                self.part = subprocess.Popen([m["exe"], "--pack", pack, "--serve", *HELPER_ARGS], cwd=cwd,
+                self.part = runtime_process.popen([m["exe"], "--pack", pack, "--serve", *HELPER_ARGS], cwd=cwd,
                                              stdin=subprocess.DEVNULL, stdout=plog, stderr=subprocess.STDOUT, env=henv,
                                              preexec_fn=helper_pre)
+            if track_spawned is not None:
+                track_spawned(self.part)
             lenv = run_env_clean(env or os.environ)
             for k_, v_ in lead_env.items():
                 lenv.setdefault(k_, v_)   # (the config's env wins: a switch can be turned off for a test)
@@ -539,9 +565,11 @@ def engine_class(base, wait_gpu_release):
             part_log = (str(Path(log).with_suffix("")) + ".helper.log") if log else os.devnull
             self.part_log = part_log
             with open(part_log, "a", encoding="utf-8") as plog:
-                self.part = subprocess.Popen(hargs, cwd=cwd, stdin=subprocess.DEVNULL,
+                self.part = runtime_process.popen(hargs, cwd=cwd, stdin=subprocess.DEVNULL,
                                              stdout=plog, stderr=subprocess.STDOUT, env=henv,
                                              preexec_fn=helper_pre)
+            if track_spawned is not None:
+                track_spawned(self.part)
             lenv = run_env_clean(env or os.environ)
             lenv["MAYA_NC_RHELPER"] = name
             experts = m.get("experts") or "auto"
@@ -596,12 +624,7 @@ def engine_class(base, wait_gpu_release):
                     self.spawn = spawn   # (as at the first start: the HIP engine's command)
                 except Unavailable as e:
                     self.spawn = spawn
-                    p = getattr(self, "proc", None)
-                    if p is not None and p.poll() is None:
-                        p.kill()
-                        p.wait(timeout=20)
-                        wait_gpu_release(p.pid)
-                    self._stop_part()
+                    self._abort_mixed_start()
                     self._fall(str(e), e.again)
                     base.__init__(self, *spawn)
 
@@ -642,13 +665,7 @@ def engine_class(base, wait_gpu_release):
             p, self.part = self.part, None
             if p is None:
                 return
-            if p.poll() is None:
-                p.terminate()
-                try:
-                    p.wait(timeout=30)
-                except subprocess.TimeoutExpired:
-                    p.kill()
-                    p.wait(timeout=20)
+            runtime_process.abort(p, grace=0)
             wait_gpu_release(p.pid)
 
         def death_note(self) -> str:

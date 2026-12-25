@@ -10,8 +10,9 @@ import {api, ctxfmt, esc, fmt, isPhone, modelName, relTime} from "./lib.js";
 import {S, confirmDialog, copyText, emit, toast} from "./state.js";
 import {estimateTokens, newChat} from "./chats.js";
 import {setSide, showView} from "./sidebar.js";
-import {GLM_KV_BYTES, nemochonkKvPerToken, QWEN4MOE_KV_BYTES, confirmContext, ctxHint, ctxStopsIn, loadCtxInfo} from "./server.js";
+import {GLM_KV_BYTES, nemochonkKvPerToken, QWEN4MOE_KV_BYTES, activeSwitch, confirmContext, ctxHint, ctxStopsIn, loadCtxInfo, loadHealth} from "./server.js";
 import {CtxSlider, Icon, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
+import {updateChatModels} from "./chat-target.js";
 
 // the page's own state (beside S: nothing else reads it but the model menu's count).  sheet: the model sheet open
 // ({file, tab: overview / engine / storage, from: the button}); plans: each model's files, as deleting it would go
@@ -22,6 +23,7 @@ export const MS = {data: null, err: null, add: false, edit: null, draft: null, t
 export async function loadModels() {
   try {
     MS.data = await api("api/models");
+    updateChatModels(MS.data);
     MS.err = null;
     MS.plans = {};                                     // (read again when a Storage tab or a Delete asks)
     saidDeleted(MS.data.deleted);
@@ -102,11 +104,52 @@ async function watchRestart(r) {
   toast("error", "Maya is not back yet", "The terminal it runs in shows why. This page reconnects when it is.", 30000);
 }
 
+export const modelTransitionTitle = (r) => r.phase === "cold_load" ? `Loading ${r.name}.`
+  : r.why === "switch" ? `Switching to ${r.name}.` : `Restarting ${r.name} with the new engine settings.`;
+
+function displaySwitch() {
+  const swap = activeSwitch();
+  if (!swap || MS.restart?.why === "settings") return MS.restart;
+  const target = MS.data?.models?.find((m) => m.file === swap.target);
+  return {why: "switch", file: swap.target, name: target ? titleOf(target) : swap.target,
+          phase: swap.phase, elapsed: swap.elapsed_s, inPlace: true};
+}
+
+async function watchSwitch(file, name) {
+  const pending = {why: "switch", file, name, inPlace: true};
+  MS.restart = pending;
+  emit();
+  try {
+    for (let i = 0; i < 450; i++) {
+      const data = await loadModels();
+      if (!MS.err && data && data.swap) {
+        if (data.swap.target !== file) throw new Error("Another model switch took precedence.");
+        if (data.swap.state === "failed") throw new Error(data.swap.error || "The engine did not start.");
+        if (data.running === file && data.swap.state === "ready") {
+          await loadHealth();
+          toast("success", `${name} is running`, "", 3000);
+          return;
+        }
+      }
+      await new Promise((ok) => setTimeout(ok, 2000));
+    }
+    throw new Error("Maya has not finished loading the model yet. Check the engine log.");
+  } catch (e) {
+    toast("error", "The model did not change", e.message, 8000);
+  } finally {
+    if (MS.restart === pending) MS.restart = null;
+    emit();
+  }
+}
+
 async function switchTo(m) {
   const run = (MS.data.models || []).find((x) => x.running);
-  const restarts = MS.data.restarts;
-  const ok = await confirmDialog(`Switch to ${titleOf(m)}?`,
-    (restarts
+  const inPlace = MS.data.can_switch_in_place, restarts = MS.data.restarts;
+  const ok = await confirmDialog(`Load ${titleOf(m)}?`,
+    (inPlace
+      ? `<p>Maya finishes active requests, then loads <b>${esc(titleOf(m))}</b> without restarting the server.</p>` +
+        "<p>Your chats stay here. New requests wait for the model to load.</p>"
+      : restarts
       ? `<p>Maya stops <b>${esc(run ? titleOf(run) : "the model running now")}</b> and loads <b>${esc(titleOf(m))}</b> from ` +
         `<code>${esc(m.file)}</code>. That takes a few minutes.</p><ul>` +
         `<li>Your chats stay here. The chat settings start at ${esc(titleOf(m))}'s own standard parameters and thinking ` +
@@ -115,10 +158,14 @@ async function switchTo(m) {
         (S.busy ? "<li>The answer being written finishes first.</li>" : "") + "</ul>"
       : `<p><b>${esc(titleOf(m))}</b> becomes the model Maya starts next. This server was not started by maya.sh or ` +
         "START-MAYA.bat, so it cannot start again by itself: stop it and start Maya again.</p>"),
-    restarts ? "Switch model" : "Start it next");
+    inPlace || restarts ? "Load model" : "Start it next");
   if (!ok) return;
   try {
     const out = await api("api/models/switch", {method: "POST", body: {file: m.file}});
+    if (out.switching) {
+      await watchSwitch(out.to, titleOf(m));
+      return;
+    }
     if (!out.restarts) {
       toast("success", "Saved as the next model", `${titleOf(m)} starts the next time Maya starts (./maya.sh or START-MAYA.bat).`, 8000);
       loadModels();
@@ -997,7 +1044,8 @@ async function deleteModel() {
       MS.del = null;
       MS.sheet = null;
       closeEditor();
-      watchRestart({why: "switch", file: out.to, name: nameOf(out.to)});
+      if (MS.data.can_switch_in_place) watchSwitch(out.to, nameOf(out.to));
+      else watchRestart({why: "switch", file: out.to, name: nameOf(out.to)});
       return;
     }
     MS.gone = {name: titleOf(d.m), files: d.files, freed: out.freed, folder: d.m.folder, users: []};
@@ -1151,7 +1199,7 @@ function Sheet() {
     sheetTab(m, on[(i + (e.key === "ArrowRight" ? 1 : -1) + on.length) % on.length].id);
     setTimeout(() => { const b = box.current && box.current.querySelector('.mdl-sheet__tabs [aria-selected="true"]'); if (b) b.focus(); }, 0);
   };
-  const r = MS.restart, stopping = m.running && r && r.why === "switch", restarting = m.running && r && r.why === "settings";
+  const r = displaySwitch(), stopping = m.running && r && r.why === "switch", restarting = m.running && r && r.why === "settings";
   const pill = m.running ? html`<span class=${`pill pill--${stopping ? "warn" : restarting || MS.loadBusy ? "info" : MS.data.loaded ? "accent" : "warn"}`}>
       <i class="status__dot"></i>${stopping ? "Stopping…" : restarting ? "Restarting…" : MS.loadBusy ? "Loading…" : MS.data.loaded ? "Running" : "Unloaded"}</span>`
     : !m.ok ? html`<span class="pill pill--warn">${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span>` : null;
@@ -1301,9 +1349,9 @@ function Leftovers({L}) {
 }
 
 // ------------------------------------------------------------------ a model's card
-function Card({m}) {
-  const s = m.settings, r = MS.restart, sheet = MS.sheet && MS.sheet.file === m.file ? MS.sheet.tab : null;
-  const stopping = m.running && r && r.why === "switch", restarting = m.running && r && r.why === "settings";
+export function Card({m}) {
+  const s = m.settings, r = displaySwitch(), sheet = MS.sheet && MS.sheet.file === m.file ? MS.sheet.tab : null;
+  const stopping = m.running && r && r.why === "switch" && r.file !== m.file, restarting = m.running && r && r.why === "settings";
   const loading = r && r.why === "switch" && r.file === m.file;
   // (Qwen4-35B-A3B on the CPU: no GPU computes it - its GPUs are kept for later)
   const chips = [["Context", ctxfmt(s.context)], ["Draft", DRAFTS[s.draft] || s.draft],
@@ -1316,12 +1364,12 @@ function Card({m}) {
       <${ModelLogo} model=${m.model} size=${44}/>
       <span class="mdl-card__name"><span><b>${shownOf(m)}</b><span class="mdl-badge">${m.quant}</span></span>
         <span class="mdl-card__about">${about}</span></span>
-      ${m.running ? html`<span class=${`pill pill--${stopping ? "warn" : restarting || MS.loadBusy ? "info" : MS.data.loaded ? "accent" : "warn"}`} role="status">
+      ${loading ? html`<span class="pill pill--info" role="status"><i class="status__dot is-pulse"></i>${r.phase === "draining" ? "Waiting for active requests…" : "Loading…"}</span>`
+        : m.running ? html`<span class=${`pill pill--${stopping ? "warn" : restarting || MS.loadBusy ? "info" : MS.data.loaded ? "accent" : "warn"}`} role="status">
           <i class=${`status__dot${stopping || restarting || MS.loadBusy ? " is-pulse" : ""}`}></i>${stopping ? "Stopping…" : restarting ? "Restarting…"
             : MS.loadBusy ? "Loading…" : MS.data.loaded ? "Running" : "Unloaded"}</span>`
-        : loading ? html`<span class="pill pill--info" role="status"><i class="status__dot is-pulse"></i>Loading…</span>`
         : !m.ok ? html`<span class="pill pill--warn" title=${m.missing || ""}>${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span>`
-        : html`<button type="button" class="btn btn--secondary btn--sm" disabled=${!!r} onClick=${() => switchTo(m)}><${Icon} name="swap" sm/>Switch to this</button>`}
+        : html`<button type="button" class="btn btn--secondary btn--sm" disabled=${!!r} onClick=${() => switchTo(m)}><${Icon} name="swap" sm/>Load model</button>`}
     </div>
     <div class="mdl-chips">${chips.map(([k, v]) => html`<span class="mdl-chip"><span>${k}</span><b>${v}</b></span>`)}</div>
     ${m.missing && !m.running ? html`<div class="mdl-warn">It can't start: ${m.missing}. Run the setup again to repair it (<code>./maya.sh --setup</code>).</div>` : null}
@@ -1350,9 +1398,13 @@ export function ModelsPage() {
     loadModels();
     const again = () => loadModels();             // (a context size reloaded from Settings: the configs say it now)
     window.addEventListener("maya:context", again);
-    return () => window.removeEventListener("maya:context", again);
+    window.addEventListener("maya:models", again);
+    return () => {
+      window.removeEventListener("maya:context", again);
+      window.removeEventListener("maya:models", again);
+    };
   }, []);
-  const phone = isPhone(), D = MS.data, r = MS.restart;
+  const phone = isPhone(), D = MS.data, r = displaySwitch();
   const cmds = [["Linux and macOS", "./maya.sh --setup"], ["Windows", "START-MAYA.bat --setup"]];
   return html`<main class="mon mdl">
     ${phone ? html`<header class="chat-head chat-head--float">
@@ -1376,8 +1428,10 @@ export function ModelsPage() {
           <button type="button" class="icon-btn icon-btn--sm" aria-label=${`Copy ${c}`} onClick=${() => copyText(c)}><${Icon} name="copy" sm/></button></div>`)}
       </section>` : null}
       ${r ? html`<div class="callout callout--info" role="status"><${Icon} name="info" sm/><span>
-          <b>${r.why === "switch" ? `Switching to ${r.name}.` : `Restarting ${r.name} with the new engine settings.`}</b>
-          ${" "}Maya finishes the answer it is writing, then loads the model (a few minutes). This page reloads when it is back.</span></div>` : null}
+          <b>${modelTransitionTitle(r)}</b>
+          ${" "}${r.inPlace ? r.phase === "draining" ? "Waiting for active requests to finish." : "Loading the model."
+            : "Maya finishes the active answer first. The page reloads when it is back."}
+          ${r.elapsed != null ? ` · ${fmt(r.elapsed, 1)} s` : ""}</span></div>` : null}
       ${MS.gone ? html`<div class="callout callout--ok" role="status"><${Icon} name="check" sm/><span>
           <b>${MS.gone.name} is deleted.</b>${" "}${MS.gone.files ? `${bytes(MS.gone.freed)} freed on the disk.`
             : MS.gone.folder ? `Its files stay in ${MS.gone.folder}.` : ""}${MS.gone.users.length
@@ -1388,7 +1442,9 @@ export function ModelsPage() {
         : !D.models.length ? html`<div class="card mon__wait">No model is set up in this folder yet. The setup writes one: <code>./maya.sh --setup</code> (Windows: <code>START-MAYA.bat --setup</code>)</div>`
         : D.models.map((m) => html`<${Card} m=${m} key=${m.file}/>`)}
       ${D ? html`<${Leftovers} L=${D.leftovers}/>` : null}
-      ${D && D.models.length ? html`<p class="mdl-foot"><${Icon} name="info" sm/><span>${D.restarts
+      ${D && D.models.length ? html`<p class="mdl-foot"><${Icon} name="info" sm/><span>${D.can_switch_in_place
+        ? "Model switches keep the server running. Each model keeps its own chat settings."
+        : D.restarts
         ? "Switching, or saving the running model's engine settings, starts Maya again through its start script, as a port change does. Each model keeps its own chat settings."
         : "This server was not started by maya.sh or START-MAYA.bat, so it cannot start again by itself: a switch or new settings apply from Maya's next start."}</span></p>` : null}
     </div></div>

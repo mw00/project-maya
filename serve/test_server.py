@@ -19,8 +19,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from serve import models, server  # noqa: E402
+from serve.test_models import Served  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.server import CTX_SLACK, ByteTokenizer, carry_embeddings, died_text, EngineDied, EngineFault, MockEngine, RequestStat, Service, StrataEngine, parse_cors_origins, request_timings, serve  # noqa: E402
 
@@ -2446,7 +2450,10 @@ class WebApp(unittest.TestCase):
         health = json.loads(self.get("/health")[2])
         self.assertEqual(health["max_text_file"], text_file_limit(health["max_context"]))
         page = (ROOT / "serve/web/chats.js").read_text(encoding="utf-8")
-        self.assertIn("S.health.max_text_file", page)
+        self.assertIn("targetHealth().max_text_file", page)
+        target = (ROOT / "serve/web/chat-target.js").read_text(encoding="utf-8")
+        self.assertIn("residentTarget(chat) ? S.health", target)
+        self.assertIn("max_context: targetRow(chat)?.settings?.context", target)
         self.assertNotIn("MAX_TEXT_FILE", page)
 
     def test_home_screen_start_url(self):
@@ -3243,6 +3250,10 @@ class StartTimeout(unittest.TestCase):
     before it was ready" error answers the request."""
 
     class HungStart:
+        # A direct runtime fixture, not a stand-in for the Popen constructor:
+        # there is no real PID/process group to signal.
+        stdin = stderr = None
+
         def __init__(self):
             self.release = threading.Event()
             self.killed = False
@@ -3256,12 +3267,21 @@ class StartTimeout(unittest.TestCase):
             self.killed = True
             self.release.set()
 
+        def poll(self):
+            return -9 if self.killed else None
+
+        def wait(self, timeout=None):
+            import subprocess
+            if not self.release.wait(timeout):
+                raise subprocess.TimeoutExpired('hung startup fixture', timeout)
+            return self.poll()
+
     def test_a_start_that_never_becomes_ready_is_killed(self):
         from unittest import mock
         hung = self.HungStart()
         hung.stdout = hung.stdout_lines()
         with mock.patch.dict(os.environ, {"MAYA_START_TIMEOUT_S": "0.2"}), \
-                mock.patch("serve.server.subprocess.Popen", return_value=hung), \
+                mock.patch("serve.server.runtime_process.popen", return_value=hung), \
                 mock.patch("serve.server.track_spawned"):
             t0 = time.monotonic()
             with self.assertRaises(RuntimeError) as cm:
@@ -3986,6 +4006,373 @@ class NoDelayStreaming(unittest.TestCase):
             conn.close(), client.close(), listener.close()
 
 
+class StartupOwnership(unittest.TestCase):
+    """Real CPU children: failed protocol/startup must not outlive construction."""
+
+    def setUp(self):
+        import tempfile
+        from serve import server
+        self.server = server
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.d = Path(self.temp.name)
+        self.children = []
+        self.addCleanup(self.reap)
+        track = server.track_spawned
+
+        def tracked(proc):
+            self.children.append(proc)
+            track(proc)
+        patcher = unittest.mock.patch.object(server, 'track_spawned', side_effect=tracked)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def reap(self):
+        for p in self.children:
+            if p.poll() is None:
+                p.kill()
+            p.wait(timeout=5)
+
+    def script(self, body):
+        from serve.test_multi import script_exe
+        p = self.d / ('child' + str(len(list(self.d.iterdir()))) + '.py')
+        p.write_text('#!/usr/bin/env python3\n' + body)
+        p.chmod(0o755)
+        return script_exe(p)
+
+    def test_strata_malformed_ready_and_cancellation_reap_before_raise(self):
+        exe = self.script("import sys\nprint('READY not-an-int', flush=True)\nfor line in sys.stdin:\n if line.strip() == 'QUIT': break\n")
+        with self.assertRaises(ValueError):
+            StrataEngine(exe, [], log=str(self.d / 'engine.log'))
+        self.assertEqual(self.children[-1].poll(), 0)
+        track = self.server.track_spawned
+
+        def cancelled(p):
+            track(p)
+            raise SystemExit('cancel startup')
+        with unittest.mock.patch.object(self.server, 'track_spawned', side_effect=cancelled):
+            with self.assertRaisesRegex(SystemExit, 'cancel startup'):
+                StrataEngine(exe, [])
+        self.assertEqual([p.poll() for p in self.children], [0, 0])
+
+    def test_invalid_quit_grace_reaps_eof_child_before_recovery(self):
+        events = self.d / 'startup.events'
+        exe = self.script("import os, sys\nfrom pathlib import Path\n"
+                          f"events = Path({str(events)!r})\n"
+                          "os.close(1)\n"
+                          "for line in sys.stdin:\n"
+                          " if line.strip() == 'QUIT':\n"
+                          "  events.write_text('QUIT\\n')\n"
+                          "  break\n")
+        recovered_exe = self.script("import sys\nprint('READY 4096', flush=True)\n"
+                                    "for line in sys.stdin:\n if line.strip() == 'QUIT': break\n")
+        with unittest.mock.patch.dict(os.environ, {'MAYA_ENGINE_QUIT_S': 'bad'}):
+            with self.assertRaisesRegex(RuntimeError, 'the engine exited before it was ready'):
+                StrataEngine(exe, [])
+            failed = self.children[-1]
+            spawn = self.server.runtime_process.popen
+            boundaries = []
+
+            def recovery_spawn(*args, **kwargs):
+                # returncode proves construction already reaped the child;
+                # poll() here could otherwise perform that reap in the test.
+                boundaries.append((failed.returncode, events.read_text()))
+                self.assertEqual(boundaries[-1], (0, 'QUIT\n'))
+                self.assertTrue(failed.stdin.closed)
+                self.assertTrue(failed.stdout.closed)
+                return spawn(*args, **kwargs)
+
+            with unittest.mock.patch.object(self.server.runtime_process, 'popen', side_effect=recovery_spawn):
+                recovered = StrataEngine(recovered_exe, [])
+            self.addCleanup(self.server.runtime_process.abort, recovered.proc)
+            self.assertEqual(boundaries, [(0, 'QUIT\n')])
+            self.assertTrue(recovered.alive())
+        recovered.close()
+        self.assertEqual(recovered.proc.poll(), 0)
+
+    def test_invalid_quit_grace_preserves_other_startup_errors(self):
+        for failure in ('ready', 'timeout_config', 'cancel'):
+            with self.subTest(failure=failure):
+                events = self.d / (failure + '.events')
+                exe = self.script("import sys\nfrom pathlib import Path\n"
+                                  "print('READY not-an-int', flush=True)\n"
+                                  "for line in sys.stdin:\n"
+                                  " if line.strip() == 'QUIT':\n"
+                                  f"  Path({str(events)!r}).write_text('QUIT\\n')\n"
+                                  "  break\n")
+                env = {'MAYA_ENGINE_QUIT_S': 'bad', 'MAYA_START_TIMEOUT_S': '10'}
+                track = self.server.track_spawned
+                cancelled = SystemExit('cancel startup')
+
+                def tracked(proc):
+                    track(proc)
+                    if failure == 'cancel':
+                        raise cancelled
+
+                if failure == 'timeout_config':
+                    env['MAYA_START_TIMEOUT_S'] = 'not-a-timeout'
+                kind = SystemExit if failure == 'cancel' else ValueError
+                message = {'ready': 'not-an-int', 'timeout_config': 'not-a-timeout',
+                           'cancel': 'cancel startup'}[failure]
+                with unittest.mock.patch.dict(os.environ, env), \
+                        unittest.mock.patch.object(self.server, 'track_spawned', side_effect=tracked):
+                    with self.assertRaisesRegex(kind, message) as caught:
+                        StrataEngine(exe, [])
+                if failure == 'cancel':
+                    self.assertIs(caught.exception, cancelled)
+                self.assertEqual(self.children[-1].poll(), 0)
+                self.assertEqual(events.read_text(), 'QUIT\n')
+                self.assertTrue(self.children[-1].stdin.closed)
+                self.assertTrue(self.children[-1].stdout.closed)
+
+    def test_signal_resistant_startup_is_killed_and_reaped_within_bound(self):
+        import signal
+        exe = self.script("import os, signal, sys\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nos.close(1)\nfor line in sys.stdin: pass\n")
+        start = time.monotonic()
+        with unittest.mock.patch.dict(os.environ, {'MAYA_ENGINE_QUIT_S': '0.05'}):
+            with self.assertRaisesRegex(RuntimeError, 'before it was ready'):
+                StrataEngine(exe, [])
+        self.assertLess(time.monotonic() - start, 8)
+        self.assertEqual(self.children[-1].poll(), -signal.SIGKILL)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX full pipe and signal-resistant child')
+    def test_failed_startup_cleanup_does_not_block_on_full_stdin(self):
+        import signal
+        from serve import runtime_process
+        # No reader: fill the actual kernel pipe, not a mock TextIO.write.
+        exe = self.script("import os, signal, time\n"
+                          "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                          "os.close(1)\ntime.sleep(60)\n")
+        filled, rescue_used, done = threading.Event(), threading.Event(), threading.Event()
+        track = self.server.track_spawned
+
+        def full_pipe(proc):
+            track(proc)
+            fd = proc.stdin.fileno()
+            os.set_blocking(fd, False)
+            try:
+                while True:
+                    os.write(fd, b'x' * 4096)
+            except BlockingIOError:
+                filled.set()
+            finally:
+                os.set_blocking(fd, True)
+
+        def rescue():
+            if filled.wait(5) and not done.wait(3):
+                rescue_used.set()
+                runtime_process.kill(self.children[-1])
+
+        watchdog = threading.Thread(target=rescue)
+        watchdog.start()
+        caught = None
+        try:
+            with unittest.mock.patch.object(self.server, 'track_spawned', side_effect=full_pipe), \
+                    unittest.mock.patch.dict(os.environ, {'MAYA_ENGINE_QUIT_S': '0.05'}):
+                try:
+                    StrataEngine(exe, [])
+                except BaseException as error:
+                    caught = error
+            self.assertTrue(filled.is_set())
+            self.assertFalse(rescue_used.is_set(), 'QUIT write blocked until the test watchdog killed the child')
+            self.assertIsInstance(caught, RuntimeError)
+            self.assertIn('before it was ready', str(caught))
+            self.assertEqual(self.children[-1].poll(), -signal.SIGKILL)
+            self.assertTrue(self.children[-1].stdin.closed)
+            self.assertTrue(self.children[-1].stdout.closed)
+        finally:
+            done.set()
+            watchdog.join(timeout=6)
+
+    def test_ready_timer_kills_and_reaps_hung_startup(self):
+        exe = self.script("import time\ntime.sleep(60)\n")
+        start = time.monotonic()
+        with unittest.mock.patch.dict(os.environ, {'MAYA_START_TIMEOUT_S': '0.05'}):
+            with self.assertRaisesRegex(RuntimeError, 'before it was ready'):
+                StrataEngine(exe, [])
+        self.assertLess(time.monotonic() - start, 8)
+        self.assertIsNotNone(self.children[-1].poll())
+
+    def test_vision_cancellation_reaps_partial_encoder(self):
+        exe = self.script("import sys\nprint('READY', flush=True)\nfor line in sys.stdin:\n if line.strip() == 'QUIT': break\n")
+        track = self.server.track_spawned
+
+        def cancelled(p):
+            track(p)
+            raise SystemExit('cancel encoder')
+        with unittest.mock.patch.object(self.server, 'track_spawned', side_effect=cancelled):
+            with self.assertRaisesRegex(SystemExit, 'cancel encoder'):
+                self.server.Vision({'exe': str(exe), 'mmproj': 'unused'})
+        self.assertEqual(self.children[-1].poll(), 0)
+
+    def test_nonblocking_unavailable_uses_termination_not_text_write(self):
+        import subprocess
+        from serve import runtime_process
+        proc = runtime_process.popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.children.append(proc)
+        with unittest.mock.patch.object(runtime_process.os, 'set_blocking', side_effect=NotImplementedError), \
+                unittest.mock.patch.object(proc.stdin, 'write', side_effect=AssertionError('blocking text write')):
+            runtime_process.abort(proc, grace=0)
+        self.assertIsNotNone(proc.poll())
+        self.assertTrue(proc.stdin.closed)
+        self.assertTrue(proc.stdout.closed)
+
+    def test_abort_closes_other_streams_after_one_close_raises(self):
+        import subprocess
+        from serve import runtime_process
+        proc = runtime_process.popen([sys.executable, '-c', 'pass'], stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.children.append(proc)
+        proc.wait(timeout=5)
+        close = proc.stdin.close
+        def broken_close():
+            close()
+            raise RuntimeError('stdin close failed')
+        with unittest.mock.patch.object(proc.stdin, 'close', side_effect=broken_close):
+            with self.assertRaisesRegex(RuntimeError, 'stdin close failed'):
+                runtime_process.abort(proc)
+        self.assertTrue(proc.stdout.closed)
+        self.assertTrue(proc.stderr.closed)
+
+    def test_unowned_process_never_signals_its_inherited_group(self):
+        import subprocess
+        from serve import runtime_process
+        proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.children.append(proc)
+        with unittest.mock.patch.object(runtime_process.os, 'killpg', create=True) as killpg:
+            runtime_process.abort(proc, grace=0)
+        killpg.assert_not_called()
+        self.assertIsNotNone(proc.poll())
+
+    def test_windows_launch_and_abort_do_not_require_posix_signals(self):
+        # Exercise branch selection without claiming a real Windows tree test.
+        from types import SimpleNamespace
+        from serve import runtime_process
+        proc = unittest.mock.Mock(pid=123, stdin=None, stdout=None, stderr=None)
+        status = [None]
+        proc.poll.side_effect = lambda: status[0]
+        proc.terminate.side_effect = lambda: status.__setitem__(0, 1)
+        platform = unittest.mock.Mock(wraps=os)
+        platform.name = 'nt'
+        with unittest.mock.patch.object(runtime_process, 'os', platform), \
+                unittest.mock.patch.object(runtime_process, 'signal', SimpleNamespace()), \
+                unittest.mock.patch.object(runtime_process.subprocess, 'Popen', return_value=proc) as spawn:
+            self.assertIs(runtime_process.popen(['fixture']), proc)
+            spawn.assert_called_once_with(['fixture'])
+            self.assertIsNone(proc._maya_group)
+            runtime_process.abort(proc, grace=0)
+        proc.terminate.assert_called_once()
+        platform.killpg.assert_not_called()
+        proc.wait.assert_called_once_with(timeout=0)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX native-helper process group')
+    def test_failed_native_lead_also_ends_its_inherited_helper_group(self):
+        import subprocess
+        import psutil
+        helper = self.script("import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nprint('READY', flush=True)\ntime.sleep(60)\n")
+        pidfile = self.d / 'helper.pid'
+        exe = self.script("import os, subprocess, sys\nfrom pathlib import Path\n"
+                          f"p = subprocess.Popen([{str(helper)!r}], stdout=subprocess.PIPE, text=True)\n"
+                          "assert p.stdout.readline().strip() == 'READY'\n"
+                          f"Path({str(pidfile)!r}).write_text(str(p.pid))\n"
+                          "os.close(1)\nfor line in sys.stdin:\n if line.strip() == 'QUIT': break\n")
+        try:
+            with unittest.mock.patch.dict(os.environ, {'MAYA_ENGINE_QUIT_S': '0.05'}):
+                with self.assertRaisesRegex(RuntimeError, 'before it was ready'):
+                    StrataEngine(exe, [])
+            self.assertEqual(self.children[-1].poll(), 0)
+            pid = int(pidfile.read_text())
+            def live():
+                try:
+                    return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+                except psutil.NoSuchProcess:
+                    return False
+            self.assertFalse(live(), 'native helper still live after failed constructor returned')
+        finally:
+            if pidfile.exists():
+                try:
+                    os.kill(int(pidfile.read_text()), 9)
+                except ProcessLookupError:
+                    pass
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX inherited native-helper stdout')
+    def test_startup_timeout_also_closes_native_helper_inherited_stdout(self):
+        import signal
+        pidfile = self.d / 'timeout-helper.pid'
+        helper = self.script("import time\ntime.sleep(60)\n")
+        exe = self.script("import subprocess, time\nfrom pathlib import Path\n"
+                          f"p = subprocess.Popen([{str(helper)!r}])\n"
+                          f"Path({str(pidfile)!r}).write_text(str(p.pid))\n"
+                          "time.sleep(60)\n")
+        stop, watchdog_used = threading.Event(), threading.Event()
+        def rescue():
+            end = time.monotonic() + 5
+            while not pidfile.exists() and time.monotonic() < end:
+                if stop.wait(0.01):
+                    return
+            if pidfile.exists() and not stop.wait(2):
+                watchdog_used.set()
+                try:
+                    os.kill(int(pidfile.read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        watchdog = threading.Thread(target=rescue)
+        watchdog.start()
+        try:
+            with unittest.mock.patch.dict(os.environ, {'MAYA_START_TIMEOUT_S': '0.2'}):
+                with self.assertRaisesRegex(RuntimeError, 'before it was ready'):
+                    StrataEngine(exe, [])
+            self.assertFalse(watchdog_used.is_set(), 'READY timer killed only the lead; helper kept EOF blocked')
+            self.assertIsNotNone(self.children[-1].poll())
+        finally:
+            stop.set()
+            watchdog.join(timeout=6)
+            if pidfile.exists():
+                try:
+                    os.kill(int(pidfile.read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    @unittest.skipIf(os.name == 'nt', 'mixed startup is POSIX-only')
+    def test_mixed_unexpected_lead_failure_reaps_split_and_helper_siblings(self):
+        import subprocess
+        from serve import mixed_gpus
+        exe = self.script("import os, sys, time\n"
+                          "helper = '--part-serve' in sys.argv or '--rhelper-serve' in sys.argv or os.getenv('DS4_RHELPER_SERVE')\n"
+                          "if helper:\n while True: time.sleep(1)\n"
+                          "print('READY invalid', flush=True)\n"
+                          "for line in sys.stdin:\n if line.strip() == 'QUIT': break\n")
+        real_popen = subprocess.Popen
+        for mode in ('split', 'helper', 'nemochonk'):
+            with self.subTest(mode=mode):
+                launched = []
+                def spawn(*args, **kwargs):
+                    p = real_popen(*args, **kwargs)
+                    launched.append(p)
+                    return p
+                cls = mixed_gpus.engine_class(StrataEngine, lambda pid: None)
+                m = {'exe': str(exe), 'gpu': 0, 'layers': 1, 'mode': mode}
+                args = ['--pack', 'unused']
+                if mode == 'nemochonk':
+                    m.update(engine='maya-nemochonk', mode='helper', lead_backend='hip', helper_backend='cuda')
+                    args = ['--model', 'unused']
+                try:
+                    with unittest.mock.patch.object(subprocess, 'Popen', side_effect=spawn), \
+                            unittest.mock.patch.object(mixed_gpus, 'plan', return_value=(1, 'CPU fixture')):
+                        with self.assertRaises(ValueError):
+                            cls(exe, args, mixed=m)
+                    self.assertEqual(len(launched), 2)
+                    self.assertTrue(all(p.poll() is not None for p in launched),
+                                    f'{mode} sibling still alive after failed constructor: {[p.poll() for p in launched]}')
+                finally:
+                    for p in launched:
+                        if p.poll() is None:
+                            p.kill()
+                        p.wait(timeout=5)
+
+
 class EngineEndTests(unittest.TestCase):
     """An engine that ends itself (maya-ds4 after a GPU's fault): the server takes it as ended from its END line, and
     why it ended, as the server prints it for a request it took down, comes from the end of its log."""
@@ -4340,6 +4727,1035 @@ class GlmLateClose(unittest.TestCase):
         msg = openai_collect(chunks)["choices"][0]["message"]
         self.assertEqual(msg["content"], "answer")
         self.assertEqual(msg["reasoning_content"], "rlate work ")
+
+
+class HoldQueue(unittest.TestCase):
+    def setUp(self):
+        from serve import server
+        self.assertTrue(hasattr(server, 'Residency'))
+        self.events = []
+        self.ready = threading.Event()
+        def swap(target):
+            self.events.append(target)
+            self.ready.wait(2)
+            return 1
+        self.g = server.Residency('a', swap)
+        self.addCleanup(self.ready.set)
+
+    def until(self, condition):
+        end = time.monotonic() + 2
+        while not condition() and time.monotonic() < end:
+            time.sleep(.005)
+        self.assertTrue(condition())
+
+    def test_drain_retarget_fifo_and_named_request(self):
+        g = self.g
+        done = []
+        def ask(i, target):
+            with g.admit(threading.Event(), target):
+                done.append((i, g.current))
+        with g.admit(threading.Event()):
+            g.load('b')
+            self.assertFalse(self.events)
+        self.until(lambda: self.events)
+        for i, target in enumerate([None, None, 'b']):
+            threading.Thread(target=ask, args=(i,target), daemon=True).start()
+            self.until(lambda: len(g.queue) == i+1)
+        g.load('c')
+        self.ready.set()
+        self.until(lambda: len(done) == 3)
+        self.assertEqual(done, [(0,'c'),(1,'c'),(2,'b')])
+        self.assertEqual(self.events, ['b','c','b'])
+
+
+    def test_ready_queue_ignores_swap_limits(self):
+        from serve.server import FairLock
+        g = self.g
+        fifo = FairLock()
+        g.timeout, g.limit = .02, 1
+        results = []
+
+        def request():
+            try:
+                with g.admit(threading.Event()):
+                    with fifo:
+                        results.append('admitted')
+            except Exception as exc:
+                results.append(str(exc))
+
+        workers = [threading.Thread(target=request, daemon=True) for _ in range(2)]
+        with g.admit(threading.Event()), fifo:
+            for i, worker in enumerate(workers, 1):
+                worker.start()
+                self.until(lambda: fifo.waiting() == i or results)
+            time.sleep(g.timeout * 3)
+            self.assertEqual(results, [])
+            self.assertEqual(g.active, 3)  # generation waiters pin the resident and remain visible to fair yielding
+            self.assertEqual(g.queue, [])
+        for worker in workers:
+            worker.join(2)
+        self.assertEqual(results, ['admitted', 'admitted'])
+        self.assertFalse(self.events)
+
+    def test_drain_waiter_gets_a_fresh_deadline_when_loading_starts(self):
+        from serve.residency import Unavailable
+        g = self.g
+        g.timeout = .05
+        results = []
+
+        def request():
+            try:
+                with g.admit(threading.Event()):
+                    results.append('admitted')
+            except Unavailable as exc:
+                results.append(str(exc))
+
+        with g.admit(threading.Event()):
+            g.load('b')
+            worker = threading.Thread(target=request, daemon=True)
+            worker.start()
+            self.until(lambda: len(g.queue) == 1 or results)
+            time.sleep(g.timeout * 2)
+            self.assertEqual(results, [])
+            # Time already spent waiting, including the outgoing generation's drain,
+            # must not consume the time allowed to load b.
+            time.sleep(g.timeout * 3)
+            self.assertEqual(results, [])
+            self.assertFalse(self.events)
+        self.until(lambda: self.events == ['b'])
+        worker.join(2)
+        self.assertEqual(results, ['model hold deadline expired'])
+
+    def test_deadline_cap_disconnect_failure_fanout(self):
+        from serve.residency import Unavailable
+        g = self.g
+        g.load('b')
+        g.timeout = .02
+        with self.assertRaisesRegex(Unavailable, 'deadline'):
+            with g.admit(threading.Event()):
+                self.fail()
+        g.timeout, g.limit = 3, 2
+        errors = []
+        def wait(cancel):
+            try:
+                with g.admit(cancel):
+                    errors.append('unexpected')
+            except Unavailable as e:
+                errors.append(str(e))
+        cancel = threading.Event()
+        for event in [cancel, threading.Event()]:
+            threading.Thread(target=wait, args=(event,), daemon=True).start()
+        self.until(lambda: len(g.queue)==2)
+        wait(threading.Event())
+        self.assertIn('full', errors[0])
+        cancel.set()
+        self.until(lambda: len(g.queue)==1)
+        threading.Thread(target=wait, args=(threading.Event(),), daemon=True).start()
+        self.until(lambda: len(g.queue)==2)
+        g.swap = lambda target: (_ for _ in ()).throw(RuntimeError('no VRAM'))
+        g.load('c')
+        self.ready.set()
+        self.until(lambda: len(errors)==4)
+        self.assertEqual(errors[-2:], ['no VRAM']*2)
+        self.assertFalse(g.queue)
+
+
+# Shared-server residency, startup ownership and telemetry regressions.
+# These use fake engines and test-owned protocol children; no GPU is needed.
+class RuntimePreparation(Served):
+    def enable(self, engine='mock'):
+        self.svc.model_management = True
+        self.svc.enable_residency(mock.Mock(engine=engine, script=['</think>hello'], idle_unload=None,
+                                             gpu=None, tokenizer='missing', fit_max_tokens=False))
+        return self.svc.residency
+
+    def assert_rejected_without_teardown(self, gate, old, code, out):
+        self.assertIn(code, (400, 503), out)
+        self.assertEqual((gate.current, gate.state, gate.capacity), (self.cfg.name, 'ready', 1))
+        self.assertIsNone(gate.failure)
+        self.assertIs(self.svc.engine, old)
+        self.assertFalse(self.svc.unloaded)
+        old.close.assert_not_called()
+        self.assertEqual(models.current_config(self.cfg), self.cfg)
+        code, out = self.req('POST', '/v1/chat/completions', {
+            'messages': [{'role': 'user', 'content': 'resident remains usable'}]})
+        self.assertEqual(code, 200, out)
+
+    def test_real_missing_mmproj_rejected_before_resident_teardown(self):
+        td = self.d / 'tok'
+        td.mkdir()
+        (td / 'vocab.json').touch()
+        weights = self.d / 'weights.gguf'
+        weights.touch()
+        self.other.write_text(json.dumps({
+            'exe': sys.executable, 'args': ['--model', str(weights)], 'tokenizer': str(td),
+            'sampling': {}, 'reasoning_effort': 'none',
+            'vision': {'gpu': True, 'mmproj': str(self.d / 'missing-mmproj.gguf'), 'exe': sys.executable}}))
+        gate = self.enable('maya')
+        old = self.svc.engine
+        old.close = mock.Mock()
+        models.remember_config(self.cfg)
+        # Do not mock command/vision planning: the real missing file must be checked.
+        with mock.patch('serve.qwen4_tokenizer.load_tokenizer', return_value=self.svc.tok), \
+                mock.patch.object(server, 'StrataEngine', side_effect=AssertionError('must not spawn')) as spawn:
+            code, out = self.req('POST', '/models/load', {'model': self.other.stem})
+        spawn.assert_not_called()
+        self.assertIn('missing-mmproj', str(out))
+        self.assert_rejected_without_teardown(gate, old, code, out)
+
+    def test_real_invalid_reasoning_effort_rejected_before_resident_teardown(self):
+        cfg = models.read(self.other)
+        cfg['reasoning_effort'] = '4096'
+        self.other.write_text(json.dumps(cfg))
+        gate = self.enable()
+        old = self.svc.engine
+        old.close = mock.Mock()
+        models.remember_config(self.cfg)
+        code, out = self.req('POST', '/models/load', {'model': self.other.stem})
+        self.assertIn('reasoning_effort', str(out))
+        self.assert_rejected_without_teardown(gate, old, code, out)
+
+
+class ContextReload(Served):
+    enable = RuntimePreparation.enable
+
+    def test_context_reload_rejected_during_swap_without_rewriting_target(self):
+        gate = self.enable()
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        target_bytes = self.other.read_bytes()
+        real_build = server.build_runtime
+
+        def build(*args, **kwargs):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return real_build(*args, **kwargs)
+
+        with mock.patch.object(server, 'build_runtime', side_effect=build):
+            gate.load(self.other.name)
+            self.assertTrue(entered.wait(3))
+            try:
+                with self.assertRaisesRegex(ValueError, 'switch|loading'):
+                    self.svc.set_context(8192)
+            finally:
+                release.set()
+                gate.wait()
+        self.assertEqual(self.other.read_bytes(), target_bytes)
+        self.assertIsNone(self.svc.reload)
+        self.assertEqual(self.svc.config_path, str(self.other))
+
+    def test_context_reload_reserves_runtime_before_a_reverse_swap(self):
+        gate = self.enable()
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        target_bytes = self.other.read_bytes()
+        real_restart = self.svc._restart_with
+
+        def restart(n):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            real_restart(n)
+
+        with mock.patch.object(self.svc, '_restart_with', side_effect=restart), \
+                mock.patch.dict(os.environ, {'MAYA_MOCK_RELOAD_S': '0'}):
+            self.svc.set_context(8192)
+            self.assertTrue(entered.wait(3))
+            try:
+                self.assertEqual(gate.active, 1, 'accepted reload must pin its runtime before spawning the thread')
+                gate.load(self.other.name)
+                self.assertEqual(gate.state, 'loading')
+                self.assertEqual(gate.current, self.cfg.name)
+                self.assertIsNone(gate.load_started)
+            finally:
+                release.set()
+                gate.wait()
+        self.assertEqual(self.other.read_bytes(), target_bytes)
+        self.assertEqual(models.flag(models.read(self.cfg)['args'], '--max-context'), '8192')
+        self.assertEqual((gate.current, gate.active), (self.other.name, 0))
+
+    def test_context_reload_does_not_teardown_a_runtime_pinned_for_preparation(self):
+        gate = self.enable()
+        old = self.svc.engine
+        old.close = mock.Mock()
+        with gate.admit(threading.Event(), self.cfg.name):
+            with self.assertRaisesRegex(ValueError, 'request|busy|prepar'):
+                self.svc.set_context(8192)
+        self.assertIsNone(self.svc.reload)
+        old.close.assert_not_called()
+
+
+class FailedIncomingStartup(Served):
+    """Protocol EOF is not OS exit: failed constructors still own their children."""
+    enable = RuntimePreparation.enable
+
+    def test_http_failed_constructor_is_reaped_before_recovery_builder(self):
+        from serve.test_multi import script_exe
+        old, old_log = UnloadedContextReload.lifecycle_engine(self)
+        gate = self.enable('maya')
+        tok = self.d / 'tok'
+        tok.mkdir()
+        (tok / 'vocab.json').touch()
+        events = self.d / 'failed.events'
+        child = self.d / 'failed.py'
+        child.write_text('''#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+log = Path(sys.argv[2])
+with log.open('a') as f: f.write(f'EOF {os.getpid()}\\n')
+os.close(1)
+for line in sys.stdin:
+    if line.strip() == 'QUIT':
+        with log.open('a') as f: f.write(f'QUIT {os.getpid()}\\n')
+        break
+''')
+        child.chmod(0o755)
+        self.other.write_text(json.dumps({
+            'exe': str(script_exe(child)), 'args': [str(events)],
+            'tokenizer': str(tok), 'sampling': {}, 'reasoning_effort': 'none'}))
+        self.cfg.write_text(json.dumps({
+            'exe': str(script_exe(self.d / 'engine.py')), 'args': [str(old_log)],
+            'tokenizer': str(tok), 'sampling': {}, 'reasoning_effort': 'none'}))
+        children, boundaries, failures = [], [], []
+        track, build = server.track_spawned, server.build_runtime
+
+        def tracked(proc):
+            children.append(proc)
+            track(proc)
+
+        def checked_build(*args, **kwargs):
+            boundaries.append([(p.pid, p.poll()) for p in children])
+            return build(*args, **kwargs)
+
+        def cleanup():
+            for p in children:
+                if p.poll() is None:
+                    p.kill()
+                p.wait(timeout=5)
+        self.addCleanup(cleanup)
+        with mock.patch('serve.qwen4_tokenizer.load_tokenizer', return_value=self.svc.tok), \
+                mock.patch.object(server, 'track_spawned', side_effect=tracked), \
+                mock.patch.object(server, 'build_runtime', side_effect=checked_build):
+            for _ in range(2):
+                code, out = self.req('POST', '/models/load', {'model': self.other.stem})
+                self.assertEqual(code, 503, out)
+                self.assertEqual(gate.state, 'failed')
+                failures.append([(p.pid, p.poll()) for p in children])
+            failed = list(children)
+            code, out = self.req('POST', '/models/load', {'model': self.cfg.stem})
+            self.assertEqual(code, 200, out)
+        self.assertEqual(old.proc.poll(), 0)
+        self.assertEqual(len(failed), 2)
+        self.assertEqual(len(boundaries), 3)
+        # Check the real builder boundary first, so RED identifies the orphan,
+        # rather than merely the missing QUIT or a service-state discrepancy.
+        self.assertTrue(all(rc is not None for _, rc in boundaries[-1]),
+                        f'recovery builder reached with failed B alive: {boundaries[-1]}')
+        self.assertEqual([[rc for _, rc in row] for row in failures], [[0], [0, 0]])
+        self.assertEqual([[rc for _, rc in row] for row in boundaries], [[], [0], [0, 0]])
+        self.assertEqual(events.read_text().splitlines(),
+                         [line for p in failed for line in (f'EOF {p.pid}', f'QUIT {p.pid}')])
+        self.assertEqual((gate.state, gate.capacity, self.svc.fifo.capacity), ('ready', 3, 3))
+        self.assertIsNone(self.svc.engine.proc.poll(), 'successful READY must not be cleaned up')
+        self.assertNotIn(self.svc.engine.proc, failed)
+        self.assertFalse(self.svc.unloaded)
+        self.assertEqual((gate.active, gate.queue, gate.requested), (0, [], {}))
+
+    def test_builder_cleanup_error_does_not_skip_other_owned_children(self):
+        import argparse
+        from serve.test_multi import script_exe
+        old, log = UnloadedContextReload.lifecycle_engine(self)
+        self.enable('maya')
+        # enable() deliberately accepts a Mock for HTTP tests. The builder needs
+        # a real launch Namespace: Mock.engine otherwise selects the mock branch
+        # and silently spawns neither of the resources whose cleanup we test.
+        args = argparse.Namespace(engine='maya', config=str(self.other), gpu=None,
+                                  tokenizer='missing', fit_max_tokens=False,
+                                  idle_unload=None, script=None)
+        encoder = self.d / 'encoder.py'
+        encoder.write_text("#!/usr/bin/env python3\nimport sys\nprint('READY', flush=True)\n"
+                           "for line in sys.stdin:\n if line.strip() == 'QUIT': break\n")
+        encoder.chmod(0o755)
+        children, track = [], server.track_spawned
+        def tracked(proc):
+            children.append(proc)
+            track(proc)
+        def cleanup():
+            for p in children:
+                if p.poll() is None:
+                    p.kill()
+                p.wait(timeout=5)
+        self.addCleanup(cleanup)
+        prepared = {'service': self.svc, 'cfg': {},
+                    'vision': ({'exe': str(script_exe(encoder)), 'mmproj': 'unused'},
+                               None, False, None, None),
+                    'spawn': (str(script_exe(self.d / 'engine.py')), [str(log)], None, None, None),
+                    'mixed': None, 'room_card': None}
+        caught = None
+        with mock.patch.object(server, 'track_spawned', side_effect=tracked), \
+                mock.patch.object(server, 'warn_tight_ram', side_effect=RuntimeError('startup failed')), \
+                mock.patch.object(server.Vision, 'close', side_effect=ValueError('encoder cleanup failed')):
+            try:
+                server.build_runtime(args, {}, prepared)
+            except BaseException as error:
+                caught = error
+        self.assertEqual(len(children), 2)
+        self.assertEqual([p.poll() for p in children], [0, 0],
+                         'one cleanup failure must not strand the encoder or engine')
+        self.assertIsInstance(caught, RuntimeError)
+        self.assertEqual(str(caught), 'startup failed')
+        self.assertIsNone(old.proc.poll(), 'the unrelated resident is not owned by this attempt')
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX saturated startup pipe')
+    def test_builder_failure_with_hung_stdin_finishes_without_watchdog(self):
+        import argparse
+        import signal
+        from serve.test_multi import script_exe
+        old, _ = UnloadedContextReload.lifecycle_engine(self)
+        child = self.d / 'hung-ready.py'
+        child.write_text("#!/usr/bin/env python3\nimport signal, time\n"
+                         "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                         "print('READY 4096', flush=True)\ntime.sleep(60)\n")
+        child.chmod(0o755)
+        args = argparse.Namespace(engine='maya')
+        prepared = {'service': self.svc, 'cfg': {}, 'vision': (None, None, False, None, None),
+                    'spawn': (str(script_exe(child)), [], None, None, None),
+                    'mixed': None, 'room_card': None}
+        children, track = [], server.track_spawned
+        full, done, rescue_used = threading.Event(), threading.Event(), threading.Event()
+        def tracked(proc):
+            children.append(proc)
+            track(proc)
+        def fail_after_ready(*unused):
+            fd = children[-1].stdin.fileno()
+            os.set_blocking(fd, False)
+            try:
+                while True:
+                    os.write(fd, b'x' * 4096)
+            except BlockingIOError:
+                full.set()
+            finally:
+                os.set_blocking(fd, True)
+            raise RuntimeError('post-READY failure')
+        def rescue():
+            if full.wait(5) and not done.wait(3):
+                rescue_used.set()
+                children[-1].kill()
+        def cleanup():
+            done.set()
+            watchdog.join(timeout=6)
+            for proc in children:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=5)
+        watchdog = threading.Thread(target=rescue)
+        self.addCleanup(cleanup)
+        watchdog.start()
+        caught = None
+        with mock.patch.object(server, 'track_spawned', side_effect=tracked), \
+                mock.patch.object(server, 'warn_tight_ram', side_effect=fail_after_ready):
+            try:
+                server.build_runtime(args, {}, prepared)
+            except BaseException as error:
+                caught = error
+        done.set()
+        watchdog.join(timeout=6)
+        self.assertEqual(len(children), 1)
+        self.assertTrue(full.is_set())
+        self.assertFalse(rescue_used.is_set(), 'builder called blocking close before bounded abort')
+        self.assertEqual(children[-1].poll(), -signal.SIGKILL)
+        self.assertIsInstance(caught, RuntimeError)
+        self.assertEqual(str(caught), 'post-READY failure')
+        self.assertIsNone(old.proc.poll())
+
+    close_child = staticmethod(lambda eng: UnloadedContextReload.close_child(eng))
+
+
+class UnloadedContextReload(Served):
+    """Real Service/FIFO/residency paths and test-owned protocol children, no GPU."""
+    enable = RuntimePreparation.enable
+
+    def lifecycle_engine(self):
+        log = self.d / 'lifecycle.log'
+        child = self.d / 'engine.py'
+        child.write_text('''#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+log = Path(sys.argv[2])
+ctx = int(sys.argv[sys.argv.index('--max-context') + 1]) if '--max-context' in sys.argv else 4096
+if log.with_suffix('.fail').exists() and str(ctx) in log.with_suffix('.fail').read_text().split():
+    sys.exit(1)
+multi = int(log.with_suffix('.multi').read_text()) if log.with_suffix('.multi').exists() else 3
+with log.open('a') as f: f.write(f'READY {os.getpid()}\\n')
+print(f'READY {ctx} multi={multi}', flush=True)
+for line in sys.stdin:
+    if line.strip() == 'QUIT':
+        with log.open('a') as f: f.write(f'QUIT {os.getpid()}\\n')
+        break
+''')
+        from serve.test_multi import script_exe
+        child.chmod(0o755)
+        eng = server.StrataEngine(script_exe(child), [str(log)])
+        self.addCleanup(self.close_child, eng)
+        self.svc.engine = eng
+        self.svc.fifo.set_capacity(eng.multi)
+        return eng, log
+
+    @staticmethod
+    def close_child(eng):
+        if eng.proc.poll() is None:
+            eng.close()
+        eng.proc.wait(timeout=5)
+
+    def finish_reload(self, gate):
+        with gate.cv:
+            self.assertTrue(gate.cv.wait_for(lambda: gate.active == 0, 30))
+        self.assertFalse(self.svc.fifo.locked())
+
+    def assert_ready(self, gate, eng):
+        self.assertTrue(eng.alive())
+        self.assertFalse(self.svc.unloaded)
+        self.assertEqual((gate.current, gate.state, gate.capacity, self.svc.fifo.capacity),
+                         (self.cfg.name, 'ready', eng.multi, eng.multi))
+        self.assertIsNone(gate.failure)
+        self.assertEqual((gate.active, gate.queue, gate.requested), (0, [], {}))
+
+    def reload_then_swap(self, admit_same):
+        eng, log = self.lifecycle_engine()
+        gate = self.enable()
+        first = eng.proc
+        self.assertEqual(self.svc.unload(), 'unloaded')
+        self.assertEqual(first.poll(), 0)
+        self.assertTrue(self.svc.unloaded)
+        self.assertEqual(gate.state, 'unloaded')
+        self.svc.set_context(8192)
+        self.finish_reload(gate)
+        self.assertEqual(self.svc.reload['state'], 'done')
+        outgoing = eng.proc
+        self.assertIsNot(first, outgoing)
+        self.assertIsNone(outgoing.poll(), 'reload must really start A, not suppress the restart')
+        with self.subTest(boundary='reload publishes lifecycle and capacity'):
+            self.assert_ready(gate, eng)
+        if admit_same:
+            with gate.admit(threading.Event(), self.cfg.name):
+                self.assertIs(self.svc.engine, eng)
+                self.assertIs(eng.proc, outgoing, 'same-model admission must reuse restarted A')
+            with self.subTest(boundary='same-model admission preserves lifecycle'):
+                self.assert_ready(gate, eng)
+        real_build = server.build_runtime
+        ordering = []
+
+        def build(*args, **kwargs):
+            ordering.append((outgoing.poll(), f'QUIT {outgoing.pid}' in log.read_text().splitlines()))
+            return real_build(*args, **kwargs)
+
+        with mock.patch.object(server, 'build_runtime', side_effect=build):
+            gate.load(self.other.name)
+            self.assertEqual(gate.wait(), self.other.name)
+        self.assertEqual(ordering, [(0, True)], 'QUIT and process exit must precede B startup')
+        self.assertEqual(outgoing.poll(), 0, 'must not orphan a still-live outgoing process')
+        self.assertIsNot(self.svc.engine, eng)
+        self.assertFalse(self.svc.unloaded)
+        self.assertEqual((gate.state, gate.capacity, self.svc.fifo.capacity), ('ready', 1, 1))
+
+    def test_unloaded_context_reload_then_direct_swap_reaps_outgoing_before_start(self):
+        self.reload_then_swap(admit_same=False)
+
+    def test_unloaded_context_reload_then_same_model_admission_and_swap_reaps_outgoing(self):
+        self.reload_then_swap(admit_same=True)
+
+
+    def test_swap_reaps_live_process_even_if_unloaded_and_ended_flags_are_stale(self):
+        eng, log = self.lifecycle_engine()
+        gate = self.enable()
+        outgoing = eng.proc
+        self.svc.unloaded = True
+        eng.ended = True  # alive() is not sufficient proof that a process has exited
+        real_build = server.build_runtime
+
+        def build(*args, **kwargs):
+            self.assertEqual(outgoing.poll(), 0)
+            self.assertIn(f'QUIT {outgoing.pid}', log.read_text().splitlines())
+            return real_build(*args, **kwargs)
+
+        with mock.patch.object(server, 'build_runtime', side_effect=build):
+            gate.load(self.other.name)
+            self.assertEqual(gate.wait(), self.other.name)
+        self.assertEqual(outgoing.poll(), 0)
+        self.assertEqual(gate.state, 'ready')
+
+    def test_rejected_swap_queued_behind_unloaded_reload_keeps_recovered_ready_state(self):
+        eng, _ = self.lifecycle_engine()
+        gate = self.enable()
+        self.assertEqual(self.svc.unload(), 'unloaded')
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        restart = self.svc._restart_with
+
+        def blocked(n):
+            entered.set()
+            self.assertTrue(release.wait(30))
+            restart(n)
+
+        with mock.patch.object(self.svc, '_restart_with', side_effect=blocked), \
+                mock.patch.object(server, 'prepare_runtime', side_effect=ValueError('bad B')):
+            self.svc.set_context(8192)
+            self.assertTrue(entered.wait(5))
+            gate.load(self.other.name)
+            with gate.cv:
+                self.assertTrue(gate.cv.wait_for(lambda: gate.state == 'loading' and gate.active == 1, 5))
+            release.set()
+            with self.assertRaisesRegex(server.LoadRejected, 'bad B'):
+                gate.wait()
+        self.assert_ready(gate, eng)
+
+
+    def test_reload_failure_recovers_old_context_and_reconciles_changed_capacity(self):
+        eng, log = self.lifecycle_engine()
+        gate = self.enable()
+        self.assertEqual(self.svc.unload(), 'unloaded')
+        log.with_suffix('.fail').write_text('8192')
+        log.with_suffix('.multi').write_text('2')
+        self.svc.set_context(8192)
+        self.finish_reload(gate)
+        self.assertEqual(self.svc.reload['state'], 'failed')
+        self.assertEqual(eng.max_context, 4096)
+        self.assertEqual(eng.multi, 2)
+        self.assert_ready(gate, eng)
+        with gate.admit(threading.Event(), self.cfg.name):
+            self.assertTrue(eng.alive())
+
+    def test_both_reload_starts_fail_then_same_model_admission_retries(self):
+        eng, log = self.lifecycle_engine()
+        gate = self.enable()
+        log.with_suffix('.fail').write_text('8192 4096')
+        self.svc.set_context(8192)
+        self.finish_reload(gate)
+        self.assertEqual(self.svc.reload['state'], 'failed')
+        self.assertFalse(eng.alive())
+        self.assertIsNotNone(eng.proc.poll())
+        self.assertTrue(self.svc.unloaded)
+        self.assertEqual(gate.state, 'unloaded')
+        self.assertIsNone(gate.failure)
+        log.with_suffix('.fail').unlink()
+        log.with_suffix('.multi').write_text('2')
+        with gate.admit(threading.Event(), self.cfg.name):
+            self.assertTrue(eng.alive())
+            self.assertFalse(self.svc.unloaded)
+        self.assert_ready(gate, eng)
+        self.assertEqual(gate.capacity, 2)
+
+    def test_cancelled_admission_during_reload_releases_ticket_but_not_resident(self):
+        eng, _ = self.lifecycle_engine()
+        gate = self.enable()
+        self.assertEqual(self.svc.unload(), 'unloaded')
+        entered, release, cancel = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        restart = self.svc._restart_with
+        result = []
+
+        def blocked(n):
+            entered.set()
+            self.assertTrue(release.wait(30))
+            restart(n)
+
+        def request():
+            try:
+                with gate.admit(cancel, self.cfg.name):
+                    result.append('admitted')
+            except server.Unavailable as exc:
+                result.append(str(exc))
+
+        with mock.patch.object(self.svc, '_restart_with', side_effect=blocked):
+            self.svc.set_context(8192)
+            self.assertTrue(entered.wait(5))
+            th = threading.Thread(target=request)
+            th.start()
+            try:
+                with gate.cv:
+                    self.assertTrue(gate.cv.wait_for(lambda: len(gate.queue) == 1, 5))
+                cancel.set()
+                with gate.cv:
+                    gate.cv.notify_all()
+                th.join(5)
+                self.assertFalse(th.is_alive())
+                self.assertEqual(result, ['disconnected'])
+                self.assertEqual((gate.active, gate.queue, gate.requested), (1, [], {}))
+            finally:
+                cancel.set()
+                release.set()
+                th.join(5)
+            self.finish_reload(gate)
+        self.assertEqual(gate.wait(), self.cfg.name)  # cancellation doesn't cancel the queued load
+        self.assert_ready(gate, eng)
+
+    def test_unloaded_reload_thread_start_failure_does_not_restart_or_leak_pin(self):
+        eng, _ = self.lifecycle_engine()
+        gate = self.enable()
+        self.assertEqual(self.svc.unload(), 'unloaded')
+        outgoing = eng.proc
+        with mock.patch('threading.Thread.start', side_effect=RuntimeError('no thread')):
+            with self.assertRaisesRegex(RuntimeError, 'no thread'):
+                self.svc.set_context(8192)
+        self.assertIsNone(self.svc.reload)
+        self.assertTrue(self.svc.unloaded)
+        self.assertEqual(gate.state, 'unloaded')
+        self.assertEqual((gate.active, gate.queue, gate.requested), (0, [], {}))
+        self.assertIs(eng.proc, outgoing)
+        self.assertIsNotNone(outgoing.poll())
+        self.assertFalse(self.svc.fifo.locked())
+
+
+    def test_ensure_live_engine_reconciles_stale_unloaded_state_without_restart(self):
+        eng, _ = self.lifecycle_engine()
+        gate = self.enable()
+        outgoing = eng.proc
+        self.svc.unloaded = True
+        gate.state = 'unloaded'
+        self.svc.ensure_engine()
+        self.assertIs(eng.proc, outgoing)
+        self.assert_ready(gate, eng)
+
+    def test_ensure_restart_reconciles_residency_and_changed_capacity(self):
+        eng, log = self.lifecycle_engine()
+        gate = self.enable()
+        self.assertEqual(self.svc.unload(), 'unloaded')
+        outgoing = eng.proc
+        log.with_suffix('.multi').write_text('2')
+        with self.svc.fifo:
+            self.svc.ensure_engine()
+        self.assertIsNot(eng.proc, outgoing)
+        self.assert_ready(gate, eng)
+        self.assertEqual(gate.capacity, 2)
+        self.assertEqual(self.svc.unload(), 'unloaded')
+        self.assertEqual(eng.proc.poll(), 0)
+        self.assertEqual(gate.state, 'unloaded')
+
+    def test_ensure_restart_failure_publishes_unloaded_and_next_attempt_recovers(self):
+        eng, log = self.lifecycle_engine()
+        gate = self.enable()
+        eng.proc.kill()
+        eng.proc.wait(timeout=5)
+        log.with_suffix('.fail').write_text('4096')
+        with self.svc.fifo:
+            with self.assertRaises(RuntimeError):
+                self.svc.ensure_engine()
+        self.assertFalse(eng.alive())
+        self.assertTrue(self.svc.unloaded)
+        self.assertEqual(gate.state, 'unloaded')
+        self.assertIsNone(gate.failure)
+        self.assertEqual((gate.active, gate.queue, gate.requested), (0, [], {}))
+        self.assertFalse(self.svc.fifo.locked())
+        log.with_suffix('.fail').unlink()
+        with self.svc.fifo:
+            self.svc.ensure_engine()
+        self.assert_ready(gate, eng)
+
+    def test_context_restart_reaps_live_process_even_if_ended_is_stale(self):
+        eng, log = self.lifecycle_engine()
+        gate = self.enable()
+        outgoing = eng.proc
+        self.addCleanup(self.close_child, SimpleNamespace(proc=outgoing, close=lambda: outgoing.kill()))
+        eng.ended = True
+        self.svc.set_context(8192)
+        self.finish_reload(gate)
+        self.assertEqual(outgoing.poll(), 0)
+        self.assertIn(f'QUIT {outgoing.pid}', log.read_text().splitlines())
+        self.assert_ready(gate, eng)
+
+
+class SocketSelection(unittest.TestCase):
+    def test_real_supervisor_and_child_keep_listener_policy_when_selecting_remembered_model(self):
+        self.listener_handoff()
+
+    def test_monitor_consent_belongs_to_listener_not_remembered_model(self):
+        for listener_prompt, selected_prompt, shell_prompt, expected in (
+                ('1', '0', '0', True), ('0', '1', '1', False), (None, '1', '0', False)):
+            with self.subTest(listener=listener_prompt, selected=selected_prompt, shell=shell_prompt):
+                self.listener_handoff(listener_prompt, selected_prompt, shell_prompt, expected)
+
+    def listener_handoff(self, listener_prompt=None, selected_prompt='1', shell_prompt='0', expected=False):
+        import maya
+        import tempfile
+
+        class Captured(Exception):
+            pass
+
+        captured = {}
+
+        def serve(svc, **kwargs):
+            captured.update(model=svc.model, config=svc.config_path, residency=svc.residency is not None,
+                            batch=(svc.residency.batch_enabled, svc.residency.batch_max, svc.residency.batch_wait),
+                            monitor_prompts=svc.monitor_prompts,
+                            key=svc.api_key, ui=svc.web_ui, management=svc.model_management,
+                            cors=svc.cors_origins, host=kwargs['host'])
+            raise Captured()
+
+        with tempfile.TemporaryDirectory() as d:
+            listener, selected = Path(d) / 'maya-listener.json', Path(d) / 'maya-selected.json'
+            listener.write_text(json.dumps({'exe': 'fake', 'env': {'MAYA_MODEL_SWITCHING': '1',
+                                            'MAYA_MODEL_BATCH': '1', 'MAYA_MODEL_BATCH_MAX': '2',
+                                            'MAYA_MODEL_BATCH_WAIT_S': '17'},
+                                            'api_key': 'listener-key', 'web_ui': False,
+                                            'model_management': False, 'host': '192.0.2.1',
+                                            'cors_origins': ['https://listener.example']}))
+            selected.write_text(json.dumps({'exe': 'fake', 'model_name': 'remembered-model',
+                                            'api_key': 'target-key', 'web_ui': True, 'model_management': True,
+                                            'env': {'MAYA_MODEL_SWITCHING': '0', 'MAYA_MODEL_BATCH': '0',
+                                                    'MAYA_MODEL_BATCH_MAX': '99',
+                                                    'MAYA_MODEL_BATCH_WAIT_S': '999',
+                                                    'MAYA_MONITOR_PROMPTS': selected_prompt}, 'host': '127.0.0.1'}))
+            if listener_prompt is not None:
+                cfg = json.loads(listener.read_text())
+                cfg['env']['MAYA_MONITOR_PROMPTS'] = listener_prompt
+                listener.write_text(json.dumps(cfg))
+            models.remember_config(selected)
+            with mock.patch.dict(os.environ, {'LISTEN_PID': str(os.getpid()), 'LISTEN_FDS': '1',
+                                             'MAYA_MONITOR_PROMPTS': shell_prompt}, clear=True), \
+                    mock.patch.object(sys, 'stdout', sys.stdout), \
+                    mock.patch.object(server, '_LISTEN_SOCK', object()), \
+                    mock.patch.object(server, 'clean_stale_picture_dirs'), \
+                    mock.patch.object(server, 'stop_signals'), \
+                    mock.patch.object(server, 'serve', side_effect=serve):
+                chosen = maya.service_config(listener)
+                self.assertEqual(chosen, selected)
+                with mock.patch.object(sys, 'argv', ['server.py', '--engine', 'mock', '--config', str(chosen)]):
+                    with self.assertRaises(Captured):
+                        server.main()
+            self.assertEqual(captured, {'model': 'remembered-model', 'config': str(selected), 'residency': True,
+                                        'batch': (True, 2, 17),
+                                        'monitor_prompts': expected,
+                                        'key': 'listener-key', 'ui': False, 'management': False,
+                                        'cors': ['https://listener.example'], 'host': '192.0.2.1'})
+
+
+class DeviceTelemetry(Served):
+    enable = RuntimePreparation.enable
+
+    def test_swap_refreshes_real_sampler_device_map_and_rebinds_engine_watchdog(self):
+        import copy
+        from serve import telemetry
+
+        class FakeCard:
+            def __init__(self, vendor, index):
+                self.vendor, self.index = vendor, index
+
+            def ok(self):
+                return True
+
+            def pci(self):
+                return f'{self.vendor}:{self.index}'
+
+            def name(self):
+                return f'{self.vendor} {self.index}'
+
+            def read(self):
+                return {'util': 80, 'mem_used': 1024, 'mem_total': 2048}
+
+        class FakeReader:
+            def call(self, cmd):
+                return {'gpus': [dict(index=i, ok=True, pci=f'nv:{i}', name=f'nv {i}', util=5)
+                                 for i in cmd['idx']]}
+
+        # Keep the actual Telemetry device selection, metadata, sampling and stop
+        # implementation. Only its physical-device adapters and thread are fake.
+        real_sampler = telemetry.Telemetry
+        samplers = []
+
+        def sampler(**kwargs):
+            tel = real_sampler(**kwargs, reader=FakeReader(), start=False)
+            tel.ps = None  # sandbox /sys has no disk counters; GPU adapters remain real fake-backed paths
+            samplers.append(tel)
+            return tel
+
+        self.enable()
+        self.svc.telemetry.stop()
+        self.svc.telemetry = None
+        self.svc.backend, self.svc.gpu_index, self.svc.gpu_indices = 'cuda', 1, [1]
+        fresh = copy.copy(self.svc)
+        fresh.engine = object.__new__(server.StrataEngine)  # no process or GPU construction
+        fresh.engine.multi, fresh.engine.mixed_on = 0, False
+        fresh.engine.close = mock.Mock()
+        fresh.backend, fresh.gpu_index, fresh.gpu_indices = 'hip', 2, [2, 4]
+        fresh.config_path = str(self.other)
+        fresh.model = 'fake-device-replacement'
+        with mock.patch.object(telemetry, 'Telemetry', side_effect=sampler), \
+                mock.patch.object(telemetry, 'amd_card', side_effect=lambda i: FakeCard('amd', i)), \
+                mock.patch.object(telemetry, 'intel_card', side_effect=lambda i: FakeCard('intel', i)), \
+                mock.patch.object(server, 'build_runtime', return_value=fresh):
+            self.svc.start_telemetry()
+            old = self.svc.telemetry
+            old.sample()
+            self.svc.swap_engine(self.other.name)
+            current = self.svc.telemetry
+            self.assertIsNot(current, old)
+            self.assertTrue(old._stopped.is_set())
+            self.assertEqual(current.cards, [(2, 'amd:2', 'amd 2'), (4, 'amd:4', 'amd 4')])
+            self.assertEqual(current.static['gpu_backend'], 'hip')
+            self.assertEqual([(i, kind, hw) for i, kind, hw, _ in current.sources],
+                             [(2, 'amd', 2), (4, 'amd', 4)])
+            self.assertEqual(fresh.engine.gpu_busy.__self__, self.svc)
+            self.assertEqual(fresh.engine.gpu_busy.__func__, self.svc._gpu_busy.__func__)
+            current.now = current.sample()  # publish the reading as the omitted sampler thread would
+            self.assertTrue(fresh.engine.gpu_busy())
+            current.now = {'gpus': [{'util': 0}]}
+            old.now = {'gpus': [{'util': 100}]}
+            self.assertFalse(fresh.engine.gpu_busy(), 'watchdog must read replacement telemetry, not the outgoing sampler')
+            # A second swap must drop the old device inventory.
+            next_runtime = copy.copy(fresh)
+            next_runtime.engine = object.__new__(server.StrataEngine)
+            next_runtime.engine.multi, next_runtime.engine.mixed_on = 0, False
+            next_runtime.backend, next_runtime.gpu_index, next_runtime.gpu_indices = 'intel', 3, [3]
+            with mock.patch.object(server, 'build_runtime', return_value=next_runtime):
+                self.svc.swap_engine(self.cfg.name)
+            self.assertTrue(current._stopped.is_set())
+            self.assertEqual(self.svc.telemetry.cards, [(3, 'intel:3', 'intel 3')])
+            self.assertEqual(self.svc.telemetry.static['gpu_backend'], 'intel')
+            self.assertIs(next_runtime.engine.gpu_busy.__self__, self.svc)
+        self.assertEqual(len(samplers), 3)
+
+
+class ServiceFailureRecovery(Served):
+    enable = RuntimePreparation.enable
+
+    def test_real_swap_failure_then_rejection_stays_unavailable_until_valid_reload(self):
+        gate = self.enable()
+        models.remember_config(self.cfg)
+        old = self.svc.engine
+        old.close = mock.Mock()
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        real_prepare = server.prepare_runtime
+        invalid = self.d / 'maya-invalid.json'
+        invalid.write_bytes(self.other.read_bytes())
+
+        def prepare(args, cfg):
+            if Path(args.config) == invalid:
+                raise ValueError('superseding target is invalid')
+            return real_prepare(args, cfg)
+
+        def build(*args, **kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError('test synchronization timed out')
+            raise RuntimeError('startup failed after teardown')
+
+        with mock.patch.object(server, 'build_runtime', side_effect=build), \
+                mock.patch.object(server, 'prepare_runtime', side_effect=prepare):
+            gate.load(self.other.name)
+            self.assertTrue(entered.wait(3))
+            gate.load(invalid.name)
+            release.set()
+            with self.assertRaisesRegex(server.Unavailable, 'startup failed after teardown'):
+                gate.wait()
+        old.close.assert_called_once()
+        self.assertTrue(self.svc.unloaded)
+        self.assertEqual(gate.state, 'failed')
+        self.assertEqual(models.current_config(self.cfg), self.cfg)
+        code, out = self.req('POST', '/v1/chat/completions', {
+            'messages': [{'role': 'user', 'content': 'must not run the destroyed resident'}]})
+        self.assertEqual(code, 503, out)
+        gate.load(self.other.name)
+        self.assertEqual(gate.wait(), self.other.name)
+        self.assertFalse(self.svc.unloaded)
+        self.assertIsNot(self.svc.engine, old)
+        self.assertEqual(models.current_config(self.cfg), self.other)
+        code, out = self.req('POST', '/v1/chat/completions', {
+            'messages': [{'role': 'user', 'content': 'replacement is usable'}]})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(out['model'], models.read(self.other)['model_name'])
+        with gate.cv:
+            self.assertTrue(gate.cv.wait_for(lambda: gate.active == 0 and not gate.queue, 2))
+        self.assertEqual((gate.active, gate.queue, gate.capacity), (0, [], self.svc.fifo.capacity))
+
+
+class SupersededFailure(unittest.TestCase):
+    def test_superseded_success_then_rejection_keeps_the_actual_new_resident(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        alive = ['old']
+
+        def swap(target):
+            if target == 'good':
+                alive[0] = 'good'
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError('test synchronization timed out')
+                return 3
+            raise server.LoadRejected('bad target')
+
+        gate = server.Residency('old', swap)
+        gate.load('good')
+        self.assertTrue(entered.wait(3))
+        gate.load('bad')
+        release.set()
+        with self.assertRaisesRegex(server.LoadRejected, 'bad target'):
+            gate.wait()
+        self.assertEqual((gate.current, gate.target, gate.state, gate.capacity), ('good', 'good', 'ready', 3))
+        self.assertIsNone(gate.failure)
+        with gate.admit(threading.Event(), 'good'):
+            self.assertEqual(alive[0], gate.current)
+        self.assertEqual(gate.active, 0)
+
+    def test_rejection_preserves_an_untouched_unloaded_resident(self):
+        gate = server.Residency('old', mock.Mock(side_effect=server.LoadRejected('bad target')), capacity=2)
+        gate.state = 'unloaded'
+        gate.load('bad')
+        with self.assertRaisesRegex(server.LoadRejected, 'bad target'):
+            gate.wait()
+        self.assertEqual((gate.state, gate.current, gate.target, gate.capacity), ('unloaded', 'old', 'old', 2))
+        self.assertIsNone(gate.failure)
+
+    def test_superseded_failure_then_success_installs_the_valid_runtime(self):
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        alive = ['old']
+
+        def swap(target):
+            alive[0] = None
+            if target == 'first':
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError('test synchronization timed out')
+                raise RuntimeError('startup failed')
+            alive[0] = target
+            return 2
+
+        gate = server.Residency('old', swap)
+        gate.load('first')
+        self.assertTrue(entered.wait(3))
+        gate.load('good')
+        release.set()
+        self.assertEqual(gate.wait(), 'good')
+        self.assertEqual((gate.state, gate.capacity), ('ready', 2))
+        self.assertIsNone(gate.failure)
+        with gate.admit(threading.Event(), 'good'):
+            self.assertEqual(alive[0], 'good')
+
+    def test_preflight_rejection_cannot_revive_a_superseded_destroyed_resident(self):
+        entered, release = threading.Event(), threading.Event()
+        alive = [True]
+        self.addCleanup(release.set)
+
+        def swap(target):
+            if target == 'first':
+                alive[0] = False
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError('test synchronization timed out')
+                raise RuntimeError('replacement startup failed after teardown')
+            raise server.LoadRejected('second target is invalid')
+
+        gate = server.Residency('old', swap)
+        gate.load('first')
+        self.assertTrue(entered.wait(3))
+        gate.load('second')
+        release.set()
+        with self.assertRaisesRegex(server.Unavailable, 'startup failed after teardown'):
+            gate.wait()
+        self.assertEqual((gate.state, gate.current, alive[0]), ('failed', 'old', False))
+        with self.assertRaises(server.Unavailable):
+            with gate.admit(threading.Event(), 'old'):
+                self.fail('a destroyed resident must not admit inference')
 
 
 if __name__ == "__main__":
