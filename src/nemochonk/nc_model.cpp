@@ -628,6 +628,23 @@ std::unique_ptr<model> model::load(const std::string & path, const model_load_op
 
     if (!mistral) {
         m->token_embd = &need_in(f, "token_embd.weight", {E, hp.n_vocab});
+        {
+            // The GPU backends look rows up in Q8_0, Q6_K, BF16 or F32 only: another type (Q3_K in community
+            // Q3_K_M GGUFs) is decoded once and stored as Q8_0 (1.06 bytes a value, small enough for VRAM).
+            const uint32_t te = m->token_embd->type;
+            if (opt.gpu_types && te != T_Q8_0 && te != T_Q6_K && te != T_BF16 && te != T_F32 && quant_can_dequantize(te) && E % 32 == 0) {
+                const gguf_tensor & src = *m->token_embd;
+                const uint64_t rb = row_bytes(te, E);
+                const uint64_t qb = row_bytes(T_Q8_0, E);
+                std::vector<uint8_t> buf((size_t) qb * (size_t) hp.n_vocab);
+                std::vector<float> row((size_t) E);
+                for (int64_t r = 0; r < (int64_t) hp.n_vocab; ++r) {
+                    dequantize_row(te, src.data + (uint64_t) r * rb, row.data(), E);
+                    quantize_row(T_Q8_0, row.data(), buf.data() + (uint64_t) r * qb, E);
+                }
+                m->token_embd = add_synth("token_embd.weight", T_Q8_0, {E, (int64_t) hp.n_vocab}, std::move(buf));
+            }
+        }
         m->output = &need_in(f, "output.weight", {E, hp.n_vocab});
         m->output_norm = &need_in(f, "output_norm.weight", {E});
         m->hc_head_read = &need_in(f, "hc_head_read.weight", {S});
@@ -906,6 +923,37 @@ std::unique_ptr<model> model::load(const std::string & path, const model_load_op
         why = own_why + why_off;
     } else {
         m->mtp_note_ = "MTP block built into model";
+    }
+
+    // Dense matrices in a type the GPU backends' products do not take (Q5_K, Q5_0/1, Q4_0/1, as in community
+    // K-quant GGUFs) become Q8_0 copies (nearly lossless: 8-bit values per 32, from 4- or 5-bit ones)
+    {
+        auto needs_q8 = [](uint32_t t) {
+            return t == T_Q5_K || t == T_Q5_0 || t == T_Q5_1 || t == T_Q4_0 || t == T_Q4_1;
+        };
+        auto to_q8 = [&](const gguf_tensor *& tp) {
+            if (!opt.gpu_types || !tp || !needs_q8(tp->type) || tp->ne[2] != 1 || tp->ne[0] % 32 != 0) {
+                return;
+            }
+            const gguf_tensor & src = *tp;
+            const int64_t n = src.ne[0], rows = src.ne[1];
+            const uint64_t rb = row_bytes(src.type, n), qb = row_bytes(T_Q8_0, n);
+            std::vector<uint8_t> buf((size_t) (qb * (uint64_t) rows));
+            std::vector<float> row((size_t) n);
+            for (int64_t r = 0; r < rows; ++r) {
+                dequantize_row(src.type, src.data + (uint64_t) r * rb, row.data(), n);
+                quantize_row(T_Q8_0, row.data(), buf.data() + (uint64_t) r * qb, n);
+            }
+            tp = add_synth(src.name, T_Q8_0, {n, rows}, std::move(buf));
+        };
+        for (layer_tensors & l : m->layers) {
+            for (const gguf_tensor ** f : {&l.wq, &l.wk, &l.wv, &l.wo, &l.wgate, &l.ssm_alpha, &l.ssm_beta, &l.idx_q_b,
+                                           &l.idx_k, &l.idx_proj, &l.ffn_up, &l.ffn_down, &l.ffn_latent_down,
+                                           &l.ffn_latent_up, &l.ffn_up_shexp, &l.ffn_down_shexp, &l.nextn_eh_proj}) {
+                to_q8(*f);
+            }
+        }
+        to_q8(m->output);
     }
 
     m->mtp_ok_ = why.empty();
