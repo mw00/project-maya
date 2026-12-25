@@ -227,6 +227,7 @@ engine family as Hy4-Flash.
 
 - **Status:** all four Maya GGUFs (including the 43.6 GB Maya-XS 8 GB layout for cards under ~10 GB VRAM), the shared 63.4 GB FP8 Engram n-gram table, 1.32 GB BF16 scales file, and on-demand Q8_0 vision projector (`mmproj`) are live on **[peasantsmith/Hy4.1-Flash-Maya-GGUF](https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF)**.
 - **Setup IDs:** `hy4.1-flash-maya-xs` (44.8 GB standard trunk, or 43.6 GB 8 GB layout auto-selected under ~10 GB VRAM), `hy4.1-flash-maya-s` (53.0 GB trunk), `hy4.1-flash-maya-m` (68.4 GB trunk), `hy4.1-flash-maya-l` (89.5 GB trunk). Legacy `hy4-flash-*` IDs and existing installs continue to work unchanged.
+- **KV cache & refusal ablation:** defaults to 8-bit KV (`--kv q8`) with TP shadow-KV DFly2 streaming up to 1M context, and supports opt-in per-request refusal ablation (`--ablate FILE`, off by default with zero overhead when disabled).
 
 ## Hy4-Flash
 

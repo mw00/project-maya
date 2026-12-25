@@ -6,16 +6,25 @@ only what changed and starts; the model is not downloaded again.
 
 ## v1.2.41 - 2026-12-25
 
-Adds the Hy4.1-Flash Maya-XS 8 GB GPU layout to the default Hy4.1-Flash setup picker and model catalog, so cards under about 10 GB of VRAM automatically select the Q4_K attention trunk and fit up to 32K context on 8 GB GPUs.
+Adds the Hy4.1-Flash Maya-XS 8 GB GPU layout and opt-in refusal ablation engine/server support, completes the remaining `#2189` Hy4.1-Flash updates (default `--kv q8`, 1M-context TP shadow-KV DFly2 streaming, and multi-GPU prefill optimizations), delivers Blackwell `sm_120`/`sm_120a` optimizations across DeepSeek-V4, EXL3, and Mistral 5 Nano (`#2008`, `#2009`), adds DSpark sampled drafting and 2-block chaining (`#2014`), and fixes a multi-GPU CUDA chunk-signal deadlock in `maya-ds4` (`#1948`, `#2105`).
 
 Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
 Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
 
 ### Headline Features
 - **Hy4.1-Flash Maya-XS 8 GB layout (`peasantsmith/Hy4.1-Flash-Maya-GGUF`):** Wires `Maya-XS-8GB/Hy4.1-Flash-Maya-XS-8GB-00001-of-00002.gguf_file` (43.6 GB, pinned at revision `d6f9a0ef1fe3d755888ebb8c3c2ece3e3e753e9d` with exact SHA-256 verification) into `tools/hy4/download_41.json` as the `8gb` layout of `hy4.1-flash-maya-xs`. GPUs under about 10 GB of VRAM automatically select it with `--chunk 256 --reserve-gb 0.5 --vram-experts 0` (6.5 / 6.8 GiB at 4K / 8K F16 KV, 7.0 / 7.1 GiB at 16K / 32K Q8 KV) and share the existing 63.4 GB FP8 Engram table, 1.32 GB BF16 scales, and on-demand Q8_0 vision projector.
+- **Hy4.1-Flash refusal ablation engine & server support:** Adds opt-in refusal ablation (`--ablate FILE`, `--ablate-layer`, `--ablate-scale`, `--ablate-default`, per-request `ablate=0|1`, `MAYA_ABLATE_CAPTURE`, and `serve/models.py` `ABLATE_FAMILIES` wiring) to `maya-hy4` across CUDA, AMD HIP, and Intel SYCL (single-GPU, layer-split, and tensor-parallel). Applies pre-fold projection on every layer's attention and FFN residual writes with per-conversation graph key isolation and automatic prefix invalidation on toggle; stays off by default with zero extra VRAM allocation or kernel launches when disabled.
+- **Hy4.1-Flash multi-GPU prefill, default `--kv q8`, & 1M-context TP shadow-KV DFly2 (`#2189`):** Defaults `maya-hy4` to 8-bit KV (`--kv q8`), enables TP shadow-KV DFly2 with KV streaming up to 1M context, mirrors shared KV-streaming host rows from TP member 0 only with 128-bit `uint4` writes, and adds multi-GPU prefill optimizations (`sm_120a` NVFP4 dense/fused-HC/CE ring with `sm120a_binary_ready()` SASS guard, FP8 attention/MoE, and 2-way staggered overlap).
+- **Blackwell `sm_120`/`sm_120a` optimizations for DeepSeek-V4, EXL3, & Mistral 5 Nano (`#2008`, `#2009`):** Adds coherent 256-bit loads, single-barrier `mxfp4_index_score_kernel`, vectorized `hc_pre_norm4_vec8` / `hc_post_inplace4_inv_vec8`, and prompt chunk embedding deduplication in `maya-ds4` / EXL3 (`#2008`), plus native Blackwell `sm_120a`/`sm_121a` block-scaled W4A8 MXFP4 MoE prefill kernels (`nc_sm120a.cu`) with `binary_ready()` dispatch guard in `maya-nemochonk` (`#2009`).
+- **DeepSeek-V4 DSpark sampled drafting, 2-block chaining, & top-k sampler (`#2014`):** Parallelizes head-group norm + `lm_head` across head workers for sampled drafting (`DS4_DSPARK_SAMPLE=1`), extends opt-in 2-block chained DSpark (`DS4_DSPARK_CHAIN=1`) to sampled and single-GPU setups with per-sequence `mtp_chain_graphs` caching, and adds a bit-exact coarse pre-filter in `sampler_kernel`.
 
 ### Fixes
+- **DeepSeek-V4 multi-GPU chunk-signal sync (`#1948`, `#2105`):** Waits on the host CPU (with bounded timeout via `DS4_XFER_TIMEOUT_S`, default 600 s) for cross-group hand-off and KV-source signals before queuing GPU stream waits, preventing multi-GPU CUDA deadlocks under lazy cuBLASLt initialization, elevating `c.src_st` stream priority, and propagating peer abort reasons accurately.
 - **Hub `.gguf_file` handling for `--model-dir` and `--import-model`:** `hy4_layout_in()`, `hy4_model_step()`, and `import_catalog()` now also recognize and link manually downloaded `.gguf_file` Hub files to local `.gguf` names with SHA-256 verification, preventing missing-file or `cannot open or map` errors on 8 GB layouts across Linux and Windows.
+- **Hy4.1-Flash `split_lc` buffer sizing (`#2189`):** Fixes `df.in` allocation sizing in `split_lc` (`std::max<size_t>(2, w) * e`) when `W > 2`.
+
+### Contributors
+Thank you to @needmorevram (`#2008`, `#2009`, `#2014`, `#2189`) for the Blackwell `sm_120`/`sm_120a` optimizations, DSpark sampled drafting and 2-block chaining, and Hy4.1-Flash prefill and KV streaming updates.
 
 ## v1.2.40 - 2026-12-25
 
