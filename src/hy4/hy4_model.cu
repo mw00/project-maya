@@ -12822,10 +12822,8 @@ struct Model::Impl {
     bool stream_pipe() const {
         static const bool on = [] {
             const char* v = std::getenv("HY4_STREAM_PIPE");
-#if defined(MAYA_USE_SYCL) || defined(MAYA_USE_HIP)
             if (v == nullptr || v[0] == '\0') return true;
-#endif
-            return v && std::atoi(v) != 0;
+            return std::atoi(v) != 0;
         }();
         return on;
     }

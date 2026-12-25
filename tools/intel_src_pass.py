@@ -312,7 +312,7 @@ LINE_PATCH = {
     "src/hy4/hy4_model.cu": (   # (the PCI fields: no Intel answer; Linux's APU carve-out reading: a discrete card's is 0)
         (3085, "(double) gpu_own_free(pr.pciDomainID, pr.pciBusID, pr.pciDeviceID)", "0.0"),
         (9899, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
-        (19858, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
+        (19856, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
         # (the prompt route: its turns timed while the CPU lane's 4-bit copies are on trial too - no hold of 64 chunks
         #  of turns; and two windows settle where both put this PC's chunks clearly on one side of the break-even:
         #  include/maya/sycl_compat/hy4/maya_hy4_sycl.h, route_clear)
@@ -381,7 +381,7 @@ LINE_PATCH = {
     ),
     "src/ds4/ds4_iq.cu": (   # (the gate / up's PAIR form for IQ3_XXS's token form alone: on Intel not RW 1's bits -
                              #  hy4_experts_test's token vs window form - so the token form takes the window's RW 1)
-        (2880, "(T == kIQ2_XXS || T == kQ4_0 || (T == kIQ3_XXS && NE == 1))", "(T == kIQ2_XXS || T == kQ4_0)"),
+        (2884, "(T == kIQ2_XXS || T == kQ4_0 || (T == kIQ3_XXS && NE == 1))", "(T == kIQ2_XXS || T == kQ4_0)"),
     ),
     "src/program/generate.cpp": (   # (the start's plain line: how the model is held)
         (1150, "const auto st = model.fast_stats();",
@@ -495,9 +495,9 @@ _DS4_AMD = {"src/ds4/ds4_kernels.cu": (2258, 7625, 7996, 8424, 8448, 8645),
                                      10515, 12967, 22166, 27053, 27127, 28082, 28171, 32774)}
 KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (2841, 5035, 7423, 8677, 12448),
                  "src/hy4/hy4_kernels.cuh": (593,),
-                 "src/hy4/hy4_model.cu": (755, 2721, 5061, 5182, 6897, 12554, 12568, 13359),
+                 "src/hy4/hy4_model.cu": (755, 2721, 5061, 5182, 6897, 12554, 12568, 13357),
                  "src/hy4/hy4_vision.cu": (427, 456, 768, 797, 811),
-                 "src/ds4/ds4_iq.cu": (3, 16, 567, 585, 2146, 2170, 2769, 2781, 2853, 2997, 3026, 3261, 3376, 3715, 3740, 3772, 3896, 4104, 4113, 4415, 4525, 4583)})
+                 "src/ds4/ds4_iq.cu": (3, 16, 567, 585, 2150, 2174, 2773, 2785, 2857, 3001, 3030, 3265, 3397, 3762, 3790, 3822, 3946, 4154, 4163, 4465, 4575, 4633)})
 for _f in sorted(set(_DS4_PEER) | set(_DS4_AMD)):
     KEEP_AMD[_f] = tuple(sorted(_DS4_PEER.get(_f, ()) + _DS4_AMD.get(_f, ())))
 
