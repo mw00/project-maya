@@ -6346,6 +6346,8 @@ void moe_sort(const int* ids, int T, int n_used, int n_exp, int* bounds, int* to
     const int fast = T <= 8192 ? 1 : 0;
     moe_sort_kernel<<<1, 1024, 0, s>>>(ids, T * n_used, n_bins, bounds, tok, row_of, n_used, slot, w, fast);
     if (fast && n_bins > 0) moe_sort_order_kernel<<<(unsigned) n_bins, 256, 0, s>>>(bounds, tok, row_of, n_used);
+#elif defined(MAYA_USE_SYCL)
+    ::maya::sycl_compat::hy4::moe_sort_sycl(ids, T * n_used, n_bins, bounds, tok, row_of, n_used, slot, w, s);
 #else
     moe_sort_kernel<<<1, 1024, 0, s>>>(ids, T * n_used, n_bins, bounds, tok, row_of, n_used, slot, w, 0);
 #endif

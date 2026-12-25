@@ -10,6 +10,9 @@
 #include "ds4_par_exp.h"
 #include "ds4_pdl.cuh"
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
+#if defined(MAYA_USE_SYCL)
+#include <sycl/ext/oneapi/matrix/matrix.hpp>
+#endif
 #if defined(MAYA_USE_HIP) && !defined(MAYA_DS4_IQ_ONLY)   // (#354; maya-mm3 builds ds4_iq.cu without it)
 #include "maya/prefill/moe_mmq.hpp"
 #if defined(MAYA_USE_HIP)
@@ -2964,6 +2967,230 @@ inline const int* mmq_host_bounds_ptr() { return nullptr; }
 #include "ds4_rdna_pf.inc"
 #endif
 
+#if defined(MAYA_USE_SYCL)
+// Intel Arc XMX (joint_matrix FP16 x FP16 -> FP32, sub-group 16) for prompt MoE sets.
+// Tile: 32 rows x 64 outputs per work-group (128 work-items = 8 sub-groups of 16, 4x2 grid of 8x32 tiles).
+// Reuses deq8<T> and exact act_out/act_split so every quant type works identically to NVIDIA/AMD set_tc_kernel.
+inline bool sycl_xmx_fp16_ok() {
+    static const bool ok = [] {
+        const char* no_tc = std::getenv("MAYA_DS4_NO_TC");
+        if (no_tc != nullptr && no_tc[0] == '1') return false;
+        const char* env = std::getenv("MAYA_SYCL_XMX_SET");
+        if (env != nullptr && std::atoi(env) == 0) return false;
+        try {
+            namespace jm = sycl::ext::oneapi::experimental::matrix;
+            namespace ex = sycl::ext::oneapi::experimental;
+            const sycl::device d = ::maya::sycl_compat::default_queue().get_device();
+            if (!d.has(sycl::aspect::ext_intel_matrix)) return false;
+            bool sg16 = false;
+            for (size_t sz : d.get_info<sycl::info::device::sub_group_sizes>()) sg16 = sg16 || sz == 16;
+            if (!sg16) return false;
+            for (const auto& c : d.get_info<ex::info::device::matrix_combinations>()) {
+                if (c.atype != jm::matrix_type::fp16 || c.btype != jm::matrix_type::fp16 ||
+                    c.ctype != jm::matrix_type::fp32 || c.dtype != jm::matrix_type::fp32)
+                    continue;
+                const bool m8 = c.msize == 8 || (c.msize == 0 && c.max_msize >= 8);
+                const bool n16 = c.nsize == 16 || (c.nsize == 0 && c.max_nsize >= 16);
+                const bool k16 = c.ksize == 16 || (c.ksize == 0 && c.max_ksize >= 16);
+                if (m8 && n16 && k16) return true;
+            }
+        } catch (const std::exception&) {
+        }
+        return false;
+    }();
+    return ok;
+}
+
+template <int T, bool GATE_UP, int EPI = 0>
+inline void launch_set_xmx(const SetArgs& a, cudaStream_t s) {
+    namespace jm = sycl::ext::oneapi::experimental::matrix;
+    constexpr int BM_X = 32, BN_X = 64, WG_X = 128;
+    constexpr int XS_LD = 40;          // 32 + 8 padding to avoid SLM bank conflicts
+    constexpr int WG_LD = BN_X + 8;    // 64 + 8 padding to avoid SLM bank conflicts
+    constexpr bool TWO = GATE_UP && kBoth<EPI>;
+    const int Nout = GATE_UP ? a.n_ff : a.n_embd;
+    const size_t gm = (size_t) ((a.max_rows + BM_X - 1) / BM_X);
+    const size_t gn = (size_t) ((Nout + BN_X - 1) / BN_X);
+    const size_t gz = (size_t) a.n_exp;
+    if (gm == 0 || gn == 0 || gz == 0) return;
+    const bool xh_vec = a.xh != nullptr && (((uintptr_t) a.xh & 15) == 0) && ((a.ldx & 7) == 0);
+    sycl::queue& q = ::maya::sycl_compat::queue_of(s);
+    auto& P = ::maya::sycl_compat::prof();
+    const double t0 = P.mode ? P.now() : 0;
+    const sycl::nd_range<3> range({gz, gn, gm * WG_X}, {1, 1, WG_X});
+    q.parallel_for(range, [=](sycl::nd_item<3> it) [[sycl::reqd_sub_group_size(16)]] {
+        auto grp = it.get_group();
+        auto sg = it.get_sub_group();
+        const int e = (int) grp.get_group_id(0);
+        const int by = (int) grp.get_group_id(1);
+        const int bx = (int) grp.get_group_id(2);
+        const int tid = (int) it.get_local_id(2);
+        const int lo = a.bounds[e] - a.row0, hi = a.bounds[e + 1] - a.row0;
+        const int r0 = lo + bx * BM_X;
+        if (r0 >= hi || hi - lo <= a.skip_le) return;
+        if (a.skip_ge > 0 && hi - lo >= a.skip_ge) return;
+
+        auto& tab = *sycl::ext::oneapi::group_local_memory_for_overwrite<uint32_t[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1]>(grp);
+        auto& xs = *sycl::ext::oneapi::group_local_memory_for_overwrite<sycl::half[BM_X * XS_LD]>(grp);
+        struct WMem {
+            sycl::half wg[32 * WG_LD];
+            sycl::half wu[(TWO ? 32 : 1) * WG_LD];
+        };
+        struct OMem {
+            float og[BM_X * 32];
+            float ou[(TWO ? BM_X : 1) * 32];
+        };
+        union TileU {
+            WMem w;
+            OMem o;
+        };
+        auto& u = *sycl::ext::oneapi::group_local_memory_for_overwrite<TileU>(grp);
+        auto& src = *sycl::ext::oneapi::group_local_memory_for_overwrite<int[BM_X]>(grp);
+
+        load_tab<T>(tab);
+        const int nr = min(BM_X, hi - r0);
+        const int c0 = by * BN_X;
+        const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+        const int K = GATE_UP ? a.n_embd : a.n_ff;
+        const size_t rb = row_bytes_t<T>(K);
+        if (tid < BM_X) src[tid] = tid < nr ? (GATE_UP ? a.idx[r0 + tid] : r0 + tid) : -1;
+        sycl::group_barrier(grp);
+
+        const int sg_id = tid >> 4;
+        const int sg_m = sg_id >> 1;
+        const int sg_n = sg_id & 1;
+        const int xr = tid >> 2;
+        const int xq = (tid & 3) * 8;
+        const int xsr = src[xr];
+
+        jm::joint_matrix<sycl::sub_group, float, jm::use::accumulator, 8, 16> ag0, ag1, au0, au1;
+        jm::joint_matrix_fill(sg, ag0, 0.0f);
+        jm::joint_matrix_fill(sg, ag1, 0.0f);
+        if constexpr (TWO) {
+            jm::joint_matrix_fill(sg, au0, 0.0f);
+            jm::joint_matrix_fill(sg, au1, 0.0f);
+        }
+
+        const int nsb = K / 32;
+        for (int kb = 0; kb < nsb; ++kb) {
+            for (int p = 0; p < 2; ++p) {
+                const int idx = tid + p * WG_X;
+                const int tr = idx >> 2;
+                const int tq = idx & 3;
+                float w8[8];
+                if (c0 + tr < Nout) {
+                    deq8<T>(blob + a.tr[GATE_UP ? kRole0<EPI> : 2] + (size_t) (c0 + tr) * rb, kb, tq, tab, w8);
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) w8[j] = 0.0f;
+                }
+#pragma unroll
+                for (int j = 0; j < 8; ++j) u.w.wg[(tq * 8 + j) * WG_LD + tr] = (sycl::half) w8[j];
+                if constexpr (TWO) {
+                    if (c0 + tr < Nout) {
+                        deq8<T>(blob + a.tr[1] + (size_t) (c0 + tr) * rb, kb, tq, tab, w8);
+                    } else {
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) w8[j] = 0.0f;
+                    }
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) u.w.wu[(tq * 8 + j) * WG_LD + tr] = (sycl::half) w8[j];
+                }
+            }
+            if (xh_vec) {
+                sycl::uint4 v{0u, 0u, 0u, 0u};
+                if (xsr >= 0) {
+                    v = *reinterpret_cast<const sycl::uint4*>(a.xh + (size_t) xsr * a.ldx + (size_t) kb * 32 + xq);
+                }
+                *reinterpret_cast<sycl::uint4*>(&xs[xr * XS_LD + xq]) = v;
+            } else {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    sycl::half hv = (sycl::half) 0.0f;
+                    if (xsr >= 0) {
+                        const size_t at = (size_t) xsr * a.ldx + (size_t) kb * 32 + xq + j;
+                        if constexpr (GATE_UP) {
+                            hv = a.xh != nullptr ? sycl::bit_cast<sycl::half>(a.xh[at]) : (sycl::half) a.xf[at];
+                        } else {
+                            hv = sycl::bit_cast<sycl::half>(a.xh[at]);
+                        }
+                    }
+                    xs[xr * XS_LD + xq + j] = hv;
+                }
+            }
+            sycl::group_barrier(grp);
+
+#pragma unroll
+            for (int k0 = 0; k0 < 32; k0 += 16) {
+                jm::joint_matrix<sycl::sub_group, sycl::half, jm::use::a, 8, 16, jm::layout::row_major> mA;
+                jm::joint_matrix<sycl::sub_group, sycl::half, jm::use::b, 16, 16, jm::layout::row_major> mB0, mB1;
+                auto pA = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                    &xs[(sg_m * 8) * XS_LD + k0]);
+                auto pG0 = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                    &u.w.wg[k0 * WG_LD + sg_n * 32]);
+                auto pG1 = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                    &u.w.wg[k0 * WG_LD + sg_n * 32 + 16]);
+                jm::joint_matrix_load(sg, mA, pA, XS_LD);
+                jm::joint_matrix_load(sg, mB0, pG0, WG_LD);
+                jm::joint_matrix_load(sg, mB1, pG1, WG_LD);
+                jm::joint_matrix_mad(sg, ag0, mA, mB0, ag0);
+                jm::joint_matrix_mad(sg, ag1, mA, mB1, ag1);
+                if constexpr (TWO) {
+                    auto pU0 = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                        &u.w.wu[k0 * WG_LD + sg_n * 32]);
+                    auto pU1 = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                        &u.w.wu[k0 * WG_LD + sg_n * 32 + 16]);
+                    jm::joint_matrix_load(sg, mB0, pU0, WG_LD);
+                    jm::joint_matrix_load(sg, mB1, pU1, WG_LD);
+                    jm::joint_matrix_mad(sg, au0, mA, mB0, au0);
+                    jm::joint_matrix_mad(sg, au1, mA, mB1, au1);
+                }
+            }
+            sycl::group_barrier(grp);
+        }
+
+        // Write outputs in two 32-col halves so OMem stays 8 KB (total SLM ~12.8 KB -> higher Xe-core occupancy)
+        for (int half = 0; half < 2; ++half) {
+            auto pOG = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                &u.o.og[(sg_m * 8) * 32 + sg_n * 16]);
+            if (half == 0) jm::joint_matrix_store(sg, ag0, pOG, 32, jm::layout::row_major);
+            else jm::joint_matrix_store(sg, ag1, pOG, 32, jm::layout::row_major);
+            if constexpr (TWO) {
+                auto pOU = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(
+                    &u.o.ou[(sg_m * 8) * 32 + sg_n * 16]);
+                if (half == 0) jm::joint_matrix_store(sg, au0, pOU, 32, jm::layout::row_major);
+                else jm::joint_matrix_store(sg, au1, pOU, 32, jm::layout::row_major);
+            }
+            sycl::group_barrier(grp);
+
+            for (int i = tid; i < nr * 32; i += WG_X) {
+                const int r = i >> 5;
+                const int j = i & 31;
+                const int c = c0 + ((j & 16) << 1) + half * 16 + (j & 15);
+                if (c >= Nout) continue;
+                const size_t lr = (size_t) (r0 + r);
+                const float gv = u.o.og[i];
+                if constexpr (!GATE_UP) {
+                    a.y[lr * a.ldo + c] = gv;
+                } else if constexpr (TWO) {
+                    a.h[lr * a.ldo + c] = sycl::bit_cast<uint16_t>((sycl::half) act_out<EPI>(gv, u.o.ou[i], a.limit));
+                } else if constexpr (EPI == 2) {
+                    a.graw[lr * a.n_ff + c] = gv;
+                } else {
+                    a.h[lr * a.ldo + c] = sycl::bit_cast<uint16_t>((sycl::half) act_split(a.graw[lr * a.n_ff + c], gv, a.limit, a.act));
+                }
+            }
+            if (half == 0) sycl::group_barrier(grp);
+        }
+    });
+    if (P.mode) {
+        const double t1 = P.now();
+        if (P.mode >= 2) q.wait();
+        P.add(GATE_UP ? "set_xmx_gu_sycl" : "set_xmx_dn_sycl", t1 - t0, P.now() - t1);
+    }
+}
+#endif
+
 template <int T, bool GU, int EPI = 0>
 void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
 #if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
@@ -2986,6 +3213,14 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
         }
         pdl_launch(set_tc_kernel<T, GU, EPI>, grid, kThreads, 0, s, b);
         return;
+    }
+#endif
+#if defined(MAYA_USE_SYCL)
+    if constexpr (EPI == 0) {
+        if (sycl_xmx_fp16_ok() && a.max_rows > a.skip_le && a.max_rows > 8) {
+            launch_set_xmx<T, GU, 0>(a, s);
+            return;
+        }
     }
 #endif
     if (a.max_rows <= 16) {   // (a block of 64 rows would do 64 rows' FMAs for the few there are)
