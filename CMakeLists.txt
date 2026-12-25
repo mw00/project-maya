@@ -1088,6 +1088,20 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/idle_gate_test.cpp")
   add_test(NAME idle_gate_test COMMAND idle_gate_test)
 endif()
 
+# ---- maya_decensor (portable runtime orthogonal-projection decensor core) ---
+# Pure backend-neutral C++ (MIT, zero GPU/ggml dependency): prose-protected basis
+# solver (prose_pc32_gs_v1), portable GGUF v3 map I/O, deterministic fingerprinting,
+# contrast prompt corpus, and CPU reference projection.  Complements the existing
+# single-direction GPU --ablate path without touching any backend or engine license path.
+add_library(maya_decensor STATIC src/core/runtime_decensor.cpp)
+target_include_directories(maya_decensor PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(maya_decensor PUBLIC maya_artifact)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime_decensor_test.cpp")
+  add_executable(runtime_decensor_test tests/runtime_decensor_test.cpp)
+  target_link_libraries(runtime_decensor_test PRIVATE maya_decensor)
+  add_test(NAME runtime_decensor_test COMMAND runtime_decensor_test)
+endif()
+
 # ---- maya_plan ----------------------------------------------------------
 # Also header-only.  A "planner" that hides state would be one whose decision is not inspectable, and the
 # whole point of P1.S9 is that the decision is arithmetic you can check by hand.
