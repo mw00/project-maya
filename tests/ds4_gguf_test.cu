@@ -3043,6 +3043,73 @@ void test_engram_q5k(cudaStream_t s) {
                     bad, at, at < got.size() ? got[at] : 0.0f, at < got.size() ? want[at] : 0.0f);
     cudaFree(d_rows), cudaFree(d_out);
 }
+void test_engram_staging(cudaStream_t s) {
+    const int T = 3, cols = 5, n = T * cols;
+    const std::pair<int, int> types[] = {{GGML_TYPE_Q8_0, maya::ds4::kEngramQ8},
+                                       {GGML_TYPE_Q4_K, maya::ds4::kEngramQ4}, {GGML_TYPE_Q6_K, 1},
+                                       {GGML_TYPE_IQ4_NL, 2}, {GGML_TYPE_Q5_K, 3}, {GGML_TYPE_F32, 0}};
+    for (int hd : {256, 512, 1024}) {
+        for (const auto& tf : types) {
+            const auto* trait = ggml_get_type_traits((ggml_type) tf.first);
+            const size_t rb = tf.second == 0 ? (size_t) hd : ggml_row_size((ggml_type) tf.first, hd);
+            const size_t stride = maya::ds4::eg_code_stride(hd);
+            const size_t per = cols * maya::ds4::eg_staged_row_bytes(hd);
+            std::vector<float> input((size_t) n * hd), want(input.size());
+            for (auto& x : input) x = frand();
+            std::vector<uint8_t> packed((size_t) n * rb);
+            if (tf.second == 0) {
+                for (size_t i = 0; i < packed.size(); ++i) {
+                    const uint8_t code = (uint8_t) (8 + i % 112);
+                    packed[i] = code | (i % 2 ? 0x80 : 0);
+                    want[i] = std::ldexp(1.0f + (code & 7) / 8.0f, (code >> 3) - 7) * (i % 2 ? -1.0f : 1.0f);
+                }
+            } else {
+                trait->from_float_ref(input.data(), packed.data(), n * hd);
+                trait->to_float(packed.data(), want.data(), n * hd);
+            }
+            std::vector<uint8_t> rows((size_t) n * stride + (size_t) n * hd / 32, 0xa5);
+            std::vector<uint8_t> tokens(T * per, 0x5a);
+            for (int i = 0; i < n; ++i) {
+                std::memcpy(rows.data() + i * stride, packed.data() + i * rb, rb);
+                std::memcpy(tokens.data() + (i / cols) * per + (i % cols) * stride, packed.data() + i * rb, rb);
+                if (tf.second == 0) {
+                    std::memset(rows.data() + n * stride + (size_t) i * hd / 32, 127, hd / 32);
+                    std::memset(tokens.data() + (i / cols) * per + cols * stride + (size_t) (i % cols) * hd / 32, 127, hd / 32);
+                }
+            }
+            uint8_t* d_rows = dev(rows);
+            uint8_t* d_tokens = dev(tokens);
+            float* d_out = dev(std::vector<float>(input.size()));
+            maya::ds4::engram_dequant(d_rows, d_rows + n * stride, n, hd, d_out, s, tf.second);
+            CU(cudaStreamSynchronize(s));
+            auto got = host(d_out, input.size());
+            const bool single = std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) == 0;
+            maya::ds4::engram_dequant_tok(d_tokens, per, cols, T, hd, d_out, s, tf.second);
+            CU(cudaStreamSynchronize(s));
+            got = host(d_out, input.size());
+            const bool batch = std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) == 0;
+            uint16_t* d_half = dev(std::vector<uint16_t>(input.size()));
+            maya::ds4::engram_dequant_tok_f16(d_tokens, per, cols, T, hd, d_half, s, tf.second);
+            CU(cudaStreamSynchronize(s));
+            const auto got_half = host(d_half, input.size());
+            bool half_ok = true;
+            for (size_t i = 0; i < want.size(); ++i) {
+                const __half ref = __float2half_rn(want[i]);
+                if (std::memcmp(&ref, &got_half[i], sizeof(uint16_t)) != 0) {
+                    half_ok = false;
+                    break;
+                }
+            }
+            cudaFree(d_half);
+            const bool bytes = tf.second == 0 || maya::ds4::eg_block_row_bytes(tf.second, hd) == rb;
+            if (!single || !batch || !half_ok || !bytes) ++g_fail;
+            std::printf("Engram %-7s hd=%d, production row/token staging: %s\n", tf.second == 0 ? "FP8" : trait->type_name, hd,
+                        single && batch && half_ok && bytes ? "ok" : "FAIL");
+            cudaFree(d_rows), cudaFree(d_tokens), cudaFree(d_out);
+        }
+    }
+}
+
 void test_q6k_host() {
     const int nb = 512;
     std::vector<uint8_t> w = q_rand(gg::iq::kQ6_K, 1, nb * 256);
@@ -3915,6 +3982,10 @@ int main(int argc, char** argv) {
         std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
         return g_fail ? 1 : 0;
     }
+    if (argc >= 2 && std::strcmp(argv[1], "--engram") == 0) {
+        test_engram_staging(s);
+        return g_fail ? 1 : 0;
+    }
     if (argc >= 2 && std::strcmp(argv[1], "--kv") == 0) {   // the caches' packing alone
         test_kv_pack(s);
         g_fail += test_index_ref(s);
@@ -3946,6 +4017,7 @@ int main(int argc, char** argv) {
     g_fail += test_index_ref(s);
     test_router_rows(s);
     test_mv(s);
+    test_engram_staging(s);
     test_engram_q6k(s);
     test_engram_iq4nl(s);
     test_engram_q5k(s);

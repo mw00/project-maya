@@ -1908,7 +1908,7 @@ size_t type_row_bytes(int type, int64_t k) {
     return iq::mv_supported(type) && k % iq::block_values(type) == 0 ? iq::row_bytes(type, k) : 0;
 }
 int type_block(int type) { return type == kTypeMXFP4 ? kMxBlock : iq::mv_supported(type) ? iq::block_values(type) : 0; }
-bool expert_type_ok(int type) { return type == kTypeMXFP4 || iq::supported(type); }
+bool expert_type_ok(int type) { return type == kTypeMXFP4 || iq::supported(type) || type == iq::kQ6_K; }
 const char* type_name(int type) { return type == kTypeMXFP4 ? "MXFP4" : iq::name(type); }
 
 namespace {
@@ -1934,7 +1934,7 @@ bool iq_args(const x3::ExpertLayout& lay, int n_embd, int n_ff, float limit, iq:
     ia.pexp = lane_parity_on() ? 1 : 0;
     // (a row of the role's inputs in whole blocks: 256 values, IQ4_NL's 32)
     if (gu ? ia.tg != expert_type(lay, 1) || !iq::supported(ia.tg) || n_embd % iq::block_values(ia.tg) != 0
-           : !iq::supported(ia.td) || n_ff % iq::block_values(ia.td) != 0) {
+           : !iq::down_supported(ia.td) || n_ff % iq::block_values(ia.td) != 0) {
         std::fprintf(stderr, "ds4 gguf %s: expert types %s / %s / %s (n_embd %d, n_ff %d) not covered\n", who,
                      type_name(expert_type(lay, 0)), type_name(expert_type(lay, 1)), type_name(expert_type(lay, 2)),
                      n_embd, n_ff);

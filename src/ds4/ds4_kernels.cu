@@ -4742,8 +4742,8 @@ __global__ void engram_dequant_kernel(const uint8_t* __restrict__ rows, const ui
     pdl_wait();
     pdl_trigger();
     const int r = blockIdx.x;
-    if (fmt >= 4) {
-        const uint8_t* rr = rows + (size_t) r * hd;
+    if (fmt == 4 || fmt == 5) {
+        const uint8_t* rr = rows + (size_t) r * eg_code_stride(hd);
         const uint8_t* ss = scales + (size_t) r * (hd / 32);
         for (int e = threadIdx.x; e < hd; e += blockDim.x)
             out[(size_t) r * hd + e] = eg_fitq_value(rr, ss, e, fmt);
@@ -4751,11 +4751,11 @@ __global__ void engram_dequant_kernel(const uint8_t* __restrict__ rows, const ui
     }
     if (fmt != 0) {   // (ggml Q6_K / IQ4_NL / Q5_K blocks at the row's start: eg_block_value)
         for (int e = threadIdx.x; e < hd; e += blockDim.x)
-            out[(size_t) r * hd + e] = eg_block_value(rows + (size_t) r * hd, e, fmt);
+            out[(size_t) r * hd + e] = eg_block_value(rows + (size_t) r * eg_code_stride(hd), e, fmt);
         return;
     }
     for (int e = threadIdx.x; e < hd; e += blockDim.x) {
-        const float hv = e4m3_value(rows[(size_t) r * hd + e]);
+        const float hv = e4m3_value(rows[(size_t) r * eg_code_stride(hd) + e]);
         const uint8_t sb = scales[(size_t) r * (hd / 32) + e / 32];
         const float s = sb == 0xffu ? __int_as_float(0x7fc00000) : (sb == 0 ? 5.877471754111438e-39f
                                                                             : __uint_as_float((uint32_t) sb << 23));
@@ -6672,9 +6672,9 @@ __global__ void engram_dequant_tok_kernel(const uint8_t* __restrict__ src, size_
     pdl_wait();
     pdl_trigger();
     const int r = blockIdx.x, t = r / cols, c = r - t * cols;
-    const uint8_t* rows = src + (size_t) t * per + (size_t) c * hd;
-    const uint8_t* scales = src + (size_t) t * per + (size_t) cols * hd + (size_t) c * (hd / 32);
-    if (fmt >= 4) {
+    const uint8_t* rows = src + (size_t) t * per + (size_t) c * eg_code_stride(hd);
+    const uint8_t* scales = src + (size_t) t * per + (size_t) cols * eg_code_stride(hd) + (size_t) c * (hd / 32);
+    if (fmt == 4 || fmt == 5) {
         for (int e = threadIdx.x; e < hd; e += blockDim.x)
             out[(size_t) r * hd + e] = eg_fitq_value(rows, scales, e, fmt);
         return;
@@ -6698,8 +6698,13 @@ __global__ void engram_dequant_tok_f16_kernel(const uint8_t* __restrict__ src, s
     pdl_wait();
     pdl_trigger();
     const int r = blockIdx.x, t = r / cols, c = r - t * cols;
-    const uint8_t* rows = src + (size_t) t * per + (size_t) c * hd;
-    const uint8_t* scales = src + (size_t) t * per + (size_t) cols * hd + (size_t) c * (hd / 32);
+    const uint8_t* rows = src + (size_t) t * per + (size_t) c * eg_code_stride(hd);
+    const uint8_t* scales = src + (size_t) t * per + (size_t) cols * eg_code_stride(hd) + (size_t) c * (hd / 32);
+    if (fmt == 4 || fmt == 5) {
+        for (int e = threadIdx.x; e < hd; e += blockDim.x)
+            out[(size_t) r * hd + e] = __half_as_ushort(__float2half_rn(eg_fitq_value(rows, scales, e, fmt)));
+        return;
+    }
     if (fmt != 0) {
         for (int e = threadIdx.x; e < hd; e += blockDim.x)
             out[(size_t) r * hd + e] = __half_as_ushort(__float2half_rn(eg_block_value(rows, e, fmt)));

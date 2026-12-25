@@ -10,6 +10,18 @@
 namespace maya::ds4 {
 
 constexpr int kQ6kBytes = 210;
+constexpr int kEngramQ8 = 6;
+constexpr int kEngramQ4 = 7;
+constexpr int kQ4BlockBytes = 144;
+constexpr int kQ8BlockBytes = 34;
+
+// Uniform staging stride fits a complete Q8_0 row. Older formats retain their separate scale area.
+__host__ __device__ constexpr int eg_code_stride(int hd) {
+    return hd + 2 * (hd / 32);
+}
+__host__ __device__ constexpr int eg_staged_row_bytes(int hd) {
+    return eg_code_stride(hd) + hd / 32;
+}
 
 __device__ __forceinline__ float q6k_value(const uint8_t* __restrict__ b, int i) {
     const uint8_t* ql = b;
@@ -148,6 +160,26 @@ inline void q6k_values(const uint8_t* b, float* y) {
 
 // value e of an Engram row in format fmt (1 Q6_K, 2 IQ4_NL, 3 Q5_K; the row's blocks from its start)
 __device__ __forceinline__ float eg_block_value(const uint8_t* __restrict__ row, int e, int fmt) {
+    if (fmt == kEngramQ4) {
+        const uint8_t* block = row + (size_t) (e / 256) * kQ4BlockBytes;
+        const uint8_t* scales = block + 4;
+        const int i = e % 256, group = i / 32;
+        const int scale = group < 4 ? scales[group] & 63
+            : (scales[group + 4] & 15) | ((scales[group - 4] >> 6) << 4);
+        const int min_scale = group < 4 ? scales[group + 4] & 63
+            : (scales[group + 4] >> 4) | ((scales[group] >> 6) << 4);
+        const int packed = block[16 + (i / 64) * 32 + i % 32];
+        const int q = (group & 1) ? packed >> 4 : packed & 15;
+        const float d = __half2float(__ushort_as_half((unsigned short) (block[0] | (block[1] << 8))));
+        const float dmin = __half2float(__ushort_as_half((unsigned short) (block[2] | (block[3] << 8))));
+        return __fsub_rn(__fmul_rn(__fmul_rn(d, (float) scale), (float) q),
+                         __fmul_rn(dmin, (float) min_scale));
+    }
+    if (fmt == kEngramQ8) {
+        const uint8_t* block = row + (size_t) (e / 32) * kQ8BlockBytes;
+        const float scale = __half2float(__ushort_as_half((unsigned short) (block[0] | (block[1] << 8))));
+        return __fmul_rn(scale, (float) reinterpret_cast<const int8_t*>(block + 2)[e % 32]);
+    }
     return fmt == 1   ? q6k_value(row + (size_t) (e / 256) * kQ6kBytes, e % 256)
            : fmt == 3 ? q5k_value(row + (size_t) (e / 256) * kQ5kBytes, e % 256)
                       : iq4nl_value(row + (size_t) (e / 32) * kIq4nlBytes, e % 32);
@@ -155,6 +187,8 @@ __device__ __forceinline__ float eg_block_value(const uint8_t* __restrict__ row,
 
 // the bytes of an Engram row of hd values in a GGUF block format (fmt as above), its scales inside
 inline uint32_t eg_block_row_bytes(int fmt, int hd) {
+    if (fmt == kEngramQ4) return (uint32_t) (hd / 256 * kQ4BlockBytes);
+    if (fmt == kEngramQ8) return (uint32_t) (hd / 32 * kQ8BlockBytes);
     return (uint32_t) (fmt == 1 ? hd / 256 * kQ6kBytes : fmt == 3 ? hd / 256 * kQ5kBytes : hd / 32 * kIq4nlBytes);
 }
 
