@@ -2561,7 +2561,464 @@ void bench_set() {
     }
 }
 
+static void bench_opt_err(const std::vector<float>& got, const std::vector<float>& ref, double& max_abs,
+                          double& rel_l2, double& rms, bool& finite) {
+    max_abs = 0.0;
+    double err2 = 0.0, ref2 = 0.0;
+    finite = got.size() == ref.size();
+    const size_t n = std::min(got.size(), ref.size());
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) {
+            finite = false;
+            continue;
+        }
+        const double d = (double) got[i] - (double) ref[i];
+        max_abs = std::max(max_abs, std::fabs(d));
+        err2 += d * d;
+        ref2 += (double) ref[i] * (double) ref[i];
+    }
+    rms = n > 0 ? std::sqrt(ref2 / (double) n) : 0.0;
+    rel_l2 = ref2 > 0.0 ? std::sqrt(err2 / ref2) : std::sqrt(err2);
+}
+
+__global__ void bench_acc_scatter_kernel(float* acc, const float* __restrict__ y, const int* __restrict__ row_tok,
+                                         const float* __restrict__ row_w, int rows, int dim) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = blockIdx.y;
+    if (c >= dim || r >= rows) return;
+    atomicAdd(acc + (size_t) row_tok[r] * dim + c, y[(size_t) r * dim + c] * row_w[r]);
+}
+
+// Microbenchmark for HIP RDNA3 pre-rotated down h16 handoff, fused MoE scatter-add, and SetArgs::eptr parity.
+void bench_set_opt() {
+    int dev = 0;
+    cudaDeviceProp prop{};
+    CK(cudaGetDevice(&dev));
+    CK(cudaGetDeviceProperties(&prop, dev));
+    std::printf("exl3_test --bench-set-opt on %s (K2=5, cb=2, 2.5 bpw)\n", prop.name);
+    std::printf("  %-14s %4s %4s %5s | %-15s | %8s %8s %8s | %7s | %9s %9s %s\n",
+                "shape", "nexp", "r/e", "rows", "arm", "gu_ms", "dn_ms", "tot_ms", "speedup", "rel_l2", "worst/rms", "st");
+    struct Shape { int E, F; const char* tag; };
+    const Shape shapes[] = {
+        {5120, 1152, "5120x1152"},
+        {5120, 2304, "5120x2304"},
+    };
+    struct Case { int ne, re; };
+    const Case cases[] = {
+        {4, 16},
+        {4, 32},
+        {4, 64},
+        {2, 192},
+    };
+    constexpr int T = 1024;
+    constexpr int kWarm = 3, kIters = 10;
+    constexpr float kLimit = 10.0f;
+    cudaEvent_t e0, e1, e2;
+    CK(cudaEventCreate(&e0));
+    CK(cudaEventCreate(&e1));
+    CK(cudaEventCreate(&e2));
+    for (const Shape& sh : shapes) {
+        const int E = sh.E, F = sh.F, k2 = 5;
+        ex::ExpertLayout lay;
+        lay.cb = 2;
+        size_t at = 0;
+        for (int r = 0; r < 3; ++r) {
+            const int k = r < 2 ? E : F, n = r < 2 ? F : E;
+            lay.k2[r] = k2;
+            lay.trellis[r] = at;
+            at += ex::trellis_bytes_k2(k, n, k2);
+            lay.suh[r] = at;
+            at += 2 * (size_t) k;
+            lay.svh[r] = at;
+            at += 2 * (size_t) n;
+        }
+        const size_t stride = (at + 255) / 256 * 256;
+        g_rng.seed(20261224u ^ (uint64_t) F);
+        std::vector<uint8_t> blob(stride);
+        for (int r = 0; r < 3; ++r) {
+            const HostMat p = make_mat(r < 2 ? E : F, r < 2 ? F : E, k2, 2);
+            std::memcpy(&blob[lay.trellis[r]], p.tr.data(), p.tr.size() * 4);
+            std::memcpy(&blob[lay.suh[r]], p.suh.data(), p.suh.size() * 2);
+            std::memcpy(&blob[lay.svh[r]], p.svh.data(), p.svh.size() * 2);
+        }
+        const int max_ne = 4, max_rows = 384;
+        uint8_t* d_blob = nullptr;
+        CK(cudaMalloc(&d_blob, (size_t) max_ne * stride));
+        CK(cudaMemcpy(d_blob, blob.data(), stride, cudaMemcpyHostToDevice));
+        for (int e = 1; e < max_ne; ++e)
+            CK(cudaMemcpy(d_blob + (size_t) e * stride, d_blob, stride, cudaMemcpyDeviceToDevice));
+        const std::vector<float> hx = rand_x(T * E, 0.2f);
+        float* d_x = dev_copy(hx);
+        uint16_t* d_h = nullptr;
+        float* d_y = nullptr;
+        float* d_acc = nullptr;
+        CK(cudaMalloc(&d_h, (size_t) max_rows * F * 2));
+        CK(cudaMalloc(&d_y, (size_t) max_rows * E * 4));
+        CK(cudaMalloc(&d_acc, (size_t) T * E * 4));
+        CK(cudaDeviceSynchronize());
+        for (const Case& cs : cases) {
+            const int NE = cs.ne, RE = cs.re, rows = NE * RE;
+            std::vector<int> bounds = {0}, row_tok;
+            std::vector<float> row_w;
+            std::uniform_real_distribution<float> wu(0.1f, 0.5f);
+            for (int e = 0; e < NE; ++e) {
+                for (int j = 0; j < RE; ++j) {
+                    row_tok.push_back((e * 17 + j * 13) % T);
+                    row_w.push_back(wu(g_rng));
+                }
+                bounds.push_back((int) row_tok.size());
+            }
+            int* d_bounds = dev_copy(bounds);
+            int* d_rtok = dev_copy(row_tok);
+            float* d_rw = dev_copy(row_w);
+            struct Arm { const char* name; bool pr, facc; };
+            const Arm arms[] = {
+                {"base", false, false},
+                {"prerot", true, false},
+                {"fused_acc", false, true},
+                {"prerot+facc", true, true},
+            };
+            std::vector<float> ref_acc;
+            double base_tot = 0.0;
+            for (int ai = 0; ai < 4; ++ai) {
+                const Arm& ar = arms[ai];
+                ex::SetArgs sa;
+                sa.wbase = d_blob;
+                sa.stride = stride;
+                sa.lay = lay;
+                sa.n_exp = NE;
+                sa.bounds = d_bounds;
+                sa.row0 = 0;
+                sa.max_rows = RE;
+                sa.n_embd = E;
+                sa.n_ff = F;
+                sa.limit = kLimit;
+                sa.pre_rot_down = ar.pr;
+                sa.acc_tok = ar.facc ? d_rtok : nullptr;
+                sa.acc_w = ar.facc ? d_rw : nullptr;
+                auto run_once = [&](float& gu_ms, float& dn_ms) {
+                    CK(cudaMemsetAsync(d_acc, 0, (size_t) T * E * 4, 0));
+                    CK(cudaEventRecord(e0, 0));
+                    ex::set_gate_up(sa, d_x, E, d_rtok, d_h, F, 0);
+                    CK(cudaEventRecord(e1, 0));
+                    if (ar.facc) {
+                        ex::set_down(sa, d_h, F, d_acc, E, 0);
+                    } else {
+                        ex::set_down(sa, d_h, F, d_y, E, 0);
+                        bench_acc_scatter_kernel<<<dim3((E + 255) / 256, rows), 256, 0, 0>>>(d_acc, d_y, d_rtok, d_rw,
+                                                                                             rows, E);
+                    }
+                    CK(cudaEventRecord(e2, 0));
+                    CK(cudaEventSynchronize(e2));
+                    CK(cudaEventElapsedTime(&gu_ms, e0, e1));
+                    CK(cudaEventElapsedTime(&dn_ms, e1, e2));
+                };
+                float tmp_g = 0, tmp_d = 0;
+                for (int i = 0; i < kWarm; ++i) run_once(tmp_g, tmp_d);
+                std::vector<float> got_acc = host_copy(d_acc, (size_t) T * E);
+                double max_abs = 0.0, rel_l2 = 0.0, rms = 0.0;
+                bool finite = true;
+                bool ok = true;
+                if (ai == 0) {
+                    ref_acc = std::move(got_acc);
+                    for (float v : ref_acc)
+                        if (!std::isfinite(v)) finite = false;
+                    ok = finite;
+                } else {
+                    bench_opt_err(got_acc, ref_acc, max_abs, rel_l2, rms, finite);
+                    ok = finite && rel_l2 <= 5e-3;
+                    if (!ok) ++g_fail;
+                }
+                std::vector<double> gus, dns, tots;
+                for (int i = 0; i < kIters; ++i) {
+                    float gm = 0, dm = 0;
+                    run_once(gm, dm);
+                    gus.push_back(gm);
+                    dns.push_back(dm);
+                    tots.push_back(gm + dm);
+                }
+                std::sort(gus.begin(), gus.end());
+                std::sort(dns.begin(), dns.end());
+                std::sort(tots.begin(), tots.end());
+                const double gu_med = gus[kIters / 2], dn_med = dns[kIters / 2], tot_med = tots[kIters / 2];
+                if (ai == 0) base_tot = tot_med;
+                const double spd = tot_med > 0 ? base_tot / tot_med : 0.0;
+                std::printf("  %-14s %4d %4d %5d | %-15s | %8.3f %8.3f %8.3f | %6.3fx | %9.2e %9.2e %s\n",
+                            sh.tag, NE, RE, rows, ar.name, gu_med, dn_med, tot_med, spd, rel_l2,
+                            rms > 0 ? max_abs / rms : 0.0, ok ? "ok" : "FAIL");
+            }
+            // Verify SetArgs::eptr non-contiguous pointer batching matches contiguous wbase (bit-exact)
+            {
+                std::vector<unsigned long long> eptrs((size_t) NE);
+                for (int e = 0; e < NE; ++e) eptrs[(size_t) e] = (unsigned long long) (d_blob + (size_t) e * stride);
+                unsigned long long* d_eptr = dev_copy(eptrs);
+                ex::SetArgs sa;
+                sa.wbase = nullptr;
+                sa.stride = 0;
+                sa.eptr = d_eptr;
+                sa.lay = lay;
+                sa.n_exp = NE;
+                sa.bounds = d_bounds;
+                sa.row0 = 0;
+                sa.max_rows = RE;
+                sa.n_embd = E;
+                sa.n_ff = F;
+                sa.limit = kLimit;
+                sa.pre_rot_down = true;
+                CK(cudaMemsetAsync(d_y, 0, (size_t) rows * E * 4, 0));
+                ex::set_gate_up(sa, d_x, E, d_rtok, d_h, F, 0);
+                ex::set_down(sa, d_h, F, d_y, E, 0);
+                CK(cudaDeviceSynchronize());
+                const std::vector<float> got_ep = host_copy(d_y, (size_t) rows * E);
+                sa.wbase = d_blob;
+                sa.stride = stride;
+                sa.eptr = nullptr;
+                CK(cudaMemsetAsync(d_y, 0, (size_t) rows * E * 4, 0));
+                ex::set_gate_up(sa, d_x, E, d_rtok, d_h, F, 0);
+                ex::set_down(sa, d_h, F, d_y, E, 0);
+                CK(cudaDeviceSynchronize());
+                const std::vector<float> ref_ep = host_copy(d_y, (size_t) rows * E);
+                double ma = 0.0, rl = 0.0, rm = 0.0;
+                bool fi = true;
+                bench_opt_err(got_ep, ref_ep, ma, rl, rm, fi);
+                if (!fi || rl > 0.0) {
+                    std::printf("  FAIL eptr parity on %s nexp=%d r/e=%d: rel_l2=%.2e max_abs=%.2e\n", sh.tag, NE, RE,
+                                rl, ma);
+                    ++g_fail;
+                }
+                cudaFree(d_eptr);
+            }
+            cudaFree(d_bounds);
+            cudaFree(d_rtok);
+            cudaFree(d_rw);
+        }
+        cudaFree(d_blob);
+        cudaFree(d_x);
+        cudaFree(d_h);
+        cudaFree(d_y);
+        cudaFree(d_acc);
+    }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    cudaEventDestroy(e2);
+    std::printf("  bench set-opt: %s (%d failures, %d launch errors)\n", g_fail ? "FAIL" : "ok", g_fail,
+                ex::launch_errors());
+}
+
+// Microbenchmark for HIP decode DS4_EXL3_WIN_PREROT (controlled by env var).
+// Set BENCH_WIN_REF=<path> to save baseline (0) outputs on first run and verify parity on subsequent runs.
+void bench_win_opt() {
+    int dev = 0;
+    cudaDeviceProp prop{};
+    CK(cudaGetDevice(&dev));
+    CK(cudaGetDeviceProperties(&prop, dev));
+    const char* pr_env = std::getenv("DS4_EXL3_WIN_PREROT");
+    const char* ref_path = std::getenv("BENCH_WIN_REF");
+    std::printf("exl3_test --bench-win-opt on %s (WIN_PREROT=%s)\n", prop.name, pr_env ? pr_env : "0");
+    std::printf("  %-14s %4s %4s %5s %6s | %9s | %10s %10s %s\n",
+                "shape", "k2", "T", "grps", "mode", "med_us", "rel_l2", "max_abs", "st");
+    std::vector<float> all_out, ref_all;
+    bool have_ref = false;
+    if (ref_path != nullptr && *ref_path) {
+        if (FILE* f = std::fopen(ref_path, "rb")) {
+            std::fseek(f, 0, SEEK_END);
+            const long sz = std::ftell(f);
+            std::fseek(f, 0, SEEK_SET);
+            if (sz > 0 && sz % 4 == 0) {
+                ref_all.resize((size_t) sz / 4);
+                have_ref = std::fread(ref_all.data(), 4, ref_all.size(), f) == ref_all.size();
+            }
+            std::fclose(f);
+        }
+    }
+    struct WCase { int E, F, k2, T, groups; bool is_moe; const char* tag; };
+    const WCase cases[] = {
+        {5120, 1152, 5, 1, 6, true, "5120x1152"},
+        {5120, 1152, 5, 4, 3, false, "5120x1152"},
+        {5120, 1152, 5, 4, 6, false, "5120x1152"},
+        {5120, 1152, 5, 4, 12, false, "5120x1152"},
+        {5120, 1152, 5, 4, 20, false, "5120x1152"},
+        {5120, 2304, 5, 4, 12, false, "5120x2304"},
+        {5120, 2304, 5, 4, 24, false, "5120x2304"},
+        {5120, 1152, 6, 4, 6, false, "5120x1152"},
+    };
+    constexpr int kWarm = 5, kIters = 30;
+    constexpr float kLimit = 10.0f;
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0));
+    CK(cudaEventCreate(&e1));
+    size_t ref_off = 0;
+    for (const WCase& wc : cases) {
+        const int E = wc.E, F = wc.F, k2 = wc.k2, T = wc.T, k = 6;
+        const int n_exp = wc.groups;
+        g_rng.seed(0x51a7beefu ^ ((uint64_t) E << 20) ^ ((uint64_t) F << 8) ^ (uint64_t) k2 ^ (uint64_t) n_exp);
+        ex::ExpertLayout lay;
+        lay.cb = 2;
+        size_t at = 0;
+        for (int r = 0; r < 3; ++r) {
+            const int kk = r < 2 ? E : F, nn = r < 2 ? F : E;
+            lay.k2[r] = k2;
+            lay.trellis[r] = at;
+            at += ex::trellis_bytes_k2(kk, nn, k2);
+            lay.suh[r] = at;
+            at += 2 * (size_t) kk;
+            lay.svh[r] = at;
+            at += 2 * (size_t) nn;
+        }
+        const size_t stride = (at + 255) / 256 * 256;
+        std::vector<uint8_t> blob(stride);
+        for (int r = 0; r < 3; ++r) {
+            const HostMat p = make_mat(r < 2 ? E : F, r < 2 ? F : E, k2, 2);
+            std::memcpy(&blob[lay.trellis[r]], p.tr.data(), p.tr.size() * 4);
+            std::memcpy(&blob[lay.suh[r]], p.suh.data(), p.suh.size() * 2);
+            std::memcpy(&blob[lay.svh[r]], p.svh.data(), p.svh.size() * 2);
+        }
+        uint8_t* d_blob = nullptr;
+        CK(cudaMalloc(&d_blob, (size_t) n_exp * stride));
+        CK(cudaMemcpy(d_blob, blob.data(), stride, cudaMemcpyHostToDevice));
+        for (int e = 1; e < n_exp; ++e)
+            CK(cudaMemcpy(d_blob + (size_t) e * stride, d_blob, stride, cudaMemcpyDeviceToDevice));
+        float* d_x = dev_copy(rand_x(T * E, 0.2f));
+        float* d_sh = dev_copy(rand_x(T * E, 0.1f));
+        float* d_out = nullptr;
+        float* d_h = nullptr;
+        float* d_part = nullptr;
+        CK(cudaMalloc(&d_out, (size_t) T * E * 4));
+        CK(cudaMalloc(&d_h, (size_t) T * 8 * F * 4));
+        CK(cudaMalloc(&d_part, (size_t) T * 8 * E * 4));
+        std::uniform_real_distribution<float> wu(0.1f, 0.5f);
+        std::vector<float> pw((size_t) T * 8, 0.0f);
+        std::vector<unsigned long long> plan((size_t) T * 8, 0ull), gp;
+        std::vector<int> gstart = {0}, gent;
+        std::vector<std::vector<int>> members((size_t) n_exp);
+        for (int t = 0; t < T; ++t) {
+            for (int i = 0; i < k; ++i) {
+                const int e = t * 8 + i;
+                const int gid = (t * 5 + i) % n_exp;
+                plan[(size_t) e] = (unsigned long long) (uintptr_t) (d_blob + (size_t) gid * stride);
+                pw[(size_t) e] = wu(g_rng);
+                members[(size_t) gid].push_back(e);
+            }
+        }
+        for (int gid = 0; gid < n_exp; ++gid) {
+            if (members[(size_t) gid].empty()) continue;
+            gp.push_back((unsigned long long) (uintptr_t) (d_blob + (size_t) gid * stride));
+            for (int e : members[(size_t) gid]) gent.push_back(e);
+            gstart.push_back((int) gent.size());
+        }
+        const std::vector<int> ng = {(int) gp.size()};
+        unsigned long long* d_plan = dev_copy(plan);
+        float* d_pw = dev_copy(pw);
+        unsigned long long* d_gp = dev_copy(gp);
+        int* d_gs = dev_copy(gstart);
+        int* d_ge = dev_copy(gent);
+        int* d_ng = dev_copy(ng);
+        auto run_once = [&]() {
+            if (wc.is_moe) {
+                ex::MoeArgs ma;
+                ma.plan_ptr = d_plan;
+                ma.plan_w = d_pw;
+                ma.lay = lay;
+                ma.k = k;
+                ma.n_embd = E;
+                ma.n_ff = F;
+                ma.limit = kLimit;
+                ex::moe_gate_up(ma, d_x, d_h, 0);
+                ex::moe_down(ma, d_h, d_sh, d_out, 0);
+            } else {
+                ex::WinArgs wa;
+                wa.grp_ptr = d_gp;
+                wa.grp_start = d_gs;
+                wa.grp_ent = d_ge;
+                wa.n_groups = d_ng;
+                wa.plan_ptr = d_plan;
+                wa.plan_w = d_pw;
+                wa.x = d_x;
+                wa.x_stride = (size_t) E;
+                wa.h = d_h;
+                wa.part = d_part;
+                wa.sh_out = d_sh;
+                wa.out = d_out;
+                wa.out_stride = (size_t) E;
+                wa.lay = lay;
+                wa.T = T;
+                wa.k = k;
+                wa.n_embd = E;
+                wa.n_ff = F;
+                wa.limit = kLimit;
+                wa.max_groups = (int) gp.size();
+                if (!ex::win_experts(wa, 0)) ++g_fail;
+            }
+        };
+        for (int i = 0; i < kWarm; ++i) run_once();
+        CK(cudaDeviceSynchronize());
+        std::vector<float> got = host_copy(d_out, (size_t) T * E);
+        double max_abs = 0.0, rel_l2 = 0.0, rms = 0.0;
+        bool finite = true;
+        bool ok = true;
+        if (have_ref && ref_off + got.size() <= ref_all.size()) {
+            const std::vector<float> slice(ref_all.begin() + (ptrdiff_t) ref_off,
+                                           ref_all.begin() + (ptrdiff_t) (ref_off + got.size()));
+            bench_opt_err(got, slice, max_abs, rel_l2, rms, finite);
+            ok = finite && rel_l2 <= 5e-3;
+            if (!ok) ++g_fail;
+            ref_off += got.size();
+        } else {
+            for (float v : got)
+                if (!std::isfinite(v)) finite = false;
+            ok = finite;
+            if (!ok) ++g_fail;
+            all_out.insert(all_out.end(), got.begin(), got.end());
+        }
+        std::vector<double> us;
+        for (int i = 0; i < kIters; ++i) {
+            CK(cudaEventRecord(e0, 0));
+            run_once();
+            CK(cudaEventRecord(e1, 0));
+            CK(cudaEventSynchronize(e1));
+            float ms = 0.0f;
+            CK(cudaEventElapsedTime(&ms, e0, e1));
+            us.push_back((double) ms * 1000.0);
+        }
+        std::sort(us.begin(), us.end());
+        std::printf("  %-14s %4d %4d %5zu %6s | %9.1f | %10.2e %10.4g %s\n",
+                    wc.tag, k2, T, gp.size(), wc.is_moe ? "moe" : "win", us[kIters / 2], rel_l2, max_abs,
+                    ok ? "ok" : "FAIL");
+        cudaFree(d_blob);
+        cudaFree(d_x);
+        cudaFree(d_sh);
+        cudaFree(d_out);
+        cudaFree(d_h);
+        cudaFree(d_part);
+        cudaFree(d_plan);
+        cudaFree(d_pw);
+        cudaFree(d_gp);
+        cudaFree(d_gs);
+        cudaFree(d_ge);
+        cudaFree(d_ng);
+    }
+    if (!have_ref && ref_path != nullptr && *ref_path && !all_out.empty()) {
+        if (FILE* f = std::fopen(ref_path, "wb")) {
+            std::fwrite(all_out.data(), 4, all_out.size(), f);
+            std::fclose(f);
+            std::printf("  saved baseline ref (%zu floats) -> %s\n", all_out.size(), ref_path);
+        }
+    }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    std::printf("  bench win-opt: %s (%d failures, %d launch errors)\n", g_fail ? "FAIL" : "ok", g_fail,
+                ex::launch_errors());
+}
+
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--bench-set-opt") {
+        bench_set_opt();
+        return g_fail != 0 || ex::launch_errors() != 0;
+    }
+    if (argc > 1 && std::string(argv[1]) == "--bench-win-opt") {
+        bench_win_opt();
+        return g_fail != 0 || ex::launch_errors() != 0;
+    }
     if (argc > 1 && std::string(argv[1]) == "--bench-set") {
         bench_set();
         return g_fail != 0 || ex::launch_errors() != 0;
