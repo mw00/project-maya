@@ -2235,6 +2235,23 @@ bool persist_plain() {
     return true;
 }
 #if DS4_IQ_PERSIST_BUILD
+#if defined(MAYA_USE_SYCL)
+// (SYCL: the compatibility layer answers one block a multiprocessor for every kernel and counts 8 execution units a
+//  multiprocessor, so the grid below would put a block of 8 warps on 8 engines - a twentieth of a B60's lanes at
+//  once, each lane's next load waiting on its sum.  The blocks are kPersistPer times that many, still at most one an
+//  item.  A B60, ds4_gguf_test --bench-q IQ1_S: with MAYA_DS4_IQ_PERSIST_PER=1 the old grid's figures come back - 6
+//  IQ1_S experts' gate/up alone 973 us, their downs with the combine 346, one of the 6 on the device 220 - and with
+//  8: 192, 128 and 78.  The same bits whatever the grid.  MAYA_DS4_IQ_PERSIST_PER overrides it)
+constexpr int kPersistPer = 8;
+int persist_per() {
+    static const int v = [] {
+        const char* e = std::getenv("MAYA_DS4_IQ_PERSIST_PER");
+        const int n = e != nullptr ? std::atoi(e) : 0;
+        return n > 0 ? n : kPersistPer;
+    }();
+    return v;
+}
+#endif
 // a persistent grid of kernel K for `items` work items: the blocks the current device holds at once (its SMs times
 // K's occupancy, asked once a device), at most one an item
 template <auto K>
@@ -2250,7 +2267,12 @@ unsigned persist_blocks(long long items) {
                 (void) cudaGetLastError();
                 sms = per = 0;
             }
-            v = sms > 0 && per > 0 ? sms * per : -1;
+#if defined(MAYA_USE_SYCL)
+            const int times = persist_per();
+#else
+            constexpr int times = 1;
+#endif
+            v = sms > 0 && per > 0 ? sms * per * times : -1;
             known[dev].store(v, std::memory_order_relaxed);
         }
     }
@@ -2271,11 +2293,12 @@ static bool gu_pair() {
     static const bool on = !(std::getenv("MAYA_IQ_GU_PAIR") && std::getenv("MAYA_IQ_GU_PAIR")[0] == '0');
     return on;
 }
-// (down_kernel's PAIR form for the token windows' experts - default on on HIP with MAYA_IQ_DN_PAIR=0 off-switch; opt-in elsewhere)
+// (down_kernel's PAIR form for the token windows' experts - default on on HIP and SYCL with MAYA_IQ_DN_PAIR=0 off-switch;
+//  opt-in elsewhere.  A B60 with 8 blocks a multiprocessor: down 19 against 21 us an expert, IQ1_S, the same bits)
 static bool dn_pair() {
     static const bool on = [] {
         const char* v = std::getenv("MAYA_IQ_DN_PAIR");
-#if defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
         if (v == nullptr || v[0] == '\0') return true;
 #endif
         return parse_dn_pair_env(v);

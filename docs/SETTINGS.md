@@ -1571,7 +1571,7 @@ IQ1_S, IQ1_M and IQ2_S decode through a codebook of 8 KiB, which the GPU kernels
 before the block reads its weights - for a decoded token's few experts nearly as much as the weights themselves. On
 CUDA the kernels of these three types for a token's and a verify window's experts, and for a prompt's experts of at
 most 4 rows, run only as many blocks as the GPU holds at once: each loads the codebook once, then takes one tile of
-rows after another. IQ1_M's codes then come from a table of 4096 entries (the grid value and its 1/8 shift in one
+rows after another; on SYCL eight blocks to each the compatibility layer counts (`MAYA_DS4_IQ_PERSIST_PER`). IQ1_M's codes then come from a table of 4096 entries (the grid value and its 1/8 shift in one
 lookup). Each output is summed by the same lanes in the same order as before, so the answers are the same bits
 (`ds4_gguf_test --persist` checks this on a GPU; `ds4_iq_host_test` checks the table against ggml without one). The
 other types, MiniMax's kernels and AMD (HIP) are unchanged.
@@ -1579,7 +1579,8 @@ other types, MiniMax's kernels and AMD (HIP) are unchanged.
 | Setting | Default | |
 | --- | --- | --- |
 | `MAYA_DS4_IQ_PERSIST` | on (CUDA, compute capability 8.0 and up) | `0`: the full grids for IQ1_S / IQ1_M / IQ2_S as before (a block a tile, each loading the codebook); the same answers; `1` turns them on for older cards too (a V100 runs about 2% slower with them). `DS4_IQ_RP=4` or `DS4_IQ_AHEAD=1` also keep the full grids for the IQ1 types' token kernels |
-| `MAYA_IQ_DN_PAIR` | off | `1`: `down_kernel`'s PAIR form (4 rows a warp, 8 lanes a row, each lane keeping `kb = lane, lane + 16, ..` and `kb = lane + 8, lane + 24, ..` in two sums added before `lanes_sum<4>` - the same bits as `RW=2`, no extra VRAM) for token-window `IQ3_XXS` (`NE=2..8`) and `IQ3_S` (`NE=8`) routed experts where `n_ff / 32 >= 16` does not divide 16 evenly (e.g. DeepSeek-V4.1-Flash's `n_ff=2304`, 72 sub-blocks; models whose sub-blocks divide 16 evenly such as Hy4's 48 keep `RW=2`) |
+| `MAYA_DS4_IQ_PERSIST_PER` | 8 (SYCL; nothing elsewhere) | The persistent grids' blocks, as a multiple of what the device reports: the SYCL compatibility layer answers one block for every kernel and counts 8 execution units a multiprocessor, so `1` is the grid of before (on a B60, `ds4_gguf_test --bench-q IQ1_S`: six IQ1_S experts' gate and up 973 us, their downs 346) and `8` fills the card (192 and 128); 12 is slower again. The same sums in the same lanes whatever the grid |
+| `MAYA_IQ_DN_PAIR` | on (HIP, SYCL) | `1`: `down_kernel`'s PAIR form (4 rows a warp, 8 lanes a row, each lane keeping `kb = lane, lane + 16, ..` and `kb = lane + 8, lane + 24, ..` in two sums added before `lanes_sum<4>` - the same bits as `RW=2`, no extra VRAM) for token-window `IQ3_XXS` (`NE=2..8`) and `IQ3_S` (`NE=8`) routed experts where `n_ff / 32 >= 16` does not divide 16 evenly (e.g. DeepSeek-V4.1-Flash's `n_ff=2304`, 72 sub-blocks; models whose sub-blocks divide 16 evenly such as Hy4's 48 keep `RW=2`); on HIP and SYCL it is on by default, for the token kernels' IQ1_S experts too (a B60 with 8 blocks a multiprocessor: the down kernel 19 against 21 us an expert) |
 
 ## DeepSeek: IQ4_NL experts
 
