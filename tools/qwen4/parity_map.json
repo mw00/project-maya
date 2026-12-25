@@ -357,6 +357,11 @@
    "covers": [
     "setting:MAYA_NC_BATCH",
     "setting:MAYA_NC_BATCH_NUCLEUS",
+    "setting:MAYA_NC_BATCH_MERGE",
+    "setting:MAYA_NC_GDP_MERGE",
+    "setting:MAYA_NC_BATCH_GRAPH",
+    "setting:MAYA_NC_BATCH_GRAPH_MAX",
+    "setting:MAYA_NC_BATCH_GRAPH_LOG",
     "setting:MAYA_NC_PREFILL_INTERLEAVE",
     "setting:MAYA_NC_SEQ_PREALLOC",
     "setting:MAYA_NC_PAR_DRAFT_MAX"
