@@ -2028,9 +2028,18 @@ __device__ __forceinline__ void kv_mirror(const void* row, uint32_t* host, int w
                                           int* htag, int* hidx, int hres) {
     __syncthreads();
     const size_t hs = hidx ? (size_t) (p % hres) : (size_t) p;
-    uint32_t* host_row = host + hs * (size_t) words;
-    const uint32_t* src = (const uint32_t*) row;
-    for (int i = threadIdx.x; i < words; i += blockDim.x) host_row[i] = src[i];
+    if (host) {
+        uint32_t* host_row = host + hs * (size_t) words;
+        const uint32_t* src = (const uint32_t*) row;
+        if ((words & 3) == 0 && (((uintptr_t) host_row | (uintptr_t) src) & 15u) == 0) {
+            const int w4 = words >> 2;
+            uint4* hd4 = (uint4*) host_row;
+            const uint4* s4 = (const uint4*) src;
+            for (int i = threadIdx.x; i < w4; i += blockDim.x) hd4[i] = s4[i];
+        } else {
+            for (int i = threadIdx.x; i < words; i += blockDim.x) host_row[i] = src[i];
+        }
+    }
     if (threadIdx.x == 0) {
         tag[slot] = p;
         if (hidx) {
