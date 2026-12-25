@@ -2190,8 +2190,13 @@ def listing(root: Path, running: str | None) -> dict:
     # every engine's own GPU list: a config's GPUs row shows the cards of ITS backend (a CUDA config its NVIDIA cards,
     # an Intel one its Arc cards), not the running model's (whose backend the main `gpus` list follows)
     by_backend = {b: (gpus if b == backend else machine_gpus(b)) for b in ("cuda", "intel", "hip")}
+    # every card this PC has, each under its own engine's name space (gpus_all): a config's GPUs row lists its own
+    # backend's cards first and shows another engine's cards greyed out, unclickable (no build for them yet).  The
+    # NVIDIA card the Intel list names as the experts helper is the CUDA card already there: not listed twice.
+    gpus_all = [dict(g, backend=b) for b in ("cuda", "intel", "hip") for g in by_backend[b]
+                if "(experts helper)" not in (g.get("name") or "")]
     return {"models": models, "gpus": sorted(gpus, key=lambda g: g["index"]), "gpus_by_backend": by_backend,
-            "contexts": CONTEXTS}
+            "gpus_all": gpus_all, "contexts": CONTEXTS}
 
 
 def own_defaults(path: Path) -> bool:

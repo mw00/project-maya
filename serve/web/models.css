@@ -234,4 +234,7 @@
 /* the mixed run's helper GPU: a locked info chip, not a lead GPU you can tick */
 .mdl-gpu.is-helper { cursor: default; border-style: dashed; opacity: .85; }
 .mdl-gpu.is-helper .mdl-gpu__box { border-color: var(--st-ink-muted); background: transparent; }
+/* a GPU of another engine this model has no build for yet: shown in the row, not pickable */
+.mdl-gpu.is-off { cursor: not-allowed; border-style: dashed; opacity: .45; }
+.mdl-gpu.is-off .mdl-gpu__box { border-style: dashed; background: transparent; }
 

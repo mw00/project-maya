@@ -195,12 +195,29 @@ const m = (backend) => ({file: "maya-x.json", family: "nemochonk", backend, runn
 md.MS.data = {gpus: [{index: 0, name: "Intel Arc Pro B70", vram_gb: 32}],
               gpus_by_backend: {cuda: [{index: 0, name: "NVIDIA GeForce RTX 3090", vram_gb: 24}],
                                 intel: [{index: 0, name: "Intel Arc Pro B70", vram_gb: 32}],
-                                hip: [{index: 0, name: "AMD Radeon RX 7900 XTX", vram_gb: 24}]}};
+                                hip: [{index: 0, name: "AMD Radeon RX 7900 XTX", vram_gb: 24}]},
+              gpus_all: [{index: 0, name: "NVIDIA GeForce RTX 3090", vram_gb: 24, backend: "cuda"},
+                         {index: 0, name: "Intel Arc Pro B70", vram_gb: 32, backend: "intel"},
+                         {index: 0, name: "AMD Radeon RX 7900 XTX", vram_gb: 24, backend: "hip"}]};
 const out = {cuda: md.gpusFor(m("cuda")).map((g) => g.name), intel: md.gpusFor(m("intel")).map((g) => g.name),
-             hip: md.gpusFor(m("hip")).map((g) => g.name)};
+             hip: md.gpusFor(m("hip")).map((g) => g.name),
+             otherCuda: md.otherGpus(m("cuda")).map((g) => g.backend + ":" + g.name),
+             otherIntel: md.otherGpus(m("intel")).map((g) => g.backend + ":" + g.name)};
+// the GPUs row of a CUDA model shows the other engines' cards greyed out and unclickable (class mdl-gpu is-off)
+const walk = (v, off) => {
+  if (!v || typeof v !== "object") return;
+  if (Array.isArray(v)) { v.forEach((x) => walk(x, off)); return; }
+  if (v.props && /mdl-gpu is-off/.test(String(v.props.class || ""))) off.push(v);
+  if (v.props) { walk(v.props.children, off); walk(v.props.below, off); }
+};
+const off = [];
+walk(md.fieldsOf(m("cuda"), m("cuda").settings).flatMap((t) => t.rows), off);
+out.offChips = off.length;
+out.offText = JSON.stringify(off.map((v) => v.props.title || ""));
 // (an older server has no gpus_by_backend: the running backend's list, as before)
 md.MS.data = {gpus: [{index: 0, name: "NVIDIA GeForce RTX 3090", vram_gb: 24}]};
 out.old = md.gpusFor(m("cuda")).map((g) => g.name);
+out.oldOther = md.otherGpus(m("cuda")).length;
 console.log(JSON.stringify(out));
 """
 
@@ -223,4 +240,9 @@ class PerBackendGpus(unittest.TestCase):
         self.assertEqual(got["cuda"], ["NVIDIA GeForce RTX 3090"])
         self.assertEqual(got["intel"], ["Intel Arc Pro B70"])
         self.assertEqual(got["hip"], ["AMD Radeon RX 7900 XTX"])
+        self.assertEqual(got["otherCuda"], ["intel:Intel Arc Pro B70", "hip:AMD Radeon RX 7900 XTX"])
+        self.assertEqual(got["otherIntel"], ["cuda:NVIDIA GeForce RTX 3090", "hip:AMD Radeon RX 7900 XTX"])
+        self.assertEqual(got["offChips"], 2)                        # (the other engines' cards: shown, not pickable)
+        self.assertIn("not supported by this engine yet", got["offText"])
         self.assertEqual(got["old"], ["NVIDIA GeForce RTX 3090"])
+        self.assertEqual(got["oldOther"], 0)

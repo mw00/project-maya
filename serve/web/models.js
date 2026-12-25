@@ -69,12 +69,29 @@ export const backendOf = (m) => (m.family === "qwen4moe" || m.family === "nemoch
 // the GPUs row's cards: the list of THIS model's own backend - a CUDA config its NVIDIA cards, an Intel config its
 // Arc cards (the server sends every engine's list: models.py listing's gpus_by_backend). The running backend's list
 // stays `gpus` for an older server, or for a config that computes on the CPU (its GPUs are kept for a GPU build).
-const BK_OF = {"CUDA": "cuda", "HIP": "hip", "Intel Arc (SYCL)": "intel"};
+const BK_OF = {"cuda": "cuda", "intel": "intel", "hip": "hip", "CUDA": "cuda", "HIP": "hip", "SYCL": "intel",
+               "Intel Arc (SYCL)": "intel"};
+// the backend's list key: the server's own `backend` field first (a NemoChonk Intel config's args say --backend sycl,
+// its backend field intel), else the command's (qwen4moeBackend / backendOf)
+const backendKey = (m) => BK_OF[String(m.backend || "").toLowerCase()] || BK_OF[backendOf(m)] || "";
 export const gpusFor = (m) => {
   const by = (MS.data && MS.data.gpus_by_backend) || {};
-  const own = by[BK_OF[backendOf(m)] || ""];
+  const own = by[backendKey(m)];
   return own !== undefined ? own : ((MS.data && MS.data.gpus) || []);
 };
+// the other engines' cards on this PC (models.py listing's gpus_all): shown in the GPUs row greyed out and unclickable -
+// this engine has no build for them yet
+const GPU_VENDOR = {cuda: "NVIDIA (CUDA)", intel: "Intel Arc (SYCL)", hip: "AMD (HIP)"};
+export const otherGpus = (m) => {
+  const own = backendKey(m);
+  const all = (MS.data && MS.data.gpus_all) || [];
+  return own ? all.filter((g) => g.backend !== own) : [];
+};
+// a card of another engine: in the row, not pickable, said why
+const offGpu = (g) => html`<span class="mdl-gpu is-off" role="checkbox" aria-checked="false" aria-disabled="true"
+  title=${`${GPU_VENDOR[g.backend] || g.backend}: not supported by this engine yet`}>
+  <span class="mdl-gpu__box"></span>
+  <span><b>${GPU_VENDOR[g.backend] || g.backend}</b><span>${[shortGpu(g.name), g.vram_gb ? `${fmt(g.vram_gb)} GB` : null, "not supported by this engine yet"].filter(Boolean).join(" \u00b7 ")}</span></span></span>`;
 const setUpOn = (w) => {
   const d = w ? new Date(String(w).replace(" ", "T")) : null;
   return d && !Number.isNaN(d.getTime()) ? `set up ${d.toLocaleDateString([], {month: "short", day: "numeric"})}` : null;
@@ -399,7 +416,7 @@ function rawFieldsOf(m, d) {
         onClick=${() => { if (on && d.gpus.length === 1) return; setDraft({gpus: on ? d.gpus.filter((x) => x !== g.index) : [...d.gpus, g.index].sort((a, b) => a - b)}); }}>
         <span class="mdl-gpu__box">${on ? html`<${Icon} name="check" sm/>` : null}</span>
         <span><b>GPU ${g.index}</b><span>${[shortGpu(g.name), g.vram_gb ? `${fmt(g.vram_gb)} GB` : null].filter(Boolean).join(" \u00b7 ") || "on this PC"}</span></span></button>`;
-    })}</div>`}/>`;
+    })}${otherGpus(m).map(offGpu)}</div>`}/>`;
   // One model, more than one engine build (e.g. a config per backend): the GPUs row is the engine chooser - each
   // offered GPU/engine plan is a checkbox; a plan whose engine is not built (config ok=false) can't be picked.
   const _grp = (MS.data.models || []).filter((x) => x.family === m.family && x.model === m.model && x.quant === m.quant);
@@ -685,7 +702,7 @@ function ik2Fields(m, d, ch) {
       return html`<button type="button" role=${two ? "checkbox" : "radio"} aria-checked=${String(on)} class="mdl-gpu" onClick=${() => setDraft({gpus: pick(g.index)})}>
         <span class="mdl-gpu__box">${on ? html`<${Icon} name="check" sm/>` : null}</span>
         <span><b>GPU ${g.index}</b><span>${[shortGpu(g.name), g.vram_gb ? `${fmt(g.vram_gb)} GB` : null].filter(Boolean).join(" · ") || "on this PC"}</span></span></button>`;
-    })}</div>`}/>`;
+    })}${otherGpus(m).map(offGpu)}</div>`}/>`;
   return [
     {label: "Model", rows: [
       contextRow(m, d, ch, {vram: kvb}, ["kv"],
