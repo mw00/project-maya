@@ -6,24 +6,24 @@ from pathlib import Path
 
 # (file name, label, Hugging Face repo or repos whose all-time downloads are summed)
 BADGES = [
+    ("deepseek1214", "DeepSeek-V4.1-Flash-1214 Maya downloads", ("peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF",)),
+    ("deepseek", "DeepSeek-V4.1-Flash-1017 Maya downloads", ("peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF",)),
+    ("glm53", "GLM-5.3 Maya downloads", ("peasantsmith/GLM-5.3-Maya-GGUF",)),
+    ("inkling-small", "Inkling 2 Small downloads", ("peasantsmith/Inkling-2-Small-GGUF",)),
+    ("minimax", "MiniMax-M3.1-Flash Maya downloads", ("peasantsmith/MiniMax-M3.1-Flash-Maya-GGUF",)),
     ("glm", "GLM-5.3-Flash Maya downloads", (
         "peasantsmith/GLM-5.3-Flash-Maya-GGUF",
         "peasantsmith/GLM-5.3-Flash-Maya-M-Derisked-IQ2_S-GGUF",
     )),
-    ("glm53", "GLM-5.3 Maya downloads", ("peasantsmith/GLM-5.3-Maya-GGUF",)),
-    ("deepseek", "DeepSeek-V4.1-Flash Maya downloads", ("peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF",)),
-    ("deepseek1214", "DeepSeek-V4.1-Flash-1214 Maya downloads", ("peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF",)),
-    ("minimax", "MiniMax-M3.1-Flash Maya downloads", ("peasantsmith/MiniMax-M3.1-Flash-Maya-GGUF",)),
     ("hy4", "Hy4-Flash Maya downloads", ("peasantsmith/Hy4-Flash-Maya-GGUF",)),
-    ("inkling", "Inkling 2 Mini Maya downloads", ("peasantsmith/Inkling-2-Mini-Maya-GGUF",)),
-    ("inkling-small", "Inkling 2 Small downloads", ("peasantsmith/Inkling-2-Small-GGUF",)),
+    ("qwen38", "Qwen3.8-Flash-Next downloads", ("peasantsmith/CYBER-FROST-3.8-PS-GUFF",)),
     ("ling", "Ling-3.2-air Maya downloads", ("peasantsmith/Ling-3.2-air-Maya-GGUF",)),
     ("nemochonk", "Mistral 5 Nano Maya downloads", ("peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF",)),
     ("qwen4", "Qwen4-35B-A3B Maya downloads", (
         "peasantsmith/Qwen4-35B-A3B-FITQ",
         "peasantsmith/Qwen4-35B-A3B-Maya-GGUF",
     )),
-    ("qwen38", "Qwen3.8-Flash-Next downloads", ("peasantsmith/CYBER-FROST-3.8-PS-GUFF",)),
+    ("inkling", "Inkling 2 Mini Maya downloads", ("peasantsmith/Inkling-2-Mini-Maya-GGUF",)),
 ]
 
 
