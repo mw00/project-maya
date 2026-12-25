@@ -12,7 +12,7 @@
 #include "ds4_numerics.cuh"
 #include "ds4_q6k.cuh"
 #include "ds4_pool.hpp"
-
+#include "ds4_fused_peer_post_policy.hpp"
 #include <cuda_fp16.h>
 #if !defined(MAYA_USE_HIP)
 #include <cuda.h>   // (cuStreamWaitValue32's types: the function itself from the driver at run time, ar_wait_fn)
@@ -6093,11 +6093,46 @@ __global__ void __launch_bounds__(kThreads) ar_sum_kernel(float* x, int n4, cons
 
 
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
-__global__ void __launch_bounds__(kThreads) ar_peer_kernel(float* x, int n4, PeerAr a, int mi, unsigned seq) {
+// Only block 0 polls the host over PCIe. Words 1 and 2 of its padded local flag hold the
+// publication sequence and row mask. The peer writes only word 0, and a stream reuses its
+// slot only after every block has consumed the mask.
+__device__ __forceinline__ bool peer_late_mask(volatile unsigned* flag, unsigned seq, const unsigned* resp_seq,
+                                               unsigned sq, const int* cpu_flag, int T, const unsigned* error,
+                                               unsigned& mask) {
+    static_assert(kPeerArFlagStride >= 3 && kWin <= 32);
+    if (blockIdx.x == 0) {
+        while (*reinterpret_cast<const volatile unsigned*>(resp_seq) != sq) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            __nanosleep(100);
+#endif
+        }
+        __threadfence_system();
+        unsigned rows = 0;
+        for (int t = 0; t < T; ++t)
+            if (cpu_flag[t] != 0) rows |= 1u << t;
+        mask = rows;
+        if (gridDim.x > 1) {
+            flag[2] = rows;
+            __threadfence();
+            flag[1] = seq;
+        }
+    } else {
+        while (flag[1] != seq)
+            if (*reinterpret_cast<const volatile unsigned*>(error) & 1u) return false;
+        __threadfence();
+        mask = flag[2];
+    }
+    return true;
+}
+
+// Both forms use the same two-slot transport, timeout diagnostics and member-order F32 sum.
+__device__ __forceinline__ const float4* peer_exchange(const float* x, int n4, const PeerAr& a, int mi, unsigned seq,
+                                                       unsigned* mask = nullptr, const unsigned* resp_seq = nullptr,
+                                                       unsigned sq = 0, const int* cpu_flag = nullptr, int T = 0) {
     __shared__ int ready;
     if (threadIdx.x == 0) ready = (*reinterpret_cast<volatile unsigned*>(a.error) & 1u) == 0;
     __syncthreads();
-    if (!ready) return; // a previous timed-out call poisons all subsequently queued calls
+    if (!ready) return nullptr; // a previous timed-out call poisons all subsequently queued calls
     const int slot = int(seq & 1u);
     float4* peer = reinterpret_cast<float4*>(a.peer_recv + size_t(slot) * a.stride);
     const float4* received = reinterpret_cast<const float4*>(a.recv + size_t(slot) * a.stride);
@@ -6106,7 +6141,8 @@ __global__ void __launch_bounds__(kThreads) ar_peer_kernel(float* x, int n4, Pee
     // Every producer's stores must reach the peer before this block publishes completion.
     __threadfence_system();
     __syncthreads();
-    const size_t fi = (size_t(slot) * kPeerArBlocks + blockIdx.x) * kPeerArFlagStride;
+    const size_t slot_f0 = size_t(slot) * kPeerArBlocks * kPeerArFlagStride;
+    const size_t fi = slot_f0 + blockIdx.x * kPeerArFlagStride;
     if (threadIdx.x == 0) {
         *reinterpret_cast<volatile unsigned*>(a.peer_flags + fi) = seq;
         __threadfence_system();
@@ -6131,17 +6167,57 @@ __global__ void __launch_bounds__(kThreads) ar_peer_kernel(float* x, int n4, Pee
                 break;
             }
         }
+        if (ready && mask != nullptr)
+            ready = peer_late_mask(a.flags + slot_f0, seq, resp_seq, sq, cpu_flag, T, a.error, *mask);
         __threadfence_system();
     }
     __syncthreads();
-    if (!ready) return;
+    return ready ? received : nullptr;
+}
+
+__device__ __forceinline__ float4 peer_sum4(float4 local, float4 remote, int mi) {
+    const float4 left = mi == 0 ? local : remote;
+    const float4 right = mi == 0 ? remote : local;
+    return make_float4(__fadd_rn(left.x, right.x), __fadd_rn(left.y, right.y),
+                       __fadd_rn(left.z, right.z), __fadd_rn(left.w, right.w));
+}
+
+__global__ void __launch_bounds__(kThreads) ar_peer_kernel(float* x, int n4, PeerAr a, int mi, unsigned seq) {
+    const float4* received = peer_exchange(x, n4, a, mi, seq);
+    if (!received) return;
+    float4* x4 = reinterpret_cast<float4*>(x);
+    for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x)
+        x4[q] = peer_sum4(x4[q], ld_fresh(received + q), mi);
+}
+
+__global__ void __launch_bounds__(kThreads)
+ar_peer_late_post_kernel(float* x, int T, int n4, PeerAr a, int mi, unsigned seq, const unsigned* resp_seq, unsigned sq,
+                         const float* part, size_t part_stride, const int* cpu_flag, HcPost hp) {
+    __shared__ unsigned mask;
+    const float4* received = peer_exchange(x, n4, a, mi, seq, &mask, resp_seq, sq, cpu_flag, T);
+    if (!received) return;
+    float4* x4 = reinterpret_cast<float4*>(x);
+    const int dim4 = hp.dim / 4;
+    const unsigned rows = mask;
+    auto finish = [&](int q, int t, int col) {
+        float4 v = peer_sum4(x4[q], ld_fresh(received + q), mi);
+        if (rows & (1u << t)) {
+            const float4 b = reinterpret_cast<const float4*>(part + size_t(t) * part_stride)[col];
+            v = make_float4(__fadd_rn(v.x, b.x), __fadd_rn(v.y, b.y), __fadd_rn(v.z, b.z), __fadd_rn(v.w, b.w));
+        }
+        x4[q] = v;
+        hc_post4(v, t, 4 * col, hp);
+    };
+    // At width 5120 five whole blocks cover a row until the grid hits kPeerArBlocks.
+    if (dim4 == 5 * kThreads && (int) gridDim.x == T * 5) {
+        const int t = (int) blockIdx.x / 5;
+        const int q = (int) blockIdx.x * kThreads + (int) threadIdx.x;
+        finish(q, t, q - t * (5 * kThreads));
+        return;
+    }
     for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x) {
-        const float4 local = reinterpret_cast<const float4*>(x)[q];
-        const float4 remote = ld_fresh(received + q);
-        const float4 left = mi == 0 ? local : remote;
-        const float4 right = mi == 0 ? remote : local;
-        reinterpret_cast<float4*>(x)[q] = make_float4(__fadd_rn(left.x, right.x), __fadd_rn(left.y, right.y),
-                                                    __fadd_rn(left.z, right.z), __fadd_rn(left.w, right.w));
+        const int t = q / dim4;
+        finish(q, t, q - t * dim4);
     }
 }
 #endif
@@ -8860,12 +8936,30 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
 }
 
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
-bool allreduce_peer(float* x, int n, const PeerAr& a, int mi, unsigned seq, cudaStream_t s) {
+static bool peer_ar_valid(const float* x, int n, const PeerAr& a, int mi) {
     if (!x || (reinterpret_cast<uintptr_t>(x) & 15u) || n <= 0 || n % 4 || mi < 0 || mi > 1 || !a.recv || !a.peer_recv ||
         (reinterpret_cast<uintptr_t>(a.recv) & 15u) || (reinterpret_cast<uintptr_t>(a.peer_recv) & 15u) || !a.flags ||
         !a.peer_flags || !a.error || !a.timeout_ticks || a.stride < size_t(n) || a.stride % 4) return false;
+    return true;
+}
+bool allreduce_peer(float* x, int n, const PeerAr& a, int mi, unsigned seq, cudaStream_t s) {
+    if (!peer_ar_valid(x, n, a, mi)) return false;
     const int blocks = std::max(1, std::min(kPeerArBlocks, cdiv(n / 4, kThreads)));
     ar_peer_kernel<<<blocks, kThreads, 0, s>>>(x, n / 4, a, mi, seq);
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+bool allreduce_peer_late_post(float* x, int T, int dim, const PeerAr& a, int mi, unsigned seq,
+                              const unsigned* resp_seq, unsigned sq, const float* part, size_t part_stride,
+                              const int* cpu_flag, cudaStream_t s, const HcPost& hp) {
+    if (!fused_peer_post::valid_shape(T, dim, hp.hc, kWin, kMaxDim) || !peer_ar_valid(x, T * dim, a, mi) ||
+        !resp_seq || !part || (reinterpret_cast<uintptr_t>(part) & 15u) || part_stride < size_t(dim) ||
+        part_stride % 4 || !cpu_flag || hp.dim != dim || !hp.res || !hp.out || !hp.post || !hp.comb) return false;
+    // The mailbox slot and both sequences change from one window to the next.
+    graphs::Dyn dyn;
+    const int n4 = T * dim / 4;
+    const int blocks = std::min(kPeerArBlocks, cdiv(n4, kThreads));
+    raw_launch(ar_peer_late_post_kernel, blocks, kThreads, 0, s, x, T, n4, a, mi, seq, resp_seq, sq,
+               part, part_stride, cpu_flag, hp);
     return cudaPeekAtLastError() == cudaSuccess;
 }
 // CUDA loads a kernel on a device at its first launch there (lazy loading, the default since CUDA 12.2), and with
@@ -8876,6 +8970,7 @@ void peer_ar_preload() {
 #if !defined(MAYA_USE_HIP)
     cudaFuncAttributes fa{};
     (void) cudaFuncGetAttributes(&fa, ar_peer_kernel);
+    (void) cudaFuncGetAttributes(&fa, ar_peer_late_post_kernel);
     (void) cudaFuncGetAttributes(&fa, ar_sum_kernel);
     (void) cudaFuncGetAttributes(&fa, xfer_put_kernel);
     (void) cudaFuncGetAttributes(&fa, xfer_get_kernel);

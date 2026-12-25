@@ -955,6 +955,9 @@ if(MAYA_BUILD_TESTS)
   add_executable(ds4_check_policy_test tests/ds4_check_policy_test.cpp)
   target_link_libraries(ds4_check_policy_test PRIVATE maya_warnings)
   add_test(NAME ds4_check_policy_test COMMAND ds4_check_policy_test)
+  add_executable(ds4_fused_peer_post_policy_test tests/ds4_fused_peer_post_policy_test.cpp)
+  target_link_libraries(ds4_fused_peer_post_policy_test PRIVATE maya_warnings)
+  add_test(NAME ds4_fused_peer_post_policy_test COMMAND ds4_fused_peer_post_policy_test)
   # maya-ds4's room for the CPU lane's copies on their NUMA node (src/ds4/ds4_os.hpp): what a node short of free
   # memory releases of its file cache first, the node's meminfo read, the no-ops (host code only, no model, no GPU)
   find_package(Threads REQUIRED)
@@ -1691,6 +1694,15 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     target_link_libraries(ds4_route_count_test PRIVATE maya_kernels ${_maya_gpu_runtime_target})
     add_test(NAME ds4_route_count COMMAND ds4_route_count_test)
     set_tests_properties(ds4_route_count PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    if(MAYA_BUILD_TESTS)
+      # Exact peer all-reduce + late CPU answer + HC post against the three separate launches.
+      add_executable(ds4_fused_peer_post_test tests/ds4_fused_peer_post_test.cu
+                     src/ds4/ds4_kernels.cu src/ds4/ds4_host_ar.cpp)
+      target_include_directories(ds4_fused_peer_post_test PRIVATE ${_maya_gpu_include_directories} include)
+      target_link_libraries(ds4_fused_peer_post_test PRIVATE maya_kernels ${_maya_gpu_runtime_target} Threads::Threads)
+      add_test(NAME ds4_fused_peer_post_test COMMAND ds4_fused_peer_post_test)
+      set_tests_properties(ds4_fused_peer_post_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    endif()
     # DS4_MULTI_ATTN: a multi step's attention for all its rows in one launch a step against each conversation's run
     # alone (attn_core's launches), bit for bit on random rings and caches - decode rows, verify windows, drafter
     # blocks (needs a GPU, no model; built by name)
