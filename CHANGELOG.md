@@ -4,6 +4,31 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.40 - 2026-12-25
+
+Hy4.1-Flash joins Project Maya as the default Hy4 model in the setup picker and model catalog, backed by live Maya-XS, Maya-S, Maya-M, and Maya-L GGUFs, shared FP8 Engram tables, on-demand vision, DFly2.1 drafting, cross-platform AMD HIP and Intel Arc SYCL speedups, bounded Engram LRU caching, and a critical multi-GPU tensor-parallel fix. Legacy `hy4-flash-*` setup IDs and existing Hy4-Flash installations continue to work unchanged.
+
+Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+Mistral 5 Nano engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya
+
+### Headline Features
+- **Hy4.1-Flash in setup, picker, and catalog (`peasantsmith/Hy4.1-Flash-Maya-GGUF`):** Replaces Hy4-Flash as the default Hy4 entry in the setup picker and Models catalog with four live Maya GGUF sizes (`hy4.1-flash-maya-xs` 44.8 GB, `hy4.1-flash-maya-s` 53.0 GB, `hy4.1-flash-maya-m` 68.4 GB, `hy4.1-flash-maya-l` 89.5 GB), sharing the 63.4 GB FP8 Engram n-gram table, 1.32 GB BF16 per-row scales, and 784.5 MB Q8_0 vision projector (`mmproj`, loaded on demand with 0 MiB idle VRAM).
+- **Legacy Hy4-Flash compatibility:** Existing Hy4-Flash configs and explicit `hy4-flash-*` CLI and `/api/pull` IDs remain supported alongside the new `hy4.1-flash-*` IDs and short aliases (`hy4.1`, `hy4.1-flash`, `hy41`).
+- **Hy4.1-Flash lossless GGUF, DFly2.1, and multi-GPU optimizations (`#2189`):** Adds Hy4.1-Flash lossless GGUF support, DFly2.1 drafter updates, indexed tensor-core attention (`attn_tc_ix4_kernel`), `ix_all` CUDA graph fast path, Q4_0/Q8_0 short-K and tensor-core sliding-window attention, P2P reduce-scatter + all-gather, BF16 MMA high-SM head balancing, and zero-sync timeout checks.
+- **Intel Arc B580 SYCL speedups (Windows and Linux):** Adds XMX `joint_matrix` FP16 DPAS prefill, 9x faster `moe_sort_kernel`, streaming pipeline with warmup safety, fused mapped D2H lane copy, and default `HY4_LEND` on SYCL (up to 55% faster decode and 2x to 5x faster prefill on Arc B580 with zero extra VRAM).
+- **AMD RDNA3/4 HIP speedups (`gfx1100`):** Fixes dual-CU WGP counting on RX 7900 XTX, adds 16-lane/row `Q8_0` decode GEMV, coalesced mapped D2H lane copy, `IQ2_XXS` RDNA3 WMMA prefill, default `HY4_STREAM_PIPE=1`, and adaptive hybrid CPU+GPU prefill (`HY4_HYBRID_PF`, up to +12% decode and +67% long-prompt prefill).
+- **Bounded Engram row LRU cache and opt-in Linux `O_DIRECT`:** Adds `HY4_ENGRAM_LRU_MB` (default 64 MiB, `0` disables completely) and opt-in `HY4_ENGRAM_ODIRECT=1` for tight-RAM Linux rigs, cutting cold prefill latency (+42% cold `p512` prefill) and OS page cache pressure (-690 MB default, 0 MB with `O_DIRECT`).
+
+### Fixes
+- **Multi-GPU tensor-parallel decode fix:** Fixes a `window_tp()` guard regression from `#2189` where `head_tp == false` on homogeneous CUDA and HIP multi-GPU rigs left `tops_n`/`samps_n`/`topk_n` at 0 and emitted fallback tokens; restores full TP2/TP3 coherence and throughput (70+ tok/s decode on 3x V100).
+- **TP hot/pinned pool sync (`#2184`):** Keeps `HY4_TP_PSTREAM` pinned pools in sync across `HY4_TP_HOT` swaps and preserves upstream FFN error state.
+- **Cross-platform build fixes:** Guards `__builtin_ctz` with `_BitScanForward` under MSVC, defines `__logf(x)` as `logf(x)` in SYCL compat headers, and fixes `_mm_pause()` on Linux CUDA builds.
+- **Multi-session TP shadow KV sizing:** Includes DFly2.1 TP shadow KV in multi-session allocation and memory planning (`src/hy4/hy4_model.cu`).
+- **Tests & docs:** Refreshes `hy4/*` golden entries in `serve/ling_shared_golden_v1180.json` for `v1.2.39` KV/parallel choices, updates `README.md` and `docs/MODELS.md` with live Hy4.1-Flash sizes and setup IDs, and documents Hy4 `--parallel`.
+
+### Contributors
+Thank you to @needmorevram (`#2189`) for the Hy4.1-Flash lossless GGUF support, DFly2.1 drafter updates, and multi-GPU CUDA throughput optimizations, and to @Cass67 (`#2184`) for the `HY4_TP_PSTREAM` / `HY4_TP_HOT` sync fix.
+
 ## v1.2.39 - 2026-12-24
 
 Major multi-GPU, concurrency, memory, and startup release for Mistral 5 Nano (NemoChonk) and Hy4-Flash, plus per-GPU `--reserve-gb` across every engine. Highlights include up to 2.39x faster cold starts, bit-identical cross-conversation prefix sharing (up to 1.90x faster concurrent prompt reads), 66.7% lower pinned host K/V RAM in multi-GPU tensor-parallel setups, and a full Hy4-Flash wave adding `--parallel N`, 4-bit latent KV caches, DFly2 streamed-KV drafting, and opt-in AMD RDNA matrix-core kernels.

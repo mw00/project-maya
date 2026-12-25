@@ -225,10 +225,8 @@ Its engine settings: [SETTINGS.md](SETTINGS.md#minimax-m31-flash).
 backbone with 512 experts a layer, 63.5 B of n-gram "Engram" tables, and a vision encoder) uses the same `maya-hy4`
 engine family as Hy4-Flash.
 
-- **Status:** the shared 63.4 GB FP8 Engram n-gram table, scales file, and vision projector (`mmproj`) are already live
-  on **[peasantsmith/Hy4.1-Flash-Maya-GGUF](https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF)**.
-- **Maya quants:** `Maya-XS`, `Maya-S`, `Maya-M`, and `Maya-L` GGUFs are being quantized and uploaded today; exact sizes,
-  quality scores, and `--setup` model IDs will be added here as each file lands.
+- **Status:** all four Maya GGUFs, the shared 63.4 GB FP8 Engram n-gram table, 1.32 GB BF16 scales file, and on-demand Q8_0 vision projector (`mmproj`) are live on **[peasantsmith/Hy4.1-Flash-Maya-GGUF](https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF)**.
+- **Setup IDs:** `hy4.1-flash-maya-xs` (44.8 GB trunk), `hy4.1-flash-maya-s` (53.0 GB trunk), `hy4.1-flash-maya-m` (68.4 GB trunk), `hy4.1-flash-maya-l` (89.5 GB trunk). Legacy `hy4-flash-*` IDs and existing installs continue to work unchanged.
 
 ## Hy4-Flash
 

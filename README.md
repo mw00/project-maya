@@ -143,16 +143,16 @@ Also in setup: turboderp EXL3 quants (`EXL3-3.05bpw`, `EXL3-4.05bpw`). More in [
 
 </details>
 
-<details><summary><b>Hy4.1-Flash</b> · 220 B · from ~108 GB · up to 1M · pictures (GGUFs uploading today)</summary>
+<details><summary><b>Hy4.1-Flash</b> · 220 B · from 108.2 GB · up to 1M · pictures</summary>
 
-[tencent/Hy4.1-flash](https://huggingface.co/tencent/Hy4.1-flash) · NVIDIA and AMD support pictures (AMD on Windows is experimental). Shared 63.4 GB Engram n-gram table and vision encoder are already live on [peasantsmith/Hy4.1-Flash-Maya-GGUF](https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF). Maya-XS, Maya-S, Maya-M and Maya-L GGUFs are uploading today; setup IDs will be added as files land.
+[tencent/Hy4.1-flash](https://huggingface.co/tencent/Hy4.1-flash) · NVIDIA, AMD and Intel Arc support (Intel Arc preview; AMD on Windows is experimental). Shared 63.4 GB FP8 Engram n-gram table and on-demand Q8_0 vision projector live on [peasantsmith/Hy4.1-Flash-Maya-GGUF](https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF).
 
-| Quant | Expected size | Notes |
+| Quant | Size | Setup ID / Notes |
 | --- | ---: | --- |
-| **Maya-XS** | ~108 GB (~45 + table) | Uploading today; ~56-64 GB RAM + VRAM |
-| **Maya-S** | ~116 GB (~53 + table) | Uploading today; ~68-80 GB RAM + VRAM (cards from 12 GB) |
-| **Maya-M** | ~132 GB (~68 + table) | Uploading today; ~80-96 GB RAM + VRAM (cards from 12 GB) |
-| **Maya-L** | ~153 GB (~90 + table) | Uploading today; ~104-128 GB RAM + VRAM (cards from 12 GB) |
+| **Maya-XS** | 108.2 GB (44.8 + table) | `hy4.1-flash-maya-xs`; ~56-64 GB RAM + VRAM |
+| **Maya-S** | 116.4 GB (53.0 + table) | `hy4.1-flash-maya-s`; ~68-80 GB RAM + VRAM (cards from 12 GB) |
+| **Maya-M** | 131.8 GB (68.4 + table) | `hy4.1-flash-maya-m`; ~80-96 GB RAM + VRAM (cards from 12 GB) |
+| **Maya-L** | 152.9 GB (89.5 + table) | `hy4.1-flash-maya-l`; ~104-128 GB RAM + VRAM (cards from 12 GB) |
 
 </details>
 
