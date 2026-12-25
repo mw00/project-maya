@@ -36,6 +36,8 @@
 #include "q4_quant.h"
 #include "q4_ref.h"
 #include "q4_vision.h"
+#include "q4_vision_gpu.h"
+#include "q4_modes.h"
 #include "q4o.h"
 
 #include "vision/q4v_pictures.h"
@@ -2369,6 +2371,164 @@ void part_oracle() {
                 bars.top1_margin);
 }
 
+// Even a registered runner must never change the default CPU path.
+void part_gpu_default() {
+    CHECK(!q4::vision_options{}.gpu);
+    CHECK(!q4::encode_image_options{}.vision_gpu);
+}
+
+// Runs on CPU-only builds too: exercise the tower/runner boundary without a device.
+void part_gpu_fallback() {
+    const tiny_mmproj M = make_tiny(tiny_spec{});
+    const auto mp = q4::mmproj::load(save_tiny(M));
+    const auto picture = make_rgb(16, 12, 31);
+    q4::vision_options o = vopts(1, false);
+    q4::vision_tower cpu(*mp, o);
+    const auto expected = cpu.encode(picture);
+    struct reset_runner {
+        q4::vision_gpu_fn old = q4::vision_gpu();
+        ~reset_runner() { q4::set_vision_gpu(old); }
+    } reset;
+    q4::set_vision_gpu(nullptr);
+    o.gpu = true;
+    q4::vision_tower missing(*mp, o);
+    const auto fallback = missing.encode(picture);
+    CHECK(fallback.on == "cpu" && fallback.embd == expected.embd && fallback.pos == expected.pos);
+    CHECK(fallback.gpu_error == "this build has no GPU vision tower");
+    o.gpu_required = true;
+    q4::vision_tower required(*mp, o);
+    bool refused = false;
+    try { (void) required.encode(picture); }
+    catch (const q4::error & e) { refused = std::string(e.what()).find("GPU vision required") != std::string::npos; }
+    CHECK(refused);
+    q4::set_vision_gpu(+[](const q4::vision_gpu_model &, const q4::vision_gpu_job &,
+                          int, std::string & error, q4::vision_gpu_report &) {
+        error = "simulated low VRAM";
+        return false;
+    });
+    o.gpu_required = false;
+    q4::vision_tower limited(*mp, o);
+    const auto low = limited.encode(picture);
+    CHECK(low.embd == expected.embd && low.gpu_error == "simulated low VRAM");
+    // The default path must not consult even a registered runner.
+    q4::vision_tower defaults(*mp, vopts(1, false));
+    const auto off = defaults.encode(picture);
+    CHECK(off.embd == expected.embd && off.gpu_error.empty());
+    q4::set_vision_gpu(+[](const q4::vision_gpu_model &, const q4::vision_gpu_job & job,
+                          int, std::string &, q4::vision_gpu_report & report) {
+        report.stopped = job.cancel && *job.cancel && (*job.cancel)();
+        return false;
+    });
+    int checks = 0;
+    q4::vision_stop_fn cancel = [&]() { return ++checks >= 2; };
+    q4::vision_tower cancelled(*mp, o);
+    bool stopped = false;
+    try { (void) cancelled.encode(picture, 0, &cancel); }
+    catch (const q4::vision_stopped &) { stopped = true; }
+    CHECK(stopped && checks == 2);
+}
+
+
+// --- the GPU runner (q4_vision_gpu.h; CUDA/HIP builds) ------------------------------------------------------------------
+// The patch embedding, blocks and merger on the GPU give the CPU tower's rows to float noise: a still picture with an
+// interpolated position table, a non-square one, the plain table and a frame pair; F32, F16 and BF16 matrices; plain
+// FP32 and with ggml's roundings (the GELU table, BF16 activations). The products are summed in the engine GEMM's
+// order (gpu/q4g_vision.cu: FP22 tensor cores where the device has them, else the canonical q4g_gemm), not the CPU
+// tower's eight lanes, so the bars are float noise, not bits: FP32 1e-5; with ggml's roundings an input within that
+// noise of an F16 (GELU) or BF16 (activation) rounding boundary may round the other way, one step of that format.
+// Skipped (with the reason) where the runner says no: no usable GPU.
+void part_gpu() {
+#if defined(Q4_WITH_CUDA) || defined(Q4_WITH_HIP)
+    q4::register_vision_gpu();
+    struct unregister {
+        ~unregister() { q4::set_vision_gpu(nullptr); }
+    } keep_others_on_the_cpu;
+    struct pic_case {
+        int  w, h;
+        bool frames;
+    };
+    int gpu_cases = 0;
+    const pic_case pics[] = { { 16, 12, false }, { 8, 24, false }, { 8, 8, false }, { 40, 32, false }, { 16, 12, true } };
+    for (const uint32_t wt : { q4::T_F32, q4::T_F16, q4::T_BF16 }) {
+        tiny_spec spec;
+        spec.wtype            = wt;
+        const tiny_mmproj M   = make_tiny(spec);
+        const auto        mp  = q4::mmproj::load(save_tiny(M));
+        for (const bool rounding : { false, true }) {
+            q4::vision_options cpu_o = vopts(2, rounding);
+            cpu_o.gpu                = false;
+            q4::vision_options gpu_o = vopts(2, rounding);
+            gpu_o.gpu                = true;
+            q4::vision_tower cpu(*mp, cpu_o);
+            q4::vision_tower gpu(*mp, gpu_o);
+            // F32 weights: float noise; ggml's roundings: one F16 step of a GELU output, or a BF16 step of an activation
+            const double bar = !rounding ? 1e-5 : (wt == q4::T_BF16 ? 2e-2 : 2e-3);
+            for (const pic_case & pc : pics) {
+                const q4::rgb_image a = make_rgb(pc.w, pc.h, 21), b = make_rgb(pc.w, pc.h, 22);
+                const q4::vision_output c = pc.frames ? cpu.encode_frames(a, b, 7) : cpu.encode(a, 7);
+                const q4::vision_output g = pc.frames ? gpu.encode_frames(a, b, 7) : gpu.encode(a, 7);
+                if (g.on == "cpu") {
+                    CHECKF(gpu_cases == 0 && (g.gpu_error.find("no usable GPU") != std::string::npos ||
+                                              g.gpu_error.find("too little free VRAM") != std::string::npos),
+                           "unexpected GPU fallback: %s", g.gpu_error.c_str());
+                    std::printf("gpu: skipped (%s)\n", g.gpu_error.c_str());
+                    return;
+                }
+                ++gpu_cases;
+                CHECK(c.on == "cpu" && c.gpu_error.empty() && g.gpu_error.empty());
+                CHECK(g.nx == c.nx && g.ny == c.ny && g.n_embd == c.n_embd && g.p0 == c.p0 && g.n_pos == c.n_pos);
+                CHECK(g.pos == c.pos);
+                const cmp d = compare(c.embd, g.embd);
+                CHECKF(d.finite && d.rel() < bar, "GPU vs CPU tower, %s weights, %s, %dx%d%s: rel %.3g (bar %.0e)",
+                       wt == q4::T_F32 ? "F32" : (wt == q4::T_F16 ? "F16" : "BF16"),
+                       rounding ? "ggml rounding" : "plain FP32", pc.w, pc.h, pc.frames ? " frames" : "", d.rel(),
+                       bar);
+                if (pc.w == 40 && !pc.frames) {
+                    std::printf("gpu: %s (%s GEMM), %s weights, %s: rel %.3g against the CPU tower\n", g.on.c_str(),
+                                g.gpu_gemm.c_str(),
+                                wt == q4::T_F32 ? "F32" : (wt == q4::T_F16 ? "F16" : "BF16"),
+                                rounding ? "ggml rounding" : "plain FP32", d.rel());
+                }
+            }
+        }
+    }
+    // a tower with the runner off, and one whose dump is set, stay on the CPU and say nothing went wrong
+    {
+        const tiny_mmproj  M  = make_tiny(tiny_spec{});
+        const auto         mp = q4::mmproj::load(save_tiny(M));
+        q4::vision_options o  = vopts(2, true);
+        o.gpu                 = false;
+        q4::vision_tower off(*mp, o);
+        const q4::vision_output r = off.encode(make_rgb(16, 12, 23));
+        CHECK(r.on == "cpu" && r.gpu_error.empty());
+        // Simulate a card with no spare VRAM without allocating memory to crowd out other applications.
+        o.gpu = true;
+        o.gpu_keep_free = UINT64_MAX;
+        q4::vision_tower limited(*mp, o);
+        const q4::vision_output fallback = limited.encode(make_rgb(16, 12, 23));
+        CHECK(fallback.on == "cpu" && fallback.gpu_error.find("too little free VRAM") != std::string::npos);
+        CHECK(fallback.embd == r.embd && fallback.pos == r.pos);
+        o.gpu_required = true;
+        q4::vision_tower required(*mp, o);
+        bool refused = false;
+        try {
+            (void) required.encode(make_rgb(16, 12, 23));
+        } catch (const std::exception & e) {
+            refused = std::string(e.what()).find("too little free VRAM") != std::string::npos;
+        }
+        CHECK(refused);
+        std::printf("gpu: %d comparisons, insufficient VRAM returned identical CPU rows\n", gpu_cases);
+        q4::vision_tower dumped(*mp, vopts(2, true));
+        int              n_dumped = 0;
+        dumped.set_dump([&](const q4::vision_tensor &) { ++n_dumped; });
+        const q4::vision_output dr = dumped.encode(make_rgb(16, 12, 23));
+        CHECK(dr.on == "cpu" && n_dumped > 0);
+    }
+#else
+    std::printf("gpu: skipped (not a CUDA or HIP build)\n");
+#endif
+}
+
 void guarded(const char * part, const std::function<void()> & fn) {
     try {
         fn();
@@ -2391,6 +2551,9 @@ int main() {
     guarded("mmproj", part_mmproj);
     guarded("tower", part_tower);
     guarded("cancel", part_cancel);
+    guarded("gpu_default", part_gpu_default);
+    guarded("gpu_fallback", part_gpu_fallback);
+    guarded("gpu", part_gpu);
     guarded("ref", part_ref);
     guarded("oracle", part_oracle);
     std::error_code ec;

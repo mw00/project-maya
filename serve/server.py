@@ -1677,10 +1677,16 @@ class StrataEngine:
             return True
         if line.startswith("NOTE "):
             print("[maya] " + line[5:].strip(), flush=True)
+            self._vision_device_note(line)
             if line.startswith("NOTE reuse-check "):
                 self._reuse_note(line)
             return True
         return False
+
+    def _vision_device_note(self, line: str) -> None:
+        parts = line.split()
+        if len(parts) == 3 and parts[:2] == ["NOTE", "vision-device"] and parts[2] in ("cpu", "gpu"):
+            self.info["vision_last_device"] = parts[2]
 
     def _reuse_note(self, line: str, turns=None) -> None:
         """MAYA_REUSE_CHECK=1: the engine's reuse-check line (maya-ds4's DS4_REUSE_CHECK=1) read against its
@@ -2214,6 +2220,7 @@ class StrataEngine:
                     self._parse_stat(line)
                 elif line.startswith("NOTE "):                # what happens to the kept conversations
                     print("[maya] " + line[5:].strip(), flush=True)
+                    self._vision_device_note(line)
                     if line.startswith("NOTE reuse-check "):  # (MAYA_REUSE_CHECK: this request's own)
                         self._reuse_note(line, (sampling or {}).get("_turns"))
                 elif line.startswith("DP "):                 # the drafts' split, right before this request's DONE
@@ -9755,7 +9762,9 @@ def main() -> int:
             # resizes the pictures and the engine reads their rows at the prompt's image tokens (serve/qwen4moe_vision.py)
             vision = qwen4moe_vision.Vision(qwen4moe_vision.Geometry.from_info(engine.info),
                                             picture_dir("maya-qwen4moe-pictures-"), Vision.load)
-            print(f"[maya] images: Qwen4's vision tower runs in the engine, on the CPU, up to {vision.g.max_pixels} "
+            where = ("on the GPU while a picture is read (CPU fallback)"
+                     if engine.info.get("vision_on") == "gpu" else "on the CPU")
+            print(f"[maya] images: Qwen4's vision tower runs in the engine, {where}, up to {vision.g.max_pixels} "
                   f"pixels ({vision.g.max_tokens} tokens) a picture; nothing of it is kept on a GPU", flush=True)
         elif vision is None and not vcfg and engine.info.get("vision") == "nemochonk":
             # NemoChonk (maya-nemochonk): on-demand Pixtral vision tower (zero persistent VRAM)

@@ -168,6 +168,7 @@ function RightNow({m}) {
     ${pct != null ? html`<div class="bar" data-tone=${ptone} role="progressbar" aria-valuenow=${Math.round(pct)} aria-valuemin="0" aria-valuemax="100"
       aria-label=${label}><span style=${`width:${pct}%`}></span></div>` : null}`}
     <dl class="kv">
+      ${eng.vision_last_device ? html`<dt>Last image encode</dt><dd><${Badge} tone=${eng.vision_last_device === "cpu" ? "warn" : "info"}>${eng.vision_last_device.toUpperCase()}<//></dd>` : null}
       ${promptRead ? html`<dt>Prompt read</dt><dd class="num">${fmt(promptRead[0])} of ${fmt(promptRead[1])}</dd>`
         : last && rows.length <= 1 ? html`<dt>Reused from the cache</dt><dd class="num">${fmt(last.reused || 0)} tokens</dd>` : null}
       <dt>Answers at once</dt><dd class="num">${fmt(live.active || 0)}</dd>
