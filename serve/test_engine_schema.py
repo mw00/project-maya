@@ -248,7 +248,7 @@ const planChips = [];
 const walkP = (v) => {
   if (!v || typeof v !== "object") return;
   if (Array.isArray(v)) { v.forEach(walkP); return; }
-  if (v.props && v.props.class === "mdl-gpu" && v.props.role === "checkbox") planChips.push(v.props.title || "chip");
+  if (v.props && v.props.class === "mdl-gpu" && v.props.role === "radio") planChips.push(v.props.title || "chip");
   if (v.props) { walkP(v.props.children); walkP(v.props.below); }
 };
 walkP(md.fieldsOf(qm, qm.settings).flatMap((t) => t.rows));

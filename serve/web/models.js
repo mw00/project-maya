@@ -471,15 +471,23 @@ function rawFieldsOf(m, d) {
     (x.quant === m.quant || (m.pack && x.pack === m.pack)));
   if (_grp.length > 1) {
     const _engName = (v) => { const b = backendOf(v); return b === "SYCL" ? "Intel Arc (SYCL)" : b === "CUDA" ? "NVIDIA (CUDA)" : b === "HIP" ? "AMD (HIP)" : b; };
+    // the cards a plan uses, named (NVIDIA (CUDA) / RTX 3090 · 24 GB; Intel Arc (SYCL) / Arc Pro B70 · 32 GB)
+    const _planGpus = (v) => {
+      const by = (MS.data.gpus_by_backend || {})[backendKey(v)] || (MS.data.gpus || []);
+      return (v.settings.gpus || []).map((x) => {
+        const g = by.find((q) => q.index === x);
+        return [shortGpu(g && g.name) || `GPU ${x}`, g && g.vram_gb ? `${fmt(g.vram_gb)} GB` : null].filter(Boolean).join(" \u00b7 ");
+      }).join(", ") || "CPU";
+    };
     gpus = html`<${Row} k="gpus" label="GPUs" flag="gpu" changed=${false}
-      hint="Pick the GPU / engine for this model. Only engines that exist on this machine are offered: a GPU whose engine is not built yet — or an unsupported combination — cannot be picked."
+      hint="One engine build per vendor: pick the plan to edit and run. They are alternatives, not a split - a model whose engine uses two vendors together (NemoChonk's Intel + NVIDIA) shows both cards inside its plan's GPUs row; an engine without that helper runs on one vendor's card at a time."
       below=${html`<div class="mdl-gpus">${_grp.map((v) => {
         const on = v.file === m.file;
-        return html`<button type="button" role="checkbox" aria-checked=${String(on)} class="mdl-gpu" disabled=${!v.ok}
+        return html`<button type="button" role="radio" aria-checked=${String(on)} class="mdl-gpu" disabled=${!v.ok}
           title=${v.ok ? v.file : (v.missing || "engine not available")}
           onClick=${() => { if (on || !v.ok) return; MS.pick = {...(MS.pick || {}), [modelKey(m)]: v.file}; MS.sheet = {...MS.sheet, file: v.file}; MS.draft = JSON.parse(JSON.stringify(v.settings)); MS.preview = v.command; MS.check = ""; emit(); }}>
           <span class="mdl-gpu__box">${on ? html`<${Icon} name="check" sm/>` : null}</span>
-          <span><b>${_engName(v)}</b><span>${(v.settings.gpus || []).map((x) => `GPU ${x}`).join(", ") || "CPU"}${v.running ? " \u00b7 running" : ""}${!v.ok ? " \u00b7 not available" : ""}</span></span></button>`;
+          <span><b>${_engName(v)}</b><span>${_planGpus(v)}${v.running ? " \u00b7 running" : ""}${!v.ok ? " \u00b7 not available" : ""}</span></span></button>`;
       })}</div>${gpuUseBlock()}`}/>`;
   }
   const reserve = html`<${Row} k="reserve" label="VRAM kept free" flag=${glm ? "--vram-reserve-mib" : "--reserve-mib"} changed=${ch("reserve_mib")}
