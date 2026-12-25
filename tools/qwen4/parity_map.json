@@ -413,6 +413,14 @@
    "status": "n/a: maya-nemochonk's own engine path (opt-in, CUDA); maya-qwen4moe has its own"
   },
   {
+   "id": "nc-q8-float",
+   "feature": "NemoChonk Nano's Q8_0 dense matrices read with FP32 activations at 1 to 8 rows",
+   "covers": [
+    "setting:MAYA_NC_Q8_FLOAT"
+   ],
+   "status": "n/a: maya-nemochonk's own engine path (opt-in, CUDA); maya-qwen4moe has its own"
+  },
+  {
    "id": "nc-startup",
    "feature": "NemoChonk Nano's faster start: per-GPU upload threads, prefault, background unmap, states while idle, slot check at take-back",
    "covers": [
