@@ -14,8 +14,9 @@ project(maya VERSION 0.1.27 LANGUAGES CXX)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/maya_old_names.cmake)
 add_compile_definitions(MAYA_VERSION="${PROJECT_VERSION}")
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
-# be read back to the exact source line
-if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")
+# be read back to the exact source line.  Exclude IntelLLVM (-fsycl): /Zi embeds full debug metadata into SPIR-V
+# device code (~4.5x larger .obj and >10 min IGC JIT / ocloc stalls on Windows Arc GPUs).
+if(MSVC AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM" AND CMAKE_BUILD_TYPE STREQUAL "Release")
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Zi>)
   add_link_options(/DEBUG /OPT:REF /OPT:ICF)
 endif()
@@ -435,6 +436,9 @@ if(MAYA_ENABLE_SYCL)
   string(SUBSTRING "${_hy4_sycl_lane_sum}" 0 12 _hy4_sycl_lane_sum)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_hy4_sycl_lane})
   target_compile_definitions(hy4_sycl_cpu PRIVATE HY4_LANE_KERNELS=k${_hy4_sycl_lane_sum})
+  # (MAYA_HY4_SYCL_TARGETS, e.g. "intel_gpu_bmg_g21" or "spir64,intel_gpu_bmg_g21": maya-hy4's kernels compiled ahead
+  #  of time for those Arc chips too - no driver JIT compile at first answer; empty: SPIR-V only, JIT at run time)
+  set(MAYA_HY4_SYCL_TARGETS "" CACHE STRING "Intel GPUs, maya-hy4: -fsycl-targets (empty = spir64, JIT)")
   add_executable(maya-hy4 EXCLUDE_FROM_ALL ${_hy4_sycl_gpu} $<TARGET_OBJECTS:hy4_sycl_cpu>)
   # (the copy's headers and the Intel headers first; include/maya/sycl_compat/hy4/maya_hy4_sycl.h in front of every
   #  source: the GLM engine's Intel header and what maya-hy4 needs beyond it)
@@ -449,6 +453,17 @@ if(MAYA_ENABLE_SYCL)
   endif()
   target_link_libraries(maya-hy4 PRIVATE maya_sycl_runtime maya_kernels_cpu maya_spec Threads::Threads
                                          "-fsycl-device-code-split=${MAYA_SYCL_GLM_SPLIT}")
+  if(MAYA_HY4_SYCL_TARGETS)
+    target_compile_options(maya-hy4 PRIVATE -fsycl-targets=${MAYA_HY4_SYCL_TARGETS})
+    target_link_options(maya-hy4 PRIVATE -fsycl-targets=${MAYA_HY4_SYCL_TARGETS})
+    string(REPLACE "," ";" _hy4_aot_list "${MAYA_HY4_SYCL_TARGETS}")
+    foreach(_t IN LISTS _hy4_aot_list)
+      if(NOT _t STREQUAL "spir64")
+        target_link_options(maya-hy4 PRIVATE
+                            "SHELL:-Xsycl-target-backend=${_t} \"-options -cl-fp32-correctly-rounded-divide-sqrt\"")
+      endif()
+    endforeach()
+  endif()
   if(WIN32)
     target_link_libraries(maya-hy4 PRIVATE dxgi)
   endif()
