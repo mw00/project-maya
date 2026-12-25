@@ -174,6 +174,9 @@ bool swiglu(const float* g, const float* u, size_t ldg, int rows, int n, float* 
             Q8Out q8 = {});
 /// y += x, n values
 void add(float* y, const float* x, size_t n, cudaStream_t s);
+/// Coalesced single-launch copy of per-layer CPU-lane inputs (ids, weights, lat) to mapped host buffers.
+void pack_lane_d2h(const int* ids, const float* w, const float* lat, int n_id, int n_lat, int* h_ids, float* h_w,
+                   float* h_lat, cudaStream_t s);
 /// y += x w (each value by its own weight), n values
 void addmul(float* y, const float* x, const float* w, size_t n, cudaStream_t s);
 

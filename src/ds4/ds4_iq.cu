@@ -2056,6 +2056,43 @@ __global__ void __launch_bounds__(kThreads, 3) mv_q6k_lpr8_kernel(const Jobs J) 
             if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
         }
 }
+// 16 lanes/row (2 rows/warp) for Q8_0 matrices where nsb = k/32 has (nsb & 31) == 16 (e.g., k = 1536 -> 48 sub-blocks,
+// where 32 lanes/row leaves half the warp idle on pass 2). Keeps a0 (lanes 0..15) and a1 (lanes 16..31) separately so
+// lanes_sum<2>(a0 + a1) reproduces the exact 32-lane warp_sum reduction tree bit for bit.
+template <int NC>
+__global__ void __launch_bounds__(kThreads) mv_q8_lpr16_kernel(const Jobs J) {
+    pdl_wait();
+    pdl_trigger();
+    const MvJob& b = J.j[blockIdx.y];
+    const int lane32 = threadIdx.x & 31, lane = lane32 & 15;
+    const int row = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * 2 + (lane32 >> 4);
+    if (row >= b.n) return;
+    const int nsb = b.k / 32;
+    const uint8_t* w = b.w + (size_t) row * b.ld;
+    float a0[NC], a1[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) a0[c] = a1[c] = 0.0f;
+    auto step = [&](int kb, float acc[NC]) {
+        Sub s;
+        decode_q8_wide(w, kb, s);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c < b.ncol) {
+                const int4* xp = (const int4*) (b.xq + (size_t) c * b.k + (size_t) kb * 32);
+                acc[c] = fmaf(b.xd[(size_t) c * nsb + kb], sub_dot<kQ8_0, kMinMV>(s, xp[0], xp[1]), acc[c]);
+            }
+    };
+    for (int kb0 = lane; kb0 < nsb; kb0 += 32) {
+        step(kb0, a0);
+        if (kb0 + 16 < nsb) step(kb0 + 16, a1);
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+        if (c < b.ncol) {
+            const float v = lanes_sum<2>(a0[c] + a1[c]);
+            if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+        }
+}
 // Short-K Q4_0 GEMV (R rows/warp, LPR = 32 / R lanes/row): eliminates idle lanes on low-rank Q4_0 matrices
 // (e.g. k=128 -> nsb=4 with R=8/LPR=4 runs 100% warp utilization instead of 12.5%, exact same reduction tree).
 template <int NC, int R>
@@ -2106,10 +2143,34 @@ static int dev_sm_count() {
     }
     return n > 0 ? n : 0;
 }
+#if defined(MAYA_USE_HIP)
+// On RDNA 3/4 (gfx11/gfx12), hipGetDeviceProperties::multiProcessorCount reports dual-CU WGPs (half of CU count).
+static int dev_effective_cus(int dev) {
+    static std::atomic<int> known[64];
+    if (dev < 0 || dev >= 64) return 0;
+    int v = known[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.multiProcessorCount > 0) {
+            const bool wgp = std::strncmp(p.gcnArchName, "gfx11", 5) == 0 || std::strncmp(p.gcnArchName, "gfx12", 5) == 0;
+            v = wgp ? p.multiProcessorCount * 2 : p.multiProcessorCount;
+        } else {
+            (void) cudaGetLastError();
+            v = -1;
+        }
+        known[dev].store(v, std::memory_order_relaxed);
+    }
+    return v > 0 ? v : 0;
+}
+#endif
 static int rows_a_warp(int max_n, int max_c, bool q6 = false) {
     static const int env = std::getenv("MAYA_IQ_MV_ROWS") ? std::atoi(std::getenv("MAYA_IQ_MV_ROWS")) : 0;
     if (env == 1 || env == 2 || env == 4) return env;
     const int sms = dev_sm_count();
+#if defined(MAYA_USE_HIP)
+    // On RDNA wave32, 2 rows/warp shares activation loads across both rows even for T=1 decode (bit-exact).
+    if (max_c == 1 && sms > 0 && max_n / 2 >= 4 * sms) return 2;
+#endif
     // (a V100, Hy4's attn_gate / attn_output / attn_q_b: 2 rows a warp 1.4-1.8x faster at 2-4 columns, the same at one,
     //  4 rows slower than 2 - fewer warps to hide the loads with)
     //  Q6_K of one column too where the rows number 8192 or more (mv_rows_kernel's 3 blocks an SM: attn_q_b 1024 -> 16384
@@ -2705,7 +2766,11 @@ bool persist_dev_auto() {
     if (v == 0) {
         int integ = 0, sms = 0;
         (void) cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev);
+#if defined(MAYA_USE_HIP)
+        sms = dev_effective_cus(dev);
+#else
         (void) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+#endif
         v = (integ != 0 || (sms > 0 && sms <= 60)) ? 2 : 1;
         known[dev].store((signed char) v, std::memory_order_relaxed);
     }
@@ -3669,6 +3734,30 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
             }
         }
     }
+    if constexpr (T == kQ8_0) {
+        static const bool q8_lpr16_on = [] {
+            const char* v = std::getenv("MAYA_IQ_Q8_LPR16");
+#if defined(MAYA_USE_HIP)
+            if (v == nullptr || v[0] == '\0') return true;   // default on on HIP (MAYA_IQ_Q8_LPR16=0: off)
+#endif
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        if (q8_lpr16_on && wide && max_c <= 4 && max_n >= kWarps * 2) {
+            bool ok = true;
+            for (int i = 0; ok && i < nj; ++i) {
+                const int nsb = J.j[i].k / 32;
+                ok = nsb >= 16 && (nsb & 31) == 16;
+            }
+            if (ok) {
+                const dim3 g16((unsigned) ((max_n + kWarps * 2 - 1) / (kWarps * 2)), (unsigned) nj);
+                if (max_c <= 1) pdl_launch(mv_q8_lpr16_kernel<1>, g16, kThreads, 0, s, J);
+                else if (max_c <= 2) pdl_launch(mv_q8_lpr16_kernel<2>, g16, kThreads, 0, s, J);
+                else if (max_c <= 3) pdl_launch(mv_q8_lpr16_kernel<3>, g16, kThreads, 0, s, J);
+                else pdl_launch(mv_q8_lpr16_kernel<4>, g16, kThreads, 0, s, J);
+                return;
+            }
+        }
+    }
     if constexpr (T == kQ6_K || T == kQ8_0) {   // (R rows a warp: mv_rows_kernel - mv_kernel's columns, sums and order)
         const int R = rows_a_warp(max_n, max_c, T == kQ6_K);
         const bool wd = T == kQ8_0 && wide;
@@ -3689,7 +3778,7 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
                 if (m == 0) {
                     int integ = 0, sms = 0;
                     (void) cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev);
-                    (void) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+                    sms = dev_effective_cus(dev);
                     m = (integ != 0 || (sms > 0 && sms <= 60)) ? 4 : 3;
                     hm_dev[dev].store((signed char) m, std::memory_order_relaxed);
                 }

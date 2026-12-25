@@ -381,7 +381,7 @@ LINE_PATCH = {
     ),
     "src/ds4/ds4_iq.cu": (   # (the gate / up's PAIR form for IQ3_XXS's token form alone: on Intel not RW 1's bits -
                              #  hy4_experts_test's token vs window form - so the token form takes the window's RW 1)
-        (2812, "(T == kIQ2_XXS || T == kQ4_0 || (T == kIQ3_XXS && NE == 1))", "(T == kIQ2_XXS || T == kQ4_0)"),
+        (2880, "(T == kIQ2_XXS || T == kQ4_0 || (T == kIQ3_XXS && NE == 1))", "(T == kIQ2_XXS || T == kQ4_0)"),
     ),
     "src/program/generate.cpp": (   # (the start's plain line: how the model is held)
         (1150, "const auto st = model.fast_stats();",
@@ -493,11 +493,11 @@ _DS4_AMD = {"src/ds4/ds4_kernels.cu": (2158, 7375, 7746, 8174, 8198, 8395),
             "src/ds4/ds4_gguf.cu": (1447, 1587),
             "src/ds4/ds4_model.cu": (2519, 3290, 5591, 5723, 5756, 5770, 5863, 7811, 7999, 8900, 8940, 8999, 9032,
                                      10508, 12898, 22031, 26645, 26719, 27671, 27760, 32357)}
-KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (1982, 3856, 5550, 6345, 7545),
-                 "src/hy4/hy4_kernels.cuh": (456,),
-                 "src/hy4/hy4_model.cu": (689, 2461, 4367, 4487, 10461),
+KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (1982, 3856, 5550, 6367, 7567),
+                 "src/hy4/hy4_kernels.cuh": (459,),
+                 "src/hy4/hy4_model.cu": (689, 2464, 4370, 4490, 6150, 10492, 10506, 11196),
                  "src/hy4/hy4_vision.cu": (427, 456, 768, 797, 811),
-                 "src/ds4/ds4_iq.cu": (3, 16, 567, 585, 2716, 2788, 2932, 2961, 3196, 3311, 3650, 3683, 3807, 4015, 4024, 4326, 4436, 4494)})
+                 "src/ds4/ds4_iq.cu": (3, 16, 567, 585, 2146, 2170, 2769, 2781, 2853, 2997, 3026, 3261, 3376, 3715, 3740, 3772, 3896, 4104, 4113, 4415, 4525, 4583)})
 for _f in sorted(set(_DS4_PEER) | set(_DS4_AMD)):
     KEEP_AMD[_f] = tuple(sorted(_DS4_PEER.get(_f, ()) + _DS4_AMD.get(_f, ())))
 

@@ -756,10 +756,10 @@ bool try_launch(const SetArgs& a, unsigned grid_z, cudaStream_t s) {
             if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
                 int m = per_dev[dev].load(std::memory_order_relaxed);
                 if (m == 0) {
-                    int sms = 0, integ = 0;
-                    (void) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+                    int integ = 0;
                     (void) cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev);
-                    m = (integ != 0 || (sms > 0 && sms <= 60)) ? 5 : 4;
+                    const int cus = dev_effective_cus(dev);
+                    m = (integ != 0 || (cus > 0 && cus <= 60)) ? 5 : 4;
                     per_dev[dev].store(m, std::memory_order_relaxed);
                 }
                 opt = m;
@@ -924,7 +924,7 @@ bool try_launch(const SetArgs& a, unsigned grid_z, cudaStream_t s) {
         return true;
     }
 #endif
-    if constexpr ((T == kIQ3_XXS || T == kIQ4_XS) && EPI == 0) {
+    if constexpr ((T == kIQ2_XXS || T == kIQ3_XXS || T == kIQ4_XS) && EPI == 0) {
         if (!enabled()) return false;
         if (GU && a.act != kActSwiglu) return false;
         const int K = GU ? a.n_embd : a.n_ff;

@@ -5638,6 +5638,28 @@ void add(float* y, const float* x, size_t n, cudaStream_t s) {
     add_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(y, x, n);
     check("add");
 }
+namespace {
+__global__ void __launch_bounds__(256) pack_lane_d2h_kernel(const int* __restrict__ ids, const float* __restrict__ w,
+                                                            const float* __restrict__ lat, int n_id, int n_lat,
+                                                            int* __restrict__ h_ids, float* __restrict__ h_w,
+                                                            float* __restrict__ h_lat) {
+    const int tid = (int) threadIdx.x;
+    for (int i = tid; i < n_id; i += 256) {
+        h_ids[i] = ids[i];
+        h_w[i] = w[i];
+    }
+    const int n4 = n_lat >> 2;
+    const float4* __restrict__ l4 = (const float4*) lat;
+    float4* __restrict__ d4 = (float4*) h_lat;
+    for (int i = tid; i < n4; i += 256) d4[i] = l4[i];
+    for (int i = (n4 << 2) + tid; i < n_lat; i += 256) h_lat[i] = lat[i];
+}
+}  // namespace
+void pack_lane_d2h(const int* ids, const float* w, const float* lat, int n_id, int n_lat, int* h_ids, float* h_w,
+                   float* h_lat, cudaStream_t s) {
+    pack_lane_d2h_kernel<<<1, 256, 0, s>>>(ids, w, lat, n_id, n_lat, h_ids, h_w, h_lat);
+    check("pack_lane_d2h");
+}
 void addmul(float* y, const float* x, const float* w, size_t n, cudaStream_t s) {
     addmul_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(y, x, w, n);
     check("addmul");

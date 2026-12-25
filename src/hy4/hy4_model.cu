@@ -824,6 +824,9 @@ struct Model::Impl {
     struct StageHost {
         int* h_ids = nullptr;
         float *h_w = nullptr, *h_lat = nullptr, *h_cpu = nullptr;
+        int* d_ids = nullptr;
+        float *d_w = nullptr, *d_lat = nullptr, *d_cpu = nullptr;
+        bool mapped = false;
         uint8_t* h_stage = nullptr;    // (pinned: a pass of streamed experts, kStage blobs)
         int* h_pmap = nullptr;
         int* h_pmap2 = nullptr;        // (HY4_STREAM_PIPE: experts_streamed's second half's map)
@@ -6141,10 +6144,38 @@ struct Model::Impl {
         if (n_partial == 0 && !o.profile_out.empty()) CK(cudaMallocHost(&sh[0].h_ids, sizeof(int) * Tc * 16));
         if (n_partial > 0) {
             lane = std::make_unique<Lane>(o.cpu_threads);
-            CK(cudaMallocHost(&sh[0].h_ids, sizeof(int) * Tc * 16));
-            CK(cudaMallocHost(&sh[0].h_w, sizeof(float) * Tc * 16));
-            CK(cudaMallocHost(&sh[0].h_lat, sizeof(float) * Tc * g.n_lat));
-            CK(cudaMallocHost(&sh[0].h_cpu, sizeof(float) * Tc * g.n_lat));
+            const bool want_map = [&] {
+                const char* e = std::getenv("HY4_LANE_MAPPED");
+                if (e && *e) return std::atoi(e) != 0;
+#if defined(MAYA_USE_HIP)
+                return G.size() == 1;
+#else
+                return false;
+#endif
+            }();
+            if (want_map && G.size() == 1) {
+                CK(cudaSetDevice(G[0].dev));
+                const unsigned fl = cudaHostAllocMapped | cudaHostAllocPortable;
+                CK(cudaHostAlloc(&sh[0].h_ids, sizeof(int) * Tc * 16, fl));
+                CK(cudaHostAlloc(&sh[0].h_w, sizeof(float) * Tc * 16, fl));
+                CK(cudaHostAlloc(&sh[0].h_lat, sizeof(float) * Tc * g.n_lat, fl));
+                CK(cudaHostAlloc(&sh[0].h_cpu, sizeof(float) * Tc * g.n_lat, fl));
+                if (cudaHostGetDevicePointer(&sh[0].d_ids, sh[0].h_ids, 0) == cudaSuccess &&
+                    cudaHostGetDevicePointer(&sh[0].d_w, sh[0].h_w, 0) == cudaSuccess &&
+                    cudaHostGetDevicePointer(&sh[0].d_lat, sh[0].h_lat, 0) == cudaSuccess &&
+                    cudaHostGetDevicePointer(&sh[0].d_cpu, sh[0].h_cpu, 0) == cudaSuccess) {
+                    sh[0].mapped = true;
+                } else {
+                    (void) cudaGetLastError();
+                    sh[0].d_ids = nullptr;
+                    sh[0].d_w = sh[0].d_lat = sh[0].d_cpu = nullptr;
+                }
+            } else {
+                CK(cudaMallocHost(&sh[0].h_ids, sizeof(int) * Tc * 16));
+                CK(cudaMallocHost(&sh[0].h_w, sizeof(float) * Tc * 16));
+                CK(cudaMallocHost(&sh[0].h_lat, sizeof(float) * Tc * g.n_lat));
+                CK(cudaMallocHost(&sh[0].h_cpu, sizeof(float) * Tc * g.n_lat));
+            }
             size_t blob = 0;
             for (const Layer& l : lane_layers()) blob = std::max(blob, l.blob);
             CK(cudaMallocHost(&sh[0].h_stage, blob * kStage));
@@ -10473,7 +10504,8 @@ struct Model::Impl {
         }
 #endif
 #if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
-        if (a.max_rows > 0 && (l.tg == iq::kIQ3_XXS || l.tg == iq::kIQ4_XS) && gp.pf_tiles != nullptr) {
+        if (a.max_rows > 0 && (l.tg == iq::kIQ2_XXS || l.tg == iq::kIQ3_XXS || l.tg == iq::kIQ4_XS) &&
+            gp.pf_tiles != nullptr) {
             const int bm = a.max_rows > 64 ? 128 : (a.max_rows > 32 ? 64 : 32);
             gp.h_pf_tiles.clear();
             for (int e = 0; e < ne; ++e) {
@@ -10499,6 +10531,10 @@ struct Model::Impl {
             if (!expert_fat(l, gp, a, e, b[(size_t) e], b[(size_t) e + 1] - b[(size_t) e], err)) return false;
         part(gp, "experts: busy ones as FP16 GEMMs", T);
         iq::SetArgs d = a;
+        if (l.td != iq::kIQ2_XXS && l.td != iq::kIQ3_XXS && l.td != iq::kIQ4_XS) {
+            d.tiles = nullptr;
+            d.n_tiles = 0;
+        }
         d.xf = nullptr;
         d.idx = nullptr;
         d.xh = gp.sh16;
@@ -10724,14 +10760,14 @@ struct Model::Impl {
     bool stream_pipe() const {
         static const bool on = [] {
             const char* v = std::getenv("HY4_STREAM_PIPE");
-#if defined(MAYA_USE_SYCL)
+#if defined(MAYA_USE_SYCL) || defined(MAYA_USE_HIP)
             if (v == nullptr || v[0] == '\0') return true;
 #endif
             return v && std::atoi(v) != 0;
         }();
         return on;
     }
-    bool streamed_pipe(Layer& l, Gpu& gp, int T, const std::vector<int>& u, std::string& err) {
+    bool streamed_pipe(Layer& l, Gpu& gp, int T, const std::vector<int>& u, std::string& err, bool use_lane = true) {
         const int ne = g.n_expert, half = (G.size() > 1 ? tp_stage_cap() : kStage) / 2;
         cudaStream_t s = gp.s;
         StageHost& S = shost();   // (HY4_PP: the calling stage's host buffers)
@@ -10756,14 +10792,19 @@ struct Model::Impl {
             uint8_t* bounce = S.h_stage + (size_t) b * half * l.blob;
             const double tc = now_s();
             {
-                std::unique_lock<std::mutex> lk(pp_lane_mu, std::defer_lock);
-                if (pp_live.load(std::memory_order_relaxed)) lk.lock();   // (HY4_PP: the two stages share the lane)
-                lane->parallel_for(np * 3, [&](int it) {
+                auto copy_one = [&](int it) {
                     const int i = it / 3, role = it % 3, e = u[p0 + (size_t) i];
                     uint8_t* dst = bounce + (size_t) i * l.blob + l.tr[role];
                     const uint8_t* src = role == 0 ? cx.G((size_t) e) : role == 1 ? cx.U((size_t) e) : cx.D((size_t) e);
                     std::memcpy(dst, src, role == 2 ? db : gb);
-                });
+                };
+                if (use_lane) {
+                    std::unique_lock<std::mutex> lk(pp_lane_mu, std::defer_lock);
+                    if (pp_live.load(std::memory_order_relaxed)) lk.lock();   // (HY4_PP: the two stages share the lane)
+                    lane->parallel_for(np * 3, copy_one);
+                } else {
+                    for (int it = 0; it < np * 3; ++it) copy_one(it);
+                }
             }
             sst().stream_ms += (now_s() - tc) * 1e3;
             CK(cudaStreamWaitEvent(gp.cs, gp.ev_used[b], 0));   // (its slots: the sets two passes back done)
@@ -11032,7 +11073,9 @@ struct Model::Impl {
                                                             T * lat, s);
                 } else
 #endif
-                {
+                if (T <= W && !fxl && S.mapped && !pp_live.load(std::memory_order_relaxed)) {
+                    k::pack_lane_d2h(gp.ids, gp.rw, gp.lat, T * nu, T * lat, S.d_ids, S.d_w, S.d_lat, s);
+                } else {
                     CK(cudaMemcpyAsync(S.h_ids, gp.ids, sizeof(int) * T * nu, cudaMemcpyDeviceToHost, s));
                     CK(cudaMemcpyAsync(S.h_w, gp.rw, sizeof(float) * T * nu, cudaMemcpyDeviceToHost, s));
                     CK(cudaMemcpyAsync(S.h_lat, gp.lat, sizeof(float) * T * lat, cudaMemcpyDeviceToHost, s));
@@ -11147,7 +11190,86 @@ struct Model::Impl {
                         stream = route.mode == 2;
                     } else if (route.mode == 1) {
                         const size_t gi = l.gpu >= 0 && (size_t) l.gpu < route.str_us.size() ? (size_t) l.gpu : 0;
-                        stream = route.str_us[gi] > 0 && mb * route.str_us[gi] < (double) n_ent * route.lane_us;
+                        static const bool hyb_on = [] {
+                            const char* e = std::getenv("HY4_HYBRID_PF");
+                            if (e && *e) return std::atoi(e) != 0;
+#if defined(MAYA_USE_HIP)
+                            return true;
+#else
+                            return false;
+#endif
+                        }();
+                        static const int hyb_min_t = [] {
+                            const char* e = std::getenv("HY4_HYBRID_MIN_T");
+                            return e && *e ? std::max(1, std::atoi(e)) : 512;
+                        }();
+                        if (hyb_on && T >= hyb_min_t && gp.stage != nullptr && stream_pipe() &&
+                            !pp_live.load(std::memory_order_relaxed) &&
+                            route.str_us[gi] > 0.0 && route.lane_us > 0.0 && n_u >= 4) {
+                            std::vector<int> cnt((size_t) g.n_expert, 0);
+                            for (int i = 0; i < T * nu; ++i)
+                                if (l.on_lane(S.h_ids[i])) ++cnt[(size_t) S.h_ids[i]];
+                            std::vector<int> u_all;
+                            u_all.reserve((size_t) n_u);
+                            for (int e = 0; e < g.n_expert; ++e)
+                                if (cnt[(size_t) e] > 0) u_all.push_back(e);
+                            std::sort(u_all.begin(), u_all.end(), [&](int a, int b) {
+                                return cnt[(size_t) a] != cnt[(size_t) b] ? cnt[(size_t) a] > cnt[(size_t) b] : a < b;
+                            });
+                            static const double mul_env = [] {
+                                const char* e = std::getenv("HY4_HYBRID_MUL");
+                                return e && *e ? std::atof(e) : 0.6;
+                            }();
+                            const double blob_mb = (double) l.blob * 1e-6;
+                            const double su = route.str_us[gi], lu = route.lane_us * mul_env;
+                            const double t_single = std::min((double) n_ent * lu, mb * su);
+                            int best_k = 0;
+                            double best_t = (double) n_ent * lu;
+                            int pref = 0;
+                            for (int k = 1; k <= (int) u_all.size(); ++k) {
+                                pref += cnt[(size_t) u_all[(size_t) (k - 1)]];
+                                const double t_gpu = (double) k * blob_mb * su;
+                                const double t_cpu = (double) (n_ent - pref) * lu;
+                                const double t_max = std::max(t_gpu, t_cpu);
+                                if (t_max < best_t) {
+                                    best_t = t_max;
+                                    best_k = k;
+                                }
+                            }
+                            if (best_k > 0 && best_k < (int) u_all.size() && best_t < 0.92 * t_single) {
+                                std::vector<int> heavy(u_all.begin(), u_all.begin() + best_k);
+                                std::vector<uint8_t> is_heavy((size_t) g.n_expert, 0);
+                                for (int e : heavy) is_heavy[(size_t) e] = 1;
+                                S.lane_entries.clear();
+                                for (int t = 0; t < T; ++t)
+                                    for (int j = 0; j < nu; ++j) {
+                                        const int e = S.h_ids[t * nu + j];
+                                        if (l.on_lane(e) && !is_heavy[(size_t) e])
+                                            S.lane_entries.push_back({t, e, S.h_w[t * nu + j]});
+                                    }
+                                count_routes(l.il, T);
+                                if (!hyb_crew) hyb_crew = std::make_unique<Crew>(1, 0.025);
+                                double cpu_ms_loc = 0.0;
+                                hyb_crew->start([&, this](int) {
+                                    const double tc = now_s();
+                                    cpu_experts(*lane, l.cex, S.lane_entries, S.h_lat, T, S.h_cpu);
+                                    cpu_ms_loc = (now_s() - tc) * 1e3;
+                                });
+                                ok = ok && streamed_pipe(l, gp, T, heavy, err, false);
+                                hyb_crew->wait();
+                                sst().cpu_ms += cpu_ms_loc;
+                                sst().cpu_experts += (int64_t) S.lane_entries.size();
+                                if (ok) {
+                                    CK(cudaMemcpyAsync(gp.cpo, S.h_cpu, sizeof(float) * T * lat, cudaMemcpyHostToDevice, s));
+                                    k::add(gp.latout, gp.cpo, (size_t) T * lat, s);
+                                }
+                                streamed = true;
+                            } else {
+                                stream = best_k == (int) u_all.size();
+                            }
+                        } else {
+                            stream = route.str_us[gi] > 0 && mb * route.str_us[gi] < (double) n_ent * route.lane_us;
+                        }
                     } else {
                         bool timed = false;
                         const int side = route_turn(l, timed);
@@ -11197,7 +11319,7 @@ struct Model::Impl {
                         if (fxl ? h_who[t * nu + j] != 0 : l.on_lane(e))
                             S.lane_entries.push_back({t, e, S.h_w[t * nu + j]});
                     }
-                if (tp_ffn0_skip_zero_miss(tp_ffn0_fast, S.lane_entries.empty())) {
+                if (S.lane_entries.empty() || tp_ffn0_skip_zero_miss(tp_ffn0_fast, S.lane_entries.empty())) {
                     if (T > W && S.route_side == 0) route_add(l, 0, 0.0, 0.0);
                     S.route_side = -1;
                     q4x_trial();
@@ -11220,7 +11342,9 @@ struct Model::Impl {
                         k::add(gp.latout, S.h_cpu, (size_t) T * lat, s);
                     } else
 #endif
-                    {
+                    if (T <= W && S.mapped && !pp_live.load(std::memory_order_relaxed)) {
+                        k::add(gp.latout, S.d_cpu, (size_t) T * lat, s);
+                    } else {
                         CK(cudaMemcpyAsync(gp.cpo, S.h_cpu, sizeof(float) * T * lat, cudaMemcpyHostToDevice, s));
                         k::add(gp.latout, gp.cpo, (size_t) T * lat, s);
                     }
@@ -11437,6 +11561,7 @@ struct Model::Impl {
     // eg_ready: (window << 8) | the modules looked up so far.  HY4_EG_ASYNC=0: before the window, in line
     const bool eg_async = !(std::getenv("HY4_EG_ASYNC") && std::atoi(std::getenv("HY4_EG_ASYNC")) == 0);
     std::unique_ptr<Crew> eg_bg;
+    std::unique_ptr<Crew> hyb_crew;
     std::atomic<unsigned> eg_ready{0}, eg_win{0};
     bool eg_wait = false;
 
@@ -12901,8 +13026,8 @@ struct Model::Impl {
         if (!imgs.empty()) image_rows(p0, T, h_x);   // (a picture's image tokens: its rows)
         const double te = now_s();
         const int n_look = pk.eg.modules * T;
-        eg_wait = tp > 1 && T <= W && eg_async && pk.eg.modules > 0 && pk.eg.modules < 256 && !staggered(T) && !dump &&
-                  !inject && eg_dump == nullptr;
+        eg_wait = (tp > 1 || (!hs_on && !pp_live.load(std::memory_order_relaxed))) && T <= W && eg_async &&
+                  pk.eg.modules > 0 && pk.eg.modules < 256 && !staggered(T) && !dump && !inject && eg_dump == nullptr;
         // (a prompt chunk's rows on the lookup threads; a token window's few in line - waking the threads costs more -
         //  or, with tensor parallel, beside the members' launches: window_tp)
         if (!eg_wait && pk.eg.modules > 0) {
@@ -13366,6 +13491,33 @@ struct Model::Impl {
         const int E = g.n_embd, hc = g.hc;
         if (tp > 1) return window_tp(ids, T, p0, want, logits_out, err);
 
+        struct EgJoin {
+            Crew* c = nullptr;
+            double* tot_ms = nullptr;
+            double* last_s = nullptr;
+            bool active = false;
+            ~EgJoin() {
+                if (active && c != nullptr) {
+                    c->wait();
+                    *tot_ms += *last_s * 1e3;
+                }
+            }
+        } eg_join;
+        if (eg_wait) {
+            if (!eg_bg) eg_bg = std::make_unique<Crew>(1, 0.025);
+            const unsigned w = (eg_win.load(std::memory_order_relaxed) + 1) & 0xffffffu;
+            eg_win.store(w, std::memory_order_release);
+            eg_bg->start([this, T, p0, w](int) {
+                const double t0 = now_s();
+                for (int e = 0; e < pk.eg.modules; ++e) {
+                    engram_gather(e, T, p0);
+                    eg_ready.store((w << 8) | (unsigned) (e + 1), std::memory_order_release);
+                }
+                eg_last_s = now_s() - t0;
+            });
+            eg_join = {eg_bg.get(), &st.engram_ms, &eg_last_s, true};
+        }
+
         // Helper split: start the peer GPU worker before queuing Lead's layers; ensure clean abort on any early exit.
         bool hs_running = false;
         const bool do_hs_prof = hs_prof && hs_on && T <= W && g.n_layer <= 44;
@@ -13753,7 +13905,29 @@ struct Model::Impl {
         }
         if (do_hs_prof) cudaEventRecord(hs_ev_end, hg.s);
         const double hsp_tq = do_hs_prof ? (now_s() - hsp_t0) * 1e3 : 0.0;
-        CK(cudaStreamSynchronize(hg.s));
+        if (T <= W && ev_poll_s > 0.0 && hg.ev != nullptr) {
+            CK(cudaEventRecord(hg.ev, hg.s));
+            k::submit(hg.s);
+            const double tw = now_s();
+            for (cudaError_t q;;) {
+                if ((q = cudaEventQuery(hg.ev)) == cudaErrorNotReady) {
+                    if (now_s() - tw < ev_poll_s) {
+#if defined(__x86_64__) || defined(__i386__)
+                        __builtin_ia32_pause();
+#elif defined(_WIN32)
+                        YieldProcessor();
+#endif
+                        continue;
+                    }
+                    CK(cudaEventSynchronize(hg.ev));
+                    break;
+                }
+                CK(q);
+                break;
+            }
+        } else {
+            CK(cudaStreamSynchronize(hg.s));
+        }
         hs_stop(true);
         if (do_hs_prof) {
             const int b = T == 1 ? 0 : 1;
@@ -13859,7 +14033,8 @@ struct Model::Impl {
                                          sizeof(float) * nr, (size_t) want, cudaMemcpyDeviceToHost, hg.s));
             }
         } else if (want > 0) {
-            if (!mm(hg, out, hg.hcur + (size_t) (T - want) * E, E, want, hg.logits, g.n_vocab)) {
+            if (!mm(hg, out, hg.hcur + (size_t) (T - want) * E, E, want, hg.logits, g.n_vocab, 1.0f,
+                    out_pre && want == T)) {
                 err = "output head: a GEMV the kernels do not take";
                 return false;
             }
