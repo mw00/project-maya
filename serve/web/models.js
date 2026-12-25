@@ -400,7 +400,7 @@ function fieldsOf(m, d) {
         const on = v.file === m.file;
         return html`<button type="button" role="checkbox" aria-checked=${String(on)} class="mdl-gpu" disabled=${!v.ok}
           title=${v.ok ? v.file : (v.missing || "engine not available")}
-          onClick=${() => { if (on || !v.ok) return; MS.pick = {...(MS.pick || {}), [[m.family, m.model, m.quant].join("|")]: v.file}; openSheet(v, "engine"); }}>
+          onClick=${() => { if (on || !v.ok) return; MS.pick = {...(MS.pick || {}), [[m.family, m.model, m.quant].join("|")]: v.file}; MS.sheet = {...MS.sheet, file: v.file}; MS.draft = JSON.parse(JSON.stringify(v.settings)); MS.preview = v.command; MS.check = ""; emit(); }}>
           <span class="mdl-gpu__box">${on ? html`<${Icon} name="check" sm/>` : null}</span>
           <span><b>${_engName(v)}</b><span>${(v.settings.gpus || []).map((x) => `GPU ${x}`).join(", ") || "CPU"}${v.running ? " \u00b7 running" : ""}${!v.ok ? " \u00b7 not available" : ""}</span></span></button>`;
       })}</div>`}/>`;
