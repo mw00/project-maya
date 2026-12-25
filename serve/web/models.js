@@ -376,7 +376,7 @@ function fieldsOf(m, d) {
     : (anyHelper && m.family === "nemochonk"
       ? "Pick the GPU(s) for the model. In a mixed Intel Arc + NVIDIA run the Arc leads and the NVIDIA card shown as experts helper computes the routed experts automatically; the card's Engine selector picks a single-vendor config instead."
       : "The engine splits the model across the GPUs picked. At least one.");
-  const gpus = html`<${Row} label="GPUs" flag="gpu" changed=${ch("gpus")} hint=${gpuHint}
+  let gpus = html`<${Row} label="GPUs" flag="gpu" changed=${ch("gpus")} hint=${gpuHint}
     below=${html`<div class="mdl-gpus">${(MS.data.gpus || []).map((g) => {
       const on = d.gpus.includes(g.index);
       if (/\(experts helper\)/.test(g.name || "")) {   // (the mixed run's helper card: not a lead GPU you tick)
@@ -389,6 +389,22 @@ function fieldsOf(m, d) {
         <span class="mdl-gpu__box">${on ? html`<${Icon} name="check" sm/>` : null}</span>
         <span><b>GPU ${g.index}</b><span>${[shortGpu(g.name), g.vram_gb ? `${fmt(g.vram_gb)} GB` : null].filter(Boolean).join(" \u00b7 ") || "on this PC"}</span></span></button>`;
     })}</div>`}/>`;
+  // One model, more than one engine build (e.g. a config per backend): the GPUs row is the engine chooser - each
+  // offered GPU/engine plan is a checkbox; a plan whose engine is not built (config ok=false) can't be picked.
+  const _grp = (MS.data.models || []).filter((x) => x.family === m.family && x.model === m.model && x.quant === m.quant);
+  if (_grp.length > 1) {
+    const _engName = (v) => { const b = backendOf(v); return b === "SYCL" ? "Intel Arc (SYCL)" : b === "CUDA" ? "NVIDIA (CUDA)" : b === "HIP" ? "AMD (HIP)" : b; };
+    gpus = html`<${Row} label="GPUs" flag="gpu" changed=${false}
+      hint="Pick the GPU / engine for this model. Only engines that exist on this machine are offered: a GPU whose engine is not built yet — or an unsupported combination — cannot be picked."
+      below=${html`<div class="mdl-gpus">${_grp.map((v) => {
+        const on = v.file === m.file;
+        return html`<button type="button" role="checkbox" aria-checked=${String(on)} class="mdl-gpu" disabled=${!v.ok}
+          title=${v.ok ? v.file : (v.missing || "engine not available")}
+          onClick=${() => { if (on || !v.ok) return; MS.pick = {...(MS.pick || {}), [[m.family, m.model, m.quant].join("|")]: v.file}; openSheet(v, "engine"); }}>
+          <span class="mdl-gpu__box">${on ? html`<${Icon} name="check" sm/>` : null}</span>
+          <span><b>${_engName(v)}</b><span>${(v.settings.gpus || []).map((x) => `GPU ${x}`).join(", ") || "CPU"}${v.running ? " \u00b7 running" : ""}${!v.ok ? " \u00b7 not available" : ""}</span></span></button>`;
+      })}</div>`}/>`;
+  }
   const reserve = html`<${Row} label="VRAM kept free" flag=${glm ? "--vram-reserve-mib" : "--reserve-mib"} changed=${ch("reserve_mib")}
     hint=${glm ? "For the driver, the desktop and other programs. Empty: 700 MiB." : "Per GPU, for the driver, the desktop and other programs. Empty: the engine's own."}
     warn=${whole(d.reserve_mib) ? null : "A whole number of MiB, or empty for the default."}>
@@ -1327,17 +1343,10 @@ function ModelCard({ms}) {
   const chosen = (MS.pick && MS.pick[key]) || (running && running.file) ||
     (ms.slice().sort((a, b) => (b.used || 0) - (a.used || 0))[0] || ms[0]).file;
   const m = ms.find((x) => x.file === chosen) || ms[0];
-  const engLabel = (v) => { const b = backendOf(v); return b === "SYCL" ? "Intel Arc (SYCL)" : b === "CUDA" ? "NVIDIA (CUDA)" : b === "HIP" ? "AMD (HIP)" : b; };
-  const engines = ms.length > 1 ? html`<div class="mdl-variants" role="group" aria-label="Engine">
-    <span class="mdl-variants__lbl">Engine</span>
-    ${ms.map((v) => html`<button type="button" class=${`btn btn--ghost btn--sm${v.file === m.file ? " is-on" : ""}`}
-      aria-pressed=${String(v.file === m.file)} title=${v.file}
-      onClick=${() => { MS.pick = {...(MS.pick || {}), [key]: v.file}; emit(); }}>${engLabel(v)}${v.running ? " \u00b7 running" : ""}</button>`)}
-  </div>` : null;
-  return html`<${Card} m=${m} engines=${engines}/>`;
+  return html`<${Card} m=${m}/>`;
 }
 
-function Card({m, engines = null}) {
+function Card({m}) {
   const s = m.settings, r = MS.restart, sheet = MS.sheet && MS.sheet.file === m.file ? MS.sheet.tab : null;
   const stopping = m.running && r && r.why === "switch", restarting = m.running && r && r.why === "settings";
   const loading = r && r.why === "switch" && r.file === m.file;
@@ -1359,7 +1368,6 @@ function Card({m, engines = null}) {
         : !m.ok ? html`<span class="pill pill--warn" title=${m.missing || ""}>${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span>`
         : html`<button type="button" class="btn btn--secondary btn--sm" disabled=${!!r} onClick=${() => switchTo(m)}><${Icon} name="swap" sm/>Switch to this</button>`}
     </div>
-    ${engines}
     <div class="mdl-chips">${chips.map(([k, v]) => html`<span class="mdl-chip"><span>${k}</span><b>${v}</b></span>`)}</div>
     ${m.missing && !m.running ? html`<div class="mdl-warn">It can't start: ${m.missing}. Run the setup again to repair it (<code>./maya.sh --setup</code>).</div>` : null}
     <div class="mdl-card__foot">
