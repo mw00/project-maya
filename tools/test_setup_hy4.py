@@ -194,6 +194,56 @@ class Manifest(unittest.TestCase):
             self.assertIsNone(maya.hy4_mtp_entry(quant="41-maya-xs"))
             self.assertIsNone(maya.hy4_dfly2_entry("41-maya-xs"))
 
+    def test_hy41_xs_8gb_layout(self):
+        """Hy4.1-Flash Maya-XS 8GB layout is published, renames .gguf_file to .gguf, and auto-selects on 8 GB GPUs."""
+        self.assertTrue(maya.hy4_published("41-maya-xs", "8gb"))
+        e8 = maya.hy4_entry("41-maya-xs", "8gb")
+        trunk = "Hy4.1-Flash-Maya-XS-8GB-00001-of-00002.gguf"
+        trunk_hub = trunk + "_file"
+        ngram = "Hy4.1-Flash-engram-00002-of-00002.gguf"
+        ngram_hub = ngram + "_file"
+        scales = "Hy4.1-Flash-engram-scales.bf16"
+        self.assertEqual((e8["folder"], e8["dir"], e8["layout"]), ("Maya-XS-8GB", "Hy4.1-Flash-Maya-XS-8GB", "8gb"))
+        self.assertEqual(list(e8["files"]), [trunk, ngram, scales])
+        self.assertEqual(e8["files"][trunk], 43565100064)
+        self.assertEqual(e8["sha256"][trunk], "63dc212300285ae74f78e26cf0b58f0bc9b38b4f3c32f4ec0196beb340f4e02f")
+        self.assertEqual(e8["hub_names"], {trunk: trunk_hub, ngram: ngram_hub})
+        base = f"https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF/resolve/{TABLE41['revision']}/"
+        self.assertEqual(maya.file_url(e8, trunk), base + "Maya-XS-8GB/" + trunk_hub)
+        self.assertEqual(maya.file_url(e8, ngram), base + "Engram/" + ngram_hub)
+        self.assertEqual(maya.file_url(e8, scales), base + "Engram/" + scales)
+        self.assertEqual(e8["plan"], {
+            "chunk": 256, "reserve_gb": 0.5, "vram_experts": 0,
+            "need_gib": {"4096": 6.5, "8192": 6.8},
+            "need_gib_q8": {"16384": 7.0, "32768": 7.1},
+        })
+        q = maya.hy4_quant_table("41-maya-xs")
+        f8 = maya.hy4_fit(q, [{"vram_gb": 8.0, "index": 0}], used={0: 600})
+        self.assertEqual((f8["layout"], f8["context"], f8["chunk"], f8["kv"]), ("8gb", 32768, 256, "q8"))
+        self.assertEqual(f8["args"], ["--chunk", "256", "--reserve-gb", "0.5", "--vram-experts", "0"])
+        f12 = maya.hy4_fit(q, [{"vram_gb": 12.0, "index": 0}], used={0: 600})
+        self.assertEqual(f12["layout"], "standard")
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            man = json.loads(json.dumps(TABLE41))
+            t_bytes, n_bytes, s_bytes = b"trunk8gb", b"ngram41", b"scales41"
+            t_sha = hashlib.sha256(t_bytes).hexdigest()
+            n_sha = hashlib.sha256(n_bytes).hexdigest()
+            s_sha = hashlib.sha256(s_bytes).hexdigest()
+            man["quants"]["Hy4.1-Flash-Maya-XS"]["layouts"]["8gb"]["files"] = {
+                "Maya-XS-8GB/" + trunk_hub: [len(t_bytes), t_sha]}
+            man["ngram"] = {"Engram/" + ngram_hub: [len(n_bytes), n_sha]}
+            man["engram_scales"] = {"Engram/" + scales: [len(s_bytes), s_sha]}
+            (d / trunk_hub).write_bytes(t_bytes)
+            (d / ngram_hub).write_bytes(n_bytes)
+            (d / scales).write_bytes(s_bytes)
+            with with_manifest(TABLE, man), patch.object(maya, "rotational", return_value=False):
+                self.assertEqual(maya.hy4_layout_in(d, "41-maya-xs"), "8gb")
+                got = maya.hy4_model_step(args(), d, "41-maya-xs", "8gb")
+                self.assertEqual([p.name for p in got], [trunk, ngram, scales])
+                self.assertTrue((d / trunk).is_file())
+                self.assertTrue((d / ngram).is_file())
+
     def test_exe(self):
         for win, name in ((False, "maya-hy4"), (True, "maya-hy4.exe")):
             with patch.object(maya, "WIN", win):

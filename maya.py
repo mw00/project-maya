@@ -5374,9 +5374,10 @@ def import_catalog(models: Path) -> list:
         if m and m.get("files") and all(m["sha256"].values()):
             entry(shown, shown, m)
     for quant in HY4_QUANTS:                           # (the sizes that are uploaded: the trunk and the n-gram table)
-        m = tolerant(hy4_entry, quant) if hy4_published(quant) else None
-        if m:
-            entry(m["dir"], m["dir"], m)
+        for lay in hy4_layouts(hy4_quant_table(quant)):
+            m = tolerant(hy4_entry, quant, lay) if hy4_published(quant, lay) else None
+            if m:
+                entry(m["dir"], m["dir"], m)
     q = tolerant(qwen_entry)
     if q:
         entry(QWEN, QWEN, q)
@@ -13461,7 +13462,10 @@ def hy4_layout_in(d: Path, quant: str) -> str | None:
     was = read_json(hy4_manifest_path(quant)).get("was") or {}
     for name, lay in hy4_layouts(hy4_quant_table(quant)).items():
         for rel, (size, _) in lay["files"].items():
-            for n in [hy4_local_name(rel)] + list(was.get(hy4_local_name(rel)) or []):
+            loc = hy4_local_name(rel)
+            hub = Path(rel).name
+            names = [loc] + ([hub] if hub != loc else []) + list(was.get(loc) or [])
+            for n in names:
                 f = Path(d) / n
                 if f.is_file() and f.stat().st_size == size:
                     return name
@@ -13551,9 +13555,11 @@ def hy4_model_step(a, d: Path, quant: str, layout: str = HY4_STANDARD, models: P
             ngram = d / alt
             files = [d / n for n in m["files"]]
             break
-    for f in files:   # (a folder filled before the files' names carried their quant type: the same file, linked)
-        if not f.exists() and was.get(f.name):
-            link_published(f, m["files"][f.name], m["sha256"][f.name], [d / o for o in was[f.name]])
+    hub_names = m.get("hub_names") or {}
+    for f in files:   # (a folder filled before the files' names carried their quant type, or with Hub .gguf_file names: linked)
+        alts = list(was.get(f.name) or []) + ([hub_names[f.name]] if f.name in hub_names else [])
+        if not f.exists() and alts:
+            link_published(f, m["files"][f.name], m["sha256"][f.name], [d / o for o in alts])
     for sname in (m.get("shared") or [ngram.name]):
         sf = d / sname
         if not sf.exists() and models is not None and sname in m["files"]:
