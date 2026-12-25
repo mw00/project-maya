@@ -2800,7 +2800,8 @@ class Dashboard(unittest.TestCase):
             cfg = hy4_cfg(Path(t))
             self.assertEqual(M.choices(cfg), {"draft": ["auto", "mtp", "none"], "images": False,
                                               "kv": ["auto", "q8", "nvfp4", "rq4"],
-                                              "ablate": {"available": False, "why": "not available for this model"}})
+                                              "ablate": {"available": False,
+                                                         "why": "no refusal direction file for this model (its repo ships none yet)"}})
             s = M.settings_of(cfg)
             self.assertEqual((s["draft"], s["tp"], s["reserve_gb"], s["prefill_chunk"], s["images"]),
                              ("mtp", "auto", None, None, False))
