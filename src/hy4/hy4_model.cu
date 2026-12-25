@@ -23,6 +23,7 @@
 #include "maya/prefill/moe_fused_rdna4.hpp"
 #endif
 #include "hy4_kernels.cuh"
+#include "hy4_engram_io.hpp"
 #include "hy4_lane.hpp"
 #include "hy4_lend.hpp"
 #include "hy4_tp.hpp"
@@ -1620,6 +1621,14 @@ struct Model::Impl {
     // BF16 s a row in a file beside it (hy4.txt's engram_scales); the rows' values are then the release's own.  Read
     // from the disk a looked-up row at a time, as the table
     const uint8_t* eg_scale = nullptr;
+    size_t eg_scale_bytes = 0;
+    std::string eg_scale_path;
+    EngramIo eg_io;
+    struct EgMiss {
+        uint64_t row;
+        uint8_t* dst;
+        float* scale_dst;
+    };
     float* h_egs = nullptr;              // pinned [modules][Tc][cols]
     std::FILE* eg_dump = nullptr;        // (HY4_EG_DUMP=<file>, tests: every looked-up row - see engram_row)
     std::mutex eg_dump_mu;
@@ -1662,6 +1671,7 @@ struct Model::Impl {
         }
         if (eg_populator.joinable()) eg_populator.join();
         fetch_report();
+        eg_io_report();
         for (auto& gp : G) {
             cudaSetDevice(gp.dev);
             if (gp.s) cudaStreamSynchronize(gp.s);
@@ -5821,13 +5831,16 @@ struct Model::Impl {
             const char* es = std::getenv("HY4_ENGRAM_SCALES");
             if (pk.has("engram_scales") && !(es && std::atoi(es) == 0)) {
                 const std::string sp0 = pk.str("engram_scales");
-                const std::string sp = !sp0.empty() && sp0[0] == '/' ? sp0 : pk.model_dir + "/" + sp0;
+                const bool sp_abs = !sp0.empty() && (sp0[0] == '/' || (sp0.size() >= 2 && sp0[1] == ':'));
+                const std::string sp = sp_abs ? sp0 : pk.model_dir + "/" + sp0;
                 size_t sz = 0;
                 eg_scale = mm3::os::map_file(sp, sz);
                 if (eg_scale == nullptr || sz < (size_t) tt->n(1) * 2) {
                     err = sp + ": not the Engram table's row scales (BF16, one a row)";
                     return false;
                 }
+                eg_scale_bytes = sz;
+                eg_scale_path = sp;
                 CK(cudaHostAlloc(&h_egs, sizeof(float) * (size_t) pk.eg.modules * Tc * pk.eg.cols(),
                                  cudaHostAllocPortable | cudaHostAllocMapped));
             }
@@ -5874,12 +5887,46 @@ struct Model::Impl {
             const char* ep = std::getenv("HY4_EG_POPULATE");
             const bool eg_populate = (ep && std::atoi(ep) != 0) && !o.pin_engram;   // (pinned: mlock read it in)
             {
-                char buf[240];
-                std::snprintf(buf, sizeof buf, "INFO Engram: %d layers, %s; norm eps %.9g; row scales %s",
-                              pk.eg.modules,
-                              eg_populate ? "the table's pages mapped in the background (HY4_EG_POPULATE)"
-                                          : "the table read from the disk a row at a time",
-                              (double) eg_eps, eg_scale ? "on" : "none");
+                const bool in_ram = o.pin_engram || eg_populate;
+                const bool want_direct =
+                    !in_ram && EngramIo::parse_bool_env(std::getenv("HY4_ENGRAM_ODIRECT"), false);
+                const uint64_t lru_mb =
+                    EngramIo::parse_lru_mb(std::getenv("HY4_ENGRAM_LRU_MB"), in_ram ? 0ULL : 64ULL);
+                EngramIo::Config ecfg;
+                ecfg.mmap_table = eg_table;
+                ecfg.table_bytes = eg_bytes;
+                ecfg.total_rows = (uint64_t) tt->n(1);
+                ecfg.row_bytes = (size_t) pk.eg.head_dim * egeb;
+                ecfg.table_path = pk.file_path(tt->file);
+                ecfg.table_base_off = tt->off;
+                ecfg.mmap_scale = eg_scale;
+                ecfg.scale_bytes = eg_scale_bytes;
+                ecfg.scale_path = eg_scale_path;
+                ecfg.request_direct = want_direct;
+                ecfg.request_direct_scales = want_direct;
+                ecfg.lru_budget_bytes = lru_mb << 20;
+                (void) eg_io.init(ecfg);
+
+                const char* mode_s = eg_populate
+                                         ? "the table's pages mapped in the background (HY4_EG_POPULATE)"
+                                         : (o.pin_engram
+                                                ? "the table pinned in RAM"
+                                                : (eg_io.direct_active()
+                                                       ? (eg_scale == nullptr || eg_io.scale_direct_active()
+                                                              ? "O_DIRECT unbuffered disk reads (HY4_ENGRAM_ODIRECT)"
+                                                              : "O_DIRECT table reads, mmap scales (HY4_ENGRAM_ODIRECT)")
+                                                       : "the table read from the disk a row at a time"));
+                char lru_s[96];
+                if (eg_io.lru_enabled()) {
+                    std::snprintf(lru_s, sizeof lru_s, "%.1f MB (%llu rows)",
+                                  (double) eg_io.budget_bytes() / 1048576.0,
+                                  (unsigned long long) eg_io.capacity());
+                } else {
+                    std::snprintf(lru_s, sizeof lru_s, "off");
+                }
+                char buf[320];
+                std::snprintf(buf, sizeof buf, "INFO Engram: %d layers, %s; row LRU %s; norm eps %.9g; row scales %s",
+                              pk.eg.modules, mode_s, lru_s, (double) eg_eps, eg_scale ? "on" : "none");
                 info.push_back(buf);
             }
             if (eg_populate) {
@@ -11022,8 +11069,10 @@ struct Model::Impl {
                 for (cudaError_t q;;) {
                     if (ev_poll_s <= 0.0 || (q = cudaEventQuery(gp.ev)) == cudaErrorNotReady) {
                         if (ev_poll_s > 0.0 && now_s() - tw < ev_poll_s) {
-#if defined(__x86_64__) || defined(_M_X64)
-                            _mm_pause();
+#if defined(__x86_64__) || defined(__i386__)
+                            __builtin_ia32_pause();
+#elif defined(_WIN32)
+                            YieldProcessor();
 #endif
                             continue;
                         }
@@ -11225,13 +11274,68 @@ struct Model::Impl {
         return ok;
     }
 
-    // the Engram rows of the window's tokens for module e -> h_eg's part e; valid -> h_valid
-    void engram_gather(int e, int T, int64_t p0) {
-        for (int t = 0; t < T; ++t) engram_row(e, t, p0);
+    void eg_io_report() {
+        if (!eg_io.initialized()) return;
+        const EngramIo::Stats s = eg_io.stats();
+        if (s.lookups == 0) return;
+        const double hit_pct = 100.0 * (double) s.hits / (double) s.lookups;
+        std::fprintf(stderr,
+                     "maya-hy4: Engram I/O (%s, LRU %.1f MB): %llu lookups, %.1f%% LRU hit (%llu hits, %llu misses, "
+                     "%llu direct reads, %llu mmap reads, %llu evictions)\n",
+                     eg_io.direct_active() ? "O_DIRECT" : "mmap",
+                     (double) eg_io.budget_bytes() / 1048576.0,
+                     (unsigned long long) s.lookups, hit_pct,
+                     (unsigned long long) s.hits, (unsigned long long) s.misses,
+                     (unsigned long long) s.direct_reads, (unsigned long long) s.mmap_reads,
+                     (unsigned long long) s.evictions);
     }
-    // ... a token's (t of the window at p0): its n-grams' hashed rows of the table - a random page each, so a window's
-    // are looked up on several threads (eg_crew)
-    void engram_row(int e, int t, int64_t p0) {
+    static bool eg_serial_on() {
+        static const bool on = std::getenv("HY4_EG_SERIAL") != nullptr && std::atoi(std::getenv("HY4_EG_SERIAL")) != 0;
+        return on;
+    }
+    int eg_crew_threads() const {
+        const int hw = (int) std::thread::hardware_concurrency();
+        const int want = eg_io.direct_active() ? 16 : 8;
+        return std::max(4, std::min(want, hw > 0 ? hw : 8));
+    }
+    void engram_dump_token(int e, int t, int64_t p0) {
+        if (eg_dump == nullptr) return;
+        const Engram& eg = pk.eg;
+        const int n = eg.ngram, cols = eg.cols(), hd = eg.head_dim;
+        const size_t rb = (size_t) hd * eg_elem_bytes();
+        const uint64_t* mult = eg.mult.data() + (size_t) e * n;
+        const uint64_t* primes = eg.primes.data() + (size_t) e * cols;
+        const uint64_t* offs = eg.offsets.data() + (size_t) e * cols;
+        const uint8_t* dst = (eg_wslot ? pp.eg2 : h_eg) + (size_t) e * Tc * cols * rb;
+        const float* const s_dst = eg_wslot ? pp.egs2 : h_egs;
+        auto cid = [&](int tk) -> int64_t {
+            return tk < 0 || tk >= eg.vocab ? -1 : (int64_t) eg.token_map[(size_t) tk];
+        };
+        const int64_t p = p0 + t;
+        uint64_t toks[8];
+        const int64_t c0 = cid(tokens[(size_t) p]);
+        const bool dead = c0 < 0;
+        toks[0] = (uint64_t) (dead ? eg.pad : c0);
+        for (int sft = 1; sft < n; ++sft) {
+            const int64_t c = p - sft < 0 ? -1 : cid(tokens[(size_t) (p - sft)]);
+            toks[sft] = (uint64_t) (c < 0 ? eg.pad : c);
+        }
+        uint64_t rolling = toks[0] * mult[0];
+        std::lock_guard<std::mutex> lk(eg_dump_mu);
+        for (int oo = 1; oo < n; ++oo) {
+            rolling ^= toks[oo] * mult[oo];
+            for (int h = 0; h < eg.heads; ++h) {
+                const int col = (oo - 1) * eg.heads + h;
+                const uint64_t row = rolling % primes[col] + offs[col];
+                const float sc = eg_scale != nullptr ? s_dst[((size_t) e * Tc + (size_t) t) * cols + col] : 1.0f;
+                const int64_t rec[4] = {e, p, col, (int64_t) row};
+                std::fwrite(rec, 8, 4, eg_dump);
+                std::fwrite(&sc, 4, 1, eg_dump);
+                std::fwrite(dst + ((size_t) t * cols + col) * rb, 1, rb, eg_dump);
+            }
+        }
+    }
+    void engram_scan_token(int e, int t, int64_t p0, std::vector<EgMiss>* misses, bool direct_inline) {
         const Engram& eg = pk.eg;
         const int n = eg.ngram, cols = eg.cols(), hd = eg.head_dim;
         const size_t rb = (size_t) hd * eg_elem_bytes();
@@ -11243,43 +11347,78 @@ struct Model::Impl {
         uint8_t* dst = (eg_wslot ? pp.eg2 : h_eg) + (size_t) e * Tc * cols * rb;
         float* const v_dst = eg_wslot ? pp.valid2 : h_valid;
         float* const s_dst = eg_wslot ? pp.egs2 : h_egs;
-        auto cid = [&](int t) -> int64_t {
-            return t < 0 || t >= eg.vocab ? -1 : (int64_t) eg.token_map[(size_t) t];
+        auto cid = [&](int tk) -> int64_t {
+            return tk < 0 || tk >= eg.vocab ? -1 : (int64_t) eg.token_map[(size_t) tk];
         };
-        {
-            const int64_t p = p0 + t;
-            uint64_t toks[8];
-            const int64_t c0 = cid(tokens[(size_t) p]);
-            const bool dead = c0 < 0;
-            toks[0] = (uint64_t) (dead ? eg.pad : c0);
-            for (int sft = 1; sft < n; ++sft) {
-                const int64_t c = p - sft < 0 ? -1 : cid(tokens[(size_t) (p - sft)]);
-                toks[sft] = (uint64_t) (c < 0 ? eg.pad : c);
-            }
-            uint64_t rolling = toks[0] * mult[0];
-            for (int oo = 1; oo < n; ++oo) {
-                rolling ^= toks[oo] * mult[oo];
-                for (int h = 0; h < eg.heads; ++h) {
-                    const int col = (oo - 1) * eg.heads + h;
-                    const uint64_t row = rolling % primes[col] + offs[col];
-                    std::memcpy(dst + ((size_t) t * cols + col) * rb, eg_table + row * (uint64_t) rb, rb);
-                    float sc = 1.0f;
-                    if (eg_scale != nullptr) {
-                        uint16_t sb;
-                        std::memcpy(&sb, eg_scale + row * 2, 2);
-                        bf16_to_f32(&sb, 1, &sc);
-                        s_dst[((size_t) e * Tc + (size_t) t) * cols + col] = sc;
-                    }
-                    if (eg_dump != nullptr) {   // (int64 module, position, column, row; float scale; the row's bytes)
-                        std::lock_guard<std::mutex> lk(eg_dump_mu);
-                        const int64_t rec[4] = {e, p, col, (int64_t) row};
-                        std::fwrite(rec, 8, 4, eg_dump);
-                        std::fwrite(&sc, 4, 1, eg_dump);
-                        std::fwrite(eg_table + row * (uint64_t) rb, 1, rb, eg_dump);
-                    }
+        const int64_t p = p0 + t;
+        uint64_t toks[8];
+        const int64_t c0 = cid(tokens[(size_t) p]);
+        const bool dead = c0 < 0;
+        toks[0] = (uint64_t) (dead ? eg.pad : c0);
+        for (int sft = 1; sft < n; ++sft) {
+            const int64_t c = p - sft < 0 ? -1 : cid(tokens[(size_t) (p - sft)]);
+            toks[sft] = (uint64_t) (c < 0 ? eg.pad : c);
+        }
+        const bool do_willneed = !direct_inline && !eg_io.direct_active() && eg_willneed_on();
+        uint64_t rolling = toks[0] * mult[0];
+        for (int oo = 1; oo < n; ++oo) {
+            rolling ^= toks[oo] * mult[oo];
+            for (int h = 0; h < eg.heads; ++h) {
+                const int col = (oo - 1) * eg.heads + h;
+                const uint64_t row = rolling % primes[col] + offs[col];
+                uint8_t* dst_row = dst + ((size_t) t * cols + col) * rb;
+                float* sc_dst = eg_scale != nullptr ? (s_dst + ((size_t) e * Tc + (size_t) t) * cols + col) : nullptr;
+                uint16_t sb = 0;
+                if (eg_io.lookup_cached(row, dst_row, sc_dst ? &sb : nullptr)) {
+                    if (sc_dst != nullptr) bf16_to_f32(&sb, 1, sc_dst);
+                } else if (direct_inline) {
+                    eg_io.read_miss(row, dst_row, sc_dst ? &sb : nullptr);
+                    if (sc_dst != nullptr) bf16_to_f32(&sb, 1, sc_dst);
+                } else {
+                    if (do_willneed) eg_io.willneed(row);
+                    if (misses != nullptr) misses->push_back({row, dst_row, sc_dst});
                 }
             }
-            if (e == 0) v_dst[t] = dead ? 0.0f : 1.0f;
+        }
+        if (e == 0) v_dst[t] = dead ? 0.0f : 1.0f;
+    }
+    void engram_fill_misses(const std::vector<EgMiss>& misses, bool allow_parallel) {
+        if (misses.empty()) return;
+        auto do_one = [&](const EgMiss& m) {
+            uint16_t sb = 0;
+            eg_io.read_miss(m.row, m.dst, m.scale_dst ? &sb : nullptr);
+            if (m.scale_dst != nullptr) bf16_to_f32(&sb, 1, m.scale_dst);
+        };
+        if (allow_parallel && eg_io.direct_active() && misses.size() >= 4 && !eg_serial_on()) {
+            if (!eg_crew) eg_crew = std::make_unique<Crew>(eg_crew_threads());
+            const int nt = eg_crew->size();
+            eg_crew->start([&](int w) {
+                for (size_t i = (size_t) w; i < misses.size(); i += (size_t) nt) do_one(misses[i]);
+            });
+            eg_crew->wait();
+            return;
+        }
+        for (const EgMiss& m : misses) do_one(m);
+    }
+    // the Engram rows of the window's tokens for module e -> h_eg's part e; valid -> h_valid
+    void engram_gather(int e, int T, int64_t p0) {
+        std::vector<EgMiss> misses;
+        misses.reserve((size_t) T * (size_t) pk.eg.cols());
+        for (int t = 0; t < T; ++t) engram_scan_token(e, t, p0, &misses, false);
+        engram_fill_misses(misses, true);
+        if (eg_dump != nullptr) {
+            for (int t = 0; t < T; ++t) engram_dump_token(e, t, p0);
+        }
+    }
+    void engram_gather_all(int T, int64_t p0) {
+        std::vector<EgMiss> misses;
+        misses.reserve((size_t) pk.eg.modules * (size_t) T * (size_t) pk.eg.cols());
+        for (int e = 0; e < pk.eg.modules; ++e)
+            for (int t = 0; t < T; ++t) engram_scan_token(e, t, p0, &misses, false);
+        engram_fill_misses(misses, !eg_serial_on());
+        if (eg_dump != nullptr) {
+            for (int e = 0; e < pk.eg.modules; ++e)
+                for (int t = 0; t < T; ++t) engram_dump_token(e, t, p0);
         }
     }
     // A token window's Engram rows' pages asked for first, all of them (MADV_WILLNEED: the kernel starts their reads
@@ -11289,45 +11428,6 @@ struct Model::Impl {
     static bool eg_willneed_on() {
         static const bool off = std::getenv("HY4_EG_WILLNEED") && std::getenv("HY4_EG_WILLNEED")[0] == '0';
         return !off;
-    }
-    // (module e's rows of token t of the window at p0: their pages asked for)
-    void engram_willneed_one(int e, int t, int64_t p0) {
-#if !defined(_WIN32)
-        const Engram& eg = pk.eg;
-        const int n = eg.ngram, hd = eg.head_dim;
-        const size_t rb = (size_t) hd * eg_elem_bytes();
-        auto cid = [&](int tk) -> int64_t {
-            return tk < 0 || tk >= eg.vocab ? -1 : (int64_t) eg.token_map[(size_t) tk];
-        };
-        const uint64_t* mult = eg.mult.data() + (size_t) e * n;
-        const uint64_t* primes = eg.primes.data() + (size_t) e * eg.cols();
-        const uint64_t* offs = eg.offsets.data() + (size_t) e * eg.cols();
-        const int64_t p = p0 + t;
-        uint64_t toks[8];
-        const int64_t c0 = cid(tokens[(size_t) p]);
-        toks[0] = (uint64_t) (c0 < 0 ? eg.pad : c0);
-        for (int sft = 1; sft < n; ++sft) {
-            const int64_t c = p - sft < 0 ? -1 : cid(tokens[(size_t) (p - sft)]);
-            toks[sft] = (uint64_t) (c < 0 ? eg.pad : c);
-        }
-        uint64_t rolling = toks[0] * mult[0];
-        for (int oo = 1; oo < n; ++oo) {
-            rolling ^= toks[oo] * mult[oo];
-            for (int h = 0; h < eg.heads; ++h) {
-                const int col = (oo - 1) * eg.heads + h;
-                const uint64_t row = rolling % primes[col] + offs[col];
-                const uintptr_t a = (uintptr_t) (eg_table + row * (uint64_t) rb), b = a & ~(uintptr_t) 4095;
-                (void) madvise((void*) b, (a - b) + rb, MADV_WILLNEED);
-            }
-        }
-#else
-        (void) e, (void) t, (void) p0;
-#endif
-    }
-    void engram_willneed(int T, int64_t p0) {
-        if (!eg_willneed_on() || eg_table == nullptr) return;
-        for (int e = 0; e < pk.eg.modules; ++e)
-            for (int t = 0; t < T; ++t) engram_willneed_one(e, t, p0);
     }
     std::unique_ptr<Crew> eg_crew;   // (the Engram lookups' threads)
     // A token window's Engram rows with tensor parallel: looked up on a thread of their own while the members queue
@@ -12805,25 +12905,43 @@ struct Model::Impl {
                   !inject && eg_dump == nullptr;
         // (a prompt chunk's rows on the lookup threads; a token window's few in line - waking the threads costs more -
         //  or, with tensor parallel, beside the members' launches: window_tp)
-        if (!eg_wait) {
-            if (n_look >= 8 && T > W && !std::getenv("HY4_EG_SERIAL")) {
-                if (!eg_crew) eg_crew = std::make_unique<Crew>(8);
+        if (!eg_wait && pk.eg.modules > 0) {
+            if (n_look >= 8 && T > W && !eg_serial_on()) {
+                if (!eg_crew) eg_crew = std::make_unique<Crew>(eg_crew_threads());
                 const int nt = eg_crew->size();
-                // (a prompt chunk's rows' pages asked for first, by every lookup thread its share - the reads side by
-                //  side, not 8 at a time: a 22K prompt with the table's pages cold 695 -> 9xx tok/s on a V100 + NVMe)
-                if (eg_willneed_on() && eg_table != nullptr) {
+                if (eg_io.direct_active()) {
                     eg_crew->start([&](int w) {
-                        for (int i = w; i < n_look; i += nt) engram_willneed_one(i / T, i % T, p0);
+                        for (int i = w; i < n_look; i += nt) engram_scan_token(i / T, i % T, p0, nullptr, true);
                     });
                     eg_crew->wait();
+                } else {
+                    std::vector<std::vector<EgMiss>> w_misses((size_t) nt);
+                    // Sub-batching mmap prefill when LRU is active keeps MADV_WILLNEED queue depth high (8K+ rows)
+                    // while letting later tokens in the same chunk hit rows just cached by earlier sub-batches.
+                    const int sub_t = eg_io.lru_enabled() ? 128 : T;
+                    for (int t0 = 0; t0 < T; t0 += sub_t) {
+                        const int ts = std::min(sub_t, T - t0);
+                        const int n_sub = pk.eg.modules * ts;
+                        for (auto& wm : w_misses) wm.clear();
+                        eg_crew->start([&](int w) {
+                            std::vector<EgMiss>& wm = w_misses[(size_t) w];
+                            for (int i = w; i < n_sub; i += nt) engram_scan_token(i / ts, t0 + (i % ts), p0, &wm, false);
+                        });
+                        eg_crew->wait();
+                        bool any_miss = false;
+                        for (const auto& wm : w_misses) any_miss = any_miss || !wm.empty();
+                        if (any_miss) {
+                            eg_crew->start([&](int w) { engram_fill_misses(w_misses[(size_t) w], false); });
+                            eg_crew->wait();
+                        }
+                    }
                 }
-                eg_crew->start([&](int w) {
-                    for (int i = w; i < n_look; i += nt) engram_row(i / T, i % T, p0);
-                });
-                eg_crew->wait();
+                if (eg_dump != nullptr) {
+                    for (int e = 0; e < pk.eg.modules; ++e)
+                        for (int t = 0; t < T; ++t) engram_dump_token(e, t, p0);
+                }
             } else {
-                if (T <= W) engram_willneed(T, p0);
-                for (int e = 0; e < pk.eg.modules; ++e) engram_gather(e, T, p0);
+                engram_gather_all(T, p0);
             }
             eg_last_s = now_s() - te;
             st.engram_ms += eg_last_s * 1e3;

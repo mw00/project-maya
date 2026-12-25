@@ -247,6 +247,12 @@ struct Pack {
         return it == t.end() ? nullptr : &it->second;
     }
     const uint8_t* data(const Tensor& x) const { return map[(size_t) x.file] + x.off; }
+    std::string file_path(int idx) const {
+        if (idx < 0 || idx >= (int) files.size()) return "";
+        const std::string& fn = files[(size_t) idx];
+        const bool is_abs = !fn.empty() && (fn[0] == '/' || (fn.size() >= 2 && fn[1] == ':'));
+        return is_abs ? fn : model_dir + "/" + fn;
+    }
 };
 
 }  // namespace hy4
