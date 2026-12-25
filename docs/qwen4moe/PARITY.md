@@ -2211,7 +2211,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_DS4_SLOT_MIN` | ds4 | kept-conversations |
 | `MAYA_DS4_SLOT_DAYS` | ds4 | kept-conversations |
 
-#### DeepSeek: restore points inside a prompt (opt-in until measured)
+#### DeepSeek: restore points inside a prompt
 
 | Setting | Engine | Row |
 | --- | --- | --- |

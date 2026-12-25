@@ -858,7 +858,7 @@ within the run-to-run spread.
 
 #### Pieces, restore points and the parts check
 
-A prompt read in pieces stops at each [restore point](#deepseek-restore-points-inside-a-prompt-opt-in-until-measured) it asks for, as a prompt read whole
+A prompt read in pieces stops at each [restore point](#deepseek-restore-points-inside-a-prompt) it asks for, as a prompt read whole
 does: a piece ends there, and tells the engine only of the prompt up to that point, so the state kept there is the one
 a read up to it leaves. Between two points a long prompt's skip still counts from the next point, not from each piece.
 
@@ -2392,14 +2392,15 @@ The engine's log says what happened (`ds4 slots: saved/took back/wrote ...`; the
 DSpark blocks are loaded, so a slot from another model, another pack or an engine that changed the state's layout is
 refused rather than read.
 
-## DeepSeek: restore points inside a prompt (opt-in until measured)
+## DeepSeek: restore points inside a prompt
 
 The engine can take a conversation back to three places: the end of its last prompt, the position before it, and the
 anchor where its run of continued prompts began. A prompt that leaves the conversation before those - the last user
 message edited, a new question after the same long document, an agent framework that renders its history again, another
 agent behind the same system prompt - was read again from token 0 (or, with `MAYA_DS4_SLOT_KEEP`, from one of a kept
 conversation's same three places). Now (`MAYA_DS4_RESTORE_POINTS`, 4 by default) the server asks the engine (`marks=` and `shared=` on its GEN line) to
-keep the state at three more places of each prompt it reads:
+keep the state at up to that many places of each prompt it reads (the engine keeps at most 16). Three are structural,
+and the rest are spread evenly through the prompt:
 
 - the start of the last user turn (a tool result's turn too): an edited or retried last message reads only itself;
 - 512 tokens before the prompt's end, when the last turn is longer than that: a new question after the same document,
@@ -2412,7 +2413,16 @@ keep the state at three more places of each prompt it reads:
   out while it costs more than reading those tokens again (over twice the time a token); one read in 32 still keeps
   it, to measure again;
 - the end of the system prompt and its tools (the first user turn), given up last: another conversation behind the same
-  start reads only its own part.
+  start reads only its own part;
+- spread marks: the rest of the cap (`MAYA_DS4_RESTORE_POINTS` less the structural points kept and the tail), placed
+  at even intervals through the prompt up to the tail point (or the prompt's end when there is none), none under
+  1,024 tokens and none closer than 16 tokens to another point (the engine keeps one point of two closer than that;
+  it also leaves the last user turn's start or the tail point out where it would be that close to another). A
+  continuation that diverges mid-history (an edited message in the middle of a long history, a re-rendered history)
+  goes back to the nearest of them instead of the shared start or token 0; a read stopped part way with
+  `MAYA_DS4_STOP_KEEP` (see the multi-request section) banks its progress at the last one it passed. The read stops
+  at each of them as at the other points (unless one run takes them on the way, `MAYA_DS4_MARKS_INSIDE`, below):
+  where the prompt skip applies, each stop is a run of chunks of its own.
 
 None under 1,024 tokens. A prompt with pictures gets them too (without them, a client that sends only its newest
 picture had the whole conversation read again on every picture, #1007): a point inside a picture's span
@@ -2439,7 +2449,7 @@ the first read of the chat 16.7 -> 17.7 s.
 
 | Setting | Default | |
 | --- | --- | --- |
-| `MAYA_DS4_RESTORE_POINTS` | 4 | `N` (1-16): the server asks for the points, and the engine keeps up to N a conversation besides its three - the least recently used gives way, the shared start last - in RAM, in every conversation it holds and in every kept conversation's slot; `0`: no GEN line carries them, the engine as before |
+| `MAYA_DS4_RESTORE_POINTS` | 4 | `N` (1-16): the server asks for up to N points (the structural ones, the tail and the spread marks in all; the engine clamps N to 16), and the engine keeps up to N a conversation besides its three - the least recently used gives way, the shared start last - in RAM, in every conversation it holds and in every kept conversation's slot; `0`: no GEN line carries them, the engine as before |
 | `MAYA_DS4_RESTORE_TAIL` | 512 | how many tokens before the prompt's end the tail point sits; `0`: no tail point |
 | `MAYA_DS4_RESTORE_TAIL_AUTO` | 1 | the engine leaves the tail point out where it measured its cost higher than reading its tokens again (above); `0`: kept on every read, as before |
 | `MAYA_DS4_MARKS_INSIDE` | on (1) | `0`: the read stops at every point, as before |
