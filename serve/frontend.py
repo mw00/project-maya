@@ -92,7 +92,7 @@ class ChatTemplate:
         # gets the nearest level it knows.  Every other model renders exactly as before.
         self.glm_dsa = bool(glm_dsa)
         self.dialect = effort_dialect(self.source)
-        # Hy4-flash (Tencent's own template, the GGUF's): every tag carries the template's suffix (HYTK, ':6124c78e' -
+        # Hy4.1-Flash (tencent/Hy4.1-flash template, the GGUF's): every tag carries the template's suffix (HYTK, ':opensource' -
         # <think:6124c78e>, <tool_call:6124c78e>, <｜hy_end:6124c78e｜>), reasoning_effort no_think / low / high / max
         # beside a reasoning_mode token, tool calls in GLM's form (NAME<arg_key>K</arg_key><arg_value>V...) inside a
         # <tool_calls> wrapper.  The pack's tokenizer names each suffixed tag token by GLM's spelling (its aliases), so
@@ -115,7 +115,7 @@ class ChatTemplate:
             self.keeps_thinking = True
 
     def effort_shown(self, value) -> str | None:
-        """Hy4-flash / Ling-3.2-air: a thinking level as given (a config's, a client's) -> the level this model really
+        """Hy4.1-Flash / Ling-3.2-air: a thinking level as given (a config's, a client's) -> the level this model really
         runs it at, in the server's words: "none", or "high" for every other level (render's rule) - what /health and
         the start's line report.  None for another model's template, or a value that is no level.  Qwen4: its four
         levels (none, low, high, max), auto being its default, high."""
@@ -134,7 +134,7 @@ class ChatTemplate:
         return "none" if level == "none" else "high"
 
     def thinking_levels(self) -> list | None:
-        """Hy4-flash / Ling-3.2-air: the two levels they are made for, in the server's words (none / high) - /health's
+        """Hy4.1-Flash / Ling-3.2-air: the two levels they are made for, in the server's words (none / high) - /health's
         "thinking_levels".  Qwen4: none, low, high and max.  NemoChonk: low, high and max.  None for every other model."""
         if self.qwen4:
             return list(qwen4moe_chat.LEVELS)
@@ -143,12 +143,12 @@ class ChatTemplate:
         return ["none", "high"] if (self.hy4 or self.ling) else None
 
     def opens_thinking(self, prompt: str) -> bool:
-        """Whether a rendered prompt ends in an open thinking block (Hy4-flash: its suffixed <think:..>)."""
+        """Whether a rendered prompt ends in an open thinking block (Hy4.1-Flash: its suffixed <think:..>)."""
         end = prompt.rstrip()
         return end.endswith("<think>") or (self.hy4 and end.endswith("<think%s>" % self.hy4_tag))
 
     def hy4_call_open(self, name: str = "") -> str:
-        """Hy4-flash: a tool call's opening as its template writes one (the wrapper, the call, the tool's name) - what
+        """Hy4.1-Flash: a tool call's opening as its template writes one (the wrapper, the call, the tool's name) - what
         a required call's prompt ends with.  (The parser reads the same opening in GLM's spelling, CALL_START + name.)"""
         return "<tool_calls%s><tool_call%s>%s" % (self.hy4_tag, self.hy4_tag, name or "")
 
@@ -239,8 +239,9 @@ class ChatTemplate:
             return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                         **kwargs)
         if self.hy4:
-            # Hy4-flash thinks at one level, high, or not at all (no_think): thinking off is no_think, every other level
-            # (low, max ... - the template would take them, the model is not made for them) and none named are high.
+            # Hy4.1-Flash (tencent/Hy4.1-flash) thinks at one level, high, or not at all (no_think); its official
+            # template strictly rejects anything outside ['no_think', 'high']. Thinking off is no_think; every other
+            # level (low, medium, high, xhigh, max, auto) and none named clamp to high.
             # Its template reads tool['function'] where a tool has one.
             off = kwargs.pop("enable_thinking", None) is False
             level = kwargs.pop("reasoning_effort", None)
@@ -323,7 +324,7 @@ VIDEO_PARTS = ("video_url", "input_video", "video")
 # "auto" (or "default") is the model's own default: the template is told no level at all (MiniMax-M3.1's adaptive
 # thinking with no effort named, GLM's Max, DeepSeek's encoder default).
 AUTO = "auto"
-# ("no_think" is Hy4-flash's own word for off, the one its card sets in chat_template_kwargs.)
+# ("no_think" is Hy4.1-Flash's own word for off, the one its card sets in chat_template_kwargs.)
 EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None, "no_think": None,
           "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max", "maximum": "max",
           "auto": AUTO, "default": AUTO}

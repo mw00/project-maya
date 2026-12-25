@@ -201,7 +201,7 @@ function closeEditor() {
 // the draft as the server takes it: "" -> the default (null), a number typed -> a number
 const NUMS = ["context", "parallel", "reserve_mib", "expert_cache", "prefill", "kv_resident", "tp", "prefill_chunk", "cpu_threads"];
 const DECS = ["reserve_gb", "cache_gb", "dspark_conf"];   // (a decimal: 0.7, 1.5)
-// a number field that is not a number (tp also takes "auto", Hy4-Flash's default: the server writes no flag for it)
+// a number field that is not a number (tp also takes "auto", Hy4.1-Flash's default: the server writes no flag for it)
 function badField(k, v) {
   if (k === "tp" && v === "auto") return false;
   if (k === "reserve_gb" && reserveList(v)) return false;   // (one number, or one per GPU: 8,0)
@@ -795,7 +795,7 @@ function nemochonkFields(m, d, s, ch, gpus) {
   ];
 }
 
-// Hy4-flash's (maya-hy4: it stops at a flag it does not know, so only its own are offered; text only).  Its cache's VRAM a
+// Hy4.1-Flash's (maya-hy4: it stops at a flag it does not know, so only its own are offered).  Its cache's VRAM a
 // context token, on each GPU of a tensor-parallel group: 13 layers keep every position (maya.py's HY4_KV_BYTES)
 // (... and in the smaller rows the engine takes by itself where these do not fit: serve/models.py's kv_small_from;
 //  at a context KV streaming takes - kv_streamed: {ram: bytes a token, win: positions in VRAM} - the line counts RAM)
@@ -805,9 +805,11 @@ function hy4Fields(m, d, s, ch, images, gpus) {
   const tpIds = [...new Set(["auto", 0].concat([s.tp, d.tp].filter((t) => t !== "auto" && t != null).map(Number)))];
   const kvSmall = d.kv === "q8" || (m.kv_small_from && Number(d.context) >= m.kv_small_from);
   const kvBytes = d.kv === "nvfp4" || d.kv === "rq4" ? HY4_KV_4BIT_BYTES : kvSmall ? HY4_KV_SMALL_BYTES : HY4_KV_BYTES;
+  const par = Math.max(1, Number(d.parallel) || 1);
+  const streamed = (m.kv_streamed || {})[String(d.context)];
   return [
     {label: "Model", rows: [
-      contextRow(m, d, ch, (m.kv_streamed || {})[String(d.context)] || {vram: kvBytes}, ["kv"], null,
+      contextRow(m, d, ch, streamed ? {ram: par * streamed.ram, win: streamed.win} : {vram: par * kvBytes}, ["kv", "parallel"], null,
         m.context_more ? "A larger context needs more VRAM than this model's GPUs have." : null),
       html`<${Row} label="Drafting" flag=${d.draft === "auto" ? "--drafting auto" : d.draft === "dfly2" ? "--dfly2" : "--mtp"} changed=${ch("draft")}
         hint=${mtp || dfly ? (mtp ? "The model's own MTP block drafts a few tokens for the model to check: the same answers, about twice as fast on code. " : "") +

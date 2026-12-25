@@ -788,7 +788,7 @@ class Settings(unittest.TestCase):
             row = M.listing(self.d, None)["models"][0]
         # (no VRAM figure: the contexts up to the one the setup wrote - test_hy4_contexts_that_fit)
         self.assertEqual((row["family"], row["quant"], row["contexts"]), ("hy4", "Maya-XS", [4096, 8192, 16384, 32768]))
-        self.assertEqual(row["context_range"], {"min": 4096, "max": 32768, "trained": 1048576, "tested": 32768})
+        self.assertEqual(row["context_range"], {"min": 4096, "max": 32768, "trained": 1048576, "tested": 262144})
 
     def test_hy41_dfly2_settings_and_room(self):
         """Hy4.1-Flash with its shared DFly2.1 drafter offers auto/dfly2/none and counts drafter VRAM."""
@@ -1082,6 +1082,37 @@ class Settings(unittest.TestCase):
             M._HY4_BEFORE.clear()
             self.used.start()
 
+    def test_hy4_parallel_scales_vram_and_ram_and_context_tested_is_256k(self):
+        import maya
+        self.assertEqual(M.CONTEXT_TESTED["hy4"], 262144)
+        cfg = M.read(hy4_cfg(self.d))
+        cfg["gpu"] = [0]
+        cfg["args"] = ["--pack", M.flag(cfg["args"], "--pack"), "--max-context", "32768", "--reserve-gb", "0.5"]
+        cfg_p4 = {**cfg, "args": cfg["args"] + ["--parallel", "4"]}
+        with mock.patch.object(M, "machine_gpus", return_value=[{"index": 0, "name": "RTX 4090", "vram_gb": 24.0}]), \
+                mock.patch.object(M, "hy4_ram_gb", return_value=64.0):
+            r1 = M.hy4_room(cfg)
+            r4 = M.hy4_room(cfg_p4)
+            self.assertIsNotNone(r1)
+            self.assertIsNotNone(r4)
+            self.assertGreater(r4["need"](131072), r1["need"](131072))
+            self.assertLessEqual(max(r4["contexts"]), max(r1["contexts"]))
+            # Raising parallel on a tight card triggers hy4_context_check even at the same context
+            tight = {**cfg, "args": ["--pack", M.flag(cfg["args"], "--pack"), "--max-context", "32768",
+                                     "--reserve-gb", "0.5", "--kv-streaming", "off"],
+                     "installer": {**cfg["installer"], "layout": "8gb"}}
+            with mock.patch.object(M, "machine_gpus", return_value=[{"index": 0, "name": "RTX 4060", "vram_gb": 8.0}]):
+                with self.assertRaisesRegex(ValueError, "Hy4.1-Flash"):
+                    M.apply(tight, {"parallel": 4})
+        # maya.hy4_fit & hy4_stream_ram_gib scale linearly with parallel
+        xs = maya.hy4_quant_table("maya-xs")
+        f1 = maya.hy4_fit(xs, [{"index": 0, "vram_gb": 24.0}], ctx_wanted=131072, ram_gb=64.0, parallel=1)
+        f4 = maya.hy4_fit(xs, [{"index": 0, "vram_gb": 24.0}], ctx_wanted=131072, ram_gb=64.0, parallel=4)
+        self.assertNotIn("error", f1)
+        self.assertGreater(f4["need"], f1["need"])
+        self.assertAlmostEqual(maya.hy4_stream_ram_gib(65536, "f16", parallel=4),
+                               4 * maya.hy4_stream_ram_gib(65536, "f16", parallel=1))
+
     def test_hy4_page_counts_the_vram_windows_gives_the_engine(self):
         """Windows keeps part of every card from the programs on it: the setup measured what the engine's CUDA gets
         (maya.py's hy4_engine_room, kept in the config with the card's VRAM) and the page counts no more than that -
@@ -1166,7 +1197,7 @@ class Settings(unittest.TestCase):
             #  on a card taken to have 1 GB in use)
             self.assertEqual(M.flag(M.apply(small, {"context": 16384})["args"], "--max-context"), "16384")
             self.assertNotIn("--kv", M.apply(small, {"context": 16384})["args"])
-            with self.assertRaisesRegex(ValueError, r"Context: Hy4-Flash's parts that must sit on the GPU need about "
+            with self.assertRaisesRegex(ValueError, r"Context: Hy4\.1-Flash's parts that must sit on the GPU need about "
                                                     r"7\.1 GB of VRAM at 32768 tokens; this card has 7\.0 GB for them - "
                                                     r"the largest that fits is 16384"):
                 M.apply(small, {"context": 32768})
@@ -1219,8 +1250,8 @@ class Settings(unittest.TestCase):
         # no VRAM figure (nvidia-smi does not answer, or a card the PC does not list): only up to the context it has
         for none in (cards(), cards(None), mock.patch.object(M, "hy4_room", return_value=None)):
             with none:
-                with self.assertRaisesRegex(ValueError, "Context: the VRAM of this config's cards could not be read, "
-                                                        "so Hy4-Flash keeps at most the 32768 tokens"):
+                with self.assertRaisesRegex(ValueError, r"Context: the VRAM of this config's cards could not be read, "
+                                                        r"so Hy4\.1-Flash keeps at most the 32768 tokens"):
                     M.apply(big, {"context": 65536})
                 for c in (32768, 16384, 4096):
                     self.assertEqual(M.flag(M.apply(big, {"context": c})["args"], "--max-context"), str(c))
