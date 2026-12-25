@@ -1071,6 +1071,12 @@ const char * family_name(family f) {
     }
 }
 
+std::unique_ptr<model> model::load_verity(const std::string & path) {
+    load_options opt;
+    opt.immutable_gguf = true;
+    return load(path, opt);
+}
+
 std::unique_ptr<model> model::load(const std::string & path, const load_options & opt) {
     model_files files;
     files.model.push_back(path);
@@ -1078,6 +1084,11 @@ std::unique_ptr<model> model::load(const std::string & path, const load_options 
 }
 
 std::unique_ptr<model> model::load(const std::vector<std::string> & paths, const load_options & opt) {
+    if (opt.immutable_gguf) {
+        model_files files;
+        files.model = paths;
+        return load(files, opt); // no unverified content classification before measurement
+    }
     // by content, as llama.cpp's loader tells a PLE table file (is_ple_only) and as nextn_flags tells an MTP-only
     // file; the names do not matter
     struct item {
@@ -1153,7 +1164,13 @@ std::unique_ptr<model> model::load(const std::vector<std::string> & paths, const
     return load(files, opt);
 }
 
-std::unique_ptr<model> model::load(const model_files & files, const load_options & opt) {
+std::unique_ptr<model> model::load(const model_files & requested, const load_options & opt) {
+    model_files files = requested;
+    if (opt.immutable_gguf) {
+        if (files.model.size() != 1 || !files.ple.empty() || !files.mtp.empty())
+            throw error("GGUF verity identity requires one model file with embedded PLE/MTP, no external assets");
+        files.discover = false;
+    }
     if (files.model.empty() || files.model[0].empty()) {
         throw error("no model file was given");
     }
@@ -1185,7 +1202,7 @@ std::unique_ptr<model> model::load(const model_files & files, const load_options
         if (!ple_path.empty()) {
             paths.push_back(ple_path);
         }
-        m->file_ = gguf_model_file::open(paths);
+        m->file_ = opt.immutable_gguf ? gguf_model_file::open_verity(path) : gguf_model_file::open(paths);
         m->notes_.clear();
         const gguf_model_file & fs = *m->file_;
         if (fs.n_parts() > 1 || fs.n_skipped() > 0) {

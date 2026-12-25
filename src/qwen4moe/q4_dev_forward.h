@@ -27,6 +27,7 @@
 #include <vector>
 
 class q4_expert_tiers;  // q4_dev_tiers.h
+namespace q4 { struct Q4RhRegion; }  // q4_rhelper.h — the cross-vendor remote-helper region
 
 // The prompt workspace of the tensor-core matrix products (the buffers a prompt-sized step converts its weights
 // and inputs into; gpu/q4g_backend.cu tc_buf), as capacities: what the largest step of a device can ask for.
@@ -216,6 +217,20 @@ struct q4_fwd {
                                                // profile, the experts on the drive): such a step is never captured
     q4_expert_tiers *       tiers = nullptr;  // the experts' RAM and drive tiers and the routing counts (or none)
     q4_fwd_lane *           lane  = nullptr;  // RAM-held FITQ experts on the host (or none)
+    // Cross-vendor two-GPU remote helper (cold mode, q4_rhelper.h): with rh set and rh_on, the
+    // experts a layer's picks leave over — those the lead's VRAM does not hold (lead_vram_mask == 0)
+    // — are computed by a helper engine on the other vendor's GPU over /dev/shm, instead of the
+    // RAM/drive tier or the host CPU lane. Null rh / rh_on false: every step runs exactly the path
+    // below (the dispatch is dormant). The host-side split lives in q4_dev_rhelper_disp.h.
+    q4::Q4RhRegion *         rh    = nullptr;
+    bool                     rh_on = false;
+    // The lead's failover latch: once the helper misses an ack (timeout or dead) the lead sets
+    // hdr->quit, this flag, and drives the experts itself from here on (the drive tier's staging,
+    // exactly the no-helper path). A dead helper never revives within the run.
+    bool                     rh_dead = false;
+    bool *                   rh_terminal = nullptr; // backend-wide sticky status (one lead device), never a counter
+    // The lead's rhelper job sequence (0 = none published yet); the shm slot of job s is (s - 1) & 1.
+    uint64_t                 rh_seq  = 0;
     // Placement by use (q4_dev_tiers.h): with sel_log, every MoE layer of a step of at most q4_sel_log_rows inputs
     // copies its expert selection [T][k0] into the device log q4_dev_forward_sel_log() at its planned layer (a copy
     // on the device: the step stays captured and nothing waits). The backend reads the log after the step.

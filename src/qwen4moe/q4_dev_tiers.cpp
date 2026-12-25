@@ -458,6 +458,7 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
     };
 
     // pass 1: every expert in VRAM; what the weights take besides the routed experts, and the experts as slots
+    const std::vector<uint32_t> caller_hot = wo.hot;  // (the rhelper serve's complement-first order; kept for pass 2)
     const bool is_pascal    = (di.backend == "cuda" && di.cc >= 60 && di.cc < 70);
     const bool is_wsl2_sycl = (mi.wsl == 2 && di.backend == "sycl");
     wo.pin_mtp_vram         = (k.mtp_vram >= 0) ? (k.mtp_vram == 1) : is_pascal;
@@ -573,7 +574,11 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
 
     // pass 2: the experts in hot order within the budget; the RAM tier within the pin budget, less the drive tier's
     // ring when experts are left to the drive (q4_expert_tiers pins the ring before the RAM tier can be short of it)
-    wo.hot = q4_expert_hot_order(k.profile, p1.n_planned, m.hp().n_expert);
+    if (!k.profile.empty()) {
+        wo.hot = q4_expert_hot_order(k.profile, p1.n_planned, m.hp().n_expert);
+    } else {
+        wo.hot = caller_hot;  // (the rhelper serve's complement-first list)
+    }
     p1     = q4w_plan();
     s.hot  = wo.hot;
     wo.budget.assign(1, budget);
@@ -601,6 +606,13 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
     }
     if (k.experts_ram_pct >= 0) {
         want = std::min(want, o / 100 * (uint64_t) k.experts_ram_pct + (o % 100) * k.experts_ram_pct / 100);
+    }
+    if (k.rhelper_capacity != UINT64_MAX) {
+        // The helper hint caps RAM to the overflow beyond its reported capacity; it cannot raise an explicit
+        // RAM limit. With no hint, pin no experts. The remaining file tier may exceed helper capacity: the
+        // helper must refuse that complement, with local fallback or strict failure on the lead.
+        want = std::min(want, k.rhelper_capacity == 0 ? uint64_t(0)
+                                                       : (o > k.rhelper_capacity ? o - k.rhelper_capacity : 0));
     }
     uint64_t ram;
     if (mi.wsl == 2) {
@@ -656,6 +668,7 @@ q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const 
     }
 
     // Pass 1: every expert in VRAM on its assigned device; measure per-device fixed and expert weight bytes.
+    const std::vector<uint32_t> caller_hot = wo.hot;  // (the rhelper serve's complement-first order; kept for pass 2)
     wo.budget.clear();
     wo.ram_experts   = UINT64_MAX;
     wo.hot.clear();
@@ -765,7 +778,11 @@ q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const 
     // Pass 2: experts in hot order within per-device VRAM budgets; overflow to global RAM tier then file.
     // Without a routing profile, fill each device layer-by-layer so full VRAM layers stay contiguous (no slot table)
     // and keep grouped TC GEMM prefill and contiguous MoE decode kernels active on every resident layer.
-    wo.hot = q4_expert_hot_order(k.profile, p1.n_planned, m.hp().n_expert);
+    if (!k.profile.empty()) {
+        wo.hot = q4_expert_hot_order(k.profile, p1.n_planned, m.hp().n_expert);
+    } else {
+        wo.hot = caller_hot;  // (the rhelper serve's complement-first list)
+    }
     if (wo.hot.empty()) {
         const uint32_t ne = m.hp().n_expert;
         wo.hot.reserve((size_t) p1.n_planned * ne);
@@ -787,6 +804,13 @@ q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const 
     }
     if (k.experts_ram_pct >= 0) {
         want = std::min(want, o / 100 * (uint64_t) k.experts_ram_pct + (o % 100) * k.experts_ram_pct / 100);
+    }
+    if (k.rhelper_capacity != UINT64_MAX) {
+        // The helper hint caps RAM to the overflow beyond its reported capacity; it cannot raise an explicit
+        // RAM limit. With no hint, pin no experts. The remaining file tier may exceed helper capacity: the
+        // helper must refuse that complement, with local fallback or strict failure on the lead.
+        want = std::min(want, k.rhelper_capacity == 0 ? uint64_t(0)
+                                                       : (o > k.rhelper_capacity ? o - k.rhelper_capacity : 0));
     }
     uint64_t ram;
     if (mi.wsl == 2) {

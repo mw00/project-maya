@@ -225,6 +225,7 @@ struct model_tensors {
 
 struct load_options {
     bool require_mtp = false;  // fail when there is no usable MTP block (the message gives model::mtp_note())
+    bool immutable_gguf = false; // one retained fs-verity GGUF; no split/external assets or discovery
     // Called once per note (model::notes()) when the model has loaded, in order: the engine's log lines. A model
     // without a usable MTP block gives one line, "drafting off: <why>". A usable MTP block is exactly one block
     // (nextn_predict_layers == 1, as llama.cpp's graph_mtp asserts); a file of more blocks loads with drafting off.
@@ -258,6 +259,7 @@ public:
     // Reads and checks a Qwen4 MoE GGUF (and the files that go with it: see model_files). Throws q4::error with a
     // message for the user.
     static std::unique_ptr<model> load(const std::string & path, const load_options & opt = {});
+    static std::unique_ptr<model> load_verity(const std::string & path);
     static std::unique_ptr<model> load(const model_files & files, const load_options & opt = {});
     // A plain list of files, told apart by content, whatever their names: a file of one tensor,
     // per_layer_token_embd.weight, is the PLE table file, unless it carries split keys or is named as a part of the

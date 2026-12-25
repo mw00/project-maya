@@ -468,11 +468,22 @@ def ling_draft_of(args: list) -> str:
     return "none" if how in ("none", "off", "0") else "on"
 
 
+def qwen4moe_flag(args: list, *names: str, default=None):
+    """Qwen4's sequential CLI parser: the last occurrence across aliases wins."""
+    return next((args[i + 1] for i in reversed(range(len(args) - 1)) if args[i] in names), default)
+
+
+def qwen4moe_context_args(args: list, n: int) -> list:
+    """An explicit context edit: one canonical flag, keeping its position where possible."""
+    args = drop_flag(args, "--ctx")
+    i = args.index("--max-context") if "--max-context" in args else len(args)
+    return args[:i] + ["--max-context", str(int(n))] + drop_flag(args[i:], "--max-context")
+
+
 def qwen4moe_draft_of(args: list) -> str:
-    """A Qwen4-35B-A3B config's drafting as the Models page shows it: --drafting auto (maya-qwen4moe's default: its MTP
-    layer where it is worth it), mtp, or off - "none"."""
-    how = flag(args, "--drafting", "auto")
-    return "none" if how == "off" else "mtp" if how == "mtp" else "auto"
+    """The engine's last --drafting value; only its off spelling becomes the page's none."""
+    how = qwen4moe_flag(args, "--drafting", default="auto")
+    return "none" if how == "off" else how
 
 
 def nemochonk_draft_of(args: list) -> str:
@@ -749,10 +760,10 @@ def _choices(cfg: dict) -> dict:
         args = cfg.get("args") or []
         return {"draft": ["on", "none"], "images": bool(flag(args, "--mmproj")), "kv": ["f16", "q8"]}
     if family(cfg) == "qwen4moe":                      # (pictures: where the setup wrote its vision file)
-        # (drafting: auto, MTP or none where its GGUF has the MTP layer - unknown, the file not readable: offered,
-        #  the engine says; Intel: plain decoding for now, as GLM's and Inkling's there)
-        mtp = qwen4moe_has_mtp(cfg) is not False and cfg.get("backend") != "intel"
-        return {"draft": ["auto", "mtp", "none"] if mtp else ["none"], "images": qwen4moe_has_mmproj(cfg),
+        # Lookup needs no MTP block; On uses lookup plus MTP where available. Unknown MTP: let the engine decide.
+        mtp = qwen4moe_has_mtp(cfg) is not False
+        draft = ["auto", "on", "mtp", "lookup", "mtp+lookup", "none"] if mtp else ["auto", "on", "lookup", "none"]
+        return {"draft": ["none"] if cfg.get("backend") == "intel" else draft, "images": qwen4moe_has_mmproj(cfg),
                 "kv": list(QWEN4MOE_KV) + (["custom"] if Q4S.custom_kv_args(cfg.get("args")) else [])}
     if family(cfg) == "nemochonk":
         mtp = nemochonk_has_mtp(cfg) is not False
@@ -794,6 +805,8 @@ def settings_of(cfg: dict) -> dict:
     env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()}
     # (maya-ling's and maya-qwen4moe's configs may name the context --ctx; every other model reads --max-context only)
     ctx_flag = flag(args, "--max-context") or (flag(args, "--ctx") if family(cfg) in ("ling", "qwen4moe", "nemochonk") else None)
+    if family(cfg) == "qwen4moe":
+        ctx_flag = qwen4moe_flag(args, "--max-context", "--ctx")
     out = {"context": _int(ctx_flag, 32768), "gpus": gpus_of(cfg), "env": env,
            # (refusal ablation: the default for requests that leave `ablate` out - ablate_default)
            "ablate": ablate_default(cfg)}
@@ -834,7 +847,8 @@ def settings_of(cfg: dict) -> dict:
         kv = "q8" if kv in ("q8", "q8_0", "int8") else "f16"
         out.update(images=qwen4moe_pictures(cfg), parallel=_int(flag(args, "--parallel"), 1), kv="custom" if Q4S.custom_kv_args(args) else kv,
                    draft="none" if cfg.get("backend") == "intel" else qwen4moe_draft_of(args),   # (D3: none there)
-                   reserve_gb=_reserve_gb_out(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
+                   reserve_gb=_reserve_gb_out(qwen4moe_flag(args, "--reserve-gb")),
+                   prefill_chunk=_int(qwen4moe_flag(args, "--prefill-chunk", "--prefill")),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "nemochonk":
@@ -1023,7 +1037,8 @@ def apply(cfg: dict, settings: dict) -> dict:
     unknown = sorted(set(settings) - set(known))
     if unknown:
         raise ValueError(f"not a setting of this model: {', '.join(unknown)}")
-    s = {**settings_of(cfg), **settings}
+    original = settings_of(cfg)                        # immutable snapshot: the page submits every field
+    s = {**original, **settings}
     can = choices(cfg)
     out = copy.deepcopy(cfg)
     # refusal ablation's default (cfg["ablate"]["default"]: requests without `ablate` take it; not an engine setting -
@@ -1040,7 +1055,11 @@ def apply(cfg: dict, settings: dict) -> dict:
     if not s["ablate"] and isinstance(out.get("sampling"), dict):
         out["sampling"].pop("ablate", None)
     args = [str(a) for a in out.get("args") or []]
-    args = set_flag(args, "--max-context", _num(s, "context", 1024, 1048576, "Context size", none_ok=False))
+    if fam == "qwen4moe":
+        if "context" in settings and _int(settings["context"]) != original["context"]:
+            args = qwen4moe_context_args(args, _num(s, "context", 1024, 1048576, "Context size", none_ok=False))
+    else:
+        args = set_flag(args, "--max-context", _num(s, "context", 1024, 1048576, "Context size", none_ok=False))
 
     gpus = s.get("gpus")
     # (at least one, but maya-qwen4moe on a PC with no GPU its build takes: the setup writes gpu: [] for that config -
@@ -1078,7 +1097,6 @@ def apply(cfg: dict, settings: dict) -> dict:
         # (maya-qwen4moe: --max-context above; the GPUs - --gpus counts the cards the config picks, in their order, as
         #  maya-hy4's and maya-ling's; the cache's format; drafting where it changes; the VRAM kept free, the prompt
         #  chunk and the CPU threads - empty: the engine's own.  Nothing else: it stops at a flag it does not know)
-        args = drop_flag(args, "--ctx")
         if gpus != gpus_of(cfg):
             n = len(set(gpus))
             args = set_flag(args, "--gpus", ",".join(str(i) for i in range(n))) if n > 1 else drop_flag(args, "--gpus")
@@ -1111,15 +1129,26 @@ def apply(cfg: dict, settings: dict) -> dict:
         if "draft" in settings and settings["draft"] != shown:   # (written where it changes)
             if settings["draft"] not in can["draft"]:
                 raise ValueError("Drafting: not on Intel GPUs yet (plain decoding)" if cfg.get("backend") == "intel"
-                                 else "Drafting: this GGUF has no MTP layer" if settings["draft"] == "mtp"
-                                 else "Drafting: auto, MTP or none")
-            args = set_flag(args, "--drafting", {"auto": "auto", "mtp": "mtp"}.get(settings["draft"], "off"))
+                                 else "Drafting: this GGUF has no MTP layer" if settings["draft"] in ("mtp", "mtp+lookup")
+                                 else "Drafting: choose a mode offered for this model")
+            args = drop_flag(args, "--drafting") + ["--drafting", "off" if settings["draft"] == "none" else settings["draft"]]
         v = _reserve_gb_each(s, "reserve_gb", max(1, len(set(gpus))), "VRAM kept free")
-        args = set_flag(args, "--reserve-gb", ",".join(f"{x:g}" for x in v)) if v is not None else drop_flag(args, "--reserve-gb")
-        for key, name, lo, hi, what in (("prefill_chunk", "--prefill-chunk", 16, 65536, "Prompt chunk"),
-                                        ("cpu_threads", "--cpu-threads", 1, 512, "CPU threads")):
-            v = _num(s, key, lo, hi, what)
-            args = set_flag(args, name, v) if v is not None else drop_flag(args, name)
+        # Compare before serializing: :g rounds a precise scalar and can turn a no-op into a changed reserve.
+        reserve_value = (v[0] if len(v) == 1 else ",".join(f"{x:g}" for x in v)) if v is not None else None
+        if reserve_value != original["reserve_gb"]:
+            args = drop_flag(args, "--reserve-gb")
+            if v is not None:
+                # The shortest round-tripping float preserves explicit scalar edits too.
+                text = str(int(v[0])) if len(v) == 1 and v[0].is_integer() else str(reserve_value)
+                args += ["--reserve-gb", text]
+        if "prefill_chunk" in settings:
+            v = _num(s, "prefill_chunk", 1, 2147483647, "Prompt chunk")
+            if v != original["prefill_chunk"]:
+                args = drop_flag(drop_flag(args, "--prefill"), "--prefill-chunk")
+                if v is not None:
+                    args += ["--prefill-chunk", str(v)]
+        v = _num(s, "cpu_threads", 1, 512, "CPU threads")
+        args = set_flag(args, "--cpu-threads", v) if v is not None else drop_flag(args, "--cpu-threads")
     elif fam == "nemochonk":
         args = drop_flag(args, "--ctx")
         if gpus != gpus_of(cfg):

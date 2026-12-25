@@ -314,6 +314,7 @@ jobs:
         id: build
         env:
           Q4_CI_TEST: "1"
+          TMPDIR: ${{ runner.temp }}
           Q4_CI_JOBS: "4"
           Q4_CI_EMU_TESTS: "0"
           Q4_CI_CCACHE: "1"

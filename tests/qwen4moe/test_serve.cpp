@@ -212,13 +212,15 @@ struct engine {
     std::string         ready;
 
     explicit engine(const fake_backend::options & bo = fake_backend::options(),
-                    const std::function<void(q4::serve_options &)> & tweak = {}) :
+                    const std::function<void(q4::serve_options &)> & tweak = {},
+                    const std::function<void(fake_backend &)> & tune_backend = {}) :
         be(bo) {
         opt.arch    = "qwen4exp";
         opt.end_ids = {END_B, END_A};
         if (tweak) {
             tweak(opt);
         }
+        if (tune_backend) tune_backend(be);
         s.reset(new q4::serve_session(be, opt, in, out, log));
         th = std::thread([this] {
             rc       = s->run();
@@ -421,6 +423,33 @@ void check_refused(const reply & r, int64_t n_ids, const char * what) {
 
 // ---------------------------------------------------------------------------------------------------------------
 // the start (D1-D3)
+
+void test_helper_status() {
+    for (bool dead_at_start : {false,true}) {
+        engine e({}, {}, [=](fake_backend & be) {
+            // This fake owns a non-const info object; only the backend API view is const.
+            auto & bi = const_cast<q4::backend_info &>(be.info());
+            bi.gpus = 1; bi.rh = true; bi.rh_experts = 20; bi.rh_dead = dead_at_start;
+            be.on_step = [&be](int32_t, int64_t, int64_t) {
+                const_cast<q4::backend_info &>(be.info()).rh_dead = true;
+            };
+        });
+        bool info = false;
+        for (const auto & l : e.start) if (l.rfind("INFO ",0) == 0 && l.find(" helper=1") != std::string::npos) {
+            info = true;
+            CHECK(l.find(dead_at_start ? " helper_dead=1" : " helper_dead=0") != std::string::npos);
+        }
+        CHECK(info);
+        const auto r = e.ask(gen_line(8, {10,11}, NO_END));
+        CHECK(r.ok);
+        CHECK(!r.stat.empty());
+        for (const auto & l : r.stat) CHECK(l.find(" helper_dead=1") != std::string::npos);
+        // Per-request counter baselines must not turn terminal state back into "alive".
+        const auto next = e.ask(gen_line(8, {12,13}, NO_END));
+        CHECK(next.ok && !next.stat.empty());
+        for (const auto & l : next.stat) CHECK(l.find(" helper_dead=1") != std::string::npos);
+    }
+}
 
 void test_start() {
     engine e;
@@ -3221,7 +3250,7 @@ int main() {
         void (*fn)();
     };
     const part parts[] = {
-        {"start", test_start},          {"greedy", test_greedy},       {"end ids", test_end_ids},
+        {"start", test_start}, {"helper status", test_helper_status}, {"greedy", test_greedy},       {"end ids", test_end_ids},
         {"sampling", test_sampling},    {"logprobs", test_logprobs},   {"cache", test_cache},
         {"cold", test_cold},            {"cache limits", test_cache_limits}, {"cache bytes", test_cache_bytes},
         {"long prompt", test_long_prompt},

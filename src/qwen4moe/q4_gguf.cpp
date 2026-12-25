@@ -31,6 +31,12 @@
 #include <unistd.h>
 #endif
 
+#if defined(__linux__) && __has_include(<linux/fsverity.h>)
+#include <linux/fsverity.h>
+#include <sys/ioctl.h>
+#define Q4_HAVE_FSVERITY 1
+#endif
+
 namespace q4 {
 
 namespace {
@@ -346,7 +352,10 @@ static std::string win_error(unsigned long e) {
 
 class mapped_file {
 public:
-    explicit mapped_file(const std::string & path) : path_(path) {
+    explicit mapped_file(const std::string & path, bool require_verity = false) : path_(path) {
+#if !defined(Q4_HAVE_FSVERITY)
+        if (require_verity) throw error("GGUF verity identity requires Linux fs-verity support");
+#endif
 #ifdef _WIN32
         const std::wstring wpath = widen(path);
         if (wpath.empty()) {
@@ -388,7 +397,7 @@ public:
             throw error("cannot map a view of " + path + ": " + win_error(e));
         }
 #else
-        fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (require_verity ? O_NOFOLLOW | O_NONBLOCK : 0));
         if (fd_ < 0) {
             throw error("cannot open " + path + ": " + std::strerror(errno));
         }
@@ -402,10 +411,46 @@ public:
             close();
             throw error(path + " is a directory, not a GGUF file");
         }
+        if (require_verity && (!S_ISREG(st.st_mode) || st.st_size <= 0)) {
+            close();
+            throw error(path + ": verity identity requires a nonempty regular file");
+        }
         size_ = (uint64_t) st.st_size;
         if (size_ == 0) {
             close();
             throw error(path + " is empty");
+        }
+        // The very same fd is kept until the mapping is destroyed. No sampled
+        // hashes, stat identity or pathname reopens are used as evidence.
+        if (require_verity) {
+#if defined(Q4_HAVE_FSVERITY)
+            alignas(fsverity_digest) std::array<uint8_t, sizeof(fsverity_digest) + 64> measured{};
+            auto * d = reinterpret_cast<fsverity_digest *>(measured.data());
+            d->digest_size = 64;
+            if (::ioctl(fd_, FS_IOC_MEASURE_VERITY, d) != 0) {
+                const std::string e = std::strerror(errno);
+                close();
+                throw error(path + ": cannot measure fs-verity identity: " + e);
+            }
+            // Before the successful measure the file may still have been
+            // writable. Its now-immutable length must come from this same fd
+            // AFTER measurement, never from the earlier mutable fstat.
+            if (fstat(fd_, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+                uint64_t(st.st_size) > uint64_t(SIZE_MAX)) {
+                close();
+                throw error(path + ": cannot obtain immutable fs-verity file size");
+            }
+            size_ = uint64_t(st.st_size);
+            verity_.version = 1;
+            verity_.algorithm = d->digest_algorithm;
+            verity_.size = d->digest_size;
+            verity_.file_bytes = size_;
+            if (!verity_.valid()) {
+                close();
+                throw error(path + ": unsupported fs-verity digest algorithm or size");
+            }
+            std::memcpy(verity_.digest.data(), d->digest, verity_.size);
+#endif
         }
         void * a = mmap(nullptr, (size_t) size_, PROT_READ, MAP_SHARED, fd_, 0);
         if (a == MAP_FAILED) {
@@ -425,6 +470,7 @@ public:
     const uint8_t *     data() const { return addr_; }
     uint64_t            size() const { return size_; }
     const std::string & path() const { return path_; }
+    const gguf_verity_identity & verity_identity() const { return verity_; }
 
 private:
     void close() {
@@ -462,6 +508,7 @@ private:
 #endif
     uint8_t * addr_ = nullptr;
     uint64_t  size_ = 0;
+    gguf_verity_identity verity_;
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -492,10 +539,10 @@ struct parsed_file {
     bool has_split_keys() const { return kv("split.no") || kv("split.count") || kv("split.tensors.count"); }
 };
 
-parsed_file parse_file(const std::string & path) {
+parsed_file parse_file(const std::string & path, bool require_verity = false) {
     parsed_file pf;
     pf.path = path;
-    pf.mf   = std::make_unique<mapped_file>(path);
+    pf.mf   = std::make_unique<mapped_file>(path, require_verity);
     const mapped_file & mf = *pf.mf;
 
     cursor c(mf.data(), mf.size(), path);
@@ -679,14 +726,24 @@ std::unique_ptr<gguf_model_file> gguf_model_file::open(const std::string & path)
 }
 
 std::unique_ptr<gguf_model_file> gguf_model_file::open_file(const std::string & path) {
-    {
+    return open_one(path, false);
+}
+
+std::unique_ptr<gguf_model_file> gguf_model_file::open_verity(const std::string & path) {
+    return open_one(path, true);
+}
+
+std::unique_ptr<gguf_model_file> gguf_model_file::open_one(const std::string & path, bool require_verity) {
+    if (!require_verity) {
         std::string fp, dp;
         if (fitq_resolve_path(path, fp, dp)) {
             return open_fitq(path);
         }
     }
     std::unique_ptr<gguf_model_file> f(new gguf_model_file());
-    parsed_file pf = parse_file(path);
+    parsed_file pf = parse_file(path, require_verity);
+    if (require_verity && pf.has_split_keys())
+        throw error(path + ": verity identity initially excludes split GGUF files");
     f->path_    = path;
     f->version_ = pf.version;
     for (gguf_kv & kv : pf.kvs) {
@@ -694,6 +751,7 @@ std::unique_ptr<gguf_model_file> gguf_model_file::open_file(const std::string & 
         f->kvs_.push_back(std::move(kv));
     }
     f->file_bytes_ = pf.mf->size();
+    f->verity_ = pf.mf->verity_identity();
     f->parts_.push_back(std::move(pf.mf));
     f->part_paths_.push_back(path);
     for (gguf_tensor & t : pf.tensors) {

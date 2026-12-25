@@ -360,12 +360,34 @@ struct gpu_backend_options {
     std::optional<kv_config> kv_override;             // resolved pair and tail when explicitly selected
     bool               cal_remeasure = false;         // measure again what the store has
     bool per_slot_verify = false; // reserve a rollback window per sequence for interleaved verification
+    // Cross-vendor two-GPU remote helper (q4_rhelper.h). `rhelper`: this lead publishes its VRAM expert mask in
+    // the shared region NAME and dispatches the experts outside its VRAM to the helper process serving the same
+    // name (--rhelper-serve). Cold mode (rhelper_mode 0): the helper loads the complement of the lead's VRAM
+    // experts. Hot mode (1) is not built yet and is refused at start. Empty names: no helper.
+    std::string        rhelper, rhelper_serve;
+    bool               rhelper_verity = false; // explicit experimental GGUF opt-in; never enables verity
+    int                rhelper_mode    = 0;   // 0 cold, 1 hot (not built)
+    int                experts_ram_pct = -1;  // -1: MAYA_Q4_GPU_EXPERTS_RAM as usual; >= 0 overrides it (the
+                                              // helper's lead and the helper itself run with no RAM expert tier)
+    int                experts_vram_pct = -1; // -1: MAYA_Q4_GPU_EXPERTS_VRAM as usual; the rhelper serve runs 100
+                                              // (its complement-first hot order + the entry zeroing decide the set)
+    // The routed experts' hot order for the memory plan (q4w_options::hot's shape: expert x = il * n_expert + e,
+    // hottest first). Empty: as usual (a MAYA_Q4_EXPERT_PROFILE or by index). The rhelper serve passes the
+    // lead's complement first, so the plan's VRAM tier takes exactly the experts the lead lacks.
+    std::vector<uint32_t> expert_hot;
 };
 
 // The GPU backend over the model (design 3.10): defined by whichever of q4_gpu (CUDA, HIP), q4_sycl or q4_metal is
 // linked; Q4_WITH_CUDA, Q4_WITH_HIP, Q4_WITH_SYCL or Q4_WITH_METAL tells the program which. The model must outlive the backend. Throws
 // q4::error when no device can run it.
 std::unique_ptr<backend> make_gpu_backend(const model & m, const gpu_backend_options & opt);
+
+// The helper side of the cross-vendor two-GPU remote helper (q4_rhelper.h): serves the model's routed experts
+// that the lead's VRAM does not hold (the complement of the lead_vram_mask the lead publishes in the shared
+// region `shm_name`), one MoE job at a time, until the lead quits. Runs on the helper process's own GPU; the
+// model is read from the mapped file and only the held experts' bytes are uploaded. Returns cleanly (exit 0)
+// on the lead's quit; throws (after marking the region dead) when the helper cannot serve the lead.
+void run_gpu_rhelper_serve(const model & m, const gpu_backend_options & opt, const std::string & shm_name);
 
 // Its two halves (proposed; G12 defines them): the q4_dev_ops of the linked GPU library, and the device-neutral
 // backend over any q4_dev_ops (q4_dev_backend.cpp), which tests run over the CPU emulation's.

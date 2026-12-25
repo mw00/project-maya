@@ -23,6 +23,7 @@
 #include "q4_model.h"
 #include "q4_modes.h"
 #include "q4_serve.h"
+#include "q4_vision_gpu.h"
 #include "q4_threads.h"  // the physical-core thread count and the NUMA placement (q4_numa.h)
 #include "q4_steer.h"
 
@@ -265,6 +266,7 @@ struct args {
     int                  parallel      = 1;
     int                  prompt_cache  = -1;  // restore points kept (-1: MAYA_Q4_SNAPSHOTS)
     std::string          backend       = "cpu";
+    bool                 backend_given = false;
     std::string          cal_file;
     std::string          profile;              // --profile: the expert profile beside the store (a GPU backend's)
     bool                 ignore_cal  = false;  // --ignore-cal: the store is neither read nor written
@@ -288,6 +290,11 @@ struct args {
     std::vector<int>         layer_split_vals; // --layer-split manual counts or boundaries (empty: auto)
     double                   vram_gb = 0.0;    // --reserve-gb: VRAM left free on each card, GiB (0: backend default)
     std::vector<double>      vram_gb_each;     // --reserve-gb A,B,...: one value per GPU, in the engine's device order
+    // the cross-vendor two-GPU remote helper (q4_rhelper.h): --rhelper NAME leads, --rhelper-serve NAME serves,
+    // --rhelper-mode auto|cold|hot (auto and cold are the same thing today; hot is not built yet)
+    std::string              rhelper;
+    std::string              rhelper_serve;
+    std::string              rhelper_mode = "auto";
     std::vector<std::string> glm_only;  // GLM's flags the Models page may write (PROTOCOL.md 1.1): ignored
     // the one-shot greedy mode (q4_modes): --ids / --prompt-ids, --tokens, -n, --dump-logits; --repeatable
     bool                 ids_mode   = false;
@@ -323,6 +330,8 @@ struct args {
     std::string mmproj;
     int64_t     enc_width  = 0;
     int64_t     enc_height = 0;
+    bool        vision_gpu       = false;  // --vision-gpu on|off (else MAYA_Q4_VISION_GPU, default off): the tower's
+    bool        vision_gpu_given = false;  // blocks on the GPU when the build has a runner; given: the flag set it
 };
 
 // the Attribution Notice of the engine's licence (the Project Maya Attribution License 1.0; LICENSES.md quotes it):
@@ -399,6 +408,11 @@ const char * const USAGE =
     "  --gpus L, --reserve-gb G[,...], --layer-split V   GPU placement: card ids (0,1), reserve per card in GiB (G for\n"
     "                                              every card, or one per card in GPU order, e.g. 8,0), layer split\n"
     "                                              (auto, per-card counts like 20,20, or split boundaries; unused on CPU)\n"
+    "  --rhelper NAME           the cross-vendor two-GPU remote helper, lead side: the experts outside this card's\n"
+    "                           VRAM are computed by the helper process serving NAME over /dev/shm (Linux, GPU only)\n"
+    "  --rhelper-serve NAME     the helper side: hold the lead's complement of routed experts on this card and serve\n"
+    "                           its jobs until the lead quits (start it before, or after, the lead)\n"
+    "  --rhelper-mode M         auto or cold (the same today) or hot (not built yet)\n"
     "  --profile F              the expert profile (a GPU backend's; the CPU backend keeps none, ignored)\n"
     "  --vram-reserve-mib N, --expert-cache V, --dflash F\n"
     "                           GLM's flags (a config the Models page wrote for GLM): ignored, one log line each\n"
@@ -439,6 +453,12 @@ const char * const USAGE =
     "  --size WxH               with --encode-image: a raw RGB file's width and height\n"
     "  --mmproj FILE            the model's vision projector (clip.*, qwen3vl_merger): pictures in a chat with --serve,\n"
     "                           or one picture through the tower alone with --encode-image\n"
+    "  --vision-gpu on|off      the tower's patch embedding, blocks and merger on the GPU (CUDA/HIP builds; default off, or\n"
+    "                           MAYA_Q4_VISION_GPU=on|off; the rows differ from the CPU tower's by float rounding).\n"
+    "                           --repeatable and an explicit backend other than CUDA or HIP keep the tower on the CPU. Otherwise:\n"
+    "                           the same operations with the engine's GEMMs, VRAM taken only while a picture is read;\n"
+    "                           the CPU tower runs when the GPU cannot (a weight type it lacks, or less free VRAM than\n"
+    "                           it needs on top of the reserve the engine leaves for other programs, --reserve-gb)\n"
     "  --backends               the compute backends this build carries: cpu, then the GPU one it was built with\n"
     "                           (cuda or hip; nothing there when it was built without one), and exit\n"
     "  --version, --help        the version and the engine's Attribution Notice, or this text, then exit\n"
@@ -730,6 +750,12 @@ std::string parse_args(int argc, char ** argv, args & a) {
             if (!value(a.dump_image) || a.dump_image.empty()) {
                 return "--dump-image needs a file to write";
             }
+        } else if (f == "--vision-gpu") {
+            if (!value(v) || (v != "on" && v != "off")) {
+                return "--vision-gpu needs on or off";
+            }
+            a.vision_gpu       = v == "on";
+            a.vision_gpu_given = true;
         } else if (f == "--mmproj") {
             if (!value(a.mmproj) || a.mmproj.empty()) {
                 return "--mmproj needs a file (the model's vision projector)";
@@ -759,6 +785,7 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 return "--backend needs cpu, cuda, hip, sycl or metal";
             }
             a.backend = v;
+            a.backend_given = true;
         } else if (f == "--cal-file") {
             if (!value(a.cal_file)) {
                 return "--cal-file needs a file";
@@ -900,6 +927,31 @@ std::string parse_args(int argc, char ** argv, args & a) {
                     a.layer_split_vals = std::move(vals);
                 }
             }
+            a.gpu_only.push_back(f + " " + v);
+        } else if (f == "--rhelper" || f == "--rhelper-serve") {
+            // the cross-vendor two-GPU remote helper: NAME names the /dev/shm region both processes open
+            if (!value(v)) {
+                return f + " needs the shared memory name, like maya-rh";
+            }
+            if (v.size() < 2 || v.size() > 100 ||
+                v.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") !=
+                    std::string::npos) {
+                return f + " needs a plain name (letters, digits, _ and -), like maya-rh";
+            }
+            if (f == "--rhelper") {
+                a.rhelper = v;
+            } else {
+                a.rhelper_serve = v;
+            }
+            a.gpu_only.push_back(f + " " + v);
+        } else if (f == "--rhelper-mode") {
+            if (!value(v)) {
+                return "--rhelper-mode needs auto, cold or hot";
+            }
+            if (v != "auto" && v != "cold" && v != "hot") {
+                return "--rhelper-mode needs auto, cold or hot";
+            }
+            a.rhelper_mode = v;
             a.gpu_only.push_back(f + " " + v);
         } else if (f == "--vram-reserve-mib" || f == "--expert-cache" || f == "--dflash") {
             // The Models page takes an exe it does not know for GLM's and may write these into a maya-qwen4moe
@@ -1100,6 +1152,9 @@ int run(int argc, char ** argv) {
             return q4::check::main_check_file(argc, argv);  // plan 8.0: reads headers only, loads no model
         }
     }
+#if defined(Q4_WITH_CUDA) || defined(Q4_WITH_HIP)
+    q4::register_vision_gpu();  // the vision tower's GPU runner (gpu/q4g_vision.cu); --vision-gpu off skips it
+#endif
     args              a;
     const std::string bad = parse_args(argc, argv, a);
     if (a.help) {
@@ -1198,6 +1253,16 @@ int run(int argc, char ** argv) {
                                           a.backend == "metal")) {
         a.prefill_chunk = 2048;
     }
+    if (!a.vision_gpu_given) {  // MAYA_Q4_VISION_GPU: the default of --vision-gpu (a model config's env reaches it)
+        if (const char * v = std::getenv("MAYA_Q4_VISION_GPU"); v != nullptr && *v != 0) {
+            const std::string s(v);
+            if (s == "on" || s == "1") {
+                a.vision_gpu = true;
+            } else if (s != "off" && s != "0") {
+                say("maya-qwen4moe: WARNING - MAYA_Q4_VISION_GPU=" + s + " is not on or off; using off");
+            }
+        }
+    }
     if (!bad.empty()) {
         return fail(bad, 2);
     }
@@ -1253,10 +1318,17 @@ int run(int argc, char ** argv) {
         std::cout.flush();
         return n_bad == 0 ? 0 : 1;
     }
+    // Resolve the helper-only entry point before checking whether the command
+    // has an action. The CLI flag continues to take precedence over the env.
+    if (a.rhelper_serve.empty()) {
+        if (const char * name = std::getenv("MAYA_Q4_RHELPER_SERVE"); name != nullptr && *name != '\0') {
+            a.rhelper_serve = name;
+        }
+    }
     const bool measures = !a.ppl.empty() || !a.kld.empty() || a.bench_lane || !a.encode_image.empty();
-    if (!a.serve && !a.info && !a.ids_mode && !measures) {
+    if (!a.serve && !a.info && !a.ids_mode && !measures && a.rhelper_serve.empty()) {
         return fail("nothing to do: give --serve (the stdio protocol), --info, --ids / --tokens, --ppl, --kld, "
-                    "--bench-lane or --encode-image", 2);
+                    "--bench-lane, --encode-image or --rhelper-serve", 2);
     }
     if (a.ids_mode && (a.serve || a.info || measures)) {
         return fail(a.ids_flag + " is a one-shot run of its own: not with --serve, --info, --ppl, --kld, --bench-lane "
@@ -1331,6 +1403,16 @@ int run(int argc, char ** argv) {
             eo.height     = (int32_t) a.enc_height;
             eo.dump_image = a.dump_image;
             eo.n_threads  = threads;
+            eo.vision_gpu = a.vision_gpu && !a.repeatable && (!a.backend_given || a.backend == "cuda" || a.backend == "hip") &&
+                            q4::vision_gpu() != nullptr;
+            eo.vision_device = a.gpus_wanted.empty() ? 0 : a.gpus_wanted.front();
+            // Standalone uses the first requested GPU (0 when omitted), with the first engine-order reserve.
+            // Unlike scalar 0 (the backend default), a zero list entry explicitly leaves no reserve.
+            if (!a.vram_gb_each.empty()) {
+                eo.keep_free = (uint64_t) (a.vram_gb_each.front() * (double) (1u << 30));
+            } else if (a.vram_gb > 0.0) {
+                eo.keep_free = (uint64_t) (a.vram_gb * (double) (1u << 30));
+            }
             const q4::encode_image_result r = q4::run_encode_image(eo);
             say(strf("maya-qwen4moe: vision: %d x %d pixels, %d x %d encoded, %lld rows of %d in %.1f ms (%.1f ms "
                      "warm); text position %d, the text after it continues at %d; row 0 at (t, y, x, z) %d, %d, %d, "
@@ -1338,6 +1420,8 @@ int run(int argc, char ** argv) {
                      r.source.width, r.source.height, r.prepared.width, r.prepared.height, (long long) r.n_rows,
                      r.n_embd, r.ms, r.ms_warm, r.p0, r.p0 + r.n_pos, r.pos[0], r.pos[1], r.pos[2], r.pos[3],
                      a.dump_image.c_str()));
+            say("maya-qwen4moe: vision: the blocks ran on " + r.on +
+                (r.gpu_error.empty() ? std::string() : " (" + r.gpu_error + ")"));
         } catch (const std::exception & e) {
             return fail(e.what(), 1);
         }
@@ -1374,6 +1458,9 @@ int run(int argc, char ** argv) {
 #else
     const std::string gpu_name;
 #endif
+    // The final backend construction also selects the serving vision device; auto-selection may exclude GPU 0.
+    int vision_device = 0;
+    uint64_t vision_keep_free = a.vram_gb > 0.0 ? (uint64_t) (a.vram_gb * (double) (1u << 30)) : (512ull << 20);
     // the GPU backend of this build (q4_dev.h), or the CPU reference
     const auto make_backend = [&](const q4::model & mm, int th, int64_t n_ctx, bool mtp, bool with_win = true) {
 #if defined(Q4_WITH_CUDA) || defined(Q4_WITH_HIP) || defined(Q4_WITH_SYCL) || defined(Q4_WITH_METAL)
@@ -1415,6 +1502,13 @@ int run(int argc, char ** argv) {
             g.per_slot_verify = a.serve && a.parallel > 1 && with_win && a.drafting != "auto" &&
                                 a.drafting != "off" &&
                                 (g.devices.empty() ? q4::probe_gpu_devices().size() : g.devices.size()) > 1;
+            g.rhelper      = a.rhelper;
+            if (!a.rhelper.empty()) {
+                const char * ve = std::getenv("MAYA_Q4_RHELPER_VERITY");
+                g.rhelper_verity = ve && std::string(ve) == "1";
+                if (g.rhelper_verity) g.experts_ram_pct = 0; // checked explicit zero-RAM contract below
+            }
+            g.rhelper_mode = a.rhelper_mode == "hot" ? 1 : 0;
             if (!a.ignore_cal) {  // what the backend measures on this PC at its start is kept with the rest
                 g.cal_file = a.cal_file;
             }
@@ -1427,6 +1521,10 @@ int run(int argc, char ** argv) {
             if (g.kv_resident && g.kv_host_register) g.cal_model += ":register";
             g.cal_engine    = q4::engine_version();
             g.cal_remeasure = a.recalibrate;
+            // An empty list means every device, starting at 0; otherwise preserve the effective device order.
+            vision_device = g.devices.empty() ? 0 : g.devices.front();
+            // Per-card reserves follow engine order, not physical GPU ids; zero is an explicit reserve.
+            vision_keep_free = q4_reserve_for_device(g.vram_reserve, g.vram_reserve_each, 0);
             return q4::make_gpu_backend(mm, g);
         }
 #endif
@@ -1442,13 +1540,44 @@ int run(int argc, char ** argv) {
                     "CPU reference", 2);
     }
 
+    // Resolve helper roles BEFORE the first file probe. In the immutable opt-in
+    // branch the exact retained FD is measured before any mapping or parsing.
+    if (a.rhelper.empty()) {
+        if (const char * e = std::getenv("MAYA_Q4_RHELPER"); e && *e) a.rhelper = e;
+    }
+    if (a.rhelper_serve.empty()) {
+        if (const char * e = std::getenv("MAYA_Q4_RHELPER_SERVE"); e && *e) a.rhelper_serve = e;
+    }
+    std::unique_ptr<q4::model> m;
+    const auto t_load = std::chrono::steady_clock::now();
+    if (!a.rhelper.empty() || !a.rhelper_serve.empty()) {
+        try {
+            const char * ve = std::getenv("MAYA_Q4_RHELPER_VERITY");
+            const char * ram = std::getenv("MAYA_Q4_GPU_EXPERTS_RAM");
+            if (!ve || std::string(ve) != "1") throw q4::error("helper identity: explicit MAYA_Q4_RHELPER_VERITY=1 is required");
+            if (!a.ple.empty() || !a.mtp.empty() || !a.repeatable || a.parallel != 1 || a.drafting != "off" ||
+                !ram || std::string(ram) != "0")
+                throw q4::error("helper identity: require embedded assets, --repeatable, --drafting off, one sequence, MAYA_Q4_GPU_EXPERTS_RAM=0");
+            if (!a.rhelper.empty() && !a.rhelper_serve.empty()) throw q4::error("helper identity: lead and serve roles conflict");
+            m = q4::model::load_verity(a.model);
+        } catch (const std::exception & e) {
+            const char * strict = std::getenv("MAYA_Q4_RHELPER_STRICT");
+            if (!a.rhelper_serve.empty() || (strict && std::string(strict) == "1")) return fail(e.what(), 1);
+            say(std::string("maya-qwen4moe: WARNING - ") + e.what() + "; ordinary local fallback (helper disabled)");
+            a.rhelper.clear();
+            // Prevent the later compatibility resolution from re-enabling an
+            // environment-only request after this explicit identity refusal.
+        }
+    }
     // what the file is: anything but a Qwen4 MoE model is refused with exit code 2
     try {
         std::vector<std::string>             probe = {a.model};     // (with --ple: the table part may be absent)
         if (!a.ple.empty()) {
             probe.push_back(a.ple);
         }
-        std::unique_ptr<q4::gguf_model_file> f = q4::gguf_model_file::open(probe);
+        std::unique_ptr<q4::gguf_model_file> probe_file;
+        if (!m) probe_file = q4::gguf_model_file::open(probe);
+        const q4::gguf_model_file * f = m ? &m->file() : probe_file.get();
         std::string                          arch, pre, tmpl;
         uint32_t                             experts = 0, blocks = 0, nextn = 0;
         if (!f->get("general.architecture", arch)) {
@@ -1480,10 +1609,9 @@ int run(int argc, char ** argv) {
         return fail(e.what(), 1);
     }
 
-    std::unique_ptr<q4::model> m;
-    const auto                 t_load = std::chrono::steady_clock::now();
     try {
-        if (a.ple.empty() && a.mtp.empty()) {
+        if (m) { /* already measured and parsed; do not reopen by pathname */ }
+        else if (a.ple.empty() && a.mtp.empty()) {
             m = q4::model::load(a.model);
         } else {                                     // (--ple / --mtp: extra files alongside the model)
             q4::model_files files;
@@ -1602,6 +1730,58 @@ int run(int argc, char ** argv) {
 
     if (a.kv_override && (hp.head_dim != 256 || a.kv_override->tail > ctx)) {
         return fail("packed KV requires 256-wide heads and a tail within the model context", 2);
+    }
+
+    // the cross-vendor two-GPU remote helper (q4_rhelper.h): the flags with their environment fallbacks, then the
+    // helper process's own mode: it serves the lead's complement of routed experts and exits when the lead quits
+    if (a.rhelper_mode == "auto") {
+        if (const char * e = std::getenv("MAYA_Q4_RHELPER_MODE"); e != nullptr && *e != '\0') {
+            a.rhelper_mode = e;
+        }
+    }
+    if (a.rhelper_mode != "auto" && a.rhelper_mode != "cold" && a.rhelper_mode != "hot") {
+        return fail("--rhelper-mode (and MAYA_Q4_RHELPER_MODE) need auto, cold or hot", 2);
+    }
+    if (!a.rhelper.empty() && !a.rhelper_serve.empty()) {
+        return fail("--rhelper and --rhelper-serve are the two sides of one helper: a process leads or serves, "
+                    "not both", 2);
+    }
+    if (!a.rhelper.empty() || !a.rhelper_serve.empty()) {
+        if (a.backend != gpu_name) {
+            return fail("the remote helper runs on the GPU backend (--backend " + gpu_name + ")", 2);
+        }
+        if (a.rhelper_mode == "hot") {
+            return fail("--rhelper-mode hot is not built yet; the cross-vendor helper runs cold mode", 2);
+        }
+    }
+    if (!a.rhelper_serve.empty()) {
+#if defined(Q4_WITH_CUDA) || defined(Q4_WITH_HIP) || defined(Q4_WITH_SYCL) || defined(Q4_WITH_METAL)
+        q4::gpu_backend_options g;
+        g.n_ctx      = ctx;
+        g.n_seq_max  = 1;
+        g.kv_type    = a.kv;
+        g.mtp        = false; // v1 identity contract is trunk-only (embedded MTP is not selected)
+        g.repeatable = a.repeatable;
+        g.rhelper_verity = true; // preflight above measured this model under explicit opt-in
+        g.experts_ram_pct = 0;
+        if (a.vram_gb > 0.0) {
+            g.vram_reserve = (uint64_t) (a.vram_gb * (double) (1u << 30));
+        }
+        for (double gb : a.vram_gb_each) {
+            g.vram_reserve_each.push_back((uint64_t) (gb * (double) (1u << 30)));
+        }
+        if (!a.gpus_wanted.empty()) {
+            g.devices = a.gpus_wanted;
+        }
+        try {
+            q4::run_gpu_rhelper_serve(*m, g, a.rhelper_serve);  // returns when the lead quits
+        } catch (const std::exception & e) {
+            return fail(e.what(), 1);
+        }
+        return 0;
+#else
+        return fail("--rhelper-serve needs a GPU build of maya-qwen4moe", 2);
+#endif
     }
 
     // the knobs (MAYA_Q4_SNAPSHOT_MIB's default is the backend's: one sequence at the full context)
@@ -2054,7 +2234,7 @@ int run(int argc, char ** argv) {
     }
     // pictures in a chat (3.3, GENI): the tower's file is read here, so a wrong one fails the start rather than every
     // request, and INFO can say what the server needs (the image tokens, the pixel budget). The tower itself is built
-    // when the first picture arrives, on the CPU; the text model reads its rows as embedding inputs. A projector this
+    // when the first picture arrives; the text model reads its rows as embedding inputs. A projector this
     // build cannot use leaves the model text only (a config the setup wrote must not stop the model answering): INFO
     // says vision=none and a GENI is refused with the reason.
     if (!a.mmproj.empty()) {
@@ -2077,6 +2257,18 @@ int run(int argc, char ** argv) {
             so.vision_min_pixels = mh.image_min_pixels;
             so.vision_max_pixels = mh.image_max_pixels;
             so.vision_threads    = threads;
+            so.vision_gpu = a.vision_gpu && !a.repeatable && (a.backend == "cuda" || a.backend == "hip") &&
+                            q4::vision_gpu() != nullptr;
+            so.vision_device = vision_device;
+            // Default to the text backend's desktop reserve (--reserve-gb, otherwise 512 MiB).
+            // The explicit serving-only override below can spend part of that reserve.
+            so.vision_keep_free = vision_keep_free;
+            // A transient encode may use part of the text planner's reserve. The GPU runner
+            // checks actual free VRAM and releases its arena before text prefill begins.
+            const int64_t vision_free_mib = env_i64("MAYA_Q4_VISION_KEEP_FREE_MIB", 64, 65536, 0);
+            if (vision_free_mib > 0) {
+                so.vision_keep_free = (uint64_t) vision_free_mib << 20;
+            }
             const auto id_of = [&](const char * text) -> int32_t {
                 for (size_t i = 0; i < vf.tokens.size(); ++i) {
                     if (vf.tokens[i] == text) {
@@ -2093,14 +2285,15 @@ int run(int argc, char ** argv) {
                             "a picture cannot be written into a prompt", 2);
             }
             say(strf("maya-qwen4moe: pictures: %s, patch %d, merge %d (a side is a multiple of %d), %d to %d pixels "
-                     "(%lld to %lld tokens) a picture; the tower runs on the CPU when one arrives; tokens %d / %d / %d",
+                     "(%lld to %lld tokens) a picture; the tower runs on the %s when one arrives; tokens %d / %d / %d",
                      a.mmproj.c_str(), so.vision_patch, so.vision_merge, so.vision_patch * so.vision_merge,
                      so.vision_min_pixels, so.vision_max_pixels,
                      (long long) (so.vision_min_pixels / (so.vision_patch * so.vision_merge) /
                                   (so.vision_patch * so.vision_merge)),
                      (long long) (so.vision_max_pixels / (so.vision_patch * so.vision_merge) /
                                   (so.vision_patch * so.vision_merge)),
-                     so.image_start, so.image_token, so.image_end));
+                     so.vision_gpu ? "GPU (the CPU if the GPU cannot)" : "CPU", so.image_start, so.image_token,
+                     so.image_end));
         } else {
             say(strf("maya-qwen4moe: --mmproj %s: %s: pictures are off, text only", a.mmproj.c_str(),
                      so.vision_off.c_str()));

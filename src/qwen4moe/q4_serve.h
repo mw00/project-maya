@@ -153,6 +153,9 @@ struct serve_options {
     int32_t image_end         = -1;
     std::string vision_off;         // why a --mmproj this start was given leaves pictures off ("" : none was given)
     int                       vision_threads = 0;  // the tower's threads (0: the backend's)
+    int                       vision_device = 0;  // first selected CUDA device
+    bool                      vision_gpu     = false;  // the GPU runner for the tower (q4_vision_gpu.h), CPU fallback
+    uint64_t                  vision_keep_free = 512ull << 20;  // VRAM its encodes leave free (the backend's reserve)
 };
 
 // --- what q4_main decides at the start (here, where test_serve reaches it) -----------------------------------------

@@ -131,6 +131,9 @@ export function liveRows(live = {}) {
 
 // "Where the experts live": the experts in VRAM, in RAM and on the SSD only, each with its bytes (the engine's
 // vram_gb / ram_gb / disk_gb; a count alone when an engine reports no bytes)
+// INFO values may be strings; "0" is alive, not a truthy terminal flag.
+// Either source can already know the helper is dead before a fresh STAT arrives.
+export const helperUnavailable = (n = {}, eng = {}) => (+n.helper_dead || 0) > 0 || (+eng.helper_dead || 0) > 0;
 export function tierShares(n, eng = {}) {
   if (eng.engine_kind === "hy4") {   // (maya-hy4's INFO: its routed experts and those in VRAM; the others in RAM, for the CPU)
     const total = Math.max(1, +eng.experts || 0), vu = Math.min(total, +eng.vram_slots || 0);
@@ -146,14 +149,22 @@ export function tierShares(n, eng = {}) {
   const q4RamInit = infoInit && n.ram_used == null;
   const vu = q4VramInit ? (+(eng.vram_slots ?? eng.expert_slots) || 0) : (n.vram_used || 0);
   const ru = q4RamInit ? (+eng.ram_slots || 0) : (n.ram_used || 0);
-  const total = (ds4 ? vu + (n.cpu_n != null ? n.cpu_n : +eng.cpu_experts || 0) : eng.experts) || Math.max(1, vu + ru);
-  const disk = Math.max(0, total - vu - ru);
+  // The cross-vendor helper's complement is its own tier (qwen4moe's INFO helper=1 helper_experts=): the bar shows
+  // it beside the primary VRAM instead of lumping it into the SSD-only share. The current identity contract
+  // is trunk-only; retain room for all reported tiers without changing NemoChonk's INFO initialization.
+  const helperHeld = q4Gpu && (+eng.helper || 0) > 0 ? +eng.helper_experts || 0 : 0;
+  const helperDead = helperUnavailable(n, eng);
+  const hu = helperDead ? 0 : helperHeld;
+  const base = (ds4 ? vu + (n.cpu_n != null ? n.cpu_n : +eng.cpu_experts || 0) : eng.experts) || Math.max(1, vu + ru);
+  const total = Math.max(base, vu + ru + helperHeld);
+  const disk = Math.max(0, total - vu - ru - hu);
   const gbOf = (x) => (typeof x === "number" && Number.isFinite(x) ? x : null);
   const numOf = (x) => (x != null && x !== "" && Number.isFinite(+x) ? +x : null);
   // (maya-ling names the SSD's bytes ssd_gb)
-  return {vu, ru, total, disk,
+  return {vu, ru, hu, total, disk,
           vramGb: gbOf(n.vram_gb) ?? (q4VramInit ? numOf(eng.vram_gb) : null),
           ramGb: gbOf(n.ram_gb) ?? (q4RamInit ? numOf(eng.ram_gb) : null),
+          helperGb: q4Gpu && !helperDead ? numOf(eng.helper_gb) : null,
           diskGb: gbOf(eng.engine_kind === "ling" ? n.ssd_gb : n.disk_gb) ??
                   (q4VramInit && q4RamInit ? numOf(eng.disk_gb) : null)};
 }

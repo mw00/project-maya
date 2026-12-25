@@ -170,6 +170,12 @@ struct q4w_options {
     bool                  pin_mtp_vram  = false;  // keep MTP layer routed experts resident in VRAM (Pascal / opt-in)
     bool                  drop_mmap     = false;  // release clean mmap page-cache copies after upload (Pascal / opt-in)
     bool                  mtp_q4        = false;  // convert external Q8_0 MTP dense/head tensors to T_Q4_0 at load
+    bool                  experts_only  = false;  // plan the routed experts ONLY: every non-expert tensor is
+                                                    // demoted to the host tier (mmap'd, never uploaded). For the
+                                                    // remote helper's serve, which computes nothing but expert
+                                                    // jobs — its VRAM then holds the complement instead of dense
+                                                    // weights it would never read. The graph must not run on
+                                                    // such a plan (no dense weights, no head on the device).
     std::string           backend = "GPU";  // named when a type has no decoder (3.4): "tensor <name>: type <type> is
                                             // not supported by the <backend> backend"
 };

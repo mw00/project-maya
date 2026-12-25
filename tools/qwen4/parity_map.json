@@ -115,6 +115,45 @@
    "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)"
   },
   {
+   "id": "q4-helper-cold",
+   "feature": "Opt-in Qwen4 cold expert helper with mutually measured GGUF identity and helper monitoring",
+   "covers": [
+    "setting:MAYA_Q4_RHELPER*"
+   ],
+   "status": "partial: wire v5 and execution contract v1; off by default; exact-FD fs-verity single GGUF, fused F32 routed experts, repeatable trunk-only cold execution, one device and sequence, drafting off and zero RAM tier; unsupported identity/execution fails closed on helper, soft local lead fallback unless strict; FITQ, external assets, separate gate/up, hot mode and same-generation reattachment refused; native GPU parity and throughput remain unqualified",
+   "qwen4moe": [
+    "--rhelper",
+    "--rhelper-serve",
+    "--rhelper-mode",
+    "env:MAYA_Q4_RHELPER",
+    "env:MAYA_Q4_RHELPER_SERVE",
+    "env:MAYA_Q4_RHELPER_MODE",
+    "env:MAYA_Q4_RHELPER_TIMEOUT_S",
+    "env:MAYA_Q4_RHELPER_STRICT",
+    "env:MAYA_Q4_RHELPER_JOB_TIMEOUT_MS",
+    "env:MAYA_Q4_RHELPER_VERITY",
+    "file:src/qwen4moe/q4_rhelper.h",
+    "file:src/qwen4moe/q4_rhelper_identity.h"
+   ],
+   "test": [
+    "tests/qwen4moe/test_rhelper_transport.cpp",
+    "tests/qwen4moe/test_rhelper_identity.cpp",
+    "tests/qwen4moe/test_rhelper_startup.cpp",
+    "tests/qwen4moe/test_verity.cpp",
+    "tests/qwen4moe/gpu/test_rhelper.cpp",
+    "tests/qwen4moe/gpu/test_rhelper_forward.cpp",
+    "tests/qwen4moe/gpu/test_rhelper_schedule.cpp",
+    "tests/qwen4moe/gpu/test_rhelper_status.cpp",
+    "tests/qwen4moe/cli/vision_device.cpp",
+    "serve/test_dashboard.py"
+   ],
+   "cuda": "host transport implemented; needs maintainer coverage (no hardware)",
+   "hip": "host transport implemented; source compatibility check only; needs maintainer coverage (no hardware)",
+   "sycl": "host transport implemented; Intel source-pass check only; needs maintainer coverage (no hardware)",
+   "os": "Linux: real fs-verity scratch fixtures, subprocess IPC and CPU-emulated whole-forward tests; other OSes: helper refused (host syntax/stub probes only)",
+   "tested_on": "Linux CPU and width-32 GPU-kernel emulation; independent helper exec, live attachment and nonzero remote lookups asserted on tiny measured GGUF; singleton engine-order reserve and scalar/vector scratch-floor regressions; no native GPU coverage"
+  },
+  {
    "id": "version-help",
    "feature": "--version and --help",
    "covers": [
@@ -1991,23 +2030,35 @@
     "key:image_start",
     "key:image_end",
     "setting:HY4_VISION_*",
+    "setting:MAYA_Q4_VISION_GPU",
+    "setting:MAYA_Q4_VISION_GEMM",
+    "setting:MAYA_Q4_VISION_GPU_REQUIRED",
+    "setting:MAYA_Q4_VISION_KEEP_FREE_MIB",
     "setting:MAYA_DS4_VISION_RESIDENT",
     "setting:MAYA_VIDEO_MAX_FRAMES",
     "branch:serve/server.py:vision_plan"
    ],
-   "status": "partial: the Qwen3-VL tower and the mmproj reader are built on the CPU (src/qwen4moe/q4_vision.cpp, q4_mmproj.cpp) and oracle-tested against libmtmd (tests/qwen4moe/test_vision.cpp); the engine takes no --vision / --mmproj, INFO sends vision=none and GENI is refused (q4_serve.cpp), and the tower's VRAM (vision_room, --vision-gpu) and video are 3A (Vision), 4.9",
+   "status": "partial: --mmproj enables the existing Qwen3-VL CPU tower and GENI image input. Opt-in --vision-gpu on / MAYA_Q4_VISION_GPU adds CUDA/HIP patch embedding, blocks and merger with per-image CPU fallback; GPU rounding can change answers. No hardware parity or speed claim for this boundary",
    "qwen4moe": [
     "code:src/qwen4moe/q4_vision.h:class vision_tower",
-    "file:src/qwen4moe/q4_mmproj.cpp"
+    "file:src/qwen4moe/q4_mmproj.cpp",
+    "file:src/qwen4moe/gpu/q4g_vision.cu",
+    "--vision-gpu",
+    "env:MAYA_Q4_VISION_GPU",
+    "env:MAYA_Q4_VISION_GEMM",
+    "env:MAYA_Q4_VISION_GPU_REQUIRED",
+    "env:MAYA_Q4_VISION_KEEP_FREE_MIB"
    ],
-   "note": "video goes through the same tower (3A); vision_lend is the row vision-lend",
-   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
-   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
-   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
-   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
-   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "note": "CPU remains the default, including repeatable and non-CUDA/HIP backends; GPU_REQUIRED and KEEP_FREE_MIB are serving-only. Cancellation propagates without CPU retry. vision_lend is the row vision-lend",
+   "cuda": "GPU runner implemented; FP22 where supported or canonical GEMM; needs real GPU build, parity and benchmarks",
+   "hip": "same GPU runner with canonical GEMM by default; FP22 opt-in; needs real GPU build, parity and benchmarks",
+   "sycl": "CPU tower only; GPU vision is gated off",
+   "os": "Linux CPU and CPU emulation verified locally; Windows and Apple hardware untested",
+   "tested_on": "Linux x86-64 CPU tests and canonical GPU emulation at subgroup widths 16, 32, 64; no GPU/service run",
    "test": [
-    "tests/qwen4moe/test_vision.cpp"
+    "tests/qwen4moe/test_vision.cpp",
+    "tests/qwen4moe/gpu/test_vision_gpu.cpp",
+    "serve/test_server.py"
    ]
   },
   {

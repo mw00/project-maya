@@ -24,6 +24,8 @@
 #include "gpu/q4a_norm.h"
 #include "gpu/q4a_ple.h"
 #include "q4_model.h"
+#include "q4_rhelper.h"           // the cross-vendor remote-helper region (q4::Q4RhRegion) + job/ack protocol
+#include "q4_dev_rhelper_disp.h"  // q4::q4_rh_split_selection — the lead-side expert split
 
 #include <algorithm>
 #include <chrono>
@@ -55,6 +57,62 @@ uint32_t kpool_pad(uint32_t n_pool) {  // the reference's padded pool count (lla
 // The batched prompt path of the MoE (see moe()): q4_fwd::prefill (-1: on with the fast paths, and off with
 // --repeatable, which leaves f.fast 0 and so keeps the canonical per-slot path).
 bool prefill_on(const q4_fwd & f) { return f.prefill < 0 ? f.fast != 0 : f.prefill != 0; }
+
+// ---- the cross-vendor remote helper (the lead side of q4_rhelper.h, cold mode) -----------------------------
+// The helper holds every routed expert outside the lead's VRAM (lead_vram_mask == 0) and computes the remote
+// picks' weighted sums while the lead's own kernels run the local ones. The lead publishes one job per MoE
+// layer (the tokens' FFN rows, the whole [T][k0] selection and weights), waits for the helper's ack with a
+// timeout, and adds the sums into its MoE output; on a miss it fails over for good (f.rh_dead): the remote
+// picks are staged into the drive ring and the layer's experts recomputed as without a helper. The steps
+// that run this are host_sel steps (never captured into a graph), as the CPU lane's are.
+bool q4_rh_healthy(q4_fwd & f) {
+    if (!f.rh_on || f.rh == nullptr || f.rh->hdr == nullptr) return false;
+    f.rh_dead = f.rh_dead || (f.rh_terminal != nullptr && *f.rh_terminal) ||
+                f.rh->hdr->dead.load(std::memory_order_acquire) != 0u ||
+                f.rh->hdr->quit.load(std::memory_order_acquire) != 0u;
+    if (f.rh_dead && f.rh_terminal != nullptr) *f.rh_terminal = true;
+    return !f.rh_dead;
+}
+
+// The wait for one job's acknowledgement (MAYA_Q4_RHELPER_JOB_TIMEOUT_MS, 100 .. 600000; default 30000).
+int q4_rh_job_timeout_ms() {
+    static const int ms = []() {
+        if (const char * e = std::getenv("MAYA_Q4_RHELPER_JOB_TIMEOUT_MS"); e != nullptr && *e != '\0') {
+            const int v = std::atoi(e);
+            if (v >= 100 && v <= 600000) {
+                return v;
+            }
+        }
+        return 30000;
+    }();
+    return ms;
+}
+
+// Spin until the helper acknowledges job `seq` (done_seq == seq, the helper alive), its dead flag rises, or
+// the timeout passes. True only on a valid acknowledgement.
+bool q4_rh_wait_ack(const q4::Q4RhRegion & rh, uint64_t seq) {
+    const auto     t0    = std::chrono::steady_clock::now();
+    uint32_t       spins = 0u;
+    for (;;) {
+        const q4::Q4RhLeadAckStatus ack = q4::q4_rh_check_lead_ack(
+            rh.hdr->done_seq.load(std::memory_order_acquire), seq, rh.hdr->dead.load(std::memory_order_acquire));
+        if (ack == q4::NC_RH_ACK_OK) {
+            return rh.hdr->dead.load(std::memory_order_acquire) == 0u;
+        }
+        if (ack == q4::NC_RH_ACK_ERROR) {
+            return false;
+        }
+        if ((++spins & 0x3FFFu) == 0u) {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+            if (ms >= q4_rh_job_timeout_ms()) {
+                return false;
+            }
+        }
+        q4::q4_rh_cpu_relax();
+    }
+}
 
 struct dims {
     int64_t E, hc, D, nq_max, nkv_max, hd, ih, idim, cd, vd, Hv, ne, k0, nff_max, nsh, lo_max, kp, npad;
@@ -946,10 +1004,15 @@ struct runner {
                                f.tiers->lane_table(e.down.experts) != nullptr &&
                                f.plan->host.layers[(size_t) il].gate_up_exps.fitq != nullptr &&
                                f.plan->host.layers[(size_t) il].down_exps.fitq != nullptr;
+        // the lead's state for this layer: the helper's health is read once (a failover inside the layer must not
+        // un-dispatch it mid-flight), the selection comes back to the host when the drive tier or the helper needs it
+        const bool rh_active = q4_rh_healthy(f);
+        std::vector<int32_t> sel;  // this step's picks on the host (the helper's split and the tiers read it)
+        bool                 sel_host = false;
         if (f.host_sel && !will_lane) {
             // the routing counts (a profile) or the drive/unpinned tier's experts into the ring: the selection comes
             // back to the host for this step in one contiguous copy (not T separate syncs).
-            std::vector<int32_t> sel((size_t) (T * k_il));
+            sel.resize((size_t) (T * k_il));
             if (k_il == k0) {
                 f.ops->copy(f.L, sel.data(), f.dev_i32, (size_t) (T * k0) * sizeof(int32_t));
             } else {
@@ -959,12 +1022,64 @@ struct runner {
                     std::memcpy(sel.data() + t * k_il, tmp.data() + t * k0, (size_t) k_il * sizeof(int32_t));
                 }
             }
+            sel_host = true;
             // When sel_log records the step's picks for use_step() (WSL2 unpinned RAM, or any RAM+drive split where
             // swap_on_ is active), skip counting them again inside prepare() so expert-profile counts are not doubled.
             const bool count_picks =
                 !(f.sel_log && (uint32_t) il < hp.n_layer_all && T <= f.T_cap &&
                   (f.tiers->has_unpinned() || f.tiers->n_ram() > 0));
-            f.tiers->prepare(f.L, il, sel.data(), (int64_t) sel.size(), count_picks);
+            if (rh_active) {
+                // the helper serves every expert outside the lead's VRAM: nothing is staged into the drive ring
+                // while it is healthy (the remote experts' table entries must stay null so the kernels skip those
+                // slots and read the sums from the helper instead); the picks are still counted for the profile
+                if (count_picks) {
+                    f.tiers->note_picks(il, sel.data(), (int64_t) sel.size());
+                }
+            } else {
+                f.tiers->prepare(f.L, il, sel.data(), (int64_t) sel.size(), count_picks);
+            }
+        }
+        // ---- the remote helper's job for this layer --------------------------------------------------------------
+        // The split (q4_dev_rhelper_disp.h) partitions the step's distinct picks by lead_vram_mask; when the helper
+        // holds some of them, the layer's inputs (the tokens' FFN rows, the whole [T][k0] selection and weights,
+        // with the slots past k_il zero-weighted so the helper sums only what the lead sums) are packed into the
+        // next shm slot and the job published. The layer then runs its local path; the sums are collected below.
+        bool     rh_job  = false;
+        uint64_t rh_seq  = 0;
+        uint32_t rh_slot = 0;
+        if (rh_active) {
+            if (!sel_host) {
+                throw error("GPU backend: the remote helper needs the step's selection on the host "
+                            "(no drive tier in the plan)");
+            }
+            std::vector<uint32_t> rh_experts, rh_local;
+            q4::q4_rh_split_selection(sel.data(), (int64_t) sel.size(), (uint32_t) il, f.rh->lead_vram_mask,
+                                      (uint32_t) ne, rh_experts, rh_local);
+            if (!rh_experts.empty()) {
+                q4::Q4RhRegion & rh = *f.rh;
+                const uint64_t   seq    = f.rh_seq + 1ull;
+                const uint32_t   slot   = (uint32_t) ((seq - 1ull) & (q4::kQ4RhSlots - 1ull));
+                f.ops->copy(f.L, rh.slot_lat[slot], B(B_CUR), (size_t) (T * d.E) * sizeof(float));
+                f.ops->copy(f.L, rh.slot_ids[slot], f.dev_i32, (size_t) (T * k0) * sizeof(int32_t));
+                f.ops->copy(f.L, rh.slot_wts[slot], f.dev_f32, (size_t) (T * k0) * sizeof(float));
+                if (k_il < k0) {
+                    for (int64_t t = 0; t < T; ++t) {
+                        std::memset(rh.slot_wts[slot] + (size_t) (t * k0 + k_il), 0,
+                                    (size_t) (k0 - k_il) * sizeof(float));
+                    }
+                }
+                const size_t jslot = (size_t) ((seq - 1ull) & (q4::kQ4RhJobSlots - 1ull));
+                rh.jobs[jslot].layer_idx = (int32_t) il;
+                rh.jobs[jslot].T         = (int32_t) T;
+                rh.jobs[jslot].flags     = pf ? q4::kQ4RhFlagPrefill : 0u;
+                rh.jobs[jslot].data_slot = slot;
+                std::atomic_thread_fence(std::memory_order_release);
+                rh.hdr->job_seq.store(seq, std::memory_order_release);
+                f.rh_seq = seq;
+                rh_job  = true;
+                rh_seq  = seq;
+                rh_slot = slot;
+            }
         }
         if (f.sel_log && T <= q4_sel_log_rows && (uint32_t) il < hp.n_layer_all) {
             // placement by use: this layer's picks into the log (device to device, queued with the step)
@@ -1003,7 +1118,9 @@ struct runner {
             }
             f.ops->moe_scan(f.L, e);
             f.ops->moe_fill(f.L, e);
-            if (f.fast != 0 && q4_dev_moe_pf_up_bf16(*f.ops, f.L, e)) {
+            // (with a job the bf16 up/down pair is left alone: on CUDA it couples the act layout and the combine
+            // launch to the backend's own state, which a helper layer's merge must not come between)
+            if (f.fast != 0 && !rh_job && q4_dev_moe_pf_up_bf16(*f.ops, f.L, e)) {
                 pf_gu_bf16 = true;
             } else if (!q4_dev_moe_pf_up(*f.ops, f.L, e)) {
                 // the chunk's FFN rows, one per slot, in the experts' order (the buffer the down pass writes later)
@@ -1084,6 +1201,12 @@ struct runner {
         // shared expert's mm above left both of its own behind
         f.fb->set_fast_class(q4fast_experts);
         f.fb->set_fast((f.fast & q4fast_experts) != 0);
+        if (rh_job) {
+            // the helper computes the remote picks: their rows would otherwise be read unwritten from the lane
+            // buffer, so it is zeroed first (the down pass and the combine then add nothing for those slots) and
+            // the helper's sums are added into the MoE output after the combine
+            f.ops->fill(f.L, B(B_DOWN), 0, (size_t) ((T * k0) * d.E) * sizeof(float));
+        }
         if (pf) {
             q4a_fb c = fb0(q4fb_moe_comb);
             c.a      = B(B_DOWN);
@@ -1094,7 +1217,7 @@ struct runner {
             c.k_il   = (int32_t) k_il;
             c.wts    = f.dev_f32;
             c.lwt    = (int32_t) k0;
-            if (!(f.fast != 0 && q4_dev_moe_pf_down_bf16(*f.ops, f.L, e, pf_gu_bf16, c))) {
+            if (!(f.fast != 0 && !rh_job && q4_dev_moe_pf_down_bf16(*f.ops, f.L, e, pf_gu_bf16, c))) {
                 q4a_mm a{};
                 a.w       = e.down;
                 a.x       = B(B_GU);
@@ -1111,7 +1234,9 @@ struct runner {
         } else {
             bool zc_lane    = false;
             bool split_down = false;
-            if (n_lane > 0 && f.lane != nullptr && f.lane->wsl2_sycl_fast && f.lane->rows_pin != nullptr &&
+            // The split returns before the helper acknowledgement/merge. Remote
+            // jobs must keep the common epilogue, even with zero-copy host USM.
+            if (!rh_job && n_lane > 0 && f.lane != nullptr && f.lane->wsl2_sycl_fast && f.lane->rows_pin != nullptr &&
                 !fuse_hc_comb) {
                 // Zero-copy host USM lane buffer + overlap VRAM routed moe_down behind CPU q4_lane_fitq_slots.
                 e.lane     = f.lane->rows_pin;
@@ -1119,12 +1244,14 @@ struct runner {
                 split_down = q4_dev_fitq_moe_down_split(*f.ops, f.L, e, 1);
             }
             if (n_lane > 0) {
-                lane_end(k0, zc_lane);
+                lane_end(k0, zc_lane, rh_job);
             }
             if (split_down && q4_dev_fitq_moe_down_split(*f.ops, f.L, e, 2)) {
                 return false;
             }
-            if (next_hc_norm != nullptr && e.down.type == q4::T_FITQ && e.down.fitq_rot_out == 128 &&
+            // (the two fused hc variants fold the combine into a later stage, so a job's sums could not be added
+            // between them and the residual write; a layer with a job takes the plain down instead)
+            if (!rh_job && next_hc_norm != nullptr && e.down.type == q4::T_FITQ && e.down.fitq_rot_out == 128 &&
                 d.hc == 4 && d.E == 2048 && T <= 8) {
                 q4a_hc_combine hc{};
                 hc.res    = B(B_RES);
@@ -1152,7 +1279,7 @@ struct runner {
                     return true;
                 }
             }
-            if (fuse_hc_comb && e.down.type == q4::T_FITQ && e.down.fitq_rot_out == 128) {
+            if (!rh_job && fuse_hc_comb && e.down.type == q4::T_FITQ && e.down.fitq_rot_out == 128) {
                 q4a_moe eh = e;
                 eh.out     = B(B_RES);
                 eh.ldo     = (int32_t) d.D;
@@ -1160,6 +1287,26 @@ struct runner {
                     return true;
                 }
             }
+            f.ops->moe_down(f.L, e);
+        }
+        if (rh_job) {
+            // the helper's sums for the remote picks: [T][n_embd] in the job's shm slot, added into the MoE output
+            if (q4_rh_wait_ack(*f.rh, rh_seq)) {
+                f.ops->copy(f.L, B(B_XN), f.rh->slot_out[rh_slot], (size_t) (T * d.E) * sizeof(float));
+                elem(q4_elem_add, B(B_BLK), d.E, B(B_XN), d.E, B(B_BLK), d.E, T, d.E);
+                return false;
+            }
+            // failover: the helper is gone. The remote picks are staged into the drive ring (their table entries
+            // become valid), and the layer's experts are recomputed on the lead with the canonical per-slot pass,
+            // which overwrites the partial MoE output of the first pass. From here on every step runs without the
+            // helper (the drive tier serves the remote experts, as without --rhelper).
+            f.rh_dead = true;
+            if (f.rh_terminal != nullptr) *f.rh_terminal = true;
+            f.rh->hdr->quit.store(1u, std::memory_order_release);
+            f.tiers->prepare(f.L, il, sel.data(), (int64_t) sel.size(), false);
+            f.fb->set_fast_class(q4fast_experts);
+            f.fb->set_fast(false);
+            f.ops->moe_up(f.L, e);
             f.ops->moe_down(f.L, e);
         }
         return false;
@@ -1257,14 +1404,23 @@ struct runner {
 
     // The host computes its slots (the device is busy with the others and the shared expert meanwhile) and uploads
     // the rows into the lane buffer the down pass reads for an expert that is not on the device.
-    void lane_end(int64_t k0, bool skip_upload = false) {
+    void lane_end(int64_t k0, bool skip_upload = false, bool remote_job = false) {
         q4_fwd_lane * const ln = f.lane;
         const auto t0 = std::chrono::steady_clock::now();
         q4_lane_fitq_slots(ln->slots.data(), (int32_t) ln->slots.size(), ln->pool);
         const auto t1 = std::chrono::steady_clock::now();
         if (!skip_upload) {
             const float * const rows_p = ln->rows_pin != nullptr ? ln->rows_pin : ln->rows.data();
-            f.ops->copy(f.L, B(B_DOWN), rows_p, (size_t) (T * k0 * d.E) * sizeof(float));
+            if (remote_job) {
+                // Only these rows were computed by the CPU. Other host rows
+                // are reusable scratch, not this job's remote results: preserve
+                // the device zeros for remote slots until the helper merge.
+                for (const int64_t at : ln->at) {
+                    f.ops->copy(f.L, B(B_DOWN) + at * d.E, rows_p + at * d.E, (size_t) d.E * sizeof(float));
+                }
+            } else {
+                f.ops->copy(f.L, B(B_DOWN), rows_p, (size_t) (T * k0 * d.E) * sizeof(float));
+            }
         }
         ln->n_slots += ln->slots.size();
         ln->n_layers += 1;

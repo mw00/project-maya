@@ -1583,7 +1583,9 @@ class StrataEngine:
         """The next start's context: --max-context in the command (restart() runs it)."""
         exe, args, cwd, log, env = self.spawn
         args = list(args)
-        if "--max-context" in args[:-1]:
+        if models.family({"exe": str(exe)}) == "qwen4moe":
+            args = models.qwen4moe_context_args(args, n)
+        elif "--max-context" in args[:-1]:
             args[args.index("--max-context") + 1] = str(int(n))
         elif "--ctx" in args[:-1] and Path(str(exe)).name.startswith("maya-ling"):   # (maya-ling's own name for it)
             args[args.index("--ctx") + 1] = str(int(n))
@@ -1677,10 +1679,16 @@ class StrataEngine:
             return True
         if line.startswith("NOTE "):
             print("[maya] " + line[5:].strip(), flush=True)
+            self._vision_device_note(line)
             if line.startswith("NOTE reuse-check "):
                 self._reuse_note(line)
             return True
         return False
+
+    def _vision_device_note(self, line: str) -> None:
+        parts = line.split()
+        if len(parts) == 3 and parts[:2] == ["NOTE", "vision-device"] and parts[2] in ("cpu", "gpu"):
+            self.info["vision_last_device"] = parts[2]
 
     def _reuse_note(self, line: str, turns=None) -> None:
         """MAYA_REUSE_CHECK=1: the engine's reuse-check line (maya-ds4's DS4_REUSE_CHECK=1) read against its
@@ -2214,6 +2222,7 @@ class StrataEngine:
                     self._parse_stat(line)
                 elif line.startswith("NOTE "):                # what happens to the kept conversations
                     print("[maya] " + line[5:].strip(), flush=True)
+                    self._vision_device_note(line)
                     if line.startswith("NOTE reuse-check "):  # (MAYA_REUSE_CHECK: this request's own)
                         self._reuse_note(line, (sampling or {}).get("_turns"))
                 elif line.startswith("DP "):                 # the drafts' split, right before this request's DONE
@@ -3251,12 +3260,12 @@ def child_env(cfg: dict) -> dict:
                 env["IK2_DRAFT_IDS"] = str(ids)
     # Qwen4-35B-A3B (maya-qwen4moe --drafting auto): the requests its first start measures drafting on - a chat, a
     # code and a plain one in the model's own template, its own tokenizer's ids, written once in the data folder.
-    # Only for auto: any other --drafting already says what to draft with (off on the CPU, the MTP block on a GPU)
+    # Only for auto: every other --drafting already says what to draft with.
     if models.family(cfg) == "qwen4moe" and "MAYA_Q4_DRAFT_IDS" not in env:
         args = cfg.get("args") or []
         # (a config that names no mode: the engine's own default, auto - a config written by anything but today's
         #  setup starts in auto too, and the engine ignores the ids in every other mode)
-        how = args[args.index("--drafting") + 1] if "--drafting" in args[:-1] else "auto"
+        how = models.qwen4moe_draft_of(args)
         if how == "auto":
             ids = qwen4_draft_ids(cfg)
             if ids is not None:
@@ -4230,7 +4239,9 @@ class Service:
             if "as_set_up" not in inst:                  #  the Models page's Reset - as models.save keeps it)
                 inst["as_set_up"] = models.settings_of(cfg)
             args = list(cfg.get("args") or [])
-            if "--max-context" in args[:-1]:
+            if models.family(cfg) == "qwen4moe":
+                args = models.qwen4moe_context_args(args, n)
+            elif "--max-context" in args[:-1]:
                 args[args.index("--max-context") + 1] = str(int(n))
             elif "--ctx" in args[:-1] and models.family(cfg) == "ling":   # (maya-ling's own name for it)
                 args[args.index("--ctx") + 1] = str(int(n))
@@ -4654,7 +4665,9 @@ class Service:
         if getattr(self, "telemetry", None) is None:
             from serve.telemetry import Telemetry
             extra_amd, extra_nv = None, None
-            if getattr(self.engine, "mixed_on", False):
+            if getattr(self, "rhelper_extra_nv", None):
+                extra_nv = list(self.rhelper_extra_nv)   # the cross-vendor helper's card (the qwen4moe rhelper)
+            elif getattr(self.engine, "mixed_on", False):
                 mcfg = getattr(self.engine, "mixed_cfg", None) or {}
                 h_be = mcfg.get("helper_backend") or ("cuda" if getattr(self, "backend", None) == "hip" else "hip")
                 h_gpu = int(mcfg.get("gpu", 0) or 0)
@@ -9755,7 +9768,9 @@ def main() -> int:
             # resizes the pictures and the engine reads their rows at the prompt's image tokens (serve/qwen4moe_vision.py)
             vision = qwen4moe_vision.Vision(qwen4moe_vision.Geometry.from_info(engine.info),
                                             picture_dir("maya-qwen4moe-pictures-"), Vision.load)
-            print(f"[maya] images: Qwen4's vision tower runs in the engine, on the CPU, up to {vision.g.max_pixels} "
+            where = ("on the GPU while a picture is read (CPU fallback)"
+                     if engine.info.get("vision_on") == "gpu" else "on the CPU")
+            print(f"[maya] images: Qwen4's vision tower runs in the engine, {where}, up to {vision.g.max_pixels} "
                   f"pixels ({vision.g.max_tokens} tokens) a picture; nothing of it is kept on a GPU", flush=True)
         elif vision is None and not vcfg and engine.info.get("vision") == "nemochonk":
             # NemoChonk (maya-nemochonk): on-demand Pixtral vision tower (zero persistent VRAM)
@@ -9853,6 +9868,20 @@ def main() -> int:
     if cfg.get("backend") == "hip":                      # (Windows: the Monitor finds the engine's cards with its hipInfo)
         from serve import telemetry
         telemetry.HIP_BIN_DIRS = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
+    # The cross-vendor remote helper (--rhelper NAME in the args): its NVIDIA card joins the Monitor's hardware
+    # readings and the GPU map (the engine's VRAM lines carry its PCI; the telemetry matches by PCI). Numbered as
+    # nvidia-smi does. None of this on other backends: the helper runs there as another card of the same vendor.
+    args_l = cfg.get("args") or []
+    if cfg.get("backend") == "hip" and "--rhelper" in args_l:
+        try:
+            q = subprocess.run(["nvidia-smi", "--query-gpu=index", "--format=csv,noheader,nounits"],
+                               capture_output=True, text=True, timeout=10)
+            idx = [int(x) for x in q.stdout.split() if x.strip().isdigit()]
+            if idx:
+                svc.rhelper_extra_nv = idx
+                print(f"[maya] the remote helper's card(s) join the Monitor: NVIDIA {idx}", flush=True)
+        except (OSError, subprocess.SubprocessError) as e:
+            print(f"[maya] nvidia-smi for the helper's card failed ({e}); the Monitor may not show it", flush=True)
     svc.model_label = maya_quants.config_label(cfg)     # (configs of every release: by their installer record)
     retired = maya_quants.retired_notice(cfg)
     if retired and not os.environ.get("MAYA_DS4_RETIRED_NOTED"):

@@ -157,19 +157,20 @@ class Reading(Base):
         _, cfg = setup_config(self.root, self.models)
         self.assertIs(M.qwen4moe_has_mtp(cfg), True)
         c = M.choices(cfg)
-        self.assertEqual((c["draft"], c["images"], c["kv"]), (["auto", "mtp", "none"], False, ["q8", "f16"]))
+        self.assertEqual((c["draft"], c["images"], c["kv"]),
+                         (["auto", "on", "mtp", "lookup", "mtp+lookup", "none"], False, ["q8", "f16"]))
         self.assertEqual(c["ablate"], {"available": False,                    # (no direction file recorded)
                                        "why": "no refusal direction file for this model (its repo ships none yet)"})
         quant_files(self.model, "UD-IQ1_S", mtp=False)                    # (a GGUF without the MTP layer)
         _, plain = setup_config(self.root, self.models, "UD-IQ1_S")
         self.assertIs(M.qwen4moe_has_mtp(plain), False)
-        self.assertEqual(M.choices(plain)["draft"], ["none"])
+        self.assertEqual(M.choices(plain)["draft"], ["auto", "on", "lookup", "none"])
         with self.assertRaisesRegex(ValueError, "no MTP layer"):
             M.apply(plain, {"draft": "mtp"})
         quant_files(self.model, "UD-IQ2_M", part2=False)                  # (a part missing: not known - offered)
         _, half = setup_config(self.root, self.models, "UD-IQ2_M")
         self.assertIsNone(M.qwen4moe_has_mtp(half))
-        self.assertEqual(M.choices(half)["draft"], ["auto", "mtp", "none"])
+        self.assertEqual(M.choices(half)["draft"], ["auto", "on", "mtp", "lookup", "mtp+lookup", "none"])
         _, gone = setup_config(self.root, self.models, "UD-Q8_K_XL")      # (no file at all)
         self.assertIsNone(M.qwen4moe_has_mtp(gone))
 
@@ -216,11 +217,184 @@ class Reading(Base):
 
 
 class Writing(Base):
+    def test_precise_scalar_reserve_noop_does_not_round_or_replace_flags(self):
+        quant_files(self.model)
+        path, cfg = setup_config(self.root, self.models)
+        cfg["args"] += ["--reserve-gb", "2", "--reserve-gb", "1.23456789"]
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        shown = M.shown_settings(cfg)
+        self.assertEqual(shown["reserve_gb"], 1.23456789)
+        for settings in ({}, shown, {**shown, "context": 65536}):
+            with self.subTest(settings=settings):
+                out = M.apply(cfg, settings)
+                self.assertEqual([out["args"][i + 1] for i, a in enumerate(out["args"][:-1])
+                                  if a == "--reserve-gb"], ["2", "1.23456789"])
+                self.assertEqual(M.shown_settings(out)["reserve_gb"], 1.23456789)
+        saved = M.save(path, shown)
+        self.assertFalse(saved["changed"])
+        self.assertEqual(M.read(path)["args"], cfg["args"])
+        edited = M.apply(cfg, {"reserve_gb": 1.234567891})
+        self.assertEqual(M.shown_settings(edited)["reserve_gb"], 1.234567891)
+        self.assertEqual(edited["args"].count("--reserve-gb"), 1)
+
+    def test_reserve_list_full_form_noop_preserves_tokens_with_aliases(self):
+        quant_files(self.model)
+        _, cfg = setup_config(self.root, self.models, gpus=(2, 0))
+        cfg["args"] = M.drop_flag(cfg["args"], "--max-context") + [
+            "--ctx", "32768", "--max-context", "65536", "--ctx", "98304",
+            "--prefill-chunk", "32", "--prefill", "auto",
+            "--reserve-gb", "8.00, 0.000"]
+        shown = M.shown_settings(cfg)
+        self.assertEqual((shown["reserve_gb"], shown["context"], shown["prefill_chunk"]), ("8,0", 98304, None))
+        before = json.loads(json.dumps(cfg))
+        for settings in ({}, shown, {**shown, "reserve_gb": "8.0,0.0"}):
+            with self.subTest(settings=settings):
+                self.assertEqual(M.apply(cfg, settings)["args"], cfg["args"])
+        self.assertEqual(cfg, before)
+
+    def test_reserve_list_last_value_survives_unrelated_full_form_edits(self):
+        quant_files(self.model)
+        _, cfg = setup_config(self.root, self.models, gpus=(0, 1))
+        cfg["args"] += ["--reserve-gb", "1,2", "--prefill", "auto", "--reserve-gb", "8.00, 0.000"]
+        before = json.loads(json.dumps(cfg))
+        shown = M.shown_settings(cfg)
+        self.assertEqual(shown["reserve_gb"], "8,0")
+        for edit in ({"context": 65536}, {"prefill_chunk": 1}, {"draft": "lookup"}, {"env": {"EDITOR_TEST": "1"}}):
+            with self.subTest(edit=edit):
+                out = M.apply(cfg, {**shown, **edit})
+                self.assertEqual(M.shown_settings(out)["reserve_gb"], "8,0")
+                self.assertEqual([out["args"][i + 1] for i, a in enumerate(out["args"][:-1]) if a == "--reserve-gb"],
+                                 ["1,2", "8.00, 0.000"])
+                for key, value in edit.items():
+                    self.assertEqual(M.settings_of(out)[key], value)
+        self.assertEqual(cfg, before)
+
+    def test_explicit_reserve_list_edit_replaces_all_occurrences(self):
+        quant_files(self.model)
+        _, cfg = setup_config(self.root, self.models, gpus=(0, 1))
+        cfg["args"] += ["--reserve-gb", "1,2", "--reserve-gb", "8.0,0"]
+        before = json.loads(json.dumps(cfg))
+        shown = M.shown_settings(cfg)
+        for value, expected in (("0,8.5", "0,8.5"), (2.5, 2.5), (None, None), ("", None)):
+            with self.subTest(value=value):
+                out = M.apply(cfg, {**shown, "reserve_gb": value})
+                self.assertEqual(M.shown_settings(out)["reserve_gb"], expected)
+                self.assertEqual(out["args"].count("--reserve-gb"), int(expected is not None))
+                self.assertEqual(M.apply(out, M.shown_settings(out))["args"], out["args"])
+        for invalid in ("1,2,3", "1,", "-1,0", "NaN,0", "inf,0", True, "65,0"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "VRAM kept free"):
+                M.apply(cfg, {**shown, "reserve_gb": invalid})
+        with self.assertRaisesRegex(ValueError, "2 values for 1 GPU"):
+            M.apply(cfg, {**shown, "gpus": [0]})
+        self.assertEqual(M.shown_settings(M.apply(cfg, {**shown, "gpus": [0], "reserve_gb": 3}))["reserve_gb"], 3)
+        self.assertEqual(cfg, before)
+
+    def test_all_supported_drafting_modes_round_trip(self):
+        quant_files(self.model)
+        _, cfg = setup_config(self.root, self.models)
+        modes = ["auto", "on", "mtp", "lookup", "mtp+lookup", "none"]
+        self.assertEqual(M.choices(cfg)["draft"], modes)
+        for mode in modes:
+            with self.subTest(mode=mode):
+                out = M.apply(cfg, {"draft": mode})
+                self.assertEqual(M.settings_of(out)["draft"], mode)
+                self.assertEqual(M.flag(out["args"], "--drafting"), "off" if mode == "none" else mode)
+                self.assertEqual(M.apply(out, M.shown_settings(out))["args"], out["args"])
+        quant_files(self.model, "UD-IQ1_S", mtp=False)
+        _, plain = setup_config(self.root, self.models, "UD-IQ1_S")
+        self.assertEqual(M.choices(plain)["draft"], ["auto", "on", "lookup", "none"])
+        for mode in ("on", "lookup"):
+            self.assertEqual(M.settings_of(M.apply(plain, {"draft": mode}))["draft"], mode)
+        for mode in ("mtp", "mtp+lookup"):
+            with self.assertRaisesRegex(ValueError, "no MTP layer"):
+                M.apply(plain, {"draft": mode})
+        for mode in ("bogus", "off"):
+            with self.assertRaisesRegex(ValueError, "Drafting"):
+                M.apply(cfg, {"draft": mode})
+        external = self.model / "external-mtp.gguf"
+        external.write_bytes(b"fixture: the editor checks availability; the engine validates the drafter")
+        plain["args"] += ["--mtp", str(external)]
+        self.assertEqual(M.choices(plain)["draft"], modes)
+        self.assertEqual(M.settings_of(M.apply(plain, {"draft": "mtp+lookup"}))["draft"], "mtp+lookup")
+
     def test_unchanged_settings_change_nothing(self):
         quant_files(self.model)
         _, cfg = setup_config(self.root, self.models)
         self.assertEqual(M.apply(cfg, {})["args"], cfg["args"])
         self.assertEqual(M.apply(cfg, M.shown_settings(cfg))["args"], cfg["args"])
+
+    def test_drafting_uses_last_flag_without_rewriting_noop(self):
+        quant_files(self.model)
+        _, cfg = setup_config(self.root, self.models, drafting="off")
+        cfg["args"] += ["--drafting", "lookup"]
+        self.assertEqual(M.settings_of(cfg)["draft"], "lookup")
+        self.assertEqual(M.apply(cfg, M.shown_settings(cfg))["args"], cfg["args"])
+        out = M.apply(cfg, {"draft": "mtp+lookup"})
+        self.assertEqual(out["args"].count("--drafting"), 1)
+        self.assertEqual(M.flag(out["args"], "--drafting"), "mtp+lookup")
+
+    def test_intel_rejects_all_explicit_drafting_sources(self):
+        quant_files(self.model)
+        _, cfg = setup_config(self.root, self.models, backend="intel", drafting="off")
+        for mode in ("auto", "on", "mtp", "lookup", "mtp+lookup"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "not on Intel GPUs"):
+                M.apply(cfg, {"draft": mode})
+
+    def test_context_aliases_use_last_value_and_preserve_full_form_noops(self):
+        quant_files(self.model)
+        _, cfg = setup_config(self.root, self.models)
+        base = M.drop_flag(cfg["args"], "--max-context")
+        for flags, context in ((["--ctx", "65536"], 65536),
+                               (["--max-context", "32768", "--ctx", "65536"], 65536),
+                               (["--ctx", "65536", "--max-context", "98304"], 98304),
+                               (["--max-context", "32768", "--max-context", "65536"], 65536),
+                               (["--ctx", "32768", "--ctx", "512"], 512), ([], 32768)):
+            with self.subTest(flags=flags):
+                cfg["args"] = base + flags
+                self.assertEqual(M.shown_settings(cfg)["context"], context)
+                for settings in ({}, M.shown_settings(cfg), {**M.shown_settings(cfg), "draft": "lookup"}):
+                    out = M.apply(cfg, settings)
+                    self.assertEqual([x for x in out["args"] if x in ("--ctx", "--max-context")],
+                                     [x for x in cfg["args"] if x in ("--ctx", "--max-context")])
+                    self.assertEqual(M.shown_settings(out)["context"], context)
+                self.assertEqual(M.apply(cfg, M.shown_settings(cfg))["args"], cfg["args"])
+                edited = M.apply(cfg, {**M.shown_settings(cfg), "context": 131072})
+                self.assertNotIn("--ctx", edited["args"])
+                self.assertEqual(edited["args"].count("--max-context"), 1)
+                self.assertEqual(M.shown_settings(edited)["context"], 131072)
+                self.assertEqual(cfg["args"], base + flags)
+
+    def test_prefill_aliases_bounds_auto_and_full_form_noops(self):
+        quant_files(self.model)
+        _, cfg = setup_config(self.root, self.models)
+        base = list(cfg["args"])
+        for flags, chunk in ((["--prefill", "1024"], 1024),
+                             (["--prefill-chunk", "16", "--prefill", "1"], 1),
+                             (["--prefill", "1", "--prefill-chunk", "2147483647"], 2147483647),
+                             (["--prefill-chunk", "16", "--prefill-chunk", "65537"], 65537),
+                             (["--prefill", "1024", "--prefill", "auto"], None),
+                             (["--prefill", "auto", "--prefill-chunk", "2"], 2),
+                             (["--prefill", "auto"], None), ([], None)):
+            with self.subTest(flags=flags):
+                cfg["args"] = base + flags
+                self.assertEqual(M.shown_settings(cfg)["prefill_chunk"], chunk)
+                self.assertEqual(M.apply(cfg, {})["args"], cfg["args"])
+                self.assertEqual(M.apply(cfg, M.shown_settings(cfg))["args"], cfg["args"])
+                for value in (1, 2147483647):
+                    out = M.apply(cfg, {**M.shown_settings(cfg), "prefill_chunk": value})
+                    self.assertEqual(M.settings_of(out)["prefill_chunk"], value)
+                    if value != chunk:
+                        self.assertNotIn("--prefill", out["args"])
+                        self.assertEqual(out["args"].count("--prefill-chunk"), 1)
+                if chunk is not None:
+                    for empty in (None, ""):
+                        out = M.apply(cfg, {"prefill_chunk": empty})
+                        self.assertNotIn("--prefill", out["args"])
+                        self.assertNotIn("--prefill-chunk", out["args"])
+                for invalid in (0, -1, 2147483648, True, 1.5, "bad"):
+                    with self.assertRaisesRegex(ValueError, "Prompt chunk"):
+                        M.apply(cfg, {"prefill_chunk": invalid})
+                self.assertEqual(cfg["args"], base + flags)
 
     def test_custom_cache_survives_unrelated_settings(self):
         quant_files(self.model)
@@ -293,7 +467,7 @@ class Writing(Base):
             M.apply(cfg, {"parallel": 9})
         with self.assertRaisesRegex(ValueError, "KV cache: Q8 \\(int8, the default\\) or F16"):
             M.apply(cfg, {"kv": "fp8"})
-        for key, bad in (("reserve_gb", 65), ("prefill_chunk", 8), ("cpu_threads", 0)):
+        for key, bad in (("reserve_gb", 65), ("prefill_chunk", 0), ("cpu_threads", 0)):
             with self.assertRaises(ValueError, msg=key):
                 M.apply(cfg, {key: bad})
         with self.assertRaisesRegex(ValueError, "Refusal ablation"):
