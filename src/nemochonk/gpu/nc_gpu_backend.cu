@@ -31603,7 +31603,35 @@ class cuda_backend final : public backend {
                      cudaMallocHost(reinterpret_cast<void **>(&L.h[b]), kStage) == cudaSuccess && L.h[b];
             }
         }
-        if (ok) {
+        // MAYA_NC_PROM_PAR=1 (opt-in): the sources' pages asked for up front (kernel readahead, all at once) and one
+        // host thread a card copies its lane - the one-thread loop below met each cold page as a fault, one at a
+        // time (412: 629 experts promoted in 3.97 s, ~1.3 GB/s)
+        if (ok && env_flag("MAYA_NC_PROM_PAR") == 1) {
+            for (const PromJob & j : jobs) {
+                const uintptr_t pg = 4096, a = (uintptr_t) j.src & ~(pg - 1);
+                (void) madvise(reinterpret_cast<void *>(a), (size_t) (((uintptr_t) j.src + j.n) - a), MADV_WILLNEED);
+            }
+            std::vector<std::thread> th;
+            for (int di = 0; di < nd; ++di) {
+                if (ln[(size_t) di].js.empty()) { continue; }
+                th.emplace_back([&, di] {
+                    Lane & L = ln[(size_t) di];
+                    cudaSetDevice(devs_[(size_t) di].runtime);
+                    while (L.ji < L.js.size()) {
+                        const PromJob & j = jobs[L.js[L.ji]];
+                        const size_t n = std::min(kStage, j.n - L.off);
+                        NCCK(cudaEventSynchronize(L.ev[L.k]));
+                        std::memcpy(L.h[L.k], j.src + L.off, n);
+                        NCCK(cudaMemcpyAsync(j.dst + L.off, L.h[L.k], n, cudaMemcpyHostToDevice, L.st));
+                        NCCK(cudaEventRecord(L.ev[L.k], L.st));
+                        L.k ^= 1;
+                        L.off += n;
+                        if (L.off >= j.n) { L.off = 0; ++L.ji; }
+                    }
+                });
+            }
+            for (std::thread & t : th) { t.join(); }
+        } else if (ok) {
             bool left = true;
             while (left) {
                 left = false;
