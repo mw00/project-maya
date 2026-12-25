@@ -8,6 +8,7 @@ special about it. Back to the [README](../README.md).
 - [GLM-5.3 (744B)](#glm-53-744b)
 - [DeepSeek-V4.1-Flash-1017](#deepseek-v41-flash-1017)
 - [MiniMax-M3.1-Flash](#minimax-m31-flash)
+- [Hy4.1-Flash](#hy41-flash)
 - [Hy4-Flash](#hy4-flash)
 - [Inkling-2-Mini](#inkling-2-mini)
 - [Inkling-2-Small](#inkling-2-small)
@@ -218,6 +219,16 @@ pictures and drafting, on NVIDIA and AMD alike.
 
 Its engine settings: [SETTINGS.md](SETTINGS.md#minimax-m31-flash).
 
+## Hy4.1-Flash
+
+**[Hy4.1-Flash](https://huggingface.co/tencent/Hy4.1-flash)** (Tencent's Hy4.1-flash; 220 B parameters: 155.5 B language
+backbone with 512 experts a layer, 63.5 B of n-gram "Engram" tables, and a vision encoder) uses the same `maya-hy4`
+engine family as Hy4-Flash.
+
+- **Status:** all four Maya GGUFs (including the 43.6 GB Maya-XS 8 GB layout for cards under ~10 GB VRAM), the shared 63.4 GB FP8 Engram n-gram table, 1.32 GB BF16 scales file, and on-demand Q8_0 vision projector (`mmproj`) are live on **[peasantsmith/Hy4.1-Flash-Maya-GGUF](https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF)**.
+- **Setup IDs:** `hy4.1-flash-maya-xs` (44.8 GB standard trunk, or 43.6 GB 8 GB layout auto-selected under ~10 GB VRAM), `hy4.1-flash-maya-s` (53.0 GB trunk), `hy4.1-flash-maya-m` (68.4 GB trunk), `hy4.1-flash-maya-l` (89.5 GB trunk). Legacy `hy4-flash-*` IDs and existing installs continue to work unchanged.
+- **KV cache & refusal ablation:** defaults to 8-bit KV (`--kv q8`) with TP shadow-KV DFly2 streaming up to 1M context, and supports opt-in per-request refusal ablation (`--ablate FILE`, off by default with zero overhead when disabled).
+
 ## Hy4-Flash
 
 The setup also offers **[Hy4-Flash](https://huggingface.co/tencent/Hy4-flash)** (Tencent's Hy4-flash; 220 B
@@ -251,7 +262,7 @@ the [model card](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF).
   VRAM at 4K / 8K context, and about 7.0 / 7.1 GiB at 16K / 32K, where the engine keeps the context's cache in 8
   bits by itself (the setup says so). A card with less than about 7 GB cannot run it.
 - **Set up for your PC:** the setup checks the PC, picks the layout and the context that fit the card (4K to 1M,
-  each offered where it fits the card's VRAM; run end to end up to 32K so far), downloads the model file and
+  each offered where it fits the card's VRAM; run end to end up to 256K so far), downloads the model file and
   the n-gram table from Maya's repo, builds the engine's index of them (the pack) and the engine, and writes
   `maya-hy4-flash-maya-xs.json`. `--model-dir <folder>` uses files you already have (checked by size and sha256).
 - **Tencent's own settings:** temperature 0.9, top-p 1.0, no top-k, with the release's own chat template (inside the

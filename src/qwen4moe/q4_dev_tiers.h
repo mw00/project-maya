@@ -110,6 +110,11 @@ inline bool q4_kv_to_ram(uint64_t kv, uint64_t shortfall, bool must, int64_t n_s
 uint64_t q4_dev_usable(const q4_dev_info & di, uint64_t vram_reserve, const q4::os::memory_info & mi,
                        uint64_t vram_cap = 0);
 
+// The VRAM kept free on device i (--reserve-gb): one value for every device, or one per device in order (e.g. 8,0).
+inline uint64_t q4_reserve_for_device(uint64_t every_device, const std::vector<uint64_t> & per_device, size_t i) {
+    return per_device.empty() ? every_device : (i < per_device.size() ? per_device[i] : every_device);
+}
+
 // Estimate total VRAM bytes (trunk weights excluding PLE, KV cache, and per-card state/scratch margin) needed to keep
 // a model resident in VRAM for n_ctx / n_seq_max / kv_type / mtp.
 uint64_t q4_estimate_model_vram(const q4::model & m, int64_t n_ctx, int32_t n_seq_max, const q4::kv_config & cfg,
@@ -124,7 +129,8 @@ uint64_t q4_estimate_model_vram(const q4::model & m, int64_t n_ctx, int32_t n_se
 //   or < 25% of the largest discrete GPU, and skipping integrated GPUs beside discrete GPUs) whose combined usable
 //   memory fits `need_bytes`, up to all compatible devices.
 std::vector<int> q4_auto_select_devices(const std::vector<q4_dev_info> & probed, uint64_t need_bytes,
-                                        uint64_t vram_reserve);
+                                        uint64_t vram_reserve,
+                                        const std::vector<uint64_t> * vram_reserve_each = nullptr);
 
 // Streaming pages are allocated after expert staging, but must have first claim on pinned memory.
 struct q4_stream_pins {
@@ -179,7 +185,8 @@ struct q4_mem_split_multi {
 
 q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const std::vector<q4_dev_info> & dis,
                                      uint64_t vram_reserve, uint64_t ram_experts_opt,
-                                     const std::vector<q4_mem_need> & needs, const q4_mem_knobs & k, q4w_plan & plan);
+                                     const std::vector<q4_mem_need> & needs, const q4_mem_knobs & k, q4w_plan & plan,
+                                     const std::vector<uint64_t> * vram_reserve_each = nullptr);
 
 // The hot order of a profile file (q4w_options::hot); empty when path is empty. A profile is text: a first line
 // "q4-expert-profile <planned layers> <experts>", then "<layer> <expert> <count>" lines (any order; missing: 0). The

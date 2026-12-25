@@ -698,9 +698,10 @@ class Settings(unittest.TestCase):
         self.assertEqual(M.family({"exe": "C:/b/maya-hy4.exe", "args": ["--pack", "/p"]}), "hy4")   # (no installer)
         self.assertEqual(M.settings_of(cfg), {"context": 32768, "gpus": [0, 1], "env": {}, "ablate": False,
                                               "images": False, "draft": "none", "tp": "auto", "cpu_threads": 12,
-                                              "reserve_gb": 0.5, "prefill_chunk": 256, "kv": "auto"})
+                                              "reserve_gb": 0.5, "prefill_chunk": 256, "kv": "auto", "parallel": 1})
         self.assertEqual(M.choices(cfg), {"draft": ["none"], "images": False,
-                                          "ablate": {"available": False, "why": "not available for this model"}})
+                                          "kv": ["auto", "q8", "nvfp4", "rq4"],
+                                          "ablate": {"available": False, "why": "no refusal direction file for this model (its repo ships none yet)"}})
         self.assertEqual(M.quant_label(cfg, Path("maya-hy4-flash-maya-xs.json")), "Maya-XS")
         before = list(cfg["args"])
         self.assertEqual(M.apply(cfg, {})["args"], before)                      # (a save that changes nothing)
@@ -729,17 +730,46 @@ class Settings(unittest.TestCase):
         self.assertEqual([x for x in q8["args"] if x not in ("--kv", "q8")], before)
         self.assertEqual(M.apply(M.apply(q8, {"draft": "none"}), {})["args"], q8["args"])   # (drafting: rows kept)
         self.assertEqual(M.apply(q8, {"kv": "auto"})["args"], before)
+        for fmt in ("nvfp4", "rq4"):
+            c = M.apply(cfg, {"kv": fmt})
+            self.assertEqual((M.flag(c["args"], "--kv"), M.settings_of(c)["kv"]), (fmt, fmt))
+            self.assertEqual(M.apply(c, {"kv": "auto"})["args"], before)
         f16 = {**cfg, "args": before + ["--kv", "f16"]}
         self.assertEqual(M.flag(M.apply(f16, M.settings_of(f16))["args"], "--kv"), "f16")
         for bad in ("f16", "int8"):
-            with self.assertRaisesRegex(ValueError, "KV cache: auto or 8-bit"):
+            with self.assertRaisesRegex(ValueError, "KV cache: auto, 8-bit, NVFP4 or RQ4"):
                 M.apply(cfg, {"kv": bad})
+        # Answers at once (--parallel): read 1 where the config names none, written where it changes, 1-8
+        self.assertEqual(M.settings_of(cfg)["parallel"], 1)
+        self.assertNotIn("--parallel", M.apply(cfg, {"cpu_threads": 24})["args"])
+        par2 = M.apply(cfg, {"parallel": 2})
+        self.assertEqual((M.flag(par2["args"], "--parallel"), M.settings_of(par2)["parallel"]), ("2", 2))
+        self.assertEqual(M.apply(par2, {"parallel": 1})["args"].count("--parallel"), 1)  # (still written, as 1)
+        self.assertEqual(M.flag(M.apply(par2, {"parallel": 1})["args"], "--parallel"), "1")
+        for bad in (0, 9, "two"):
+            with self.assertRaisesRegex(ValueError, "Answers at once"):
+                M.apply(cfg, {"parallel": bad})
+        # (--parallel N refuses what the engine refuses with it: --tp above 1, --gpu-fetch, --snap-every,
+        #  --kv-spill, HY4_FETCH, HY4_KV_GROW)
+        for badcfg, why in (
+                ({**cfg, "args": cfg["args"] + ["--gpu-fetch", "gpu"]}, "--gpu-fetch"),
+                ({**cfg, "args": cfg["args"] + ["--snap-every", "512"]}, "--snap-every"),
+                ({**cfg, "args": cfg["args"] + ["--kv-spill", "on"]}, "--kv-spill"),
+                ({**cfg, "args": cfg["args"] + ["--tp", "2"]}, "--tp above 1"),
+                ({**cfg, "env": {"HY4_FETCH": "gpu"}}, "HY4_FETCH"),
+                ({**cfg, "env": {"HY4_KV_GROW": "1"}}, "HY4_KV_GROW")):
+            with self.assertRaises(ValueError, msg=why) as e:
+                M.apply(badcfg, {"parallel": 2})
+            self.assertIn("Answers at once: not with", str(e.exception))
+            self.assertIn(why, str(e.exception))
+        n1 = M.apply({**cfg, "args": cfg["args"] + ["--gpu-fetch", "gpu"]}, {"parallel": 1})
+        self.assertNotIn("--parallel", n1["args"])   # (1 is always fine: nothing written, as it was)
         # what the engine does not have yet: a plain no, nothing written
-        for key, value, why in (("parallel", 2, "one request at a time"), ("draft", "mtp", "this pack has no MTP block"),
-                                ("images", True, "this pack has no vision tower"), ("kv_cache", "fp8", "auto or 8-bit"),
+        for key, value, why in (("draft", "mtp", "this pack has no MTP block"),
+                                ("images", True, "this pack has no vision tower"), ("kv_cache", "fp8", "NVFP4 or RQ4"),
                                 ("kv_streaming", True, "KV streaming: .* by itself"),
                                 ("kv_resident", 8192, "KV streaming: .* by itself"),
-                                ("ablate", True, "Refusal ablation: not available for this model")):
+                                ("ablate", True, "Refusal ablation: no refusal direction")):
             with self.assertRaisesRegex(ValueError, why):
                 M.apply(cfg, {key: value})
         for key in ("mmap", "reserve_mib", "expert_cache", "dspark_conf", "cache_gb"):
@@ -1114,6 +1144,15 @@ class Settings(unittest.TestCase):
                                                     r"for them - the largest that fits is 8192"):
                 M.apply(f16, {"context": 16384})
             self.assertEqual((M.hy4_room(small)["contexts_q8"], M.hy4_room(f16)["contexts_q8"]), ([16384], []))
+            nv4 = dict(small, args=small["args"] + ["--kv", "nvfp4"])
+            self.assertEqual(M.hy4_room(nv4)["contexts"], [4096, 8192, 16384, 32768])
+            self.assertEqual(M.hy4_room(nv4)["contexts_q8"], [])
+            self.assertEqual(M.flag(M.apply(nv4, {"context": 32768})["args"], "--kv"), "nvfp4")
+            with self.assertRaisesRegex(ValueError, "largest that fits is 16384"):
+                M.apply(nv4, {"kv": "q8", "context": 32768})
+            nv4_32 = dict(nv4, args=[("32768" if a == "8192" else a) for a in nv4["args"]])
+            with self.assertRaisesRegex(ValueError, "largest that fits is 16384"):
+                M.apply(nv4_32, {"kv": "q8"})          # (same context, only the KV format grows)
             self.assertEqual(M.flag(M.apply(small, {"context": 8192})["args"], "--max-context"), "8192")
             self.assertEqual(M.flag(M.apply(small, {"context": 4096})["args"], "--max-context"), "4096")
             self.assertEqual(M.apply(small, M.settings_of(small)), small)
@@ -1275,6 +1314,37 @@ class Settings(unittest.TestCase):
         self.assertEqual(M.quant_label(cfg, Path("maya-cyber-frost.json")), "Q5_K_M")
         self.assertEqual(M.maya_quants.config_label(cfg), "Qwen-3.8-Flash-Next (CYBER-FROST) · Q5_K_M")
 
+    def test_vram_reserve_per_gpu_on_every_family(self):
+        """--reserve-gb on every engine that has it (qwen4moe, hy4, ling, minimax): one number for every GPU, or one per
+        GPU in order (8,0) - read back, written, cleared; the count checked against the GPUs picked."""
+        cfg_q4 = M.read(self.qwen4_cfg(extra=("--gpus", "0,1"), gpu=[0, 1]))
+        cfg_hy4 = M.read(hy4_cfg(self.d))
+        cfg_ling = M.read(self.ling_cfg())
+        cfg_mm3 = {**M.read(mm3_cfg(self.d)), "gpu": [0, 1]}
+        for name, cfg, shown in (("qwen4moe", cfg_q4, None), ("hy4", cfg_hy4, 0.5), ("ling", cfg_ling, None),
+                                 ("minimax", cfg_mm3, None)):
+            with self.subTest(name):
+                self.assertEqual(M.family(cfg), name)
+                self.assertEqual(M.settings_of(cfg)["reserve_gb"], shown)
+                one = M.apply(cfg, {"reserve_gb": 1.5})
+                self.assertEqual(M.flag(one["args"], "--reserve-gb"), "1.5")
+                self.assertEqual(M.settings_of(one)["reserve_gb"], 1.5)
+                split = M.apply(cfg, {"gpus": [0, 1], "reserve_gb": "8,0"})
+                self.assertEqual(M.flag(split["args"], "--reserve-gb"), "8,0")
+                self.assertEqual(M.settings_of(split)["reserve_gb"], "8,0")
+                self.assertEqual(M.settings_of(split)["gpus"], [0, 1])
+                self.assertNotIn("--reserve-gb", M.apply(split, {"reserve_gb": ""})["args"])
+                own = {**split, "args": M.set_flag(list(split["args"]), "--reserve-gb", "2, 4")}   # (typed by hand)
+                self.assertEqual(M.settings_of(own)["reserve_gb"], "2,4")
+                self.assertEqual(M.flag(M.apply(own, {"reserve_gb": "2,4"})["args"], "--reserve-gb"), "2,4")
+                single = M.apply(cfg, {"gpus": [0]})
+                with self.assertRaisesRegex(ValueError, "2 values for 1 GPU"):
+                    M.apply(single, {"reserve_gb": "8,0"})
+                for bad, why in (("8,x", "VRAM kept free"), ("100", "VRAM kept free"), ("8,0,0", "3 values for 2 GPU"),
+                                 (-1, "VRAM kept free"), (True, "VRAM kept free")):
+                    with self.assertRaisesRegex(ValueError, why, msg=str(bad)):
+                        M.apply(split, {"reserve_gb": bad})
+
 
 class PageValidity(unittest.TestCase):
     """The Models page's own check of a draft (serve/web/models.js badField), run with node where it is installed."""
@@ -1289,17 +1359,86 @@ class PageValidity(unittest.TestCase):
         src = (ROOT / "serve/web/models.js").read_text(encoding="utf-8")
         parts = [re.search(pat, src, re.S).group(0) for pat in (
             r"const NUMS = \[.*?\];", r"const DECS = \[.*?\];", r"const whole = [^\n]*;",
-            r"const decimal = [^\n]*;", r"function badField\(k, v\) \{.*?\n\}")]
+            r"const decimal = [^\n]*;", r"const reserveList = [^\n]*;", r"function badField\(k, v\) \{.*?\n\}")]
         script = "\n".join(parts) + """
 const r = {auto: badField("tp", "auto"), two: badField("tp", "2"), empty: badField("tp", ""), zero: badField("tp", 0),
   word: badField("tp", "fast"), ctxAuto: badField("context", "auto"), other: badField("prefill_chunk", "x"),
-  dec: badField("reserve_gb", "1.5"), decBad: badField("reserve_gb", "a")};
+  dec: badField("reserve_gb", "1.5"), decBad: badField("reserve_gb", "a"),
+  list: badField("reserve_gb", "8,0"), listOne: badField("reserve_gb", "8"), listBad: badField("reserve_gb", "8,x"),
+  listNeg: badField("reserve_gb", "-1,0")};
 console.log(JSON.stringify(r));"""
         out = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=60)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(json.loads(out.stdout), {"auto": False, "two": False, "empty": False, "zero": False,
                                                   "word": True, "ctxAuto": True, "other": True,
-                                                  "dec": False, "decBad": True})
+                                                  "dec": False, "decBad": True, "list": False, "listOne": False,
+                                                  "listBad": True, "listNeg": True})
+
+
+@unittest.skipUnless(__import__("shutil").which("node"), "Node.js is not installed")
+class Hy4PageFields(unittest.TestCase):
+    """The Models page offers Hy4's 4-bit KV rows and counts their 400-byte rows in the Context size line."""
+
+    @classmethod
+    def setUpClass(cls):
+        import shutil
+        import subprocess
+        script = r"""
+import fs from "node:fs";
+import path from "node:path";
+import {pathToFileURL} from "node:url";
+const noop = () => {};
+const el = new Proxy({}, {get: (t, k) => (k in t ? t[k] : k === "dataset" || k === "style" ? (t[k] = {})
+  : k === "classList" ? (t[k] = {add: noop, remove: noop, toggle: noop}) : noop)});
+globalThis.matchMedia = () => ({matches: false, addEventListener: noop, addListener: noop});
+globalThis.localStorage = {getItem: () => null, setItem: noop, removeItem: noop};
+globalThis.sessionStorage = globalThis.localStorage;
+globalThis.document = {documentElement: el, body: el, head: el, addEventListener: noop, querySelector: () => null,
+                       createElement: () => el};
+globalThis.window = globalThis; globalThis.addEventListener = noop;
+globalThis.location = {href: "http://x/", hash: "", search: "", pathname: "/"};
+const web = process.argv[2];
+fs.appendFileSync(path.join(web, "models.js"), "\nexport {fieldsOf};\n");
+const M = await import(pathToFileURL(path.join(web, "models.js")).href);
+const ser = (v) => v == null || typeof v === "boolean" ? null : Array.isArray(v) ? v.map(ser)
+  : typeof v === "function" ? "fn" : typeof v !== "object" ? v
+  : "type" in v && "props" in v ? {t: typeof v.type === "function" ? v.type.name : v.type,
+                                   p: Object.fromEntries(Object.entries(v.props || {}).map(([k, x]) => [k, ser(x)]))}
+  : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, ser(x)]));
+const s = {context: 131072, gpus: [0], env: {}, images: false, draft: "none", tp: "auto", reserve_gb: null,
+           prefill_chunk: null, cpu_threads: null, kv: "nvfp4"};
+const base = {file: "maya-hy4.json", running: false, backend: "cuda", family: "hy4", model: "Hy4-flash",
+              quant: "Maya-XS", settings: s, choices: {draft: ["none"], images: false,
+              kv: ["auto", "f16", "q8", "nvfp4", "rq4"]}, context_range: {min: 4096, max: 262144, tested: 262144}};
+M.MS.data = {gpus: [{index: 0, name: "GPU", vram_gb: 32}]};
+const out = {};
+for (const kv of ["q8", "nvfp4", "rq4"]) out[kv] = ser(M.fieldsOf(base, {...s, kv}));
+console.log(JSON.stringify(out));
+"""
+        with tempfile.TemporaryDirectory() as t:
+            web = Path(t) / "web"
+            shutil.copytree(ROOT / "serve" / "web", web)
+            (Path(t) / "t.mjs").write_text(script, encoding="utf-8")
+            r = subprocess.run(["node", str(Path(t) / "t.mjs"), str(web)], capture_output=True, encoding="utf-8",
+                               timeout=120)
+        if r.returncode != 0:
+            raise AssertionError(r.stderr[-2000:])
+        cls.got = json.loads(r.stdout.strip().splitlines()[-1])
+
+    @staticmethod
+    def rows_of(fields):
+        return {r["p"]["label"]: r["p"] for s in fields for r in s["rows"] if isinstance(r, dict)}
+
+    def test_kv_options_and_context_bytes(self):
+        row = self.rows_of(self.got["nvfp4"])["KV cache"]
+        ids = [o["id"] for o in row["children"]["p"]["options"]]
+        self.assertEqual(ids, ["auto", "q8", "nvfp4", "rq4"])
+        self.assertNotEqual(json.dumps(self.rows_of(self.got["nvfp4"])["Context size"]),
+                            json.dumps(self.rows_of(self.got["q8"])["Context size"]))
+        self.assertEqual(json.dumps(self.rows_of(self.got["nvfp4"])["Context size"]),
+                         json.dumps(self.rows_of(self.got["rq4"])["Context size"]))
+        self.assertIn("0.8 GB", json.dumps(self.rows_of(self.got["nvfp4"])["Context size"]))
+
 
 
 class Served(unittest.TestCase):
@@ -1938,6 +2077,53 @@ class Ablate(unittest.TestCase):
         self.assertTrue(M.settings_of(on)["ablate"])
         self.assertEqual(M.flag(on["args"], "--ablate-default"), "off")
         self.assertFalse(M.settings_of(M.apply(on, {"ablate": False}))["ablate"])
+
+    def test_hy4_ablate(self):
+        cfg = M.read(hy4_cfg(self.d))
+        self.assertIn("hy4", M.ABLATE_FAMILIES)
+        self.assertFalse(M.choices(cfg)["ablate"]["available"])
+        self.assertIn("no refusal direction", M.choices(cfg)["ablate"]["why"])
+        f = self.d / "Hy4.1-Flash-refusal-direction.gguf"
+        f.write_bytes(b"GGUF")
+        cfg["ablate"] = {"file": str(f), "model": "Hy4.1-Flash", "fitted_on": "Maya-XS"}
+        self.assertTrue(M.choices(cfg)["ablate"]["available"])
+        cfg["args"] = M.ablate_args(cfg, list(cfg["args"]))
+        self.assertEqual(M.flag(cfg["args"], "--ablate"), str(f))
+        self.assertEqual(M.flag(cfg["args"], "--ablate-default"), "off")
+        on = M.apply(cfg, {"ablate": True})
+        self.assertTrue(on["ablate"]["default"])
+        self.assertTrue(M.settings_of(on)["ablate"])
+        self.assertEqual(M.flag(on["args"], "--ablate-default"), "off")
+        self.assertFalse(M.settings_of(M.apply(on, {"ablate": False}))["ablate"])
+
+    def test_nemochonk_vram_reserve_per_gpu(self):
+        """--reserve-gb: one number for every GPU, or one per GPU in order (8,0) - read back and written."""
+        cfg = {
+            "exe": str(self.d / "maya-nemochonk"),
+            "backend": "cuda",
+            "gpu": [0, 1],
+            "args": ["--serve", "--backend", "cuda", "--model", str(self.d / "nc.gguf"), "--max-context", "32768",
+                     "--kv", "q8", "--gpus", "0,1", "--drafting", "off"],
+            "installer": {"family": "nemochonk", "nemochonk_quant": "maya-s", "mtp": "builtin", "drafting": "auto"},
+        }
+        self.assertIsNone(M.settings_of(cfg)["reserve_gb"])
+        one = M.apply(cfg, {"reserve_gb": 1.5})
+        self.assertEqual(M.flag(one["args"], "--reserve-gb"), "1.5")
+        self.assertEqual(M.settings_of(one)["reserve_gb"], 1.5)
+        split = M.apply(cfg, {"reserve_gb": "8,0"})
+        self.assertEqual(M.flag(split["args"], "--reserve-gb"), "8,0")
+        self.assertEqual(M.settings_of(split)["reserve_gb"], "8,0")
+        self.assertEqual(M.apply(split, M.settings_of(split))["args"], split["args"])
+        self.assertNotIn("--reserve-gb", M.apply(split, {"reserve_gb": ""})["args"])
+        own = {**cfg, "args": cfg["args"] + ["--reserve-gb", "8,0"]}     # (a config written by hand)
+        self.assertEqual(M.settings_of(own)["reserve_gb"], "8,0")
+        self.assertEqual(M.apply(own, M.settings_of(own))["args"], own["args"])
+        with self.assertRaisesRegex(ValueError, "2 values for 1 GPU"):
+            M.apply(M.apply(cfg, {"gpus": [0]}), {"reserve_gb": "8,0"})
+        for bad, why in (("8,x", "VRAM kept free"), ("100", "VRAM kept free"), ("8,0,0", "3 values for 2 GPU"),
+                         (-1, "VRAM kept free"), (True, "VRAM kept free")):
+            with self.assertRaisesRegex(ValueError, why, msg=str(bad)):
+                M.apply(cfg, {"reserve_gb": bad})
 
 
 if __name__ == "__main__":

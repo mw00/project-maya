@@ -96,7 +96,7 @@ def hy4_hot_seed(cfg: dict) -> Path | None:
     has no file of its own yet: its first start then places the experts as every start after it.  None: no such set."""
     name = hy4_hot_file(cfg).name
     stem = name[len("hy4-expert-hot-"):-len(".bin")]
-    size = re.match(r"(Hy4-Flash-Maya-[A-Za-z0-9]+)-", stem)
+    size = re.match(r"(Hy4(?:\.1)?-Flash-Maya-[A-Za-z0-9]+)-", stem)
     for s in dict.fromkeys([stem] + ([size.group(1)] if size else [])):
         p = HY4_HOT_SEEDS / f"hy4-expert-hot-{s}.bin"
         if p.is_file():

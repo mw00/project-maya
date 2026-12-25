@@ -10,6 +10,9 @@ Verifies on CPU and GPU (CUDA / HIP / SYCL) backends with --parallel 1:
      - Greedy continuations are bit-exact
   3) Coverage across KV modes (f16, q8, f32, auto across threshold), KV streaming ring-wrap,
      MTP drafting, and legacy MAYA_Q4_SLOT_* fallback env names.
+  4) --parallel 3 with the conversations set aside shared (MAYA_NC_SLOT_SHARE): agents with one system prompt do not
+     cut each other's conversation, read that prompt once, and more of them than slots come back without a re-read;
+     each answer is the one a plain re-read gives
 """
 from __future__ import annotations
 
@@ -19,6 +22,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -29,10 +33,10 @@ import make_tiny_gguf  # noqa: E402
 class ServeClient:
     def __init__(self, exe: str, gguf: pathlib.Path, backend: str, kv: str, drafting: str,
                  extra: list[str], env_add: dict[str, str], gpus: str | None = None,
-                 max_ctx: int = 192):
+                 max_ctx: int = 192, parallel: int = 1):
         cmd = [
             exe, "--serve", "--model", str(gguf), "--backend", backend, "--kv", kv,
-            "--max-context", str(max_ctx), "--parallel", "1",
+            "--max-context", str(max_ctx), "--parallel", str(parallel),
             "--drafting", drafting, "--spec-min-p", "0", "--prompt-cache", "8",
         ] + extra
         if backend != "cpu" and gpus is not None:
@@ -46,14 +50,26 @@ class ServeClient:
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, env=env,
         )
-        assert self.p.stdin is not None and self.p.stdout is not None
+        assert self.p.stdin is not None and self.p.stdout is not None and self.p.stderr is not None
+        # Drain stderr continuously so long multi-turn runs cannot block on Windows' 4 KiB pipe buffer.
+        self._stderr_chunks: list[str] = []
+        self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+        self._stderr_thread.start()
         while True:
             line = self.p.stdout.readline()
             if not line:
-                err = self.p.stderr.read() if self.p.stderr else ""
-                raise RuntimeError(f"maya-nemochonk exited before READY:\n{err}")
+                raise RuntimeError(f"maya-nemochonk exited before READY:\n{self._collect_stderr()}")
             if line.startswith("READY "):
                 break
+
+    def _drain_stderr(self) -> None:
+        assert self.p.stderr is not None
+        for chunk in iter(lambda: self.p.stderr.read(4096), ""):
+            self._stderr_chunks.append(chunk)
+
+    def _collect_stderr(self) -> str:
+        self._stderr_thread.join(timeout=5)
+        return "".join(self._stderr_chunks)
 
     def gen(self, ids: list[int], max_new: int = 6) -> tuple[list[int], int, float]:
         assert self.p.stdin is not None and self.p.stdout is not None
@@ -66,8 +82,7 @@ class ServeClient:
         while True:
             out = self.p.stdout.readline()
             if not out:
-                err = self.p.stderr.read() if self.p.stderr else ""
-                raise RuntimeError(f"maya-nemochonk EOF during GEN:\n{err}")
+                raise RuntimeError(f"maya-nemochonk EOF during GEN:\n{self._collect_stderr()}")
             if out.startswith("T "):
                 toks.append(int(out.split()[1]))
             elif out.startswith("ERR "):
@@ -80,13 +95,33 @@ class ServeClient:
         dt_ms = (time.perf_counter() - t0) * 1000.0
         return toks, reused, dt_ms
 
+    def gen_rid(self, rid: int, ids: list[int], max_new: int = 6, keys: str = "") -> tuple[list[int], int]:
+        assert self.p.stdin is not None and self.p.stdout is not None
+        self.p.stdin.write(f"GEN {max_new} rid={rid} temperature=0 no_stop=1 {keys}{','.join(map(str, ids))}\n")
+        self.p.stdin.flush()
+        toks: list[int] = []
+        while True:
+            out = self.p.stdout.readline()
+            if not out:
+                raise RuntimeError(f"maya-nemochonk EOF during GEN:\n{self._collect_stderr()}")
+            f = out.split()
+            if f[0] == "T" and int(f[1]) == rid:
+                toks.append(int(f[2]))
+            elif f[0] == "ERR":
+                raise RuntimeError(f"serve returned {out.strip()}")
+            elif f[0] == "DONE" and int(f[1]) == rid:
+                return toks, int(f[9])
+
     def quit_and_read_stderr(self) -> str:
         assert self.p.stdin is not None and self.p.stderr is not None
         if self.p.poll() is None:
-            self.p.stdin.write("QUIT\n")
-            self.p.stdin.flush()
+            try:
+                self.p.stdin.write("QUIT\n")
+                self.p.stdin.flush()
+            except OSError:
+                pass
             self.p.wait(timeout=30)
-        return self.p.stderr.read()
+        return self._collect_stderr()
 
 
 def run_case(exe: str, gguf: pathlib.Path, backend: str, label: str, kv: str, drafting: str,
@@ -186,11 +221,54 @@ def run_case(exe: str, gguf: pathlib.Path, backend: str, label: str, kv: str, dr
     )
 
 
+def run_shared(exe: str, gguf: pathlib.Path, backend: str, label: str, kv: str, extra: list[str],
+               gpus: str | None = None) -> None:
+    """Five agents with one 96-token system prompt on three slots, two turns each, against the same turns read cold."""
+    env = {"MAYA_NC_SLOT_KEEP": "1", "MAYA_NC_SLOT_CAP": "16", "MAYA_NC_SLOT_MIN": "32", "MAYA_NC_SLOT_FILE": "off",
+           "MAYA_NC_SLOT_POINTS": "3", "MAYA_Q4_SNAPSHOT_EVERY": "32"}
+    root = [1 + ((i * 5 + 3) % 29) for i in range(96)]
+    first = {a: root + [1 + ((i * (2 * a + 3) + 7 * a) % 29) for i in range(200 + 40 * a)] for a in range(5)}
+    keys = f"shared={len(root)} "
+    c = ServeClient(exe, gguf, backend, kv, "off", extra, env, gpus=gpus, max_ctx=1024, parallel=3)
+    n, turns = 0, []
+    try:
+        hist = {}
+        for a in range(5):
+            out, reused = c.gen_rid(n, first[a], keys=keys)
+            n += 1
+            want = 0 if a == 0 else len(root)
+            assert reused == want, f"[{label}] agent {a} turn 1 reused {reused}, not {want} (the system prompt)"
+            hist[a] = first[a] + out
+            turns.append((first[a], out))
+        for a in range(5):  # every one comes back: three slots, five conversations
+            ids = hist[a] + [3 + a, 9, 4]
+            out, reused = c.gen_rid(n, ids, keys=keys)
+            n += 1
+            assert reused == len(hist[a]) - 1, f"[{label}] agent {a} turn 2 reused {reused} of {len(hist[a]) - 1}"
+            turns.append((ids, out))
+        for ids, out in turns:
+            cold, reused = c.gen_rid(n, ids, keys="cold=1 " + keys)
+            n += 1
+            assert reused == 0 and cold == out, f"[{label}] a continued answer {out} is not the cold one {cold}"
+    except AssertionError:
+        print(c.quit_and_read_stderr(), file=sys.stderr)
+        raise
+    finally:
+        err = c.quit_and_read_stderr() if c.p.poll() is None else ""
+    assert "copied the first 96 tokens" in err and "took back a conversation" in err, f"[{label}]\n{err}"
+    print(f"[{label}] PASS: 5 agents on 3 slots, nothing read twice")
+
+
+def run_shared_cases(args, td: pathlib.Path, gguf: pathlib.Path, no_stream: list[str]) -> None:
+    run_shared(args.engine, gguf, args.backend, f"{args.backend}:shared-f16", "f16", no_stream, gpus=args.gpus)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--engine", required=True, help="Path to maya-nemochonk executable")
     ap.add_argument("--backend", default="cpu", choices=("cpu", "cuda", "hip", "sycl"))
     ap.add_argument("--gpus", default=None, help="Optional --gpus value for GPU backends")
+    ap.add_argument("--only", default="", help="Run only the shared-conversations cases: --only shared")
     args = ap.parse_args()
 
     with tempfile.TemporaryDirectory(prefix="nc_slot_keep_") as tmp:
@@ -199,6 +277,9 @@ def main() -> int:
         make_tiny_gguf.write_tiny_gguf(gguf, seed=0, mtp=True)
 
         no_stream = ["--kv-streaming", "off"] if args.backend != "cpu" else []
+        run_shared_cases(args, td, gguf, no_stream)
+        if args.only == "shared":
+            return 0
         run_case(args.engine, gguf, args.backend, f"{args.backend}:f16", "f16", "off",
                  no_stream, {}, td / "f16.ncslots", gpus=args.gpus)
         run_case(args.engine, gguf, args.backend, f"{args.backend}:f16-legacy-env", "f16", "off",

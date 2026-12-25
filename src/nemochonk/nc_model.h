@@ -169,11 +169,14 @@ class model {
     std::vector<layer_tensors> layers;  // n_layer trunk layers, plus MTP layer at [n_layer] when has_mtp()
 
     static std::unique_ptr<model> load(const std::string & path, const model_load_options & opt = {});
+    ~model();
 
     const gguf_model_file & file() const { return *file_; }
     gguf_model_file &       file() { return *file_; }
     const gguf_model_file * mtp_file() const { return mtp_file_.get(); }
     void                    release_file_mappings();
+    // release_file_mappings() with the munmap on a background thread (gguf_model_file::unmap_files_background)
+    void                    release_file_mappings_background(uint64_t piece, std::function<void()> done);
     bool                    has_file_mappings() const;
     bool                    has_mtp() const { return mtp_ok_; }
     const std::string &     mtp_note() const { return mtp_note_; }
@@ -184,6 +187,7 @@ class model {
     model() = default;
     std::unique_ptr<gguf_model_file> file_;
     std::unique_ptr<gguf_model_file> mtp_file_;
+    std::thread                      unmap_bg_thread_;
     std::vector<std::unique_ptr<gguf_tensor>> synth_tensors_;
     std::vector<std::vector<uint8_t>>         synth_bufs_;
     std::vector<std::string>         files_;

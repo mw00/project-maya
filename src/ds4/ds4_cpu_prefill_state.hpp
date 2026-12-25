@@ -6,6 +6,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -414,9 +415,9 @@ private:
 };
 
 // Registered-wait & abort wakeup state for cross-group hand-off and KV-source host-mapped flags
-// (hand_flag, hand_ack, src x_flag/x_flag1, src x_ack). Every worker registers its wait before
-// enqueuing the GPU stream wait; on any worker or host-reducer failure, abort_and_wake() rejects
-// further waits and wakes every registered flag word immediately while workers are still active.
+// (hand_flag, hand_ack, src x_flag/x_flag1, src x_ack). Before enqueuing a stream wait, either
+// observe its completion on the host (when host_timeout > 0) or register it for abort_and_wake()
+// to release on failure.
 struct ChunkSignalSync {
     struct Entry {
         unsigned* flags = nullptr;
@@ -426,10 +427,45 @@ struct ChunkSignalSync {
     };
 
     std::atomic<bool> aborted{false};
+    std::atomic<bool> timed_out{false};
     mutable std::mutex mu;
     std::vector<Entry> entries;
 
     bool register_wait(unsigned* flags, int n, int stride, unsigned seq) {
+        // Do not hold mu while waiting: a peer worker or coordinator can need it to abort the run.
+        // The stream wait still follows for GPU memory ordering, but it never waits ahead of an
+        // unsubmitted upstream signal.
+        if (host_timeout.count() > 0 && flags != nullptr && n > 0) {
+            bool have_deadline = false;
+            std::chrono::steady_clock::time_point deadline{};
+            for (int i = 0; i < n; ++i) {
+                const unsigned* p = flags + (size_t) i * (size_t) stride;
+                int spins = 0;
+                while ((int) (ds4_flag_load_acquire(p) - seq) < 0) {
+                    if (is_aborted()) return false;
+                    if (!have_deadline) {
+                        deadline = std::chrono::steady_clock::now() + host_timeout;
+                        have_deadline = true;
+                    }
+                    if (++spins > 200) {
+                        if (std::chrono::steady_clock::now() >= deadline) {
+                            const unsigned cur = ds4_flag_load_acquire(p);
+                            if ((int) (cur - seq) >= 0) break;
+                            timed_out.store(true, std::memory_order_release);
+                            std::fprintf(stderr,
+                                         "ds4: chunk hand-off timed out after %lld ms at %u waiting for %u\n",
+                                         (long long) host_timeout.count(), cur, seq);
+                            abort_and_wake();
+                            return false;
+                        }
+                        std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    } else {
+                        ds4_state_relax();
+                    }
+                }
+            }
+            return !is_aborted();
+        }
         std::lock_guard<std::mutex> lk(mu);
         if (aborted.load(std::memory_order_acquire)) return false;
         if (flags == nullptr || n <= 0) return true;
@@ -444,6 +480,8 @@ struct ChunkSignalSync {
     }
 
     bool is_aborted() const { return aborted.load(std::memory_order_acquire); }
+    bool is_timed_out() const { return timed_out.load(std::memory_order_acquire); }
+    const char* abort_reason() const { return is_timed_out() ? "chunk hand-off timed out" : "chunk run aborted"; }
 
     void abort_and_wake() {
         std::lock_guard<std::mutex> lk(mu);
@@ -457,13 +495,17 @@ struct ChunkSignalSync {
         wake_locked();
     }
 
-    void reset_run() {
+    void reset_run(std::chrono::milliseconds wait_on_host = {}) {
         std::lock_guard<std::mutex> lk(mu);
+        host_timeout = wait_on_host;
         aborted.store(false, std::memory_order_release);
+        timed_out.store(false, std::memory_order_release);
         entries.clear();
     }
 
 private:
+    std::chrono::milliseconds host_timeout{};   // set before worker submission, immutable during the run
+
     void wake_locked() const {
         for (const Entry& e : entries) {
             if (e.flags == nullptr) continue;

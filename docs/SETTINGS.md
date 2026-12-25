@@ -687,7 +687,7 @@ with `"loop_guard": false` (or `true`) beside its sampling fields (Chat Completi
 ## Several requests at once
 
 This is a setting of **GLM-5.3-Flash**, **DeepSeek-V4.1-Flash** ([DeepSeek's below](#deepseek-v41-flash-several-requests-at-once)),
-**MiniMax-M3.1-Flash** and **Inkling 2 Mini** (not of Hy4-Flash or Inkling 2 Small, which answer one request at a time). A saved conversation slot reuses earlier state; it does not decode requests at the same time.
+**MiniMax-M3.1-Flash**, **Inkling 2 Mini** and **Hy4-Flash** (not of Inkling 2 Small, which answers one request at a time). A saved conversation slot reuses earlier state; it does not decode requests at the same time.
 
 **Inkling 2 Mini:** `maya-ik2 --parallel N` (the setup and `./maya.sh --parallel 4` write it into the config) runs
 where every expert stays in VRAM on one GPU: the context is shared out between the N conversations (at least 4,096
@@ -703,11 +703,24 @@ split. The cache takes about 61 KB a position with INT8, so N conversations of a
 VRAM: the setup recommends the context at which they take a third of the GPUs' memory (4 conversations: 128K on three
 32 GB cards), and the engine shortens a context that does not fit beside the model, with a NOTE.
 
+**Hy4-Flash:** `maya-hy4 --parallel N` (the dashboard's Models page: Answers at once; the setup and
+`./maya.sh --parallel N` write it into the config) runs N conversations in one engine over the same decode loop.
+Each conversation keeps its own caches (N contexts of KV rows, indexer pools and state rings planned at the start,
+which leaves the routed experts less VRAM) and its own answer state; the scheduler decodes one step of each
+conversation in turn. N=1 is the original engine (the same output bytes). With N above 1: `--tp` is not used (auto
+takes the layer split; `--tp` above 1 is refused), `--gpu-fetch`, `--snap-every`, `--kv-spill` (`on`, or `auto` where
+the start would enable spill) and `HY4_KV_GROW` are refused (the Models page refuses to save them with N above 1),
+the prompt pipeline (`HY4_PP`) is off and a prompt keeps no session aside (`MAYA_HY4_SLOT_KEEP` is off, with a
+NOTE); the helper split with its host-backed helper (`HY4_SPLIT_HELPER=1`, `HY4_HS_HOST=1`, the static prompt
+stage; `HY4_HS_*`), the DFly2 drafter, the prompt's copy drafts (`--lookup`), KV streaming and the vision tower
+work per conversation.
+
 `--parallel N` (1-8, default 1). `./maya.sh --parallel 4` (Windows:
 `START-MAYA.bat --parallel 4`) keeps it in the config's `"args"` (the dashboard's Models page: Answers at once). Maya
 then answers up to N requests at the same time, and the ones after them wait their turn. The dashboard shows how many
 answers are being written, and `/v1/status` reports N as its concurrency.
-- **One GPU:** a token of each request goes through the model together. Every dense weight (the attention
+- **One GPU:** a token of each request goes through the model together (GLM, DeepSeek, MiniMax and Qwen4; Hy4-Flash
+  decodes each conversation a step in turn, its paragraph above). Every dense weight (the attention
   projections, the shared experts, the dense FFN layers and the output head) is read once for all of them, while the
   attention and the routed experts run per request. Each request gets exactly the tokens it would get alone (greedy,
   CPU lane off: checked with 2 and 4 at once). Real chat questions on a V100 32 GB that streams most of Maya-S's
@@ -2856,7 +2869,9 @@ AMD (every size).
 caches and propose up to 5 tokens in one pass, checked by the model like the block's (the same tokens). It takes
 about as much VRAM as its file (no prompt work of its own), so the setup takes it where the block does not fit -
 12 and 16 GB cards, and 8 GB cards where it still fits (a short context) - on one GPU (`--dfly2`; tensor parallel, or a layer split that
-puts its layers away from the head: the model runs without drafts and says why). Where both fit, both go into the pack
+puts its layers away from the head: the model runs without drafts and says why). KV streaming
+(`--kv-streaming on --kv-resident N`, also with `--parallel N`) is supported: the ext layers gather their picked rows
+from the resident ring and the pinned host; KV spill still runs without drafts. Where both fit, both go into the pack
 and the faster of the two on this PC drafts: a short speed calibration measures them once (two loads, about 500
 tokens each - at the first start that is not unattended, or `--speed-calibration`, or `--drafting measure` at the
 setup) and keeps the faster; until it runs, the size's default (HY4_DRAFT_RULE in maya.py: the faster one where it was
@@ -2886,8 +2901,7 @@ together: the engine also says how much less free on every card at once its choi
 is kept for that set of cards (a start on one of them alone is measured on its own). Linux and AMD cards are counted
 as before.
 
-**Not available for Hy4-Flash yet** (the dashboard offers no switch for them): `--parallel` (one request at a time
-for now); Mac, and AMD on Windows.
+**Not available for Hy4-Flash yet**: Mac, and AMD on Windows.
 
 The rest of this section describes the engine itself, as contributed, and what it does with a GGUF set that carries
 the model's MTP block (Tencent's own Q4_K_M from [AngelSlim](https://huggingface.co/AngelSlim/Hy4-flash-GGUF),
@@ -2958,15 +2972,21 @@ With an expert profile (`--profile`) each layer keeps its most routed experts in
 parallel. The sliding-window layers keep a ring of their 512 positions and 16K more. `--kv q8` keeps them in 8 bits
 instead: the latent's 512 values as int8 in blocks of 32 with an F16 scale and the rotated 64 in F16 (672 bytes a row
 against 1152), the indexer's per-position rows and pooled keys in F16 (the reference's own cache type) - about 9.6 KB
-a token, the sliding-window rings too. `--kv auto`, the default, takes F16 wherever the context fits in VRAM with it
+a token, the sliding-window rings too. `--kv nvfp4` and `--kv rq4` keep the 512 latent values in 4-bit rows (400 bytes a
+row, H256-rotated, the rotated 64 still F16, the indexer's rows F32) - about 6.7 KB a token; they are lossy and strictly
+opt-in (the default `--kv auto` never chooses them, and 4-bit answers/wording can differ from F16/q8, not only in the
+last bits). `HY4_ATTN_4BIT_FAST=1` turns on the 4-bit warp-register dequantization and Q/O H256 basis-shift paths; the
+default is the legacy block-per-row path. `HY4_ATTN_FLASH=1` with `HY4_ATTN_4BIT_FAST=1` (or `HY4_ATTN_FLASH_4BIT=1`)
+enables 4-bit prompt flash; `HY4_ATTN_TC=1` keeps the 4-bit token path on the legacy TC kernel. `--kv auto`, the
+default, takes F16 wherever the context fits in VRAM with it
 and the 8-bit rows where it fits only with them (an INFO line says so) - on one GPU, on the layer split and on tensor
 parallel alike: on eight 16 GB members 256K fits only so, on an 8 GB card 16K and 32K. Pictures take no part in
 it: their room is lent by the prompt buffers (see "Pictures" below), so the rows are those of a start without
 pictures. (Only where a hand-set tiny `--chunk` leaves buffers smaller than a picture's room does the engine add
 what is missing, and then pictures go before the rows' precision: F16 rows and the largest picture; 8-bit rows and
 it; F16, then 8-bit rows and a smaller picture.) A start that fits with F16 rows is never
-changed; `--kv f16` and `--kv q8` force one. The setup's fit and the Models page count on the same choice and do not
-name it: it is the engine's, said in its log. The prompt path
+changed; `--kv f16`, `--kv q8`, `--kv nvfp4` and `--kv rq4` force one. The setup's fit and the Models page count on the
+same choices (auto's F16/8-bit rows and the explicit formats); the engine's log says what it chose. The prompt path
 dequantizes the rows a layer's chunk reads into an F16 scratch once; the token path's attention reads the 8-bit rows
 directly. Their KL divergence against the reference, F16 rows / 8-bit rows: 0.143 / 0.140 (512-token chunks), 0.200 /
 0.193 (2048), 0.239 / 0.256 (4096) - the model moves about this much with any small change of its arithmetic (F32
@@ -3062,7 +3082,8 @@ off` loads no tower; `--vision on` asks for it by name and stops with an error w
 but a token's attention reads only the 2,048 positions its indexer picks. `--kv-streaming auto` (the default) keeps
 the newest 32,768 positions' rows in VRAM and every position's row in pinned RAM where the context does not fit in
 VRAM otherwise; with `HY4_KV_MORE=1` (opt-in) also where it fits but not every routed expert does and the freed VRAM
-gives every layer more experts (not where the DFly2 drafter is planned: it reads the rows in VRAM only). Nothing is read from RAM until a
+gives every layer more experts (DFly2 drafts can run here too: its ext layers gather the picked rows from the streamed
+ring and pinned host; KV spill still turns the drafter off). Nothing is read from RAM until a
 conversation passes the 32,768 positions, and the rows read are the same bits, so the answers are the ones of the
 same placement without streaming. `--kv-streaming off` keeps every row in VRAM, `on` streams wherever the context is
 larger than `--kv-resident N` (default 32768). Where the RAM does not hold every position's row either,
@@ -3084,8 +3105,9 @@ is kept only while the conversation still starts with its tokens (checked by a h
 start says the size (`INFO restore points: every 2048 positions, 10.3 MB each in pinned host memory (1.32 GB at the full
 context)` with `--kv q8` at 262,144 tokens). The rows put back are the bits the read wrote; the positions after the point
 are read as a continuation is, so where a prompt's kernels depend on the chunk's shape (the indexer's tensor-core scores,
-`HY4_IX_GEMM`) a word can differ from a read from 0, as it can after any reuse. With tensor parallel, the DFly2 drafter
-or KV streaming the start keeps none and says so.
+`HY4_IX_GEMM`) a word can differ from a read from 0, as it can after any reuse. With tensor parallel, the DFly2
+drafter or the start's restore points are kept out and the start says so; KV streaming also keeps restore points
+out, but no longer turns the DFly2 drafter off.
 
 Engine options, in the config's `"args"`:
 
@@ -3111,7 +3133,7 @@ Engine options, in the config's `"args"`:
 | `--draft-sure` | 0.8 | with `--draft-more`: the block's probability each draft of the step needs before one more is drafted |
 | `--draft-streak` | 1 | with `--draft-more`: the steps in a row with all their drafts kept that an added draft needs (`0`: none) |
 | `--eos` | the GGUF's | the token ids that end an answer |
-| `--kv` | `auto` | the latent cache's rows: `f16`, `q8` (8 bits: 58% of the VRAM a position), or `auto` - F16 where the context fits in VRAM with it, the 8-bit rows where it fits only with them (any layout: one GPU, the layer split, tensor parallel) |
+| `--kv` | `auto` | the latent cache's rows: `f16`, `q8` (8 bits: 58% of the VRAM a position), `nvfp4` or `rq4` (4-bit latent rows: 400 B a row, H256-rotated, the rotated k_pe part F16, the indexer's rows F32; strictly opt-in and never chosen by `auto`), or `auto` - F16 where the context fits in VRAM with it, the 8-bit rows where it fits only with them (any layout: one GPU, the layer split, tensor parallel). 4-bit latent rows are lossy: answers and wording can differ from F16/q8 |
 | `--snap-every` | 0 (off) | restore points every N positions (a multiple of 4, at least 512): a prompt that leaves the conversation where the rings no longer reach is read from the latest one before it instead of from 0 (above) |
 | `--vision` | on when the pack has the tower | `off`: text only, and no room kept for pictures on the main GPU; `on`: an error when the pack has no tower |
 | `--images` | - | with `--ids`: a pictures file (the server's GENI file, `MMI1`) for the prompt's image spans |
@@ -3148,10 +3170,19 @@ A request's `spec` (0 / 1) turns the drafts off or on for it.
 | `HY4_LAST_ALONE` | on | `--serve`: a prompt's last token is read alone on the token path after the rest, as a repeat of the request (its prompt in the caches) reads it - the first answer and every repeat begin from the same row (one extra step a new prompt), on every layout. `0`: off |
 | `HY4_PP` | off | a layer split over exactly two GPUs (the first GPU's layers a prefix of the trunk, the head and the MTP block on it): `1` reads a prompt of two chunks or more as a two-stage pipeline - one host thread queues GPU 0's layers (and the head) of chunk k while a second queues GPU 1's layers of chunk k-1, so GPU 0 reads the next chunk while GPU 1 reads the current one. Every kernel reads the inputs it reads in the serial loop and each GPU's stream keeps its work in the serial loop's order, so the tokens are the same bit for bit (checked at the deterministic settings with `HY4_LOGIT_HASH`, or `--kld`/`--kld-save` + `cmp`). It runs only when: not tensor parallel, exactly two GPUs total, no vision tower loaded, no KV spill, no picture, both GPU-to-GPU directions chose a tested peer/driver copy (not host staging - PP has no host-staged hand-off), the prompt route's rates are known (not being measured), the 4-bit lane copies are settled (`HY4_Q4X=0` to allow it at once) and the extra buffers fit. One `INFO PP: on (...)` / `INFO PP: off (<reason>)` line at the load says which; a pipelined forward prints `PP: forward n=<n> chunks=<N> pipelined, <ms> ms`. It adds about 192 MB of VRAM on the head GPU (`hx`, one chunk's trunk output) plus stage-1 pinned host buffers. `HY4_NO_WARMUP=1` returns before PP is set up, so PP stays off with **no** `INFO PP:` line (use the warm-up on). Unset: serial behaviour retained (only `sh[0]` allocated/used) |
 | `HY4_PP_KEEP_MB` | 256 | `HY4_PP=1`: the VRAM headroom (MB) kept free on the head GPU **beyond** `hx` - PP needs `free >= hx (~192 MB) + this`, else it stays off with the figures in its INFO line. Lowering it reduces the headroom asked for; it does not shrink `hx` |
+| `HY4_LEND` | off (`1`: on) | a PC whose GPU holds only some of a layer's routed experts: between prompts a GPU's prompt buffers (the one block a prompt chunk works in, about 1.2 GB per 1,024 tokens of `--chunk`) sit idle but for a token window's few. With `1` the rest of that block holds more of the GPU's layers' routed experts - the most used ones the CPU lane would run (by `HY4_HOT`'s scores, else the profile's counts) - so a token runs them on the GPU. A prompt of more than a token window (16 tokens) first takes them all out of use and frees the room its chunk needs (a short prompt frees only the least used few); after it the kept ones come back and the freed room is filled again from the model's file, by background threads during the answer (`HY4_LEND_THREADS`) and the rest at the request's end. The experts the GPU runs change only between requests, as with `HY4_HOT`: an answer runs on one placement. The start says `INFO lend: CUDA<n> lends <x> GB (<k> experts)`, or `INFO lend: off (<reason>)` where it does not lend: with the GPU fetch (`HY4_FETCH`, which owns the slots), tensor parallel, helper split (`HY4_SPLIT_HELPER` / `HY4_HS_HOST`), `--parallel N` (`N > 1`), the DFly2 drafter, `HY4_KV_GROW` (it renumbers the experts' slots between answers, which would leave the lent ones pointing at the wrong slots), the MTP block loaded (unless `HY4_LEND_MTP=1`), `--chunk` at the token window, or every expert in VRAM. It works beside `HY4_HOT` (a lent expert counts as one in VRAM; no expert is held twice), `HY4_PSTREAM`, `HY4_PP`, 4-bit KV (`--kv nvfp4`/`rq4`), streamed KV, and pictures (a picture frees the room it needs first). An expert that moves between the VRAM and the CPU lane changes the answers' last bits, so answers can differ from those with it off (as with `HY4_HOT`); unset or `0`: nothing is made and nothing changes |
+| `HY4_LEND_MTP` | off | with `HY4_LEND=1` and the MTP block loaded: `1` lends beside it - the block's passes between prompts go in pieces of the token window's 16 rows, the room its buffers have then. Unset, the MTP block keeps lending off (its INFO line names this switch) |
+| `HY4_LEND_NOSTAGE` | 512 | `HY4_LEND=1`: a prompt of up to this many tokens (and under a full `--chunk`) is read without the staging slots - its experts outside VRAM run on the CPU lane, none streamed - so a short turn frees little more than the token window's buffers. A chunk `HY4_PSTREAM` streams keeps the slots whatever its size |
+| `HY4_LEND_THREADS` | 2 | `HY4_LEND=1`: the background threads a GPU that copy the freed room's experts back from the model's file during the answer |
+| `HY4_LEND_ASYNC` | on | `HY4_LEND=1`: `0` copies the freed room's experts back before the prompt's call returns, so its answer runs on them (a longer wait for the first token); on: in the background during the answer, the rest at the request's end, and the next request runs on them |
+| `HY4_LEND_LOG` | off | `HY4_LEND=1`: `1` logs the records at the start, and each prompt's and each picture's carve (what it kept and freed), each refill and when it was published |
+| `MAYA_HY4_LEND_FAULT` | off | a test knob for `HY4_LEND`: `once` makes the first copy a background copier thread issues fail, once a run (its expert is copied again in line between requests, as after any failed copy); `always` makes every refill copy after the load's first fill fail, the background ones and the in-line ones. A copy that fails in line (between requests, or at a prompt's end with `HY4_LEND_ASYNC=0`), or background copies that fail three requests in a row, turn lending off for the rest of the run: one line on stderr, the lent experts back on the CPU lane, the prompt buffers as without `HY4_LEND`. So with `HY4_LEND_ASYNC=0` (no copier threads) `once` never fires, and the first failed copy - `always`'s first - turns lending off |
 | `HY4_DRAFT_FILE`, `HY4_DRAFT_MEASURE` | the data folder's `hy4-drafting.txt`; off | `--drafting auto` / `on`: where the drafting measured once on this PC is remembered (the server's data folder; the engine alone: beside `HY4_Q4X_FILE` or `--profile`, else not measured - the MTP block drafts); `HY4_DRAFT_MEASURE=1` measures again (`maya --speed-calibration` drops the file). `HY4_DRAFT_TOKENS` (192), `HY4_DRAFT_ROUNDS` (3), `HY4_DRAFT_PROMPT` (512), `HY4_DRAFT_TIE` (0.02): the timed decode, its prompts, their length, the tie |
 | `HY4_FETCH` (`--gpu-fetch`) | off | decode: the routed experts VRAM does not hold copied into pinned RAM, and the GPU fetches the ones a token routes to it itself. `gpu`: all of them on the GPU; `mix:K`: each token's first K others a layer on the GPU, the rest on the CPU lane; `lane`: the CPU lane alone (no copy); `auto`: the three timed once at the first start on the same tokens and the fastest kept (the lane unless another is 3% faster), remembered per PC (`HY4_FETCH_FILE`; `HY4_FETCH_MEASURE=1` or `--speed-calibration` measures again); a lane verdict gives the copies back at once. `HY4_FETCH_GB`: the most RAM the copies take |
 | `HY4_LANE_RESERVE`, `HY4_LANE_RESERVE_CORES` | auto | the CPU lane of the size the engine picks (12 cores or more): a few cores (min(4, cores / 8)) left out of its threads only while other programs keep the PC busy (measured, with hysteresis), so a busy PC's lane does not wait for a core it shares; `1`: always left out; `0`: never; `_CORES`: how many |
 | `HY4_ATTN_WMMA`, `HY4_IX_WMMA` | on for RDNA 3 / 3.5 (gfx11) | AMD, prompts past 8,192 positions: the indexed layers' attention over the picked keys (`ATTN`) and the indexer's scores (`IX`) on the matrix cores (WMMA). `0`: the earlier kernels; `HY4_ATTN_WMMA=1`: RDNA 4 (gfx12) too |
+| `HY4_RDNA_FUSED`, `HY4_FUSED_MIN_T` | off; `256` | AMD RDNA 3 / 3.5 / 4 (HIP builds only): `HY4_RDNA_FUSED=1` runs prompt routed expert sets of at least `HY4_FUSED_MIN_T` tokens (default 256) on the fused int8 matrix-core kernels (`1536 x 1536` shape, supported IQ/Q2 formats). Activations are rounded to int8 per 32 values, so answers can differ slightly in the last bits; unset or `0` keeps the default path |
+| `HY4_ATTN_WIN_WMMA`, `HY4_ATTN_WIN_F16`, `HY4_ATTN_WMMA_G` | off; off; auto | AMD RDNA 3 / 3.5 / 4 (HIP builds, F16 or Q8 KV only): `HY4_ATTN_WIN_WMMA=1` runs a prompt chunk's sliding-window attention in one WMMA launch instead of sub-batched GEMMs. `HY4_ATTN_WIN_F16=1` uses single F16 queries and probabilities (halves WMMA products, may change last bits). `HY4_ATTN_WMMA_G=1` or `4` overrides the groups of 16 heads per block (4 stages window tiles once across all 64 heads). Falls back cleanly on 4-bit KV (`nvfp4`/`rq4`) and non-RDNA GPUs |
 | `HY4_IX_GEMM`, `HY4_IX_GEMM_FROM` | `16` on NVIDIA, `0` on AMD; from 8,192 positions | prompts: the indexer's scores past the given position count as FP16 (`16`) or F32 (`32`) products on the tensor cores instead of the token kernel; `0`: the token kernel as in v1.1.68. The picks are the same except where two scores at the threshold are a rounding apart |
 | `HY4_SPARSE`, `HY4_SPARSE_SUB`, `HY4_SPARSE_FRAC` | on where the tensor-core span is tried (NVIDIA), `0` on AMD | prompts: the indexed layers' attention past the dense span gathers the rows the neighbouring tokens pick once and runs the dense products over those rows alone (each token's own picks kept by a mask); `0`: the gathering kernel as before. `_SUB`: the tokens a gathered piece; `_FRAC`: the share (percent, 75) of the dense span's rows under which the gathered rows are taken inside the span (`0`: the span's own dense path there) |
 | `HY4_IX_SPLIT`, `HY4_IX_SPLIT_FROM` | on with tensor parallel on NVIDIA; from 8,192 positions | tensor parallel, prompts: each GPU scores and picks its share of a chunk's sub-batches and the cards swap the picks (16-bit pool numbers through the host's memory) instead of every GPU doing all of it; `0`: as before |
@@ -3159,6 +3190,8 @@ A request's `spec` (0 / 1) turns the drafts off or on for it.
 | `HY4_EG_RANDOM` | on (Linux) | the Engram table's mapping is marked random access, so a lookup's page fault reads only its own page instead of the kernel's read-around (which pushed the CPU lane's experts out of RAM). The same rows, the same tokens. `0`: the kernel's default |
 | `HY4_EG_WILLNEED` | on (Linux) | the Engram rows a token window or a prompt chunk will read have their pages asked for first, all at once, so a cold table is read side by side instead of one page after another. The same rows, the same tokens. `0`: as before |
 | `HY4_ATTN_TC`, `HY4_ATTN_FLASH`, `HY4_SOFTMAX_WARP`, `HY4_ATTN_PAD8` | off | NVIDIA Volta and newer: the attention on the tensor cores - a token window's (`HY4_ATTN_TC`), a prompt's in one pass (`HY4_ATTN_FLASH`), a warp a row softmax (`HY4_SOFTMAX_WARP`) and the keys padded to a multiple of 8 (`HY4_ATTN_PAD8`). Faster prompts and decode on a V100; the answers can differ in the last bits. `1`: on |
+| `HY4_ATTN_4BIT_FAST` | off | 4-bit latent cache (`--kv nvfp4` / `rq4`) fast paths: warp-register dequantization and Q/O H256 basis shift for the token/prompt attention and `kv_deq`. `1`: on; off keeps the legacy block-per-row 4-bit path (F16/q8 unaffected) |
+| `HY4_ATTN_FLASH_4BIT` | off | 4-bit prompt flash override (`--kv nvfp4` / `rq4` with `HY4_ATTN_FLASH=1`): when unset it follows `HY4_ATTN_4BIT_FAST`; `0` disables 4-bit flash only (4-bit fast token paths stay on). 4-bit flash is always the fast path; `attn_tc_kernel` 4-bit remains legacy |
 | `HY4_KV_GROW` | off (`1`: on) | one GPU, the latent cache in VRAM (no KV streaming, no tensor parallel): between answers the cache's room past the conversation (and 16,384 more positions) holds the layer's most routed experts of the CPU lane; a window that would write a row inside that room first gives the slots back (no copies), so the cache still holds every position. The experts in VRAM change between answers only, but an expert that moves between the VRAM and the CPU lane changes the answers' last bits, so answers can differ from those with it off |
 | `HY4_STREAM_PIPE` | off (`1`: on) | prompts with experts streamed from the model's file (where `HY4_PSTREAM` is not taken: two GPUs, RAM short, `HY4_FETCH`): the streamed experts go in two halves in flight, so the copy from RAM, the bus and the GPU's sets overlap. The answers can differ in the last bits from one pass at a time. `0`: off, one pass at a time |
 | `HY4_FAT_ROWS` | 0 (off) | prompts: an expert routed to at least this many rows of a chunk runs as cuBLAS FP16 GEMMs (e.g. `256`). The answers can differ in the last bits. `HY4_ATTN_SUB=N` (off by default) reads a prompt's attention in sub-chunks of N rows, with the layer's dense matrices decoded to F16 once for its sub-chunks (`HY4_WCACHE=0`: decoded a GEMM at a time) |
@@ -3214,6 +3247,8 @@ A request's `spec` (0 / 1) turns the drafts off or on for it.
 | `HY4_TP_SKIP_SUM`, `HY4_TP_SKIP_COPY` | off | debugging only (the answers are no longer the model's): the host's sums, or the copies, left out - what each costs |
 | `HY4_ENGRAM_EPS` | 1.1920929e-07 | the Engram norms' eps (the graph's norms have none set: FP32's machine epsilon; `0.0078125` is BF16's, what the release takes when it runs in BF16). The pack's `--engram-eps` sets it for a model |
 | `HY4_ENGRAM_SCALES` | on when the set has them | `0`: the Engram table's row scales (`*.engram-scales.bf16` beside a table of per-row scaled codes) are not applied |
+| `HY4_ENGRAM_ODIRECT` | off (Linux only) | `1`: read missed Engram table rows and row scales through `O_DIRECT` unbuffered I/O on Linux (falls back to `mmap` if refused by the filesystem; ignored when `--pin-engram` or `HY4_EG_POPULATE=1` is active) to keep the OS page cache at zero growth on tight-RAM rigs |
+| `HY4_ENGRAM_LRU_MB` | `64` (`0` when pinned/populated) | bounded user-space 8-way set-associative exact LRU cache in MiB for recently looked-up Engram rows and their BF16 scales (capped at `4096` MiB); `0` disables the cache and allocates zero bytes |
 | `HY4_EG_POPULATE` | off | `1`: the Engram table's pages are mapped into the engine in the background after the load, on Linux and Windows (the whole table goes through the page cache; the load's `INFO Engram:` line says so); off, the table stays on the disk and each looked-up page is read at its first use |
 | `HY4_DRAFT_HEAD` | `q4k` | `q8`: the drafts' head in Q8_0 |
 | `HY4_GEMV_OLD`, `HY4_GROUP_SERIAL`, `HY4_TOP1_ONE`, `HY4_HC_ONE`, `HY4_ROUTER_WARP`, `HY4_TP_SUM_EACH`, `HY4_TP_HAND0`, `HY4_TP_HAND_INLINE`, `HY4_MTP_EAGER`, `HY4_EG_SERIAL`, `HY4_ATTN_OLD`, `HY4_HC_ROWS` | off | A/B switches: the earlier kernels and paths these replaced (the same results, slower) |
@@ -3223,9 +3258,31 @@ A request's `spec` (0 / 1) turns the drafts off or on for it.
 | `HY4_INJECT`, `HY4_INJECT_FROM`, `HY4_SAVE` | off | debugging: a layer's inputs taken from a reference dump to compare one layer at a time |
 | `HY4_VISION_FP16` | on on HIP `gfx906`/`gfx10`, else off | `1`: run `maya-hy4` vision tower GEMMs in IEEE FP16 (`CUDA_R_16F` with NaN-preserving `[-65504, 65504]` clamp and GPU-side BF16->FP16 stage conversion) where hardware BF16 BLAS is unavailable; `0`: keep BF16 (`CUDA_R_16BF`) |
 
+### Hy4-Flash: host-backed helper split (`HY4_SPLIT_HELPER` + `HY4_HS_HOST`)
+
+With `HY4_SPLIT_HELPER=1`, the Lead+Helper split runs dense/KV/head on the lead GPU and routed experts on the helper GPU
+(all in VRAM). `HY4_HS_HOST=1` (opt-in, default off) adds a host-backed capacity tier for helpers whose VRAM cannot hold
+every cold expert: a bounded number of cold-expert VRAM slots per layer (see `INFO helper split host:`) plus one pinned
+host copy of every expert blob per MoE layer (used on demand for the cold ones), fetched on demand through the same
+`fetch_resolve`/`fetch_copy` path as
+`--gpu-fetch gpu`. Token windows fetch misses into the slot cache; prompt chunks copy used misses into staging slots,
+with the first pass optionally overlapped against the slot experts' compute. `HY4_HS_PROMPT_PREFETCH=1` enables that
+prompt first-pass overlap (opt-in, default off, only active on the host path). Without `HY4_HS_HOST` the all-in-VRAM
+helper split is unchanged byte for byte.
+
+`HY4_HS_STAGE_STATIC=1` (opt-in, default off) makes helper-host ping-pong prompt chunks build one static host-expert
+list per layer from the synchronized slot tables, stage the layer's host weights once per prompt chunk into `gp.stage`,
+and reuse them across both halves instead of re-copying for each half; non-PP prompts and token windows keep the original
+path. `HY4_HS_STAGE_SLOTS=N` changes the helper-host stage capacity only when `HY4_HS_STAGE_STATIC=1` (default 160,
+clamped 16..256); with static off the old `kStage`/TP capacity is unchanged. Host metadata uses per-layer pinned host
+buffers plus per-layer device copies and a pair of events to order the first fetch, the stage use, and the next layer's
+prefetch; the static path drains both helper streams on exit. If a chunk's host-expert count exceeds the stage capacity,
+that chunk falls back to the original path. The default static-off path is unchanged byte for byte.
+
 ### Hy4-Flash: conversations kept (an agent's parent and workers on one model)
 
-Hy4-Flash's engine holds one conversation, like DeepSeek's before its [conversations kept](#deepseek-conversations-kept-an-agents-parent-and-workers-on-one-model):
+Hy4-Flash's engine holds one conversation, like DeepSeek's before its [conversations kept](#deepseek-conversations-kept-an-agents-parent-and-workers-on-one-model)
+(with `--parallel N` above 1 it holds N, each its own, a step at a time; kept conversations are off there):
 a prompt that continues it reads only its new tokens, any other starts over - and at Hy4-Flash's prompt speed (~400
 tok/s on two RTX 5090s with most experts on the CPU lane) an agent's worker of 16K tokens is ~40 s read again, a 100K
 one ~4 min, on every switch between the parent and its workers. With `MAYA_HY4_SLOT_KEEP=1` the conversation in the
@@ -3488,8 +3545,14 @@ version, geometry, and KV format match. Works on all backends (CPU, CUDA, HIP, a
 - `MAYA_NC_SLOT_CAP` (default `4`, `0..64`): maximum number of parked conversations kept in RAM besides the live one (LRU eviction).
 - `MAYA_NC_SLOT_MIN` (default `1024`): minimum unshared tokens a conversation must have before it is parked on a switch.
 - `MAYA_NC_SLOT_MIB` (default `0`, unlimited): RAM cap in MiB for parked conversations (evicts least-recently-used first; at least one conversation is kept).
-- `MAYA_NC_SLOT_FILE` (default `<model>.ncslots`): path to the on-disk persistence file written at `QUIT` and read at startup.
+- `MAYA_NC_SLOT_FILE` (default `<model>.ncslots`): path to the on-disk persistence file written at `QUIT` and read at startup. `off` keeps conversations in RAM only.
 - `MAYA_NC_SLOT_FILE_MIB` (default `16384`): maximum size in MiB of the `.ncslots` file.
+- `MAYA_NC_SLOT_POINTS` (default `0` = all, `0..64`): how many restore points a parked conversation keeps. Each one is a copy of
+  the GDP recurrent state (about 32 MB on the 95B model), so with many parked conversations a small number saves most of the RAM.
+- `MAYA_NC_SLOT_SHARE` (default `1` with `--parallel` above 1): the slots of a parallel server share one set of parked
+  conversations. A request continues the conversation it belongs to on whichever slot is free, and a new conversation that
+  only shares its beginning with another one (the same system prompt) starts from a copy of that beginning, which leaves the
+  other conversation whole. `0` gives every slot its own set, as before.
 
 The legacy `MAYA_Q4_SLOT_KEEP`, `MAYA_Q4_SLOT_CAP`, `MAYA_Q4_SLOT_MIN`, `MAYA_Q4_SLOT_MIB`, `MAYA_Q4_SLOT_FILE`, and
 `MAYA_Q4_SLOT_FILE_MIB` names continue to work as fallbacks whenever the corresponding `MAYA_NC_SLOT_*` variable is
@@ -3501,3 +3564,134 @@ unset.
 |---|---|---|
 | `--repeatable` / `MAYA_NC_REPEATABLE=1` | off | Opt-in cross-start repeatability for `maya-nemochonk` (zero speed cost to default runs): freezes `draft_policy` to its fixed cost curve and deterministic draft step cost (ignoring wall-clock `draft_ms`/`verify_ms` so greedy MTP chooses identical draft windows across starts), replaces load-time wall-clock `PrefillStageCost` microbenchmarks with deterministic fixed seeds, skips the startup multi-GPU bandwidth probe (`MAYA_NC_BW_PROBE`), and disables runtime expert promotion/rebalancing/hot-swapping (`promote_enabled_ = false`, `rebalance_every_ = 0`, `hot_swap_ = false`) |
 | `MAYA_NC_DRAFT_PROG_CONF=1` | `0` (off) | Opt-in progressive per-step confidence schedule for sampled MTP drafting (applied identically in both nucleus and full-row paths: step 1 capped at `0.22`, step 2 unchanged, step 3+ floored at `0.65`, still honouring `spec_n_min` free steps). Off by default so explicit and default `spec_min_p` thresholds are honoured verbatim; automatically ignored whenever `--spec-min-p` / `spec_min_p` is set explicitly or `--repeatable` / `MAYA_NC_REPEATABLE=1` is active. Note: enabling this changes the number of sampled draft proposals and therefore the RNG draw order for acceptance/residual sampling on fixed seeds, while preserving the exact target sampling distribution |
+
+## NemoChonk Nano: the vision tower's GPU (`MAYA_NC_VISION_GPU`, opt-in)
+
+With `--mmproj`, NemoChonk Nano's vision tower runs on demand on a GPU (its weights are uploaded per picture, nothing
+stays resident) - the first GPU of `--gpus` unless `--vision-cpu` is given. On several GPUs the first one is often the
+fullest. This setting picks another one. Nothing changes while it is unset.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_VISION_GPU` | unset (the first GPU of `--gpus`) | `N`: run the vision tower on CUDA device `N` (numbered as in `--gpus`). The load line `vision mmproj ... (on-demand GPU N, 0 MiB resident)` shows the choice; a value that is not a number, or a GPU outside `--gpus`, is ignored with a log line. No effect with `--vision-cpu` or the CPU backend. |
+
+## NemoChonk Nano: SSD-tier prefill acceleration (`MAYA_NC_SSD_*`)
+
+| Setting | Default | What it does |
+|---|---|---|
+| `MAYA_NC_SSD_THREADS` | `min(max(8, cores), 12)` on Windows, `min(cores, 8)` on POSIX | Number of persistent worker threads in `nc::tiers::SsdIoPool` (`1..32`) used for offset-sorted parallel SSD expert reads |
+| `MAYA_NC_SSD_HOST_MOE=1` | `0` (off) | Opt-in prefill path (`T >= 32`, single-NUMA host pool) that routes already-staged tier-2 SSD experts in `ssd_ring_up_h` through the host CPU/hybrid MoE lane instead of reading mapped host memory over PCIe inside grouped GPU WMMA kernels |
+| `MAYA_NC_SSD_PREFETCH=1` | `0` (off) | Opt-in double-buffered asynchronous layer `L+1` SSD expert prefetch for single-GPU non-TP prefills (`T >= 256`). Sizes the SSD staging ring into two disjoint half-banks (up to `768` slots) so layer `L+1` reads from NVMe while GPU/CPU compute layer `L` |
+
+## NemoChonk Nano: KV staging for long prompts (`MAYA_NC_KV_STAGE`, CUDA, opt-in)
+
+With `--kv-streaming on` the K / V rows live in pinned host RAM and only the newest `--kv-resident` rows sit in VRAM.
+A long prompt chunk then reads the selected history over PCIe row by row, which is slow. With `MAYA_NC_KV_STAGE=1`
+each prompt chunk copies the layer's history from the pinned copy into a VRAM staging buffer in large transfers, and
+the tensor-core attention kernels read it from there. When the history is larger than the buffer, it is streamed
+through the buffer in pieces: each query's selected positions are sorted once, every piece attends to the selected
+positions inside its own range, and the pieces are folded into one running softmax (FlashAttention's m, l, O), so the
+staging buffer stays a fixed size however long the context grows. Decode and prompts that fit in the resident window do
+not change, and nothing changes while `MAYA_NC_KV_STAGE` is unset. The planner holds the staging buffer in each GPU's
+budget up front, so the layer split / tensor-parallel shares are sized around it.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_KV_STAGE` | unset (off) | `1`: stage a prompt chunk's K / V history in VRAM as above. CUDA only (HIP and SYCL builds keep the per-row path); needs `--kv-streaming on`, not `--kv auto` or KVarN/`q8+pt`. Opt-in because it holds VRAM per GPU and the pieces change the order of the softmax's sums (prompt answers can differ in the last bits; greedy output matched word for word in our checks) |
+| `MAYA_NC_KV_STAGE_ROWS` | 65536 (the whole context when `MAYA_NC_KV_PIECES=0`) | rows each GPU's staging buffer holds (capped at the context). With F16 K / V, 64K rows hold 64 MiB on each GPU (the engine logs it in its `kv-stage plan:` line). Raise it to stage a longer history whole; a smaller buffer costs more pieces per chunk, not more VRAM |
+| `MAYA_NC_KV_PIECES` | `1` (when staging is on) | `0`: no pieces, a history larger than the staging buffer is read per row from host RAM as without staging (an A/B switch). Pieces need F16 K / V (`--kv f16`), 256-wide heads and a CUDA GPU with tensor cores (sm_70 or newer); other layouts read per row |
+| `MAYA_NC_KV_IDX_HOST` | unset (off) | `1`: with `--kv-streaming on`, keep the indexer's key cache in host RAM too (frees its VRAM; the indexer then reads it over PCIe). Without it the planner moves it to host RAM only when the layer's KV would not fit |
+
+Measured on 3x RTX 3090 (PCIe, P2P), `--tp 3`, Mistral 5 Nano MXFP4, 1M-token context, K / V streamed,
+`--kv-resident 8192`: prompt reading at 337K tokens 491 tok/s with per-row host reads, 2,277 tok/s with
+`MAYA_NC_KV_STAGE=1` (pieces). At 768K context: 3,246 tok/s at 98K tokens, 2,206 tok/s at 352K tokens. Decode is the
+same (92-94 tok/s at 337K tokens). Greedy (temperature 0) output matched word for word with staging off.
+
+## NemoChonk Nano: the TP index on GPU 0 only (`MAYA_NC_TP_IDX0`, CUDA, opt-in)
+
+Under tensor parallel (`--tp N`) every GPU keeps a full copy of the sparse indexer's key cache, 2 GiB per GPU at
+1M context. With this setting only GPU 0 keeps it: GPU 0 scores the rows and picks each query's top-k, and pushes
+the picks over P2P to the other GPUs, which attend to their own heads with them. The other GPUs get that VRAM back
+(the load line says how much) for weights, the KV ring or a longer context.
+
+A prompt chunk then reads its picked rows with the chunked attention kernel of `MAYA_NC_KV_PIECES` on every GPU:
+from VRAM, or with `--kv-streaming on` past the resident window, from host RAM through a staging buffer (64K rows,
+as with `MAYA_NC_KV_STAGE`, made even when that is unset). That kernel sums in another order than the default one,
+so logprobs differ by a few hundredths and a near-tie between two tokens can flip. Hence opt-in.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_TP_IDX0` | `0` | `1`: keep the TP trunk's sparse index on GPU 0 only and broadcast the selections. Used with F16 K/V (`--kv f16`), the index in VRAM, tensor-core CUDA GPUs (sm_70+) and 2-4 GPUs with classic full-mesh P2P between them (including `--parallel` above 1, where GPU 0 holds every conversation's index); otherwise the index stays replicated (without P2P the load says so). CUDA only. |
+
+## NemoChonk Nano: several conversations at once (`--parallel`, opt-in extras)
+
+With `--parallel N` the server keeps N conversations. Each turn it reads a prompt chunk for every conversation that
+is reading, then advances every decoding conversation by one token; by default those tokens run one after another.
+These settings make that faster. Each one is off while unset.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_BATCH` | `0` | `1`: under tensor parallel (CUDA, non-extended KV), the decoding conversations' tokens go through the layers as one batch of rows: weight GEMMs, MoE and all-reduces run once for all of them; the KV store, indexer/top-k (with `MAYA_NC_TP_IDX0` support), sparse attention and recurrence run per row on that row's conversation, with MTP catch-up supported. Up to 8 rows (the verify window). A batch of rows rounds differently than single rows, so logprobs differ by a few hundredths (and depend on which conversations share a step). |
+| `MAYA_NC_BATCH_NUCLEUS` | `1` | With `MAYA_NC_BATCH=1`: rows whose sampler takes the compact top-k/top-p summary get it from the GPU, as the one-conversation path does. `0` copies every row's logits (the reference). |
+| `MAYA_NC_PREFILL_INTERLEAVE` | unset (off) | `<tokens>[,<rounds>[,<pct>]]`: while another conversation decodes, read one prompt a turn (in turn), in chunks of at most `<tokens>` (`0`: the normal chunk), then at least `<rounds>` decode rounds, more while they take under `<pct>`% (default 25) of the turn. Keeps decoding conversations moving while a long prompt arrives. `0`: off. |
+| `MAYA_NC_SEQ_PREALLOC` | `0` | `1`: make every conversation's state (pinned host K/V, VRAM ring) before READY, so the first request to each slot does not wait for it. |
+| `MAYA_NC_PAR_DRAFT_MAX` | `0` | `1`-`8`: with `--parallel` above 1, drafting runs only while at most this many conversations decode; with more, no conversation drafts and every one's single token goes through the batched step (`MAYA_NC_BATCH` makes that one step on the TP path). `0` (default): every conversation drafts, as upstream does. |
+
+Also with `--parallel`: when slot sharing is off, a request goes to the conversation whose live or set-aside state
+reaches furthest into its prompt, so a returning conversation finds the state it parked in another slot.
+`MAYA_NC_TP_IDX0=1` also works with `--parallel` above 1 (GPU 0 holds every conversation's index).
+
+## NemoChonk Nano: index pool, index owner per conversation, load-time buffers (with `MAYA_NC_TP_IDX0=1`)
+
+With `MAYA_NC_TP_IDX0=1` (opt-in) the trunk's sparse index lives on one GPU per conversation. These settings refine
+that and size the load around it. Without `MAYA_NC_TP_IDX0=1` nothing here changes, except the two default rows
+marked *always*.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_IDX_OWNERS` | unset (every conversation's index on GPU 0) | `g0,g1,...`: the GPU holding each conversation slot's index (one number per `--parallel` slot). |
+| `MAYA_NC_MTP_IDX_OWN` | `1` | With `MAYA_NC_IDX_OWNERS`: the MTP layer's index on the owner GPU only too; `0` keeps it on every GPU. |
+| `MAYA_NC_IDX_POOL` | `1` | With `MAYA_NC_TP_IDX0=1`: the index rows live in a shared, paged VRAM pool (CUDA VMM) with a host-RAM spill tier instead of one full-context buffer per conversation; spilled rows are read back exactly. `0`: per-conversation buffers. |
+| `MAYA_NC_IDX_POOL_MIB` | planned | `m0,m1,...`: the pool's VRAM per GPU, MiB (default: all VRAM left after the prompt batch, up to every conversation's whole context). |
+| `MAYA_NC_IDX_POOL_FLOOR_TOKENS` | one full context | The rows the pool keeps in VRAM in total before the load plan takes room from it. |
+| `MAYA_NC_IDX_POOL_MIN_TOKENS` | unset | The same floor per conversation instead of in total. |
+| `MAYA_NC_KV_RESIDENT_CLAMP` | `1` | With the pool: shrink `--kv-resident` (down to 8192 rows) when the pool could not keep its floor otherwise; `0` keeps the window. The load logs the change. |
+| `MAYA_NC_KV_STAGE_EAGER` | `1` | With `MAYA_NC_KV_STAGE=1`: make the planned staging and chunk-attention buffers at load, not at the first long prompt. |
+| `MAYA_NC_KV_STAGE_SHRINK` | `1` | With `MAYA_NC_KV_STAGE=1`: a GPU that cannot get its staging buffer falls back to halved sizes (down to 8192 rows) instead of turning staging off everywhere. |
+| `MAYA_NC_WS_ALIAS` | `0` | `1` (CUDA, TP): a smaller prompt workspace - buffers that are never live together share memory. The same values either way. |
+| `MAYA_NC_BATCH_3072` | `1` | With `MAYA_NC_WS_ALIAS=1` and the pool: plan a 3072-row prompt batch between 4096 and 2048. |
+| `MAYA_NC_GRAPH_MAX_PER_SEQ` | `24` (*always*) | At most this many TP / MTP CUDA graphs per conversation, least recently used dropped first; a capture that failed out of memory is retried after graphs are freed. |
+
+*Always* also: the prompt-workspace size follows the load plan (it counts the reserve, KV staging, the pool and the
+conversation states once each), and the load logs a VRAM ledger per GPU.
+
+## NemoChonk Nano: one shared host K/V copy for every TP GPU (`MAYA_NC_KV_HOST_SHARED`, opt-in)
+
+With `--kv-streaming on` under `--tp`, every GPU keeps its own pinned host copy of the K/V history it streams, although
+the bytes are identical. These settings share one copy and make the pinned buffers faster to set up.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_KV_HOST_SHARED` | `0` | `1`: one pinned host K/V copy per layer and conversation, written by every TP GPU (identical bytes) and read by all; host RAM for K/V drops to 1/N. |
+| `MAYA_NC_KV_HOST_CHECK` | `0` | `1` (with per-GPU copies): compare the copies every GPU wrote after each append - the premise of the shared copy; run once on new hardware. |
+| `MAYA_NC_HOST_ALLOC` | unset (`cudaHostAlloc` one buffer after another) | `fast`: pinned host K/V buffers made with mmap (huge pages where possible), first-touched on many threads and registered in one call. |
+
+## NemoChonk Nano: faster start and slot-file restore
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_UPLOAD_THREADS` | `0` | `1`: under `--tp`, upload weights with one thread per GPU (each with its own pinned staging buffer; weights land where one thread puts them). `0` (default): one thread, GPU after GPU. |
+| `MAYA_NC_PREFAULT` | `0` | `<threads>`: fault the model file in on that many threads while the GPUs are set up (`min(16, cores / 2)` is a good value). |
+| `MAYA_NC_UNMAP_BG` | `0` | `1`: unmap the model file in the background after the upload, so READY does not wait for it. |
+| `MAYA_NC_SEQ_PREALLOC_BG` | `1` | With `MAYA_NC_SEQ_PREALLOC=1` and `--parallel` above 1: READY after the first conversation's state; the rest are made while idle. `0`: all before READY. |
+| `MAYA_NC_SLOT_CHECK_AT_LOAD` | `1` | `1` (default): check every kept conversation in the slot file at start; `0` (opt-in): defer backend state checks until a kept conversation is taken back (a bad one is refused then and the request reads from 0). |
+
+Always: the slot file is read through a mapping and its CRC-32 is computed slice-by-8 (the same CRC value), and the
+startup log has one line per phase with the time since the process started.
+
+## NemoChonk Nano: prefix share across conversations (`MAYA_NC_PREFIX_SHARE`, opt-in)
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_PREFIX_SHARE` | `0` | `1` (with `--parallel` above 1): a new prompt that starts with another conversation's prompt (e.g. the same system prompt) starts from a copy of that conversation's state at the shared point instead of reading it again. Only points a read from 0 would also reach (prompt steps end at the share point) are shared, so the state is bit-identical to reading the prompt; with `--kv-streaming on` the new conversation's VRAM ring is filled from its own host rows. |
+| `MAYA_NC_PREFIX_WAIT` | `1` | With `MAYA_NC_PREFIX_SHARE=1`: prompts that arrive together and share a system prompt wait for the first one to read it, then start from its state. `0`: each reads its own. |

@@ -1782,7 +1782,7 @@ struct Model::Impl {
             return false;
         }
         if (any_run_abort_signal()) {
-            err = "chunk run aborted";
+            err = chunk_sig.abort_reason();
             return false;
         }
         err = kHalted;
@@ -1983,13 +1983,15 @@ struct Model::Impl {
     int mtp_chain_prefix = 0;   // DS4_DSPARK_CHAIN: when > 0, l.mtp rows [0..prefix-1] attend causally (nsel = t + 1)
     int64_t chain_calls = 0;
 #if !defined(MAYA_USE_HIP)
-    // DS4_MTP_GRAPH=1 (opt-in, default OFF): per-sequence static CUDA graph cache for host-free mtp.0..2 on d_dev.
+    // DS4_MTP_GRAPH=1 (opt-in, default OFF): per-sequence static CUDA graph caches for host-free mtp.0..2 on d_dev.
     MtpGraphCache<cudaGraphExec_t> mtp_graphs;
+    MtpGraphCache<cudaGraphExec_t> mtp_chain_graphs;
     int* mtp_pos_d = nullptr;
     int* mtp_pos_h = nullptr;
     const int* mtp_pos_ptr = nullptr;
     bool mtp_graph_capturing = false;
     bool mtp_graph_failed = false;
+    bool mtp_chain_graph_failed = false;
 #endif
     struct TreeSpec {
         bool active = false;
@@ -3522,6 +3524,7 @@ struct Model::Impl {
 #if !defined(MAYA_USE_HIP)
         if (!devs.empty() && d_dev >= 0 && (size_t) d_dev < devs.size()) cudaSetDevice(devs[(size_t) d_dev].id);
         mtp_graphs.clear([](cudaGraphExec_t exec) { cudaGraphExecDestroy(exec); });
+        mtp_chain_graphs.clear([](cudaGraphExec_t exec) { cudaGraphExecDestroy(exec); });
 #endif
         if (rf_pre.joinable()) rf_pre.join();
         blas_skip.store(true);
@@ -8378,7 +8381,7 @@ struct Model::Impl {
             CK(cudaStreamCreateWithPriority(&c.ar_s, cudaStreamNonBlocking, hi_prio));
             CK(cudaStreamCreateWithPriority(&c.ar_aux2.s2, cudaStreamNonBlocking, hi_prio));
             for (cudaEvent_t& e : c.ar_aux2.ev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
-            CK(cudaStreamCreateWithFlags(&c.src_st, cudaStreamNonBlocking));
+            CK(cudaStreamCreateWithPriority(&c.src_st, cudaStreamNonBlocking, hi_prio));
             CK(cudaEventCreateWithFlags(&c.src_done, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&c.ar_go, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&c.ar_done, cudaEventDisableTiming));
@@ -10376,7 +10379,7 @@ struct Model::Impl {
         int v_done = 0;
         while (c.n_comp < le) {
             if (any_run_abort_signal()) {
-                err = "chunk run aborted";
+                err = chunk_sig.abort_reason();
                 return false;
             }
             // a batch's bounds are fixed by the stream alone (bmax items, never across the ring's end), never by what
@@ -10386,7 +10389,7 @@ struct Model::Impl {
             if (!flow_pump(c, err)) return false;
             if (c.n_dma < i1) {   // not all of the batch landed: wait for a read, or for a staging slot's copy
                 if (any_run_abort_signal()) {
-                    err = "chunk run aborted";
+                    err = chunk_sig.abort_reason();
                     return false;
                 }
                 const double tw = now_ms();
@@ -15947,6 +15950,70 @@ struct Model::Impl {
     const uint16_t* emb_row(int64_t p, int tk) const {
         const uint16_t* r = tk == img_tok ? image_row(p) : nullptr;
         return r != nullptr ? r : embed_pinned + (size_t) tk * g.dim;
+    }
+    // Upload prompt chunk embeddings to device and expand into c.h. For chunks with duplicate tokens,
+    // deduplicates text embedding rows into c.emb_host[slot] + a trailing int32 index map (zero extra
+    // RAM/VRAM, bit-exact) and broadcasts on the GPU via embed_indexed().
+    bool upload_chunk_embed(Chunk& c, int slot, int64_t p0, int T, int D, int H, cudaStream_t s, std::string& err) {
+        const size_t row_b = (size_t) D * 2;
+        const size_t cap_b = (size_t) c.C * row_b;
+        const bool try_dedup = T >= 128 && cap_b >= (size_t) T * 4 + 256;
+        if (try_dedup) {
+            // Fast open-addressed hash table (size = next power of 2 >= 2*T) mapping token id -> unique row index.
+            int hsz = 256;
+            while (hsz < T * 2) hsz <<= 1;
+            const int hmask = hsz - 1;
+            std::vector<int> hkey((size_t) hsz, -1);
+            std::vector<int> hval((size_t) hsz, 0);
+            std::vector<int> tmap((size_t) T);
+            std::vector<const uint16_t*> urows;
+            urows.reserve((size_t) T);
+            const int max_u = (T * 4) / 5;   // require >= 20% H2D byte savings
+            bool ok = true;
+            for (int t = 0; t < T; ++t) {
+                const int64_t pos = p0 + t;
+                const int tk = toks[(size_t) pos];
+                const uint16_t* img_r = (tk == img_tok) ? image_row(pos) : nullptr;
+                if (img_r != nullptr) {
+                    const int u = (int) urows.size();
+                    if (u > max_u) { ok = false; break; }
+                    urows.push_back(img_r);
+                    tmap[(size_t) t] = u;
+                    continue;
+                }
+                int slot_h = (int) (((uint32_t) tk * 2654435761u) >> 16) & hmask;
+                while (hkey[(size_t) slot_h] != -1 && hkey[(size_t) slot_h] != tk) slot_h = (slot_h + 1) & hmask;
+                if (hkey[(size_t) slot_h] == tk) {
+                    tmap[(size_t) t] = hval[(size_t) slot_h];
+                } else {
+                    const int u = (int) urows.size();
+                    if (u > max_u) { ok = false; break; }
+                    hkey[(size_t) slot_h] = tk;
+                    hval[(size_t) slot_h] = u;
+                    urows.push_back(embed_pinned + (size_t) tk * D);
+                    tmap[(size_t) t] = u;
+                }
+            }
+            const size_t u_cnt = urows.size();
+            const size_t map_off = ((u_cnt * row_b) + 255u) & ~(size_t) 255u;
+            const size_t tot_b = map_off + (size_t) T * 4;
+            if (ok && u_cnt > 0 && tot_b <= cap_b) {
+                uint8_t* hbuf = reinterpret_cast<uint8_t*>(c.emb_host[slot]);
+                for (size_t u = 0; u < u_cnt; ++u) std::memcpy(hbuf + u * row_b, urows[u], row_b);
+                std::memcpy(hbuf + map_off, tmap.data(), (size_t) T * 4);
+                CK(cudaMemcpyAsync(c.emb, c.emb_host[slot], tot_b, cudaMemcpyHostToDevice, s));
+                CK(cudaEventRecord(c.emb_ev[slot], s));
+                const int* d_map = reinterpret_cast<const int*>(reinterpret_cast<const uint8_t*>(c.emb) + map_off);
+                embed_indexed(c.emb, d_map, T, c.h, D, H, s);
+                return true;
+            }
+        }
+        for (int t = 0; t < T; ++t)
+            std::memcpy(c.emb_host[slot] + (size_t) t * D, emb_row(p0 + t, toks[(size_t) (p0 + t)]), row_b);
+        CK(cudaMemcpyAsync(c.emb, c.emb_host[slot], (size_t) T * row_b, cudaMemcpyHostToDevice, s));
+        CK(cudaEventRecord(c.emb_ev[slot], s));
+        embed(c.emb, T, c.h, D, H, s);
+        return true;
     }
     bool in_image(int64_t p) const { return img_tok >= 0 && toks[(size_t) p] == img_tok && image_row(p) != nullptr; }
     // the Engram's compressed id of token tk at p (-1: a picture's, which no n-gram spans)
@@ -24331,6 +24398,43 @@ struct Model::Impl {
                     return false;
                 }
             cudaSetDevice(hd.id);
+        } else if (!lazy && par && hg.size() > 1 && workers.size() == devs.size()) {
+            // Parallelize head-group norm + lm_head (+ gather for drafts_q / !mk) across head group workers.
+            const int nm = (int) hg.size();
+            std::vector<std::string> derrs(hg.size());
+            for (int m = 0; m < nm; ++m) {
+                const int di = hg[(size_t) m];
+                workers[(size_t) di]->submit([&, m, di] {
+                    Dev& e = devs[(size_t) di];
+                    std::string& em = derrs[(size_t) m];
+                    cudaSetDevice(e.id);
+                    if (m > 0 && &e != &dl && xh) get_x(e, e.ao);
+                    else if (m > 0 && &e != &dl) {
+                        if (cudaStreamWaitEvent(e.st, dl.ev_out, 0) != cudaSuccess ||
+                            cudaMemcpyAsync(e.ao, dl.bounce, (size_t) T * D * 4, cudaMemcpyHostToDevice, e.st) != cudaSuccess) {
+                            em = "draft head copy failed";
+                            return;
+                        }
+                    } else {
+                        if (cudaMemcpyAsync(e.ao, m > 0 ? dl.x : e.x, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, e.st) != cudaSuccess) {
+                            em = "draft head d2d copy failed";
+                            return;
+                        }
+                    }
+                    Finish fn;
+                    fn.w = e.d_norm;
+                    fn.eps = g.eps;
+                    finish(e.ao, T, D, D, fn, e.st);
+                    if (!head_share(e, m, e.ao, T, em, !mk)) return;
+                });
+            }
+            for (int m = 0; m < nm; ++m) workers[(size_t) hg[(size_t) m]]->wait();
+            for (const std::string& em : derrs)
+                if (!em.empty()) {
+                    err = em;
+                    return false;
+                }
+            cudaSetDevice(hd.id);
         } else {
             for (int m = (int) hg.size() - 1; m >= 0; --m) {
                 Dev& e = devs[(size_t) hg[(size_t) m]];
@@ -24562,14 +24666,27 @@ struct Model::Impl {
             const char* e = ds4_env("DS4_DSPARK_CHAIN_SCALE");
             return (e != nullptr && *e) ? (float) std::atof(e) : 0.90f;
         }();
-        if (chain_mode > 0 && par_draft && !lazy && !drafts_q && dump_d == nullptr && made == T && T >= 2 &&
-            2 * T <= kWin && (max_n <= 0 || max_n > T) && p0 + 2 * T <= o.max_context) {
+        int lim2 = 2 * T;
+        if (max_drafts > 0) lim2 = std::min(lim2, max_drafts);
+        if (max_n > 0) lim2 = std::min(lim2, max_n);
+        const int T2_out = lim2 - T;
+        if (chain_mode > 0 && !lazy && dump_d == nullptr && made == T && T >= 2 && T2_out > 0 &&
+            2 * T <= kWin && p0 + 2 * T <= o.max_context) {
             bool all_same_dev = true;
             for (int i = 0; i < g.n_mtp; ++i)
                 if (L[(size_t) (g.nl + i)].dev != d_dev) all_same_dev = false;
             float cum_b1 = 1.0f;
-            for (int i = 0; i < T; ++i) cum_b1 *= cf[i];
-            if (all_same_dev && cum_b1 >= chain_cum_thr && cf[T - 1] >= chain_c4_thr) {
+            bool b1_ok = true;
+            for (int i = 0; i < T; ++i) {
+                cum_b1 *= cf[i];
+                if (conf_min > 0.0f && cf[i] < conf_min) b1_ok = false;
+            }
+            const float cum_floor = (cum_min > 0.0f && chain_scale > 0.0f)
+                                        ? (cum_min / std::max(0.25f, std::min(0.99f, chain_scale * 0.99f)))
+                                        : 0.0f;
+            const float eff_cum_thr = std::max(chain_cum_thr, cum_floor);
+            const float eff_c4_thr = std::max(chain_c4_thr, conf_min > 0.0f ? conf_min : 0.0f);
+            if (all_same_dev && b1_ok && cum_b1 >= eff_cum_thr && cf[T - 1] >= eff_c4_thr) {
                 ++chain_calls;
                 const int T2 = 2 * T;
                 int tk2[kWin];
@@ -24580,28 +24697,134 @@ struct Model::Impl {
                 for (int t = 0; t < T2; ++t)
                     std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tk2[t] * D, (size_t) D * 2);
                 CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) T2 * D * 2, cudaMemcpyHostToDevice, d.st));
-                embed(d.emb_rows, T2, d.h, D, H, d.st);
-                init_pre(d.pre, T2, d.st);
-                WinPlan dp2;
-                dp2.async = !sync_decode && T2 <= async_max_t;
-                for (int i = 0; i < g.n_mtp && dp2.async; ++i) {
-                    const int il = g.nl + i;
-                    dp2.seq[il] = 0;
-                    if (host_free(L[(size_t) il])) continue;
-                    dp2.seq[il] = ++seq_issued;
-                    layer_of[dp2.seq[il] % kRing].store(il, std::memory_order_release);
+                const double tc0 = rtime_on ? now_ms() : 0.0;
+                bool chain_graphed = false;
+#if !defined(MAYA_USE_HIP)
+                MtpGraphGateInput mg2_in{};
+                mg2_in.enabled = mtp_graph_on;
+                mg2_in.failed = mtp_chain_graph_failed;
+                mg2_in.p0 = p0;
+                mg2_in.win = g.win;
+                mg2_in.T = T2;
+                mg2_in.n_mtp = g.n_mtp;
+                mg2_in.d_dev = d_dev;
+                mg2_in.mtp_chain_prefix = 0;
+                mg2_in.has_dump = (dump_d != nullptr || dump_l != nullptr || acc_dump != nullptr);
+                mg2_in.prof_window = prof_window;
+                mg2_in.graphs_on = graphs_on;
+                mg2_in.ablate_loaded = (d.abl_r != nullptr && !abl_on.empty());
+                mg2_in.prior_zero = (prior_now == 0.0f);
+                for (int i = 0; i < g.n_mtp && i < kMaxMtpGraphLayers; ++i) {
+                    const Layer& ml = L[(size_t) (g.nl + i)];
+                    mg2_in.layers[(size_t) i] = {ml.dev, ml.nm, ml.eg, ml.k_exp, host_free(ml), ml.win};
                 }
-                if (helper_n > 0 && dp2.async) helper_window(T2, dp2, g.nl, g.nl + g.n_mtp);
-                mtp_chain_prefix = (chain_mode == 1) ? T : 0;
-                for (int i = 0; i < g.n_mtp; ++i) {
-                    if (!layer(L[(size_t) (g.nl + i)], 0, p0, T2, dp2, err)) {
-                        mtp_chain_prefix = 0;
-                        return false;
+                if (mtp_graph_eligible(mg2_in)) {
+                    if (mtp_pos_d == nullptr) {
+                        if (!dalloc(d, mtp_pos_d, 1, err) || !halloc(mtp_pos_h, 1, err)) return false;
+                    }
+                    *mtp_pos_h = (int) p0;
+                    CK(cudaMemcpyAsync(mtp_pos_d, mtp_pos_h, sizeof(int), cudaMemcpyHostToDevice, d.st));
+                    const bool dp2_async = !sync_decode && T2 <= async_max_t;
+                    const int bound_seq = sqs.empty() ? 0 : sq_bound;
+                    const MtpGraphKey gkey2 = make_mtp_graph_key(bound_seq, T2, dp2_async, d.h, d.h2, mg2_in);
+                    cudaGraphExec_t exec2 = mtp_chain_graphs.lookup(gkey2);
+                    bool captured2 = false;
+                    auto fail_mtp_chain_graphs = [&]() {
+                        mtp_chain_graph_failed = true;
+                        mtp_chain_graphs.clear([](cudaGraphExec_t old_exec) { cudaGraphExecDestroy(old_exec); });
+                    };
+                    if (exec2 == nullptr) {
+                        WinPlan dp2g;
+                        dp2g.async = dp2_async;
+                        for (int i = 0; i < g.n_mtp; ++i) dp2g.seq[g.nl + i] = 0;
+                        float *const h_save = d.h, *const h2_save = d.h2;
+                        const int64_t exp_save = st.experts, dexp_save = st.draft_experts;
+                        cudaGraph_t gr = nullptr;
+                        cudaError_t ce = cudaStreamBeginCapture(d.st, cudaStreamCaptureModeThreadLocal);
+                        if (ce == cudaSuccess) {
+                            mtp_graph_capturing = true;
+                            mtp_pos_ptr = mtp_pos_d;
+                            mtp_chain_prefix = (chain_mode == 1) ? T : 0;
+                            embed(d.emb_rows, T2, d.h, D, H, d.st);
+                            init_pre(d.pre, T2, d.st);
+                            bool cok = true;
+                            for (int i = 0; i < g.n_mtp && cok; ++i)
+                                cok = layer(L[(size_t) (g.nl + i)], 0, p0, T2, dp2g, err);
+                            if (cok)
+                                hc_pre_norm(d.h + (size_t) T * H * D, d.pre + (size_t) T * 8, nullptr, D, H, T,
+                                            g.eps, d.x, d.st);
+                            mtp_chain_prefix = 0;
+                            mtp_pos_ptr = nullptr;
+                            mtp_graph_capturing = false;
+                            cudaError_t ee = cudaStreamEndCapture(d.st, &gr);
+                            if (cok && ee == cudaSuccess && gr != nullptr) {
+                                cudaError_t ie = cudaGraphInstantiate(&exec2, gr, nullptr, nullptr, 0);
+                                cudaGraphDestroy(gr);
+                                if (ie == cudaSuccess && exec2 != nullptr) {
+                                    mtp_chain_graphs.store(gkey2, exec2, [](cudaGraphExec_t old_exec) {
+                                        cudaGraphExecDestroy(old_exec);
+                                    });
+                                    captured2 = true;
+                                } else {
+                                    exec2 = nullptr;
+                                    d.h = h_save;
+                                    d.h2 = h2_save;
+                                    st.experts = exp_save;
+                                    st.draft_experts = dexp_save;
+                                    fail_mtp_chain_graphs();
+                                }
+                            } else {
+                                if (gr != nullptr) cudaGraphDestroy(gr);
+                                d.h = h_save;
+                                d.h2 = h2_save;
+                                st.experts = exp_save;
+                                st.draft_experts = dexp_save;
+                                fail_mtp_chain_graphs();
+                                err.clear();
+                            }
+                        } else {
+                            fail_mtp_chain_graphs();
+                        }
+                    }
+                    if (exec2 != nullptr) {
+                        CK(cudaGraphLaunch(exec2, d.st));
+                        const int64_t add_exp = mtp_graph_replay_experts(captured2, T2, mg2_in);
+                        st.experts += add_exp;
+                        st.draft_experts += add_exp;
+                        chain_graphed = true;
                     }
                 }
-                mtp_chain_prefix = 0;
-                cudaSetDevice(d.id);
-                hc_pre_norm(d.h + (size_t) T * H * D, d.pre + (size_t) T * 8, nullptr, D, H, T, g.eps, d.x, d.st);
+#endif
+                if (!chain_graphed) {
+                    embed(d.emb_rows, T2, d.h, D, H, d.st);
+                    init_pre(d.pre, T2, d.st);
+                    WinPlan dp2;
+                    dp2.async = !sync_decode && T2 <= async_max_t;
+                    for (int i = 0; i < g.n_mtp && dp2.async; ++i) {
+                        const int il = g.nl + i;
+                        dp2.seq[il] = 0;
+                        if (host_free(L[(size_t) il])) continue;
+                        dp2.seq[il] = ++seq_issued;
+                        layer_of[dp2.seq[il] % kRing].store(il, std::memory_order_release);
+                    }
+                    if (helper_n > 0 && dp2.async) helper_window(T2, dp2, g.nl, g.nl + g.n_mtp);
+                    mtp_chain_prefix = (chain_mode == 1) ? T : 0;
+                    for (int i = 0; i < g.n_mtp; ++i) {
+                        if (!layer(L[(size_t) (g.nl + i)], 0, p0, T2, dp2, err)) {
+                            mtp_chain_prefix = 0;
+                            return false;
+                        }
+                    }
+                    mtp_chain_prefix = 0;
+                    cudaSetDevice(d.id);
+                    hc_pre_norm(d.h + (size_t) T * H * D, d.pre + (size_t) T * 8, nullptr, D, H, T, g.eps, d.x, d.st);
+                }
+                double tc1 = 0.0;
+                if (rtime_on) {
+                    CK(cudaStreamSynchronize(d.st));
+                    tc1 = now_ms();
+                    rtime.mtp_ms += tc1 - tc0;
+                }
                 unsigned xsq2 = 0;
                 if (d_dev != head_dev || groups[(size_t) hd.grp].mem.size() > 1) {
                     if (xh) {
@@ -24610,10 +24833,10 @@ struct Model::Impl {
                         px.n = 1;
                         px.src[0] = d.x;
                         px.dst[0] = d.dhand + dhand_x();
-                        px.bytes[0] = (size_t) T * D * 4;
+                        px.bytes[0] = (size_t) T2_out * D * 4;
                         xfer_put(px, d.dhand_flag, xsq2, d.xcnt, d.st);
                     } else {
-                        CK(cudaMemcpyAsync(d.bounce, d.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, d.st));
+                        CK(cudaMemcpyAsync(d.bounce, d.x, (size_t) T2_out * D * 4, cudaMemcpyDeviceToHost, d.st));
                         CK(cudaEventRecord(d.ev_out, d.st));
                     }
                 }
@@ -24624,90 +24847,207 @@ struct Model::Impl {
                         gx.n = 1;
                         gx.src[0] = d.dhand + dhand_x();
                         gx.dst[0] = hd.x;
-                        gx.bytes[0] = (size_t) T * D * 4;
+                        gx.bytes[0] = (size_t) T2_out * D * 4;
                         xfer_get(gx, d.dhand_flag, xsq2, hd.st);
                     } else {
                         CK(cudaStreamWaitEvent(hd.st, d.ev_out, 0));
-                        CK(cudaMemcpyAsync(hd.x, d.bounce, (size_t) T * D * 4, cudaMemcpyHostToDevice, hd.st));
+                        CK(cudaMemcpyAsync(hd.x, d.bounce, (size_t) T2_out * D * 4, cudaMemcpyHostToDevice, hd.st));
                     }
                 }
                 const int seed2 = tok[T];   // d4 seeds block 2's Markov chain
                 h_idx[0] = seed2;
                 const int nm = (int) hg.size();
-                const unsigned seq2 = ++mk_seq;
-                std::vector<std::string> derrs2(hg.size());
-                for (int m = 0; m < nm; ++m) {
-                    const int di = hg[(size_t) m];
-                    workers[(size_t) di]->submit([&, m, di, seq2, seed2, xsq2] {
-                        Dev& e = devs[(size_t) di];
-                        std::string& em = derrs2[(size_t) m];
-                        cudaSetDevice(e.id);
-                        if (m > 0 && &e != &d && xh) {
-                            Xfer gx;
-                            gx.n = 1;
-                            gx.src[0] = d.dhand + dhand_x();
-                            gx.dst[0] = e.ao;
-                            gx.bytes[0] = (size_t) T * D * 4;
-                            xfer_get(gx, d.dhand_flag, xsq2, e.st);
-                        } else if (m > 0 && &e != &d) {
-                            if (cudaStreamWaitEvent(e.st, d.ev_out, 0) != cudaSuccess ||
-                                cudaMemcpyAsync(e.ao, d.bounce, (size_t) T * D * 4, cudaMemcpyHostToDevice, e.st) != cudaSuccess) {
-                                em = "chain draft head copy failed";
+                if (par_draft) {
+                    const unsigned seq2 = ++mk_seq;
+                    std::vector<std::string> derrs2(hg.size());
+                    for (int m = 0; m < nm; ++m) {
+                        const int di = hg[(size_t) m];
+                        workers[(size_t) di]->submit([&, m, di, seq2, seed2, xsq2] {
+                            Dev& e = devs[(size_t) di];
+                            std::string& em = derrs2[(size_t) m];
+                            cudaSetDevice(e.id);
+                            if (m > 0 && &e != &d && xh) {
+                                Xfer gx;
+                                gx.n = 1;
+                                gx.src[0] = d.dhand + dhand_x();
+                                gx.dst[0] = e.ao;
+                                gx.bytes[0] = (size_t) T2_out * D * 4;
+                                xfer_get(gx, d.dhand_flag, xsq2, e.st);
+                            } else if (m > 0 && &e != &d) {
+                                if (cudaStreamWaitEvent(e.st, d.ev_out, 0) != cudaSuccess ||
+                                    cudaMemcpyAsync(e.ao, d.bounce, (size_t) T2_out * D * 4, cudaMemcpyHostToDevice, e.st) != cudaSuccess) {
+                                    em = "chain draft head copy failed";
+                                    return;
+                                }
+                            } else {
+                                if (cudaMemcpyAsync(e.ao, m > 0 ? d.x : e.x, (size_t) T2_out * D * 4, cudaMemcpyDeviceToDevice, e.st) != cudaSuccess) {
+                                    em = "chain draft head d2d copy failed";
+                                    return;
+                                }
+                            }
+                            Finish fn;
+                            fn.w = e.d_norm;
+                            fn.eps = g.eps;
+                            finish(e.ao, T2_out, D, D, fn, e.st);
+                            if (!head_share(e, m, e.ao, T2_out, em, false)) return;
+                            if (cudaMemcpyAsync(e.mk_ints, h_idx, 4, cudaMemcpyHostToDevice, e.st) != cudaSuccess ||
+                                cudaMemcpyAsync(e.mk_erow, h_mk_embed + (size_t) seed2 * R, (size_t) R * 2, cudaMemcpyHostToDevice, e.st) != cudaSuccess) {
+                                em = "chain draft markov seed copy failed";
                                 return;
                             }
-                        } else {
-                            if (cudaMemcpyAsync(e.ao, m > 0 ? d.x : e.x, (size_t) T * D * 4, cudaMemcpyDeviceToDevice, e.st) != cudaSuccess) {
-                                em = "chain draft head d2d copy failed";
-                                return;
+                            const uint16_t* em_tab = (m == 0 && d_mk_embed != nullptr) ? d_mk_embed : h_mk_embed;
+                            static const bool mk_fuse = [] {
+                                const char* v = ds4_env("DS4_MARKOV_FUSE");
+                                return v == nullptr || std::atoi(v) != 0;
+                            }();
+                            for (int i = 0; i < T2_out; ++i) {
+                                float* row = m == 0 ? hd.logits + (size_t) i * V : e.logits_part + (size_t) i * e.mk_vn;
+                                unsigned* slot = mk_slots + ((size_t) i * nm + m) * 4;
+                                if (mk_fuse && e.mk_arg_cnt != nullptr) {
+                                    if (markov_q8)
+                                        markov_share_q8_argmax(row, e.mk_share_q8, e.mk_erow, e.mk_vn, e.mk_v0, R, e.mk_arg_v,
+                                                               e.mk_arg_i, e.mk_arg_cnt, slot, seq2, e.st);
+                                    else
+                                        markov_share_argmax(row, e.mk_share, e.mk_erow, e.mk_vn, e.mk_v0, R, e.mk_arg_v,
+                                                            e.mk_arg_i, e.mk_arg_cnt, slot, seq2, e.st);
+                                } else {
+                                    if (markov_q8) markov_share_q8(row, e.mk_share_q8, e.mk_erow, e.mk_vn, R, e.st);
+                                    else markov_share(row, e.mk_share, e.mk_erow, e.mk_vn, R, e.st);
+                                    argmax_share(row, e.mk_vn, e.mk_v0, slot, seq2, e.st);
+                                }
+                                markov_pick(mk_slots + (size_t) i * nm * 4, nm, seq2, e.mk_ints + i + 1, em_tab,
+                                            i + 1 < T2_out ? e.mk_erow : nullptr, R, e.st);
                             }
+                        });
+                    }
+                    for (int m = 0; m < nm; ++m) workers[(size_t) hg[(size_t) m]]->wait();
+                    for (const std::string& em : derrs2)
+                        if (!em.empty()) {
+                            err = em;
+                            return false;
                         }
-                        Finish fn;
-                        fn.w = e.d_norm;
-                        fn.eps = g.eps;
-                        finish(e.ao, T, D, D, fn, e.st);
-                        if (!head_share(e, m, e.ao, T, em, false)) return;
-                        if (cudaMemcpyAsync(e.mk_ints, h_idx, 4, cudaMemcpyHostToDevice, e.st) != cudaSuccess ||
-                            cudaMemcpyAsync(e.mk_erow, h_mk_embed + (size_t) seed2 * R, (size_t) R * 2, cudaMemcpyHostToDevice, e.st) != cudaSuccess) {
-                            em = "chain draft markov seed copy failed";
-                            return;
+                } else {
+                    if (par && nm > 1 && workers.size() == devs.size()) {
+                        std::vector<std::string> derrs2(hg.size());
+                        for (int m = 0; m < nm; ++m) {
+                            const int di = hg[(size_t) m];
+                            workers[(size_t) di]->submit([&, m, di, xsq2] {
+                                Dev& e = devs[(size_t) di];
+                                std::string& em = derrs2[(size_t) m];
+                                cudaSetDevice(e.id);
+                                if (m > 0 && &e != &d && xh) {
+                                    Xfer gx;
+                                    gx.n = 1;
+                                    gx.src[0] = d.dhand + dhand_x();
+                                    gx.dst[0] = e.ao;
+                                    gx.bytes[0] = (size_t) T2_out * D * 4;
+                                    xfer_get(gx, d.dhand_flag, xsq2, e.st);
+                                } else if (m > 0 && &e != &d) {
+                                    if (cudaStreamWaitEvent(e.st, d.ev_out, 0) != cudaSuccess ||
+                                        cudaMemcpyAsync(e.ao, d.bounce, (size_t) T2_out * D * 4, cudaMemcpyHostToDevice, e.st) != cudaSuccess) {
+                                        em = "chain draft head copy failed";
+                                        return;
+                                    }
+                                } else {
+                                    if (cudaMemcpyAsync(e.ao, m > 0 ? d.x : e.x, (size_t) T2_out * D * 4, cudaMemcpyDeviceToDevice, e.st) != cudaSuccess) {
+                                        em = "chain draft head d2d copy failed";
+                                        return;
+                                    }
+                                }
+                                Finish fn;
+                                fn.w = e.d_norm;
+                                fn.eps = g.eps;
+                                finish(e.ao, T2_out, D, D, fn, e.st);
+                                if (!head_share(e, m, e.ao, T2_out, em, !mk)) return;
+                            });
                         }
-                        const uint16_t* em_tab = (m == 0 && d_mk_embed != nullptr) ? d_mk_embed : h_mk_embed;
+                        for (int m = 0; m < nm; ++m) workers[(size_t) hg[(size_t) m]]->wait();
+                        for (const std::string& em : derrs2)
+                            if (!em.empty()) {
+                                err = em;
+                                return false;
+                            }
+                    } else {
+                        for (int m = nm - 1; m >= 0; --m) {
+                            Dev& e = devs[(size_t) hg[(size_t) m]];
+                            cudaSetDevice(e.id);
+                            if (m > 0 && &e != &d && xh) {
+                                Xfer gx;
+                                gx.n = 1;
+                                gx.src[0] = d.dhand + dhand_x();
+                                gx.dst[0] = e.ao;
+                                gx.bytes[0] = (size_t) T2_out * D * 4;
+                                xfer_get(gx, d.dhand_flag, xsq2, e.st);
+                            } else if (m > 0 && &e != &d) {
+                                CK(cudaStreamWaitEvent(e.st, d.ev_out, 0));
+                                CK(cudaMemcpyAsync(e.ao, d.bounce, (size_t) T2_out * D * 4, cudaMemcpyHostToDevice, e.st));
+                            } else {
+                                CK(cudaMemcpyAsync(e.ao, m > 0 ? d.x : e.x, (size_t) T2_out * D * 4, cudaMemcpyDeviceToDevice, e.st));
+                            }
+                            Finish fn;
+                            fn.w = e.d_norm;
+                            fn.eps = g.eps;
+                            finish(e.ao, T2_out, D, D, fn, e.st);
+                            if (!head_share(e, m, e.ao, T2_out, err, !mk)) return false;
+                        }
+                    }
+                    if (mk) {
+                        const unsigned seq2 = ++mk_seq;
+                        for (int m = 0; m < nm; ++m) {
+                            Dev& e = devs[(size_t) hg[(size_t) m]];
+                            cudaSetDevice(e.id);
+                            CK(cudaMemcpyAsync(e.mk_ints, h_idx, 4, cudaMemcpyHostToDevice, e.st));
+                            CK(cudaMemcpyAsync(e.mk_erow, h_mk_embed + (size_t) seed2 * R, (size_t) R * 2, cudaMemcpyHostToDevice, e.st));
+                        }
                         static const bool mk_fuse = [] {
                             const char* v = ds4_env("DS4_MARKOV_FUSE");
                             return v == nullptr || std::atoi(v) != 0;
                         }();
-                        for (int i = 0; i < T; ++i) {
-                            float* row = m == 0 ? hd.logits + (size_t) i * V : e.logits_part + (size_t) i * e.mk_vn;
-                            unsigned* slot = mk_slots + ((size_t) i * nm + m) * 4;
-                            if (mk_fuse && e.mk_arg_cnt != nullptr) {
-                                if (markov_q8)
-                                    markov_share_q8_argmax(row, e.mk_share_q8, e.mk_erow, e.mk_vn, e.mk_v0, R, e.mk_arg_v,
-                                                           e.mk_arg_i, e.mk_arg_cnt, slot, seq2, e.st);
-                                else
-                                    markov_share_argmax(row, e.mk_share, e.mk_erow, e.mk_vn, e.mk_v0, R, e.mk_arg_v,
-                                                        e.mk_arg_i, e.mk_arg_cnt, slot, seq2, e.st);
-                            } else {
-                                if (markov_q8) markov_share_q8(row, e.mk_share_q8, e.mk_erow, e.mk_vn, R, e.st);
-                                else markov_share(row, e.mk_share, e.mk_erow, e.mk_vn, R, e.st);
-                                argmax_share(row, e.mk_vn, e.mk_v0, slot, seq2, e.st);
+                        for (int i = 0; i < T2_out; ++i)
+                            for (int m = 0; m < nm; ++m) {
+                                Dev& e = devs[(size_t) hg[(size_t) m]];
+                                cudaSetDevice(e.id);
+                                float* row = m == 0 ? hd.logits + (size_t) i * V : e.logits_part + (size_t) i * e.mk_vn;
+                                unsigned* slot = mk_slots + ((size_t) i * nm + m) * 4;
+                                if (mk_fuse && e.mk_arg_cnt != nullptr) {
+                                    if (markov_q8)
+                                        markov_share_q8_argmax(row, e.mk_share_q8, e.mk_erow, e.mk_vn, e.mk_v0, R, e.mk_arg_v,
+                                                               e.mk_arg_i, e.mk_arg_cnt, slot, seq2, e.st);
+                                    else
+                                        markov_share_argmax(row, e.mk_share, e.mk_erow, e.mk_vn, e.mk_v0, R, e.mk_arg_v,
+                                                            e.mk_arg_i, e.mk_arg_cnt, slot, seq2, e.st);
+                                } else {
+                                    if (markov_q8) markov_share_q8(row, e.mk_share_q8, e.mk_erow, e.mk_vn, R, e.st);
+                                    else markov_share(row, e.mk_share, e.mk_erow, e.mk_vn, R, e.st);
+                                    argmax_share(row, e.mk_vn, e.mk_v0, slot, seq2, e.st);
+                                }
+                                markov_pick(mk_slots + (size_t) i * nm * 4, nm, seq2, e.mk_ints + i + 1,
+                                            (m == 0 && d_mk_embed != nullptr) ? d_mk_embed : h_mk_embed,
+                                            i + 1 < T2_out ? e.mk_erow : nullptr, R, e.st);
                             }
-                            markov_pick(mk_slots + (size_t) i * nm * 4, nm, seq2, e.mk_ints + i + 1, em_tab,
-                                        i + 1 < T ? e.mk_erow : nullptr, R, e.st);
+                    } else {
+                        cudaSetDevice(hd.id);
+                        CK(cudaMemcpyAsync(d_ints, h_idx, 4, cudaMemcpyHostToDevice, hd.st));
+                        for (int i = 0; i < T2_out; ++i) {
+                            float* row = hd.logits + (size_t) i * V;
+                            if (markov_q8) markov_add_q8(row, d_mk_embed, d_mk_head_q8, d_ints + i, V, R, hd.st);
+                            else markov_add(row, d_mk_embed, d_mk_head, d_ints + i, V, R, hd.st);
+                            if (drafts_q) {
+                                sp.counter = dq_counter + (uint64_t) (T + i);
+                                maya::kernels::sample_draft(row, 1, V, sp, d_specq + T + i, d_ints + i + 1, hd.st);
+                            } else {
+                                maya::kernels::sample_tokens(row, 1, V, nullptr, 0, sp, d_ints + i + 1, hd.st);
+                            }
                         }
-                    });
-                }
-                for (int m = 0; m < nm; ++m) workers[(size_t) hg[(size_t) m]]->wait();
-                for (const std::string& em : derrs2)
-                    if (!em.empty()) {
-                        err = em;
-                        return false;
                     }
+                }
                 cudaSetDevice(hd.id);
-                confidence(hd.x, d_mk_embed, d_ints, d_conf, T, D, R, d_confv, hd.st);
-                CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) (T + 1) * 4, cudaMemcpyDeviceToHost, hd.st));
-                CK(cudaMemcpyAsync(h_w, d_confv, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
+                confidence(hd.x, d_mk_embed, d_ints, d_conf, T2_out, D, R, d_confv, hd.st);
+                CK(cudaMemcpyAsync(h_idx, d_ints, (size_t) (T2_out + 1) * 4, cudaMemcpyDeviceToHost, hd.st));
+                CK(cudaMemcpyAsync(h_w, d_confv, (size_t) T2_out * 4, cudaMemcpyDeviceToHost, hd.st));
                 CK(cudaStreamSynchronize(hd.st));
-                for (int i = 0; i < T; ++i) {
+                if (rtime_on) rtime.head_mk_ms += now_ms() - tc1;
+                for (int i = 0; i < T2_out; ++i) {
                     out.push_back(h_idx[i + 1]);
                     conf.push_back(std::min(0.99f, h_w[i] * chain_scale));
                 }
@@ -27148,7 +27488,7 @@ struct Model::Impl {
                         for (int r : sr.readers) {
                             unsigned* ap = sr.x_ack + ((size_t) slot * devs.size() + (size_t) r) * 32;
                             if (!chunk_sig.register_wait(ap, 1, 32, wp.win - 2)) {
-                                err = "chunk run aborted";
+                                err = chunk_sig.abort_reason();
                                 return false;
                             }
                             wait_flags_dma(ap, 1, 32, wp.win - 2, s);
@@ -27788,7 +28128,7 @@ struct Model::Impl {
         if (c.flow && pump_wait)
             while ((c.ev_bounds != nullptr ? cudaEventQuery(c.ev_bounds) : cudaStreamQuery(s)) == cudaErrorNotReady) {
                 if (chunk_sig.is_aborted()) {
-                    err = "chunk run aborted";
+                    err = chunk_sig.abort_reason();
                     return false;
                 }
                 if (!flow_pump(c, err)) return false;
@@ -27797,7 +28137,7 @@ struct Model::Impl {
         if (c.ev_bounds != nullptr) CK(cudaEventSynchronize(c.ev_bounds));
         else CK(cudaStreamSynchronize(s));
         if (chunk_sig.is_aborted()) {
-            err = "chunk run aborted";
+            err = chunk_sig.abort_reason();
             return false;
         }
         std::vector<int> b((size_t) n_vs + 1, 0);
@@ -28534,12 +28874,7 @@ struct Model::Impl {
                 }
                 if (li == 0) {   // the chunk's input: its embedding rows
                     if (k >= 2) CK(cudaEventSynchronize(c.emb_ev[slot]));
-                    for (int t = 0; t < T; ++t)
-                        std::memcpy(c.emb_host[slot] + (size_t) t * D, emb_row(p0 + t, toks[(size_t) (p0 + t)]),
-                                    (size_t) D * 2);
-                    CK(cudaMemcpyAsync(c.emb, c.emb_host[slot], (size_t) T * D * 2, cudaMemcpyHostToDevice, s));
-                    CK(cudaEventRecord(c.emb_ev[slot], s));
-                    embed(c.emb, T, c.h, D, H, s);
+                    if (!upload_chunk_embed(c, slot, p0, T, D, H, s, err)) return false;
                     init_pre(c.pre, T, s);
                 } else {   // or its state after the layer before
                     const Xfer x = chunk_xfer(c.lm_state + (size_t) k * hb, c, T, false);
@@ -28845,7 +29180,7 @@ struct Model::Impl {
             }
             if (x.n > 0) {
                 if (!chunk_sig.register_wait(sr.flag(sl), 1, 32, run.seq[(size_t) kk])) {
-                    err = "chunk run aborted";
+                    err = chunk_sig.abort_reason();
                     return false;
                 }
                 xfer_get_dma(x, sr.flag(sl), run.seq[(size_t) kk], st);
@@ -28871,6 +29206,7 @@ struct Model::Impl {
             late_async_used = false;
         };
         const auto take_late = [&](bool need_now = false) -> bool {
+            if (need_now) sync_late_src();
             if (!late.empty()) {
                 const bool use_async = async_late_src && !need_now && c.src_st != nullptr && c.src_done != nullptr;
                 cudaStream_t st = use_async ? c.src_st : s;
@@ -28883,7 +29219,6 @@ struct Model::Impl {
                     cudaEventRecord(chunk_done[(size_t) late_k], st) == cudaSuccess)
                     chunk_rec[(size_t) late_k].store(1, std::memory_order_release);
             }
-            if (need_now) sync_late_src();
             return true;
         };
         const bool trunk_participant_hand = trunk_participant && yc_active && !c.flow && !part_srv && !part_link();
@@ -28930,7 +29265,7 @@ struct Model::Impl {
             Chunk& a = *chunks[(size_t) L[(size_t) hand_il_in - 1].dev];
             const int nprev = L[(size_t) hand_il_in - 1].nm;
             if (chunk_sig.is_aborted()) {
-                err = "chunk run aborted";
+                err = chunk_sig.abort_reason();
                 return false;
             }
             if (a.hand_flag[pslot] == nullptr) return true;
@@ -28954,14 +29289,14 @@ struct Model::Impl {
                     if ((sl & 1) == 0) {
                         unsigned* fp = a.hand_flag[pslot] + (size_t) seg * 32;
                         if (!chunk_sig.register_wait(fp, 1, 32, pwin)) {
-                            err = "chunk run aborted";
+                            err = chunk_sig.abort_reason();
                             return false;
                         }
                         wait_flags_dma(fp, 1, 32, pwin, c.hand_st);
                     }
                 } else if (sl == 0) {
                     if (!chunk_sig.register_wait(a.hand_flag[pslot], nprev, 32, pwin)) {
-                        err = "chunk run aborted";
+                        err = chunk_sig.abort_reason();
                         return false;
                     }
                     wait_flags_dma(a.hand_flag[pslot], nprev, 32, pwin, c.hand_st);
@@ -28988,7 +29323,7 @@ struct Model::Impl {
         };
         for (int k = 0; k < nk; ++k) {
             if (chunk_sig.is_aborted()) {
-                err = "chunk run aborted";
+                err = chunk_sig.abort_reason();
                 return false;
             }
             if (run_yields) {
@@ -29001,7 +29336,7 @@ struct Model::Impl {
                     }
             }
             if (chunk_sig.is_aborted()) {
-                err = "chunk run aborted";
+                err = chunk_sig.abort_reason();
                 return false;
             }
             if (trunk_participant && !chunk_go(k)) {
@@ -29060,7 +29395,7 @@ struct Model::Impl {
             }
             for (int il = 0; il < g.nl; ++il) {
                 if (chunk_sig.is_aborted()) {
-                    err = "chunk run aborted";
+                    err = chunk_sig.abort_reason();
                     return false;
                 }
                 if (halt_now()) return halt_end(di, err);   // (one GPU: after the layer it is on)
@@ -29085,12 +29420,7 @@ struct Model::Impl {
                         if (!part_hand_h2d(*prx_hold[k % 2], chunk_xfer(nullptr, c, T, false), T, s, err)) return false;
                     } else if (il == 0) {
                         if (k >= 2) CK(cudaEventSynchronize(c.emb_ev[slot]));
-                        for (int t = 0; t < T; ++t)
-                            std::memcpy(c.emb_host[slot] + (size_t) t * D, emb_row(p0 + t, toks[(size_t) (p0 + t)]),
-                                        (size_t) D * 2);
-                        CK(cudaMemcpyAsync(c.emb, c.emb_host[slot], (size_t) T * D * 2, cudaMemcpyHostToDevice, s));
-                        CK(cudaEventRecord(c.emb_ev[slot], s));
-                        embed(c.emb, T, c.h, D, H, s);
+                        if (!upload_chunk_embed(c, slot, p0, T, D, H, s, err)) return false;
                         init_pre(c.pre, T, s);
                         c.h_inv_valid = false;
                     } else {
@@ -29134,7 +29464,7 @@ struct Model::Impl {
                                 for (int seg = 0; seg < 4; ++seg) {
                                     unsigned* fp = a.hand_flag[slot] + (size_t) seg * 32;
                                     if (!chunk_sig.register_wait(fp, 1, 32, wp.win)) {
-                                        err = "chunk run aborted";
+                                        err = chunk_sig.abort_reason();
                                         return false;
                                     }
                                     wait_flags_dma(fp, 1, 32, wp.win, s);
@@ -29156,7 +29486,7 @@ struct Model::Impl {
                                 }
                             } else {
                                 if (!chunk_sig.register_wait(a.hand_flag[slot], nprev, 32, wp.win)) {
-                                    err = "chunk run aborted";
+                                    err = chunk_sig.abort_reason();
                                     return false;
                                 }
                                 wait_flags_dma(a.hand_flag[slot], nprev, 32, wp.win, s);
@@ -29171,7 +29501,7 @@ struct Model::Impl {
                             }
                         } else {
                             if (!chunk_sig.register_wait(a.hand_flag[slot], 1, 32, wp.win)) {
-                                err = "chunk run aborted";
+                                err = chunk_sig.abort_reason();
                                 return false;
                             }
                             xfer_get(chunk_xfer(a.hand[slot], c, T, false, hr0, hrows, hcand), a.hand_flag[slot], wp.win, s);
@@ -29267,7 +29597,7 @@ struct Model::Impl {
                             if (k >= 2 && run.runs(k - 2, il + 1)) {
                                 unsigned* ap = lc.hand_ack + (size_t) slot * 8 * 32;
                                 if (!chunk_sig.register_wait(ap, nnext, 32, wp.win - 2)) {
-                                    err = "chunk run aborted";
+                                    err = chunk_sig.abort_reason();
                                     return false;
                                 }
                                 wait_flags_dma(ap, nnext, 32, wp.win - 2, c.hand_st);
@@ -29317,7 +29647,7 @@ struct Model::Impl {
                             if (k >= 2 && run.runs(k - 2, il + 1)) {
                                 unsigned* ap = lc.hand_ack + (size_t) slot * 8 * 32;
                                 if (!chunk_sig.register_wait(ap, nnext, 32, wp.win - 2)) {
-                                    err = "chunk run aborted";
+                                    err = chunk_sig.abort_reason();
                                     return false;
                                 }
                                 wait_flags_dma(ap, nnext, 32, wp.win - 2, s);
@@ -29365,7 +29695,7 @@ struct Model::Impl {
                         if (k >= 2 && run.runs(k - 2, il + 1)) {
                             unsigned* ap = c.hand_ack + (size_t) slot * 8 * 32;
                             if (!chunk_sig.register_wait(ap, nnext, 32, wp.win - 2)) {
-                                err = "chunk run aborted";
+                                err = chunk_sig.abort_reason();
                                 return false;
                             }
                             wait_flags(ap, nnext, 32, wp.win - 2, s);
@@ -32036,7 +32366,20 @@ struct Model::Impl {
         std::vector<std::string> errs(devs.size());
         halted = false;
         admission.reset_run();
-        chunk_sig.reset_run();
+        std::chrono::seconds host_wait{};
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        // On a multi-group CUDA layer split (--tp 1 or --tp N, including n@g back splits), cuBLAS
+        // can lazily load a cubin for a remainder slab or unseen chunk length. A pending cross-group
+        // stream wait on that GPU can then block cuLibraryGetModule behind libcublasLt's global lock
+        // while upstream GPUs wait on the same lock (#1948, #2105). Observe each cross-group signal
+        // on the host before queuing its stream wait.
+        if (groups.size() > 1 && !part_srv && !part_link()) {
+            const char* v = std::getenv("DS4_XFER_TIMEOUT_S");
+            const int seconds = (v != nullptr && *v != '\0') ? std::atoi(v) : 600;
+            if (seconds > 0) host_wait = std::chrono::seconds(seconds);
+        }
+#endif
+        chunk_sig.reset_run(host_wait);
         for (auto& G : groups) {
             if (G.cpre) G.cpre->drain();
             if (G.hred) G.hred->drain();
@@ -32317,7 +32660,7 @@ struct Model::Impl {
             return false;
         }
         if (run_aborted) {
-            err = "chunk run aborted";
+            err = chunk_sig.abort_reason();
             return false;
         }
         const bool yielded = !part_run && admission.yielding.load(std::memory_order_acquire);
@@ -36688,8 +37031,8 @@ struct Model::Impl {
         }
         if (rtime.n_verify > 0 || rtime.n_draft > 0) {
             std::fprintf(stderr,
-                         "ROUND_TIMING: draft_n=%lld mtp=%.3fms head+mk=%.3fms | verify_n=%lld vfwd+samp=%.3fms roll=%.3fms seed=%.3fms\n",
-                         (long long) rtime.n_draft,
+                         "ROUND_TIMING: draft_n=%lld chain_n=%lld mtp=%.3fms head+mk=%.3fms | verify_n=%lld vfwd+samp=%.3fms roll=%.3fms seed=%.3fms\n",
+                         (long long) rtime.n_draft, (long long) chain_calls,
                          rtime.n_draft ? rtime.mtp_ms / rtime.n_draft : 0.0,
                          rtime.n_draft ? rtime.head_mk_ms / rtime.n_draft : 0.0,
                          (long long) rtime.n_verify,

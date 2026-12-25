@@ -9,6 +9,8 @@
 #include "nc_vision.h"
 #include "gpu/nc_tiers.h"
 
+#include <chrono>
+#include <thread>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -18,6 +20,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -243,6 +246,7 @@ class MockBackend final : public nc::backend {
   public:
     int fail_seq_after = -1;
     int fail_counters_after = -1;
+    int prompt_ms = 0;  // how long an append of more than one input takes
     int seq_calls = 0;
     mutable int counters_calls = 0;
 
@@ -280,6 +284,7 @@ class MockBackend final : public nc::backend {
     void seq_copy(int32_t src, int32_t dst) override { seq_lens_[(size_t) dst] = seq_lens_[(size_t) src]; }
     int64_t seq_len(int32_t s) const override { return seq_lens_[(size_t) s]; }
     nc::append_result append(int32_t seq, const nc::seq_input & in, const nc::append_options & opt) override {
+        if (prompt_ms > 0 && in.n > 1) { std::this_thread::sleep_for(std::chrono::milliseconds(prompt_ms)); }
         seq_lens_[(size_t) seq] += in.n;
         counters_.inputs += (uint64_t) in.n;
         nc::append_result r;
@@ -460,6 +465,108 @@ void test_serve_robustness() {
             caught = std::string(e.what()).find("simulated counters failure") != std::string::npos;
         }
         check(caught, "serve_run_unwind_no_terminate");
+    }
+
+    // 4. Budgeted mixed scheduling (--parallel 3): decode-first + 4-token round budget with a
+    // round-robin cursor. Writer rid=10 (2-token prompt) must emit its first token before reader
+    // rid=12 is prompted at all; the two 20-token readers alternate PP chunks, each chunk <= 4 tokens.
+    {
+        MockBackend be;
+        nc::serve_options opt;
+        opt.n_ctx = 64;
+        opt.parallel = 3;
+        opt.end_ids = {1};
+        opt.watchdog_s = 0.0;
+        opt.decode_first = true;
+        opt.prefill_budget = 4;
+        opt.mixed_chunk = 4;
+        std::string long_ids;
+        for (int i = 0; i < 20; ++i) {
+            long_ids += (i ? "," : "");
+            long_ids += "2";
+        }
+        SyncGate gate;
+        std::string out_s;
+        GatedOutBuf obuf(out_s, gate);
+        GatedInBuf ibuf("GEN 4 rid=10 temperature=0 2,3\nGEN 2 rid=11 temperature=0 " + long_ids +
+                            "\nGEN 2 rid=12 temperature=0 " + long_ids + "\n",
+                        3, "QUIT\n", gate);
+        std::istream in(&ibuf);
+        std::ostream out(&obuf);
+        std::ostringstream log;
+        nc::serve_session sess(be, opt, in, out, log);
+        const int rc = sess.run();
+        gate.close();
+        check(rc == 0, "serve_sched_rc0");
+        check(out_s.find("DONE 10 4 2 ") != std::string::npos, "serve_sched_writer_done", out_s);
+        check(out_s.find("DONE 11 2 20 ") != std::string::npos, "serve_sched_reader11_done", out_s);
+        check(out_s.find("DONE 12 2 20 ") != std::string::npos, "serve_sched_reader12_done", out_s);
+        const size_t t10 = out_s.find("\nT 10 ");
+        const size_t pp12 = out_s.find("\nPP 12 ");
+        check(t10 != std::string::npos && pp12 != std::string::npos && t10 < pp12,
+              "serve_sched_decode_first_before_reader12", out_s);
+        std::vector<int64_t> pp_rids;
+        std::map<int64_t, int64_t> last_read;
+        bool chunks_bounded = true;
+        std::istringstream lines(out_s);
+        std::string line;
+        while (std::getline(lines, line)) {
+            if (line.rfind("PP ", 0) != 0) {
+                continue;
+            }
+            std::istringstream f(line);
+            std::string tag;
+            int64_t rid = -1, read = 0, reused = 0;
+            f >> tag >> rid >> read;
+            for (int i = 0; i < 3; ++i) {
+                std::string skip;
+                f >> skip;
+            }
+            f >> reused;
+            pp_rids.push_back(rid);
+            const int64_t prev = last_read.count(rid) ? last_read[rid] : reused;
+            if (read - prev > 4 || read - prev <= 0) {
+                chunks_bounded = false;
+            }
+            last_read[rid] = read;
+        }
+        check(chunks_bounded, "serve_sched_chunks_within_budget", out_s);
+        const std::vector<int64_t> want{10, 11, 12, 11, 12};
+        check(pp_rids.size() >= want.size() && std::equal(want.begin(), want.end(), pp_rids.begin()),
+              "serve_sched_round_robin_pp_order", out_s);
+    }
+
+    // 5. par_share (--parallel 2): a 12-token answer next to a 40-token prompt read in chunks of 4, 50 ms each. With one
+    // step a round the read is over first; with equal time the answer is done after a chunk or two.
+    for (const double share : {0.0, 1.0}) {
+        MockBackend be;
+        be.prompt_ms = 50;
+        nc::serve_options opt;
+        opt.n_ctx = 64;
+        opt.parallel = 2;
+        opt.end_ids = {1};
+        opt.watchdog_s = 0.0;
+        opt.prefill_chunk = 4;
+        opt.par_share = share;
+        std::string long_ids = "2";
+        for (int i = 1; i < 40; ++i) { long_ids += ",2"; }
+        SyncGate gate;
+        std::string out_s;
+        GatedOutBuf obuf(out_s, gate);
+        GatedInBuf ibuf("GEN 12 rid=10 temperature=0 2,3\nGEN 2 rid=11 temperature=0 " + long_ids + "\n", 2, "QUIT\n", gate);
+        std::istream in(&ibuf);
+        std::ostream out(&obuf);
+        std::ostringstream log;
+        nc::serve_session sess(be, opt, in, out, log);
+        const int rc = sess.run();
+        gate.close();
+        const std::string name = share > 0.0 ? "serve_par_share_on" : "serve_par_share_off";
+        const size_t done10 = out_s.find("DONE 10 12 2 ");
+        const size_t done11 = out_s.find("DONE 11 2 40 ");
+        const size_t last_pp = out_s.rfind("\nPP 11 ");
+        check(rc == 0 && done10 != std::string::npos && done11 != std::string::npos && last_pp != std::string::npos,
+              (name + "_done").c_str(), out_s);
+        check((done10 < last_pp) == (share > 0.0), (name + "_order").c_str(), out_s);
     }
 }
 

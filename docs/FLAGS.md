@@ -46,7 +46,7 @@ For the exhaustive list of low-level `MAYA_*` tuning variables and JSON config k
 | Feature / Flag | `maya` (GLM) | `maya-ds4` (DeepSeek) | `maya-mm3` (MiniMax) | `maya-hy4` (Hy4) | `maya-ik2` (Inkling 2) | `maya-ling` (Ling 3.2) | `maya-qwen4moe` (Qwen4) | `maya-nemochonk` (Mistral 5 Nano) | `maya-metal` (Apple Silicon) |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`--serve`** (server protocol) | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| **`--parallel N`** (concurrent requests) | 1–8 | 1–8 | 1–8 | No (1) | 1–8 (Mini only) | No (1) | Yes | Yes | No (1) |
+| **`--parallel N`** (concurrent requests) | 1-8 | 1-8 | 1-8 | 1-8 (interleaved) | 1-8 (Mini only) | No (1) | Yes | Yes | No (1) |
 | **`id_slot`** (API slot pinning, v1.2.31+) | No | No | No | No | No | No | No | Yes | No |
 | **Context flag** | `--max-context` | `--max-context` | `--max-context` | `--max-context` | `--max-context` / `--ctx` | `--max-context` / `--ctx` | `--max-context` / `--ctx` | `--max-context` / `--ctx` | `--max-context` |
 | **KV cache precision** | `--kv` (`fp16`, `int8`, `q4_0`, `k8v4`) | Env / auto | `--kv-cache` (`bf16`, `int8`, `fp8`, `fp4`, `K,V`) | `--kv` (`auto`, `f16`, `q8`) | Env (`IK2_KV_*`) | `--kv` (`fp16`, `q8`) | `--kv` (`f16`, `q8`) | `--kv` (`auto`, `f16`, `q8`, `f32`) | `--kv-f16`, `--kv-f32` |
@@ -127,7 +127,7 @@ Run `./maya.sh <flags>` on Linux/macOS or `START-MAYA.bat <flags>` on Windows.
 | `--host ADDR` | IP / hostname | `127.0.0.1` | Bind address for the dashboard and API. Use `0.0.0.0` to allow LAN/remote access (always pair with `--api-key`). |
 | `--port N` | integer | `8080` | TCP port for the web dashboard and API. |
 | `--api-key KEY` | string | unset | Require `Authorization: Bearer <KEY>` or `x-api-key: <KEY>` on API endpoints and the dashboard. |
-| `--parallel N` | `1`–`8` | `1` | Decode up to `N` concurrent requests together (GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Inkling 2 Mini; also supported on `maya-qwen4moe` and `maya-nemochonk`). Each extra slot takes context VRAM from the expert cache. MiniMax disables KV streaming and DSpark when `N > 1`; Inkling 2 Mini disables drafting when `N > 1`. |
+| `--parallel N` | `1`-`8` | `1` | Decode up to `N` concurrent requests together (GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Hy4-Flash, Inkling 2 Mini; also supported on `maya-qwen4moe` and `maya-nemochonk`). Each extra slot takes context VRAM from the expert cache. MiniMax disables KV streaming and DSpark when `N > 1`; Inkling 2 Mini requires all experts on one GPU and disables drafting when `N > 1`; Hy4-Flash interleaves one decode step per conversation per turn on the layer split or host-backed helper split (disables `--tp > 1`, `--gpu-fetch`, `--snap-every`, and `--kv-spill` when `N > 1`). |
 | `--env KEY=VALUE` | repeatable | none | Persist an engine environment variable into `maya-<model>.json` (e.g. `--env MAYA_GLM_RAM_HEADROOM_GB=4`). Can be passed multiple times. |
 
 ### Speed, Drafting & Calibration
@@ -214,16 +214,16 @@ All engine binaries accept `--help` for their built-in flag summary and `--serve
 
 **Binary:** `maya-nemochonk` (`src/nemochonk/nc_main.cpp`) · **Backends:** `cpu`, `cuda`, `hip`, `sycl`
 
-In **Models → Engine settings**, choose **Answers at once** (1–8, default 1) and **Drafting**. Each active conversation has its own cache, sampler and draft history. Increasing the limit reserves more memory. The cross-vendor NVIDIA and AMD helper requires a single conversation.
+In **Models → Engine settings**, choose **Answers at once** (1-8, default 1) and **Drafting**. Each active conversation has its own cache, sampler and draft history. Increasing the limit reserves more memory. The cross-vendor NVIDIA and AMD helper requires a single conversation.
 
 **Auto** can use the model’s MTP layer when available and match repeated text in the current conversation. **MTP** and **Lookup** select one source. **Both** requires the MTP layer and also enables prompt lookup. **Off** generates one token per step. The full model verifies every proposal. **Settings → About and updates** shows the running capacity and draft sources. **Monitor** shows draft acceptance.
 
 The launcher accepts `--parallel 2 --drafting auto` for two simultaneous chats. Each chat gets a turn to verify a window of proposed tokens. Plain requests still share a batch. More slots let more requests make progress together. Overall speed depends on the model, hardware and workload.
 
-- **Model & hardware:** `--model` / `--gguf` / `-m FILE`, `--backend cpu|cuda|hip|sycl`, `--gpus 0,1`, `--discrete-only` (ignore iGPU/APU when discrete GPUs are present), `--layer-split auto|N0,N1`, `--reserve-gb G`, `--ram-gb N` (RAM cap in GiB for offloaded experts), `--expert-cache auto|MIB`, `--cpu-threads N`.
-- **Context & KV cache:** `--max-context` / `--ctx N`, `--kv auto|f16|q8|f32` (`auto` keeps F16 up to 512K, then switches in-place to Q8), `--kv-streaming auto|on|off`, `--kv-resident N`, `--prefill-chunk N` / `--prefill auto|N`, `--parallel N`, `--prompt-cache N` (0–64 restore points).
+- **Model & hardware:** `--model` / `--gguf` / `-m FILE`, `--backend cpu|cuda|hip|sycl`, `--gpus 0,1`, `--discrete-only` (ignore iGPU/APU when discrete GPUs are present), `--layer-split auto|N0,N1`, `--reserve-gb G[,G]` (one `G` for every GPU, or one value per GPU in order: e.g. `8,0` keeps 8 GB free on the first card), `--ram-gb N` (RAM cap in GiB for offloaded experts), `--expert-cache auto|MIB`, `--cpu-threads N`.
+- **Context & KV cache:** `--max-context` / `--ctx N`, `--kv auto|f16|q8|f32` (`auto` keeps F16 up to 512K, then switches in-place to Q8), `--kv-streaming auto|on|off`, `--kv-resident N`, `--prefill-chunk N` / `--prefill auto|N`, `--parallel N`, `--prompt-cache N` (0-64 restore points).
 - **Drafting & vision:** `--drafting auto|on|off|mtp|lookup|mtp+lookup`, `--mtp FILE`, `--spec-min-p P`, `--mmproj FILE`, `--vision-cpu`, `--vision-threads N`.
-- **Ablation & one-shot:** `--ablate FILE`, `--ablate-default on|off`, `--ablate-layer N`, `--ablate-scale F`, `--ids` / `--prompt-ids` / `--tokens`, `-n` / `--n-predict N`, `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--seed`, `--greedy`, `--print-text`, `--no-stop`, `--repeatable` (**v1.2.32+**: deterministic across starts — fixed `draft_policy` curve + fixed prefill seeds + no startup BW probe/runtime promotion), `--info`, `--backends`, `--version`, `--license`.
+- **Ablation & one-shot:** `--ablate FILE`, `--ablate-default on|off`, `--ablate-layer N`, `--ablate-scale F`, `--ids` / `--prompt-ids` / `--tokens`, `-n` / `--n-predict N`, `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--seed`, `--greedy`, `--print-text`, `--no-stop`, `--repeatable` (**v1.2.32+**: deterministic across starts - fixed `draft_policy` curve + fixed prefill seeds + no startup BW probe/runtime promotion), `--info`, `--backends`, `--version`, `--license`.
 - **Key environment variables:**
   - `MAYA_NC_REPEATABLE=1` (**v1.2.32+**): Same as `--repeatable` (off by default, zero speed cost to default runs). Freezes `draft_policy` to its fixed cost curve, uses fixed prefill stage cost seeds, skips `MAYA_NC_BW_PROBE`, and disables runtime expert promotion/rebalancing/hot-swapping.
   - `MAYA_NC_CPU_FLOW=0` (**v1.2.31+**): Use the two-pass CPU-lane path (all up bands, then all down bands) instead of the default single-socket flow pipeline (`1`). Useful on multi-core CPUs where the flow pipeline decodes slowly; outputs match the default.
@@ -232,7 +232,8 @@ The launcher accepts `--parallel 2 --drafting auto` for two simultaneous chats. 
   - `MAYA_NC_CPU_MOE`: Override automatic CPU-lane vs. PCIe expert streaming (`0` disables CPU MoE).
   - `MAYA_NC_HOT_SWAP`: Enable/disable dynamic hot-expert VRAM swapping (default `1` when staging).
   - `MAYA_NC_P2P_PROBE`: Control multi-GPU P2P round-trip probing.
-  - `MAYA_NC_SLOT_KEEP=1` (plus `MAYA_NC_SLOT_CAP`, `MAYA_NC_SLOT_MIN`, `MAYA_NC_SLOT_MIB`, `MAYA_NC_SLOT_FILE`, `MAYA_NC_SLOT_FILE_MIB`; `MAYA_Q4_SLOT_*` aliases also accepted): Park idle conversations (KV cache + GDP recurrent state + restore points) in RAM on session switches and persist to `.ncslots` on disk across restarts (CPU, CUDA, HIP, and SYCL backends).
+  - `MAYA_NC_SLOT_KEEP=1` (plus `MAYA_NC_SLOT_CAP`, `MAYA_NC_SLOT_MIN`, `MAYA_NC_SLOT_MIB`, `MAYA_NC_SLOT_FILE`, `MAYA_NC_SLOT_FILE_MIB`, `MAYA_NC_SLOT_POINTS`, `MAYA_NC_SLOT_SHARE`; `MAYA_Q4_SLOT_*` aliases also accepted): Park idle conversations (KV cache + GDP recurrent state + restore points) in RAM on session switches and persist to `.ncslots` on disk across restarts (CPU, CUDA, HIP, and SYCL backends).
+  - `MAYA_NC_PAR_SHARE=<x>` (default `0`): With `--parallel N`, how long answers under way go on after each round of prompt chunks, as a multiple of the time those chunks took. `0` is one token a round, `1` splits the time equally, so a short request finishes much sooner next to a long read. A waiting request ends the turn early. Not used with `MAYA_NC_DECODE_FIRST=1`, which has its own limits.
   - `id_slot`: Supported in API requests when running with `--parallel N` (**v1.2.31+**).
 
 #### NemoChonk CUDA cache options
@@ -248,7 +249,7 @@ Replace the cache options in the **engine** command or saved `args` with one of 
 | `--k kvarn5 --v kvarn5 --kv-tail 1024` | 5-bit keys and values with an FP16 precision tail (PT) |
 | `--k kvarn6 --v kvarn6 --kv-tail 1024 --kv-kvarn-iters 16` | 6-bit keys and values with PT and explicit fitting passes |
 
-Choose both `--k` and `--v` independently from `kvarn2` through `kvarn8`. Omit `--kv` for these pairs. Only KVarN accepts `--kv-kvarn-iters` (8 or 16 fitting passes, default 16). Set PT to a multiple of 128 from zero (default) through the context size. A positive PT requires Q8 or KVarN. In KVarN, PT covers positions in completed groups. The current open group adds 1–128 FP16 positions, even at PT zero.
+Choose both `--k` and `--v` independently from `kvarn2` through `kvarn8`. Omit `--kv` for these pairs. Only KVarN accepts `--kv-kvarn-iters` (8 or 16 fitting passes, default 16). Set PT to a multiple of 128 from zero (default) through the context size. A positive PT requires Q8 or KVarN. In KVarN, PT covers positions in completed groups. The current open group adds 1-128 FP16 positions, even at PT zero.
 
 Setup preserves a saved custom profile unless you explicitly select a standard format. The Models page shows it as **Custom**. Restart the engine after changing profiles. Widths, fit count, tail and layout identify compatible saved state. Start fresh when they change.
 
@@ -277,7 +278,7 @@ python tools/nemochonk/kv_quick.py --control $control --engine build/nc/maya-nem
 
 **Binary:** `maya-qwen4moe` (`src/qwen4moe/q4_main.cpp`) · **Backends:** `cpu`, `cuda`, `hip`, `sycl` · **Full switch list:** [docs/qwen4moe/SWITCHES.md](qwen4moe/SWITCHES.md)
 
-- **Model & placement:** `--model` / `--gguf` / `-m FILE`, `--ple FILE` (separate n-gram table), `--mtp FILE` (separate Q8_0 MTP drafter), `--mmproj FILE`, `--backend cpu|cuda|hip|sycl`, `--gpus L`, `--layer-split auto|N0,N1`, `--reserve-gb G`, `--cpu-threads N`.
+- **Model & placement:** `--model` / `--gguf` / `-m FILE`, `--ple FILE` (separate n-gram table), `--mtp FILE` (separate Q8_0 MTP drafter), `--mmproj FILE`, `--backend cpu|cuda|hip|sycl`, `--gpus L`, `--layer-split auto|N0,N1`, `--reserve-gb G[,G]` (one `G` for every GPU, or one value per GPU in order: e.g. `8,0` keeps 8 GB free on the first card), `--cpu-threads N`.
 - **Context, concurrency & drafting:** `--max-context` / `--ctx N` (default up to `32768`), `--kv f16|q8`, `--prefill-chunk N` / `--prefill auto|N` (default `512`), `--parallel N`, `--prompt-cache N` (default `8`), `--drafting auto|on|off|mtp|lookup|mtp+lookup`, `--spec-min-p P` (default `0.5`).
 - **Calibration, ablation & parity:** `--cal-file FILE`, `--ignore-cal`, `--recalibrate`, `--repeatable` (bit-exact across runs/lanes; forces FP32 prefill residual), `--ablate FILE` (`--ablate-default`, `--ablate-layer`, `--ablate-scale`), `--control-vector FILE`, `--control-vector-scaled`, `--control-vector-layer-range A B`, `--cvec-mode add|project`, `--cvec-dir per-layer|single:L`.
 - **Scoring & diagnostics:** `--info`, `--check-file`, `--ppl FILE`, `--kld FILE`, `--kld-save OUT`, `--chunks N`, `--bench-lane [LAYER]`, `--parts-check`, `--parts N`, `--dump-logits FILE`, `--encode-image` / `--dump-image` / `--size WxH`.
@@ -294,7 +295,7 @@ python tools/nemochonk/kv_quick.py --control $control --engine build/nc/maya-nem
 **Binary:** `maya-ds4` (`src/ds4/ds4_main.cpp`) · **Backends:** CUDA, HIP, Intel SYCL (1214 experimental)
 
 - **Model & placement:** `--pack DIR`, `--gpus 0,1,...`, `--tp N` (tensor-parallel group size), `--layer-split`, `--max-context N`, `--reserve-mib N`, `--vram-experts F`, `--cpu-threads N`, `--threads on|off`, `--mmap-experts on|off|auto`, `--ssd-cache GB|auto|off`, `--ssd-policy lru|lfu`, `--expert-profile FILE|none`, `--no-expert-cache`, `--profile-readonly`, `--profile-out OUT`.
-- **Concurrency, drafting & parity:** `--parallel N` (`1`–`8`), `--prefill-chunk N`, `--dspark on|off|none`, `--dspark-conf F`, `--suffix-draft N`, `--vision on|off`, `--experts N` (lossy: route top-N only), **`--repeatable`** (**v1.2.31+**: pins expert placement with `--no-expert-cache`, no PCIe lane split, read-only profile, and enables last-token decode windowing for deterministic solo and concurrent parity).
+- **Concurrency, drafting & parity:** `--parallel N` (`1`-`8`), `--prefill-chunk N`, `--dspark on|off|none`, `--dspark-conf F`, `--suffix-draft N`, `--vision on|off`, `--experts N` (lossy: route top-N only), **`--repeatable`** (**v1.2.31+**: pins expert placement with `--no-expert-cache`, no PCIe lane split, read-only profile, and enables last-token decode windowing for deterministic solo and concurrent parity).
 - **Ablation & diagnostics:** `--ablate FILE` (`--ablate-layer`, `--ablate-scale`, `--ablate-default`), `--pack-info`, `--profile-run FILE`, `--spec-eval FILE`, `--ppl FILE`, `--sampler-test N`, `--multi-check`, `--parts-check`, `--marks-check`, `--graphs-check`, `--version`.
 - **Key environment variables:**
   - `MAYA_DS4_SLOT_KEEP=1` & `MAYA_DS4_KEEP_THINKING=1`: Park conversations across turns/restarts and keep `reasoning_content` in tool-less chats so prefix reuse hits.
@@ -307,7 +308,7 @@ python tools/nemochonk/kv_quick.py --control $control --engine build/nc/maya-nem
 
 **Binary:** `maya-hy4` (`src/hy4/hy4_main.cpp`) · **Backends:** CUDA, HIP, Intel SYCL (experimental)
 
-- **Model & placement:** `--pack DIR`, `--gpus LIST`, `--layer-split auto|LIST`, `--tp auto|N`, `--main-gpu ID`, `--max-context N`, `--reserve-gb G`, `--vram-experts F`, `--cpu-threads N`, `--pin-experts`, `--pin-engram`, `--gpu-fetch`, `--profile FILE`, `--profile-out FILE`, `--room-report`.
+- **Model & placement:** `--pack DIR`, `--gpus LIST`, `--layer-split auto|LIST`, `--tp auto|N`, `--main-gpu ID`, `--max-context N`, `--reserve-gb G[,G]` (one `G` for every GPU, or one value per GPU in order: e.g. `8,0` keeps 8 GB free on the first card), `--vram-experts F`, `--cpu-threads N`, `--pin-experts`, `--pin-engram`, `--gpu-fetch`, `--profile FILE`, `--profile-out FILE`, `--room-report`.
 - **KV cache & prefill:** `--kv auto|f16|q8`, `--kv-streaming auto|on|off`, `--kv-resident N`, `--kv-spill auto|on|off`, `--kv-spill-dir DIR`, `--chunk auto|N`, `--snap-every N`.
 - **Drafting & vision:** `--drafting auto|on|off|mtp|dfly2`, `--mtp`, `--dfly2`, `--draft N`, `--draft-floor F`, `--draft-more N`, `--draft-sure F`, `--draft-streak N`, `--lookup on|off`, `--lookup-max N`, `--lookup-match N`, `--lookup-hot N`, `--vision on|off`.
 - **Diagnostics:** `--kld FILE`, `--kld-topk FILE`, `--kld-save OUT`, `--chunks N`, `--bench-lane LAYER`, `--bench-experts N`, `--bench-tokens N`, `--trace N`, `--verbose`.
@@ -327,7 +328,7 @@ python tools/nemochonk/kv_quick.py --control $control --engine build/nc/maya-nem
 
 **Binary:** `maya-ling` (`src/ling/ling_main.cu`) · **Backends:** CUDA, HIP
 
-- **Model & placement:** `--gguf` / `--model` / `-m FILE`, `--gpus` / `--device LIST`, `--layer-split N0,N1`, `--auto-sort-gpus` / `--no-auto-sort-gpus`, `--offload auto|gpu|mix|cpu`, `--mix-k-gpu N`, `--expert-vram-gib F`, `--pin-ram-gib F`, `--ram-cap-gib F`, `--reserve-gb F`, `--cpu-threads N`, `--direct` / `--no-direct`, `--no-graph`, `--no-cache-warm`, `--no-promo`.
+- **Model & placement:** `--gguf` / `--model` / `-m FILE`, `--gpus` / `--device LIST`, `--layer-split N0,N1`, `--auto-sort-gpus` / `--no-auto-sort-gpus`, `--offload auto|gpu|mix|cpu`, `--mix-k-gpu N`, `--expert-vram-gib F`, `--pin-ram-gib F`, `--ram-cap-gib F`, `--reserve-gb F[,F]` (one `F` for every GPU, or one value per GPU in order: e.g. `8,0` keeps 8 GB free on the first card), `--cpu-threads N`, `--direct` / `--no-direct`, `--no-graph`, `--no-cache-warm`, `--no-promo`.
 - **Context, prefill & drafting:** `--ctx` / `--max-context N`, `--kv fp16|q8`, `--prefill-chunk N`, `--prefill-block N`, `--ep` / `--no-ep`, `--drafting auto|on|off`, `--mtp`, `--spec-k 0|1|2|3|auto`, `--draft-floor F` (default `0.50`), `--draft-cum F` (default `0.25`), `--lookup on|off`, `--lookahead on|off`, `--mmproj PATH`, `--vision off`.
 - **Parity, profiles & restore:** `--repeatable`, `--lane-parity`, `--profile PATH`, `--profile-out PATH`, `--no-profile`, `--cal-file PATH`, `--recalibrate`, `--restore-dir DIR`, `--restore-dir-max-mb N`.
 - **Diagnostics:** `--mtp-check`, `--bench-lane`, `--dump-decode-logits PATH`, `--prompt-ids FILE`, `--prompt TEXT`, `--n-predict N`, `--temp`, `--top-k`, `--top-p`, `--seed`, `--print-text`, `--no-stop`. See [docs/LING.md](LING.md).
@@ -336,8 +337,8 @@ python tools/nemochonk/kv_quick.py --control $control --engine build/nc/maya-nem
 
 **Binary:** `maya-mm3` (`src/mm3/mm3_main.cpp`) · **Backends:** CUDA, HIP
 
-- **Model & placement:** `--pack DIR`, `--gpus LIST`, `--layer-split auto|L,L,...`, `--tp 1|2|4`, `--tp-chunk N`, `--tp-ffn-rows N`, `--max-context N`, `--cache-gb X`, `--reserve-gb X`, `--staging N`, `--resident-cap N`, `--cpu-threads N`, `--no-pin-pool`, `--no-fast-decode`, `--no-promote`, `--promote-lag N`, `--expert-profile FILE`, `--profile FILE`, `--profile-out FILE`.
-- **KV cache & concurrency:** `--kv-cache F|K,V` (`bf16`, `int8`, `fp8`, `fp4`, or e.g. `k8v4`; default `int8`), `--kv-rot` / `--kv-rotate on|off`, `--kv-streaming on|off`, `--kv-resident N`, `--parallel N` (`1`–`8`), `--chunk N`.
+- **Model & placement:** `--pack DIR`, `--gpus LIST`, `--layer-split auto|L,L,...`, `--tp 1|2|4`, `--tp-chunk N`, `--tp-ffn-rows N`, `--max-context N`, `--cache-gb X`, `--reserve-gb X[,X]` (one `X` for every GPU, or one value per GPU in order: e.g. `8,0` keeps 8 GB free on the first card), `--staging N`, `--resident-cap N`, `--cpu-threads N`, `--no-pin-pool`, `--no-fast-decode`, `--no-promote`, `--promote-lag N`, `--expert-profile FILE`, `--profile FILE`, `--profile-out FILE`.
+- **KV cache & concurrency:** `--kv-cache F|K,V` (`bf16`, `int8`, `fp8`, `fp4`, or e.g. `k8v4`; default `int8`), `--kv-rot` / `--kv-rotate on|off`, `--kv-streaming on|off`, `--kv-resident N`, `--parallel N` (`1`-`8`), `--chunk N`.
 - **Drafting, vision & ablation:** `--dspark on|off`, `--dspark-conf F` (default `0.7`), `--dspark-cost X`, `--suffix-draft N`, `--vision on|off`, `--vision-gpu ID`, `--ablate FILE` (`--ablate-layer`, `--ablate-scale`, `--ablate-default`).
 - **Calibration & diagnostics:** `--prefill-gemm blas|hipblaslt|auto`, `--prefill-tune FILE`, `--no-prefill-tune`, `--calibrate-prefill OUT.json`, `--calibrate-decode OUT.json`, `--score REF`, `--write-ref OUT`, `--ppl N`, `--rows-check G`, `--verbose`.
 - **Key environment variables:** `CUBLAS_WORKSPACE_CONFIG` (auto-set to `:4096:8` for deterministic cuBLAS if unset), `MAYA_MM3_TIMER_MS` (Windows timer resolution, default `1`). See [docs/SETTINGS.md](SETTINGS.md#minimax-m31-flash).
@@ -347,7 +348,7 @@ python tools/nemochonk/kv_quick.py --control $control --engine build/nc/maya-nem
 **Binary:** `maya` (`src/program/generate.cpp`) · **Backends:** CUDA, HIP, Intel SYCL (experimental)
 
 - **Model & placement:** `--glm-pack DIR` (or `--pack DIR`), `--layer-split`, `--split-device`, `--expert-cache auto|N`, `--vram-reserve-mib N` (default `700`), `--vram-reserve-later-mib N`, `--glm-ram-resident`, `--glm-ram-slack N`, `--mmap-experts`, `--expert-profile FILE`, `--expert-profile-save FILE`, `--expert-profile-save-every N`, `--pcie-frac`, `--pcie-mode`, `--pool-workers N`.
-- **Context, KV cache & concurrency:** `--max-context N`, `--kv fp16|int8|q4_0|k8v4`, `--kv-streaming on|off`, `--kv-resident N`, `--parallel N` (`1`–`8`), `--prefill`, `--prompt-cache`, `--prompt-cache-root DIR`, `--prompt-cache-every N`.
+- **Context, KV cache & concurrency:** `--max-context N`, `--kv fp16|int8|q4_0|k8v4`, `--kv-streaming on|off`, `--kv-resident N`, `--parallel N` (`1`-`8`), `--prefill`, `--prompt-cache`, `--prompt-cache-root DIR`, `--prompt-cache-every N`.
 - **Drafting, vision & ablation:** `--mtp`, `--mtp-window`, `--mtp-max-t`, `--dflash GGUF`, `--spec`, `--spec-min-p P`, `--suffix-draft`, `--vision`, `--ablate GGUF` (`--ablate-layer`, `--ablate-scale`, `--ablate-default`), `--control-vector` (`--control-vector-scaled`, `--control-vector-layer-range`, `--cvec-mode`, `--cvec-dir`).
 - **Key environment variables:**
   - `MAYA_GLM_SLOT_KEEP=1` & `MAYA_GLM_SLOT_DAYS` (default `7`): Park conversations on disk across engine restarts.
@@ -367,6 +368,6 @@ python tools/nemochonk/kv_quick.py --control $control --engine build/nc/maya-nem
 ## Known Current Limitations
 
 - **`id_slot` API slot pinning (v1.2.31+):** Currently supported on `maya-nemochonk` only; requests specifying `id_slot >= 0` on other engines return a clear HTTP 400 error rather than silently ignoring the slot.
-- **`--parallel N` restrictions:** Supported on GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash (disables KV streaming and DSpark while `N > 1`), Inkling 2 Mini (single-GPU all-VRAM only; disables drafting while `N > 1`), Qwen4-35B-A3B, and Mistral 5 Nano. Hy4-Flash, Ling-3.2-air, Inkling 2 Small, and Qwen-3.8-Flash-Next serve one request at a time.
+- **`--parallel N` restrictions:** Supported on GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash (disables KV streaming and DSpark while `N > 1`), Hy4-Flash (interleaved per-conversation steps on layer split or helper split; disables `--tp > 1`, `--gpu-fetch`, `--snap-every`, and `--kv-spill` while `N > 1`), Inkling 2 Mini (single-GPU all-VRAM only; disables drafting while `N > 1`), Qwen4-35B-A3B, and Mistral 5 Nano. Ling-3.2-air, Inkling 2 Small, and Qwen-3.8-Flash-Next serve one request at a time.
 - **Intel Arc (`--backend intel`):** Discrete Arc GPUs (A/B-series, >=8 GB) only; integrated Intel graphics are not supported. On Linux/WSL2, `UR_L0_USE_IMMEDIATE_COMMANDLISTS=1` is auto-enabled by `maya.py` and `serve/server.py`.
 - **Apple Silicon (`--backend metal`):** Experimental, text-only, unit-tested on CI macOS runners.

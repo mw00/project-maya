@@ -14,9 +14,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -149,6 +151,14 @@ public:
     // Releases all OS file mappings (UnmapViewOfFile/CloseHandle on Windows, munmap on POSIX) and nulls every
     // tensor's data pointer while keeping parsed metadata (KVs, shapes, paths, byte counts) intact. Idempotent.
     void                unmap_files();
+    // startup: unmap_files() for several files, with the munmap itself on a background thread.
+    // The tensors' data pointers are nulled here, at once, exactly as unmap_files() does; only the page-table teardown
+    // moves off the caller (a 60 GB mapping that the weight upload faulted in whole takes ~4.3 s to munmap, measured
+    // on nasowaffle, and does not get faster on more threads). It unmaps in pieces of `piece` bytes, so the process's
+    // mmap lock is never held for the whole teardown (other threads' mmap/munmap - pinned allocations - wait at most
+    // one piece). done() runs on that thread once every mapping is gone. Windows: synchronous, then done().
+    static std::thread unmap_files_background(const std::vector<gguf_model_file *> & files, uint64_t piece,
+                                              std::function<void()> done);
     size_t              n_skipped() const { return n_skipped_; }  // numbered parts skipped for a given PLE table
     // what the loader did beyond reading one file (an extra file, a replaced table, a skipped part), one line each
     const std::vector<std::string> & notes() const { return notes_; }

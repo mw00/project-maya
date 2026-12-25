@@ -29,6 +29,7 @@ struct cuda_backend_options {
     int64_t             expert_cache_mib = -1;  // -1: auto, 0: none in VRAM, >0: MiB cap across GPUs
     int64_t             ram_gb           = -1;  // -1: auto, 0: none in RAM (SSD tier), >0: GiB cap
     bool                vram_reserve_set = false;  // true when caller explicitly set vram_reserve
+    std::vector<uint64_t> vram_reserve_each;  // empty: vram_reserve on every GPU; else one per GPU in devices order
     bool                discrete_only    = false;  // skip integrated GPUs when devices is empty
     std::string         gpu_arch;                  // optional arch/name substring filter when devices is empty
     int                 n_threads        = 0;      // CPU threads for hybrid RAM-expert lane (0: physical cores)

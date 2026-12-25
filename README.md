@@ -4,23 +4,23 @@
 
 <h1 align="center">Project Maya</h1>
 
-<p align="center"><b>GLM-5.3 (744 B), GLM-5.3-Flash (321 B), DeepSeek-V4.1-Flash-1214 and -1017 (748 B), MiniMax-M3.1-Flash (428 B), Hy4-Flash (220 B), Ling-3.2-air (128 B), Mistral 5 Nano (95 B), Inkling 2 Small (594 B), Qwen4-35B-A3B (35 B) and Inkling 2 Mini (26 B) on your own GPU</b><br>
-private and fast · one NVIDIA GPU or up to 16 · AMD, Intel Arc and Windows · chat, pictures, OpenAI- and
-Anthropic-compatible API · several requests at once</p>
+<p align="center"><b>Run large language models on your own hardware.</b><br>
+Chat in your browser or connect your tools through the OpenAI and Anthropic APIs.<br>
+<a href="https://mayaengine.dev/">mayaengine.dev</a></p>
 
 <p align="center">
-<a href="https://huggingface.co/peasantsmith/GLM-5.3-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/glm.svg" alt="GLM-5.3-Flash Maya downloads"></a>
-<a href="https://huggingface.co/peasantsmith/GLM-5.3-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/glm53.svg" alt="GLM-5.3 Maya downloads"></a>
-<a href="https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/deepseek.svg" alt="DeepSeek-V4.1-Flash Maya downloads"></a>
 <a href="https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/deepseek1214.svg" alt="DeepSeek-V4.1-Flash-1214 Maya downloads"></a>
-<a href="https://huggingface.co/peasantsmith/MiniMax-M3.1-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/minimax.svg" alt="MiniMax-M3.1-Flash Maya downloads"></a>
-<a href="https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/hy4.svg" alt="Hy4-Flash Maya downloads"></a>
-<a href="https://huggingface.co/peasantsmith/Inkling-2-Mini-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/inkling.svg" alt="Inkling 2 Mini Maya downloads"></a>
+<a href="https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/deepseek.svg" alt="DeepSeek-V4.1-Flash-1017 Maya downloads"></a>
+<a href="https://huggingface.co/peasantsmith/GLM-5.3-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/glm53.svg" alt="GLM-5.3 Maya downloads"></a>
 <a href="https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/inkling-small.svg" alt="Inkling 2 Small downloads"></a>
+<a href="https://huggingface.co/peasantsmith/MiniMax-M3.1-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/minimax.svg" alt="MiniMax-M3.1-Flash Maya downloads"></a>
+<a href="https://huggingface.co/peasantsmith/GLM-5.3-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/glm.svg" alt="GLM-5.3-Flash Maya downloads"></a>
+<a href="https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/hy4.svg" alt="Hy4-Flash Maya downloads"></a>
+<a href="https://huggingface.co/peasantsmith/CYBER-FROST-3.8-PS-GUFF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/qwen38.svg" alt="Qwen3.8-Flash-Next downloads"></a>
 <a href="https://huggingface.co/peasantsmith/Ling-3.2-air-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/ling.svg" alt="Ling-3.2-air Maya downloads"></a>
 <a href="https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/nemochonk.svg" alt="Mistral 5 Nano Maya downloads"></a>
 <a href="https://huggingface.co/peasantsmith/Qwen4-35B-A3B-FITQ"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/qwen4.svg" alt="Qwen4-35B-A3B Maya downloads"></a>
-<a href="https://huggingface.co/peasantsmith/CYBER-FROST-3.8-PS-GUFF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/qwen38.svg" alt="Qwen3.8-Flash-Next downloads"></a>
+<a href="https://huggingface.co/peasantsmith/Inkling-2-Mini-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/inkling.svg" alt="Inkling 2 Mini Maya downloads"></a>
 </p>
 
 <p align="center">Created and led by <b>Peasant Smith</b> (<a href="https://github.com/mw00">@mw00</a>), co-maintained
@@ -30,21 +30,13 @@ with <b><a href="https://github.com/needmorevram">@needmorevram</a></b></p>
 <a href="https://buymeacoffee.com/peasantsmith"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=black&style=for-the-badge" alt="Buy Me A Coffee" height="32"></a><br>
 <sub>Project Maya is free. If it runs well on your PC, sponsoring it pays for the test hardware and the work on it.</sub></p>
 
-Models this size usually need a datacenter. Maya runs eight of them on the hardware you already have:
-**GLM-5.3**, **GLM-5.3-Flash**, **DeepSeek-V4.1-Flash-1214** and **-1017**, **MiniMax-M3.1-Flash**, **Hy4-Flash**, **Ling-3.2-air**, **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)** and **Inkling 2 Small** - and the smaller **Qwen4-35B-A3B** and **Inkling 2 Mini**. Each model has an engine built for it. It
-keeps the experts your conversation uses most on the GPU, the next ones in RAM and the rest on your NVMe SSD, and moves
-them as you chat. It measures your GPUs, CPU, RAM and SSD and tunes itself to them. Nothing leaves your machine.
+Maya runs inference locally. Depending on the model, it can use GPU memory, system RAM, and a fast NVMe SSD, with NVIDIA (1 to 16 GPUs), AMD, Intel Arc (preview), Windows, and experimental Apple Silicon support. Remote clients and optional external tools can send data outside your PC.
 
-- **Fast:** up to 149 tokens/s on two RTX 5090s and an RTX 4090, 124 on two H100s, 118 on four RTX 4090s, 81 on one
-  RTX PRO 6000, 30+ on a single RTX 5090. [Real numbers from real users](#how-fast-is-it).
-- **Close to the original:** Maya's own quants of GLM-5.3-Flash keep 97.7-99.2% of the FP8 model's zero-shot
-  accuracy; DeepSeek V4.1 (1017) · Maya-S picks the same next token as the original 92.6% of the time, MiniMax M3.1 · Maya-S
-  87.6% (the average over its categories).
-- **Plugs into your tools:** OpenAI- and Anthropic-compatible API with tool calls, ready for coding agents.
-- **Several requests at once:** up to 8 answered together with GLM-5.3-Flash, DeepSeek-V4.1-Flash (1214 and 1017) and
-  MiniMax-M3.1-Flash - for agents that run several sessions, or several people on one PC.
-- **Everything in the box:** a chat and a live monitor in the browser, pictures on the models that read them, thinking
-  levels, a Models page that downloads, loads and deletes models, a Turbo button, a one-command setup.
+- **Speed:** Users measured GLM-5.3-Flash at 81 tokens/s on one RTX PRO 6000 and 148.6 tokens/s on two RTX 5090s plus a 48 GB RTX 4090 with DFlash2. [See the setups](#how-fast-is-it).
+- **Close to the original:** Maya's own quants of GLM-5.3-Flash keep 97.7-99.2% of the FP8 model's zero-shot accuracy; DeepSeek V4.1 (1017) · Maya-S picks the same next token as the original 92.6% of the time, MiniMax M3.1 · Maya-S 87.6% (the average over its categories).
+- **APIs and tools:** OpenAI- and Anthropic-compatible APIs with tool calls, ready for coding agents.
+- **Concurrent requests:** Supported setups can serve up to 8 requests at once. [Check the options](docs/FLAGS.md).
+- **Built-in UI:** Browser chat, live Monitor, thinking levels, a Models page, Turbo button, and one-command setup (features vary by model and backend).
 
 The Qwen4 and Mistral 5 Nano engines use the **Project Maya Attribution License 1.0** ([LICENSES.md](LICENSES.md)).
 
@@ -54,91 +46,290 @@ The Qwen4 and Mistral 5 Nano engines use the **Project Maya Attribution License 
 
 ## Quick start
 
+On Linux, run the commands below. On Windows, clone the repository and run `START-MAYA.bat` from the project folder. Setup asks before downloading model files. When the server is ready, open `http://127.0.0.1:8080`.
+
 ```sh
 git clone https://github.com/mw00/project-maya.git && cd project-maya
 ./setup.sh
 ```
 
-The setup asks which model you want, downloads it, builds everything once and **starts the model**. Then open
-`http://127.0.0.1:8080`. Windows: `START-MAYA.bat` instead of `./setup.sh`. More in [Install](#install).
-
-All documentation: [docs/README.md](docs/README.md)
+More in [Install](#install) · All documentation: [docs/README.md](docs/README.md)
 
 ## <a name="the-models"></a><a name="deepseek-v41-flash-1017-new"></a><a name="minimax-m31-flash-new"></a>Pick your model
 
-Every Maya quant is named after its model, then its tier - XS, S, M or L, by how many bits its experts keep. The setup
-recommends one for your PC; to pick one yourself, give its setup id: `./setup.sh --model glm-maya-s24`.
+Start with Maya's own files where available. Setup recommends a size for your PC. XS, S, M, and L are common tiers; FITQ and some other files use different names.
 
-| Model | Maya quant · setup id | Size | Made for |
-| --- | --- | ---: | --- |
-| **[GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash)**<br><sub>zai-org · MIT · 321 B, 18 B active · up to 1M context</sub> | **Maya-S** (default) · `glm-maya-s` | 96.5 GB | PCs with a smaller memory pool (RAM and VRAM together) |
-| | Maya-S24 · `glm-maya-s24` | 94.7 GB | cards of 24 GB or less: ~1.5 GB more of the card for experts, decode +14% |
-| | Maya-XS · `glm-maya-xs` | 73.4 GB | PCs with 64 GB of RAM and a 24 GB card, at 128K context |
-| | Maya-M · `glm-maya-m` | 116 GB | a bigger memory pool; aimed at tool calls and front-end code |
-| | Maya-M-Derisked · `glm-maya-m-derisked` | 116 GB | Maya-M with a weight edit by [Blackfrost_AI](https://x.com/Blackfrost_AI) that reduces blanket refusals; experimental |
-| | Maya-L · `glm-maya-l` | 156.3 GB | the biggest memory pools; the closest to the original |
-| **[GLM-5.3](https://huggingface.co/zai-org/GLM-5.3)**<br><sub>zai-org · [its own license](https://huggingface.co/zai-org/GLM-5.3) · 744 B, 40 B active · up to 1M context · text only</sub> | **Maya-XS** · `glm-5.3-maya-xs` | 170.0 GB | the whole model in a 192 GB memory pool (VRAM and RAM together); NVIDIA from the V100 on and AMD ([details](docs/GLM53.md)) |
-| | UD-IQ2_M (unsloth) · `GLM-5.3-UD-IQ2_M` | 238.6 GB | the biggest memory pools; closer to the original |
-| **[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)**<br><sub>DeepSeek · MIT · 748 B · up to 1M context · reads pictures</sub> | **[Maya-XS](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** (recommended) · `deepseek-1214-maya-xs` | 283 GB | the model, drafter and vision tower in about 121 GB of memory (the n-gram tables stay on the SSD); Intel Arc too (experimental) |
-| | **[Maya-S](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** · `deepseek-1214-maya-s` | 316 GB | closer to the original: about 149 GB of weights plus the drafter and vision tower (~154 GB of memory; the n-gram tables stay on the SSD); Intel Arc too (experimental) |
-| | **[Maya-M](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** · `deepseek-1214-maya-m` | 338 GB | closest to full precision of the three: about 172 GB of weights plus the drafter and vision tower (~177 GB of memory; the n-gram tables stay on the SSD) |
-| | unsloth's two GGUFs, UD-Q4_K_XL and UD-Q8_K_XL · `deepseek-1214-ud-q4_k_xl` ... | 459-467 GB with the tables | Maya's n-gram tables, drafter and vision tower with each |
-| **[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)**<br><sub>DeepSeek · MIT · 748 B</sub> | **Maya-S** (default) · `deepseek-maya-s` | 340 GB | any amount of memory: what VRAM and RAM don't hold is read from the SSD |
-| | Maya-XS (v2) · `deepseek-maya-xs` | 277 GB | the whole model in a 128 GB PC's memory (the Engram tables stay on the SSD); v2 is about 12% closer to the original and about 20% faster at writing than v1 - running the setup again offers the update |
-| **[MiniMax-M3.1-Flash](https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash)**<br><sub>MiniMax · [MiniMax Community License](LICENSE.minimax-m31) · 428 B, 23 B active · up to 1M context</sub> | Maya-XS · `minimax-maya-xs` | 93 GB | the whole model in a 128 GB PC's memory |
-| | Maya-S · `minimax-maya-s` | 122 GB | closer to the original |
-| **[Hy4-Flash](https://huggingface.co/tencent/Hy4-flash)**<br><sub>Tencent · [Tencent Hy License](LICENSE.hy4-flash) · 220 B · up to 1M context · reads pictures · NVIDIA, AMD on Linux</sub> | Maya-XS · `hy4-flash-maya-xs`<br>Maya-S · `hy4-flash-maya-s`<br>Maya-M · `hy4-flash-maya-m`<br>Maya-L · `hy4-flash-maya-l` | 44.8 GB<br>53.0 GB<br>68.4 GB<br>89.5 GB<br>each + one 63.4 GB n-gram table | PCs with about 56-64 GB (Maya-XS; cards from 8 GB), 68-80 GB (Maya-S), 80-96 GB (Maya-M) or 104-128 GB (Maya-L) of RAM + VRAM; Maya-S, Maya-M and Maya-L on cards from 12 GB; the n-gram table stays on the SSD |
-| **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)**<br><sub>Thinking Machines · Apache 2.0 · 26 B · up to 1M context · reads pictures · NVIDIA, AMD on Linux</sub> | [Maya-L](https://huggingface.co/peasantsmith/Inkling-2-Mini-Maya-GGUF) GGUF · `inkling-2-mini` | 17.6 GB | cards from 8 GB: the experts that don't fit stay in RAM; the whole model in VRAM from 24 GB |
-| **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)**<br><sub>Qwen · [Apache 2.0](LICENSE.qwen4) · 35 B, 3 B active · reads pictures on CPU and GPU · NVIDIA, AMD on Linux, Intel Arc, CPU</sub> | **Recommended:** [FITQ 4.0 bpw](https://huggingface.co/peasantsmith/Qwen4-35B-A3B-FITQ) · `qwen4-fitq-4.0bpw` (the setup lists it first) - [docs/qwen4moe/FITQ.md](docs/qwen4moe/FITQ.md) | 30.2 GB, incl. 10.6 GB n-gram table | one file with its MTP drafter and n-gram table; every weight on one 24 GB GPU, experts that don't fit in RAM on smaller cards; pre-selected wherever your VRAM and RAM hold it |
-| | [unsloth's GGUF quants](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), all 23 · `qwen4` (the setup suggests one) or e.g. `qwen4-ud-q4_k_xl` | 21.3 GB (UD-IQ1_S)<br>36.2 GB (UD-Q4_K_XL)<br>60.0 GB (Q8_0) | the largest quant that fits your GPUs with room for a 256K context; several GPUs split layers automatically; experts that don't fit stay in RAM or on the SSD; on the CPU without a supported GPU; MTP and n-gram drafting |
-| | [ISTA-DASLab's GSQ-RCO GGUFs](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF): `GSQ-RCO-IQ2_S`, `GSQ-RCO-Q2_K_XL`, `GSQ-RCO-IQ3_XXS`, `GSQ-RCO-IQ3_S` · e.g. `qwen4-gsq-rco-iq2_s` | 35.2 GB (`IQ2_S`) to 38.4 GB (`IQ3_S`), incl. 21.8 GB n-gram table | paired with Maya's Q8_0 n-gram table; MTP drafting and GPU pictures |
-| **[Inkling 2 Small](https://huggingface.co/thinkingmachines/Inkling-2-Small)**<br><sub>Thinking Machines · Apache 2.0 · 594 B, ~17 B active · up to 1M context · reads pictures · NVIDIA, AMD on Linux</sub> | [IQ2_XXS-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF) GGUF · `inkling-2-small` | 150 GB | PCs with about 150 GB of RAM + VRAM: one or more cards from 12 GB (up to 8 on Linux), the experts that don't fit stay in RAM; or a Ryzen AI Max with 192 GB; its own MTP drafter |
-| | [IQ1_S-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF) GGUF · `inkling-2-small-iq1_s-mix` | 129.7 GB | PCs with about 130 GB of RAM + VRAM (the setup picks it where the 150 GB file does not fit); the same drafter and pictures |
-| **[Ling-3.2-air](https://huggingface.co/inclusionAI/Ling-3.2-air)**<br><sub>inclusionAI · MIT · 128 B · 512 experts a layer, 8 a token · up to 262,144 context · reads pictures · NVIDIA (Linux and Windows), AMD on Linux</sub> | [Maya-S](https://huggingface.co/peasantsmith/Ling-3.2-air-Maya-GGUF) · `ling-3.2-air-maya-s`<br>Maya-M · `ling-3.2-air-maya-m`<br>Maya-L · `ling-3.2-air-maya-l` | 36.9 GB<br>46.0 GB<br>59.2 GB | PCs whose VRAM + RAM hold the file (the setup picks the largest that fits; what VRAM doesn't hold is computed on the CPU); thinking on or off, tool calls, MTP drafting with the model's own block |
-| **[Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)**<br><sub>Mistral AI · Mistral 5 Ecosystem Open-Weight License · 95 B, 7 B active · up to 1M context · reads pictures · NVIDIA, AMD, Intel Arc (Windows & Linux)</sub> | [Maya-L](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) · `nemochonk-maya-l` (lossless) | 60.0 GB (+ 3.3 GB vision) | original weights; two or three 32 GB GPUs (TP=2/3), a 96-192 GB Strix/Gorgon Halo, Halo + discrete Radeon, a 24 GB Radeon + RAM, or Intel Arc (12 GB + RAM/SSD); built-in MTP drafter, on-demand pictures and opt-in refusal ablation |
-| | [Maya-M](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) · `nemochonk-maya-m` (IQ3_S) | 45.9 GB (+ 3.3 GB vision) | PCs with ~56-64 GB RAM + VRAM, two 24-32 GB GPUs, or a 64-96 GB APU (Maya-L stays the default where it fits; KL 0.0197 vs Maya-L); same built-in MTP drafter, pictures and opt-in refusal ablation |
-| | [Maya-S](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) · `nemochonk-maya-s` (IQ2_M) | 38.6 GB (+ 3.3 GB vision) | single-file quant for PCs with ~48-56 GB RAM + VRAM (Maya-L stays the default where it fits; KL 0.0444 vs Maya-L); same built-in MTP drafter, pictures and opt-in refusal ablation |
+Sizes include required n-gram tables. Allow extra space for vision files and drafters. Context limits depend on hardware.
 
-**Which model fits your PC?** See [docs/MEMORY.md](docs/MEMORY.md) for each model's recommended memory (VRAM + RAM together).
+[Check what fits your PC](https://mayaengine.dev/planner/) (selected models) or see [RAM and VRAM](docs/MEMORY.md) and [model details](docs/MODELS.md). To choose a specific file, run `./setup.sh --setup --model glm-maya-s24`.
 
-All of them run on NVIDIA from the V100 / RTX 20 on, and on AMD and Windows (see
-[What you need](#what-you-need)); Hy4-Flash runs on NVIDIA (Linux and Windows) and on AMD on Linux (Strix Halo / Gorgon Halo, Radeon cards) and reads pictures on every card that runs it (8 GB cards included). DeepSeek's sizes include its Engram (n-gram) tables. The setup also offers unsloth's two GGUFs of DeepSeek-V4.1-Flash-1214 (UD-Q4_K_XL and UD-Q8_K_XL, with Maya's n-gram tables, drafter and vision tower),
-LibertAIDAI's EXL3 quants of DeepSeek-V4.1-Flash-1214 (2.9 and 3.5 bpw), turboderp's EXL3 quant of DeepSeek-V4.1-Flash-1017 (2.25 bpw), Mia-AiLab's EXL3 quant of MiniMax,
-turboderp's EXL3 quants of GLM, Qwen-3.8-Flash-Next (CYBER-FROST) as its Q5_K_M GGUF and Qwen-3.8-Flash-Next
-itself as unsloth's UD-IQ2_XS GGUF, both with pictures
-([its settings](docs/SETTINGS.md#qwen-38-flash-next-cyber-frost)), and Tencent's own Q4_K_M of Hy4-flash (AngelSlim's GGUF)
-with MTP drafting (run on NVIDIA RTX 30 / A100 and newer, Linux; with pictures: `./maya.sh --setup --model hy4-flash-q4_k_m`;
-[its settings](docs/SETTINGS.md#hy4-flash)), and Inkling 2 Mini (26 B) on its own engine:
-unsloth's UD-Q4_K_XL GGUF on NVIDIA V100 / RTX 20 and newer from 8 GB, Linux and Windows (the experts that don't fit
-stay in RAM; one GPU or more, up to 8; up to 1M context), or AMD Radeon from 12 GB and Halo on Linux, with pictures
-(`./maya.sh --setup --model inkling-2-mini`; [docs/INKLING2.md](docs/INKLING2.md)). Inkling 2 Small (594 B) runs on the same engine, from about 130 GB of VRAM and RAM together (its 129.7 GB IQ1_S-mix; about 150 GB for the IQ2_XXS-mix, the setup's pick where it fits): one or more NVIDIA GPUs from 12 GB with the experts that don't fit in RAM (Linux; one GPU on Windows), an AMD Radeon from 12 GB or a Ryzen AI Max with 192 GB on Linux (`./maya.sh --setup --model inkling-2-small`). Ling-3.2-air runs on NVIDIA from the V100 / RTX 20 on, on Linux and Windows, and on AMD RDNA 2 (`gfx1030`/`gfx1031`), 3, 3.5 or 4 GPUs or a Ryzen AI Max APU under Linux (`./maya.sh --setup --model ling-3.2-air-maya-s`; [docs/LING.md](docs/LING.md)). **Each model's files, drafters, pictures and options:
-[docs/MODELS.md](docs/MODELS.md).**
+<details><summary><b>DeepSeek-V4.1-Flash-1214</b> · 748 B · from 283 GB · up to 1M · pictures</summary>
+
+[deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) · NVIDIA, AMD, and Intel Arc (preview, XS/S only). Sizes include the Engram (n-gram) tables, which stay on NVMe.
+
+| Quant and setup ID | Size | Notes |
+| --- | ---: | --- |
+| **[Maya-XS](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** (recommended) · `deepseek-1214-maya-xs` | 283 GB | ~121 GB resident (~128 GB RAM + VRAM recommended); Intel Arc preview |
+| **[Maya-S](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** · `deepseek-1214-maya-s` | 316 GB | ~154 GB resident (~192 GB RAM + VRAM recommended); Intel Arc preview |
+| **[Maya-M](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** · `deepseek-1214-maya-m` | 338 GB | ~177 GB resident (~224 GB RAM + VRAM recommended) |
+| Unsloth `UD-Q4_K_XL` / `UD-Q8_K_XL` | 459-467 GB | `deepseek-1214-ud-q4_k_xl`, `deepseek-1214-ud-q8_k_xl` (with Maya tables, drafter, vision) |
+
+Also in setup: LibertAIDAI EXL3 quants (`deepseek-1214-exl3-2.9bpw`, `deepseek-1214-exl3-3.5bpw`). More in [docs/MODELS.md](docs/MODELS.md) and [docs/INTEL_ARC.md](docs/INTEL_ARC.md).
+
+</details>
+
+<details><summary><b>DeepSeek-V4.1-Flash-1017</b> · 748 B · from 277 GB · up to 1M · pictures</summary>
+
+[deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) · NVIDIA and AMD. Sizes include the Engram (n-gram) tables, which stay on NVMe.
+
+| Quant and setup ID | Size | Notes |
+| --- | ---: | --- |
+| **Maya-S** · `deepseek-maya-s` | 340 GB | 224 GB RAM + VRAM recommended; smaller systems can read experts from NVMe |
+| **Maya-XS (v2)** · `deepseek-maya-xs` | 277 GB | 128 GB RAM + VRAM recommended |
+
+Also in setup: turboderp EXL3 2.25 bpw (`--model DeepSeek-V4.1-Flash-1017 --ds4-quant exl3-2.25`). More in [docs/MODELS.md](docs/MODELS.md).
+
+</details>
+
+<details><summary><b>GLM-5.3</b> · 744 B · from 170.0 GB · up to 1M · text only</summary>
+
+[zai-org/GLM-5.3](https://huggingface.co/zai-org/GLM-5.3) · 40 B active · NVIDIA (V100+) and AMD ([details](docs/GLM53.md)).
+
+| Quant and setup ID | Size | Notes |
+| --- | ---: | --- |
+| **[Maya-XS](https://huggingface.co/peasantsmith/GLM-5.3-Maya-GGUF)** (recommended) · `glm-5.3-maya-xs` | 170.0 GB | Whole model in a 192 GB memory pool (VRAM + RAM) |
+| Unsloth `UD-IQ2_M` · `GLM-5.3-UD-IQ2_M` | 238.6 GB | Biggest memory pools; closer to the original |
+
+</details>
+
+<details><summary><b>Inkling 2 Small</b> · 594 B · from 129.7 GB · up to 1M · pictures</summary>
+
+[thinkingmachines/Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small) · ~17 B active · up to 8 NVIDIA GPUs on Linux (1 on Windows), AMD Radeon (12 GB+) or Ryzen AI Max 192 GB on Linux. Allow ~3.4 GB extra for the MTP drafter ([docs/INKLING2.md](docs/INKLING2.md)).
+
+| Quant and setup ID | Size | Notes |
+| --- | ---: | --- |
+| **[IQ2_XXS-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF)** (recommended where it fits) · `inkling-2-small-iq2_xxs-mix` | 150 GB | ~143 GB resident (~160 GB RAM + VRAM recommended) |
+| **[IQ1_S-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF)** · `inkling-2-small-iq1_s-mix` | 129.7 GB | ~140 GB RAM + VRAM recommended; same drafter and pictures |
+
+</details>
+
+<details><summary><b>MiniMax-M3.1-Flash</b> · 428 B · from 93 GB · up to 1M · pictures</summary>
+
+[MiniMaxAI/MiniMax-M3.1-Flash](https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash) · 23 B active · NVIDIA and AMD (experimental manual [Metal](docs/METAL.md) build separate). Allow ~4 GB for vision and drafter files.
+
+| Quant and setup ID | Size | Notes |
+| --- | ---: | --- |
+| **Maya-XS** (recommended) · `minimax-maya-xs` | 93 GB | 128 GB RAM + VRAM recommended |
+| **Maya-S** (recommended) · `minimax-maya-s` | 122 GB | 160 GB RAM + VRAM recommended; closer to the original |
+
+Also in setup: Mia-AiLab EXL3 (`--model MiniMax-M3.1-Flash --mm3-quant exl3`, 197 GB; setup may prefer EXL3 on very large machines). More in [docs/MODELS.md](docs/MODELS.md).
+
+</details>
+
+<details><summary><b>GLM-5.3-Flash</b> · 321 B · from 73.4 GB · up to 1M · pictures</summary>
+
+[zai-org/GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) · 18 B active · NVIDIA (V100 / RTX 20+), AMD, Windows, Intel Arc (preview, XS only, text only), and Apple Silicon (experimental).
+
+| Quant and setup ID | Size | Notes |
+| --- | ---: | --- |
+| **Maya-S** (recommended) · `glm-maya-s` | 96.5 GB | Smaller memory pools (RAM + VRAM) |
+| **Maya-S24** · `glm-maya-s24` | 94.7 GB | Cards of 24 GB or less: ~1.5 GB more VRAM for experts |
+| **Maya-XS** · `glm-maya-xs` | 73.4 GB | 64 GB RAM + 24 GB card, 128K context; Intel Arc preview (text only) |
+| **Maya-M** · `glm-maya-m` | 116 GB | Bigger memory pools; aimed at tool calls and front-end code |
+| **Maya-M-Derisked** · `glm-maya-m-derisked` | 116 GB | Maya-M with a weight edit by [Blackfrost_AI](https://x.com/Blackfrost_AI); experimental |
+| **Maya-L** · `glm-maya-l` | 156.3 GB | Biggest memory pools; closest to the original |
+
+Also in setup: turboderp EXL3 quants (`EXL3-3.05bpw`, `EXL3-4.05bpw`). More in [docs/MODELS.md](docs/MODELS.md).
+
+</details>
+
+<details><summary><b>Hy4.1-Flash</b> · 220 B · from 108.2 GB · up to 1M · pictures</summary>
+
+[tencent/Hy4.1-flash](https://huggingface.co/tencent/Hy4.1-flash) · NVIDIA, AMD and Intel Arc support (Intel Arc preview; AMD on Windows is experimental) · default 8-bit KV (`--kv q8`), opt-in refusal ablation (`--ablate`). Shared 63.4 GB FP8 Engram n-gram table and on-demand Q8_0 vision projector live on [peasantsmith/Hy4.1-Flash-Maya-GGUF](https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF).
+
+| Quant | Size | Setup ID / Notes |
+| --- | ---: | --- |
+| **Maya-XS** | 108.2 GB (44.8 + table) | `hy4.1-flash-maya-xs`; ~56-64 GB RAM + VRAM (cards from 8 GB; auto-picks 43.6 GB 8 GB layout under ~10 GB VRAM) |
+| **Maya-S** | 116.4 GB (53.0 + table) | `hy4.1-flash-maya-s`; ~68-80 GB RAM + VRAM (cards from 12 GB) |
+| **Maya-M** | 131.8 GB (68.4 + table) | `hy4.1-flash-maya-m`; ~80-96 GB RAM + VRAM (cards from 12 GB) |
+| **Maya-L** | 152.9 GB (89.5 + table) | `hy4.1-flash-maya-l`; ~104-128 GB RAM + VRAM (cards from 12 GB) |
+
+</details>
+
+<details><summary><b>Hy4-Flash</b> · 220 B · from 108.2 GB · up to 1M · pictures</summary>
+
+[tencent/Hy4-flash](https://huggingface.co/tencent/Hy4-flash) · NVIDIA and AMD support pictures (AMD on Windows is experimental). Intel Arc preview is text only. All sizes share a 63.4 GB n-gram table on NVMe.
+
+| Quant and setup ID | Size | Notes |
+| --- | ---: | --- |
+| **Maya-XS** · `hy4-flash-maya-xs` | 108.2 GB (44.8 + table) | ~56-64 GB RAM + VRAM (cards from 8 GB) |
+| **Maya-S** · `hy4-flash-maya-s` | 116.4 GB (53.0 + table) | ~68-80 GB RAM + VRAM (cards from 12 GB) |
+| **Maya-M** · `hy4-flash-maya-m` | 131.8 GB (68.4 + table) | ~80-96 GB RAM + VRAM (cards from 12 GB) |
+| **Maya-L** · `hy4-flash-maya-l` | 152.9 GB (89.5 + table) | ~104-128 GB RAM + VRAM (cards from 12 GB) |
+
+Also in setup: Tencent's own Q4_K_M (AngelSlim GGUF) with MTP drafting on NVIDIA RTX 30 / A100+ Linux (`./maya.sh --setup --model hy4-flash-q4_k_m`, [settings](docs/SETTINGS.md#hy4-flash)).
+
+</details>
+
+<details><summary><b>Qwen-3.8-Flash-Next</b> · 180 B · from 80 GB · up to 256K · pictures</summary>
+
+NVIDIA and AMD. [Settings](docs/SETTINGS.md#qwen-38-flash-next-cyber-frost)
+
+| Quant and setup ID | Size | Recommended RAM + VRAM |
+| --- | ---: | ---: |
+| **CYBER-FROST Q5_K_M** (recommended fine-tune) · `cyber-frost` | 113 GB | 96 GB |
+| Unsloth `UD-IQ2_XS` (base model) · `qwen-ud-iq2_xs` | 80 GB | 64 GB |
+
+</details>
+
+<details><summary><b>Ling-3.2-air</b> · 128 B · from 36.9 GB · up to 256K · pictures</summary>
+
+[inclusionAI/Ling-3.2-air](https://huggingface.co/inclusionAI/Ling-3.2-air) · 512 experts/layer (8 active) · thinking on/off, tool calls, MTP drafting · NVIDIA (V100 / RTX 20+, Linux/Windows), AMD RDNA 2/3/3.5/4 or Ryzen AI Max on Linux ([docs/LING.md](docs/LING.md)).
+
+| Quant and setup ID | Size | Notes |
+| --- | ---: | --- |
+| **[Maya-S](https://huggingface.co/peasantsmith/Ling-3.2-air-Maya-GGUF)** · `ling-3.2-air-maya-s` | 36.9 GB | 48 GB RAM + VRAM recommended at 256K (extra experts run on CPU) |
+| **Maya-M** · `ling-3.2-air-maya-m` | 46.0 GB | 56 GB RAM + VRAM recommended at 256K |
+| **Maya-L** · `ling-3.2-air-maya-l` | 59.2 GB | 68 GB RAM + VRAM recommended at 256K; closest to the original |
+
+</details>
+
+<details><summary><b>Mistral 5 Nano</b> · 95 B · from 38.6 GB · up to 1M · pictures</summary>
+
+[mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) · 7 B active · built-in MTP drafter, on-demand pictures, opt-in refusal ablation · NVIDIA, AMD, and Intel Arc (Windows and Linux).
+
+| Quant and setup ID | Size | Notes |
+| --- | ---: | --- |
+| **[Maya-L](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (lossless, recommended where it fits) · `nemochonk-maya-l` | 60.0 GB (+ 3.3 GB vision) | Original weights: 2-3x 32 GB GPUs, 96-192 GB Halo, 24 GB Radeon + RAM, or Intel Arc (12 GB + RAM/SSD) |
+| **[Maya-M](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (IQ3_S) · `nemochonk-maya-m` | 45.9 GB (+ 3.3 GB vision) | ~56-64 GB RAM + VRAM, two 24-32 GB GPUs, or 64-96 GB APU (KL 0.0197 vs Maya-L) |
+| **[Maya-S](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (IQ2_M) · `nemochonk-maya-s` | 38.6 GB (+ 3.3 GB vision) | ~48-56 GB RAM + VRAM (KL 0.0444 vs Maya-L) |
+
+</details>
+
+<details><summary><b>Qwen4-35B-A3B</b> · 35 B · from 21.3 GB · up to 1M · pictures</summary>
+
+[Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) · 3 B active · NVIDIA, AMD (Linux), Intel Arc (preview, text only), and CPU · MTP and n-gram drafting · multi-GPU layer split.
+
+| Quant and setup ID | Size | Notes |
+| --- | ---: | --- |
+| **[FITQ 4.0 bpw](https://huggingface.co/peasantsmith/Qwen4-35B-A3B-FITQ)** (recommended) · `qwen4-fitq-4.0bpw` | 30.2 GB (incl. 10.6 GB table) | Single file with drafter; fits a 24 GB GPU with the table on host ([docs/qwen4moe/FITQ.md](docs/qwen4moe/FITQ.md)) |
+| [Unsloth GGUFs](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · e.g. `qwen4-ud-q4_k_xl` | 21.3 GB to 62.3 GB | 22 options from `UD-IQ1_S` to `UD-Q8_K_XL` (`UD-Q4_K_XL` is 36.2 GB) |
+| [ISTA-DASLab GSQ-RCO GGUFs](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) · e.g. `qwen4-gsq-rco-iq2_s` | 35.2-38.4 GB (incl. 21.8 GB table) | `GSQ-RCO-IQ2_S`, `Q2_K_XL`, `IQ3_XXS`, `IQ3_S` paired with Maya's Q8_0 n-gram table |
+
+</details>
+
+<details><summary><b>Inkling 2 Mini</b> · 26 B · 17.6 GB · up to 1M · pictures</summary>
+
+[thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) · NVIDIA (V100 / RTX 20+, 8 GB+, up to 8 GPUs), AMD Radeon (12 GB+) and Halo on Linux, Intel Arc (preview, text only) ([docs/INKLING2.md](docs/INKLING2.md)).
+
+| Quant and setup ID | Size | Notes |
+| --- | ---: | --- |
+| **[Maya-L](https://huggingface.co/peasantsmith/Inkling-2-Mini-Maya-GGUF)** (recommended) · `inkling-2-mini-maya-l` | 17.6 GB | Cards from 8 GB (extra experts in RAM); whole model in VRAM from 24 GB depending on context |
+| Unsloth `UD-Q4_K_XL` · `inkling-2-mini-ud-q4_k_xl` | 17.6 GB | Existing pre-v1.1.82 installs keep it; selectable by name |
+
+</details>
 
 ## Quality
 
-Maya's quants are made from each model's released weights and measured against the original:
+Measured from each model's released weights against the original (more on each [Hugging Face](https://huggingface.co/peasantsmith) card):
 
-- **GLM-5.3-Flash · Maya quants** keep 97.7-99.2% of the FP8 model's zero-shot accuracy and pick its next token 83-90% of
-  the time (Maya-L: 99.2%, 90%). How they're made and measured: [MAYA-S](bench/results/MAYA-S.md),
-  [MAYA-S24](bench/results/MAYA-S24.md), [MAYA-M](bench/results/MAYA-M.md), [MAYA-L](bench/results/MAYA-L.md).
-- **DeepSeek V4.1 (1017) · Maya-S** picks the same next token as the original 92.6% of the time.
-- **MiniMax M3.1 · Maya-S** picks it 87.6% of the time (the average over its categories).
-- **Hy4-Flash · Maya quants** pick it 88.5% (Maya-XS) to 96.6% (Maya-L) of the time, with a KL divergence of 0.16
-  down to 0.012 - charts against Tencent's own GGUFs on the [model card](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF).
-- **Ling-3.2-air · Maya quants** pick it 88.1% (Maya-S), 91.1% (Maya-M) and 93.8% (Maya-L) of the time.
-- **Mistral 5 Nano · Maya quants:** Maya-L keeps the original released weights; closeness to Maya-L on held-out text
-  (KL divergence, lower is closer) is 0.0197 for Maya-M and 0.0444 for Maya-S - details on the
-  [model card](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF).
-
-More on each model's card on [Hugging Face](https://huggingface.co/peasantsmith).
+- **DeepSeek V4.1 (1017) · Maya-S:** 92.6% same next token as the original.
+- **MiniMax M3.1 · Maya-S:** 87.6% same next token (average over categories).
+- **GLM-5.3-Flash · Maya quants:** 97.7-99.2% of FP8 zero-shot accuracy; 83-90% same next token (Maya-L: 99.2%, 90%) - [MAYA-S](bench/results/MAYA-S.md), [MAYA-S24](bench/results/MAYA-S24.md), [MAYA-M](bench/results/MAYA-M.md), [MAYA-L](bench/results/MAYA-L.md).
+- **Hy4-Flash · Maya quants:** 88.5% (Maya-XS) to 96.6% (Maya-L) same next token; KL divergence 0.16 down to 0.012 - [model card](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF).
+- **Ling-3.2-air · Maya quants:** 88.1% (Maya-S), 91.1% (Maya-M), and 93.8% (Maya-L) same next token.
+- **Mistral 5 Nano · Maya quants:** Maya-L keeps the original weights; KL divergence vs Maya-L is 0.0197 (Maya-M) and 0.0444 (Maya-S) - [model card](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF).
 
 ## How fast is it?
 
-Real machines measured by our users, most with `./maya.sh --bench` (decode: three greedy 256-token answers; prefill:
-an 8K-token prompt unless the row says otherwise). Share yours: `--bench`, then `--report`, in a
-[GitHub issue](https://github.com/mw00/project-maya/issues).
+Users and maintainers measured these speeds on their own machines. The standard benchmark times three 256-token answers and prompt reads at 2K and 8K. Tables show 8K unless stated otherwise. Results vary with context, drafting, concurrency, and local changes.
 
-Every row says which Maya release it was measured on.
+To share a result, run `./maya.sh --bench`, then `./maya.sh --report`. Review the report before attaching it to a [GitHub issue](https://github.com/mw00/project-maya/issues).
+
+[Filter speed results by GPU, model and quant](https://mayaengine.dev/benchmarks/).
+
+<details><summary><b>DeepSeek-V4.1-Flash speed benchmarks</b></summary>
+
+| Machine | Model | Decode (writing the answer) | Prefill (reading your prompt) | Release | By |
+| --- | --- | ---: | ---: | --- | --- |
+| **8x RTX 5090 32 GB**, Xeon Gold 6530, 1 TB RAM | Maya-S, 512K context, `--parallel 4` | **184.2 tokens/s** | 2510 tokens/s | v1.1.34 | @etevrfed34-commits (#585) |
+| **4x RTX 4090 24 GB** (PCIe 4.0 x16, BAR1 P2P, 300 W each, `--tp 2`), 2x Xeon Platinum 8380, 251 GB RAM, SSD | Maya-S of 1214 (IQ4_NL Engram in RAM), 1M context, `--parallel 4`, DSpark (API bench) | **130-211 tokens/s** (code; 108-132 prose; 170-187 at 362K, 172 at 728K) | **6,168-6,845 tokens/s** (128K-362K cold; 5,890 at 728K) | v1.2.35 + #1845, #2007, #2012, #2044, #2045, #2096 + local patches | @oscarlius |
+| **2x H100 80 GB** (PCIe 5.0 x8 and x16), Xeon Platinum 8488C, 504 GB RAM, Debian 13 | Maya-M, 1M context, FP4 KV, DSpark, `--tp 2 --parallel 4` | **179.2 tokens/s** | 3852 tokens/s (1965 at 2K) | v1.2.35 | @Molyleaf (#2047) |
+| **1x RTX PRO 6000 Blackwell 96 GB** (PCIe 5.0 x16), Core i9-14900K, 192 GB RAM, Windows 11 | Maya-S of 1214, 256K context, DSpark (API bench) | **100.7 tokens/s** (short; 88.4 at 80K) | **5,053 tokens/s** (80K cold) | v1.2.21 | @DikiyLifter (#1801) |
+| **10x RTX 3090 24 GB** (tensor parallel 2, PCIe 4.0 x4 each, 200 W), Xeon (24 threads), 64 GB RAM | EXL3 2.9 bpw, 1M context | **97.0 tokens/s** | 2390 tokens/s (128K) | v1.1.28 | @DoktorMincs (#494) |
+| **2x RTX 3090 24 GB + 1x RTX PRO 5000 Blackwell 48 GB**, EPYC 7302P, 224 GB DDR4-2666, Arch Linux | Maya-XS, 1M context, DSpark | **91.3 tokens/s** | 1344 tokens/s (716 at 2K) | v1.1.93 | @apriori (#1552) |
+| **4x RTX 4090 24 GB** (350 W each), EPYC 7702, 252 GB RAM | Maya-S, 256K context, DSpark | 89.8 tokens/s | 1101 tokens/s (523 at 2K) | v1.1.74 | @morlz (#1096) |
+| **RTX 6000D 85 GB** (PCIe 5.0 x16), Threadripper PRO 9965WX, 251 GB RAM | EXL3 2.9 bpw, 512K context | **89.3 tokens/s** | 1687 tokens/s (2836 at 33K) | v1.1.25 | @Ross-Yang-94 (#423) |
+| **1x RTX 4090 48 GB** (PCIe 4.0 x16), EPYC 9B14, 283 GB RAM | Maya-S, 256K context | 87.9 tokens/s | 1414 tokens/s (450 at 2K) | v1.1.65 | @wangminle (#1021) |
+| **2x A100-SXM4 80 GB**, Xeon Platinum 8360Y, 1 TB RAM | Maya-S, 1M context | **87.4 tokens/s** | 2084 tokens/s | v1.1.34 | @SunYong0821 (#445, #594) |
+| **5x RTX 4090 24 GB** (300 W each), EPYC 7763, 504 GB RAM | Maya-S, 256K context, DSpark | 84.1 tokens/s | 1013 tokens/s (446 at 2K) | v1.1.74 | @morlz (#1096) |
+| **2x RX 7900 XTX 24 GB** (tensor parallel 2, PCIe 4.0 x4 each) + **Radeon 8060S** helper (Ryzen AI Max+ 395, 128 GB), the model on a USB4 NVMe | Maya-XS (v2), 512K context, `DS4_INDEX_TC=1` | **82.5 tokens/s** | 1587 tokens/s (130K; 663 at 8K) | v1.1.50 + #801 | @pepuscz (#797) |
+| **RTX PRO 6000 Blackwell 96 GB** (PCIe 5.0 x16), Ryzen 9 9950X3D, 253 GB RAM, Windows 11 | Maya-S, 256K context | 72.3 tokens/s | 1757 tokens/s | v1.1.43 | @Andrey0710 (#737) |
+| **2x RX 7900 XTX 24 GB** (tensor parallel 2, PCIe 4.0 x4 each) + **Radeon 8060S** helper (Ryzen AI Max+ 395, 128 GB), the model on a USB4 NVMe | turboderp EXL3 2.25 bpw, 1M context, DSpark | 69.4 tokens/s | 1801 tokens/s (120K; 932 at 8K) | v1.1.56 + #867, #904, #945, #967, #968 | @pepuscz (#969) |
+| **2x RTX PRO 5000 Blackwell 72 GB**, Ryzen 9 9950X3D, 249 GB DDR5 | Maya-S, 512K context | 68-71 tokens/s (prose), up to 162 (code), tuned | ~3700 tokens/s (42K) | v1.1.28 | @realsquall1980-art (#424) |
+| **4x RTX 4090 24 GB** (PCIe 4.0 x16), 2x Xeon Platinum 8380, 251 GB RAM, SATA SSD | Maya-S, 256K context | **67.5 tokens/s** | 1087 tokens/s (400 at 2K) | v1.1.51 | @oscarlius |
+| **2x RX 7900 XT 20 GB** (tensor parallel 2, PCIe 4.0 x4 each) + **Radeon 8060S** helper (Ryzen AI Max+ 395, 128 GB), internal NVMe | Mia-AiLab EXL3 2.5 bpw (1214), 512K context, DSpark, lossless | 63.9 tokens/s (settled; 44.1 cold, 43.4 `--bench`) | 1,653 tokens/s (120K; 1,605 at 160K; 739 at 8K `--bench`) | v1.2.21 + #1901, #1936, #2078, #2081 | @zyYuc (#2083) |
+| **1x A100-SXM4 80 GB**, Xeon Platinum 8360Y, 1 TB RAM | Maya-S, 1M context | 60.2 tokens/s | 241 tokens/s | v1.1.34 | @SunYong0821 (#594) |
+| **3x Tesla V100 32 GB** (PCIe 3.0), 2x Xeon Gold 6138 | Maya-XS of 1214, 256K context, DSpark | 58.3 tokens/s | 842 tokens/s (475 at 2K) | v1.2.17 | maintainer |
+| **2x NVIDIA CMP 170HX 80 GB** (unlocked, 225 W each, TP=2, PCIe 3.0 x16), 2x Xeon E5-2673 v4, 188 GB RAM | Maya-S (IQ2_XXS experts, Q8_0 dense), 65K context, DSpark + suffix lookup (API bench, 32K prompt, 512 tokens) | 58-169 tokens/s (60 prose, 133 Python, 169 repeating) | 2,147-3,559 tokens/s (32K; 2,182 prose, 2,875 Python, 3,559 repeating) | v1.2.22 | @weicj (#1824) |
+| **2x NVIDIA CMP 170HX 64 GB**, EPYC 7R13, 512 GB RAM | Maya-S, 1M context | 57.4 tokens/s | 360 tokens/s (117 at 2K) | v1.1.58 | @uris-code1 (#961) |
+| **RTX 3090 24 GB + RTX 3060 12 GB** helper (PCIe 4.0 x16), Threadripper PRO 3975WX, 247 GB RAM, Ubuntu 26.04.1 | Maya-S of 1214, 1M context, DSpark | 53.7 tokens/s | 1,136 tokens/s (401 at 2K) | v1.2.19 | @zeljkokalezic (#1809) |
+| **4x AMD Instinct MI100 32 GB** (gfx908, PCIe 4.0 x16 each), EPYC 7402, 252 GB RAM | Maya-XS, 32K context | 51.8 tokens/s | 172 tokens/s | v1.1.22 | @nsaxploit (#396) |
+| **4x RTX 3090 24 GB** (PCIe 3.0, SM clocks capped at 1500 MHz), Threadripper 1950X, 126 GB RAM | Maya-S, 256K context | 50-53 tokens/s (code), 40-43 (prose) | 947 tokens/s (10K), 1954 (90K) | v1.1.26 | @mgabor3141 (#448) |
+| **2x Radeon AI PRO R9700 32 GB** (gfx1201, PCIe x16), EPYC 74F3, 512 GB DDR4 ECC, Linux, ROCm 7.2.1 | Maya-S, 512K context, FP4 KV, DSpark, `--parallel 4 --tp 2`, DMA + DSpark VRAM cap | 49.1 tokens/s (57.4 across 4 streams) | 845 tokens/s (6.7K) | v1.2.13 | @eiknarf88 (#1708) |
+| **2x NVIDIA A40 48 GB** (PCIe 4.0 x16), 2x Xeon Gold 6330, 256 GB RAM, Windows Server 2022 | Maya-S, 256K context | 48.9 tokens/s (tuned) | ~660 tokens/s (3K) | v1.1.28 | @yjyz1011 (#508) |
+| **2x RX 7900 XTX 24 GB** (tensor parallel 2, PCIe 4.0 x4 each) + **Radeon 8060S** helper (Ryzen AI Max+ 395, 128 GB), the model on a USB4 NVMe | turboderp EXL3 2.25 bpw, 1M context, DSpark | 48.6 tokens/s | 650 tokens/s (8K) | v1.1.56 | @pepuscz (#905) |
+| **2x RTX PRO 6000 Blackwell 96 GB** (tensor parallel 2, PCIe 5.0), Core Ultra 7 270K Plus, 188 GB DDR5 | UD-Q8_K_XL, 1M context, DSpark | 48.3 tokens/s | 1245 tokens/s (3360 at 48K) | v1.1.51 | @markrussi (#819) |
+| **RTX 5090 32 GB** (600 W, PCIe 5.0 x16) + **2x RTX 3090 24 GB** (about 297 W each, flat 787 mV curve), Threadripper PRO 9965WX (overclocked, 5.4 GHz on all cores), 255 GB DDR5-6400, Windows 11 | UD-Q3_K_XL, 384K context, DSpark | 47.2 tokens/s | 566 tokens/s (8K) | v1.1.76 | @kyle-see (#1242) |
+| **RTX 5090 32 GB** (PCIe 5.0 x16) + **2x Quadro RTX 8000 48 GB** (OCuLink / USB4, Gen3 x2), Ryzen 9 9950X3D, 64 GB DDR5-6000, Linux | UD-IQ1_M of 1214 (hand-made pack), 64K context | 45.7 tokens/s | 712 tokens/s (433 at 2K) | v1.2.19 | @KCrawford100 (#1776) |
+| **RTX 4090 24 GB** (PCIe 4.0 x8), Ryzen 9 9950X3D, 192 GB DDR5 | Maya-XS, 64K context | 44.1 tokens/s | 539 tokens/s | v1.1.27 | @naeq (#503) |
+| **4x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon E5-2630 v4, 504 GB RAM | Maya-S / UD-Q4_K_XL / UD-Q8_K_XL, 64K context | 44.0 / 28.6 / 29.7 tokens/s | 592 / 236 / 233 tokens/s | v1.1.49 | @HansStrupat (#785) |
+| **2x RTX 4090 D 48 GB** (300 W each, PCIe 4.0 x16), EPYC 7452, 512 GB RAM | EXL3 2.9 bpw, 256K context, DSpark | 43.7 tokens/s | 1236 tokens/s (669 at 2K) | v1.1.76 | @handmade0octopus (#1006) |
+| **RX 7900 XTX 24 GB** (PCIe 4.0 x4) + **Radeon 8060S** helper (Ryzen AI Max+ 395, 128 GB), the model on a USB4 NVMe | turboderp EXL3 2.25 bpw, 1M context, DSpark | 43.3 tokens/s | 371 tokens/s (8K) | v1.1.56 | @pepuscz (#908) |
+| **1x L40S 48 GB** (vGPU), Xeon Platinum 8580 (a VM, 32 vCPUs), 504 GB RAM | UD-Q8_K_XL, 256K context | 43.2 tokens/s | 1862 tokens/s (174K) | v1.1.32 | @talisp (#577) |
+| **AMD Radeon 8065S** (Ryzen AI Max+ PRO 495, 192 GB, 160 GB of it for the GPU), Windows 11 | orcarouter abliterated Mix-128G, 256K context, DSpark | 43.2 tokens/s | 453 tokens/s | v1.1.37 | @tobitege (#663) |
+| **2x RX 7900 XTX 24 GB** (tensor parallel 2, PCIe 4.0 x4 each) + **Radeon 8060S** helper (Ryzen AI Max+ 395, 128 GB), the model on a USB4 NVMe | Maya-S, 512K context, `DS4_INDEX_TC=1` | 41.7 tokens/s (49.4 after a 130K-token prompt, cached) | 1378 tokens/s (130K; 478 at 8K) | v1.1.48 + #801 | @pepuscz (#797) |
+| **RTX 3090 24 GB + RTX 3060 12 GB** helper (PCIe 4.0 x16), Threadripper PRO 3975WX, 247 GB RAM, Ubuntu 26.04.1 | Maya-XS of 1017, 1M context, DSpark (512-token answers) | 40.5 tokens/s | 1,115 tokens/s (1,630 at 32K, 1,782 at 64K) | v1.2.19 | @zeljkokalezic (#1791) |
+| **1x L40S 48 GB** (vGPU), 32 vCPUs, 503 GB RAM, Ubuntu 22.04 | UD-Q8_K_XL of 1214 (hand-built pack), 1M context, DSpark, `--parallel 2` | 40.0 tokens/s | 1,303 tokens/s (2,148 at 32K, 2,353 at 128K) | v1.2.18 | @talisp (#1753) |
+| **4x RTX 3090 24 GB** (PCIe 4.0 x16), Threadripper PRO 3975WX, 502 GB RAM | UD-Q8_K_XL, 256K context | 37.1 tokens/s | 596 tokens/s | v1.1.50 | @bandito1 (#766) |
+| **2x AMD Radeon 8060S** (Strix Halo, 128 GB unified memory each, two nodes over USB4), Ryzen AI Max+ 395 | Maya-XS, 1M context, DSpark, local abliteration vector | 36.5 tokens/s | 672 tokens/s (495 at 2K) | v1.2.27 + local USB4 patch | @rjnevins (#2102) |
+| **4x RX 7900 XT 20 GB** (gfx1100, `--tp 4`, tuned), 2x Xeon E5-2699C v4 (a Dell T7910), 1 TB DDR4-2400 | UD-Q4_K_XL | 35.0 tokens/s | - | v1.1.32 | @Cass67 (#566) |
+| **2x Radeon AI PRO R9700 32 GB** (gfx1201, PCIe 3.0 x16 each), Xeon E5-2690 v4, 126 GB RAM | Maya-XS, 256K context | 34.0 tokens/s | 444 tokens/s | v1.1.55 | @imaginitivename (#890) |
+| **2x RTX 3090 24 GB** (PCIe 4.0 x8, 270 W), Core Ultra 7 265K, 192 GB DDR5 | Maya-S, 1M context, tuned | 33.3 tokens/s | 467 tokens/s | v1.1.35 | @Jellepepe (#614) |
+| **2x RX 7900 XTX 24 GB** (tensor parallel 2, PCIe 4.0 x4 each) + **Radeon 8060S** helper (Ryzen AI Max+ 395, 128 GB), the model on the internal NVMe | LibertAIDAI EXL3 2.9 bpw, 1M context, DSpark | 32.6 tokens/s | 1455 tokens/s (160K; 376 at 8K) | v1.1.56 + #867, #904, #945, #967, #968 | @pepuscz (#987) |
+| **2x Tesla V100 16 GB** (PCIe 3.0 x16), 2x Xeon E5-2696 v4, 128 GB DDR3-1866 | Maya-XS (v2), 256K context, DSpark | 32.0 tokens/s | 420 tokens/s | v1.1.51 | @c200762620-max (#815) |
+| **RTX 5070 12 GB** (PCIe 4.0 x16), EPYC 7302 (4-channel DDR4-2666), 126 GB RAM, Ubuntu 24.04 | Maya-XS of 1214, 128K context, DSpark | 32.0 tokens/s | 1094 tokens/s (459 at 2K) | v1.2.21 | @hugou74130 (#1812) |
+| **2x Radeon AI PRO R9700 32 GB** (gfx1201, tensor parallel 2), 2x Xeon E5-2696 v3, 252 GB RAM, Ubuntu 26.04.1 | LibertAIDAI EXL3 2.9 bpw (1214), 262K context, DSpark | 25.7 tokens/s (cold `--bench`; ~40 warm) | 725 tokens/s (8K; 232 at 2K) | v1.2.35 + local server patch | @acmebiella-spec (#2036) |
+| **Tesla V100 32 GB** (PCIe 3.0 x16, power-capped at 150 W), Xeon E5-2680 v4, 128 GB DDR4-2400 | Maya-XS (v2) | 24.5 tokens/s | 510 tokens/s after `--calibrate` (355 before) | v1.1.61 | @wairentiun (#978) |
+| **Radeon AI PRO R9700 32 GB** (gfx1201, in a Proxmox VM), Ryzen 9 7900 (20 vCPU), 126 GB RAM | Maya-XS (v2), 256K context | 23.9 tokens/s | 686 tokens/s (255 at 2K) | v1.1.65 | @paq85 (#1010) |
+| **3x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon E5-2696 v3, 128 GB DDR3L, Windows 10 | Maya-S, 64K context | 23-26 tokens/s (long answers) | 377 tokens/s | v1.1.26 | @noahark (#450) |
+| **2x RTX 2080 Ti 22 GB** (modded, PCIe 3.0 x16, power-capped at 250 W), 2x Xeon E5-2696 v4, 94 GB RAM | Maya-XS, 128K context | 23.1 tokens/s | 317 tokens/s | v1.1.36 | @NorwinYu (#659) |
+| **2x RTX 4090 24 GB** (PCIe 3.0 + 4.0 x16), 2x Xeon Silver 4309Y, 188 GB RAM | Maya-XS, 64K context | 21.5 tokens/s | 573 tokens/s | v1.1.22 | @fuad00 (#393) |
+| **RTX 4000 Ada 20 GB**, Xeon w7-3455, 255 GB DDR5, Windows 11 | Maya-XS, 256K context | 21.1 tokens/s | 518 tokens/s (20K) | v1.1.29 | @pietroMastro92 (#534) |
+| **2x Tesla V100 32 GB** (PCIe 3.0 x8 each), Ryzen 9 5900XT, 128 GB DDR4-3200 | Maya-S, 64K context | 20.8 tokens/s | 344 tokens/s | v1.1.34 | @pirosap (#586) |
+| **2x Tesla P40 24 GB** (Pascal, TP=2), 2x Xeon E5-2680 v2, 256 GB DDR3, Linux | Maya-XS of 1214, 128K context, DSpark, tuned | 19.6-33.2 tokens/s | 263-308 tokens/s (24K-98K) | v1.2.19 | @ghbench (#1892) |
+| **RX 7900 XTX 24 GB** (gfx1100, PCIe 4.0 x16), Core i7-14700KF, 63 GB RAM, ROCm 10.2 | Maya-XS, 64K context, DSpark | 18.4 tokens/s | 395 tokens/s (146 at 2K) | v1.1.46 | @Cayaf89 ([#757](https://github.com/mw00/project-maya/issues/757)) |
+| **2x RTX 5060 Ti 16 GB** (PCIe 4.0 x8 each, 180 W), Threadripper 3970X, 126 GB RAM, Ubuntu Linux | turboderp EXL3 2.25 bpw, 262K context, DSpark | 18.2 tokens/s | 344 tokens/s (122 at 2K) | v1.2.10 | @dWacing (#1676) |
+| **4x Tesla P100 16 GB** (Pascal), Xeon E5-2660 v4, 160 GB RAM, Ubuntu | Maya-XS of 1214, 256K context, DSpark | 18.0 tokens/s | 108 tokens/s (92 at 2K) | v1.2.19 + #1818 | @itsskin (#1850) |
+| **RTX 4060 Ti 16 GB**, Core i7-14700K, 128 GB RAM, Windows 11 | Maya-XS of 1214, 256K context, drafting off | 14.4 tokens/s | 88 tokens/s (2.7K) | v1.2.19 | @Artur400tr (#1783) |
+| **2x Quadro RTX 5000 16 GB** (PCIe 3.0 x16) + **Quadro P4000 8 GB** helper (PCIe 3.0 x8), Xeon W-2133, 94 GB DDR4, Ubuntu 24.04 | Maya-XS of 1214, 128K context, DSpark | 13.8 tokens/s | 384 tokens/s (203 at 2K) | v1.2.18 + local patches | @arpleasa (#1781) |
+| **RTX 3090 24 GB** (PCIe 4.0 x16), Ryzen 9 3900X, 64 GB DDR4-3000, Windows 11 | Maya-XS of 1214, 64K context, `--ssd-cache auto` | 11.7 tokens/s | 427 tokens/s (128 at 2K) | v1.2.22 | @capylab (#1867) |
+
+</details>
+
+<details><summary><b>MiniMax-M3.1-Flash speed benchmarks</b></summary>
+
+| Machine | Model | Decode (writing the answer) | Prefill (reading your prompt) | Release | By |
+| --- | --- | ---: | ---: | --- | --- |
+| **RTX PRO 6000 Blackwell 96 GB** (PCIe 5.0 x16), Ryzen 9 9950X3D, 253 GB RAM, Windows 11 | Maya-XS, 256K context, DSpark, refusal ablation on | **78.4 tokens/s** | 1186 tokens/s (1332 at 2K) | v1.1.64 | @Andrey0710 (#1005) |
+| **RTX PRO 6000 Blackwell 96 GB** (PCIe 5.0 x16), Ryzen 9 9950X3D, 253 GB RAM, Windows 11 | Maya-S, 256K context, DSpark | **48.6 tokens/s** | 757 tokens/s | v1.1.43 | @Andrey0710 (#738) |
+| **RTX 3090 24 GB + 8x RTX 5060 Ti 16 GB** (PCIe 3.0 x8 each), 183 GB RAM | EXL3 3.5 bpw, tensor parallel 4 + DSpark, 8K context | 38.2 tokens/s (code), 32.4 (prose) | - | v1.1.27 + #477 | @needmorevram (#477) |
+| **1x L40S 48 GB** (vGPU), Xeon Platinum 8580 (a VM, 32 vCPUs), 504 GB RAM | Maya-S / EXL3 3.55 bpw, 256K context | 23.4 / 16.7 tokens/s | 332 / 273 tokens/s (158K) | v1.1.32 | @talisp (#577) |
+| **2x RTX 3090 24 GB** (power-capped at 230 W), EPYC 7543 (a VM, 32 vCPUs), 224 GB RAM | Maya-S, 200K context, DSpark | 22.0 tokens/s (code), 18.4 (prose) | 163 tokens/s (10K) | v1.1.30 | @noonghunna (#549) |
+| **AMD Radeon 8065S** (Ryzen AI Max+ PRO 495, 192 GB, 160 GB of it for the GPU), Windows 11 | Maya-S, 128K context, DSpark | 21.0 tokens/s | 139 tokens/s | v1.1.37 | @tobitege (#663) |
+| **2x Tesla V100 16 GB** (PCIe 3.0 x16), 2x Xeon E5-2696 v4, 128 GB DDR3-1866 | Maya-XS, 256K context, DSpark | 14.5 tokens/s | 254 tokens/s | v1.1.51 | @c200762620-max (#816) |
+
+</details>
 
 <details><summary><b>GLM-5.3-Flash speed benchmarks</b></summary>
 
@@ -226,84 +417,6 @@ Every row says which Maya release it was measured on.
 
 </details>
 
-<details><summary><b>DeepSeek-V4.1-Flash speed benchmarks</b></summary>
-
-| Machine | Model | Decode (writing the answer) | Prefill (reading your prompt) | Release | By |
-| --- | --- | ---: | ---: | --- | --- |
-| **8x RTX 5090 32 GB**, Xeon Gold 6530, 1 TB RAM | Maya-S, 512K context, `--parallel 4` | **184.2 tokens/s** | 2510 tokens/s | v1.1.34 | @etevrfed34-commits (#585) |
-| **4x RTX 4090 24 GB** (PCIe 4.0 x16, BAR1 P2P, 300 W each, `--tp 2`), 2x Xeon Platinum 8380, 251 GB RAM, SSD | Maya-S of 1214 (IQ4_NL Engram in RAM), 1M context, `--parallel 4`, DSpark (API bench) | **130-211 tokens/s** (code; 108-132 prose; 170-187 at 362K, 172 at 728K) | **6,168-6,845 tokens/s** (128K-362K cold; 5,890 at 728K) | v1.2.35 + #1845, #2007, #2012, #2044, #2045, #2096 + local patches | @oscarlius |
-| **1x RTX PRO 6000 Blackwell 96 GB** (PCIe 5.0 x16), Core i9-14900K, 192 GB RAM, Windows 11 | Maya-S of 1214, 256K context, DSpark (API bench) | **100.7 tokens/s** (short; 88.4 at 80K) | **5,053 tokens/s** (80K cold) | v1.2.21 | @DikiyLifter (#1801) |
-| **10x RTX 3090 24 GB** (tensor parallel 2, PCIe 4.0 x4 each, 200 W), Xeon (24 threads), 64 GB RAM | EXL3 2.9 bpw, 1M context | **97.0 tokens/s** | 2390 tokens/s (128K) | v1.1.28 | @DoktorMincs (#494) |
-| **2x RTX 3090 24 GB + 1x RTX PRO 5000 Blackwell 48 GB**, EPYC 7302P, 224 GB DDR4-2666, Arch Linux | Maya-XS, 1M context, DSpark | **91.3 tokens/s** | 1344 tokens/s (716 at 2K) | v1.1.93 | @apriori (#1552) |
-| **4x RTX 4090 24 GB** (350 W each), EPYC 7702, 252 GB RAM | Maya-S, 256K context, DSpark | 89.8 tokens/s | 1101 tokens/s (523 at 2K) | v1.1.74 | @morlz (#1096) |
-| **RTX 6000D 85 GB** (PCIe 5.0 x16), Threadripper PRO 9965WX, 251 GB RAM | EXL3 2.9 bpw, 512K context | **89.3 tokens/s** | 1687 tokens/s (2836 at 33K) | v1.1.25 | @Ross-Yang-94 (#423) |
-| **1x RTX 4090 48 GB** (PCIe 4.0 x16), EPYC 9B14, 283 GB RAM | Maya-S, 256K context | 87.9 tokens/s | 1414 tokens/s (450 at 2K) | v1.1.65 | @wangminle (#1021) |
-| **2x A100-SXM4 80 GB**, Xeon Platinum 8360Y, 1 TB RAM | Maya-S, 1M context | **87.4 tokens/s** | 2084 tokens/s | v1.1.34 | @SunYong0821 (#445, #594) |
-| **5x RTX 4090 24 GB** (300 W each), EPYC 7763, 504 GB RAM | Maya-S, 256K context, DSpark | 84.1 tokens/s | 1013 tokens/s (446 at 2K) | v1.1.74 | @morlz (#1096) |
-| **2x RX 7900 XTX 24 GB** (tensor parallel 2, PCIe 4.0 x4 each) + **Radeon 8060S** helper (Ryzen AI Max+ 395, 128 GB), the model on a USB4 NVMe | Maya-XS (v2), 512K context, `DS4_INDEX_TC=1` | **82.5 tokens/s** | 1587 tokens/s (130K; 663 at 8K) | v1.1.50 + #801 | @pepuscz (#797) |
-| **RTX PRO 6000 Blackwell 96 GB** (PCIe 5.0 x16), Ryzen 9 9950X3D, 253 GB RAM, Windows 11 | Maya-S, 256K context | 72.3 tokens/s | 1757 tokens/s | v1.1.43 | @Andrey0710 (#737) |
-| **2x RX 7900 XTX 24 GB** (tensor parallel 2, PCIe 4.0 x4 each) + **Radeon 8060S** helper (Ryzen AI Max+ 395, 128 GB), the model on a USB4 NVMe | turboderp EXL3 2.25 bpw, 1M context, DSpark | 69.4 tokens/s | 1801 tokens/s (120K; 932 at 8K) | v1.1.56 + #867, #904, #945, #967, #968 | @pepuscz (#969) |
-| **2x RTX PRO 5000 Blackwell 72 GB**, Ryzen 9 9950X3D, 249 GB DDR5 | Maya-S, 512K context | 68-71 tokens/s (prose), up to 162 (code), tuned | ~3700 tokens/s (42K) | v1.1.28 | @realsquall1980-art (#424) |
-| **4x RTX 4090 24 GB** (PCIe 4.0 x16), 2x Xeon Platinum 8380, 251 GB RAM, SATA SSD | Maya-S, 256K context | **67.5 tokens/s** | 1087 tokens/s (400 at 2K) | v1.1.51 | @oscarlius |
-| **1x A100-SXM4 80 GB**, Xeon Platinum 8360Y, 1 TB RAM | Maya-S, 1M context | 60.2 tokens/s | 241 tokens/s | v1.1.34 | @SunYong0821 (#594) |
-| **3x Tesla V100 32 GB** (PCIe 3.0), 2x Xeon Gold 6138 | Maya-XS of 1214, 256K context, DSpark | 58.3 tokens/s | 842 tokens/s (475 at 2K) | v1.2.17 | maintainer |
-| **2x NVIDIA CMP 170HX 64 GB**, EPYC 7R13, 512 GB RAM | Maya-S, 1M context | 57.4 tokens/s | 360 tokens/s (117 at 2K) | v1.1.58 | @uris-code1 (#961) |
-| **RTX 3090 24 GB + RTX 3060 12 GB** helper (PCIe 4.0 x16), Threadripper PRO 3975WX, 247 GB RAM, Ubuntu 26.04.1 | Maya-S of 1214, 1M context, DSpark | 53.7 tokens/s | 1,136 tokens/s (401 at 2K) | v1.2.19 | @zeljkokalezic (#1809) |
-| **4x AMD Instinct MI100 32 GB** (gfx908, PCIe 4.0 x16 each), EPYC 7402, 252 GB RAM | Maya-XS, 32K context | 51.8 tokens/s | 172 tokens/s | v1.1.22 | @nsaxploit (#396) |
-| **4x RTX 3090 24 GB** (PCIe 3.0, SM clocks capped at 1500 MHz), Threadripper 1950X, 126 GB RAM | Maya-S, 256K context | 50-53 tokens/s (code), 40-43 (prose) | 947 tokens/s (10K), 1954 (90K) | v1.1.26 | @mgabor3141 (#448) |
-| **2x Radeon AI PRO R9700 32 GB** (gfx1201, PCIe x16), EPYC 74F3, 512 GB DDR4 ECC, Linux, ROCm 7.2.1 | Maya-S, 512K context, FP4 KV, DSpark, `--parallel 4 --tp 2`, DMA + DSpark VRAM cap | 49.1 tokens/s (57.4 across 4 streams) | 845 tokens/s (6.7K) | v1.2.13 | @eiknarf88 (#1708) |
-| **2x NVIDIA A40 48 GB** (PCIe 4.0 x16), 2x Xeon Gold 6330, 256 GB RAM, Windows Server 2022 | Maya-S, 256K context | 48.9 tokens/s (tuned) | ~660 tokens/s (3K) | v1.1.28 | @yjyz1011 (#508) |
-| **2x RX 7900 XTX 24 GB** (tensor parallel 2, PCIe 4.0 x4 each) + **Radeon 8060S** helper (Ryzen AI Max+ 395, 128 GB), the model on a USB4 NVMe | turboderp EXL3 2.25 bpw, 1M context, DSpark | 48.6 tokens/s | 650 tokens/s (8K) | v1.1.56 | @pepuscz (#905) |
-| **2x RTX PRO 6000 Blackwell 96 GB** (tensor parallel 2, PCIe 5.0), Core Ultra 7 270K Plus, 188 GB DDR5 | UD-Q8_K_XL, 1M context, DSpark | 48.3 tokens/s | 1245 tokens/s (3360 at 48K) | v1.1.51 | @markrussi (#819) |
-| **RTX 5090 32 GB** (600 W, PCIe 5.0 x16) + **2x RTX 3090 24 GB** (about 297 W each, flat 787 mV curve), Threadripper PRO 9965WX (overclocked, 5.4 GHz on all cores), 255 GB DDR5-6400, Windows 11 | UD-Q3_K_XL, 384K context, DSpark | 47.2 tokens/s | 566 tokens/s (8K) | v1.1.76 | @kyle-see (#1242) |
-| **RTX 5090 32 GB** (PCIe 5.0 x16) + **2x Quadro RTX 8000 48 GB** (OCuLink / USB4, Gen3 x2), Ryzen 9 9950X3D, 64 GB DDR5-6000, Linux | UD-IQ1_M of 1214 (hand-made pack), 64K context | 45.7 tokens/s | 712 tokens/s (433 at 2K) | v1.2.19 | @KCrawford100 (#1776) |
-| **RTX 4090 24 GB** (PCIe 4.0 x8), Ryzen 9 9950X3D, 192 GB DDR5 | Maya-XS, 64K context | 44.1 tokens/s | 539 tokens/s | v1.1.27 | @naeq (#503) |
-| **4x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon E5-2630 v4, 504 GB RAM | Maya-S / UD-Q4_K_XL / UD-Q8_K_XL, 64K context | 44.0 / 28.6 / 29.7 tokens/s | 592 / 236 / 233 tokens/s | v1.1.49 | @HansStrupat (#785) |
-| **2x RTX 4090 D 48 GB** (300 W each, PCIe 4.0 x16), EPYC 7452, 512 GB RAM | EXL3 2.9 bpw, 256K context, DSpark | 43.7 tokens/s | 1236 tokens/s (669 at 2K) | v1.1.76 | @handmade0octopus (#1006) |
-| **RX 7900 XTX 24 GB** (PCIe 4.0 x4) + **Radeon 8060S** helper (Ryzen AI Max+ 395, 128 GB), the model on a USB4 NVMe | turboderp EXL3 2.25 bpw, 1M context, DSpark | 43.3 tokens/s | 371 tokens/s (8K) | v1.1.56 | @pepuscz (#908) |
-| **1x L40S 48 GB** (vGPU), Xeon Platinum 8580 (a VM, 32 vCPUs), 504 GB RAM | UD-Q8_K_XL, 256K context | 43.2 tokens/s | 1862 tokens/s (174K) | v1.1.32 | @talisp (#577) |
-| **AMD Radeon 8065S** (Ryzen AI Max+ PRO 495, 192 GB, 160 GB of it for the GPU), Windows 11 | orcarouter abliterated Mix-128G, 256K context, DSpark | 43.2 tokens/s | 453 tokens/s | v1.1.37 | @tobitege (#663) |
-| **2x RX 7900 XTX 24 GB** (tensor parallel 2, PCIe 4.0 x4 each) + **Radeon 8060S** helper (Ryzen AI Max+ 395, 128 GB), the model on a USB4 NVMe | Maya-S, 512K context, `DS4_INDEX_TC=1` | 41.7 tokens/s (49.4 after a 130K-token prompt, cached) | 1378 tokens/s (130K; 478 at 8K) | v1.1.48 + #801 | @pepuscz (#797) |
-| **RTX 3090 24 GB + RTX 3060 12 GB** helper (PCIe 4.0 x16), Threadripper PRO 3975WX, 247 GB RAM, Ubuntu 26.04.1 | Maya-XS of 1017, 1M context, DSpark (512-token answers) | 40.5 tokens/s | 1,115 tokens/s (1,630 at 32K, 1,782 at 64K) | v1.2.19 | @zeljkokalezic (#1791) |
-| **1x L40S 48 GB** (vGPU), 32 vCPUs, 503 GB RAM, Ubuntu 22.04 | UD-Q8_K_XL of 1214 (hand-built pack), 1M context, DSpark, `--parallel 2` | 40.0 tokens/s | 1,303 tokens/s (2,148 at 32K, 2,353 at 128K) | v1.2.18 | @talisp (#1753) |
-| **4x RTX 3090 24 GB** (PCIe 4.0 x16), Threadripper PRO 3975WX, 502 GB RAM | UD-Q8_K_XL, 256K context | 37.1 tokens/s | 596 tokens/s | v1.1.50 | @bandito1 (#766) |
-| **4x RX 7900 XT 20 GB** (gfx1100, `--tp 4`, tuned), 2x Xeon E5-2699C v4 (a Dell T7910), 1 TB DDR4-2400 | UD-Q4_K_XL | 35.0 tokens/s | - | v1.1.32 | @Cass67 (#566) |
-| **2x Radeon AI PRO R9700 32 GB** (gfx1201, PCIe 3.0 x16 each), Xeon E5-2690 v4, 126 GB RAM | Maya-XS, 256K context | 34.0 tokens/s | 444 tokens/s | v1.1.55 | @imaginitivename (#890) |
-| **2x RTX 3090 24 GB** (PCIe 4.0 x8, 270 W), Core Ultra 7 265K, 192 GB DDR5 | Maya-S, 1M context, tuned | 33.3 tokens/s | 467 tokens/s | v1.1.35 | @Jellepepe (#614) |
-| **2x RX 7900 XTX 24 GB** (tensor parallel 2, PCIe 4.0 x4 each) + **Radeon 8060S** helper (Ryzen AI Max+ 395, 128 GB), the model on the internal NVMe | LibertAIDAI EXL3 2.9 bpw, 1M context, DSpark | 32.6 tokens/s | 1455 tokens/s (160K; 376 at 8K) | v1.1.56 + #867, #904, #945, #967, #968 | @pepuscz (#987) |
-| **2x Tesla V100 16 GB** (PCIe 3.0 x16), 2x Xeon E5-2696 v4, 128 GB DDR3-1866 | Maya-XS (v2), 256K context, DSpark | 32.0 tokens/s | 420 tokens/s | v1.1.51 | @c200762620-max (#815) |
-| **RTX 5070 12 GB** (PCIe 4.0 x16), EPYC 7302 (4-channel DDR4-2666), 126 GB RAM, Ubuntu 24.04 | Maya-XS of 1214, 128K context, DSpark | 32.0 tokens/s | 1094 tokens/s (459 at 2K) | v1.2.21 | @hugou74130 (#1812) |
-| **Tesla V100 32 GB** (PCIe 3.0 x16, power-capped at 150 W), Xeon E5-2680 v4, 128 GB DDR4-2400 | Maya-XS (v2) | 24.5 tokens/s | 510 tokens/s after `--calibrate` (355 before) | v1.1.61 | @wairentiun (#978) |
-| **Radeon AI PRO R9700 32 GB** (gfx1201, in a Proxmox VM), Ryzen 9 7900 (20 vCPU), 126 GB RAM | Maya-XS (v2), 256K context | 23.9 tokens/s | 686 tokens/s (255 at 2K) | v1.1.65 | @paq85 (#1010) |
-| **3x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon E5-2696 v3, 128 GB DDR3L, Windows 10 | Maya-S, 64K context | 23-26 tokens/s (long answers) | 377 tokens/s | v1.1.26 | @noahark (#450) |
-| **2x RTX 2080 Ti 22 GB** (modded, PCIe 3.0 x16, power-capped at 250 W), 2x Xeon E5-2696 v4, 94 GB RAM | Maya-XS, 128K context | 23.1 tokens/s | 317 tokens/s | v1.1.36 | @NorwinYu (#659) |
-| **2x RTX 4090 24 GB** (PCIe 3.0 + 4.0 x16), 2x Xeon Silver 4309Y, 188 GB RAM | Maya-XS, 64K context | 21.5 tokens/s | 573 tokens/s | v1.1.22 | @fuad00 (#393) |
-| **RTX 4000 Ada 20 GB**, Xeon w7-3455, 255 GB DDR5, Windows 11 | Maya-XS, 256K context | 21.1 tokens/s | 518 tokens/s (20K) | v1.1.29 | @pietroMastro92 (#534) |
-| **2x Tesla V100 32 GB** (PCIe 3.0 x8 each), Ryzen 9 5900XT, 128 GB DDR4-3200 | Maya-S, 64K context | 20.8 tokens/s | 344 tokens/s | v1.1.34 | @pirosap (#586) |
-| **2x Tesla P40 24 GB** (Pascal, TP=2), 2x Xeon E5-2680 v2, 256 GB DDR3, Linux | Maya-XS of 1214, 128K context, DSpark, tuned | 19.6-33.2 tokens/s | 263-308 tokens/s (24K-98K) | v1.2.19 | @ghbench (#1892) |
-| **RX 7900 XTX 24 GB** (gfx1100, PCIe 4.0 x16), Core i7-14700KF, 63 GB RAM, ROCm 10.2 | Maya-XS, 64K context, DSpark | 18.4 tokens/s | 395 tokens/s (146 at 2K) | v1.1.46 | @Cayaf89 ([#757](https://github.com/mw00/project-maya/issues/757)) |
-| **2x RTX 5060 Ti 16 GB** (PCIe 4.0 x8 each, 180 W), Threadripper 3970X, 126 GB RAM, Ubuntu Linux | turboderp EXL3 2.25 bpw, 262K context, DSpark | 18.2 tokens/s | 344 tokens/s (122 at 2K) | v1.2.10 | @dWacing (#1676) |
-| **4x Tesla P100 16 GB** (Pascal), Xeon E5-2660 v4, 160 GB RAM, Ubuntu | Maya-XS of 1214, 256K context, DSpark | 18.0 tokens/s | 108 tokens/s (92 at 2K) | v1.2.19 + #1818 | @itsskin (#1850) |
-| **RTX 4060 Ti 16 GB**, Core i7-14700K, 128 GB RAM, Windows 11 | Maya-XS of 1214, 256K context, drafting off | 14.4 tokens/s | 88 tokens/s (2.7K) | v1.2.19 | @Artur400tr (#1783) |
-| **2x Quadro RTX 5000 16 GB** (PCIe 3.0 x16) + **Quadro P4000 8 GB** helper (PCIe 3.0 x8), Xeon W-2133, 94 GB DDR4, Ubuntu 24.04 | Maya-XS of 1214, 128K context, DSpark | 13.8 tokens/s | 384 tokens/s (203 at 2K) | v1.2.18 + local patches | @arpleasa (#1781) |
-| **RTX 3090 24 GB** (PCIe 4.0 x16), Ryzen 9 3900X, 64 GB DDR4-3000, Windows 11 | Maya-XS of 1214, 64K context, `--ssd-cache auto` | 11.7 tokens/s | 427 tokens/s (128 at 2K) | v1.2.22 | @capylab (#1867) |
-
-</details>
-
-<details><summary><b>MiniMax-M3.1-Flash speed benchmarks</b></summary>
-
-| Machine | Model | Decode (writing the answer) | Prefill (reading your prompt) | Release | By |
-| --- | --- | ---: | ---: | --- | --- |
-| **RTX PRO 6000 Blackwell 96 GB** (PCIe 5.0 x16), Ryzen 9 9950X3D, 253 GB RAM, Windows 11 | Maya-XS, 256K context, DSpark, refusal ablation on | **78.4 tokens/s** | 1186 tokens/s (1332 at 2K) | v1.1.64 | @Andrey0710 (#1005) |
-| **RTX PRO 6000 Blackwell 96 GB** (PCIe 5.0 x16), Ryzen 9 9950X3D, 253 GB RAM, Windows 11 | Maya-S, 256K context, DSpark | **48.6 tokens/s** | 757 tokens/s | v1.1.43 | @Andrey0710 (#738) |
-| **RTX 3090 24 GB + 8x RTX 5060 Ti 16 GB** (PCIe 3.0 x8 each), 183 GB RAM | EXL3 3.5 bpw, tensor parallel 4 + DSpark, 8K context | 38.2 tokens/s (code), 32.4 (prose) | - | v1.1.27 + #477 | @needmorevram (#477) |
-| **1x L40S 48 GB** (vGPU), Xeon Platinum 8580 (a VM, 32 vCPUs), 504 GB RAM | Maya-S / EXL3 3.55 bpw, 256K context | 23.4 / 16.7 tokens/s | 332 / 273 tokens/s (158K) | v1.1.32 | @talisp (#577) |
-| **2x RTX 3090 24 GB** (power-capped at 230 W), EPYC 7543 (a VM, 32 vCPUs), 224 GB RAM | Maya-S, 200K context, DSpark | 22.0 tokens/s (code), 18.4 (prose) | 163 tokens/s (10K) | v1.1.30 | @noonghunna (#549) |
-| **AMD Radeon 8065S** (Ryzen AI Max+ PRO 495, 192 GB, 160 GB of it for the GPU), Windows 11 | Maya-S, 128K context, DSpark | 21.0 tokens/s | 139 tokens/s | v1.1.37 | @tobitege (#663) |
-| **2x Tesla V100 16 GB** (PCIe 3.0 x16), 2x Xeon E5-2696 v4, 128 GB DDR3-1866 | Maya-XS, 256K context, DSpark | 14.5 tokens/s | 254 tokens/s | v1.1.51 | @c200762620-max (#816) |
-
-</details>
-
 <details><summary><b>Hy4-Flash speed benchmarks</b></summary>
 
 | Machine | Model | Decode (writing the answer) | Prefill (reading your prompt) | Release | By |
@@ -326,18 +439,6 @@ Every row says which Maya release it was measured on.
 
 </details>
 
-<details><summary><b>Inkling 2 Mini speed benchmarks</b></summary>
-
-| Machine | Model | Decode (writing the answer) | Prefill (reading your prompt) | Release | By |
-| --- | --- | ---: | ---: | --- | --- |
-| **RTX 4090 24 GB**, Ryzen 9 7950X, 30 GB RAM | unsloth UD-Q4_K_XL, 256K context, FP8 KV | 251.8 tokens/s | 4695 tokens/s | v1.1.87 | @atakann (#1430) |
-| **RX 7900 XTX 24 GB** (gfx1100), Ryzen 7 7800X3D, 32 GB RAM | unsloth UD-Q4_K_XL, 128K context | 109.1 tokens/s | 2267 tokens/s | v1.1.74 | @lazm0 (#1116) |
-| **RTX 5060 Ti 16 GB** (PCIe 5.0 x8), Core i7-12700, 128 GB RAM, Windows 11 | Maya-L, 32K context, FP8 KV, no drafting | 40.1 tokens/s | 1680 tokens/s (1649 at 2K) | v1.1.85 | @Thymos2027 (#1170) |
-| **Intel Arc B580 12 GB**, Core i5-12600T, 64 GB RAM, Windows 11 | Maya-L, 32K context, FP8 KV, oneMKL installed | 34.2 tokens/s | 1043 tokens/s (1119 at 2K) | v1.1.90 | maintainer |
-| **Intel Arc A770 16 GB**, Ryzen 7 5800X3D, 32 GB RAM, Arch Linux | Maya-L, 64K context, FP8 KV, no drafting, two driver settings set by hand | 17.8 tokens/s | 389 tokens/s (441 at 2K) | v1.1.90 | @danexpo (#1481) |
-
-</details>
-
 <details><summary><b>Ling-3.2-air speed benchmarks</b></summary>
 
 | Machine | Model | Decode (writing the answer) | Prefill (reading your prompt) | Release | By |
@@ -349,6 +450,53 @@ Every row says which Maya release it was measured on.
 | **3x Tesla V100 32 GB** (PCIe 3.0), 2x Xeon Gold 6138 | Maya-L, MTP drafting, FP16 cache | 127.8 tokens/s | 3383 tokens/s (1810 at 2K) | v1.1.82 | maintainer |
 
 On one card part of Maya-S's experts run from RAM.
+
+</details>
+
+<details><summary><b>Mistral 5 Nano speed benchmarks</b></summary>
+
+| Machine | Model | Decode (writing the answer) | Prefill (reading your prompt) | Release | By |
+| --- | --- | ---: | ---: | --- | --- |
+| **6x Tesla V100-SXM2 16 GB** (IBM AC922: 2x POWER9, TP=6, ppc64le), 213 GiB RAM, AlmaLinux 8.10 | unsloth UD-Q4_K_XL + MTP Q8_0, 262K context (HTTP chat / raw ids) | **151.5-176.1 tokens/s** (HTTP chat; 120.8-126.9 raw ids) | ~1,800 tokens/s (7.9K) | v1.2.32 | @penink-WH (#1929) |
+| **3x Tesla V100 32 GB** (PCIe 3.0 x16, TP=3), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-M, MTP | **149.3 tokens/s** (106.7 plain) | 1,390 tokens/s (1,521 at 2K) | v1.2.28 | maintainer |
+| **3x Tesla V100 32 GB** (PCIe 3.0 x16, TP=3), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-S, MTP | **148.0 tokens/s** (109.4 plain) | 1,397 tokens/s (1,505 at 2K) | v1.2.28 | maintainer |
+| **3x Tesla V100 32 GB** (PCIe 3.0 x16, TP=3), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-L, MTP | **140.3 tokens/s** (108.2 plain) | 1,347 tokens/s (1,329 at 2K) | v1.2.24 | maintainer |
+| **3x Quadro RTX 6000 24 GB** (TP=3), Core i7-9700K, 128 GB DDR4, Ubuntu 26 | Maya-M, 1M context, 8-bit KV, modified chat template | **121.8 tokens/s** | 3,008 tokens/s (3,049 at 2K) | v1.2.30 | @harment (#1890) |
+| **AMD Gorgon Halo + RX 7900 XTX 24 GB** (192 GB unified + USB4 eGPU), Linux | Maya-M, MTP | **114.9 tokens/s** (79.3 plain) | 3,025 tokens/s (3,592 at 2K) | v1.2.28 | maintainer |
+| **AMD Gorgon Halo + RX 7900 XTX 24 GB** (192 GB unified + USB4 eGPU), Linux | Maya-S, MTP | **106.9 tokens/s** (78.3 plain) | 2,976 tokens/s (3,511 at 2K) | v1.2.28 | maintainer |
+| **2x Quadro GV100 32 GB** (PCIe 3.0 x16, TP=2), 2x Xeon Gold 6130, 376 GB RAM, Linux | Maya-L, MTP, 64K context | **105.2 tokens/s** | 661 tokens/s (608 at 2K) | v1.2.24 | @josejavierlizano-wq (#1844) |
+| **AMD Gorgon Halo + RX 7900 XTX 24 GB** (192 GB unified + USB4 eGPU), Linux | Maya-L, MTP | **101.2 tokens/s** (79.5 plain) | **3,233 tokens/s** (3,672 at 2K) | v1.2.24 | maintainer |
+| **3x Quadro RTX 6000 24 GB** (TP=3), Core i7-9700K, 128 GB DDR4, Ubuntu 26 | Maya-L, 256K context, f16 KV, modified chat template | **100.5 tokens/s** | 2,773 tokens/s (2,797 at 2K) | v1.2.30 | @harment (#1890) |
+| **RX 7900 XTX 24 GB** (gfx1100, USB4 eGPU), Ryzen AI Max+ PRO 495, 192 GB RAM, Linux | Maya-M, MTP | **96.7 tokens/s** (57.5 plain) | 2,133 tokens/s (2,266 at 2K) | v1.2.28 | maintainer |
+| **2x Tesla V100 32 GB** (PCIe 3.0 x16, PP=2), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-S, MTP | **93.8 tokens/s** (71.2 plain) | 1,308 tokens/s (1,484 at 2K) | v1.2.28 | maintainer |
+| **2x Tesla V100 32 GB** (PCIe 3.0 x16, PP=2), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-L, MTP | **91.2 tokens/s** (64.7 plain) | 1,398 tokens/s (1,521 at 2K) | v1.2.24 | maintainer |
+| **2x Tesla V100 32 GB** (PCIe 3.0 x16, PP=2), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-M, MTP | **91.1 tokens/s** (69.6 plain) | 1,318 tokens/s (1,497 at 2K) | v1.2.28 | maintainer |
+| **RX 7900 XTX 24 GB** (gfx1100, USB4 eGPU), Ryzen AI Max+ PRO 495, 192 GB RAM, Linux | Maya-S, MTP | **89.4 tokens/s** (57.5 plain) | 2,186 tokens/s (2,389 at 2K) | v1.2.28 | maintainer |
+| **RX 7900 XTX 24 GB** (gfx1100, USB4 eGPU), Ryzen AI Max+ PRO 495, 192 GB RAM, Linux | Maya-L, MTP | **84.1 tokens/s** (57.2 plain) | 1,816 tokens/s (1,899 at 2K) | v1.2.24 | maintainer |
+| **3x Tesla P100 16 GB** (Pascal), 2x Xeon Gold 6240, 256 GB RAM, Ubuntu 24 | Maya-S, 32K context, KV auto, drafting auto | 80.4 tokens/s | 297 tokens/s (352 at 2K) | v1.2.35 | @uris-code1 (#2107) |
+| **1x RX 7900 XTX 24 GB** (gfx1100, PCIe 4.0 x16), Ryzen 9 5950X, 64 GB RAM, Ubuntu 26.04.1 | Maya-M, 256K context, KV auto, drafting auto, saved expert profile | 75.0 tokens/s (71 plain) | 1,528 tokens/s (1,459 at 2K) | v1.2.35 | @nicohofdtz (#2123) |
+| **2x Tesla V100-SXM2 32 GB** (PCIe 3.0 x16, layer split, `MAYA_NC_PIPE_P2P=0`), Core i9-7940X, 125 GB RAM, Ubuntu 24.04 | Maya-L, MTP, 256K context, 8-bit KV | 74.5 tokens/s | 1,010 tokens/s (1,513 at 2K) | v1.2.27 | @dailygeek (#1852) |
+| **2x Quadro GV100 32 GB** (PCIe 3.0 x16, layer split), 2x Xeon Gold 6130, 376 GB RAM, Linux | Maya-L, MTP, 256K context | 71.1 tokens/s | 1,220 tokens/s (1,529 at 2K) | v1.2.24 | @josejavierlizano-wq (#1844) |
+| **3x Quadro RTX 6000 24 GB** (layer split), Core i7-9700K, 128 GB DDR4, Ubuntu 26 | Maya-M, 1M context, KV auto, modified chat template | 70.5 tokens/s | 1,841 tokens/s (1,692 at 2K) | v1.2.30 | @harment (#1890) |
+| **2x Radeon AI PRO R9700 32 GB** (gfx1201, layer split), Ryzen 5 3600, 64 GB RAM, NixOS (Ubuntu 24.04 container) | Maya-L, MTP, 256K context | 70.5 tokens/s | 2,267 tokens/s (2,723 at 2K) | v1.2.32 | @gegnep (#1838) |
+| **1x RX 9070 16 GB** (gfx1201, PCIe 5.0 x16, ROCm 10.2), Ryzen 7 9800X3D, 58 GB DDR5-6000, CachyOS Linux | Maya-M, MTP, 180K context, 8-bit KV | 67.7 tokens/s | 642 tokens/s (865 at 2K) | v1.2.32 | @KB-hmm (#1918) |
+| **1x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-S, MTP | 66.8 tokens/s (52.0 plain) | 1,037 tokens/s (1,180 at 2K) | v1.2.28 | maintainer |
+| **2x RTX 3090 24 GB** (PCIe 4.0 x8 each, layer split), Ryzen 7 5800X3D, 128 GB DDR4-3200, Ubuntu 26.04.1 | Maya-L, MTP, 256K context, f16 KV | 64.6 tokens/s | 1,456 tokens/s (1,781 at 2K) | v1.2.29 | @drrck82 (#1861) |
+| **1x RX 7900 XTX 24 GB** (gfx1100, PCIe 4.0 x16, ROCm 10.2), Xeon E5-2686 v4, 128 GB DDR3-1866, CachyOS Linux | Maya-L, MTP, 256K context | 61.6 tokens/s | 496 tokens/s (649 at 2K) | v1.2.32 | @phuai007 (#1937) |
+| **1x RTX 3090 24 GB** (PCIe 3.0 x16), EPYC 7302P (12 vCPUs in a VM), 64 GB RAM, Proxmox VM | Maya-L, MTP + lookup, 128K context, F16 KV | 61.4 tokens/s | 1,746 tokens/s (992 at 2K) | v1.2.35 | @Tradov (#2111) |
+| **1x RX 7900 XTX 24 GB** (gfx1100, ROCm 7.2), Ryzen 7 5800X3D, 64 GB DDR4-3000, Windows 11 | Maya-S / Maya-M (MTP) / Maya-L (plain), 64K context | 59.0 / 41.4 / 25.1 tokens/s | 829 / 896 / 984 tokens/s (797 / 878 / 896 at 2K) | v1.2.29 + #1864, #1865 | @ppkrol (#1866) |
+| **3x Quadro RTX 6000 24 GB** (layer split), Core i7-9700K, 128 GB DDR4, Ubuntu 26 | Maya-L, 1M context, 8-bit KV, modified chat template | 58.7 tokens/s | 1,699 tokens/s (1,712 at 2K) | v1.2.30 | @harment (#1890) |
+| **1x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-M, MTP | 57.4 tokens/s (46.3 plain) | 784 tokens/s (825 at 2K) | v1.2.28 | maintainer |
+| **AMD Gorgon Halo** (Ryzen AI Max+ PRO 495, 192 GB unified), Linux | Maya-M, MTP | 46.2 tokens/s (30.7 plain) | 1,288 tokens/s (1,383 at 2K) | v1.2.28 | maintainer |
+| **AMD Gorgon Halo** (Ryzen AI Max+ PRO 495, 192 GB unified), Linux | Maya-S, MTP | 45.7 tokens/s (30.6 plain) | 1,259 tokens/s (1,344 at 2K) | v1.2.28 | maintainer |
+| **1x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-L | 41.4 tokens/s (plain) | 898 tokens/s (978 at 2K) | v1.2.24 | maintainer |
+| **RTX 3090 24 GB + RTX 4070 12 GB** (PCIe 4.0 x8 each), Ryzen 9 5900X, 128 GB RAM, Windows 11 | Maya-L, MTP, 64K context | 32.5 tokens/s | 643 tokens/s (625 at 2K) | v1.2.29 | @gafferino-maker (#1882) |
+| **Intel Arc B580 12 GB**, Core i5-12600T, 64 GB RAM, Windows 11 | Maya-L, MTP | 31.6 tokens/s (28.6 plain) | 309 tokens/s (310 at 2K) | v1.2.24 | maintainer |
+| **Intel Arc B580 12 GB**, Core i5-12600T, 64 GB RAM, WSL2 (56 GB memory, ext4) | Maya-L, MTP | 31.3 tokens/s (28.1 plain) | 392 tokens/s (2K) | v1.2.27 | maintainer |
+| **AMD Gorgon Halo** (Ryzen AI Max+ PRO 495, 192 GB unified), Linux | Maya-L, MTP | 30.9 tokens/s (22.4 plain) | 1,400 tokens/s (1,449 at 2K) | v1.2.24 | maintainer |
+| **Intel Arc B580 12 GB**, Core i5-12600T, 64 GB RAM, WSL2 (56 GB memory) | Maya-M, MTP | 27.3 tokens/s (22.9 plain) | 311 tokens/s (365 at 2K) | v1.2.28 | maintainer |
+
+Built-in MTP drafting is on by default; plain numbers are with drafting off. On single-GPU setups (RX 7900 XTX, 1x V100, Intel Arc), experts beyond VRAM run from RAM.
 
 </details>
 
@@ -377,181 +525,86 @@ MTP drafting rows compare v1.2.6 with the updated Q8_0 `--mtp` drafter (draft wi
 
 </details>
 
-<details><summary><b>Mistral 5 Nano speed benchmarks</b></summary>
+<details><summary><b>Inkling 2 Mini speed benchmarks</b></summary>
 
 | Machine | Model | Decode (writing the answer) | Prefill (reading your prompt) | Release | By |
 | --- | --- | ---: | ---: | --- | --- |
-| **6x Tesla V100-SXM2 16 GB** (IBM AC922: 2x POWER9, TP=6, ppc64le), 213 GiB RAM, AlmaLinux 8.10 | unsloth UD-Q4_K_XL + MTP Q8_0, 262K context (HTTP chat / raw ids) | **151.5-176.1 tokens/s** (HTTP chat; 120.8-126.9 raw ids) | ~1,800 tokens/s (7.9K) | v1.2.32 | @penink-WH (#1929) |
-| **3x Tesla V100 32 GB** (PCIe 3.0 x16, TP=3), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-M, MTP | **149.3 tokens/s** (106.7 plain) | 1,390 tokens/s (1,521 at 2K) | v1.2.28 | maintainer |
-| **3x Tesla V100 32 GB** (PCIe 3.0 x16, TP=3), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-S, MTP | **148.0 tokens/s** (109.4 plain) | 1,397 tokens/s (1,505 at 2K) | v1.2.28 | maintainer |
-| **3x Tesla V100 32 GB** (PCIe 3.0 x16, TP=3), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-L, MTP | **140.3 tokens/s** (108.2 plain) | 1,347 tokens/s (1,329 at 2K) | v1.2.24 | maintainer |
-| **3x Quadro RTX 6000 24 GB** (TP=3), Core i7-9700K, 128 GB DDR4, Ubuntu 26 | Maya-M, 1M context, 8-bit KV, modified chat template | **121.8 tokens/s** | 3,008 tokens/s (3,049 at 2K) | v1.2.30 | @harment (#1890) |
-| **AMD Gorgon Halo + RX 7900 XTX 24 GB** (192 GB unified + USB4 eGPU), Linux | Maya-M, MTP | **114.9 tokens/s** (79.3 plain) | 3,025 tokens/s (3,592 at 2K) | v1.2.28 | maintainer |
-| **AMD Gorgon Halo + RX 7900 XTX 24 GB** (192 GB unified + USB4 eGPU), Linux | Maya-S, MTP | **106.9 tokens/s** (78.3 plain) | 2,976 tokens/s (3,511 at 2K) | v1.2.28 | maintainer |
-| **2x Quadro GV100 32 GB** (PCIe 3.0 x16, TP=2), 2x Xeon Gold 6130, 376 GB RAM, Linux | Maya-L, MTP, 64K context | **105.2 tokens/s** | 661 tokens/s (608 at 2K) | v1.2.24 | @josejavierlizano-wq (#1844) |
-| **AMD Gorgon Halo + RX 7900 XTX 24 GB** (192 GB unified + USB4 eGPU), Linux | Maya-L, MTP | **101.2 tokens/s** (79.5 plain) | **3,233 tokens/s** (3,672 at 2K) | v1.2.24 | maintainer |
-| **3x Quadro RTX 6000 24 GB** (TP=3), Core i7-9700K, 128 GB DDR4, Ubuntu 26 | Maya-L, 256K context, f16 KV, modified chat template | **100.5 tokens/s** | 2,773 tokens/s (2,797 at 2K) | v1.2.30 | @harment (#1890) |
-| **RX 7900 XTX 24 GB** (gfx1100, USB4 eGPU), Ryzen AI Max+ PRO 495, 192 GB RAM, Linux | Maya-M, MTP | **96.7 tokens/s** (57.5 plain) | 2,133 tokens/s (2,266 at 2K) | v1.2.28 | maintainer |
-| **2x Tesla V100 32 GB** (PCIe 3.0 x16, PP=2), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-S, MTP | **93.8 tokens/s** (71.2 plain) | 1,308 tokens/s (1,484 at 2K) | v1.2.28 | maintainer |
-| **2x Tesla V100 32 GB** (PCIe 3.0 x16, PP=2), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-L, MTP | **91.2 tokens/s** (64.7 plain) | 1,398 tokens/s (1,521 at 2K) | v1.2.24 | maintainer |
-| **2x Tesla V100 32 GB** (PCIe 3.0 x16, PP=2), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-M, MTP | **91.1 tokens/s** (69.6 plain) | 1,318 tokens/s (1,497 at 2K) | v1.2.28 | maintainer |
-| **RX 7900 XTX 24 GB** (gfx1100, USB4 eGPU), Ryzen AI Max+ PRO 495, 192 GB RAM, Linux | Maya-S, MTP | **89.4 tokens/s** (57.5 plain) | 2,186 tokens/s (2,389 at 2K) | v1.2.28 | maintainer |
-| **RX 7900 XTX 24 GB** (gfx1100, USB4 eGPU), Ryzen AI Max+ PRO 495, 192 GB RAM, Linux | Maya-L, MTP | **84.1 tokens/s** (57.2 plain) | 1,816 tokens/s (1,899 at 2K) | v1.2.24 | maintainer |
-| **2x Tesla V100-SXM2 32 GB** (PCIe 3.0 x16, layer split, `MAYA_NC_PIPE_P2P=0`), Core i9-7940X, 125 GB RAM, Ubuntu 24.04 | Maya-L, MTP, 256K context, 8-bit KV | 74.5 tokens/s | 1,010 tokens/s (1,513 at 2K) | v1.2.27 | @dailygeek (#1852) |
-| **2x Quadro GV100 32 GB** (PCIe 3.0 x16, layer split), 2x Xeon Gold 6130, 376 GB RAM, Linux | Maya-L, MTP, 256K context | 71.1 tokens/s | 1,220 tokens/s (1,529 at 2K) | v1.2.24 | @josejavierlizano-wq (#1844) |
-| **3x Quadro RTX 6000 24 GB** (layer split), Core i7-9700K, 128 GB DDR4, Ubuntu 26 | Maya-M, 1M context, KV auto, modified chat template | 70.5 tokens/s | 1,841 tokens/s (1,692 at 2K) | v1.2.30 | @harment (#1890) |
-| **2x Radeon AI PRO R9700 32 GB** (gfx1201, layer split), Ryzen 5 3600, 64 GB RAM, NixOS (Ubuntu 24.04 container) | Maya-L, MTP, 256K context | 70.5 tokens/s | 2,267 tokens/s (2,723 at 2K) | v1.2.32 | @gegnep (#1838) |
-| **1x RX 9070 16 GB** (gfx1201, PCIe 5.0 x16, ROCm 10.2), Ryzen 7 9800X3D, 58 GB DDR5-6000, CachyOS Linux | Maya-M, MTP, 180K context, 8-bit KV | 67.7 tokens/s | 642 tokens/s (865 at 2K) | v1.2.32 | @KB-hmm (#1918) |
-| **1x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-S, MTP | 66.8 tokens/s (52.0 plain) | 1,037 tokens/s (1,180 at 2K) | v1.2.28 | maintainer |
-| **2x RTX 3090 24 GB** (PCIe 4.0 x8 each, layer split), Ryzen 7 5800X3D, 128 GB DDR4-3200, Ubuntu 26.04.1 | Maya-L, MTP, 256K context, f16 KV | 64.6 tokens/s | 1,456 tokens/s (1,781 at 2K) | v1.2.29 | @drrck82 (#1861) |
-| **1x RX 7900 XTX 24 GB** (gfx1100, PCIe 4.0 x16, ROCm 10.2), Xeon E5-2686 v4, 128 GB DDR3-1866, CachyOS Linux | Maya-L, MTP, 256K context | 61.6 tokens/s | 496 tokens/s (649 at 2K) | v1.2.32 | @phuai007 (#1937) |
-| **1x RX 7900 XTX 24 GB** (gfx1100, ROCm 7.2), Ryzen 7 5800X3D, 64 GB DDR4-3000, Windows 11 | Maya-S / Maya-M (MTP) / Maya-L (plain), 64K context | 59.0 / 41.4 / 25.1 tokens/s | 829 / 896 / 984 tokens/s (797 / 878 / 896 at 2K) | v1.2.29 + #1864, #1865 | @ppkrol (#1866) |
-| **3x Quadro RTX 6000 24 GB** (layer split), Core i7-9700K, 128 GB DDR4, Ubuntu 26 | Maya-L, 1M context, 8-bit KV, modified chat template | 58.7 tokens/s | 1,699 tokens/s (1,712 at 2K) | v1.2.30 | @harment (#1890) |
-| **1x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-M, MTP | 57.4 tokens/s (46.3 plain) | 784 tokens/s (825 at 2K) | v1.2.28 | maintainer |
-| **AMD Gorgon Halo** (Ryzen AI Max+ PRO 495, 192 GB unified), Linux | Maya-M, MTP | 46.2 tokens/s (30.7 plain) | 1,288 tokens/s (1,383 at 2K) | v1.2.28 | maintainer |
-| **AMD Gorgon Halo** (Ryzen AI Max+ PRO 495, 192 GB unified), Linux | Maya-S, MTP | 45.7 tokens/s (30.6 plain) | 1,259 tokens/s (1,344 at 2K) | v1.2.28 | maintainer |
-| **1x Tesla V100 32 GB** (PCIe 3.0 x16), 2x Xeon Gold 6138, 183 GB RAM, Linux | Maya-L | 41.4 tokens/s (plain) | 898 tokens/s (978 at 2K) | v1.2.24 | maintainer |
-| **RTX 3090 24 GB + RTX 4070 12 GB** (PCIe 4.0 x8 each), Ryzen 9 5900X, 128 GB RAM, Windows 11 | Maya-L, MTP, 64K context | 32.5 tokens/s | 643 tokens/s (625 at 2K) | v1.2.29 | @gafferino-maker (#1882) |
-| **Intel Arc B580 12 GB**, Core i5-12600T, 64 GB RAM, Windows 11 | Maya-L, MTP | 31.6 tokens/s (28.6 plain) | 309 tokens/s (310 at 2K) | v1.2.24 | maintainer |
-| **Intel Arc B580 12 GB**, Core i5-12600T, 64 GB RAM, WSL2 (56 GB memory, ext4) | Maya-L, MTP | 31.3 tokens/s (28.1 plain) | 392 tokens/s (2K) | v1.2.27 | maintainer |
-| **AMD Gorgon Halo** (Ryzen AI Max+ PRO 495, 192 GB unified), Linux | Maya-L, MTP | 30.9 tokens/s (22.4 plain) | 1,400 tokens/s (1,449 at 2K) | v1.2.24 | maintainer |
-| **Intel Arc B580 12 GB**, Core i5-12600T, 64 GB RAM, WSL2 (56 GB memory) | Maya-M, MTP | 27.3 tokens/s (22.9 plain) | 311 tokens/s (365 at 2K) | v1.2.28 | maintainer |
-
-Built-in MTP drafting is on by default; plain numbers are with drafting off. On single-GPU setups (RX 7900 XTX, 1x V100, Intel Arc), experts beyond VRAM run from RAM.
+| **RTX 4090 24 GB**, Ryzen 9 7950X, 30 GB RAM | unsloth UD-Q4_K_XL, 256K context, FP8 KV | 251.8 tokens/s | 4695 tokens/s | v1.1.87 | @atakann (#1430) |
+| **RX 7900 XTX 24 GB** (gfx1100), Ryzen 7 7800X3D, 32 GB RAM | unsloth UD-Q4_K_XL, 128K context | 109.1 tokens/s | 2267 tokens/s | v1.1.74 | @lazm0 (#1116) |
+| **RTX 5060 Ti 16 GB** (PCIe 5.0 x8), Core i7-12700, 128 GB RAM, Windows 11 | Maya-L, 32K context, FP8 KV, no drafting | 40.1 tokens/s | 1680 tokens/s (1649 at 2K) | v1.1.85 | @Thymos2027 (#1170) |
+| **Intel Arc B580 12 GB**, Core i5-12600T, 64 GB RAM, Windows 11 | Maya-L, 32K context, FP8 KV, oneMKL installed | 34.2 tokens/s | 1043 tokens/s (1119 at 2K) | v1.1.90 | maintainer |
+| **Intel Arc A770 16 GB**, Ryzen 7 5800X3D, 32 GB RAM, Arch Linux | Maya-L, 64K context, FP8 KV, no drafting, two driver settings set by hand | 17.8 tokens/s | 389 tokens/s (441 at 2K) | v1.1.90 | @danexpo (#1481) |
 
 </details>
 
-A token is about ¾ of a word. The speed holds as a conversation grows, and the first answers after a start are the
-slowest while the caches fill with what you use.
-
 ## Using it
 
-- **In the browser:** chat (kept in your browser, with search, pins and folders, per-chat instructions and thinking
-  level, edit and regenerate, HTML previews), a live **Monitor** of the model and your hardware (down to what fills
-  each GPU's memory), a context size and port you can change in Settings, and **Models**: every model set up on this
-  machine, switching to another (Maya starts again with it) and each one's engine settings (context, GPUs, drafting,
-  images, memory), saved into its `maya-<model>.json`.
-- **Models page:** the catalog lists every Maya model with its size. Download one with a progress bar, load it, unload
-  the running one or delete one - no command line needed.
-- **Turbo:** one button beside the model's parameters sets the fastest settings for the model (greedy sampling, no
-  thinking, expert skipping, the fastest drafting). It trades some quality for speed; switching it off restores your
-  settings exactly.
-- **Saved:** the sidebar's Saved line adds up what the model's own API (DeepSeek's, Z.ai's, MiniMax's or Tencent's) would have
-  charged for the same tokens - the prompt Maya reuses from its cache at the API's cached price, DeepSeek's peak hours
-  at its peak price - kept per model in `token-savings.json`; its prices can be changed in **Settings › Savings**.
-- **Your apps and coding agents:** an OpenAI-compatible API at `http://127.0.0.1:8080/v1`, and Anthropic's at
-  `http://127.0.0.1:8080/v1/messages` (Claude Code: `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`). Tool calls are
-  streamed as the model writes them, and a long prompt's reading progress too when a request asks for it
-  (`"return_progress": true`). A web page served from another address can call it too once you allow its address
-  (`"cors_origins"`, [docs/SETUP.md](docs/SETUP.md#web-pages-on-another-address)).
-- **Responses API:** `/v1/responses` supports text/image conversations, streaming, function tool calls,
-  schema-validated output, background tasks with cancellation/replay, and optional shared in-memory history
-  (`store:true`, `previous_response_id`). Responses are not stored by default. Options and limits:
-  [docs/RESPONSES.md](docs/RESPONSES.md).
-- **Model API:** `/api/tags`, `/api/ps`, `/api/show`, `/api/chat`, `/api/generate`, `/api/pull` and `/api/delete` list,
-  load, download and delete models from any app or script. A request for a model that is not loaded swaps to it, and
-  `keep_alive` unloads it when idle. `/models/load`, `/models/unload` and `/models/sse` are on by default too
-  (`"model_management": false` turns them off).
-- **Thinking:** Off, Low, High (the default) or Max, in Settings or per request, and a **thinking budget** field that
-  sets how many tokens the model may think before it answers.
-- **Loop guard:** on by default - an agent that repeats the same tool call with the same result is steered off it.
-- **Pictures:** attach one in the chat, or send image parts through either API. Every model reads them except
-  GLM-5.3, which is text only - and Hy4-Flash on 8 GB cards (setup details per model: [docs/MODELS.md](docs/MODELS.md)). Videos too,
-  for the models that read them.
-- **Files:** attach any file in the chat. Text and code go in as they are; **PDFs** as their text, or a scanned one's
-  first pages as pictures; Word, Excel, PowerPoint, OpenDocument, EPUB and RTF files as their text. Anything Maya can't
-  read says why. The same works through the APIs: OpenAI `file` / `input_file` parts and Anthropic `document` blocks
-  (sent inline). poppler, when installed (`sudo apt install poppler-utils`), reads PDFs a little better; it is optional.
-- **MCP tools:** list MCP servers in the config (`"mcp_servers"`; Claude Desktop's `mcpServers` block works as it is)
-  and the web chat's model can call their tools. A switch in the chat's **+** menu turns them on and off. What it
-  does: [serve/mcp.py](serve/mcp.py).
-- **Docker:** there is no official image. [docs/DOCKER.md](docs/DOCKER.md) is a recipe to build one from a release.
-- **From another device:** `./maya.sh --setup --host 0.0.0.0 --api-key <secret>`. Always set a key.
-- **Tuning:** `./maya.sh --calibrate` tunes the engine to your hardware in 10-15 minutes. Every setting:
-  [docs/SETTINGS.md](docs/SETTINGS.md).
-- <a name="deepseek-engram-prompt-read-ahead"></a><a name="deepseek-conversations-kept"></a><a name="deepseek-loading-the-experts"></a>**Each model's own options** - GLM-5.3-Flash's several requests at once (`--parallel`), long contexts and DFlash2
-  drafter; DeepSeek's kept conversations, expert loading and Engram read-ahead; MiniMax's thinking levels:
-  [docs/MODELS.md](docs/MODELS.md).
+- **Browser UI:** chat, live **Monitor**, **Settings** (context, port, thinking level/budget, savings prices), and a **Models** page to download, load, configure, or delete models.
+- **Turbo and Loop guard:** one-click **Turbo** trades some quality for fastest settings (restored when turned off); loop guard is on by default where supported.
+- **Saved:** sidebar tracks estimated API savings in `token-savings.json` (editable in **Settings › Savings**).
+- **APIs and agents:** OpenAI (`/v1`), Anthropic (`/v1/messages`, e.g. `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`), Responses (`/v1/responses`, [docs/RESPONSES.md](docs/RESPONSES.md)), and Model API (`/api/tags`, `/api/chat`, `/api/pull`, etc.). Supports streaming tool calls, `"return_progress": true`, and `"cors_origins"` ([docs/SETUP.md](docs/SETUP.md#web-pages-on-another-address)).
+- **Pictures, files, and MCP:** attach images, videos (on supported models), PDFs, and office/text docs in chat or API; optional `poppler-utils` improves PDF parsing. GLM-5.3 is text only; Intel Arc preview supports pictures on DeepSeek 1214 (GLM, Hy4, Qwen4, and Inkling 2 Mini on Arc are text only). Configure MCP servers via `"mcp_servers"` ([serve/mcp.py](serve/mcp.py)).
+- **Remote and Docker:** always set an API key when binding beyond localhost ([docs/SETUP.md](docs/SETUP.md)). No official Docker image; build recipe in [docs/DOCKER.md](docs/DOCKER.md).
+- **Tuning and options:** `./maya.sh --calibrate` tunes to your PC (time varies by model and storage). <a name="deepseek-engram-prompt-read-ahead"></a><a name="deepseek-conversations-kept"></a><a name="deepseek-loading-the-experts"></a>Per-model options (including DeepSeek Engram read-ahead, kept conversations, and expert loading): [docs/MODELS.md](docs/MODELS.md) · all settings: [docs/SETTINGS.md](docs/SETTINGS.md).
 
-## CLI Flags & Settings Reference
+## CLI Flags and Settings Reference
 
-Most common `./maya.sh` flags (Windows: `START-MAYA.bat`):
+<details><summary><b>Common <code>./maya.sh</code> flags</b> (Windows: <code>START-MAYA.bat</code>)</summary>
 
 | Flag | What it does |
 | --- | --- |
-| `--setup --model <id>` | Set up or switch to a specific model/quant (e.g. `glm-maya-s`, `deepseek-1214-maya-xs`, `nemochonk-maya-l`, `qwen4-fitq-4.0bpw`). |
-| `--context <N>` | Context length in tokens (setup flag; use with `--setup` to change an installed model). |
-| `--gpu <id>` / `--gpus <0,1,...>` | Pin to one GPU or split layers across multiple GPUs (up to 16). |
-| `--parallel <1-8>` | Answer up to N concurrent requests together (GLM, DeepSeek, MiniMax, Inkling 2 Mini, Qwen4, Mistral 5 Nano). |
-| `--kv <auto\|f16\|q8>` | KV cache precision (`--kv` for Mistral 5 Nano, `--qwen4moe-kv` for Qwen4). |
+| `--setup --model <id>` | Set up or switch to a model/quant (e.g. `glm-maya-s`, `deepseek-1214-maya-xs`, `nemochonk-maya-l`, `qwen4-fitq-4.0bpw`). |
+| `--context <N>` | Context length in tokens (use with `--setup` to change an installed model). |
+| `--gpu <id>` / `--gpus <0,1,...>` | Pin to one GPU or split layers across multiple GPUs (engine limits apply). |
+| `--parallel <1-8>` | Serve concurrent requests on GLM-5.3-Flash, DeepSeek V4.1 Flash, MiniMax M3.1 Flash, Hy4-Flash, Qwen4, Mistral 5 Nano, and supported single-GPU Inkling 2 Mini setups. |
+| `--kv` | Mistral 5 Nano accepts `auto`, `f16`, or `q8`. Qwen4 uses `--qwen4moe-kv` with `f16` or `q8`. |
 | `--vram-reserve-mib <N>` | VRAM left free per GPU for the driver and desktop (e.g. `2048` on Windows if VRAM spills to RAM). |
-| `--drafting <measure\|on\|off\|mtp\|dfly2>` | Control speculative drafting without waiting for calibration. |
+| `--drafting` | Use `measure` to benchmark drafting, or `on` / `off` to choose directly. Hy4 also accepts `mtp` and `dfly2`. |
 | `--host 0.0.0.0 --port <N> --api-key <secret>` | Serve on your network with API key authentication. |
 | `--env KEY=VALUE` | Save an engine environment variable into the model's config (repeatable). |
 | `--calibrate` / `--bench` / `--report` | Tune CPU/PCIe lanes, run the standard speed benchmark, or write `maya-report.txt`. |
 
-- **Complete CLI flag & cross-engine support reference:** [docs/FLAGS.md](docs/FLAGS.md) (every launcher, server, and per-engine flag plus key environment variables).
-- **Exhaustive environment variables & config tuning:** [docs/SETTINGS.md](docs/SETTINGS.md).
+</details>
+
+[Build a launch command](https://mayaengine.dev/cli/) · [Full flag reference](docs/FLAGS.md) · [Environment variables and tuning](docs/SETTINGS.md)
 
 ## What you need
 
-| | |
+| Requirement | What to plan for |
 | --- | --- |
-| **GPU** | NVIDIA, compute capability 7.0 or newer (V100, RTX 20 and newer): one, or up to 16 that share the model. More VRAM is faster. Pascal (Tesla P40 / P100, GTX 10) is experimental, not validated yet. **AMD:** RX 7900 XT / XTX, Radeon AI PRO R9700 / RX 9070, Strix Halo and Gorgon Halo (Radeon 8060S / 8065S); RX 9060 XT, RX 6700 XT, RX 6800 / 6900 and Radeon PRO V620 / W6800 not validated yet; GLM-5.3-Flash, DeepSeek-V4.1-Flash-1017 and Qwen4-35B-A3B read pictures there too - [docs/AMD_MAYA.md](docs/AMD_MAYA.md) |
-| **RAM** | 32 GB runs it. More RAM keeps more experts close and is faster |
-| **Disk** | **A fast NVMe SSD** with room for the model (~75 GB for GLM-5.3-Flash · Maya-XS, ~100 GB for GLM-5.3-Flash · Maya-S, ~160 GB for GLM-5.3-Flash · Maya-L, ~283 GB for DeepSeek V4.1 1214 · Maya-XS, ~350 GB for DeepSeek V4.1 1017 · Maya-S, ~470 GB for unsloth's Q8 GGUF of 1214, ~95 GB for MiniMax M3.1 · Maya-XS, ~110 GB for Hy4-Flash · Maya-XS, ~200 GB for MiniMax-M3.1-Flash's EXL3 quant) and its picture encoder (1.1 GB). Not a hard disk |
-| **System** | Linux (x86-64; a CPU with AVX2 is best), the NVIDIA driver, CUDA 12.x (CUDA 13 works for RTX 20 and newer, not for the V100 or Pascal), g++, Python 3.10+. Windows 10/11: [docs/WINDOWS.md](docs/WINDOWS.md). Not WSL2 (except Intel Arc). AMD: ROCm 7 |
+| **GPU** | **NVIDIA:** compute 7.0+ (V100, RTX 20+), 1 to 16 GPUs (Pascal experimental). **AMD:** RX 7900 XT/XTX, R9700 / RX 9070, Strix/Gorgon Halo; RX 9060 XT, 6700 XT, 6800/6900, V620/W6800 unvalidated - [docs/AMD_MAYA.md](docs/AMD_MAYA.md). **Intel Arc:** discrete A/B-series, 8 GB+ (preview) - [docs/INTEL_ARC.md](docs/INTEL_ARC.md). **CPU fallback:** Qwen4-35B-A3B. |
+| **Memory** | Start with 32 GB of system RAM and check the [recommended RAM and VRAM](docs/MEMORY.md) for your model. Count shared memory once. |
+| **Storage** | Use a fast NVMe SSD (not a hard disk). Allow space for the model, its tables, optional vision and drafting files, and the build. |
+| **System** | Linux x86-64 (AVX2 best), Python 3.10+, g++. NVIDIA needs CUDA 12.x (CUDA 13 for RTX 20+). AMD needs ROCm 7. Windows 10/11: [docs/WINDOWS.md](docs/WINDOWS.md). No WSL2 except Intel Arc. |
 
-The setup checks all of this, prints the exact command for anything missing, and installs nothing system-wide.
+Setup checks prerequisites and suggests fixes without installing anything system-wide.
 
 ## Install
 
-Run the two commands in [Quick start](#quick-start) and answer a few questions (Enter takes the recommended choice,
-except the model download prompt, which defaults to skip so large downloads require typing `y` or passing
-`--download-model`).
-The setup checks disk space, tokens, and download confirmation before compiling, builds everything once (20-40 minutes
-plus the download) and **starts the model**. Then open `http://127.0.0.1:8080`. Ctrl+C stops it, and `./setup.sh`
-starts it again right away.
+Run [Quick start](#quick-start) and follow the prompts (Enter accepts defaults; model downloads require `y` or `--download-model`). First build time varies by hardware and model; once built, `./setup.sh` starts the server.
 
-- **Windows:** `START-MAYA.bat` instead of `./setup.sh` - see [docs/WINDOWS.md](docs/WINDOWS.md).
-- **AMD:** [docs/AMD_MAYA.md](docs/AMD_MAYA.md).
-- **Mac with Apple Silicon (experimental, GLM-5.3-Flash only):** `./maya.sh --backend metal` (on a Mac, `./maya.sh`
-  picks Metal by itself) - see [docs/METAL.md](docs/METAL.md). Built and unit-tested on GitHub's Macs, not yet tested
-  by us with the real model (we have no Mac): if you run it, please tell us how it went in an issue.
-- **Intel Arc (preview):** Inkling 2 Mini, Qwen4-35B-A3B and Mistral 5 Nano, and as experimental GLM-5.3-Flash · Maya-XS, Hy4-Flash · Maya-XS and DeepSeek V4.1 1214 · Maya-XS / Maya-S (`--model deepseek-1214-maya-xs` or `--model deepseek-1214-maya-s`), on a discrete Arc card (A-series or B-series, 8 GB of VRAM or more; Qwen4-35B-A3B, Mistral 5 Nano, NemoChonk Nano, GLM-5.3-Flash · Maya-XS and DeepSeek V4.1 1214 · Maya-XS / Maya-S also split across several Arc cards) on Windows or on
-  Linux through WSL2; `START-MAYA.bat` / `./setup.sh` picks it by itself on a PC without an NVIDIA or supported AMD card
-  (`--backend intel`). It needs Intel's oneAPI DPC++/C++ compiler; oneMKL from the same installer gives full prompt-reading speed (optional) - see the
-  v1.1.90, v1.1.93, v1.1.94 and v1.2.1 entries in [CHANGELOG.md](CHANGELOG.md). Integrated Intel graphics are not supported. Tested by us on one Arc B580.
-  DeepSeek on Intel (from v1.2.17): Maya's own engine with the 1214 Maya-XS and Maya-S GGUFs, under Windows and WSL2,
-  tested by us on one Arc B580; the other DeepSeek files need an NVIDIA or
-  AMD GPU for now - see [docs/INTEL_ARC.md](docs/INTEL_ARC.md).
-- **Updating:** the page's **Settings › About and updates**, or `git pull` then `./setup.sh`. The model isn't downloaded again.
-- **Model files downloaded another way** (a download manager, another PC, a Hugging Face cache): `./maya.sh --import-model FOLDER`
-  finds Maya's files in FOLDER by size and checksum, whatever they are called, and moves them into place (`--copy` when
-  FOLDER is on another drive; the originals stay). Files that do not match are left alone.
-- **Every option** (GPUs, context, a model folder you already have, remote access, ...): [docs/SETUP.md](docs/SETUP.md).
+- **Platform guides:** [Windows](docs/WINDOWS.md) · [AMD](docs/AMD_MAYA.md) · [Intel Arc (preview)](docs/INTEL_ARC.md) · [Mac Apple Silicon (experimental, guided GLM-5.3-Flash)](docs/METAL.md)
+- **Intel Arc preview:** Inkling 2 Mini, Qwen4-35B-A3B, Mistral 5 Nano, plus experimental GLM-5.3-Flash Maya-XS, Hy4-Flash Maya-XS, and DeepSeek V4.1 1214 Maya-XS / Maya-S on Windows or WSL2 (oneAPI + optional oneMKL; no integrated graphics).
+- **Update:** **Settings › About and updates**, or `git pull && ./setup.sh` (models are kept).
+- **Import existing files:** `./maya.sh --import-model FOLDER` (`--copy` to keep originals on another drive).
+- **All setup options:** [docs/SETUP.md](docs/SETUP.md).
 
-> **The start takes a few minutes:** the engine pins most of the free RAM (all but about 6 GB) for its expert tier,
-> so other programs get little RAM while Maya runs.
+> **Startup:** Some models reserve much of your free RAM. Startup time depends on the model and storage.
 
 ## Something went wrong?
 
-Run **`./maya.sh --report`** (Windows: `START-MAYA.bat --report`) right after a slow answer or an error, and attach the
-`maya-report.txt` it writes to a [GitHub issue](https://github.com/mw00/project-maya/issues). It holds your hardware,
-your setup and the engine's speed lines; nothing is sent anywhere by itself. The engine's own log is
-`maya-<model>.log` in the Maya folder.
+Run **`./maya.sh --report`** (Windows: `START-MAYA.bat --report`) right after a slow answer or error. Review `maya-report.txt` before attaching it to a [GitHub issue](https://github.com/mw00/project-maya/issues). Engine logs live in `maya-<model>.log`.
 
-- **The build stops** ("nvcc ... cannot build for these GPUs", "unsupported GNU version", or `cuda_profiler_api.h` /
-  `nvtx3/nvToolsExt.h` missing): [docs/SETUP.md](docs/SETUP.md#if-the-build-fails) has the fix for each.
-- **Slow, with the SSD busy all the time:** not enough free RAM for the experts. Close programs or add RAM.
-- **Windows: answers suddenly several times slower:** the card is too full and Windows moves GPU memory to RAM. Leave
-  more of it free: `START-MAYA.bat --setup --vram-reserve-mib 2048`
-  ([the expert pool's size](docs/SETTINGS.md#the-expert-pools-size)).
-- **Windows on a Strix Halo / Gorgon Halo: other programs run out of memory, or the setup warns about the page
-  file:** set the page file to the size the setup prints ([docs/AMD_MAYA.md](docs/AMD_MAYA.md)).
-- **The download stopped:** run `./maya.sh` again; it continues where it stopped.
-- **Port 8080 is in use:** Maya is already running, or `--port 8081` starts another one. Settings > Port moves Maya to
-  another port for good (it starts again there).
+<details><summary><b>Common issues and fixes</b></summary>
+
+- **Build stops** ("nvcc ... cannot build for these GPUs", "unsupported GNU version", or missing `cuda_profiler_api.h` / `nvtx3/nvToolsExt.h`): [docs/SETUP.md](docs/SETUP.md#if-the-build-fails).
+- **Slow, SSD busy all the time:** not enough free RAM for experts. Close other programs or add RAM.
+- **Windows: answers suddenly much slower:** GPU memory spilled to RAM. Run `START-MAYA.bat --setup --vram-reserve-mib 2048` ([details](docs/SETTINGS.md#the-expert-pools-size)).
+- **Windows Strix / Gorgon Halo page file warning:** set the page file to the size setup prints ([docs/AMD_MAYA.md](docs/AMD_MAYA.md)).
+- **Download stopped:** resume with the same setup command and `--model` you started with.
+- **Port 8080 in use:** use `--port 8081` or change it permanently in **Settings › Port**.
+
+</details>
 
 ## Your Support ❤️
 
@@ -577,62 +630,7 @@ Thank you!
 
 Speed reports, bug reports and pull requests are welcome: [CONTRIBUTING.md](CONTRIBUTING.md) says what helps most.
 
-## Credits and license
+<a name="credits-and-license"></a>
+## License and credits
 
-- **People:** Project Maya is created and led by Peasant Smith ([@mw00](https://github.com/mw00),
-  [X](https://x.com/PeasantSmith)), who owns the project, its name and the Maya models.
-  [@needmorevram](https://github.com/needmorevram) ([X](https://x.com/needmorevram)) is a co-maintainer and
-  contributed major features: DFlash2 drafting, EXL3 support, KV streaming,
-  conversation checkpoints, the layer-split search, the expert profile and the CPU expert kernels, and for
-  `maya-ds4` the 3.5-bit EXL3 option, tensor parallel over 4 / 8 GPUs and the threaded expert-cache swaps (#276). Thanks also to everyone who sent code and speed reports
-  ([contributors](https://github.com/mw00/project-maya/graphs/contributors)).
-- **Built on [ggml / llama.cpp](https://github.com/ggml-org/llama.cpp)** (MIT License, Copyright (c) 2023-2026 The ggml
-  authors): the quantization formats, the CPU dot products and the prompt path's MMQ kernels, built from a pinned
-  commit (`third_party/ggml/LICENSE`).
-- **Started from [Strata](https://github.com/Niko1221/Strata)** (MIT License, Copyright (c) 2026 Niko1221 and the Strata
-  contributors).
-- **EXL3 support** follows [exllamav3](https://github.com/turboderp-org/exllamav3)'s format, codebooks, CPU expert
-  kernel and tensor-core decoding of a tile (MIT License, Copyright (c) 2025 Turboderp; `third_party/exllamav3/LICENSE`). **The DFlash2 drafter's
-  forward** follows [beellama.cpp](https://github.com/Anbeeld/beellama.cpp)'s (MIT License, Copyright (c) 2023-2026
-  The ggml authors, Anbeeld; `third_party/beellama.cpp/LICENSE`).
-- The models: [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) by zai-org (MIT); Maya's quants and the
-  image encoder file are made from zai-org's released weights and keep its license.
-  [GLM-5.3](https://huggingface.co/zai-org/GLM-5.3) by zai-org (its own license); its GGUF is
-  [unsloth's](https://huggingface.co/unsloth/GLM-5.3-GGUF).
-  [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) by Thinking Machines (Apache 2.0); Maya's
-  quant is made from Thinking Machines' released weights and keeps its license; the vision file and drafter GGUF are
-  [unsloth's](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF).
-  [Inkling 2 Small](https://huggingface.co/thinkingmachines/Inkling-2-Small) by Thinking Machines (Apache 2.0); its GGUF, drafter and vision files are
-  [peasantsmith's](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF), made from Thinking Machines' released weights, and keep its license.
-  [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) by Qwen (Apache 2.0); its GGUF quants are
-  [unsloth's](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) and
-  [ISTA-DASLab's](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF); its FITQ quant is
-  [peasantsmith's](https://huggingface.co/peasantsmith/Qwen4-35B-A3B-FITQ); the drafter, n-gram table and vision files are
-  [peasantsmith's](https://huggingface.co/peasantsmith/Qwen4-35B-A3B-Maya-GGUF) and keep its license.
-  [Ling-3.2-air](https://huggingface.co/inclusionAI/Ling-3.2-air) by inclusionAI (MIT); Maya's quants and the vision
-  file are made from inclusionAI's released weights and keep its license.
-  [Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
-  by Mistral AI (Mistral 5 Ecosystem Open-Weight License); Maya's quants and the vision file are made from Mistral AI's
-  released weights and keep its license.
-  [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) by DeepSeek (MIT); Maya's
-  quant, its n-gram tables, the drafter and the vision tower are made from DeepSeek's released weights and keep its
-  license; the other 1214 options are [unsloth's GGUFs](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF)
-  and LibertAIDAI's EXL3 quants ([2.9](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw) and
-  [3.5 bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-3.5bpw)).
-  [DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) by DeepSeek (MIT); Maya's
-  quant, its Engram tables and the drafter are made from DeepSeek's released weights and keep its license; the vision
-  tower comes from DeepSeek's checkpoint, the GGUF option from
-  [unsloth's GGUFs](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF), the EXL3 options are
-  turboderp's ([2.25 bpw](https://huggingface.co/turboderp/DeepSeek-V4.1-Flash-1017-exl3/tree/2.25bpw)) and
-  LibertAIDAI's earlier 1017 quants ([2.9](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw) and
-  [3.5 bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw)). The optional DFlash2 drafter
-  ([GLM-5.3-Flash-DFlash2-GGUF](https://huggingface.co/Anbeeld/GLM-5.3-Flash-DFlash2-GGUF) by Anbeeld) is CC BY-NC-ND
-  4.0, non-commercial use only, and is downloaded only when you choose it.
-- The dashboard's font: Outfit (SIL Open Font License 1.1, `serve/web/fonts/OFL.txt`); its icons:
-  [Lucide](https://lucide.dev) (ISC License, `serve/web/LICENSE.lucide.txt`); its UI library:
-  [Preact](https://preactjs.com) (MIT License) with [htm](https://github.com/developit/htm) (Apache License 2.0),
-  bundled in `serve/web/preact.js` with their notices.
-- Maya is open source under the [MIT License](LICENSE); the notices in [LICENSE](LICENSE) and `third_party/` stay
-  with every copy.
-
-**Qwen4 · Mistral 5 Nano** — [Project Maya Attribution License 1.0](LICENSES.md) (`LicenseRef-Maya-Attribution-1.0`). Programs using these engines must display the applicable attribution notice. See [LICENSES.md](LICENSES.md).
+See [engine terms](LICENSES.md) and [credits, third-party notices and model licenses](CREDITS.md).

@@ -309,6 +309,42 @@ __global__ void embed_kernel(const uint16_t* __restrict__ rows, float* __restric
     for (int s = 0; s < hc; ++s) h[((size_t) t * hc + s) * dim + e] = v;
 }
 
+__global__ void embed_indexed_kernel(const uint16_t* __restrict__ uniq_rows, const int* __restrict__ tok_map,
+                                     float* __restrict__ h, int dim, int hc) {
+    pdl_wait();
+    pdl_trigger();
+    const int e = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (e >= dim) return;
+    const int u = tok_map[t];
+    const float v = bf16f(__ldg(uniq_rows + (size_t) u * dim + e));
+    for (int s = 0; s < hc; ++s) h[((size_t) t * hc + s) * dim + e] = v;
+}
+
+__device__ __forceinline__ void ds4_ld_f32x8(const float* __restrict__ p, float4& lo, float4& hi) {
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    asm volatile("ld.global.v8.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];\n"
+                 : "=f"(lo.x), "=f"(lo.y), "=f"(lo.z), "=f"(lo.w),
+                   "=f"(hi.x), "=f"(hi.y), "=f"(hi.z), "=f"(hi.w)
+                 : "l"(p));
+#else
+    lo = *reinterpret_cast<const float4*>(p);
+    hi = *reinterpret_cast<const float4*>(p + 4);
+#endif
+}
+
+__device__ __forceinline__ void ds4_st_f16x8(uint16_t* __restrict__ dst, const float4& lo, const float4& hi) {
+    uint4 pack;
+    const __half2 h0 = __float22half2_rn(make_float2(lo.x, lo.y));
+    const __half2 h1 = __float22half2_rn(make_float2(lo.z, lo.w));
+    const __half2 h2 = __float22half2_rn(make_float2(hi.x, hi.y));
+    const __half2 h3 = __float22half2_rn(make_float2(hi.z, hi.w));
+    std::memcpy(&pack.x, &h0, 4);
+    std::memcpy(&pack.y, &h1, 4);
+    std::memcpy(&pack.z, &h2, 4);
+    std::memcpy(&pack.w, &h3, 4);
+    *reinterpret_cast<uint4*>(dst) = pack;
+}
+
 // ---------------------------------------------------------------- finish
 constexpr int kFinMax = 32;   // values a thread holds: len <= 32 * 256
 
@@ -882,6 +918,70 @@ __global__ void __launch_bounds__(1024) hc_pre_norm4_kernel(const float* __restr
             const float val = w != nullptr ? r[j] * inv * w[e] : r[j];
             x[e] = val;
             if (x16 != nullptr) x16[e] = __half_as_ushort(__float2half_rn(val));
+        }
+    }
+}
+
+// Vectorized 8-float (32-byte / 256-bit on sm_120+) hc_pre_norm4: 256 threads/block for higher SM occupancy.
+__global__ void __launch_bounds__(256) hc_pre_norm4_vec8_kernel(const float* __restrict__ h, const float* __restrict__ mix,
+                                                                const float* __restrict__ w, int dim, float eps,
+                                                                float* __restrict__ x, uint16_t* __restrict__ x16) {
+    pdl_wait();
+    pdl_trigger();
+    const int t = blockIdx.x;
+    const int nv = dim >> 3;   // dim / 8
+    h += (size_t) t * 4 * dim;
+    mix += (size_t) t * 8;
+    x += (size_t) t * dim;
+    if (x16 != nullptr) x16 += (size_t) t * dim;
+    const float m0 = mix[0], m1 = mix[1], m2 = mix[2], m3 = mix[3];
+    float4 rlo[4], rhi[4];
+    float ss = 0.0f;
+    const int nj = (nv + 255) >> 8;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        if (j >= nj) break;
+        const int v = threadIdx.x + j * 256;
+        if (v < nv) {
+            const int e = v << 3;
+            float4 h0a, h0b, h1a, h1b, h2a, h2b, h3a, h3b;
+            ds4_ld_f32x8(h + e, h0a, h0b);
+            ds4_ld_f32x8(h + (size_t) dim + e, h1a, h1b);
+            ds4_ld_f32x8(h + (size_t) 2 * dim + e, h2a, h2b);
+            ds4_ld_f32x8(h + (size_t) 3 * dim + e, h3a, h3b);
+            float4 a = make_float4(
+                m0 * h0a.x + m1 * h1a.x + m2 * h2a.x + m3 * h3a.x,
+                m0 * h0a.y + m1 * h1a.y + m2 * h2a.y + m3 * h3a.y,
+                m0 * h0a.z + m1 * h1a.z + m2 * h2a.z + m3 * h3a.z,
+                m0 * h0a.w + m1 * h1a.w + m2 * h2a.w + m3 * h3a.w);
+            float4 b = make_float4(
+                m0 * h0b.x + m1 * h1b.x + m2 * h2b.x + m3 * h3b.x,
+                m0 * h0b.y + m1 * h1b.y + m2 * h2b.y + m3 * h3b.y,
+                m0 * h0b.z + m1 * h1b.z + m2 * h2b.z + m3 * h3b.z,
+                m0 * h0b.w + m1 * h1b.w + m2 * h2b.w + m3 * h3b.w);
+            rlo[j] = a;
+            rhi[j] = b;
+            ss += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w +
+                  b.x * b.x + b.y * b.y + b.z * b.z + b.w * b.w;
+        }
+    }
+    const float inv = rsqrtf(block_sum(ss) / (float) dim + eps);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        if (j >= nj) break;
+        const int v = threadIdx.x + j * 256;
+        if (v < nv) {
+            const int e = v << 3;
+            float4 a = rlo[j], b = rhi[j];
+            if (w != nullptr) {
+                float4 wa, wb;
+                ds4_ld_f32x8(w + e, wa, wb);
+                a.x = a.x * inv * wa.x; a.y = a.y * inv * wa.y; a.z = a.z * inv * wa.z; a.w = a.w * inv * wa.w;
+                b.x = b.x * inv * wb.x; b.y = b.y * inv * wb.y; b.z = b.z * inv * wb.z; b.w = b.w * inv * wb.w;
+            }
+            *reinterpret_cast<float4*>(x + e) = a;
+            *reinterpret_cast<float4*>(x + e + 4) = b;
+            if (x16 != nullptr) ds4_st_f16x8(x16 + e, a, b);
         }
     }
 }
@@ -6506,6 +6606,137 @@ __global__ void __launch_bounds__(1024) hc_post_inplace4_inv_kernel(const void* 
     }
 }
 
+// Vectorized 8-float (32-byte / 256-bit on sm_120+) hc_post_inplace4_inv: 256 threads/block.
+template <bool kPreNorm, bool kF16Y = false>
+__global__ void __launch_bounds__(256) hc_post_inplace4_inv_vec8_kernel(
+    const void* __restrict__ y_raw, float* __restrict__ h, const float* __restrict__ post,
+    const float* __restrict__ comb, int dim, float* __restrict__ h_inv, float eps,
+    const float* __restrict__ next_pre, const float* __restrict__ next_w,
+    float* __restrict__ next_x, uint16_t* __restrict__ next_x16) {
+    pdl_wait();
+    pdl_trigger();
+    const int t = blockIdx.x;
+    const int nv = dim >> 3;
+    float* r0 = h + (size_t) t * 4 * dim;
+    float* r1 = r0 + dim;
+    float* r2 = r0 + (size_t) 2 * dim;
+    float* r3 = r0 + (size_t) 3 * dim;
+    const float* yt_f = kF16Y ? nullptr : ((const float*) y_raw) + (size_t) t * dim;
+    const __half* yt_h = kF16Y ? ((const __half*) y_raw) + (size_t) t * dim : nullptr;
+    const float* pt = post + (size_t) t * 8;
+    const float* ct = comb + (size_t) t * 64;
+    const float p0 = pt[0], p1 = pt[1], p2 = pt[2], p3 = pt[3];
+    const float c00 = ct[0], c01 = ct[1], c02 = ct[2], c03 = ct[3];
+    const float c10 = ct[4], c11 = ct[5], c12 = ct[6], c13 = ct[7];
+    const float c20 = ct[8], c21 = ct[9], c22 = ct[10], c23 = ct[11];
+    const float c30 = ct[12], c31 = ct[13], c32 = ct[14], c33 = ct[15];
+    float np0 = 0.0f, np1 = 0.0f, np2 = 0.0f, np3 = 0.0f;
+    if constexpr (kPreNorm) {
+        const float* npt = next_pre + (size_t) t * 8;
+        np0 = npt[0], np1 = npt[1], np2 = npt[2], np3 = npt[3];
+    }
+    float ss = 0.0f, sx = 0.0f;
+    float4 xlo[4], xhi[4];
+    const int nj = (nv + 255) >> 8;
+    auto update4 = [&](const float4& yv, const float4& v0, const float4& v1, const float4& v2, const float4& v3,
+                       float4& a0, float4& a1, float4& a2, float4& a3) {
+        a0 = make_float4(p0 * yv.x + c00 * v0.x + c10 * v1.x + c20 * v2.x + c30 * v3.x,
+                         p0 * yv.y + c00 * v0.y + c10 * v1.y + c20 * v2.y + c30 * v3.y,
+                         p0 * yv.z + c00 * v0.z + c10 * v1.z + c20 * v2.z + c30 * v3.z,
+                         p0 * yv.w + c00 * v0.w + c10 * v1.w + c20 * v2.w + c30 * v3.w);
+        a1 = make_float4(p1 * yv.x + c01 * v0.x + c11 * v1.x + c21 * v2.x + c31 * v3.x,
+                         p1 * yv.y + c01 * v0.y + c11 * v1.y + c21 * v2.y + c31 * v3.y,
+                         p1 * yv.z + c01 * v0.z + c11 * v1.z + c21 * v2.z + c31 * v3.z,
+                         p1 * yv.w + c01 * v0.w + c11 * v1.w + c21 * v2.w + c31 * v3.w);
+        a2 = make_float4(p2 * yv.x + c02 * v0.x + c12 * v1.x + c22 * v2.x + c32 * v3.x,
+                         p2 * yv.y + c02 * v0.y + c12 * v1.y + c22 * v2.y + c32 * v3.y,
+                         p2 * yv.z + c02 * v0.z + c12 * v1.z + c22 * v2.z + c32 * v3.z,
+                         p2 * yv.w + c02 * v0.w + c12 * v1.w + c22 * v2.w + c32 * v3.w);
+        a3 = make_float4(p3 * yv.x + c03 * v0.x + c13 * v1.x + c23 * v2.x + c33 * v3.x,
+                         p3 * yv.y + c03 * v0.y + c13 * v1.y + c23 * v2.y + c33 * v3.y,
+                         p3 * yv.z + c03 * v0.z + c13 * v1.z + c23 * v2.z + c33 * v3.z,
+                         p3 * yv.w + c03 * v0.w + c13 * v1.w + c23 * v2.w + c33 * v3.w);
+        ss += a0.x * a0.x + a0.y * a0.y + a0.z * a0.z + a0.w * a0.w +
+              a1.x * a1.x + a1.y * a1.y + a1.z * a1.z + a1.w * a1.w +
+              a2.x * a2.x + a2.y * a2.y + a2.z * a2.z + a2.w * a2.w +
+              a3.x * a3.x + a3.y * a3.y + a3.z * a3.z + a3.w * a3.w;
+    };
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        if (j >= nj) break;
+        const int v = threadIdx.x + j * 256;
+        if (v < nv) {
+            const int e = v << 3;
+            float4 ya, yb;
+            if constexpr (kF16Y) {
+                const uint4 yh = *reinterpret_cast<const uint4*>(yt_h + e);
+                __half2 h0, h1, h2, h3;
+                std::memcpy(&h0, &yh.x, 4); std::memcpy(&h1, &yh.y, 4);
+                std::memcpy(&h2, &yh.z, 4); std::memcpy(&h3, &yh.w, 4);
+                const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
+                const float2 f2 = __half22float2(h2), f3 = __half22float2(h3);
+                ya = make_float4(f0.x, f0.y, f1.x, f1.y);
+                yb = make_float4(f2.x, f2.y, f3.x, f3.y);
+            } else {
+                ds4_ld_f32x8(yt_f + e, ya, yb);
+            }
+            float4 v0a, v0b, v1a, v1b, v2a, v2b, v3a, v3b;
+            ds4_ld_f32x8(r0 + e, v0a, v0b);
+            ds4_ld_f32x8(r1 + e, v1a, v1b);
+            ds4_ld_f32x8(r2 + e, v2a, v2b);
+            ds4_ld_f32x8(r3 + e, v3a, v3b);
+            float4 a0, a1, a2, a3, b0, b1, b2, b3;
+            update4(ya, v0a, v1a, v2a, v3a, a0, a1, a2, a3);
+            update4(yb, v0b, v1b, v2b, v3b, b0, b1, b2, b3);
+            *reinterpret_cast<float4*>(r0 + e) = a0; *reinterpret_cast<float4*>(r0 + e + 4) = b0;
+            *reinterpret_cast<float4*>(r1 + e) = a1; *reinterpret_cast<float4*>(r1 + e + 4) = b1;
+            *reinterpret_cast<float4*>(r2 + e) = a2; *reinterpret_cast<float4*>(r2 + e + 4) = b2;
+            *reinterpret_cast<float4*>(r3 + e) = a3; *reinterpret_cast<float4*>(r3 + e + 4) = b3;
+            if constexpr (kPreNorm) {
+                float4 xa = make_float4(
+                    np0 * a0.x + np1 * a1.x + np2 * a2.x + np3 * a3.x,
+                    np0 * a0.y + np1 * a1.y + np2 * a2.y + np3 * a3.y,
+                    np0 * a0.z + np1 * a1.z + np2 * a2.z + np3 * a3.z,
+                    np0 * a0.w + np1 * a1.w + np2 * a2.w + np3 * a3.w);
+                float4 xb = make_float4(
+                    np0 * b0.x + np1 * b1.x + np2 * b2.x + np3 * b3.x,
+                    np0 * b0.y + np1 * b1.y + np2 * b2.y + np3 * b3.y,
+                    np0 * b0.z + np1 * b1.z + np2 * b2.z + np3 * b3.z,
+                    np0 * b0.w + np1 * b1.w + np2 * b2.w + np3 * b3.w);
+                xlo[j] = xa;
+                xhi[j] = xb;
+                sx += xa.x * xa.x + xa.y * xa.y + xa.z * xa.z + xa.w * xa.w +
+                      xb.x * xb.x + xb.y * xb.y + xb.z * xb.z + xb.w * xb.w;
+            }
+        }
+    }
+    ss = block_sum(ss);
+    if (threadIdx.x == 0 && h_inv != nullptr) h_inv[t] = rsqrtf(ss / (float) (4 * dim) + eps);
+    if constexpr (kPreNorm) {
+        const float xinv = rsqrtf(block_sum(sx) / (float) dim + eps);
+        float* xt = next_x + (size_t) t * dim;
+        uint16_t* x16t = next_x16 != nullptr ? next_x16 + (size_t) t * dim : nullptr;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (j >= nj) break;
+            const int v = threadIdx.x + j * 256;
+            if (v < nv) {
+                const int e = v << 3;
+                float4 a = xlo[j], b = xhi[j];
+                if (next_w != nullptr) {
+                    float4 wa, wb;
+                    ds4_ld_f32x8(next_w + e, wa, wb);
+                    a.x = a.x * xinv * wa.x; a.y = a.y * xinv * wa.y; a.z = a.z * xinv * wa.z; a.w = a.w * xinv * wa.w;
+                    b.x = b.x * xinv * wb.x; b.y = b.y * xinv * wb.y; b.z = b.z * xinv * wb.z; b.w = b.w * xinv * wb.w;
+                }
+                *reinterpret_cast<float4*>(xt + e) = a;
+                *reinterpret_cast<float4*>(xt + e + 4) = b;
+                if (x16t != nullptr) ds4_st_f16x8(x16t + e, a, b);
+            }
+        }
+    }
+}
+
 __global__ void hc_mix_scale_inv_kernel(const float* __restrict__ h_inv, int n_mix, int T, float* __restrict__ mixes) {
     pdl_wait();
     pdl_trigger();
@@ -7122,6 +7353,9 @@ void init_pre(float* pre, int T, cudaStream_t s) { pdl_launch(init_pre_kernel, c
 void embed(const uint16_t* rows, int T, float* h, int dim, int hc, cudaStream_t s) {
     pdl_launch(embed_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, rows, h, dim, hc);
 }
+void embed_indexed(const uint16_t* uniq_rows, const int* tok_map, int T, float* h, int dim, int hc, cudaStream_t s) {
+    pdl_launch(embed_indexed_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, uniq_rows, tok_map, h, dim, hc);
+}
 
 __global__ void __launch_bounds__(kThreads) rope_f16_inplace_kernel(
     uint16_t* __restrict__ x, int n_vec, int len, int rd, int pos, int vpp, const float* __restrict__ freqs) {
@@ -7246,6 +7480,11 @@ void hc_mix_split_bf16(const float* h, const uint16_t* fn16, int hcdim, int n_mi
 void hc_pre_norm(const float* h, const float* mix, const float* w, int dim, int hc, int T, float eps, float* x,
                  cudaStream_t s, uint16_t* x16) {
     if (hc == 4 && dim <= 8192) {
+        if ((dim & 7) == 0 && (((uintptr_t) h | (uintptr_t) x | (uintptr_t) w) & 31u) == 0u &&
+            (x16 == nullptr || ((uintptr_t) x16 & 15u) == 0u)) {
+            pdl_launch(hc_pre_norm4_vec8_kernel, T, 256, 0, s, h, mix, w, dim, eps, x, x16);
+            return;
+        }
         pdl_launch(hc_pre_norm4_kernel, T, 1024, 0, s, h, mix, w, dim, eps, x, x16);
         return;
     }
@@ -7265,11 +7504,22 @@ void hc_post_inplace(const float* y, float* h, const float* post, const float* c
                      cudaStream_t s, float* h_inv, float eps,
                      const float* next_pre, const float* next_w, float* next_x, uint16_t* next_x16) {
     if (next_x != nullptr && next_pre != nullptr && hc == 4 && dim <= 8192) {
+        if ((dim & 7) == 0 && (((uintptr_t) y | (uintptr_t) h | (uintptr_t) next_x | (uintptr_t) next_w) & 31u) == 0u &&
+            (next_x16 == nullptr || ((uintptr_t) next_x16 & 15u) == 0u)) {
+            pdl_launch(hc_post_inplace4_inv_vec8_kernel<true>, T, 256, 0, s, y, h, post, comb, dim, h_inv, eps,
+                       next_pre, next_w, next_x, next_x16);
+            return;
+        }
         pdl_launch(hc_post_inplace4_inv_kernel<true>, T, 1024, 0, s, y, h, post, comb, dim, h_inv, eps,
                    next_pre, next_w, next_x, next_x16);
         return;
     }
     if (h_inv != nullptr && hc == 4) {
+        if (dim <= 8192 && (dim & 7) == 0 && (((uintptr_t) y | (uintptr_t) h) & 31u) == 0u) {
+            pdl_launch(hc_post_inplace4_inv_vec8_kernel<false>, T, 256, 0, s, y, h, post, comb, dim, h_inv, eps,
+                       nullptr, nullptr, nullptr, nullptr);
+            return;
+        }
         pdl_launch(hc_post_inplace4_inv_kernel<false>, T, 1024, 0, s, y, h, post, comb, dim, h_inv, eps,
                    nullptr, nullptr, nullptr, nullptr);
         return;
@@ -9531,18 +9781,37 @@ void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, in
         const int t0 = p0 / r4, nt = (p1 - p0) / r4;
         if (nt <= 0) return;
         const bool pn = hc->next_x != nullptr && hc->next_pre != nullptr;
-        if (pn)
-            pdl_launch(hc_post_inplace4_inv_kernel<true, true>, nt, 1024, 0, s, y16,
-                       hc->h + (size_t) t0 * 4 * hc->dim, hc->post + (size_t) t0 * 8, hc->comb + (size_t) t0 * 64,
-                       hc->dim, hc->h_inv != nullptr ? hc->h_inv + t0 : nullptr, hc->eps,
-                       hc->next_pre + (size_t) t0 * 8, hc->next_w,
-                       hc->next_x + (size_t) t0 * hc->dim,
-                       hc->next_x16 != nullptr ? hc->next_x16 + (size_t) t0 * hc->dim : nullptr);
-        else
-            pdl_launch(hc_post_inplace4_inv_kernel<false, true>, nt, 1024, 0, s, y16,
-                       hc->h + (size_t) t0 * 4 * hc->dim, hc->post + (size_t) t0 * 8, hc->comb + (size_t) t0 * 64,
-                       hc->dim, hc->h_inv != nullptr ? hc->h_inv + t0 : nullptr, hc->eps,
-                       (const float*) nullptr, (const float*) nullptr, (float*) nullptr, (uint16_t*) nullptr);
+        const bool vec8 = hc->dim <= 8192 && (hc->dim & 7) == 0 && (((uintptr_t) y16 & 15u) == 0u) &&
+                          (((uintptr_t) hc->h & 31u) == 0u) &&
+                          (!pn || ((((uintptr_t) hc->next_x | (uintptr_t) hc->next_w) & 31u) == 0u &&
+                                   (hc->next_x16 == nullptr || ((uintptr_t) hc->next_x16 & 15u) == 0u)));
+        if (pn) {
+            if (vec8)
+                pdl_launch(hc_post_inplace4_inv_vec8_kernel<true, true>, nt, 256, 0, s, y16,
+                           hc->h + (size_t) t0 * 4 * hc->dim, hc->post + (size_t) t0 * 8, hc->comb + (size_t) t0 * 64,
+                           hc->dim, hc->h_inv != nullptr ? hc->h_inv + t0 : nullptr, hc->eps,
+                           hc->next_pre + (size_t) t0 * 8, hc->next_w,
+                           hc->next_x + (size_t) t0 * hc->dim,
+                           hc->next_x16 != nullptr ? hc->next_x16 + (size_t) t0 * hc->dim : nullptr);
+            else
+                pdl_launch(hc_post_inplace4_inv_kernel<true, true>, nt, 1024, 0, s, y16,
+                           hc->h + (size_t) t0 * 4 * hc->dim, hc->post + (size_t) t0 * 8, hc->comb + (size_t) t0 * 64,
+                           hc->dim, hc->h_inv != nullptr ? hc->h_inv + t0 : nullptr, hc->eps,
+                           hc->next_pre + (size_t) t0 * 8, hc->next_w,
+                           hc->next_x + (size_t) t0 * hc->dim,
+                           hc->next_x16 != nullptr ? hc->next_x16 + (size_t) t0 * hc->dim : nullptr);
+        } else {
+            if (vec8)
+                pdl_launch(hc_post_inplace4_inv_vec8_kernel<false, true>, nt, 256, 0, s, y16,
+                           hc->h + (size_t) t0 * 4 * hc->dim, hc->post + (size_t) t0 * 8, hc->comb + (size_t) t0 * 64,
+                           hc->dim, hc->h_inv != nullptr ? hc->h_inv + t0 : nullptr, hc->eps,
+                           (const float*) nullptr, (const float*) nullptr, (float*) nullptr, (uint16_t*) nullptr);
+            else
+                pdl_launch(hc_post_inplace4_inv_kernel<false, true>, nt, 1024, 0, s, y16,
+                           hc->h + (size_t) t0 * 4 * hc->dim, hc->post + (size_t) t0 * 8, hc->comb + (size_t) t0 * 64,
+                           hc->dim, hc->h_inv != nullptr ? hc->h_inv + t0 : nullptr, hc->eps,
+                           (const float*) nullptr, (const float*) nullptr, (float*) nullptr, (uint16_t*) nullptr);
+        }
     };
     if (use_hc && hc_done != nullptr) *hc_done = true;
 #if !defined(MAYA_USE_HIP)
