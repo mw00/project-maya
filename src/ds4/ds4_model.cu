@@ -10481,7 +10481,9 @@ struct Model::Impl {
                                     !is_mixed_vram && x3::mma_supported();
         const bool use_fused = fused_eligible && ((sl != nullptr && fused_env != 0) || fused_env > 0);
 #else
-        const bool use_fused = false;
+        const bool fused_eligible = sl == nullptr && lay_ref.fmt == 0 && !chunk_par() && dump_y == nullptr &&
+                                    c.row_w != nullptr && !is_mixed_vram && x3::hip_set_fused_supported(lay_ref);
+        const bool use_fused = fused_eligible && fused_env > 0;
 #endif
         if (sl != nullptr && !use_fused) {
             err = "MoE slab slice requires fused EXL3 accumulation";
@@ -10590,14 +10592,30 @@ struct Model::Impl {
                         const char* e = std::getenv("DS4_PREROT_DOWN");
                         return e != nullptr && std::atoi(e) != 0;
                     }();
+#if defined(MAYA_USE_HIP)
+                    sa.pre_rot_down = prerot_on && x3::hip_set_prerot_supported(sa.lay) && (FF & 7) == 0 &&
+                                      (((uintptr_t) h16_buf) & 15u) == 0u;
+#else
                     sa.pre_rot_down = prerot_on && sa.lay.k2[2] <= 8 && (FF & 7) == 0 &&
                                       (((uintptr_t) h16_buf) & 15u) == 0u;
+#endif
                     x3::set_gate_up(sa, x_in, D, rtok_base + a, h16_buf, FF, d.st);
                     sa.acc_tok = rtok_base + a;
                     sa.acc_w = rw_base + a;
                     x3::set_down(sa, h16_buf, FF, acc_out, D, d.st);
                     did_fused = true;
                 } else {
+#if defined(MAYA_USE_HIP)
+                    static const bool prerot_on = [] {
+                        const char* e = std::getenv("DS4_PREROT_DOWN");
+                        return e != nullptr && std::atoi(e) != 0;
+                    }();
+                    if (prerot_on && sa.lay.fmt == 0 && !is_mixed_vram && dump_y == nullptr &&
+                        x3::hip_set_prerot_supported(sa.lay) && (FF & 7) == 0 &&
+                        (((uintptr_t) c.h16) & 15u) == 0u) {
+                        sa.pre_rot_down = true;
+                    }
+#endif
                     x3::set_gate_up(sa, c.x, D, c.row_tok + a, c.h16, FF, d.st);
                     x3::set_down(sa, c.h16, FF, c.y, D, d.st);
                 }
