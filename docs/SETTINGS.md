@@ -3704,3 +3704,19 @@ choose among fewer tokens: a draft outside the list is a draft not made, never a
 | `MAYA_NC_MTP_DRAFT_VOCAB_FILE=<path>` | unset (the token ids in order) | Tensor parallel: the list, int32 token ids, the most likely first; the first `K` distinct ones are taken (and the next ones fill the spare rows at first). `data/draft-vocab-nemochonk.bin` is the list for NemoChonk's Tekken tokenizer: the control tokens, then 131,044 tokens by frequency in public text (English and multilingual prose and chat, source code, documentation, JSON and tool calls; `tools/nemochonk/draft_vocab_build.py` builds and checks one). Without a file the list is the first `K` token ids, which for this tokenizer is a poor list (its ids are spread over many scripts): on held-out public text the first 32,768 ids hold about 84% of the tokens, the file's first 32,768 about 95%, its first 65,536 98 to 99%. |
 | `MAYA_NC_MTP_DRAFT_VOCAB_DYN=<rows>` | `2048` | Tensor parallel: spare rows a GPU (`0..16384`) for the tokens of the conversations themselves - a prompt's and the written tokens that the list lacks (names, identifiers, another language) take a row, the oldest giving way; the row is copied on the GPU from its shard of the head. Shared by all conversations. `0`: the list alone. |
 | `MAYA_NC_MTP_DRAFT_VOCAB_SAMPLED=0` | on | Tensor parallel: a request with a sample (temperature above 0) that draws its drafts from the head's distribution keeps the whole head. On, its drafts are drawn from the distribution over the short head's tokens, and that same distribution is the q of its accept test (a draft stands with probability min(1, p/q), else the token is drawn from the normalised max(0, p - q), p being the model's own distribution over the whole vocabulary), so the written tokens keep the model's distribution exactly. |
+
+## NemoChonk Nano: other programs' VRAM inside the reserve (`MAYA_NC_RESERVE_COVERS_EXTERNAL`, opt-in)
+
+`--reserve-gb 0.3,0.3,1.5` keeps more VRAM free on a card that also serves another program (a video transcoder, a
+desktop, a second model). VRAM that program already holds when the engine loads comes on top of the reserve, so the load
+gets a different amount of room depending on whether the program is running. With this setting it counts inside. Nothing
+changes while it is unset.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_RESERVE_COVERS_EXTERNAL` | unset (`0` on every GPU) | `c0,c1,...` in the engine's device order (the order of `--gpus`): where `1`, the reserve on that GPU is the room kept for other programs, so the VRAM they already hold at load counts inside it; only their use past the reserve takes room from the load. Their use is measured once at load: the GPU's used VRAM minus this process's own context (taken as the smallest used VRAM of the GPUs, so it needs one GPU with nothing else on it). If the other program grows past the reserve later, that VRAM is not there; size the reserve for its peak. |
+| `MAYA_NC_EXTERNAL_MIB_PER_GPU` | unset (measured) | `m0,m1,...`: other programs' VRAM use per GPU in MiB for `MAYA_NC_RESERVE_COVERS_EXTERNAL`, in place of the measurement (needed with a single GPU). |
+
+Example: three GPUs, a video transcoder that peaks at about 1.4 GiB on the third one:
+`--reserve-gb 0.3,0.3,1.4` with `MAYA_NC_RESERVE_COVERS_EXTERNAL=0,0,1` leaves the load the same room on the third GPU
+whether or not the transcoder is running when the engine loads.

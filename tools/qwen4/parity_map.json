@@ -413,6 +413,15 @@
    "status": "n/a: maya-nemochonk's own engine path (opt-in, CUDA); maya-qwen4moe has its own"
   },
   {
+   "id": "nc-reserve-external",
+   "feature": "NemoChonk Nano: other programs' VRAM counted inside the load reserve",
+   "covers": [
+    "setting:MAYA_NC_RESERVE_COVERS_EXTERNAL",
+    "setting:MAYA_NC_EXTERNAL_MIB_PER_GPU"
+   ],
+   "status": "n/a: maya-nemochonk's own engine path (opt-in, CUDA); maya-qwen4moe has its own"
+  },
+  {
    "id": "nc-startup",
    "feature": "NemoChonk Nano's faster start: per-GPU upload threads, prefault, background unmap, states while idle, slot check at take-back",
    "covers": [

@@ -20982,6 +20982,24 @@ static bool split_aligned(int64_t total, int64_t align, const std::vector<double
     return cur == total;
 }
 
+// "a,b,c" -> {a, b, c} (MAYA_NC_RESERVE_COVERS_EXTERNAL, MAYA_NC_EXTERNAL_MIB_PER_GPU);
+// entries are per GPU in the engine's device order, a missing or negative entry leaves that GPU as it is
+static std::vector<long long> nc_env_list(const char * name) {
+    std::vector<long long> v;
+    const char * q = std::getenv(name);
+    if (!q) { return v; }
+    while (*q) {
+        while (*q == ',' || *q == ' ') { ++q; }
+        if (!*q) { break; }
+        char * end = nullptr;
+        const long long x = std::strtoll(q, &end, 10);
+        if (end == q) { break; }
+        v.push_back(x);
+        q = end;
+    }
+    return v;
+}
+
 struct DevCtx {
     int          runtime = 0;
     int          cc_major = 0;
@@ -21706,6 +21724,45 @@ class cuda_backend final : public backend {
             }
             name_ += (i ? ", " : "") + devs_[i].name;
 #endif
+        }
+        // MAYA_NC_RESERVE_COVERS_EXTERNAL="c0,c1,..." (per GPU, default 0 = unchanged): where 1, the reserve is the
+        // room kept for other programs on that GPU (e.g. a video transcoder), so the VRAM they already hold at load
+        // counts inside the reserve instead of on top of it; only their use past the reserve takes room from the
+        // load. Their use is that GPU's used VRAM minus this process's context, taken as the smallest used VRAM of
+        // the GPUs (one with nothing else on it), or MAYA_NC_EXTERNAL_MIB_PER_GPU="m0,m1,..." when given.
+        // Measured once at load: if the other program grows past the reserve later, that VRAM is not there.
+        if (const std::vector<long long> cov = nc_env_list("MAYA_NC_RESERVE_COVERS_EXTERNAL"); !cov.empty()) {
+            const std::vector<long long> ext_env = nc_env_list("MAYA_NC_EXTERNAL_MIB_PER_GPU");
+            uint64_t ctx_min = ~0ull;
+            for (const DevCtx & dv : devs_) {
+                if (!dv.integrated && dv.total_bytes > 0) {
+                    ctx_min = std::min<uint64_t>(ctx_min, dv.total_bytes > dv.free_bytes ? dv.total_bytes - dv.free_bytes : 0ull);
+                }
+            }
+            for (size_t i = 0; i < devs_.size() && i < cov.size(); ++i) {
+                DevCtx & dv = devs_[i];
+                if (cov[i] != 1 || dv.integrated) { continue; }
+                uint64_t ext = 0;
+                if (i < ext_env.size() && ext_env[i] >= 0) {
+                    ext = (uint64_t) ext_env[i] << 20;
+                } else if (devs_.size() > 1 && ctx_min != ~0ull) {
+                    const uint64_t used = dv.total_bytes > dv.free_bytes ? dv.total_bytes - dv.free_bytes : 0ull;
+                    ext = used > ctx_min ? used - ctx_min : 0ull;
+                    if (ext < (64ull << 20)) { ext = 0; }   // context-size noise
+                } else {
+                    std::fprintf(stderr, "nemochonk: GPU%zu: MAYA_NC_RESERVE_COVERS_EXTERNAL needs another GPU to compare "
+                                 "with or MAYA_NC_EXTERNAL_MIB_PER_GPU; reserve unchanged\n", i);
+                    continue;
+                }
+                std::fprintf(stderr, "nemochonk: GPU%zu: other programs hold %.0f MiB, counted inside the %.0f MiB reserve "
+                             "(MAYA_NC_RESERVE_COVERS_EXTERNAL)%s\n", i, (double) ext / 1048576.0,
+                             (double) dv.reserve_b / 1048576.0,
+                             ext > dv.reserve_b ? "; they hold more than the reserve, so the load gets less room" : "");
+                // what is left of the reserve is still to be kept free, here and where the load checks it again
+                // (the index pool, the conversation buffers)
+                dv.reserve_b -= std::min<uint64_t>(ext, dv.reserve_b);
+                dv.budget = dv.free_bytes > dv.reserve_b ? dv.free_bytes - dv.reserve_b : 0;
+            }
         }
 #if !defined(MAYA_USE_SYCL)
         // Measure sustained streaming DRAM read bandwidth (256 MiB > L2 cache on all GPUs) when running multi-GPU
