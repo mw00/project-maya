@@ -40911,6 +40911,11 @@ class cuda_backend final : public backend {
         DevCtx & d0 = devs_[0];
         const cudaStream_t st0 = mtp_stream0();
         cudaSetDevice(d0.runtime);
+        if (st0 != 0) {
+            // Drain legacy stream 0 before launching on non-blocking devs_[0].stream
+            // so prior stream-0 work writing st.prev_h / verify_hidden / st.mtp_kv finishes first.
+            NCCK(cudaStreamSynchronize(0));
+        }
         truncate_kv_st(st.mtp_kv, kv_n0, st.kv_mode, st0);
         if (st.mtp_pend_from_pos0) {
             if (k > 1) {
@@ -40925,6 +40930,12 @@ class cuda_backend final : public backend {
                                      cudaMemcpyDeviceToDevice, st0));
             }
             run_mtp_batch_pipe(st, st.mtp_pend_toks.data(), k, /*h_src_mode=*/0, false, false, false);
+        }
+        if (st0 != 0) {
+            // Drain non-blocking devs_[0].stream so subsequent legacy stream-0 callers
+            // (multimodal/prefill run_tokens_batch, seq_copy_rows, rp_take, seq_write)
+            // cannot race with MTP catch-up on shared workspace d0.ws.* or st.prev_h / st.mtp_kv.
+            NCCK(cudaStreamSynchronize(st0));
         }
         st.mtp_pend_toks.clear();
         st.mtp_pend_from_pos0 = false;
@@ -44281,6 +44292,12 @@ class cuda_backend final : public backend {
             }
         } else if (!use_mixed_graph) {
             drain_mixed_helper_if_needed();
+            if (st0 == 0 && !devs_.empty() && devs_[0].stream != nullptr) {
+                // Drain non-blocking devs_[0].stream before running on legacy stream 0
+                // (e.g. multimodal embd or ungraphed prefill after a graphed/MTP step).
+                NCCK(cudaSetDevice(devs_[0].runtime));
+                NCCK(cudaStreamSynchronize(devs_[0].stream));
+            }
         }
         if (mtp_) {
             cudaSetDevice(devs_[0].runtime);
@@ -45229,7 +45246,7 @@ class cuda_backend final : public backend {
                 } else if (pos0 == 0) {
                     if (T > 1) {
                         const cudaStream_t mtp_eager_st = mixed_helper_ ? devs_[0].stream : 0;
-                        if (use_layer_graph) { NCCK(cudaStreamSynchronize(st0)); }
+                        if (head_st != mtp_eager_st) { NCCK(cudaStreamSynchronize(head_st)); }
                         // hidden[0..T-2] are in d.ws.hidden; st.kv/w.hidden will be overwritten by run_mtp_batch,
                         // so copy hidden[0..T-2] to d.ws.streams first as safe h_in storage.
                         NCCK(cudaMemcpyAsync(d.ws.streams, d.ws.hidden, (size_t) (T - 1) * E_ * sizeof(float),
@@ -45240,7 +45257,7 @@ class cuda_backend final : public backend {
                     }
                 } else {
                     const cudaStream_t mtp_eager_st = mixed_helper_ ? devs_[0].stream : 0;
-                    if (use_layer_graph) { NCCK(cudaStreamSynchronize(st0)); }
+                    if (head_st != mtp_eager_st) { NCCK(cudaStreamSynchronize(head_st)); }
                     NCCK(cudaMemcpyAsync(d.ws.streams, st.prev_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, mtp_eager_st));
                     if (T > 1) {
                         NCCK(cudaMemcpyAsync(d.ws.streams + E_, d.ws.hidden, (size_t) (T - 1) * E_ * sizeof(float),
@@ -45248,6 +45265,13 @@ class cuda_backend final : public backend {
                     }
                     run_mtp_batch(st, tokens, embd, d.ws.streams, T, false, nullptr, false);
                     ran_eager_mtp = true;
+                }
+            }
+            if (ran_eager_mtp) {
+                const cudaStream_t mtp_eager_st = mixed_helper_ ? devs_[0].stream : 0;
+                if (mtp_eager_st != mtp_stream0() || embd != nullptr || used_graph_head) {
+                    NCCK(cudaSetDevice(d.runtime));
+                    NCCK(cudaStreamSynchronize(mtp_eager_st));
                 }
             }
             if ((mixed_helper_ && !used_graph_head) || embd != nullptr || (used_graph_head && ran_eager_mtp) ||
