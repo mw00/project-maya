@@ -9317,6 +9317,14 @@ struct Model::Impl {
                                        l0.tr[2] + cx.d_stride, cudaMemcpyHostToDevice, gm_gpu.s));
                     CK(cudaStreamSynchronize(gm_gpu.s));
                     hy4::apply_tp_hot_layer_swap(sw.out_e, sw.in_e, lm.slot_of, l0.lane_e, lk.stream_e);
+                    if (tp_ps_on && lk.ps_mem && (size_t) sw.in_e < lk.ps_of.size() && lk.ps_of[(size_t) sw.in_e] >= 0) {
+                        const int q = ps_swap(lk.ps_of, lk.ps_ex, sw.out_e, sw.in_e);
+                        const size_t e_out = (size_t) sw.out_e;
+                        uint8_t* dst = lk.ps_mem + (size_t) q * lk.blob;
+                        std::memcpy(dst + lk.tr[0], cx.G(e_out), cx.g_stride);
+                        std::memcpy(dst + lk.tr[1], cx.U(e_out), cx.g_stride);
+                        std::memcpy(dst + lk.tr[2], cx.D(e_out), cx.d_stride);
+                    }
                     touched[(size_t) sw.gpu_rank][(size_t) sw.il] = 1;
                 }
                 for (int m = 0; m < tp; ++m) {
@@ -11122,7 +11130,7 @@ struct Model::Impl {
                 mark(l.tpm, gp, l.il, 4);
                 if (ok) all_reduce(l.tpm, gp, gp.y, (size_t) T * E, v, true, &l, 2, T, plus ? gp.cur : nullptr);
                 mark(l.tpm, gp, l.il, 5);
-                if (!ok) err = "layer " + std::to_string(l.il) + ": an FFN kernel did not take its shapes";
+                if (!ok && err.empty()) err = "layer " + std::to_string(l.il) + ": an FFN kernel did not take its shapes";
                 return ok;
             }
             if (l.tpm >= 0) {   // (tensor parallel: [the experts' latent sum | the shared expert's] summed, then up)
@@ -11134,7 +11142,7 @@ struct Model::Impl {
                 mark(l.tpm, gp, l.il, 5);
                 ok = ok && mm(gp, l.rup, gp.latout, lat, T, gp.y, E, 1.0f, lat_pre && T <= W);
                 k::add(gp.y, sh, (size_t) T * E, s);
-                if (!ok) err = "layer " + std::to_string(l.il) + ": an FFN kernel did not take its shapes";
+                if (!ok && err.empty()) err = "layer " + std::to_string(l.il) + ": an FFN kernel did not take its shapes";
                 return ok;
             }
             ok = ok && mm(gp, l.rup, gp.latout, lat, T, gp.y, E, 1.0f, lat_pre && T <= W);
@@ -11148,7 +11156,7 @@ struct Model::Impl {
             if (inject) ref_cmp("ffn_shexp", l.il, gp, gp.cur, (size_t) T * E, T);
             k::add(gp.y, gp.cur, (size_t) T * E, s);
         }
-        if (!ok) err = "layer " + std::to_string(l.il) + ": an FFN kernel did not take its shapes";
+        if (!ok && err.empty()) err = "layer " + std::to_string(l.il) + ": an FFN kernel did not take its shapes";
         return ok;
     }
 
