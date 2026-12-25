@@ -493,6 +493,7 @@ struct Layer {
 struct Gpu {
     int dev = 0;
     int cc = 0, sm_count = 0;   // compute capability (major*10+minor) and SM count
+    bool sm120a_ok = false;     // true iff compiled sm_120a/121a cubin matches this device's exact binaryVersion
     int sH = 64, sFF = 0, sFFE = 0;   // (its scratch's most heads, widest FFN & routed expert rows; 0: model's)
     bool helper_only = false;          // (true on helper-only head_gpu: attn/dense-FFN buffers only need W rows!)
     double bw = 0;              // its memory's measured GB/s (a copy within it)
@@ -3011,6 +3012,9 @@ struct Model::Impl {
                         G[i].cc = pi.major * 10 + pi.minor;
                         G[i].sm_count = pi.multiProcessorCount;
                     }
+#if !defined(MAYA_USE_HIP) && defined(MAYA_HY4_HAS_SM120A)
+                    G[i].sm120a_ok = k::sm120a_binary_ready();
+#endif
                 }
                 CK(cudaStreamCreateWithFlags(&G[i].s, cudaStreamNonBlocking));
                 CK(cudaEventCreateWithFlags(&G[i].ev, cudaEventDisableTiming | cudaEventBlockingSync));
@@ -4668,7 +4672,7 @@ struct Model::Impl {
                     const bool use_ce = !want_sm && !tp_ring_bf16;
                     bool all_sm120 = true;
                     for (int j = 0; j < tp; ++j)
-                        if (G[(size_t) mem[(size_t) j]].cc < 120) all_sm120 = false;
+                        if (!G[(size_t) mem[(size_t) j]].sm120a_ok) all_sm120 = false;
                     const bool want_q6 = std::getenv("HY4_TP_RING_Q6") && std::atoi(std::getenv("HY4_TP_RING_Q6")) != 0;
 #if defined(MAYA_HY4_HAS_SM120A)
                     const bool want_fp4 =
@@ -7270,7 +7274,7 @@ struct Model::Impl {
         std::vector<std::vector<MatItem>> mats(G.size());
         auto add_mat = [&](int gi, const Mat& M, bool allow_bf16 = false, bool allow_fp4 = true, bool allow_f32 = false) {
             if (gi < 0 || (size_t) gi >= G.size() || !M.w) return;
-            const bool f32_fp4_ok = allow_f32 && M.type == kF32 && allow_fp4 && nvfp4_mode > 0 && G[(size_t) gi].cc >= 120;
+            const bool f32_fp4_ok = allow_f32 && M.type == kF32 && allow_fp4 && nvfp4_mode > 0 && G[(size_t) gi].sm120a_ok;
             if (M.type != iq::kQ8_0 && !(allow_bf16 && M.type == kBF16) && !f32_fp4_ok) return;
             if ((M.k & 31) != 0 || (M.n & 15) != 0) return;
             const size_t bytes = (size_t) M.n * (size_t) std::max(1, M.batch) * (size_t) M.k;
@@ -7321,13 +7325,13 @@ struct Model::Impl {
             if (gp.cc < 89 || !gp.blas || mats[gi].empty()) continue;
             if (cudaSetDevice(gp.dev) != cudaSuccess) continue;
             if (!gp.blas_lt && cublasLtCreate(&gp.blas_lt) == CUBLAS_STATUS_SUCCESS) {
-                gp.lt_ws_b = (nvfp4_mode > 0 && gp.cc >= 120) ? (16u << 20) : (4u << 20);
+                gp.lt_ws_b = (nvfp4_mode > 0 && gp.sm120a_ok) ? (16u << 20) : (4u << 20);
                 if (cudaMalloc(&gp.lt_ws, gp.lt_ws_b) != cudaSuccess) {
                     gp.lt_ws = nullptr;
                     gp.lt_ws_b = 0;
                     (void) cudaGetLastError();
                 }
-                if (nvfp4_mode > 0 && gp.cc >= 120) {
+                if (nvfp4_mode > 0 && gp.sm120a_ok) {
                     gp.nvfp4_tail_b = 2u << 20;   // 2 MB scratch for exact non-mod-4 NVFP4 tail rows (zero OOB writes)
                     if (cudaMalloc(&gp.nvfp4_tail, gp.nvfp4_tail_b) != cudaSuccess) {
                         gp.nvfp4_tail = nullptr;
@@ -7373,7 +7377,7 @@ struct Model::Impl {
             Gpu& gp = G[gi];
             if (!wcache_on || avail[gi] == 0 || !gp.blas_lt || !gp.fp8_sa || mats[gi].empty()) continue;
             if (cudaSetDevice(gp.dev) != cudaSuccess) continue;
-            const bool use_fp4 = (nvfp4_mode > 0 && gp.cc >= 120);
+            const bool use_fp4 = (nvfp4_mode > 0 && gp.sm120a_ok);
             auto mat_bytes = [&](const MatItem& mi, size_t& b_data, size_t& b_sf, bool& fp4) {
                 const Mat* mp = mi.m;
                 const int rows = mp->n * std::max(1, mp->batch);

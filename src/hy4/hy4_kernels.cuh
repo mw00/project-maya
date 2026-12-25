@@ -409,6 +409,7 @@ void to_fp8_e4m3_tensor_f16(const uint16_t* x16, int T, int K, uint8_t* x8, cons
 void to_fp8_e4m3_tensor_bf16(const uint16_t* x16, int T, int K, uint8_t* x8, const float* amax_in, float* scale_out,
                              cudaStream_t s);
 /// Native Blackwell (sm_120a) NVFP4 (CUDA_R_4F_E2M1 + VEC16_UE4M3) block-scaled quantization helpers
+bool sm120a_binary_ready();
 size_t nvfp4_sf_bytes(int rows, int K);
 void q80_to_nvfp4_vec16(const uint8_t* w, size_t w_ld, int N, int K, uint8_t* w4, uint8_t* sf, float prescale,
                         cudaStream_t s);

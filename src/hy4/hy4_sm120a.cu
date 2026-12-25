@@ -1216,4 +1216,26 @@ void extract_nvfp4_tail_rows(const uint8_t* x4, const uint8_t* xsf, int T0, int 
     extract_nvfp4_tail_rows_kernel<<<nb, 256, 0, s>>>(x4, xsf, T0, Tr, K, N_tail, tail_x4, tail_xsf, n_ktiles);
 }
 
+bool sm120a_binary_ready() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    static std::atomic<int8_t> cached[64];
+    int8_t v = cached[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        int maj = 0, min = 0;
+        bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                  cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                  maj == 12 && (min == 0 || min == 1);
+        if (ok) {
+            cudaFuncAttributes fa{};
+            ok = cudaFuncGetAttributes(&fa, zero_u32_sm120a_kernel) == cudaSuccess &&
+                 fa.binaryVersion == maj * 10 + min;
+            if (!ok) (void) cudaGetLastError();
+        }
+        v = ok ? 1 : -1;
+        cached[dev].store(v, std::memory_order_relaxed);
+    }
+    return v > 0;
+}
+
 }   // namespace hy4::k
