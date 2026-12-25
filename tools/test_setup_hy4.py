@@ -156,12 +156,12 @@ class Manifest(unittest.TestCase):
             self.assertTrue((ROOT / t).is_file(), t)
 
     def test_hy41_manifest_and_shared_files(self):
-        """Hy4.1-Flash manifest points to live shared files on peasantsmith/Hy4.1-Flash-Maya-GGUF and holds
-        zero-size TODO placeholders for trunks until uploads finish."""
+        """Hy4.1-Flash manifest points to live shared files and all four published trunks on peasantsmith/Hy4.1-Flash-Maya-GGUF."""
         self.assertEqual(TABLE41["name"], "Hy4.1-Flash")
         self.assertEqual(TABLE41["repo"], "peasantsmith/Hy4.1-Flash-Maya-GGUF")
-        self.assertEqual(TABLE41["revision"], "")
-        self.assertEqual([k for k in maya.HY41_QUANTS if maya.hy4_published(k)], [])
+        self.assertEqual(TABLE41["revision"], "c57078f21c6e7b34a3a714bf6821a7f74b763d34")
+        self.assertEqual([k for k in maya.HY41_QUANTS if maya.hy4_published(k)],
+                         ["41-maya-xs", "41-maya-s", "41-maya-m", "41-maya-l"])
         self.assertEqual(TABLE41["ngram"], {
             "Engram/Hy4.1-Flash-engram-00002-of-00002.gguf_file": [
                 63360616160, "c05b98537a3753f2084b158a028435f0df41edf52452a21344790a17868def88"]})
@@ -236,10 +236,10 @@ class Published(unittest.TestCase):
             self.assertEqual([k for k in maya.HY4_QUANTS if maya.hy4_published(k)], [])
 
     def test_as_committed(self):
-        """Legacy Hy4-Flash table stays pinned for explicit CLI / installed configs; Hy4.1-Flash waits on trunks."""
+        """Legacy Hy4-Flash table stays pinned for explicit CLI / installed configs; Hy4.1-Flash is published."""
         self.assertRegex(TABLE["revision"], r"^[0-9a-f]{40}$")
         self.assertEqual([k for k in maya.HY4_LEGACY_QUANTS if maya.hy4_published(k)], ["maya-xs", "maya-s", "maya-m", "maya-l"])
-        self.assertEqual([k for k in maya.HY41_QUANTS if maya.hy4_published(k)], [])
+        self.assertEqual([k for k in maya.HY41_QUANTS if maya.hy4_published(k)], ["41-maya-xs", "41-maya-s", "41-maya-m", "41-maya-l"])
         q = TABLE["quants"]
         self.assertFalse(any("published" in v for v in q.values()))   # (no size switched off)
         self.assertEqual({n[-1]: list(q["Hy4-Flash-Maya-" + n]["files"].items()) for n in ("S", "M", "L")}, {
