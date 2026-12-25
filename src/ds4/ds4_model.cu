@@ -46,6 +46,7 @@
 #include "ds4_marks.hpp"
 #include "ds4_slot_check.hpp"
 #include "ds4_markov_q8.hpp"
+#include "ds4_markov_q8_rule.hpp"
 #include "ds4_mtp_cache.hpp"
 #include "ds4_mtp_graph_policy.hpp"
 #include "ds4_multi_attn.hpp"
@@ -1876,9 +1877,11 @@ struct Model::Impl {
     // come from the trunk's head); main_proj / main_norm on every device that holds a block (Dev::d_proj)
     float *d_norm = nullptr, *d_conf = nullptr;
     uint16_t *d_mk_embed = nullptr, *d_mk_head = nullptr;   // BF16 [vocab][rank], F16 [vocab][rank]
-    // DS4_MARKOV_Q8=1 (opt-in until measured): the markov head as Q8_0 blocks, rounded as it loads (ds4_markov_q8.hpp;
-    // d_mk_head_q8 and each member's mk_share_q8 in place of the F16 rows) - half the bytes every markov step reads and
-    // half the memory, the bias off by the rounding: the drafts may change, never the tokens verify keeps
+    // DS4_MARKOV_Q8 (default on when the pack's markov head is an F16 / BF16 [vocab][rank] table and the rank is whole
+    // 32-value blocks; DS4_MARKOV_Q8=0 off, =1 on: ds4_markov_q8_rule.hpp): the markov head as Q8_0 blocks, rounded as
+    // it loads (ds4_markov_q8.hpp; d_mk_head_q8 and each member's mk_share_q8 in place of the F16 rows) - half the bytes
+    // every markov step reads and half the memory, the bias off by the rounding: the drafts may change, never the
+    // tokens verify keeps
     bool markov_q8 = false;
     uint8_t* d_mk_head_q8 = nullptr;
     // a head group of two or more: the markov steps over its members (each its rows of the bias and an argmax of its
@@ -5830,27 +5833,35 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4: a window's HC mix and split in one launch %s (DS4_HC_MIX_SPLIT=%d)\n",
                              hc_ms == 2 ? "on the side stream too" : "where they run on the layer's stream", hc_ms);
         }
-        if (const char* v = ds4_env("DS4_MARKOV_Q8")) {   // (MAYA_DS4_MARKOV_Q8)
-            if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
+        {
+            const char* v = ds4_env("DS4_MARKOV_Q8");   // (MAYA_DS4_MARKOV_Q8; rules: ds4_markov_q8_rule.hpp)
+            const int mq = markov_q8_env(v);
+            if (mq < 0) {
                 err = std::string("DS4_MARKOV_Q8=") + v + ": 1 or 0";
                 return false;
             }
-            markov_q8 = std::strcmp(v, "1") == 0 && g.n_mtp > 0;
-            if (markov_q8 && g.d_rank % 32 != 0) {
-                err = "DS4_MARKOV_Q8=1: the markov head's rank " + std::to_string(g.d_rank) +
-                      " is not whole 32-value blocks";
-                return false;
-            }
-            if (markov_q8)
-                std::fprintf(stderr, "ds4: the drafter's markov head as Q8_0 blocks, half its bytes a step - the "
-                                     "drafts may change, the verified tokens do not (DS4_MARKOV_Q8)\n");
-        } else if (g.n_mtp > 0 && g.d_rank > 0 && g.d_rank % 32 == 0) {
-            const Tensor* th = pk.get("mtp." + std::to_string(g.n_mtp - 1) + ".markov_head.head.weight");
-            if (th != nullptr && (th->dtype == "F16" || th->dtype == "BF16") &&
-                th->bytes == (uint64_t) g.vocab * (uint64_t) g.d_rank * 2) {
-                markov_q8 = true;
-                std::fprintf(stderr, "ds4: the drafter's markov head as Q8_0 blocks, half its bytes a step - the "
-                                     "drafts may change, the verified tokens do not (DS4_MARKOV_Q8=0 disables)\n");
+            if (mq == 1 || mq == 2) {
+                if (mq == 1) {
+                    markov_q8 = g.n_mtp > 0;
+                    if (markov_q8 && g.d_rank % 32 != 0) {
+                        err = "DS4_MARKOV_Q8=1: the markov head's rank " + std::to_string(g.d_rank) +
+                              " is not whole 32-value blocks";
+                        return false;
+                    }
+                } else {
+                    // unset: default on when the pack's markov head is an F16 / BF16 [vocab][rank] table
+                    const Tensor* th =
+                        g.n_mtp > 0 ? pk.get("mtp." + std::to_string(g.n_mtp - 1) + ".markov_head.head.weight") : nullptr;
+                    markov_q8 = markov_q8_default_on(g.n_mtp, g.d_rank,
+                                                     th != nullptr && (th->dtype == "F16" || th->dtype == "BF16"),
+                                                     th != nullptr ? th->bytes : 0, g.vocab);
+                }
+                if (markov_q8)
+                    std::fprintf(stderr, "ds4: the drafter's markov head as Q8_0 blocks, half its bytes a step - the "
+                                         "drafts may change, the verified tokens do not (%s)\n",
+                                 mq == 1 ? "DS4_MARKOV_Q8" : "DS4_MARKOV_Q8=0 disables");
+            } else {
+                markov_q8 = false;   // explicit DS4_MARKOV_Q8=0
             }
         }
         if (const char* v = ds4_env("DS4_HEAD_COLS")) {   // (MAYA_DS4_HEAD_COLS)

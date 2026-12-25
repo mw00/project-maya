@@ -1993,16 +1993,19 @@ room. A request's log then says how many of the drafter's picks took the CPU lan
 | `MAYA_DS4_DRAFT_VRAM` | off (placed as above) | the most VRAM experts each DSpark block keeps, its profile's hottest: one number for every block, or one a block (`96,48,32`); 0 .. a block's experts (128) |
 | `MAYA_DS4_DSPARK_AUTO_YIELD` | off (0) | opt-in: when DSpark is on and the main trunk's routed experts fit less than `MAYA_DS4_DSPARK_AUTO_YIELD_THRESHOLD` (default `0.60`) of their bytes in the group's tightest member's remaining room before the DSpark blocks take room, put DSpark's routed experts on CPU/RAM (or at most `MAYA_DS4_DSPARK_AUTO_YIELD_HOT`, default `0`, per block) so the trunk keeps the VRAM. Explicit `MAYA_DS4_DRAFT_VRAM` wins over the auto rule. The load log prints the main fit/budget/want and the decision. Placement can change last-bit sums/greedy output, so the policy is opt-in and off by default. On a 48 GB GPU with this pack the main fit measured 0.16-0.38, always below 0.60: the threshold is effectively "on = yield all" there, and `HOT` is the knob with a range. A tensor-parallel sweep of HOT 0/4/8/16/32 and repeated A-B-A-B runs found no reproducible throughput difference from the default placement (single-run differences did not repeat); keep the default off. |
 
-`MAYA_DS4_MARKOV_Q8=1` keeps the drafter's markov head (its F16 bias over the vocabulary, about 66 MB, read in full by
+`MAYA_DS4_MARKOV_Q8` keeps the drafter's markov head (its F16 bias over the vocabulary, about 66 MB, read in full by
 every drafted token) as Q8_0 blocks instead, rounded from the pack as it loads (the pack is not changed): half the
 bytes each step reads and half the VRAM. It applies on the drafter's lead and on a head group's members that split
 the markov steps (`DS4_MK_SPLIT`). This changes outputs of the drafter: the bias moves by the rounding, so some drafts
 may change and fewer or more may be kept. Every draft is still verified, so the answer's tokens stay the model's own
-choices. Opt-in until measured on GPUs.
+choices. **Default: on** when the drafter is loaded and the pack's markov head is an F16 / BF16 `[vocab][rank]` table
+with the rank in whole 32-value blocks (since v1.2.34, matching Strata 0.2.7); `MAYA_DS4_MARKOV_Q8=0` turns it off,
+`=1` turns it on (the load fails if the rank is not whole 32-value blocks); any other value fails the load. The load
+log says which way it went (`… (DS4_MARKOV_Q8=0 disables)` for the default, `… (DS4_MARKOV_Q8)` when asked).
 
 | Setting | Default | |
 | --- | --- | --- |
-| `MAYA_DS4_MARKOV_Q8` | off (0) | `1`: the DSpark markov head as Q8_0 blocks (half its bytes and memory; the drafts may change, the verified answers do not) |
+| `MAYA_DS4_MARKOV_Q8` | on when the pack's markov head is F16 / BF16 `[vocab][rank]` and the rank is whole 32-value blocks (else off) | `1`: the DSpark markov head as Q8_0 blocks (half its bytes and memory; the drafts may change, the verified answers do not); `0`: off (the F16 / BF16 head as it is) |
 | `MAYA_DS4_MTP_QUANT` (`DS4_MTP_QUANT`) | `mxfp4` on F32 FITQ drafters; off (native EXL3) on EXL3 packs | re-quantizes DSpark routed experts (`mtp.*.ffn.experts.*`) on first load into `mxfp4`, `q2_k`, `iq2_xxs`, `iq2_xs`, `iq2_s`, `iq3_xxs`, `iq3_s`, `q3_k`, or `iq4_xs` and caches them under `<pack>/mtp-<tag>-L<il>.bin` (on EXL3 3.5 bpw, `iq2_xxs` shrinks the 6-bit DSpark experts from 10.21 GB to 3.50 GB, freeing 6.71 GB of VRAM on the drafter GPU for extra trunk experts; every draft is still verified by the trunk) |
 
 `MAYA_DS4_DRAFT_GPU` instead names the GPU IDs printed at startup, including GPUs in different target TP groups.
