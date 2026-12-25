@@ -8573,6 +8573,9 @@ def make_handler(svc: Service):
             except ValueError as e:                          # (a ContextOverflow with its code: #432)
                 if self.answer_started:
                     self._fail(400, "invalid_request_error", str(e))
+                elif str(e).startswith("kv_pool_full"):      # (the engine's shared KV pool is out of budget: retry later)
+                    self._json(503, {"error": {"type": "server_error", "message": str(e), "code": "kv_pool_full"},
+                                     "error_code": "kv_pool_full", "retry_after_ms": 1000})
                 else:
                     self._json(400, error_body(e))
             except EngineFault as e:                         # (#827: not streamed - a status SDKs do not retry)

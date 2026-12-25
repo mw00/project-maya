@@ -1376,6 +1376,42 @@ class EngineDeath(unittest.TestCase):
             httpd.server_close()
 
 
+class KvPoolFull(unittest.TestCase):
+    """The shared KV pool out of budget (the engine's ERR `kv_pool_full: ...`): a 503 with error_code and
+    retry_after_ms for a client to retry later - not the 400 a ValueError otherwise gets."""
+
+    def test_503_not_400(self):
+        class PoolFullEngine(MockEngine):
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                raise ValueError("kv_pool_full: KV pool budget exhausted for slot 3 (need 32042 tokens)")
+                yield
+
+        tok = ByteTokenizer()
+        svc = Service(PoolFullEngine(tok, ANSWER, max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        try:
+            for path, body in [("/v1/chat/completions", {"model": "m", "max_tokens": 20,
+                                                          "messages": [{"role": "user", "content": "hi"}]}),
+                               ("/v1/messages", {"model": "m", "max_tokens": 20,
+                                                 "messages": [{"role": "user", "content": "hi"}]})]:
+                req = urllib.request.Request(base + path, data=json.dumps(body).encode(),
+                                             headers={"Content-Type": "application/json"})
+                with self.assertRaises(urllib.error.HTTPError) as cm:
+                    urllib.request.urlopen(req, timeout=30)
+                with cm.exception as e:
+                    b = json.loads(e.read().decode())
+                    self.assertEqual(e.code, 503, b)
+                self.assertEqual(b["error"]["type"], "server_error")
+                self.assertEqual(b["error"]["code"], "kv_pool_full")
+                self.assertEqual(b["error_code"], "kv_pool_full")
+                self.assertEqual(b["retry_after_ms"], 1000)
+                self.assertIn("kv_pool_full", b["error"]["message"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
 class EngineEndsItself(unittest.TestCase):
     """#827: maya-ds4 ends an answer itself when a decode step, a sample or a GPU fails - its DONE says "cancel" with
     nothing asking it to stop, and the reason goes to its log.  The server reported that as "length" (max_tokens

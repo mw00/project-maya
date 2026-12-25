@@ -323,6 +323,8 @@ public:
     /// conversation s from here - feed, step, draft / verify, sample, checkpoints, slots, reset, tokens (0 at load).
     int seq_count() const;
     void seq_bind(int s);
+    void kv_pool_set_state(int seq, bool busy, bool prefill);
+    bool kv_pool_take_preempted(int seq);
     int seq_bound() const;
     int64_t seq_pos(int s) const;
     const std::vector<int32_t>& seq_tokens(int s) const;
@@ -430,6 +432,8 @@ public:
     bool vision_release();
     /// Called after the tower's room is taken and after it is given back (the server's Monitor follows the VRAM lines).
     void set_vision_note(std::function<void()> note);
+    /// Called when the KV pool maps or unmaps chunks (the server's Monitor follows the VRAM lines).
+    void set_pool_note(std::function<void()> note);
     /// The pictures of the prompt about to be fed ({}: none): positions inside a span read its rows (and route with
     /// the image bias, and take no part in the Engram n-grams); the rest the embedding table's.
     void set_images(std::vector<Image> images);

@@ -25,6 +25,8 @@
 #include "ds4_draft_placement.hpp"
 #include "ds4_draft_vram.hpp"
 #include "ds4_embedding_f16.hpp"
+#include "ds4_kv_pool.hpp"
+#include "ds4_kv_pool_vmm.hpp"
 
 #include "ds4_gguf.cuh"
 #if defined(MAYA_USE_HIP)
@@ -2474,6 +2476,348 @@ struct Model::Impl {
         std::vector<std::vector<uint8_t*>> ckv, ik;   // [source][device]
     };
     std::vector<SeqState> sqs;   // empty: one conversation (Options::seqs 1)
+
+    // ---- shared VMM KV pool (opt-in: MAYA_DS4_KV_POOL=1 + MAYA_DS4_KV_POOL_TOKENS) ----
+#if !defined(MAYA_USE_HIP)
+    struct KvPoolArr {
+        uint8_t* va = nullptr;
+        size_t gran = 0, row_bytes = 0, rows_per_chunk = 0, chunks_total = 0, mapped = 0;
+        std::vector<CUmemGenericAllocationHandle> handles;
+    };
+    struct KvPoolSlot {
+        std::vector<std::vector<KvPoolArr>> ckv, ik;   // [source][device]
+    };
+    bool kv_pool_on = false;
+    uint64_t kv_pool_tokens = 0, kv_pool_granule = 1;
+    std::vector<kvpool::Pool> kv_pools;
+    std::vector<KvPoolSlot> kv_pool_slots;
+    uint64_t kv_pool_log_grows = 0;
+    size_t kv_pool_noted_bytes = 0;   // the pool's mapped bytes the Monitor last saw
+    double kv_pool_noted_ms = 0;      // ... and when (a burst's updates are coalesced)
+    std::vector<std::vector<uint64_t>> kv_pool_seq_tokens;   // [slot][device]: the lease tokens last remapped
+    std::vector<uint8_t> kv_pool_req_busy, kv_pool_req_prefill, kv_pool_pending_reset, kv_pool_preempted;
+    std::vector<std::vector<int>> kv_pool_lease;
+    std::vector<size_t> kv_pool_gran;
+
+    void kv_pool_metrics_log(const char* why) {
+        if (!kv_pool_on || kv_pools.empty()) return;
+        uint64_t tc = 0, uc = 0, fc = 0, gro = 0, shr = 0, pre = 0, press = 0, ab = 0, lea = 0;
+        for (size_t di = 0; di < kv_pools.size(); ++di) {
+            const kvpool::Metrics x = kv_pools[di].metrics();
+            tc += x.total_chunks; uc += x.used_chunks; fc += x.free_chunks;
+            gro += x.grows; shr += x.shrinks; pre += x.preemptions;
+            press += x.pressure_events; ab += x.aborts; lea += x.leases;
+        }
+        std::fprintf(stderr,
+                     "ds4: kv_pool_metrics %s: kv_pool_tokens=%llu kv_pool_used_tokens=%llu kv_pool_free_chunks=%llu "
+                     "kv_pool_leases=%llu kv_pool_grows=%llu kv_pool_shrinks=%llu kv_pool_preemptions=%llu "
+                     "kv_pool_pressure_events=%llu kv_pool_aborts=%llu\n",
+                     why, (unsigned long long) (tc * kv_pool_granule), (unsigned long long) (uc * kv_pool_granule),
+                     (unsigned long long) fc, (unsigned long long) lea, (unsigned long long) gro,
+                     (unsigned long long) shr, (unsigned long long) pre, (unsigned long long) press,
+                     (unsigned long long) ab);
+    }
+
+    // The pool's mappings are the card's real KV cache while the pool is on: d.caches no longer holds the persistent
+    // arrays (only the window rings), so the VRAM lines add these mapped VMM bytes to kv.
+    size_t kv_pool_mapped_bytes(size_t di) const {
+        if (!kv_pool_on || di >= devs.size()) return 0;
+        size_t bytes = 0;
+        for (const KvPoolSlot& sl : kv_pool_slots) {
+            for (const auto& arrs : sl.ckv)
+                if (di < arrs.size() && arrs[di].mapped > 0) bytes += arrs[di].mapped * arrs[di].gran;
+            for (const auto& arrs : sl.ik)
+                if (di < arrs.size() && arrs[di].mapped > 0) bytes += arrs[di].mapped * arrs[di].gran;
+        }
+        return bytes;
+    }
+    size_t kv_pool_mapped_total() const {
+        size_t bytes = 0;
+        for (size_t di = 0; di < devs.size(); ++di) bytes += kv_pool_mapped_bytes(di);
+        return bytes;
+    }
+    void kv_pool_note_changed(bool force) {
+        if (!pool_note || !kv_pool_on) return;
+        const size_t now_bytes = kv_pool_mapped_total();
+        if (now_bytes == kv_pool_noted_bytes) return;
+        const double t = now_ms();
+        if (!force && t - kv_pool_noted_ms < 250.0) return;
+        kv_pool_noted_bytes = now_bytes;
+        kv_pool_noted_ms = t;
+        pool_note();
+    }
+
+    bool kv_pool_init(std::string& err) {
+        const char* on = ds4_env("DS4_KV_POOL");   // (MAYA_DS4_KV_POOL or its DS4_KV_POOL alias; MAYA_ wins)
+        kv_pool_on = on != nullptr && std::atoi(on) != 0;
+        if (!kv_pool_on) return true;
+        const int n = std::max(1, o.seqs);
+        if (n < 2) { err = "MAYA_DS4_KV_POOL=1 needs --parallel >= 2"; return false; }
+        const char* tk = ds4_env("DS4_KV_POOL_TOKENS");   // (MAYA_DS4_KV_POOL_TOKENS or DS4_KV_POOL_TOKENS)
+        char* e = nullptr;
+        const long long tv = tk ? std::strtoll(tk, &e, 10) : 0;
+        if (tk == nullptr || *tk == 0 || tv <= 0 || (e != nullptr && *e != 0)) {
+            err = "MAYA_DS4_KV_POOL=1 requires a positive MAYA_DS4_KV_POOL_TOKENS (total token budget)";
+            return false;
+        }
+        kv_pool_tokens = (uint64_t) tv;
+        uint64_t gr = 1;
+        auto gcd = [](uint64_t a, uint64_t b) { while (b != 0) { uint64_t t = a % b; a = b; b = t; } return a; };
+        for (const Src& s : srcs) { const uint64_t r = (uint64_t) std::max(1, s.ratio); gr = gr / gcd(gr, r) * r; }
+        kv_pool_granule = gr;
+        if (kv_pool_tokens < kv_pool_granule) { err = "MAYA_DS4_KV_POOL_TOKENS is smaller than one granule"; return false; }
+        kv_pools.assign(devs.size(), kvpool::Pool{});
+        kv_pool_gran.assign(devs.size(), 0);
+        for (size_t di = 0; di < devs.size(); ++di) {
+            if (!kvpool::VmmApi::granularity(devs[di].id, kv_pool_gran[di], err)) return false;
+            if (!kv_pools[di].init(kv_pool_tokens, kv_pool_granule)) { err = "kv pool: init failed"; return false; }
+        }
+        kv_pool_slots.assign((size_t) n, KvPoolSlot{});
+        kv_pool_lease.assign((size_t) n, std::vector<int>(devs.size(), -1));
+        kv_pool_seq_tokens.assign((size_t) n, std::vector<uint64_t>(devs.size(), kv_pool_granule));
+        kv_pool_req_busy.assign((size_t) n, 0);
+        kv_pool_req_prefill.assign((size_t) n, 0);
+        kv_pool_pending_reset.assign((size_t) n, 0);
+        kv_pool_preempted.assign((size_t) n, 0);
+        for (int s = 0; s < n; ++s) {
+            kv_pool_slots[(size_t) s].ckv.assign(srcs.size(), std::vector<KvPoolArr>(devs.size()));
+            kv_pool_slots[(size_t) s].ik.assign(srcs.size(), std::vector<KvPoolArr>(devs.size()));
+            for (size_t di = 0; di < devs.size(); ++di) {
+                const int id = kv_pools[di].create(kv_pool_granule);
+                if (id < 0) { err = "kv pool: cannot create the per-slot lease"; return false; }
+                kv_pool_lease[(size_t) s][di] = id;
+                kv_pools[di].set_busy(id, false);  // idle until a request is admitted; prefill set per request
+            }
+        }
+        std::fprintf(stderr, "ds4: KV pool on: budget %llu tokens, granule %llu, VMM granule %zu B, %d slots\n",
+                     (unsigned long long) kv_pool_tokens, (unsigned long long) kv_pool_granule,
+                     devs.empty() ? (size_t) 0 : kv_pool_gran[0], n);
+        kv_pool_metrics_log("init");
+        return true;
+    }
+
+    bool kv_pool_arr_reserve(KvPoolArr& a, int dev, size_t need_bytes, size_t row_bytes, uint8_t*& out, std::string& err) {
+        size_t g = 0;
+        for (size_t di = 0; di < devs.size(); ++di) if (devs[di].id == dev) g = kv_pool_gran[di];
+        if (g == 0 || row_bytes == 0) { err = "kv pool: bad device or row size"; return false; }
+        a.gran = g; a.row_bytes = row_bytes;
+        a.rows_per_chunk = g / row_bytes;
+        if (a.rows_per_chunk == 0) { err = "kv pool: a row is larger than the VMM granularity"; return false; }
+        a.chunks_total = std::max<size_t>(1, (need_bytes + g - 1) / g);
+        CUdeviceptr va = 0;
+        if (!kvpool::VmmApi::reserve(dev, a.chunks_total * g, g, va, err)) return false;
+        a.va = (uint8_t*) va;
+        a.handles.assign(a.chunks_total, 0);
+        a.mapped = 0;
+        out = a.va;
+        return true;
+    }
+
+    // Map slot seq's VMM ranges to the size of each device's own lease.  An ensure that succeeds on some devices and
+    // fails on another (half success) leaves the devices' leases at different sizes; mapping the slot to the largest
+    // lease would map past what a smaller device's Pool accounts for (free_chunks would drift until a later release).
+    // Each device follows its own lease, and kv_pool_seq_tokens[slot][device] remembers the level mapped.
+    bool kv_pool_remap(int seq, std::string& err) {
+        if (!kv_pool_on) return true;
+        if (seq < 0 || seq >= (int) kv_pool_slots.size()) return true;
+        KvPoolSlot& sl = kv_pool_slots[(size_t) seq];
+        for (size_t di = 0; di < devs.size(); ++di) {
+            const int dev = devs[di].id;
+            const kvpool::Lease* lease = kv_pools[di].find(kv_pool_lease[(size_t) seq][di]);
+            const uint64_t tokens = lease != nullptr ? lease->tokens : 0;
+            for (size_t j = 0; j < srcs.size(); ++j) {
+                const Src& sr = srcs[j];
+                const uint64_t ratio = (uint64_t) std::max(1, sr.ratio);
+                const uint64_t rows = (tokens + ratio - 1) / ratio;
+                std::vector<int> peers;
+                for (int rdi : sr.readers) if (rdi >= 0 && rdi < (int) devs.size()) peers.push_back(devs[(size_t) rdi].id);
+                for (int kind = 0; kind < 2; ++kind) {
+                    KvPoolArr& a = kind == 0 ? sl.ckv[j][di] : sl.ik[j][di];
+                    if (a.va == nullptr) continue;
+                    uint64_t want = (rows + a.rows_per_chunk - 1) / a.rows_per_chunk;
+                    if (want > a.chunks_total) want = a.chunks_total;
+                    if (want < 1 && lease != nullptr) want = 1;
+                    while (a.mapped < want) {
+                        const size_t c = a.mapped;
+                        CUmemGenericAllocationHandle h = 0;
+                        if (!kvpool::VmmApi::create(dev, a.gran, h, err)) return false;
+                        if (!kvpool::VmmApi::map(dev, (CUdeviceptr) (a.va + c * a.gran), a.gran, h, peers,
+                                                 devs[di].st, err)) {
+                            kvpool::VmmApi::release(dev, h);
+                            return false;
+                        }
+                        a.handles[c] = h;
+                        a.mapped = c + 1;
+                    }
+                    while (a.mapped > want) {
+                        const size_t c = a.mapped - 1;
+                        kvpool::VmmApi::unmap(dev, (CUdeviceptr) (a.va + c * a.gran), a.gran);
+                        CUmemGenericAllocationHandle h = a.handles[c];
+                        kvpool::VmmApi::release(dev, h);
+                        a.handles[c] = 0;
+                        a.mapped = c;
+                    }
+                }
+            }
+            kv_pool_seq_tokens[(size_t) seq][di] = tokens;
+        }
+        kv_pool_note_changed(false);
+        return true;
+    }
+
+    // The tokens device di's lease grants slot s (that device's own Pool accounting; 0 if the lease is gone).
+    uint64_t kv_pool_dev_lease_tokens(int s, size_t di) const {
+        if (di >= kv_pools.size() || (size_t) s >= kv_pool_lease.size() || di >= kv_pool_lease[(size_t) s].size()) return 0;
+        const kvpool::Lease* l = kv_pools[di].find(kv_pool_lease[(size_t) s][di]);
+        return l != nullptr ? l->tokens : 0;
+    }
+
+    // its cached conversation is gone (KV shrunk/preempted): clear what the scheduler's reuse tests read.  The bound
+    // seq resets in place; another seq's rings are zeroed by reset() when it is next bound (seq_bind pending flag).
+    void kv_pool_clear_seq(int s) {
+        if (s < 0 || s >= (int) kv_pool_pending_reset.size()) return;
+        if (s == sq_bound) {
+            kv_pool_pending_reset[(size_t) s] = 0;
+            reset();
+            return;
+        }
+        kv_pool_pending_reset[(size_t) s] = 1;
+        if (sqs.empty() || s >= (int) sqs.size()) return;
+        SeqState& q = sqs[(size_t) s];
+        q.pos = 0;
+        q.toks.clear();
+        q.ctoks.clear();
+        q.slot_held = false;
+        q.ck[0].pos = q.ck[1].pos = q.ck[2].pos = -1;
+        q.mk.clear();
+    }
+
+    // After the pools have shrunk/preempted leases: unmap the freed VMM pages, forget the shrunk conversations' cached
+    // state, and flag preempted prefill requests (the serve loop aborts them with kv_pool_full).
+    void kv_pool_sync_after(int self_seq) {
+        if (!kv_pool_on) return;
+        const size_t nd = devs.size();
+        bool reducing = false;
+        for (int s = 0; s < (int) kv_pool_slots.size() && !reducing; ++s)
+            for (size_t di = 0; di < nd; ++di)
+                if (kv_pool_dev_lease_tokens(s, di) < kv_pool_seq_tokens[(size_t) s][di]) { reducing = true; break; }
+        if (reducing) {   // (unmap must not race a kernel still writing the pages: settle every stream first)
+            for (Dev& d : devs) {
+                cudaSetDevice(d.id);
+                cudaStreamSynchronize(d.st);
+            }
+        }
+        for (int s = 0; s < (int) kv_pool_slots.size(); ++s) {
+            bool down = false, changed = false;
+            for (size_t di = 0; di < nd; ++di) {
+                const uint64_t now = kv_pool_dev_lease_tokens(s, di);
+                const uint64_t was = kv_pool_seq_tokens[(size_t) s][di];
+                if (now < was) down = true;
+                if (now != was) changed = true;
+            }
+            if (!changed) continue;
+            if (down) {
+                std::string e2;
+                if (!kv_pool_remap(s, e2))
+                    std::fprintf(stderr, "ds4: kv_pool: remap of slot %d failed: %s\n", s, e2.c_str());
+                if (s != self_seq) {
+                    if (kv_pool_req_busy[(size_t) s] && kv_pool_req_prefill[(size_t) s])
+                        kv_pool_preempted[(size_t) s] = 1;
+                    kv_pool_clear_seq(s);
+                }
+            }
+            for (size_t di = 0; di < nd; ++di) kv_pool_seq_tokens[(size_t) s][di] = kv_pool_dev_lease_tokens(s, di);
+        }
+        if (reducing) {
+            kv_pool_note_changed(true);
+            kv_pool_metrics_log("shrink");
+        }
+    }
+
+    void kv_pool_set_state(int seq, bool busy, bool prefill) {
+        if (!kv_pool_on || seq < 0 || seq >= (int) kv_pool_slots.size()) return;
+        const bool was_busy = kv_pool_req_busy[(size_t) seq] != 0;
+        kv_pool_req_busy[(size_t) seq] = busy ? 1 : 0;
+        kv_pool_req_prefill[(size_t) seq] = (busy && prefill) ? 1 : 0;
+        if (!busy) kv_pool_preempted[(size_t) seq] = 0;
+        for (size_t di = 0; di < kv_pools.size(); ++di) {
+            const int id = kv_pool_lease[(size_t) seq][di];
+            kv_pools[di].set_busy(id, busy);
+            kv_pools[di].set_prefill(id, busy && prefill);
+        }
+        if (was_busy && !busy) kv_pool_note_changed(true);
+        // (pressure-driven shrink: releasing a conversation leaves its lease and its cached state alone; the
+        //  pool reclaims an idle lease's granules only when kv_pool_ensure runs short, LRU first - see
+        //  Pool::reclaim_idle - so a repeated prompt still finds its prefix in KV)
+    }
+
+    bool kv_pool_take_preempted(int seq) {
+        if (!kv_pool_on || seq < 0 || seq >= (int) kv_pool_preempted.size()) return false;
+        const bool p = kv_pool_preempted[(size_t) seq] != 0;
+        kv_pool_preempted[(size_t) seq] = 0;
+        return p;
+    }
+
+    bool kv_pool_ensure(int seq, uint64_t tokens, std::string& err) {
+        if (!kv_pool_on) return true;
+        if (seq < 0 || seq >= (int) kv_pool_slots.size()) return true;
+        bool ok = true;
+        for (size_t di = 0; di < devs.size(); ++di) {
+            const int id = kv_pool_lease[(size_t) seq][di];
+            if (!kv_pools[di].ensure(id, tokens)) {
+                kv_pools[di].add_abort();
+                if (ok) {
+                    err = "kv_pool_full: KV pool budget exhausted for slot " + std::to_string(seq) + " (need " +
+                          std::to_string(tokens) + " tokens)";
+                }
+                ok = false;
+            }
+        }
+        kv_pool_sync_after(seq);
+        if (!ok) {
+            kv_pool_metrics_log("kv_pool_full");
+            return false;
+        }
+        if (!kv_pool_remap(seq, err)) return false;
+        uint64_t g = 0;
+        for (size_t di = 0; di < kv_pools.size(); ++di) g += kv_pools[di].metrics().grows;
+        if (g >= kv_pool_log_grows + 16) {
+            kv_pool_log_grows = g;
+            kv_pool_metrics_log("grow");
+        }
+        return true;
+    }
+#else  // HIP: CUDA VMM is not available - the pool is not built; the switches are refused at load, the hooks are no-ops
+    struct KvPoolArr {
+        uint8_t* va = nullptr;
+    };
+    struct KvPoolSlot {
+        std::vector<std::vector<KvPoolArr>> ckv, ik;
+    };
+    bool kv_pool_on = false;
+    uint64_t kv_pool_granule = 1;
+    std::vector<KvPoolSlot> kv_pool_slots;
+    std::vector<uint8_t> kv_pool_pending_reset;
+    bool kv_pool_init(std::string& err) {
+        const char* on = ds4_env("DS4_KV_POOL");
+        if (on != nullptr && std::atoi(on) != 0) {
+            err = "MAYA_DS4_KV_POOL needs CUDA VMM; not built for HIP";
+            return false;
+        }
+        return true;
+    }
+    bool kv_pool_arr_reserve(KvPoolArr&, int, size_t, size_t, uint8_t*& out, std::string& err) {
+        out = nullptr;
+        err = "MAYA_DS4_KV_POOL needs CUDA VMM; not built for HIP";
+        return false;
+    }
+    bool kv_pool_ensure(int, uint64_t, std::string&) { return true; }
+    void kv_pool_set_state(int, bool, bool) {}
+    bool kv_pool_take_preempted(int) { return false; }
+    size_t kv_pool_mapped_bytes(size_t) const { return 0; }
+    size_t kv_pool_mapped_total() const { return 0; }
+    void kv_pool_note_changed(bool) {}
+#endif
     int sq_bound = 0;
     std::vector<int> sq_base;
     std::vector<int> mrows;      // the last multi step's rows' conversations (sample_multi)
@@ -6736,6 +7080,7 @@ struct Model::Impl {
                 dev_scores_cap[(size_t) l.dev] = std::max(dev_scores_cap[(size_t) l.dev], keys);
             }
 
+        if (!kv_pool_init(err)) return false;
         // per device: the scratch, the caches, the dense weights
         for (size_t di = 0; di < devs.size(); ++di) {
             Dev& d = devs[di];
@@ -6827,10 +7172,25 @@ struct Model::Impl {
                     CK(cudaEventCreateWithFlags(&s.ev_ik, cudaEventDisableTiming));
                     CK(cudaSetDevice(d.id));
                 }
-                if (s.ckv[di] != nullptr && !dalloc(d, s.ckv[di], (size_t) s.cap * ckv_rb(), err, &d.caches))
-                    return false;
-                if (s.ik[di] != nullptr && !dalloc(d, s.ik[di], (size_t) s.cap * ik_rb(), err, &d.caches))
-                    return false;
+                const size_t sj = (size_t) (&s - srcs.data());
+                if (s.ckv[di] != nullptr) {
+                    if (kv_pool_on) {
+                        if (!kv_pool_arr_reserve(kv_pool_slots[0].ckv[sj][di], d.id, (size_t) s.cap * ckv_rb(), ckv_rb(),
+                                                 s.ckv[di], err))
+                            return false;
+                    } else if (!dalloc(d, s.ckv[di], (size_t) s.cap * ckv_rb(), err, &d.caches)) {
+                        return false;
+                    }
+                }
+                if (s.ik[di] != nullptr) {
+                    if (kv_pool_on) {
+                        if (!kv_pool_arr_reserve(kv_pool_slots[0].ik[sj][di], d.id, (size_t) s.cap * ik_rb(), ik_rb(),
+                                                 s.ik[di], err))
+                            return false;
+                    } else if (!dalloc(d, s.ik[di], (size_t) s.cap * ik_rb(), err, &d.caches)) {
+                        return false;
+                    }
+                }
             }
         }
         for (Src& sr : srcs) {
@@ -7339,6 +7699,22 @@ struct Model::Impl {
         // the experts: VRAM slots in what each device has left (after the PCIe lane's staging slots), the rest on the host
         if (!lane_alloc(err)) return false;
         if (!place_experts(err)) return false;
+        // (adoption guard, after the placement and the chunk buffers settled: the pool frees the KV reserve for the expert
+        //  cache; a default recent-slot count takes it back - measured 1230 experts in VRAM with the default 32 vs 2582
+        //  with DS4_RECENT=0.  Warn only where the default really applies and a layer keeps recent slots: recent_n is 0
+        //  on TP2 (no default there), and the chunk-buffer fallback and small-slot layers both leave it unused)
+        {
+            const char* rv = std::getenv("DS4_RECENT");
+            char* rend = nullptr;
+            const bool recent_zero = rv != nullptr && *rv != 0 && std::strtod(rv, &rend) == 0.0 && rend != rv && *rend == 0;
+            int rc_layers = 0;
+            for (const Layer& l : L)
+                if (!l.mtp && l.rc_n > 0) rc_layers++;
+            if (kv_pool_on && recent_n > 0 && rc_layers > 0 && !recent_zero)
+                std::fprintf(stderr, "ds4: WARNING: the KV pool is on and DS4_RECENT is not set to 0 (recent slots: %d): "
+                                     "DS4_RECENT=32 negates most of the KV pool's VRAM gain (measured 1230 vs 2582 experts "
+                                     "in VRAM); set DS4_RECENT=0\n", recent_n);
+        }
         if (helper_id >= 0 && !helper_select(err)) return false;
         if (file_experts) {
             uint64_t cpu_need = 0;
@@ -11917,6 +12293,13 @@ struct Model::Impl {
                                      "(DS4_TP_BORROW)\n", d.id, cap / 1e9, k, chunk);
             }
         }
+        // (adoption guard: with the KV pool's freed VRAM the borrowed room can hold the largest chunk, and a prompt that
+        //  fits one chunk runs as one piece - concurrent prompts are then read one after another.  --prefill-chunk 12800
+        //  keeps them interleaved; the chunk itself is left as it is, the warning only says so)
+        if (kv_pool_on && o.prefill_chunk < 0 && std::getenv("DS4_CHUNK") == nullptr && chunk > 16384)
+            std::fprintf(stderr, "ds4: WARNING: the KV pool is on and the prompt chunk grew to %d tokens (borrowed room): "
+                                 "a prompt that fits one chunk runs as one piece, so concurrent prompts serialize (measured "
+                                 "8x29K: 148 s vs 110-126 s with --prefill-chunk 12800); pass --prefill-chunk 12800\n", chunk);
         // (DS4_RECENT_FIT: the split against the default rule's - the layers it gave recent slots, the statics now and by
         //  the default, the bytes of the experts that left the statics: each keeps a copy in RAM for the CPU lane)
         struct {
@@ -14839,6 +15222,17 @@ struct Model::Impl {
                         continue;
                     }
                     Dev& d = devs[di];
+                    if (kv_pool_on) {
+                        if (sr.ckv[di] != nullptr &&
+                            !kv_pool_arr_reserve(kv_pool_slots[(size_t) s].ckv[j][di], d.id, (size_t) sr.cap * ckv_rb(),
+                                                 ckv_rb(), q.ckv[j][di], err))
+                            return false;
+                        if (sr.ik[di] != nullptr &&
+                            !kv_pool_arr_reserve(kv_pool_slots[(size_t) s].ik[j][di], d.id, (size_t) sr.cap * ik_rb(),
+                                                 ik_rb(), q.ik[j][di], err))
+                            return false;
+                        continue;
+                    }
                     if (sr.ckv[di] != nullptr && !dalloc(d, q.ckv[j][di], (size_t) sr.cap * ckv_rb(), err, &d.caches))
                         return false;
                     if (sr.ik[di] != nullptr && !dalloc(d, q.ik[j][di], (size_t) sr.cap * ik_rb(), err, &d.caches))
@@ -14859,6 +15253,9 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: a multi step's attention for all its rows in one launch a step, %.1f MB a GPU "
                                  "(DS4_MULTI_ATTN)\n",
                          ((double) ma_rows_max(g.win) * g.hd + (double) kWin * topk_stride() * g.hd) * 2 / 1e6);
+        if (kv_pool_on)
+            for (int s = 0; s < n; ++s)
+                if (!kv_pool_ensure(s, kv_pool_granule, err)) return false;
         double more = 0;
         for (size_t di = 0; di < devs.size(); ++di) more += (double) (devs[di].caches - before[di]);
         std::fprintf(stderr, "ds4: --parallel %d: %d conversations at once, each its own rings and KV (%.2f GB more "
@@ -14913,11 +15310,17 @@ struct Model::Impl {
             }
     }
     void seq_bind(int s) {
-        if (sqs.empty() || s == sq_bound || s < 0 || s >= (int) sqs.size()) return;
-        seq_park();
-        sq_bound = s;
-        seq_point(s);
-        seq_unpark();
+        if (sqs.empty() || s < 0 || s >= (int) sqs.size()) return;
+        if (s != sq_bound) {
+            seq_park();
+            sq_bound = s;
+            seq_point(s);
+            seq_unpark();
+        }
+        if (kv_pool_on && (size_t) s < kv_pool_pending_reset.size() && kv_pool_pending_reset[(size_t) s]) {
+            kv_pool_pending_reset[(size_t) s] = 0;
+            reset();
+        }
     }
     int64_t seq_pos(int s) const { return sqs.empty() || s == sq_bound ? pos : sqs[(size_t) s].pos; }
     const std::vector<int32_t>& seq_tokens(int s) const {
@@ -15222,6 +15625,8 @@ struct Model::Impl {
             err = "the state's tokens do not match its position";
             return 0;
         }
+        // (slot_save reads the KV rows straight from the pooled arrays: make sure the lease maps pos tokens)
+        if (kv_pool_on && !kv_pool_ensure(sq_bound, (uint64_t) pos, err)) return 0;
         for (size_t i = 0; i < pics.size(); ++i) {   // (the caller's marks: its state's pictures, in prompt order)
             const PicMark& k = pics[i];
             if (!slot_mark_ok(k.start, k.len, (uint64_t) pos) || (i > 0 && k.start <= pics[i - 1].start)) {
@@ -15376,6 +15781,8 @@ struct Model::Impl {
             err = "the conversation's position is not this prompt's";
             return false;
         }
+        // (the KV rows are written below straight into the pooled arrays: map the lease's chunks up to n_pos first)
+        if (kv_pool_on && !kv_pool_ensure(sq_bound, (uint64_t) n_pos, err)) return false;
         std::vector<int32_t> toks_in((size_t) n);
         std::memcpy(toks_in.data(), data + off, (size_t) n * 4);
         off += (size_t) n * 4;
@@ -15659,6 +16066,7 @@ struct Model::Impl {
     int vis_src = kVisNone;              // ... and who lent it
     bool vis_hold = false;               // keep it from one encode_image to the next, till vision_release
     std::function<void()> vis_note;      // after the room is taken and after it is given back (the VRAM lines)
+    std::function<void()> pool_note;     // when the KV pool's mapped bytes change (the VRAM lines)
     double vis_ms = 0;                   // the last lending's cost: taking the room and giving it back
     bool load_vision(std::string& err) {
         vg.layers = (int) pk.num("vision.num_hidden_layers", 0);
@@ -31767,6 +32175,8 @@ struct Model::Impl {
                 err = "token " + std::to_string(tk[t]) + " out of range";
                 return false;
             }
+        // (the pool grows after the input is checked: a refused run must not grow a lease or reclaim other slots)
+        if (kv_pool_on && !kv_pool_ensure(sq_bound, (uint64_t) (pos + n), err)) return false;
         FeedPlan own;
         if (whole == nullptr && part_plan_force != nullptr) {   // (a part server: the front's plan)
             own = *part_plan_force;
@@ -32879,6 +33289,8 @@ struct Model::Impl {
                 err = "token " + std::to_string(tk[t]) + " out of range";
                 return false;
             }
+        // (the pool grows after the input is checked: a refused window must not grow a lease or reclaim other slots)
+        if (kv_pool_on && !kv_pool_ensure(sq_bound, (uint64_t) (pos + T), err)) return false;
         const int64_t p0 = pos;
         const bool track_state = !tspec.active;
         slot_held = false;   // (the state grows now: what slot_save took is no longer the conversation)
@@ -36289,6 +36701,12 @@ struct Model::Impl {
                 return false;
             }
         }
+        // (the pool grows after the rows are checked: an invalid row must not index seq_pos nor grow a lease)
+        if (kv_pool_on)
+            for (int i = 0; i < n; ++i) {
+                const int64_t lp = lens[i] > 0 ? (int64_t) lens[i] : (int64_t) kWin + 1;
+                if (!kv_pool_ensure(sv[i], (uint64_t) (seq_pos(sv[i]) + lp), err)) return false;
+            }
         seq_park();   // (every conversation's host state in sqs while the rows run)
         mrows.clear();
         logits_all = false;
@@ -36842,6 +37260,7 @@ struct Model::Impl {
             mtp_exp = std::min(mtp_exp, d.experts);
             const size_t tn = groups[(size_t) d.grp].mem.size();
             const size_t tp_w = std::min(d.tp_w, d.weights - mtp_dense), tp_kv = tn > 1 ? d.caches / tn * (tn - 1) : 0;
+            const size_t pool_kv = kv_pool_mapped_bytes((size_t) di);   // (the pool's mapped VMM chunks on this card)
             // the vision tower: its room while a picture is read (its lender's part less by as much), else nothing -
             // or the room it keeps for the run (kVisResident)
             const bool vdev = img_tok >= 0 && vt.device() == d.id;
@@ -36854,7 +37273,7 @@ struct Model::Impl {
                           "VRAM dev=%d pci=%s integrated=%d total=%zu free=%zu weights=%zu kv=%zu kv_ram=0 act=%zu drafter=%zu window=0 "
                           "pool=%zu helper=%zu tail=0 borrow=0 vision=0 vision_own=%zu prompt=%zu tp=%zu tp_n=%zu slots=%lld ctx=%lld "
                           "layers=%d-%d",
-                          d.id, pci, d.integrated ? 1 : 0, tot, fr, d.weights - mtp_dense - tp_w, d.caches - tp_kv, d.scratch, mtp_dense + mtp_exp,
+                          d.id, pci, d.integrated ? 1 : 0, tot, fr, d.weights - mtp_dense - tp_w, (d.caches - tp_kv) + pool_kv, d.scratch, mtp_dense + mtp_exp,
                           d.experts - mtp_exp - v_pool, d.id == helper_id ? helper_bytes : 0, vis, d.prompt - v_prompt,
                           tp_w + tp_kv, tn, slots,
                           (long long) o.max_context, a, z);
@@ -37350,6 +37769,7 @@ bool Model::vision_release() {
     return p_->vision_release();
 }
 void Model::set_vision_note(std::function<void()> note) { p_->vis_note = std::move(note); }
+void Model::set_pool_note(std::function<void()> note) { p_->pool_note = std::move(note); }
 void Model::set_images(std::vector<Image> images) {
     std::sort(images.begin(), images.end(), [](const Image& a, const Image& b) { return a.start < b.start; });
     p_->imgs = std::move(images);
@@ -37395,6 +37815,8 @@ bool Model::has_drafter() const { return p_->g.n_mtp > 0; }
 const std::vector<int32_t>& Model::tokens() const { return p_->toks; }
 int Model::seq_count() const { return p_->seq_count(); }
 void Model::seq_bind(int s) { p_->seq_bind(s); }
+void Model::kv_pool_set_state(int seq, bool busy, bool prefill) { p_->kv_pool_set_state(seq, busy, prefill); }
+bool Model::kv_pool_take_preempted(int seq) { return p_->kv_pool_take_preempted(seq); }
 bool Model::ablate_loaded() const { return !p_->abl_on.empty(); }
 void Model::set_ablate(bool on) {
     if (!p_->abl_on.empty()) p_->abl_on[(size_t) (p_->sqs.empty() ? 0 : p_->sq_bound)] = on ? 1 : 0;
