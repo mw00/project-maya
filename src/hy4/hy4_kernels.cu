@@ -7568,4 +7568,30 @@ bool wait_pull_add(const unsigned* flag, unsigned v, const float* src, float* ds
 #include "hy4_rdna.inc"
 #endif
 
+namespace {
+constexpr int kAblateThreads = 256;
+
+__global__ void __launch_bounds__(kAblateThreads) project_out_kernel(float* __restrict__ y, const float* __restrict__ r,
+                                                                     float scale, int dim) {
+    __shared__ float red[kAblateThreads];
+    y += (size_t) blockIdx.x * (size_t) dim;
+    float d = 0.0f;
+    for (int e = (int) threadIdx.x; e < dim; e += kAblateThreads) d += r[e] * y[e];
+    red[threadIdx.x] = d;
+    __syncthreads();
+    for (int o = kAblateThreads / 2; o > 0; o >>= 1) {
+        if ((int) threadIdx.x < o) red[threadIdx.x] += red[threadIdx.x + o];
+        __syncthreads();
+    }
+    const float a = scale * red[0];
+    for (int e = (int) threadIdx.x; e < dim; e += kAblateThreads) y[e] -= a * r[e];
+}
+}  // namespace
+
+void project_out(float* y, const float* r, float scale, int dim, int T, cudaStream_t s) {
+    if (T <= 0 || dim <= 0 || y == nullptr || r == nullptr) return;
+    project_out_kernel<<<(unsigned) T, kAblateThreads, 0, s>>>(y, r, scale, dim);
+    check("project_out");
+}
+
 }  // namespace hy4::k

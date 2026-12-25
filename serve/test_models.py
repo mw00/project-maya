@@ -701,7 +701,7 @@ class Settings(unittest.TestCase):
                                               "reserve_gb": 0.5, "prefill_chunk": 256, "kv": "auto", "parallel": 1})
         self.assertEqual(M.choices(cfg), {"draft": ["none"], "images": False,
                                           "kv": ["auto", "q8", "nvfp4", "rq4"],
-                                          "ablate": {"available": False, "why": "not available for this model"}})
+                                          "ablate": {"available": False, "why": "no refusal direction file for this model (its repo ships none yet)"}})
         self.assertEqual(M.quant_label(cfg, Path("maya-hy4-flash-maya-xs.json")), "Maya-XS")
         before = list(cfg["args"])
         self.assertEqual(M.apply(cfg, {})["args"], before)                      # (a save that changes nothing)
@@ -769,7 +769,7 @@ class Settings(unittest.TestCase):
                                 ("images", True, "this pack has no vision tower"), ("kv_cache", "fp8", "NVFP4 or RQ4"),
                                 ("kv_streaming", True, "KV streaming: .* by itself"),
                                 ("kv_resident", 8192, "KV streaming: .* by itself"),
-                                ("ablate", True, "Refusal ablation: not available for this model")):
+                                ("ablate", True, "Refusal ablation: no refusal direction")):
             with self.assertRaisesRegex(ValueError, why):
                 M.apply(cfg, {key: value})
         for key in ("mmap", "reserve_mib", "expert_cache", "dspark_conf", "cache_gb"):
@@ -2068,6 +2068,24 @@ class Ablate(unittest.TestCase):
         f = self.d / "NemoChonk-Nano-95B-A7B-Preview-refusal-direction.gguf"
         f.write_bytes(b"GGUF")
         cfg["ablate"] = {"file": str(f), "model": "NemoChonk-Nano-95B-A7B-Preview", "fitted_on": "Maya-L"}
+        self.assertTrue(M.choices(cfg)["ablate"]["available"])
+        cfg["args"] = M.ablate_args(cfg, list(cfg["args"]))
+        self.assertEqual(M.flag(cfg["args"], "--ablate"), str(f))
+        self.assertEqual(M.flag(cfg["args"], "--ablate-default"), "off")
+        on = M.apply(cfg, {"ablate": True})
+        self.assertTrue(on["ablate"]["default"])
+        self.assertTrue(M.settings_of(on)["ablate"])
+        self.assertEqual(M.flag(on["args"], "--ablate-default"), "off")
+        self.assertFalse(M.settings_of(M.apply(on, {"ablate": False}))["ablate"])
+
+    def test_hy4_ablate(self):
+        cfg = M.read(hy4_cfg(self.d))
+        self.assertIn("hy4", M.ABLATE_FAMILIES)
+        self.assertFalse(M.choices(cfg)["ablate"]["available"])
+        self.assertIn("no refusal direction", M.choices(cfg)["ablate"]["why"])
+        f = self.d / "Hy4.1-Flash-refusal-direction.gguf"
+        f.write_bytes(b"GGUF")
+        cfg["ablate"] = {"file": str(f), "model": "Hy4.1-Flash", "fitted_on": "Maya-XS"}
         self.assertTrue(M.choices(cfg)["ablate"]["available"])
         cfg["args"] = M.ablate_args(cfg, list(cfg["args"]))
         self.assertEqual(M.flag(cfg["args"], "--ablate"), str(f))

@@ -87,6 +87,10 @@ struct Options {
     bool trial = false;           // a drafting trial's load (--drafting auto / on, hy4_main.cpp): the plan, the weights
                                   // and the caches as a start with this drafter has them - no warm-up, no measuring,
                                   // no 4-bit copies, no GPU fetch, nothing written (memory files, profile, room report)
+    std::string ablate;           // --ablate FILE: control-vector GGUF (direction.N F32 [n_embd]) projected out of writes
+    int ablate_layer = 0;         // --ablate-layer N (1-based; 0: the file's sole direction.N)
+    float ablate_scale = 0.0f;    // --ablate-scale F (0: the file's maya.ablate.scale, else 1)
+    bool ablate_default = true;   // --ablate-default on|off (server passes off and switches per request via GEN ablate=0|1)
     bool verbose = false;
 };
 
@@ -196,6 +200,13 @@ public:
     /// The engine and the model a slot is for: the version, the geometry, the rows' format, the MTP block, the pack's
     /// files and sizes (a slot of another is refused)
     std::string slot_identity() const;
+    /// Slot identity for an explicit ablated flag (slots saved under ablate=0 and ablate=1 never match each other).
+    std::string slot_identity_for(bool ablated) const;
+    /// Refusal ablation per conversation (Options::ablate): ablate_loaded() whether a direction is loaded;
+    /// set_ablate(on) switches the bound conversation's passes; ablating() returns the bound conversation's setting.
+    bool ablate_loaded() const;
+    void set_ablate(bool on);
+    bool ablating() const;
     /// A slot's bytes for n positions keeping `keep` ring rows
     uint64_t slot_bytes(int64_t n, int64_t keep) const;
     /// The ring's rows (a slot keeps at most this many)

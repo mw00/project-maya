@@ -519,6 +519,7 @@ bool parse_gen(const std::string& line, Req& r) {
         else if (k == "think_budget") r.think_budget = std::atoll(v.c_str());
         else if (k == "think_end") r.think_end = std::atoi(v.c_str());
         else if (k == "spec") r.spec = std::atoi(v.c_str()) != 0;
+        else if (k == "ablate") r.ablate = std::atoi(v.c_str()) != 0;
         else if (k == "rid") r.rid = std::atoi(v.c_str());   // (PR2) --parallel: every request's line carries its id
         else if (k == "dspark_conf" || k == "spec_min_p") r.conf = std::strtof(v.c_str(), nullptr);
         // (keys this engine does not use are taken and ignored)
@@ -948,6 +949,7 @@ struct Slots {
         int64_t keep = 0;                            // (its rings' rows: positions [n - keep, n))
         std::shared_ptr<std::vector<uint8_t>> data;  // (RAM; null: the file)
         std::vector<Held> pics;
+        bool ablated = false;
     };
     static constexpr uint64_t kMeta = 0x3154454d34594855ull;   // "UHY4MET1"
     hy4::Model& m;
@@ -959,7 +961,7 @@ struct Slots {
     std::string dir;
     std::vector<Slot> list;
     uint64_t clock = 0, seq = 0;
-    std::string id;   // (the model's slot identity, once)
+    std::string id_plain, id_abl;   // (the model's slot identities: plain and ablated)
 
     explicit Slots(hy4::Model& model) : m(model) {}
 
@@ -1004,11 +1006,12 @@ struct Slots {
 
     // the .meta beside a .bin: what choosing a slot needs (its tokens, its rings' rows, its pictures) without its rows
     bool meta_write(const std::string& path, const Slot& s) const {
+        const std::string& sid = s.ablated ? id_abl : id_plain;
         std::vector<uint8_t> b;
         auto put = [&](uint64_t v) { b.insert(b.end(), (uint8_t*) &v, (uint8_t*) &v + 8); };
         put(kMeta);
-        put(id.size());
-        b.insert(b.end(), id.begin(), id.end());
+        put(sid.size());
+        b.insert(b.end(), sid.begin(), sid.end());
         put(s.bytes);
         put(s.tokens.size());
         b.insert(b.end(), (const uint8_t*) s.tokens.data(), (const uint8_t*) (s.tokens.data() + s.tokens.size()));
@@ -1040,9 +1043,11 @@ struct Slots {
             return true;
         };
         uint64_t magic = 0, idn = 0, nt = 0, kp = 0, np = 0;
-        if (!get(magic) || magic != kMeta || !get(idn) || off + idn > b.size() ||
-            std::string((const char*) b.data() + off, (size_t) idn) != id)
-            return false;
+        if (!get(magic) || magic != kMeta || !get(idn) || off + idn > b.size()) return false;
+        const std::string sid((const char*) b.data() + off, (size_t) idn);
+        if (sid == id_plain) s.ablated = false;
+        else if (!id_abl.empty() && sid == id_abl) s.ablated = true;
+        else return false;
         off += (size_t) idn;
         if (!get(s.bytes) || !get(nt) || nt == 0 || (int64_t) nt > m.max_ctx() || off + 4 * nt > b.size()) return false;
         s.tokens.assign((size_t) nt, 0);
@@ -1126,7 +1131,8 @@ struct Slots {
             note("the folder " + dir + " cannot be made: conversations are not kept");
             return;
         }
-        id = m.slot_identity();
+        id_plain = m.slot_identity_for(false);
+        id_abl = m.ablate_loaded() ? m.slot_identity_for(true) : std::string();
         struct Found {
             std::filesystem::file_time_type t;
             Slot s;
@@ -1201,8 +1207,9 @@ struct Slots {
         uint64_t idn = 0, kp = 0;
         std::memcpy(&idn, buf->data() + 8, 8);
         std::memcpy(&kp, buf->data() + 16 + idn + 8, 8);
+        const bool cur_abl = m.ablating();
         for (size_t i = list.size(); i-- > 0;)   // (the older states this one continues: superseded)
-            if (list[i].tokens.size() <= state.size() &&
+            if (list[i].ablated == cur_abl && list[i].tokens.size() <= state.size() &&
                 std::equal(list[i].tokens.begin(), list[i].tokens.end(), state.begin()))
                 drop(i);
         Slot s;
@@ -1211,6 +1218,7 @@ struct Slots {
         s.used = ++clock;
         s.keep = (int64_t) kp;
         s.data = buf;
+        s.ablated = cur_abl;
         for (const Held& h : held)
             if (h.start < (long long) state.size()) s.pics.push_back(h);
         list.push_back(std::move(s));
@@ -1233,14 +1241,15 @@ struct Slots {
     // the kept conversation this prompt continues the furthest - past `floor` (what the caches' own conversation gives
     // it) - into the caches: its usable length (state and held then its own; 0: none taken, the caches as they were;
     // lost: a load that failed and left the caches empty)
-    size_t take(const std::vector<int>& ids, const std::vector<Held>& want, size_t floor, std::vector<int>& state,
-                std::vector<Held>& held, bool& dirty, bool& lost) {
+    size_t take(const std::vector<int>& ids, const std::vector<Held>& want, bool want_abl, size_t floor,
+                std::vector<int>& state, std::vector<Held>& held, bool& dirty, bool& lost) {
         lost = false;
         if (!on || ids.size() < 2) return 0;
         const int64_t back = 511;   // (the window a forward reads before it: Model::resumable's)
         size_t best = list.size(), len = floor;
         for (size_t i = 0; i < list.size(); ++i) {
             const Slot& s = list[i];
+            if (s.ablated != want_abl) continue;
             const size_t n = s.tokens.size(), lim = std::min(n, ids.size() - 1);
             size_t c = 0;
             while (c < lim && s.tokens[c] == ids[c]) ++c;
@@ -1379,6 +1388,7 @@ struct ConvState {
     std::vector<int>   state;                 // :1273 the tokens in the caches, positions 0 ..
     std::vector<Held>  held;                  // :1275 the pictures in the caches
     bool               dirty = false;        // :1274 caches' conversation changed since put/take
+    bool               ablated = false;      // whether `state` in the caches was computed with ablation on
     Req                r;                     // :1302 this request
     std::vector<Pic>   pics;                  // :1308 this request's pictures
     std::string        err;                   // :1286 cross-stage scratch error string (per slot at N>1)
@@ -1450,7 +1460,7 @@ static void begin_decode(ConvState& cs, hy4::Model& m, std::vector<float>& lg,
 // Returns true to go on to decode, false when the request was finished early (ERR/cancel).
 enum PrefillStep { PF_OK = 1, PF_EARLY = 0 };
 static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
-                         std::vector<float>& lg, std::string& err) {
+                         std::vector<float>& lg, std::string& err, bool abl_default = false) {
     // aliases: bind every ConvState field to its original local name (body stays verbatim)
     std::vector<int>&  state  = cs.state;
     std::vector<Held>& held   = cs.held;
@@ -1463,23 +1473,28 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
     bool&              ok     = cs.ok;
     bool&              cancel = cs.cancel;
         t0 = now() * 1e3;
+        const bool want_abl = m.ablate_loaded() && (r.ablate >= 0 ? r.ablate != 0 : abl_default);
+        const bool abl_changed = m.ablate_loaded() && !state.empty() && want_abl != cs.ablated;
         // the state's shared start (the prompt's last token is always read again: its logits are the first token's)
         from = 0;
-        while (from < state.size() && from + 1 < r.ids.size() && state[from] == r.ids[from]) ++from;
-        // (a picture before `from` in either the state or the request must be in both, at the same place)
-        for (const Held& q : held)
-            if (q.start < (long long) from &&
-                std::none_of(pics.begin(), pics.end(), [&](const Pic& x) { return x.start == q.start && x.hash == q.hash; }))
-                from = (size_t) q.start;
-        for (const Pic& x : pics)
-            if (x.start < (long long) from &&
-                std::none_of(held.begin(), held.end(), [&](const Held& q) { return x.start == q.start && x.hash == q.hash; }))
-                from = (size_t) x.start;
+        if (!abl_changed) {
+            while (from < state.size() && from + 1 < r.ids.size() && state[from] == r.ids[from]) ++from;
+            // (a picture before `from` in either the state or the request must be in both, at the same place)
+            for (const Held& q : held)
+                if (q.start < (long long) from &&
+                    std::none_of(pics.begin(), pics.end(), [&](const Pic& x) { return x.start == q.start && x.hash == q.hash; }))
+                    from = (size_t) q.start;
+            for (const Pic& x : pics)
+                if (x.start < (long long) from &&
+                    std::none_of(held.begin(), held.end(), [&](const Held& q) { return x.start == q.start && x.hash == q.hash; }))
+                    from = (size_t) x.start;
+        }
         // (MAYA_HY4_SLOT_KEEP: a prompt that does not continue the caches' conversation sets it aside - before a restore
         //  point changes the rings -, and the kept one it continues the furthest - further than the caches' own or the
         //  restore point - is taken back: only its new tokens are read)
-        const bool slot_switch = slots.on && !(!state.empty() && from == state.size() && state.size() < r.ids.size());
+        const bool slot_switch = slots.on && (abl_changed || !(!state.empty() && from == state.size() && state.size() < r.ids.size()));
         if (slot_switch) slots.put(state, held, dirty);
+        m.set_ablate(want_abl);
         if (from > 0 && !m.resumable((int64_t) from)) {   // (the windows before it gone: a restore point, else from 0)
             const size_t shared = from;
             const int64_t at = m.restore(r.ids.data(), (int64_t) from, err);
@@ -1495,10 +1510,11 @@ static bool prefill_step(ConvState& cs, hy4::Model& m, Slots& slots, Lines& in,
             std::vector<Held> want;
             for (const Pic& x : pics) want.push_back({x.start, x.hash});
             bool lost = false;
-            const size_t back = slots.take(r.ids, want, from, state, held, dirty, lost);
+            const size_t back = slots.take(r.ids, want, want_abl, from, state, held, dirty, lost);
             if (back > 0) from = back;
             else if (lost) from = 0;
         }
+        cs.ablated = want_abl;
         state.resize(from);
         held.clear();
         {
@@ -1928,6 +1944,8 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
     // (#1026: a start that came out short of its VRAM reserve - the server starts the engine once more, which keeps
     //  what this one measured free beside it)
     if (const int short_mib = m.late_check(true); short_mib > 0) std::printf("INFO reserve_short=%d\n", short_mib);
+    const bool abl_default = m.ablating();
+    if (m.ablate_loaded()) std::printf("INFO ablate=1 ablate_default=%d\n", abl_default ? 1 : 0);
     Slots slots(m);
     slots.start(pack);   // (MAYA_HY4_SLOT_KEEP: off unless set - its notes before READY)
     std::printf("READY %lld stop\n", (long long) m.max_ctx());
@@ -1981,7 +1999,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             continue;
         }
         // (PR2) prompt path, then decode -- same single loop as mainline v1.2.30
-        if (!prefill_step(cs, m, slots, in, lg, err)) continue;
+        if (!prefill_step(cs, m, slots, in, lg, err, abl_default)) continue;
         // (PR2-2b) begin_decode was the old decode_round entry; N=1 calls it once here (same order/values).
         begin_decode(cs, m, lg, counter, n_draft, floor0, n_more, sure, need, la);
         decode_round(cs, m, in, lg, err, counter, eos, n_draft, floor0, n_more, sure, need, la, -1);   // rounds<0 = run to end
@@ -2016,6 +2034,8 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
                 break;
             }
     if (const int short_mib = m.late_check(true); short_mib > 0) std::printf("INFO reserve_short=%d\n", short_mib);
+    const bool abl_default = m.ablating();
+    if (m.ablate_loaded()) std::printf("INFO ablate=1 ablate_default=%d\n", abl_default ? 1 : 0);
     std::printf("INFO parallel=%d\n", N);
     if (std::getenv("MAYA_HY4_SLOT_KEEP"))   // (Slots::start is not run for N>1: the kept conversations are off)
         std::printf("NOTE MAYA_HY4_SLOT_KEEP: off with --parallel N (each conversation holds its own state)\n");
@@ -2137,7 +2157,7 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
             }
             if (!done && !s.begun) {
                 // prefill path: prefix KEEP is off for N>1, so slots.on is false (no put/take).
-                if (!prefill_step(s.cs, m, slots, in, s.lg, s.cs.err)) done = true;   // PF_EARLY: ERR/DONE already printed
+                if (!prefill_step(s.cs, m, slots, in, s.lg, s.cs.err, abl_default)) done = true;   // PF_EARLY: ERR/DONE already printed
                 else {
                     begin_decode(s.cs, m, s.lg, counter, n_draft, floor0, n_more, sure, need, la);
                     s.begun = true;
@@ -2906,6 +2926,41 @@ int main(int argc, char** argv) {
             }
             o.kv = v == "auto" ? -1 : v == "q8" ? 1 : v == "nvfp4" ? 2 : v == "rq4" ? 3 : 0;
         }
+        else if (a == "--ablate") {
+            o.ablate = next();
+            if (o.ablate.empty()) {
+                std::fprintf(stderr, "--ablate needs a file (a control vector GGUF)\n");
+                return 2;
+            }
+        }
+        else if (a == "--ablate-layer") {
+            const std::string v = next();
+            char* end = nullptr;
+            const long long x = std::strtoll(v.c_str(), &end, 10);
+            if (v.empty() || end != v.c_str() + v.size() || x < 1 || x > 4096) {
+                std::fprintf(stderr, "--ablate-layer: an integer from 1 to 4096\n");
+                return 2;
+            }
+            o.ablate_layer = (int) x;
+        }
+        else if (a == "--ablate-scale") {
+            const std::string v = next();
+            char* end = nullptr;
+            const double x = std::strtod(v.c_str(), &end);
+            if (v.empty() || end != v.c_str() + v.size() || !std::isfinite(x) || !(x >= 1e-6) || x > 1e6) {
+                std::fprintf(stderr, "--ablate-scale: a positive finite number\n");
+                return 2;
+            }
+            o.ablate_scale = (float) x;
+        }
+        else if (a == "--ablate-default") {
+            const std::string v = next();
+            if (v != "on" && v != "off" && v != "1" && v != "0") {
+                std::fprintf(stderr, "--ablate-default: on or off\n");
+                return 2;
+            }
+            o.ablate_default = v == "on" || v == "1";
+        }
         else if (a == "--encode-image") enc_rgb = next();
         else if (a == "--size") enc_size = next();
         else if (a == "--dump-image") enc_out = next();
@@ -2914,6 +2969,11 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "unknown argument %s\n", a.c_str());
             return 2;
         }
+    }
+    if (o.ablate.empty() && (o.ablate_layer != 0 || o.ablate_scale != 0.0f)) {
+        std::fprintf(stderr, "%s without --ablate FILE: nothing to project out\n",
+                     o.ablate_layer != 0 ? "--ablate-layer" : "--ablate-scale");
+        return 2;
     }
     if (o.pack.empty()) {
         std::fprintf(stderr, "usage: maya-hy4 --pack <model>/maya-hy4 (--ids @file [--gen N] | --kld ref.kld)\n");
@@ -2939,7 +2999,8 @@ int main(int argc, char** argv) {
     {
         static const char* drop1[] = {"--mtp", "--dfly2", "--serve", "--room-report", "--top", "-v", "--verbose"};
         static const char* drop2[] = {"--drafting", "--draft-trial", "--ids", "--gen", "--kld", "--kld-topk", "--chunks",
-                                      "--trace", "--images", "--kld-save", "--profile-out"};
+                                      "--trace", "--images", "--kld-save", "--profile-out",
+                                      "--ablate", "--ablate-layer", "--ablate-scale", "--ablate-default"};
         for (int i = 1; i < argc; ++i) {
             const std::string x = argv[i];
             if (std::find(std::begin(drop2), std::end(drop2), x) != std::end(drop2)) {
