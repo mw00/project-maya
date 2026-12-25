@@ -233,6 +233,26 @@ out.useSet = useIn.slice();
 md.MS.data = {gpus: [{index: 0, name: "NVIDIA GeForce RTX 3090", vram_gb: 24}]};
 out.old = md.gpusFor(m("cuda")).map((g) => g.name);
 out.oldOther = md.otherGpus(m("cuda")).length;
+// two configs of one pack are engine plans of one model even when one's quant label fell back to its file name
+// (hand-made Qwen4 Intel config beside its CUDA one): the GPUs row offers both engine plans
+const q4set = {context: 32768, gpus: [0], env: {}, images: false, parallel: 1, kv: "q8", draft: "auto",
+               reserve_gb: null, prefill_chunk: null, cpu_threads: null, ablate: false};
+const q4c = {family: "qwen4moe", model: "qwen4-35b-a3b", quant: "qwen4", file: "maya-qwen4.json", ok: true,
+             pack: "P", settings: q4set, command: {args: ["--backend", "cuda"]}};
+const q4i = {...q4c, quant: "qwen4-intel", file: "maya-qwen4-intel.json", pack: "P",
+             command: {args: ["--backend", "sycl"]}};
+md.MS.data = {gpus: [{index: 0, name: "NVIDIA GeForce RTX 3090", vram_gb: 24}], models: [q4c, q4i]};
+const qm = {...q4c, backend: "cuda", choices: {draft: ["auto", "none"], images: false, kv: ["q8", "f16"]},
+            context_range: {min: 4096, max: 262144, tested: 32768}};
+const planChips = [];
+const walkP = (v) => {
+  if (!v || typeof v !== "object") return;
+  if (Array.isArray(v)) { v.forEach(walkP); return; }
+  if (v.props && v.props.class === "mdl-gpu" && v.props.role === "checkbox") planChips.push(v.props.title || "chip");
+  if (v.props) { walkP(v.props.children); walkP(v.props.below); }
+};
+walkP(md.fieldsOf(qm, qm.settings).flatMap((t) => t.rows));
+out.q4plans = planChips.length;
 console.log(JSON.stringify(out));
 """
 
@@ -265,3 +285,4 @@ class PerBackendGpus(unittest.TestCase):
         self.assertEqual(got["useSet"], [{"ph": "auto", "val": "10"}])
         self.assertEqual(got["old"], ["NVIDIA GeForce RTX 3090"])
         self.assertEqual(got["oldOther"], 0)
+        self.assertEqual(got["q4plans"], 2)                          # (both engine plans of one pack on one card row)

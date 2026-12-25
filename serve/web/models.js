@@ -102,6 +102,10 @@ const setUpOn = (w) => {
   return d && !Number.isNaN(d.getTime()) ? `set up ${d.toLocaleDateString([], {month: "short", day: "numeric"})}` : null;
 };
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+// one model card per model: family + model name, and the model files (pack) when the server names them - two configs
+// of the same pack are two engine plans of one model, even when a hand-made config's quant label fell back to its
+// file name (e.g. maya-qwen4-intel.json beside maya-qwen4.json)
+export const modelKey = (m) => [m.family, m.model, m.pack || m.quant].join("|");
 // a GPU as the Monitor names it: "RTX 5060 Ti", not "NVIDIA GeForce RTX 5060 Ti"
 const shortGpu = (n) => (n || "").replace(/^NVIDIA /, "").replace(/^GeForce /, "").replace(/^AMD /, "").replace(/^Radeon /, "");
 // DeepSeek's --tp choices: 1, 2, the calibration's 4, 8 and 16 up to the GPUs picked, all of them as one group, and the
@@ -459,9 +463,12 @@ function rawFieldsOf(m, d) {
         <span class="mdl-gpu__box">${on ? html`<${Icon} name="check" sm/>` : null}</span>
         <span><b>GPU ${g.index}</b><span>${[shortGpu(g.name), g.vram_gb ? `${fmt(g.vram_gb)} GB` : null].filter(Boolean).join(" \u00b7 ") || "on this PC"}</span></span></button>`;
     })}${otherGpus(m).map(offGpu)}</div>${gpuUseBlock()}`}/>`;
-  // One model, more than one engine build (e.g. a config per backend): the GPUs row is the engine chooser - each
-  // offered GPU/engine plan is a checkbox; a plan whose engine is not built (config ok=false) can't be picked.
-  const _grp = (MS.data.models || []).filter((x) => x.family === m.family && x.model === m.model && x.quant === m.quant);
+  // One model, more than one engine build: the GPUs row is the engine chooser - each offered GPU/engine plan is a
+  // checkbox; a plan whose engine is not built (config ok=false) can't be picked.  The same family + model name on
+  // the same model files (pack) counts as one model even when a config's quant label falls back to its file name
+  // (e.g. a hand-made Qwen4 Intel config beside its CUDA one).
+  const _grp = (MS.data.models || []).filter((x) => x.family === m.family && x.model === m.model &&
+    (x.quant === m.quant || (m.pack && x.pack === m.pack)));
   if (_grp.length > 1) {
     const _engName = (v) => { const b = backendOf(v); return b === "SYCL" ? "Intel Arc (SYCL)" : b === "CUDA" ? "NVIDIA (CUDA)" : b === "HIP" ? "AMD (HIP)" : b; };
     gpus = html`<${Row} k="gpus" label="GPUs" flag="gpu" changed=${false}
@@ -470,7 +477,7 @@ function rawFieldsOf(m, d) {
         const on = v.file === m.file;
         return html`<button type="button" role="checkbox" aria-checked=${String(on)} class="mdl-gpu" disabled=${!v.ok}
           title=${v.ok ? v.file : (v.missing || "engine not available")}
-          onClick=${() => { if (on || !v.ok) return; MS.pick = {...(MS.pick || {}), [[m.family, m.model, m.quant].join("|")]: v.file}; MS.sheet = {...MS.sheet, file: v.file}; MS.draft = JSON.parse(JSON.stringify(v.settings)); MS.preview = v.command; MS.check = ""; emit(); }}>
+          onClick=${() => { if (on || !v.ok) return; MS.pick = {...(MS.pick || {}), [modelKey(m)]: v.file}; MS.sheet = {...MS.sheet, file: v.file}; MS.draft = JSON.parse(JSON.stringify(v.settings)); MS.preview = v.command; MS.check = ""; emit(); }}>
           <span class="mdl-gpu__box">${on ? html`<${Icon} name="check" sm/>` : null}</span>
           <span><b>${_engName(v)}</b><span>${(v.settings.gpus || []).map((x) => `GPU ${x}`).join(", ") || "CPU"}${v.running ? " \u00b7 running" : ""}${!v.ok ? " \u00b7 not available" : ""}</span></span></button>`;
       })}</div>${gpuUseBlock()}`}/>`;
@@ -1454,7 +1461,7 @@ function Leftovers({L}) {
 function groupModels(list) {
   const by = new Map();
   for (const m of list) {
-    const k = [m.family, m.model, m.quant].join("|");
+    const k = modelKey(m);
     if (!by.has(k)) by.set(k, []);
     by.get(k).push(m);
   }
@@ -1464,7 +1471,7 @@ function groupModels(list) {
 // One card per model + quant, even when it has a config per engine (e.g. NemoChonk on CUDA or on Intel Arc SYCL): the
 // card's Engine picker chooses the config the card's actions (Switch, Engine settings, ...) target; running wins by default.
 function ModelCard({ms}) {
-  const key = [ms[0].family, ms[0].model, ms[0].quant].join("|");
+  const key = modelKey(ms[0]);
   const running = ms.find((x) => x.running);
   const chosen = (MS.pick && MS.pick[key]) || (running && running.file) ||
     (ms.slice().sort((a, b) => (b.used || 0) - (a.used || 0))[0] || ms[0]).file;

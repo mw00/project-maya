@@ -1738,6 +1738,9 @@ def describe(path: Path, running: str | None) -> dict:
             "quant": quant_label(cfg, path), "backend": cfg.get("backend") or "cuda", "written": inst.get("written"),
             "used": used, "running": running is not None and str(path.resolve()) == str(Path(running).resolve()),
             "port": cfg.get("port"), "script": script, "folder": str(pack.parent) if pack else None,
+            # (the model files a config runs: two configs of the same pack are engine plans of one model - the Models
+            #  page groups them under one card whatever their quant label says)
+            "pack": str(pack) if pack else None,
             "size": folder_size(pack, cfg), "ok": why is None, "missing": why,
             "settings": cur, "setup": setup, "choices": choices(cfg), "command": command(cfg),
             # (the universal Engine settings page: the rows this engine supports and the ones it does not yet, with why)
