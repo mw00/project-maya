@@ -3,7 +3,7 @@
 // greeting: the model that answers it and ideas to start from.
 import {Component, html, useEffect, useLayoutEffect, useRef, useState} from "./preact.js";
 import {SPRITE, coarse, ctxfmt, esc, fmt, isPhone, modelName, timeStr, tokfmt} from "./lib.js";
-import {LEVELS, P, PRESET_NAMES, S, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles} from "./state.js";
+import {LEVELS, P, PRESET_NAMES, S, busyFor, copyText, emit, presetOf, savePrefs, thinkPill, thinkTitles} from "./state.js";
 import {mcpOn} from "./server.js";
 import {addFiles, cancelEdit, chatView, ctxMeter, editMessage, focusInput, levelLeftAtDefault, newChat, painters,
         regenerate, removeAttachment, scrollDown, send, setThinking, stopAnswer, thinkingOf, updateCtxMeter} from "./chats.js";
@@ -12,6 +12,23 @@ import {ChatMenuItems, openSettings, setSide, showView, status, usd} from "./sid
 import {MS, loadModels} from "./models.js";
 import {CODING_IDEAS, THREE_SCENE_PROMPT} from "./turbo-core.js";
 import {Gauge, Icon, Menu, MenuItem, MenuSep, ModelLogo, useDismiss} from "./ui.js";
+import {CM, canQueue, configId, loadChatModels, residentTarget, targetError, targetHealth, targetModel} from "./chat-target.js";
+import {chatBlocked, chatRequestStatus, chooseChatModel, reloadBlocks} from "./chats.js";
+
+export function ChatModelSelect() {
+  if (!canQueue()) return null;
+  const bad = targetError();
+  const label = (m) => m.shown || m.model || configId(m);
+  const duplicate = (m) => CM.data.models.some((other) => other !== m && label(other) === label(m) && other.quant === m.quant);
+  return html`<select class="model-btn chat-model-select" aria-label="Model for this chat" aria-invalid=${!!bad} value=${targetModel()}
+    title=${bad || "Queues this chat on the server when you send. Does not load a model now."}
+    onFocus=${loadChatModels}
+    onChange=${(e) => chooseChatModel(e.target.value)}>
+    ${bad ? html`<option value=${targetModel()}>${targetModel()} — unavailable</option>` : null}
+    ${CM.data.models.map((m) => html`<option value=${configId(m)} disabled=${!m.ok}>
+      ${label(m)}${m.quant ? ` · ${m.quant}` : ""}${duplicate(m) ? ` · ${configId(m)}` : ""}${!m.ok ? ` — ${m.missing || "unavailable"}` : ""}</option>`)}
+  </select>`;
+}
 
 // ------------------------------------------------------------------ the header
 function MeterRing({c}) {
@@ -48,24 +65,32 @@ function ModelMenu({open, close, anchor}) {
 
 // (empty: a new chat - its model card says which model answers, so no model button or context meter up here)
 function Header({empty}) {
+  useEffect(() => {
+    loadChatModels();
+    window.addEventListener("maya:models", loadChatModels);
+    return () => window.removeEventListener("maya:models", loadChatModels);
+  }, []);
   const [model, setModel] = useState(false), [opts, setOpts] = useState(false);
   const mBtn = useRef(null), oBtn = useRef(null);
-  const name = modelName(S.health.model, true);   // (the short form here: "Qwen-3.8-Flash-Next"; the menu's line below it has the full one)
+  const name = canQueue() ? "Running model settings" : modelName(S.health.model, true);
   if (isPhone()) {
     return html`<header class="chat-head chat-head--float">
       <button type="button" class="glass-btn" aria-label="Chats" onClick=${() => { S.drawer = true; emit(); }}><${Icon} name="menu"/></button>
-      ${empty ? html`<span></span>` : html`<button type="button" ref=${mBtn} class="model-btn model-btn--phone" aria-haspopup="menu" aria-expanded=${String(model)}
+      ${canQueue() ? html`<${ChatModelSelect}/>` : empty ? html`<span></span>` : html`<button type="button" ref=${mBtn} class="model-btn model-btn--phone" aria-haspopup="menu" aria-expanded=${String(model)}
         onClick=${() => setModel(!model)}>${name}<${Icon} name="chevron" sm/></button>`}
+      ${canQueue() ? html`<button type="button" ref=${mBtn} class="glass-btn" aria-label="Running model settings" title="Running model settings"
+        aria-haspopup="menu" aria-expanded=${String(model)} onClick=${() => setModel(!model)}><${Icon} name="settings"/></button>` : null}
       <button type="button" class="glass-btn" aria-label="New chat" onClick=${newChat}><${Icon} name="new-chat"/></button>
-      ${empty ? null : html`<${ModelMenu} open=${model} close=${() => setModel(false)} anchor=${mBtn}/>`}
+      ${empty && !canQueue() ? null : html`<${ModelMenu} open=${model} close=${() => setModel(false)} anchor=${mBtn}/>`}
     </header>`;
   }
   return html`<header class="chat-head">
     <div class="chat-head__left">
+      <${ChatModelSelect}/>
       ${S.sideOpen ? null : html`
         <button type="button" class="icon-btn" aria-label="Open the sidebar" title="Open the sidebar" onClick=${() => setSide(true)}><${Icon} name="panel-left"/></button>
         <button type="button" class="icon-btn" aria-label="New chat" title="New chat" onClick=${newChat}><${Icon} name="new-chat"/></button>`}
-      ${empty ? null : html`<span class="anchor">
+      ${empty && !canQueue() ? null : html`<span class="anchor">
         <button type="button" ref=${mBtn} class=${`model-btn${model ? " is-open" : ""}`} aria-haspopup="menu" aria-expanded=${String(model)}
           title=${S.health.model} onClick=${() => setModel(!model)}>${name}<${Icon} name="chevron" sm/></button>
         <${ModelMenu} open=${model} close=${() => setModel(false)} anchor=${mBtn}/>
@@ -196,9 +221,9 @@ class Answer extends Component {
   }
   update({m, last}, force) {
     if (!this.base) return;
-    const streaming = !!S.busy && S.busy.msg === m;
+    const streaming = busyFor()?.msg === m;
     const sig = [m.text.length, (m.reasoning || "").length, (m.tools || []).map((t) => `${t.state}${t.open ? 1 : 0}${t.result != null ? 1 : 0}`).join(),
-                 m.error, m.meta, m.stopped, streaming, last, !!S.busy, P.show].join("|");
+                 m.error, m.meta, m.stopped, streaming, last, chatBlocked(), P.show].join("|");
     if (!force && sig === this.sig) return;
     this.sig = sig;
     const det = this.det;
@@ -242,11 +267,12 @@ class Answer extends Component {
       this.pop.replaceChildren(...lines.map((t) => { const d = document.createElement("div"); d.textContent = t; return d; }));
     }
     acts.querySelector("[data-a=copy]").hidden = streaming || !m.text;
-    acts.querySelector("[data-a=regen]").hidden = streaming || !!S.busy || !last;   // the last answer only, when nothing runs
+    acts.querySelector("[data-a=regen]").hidden = streaming || chatBlocked() || !last;
     acts.hidden = streaming;
   }
   render() {
     return html`<article class="answer" data-id=${this.props.m.id}>
+      ${this.props.m.model ? html`<div class="muted">${this.props.m.model}</div>` : null}
       <details class="think" hidden ref=${(e) => { this.det = e; }} onToggle=${this.onToggle}>
         <summary><span class="think__title"></span><${Icon} name="chevron" sm cls="chev"/></summary>
         <div class="think__body"></div></details>
@@ -280,7 +306,7 @@ function Thread() {
   };
   return html`<div class="thread" onClick=${click}>
     ${ms.map((m, i) => m.role === "user" ? html`<${UserMsg} key=${m.id} m=${m} i=${i}/>`
-                                          : html`<${Answer} key=${m.id} m=${m} last=${i === ms.length - 1} busy=${!!S.busy}/>`)}
+                                          : html`<${Answer} key=${m.id} m=${m} last=${i === ms.length - 1} busy=${chatBlocked()}/>`)}
   </div>`;
 }
 
@@ -352,8 +378,8 @@ function Composer({center}) {
   const [tall, setTall] = useState(false), [plus, setPlus] = useState(false), [think, setThink] = useState(false);
   const compactW = useRef(0);
   const text = S.draft;
-  const mine = S.busy && S.busy.chat === S.current;
-  const canSend = (text.trim() || S.attachments.length) && !S.busy && !S.reload;
+  const mine = busyFor();
+  const canSend = (text.trim() || S.attachments.length) && !chatBlocked() && !reloadBlocks();
   useLayoutEffect(() => {
     const t = ta.current;
     if (!t) return;
@@ -367,7 +393,7 @@ function Composer({center}) {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229 && !coarse()) { e.preventDefault(); send(); }
   };
   const paste = (e) => {
-    if (!S.health.images) return;
+    if (!targetHealth().images) return;
     const files = [...((e.clipboardData || {}).files || [])].filter((f) => f.type.startsWith("image/"));
     if (files.length) { e.preventDefault(); addFiles(files); }
   };
@@ -389,21 +415,23 @@ function Composer({center}) {
       <textarea id="composer-input" ref=${ta} class="composer__input" rows="1" placeholder="Ask anything" aria-label="Ask anything"
         value=${text} onInput=${(e) => { S.draft = e.target.value; emit(); updateCtxMeter(); }} onKeyDown=${keydown} onPaste=${paste}></textarea>
       <div class="composer__tools">
-        <span class="anchor">
+        ${residentTarget() ? html`<span class="anchor">
           <button type="button" ref=${thinkBtn} class=${`think-chip${think ? " is-open" : ""}`} aria-haspopup="dialog" aria-expanded=${String(think)}
             aria-label=${`Thinking: ${lv.name}. Change it`} title="How long the model thinks" onClick=${() => setThink(!think)}>
             <${Gauge} level=${level}/><span><span class="think-chip__word">Thinking · </span><b>${lv.name}</b></span></button>
-        </span>
+        </span>` : html`<span class="muted" title="Thinking and sampling use the selected model's server defaults, not the running model's settings.">Target defaults</span>`}
         ${mine ? html`<button type="button" class="send send--stop" aria-label="Stop the answer (Esc)" title="Stop (Esc)" onClick=${stopAnswer}>
                    <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg></button>`
                : html`<button type="submit" class="send" aria-label="Send" title="Send (Enter)" disabled=${!canSend}><${Icon} name="arrow-up"/></button>`}
       </div>
-      <${ThinkingPopover} open=${think} close=${() => setThink(false)} anchor=${thinkBtn} below=${center}/>
+      <${ThinkingPopover} open=${think && residentTarget()} close=${() => setThink(false)} anchor=${thinkBtn} below=${center}/>
     </form>
     ${center ? null : html`<p class="composer-note">${note()}</p>`}
   </div>`;
 }
 function note() {
+  if (chatRequestStatus()) return chatRequestStatus();
+  if (targetError()) return targetError();
   if (S.hint) return S.hint;
   if (S.busy && S.busy.chat !== S.current) return "An answer is being written in another chat.";
   return S.health.mcp_tools && mcpOn() ? "Runs on this machine. Nothing leaves it, unless an MCP tool you turned on reaches the web."
@@ -413,8 +441,9 @@ function note() {
 // ------------------------------------------------------------------ a new chat: the model, the box, ideas
 // the model that answers here: ready or busy, its context, the last answer's speed, images, what it saved - and the Models
 // page, to switch to another
-function ModelCard({phone}) {
-  const h = S.health || {}, m = S.metrics, st = status(true);
+export function ModelCard({phone}) {
+  const h = targetHealth(), m = residentTarget() ? S.metrics : null;
+  const st = residentTarget() ? status(true) : {text: "Selected · loads on send", tone: "warn"};
   const ready = S.conn === "ok" && st.text === "Idle";
   const last = m && (m.requests || [])[0], sv = m && m.savings;
   const name = h.model_label || modelName(h.model) || "The model", state = ready ? "Ready" : st.text;
@@ -535,6 +564,6 @@ export function ChatPage() {
     ${jump && !empty ? html`<button type="button" class="jump" onClick=${() => scrollDown(true)} aria-label="Scroll to the latest">
       <${Icon} name="arrow-down" sm/></button>` : null}
     ${empty && !phone ? html`<p class="composer-note composer-note--foot">${note()}</p>` : html`<div class="chat__dock"><${Composer}/></div>`}
-    ${drop ? html`<div class="drop" aria-hidden="true"><${Icon} name="attach" lg/><span>Drop files${S.health.images ? " or images" : ""} to attach them</span></div>` : null}
+    ${drop ? html`<div class="drop" aria-hidden="true"><${Icon} name="attach" lg/><span>Drop files${targetHealth().images ? " or images" : ""} to attach them</span></div>` : null}
   </main>`;
 }

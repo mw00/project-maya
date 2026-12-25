@@ -12,6 +12,7 @@ import {estimateTokens, newChat} from "./chats.js";
 import {setSide, showView} from "./sidebar.js";
 import {GLM_KV_BYTES, nemochonkKvPerToken, QWEN4MOE_KV_BYTES, activeSwitch, confirmContext, ctxHint, ctxStopsIn, loadCtxInfo, loadHealth} from "./server.js";
 import {CtxSlider, Icon, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
+import {updateChatModels} from "./chat-target.js";
 
 // the page's own state (beside S: nothing else reads it but the model menu's count).  sheet: the model sheet open
 // ({file, tab: overview / engine / storage, from: the button}); plans: each model's files, as deleting it would go
@@ -22,6 +23,7 @@ export const MS = {data: null, err: null, add: false, edit: null, draft: null, t
 export async function loadModels() {
   try {
     MS.data = await api("api/models");
+    updateChatModels(MS.data);
     MS.err = null;
     MS.plans = {};                                     // (read again when a Storage tab or a Delete asks)
     saidDeleted(MS.data.deleted);
@@ -143,7 +145,7 @@ async function watchSwitch(file, name) {
 async function switchTo(m) {
   const run = (MS.data.models || []).find((x) => x.running);
   const inPlace = MS.data.can_switch_in_place, restarts = MS.data.restarts;
-  const ok = await confirmDialog(`Switch to ${titleOf(m)}?`,
+  const ok = await confirmDialog(`Load ${titleOf(m)}?`,
     (inPlace
       ? `<p>Maya finishes active requests, then loads <b>${esc(titleOf(m))}</b> without restarting the server.</p>` +
         "<p>Your chats stay here. New requests wait for the model to load.</p>"
@@ -156,7 +158,7 @@ async function switchTo(m) {
         (S.busy ? "<li>The answer being written finishes first.</li>" : "") + "</ul>"
       : `<p><b>${esc(titleOf(m))}</b> becomes the model Maya starts next. This server was not started by maya.sh or ` +
         "START-MAYA.bat, so it cannot start again by itself: stop it and start Maya again.</p>"),
-    inPlace || restarts ? "Switch model" : "Start it next");
+    inPlace || restarts ? "Load model" : "Start it next");
   if (!ok) return;
   try {
     const out = await api("api/models/switch", {method: "POST", body: {file: m.file}});
@@ -1347,7 +1349,7 @@ function Leftovers({L}) {
 }
 
 // ------------------------------------------------------------------ a model's card
-function Card({m}) {
+export function Card({m}) {
   const s = m.settings, r = displaySwitch(), sheet = MS.sheet && MS.sheet.file === m.file ? MS.sheet.tab : null;
   const stopping = m.running && r && r.why === "switch" && r.file !== m.file, restarting = m.running && r && r.why === "settings";
   const loading = r && r.why === "switch" && r.file === m.file;
@@ -1367,7 +1369,7 @@ function Card({m}) {
           <i class=${`status__dot${stopping || restarting || MS.loadBusy ? " is-pulse" : ""}`}></i>${stopping ? "Stopping…" : restarting ? "Restarting…"
             : MS.loadBusy ? "Loading…" : MS.data.loaded ? "Running" : "Unloaded"}</span>`
         : !m.ok ? html`<span class="pill pill--warn" title=${m.missing || ""}>${m.missing && m.missing.startsWith("its model files") ? "Files missing" : "Incomplete"}</span>`
-        : html`<button type="button" class="btn btn--secondary btn--sm" disabled=${!!r} onClick=${() => switchTo(m)}><${Icon} name="swap" sm/>Switch to this</button>`}
+        : html`<button type="button" class="btn btn--secondary btn--sm" disabled=${!!r} onClick=${() => switchTo(m)}><${Icon} name="swap" sm/>Load model</button>`}
     </div>
     <div class="mdl-chips">${chips.map(([k, v]) => html`<span class="mdl-chip"><span>${k}</span><b>${v}</b></span>`)}</div>
     ${m.missing && !m.running ? html`<div class="mdl-warn">It can't start: ${m.missing}. Run the setup again to repair it (<code>./maya.sh --setup</code>).</div>` : null}

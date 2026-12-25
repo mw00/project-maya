@@ -7,6 +7,7 @@ export const S = {
   // what the server says
   health: {model: "maya", images: false, max_context: 0, version: null, api_key: false, mcp_tools: false},
   metrics: null,            // GET /metrics, every second
+  healthConfig: null,       // canonical metrics config bound to the latest /health defaults
   conn: "connecting",       // "ok", "connecting", "down" (three failed polls), "key" (an API key is needed)
   mcp: {servers: [], tools: 0},
   ctxInfo: null,            // GET /api/context
@@ -29,9 +30,12 @@ export const S = {
 
   // the chats (chats.js)
   chats: [], current: null, folders: store.get("folders", []), folderOpen: store.get("folders-open", {}),
-  busy: null, editIndex: null, attachments: [], draft: "", hint: "",
+  answers: new Map(),
+  get busy() { return this.answers.get(this.current?.id) || this.answers.values().next().value || null; },
+  editIndex: null, attachments: [], draft: "", hint: "",
   ctx: {tokens: null, approx: false, why: ""},
 };
+export const busyFor = (chat = S.current) => S.answers.get(chat?.id) || null;
 
 // ------------------------------------------------------------------ change -> one repaint (batched)
 const subs = new Set();

@@ -2450,7 +2450,10 @@ class WebApp(unittest.TestCase):
         health = json.loads(self.get("/health")[2])
         self.assertEqual(health["max_text_file"], text_file_limit(health["max_context"]))
         page = (ROOT / "serve/web/chats.js").read_text(encoding="utf-8")
-        self.assertIn("S.health.max_text_file", page)
+        self.assertIn("targetHealth().max_text_file", page)
+        target = (ROOT / "serve/web/chat-target.js").read_text(encoding="utf-8")
+        self.assertIn("residentTarget(chat) ? S.health", target)
+        self.assertIn("max_context: targetRow(chat)?.settings?.context", target)
         self.assertNotIn("MAX_TEXT_FILE", page)
 
     def test_home_screen_start_url(self):

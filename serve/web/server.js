@@ -8,8 +8,11 @@ let onHealth = () => {};
 export const whenHealth = (f) => { onHealth = f; };
 export async function loadHealth() {
   try {
+    const config = S.metrics?.engine?.config;
     const h = await (await fetch("health")).json();
     S.health = h;
+    S.healthConfig = config && config === S.metrics?.engine?.config &&
+      S.metrics?.swap?.state !== "loading" && S.metrics.engine.model === h.model ? config : null;
     // the server's recommended settings for this model (its run config) replace the built-in defaults, and are what the
     // chat uses until its user picks settings of their own
     const d = h.defaults || {};
@@ -79,6 +82,7 @@ export async function poll() {
         window.dispatchEvent(new Event("maya:models"));
       }
       if (!activeSwitch() && engine?.model && (engine.model !== S.health.model ||
+          engine.config !== S.healthConfig ||
           (engine.model_label || "") !== (S.health.model_label || ""))) await loadHealth();
       const rl = S.metrics.reload;
       if (rl && (rl.state === "waiting" || rl.state === "running")) watchReload();
