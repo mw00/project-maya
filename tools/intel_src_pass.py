@@ -311,13 +311,13 @@ LINE_PATCH = {
     ),
     "src/hy4/hy4_model.cu": (   # (the PCI fields: no Intel answer; Linux's APU carve-out reading: a discrete card's is 0)
         (3085, "(double) gpu_own_free(pr.pciDomainID, pr.pciBusID, pr.pciDeviceID)", "0.0"),
-        (10097, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
-        (20165, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
+        (10107, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
+        (20175, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
         # (the prompt route: its turns timed while the CPU lane's 4-bit copies are on trial too - no hold of 64 chunks
         #  of turns; and two windows settle where both put this PC's chunks clearly on one side of the break-even:
         #  include/maya/sycl_compat/hy4/maya_hy4_sycl.h, route_clear)
-        (10273, "&& (!q4x_open || r.wait_calls > 64LL * g.n_layer);", "&& (q4x_open || true);"),
-        (10302, "steady = steady && std::fabs(be[gi] - r.prev_be[gi]) <= 0.08 * r.prev_be[gi];",
+        (10283, "&& (!q4x_open || r.wait_calls > 64LL * g.n_layer);", "&& (q4x_open || true);"),
+        (10312, "steady = steady && std::fabs(be[gi] - r.prev_be[gi]) <= 0.08 * r.prev_be[gi];",
          "steady = steady && (std::fabs(be[gi] - r.prev_be[gi]) <= 0.08 * r.prev_be[gi] || "
          "::maya::sycl_compat::hy4::route_clear(r.n_ent, (double) r.c_lane, r.mb_str[gi], (double) r.c_str[gi], "
          "be[gi], r.prev_be[gi]));"),
@@ -484,7 +484,7 @@ LINE_PATCH = {
 # Intel build has no peer all-reduce (one GPU; CMakeLists.txt takes DS4_CUDA_PEER_AR away), so Intel reads them false
 _DS4_PEER = {"src/ds4/ds4_kernels.cu": (6195, 9112),
              "src/ds4/ds4_model.cu": (1511, 1651, 3197, 7671, 24091, 25815, 25902, 26309, 26740, 26750, 26774, 26899,
-                                      32142, 32719, 33268, 36324, 36657)}
+                                      32142, 32719, 33268, 36329, 36662)}
 _DS4_AMD = {"src/ds4/ds4_kernels.cu": (2258, 7625, 7996, 8424, 8448, 8645),
             # (the EXL3 kernels maya-ds4 runs: AMD's byte-sum / permute / funnel-shift builtins, its packed 16-bit
             #  multiplies, its address-space cast, its gfx11 prompt kernels - Intel takes CUDA's plain forms there and
@@ -495,7 +495,7 @@ _DS4_AMD = {"src/ds4/ds4_kernels.cu": (2258, 7625, 7996, 8424, 8448, 8645),
                                      10515, 12967, 22166, 27053, 27127, 28082, 28171, 32774)}
 KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (2841, 5035, 7423, 8677, 12448),
                  "src/hy4/hy4_kernels.cuh": (593,),
-                 "src/hy4/hy4_model.cu": (755, 2721, 5061, 5182, 6897, 7761, 8917, 12772, 12786, 13309, 13468, 13636, 13662),
+                 "src/hy4/hy4_model.cu": (755, 2721, 5069, 5190, 6907, 7771, 8927, 12782, 12796, 13319, 13478, 13646, 13672),
                  "src/hy4/hy4_vision.cu": (427, 456, 768, 797, 811),
                  "src/ds4/ds4_iq.cu": (3, 16, 567, 585, 2150, 2174, 2773, 2785, 2857, 3001, 3030, 3261, 3393, 3817, 3941, 4149, 4153, 4168, 4463, 4573, 4631)})
 for _f in sorted(set(_DS4_PEER) | set(_DS4_AMD)):
