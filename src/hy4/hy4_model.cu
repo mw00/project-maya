@@ -8028,6 +8028,7 @@ struct Model::Impl {
         return side;
     }
     void route_add(const Layer& l, int side, double secs, double amount) {
+        if (hot.quiet) return;   // (warm-up repeats one BOS token: tiny unique experts distort stream us/MB)
         Route& r = route;
         if (side == 0) {
             r.s_lane += secs, r.n_ent += amount, ++r.c_lane;
@@ -8036,9 +8037,14 @@ struct Model::Impl {
         }
         int n_l = 0;
         for (int c : r.layers) n_l += c;
-        if (r.c_lane < std::max(4, n_l / 2) || r.n_ent <= 0) return;
+#if defined(MAYA_USE_SYCL)
+        const int min_lane = std::max(3, n_l / 10), min_str_div = 10;
+#else
+        const int min_lane = std::max(4, n_l / 2), min_str_div = 2;
+#endif
+        if (r.c_lane < min_lane || r.n_ent <= 0) return;
         for (size_t gi = 0; gi < G.size(); ++gi)
-            if (r.layers[gi] > 0 && (r.c_str[gi] < std::max(2, r.layers[gi] / 2) || r.mb_str[gi] <= 0)) return;
+            if (r.layers[gi] > 0 && (r.c_str[gi] < std::max(2, r.layers[gi] / min_str_div) || r.mb_str[gi] <= 0)) return;
         const double lu = r.s_lane * 1e6 / r.n_ent;
         bool steady = r.windows > 0;
         std::vector<double> su(G.size(), 0.0), be(G.size(), 0.0);
@@ -8230,9 +8236,14 @@ struct Model::Impl {
         l.cex.blobp = nullptr;
         if (l.ps_mem) {
             if (l.gpu >= 0 && (size_t) l.gpu < G.size()) (void) cudaSetDevice(G[(size_t) l.gpu].dev);
+#if defined(MAYA_USE_SYCL)
+            (void) cudaFreeHost(l.ps_mem);
+            (void) cudaGetLastError();
+#else
             (void) cudaHostUnregister(l.ps_mem);
             (void) cudaGetLastError();
             ram_free(l.ps_mem, l.ps_bytes);
+#endif
             l.ps_mem = nullptr;
         }
         l.ps_m = 0;
@@ -8443,7 +8454,14 @@ struct Model::Impl {
             l.ps_np = pl.passes;
             l.ps_pass = pl.per;
             l.ps_bytes = (size_t) l.ps_m * l.blob;
+#if defined(MAYA_USE_SYCL)
+            if (cudaMallocHost(&l.ps_mem, l.ps_bytes) != cudaSuccess) {
+                (void) cudaGetLastError();
+                l.ps_mem = nullptr;
+            }
+#else
             l.ps_mem = (uint8_t*) ram_alloc(l.ps_bytes);
+#endif
             if (!l.ps_mem) {   // (the copies so far given back: the prompt's path as before)
                 info.push_back("INFO HY4_PSTREAM: off (no RAM for the copies)");
                 ps_release();
@@ -8454,6 +8472,7 @@ struct Model::Impl {
             lane->parallel_for(l.ps_m, [&](int q) { ps_fill(l, q, l.ps_ex[(size_t) q]); });
             ps.fill_s += now_s() - tf;
         }
+#if !defined(MAYA_USE_SYCL)
         {   // (registered from several threads: page by page work in the driver)
             const double tp0 = now_s();
             std::atomic<size_t> next{0};
@@ -8474,6 +8493,7 @@ struct Model::Impl {
                 return true;
             }
         }
+#endif
         for (Layer* lp : ls) {
             Layer& l = *lp;
             l.ps_map.assign((size_t) l.ps_np, nullptr);
@@ -9613,7 +9633,11 @@ struct Model::Impl {
             return v && *v ? std::atoi(v) : d;
         };
         LendGate gt;
+#if defined(MAYA_USE_SYCL)
+        gt.asked = env_i("HY4_LEND", 1) != 0;
+#else
         gt.asked = env_i("HY4_LEND", 0) != 0;
+#endif
         if (!gt.asked) return true;   // (unset or 0: nothing made, no line)
         gt.mtp = M.mtp;
         gt.lend_mtp = env_i("HY4_LEND_MTP", 0) != 0;
@@ -9635,7 +9659,11 @@ struct Model::Impl {
         lend_log = env_i("HY4_LEND_LOG", 0) != 0;
         lend_async = env_i("HY4_LEND_ASYNC", 1) != 0;
         lend_threads = std::max(1, env_i("HY4_LEND_THREADS", 2));
+#if defined(MAYA_USE_SYCL)
+        lend_nostage = std::max(0, env_i("HY4_LEND_NOSTAGE", 128));
+#else
         lend_nostage = std::max(0, env_i("HY4_LEND_NOSTAGE", 512));
+#endif
         const size_t NE = (size_t) g.n_expert;
         LG.clear();
         LG.resize(G.size());
@@ -10295,7 +10323,7 @@ struct Model::Impl {
         lend_on = false;
     }
     bool experts_sets(Layer& l, Gpu& gp, int T, std::string& err, const int* slot, const uint8_t* wbase = nullptr,
-                      int n_slots = -1, bool accumulate = false) {
+                      int n_slots = -1, bool accumulate = false, const int* host_bounds = nullptr) {
         const int lat = g.n_lat, nu = g.n_used, ne = slot ? (n_slots >= 0 ? n_slots : l.n_res) : g.n_expert;
         cudaStream_t s = gp.s;
         // (HY4_LEND: a lent slot (n_res + k) in the layer's own map would overrun moe_sort's counts - lend_suspend takes
@@ -10314,8 +10342,12 @@ struct Model::Impl {
             return true;
         }
         std::vector<int> b((size_t) ne + 1);
-        CK(cudaMemcpyAsync(b.data(), gp.bounds, sizeof(int) * (ne + 1), cudaMemcpyDeviceToHost, s));
-        CK(cudaStreamSynchronize(s));
+        if (host_bounds != nullptr) {
+            std::memcpy(b.data(), host_bounds, sizeof(int) * ((size_t) ne + 1));
+        } else {
+            CK(cudaMemcpyAsync(b.data(), gp.bounds, sizeof(int) * (ne + 1), cudaMemcpyDeviceToHost, s));
+            CK(cudaStreamSynchronize(s));
+        }
         int max_rows = 0;
         for (int e = 0; e < ne; ++e) max_rows = std::max(max_rows, b[(size_t) e + 1] - b[(size_t) e]);
         part(gp, "experts: sort", T);
@@ -10643,7 +10675,13 @@ struct Model::Impl {
     // (ev_used).  The same passes' sets, the same sums (each expert's rows in one pass either way: its slot is all
     // that differs).  One pass at a time a V100 streamed at ~4 GB/s, the copies, the bus and the sets one after another.
     bool stream_pipe() const {
-        static const bool on = [] { const char* v = std::getenv("HY4_STREAM_PIPE"); return v && std::atoi(v) != 0; }();
+        static const bool on = [] {
+            const char* v = std::getenv("HY4_STREAM_PIPE");
+#if defined(MAYA_USE_SYCL)
+            if (v == nullptr || v[0] == '\0') return true;
+#endif
+            return v && std::atoi(v) != 0;
+        }();
         return on;
     }
     bool streamed_pipe(Layer& l, Gpu& gp, int T, const std::vector<int>& u, std::string& err) {
@@ -10693,19 +10731,26 @@ struct Model::Impl {
             const int b = p & 1;
             const size_t p0 = (size_t) p * half;
             const int np = (int) std::min(u.size() - p0, (size_t) half);
-            if (p + 1 < npass) {
-                CK(cudaEventSynchronize(gp.ev_in[b ^ 1]));   // (that half's bounce: its last copy done)
-                if (!fill(p + 1)) return false;
-            }
+            if (p >= 2) CK(cudaEventSynchronize(gp.ev_used[b]));
             int* ph = b ? S.h_pmap2 : S.h_pmap;
             int* pd = b ? gp.pmap2 : gp.pmap;
             for (int e = 0; e < ne; ++e) ph[e] = -1;
             for (int i = 0; i < np; ++i) ph[u[p0 + (size_t) i]] = i;
+            std::vector<int> hb((size_t) np + 1, 0);
+            for (int i = 0; i < T * g.n_used; ++i) {
+                const int sl = ph[S.h_ids[i]];
+                if (sl >= 0) ++hb[(size_t) sl + 1];
+            }
+            for (int i = 0; i < np; ++i) hb[(size_t) i + 1] += hb[(size_t) i];
             CK(cudaStreamWaitEvent(s, gp.ev_in[b], 0));
             CK(cudaMemcpyAsync(pd, ph, sizeof(int) * ne, cudaMemcpyHostToDevice, s));
-            if (!experts_sets(l, gp, T, err, pd, gp.stage + (size_t) b * half * l.blob, np, true)) return false;
+            if (!experts_sets(l, gp, T, err, pd, gp.stage + (size_t) b * half * l.blob, np, true, hb.data())) return false;
             CK(cudaEventRecord(gp.ev_used[b], s));
             sst().streamed += np;
+            if (p + 1 < npass) {
+                CK(cudaEventSynchronize(gp.ev_in[b ^ 1]));   // (that half's bounce: its last copy done)
+                if (!fill(p + 1)) return false;
+            }
         }
         // (the bounce's halves and the host maps are the next call's: their copies done)
         CK(cudaEventSynchronize(gp.ev_in[0]));
@@ -10934,10 +10979,18 @@ struct Model::Impl {
             }
             const bool ps_use = ps.on && ps.chunk && T > W && T >= ps.min_T && l.ps_np > 0 && l.tpm < 0;
             if (lane_on && !ps_use) {
-                CK(cudaMemcpyAsync(S.h_ids, gp.ids, sizeof(int) * T * nu, cudaMemcpyDeviceToHost, s));
-                CK(cudaMemcpyAsync(S.h_w, gp.rw, sizeof(float) * T * nu, cudaMemcpyDeviceToHost, s));
-                CK(cudaMemcpyAsync(S.h_lat, gp.lat, sizeof(float) * T * lat, cudaMemcpyDeviceToHost, s));
-                if (fxl) CK(cudaMemcpyAsync(h_who, gp.fxs.who, sizeof(int) * T * nu, cudaMemcpyDeviceToHost, s));
+#if defined(MAYA_USE_SYCL)
+                if (T <= W && !fxl) {
+                    ::maya::sycl_compat::hy4::copy_lane_d2h(S.h_ids, gp.ids, S.h_w, gp.rw, S.h_lat, gp.lat, T * nu,
+                                                            T * lat, s);
+                } else
+#endif
+                {
+                    CK(cudaMemcpyAsync(S.h_ids, gp.ids, sizeof(int) * T * nu, cudaMemcpyDeviceToHost, s));
+                    CK(cudaMemcpyAsync(S.h_w, gp.rw, sizeof(float) * T * nu, cudaMemcpyDeviceToHost, s));
+                    CK(cudaMemcpyAsync(S.h_lat, gp.lat, sizeof(float) * T * lat, cudaMemcpyDeviceToHost, s));
+                    if (fxl) CK(cudaMemcpyAsync(h_who, gp.fxs.who, sizeof(int) * T * nu, cudaMemcpyDeviceToHost, s));
+                }
                 CK(cudaEventRecord(gp.ev, s));
                 if (T <= W && !forked && !pforked)
                     ok = ok && mm_multi(gp, {{&l.sh_gate, gp.gu, (size_t) sf}, {&l.sh_up, gp.gu + (size_t) T * sf,
@@ -10968,7 +11021,12 @@ struct Model::Impl {
                 //  chunk's long wait, asleep on the event.  HY4_EV_POLL_US: the polled time, 0 = asleep at once)
                 for (cudaError_t q;;) {
                     if (ev_poll_s <= 0.0 || (q = cudaEventQuery(gp.ev)) == cudaErrorNotReady) {
-                        if (ev_poll_s > 0.0 && now_s() - tw < ev_poll_s) continue;
+                        if (ev_poll_s > 0.0 && now_s() - tw < ev_poll_s) {
+#if defined(__x86_64__) || defined(_M_X64)
+                            _mm_pause();
+#endif
+                            continue;
+                        }
                         CK(cudaEventSynchronize(gp.ev));
                         break;
                     }
@@ -11108,8 +11166,15 @@ struct Model::Impl {
                     S.route_side = -1;
                     sst().cpu_experts += (int64_t) S.lane_entries.size();
                     q4x_trial();
-                    CK(cudaMemcpyAsync(gp.cpo, S.h_cpu, sizeof(float) * T * lat, cudaMemcpyHostToDevice, s));
-                    k::add(gp.latout, gp.cpo, (size_t) T * lat, s);
+#if defined(MAYA_USE_SYCL)
+                    if (T <= W) {
+                        k::add(gp.latout, S.h_cpu, (size_t) T * lat, s);
+                    } else
+#endif
+                    {
+                        CK(cudaMemcpyAsync(gp.cpo, S.h_cpu, sizeof(float) * T * lat, cudaMemcpyHostToDevice, s));
+                        k::add(gp.latout, gp.cpo, (size_t) T * lat, s);
+                    }
                 }
             }
             if (lead) sst().experts += (int64_t) T * nu;
