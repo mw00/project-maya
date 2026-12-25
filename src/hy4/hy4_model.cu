@@ -3240,6 +3240,8 @@ struct Model::Impl {
                     for (Gpu& gp : G) {
                         gp.sH = 64;
                         gp.sFF = 0;
+                        gp.sFFE = 0;
+                        gp.helper_only = false;
                     }
                 };
                 // the MTP block's pass over a prompt chunk beside the next chunk: on a scratch of its own on the head's
@@ -3910,6 +3912,12 @@ struct Model::Impl {
                       bool own = false, bool lane = false) {
         (void) ndev_all;
         tp_cap.clear();
+        for (Gpu& gp : G) {
+            gp.sH = 64;
+            gp.sFF = 0;
+            gp.sFFE = 0;
+            gp.helper_only = false;
+        }
         const int N = std::min<int>(n_tp, (int) devs.size());
         if (N < 2) {
             err = "--tp " + std::to_string(n_tp) + ": tensor parallel takes 2 GPUs or more (" +
@@ -6191,6 +6199,8 @@ struct Model::Impl {
                 for (Gpu& gp : G) {
                     gp.sH = 64;
                     gp.sFF = 0;
+                    gp.sFFE = 0;
+                    gp.helper_only = false;
                 }
                 kv_fmt = kv_fmt_of(o.kv);
                 vgeo = vgeo0;
