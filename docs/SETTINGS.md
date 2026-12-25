@@ -1397,6 +1397,7 @@ The `DS4_STORE_*` settings go in a config's `"env"`, or as `MAYA_DS4_STORE_*` in
 | `DS4_STORE_PUT` | 1 | `0`: an expert leaving VRAM is not copied into the store (the lane reads it from the SSD when it needs it) |
 | `DS4_STORE_SPLIT` | 1 | `0`: a token waits for all its reads, then computes its experts at once |
 | `DS4_STORE_FLOW` | 1 | `0`: a prompt's chunks read every expert from the files, as without the store |
+| `DS4_FLOW_PIN_DMA` | 1 | `1` (EXL3 flat/striped store with `DS4_STORE_PIN=1`): DMA GPU-pinned RAM-store hits directly from their store slots during prompt streaming instead of copying through the staging buffer (`0` uses staging memcpy) |
 | `DS4_STORE_AHEAD` | 0 | `1`: the lookahead's guesses for the next layers are read into the store behind every demand read, a guess still queued once the token is past its layer dropped. Off: with the store the guesses are not read at all (never into the page cache) |
 | `DS4_STORE_PIN` | 0 | `1` (opt-in, single discrete GPU with PCIe lane): GPU-pin and map store chunks for zero-copy PCIe streaming in place; unpinned store experts stay on the CPU lane, and runtime pin/unmap work is deferred to `begin_request()` after stream sync so `watch()` never deadlocks with GPU spin-wait kernels |
 | `DS4_STORE_PIN_GB` | store budget | cap in GB on how much of the store `DS4_STORE_PIN=1` pins |
@@ -1412,6 +1413,26 @@ To measure it against the page cache (one model, the same prompts, both ways): a
 2.25 bpw set, the engine started in a memory cgroup (`systemd-run --user --scope -p MemoryMax=64G ...`) with the page
 cache emptied before each run, `--n` decodes of the same prompts with and without `--ssd-cache auto`, comparing decode
 tok/s, `decode reads from the disk` and the `RAM store` line.
+
+### EXL3 flat and 2-part striped stores
+
+Standard EXL3 checkpoints spread each expert across nine unaligned safetensors entries. The repack tool converts each routed expert into a 4096-byte-aligned pre-packed GPU blob and writes a manifest in the pack directory. The store can live in one flat file or split evenly across two files for parallel reads on two drives.
+
+```bash
+# Single-file 4K-aligned flat store
+python tools/ds4/repack_exl3_store.py --pack /path/to/pack --out /nvme0/exl3_store.bin
+
+# Two-part intra-expert striped store across two drives
+python tools/ds4/repack_exl3_store.py --pack /path/to/pack --out /nvme0/exl3_store_0.bin /nvme1/exl3_store_1.bin
+```
+
+When a manifest is present and experts stay on disk, the engine opens the store automatically. Decode uses the RAM store, zero-copy PCIe streaming, and direct unbuffered reads for cold misses. Prompt prefill uses the streaming path with VRAM slot borrowing and larger prompt chunks; it serves resident experts from the RAM store and reads cold experts directly from the store files.
+
+```text
+DS4_EXL3_STORE (or MAYA_DS4_EXL3_STORE)
+  Default: auto-detect <pack>/exl3-store.txt
+  Set to a manifest path to override, or 0 / off to disable the EXL3 store.
+```
 
 ## DeepSeek: explicit RAM residency
 

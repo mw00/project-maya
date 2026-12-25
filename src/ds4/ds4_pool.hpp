@@ -193,6 +193,7 @@ public:
         // row's [coff, coff + clen) is kept - compacted to the front of where they landed (compact_rows), before `left`
         // counts
         size_t crows = 0, cpitch = 0, coff = 0, clen = 0;
+        int tag = -1;   // optional profiling tag (0/1: stripe part)
     };
     explicit IoQueue(int n, bool iocp_direct = false) {
 #if defined(_WIN32)
@@ -315,6 +316,35 @@ public:
     uint64_t direct_bytes() const { return direct_.load(std::memory_order_relaxed); }
     uint64_t buffered_bytes() const { return buffered_.load(std::memory_order_relaxed); }
     uint64_t device_bytes() const { return device_.load(std::memory_order_relaxed); }
+    void set_prof(bool on) { prof_on_.store(on, std::memory_order_relaxed); }
+    void reset_prof() {
+        for (int i = 0; i < 2; ++i) {
+            part_bytes_[i].store(0, std::memory_order_relaxed);
+            part_ns_[i].store(0, std::memory_order_relaxed);
+            part_cnt_[i].store(0, std::memory_order_relaxed);
+        }
+        mem_bytes_.store(0, std::memory_order_relaxed);
+        mem_ns_.store(0, std::memory_order_relaxed);
+        mem_cnt_.store(0, std::memory_order_relaxed);
+    }
+    std::string prof_summary() const {
+        char buf[256];
+        const uint64_t c0 = part_cnt_[0].load(std::memory_order_relaxed);
+        const uint64_t c1 = part_cnt_[1].load(std::memory_order_relaxed);
+        const uint64_t cm = mem_cnt_.load(std::memory_order_relaxed);
+        const double b0 = (double) part_bytes_[0].load(std::memory_order_relaxed) / 1e9;
+        const double b1 = (double) part_bytes_[1].load(std::memory_order_relaxed) / 1e9;
+        const double bm = (double) mem_bytes_.load(std::memory_order_relaxed) / 1e9;
+        const double ms0 = (double) part_ns_[0].load(std::memory_order_relaxed) / 1e6;
+        const double ms1 = (double) part_ns_[1].load(std::memory_order_relaxed) / 1e6;
+        const double msm = (double) mem_ns_.load(std::memory_order_relaxed) / 1e6;
+        std::snprintf(buf, sizeof buf,
+                      "part0=%llu (%.1f GB, %.3f ms/read) part1=%llu (%.1f GB, %.3f ms/read) ram_copy=%llu (%.1f GB, %.3f ms/copy)",
+                      (unsigned long long) c0, b0, c0 ? ms0 / (double) c0 : 0.0,
+                      (unsigned long long) c1, b1, c1 ? ms1 / (double) c1 : 0.0,
+                      (unsigned long long) cm, bm, cm ? msm / (double) cm : 0.0);
+        return buf;
+    }
 
 private:
     void notify_done() {
@@ -397,7 +427,16 @@ private:
             ok = j.dcopy != nullptr && j.dcopy(j.ddev, j.dst, j.dmem, (size_t) j.len);
             if (ok) device_.fetch_add(j.len, std::memory_order_relaxed);
         } else if (j.mem != nullptr) {
+            const bool pr = prof_on_.load(std::memory_order_relaxed);
+            const auto tm0 = pr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             std::memcpy(j.dst, j.mem, (size_t) j.len);
+            if (pr) {
+                const uint64_t ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - tm0).count();
+                mem_bytes_.fetch_add(j.len, std::memory_order_relaxed);
+                mem_ns_.fetch_add(ns, std::memory_order_relaxed);
+                mem_cnt_.fetch_add(1, std::memory_order_relaxed);
+            }
             ok = true;
         } else if (j.dfd != os::kBadFd && !(j.map != nullptr && os::resident(j.map, (size_t) j.len)) &&
                    os::pread_direct(j.dfd, j.dst, j.len, j.off)) {
@@ -415,6 +454,8 @@ private:
             Job j{};
             HANDLE ph = INVALID_HANDLE_VALUE;
             uint64_t a0 = 0, need = 0, want = 0, got = 0;
+            std::chrono::steady_clock::time_point t0{};
+            bool prof = false;
             bool active = false;
         };
         const int Q = iocp_qd_;
@@ -487,6 +528,8 @@ private:
                 sl.need = os::direct_span(j.off, j.len);
                 sl.want = (j.off - sl.a0) + j.len;
                 sl.got = 0;
+                sl.prof = prof_on_.load(std::memory_order_relaxed) && (j.tag == 0 || j.tag == 1);
+                if (sl.prof) sl.t0 = std::chrono::steady_clock::now();
                 if (issue_chunk(sl, ph)) {
                     free_list.pop_back();
                     sl.active = true;
@@ -532,6 +575,14 @@ private:
                 }
                 if (completed) {
                     const Job cj = sl->j;
+                    if (sl->prof && (cj.tag == 0 || cj.tag == 1) && t_now > sl->t0) {
+                        const uint64_t ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            t_now - sl->t0).count();
+                        part_bytes_[cj.tag].fetch_add(cj.len, std::memory_order_relaxed);
+                        part_ns_[cj.tag].fetch_add(ns, std::memory_order_relaxed);
+                        part_cnt_[cj.tag].fetch_add(1, std::memory_order_relaxed);
+                    }
+                    sl->prof = false;
                     sl->active = false;
                     free_list.push_back(si);
                     --inflight;
@@ -583,6 +634,9 @@ private:
     std::atomic<int> waiters_{0};
     bool quit_ = false;
     std::atomic<uint64_t> busy_us_{0}, direct_{0}, buffered_{0}, device_{0};
+    std::atomic<bool> prof_on_{false};
+    std::atomic<uint64_t> part_bytes_[2]{{0}, {0}}, part_ns_[2]{{0}, {0}}, part_cnt_[2]{{0}, {0}};
+    std::atomic<uint64_t> mem_bytes_{0}, mem_ns_{0}, mem_cnt_{0};
 };
 
 }  // namespace maya::ds4
