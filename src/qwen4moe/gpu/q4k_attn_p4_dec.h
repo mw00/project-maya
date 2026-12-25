@@ -44,7 +44,7 @@ Q4_HD size_t q4k_attn_p4_dec_lds() {
     return 4352u + 256u + 2048u + 128u;
 }
 
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610 && __CUDA_ARCH__ < 700
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 520 && __CUDA_ARCH__ < 700
 
 static __device__ __forceinline__ float q4k_p4_f16_u16(uint16_t h) {
     return q4_f16_to_f32(h);
@@ -91,7 +91,7 @@ static __device__ __forceinline__ void q4k_p4_decode_q8_smem(
 template <int NT>
 Q4_DEV void q4k_qsa_score_p4_dec(const q4_item & it, unsigned char * lds, const q4a_qsa_sel & a) {
     static_assert(NT == q4k_p4_qsa_dec_nt, "q4k_qsa_score_p4_dec: NT == 256");
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610 && __CUDA_ARCH__ < 700
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 520 && __CUDA_ARCH__ < 700
     const q4_step & st = *a.seq.step;
     const int       T  = st.T;
     if (T <= 0) {
@@ -230,7 +230,7 @@ template <int TC, int NS>
 Q4_DEV void q4k_attn_p4_dec(const q4_item & it, unsigned char * lds, const q4a_attn & a) {
     static_assert(TC == 1 || TC == 4, "q4k_attn_p4_dec: TC must be 1 or 4");
     static_assert((NS & (NS - 1)) == 0 && NS > 0 && NS <= q4a_attn_slots, "q4k_attn_p4_dec: NS power of 2");
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610 && __CUDA_ARCH__ < 700
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 520 && __CUDA_ARCH__ < 700
     const q4_step & st = *a.seq.step;
     const int       T  = st.T;
     if (T <= 0) {
@@ -518,7 +518,7 @@ Q4_DEV void q4k_attn_p4_dec(const q4_item & it, unsigned char * lds, const q4a_a
 template <int NT, int NS>
 Q4_DEV void q4k_attn_p4_dec_merge(const q4_item & it, const q4a_attn & a) {
     static_assert(NT == 256, "q4k_attn_p4_dec_merge: NT == 256");
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610 && __CUDA_ARCH__ < 700
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 520 && __CUDA_ARCH__ < 700
     const q4_step & st = *a.seq.step;
     const int       t  = it.by();
     if (t >= st.T) {

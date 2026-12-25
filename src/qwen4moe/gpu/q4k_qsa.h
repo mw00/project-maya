@@ -112,7 +112,7 @@ template <int NT> Q4_DEV void q4k_qsa_tail(const q4_item & it, unsigned char * l
                                     : nullptr;
         if (dst_ka != nullptr) {
             q4k_kv_store(it, buf, dst_ka, a.kv.kv_type, n);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600 && __CUDA_ARCH__ < 700
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 520 && __CUDA_ARCH__ < 700
             if (dst_pl != nullptr) {
                 q4k_kv_store(it, buf, dst_pl, a.kv.kv_type, n);
             }
