@@ -417,7 +417,9 @@ One `q4g_ctx` (`q4g_ctx.cu`; SYCL: `q4s_ctx.cpp`) per device:
 
 `q4_dev_weights.cpp` turns `q4::model` into a plan: per tensor its device, its tier (6.2) and a descriptor; the upload
 copies the tensor's bytes from the mapped file unchanged (pinned staging chunks of 64 MiB, double-buffered on the copy
-queue). Merged tensors stay merged (`attn_qkv_gate`, `ffn_gate_up_exps`, `hc_down_inject`, `ssm_beta_alpha`); the
+queue). A device with `q4_dev_ops::map_host` (Metal: unified memory) reads those tensors in the mapped file instead: the
+upload hands it the file's ranges that hold them and copies nothing of them; converted and repacked tensors, FITQ and
+experts in per-expert slots are copied as before. Merged tensors stay merged (`attn_qkv_gate`, `ffn_gate_up_exps`, `hc_down_inject`, `ssm_beta_alpha`); the
 kernels take views of them exactly as the reference does (`view2d`, `q4_ref.cpp:105`, and its layer setup), so the
 split points are the reference's (for example `[gate | up]` rows of a merged expert, `q4_ref.cpp:1589`; `[beta |
 alpha]`, `q4_ref.cpp:1007`; `[down rows | inject rows]`, `q4_ref.cpp:771`).
@@ -1406,22 +1408,45 @@ Q4X_HD float q4x_roundf(float x);    // C roundf (half away from zero): t = trun
   precise functions and `#pragma METAL fp contract(off)` (the safe mode alone still fuses `a*b + c`: measured).
   Argument structs arrive as bytes at buffer 0 (a struct with a pointer table is no valid buffer type, a generic
   reference to it is); `q4m_sizes` checks every struct's size and alignment under both compilers at start.
-- The context (`metal/q4m_ctx.h/.mm`): one device, two queues, each one concurrent compute encoder with a memory
-  barrier after every dispatch and command buffers chained by the queue's shared event; buffers shared, untracked and
-  resident through one `MTLResidencySet`; `alloc(device)` returns the GPU address (what the structs hold),
-  `alloc(host_pinned)` the CPU address, `host_mapped` is refused (unified memory: device memory is RAM already).
-  Copies and fills are kernels on the queue; pageable uploads go through a 16 MiB staging ring. `graphs` is false
-  (eager steps).
+- The context (`metal/q4m_ctx.h/.mm`): one device, two queues, each one concurrent compute encoder with a memory barrier
+  before a launch only where it reads or writes what a launch since the last barrier writes or reads (`q4m_access`; a
+  launch that names nothing has one before and after it) and command buffers chained by the queue's shared event; a step
+  goes to the GPU in pieces (16 dispatches after a drain, then 4 times the one before, each ending at the first barrier
+  after its count), each ordered before the next by a fence that stands in for that barrier, so the GPU starts while the
+  host encodes the rest; buffers shared, untracked and resident through one `MTLResidencySet`; `alloc(device)` returns
+  the GPU address (what the structs hold), `alloc(host_pinned)` the CPU address, `host_mapped` is refused (unified
+  memory: device memory is RAM already). `map_host` wraps the pages of the mapped GGUF that hold the weights in buffers
+  of their own (`newBufferWithBytesNoCopy`, in the residency set), so the weights are read in the file's mapping and the
+  start copies none of them (3.3). Copies and fills are kernels on the queue; pageable uploads go through a 16 MiB
+  staging ring. `graphs` is false (eager steps). A command buffer that waits for the other queue is committed once the
+  host has seen the values it waits for, so none waits for the other queue on the GPU: macOS's GPU watchdog fails a long
+  such wait (`kIOGPUCommandBufferCallbackErrorTimeout`; a wait for one command buffer of 6.7 s fails, of 3.5 s passes),
+  and the copy queue's PLE upload of a prompt step waits for the whole step before it (about 7 s at 512 tokens). A
+  command buffer that runs for seconds with no waiter passes (36 s measured). A failed command buffer sets its event
+  value (a piece, the value of the commit after it) from its completion handler, so later work and waits go on and the
+  next check throws its error.
 - The launchers (`metal/q4m_launch.h`, `metal/q4m_backend.cpp`): plain C++ over `q4m_ops_base::launch`, with the
   grids, work-group sizes and group-local bytes of the CUDA launchers; they read the host side of the body headers
   through the emulation's definitions of the device names. FITQ and its 8-bit group-128 repack have no Metal kernels
-  (a FITQ model is refused before the upload); the backend runs the canonical bodies only.
+  (a FITQ model is refused before the upload). Every family runs its canonical body, with two fast bodies: the T = 1
+  Q8_0 GEMV below, and the prompt GEMM (`metal/q4m_gemm_fast.metal`, dense and grouped, T > 8) on `simdgroup_matrix`,
+  ggml-metal's `kernel_mul_mm` tile (64 rows x 32 columns, K in rounds of 32, four SIMD-groups of 32 x 16) with
+  weights decoded by `q4d<TYPE>` and activations kept in FP32 in group-local memory, so only the order of summation
+  differs from the canonical GEMM (N(1e-5)). It runs while the schedule's prompt switch is on (`set_prompt_fast`,
+  never `--repeatable`).
 - 32 KiB of group-local memory (CUDA's launches assume 48): the canonical GEMM's x tile drops its pad
   (`Q4K_GEMM_PAD` 0: exactly 32 KiB for 16 columns of 512 values), and `gdn_wy` runs the scan (the WY form's
   matrices take 34 KiB). Each keeps the bits.
 - The norm runs a row per work-group of 256 threads (`q4m_norm_row`): one 16-group sums the squares in the canonical
   order (`q4k_sumsq16`), the whole group stores the values. `q4k_norm` leaves a row to one 16-group, which an Apple GPU
   runs latency-bound (a row of 2048 values: 70 us against 12 us). The same bits.
+- The decode column over Q8_0 weights (`metal/q4m_gemv1.metal`; `q4m_gemv1` takes a T = 1 launch before
+  `q4m_gemv`): the shared `q4k_gemv` reads a lane's block in 2- or 4-byte pieces as the block's address allows, so the
+  two halves of a 16-group take different paths, and outputs of a few hundred rows ran latency-bound. `q4m_gemv1c`
+  keeps the canonical order and reads each block by aligned word loads that are the same in every lane, x by float4
+  loads (n_in a multiple of 512, x 16-byte aligned): the same bits. Under `set_fast`, outputs of at most 1024 rows take
+  `q4m_gemv1f` instead (ggml's layout: a row per work-group of four SIMD-groups, `simd_sum`, FP32 x; within
+  2^-18 * sum |w_i x_i| of the canonical dot).
 - `Q4_PROF=1`: every dispatch in a command buffer of its own and a table of GPU time per kernel at the end (copies
   and fills by size class); `Q4_PROF=2`: the host's encoding and waiting time.
 - Subnormals: Apple GPUs flush FP32 subnormal inputs, intermediates and results to zero (measured on the M4 Max:
@@ -1557,9 +1582,13 @@ section 8).
 On a Mac with an Apple7 GPU under macOS 27 (`MAYA_ENABLE_METAL`, `tests/qwen4moe/metal/`): `test_ctx_metal` (the
 context), `test_mm_metal` (every decoder, GEMV and GEMM of `Q4_WTYPES` bit for bit against `q4::dequantize_row` and
 `q4c_gemv_row`, the 128-thread norm), `test_backend_metal` (G12's suite against `make_cpu_backend`), and
+`test_gemv1_metal` (the T = 1 Q8_0 kernels of 5.7: the canonical one bit for bit `q4c_gemv_row` with every epilogue,
+the fast one within its bar and the same bits twice), and
 `test_<family>_metal` for attn, decode, elem, gdn, gemm, gemv, hc, head, moe, norm, ple, qsa and selftest: the shared
 test sources with their host side built as the emulation and their kernels launched on the GPU through
-`tests/qwen4moe/metal/q4t_metal.h`. Without such a GPU every one of them exits 77 (skipped).
+`tests/qwen4moe/metal/q4t_metal.h`. `test_gemm_fast_metal` holds the fast prompt GEMM to N(1e-5) of the canonical one
+(every type, the epilogues, the grouped launch) and, with `Q4_GEMM_BENCH=1`, times both at the model's shapes. Without
+such a GPU every one of them exits 77 (skipped).
 
 ## 8. Work breakdown
 

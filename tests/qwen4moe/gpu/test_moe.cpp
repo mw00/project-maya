@@ -1035,6 +1035,11 @@ Q4T_CASE(moe_experts) {
                  0x300a, q4::T_IQ2_XS);
     experts_case("experts iq1_s gate/up, q4_k down, separate T1", q4::T_IQ1_S, false, 1, 256, 256, 8, 2, 2, 0x300b,
                  q4::T_Q4_K);
+    // Q6_K at dot lengths of 512 values and more (segments of 32: the Metal backend's Q6_K decode kernels,
+    // metal/q4m_moe.metal): the real model's shapes, and rows of three blocks (630 bytes) with k_il < k0 and T 3
+    experts_case("experts q6_k separate T1 k8 n_embd 2048 n_ff 512", q4::T_Q6_K, false, 1, 2048, 512, 16, 8, 8, 0x3010);
+    experts_case("experts q6_k merged T3 k8 k_il 6 n_embd 768 n_ff 768", q4::T_Q6_K, true, 3, 768, 768, 12, 8, 6,
+                 0x3011);
 }
 
 // ----------------------------------------------------------------------------------------------------------------
