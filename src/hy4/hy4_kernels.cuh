@@ -76,6 +76,9 @@ bool hc_post_norm_part(float* x, int T, int hc, int E, const float* y, const flo
 /// RoPE (ggml's NORM: consecutive pairs) in place over dims [off, off + n_rot) of every head: x[t][h][ld], h < nh,
 /// theta = pos[t] base^(-i / n_rot)
 void rope(float* x, int T, int nh, size_t ld, size_t ldt, int off, int n_rot, const int* pos, float base, cudaStream_t s);
+/// Rotate q_pe in q [T][nh][ld] at [off..off+n_rot) and store directly as FP16 into qcat16 [T*nh][ldq] at [kl..kl+n_rot)
+void rope_copy_f16(const float* q, int T, int nh, size_t ld, int off, int n_rot, const int* pos, float base,
+                   uint16_t* qcat16, size_t ldq, int kl, cudaStream_t s);
 /// A window's queries q [T][H][k] (k = nope + n_rot = 256) in one launch: rope over the last n_rot of each head, those
 /// rotated values into qcat [T H][ldq] at column kl (copy_cols), and the first nope values' int8 rows for k_b
 /// (q8_heads' layout).  false: not these shapes - nothing done (rope, q8_heads and copy_cols instead)
@@ -167,11 +170,13 @@ bool attention_wmma_window(const float* q, int T, int H, int kv_lora, int n_rot,
                            const int* pos, int window, float scale, const float* sinks, float* out, cudaStream_t s,
                            int fmt = 0);
 
-/// x *= sigmoid(g), n values
-bool sigmoid_mul(float* x, const float* g, size_t n, cudaStream_t s, Q8Out q8 = {});
-/// h[r][i] = silu(g[r][i]) u[r][i] (g, u: rows ldg apart; h ldh apart)
+/// x *= sigmoid(g), n values (optional amax_out fuses abs-max reduction for FP8 input quantization)
+bool sigmoid_mul(float* x, const float* g, size_t n, cudaStream_t s, Q8Out q8 = {}, float* amax_out = nullptr);
+/// Vectorized FP16 x16 * sigmoid(g) -> FP32 out with optional fused FP8 abs-max reduction
+void sigmoid_mul_f16_to_f32(const uint16_t* x16, const float* g, float* out, size_t n, float* amax_out, cudaStream_t s);
+/// h[r][i] = silu(g[r][i]) u[r][i] (g, u: rows ldg apart; h ldh apart; optional amax_out for FP8 quantization)
 bool swiglu(const float* g, const float* u, size_t ldg, int rows, int n, float* h, size_t ldh, cudaStream_t s,
-            Q8Out q8 = {});
+            Q8Out q8 = {}, float* amax_out = nullptr);
 /// y += x, n values
 void add(float* y, const float* x, size_t n, cudaStream_t s);
 /// Coalesced single-launch copy of per-layer CPU-lane inputs (ids, weights, lat) to mapped host buffers.
@@ -254,6 +259,8 @@ void engram_rows(const uint8_t* rows, const float* valid, int T, int cols, int d
 /// gate[s] = sigmoid(sign(dot) sqrt(max(|dot|, 1e-6))), dot = sum_d rms(x[s])[d] rms(key[s])[d] egate[s][d] / sqrt(E)
 void engram_mix(float* x, const float* kv, const float* kv_b, int T, int hc, int E, const float* egate,
                 const float* gamma, const float* hc_scale, const float* valid, float eps, cudaStream_t s);
+void engram_mix_bf16(uint16_t* x16, const float* kv, const float* kv_b, int T, int hc, int E, const float* egate,
+                     const float* gamma, const float* hc_scale, const float* valid, float eps, cudaStream_t s);
 
 /// The indexer's pooled keys.  ivg ring [R][2 dim] (each token's value | gate row at slot pos % R): the groups g of
 /// [g0, g0 + n) -> pooled[g] = rope(rmsnorm(sum_k softmax_k(gate_k + ape[k]) value_k) w) at position kpool g
@@ -291,6 +298,8 @@ void ix_pack(const int* keys, int ldk, int T, const int* pos, int kpool, int top
              cudaStream_t s);
 void ix_unpack(const uint16_t* wire, int ldw, int T, const int* pos, int kpool, int top, int* keys, int ldk, int* nk,
                cudaStream_t s);
+void ix_unpack_p2p(const uint16_t* const* peer_wires, int n_peers, int csb, int ksub, int ldw, int T, const int* pos,
+                   int kpool, int top, int* keys, int ldk, int* nk, cudaStream_t s);
 /// DFly2 drafter's per-layer key lists built directly on the GPU from snap[i][row][0..snap_nk[i][row]):
 /// each row j < T gets the picks in [0, pos) in order followed by pos .. pos + j, into keys[i][j][0..ldk) and nk[i][j].
 /// When ctl != nullptr, reads pos = ctl[1] and row = ctl[2] from device memory (CUDA-graph safe).
@@ -356,11 +365,105 @@ void dsa_mask_list(const int* keys, int ldk, const int* nk, int T, const int* co
                    size_t ldm, cudaStream_t s);
 /// The prompt path.  dst[r][i] = F16(src[r * lds + i]), i < n
 void to_f16(const float* src, size_t lds, int rows, int n, uint16_t* dst, size_t ldd, cudaStream_t s);
+void to_bf16(const float* src, size_t lds, int rows, int n, uint16_t* dst, size_t ldd, cudaStream_t s);
 /// (the busy experts' FP16 GEMMs, hy4_model.cu's experts_fat) dst[j][0 .. k) = F16 of x[idx[j]][0 .. k), n rows
 void gather_f16(const float* x, size_t ldx, const int* idx, int n, int k, uint16_t* dst, cudaStream_t s);
 /// ... h[j * ldh + c] = F16 of silu(min(g, limit)) clamp(u, -limit, limit) (limit 0: none), g = gu[j][c] and u =
 /// gu[j][ff + c] (F16, the gate | up GEMM's rows) - ds4_iq's swiglu on those values
 void swiglu_gu16(const uint16_t* gu, int n, int ff, float limit, uint16_t* h, size_t ldh, cudaStream_t s);
+/// Fused 1-block-per-token prompt transition (T >= 32, hc == 4, E % 4 == 0, E <= 4096): updates x in place via
+/// post-normed (y + y_add) and immediately computes the next sublayer's hc_pre (post_next and RMS-normed cur) while x
+/// is still in registers (zero second DRAM read of x, zero partial buffer). post_next may alias post_prev.
+bool hc_post_pre_prompt(float* x, int T, int hc, int E, const float* y, const float* post_prev, const float* w_post,
+                        float eps, const float* fn, const float* scale, const float* base, float hc_eps, float mag,
+                        float* cur, float* post_next, const float* norm_w, float norm_eps, bool fn_by_element,
+                        cudaStream_t s, const float* y_add = nullptr);
+/// BF16-residual variants of prompt HC (halves x DRAM bandwidth on prompt chunks, full FP32 internal math)
+bool hc_post_pre_prompt_bf16(uint16_t* x16, int T, int hc, int E, const float* y, const float* post_prev,
+                             const float* w_post, float eps, const float* fn, const float* scale, const float* base,
+                             float hc_eps, float mag, float* cur, float* post_next, const float* norm_w, float norm_eps,
+                             bool fn_by_element, cudaStream_t s, const float* y_add = nullptr);
+bool hc_post_pre_prompt_bf16_fn16(uint16_t* x16, int T, int hc, int E, const float* y, const float* post_prev,
+                                  const float* w_post, float eps, const uint16_t* fn16, const float* scale,
+                                  const float* base, float hc_eps, float mag, float* cur, float* post_next,
+                                  const float* nw, float neps, cudaStream_t s, const float* y_add = nullptr,
+                                  float* amax_out = nullptr, uint16_t* cur_bf16 = nullptr, bool cur_as_f16 = false,
+                                  bool y_bf16 = false);
+bool hc_pre_prompt_bf16(const uint16_t* x16, int T, int hc, int E, const float* fn, const float* scale,
+                        const float* base, float eps, float hc_eps, float mag, float* cur, float* post,
+                        const float* norm_w, float norm_eps, bool fn_by_element, cudaStream_t s);
+void hc_post_norm_prompt_bf16(uint16_t* x16, int T, int hc, int E, const float* y, const float* post, const float* w,
+                              float eps, cudaStream_t s, const float* y_add = nullptr, bool y_bf16 = false);
+void expand_streams_bf16(const float* e, int T, int hc, int E, uint16_t* x16, cudaStream_t s);
+void expand_streams_bf16_from_bf16(const uint16_t* e16, int T, int hc, int E, uint16_t* x16, cudaStream_t s);
+/// Fast dense prompt GEMM helpers (FP8 E4M3 for sm_89+ 170 TFLOPS cublasLt, per-row INT8, and 2D F16->F32)
+void to_i8_row(const float* x, size_t ldx, int T, int K, int8_t* xq, float* xsc, cudaStream_t s);
+void q80_to_i8_row(const uint8_t* w, size_t w_ld, int N, int K, int8_t* wq, float* wsc, cudaStream_t s);
+void i32_scale_to_f32(float* y, size_t ldy, int T, int N, const float* xsc, const float* wsc, float alpha,
+                      cudaStream_t s);
+void f16_to_f32_2d(const uint16_t* src, float* dst, size_t ldy, int T, int N, cudaStream_t s);
+void to_fp8_e4m3_tensor(const float* x, size_t ldx, int T, int K, uint8_t* x8, float* amax_tmp, float* scale_out,
+                        cudaStream_t s, bool amax_precomputed = false);
+void to_fp8_e4m3_tensor_f16(const uint16_t* x16, int T, int K, uint8_t* x8, const float* amax_in, float* scale_out,
+                            cudaStream_t s);
+void to_fp8_e4m3_tensor_bf16(const uint16_t* x16, int T, int K, uint8_t* x8, const float* amax_in, float* scale_out,
+                             cudaStream_t s);
+/// Native Blackwell (sm_120a) NVFP4 (CUDA_R_4F_E2M1 + VEC16_UE4M3) block-scaled quantization helpers
+size_t nvfp4_sf_bytes(int rows, int K);
+void q80_to_nvfp4_vec16(const uint8_t* w, size_t w_ld, int N, int K, uint8_t* w4, uint8_t* sf, float prescale,
+                        cudaStream_t s);
+void bf16_w_to_nvfp4_vec16(const uint16_t* w, size_t w_ld_bytes, int N, int K, uint8_t* w4, uint8_t* sf, float prescale,
+                           cudaStream_t s);
+void to_nvfp4_vec16_f32(const float* x, size_t ldx, int T, int K, uint8_t* x4, uint8_t* sf, float prescale,
+                        cudaStream_t s, int Tp = 0);
+void to_nvfp4_vec16_f16(const uint16_t* x16, int T, int K, uint8_t* x4, uint8_t* sf, float prescale, cudaStream_t s,
+                        int Tp = 0);
+void to_nvfp4_vec16_bf16(const uint16_t* x16, int T, int K, uint8_t* x4, uint8_t* sf, float prescale, cudaStream_t s,
+                         int Tp = 0);
+void swiglu_to_nvfp4_vec16(const float* gate, const float* up, int T, int K, uint8_t* x4, uint8_t* sf, float prescale,
+                           cudaStream_t s, int Tp = 0);
+void sigmoid_mul_f16_to_nvfp4_vec16(const uint16_t* a16, const float* g, int T, int K, uint8_t* x4, uint8_t* sf,
+                                    float prescale, cudaStream_t s, int Tp = 0);
+bool hc_post_pre_prompt_bf16_fn16_nvfp4(uint16_t* x16, int T, int Tp, int hc, int E, const float* y,
+                                        const float* post_prev, const float* w_post, float eps, const uint16_t* fn16,
+                                        const float* scale, const float* base, float hc_eps, float mag,
+                                        float* post_next, const float* nw, float neps, uint8_t* x4, uint8_t* xsf,
+                                        float prescale, cudaStream_t s, const float* y_add = nullptr,
+                                        uint16_t* cur_16 = nullptr, bool cur_as_f16 = false, bool y_bf16 = false);
+bool hc_pre_prompt_bf16_fn16_nvfp4(const uint16_t* x16, int T, int Tp, int hc, int E, const uint16_t* fn16,
+                                   const float* scale, const float* base, float eps, float hc_eps, float mag,
+                                   float* post_next, const float* nw, float neps, uint8_t* x4, uint8_t* xsf,
+                                   float prescale, cudaStream_t s);
+bool rmsnorm_to_nvfp4_vec16(const float* x, int T, int Tp, int K, const float* nw, float eps, uint8_t* x4,
+                            uint8_t* xsf, float prescale, cudaStream_t s);
+void extract_nvfp4_tail_rows(const uint8_t* x4, const uint8_t* xsf, int T0, int Tr, int K, int N_tail,
+                             uint8_t* tail_x4, uint8_t* tail_xsf, cudaStream_t s);
+inline size_t ring_fp4_32_bytes(size_t n) { return (((n / 2) + 255) & ~255ull) + (((n / 32) * 2 + 255) & ~255ull); }
+void ce_quant_fp4_32(const float* in, uint8_t* pkt, size_t n, cudaStream_t s);
+void ce_dequant_add_quant_fp4_32(float* out, const uint8_t* recv_pkt, uint8_t* send_pkt, size_t n, bool wb,
+                                 cudaStream_t s, uint16_t* out_bf16 = nullptr);
+void ce_dequant_q8_add_quant_fp4_32(float* out, const uint8_t* recv_q8_pkt, uint8_t* send_fp4_pkt, size_t n, bool wb,
+                                    cudaStream_t s);
+void ce_dequant_fp4_32(float* out, const uint8_t* pkt, size_t n, cudaStream_t s, bool out_bf16 = false);
+void ce_dequant_fp4_32_pair(float* out, const uint8_t* pkt0, size_t n0, const uint8_t* pkt1, size_t n1,
+                            cudaStream_t s, bool out_bf16 = false);
+void to_fp8_e4m3_rows(const float* x, int T, int K, uint8_t* x8, float* xsc, cudaStream_t s);
+void q80_to_fp8_e4m3(const uint8_t* w, size_t w_ld, int N, int K, uint8_t* w8, float prescale, cudaStream_t s);
+void bf16_to_fp8_e4m3(const uint16_t* w, size_t w_ld_bytes, int N, int K, uint8_t* w8, float prescale, cudaStream_t s);
+void bf16_to_f16(const uint16_t* w, size_t w_ld_bytes, int N, int K, uint16_t* w16, cudaStream_t s);
+void f16_to_fp8_e4m3_tensor(const uint16_t* x16, int T, int K, uint8_t* x8, float* amax_tmp, float* scale_out,
+                            cudaStream_t s);
+void kv_deq_fp8_k_vt(const uint16_t* cache, int ring, int kv_lora, int n_rot, int k0, int n, int n_pad, int dst_off,
+                     int vt_stride, uint8_t* K8, uint8_t* VT8, float prescale, cudaStream_t s);
+void q80_to_fp8_e4m3_dyn(const uint8_t* w, size_t w_ld, int N, int K, uint8_t* w8, float* amax_tmp, float* scale_out,
+                         cudaStream_t s);
+/// Softmax over FP16 pre-scaled scores (half DRAM traffic vs FP32 attn_softmax)
+void attn_softmax_f16(const uint16_t* S16, size_t ldS, int T, int H, int nkr, int k0, const int* pos, int window,
+                      const float* mask, size_t ldm, const float* sinks, uint16_t* P, size_t ldP, cudaStream_t s,
+                      int nv = -1);
+void attn_softmax_f16_to_fp8(const uint16_t* S16, size_t ldS, int T, int H, int nkr, int k0, const int* pos,
+                             int window, const float* mask, size_t ldm, const float* sinks, uint8_t* P8, size_t ldP,
+                             float p_prescale, cudaStream_t s, int nv = -1);
 /// dst[i] = the F32 of BF16 src[i] (exact), n values
 void bf16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s);
 void f16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s);
@@ -369,10 +472,36 @@ void f16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s);
 /// (slot non-null: the bounds over the n_slots slots, an entry without one left out - row_of -1, its weight zeroed when
 /// w is given)
 void moe_sort(const int* ids, int T, int n_used, int n_exp, int* bounds, int* tok, int* row_of, cudaStream_t s,
-              const int* slot = nullptr, float* w = nullptr, int n_slots = 0);
+              const int* slot = nullptr, float* w = nullptr, int n_slots = 0, const float* rw_in = nullptr,
+              float* rw_sorted = nullptr);
 /// out[t] = sum_j w[t][j] y[row_of[t n_used + j]] (rows of n; row_of -1: skipped)
 void moe_combine(const float* y, const int* row_of, const float* w, int T, int n_used, int n, float* out,
                  cudaStream_t s, bool accumulate = false);
+/// Same as moe_combine reading FP16 expert outputs (half DRAM traffic, used with INT8 TC Q4_0 MoE down kernel)
+void moe_combine_f16(const uint16_t* y16, const int* row_of, const float* w, int T, int n_used, int n, float* out,
+                     cudaStream_t s, bool accumulate = false);
+/// GPU-side compact BM tile builder for prompt MoE (zero host sync): builds (expert << 16 | r_tile) list from bounds
+void moe_build_tiles(const int* bounds, int n_exp, uint32_t* tiles, int* n_tiles, int max_tiles, cudaStream_t s,
+                     int bm = 64);
+/// Compact-tile BK=128 Q4_0 x Q8_0 INT8 Tensor Core prompt MoE (sm_80+): fused gate/up + SwiGLU + Q8_0 requant,
+/// and BM=64 x BN=64 Q4_0 x Q8_0 down projection writing FP16 sy16
+void moe_q40_gu_bk128(const uint8_t* wbase, size_t stride, size_t tr_g, size_t tr_u, int K, int N, float limit,
+                      const int* bounds, const int* tok, const uint32_t* tiles, const int* d_ntiles, int max_grid_x,
+                      const int8_t* xq, const float* xd, int8_t* hq, float* hd, cudaStream_t s);
+void moe_q40_down_bm64_bn64(const uint8_t* wbase, size_t stride, size_t tr_d, int K, int N, const int* bounds,
+                            const uint32_t* tiles, const int* d_ntiles, int max_grid_x, const int8_t* hq,
+                            const float* hd, uint16_t* sy16, cudaStream_t s, const int* tok = nullptr,
+                            const float* rw_sorted = nullptr, float* latout = nullptr, int T = 0,
+                            bool accumulate = false);
+/// Q4_0 -> FP8 E4M3 Tensor Core prompt MoE (sm_89+): fused gate/up + SwiGLU -> FP8 h8, and fused L2-atomic down
+/// directly into latout (eliminating sy16 write + moe_combine_f16)
+void moe_q40_gu_fp8(const uint8_t* wbase, size_t stride, size_t tr_g, size_t tr_u, int K, int N, float limit,
+                    const int* bounds, const int* tok, const uint32_t* tiles, const int* d_ntiles, int max_grid_x,
+                    const uint8_t* x8, const float* xsc, uint8_t* h8, float h_prescale, bool f32_acc, cudaStream_t s);
+void moe_q40_down_fp8_atomic(const uint8_t* wbase, size_t stride, size_t tr_d, int K, int N, int T,
+                             const int* bounds, const int* tok, const float* rw, const uint32_t* tiles,
+                             const int* d_ntiles, int max_grid_x, const uint8_t* h8, float inv_hscale, float* latout,
+                             bool accumulate, bool f32_acc, cudaStream_t s, bool use_bm128 = false);
 /// Tensor parallel (hy4_tp.hpp): the members' partial sums through pinned host memory.  publish: n floats of src to
 /// dst (mapped host memory), then *flag = v once every block's are written (counter: a device word of zero, the
 /// blocks' tally); wait_pull: once *flag (mapped) reaches v (wrapping compare), n floats of src (mapped) into dst;
@@ -433,6 +562,10 @@ void split3(const void* src, void* a, size_t na, void* b, size_t nb, void* c, si
 /// Same as pack3/split3, packing the first segment (na F32 values, na even) as BF16 (na/2 uint32 words) over the wire.
 void pack3_bf16(const float* a, size_t na, const void* b, size_t nb, const void* c, size_t nc, void* dst, cudaStream_t s);
 void split3_bf16(const void* src, float* a, size_t na, void* b, size_t nb, void* c, size_t nc, cudaStream_t s);
+/// Prompt-chunk Q8_0 route pack/split: packs (xq[T*lat] bytes, xd[T*lat/32] floats, ids[T*16], rw[T*16]) = 3.4x smaller
+void pack_route_q8(const int8_t* xq, const float* xd, const int* ids, const float* rw, int T, int lat, void* dst,
+                   cudaStream_t s);
+void split_route_q8(const void* src, int8_t* xq, float* xd, int* ids, float* rw, int T, int lat, cudaStream_t s);
 /// Heterogeneous Lead + Expert-Helper mailbox (single-block coherent zero-copy for token windows):
 /// publish_req: Lead writes (lat[T*lat_dim], ids[T*nu], rw[T*nu]) to mapped host `dst` and sets *flag = v.
 /// wait_pull_req: Helper waits for *flag >= v and pulls (lat, ids, rw) with fresh loads.
@@ -501,6 +634,39 @@ inline bool rdna_gemm_bf16_tn(const uint16_t*, int, int, int, const uint16_t*, i
 /// brings its largest under 2^15: no overflow), the factor 2^s in sc[row]; unpack16 back (h * sc)
 void pack16_rows(const float* x, int rows, int E, uint16_t* h, float* sc, cudaStream_t s);
 void unpack16_rows(const uint16_t* h, const float* sc, int rows, int E, float* y, cudaStream_t s);
+/// P2P Ring prompt AllReduce wire codecs & 1-kernel uint4 P2P Push Ring (Q8_64 1.03125 B/elem, Q6_64 0.78125 B/elem, BF16 2 B/elem)
+inline size_t ring_q8_64_bytes(size_t n) { return ((n + 255) & ~255ull) + (((n / 64) * 2 + 255) & ~255ull); }
+inline size_t ring_q6_64_bytes(size_t n) { return ((((n / 64) * 48) + 255) & ~255ull) + (((n / 64) * 2 + 255) & ~255ull); }
+struct RingDev {
+    uint8_t* recv[2] = {};
+    unsigned* rflg[2] = {};
+    unsigned* aflg[2] = {};
+    unsigned* lcnt = nullptr;
+    unsigned* lgen = nullptr;
+};
+void p2p_ring_q8(int r, int tp, float* buf, size_t sl, unsigned v, RingDev me, RingDev nxt, RingDev prv, int blocks,
+                 cudaStream_t s, const uint8_t* hbuf = nullptr, const unsigned* hflg_rdy = nullptr,
+                 unsigned* hflg_ack = nullptr);
+void p2p_ring_q6(int r, int tp, float* buf, size_t sl, unsigned v, RingDev me, RingDev nxt, RingDev prv, int blocks,
+                 cudaStream_t s, const uint8_t* hbuf = nullptr, const unsigned* hflg_rdy = nullptr,
+                 unsigned* hflg_ack = nullptr);
+void p2p_ring_bf16(int r, int tp, float* buf, size_t sl, unsigned v, RingDev me, RingDev nxt, RingDev prv, int blocks,
+                   cudaStream_t s, const uint8_t* hbuf = nullptr, const unsigned* hflg_rdy = nullptr,
+                   unsigned* hflg_ack = nullptr);
+void quant_q8_64(const float* in, uint8_t* pkt, size_t n, cudaStream_t s);
+void dequant_q8_64(float* out, const uint8_t* pkt, size_t n, cudaStream_t s);
+void dequant_add_q8_64(float* acc, const uint8_t* pkt, size_t n, cudaStream_t s);
+void ce_dequant_add_quant_q8_64(float* out, const uint8_t* recv_pkt, uint8_t* send_pkt, size_t n, bool wb,
+                                cudaStream_t s);
+void ce_dequant_q8_add_quant_q6_64(float* out, const uint8_t* recv_q8_pkt, uint8_t* send_q6_pkt, size_t n, bool wb,
+                                   cudaStream_t s);
+void ce_quant_q6_64(const float* in, uint8_t* pkt, size_t n, cudaStream_t s);
+void ce_dequant_add_quant_q6_64(float* out, const uint8_t* recv_pkt, uint8_t* send_pkt, size_t n, bool wb,
+                                cudaStream_t s, uint16_t* out_bf16 = nullptr);
+void ce_dequant_q6_64(float* out, const uint8_t* pkt, size_t n, cudaStream_t s, bool out_bf16 = false);
+void quant_bf16_1d(const float* in, uint16_t* out, size_t n, cudaStream_t s);
+void dequant_bf16_1d(float* out, const uint16_t* in, size_t n, cudaStream_t s);
+void dequant_add_bf16_1d(float* acc, const uint16_t* in, size_t n, cudaStream_t s);
 /// x[t][s] = e[t] for every stream s < hc (the window's embeddings into the hyper-connections' streams)
 void expand_streams(const float* e, int T, int hc, int E, float* x, cudaStream_t s);
 /// The waits that gave up since the start (this device's)
