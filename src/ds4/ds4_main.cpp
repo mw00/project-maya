@@ -1556,6 +1556,16 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                           (double) (s.store_hits - s_dec.store_hits) / fed, (double) (s.store_misses - s_dec.store_misses) / fed,
                           (s.store_wait_ms - s_dec.store_wait_ms) / fed);
             out += b;
+            std::snprintf(b, sizeof b,
+                          " store_guess=%.3f store_guse=%.3f store_gwaste=%.3f store_cancel=%.3f store_evict=%.3f store_noslot=%.3f store_put=%.3f",
+                          (double) (s.store_guesses - s_dec.store_guesses) / fed,
+                          (double) (s.store_guess_used - s_dec.store_guess_used) / fed,
+                          (double) (s.store_guess_wasted - s_dec.store_guess_wasted) / fed,
+                          (double) (s.store_cancelled - s_dec.store_cancelled) / fed,
+                          (double) (s.store_evicted - s_dec.store_evicted) / fed,
+                          (double) (s.store_no_slot - s_dec.store_no_slot) / fed,
+                          (double) (s.store_put - s_dec.store_put) / fed);
+            out += b;
         }
         if (s.helper_held > 0) {   // (DS4_HELPER: experts a token the helper GPU computed, the CPU lane for it after
                                    //  a failure; the service thread's wait for it, ms a token; its pool; failed)
