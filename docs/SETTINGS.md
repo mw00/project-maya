@@ -1413,6 +1413,26 @@ To measure it against the page cache (one model, the same prompts, both ways): a
 cache emptied before each run, `--n` decodes of the same prompts with and without `--ssd-cache auto`, comparing decode
 tok/s, `decode reads from the disk` and the `RAM store` line.
 
+### EXL3 flat and 2-part striped stores
+
+Standard EXL3 checkpoints spread each expert across nine unaligned safetensors entries. The repack tool converts each routed expert into a 4096-byte-aligned pre-packed GPU blob and writes a manifest in the pack directory. The store can live in one flat file or split evenly across two files for parallel reads on two drives.
+
+```bash
+# Single-file 4K-aligned flat store
+python tools/ds4/repack_exl3_store.py --pack /path/to/pack --out /nvme0/exl3_store.bin
+
+# Two-part intra-expert striped store across two drives
+python tools/ds4/repack_exl3_store.py --pack /path/to/pack --out /nvme0/exl3_store_0.bin /nvme1/exl3_store_1.bin
+```
+
+When a manifest is present and experts stay on disk, the engine opens the store automatically. Decode uses the RAM store, zero-copy PCIe streaming, and direct unbuffered reads for cold misses. Prompt prefill uses the streaming path with VRAM slot borrowing and larger prompt chunks; it serves resident experts from the RAM store and reads cold experts directly from the store files.
+
+```text
+DS4_EXL3_STORE (or MAYA_DS4_EXL3_STORE)
+  Default: auto-detect <pack>/exl3-store.txt
+  Set to a manifest path to override, or 0 / off to disable the EXL3 store.
+```
+
 ## DeepSeek: explicit RAM residency
 
 These independent settings are off by default. They are for Linux hosts with enough physical RAM to hold the
