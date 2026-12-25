@@ -159,7 +159,7 @@ class Manifest(unittest.TestCase):
         """Hy4.1-Flash manifest points to live shared files and all four published trunks on peasantsmith/Hy4.1-Flash-Maya-GGUF."""
         self.assertEqual(TABLE41["name"], "Hy4.1-Flash")
         self.assertEqual(TABLE41["repo"], "peasantsmith/Hy4.1-Flash-Maya-GGUF")
-        self.assertEqual(TABLE41["revision"], "c57078f21c6e7b34a3a714bf6821a7f74b763d34")
+        self.assertEqual(TABLE41["revision"], "d6f9a0ef1fe3d755888ebb8c3c2ece3e3e753e9d")
         self.assertEqual([k for k in maya.HY41_QUANTS if maya.hy4_published(k)],
                          ["41-maya-xs", "41-maya-s", "41-maya-m", "41-maya-l"])
         self.assertEqual(TABLE41["ngram"], {
