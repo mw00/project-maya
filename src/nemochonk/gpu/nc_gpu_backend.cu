@@ -29250,6 +29250,23 @@ class cuda_backend final : public backend {
         return fl_dev_[di][b][j / (size_t) kFlChunk] + (j % (size_t) kFlChunk) * fl_eb_;
     }
     uint8_t *    fl_host_[2] = {};
+    // MAYA_NC_PROMPT_FLOW_RING=R (opt-in, 2..64): the host side a ring of R chunks of kFlChunk experts shared by the
+    // cards (fl_host_[1] aliases fl_host_[0]) instead of two slabs of C a card - the pinned host bytes no longer grow
+    // with C (413: C=192 pinned 6.3 GB and tripped the RAM floor); each chunk's card copy follows its helper copy
+    static constexpr int kFlRingMax = 64;
+    int          fl_ring_R_ = -1;            // (-1: not read yet, 0: off)
+    int          fl_ring_k_ = 0;
+    int          fl_ring_last_[kFlRingMax] = {};
+    cudaEvent_t  fl_ring_d2h_[kFlRingMax] = {};
+    cudaEvent_t  fl_ring_free_[kFlRingMax][kMaxTpDevs] = {};
+    int fl_ring() {
+        if (fl_ring_R_ < 0) {
+            const char * v = std::getenv("MAYA_NC_PROMPT_FLOW_RING");
+            const int r = v ? std::atoi(v) : 0;
+            fl_ring_R_ = (r >= 2 && r <= kFlRingMax) ? r : 0;
+        }
+        return fl_ring_R_;
+    }
     cudaStream_t fl_hst_ = nullptr;
     cudaStream_t fl_cst_[kMaxTpDevs] = {};
     cudaEvent_t  fl_ev_h_[2] = {};
@@ -31835,6 +31852,17 @@ class cuda_backend final : public backend {
     // the two pinned staging buffers (tp_n x C experts each): held only while a prompt is lent - pinned pages are
     // RAM the page cache (the NVMe tier's experts, the helper's mapped ones) cannot have during decode
     bool fl_host_alloc() {
+        if (fl_ring() > 0) {
+            if (fl_host_[0]) { return true; }
+            void * p = nullptr;
+            if (cudaHostAlloc(&p, (size_t) fl_ring_R_ * (size_t) kFlChunk * fl_eb_, cudaHostAllocPortable) != cudaSuccess ||
+                !p) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            fl_host_[0] = fl_host_[1] = reinterpret_cast<uint8_t *>(p);
+            return true;
+        }
         const size_t bytes = (size_t) tp_n_ * (size_t) fl_C_ * fl_eb_;
         for (int b = 0; b < 2; ++b) {
             if (fl_host_[b]) { continue; }
@@ -31849,6 +31877,11 @@ class cuda_backend final : public backend {
         return true;
     }
     void fl_host_free() {
+        if (fl_ring_R_ > 0) {
+            if (fl_host_[0]) { cudaFreeHost(fl_host_[0]); }
+            fl_host_[0] = fl_host_[1] = nullptr;
+            return;
+        }
         for (int b = 0; b < 2; ++b) {
             if (fl_host_[b]) { cudaFreeHost(fl_host_[b]); fl_host_[b] = nullptr; }
         }
@@ -31892,6 +31925,20 @@ class cuda_backend final : public backend {
                     NCCK(cudaEventRecord(fl_ev_h_[b], fl_hst_));
                 }
             }
+        }
+        for (int k = 0; k < fl_ring_R_ && ok; ++k) {   // (ring: a helper copy event a chunk, a card copy event a card)
+            fl_ring_last_[k] = -1;
+            cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+            ok = cudaEventCreateWithFlags(&fl_ring_d2h_[k], cudaEventDisableTiming) == cudaSuccess;
+            for (int di = 0; di < tp_n_ && ok; ++di) {
+                cudaSetDevice(devs_[(size_t) di].runtime);
+                ok = cudaEventCreateWithFlags(&fl_ring_free_[k][di], cudaEventDisableTiming) == cudaSuccess;
+            }
+        }
+        if (ok && fl_ring_R_ > 0) {
+            std::fprintf(stderr, "maya-nemochonk: prompt flow: host side a ring of %d chunks of %d experts (%.0f MiB) "
+                         "(MAYA_NC_PROMPT_FLOW_RING)\n", fl_ring_R_, kFlChunk,
+                         (double) fl_ring_R_ * (double) kFlChunk * (double) fl_eb_ / (double) (1ull << 20));
         }
         cudaSetDevice(devs_[0].runtime);
         if (!ok) {
@@ -31943,6 +31990,56 @@ class cuda_backend final : public backend {
             load[best] += (double) l.exp_score[c[i]] + 1.0;
         }
         DevCtx & h = devs_[(size_t) helper_di_];
+        if (fl_ring_R_ > 0) {   // (MAYA_NC_PROMPT_FLOW_RING: chunk by chunk, the cards in turn, through the ring)
+            for (int di = 0; di < tp_n_; ++di) {   // (the order fl_use reads h_up / h_dn in: card by card)
+                for (const uint32_t e : p.ids[di]) {
+                    p.h_up.push_back(l.helper_up_ptrs_h[e]);
+                    p.h_dn.push_back(l.helper_dn_ptrs_h[e]);
+                }
+                cudaSetDevice(devs_[(size_t) di].runtime);
+                NCCK(cudaStreamWaitEvent(fl_cst_[di], fl_ev_use_[di][b], 0));   // (slab b: its last block done)
+            }
+            size_t pos[kMaxTpDevs] = {};
+            for (bool any = true; any;) {
+                any = false;
+                for (int di = 0; di < tp_n_; ++di) {
+                    const size_t n = p.ids[di].size();
+                    if (pos[di] >= n) { continue; }
+                    any = true;
+                    const size_t m = std::min(n - pos[di], (size_t) kFlChunk);
+                    const int k = fl_ring_k_;
+                    fl_ring_k_ = (fl_ring_k_ + 1) % fl_ring_R_;
+                    uint8_t * hs = fl_host_[0] + (size_t) k * (size_t) kFlChunk * fl_eb_;
+                    cudaSetDevice(h.runtime);
+                    if (fl_ring_last_[k] >= 0) { NCCK(cudaStreamWaitEvent(fl_hst_, fl_ring_free_[k][fl_ring_last_[k]], 0)); }
+                    for (size_t j = 0; j < m; ++j) {
+                        const uint32_t e = p.ids[di][pos[di] + j];
+                        NCCK(cudaMemcpyAsync(hs + j * fl_eb_, l.helper_up_ptrs_h[e], l.up_stride, cudaMemcpyDeviceToHost,
+                                             fl_hst_));
+                        NCCK(cudaMemcpyAsync(hs + j * fl_eb_ + l.up_stride, l.helper_dn_ptrs_h[e], l.dn_stride,
+                                             cudaMemcpyDeviceToHost, fl_hst_));
+                    }
+                    NCCK(cudaEventRecord(fl_ring_d2h_[k], fl_hst_));
+                    cudaSetDevice(devs_[(size_t) di].runtime);
+                    NCCK(cudaStreamWaitEvent(fl_cst_[di], fl_ring_d2h_[k], 0));
+                    NCCK(cudaMemcpyAsync(fl_slot(di, b, pos[di]), hs, m * fl_eb_, cudaMemcpyHostToDevice, fl_cst_[di]));
+                    NCCK(cudaEventRecord(fl_ring_free_[k][di], fl_cst_[di]));
+                    fl_ring_last_[k] = di;
+                    pos[di] += m;
+                }
+            }
+            for (int di = 0; di < tp_n_; ++di) {
+                cudaSetDevice(devs_[(size_t) di].runtime);
+                NCCK(cudaEventRecord(fl_ev_c_[di][b], fl_cst_[di]));
+                fl_n_exp_ += p.ids[di].size();
+                fl_bytes_ += p.ids[di].size() * fl_eb_;
+            }
+            cudaSetDevice(h.runtime);
+            NCCK(cudaEventRecord(fl_ev_h_[b], fl_hst_));
+            ++fl_n_blocks_;
+            cudaSetDevice(devs_[0].runtime);
+            return;
+        }
         cudaSetDevice(h.runtime);
         for (int di = 0; di < tp_n_; ++di) { NCCK(cudaStreamWaitEvent(fl_hst_, fl_ev_c_[di][b], 0)); }
         uint8_t * hb = fl_host_[b];
