@@ -95,7 +95,11 @@ def write_tiny_gguf(out_path: pathlib.Path, seed: int = 0, pattern: str = "M-M*E
                     mtp_sidecar: pathlib.Path | None = None,
                     mtp_include_globals: bool = False,
                     mtp_perturb_embd: bool = False,
+                    gdp_decay_lower_bound: float | None = None,
+                    mtp_shortcut: bool = True,
                     *, kvarn: bool = False) -> dict:
+    """gdp_decay_lower_bound: params.gdp.decay.lower_bound (written as nemochonk.ssm.decay_min; None: no bound, as
+    Nano). mtp_shortcut: params.mtp.shortcut_moe (False: an MTP MoE without shortcut_moe_pre_norm, as Flash)."""
     sharing = ",".join("full" if c == "*" else "off" for c in pattern)
     params = S.make_params(
         pattern=pattern, sharing=sharing,
@@ -105,7 +109,7 @@ def write_tiny_gguf(out_path: pathlib.Path, seed: int = 0, pattern: str = "M-M*E
         index_topk=2048 if kvarn else 3, index_heads=4 if kvarn else 2, index_dim=128 if kvarn else 4,
         moe_experts=8, moe_topk=3, moe_intermediate=64, moe_latent=32, moe_shared=1,
         routed_scale=3.16, router_bias_space="score", num_residuals=3, max_forget=0.1,
-        mtp=mtp,
+        mtp=mtp, gdp_decay_lower_bound=gdp_decay_lower_bound, mtp_shortcut=mtp_shortcut,
     )
     if kvarn:
         # Allow selected reads past the longest tail and ring wrap without a 1M-row cache.
@@ -174,6 +178,8 @@ def write_tiny_gguf(out_path: pathlib.Path, seed: int = 0, pattern: str = "M-M*E
         wr.add_uint32("nemochonk.ssm.conv_kernel", ck)
         wr.add_uint32("nemochonk.ssm.group_count", hk)
         wr.add_uint32("nemochonk.ssm.state_size", dk)
+        if gdp_decay_lower_bound is not None:
+            wr.add_float32("nemochonk.ssm.decay_min", float(gdp_decay_lower_bound))
         wr.add_uint32("nemochonk.ssm.time_step_rank", hv)
         wr.add_uint32("nemochonk.ssm.inner_size", hv * dv)
         wr.add_string("nemochonk.router_bias_space", moe["router_bias_space"])
@@ -215,7 +221,8 @@ def write_tiny_gguf(out_path: pathlib.Path, seed: int = 0, pattern: str = "M-M*E
         af32(p + "indexer.attn_k.weight", f32_of(tensors, mp + "attention.indexer.wk.weight"))
         af32(p + "indexer.proj.weight", f32_of(tensors, mp + "attention.indexer.weights_proj.weight"))
         af32(p + "ffn_norm.weight", f32_of(tensors, mp + "ffn_norm.weight"))
-        af32(p + "ffn_pre_exp_norm.weight", f32_of(tensors, mp + "shortcut_moe_pre_norm.weight"))
+        if mtp_shortcut:
+            af32(p + "ffn_pre_exp_norm.weight", f32_of(tensors, mp + "shortcut_moe_pre_norm.weight"))
         af32(p + "ffn_gate_inp.weight", f32_of(tensors, mp + "gate.weight"))
         af32(p + "exp_probs_b.bias", f32_of(tensors, mp + "router_biases"))
         af32(p + "ffn_latent_down.weight", f32_of(tensors, mp + "routed_expert_down_proj.weight"))
@@ -344,6 +351,94 @@ def write_tiny_gguf(out_path: pathlib.Path, seed: int = 0, pattern: str = "M-M*E
         mw.write(mtp_sidecar)
     params_path = out_path.with_suffix(".params.json")
     params_path.write_text(json.dumps(params, indent=2))
+    return params
+
+
+def _flatten_params(wr: GGUFWriter, prefix: str, obj: dict) -> None:
+    """params.json members as the Maya GGUFs carry them: nemochonk.params.<path>, nulls as the string "null",
+    lists of scalars joined by ","."""
+    for k, v in obj.items():
+        key = prefix + k
+        if isinstance(v, dict):
+            _flatten_params(wr, key + ".", v)
+        elif v is None:
+            wr.add_string(key, "null")
+        elif isinstance(v, bool):
+            wr.add_bool(key, v)
+        elif isinstance(v, int):
+            (wr.add_uint32 if v >= 0 else wr.add_int32)(key, v)
+        elif isinstance(v, float):
+            wr.add_float32(key, v)
+        elif isinstance(v, str):
+            wr.add_string(key, v)
+        elif isinstance(v, list):
+            wr.add_string(key, ",".join(str(x).lower() if isinstance(x, bool) else str(x) for x in v))
+
+
+def write_tiny_mistral_gguf(out_path: pathlib.Path, seed: int = 0, pattern: str = "M-M*E*E*EME",
+                            write_checkpoint: pathlib.Path | None = None, mtp: bool = False,
+                            gdp_decay_lower_bound: float | None = None, mtp_shortcut: bool = True) -> dict:
+    """The same tiny model in the "mistral layout" (the consolidated checkpoint names, as the Maya GGUFs): every
+    checkpoint tensor under its own name (BF16 as F32), the routed experts of a layer stacked into
+    <prefix>.experts.w1/w2.weight (MXFP4), params.json flattened into nemochonk.params.*. The GDP decay bound and the
+    MTP shortcut are params.gdp.decay.lower_bound and params.mtp.shortcut_moe, as in the released checkpoints."""
+    sharing = ",".join("full" if c == "*" else "off" for c in pattern)
+    params = S.make_params(
+        pattern=pattern, sharing=sharing,
+        dim=16, hidden_dim=32, head_dim=128, n_heads=2, n_kv_heads=1, vocab_size=32,
+        gdp_heads=2, gdp_qk_dim=128, gdp_v_dim=64, gdp_householders=3, gdp_conv=4,
+        index_topk=3, index_heads=2, index_dim=4,
+        moe_experts=8, moe_topk=3, moe_intermediate=64, moe_latent=32, moe_shared=1,
+        routed_scale=3.16, router_bias_space="score", num_residuals=3, max_forget=0.1,
+        mtp=mtp, gdp_decay_lower_bound=gdp_decay_lower_bound, mtp_shortcut=mtp_shortcut,
+    )
+    if write_checkpoint is not None:
+        S.write_checkpoint(write_checkpoint, params, seed=seed)
+    tensors = S.make_weights(params, seed=seed)
+    moe = params["moe"]
+    E = int(moe["num_experts"])
+    w = GGUFWriter()
+    w.add_string("general.architecture", "nemochonk")
+    w.add_string("general.name", "NemoChonk tiny synthetic (mistral layout)")
+    w.add_uint32("nemochonk.vocab_size", int(params["vocab_size"]))
+    w.add_uint32("nemochonk.context_length", int(params["max_position_embeddings"]))
+    w.add_uint32("nemochonk.embedding_length", int(params["dim"]))
+    w.add_uint32("nemochonk.feed_forward_length", int(params["hidden_dim"]))
+    w.add_uint32("nemochonk.attention.head_count", int(params["n_heads"]))
+    w.add_uint32("nemochonk.attention.head_count_kv", int(params["n_kv_heads"]))
+    w.add_uint32("nemochonk.attention.key_length", int(params["head_dim"]))
+    w.add_uint32("nemochonk.attention.value_length", int(params["head_dim"]))
+    w.add_float32("nemochonk.attention.layer_norm_rms_epsilon", float(params["norm_eps"]))
+    w.add_uint32("nemochonk.expert_count", E)
+    w.add_uint32("nemochonk.expert_used_count", int(moe["num_experts_per_tok"]))
+    w.add_uint32("nemochonk.expert_feed_forward_length", int(moe["expert_hidden_dim"]))
+    w.add_uint32("nemochonk.expert_shared_count", int(moe["num_shared_experts"]))
+    w.add_float32("nemochonk.expert_weights_scale", float(moe["routed_scale"]))
+    w.add_string("nemochonk.hybrid_layer_pattern", pattern)
+    _flatten_params(w, "nemochonk.params.", params)
+    experts: dict[str, dict[int, str]] = {}
+    for name in sorted(tensors):
+        dtype, shape, raw = tensors[name]
+        if name.endswith(".qscale_weight") or name.endswith(".weight_scale"):
+            continue
+        if ".experts." in name:
+            pre, rest = name.split(".experts.", 1)
+            experts.setdefault(pre, {})[int(rest.split(".", 1)[0])] = pre
+            continue
+        w.add_tensor(name, np.ascontiguousarray(f32_of(tensors, name), dtype=np.float32))
+    latent = int(moe["expert_latent_dim"])
+    for pre in sorted(experts):
+        ffe = int(moe["expert_hidden_dim"])
+        up, dn = [], []
+        for e in range(E):
+            upb, _ = mxfp4_gguf_bytes(tensors, pre + f".experts.{e}.w1.weight", pre + f".experts.{e}.w1.weight_scale")
+            dnb, _ = mxfp4_gguf_bytes(tensors, pre + f".experts.{e}.w2.weight", pre + f".experts.{e}.w2.weight_scale")
+            up.append(upb.reshape(-1))
+            dn.append(dnb.reshape(-1))
+        w.add_tensor(pre + ".experts.w1.weight", np.concatenate(up), ggml_type="MXFP4", ne=(latent, ffe, E))
+        w.add_tensor(pre + ".experts.w2.weight", np.concatenate(dn), ggml_type="MXFP4", ne=(ffe, latent, E))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    w.write(out_path)
     return params
 
 

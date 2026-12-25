@@ -197,6 +197,11 @@ void read_hparams(const gguf_model_file & f, const std::string & path, hparams &
         const uint32_t v_hdim  = get_u32(f, "nemochonk.params.gdp.v_head_dim");
         hp.ssm_inner_size      = hp.ssm_dt_rank * v_hdim;
         hp.hc_mult             = get_u32(f, "nemochonk.params.residual.wide_residual.num_residuals");
+        // a null bound is flattened to the string "null": no bound
+        if (const gguf_kv * lb = f.kv("nemochonk.params.gdp.decay.lower_bound"); lb && lb->type != gv::str) {
+            hp.ssm_decay_min     = get_f32(f, "nemochonk.params.gdp.decay.lower_bound");
+            hp.has_ssm_decay_min = true;
+        }
 
         hp.head_count_kv.resize(hp.n_layer_all, 0);
         n_ff.assign(hp.n_layer_all, 0);
@@ -369,7 +374,9 @@ void load_sparse_and_ffn(const gguf_model_file & f, const hparams & hp, uint32_t
                 l.hc_moe_read = &need_in(f, p + "hc_moe_read.weight", {S});
                 check_float_vector(*l.hc_moe_read, "tensor");
             }
-            l.ffn_pre_exp_norm = &need_in(f, p + "ffn_pre_exp_norm.weight", {E});
+            // an MTP block may have no shortcut norm (its MoE then routes from the ffn-normed state)
+            l.ffn_pre_exp_norm = is_mtp ? opt_in(f, p + "ffn_pre_exp_norm.weight", {E})
+                                        : &need_in(f, p + "ffn_pre_exp_norm.weight", {E});
             l.ffn_gate_inp = &need_in(f, p + "ffn_gate_inp.weight", {E, hp.n_expert});
             l.ffn_exp_probs_b = &need_in(f, p + "exp_probs_b.bias", {hp.n_expert});
             l.ffn_latent_down = &need_in(f, p + "ffn_latent_down.weight", {E, L});
@@ -379,7 +386,7 @@ void load_sparse_and_ffn(const gguf_model_file & f, const hparams & hp, uint32_t
             l.ffn_down_exps = &need_in(f, p + "ffn_down_exps.weight", {F, L, hp.n_expert});
             l.ffn_up_shexp = &need_in(f, p + "ffn_up_shexp.weight", {E, F});
             l.ffn_down_shexp = &need_in(f, p + "ffn_down_shexp.weight", {F, E});
-            check_float_vector(*l.ffn_pre_exp_norm, "tensor");
+            if (l.ffn_pre_exp_norm) { check_float_vector(*l.ffn_pre_exp_norm, "tensor"); }
             check_float_vector(*l.ffn_exp_probs_b, "tensor");
             check_float_vector(*l.ffn_routed_norm, "tensor");
         }
@@ -805,7 +812,18 @@ std::unique_ptr<model> model::load(const std::string & path, const model_load_op
                         mtp_l.ffn_down = &need_in(f, mp + "ffn.ffn.w2.weight", {F, E});
                     } else {
                         const int64_t F = hp.n_ff_exp[hp.n_layer];
-                        mtp_l.ffn_pre_exp_norm = &need_in(f, mp + "shortcut_moe_pre_norm.weight", {E});
+                        // the MoE routes from the shortcut (the normed MTP input) when the block has one (Nano), else
+                        // from the post-attention ffn-normed state (NemoChonk Flash: mtp.shortcut_moe false)
+                        bool shortcut = f.tensor(mp + "shortcut_moe_pre_norm.weight") != nullptr;
+                        if (const gguf_kv * sk = f.kv("nemochonk.params.mtp.shortcut_moe"); sk && sk->type == gv::boolean) {
+                            const bool want = sk->u != 0;
+                            if (want != shortcut) {
+                                throw error(path + ": params.mtp.shortcut_moe is " + (want ? "true" : "false") +
+                                            " but the MTP block " + (shortcut ? "has" : "has no") +
+                                            " shortcut_moe_pre_norm.weight");
+                            }
+                        }
+                        mtp_l.ffn_pre_exp_norm = shortcut ? &need_in(f, mp + "shortcut_moe_pre_norm.weight", {E}) : nullptr;
                         mtp_l.ffn_gate_inp     = &need_in(f, mp + "gate.weight", {E, hp.n_expert});
                         mtp_l.ffn_exp_probs_b  = &need_in(f, mp + "router_biases", {hp.n_expert});
                         mtp_l.ffn_latent_down  = &need_in(f, mp + "routed_expert_down_proj.weight", {E, L});

@@ -51,8 +51,13 @@ struct hparams {
     uint32_t ssm_state_size = 0;
     uint32_t ssm_dt_rank = 0;
     uint32_t ssm_inner_size = 0;
+    // GDP: the lower bound of the log decay g = A * softplus(alpha + dt_bias), decay = exp(max(g, bound)). The model's
+    // own bound when it has one (mistral layout: params.gdp.decay.lower_bound, -20 for NemoChonk Flash; blk layout:
+    // ssm.decay_min); otherwise -80, the floor the engine has always used, so the models without a bound (Nano)
+    // compute what they always computed.
     float ssm_decay_min = 0.0f;
     bool has_ssm_decay_min = false;
+    float gdp_log_decay_min() const { return has_ssm_decay_min ? ssm_decay_min : -80.0f; }
 
     uint32_t hc_mult = 0;
 
@@ -120,7 +125,7 @@ struct layer_tensors {
 
     // MoE
     const gguf_tensor * hc_moe_read = nullptr;
-    const gguf_tensor * ffn_pre_exp_norm = nullptr;
+    const gguf_tensor * ffn_pre_exp_norm = nullptr;  // MTP block: null when its MoE has no shortcut (Flash)
     const gguf_tensor * ffn_gate_inp = nullptr;
     const gguf_tensor * ffn_exp_probs_b = nullptr;
     const gguf_tensor * ffn_latent_down = nullptr;
