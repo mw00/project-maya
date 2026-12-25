@@ -7477,10 +7477,35 @@ void hc_mix_split_bf16(const float* h, const uint16_t* fn16, int hcdim, int n_mi
                        float* pre, float* post, float* comb, cudaStream_t s) {
     hc_mix_split_t(h, fn16, hcdim, n_mix, T, eps, mixes, cnt, scale, base, hc, iters, hc_eps, pre, post, comb, s);
 }
+// (the vec8 hc kernels: a 256-thread, 8-float-at-a-time reduction whose summation order differs from the
+// 1024-thread hc_pre_norm4 / hc_post_inplace4_inv kernels; they are meant for sm_120+, where the 256-bit loads pay).
+// The dispatch is gated by compute capability so every arch compares the same summation order in the load-time HC
+// fuse self-check: the fused hc_split_pre_norm / hc_post_inplace kernels keep the 1024-thread order, so on an
+// older arch (sm89...) a vec8 old path would mismatch them at load.
+static bool hc_vec8_arch_ok() {
+#if defined(MAYA_USE_HIP)
+    return false;
+#else
+    static std::atomic<int> known[64];   // 0: not asked yet, 1: no, 2: yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int k = known[dev].load(std::memory_order_relaxed);
+    if (k == 0) {
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            cudaGetLastError();
+            major = 0;
+        }
+        k = major >= 12 ? 2 : 1;
+        known[dev].store(k, std::memory_order_relaxed);
+    }
+    return k == 2;
+#endif
+}
 void hc_pre_norm(const float* h, const float* mix, const float* w, int dim, int hc, int T, float eps, float* x,
                  cudaStream_t s, uint16_t* x16) {
     if (hc == 4 && dim <= 8192) {
-        if ((dim & 7) == 0 && (((uintptr_t) h | (uintptr_t) x | (uintptr_t) w) & 31u) == 0u &&
+        if (hc_vec8_arch_ok() && (dim & 7) == 0 && (((uintptr_t) h | (uintptr_t) x | (uintptr_t) w) & 31u) == 0u &&
             (x16 == nullptr || ((uintptr_t) x16 & 15u) == 0u)) {
             pdl_launch(hc_pre_norm4_vec8_kernel, T, 256, 0, s, h, mix, w, dim, eps, x, x16);
             return;
@@ -7504,7 +7529,7 @@ void hc_post_inplace(const float* y, float* h, const float* post, const float* c
                      cudaStream_t s, float* h_inv, float eps,
                      const float* next_pre, const float* next_w, float* next_x, uint16_t* next_x16) {
     if (next_x != nullptr && next_pre != nullptr && hc == 4 && dim <= 8192) {
-        if ((dim & 7) == 0 && (((uintptr_t) y | (uintptr_t) h | (uintptr_t) next_x | (uintptr_t) next_w) & 31u) == 0u &&
+        if (hc_vec8_arch_ok() && (dim & 7) == 0 && (((uintptr_t) y | (uintptr_t) h | (uintptr_t) next_x | (uintptr_t) next_w) & 31u) == 0u &&
             (next_x16 == nullptr || ((uintptr_t) next_x16 & 15u) == 0u)) {
             pdl_launch(hc_post_inplace4_inv_vec8_kernel<true>, T, 256, 0, s, y, h, post, comb, dim, h_inv, eps,
                        next_pre, next_w, next_x, next_x16);
@@ -7515,7 +7540,7 @@ void hc_post_inplace(const float* y, float* h, const float* post, const float* c
         return;
     }
     if (h_inv != nullptr && hc == 4) {
-        if (dim <= 8192 && (dim & 7) == 0 && (((uintptr_t) y | (uintptr_t) h) & 31u) == 0u) {
+        if (hc_vec8_arch_ok() && dim <= 8192 && (dim & 7) == 0 && (((uintptr_t) y | (uintptr_t) h) & 31u) == 0u) {
             pdl_launch(hc_post_inplace4_inv_vec8_kernel<false>, T, 256, 0, s, y, h, post, comb, dim, h_inv, eps,
                        nullptr, nullptr, nullptr, nullptr);
             return;
@@ -9781,7 +9806,7 @@ void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, in
         const int t0 = p0 / r4, nt = (p1 - p0) / r4;
         if (nt <= 0) return;
         const bool pn = hc->next_x != nullptr && hc->next_pre != nullptr;
-        const bool vec8 = hc->dim <= 8192 && (hc->dim & 7) == 0 && (((uintptr_t) y16 & 15u) == 0u) &&
+        const bool vec8 = hc_vec8_arch_ok() && hc->dim <= 8192 && (hc->dim & 7) == 0 && (((uintptr_t) y16 & 15u) == 0u) &&
                           (((uintptr_t) hc->h & 31u) == 0u) &&
                           (!pn || ((((uintptr_t) hc->next_x | (uintptr_t) hc->next_w) & 31u) == 0u &&
                                    (hc->next_x16 == nullptr || ((uintptr_t) hc->next_x16 & 15u) == 0u)));
