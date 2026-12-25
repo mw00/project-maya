@@ -215,6 +215,20 @@ const off = [];
 walk(md.fieldsOf(m("cuda"), m("cuda").settings).flatMap((t) => t.rows), off);
 out.offChips = off.length;
 out.offText = JSON.stringify(off.map((v) => v.props.title || ""));
+// the per-GPU VRAM guide (mdl-gpuuse__in): placeholder auto when --reserve-gb is unset; size less reserve otherwise
+const useIn = [];
+const walkUse = (v) => {
+  if (!v || typeof v !== "object") return;
+  if (Array.isArray(v)) { v.forEach(walkUse); return; }
+  if (v.props && /mdl-gpuuse__in/.test(String(v.props.class || ""))) useIn.push({ph: v.props.placeholder, val: v.props.value});
+  if (v.props) { walkUse(v.props.children); walkUse(v.props.below); }
+};
+const rowsOf = (mm, ss) => md.fieldsOf(mm, ss).flatMap((t) => t.rows);
+walkUse(rowsOf(m("cuda"), m("cuda").settings));
+out.useAuto = useIn.slice();
+useIn.length = 0;
+walkUse(rowsOf(m("cuda"), {...m("cuda").settings, reserve_gb: "14"}));
+out.useSet = useIn.slice();
 // (an older server has no gpus_by_backend: the running backend's list, as before)
 md.MS.data = {gpus: [{index: 0, name: "NVIDIA GeForce RTX 3090", vram_gb: 24}]};
 out.old = md.gpusFor(m("cuda")).map((g) => g.name);
@@ -246,5 +260,8 @@ class PerBackendGpus(unittest.TestCase):
         self.assertEqual(got["otherIntel"], ["hip:AMD Radeon RX 7900 XTX"])
         self.assertEqual(got["offChips"], 2)                        # (the other engines' cards: shown, not pickable)
         self.assertIn("not supported by this engine yet", got["offText"])
+        # (the per-GPU VRAM guide: Auto by default; with --reserve-gb 14 on a 24 GB card it shows 10 GB used)
+        self.assertEqual(got["useAuto"], [{"ph": "auto", "val": ""}])
+        self.assertEqual(got["useSet"], [{"ph": "auto", "val": "10"}])
         self.assertEqual(got["old"], ["NVIDIA GeForce RTX 3090"])
         self.assertEqual(got["oldOther"], 0)

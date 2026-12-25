@@ -404,11 +404,48 @@ function rawFieldsOf(m, d) {
     <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`;
   // (Qwen4-35B-A3B / NemoChonk on the CPU: the GPUs are a setting for a build that carries their backend)
   const anyHelper = gpusFor(m).some((g) => /\(experts helper\)/.test(g.name || ""));
+  // per-GPU VRAM guide (engines that take --reserve-gb as one value per GPU): each picked card's size, and how much
+  // of it Maya may use - Auto (the engine decides) or a number of GB (written as that card's reserve: size less used)
+  const reserveNums = (v) => (v === "" || v == null ? [] : String(v).split(",").map((x) => Number(String(x).trim())).filter((x) => !Number.isNaN(x)));
+  const canUseGpu = "reserve_gb" in (m.settings || {});
+  const gpuUseOf = (g) => {
+    const list = reserveNums(d.reserve_gb);
+    if (!list.length || g.vram_gb == null) return "";
+    const i = d.gpus.indexOf(g.index), r = list.length === 1 ? list[0] : list[i];
+    if (r == null) return "";
+    return String(Math.max(0, Math.round((Number(g.vram_gb) - r) * 10) / 10));
+  };
+  const setGpuUse = (g, v) => {
+    const list = reserveNums(d.reserve_gb), k = d.gpus.indexOf(g.index);
+    if (k < 0) return;
+    const out = d.gpus.map((idx, i) => {
+      const cur = list.length === 1 ? list[0] : list[i];
+      return cur == null ? 0 : cur;
+    });
+    if (v === "" || v == null) out[k] = 0;
+    else {
+      const want = Number(String(v).replace(",", "."));
+      if (!(want >= 0) || g.vram_gb == null) return;
+      out[k] = Math.max(0, Math.round((Number(g.vram_gb) - want) * 10) / 10);
+    }
+    setDraft({reserve_gb: out.every((x) => x === 0) && (v === "" || v == null) ? "" : out.join(",")});
+  };
   const gpuHint = (m.family === "qwen4moe" || m.family === "nemochonk") && backendOf(m) === "CPU"
     ? `The GPUs a build that carries their backend will split the model across; none: the engine reads them from the config's --gpus. ${QWEN4MOE_CPU}`
     : (anyHelper && m.family === "nemochonk"
       ? "Pick the GPU(s) for the model. In a mixed Intel Arc + NVIDIA run the Arc leads and the NVIDIA card shown as experts helper computes the routed experts automatically; the card's Engine selector picks a single-vendor config instead."
       : "The engine splits the model across the GPUs picked. At least one.");
+  // the per-GPU VRAM guide block, shared by the plain GPUs row and the engine-plan row
+  const gpuUseBlock = () => (html`<div class="mdl-gpuuse">
+      ${d.gpus.map((idx) => {
+        const g = gpusFor(m).find((x) => x.index === idx) || {index: idx};
+        const total = g.vram_gb != null ? Number(g.vram_gb) : null;
+        return html`<label class="mdl-gpuuse__row"><span class="mdl-gpuuse__lbl"><b>GPU ${idx}</b> \u00b7 ${[shortGpu(g.name), total != null ? `${fmt(total)} GB` : null].filter(Boolean).join(" \u00b7 ")}</span>
+          <span class="mdl-num"><input class=${`input input--num mdl-gpuuse__in${reserveList(d.reserve_gb) ? "" : " is-bad"}`} inputmode="decimal"
+              aria-label=${`VRAM to use on GPU ${idx}`} placeholder="auto" value=${gpuUseOf(g)}
+              onInput=${(e) => setGpuUse(g, e.target.value)}/><span>GB used${total != null ? ` of ${fmt(total)}` : ""}</span></span></label>`;
+      })}
+      <p class="mdl-gpuuse__hint">Auto lets the engine decide what fits on each card. A number caps how much VRAM Maya uses on that GPU (the rest stays free: <code>--reserve-gb</code>).</p></div>`);
   let gpus = html`<${Row} k="gpus" label="GPUs" flag="gpu" changed=${ch("gpus")} hint=${gpuHint}
     below=${html`<div class="mdl-gpus">${gpusFor(m).map((g) => {
       const on = d.gpus.includes(g.index);
@@ -421,7 +458,7 @@ function rawFieldsOf(m, d) {
         onClick=${() => { if (on && d.gpus.length === 1) return; setDraft({gpus: on ? d.gpus.filter((x) => x !== g.index) : [...d.gpus, g.index].sort((a, b) => a - b)}); }}>
         <span class="mdl-gpu__box">${on ? html`<${Icon} name="check" sm/>` : null}</span>
         <span><b>GPU ${g.index}</b><span>${[shortGpu(g.name), g.vram_gb ? `${fmt(g.vram_gb)} GB` : null].filter(Boolean).join(" \u00b7 ") || "on this PC"}</span></span></button>`;
-    })}${otherGpus(m).map(offGpu)}</div>`}/>`;
+    })}${otherGpus(m).map(offGpu)}</div>${gpuUseBlock()}`}/>`;
   // One model, more than one engine build (e.g. a config per backend): the GPUs row is the engine chooser - each
   // offered GPU/engine plan is a checkbox; a plan whose engine is not built (config ok=false) can't be picked.
   const _grp = (MS.data.models || []).filter((x) => x.family === m.family && x.model === m.model && x.quant === m.quant);
@@ -436,7 +473,7 @@ function rawFieldsOf(m, d) {
           onClick=${() => { if (on || !v.ok) return; MS.pick = {...(MS.pick || {}), [[m.family, m.model, m.quant].join("|")]: v.file}; MS.sheet = {...MS.sheet, file: v.file}; MS.draft = JSON.parse(JSON.stringify(v.settings)); MS.preview = v.command; MS.check = ""; emit(); }}>
           <span class="mdl-gpu__box">${on ? html`<${Icon} name="check" sm/>` : null}</span>
           <span><b>${_engName(v)}</b><span>${(v.settings.gpus || []).map((x) => `GPU ${x}`).join(", ") || "CPU"}${v.running ? " \u00b7 running" : ""}${!v.ok ? " \u00b7 not available" : ""}</span></span></button>`;
-      })}</div>`}/>`;
+      })}</div>${gpuUseBlock()}`}/>`;
   }
   const reserve = html`<${Row} k="reserve" label="VRAM kept free" flag=${glm ? "--vram-reserve-mib" : "--reserve-mib"} changed=${ch("reserve_mib")}
     hint=${glm ? "For the driver, the desktop and other programs. Empty: 700 MiB." : "Per GPU, for the driver, the desktop and other programs. Empty: the engine's own."}

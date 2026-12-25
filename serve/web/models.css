@@ -237,4 +237,11 @@
 /* a GPU of another engine this model has no build for yet: shown in the row, not pickable */
 .mdl-gpu.is-off { cursor: not-allowed; border-style: dashed; opacity: .45; }
 .mdl-gpu.is-off .mdl-gpu__box { border-style: dashed; background: transparent; }
+/* per-GPU VRAM guide in the GPUs row: the card's size + how much Maya may use on it (auto or a number of GB) */
+.mdl-gpuuse { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.mdl-gpuuse__row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.mdl-gpuuse__lbl { font-size: var(--st-fs-sm); }
+.mdl-gpuuse__lbl b { font-weight: 600; margin-right: 2px; }
+.mdl-gpuuse__row .mdl-num input { width: 76px; }
+.mdl-gpuuse__hint { margin: 2px 0 0; font-size: var(--st-fs-xs); color: var(--st-ink-muted); }
 
