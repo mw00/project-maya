@@ -31,7 +31,12 @@ class VswhereDiscovery(unittest.TestCase):
             vcvars.parent.mkdir(parents=True)
             vcvars.touch()
 
-    def find(self, *, entries=None, installs=None, locator=True, release="12.8", json_ok=True, **kwargs):
+        p = patch.object(S, "vcvars_arch", lambda: "x64")   # these tests ask which -version ranges and which
+        p.start(); self.addCleanup(p.stop)                  #  tools component vswhere is queried for, on a
+                                                            #  PC that is not necessarily x64; find()
+                                                            #  re-patches per test, the ARM test below among them
+
+    def find(self, *, entries=None, installs=None, locator=True, release="12.8", json_ok=True, arch="x64", **kwargs):
         if entries is None and installs is None:
             entries = [{"installationPath": str(self.vs2022), "installationVersion": "17.12.35707.178"}]
 
@@ -46,10 +51,24 @@ class VswhereDiscovery(unittest.TestCase):
             return str(installs[version]) + "\n" if installs and version in installs else ""
 
         with patch.dict(os.environ, {"ProgramFiles(x86)": str(self.program_files)}), \
+                patch.object(S, "vcvars_arch", lambda: arch), \
                 patch.object(S.shutil, "which", return_value=str(self.standalone) if locator else None) as which, \
                 patch.object(S, "out", side_effect=output) as out:
             result = S.find_vcvars(**kwargs)
         return result, which, out
+
+    def test_arm64_host_asks_per_architecture(self):
+        """On Windows on ARM: the ARM64 toolchain is asked for first, and one absent there falls back to x64."""
+        arm = self.vs2022 / "VC/Auxiliary/Build/vcvarsarm64.bat"   # (setUp makes only vcvars64.bat, as an
+        #  (a real vswhere answers -requires ARM64 with NOTHING when no install carries it, which the empty
+        #   entries below models; the per-range fallback is then what finds the x64 tools.)
+        result, _, out = self.find(entries=[], installs={"[17.0,18.0)": self.vs2022}, arch="arm64")
+        self.assertEqual(result, self.vs2022 / "VC/Auxiliary/Build/vcvars64.bat")
+        asked = [c.args[0][c.args[0].index("-requires") + 1] for c in out.call_args_list if "-requires" in c.args[0]]
+        self.assertEqual(asked[0], "Microsoft.VisualStudio.Component.VC.Tools.ARM64")   # ARM asked first, and the
+        self.assertIn("Microsoft.VisualStudio.Component.VC.Tools.x86.x64", asked[1:])   #  x64 tools only as fallback
+        arm.touch()
+        self.assertEqual(self.find(entries=[], installs={"[17.0,18.0)": self.vs2022}, arch="arm64")[0], arm)          # with the component present, it is the one used
 
     def test_missing_installer_copy_uses_path(self):
         result, which, out = self.find()
