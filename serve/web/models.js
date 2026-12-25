@@ -304,11 +304,14 @@ const Dec = ({label, value, ph, unit, on}) => html`<span class="mdl-num">
 const GBList = ({label, value, ph, unit, on}) => html`<span class="mdl-num">
   <input class=${`input input--num${reserveList(value) ? "" : " is-bad"}`} inputmode="decimal" aria-label=${label} value=${value ?? ""}
     placeholder=${ph} onInput=${(e) => on(e.target.value)}/>${unit ? html`<span>${unit}</span>` : null}</span>`;
-// a drafter's confidence floor (DeepSeek's and MiniMax's --dspark-conf), shown while it drafts
-const draftConf = (d, ch, dflt) => (d.draft === "dspark" ? html`<${Row} label="Draft confidence" flag="--dspark-conf" changed=${ch("dspark_conf")}
-  hint=${`A draft is checked only while the drafter's confidence in it is at least this, from 0 to 1. Lower checks more drafts. Empty: the engine's ${dflt}.`}
-  warn=${decimal(d.dspark_conf) && !(+d.dspark_conf > 1) ? null : "A number from 0 to 1, or empty."}>
-  <${Dec} label="Draft confidence" value=${d.dspark_conf} ph=${String(dflt)} on=${(v) => setDraft({dspark_conf: v})}/><//>` : null);
+// a drafter's confidence floor (DeepSeek's and MiniMax's --dspark-conf): only while DSpark drafts - otherwise the row
+// stays in place (the universal schema has it for every model), greyed out
+const draftConf = (d, ch, dflt) => html`<${Row} k="dspark_conf" label="Draft confidence" flag="--dspark-conf" changed=${ch("dspark_conf")}
+  off=${d.draft !== "dspark"}
+  hint=${d.draft === "dspark" ? `A draft is checked only while the drafter's confidence in it is at least this, from 0 to 1. Lower checks more drafts. Empty: the engine's ${dflt}.`
+    : "With DSpark drafting on: pick DSpark under Drafting first."}
+  warn=${d.draft === "dspark" && !(decimal(d.dspark_conf) && !(+d.dspark_conf > 1)) ? "A number from 0 to 1, or empty." : null}>
+  <${Dec} label="Draft confidence" value=${d.dspark_conf} ph=${String(dflt)} on=${(v) => setDraft({dspark_conf: v})}/><//>`;
 function Stepper({label, value, min, max, on}) {
   const v = Number(value) || min;
   return html`<span class="mdl-step" role="group" aria-label=${label}>
@@ -333,27 +336,26 @@ function contextRow(m, d, ch, cost, keys = [], extra = null, note = null) {
   const s = m.settings, r = m.context_range || {min: 4096, max: 262144, tested: 262144};
   const n = Number(d.context), now = Number(s.context), stops = ctxStopsIn(r, now, n);
   const warn = [n !== now && n > r.tested ? `Beyond ${ctxfmt(r.tested)} is untested on this engine.` : null, extra].filter(Boolean).join(" ");
-  return html`<${Row} label="Context size" flag="--max-context" changed=${ch("context")} warn=${warn || null}
+  return html`<${Row} k="context" label="Context size" flag="--max-context" changed=${ch("context")} warn=${warn || null}
     hint=${[m.running ? "The same setting as Settings › Chat defaults › Context size: changed alone, the model reloads with it in place." : null, note].filter(Boolean).join(" ") || null}
     below=${html`<${CtxSlider} id=${`mdl-ctx-${m.file}`} label="" value=${n} now=${now} stops=${stops}
       hint=${ctxHint(n, {live: m.running && !ch(...keys), now, ...cost})} onChange=${(v) => setDraft({context: v})}/>`}/>`;
 }
 
 // refusal ablation's default for this model (requests that leave `ablate` out; each chat and app can still choose):
-// on the first tab, only where the model has a direction file and an engine for it (or a default left on from
+// in the Model section, only where the model has a direction file and an engine for it (or a default left on from
 // earlier, so it can be switched off) - no switch otherwise
-function withAblate(tabs, m, d) {
+function ablateRow(m, d) {
   const c = (m.choices && m.choices.ablate) || {available: false, why: "this Maya has no refusal ablation"};
-  if (!c.available && !d.ablate && !(m.settings && m.settings.ablate)) return tabs;
-  const row = html`<${Row} label="Refusal ablation" flag="--ablate" changed=${!same(d.ablate, m.settings.ablate)}
+  const off = !c.available && !d.ablate;
+  return html`<${Row} k="ablate" label="Refusal ablation" flag="--ablate" changed=${!same(d.ablate, m.settings.ablate)} off=${off}
     hint=${c.available ? "The default for chats and apps that do not choose: projects the model's refusal direction out of its answers. Takes effect at once, no restart."
       : `Not available: ${c.why}.`}>
     <${Switch} label="Refusal ablation" on=${!!d.ablate} disabled=${!c.available && !d.ablate}
       onChange=${(v) => setDraft({ablate: v})}/><//>`;
-  return tabs.length ? [{...tabs[0], rows: [...tabs[0].rows, row]}, ...tabs.slice(1)] : tabs;
 }
 
-function fieldsOf(m, d) {
+function rawFieldsOf(m, d) {
   const s = m.settings, ch = (...ks) => ks.some((k) => !same(d[k], s[k])), glm = m.family === "glm";
   const per = Math.max(1, Number(d.parallel) || 1);   // (several answers at once: a cache each)
   // (a model the server sends its own cache size for - GLM-5.3 (744B): m.kv_bytes, of which m.kv_index_bytes - the
@@ -363,7 +365,7 @@ function fieldsOf(m, d) {
   const context = contextRow(m, d, ch, !glm ? {} : streams
     ? {win: Number(d.kv_resident) || 32768, whole: true, ram: (kvb - kvk) * per, keys: kvk * per} : {vram: kvb * per},
     ["kv_streaming", "kv_resident", "parallel"]);
-  const images = html`<${Row} label="Images" flag=${glm ? "vision" : "--vision"} changed=${ch("images")}
+  const images = html`<${Row} k="images" label="Images" flag=${glm ? "vision" : "--vision"} changed=${ch("images")}
     hint=${m.choices.images ? "Reads images in chats. Off leaves its memory to the experts."
       : m.choices.text_only ? `${shownOf(m)} reads text only: the model has no vision tower.`
       : glm && m.backend === "hip" ? "The setup does not build GLM's image encoder for AMD GPUs (HIP) yet: this model reads text only."
@@ -376,7 +378,7 @@ function fieldsOf(m, d) {
     : (anyHelper && m.family === "nemochonk"
       ? "Pick the GPU(s) for the model. In a mixed Intel Arc + NVIDIA run the Arc leads and the NVIDIA card shown as experts helper computes the routed experts automatically; the card's Engine selector picks a single-vendor config instead."
       : "The engine splits the model across the GPUs picked. At least one.");
-  let gpus = html`<${Row} label="GPUs" flag="gpu" changed=${ch("gpus")} hint=${gpuHint}
+  let gpus = html`<${Row} k="gpus" label="GPUs" flag="gpu" changed=${ch("gpus")} hint=${gpuHint}
     below=${html`<div class="mdl-gpus">${(MS.data.gpus || []).map((g) => {
       const on = d.gpus.includes(g.index);
       if (/\(experts helper\)/.test(g.name || "")) {   // (the mixed run's helper card: not a lead GPU you tick)
@@ -394,7 +396,7 @@ function fieldsOf(m, d) {
   const _grp = (MS.data.models || []).filter((x) => x.family === m.family && x.model === m.model && x.quant === m.quant);
   if (_grp.length > 1) {
     const _engName = (v) => { const b = backendOf(v); return b === "SYCL" ? "Intel Arc (SYCL)" : b === "CUDA" ? "NVIDIA (CUDA)" : b === "HIP" ? "AMD (HIP)" : b; };
-    gpus = html`<${Row} label="GPUs" flag="gpu" changed=${false}
+    gpus = html`<${Row} k="gpus" label="GPUs" flag="gpu" changed=${false}
       hint="Pick the GPU / engine for this model. Only engines that exist on this machine are offered: a GPU whose engine is not built yet — or an unsupported combination — cannot be picked."
       below=${html`<div class="mdl-gpus">${_grp.map((v) => {
         const on = v.file === m.file;
@@ -405,7 +407,7 @@ function fieldsOf(m, d) {
           <span><b>${_engName(v)}</b><span>${(v.settings.gpus || []).map((x) => `GPU ${x}`).join(", ") || "CPU"}${v.running ? " \u00b7 running" : ""}${!v.ok ? " \u00b7 not available" : ""}</span></span></button>`;
       })}</div>`}/>`;
   }
-  const reserve = html`<${Row} label="VRAM kept free" flag=${glm ? "--vram-reserve-mib" : "--reserve-mib"} changed=${ch("reserve_mib")}
+  const reserve = html`<${Row} k="reserve" label="VRAM kept free" flag=${glm ? "--vram-reserve-mib" : "--reserve-mib"} changed=${ch("reserve_mib")}
     hint=${glm ? "For the driver, the desktop and other programs. Empty: 700 MiB." : "Per GPU, for the driver, the desktop and other programs. Empty: the engine's own."}
     warn=${whole(d.reserve_mib) ? null : "A whole number of MiB, or empty for the default."}>
     <${Num} label="VRAM kept free" value=${d.reserve_mib} ph=${glm ? "700" : "default"} unit="MiB / GPU" on=${(v) => setDraft({reserve_mib: v})}/><//>`;
@@ -422,11 +424,11 @@ function fieldsOf(m, d) {
     const dflash = m.choices.draft.includes("dflash2");
     return [
       {label: "Model", rows: [context,
-        html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+        html`<${Row} k="parallel" label="Answers at once" flag="--parallel" changed=${ch("parallel")}
           hint=${"Up to 8. Each extra conversation keeps its own context in VRAM, which the expert cache gives up." +
             (m.choices.batched === false ? ` On ${shownOf(m)} they are answered one after another for now.` : "")}>
           <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`,
-        html`<${Row} label="Drafting" flag="--dflash" changed=${ch("draft")}
+        html`<${Row} k="draft" label="Drafting" flag="--dflash" changed=${ch("draft")}
           hint=${dflash ? "MTP is built into the model. DFlash2 is a separate drafter, often faster for one answer at a time."
             : m.choices.dflash2 === false ? `MTP is built into the model: ${shownOf(m)} drafts with it (DFlash2's drafter is made for GLM-5.3-Flash).`
             : "MTP is built into the model. DFlash2 needs its drafter: the setup's --draft dflash2 downloads it (0.7 GB)."}
@@ -435,16 +437,16 @@ function fieldsOf(m, d) {
             onChange=${(v) => setDraft({draft: v})}/><//>`,
         images]},
       {label: "GPUs and memory", rows: [gpus, reserve,
-        html`<${Row} label="Expert cache" flag="--expert-cache" changed=${ch("expert_cache")}
+        html`<${Row} k="expert_cache" label="Expert cache" flag="--expert-cache" changed=${ch("expert_cache")}
           hint="Auto takes the VRAM left free, less the reserve. A number caps the first GPU's pool at that many experts."
           below=${ec.below} warn=${whole(d.expert_cache) ? null : "A whole number, or Auto."}>${ec.ctl}<//>`]},
       {label: "Prompts and cache", rows: [
-        html`<${Row} label="Prompt chunk" flag="--prefill" changed=${ch("prefill")}
+        html`<${Row} k="prefill" label="Prompt chunk" flag="--prefill" changed=${ch("prefill")}
           hint="Auto takes the largest chunk the expert pool can lend, up to 8,192 tokens."
           below=${pf.below} warn=${whole(d.prefill) ? null : "A whole number, or Auto."}>${pf.ctl}<//>`,
-        m.choices.kv_streaming === false ? null :      // (GLM-5.3 (744B) with its gate closed: glm_dsa_product)
-        html`<${Row} label="KV streaming" flag="--kv-streaming" changed=${ch("kv_streaming", "kv_resident")}
-          hint=${kvk ? `The attention cache's latent rows live in RAM, ${fmt((kvb - kvk) / 1024)} KB a token, with a window of them in VRAM; the indexer's keys stay in VRAM. Without a window the engine streams only when the whole cache does not fit. Off: all of it in VRAM.`
+        html`<${Row} k="kv_streaming" label="KV streaming" flag="--kv-streaming" changed=${ch("kv_streaming", "kv_resident")} off=${m.choices.kv_streaming === false}
+          hint=${m.choices.kv_streaming === false ? "Not available for this model: the whole KV cache stays in VRAM."
+            : kvk ? `The attention cache's latent rows live in RAM, ${fmt((kvb - kvk) / 1024)} KB a token, with a window of them in VRAM; the indexer's keys stay in VRAM. Without a window the engine streams only when the whole cache does not fit. Off: all of it in VRAM.`
             : "The attention cache lives in RAM, 12 KB a token, with a window of it in VRAM. Off: all of it in VRAM."}
           below=${d.kv_streaming ? html`<div class="mdl-sub"><span>Positions each layer keeps in VRAM (--kv-resident)</span>
             <${Num} label="Positions each layer keeps in VRAM" value=${d.kv_resident} ph="32768" unit="tokens" on=${(v) => setDraft({kv_resident: v})}/></div>` : null}
@@ -455,43 +457,93 @@ function fieldsOf(m, d) {
   const dspark = m.choices.draft.includes("dspark");
   return [
     {label: "Model", rows: [context,
-      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+      html`<${Row} k="parallel" label="Answers at once" flag="--parallel" changed=${ch("parallel")}
         hint="Up to 8. Each extra conversation keeps its own context's caches in VRAM, which the experts give up. An answer written alone still drafts; several at once are decoded together."
         warn=${d.parallel > 1 && d.context * d.parallel > 1048576 ? `${d.parallel} conversations of ${ctxfmt(d.context)} each: a smaller context leaves the experts more VRAM.` : null}>
         <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`,
-      html`<${Row} label="Drafting" flag="--dspark" changed=${ch("draft")}
+      html`<${Row} k="draft" label="Drafting" flag="--dspark" changed=${ch("draft")}
         hint=${dspark ? "DSpark drafts a few tokens at a time for the model to check. The speed calibration picks the faster on this PC."
           : "This pack has no DSpark drafter."}>
         <${Seg} label="Drafting" value=${d.draft} options=${[...(dspark ? [{id: "dspark", label: "DSpark"}] : []), {id: "none", label: "Off"}]}
           onChange=${(v) => setDraft({draft: v})}/><//>`,
       images]},
     {label: "GPUs and memory", rows: [gpus,
-      html`<${Row} label="Tensor parallel" flag="--tp" changed=${ch("tp")}
+      html`<${Row} k="tp" label="Tensor parallel" flag="--tp" changed=${ch("tp")}
         hint="How many GPUs share each layer: equal GPUs, in groups of this size. On one GPU, 1. The calibration (--calibrate) picks the faster on this PC."
         warn=${Number(d.tp) === 2 && d.gpus.length < 2 ? "With one GPU picked, 2 runs its layers alone and reads prompts slower: use 1."
           : Number(d.tp) > Math.max(2, d.gpus.length) ? `A group of ${d.tp} needs at least ${d.tp} GPUs picked.` : null}>
         <${Seg} label="Tensor parallel" value=${Number(d.tp)} options=${tpChoices(d.gpus.length, s.tp, d.tp).map((n) => ({id: n, label: String(n)}))}
           onChange=${(v) => setDraft({tp: v})}/><//>`,
       reserve,
-      html`<${Row} label="Experts VRAM does not hold" flag="--mmap-experts" changed=${ch("mmap")}
+      html`<${Row} k="mmap" label="Experts VRAM does not hold" flag="--mmap-experts" changed=${ch("mmap")}
         hint="Auto copies them into RAM when it holds them, else reads them from the SSD in place.">
         <${Seg} label="Experts VRAM does not hold" value=${d.mmap} options=${[{id: "auto", label: "Auto"}, {id: "on", label: "From the files"}, {id: "off", label: "In RAM"}]}
           onChange=${(v) => setDraft({mmap: v})}/><//>`]},
     {label: "Speed", rows: [
-      html`<${Row} label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")} hint="Empty: the engine picks."
+      html`<${Row} k="prefill" label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")} hint="Empty: the engine picks."
         warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
         <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
-      html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")} hint="Set by the calibration (--calibrate) on this PC. Empty: the engine picks."
+      html`<${Row} k="cpu_threads" label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")} hint="Set by the calibration (--calibrate) on this PC. Empty: the engine picks."
         warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
         <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`,
-      html`<${Row} label="Prompt lookup" flag="--suffix-draft" changed=${ch("prompt_lookup")}
+      html`<${Row} k="prompt_lookup" label="Prompt lookup" flag="--suffix-draft" changed=${ch("prompt_lookup")}
         hint="Where the answer repeats earlier text (code edits, quotes), the words that followed it there are checked as drafts: the same answer, often much faster. Off: --suffix-draft 0.">
         <${Switch} label="Prompt lookup" on=${d.prompt_lookup} onChange=${(v) => setDraft({prompt_lookup: v})}/><//>`,
-      html`<${Row} label="Fast prompt reading" flag="--fast-prefill" changed=${ch("fast_prefill")}
+      html`<${Row} k="fast_prefill" label="Fast prompt reading" flag="--fast-prefill" changed=${ch("fast_prefill")}
         hint="Long prompts are read faster: the later layers leave out the work no later token needs. Off by default: answers can shift slightly.">
         <${Switch} label="Fast prompt reading" on=${d.fast_prefill} onChange=${(v) => setDraft({fast_prefill: v})}/><//>`,
       draftConf(d, ch, 0.5)].filter(Boolean)},
   ];
+}
+
+// The Engine settings page is ONE page for every model and every engine: the same sections, the same rows, in the
+// same order.  Each row is a setting of this schema (the server's UNIVERSAL_ROWS says which config keys it writes on
+// which engine - models.py's not_yet_of says which this engine does not have yet and why).  A family builder below
+// fills the rows its engine has; fieldsOf() puts them in schema order and, for a row the engine does not have yet,
+// keeps the row in place greyed out ("Not available for this engine yet").
+const SHEET_SCHEMA = [
+  {label: "Model", rows: ["context", "draft", "images", "parallel", "ablate"]},
+  {label: "GPUs and memory", rows: ["gpus", "tp", "reserve", "expert_cache", "mmap", "ram_gb", "cache_gb"]},
+  {label: "Prompts and cache", rows: ["kv", "kv_streaming", "prefill", "prompt_lookup", "fast_prefill"]},
+  {label: "Speed", rows: ["cpu_threads", "dspark_conf"]},
+];
+const ROW_LABELS = {
+  context: "Context size", draft: "Drafting", images: "Images", parallel: "Answers at once", ablate: "Refusal ablation",
+  gpus: "GPUs", tp: "Tensor parallel", reserve: "VRAM kept free", expert_cache: "Expert cache",
+  mmap: "Experts VRAM does not hold", ram_gb: "Experts in RAM", cache_gb: "Expert cache per GPU", kv: "KV cache",
+  kv_streaming: "KV streaming", prefill: "Prompt chunk", prompt_lookup: "Prompt lookup",
+  fast_prefill: "Fast prompt reading", cpu_threads: "CPU threads", dspark_conf: "Draft confidence",
+};
+// a row this engine does not have yet: the same place in the page as on every other engine, greyed out, its control
+// inert, the server's reason (m.not_yet) under the label
+function offRow(id, m) {
+  const label = ROW_LABELS[id] || id;
+  const raw = (m.not_yet || {})[id];
+  const why = (raw || "").replace(new RegExp("^" + label + ":\\s*", "i"), "").trim();
+  return html`<${Row} k=${id} label=${label} off=${true} hint=${why ? `Not available for this engine yet: ${why}${/[.!?]$/.test(why) ? "" : "."}` : "Not available for this engine yet."}>
+    <span class="mdl-off" aria-disabled="true">Not available yet</span></${Row}>`;
+}
+// the raw tabs' names that differ from the schema's (Inkling's single GPU)
+const SEC_OF = {"GPU and memory": "GPUs and memory", "GPU": "GPUs and memory"};
+
+function fieldsOf(m, d) {
+  const byId = new Map(), extras = [];
+  for (const t of rawFieldsOf(m, d)) for (const r of t.rows || []) {
+    if (!r || !r.props) continue;
+    const k = r.props.k;
+    if (k) byId.set(k, r);                    // (a family's own row for this setting)
+    else extras.push({sec: SEC_OF[t.label] || t.label, row: r, after: r.props.after || null});
+  }
+  byId.set("ablate", ablateRow(m, d));
+  return SHEET_SCHEMA.map((sec) => {
+    const rows = [];
+    for (const id of sec.rows) {
+      rows.push(byId.get(id) || offRow(id, m));
+      for (const x of extras) if (x.sec === sec.label && x.after === id) rows.push(x.row);
+    }
+    for (const x of extras) if (x.sec === sec.label && !x.after) rows.push(x.row);
+    return {label: sec.label, rows};
+  });
 }
 
 // MiniMax's (maya-mm3: it stops at a flag it does not know, so only its own are offered).  Its KV cache's pinned RAM a
@@ -508,11 +560,11 @@ function mm3Fields(m, d, s, ch, images, gpus) {
       contextRow(m, d, ch, d.parallel > 1 ? {vram: d.parallel * kvb} : d.kv_streaming ? {win, ram: kvb} : {vram: kvb},
         ["kv_cache", "kv_streaming", "kv_resident", "parallel"],
         d.parallel > 1 ? `${d.parallel} answers at once: each keeps a whole cache of this size in VRAM. The engine shortens a context that does not fit.` : null),
-      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+      html`<${Row} k="parallel" label="Answers at once" flag="--parallel" changed=${ch("parallel")}
         hint="Up to 8. Each extra conversation keeps its own context's cache in VRAM, which the experts give up. With more than one the answers are decoded together: no KV streaming and no DSpark."
         warn=${d.parallel > 1 && d.context * d.parallel > 1048576 ? `${d.parallel} conversations of ${ctxfmt(d.context)} each: a smaller context leaves the experts more VRAM.` : null}>
         <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`,
-      html`<${Row} label="Drafting" flag="--dspark" changed=${ch("draft")}
+      html`<${Row} k="draft" label="Drafting" flag="--dspark" changed=${ch("draft")}
         hint=${dspark ? "DSpark drafts a few tokens at a time for the model to check: the same answer. The speed calibration picks the faster on this PC."
           : "This pack has no DSpark drafter."}
         warn=${d.draft === "dspark" && d.parallel > 1 ? `DSpark drafts for one answer at a time: with ${d.parallel} at once the engine decodes without it.` : null}>
@@ -520,25 +572,26 @@ function mm3Fields(m, d, s, ch, images, gpus) {
           onChange=${(v) => setDraft({draft: v})}/><//>`,
       images]},
     {label: "GPUs and memory", rows: [gpus,
-      html`<${Row} label="Tensor parallel" flag="--tp" changed=${ch("tp")}
+      html`<${Row} k="tp" label="Tensor parallel" flag="--tp" changed=${ch("tp")}
         hint="Off splits the layers across the GPUs. 1, 2 or 4: each layer's work shared by a group of that many GPUs; the setup picks 4 or 2 when the GPUs make whole groups."
         warn=${Number(d.tp) > d.gpus.length ? `A group of ${d.tp} needs at least ${d.tp} GPUs picked.` : null}>
         <${Seg} label="Tensor parallel" value=${Number(d.tp)} options=${tps.map((n) => ({id: n, label: n ? String(n) : "Off"}))}
           onChange=${(v) => setDraft({tp: v})}/><//>`,
-      html`<${Row} label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
+      html`<${Row} k="reserve" label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
         hint="One number for every GPU, or one per GPU in order (e.g. 8,0: the first GPU keeps 8 GB free, the second keeps none) - for the driver, the desktop and other programs. Empty: 1 GB, 0.3 GB with tensor parallel."
         warn=${reserveList(d.reserve_gb) ? null : "A number of GB, or one per GPU (e.g. 8,0), or empty for the default."}>
         <${GBList} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
-      Number(d.tp) > 0 ? html`<${Row} label="Expert cache" flag="--cache-gb" changed=${ch("cache_gb")}
-        hint="With tensor parallel: each GPU's expert cache, at least this. Where memory is tight the engine makes it larger. Empty: 1.5 GB."
-        warn=${decimal(d.cache_gb) ? null : "A number of GB, or empty for the default."}>
-        <${Dec} label="Expert cache" value=${d.cache_gb} ph="1.5" unit="GB / GPU" on=${(v) => setDraft({cache_gb: v})}/><//>` : null].filter(Boolean)},
+      html`<${Row} k="cache_gb" label="Expert cache per GPU" flag="--cache-gb" changed=${ch("cache_gb")} off=${!(Number(d.tp) > 0)}
+        hint=${Number(d.tp) > 0 ? "With tensor parallel: each GPU's expert cache, at least this. Where memory is tight the engine makes it larger. Empty: 1.5 GB."
+          : "With tensor parallel on: pick a group of 2 or more under Tensor parallel first."}
+        warn=${Number(d.tp) > 0 && !decimal(d.cache_gb) ? "A number of GB, or empty for the default." : null}>
+        <${Dec} label="Expert cache per GPU" value=${d.cache_gb} ph="1.5" unit="GB / GPU" on=${(v) => setDraft({cache_gb: v})}/><//>`].filter(Boolean)},
     {label: "Prompts and cache", rows: [
-      html`<${Row} label="KV cache" flag="--kv-cache" changed=${ch("kv_cache")}
+      html`<${Row} k="kv" label="KV cache" flag="--kv-cache" changed=${ch("kv_cache")}
         hint="The attention cache's format: BF16 is the model's own, INT8 the engine's default, FP8 and FP4 smaller.">
         <${Seg} label="KV cache" value=${d.kv_cache} options=${(kv ? MM3_KV : [...MM3_KV, {id: d.kv_cache, label: d.kv_cache}]).map((f) => ({id: f.id, label: f.label}))}
           onChange=${(v) => setDraft({kv_cache: v})}/><//>`,
-      html`<${Row} label="KV streaming" flag="--kv-streaming" changed=${ch("kv_streaming", "kv_resident")}
+      html`<${Row} k="kv_streaming" label="KV streaming" flag="--kv-streaming" changed=${ch("kv_streaming", "kv_resident")}
         hint=${d.parallel > 1 ? "Off while several answers are written at once (each conversation's whole cache is in VRAM); the choice below returns with one."
           : "The attention cache lives in pinned RAM, with each layer's newest positions in VRAM. Off: all of it in VRAM."}
         below=${d.kv_streaming ? html`<div class="mdl-sub"><span>Positions each layer keeps in VRAM (--kv-resident)</span>
@@ -546,10 +599,10 @@ function mm3Fields(m, d, s, ch, images, gpus) {
         warn=${whole(d.kv_resident) ? null : "A whole number, or empty for 32,768."}>
         <${Switch} label="KV streaming" on=${d.kv_streaming} onChange=${(v) => setDraft({kv_streaming: v})}/><//>`]},
     {label: "Speed", rows: [
-      html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")} hint="The CPU lane's threads, which compute the experts VRAM does not hold. Empty: the engine picks."
+      html`<${Row} k="cpu_threads" label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")} hint="The CPU lane's threads, which compute the experts VRAM does not hold. Empty: the engine picks."
         warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
         <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`,
-      html`<${Row} label="Prompt chunk" flag="--chunk" changed=${ch("prefill_chunk")}
+      html`<${Row} k="prefill" label="Prompt chunk" flag="--chunk" changed=${ch("prefill_chunk")}
         hint="The prompt tokens one pass reads at most. Empty: the size this PC's prompt calibration picked."
         warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
         <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
@@ -569,32 +622,32 @@ function qwenFields(m, d, s, ch, gpus) {
   return [
     {label: "Model", rows: [
       contextRow(m, d, ch, {vram: kv.bytes}, ["kv"]),
-      html`<${Row} label="Images" flag="vision" changed=${ch("images")}
+      html`<${Row} k="images" label="Images" flag="vision" changed=${ch("images")}
         hint=${m.choices.images ? "Reads images in chats: the image encoder starts when a picture arrives, no VRAM kept for it. Off reads text only."
           : "This model was set up without its image encoder: the setup adds it."}>
         <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
-      html`<${Row} label="Drafting" flag="--mtp-max-t" changed=${ch("draft")}
+      html`<${Row} k="draft" label="Drafting" flag="--mtp-max-t" changed=${ch("draft")}
         hint=${mtp ? "The model's own MTP block drafts a few tokens for the model to check: the same answer. Off keeps it loaded with its drafts off. The setup measures which is faster on this PC."
           : "This pack has no MTP drafter: the setup builds it from the model file."}>
         <${Seg} label="Drafting" value=${d.draft} options=${[...(mtp ? [{id: "mtp", label: "MTP"}] : []), {id: "none", label: "Off"}]}
           onChange=${(v) => setDraft({draft: v})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,
-      html`<${Row} label="VRAM kept free" flag="--vram-reserve-mib" changed=${ch("reserve_mib")}
+      html`<${Row} k="reserve" label="VRAM kept free" flag="--vram-reserve-mib" changed=${ch("reserve_mib")}
         hint="For the driver, the desktop and other programs. Empty: 700 MiB."
         warn=${whole(d.reserve_mib) ? null : "A whole number of MiB, or empty for the default."}>
         <${Num} label="VRAM kept free" value=${d.reserve_mib} ph="700" unit="MiB" on=${(v) => setDraft({reserve_mib: v})}/><//>`,
-      html`<${Row} label="Expert cache" flag="--expert-cache" changed=${ch("expert_cache")}
+      html`<${Row} k="expert_cache" label="Expert cache" flag="--expert-cache" changed=${ch("expert_cache")}
         hint="Auto takes the VRAM left free, less the reserve. A number caps the GPU's pool at that many experts."
         below=${ec.below} warn=${whole(d.expert_cache) ? null : "A whole number, or Auto."}>${ec.ctl}<//>`,
-      html`<${Row} label="Experts in RAM" flag="MAYA_EXPERT_RAM_GB" changed=${ch("ram_gb")}
+      html`<${Row} k="ram_gb" label="Experts in RAM" flag="MAYA_EXPERT_RAM_GB" changed=${ch("ram_gb")}
         hint="The experts the GPU does not hold stay in RAM, the most-used first, as far as the free RAM goes; the rest are read from the SSD. A number caps that RAM."
         warn=${whole(d.ram_gb) ? null : "A whole number of GB, or empty for all the engine can take."}>
         <${Num} label="Experts in RAM" value=${d.ram_gb} ph="auto" unit="GB" on=${(v) => setDraft({ram_gb: v})}/><//>`]},
     {label: "Prompts and cache", rows: [
-      html`<${Row} label="Prompt chunk" flag="--prefill" changed=${ch("prefill")}
+      html`<${Row} k="prefill" label="Prompt chunk" flag="--prefill" changed=${ch("prefill")}
         hint="Auto takes the largest chunk the expert pool can lend."
         below=${pf.below} warn=${whole(d.prefill) ? null : "A whole number, or Auto."}>${pf.ctl}<//>`,
-      html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
+      html`<${Row} k="kv" label="KV cache" flag="--kv" changed=${ch("kv")}
         hint="The attention cache's format: INT8 the setup's (the model card's own), FP16 exact, K8 V4 and Q4_0 smaller - more VRAM for experts at long contexts.">
         <${Seg} label="KV cache" value=${kv.id} options=${QWEN_KV.map((f) => ({id: f.id, label: f.label}))}
           onChange=${(v) => setDraft({kv: v})}/><//>`]},
@@ -617,7 +670,7 @@ function ik2Fields(m, d, ch) {
     if (d.gpus.includes(i)) return d.gpus.length > 1 ? d.gpus.filter((x) => x !== i) : d.gpus;
     return d.gpus.length >= (m.ik2_max_gpus || 2) ? [...d.gpus.slice(0, -1), i] : [...d.gpus, i];
   };
-  const gpu = html`<${Row} label="GPU" flag="gpu" changed=${ch("gpus")} hint=${m.ik2_gpu_hint || "Inkling 2 Mini runs on one GPU for now: NVIDIA 8 GB or more, AMD 12 GB or more (experts that do not fit stay in RAM), a Ryzen AI Max APU with 24 GB."}
+  const gpu = html`<${Row} k="gpus" label="GPUs" flag="gpu" changed=${ch("gpus")} hint=${m.ik2_gpu_hint || "Inkling 2 Mini runs on one GPU for now: NVIDIA 8 GB or more, AMD 12 GB or more (experts that do not fit stay in RAM), a Ryzen AI Max APU with 24 GB."}
     below=${html`<div class="mdl-gpus" role=${two ? "group" : "radiogroup"} aria-label="GPU">${(MS.data.gpus || []).map((g) => {
       const on = two ? d.gpus.includes(g.index) : d.gpus.length === 1 && d.gpus[0] === g.index;
       return html`<button type="button" role=${two ? "checkbox" : "radio"} aria-checked=${String(on)} class="mdl-gpu" onClick=${() => setDraft({gpus: pick(g.index)})}>
@@ -631,21 +684,21 @@ function ik2Fields(m, d, ch) {
         : fit && !fit.resident ? `At this size the model and its cache do not all fit on the card: about ${fmt(fit.tier_gib)} GB of the experts stay on it, the others in RAM (the offload path), and ` +
           (fit.kv_streamed ? `about ${fmt(fit.kv_ram_gib)} GB of the cache stays in RAM too (KV streaming) - slower the deeper a chat goes.` : "the whole cache stays on the card, so the speed holds deep into a chat.")
         : fit && fit.kv_streamed ? `At this size about ${fmt(fit.kv_ram_gib)} GB of the cache stays in RAM (KV streaming): every expert stays on the card, but each token reads that part over the bus - slower the deeper a chat goes. The same answers.` : null),
-      html`<${Row} label="Drafting" flag=${"--drafting " + ({auto: "auto", dspark: "on"}[d.draft] || "off")} changed=${ch("draft")}
+      html`<${Row} k="draft" label="Drafting" flag=${"--drafting " + ({auto: "auto", dspark: "on"}[d.draft] || "off")} changed=${ch("draft")}
         hint=${(m.choices.draft.includes("dspark") ? `The model's own drafter (${m.ik2_drafter || "DSpark"}) and the prompt lookup draft tokens the model checks: the same answers, faster where the drafts are kept (code, edits). ` :
           "The prompt lookup drafts tokens the model checks (copied text): the same answers. ") +
           "Auto measures once on this PC which is fastest, or none, and keeps it. The drafter takes VRAM only where the model's plan stays as it is."}>
         <${Seg} label="Drafting" value=${d.draft} options=${[{id: "auto", label: "Auto"}, ...(m.choices.draft.includes("dspark") ? [{id: "dspark", label: m.ik2_drafter || "DSpark"}] : []), {id: "none", label: "Off"}]}
           onChange=${(v) => setDraft({draft: v})}/><//>`,
-      html`<${Row} label="Images" flag="vision" changed=${ch("images")}
+      html`<${Row} k="images" label="Images" flag="vision" changed=${ch("images")}
         hint=${m.choices.images ? "Reads pictures in chats: the image encoder starts when a picture arrives, no VRAM kept for it (on the GPU where its free VRAM holds it, else on the CPU). Off reads text only."
           : "This model was set up without its image encoder: the setup adds it."}>
         <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
-      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+      html`<${Row} k="parallel" label="Answers at once" flag="--parallel" changed=${ch("parallel")}
         hint=${"Several chats answered together, each with its own cache (the context shared out between them): more tokens a second in all, each answer a little slower. Where every expert stays on one GPU's VRAM; elsewhere (two GPUs, experts in RAM, the cache streamed) one at a time. Drafting is off while it is above 1. The same answers as one at a time."}>
         <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`]},
     {label: "GPU and memory", rows: [gpu,
-      html`<${Row} label="KV cache" flag="IK2_KV" changed=${ch("kv")}
+      html`<${Row} k="kv" label="KV cache" flag="IK2_KV" changed=${ch("kv")}
         hint="FP8, the default: half the bytes of F16 and the faster one deep in a long context. F16: twice the VRAM a token, a little closer to the model's own numbers.">
         <${Seg} label="KV cache" value=${d.kv} options=${[{id: "fp8", label: "FP8"}, {id: "f16", label: "F16"}]}
           onChange=${(v) => setDraft({kv: v})}/><//>`]},
@@ -670,24 +723,24 @@ function lingFields(m, d, s, ch, gpus) {
   return [
     {label: "Model", rows: [
       contextRow(m, d, ch, {vram: kvb}, ["kv"], lingFitNote(fit)),
-      html`<${Row} label="Drafting" flag=${"--drafting " + (d.draft === "on" ? "on" : "off")} changed=${ch("draft")}
+      html`<${Row} k="draft" label="Drafting" flag=${"--drafting " + (d.draft === "on" ? "on" : "off")} changed=${ch("draft")}
         hint="The model's own draft block (MTP) and the prompt lookup propose tokens, and the model checks every one: the same answers, on or off. A new setup's drafting (auto: measured once on this PC, the faster kept) shows as On. A model file without the draft block runs without it.">
         <${Seg} label="Drafting" value=${d.draft} options=${lingDraftOptions()} onChange=${(v) => setDraft({draft: v})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,
-      html`<${Row} label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
+      html`<${Row} k="reserve" label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
         hint="One number for every GPU, or one per GPU in order (e.g. 8,0: the first GPU keeps 8 GB free, the second keeps none) - for the driver, the desktop and other programs. Empty: the engine's own."
         warn=${reserveList(d.reserve_gb) ? null : "A number of GB, or one per GPU (e.g. 8,0), or empty for the default."}>
         <${GBList} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
-      html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
+      html`<${Row} k="kv" label="KV cache" flag="--kv" changed=${ch("kv")}
         hint=${`F16, the default: ${fmt((m.ling_kv_bytes || {}).f16 || 8064)} bytes a context token. 8-bit: ${fmt((m.ling_kv_bytes || {}).q8 || 4704)} bytes a token, more VRAM left to the experts; the engine has no measured choice between the two yet.`}>
         <${Seg} label="KV cache" value=${d.kv} options=${[{id: "f16", label: "F16"}, {id: "q8", label: "8-bit"}]}
           onChange=${(v) => setDraft({kv: v})}/><//>`]},
     {label: "Speed", rows: [
-      html`<${Row} label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")}
+      html`<${Row} k="prefill" label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")}
         hint="The prompt tokens one pass reads at most, from 64 to 8,192: larger reads long prompts faster and takes more VRAM. Empty: the engine's own, 2,048 or less where the VRAM is short."
         warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
         <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
-      html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")} hint="The threads that compute the experts VRAM does not hold. Empty: the engine picks (the physical cores less two)."
+      html`<${Row} k="cpu_threads" label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")} hint="The threads that compute the experts VRAM does not hold. Empty: the engine picks (the physical cores less two)."
         warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
         <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
   ];
@@ -724,37 +777,37 @@ function qwen4moeFields(m, d, s, ch, gpus) {
   return [
     {label: "Model", rows: [
       contextRow(m, d, ch, cpu ? {host: kb.cpu} : {vram: kb[kv]}, cpu ? [] : ["kv"]),
-      html`<${Row} label="Fit" hint=${kv === "custom" ? "No fit estimate for the custom cache in this configuration." : fit && fit.mode_name
+      html`<${Row} after="context" label="Fit" hint=${kv === "custom" ? "No fit estimate for the custom cache in this configuration." : fit && fit.mode_name
         ? `Here the model runs ${fit.mode_name === "unified memory" ? "in unified memory" : "in " + fit.mode_name} mode: ${fit.speed}. It is never too big to offer - where the memory does not hold it, its experts are read from the drive, slower.`
         : "The memory this PC has at the context above; a quant is never refused as too big."}/>`,
-      html`<${Row} label="Drafting" flag=${"--drafting " + qwen4moeDraftFlag(d.draft)} changed=${ch("draft")}
+      html`<${Row} k="draft" label="Drafting" flag=${"--drafting " + qwen4moeDraftFlag(d.draft)} changed=${ch("draft")}
         hint=${(mtp ? "The model's own MTP layer drafts a few tokens for the model to check: the same answers. Auto measures once on this PC whether drafting is faster, and keeps the faster. Off decodes token by token."
             : m.backend === "intel" ? "Intel GPUs decode token by token for now." : "This model file has no MTP layer: it decodes token by token.") +
           (cpu ? " The CPU backend drafts nothing yet: the choice applies once the engine runs on a GPU." : "")}>
         <${Seg} label="Drafting" value=${d.draft} options=${qwen4moeDraftOptions(m.choices, s.draft)} onChange=${(v) => setDraft({draft: v})}/><//>`,
-      html`<${Row} label="Images" flag="--mmproj" changed=${ch("images")}
+      html`<${Row} k="images" label="Images" flag="--mmproj" changed=${ch("images")}
         hint=${m.choices.images ? "Reads pictures in chats using the vision projector (its tower runs in the engine on the CPU; holds 0 MiB of VRAM between pictures). Off reads text only."
           : "This Qwen4 config was set up without its vision projector (--mmproj): the setup adds it."}>
         <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
-      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+      html`<${Row} k="parallel" label="Answers at once" flag="--parallel" changed=${ch("parallel")}
         hint="Up to 8. Each extra conversation keeps its own context's cache in VRAM, which the experts give up. With more than one, Auto drafting leaves drafting off: pick MTP to draft several conversations.">
         <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,
-      html`<${Row} label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
+      html`<${Row} k="reserve" label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
         hint=${("One number for every GPU, or one per GPU in order (e.g. 8,0: the first GPU keeps 8 GB free, the second keeps none) - for the driver, the desktop and other programs. Empty: the engine's own." + (cpu ? ` ${QWEN4MOE_CPU}` : ""))}
         warn=${reserveList(d.reserve_gb) ? null : "A number of GB, or one per GPU (e.g. 8,0), or empty for the default."}>
         <${GBList} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
-      html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
+      html`<${Row} k="kv" label="KV cache" flag="--kv" changed=${ch("kv")}
         hint=${s.kv === "custom" ? "Choosing Q8 or F16 replaces the custom cache options in this configuration."
           : cpu ? `The attention cache's format on a GPU: Q8, the default, or F16. The CPU backend keeps it in RAM at full precision (FP32, ${fmt(kb.cpu)} bytes a context token) whatever this says.`
           : `Q8, the default (int8 rows): about ${fmt(kb.q8)} bytes a context token. F16: about ${fmt(kb.f16)}, the sharper cache, more VRAM taken from the experts.`}>
         <${Seg} label="KV cache" value=${kv} options=${m.choices.kv.map((id) => ({id, label: id === "custom" ? "Custom" : id.toUpperCase()}))} onChange=${(v) => setDraft({kv: v})}/><//>`]},
     {label: "Speed", rows: [
-      html`<${Row} label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")}
+      html`<${Row} k="prefill" label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")}
         hint="The prompt tokens one pass reads at most, from 16 to 65,536: larger reads long prompts faster, a stop waits for the pass. Empty: the engine's own, 512."
         warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
         <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="512" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
-      html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")}
+      html`<${Row} k="cpu_threads" label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")}
         hint=${cpu ? "The threads that compute the model. Empty: the engine picks (one a physical core)." : "The threads that compute the experts VRAM does not hold. Empty: the engine picks (one a physical core)."}
         warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
         <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
@@ -784,35 +837,40 @@ function nemochonkFields(m, d, s, ch, gpus) {
   return [
     {label: "Model", rows: [
       contextRow(m, d, ch, cpu ? {host: bytes} : {vram: bytes}, ["kv", "parallel", "draft"]),
-      html`<${Row} label="Drafting" flag=${"--drafting " + (d.draft === "none" ? "off" : d.draft)} changed=${ch("draft")}
+      html`<${Row} k="draft" label="Drafting" flag=${"--drafting " + (d.draft === "none" ? "off" : d.draft)} changed=${ch("draft")}
         hint=${draftHint + (d.draft === "none" ? "" : " The full model checks every proposal.")}>
         <${Seg} label="Drafting" value=${d.draft} options=${options} onChange=${(v) => setDraft({draft: v})}/><//>`,
-      html`<${Row} label="Images" flag="--mmproj" changed=${ch("images")}
+      html`<${Row} k="images" label="Images" flag="--mmproj" changed=${ch("images")}
         hint=${m.choices.images ? "Reads pictures in chats using the vision projector (holds 0 MiB of VRAM between pictures). Off reads text only."
           : "This model was set up without its vision projector (--mmproj): the setup adds it."}>
         <${Switch} label="Images" on=${d.images} disabled=${!m.choices.images && !d.images} onChange=${(v) => setDraft({images: v})}/><//>`,
-      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+      html`<${Row} k="parallel" label="Answers at once" flag="--parallel" changed=${ch("parallel")}
         hint=${"Choose 1 to 8 conversations. Each has its own cache in " + (cpu ? "RAM." : "VRAM.") + " The drafting choice applies to every conversation."}
         warn=${slots > 8 ? "Your manual setting is preserved. Reducing it here selects 8."
           : slots > 1 && (backend === "CUDA" || backend === "HIP")
             ? "To use NVIDIA and AMD cards together, choose 1 conversation." : null}>
         <${Stepper} label="Answers at once" value=${slots} min=${1} max=${8} on=${(v) => setDraft({parallel: Math.min(8, v)})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,
-      html`<${Row} label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
+      html`<${Row} k="reserve" label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
         hint=${("One number for every GPU, or one per GPU in GPU order: GPU 0, GPU 1 → 2,4 (2 GB free on GPU 0, 4 GB on GPU 1). For the driver, the desktop, VR or other programs. Empty: the engine's own." + (cpu ? ` ${QWEN4MOE_CPU}` : ""))}
         warn=${reserveList(d.reserve_gb) ? null : "A number of GB, or one per GPU in order (e.g. 2,4), or empty for the default."}>
         <${GBList} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
-      html`<${Row} label="KV cache" flag=${d.kv === "custom" ? null : "--kv"} changed=${ch("kv")}
+      html`<${Row} k="expert_cache" label="Expert cache" flag="--expert-cache" changed=${ch("expert_cache")}
+        hint="VRAM on this model's GPU kept for the routed experts, in MiB. Auto takes all that fits. Lower it to move experts onto the helper GPU (in a mixed run, the other card)."
+        below=${(() => { const ec = AutoOr({label: "Expert cache", k: "expert_cache", d, dflt: 19000, unit: "MiB", subLabel: "VRAM for experts on this model's GPU (MiB)"}); return ec.below; })()}
+        warn=${whole(d.expert_cache) ? null : "A whole number of MiB, or Auto."}>
+        ${(() => { const ec = AutoOr({label: "Expert cache", k: "expert_cache", d, dflt: 19000, unit: "MiB", subLabel: "VRAM for experts on this model's GPU (MiB)"}); return ec.ctl; })()}<//>`,
+      html`<${Row} k="kv" label="KV cache" flag=${d.kv === "custom" ? null : "--kv"} changed=${ch("kv")}
         hint=${s.kv === "custom" ? "Choosing Auto, F16 or Q8 replaces all custom cache options, including the precision tail."
           : cpu ? `The CPU always keeps its cache in RAM at full precision (FP32, ${fmt(bytes / slots)} bytes per token per conversation).`
           : "Auto uses F16 up to 512K tokens and Q8 beyond that. Q8 leaves more GPU memory for experts."}>
         <${Seg} label="KV cache" value=${d.kv} options=${kvOptions} onChange=${(v) => setDraft({kv: v})}/><//>`]},
     {label: "Speed", rows: [
-      html`<${Row} label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")}
+      html`<${Row} k="prefill" label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")}
         hint="The prompt tokens one pass reads at most, from 16 to 65,536: larger reads long prompts faster, a stop waits for the pass. Empty: the engine's own."
         warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
         <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
-      html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")}
+      html`<${Row} k="cpu_threads" label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")}
         hint=${cpu ? "The threads that compute the model. Empty: the engine picks (one a physical core)." : "The threads that compute the experts VRAM does not hold. Empty: the engine picks (one a physical core)."}
         warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
         <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
@@ -833,7 +891,7 @@ function hy4Fields(m, d, s, ch, images, gpus) {
     {label: "Model", rows: [
       contextRow(m, d, ch, (m.kv_streamed || {})[String(d.context)] || {vram: kvBytes}, ["kv"], null,
         m.context_more ? "A larger context needs more VRAM than this model's GPUs have." : null),
-      html`<${Row} label="Drafting" flag=${d.draft === "auto" ? "--drafting auto" : d.draft === "dfly2" ? "--dfly2" : "--mtp"} changed=${ch("draft")}
+      html`<${Row} k="draft" label="Drafting" flag=${d.draft === "auto" ? "--drafting auto" : d.draft === "dfly2" ? "--dfly2" : "--mtp"} changed=${ch("draft")}
         hint=${mtp || dfly ? (mtp ? "The model's own MTP block drafts a few tokens for the model to check: the same answers, about twice as fast on code. " : "") +
             (dfly ? "DFly2, the model's small drafter (under 1 GB of VRAM, one GPU), drafts several tokens in one pass for the model to check: the same answers. " : "") +
             "Off decodes token by token, every byte of VRAM for the experts. Auto: measured once on this PC at the first start - whichever of these decodes fastest here is kept (another choice plans the VRAM otherwise and may word an answer slightly differently)."
@@ -841,30 +899,30 @@ function hy4Fields(m, d, s, ch, images, gpus) {
         <${Seg} label="Drafting" value=${d.draft} options=${[...(mtp || dfly ? [{id: "auto", label: "Auto"}] : []), ...(mtp ? [{id: "mtp", label: "MTP"}] : []), ...(dfly ? [{id: "dfly2", label: "DFly2"}] : []), {id: "none", label: "Off"}]}
           onChange=${(v) => setDraft({draft: v})}/><//>`,
       images,
-      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+      html`<${Row} k="parallel" label="Answers at once" flag="--parallel" changed=${ch("parallel")}
         hint="Up to 8 conversations at once in one engine: each keeps its own context's caches (in VRAM; with KV streaming on, the streamed layers in RAM as for one conversation) and its own answers' state, and each answer is decoded a step at a time in turn. The engine plans for all of them at every start, so a larger N leaves the routed experts less VRAM. Not with --gpu-fetch, --tp above 1, --snap-every, --kv-spill or HY4_KV_GROW."
         warn=${d.parallel > 1 && d.context * d.parallel > 1048576 ? `${d.parallel} conversations of ${ctxfmt(d.context)} each: a smaller context leaves the experts more VRAM.` : null}>
         <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,
-      html`<${Row} label="Tensor parallel" flag="--tp" changed=${ch("tp")}
+      html`<${Row} k="tp" label="Tensor parallel" flag="--tp" changed=${ch("tp")}
         hint="Auto: every layer shared by the largest group of equal GPUs, the fastest GPU holding the head and the drafts; where no group fits, the layers split across the GPUs. Off always splits the layers."
         warn=${typeof d.tp === "number" && d.tp > d.gpus.length ? `A group of ${d.tp} needs at least ${d.tp} GPUs picked.` : null}>
         <${Seg} label="Tensor parallel" value=${d.tp} options=${tpIds.map((t) => ({id: t, label: t === "auto" ? "Auto" : t ? String(t) : "Off"}))}
           onChange=${(v) => setDraft({tp: v})}/><//>`,
-      html`<${Row} label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
+      html`<${Row} k="reserve" label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
         hint="One number for every GPU, or one per GPU in order (e.g. 8,0: the first GPU keeps 8 GB free, the second keeps none) - for the driver, the desktop and other programs. Empty: the engine's own."
         warn=${reserveList(d.reserve_gb) ? null : "A number of GB, or one per GPU (e.g. 8,0), or empty for the default."}>
         <${GBList} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
-      html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
+      html`<${Row} k="kv" label="KV cache" flag="--kv" changed=${ch("kv")}
         hint="Auto, the default: F16 rows where the context fits with them, 8-bit rows only where it needs them. 8-bit: the smaller rows at every context - on a small card they leave room for the DFly2 drafter (the setup's --fast-drafting on): faster drafting, slightly different wording than the default. NVFP4 / RQ4: 4-bit latent rows (400 bytes a row, opt-in; slightly different wording than F16/Q8).">
         <${Seg} label="KV cache" value=${d.kv} options=${[{id: "auto", label: "Auto"}, ...(d.kv === "f16" || s.kv === "f16" ? [{id: "f16", label: "F16"}] : []), {id: "q8", label: "8-bit"}, {id: "nvfp4", label: "NVFP4"}, {id: "rq4", label: "RQ4"}]}
           onChange=${(v) => setDraft({kv: v})}/><//>`]},
     {label: "Speed", rows: [
-      html`<${Row} label="Prompt chunk" flag="--chunk" changed=${ch("prefill_chunk")}
+      html`<${Row} k="prefill" label="Prompt chunk" flag="--chunk" changed=${ch("prefill_chunk")}
         hint="The prompt tokens one pass reads at most: larger reads long prompts faster and takes more VRAM. Empty: the engine picks at every start - 4096, 2048 or 1024, the largest that fits beside the model and the pictures. On a small card, a new context size puts the setup's own chunk back unless you changed it here."
         warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
         <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`,
-      html`<${Row} label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")} hint="The CPU lane's threads, which compute the experts VRAM does not hold. Empty: the engine picks."
+      html`<${Row} k="cpu_threads" label="CPU threads" flag="--cpu-threads" changed=${ch("cpu_threads")} hint="The CPU lane's threads, which compute the experts VRAM does not hold. Empty: the engine picks."
         warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
         <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
   ];
@@ -899,7 +957,7 @@ function Editor({m}) {
   if (!d) return null;
   const rows = d.envRows || Object.entries(d.env || {});
   const setEnv = (r) => setDraft({envRows: r});
-  const tabs = [...withAblate(fieldsOf(m, d), m, d), {label: "Advanced", adv: true}];
+  const tabs = [...fieldsOf(m, d), {label: "Advanced", adv: true}];
   const tab = Math.min(MS.tab, tabs.length - 1);
   const sent = toSend(d);
   const keys = Object.keys(s);

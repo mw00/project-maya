@@ -158,7 +158,7 @@ class Page(Base):
         f = M.describe(self.flash, None)
         self.assertEqual(list(f), ["file", "path", "model", "family", "quant", "backend", "written", "used", "running",
                                    "port", "script", "folder", "size", "ok", "missing", "settings", "setup", "choices",
-                                   "command", "contexts", "context_range"])                 # (no new keys, same order)
+                                   "command", "not_yet", "supported", "contexts", "context_range"])  # (universal page: not_yet, supported)
         self.assertEqual((f["quant"], f["model"], f["ok"], f["choices"]), ("Maya-M", "glm-5.3-flash", True,
                                                                            {"draft": ["mtp"], "images": True,
                                                                             "ablate": NO_ABLATE}))
@@ -435,8 +435,17 @@ class PageJs(unittest.TestCase):
 
     def test_flash_fields_as_before(self):
         f = rows_of(self.got["flash"])
-        self.assertEqual(list(f), ["Context size", "Answers at once", "Drafting", "Images", "GPUs", "VRAM kept free",
-                                   "Expert cache", "Prompt chunk", "KV streaming"])
+        # the universal Engine settings page: the same sections and rows for every model, the ones this engine does
+        # not have greyed out (off) - GLM-5.3-Flash has all but Tensor parallel, the expert cache per GPU and the rest
+        self.assertEqual(list(f), ["Context size", "Drafting", "Images", "Answers at once", "Refusal ablation",
+                                   "GPUs", "Tensor parallel", "VRAM kept free", "Expert cache",
+                                   "Experts VRAM does not hold", "Experts in RAM", "Expert cache per GPU",
+                                   "KV cache", "KV streaming", "Prompt chunk", "Prompt lookup", "Fast prompt reading",
+                                   "CPU threads", "Draft confidence"])
+        self.assertEqual([k for k, v in f.items() if "Not available for this engine yet" in (v.get("hint") or "")],
+                         ["Tensor parallel", "Experts VRAM does not hold", "Experts in RAM", "Expert cache per GPU",
+                          "KV cache", "Prompt lookup", "Fast prompt reading", "CPU threads", "Draft confidence"])
+        self.assertIn("Not available for this engine yet", f["Tensor parallel"]["hint"])
         self.assertEqual(f["Images"]["hint"], "This model was set up without its image encoder: the setup adds it.")
         self.assertEqual(f["Answers at once"]["hint"], "Up to 8. Each extra conversation keeps its own context in "
                                                        "VRAM, which the expert cache gives up.")

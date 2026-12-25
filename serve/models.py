@@ -122,6 +122,72 @@ LING_OFF = {"parallel": 1}
 LING_NOT_YET = {"parallel": "Answers at once: Ling-3.2-air answers one request at a time for now"}
 IK2_OFF: dict = {}
 IK2_NOT_YET: dict = {}   # (v1.1.74: --parallel, Answers at once, is in - the engine's resident path on one GPU)
+# ---- the Engine settings page: ONE page for every model -----------------------------------------------
+# The page shows the same sections and the same rows for every model, in this order (serve/web/models.js'
+# SHEET_SCHEMA).  A row is a setting of this table; the config keys it writes can differ by engine (reserve: MiB on
+# some, GB on others; prompt chunk: --prefill Auto/a number on some, --prefill-chunk tokens on others; KV cache: kv
+# or MiniMax's kv_cache).  An engine that does not have a setting yet keeps its row: the page greys it out with the
+# reason - the family's own NOT_YET wording where it has one, else UNIVERSAL_NOT_YET.
+UNIVERSAL_ROWS = {
+    "context": ("context",), "draft": ("draft",), "images": ("images",), "parallel": ("parallel",),
+    "gpus": ("gpus",), "tp": ("tp",), "reserve": ("reserve_mib", "reserve_gb"),
+    "expert_cache": ("expert_cache",), "mmap": ("mmap",), "ram_gb": ("ram_gb",), "cache_gb": ("cache_gb",),
+    "kv": ("kv", "kv_cache"), "kv_streaming": ("kv_streaming",), "prefill": ("prefill", "prefill_chunk"),
+    "prompt_lookup": ("prompt_lookup",), "fast_prefill": ("fast_prefill",), "cpu_threads": ("cpu_threads",),
+    "dspark_conf": ("dspark_conf",), "env": ("env",),
+}
+UNIVERSAL_NOT_YET = {
+    "draft": "this engine does not draft",
+    "images": "this engine does not read pictures",
+    "parallel": "this engine answers one chat at a time",
+    "tp": "this engine does not share a layer's work across GPUs",
+    "reserve": "this engine keeps a reserve of its own",
+    "expert_cache": "this engine has no expert cache setting",
+    "mmap": "this engine places the experts that do not fit by itself",
+    "ram_gb": "this engine has no RAM budget setting for the experts",
+    "cache_gb": "this engine has no expert cache to size under tensor parallel",
+    "kv": "this engine keeps its cache format fixed",
+    "kv_streaming": "this engine keeps the whole KV cache in VRAM",
+    "prefill": "this engine has no prompt chunk setting",
+    "prompt_lookup": "this engine does not draft from repeated text",
+    "fast_prefill": "this engine has no shortcut prompt pass",
+    "cpu_threads": "this engine picks its own thread count",
+    "dspark_conf": "this engine has no draft confidence setting",
+}
+FAMILY_KEYS = {"minimax": MM3_KEYS, "deepseek": DS4_KEYS, "qwen": QWEN_KEYS, "hy4": HY4_KEYS, "ik2": IK2_KEYS,
+               "ling": LING_KEYS, "qwen4moe": QWEN4MOE_KEYS, "nemochonk": NEMOCHONK_KEYS}
+FAMILY_NOT_YET = {"qwen4moe": QWEN4MOE_NOT_YET, "nemochonk": NEMOCHONK_NOT_YET, "hy4": HY4_NOT_YET,
+                  "ik2": IK2_NOT_YET, "ling": LING_NOT_YET}
+# rows the engine still takes a key for but does not offer yet: the page keeps the row greyed out with this reason
+FAMILY_GREY = {"ling": {"images": "Ling-3.2-air reads text only for now"}}
+
+
+def family_keys(cfg: dict) -> tuple:
+    """The setting keys this config's engine writes (its family's KEYS; GLM's for every other family)."""
+    return tuple(FAMILY_KEYS.get(family(cfg), GLM_KEYS))
+
+
+def not_yet_of(cfg: dict) -> dict:
+    """The universal settings this model's engine does not have yet: row id -> the reason in plain words (no
+    label prefix).  The family's own NOT_YET wording where it has one - it names the real cause - else the generic."""
+    have = set(family_keys(cfg))
+    fam_ny = FAMILY_NOT_YET.get(family(cfg), {})
+    grey = FAMILY_GREY.get(family(cfg), {})
+    out = {}
+    for rid, keys in UNIVERSAL_ROWS.items():
+        if rid in grey:
+            out[rid] = grey[rid]
+            continue
+        if have & set(keys):
+            continue
+        raw = next((fam_ny[k] for k in keys if k in fam_ny), None)
+        if raw:
+            label = {"images": "Images", "parallel": "Answers at once", "kv_streaming": "KV streaming",
+                     "kv": "KV cache"}.get(rid, "")
+            if label and raw.startswith(label + ":"):
+                raw = raw[len(label) + 1:].strip()
+        out[rid] = raw or UNIVERSAL_NOT_YET.get(rid, "this engine does not have it yet")
+    return out
 
 
 def ik2_draft_of(args: list) -> str:
@@ -1668,6 +1734,8 @@ def describe(path: Path, running: str | None) -> dict:
             "port": cfg.get("port"), "script": script, "folder": str(pack.parent) if pack else None,
             "size": folder_size(pack, cfg), "ok": why is None, "missing": why,
             "settings": cur, "setup": setup, "choices": choices(cfg), "command": command(cfg),
+            # (the universal Engine settings page: the rows this engine supports and the ones it does not yet, with why)
+            "not_yet": not_yet_of(cfg), "supported": sorted(set(family_keys(cfg)) | {"context", "gpus", "env"}),
             # (Hy4-Flash: only the contexts that fit this config's cards - hy4_contexts; the slider ends at the largest)
             "contexts": {"deepseek": DS4_CONTEXTS, "minimax": MM3_CONTEXTS, "qwen": QWEN_CONTEXTS,
                          "hy4": hy4_fits, "ik2": IK2F.CONTEXTS, "ling": LING_CONTEXTS,

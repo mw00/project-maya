@@ -217,6 +217,9 @@
 /* disabled (grayed out) setting rows: not available for this model */
 .mdl-field--off { opacity: .55; }
 .mdl-field--off .mdl-field__ctl { pointer-events: none; }
+/* the universal page's greyed-out row: an engine that does not have the setting yet keeps the row in place */
+.mdl-off { display: inline-flex; align-items: center; height: 30px; padding: 0 10px; border: 1px dashed var(--line);
+  border-radius: 8px; font-size: 12px; white-space: nowrap; }
 
 
 /* one model card, an engine picker when it has a config per engine */

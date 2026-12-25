@@ -1573,11 +1573,13 @@ console.log(JSON.stringify(out));""", fields=True)
         self.assertEqual(got["flag"], ["auto", "mtp", "off"])
         self.assertIn("in place (no pack)", got["downloads"])
         rows = {t: {r[0]: r[1:] for r in rs} for t, rs in got["cpu"]}
-        self.assertEqual([t for t, _ in got["cpu"]], ["Model", "GPUs and memory", "Speed"])
+        self.assertEqual([t for t, _ in got["cpu"]], ["Model", "GPUs and memory", "Prompts and cache", "Speed"])
         self.assertEqual([r[0] for _, rs in got["cpu"] for r in rs if r[0] not in ("slider", "options")],
-                         ["Context size", "Fit", "Drafting", "Images", "Answers at once", "GPUs", "VRAM kept free",
-                          "KV cache", "Prompt chunk", "CPU threads"])
-        model, mem, speed = rows["Model"], rows["GPUs and memory"], rows["Speed"]
+                         ["Context size", "Fit", "Drafting", "Images", "Answers at once", "Refusal ablation",
+                          "GPUs", "Tensor parallel", "VRAM kept free", "Expert cache", "Experts VRAM does not hold",
+                          "Experts in RAM", "Expert cache per GPU", "KV cache", "KV streaming", "Prompt chunk",
+                          "Prompt lookup", "Fast prompt reading", "CPU threads", "Draft confidence"])
+        model, mem, prompts, speed = rows["Model"], rows["GPUs and memory"], rows["Prompts and cache"], rows["Speed"]
         self.assertEqual(model["slider"][1], "≈ 5.8 GB of RAM for the context, computed on the CPU · 4.3 GB more than now.")
         self.assertEqual(model["Context size"][2], "Beyond 32K is untested on this engine.")
         self.assertIn("in resident mode: the fastest: every weight stays on the GPU", model["Fit"][1])
@@ -1590,17 +1592,17 @@ console.log(JSON.stringify(out));""", fields=True)
         self.assertIn("Up to 8", model["Answers at once"][1])
         self.assertIn("The engine runs on the CPU here", mem["GPUs"][1])
         self.assertIn("The engine runs on the CPU here", mem["VRAM kept free"][1])
-        self.assertIn("FP32, 47,376 bytes a context token", mem["KV cache"][1])
-        self.assertIn("Q8, the default", mem["KV cache"][1])
-        self.assertEqual(mem["options"][1], "q8,f16")
-        self.assertIn("Empty: the engine's own, 512.", speed["Prompt chunk"][1])
+        self.assertIn("FP32, 47,376 bytes a context token", prompts["KV cache"][1])
+        self.assertIn("Q8, the default", prompts["KV cache"][1])
+        self.assertEqual(prompts["options"][1], "q8,f16")
+        self.assertIn("Empty: the engine's own, 512.", prompts["Prompt chunk"][1])
         self.assertIn("one a physical core", speed["CPU threads"][1])
         gpu = {t: {r[0]: r[1:] for r in rs} for t, rs in got["gpu"]}
         self.assertEqual(gpu["Model"]["slider"][1], "≈ 0.4 GB of GPU memory for the context, taken from the experts.")
         self.assertNotIn("CPU backend", gpu["Model"]["Drafting"][1])
         self.assertEqual(gpu["GPUs and memory"]["GPUs"][1], "The engine splits the model across the GPUs picked. At least one.")
         self.assertIn("Q8, the default (int8 rows): about 12,342 bytes a context token. F16: about 23,232",
-                      gpu["GPUs and memory"]["KV cache"][1])
+                      gpu["Prompts and cache"]["KV cache"][1])
         # (owner, 4 Dec 2026: a quant is never too big - at 1M the page says the drive, slower)
         drive = {t: {r[0]: r[1:] for r in rs} for t, rs in got["drive"]}
         self.assertIn("in drive mode: slower: 21.3 GiB are read from the drive", drive["Model"]["Fit"][1])
@@ -1610,7 +1612,8 @@ console.log(JSON.stringify(out));""", fields=True)
         js = (ROOT / "serve/web/models.js").read_text(encoding="utf-8")
         body = js[js.index("function qwen4moeFields"):js.index("\n}\n", js.index("function qwen4moeFields"))]
         flags = {a or b for a, b in re.findall(r'flag=(?:"([^"]+)"|\$\{"([^"]+) ")', body)}
-        self.assertEqual(flags, {"--drafting", "--mmproj", "--parallel", "--reserve-gb", "--kv", "--prefill-chunk", "--cpu-threads"})
+        self.assertEqual(flags, {"--drafting", "--mmproj", "--parallel", "--reserve-gb", "--kv", "--prefill-chunk",
+                                 "--cpu-threads"})
         # (each one a flag maya-qwen4moe takes - its own usage text - and a setting the server writes for it)
         usage = (ROOT / "src/qwen4moe/q4_main.cpp").read_text(encoding="utf-8")
         for f in flags | {"--max-context", "--gpus"}:
