@@ -15223,11 +15223,11 @@ struct Model::Impl {
                 return false;
             }
         // (every part's tops/samples in: the members' before their counters, the head GPU's before its stream's end)
-        const bool gpu_tk = ok && cur_samp != nullptr && cur_samp->top_k > 0 && logits_out == nullptr && h_topk != nullptr && head_tp && want > 0 && want <= W;
-        const bool gpu_s = ok && cur_samp != nullptr && cur_samp->top_k <= 0 && logits_out == nullptr && h_samp != nullptr && head_tp && want > 0 && want <= W;
+        const bool gpu_tk = ok && cur_samp != nullptr && cur_samp->top_k > 0 && logits_out == nullptr && h_topk != nullptr && want > 0 && want <= W;
+        const bool gpu_s = ok && cur_samp != nullptr && cur_samp->top_k <= 0 && logits_out == nullptr && h_samp != nullptr && want > 0 && want <= W;
         topk_n = gpu_tk ? want : 0;
         samps_n = gpu_s ? want : 0;
-        tops_n = ok && !gpu_tk && !gpu_s && h_top != nullptr && head_tp && want > 0 && want <= W ? want : 0;
+        tops_n = ok && !gpu_tk && !gpu_s && h_top != nullptr && (head_tp || logits_out == nullptr) && want > 0 && want <= W ? want : 0;
         if (tp_prof) {
             tp_post_s[pq] += now_s() - tp_t0;
             double lat = 0, mx = 0, sum = 0;
