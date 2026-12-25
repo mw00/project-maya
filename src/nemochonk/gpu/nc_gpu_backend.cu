@@ -29213,6 +29213,8 @@ class cuda_backend final : public backend {
     int      tpx_rows_ = 64;      // MAYA_NC_TP_EXP_OVERLAP_ROWS: the largest round that overlaps (decode, verify windows)
     bool     tpx_swapped_ = false;   // (this block's lead workspaces point at the small buffers)
     uint32_t tpx_early_ = 0;
+    bool     tpx_inline_ = false;          // (MAYA_NC_PROMPT_EXP_AR: tpx_early_'s launches were on the cards' streams)
+    uint64_t tpx_prompt_blocks_ = 0;       // (MoE blocks of prompt batches whose experts went out inline)
     uint64_t tpx_blocks_ = 0, tpx_plain_ = 0;   // (blocks that went early / MoE blocks that did not: timed, not EXL3)
     // MAYA_NC_LAUNCH_FIRST=1 (with MAYA_NC_PROMPT_SUBBATCH): between two sub-batches of a block the host waits for
     // the first card's request (the ids it counts) instead of draining the first card's stream
@@ -43518,11 +43520,13 @@ class cuda_backend final : public backend {
     //  are not launched again)
     bool tpmx_experts(std::vector<LayerGpu> & lv, int T, int slot) {
         const uint32_t early = tpx_early_;
-        tpx_early_ = 0;
+        const bool     early_inline = tpx_inline_;   // (MAYA_NC_PROMPT_EXP_AR: on the card's stream, already ordered)
+        tpx_early_  = 0;
+        tpx_inline_ = false;
         for (int di = tp_n_ - 1; di >= 0; --di) {
             DevCtx & d = devs_[(size_t) di];
             cudaSetDevice(d.runtime);
-            if ((early >> di) & 1u) { NCCK(cudaStreamWaitEvent(d.stream, d.ev_exp_join, 0)); }
+            if (((early >> di) & 1u) && !early_inline) { NCCK(cudaStreamWaitEvent(d.stream, d.ev_exp_join, 0)); }
             run_moe_shexp_slice_tp_dev(di, lv[(size_t) di], d.ws, 0, T, d.stream);
         }
         tpmx_rs_sync(RS_SHEXP);
@@ -43636,6 +43640,46 @@ class cuda_backend final : public backend {
         }
         ++tpx_blocks_;
         cudaSetDevice(devs_[0].runtime);   // (the first card is current after tpmx_route, as here)
+    }
+
+    // MAYA_NC_PROMPT_EXP_AR: tpmx_experts_early's launches on each card's own stream (no fork, no small buffers - the
+    // caller places them after the mixer, whose scratch the MoE sub-phase's buffers overlay)
+    void tpmx_experts_inline(std::vector<LayerGpu> & lv, int T) {
+        tpx_early_ = 0;
+        for (int di = tp_n_ - 1; di >= 0; --di) {
+            DevCtx & d = devs_[(size_t) di];
+            LayerGpu & l = lv[(size_t) di];
+            Workspace & w = d.ws;
+            const bool run = (di == 0) ? finish_runs_lead(l, T, /*use_flag_sync=*/false) : l.has_lead_experts;
+            if (!run) { continue; }
+            cudaSetDevice(d.runtime);
+            if (di == 0) {   // (finish_helper_moe's step 2 with use_flag_sync off: no MTP split)
+                launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, l.up_table_d, l.dn_table_d,
+                                        w, w.latent, w.router_ids, w.router_wts, w.routed, T, d.stream,
+                                        (int) (l.n_lead_tbl > 0 ? l.n_lead_tbl : l.n_lead_exp),
+                                        nullptr, nullptr, nullptr, /*skip_reduce=*/false);
+            } else {         // (tpmx_experts' launch)
+                launch_moe_experts_core(l.ffn_up_exps, l.ffn_down_exps, l.up_table_d, l.dn_table_d,
+                                        w, w.latent, w.router_ids, w.router_wts, w.routed, T, d.stream,
+                                        (int) l.n_lead_tbl);
+            }
+            NCCK(cudaGetLastError());
+            tpx_early_ |= 1u << di;
+        }
+        tpx_inline_ = tpx_early_ != 0;
+        ++tpx_prompt_blocks_;
+        cudaSetDevice(devs_[0].runtime);
+    }
+    static bool prompt_exp_ar_on() {
+        static const bool on = [] {
+            const bool v = env_flag("MAYA_NC_PROMPT_EXP_AR") == 1;
+            if (v) {
+                std::fprintf(stderr, "maya-nemochonk: prompt expert overlap: a prompt batch's routed experts run on "
+                                     "each card between the mixer all-reduce's pack and unpack (MAYA_NC_PROMPT_EXP_AR)\n");
+            }
+            return v;
+        }();
+        return on;
     }
 
     // The routed norm of a MoE block on card di after the pair all-reduce.  late_slot >= 0 (MAYA_NC_MOE_LATE_PART):
@@ -44877,7 +44921,30 @@ class cuda_backend final : public backend {
                 continue;
             }
             if (use_dma_ar) {
-                if (!split_ww) {
+                // MAYA_NC_PROMPT_EXP_AR=1 (opt-in; tensor-parallel leads + helper, a prompt batch's EXL3 MoE block):
+                // each card's own routed experts go out on its stream between the mixer all-reduce's pack and its
+                // unpack, so the all-reduce's copies and the host's sum run while the card computes them.  They read
+                // only what the router wrote (w.latent, router ids / weights: Flash's shortcut MoE) and write the MoE
+                // sub-phase's scratch (buf_a, exp_up, routed, the pair list), which no reader between here and
+                // tpmx_experts touches: the pack has read w.mixer before them, the unpack writes the streams, the FFN
+                // read writes w.ffn_in.  Their sum is in w.routed before the shared expert reuses buf_a.  The same
+                // launches on the same inputs as tpmx_experts / finish_helper_moe make later: bit-identical
+                if (!split_ww && prompt_exp_ar_on() && tpmx_moe && tpmx_slot >= 0 && !tpx_swap.on && !rs_on_ &&
+                    T > 8 && exl3_layer(layers_tp_[il][0])) {
+                    const DmaArHandle h_mx = tp_ar_dma_begin<1>(
+                        0, te4, 0,
+                        [&](int di) { return devs_[(size_t) di].ws.mixer; },
+                        [&](int) -> float * { return nullptr; });
+                    tpmx_experts_inline(layers_tp_[il], T);
+                    tp_ar_dma_drive(h_mx);
+                    tp_ar_dma_finish<1>(
+                        h_mx, e4,
+                        [&](int di) { return devs_[(size_t) di].ws.mixer; },
+                        [&](int) -> float * { return nullptr; },
+                        [&](int di) { return devs_[(size_t) di].ws.streams; },
+                        [&](int di) { return layers_tp_[il][(size_t) di].hc_attn_ret; },
+                        [&](int di) { return layers_tp_[il][(size_t) di].hc_attn_write; });
+                } else if (!split_ww) {
                     tp_allreduce_dma_host<1>(
                         te4, 0, e4,
                         [&](int di) { return devs_[(size_t) di].ws.mixer; },
