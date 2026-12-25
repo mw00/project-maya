@@ -3229,5 +3229,27 @@ class Q4xCheck(unittest.TestCase):
             self.assertTrue(any("did not finish" in s for s in said))
 
 
+class Hy41AblatePin(unittest.TestCase):
+    def test_hy41_ablate_pin_and_direction_check(self):
+        import numpy as np
+        import ablate_fit as AF
+        self.assertEqual(maya.ABLATE_DIRECTIONS["hy41"], ("Hy4.1-Flash", "peasantsmith/Hy4.1-Flash-Maya-GGUF"))
+        self.assertEqual(maya.ABLATE_HUB_NAMES["hy41"], "Hy4.1-Flash-refusal-direction.bin")
+        self.assertEqual(maya.ABLATE_MANIFESTS["hy41"], maya.HY41_MANIFEST)
+        self.assertEqual(
+            maya.ablate_pin("hy41", "Hy4.1-Flash-refusal-direction.bin"),
+            (
+                "cb09a50e40129a82f3c816da479fc731e294cc32",
+                12736,
+                "b40d8c05ddaacd771729f98278f4a77f51decf7a227080221cb642ec5ecbcdae",
+            ),
+        )
+        with tempfile.TemporaryDirectory() as t:
+            good = AF.write_direction(Path(t) / "good.gguf", np.ones(16), "Hy4.1-Flash", "Maya-XS", 20)
+            other = AF.write_direction(Path(t) / "other.gguf", np.ones(16), "DeepSeek-V4.1-Flash", "Maya-S", 20)
+            self.assertEqual(maya.ablate_direction_check(good, "Hy4.1-Flash"), "")
+            self.assertIn("not Hy4.1-Flash", maya.ablate_direction_check(other, "Hy4.1-Flash"))
+
+
 if __name__ == "__main__":
     unittest.main()

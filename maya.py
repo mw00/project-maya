@@ -6296,13 +6296,16 @@ ABLATE_DIRECTIONS = {"glm": ("GLM-5.3-Flash", "peasantsmith/GLM-5.3-Flash-Maya-G
                      "ik2": ("Inkling-2-Mini", "peasantsmith/Inkling-2-Mini-Maya-GGUF"),
                      "qwen4moe": ("Qwen4-35B-A3B", "peasantsmith/Qwen4-35B-A3B-Maya-GGUF"),
                      "nemochonk": ("NemoChonk-Nano-95B-A7B-Preview",
-                                   "peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF")}
+                                   "peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF"),
+                     "hy41": ("Hy4.1-Flash", "peasantsmith/Hy4.1-Flash-Maya-GGUF")}
 ABLATE_DIR = "refusal-directions"
-# A direction file's name on the Hub where it is not its local name: DeepSeek-V4.1-Flash-1214's and NemoChonk's are
-# stored as .bin (the same bytes, a GGUF by content) so the Hub's model box keeps describing the model, not the control
-# vector (the owner's Hub rule, 15 Dec 2026); saved locally as <model>-refusal-direction.gguf like every other.
+# A direction file's name on the Hub where it is not its local name: DeepSeek-V4.1-Flash-1214's, NemoChonk's, and
+# Hy4.1-Flash's are stored as .bin (the same bytes, a GGUF by content) so the Hub's model box keeps describing the
+# model, not the control vector (the owner's Hub rule, 15 Dec 2026); saved locally as <model>-refusal-direction.gguf
+# like every other.
 ABLATE_HUB_NAMES = {"deepseek-1214": "DeepSeek-V4.1-Flash-1214-refusal-direction.bin",
-                    "nemochonk": "NemoChonk-Nano-95B-A7B-Preview-refusal-direction.bin"}
+                    "nemochonk": "NemoChonk-Nano-95B-A7B-Preview-refusal-direction.bin",
+                    "hy41": "Hy4.1-Flash-refusal-direction.bin"}
 ABLATE_MAX_BYTES = 1 << 20
 
 
@@ -6362,7 +6365,7 @@ def fetch_ablate_direction(key: str, models: Path) -> Path | None:
 
 
 ABLATE_MANIFESTS = {"ik2": IK2_MANIFEST, "qwen4moe": Q4S.MANIFEST, "deepseek-1214": DS4_1214_MANIFEST,
-                    "nemochonk": NEMOCHONK_MANIFEST}
+                    "nemochonk": NEMOCHONK_MANIFEST, "hy41": HY41_MANIFEST}
 
 
 def ablate_pin(key: str, name: str):
@@ -14544,6 +14547,8 @@ def set_up_hy4(a, prev: dict) -> Path | None:
                    "drafting: off (--drafting on, or Drafting on the Models page, drafts with the DFly2 drafter)")
     cfg_path = write_config_hy4(a, pc, meta, pack, fit["context"], models, d, drafting, quant, fit, pictures,
                                 drafter, extra)   # 8
+    if hy4_is_41(quant):
+        ablate_step(cfg_path, "hy41", models, a)
     if measure_now:
         speed_calibration(cfg_path, measure_asked(a))
     return cfg_path

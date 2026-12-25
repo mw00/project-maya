@@ -16,6 +16,15 @@
  "engram_scales": {
   "Engram/Hy4.1-Flash-engram-scales.bf16": [1320012832, "93d1419ee6328e04dcbcc9e1a68028022c5336d3dd9336c6f7f8aac376ba503d"]
  },
+ "ablate": {
+  "_": "Refusal ablation: Hy4.1-Flash's direction file (a control vector, stored on the Hub as .bin so the Hub's model card keeps describing the model, saved locally as Hy4.1-Flash-refusal-direction.gguf), pinned by revision and sha256 (maya.ablate_pin).",
+  "repo": "peasantsmith/Hy4.1-Flash-Maya-GGUF",
+  "revision": "cb09a50e40129a82f3c816da479fc731e294cc32",
+  "folder": "refusal-directions",
+  "files": {
+   "Hy4.1-Flash-refusal-direction.bin": [12736, "b40d8c05ddaacd771729f98278f4a77f51decf7a227080221cb642ec5ecbcdae"]
+  }
+ },
  "was": {},
  "quants": {
   "Hy4.1-Flash-Maya-XS": {
