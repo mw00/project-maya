@@ -3566,6 +3566,7 @@ fullest. This setting picks another one. Nothing changes while it is unset.
 | Variable | Default | What it does |
 |---|---|---|
 | `MAYA_NC_VISION_GPU` | unset (the first GPU of `--gpus`) | `N`: run the vision tower on CUDA device `N` (numbered as in `--gpus`). The load line `vision mmproj ... (on-demand GPU N, 0 MiB resident)` shows the choice; a value that is not a number, or a GPU outside `--gpus`, is ignored with a log line. No effect with `--vision-cpu` or the CPU backend. |
+| `MAYA_NC_VISION_CACHE_MIB` | auto (`1/32` of host RAM, clamped to `512..4096` MiB; `2048` MiB fallback) | Host RAM budget in MiB for cached picture embeddings in `--serve` (`0` disables the cache). Pictures whose token spans are wholly covered by the reused KV prefix skip vision encoding regardless of cache size. |
 
 ## NemoChonk Nano: SSD-tier prefill acceleration (`MAYA_NC_SSD_*`)
 
