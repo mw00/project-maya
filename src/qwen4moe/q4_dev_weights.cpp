@@ -14,6 +14,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
+#include <map>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -1056,6 +1058,78 @@ struct stager {
     }
 };
 
+// Whether q4w_upload sends a raw tensor's bytes up as the file has them, in one piece: then the device can read them
+// in the mapped file instead (map_in_place). The converted and repacked tensors, FITQ and the experts kept in
+// per-expert slots (q4_dev_tiers moves experts into those) are copied.
+bool file_bytes_as_is(const q4w_tensor & e) {
+    return e.kind == q4w_kind::raw && e.t != nullptr && e.t->data != nullptr && e.bytes > 0 && !e.is_fitq() &&
+           !e.dense8 && !e.mtp_q4 && !e.bp4_head && !e.fitq_repack && !(e.experts && e.slots);
+}
+
+// The tensors of device d whose bytes go up as the file has them, left where the file is mapped: the tensors of one
+// file (a part of the model, the MTP file) are taken in address order, those less than k_gap apart share one range of
+// at most the device's largest allocation, and each range goes to ops.map_host. A tensor of a range the device takes
+// gets dptr inside it and mapped; the others stay for the copy. The first range the device refuses ends the search
+// (a device without map_host, or with it turned off).
+void map_in_place(q4_dev_ops & ops, q4w_plan & p, int d) {
+    constexpr uint64_t k_gap = 16ull << 20;  // bytes of other tensors a range may span (made resident with it)
+    // the file a tensor's bytes are in: its gguf_model_file (the model's, or the MTP file) and part
+    std::vector<const q4::gguf_model_file *> files = { &p.m->file() };
+    if (p.m->mtp_file() != nullptr) {
+        files.push_back(p.m->mtp_file());
+    }
+    std::map<std::pair<size_t, uint32_t>, std::vector<q4w_tensor *>> by_file;
+    for (q4w_tensor & e : p.tensors) {
+        if (e.dev != d || !file_bytes_as_is(e)) {
+            continue;
+        }
+        for (size_t f = 0; f < files.size(); ++f) {
+            const std::vector<gguf_tensor> & v = files[f]->tensors();
+            if (!v.empty() && !std::less<const gguf_tensor *>()(e.t, v.data()) &&
+                std::less<const gguf_tensor *>()(e.t, v.data() + v.size())) {
+                by_file[{ f, e.t->part }].push_back(&e);
+                break;
+            }
+        }
+    }
+    const q4_dev_info di  = ops.info(d);
+    uint64_t          cap = di.max_alloc > 0 ? di.max_alloc : UINT64_MAX;
+    if (!p.max_alloc.empty() && (size_t) d < p.max_alloc.size() && p.max_alloc[(size_t) d] > 0) {
+        cap = std::min(cap, p.max_alloc[(size_t) d]);
+    }
+    cap = cap > (2ull << 20) ? cap - (2ull << 20) : cap;  // room for map_host's rounding to whole pages
+    for (auto & fe : by_file) {
+        std::vector<q4w_tensor *> & v = fe.second;
+        std::sort(v.begin(), v.end(), [](const q4w_tensor * a, const q4w_tensor * b) {
+            return std::less<const uint8_t *>()(a->t->data, b->t->data);
+        });
+        for (size_t i = 0; i < v.size();) {
+            const uint8_t * a   = v[i]->t->data;
+            const uint8_t * end = a + v[i]->bytes;
+            size_t          j   = i + 1;
+            for (; j < v.size(); ++j) {
+                const uint8_t * b    = v[j]->t->data;
+                const uint8_t * bend = std::max(end, b + v[j]->bytes);
+                if ((uint64_t) (b > end ? b - end : 0) > k_gap || (uint64_t) (bend - a) > cap) {
+                    break;
+                }
+                end = bend;
+            }
+            void * dp = ops.map_host(d, a, (size_t) (end - a));
+            if (dp == nullptr) {
+                return;  // the rest are copied
+            }
+            p.allocs.emplace_back(d, dp);
+            for (size_t k = i; k < j; ++k) {
+                v[k]->dptr   = static_cast<uint8_t *>(dp) + (v[k]->t->data - a);
+                v[k]->mapped = true;
+                p.mapped_bytes[(size_t) d] += v[k]->bytes;
+            }
+            i = j;
+        }
+    }
+}
+
 }  // namespace
 
 void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
@@ -1076,6 +1150,7 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
     };
     std::unordered_map<const float *, const float *> vec_dev;
     std::unique_ptr<q4::thread_pool> repack_pool;
+    p.mapped_bytes.assign((size_t) p.n_dev, 0);
     for (int d = 0; d < p.n_dev; ++d) {
         stager st(ops, d, chunk_bytes);
         // the vectors: one pool per device
@@ -1195,7 +1270,9 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                 st.put(mbase, meta_img.data(), msz);
             }
         }
-        // the matrices: the file's bytes, unchanged (2-D T_FITQ spans deduplicated per device for split views)
+        // the matrices: the file's bytes, unchanged (2-D T_FITQ spans deduplicated per device for split views); on
+        // a device with map_host, those it reads in the mapped file first (they take no slab space and no copy)
+        map_in_place(ops, p, d);
         std::unordered_map<const uint8_t *, uint8_t *> fitq_span_dev;
         // Every matrix, every resident expert and every expert pointer table of the device is packed into slabs, each
         // item at its own 256-byte-aligned address inside one. One allocation an item is what the plan counted only
@@ -1215,7 +1292,7 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
         {
             std::unordered_map<const uint8_t *, int> span_seen;
             for (q4w_tensor & e : p.tensors) {
-                if (e.kind != q4w_kind::raw || e.dev != d) {
+                if (e.kind != q4w_kind::raw || e.dev != d || e.mapped) {
                     continue;
                 }
                 if (!e.experts) {
@@ -1335,7 +1412,7 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
         };
         std::vector<uint8_t> repack_tmp;
         for (q4w_tensor & e : p.tensors) {
-            if (e.kind != q4w_kind::raw || e.dev != d) {
+            if (e.kind != q4w_kind::raw || e.dev != d || e.mapped) {
                 continue;
             }
             if (!e.experts) {
@@ -1609,7 +1686,7 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                 }
             };
             for (const q4w_tensor & e : p.tensors) {
-                if (e.dev < 0 || e.t == nullptr) {
+                if (e.dev < 0 || e.t == nullptr || e.mapped) {  // (a mapped tensor's pages are what the device reads)
                     continue;
                 }
                 if (!e.experts) {
@@ -1714,12 +1791,14 @@ void q4w_release(q4_dev_ops & ops, q4w_plan & p) {
     p.allocs.clear();
     for (q4w_tensor & e : p.tensors) {
         e.dptr   = nullptr;
+        e.mapped = false;
         e.dtable = nullptr;
         e.lane_dtable = nullptr;
         e.dfitq  = nullptr;
         e.expert_ptrs.clear();
     }
     p.dev               = q4w_views{};
+    p.mapped_bytes.clear();
     p.bp4_head_dptr     = nullptr;
     p.bp4_head_n_out    = 0;
     p.bp4_head_max_lo_n2 = 0.0f;

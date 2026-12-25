@@ -462,6 +462,40 @@ Q4T_CASE(attn_ref_sparse) {
 
 #endif  // Q4T_HAVE_REF
 
+// the real model's shapes (2.3: nh 16, nkv 2, hd 256, ih 4 x idim 128, top_k 2048, kp 4): 8 query heads a kv head
+// and rows of 256 values, which the steps cases above (2 heads a kv head, rows of 32) leave out. The cache holds
+// random values of moderate size; one input after n0 = 63, 511 and 2047 cells keeps 64, 512 and 2048 entries (1, 8
+// and 32 chunks), then 32 inputs keep 2048 and a tail each. B against the twins: on hardware and SYCL only (the
+// emulation is too slow at these sizes).
+Q4T_CASE(attn_model_shapes) {
+    if (q4t::emu_or(1, 0) == 0) {
+        q4t::note("  (not run in the emulation: too slow at the model's shapes)\n");
+        return;
+    }
+    for (uint32_t kt : { q4a_kv_f32, q4a_kv_f16, q4a_kv_q8_0 }) {
+        q4t::attn_dims d;
+        d.nh = 16, d.nkv = 2, d.hd = 256, d.ih = 4, d.idim = 128, d.kp = 4, d.top_k = 2048, d.n_rot = 64;
+        d.T_cap = 32, d.n_ctx = 2048 + 64, d.kt = kt;
+        q4t::attn_env e(d);
+        q4t::rng      r(80 + kt);
+        q4t::random_weights(e, r);
+        for (auto & x : e.pages.h) {
+            x = (uint8_t) (r.u32() & 0x3b);  // F32, F16 and Q8_0 values of moderate size
+        }
+        e.pages.up();
+        size_t      bad = 0;
+        std::string where;
+        for (int n0 : { 63, 511, 2047 }) {
+            e.n0 = n0;
+            bad += q4t::run_step(e, 1, q4a_attn_ta, q4t::random_step(e, r, 1), &where);
+        }
+        bad += q4t::run_step(e, 32, q4a_attn_ta, q4t::random_step(e, r, 32), &where);
+        Q4T_CHECK(bad == 0, "%s: %zu values differ from the twins, first: %s", kv_name(kt), bad, where.c_str());
+        q4t::record(std::string("attn at the model's shapes, 64 to 2048 kept entries, ") + kv_name(kt) +
+                        ": every output", "B", (double) bad, 0.0, bad == 0);
+    }
+}
+
 // timings at the real model's shapes (2.3: nh 16, nkv 2, hd 256, ih 4 x idim 128, top_k 2048, kp 4), F16 KV,
 // decode (T = 1) at 4K and 32K cells and a 32-token sub-batch: only with Q4T_BENCH=1 (on hardware)
 Q4T_CASE(attn_bench) {
