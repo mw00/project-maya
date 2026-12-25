@@ -392,6 +392,15 @@
    "status": "n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning"
   },
   {
+   "id": "nc-small-step-kernels",
+   "feature": "NemoChonk Nano's decode kernels for steps of 3 to 8 rows (BF16 row groups, routed MXFP4 experts)",
+   "covers": [
+    "setting:MAYA_NC_BF16_TC_ROWS",
+    "setting:MAYA_NC_MOE_FAST"
+   ],
+   "status": "n/a: maya-nemochonk's own engine path (opt-in, CUDA); maya-qwen4moe has its own"
+  },
+  {
    "id": "nc-startup",
    "feature": "NemoChonk Nano's faster start: per-GPU upload threads, prefault, background unmap, states while idle, slot check at take-back",
    "covers": [
