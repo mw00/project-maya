@@ -442,6 +442,50 @@ void test_checkpoint_snap_default_reserve_and_warmed_drafting() {
           "multi-GPU applies default-reserve slack per device independently");
 }
 
+void test_dspark_auto_yield_policy() {
+    using namespace maya::ds4;
+    DsparkAutoYieldInput in;
+    check(!dspark_auto_yield(in), "auto-yield disabled by default");
+    in.enabled = true;
+    in.main_want = 100.0;
+    in.main_budget = 40.0;
+    in.threshold = 0.60;
+    check(dspark_auto_yield(in), "enabled fit 0.40 below 0.60 yields DSpark");
+    in.main_budget = 60.0;
+    check(!dspark_auto_yield(in), "fit exactly at 0.60 does not yield (strict <)");
+    in.main_budget = 59.999;
+    check(dspark_auto_yield(in), "fit just below 0.60 yields");
+    in.explicit_cap = true;
+    check(!dspark_auto_yield(in), "explicit MAYA_DS4_DRAFT_VRAM cap wins over auto-yield");
+    in.explicit_cap = false;
+    in.enabled = false;
+    in.main_budget = 0.0;
+    check(!dspark_auto_yield(in), "disabled never yields even with zero budget");
+    in.enabled = true;
+    in.main_want = 0.0;
+    check(!dspark_auto_yield(in), "no main experts -> no auto-yield");
+    in.main_want = 100.0;
+    in.main_budget = 50.0;
+    in.threshold = 0.50;
+    check(!dspark_auto_yield(in), "fit at threshold 0.50 does not yield");
+    in.threshold = 0.70;
+    check(dspark_auto_yield(in), "fit 0.50 is below threshold 0.70");
+    in.threshold = 0.0;
+    check(!dspark_auto_yield(in), "zero/invalid threshold never yields");
+    check(dspark_main_fit(25.0, 100.0) == 0.25, "fit = budget / want");
+    check(dspark_main_fit(25.0, 0.0) == 0.0, "fit is 0 when want is 0");
+    check(dspark_auto_yield_keep(0, 128, 100000.0, 100.0) == 0, "hot 0 keeps no DSpark experts");
+    check(dspark_auto_yield_keep(4, 128, 100000.0, 100.0) == 4, "hot 4 kept when room allows");
+    check(dspark_auto_yield_keep(8, 128, 500.0, 100.0) == 5, "hot capped by remaining room slots");
+    check(dspark_auto_yield_keep(200, 128, 100000.0, 100.0) == 128, "hot capped by block expert count");
+    check(dspark_auto_yield_keep(4, 0, 100000.0, 100.0) == 0, "no block experts -> keep 0");
+    check(dspark_auto_yield_keep(4, 128, -1.0, 100.0) == 0, "negative room -> keep 0");
+    check(dspark_auto_yield_keep(4, 128, 1e300, 1e-300) == 4,
+          "huge room/ucount quotient clamps to hot before the int cast (no UB)");
+    check(dspark_auto_yield_keep(200, 128, 1e300, 1e-300) == 128,
+          "huge quotient clamps to the block's experts before the int cast");
+}
+
 }  // namespace
 
 int main() {
@@ -453,6 +497,7 @@ int main() {
     test_multi_mark_checkpoint_snapshots_per_owner_and_no_double_charge();
     test_checkpoint_snap_protects_non_snapshot_draft_allowance_and_effective_free();
     test_checkpoint_snap_default_reserve_and_warmed_drafting();
+    test_dspark_auto_yield_policy();
     if (g_fail != 0) {
         std::fprintf(stderr, "ds4_draft_vram_test: %d failure(s)\n", g_fail);
         return 1;
