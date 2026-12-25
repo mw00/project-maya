@@ -29354,10 +29354,11 @@ class cuda_backend final : public backend {
             if (a.granularity(&g, &pr, CU_MEM_ALLOC_GRANULARITY_MINIMUM) == CUDA_SUCCESS) { gran = std::max(gran, g); }
         }
         CUmemAllocationProp hp_ = {};
+        bool host_vmm_ok = false;
+#if CUDA_VERSION >= 12020  // Older driver headers only expose device locations.
         hp_.type = CU_MEM_ALLOCATION_TYPE_PINNED;
         hp_.location.type = CU_MEM_LOCATION_TYPE_HOST;
         hp_.location.id = 0;
-        bool host_vmm_ok = false;
         {
             size_t g = 0;
             if (a.granularity(&g, &hp_, CU_MEM_ALLOC_GRANULARITY_MINIMUM) == CUDA_SUCCESS && g > 0 && pool_blk_ % g == 0) {
@@ -29365,6 +29366,7 @@ class cuda_backend final : public backend {
                 host_vmm_ok = true;
             }
         }
+#endif
         if (gran == 0 || pool_blk_ % gran != 0) {
             std::fprintf(stderr, "nemochonk: index pool off (block %zu B, granularity %zu B); contiguous index buffers\n",
                          pool_blk_, gran);
@@ -29413,7 +29415,7 @@ class cuda_backend final : public backend {
         const int64_t slack = (int64_t) ((256ull << 20) / pool_blk_);
         const int64_t host_want = host_vmm_ok ? (std::max<int64_t>(0, demand - vram_tot) + slack) : 0;
         if (!host_vmm_ok && demand > vram_tot) {
-            std::fprintf(stderr, "nemochonk: index pool host tier unavailable on this driver (CU_MEM_LOCATION_TYPE_HOST)\n");
+            std::fprintf(stderr, "nemochonk: index pool host tier unavailable with this toolkit or driver (CU_MEM_LOCATION_TYPE_HOST)\n");
         }
         for (int64_t i = 0; i < host_want; ++i) {
             CUmemGenericAllocationHandle h = 0;

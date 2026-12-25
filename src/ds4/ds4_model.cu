@@ -33209,6 +33209,10 @@ struct Model::Impl {
     // sink, a mailbox ring slot) except the provably-identical pairs (two ratio-1 indexers' picks at the same
     // position take the same new values), and the first-window shapes the bucket waits out cover the rest
     static const char* kernel_name(const void* stub) {   // (the debug's findings, named)
+#if CUDART_VERSION < 12010
+        (void) stub;
+        return "?";   // cudaGetKernel was added in CUDA 12.1
+#else
         using NameFn = int (*)(const char**, const void*);
         static NameFn kname = [] {
 #if defined(_WIN32)
@@ -33226,6 +33230,7 @@ struct Model::Impl {
         if (cudaGetKernel(&kf, stub) != cudaSuccess || kf == nullptr) return unknown;
         kname(&nm, kf);
         return nm;
+#endif
     }
     bool graphs_refill(GraphMem& m, const graphs::Journal& src) {
         if (src.bad || src.e.size() != m.cap.size()) {
