@@ -263,6 +263,10 @@ void moe_combine_f32(const float* y, const int* inv, const float* wt, int T, int
 /// + res (hist [3][C], w [C][4]; res null: nothing added).
 void moe_combine_conv(const float* y, const int* inv, const float* wt, int K, int C, float* hist, const float* w,
                       const float* res, float* out, cudaStream_t s);
+/// The same sum and convolution, reading rows marked kHeldElsewhere from the single peer's returned buffer.
+void moe_combine_conv_split(const float* local, const float* peer, const uint8_t* const* blob, const int* inv,
+                            const float* wt, int K, int C, float* hist, const float* w, const float* res, float* out,
+                            cudaStream_t s);
 
 /// Two GPUs (maya-ik2's split): GPU 0's table holds kHeldElsewhere for an expert GPU 1 runs, GPU 1's a null for one it
 /// does not hold; the token path's expert kernels leave such a pick's row alone.  two_take_rows: the rows of GPU 0's
@@ -500,6 +504,31 @@ struct MvAlt {
     const float* x = nullptr;
     int r0 = 0, n = 0;
 };
+/// CUDA prefill GEMMs [T][K] FP16 by packed IQ2_XXS or IQ1_S [N][K], with FP32 output [T][N].
+/// Returns false without launching when the shape, alignment or GPU is unsupported.
+bool iq2_xxs_prefill_gemm(const uint8_t* weights, const uint16_t* x, int N, int K, int T, float* out, cudaStream_t s);
+bool iq1_s_prefill_gemm(const uint8_t* weights, const uint16_t* x, int N, int K, int T, float* out, cudaStream_t s);
+#ifndef MAYA_GPU_PORTABLE
+// Stream-ordered grouped prefill over resident experts. All row boundaries and
+// tile offsets are device arrays of experts + 1 integers.
+inline constexpr int kIqPrefillMaxExperts = 512;
+inline constexpr int kIqPrefillRowsPerTile = 64;
+void iq_prefill_tile_offsets(const int* starts, int* tiles, int experts, int row_begin, int rows, cudaStream_t s,
+                             int max_expert_rows = 0, int tile_rows = kIqPrefillRowsPerTile,
+                             int min_expert_rows = 1);
+void iq_prefill_grouped_gemm(int type, const uint8_t* const* weights, size_t weight_offset,
+                            const uint16_t* x, const int* token_rows, int N, int K, int row_begin, int rows, int experts,
+                            const int* starts, const int* tiles, float* output, cudaStream_t s, int max_tiles = 0,
+                            int tile_rows = kIqPrefillRowsPerTile);
+
+// Accumulate one contiguous span of sorted route rows, keeping the expert order across spans.
+void moe_rows_combine_range(const float* y32, const int* inv, const float* wtr, int T, int K, int C,
+                            int row_begin, int rows, float* out, cudaStream_t s);
+
+/// Accumulate a down projection into distinct token rows, using the same weighted FP32 sum as a separate scatter.
+bool iq_prefill_gemm_scatter(int type, const uint8_t* weights, const uint16_t* x, int N, int K, int T,
+                             const int* tokens, const float* route_weights, float* out, cudaStream_t s);
+#endif
 /// y [T][ldy] = W . x for a planar Q8_0 matrix (q8, d as mv_q8p's) and T <= a few tokens x [T][K] FP16, on the
 /// tensor cores (a value times its block scale rounded to FP16, as the prompt path's decode_q8p_f16).  Volta (sm_70):
 /// the same values on mma.m8n8k4 (K a multiple of 32, q aligned to 8 bytes, x to 16).
@@ -713,6 +742,10 @@ void q6k_cols_reserve();
 void decode_f32(int type, const uint8_t* blocks, size_t n, float* out, cudaStream_t s);
 /// ... on the host (the reference of the tests, and the embedding's rows).
 void decode_host(int type, const uint8_t* blocks, size_t n, float* out);
+void embedding_q4k_rms(const uint8_t* table, const int* token_pos, const float* weight,
+                       int width, float eps, float* out, int* pos, cudaStream_t s);
+void embedding_q4k_rms_rows(const uint8_t* table, const int* tokens, const float* weight, int rows,
+                            int width, float eps, float* out, int* pos, int pos0, cudaStream_t s);
 
 // ---- the block path: a few tokens at once (2 .. 8, a speculative step's verify window) on the resident path, every
 // position read from the device (pos [T]: the tokens' positions, consecutive) so that a step's launches replay
