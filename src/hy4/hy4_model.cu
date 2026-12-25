@@ -466,6 +466,12 @@ struct Layer {
     int64_t hi = 0;
     bool wrapped() const { return res > 0 && hi > res; }
     k::KvHost hs() const { return res > 0 ? k::KvHost{tag, hrows, hidx, htag, hidx ? hres : 0} : k::KvHost{}; }
+    // For kv_store under TP: all members share one pinned host copy (hrows), so only member 0 mirrors to host
+    // (eliminates (tp-1)x redundant PCIe write contention while every member still updates its own VRAM ring tag).
+    k::KvHost hs_store() const {
+        if (res <= 0) return {};
+        return k::KvHost{tag, tpm > 0 ? nullptr : hrows, hidx, htag, hidx ? hres : 0};
+    }
     // KV spill (Options::kv_spill): hidx / htag on this GPU (k::KvHost's), the newest tier's slots (hres); the slots
     // this layer's reads fill from the drive [fbase, fbase + fpos.size()), the position each holds (fpos), the next one
     // round (fcur), the read's stamp (gen); kv_need's lists (host memory, mapped: fgen, miss, hset, hdrop) and count
@@ -8613,7 +8619,7 @@ struct Model::Impl {
             bool ok2 = l.ix ? mm_multi(gp, {{&l.kv_a, gp.kvr, (size_t) KR}, {&l.ix_k, gp.ik, (size_t) g.ix_dim}}, gp.xa, E, T)
                             : mm(gp, l.kv_a, gp.xa, E, T, gp.kvr, (size_t) KR);
             k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, (int) kv_fmt,
-                        l.hs());
+                        l.hs_store());
             if (l.res > 0) l.hi = std::max(l.hi, p0 + T);
             if (l.ix) {
                 const int D = g.ix_dim, KP = g.ix_kpool;
@@ -8645,7 +8651,7 @@ struct Model::Impl {
             ok = mm_multi(gi, {{&l.kv_a, gp.kvr, (size_t) KR}, {&l.gate, gp.g, (size_t) H * g.v_mla}}, gp.xa, E, T,
                           xa_pre);
             k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, gp.s4,
-                        (int) kv_fmt, l.hs());
+                        (int) kv_fmt, l.hs_store());
             CK(cudaEventRecord(gp.evj, gp.s4));
             ok = ok && mm(gp, l.q_a, gp.xa, E, T, gp.qa, (size_t) g.q_lora, 1.0f, xa_pre);
         } else if (ix_proj_grouped) {
@@ -8800,7 +8806,7 @@ struct Model::Impl {
         part(gp, "attn: q_a, kv_a, gate, q_b", T);
         if (!afork)
             k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, (int) kv_fmt,
-                        l.hs());
+                        l.hs_store());
         if (df.on && df.tp_shadow && tpm == 0 && !l.ext && l.res == 0) {
             const int dsl = df.slot(l.il);
             if (dsl >= 0) {
