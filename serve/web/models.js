@@ -1319,11 +1319,12 @@ function ModelCard({ms}) {
   const chosen = (MS.pick && MS.pick[key]) || (running && running.file) ||
     (ms.slice().sort((a, b) => (b.used || 0) - (a.used || 0))[0] || ms[0]).file;
   const m = ms.find((x) => x.file === chosen) || ms[0];
+  const engLabel = (v) => { const b = backendOf(v); return b === "SYCL" ? "Intel Arc (SYCL)" : b === "CUDA" ? "NVIDIA (CUDA)" : b === "HIP" ? "AMD (HIP)" : b; };
   const engines = ms.length > 1 ? html`<div class="mdl-variants" role="group" aria-label="Engine">
     <span class="mdl-variants__lbl">Engine</span>
     ${ms.map((v) => html`<button type="button" class=${`btn btn--ghost btn--sm${v.file === m.file ? " is-on" : ""}`}
       aria-pressed=${String(v.file === m.file)} title=${v.file}
-      onClick=${() => { MS.pick = {...(MS.pick || {}), [key]: v.file}; emit(); }}>${backendOf(v)}${v.running ? " \u00b7 running" : ""}</button>`)}
+      onClick=${() => { MS.pick = {...(MS.pick || {}), [key]: v.file}; emit(); }}>${engLabel(v)}${v.running ? " \u00b7 running" : ""}</button>`)}
   </div>` : null;
   return html`<${Card} m=${m} engines=${engines}/>`;
 }
