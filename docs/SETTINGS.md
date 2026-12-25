@@ -3664,7 +3664,7 @@ the bytes are identical. These settings share one copy and make the pinned buffe
 |---|---|---|
 | `MAYA_NC_KV_HOST_SHARED` | `0` | `1`: one pinned host K/V copy per layer and conversation, written by every TP GPU (identical bytes) and read by all; host RAM for K/V drops to 1/N. |
 | `MAYA_NC_KV_HOST_CHECK` | `0` | `1` (with per-GPU copies): compare the copies every GPU wrote after each append - the premise of the shared copy; run once on new hardware. |
-| `MAYA_NC_HOST_ALLOC` | unset (`cudaHostAlloc` one buffer after another) | `fast`: pinned host K/V buffers made with mmap (huge pages where possible), first-touched on many threads and registered in one call. |
+| `MAYA_NC_HOST_ALLOC` | unset (`cudaHostAlloc` one buffer after another) | `fast`: pinned host K/V buffers made with mmap (huge pages where possible), first-touched on many threads and registered in one call. `nostall`: the same without the huge-page mark (`MADV_HUGEPAGE`). With the kernel's usual THP setting (`defrag` = `madvise`) the mark makes a first touch that finds no free huge page compact memory on the spot; on a machine whose RAM is mostly page cache one 9 GiB conversation state then took 4 to 10 s instead of about 1 s, and requests waited for it. With `nostall` a touch takes a huge page when one is free (THP `always`) and a small page at once when none is; with THP `madvise` the buffers are all small pages. |
 
 ## NemoChonk Nano: faster start and slot-file restore
 
