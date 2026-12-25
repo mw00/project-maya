@@ -4651,7 +4651,9 @@ struct Model::Impl {
 #if !defined(MAYA_USE_HIP)
         // Auto-detect all-to-all GPU P2P among TP members for low-latency small-window Reduce-Scatter + All-Gather
         {
-            const bool p2p_want = !(std::getenv("HY4_TP_P2P") && std::atoi(std::getenv("HY4_TP_P2P")) == 0);
+            const char* p2p_env = std::getenv("HY4_TP_P2P");
+            const bool p2p_want = !(p2p_env && std::atoi(p2p_env) == 0);
+            const bool p2p_forced_on = p2p_env && std::atoi(p2p_env) > 0;
             const char* mt_all = std::getenv("HY4_TP_P2P_MAX_T");
             const char* mt_attn = std::getenv("HY4_TP_P2P_ATTN_MAX_T");
             const char* mt_ffn = std::getenv("HY4_TP_P2P_FFN_MAX_T");
@@ -4663,6 +4665,7 @@ struct Model::Impl {
             if (p2p_want && max_t >= 1 && tp >= 2 && tp <= 8 && H <= 1 && model_sum && use_w_bf16() &&
                 (E % ((size_t) tp * 8)) == 0) {
                 bool all_p2p = true;
+                bool all_nvlink = true;
                 for (int a = 0; a < tp && all_p2p; ++a)
                     for (int b = 0; b < tp && all_p2p; ++b)
                         if (a != b) {
@@ -4670,6 +4673,12 @@ struct Model::Impl {
                             if (cudaDeviceCanAccessPeer(&can, G[(size_t) mem[(size_t) a]].dev,
                                                         G[(size_t) mem[(size_t) b]].dev) != cudaSuccess || !can)
                                 all_p2p = false;
+                            int atomic_ok = 0;
+                            if (cudaDeviceGetP2PAttribute(&atomic_ok, cudaDevP2PAttrNativeAtomicSupported,
+                                                          G[(size_t) mem[(size_t) a]].dev,
+                                                          G[(size_t) mem[(size_t) b]].dev) != cudaSuccess || !atomic_ok)
+                                all_nvlink = false;
+                            (void) cudaGetLastError();
                         }
                 if (all_p2p) {
                     for (int a = 0; a < tp && all_p2p; ++a) {
@@ -4684,9 +4693,26 @@ struct Model::Impl {
                     }
                 }
                 if (all_p2p) {
+                    bool cross_numa = false;
+                    int first_numa = -1;
+                    for (int j = 0; j < tp; ++j) {
+                        char bdf[32] = {};
+                        int numa = 0;
+                        if (cudaDeviceGetPCIBusId(bdf, sizeof bdf, G[(size_t) mem[(size_t) j]].dev) == cudaSuccess) {
+                            for (char* p = bdf; *p; ++p) *p = (char) std::tolower((unsigned char) *p);
+                            std::string path = std::string("/sys/bus/pci/devices/") + bdf + "/numa_node";
+                            if (FILE* f = std::fopen(path.c_str(), "r")) {
+                                if (std::fscanf(f, "%d", &numa) != 1 || numa < 0) numa = 0;
+                                std::fclose(f);
+                            }
+                        }
+                        if (first_numa < 0) first_numa = numa;
+                        else if (numa != first_numa) cross_numa = true;
+                    }
+                    const bool small_p2p_ok = p2p_forced_on || !cross_numa || all_nvlink;
                     tp_p2p = {};
                     tp_p2p.slot_elems = std::max((size_t) max_t * E, (size_t) tp * E);
-                    bool alloc_ok = true;
+                    bool alloc_ok = small_p2p_ok;
                     for (int j = 0; j < tp && alloc_ok; ++j) {
                         Gpu& gp = G[(size_t) mem[(size_t) j]];
                         CK(cudaSetDevice(gp.dev));
@@ -4705,6 +4731,11 @@ struct Model::Impl {
                                       "INFO tensor parallel: direct P2P RS+AG active across %d members (attn T <= %d, ffn T <= %d%s)",
                                       tp, tp_p2p_attn_max_t, tp_p2p_ffn_max_t,
                                       H > 0 ? " + pinned helper slice" : "");
+                        info.push_back(buf);
+                    } else if (!small_p2p_ok) {
+                        std::snprintf(buf, sizeof buf,
+                                      "INFO tensor parallel: cross-NUMA PCIe across %d members; small-window decode uses host pinned Summer (HY4_TP_P2P=1 forces P2P)",
+                                      tp);
                         info.push_back(buf);
                     }
                     // P2P Ring AllReduce for prompt chunks (T > W): NUMA-ordered ring, Q8_64 (default) or BF16 wire
@@ -7771,8 +7802,8 @@ struct Model::Impl {
 #endif
             if (gp.blas && T >= 16 && (M.ld & 1) == 0) {
 #if !defined(MAYA_USE_HIP)
-                // Lossless FP16 16F TC path for BF16 router (10-bit mantissa > 7-bit BF16, ~2x faster than BF16 32F!)
-                if (gp.cc >= 80 && T >= 64 && (M.k & 3) == 0 && (M.n & 1) == 0 && (ldy & 1) == 0 && (M.ld & 7) == 0) {
+                // Lossless FP16 TC path for BF16 router (10-bit mantissa > 7-bit BF16, unlocks Volta sm_70 HMMA too!)
+                if (gp.cc >= 70 && T >= 64 && (M.k & 3) == 0 && (M.n & 1) == 0 && (ldy & 1) == 0 && (M.ld & 7) == 0) {
                     const size_t w_el = (size_t) M.n * (size_t) M.k;
                     const size_t woff = (w_el + 127ull) & ~127ull;
                     const size_t y_el = (size_t) T * (size_t) M.n;
@@ -7786,9 +7817,14 @@ struct Model::Impl {
                         gp.x16_mode = 0;
                         k::bf16_to_f16((const uint16_t*) M.w, M.ld, M.n, M.k, gp.wband, gp.s);
                         uint16_t* yf16 = gp.wband + woff;
+                        const bool f16_acc = gp.cc >= 80;
                         const __half ah = __float2half(alpha), bh = __float2half(0.0f);
-                        if (cublasGemmEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, M.n, T, M.k, &ah, gp.wband, CUDA_R_16F,
-                                         M.k, x16_src, CUDA_R_16F, M.k, &bh, yf16, CUDA_R_16F, M.n, CUBLAS_COMPUTE_16F,
+                        const float bf0 = 0.0f;
+                        if (cublasGemmEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, M.n, T, M.k,
+                                         f16_acc ? (const void*) &ah : (const void*) &alpha, gp.wband, CUDA_R_16F,
+                                         M.k, x16_src, CUDA_R_16F, M.k,
+                                         f16_acc ? (const void*) &bh : (const void*) &bf0, yf16, CUDA_R_16F, M.n,
+                                         f16_acc ? CUBLAS_COMPUTE_16F : CUBLAS_COMPUTE_32F,
                                          CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS) {
                             k::f16_to_f32_2d(yf16, y, ldy, T, M.n, gp.s);
                             return true;
@@ -8204,13 +8240,17 @@ struct Model::Impl {
                 if (h == H) return true;
             }
 #if !defined(MAYA_USE_HIP)
-            if (gp.cc >= 80 && (out_f16 || T * H >= 128) && (M.n & 1) == 0 && (ldyh & 1) == 0 && ldyt == (size_t) H * ldyh) {
+            if (gp.cc >= 70 && (out_f16 || (gp.cc >= 80 && T * H >= 128)) && (M.n & 1) == 0 && (ldyh & 1) == 0 && ldyt == (size_t) H * ldyh) {
+                const bool f16_acc = gp.cc >= 80;
                 const __half ah = __float2half(1.0f), bh = __float2half(0.0f);
+                const void* pa = f16_acc ? (const void*) &ah : (const void*) &one;
+                const void* pb = f16_acc ? (const void*) &bh : (const void*) &zero;
+                const cublasComputeType_t ct = f16_acc ? CUBLAS_COMPUTE_16F : CUBLAS_COMPUTE_32F;
                 if (out_f16) {
-                    if (cublasGemmStridedBatchedEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, M.n, T, M.k, &ah, wh,
+                    if (cublasGemmStridedBatchedEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, M.n, T, M.k, pa, wh,
                                                    CUDA_R_16F, M.k, (long long) per, xh_ptr, CUDA_R_16F, (int) ldt,
-                                                   (long long) ldh, &bh, (uint16_t*) y, CUDA_R_16F, (int) ldyt,
-                                                   (long long) ldyh, H, CUBLAS_COMPUTE_16F,
+                                                   (long long) ldh, pb, (uint16_t*) y, CUDA_R_16F, (int) ldyt,
+                                                   (long long) ldyh, H, ct,
                                                    CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS)
                         return true;
                 } else {
@@ -8218,10 +8258,10 @@ struct Model::Impl {
                     const size_t y16_n = (size_t) T * (size_t) H * (size_t) M.n;
                     if (woff + y16_n <= gp.wband_n) {
                         uint16_t* yf16 = gp.wband + woff;
-                        if (cublasGemmStridedBatchedEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, M.n, T, M.k, &ah, wh,
+                        if (cublasGemmStridedBatchedEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, M.n, T, M.k, pa, wh,
                                                        CUDA_R_16F, M.k, (long long) per, xh_ptr, CUDA_R_16F, (int) ldt,
-                                                       (long long) ldh, &bh, yf16, CUDA_R_16F, H * M.n, (long long) M.n,
-                                                       H, CUBLAS_COMPUTE_16F,
+                                                       (long long) ldh, pb, yf16, CUDA_R_16F, H * M.n, (long long) M.n,
+                                                       H, ct,
                                                        CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS) {
                             k::f16_to_f32_2d(yf16, y, ldyh, T * H, M.n, gp.s);
                             return true;
@@ -8509,10 +8549,13 @@ struct Model::Impl {
         part(gp, "attn: the keys and queries as FP16", Tp);
         bool sc_f16 = false;
 #if !defined(MAYA_USE_HIP)
-        if (gp.blas && gp.cc >= 80 && ts * H >= 128 && (nk8 & 7) == 0 && (ldS & 7) == 0) {
+        if (gp.blas && gp.cc >= 70 && ts * H >= 128 && (nk8 & 7) == 0 && (ldS & 7) == 0) {
+            const bool f16_acc = gp.cc >= 80;
             const __half as = __float2half(scale), bh = __float2half(0.0f);
-            if (cublasGemmEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, nk8, ts * H, KR, &as, K, CUDA_R_16F, KR, q16_ptr,
-                             CUDA_R_16F, KR, &bh, (uint16_t*) gp.sS, CUDA_R_16F, ldS, CUBLAS_COMPUTE_16F,
+            if (cublasGemmEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, nk8, ts * H, KR,
+                             f16_acc ? (const void*) &as : (const void*) &scale, K, CUDA_R_16F, KR, q16_ptr,
+                             CUDA_R_16F, KR, f16_acc ? (const void*) &bh : (const void*) &zero, (uint16_t*) gp.sS,
+                             CUDA_R_16F, ldS, f16_acc ? CUBLAS_COMPUTE_16F : CUBLAS_COMPUTE_32F,
                              CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS)
                 sc_f16 = true;
         }
@@ -8541,12 +8584,15 @@ struct Model::Impl {
         part(gp, "attn: mask and softmax", Tp);
         bool ok = false;
 #if !defined(MAYA_USE_HIP)
-        if (gp.blas && gp.cc >= 80 && (o_f16 || ts * H >= 128) && (KL & 1) == 0 &&
+        if (gp.blas && gp.cc >= 70 && (o_f16 || (gp.cc >= 80 && ts * H >= 128)) && (KL & 1) == 0 &&
             (o_f16 || (size_t) ts * (size_t) H * (size_t) KL <= gp.wband_n)) {
+            const bool f16_acc = gp.cc >= 80;
             const __half ah = __float2half(1.0f), bh = __float2half(0.0f);
             uint16_t* od16 = o_f16 ? ((uint16_t*) gp.o + (size_t) t0 * H * KL) : gp.wband;
-            if (cublasGemmEx(gp.blas, CUBLAS_OP_N, CUBLAS_OP_N, KL, ts * H, nk8, &ah, K, CUDA_R_16F, KR, gp.sP,
-                             CUDA_R_16F, ldS, &bh, od16, CUDA_R_16F, KL, CUBLAS_COMPUTE_16F,
+            if (cublasGemmEx(gp.blas, CUBLAS_OP_N, CUBLAS_OP_N, KL, ts * H, nk8,
+                             f16_acc ? (const void*) &ah : (const void*) &one, K, CUDA_R_16F, KR, gp.sP,
+                             CUDA_R_16F, ldS, f16_acc ? (const void*) &bh : (const void*) &zero, od16, CUDA_R_16F, KL,
+                             f16_acc ? CUBLAS_COMPUTE_16F : CUBLAS_COMPUTE_32F,
                              CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS) {
                 if (!o_f16) k::f16_to_f32_2d(gp.wband, gp.o + (size_t) t0 * H * KL, KL, ts * H, KL, gp.s);
                 ok = true;
@@ -8933,10 +8979,11 @@ struct Model::Impl {
         // Inside dense_max on sm_80+ with H <= 8, dense attn_prompt with FP16 qcat/o + large sub-batch is much faster
         // than per-64-token attn_sparse union-gathering (override with HY4_SPARSE_FRAC if explicitly requested).
         static const bool sparse_frac_forced = (std::getenv("HY4_SPARSE_FRAC") != nullptr);
-        const bool use_sparse_in_dense = sparse_attn && sparse_frac > 0 && (sparse_frac_forced || H > 8 || gp.cc < 80);
+        const bool use_sparse_in_dense = sparse_attn && sparse_frac > 0 && (sparse_frac_forced || H > 8 || gp.cc < 70);
+        static const bool attn_f16_env = !(std::getenv("HY4_ATTN_F16") && std::atoi(std::getenv("HY4_ATTN_F16")) == 0);
         const bool attn_f16_ok =
 #if !defined(MAYA_USE_HIP)
-            T > W && !dump && !inject && !l.wrapped() && !l.ext && gp.blas != nullptr && gp.cc >= 80 && (KL & 1) == 0 &&
+            attn_f16_env && T > W && !dump && !inject && !l.wrapped() && !l.ext && gp.blas != nullptr && gp.cc >= 70 && (KL & 1) == 0 &&
             (KR & 1) == 0 && (g.v_mla & 1) == 0 && g.v_mla <= g.k_mla &&
             l.k_b.type != kBF16 && l.k_b.type != kF32 && l.k_b.type != kF16 &&
             l.v_b.type != kBF16 && l.v_b.type != kF32 && l.v_b.type != kF16 &&
@@ -14037,7 +14084,7 @@ struct Model::Impl {
 #elif defined(MAYA_USE_HIP)
         return true;
 #else
-        return p.major >= 8;
+        return p.major >= 7;
 #endif
     }
     const bool mtp_full = std::getenv("HY4_MTP_FULL") != nullptr;
@@ -17395,9 +17442,26 @@ struct Model::Impl {
     // sum goes through the host - the members' sums hidden behind their own work.  B's attention at a layer follows A's
     // there (its keys are written), so the halves are the chunk's tokens in order.  The weights are read twice a layer -
     // a chunk's GEMMs are bound by their compute, not by the weights.  (HY4_TP_NO_STAGGER: the chunk in one piece)
-    const bool stagger = std::getenv("HY4_TP_NO_STAGGER") == nullptr;
+    bool stagger_on() const {
+        static const int env = [] {
+            const char* e = std::getenv("HY4_TP_NO_STAGGER");
+            if (!e) return -1;
+            return (e[0] == '0' && e[1] == '\0') ? 1 : 0;
+        }();
+        if (env >= 0) return env != 0;
+        // On Volta (sm_70) with P2P Ring enabled, whole-chunk prefill avoids 2x weight reads and half-filled BM=64 MoE tiles
+        const bool p2p_ok = !(std::getenv("HY4_TP_P2P") && std::atoi(std::getenv("HY4_TP_P2P")) == 0) &&
+                            !(std::getenv("HY4_TP_P2P_RING") && std::atoi(std::getenv("HY4_TP_P2P_RING")) == 0);
+        if (p2p_ok && !G.empty()) {
+            bool all_sm70 = true;
+            for (const Gpu& gi : G)
+                if (gi.cc < 70 || gi.cc >= 80) all_sm70 = false;
+            if (all_sm70) return false;
+        }
+        return true;
+    }
     const bool pull_main = std::getenv("HY4_TP_PULL_MAIN") != nullptr;   // (the read-backs on the main stream: before)
-    bool staggered(int T) const { return stagger && blocked && model_sum && T > 4 * W && !maya::ablcap::on(); }
+    bool staggered(int T) const { return stagger_on() && blocked && model_sum && T > 4 * W && !maya::ablcap::on(); }
     int half_rows(int T) const {
         const int h = T / 2;
         const int ha = (h + 3) & ~3;
