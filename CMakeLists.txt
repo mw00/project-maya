@@ -333,11 +333,78 @@ if(MAYA_ENABLE_SYCL)
   add_library(glm_sycl_kernels STATIC EXCLUDE_FROM_ALL ${_glm_sycl_kernels} src/kernels/ngram.cpp
                                                        src/ngram/ple_reader.cpp src/platform/sycl_glm_exl3_none.cpp
                                                        src/platform/sycl_glm_prompt_attn.cpp
+                                                       src/platform/sycl_glm_prompt_attn_xmx.cpp
+                                                       src/platform/sycl_glm_mv_q4k.cpp
+                                                       src/platform/sycl_glm_mv_q6k.cpp
+                                                       src/platform/sycl_glm_hc_wide.cpp
                                                        src/kernels/cuda/glm_v100_stub.cpp)
   # (the prompt attention's Intel form reads the latent rows as the engine's kernel does: the copy's glm_lat8.cuh)
   set_source_files_properties(src/platform/sycl_glm_prompt_attn.cpp PROPERTIES
                               INCLUDE_DIRECTORIES ${_glm_sycl_src}/src/kernels/cuda)
   target_link_libraries(glm_sycl_kernels PUBLIC glm_sycl_core maya_artifact)
+  # (the prompt attention on the matrix units against its reference and its rate: built by name, as the engines are
+  #  - tests/sycl_prompt_attn_parity.cpp needs a GPU)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/sycl_prompt_attn_parity.cpp")
+    add_executable(sycl_prompt_attn_parity EXCLUDE_FROM_ALL tests/sycl_prompt_attn_parity.cpp)
+    target_link_libraries(sycl_prompt_attn_parity PRIVATE glm_sycl_kernels)
+    set_target_properties(sycl_prompt_attn_parity PROPERTIES CXX_STANDARD 20)
+  endif()
+  # (mv()'s Q4_K product in the vector API against mv()'s own kernel, bit for bit: built by name, as the engines are
+  #  - tests/sycl_mv_q4k_parity.cpp needs a GPU)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/sycl_mv_q4k_parity.cpp")
+    add_executable(sycl_mv_q4k_parity EXCLUDE_FROM_ALL tests/sycl_mv_q4k_parity.cpp)
+    target_link_libraries(sycl_mv_q4k_parity PRIVATE glm_sycl_kernels)
+    set_target_properties(sycl_mv_q4k_parity PROPERTIES CXX_STANDARD 20)
+  endif()
+  # (mv()'s Q6_K product in the vector API against mv()'s own kernel, bit for bit: built by name, as the engines are
+  #  - tests/sycl_mv_q6k_parity.cpp needs a GPU)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/sycl_mv_q6k_parity.cpp")
+    add_executable(sycl_mv_q6k_parity EXCLUDE_FROM_ALL tests/sycl_mv_q6k_parity.cpp)
+    target_link_libraries(sycl_mv_q6k_parity PRIVATE glm_sycl_kernels)
+    set_target_properties(sycl_mv_q6k_parity PROPERTIES CXX_STANDARD 20)
+  endif()
+  # (hc()'s hyper-connections in three wide launches against hc()'s own kernel, bit for bit: built by name, as the
+  #  engines are - tests/sycl_hc_wide_parity.cpp needs a GPU)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/sycl_hc_wide_parity.cpp")
+    add_executable(sycl_hc_wide_parity EXCLUDE_FROM_ALL tests/sycl_hc_wide_parity.cpp)
+    target_link_libraries(sycl_hc_wide_parity PRIVATE glm_sycl_kernels)
+    set_target_properties(sycl_hc_wide_parity PROPERTIES CXX_STANDARD 20)
+  endif()
+  # (the prompt path's FP16 form of Q5_K against the tree's scalar dequantizer, bit for bit: built by name, as the
+  #  engines are - tests/sycl_q5k_f16_parity.cpp needs a GPU)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/sycl_q5k_f16_parity.cpp")
+    add_executable(sycl_q5k_f16_parity EXCLUDE_FROM_ALL tests/sycl_q5k_f16_parity.cpp)
+    target_link_libraries(sycl_q5k_f16_parity PRIVATE glm_sycl_engine)
+    set_target_properties(sycl_q5k_f16_parity PROPERTIES CXX_STANDARD 20)
+  endif()
+  # (the prompt's copy stream's records through the CUDA-shaped calls: built by name, as the engines are -
+  #  tests/sycl_copy_stream_test.cpp needs a GPU)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/sycl_copy_stream_test.cpp")
+    add_executable(sycl_copy_stream_test EXCLUDE_FROM_ALL tests/sycl_copy_stream_test.cpp)
+    target_link_libraries(sycl_copy_stream_test PRIVATE glm_sycl_core)
+    set_target_properties(sycl_copy_stream_test PROPERTIES CXX_STANDARD 20)
+  endif()
+  # (what a running kernel sees of the host's stores and the host of the kernel's: the reads the engine's waits for
+  #  the host's answers stand on - built by name, as the engines are; tests/sycl_host_doorbell.cpp needs a GPU)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/sycl_host_doorbell.cpp")
+    add_executable(sycl_host_doorbell EXCLUDE_FROM_ALL tests/sycl_host_doorbell.cpp)
+    target_link_libraries(sycl_host_doorbell PRIVATE glm_sycl_base)
+    set_target_properties(sycl_host_doorbell PROPERTIES CXX_STANDARD 20)
+  endif()
+  # (the RAM tier's pages held for the card and the processor lane, taken, read whole by the card and freed - built by
+  #  name, as the engines are; tests/sycl_held_memory.cpp needs a GPU)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/sycl_held_memory.cpp")
+    add_executable(sycl_held_memory EXCLUDE_FROM_ALL tests/sycl_held_memory.cpp)
+    target_link_libraries(sycl_held_memory PRIVATE glm_sycl_base)
+    set_target_properties(sycl_held_memory PROPERTIES CXX_STANDARD 20)
+  endif()
+  # (the devices MAYA_GLM_INTEL_DEVICES offers the engine, in one context: a copy and an event's wait from one card to
+  #  another - built by name, as the engines are; tests/sycl_two_devices.cpp needs two GPUs named by the setting)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/sycl_two_devices.cpp")
+    add_executable(sycl_two_devices EXCLUDE_FROM_ALL tests/sycl_two_devices.cpp)
+    target_link_libraries(sycl_two_devices PRIVATE glm_sycl_base)
+    set_target_properties(sycl_two_devices PROPERTIES CXX_STANDARD 20)
+  endif()
   maya_glm_sycl_sources(_glm_sycl_engine core/layer.cpp core/session.cpp core/expert_source.cpp
                         core/remote_experts.cpp core/glm_helper_link.cpp core/expert_cache.cpp core/native_head.cpp
                         core/native_dense.cpp core/verify.cpp core/mtp.cpp core/glm_model.cu core/glm_fast_path.cu
@@ -388,6 +455,11 @@ if(MAYA_ENABLE_SYCL)
   target_include_directories(maya BEFORE PRIVATE include/maya/sycl_compat/glm ${_glm_sycl_src}/include)
   target_link_libraries(maya PRIVATE glm_sycl_engine glm_sycl_prefill maya_spec)
   set_target_properties(maya PROPERTIES CXX_STANDARD 20)
+  # (the setup builds this engine by name alone: without the dependency nothing builds libmaya-onemkl.so beside it, and
+  #  the engine runs the compat layer's own kernels - never oneMKL's)
+  if(TARGET maya-onemkl)
+    add_dependencies(maya maya-onemkl)
+  endif()
   # The GLM engine has over a thousand kernels: split into a device image a kernel (the build's default: the driver
   # compiles only what a run uses) the link's split step alone takes more than an hour.  per_source makes an image a
   # source file - a link of minutes, and the driver compiles a file's kernels together at the first use of one.
@@ -967,6 +1039,16 @@ if(MAYA_BUILD_TESTS)
   target_include_directories(ds4_node_room_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(ds4_node_room_test PRIVATE maya_warnings Threads::Threads)
   add_test(NAME ds4_node_room_test COMMAND ds4_node_room_test)
+  # the helper link's exchange (src/core/glm_helper_link.cpp): /proc/buddyinfo's free 2 MB blocks read aright, the
+  # exchange made in huge pages where the machine has them, and its two ends' sharing of the pages (host code, no GPU).
+  # Not on macOS: the exchange is made in huge pages on Linux only, and the test expects the mapping
+  if(UNIX AND NOT APPLE)
+    add_executable(glm_helper_link_test tests/core/glm_helper_link_test.cpp src/core/glm_helper_link.cpp)
+    target_include_directories(glm_helper_link_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(glm_helper_link_test PRIVATE maya_warnings)
+    add_test(NAME glm_helper_link_test COMMAND glm_helper_link_test)
+    set_tests_properties(glm_helper_link_test PROPERTIES TIMEOUT 60)
+  endif()
   # Engram RAM read-ahead and ordered locking using virtual ranges (no GPU or locked memory).
   add_executable(ds4_engram_pin_test tests/ds4_engram_pin_test.cpp)
   target_link_libraries(ds4_engram_pin_test PRIVATE maya_warnings Threads::Threads)
@@ -2974,6 +3056,13 @@ if(MAYA_NATIVE_EXPERTS)
       "${_maya_mmq}/convert.cu")
     if(MAYA_ENABLE_HIP)
       list(APPEND _maya_mmq_sources src/prefill/moe_rdna_f16.cu)
+      foreach(_a IN LISTS CMAKE_HIP_ARCHITECTURES)
+        if(_a MATCHES "^gfx906")
+          # The MI50 helpers' expert product (MAYA_GLM_PF_DOT) is written in this card's own assembly.
+          list(APPEND _maya_mmq_sources src/prefill/moe_dot_gcn.cu)
+          set(_maya_dot_gcn ON)
+        endif()
+      endforeach()
     endif()
     target_compile_definitions(maya_engine PRIVATE MAYA_HIP_PREFILL_FUSED=1)
     foreach(_t q2_0 iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs q8_0 iq1_s q2_k q3_k q4_k q5_k q6_k q5_0)
@@ -2988,6 +3077,16 @@ if(MAYA_NATIVE_EXPERTS)
     target_link_libraries(maya_mmq PUBLIC ggml-base hip::host roc::hipblas)
     target_link_libraries(maya_prefill PUBLIC maya_mmq)
     target_compile_definitions(maya_prefill PUBLIC MAYA_PREFILL_MMQ=1)
+    if(_maya_dot_gcn)
+      target_compile_definitions(maya_mmq PUBLIC MAYA_HIP_PREFILL_DOT=1)
+      # The dot product against a double product of the dequantized weights and the quantized activations MMQ writes.
+      add_executable(hip_prefill_dot_gcn_parity tests/hip/prefill_dot_gcn_parity.cpp)
+      target_include_directories(hip_prefill_dot_gcn_parity PRIVATE "${_maya_gg}/include" "${_maya_gg}/src")
+      target_link_libraries(hip_prefill_dot_gcn_parity PRIVATE maya_prefill)
+      add_test(NAME hip_prefill_dot_gcn_parity COMMAND hip_prefill_dot_gcn_parity)
+      set_tests_properties(hip_prefill_dot_gcn_parity PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+      list(APPEND _maya_hip_tests hip_prefill_dot_gcn_parity)
+    endif()
 
     # Maya's GLM batched prompt path calls MMQ and BLAS directly, as on CUDA.
     target_link_libraries(maya_engine PUBLIC maya_mmq ${_maya_gpu_blas_target})

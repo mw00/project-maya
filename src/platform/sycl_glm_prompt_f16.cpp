@@ -21,7 +21,9 @@
 //    layer's own float-to-FP16 rule (maya_sycl_f2h_bits) from the engine kernel's own float expressions, a value
 //    is then picked by its bits.  dequant_tables_ok() checks those two facts about the grids before the first use.
 // Types without a form here (and a blob at an odd address) go to the engine's kernel.  MAYA_SYCL_GLM_DEQUANT=0:
-// the engine's kernel for every type (A/B and the bit comparison).
+// the engine's kernel for every type (A/B and the bit comparison).  Q5_K has a form here because the engine's kernel
+// has none (iq_supported() is the i-quant set): one of GLM Maya-L's down types, without which a Maya-L prompt runs a
+// token at a time.  It runs whatever MAYA_SYCL_GLM_DEQUANT says.
 //
 // NOT here: an expert's FP16 form kept across the chunks of one prompt.  A chunk of ~300 tokens and more routes
 // nearly every expert of the model exactly once, so an expert's next use is a whole chunk later - and the FP16
@@ -120,6 +122,12 @@ void launch_groups(const char* name, void* stream, int64_t n, F f) {
     P.add(name, t1 - t0, maya::sycl_compat::Prof::now() - t1, (unsigned long long) n * 2);
 }
 
+// Q4_K and Q5_K: sub-block j's 6-bit scale and min out of the block's 12 bytes
+inline void scale_min_k4(int j, const uint8_t* q, int& d, int& m) {
+    if (j < 4) { d = q[j] & 63; m = q[j + 4] & 63; }
+    else { d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4); m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4); }
+}
+
 // IQ1_S (50 bytes a block: scale, 32 grid bytes, 8 sub-block words)
 void iq1_s_f16(const uint8_t* src, uint16_t* dst, int64_t n, void* stream) {
     launch_groups("glm_dequant_f16 iq1_s", stream, n, [=](sycl::id<1> i) {
@@ -168,14 +176,48 @@ void iq2_s_f16(const uint8_t* src, uint16_t* dst, int64_t n, void* stream) {
         y[1] = iq2_four(L, (uint32_t) (grid >> 32), signs >> 4);
     });
 }
+// Q5_K (176 bytes a block: scale and min, 8 sub-blocks of a 6-bit scale and min, 32 bytes of the fifth bits, the
+// nibbles - 32 bytes for each 64 values: the low nibbles of the first 32, the high nibbles of the next 32): the
+// engine's own arithmetic (dequant_bf16.cu for the dense weights, the artifact's dequantize_q5_K) - (d * scale) * the
+// value - dmin * min, rounded to FP16 once.  Bytes only: a block may stand at any address
+void q5_k_f16(const uint8_t* src, uint16_t* dst, int64_t n, void* stream) {
+    launch_groups("glm_dequant_f16 q5_k", stream, n, [=](sycl::id<1> i) {
+        const size_t b = i[0] >> 5;
+        const uint32_t w = (uint32_t) (i[0] & 31), sb = w >> 2, up = sb & 1;   // sb: the sub-block (32 values)
+        const uint8_t* blk = src + b * sizeof(block_q5_K);
+        int sc, mn;
+        scale_min_k4((int) sb, blk + 4, sc, mn);
+        const float d1 = half_bits_float((uint16_t) (blk[0] | (blk[1] << 8))) * (float) sc,
+                    m1 = half_bits_float((uint16_t) (blk[2] | (blk[3] << 8))) * (float) mn;
+        const uint8_t* qh = blk + 16;
+        const uint8_t* ql = blk + 48 + 32 * (sb >> 1);
+        uint64_t lo = 0, hi = 0;   // the group's first four values, then its last four
+        for (int t = 0; t < 8; ++t) {
+            const int l = 8 * (w & 3) + t;
+            const uint32_t nib = up ? (ql[l] >> 4) : (ql[l] & 0xF);
+            const uint32_t v = nib + (((qh[l] >> sb) & 1u) << 4);
+            const uint64_t h = maya_sycl_f2h_bits(d1 * (float) v - m1);
+            if (t < 4) lo |= h << (16 * t);
+            else hi |= h << (16 * (t - 4));
+        }
+        uint64_t* y = (uint64_t*) dst + 2 * i[0];
+        y[0] = lo;
+        y[1] = hi;
+    });
+}
 
 }  // namespace
 
-// the i-quants the engine's own dequantizer writes as FP16 (whole blocks of 256 values)
-bool to_f16_supported(int ggml_type) { return maya::kernels::iq_supported(ggml_type); }
+// the i-quants the engine's own dequantizer writes as FP16 (whole blocks of 256 values), and Q5_K (q5_k_f16)
+bool to_f16_supported(int ggml_type) { return maya::kernels::iq_supported(ggml_type) || ggml_type == 13; }
 bool to_f16(int ggml_type, const void* w, uint16_t* dst, int64_t n, void* stream) {
-    if (!maya::kernels::iq_supported(ggml_type) || n <= 0 || n % 256 != 0) return false;
-    static_assert(sizeof(block_iq1_s) == 50 && sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_s) == 82);
+    if (!to_f16_supported(ggml_type) || n <= 0 || n % 256 != 0) return false;
+    static_assert(sizeof(block_iq1_s) == 50 && sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_s) == 82 &&
+                  sizeof(block_q5_K) == 176);
+    if (ggml_type == 13) {
+        q5_k_f16((const uint8_t*) w, dst, n, stream);
+        return true;
+    }
     if (((uintptr_t) w & 1) == 0 && ((uintptr_t) dst & 7) == 0 && dequant_tables_ok()) {
         switch (ggml_type) {
             case 19: iq1_s_f16((const uint8_t*) w, dst, n, stream); return true;

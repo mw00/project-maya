@@ -28,6 +28,7 @@ CUDA_ONLY_FILES = frozenset({
     "src/ds4/ds4_sm120a.cu",                           # Blackwell sm_120a/sm_121a CUDA-only kernels (CMakeLists.txt)
     "src/hy4/hy4_sm120a.cu",                           # Blackwell sm_120a/sm_121a CUDA-only kernels (CMakeLists.txt)
     "src/nemochonk/gpu/nc_sm120a.cu",                  # Blackwell sm_120a/sm_121a CUDA-only kernels (cmake/nemochonk.cmake)
+    "tests/sycl_two_devices.cpp",                      # the Intel build's test of its two devices (CMakeLists.txt: SYCL-only)
 })
 
 

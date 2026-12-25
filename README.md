@@ -584,7 +584,7 @@ Setup checks prerequisites and suggests fixes without installing anything system
 Run [Quick start](#quick-start) and follow the prompts (Enter accepts defaults; model downloads require `y` or `--download-model`). First build time varies by hardware and model; once built, `./setup.sh` starts the server.
 
 - **Platform guides:** [Windows](docs/WINDOWS.md) · [AMD](docs/AMD_MAYA.md) · [Intel Arc (preview)](docs/INTEL_ARC.md) · [Mac Apple Silicon (experimental, guided GLM-5.3-Flash)](docs/METAL.md)
-- **Intel Arc preview:** Inkling 2 Mini, Qwen4-35B-A3B, Mistral 5 Nano, plus experimental GLM-5.3-Flash Maya-XS, Hy4-Flash Maya-XS, and DeepSeek V4.1 1214 Maya-XS / Maya-S on Windows or WSL2 (oneAPI + optional oneMKL; no integrated graphics).
+- **Intel Arc preview:** Inkling 2 Mini, Qwen4-35B-A3B, Mistral 5 Nano, plus experimental GLM-5.3-Flash Maya-XS, Maya-M and Maya-L, Hy4-Flash Maya-XS, and DeepSeek V4.1 1214 Maya-XS / Maya-S on Windows or WSL2 (oneAPI + optional oneMKL; no integrated graphics).
 - **Update:** **Settings › About and updates**, or `git pull && ./setup.sh` (models are kept).
 - **Import existing files:** `./maya.sh --import-model FOLDER` (`--copy` to keep originals on another drive).
 - **All setup options:** [docs/SETUP.md](docs/SETUP.md).

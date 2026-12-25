@@ -271,7 +271,7 @@ DEVICE_TABLE = re.compile(r"^__device__[ \t]+(?:__align__[ \t]*\((\d+)\)[ \t]*)?
 
 # kernel-folder conditions that stay AMD's (whole AMD kernels and AMD API calls behind a plain MAYA_USE_HIP): by line,
 # checked to be such a condition - a source that moved stops the pass instead of changing what Intel compiles
-KEEP_AMD = {"src/kernels/cuda/glm_batch.cu": (384, 2106, 3070, 3081, 3496), "src/kernels/cuda/glmd_batch.cu": (1691, 1883),
+KEEP_AMD = {"src/kernels/cuda/glm_batch.cu": (388, 2110, 3080, 3091, 3506), "src/kernels/cuda/glmd_batch.cu": (1691, 1883),
             "src/kernels/cuda/glmd_dec.cu": (271,), "src/kernels/cuda/glmd_volta_idx.cu": (23,),
             "src/kernels/cuda/glm_fast.cu": (12, 42, 1468, 2336, 4734, 4883, 5196, 5225, 5685, 5701, 5721, 5754, 5774, 5802,
                                              5812, 5841, 5862, 5891, 6710, 6917, 7255, 7271, 7345, 7674, 8180,
@@ -306,7 +306,7 @@ LINE_PATCH = {
          True),
     ),
     "src/hy4/hy4_tp.cpp": (   # (the CPU's features without compiler-rt: include/maya/sycl_compat/hy4/maya_hy4_sycl.h)
-        (241, "__builtin_cpu_supports(\"f16c\") && __builtin_cpu_supports(\"avx2\")",
+        (247, "__builtin_cpu_supports(\"f16c\") && __builtin_cpu_supports(\"avx2\")",
          "::maya::sycl_compat::hy4::cpu_f16c_avx2()"),
     ),
     "src/hy4/hy4_model.cu": (   # (the PCI fields: no Intel answer; Linux's APU carve-out reading: a discrete card's is 0)
@@ -345,11 +345,11 @@ LINE_PATCH = {
     ),
     "src/ds4/ds4_model.cu": (
         # (a discrete Arc card only: a processor's integrated GPU refused in words - maya_ds4_sycl.h, discrete_ok)
-        (5548, "if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {",
+        (5549, "if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {",
          "if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0 || !::maya::sycl_compat::ds4::discrete_ok(err)) {"),
-        (5549, 'err = "no CUDA device";', 'if (err.empty()) err = "no Intel GPU found (Level Zero)";'),
+        (5550, 'err = "no CUDA device";', 'if (err.empty()) err = "no Intel GPU found (Level Zero)";'),
         # (the PCIe lane: its fetch kernel polls the host's ready flags while it runs - no Intel form; off there)
-        (22631, "return v != nullptr && std::atoi(v) == 0;", "(void) v; return true;"),
+        (22641, "return v != nullptr && std::atoi(v) == 0;", "(void) v; return true;"),
     ),
     "tests/ds4_gguf_test.cu": (   # (the PCIe lane's test: its fetch kernel polls host flags while it runs - the lane is
                                   #  off on Intel, and a running kernel there does not see the host's writes)
@@ -363,7 +363,7 @@ LINE_PATCH = {
         (633, 'asm volatile("" : "+v"(p));', "    ;", True),
         (635, 'asm volatile("" : "+v"(p));', "    ;", True),
         # (maya-ds4's EXL3 window: its wait for the host's answer - host_wait, as above)
-        (6669, "win_wait_kernel<<<1, 32, 0, s>>>(a.wait_ptr, a.wait_val);",
+        (6685, "win_wait_kernel<<<1, 32, 0, s>>>(a.wait_ptr, a.wait_val);",
          "::maya::sycl_compat::ds4::host_wait(s, a.wait_ptr, a.wait_val);"),
     ),
     "src/ds4/ds4_gguf.cu": (   # (the tensor-core Q8 GEMV's launches: a template call in the bytes argument, in
@@ -381,7 +381,8 @@ LINE_PATCH = {
     ),
     "src/ds4/ds4_iq.cu": (   # (the gate / up's PAIR form for IQ3_XXS's token form alone: on Intel not RW 1's bits -
                              #  hy4_experts_test's token vs window form - so the token form takes the window's RW 1)
-        (2880, "(T == kIQ2_XXS || T == kQ4_0 || (T == kIQ3_XXS && NE == 1))", "(T == kIQ2_XXS || T == kQ4_0)"),
+        (2903, "(T == kIQ2_XXS || T == kQ4_0 || (T == kIQ3_XXS && NE == 1))", "(T == kIQ2_XXS || T == kQ4_0)"),
+                             #  hy4_experts_test's token vs window form - so the token form takes the window's RW 1)
     ),
     "src/program/generate.cpp": (   # (the start's plain line: how the model is held)
         (1150, "const auto st = model.fast_stats();",
@@ -391,14 +392,14 @@ LINE_PATCH = {
         (44, "#ifndef MAYA_PREFILL_MMQ", "#if 0   // (Intel: src/platform/sycl_glm_prompt_q8.cpp)", True),
     ),
     "src/core/glm_prefill.cu": (   # (the setup's "not built" exit: the Intel build has its own products)
-        (1423, "if (!mmq::built()) {", "if (false) {"),
+        (1474, "if (!mmq::built()) {", "if (false) {"),
         # (--prefill auto: the largest chunk that keeps the minimum prestage slots, as glm-dsa on one GPU - not the
         # largest beside a whole prestage ring; maya_glm_sycl.h, big_chunk)
-        (1654, "if (g_.arch == GlmArch::GlmDsa && n_parts_ == 1 && !ring_set && ring_max > kPreMinSlots)",
+        (1705, "if (g_.arch == GlmArch::GlmDsa && n_parts_ == 1 && !ring_set && ring_max > kPreMinSlots)",
          "if ((g_.arch == GlmArch::GlmDsa || maya::sycl_compat::glm::big_chunk()) && n_parts_ == 1 && !ring_set && "
          "ring_max > kPreMinSlots)"),
         # (the prompt path's CPU lane: off on Linux unless asked - maya_glm_sycl.h, prefill_cpu_on)
-        (3185, "return v == nullptr || std::atoi(v) != 0;", "return maya::sycl_compat::glm::prefill_cpu_on(v);"),
+        (3246, "return v == nullptr || std::atoi(v) != 0;", "return maya::sycl_compat::glm::prefill_cpu_on(v);"),
     ),
     "src/core/glm_prefill_dsa.cu": (   # (the tile products' checks and their clamp: none on Intel)
         (202, "#if defined(MAYA_USE_HIP)", "#if defined(MAYA_GPU_PORTABLE)"),
@@ -411,18 +412,68 @@ LINE_PATCH = {
          "else idx_score_kernel<false><<<blocks, kScoreThreads, smem, (cudaStream_t) stream>>>(a);"),
     ),
     "src/kernels/cuda/glm_batch.cu": (   # (the prompt attention in an Intel shape, the same sums: sycl_glm_prompt_attn.cpp)
-        (3492, "mla_attn_kernel<<<grid, 256, kF32Smem, s>>>(",
+        (3502, "mla_attn_kernel<<<grid, 256, kF32Smem, s>>>(",
          "if (maya::sycl_compat::glm::prompt_attn(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, T, ctx, s, lat_q8)) "
          "return; mla_attn_kernel<<<grid, 256, kF32Smem, s>>>("),
     ),
     "src/kernels/cuda/glm_fast.cu": (   # (a counter in device memory: no Intel form yet - the count reads 0)
         # (the waits for the host's answers: the polled value read from memory at every poll)
-        (5370, "while (r->seq != s_need) {", "while (maya::sycl_compat::glm::host_written(r->seq) != s_need) {"),
-        (5399, "while (r->seq != s_need) {", "while (maya::sycl_compat::glm::host_written(r->seq) != s_need) {"),
-        (5421, "while (r->seq != s_need) {", "while (maya::sycl_compat::glm::host_written(r->seq) != s_need) {"),
+        (5370, "while (r->seq != s_need) {", "while (maya::sycl_compat::glm::host_written(r->seq) != s_need) { ++spins;"),
+        (5399, "while (r->seq != s_need) {", "while (maya::sycl_compat::glm::host_written(r->seq) != s_need) { ++spins;"),
+        (5421, "while (r->seq != s_need) {", "while (maya::sycl_compat::glm::host_written(r->seq) != s_need) { ++spins;"),
         (5477, "while (((r->ready[i] >> bit) & 1u) == 0u) {",
          "while (((maya::sycl_compat::glm::host_written(r->ready[i]) >> bit) & 1u) == 0u) {"),
         (5670, "while (a->seq != s_need) {", "while (maya::sycl_compat::glm::host_written(a->seq) != s_need) {"),
+        # (a wait that is the kernel's own again, MAYA_GLM_INTEL_KERNEL_WAITS: its bound in reads - a kernel's clock reads
+        #  0 here, and a spin that never ends is a job the driver resets - and the answer's payload read from memory, not
+        #  from the card's cache - maya_glm_sycl.h: wait_reads, host_read; the other blocks' spin on device memory:
+        #  device_written)
+        (5369, "const long long t0 = clock64();", "unsigned long long spins = 0;"),
+        (5371, "if (clock64() - t0 > (1ll << 36)) { wait_gave_up(d.wait_diag, 1u, s_need, r->seq); break; }",
+         "if (spins > maya::sycl_compat::glm::wait_reads()) { wait_gave_up(d.wait_diag, 1u, s_need, "
+         "maya::sycl_compat::glm::host_read(r->seq)); break; }"),
+        (5378, "((volatile const MoeResponse*) r)->ptr_mask", "maya::sycl_compat::glm::host_read(r->ptr_mask)"),
+        (5379, "((volatile const MoeResponse*) r)->ptr[tid]", "maya::sycl_compat::glm::host_read(r->ptr[tid])"),
+        (5380, "((volatile const MoeResponse*) r)->n_upd", "maya::sycl_compat::glm::host_read(r->n_upd)"),
+        (5382, "d.tab[((volatile const MoeResponse*) r)->upd_key[u]] = ((volatile const MoeResponse*) r)->upd_val[u];",
+         "d.tab[maya::sycl_compat::glm::host_read(r->upd_key[u])] = maya::sycl_compat::glm::host_read(r->upd_val[u]);"),
+        (5383, "((volatile const MoeResponse*) r)->cpu", "maya::sycl_compat::glm::host_read(r->cpu)"),
+        (5384, "((volatile const MoeResponse*) r)->cpu_part[e]", "maya::sycl_compat::glm::host_read(r->cpu_part[e])"),
+        (5398, "const long long t0 = clock64();", "unsigned long long spins = 0;"),
+        (5400, "if (clock64() - t0 > (1ll << 36)) { wait_gave_up(d.wait_diag, 2u, s_need, r->seq); break; }",
+         "if (spins > maya::sycl_compat::glm::wait_reads()) { wait_gave_up(d.wait_diag, 2u, s_need, "
+         "maya::sycl_compat::glm::host_read(r->seq)); break; }"),
+        (5405, "((volatile const CpuAnswer*) r)->part[e]", "maya::sycl_compat::glm::host_read(r->part[e])"),
+        (5420, "const long long t0 = clock64();", "unsigned long long spins = 0;"),
+        (5422, "if (clock64() - t0 > (1ll << 36)) { wait_gave_up(d.wait_diag, 3u, s_need, r->seq); break; }",
+         "if (spins > maya::sycl_compat::glm::wait_reads()) { wait_gave_up(d.wait_diag, 3u, s_need, "
+         "maya::sycl_compat::glm::host_read(r->seq)); break; }"),
+        (5428, "((volatile const CpuAnswer*) r)->part[e]", "maya::sycl_compat::glm::host_read(r->part[e])"),
+        (5607, "const long long t0 = clock64();", "unsigned long long spins = 0;"),
+        (5608, "while (((volatile const MoeResponse*) r)->seq != s_need) {",
+         "while (maya::sycl_compat::glm::host_written(r->seq) != s_need) { ++spins;"),
+        (5609, "if (clock64() - t0 > (1ll << 36)) {", "if (spins > maya::sycl_compat::glm::wait_reads()) {"),
+        (5610, "wait_gave_up(d.wait_diag, 5u, s_need, ((volatile const MoeResponse*) r)->seq);",
+         "wait_gave_up(d.wait_diag, 5u, s_need, maya::sycl_compat::glm::host_read(r->seq));"),
+        (5617, "((volatile const MoeResponse*) r)->ptr_mask", "maya::sycl_compat::glm::host_read(r->ptr_mask)"),
+        (5618, "((volatile const MoeResponse*) r)->ptr[tid]", "maya::sycl_compat::glm::host_read(r->ptr[tid])"),
+        (5619, "((volatile const MoeResponse*) r)->n_upd", "maya::sycl_compat::glm::host_read(r->n_upd)"),
+        (5621, "d.tab[((volatile const MoeResponse*) r)->upd_key[u]] = ((volatile const MoeResponse*) r)->upd_val[u];",
+         "d.tab[maya::sycl_compat::glm::host_read(r->upd_key[u])] = maya::sycl_compat::glm::host_read(r->upd_val[u]);"),
+        (5622, "((volatile const MoeResponse*) r)->cpu", "maya::sycl_compat::glm::host_read(r->cpu)"),
+        (5624, "((volatile const MoeResponse*) r)->cpu_part[e]", "maya::sycl_compat::glm::host_read(r->cpu_part[e])"),
+        (5632, "const long long t0 = clock64();", "unsigned long long spins = 0;"),
+        (5633, "while (*(volatile unsigned int*) d.wait_seq == s_need) {",
+         "while (maya::sycl_compat::glm::device_written(*d.wait_seq) == s_need) { ++spins;"),
+        (5634, "if (clock64() - t0 > (1ll << 36)) { wait_gave_up(d.wait_diag, 5u, s_need, 0u); break; }",
+         "if (spins > maya::sycl_compat::glm::wait_reads()) { wait_gave_up(d.wait_diag, 5u, s_need, 0u); break; }"),
+        (5643, "((volatile const MoeResponse*) d.resp)->seq == s_need",
+         "maya::sycl_compat::glm::host_read(((const MoeResponse*) d.resp)->seq) == s_need"),
+        (5644, "((volatile const MoeResponse*) d.resp)->stream_mask",
+         "maya::sycl_compat::glm::host_read(((const MoeResponse*) d.resp)->stream_mask)"),
+        # (the wait for the predicted experts' copies polls a flag of device memory that another queue's copy writes)
+        (8415, "if ((int) (*(volatile const unsigned int*) flag - n) >= 0) return;",
+         "if ((int) (maya::sycl_compat::glm::device_written(*flag) - n) >= 0) return;"),
         # (the launching thread waits for the host's answer, then the wait kernel starts - maya_glm_sycl.h, host_gate)
         # (... and, where the caller named the plan, copies the experts to fetch itself: host_gate_fetch)
         (8367, "moe_wait_kernel<<<",
@@ -447,33 +498,137 @@ LINE_PATCH = {
          "maya::sycl_compat::glm::host_gate(s, d.wait_seq, &((const MoeResponse*) d.resp)->seq); moe_wait_fetch_kernel<<<"),
         (6640, "atomicAdd(&g_argmax_nonfinite, 1u);", "(void) 0;"),
         (9272, "cudaMemcpyFromSymbol(&n, g_argmax_nonfinite, sizeof n) != cudaSuccess", "true"),
+        # (the experts' gate and up launch fuses the shared expert's down product on one more row of blocks; its rows dot
+        #  with a type known at run time only, so the switch pastes every type's dot into the kernel beside the routed
+        #  experts' path, and that path pays: 29 spilled values against none.  Behind a call the switch leaves it - the
+        #  launch, its shapes and its sums are the same)
+        (1400, "}", "} __device__ __noinline__ float any_row_dot_nl(int type, const void* w, int row, const void* xq, "
+                       "const float* xf, int n_in, int lane) { return any_row_dot(type, w, row, xq, xf, n_in, lane); }", True),
+        (5728, "any_row_dot(sh_type, sh_down, r, sh_hq, nullptr, n_ff_sh, lane);",
+         "any_row_dot_nl(sh_type, sh_down, r, sh_hq, nullptr, n_ff_sh, lane);"),
+        (6036, "any_row_dot(sh_type, sh_down, r, sh_hq, nullptr, n_ff_sh, lane);",
+         "any_row_dot_nl(sh_type, sh_down, r, sh_hq, nullptr, n_ff_sh, lane);"),
+        # (mv()'s one-column Q6_K and Q4_K products in kernels of the vector API, the same sums bit for bit:
+        #  sycl_glm_mv_q6k.cpp / sycl_glm_mv_q4k.cpp, asked in front of the launcher's kernel for the type;
+        #  MAYA_GLM_INTEL_MV_Q6K / MAYA_GLM_INTEL_MV_Q4K)
+        (7115, "mv_q6_k(b.j, b.n, g_skip, s)) continue;",
+         "mv_q6_k(b.j, b.n, g_skip, s)) continue; if (T == 14 && maya::sycl_compat::glm::mv_q6k(b.j, b.n, g_skip, s)) "
+         "continue; if (T == 12 && maya::sycl_compat::glm::mv_q4k(b.j, b.n, g_skip, s)) continue;"),
+        # (hc()'s hyper-connections in three wide launches, the same sums bit for bit: sycl_glm_hc_wide.cpp, asked in
+        #  front of the launcher's kernel; MAYA_GLM_INTEL_HC_WIDE)
+        (7417, "hc_kernel<<<blocks, HC_THREADS, 0, s>>>(a);",
+         "if (!maya::sycl_compat::glm::hc_wide(&a, s)) hc_kernel<<<blocks, HC_THREADS, 0, s>>>(a);"),
     ),
     "src/core/glm_fast_path.cu": (
         # (the RAM tier in ordinary memory - maya_glm_sycl.h, plain_tier_on: Windows' pinning budget does not size it,
         # its blocks are not the card's to read, and they are released as they were taken)
-        (109, "static bool glm_pin_budget(int device, uint64_t& budget, uint64_t& usage) {",
+        (110, "static bool glm_pin_budget(int device, uint64_t& budget, uint64_t& usage) {",
          "static bool glm_pin_budget(int device, uint64_t& budget, uint64_t& usage) { "
          "if (maya::sycl_compat::glm::plain_tier_on()) return false;"),
-        (671, "const cudaError_t e = cudaHostAlloc(p, bytes, flags);",
+        (653, "const cudaError_t e = cudaHostAlloc(p, bytes, flags);",
          "const cudaError_t e = maya::sycl_compat::glm::tier_alloc(p, bytes, flags);"),
-        (676, "cudaFreeHost(p);", "maya::sycl_compat::glm::tier_free(p);"),
-        (5704, "cudaFreeHost(R.part(i));", "maya::sycl_compat::glm::tier_free(R.part(i));"),
-        (2492, "RAM tier %.2f GB pinned, %lld slots", "RAM tier %.2f GB held, %lld slots"),
+        (658, "cudaFreeHost(p);", "maya::sycl_compat::glm::tier_free(p);"),
+        # (a pinned tier in pieces no larger than one held import - maya_glm_held.h, held_piece_mb; 0 where the pages
+        #  cannot be held: one block, as before)
+        (2198, ": 0;", ": maya::sycl_compat::glm::held_piece_mb();"),
+        # (a held tier is whole pages: its budget is the host's free blocks of 2 MiB less 2 GiB where the experts outside
+        #  the VRAM pools fit in that with what the helpers' cards hold free, at what they need or the budget where they
+        #  do not - maya_glm_held.h, held_budget; as it came where MAYA_GLM_RAM_GB sets it.  After remaining_layers is
+        #  set: the bytes outside the pools are this part's (wsum), scaled from its MoE layers to all the parts')
+        (2047, "#endif",
+         "#endif\n"
+         "                    remaining = total = maya::sycl_compat::glm::held_budget(\n"
+         "                        total, (int64_t) (wsum * (double) std::max(1, remaining_layers) / (double) std::max(1, n_moe)));"),
+        (5923, "cudaFreeHost(R.part(i));", "maya::sycl_compat::glm::tier_free(R.part(i));"),
+        (2474, "RAM tier %.2f GB pinned, %lld slots", "RAM tier %.2f GB held, %lld slots"),
         # (the drive's look-ahead reads: on by default on Intel, two layers - maya_glm_sycl.h, ahead_default)
-        (2538, 'if (const char* ah = getenv("MAYA_GLM_AHEAD")) F->n_ahead',
+        (2520, 'if (const char* ah = getenv("MAYA_GLM_AHEAD")) F->n_ahead',
          'if (const char* ah = maya::sycl_compat::glm::ahead_default(getenv("MAYA_GLM_AHEAD"))) F->n_ahead'),
         # (the DXGI adapter that is the device: by its name - the Intel device properties carry no LUID)
-        (123, "std::memcmp(&desc.AdapterLuid, prop.luid, sizeof prop.luid) == 0",
+        (124, "std::memcmp(&desc.AdapterLuid, prop.luid, sizeof prop.luid) == 0",
          "maya::sycl_compat::glm::same_adapter(desc, prop)"),
-        (189, "#if defined(MAYA_USE_HIP)", "#if defined(MAYA_USE_SYCL)"),
+        (190, "#if defined(MAYA_USE_HIP)", "#if defined(MAYA_USE_SYCL)"),
         # (a disk miss's chunks sent on as they land: the fetch kernel would poll the host for each - off unless asked)
-        (6579, "return v == nullptr || std::atoi(v) != 0;", "return v != nullptr && std::atoi(v) != 0;"),
-        (190, "// no PTX %globaltimer on AMD", "    (void) ns;   // (Intel: no idle link state to keep awake)"),
-        (191, "// a wake-up spin needs no exact timing", "#elif defined(MAYA_USE_HIP)"),
-        (8923, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
+        (6808, "return v == nullptr || std::atoi(v) != 0;", "return v != nullptr && std::atoi(v) != 0;"),
+        (191, "// no PTX %globaltimer on AMD", "    (void) ns;   // (Intel: no idle link state to keep awake)"),
+        (192, "// a wake-up spin needs no exact timing", "#elif defined(MAYA_USE_HIP)"),
+        (9160, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
         # (the token path's layer step: the fetch after this wait is the host's - maya_glm_sycl.h, host_gate_fetch)
-        (8070, "gf::moe_wait(md, g.n_embd, s);",
+        (8307, "gf::moe_wait(md, g.n_embd, s);",
          "maya::sycl_compat::glm::host_fetch_hint(md.fetch_src, g.n_exp_used, Ly.blob); gf::moe_wait(md, g.n_embd, s);"),
+        # (the prompt's copy stream is named as that: its timed records do not stop the thread -
+        #  include/maya/sycl_compat/copy_stream.hpp, MAYA_GLM_INTEL_COPY_RECORDS)
+        (917, "cudaStreamCreateWithFlags(&F->copy, cudaStreamNonBlocking) != cudaSuccess",
+         "::maya::sycl_compat::copy_stream_attach(&F->copy, "
+         "cudaStreamCreateWithFlags(&F->copy, cudaStreamNonBlocking)) != cudaSuccess"),
+        # (the expert helper link's RAM tier in pieces, a held block each - maya_glm_sycl.h, link_tier: maya takes one
+        #  block of shared memory and registers it, which Level Zero cannot)
+        (2364, "if (maya::core::hlink::wanted()) {",
+         "if (maya::core::hlink::wanted()) {\n"
+         "                    if ((p = maya::sycl_compat::glm::link_tier(R, n)) != nullptr) break;"),
+        (2365, "const size_t bytes = (size_t) n * R.stride;", "", True),
+        (2366, "if ((p = maya::core::hlink::shared_alloc(bytes)) != nullptr &&", "", True),
+        (2367, "cudaHostRegister(p, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) {", "", True),
+        (2368, "R.registered = true;", "", True),
+        (2369, "R.per_part = 0;", "", True),
+        (2370, "break;", "", True),
+        (2371, "}", "", True),
+        (2372, "cudaGetLastError();", "", True),
+    ),
+    "src/core/glm_helper_link.cpp": (   # (the link's RAM tier block is held memory with the file the helper program
+        #  inherits - maya_glm_held.h, held_shared_malloc: a card under the xe driver cannot read a memory file's
+        #  pages by faulting on them)
+        (1, "#include \"maya/core/glm_helper_link.hpp\"",
+         "#include \"maya/core/glm_helper_link.hpp\"\n#include \"maya/sycl_compat/glm/maya_glm_sycl.h\"", True),
+        (58, "int fd = -1;", "int fd = -1;\n    const char* why = nullptr;"),
+        (59, 'void* p = map_fd("maya-glm-tier", bytes, fd);',
+         "void* p = maya::sycl_compat::glm::held_shared_malloc(bytes, maya::sycl_compat::default_queue(), fd, &why);"),
+        (60, "if (p == nullptr) return nullptr;",
+         "if (p == nullptr) {\n"
+         "        std::fprintf(stderr, \"glm helper link: the shared RAM tier could not be held for the card: %s\\n\", why);\n"
+         "        return nullptr;\n"
+         "    }"),
+    ),
+    "src/core/glm_model.cu": (   # (the expert helper link beside a layer split, MAYA_GLM_LINK_SPLIT=1 - maya_glm_sycl.h,
+        #  link_beside_split: maya's loader stops at it, "one trunk GPU only")
+        (2238, "if (maya::core::hlink::wanted()) {",
+         "if (maya::core::hlink::wanted() && !maya::sycl_compat::glm::link_beside_split()) {"),
+        (2243, 'if (std::strspn(h, "0123456789") != std::strlen(h)) {',
+         'if (!maya::core::hlink::wanted() && std::strspn(h, "0123456789") != std::strlen(h)) {'),
+        (2247, "helper = std::atoi(h);", "if (!maya::core::hlink::wanted()) helper = std::atoi(h);"),
+        (2252, "if (!RemoteExperts::preflight(helper, free_gib, err)) return false;",
+         "if (!maya::core::hlink::wanted() && !RemoteExperts::preflight(helper, free_gib, err)) return false;"),
+    ),
+    "src/core/remote_experts.cpp": (   # (a helper program is told its helper GPU by MAYA_GLM_HELPER_DEVICE of its own:
+        #  with the link beside a layer split each part starts one, and the n-th stands on the n-th helper GPU)
+        (1560, "// ---------------------------------------------------------------- the helper in a second program (Linux)",
+         "// ---------------------------------------------------------------- the helper in a second program (Linux)\n"
+         "namespace {\n"
+         "// (Intel: the helper links standing in this process.  A program the lead starts inherits its environment, and with\n"
+         "// the link beside a layer split (MAYA_GLM_LINK_SPLIT=1) each part starts one: the n-th hands its program the n-th\n"
+         "// helper GPU.  The count is taken when a program is started and given back when its link closes.)\n"
+         "std::atomic<int> g_links_standing{0};\n"
+         "}  // namespace", True),
+        (1631, "if (posix_spawn(&pid, exe, nullptr, nullptr, argv.data(), environ) != 0) {",
+         "// (Intel: this link's program is told its helper GPU by MAYA_GLM_HELPER_DEVICE of its own; the lead's other\n"
+         "    // settings as they are)\n"
+         "    const char* const named = std::getenv(\"MAYA_GLM_HELPER_DEVICE\");\n"
+         "    const int helper_gpu = (named != nullptr ? std::atoi(named) : 0) + g_links_standing.load();\n"
+         "    const std::string helper_gpu_line = \"MAYA_GLM_HELPER_DEVICE=\" + std::to_string(helper_gpu);\n"
+         "    std::vector<char*> envp;\n"
+         "    for (char** e = environ; *e != nullptr; ++e)\n"
+         "        if (std::strncmp(*e, \"MAYA_GLM_HELPER_DEVICE=\", 23) != 0) envp.push_back(*e);\n"
+         "    envp.push_back(const_cast<char*>(helper_gpu_line.c_str()));\n"
+         "    envp.push_back(nullptr);\n"
+         "    if (posix_spawn(&pid, exe, nullptr, nullptr, argv.data(), envp.data()) != 0) {"),
+        (1636, "child_ = (int) pid;",
+         "child_ = (int) pid;\n"
+         "    g_links_standing.fetch_add(1);   // (Intel: this program's number is taken until its link closes)"),
+        (1643, 'over %.2f GB of shared RAM tier\\n", exe, child_, gb);',
+         'over %.2f GB of shared RAM tier, on helper GPU %d\\n", exe, child_, gb, helper_gpu);'),
+        (1867, "child_ = -1;",
+         "if (link_) g_links_standing.fetch_sub(1);   // (Intel: the closed link's number is free again)\n"
+         "    child_ = -1;"),
     ),
 }
 # maya-hy4's AMD-only conditions (KEEP_AMD above): AMD's device names (gcnArchName), occupancy attribute, register pins,
@@ -483,21 +638,21 @@ LINE_PATCH = {
 # experts' MMQ path (ds4_iq.cu's !MAYA_DS4_IQ_ONLY blocks); and every "AMD or the CUDA peer all-reduce" condition - the
 # Intel build has no peer all-reduce (one GPU; CMakeLists.txt takes DS4_CUDA_PEER_AR away), so Intel reads them false
 _DS4_PEER = {"src/ds4/ds4_kernels.cu": (6195, 9112),
-             "src/ds4/ds4_model.cu": (1510, 1648, 3193, 7667, 24023, 25747, 25834, 26241, 26672, 26682, 26706, 26831,
-                                      32068, 32645, 33194, 36250, 36583)}
+             "src/ds4/ds4_model.cu": (1511, 1649, 3194, 7668, 24033, 25757, 25844, 26251, 26682, 26692, 26716, 26842, 32083, 32660,
+                                      33209, 36265, 36598)}
 _DS4_AMD = {"src/ds4/ds4_kernels.cu": (2258, 7625, 7996, 8424, 8448, 8645),
             # (the EXL3 kernels maya-ds4 runs: AMD's byte-sum / permute / funnel-shift builtins, its packed 16-bit
             #  multiplies, its address-space cast, its gfx11 prompt kernels - Intel takes CUDA's plain forms there and
             #  AMD's portable kernels everywhere else, its per-arch choices answered "not that arch": maya_ds4_sycl.h)
             "src/kernels/cuda/exl3.cu": (101, 112, 138, 174, 193, 498, 4794, 4934, 6301, 6790, 6818, 7118),
             "src/ds4/ds4_gguf.cu": (1447, 1587),
-            "src/ds4/ds4_model.cu": (2521, 3292, 5594, 5726, 5759, 5773, 5866, 7814, 8002, 8903, 8943, 9002, 9035,
-                                     10511, 12901, 22098, 26985, 27059, 28011, 28100, 32700)}
-KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (2805, 4995, 7350, 8596, 12268),
+            "src/ds4/ds4_model.cu": (2522, 3293, 5595, 5727, 5760, 5774, 5867, 7815, 8003, 8904, 8944, 9003, 9036, 10521, 12911,
+                                     22108, 26996, 27070, 28026, 28115, 32715)}
+KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (2805, 4995, 5013, 7350, 8596, 12268),
                  "src/hy4/hy4_kernels.cuh": (593,),
                  "src/hy4/hy4_model.cu": (755, 2721, 5030, 5151, 6867, 12476, 12490, 13281),
                  "src/hy4/hy4_vision.cu": (427, 456, 768, 797, 811),
-                 "src/ds4/ds4_iq.cu": (3, 16, 567, 585, 2146, 2170, 2769, 2781, 2853, 2997, 3026, 3261, 3376, 3715, 3740, 3772, 3896, 4104, 4113, 4415, 4525, 4583)})
+                 "src/ds4/ds4_iq.cu": (3, 16, 567, 585, 2146, 2170, 2769, 2781, 2876, 3020, 3049, 3284, 3399, 3738, 3763, 3795, 3919, 4127, 4136, 4438, 4548, 4606)})
 for _f in sorted(set(_DS4_PEER) | set(_DS4_AMD)):
     KEEP_AMD[_f] = tuple(sorted(_DS4_PEER.get(_f, ()) + _DS4_AMD.get(_f, ())))
 

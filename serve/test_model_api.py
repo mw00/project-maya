@@ -508,6 +508,8 @@ class OtherQuantsTest(unittest.TestCase):
                 self.assertIn("text only", intel_rows[ident]["note"])
                 self.assertNotIn(ident, {m["id"] for m in self.cat("metal", ())})
             self.assertIn("glm-maya-xs", intel_rows)
+            self.assertIn("glm-maya-m", intel_rows)                   # (GLM's Maya-XS, Maya-M and Maya-L on Intel)
+            self.assertIn("glm-maya-l", intel_rows)
             self.assertNotIn("glm-maya-s", intel_rows)
             self.assertNotIn("cyber-frost", intel_rows)
         with mock.patch.object(model_pull.sys, "platform", "win32"):   # (Windows + NVIDIA: as on Linux; HIP: Linux only)

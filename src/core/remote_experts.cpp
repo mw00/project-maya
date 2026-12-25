@@ -13,6 +13,9 @@
 #include "maya/prefill/moe_fused_rdna4.hpp"
 #include "maya/prefill/moe_rdna_f16.hpp"
 #endif
+#if defined(MAYA_USE_HIP) && defined(MAYA_HIP_PREFILL_DOT)
+#include "maya/prefill/moe_dot_gcn.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -22,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #ifdef __linux__
 #include <signal.h>
 #include <spawn.h>
@@ -35,6 +39,8 @@ extern char** environ;
 namespace maya::core {
 namespace glmpf {   // glm_prefill_dsa.cu (B14.1: the glm-dsa clamp after MMQ's quantizer, HIP only)
 void mmq_clamp(bool on, void* xq, int64_t rows, int64_t cols, int type, cudaStream_t s);
+// glm_prefill.cu: the linked helper's prompt call profiled (MAYA_GLM_PF_PROF 2: the card's clock stamped on its stream)
+void pf_stamp(unsigned long long* p, int i, cudaStream_t s);
 // glm_prefill.cu: the prompt path's EXL3 lane (a BLAS handle on a stream; one expert's rows)
 void* x3_blas_open(cudaStream_t s);
 void x3_blas_close(void* blas);
@@ -313,7 +319,7 @@ bool GlmExpertHelper::open(int device, int n_embd, int n_ff,
         const char* tv = std::getenv("MAYA_GLM_LINK_PF_TOKENS");
         const int cap = tv != nullptr ? std::atoi(tv) : 16384;
         if (!(pv != nullptr && std::strcmp(pv, "0") == 0) && cap > 0) {
-            const size_t xb = hlink::pf_exchange_bytes((size_t) cap, (size_t) n_embd);
+            const size_t xb = hlink::pf_exchange_bytes((size_t) cap, (size_t) n_embd, hlink::PfRows::F32);
             void *ph = nullptr, *dh = nullptr, *dl = nullptr;
             bool mapped_ok = false;
             if (cudaHostAlloc(&ph, xb, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess &&
@@ -325,7 +331,7 @@ bool GlmExpertHelper::open(int device, int n_embd, int n_ff,
                 pf_ = (uint8_t*) ph;
                 pf_dev_ = (uint8_t*) dh;
                 pf_lead_dev_ = (uint8_t*) dl;
-                pf_lay_ = hlink::PfLayout((size_t) cap, (size_t) n_embd);
+                pf_lay_ = hlink::PfLayout((size_t) cap, (size_t) n_embd, hlink::PfRows::F32);   // (an in-process exchange: 32-bit rows)
                 pf_bytes_ = xb;
                 pf_cap_ = cap;
                 pf_local_ = true;
@@ -365,7 +371,7 @@ bool GlmExpertHelper::reserve(int keys, size_t requested_bytes, std::string& err
     if (!integrated_) {
         size_t free = 0, total = 0;
         if (!check(cudaMemGetInfo(&free, &total), "helper capacity", err, device_)) return false;
-        constexpr size_t headroom = 512ull << 20;   // PR #578's automatic VRAM budget
+        const size_t headroom = (512ull << 20) + prompt_hold_;   // PR #578's automatic VRAM budget, and with 16-bit rows what the prompt path takes more
         capacity_ = std::min(capacity_, free > headroom ? free - headroom : 0);
         capacity_ &= ~(size_t) 255;
         if (capacity_ && !check(cudaMalloc((void**) &pool_, capacity_), "helper cache", err, device_)) return false;
@@ -379,13 +385,21 @@ bool GlmExpertHelper::insert(int key, const uint8_t* host, size_t bytes, size_t 
     }
     Slot s{const_cast<uint8_t*>(host), nullptr, bytes};
     if (link_) {
+        // the bytes travel through the stage when they are not in the shared tier (an expert the RAM tier does not
+        // hold, read into the lead's stage: as replace() below, and for a helper program that maps no tier); then
+        // nothing of the lead's points at them afterwards.
+        // 2, no replacement's value: a lead built before this change leaves the field as its last replacement set it
+        const bool shared = link_tier_ && hlink::in_shared(host, bytes);
+        if (!shared && bytes > hlink::kStage) { err = "GLM expert helper link: expert larger than the stage"; return false; }
+        if (!shared) std::memcpy(ctl_->stage, host, bytes);
         ctl_->op = hlink::kInsert;
         ctl_->a = key;
         ctl_->b = (int64_t) bytes;
         ctl_->c = (int64_t) stride;
+        ctl_->d = shared ? 0 : 2;
         ctl_->host = (uint64_t) (uintptr_t) host;
         if (!link_post(err) || !link_wait(err)) return false;
-        slots_[(size_t) key] = s;
+        slots_[(size_t) key] = {shared ? const_cast<uint8_t*>(host) : nullptr, nullptr, bytes};
         owned_[(size_t) key] = 1;
         used_ += stride;
         return true;
@@ -423,11 +437,14 @@ bool GlmExpertHelper::replace(int out, int in, const uint8_t* host, std::string&
     }
     Slot s = slots_[(size_t) out];
     if (link_) {
-        // the helper program swaps its own slots; the bytes travel only when they are not in the shared tier
+        // the helper program swaps its own slots; the bytes travel only when the helper does not map this tier, or
+        // they are not in it
         bool shared = false;
-        for (const auto& b : hlink::blocks()) {
-            const uintptr_t off = (uintptr_t) host - (uintptr_t) b.base;
-            if ((uintptr_t) host >= (uintptr_t) b.base && off <= b.bytes && s.bytes <= b.bytes - off) { shared = true; break; }
+        if (link_tier_) {
+            for (const auto& b : hlink::blocks()) {
+                const uintptr_t off = (uintptr_t) host - (uintptr_t) b.base;
+                if ((uintptr_t) host >= (uintptr_t) b.base && off <= b.bytes && s.bytes <= b.bytes - off) { shared = true; break; }
+            }
         }
         if (!shared && s.bytes > hlink::kStage) { err = "GLM expert helper link: expert larger than the stage"; return false; }
         if (!shared) std::memcpy(ctl_->stage, host, s.bytes);
@@ -471,6 +488,58 @@ bool GlmExpertHelper::replace(int out, int in, const uint8_t* host, std::string&
     owned_[(size_t) out] = 0;
     owned_[(size_t) in] = 1;
     return true;
+}
+
+bool GlmExpertHelper::fetch(const int* keys, int n, uint8_t* const* dst, std::string& err) {
+    if (!link_ || !holds_by_key()) {
+        err = "GLM expert helper link: this helper program does not serve a fetch (rebuild maya-glm-helper from this tree)";
+        return false;
+    }
+    if (n <= 0 || n > hlink::kFetchMax) {
+        err = "GLM expert helper link: a fetch of " + std::to_string(n) + " experts";
+        return false;
+    }
+    size_t at = 4096;   // (the stage's first page: the call's header)
+    for (int i = 0; i < n; ++i) {
+        const int key = keys[i];
+        if (key < 0 || (size_t) key >= slots_.size() || !owns(key)) {
+            err = "GLM expert helper link: a fetch asked for an expert the helper does not hold (" + std::to_string(key) + ")";
+            return false;
+        }
+        at += (slots_[(size_t) key].bytes + 255) & ~(size_t) 255;
+    }
+    if (at > hlink::kStage) {
+        err = "GLM expert helper link: a fetch of " + std::to_string(n) + " experts (" + std::to_string(at) +
+             " bytes) is larger than the stage";
+        return false;
+    }
+    // (the stage is one, and the helper is one: nothing else holds either while the bytes travel)
+    bool free_now = false;
+    if (!pending_.compare_exchange_strong(free_now, true, std::memory_order_acq_rel)) {
+        err = "GLM expert helper: fetch while a call is pending"; return false;
+    }
+    Claim claim{pending_};
+    auto* fc = (hlink::FetchCall*) ctl_->stage;
+    fc->n = n;
+    at = 4096;
+    for (int i = 0; i < n; ++i) {
+        fc->keys[i] = keys[i];
+        fc->off[i] = at;
+        at += (slots_[(size_t) keys[i]].bytes + 255) & ~(size_t) 255;
+    }
+    ctl_->op = hlink::kFetch;
+    if (!link_post(err) || !link_wait(err)) return false;
+    for (int i = 0; i < n; ++i) std::memcpy(dst[i], ctl_->stage + fc->off[i], slots_[(size_t) keys[i]].bytes);
+    return true;
+}
+
+const uint8_t* GlmExpertHelper::held(int key, size_t& bytes, std::string& err) const {
+    if (key < 0 || (size_t) key >= slots_.size() || !owns(key)) {
+        err = "GLM expert helper: it holds no expert " + std::to_string(key);
+        return nullptr;
+    }
+    bytes = slots_[(size_t) key].bytes;
+    return slots_[(size_t) key].device != nullptr ? slots_[(size_t) key].device : slots_[(size_t) key].host;
 }
 
 // PR #578: complement the primary cache, replacing a cold helper expert only
@@ -1021,6 +1090,17 @@ bool GlmExpertHelper::finish(std::string& err, bool split) {
                 ++split_calls_;
                 beside_ms_ += std::chrono::duration<double, std::milli>(tw - p.t1).count();
             }
+            const auto sec = std::chrono::duration_cast<std::chrono::seconds>(t3.time_since_epoch()).count();
+            if (sec != prof_sec_ && sec_calls_ > 0) {
+                std::fprintf(stderr, "glm helper link sec %d %lld: %llu calls, block %.3f ms a call, wait %.3f\n", child_,
+                             (long long) prof_sec_, sec_calls_, sec_block_ms_ / (double) sec_calls_,
+                             sec_wait_ms_ / (double) sec_calls_);
+                sec_calls_ = 0, sec_block_ms_ = sec_wait_ms_ = 0;
+            }
+            prof_sec_ = (unsigned long long) sec;
+            ++sec_calls_;
+            sec_block_ms_ += std::chrono::duration<double, std::milli>(p.t1 - p.t0).count();
+            sec_wait_ms_ += std::chrono::duration<double, std::milli>(t3 - tw).count();
         }
         return true;
     }
@@ -1374,6 +1454,7 @@ void GlmExpertHelper::close() {
         close_link();
         calls_ = experts_ = bytes_ = split_calls_ = 0;
         enqueue_ms_ = wait_ms_ = out_ms_ = beside_ms_ = 0;
+        sec_calls_ = 0, sec_block_ms_ = sec_wait_ms_ = 0;
         pending_.store(false, std::memory_order_release);
         pend_ = {};
         device_ = -1;
@@ -1388,6 +1469,7 @@ void GlmExpertHelper::close() {
         if (pf_scratch_ != nullptr) cudaFree(pf_scratch_);
         if (pf_bnd_h_ != nullptr) cudaFreeHost(pf_bnd_h_);
         if (pf_fx_ != nullptr) cudaFree(pf_fx_);
+        if (pf_staged_ != nullptr) cudaFree(pf_staged_);
         if (pf_out_vram_ != nullptr) cudaFree(pf_out_vram_);
         if (pf_off_h_ != nullptr) cudaFreeHost(pf_off_h_);
         pf_fx_ = nullptr;
@@ -1401,9 +1483,13 @@ void GlmExpertHelper::close() {
         pf_mq_ = nullptr;
         pf_scratch_bytes_ = 0;
         pf_win_ = 0;
+        pf_staged_ = nullptr;
+        pf_staged_bytes_ = 0;
+        pf_staged_slots_ = 0;
         if (pf_local_ && pf_ != nullptr) cudaFreeHost(pf_);
         pf_ = pf_dev_ = pf_lead_dev_ = nullptr;
         pf_local_ = false;
+        pf_rows_ = hlink::PfRows::F32;
         pf_bytes_ = 0;
         pf_cap_ = 0;
         lead_device_ = -1;
@@ -1441,8 +1527,11 @@ void GlmExpertHelper::close() {
         if (zc_host_) cudaFreeHost(zc_host_);
         if (win_h_) cudaFreeHost(win_h_);
         if (win_q_) cudaFree(win_q_);
+        if (pf_out_stage_) cudaFree(pf_out_stage_);
     }
     win_h_ = win_z_ = win_q_ = nullptr;
+    pf_out_stage_ = nullptr;
+    pf_out_bytes_ = 0;
     win_calls_ = win_tokens_ = win_experts_ = win_distinct_ = win_bytes_ = 0;
     win_ms_ = win_post_ms_ = 0;
     zero_copy_ = prof_ = false;
@@ -1497,6 +1586,7 @@ bool GlmExpertHelper::open_link(int n_embd, int n_ff, const std::vector<std::pai
         }
     }
     ctl_ = hlink::ctl_alloc(ctl_fd_);
+    link_tier_ = !regions.empty();   // (none: a helper planned before the tier exists - its bytes travel through the stage)
     if (ctl_ == nullptr) {
         err = "GLM expert helper link: the control block did not allocate";
         return false;
@@ -1511,33 +1601,26 @@ bool GlmExpertHelper::open_link(int n_embd, int n_ff, const std::vector<std::pai
             gb += blocks[i].bytes / 1073741824.0;
         }
     // the prompt exchange (MAYA_GLM_LINK_PROMPT=0: none - prompts then stream the experts the lead lacks, as before):
-    // MAYA_GLM_LINK_PF_TOKENS chunk tokens at most (default 32768; a longer chunk's layers stream as before)
+    // MAYA_GLM_LINK_PF_TOKENS chunk tokens at most (default 32768; a longer chunk's layers stream as before).  Only
+    // its file is made here, and the helper program inherits the fd; its pages are taken once the helper's kOpen answer
+    // says it reads it (kOpen's request, ctl c: bit 0 for an integrated helper, bit 1 for a discrete one - only
+    // MAYA_GLM_HELPER_PROMPT=helper; bit 2: its x and out in 16-bit rows, MAYA_GLM_LINK_PF_ROWS16, which the helper
+    // answers kCapRows16): one nobody reads is 1 GiB of pinned RAM for nothing.
+    int pf_ask = 0;
     {
         const char* pv = std::getenv("MAYA_GLM_LINK_PROMPT");
         const char* tv = std::getenv("MAYA_GLM_LINK_PF_TOKENS");
         const int cap = tv != nullptr ? std::atoi(tv) : 32768;
         if (!(pv != nullptr && std::strcmp(pv, "0") == 0) && cap > 0) {
-            pf_lay_ = hlink::PfLayout((size_t) cap, (size_t) n_embd);
-            const size_t xb = hlink::pf_exchange_bytes((size_t) cap, (size_t) n_embd);   // (slot 0, or slots 1 + 2)
-            pf_ = (uint8_t*) hlink::xchg_alloc(xb, pf_fd_);
-            if (pf_ != nullptr) {
-                pf_bytes_ = xb;
-                // Pin on the lead before the helper maps these pages, just like the shared expert tier.
-                void* dp = nullptr;
-                auto rc = cudaHostRegister(pf_, xb, cudaHostRegisterPortable | cudaHostRegisterMapped);
-                pf_registered_ = rc == cudaSuccess;
-                if (pf_registered_) rc = cudaHostGetDevicePointer(&dp, pf_, 0);
-                if (rc == cudaSuccess) {
-                    pf_dev_ = (uint8_t*) dp;
-                    pf_cap_ = cap;
-                    args.push_back("--xchg");
-                    args.push_back(std::to_string(pf_fd_) + ":" + std::to_string(xb) + ":" + std::to_string(cap));
-                } else {
-                    std::fprintf(stderr, "glm helper link: prompt exchange (%d tokens): %s: %s - prompts stream as before\n",
-                                 cap, pf_registered_ ? "get device pointer" : "register", cudaGetErrorString(rc));
-                    (void) cudaGetLastError();
-                    close_link_prompt();
-                }
+            pf_rows_ = hlink::pf_rows16_on() ? hlink::PfRows::F16 : hlink::PfRows::F32;
+            pf_lay_ = hlink::PfLayout((size_t) cap, (size_t) n_embd, pf_rows_);
+            pf_bytes_ = hlink::pf_exchange_bytes((size_t) cap, (size_t) n_embd, pf_rows_);   // (slot 0, or slots 1 + 2)
+            pf_cap_ = cap;
+            pf_fd_ = hlink::xchg_create(pf_bytes_);
+            if (pf_fd_ >= 0) {
+                pf_ask = 1 | (hlink::prompt() == hlink::Prompt::Helper ? 2 : 0) | (pf_rows16() ? 4 : 0);
+                args.push_back("--xchg");
+                args.push_back(std::to_string(pf_fd_) + ":" + std::to_string(pf_bytes_) + ":" + std::to_string(cap));
             }
         }
     }
@@ -1573,24 +1656,121 @@ bool GlmExpertHelper::open_link(int n_embd, int n_ff, const std::vector<std::pai
     ctl_->op = hlink::kOpen;
     ctl_->a = n_embd;
     ctl_->b = n_ff;
+    ctl_->c = pf_ask;
     ctl_->x3_on = exl3 ? 1 : 0;
+    // (the link's layout stamp, glm_helper_link.hpp layout_stamp(): this tree's goes with the request, the helper
+    // program's comes back in its answer)
+    ctl_->stamp_ans = 0;
+    ctl_->stamp_req = hlink::kLayoutStamp;
     if (!link_post(err) || !link_wait(err)) {
+        close();
+        return false;
+    }
+    // Before any other field of the answer is read: a helper program built from another tree lays this block, a call's
+    // fields or the exchange out otherwise (a prompt's expert keys at another offset in the 16-bit exchange was the
+    // first bench of one unit), and cannot answer the stamp.
+    if (ctl_->stamp_ans != hlink::kLayoutStamp) {
+        char why[512];
+        std::snprintf(why, sizeof why,
+                      "GLM expert helper link: the helper program does not answer the link's layout stamp %.16llx - it answers "
+                      "%.16llx: built from another tree - rebuild maya-glm-helper from this tree (%s)",
+                      (unsigned long long) hlink::kLayoutStamp, (unsigned long long) ctl_->stamp_ans, exe);
+        err = why;
         close();
         return false;
     }
     std::fprintf(stderr, "glm helper link: ready (pid %d)\n", child_);
     std::fflush(stderr);
     // A DISCRETE helper GPU (a Radeon card beside the lead, not an APU's graphics): it cannot read the shared RAM tier
-    // in place, it keeps its experts in its own VRAM (kReserve answers how much) and the lead keeps its RAM copies as
-    // its own - the in-process second card's ownership rules.  The prompt exchange needs the in-place reads: off.
+    // in place, it keeps its experts in its own VRAM (kReserve answers how much) - the in-process second card's
+    // ownership rules.  A prompt takes such an expert as MAYA_GLM_HELPER_PROMPT says (glm_helper_link.hpp): by default
+    // it stages the expert into the lead's GPU as before, and the prompt exchange is off; "helper" keeps it, the
+    // helper computing its own experts' rows from its VRAM (each by key: kCapOwn).
+    const hlink::Prompt mode = hlink::prompt();
+    if (hlink::staged_on() && mode != hlink::Prompt::Helper) {
+        err = "GLM expert helper link: MAYA_GLM_HELPER_STAGED=1 is for MAYA_GLM_HELPER_PROMPT=helper";
+        close();
+        return false;
+    }
     if (ctl_->d == 0) {
         integrated_ = false;
-        if (pf_ != nullptr) std::fprintf(stderr, "glm helper link: a discrete helper GPU - its experts go to its VRAM, prompts "
-                                                 "stream as before\n");
-        close_link_prompt();
-    } else if (pf_cap_ > 0) {
-        std::fprintf(stderr, "glm helper link: prompt exchange %.2f GB (chunks up to %d tokens): the helper computes "
-                             "its own experts' prompt rows\n", pf_bytes_ / 1073741824.0, pf_cap_);
+        if (mode != hlink::Prompt::Ram && !(ctl_->caps & hlink::kCapOwn)) {
+            err = std::string("GLM expert helper link: MAYA_GLM_HELPER_PROMPT=") + hlink::prompt_name(mode) +
+                 " needs a helper program that takes an expert by key - rebuild maya-glm-helper from this tree (" + exe + ")";
+            close();
+            return false;
+        }
+        if (mode == hlink::Prompt::Helper) {
+            if (ctl_->c == 0) {
+                err = "GLM expert helper link: MAYA_GLM_HELPER_PROMPT=helper needs the prompt exchange (MAYA_GLM_LINK_PROMPT is 0, "
+                      "its file did not make, or the helper program could not map it)";
+                close();
+                return false;
+            }
+            std::fprintf(stderr, "glm helper link: a discrete helper GPU - its experts go to its VRAM, and a prompt's rows go "
+                                 "there for them (MAYA_GLM_HELPER_PROMPT=helper)\n");
+            if (pf_rows16() && !(ctl_->caps & hlink::kCapRows16)) {
+                err = std::string("GLM expert helper link: MAYA_GLM_LINK_PF_ROWS16=1: the helper program does not take the ") +
+                     "exchange's rows in 16-bit (one built before it, or one with EXL3 prompt products) - rebuild " +
+                     "maya-glm-helper from this tree, or unset the setting (" + exe + ")";
+                close();
+                return false;
+            }
+            if (hlink::staged_on() && !(ctl_->caps & hlink::kCapStaged)) {
+                err = std::string("GLM expert helper link: MAYA_GLM_HELPER_STAGED=1 needs a helper program with a slot for a "
+                             "prompt expert read from the tier - rebuild maya-glm-helper from this tree (") +
+                      exe + ")";
+                close();
+                return false;
+            }
+            if (hlink::staged_on() && (ctl_->caps & hlink::kCapStaged))
+                std::fprintf(stderr, "glm helper link: a prompt's RAM-tier experts are read by the helper from the tier and "
+                                     "computed there (MAYA_GLM_HELPER_STAGED=1)\n");
+        } else {
+            if (pf_ask != 0) std::fprintf(stderr, "glm helper link: a discrete helper GPU - its experts go to its VRAM, prompts "
+                                                   "stream as before\n");
+            pf_cap_ = 0;
+        }
+    } else if (mode != hlink::Prompt::Ram) {
+        std::fprintf(stderr, "glm helper link: an integrated helper - MAYA_GLM_HELPER_PROMPT=%s is not for it (the tier is "
+                             "its own memory): ignored\n", hlink::prompt_name(mode));
+    }
+    // the exchange as this GPU reads it (out is added into the FFN in place; x and the plan are copied down into it).
+    // The answer's c: 1, the helper mapped it; 0, it has none - not asked for its kind of GPU, or it could not - and
+    // prompts stream as before
+    if (ctl_->c == 0) pf_cap_ = 0;
+    if (pf_cap_ > 0) pf_ = (uint8_t*) hlink::xchg_map(pf_fd_, pf_bytes_);
+    if (pf_ == nullptr) {
+        pf_cap_ = 0;
+    } else {
+        void* dp = nullptr;
+        if (cudaHostRegister(pf_, pf_bytes_, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess &&
+            cudaHostGetDevicePointer(&dp, pf_, 0) == cudaSuccess) {
+            pf_registered_ = true;
+            pf_dev_ = (uint8_t*) dp;
+            std::fprintf(stderr, "glm helper link: prompt exchange %.2f GB (chunks up to %d tokens%s): the helper computes "
+                                 "its own experts' prompt rows\n", pf_bytes_ / 1073741824.0, pf_cap_,
+                         pf_rows16() ? ", its x and out in 16-bit rows, MAYA_GLM_LINK_PF_ROWS16=1" : "");
+        } else {
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "glm helper link: prompt exchange %.2f GB (chunks up to %d tokens%s): it did not register "
+                                 "with this GPU - its rows come over in copies (a runtime that takes no existing memory, as "
+                                 "the SYCL port's)\n", pf_bytes_ / 1073741824.0, pf_cap_,
+                         pf_rows16() ? ", its x and out in 16-bit rows, MAYA_GLM_LINK_PF_ROWS16=1" : "");
+        }
+    }
+    // (the helper has the exchange and this GPU could not map it: "helper" would read the pack where it promised the
+    // helper's own rows - the start says so instead)
+    if (!integrated_ && mode == hlink::Prompt::Helper && pf_cap_ == 0) {
+        err = "GLM expert helper link: MAYA_GLM_HELPER_PROMPT=helper needs the prompt exchange on this GPU too - its pages "
+              "did not map here";
+        close();
+        return false;
+    }
+    // (the helper program closed its own fd at kOpen; the pages of an unmapped file were never taken)
+    if (pf_ == nullptr && pf_fd_ >= 0) {
+        ::close(pf_fd_);
+        pf_fd_ = -1;
     }
     return true;
 #else
@@ -1686,6 +1866,7 @@ void GlmExpertHelper::close_link() {
     ctl_fd_ = -1;
     child_ = -1;
     link_ = false;
+    link_tier_ = false;
     integrated_ = false;
 }
 
@@ -1999,7 +2180,7 @@ void GlmExpertHelper::pf_worker_stop() {
 
 bool GlmExpertHelper::pf_post(int gu_type, int d_type, size_t down_off, float limit, bool dsa, int T, int K, int n,
                               int rows, int r0, std::string& err, int slot,
-                              const maya::kernels::exl3::ExpertLayout* xl) {
+                              const maya::kernels::exl3::ExpertLayout* xl, hlink::PfForm form) {
     if (pf_local_) {
         if (xl != nullptr) {
             err = "GLM expert helper: in-process EXL3 prompt exchange not enabled";
@@ -2046,6 +2227,15 @@ bool GlmExpertHelper::pf_post(int gu_type, int d_type, size_t down_off, float li
         err = "GLM expert helper link: no prompt exchange for this layer";
         return false;
     }
+    if (form != hlink::PfForm::Addresses && !holds_by_key()) {
+        err = "GLM expert helper link: this helper program does not take a prompt expert by key (rebuild maya-glm-helper from this tree)";
+        return false;
+    }
+    if (form == hlink::PfForm::KeysAndAddresses && !pf_staged()) {
+        err = "GLM expert helper link: this helper program does not read a prompt expert from the tier (rebuild maya-glm-helper from this tree)";
+        return false;
+    }
+    ctl_->d = (int64_t) form;   // (PfForm: keys are expert keys, not lead addresses; or keys and addresses)
     ctl_->op = xl != nullptr ? hlink::kPromptX3 : hlink::kPrompt;
     if (xl != nullptr) {   // (an EXL3 pack: the layer's blob layout with the call)
         for (int r = 0; r < 3; ++r) {
@@ -2100,9 +2290,26 @@ bool GlmExpertHelper::pf_run_local(int gu_type, int d_type, size_t down_off, flo
     return ok;
 }
 
-bool GlmExpertHelper::pf_attach(uint8_t* host, size_t bytes, int cap_tokens, std::string& err) {
-    if (!integrated_ || device_ < 0 || cap_tokens <= 0) {
-        err = "GLM expert helper: the prompt exchange needs an open integrated helper";
+const float* GlmExpertHelper::pf_out_rows(int slot, size_t bytes, cudaStream_t s) {
+    if (pf_dev_ != nullptr) return (const float*) pf_at(slot, &hlink::PfLayout::out, pf_dev_);
+    if (pf_out_bytes_ < bytes) {
+        if (pf_out_stage_ != nullptr) cudaFree(pf_out_stage_);
+        pf_out_stage_ = nullptr;
+        pf_out_bytes_ = 0;
+        if (cudaMalloc((void**) &pf_out_stage_, bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+        pf_out_bytes_ = bytes;
+    }
+    if (cudaMemcpyAsync(pf_out_stage_, pf_out(slot), bytes, cudaMemcpyHostToDevice, s) != cudaSuccess) return nullptr;
+    return (const float*) pf_out_stage_;
+}
+
+bool GlmExpertHelper::pf_attach(uint8_t* host, size_t bytes, int cap_tokens, hlink::PfRows rows, std::string& err) {
+    // (a discrete card's prompts name each expert by key and read the copy it holds in its VRAM: glm_helper_link.hpp kCapOwn)
+    if (device_ < 0 || cap_tokens <= 0) {
+        err = "GLM expert helper: the prompt exchange needs an open helper";
         return false;
     }
     DeviceScope scope(device_);
@@ -2110,8 +2317,9 @@ bool GlmExpertHelper::pf_attach(uint8_t* host, size_t bytes, int cap_tokens, std
     void* dp = hlink::device_view(host);
     if (dp == nullptr && !check(cudaHostGetDevicePointer(&dp, host, 0), "map the prompt exchange", err, device_))
         return false;
-    pf_lay_ = hlink::PfLayout((size_t) cap_tokens, (size_t) n_embd_);
-    if (hlink::pf_exchange_bytes((size_t) cap_tokens, (size_t) n_embd_) > bytes) {
+    pf_rows_ = rows;
+    pf_lay_ = hlink::PfLayout((size_t) cap_tokens, (size_t) n_embd_, rows);
+    if (hlink::pf_exchange_bytes((size_t) cap_tokens, (size_t) n_embd_, rows) > bytes) {
         err = "GLM expert helper: the prompt exchange is smaller than its layout";
         return false;
     }
@@ -2159,8 +2367,100 @@ int GlmExpertHelper::pf_mode(int gu_type, int d_type) const {
     return hlink::pf_pair_mode(pf_type_bits(gu_type), pf_type_bits(d_type));
 }
 
+// The scratch a prompt's tier experts are read into (MAYA_GLM_HELPER_STAGED, pf_run's staged): a slot a stream, each
+// as large as any expert's larger matrix - the gate/up pair at the densest product's 34 bytes to 32 weights - made at
+// kOpen, before the expert cache is sized: a card short of VRAM answers with fewer slots or without the ability, and
+// the lead stages those experts as before.
+bool GlmExpertHelper::pf_staged_alloc(std::string& err) {
+#if defined(MAYA_USE_HIP)
+    DeviceScope scope(device_);
+    if (!scope.ok) { err = scope.error(device_); return false; }
+    const size_t one = (((size_t) 2 * (size_t) n_ff_ * (size_t) n_embd_ * 34 / 32) + 255) & ~(size_t) 255;
+    for (int slots = 4; slots >= 1; slots >>= 1) {
+        if (cudaMalloc(&pf_staged_, one * (size_t) slots) == cudaSuccess) {
+            pf_staged_bytes_ = one;
+            pf_staged_slots_ = slots;
+            std::fprintf(stderr, "maya-glm-helper: a prompt's tier experts are read into %d slot%s of %.0f MB\n", slots,
+                         slots > 1 ? "s" : "", one / 1048576.0);
+            return true;
+        }
+        (void) cudaGetLastError();
+    }
+    err = "GLM expert helper: no VRAM for a prompt expert read from the tier (" + std::to_string(one >> 20) + " MiB a slot)";
+    return false;
+#else
+    (void) err;
+    return false;
+#endif
+}
+
+// A prompt's window (pf_run): its rows, and the VRAM its scratch takes - pf_run sizes the scratch by them, and the
+// helper program asks for the rows at kOpen, before the expert cache is sized, for pf_rows16_need.
+int GlmExpertHelper::pf_window_rows() const {
+    const char* wv = std::getenv("MAYA_GLM_LINK_PF_WIN");
+    const int w = wv != nullptr ? std::atoi(wv) : (pf_local_ ? 24576 : 8192);
+    return (std::max(w, 256) + 255) & ~255;
+}
+
+size_t GlmExpertHelper::pf_scratch_need(int W) const {
+#if defined(MAYA_USE_HIP)
+    namespace mmq = maya::prefill::mmq;
+    const int E = n_embd_, nff = n_ff_;
+    const auto al = [](size_t b) { return (b + 255) & ~(size_t) 255; };
+    return al(mmq::q8_bytes(W, E)) + al((size_t) W * 2 * nff * sizeof(float)) + al(mmq::q8_bytes(W, nff)) +
+           al((size_t) W * E * sizeof(float)) + al(((size_t) W + mmq::IDS_PAD) * sizeof(int32_t)) +
+           (pf_rows16() ? al((size_t) W * E * sizeof(float)) : 0);
+#else
+    (void) W;
+    return 0;
+#endif
+}
+
+// With 16-bit rows the prompt path takes more VRAM than with 32: the window's x widened to floats in the scratch, and
+// the sum's float buffer - both at the first prompt call, after the expert cache has taken the VRAM it found free.
+// On an MI50 whose cache was 31 GiB they found no room, and the first prompt failed for its memory.  The helper program
+// asks this at kOpen, and the cache's headroom grows by it (set_prompt_hold): the cache gives up the difference.
+size_t GlmExpertHelper::pf_rows16_need() const {
+    if (!pf_rows16()) return 0;
+    const auto al = [](size_t b) { return (b + 255) & ~(size_t) 255; };
+    return al((size_t) pf_window_rows() * (size_t) n_embd_ * sizeof(float)) +
+           (size_t) std::max(pf_cap_, 1) * (size_t) n_embd_ * sizeof(float);
+}
+
+namespace {
+// MAYA_GLM_PF_PROF (measure only, 2): a stamp is the card's clock, read by a kernel on a call's stream after each of
+// its stages and printed for a call held a second or more - the stage a held call is held in
+constexpr int kPfStamps = 4 + 8 * 5;
+
+double pf_steady_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// a moment of the steady clock (milliseconds) as HH:MM:SS.mmm in UTC
+void pf_utc_ms(double steady_ms, char* out, size_t n) {
+    const auto when = std::chrono::system_clock::now() + std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                                             std::chrono::duration<double, std::milli>(steady_ms - pf_steady_ms()));
+    const std::time_t ws = std::chrono::system_clock::to_time_t(when);
+    std::tm tm;
+    gmtime_r(&ws, &tm);
+    char hms[12];
+    std::strftime(hms, sizeof hms, "%H:%M:%S", &tm);
+    std::snprintf(out, n, "%s.%03lld", hms,
+                  (long long) (std::chrono::duration_cast<std::chrono::milliseconds>(when.time_since_epoch()).count() % 1000));
+}
+
+int pf_prof_level() {
+    static const int v = [] {
+        const char* e = std::getenv("MAYA_GLM_PF_PROF");
+        return e == nullptr ? 0 : std::atoi(e);
+    }();
+    return v;
+}
+}  // namespace
+
 bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float limit, bool dsa, int T, int K, int n,
-                             int rows, int r0, const uint8_t* const* blobs, std::string& err, int slot) {
+                             int rows, int r0, const uint8_t* const* blobs, std::string& err, int slot,
+                             const uint8_t* const* staged) {
 #if defined(MAYA_USE_HIP)
     namespace mmq = maya::prefill::mmq;
     namespace gb = maya::kernels::glmb;
@@ -2180,12 +2480,8 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
     const auto al = [](size_t b) { return (b + 255) & ~(size_t) 255; };
     // the scratch for a window of W rows (MAYA_GLM_LINK_PF_WIN, default 8192): q8 x, gate/up, q8 h, the rows' out
     if (pf_win_ == 0) {
-        const char* wv = std::getenv("MAYA_GLM_LINK_PF_WIN");
-        int W = wv != nullptr ? std::atoi(wv) : (pf_local_ ? 24576 : 8192);
-        W = (std::max(W, 256) + 255) & ~255;
-        const size_t need = al(mmq::q8_bytes(W, E)) + al((size_t) W * 2 * nff * sizeof(float)) +
-                            al(mmq::q8_bytes(W, nff)) + al((size_t) W * E * sizeof(float)) +
-                            al(((size_t) W + mmq::IDS_PAD) * sizeof(int32_t));
+        const int W = pf_window_rows();
+        const size_t need = pf_scratch_need(W);
         if (!check(cudaMalloc(&pf_scratch_, need), "prompt scratch", err, device_)) return false;
         pf_scratch_bytes_ = need;
         void* bh = nullptr;
@@ -2210,9 +2506,15 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
     void* Hq = p;                 p += al(mmq::q8_bytes(W, nff));
     float* OUTP = (float*) p;     p += al((size_t) W * E * sizeof(float));
     const int32_t* iota = (const int32_t*) p;
-    // each expert's blob as this GPU reads it (the registered shared tier, in place)
+    // each expert's blob as this GPU reads it: a discrete card's - the copy it holds in its VRAM, named by key; an
+    // APU's - the registered shared tier, in place
     std::vector<const uint8_t*> dev_of((size_t) n, nullptr);
-    for (int j = 0; j < n; ++j)
+    for (int j = 0; j < n; ++j) {
+        if (blobs[j] == nullptr) continue;
+        if (!integrated_) {
+            dev_of[(size_t) j] = blobs[j];
+            continue;
+        }
         for (const auto& r : regions_) {
             const uintptr_t off = (uintptr_t) blobs[j] - (uintptr_t) r.host;
             if (blobs[j] != nullptr && (uintptr_t) blobs[j] >= (uintptr_t) r.host && off < r.bytes) {
@@ -2220,18 +2522,62 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
                 break;
             }
         }
+    }
     const int32_t* cnts = pf_cnts(slot);
     const float* x_d = (const float*) pf_at(slot, &hlink::PfLayout::x, pf_dev_);
     float* out_d = (float*) pf_at(slot, &hlink::PfLayout::out, pf_dev_);
     const int32_t* pos_d = (const int32_t*) pf_at(slot, &hlink::PfLayout::pos, pf_dev_);
     const float* rw_d = (const float*) pf_at(slot, &hlink::PfLayout::rw, pf_dev_);
     const int32_t* rtok_d = (const int32_t*) pf_at(slot, &hlink::PfLayout::rtok, pf_dev_);
+    static unsigned long long* pf_st = nullptr;
+    static unsigned long long pf_st_h[kPfStamps];
+    static double pf_tick_ms = 0.0, pf_tick0_ms = 0.0;   // (a card's clock: its milliseconds, and the host's clock at its zero)
+    if (pf_prof_level() >= 2 && pf_st == nullptr) {
+        void* p = nullptr;
+        if (cudaMalloc(&p, sizeof pf_st_h) == cudaSuccess) pf_st = (unsigned long long*) p;
+        unsigned long long h[3] = {};
+        if (pf_st != nullptr) {
+            glmpf::pf_stamp(pf_st, 0, stream_);   // (the kernel's first launch pays its load: not timed)
+            if (cudaStreamSynchronize(stream_) == cudaSuccess) {
+                const double t0 = pf_steady_ms();
+                glmpf::pf_stamp(pf_st, 1, stream_);
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                glmpf::pf_stamp(pf_st, 2, stream_);
+                if (cudaStreamSynchronize(stream_) == cudaSuccess &&
+                    cudaMemcpy(h, pf_st, sizeof h, cudaMemcpyDeviceToHost) == cudaSuccess && h[2] > h[1]) {
+                    pf_tick_ms = (pf_steady_ms() - t0) / (double) (h[2] - h[1]);
+                    pf_tick0_ms = t0 - (double) h[1] * pf_tick_ms;
+                }
+            }
+        }
+    }
+    const auto pf_stamp = [&](int i) {
+        if (pf_tick_ms > 0.0) glmpf::pf_stamp(pf_st, i, stream_);
+    };
+    pf_stamp(0);
+    float* x32 = nullptr;
+    if (pf_rows16()) {   // (the products read x by token: the chunk's 16-bit rows widened once, on the call's stream)
+        const int64_t nv = (int64_t) T * E;
+        x32 = (float*) (pf_scratch_ + pf_scratch_bytes_ - al((size_t) W * E * sizeof(float)));
+        gb::f16_to_f32(x_d, x32, nv, stream_);
+    }
+    pf_stamp(1);
     int64_t sum = 0;
+    // a prompt expert the call names by its tier address (PfForm::KeysAndAddresses): its bytes are this process's
+    // mapping of the lead's tier, read into a scratch slot on the stream that runs each of its products
+    int n_staged = 0;
     for (int j = 0; j < n; ++j) {
-        if (cnts[j] < 0 || dev_of[(size_t) j] == nullptr) {
-            err = "GLM expert helper: a prompt expert outside the shared RAM tier";
+        const bool by_addr = staged != nullptr && staged[(size_t) j] != nullptr;
+        if (cnts[j] < 0 || (dev_of[(size_t) j] == nullptr && !by_addr)) {
+            err = integrated_ ? "GLM expert helper: a prompt expert outside the shared RAM tier"
+                              : "GLM expert helper: a prompt expert it does not hold";
             return false;
         }
+        if (by_addr && dev_of[(size_t) j] != nullptr) {
+            err = "GLM expert helper: a prompt expert named by key and by address";
+            return false;
+        }
+        n_staged += by_addr;
         sum += cnts[j];
     }
     if (sum != rows) {
@@ -2241,10 +2587,43 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
     const int errs0 = mmq::launch_errors();
     auto& mq = *(mmq::Context*) pf_mq_;
     cudaStream_t s = stream_;
-    // MAYA_GLM_PF_PROF=1 (measure only): this call's host enqueue time against its wait, and the experts by rows
-    static const bool pf_prof = std::getenv("MAYA_GLM_PF_PROF") != nullptr && std::atoi(std::getenv("MAYA_GLM_PF_PROF")) != 0;
+    // MAYA_GLM_PF_STREAMS (default 1, at most 4): a window's products round-robin over that many streams.  A product
+    // of 9 rows or more is 32 blocks, and one stream runs a window's one after another while the card's other compute
+    // units wait; each writes its own rows of GU or of the sum, so their order among themselves is free.
+    struct Sides { int device = -1; bool ok = false; cudaStream_t s[3] = {}; cudaEvent_t go = nullptr, done[3] = {}; };
+    static Sides sides;
+    static const int pf_streams = [] {
+        const char* v = std::getenv("MAYA_GLM_PF_STREAMS");
+        return v == nullptr ? 1 : std::max(1, std::min(4, std::atoi(v)));
+    }();
+    if (pf_streams > 1 && !sides.ok && sides.device != device_) {
+        sides.device = device_;
+        sides.ok = cudaEventCreate(&sides.go) == cudaSuccess;
+        for (int i = 0; i < pf_streams - 1 && sides.ok; ++i)
+            sides.ok = cudaStreamCreateWithFlags(&sides.s[i], cudaStreamNonBlocking) == cudaSuccess &&
+                       cudaEventCreate(&sides.done[i]) == cudaSuccess;
+        if (!sides.ok)   // (the call runs on the one stream as before)
+            std::fprintf(stderr, "GLM expert helper: the side streams were not made (%s): one stream\n",
+                         cudaGetErrorString(cudaGetLastError()));
+    }
+    const int ns = std::min(sides.ok ? pf_streams : 1, n_staged > 0 ? std::max(1, pf_staged_slots_) : 4);
+    cudaStream_t st[4] = {s, s, s, s};   // (the main stream first)
+    for (int i = 1; i < ns; ++i) st[i] = sides.s[i - 1];
+    const auto fan_out = [&] {   // the main stream's quantize, made for the other streams before their products
+        if (ns == 1) return;
+        cudaEventRecord(sides.go, s);
+        for (int i = 1; i < ns; ++i) cudaStreamWaitEvent(st[i], sides.go, 0);
+    };
+    const auto fan_in = [&] {   // (and their products' ends, waited for by it before the SwiGLU or its synchronize)
+        if (ns == 1) return;
+        for (int i = 1; i < ns; ++i) cudaEventRecord(sides.done[i - 1], st[i]);
+        for (int i = 1; i < ns; ++i) cudaStreamWaitEvent(s, sides.done[i - 1], 0);
+    };
+    // MAYA_GLM_PF_PROF (measure only): 1 prints a block's sums every 64 calls; 2 prints a line a call as well
+    static const int pf_prof = pf_prof_level();
     static double pp_enq = 0.0, pp_wait = 0.0;
-    static long long pp_calls = 0, pp_hn[8] = {0}, pp_hr[8] = {0};
+    static long long pp_calls = 0, pp_hn[8] = {0}, pp_hr[8] = {0}, pp_tier_copies = 0, pp_tier_bytes = 0;
+    long long tier_copies = 0, tier_bytes = 0;
     const auto pp_t0 = std::chrono::steady_clock::now();
     if (pf_prof)
         for (int q = 0; q < n; ++q) {
@@ -2254,7 +2633,7 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
             pp_hr[k] += c;
         }
     float* out_acc = out_d;
-    if (pf_local_) {
+    if (pf_local_ || pf_rows16()) {
         const int cap = std::max(pf_cap_ / 2, T);
         if (pf_out_vram_ == nullptr || pf_out_vram_T_ < cap) {
             if (pf_out_vram_ != nullptr) {
@@ -2270,8 +2649,13 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
         out_acc = pf_out_vram_;
     }
     cudaMemsetAsync(out_acc, 0, (size_t) T * E * sizeof(float), s);
+    pf_stamp(2);
     const size_t gu_bytes = mmq::matrix_bytes(gu_type, 2 * (int64_t) nff, E);
     const size_t dn_bytes = mmq::matrix_bytes(d_type, E, nff);
+    if (n_staged > 0 && (pf_staged_ == nullptr || gu_bytes > pf_staged_bytes_ || dn_bytes > pf_staged_bytes_)) {
+        err = "GLM expert helper: no slot holds a prompt expert read from the tier";
+        return false;
+    }
     const int NB = hlink::kPfMaxExperts + 8192;   // (the bounds table's pieces between two waits)
     struct Piece { int j, lo, hi, b; };
     // THE FUSED EXPERT KERNEL (the Radeons it is built for, the expert shapes and types it covers - pf_mode): a
@@ -2281,6 +2665,23 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
     // gate/up (a type the fused kernel does not decode), its H rounded for the fused down.
     // MAYA_GLM_LINK_PF_FUSED=0: MMQ as before.
     const bool fused = fmode > 0 && n > 0 && rows > 0;
+    if (fused && n_staged > 0) {   // (the fused kernel reads an expert in place through its offsets)
+        err = "GLM expert helper: prompt experts read from the tier go through MMQ (MAYA_GLM_LINK_PF_FUSED=0)";
+        return false;
+    }
+#if defined(MAYA_USE_HIP) && defined(MAYA_HIP_PREFILL_DOT)
+    // THE DOT PRODUCT OF THE MI50 HELPERS (MAYA_GLM_PF_DOT; IQ2_S, IQ3_S and IQ3_XXS): a window's experts in one launch a
+    // product, its tile list in the kernel's parameters, against MMQ's launches of 9 to 32 blocks an expert.  A window with
+    // an expert read from the tier keeps MMQ's launches, and so does a window the product refuses.
+    namespace gcn = maya::prefill::gcn;
+    const bool dot = !fused && gcn::supported(gu_type) && gcn::supported(d_type);
+    const auto held = [&](const std::vector<Piece>& ps) {   // no expert of the window is read from the tier
+        for (const auto& pc : ps)
+            if (staged != nullptr && staged[(size_t) pc.j] != nullptr) return false;
+        return true;
+    };
+    std::vector<gcn::Expert> dot_ex;
+#endif
 #if defined(MAYA_HIP_PREFILL_FUSED)
     namespace rf = maya::prefill::rdna4;
     namespace rf16 = maya::prefill::rdna_f16;
@@ -2328,14 +2729,14 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
         for (int q = 1; q < n; ++q) wb = std::min(wb, dev_of[(size_t) q]);
         if (fmode == 1) {
             if (use_f16_moe) {
-                if (pf_local_)
+                if (pf_local_ || pf_rows16())
                     cudaMemcpyAsync(Xa, x_d, (size_t) T * (size_t) E * sizeof(uint16_t), cudaMemcpyDeviceToDevice, s);
                 else
                     gb::f32_to_f16(x_d, (uint16_t*) Xa, (int64_t) T * E, s);
             } else if (pf_x_quant()) {
                 cudaMemcpyAsync(Xa, x_d, rf::act_bytes(T, E), cudaMemcpyDeviceToDevice, s);
             } else {
-                rf::quantize(x_d, T, E, Xa, s);
+                rf::quantize(x32 != nullptr ? x32 : x_d, T, E, Xa, s);
             }
         }
     }
@@ -2367,10 +2768,13 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
     };
 #endif
     (void) fused;
+    uint8_t* tier_slot[4] = {};   // (a stream's slot: an expert's matrix, read from the tier right before its product)
+    for (int i = 0; i < ns; ++i) tier_slot[i] = (uint8_t*) pf_staged_ + (size_t) i * pf_staged_bytes_;
     std::vector<Piece> ps;
-    int bp = 0, j = 0, jr = 0;
+    int bp = 0, j = 0, jr = 0, pf_w = 0;
     for (int a = 0; a < rows;) {
         const int b = std::min(rows, a + W), nr = b - a;
+        const int pf_sb = 4 + 5 * std::min(pf_w++, 7);
         ps.clear();
         for (int at = a; at < b;) {
             const int take = std::min(cnts[j] - jr, b - at);
@@ -2387,6 +2791,7 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
         if (fused && fmode == 1) {
             fused_run(ps, a, true);
             gb::moe_combine_add(OUTP, r0 + a, r0 + a, r0 + b, pos_d, rw_d, T, K, E, out_acc, s);
+            pf_stamp(pf_sb + 4);
             a = b;
             if (bp + n + 2 > NB) {   // (the tables are reused from their start)
                 if (!check(cudaStreamSynchronize(s), "prompt window", err, device_)) return false;
@@ -2396,25 +2801,48 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
             continue;
         }
 #endif
-        mmq::quantize(x_d, rtok_d + a, Xq, gu_type, E, E, nr, s);
+        mmq::quantize(x32 != nullptr ? x32 : x_d, rtok_d + a, Xq, gu_type, E, E, nr, s);
         glmpf::mmq_clamp(dsa, Xq, nr, E, gu_type, s);
-        for (const auto& pc : ps) {
-            mmq::Product P;
-            P.w = dev_of[(size_t) pc.j];
-            P.type = gu_type;
-            P.w_rows = 2 * (int64_t) nff;
-            P.w_cols = E;
-            P.expert_bytes = gu_bytes;
-            P.n = 1;
-            P.xq = Xq;
-            P.bounds = pf_bnd_d_ + 2 * pc.b;
-            P.ids = iota;
-            P.total_rows = nr;
-            P.max_rows = pc.hi - pc.lo;
-            P.dst = GU;
-            P.ld_dst = 2 * (int64_t) nff;
-            mq.run(P, s);
+        pf_stamp(pf_sb);
+        bool done = false;
+#if defined(MAYA_USE_HIP) && defined(MAYA_HIP_PREFILL_DOT)
+        if (dot && held(ps)) {
+            dot_ex.clear();
+            for (const auto& pc : ps) dot_ex.push_back({dev_of[(size_t) pc.j], pc.lo, pc.hi});
+            done = gcn::product(gu_type, dot_ex.data(), (int) dot_ex.size(), Xq, nr, 2 * (int64_t) nff, E, GU, 2 * (int64_t) nff, s);
         }
+#endif
+        if (!done) {
+            int pi = 0;
+            fan_out();
+            for (const auto& pc : ps) {
+                const int si = pi % ns;
+                const uint8_t* tier = staged != nullptr ? staged[(size_t) pc.j] : nullptr;
+                if (tier != nullptr) {
+                    cudaMemcpyAsync(tier_slot[si], tier, gu_bytes, cudaMemcpyHostToDevice, st[si]);
+                    ++tier_copies;
+                    tier_bytes += (long long) gu_bytes;
+                }
+                mmq::Product P;
+                P.w = tier != nullptr ? tier_slot[si] : dev_of[(size_t) pc.j];
+                P.type = gu_type;
+                P.w_rows = 2 * (int64_t) nff;
+                P.w_cols = E;
+                P.expert_bytes = gu_bytes;
+                P.n = 1;
+                P.xq = Xq;
+                P.bounds = pf_bnd_d_ + 2 * pc.b;
+                P.ids = iota;
+                P.total_rows = nr;
+                P.max_rows = pc.hi - pc.lo;
+                P.dst = GU;
+                P.ld_dst = 2 * (int64_t) nff;
+                mq.run(P, st[si]);
+                ++pi;
+            }
+            fan_in();
+        }
+        pf_stamp(pf_sb + 1);
         gb::swiglu_rows(GU, GU, nr, nff, limit, s, 2 * nff);
 #if defined(MAYA_HIP_PREFILL_FUSED)
         if (fused) {   // (mode 2: H rounded as the fused gate/up writes it, the down in one launch)
@@ -2424,25 +2852,49 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
 #endif
         if (!fused) mmq::quantize(GU, nullptr, Hq, d_type, nff, 2 * (int64_t) nff, nr, s);
         if (!fused) glmpf::mmq_clamp(dsa, Hq, nr, nff, d_type, s);
-        for (const auto& pc : ps) {
-            if (fused) break;
-            mmq::Product D;
-            D.w = dev_of[(size_t) pc.j] + down_off;
-            D.type = d_type;
-            D.w_rows = E;
-            D.w_cols = nff;
-            D.expert_bytes = dn_bytes;
-            D.n = 1;
-            D.xq = Hq;
-            D.bounds = pf_bnd_d_ + 2 * pc.b;
-            D.ids = iota;
-            D.total_rows = nr;
-            D.max_rows = pc.hi - pc.lo;
-            D.dst = OUTP;
-            D.ld_dst = E;
-            mq.run(D, s);
+        pf_stamp(pf_sb + 2);
+        done = false;
+#if defined(MAYA_USE_HIP) && defined(MAYA_HIP_PREFILL_DOT)
+        if (dot && held(ps)) {
+            dot_ex.clear();
+            for (const auto& pc : ps) dot_ex.push_back({dev_of[(size_t) pc.j] + down_off, pc.lo, pc.hi});
+            done = gcn::product(d_type, dot_ex.data(), (int) dot_ex.size(), Hq, nr, E, nff, OUTP, E, s);
         }
+#endif
+        if (!done) {
+            int pi = 0;
+            fan_out();
+            for (const auto& pc : ps) {
+                if (fused) break;
+                const int si = pi % ns;
+                const uint8_t* tier = staged != nullptr ? staged[(size_t) pc.j] : nullptr;
+                if (tier != nullptr) {
+                    cudaMemcpyAsync(tier_slot[si], tier + down_off, dn_bytes, cudaMemcpyHostToDevice, st[si]);
+                    ++tier_copies;
+                    tier_bytes += (long long) dn_bytes;
+                }
+                mmq::Product D;
+                D.w = (tier != nullptr ? tier_slot[si] : dev_of[(size_t) pc.j]) + down_off;
+                D.type = d_type;
+                D.w_rows = E;
+                D.w_cols = nff;
+                D.expert_bytes = dn_bytes;
+                D.n = 1;
+                D.xq = Hq;
+                D.bounds = pf_bnd_d_ + 2 * pc.b;
+                D.ids = iota;
+                D.total_rows = nr;
+                D.max_rows = pc.hi - pc.lo;
+                D.dst = OUTP;
+                D.ld_dst = E;
+                mq.run(D, st[si]);
+                ++pi;
+            }
+            fan_in();
+        }
+        pf_stamp(pf_sb + 3);
         gb::moe_combine_add(OUTP, r0 + a, r0 + a, r0 + b, pos_d, rw_d, T, K, E, out_acc, s);
+        pf_stamp(pf_sb + 4);
         a = b;
         if (2 * (bp + n + 2) > 2 * (hlink::kPfMaxExperts + 8192)) {   // (the bounds table is reused from its start)
             if (!check(cudaStreamSynchronize(s), "prompt window", err, device_)) return false;
@@ -2452,24 +2904,67 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
 #endif
         }
     }
-    if (pf_local_) {
+    if (pf_local_ || pf_rows16()) {
         if (pf_out_fp16())
             gb::f32_to_f16(out_acc, (uint16_t*) out_d, (int64_t) T * E, s);
         else
             cudaMemcpyAsync(out_d, out_acc, (size_t) T * E * sizeof(float), cudaMemcpyDeviceToDevice, s);
     }
+    pf_stamp(3);
     const auto pp_t1 = std::chrono::steady_clock::now();
     if (!check(cudaStreamSynchronize(s), "prompt layer", err, device_)) return false;
     if (pf_prof) {
-        pp_enq += std::chrono::duration<double, std::milli>(pp_t1 - pp_t0).count();
-        pp_wait += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pp_t1).count();
+        const double enq_ms = std::chrono::duration<double, std::milli>(pp_t1 - pp_t0).count();
+        const double wait_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pp_t1).count();
+        const double call_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pp_t0).count();
+        pp_enq += enq_ms;
+        pp_wait += wait_ms;
+        pp_tier_copies += tier_copies;
+        pp_tier_bytes += tier_bytes;
+        // (a prompt's big calls, and every call held for a second or more: its own line, what it was given and its times)
+        if (pf_prof >= 2 || T >= 4096 || wait_ms >= 1000.0) {
+            const auto wn = std::chrono::system_clock::now();
+            const std::time_t ws = std::chrono::system_clock::to_time_t(wn);
+            std::tm tm;
+            gmtime_r(&ws, &tm);
+            char at[16];
+            std::strftime(at, sizeof at, "%H:%M:%S", &tm);
+            std::fprintf(stderr,
+                         "maya-glm-helper pf prof call %s.%03d (UTC): T %d, %d experts (%d from the tier: %lld copies, %.2f GB), "
+                         "%d rows, the call %.0f ms (its enqueue %.1f, the wait for its last stream %.0f)\n",
+                         at, (int) (std::chrono::duration_cast<std::chrono::milliseconds>(wn.time_since_epoch()).count() % 1000),
+                         T, n, n_staged, tier_copies, (double) tier_bytes / 1e9, rows, call_ms, enq_ms, wait_ms);
+        }
+        // (a call held a second or more: the card's clock after each of its stages, and when its first kernel ran)
+        if (pf_st != nullptr && pf_tick_ms > 0.0 && call_ms >= 1000.0 &&
+            cudaMemcpy(pf_st_h, pf_st, sizeof pf_st_h, cudaMemcpyDeviceToHost) == cudaSuccess) {
+            const unsigned long long first = pf_st_h[0], last = pf_st_h[3];
+            const unsigned long long nw = (unsigned long long) std::max(0, std::min(pf_w, 8));
+            const auto ms = [&](unsigned long long a, unsigned long long b) { return (double) (b - a) * pf_tick_ms; };
+            char at0[16];
+            pf_utc_ms(pf_tick0_ms + (double) first * pf_tick_ms, at0, sizeof at0);
+            std::fprintf(stderr, "maya-glm-helper pf prof stamps %s (UTC): the widen %.0f", at0, ms(first, pf_st_h[1]));
+            unsigned long long at = pf_st_h[2];
+            for (unsigned long long k = 0; k < nw; ++k) {
+                const unsigned long long* w = pf_st_h + 4 + 5 * k;
+                std::fprintf(stderr, " | window %llu: its x %.0f, gate/up %.0f, its h %.0f, down %.0f, combine %.0f", k + 1,
+                             ms(at, w[0]), ms(w[0], w[1]), ms(w[1], w[2]), ms(w[2], w[3]), ms(w[3], w[4]));
+                at = w[4];
+            }
+            std::fprintf(stderr, " | the out %.0f ms (the stamps' span %.0f of the call's %.0f; its enqueue %.0f)\n", ms(at, last),
+                         ms(first, last), call_ms, enq_ms);
+        }
         if (++pp_calls % 64 == 0) {
-            std::fprintf(stderr, "maya-glm-helper pf prof: %lld calls (T %d), enqueue %.0f ms, wait %.0f ms | experts/rows by "
+            std::fprintf(stderr, "maya-glm-helper pf prof: %lld calls (T %d), enqueue %.0f ms, wait %.0f ms, from the tier "
+                                 "%lld copies %.2f GB | experts/rows by "
                                  "rows 0: %lld | 1-4: %lld/%lld | 5-8: %lld/%lld | 9-16: %lld/%lld | 17-32: %lld/%lld | "
-                                 "33-64: %lld/%lld | 65-128: %lld/%lld | more: %lld/%lld\n", pp_calls, T, pp_enq, pp_wait,
-                         pp_hn[0], pp_hn[1], pp_hr[1], pp_hn[2], pp_hr[2], pp_hn[3], pp_hr[3], pp_hn[4], pp_hr[4],
-                         pp_hn[5], pp_hr[5], pp_hn[6], pp_hr[6], pp_hn[7], pp_hr[7]);
+                                 "33-64: %lld/%lld | 65-128: %lld/%lld | more: %lld/%lld\n",
+                         pp_calls, T, pp_enq, pp_wait, pp_tier_copies, (double) pp_tier_bytes / 1e9, pp_hn[0], pp_hn[1],
+                         pp_hr[1], pp_hn[2], pp_hr[2], pp_hn[3], pp_hr[3], pp_hn[4], pp_hr[4], pp_hn[5], pp_hr[5],
+                         pp_hn[6], pp_hr[6], pp_hn[7], pp_hr[7]);
             pp_enq = pp_wait = 0.0;
+            pp_tier_copies = pp_tier_bytes = 0;
             for (int q = 0; q < 8; ++q) pp_hn[q] = pp_hr[q] = 0;
         }
     }
@@ -2480,7 +2975,7 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
     return true;
 #else
     (void) gu_type; (void) d_type; (void) down_off; (void) limit; (void) dsa; (void) T; (void) K; (void) n;
-    (void) rows; (void) r0; (void) blobs; (void) slot;
+    (void) rows; (void) r0; (void) blobs; (void) slot; (void) staged;
     err = "GLM expert helper: prompt products need the helper program of a HIP build";
     return false;
 #endif
@@ -2494,6 +2989,11 @@ bool GlmExpertHelper::pf_run_x3(const maya::kernels::exl3::ExpertLayout& lay, fl
 #if defined(MAYA_USE_HIP)
     namespace gb = maya::kernels::glmb;
     namespace x3 = maya::kernels::exl3;
+    if (pf_rows16()) {
+        err = "GLM expert helper: the 16-bit exchange's rows are for MMQ's and the dot product's prompt products, not an "
+              "EXL3 layer's";
+        return false;
+    }
     if (pf_ == nullptr || T <= 0 || slot < 0 || slot > 2 || T > (slot > 0 ? pf_slot_cap() : pf_cap_) || K <= 0 || K > hlink::kPfMaxK || n < 0 || n > hlink::kPfMaxExperts ||
         rows < 0 || rows > T * K || r0 < 0) {
         err = "GLM expert helper: invalid prompt call";

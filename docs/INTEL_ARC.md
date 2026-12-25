@@ -3,7 +3,7 @@
 > **Looking for Maya's built-in Intel Arc support?** Run `START-MAYA.bat --backend intel` on Windows or
 > `./maya.sh --backend intel` on Linux through WSL2 (setup picks `--backend intel` automatically on a PC with a
 > discrete Arc A/B-series card and no NVIDIA or supported AMD GPU). Built-in Intel Arc support currently covers
-> **Qwen4-35B-A3B**, **Inkling 2 Mini**, and (experimental) **GLM-5.3-Flash · Maya-XS**, **Hy4-Flash · Maya-XS** and
+> **Qwen4-35B-A3B**, **Inkling 2 Mini**, and (experimental) **GLM-5.3-Flash · Maya-XS, Maya-M and Maya-L**, **Hy4-Flash · Maya-XS** and
 > **DeepSeek V4.1 · Maya-XS / Maya-S**. Integrated Intel graphics are not supported. Qwen4-35B-A3B,
 > NemoChonk Nano and GLM-5.3-Flash · Maya-XS split across several discrete Arc cards (the setup picks every usable
 > card; `--gpu` / `--gpus` choose): the layers run on one card each, activations passing between them through

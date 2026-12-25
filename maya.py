@@ -1935,10 +1935,11 @@ def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False, ds4: boo
             **({"rocm_bin": str(bindir)} if WIN else {})}
 
 
-# GLM-5.3-Flash on the Intel backend (experimental): one quant, the one run on an Arc card - text only, one
-# conversation, no drafting.  The engine never refuses to start there for memory: what does not fit in VRAM and RAM
-# is read from the drive (its own tiers), so the setup checks the disk only.
-INTEL_GLM_QUANT = "Maya-XS-IQ1_S"                  # (a MODELS key)
+# GLM-5.3-Flash on the Intel backend (experimental): Maya-XS, the quant run on an Arc card, and Maya-M and Maya-L -
+# text only, one conversation, no drafting.  The engine never refuses to start there for memory: what does not fit in
+# VRAM and RAM is read from the drive (its own tiers), so the setup checks the disk only.
+INTEL_GLM_QUANT = "Maya-XS-IQ1_S"                  # (a MODELS key; the first of INTEL_GLM_QUANTS)
+INTEL_GLM_QUANTS = (INTEL_GLM_QUANT, "Maya-M", "Maya-L")   # (MODELS keys: what the Intel setup runs of GLM)
 INTEL_GLM_SHOWN = Q.shown("glm", INTEL_GLM_QUANT)
 INTEL_GLM_ID = Q.setup_id("glm", INTEL_GLM_QUANT)   # (what --model takes)
 INTEL_GLM_ENV = {"MAYA_GLM_NO_MTP": "1", "MAYA_GLM_NO_SPEC": "1",          # (no drafting on Intel yet)
@@ -1970,13 +1971,17 @@ def apply_intel_linux_sycl_env(env: dict, cfg: dict | None = None, backend: str 
 INTEL_GLM_DISK_SPARE_GB = 60                       # (kept free beside a download's files)
 INTEL_GLM_HELD = "maya (Intel): the model is held:"   # (the engine's start line: GiB in VRAM / in RAM / read from the drive)
 INTEL_GLM_QUESTION = "What is 2 + 2? Answer with the number only."   # (a setup's first start asks it once)
-INTEL_MODELS_ONLY = (f"Maya's Intel backend runs {IK2_SHOWN}, {QWEN4_SHOWN}, and {INTEL_GLM_SHOWN}, "
+INTEL_GLM_TIERS = [Q.shown("glm", q).split(" · ")[-1] for q in INTEL_GLM_QUANTS]   # ("Maya-XS", "Maya-M", "Maya-L")
+INTEL_MODELS_ONLY = (f"Maya's Intel backend runs {IK2_SHOWN}, {QWEN4_SHOWN}, and GLM-5.3-Flash "
+                     f"{', '.join(INTEL_GLM_TIERS[:-1])} and {INTEL_GLM_TIERS[-1]}, "
                      f"{Q.shown('hy4', 'maya-xs')} and {Q.SHOWN['deepseek']} Maya-XS / Maya-S as experiments, only for "
                      f"now (a discrete Arc card; {QWEN4_SHOWN}, {NEMOCHONK_SHOWN}, {INTEL_GLM_SHOWN} and "
                      f"{Q.SHOWN['deepseek']} 1214 Maya-XS / Maya-S also across several): set it up "
                      f"with --model {IK2_MODEL_NAME}, --model "
-                     f"{Q4S.setup_id(Q4S.DEFAULT_QUANT)}, --model {INTEL_GLM_ID}, --model {Q.setup_id('hy4', 'maya-xs')}, "
-                     f"--model {Q.setup_id('deepseek', '1214-maya-xs')} or --model {Q.setup_id('deepseek', '1214-maya-s')}")
+                     f"{Q4S.setup_id(Q4S.DEFAULT_QUANT)}, --model "
+                     f"{', --model '.join(Q.setup_id('glm', q) for q in INTEL_GLM_QUANTS)}, "
+                     f"--model {Q.setup_id('hy4', 'maya-xs')}, --model {Q.setup_id('deepseek', '1214-maya-xs')} or "
+                     f"--model {Q.setup_id('deepseek', '1214-maya-s')}")
 # DeepSeek-V4.1-Flash on Intel (maya-ds4's SYCL build): the quants Maya's team has run as whole models on an Arc card
 # (a B580 12 GB, Windows and WSL2) - the 1214 GGUFs Maya-XS and Maya-S.  The EXL3 kernels pass their tests there, but
 # no whole EXL3 model has been run yet; the 1017 GGUFs neither.  Other quants: an NVIDIA or AMD GPU for now.
@@ -1989,15 +1994,16 @@ INTEL_DS4_WATCHDOG_S = 2400
 
 def intel_runs(a, family: str) -> bool:
     """What the Intel backend sets up: Inkling 2 Mini, Qwen4-35B-A3B (text only, no drafting there yet: plan D3),
-    NemoChonk-Nano-95B-A7B-Preview, and GLM-5.3-Flash Maya-XS, Hy4-Flash's Maya sizes and DeepSeek-V4.1-Flash as experiments."""
+    NemoChonk-Nano-95B-A7B-Preview, and GLM-5.3-Flash's Maya-XS, Maya-M and Maya-L, Hy4-Flash's Maya sizes and
+    DeepSeek-V4.1-Flash (INTEL_DS4_QUANTS) as experiments."""
     return (family == "ik2" and not ik2_small(a)) or family in ("qwen4moe", "nemochonk", "hy4", "deepseek") or \
         intel_glm_asked(a, family)
 
 
 def intel_glm_asked(a, family: str) -> bool:
-    """The Intel backend's GLM model was named: --model with GLM-5.3-Flash Maya-XS (model_option's key).  Any other
-    GLM quant, GGUF files of the user's own (--gguf-dir) and EXL3 folders are not run there yet."""
-    return family == "glm" and getattr(a, "model", None) == INTEL_GLM_QUANT and not getattr(a, "gguf_dir", None)
+    """The Intel backend's GLM model was named: --model with GLM-5.3-Flash Maya-XS, Maya-M or Maya-L (model_option's
+    key).  Any other GLM quant, GGUF files of the user's own (--gguf-dir) and EXL3 folders are not run there yet."""
+    return family == "glm" and getattr(a, "model", None) in INTEL_GLM_QUANTS and not getattr(a, "gguf_dir", None)
 
 
 def intel_glm_cfg(cfg: dict | None) -> bool:
@@ -2014,16 +2020,18 @@ def intel_model_dir(a) -> Path | None:
 
 
 def choose_intel_model(a, prev: dict) -> str:
-    """The Intel backend's model question: Inkling 2 Mini first (the default, and --yes's answer), then GLM-5.3-Flash
-    Maya-XS (experimental there; the default where it was set up before), then Qwen4-35B-A3B (its setup compiles
-    maya-qwen4moe with the SYCL backend)."""
+    """The Intel backend's model question: Inkling 2 Mini first (the default, and --yes's answer), then GLM-5.3-Flash's
+    Maya-XS, Maya-M and Maya-L (experimental there; the one set up before is the default), then Qwen4-35B-A3B (its setup
+    compiles maya-qwen4moe with the SYCL backend)."""
+    note = ("What does not fit in the card's VRAM and this PC's RAM is read from the drive, so it starts on any PC "
+            "with the disk space - slower with less RAM. Text only, one conversation at a time, no drafting yet.")
     rows = [(IK2_SHOWN, None, "On a discrete Arc card: text only, one conversation at a time."),
-            (INTEL_GLM_SHOWN, "experimental on Intel",
-             f"{MODELS[INTEL_GLM_QUANT]['download_gb']:.0f} GB of files. What does not fit in the card's VRAM and "
-             "this PC's RAM is read from the drive, so it starts on any PC with the disk space - slower with less "
-             "RAM. Text only, one conversation at a time, no drafting yet.")]
+            *((Q.shown("glm", q), "experimental on Intel", f"{MODELS[q]['download_gb']:.0f} GB of files. {note}")
+              for q in INTEL_GLM_QUANTS)]
     was_glm = intel_glm_cfg(prev)
-    picks = [IK2, INTEL_GLM_QUANT]
+    glm_was = (prev.get("installer") or {}).get("quant")   # (the GLM quant set up before, where it is one of these)
+    glm_at = INTEL_GLM_QUANTS.index(glm_was) if was_glm and glm_was in INTEL_GLM_QUANTS else 0
+    picks = [IK2, *INTEL_GLM_QUANTS]
     if "sycl" in Q4S.ENGINE_BACKENDS:                  # (Qwen4-35B-A3B: its row once maya-qwen4moe computes on Intel;
         rows.append((QWEN4_SHOWN, None, "On a discrete Arc card: text only, one conversation at a time, no drafting "
                      "yet; the experts that do not fit in VRAM are kept in RAM."))   # --model qwen4-... before that)
@@ -2036,8 +2044,8 @@ def choose_intel_model(a, prev: dict) -> str:
         rows.append((NEMOCHONK_SHOWN, None, f"On a discrete Arc card (Windows JIT / WSL2 AOT): {nc_sizes}, "
                      "3-tier VRAM/RAM/SSD offload, MTP drafting, one conversation at a time."))
         picks.append(NEMOCHONK)
-    was = 1 if was_glm else (picks.index(NEMOCHONK) if config_family(prev) == "nemochonk" and NEMOCHONK in picks
-                             else 2 if len(picks) > 2 and config_family(prev) == "qwen4moe" else 0)
+    was = (1 if was_glm else (picks.index(NEMOCHONK) if config_family(prev) == "nemochonk" and NEMOCHONK in picks
+                              else 2 if len(picks) > 2 and config_family(prev) == "qwen4moe" else 0)) + glm_at
     # (DeepSeek-V4.1-Flash Maya-XS / Maya-S: experimental on Intel, last - its files are the largest by far)
     rows.append((f"{Q.SHOWN['deepseek']} Maya-XS / Maya-S", "experimental on Intel",
                  "about 283-316 GB of files (the model and its n-gram tables). The experts that do not fit in the card's "
@@ -2051,7 +2059,7 @@ def choose_intel_model(a, prev: dict) -> str:
         row = rows.pop(i)
         rows.insert(0, (row[0], "recommended" if runs else row[1], row[2]))
         picks.insert(0, picks.pop(i))
-        was = 0 if config_family(prev) == "qwen4moe" or (runs and not prev) else 2 if was_glm else 1
+        was = 0 if config_family(prev) == "qwen4moe" or (runs and not prev) else (2 if was_glm else 1) + glm_at
     if config_family(prev) == "deepseek" and DS4 in picks:
         was = picks.index(DS4)
     return picks[choose("Model?", ["Which model to set up on this Intel Arc card:"], rows, was, a.yes)]
@@ -10099,10 +10107,10 @@ def _set_up(a, prev: dict) -> Path | None:
         fail(INTEL_MODELS_ONLY, "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
     if intel and family == "glm":                      # (said before anything is checked or built)
         if getattr(a, "parallel", None) and int(a.parallel) > 1:
-            fail(f"--parallel is not on Intel GPUs yet: {INTEL_GLM_SHOWN} answers one conversation at a time there",
+            fail(f"--parallel is not on Intel GPUs yet: {Q.shown('glm', a.model)} answers one conversation at a time there",
                  "remove --parallel")
         if getattr(a, "draft", None) == "dflash2":
-            fail(f"drafting is not on Intel GPUs yet: {INTEL_GLM_SHOWN} decodes without a drafter there",
+            fail(f"drafting is not on Intel GPUs yet: {Q.shown('glm', a.model)} decodes without a drafter there",
                  "remove --draft")
         a.intel_glm_test = True                        # (this run's first start asks the test question)
     S.model_named(FAMILY_TITLE.get(family, Q.MODEL.get(family, family)))
@@ -10146,7 +10154,7 @@ def _set_up(a, prev: dict) -> Path | None:
     # (Intel: no memory check - what does not fit in VRAM and RAM is read from the drive; the disk alone, intel_glm_fit)
     fit = glm_fit_gate(a, choice[1], pc) if choice[0] == "download" and choice[1] in GLM_FIT and not intel else None
     if intel:
-        if choice != ("download", INTEL_GLM_QUANT):    # (an EXL3 folder, files of the user's own: not there yet)
+        if choice[0] != "download" or choice[1] not in INTEL_GLM_QUANTS:   # (an EXL3 folder, files of the user's own: not there yet)
             fail(INTEL_MODELS_ONLY, "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
         intel_glm_fit(a, models, choice[1])
     if choice[0] == "download" and choice[1] in G53_MODELS:   # (GLM-5.3: "GLM-5.3 (744B) · UD-IQ2_M")
@@ -17545,7 +17553,7 @@ def main() -> int:
                                                        #  refusals, or this PC's card; the Intel backend's model)
         ds4 = not q4 and not hy4 and not ik2 and \
             (a.model == DS4 or bool(a.model_dir) and exl3_folder_family(a.model_dir) is None)
-        if a.backend == "intel" and a.model == INTEL_GLM_QUANT:   # (its --model-dir is GLM-5.3-Flash's folder)
+        if a.backend == "intel" and a.model in INTEL_GLM_QUANTS:   # (its --model-dir is GLM-5.3-Flash's folder)
             ds4 = False
         nemo = not q4 and not hy4 and not ik2 and not ds4 and a.model == NEMOCHONK
         quant = choose_ds4_quant(a, prev) if ds4 else None
@@ -17582,10 +17590,10 @@ def main() -> int:
             say(f"This PC can run {NEMOCHONK_SHOWN} on its Intel Arc "
                 f"{'cards' if len(pc['gpus']) > 1 else 'card'} (experimental). Run {ME} --backend intel "
                 f"--model nemochonk-maya-l to set it up.")
-        elif a.backend == "intel" and a.model == INTEL_GLM_QUANT:
-            say(f"This PC can run {INTEL_GLM_SHOWN} on its Intel Arc "
+        elif a.backend == "intel" and a.model in INTEL_GLM_QUANTS:
+            say(f"This PC can run {Q.shown('glm', a.model)} on its Intel Arc "
                 f"{'cards' if len(pc['gpus']) > 1 else 'card'} (experimental). Run {ME} --backend intel "
-                f"--model {INTEL_GLM_ID} to set it up.")
+                f"intel --model {Q.setup_id('glm', a.model)} to set it up.")
         elif a.backend == "intel" and ds4:
             say(f"This PC can run {Q.shown('deepseek', quant)} on its Intel Arc "
                 f"{'cards' if len(pc['gpus']) > 1 else 'card'} (experimental). Run {ME} --backend "
