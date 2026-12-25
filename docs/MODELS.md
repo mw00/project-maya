@@ -262,7 +262,7 @@ the [model card](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF).
   VRAM at 4K / 8K context, and about 7.0 / 7.1 GiB at 16K / 32K, where the engine keeps the context's cache in 8
   bits by itself (the setup says so). A card with less than about 7 GB cannot run it.
 - **Set up for your PC:** the setup checks the PC, picks the layout and the context that fit the card (4K to 1M,
-  each offered where it fits the card's VRAM; run end to end up to 32K so far), downloads the model file and
+  each offered where it fits the card's VRAM; run end to end up to 256K so far), downloads the model file and
   the n-gram table from Maya's repo, builds the engine's index of them (the pack) and the engine, and writes
   `maya-hy4-flash-maya-xs.json`. `--model-dir <folder>` uses files you already have (checked by size and sha256).
 - **Tencent's own settings:** temperature 0.9, top-p 1.0, no top-k, with the release's own chat template (inside the

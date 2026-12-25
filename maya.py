@@ -849,7 +849,7 @@ HY4_Q4_TESTED_CC = 80                              # (the Q4_K_M with its drafts
 # (a Maya quant: every context up to the model's own reach, 1M, that fits the cards' VRAM - hy4_fit; the cache has no
 #  RAM path in this engine yet, so a context is VRAM alone)
 HY4_CONTEXTS = [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]
-HY4_TESTED_CONTEXT = 32768                         # (a Maya quant past it: not run end to end yet - said; the setup recommends up to it)
+HY4_TESTED_CONTEXT = 262144                        # (a Maya quant past it: not run end to end yet - said; the setup recommends up to it)
 # (the Q4_K_M: run end to end up to 256K - above what F16 rows fit, the engine's --kv auto keeps a tensor-parallel
 #  group's cache in 8-bit rows; the model's own reach: 1M - HY4_Q4_LONG, offered where the smallest GPU is large
 #  enough for the cache: hy4_q4_contexts)
@@ -13494,7 +13494,7 @@ def choose_hy4_quant(a, prev: dict) -> str:
     total, _ = mem_gb()
     m = {k: hy4_entry(k) for k in keys}
     rec = fit_recommendation({k: m[k]["memory_gb"] for k in keys}, setup_gpus(a), total) if keys else None
-    order = sorted(keys, key=lambda k: k != rec)
+    order = sorted(keys, key=lambda k: m[k]["download_gb"])
     default = before if before in order else rec if rec in order else order[0]
     rows = [(Q.shown("hy4", k, m[k]["download_gb"]), "recommended" if k == rec else None,
              f"Maya's quant: {hy4_quant_table(k).get('about', 'GGUF')}; " + hy4_for_pcs(k, m[k]["memory_gb"]))
