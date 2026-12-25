@@ -149,7 +149,7 @@ Also in setup: turboderp EXL3 quants (`EXL3-3.05bpw`, `EXL3-4.05bpw`). More in [
 
 | Quant | Size | Setup ID / Notes |
 | --- | ---: | --- |
-| **Maya-XS** | 108.2 GB (44.8 + table) | `hy4.1-flash-maya-xs`; ~56-64 GB RAM + VRAM |
+| **Maya-XS** | 108.2 GB (44.8 + table) | `hy4.1-flash-maya-xs`; ~56-64 GB RAM + VRAM (cards from 8 GB; auto-picks 43.6 GB 8 GB layout under ~10 GB VRAM) |
 | **Maya-S** | 116.4 GB (53.0 + table) | `hy4.1-flash-maya-s`; ~68-80 GB RAM + VRAM (cards from 12 GB) |
 | **Maya-M** | 131.8 GB (68.4 + table) | `hy4.1-flash-maya-m`; ~80-96 GB RAM + VRAM (cards from 12 GB) |
 | **Maya-L** | 152.9 GB (89.5 + table) | `hy4.1-flash-maya-l`; ~104-128 GB RAM + VRAM (cards from 12 GB) |

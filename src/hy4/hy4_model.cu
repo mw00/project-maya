@@ -39,6 +39,8 @@
 #include "../ds4/ds4_lt.hpp"
 #include "../ds4/ds4_pcie.hpp"
 #include "../core/vram_late.hpp"
+#include "../core/ablate_capture.hpp"
+#include "mm3_ablate.hpp"
 #include "maya/platform/memory.hpp"   // (--pin-experts/--pin-engram: lock_resident, the engines' own resident lock)   // (#1026: the reserve held for the whole run)
 
 #include <atomic>
@@ -567,6 +569,7 @@ struct Gpu {
     cudaEvent_t ev_join2 = nullptr, ev_join5 = nullptr;
     bool s2_forked = false, s5_forked = false;
     std::map<uint64_t, cudaGraphExec_t> tp_graphs;
+    float* abl_r = nullptr;   // (--ablate) unit direction [n_embd] on this GPU (null when no direction is loaded)
     // (a tensor-parallel member's prefetches - Impl::pf_queue: their stream, the event each waits for, their sink)
     cudaStream_t s5 = nullptr;
     cudaEvent_t evp = nullptr;
@@ -763,10 +766,12 @@ struct Model::Impl {
     int hs_cap_npool = 0;
     struct HsGraphKey {
         int T = 0, want = 0, p_bkt = 0;
+        bool abl = false;
         bool operator<(const HsGraphKey& o) const {
             if (T != o.T) return T < o.T;
             if (want != o.want) return want < o.want;
-            return p_bkt < o.p_bkt;
+            if (p_bkt != o.p_bkt) return p_bkt < o.p_bkt;
+            return abl < o.abl;
         }
     };
     std::map<HsGraphKey, cudaGraphExec_t> hs_lead_graphs;
@@ -1486,6 +1491,44 @@ struct Model::Impl {
         }
     }
     Stats st;
+
+    // Refusal ablation (--ablate FILE): unit direction [n_embd], scale, per-conversation on/off state.
+    std::vector<float> abl_dir;
+    float abl_scale = 0.0f;
+    std::vector<uint8_t> abl_on;
+    bool abl_suppress = false;   // true during warmup / calibration so capture and projection stay quiet
+    bool ablate_loaded() const { return !abl_on.empty(); }
+    bool ablating() const {
+        if (abl_suppress || abl_on.empty()) return false;
+        const int sq = cur_ >= 0 && cur_ < (int) abl_on.size() ? cur_ : 0;
+        return abl_on[(size_t) sq] != 0;
+    }
+    // Applies post-norm + optional refusal ablation (or MAYA_ABLATE_CAPTURE read-out) + hc_post.
+    // When !ablating(), executes the exact original fused hc_post_norm_part / hc_post_norm path (zero overhead, bit-exact).
+    void hc_post_write(Gpu& gp, float* x, float* y, int T, const float* post, const float* post_w, int tpm,
+                       const float* next_fn = nullptr, float* dump_out = nullptr, bool allow_part = false) {
+        const int E = g.n_embd;
+        cudaStream_t s = gp.s;
+        if (!ablating()) {
+            if (allow_part && next_fn != nullptr && !dump && !inject && T <= W) {
+                gp.hc_part_ready = k::hc_post_norm_part(x, T, g.hc, E, y, post, post_w, g.eps, next_fn, hc_el(), s);
+            } else {
+                k::hc_post_norm(x, T, g.hc, E, y, post, post_w, g.eps, s, dump_out);
+                gp.hc_part_ready = false;
+            }
+            return;
+        }
+        k::rmsnorm(y, (size_t) E, T, E, post_w, g.eps, y, (size_t) E, s);
+        if (maya::ablcap::on()) {
+            if (tpm <= 0) maya::ablcap::put(y, T, E, s);
+        } else {
+            k::project_out(y, gp.abl_r, abl_scale, E, T, s);
+        }
+        if (dump_out != nullptr)
+            cudaMemcpyAsync(dump_out, y, sizeof(float) * (size_t) T * (size_t) E, cudaMemcpyDeviceToDevice, s);
+        k::hc_post(x, T, g.hc, E, y, post, s);
+        gp.hc_part_ready = false;
+    }
 
     // ---- PR2 multi-conversation (opt-in, --parallel N; N=1 keeps the original engine byte-for-byte) ----
     // Per-slot session state: the live Impl fields below are single bare fields; seq_bind() swaps a slot's
@@ -5938,6 +5981,10 @@ struct Model::Impl {
         if (!gp.alloc(gp.arena, at + pad_b, err)) return false;
         gp.arena_b = at + pad_b;
         k::hc_reserve(Tc);   // (the hyper-connections' buffers for a chunk's rows: never grown inside a forward)
+        if (!abl_dir.empty()) {
+            if (!gp.alloc(gp.abl_r, abl_dir.size(), err)) return false;
+            CK(cudaMemcpy(gp.abl_r, abl_dir.data(), abl_dir.size() * sizeof(float), cudaMemcpyHostToDevice));
+        }
         carve(gp, (size_t) Tc, stage_b, true, false);
         gp.full_b = at;
         gp.stage_b = stage_b;
@@ -6049,6 +6096,15 @@ struct Model::Impl {
             lt::set_store(ls != nullptr ? ls : (o.pack + "/lt-picks.txt").c_str(), "HY4_LT_STORE");
         }
         g = pk.g;
+        if (!o.ablate.empty()) {
+            float sc = o.ablate_scale;
+            std::string what;
+            if (!mm3::ablate::load(o.ablate, o.ablate_layer, g.n_embd, sc, abl_dir, what, err, "maya-hy4"))
+                return false;
+            abl_scale = sc;
+            abl_on.assign((size_t) n_seq_, o.ablate_default ? 1 : 0);
+            info.push_back("INFO " + what);
+        }
         if (o.max_ctx <= 0 || o.max_ctx > g.context) o.max_ctx = g.context;
         o.max_ctx = (o.max_ctx + g.ix_kpool - 1) / g.ix_kpool * g.ix_kpool;
         if (o.kv_streaming < 0) {
@@ -8596,13 +8652,7 @@ struct Model::Impl {
             all_reduce(tpm, gp, T, v, &l, 1);
             mark(tpm, gp, l.il, 2);
         }
-        if (next_fn != nullptr && !dump && !inject && T <= W) {
-            gp.hc_part_ready =
-                k::hc_post_norm_part(gp.x, T, g.hc, E, gp.y, gp.post, l.post_attn, g.eps, next_fn, hc_el(), s);
-        } else {
-            k::hc_post_norm(gp.x, T, g.hc, E, gp.y, gp.post, l.post_attn, g.eps, s, dump || inject ? gp.cur : nullptr);
-            gp.hc_part_ready = false;
-        }
+        hc_post_write(gp, gp.x, gp.y, T, gp.post, l.post_attn, tpm, next_fn, dump || inject ? gp.cur : nullptr, true);
         if (dump || inject) {   // (the normed output where the read-outs look for it)
             cudaMemcpyAsync(gp.y, gp.cur, sizeof(float) * T * E, cudaMemcpyDeviceToDevice, s);
             dbg("attn_out", l.il, gp, gp.y, T, E);
@@ -12795,14 +12845,7 @@ struct Model::Impl {
         dbg("ffn_norm", l.il, gp, gp.xf, T, E);
         if (inject) ref_cmp("ffn_norm", l.il, gp, gp.xf, (size_t) T * E, T);
         if (!ffn_core(l, gp, T, err, v, xf_pre)) return false;   // (tensor parallel: its sum is ffn_core's)
-        (void) tpm;
-        if (next_fn != nullptr && !dump && !inject && T <= W) {
-            gp.hc_part_ready =
-                k::hc_post_norm_part(gp.x, T, g.hc, E, gp.y, gp.post, l.post_ffn, g.eps, next_fn, hc_el(), s);
-        } else {
-            k::hc_post_norm(gp.x, T, g.hc, E, gp.y, gp.post, l.post_ffn, g.eps, s, dump || inject ? gp.cur : nullptr);
-            gp.hc_part_ready = false;
-        }
+        hc_post_write(gp, gp.x, gp.y, T, gp.post, l.post_ffn, tpm, next_fn, dump || inject ? gp.cur : nullptr, true);
         if (dump || inject) {
             cudaMemcpyAsync(gp.y, gp.cur, sizeof(float) * T * E, cudaMemcpyDeviceToDevice, s);
             dbg("ffn_out", l.il, gp, gp.y, T, E);
@@ -13436,7 +13479,7 @@ struct Model::Impl {
                         }
                         const bool sh_bf16_out =
 #if !defined(MAYA_USE_HIP)
-                            T >= 64 &&
+                            !ablating() && T >= 64 &&
                             ((T & 3) == 0
 #if defined(MAYA_HY4_HAS_SM120A)
                              || (can_nvfp4_mat(gp, l.sh_down, T) && can_nvfp4_mat(gp, l.rup, T))
@@ -13490,7 +13533,7 @@ struct Model::Impl {
                         }
                         const bool sh_bf16_out =
 #if !defined(MAYA_USE_HIP)
-                            T >= 64 &&
+                            !ablating() && T >= 64 &&
                             ((T & 3) == 0
 #if defined(MAYA_HY4_HAS_SM120A)
                              || (can_nvfp4_mat(gp, l.sh_down, T) && can_nvfp4_mat(gp, l.rup, T))
@@ -15792,7 +15835,7 @@ struct Model::Impl {
             return false;
         }
         k::add(gp.y, cur_h, (size_t) Th * E, s);
-        k::hc_post_norm(x_h, Th, g.hc, E, gp.y, fpost, l.post_ffn, g.eps, s);
+        hc_post_write(gp, x_h, gp.y, Th, fpost, l.post_ffn, -1);
         sst().experts += (int64_t) Th * g.n_used;
         return true;
     }
@@ -15890,7 +15933,7 @@ struct Model::Impl {
         };
 
         // Helper split Lead + Peer HIP/CUDA Graph fast path for token windows (T <= W).
-        if (hs_graph_on && hs_on && !hs_host && n_seq_ <= 1 && T <= W && want >= 0 && want <= T && !prof && !wprof && !do_hs_prof && !dump &&
+        if (hs_graph_on && hs_on && !hs_host && !maya::ablcap::on() && n_seq_ <= 1 && T <= W && want >= 0 && want <= T && !prof && !wprof && !do_hs_prof && !dump &&
             !inject && !mtp_eager && !df.on && !head_tp && G[(size_t) hs_lead].heads_one >= 0) {
             bool all_unwrapped = true;
             for (const Layer& l : L)
@@ -15901,7 +15944,7 @@ struct Model::Impl {
                 const int n_pool = (int) (last_p / g.ix_kpool);
                 const int npool_ld = (int) (o.max_ctx / g.ix_kpool + 1);
                 const int p_bkt = n_pool == 0 ? 0 : std::min(npool_ld, ((n_pool + 63) / 64) * 64);
-                const HsGraphKey key{T, want, p_bkt};
+                const HsGraphKey key{T, want, p_bkt, ablating()};
                 Gpu& lgp = G[(size_t) hs_lead];
                 CK(cudaSetDevice(lgp.dev));
                 auto it = hs_lead_graphs.find(key);
@@ -15996,7 +16039,7 @@ struct Model::Impl {
         }
         // Helper split half-chunk ping-pong prompt overlap: splits prompt chunk T into two halves (T0, T1) so
         // Lead's dense attention for one half overlaps Peer's cold routed experts for the other across all MoE layers.
-        if (hs_pp_on && hs_on && T > ta() && ((T + 1) / 2) <= ta() && !prof && !wprof && !do_hs_prof &&
+        if (hs_pp_on && hs_on && !maya::ablcap::on() && T > ta() && ((T + 1) / 2) <= ta() && !prof && !wprof && !do_hs_prof &&
             !dump && !inject && g.n_dense_lead < g.n_layer) {
             const int T0 = T / 2, T1 = T - T0;
             Gpu& gp = G[(size_t) hs_lead];
@@ -16151,7 +16194,7 @@ struct Model::Impl {
                 prof_acc[std::string(what) + (T > W ? " (prompt)" : " (token)")] += t - tp;
                 tp = t;
             };
-            const int A = T > W ? ta() : T;
+            const int A = (T > W && !maya::ablcap::on()) ? ta() : T;
             if (A < T) {   // (HY4_ATTN_SUB: the attention's rows a sub-chunk at a time - a view of the chunk's)
                 wc_reset(true);   // (the layer's matrices decoded once for its sub-chunks)
                 for (int r0 = 0; r0 < T; r0 += A) {
@@ -17323,7 +17366,7 @@ struct Model::Impl {
     // a chunk's GEMMs are bound by their compute, not by the weights.  (HY4_TP_NO_STAGGER: the chunk in one piece)
     const bool stagger = std::getenv("HY4_TP_NO_STAGGER") == nullptr;
     const bool pull_main = std::getenv("HY4_TP_PULL_MAIN") != nullptr;   // (the read-backs on the main stream: before)
-    bool staggered(int T) const { return stagger && blocked && model_sum && T > 4 * W; }
+    bool staggered(int T) const { return stagger && blocked && model_sum && T > 4 * W && !maya::ablcap::on(); }
     int half_rows(int T) const {
         const int h = T / 2;
         const int ha = (h + 3) & ~3;
@@ -17366,8 +17409,8 @@ struct Model::Impl {
     }
     bool prompt_x_bf16_ok(int T) const {
         static const bool on = !(std::getenv("HY4_HC_X_BF16") && std::atoi(std::getenv("HY4_HC_X_BF16")) == 0);
-        return on && staggered(T) && !head_member() && !M.mtp && !dump && !inject && g.hc == 4 && (g.n_embd & 3) == 0 &&
-               g.n_embd <= 4096;
+        return on && staggered(T) && !ablating() && !head_member() && !M.mtp && !dump && !inject && g.hc == 4 &&
+               (g.n_embd & 3) == 0 && g.n_embd <= 4096;
     }
     // a half's attention: the inputs (Engram), the pre-mix, the attention, its partial out
     bool attn_out(Layer& l, Gpu& gv, int T, int64_t p0, int r0, int m, unsigned v, std::string& err,
@@ -17478,81 +17521,83 @@ struct Model::Impl {
                                      : nullptr);
         bool fused = false;
         bool ffn_used_nvfp4 = false;
+        if (!ablating()) {
 #if !defined(MAYA_USE_HIP) && defined(MAYA_HY4_HAS_SM120A)
-        const bool ffn_dense_nvfp4 =
-            cur16_only_env && x_bf16 && l.hcf_fn16 && l.dense && !dump && !inject &&
-            can_nvfp4_mat(gv, l.ffn_gate, T) && can_nvfp4_mat(gv, l.ffn_up, T);
-        const bool ffn_router_nvfp4 =
-            cur16_only_env && x_bf16 && l.hcf_fn16 && !l.dense && !dump && !inject &&
-            can_nvfp4_mat(gv, l.router, T) && can_nvfp4_mat(gv, l.rdown, T) &&
-            can_nvfp4_mat(gv, l.sh_gate, T) && can_nvfp4_mat(gv, l.sh_up, T);
-        const bool ffn_moe_nvfp4 =
-            !ffn_router_nvfp4 && ffn_xf16_only && !router_in_fp8 &&
-            can_nvfp4_mat(gv, l.rdown, T) && can_nvfp4_mat(gv, l.sh_gate, T) && can_nvfp4_mat(gv, l.sh_up, T);
-        if (ffn_dense_nvfp4 || ffn_router_nvfp4 || ffn_moe_nvfp4) {
-            const int tp_f = nvfp4_pad_T(gv, T);
-            const size_t x4_b = (((size_t) tp_f * (size_t) (g.n_embd / 2)) + 511ull) & ~511ull;
-            uint8_t* x4 = (uint8_t*) gv.xh16;
-            uint8_t* xsf = x4 + x4_b;
-            fused = k::hc_post_pre_prompt_bf16_fn16_nvfp4(
-                (uint16_t*) gv.x, T, tp_f, g.hc, g.n_embd, gv.y, gv.post, l.post_attn, g.eps, l.hcf_fn16, l.hcf_scale,
-                l.hcf_base, g.hc_eps, g.hc_mag, gv.post, l.ffn_norm, g.eps, x4, xsf, kNvfp4XPrescale, gv.s, nullptr,
-                ffn_moe_nvfp4 ? (uint16_t*) gv.xf : nullptr, router_f16_ok, y_bf_attn);
-            ffn_used_nvfp4 = fused;
-            if (fused) {
-                if (ffn_dense_nvfp4 || ffn_router_nvfp4) {
+            const bool ffn_dense_nvfp4 =
+                cur16_only_env && x_bf16 && l.hcf_fn16 && l.dense && !dump && !inject &&
+                can_nvfp4_mat(gv, l.ffn_gate, T) && can_nvfp4_mat(gv, l.ffn_up, T);
+            const bool ffn_router_nvfp4 =
+                cur16_only_env && x_bf16 && l.hcf_fn16 && !l.dense && !dump && !inject &&
+                can_nvfp4_mat(gv, l.router, T) && can_nvfp4_mat(gv, l.rdown, T) &&
+                can_nvfp4_mat(gv, l.sh_gate, T) && can_nvfp4_mat(gv, l.sh_up, T);
+            const bool ffn_moe_nvfp4 =
+                !ffn_router_nvfp4 && ffn_xf16_only && !router_in_fp8 &&
+                can_nvfp4_mat(gv, l.rdown, T) && can_nvfp4_mat(gv, l.sh_gate, T) && can_nvfp4_mat(gv, l.sh_up, T);
+            if (ffn_dense_nvfp4 || ffn_router_nvfp4 || ffn_moe_nvfp4) {
+                const int tp_f = nvfp4_pad_T(gv, T);
+                const size_t x4_b = (((size_t) tp_f * (size_t) (g.n_embd / 2)) + 511ull) & ~511ull;
+                uint8_t* x4 = (uint8_t*) gv.xh16;
+                uint8_t* xsf = x4 + x4_b;
+                fused = k::hc_post_pre_prompt_bf16_fn16_nvfp4(
+                    (uint16_t*) gv.x, T, tp_f, g.hc, g.n_embd, gv.y, gv.post, l.post_attn, g.eps, l.hcf_fn16, l.hcf_scale,
+                    l.hcf_base, g.hc_eps, g.hc_mag, gv.post, l.ffn_norm, g.eps, x4, xsf, kNvfp4XPrescale, gv.s, nullptr,
+                    ffn_moe_nvfp4 ? (uint16_t*) gv.xf : nullptr, router_f16_ok, y_bf_attn);
+                ffn_used_nvfp4 = fused;
+                if (fused) {
+                    if (ffn_dense_nvfp4 || ffn_router_nvfp4) {
+                        gv.x16_made = gv.xf;
+                        gv.x16_ptr = nullptr;
+                        gv.x16_mode = 4;
+                        gv.x16_ld = (size_t) g.n_embd;
+                        gv.x16_T = T;
+                        gv.x16_k = g.n_embd;
+                        gv.xf_nvfp4_ready = ffn_router_nvfp4;
+                    } else {
+                        // MoE: router reads FP16 gv.xf via x16_ptr (never writes gv.xh16); restore mode 4 right after!
+                        gv.x16_made = gv.xf;
+                        gv.x16_ptr = (const uint16_t*) gv.xf;
+                        gv.x16_mode = 1;
+                        gv.x16_ld = (size_t) g.n_embd;
+                        gv.x16_T = T;
+                        gv.x16_k = g.n_embd;
+                        gv.xf_nvfp4_ready = true;
+                    }
+                }
+            }
+#endif
+            if (!ffn_used_nvfp4) {
+                fused =
+                    x_bf16
+                        ? (l.hcf_fn16 ? k::hc_post_pre_prompt_bf16_fn16((uint16_t*) gv.x, T, g.hc, g.n_embd, gv.y, gv.post,
+                                                                        l.post_attn, g.eps, l.hcf_fn16, l.hcf_scale, l.hcf_base,
+                                                                        g.hc_eps, g.hc_mag, ffn_xf16_only ? nullptr : gv.xf,
+                                                                        gv.post, l.ffn_norm, g.eps, gv.s, nullptr, am_xf,
+                                                                        xf_16, router_f16_ok, y_bf_attn)
+                                      : k::hc_post_pre_prompt_bf16((uint16_t*) gv.x, T, g.hc, g.n_embd, gv.y, gv.post,
+                                                                   l.post_attn, g.eps, l.hcf_fn, l.hcf_scale, l.hcf_base,
+                                                                   g.hc_eps, g.hc_mag, gv.xf, gv.post, l.ffn_norm, g.eps,
+                                                                   hc_el(), gv.s))
+                        : k::hc_post_pre_prompt(gv.x, T, g.hc, g.n_embd, gv.y, gv.post, l.post_attn, g.eps, l.hcf_fn,
+                                                l.hcf_scale, l.hcf_base, g.hc_eps, g.hc_mag, gv.xf, gv.post, l.ffn_norm, g.eps,
+                                                hc_el(), gv.s);
+#if !defined(MAYA_USE_HIP)
+                if (fused && x_bf16 && l.hcf_fn16 && am_xf) {
+                    gv.fp8_pre_x = gv.xf;
+                    gv.fp8_pre_x_mode = ffn_xf16_only ? 1 : 0;
+                }
+#endif
+                if (fused && x_bf16 && l.hcf_fn16 && xf_16) {
                     gv.x16_made = gv.xf;
-                    gv.x16_ptr = nullptr;
-                    gv.x16_mode = 4;
+                    gv.x16_ptr = ffn_xf16_only ? (const uint16_t*) gv.xf : nullptr;
+                    gv.x16_mode = router_f16_ok ? 1 : 2;
                     gv.x16_ld = (size_t) g.n_embd;
                     gv.x16_T = T;
                     gv.x16_k = g.n_embd;
-                    gv.xf_nvfp4_ready = ffn_router_nvfp4;
-                } else {
-                    // MoE: router reads FP16 gv.xf via x16_ptr (never writes gv.xh16); restore mode 4 right after!
-                    gv.x16_made = gv.xf;
-                    gv.x16_ptr = (const uint16_t*) gv.xf;
-                    gv.x16_mode = 1;
-                    gv.x16_ld = (size_t) g.n_embd;
-                    gv.x16_T = T;
-                    gv.x16_k = g.n_embd;
-                    gv.xf_nvfp4_ready = true;
                 }
             }
         }
-#endif
-        if (!ffn_used_nvfp4) {
-            fused =
-                x_bf16
-                    ? (l.hcf_fn16 ? k::hc_post_pre_prompt_bf16_fn16((uint16_t*) gv.x, T, g.hc, g.n_embd, gv.y, gv.post,
-                                                                    l.post_attn, g.eps, l.hcf_fn16, l.hcf_scale, l.hcf_base,
-                                                                    g.hc_eps, g.hc_mag, ffn_xf16_only ? nullptr : gv.xf,
-                                                                    gv.post, l.ffn_norm, g.eps, gv.s, nullptr, am_xf,
-                                                                    xf_16, router_f16_ok, y_bf_attn)
-                                  : k::hc_post_pre_prompt_bf16((uint16_t*) gv.x, T, g.hc, g.n_embd, gv.y, gv.post,
-                                                               l.post_attn, g.eps, l.hcf_fn, l.hcf_scale, l.hcf_base,
-                                                               g.hc_eps, g.hc_mag, gv.xf, gv.post, l.ffn_norm, g.eps,
-                                                               hc_el(), gv.s))
-                    : k::hc_post_pre_prompt(gv.x, T, g.hc, g.n_embd, gv.y, gv.post, l.post_attn, g.eps, l.hcf_fn,
-                                            l.hcf_scale, l.hcf_base, g.hc_eps, g.hc_mag, gv.xf, gv.post, l.ffn_norm, g.eps,
-                                            hc_el(), gv.s);
-#if !defined(MAYA_USE_HIP)
-            if (fused && x_bf16 && l.hcf_fn16 && am_xf) {
-                gv.fp8_pre_x = gv.xf;
-                gv.fp8_pre_x_mode = ffn_xf16_only ? 1 : 0;
-            }
-#endif
-            if (fused && x_bf16 && l.hcf_fn16 && xf_16) {
-                gv.x16_made = gv.xf;
-                gv.x16_ptr = ffn_xf16_only ? (const uint16_t*) gv.xf : nullptr;
-                gv.x16_mode = router_f16_ok ? 1 : 2;
-                gv.x16_ld = (size_t) g.n_embd;
-                gv.x16_T = T;
-                gv.x16_k = g.n_embd;
-            }
-        }
         if (!fused) {
-            k::hc_post_norm(gv.x, T, g.hc, g.n_embd, gv.y, gv.post, l.post_attn, g.eps, gv.s);
+            hc_post_write(gv, gv.x, gv.y, T, gv.post, l.post_attn, m);
             k::hc_pre(gv.x, T, g.hc, g.n_embd, l.hcf_fn, l.hcf_scale, l.hcf_base, g.eps, g.hc_eps, g.hc_mag, gv.xf,
                       gv.post, gv.s, l.ffn_norm, g.eps, hc_el());
         }
@@ -17572,7 +17617,7 @@ struct Model::Impl {
             }
             y_add = gv.cur;
         }
-        if (nl != nullptr && nl->eg < 0) {
+        if (!ablating() && nl != nullptr && nl->eg < 0) {
             float* am_xa =
 #if !defined(MAYA_USE_HIP)
                 (T >= 64 && gv.cc >= 89 && gv.fp8_amax) ? gv.fp8_amax : nullptr;
@@ -17649,7 +17694,7 @@ struct Model::Impl {
                                         y_add, y_bf16);
         } else {
             if (y_add) k::add(gv.y, y_add, (size_t) T * g.n_embd, gv.s);
-            k::hc_post_norm(gv.x, T, g.hc, g.n_embd, gv.y, gv.post, l.post_ffn, g.eps, gv.s);
+            hc_post_write(gv, gv.x, gv.y, T, gv.post, l.post_ffn, m);
         }
         return nl == nullptr || attn_out(*nl, gv, T, p0, r0, m, v_out, err, false, x_bf16);
     }
@@ -17743,7 +17788,7 @@ struct Model::Impl {
         auto& Ls = TL[(size_t) m];
         bool launched_graph = false;
 #if !defined(MAYA_USE_HIP)
-        if (tp_graph_on && T <= W && !staggered(T) && !dump && !inject && !tp_prof && !tp_ev && !check_tp &&
+        if (tp_graph_on && !maya::ablcap::on() && T <= W && !staggered(T) && !dump && !inject && !tp_prof && !tp_ev && !check_tp &&
             gp.vbase != nullptr && tp_vbase != nullptr && gp.heads_one >= 0 && o.profile_out.empty() &&
             kv_res() == 0 && g.ix_kpool > 0) {
             bool all_res = true;
@@ -17751,7 +17796,7 @@ struct Model::Impl {
                 if (!l.dense && l.partial()) { all_res = false; break; }
             if (all_res) {
                 const bool ix_all = g.ix_top_k > 0 && g.ix_kpool > 0 && p0 + T <= (int64_t) g.ix_top_k;
-                const uint64_t gkey = (uint64_t) T | (ix_all ? 0x100ull : 0ull);
+                const uint64_t gkey = (uint64_t) T | (ix_all ? 0x100ull : 0ull) | (ablating() ? 0x200ull : 0ull);
                 auto it = gp.tp_graphs.find(gkey);
                 if (it == gp.tp_graphs.end()) {
                     const double tg0 = now_s();
@@ -18640,6 +18685,11 @@ bool Model::load(const Options& o, std::string& err) {
     }
     if (!m->load(o, err)) return false;
     if (o.trial) return true;   // (a drafting trial: its own short warm-up, hy4_main.cpp)
+    struct AblSuppress {
+        bool& f;
+        explicit AblSuppress(bool& flag) : f(flag) { f = true; }
+        ~AblSuppress() { f = false; }
+    } abl_guard(m->abl_suppress);
     // (PR2) --parallel N: the extra conversations' cache sets, after the load's own allocations.  N=1 is a no-op;
     // every path out of the warm-up below (HY4_NO_WARMUP, a token window too short, the ordinary end) calls this,
     // so N>1 never serves with an empty session table.
@@ -19147,7 +19197,7 @@ constexpr uint64_t kHy4SlotMagic = 0x31544f4c53345948ull;   // "HY4SLOT1"
 
 int64_t Model::ring_rows() const { return m->ring; }
 
-std::string Model::slot_identity() const {
+std::string Model::slot_identity_for(bool ablated) const {
     const Impl& I = *m;
     std::string id = std::string("maya-hy4-session-1 engine=") + MAYA_VERSION + " layers=" + std::to_string(I.g.n_layer) +
                      " embd=" + std::to_string(I.g.n_embd) + " kv=" + std::to_string(I.g.kv_row()) +
@@ -19164,8 +19214,36 @@ std::string Model::slot_identity() const {
         if (name.find("expert-hot") == std::string::npos && name.find("vram-late") == std::string::npos &&
             name.rfind("slot", 0) != 0)   // (the files a start writes itself are not the model)
             id += " " + name + ":" + std::to_string(size);
+    if (ablated && !I.abl_on.empty()) {
+        uint64_t h = 14695981039346656037ull;
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(I.abl_dir.data());
+        for (size_t i = 0; i < I.abl_dir.size() * sizeof(float); ++i) {
+            h ^= p[i];
+            h *= 1099511628211ull;
+        }
+        const float sc = I.abl_scale == 0.0f ? 0.0f : I.abl_scale;
+        uint32_t sb = 0;
+        std::memcpy(&sb, &sc, 4);
+        char tag[48];
+        std::snprintf(tag, sizeof tag, " ablate=%016llx:%08x", (unsigned long long) h, (unsigned) sb);
+        id += tag;
+    }
     return id;
 }
+
+std::string Model::slot_identity() const { return slot_identity_for(ablating()); }
+bool Model::ablate_loaded() const { return m->ablate_loaded(); }
+void Model::set_ablate(bool on) {
+    Impl& I = *m;
+    if (I.abl_on.empty()) return;
+    const int sq = I.cur_ >= 0 && I.cur_ < (int) I.abl_on.size() ? I.cur_ : 0;
+    const uint8_t v = on ? 1 : 0;
+    if (I.abl_on[(size_t) sq] != v) {
+        I.abl_on[(size_t) sq] = v;
+        snap_drop(I.snaps, 0);
+    }
+}
+bool Model::ablating() const { return m->ablating(); }
 
 uint64_t Model::slot_bytes(int64_t n, int64_t keep) const {
     const Impl& I = *m;
@@ -19634,7 +19712,7 @@ Model::SampleRow Model::row_sample(int r) const {
 bool Model::row_topk(int r, std::vector<std::pair<int, float>>& out) const { return m->row_topk(r, out); }
 int64_t Model::max_ctx() const { return m->o.max_ctx; }
 int Model::chunk() const { return m->Tc; }
-bool Model::pipelines(int n) const { return m->n_seq_ > 1 ? false : m->pp_would(n); }   // (PR2) HY4_PP is single-conversation
+bool Model::pipelines(int n) const { return m->n_seq_ > 1 || maya::ablcap::on() ? false : m->pp_would(n); }   // (PR2) HY4_PP is single-conversation
 int Model::tensor_parallel() const { return std::max(1, m->tp); }
 bool Model::draft(int tok, int64_t pos, int n, float floor, std::vector<int>& d, std::vector<float>& c,
                   std::string& err, int base, float sure) {

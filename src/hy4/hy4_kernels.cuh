@@ -694,6 +694,10 @@ void row_sample_part(const float* x, int rows, int n, size_t ld, int i0, float t
 /// copying full logits to the host. Writes 130 floats per row (65 pairs): pair 0 = (bits(count), m_p), pairs
 /// 1..count = (bits(global_id), logit). count = -1 indicates NaN / fallback.
 void row_topk_part(const float* x, int rows, int n, size_t ld, int i0, int top_k, float* out, cudaStream_t s);
+/// Refusal ablation: rows y[0 .. T) of stride dim lose their component along unit direction r:
+///   y[t] -= scale * r * (r . y[t])
+/// One 256-thread block per row with a fixed-order tree sum (row-independent, bit-reproducible). T <= 0: no-op.
+void project_out(float* y, const float* r, float scale, int dim, int T, cudaStream_t s);
 /// (tests) hc_pre writes its mixes [T][2 hc] here too (null: not)
 void set_mix_out(float* p);
 /// A launch failure since the last call (printed); 0 none
