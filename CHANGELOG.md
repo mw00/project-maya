@@ -4,6 +4,54 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.42 - 2026-12-25
+
+Major Hy4.1-Flash prefill and decode speedup, stability, vision-cache, Windows/AMD/Intel compatibility, and community release. Ships verified Hy4.1-Flash speedups across NVIDIA CUDA (V100), AMD HIP (Gorgon Halo, RX 7900 XTX, and 2-GPU split), and Intel SYCL (Arc B580), fixes #2218 2D gridDim.y overflows, #2219 2-GPU layer-split corruption, #2221 CUDA 12.0 build compatibility, and 6 runtime/VRAM/logging bugs, resolves Volta/Turing flash warm-up and Windows Intel SYCL SPIR-V JIT stalls, fixes a NemoChonk RX 7900 XTX cross-stream race, and merges 8 community pull requests.
+
+### Hy4.1-Flash (`maya-hy4`) & Server (`serve`)
+- **NVIDIA CUDA (V100 `sm_70`) speedups:** Added single-hop Direct All-to-All P2P BF16 AllReduce (`p2p_a2a_bf16_kernel`, cutting PCIe P2P barriers in half from 168 to 84 per token), unlocked the Volta FP16 end-to-end prompt attention pipeline and `fork_wanted()` graph overlap, bypassed cross-NUMA PCIe small-window P2P decode in favor of pinned host Summer while keeping CE-pipe2 P2P Ring for prompts, vectorized `set_tc_kernel` 128-bit SMEM stores with 96 KB SMEM carveout, added `kQ4_K` to `mv_heads_rows_kernel`, and enabled `HY4_STREAM_PIPE=1` and Volta `LPR16`/`LPR8`/`MV_HOLD=4` defaults. Measured on `Hy4.1-Flash-Maya-XS-8GB` (`--kv q8 --drafting off`):
+  - 1x V100: `p2048` prefill `612.0 -> 772.5 tok/s` (+26.2%), `p8192` prefill `758.6 -> 962.0 tok/s` (+26.8%), decode `37.08 -> 37.59 tok/s` (+1.4%).
+  - 2x V100 TP2: `p2048` prefill `1,398.2 -> 1,674.5 tok/s` (+19.8%), `p8192` prefill `1,525.5 -> 1,733.2 tok/s` (+13.6%), decode `64.61 -> 68.61 tok/s` (+6.2%).
+  - 3x V100 TP3: `p2048` prefill `1,823.5 -> 2,149.1 tok/s` (+17.9%), `p8192` prefill `2,009.8 -> 2,227.7 tok/s` (+10.8%), decode `69.62 -> 75.59 tok/s` (+8.6%).
+  - 2x V100 layer split (`HY4_PP=1`): `p8192` prefill `954.3 -> 1,166.6 tok/s` (+22.2%).
+- **AMD HIP (RDNA 3 / RDNA 3.5) speedups:** Added `+64`-half stride padding on power-of-2 GEMM/attention strides to eliminate L1/L2/MALL cache-set aliasing, enabled end-to-end FP16 `attn_prompt` WMMA and `F32` router/indexer WMMA dispatch, unlocked `opt=6` adaptive per-expert BM tiering and FP16-packed `IQ2_XXS` dequantization, enabled `wire16` FP16 latent transfer for `IQ2_XXS`, and defaulted `hip_blas_ok()` off on RDNA3/4 (saving 126-164 MiB VRAM and removing Tensile overlay dependency). Measured on `Hy4.1-Flash-Maya-XS-8GB` (`--kv q8 --drafting off`) with 100% bit-exact greedy parity:
+  - Gorgon Halo (`gfx1151`, 192 GB unified): `p2048` prefill `532.9 -> 851.5 tok/s` (+59.8%), `p4096` prefill `546.1 -> 863.2 tok/s` (+58.1%), `p8192` prefill `510.0 -> 797.2 tok/s` (+56.3%), decode `26.18-26.20 tok/s` (82.6% of ceiling).
+  - RX 7900 XTX (`gfx1100`, 24 GB VRAM): `p2048` prefill `823.2 -> 895.4-904.0 tok/s` (+8.8% to +9.8%), `p4096` prefill `989.7 -> 1,148.5-1,151.5 tok/s` (+16.0%), `p8192` prefill `~950 -> 1,105.5 tok/s` (+16.4%), decode `47.26-47.65 tok/s` (90.9-91.6% of ceiling).
+  - 2-GPU split (`gfx1100` lead + `gfx1151` peer): `p2048` prefill `~1,436 -> 1,614.4-1,646.6 tok/s` (+12.4% to +14.7%), `p2330` prefill `1,646.7 -> 1,947.2 tok/s` (+18.2%), `p4096` prefill `1,720.5 -> 2,026.9 tok/s` (+17.8%), decode `51.84 tok/s`.
+- **Intel SYCL (Arc B580 12 GB, Windows + WSL2) speedups:** Defaulted `HY4_FAT_ROWS=64` on SYCL (routing busy experts to oneMKL FP16 XMX GEMMs), removed the per-layer `cudaStreamSynchronize(s)` drain in `streamed_pipe`, seeded the single-GPU SYCL route from load-time probes, added load-time SYCL/oneMKL pre-warm, and enabled `MAYA_IQ_Q6_LPR8` and `MAYA_IQ_Q8_LPR16` by default on SYCL. Measured on Windows Arc B580 (`Hy4.1-Flash-Maya-XS-8GB`, `--kv q8 --drafting off`):
+  - First-prompt `p2048`: `66.7 -> 339.3 tok/s` mean / `350.6` peak (5.09x vs default, +32.2% vs `stream`).
+  - Steady-state `p2048`: `306.4 -> 399.3 tok/s` mean / `400.2` peak (+30.3%, 82.3-82.5% of ceiling); WSL2 steady `p2048` jumped from `~173` to `291.7 tok/s` (+68%).
+  - Steady-state `p8192`: `327.5 -> 421.7 tok/s` mean / `422.6` peak (+28.8%, 86.9-87.1% of ceiling).
+  - Decode: `12.12 -> 14.51-14.69 tok/s` mean (+19.7%; up to `15.09-15.88 tok/s` / +31.0% with 533 resident experts).
+- **Fixed multi-GPU layer-split silent prompt corruption (#2219, #2220 by @IronicDeGawd, #2227 by @Cass67):** Resets per-GPU `sFFE` and `helper_only` scratch state in `undo()`, `again()`, and on entry to `tensor_split()` when tensor parallel falls back to layer split, verified live on 2-GPU TP fallback and explicit layer split.
+- **Fixed `#2218` / `#2228` 2D `gridDim.y` overflow across `src/hy4/hy4_kernels.cu`:** Converted `f16_to_f32_2d`, sibling `q8_heads` (`T * H > 65535`), and all unbounded 2D row kernels in `hy4_kernels.cu` to grid-stride loops capped at `min(rows, 65535)`, verified at `70,016` rows on CUDA, HIP, and SYCL.
+- **Fixed 6 Hy4.1 runtime/VRAM/path/handle bugs and added watertight crash logging:**
+  - Sized `gp.xh16` using `kv_row()` (576) instead of `kv_lora` (512) in `scratch_bytes()` and `carve()` to stop a 512 KB OOB write into `gp.wband`.
+  - Moved `init_fp8_arena()` to the end of `Impl::load()` after `vis->load()`, honoring `o.reserve_of(gi)` plus unlent vision room and extra parallel session caches.
+  - Tightened `sh_bf16_out` guards to `gp.defer && tp_x_bf16_plan(tp) && !head_member()` to prevent BF16/FP32 corruption.
+  - Added `gp.abl_r != nullptr` guard in `hc_post_write`, fixed `Pack::load()` Windows `C:\...` path mapping via `file_path()`, and closed `self.log` on early `StrataEngine.__init__` exit.
+  - Added unbuffered `stderr`, C++ `try/catch` + `std::set_terminate`, POSIX crash signal handlers, Windows `SetUnhandledExceptionFilter`, `stdout`/`stderr` log teeing, `faulthandler`, main/thread excepthooks, `^maya-hy4:|^hy4 ` log extraction, and Windows NTSTATUS / POSIX signal exit formatting.
+- **Fixed Volta/Turing (`sm_70`/`sm_75`) flash warm-up failure:** Aligned `flash_on(const Gpu& gp)` in `src/hy4/hy4_model.cu` with `k::attn_flash()` (`gp.cc >= 80` by default) and preserved non-empty error messages.
+- **Fixed Windows Intel SYCL `/Zi` SPIR-V bloat and >10 min JIT stalls:** Guarded MSVC `/Zi` and `/DEBUG` away from `IntelLLVM` in `CMakeLists.txt` (shrinking `ds4_iq.cu.obj` from `91.8 MB` to `32.2 MB` and `hy4_kernels.cu` SPIR-V from `11.99 MB` to `1.79 MB`) and added opt-in `MAYA_HY4_SYCL_TARGETS`.
+- **Fixed AMD `gfx906` / `gfx90a` HIP `__nanosleep` compilation (#2213):** Replaced conditional expressions in `__builtin_amdgcn_s_sleep(...)` inside `include/maya/hip_compat/intrinsics.hpp` with constant-immediate branches (`8` vs `1`) for wave64 AMD targets (verified via isolated `gfx906` ROCm 7.14 compile + `s_sleep 1`/`8` assembly).
+- **Fixed Japanese Windows (`cp932`) model downloads (#2216):** Set `PYTHONIOENCODING=utf-8` and `PYTHONUTF8=1` on the `model_pull.py` child `maya.py --setup` process.
+
+### DeepSeek-V4.1-Flash (`maya-ds4`)
+- **Fixed Ubuntu 24.04 CUDA 12.0 build in `maya-ds4` (#2221):** Guards debug-only `cudaKernel_t` / `cudaGetKernel` lookup in `kernel_name()` (`src/ds4/ds4_model.cu`) with `CUDART_VERSION >= 12010` so stock CUDA 12.0 toolkits build cleanly.
+- **Fixed multi-GPU YOCO split-chunk remote KV staging (#2217, #2212):** Defers cross-GPU staging on the KV-only first half of a split YOCO source chunk (`layer 20`) and sends the full contiguous chunk once after the second half finishes. Restores `DS4_YOCO_CONE` (`--fast-prefill`) on multi-GPU layouts to explicit opt-in (`DS4_YOCO_CONE=1`, default off).
+- **Fixed Windows >64-CPU processor group pinning and NUMA discovery (#2201):** Enumerates physical cores across all processor groups via `RelationNumaNodeEx` (with fallback), sorts NUMA nodes by `NodeNumber`, and pins threads via `SetThreadGroupAffinity` while respecting explicit single-group affinity restrictions.
+- **DraftPolicy convex cost fit and zero-draft cooldown (#2200 by @embogomolov):** Replaces the affine verify-window cost fit with a centered ridge-regularized non-negative-curvature quadratic curve (`d >= 0`), unifies outlier weighting, and restores one-round zero-draft cooldown.
+- **Opt-in DSpark VRAM auto-yield policy (#2210 by @yeze):** Adds `MAYA_DS4_DSPARK_AUTO_YIELD` (default off).
+
+### NemoChonk (`maya-nemochonk`)
+- **Fixed RX 7900 XTX (`gfx1100`) cross-stream synchronization race:** Synchronizes `flush_mtp_pipe()` and `run_tokens_batch()` in `src/nemochonk/gpu/nc_gpu_backend.cu` between legacy stream `0` and non-blocking `devs_[0].stream`, resolving nondeterministic multi-image MTP token divergence.
+- **Reused-prefix vision encode skip and adaptive picture cache (#2215):** Splits prompt vision layout planning from encoding so pictures wholly inside a reused KV prefix skip the vision tower, and replaces the fixed 512 MiB / 64-entry cache cap with an adaptive `picture_lru_cache` (`1/32` of host RAM clamped to `512..4096` MiB, up to 512 entries, overridable via `MAYA_NC_VISION_CACHE_MIB`).
+- **Fixed TP P2P all-reduce slot alternation (#2202 by @ButterMeWaffle):** Guarantees consecutive 1-stage P2P all-reduces under `MAYA_NC_TP_IDX0=1` never share a buffer slot.
+- **Opt-in CUDA decode, MTP short vocab, and nostall host allocation (#2205, #2206, #2208 by @ButterMeWaffle):** Adds `MAYA_NC_BF16_TC_ROWS`, `MAYA_NC_MOE_FAST`, `MAYA_NC_MTP_DRAFT_VOCAB`, and Linux CUDA `MAYA_NC_HOST_ALLOC=nostall` (all off by default).
+
+### Contributors
+Thanks to @ButterMeWaffle (#2202, #2205, #2206, #2208), @Cass67 (#2227), @embogomolov (#2200), @IronicDeGawd (#2220), @yeze (#2210), and issue reporters @apollonpg-glitch, @bajkistellera1-web (#2217), @hogemaru321 (#2216), @kuchsk (#2201), @nocelic (#2213), @patrickh217 (#2221), @raman164 (#2228), @sociolog (#2218), @tanutanu56 (#2215), and @xinlai (#2212).
+
 ## v1.2.41 - 2026-12-25
 
 Adds the Hy4.1-Flash Maya-XS 8 GB GPU layout and opt-in refusal ablation engine/server support, completes the remaining `#2189` Hy4.1-Flash updates (default `--kv q8`, 1M-context TP shadow-KV DFly2 streaming, and multi-GPU prefill optimizations), delivers Blackwell `sm_120`/`sm_120a` optimizations across DeepSeek-V4, EXL3, and Mistral 5 Nano (`#2008`, `#2009`), adds DSpark sampled drafting and 2-block chaining (`#2014`), and fixes a multi-GPU CUDA chunk-signal deadlock in `maya-ds4` (`#1948`, `#2105`).
