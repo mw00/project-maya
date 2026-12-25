@@ -58,6 +58,44 @@ class Pure(unittest.TestCase):
         d = t.done()
         self.assertEqual((d["done"], d["prompt_eval_count"], d["eval_count"]), (True, 3, 2))
 
+    def test_nonresident_installed_model_name(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            current = root / "maya-qwen4-fitq-4.0bpw.json"
+            other = root / "maya-nemochonk-maya-s.json"
+            current.write_text(json.dumps({"model_name": "maya-qwen4-35b-a3b"}))
+            other.write_text(json.dumps({"model_name": "nemochonk-nano-95b"}))
+            for name in ("nemochonk-nano-95b", "nemochonk-nano-95b:latest", "nemochonk-nano-95b.json"):
+                self.assertEqual(model_api.find_config(root, name,
+                                 live_alias=("maya-qwen4-35b-a3b", current)), other)
+
+    def test_ambiguous_installed_alias_is_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = [root / "maya-one.json", root / "maya-two.json"]
+            for path in paths:
+                path.write_text(json.dumps({"model_name": "shared-name"}))
+            for order in (paths, list(reversed(paths))):
+                with mock.patch.object(model_api.models, "config_paths", return_value=order):
+                    for live in (None, ("shared-name", paths[0])):
+                        with self.subTest(order=order, live=live), self.assertRaisesRegex(ValueError, "ambiguous"):
+                            model_api.find_config(root, "shared-name", live_alias=live)
+
+    def test_alias_lookup_keeps_canonical_and_live_precedence(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            first, second = root / "maya-first.json", root / "maya-second.json"
+            first.write_text(json.dumps({"model_name": "first-display"}))
+            second.write_text(json.dumps({"model_name": first.stem}))
+            self.assertEqual(model_api.find_config(root, first.stem,
+                             live_alias=(first.stem, second)), first)
+            self.assertEqual(model_api.find_config(root, "first"), first)
+            self.assertEqual(model_api.find_config(root, "renamed-live",
+                             live_alias=("renamed-live", first)), first)
+            self.assertEqual(model_api.find_config(root, "first-display",
+                             live_alias=("first-display", first)), first)
+            self.assertIsNone(model_api.find_config(root, "display"))
+
     def test_names(self):
         import tempfile
         with tempfile.TemporaryDirectory() as td:
@@ -75,6 +113,39 @@ class Api(Served):
         super().setUp()
         self.svc.model_management = True
         self.run_name = model_api.public_name(self.cfg)
+
+    def test_nonresident_alias_load_and_inference(self):
+        self.svc.enable_residency(argparse.Namespace(
+            engine="mock", script=["</think>selected"], idle_unload=None,
+            gpu=None, tokenizer="missing", fit_max_tokens=False))
+        target = model_api.models.read(self.other)["model_name"]
+        code, result = self.req("POST", "/models/load", {"model": target})
+        self.assertEqual(code, 200, result)
+        self.assertEqual(Path(self.svc.config_path), self.other)
+        code, result = self.req("POST", "/models/load", {"model": self.cfg.stem})
+        self.assertEqual(code, 200, result)
+        code, result = self.req("POST", "/v1/chat/completions", {
+            "model": target, "messages": [{"role": "user", "content": "hi"}], "stream": False})
+        self.assertEqual(code, 200, result)
+        self.assertEqual(result["model"], target)
+        self.assertEqual(Path(self.svc.config_path), self.other)
+
+    def test_ambiguous_alias_is_400_without_switching(self):
+        self.svc.enable_residency(argparse.Namespace(
+            engine="mock", script=["</think>selected"], idle_unload=None,
+            gpu=None, tokenizer="missing", fit_max_tokens=False))
+        cfg = model_api.models.read(self.other)
+        cfg["model_name"] = "duplicate-alias"
+        self.other.write_text(json.dumps(cfg))
+        self.other.with_name("maya-duplicate.json").write_text(json.dumps(cfg))
+        old_engine = self.svc.engine
+        for route in ("/models/load", "/v1/chat/completions"):
+            code, result = self.req("POST", route, {
+                "model": "duplicate-alias", "messages": [{"role": "user", "content": "hi"}], "stream": False})
+            self.assertEqual(code, 400, result)
+            self.assertIn("ambiguous", str(result))
+            self.assertIs(self.svc.engine, old_engine)
+            self.assertEqual(Path(self.svc.config_path), self.cfg)
 
     def raw(self, method, path, body=None, headers=None):
         h = {"Content-Type": "application/json"}
@@ -187,6 +258,20 @@ class Api(Served):
             restart.assert_called_once()
             s, body, _ = self.raw("POST", "/models/load", {"model": other})   # (llama.cpp's load names it too)
         self.assertEqual(s, 503)
+
+    def test_swap_on_request_in_place(self):
+        other = model_api.public_name(self.other)
+        msg = [{"role": "user", "content": "hi"}]
+        s, b = self.req("POST", "/api/chat", {"model": other, "messages": msg})
+        self.assertEqual(s, 409)                                 # (not started by maya.sh: cannot switch itself)
+        self.svc.enable_residency(mock.Mock(engine='mock', script=['</think>hello'], idle_unload=None,
+                                             gpu=None, tokenizer='missing', fit_max_tokens=False))
+        with mock.patch.object(Service, '_restart_into') as restart:
+            s, body, h = self.raw('POST','/api/chat',{'model':other,'messages':msg,'stream':False})
+            self.assertEqual(s, 200, body)
+            self.assertEqual(self.svc.config_path, str(self.other))
+            self.assertEqual(self.raw('POST','/models/load',{'model':other})[0], 200)
+            restart.assert_not_called()
 
     def test_delete_keeps_what_another_model_runs_from(self):
         l = glm_quant(self.d, "Maya-L")

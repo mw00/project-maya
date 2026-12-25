@@ -819,6 +819,52 @@ class PageLogic(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         return json.loads(r.stdout.strip().splitlines()[-1])
 
+    def test_residency_status_tracks_drain_loading_and_ready(self):
+        got = self.node("""
+const {status} = await import(web + "/sidebar.js");
+st.S.conn = "ok";
+st.S.health = {model: "old"};
+st.S.metrics = {engine: {model: "old"}, live: {state: "idle"},
+                swap: {state: "loading", target: "maya-new.json", phase: "draining"}};
+const draining = {active: sv.activeSwitch().target, text: status().text};
+st.S.metrics.swap.phase = "loading";
+const loading = status().text;
+st.S.metrics.swap.state = "ready";
+console.log(JSON.stringify({draining, loading, ready: sv.activeSwitch()}));""")
+        self.assertEqual(got['draining'], {'active': 'maya-new.json',
+                                           'text': 'Switching · finishing requests'})
+        self.assertEqual(got['loading'], 'Switching · loading model')
+        self.assertIsNone(got['ready'])
+
+    def test_residency_poll_refreshes_health_only_after_ready(self):
+        got = self.node("""
+const events = [], fetched = [];
+globalThis.dispatchEvent = (e) => events.push(e.type);
+globalThis.setTimeout = () => 0;
+st.S.health = {model: "old", model_label: "old"};
+st.S.view = "chat";
+let metrics = {engine: {model: "old", model_label: "old", config: "maya-old.json"},
+               live: {state: "idle"}, swap: {state: "loading", target: "maya-new.json", phase: "draining"}};
+globalThis.fetch = async (url) => {
+  fetched.push(url);
+  return {ok: true, status: 200, json: async () => url === "health"
+    ? {model: "new", model_label: "new", defaults: {temperature: 0.25}} : metrics};
+};
+await sv.poll();
+const during = {health: st.S.health.model, fetched: [...fetched], events: [...events]};
+metrics = {engine: {model: "new", model_label: "new", config: "maya-new.json"},
+           live: {state: "idle"}, swap: {state: "ready", target: "maya-new.json"}};
+await sv.poll();
+await sv.poll();
+console.log(JSON.stringify({during, health: st.S.health.model, fetched, events,
+                           active: sv.activeSwitch()}));""")
+        self.assertEqual(got['during'], {'health': 'old', 'fetched': ['metrics'],
+                                         'events': ['maya:models']})
+        self.assertEqual(got['health'], 'new')
+        self.assertEqual(got['fetched'], ['metrics', 'metrics', 'health', 'metrics'])
+        self.assertEqual(got['events'], ['maya:models', 'maya:models'])
+        self.assertIsNone(got['active'])
+
     def test_glm53_keeps_its_own_chat_defaults(self):
         # GLM-5.3 (744B, "glm-5.3") and GLM-5.3-Flash shared "maya.sampling" before v1.1.59: the 744B gets its own
         # key, which starts once from what was saved there - Flash's stays as it was, and nothing is lost

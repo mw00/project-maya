@@ -51,6 +51,19 @@ import traceback
 import urllib.request
 import uuid
 import socketserver
+# systemd socket activation (maya.socket): maya.py hands the listening socket over as a file
+# descriptor (MAYA_LISTEN_FD). Take ownership right away - our own dup, wrapped and held in a
+# module global - before any import or startup step can lose the raw fd number (a close of it
+# mid-startup makes later opens cycle through that number). server_bind() then serves on this
+# object's socket; the original fd is left open as a harmless duplicate.
+_LISTEN_SOCK = None
+_lfd_raw = os.environ.get("MAYA_LISTEN_FD")
+if _lfd_raw:
+    try:
+        # our own dup, wrapped and held: Python owns the fd from here on (see server_bind)
+        _LISTEN_SOCK = socket.socket(fileno=os.dup(int(_lfd_raw)))
+    except OSError:
+        _LISTEN_SOCK = None
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterator, Protocol
@@ -60,7 +73,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
 from serve import ds4_vision, gpu_map, hy4_vision, ling_vision, loop_guard, mm3_vision, model_api, model_pull, models, savings  # noqa: E402
-from serve import attach, mixed_gpus  # noqa: E402
+from serve import attach, mixed_gpus, runtime_process  # noqa: E402
 from serve import glm_link  # noqa: E402  GLM on an AMD APU + an NVIDIA card ("mixed_gpus")
 from serve import qwen4moe_vision  # noqa: E402  Qwen4: its own Qwen3-VL tower runs in maya-qwen4moe
 from serve import nemochonk_vision  # noqa: E402  NemoChonk: its Pixtral tower runs in maya-nemochonk
@@ -1455,19 +1468,48 @@ class StrataEngine:
 
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None):
+        # The assignment in build_runtime (and a direct restart) has not yet
+        # returned an engine to its caller. Own the handle here, even if READY
+        # parsing, a callback or cancellation raises during construction.
+        self.proc = None
+        self.log = subprocess.DEVNULL
+        self._loading = threading.Event()
+        self._ready_timer = None
+        try:
+            self._initialize(exe, args, cwd, log, env)
+        except BaseException:
+            self.ended = True
+            try:
+                try:
+                    grace = min(5.0, float(os.environ.get("MAYA_ENGINE_QUIT_S") or 50))
+                except ValueError:
+                    # Invalid shutdown config must not skip cleanup or mask
+                    # the original startup failure/cancellation.
+                    grace = 5.0
+                runtime_process.abort(self.proc, grace=grace)
+            finally:
+                if self.log is not subprocess.DEVNULL:
+                    self.log.close()
+            raise
+        finally:
+            self._loading.set()
+            if self._ready_timer is not None:
+                self._ready_timer.cancel()
+
+    def _initialize(self, exe, args, cwd, log, env):
         self.spawn = (exe, list(args), cwd, log, env)   # to start it again after it died (issue #27)
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack")}
         self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
         self.log_path = log
         self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
-        loading = threading.Event()                     # set once READY: the narrator below stops
+        loading = self._loading                         # set once READY, or if construction fails
         log_start = os.path.getsize(log) if log else 0
         if log:
             threading.Thread(target=narrate_start, args=(log, log_start, args, loading),
                              daemon=True).start()
         if Path(str(exe)).stem.lower() == "maya-hy4":   # (the Models page: the cards' VRAM in use without the engine's own)
             models.hy4_note_before_start()
-        self.proc = subprocess.Popen([exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        self.proc = runtime_process.popen([exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env)
         track_spawned(self.proc)
         self.helper_relay = HelperRelay(log, log_start, self.proc) if log else None
@@ -1499,11 +1541,11 @@ class StrataEngine:
                 print(f"[maya] the engine did not become ready in {ready_s:g} s: killing it "
                       "(a wedged start - see the engine's log)", flush=True)
                 try:
-                    self.proc.kill()
+                    runtime_process.kill(self.proc)  # includes a native helper holding stdout open
                 except OSError:
                     pass
 
-        ready_timer = threading.Timer(ready_s, _ready_expired)
+        ready_timer = self._ready_timer = threading.Timer(ready_s, _ready_expired)
         ready_timer.daemon = True
         ready_timer.start()
         try:                             # a ready-made engine's BUILD.json says its version
@@ -1535,8 +1577,8 @@ class StrataEngine:
             ready_timer.cancel()
         loading.set()
         if self.max_context <= 0:
-            # its output closed: it is gone, even before the OS says so (as _pump) - alive() is False at once, not
-            # only after the process is reaped (a busy CI runner saw it alive right after a failed restart)
+            # EOF ends the protocol, not necessarily the process. __init__ owns
+            # failed startup cleanup and reaps it before returning the failure.
             if self.helper_relay is not None:
                 self.helper_relay.drain()
             self.ended = True
@@ -2634,7 +2676,11 @@ class Vision:
         self.lock = threading.RLock()
         self.cache: dict[str, tuple[Path, int]] = {}
         if start:
-            self._start()
+            try:
+                self._start()
+            except BaseException:
+                shutil.rmtree(self.dir, ignore_errors=True)
+                raise
 
     def _start(self):
         if self.lend is not None:
@@ -2649,7 +2695,7 @@ class Vision:
                     (["--threads", str(self.cpu_threads)] if self.cpu_threads and "--threads" not in args else [])
                 env = dict(env if env is not None else os.environ, CUDA_VISIBLE_DEVICES="")
         try:
-            self.proc = subprocess.Popen(args + (["--no-warmup"] if self.lend is not None or self.room is not None
+            self.proc = runtime_process.popen(args + (["--no-warmup"] if self.lend is not None or self.room is not None
                                                  else []),
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                          stderr=self.log or subprocess.DEVNULL, text=True, encoding="utf-8",
@@ -2658,8 +2704,12 @@ class Vision:
             line = self.proc.stdout.readline()
             if not line.startswith("READY"):
                 raise RuntimeError("the vision encoder did not start: " + line.strip())
-        except Exception:
-            self._stop()
+        except BaseException:
+            try:
+                runtime_process.abort(self.proc)
+            finally:
+                self.proc = None
+                self._stop()  # settle borrowed engine memory; keep an on-demand encoder's cache
             raise
 
     def _stop(self):
@@ -3011,6 +3061,31 @@ def gpu_list(cfg: dict) -> list[int]:
     return [int(str(x).strip()) for x in items if str(x).strip() != ""]
 
 
+def engine_spawn_from_config(cfg, *, env=None, cache_file=None):
+    """Shared launch preflight. Never rebuild, calibrate or edit the target on a swap."""
+    exe = cfg.get('exe')
+    if not exe or not Path(exe).is_file():
+        raise ValueError(f'engine missing: {exe}')
+    args = cfg.get('args') or []
+    target = next((models.flag(args, k) for k in ('--model', '--gguf', '-m', '--pack', '--glm-pack')
+                   if k in args[:-1]), None)
+    files = [Path(cfg.get('tokenizer') or '.') / 'vocab.json']
+    if target or Path(exe).name.startswith('maya-'):
+        files.append(target)
+    if models.family(cfg) == 'qwen4moe':
+        files.extend(models.Q4S.model_files(cfg))
+    if '--mmproj' in args:
+        files.append(models.flag(args, '--mmproj'))
+    for path in files:
+        if not path or not Path(path).exists():
+            raise ValueError(f'model or tokenizer file missing: {path}')
+    if cfg.get('cwd') and not Path(cfg['cwd']).is_dir():
+        raise ValueError('engine working directory missing')
+    if env is None:
+        env = engine_environment(cfg, cache_file or Path('vision-memory.json'))
+    return exe, engine_args(cfg), cfg.get('cwd'), cfg.get('log'), env
+
+
 def engine_args(cfg: dict) -> list[str]:
     """The engine's arguments: the config's, and with several GPUs the layer split across them ("layer_split" in the
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32")."""
@@ -3251,12 +3326,12 @@ def child_env(cfg: dict) -> dict:
                 env["IK2_DRAFT_IDS"] = str(ids)
     # Qwen4-35B-A3B (maya-qwen4moe --drafting auto): the requests its first start measures drafting on - a chat, a
     # code and a plain one in the model's own template, its own tokenizer's ids, written once in the data folder.
-    # Only for auto: any other --drafting already says what to draft with (off on the CPU, the MTP block on a GPU)
+    # Only for auto: every other --drafting already says what to draft with.
     if models.family(cfg) == "qwen4moe" and "MAYA_Q4_DRAFT_IDS" not in env:
         args = cfg.get("args") or []
         # (a config that names no mode: the engine's own default, auto - a config written by anything but today's
         #  setup starts in auto too, and the engine ignores the ids in every other mode)
-        how = args[args.index("--drafting") + 1] if "--drafting" in args[:-1] else "auto"
+        how = models.qwen4moe_draft_of(args)
         if how == "auto":
             ids = qwen4_draft_ids(cfg)
             if ids is not None:
@@ -3657,6 +3732,11 @@ class RequestStat:
         self.prefill_tok_s_mean = None                  # its prompt-read rate (tokens/s) - its own PP lines
         self.base = None                                # (time, generated) at the window's start: the rate counts from it
         self.samples = collections.deque(maxlen=4096)   # the samples inside the window, oldest first
+        self.model = None                               # runtime ID at admission
+        self.switch_s = 0
+        self.load_s = 0
+        self.api = None
+        self.prompt_excerpt = None
 
     def clear(self):
         self.base = None
@@ -3683,6 +3763,17 @@ class RequestStat:
         if t1 - start[0] >= RATE_MIN_SPAN_S:
             return max(0.0, (n1 - start[1]) / (t1 - start[0]))
         return (n1 - start[1] + 1) / max(RATE_MIN_SPAN_S, now - start[0])
+
+
+from serve.residency import LoadDenied, LoadRejected, Residency, Unavailable
+
+
+def model_switching_enabled(cfg):
+    """Listener-wide experimental policy; model management authorization is still required."""
+    env = cfg.get('env') or {}
+    value = env.get(maya_names.read_as('MAYA_MODEL_SWITCHING'),
+                    env.get('MAYA_MODEL_SWITCHING', os.getenv('MAYA_MODEL_SWITCHING', '0')))
+    return str(value).strip().lower() in ('1', 'true', 'on', 'yes')
 
 
 class Service:
@@ -3715,6 +3806,9 @@ class Service:
         self.latest_request: RequestStat | None = None  # the request that last got the engine
         self.live_requests: list[RequestStat] = []      # every request in the server now (queued, reading or writing)
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
+        # Consent is listener-wide and off by default: API authentication alone is not consent
+        # to retain decoded system/tool text. In-memory only; bounded by history's 500 rows.
+        self.monitor_prompts = os.getenv('MAYA_MONITOR_PROMPTS', '0').strip().lower() in ('1', 'true', 'on', 'yes')
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "decode_ms": 0.0,
@@ -4047,14 +4141,35 @@ class Service:
             with self._engine_start:
                 use(alone)
 
+    def _sync_engine_lifecycle(self):
+        """Publish the actual resident after restart/recovery, before releasing its pin."""
+        self.unloaded = hasattr(self.engine, 'alive') and not self.engine.alive()
+        places = max(1, int(getattr(self.engine, 'multi', 0) or 1))
+        if places != self.fifo.capacity:
+            self.fifo.set_capacity(places)
+        gate = self.residency
+        if gate:
+            with gate.cv:
+                gate.capacity = places
+                state = 'unloaded' if self.unloaded else 'ready'
+                if gate.state == 'loading':
+                    # A swap queued behind this pinned mutation must retain its
+                    # transition, but reject planning against the *new* resident state.
+                    if gate.load_started is None:
+                        gate._before_load = state
+                else:
+                    gate.state = state
+                gate.cv.notify_all()
+
     def ensure_engine(self):
         """The engine running (the caller holds the FIFO): started again after an idle unload, or after it died in an
         earlier request (issue #27) instead of failing every request.  With --parallel several requests hold a place
         each: the first one starts it, the others wait for that start."""
-        if not hasattr(self.engine, "alive") or self.engine.alive():
+        if not hasattr(self.engine, "alive"):
             return
         with self._engine_start:
             if self.engine.alive():                      # (another request started it meanwhile)
+                self._sync_engine_lifecycle()
                 return
             if self.unloaded:
                 print("[maya] loading the model again after an idle unload (a minute or so) ...", flush=True)
@@ -4062,18 +4177,28 @@ class Service:
                 code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
                 print(f"[maya] the engine had stopped (exit code {code}); starting it again "
                       "(a minute or two) ...", flush=True)
-            self.engine.restart()
-            self.unloaded = False
+            try:
+                self.engine.restart()
+            finally:
+                self._sync_engine_lifecycle()
             with self.status_lock:
                 self.last_request_at = time.time()
-            # the FIFO's places are the conversations the restarted engine reports: a start that came back with other
-            # numbers (a different --parallel, no multi= at all) queued or over-admitted every request from here on
-            places = max(1, int(getattr(self.engine, "multi", 0) or 1))
-            if places != self.fifo.capacity:
-                self.fifo.set_capacity(places)
             print("[maya] the engine is running again", flush=True)
 
     def unload(self, idle_for: float | None = None) -> str:
+        g = self.residency
+        if g is None:
+            return self._unload(idle_for)
+        with g.cv:
+            if g.active or g.queue or g.state == 'loading':
+                return 'busy'
+            result = self._unload(idle_for)
+            if result == 'unloaded':
+                g.state = 'unloaded'
+                g.cv.notify_all()
+            return result
+
+    def _unload(self, idle_for: float | None = None) -> str:
         """End the engine between requests: "unloaded", "not loaded", "busy" (a request is running or waiting, a context
         reload is on, or - with idle_for - one ran more recently than that) or "unsupported"."""
         if not (hasattr(self.engine, "close") and hasattr(self.engine, "restart") and hasattr(self.engine, "alive")):
@@ -4163,16 +4288,35 @@ class Service:
         """Reload the engine with an n-token context (the dashboard's Context size), on a thread: after the request in
         flight; new requests get a 503 meanwhile.  A start that fails (the context does not fit) puts the old one back;
         a good one is saved into the run config, so the next start keeps it."""
-        lim = self.context_limits()
-        if not lim["min"] <= n <= lim["max"]:
-            raise ValueError(f"the context must be between {lim['min']} and {lim['max']} tokens")
-        with self.status_lock:
-            if self.reload and self.reload.get("state") in ("waiting", "running"):
-                raise ValueError("the model is already reloading")
-            self.reload = {"state": "waiting", "from": self.engine.max_context, "to": n, "started": time.time(),
-                           "error": None}
-            reload = dict(self.reload)
-        threading.Thread(target=self._reload, args=(reload["from"], n), daemon=True).start()
+        gate = self.residency
+        with gate.cv if gate else contextlib.nullcontext():
+            if gate and gate.state not in ('ready', 'unloaded'):
+                raise ValueError('the model is switching or loading; try again when it is done')
+            if gate and gate.active:
+                raise ValueError('the model has active requests or preparation; try again when it is idle')
+            lim = self.context_limits()
+            if not lim["min"] <= n <= lim["max"]:
+                raise ValueError(f"the context must be between {lim['min']} and {lim['max']} tokens")
+            with self.status_lock:
+                if self.reload and self.reload.get("state") in ("waiting", "running"):
+                    raise ValueError("the model is already reloading")
+                self.reload = {"state": "waiting", "from": self.engine.max_context, "to": n, "started": time.time(),
+                               "error": None}
+                reload = dict(self.reload)
+            identity = (self.engine, self.config_path)
+            if gate:
+                # Reserve before starting the thread: a concurrent swap must drain this
+                # mutation just like a request, including the config write at its end.
+                gate.active += 1
+            try:
+                threading.Thread(target=self._reload, args=(reload["from"], n, identity, gate), daemon=True).start()
+            except BaseException:
+                if gate:
+                    gate.active -= 1
+                    gate.cv.notify_all()
+                with self.status_lock:
+                    self.reload = None
+                raise
         return reload
 
     def _restart_with(self, n: int):
@@ -4192,8 +4336,22 @@ class Service:
             time.sleep(float(os.environ.get("MAYA_MOCK_RELOAD_S", "2")))
             self.engine.max_context = n
 
-    def _reload(self, old: int, n: int):
+    def _reload(self, old: int, n: int, identity=None, gate=None):
+        try:
+            self._reload_context(old, n, identity)
+        finally:
+            if gate:
+                with gate.cv:
+                    gate.active -= 1
+                    gate.cv.notify_all()
+
+    def _reload_context(self, old: int, n: int, identity=None):
         with self.fifo:                                  # the request in flight finishes first
+            if identity is not None and (self.engine is not identity[0] or self.config_path != identity[1]):
+                with self.status_lock:
+                    self.reload.update(state='failed', error='the resident model changed before context reload',
+                                       ended=time.time())
+                return
             with self.status_lock:
                 self.reload["state"] = "running"
             print(f"[maya] reloading the model with a {n}-token context (was {old}) ...", flush=True)
@@ -4209,9 +4367,7 @@ class Service:
                     self._restart_with(old)
                 except Exception as e2:  # noqa: BLE001
                     err += f"; starting again with {old} failed too ({e2}) - the next request tries once more"
-            places = max(1, int(getattr(self.engine, "multi", 0) or 1))   # the reloaded engine's conversations
-            if places != self.fifo.capacity:
-                self.fifo.set_capacity(places)
+            self._sync_engine_lifecycle()
             if err is None:
                 self._save_context(n)
                 print(f"[maya] the model runs with a {n}-token context now", flush=True)
@@ -4303,13 +4459,17 @@ class Service:
         """The dashboard's Port: where the server listens, and whether a new port can apply at once (maya.py started
         this server and starts it again on the saved port) or only from the next start."""
         host, port = getattr(self, "listen", None) or ("127.0.0.1", None)
-        return {"port": port, "host": host, "restarts": bool(os.environ.get("MAYA_RESTART_ON_UPDATE")),
-                "saved": bool(self.config_path), "restarting": getattr(self, "port_restart", None)}
+        return {"port": port, "host": host,
+                "restarts": bool(os.environ.get("MAYA_RESTART_ON_UPDATE")) and _LISTEN_SOCK is None,
+                "saved": bool(self.config_path) and _LISTEN_SOCK is None,
+                "restarting": getattr(self, "port_restart", None)}
 
     def set_port(self, n: int) -> dict:
         """The dashboard's Port: n saved into the run config (and Maya's start scripts for it), then - when maya.py
         started this server - the server ends with RESTART_EXIT after the request in flight, and maya.py starts it again
         on n.  The port must be free on this server's address now (a busy one: an error, nothing saved)."""
+        if _LISTEN_SOCK is not None:
+            raise ValueError("this port is managed by systemd; change the socket unit instead")
         host, port = getattr(self, "listen", None) or ("127.0.0.1", None)
         if not 1024 <= n <= 65535:
             raise ValueError("the port must be a number from 1024 to 65535")
@@ -4366,11 +4526,25 @@ class Service:
         """Where the configs are: beside this server's own (maya.py's folder)."""
         return Path(self.config_path).parent if self.config_path else ROOT
 
+    def switch_info(self):
+        g = self.residency
+        if g is None:
+            return None
+        with g.cv:
+            phase = ('draining' if g.load_started is None else 'cold_load' if g.cold else 'loading') if g.state == 'loading' else None
+            info = {'state': g.state, 'target': g.target, 'phase': phase,
+                    'elapsed_s': round(time.monotonic() - g.hold_started, 1) if phase else None,
+                    'error': str(g.failure) if g.state == 'failed' else None,
+                    'persistence_error': getattr(self, 'residency_persistence_error', None)}
+        if phase and info['target']:
+            info['target_model'] = models.read(self.models_root() / info['target']).get('model_name')
+        return info
+
     def models_info(self) -> dict:
         """The configs the setup wrote, the running one marked, each with its engine settings; whether a switch or a
         change to the running one can start Maya again at once (maya.py started this server)."""
         out = models.listing(self.models_root(), self.config_path)
-        out.update(restarts=bool(os.environ.get("MAYA_RESTART_ON_UPDATE")),
+        out.update(can_switch_in_place=self.residency is not None, swap=self.switch_info(), restarts=bool(os.environ.get("MAYA_RESTART_ON_UPDATE")),
                    running=Path(self.config_path).name if self.config_path else None,
                    restarting=getattr(self, "model_restart", None),
                    deleted=getattr(self, "deleted", None),          # (the model running before, deleted at this start)
@@ -4453,12 +4627,102 @@ class Service:
               flush=True)
         return {**self.turbo_info(), "restarting_now": restarts, "changed": out["changed"]}
 
+    residency = None
+
+    def enable_residency(self, args):
+        self.launch = args
+        self.residency = Residency(Path(self.config_path).name, self.swap_engine, self.fifo.capacity)
+
+    def validate_load(self, p):
+        if self.launch.engine == 'maya':
+            engine_spawn_from_config(models.read(p), env={})
+
+    def swap_engine(self, name):
+        """Only called by the serialized worker, after HTTP preparation and generation drain."""
+        import copy
+        # A queued target can change after the HTTP preflight. Reject final planning errors
+        # explicitly so the worker retains the still-usable resident and its capacities.
+        try:
+            p = self._model_path(name)
+            cfg = models.read(p)
+            a = copy.copy(self.launch)
+            a.config = str(p)
+            if a.gpu is not None:
+                cfg['gpu'] = a.gpu
+            if a.engine == 'maya':
+                engine_spawn_from_config(cfg, env={})
+            a.tokenizer = cfg.get('tokenizer') or 'missing'
+        except Exception as exc:
+            raise LoadRejected(str(exc)) from exc
+        if self._is_running(p) and self.residency.failure is None:
+            # A queued same-model load may drain behind a context reload that
+            # already restored READY. Reuse that resident instead of replacing it.
+            with self.fifo:
+                self.ensure_engine()
+            return self.fifo.capacity
+        start = time.monotonic()
+        with self.fifo, self._engine_start:
+            if self.stopping:
+                raise Unavailable('server stopping')
+            try:
+                prepared = prepare_runtime(a, cfg)
+            except (Exception, SystemExit) as exc:
+                raise LoadRejected(str(exc)) from exc
+            print(f'[maya] swap: drained; closing {self.model} for {name}', flush=True)
+            if self.vision:
+                self.vision.close()
+            proc = getattr(self.engine, 'proc', None)
+            if (not self.unloaded or (proc is not None and proc.poll() is None)
+                    or (hasattr(self.engine, 'alive') and self.engine.alive())):
+                # An unload/ended flag is not proof of process exit. Never lose
+                # ownership of a live outgoing child, including a failed restart.
+                if hasattr(self.engine, 'close'):
+                    self.engine.close()
+                    if proc is not None:
+                        proc.wait(timeout=20)
+                    pid = getattr(proc, 'pid', None)
+                    if pid:
+                        wait_gpu_release(pid)
+                self.unloaded = True
+            fresh = build_runtime(a, cfg, prepared=prepared)
+            # Listener policy, history, queues, jobs and locks belong to the server.
+            fields = ('engine tok template model vision fit_max_tokens sampling_defaults default_effort '
+                      'shared shared_path config_path savings model_dir pack_model_name model_label '
+                      'trained_context lookup dspark idle_unload_s keep_alive_s stop_ids ds_user_id '
+                      'ds_system_id ling_human_seq stop_texts think_budget think_budget_max think_end_id '
+                      'think_open_id think_close_ids think_text_id eos_ids q4_turns q4_call_id literals '
+                      'ablate_why loop_guard gpu_index gpu_indices backend ik2_hidden_think')
+            self.__dict__.update({k: getattr(fresh, k, None) for k in fields.split()})
+            # Lazy token tables, prompt memos and written slot hints belong to the old runtime.
+            for k in ('_prompt_memo', '_lit_memo', '_ds_turn_spec', '_special_id_set', '_think_stops', '_written'):
+                self.__dict__.pop(k, None)
+            self.fifo.set_capacity(fresh.fifo.capacity)
+            # Readers and static device maps are fixed when a sampler starts.
+            # Retire the outgoing sampler (not its shared NVML reader process),
+            # then bind the replacement engine's watchdog to this live service.
+            tel = getattr(self, 'telemetry', None)
+            if tel is not None:
+                tel.stop()
+                self.telemetry = None
+            self.start_telemetry()
+            self.unloaded = False
+            self.last_request_at = time.time()  # #1529: don't immediately idle-unload a manual load
+            self.residency_persistence_error = None
+            try:
+                models.remember_config(p)
+            except Exception as exc:
+                # READY is usable even if the atomic startup pointer could not be saved.
+                # Retain both admission capacities; never tear down a healthy new engine.
+                self.residency_persistence_error = (f'{p.name} is running, but its startup selection was not saved: '
+                                                    f'{exc}; a restart may restore the last saved model')
+                print(f'[maya] {self.residency_persistence_error}', flush=True)
+            print(f'[maya] swap: {name} ready in {time.monotonic()-start:.3f}s', flush=True)
+            self.finish_delete()
+            return self.fifo.capacity
+
     def switch_model(self, name) -> dict:
-        """The Models page's Switch: the config `name` becomes the most recently used one (a start without --config
-        picks it), and when maya.py started this server it ends with RESTART_EXIT after the request in flight, leaving
-        maya.py a note (models.SWITCH_FILE) to start that config, on this port."""
         p = self._model_path(name)
-        if self._is_running(p):
+        if self._is_running(p) and (not self.residency or self.residency.state == 'ready'):
             raise ValueError(f"{p.name} is the model running now")
         cfg = models.read(p)
         why = models.missing(cfg)                        # (maya.py would stop at it: no model would run)
@@ -4468,6 +4732,10 @@ class Service:
         if models.own_defaults(p):                       # (its model's own sampling and level, as the setup writes)
             print(f"[maya] {p.name}: its model's own sampling and thinking level written into it", flush=True)
         os.utime(p)
+        if self.residency:
+            self.validate_load(p)
+            self.residency.load(p.name)
+            return {'to': p.name, 'model': cfg.get('model_name') or '', 'restarts': False, 'switching': True}
         restarts = bool(os.environ.get("MAYA_RESTART_ON_UPDATE"))
         if restarts:
             self._restart_into(p, "switch")
@@ -4498,7 +4766,7 @@ class Service:
     def _delete_running(self, p: Path, files: bool, then) -> dict:
         if not then:
             raise ValueError(f"{p.name} is the model running now: pick the model Maya switches to first")
-        if not os.environ.get("MAYA_RESTART_ON_UPDATE"):
+        if not self.residency and not os.environ.get("MAYA_RESTART_ON_UPDATE"):
             raise ValueError("this server was not started by maya.sh or START-MAYA.bat, so it cannot switch to another "
                              f"model by itself: start another model, then delete {p.name}")
         if files:                                        # (checked now: the next server only reports)
@@ -4789,6 +5057,51 @@ class Service:
         with self.status_lock:
             return self._prefill_tok_s_mean_locked()[0]
 
+    PROMPT_HEAD_TOKENS, PROMPT_TAIL_TOKENS = 2048, 512
+    PROMPT_HEAD_CHARS, PROMPT_TAIL_CHARS = 8192, 2048
+
+    def _prompt_excerpt(self, ids):
+        if not self.monitor_prompts:
+            return None
+        try:
+            n = len(ids)
+            if n <= self.PROMPT_HEAD_TOKENS + self.PROMPT_TAIL_TOKENS:
+                text = self.tok.decode(list(ids))
+                cap = self.PROMPT_HEAD_CHARS + self.PROMPT_TAIL_CHARS
+                if len(text) <= cap:
+                    return {'tokens': n, 'text': text, 'omitted': 0}
+                return {'tokens': n, 'head': text[:self.PROMPT_HEAD_CHARS],
+                        'tail': text[-self.PROMPT_TAIL_CHARS:], 'omitted': 0, 'text_truncated': True}
+            head = self.tok.decode(list(ids[:self.PROMPT_HEAD_TOKENS]))
+            tail = self.tok.decode(list(ids[-self.PROMPT_TAIL_TOKENS:]))
+            return {'tokens': n, 'head': head[:self.PROMPT_HEAD_CHARS],
+                    'tail': tail[-self.PROMPT_TAIL_CHARS:],
+                    'text_truncated': len(head) > self.PROMPT_HEAD_CHARS or len(tail) > self.PROMPT_TAIL_CHARS,
+                    'omitted': n - self.PROMPT_HEAD_TOKENS - self.PROMPT_TAIL_TOKENS}
+        except Exception:
+            return None  # Missing/broken decode must not change inference responses.
+
+    def request_prompt(self, rid):
+        """One exact live/history id; never reconstruct from the current engine or another row."""
+        if not self.monitor_prompts or not rid.isascii() or not rid.isdecimal() or len(rid) > 20:
+            return 404, {'error': 'prompt unavailable (retention is off or request not found)'}
+        n = int(rid)
+        with self.status_lock:
+            for stat in self.live_requests:
+                if stat.id == n:
+                    prompt = stat.prompt_excerpt
+                    break
+            else:
+                prompt = next((r.get('prompt') for r in self.history if r.get('id') == n), None)
+        if prompt is None:
+            gate = self.residency
+            if gate is not None:
+                with gate.cv:
+                    if any(row['id'] == n for row, _, _ in gate.observed.values()):
+                        return 200, {'id': n, 'state': 'model_queue'}
+            return 404, {'error': 'prompt unavailable (not retained or history expired)'}
+        return 200, {'id': n, 'prompt': prompt}
+
     def metrics(self, all_requests=False) -> dict:
         """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
         the hardware (with a minute of history per series)."""
@@ -4837,6 +5150,7 @@ class Service:
         live["requests"] = live_rows
         engine = {"model": self.model, "model_label": self.model_label, "max_context": self.engine.max_context,
                   "images": self.vision is not None,
+                  "config": Path(self.config_path).name if self.config_path else None,
                   **dict(getattr(self.engine, "info", {}) or {}), "maya_version": MAYA_VERSION,
                   "trained_context": self.trained_context,
                   **({"dspark": self.dspark} if self.dspark is not None else {})}
@@ -4856,8 +5170,29 @@ class Service:
                                                "cpu", "ram", "disk_mb", "engram_ms")}}   # (the last four: DeepSeek's)
         hw = dict(tel["now"])
         cards = hw.pop("vram", None)                      # (each card's processes: for the GPU map only)
-        return {"engine": engine, "live": live, "tiers": tiers, "gpu_map": self._gpu_map(cards),
-                "requests": hist[::-1][:None if all_requests else 12],
+        queued = [r for r in live_rows if r['state'] == 'queued']
+        inflight = [r for r in live_rows if r['state'] != 'queued']
+        model_queued = 0
+        if self.residency is not None:
+            g = self.residency
+            with g.cv:
+                tick = time.monotonic()
+                clocks = g.clocks(tick)
+                load_phase = ('draining' if g.load_started is None else 'cold_load' if g.cold else 'loading') if g.state == 'loading' else None
+                for row, since, clocks_at in g.observed.values():
+                    queued.append({**row, "state": "model_queue", "waited_s": round(tick - since, 1),
+                                   "load_phase": load_phase,
+                                   "switch_s": round(clocks[0] - clocks_at[0], 3),
+                                   "load_s": round(clocks[1] - clocks_at[1], 3)})
+                    model_queued += 1
+                if g.state == 'loading' and not s.get('busy'):
+                    live['state'] = 'loading'
+                    live['phase'] = load_phase
+        live["queued"] += model_queued
+        return {"engine": engine, "live": live, "swap": self.switch_info(), "tiers": tiers,
+                "gpu_map": self._gpu_map(cards), "queued": queued, "inflight": inflight,
+                "requests": [{k: v for k, v in r.items() if k != 'prompt'}
+                             for r in hist[::-1][:None if all_requests else 12]],
                 "requests_kept": len(hist), "totals": totals, "loop_guard": guard, "hardware": hw,
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now, "reload": reload, "storage": self.storage(),
@@ -4878,6 +5213,9 @@ class Service:
         pr = r.progress if isinstance(r.progress, (tuple, list)) and len(r.progress) >= 3 else None
         since = r.started if r.started is not None else r.arrived
         return {"id": r.id, "state": state, "phase": r.phase, "prompt_tokens": r.prompt_tokens,
+                "api": r.api, "model": r.model, "switch_s": r.switch_s, "load_s": r.load_s,
+                "output_tokens": r.generated, "decode_tok_s": round(r.tok_s(now), 1) if state == 'generating' else None,
+                "waited_s": round(now - r.arrived, 1) if state == 'queued' and r.arrived is not None else None,
                 "prompt_read": pr[0] if pr else None, "prompt_total": pr[1] if pr else None,
                 "prompt_reused": pr[2] if pr else None,
                 "prefill_tok_s_mean": r.prefill_tok_s_mean,
@@ -6241,12 +6579,20 @@ class Service:
         calls: list[dict] = []                          # each finished engine call's DONE (segments()), merged at the end
         counted, my_started, my_first, queued = False, time.time(), None, False
         stat = RequestStat()                            # this request's live figures
+        stat.model = self.model
+        stat.api = (sampling or {}).get('_api')
+        stat.prompt_excerpt = self._prompt_excerpt(ids)
         stat.spec_off = request_spec_off(sampling)
         stat.prompt_tokens, stat.max_tokens, stat.arrived = len(ids), max_new, my_started
         with self.status_lock:
             self.live_requests.append(stat)             # (the Monitor's per-request bars: from here to its end)
             self.status["queued"] += 1
             queued = True                               # counted as waiting until its turn comes (below, or in finally)
+            observation = (sampling or {}).get("_monitor_admission")
+            if observation is not None and not observation.get("claimed"):
+                observation["claimed"] = True
+                stat.id, stat.switch_s = observation["id"], observation["switch_s"]
+                stat.load_s = observation["load_s"]
         hold = [False, False]                           # holds the FIFO (fair slices let go of it); counts as active
         asked = time.monotonic()
         try:
@@ -6859,7 +7205,8 @@ class Service:
                         "projection": (sampling or {}).get("experimental_speed_projection") is not False
                         if loaded else None,
                         "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
-                        "api": (sampling or {}).get("_api"),
+                        "id": stat.id, "switch_s": stat.switch_s, "load_s": stat.load_s,
+                        "api": (sampling or {}).get("_api"), "model": stat.model,
                         "prefill_tok_s": round((len(ids) - (last.get("reused") or 0)) / (last["prompt_ms"] / 1000), 1)
                         if last.get("prompt_ms") and len(ids) > (last.get("reused") or 0) else None,
                         "prompt_tokens": len(ids), "reused": last.get("reused"), "output_tokens": n,
@@ -6879,6 +7226,8 @@ class Service:
                             ("lookup_rounds", "lookup_rounds"), ("draft_positions", "draft_positions"))
                             if src in last}),
                         "loop_guard": guards[0].summary() if guards and guards[0].events else None}
+                    if stat.prompt_excerpt is not None:
+                        row['prompt'] = stat.prompt_excerpt
                     self.history.append(row)
                     t = self.totals
                     self._note_peak(row["decode_tok_s"], n, started)
@@ -7266,14 +7615,14 @@ class StreamJob:
     cancels it - a dropped connection, or nobody reading it for hours, does not: it runs to its end, and the page
     takes the whole of it up whenever it comes back (JOBS keeps it for a day after it ends)."""
 
-    def __init__(self, jid: str, chunks, cancel: threading.Event):
+    def __init__(self, jid: str, chunks, cancel: threading.Event, *, release=None):
         self.id, self.cancel = jid, cancel
         self.items: list = []
         self.done, self.ended = False, None
         self.readers = 0
         self.cv = threading.Condition()
         self.log, self.flushed = job_file(jid), time.time()   # its chunks on disk too: a restart keeps the answer
-        threading.Thread(target=self._run, args=(chunks,), daemon=True, name="strata-job").start()
+        threading.Thread(target=self._run, args=(chunks, release), daemon=True, name="strata-job").start()
 
     @classmethod
     def restored(cls, jid: str, items: list, ended: float) -> "StreamJob":
@@ -7294,7 +7643,7 @@ class StreamJob:
             self.cv.notify_all()
         self._log(c)
 
-    def _run(self, chunks):
+    def _run(self, chunks, release=None):
         try:
             for c in chunks:
                 if c is not None:                      # heartbeats: each reader writes its own
@@ -7307,7 +7656,11 @@ class StreamJob:
             with self.cv:
                 self.done, self.ended = True, time.time()
                 self.cv.notify_all()
-            self._log({"_done": self.ended}, close=True)
+            try:
+                self._log({"_done": self.ended}, close=True)
+            finally:
+                if release is not None:
+                    release()
 
     def _log(self, c, close: bool = False):
         """One chunk to the answer's file (flushed every 2 s and at the end); a disk that fails only stops the file."""
@@ -7678,6 +8031,8 @@ def make_handler(svc: Service):
         def _json(self, code, obj):
             body = json.dumps(obj, ensure_ascii=False).encode()
             self.send_response(code)
+            if code == 503:
+                self.send_header('Retry-After', '30')
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -7694,7 +8049,25 @@ def make_handler(svc: Service):
             except Exception:  # noqa: BLE001 - no body: the running model
                 body = {}
             name = (body or {}).get("model") or svc.model
-            if name != svc.model:
+            if svc.residency:
+                p = model_api.find_config(svc.models_root(), name, live_alias=(svc.model, svc.config_path))
+                if not p:
+                    return self._json(404, {'error': {'message': 'model not found'}})
+                if not self._mapi_gate(manage=True):
+                    return
+                g = svc.residency
+                if op == 'load':
+                    svc.validate_load(p)
+                    with g.cv:
+                        if g.state != 'ready' or p.name != g.current:
+                            g.load(p.name)
+                    if g.wait() != p.name:
+                        return self._json(409, {'error': 'superseded by another load'})
+                elif g.state == 'loading' or g.active:
+                    return self._json(409, {'error': 'model busy'})
+                elif not svc._is_running(p):
+                    return self._json(200, {'model': name, 'status': {'value': 'unloaded'}})
+            elif name != svc.model:
                 other = model_api.find_config(svc.models_root(), name)
                 if op == "load" and other is not None:    # another installed model: the swap (a load on request)
                     self._mapi_target(name)
@@ -7853,7 +8226,7 @@ def make_handler(svc: Service):
             self.end_headers()
             self.answer_started = True
 
-        def _mapi_target(self, name) -> bool:
+        def _legacy_mapi_target(self, name) -> bool:
             """The model a chat / generate names: True when it is the one running (or none named); otherwise the answer
             is sent - 404, or the swap to that installed model (Maya starts again with it: a 503 + Retry-After says so)."""
             run = next((m for m in svc.model_listing() if m["running"]), None)
@@ -7888,11 +8261,48 @@ def make_handler(svc: Service):
             self.wfile.write(body)
             return False
 
+        def _mapi_target(self, name, strict=True, display_api=None):
+            if svc.residency is None:
+                return self._legacy_mapi_target(name) if strict else True
+            # #1830: canonical config id or alias. Unknown OpenAI names follow the newest load.
+            if not svc.config_path:
+                return True
+            # Inference's legacy model field is advisory with management disabled.
+            p = (model_api.find_config(svc.models_root(), name, live_alias=(svc.model, svc.config_path))
+                 if strict or getattr(svc, "model_management", False) else None)
+            if name and p is None and strict:
+                self._json(404, {'error': f'model {name} not found'})
+                return False
+            def check_load():
+                # Checked under the admission lock, not against the resident at HTTP entry:
+                # an administrator may switch it while this ticket is waiting.
+                if p and not svc._is_running(p):
+                    if not self._mapi_gate(manage=True):
+                        raise LoadDenied()
+                    svc.validate_load(p)
+            if svc.residency:
+                cancel = threading.Event()
+                watch_client(self, cancel, every=.1)
+                self._leases.callback(cancel.set)
+                observation = None
+                if display_api is not None:
+                    cfg = models.read(p) if p else {}
+                    with svc.status_lock:
+                        observation = {"id": next(_REQ_IDS), "api": display_api,
+                                       "model": (cfg.get("model_name") or p.stem) if p else None}
+                try:
+                    self._leases.enter_context(svc.residency.admit(
+                        cancel, p.name if p else None, observation, check_load=check_load))
+                except LoadDenied:
+                    return False
+                self._monitor_admission = observation
+            return True
+
         def _mapi_chat(self, kind: str, req: dict):
             """/api/chat and /api/generate through the same pipeline as /v1/chat/completions."""
             if not self._mapi_gate():
                 return
-            if not self._mapi_target(req.get("model")):
+            if not self._mapi_target(req.get("model"), display_api="openai"):
                 return
             if kind == "chat":
                 check_messages(req)   # (the wrong shape: a ValueError, do_POST's 400)
@@ -7901,6 +8311,7 @@ def make_handler(svc: Service):
             empty = not (req.get("messages") if kind == "chat" else (req.get("prompt") or req.get("images")))
             if empty:                                          # the preload (load) and its unload (keep_alive 0)
                 if ka == 0:
+                    self._leases.close()  # release our admission before asking for exclusive unload
                     if svc.unload() == "busy":
                         self._json(409, {"error": "a request is running or waiting; unload when idle"})
                         return
@@ -7923,6 +8334,7 @@ def make_handler(svc: Service):
             oreq = model_api.chat_to_openai(req) if kind == "chat" else model_api.generate_to_openai(req)
             svc.keep_alive_s = ka                               # (the model stays loaded that long after this request)
             oreq = svc.with_shared(oreq, "openai")
+            oreq["_monitor_admission"] = getattr(self, "_monitor_admission", None)
             oreq["_api"] = "openai"
             oreq["_usage"] = self._usage_who()                  # (Token usage: the client's name, never its key)
             svc.check_request(oreq)
@@ -7988,6 +8400,46 @@ def make_handler(svc: Service):
                 if ka == 0:                                      # keep_alive 0: out of memory as soon as it is idle
                     threading.Thread(target=svc.unload, daemon=True).start()
 
+        def _model_catalog(self):
+            engine, vision, alias, active, unloaded = (
+                svc.engine, svc.vision, svc.model, svc.config_path, svc.unloaded)
+            alive = not hasattr(engine, 'alive') or engine.alive()
+            live = {'id': alias, 'object': 'model',
+                    'status': {'value': 'loaded' if alive else 'unloaded'},
+                    'context_length': engine.max_context, 'meta': {'n_ctx': engine.max_context},
+                    'architecture': {'input_modalities': ['text'] if vision is None else
+                                     ['text', 'image', 'video'] if isinstance(vision, Vision) else
+                                     ['text', 'image'], 'output_modalities': ['text']}}
+            if not (svc.residency and getattr(svc, "model_management", False) and active):
+                return [live] if alive or unloaded else []
+            g = svc.residency
+            with g.cv:
+                loading = g.target if g.state == 'loading' else None
+            rows = []
+            for path in models.config_paths(svc.models_root()):
+                ident = model_api.public_name(path)
+                if path.resolve() == Path(active).resolve():
+                    row = {**live, 'id': ident}
+                else:
+                    cfg = models.read(path)
+                    if models.missing(cfg):
+                        continue
+                    settings = models.settings_of(cfg)
+                    ctx = settings.get('context')
+                    row = {'id': ident, 'object': 'model', 'status': {'value': 'unloaded'},
+                           'architecture': {'input_modalities': ['text', 'image'] if settings.get('images')
+                                            else ['text'], 'output_modalities': ['text']}}
+                    if isinstance(ctx, int) and ctx > 0:
+                        row.update(context_length=ctx, meta={'n_ctx': ctx})
+                if path.name == loading:
+                    row['status'] = {'value': 'loading'}
+                rows.append(row)
+            if not any(row['id'] == alias for row in rows):
+                if Path(active).name == loading:
+                    live['status'] = {'value': 'loading'}
+                rows.insert(0, live)
+            return rows
+
         def _models_sse(self):
             """llama.cpp's /models/sse: the Models page's live state, a snapshot every few seconds."""
             if not getattr(svc, "model_management", False):
@@ -8003,9 +8455,13 @@ def make_handler(svc: Service):
             self.end_headers()
             try:
                 while True:
-                    alive = not hasattr(svc.engine, "alive") or svc.engine.alive()
-                    value = "loaded" if alive else ("unloaded" if svc.unloaded else "loading")
-                    payload = {"object": "list", "data": [{"id": svc.model, "status": {"value": value}}]}
+                    if svc.residency:
+                        rows = self._model_catalog()
+                    else:
+                        alive = not hasattr(svc.engine, "alive") or svc.engine.alive()
+                        value = "loaded" if alive else ("unloaded" if svc.unloaded else "loading")
+                        rows = [{"id": svc.model, "status": {"value": value}}]
+                    payload = {"object": "list", "data": rows}
                     self.wfile.write(("data: " + json.dumps(payload) + "\n\n").encode())
                     self.wfile.flush()
                     time.sleep(5)
@@ -8023,6 +8479,8 @@ def make_handler(svc: Service):
             return origin if origin and origin in svc.cors_origins else None
 
         def end_headers(self):
+            if self.path.split('?')[0].startswith('/metrics/requests/'):
+                self.send_header('Cache-Control', 'private, no-store')
             # every answer (JSON, a stream, an error) to an allowed page carries the CORS header - one place for all
             allow = self._cors_allow()
             if allow:
@@ -8253,6 +8711,10 @@ def make_handler(svc: Service):
                     self.end_headers()
                     self.wfile.write(body)
                 return
+            if path.startswith('/metrics/requests/'):
+                if self._authorized():
+                    self._json(*svc.request_prompt(path[len('/metrics/requests/'):]))
+                return
             if path == "/settings":
                 if self._authorized():
                     self._json(200, {"shared": bool(svc.shared), "defaults": svc.shared})
@@ -8369,21 +8831,7 @@ def make_handler(svc: Service):
                 self._json(200, s)
             elif path in ("/v1/models", "/models"):
                 if self._authorized():
-                    loaded = not hasattr(svc.engine, "alive") or svc.engine.alive()
-                    model = {"id": svc.model, "object": "model",
-                             "status": {"value": "loaded" if loaded else "unloaded"},
-                             "meta": {"n_ctx": svc.engine.max_context},
-                             # (the same capacity under the name generic OpenAI-compatible
-                             # clients read on a model listing: DeepSeek Harness's pi-ai discovery,
-                             # open-webui, llama.cpp's server clients, ... - n_ctx stays above;
-                             # no max_output_tokens: a client asking for the whole context as output gets a 400)
-                             "context_length": svc.engine.max_context,
-                             # (videos: the llama.cpp encoder's - GLM's; DeepSeek's encoder reads pictures only)
-                             "architecture": {"input_modalities": ["text"] if svc.vision is None else
-                                              ["text", "image", "video"] if isinstance(svc.vision, Vision) else
-                                              ["text", "image"],
-                                              "output_modalities": ["text"]}}
-                    self._json(200, {"object": "list", "data": [model] if loaded or svc.unloaded else []})
+                    self._json(200, {'object': 'list', 'data': self._model_catalog()})
             elif path == "/props":
                 if self._authorized():
                     self._props()
@@ -8427,6 +8875,14 @@ def make_handler(svc: Service):
             self._json(code, {"error": {"type": kind, "message": message}})
 
         def do_POST(self):
+            with contextlib.ExitStack() as self._leases:
+                try:
+                    self._post()
+                except Unavailable as e:
+                    if str(e) != 'disconnected':
+                        self._json(503, {'error': {'type': 'overloaded_error', 'message': str(e)}})
+
+        def _post(self):
             TURN.clear() if TURN_TRACE else None
             turn_mark("http")
             if not self._authorized() or self._foreign_page():
@@ -8546,6 +9002,11 @@ def make_handler(svc: Service):
                     self.end_headers()
                     self.wfile.write(body)
                     return
+                if path in ("/v1/chat/completions", "/v1/responses", "/v1/messages"):
+                    display_api = ("anthropic" if path == "/v1/messages" else
+                                   "web" if path == "/v1/chat/completions" and req.get("strata_resume") is True else "openai")
+                    if not self._mapi_target(req.get("model"), strict=False, display_api=display_api):
+                        return
                 if path in ("/v1/chat/completions", "/v1/responses", "/v1/messages"):
                     # (a list of messages of the wrong shape, or no message at all: a 400 in plain words before
                     # anything reads it.  Only Chat Completions and Anthropic's messages need a message to answer
@@ -8802,6 +9263,7 @@ def make_handler(svc: Service):
             validation = sampling.pop("_response_validation")
             history = input_items(req["input"]) if req.get("store") else None
             sampling = svc.with_shared(sampling, "openai")
+            sampling["_monitor_admission"] = getattr(self, "_monitor_admission", None)
             sampling["_api"] = "openai"
             sampling["_usage"] = self._usage_who()
             sampling["_responses"] = True
@@ -8810,7 +9272,13 @@ def make_handler(svc: Service):
                 initial = new_response(svc.model, req, status="queued")
                 work = lambda cancel, rid: self._response_work(req, sampling, history, validation, owner, cancel, rid, False)
                 svc.response_jobs.store = svc.responses
-                out = svc.response_jobs.submit(owner, initial, history, work)
+                # Once queued, the job (not the HTTP reader) owns model admission.
+                lease = self._leases.pop_all()
+                try:
+                    out = svc.response_jobs.submit(owner, initial, history, work, release=lease.close)
+                except BaseException:
+                    lease.close()
+                    raise
                 if req.get("stream"):
                     return self._background_stream(owner, out["id"])
                 return self._json(200, out)
@@ -8880,6 +9348,7 @@ def make_handler(svc: Service):
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
+            req["_monitor_admission"] = getattr(self, "_monitor_admission", None)
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
             req["_usage"] = "web" if req["_api"] == "web" else self._usage_who()      # (Token usage: web vs a client)
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
@@ -8918,8 +9387,17 @@ def make_handler(svc: Service):
             if req.get("strata_resume") is True:
                 # the web app: the answer runs on if the connection drops; the page reconnects to it by id
                 first = next(chunks)
-                job = StreamJob(first["id"], itertools.chain(
-                    [first], carry_embeddings(svc.embeddings, getattr(svc.embeddings, "path", None), chunks)), cancel)
+                lease = self._leases.pop_all()
+                try:
+                    job = StreamJob(first["id"], itertools.chain(
+                        [first], carry_embeddings(svc.embeddings, getattr(svc.embeddings, "path", None), chunks)),
+                        cancel, release=lease.close)
+                except BaseException:
+                    try:
+                        chunks.close()
+                    finally:
+                        lease.close()
+                    raise
                 jobs_put(job)
                 self._sse()
                 self._stream_job(job, 0)
@@ -8993,6 +9471,7 @@ def make_handler(svc: Service):
 
         def _anthropic(self, req):
             req = svc.with_shared(req, "anthropic")
+            req["_monitor_admission"] = getattr(self, "_monitor_admission", None)
             req["_api"] = "anthropic"
             req["_usage"] = self._usage_who()
             svc.check_request(req)                             # a bad sampling field: a 400, now
@@ -9048,6 +9527,18 @@ class Server(ThreadingHTTPServer):
     def server_bind(self):
         # http.server's own bind asks the resolver for the bound address's host name (socket.getfqdn) - nothing here uses
         # it, and on a PC whose resolver is slow or down every start (and every test server) waited for it, tens of seconds
+        if _LISTEN_SOCK is not None:
+            # systemd socket activation (maya.socket): serve on the socket maya.py handed over
+            # (taken over at import - see _LISTEN_SOCK); never re-bind the port, systemd holds it
+            # and queues connections until this process takes them. server_activate() re-listens
+            # with our backlog; closing this socket drops our dup (systemd keeps the listener).
+            self.socket = _LISTEN_SOCK
+            self.server_address = self.socket.getsockname()
+            self.server_name, self.server_port = self.server_address[0], self.server_address[1]
+            return
+        if os.environ.get("MAYA_LISTEN_FD"):
+            raise SystemExit("MAYA_LISTEN_FD is set but the listening socket could not be taken over - "
+                             "the handoff from maya.py is broken")
         socketserver.TCPServer.server_bind(self)
         self.server_name, self.server_port = self.server_address[0], self.server_address[1]
 
@@ -9567,76 +10058,17 @@ def tee_server_log(path: str) -> None:
     sys.stdout = ServerLogTee(sys.stdout, handle)
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--engine", choices=["mock", "maya", "strata"], default="mock")   # (strata: the old name, kept for older scripts)
-    ap.add_argument("--config", help="maya engine config (JSON: exe, args, cwd, tokenizer, model_name), "
-                                     "written by setup.py")
-    ap.add_argument("--host", default=None,
-                    help="the address to listen on: 127.0.0.1 = this PC only (the default), 0.0.0.0 = also other devices "
-                         "on your network (set an API key); also \"host\" in the config")
-    ap.add_argument("--script", action="append",
-                    help="the mock engine's answer (default: a short greeting); given more than once, requests get "
-                         "them in turn and the last one repeats")
-    ap.add_argument("--port", type=int, default=8095)
-    ap.add_argument("--gpu", help="the GPU to run on, as nvidia-smi numbers them, or several for a layer split "
-                                  "(\"0,2\"; also \"gpu\" in the config)")
-    ap.add_argument("--tokenizer", default=str(ROOT / "pack/full/tokenizer"),
-                    help="pack tokenizer directory (falls back to a byte tokenizer if absent)")
-    ap.add_argument("--open", action="store_true", help="open the local page in the browser once the model is ready")
-    ap.add_argument("--idle-unload", type=float, default=None, metavar="SECONDS",
-                    help='unload the model after this many seconds without requests, so other programs can use the GPU '
-                         'memory and the RAM; the next request loads it again (also "idle_unload_s" in the config; '
-                         '0: never)')
-    ap.add_argument("--fit-max-tokens", action="store_true",
-                    help="clamp max_tokens to the remaining context instead of rejecting the request "
-                         "(default: reject with 400, like llama.cpp; also \"fit_max_tokens\": true in the config)")
-    ap.add_argument("--api-key", default=os.environ.get("MAYA_API_KEY", ""),
-                    help="require this key on /v1/* (Authorization: Bearer ... or x-api-key); several separated by "
-                         "commas; also $MAYA_API_KEY")
-    ap.add_argument("--mcp-config", help="a JSON file with MCP servers in Claude Desktop's format ({\"mcpServers\": "
-                                         "{...}}); the web app's chat can use their tools (also \"mcp_servers\" in "
-                                         "the config)")
-    ap.add_argument("--parent-pipe", action="store_true",
-                    help="stdin is a pipe from the program that started this server (maya.py), open while it runs: "
-                         "when it closes - that program ended, however it ended - the server stops as on Ctrl+C "
-                         "(on Linux also when its parent process ends)")
-    a = ap.parse_args()
-    clean_stale_picture_dirs()
-    stop = threading.Event()
-    stop_signals(stop)                                  # before any engine starts (#1181); ends it if one comes then
-    if a.engine == "strata":
-        a.engine = "maya"
-    maya_names.alias_env(os.environ)   # (MAYA_* settings under the names the code and the engine read)
-    cfg = maya_names.env_in(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))) if a.config else {}   # (a BOM: Notepad)
-    apply_server_env(cfg)
-    if not isinstance(sys.stdout, StampedStdout):       # (#783: a time before each [maya] line, in the log too)
-        sys.stdout = StampedStdout(sys.stdout)
-    # the server's own lines go to the run's log as well (the engine writes its stderr there): a run whose terminal
-    # was closed leaves the record a stuck queue needs (MAYA_SERVER_LOG=0 keeps them on the terminal only)
-    _srv_log = os.environ.get("MAYA_SERVER_LOG")
-    if _srv_log is None:
-        _srv_log = str(cfg.get("log") or "")
-    if _srv_log.strip().lower() not in ("", "0", "off", "no", "false", "none"):
-        tee_server_log(_srv_log)
-    if a.gpu is not None:
-        cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
-    a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
-    try:                                                # before the minutes of loading: is the port free?
-        Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
-    except OSError:
-        ap.error(f"port {a.port} is already in use - is Maya (or another server) already running? "
-                 f"Close it, or start this one with a different --port")
-    if cfg.get("tokenizer"):
-        a.tokenizer = cfg["tokenizer"]
-    for k_ in ("MAYA_PROMPT_MEMO", "MAYA_TURN_TRACE"):   # (the server's own keys, from the run's config; env_in renamed them)
-        if isinstance(cfg.get("env"), dict) and maya_names.read_as(k_) in cfg["env"]:
-            os.environ[k_] = str(cfg["env"][maya_names.read_as(k_)])
-    globals()["TURN_TRACE"] = os.environ.get("MAYA_TURN_TRACE", "") not in ("", "0")
+def prepare_runtime(a, cfg):
+    """Resolve every non-destructive target input before a resident may be closed.
+
+    This plan owns no engine/encoder process. Startup consumes its tokenizer,
+    validated defaults, metadata, vision probe result and exact command, rather
+    than re-reading/re-validating them after teardown.
+    """
     tok = ByteTokenizer()
     tpath = Path(a.tokenizer)
     if a.engine == "maya" and not (tpath / "vocab.json").exists():
-        ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
+        raise ValueError(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
     q4tok = None
     if (tpath / "vocab.json").exists():                 # Qwen4 (tokenizer.json pre "qwen4"): serve/qwen4_tokenizer.py
         from serve.qwen4_tokenizer import load_tokenizer as load_qwen4_tokenizer
@@ -9646,7 +10078,6 @@ def main() -> int:
     elif (tpath / "vocab.json").exists():
         import strata_tokenizer as ST
         tok = ST.Tokenizer.from_dir(tpath)              # with the pack's own pre-tokenizer (GLM: glm4, #27)
-    hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
     # the model's own chat template (exported with its tokenizer), else the original model's.  A GLM-5.3-Flash pack's
     # copy is the one its GGUF carried (August's): the template zai-org publishes now renders the same prompts and
     # matches tool results to their calls without nested loops (zai-org/GLM-5.3-Flash PR #63: 100 parallel calls
@@ -9658,10 +10089,9 @@ def main() -> int:
     if glm_dsa:
         print(f"[maya] GLM-5.3 (glm-dsa), text only; chat template: {template.dialect.describe()}", flush=True)
     cfg = checked_config_effort(cfg, template, a.engine == "maya")
-    two_gpus = False
     if a.engine == "maya":
         if not cfg:
-            ap.error("--engine maya needs --config")
+            raise ValueError("--engine maya needs --config")
         # GLM on an AMD APU with an NVIDIA card beside it ("mixed_gpus": true): the card leads, the APU helps
         # (serve/glm_link.py; a config without the key starts as before)
         cfg, link_line = glm_link.at_start(cfg)
@@ -9681,7 +10111,6 @@ def main() -> int:
             print(f"[maya] sampling defaults from the {'config' if 'sampling' in cfg else 'model'}: {pretty}",
                   flush=True)
         vcfg_in = cfg.get("vision") or None
-        vlog = (open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None) if vcfg_in else None
         # pictures: the encoder's environment, whether it runs on demand, and the engine's environment (one function,
         # also the bench's: tools/maya_bench.py start_command)
         vcfg, venv, on_demand, fp, engine_env = vision_plan(cfg, env, Path(a.config).resolve().with_name("vision-memory.json"))
@@ -9691,120 +10120,19 @@ def main() -> int:
         elif vcfg_in and vcfg_in.get("gpu") and vcfg and not vcfg.get("gpu"):
             print("[maya] images: the vision encoder could not be measured on the GPU - it runs on the CPU",
                   flush=True)
-        if vcfg and not on_demand:
-            vgpu = vcfg_in.get("gpu") if vcfg_in else None
-            print("loading the vision encoder ..." + (f" (GPU {vgpu}, resident)"
-                  if isinstance(vgpu, int) and not isinstance(vgpu, bool) else ""), flush=True)
-            vision = Vision(vcfg, log=vlog, env=venv)
-        print("loading the model (the first start takes a minute or two) ...", flush=True)
-        if len(gpu_list(cfg)) > 1 and models.family(cfg) != "ik2":
-            print(f"[maya] layer split across GPUs {gpu_list(cfg)} ({cfg.get('layer_split') or 'auto'})", flush=True)
-        t0 = time.time()
-        mixed = mixed_gpus.config_of(cfg)   # (opt-in: an NVIDIA card beside the AMD GPU runs the first layers)
-        if mixed is not None:
-            engine = mixed_gpus.engine_class(StrataEngine, wait_gpu_release)(
-                cfg["exe"], engine_args(cfg), cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env, mixed=mixed)
-        else:
-            # (Hy4-Flash under Windows, a card whose CUDA share is not measured yet for this PC and driver: the engine
-            #  says at this start how much less free VRAM its choices hold with - the setup and the Models page count
-            #  the figure from then on; the start itself is the same)
-            room_card = models.hy4_room_due(cfg)
-            eargs = engine_args(cfg) + (["--room-report"] if room_card else [])
-            engine = StrataEngine(cfg["exe"], eargs, cwd=cfg.get("cwd"), log=cfg.get("log"), env=engine_env)
-            if room_card:
-                exe_, args_, *rest = engine.spawn             # (a start again: as without the flag)
-                engine.spawn = (exe_, [x for x in args_ if x != "--room-report"], *rest)
-                models.hy4_room_measured(cfg, room_card, engine.info)
-        engine.load_s = round(time.time() - t0, 1)      # (the dashboard's estimate of a reload: this start's time)
-        two_gpus = bool(getattr(engine, "mixed_on", False))   # (DeepSeek on both GPUs: serve/mixed_gpus.py)
-        warn_tight_ram(engine.info.get("arena_mib"))
-        if vision is None and not vcfg and engine.info.get("vision") == "ds4":
-            # DeepSeek-V4.1: the engine's own vision tower (the checkpoint's); the server resizes the pictures
-            vision = ds4_vision.Vision(ds4_vision.Geometry.from_info(engine.info),
-                                       picture_dir("maya-ds4-pictures-"), Vision.load)
-            room = engine.info.get("vision_room")
-            where = (f"{engine.info.get('vision_mib')} MiB kept" if room in (None, "resident") else
-                     f"none between pictures, ~{engine.info.get('vision_room_mib')} MiB while one is read, lent by "
-                     + {"chunk": "the prompt buffers", "tail": "expert slots", "free": "free memory"}.get(room, room))
-            print(f"[maya] images: the model's vision tower runs in the engine (GPU {engine.info.get('vision_gpu')}: "
-                  f"{where}), up to {vision.g.max_tokens} tokens a picture", flush=True)
-        elif vision is None and not vcfg and engine.info.get("vision") == "ling":
-            vision = ling_vision.Vision(ling_vision.Geometry.from_info(engine.info),
-                                        Path(tempfile.mkdtemp(prefix="maya-ling-pictures-")), Vision.load)
-            where = (f"; no permanent VRAM (~{engine.info.get('vision_room_mib')} MiB lent while encoding)"
-                     if engine.info.get("vision_room") == "tail" else "")
-            print(f"[maya] images: Ling-3.2-air vision tower runs in the engine, up to {vision.g.max_pixels} pixels "
-                  f"({vision.g.max_tokens} tokens) a picture{where}", flush=True)
-        elif vision is None and not vcfg and engine.info.get("vision") == "hy4":
-            # Hy4-flash: the engine's own vision tower (the mmproj file in its pack); the server resizes the pictures
-            vision = hy4_vision.Vision(hy4_vision.Geometry.from_info(engine.info),
-                                       picture_dir("maya-hy4-pictures-"), Vision.load)
-            # (where a picture's room comes from - the engine's `vision_room`: "chunk" = lent by its prompt buffers)
-            where = (f"; no VRAM kept for pictures (~{engine.info.get('vision_room_mib')} MiB while one is read, lent "
-                     "by the prompt buffers)" if engine.info.get("vision_room") == "chunk" else "")
-            print(f"[maya] images: the model's vision tower runs in the engine, up to {vision.g.max_pixels} pixels "
-                  f"({vision.g.max_tokens} tokens for a square one) a picture{where}", flush=True)
-        elif vision is None and not vcfg and engine.info.get("vision") == "mm3":
-            # MiniMax-M3.1-Flash: the engine's own vision tower; the server resizes the pictures
-            vision = mm3_vision.Vision(mm3_vision.Geometry.from_info(engine.info),
-                                       picture_dir("maya-mm3-pictures-"), Vision.load)
-            print(f"[maya] images: the model's vision tower runs in the engine, up to {vision.g.max_pixels} pixels "
-                  f"({vision.g.max_tokens} tokens) a picture", flush=True)
-        elif vision is None and not vcfg and engine.info.get("vision") == "qwen4moe":
-            # Qwen4 (maya-qwen4moe): the engine's own Qwen3-VL tower, on its CPU, when a picture arrives; the server
-            # resizes the pictures and the engine reads their rows at the prompt's image tokens (serve/qwen4moe_vision.py)
-            vision = qwen4moe_vision.Vision(qwen4moe_vision.Geometry.from_info(engine.info),
-                                            picture_dir("maya-qwen4moe-pictures-"), Vision.load)
-            print(f"[maya] images: Qwen4's vision tower runs in the engine, on the CPU, up to {vision.g.max_pixels} "
-                  f"pixels ({vision.g.max_tokens} tokens) a picture; nothing of it is kept on a GPU", flush=True)
-        elif vision is None and not vcfg and engine.info.get("vision") == "nemochonk":
-            # NemoChonk (maya-nemochonk): on-demand Pixtral vision tower (zero persistent VRAM)
-            vision = nemochonk_vision.Vision(nemochonk_vision.Geometry.from_info(engine.info),
-                                             picture_dir("maya-nemochonk-pictures-"), Vision.load)
-            print(f"[maya] images: NemoChonk's vision tower runs in the engine on demand (0 MiB resident), up to "
-                  f"{vision.g.max_size}x{vision.g.max_size} ({vision.g.max_tokens} tokens) a picture", flush=True)
-        elif vision is None and not vcfg and engine.info.get("vision") == "off":
-            # (DeepSeek-V4.1: its tower did not load - the engine's NOTE line above says why; no pictures offered)
-            print("[maya] images: OFF - pictures are refused until the vision tower loads (see the line above)",
-                  flush=True)
-        if on_demand:
-            lent = int(engine.info.get("vision_lend") or 0)
-            if lent > 0:
-                vision = Vision(vcfg, log=vlog, env=venv, start=False)
-                vision.lend = lambda: engine.command("VLEND", "VLENT")
-                vision.reclaim = lambda: engine.command("VRECLAIM", "VRECLAIMED")
-                print(f"[maya] images: the vision encoder starts when a picture arrives, in {lent / 2**30:.2f} GB "
-                      "the model lends it", flush=True)
-            elif models.family(cfg) == "ik2":
-                # Inkling 2 (maya-ik2 lends no memory, and its plan keeps none for pictures): the encoder starts when
-                # a picture arrives - on the GPU when its free memory then holds what the encoder measured, else on
-                # the CPU - and ends once the request's pictures are read
-                need, gi = fp[1], (gpu_list(cfg) or [0])[0]
-                free_of = amd_gpu_free_bytes if cfg.get("backend") == "hip" else gpu_free_bytes   # (AMD: sysfs)
-                vision = Vision(vcfg, log=vlog, env=venv, start=False)
-                vision.room = lambda: (free_of(gi) or 0) >= need
-                vision.cpu_threads = max(1, (os.cpu_count() or 2) // 2)
-                free = free_of(gi)
-                print(f"[maya] images: the vision encoder starts when a picture arrives - on GPU {gi} while "
-                      f"{need / 2**30:.2f} GB of it is free ({(free or 0) / 2**30:.2f} GB now), else on the CPU; "
-                      "no VRAM kept for it", flush=True)
-            else:   # the model's GPU memory is too small to lend that much (or an engine without lending)
-                print("[maya] images: the model cannot lend the vision encoder its GPU memory here - the encoder "
-                      "runs on the CPU", flush=True)
-                vision = Vision(dict(vcfg, gpu=False), log=vlog, env=venv)
+        spawn = engine_spawn_from_config(cfg, env=engine_env)
+        mixed = mixed_gpus.config_of(cfg)
+        room_card = models.hy4_room_due(cfg) if mixed is None else None
     else:
-        engine, vision, sampling_defaults = MockEngine(tok, a.script or [
-            "Thinking about it.</think>\n\nHello from the mock engine."],
-            tok_s=float(os.environ.get("MAYA_MOCK_TOK_S") or 0) or None), None, {}
-    svc = Service(engine, tok, template,
-                  model_name=cfg.get("model_name", "qwen3.8-flash-next"), vision=vision,
+        sampling_defaults = {}
+        vcfg = venv = fp = spawn = mixed = room_card = None
+        on_demand = False
+    svc = Service(None, tok, template,
+                  model_name=cfg.get("model_name", "qwen3.8-flash-next"), vision=None,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)
     if cfg:   # (refusal ablation's reason when the model cannot have it: Qwen, the Mac engine - "not available")
         svc.ablate_why = models.ablate_choice(cfg).get("why") or ""
-    if getattr(engine, "multi", 0) > 1:                 # n conversations at once: n places in the FIFO
-        svc.fifo.set_capacity(engine.multi)
-        print(f"[maya] {engine.multi} conversations at once (--parallel)", flush=True)
     if cfg.get("reasoning_effort") or (svc.template.deepseek and cfg.get("reasoning_effort") is not None):
         svc.default_effort = cfg["reasoning_effort"]    # (checked before the load: checked_config_effort)
         # (#363: DeepSeek's 1..100 budget is a level of its own - it was shown as "none")
@@ -9822,7 +10150,7 @@ def main() -> int:
               flush=True)
     svc.think_budget = int(cfg["thinking_budget"] if cfg.get("thinking_budget") is not None else
                            maya_quants.default_thinking_budget(cfg) if a.engine == "maya" else
-                           0 if getattr(svc.template, "inkling", False) else 32768)         if svc.has_think_budget else 0
+                           0 if getattr(svc.template, "inkling", False) else 32768)         if (svc.think_end_id is not None or svc.think_close_ids) else 0
     svc.idle_unload_s = idle_unload_setting(cfg, cli=a.idle_unload)
     # GLM-5.3 (glm-dsa): a request that asks for Max itself may think up to 65536 tokens while the budget is the
     # default (the owner, 2026-11-07); a budget the user set applies at every level (Service.think_budget_max)
@@ -9831,22 +10159,9 @@ def main() -> int:
         at_max = f", up to {svc.think_budget_max} when a request asks for Max" \
             if svc.think_budget_max > svc.think_budget else ""
         print(f"[maya] thinking budget: {svc.think_budget} tokens{at_max} (then the answer)", flush=True)
-    svc.model_management = model_management_setting(cfg)   # ("model_management": true: llama.cpp's load/unload/sse)
-    if svc.model_management:
-        print("[maya] model management: on (/models/load, /models/unload, /models/sse)", flush=True)
-    svc.web_ui = web_ui_setting(cfg)                    # ("web_ui": false or MAYA_WEB_UI=0: the API only, #1089)
-    if not svc.web_ui:
-        print("[maya] web page: off (\"web_ui\": false - /, /web/ and /fonts/ answer 404; the API as before)", flush=True)
     svc.loop_guard = loop_guard_setting(cfg)            # (MAYA_LOOP_GUARD=0 or "loop_guard": false: off)
     if not svc.loop_guard:
         print("[maya] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)
-    svc.api_key = a.api_key or cfg.get("api_key", "")
-    try:
-        svc.cors_origins = parse_cors_origins(cfg.get("cors_origins"))
-    except ValueError as e:
-        raise SystemExit(f"config: {e}")
-    if svc.cors_origins:
-        print("[maya] browser pages allowed to call /v1/* (CORS): " + ", ".join(svc.cors_origins), flush=True)
     svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on (issue #51)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
     svc.backend = cfg.get("backend")                    # the Monitor's GPU reader: sysfs on AMD/HIP, NVML otherwise
@@ -9858,16 +10173,12 @@ def main() -> int:
     if retired and not os.environ.get("MAYA_DS4_RETIRED_NOTED"):
         print(f"[maya] {retired}", flush=True)
     svc.ik2_hidden_think = bool(getattr(svc.template, "inkling", False)) and not maya_quants.is_ik2_mini(cfg)
-    if (cfg.get("mixed_gpus_active") or two_gpus) and svc.model_label:   # (the dashboard shows it: both GPUs on)
+    if cfg.get("mixed_gpus_active") and svc.model_label:   # (the dashboard shows it: both GPUs on)
         svc.model_label += " · AMD + NVIDIA"
     if a.config:
         svc.config_path = str(Path(a.config).resolve())  # a context change from the dashboard is saved there
         p = Path(svc.config_path)                        # the tokens it serves, and what its API would have charged
         svc.savings = savings.Ledger(savings.ledger_path(p), p.name, svc.model, models.quant_label(cfg, p))
-        threading.Thread(target=svc.finish_delete, daemon=True).start()   # (the model before, if the page deleted it)
-        kept = jobs_load(p.parent / "answers")          # the web chat's answers of the last day survive a restart
-        if kept:
-            print(f"[maya] {kept} web-chat answer(s) of the last day kept for the page (answers/)", flush=True)
     args = [str(x) for x in cfg.get("args") or []]
     tc_flags = ("--glm-pack", "--gguf", "--model", "-m") if models.family(cfg) == "ling" else ("--glm-pack", "--gguf")
     flag = next((f for f in tc_flags if f in args[:-1]), None)   # (Metal: the first GGUF file, no pack; Ling: --gguf/--model/-m)
@@ -9903,6 +10214,269 @@ def main() -> int:
                       ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)
         except (OSError, ValueError):
             svc.shared = {}
+    vlog = (open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None) if a.engine == "maya" and cfg.get("vision") else None
+    return {"service": svc, "cfg": cfg, "spawn": spawn, "mixed": mixed, "room_card": room_card,
+            "vision": (vcfg, venv, on_demand, fp, vlog)}
+
+
+def build_runtime(a, cfg, prepared=None):
+    """Start the prepared runtime; only process/engine-dependent work remains."""
+    prepared = prepare_runtime(a, cfg) if prepared is None else prepared
+    svc, cfg = prepared["service"], prepared["cfg"]
+    tok = svc.tok
+    vcfg, venv, on_demand, fp, vlog = prepared["vision"]
+    vcfg_in = cfg.get("vision") or None
+    engine = vision = None
+    two_gpus = False
+    try:
+        if a.engine == "maya":
+            if vcfg and not on_demand:
+                vgpu = vcfg_in.get("gpu") if vcfg_in else None
+                print("loading the vision encoder ..." + (f" (GPU {vgpu}, resident)"
+                      if isinstance(vgpu, int) and not isinstance(vgpu, bool) else ""), flush=True)
+                vision = Vision(vcfg, log=vlog, env=venv)
+            print("loading the model (the first start takes a minute or two) ...", flush=True)
+            if len(gpu_list(cfg)) > 1 and models.family(cfg) != "ik2":
+                print(f"[maya] layer split across GPUs {gpu_list(cfg)} ({cfg.get('layer_split') or 'auto'})", flush=True)
+            t0 = time.time()
+            exe, argv, cwd, log, engine_env = prepared["spawn"]
+            mixed = prepared["mixed"]
+            if mixed is not None:
+                engine = mixed_gpus.engine_class(StrataEngine, wait_gpu_release, track_spawned)(
+                    exe, argv, cwd=cwd, log=log, env=engine_env, mixed=mixed)
+            else:
+                # (Hy4-Flash under Windows, a card whose CUDA share is not measured yet for this PC and driver: the engine
+                #  says at this start how much less free VRAM its choices hold with - the setup and the Models page count
+                #  the figure from then on; the start itself is the same)
+                room_card = prepared["room_card"]
+                eargs = argv + (["--room-report"] if room_card else [])
+                engine = StrataEngine(exe, eargs, cwd=cwd, log=log, env=engine_env)
+                if room_card:
+                    exe_, args_, *rest = engine.spawn             # (a start again: as without the flag)
+                    engine.spawn = (exe_, [x for x in args_ if x != "--room-report"], *rest)
+                    models.hy4_room_measured(cfg, room_card, engine.info)
+            engine.load_s = round(time.time() - t0, 1)      # (the dashboard's estimate of a reload: this start's time)
+            two_gpus = bool(getattr(engine, "mixed_on", False))   # (DeepSeek on both GPUs: serve/mixed_gpus.py)
+            warn_tight_ram(engine.info.get("arena_mib"))
+            if vision is None and not vcfg and engine.info.get("vision") == "ds4":
+                # DeepSeek-V4.1: the engine's own vision tower (the checkpoint's); the server resizes the pictures
+                vision = ds4_vision.Vision(ds4_vision.Geometry.from_info(engine.info),
+                                           picture_dir("maya-ds4-pictures-"), Vision.load)
+                room = engine.info.get("vision_room")
+                where = (f"{engine.info.get('vision_mib')} MiB kept" if room in (None, "resident") else
+                         f"none between pictures, ~{engine.info.get('vision_room_mib')} MiB while one is read, lent by "
+                         + {"chunk": "the prompt buffers", "tail": "expert slots", "free": "free memory"}.get(room, room))
+                print(f"[maya] images: the model's vision tower runs in the engine (GPU {engine.info.get('vision_gpu')}: "
+                      f"{where}), up to {vision.g.max_tokens} tokens a picture", flush=True)
+            elif vision is None and not vcfg and engine.info.get("vision") == "ling":
+                vision = ling_vision.Vision(ling_vision.Geometry.from_info(engine.info),
+                                            Path(tempfile.mkdtemp(prefix="maya-ling-pictures-")), Vision.load)
+                where = (f"; no permanent VRAM (~{engine.info.get('vision_room_mib')} MiB lent while encoding)"
+                         if engine.info.get("vision_room") == "tail" else "")
+                print(f"[maya] images: Ling-3.2-air vision tower runs in the engine, up to {vision.g.max_pixels} pixels "
+                      f"({vision.g.max_tokens} tokens) a picture{where}", flush=True)
+            elif vision is None and not vcfg and engine.info.get("vision") == "hy4":
+                # Hy4-flash: the engine's own vision tower (the mmproj file in its pack); the server resizes the pictures
+                vision = hy4_vision.Vision(hy4_vision.Geometry.from_info(engine.info),
+                                           picture_dir("maya-hy4-pictures-"), Vision.load)
+                # (where a picture's room comes from - the engine's `vision_room`: "chunk" = lent by its prompt buffers)
+                where = (f"; no VRAM kept for pictures (~{engine.info.get('vision_room_mib')} MiB while one is read, lent "
+                         "by the prompt buffers)" if engine.info.get("vision_room") == "chunk" else "")
+                print(f"[maya] images: the model's vision tower runs in the engine, up to {vision.g.max_pixels} pixels "
+                      f"({vision.g.max_tokens} tokens for a square one) a picture{where}", flush=True)
+            elif vision is None and not vcfg and engine.info.get("vision") == "mm3":
+                # MiniMax-M3.1-Flash: the engine's own vision tower; the server resizes the pictures
+                vision = mm3_vision.Vision(mm3_vision.Geometry.from_info(engine.info),
+                                           picture_dir("maya-mm3-pictures-"), Vision.load)
+                print(f"[maya] images: the model's vision tower runs in the engine, up to {vision.g.max_pixels} pixels "
+                      f"({vision.g.max_tokens} tokens) a picture", flush=True)
+            elif vision is None and not vcfg and engine.info.get("vision") == "qwen4moe":
+                # Qwen4 (maya-qwen4moe): the engine's own Qwen3-VL tower, on its CPU, when a picture arrives; the server
+                # resizes the pictures and the engine reads their rows at the prompt's image tokens (serve/qwen4moe_vision.py)
+                vision = qwen4moe_vision.Vision(qwen4moe_vision.Geometry.from_info(engine.info),
+                                                picture_dir("maya-qwen4moe-pictures-"), Vision.load)
+                where = ("on the GPU while a picture is read (CPU fallback)"
+                         if engine.info.get("vision_on") == "gpu" else "on the CPU")
+                print(f"[maya] images: Qwen4's vision tower runs in the engine, {where}, up to {vision.g.max_pixels} "
+                      f"pixels ({vision.g.max_tokens} tokens) a picture; nothing of it is kept on a GPU", flush=True)
+            elif vision is None and not vcfg and engine.info.get("vision") == "nemochonk":
+                # NemoChonk (maya-nemochonk): on-demand Pixtral vision tower (zero persistent VRAM)
+                vision = nemochonk_vision.Vision(nemochonk_vision.Geometry.from_info(engine.info),
+                                                 picture_dir("maya-nemochonk-pictures-"), Vision.load)
+                print(f"[maya] images: NemoChonk's vision tower runs in the engine on demand (0 MiB resident), up to "
+                      f"{vision.g.max_size}x{vision.g.max_size} ({vision.g.max_tokens} tokens) a picture", flush=True)
+            elif vision is None and not vcfg and engine.info.get("vision") == "off":
+                # (DeepSeek-V4.1: its tower did not load - the engine's NOTE line above says why; no pictures offered)
+                print("[maya] images: OFF - pictures are refused until the vision tower loads (see the line above)",
+                      flush=True)
+            if on_demand:
+                lent = int(engine.info.get("vision_lend") or 0)
+                if lent > 0:
+                    vision = Vision(vcfg, log=vlog, env=venv, start=False)
+                    vision.lend = lambda: engine.command("VLEND", "VLENT")
+                    vision.reclaim = lambda: engine.command("VRECLAIM", "VRECLAIMED")
+                    print(f"[maya] images: the vision encoder starts when a picture arrives, in {lent / 2**30:.2f} GB "
+                          "the model lends it", flush=True)
+                elif models.family(cfg) == "ik2":
+                    # Inkling 2 (maya-ik2 lends no memory, and its plan keeps none for pictures): the encoder starts when
+                    # a picture arrives - on the GPU when its free memory then holds what the encoder measured, else on
+                    # the CPU - and ends once the request's pictures are read
+                    need, gi = fp[1], (gpu_list(cfg) or [0])[0]
+                    free_of = amd_gpu_free_bytes if cfg.get("backend") == "hip" else gpu_free_bytes   # (AMD: sysfs)
+                    vision = Vision(vcfg, log=vlog, env=venv, start=False)
+                    vision.room = lambda: (free_of(gi) or 0) >= need
+                    vision.cpu_threads = max(1, (os.cpu_count() or 2) // 2)
+                    free = free_of(gi)
+                    print(f"[maya] images: the vision encoder starts when a picture arrives - on GPU {gi} while "
+                          f"{need / 2**30:.2f} GB of it is free ({(free or 0) / 2**30:.2f} GB now), else on the CPU; "
+                          "no VRAM kept for it", flush=True)
+                else:   # the model's GPU memory is too small to lend that much (or an engine without lending)
+                    print("[maya] images: the model cannot lend the vision encoder its GPU memory here - the encoder "
+                          "runs on the CPU", flush=True)
+                    vision = Vision(dict(vcfg, gpu=False), log=vlog, env=venv)
+        else:
+            engine, vision, sampling_defaults = MockEngine(tok, a.script or [
+                "Thinking about it.</think>\n\nHello from the mock engine."],
+                tok_s=float(os.environ.get("MAYA_MOCK_TOK_S") or 0) or None), None, {}
+        svc.engine, svc.vision = engine, vision
+        if getattr(engine, "multi", 0) > 1:                 # n conversations at once: n places in the FIFO
+            svc.fifo.set_capacity(engine.multi)
+            print(f"[maya] {engine.multi} conversations at once (--parallel)", flush=True)
+        if svc.q4_turns is not None:
+            svc.stop_ids, svc.eos_ids = qwen4moe_chat.stop_sets(svc.tok, getattr(engine, "info", None), svc.stop_ids)
+        if not svc.has_think_budget:
+            svc.think_budget = svc.think_budget_max = 0
+        if two_gpus and not cfg.get("mixed_gpus_active") and svc.model_label:
+            svc.model_label += " · AMD + NVIDIA"
+        return svc
+    except BaseException as failure:
+        cleanup_errors = []
+        for resource in (vision, engine):
+            # Failed construction owns these pipes exclusively. Abort before
+            # close(): normal close may block forever writing to hung stdin.
+            # QUIT still gets a bounded chance to flush the new engine's cache.
+            # Keep raw handles: close() may reset them or itself raise.
+            processes = [getattr(resource, name, None) for name in ('proc', 'part')]
+            for proc in processes:
+                try:
+                    runtime_process.abort(proc)
+                except BaseException as error:
+                    cleanup_errors.append(error)
+            try:
+                if hasattr(resource, 'close'):
+                    resource.close()
+            except BaseException as error:
+                failure.add_note(f'runtime cleanup: {error!r}')
+        if vlog is not None:
+            try:
+                vlog.close()
+            except BaseException as error:
+                failure.add_note(f'runtime log cleanup: {error!r}')
+        if cleanup_errors:
+            raise cleanup_errors[0] from failure
+        raise
+
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--engine", choices=["mock", "maya", "strata"], default="mock")   # (strata: the old name, kept for older scripts)
+    ap.add_argument("--config", help="maya engine config (JSON: exe, args, cwd, tokenizer, model_name), "
+                                     "written by setup.py")
+    ap.add_argument("--host", default=None,
+                    help="the address to listen on: 127.0.0.1 = this PC only (the default), 0.0.0.0 = also other devices "
+                         "on your network (set an API key); also \"host\" in the config")
+    ap.add_argument("--script", action="append",
+                    help="the mock engine's answer (default: a short greeting); given more than once, requests get "
+                         "them in turn and the last one repeats")
+    ap.add_argument("--port", type=int, default=8095)
+    ap.add_argument("--gpu", help="the GPU to run on, as nvidia-smi numbers them, or several for a layer split "
+                                  "(\"0,2\"; also \"gpu\" in the config)")
+    ap.add_argument("--tokenizer", default=str(ROOT / "pack/full/tokenizer"),
+                    help="pack tokenizer directory (falls back to a byte tokenizer if absent)")
+    ap.add_argument("--open", action="store_true", help="open the local page in the browser once the model is ready")
+    ap.add_argument("--idle-unload", type=float, default=None, metavar="SECONDS",
+                    help='unload the model after this many seconds without requests, so other programs can use the GPU '
+                         'memory and the RAM; the next request loads it again (also "idle_unload_s" in the config; '
+                         '0: never)')
+    ap.add_argument("--fit-max-tokens", action="store_true",
+                    help="clamp max_tokens to the remaining context instead of rejecting the request "
+                         "(default: reject with 400, like llama.cpp; also \"fit_max_tokens\": true in the config)")
+    ap.add_argument("--api-key", default=os.environ.get("MAYA_API_KEY", ""),
+                    help="require this key on /v1/* (Authorization: Bearer *** or x-api-key); several separated by "
+                         "commas; also $MAYA_API_KEY")
+    ap.add_argument("--mcp-config", help="a JSON file with MCP servers in Claude Desktop's format ({\"mcpServers\": "
+                                         "{...}}); the web app's chat can use their tools (also \"mcp_servers\" in "
+                                         "the config)")
+    ap.add_argument("--parent-pipe", action="store_true",
+                    help="stdin is a pipe from the program that started this server (maya.py), open while it runs: "
+                         "when it closes - that program ended, however it ended - the server stops as on Ctrl+C "
+                         "(on Linux also when its parent process ends)")
+    a = ap.parse_args()
+    clean_stale_picture_dirs()
+    stop = threading.Event()
+    stop_signals(stop)                                  # before any engine starts (#1181); ends it if one comes then
+    if a.engine == "strata":
+        a.engine = "maya"
+    maya_names.alias_env(os.environ)   # (MAYA_* settings under the names the code and the engine read)
+    cfg = maya_names.env_in(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))) if a.config else {}   # (a BOM: Notepad)
+    listener_cfg = cfg
+    listener_path = os.environ.get("MAYA_LISTENER_CONFIG") if _LISTEN_SOCK is not None else None
+    if listener_path:
+        # Fail closed if recovery loses its listener policy. A remembered model
+        # never supplies listener authorization, UI or management defaults.
+        listener_cfg = maya_names.env_in(json.loads(Path(listener_path).read_text(encoding="utf-8-sig")))
+    apply_server_env(listener_cfg)
+    if not isinstance(sys.stdout, StampedStdout):       # (#783: a time before each [maya] line, in the log too)
+        sys.stdout = StampedStdout(sys.stdout)
+    # the server's own lines go to the run's log as well (the engine writes its stderr there): a run whose terminal
+    # was closed leaves the record a stuck queue needs (MAYA_SERVER_LOG=0 keeps them on the terminal only)
+    _srv_log = os.environ.get("MAYA_SERVER_LOG")
+    if _srv_log is None:
+        _srv_log = str(cfg.get("log") or "")
+    if _srv_log.strip().lower() not in ("", "0", "off", "no", "false", "none"):
+        tee_server_log(_srv_log)
+    if a.gpu is not None:
+        cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
+    a.host = a.host or listener_cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
+    if not _LISTEN_SOCK:                                # (socket activation (maya.socket): systemd holds the port -
+        try:                                            #  nothing to check, and a throwaway Server here would bind
+            # before the minutes of loading: is the port free?
+            Server((a.host, a.port), BaseHTTPRequestHandler).server_close()   # ... and CLOSE _LISTEN_SOCK via server_bind
+        except OSError:
+            ap.error(f"port {a.port} is already in use - is Maya (or another server) already running? "
+                     f"Close it, or start this one with a different --port")
+    if cfg.get("tokenizer"):
+        a.tokenizer = cfg["tokenizer"]
+    for k_ in ("MAYA_PROMPT_MEMO", "MAYA_MONITOR_PROMPTS", "MAYA_TURN_TRACE", "MAYA_HOLD_S", "MAYA_HOLD_MAX", "MAYA_DRAIN_S",
+               "MAYA_MODEL_BATCH", "MAYA_MODEL_BATCH_MAX", "MAYA_MODEL_BATCH_WAIT_S"):
+        if isinstance(listener_cfg.get("env"), dict) and maya_names.read_as(k_) in listener_cfg["env"]:
+            os.environ[k_] = str(listener_cfg["env"][maya_names.read_as(k_)])
+    globals()["TURN_TRACE"] = os.environ.get("MAYA_TURN_TRACE", "") not in ("", "0")
+    hub = hub_from_config(listener_cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
+    svc = build_runtime(a, cfg)
+    engine, vision = svc.engine, svc.vision
+    if a.config:
+        if model_switching_enabled(listener_cfg):
+            svc.enable_residency(a)
+        p = Path(svc.config_path)
+        threading.Thread(target=svc.finish_delete, daemon=True).start()   # (the model before, if the page deleted it)
+        kept = jobs_load(p.parent / "answers")          # the web chat's answers of the last day survive a restart
+        if kept:
+            print(f"[maya] {kept} web-chat answer(s) of the last day kept for the page (answers/)", flush=True)
+    svc.model_management = model_management_setting(listener_cfg)   # ("model_management": true: llama.cpp's load/unload/sse)
+    if svc.model_management:
+        print("[maya] model management: on (/models/load, /models/unload, /models/sse)", flush=True)
+    svc.web_ui = web_ui_setting(listener_cfg)                    # ("web_ui": false or MAYA_WEB_UI=0: the API only, #1089)
+    if not svc.web_ui:
+        print("[maya] web page: off (\"web_ui\": false - /, /web/ and /fonts/ answer 404; the API as before)", flush=True)
+    svc.api_key = a.api_key or listener_cfg.get("api_key", "")
+    try:
+        svc.cors_origins = parse_cors_origins(listener_cfg.get("cors_origins"))
+    except ValueError as e:
+        raise SystemExit(f"config: {e}")
+    if svc.cors_origins:
+        print("[maya] browser pages allowed to call /v1/* (CORS): " + ", ".join(svc.cors_origins), flush=True)
     if hub is not None:
         import atexit
         svc.mcp = hub
@@ -9956,6 +10530,7 @@ def main() -> int:
         # MAYA_ENGINE_WRAP_S seconds (40), so the client still gets an answer and the turn ends; past that it is cut.
         # Requests still queued are refused. Then the engine ends (and keeps its conversation).
         svc.stopping = True
+        engine, vision = svc.engine, svc.vision
         wrap_s = float(os.environ.get("MAYA_ENGINE_WRAP_S", "40") or 0)
         if wrap_s > 0 and hasattr(engine, "wrap") and svc.status.get("busy"):
             print(f"[maya] stopping: the request in progress closes its thinking and answers (up to {wrap_s:.0f} s)",

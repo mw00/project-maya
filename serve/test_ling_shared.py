@@ -79,7 +79,10 @@ class OtherModelsUnchanged(unittest.TestCase):
     def test_same_as_v1180(self):
         from serve import models as M
         self.assertTrue(GOLDEN, "GOLDEN is empty")
-        with tempfile.TemporaryDirectory() as td:
+        # The reference machine has no detected CUDA card. A local helper's VRAM
+        # would otherwise change the IK2 drafting choices in this golden comparison.
+        from unittest.mock import patch
+        with patch.object(M, 'machine_gpus', return_value=[]), tempfile.TemporaryDirectory() as td:
             got = battery(M, Path(td).resolve())
         self.assertEqual(sorted(got), sorted(GOLDEN))
         for name in sorted(got):

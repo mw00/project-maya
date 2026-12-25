@@ -100,7 +100,7 @@ WIN = S.WIN
 ME = "START-MAYA.bat" if WIN else "./maya.sh"      # how this is started, for the messages
 UPDATE_EXIT = 75                                   # the server's exit after the dashboard updated Maya (serve/update.py)
 RESTART_EXIT = 76                                  # ... after it saved a new port: start again on the saved one
-SWITCH_FILE = ".maya-switch.json"                  # ... or the Models page's note: the config to start (serve/models.py)
+SWITCH_FILE = ".maya-switch.json"                  # legacy model/settings restart handoff
 ROOT = S.ROOT
 BUILD = ROOT / "build"
 EXE = BUILD / ("maya.exe" if WIN else "maya")
@@ -8960,14 +8960,11 @@ def server_command(cfg_path: Path, a) -> tuple:
     flag = (("--gguf" if metal else "--glm-pack") if config_family(cfg) == "glm" else "--model" if ik2 or q4 or nc else
             "--gguf" if ling else "--pack")            # (maya-ds4 and maya-mm3: --pack)
     pack = Path(args[args.index(flag) + 1]) if flag in args[:-1] else None       # (Metal: the first GGUF file)
-    for p, what in ((Path(cfg.get("exe", "")), "the engine"),
-                    (pack, "the model's GGUF file" if metal or ik2 or ling or q4 or nc else "the pack"),
-                    (Path(cfg.get("tokenizer", "")) / "vocab.json", "the tokenizer")):
-        if p is None or not p.exists():
-            fail(f"{cfg_path.name}: {what} is missing ({p})", f"run {ME} --setup to repair it")
-    for p in Q4S.model_files(cfg) if q4 else ():       # (its other parts, the engram table, the MTP and vision files)
-        if not p.exists():
-            fail(f"{cfg_path.name}: the model's file {p.name} is missing ({p.parent})", f"run {ME} --setup to repair it")
+    from serve.server import engine_spawn_from_config
+    try:
+        engine_spawn_from_config(cfg, env={})  # child derives its own environment after calibration
+    except ValueError as exc:
+        fail(f"{cfg_path.name}: {exc}", f"run {ME} --setup to repair it")
     # a model file changed after its pack was built (pack_stale, #155): the pack's places in it are wrong
     if (ds4 or config_family(cfg) == "hy4") and pack is not None and (pack / PACK_SOURCES).exists():
         rec = {r.get("name") for r in read_json(pack / PACK_SOURCES).get("files") or []}
@@ -9027,9 +9024,13 @@ def server_command(cfg_path: Path, a) -> tuple:
     if q4:
         cfg = qwen4_mtp_migrate(cfg_path, cfg, a, unattended=unattended)
     args = cfg.get("args") or []
-    port = a.port or cfg.get("port") or 8080
-    host = a.host or cfg.get("host") or "127.0.0.1"
-    key = a.api_key or cfg.get("api_key")
+    listener_cfg = cfg
+    if os.environ.get('MAYA_LISTENER_CONFIG') and os.environ.get('LISTEN_FDS') and \
+            os.environ.get('LISTEN_PID') == str(os.getpid()):
+        listener_cfg = read_json(Path(os.environ['MAYA_LISTENER_CONFIG']))
+    port = a.port or listener_cfg.get("port") or 8080
+    host = a.host or listener_cfg.get("host") or "127.0.0.1"
+    key = a.api_key or listener_cfg.get("api_key")
     cmd = [sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "maya", "--config", str(cfg_path),
            "--port", str(port)]
     if a.host:
@@ -9039,7 +9040,7 @@ def server_command(cfg_path: Path, a) -> tuple:
     if a.gpus or a.gpu is not None:                    # this start only, on these cards
         cmd += ["--gpu", str(a.gpus or a.gpu)]
     from serve.server import web_ui_setting            # ("web_ui": false: an API-only server, no page to open - #1089)
-    web = web_ui_setting(cfg)
+    web = web_ui_setting(listener_cfg)
     # MAYA_NO_OPEN in {1,true,yes,on} (env, config env block, or config key) suppresses --open while keeping the web UI
     no_open_raw = os.environ.get("MAYA_NO_OPEN")
     if no_open_raw is None or not str(no_open_raw).strip():
@@ -9143,6 +9144,18 @@ def start(cfg_path: Path, a) -> int:
 
 STOP_WAIT_S = 150   # a stop's longest wait for the server: its request in progress (40 s) and the engine's QUIT (50 s)
 
+def service_config(default):
+    """Only a socket-activated start overrides an explicit run script's default."""
+    from serve.server import model_switching_enabled
+    if model_switching_enabled(read_json(default)) and os.environ.get('LISTEN_FDS') and \
+            os.environ.get('LISTEN_PID') == str(os.getpid()):
+        from serve.models import current_config
+        # Remember model identity separately from listener-scoped authorization
+        # and policy. The socket child must read those from this original config.
+        os.environ['MAYA_LISTENER_CONFIG'] = str(default.resolve())
+        return current_config(default)
+    return default
+
 
 def run_server(cmd, env=None, wait_s: float = STOP_WAIT_S) -> int:
     """Maya's server in this terminal until it ends: its exit code.  It ends with this process, however this one
@@ -9152,7 +9165,17 @@ def run_server(cmd, env=None, wait_s: float = STOP_WAIT_S) -> int:
     conversation.  On Windows a job object also ends the server and everything it started at once when this process
     ends without the time for that (setup.end_with_me: the console closed, taskkill /F).  A stop here closes the pipe
     and waits for the server (up to `wait_s` seconds, then it is ended)."""
-    p = subprocess.Popen(list(cmd) + ["--parent-pipe"], env=env, stdin=subprocess.PIPE)
+    env = dict(env) if env else dict(os.environ)
+    pass_fds = ()
+    # Pass the systemd socket directly to the long-lived HTTP child.
+    if os.environ.get("LISTEN_FDS") and os.environ.get("LISTEN_PID") == str(os.getpid()):
+        try:
+            if int(os.environ["LISTEN_FDS"]) >= 1:
+                env["MAYA_LISTEN_FD"] = "3"
+                pass_fds = (3,)
+        except ValueError:
+            pass
+    p = subprocess.Popen(list(cmd) + ["--parent-pipe"], env=env, stdin=subprocess.PIPE, pass_fds=pass_fds)
     S.end_with_me(p)
     deadline = None
     while True:
@@ -9227,8 +9250,7 @@ def after_server(rc: int, a) -> int:
     # (a new port from the dashboard: not this start's --port - the config's, which it saved, applies)
     port = None if rc == RESTART_EXIT else a.port
     backend, config = a.backend, getattr(a, "config", None)
-    # the Models page: another model to start (a switch), or this one with its new engine settings - the server's
-    # note says which config, on the port it listened on (so the page finds it again)
+    # Residency keeps the HTTP child alive; default switches/settings still use the restart note.
     note = read_json(ROOT / SWITCH_FILE) if rc == RESTART_EXIT else {}
     try:
         (ROOT / SWITCH_FILE).unlink()
@@ -17410,7 +17432,7 @@ def main() -> int:
         if a.bench_export and MBE.is_remote_path(a.config):
             fail(f"remote network paths are not supported for local benchmark export: {a.config}",
                  "pass a local file or folder path")
-        a.config = Path(a.config)
+        a.config = service_config(Path(a.config))
         if not a.config.is_file():
             ap.error(f"config not found: {a.config}")
         if a.backend and read_json(a.config).get("backend", "cuda") != a.backend:

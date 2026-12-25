@@ -3,6 +3,7 @@
 import {html, useEffect, useLayoutEffect, useMemo, useRef, useState} from "./preact.js";
 import {MOD, SUPPORT_URL, api, ctxfmt, dayGroup, fmt, isPhone, modelName, relTime, store} from "./lib.js";
 import {S, confirmDialog, emit, toast} from "./state.js";
+import {activeSwitch} from "./server.js";
 import {chatInstructions, chatTitle, deleteChat, exportChat, moveToFolder, newChat, newFolder, openChat, pinChat,
         renameChat, renameFolder, deleteFolder, toggleFolder} from "./chats.js";
 import {Icon, Kbd, MayaMark, Menu, MenuItem, MenuLabel, MenuSep, ModelLogo, trapTab, useDismiss} from "./ui.js";
@@ -21,6 +22,9 @@ export function status(plain = false) {
   if (S.updateWatch) return {tone: "info", text: "Updating"};
   if (S.reload) return {tone: "info", text: "Reloading"};
   if (!m) return {tone: "muted", text: "Connecting…"};
+  const swap = activeSwitch();
+  if (swap) return {tone: "info", text: swap.phase === "cold_load" ? "Loading model"
+    : swap.phase === "draining" ? "Switching · finishing requests" : "Switching · loading model"};
   // the requests themselves (live.requests: the server's per-request bars): writing, reading, or only waiting - counted
   // from them, not from the single status that follows the latest request and switches between them (--parallel)
   const rows = Array.isArray(live.requests) ? live.requests : null;
@@ -290,13 +294,18 @@ function SavedLine() {
 function StatusCard() {
   const st = status(S.view === "monitor");
   // the model with its files when the setup wrote the config ("MiniMax M3.1 · Maya-XS": the server's model_label)
-  const name = S.health.model_label || modelName(S.health.model);
+  const swap = activeSwitch();
+  const current = S.metrics?.engine;
+  const model = swap?.target_model || swap?.target?.replace(/\.json$/, "") || current?.model || S.health.model;
+  const healthName = S.health.model_label || modelName(S.health.model);
+  const name = swap ? modelName(model) : current?.model_label ||
+    (model === S.health.model ? healthName : modelName(model));
   return html`<div class="side__foot">
     <${SavedLine}/>
     <div class="status-row">
     <button type="button" class="status-card" onClick=${() => showView("monitor")} aria-label=${`${name}, ${st.text}. Open the Monitor`}>
-      <${ModelLogo} model=${S.health.model}/>
-      <span class="status-card__text"><b title=${S.health.model}>${name}</b>
+      <${ModelLogo} model=${model}/>
+      <span class="status-card__text"><b title=${model}>${name}</b>
         <span class=${`status status--${st.tone}`}><i class="status__dot"></i>${st.text}</span></span>
     </button>
     ${/* a quiet way to support Maya, beside the model's name: a link, never a popup */ ""}

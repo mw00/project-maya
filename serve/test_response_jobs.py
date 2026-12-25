@@ -65,6 +65,115 @@ class BackgroundResponses(ResponseCase):
         self.script("Next")
         self.assertEqual(self.post(previous_response_id=first["id"])[0], 200)
 
+    def test_swap_waits_for_detached_background_response(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from serve.residency import Residency
+
+        with TemporaryDirectory() as d:
+            self.svc.config_path = str(Path(d) / 'maya-current.json')
+            self.svc.model_management = False
+            original = self.svc.model
+            began, release, swapped = (threading.Event() for _ in range(3))
+            self.addCleanup(release.set)
+            prepare = self.svc.prepare
+
+            def delayed(*args, **kwargs):
+                began.set()
+                if not release.wait(5):
+                    raise RuntimeError('test did not release background work')
+                return prepare(*args, **kwargs)
+
+            def swap(_):
+                self.svc.model = 'next-model'
+                swapped.set()
+                return 1
+
+            self.svc.residency = gate = Residency('maya-current.json', swap)
+            self.script('On the original model')
+            with patch.object(self.svc, 'prepare', delayed):
+                code, first = self.post(background=True, store=True)
+                self.assertEqual(code, 200, first)
+                self.assertTrue(began.wait(2))
+                gate.load('maya-next.json')
+                try:
+                    self.assertFalse(swapped.wait(.1), 'swap overtook detached response')
+                finally:
+                    release.set()
+                out = self.wait(first['id'], timeout=5)
+            self.assertEqual((out['status'], out['model']), ('completed', original))
+            self.assertTrue(swapped.wait(2))
+
+    def test_cancel_queued_background_job_releases_admission(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from serve.residency import Residency
+
+        self.configure(JOB_WORKERS=1)
+        with TemporaryDirectory() as d:
+            self.svc.config_path = str(Path(d) / 'maya-current.json')
+            self.svc.model_management = False
+            release = threading.Event()
+            self.addCleanup(release.set)
+            prepare = self.svc.prepare
+
+            def delayed(*args, **kwargs):
+                if not release.wait(5):
+                    raise RuntimeError('test did not release background work')
+                return prepare(*args, **kwargs)
+
+            self.script('Hello')
+            self.svc.residency = gate = Residency('maya-current.json', lambda _: 2, capacity=2)
+            with patch.object(self.svc, 'prepare', delayed):
+                try:
+                    code, first = self.post(background=True, store=True)
+                    self.assertEqual(code, 200, first)
+                    self.wait(first['id'], status='in_progress', timeout=2)
+                    code, second = self.post(background=True, store=True)
+                    self.assertEqual(code, 200, second)
+                    self.assertEqual(gate.active, 2)
+                    self.assertEqual(self.cancel(second['id'])[1]['status'], 'cancelled')
+                    self.assertEqual(gate.active, 1)
+                finally:
+                    release.set()
+                self.assertEqual(self.wait(first['id'], timeout=5)['status'], 'completed')
+                self.assertEqual(gate.active, 0)
+
+    def test_resumable_chat_keeps_admission_after_reader_exits(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from serve.residency import Residency
+
+        with TemporaryDirectory() as d:
+            self.svc.config_path = str(Path(d) / 'maya-current.json')
+            self.svc.model_management = False
+            release, began, swapped = (threading.Event() for _ in range(3))
+
+            def chunks(*args, **kwargs):
+                yield {'id': 'chatcmpl-residency-test'}
+                began.set()
+                if release.wait(5):
+                    yield {'id': 'chatcmpl-residency-test'}
+
+            def swap(_):
+                swapped.set()
+                return 1
+
+            self.svc.residency = gate = Residency('maya-current.json', swap)
+            with patch('serve.server.openai_chunks', chunks), \
+                    patch.object(self.httpd.RequestHandlerClass, '_stream_job', return_value=None):
+                try:
+                    with self.request({'messages': [{'role': 'user', 'content': 'hi'}], 'stream': True,
+                                       'strata_resume': True}, path='/v1/chat/completions') as res:
+                        self.assertEqual(res.status, 200)
+                        res.read()  # The SSE reader has exited; its worker is still running.
+                    self.assertTrue(began.wait(2))
+                    gate.load('maya-next.json')
+                    self.assertFalse(swapped.wait(.1), 'swap overtook resumable chat')
+                finally:
+                    release.set()
+                self.assertTrue(swapped.wait(2))
+
     def test_background_stream_can_disconnect_without_cancelling_generation(self):
         self.script("x" * 100, delay_s=0.002)
         rid = None

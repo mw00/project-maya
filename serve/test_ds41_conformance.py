@@ -206,8 +206,8 @@ class Rendering(_CleanToolOrders):
         self.assertIn("thinking_budget", str(e.exception.code))
         with self.assertRaises(SystemExit):
             server.checked_config_effort({"reasoning_effort": "4096"}, glm, True)
-        # main(): the check comes before the engine (the model's load) is started
-        src = inspect.getsource(server.main)
+        # The common startup/swap path checks before the engine starts.
+        src = inspect.getsource(server.prepare_runtime) + inspect.getsource(server.build_runtime)
         self.assertLess(src.index("checked_config_effort("), src.index("StrataEngine("))
 
     def test_thinking_disabled_omits_budget(self):

@@ -3,7 +3,7 @@
 import {html, useRef, useState} from "./preact.js";
 import {GIB, ago, ctxfmt, fmt, gb, isPhone, kfmt, rate, store} from "./lib.js";
 import {S, copyText, emit, toast} from "./state.js";
-import {fetchReport, liveRows, nemochonkOnCpu, qwen4moeOnCpu, reqAll, speculationView, tierShares} from "./server.js";
+import {closeRequestPrompt, fetchReport, liveRows, loadRequestPrompt, nemochonkOnCpu, qwen4moeOnCpu, reqAll, reqOpen, speculationView, tierShares} from "./server.js";
 import {newChat} from "./chats.js";
 import {setSide, status} from "./sidebar.js";
 import {Icon} from "./ui.js";
@@ -428,7 +428,7 @@ function Tiers({t, eng, hw, gpuMap}) {
       <span><i class="sw sw--ram"></i>RAM, computed on the CPU <b class="num">${fmt(ru)}</b></span></div>` : html`<div class="legend">
       <span><i class="sw sw--vram"></i>${vramLabel} <b class="num">${fmt(vu)}${vramGb == null ? "" : ` · ${fmt(vramGb, 1)} GB`}</b></span>
       <span><i class="sw sw--ram"></i>${ramLabel} <b class="num">${fmt(ru)}${ramGb == null ? "" : ` · ${fmt(ramGb, 1)} GB`}</b></span>
-      <span><i class="sw sw--disk"></i>SSD only <b class="num">${fmt(disk)}${diskGb == null ? "" : ` · ${fmt(diskGb, 1)} GB`}</b></span></div>`}
+      <span><i class="sw sw--disk"></i>SSD only <b class="num">${fmt(disk)}${diskGb == null || disk == 0 ? "" : ` · ${fmt(diskGb, 1)} GB`}</b></span></div>`}
     <div class=${`tiles${set.length === 4 ? " tiles--4" : ""}`}>
       ${set.map((x) => {
         const v = n[x.key];
@@ -737,6 +737,12 @@ function Hardware({m, gpuEach}) {
 // ------------------------------------------------------------------ recent requests
 const API_NAMES = {web: "Chat", openai: "OpenAI", anthropic: "Anthropic"};
 const FINISH = {stop: ["ok", "Done"], length: ["ok", "Max tokens"], cancel: ["warn", "Stopped"], disconnect: ["warn", "Closed"], error: ["danger", "Error"]};
+const promptText = (body) => {
+  const p = body?.prompt;
+  if (!p) return "";
+  if (p.text != null) return p.text;
+  return `${p.head || ""}\n\n… ${p.text_truncated ? "excerpt text limited; " : ""}${fmt(p.omitted)} tokens omitted …\n\n${p.tail || ""}`;
+};
 function totalsLine(t, lg = {}) {
   if (!t || !t.requests) return "";
   // the loop guard: the loops it saw and what it did about them (/metrics' maya:loop_guard_* counters, here only; the
@@ -762,28 +768,66 @@ function totalsLine(t, lg = {}) {
 function Requests({m}) {
   const requests = m.requests || [], kept = m.requests_kept == null ? requests.length : m.requests_kept;
   const rows = requests.slice(0, reqAll.on ? requests.length : 12);
+  const live = [...(m.queued || []), ...(m.inflight || [])];
+  const open = (id) => reqOpen.id === id;
+  const toggle = (r) => () => {
+    if (open(r.id)) { closeRequestPrompt(); } else { loadRequestPrompt(r.id); }
+  };
+  const promptButton = (r) => html`<button type="button" class="btn btn--ghost btn--sm reqrow__toggle"
+    aria-expanded=${String(open(r.id))} aria-controls=${`req-prompt-${r.id}`} onClick=${(e) => { e.stopPropagation(); toggle(r)(); }}>
+    ${open(r.id) ? "Hide prompt" : "View prompt"}</button>`;
+  const switchTime = (r) => r.switch_s > 0 ? html`<small class="reqrow__switch" title="Time held during model teardown and loading (excludes draining active requests)">Switch ${fmt(r.switch_s, 1)} s</small>` : null;
+  const loadTime = (r) => r.load_s > 0 || r.load_phase === "cold_load" ? html`<small class="reqrow__switch" title="Time spent loading an unloaded model before reading the prompt">Load ${fmt(r.load_s, 1)} s</small>` : null;
+  const promptRow = (r, key) => open(r.id) ? html`<tr class="reqrow__prompt" key=${key}><td colspan="10" id=${`req-prompt-${r.id}`}>
+            <div class="reqrow__prompt-head"><b>Request prompt</b><span>${r.model || ""}</span></div>
+            ${reqOpen.state === "loading" ? html`<span class="muted small">Fetching prompt…</span>`
+              : reqOpen.body && reqOpen.body.error ? html`<span class="badge badge--danger">${reqOpen.body.error}</span>`
+              : reqOpen.body?.state === "model_queue" ? html`<p class="muted small">The prompt will appear once the request reaches its model.</p>`
+              : html`<pre class="reqrow__pre">${promptText(reqOpen.body)}</pre>`}
+          </td></tr>` : null;
   return html`<section class="card" aria-label="Recent requests">
     <div class="card__head"><span class="card__title">Recent requests</span>
       ${kept > 12 ? html`<button type="button" class="btn btn--secondary btn--sm" onClick=${() => { reqAll.on = !reqAll.on; emit(); }}>
         ${reqAll.on ? "Show fewer" : `Show all ${kept}`}</button>` : null}</div>
     <div class=${`table-wrap${reqAll.on ? " is-all" : ""}`}><table class="table num">
-      <thead><tr><th class="l">Time</th><th class="l">Status</th><th>Prompt</th><th title="Prompt tokens the conversation cache already held">Reused</th>
+      <thead><tr><th class="l">Time</th><th class="l">Status</th><th class="l">Model</th><th>Prompt</th><th title="Prompt tokens the conversation cache already held">Reused</th>
         <th title="Prompt tokens read per second (the reused ones not counted)">Prefill</th><th>Output</th>
         <th title="Answer tokens written per second">Decode</th><th title="While writing the answer: the share of the routed experts that were already in VRAM">VRAM hit</th><th>Took</th></tr></thead>
-      <tbody>${rows.length ? rows.map((r) => {
+      <tbody>
+        ${live.map((r) => {
+          const modelQueue = r.state === "model_queue";
+          const queued = modelQueue || r.state === "queued";
+          const loading = modelQueue && r.load_phase === "cold_load" &&
+            (!r.model || !m.swap?.target_model || r.model === m.swap.target_model);
+          return [
+            html`<tr class=${`reqrow${open(r.id) ? " is-open" : ""}`} key=${`l${r.id}`} title="Click to see the prompt"
+                  onClick=${toggle(r)}><td class="l">–</td><td class="l nowrap"><span class=${`badge badge--${queued ? "warn" : "info"}`}>${loading ? "Loading model" : modelQueue ? "Admission queue" : queued ? "Queued" : r.phase || r.state}</span>
+                ${r.api ? html` <span class="muted small">${API_NAMES[r.api] || r.api}</span>` : null}</td>
+              <td class="l" title=${r.model || null}>${r.model || "–"}</td><td>${r.prompt_tokens == null ? "–" : fmt(r.prompt_tokens)}${promptButton(r)}</td><td>–</td><td>–</td>
+              <td title=${queued ? null : `of max ${r.max_tokens == null ? "?" : r.max_tokens}`}>${queued ? "–" : fmt(r.output_tokens)}</td>
+              <td class="strong">${queued ? "–" : fmt(r.decode_tok_s, 1)}</td><td>–</td>
+              <td>${loading ? null : queued ? `Waiting ${fmt(r.waited_s, 1)} s` : `${fmt(r.elapsed_s, 1)} s`}${switchTime(r)}${loadTime(r)}</td></tr>`,
+            promptRow(r, `lp${r.id}`),
+          ];
+        })}
+        ${rows.length ? rows.map((r) => {
         const [tone, text] = FINISH[r.finish] || ["muted", r.finish || "–"];
         const t = new Date(r.time * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
         const pre = r.prefill_tok_s != null ? r.prefill_tok_s
           : r.prompt_ms > 0 && r.prompt_tokens > (r.reused || 0) ? (r.prompt_tokens - (r.reused || 0)) / (r.prompt_ms / 1000) : null;
-        return html`<tr><td class="l">${t}</td><td class="l nowrap"><span class=${`badge badge--${tone}`}>${text}</span>
+        // (the row is the button: clicking it shows the request's prompt, a second click folds it away)
+        return [
+          html`<tr class=${`reqrow${open(r.id) ? " is-open" : ""}`} key=${`r${r.id}`} title="Click to see the prompt"
+                onClick=${toggle(r)}><td class="l">${t}</td><td class="l nowrap"><span class=${`badge badge--${tone}`}>${text}</span>
             ${r.api ? html` <span class="muted small">${API_NAMES[r.api] || r.api}</span>` : null}
             ${r.loop_guard && r.loop_guard.length   /* (what the loop guard did in this answer: on hover) */
               ? html` <span class="badge badge--warn" title=${r.loop_guard.join("\n")}>Loop guard</span>` : null}</td>
-          <td>${fmt(r.prompt_tokens)}</td><td>${fmt(r.reused)}</td><td>${fmt(pre)}</td><td>${fmt(r.output_tokens)}</td>
+          <td class="l" title=${r.model || null}>${r.model || "–"}</td><td>${fmt(r.prompt_tokens)}${promptButton(r)}</td><td>${fmt(r.reused)}</td><td>${fmt(pre)}</td><td>${fmt(r.output_tokens)}</td>
           <td class="strong">${fmt(r.decode_tok_s, 1)}</td><td>${r.hit_rate == null ? "–" : `${(r.hit_rate * 100).toFixed(1)}%`}</td>
-          <td>${fmt(r.duration_s, 1)} s</td></tr>`;
-      }) : html`<tr><td colspan="9" class="l muted">${m.live && (m.live.state === "reading" || m.live.state === "generating")
-        ? "None finished yet: the answer being written is listed when it ends" : "No requests yet"}</td></tr>`}</tbody>
+          <td>${fmt(r.duration_s, 1)} s${switchTime(r)}${loadTime(r)}</td></tr>`,
+          promptRow(r, `p${r.id}`),
+        ];
+      }) : (live.length ? null : html`<tr><td colspan="10" class="l muted">No requests yet</td></tr>`)}</tbody>
     </table></div>
     ${m.totals && m.totals.requests ? html`<p class="card__note">${totalsLine(m.totals, m.loop_guard || {})}</p>` : null}
   </section>`;

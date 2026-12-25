@@ -167,14 +167,17 @@ class TestMixedGpus(unittest.TestCase):
 
         class FakeProc:
             pid = 42424
+            stdin = stdout = stderr = None
+            returncode = None
 
             def poll(self):
-                return None
+                return self.returncode
 
             def terminate(self):
-                pass
+                self.returncode = 0
 
             def wait(self, timeout=None):
+                self.returncode = 0
                 return 0
 
         def fake_popen(cmd, **kw):
@@ -190,9 +193,9 @@ class TestMixedGpus(unittest.TestCase):
                 pass
 
         cls = MG.engine_class(BaseWithInfo, lambda pid: None)
-        real = (MG.subprocess.Popen, MG.Path.is_file)
+        real = (MG.runtime_process.popen, MG.Path.is_file)
         try:
-            MG.subprocess.Popen = fake_popen
+            MG.runtime_process.popen = fake_popen
             MG.Path.is_file = lambda self: True
 
             # HIP helper with mixed_gpu=1: must set only ROCR_VISIBLE_DEVICES=1 (never HIP_VISIBLE_DEVICES=1 too)
@@ -226,7 +229,7 @@ class TestMixedGpus(unittest.TestCase):
             self.assertNotIn("ROCR_VISIBLE_DEVICES", henv2)
             e2.close()
         finally:
-            MG.subprocess.Popen, MG.Path.is_file = real
+            MG.runtime_process.popen, MG.Path.is_file = real
 
     def test_nemochonk_explicit_off_skips_autodetect_both_vendors(self):
         """Explicit mixed_gpus=False / 'off' must short-circuit BEFORE auto_found for both CUDA and HIP leads."""
