@@ -111,6 +111,7 @@ static inline void nc_win_prefetch_ranges(const void * const * ptrs, const size_
 #include <cstring>
 #include <fstream>
 #include <cerrno>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -9885,9 +9886,36 @@ __device__ __forceinline__ void kv_quantize_q8_warp(float v, int lane, bool acti
     }
 }
 
+// index stripe, MAYA_NC_IDX_STRIPE: a conversation's pooled index starts on one owner GPU; past a
+// row count its NEW pool blocks (pages of 2^kPtBits rows) go to the other TP GPUs, old blocks never move. A page
+// table per (conversation, GPU) in that GPU's memory says which pages the GPU holds; every GPU scores only its own
+// pages. Kernels count a GPU's rows with a compact local index j (local pages in ascending global order, so local
+// row order is global row order). The table is read at run time, so captured graphs stay valid when pages are added.
+//   pt[q]           q < kPtMax: (local pages below global page q) << 1 | (page q is held by this GPU)
+//   pt[kPtMax + j]  global page of local page j (unused entries: kPtNoPg, a page past every context)
+// pt == nullptr: not striped; every helper is then the identity, so one-owner paths run exactly as before.
+static constexpr int kPtBits = 14;
+static constexpr int kPtMax  = 4096;
+static constexpr int kPtNoPg = 1 << 16;
+__device__ __forceinline__ int nc_pt_row(int j, const int32_t * pt) {
+    if (pt == nullptr) { return j; }
+    return (pt[kPtMax + (j >> kPtBits)] << kPtBits) | (j & ((1 << kPtBits) - 1));
+}
+// rows below global row count n that this GPU holds (its local row count)
+__device__ __forceinline__ int nc_pt_cnt(int n, const int32_t * pt) {
+    if (pt == nullptr || n <= 0) { return n; }
+    const int e = pt[n >> kPtBits];
+    return ((e >> 1) << kPtBits) + ((e & 1) ? (n & ((1 << kPtBits) - 1)) : 0);
+}
+__device__ __forceinline__ bool nc_pt_mine(int64_t row, const int32_t * pt) {
+    if (pt == nullptr) { return true; }
+    return (pt[(int) (row >> kPtBits)] & 1) != 0;
+}
+
 __global__ void kv_store_kernel(uint8_t * __restrict__ dst_base, const float * __restrict__ src_base, int dim,
                                 int mode, int64_t pos0_imm, const int64_t * __restrict__ d_pos0 = nullptr,
-                                uint8_t * __restrict__ ram_base = nullptr, int64_t kv_res = 0, int T_batch = 1) {
+                                uint8_t * __restrict__ ram_base = nullptr, int64_t kv_res = 0, int T_batch = 1,
+                                const int32_t * __restrict__ pt = nullptr) {
     const int t      = (int) blockIdx.y;
     const int lane   = (int) (threadIdx.x & 31);
     const int b      = (int) blockIdx.x;
@@ -9896,6 +9924,7 @@ __global__ void kv_store_kernel(uint8_t * __restrict__ dst_base, const float * _
     const float * src = src_base + (size_t) t * dim;
     const int64_t pos0 = d_pos0 ? *d_pos0 : pos0_imm;
     const int64_t row  = pos0 + t;
+    if (!nc_pt_mine(row, pt)) { return; }   // an index row is stored by the GPU that holds its page
     const int     m    = kv_effective_mode(mode, dim);
     const size_t  rb   = kv_row_bytes_dev(m, dim);
     const float   v    = active ? src[idx] : 0.0f;
@@ -12123,12 +12152,12 @@ __global__ void indexer_scores_decode_128_h4_kernel(
         const uint8_t * __restrict__ idx_k_cache, float * __restrict__ scores,
         int n_vis_base, int t_base, int mode,
         uint32_t * __restrict__ g_hist, int n_sel,
-        const int64_t * __restrict__ d_pos0 = nullptr) {
+        const int64_t * __restrict__ d_pos0 = nullptr, const int32_t * __restrict__ pt = nullptr) {
     __shared__ uint32_t sh_hist[2048];
     const int tid   = (int) threadIdx.x;
     const int warp  = tid >> 5;
     const int lane  = tid & 31;
-    const int n_vis = d_pos0 ? (int) (*d_pos0 + t_base + 1) : n_vis_base;
+    const int n_vis = nc_pt_cnt(d_pos0 ? (int) (*d_pos0 + t_base + 1) : n_vis_base, pt);   // local rows
     const bool do_h = (g_hist != nullptr) && (n_vis > n_sel);
 
     if (do_h) {
@@ -12153,7 +12182,7 @@ __global__ void indexer_scores_decode_128_h4_kernel(
     uint32_t z_cnt = 0u;
     for (int n = wid; n < n_vis; n += stride) {
         float k0, k1, k2, k3;
-        nc_load_idx_k_128_lane4(idx_k_cache, n, m, lane, k0, k1, k2, k3);
+        nc_load_idx_k_128_lane4(idx_k_cache, nc_pt_row(n, pt), m, lane, k0, k1, k2, k3);
 
         float d0 = q0.x * k0 + q0.y * k1 + q0.z * k2 + q0.w * k3;
         float d1 = q1.x * k0 + q1.y * k1 + q1.z * k2 + q1.w * k3;
@@ -12200,7 +12229,7 @@ __global__ void indexer_scores_decode_128_h4_kernel(
 __global__ void indexer_scores_fast_128_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
                                                const uint8_t * __restrict__ idx_k_cache, float * __restrict__ scores,
                                                int score_stride, int T, int n_vis_base, int t_base, int Ih, int mode,
-                                               const int64_t * __restrict__ d_pos0 = nullptr) {
+                                               const int64_t * __restrict__ d_pos0 = nullptr, const int32_t * __restrict__ pt = nullptr) {
     extern __shared__ float sh[];
     float * sh_q = sh;
     float * sh_w = sh_q + (size_t) T * (size_t) Ih * 128u;
@@ -12220,12 +12249,15 @@ __global__ void indexer_scores_fast_128_kernel(const float * __restrict__ idx_q,
     const int wid      = (int) blockIdx.x * n_warps + warp;
     const int stride   = (int) gridDim.x * n_warps;
 
-    for (int n = wid; n < n_vis_mx; n += stride) {
+    // n is the GPU-local row (scores are stored compactly), gr its global row (visibility, key address)
+    const int n_loc_mx = nc_pt_cnt(n_vis_mx, pt);
+    for (int n = wid; n < n_loc_mx; n += stride) {
+        const int gr = nc_pt_row(n, pt);
         float k0, k1, k2, k3;
-        nc_load_idx_k_128_lane4(idx_k_cache, n, m, lane, k0, k1, k2, k3);
+        nc_load_idx_k_128_lane4(idx_k_cache, gr, m, lane, k0, k1, k2, k3);
         if (Ih == 4) {
             for (int t = 0; t < T; ++t) {
-                if (n < n_vis0 + t) {
+                if (gr < n_vis0 + t) {
                     const float * qt = sh_q + (size_t) (t * 4) * 128u;
                     const float4 q0 = reinterpret_cast<const float4 *>(qt +   0u)[lane];
                     const float4 q1 = reinterpret_cast<const float4 *>(qt + 128u)[lane];
@@ -12255,7 +12287,7 @@ __global__ void indexer_scores_fast_128_kernel(const float * __restrict__ idx_q,
             }
         } else {
             for (int t = 0; t < T; ++t) {
-                if (n < n_vis0 + t) {
+                if (gr < n_vis0 + t) {
                     float sc = 0.0f;
                     for (int h = 0; h < Ih; ++h) {
                         const float4 q4 = reinterpret_cast<const float4 *>(sh_q + (size_t) (t * Ih + h) * 128u)[lane];
@@ -12294,7 +12326,7 @@ __global__ void indexer_scores_fast_128_kernel(const float * __restrict__ idx_q,
 template <int MODE>
 __global__ void indexer_scores_wmma_128_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
                                                const uint8_t * __restrict__ idx_k_cache, float * __restrict__ scores,
-                                               int score_stride, int T, int n_vis_base) {
+                                               int score_stride, int T, int n_vis_base, const int32_t * __restrict__ pt = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
     __trap();
 #else
@@ -12312,7 +12344,7 @@ __global__ void indexer_scores_wmma_128_kernel(const float * __restrict__ idx_q,
     const int t0   = (int) blockIdx.y * 16;
     const int m_t  = (T - t0 < 16) ? (T - t0) : 16;
     const int n_mx = n_vis_base + t0 + m_t - 1;
-    if (n0 >= n_mx) { return; }
+    if (nc_pt_row(n0, pt) >= n_mx) { return; }   // n0/gn are GPU-local rows, n_mx and n_vis_base global
 
     const int tid   = (int) threadIdx.x;
     const int warp  = tid >> 5;
@@ -12338,7 +12370,7 @@ __global__ void indexer_scores_wmma_128_kernel(const float * __restrict__ idx_q,
         {
             const int kr = tid >> 2;
             const int c8 = (tid & 3) * 8;
-            const int gn = n0 + kr;
+            const int gn = nc_pt_row(n0 + kr, pt);
             uint4 kv = make_uint4(0u, 0u, 0u, 0u);
             if (gn < n_mx) {
                 if constexpr (MODE == 1) {
@@ -12391,7 +12423,7 @@ __global__ void indexer_scores_wmma_128_kernel(const float * __restrict__ idx_q,
             const int dt  = w_col * 8 + sub * 4 + (e & 3);
             const int gn  = n0 + w_row * 16 + kr;
             const int tok = t0 + dt;
-            if (dt < m_t && gn < n_vis_base + tok) {
+            if (dt < m_t && nc_pt_row(gn, pt) < n_vis_base + tok) {
                 const float * d4 = warp_C + kr * 16 + (e & 3) * 4;
                 const float * w4 = s_w + dt * 4;
                 float sc = 0.0f;
@@ -12412,7 +12444,7 @@ __global__ void indexer_scores_wmma_128_kernel(const float * __restrict__ idx_q,
 template <int MODE>
 __global__ void indexer_scores_wmma_128_m32_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
                                                    const uint8_t * __restrict__ idx_k_cache, float * __restrict__ scores,
-                                                   int score_stride, int T, int n_vis_base) {
+                                                   int score_stride, int T, int n_vis_base, const int32_t * __restrict__ pt = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
     __trap();
 #else
@@ -12430,7 +12462,7 @@ __global__ void indexer_scores_wmma_128_m32_kernel(const float * __restrict__ id
     const int t0   = (int) blockIdx.y * 32;
     const int m_t  = (T - t0 < 32) ? (T - t0) : 32;
     const int n_mx = n_vis_base + t0 + m_t - 1;
-    if (n0 >= n_mx) { return; }
+    if (nc_pt_row(n0, pt) >= n_mx) { return; }   // n0/gn are GPU-local rows, n_mx and n_vis_base global
 
     const int tid   = (int) threadIdx.x;
     const int warp  = tid >> 5;
@@ -12458,7 +12490,7 @@ __global__ void indexer_scores_wmma_128_m32_kernel(const float * __restrict__ id
         {
             const int kr = tid >> 2;
             const int c8 = (tid & 3) * 8;
-            const int gn = n0 + kr;
+            const int gn = nc_pt_row(n0 + kr, pt);
             uint4 kv = make_uint4(0u, 0u, 0u, 0u);
             if (gn < n_mx) {
                 if constexpr (MODE == 1) {
@@ -12518,7 +12550,7 @@ __global__ void indexer_scores_wmma_128_m32_kernel(const float * __restrict__ id
             const int dt  = w_col * 16 + sub * 4 + (e & 3);
             const int gn  = n0 + w_row * 16 + kr;
             const int tok = t0 + dt;
-            if (dt < m_t && gn < n_vis_base + tok) {
+            if (dt < m_t && nc_pt_row(gn, pt) < n_vis_base + tok) {
                 const float * d4 = warp_C + kr * 16 + (e & 3) * 4;
                 const float * w4 = s_w + dt * 4;
                 float sc = 0.0f;
@@ -12650,7 +12682,7 @@ __global__ void indexer_scores_wmma_128_f16_kernel(const float * __restrict__ id
 // Exact pivot + lock-free warp-aggregated gt gather + exact lowest-index tie-break for eq.
 __global__ void indexer_topk_batched_kernel(const float * __restrict__ scores, int score_stride,
                                             int n_vis_base, int t_base, int n_sel, int32_t * __restrict__ sel,
-                                            const int64_t * __restrict__ d_pos0 = nullptr) {
+                                            const int64_t * __restrict__ d_pos0 = nullptr, const int32_t * __restrict__ pt = nullptr) {
     __shared__ uint32_t hist[2048];
     __shared__ uint32_t s_warp_cnt[16];
     __shared__ uint32_t s_prefix;
@@ -12664,7 +12696,7 @@ __global__ void indexer_topk_batched_kernel(const float * __restrict__ scores, i
     const int lane  = tid & 31;
     const float * s_in = scores + (size_t) t * (size_t) score_stride;
     int32_t * sel_out  = sel + (size_t) t * (size_t) n_sel;
-    const int n_vis    = d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t);
+    const int n_vis    = nc_pt_cnt(d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t), pt);
 
     if (n_vis <= n_sel) {
         for (int i = tid; i < n_vis; i += 512) { sel_out[i] = (int32_t) i; }
@@ -12858,14 +12890,14 @@ __global__ void indexer_topk_hist_kernel(const float * __restrict__ scores, int 
                                          int n_vis_base, int t_base, int n_sel,
                                          uint32_t * __restrict__ g_hist,
                                          const uint32_t * __restrict__ state,
-                                         const int64_t * __restrict__ d_pos0 = nullptr) {
+                                         const int64_t * __restrict__ d_pos0 = nullptr, const int32_t * __restrict__ pt = nullptr) {
     __shared__ uint32_t sh_hist[2048];
     const int p     = (int) blockIdx.x;
     const int t     = (int) blockIdx.y;
     const int P     = (int) gridDim.x;
     const int tid   = (int) threadIdx.x;
     const int lane  = tid & 31;
-    const int n_vis = d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t);
+    const int n_vis = nc_pt_cnt(d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t), pt);
     if (n_vis <= n_sel) { return; }
 
     int lo = 0, hi = 0;
@@ -12940,13 +12972,13 @@ __global__ void indexer_topk_select_kernel(int n_vis_base, int t_base, int n_sel
                                            uint32_t * __restrict__ g_hist,
                                            uint32_t * __restrict__ state,
                                            int32_t * __restrict__ sel,
-                                           const int64_t * __restrict__ d_pos0 = nullptr) {
+                                           const int64_t * __restrict__ d_pos0 = nullptr, const int32_t * __restrict__ pt = nullptr) {
     __shared__ uint32_t s_warp_cnt[16];
     const int t     = (int) blockIdx.y;
     const int tid   = (int) threadIdx.x;
     const int warp  = tid >> 5;
     const int lane  = tid & 31;
-    const int n_vis = d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t);
+    const int n_vis = nc_pt_cnt(d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t), pt);
 
     constexpr int shift  = (PASS == 0) ? 21 : ((PASS == 1) ? 10 : 0);
     constexpr int n_bins = (PASS == 2) ? 1024 : 2048;
@@ -13022,7 +13054,7 @@ __global__ void indexer_topk_count_kernel(const float * __restrict__ scores, int
                                           int n_vis_base, int t_base, int n_sel,
                                           const uint32_t * __restrict__ state,
                                           uint32_t * __restrict__ counts,
-                                          const int64_t * __restrict__ d_pos0 = nullptr) {
+                                          const int64_t * __restrict__ d_pos0 = nullptr, const int32_t * __restrict__ pt = nullptr) {
     __shared__ uint32_t s_gt[8];
     __shared__ uint32_t s_eq[8];
     const int p     = (int) blockIdx.x;
@@ -13031,7 +13063,7 @@ __global__ void indexer_topk_count_kernel(const float * __restrict__ scores, int
     const int tid   = (int) threadIdx.x;
     const int warp  = tid >> 5;
     const int lane  = tid & 31;
-    const int n_vis = d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t);
+    const int n_vis = nc_pt_cnt(d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t), pt);
     if (n_vis <= n_sel) { return; }
 
     int lo = 0, hi = 0;
@@ -13089,7 +13121,7 @@ __global__ void indexer_topk_scatter_kernel(const float * __restrict__ scores, i
                                             const uint32_t * __restrict__ state,
                                             const uint32_t * __restrict__ counts,
                                             int32_t * __restrict__ sel,
-                                            const int64_t * __restrict__ d_pos0 = nullptr) {
+                                            const int64_t * __restrict__ d_pos0 = nullptr, const int32_t * __restrict__ pt = nullptr) {
     __shared__ uint32_t s_warp[16];
     const int p     = (int) blockIdx.x;
     const int t     = (int) blockIdx.y;
@@ -13097,7 +13129,7 @@ __global__ void indexer_topk_scatter_kernel(const float * __restrict__ scores, i
     const int tid   = (int) threadIdx.x;
     const int warp  = tid >> 5;
     const int lane  = tid & 31;
-    const int n_vis = d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t);
+    const int n_vis = nc_pt_cnt(d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t), pt);
     if (n_vis <= n_sel) { return; }
 
     const uint32_t * cnts = counts + (size_t) t * (size_t) (2 * kTopkMaxP);
@@ -13175,6 +13207,386 @@ __global__ void indexer_topk_scatter_kernel(const float * __restrict__ scores, i
         cur_eq += eq_step;
     }
 }
+
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+// ---- idxfast (MAYA_NC_IDX_FAST=1): prompt-chunk indexer scores fused with a streaming exact top-k -----------------
+// The reference path scores 32 query tokens per pass over the whole index, writes 32 x n_vis scores and reads them
+// five times (three histograms, count, scatter). Here the index is walked once per pass of up to ~1000 query tokens
+// in rounds of kFuseSlice rows; each key tile is read once per CTA and serves `tpc` tokens, and a score leaves the
+// score kernel only if it can still be among the token's top n_sel.
+//
+// Same scores: every (key row, query token) score is the same chain of 16x16x16 half->float mma_sync steps over
+// dims 0..127 in steps of 16 as indexer_scores_wmma_128(_m32)_kernel (key row at gn % 16 of its tile, the token's
+// four heads at ((tok - first token) % 4) * 4 of theirs, zero start, same __float22half2_rn of the queries, same
+// ReLU-weight epilogue expression); a matrix product element depends on its own row and column only.
+// Same selection: the reference keeps the first n_sel rows under (ord(score) descending, row ascending) and writes
+// [ord > pivot by row][ord == pivot by row]. An element outside the first n_sel of a subset is outside the first
+// n_sel of every superset, so after each round only the first n_sel of (kept so far + this round's rows) are kept.
+// Rounds go up in rows, so a later row with ord == tau (the n_sel-th kept ord) loses its tie to every kept row and
+// only ord > tau has to leave the score kernel once n_sel rows are kept. The kept list stays sorted by row (stable
+// compaction), which gives the tie-break and the output order.
+static constexpr int kFuseSlice = 16384;   // rows per round (512 threads x 32 mask bits in the merge)
+static constexpr int kFuseKS    = 136;     // shared-memory row stride of the staged keys / queries, in halves
+
+// Grid: dim3(kFuseSlice / 128, ceil(T / tpc)), 256 threads; warp w holds the 16 keys n0 + 16 w .. of its tile as
+// eight A fragments for the whole CTA and walks the CTA's tokens four at a time.
+// st[t * 4 + 0] = rows kept for token t, st[t * 4 + 1] = tau (meaningful once n_sel rows are kept).
+// Out: mask16[t * 1024 + (row - r0) / 16] bit (row - r0) % 16 = the row's score was written to
+// dense[t * kFuseSlice + row - r0]. Every mask word of every token of the pass is written.
+// index stripe: a slice is one page of the GPU's own (a round = one local page, pages in ascending global
+// order); r0 counts the GPU's local rows and koff = the page's global first row - r0 turns a local row into the
+// global row that the key address and the causal bound use. koff = 0: one owner, as before.
+__global__ void indexer_fuse_score_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
+                                          const uint8_t * __restrict__ idx_k_cache, int r0, int T, int n_vis_base,
+                                          int tpc, const uint32_t * __restrict__ st, uint16_t * __restrict__ mask16,
+                                          float * __restrict__ dense, int n_sel, int koff = 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // no WMMA; never launched (has_wmma is false)
+    __trap();
+#else
+    using namespace nvcuda;
+    alignas(16) __shared__ __half s_kq[128 * kFuseKS];   // the 128 keys first, then 128 query rows per token group
+    __shared__ float    s_c[8 * 256];
+    __shared__ float    s_w[32 * 4];
+    __shared__ uint32_t s_tau[32];
+    __shared__ uint32_t s_full[32];
+
+    const int tid  = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int k16  = (int) blockIdx.x * 8 + warp;        // this warp's 16-key group in the slice
+    const int n0   = r0 + (int) blockIdx.x * 128;
+    const int tA   = (int) blockIdx.y * tpc;
+    const int tE   = (T < tA + tpc) ? T : (tA + tpc);
+    const int n_mx = n_vis_base + T - 1;                 // index rows written so far
+    if (n0 + koff >= n_vis_base + tE - 1) {              // no token of this CTA sees the tile
+        const int cnt = (tE - tA) * 8;
+        for (int i = tid; i < cnt; i += 256) {
+            mask16[(size_t) (tA + (i >> 3)) * 1024u + (size_t) ((int) blockIdx.x * 8 + (i & 7))] = (uint16_t) 0;
+        }
+        return;
+    }
+
+    for (int i = tid; i < 128 * 16; i += 256) {
+        const int kr = i >> 4;
+        const int c  = i & 15;
+        const int gn = n0 + koff + kr;                   // global row
+        uint4 kv = make_uint4(0u, 0u, 0u, 0u);
+        if (gn < n_mx) {
+            kv = __ldg(reinterpret_cast<const uint4 *>(idx_k_cache + (size_t) gn * 256u + (size_t) c * 16u));
+        }
+        *reinterpret_cast<uint4 *>(s_kq + kr * kFuseKS + c * 8) = kv;
+    }
+    __syncthreads();
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        wmma::load_matrix_sync(fa[k], s_kq + warp * 16 * kFuseKS + k * 16, kFuseKS);
+    }
+    __syncthreads();
+
+    for (int tg = tA; tg < tE; tg += 32) {
+        const int m_t    = (tE - tg < 32) ? (tE - tg) : 32;
+        const int q_rows = m_t * 4;
+        for (int i = tid; i < 128 * 16; i += 256) {
+            const int qr = i >> 4;
+            const int c  = i & 15;
+            uint4 * dst4 = reinterpret_cast<uint4 *>(s_kq + qr * kFuseKS + c * 8);
+            if (qr < q_rows) {
+                const float * qp = idx_q + (size_t) (tg * 4 + qr) * 128u + (size_t) (c * 8);
+                const float4 f0 = __ldg(reinterpret_cast<const float4 *>(qp));
+                const float4 f1 = __ldg(reinterpret_cast<const float4 *>(qp + 4));
+                __half2 h[4];
+                h[0] = __float22half2_rn(make_float2(f0.x, f0.y));
+                h[1] = __float22half2_rn(make_float2(f0.z, f0.w));
+                h[2] = __float22half2_rn(make_float2(f1.x, f1.y));
+                h[3] = __float22half2_rn(make_float2(f1.z, f1.w));
+                *dst4 = *reinterpret_cast<const uint4 *>(h);
+            } else {
+                *dst4 = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        if (tid < 128) {
+            const int dt = tid >> 2;
+            const int h  = tid & 3;
+            s_w[tid] = (dt < m_t) ? idx_w[(size_t) (tg + dt) * 4u + (size_t) h] : 0.0f;
+        }
+        if (tid < 32) {
+            uint32_t c = 0u, ta = 0u;
+            if (tid < m_t) {
+                c  = st[(size_t) (tg + tid) * 4u];
+                ta = st[(size_t) (tg + tid) * 4u + 1u];
+            }
+            s_full[tid] = (c >= (uint32_t) n_sel) ? 1u : 0u;
+            s_tau[tid]  = ta;
+        }
+        __syncthreads();
+
+        float * warp_C = s_c + warp * 256;
+        for (int sub = 0; sub < 8; ++sub) {
+            if (sub * 4 >= m_t) { break; }
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float>                fc;
+            wmma::fill_fragment(fc, 0.0f);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                wmma::load_matrix_sync(fb, s_kq + (sub * 16) * kFuseKS + k * 16, kFuseKS);
+                wmma::mma_sync(fc, fa[k], fb, fc);
+            }
+            wmma::store_matrix_sync(warp_C, fc, 16, wmma::mem_row_major);
+            __syncwarp();
+            bool p0 = false, p1 = false;
+            // 16 keys x 4 tokens (each token has 4 consecutive head columns) = 64 (key, token) outputs per warp
+            for (int e = lane; e < 64; e += 32) {
+                const int kr  = e >> 2;
+                const int dt  = sub * 4 + (e & 3);
+                const int gn  = n0 + warp * 16 + kr;     // local row (its slot in dense / mask16)
+                const int tok = tg + dt;
+                bool pass = false;
+                if (dt < m_t && gn + koff < n_vis_base + tok) {
+                    const float * d4 = warp_C + kr * 16 + (e & 3) * 4;
+                    const float * w4 = s_w + dt * 4;
+                    float sc = 0.0f;
+                    if (d4[0] > 0.0f) { sc += w4[0] * d4[0]; }
+                    if (d4[1] > 0.0f) { sc += w4[1] * d4[1]; }
+                    if (d4[2] > 0.0f) { sc += w4[2] * d4[2]; }
+                    if (d4[3] > 0.0f) { sc += w4[3] * d4[3]; }
+                    if (s_full[dt] == 0u || nc_float_to_ord(sc) > s_tau[dt]) {
+                        dense[(size_t) tok * (size_t) kFuseSlice + (size_t) (gn - r0)] = sc;
+                        pass = true;
+                    }
+                }
+                if (e < 32) { p0 = pass; } else { p1 = pass; }
+            }
+            const uint32_t b0 = __ballot_sync(0xffffffffu, p0);   // bit kr * 4 + j: key kr (0..7), token sub * 4 + j
+            const uint32_t b1 = __ballot_sync(0xffffffffu, p1);   // the same for keys 8..15
+            if (lane < 4 && sub * 4 + lane < m_t) {
+                uint32_t mk = 0u;
+                #pragma unroll
+                for (int kr = 0; kr < 8; ++kr) {
+                    mk |= ((b0 >> (kr * 4 + lane)) & 1u) << kr;
+                    mk |= ((b1 >> (kr * 4 + lane)) & 1u) << (kr + 8);
+                }
+                mask16[(size_t) (tg + sub * 4 + lane) * 1024u + (size_t) k16] = (uint16_t) mk;
+            }
+            __syncwarp();
+        }
+        __syncthreads();
+    }
+#endif
+}
+
+// exclusive prefix sum of v over the 512 threads of the block (thread order) and the block total
+__device__ __forceinline__ uint32_t nc_fuse_scan512(uint32_t v, uint32_t * s_ws, uint32_t & total) {
+    const int lane = (int) (threadIdx.x & 31u);
+    const int warp = (int) (threadIdx.x >> 5);
+    uint32_t inc = v;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const uint32_t x = __shfl_up_sync(0xffffffffu, inc, off);
+        if (lane >= off) { inc += x; }
+    }
+    if (lane == 31) { s_ws[warp] = inc; }
+    __syncthreads();
+    uint32_t base = 0u, tot = 0u;
+    #pragma unroll
+    for (int w = 0; w < 16; ++w) {
+        const uint32_t x = s_ws[w];
+        if (w < warp) { base += x; }
+        tot += x;
+    }
+    __syncthreads();
+    total = tot;
+    return base + inc - v;
+}
+
+// One block of 512 threads per query token: the first n_sel under (ord descending, row ascending) of
+// [kept list (row_in / sc_in, st count, sorted by row)] + [this round's rows (mask bits, dense scores; all above
+// the list's rows)]. Thread i owns list entries 4 i .. 4 i + 3 and slice rows 32 i .. 32 i + 31, so thread order is
+// row order. sel == nullptr: writes the kept rows sorted by row to row_out / sc_out and the new count and tau.
+// sel != nullptr (last round): writes the selection, [ord > pivot by row][ord == pivot by row]. Needs n_sel <= 2048.
+__global__ void indexer_fuse_merge_kernel(const uint32_t * __restrict__ mask, const float * __restrict__ dense,
+                                          const int32_t * __restrict__ row_in, const float * __restrict__ sc_in,
+                                          int32_t * __restrict__ row_out, float * __restrict__ sc_out,
+                                          uint32_t * __restrict__ st, int r0, int n_sel, int32_t * __restrict__ sel) {
+    __shared__ uint32_t hist[2048];
+    __shared__ uint32_t s_ws[16];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_rem;
+    const size_t   t       = (size_t) blockIdx.x;
+    const int      tid     = (int) threadIdx.x;
+    const uint32_t cnt_old = st[t * 4u];
+    const uint32_t m       = mask[t * 512u + (size_t) tid];
+    const float *   dn = dense + t * (size_t) kFuseSlice + (size_t) tid * 32u;
+    const int32_t * ri = row_in + t * (size_t) n_sel;
+    const float *   si = sc_in + t * (size_t) n_sel;
+    const bool      fin = (sel != nullptr);
+
+    uint32_t oo[4] = {0u, 0u, 0u, 0u};
+    int n_old = 0;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t i = (uint32_t) tid * 4u + (uint32_t) k;
+        if (i < cnt_old) { oo[k] = nc_float_to_ord(si[i]); n_old = k + 1; }
+    }
+
+    uint32_t new_tot = 0u;
+    (void) nc_fuse_scan512((uint32_t) __popc(m), s_ws, new_tot);
+    const uint32_t m_tot = cnt_old + new_tot;
+    if (new_tot == 0u && !fin) {   // nothing new: the list as it is (count and tau stay)
+        for (int k = 0; k < n_old; ++k) {
+            const size_t i = t * (size_t) n_sel + (size_t) tid * 4u + (size_t) k;
+            row_out[i] = ri[(size_t) tid * 4u + (size_t) k];
+            sc_out[i]  = si[(size_t) tid * 4u + (size_t) k];
+        }
+        return;
+    }
+
+    // pivot = the n_sel-th largest ord, need = how many rows with ord == pivot are kept (3-pass radix select);
+    // fewer than n_sel candidates: everything is kept
+    uint32_t pivot = 0u, need = 0xffffffffu;
+    if (m_tot >= (uint32_t) n_sel) {
+        if (tid == 0) { s_prefix = 0u; s_rem = (uint32_t) n_sel; }
+        __syncthreads();
+        for (int pass = 0; pass < 3; ++pass) {
+            const int      shift    = (pass == 0) ? 21 : ((pass == 1) ? 10 : 0);
+            const int      n_bins   = (pass == 2) ? 1024 : 2048;
+            const uint32_t bin_mask = (pass == 2) ? 1023u : 2047u;
+            const uint32_t pfx_mask = (pass == 0) ? 0u : ((pass == 1) ? 0xffe00000u : 0xfffffc00u);
+            const uint32_t pfx      = s_prefix;
+            const uint32_t rem      = s_rem;
+            for (int b = tid; b < n_bins; b += 512) { hist[b] = 0u; }
+            __syncthreads();
+            for (int k = 0; k < n_old; ++k) {
+                if ((oo[k] & pfx_mask) == pfx) { atomicAdd(&hist[(oo[k] >> shift) & bin_mask], 1u); }
+            }
+            for (uint32_t mm = m; mm != 0u; mm &= mm - 1u) {
+                const uint32_t o = nc_float_to_ord(dn[__ffs((int) mm) - 1]);
+                if ((o & pfx_mask) == pfx) { atomicAdd(&hist[(o >> shift) & bin_mask], 1u); }
+            }
+            __syncthreads();
+            const int base_d = tid * 4;   // this thread's four bins, from the top bin down
+            uint32_t v[4] = {0u, 0u, 0u, 0u};
+            if (base_d < n_bins) {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) { v[k] = hist[n_bins - 1 - (base_d + k)]; }
+            }
+            uint32_t tot = 0u;
+            uint32_t cur = nc_fuse_scan512(v[0] + v[1] + v[2] + v[3], s_ws, tot);
+            if (base_d < n_bins) {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const uint32_t nxt = cur + v[k];
+                    if (cur < rem && nxt >= rem) {
+                        s_prefix = pfx | ((uint32_t) (n_bins - 1 - (base_d + k)) << shift);
+                        s_rem    = rem - cur;
+                    }
+                    cur = nxt;
+                }
+            }
+            __syncthreads();
+        }
+        pivot = s_prefix;
+        need  = s_rem;
+    }
+
+    uint32_t g_o = 0u, e_o = 0u, g_n = 0u, e_n = 0u;
+    for (int k = 0; k < n_old; ++k) {
+        if (oo[k] > pivot) { ++g_o; } else if (oo[k] == pivot) { ++e_o; }
+    }
+    for (uint32_t mm = m; mm != 0u; mm &= mm - 1u) {
+        const uint32_t o = nc_float_to_ord(dn[__ffs((int) mm) - 1]);
+        if (o > pivot) { ++g_n; } else if (o == pivot) { ++e_n; }
+    }
+    // (packed: counts of ord > pivot in the low half, of ord == pivot in the high half; at most 18432 each)
+    uint32_t tot_o = 0u, tot_n = 0u;
+    const uint32_t bo = nc_fuse_scan512(g_o | (e_o << 16), s_ws, tot_o);
+    const uint32_t bn = nc_fuse_scan512(g_n | (e_n << 16), s_ws, tot_n);
+    const uint32_t g_all = (tot_o & 0xffffu) + (tot_n & 0xffffu);
+    int32_t * ro = fin ? (sel + t * (size_t) n_sel) : (row_out + t * (size_t) n_sel);
+    float *   so = sc_out + t * (size_t) n_sel;
+
+    uint32_t gb = bo & 0xffffu, eb = bo >> 16;   // rows before this one with ord > pivot / ord == pivot
+    for (int k = 0; k < n_old; ++k) {
+        const size_t   i = (size_t) tid * 4u + (size_t) k;
+        const uint32_t o = oo[k];
+        if (o > pivot) {
+            const uint32_t pos = fin ? gb : gb + (eb < need ? eb : need);
+            if (pos < (uint32_t) n_sel) { ro[pos] = ri[i]; if (!fin) { so[pos] = si[i]; } }
+            ++gb;
+        } else if (o == pivot) {
+            if (eb < need) {
+                const uint32_t pos = fin ? g_all + eb : gb + eb;
+                if (pos < (uint32_t) n_sel) { ro[pos] = ri[i]; if (!fin) { so[pos] = si[i]; } }
+            }
+            ++eb;
+        }
+    }
+    gb = (tot_o & 0xffffu) + (bn & 0xffffu);
+    eb = (tot_o >> 16) + (bn >> 16);
+    for (uint32_t mm = m; mm != 0u; mm &= mm - 1u) {
+        const int      b   = __ffs((int) mm) - 1;
+        const float    sc  = dn[b];
+        const uint32_t o   = nc_float_to_ord(sc);
+        const int32_t  row = (int32_t) (r0 + tid * 32 + b);
+        if (o > pivot) {
+            const uint32_t pos = fin ? gb : gb + (eb < need ? eb : need);
+            if (pos < (uint32_t) n_sel) { ro[pos] = row; if (!fin) { so[pos] = sc; } }
+            ++gb;
+        } else if (o == pivot) {
+            if (eb < need) {
+                const uint32_t pos = fin ? g_all + eb : gb + eb;
+                if (pos < (uint32_t) n_sel) { ro[pos] = row; if (!fin) { so[pos] = sc; } }
+            }
+            ++eb;
+        }
+    }
+    if (tid == 0) {
+        st[t * 4u]      = (m_tot >= (uint32_t) n_sel) ? (uint32_t) n_sel : m_tot;
+        st[t * 4u + 1u] = pivot;
+    }
+}
+
+// index stripe: a GPU's kept list after its last round (rows sorted by row, with their scores; st count) as a
+// candidate record for the chain merge: n_sel global rows, then n_sel ords; unused entries (row INT_MAX, ord 0).
+__global__ void nc_str_fuse_rec_kernel(const int32_t * __restrict__ rows, const float * __restrict__ sc,
+                                       const uint32_t * __restrict__ st, int n_sel, int32_t * __restrict__ rec) {
+    const size_t    t   = (size_t) blockIdx.x;
+    const uint32_t  cnt = st[t * 4u];
+    const int32_t * r   = rows + t * (size_t) n_sel;
+    const float *   s   = sc + t * (size_t) n_sel;
+    int32_t *       c   = rec + t * (size_t) (2 * n_sel);
+    for (int i = (int) threadIdx.x; i < n_sel; i += (int) blockDim.x) {
+        if ((uint32_t) i < cnt) {
+            c[i]         = r[i];
+            c[n_sel + i] = (int32_t) nc_float_to_ord(s[i]);
+        } else {
+            c[i]         = INT_MAX;
+            c[n_sel + i] = 0;
+        }
+    }
+}
+
+// debug (MAYA_NC_IDX_SEL_DUMP): per query token, an order-dependent hash and a plain sum of its selected rows
+__global__ void nc_sel_hash_kernel(const int32_t * __restrict__ sel, int topk, uint64_t * __restrict__ out) {
+    __shared__ uint64_t s_h[256];
+    __shared__ uint64_t s_s[256];
+    const int32_t * row = sel + (size_t) blockIdx.x * (size_t) topk;
+    uint64_t h = 0ull, sm = 0ull;
+    for (int i = (int) threadIdx.x; i < topk; i += (int) blockDim.x) {
+        const uint64_t v = (uint64_t) (uint32_t) row[i] + 1ull;
+        h  += v * (0x9e3779b97f4a7c15ull * (uint64_t) (i + 1) | 1ull);
+        sm += v;
+    }
+    s_h[threadIdx.x] = h;
+    s_s[threadIdx.x] = sm;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int i = 1; i < (int) blockDim.x; ++i) { h += s_h[i]; sm += s_s[i]; }
+        out[(size_t) blockIdx.x * 2u]      = h;
+        out[(size_t) blockIdx.x * 2u + 1u] = sm;
+    }
+}
+#endif
 
 __device__ __forceinline__ void nc_load_kv_256_lane8(const uint8_t * row_ptr, int m, int lane, float out[8]) {
     if (m == 1) {
@@ -14433,7 +14845,212 @@ __global__ void nc_bc_wait_kernel(const uint32_t * flag, const uint32_t * __rest
     __threadfence_system();
 }
 
-// dense selections (rows 0..n-1) for a chunk's early queries that see fewer rows than top-k
+// index shard: each GPU's local top-k becomes a candidate list, the lists are exchanged over P2P
+// and every GPU merges them into the selection the one-GPU path makes.
+//
+// The one-GPU top-k orders rows by (ord(score) descending, row ascending), keeps the first n_sel and writes them as
+// [rows with ord > pivot, by row][rows with ord == pivot, by row], pivot = the n_sel-th largest ord. A row among the
+// global first n_sel is among the first n_sel of its own shard (fewer rows beat it there), so the union of the
+// shard lists holds the global selection, and the first n_sel of the union under the same order are that selection.
+//
+// Pack: one block per query token. Sorts the shard's local selection by row (the local order is local-gt rows then
+// local-eq rows; local row order is global row order) and writes one record: n_sel global rows, then n_sel ords.
+// Unused entries are (row INT_MAX, ord 0): ord 0 is the lowest ord and INT_MAX the highest row, so they come last.
+__global__ void nc_str_pack_kernel(const int32_t * __restrict__ lsel, const float * __restrict__ scores,
+                                   int score_stride, int n_vis_base, int t_base, int n_sel, int n2, const int32_t * __restrict__ pt,
+                                   int32_t * __restrict__ cand, const int64_t * __restrict__ d_pos0) {
+    extern __shared__ int32_t s_sort[];
+    const int t     = (int) blockIdx.x;
+    const int n_vis = d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t);
+    const int n_loc = nc_pt_cnt(n_vis, pt);
+    const int cnt   = n_loc < n_sel ? (n_loc < 0 ? 0 : n_loc) : n_sel;
+    const int32_t * row = lsel + (size_t) t * (size_t) n_sel;
+    for (int i = (int) threadIdx.x; i < n2; i += (int) blockDim.x) {
+        int32_t v = INT_MAX;
+        if (i < cnt) {
+            v = (n_loc <= n_sel) ? (int32_t) i : row[i];   // few rows: all of them, in order
+            if (v < 0 || v >= n_loc) { v = INT_MAX; }
+        }
+        s_sort[i] = v;
+    }
+    __syncthreads();
+    if (n_loc > n_sel) {   // (n_loc <= n_sel: the local top-k wrote rows 0..n_loc-1 in order)
+        for (int k = 2; k <= n2; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                for (int i = (int) threadIdx.x; i < n2; i += (int) blockDim.x) {
+                    const int ixj = i ^ j;
+                    if (ixj > i) {
+                        const int32_t a = s_sort[i], b = s_sort[ixj];
+                        const bool    up = ((i & k) == 0);
+                        if ((a > b) == up) { s_sort[i] = b; s_sort[ixj] = a; }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+    int32_t *     c  = cand + (size_t) t * (size_t) (2 * n_sel);
+    const float * sc = scores + (size_t) t * (size_t) score_stride;
+    for (int i = (int) threadIdx.x; i < n_sel; i += (int) blockDim.x) {
+        const int32_t v = s_sort[i];
+        if (v == INT_MAX) {
+            c[i] = INT_MAX;
+            c[n_sel + i] = 0;
+        } else {
+            c[i] = (int32_t) nc_pt_row(v, pt);
+            c[n_sel + i] = (int32_t) nc_float_to_ord(sc[v]);
+        }
+    }
+}
+
+// Merge: one block of 512 threads per query token over two records (la, lb; each sorted by row). The GPUs form a
+// chain (0018b): GPU i merges the record it got from GPU i-1 with its own and passes the result on as a record
+// (rec_out: the kept candidates sorted by row, with their ords); the last GPU writes the selection (sel).
+// The first n_sel of (first n_sel of A+B) + C are the first n_sel of A+B+C, so the chain is exact. 3-pass radix select of the pivot over every candidate ord, then each kept candidate's output slot
+// is its rank by row among the kept ones: the number of gt (or eq) candidates on lower rows, summed over the lists
+// from per-list prefix counts and a lower bound of its row in each other list (rows are unique across lists).
+// Needs n_lists * n_sel <= 8192.
+__global__ void nc_str_merge_kernel(const int32_t * __restrict__ la, const int32_t * __restrict__ lb,
+                                    int n_vis_base, int t_base, int n_sel, int32_t * __restrict__ sel,
+                                    int32_t * __restrict__ rec_out, const int64_t * __restrict__ d_pos0) {
+    const int n_lists = 2;
+    __shared__ uint32_t hist[2048];
+    __shared__ uint16_t s_pg[8192];
+    __shared__ uint16_t s_pe[8192];
+    __shared__ uint32_t s_wg[16];
+    __shared__ uint32_t s_we[16];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_rem;
+    const int t     = (int) blockIdx.x;
+    const int tid   = (int) threadIdx.x;
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int n_vis = d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t);
+    int32_t * sel_out = sel ? sel + (size_t) t * (size_t) n_sel : nullptr;
+    if (n_vis <= n_sel) {   // (every row is taken: the last GPU writes them, nobody reads a record)
+        if (sel_out) { for (int i = tid; i < n_vis; i += 512) { sel_out[i] = (int32_t) i; } }
+        return;
+    }
+    const int    M   = n_lists * n_sel;
+    const size_t rec = (size_t) t * (size_t) (2 * n_sel);
+    int32_t * r_out = rec_out ? rec_out + rec : nullptr;
+    if (r_out) {   // fewer than n_sel candidates so far: the rest of the record stays (row INT_MAX, ord 0)
+        for (int i = tid; i < n_sel; i += 512) { r_out[i] = INT_MAX; r_out[n_sel + i] = 0; }
+    }
+    #define NC_SHD_ROWS(a) (((a) == 0 ? la : lb) + rec)
+    #define NC_SHD_ORD(a, k) ((uint32_t) (((a) == 0 ? la : lb) + rec)[n_sel + (k)])
+
+    if (tid == 0) { s_prefix = 0u; s_rem = (uint32_t) n_sel; }
+    __syncthreads();
+    for (int pass = 0; pass < 3; ++pass) {
+        const int      shift    = (pass == 0) ? 21 : ((pass == 1) ? 10 : 0);
+        const int      n_bins   = (pass == 2) ? 1024 : 2048;
+        const uint32_t bin_mask = (pass == 2) ? 1023u : 2047u;
+        const uint32_t pfx_mask = (pass == 0) ? 0u : ((pass == 1) ? 0xffe00000u : 0xfffffc00u);
+        const uint32_t pfx      = s_prefix;
+        const uint32_t rem      = s_rem;
+        for (int b = tid; b < n_bins; b += 512) { hist[b] = 0u; }
+        __syncthreads();
+        for (int e = tid; e < M; e += 512) {
+            const int a = e / n_sel;
+            const uint32_t o = NC_SHD_ORD(a, e - a * n_sel);
+            if ((o & pfx_mask) == pfx) { atomicAdd(&hist[(o >> shift) & bin_mask], 1u); }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t cur = 0u;
+            for (int b = n_bins - 1; b >= 0; --b) {
+                const uint32_t nxt = cur + hist[b];
+                if (cur < rem && nxt >= rem) {
+                    s_prefix = pfx | ((uint32_t) b << shift);
+                    s_rem    = rem - cur;
+                    break;
+                }
+                cur = nxt;
+            }
+        }
+        __syncthreads();
+    }
+    const uint32_t pivot = s_prefix;
+
+    // exclusive prefix counts of gt / eq candidates over the concatenated lists
+    const int C  = (M + 511) / 512;
+    const int e0 = tid * C;
+    const int e1 = (e0 + C < M) ? (e0 + C) : M;
+    uint32_t my_g = 0u, my_e = 0u;
+    for (int e = e0; e < e1; ++e) {
+        const int a = e / n_sel;
+        const uint32_t o = NC_SHD_ORD(a, e - a * n_sel);
+        if (o > pivot) { ++my_g; } else if (o == pivot) { ++my_e; }
+    }
+    uint32_t inc_g = my_g, inc_e = my_e;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const uint32_t vg = __shfl_up_sync(0xffffffffu, inc_g, off);
+        const uint32_t ve = __shfl_up_sync(0xffffffffu, inc_e, off);
+        if (lane >= off) { inc_g += vg; inc_e += ve; }
+    }
+    if (lane == 31) { s_wg[warp] = inc_g; s_we[warp] = inc_e; }
+    __syncthreads();
+    uint32_t base_g = 0u, base_e = 0u, gt_tot = 0u, eq_tot = 0u;
+    #pragma unroll
+    for (int w = 0; w < 16; ++w) {
+        const uint32_t g = s_wg[w], q = s_we[w];
+        if (w < warp) { base_g += g; base_e += q; }
+        gt_tot += g; eq_tot += q;
+    }
+    {
+        uint32_t cg = base_g + inc_g - my_g, ce = base_e + inc_e - my_e;
+        for (int e = e0; e < e1; ++e) {
+            const int a = e / n_sel;
+            const uint32_t o = NC_SHD_ORD(a, e - a * n_sel);
+            s_pg[e] = (uint16_t) cg;
+            s_pe[e] = (uint16_t) ce;
+            if (o > pivot) { ++cg; } else if (o == pivot) { ++ce; }
+        }
+    }
+    __syncthreads();
+    const uint32_t eq_need = (gt_tot < (uint32_t) n_sel) ? ((uint32_t) n_sel - gt_tot) : 0u;
+
+    for (int e = e0; e < e1; ++e) {
+        const int a = e / n_sel;
+        const int k = e - a * n_sel;
+        const uint32_t o = NC_SHD_ORD(a, k);
+        if (o < pivot) { continue; }
+        const int32_t r = NC_SHD_ROWS(a)[k];
+        uint32_t rg = 0u, re = 0u;
+        for (int b = 0; b < n_lists; ++b) {
+            int x = k;
+            if (b != a) {   // lower bound of r in list b
+                const int32_t * rb = NC_SHD_ROWS(b);
+                int lo = 0, hi = n_sel;
+                while (lo < hi) {
+                    const int mid = (lo + hi) >> 1;
+                    if (rb[mid] < r) { lo = mid + 1; } else { hi = mid; }
+                }
+                x = lo;
+            }
+            const int i0 = b * n_sel, i1 = i0 + x;
+            const uint32_t g1 = (i1 < M) ? (uint32_t) s_pg[i1] : gt_tot;
+            const uint32_t q1 = (i1 < M) ? (uint32_t) s_pe[i1] : eq_tot;
+            rg += g1 - (uint32_t) s_pg[i0];
+            re += q1 - (uint32_t) s_pe[i0];
+        }
+        if (r_out) {   // record: kept candidates by row (gt and kept eq interleaved)
+            if (r != INT_MAX && (o > pivot || re < eq_need)) {
+                const uint32_t p = rg + (re < eq_need ? re : eq_need);
+                if (p < (uint32_t) n_sel) { r_out[p] = r; r_out[n_sel + p] = (int32_t) o; }
+            }
+        } else if (o > pivot) {
+            if (rg < (uint32_t) n_sel) { sel_out[rg] = r; }
+        } else if (re < eq_need) {
+            sel_out[gt_tot + re] = r;
+        }
+    }
+    #undef NC_SHD_ROWS
+    #undef NC_SHD_ORD
+}
+
 __global__ void nc_sel_dense_kernel(int32_t * __restrict__ sel, int topk, int n_vis0) {
     const int nv = n_vis0 + (int) blockIdx.x;
     int32_t * row = sel + (size_t) blockIdx.x * (size_t) topk;
@@ -22732,6 +23349,47 @@ class cuda_backend final : public backend {
                         }
                     }
                     pool_plan_ = waterfill_(head, demand);
+                    // idxfast, MAYA_NC_IDX_POOL_FOCUS=1 (default off): a conversation's index is scored by its owner
+                    // GPU from that GPU's pool only, so a conversation longer than one GPU's pool spills to host RAM
+                    // and every score pass reads those rows over PCIe, although the pools together hold it. Same
+                    // total, but one GPU's pool is made large enough for one whole context (taken from the other
+                    // GPUs' pools); the TP split below moves weights off that GPU to make the room. New conversations
+                    // start on the GPU with the most free blocks, which is that GPU.
+                    if (env_flag("MAYA_NC_IDX_POOL_FOCUS") == 1 && N_dev >= 2 && idx_per_seq > 0) {
+                        uint64_t tot = 0;
+                        int g = 0;
+                        for (int d = 0; d < N_dev; ++d) {
+                            tot += pool_plan_[(size_t) d];
+                            if (head[(size_t) d] > head[(size_t) g]) { g = d; }
+                        }
+                        if (const char * fg = std::getenv("MAYA_NC_IDX_POOL_FOCUS_GPU"); fg && *fg) {
+                            const int v = std::atoi(fg);
+                            if (v >= 0 && v < N_dev) { g = v; }
+                        }
+                        const uint64_t want = std::min<uint64_t>(tot, idx_per_seq + idx_per_seq / 64u);
+                        if (pool_plan_[(size_t) g] < want) {
+                            const uint64_t need0  = want - pool_plan_[(size_t) g];
+                            const uint64_t others = tot - pool_plan_[(size_t) g];
+                            uint64_t need = need0;
+                            pool_plan_[(size_t) g] = want;
+                            for (int d = 0; d < N_dev && others > 0; ++d) {   // each other GPU gives in proportion
+                                if (d == g) { continue; }
+                                const uint64_t give = std::min<uint64_t>(pool_plan_[(size_t) d],
+                                    (uint64_t) ((double) need0 * (double) pool_plan_[(size_t) d] / (double) others) + 1u);
+                                const uint64_t gv = std::min<uint64_t>(give, need);
+                                pool_plan_[(size_t) d] -= gv;
+                                need -= gv;
+                            }
+                            pool_plan_[(size_t) g] -= need;   // (rounding left-over)
+                        }
+                        std::string pl;
+                        for (int d = 0; d < N_dev; ++d) {
+                            pl += (d ? "/" : "") + std::to_string((unsigned long long) (pool_plan_[(size_t) d] >> 20));
+                        }
+                        std::fprintf(stderr, "nemochonk: index pool focus: GPU%d's pool planned for one whole context "
+                                     "(%s MiB per GPU, same total); the TP split gives that GPU fewer weights "
+                                     "(MAYA_NC_IDX_POOL_FOCUS)\n", g, pl.c_str());
+                    }
                     pool_floor_b_ = std::min<uint64_t>(min_demand, demand);
                     plan_free_b_.assign((size_t) N_dev, 0ull);
                     for (int d = 0; d < N_dev; ++d) {
@@ -29466,6 +30124,11 @@ class cuda_backend final : public backend {
             int  own = 0;          // GPU that holds this conversation's index rows (idx0 mode)
             int64_t pool_rows = -1;   // index rows mapped from the pool (-1: contiguous buffer)
             bool h_alias = false;     // h_k/h_v belong to GPU 0's KvSt of this layer (one shared host copy)
+            int  tag = 0;             // debug: conversation * 64 + index layer (MAYA_NC_IDX_SEL_DUMP, MAYA_NC_IDX_TIMING)
+            // index stripe: set on every GPU's KvSt of a pooled index layer while the conversation is striped
+            uint8_t *       st_k   = nullptr;   // the layer's index range (one address on every GPU)
+            const int32_t * st_pt  = nullptr;   // this GPU's page table of the conversation (device memory)
+            const int32_t * st_pth = nullptr;   // its host copy
         };
         // one reserved range per owner-held index layer, its pages mapped from the pool (block id or -1)
         struct IdxMap { uint8_t * va = nullptr; size_t va_bytes = 0; std::vector<int> pg; };
@@ -29475,6 +30138,13 @@ class cuda_backend final : public backend {
         uint64_t last_use = 0;     // pool tick of the last append/step
         int      id = -1;
         int      spill_said = 0;   // spill percent last logged
+        // index stripe: single owner until `striped`; then pgdev[p] is the GPU that holds and scores page p
+        // (all index layers alike; the block itself may sit on the host tier). Pages below the switch stay the owner's.
+        bool                              striped = false;
+        int64_t                           str_said = 0;   // pages at the last layout log line
+        std::vector<int8_t>               pgdev;
+        std::vector<int32_t *>            pt_d;    // per GPU: device page table (2 * kPtMax words)
+        std::vector<std::vector<int32_t>> pt_h;    // per GPU: host copy
         std::vector<GdpSt> gdp;
         std::vector<KvSt> kv;
         KvSt mtp_kv;
@@ -29931,6 +30601,10 @@ class cuda_backend final : public backend {
     // never moves, so kernels and graphs are unchanged; rows hold the same bytes wherever their block lives.
     static constexpr int64_t kIdxBlkRows = 16384;
     static constexpr int64_t kIdxPadRows = 64;       // mapped past the last row (drafts, tile reads near the end)
+    static_assert((int64_t) 1 << kPtBits == kIdxBlkRows, "a page of the stripe's page table is one pool block");
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    static_assert((int64_t) kFuseSlice == kIdxBlkRows, "an idxfast round is one pool block (striped rounds walk pages)");
+#endif
     struct PBlk { unsigned long long h = 0; int gpu = -1; };   // gpu -1: host tier
     bool                          pool_on_   = false;
     bool                          pool_made_ = false;
@@ -29945,6 +30619,36 @@ class cuda_backend final : public backend {
     uint8_t *                     pool_scratch_ = nullptr;   // one block of VA to copy through
     uint64_t                      pool_tick_ = 0;
     int                           pool_rr_ = 0;
+
+    // ---- this change: adaptive index stripe (MAYA_NC_IDX_STRIPE=1, default off) ---------------------------
+    // A conversation's index starts on one owner GPU (the 0012/0013 path, unchanged). Once it holds str_at_ rows, or
+    // its owner's pool has no block left while another GPU's has, its NEW pool blocks go to the other GPUs (the GPU
+    // holding the fewest of its blocks that has room); blocks never move between GPUs. From then on every GPU scores
+    // the rows of the blocks it holds (page table per conversation and GPU in device memory, see nc_pt_row), takes a
+    // local top-k and the GPUs merge their candidates along the chain GPU 0 -> 1 -> ... -> last into the exact
+    // one-GPU selection; the last GPU broadcasts it like an 0012 owner. Striped and one-owner conversations mix
+    // freely in one batched step. The switch drops the conversation's captured graphs once; later blocks only
+    // change table words the kernels read at run time.
+    bool      str_on_ = false;                    // asked for and possible
+    bool      str_checked_ = false;
+    int64_t   str_at_ = 262144;                   // MAYA_NC_IDX_STRIPE_AT: rows on the owner before the switch
+    int       str_x_ = 0;                         // records the own / merged buffers hold (rows of one exchange)
+    int32_t * str_mine_[kMaxTpDevs] = {};         // this GPU's candidate records of one exchange: [row][2 * topk]
+    int32_t * str_out_[kMaxTpDevs]  = {};         // merged records passed on (GPUs between the first and the last)
+    int32_t * str_rx_[kMaxTpDevs]   = {};         // records from the GPU before, small steps: one per step row
+    int32_t * str_rxc_[kMaxTpDevs]  = {};         // the same for a prompt chunk (may grow; never in a graph)
+    int       str_rxc_rows_[kMaxTpDevs] = {};
+    // rows below global row count n that the table's GPU holds (host twin of nc_pt_cnt)
+    static int pt_cnt_h(const int32_t * h, int n) {
+        if (h == nullptr || n <= 0) { return n; }
+        const int e = h[n >> kPtBits];
+        return ((e >> 1) << kPtBits) + ((e & 1) ? (n & ((1 << kPtBits) - 1)) : 0);
+    }
+    // the GPU that holds page p of s (its block may be on the host tier; that GPU then reads it over PCIe)
+    int pool_pg_gpu(const SeqGpu & s, int64_t p) const { return s.striped ? (int) s.pgdev[(size_t) p] : s.own; }
+    SeqGpu::KvSt & pool_kv_dev(SeqGpu & s, int m, int di) {
+        return m < (int) sparse_count_ ? s.kv[(size_t) m * (size_t) tp_n_ + (size_t) di] : s.mtp_kv_tp[(size_t) di];
+    }
 
     // even split of `total` over GPUs with room cap[d] each (smaller ones filled first, the rest share alike)
     static std::vector<uint64_t> waterfill_(const std::vector<uint64_t> & cap, uint64_t total) {
@@ -29975,7 +30679,12 @@ class cuda_backend final : public backend {
     int64_t pool_tot(const SeqGpu & s) const { return s.npg * (int64_t) pool_maps(); }
     bool pool_active(const SeqGpu & s) const { return pool_tick_ - s.last_use <= (uint64_t) n_seq_max_ + 2u; }
     void pool_set_rows(SeqGpu & s) {
-        for (int m = 0; m < (int) s.imaps.size(); ++m) { pool_kv(s, m).pool_rows = s.npg * kIdxBlkRows; }
+        for (int m = 0; m < (int) s.imaps.size(); ++m) {
+            pool_kv(s, m).pool_rows = s.npg * kIdxBlkRows;
+            if (s.striped) {   // every GPU stores rows
+                for (int di = 0; di < tp_n_; ++di) { pool_kv_dev(s, m, di).pool_rows = s.npg * kIdxBlkRows; }
+            }
+        }
     }
     void pool_sync_all() {
         for (int d = 0; d < tp_n_; ++d) {
@@ -30055,6 +30764,7 @@ class cuda_backend final : public backend {
             return;
         }
         pool_pages_max_ = (n_ctx_ + kIdxPadRows + kIdxBlkRows - 1) / kIdxBlkRows;
+        str_setup();   // the stripe's exchange buffers first; the pool takes the room that is left
         const int64_t demand = (int64_t) n_seq_max_ * (int64_t) pool_maps() * pool_pages_max_;
         pfree_.assign((size_t) tp_n_, {});
         pool_cap_.assign((size_t) tp_n_, 0);
@@ -30156,8 +30866,239 @@ class cuda_backend final : public backend {
         }
     }
 
+    // ---- idxfast: debug dump of the selections (MAYA_NC_IDX_SEL_DUMP, from this change) and index timing -------
+    // MAYA_NC_IDX_SEL_DUMP=<file>: one text line "tag pos hash sum" per query token and index layer whose selection
+    // came from the top-k (tag = conversation * 64 + index layer; hash depends on the order of the rows, sum does
+    // not). Same lines with MAYA_NC_IDX_FAST=0 and 1 = same selections. Needs MAYA_NC_GRAPH=0; lines are written when
+    // the next request or step starts and at shutdown.
+    struct SelRec { int tag; int tb; int64_t pos; size_t off; };
+    int                 seld_on_ = -1;
+    std::FILE *         seld_f_ = nullptr;
+    uint64_t *          seld_h_ = nullptr;            // pinned: 2 words per token
+    uint64_t *          seld_d_[kMaxTpDevs] = {};
+    size_t              seld_n_ = 0, seld_drop_ = 0;
+    static constexpr size_t kSeldCap = (size_t) 1 << 20;
+    std::vector<SelRec> seld_recs_;
+    void seld_flush() {
+        if (seld_f_ == nullptr || seld_recs_.empty()) { return; }
+        for (size_t d = 0; d < devs_.size(); ++d) {
+            cudaSetDevice(devs_[d].runtime);
+            (void) cudaDeviceSynchronize();
+        }
+        for (const SelRec & r : seld_recs_) {
+            for (int i = 0; i < r.tb; ++i) {
+                std::fprintf(seld_f_, "%d %lld %016llx %016llx\n", r.tag, (long long) (r.pos + i),
+                             (unsigned long long) seld_h_[(r.off + (size_t) i) * 2u],
+                             (unsigned long long) seld_h_[(r.off + (size_t) i) * 2u + 1u]);
+            }
+        }
+        if (seld_drop_ > 0) {
+            std::fprintf(seld_f_, "# %zu tokens not recorded (buffer full between two requests)\n", seld_drop_);
+            seld_drop_ = 0;
+        }
+        std::fflush(seld_f_);
+        seld_recs_.clear();
+        seld_n_ = 0;
+    }
+    // record the selections of tb query tokens (rows at sel) made on this stream
+    void seld_note(const SeqGpu::KvSt & kv, const int32_t * sel, int64_t pos, int tb, cudaStream_t st) {
+        if (seld_on_ < 0) {
+            seld_on_ = 0;
+            if (const char * f = std::getenv("MAYA_NC_IDX_SEL_DUMP"); f && *f) {
+                seld_f_ = std::fopen(f, "w");
+                if (seld_f_ && cudaHostAlloc(&seld_h_, kSeldCap * 2u * sizeof(uint64_t), cudaHostAllocPortable) == cudaSuccess) {
+                    seld_on_ = 1;
+                    std::fprintf(stderr, "nemochonk: selection dump to %s (MAYA_NC_IDX_SEL_DUMP; use MAYA_NC_GRAPH=0)\n", f);
+                } else {
+                    cudaGetLastError();
+                    std::fprintf(stderr, "nemochonk: MAYA_NC_IDX_SEL_DUMP=%s: cannot open the file or pin the buffer\n", f);
+                }
+            }
+        }
+        if (seld_on_ != 1 || tb <= 0 || kv.di < 0 || kv.di >= kMaxTpDevs) { return; }
+        if (seld_d_[kv.di] == nullptr) {
+            if (cudaMalloc(&seld_d_[kv.di], (size_t) 1024 * 2u * sizeof(uint64_t)) != cudaSuccess) {
+                cudaGetLastError();
+                seld_on_ = 0;
+                return;
+            }
+        }
+        for (int o = 0; o < tb; o += 1024) {   // (the device buffer holds 1024 tokens; copies queue in order)
+            const int nb = std::min(1024, tb - o);
+            if (seld_n_ + (size_t) nb > kSeldCap) { seld_drop_ += (size_t) (tb - o); return; }
+            nc_sel_hash_kernel<<<nb, 256, 0, st>>>(sel + (size_t) o * (size_t) topk_, (int) topk_, seld_d_[kv.di]);
+            NCCK(cudaGetLastError());
+            NCCK(cudaMemcpyAsync(seld_h_ + seld_n_ * 2u, seld_d_[kv.di], (size_t) nb * 2u * sizeof(uint64_t),
+                                 cudaMemcpyDeviceToHost, st));
+            seld_recs_.push_back(SelRec{kv.tag, nb, pos + o, seld_n_});
+            seld_n_ += (size_t) nb;
+        }
+    }
+    // MAYA_NC_IDX_TIMING=N: every N-th prompt chunk, cudaEvent times of the indexer score kernels and of the top-k
+    // (the merge rounds on the fast path) per index layer, on the GPU that scores. Nothing is waited for while a
+    // chunk is being launched (a wait there could sit behind a GPU launched later): the events are read when the
+    // next request or step starts, one line per layer and chunk. Needs MAYA_NC_GRAPH=0.
+    struct IdxTmRec {
+        int tag = 0, T = 0, dev = 0, n_fast = 0;
+        int64_t pos = 0;
+        std::vector<cudaEvent_t> ev;
+        std::vector<uint8_t>     kind;   // 0: start of a batch, 1: its scores are queued, 2: its top-k is queued
+    };
+    int                      idxtm_every_ = -1;
+    bool                     idxtm_open_ = false;
+    size_t                   idxtm_live_ = 0;
+    std::vector<IdxTmRec>    idxtm_recs_;
+    std::vector<cudaEvent_t> idxtm_free_[kMaxTpDevs];
+    void idxtm_begin(const SeqGpu::KvSt & kv, int64_t pos, int T) {
+        idxtm_open_ = false;
+        if (idxtm_every_ < 0) {
+            const char * v = std::getenv("MAYA_NC_IDX_TIMING");
+            idxtm_every_ = (v && std::atoi(v) > 0) ? std::atoi(v) : 0;
+            if (idxtm_every_ > 0) {
+                std::fprintf(stderr, "nemochonk: index timing of every %d. prompt chunk (MAYA_NC_IDX_TIMING; use "
+                             "MAYA_NC_GRAPH=0)\n", idxtm_every_);
+            }
+        }
+        if (idxtm_every_ <= 0 || T <= kVerifyWindow || kv.di < 0 || kv.di >= kMaxTpDevs) { return; }
+        if ((pos / 4096) % (int64_t) idxtm_every_ != 0 || idxtm_live_ > 400000u) { return; }
+        idxtm_recs_.emplace_back();
+        IdxTmRec & r = idxtm_recs_.back();
+        r.tag = kv.tag; r.T = T; r.dev = kv.di; r.pos = pos;
+        idxtm_open_ = true;
+    }
+    void idxtm_mark(int kind, cudaStream_t st) {
+        if (!idxtm_open_) { return; }
+        IdxTmRec & r = idxtm_recs_.back();
+        std::vector<cudaEvent_t> & fl = idxtm_free_[r.dev];
+        cudaEvent_t e = nullptr;
+        if (!fl.empty()) { e = fl.back(); fl.pop_back(); }
+        else if (cudaEventCreate(&e) != cudaSuccess) { cudaGetLastError(); idxtm_open_ = false; return; }
+        if (cudaEventRecord(e, st) != cudaSuccess) { cudaGetLastError(); fl.push_back(e); idxtm_open_ = false; return; }
+        r.ev.push_back(e);
+        r.kind.push_back((uint8_t) kind);
+        ++idxtm_live_;
+    }
+    void idxtm_flush() {
+        if (idxtm_recs_.empty()) { return; }
+        idxtm_open_ = false;
+        for (size_t d = 0; d < devs_.size(); ++d) {
+            cudaSetDevice(devs_[d].runtime);
+            (void) cudaDeviceSynchronize();
+        }
+        for (IdxTmRec & r : idxtm_recs_) {
+            cudaSetDevice(devs_[(size_t) r.dev].runtime);
+            double ms[3] = {0.0, 0.0, 0.0};
+            for (size_t i = 1; i < r.ev.size(); ++i) {
+                float d = 0.0f;
+                if (cudaEventElapsedTime(&d, r.ev[i - 1], r.ev[i]) == cudaSuccess) { ms[r.kind[i] % 3] += (double) d; }
+                else { cudaGetLastError(); }
+            }
+            if (!r.ev.empty()) {
+                std::fprintf(stderr, "nemochonk: idx-timing conv %d layer %d GPU%d pos %lld rows %d (fast path %d): "
+                             "score %.2f ms, top-k %.2f ms\n", r.tag / 64, r.tag % 64, r.dev, (long long) r.pos, r.T,
+                             r.n_fast, ms[1], ms[2]);
+            }
+            for (cudaEvent_t e : r.ev) { idxtm_free_[r.dev].push_back(e); }
+        }
+        idxtm_recs_.clear();
+        idxtm_live_ = 0;
+    }
+    void idx_dbg_flush() { seld_flush(); idxtm_flush(); }
+
+    // idxfast (MAYA_NC_IDX_FAST=1): selections of the prompt-chunk rows [t0, t0 + n) on the GPU that scores, written
+    // to dst ([row][topk]); returns n (0: not taken, the reference loop runs). Takes exactly the rows the reference
+    // loop would score with the WMMA kernels (batches of idx_batch_cap rows from t0; a last batch under 16 rows uses
+    // the float kernel there, so it is left to the loop). The scratch lies inside the index score buffer
+    // (idx_batch_cap x n_ctx floats), which the reference path writes at this very point: no new VRAM.
+    // index stripe: str_rec != nullptr = a striped conversation. The GPU walks only its own pages (one round
+    // per local page, ascending) and keeps the first n_sel of ITS rows; after the last round the kept list (sorted
+    // by row) goes out as candidate records to where (*str_rec)(first row, rows) says, for the chain merge. Every
+    // GPU takes the same rows of the chunk here (same caps and scratch size on every GPU: str_setup).
+    int idx_fast_run(const SeqGpu::KvSt & kv, Workspace & w, int64_t pos0, int t0, int T, int32_t * dst,
+                     cudaStream_t st, const std::function<int32_t *(int, int)> * str_rec = nullptr) {
+        static const bool on = (env_flag("MAYA_NC_IDX_FAST") == 1);
+        const bool            stp  = (str_rec != nullptr);
+        const uint8_t * const keys = stp ? kv.st_k : kv.idx_k;
+        const int32_t * const pth  = stp ? kv.st_pth : nullptr;
+        if (!on || !w.has_wmma || Ih_ != 4u || Id_ != 128u || idx_kv_mode() != 1 || topk_ < 1 || topk_ > 2048 ||
+            w.scores_idx == nullptr || (dst == nullptr && !stp) || keys == nullptr || (stp && pth == nullptr)) { return 0; }
+        const int cap = w.idx_batch_cap;
+        if (cap < 16 || (cap & 3) != 0 || pos0 + (int64_t) t0 + 1 <= (int64_t) topk_ ||
+            pos0 + (int64_t) T >= ((int64_t) 1 << 30)) { return 0; }
+        const int rem  = T - t0;
+        const int tail = rem % cap;
+        const int nf   = (tail >= 16) ? rem : rem - tail;
+        if (nf < 32) { return 0; }
+        static const int tp_env  = [] { const char * v = std::getenv("MAYA_NC_IDX_FAST_ROWS"); return v ? std::atoi(v) : 0; }();
+        static const int tpc_env = [] { const char * v = std::getenv("MAYA_NC_IDX_FAST_TPC"); return v ? std::atoi(v) : 0; }();
+        const size_t n_sel   = (size_t) topk_;
+        const size_t per_tok = ((size_t) kFuseSlice + 512u + 4u * n_sel + 4u) * 4u;   // bytes of scratch per query row
+        const size_t avail   = (size_t) cap * (size_t) w.idx_score_stride * sizeof(float);
+        int Tp = (int) std::min<size_t>(avail / per_tok, (size_t) (tp_env >= 32 ? std::min(tp_env, 4096) : 1024));
+        if (stp) { Tp = std::min(Tp, str_x_); }   // a pass's records fit one exchange window
+        Tp &= ~31;
+        if (Tp < 32) { return 0; }
+        const int tpc = (tpc_env >= 32 ? std::min(tpc_env, 4096) : 128) & ~31;
+        float *    dense = w.scores_idx;
+        uint32_t * mask  = reinterpret_cast<uint32_t *>(dense + (size_t) Tp * (size_t) kFuseSlice);
+        int32_t *  row_a = reinterpret_cast<int32_t *>(mask + (size_t) Tp * 512u);
+        int32_t *  row_b = row_a + (size_t) Tp * n_sel;
+        float *    sc_a  = reinterpret_cast<float *>(row_b + (size_t) Tp * n_sel);
+        float *    sc_b  = sc_a + (size_t) Tp * n_sel;
+        uint32_t * stt   = reinterpret_cast<uint32_t *>(sc_b + (size_t) Tp * n_sel);
+        static bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr, "nemochonk: idxfast on: prompt chunks score up to %d query rows per pass over the index "
+                         "(%d per key tile read), streaming exact top-%d; %.0f MiB scratch inside the index score "
+                         "buffer, no new VRAM (MAYA_NC_IDX_FAST=0: reference path)\n", Tp, tpc, (int) topk_,
+                         (double) ((size_t) Tp * per_tok) / 1048576.0);
+        }
+        const int iqdim = (int) (Ih_ * Id_);
+        for (int p = 0; p < nf; p += Tp) {
+            const int     Tn  = std::min(Tp, nf - p);
+            const int     tA  = t0 + p;
+            const int     nvb = (int) (pos0 + tA + 1);
+            int           nr  = (nvb + Tn - 1 + kFuseSlice - 1) / kFuseSlice;
+            if (stp) {   // this GPU's pages that hold a row below nvb + Tn - 1
+                const int e = pth[(size_t) ((nvb + Tn - 2) >> kPtBits)];
+                nr = (e >> 1) + (e & 1);
+            }
+            NCCK(cudaMemsetAsync(stt, 0, (size_t) Tn * 4u * sizeof(uint32_t), st));
+            idxtm_mark(0, st);
+            for (int r = 0; r < nr; ++r) {
+                const bool fin = !stp && (r == nr - 1);
+                const int  g0  = stp ? pth[(size_t) (kPtMax + r)] * kFuseSlice : r * kFuseSlice;   // the slice's global first row
+                indexer_fuse_score_kernel<<<dim3((unsigned) (kFuseSlice / 128), (unsigned) grid_for(Tn, tpc), 1u), 256, 0, st>>>(
+                    w.idx_q + (size_t) tA * (size_t) iqdim, w.idx_w + (size_t) tA * (size_t) Ih_, keys,
+                    r * kFuseSlice, Tn, nvb, tpc, stt, reinterpret_cast<uint16_t *>(mask), dense, (int) topk_,
+                    g0 - r * kFuseSlice);
+                NCCK(cudaGetLastError());
+                idxtm_mark(1, st);
+                indexer_fuse_merge_kernel<<<(unsigned) Tn, 512, 0, st>>>(
+                    mask, dense, (r & 1) ? row_b : row_a, (r & 1) ? sc_b : sc_a, (r & 1) ? row_a : row_b,
+                    (r & 1) ? sc_a : sc_b, stt, g0, (int) topk_,
+                    fin ? dst + (size_t) tA * n_sel : nullptr);
+                NCCK(cudaGetLastError());
+                idxtm_mark(2, st);
+            }
+            if (stp) {   // the kept list of the last round (round r writes list a when r is odd) as records
+                const bool la = (nr > 0) && (((nr - 1) & 1) != 0);
+                int32_t *  rec = (*str_rec)(tA, Tn);
+                nc_str_fuse_rec_kernel<<<(unsigned) Tn, 256, 0, st>>>(la ? row_a : row_b, la ? sc_a : sc_b, stt,
+                                                                    (int) topk_, rec);
+                NCCK(cudaGetLastError());
+            }
+        }
+        if (idxtm_open_) { idxtm_recs_.back().n_fast += nf; }
+        return nf;
+    }
+
     void pool_destroy() {
+        idx_dbg_flush();
+        if (seld_f_) { std::fclose(seld_f_); seld_f_ = nullptr; }
         if (!pool_made_) { return; }
+        str_free_bufs();
         const auto & a = nc::vmm::api();
         if (!a.ok) { return; }
         for (PBlk & b : pblk_) { if (b.h) { (void) a.release((CUmemGenericAllocationHandle) b.h); b.h = 0; } }
@@ -30165,6 +31106,220 @@ class cuda_backend final : public backend {
         pfree_.clear();
         hfree_.clear();
         if (pool_scratch_) { (void) a.addr_free((CUdeviceptr) pool_scratch_, pool_blk_); pool_scratch_ = nullptr; }
+    }
+
+    // ---- 0025: index stripe, host side --------------------------------------------------------------------------
+    void str_free_bufs() {
+        for (int d = 0; d < tp_n_ && d < kMaxTpDevs; ++d) {
+            cudaSetDevice(devs_[(size_t) d].runtime);
+            if (str_mine_[d]) { cudaFree(str_mine_[d]); str_mine_[d] = nullptr; }
+            if (str_out_[d])  { cudaFree(str_out_[d]);  str_out_[d] = nullptr; }
+            if (str_rx_[d])   { cudaFree(str_rx_[d]);   str_rx_[d] = nullptr; }
+            if (str_rxc_[d])  { cudaFree(str_rxc_[d]);  str_rxc_[d] = nullptr; str_rxc_rows_[d] = 0; }
+        }
+    }
+    // once, in pool_create before the pool blocks are made (the pool then takes the room that is left): can this
+    // engine stripe, the threshold, and the exchange buffers
+    void str_setup() {
+        if (str_checked_) { return; }
+        str_checked_ = true;
+        str_on_ = false;
+        if (env_flag("MAYA_NC_IDX_STRIPE") != 1) { return; }
+        bool ok = pool_on_ && tp_ && idx0_ && tp_n_ >= 2 && tp_n_ <= 4 && topk_ >= 1 && topk_ <= 2048 &&
+                  Id_ == 128 && Ih_ == 4 && n_ctx_ < ((int64_t) 1 << 30) &&
+                  (n_ctx_ + kIdxPadRows) / kIdxBlkRows + 2 < (int64_t) kPtMax;
+        for (int d = 1; ok && d < tp_n_; ++d) {   // every GPU must cut a step into the same batches and kernels
+            const Workspace & a = devs_[0].ws, & b = devs_[(size_t) d].ws;
+            ok = a.has_wmma == b.has_wmma && a.idx_batch_cap == b.idx_batch_cap && a.mqa_batch_cap == b.mqa_batch_cap &&
+                 a.idx_score_stride == b.idx_score_stride;
+        }
+        if (!ok) {
+            std::fprintf(stderr, "nemochonk: MAYA_NC_IDX_STRIPE ignored (needs the index pool under tensor parallel "
+                         "(MAYA_NC_TP_IDX0, MAYA_NC_IDX_POOL), 2-4 GPUs with the same kernels and batch caps, the "
+                         "128-wide 4-head indexer, top-k <= 2048); one owner GPU per conversation\n");
+            return;
+        }
+        if (const char * v = std::getenv("MAYA_NC_IDX_STRIPE_AT"); v && *v) {
+            const long long a = std::atoll(v);
+            if (a >= 0) { str_at_ = (int64_t) a; }
+        }
+        int xr = 1024;
+        if (const char * v = std::getenv("MAYA_NC_IDX_STRIPE_XROWS"); v && *v) {
+            const int a = std::atoi(v);
+            if (a >= 64 && a <= 4096) { xr = a; }
+        }
+        str_x_ = (std::max({xr, devs_[0].ws.idx_batch_cap, kVerifyWindow, kBcRecvRows}) + 31) & ~31;
+        const size_t rec_b = 2u * (size_t) topk_ * sizeof(int32_t);
+        const int    last  = tp_n_ - 1;
+        std::string  sz;
+        for (int d = 0; d < tp_n_ && ok; ++d) {
+            cudaSetDevice(devs_[(size_t) d].runtime);
+            size_t tot = (size_t) str_x_ * rec_b;
+            ok = cudaMalloc(&str_mine_[d], (size_t) str_x_ * rec_b) == cudaSuccess;
+            if (ok && d > 0 && d < last) {
+                ok = cudaMalloc(&str_out_[d], (size_t) str_x_ * rec_b) == cudaSuccess;
+                tot += (size_t) str_x_ * rec_b;
+            }
+            if (ok && d > 0) {
+                const int rows = std::max(batch_max_, 1024);
+                ok = cudaMalloc(&str_rx_[d], (size_t) kBcRecvRows * rec_b) == cudaSuccess &&
+                     cudaMalloc(&str_rxc_[d], (size_t) rows * rec_b) == cudaSuccess;
+                if (ok) { str_rxc_rows_[d] = rows; }
+                tot += (size_t) (kBcRecvRows + rows) * rec_b;
+            }
+            sz += strf_("%s%.0f", d ? "/" : "", (double) tot / 1048576.0);
+        }
+        if (!ok) {
+            cudaGetLastError();
+            str_free_bufs();
+            std::fprintf(stderr, "nemochonk: MAYA_NC_IDX_STRIPE off: no VRAM for the exchange buffers; one owner GPU per "
+                         "conversation\n");
+            return;
+        }
+        str_on_ = true;
+        std::fprintf(stderr, "nemochonk: index stripe on: a conversation's index stays on its owner GPU up to %lld rows "
+                     "(MAYA_NC_IDX_STRIPE_AT), or until that GPU's pool is full while another has room; new %lld-row "
+                     "blocks then go to the GPU holding the fewest of its blocks; each GPU scores its own blocks, local "
+                     "top-%d + exact chain merge over %d GPUs; exchange buffers %s MiB per GPU, %d rows per exchange "
+                     "(MAYA_NC_IDX_STRIPE=0: one owner GPU per conversation)\n", (long long) str_at_,
+                     (long long) kIdxBlkRows, (int) topk_, tp_n_, sz.c_str(), str_x_);
+        if (env_flag("MAYA_NC_IDX_POOL_FOCUS") == 1) {
+            std::fprintf(stderr, "nemochonk: index stripe: MAYA_NC_IDX_POOL_FOCUS=1 is set too (one GPU's pool planned "
+                         "for a whole context); with the stripe a long conversation uses every GPU's pool, so "
+                         "MAYA_NC_IDX_POOL_FOCUS=0 plans the pools evenly again\n");
+        }
+    }
+    // room for a prompt chunk's `rows` records on GPU d. Called for every GPU by the first one to run a layer:
+    // growing synchronizes that GPU's stream, which must happen before any wait on a later GPU is queued.
+    void str_ensure_rx(int d, int rows) {
+        if (d <= 0 || str_rxc_rows_[d] >= rows) { return; }
+        const int want = std::max(rows, 4096);
+        cudaSetDevice(devs_[(size_t) d].runtime);
+        cudaStreamSynchronize(devs_[(size_t) d].stream);
+        if (str_rxc_[d]) { cudaFree(str_rxc_[d]); str_rxc_[d] = nullptr; str_rxc_rows_[d] = 0; }
+        const size_t bytes = (size_t) want * 2u * (size_t) topk_ * sizeof(int32_t);
+        if (cudaMalloc(&str_rxc_[d], bytes) != cudaSuccess) {
+            cudaGetLastError();
+            str_rxc_[d] = nullptr;
+            throw error(strf_("nemochonk: index stripe: no VRAM for GPU%d's %.0f MiB candidate buffer (raise its reserve "
+                              "or set MAYA_NC_IDX_STRIPE=0)", d, (double) bytes / 1048576.0));
+        }
+        str_rxc_rows_[d] = want;
+        std::fprintf(stderr, "nemochonk: index stripe candidate buffer GPU%d %.0f MiB\n", d, (double) bytes / 1048576.0);
+    }
+    // every GPU's page table of s from pgdev[0, npg); the devices are idle (nothing reads a table meanwhile)
+    void str_tables(SeqGpu & s) {
+        for (int di = 0; di < tp_n_; ++di) {
+            std::vector<int32_t> & h = s.pt_h[(size_t) di];
+            int32_t cnt = 0;
+            for (int q = 0; q < kPtMax; ++q) {
+                const bool mine = (int64_t) q < s.npg && (int) s.pgdev[(size_t) q] == di;
+                h[(size_t) q] = (cnt << 1) | (mine ? 1 : 0);
+                h[(size_t) (kPtMax + q)] = kPtNoPg;
+                if (mine) { h[(size_t) (kPtMax + cnt)] = q; ++cnt; }
+            }
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            NCCK(cudaMemcpy(s.pt_d[(size_t) di], h.data(), h.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        }
+    }
+    std::string str_layout(const SeqGpu & s) const {
+        std::vector<int> c((size_t) tp_n_, 0);
+        for (int64_t p = 0; p < s.npg; ++p) { ++c[(size_t) pool_pg_gpu(s, p)]; }
+        std::string o;
+        for (int d = 0; d < tp_n_; ++d) { o += strf_("%s%d", d ? "/" : "", c[(size_t) d]); }
+        return o;
+    }
+    // page p (the next one) of a one-owner conversation: switch to striped first?
+    void str_maybe_switch(SeqGpu & s, int64_t p) {
+        if (!str_on_ || s.striped || s.pgdev.empty()) { return; }
+        const size_t per = (size_t) std::max(1, pool_maps());
+        const char * why = nullptr;
+        if (p * kIdxBlkRows >= str_at_) {
+            why = "row threshold";
+        } else if (pfree_[(size_t) s.own].size() < per) {
+            for (int d = 0; d < tp_n_; ++d) {
+                if (d != s.own && pfree_[(size_t) d].size() >= per) { why = "owner's pool is full, another has room"; }
+            }
+        }
+        if (why == nullptr) { return; }
+        pool_sync_all();
+        for (int di = 0; di < tp_n_; ++di) {
+            if (s.pt_d[(size_t) di] != nullptr) { continue; }
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            if (cudaMalloc(&s.pt_d[(size_t) di], (size_t) (2 * kPtMax) * sizeof(int32_t)) != cudaSuccess) {
+                cudaGetLastError();
+                s.pt_d[(size_t) di] = nullptr;
+                static bool said = false;
+                if (!said) {
+                    said = true;
+                    std::fprintf(stderr, "nemochonk: idx stripe: no VRAM for a page table on GPU%d; seq %d stays on its "
+                                 "owner\n", di, s.id);
+                }
+                return;
+            }
+            s.pt_h[(size_t) di].assign((size_t) (2 * kPtMax), 0);
+        }
+        drop_seq_graphs(&s);   // its graphs have one GPU scoring and the others waiting
+        for (int64_t q = 0; q < s.npg; ++q) { s.pgdev[(size_t) q] = (int8_t) s.own; }
+        s.striped = true;
+        s.str_said = s.npg;
+        str_tables(s);
+        for (int m = 0; m < (int) s.imaps.size(); ++m) {
+            for (int di = 0; di < tp_n_; ++di) {
+                SeqGpu::KvSt & k = pool_kv_dev(s, m, di);
+                k.st_k   = s.imaps[(size_t) m].va;
+                k.st_pt  = s.pt_d[(size_t) di];
+                k.st_pth = s.pt_h[(size_t) di].data();
+                k.tag    = s.id * 64 + m;
+            }
+        }
+        pool_set_rows(s);
+        std::fprintf(stderr, "nemochonk: idx stripe: seq %d switches to striped at %lld rows (%s): GPU%d keeps its %lld "
+                     "blocks per index layer, new blocks go to the other GPUs\n", s.id, (long long) (p * kIdxBlkRows),
+                     why, s.own, (long long) s.npg);
+    }
+    // the GPU for the next page of a striped conversation: fewest of its pages among the GPUs with a free block for
+    // every index layer (ties: most free blocks); no GPU has that room: fewest pages (pool_take then takes an idle
+    // conversation's block there, or a host block)
+    int str_pick_gpu(const SeqGpu & s) const {
+        std::vector<int> c((size_t) tp_n_, 0);
+        for (int64_t p = 0; p < s.npg; ++p) { ++c[(size_t) s.pgdev[(size_t) p]]; }
+        const size_t per = (size_t) std::max(1, pool_maps());
+        int best = -1, any = 0;
+        for (int d = 0; d < tp_n_; ++d) {
+            if (c[(size_t) d] < c[(size_t) any]) { any = d; }
+            if (pfree_[(size_t) d].size() < per) { continue; }
+            if (best < 0 || c[(size_t) d] < c[(size_t) best] ||
+                (c[(size_t) d] == c[(size_t) best] && pfree_[(size_t) d].size() > pfree_[(size_t) best].size())) {
+                best = d;
+            }
+        }
+        return best >= 0 ? best : any;
+    }
+    // back to one owner (no page left); the caller dropped the conversation's graphs with the devices idle
+    void str_clear(SeqGpu & s) {
+        if (!s.striped) { return; }
+        s.striped = false;
+        for (int m = 0; m < (int) s.imaps.size(); ++m) {
+            for (int di = 0; di < tp_n_; ++di) {
+                if (m < (int) sparse_count_ ? (size_t) m * (size_t) tp_n_ + (size_t) di >= s.kv.size()
+                                            : (size_t) di >= s.mtp_kv_tp.size()) { continue; }
+                SeqGpu::KvSt & k = pool_kv_dev(s, m, di);
+                k.st_k = nullptr; k.st_pt = nullptr; k.st_pth = nullptr;
+                if (di != s.own) { k.pool_rows = -1; }
+            }
+        }
+    }
+    // does v hold a VRAM block in GPU g's pool
+    bool pool_has_on(const SeqGpu & v, int g) const {
+        if (!v.striped) { return v.own == g; }
+        for (const SeqGpu::IdxMap & im : v.imaps) {
+            for (int64_t p = 0; p < v.npg; ++p) {
+                const int b = im.pg[(size_t) p];
+                if (b >= 0 && pblk_[(size_t) b].gpu == g) { return true; }
+            }
+        }
+        return false;
     }
 
     // a new conversation: one reserved range per owner-held index layer, nothing mapped yet
@@ -30182,9 +31337,16 @@ class cuda_backend final : public backend {
             SeqGpu::KvSt & k = pool_kv(s, m);
             k.idx_k = im.va;
             k.pool_rows = 0;
+            k.tag = s.id * 64 + m;
         }
         s.npg = 0;
         s.host_pg = 0;
+        s.striped = false;
+        if (str_on_) {
+            s.pgdev.assign((size_t) pool_pages_max_, (int8_t) -1);
+            s.pt_d.assign((size_t) tp_n_, nullptr);
+            s.pt_h.assign((size_t) tp_n_, {});
+        }
     }
     void pool_free_seq(SeqGpu & s) {
         if (s.imaps.empty()) { return; }
@@ -30205,6 +31367,10 @@ class cuda_backend final : public backend {
                 if (k.idx_k == im.va) { k.idx_k = nullptr; k.pool_rows = -1; }
             }
             if (im.va) { (void) a.addr_free((CUdeviceptr) im.va, im.va_bytes); }
+        }
+        str_clear(s);
+        for (size_t d = 0; d < s.pt_d.size(); ++d) {
+            if (s.pt_d[d]) { cudaSetDevice(devs_[d].runtime); cudaFree(s.pt_d[d]); s.pt_d[d] = nullptr; }
         }
         s.imaps.clear();
         s.npg = 0;
@@ -30255,6 +31421,7 @@ class cuda_backend final : public backend {
             SeqGpu::KvSt & k = pool_kv(s, m);
             k.idx_k = s.imaps[(size_t) m].va;
             k.pool_rows = 0;
+            k.tag = s.id * 64 + m;
         }
     }
 
@@ -30274,7 +31441,7 @@ class cuda_backend final : public backend {
         bool b_act = true;
         double b_sp = 2.0;
         for (SeqGpu * v : pool_live()) {
-            if (v == self || v->own != g || v->npg == 0 || v->host_pg >= pool_tot(*v)) { continue; }
+            if (v == self || v->npg == 0 || v->host_pg >= pool_tot(*v) || !pool_has_on(*v, g)) { continue; }
             const bool act = pool_active(*v);
             if (idle_only && act) { continue; }
             const double sp = (double) v->host_pg / (double) pool_tot(*v);
@@ -30285,17 +31452,18 @@ class cuda_backend final : public backend {
         }
         return best;
     }
-    // move v's highest VRAM page to the host tier; the freed VRAM block, or -1
-    int pool_demote_one(SeqGpu & v, bool & synced) {
+    // move v's highest VRAM page (0025: of GPU g's pool when g >= 0) to the host tier; the freed VRAM block, or -1
+    int pool_demote_one(SeqGpu & v, bool & synced, int g = -1) {
         if (hfree_.empty()) { return -1; }
         for (int64_t p = v.npg - 1; p >= 0; --p) {
             for (int m = 0; m < (int) v.imaps.size(); ++m) {
                 const int b = v.imaps[(size_t) m].pg[(size_t) p];
                 if (b < 0 || pblk_[(size_t) b].gpu < 0) { continue; }
+                if (g >= 0 && pblk_[(size_t) b].gpu != g) { continue; }
                 if (!synced) { pool_sync_all(); synced = true; }
                 const int hb = hfree_.back();
                 hfree_.pop_back();
-                pool_move(v.imaps[(size_t) m].va + (size_t) p * pool_blk_, hb, v.own);
+                pool_move(v.imaps[(size_t) m].va + (size_t) p * pool_blk_, hb, pblk_[(size_t) b].gpu);
                 v.imaps[(size_t) m].pg[(size_t) p] = hb;
                 ++v.host_pg;
                 pool_log_spill(v);
@@ -30304,9 +31472,9 @@ class cuda_backend final : public backend {
         }
         return -1;
     }
-    // a block for one more page of s: its owner's pool, else an idle (or less spilled) conversation's, else host
-    int pool_take(SeqGpu & s, int64_t s_tot, bool & synced) {
-        const int g = s.own;
+    // a block for one more page of s on GPU g (its owner; 0025: the page's GPU when striped): that GPU's pool, else
+    // an idle (or less spilled) conversation's block there, else host
+    int pool_take(SeqGpu & s, int64_t s_tot, bool & synced, int g) {
         if (!pfree_[(size_t) g].empty()) {
             const int b = pfree_[(size_t) g].back();
             pfree_[(size_t) g].pop_back();
@@ -30320,7 +31488,7 @@ class cuda_backend final : public backend {
                 ok = v_after <= s_after;
             }
             if (ok) {
-                const int b = pool_demote_one(*v, synced);
+                const int b = pool_demote_one(*v, synced, g);
                 if (b >= 0) { return b; }
             }
         }
@@ -30341,15 +31509,20 @@ class cuda_backend final : public backend {
                 const int hb = s.imaps[(size_t) m].pg[(size_t) p];
                 if (hb < 0 || pblk_[(size_t) hb].gpu >= 0) { continue; }
                 int vb = -1;
-                if (!pfree_[(size_t) s.own].empty()) {
-                    vb = pfree_[(size_t) s.own].back();
-                    pfree_[(size_t) s.own].pop_back();
-                } else if (SeqGpu * v = pool_victim(s.own, &s, true)) {
-                    vb = pool_demote_one(*v, synced);
+                const int g = pool_pg_gpu(s, p);   // back to the GPU that scores the page
+                if (!pfree_[(size_t) g].empty()) {
+                    vb = pfree_[(size_t) g].back();
+                    pfree_[(size_t) g].pop_back();
+                } else if (SeqGpu * v = pool_victim(g, &s, true)) {
+                    vb = pool_demote_one(*v, synced, g);
                 }
-                if (vb < 0) { p = s.npg; break; }
+                if (vb < 0) {
+                    if (s.striped) { break; }   // this GPU's pool is full; the next page may be another GPU's
+                    p = s.npg;
+                    break;
+                }
                 if (!synced) { pool_sync_all(); synced = true; }
-                pool_move(s.imaps[(size_t) m].va + (size_t) p * pool_blk_, vb, s.own);
+                pool_move(s.imaps[(size_t) m].va + (size_t) p * pool_blk_, vb, g);
                 s.imaps[(size_t) m].pg[(size_t) p] = vb;
                 hfree_.push_back(hb);
                 --s.host_pg;
@@ -30370,19 +31543,22 @@ class cuda_backend final : public backend {
 
     // map index pages so rows [0, rows) (+ pad) of every owner-held index layer are backed; before any state change
     void idx_ensure(SeqGpu & s, int64_t rows) {
+        idx_dbg_flush();   // debug dumps: a request or step starts, every earlier step is fully launched
         if (!pool_on_ || s.imaps.empty()) { return; }
         s.last_use = pool_tick_;
         const int64_t need = pool_pages_for(rows);
         if (s.npg == 0 && need > 0 && !owners_set_) { pool_set_owner(s, pool_pick_owner()); }
         if (need > s.npg) {
             bool synced = false;
-            const int g = s.own;
+            int g = s.own;
             int64_t tot = pool_tot(s);
             cudaSetDevice(devs_[(size_t) g].runtime);
             try {
                 for (int64_t p = s.npg; p < need; ++p) {
+                    str_maybe_switch(s, p);                       // from this page on the blocks go elsewhere
+                    g = s.striped ? str_pick_gpu(s) : s.own;      // the GPU that holds (and zeroes) the page
                     for (int m = 0; m < (int) s.imaps.size(); ++m) {
-                        const int b = pool_take(s, tot, synced);
+                        const int b = pool_take(s, tot, synced, g);
                         uint8_t * at = s.imaps[(size_t) m].va + (size_t) p * pool_blk_;
                         try {
                             pool_map(at, b);
@@ -30396,6 +31572,7 @@ class cuda_backend final : public backend {
                         cudaSetDevice(devs_[(size_t) g].runtime);
                         NCCK(cudaMemsetAsync(at, 0, pool_blk_, 0));
                     }
+                    if (s.striped) { s.pgdev[(size_t) p] = (int8_t) g; }
                     s.npg = p + 1;
                 }
             } catch (...) {   // give back a half-mapped page row; the sequence keeps what it had (append throws)
@@ -30407,12 +31584,25 @@ class cuda_backend final : public backend {
                     if (pblk_[(size_t) b].gpu < 0) { hfree_.push_back(b); --s.host_pg; } else { pfree_[(size_t) pblk_[(size_t) b].gpu].push_back(b); }
                     s.imaps[(size_t) m].pg[(size_t) p] = -1;
                 }
+                if (s.striped) {   // the tables name the pages that did get mapped
+                    try { pool_sync_all(); str_tables(s); } catch (...) {}
+                }
                 pool_set_rows(s);
                 throw;
             }
             s.npg = need;
-            cudaSetDevice(devs_[(size_t) g].runtime);
-            NCCK(cudaDeviceSynchronize());
+            if (s.striped) {   // the zero fills ran on each page's GPU; then the tables, with every GPU idle
+                pool_sync_all();
+                str_tables(s);
+                if (s.npg >= s.str_said + 8 || s.npg < s.str_said) {
+                    s.str_said = s.npg;
+                    std::fprintf(stderr, "nemochonk: idx stripe: seq %d holds %lld rows of index, blocks per GPU %s (per "
+                                 "index layer)\n", s.id, (long long) (s.npg * kIdxBlkRows), str_layout(s).c_str());
+                }
+            } else {
+                cudaSetDevice(devs_[(size_t) g].runtime);
+                NCCK(cudaDeviceSynchronize());
+            }
             pool_set_rows(s);
             if (s.host_pg > 0 || s.spill_said != 0) { pool_log_spill(s); }
         } else if (s.host_pg > 0) {
@@ -30437,6 +31627,15 @@ class cuda_backend final : public backend {
             }
         }
         s.npg = keep;
+        if (s.striped) {   // (every GPU is idle: pool_sync_all above)
+            if (keep == 0) {
+                drop_seq_graphs(&s);
+                str_clear(s);
+                std::fprintf(stderr, "nemochonk: idx stripe: seq %d emptied, one owner again\n", s.id);
+            } else {
+                str_tables(s);
+            }
+        }
         pool_set_rows(s);
         if (s.spill_said != 0) { pool_log_spill(s); }
     }
@@ -30447,6 +31646,12 @@ class cuda_backend final : public backend {
 #else
     void pool_create() {}
     void pool_destroy() {}
+    void idx_dbg_flush() {}
+    void seld_note(const SeqGpu::KvSt &, const int32_t *, int64_t, int, cudaStream_t) {}
+    void idxtm_begin(const SeqGpu::KvSt &, int64_t, int) {}
+    void idxtm_mark(int, cudaStream_t) {}
+    bool idxtm_open_ = false;
+    int  seld_on_ = 0;
     void pool_alloc_seq(SeqGpu &) {}
     void pool_free_seq(SeqGpu &) {}
     void idx_ensure(SeqGpu &, int64_t) {}
@@ -39366,10 +40571,11 @@ class cuda_backend final : public backend {
 
     void launch_indexer_topk(Workspace & w, const float * scores, int score_stride,
                              int n_vis_base, int t_base, int tb, int topk, int32_t * sel,
-                             const int64_t * d_p, cudaStream_t st, int P, bool pass0_fused) {
+                             const int64_t * d_p, cudaStream_t st, int P, bool pass0_fused,
+                             const int32_t * pt = nullptr) {   // pt = the GPU's page table (striped)
         if (P <= 1 && !pass0_fused) {
             indexer_topk_batched_kernel<<<dim3(1u, (unsigned) tb, 1u), 512, 0, st>>>(
-                scores, score_stride, n_vis_base, t_base, topk, sel, d_p);
+                scores, score_stride, n_vis_base, t_base, topk, sel, d_p, pt);
             NCCK(cudaGetLastError());
             return;
         }
@@ -39378,29 +40584,29 @@ class cuda_backend final : public backend {
         const dim3 g_1(1u, (unsigned) tb, 1u);
         if (!pass0_fused) {
             indexer_topk_hist_kernel<0><<<g_p, 256, 0, st>>>(
-                scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, d_p);
+                scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, d_p, pt);
             NCCK(cudaGetLastError());
         }
         indexer_topk_select_kernel<0><<<g_1, 512, 0, st>>>(
-            n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, sel, d_p);
+            n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, sel, d_p, pt);
         NCCK(cudaGetLastError());
         indexer_topk_hist_kernel<1><<<g_p, 256, 0, st>>>(
-            scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, d_p);
+            scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, d_p, pt);
         NCCK(cudaGetLastError());
         indexer_topk_select_kernel<1><<<g_1, 512, 0, st>>>(
-            n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, sel, d_p);
+            n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, sel, d_p, pt);
         NCCK(cudaGetLastError());
         indexer_topk_hist_kernel<2><<<g_p, 256, 0, st>>>(
-            scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, d_p);
+            scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, d_p, pt);
         NCCK(cudaGetLastError());
         indexer_topk_select_kernel<2><<<g_1, 512, 0, st>>>(
-            n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, sel, d_p);
+            n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, sel, d_p, pt);
         NCCK(cudaGetLastError());
         indexer_topk_count_kernel<<<g_p, 256, 0, st>>>(
-            scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_state, w.idx_topk_counts, d_p);
+            scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_state, w.idx_topk_counts, d_p, pt);
         NCCK(cudaGetLastError());
         indexer_topk_scatter_kernel<<<g_p, 256, 0, st>>>(
-            scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_state, w.idx_topk_counts, sel, d_p);
+            scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_state, w.idx_topk_counts, sel, d_p, pt);
         NCCK(cudaGetLastError());
     }
 
@@ -39424,7 +40630,10 @@ class cuda_backend final : public backend {
             throw error(strf_("index pool: rows %lld..%lld not mapped (%lld rows)", (long long) pos0,
                               (long long) (pos0 + T), (long long) kv.pool_rows));
         }
-        if (!kv.no_idx) {
+        if (kv.st_pt != nullptr) {   // striped: each row's index key is stored by the GPU that holds its block
+            kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, st>>>(
+                kv.st_k, w.idx_k_norm, (int) Id_, idx_kv_mode(), pos0, d_p, nullptr, 0, T, kv.st_pt);
+        } else if (!kv.no_idx) {
             kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, st>>>(
                 kv.idx_k, w.idx_k_norm, (int) Id_, idx_kv_mode(), pos0, d_p, nullptr, 0, T);
         }
@@ -39597,6 +40806,39 @@ class cuda_backend final : public backend {
 #endif
     }
 
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    // index stripe: one step of the candidate chain for the n query rows from t0 on, whose records this GPU
+    // packed at str_mine_[di] (record i = row t0 + i). GPU 0 passes its records on; every later GPU waits for the
+    // record of the GPU before it (launched earlier, so the wait never sits on a GPU not launched yet), merges it
+    // with its own and passes the result on; the last GPU writes the selections to sel_dst ([n][topk]).
+    // rxs / rx_row: where the receiver keeps this exchange (a place of its own until the layer's all-reduce, which
+    // no GPU passes before every GPU has read its records). slot: sync offset of this exchange (one writer per flag
+    // word: the word of receiver di + 1 for sender di).
+    void str_chain(const SeqGpu::KvSt & kv, Workspace & w, int64_t pos0, int t0, int n, int32_t * const * rxs,
+                   size_t rx_row, uint32_t slot, int32_t * sel_dst, const int64_t * d_p, cudaStream_t st) {
+        const int    di   = kv.di;
+        const int    last = tp_n_ - 1;
+        const size_t rec  = 2u * (size_t) topk_;
+        const int32_t * fwd = str_mine_[di];
+        if (di > 0) {
+            nc_bc_wait(bc_flag_[di] + (di - 1), w.d_seq, slot, st);
+            nc_str_merge_kernel<<<n, 512, 0, st>>>(
+                rxs[di] + rx_row * rec, str_mine_[di], (int) (pos0 + t0 + 1), t0, (int) topk_,
+                di == last ? sel_dst : nullptr, di == last ? nullptr : str_out_[di], d_p);
+            NCCK(cudaGetLastError());
+            fwd = str_out_[di];
+        }
+        if (di < last) {
+            const size_t n_int   = (size_t) n * rec;
+            const int    pblocks = (int) std::min<size_t>(512, std::max<size_t>(1, (n_int + 2047) / 2048));
+            nc_bc_push_kernel<<<pblocks, 256, 0, st>>>(
+                fwd, (int) n_int, rxs[di + 1] + rx_row * rec, nullptr, nullptr, bc_flag_[di + 1] + di, nullptr, nullptr,
+                bc_arrive_[di], w.d_seq, slot);
+            NCCK(cudaGetLastError());
+        }
+    }
+#endif
+
     void run_sparse_attn_core(SeqGpu::KvSt & kv, Workspace & w, int H_loc, int64_t pos0, int T,
                               bool use_sel, bool use_d_pos0, cudaStream_t st, int kv_mode) {
         const int       mode     = kv_mode;
@@ -39610,9 +40852,21 @@ class cuda_backend final : public backend {
         bool            kv_whole = !kv_stream_on_;   // every row this chunk reads is in kc/vc, laid out by position
         bool            piece_mode = false;          // selections first, then the history in staged pieces
         const bool      bc_on    = kv.idx0 && tp_ && idx0_;
-        const bool      bc_peer  = bc_on && kv.di != kv.own;                     // owner scores, others wait
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        // index stripe: a striped conversation's rows are scored by every GPU (each its own pages, compact
+        // local rows through its page table); the candidates meet along the chain GPU 0 -> ... -> last and the last
+        // GPU has the selection and broadcasts it like an 0012 owner.
+        const bool      stp      = bc_on && str_on_ && kv.st_pt != nullptr && kv.st_k != nullptr;
+#else
+        const bool      stp      = false;
+#endif
+        const int32_t * pt       = stp ? kv.st_pt : nullptr;
+        const uint8_t * idx_rd   = stp ? kv.st_k : kv.idx_k;                      // the index rows this GPU scores
+        const int       bown     = stp ? tp_n_ - 1 : kv.own;                      // the GPU that has the selection
+        const bool      bc_peer  = bc_on && kv.di != bown;                       // owner scores, others wait
         const bool      bc_chunk = bc_on && T > kVerifyWindow && !use_d_pos0;
         uint32_t        bc_k     = bc_grp_k0_;                                    // per row group
+        if (stp && !((Id_ == 128u) && (Ih_ == 4u))) { throw error("nemochonk: index stripe needs the 128-wide indexer"); }
         const uint8_t * bc_src_k = nullptr, * bc_src_v = nullptr;
         int64_t         bc_P     = 0;
         bool            bc_host  = false;
@@ -39660,6 +40914,9 @@ class cuda_backend final : public backend {
                                 "MAYA_NC_TP_IDX0)");
                 }
             }
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            if (stp) { for (int dq = 1; dq < tp_n_; ++dq) { str_ensure_rx(dq, T); } }   // likewise
+#endif
             cudaSetDevice(devs_[di].runtime);
             if (kv_stream_on_ && rows > kv_res_) {
                 const int64_t P = (kv.h_k && kv.h_v) ? nc_ensure_stage(di, rows, mode, st) : 0;
@@ -39675,9 +40932,52 @@ class cuda_backend final : public backend {
         const bool      fast_idx = (Id_ == 128u) && (Ih_ <= 8u);
         const bool      fast_mqa = (D_ == 256u) && (Vd_ == 256u);
 
-        for (int t0 = 0; t0 < T && !(bc_chunk && bc_peer); ) {
+        if ((!bc_peer || stp) && !use_d_pos0) { idxtm_begin(kv, pos0, T); }
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        // a striped prompt chunk gathers the candidate records of up to str_x_ query rows [xw0, xw1) in
+        // str_mine_ and runs the chain once per such window (slot 0 is the selection broadcast, windows from 1)
+        int      xw0 = 0, xw1 = 0;
+        uint32_t xk  = 1u;
+        auto str_flush = [&]() {
+            if (xw1 <= xw0) { return; }
+            int32_t * sel_dst = kv_piece_sel_[(size_t) kv.di] + (size_t) xw0 * (size_t) topk_;
+            str_chain(kv, w, pos0, xw0, xw1 - xw0, str_rxc_, (size_t) xw0, bc_base_ + xk, sel_dst, nullptr, st);
+            if (!bc_peer && seld_on_ != 0) { seld_note(kv, sel_dst, pos0 + xw0, xw1 - xw0, st); }
+            ++xk;
+            xw0 = xw1;
+        };
+        // where the records of the chunk's rows [t0, t0 + n) go (rows come in ascending order, n <= str_x_)
+        auto str_rec_at = [&](int t0, int n) -> int32_t * {
+            if (n > str_x_ || (xw1 > xw0 && t0 != xw1)) { throw error("nemochonk: index stripe: exchange window"); }
+            if (xw1 > xw0 && t0 + n - xw0 > str_x_) { str_flush(); }
+            if (xw1 <= xw0) { xw0 = xw1 = t0; }
+            if (t0 + n > str_rxc_rows_[tp_n_ - 1]) { throw error("nemochonk: index stripe: chunk larger than its buffers"); }
+            xw1 = t0 + n;
+            return str_mine_[kv.di] + (size_t) (t0 - xw0) * 2u * (size_t) topk_;
+        };
+        const std::function<int32_t *(int, int)> str_rec_fn = str_rec_at;
+#endif
+        for (int t0 = 0; t0 < T && !(bc_chunk && bc_peer && !stp); ) {
             bool do_sel = false;
             int  tb     = 0;
+#if !defined(MAYA_USE_SYCL) && !defined(MAYA_USE_HIP)
+            // idxfast: the chunk's selections go straight to the chunk selection buffer (the loop below would copy
+            // them there batch by batch); rows the fast path does not take fall through to the reference batches
+            if (stp && bc_chunk) {
+                // striped: every GPU runs the fast path over its own pages; the passes' candidate records
+                // go to the chain windows (the last GPU's merges write the chunk selection buffer)
+                const int nfast = idx_fast_run(kv, w, pos0, t0, T, nullptr, st, &str_rec_fn);
+                if (nfast > 0) { t0 += nfast; continue; }
+            } else if ((piece_mode || bc_chunk) && !bc_peer && !stp && !use_d_pos0) {
+                int32_t * dst_all = kv_piece_sel_[(size_t) kv.di];
+                const int nfast = idx_fast_run(kv, w, pos0, t0, T, dst_all, st);
+                if (nfast > 0) {
+                    if (seld_on_ != 0) { seld_note(kv, dst_all + (size_t) t0 * (size_t) topk_, pos0 + t0, nfast, st); }
+                    t0 += nfast;
+                    continue;
+                }
+            }
+#endif
             if (use_d_pos0) {
                 do_sel = use_sel;
                 const int fast_idx_cap =
@@ -39706,14 +41006,13 @@ class cuda_backend final : public backend {
                 tb = std::max(1, max_tb);
             }
             if (kv.ring_k) { tb = std::min(tb, w.mqa_batch_cap); }
-            if (do_sel && bc_peer) {
-                if (!bc_chunk) {
-                    nc_bc_wait(bc_flag_[kv.di] + kv.own, w.d_seq, bc_base_ + bc_k, st);
-                    ++bc_k;
-                }
-            } else if (do_sel) {
+            if (do_sel && (!bc_peer || stp)) {
                 if (fast_idx) {
-                    const int  n_vis_mx = (int) (pos0 + t0 + tb);
+                    idxtm_mark(0, st);
+                    // a striped GPU scores its local rows (compact local index): grids and top-k splits follow
+                    // that count; the kernel per batch is chosen as before (tb, never the row count)
+                    const int  n_vis_mx = stp ? std::max(1, pt_cnt_h(kv.st_pth, (int) (pos0 + t0 + tb)))
+                                              : (int) (pos0 + t0 + tb);
                     const int  topk_p   = pick_topk_splits(w, tb, n_vis_mx, use_d_pos0);
                     bool       fuse_p0  = false;
 #if !defined(MAYA_USE_SYCL) && !defined(MAYA_USE_HIP)
@@ -39723,22 +41022,22 @@ class cuda_backend final : public backend {
                             if (idx_mode == 1) {
                                 indexer_scores_wmma_128_m32_kernel<1><<<igrid, 256, 0, st>>>(
                                     w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                                    idx_rd, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1), pt);
                             } else {
                                 indexer_scores_wmma_128_m32_kernel<2><<<igrid, 256, 0, st>>>(
                                     w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                                    idx_rd, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1), pt);
                             }
                         } else {
                             const dim3 igrid((unsigned) grid_for(n_vis_mx, 64), (unsigned) grid_for(tb, 16), 1u);
                             if (idx_mode == 1) {
                                 indexer_scores_wmma_128_kernel<1><<<igrid, 256, 0, st>>>(
                                     w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                                    idx_rd, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1), pt);
                             } else {
                                 indexer_scores_wmma_128_kernel<2><<<igrid, 256, 0, st>>>(
                                     w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                                    idx_rd, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1), pt);
                             }
                         }
                         NCCK(cudaGetLastError());
@@ -39758,8 +41057,8 @@ class cuda_backend final : public backend {
                         fuse_p0 = (topk_p >= 2);
                         indexer_scores_decode_128_h4_kernel<<<idx_blocks, 256, 0, st>>>(
                             w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                            kv.idx_k, w.scores_idx, (int) (pos0 + t0 + 1), t0, idx_mode,
-                            fuse_p0 ? w.idx_topk_hist : nullptr, (int) topk_, d_p);
+                            idx_rd, w.scores_idx, (int) (pos0 + t0 + 1), t0, idx_mode,
+                            fuse_p0 ? w.idx_topk_hist : nullptr, (int) topk_, d_p, pt);
                         NCCK(cudaGetLastError());
                     } else {
                         const size_t sh_bytes = ((size_t) tb * (size_t) Ih_ * 128u + (size_t) tb * (size_t) Ih_) *
@@ -39768,12 +41067,33 @@ class cuda_backend final : public backend {
                         const int idx_blocks = use_d_pos0 ? target_blk : std::min(target_blk, grid_for(n_vis_mx, 8));
                         indexer_scores_fast_128_kernel<<<idx_blocks, 256, sh_bytes, st>>>(
                             w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                            kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1), t0, (int) Ih_,
-                            idx_mode, d_p);
+                            idx_rd, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1), t0, (int) Ih_,
+                            idx_mode, d_p, pt);
                         NCCK(cudaGetLastError());
                     }
+                    idxtm_mark(1, st);
                     launch_indexer_topk(w, w.scores_idx, w.idx_score_stride, (int) (pos0 + t0 + 1), t0, tb,
-                                        (int) topk_, w.sel, d_p, st, topk_p, fuse_p0);
+                                        (int) topk_, w.sel, d_p, st, topk_p, fuse_p0, pt);
+                    idxtm_mark(2, st);
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+                    if (stp) {
+                        // w.sel holds this GPU's local top-k (local rows). Pack it as candidate records
+                        // (global rows sorted by row, with their ords); a small step runs the chain right away
+                        // (the last GPU's merge writes the selection over w.sel), a chunk at its window's end.
+                        int n2 = 1; while (n2 < (int) topk_) { n2 <<= 1; }
+                        if (tb > str_x_) { throw error("nemochonk: index stripe: batch larger than the exchange buffers"); }
+                        int32_t * recs = bc_chunk ? str_rec_at(t0, tb) : str_mine_[kv.di];
+                        nc_str_pack_kernel<<<tb, 1024, (size_t) n2 * sizeof(int32_t), st>>>(
+                            w.sel, w.scores_idx, w.idx_score_stride, (int) (pos0 + t0 + 1), t0, (int) topk_, n2, pt,
+                            recs, d_p);
+                        NCCK(cudaGetLastError());
+                        if (!bc_chunk) {
+                            if (bc_grp_row0_ + t0 + tb > kBcRecvRows) { throw error("nemochonk: index stripe step too large"); }
+                            str_chain(kv, w, pos0, t0, tb, str_rx_, (size_t) (bc_grp_row0_ + t0), bc_base_ + bc_k, w.sel,
+                                      d_p, st);
+                        }
+                    }
+#endif
                 } else {
                     for (int tt = 0; tt < tb; ++tt) {
                         const int     t          = t0 + tt;
@@ -39790,15 +41110,25 @@ class cuda_backend final : public backend {
                     }
                 }
             }
+            if (do_sel && bc_peer && !bc_chunk) {   // the selection comes from the owner (0025: the last GPU)
+                nc_bc_wait(bc_flag_[kv.di] + bown, w.d_seq, bc_base_ + bc_k, st);
+                ++bc_k;
+            }
+            // debug (MAYA_NC_IDX_SEL_DUMP), from the GPU that made them (a striped chunk: at its window's chain step)
+            if (do_sel && !bc_peer && !use_d_pos0 && seld_on_ != 0 && !(stp && bc_chunk)) {
+                if (bc_on || !tp_ || kv.di == 0) { seld_note(kv, w.sel, pos0 + t0, tb, st); }
+            }
             if (bc_on && !bc_chunk && do_sel && !bc_peer) {
                 if (bc_grp_row0_ + t0 + tb > kBcRecvRows) { throw error("nemochonk: TP selection broadcast step too large"); }
-                nc_bc_push(kv.own, w.sel, (size_t) tb * (size_t) topk_, (size_t) (bc_grp_row0_ + t0) * (size_t) topk_, false,
+                nc_bc_push(bown, w.sel, (size_t) tb * (size_t) topk_, (size_t) (bc_grp_row0_ + t0) * (size_t) topk_, false,
                            bc_base_ + bc_k, st);
                 ++bc_k;
             }
             if (piece_mode || bc_chunk) {
                 int32_t * dst = kv_piece_sel_[(size_t) kv.di] + (size_t) t0 * (size_t) topk_;
-                if (do_sel) {
+                if (stp && (do_sel || bc_peer)) {
+                    // the last GPU's chain merge writes these rows; the other GPUs get them with its broadcast
+                } else if (do_sel) {
                     NCCK(cudaMemcpyAsync(dst, w.sel, (size_t) tb * (size_t) topk_ * sizeof(int32_t),
                                          cudaMemcpyDeviceToDevice, st));
                 } else {
@@ -39919,11 +41249,12 @@ class cuda_backend final : public backend {
             t0 += tb;
         }
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        if (stp && bc_chunk) { str_flush(); }   // the chain step of the last window
         if (bc_chunk) {
             if (bc_peer) {
-                nc_bc_wait(bc_flag_[kv.di] + kv.own, w.d_seq, bc_base_, st);
+                nc_bc_wait(bc_flag_[kv.di] + bown, w.d_seq, bc_base_, st);
             } else {
-                nc_bc_push(kv.own, kv_piece_sel_[(size_t) kv.own], (size_t) T * (size_t) topk_, 0, true, bc_base_, st);
+                nc_bc_push(bown, kv_piece_sel_[(size_t) bown], (size_t) T * (size_t) topk_, 0, true, bc_base_, st);
             }
             bc_k = 1;
         }
@@ -41344,7 +42675,11 @@ class cuda_backend final : public backend {
                 if (kg.pool_rows >= 0 && g.pos0 + 1 > kg.pool_rows) {   // the row must be mapped
                     throw error(strf_("index pool: row %lld not mapped (%lld rows)", (long long) g.pos0, (long long) kg.pool_rows));
                 }
-                if (!kg.no_idx) {
+                if (kg.st_pt != nullptr) {   // striped: the row's index key is stored by the GPU that holds its block
+                    kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), 1u, 1), 32, 0, st>>>(
+                        kg.st_k, w.idx_k_norm + (size_t) g.r0 * Id_, (int) Id_, idx_mode_b, g.pos0, nullptr, nullptr, 0, 1,
+                        kg.st_pt);
+                } else if (!kg.no_idx) {
                     kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), 1u, 1), 32, 0, st>>>(
                         kg.idx_k, w.idx_k_norm + (size_t) g.r0 * Id_, (int) Id_, idx_mode_b, g.pos0, nullptr, nullptr, 0, 1);
                 }
@@ -42299,7 +43634,7 @@ class cuda_backend final : public backend {
                                     (mtp_tp_[0].ffn == ffn_kind::moe) && (devs_[0].ar_stream != nullptr);
         if (mtp_own_ && !st.mtp_kv_tp.empty() && st.mtp_kv_tp[0].idx0) {   // MTP selection broadcasts
             bc_base_ = sync_off;
-            sync_off += (T > kVerifyWindow && !use_d_pos0) ? 1u : (uint32_t) T + 1u;
+            sync_off += (T > kVerifyWindow && !use_d_pos0 && !str_on_) ? 1u : (uint32_t) T + 1u;   // + chain windows
         }
         for (int di = 0; di < tp_n_; ++di) {
             DevCtx & d = devs_[(size_t) di];
@@ -43028,7 +44363,7 @@ class cuda_backend final : public backend {
             if (idx0_ && layers_tp_[il][0].mixer != mixer_kind::gdp) {   // MAYA_NC_TP_IDX0: this layer's broadcasts
                 bc_base_ = sync_off;
                 // An even count, so that this layer's all-reduce takes the other slot than the one before it
-                sync_off += ar_bc_reserve((T > kVerifyWindow && !use_d_pos0) ? 1u : (uint32_t) T + 1u);
+                sync_off += ar_bc_reserve((T > kVerifyWindow && !use_d_pos0 && !str_on_) ? 1u : (uint32_t) T + 1u);   // + chain windows
             }
             for (int di = 0; di < tp_n_; ++di) {
                 DevCtx & d = devs_[(size_t) di];

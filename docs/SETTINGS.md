@@ -3720,3 +3720,20 @@ changes while it is unset.
 Example: three GPUs, a video transcoder that peaks at about 1.4 GiB on the third one:
 `--reserve-gb 0.3,0.3,1.4` with `MAYA_NC_RESERVE_COVERS_EXTERNAL=0,0,1` leaves the load the same room on the third GPU
 whether or not the transcoder is running when the engine loads.
+
+## NemoChonk Nano: fused index scoring and the index stripe (`MAYA_NC_IDX_FAST`, `MAYA_NC_IDX_STRIPE`, opt-in)
+
+Both need `MAYA_NC_TP_IDX0=1` and the index pool.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `MAYA_NC_IDX_FAST` | `0` | `1`: a prompt chunk's index scores are computed and reduced to each query's top-k in one streaming pass (exact top-k, same picks), instead of writing every score first. |
+| `MAYA_NC_IDX_FAST_ROWS` | 1024 | Tuning: query rows per pass of the fused kernel (32-4096). |
+| `MAYA_NC_IDX_FAST_TPC` | planned | Tuning: threads per query of the fused kernel. |
+| `MAYA_NC_IDX_STRIPE` | `0` | `1`: a conversation's index starts on its owner GPU; past `MAYA_NC_IDX_STRIPE_AT` rows, new pool blocks go to the other GPUs, every GPU scores its own rows and the per-GPU top-k lists are merged exactly. Long conversations then use every GPU's pool. |
+| `MAYA_NC_IDX_STRIPE_AT` | `262144` | Rows on the owner before new blocks go to the other GPUs. |
+| `MAYA_NC_IDX_STRIPE_XROWS` | planned | Rows of the cross-GPU merge buffers. |
+| `MAYA_NC_IDX_POOL_FOCUS` | `0` | `1`: make one GPU's pool large enough for one whole context (weights move off it); new conversations start there. |
+| `MAYA_NC_IDX_POOL_FOCUS_GPU` | the planner's pick | With `MAYA_NC_IDX_POOL_FOCUS=1`: which GPU. |
+| `MAYA_NC_IDX_TIMING` | unset | Debug: per-chunk index timing lines. |
+| `MAYA_NC_IDX_SEL_DUMP` | unset | Debug, `<file>`: a per-query hash of the selected rows (with `MAYA_NC_GRAPH=0`). |
