@@ -3028,11 +3028,7 @@ static int tc_rows_mult() {   // (set_tc_kernel's RM for this device: DS4_IQ_TC_
 #endif
 }
 #if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
-#if !defined(MAYA_DS4_IQ_ONLY)
 const int* mmq_host_bounds_ptr();
-#else
-inline const int* mmq_host_bounds_ptr() { return nullptr; }
-#endif
 #include "ds4_rdna_pf.inc"
 #endif
 
@@ -3397,8 +3393,7 @@ bool light_set(const SetArgs& a, bool gu, cudaStream_t s) {
 #if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
     static const bool skip_empty = [] {
         if (const char* e = std::getenv("DS4_LIGHT_SKIP"); e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
-        const char* pf = std::getenv("DS4_PROMPT_FAST");
-        return pf != nullptr && std::atoi(pf) != 0;
+        return true;
     }();
     if (skip_empty) {
         if (const int* const hb = mmq_host_bounds_ptr(); hb != nullptr && a.n_exp > 0) {
@@ -4151,12 +4146,7 @@ bool persist_on() {
 }
 void set_persist(int on) { g_persist_set.store(on < 0 ? -1 : on != 0 ? 1 : 0, std::memory_order_relaxed); }
 
-#if defined(MAYA_USE_HIP) && !defined(MAYA_DS4_IQ_ONLY)
-// Prompt expert sets through the existing GLM MMQ path (HIP, opt-in).
-// The same q8_1/MMA path the GLM prompt uses (maya::prefill::mmq): the packed expert is read once, activations are
-// rounded to q8_1, and the products run on int8 tensor cores.  Opt-in (MAYA_DS4_EXPERT_MMQ=1), sets of at least 32 rows;
-// smaller sets, unsupported shapes/types and allocation failure keep the FP32 tiled kernel above.  MMQ launches a kernel a
-// matrix an expert, so an IQ1_S set's experts of few rows stay on the light kernels and the tiles (mmq_min_rows).
+#if defined(MAYA_USE_HIP)
 namespace {
 thread_local int mmq_rows = 0;
 thread_local const int* mmq_host_bounds = nullptr;
@@ -4173,6 +4163,14 @@ MmqRowsScope::~MmqRowsScope() {
     mmq_rows = previous_rows_;
     mmq_host_bounds = previous_bounds_;
 }
+#endif
+
+#if defined(MAYA_USE_HIP) && !defined(MAYA_DS4_IQ_ONLY)
+// Prompt expert sets through the existing GLM MMQ path (HIP, opt-in).
+// The same q8_1/MMA path the GLM prompt uses (maya::prefill::mmq): the packed expert is read once, activations are
+// rounded to q8_1, and the products run on int8 tensor cores.  Opt-in (MAYA_DS4_EXPERT_MMQ=1), sets of at least 32 rows;
+// smaller sets, unsupported shapes/types and allocation failure keep the FP32 tiled kernel above.  MMQ launches a kernel a
+// matrix an expert, so an IQ1_S set's experts of few rows stay on the light kernels and the tiles (mmq_min_rows).
 namespace {
 
 constexpr int kMmqCap = 32768;  // maximum compact rows in one prompt set
