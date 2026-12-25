@@ -1058,6 +1058,8 @@ experts left in the files); all 101 GB of copies pinned in 3.3 s.
 | `DS4_STREAM_ZC_NOWAIT` | off (0) | with `DS4_STREAM_ZC_ALL` active: an ordinary one-token layer whose every possible non-VRAM expert has a pinned copy skips the empty CPU response and its wait. Partial layer coverage, the whole-step CPU A/B arm, forced routes, helpers, tensor-parallel/drafter layers, skip policies, and DSpark windows keep the original behavior; without active ZC-all this setting is inert |
 | `DS4_STREAM_WIN` | on with one NVIDIA GPU (Linux or Windows) where experts stream | `0`: verify windows do not stream (a single token's experts only, as before) |
 | `DS4_STREAM_SLOTS` | 16 | a verify window's streamed experts at most, a layer (1-16) |
+| `DS4_STREAM_WARM_ONLY` | off (0) | `1`: skip decode PCIe streaming on any layer with cold SSD misses (same as `DS4_STREAM_MAX_COLD=0`) |
+| `DS4_STREAM_MAX_COLD` | off (`-1`) | cap decode PCIe streaming to layers with at most N cold SSD misses (`0`: warm-only; negative: unlimited) |
 | `DS4_LAND` | on with one NVIDIA GPU (Linux or Windows) where experts stream | `0`: a streamed expert does not stay in VRAM, and a GGUF gets no recent slots |
 | `DS4_STREAM_ONE_WARM` | on (1) | where the RAM copies hold at least half of the CPU lane's experts, the one-GPU path (`DS4_STREAM_WIN`, `DS4_LAND`, `DS4_STREAM_ZC`) stays on only if the PCIe lane's timing streams some experts that are all in RAM; else it ends after the timing and the next start places the experts without the recent slots (`lane-times.txt` in the pack keeps it; delete it to measure again). `0`: a split of experts read from the disk keeps the path too, as in v1.1.57 (#920) |
 | `DS4_RECENT` | 32 (a GGUF: with `DS4_LAND`) | the recent slots a layer (VRAM slots taken from the profile's coldest experts) |
@@ -1412,6 +1414,26 @@ To measure it against the page cache (one model, the same prompts, both ways): a
 2.25 bpw set, the engine started in a memory cgroup (`systemd-run --user --scope -p MemoryMax=64G ...`) with the page
 cache emptied before each run, `--n` decodes of the same prompts with and without `--ssd-cache auto`, comparing decode
 tok/s, `decode reads from the disk` and the `RAM store` line.
+
+### EXL3 flat and 2-part striped stores
+
+Standard EXL3 checkpoints spread each expert across nine unaligned safetensors entries. The repack tool converts each routed expert into a 4096-byte-aligned pre-packed GPU blob and writes a manifest in the pack directory. The store can live in one flat file or split evenly across two files for parallel reads on two drives.
+
+```bash
+# Single-file 4K-aligned flat store
+python tools/ds4/repack_exl3_store.py --pack /path/to/pack --out /nvme0/exl3_store.bin
+
+# Two-part intra-expert striped store across two drives
+python tools/ds4/repack_exl3_store.py --pack /path/to/pack --out /nvme0/exl3_store_0.bin /nvme1/exl3_store_1.bin
+```
+
+When a manifest is present and experts stay on disk, the engine opens the store automatically. Decode uses the RAM store, zero-copy PCIe streaming, and direct unbuffered reads for cold misses. Prompt prefill uses the streaming path with VRAM slot borrowing and larger prompt chunks; it serves resident experts from the RAM store and reads cold experts directly from the store files.
+
+```text
+DS4_EXL3_STORE (or MAYA_DS4_EXL3_STORE)
+  Default: auto-detect <pack>/exl3-store.txt
+  Set to a manifest path to override, or 0 / off to disable the EXL3 store.
+```
 
 ## DeepSeek: explicit RAM residency
 
