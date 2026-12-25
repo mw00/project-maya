@@ -2289,6 +2289,12 @@ class NemoChonkRewriter:
                 self.mode, self.name = "name", ""
         return "".join(out)
 
+    def _open_call(self) -> str:
+        if not self.streamed:
+            self.streamed = True
+            return self._close() + CALL_START + self.name
+        return ""
+
     def finish(self) -> str:
         rest, self.buf = self.buf, ""
         if self.mode == "name":
@@ -2296,10 +2302,10 @@ class NemoChonkRewriter:
             return self._close() + NC_CALL + self.name + rest
         if self.mode == "call":
             self.body += rest
-            out = self._stream()
+            out = self._stream(final=True)
             if not self.streamed:
                 self.mode = "text"
-                return out + self._close() + NC_CALL + self.name + NC_ARGS + self.body[self.sp:]
+                return out + self._close() + NC_CALL + self.name + NC_ARGS + self.body
             if self.st == "astr":
                 out += '"' + ARG_VAL_END
             if self.st != "done":
@@ -2308,9 +2314,9 @@ class NemoChonkRewriter:
             return out
         return rest
 
-    def _stream(self) -> str:
+    def _stream(self, final: bool = False) -> str:
         b, out = self.body, []
-        dec = json.JSONDecoder()
+        dec = json.JSONDecoder(strict=False)
         while True:
             if self.st == "head":
                 while self.sp < len(b) and b[self.sp] in self._WS:
@@ -2331,10 +2337,7 @@ class NemoChonkRewriter:
                     break
                 if b[self.sp] == "}":
                     self.sp += 1
-                    if not self.streamed:
-                        out.append(self._close() + CALL_START + self.name)
-                        self.streamed = True
-                    out.append(CALL_END)
+                    out.append(self._open_call() + CALL_END)
                     self.buf = b[self.sp:] + self.buf
                     self.body = ""
                     self.mode = "text"
@@ -2351,9 +2354,6 @@ class NemoChonkRewriter:
                 except ValueError:
                     self.st = "broken"
                     continue
-                if not self.streamed:
-                    out.append(self._close() + CALL_START + self.name)
-                    self.streamed = True
                 self.sp, self.st = k.end(), "acolon"
             elif self.st == "acolon":
                 while self.sp < len(b) and b[self.sp] in self._WS:
@@ -2371,19 +2371,22 @@ class NemoChonkRewriter:
                     break
                 head = ARG_KEY + self.akey + ARG_KEY_END + ARG_VAL
                 if b[self.sp] == '"':
-                    out.append(head + '"')
+                    out.append(self._open_call() + head + '"')
                     self.sp, self.st, self.esc = self.sp + 1, "astr", False
                     continue
                 try:
                     v, e = dec.raw_decode(b, self.sp)
                 except ValueError:
                     break
-                j = e
-                while j < len(b) and b[j] in self._WS:
-                    j += 1
-                if j >= len(b) or b[j] not in ",}":
-                    break
-                out.append(head + json.dumps(v, ensure_ascii=False).replace("<", "\\u003c") + ARG_VAL_END)
+                # Containers ([...], {...}) are self-delimited once raw_decode succeeds; primitives (numbers,
+                # booleans, null) wait for a delimiter unless the stream has ended (final=True).
+                if b[self.sp] not in "[{":
+                    j = e
+                    while j < len(b) and b[j] in self._WS:
+                        j += 1
+                    if not final and (j >= len(b) or (b[j] not in ",}" and not b[j:].startswith(NC_CALL))):
+                        break
+                out.append(self._open_call() + head + json.dumps(v, ensure_ascii=False).replace("<", "\\u003c") + ARG_VAL_END)
                 self.sp, self.st = e, "akey"
             elif self.st == "astr":
                 j, esc = self.sp, self.esc
