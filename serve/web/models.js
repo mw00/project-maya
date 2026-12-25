@@ -85,7 +85,12 @@ const GPU_VENDOR = {cuda: "NVIDIA (CUDA)", intel: "Intel Arc (SYCL)", hip: "AMD 
 export const otherGpus = (m) => {
   const own = backendKey(m);
   const all = (MS.data && MS.data.gpus_all) || [];
-  return own ? all.filter((g) => g.backend !== own) : [];
+  if (!own) return [];
+  // (the NVIDIA card a mixed run already names as its experts helper is the helper chip in this row, not an
+  //  "unsupported" one of another engine)
+  const helpers = new Set(gpusFor(m).filter((g) => /\(experts helper\)/.test(g.name || ""))
+    .map((g) => (g.name || "").replace(" (experts helper)", "")));
+  return all.filter((g) => g.backend !== own && !helpers.has(g.name || ""));
 };
 // a card of another engine: in the row, not pickable, said why
 const offGpu = (g) => html`<span class="mdl-gpu is-off" role="checkbox" aria-checked="false" aria-disabled="true"

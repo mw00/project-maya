@@ -194,7 +194,8 @@ const m = (backend) => ({file: "maya-x.json", family: "nemochonk", backend, runn
   command: {exe: "maya-nemochonk", args: ["--serve", "--backend", backend]}, not_yet: {}});
 md.MS.data = {gpus: [{index: 0, name: "Intel Arc Pro B70", vram_gb: 32}],
               gpus_by_backend: {cuda: [{index: 0, name: "NVIDIA GeForce RTX 3090", vram_gb: 24}],
-                                intel: [{index: 0, name: "Intel Arc Pro B70", vram_gb: 32}],
+                                intel: [{index: 0, name: "Intel Arc Pro B70", vram_gb: 32},
+                                        {index: 1, name: "NVIDIA GeForce RTX 3090 (experts helper)", vram_gb: 24}],
                                 hip: [{index: 0, name: "AMD Radeon RX 7900 XTX", vram_gb: 24}]},
               gpus_all: [{index: 0, name: "NVIDIA GeForce RTX 3090", vram_gb: 24, backend: "cuda"},
                          {index: 0, name: "Intel Arc Pro B70", vram_gb: 32, backend: "intel"},
@@ -238,10 +239,11 @@ class PerBackendGpus(unittest.TestCase):
             raise AssertionError(r.stderr[-2000:])
         got = json.loads(r.stdout.strip().splitlines()[-1])
         self.assertEqual(got["cuda"], ["NVIDIA GeForce RTX 3090"])
-        self.assertEqual(got["intel"], ["Intel Arc Pro B70"])
+        self.assertEqual(got["intel"], ["Intel Arc Pro B70", "NVIDIA GeForce RTX 3090 (experts helper)"])
         self.assertEqual(got["hip"], ["AMD Radeon RX 7900 XTX"])
         self.assertEqual(got["otherCuda"], ["intel:Intel Arc Pro B70", "hip:AMD Radeon RX 7900 XTX"])
-        self.assertEqual(got["otherIntel"], ["cuda:NVIDIA GeForce RTX 3090", "hip:AMD Radeon RX 7900 XTX"])
+        # (the 3090 the Intel list names as the experts helper is not offered again as a greyed CUDA card)
+        self.assertEqual(got["otherIntel"], ["hip:AMD Radeon RX 7900 XTX"])
         self.assertEqual(got["offChips"], 2)                        # (the other engines' cards: shown, not pickable)
         self.assertIn("not supported by this engine yet", got["offText"])
         self.assertEqual(got["old"], ["NVIDIA GeForce RTX 3090"])
