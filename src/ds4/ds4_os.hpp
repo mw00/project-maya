@@ -765,10 +765,39 @@ inline uint64_t huge2m_free() {
 /// size mapped (what anon_free takes back), NUMA node `node` of `nodes` preferred as anon_alloc does.  The pages are
 /// reserved at the call, so a mapping it returns does not fault for want of them later; nullptr: the pool cannot hold
 /// it (or Windows).  Unlike a transparent-huge-page arena, a pin (cudaHostRegister) of it keeps its 2 MB pages.
+#if defined(_WIN32)
+inline bool win_enable_lock_memory_privilege() {
+    static const bool ok = [] {
+        HANDLE tok = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return false;
+        TOKEN_PRIVILEGES tp{};
+        bool good = false;
+        if (LookupPrivilegeValueA(nullptr, "SeLockMemoryPrivilege", &tp.Privileges[0].Luid)) {
+            tp.PrivilegeCount = 1;
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            if (AdjustTokenPrivileges(tok, FALSE, &tp, sizeof(tp), nullptr, nullptr) &&
+                GetLastError() == ERROR_SUCCESS)
+                good = true;
+        }
+        CloseHandle(tok);
+        return good;
+    }();
+    return ok;
+}
+#endif
+
 inline void* huge_alloc(size_t bytes, int node, int nodes, size_t* got) {
 #if defined(_WIN32)
-    (void) bytes, (void) node, (void) nodes, (void) got;
-    return nullptr;
+    const size_t gran = (size_t) GetLargePageMinimum();
+    if (gran == 0 || !win_enable_lock_memory_privilege()) return nullptr;
+    const size_t hb = (bytes + gran - 1) / gran * gran;
+    void* m = (node >= 0 && nodes > 1)
+                  ? VirtualAllocExNuma(GetCurrentProcess(), nullptr, hb,
+                                       MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE, (DWORD) node)
+                  : VirtualAlloc(nullptr, hb, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
+    if (m == nullptr) return nullptr;
+    if (got != nullptr) *got = hb;
+    return m;
 #else
 #ifndef MAP_HUGE_SHIFT
 #define MAP_HUGE_SHIFT 26
@@ -806,6 +835,25 @@ inline void pin_thread(std::thread& t, int cpu) {
     CPU_ZERO(&set);
     CPU_SET(cpu, &set);
     pthread_setaffinity_np(t.native_handle(), sizeof(set), &set);
+#endif
+}
+inline void pin_thread_mask(std::thread& t, const std::vector<int>& cpus) {
+    if (cpus.empty()) return;
+#if defined(_WIN32)
+    DWORD_PTR mask = 0;
+    for (int cpu : cpus)
+        if (cpu >= 0 && cpu < 64) mask |= (DWORD_PTR) 1 << cpu;
+    if (mask != 0) SetThreadAffinityMask((HANDLE) t.native_handle(), mask);
+#else
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    int n = 0;
+    for (int cpu : cpus)
+        if (cpu >= 0 && cpu < CPU_SETSIZE) {
+            CPU_SET(cpu, &set);
+            ++n;
+        }
+    if (n > 0) pthread_setaffinity_np(t.native_handle(), sizeof(set), &set);
 #endif
 }
 
@@ -865,6 +913,167 @@ inline uint64_t ram_avail() {
     return GlobalMemoryStatusEx(&s) ? (uint64_t) s.ullAvailPhys : ~uint64_t{0};
 }
 #endif
+
+/// Physical cores grouped by L3 cache domain (CCD / LLC slice) within processor group 0, sorted by L3 cache size
+/// descending (putting larger/3D V-Cache domains first) then lowest CPU ID ascending. Empty if OS does not report L3.
+struct L3Domain {
+    std::vector<Core> cores;
+    size_t cache_bytes = 0;
+};
+inline std::vector<L3Domain> l3_core_groups() {
+    std::vector<L3Domain> out;
+#if defined(_WIN32)
+    auto query = [](LOGICAL_PROCESSOR_RELATIONSHIP rel, std::vector<uint8_t>& buf) {
+        DWORD len = 0;
+        GetLogicalProcessorInformationEx(rel, nullptr, &len);
+        buf.resize(len);
+        return len > 0 && GetLogicalProcessorInformationEx(rel, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len);
+    };
+    std::vector<uint8_t> kb, cb;
+    if (!query(RelationCache, kb) || !query(RelationProcessorCore, cb)) return out;
+    DWORD_PTR proc_mask = 0, sys_mask = 0;
+    const KAFFINITY allowed = GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) && proc_mask != 0
+                                  ? (KAFFINITY) proc_mask : ~(KAFFINITY) 0;
+    struct DomMask { KAFFINITY mask = 0; size_t sz = 0; };
+    std::vector<DomMask> dms;
+    for (size_t o = 0; o < kb.size();) {
+        auto* e = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) (kb.data() + o);
+        if (e->Relationship == RelationCache && e->Cache.Level == 3 && e->Cache.GroupMask.Group == 0) {
+            const KAFFINITY m = e->Cache.GroupMask.Mask & allowed;
+            if (m != 0) {
+                bool dup = false;
+                for (const DomMask& dm : dms)
+                    if (dm.mask == m) { dup = true; break; }
+                if (!dup) dms.push_back({m, (size_t) e->Cache.CacheSize});
+            }
+        }
+        o += e->Size;
+    }
+    if (dms.empty()) return out;
+    out.resize(dms.size());
+    for (size_t i = 0; i < dms.size(); ++i) out[i].cache_bytes = dms[i].sz;
+    for (size_t o = 0; o < cb.size();) {
+        auto* e = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) (cb.data() + o);
+        if (e->Relationship == RelationProcessorCore && e->Processor.GroupCount > 0 &&
+            e->Processor.GroupMask[0].Group == 0) {
+            const KAFFINITY m = e->Processor.GroupMask[0].Mask & allowed;
+            Core c;
+            c.eff = (int) e->Processor.EfficiencyClass;
+            for (int b = 0; b < 64; ++b)
+                if ((m >> b) & 1) c.cpus.push_back(b);
+            if (!c.cpus.empty()) {
+                for (size_t i = 0; i < dms.size(); ++i)
+                    if ((dms[i].mask >> c.cpus[0]) & 1) {
+                        out[i].cores.push_back(c);
+                        break;
+                    }
+            }
+        }
+        o += e->Size;
+    }
+#else
+    auto read_str = [](const std::string& p) -> std::string {
+        std::FILE* f = std::fopen(p.c_str(), "r");
+        if (!f) return {};
+        char buf[512];
+        const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+        std::fclose(f);
+        buf[n] = 0;
+        std::string s(buf);
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+        return s;
+    };
+    auto parse_cpulist = [](const std::string& s) -> std::vector<int> {
+        std::vector<int> res;
+        size_t i = 0;
+        while (i < s.size()) {
+            while (i < s.size() && (s[i] == ',' || s[i] == ' ')) ++i;
+            if (i >= s.size()) break;
+            char* e1 = nullptr;
+            long a = std::strtol(s.c_str() + i, &e1, 10);
+            if (e1 == s.c_str() + i) break;
+            long b = a;
+            i = (size_t) (e1 - s.c_str());
+            if (i < s.size() && s[i] == '-') {
+                char* e2 = nullptr;
+                b = std::strtol(s.c_str() + i + 1, &e2, 10);
+                i = (size_t) (e2 - s.c_str());
+            }
+            for (long c = a; c <= b && c < CPU_SETSIZE; ++c)
+                if (c >= 0) res.push_back((int) c);
+        }
+        return res;
+    };
+    auto parse_size = [](const std::string& s) -> size_t {
+        if (s.empty()) return 0;
+        char* end = nullptr;
+        unsigned long long v = std::strtoull(s.c_str(), &end, 10);
+        if (end && (*end == 'K' || *end == 'k')) v *= 1024ULL;
+        else if (end && (*end == 'M' || *end == 'm')) v *= 1024ULL * 1024ULL;
+        return (size_t) v;
+    };
+    cpu_set_t aff;
+    CPU_ZERO(&aff);
+    if (sched_getaffinity(0, sizeof(aff), &aff) != 0) return out;
+    std::vector<int> pcore_set = parse_cpulist(read_str("/sys/devices/cpu_core/cpus"));
+    auto is_pcore = [&](int cpu) {
+        return !pcore_set.empty() && std::find(pcore_set.begin(), pcore_set.end(), cpu) != pcore_set.end();
+    };
+    std::vector<char> seen_cpu(CPU_SETSIZE, 0);
+    std::vector<Core> all_cores;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, &aff) || seen_cpu[(size_t) cpu]) continue;
+        std::vector<int> sibs = parse_cpulist(
+            read_str("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list"));
+        Core c;
+        c.eff = is_pcore(cpu) ? 1 : 0;
+        if (sibs.empty()) {
+            c.cpus.push_back(cpu);
+            seen_cpu[(size_t) cpu] = 1;
+        } else {
+            for (int sc : sibs) {
+                if (sc >= 0 && sc < CPU_SETSIZE && CPU_ISSET(sc, &aff) && !seen_cpu[(size_t) sc]) {
+                    c.cpus.push_back(sc);
+                    seen_cpu[(size_t) sc] = 1;
+                }
+            }
+        }
+        if (!c.cpus.empty()) all_cores.push_back(std::move(c));
+    }
+    if (all_cores.empty()) return out;
+    std::vector<std::string> keys;
+    for (const Core& c : all_cores) {
+        std::string key;
+        size_t sz = 0;
+        for (int idx_i = 0; idx_i < 10; ++idx_i) {
+            const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(c.cpus[0]) +
+                                     "/cache/index" + std::to_string(idx_i) + "/";
+            if (read_str(base + "level") == "3") {
+                key = read_str(base + "shared_cpu_list");
+                sz = parse_size(read_str(base + "size"));
+                break;
+            }
+        }
+        if (key.empty()) continue;
+        size_t idx = keys.size();
+        for (size_t i = 0; i < keys.size(); ++i)
+            if (keys[i] == key) { idx = i; break; }
+        if (idx == keys.size()) {
+            keys.push_back(key);
+            out.push_back(L3Domain{{}, sz});
+        }
+        out[idx].cores.push_back(c);
+    }
+#endif
+    out.erase(std::remove_if(out.begin(), out.end(), [](const L3Domain& d) { return d.cores.empty(); }), out.end());
+    for (L3Domain& d : out)
+        std::sort(d.cores.begin(), d.cores.end(), [](const Core& a, const Core& b) { return a.cpus[0] < b.cpus[0]; });
+    std::sort(out.begin(), out.end(), [](const L3Domain& a, const L3Domain& b) {
+        if (a.cache_bytes != b.cache_bytes) return a.cache_bytes > b.cache_bytes;
+        return a.cores[0].cpus[0] < b.cores[0].cpus[0];
+    });
+    return out;
+}
 
 /// Windows' commit (RAM + page file, what every private allocation is charged to - on an integrated GPU the GPU's
 /// own allocations too): the limit, what this process can still commit, the RAM; all ~0 where there is no such limit

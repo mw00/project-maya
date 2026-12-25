@@ -1544,6 +1544,12 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     # and flow (synthetic weights, no GPU, no model; the EXL3 CPU kernels are x86 only).  It tests the kernels' tier this
     # CPU picks (printed); _avx2 holds an AVX-512 CPU on AVX2 (MAYA_FORCE_AVX2=1; without AVX-512 the same run twice).
     # Tier 2 (AVX-512 without VNNI) cannot be forced on a VNNI CPU.
+    if(MAYA_BUILD_TESTS AND MAYA_CPU_X86)
+      add_executable(ds4_ccd_test tests/ds4_ccd_test.cpp)
+      target_include_directories(ds4_ccd_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ds4 ${CMAKE_CURRENT_SOURCE_DIR}/include)
+      target_link_libraries(ds4_ccd_test PRIVATE maya_kernels_cpu Threads::Threads)
+      add_test(NAME ds4_ccd_test COMMAND ds4_ccd_test)
+    endif()
     if(MAYA_BUILD_TESTS AND MAYA_CPU_X86 AND NOT WIN32)
       add_executable(ds4_cpu_split_test tests/ds4_cpu_split_test.cpp)
       target_link_libraries(ds4_cpu_split_test PRIVATE maya_kernels_cpu)
