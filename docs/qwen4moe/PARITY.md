@@ -20,10 +20,10 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 56 flags here, 54 in the plan.
 - hy4: 59 flags here, 48 in the plan.
 - distinct flags: 270 here, 264 in the plan.
-- docs/SETTINGS.md: 928 rows of its setting tables name a setting (ds4 280, hy4 142, ik2 85, ling 1, maya 241, mm3 45, shared 134); 1 more names none and is not an item (`Models page: Refusal ablation`). 819 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (819).
+- docs/SETTINGS.md: 929 rows of its setting tables name a setting (ds4 280, hy4 142, ik2 85, ling 1, maya 241, mm3 45, shared 135); 1 more names none and is not an item (`Models page: Refusal ablation`). 820 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (820).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 179, serve/server.py 21, serve/models.py 60.
 
-Rows: 130 (done 32, partial 23, planned 35, open 2, n/a 38).
+Rows: 131 (done 32, partial 23, planned 35, open 2, n/a 39).
 
 ## 2. The rows
 
@@ -101,6 +101,7 @@ Rows: 130 (done 32, partial 23, planned 35, open 2, n/a 38).
 | `model-pack` | A converted pack directory as the model (--pack) | maya, ds4, mm3, hy4 | n/a: maya-qwen4moe reads the GGUF in place with --model (plan 5.2); serve/models.py's pack_of takes the in-place GGUF as for ik2 and ling (3B) | - | - | - | - | - | - | - |
 | `models-family` | serve/models.py per family: the settings shown and applied, the choices, the description, the trained context, the pack, CONTEXT_TESTED | maya, ds4, mm3, hy4, ik2, ling | done | `code:serve/models.py:qwen4moe`, `file:serve/test_qwen4moe_models.py` | `serve/test_qwen4moe_models.py` | n/a (server side) | n/a (server side) | n/a (server side) | Linux: in CI (python job); Windows: not run for Qwen4 yet | Sun (CPU, x86-64) and CI (ubuntu-latest) |
 | `mtp-drafting` | MTP speculative decoding with the model's own head, a verify window of N drafts in one pass (--mtp, --mtp-max-t, --mtp-window, --mtp-check); INFO mtp, mtp_max | maya, hy4, ling | partial: MTP drafting with the model's own block and a verify window (GEN spec, spec_mtp; INFO mtp; DONE / DP drafts), the same greedy tokens as without drafts (test_draft.cpp; the harness's row f, MTP on vs off); on the CPU reference only - the GPU backends: 3A (MTP speculative decoding) in 4.1-4.7; a --mtp-check mode comes with 3A's check modes | `key:mtp`, `gen:spec_mtp`, `gen:spec` | `tests/qwen4moe/test_draft.cpp`, `tools/test_qwen4moe_hw_validate.py` | CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6) | CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6) | CPU reference only: the SYCL backend drafts nothing yet (backend::draft, 4.7) | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); the hardware harness's row f on a CPU; no test PC yet (Step 9) |
+| `nc-ar-f16` | NemoChonk Nano's TP all-reduce precision: FP16 partial sums for MXFP4 routed experts, FP32 for IQ / K-quant ones (MAYA_NC_AR_F16) | - | n/a: maya-nemochonk's own tensor-parallel all-reduce; maya-qwen4moe has no host all-reduce of this kind | - | - | - | - | - | - | - |
 | `nc-idx-fast` | NemoChonk Nano's fused index scoring with exact top-k, and the adaptive index stripe across GPUs | - | n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning | - | - | - | - | - | - | - |
 | `nc-idx-pool` | NemoChonk Nano's index pool with host spill, index owner per conversation, load-time KV-stage buffers, workspace sizing, graph cap | - | n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning | - | - | - | - | - | - | - |
 | `nc-kv-host-shared` | NemoChonk Nano's one pinned host K/V copy shared by every TP GPU, fast pinned buffers | - | n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning | - | - | - | - | - | - | - |
@@ -660,6 +661,12 @@ MTP speculative decoding with the model's own head, a verify window of N drafts 
 - Flags: `--mtp` (maya, hy4, ling), `--mtp-check` (ling), `--mtp-max-t` (maya), `--mtp-window` (maya)
 - INFO / STAT keys: `mtp` (maya, hy4, ling), `mtp_max` (maya)
 - docs/SETTINGS.md: 17 rows: `--mtp`, `--mtp`, `--mtp-max-t`, `HY4_MTP_FULL`, `HY4_MTP_Q4K`, `HY4_MTP_SYNC`, `MAYA_GLM_MTP_DECODE`, `MAYA_GLM_MTP_GGUF`, `MAYA_GLM_MTP_HEAD_SPLIT, MAYA_GLM_MTP_HEAD_SPLIT_CHECK`, `MAYA_GLM_MTP_KEEP`, `MAYA_GLM_MULTI_MTP`, `MAYA_GLM_MULTI_MTP_MAX`, `MAYA_GLM_MULTI_MTP_ROWS`, `MAYA_GLM_MULTI_MTP_VOCAB`, `MAYA_GLM_SPEC_HEAD`, `MAYA_GLM_SPEC_WIN`, `mtp_keep`
+
+### nc-ar-f16
+
+NemoChonk Nano's TP all-reduce precision: FP16 partial sums for MXFP4 routed experts, FP32 for IQ / K-quant ones (MAYA_NC_AR_F16)
+
+- docs/SETTINGS.md: 1 row: `MAYA_NC_AR_F16`
 
 ### nc-idx-fast
 
@@ -2713,6 +2720,12 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_NC_KV_STAGE_ROWS` | shared | nc-kv-stage |
 | `MAYA_NC_KV_PIECES` | shared | nc-kv-stage |
 | `MAYA_NC_KV_IDX_HOST` | shared | nc-kv-stage |
+
+#### NemoChonk Nano: the TP all-reduce's precision (`MAYA_NC_AR_F16`)
+
+| Setting | Engine | Row |
+| --- | --- | --- |
+| `MAYA_NC_AR_F16` | shared | nc-ar-f16 |
 
 #### NemoChonk Nano: the TP index on GPU 0 only (`MAYA_NC_TP_IDX0`, CUDA, opt-in)
 

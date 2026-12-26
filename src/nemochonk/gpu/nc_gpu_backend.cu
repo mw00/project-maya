@@ -23334,7 +23334,19 @@ class cuda_backend final : public backend {
         auto mqa_cap_for = [&](int bm, int idx_cap) -> int {
             return (bm >= 256) ? 64 : std::max<int>(kVerifyWindow, std::min<int>(idx_cap, 32));
         };
-        const bool ar_f16_plan = (env_flag("MAYA_NC_AR_F16") != 0);
+        // The f16 all-reduce (unscaled FP16 partial sums) misreads long prompts when the routed experts are IQ /
+        // K-quant (issue #2265), so unset MAYA_NC_AR_F16 means f16 only when every routed expert tensor is MXFP4.
+        // MAYA_NC_AR_F16=1 / =0 still force it either way.
+        ar_iq_experts_ = false;
+        for (const auto & l_ : m.layers) {
+            if (l_.ffn == ffn_kind::moe && ((l_.ffn_up_exps && l_.ffn_up_exps->type != T_MXFP4) ||
+                                            (l_.ffn_down_exps && l_.ffn_down_exps->type != T_MXFP4))) {
+                ar_iq_experts_ = true;
+                break;
+            }
+        }
+        const int  ar_f16_env  = env_flag("MAYA_NC_AR_F16");
+        const bool ar_f16_plan = (ar_f16_env == -1) ? !ar_iq_experts_ : (ar_f16_env != 0);
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
         // wsshrink: MAYA_NC_WS_ALIAS=1 (opt-in) aliases the prompt workspace (same values either way; see ws_pool_)
         ws_alias_ = (env_flag("MAYA_NC_WS_ALIAS") == 1);
@@ -27976,7 +27988,10 @@ class cuda_backend final : public backend {
                 ar_buf_.p2p_push = (p2p_ok && mesh_ok) ? 1 : 0;
             }
             ar_p2p_ = p2p_ok;
-            ar_f16_ = (env_flag("MAYA_NC_AR_F16") != 0);
+            {
+                const int ar_f16_env = env_flag("MAYA_NC_AR_F16");
+                ar_f16_ = (ar_f16_env == -1) ? !ar_iq_experts_ : (ar_f16_env != 0);
+            }
             const int ar_thr = std::min<int>(12, std::max<int>(1, opt.n_threads > 0 ? opt.n_threads : nc::physical_core_count()));
             if (ar_f16_ && (!ar_p2p_
 #if !defined(MAYA_USE_SYCL)
@@ -33367,6 +33382,7 @@ class cuda_backend final : public backend {
     bool ar_p2p_vmm_ = false;
     bool pipe_p2p_ = false;
     bool ar_f16_ = true;
+    bool ar_iq_experts_ = false;   // any routed expert tensor that is not MXFP4 (decides the default of MAYA_NC_AR_F16)
     bool tf32_ok_ = true;
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
     std::vector<nc::vmm::Buf> vmm_bufs_;
@@ -45805,7 +45821,10 @@ class cuda_backend final : public backend {
     }
     // ... and before it is known (VRAM planning): P2P is assumed, as the planner always has
     int tp_ar_rows_cap_plan(int bm, bool tp, int tpn) const {
-        if (!ws_alias_ || !tp || env_flag("MAYA_NC_AR_F16") == 0) { return bm; }
+        {
+            const int ar_f16_env = env_flag("MAYA_NC_AR_F16");
+            if (!ws_alias_ || !tp || ar_f16_env == 0 || (ar_f16_env == -1 && ar_iq_experts_)) { return bm; }
+        }
         const int r = tp_p2p_dma_rows(tpn);
         return r > 0 ? std::min(bm, r) : bm;
     }

@@ -3613,6 +3613,18 @@ Measured on 3x RTX 3090 (PCIe, P2P), `--tp 3`, Mistral 5 Nano MXFP4, 1M-token co
 `MAYA_NC_KV_STAGE=1` (pieces). At 768K context: 3,246 tok/s at 98K tokens, 2,206 tok/s at 352K tokens. Decode is the
 same (92-94 tok/s at 337K tokens). Greedy (temperature 0) output matched word for word with staging off.
 
+## NemoChonk Nano: the TP all-reduce's precision (`MAYA_NC_AR_F16`)
+
+Under tensor parallel the members' partial sums cross between GPUs in FP16 (`host-AR-f16` in the start-up line) or in
+FP32 (`host-AR-f32`).
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `MAYA_NC_AR_F16` | unset: FP16 when every routed expert tensor is MXFP4, FP32 otherwise | `1`: FP16 always. `0`: FP32 always. With IQ / K-quant routed experts the FP16 sums misread long prompts (issue #2265), so those files get FP32 unless `1` forces FP16. |
+
+Measured on 2x RTX 3090, `--tp 2`, Mistral 5 Nano GSQ-RCO IQ3_XXS, 24 prompts of 1.9K-7.3K tokens each hiding one
+code, temperature 0: FP16 7 / 24 found, FP32 19 / 24, layer split 23 / 24. MXFP4 files keep FP16 as before.
+
 ## NemoChonk Nano: the TP index on GPU 0 only (`MAYA_NC_TP_IDX0`, CUDA, opt-in)
 
 Under tensor parallel (`--tp N`) every GPU keeps a full copy of the sparse indexer's key cache, 2 GiB per GPU at

@@ -352,6 +352,14 @@
    "status": "n/a: maya-nemochonk's own prompt path for its sparse attention (a CUDA-only opt-in); maya-qwen4moe has its own KV streaming (kv-streaming)"
   },
   {
+   "id": "nc-ar-f16",
+   "feature": "NemoChonk Nano's TP all-reduce precision: FP16 partial sums for MXFP4 routed experts, FP32 for IQ / K-quant ones (MAYA_NC_AR_F16)",
+   "covers": [
+    "setting:MAYA_NC_AR_F16"
+   ],
+   "status": "n/a: maya-nemochonk's own tensor-parallel all-reduce; maya-qwen4moe has no host all-reduce of this kind"
+  },
+  {
    "id": "nc-tp-idx0",
    "feature": "NemoChonk Nano's TP sparse index on GPU 0 only, selections broadcast over P2P (MAYA_NC_TP_IDX0)",
    "covers": [
