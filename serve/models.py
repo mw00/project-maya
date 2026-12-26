@@ -74,7 +74,8 @@ QWEN4MOE_NOT_YET = {"images": "Images: Qwen4 needs its vision projector (--mmpro
 # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): one conversation by default.
 NEMOCHONK_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
 NEMOCHONK_KV = ("auto", "f16", "q8")
-NEMOCHONK_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads")
+NEMOCHONK_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads",
+                  "expert_cache")
 NEMOCHONK_OFF = {"images": False}
 NEMOCHONK_NOT_YET = {"images": "Images: this NemoChonk config has no vision projector (--mmproj)"}
 QWEN_KV =("fp16", "int8", "k8v4", "q4_0")                        # the Qwen path's --kv
@@ -122,6 +123,72 @@ LING_OFF = {"parallel": 1}
 LING_NOT_YET = {"parallel": "Answers at once: Ling-3.2-air answers one request at a time for now"}
 IK2_OFF: dict = {}
 IK2_NOT_YET: dict = {}   # (v1.1.74: --parallel, Answers at once, is in - the engine's resident path on one GPU)
+# ---- the Engine settings page: ONE page for every model -----------------------------------------------
+# The page shows the same sections and the same rows for every model, in this order (serve/web/models.js'
+# SHEET_SCHEMA).  A row is a setting of this table; the config keys it writes can differ by engine (reserve: MiB on
+# some, GB on others; prompt chunk: --prefill Auto/a number on some, --prefill-chunk tokens on others; KV cache: kv
+# or MiniMax's kv_cache).  An engine that does not have a setting yet keeps its row: the page greys it out with the
+# reason - the family's own NOT_YET wording where it has one, else UNIVERSAL_NOT_YET.
+UNIVERSAL_ROWS = {
+    "context": ("context",), "draft": ("draft",), "images": ("images",), "parallel": ("parallel",),
+    "gpus": ("gpus",), "tp": ("tp",), "reserve": ("reserve_mib", "reserve_gb"),
+    "expert_cache": ("expert_cache",), "mmap": ("mmap",), "ram_gb": ("ram_gb",), "cache_gb": ("cache_gb",),
+    "kv": ("kv", "kv_cache"), "kv_streaming": ("kv_streaming",), "prefill": ("prefill", "prefill_chunk"),
+    "prompt_lookup": ("prompt_lookup",), "fast_prefill": ("fast_prefill",), "cpu_threads": ("cpu_threads",),
+    "dspark_conf": ("dspark_conf",), "env": ("env",),
+}
+UNIVERSAL_NOT_YET = {
+    "draft": "this engine does not draft",
+    "images": "this engine does not read pictures",
+    "parallel": "this engine answers one chat at a time",
+    "tp": "this engine does not share a layer's work across GPUs",
+    "reserve": "this engine keeps a reserve of its own",
+    "expert_cache": "this engine has no expert cache setting",
+    "mmap": "this engine places the experts that do not fit by itself",
+    "ram_gb": "this engine has no RAM budget setting for the experts",
+    "cache_gb": "this engine has no expert cache to size under tensor parallel",
+    "kv": "this engine keeps its cache format fixed",
+    "kv_streaming": "this engine keeps the whole KV cache in VRAM",
+    "prefill": "this engine has no prompt chunk setting",
+    "prompt_lookup": "this engine does not draft from repeated text",
+    "fast_prefill": "this engine has no shortcut prompt pass",
+    "cpu_threads": "this engine picks its own thread count",
+    "dspark_conf": "this engine has no draft confidence setting",
+}
+FAMILY_KEYS = {"minimax": MM3_KEYS, "deepseek": DS4_KEYS, "qwen": QWEN_KEYS, "hy4": HY4_KEYS, "ik2": IK2_KEYS,
+               "ling": LING_KEYS, "qwen4moe": QWEN4MOE_KEYS, "nemochonk": NEMOCHONK_KEYS}
+FAMILY_NOT_YET = {"qwen4moe": QWEN4MOE_NOT_YET, "nemochonk": NEMOCHONK_NOT_YET, "hy4": HY4_NOT_YET,
+                  "ik2": IK2_NOT_YET, "ling": LING_NOT_YET}
+# rows the engine still takes a key for but does not offer yet: the page keeps the row greyed out with this reason
+FAMILY_GREY = {"ling": {"images": "Ling-3.2-air reads text only for now"}}
+
+
+def family_keys(cfg: dict) -> tuple:
+    """The setting keys this config's engine writes (its family's KEYS; GLM's for every other family)."""
+    return tuple(FAMILY_KEYS.get(family(cfg), GLM_KEYS))
+
+
+def not_yet_of(cfg: dict) -> dict:
+    """The universal settings this model's engine does not have yet: row id -> the reason in plain words (no
+    label prefix).  The family's own NOT_YET wording where it has one - it names the real cause - else the generic."""
+    have = set(family_keys(cfg))
+    fam_ny = FAMILY_NOT_YET.get(family(cfg), {})
+    grey = FAMILY_GREY.get(family(cfg), {})
+    out = {}
+    for rid, keys in UNIVERSAL_ROWS.items():
+        if rid in grey:
+            out[rid] = grey[rid]
+            continue
+        if have & set(keys):
+            continue
+        raw = next((fam_ny[k] for k in keys if k in fam_ny), None)
+        if raw:
+            label = {"images": "Images", "parallel": "Answers at once", "kv_streaming": "KV streaming",
+                     "kv": "KV cache"}.get(rid, "")
+            if label and raw.startswith(label + ":"):
+                raw = raw[len(label) + 1:].strip()
+        out[rid] = raw or UNIVERSAL_NOT_YET.get(rid, "this engine does not have it yet")
+    return out
 
 
 def ik2_draft_of(args: list) -> str:
@@ -842,6 +909,8 @@ def settings_of(cfg: dict) -> dict:
         out.update(images=nemochonk_pictures(cfg), parallel=_int(flag(args, "--parallel"), 1), kv=kv,
                    draft=nemochonk_draft_of(args),
                    reserve_gb=_reserve_gb_out(flag(args, "--reserve-gb")), prefill_chunk=_int(flag(args, "--prefill-chunk")),
+                   expert_cache=(None if str(flag(args, "--expert-cache") or "").strip().lower() in ("", "auto")
+                                 else _int(flag(args, "--expert-cache"))),
                    cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "ik2":                           # (maya-ik2's own defaults where the config names none)
@@ -1162,6 +1231,9 @@ def apply(cfg: dict, settings: dict) -> dict:
             args = set_flag(args, "--drafting", mode)
             if isinstance(out.get("installer"), dict):
                 out["installer"]["drafting"] = mode
+        if "expert_cache" in settings:
+            ec = _num(s, "expert_cache", 0, 1000000, "Expert cache")
+            args = set_flag(args, "--expert-cache", ec) if ec is not None else drop_flag(args, "--expert-cache")
         v = _reserve_gb_each(s, "reserve_gb", max(1, len(set(gpus))), "VRAM kept free")
         args = set_flag(args, "--reserve-gb", ",".join(f"{x:g}" for x in v)) if v is not None else drop_flag(args, "--reserve-gb")
         for key, name, lo, hi, what in (("prefill_chunk", "--prefill-chunk", 16, 65536, "Prompt chunk"),
@@ -1663,11 +1735,18 @@ def describe(path: Path, running: str | None) -> dict:
     #  owner, 4 Dec 2026)
     own.update(Q4S.page_data(cfg, family(cfg), cur, gpus_of(cfg) or [0], machine_gpus, hy4_ram_gb, apu_gpu_gib))
     return {**own, "file": path.name, "path": str(path), "model": cfg.get("model_name") or "", "family": family(cfg),
-            "quant": quant_label(cfg, path), "backend": cfg.get("backend") or "cuda", "written": inst.get("written"),
+            "quant": quant_label(cfg, path), "backend": cfg.get("backend") or "cuda",
+            # (a two-vendor run: the config's GPUs row shows the helper card too)
+            "mixed": bool(cfg.get("mixed_gpus")), "written": inst.get("written"),
             "used": used, "running": running is not None and str(path.resolve()) == str(Path(running).resolve()),
             "port": cfg.get("port"), "script": script, "folder": str(pack.parent) if pack else None,
+            # (the model files a config runs: two configs of the same pack are engine plans of one model - the Models
+            #  page groups them under one card whatever their quant label says)
+            "pack": str(pack) if pack else None,
             "size": folder_size(pack, cfg), "ok": why is None, "missing": why,
             "settings": cur, "setup": setup, "choices": choices(cfg), "command": command(cfg),
+            # (the universal Engine settings page: the rows this engine supports and the ones it does not yet, with why)
+            "not_yet": not_yet_of(cfg), "supported": sorted(set(family_keys(cfg)) | {"context", "gpus", "env"}),
             # (Hy4-Flash: only the contexts that fit this config's cards - hy4_contexts; the slider ends at the largest)
             "contexts": {"deepseek": DS4_CONTEXTS, "minimax": MM3_CONTEXTS, "qwen": QWEN_CONTEXTS,
                          "hy4": hy4_fits, "ik2": IK2F.CONTEXTS, "ling": LING_CONTEXTS,
@@ -2095,12 +2174,36 @@ def listing(root: Path, running: str | None) -> dict:
     backend = next((m["backend"] for m in models if m["running"]), models[0]["backend"] if models else "cuda")
     gpus = machine_gpus(backend)
     seen = {g["index"] for g in gpus}
+    nv_extra: dict = {}
+    nv_solo = None
+    if backend == "intel":                       # (the NVIDIA card a mixed run uses as the experts helper: name it)
+        try:
+            import setup as SU2
+            nv_extra = {int(g["index"]): g for g in (SU2.gpus() or [])}
+            nv_solo = next(iter(nv_extra.values()), None) if len(nv_extra) == 1 else None
+        except Exception:  # noqa: BLE001 - no nvidia-smi: plain placeholders as before
+            nv_extra = {}
     for m in models:                                   # (a GPU a config names that the PC does not list now)
+        if (m.get("backend") or "cuda") != backend:    # (another engine's device numbers are its own: a CUDA config's
+            continue                                    #  "1" is no Intel device, a GLM pair is no Intel slot)
         for i in m["settings"]["gpus"]:
             if i not in seen:
                 seen.add(i)
-                gpus.append({"index": i, "name": None, "vram_gb": None})
-    return {"models": models, "gpus": sorted(gpus, key=lambda g: g["index"]), "contexts": CONTEXTS}
+                nv = nv_extra.get(i) or nv_solo or {}
+                nm = nv.get("name")
+                if nm and backend == "intel":
+                    nm += " (experts helper)"
+                gpus.append({"index": i, "name": nm, "vram_gb": nv.get("vram_gb")})
+    # every engine's own GPU list: a config's GPUs row shows the cards of ITS backend (a CUDA config its NVIDIA cards,
+    # an Intel one its Arc cards), not the running model's (whose backend the main `gpus` list follows)
+    by_backend = {b: (gpus if b == backend else machine_gpus(b)) for b in ("cuda", "intel", "hip")}
+    # every card this PC has, each under its own engine's name space (gpus_all): a config's GPUs row lists its own
+    # backend's cards first and shows another engine's cards greyed out, unclickable (no build for them yet).  The
+    # NVIDIA card the Intel list names as the experts helper is the CUDA card already there: not listed twice.
+    gpus_all = [dict(g, backend=b) for b in ("cuda", "intel", "hip") for g in by_backend[b]
+                if "(experts helper)" not in (g.get("name") or "")]
+    return {"models": models, "gpus": sorted(gpus, key=lambda g: g["index"]), "gpus_by_backend": by_backend,
+            "gpus_all": gpus_all, "contexts": CONTEXTS}
 
 
 def own_defaults(path: Path) -> bool:

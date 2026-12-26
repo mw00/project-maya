@@ -94,6 +94,8 @@
 .mdl-warn { padding: 8px 12px; border-radius: var(--st-r-row); background: var(--st-warn-tint); color: var(--st-warn-text); font-size: var(--st-fs-sm); line-height: 1.45; }
 .mdl-warn--err { margin-top: 12px; background: var(--st-danger-tint); color: var(--st-danger-text); }
 .mdl-gpus { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; }
+/* a model with engine plans: the plans picked on top, the picked plan's own GPU cards under them */
+.mdl-gpus + .mdl-gpus { margin-top: 8px; }
 .mdl-gpu { display: flex; align-items: center; gap: 10px; min-width: 180px; min-height: 46px; padding: 0 14px 0 12px; border: 1px solid transparent; background: var(--st-fill);
            border-radius: var(--st-r-md); color: var(--st-ink); text-align: left; }
 .mdl-gpu[aria-checked="true"] { border-color: color-mix(in srgb, var(--st-accent) 55%, var(--st-line)); background: var(--st-accent-tint); }
@@ -213,3 +215,35 @@
   .mdl-facts { grid-template-columns: 1fr; gap: 2px; }
   .mdl-facts dd { margin-bottom: 8px; }
 }
+
+/* disabled (grayed out) setting rows: not available for this model */
+.mdl-field--off { opacity: .55; }
+.mdl-field--off .mdl-field__ctl { pointer-events: none; }
+/* the universal page's greyed-out row: an engine that does not have the setting yet keeps the row in place */
+.mdl-off { display: inline-flex; align-items: center; height: 30px; padding: 0 10px; border: 1px dashed var(--line);
+  border-radius: 8px; font-size: 12px; white-space: nowrap; }
+
+
+/* one model card, an engine picker when it has a config per engine */
+.mdl-variants { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px 0 2px; }
+.mdl-variants__lbl { font-size: 12px; opacity: .6; text-transform: uppercase; letter-spacing: .04em; }
+
+
+/* engine picker: the selected engine stands out from the card background */
+.mdl-variants .btn { border: 1px solid color-mix(in srgb, var(--st-accent) 45%, transparent); background: color-mix(in srgb, var(--st-accent) 10%, transparent); }
+.mdl-variants .btn:hover { background: color-mix(in srgb, var(--st-accent) 22%, transparent); }
+.mdl-variants .btn.is-on { background: var(--st-accent); color: #fff; border-color: var(--st-accent); font-weight: 600; }
+/* the mixed run's helper GPU: a locked info chip, not a lead GPU you can tick */
+.mdl-gpu.is-helper { cursor: default; border-style: dashed; opacity: .85; }
+.mdl-gpu.is-helper .mdl-gpu__box { border-color: var(--st-ink-muted); background: transparent; }
+/* a GPU of another engine this model has no build for yet: shown in the row, not pickable */
+.mdl-gpu.is-off { cursor: not-allowed; border-style: dashed; opacity: .45; }
+.mdl-gpu.is-off .mdl-gpu__box { border-style: dashed; background: transparent; }
+/* per-GPU VRAM guide in the GPUs row: the card's size + how much Maya may use on it (auto or a number of GB) */
+.mdl-gpuuse { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.mdl-gpuuse__row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.mdl-gpuuse__lbl { font-size: var(--st-fs-sm); }
+.mdl-gpuuse__lbl b { font-weight: 600; margin-right: 2px; }
+.mdl-gpuuse__row .mdl-num input { width: 76px; }
+.mdl-gpuuse__hint { margin: 2px 0 0; font-size: var(--st-fs-xs); color: var(--st-ink-muted); }
+
