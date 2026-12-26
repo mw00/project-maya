@@ -14,6 +14,7 @@
 // and logits = rms(hc_head(x)) w . Wout.
 #include "hy4_model.hpp"
 #include "hy4_tp_stage_slots.hpp"
+#include "hy4_tp_sffe.hpp"
 #include "hy4_stage_reuse.hpp"
 #include "hy4_tp_pstream.hpp"
 #include "hy4_tp_hot.hpp"
@@ -1256,9 +1257,11 @@ struct Model::Impl {
     int tp_own_most() const { return (g.n_expert + U - 1) / U; }   // (the experts a unit holds at most)
     bool unsplit_experts(int il) const { return (size_t) il < tp_unsplit.size() && tp_unsplit[(size_t) il] != 0; }
     // the blocks a unit's slice of layer il's experts holds, and the blocks an expert is (0: not a routed layer)
-    int slice_blocks(int il, int& B) const {
+    int slice_blocks(int il, int& B, int* block_values = nullptr) const {
         const Tensor* td = pk.get("blk." + std::to_string(il) + ".ffn_down_exps.weight");
-        const int bv = td ? std::max(iq::block_values(type_id(td->type)), 64) : 0;
+        const int values = td ? iq::block_values(type_id(td->type)) : 0;
+        if (block_values) *block_values = values;
+        const int bv = td ? std::max(values, 64) : 0;
         B = bv > 0 ? g.n_ff_exp / bv : 0;
         return B > 0 && U > 0 ? (U >= B ? 1 : (B + U - 1) / U) : 0;
     }
@@ -4335,6 +4338,30 @@ struct Model::Impl {
             }
         }
         pick_unsplit_experts();
+        // sh16 holds up to 16 * Ts rows at the local expert width, even on a helper.
+        // Charge only the increase over the scratch already reserved for this GPU.
+        auto grow_ffe = [&](int gi, int width) {
+            Gpu& gp = G[(size_t) gi];
+            if (!gp.sFFE || width <= gp.sFFE) return;   // zero already means full width
+            const double old_s = (double) scratch_bytes(gp.sH, gp.sFF, N, gp.sFFE, gp.helper_only);
+            const double new_s = (double) scratch_bytes(gp.sH, gp.sFF, N, width, gp.helper_only);
+            free_b[(size_t) gi] -= new_s - old_s;
+            gp.sFFE = width;
+        };
+        std::vector<TpFfeLayer> routed;
+        for (int il = g.n_dense_lead; il < g.n_layer; ++il) {
+            int B = 0, values = 0;
+            const int c = slice_blocks(il, B, &values);
+            routed.push_back({unsplit_experts(il), values, c});
+        }
+        for (size_t m = 0; m < mem.size(); ++m) {
+            const int bn = m < tp_ex_bm_m.size() ? tp_ex_bm_m[m] : tp_ex_bm;
+            grow_ffe(mem[m], tp_unit_max_ffe(g.n_ff_exp, routed, 1, tp_ex_bv, bn));
+        }
+        for (size_t h = 0; h < hel.size(); ++h) {
+            const int bn = h < tp_ex_bh.size() ? tp_ex_bh[h] : 0;
+            grow_ffe(hel[h].gi, tp_unit_max_ffe(g.n_ff_exp, routed, hel[h].w, tp_ex_bv, bn));
+        }
         double need = 0;
         for (int il = 0; il < g.n_layer; ++il) need += member_bytes(il, true);
         const Tensor* ot = pk.get("output.weight");
@@ -4420,6 +4447,8 @@ struct Model::Impl {
                 stage = std::max(stage, (double) expert_bytes(il) * tp_stage_cap());
                 tp_unsplit[(size_t) il] = 1;
             }
+            // The CPU lane just switched even sliced layers to whole experts.
+            for (int i : mem) grow_ffe(i, g.n_ff_exp);
             std::vector<int> cap((size_t) N, 0);
             long long total = 0;
             for (int j = 0; j < N; ++j) {
