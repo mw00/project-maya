@@ -72,6 +72,39 @@ class BuildLogLines(unittest.TestCase):
         self.assertIn("  > ", shown)                               # (the commands, echoed as before)
 
 
+class EngineBuildFailure(unittest.TestCase):
+    def test_a_failed_build_points_to_its_output(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            log = root / "build-engine.log"
+            for mode, phase, destination in (
+                ("", "compiling", str(log)),
+                ("full", "configuring", "the compiler output above"),
+            ):
+                with self.subTest(mode=mode, phase=phase), patch.dict(os.environ, {"MAYA_BUILD_OUTPUT": mode}), \
+                        patch.object(maya, "ROOT", root), patch.object(maya, "pick_cmake", return_value="cmake"), \
+                        patch.object(maya, "cmake_steps", return_value=phase), patch.object(maya, "say"), \
+                        patch.object(maya, "fail", side_effect=SystemExit(1)) as fail:
+                    with self.assertRaises(SystemExit):
+                        maya.compile_engine([75], [0], "nvcc", None, root / "llama", "source")
+                    message, hint = fail.call_args.args
+                    self.assertIn(f"stopped while {phase}", message)
+                    self.assertIn(destination, hint)
+                    self.assertNotIn("common causes", hint)
+                    if mode == "full":
+                        self.assertNotIn(str(log), hint)
+
+    def test_missing_cmake_has_no_build_output_hint(self):
+        with patch.object(maya, "pick_cmake", return_value=None), \
+                patch.object(maya, "fail", side_effect=SystemExit(1)) as fail:
+            with self.assertRaises(SystemExit):
+                maya.compile_engine([75], [0], "nvcc", None, Path("llama"), "source")
+            message, hint = fail.call_args.args
+            self.assertIn("looking for CMake", message)
+            self.assertNotIn("the reason is above", message)
+            self.assertIsNone(hint)
+
+
 class Progress(unittest.TestCase):
     def test_counts_and_percent(self):
         with tempfile.TemporaryDirectory() as t, patch.object(S, "progress"), patch.object(S, "say"):
