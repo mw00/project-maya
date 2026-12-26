@@ -2268,7 +2268,7 @@ __global__ void __launch_bounds__(kThreads) mx_down_rows2_kernel(const MxArgs a)
 template <int NE>
 struct DownK {
     static void run(const MxArgs& m, dim3 grid, cudaStream_t s) {
-        if constexpr (NE == 1 || NE == 8) {
+        if constexpr (NE == 1 || NE == 2 || NE == 8) {
             if ((m.n_embd & 1) == 0 && (grid.x & 1u) == 0) {
                 const dim3 g2(grid.x / 2, grid.y);
                 if (mx_row_bytes(m.n_ff) % 4 == 0) pdl_launch(mx_down_rows2_kernel<NE, true>, g2, kThreads, 0, s, m);
@@ -2284,6 +2284,7 @@ template <template <int> class Kern>
 void launch_groups(const MxArgs& m, int rows, int groups, int ne_max, cudaStream_t s) {
     const dim3 grid((unsigned) ((rows + kWarps - 1) / kWarps), (unsigned) groups);
     if (ne_max <= 1) Kern<1>::run(m, grid, s);
+    else if (ne_max <= 2) Kern<2>::run(m, grid, s);
     else if (ne_max <= 4) Kern<4>::run(m, grid, s);
     else if (ne_max <= 8) Kern<8>::run(m, grid, s);
     else Kern<16>::run(m, grid, s);

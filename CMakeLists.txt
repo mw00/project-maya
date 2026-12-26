@@ -3148,6 +3148,11 @@ if(MAYA_BUILD_TESTS)
   target_include_directories(ds4_mtp_graph_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ds4)
   target_link_libraries(ds4_mtp_graph_policy_test PRIVATE maya_warnings)
   add_test(NAME ds4_mtp_graph_policy_test COMMAND ds4_mtp_graph_policy_test)
+  # Unbiased continuation tracking and pure-extension prompt lookup gating under --parallel (CPU only).
+  add_executable(ds4_parallel_lookup_test tests/ds4_parallel_lookup_test.cpp)
+  target_include_directories(ds4_parallel_lookup_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ds4 ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(ds4_parallel_lookup_test PRIVATE maya_spec maya_warnings)
+  add_test(NAME ds4_parallel_lookup_test COMMAND ds4_parallel_lookup_test)
   # maya-ds4's RAM expert store (--ssd-cache, src/ds4/ds4_store.hpp) over files of fake experts written in the build
   # directory (~1 MB, removed): reads, where they land, eviction, the read queue, giving RAM back, preload, the miss
   # split's order, put - host code only, no GPU
