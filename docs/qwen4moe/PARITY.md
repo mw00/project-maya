@@ -20,10 +20,10 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 56 flags here, 54 in the plan.
 - hy4: 59 flags here, 48 in the plan.
 - distinct flags: 270 here, 264 in the plan.
-- docs/SETTINGS.md: 912 rows of its setting tables name a setting (ds4 277, hy4 142, ik2 83, ling 1, maya 241, mm3 45, shared 123); 1 more names none and is not an item (`Models page: Refusal ablation`). 803 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (803).
+- docs/SETTINGS.md: 922 rows of its setting tables name a setting (ds4 277, hy4 142, ik2 83, ling 1, maya 241, mm3 45, shared 133); 1 more names none and is not an item (`Models page: Refusal ablation`). 813 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (813).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 179, serve/server.py 21, serve/models.py 60.
 
-Rows: 128 (done 32, partial 23, planned 35, open 2, n/a 36).
+Rows: 129 (done 32, partial 23, planned 35, open 2, n/a 37).
 
 ## 2. The rows
 
@@ -108,6 +108,7 @@ Rows: 128 (done 32, partial 23, planned 35, open 2, n/a 36).
 | `nc-mtp-draft-vocab` | NemoChonk Nano's short output head for the tensor-parallel MTP drafts | - | n/a: maya-nemochonk's own engine path (opt-in, CUDA); maya-qwen4moe has its own | - | - | - | - | - | - | - |
 | `nc-parallel-batch` | NemoChonk Nano's --parallel extras: batched TP decode steps, prefill interleave, states before READY, a cap on drafting conversations | - | n/a: maya-nemochonk's own multi-conversation serve loop and TP step (opt-ins); maya-qwen4moe has its own --parallel path | - | - | - | - | - | - | - |
 | `nc-prefix-share` | NemoChonk Nano's prefix share across conversations | - | n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning | - | - | - | - | - | - | - |
+| `nc-q8-float` | NemoChonk Nano's Q8_0 dense matrices read with FP32 activations at 1 to 8 rows | - | n/a: maya-nemochonk's own engine path (opt-in, CUDA); maya-qwen4moe has its own | - | - | - | - | - | - | - |
 | `nc-reserve-external` | NemoChonk Nano: other programs' VRAM counted inside the load reserve | - | n/a: maya-nemochonk's own engine path (opt-in, CUDA); maya-qwen4moe has its own | - | - | - | - | - | - | - |
 | `nc-small-step-kernels` | NemoChonk Nano's decode kernels for steps of 3 to 8 rows (BF16 row groups, routed MXFP4 experts) | - | n/a: maya-nemochonk's own engine path (opt-in, CUDA); maya-qwen4moe has its own | - | - | - | - | - | - | - |
 | `nc-ssd-prefill` | NemoChonk Nano SSD-tier prefill acceleration (MAYA_NC_SSD_THREADS, MAYA_NC_SSD_HOST_MOE, MAYA_NC_SSD_PREFETCH) | - | n/a: maya-nemochonk's own SSD-tier expert staging and opt-in prefill acceleration | - | - | - | - | - | - | - |
@@ -577,7 +578,7 @@ Prompt-lookup / suffix n-gram drafting (--suffix-draft, ling --lookup / --lookah
 - Flags: `--lookahead` (ling), `--lookup` (hy4, ling), `--lookup-hot` (hy4), `--lookup-match` (hy4), `--lookup-max` (hy4), `--suffix-draft` (maya, ds4, mm3)
 - INFO / STAT keys: `lookup` (maya, ik2)
 - GEN keys: `lookup` (ling)
-- docs/SETTINGS.md: 7 rows: `--lookup-max`, `--suffix-draft`, `--suffix-draft`, `MAYA_DS4_LOOKUP_TRUST`, `MAYA_GLM_NGRAM_DRAFT`, `MAYA_MM3_LOOKUP_TRUST`, `ngram`
+- docs/SETTINGS.md: 8 rows: `--lookup-max`, `--suffix-draft`, `--suffix-draft`, `MAYA_DS4_LOOKUP_TRUST`, `MAYA_GLM_NGRAM_DRAFT`, `MAYA_MM3_LOOKUP_TRUST`, `MAYA_NC_LOOKUP_JSON`, `ngram`
 
 ### max-context
 
@@ -693,13 +694,19 @@ NemoChonk Nano's short output head for the tensor-parallel MTP drafts
 
 NemoChonk Nano's --parallel extras: batched TP decode steps, prefill interleave, states before READY, a cap on drafting conversations
 
-- docs/SETTINGS.md: 5 rows: `MAYA_NC_BATCH`, `MAYA_NC_BATCH_NUCLEUS`, `MAYA_NC_PAR_DRAFT_MAX`, `MAYA_NC_PREFILL_INTERLEAVE`, `MAYA_NC_SEQ_PREALLOC`
+- docs/SETTINGS.md: 13 rows: `MAYA_NC_BATCH`, `MAYA_NC_BATCH_DRAFT`, `MAYA_NC_BATCH_DRAFT_STATS`, `MAYA_NC_BATCH_GRAPH`, `MAYA_NC_BATCH_GRAPH_LOG`, `MAYA_NC_BATCH_GRAPH_MAX`, `MAYA_NC_BATCH_GRAPH_WIN`, `MAYA_NC_BATCH_MERGE`, `MAYA_NC_BATCH_NUCLEUS`, `MAYA_NC_GDP_MERGE`, `MAYA_NC_PAR_DRAFT_MAX`, `MAYA_NC_PREFILL_INTERLEAVE`, `MAYA_NC_SEQ_PREALLOC`
 
 ### nc-prefix-share
 
 NemoChonk Nano's prefix share across conversations
 
 - docs/SETTINGS.md: 2 rows: `MAYA_NC_PREFIX_SHARE`, `MAYA_NC_PREFIX_WAIT`
+
+### nc-q8-float
+
+NemoChonk Nano's Q8_0 dense matrices read with FP32 activations at 1 to 8 rows
+
+- docs/SETTINGS.md: 1 row: `MAYA_NC_Q8_FLOAT`
 
 ### nc-reserve-external
 
@@ -2701,9 +2708,17 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | --- | --- | --- |
 | `MAYA_NC_BATCH` | shared | nc-parallel-batch |
 | `MAYA_NC_BATCH_NUCLEUS` | shared | nc-parallel-batch |
+| `MAYA_NC_BATCH_MERGE` | shared | nc-parallel-batch |
+| `MAYA_NC_GDP_MERGE` | shared | nc-parallel-batch |
+| `MAYA_NC_BATCH_GRAPH` | shared | nc-parallel-batch |
+| `MAYA_NC_BATCH_GRAPH_MAX` | shared | nc-parallel-batch |
+| `MAYA_NC_BATCH_GRAPH_LOG` | shared | nc-parallel-batch |
+| `MAYA_NC_BATCH_GRAPH_WIN` | shared | nc-parallel-batch |
 | `MAYA_NC_PREFILL_INTERLEAVE` | shared | nc-parallel-batch |
 | `MAYA_NC_SEQ_PREALLOC` | shared | nc-parallel-batch |
 | `MAYA_NC_PAR_DRAFT_MAX` | shared | nc-parallel-batch |
+| `MAYA_NC_BATCH_DRAFT` | shared | nc-parallel-batch |
+| `MAYA_NC_BATCH_DRAFT_STATS` | shared | nc-parallel-batch |
 
 #### NemoChonk Nano: index pool, index owner per conversation, load-time buffers (with `MAYA_NC_TP_IDX0=1`)
 
@@ -2748,6 +2763,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_NC_PREFIX_WAIT` | shared | nc-prefix-share |
 | `MAYA_NC_BF16_TC_ROWS` | shared | nc-small-step-kernels |
 | `MAYA_NC_MOE_FAST` | shared | nc-small-step-kernels |
+| `MAYA_NC_Q8_FLOAT` | shared | nc-q8-float |
 
 #### NemoChonk Nano: a short output head for the drafts (`MAYA_NC_MTP_DRAFT_VOCAB`)
 
@@ -2779,6 +2795,12 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_NC_IDX_POOL_FOCUS_GPU` | shared | nc-idx-fast |
 | `MAYA_NC_IDX_TIMING` | shared | nc-idx-fast |
 | `MAYA_NC_IDX_SEL_DUMP` | shared | nc-idx-fast |
+
+#### NemoChonk Nano: the prompt lookup through JSON escaping (`MAYA_NC_LOOKUP_JSON`)
+
+| Setting | Engine | Row |
+| --- | --- | --- |
+| `MAYA_NC_LOOKUP_JSON` | shared | lookup-drafting |
 
 ### 4.5 Branches on a family, an engine_kind or a program name
 
