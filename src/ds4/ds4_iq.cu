@@ -3848,6 +3848,7 @@ bool light_set(const SetArgs& a, bool gu, cudaStream_t s) {
     const int lmax = light_max_rows(a.max_rows);
     if (lmax <= 0) return false;
     LightCompact lc;
+#if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
     static const bool compact_on = [] {
         const char* e = std::getenv("DS4_LIGHT_COMPACT");
         if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
@@ -3884,6 +3885,7 @@ bool light_set(const SetArgs& a, bool gu, cudaStream_t s) {
             }
         }
     }
+#endif
     const unsigned q_y = (unsigned) ((lc.on ? (lc.n4 + lc.n8 + lc.n16) : a.n_exp) * kLightRows);
     const dim3 gq((unsigned) ((K / 32 + kWarps - 1) / kWarps), q_y);
     pdl_launch(light_q8_kernel, gq, kThreads, 0, s, gu ? a.xf : nullptr, gu ? nullptr : a.xh, a.idx, a.ldx, K, a.bounds,
