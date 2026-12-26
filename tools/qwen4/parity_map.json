@@ -1553,7 +1553,8 @@
     "setting:MAYA_GLM_NGRAM_DRAFT",
     "setting:ngram",
     "setting:MAYA_DS4_LOOKUP_TRUST",
-    "setting:MAYA_MM3_LOOKUP_TRUST"
+    "setting:MAYA_MM3_LOOKUP_TRUST",
+    "setting:MAYA_NC_LOOKUP_JSON"
    ],
    "status": "partial: prompt-lookup drafting (--drafting lookup or mtp+lookup; GEN suffix_draft, lookup_trust; INFO lookup; DP lk_*) on the CPU reference, the same greedy tokens as without drafts (test_draft.cpp); the GPU backends: 3A in 4.1-4.7",
    "qwen4moe": [

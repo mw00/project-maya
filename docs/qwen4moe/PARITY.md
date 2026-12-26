@@ -20,7 +20,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 56 flags here, 54 in the plan.
 - hy4: 59 flags here, 48 in the plan.
 - distinct flags: 270 here, 264 in the plan.
-- docs/SETTINGS.md: 900 rows of its setting tables name a setting (ds4 277, hy4 142, ik2 83, ling 1, maya 241, mm3 45, shared 111); 1 more names none and is not an item (`Models page: Refusal ablation`). 791 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (791).
+- docs/SETTINGS.md: 901 rows of its setting tables name a setting (ds4 277, hy4 142, ik2 83, ling 1, maya 241, mm3 45, shared 112); 1 more names none and is not an item (`Models page: Refusal ablation`). 792 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (792).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 179, serve/server.py 21, serve/models.py 60.
 
 Rows: 126 (done 32, partial 23, planned 35, open 2, n/a 34).
@@ -575,7 +575,7 @@ Prompt-lookup / suffix n-gram drafting (--suffix-draft, ling --lookup / --lookah
 - Flags: `--lookahead` (ling), `--lookup` (hy4, ling), `--lookup-hot` (hy4), `--lookup-match` (hy4), `--lookup-max` (hy4), `--suffix-draft` (maya, ds4, mm3)
 - INFO / STAT keys: `lookup` (maya, ik2)
 - GEN keys: `lookup` (ling)
-- docs/SETTINGS.md: 7 rows: `--lookup-max`, `--suffix-draft`, `--suffix-draft`, `MAYA_DS4_LOOKUP_TRUST`, `MAYA_GLM_NGRAM_DRAFT`, `MAYA_MM3_LOOKUP_TRUST`, `ngram`
+- docs/SETTINGS.md: 8 rows: `--lookup-max`, `--suffix-draft`, `--suffix-draft`, `MAYA_DS4_LOOKUP_TRUST`, `MAYA_GLM_NGRAM_DRAFT`, `MAYA_MM3_LOOKUP_TRUST`, `MAYA_NC_LOOKUP_JSON`, `ngram`
 
 ### max-context
 
@@ -2743,6 +2743,12 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_NC_MTP_DRAFT_VOCAB_FILE` | shared | nc-mtp-draft-vocab |
 | `MAYA_NC_MTP_DRAFT_VOCAB_DYN` | shared | nc-mtp-draft-vocab |
 | `MAYA_NC_MTP_DRAFT_VOCAB_SAMPLED` | shared | nc-mtp-draft-vocab |
+
+#### NemoChonk Nano: the prompt lookup through JSON escaping (`MAYA_NC_LOOKUP_JSON`)
+
+| Setting | Engine | Row |
+| --- | --- | --- |
+| `MAYA_NC_LOOKUP_JSON` | shared | lookup-drafting |
 
 ### 4.5 Branches on a family, an engine_kind or a program name
 

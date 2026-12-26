@@ -457,6 +457,7 @@ void lookup_drafter::wrote(int32_t tok) {
 void lookup_drafter::propose(const draft_query & q, draft_proposal & out) {
     out.clear();
     match_ = 0;
+    pos_   = -1;
     if (q.n_max <= 0 || toks_.size() < (size_t) m_ + 1) {
         return;
     }
@@ -488,6 +489,7 @@ void lookup_drafter::propose(const draft_query & q, draft_proposal & out) {
         return;
     }
     match_ = best_len;
+    pos_   = best;
     // what followed an occurrence at c: its tokens up to the conversation's end, then the same again (a text that
     // repeats with the period e - c goes on repeating)
     auto follow = [&](int64_t c, int i) {
@@ -599,6 +601,349 @@ void lookup_drafter::propose_after(const int32_t * tail, size_t n_tail, int32_t 
     for (int i = 0; i < n_max; ++i) {
         ext[(size_t) i] = at((size_t) (best + 1 + (int64_t) i % d));
     }
+}
+
+// --- the lookup through JSON escaping --------------------------------------------------------------------------------
+
+bool draft_vocab::from_gguf(const std::vector<std::string> & tokens, const std::vector<int32_t> & types,
+                            const std::string & args_text) {
+    bytes.clear();
+    ids_.clear();
+    max_len_ = 0;
+    args_id  = -1;
+    if (tokens.empty() || types.size() != tokens.size()) {
+        return false;
+    }
+    // GPT-2's byte alphabet: the printable Latin-1 bytes are their own characters, the others U+0100 up in order
+    int32_t of_cp[256 + 256];
+    std::fill(of_cp, of_cp + 512, -1);
+    int n_other = 0;
+    for (int b = 0; b < 256; ++b) {
+        const bool self = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174);
+        of_cp[self ? b : 256 + n_other++] = b;
+    }
+    bytes.assign(tokens.size(), std::string());
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (tokens[i] == args_text && args_id < 0) {
+            args_id = (int32_t) i;
+        }
+        if (types[i] != 1) {
+            continue;  // (control, user-defined, unused: not text a string is made of)
+        }
+        const std::string & t = tokens[i];
+        std::string         raw;
+        bool                ok = !t.empty();
+        for (size_t k = 0; ok && k < t.size();) {
+            const uint8_t c = (uint8_t) t[k];
+            uint32_t      cp;
+            if (c < 0x80) {
+                cp = c;
+                k += 1;
+            } else if ((c & 0xe0) == 0xc0 && k + 1 < t.size()) {
+                cp = ((uint32_t) (c & 0x1f) << 6) | ((uint8_t) t[k + 1] & 0x3f);
+                k += 2;
+            } else {
+                ok = false;
+                break;
+            }
+            if (cp >= 512 || of_cp[cp] < 0) {
+                ok = false;
+                break;
+            }
+            raw.push_back((char) of_cp[cp]);
+        }
+        if (ok) {
+            bytes[i].swap(raw);
+        }
+    }
+    if (args_id < 0) {
+        bytes.clear();
+        return false;
+    }
+    bytes[(size_t) args_id].clear();
+    index();
+    return true;
+}
+
+void draft_vocab::index() {
+    ids_.clear();
+    max_len_ = 0;
+    ids_.reserve(bytes.size() * 2u);
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        const std::string & b = bytes[i];
+        if (b.empty() || b.size() > 48u) {  // (longer tokens are runs of one character: shorter ones make them up)
+            continue;
+        }
+        ids_.emplace(std::string_view(b), (int32_t) i);  // (the first id of a text)
+        max_len_ = std::max(max_len_, b.size());
+    }
+}
+
+void draft_vocab::encode(const char * s, size_t n, int32_t n_max, std::vector<int32_t> & out) const {
+    size_t p = 0;
+    for (int32_t k = 0; k < n_max && p < n; ++k) {
+        size_t l = std::min(max_len_, n - p);
+        for (; l > 0; --l) {
+            const auto it = ids_.find(std::string_view(s + p, l));
+            if (it != ids_.end()) {
+                out.push_back(it->second);
+                break;
+            }
+        }
+        if (l == 0) {
+            return;
+        }
+        p += l;
+    }
+}
+
+void json_lookup::text_to(size_t n_tokens) {
+    if (off_.empty()) {
+        off_.push_back(0);
+    }
+    const std::vector<int32_t> & h = *hist_;
+    for (size_t i = off_.size() - 1; i < n_tokens && i < h.size(); ++i) {
+        const int32_t t = h[i];
+        if (t >= 0 && (size_t) t < v_->bytes.size() && !v_->bytes[(size_t) t].empty()) {
+            text_ += v_->bytes[(size_t) t];
+        } else {
+            text_.push_back('\0');  // a control token: no source runs across it
+        }
+        off_.push_back((uint64_t) text_.size());
+    }
+}
+
+void json_lookup::begin() {
+    text_.clear();
+    off_.clear();
+    on_ = in_str_ = quit_ = false;
+    anchor_ = -1;
+    if (v_ == nullptr || v_->args_id < 0 || hist_ == nullptr) {
+        return;
+    }
+    // a prompt that ends inside a tool call's arguments: the last control token before its end is [ARGS]
+    const std::vector<int32_t> & h   = *hist_;
+    const size_t                 n   = h.size();
+    const size_t                 far = n > 262144u ? n - 262144u : 0;
+    for (size_t i = n; i > far; --i) {
+        const int32_t t = h[i - 1];
+        if (t >= 0 && (size_t) t < v_->bytes.size() && !v_->bytes[(size_t) t].empty()) {
+            continue;
+        }
+        if (t == v_->args_id) {
+            text_to(n);
+            on_     = true;
+            in_str_ = false;
+            depth_  = 0;
+            part_   = 0;
+            for (size_t k = i; k < n && on_; ++k) {
+                feed(h[k], k);
+            }
+        }
+        break;
+    }
+}
+
+void json_lookup::wrote() {
+    if (v_ == nullptr || v_->args_id < 0 || hist_ == nullptr || hist_->empty()) {
+        return;
+    }
+    const size_t  at = hist_->size() - 1;
+    const int32_t t  = (*hist_)[at];
+    if (t == v_->args_id) {
+        text_to(at + 1);  // (the first time: the whole conversation so far)
+        on_     = true;
+        in_str_ = false;
+        quit_   = false;
+        depth_  = 0;
+        part_   = 0;
+        anchor_ = -1;
+        return;
+    }
+    if (!on_) {
+        return;
+    }
+    text_to(at + 1);
+    feed(t, at);
+}
+
+void json_lookup::ubyte(uint8_t b) {
+    if (n_tail_ < 8) {
+        tail_[n_tail_++] = b;
+    } else {
+        std::copy(tail_ + 1, tail_ + 8, tail_);
+        tail_[7] = b;
+    }
+    if (anchor_ >= 0) {
+        if ((uint64_t) anchor_ < text_.size() && (uint8_t) text_[(size_t) anchor_] == b) {
+            ++anchor_;
+            ++run_;
+        } else {
+            anchor_ = -1;
+            run_    = 0;
+        }
+    }
+}
+
+void json_lookup::feed(int32_t tok, size_t index) {
+    if (tok < 0 || (size_t) tok >= v_->bytes.size() || v_->bytes[(size_t) tok].empty()) {
+        on_ = in_str_ = false;  // a control token: the call is over
+        anchor_ = -1;
+        return;
+    }
+    for (const char ch : v_->bytes[(size_t) tok]) {
+        const uint8_t c = (uint8_t) ch;
+        if (!in_str_) {
+            if (c == '"') {
+                in_str_  = true;
+                quit_    = false;
+                part_    = 0;
+                str_tok_ = (int64_t) index;
+                anchor_  = -1;
+                run_     = 0;
+                n_tail_  = 0;
+                strikes_ = 0;
+                crossed_ = false;
+            } else if (c == '{' || c == '[') {
+                ++depth_;
+            } else if (c == '}' || c == ']') {
+                if (--depth_ <= 0) {
+                    on_ = false;  // the arguments are closed
+                    return;
+                }
+            }
+            continue;
+        }
+        if (part_ == 1) {  // the character after a backslash
+            part_ = 0;
+            if (c == 'u') {
+                part_   = 2;  // \uXXXX: not followed (models write such text as it is)
+                anchor_ = -1;
+                run_    = 0;
+                continue;
+            }
+            const bool    had = anchor_ >= 0;
+            const uint8_t u   = c == 'n' ? '\n' : c == 't' ? '\t' : c == 'r' ? '\r' : c == 'b' ? '\b' : c == 'f' ? '\f' : c;
+            ubyte(u);
+            if (had && anchor_ < 0) {
+                // the source did not go on with the escaped character. A source that is escaped text itself (an
+                // earlier tool call) fails so at every escape: after two such, this string is the token lookup's
+                if (++strikes_ >= 2 && !crossed_) {
+                    quit_ = true;
+                }
+            } else if (had) {
+                crossed_ = true;
+            }
+        } else if (part_ >= 2) {
+            part_ = part_ < 5 ? part_ + 1 : 0;
+        } else if (c == '\\') {
+            part_ = 1;
+        } else if (c == '"') {
+            in_str_ = false;
+            anchor_ = -1;
+        } else {
+            ubyte(c);
+        }
+    }
+}
+
+bool json_lookup::propose(int64_t lk_pos, int32_t lk_match, int32_t n_max, std::vector<int32_t> & out, int32_t & match) {
+    out.clear();
+    if (!in_string() || part_ > 1 || n_max <= 0) {
+        return false;
+    }
+    if (anchor_ < 0 && part_ == 0 && lk_pos >= 0 && lk_pos < str_tok_ && (size_t) lk_pos + 1 < off_.size() &&
+        n_tail_ > 0) {
+        // the token lookup found the string's last tokens before the string: the source goes on after them, when
+        // the string's last bytes are the bytes there
+        const uint64_t a = off_[(size_t) lk_pos + 1];
+        if (a >= (uint64_t) n_tail_ && std::equal(tail_, tail_ + n_tail_, text_.data() + (size_t) a - (size_t) n_tail_,
+                                                   [](uint8_t x, char y) { return x == (uint8_t) y; })) {
+            anchor_ = (int64_t) a;
+            run_    = n_tail_;
+        }
+    }
+    if (anchor_ < 0) {
+        return false;
+    }
+    // The source's own tokens first, while the anchor stands at one's start and the token needs no escaping: they
+    // are the tokenizer's cut of that text, which the longest match below only approximates.
+    size_t a = (size_t) anchor_;
+    if (part_ == 0) {
+        const auto it = std::lower_bound(off_.begin(), off_.end(), (uint64_t) a);
+        if (it != off_.end() && *it == (uint64_t) a) {
+            for (size_t idx = (size_t) (it - off_.begin()); idx + 1 < off_.size() && (int32_t) out.size() < n_max; ++idx) {
+                const int32_t t = (*hist_)[idx];
+                if (t < 0 || (size_t) t >= v_->bytes.size() || v_->bytes[(size_t) t].empty()) {
+                    break;
+                }
+                const std::string & b = v_->bytes[(size_t) t];
+                bool                plain = true;
+                for (const char ch : b) {
+                    const uint8_t c = (uint8_t) ch;
+                    plain           = plain && c >= 0x20 && c != '"' && c != '\\';
+                }
+                if (!plain) {
+                    break;
+                }
+                out.push_back(t);
+                a += b.size();
+            }
+        }
+    }
+    const int32_t n_copied = (int32_t) out.size();
+    n_max -= n_copied;
+    // then the source's next bytes, up to a control token, as a JSON string writes them
+    const size_t lim = std::min(text_.size(), a + (size_t) n_max * 16u + 64u + v_->max_len());
+    esc_.clear();
+    size_t e = a;
+    for (; e < lim; ++e) {
+        const uint8_t c = (uint8_t) text_[e];
+        if (c == 0) {
+            break;
+        }
+        switch (c) {
+            case '"':  esc_ += "\\\""; break;
+            case '\\': esc_ += "\\\\"; break;
+            case '\n': esc_ += "\\n"; break;
+            case '\r': esc_ += "\\r"; break;
+            case '\t': esc_ += "\\t"; break;
+            case '\b': esc_ += "\\b"; break;
+            case '\f': esc_ += "\\f"; break;
+            default:
+                if (c < 0x20) {
+                    static const char hex[] = "0123456789abcdef";
+                    esc_ += "\\u00";
+                    esc_.push_back(hex[c >> 4]);
+                    esc_.push_back(hex[c & 15]);
+                } else {
+                    esc_.push_back((char) c);
+                }
+        }
+    }
+    size_t from = 0;
+    if (part_ == 1) {  // the string ends at a backslash: the source's next character must be an escaped one
+        if (esc_.empty() || esc_[0] != '\\') {
+            return false;
+        }
+        from = 1;
+    }
+    if (n_max <= 0) {
+        esc_.clear();
+        from = 0;
+    }
+    // (a text cut by `lim` and not by its end: the last max_len bytes are not cut into tokens, their tokens could
+    // be other ones with the bytes that follow)
+    size_t n = esc_.size() - from;
+    if (e == lim && lim < text_.size() && n > v_->max_len()) {
+        n -= v_->max_len();
+    }
+    v_->encode(esc_.data() + from, n, n_max, out);
+    if (out.empty()) {
+        return false;
+    }
+    match = std::max<int32_t>(lk_match, (int32_t) std::min<int64_t>(64, run_ / 3));
+    return true;
 }
 
 // --- online cost-aware drafting policy -------------------------------------------------------------------------------
@@ -1159,6 +1504,10 @@ spec_decoder::spec_decoder(const decode_setup & s) : s_(s), dp_(s.draft) {
         if (dp_.lookup) {
             lookup_.reset(new lookup_drafter(dp_.lookup_min));
             lookup_->begin(s_.prompt, s_.n_prompt);
+            if (s_.vocab != nullptr && s_.vocab->args_id >= 0) {
+                json_.reset(new json_lookup(s_.vocab, &hist_));
+                json_->begin();
+            }
         }
         for (drafter * d : s_.more) {
             d->begin(s_.prompt, s_.n_prompt);
@@ -1204,6 +1553,11 @@ void spec_decoder::cut(draft_proposal & p, bool trusted) const {
 }
 
 void spec_decoder::record_round(size_t k, size_t kept) {
+    if (json_round_ && k > 0 && src_ == draft_source::lookup) {
+        ++json_rounds_;
+        json_offered_ += k;
+        json_kept_ += kept;
+    }
     if (adaptive_ && pol_ != nullptr && base_ == 0) {
         pol_->set_context((int64_t) s_.live->size());
         const double v_ms = (s_.be != nullptr && s_.be->last_step_warmup()) ? 0.0 : last_verify_ms_;
@@ -1309,6 +1663,9 @@ bool spec_decoder::write_token(const float * row, int64_t at, int32_t tok, bool 
         hist_.push_back(tok);
         if (lookup_) {
             lookup_->wrote(tok);
+        }
+        if (json_) {
+            json_->wrote();
         }
         for (drafter * d : s_.more) {
             d->wrote(tok);
@@ -1422,6 +1779,7 @@ const spec_decoder::plan & spec_decoder::prepare() {
     plan_.input.clear();
     prop_.clear();
     src_              = draft_source::none;
+    json_round_       = false;
     last_match_       = 0;
     last_asked_k_     = 0;
     last_draft_steps_ = 0;
@@ -1490,6 +1848,20 @@ const spec_decoder::plan & spec_decoder::prepare() {
                 cut(lk_, adaptive_ || dp_.lookup_trust);
                 have_lk     = !lk_.tokens.empty();
                 last_match_ = lookup_->last_match();
+                if (json_ && json_->in_string()) {
+                    // a string of a tool call's arguments: the source's own continuation, escaped, when the
+                    // string has been following one (MAYA_NC_LOOKUP_JSON)
+                    int32_t jm = 0;
+                    if (json_->propose(lookup_->last_pos(), last_match_, ql.n_max, json_toks_, jm)) {
+                        lk_.clear();
+                        lk_.tokens = json_toks_;
+                        lk_.step_p.assign(json_toks_.size(), 1.0f);
+                        lk_.cum.assign(json_toks_.size(), 1.0f);
+                        have_lk     = true;
+                        last_match_ = jm;
+                        json_round_ = true;
+                    }
+                }
                 if (have_lk && use_pol) {
                     lk_take = pol_->choose_lookup(n, (int) lk_.tokens.size(), last_match_, dp_.mtp, dp_.lookup_trust);
                 } else if (have_lk && adaptive_ && q_smp_) {
