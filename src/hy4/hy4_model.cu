@@ -689,6 +689,7 @@ struct Gpu {
     int* hs_ids = nullptr;
     uint8_t* hs_stage = nullptr;
     int* hs_pmap = nullptr;
+    int* hs_pmap2 = nullptr;
     // (HY4_TP_PSTREAM_ASYNC=1: dedicated DMA stream & routing/completion events, created lazily on first prompt pass)
     TpPstreamAsyncState<cudaStream_t, cudaEvent_t> ps_own{};
     TpPstreamAsyncState<cudaStream_t, cudaEvent_t>* ps_ref = nullptr;
@@ -2060,7 +2061,7 @@ struct Model::Impl {
                 gp.rdna_f16_arena = nullptr;
             }
             if (gp.rdna_f16_wcache) gp.rdna_f16_wcache->clear();
-            for (void* p : {(void*) gp.hs_ids, (void*) gp.hs_stage, (void*) gp.hs_pmap})
+            for (void* p : {(void*) gp.hs_ids, (void*) gp.hs_stage, (void*) gp.hs_pmap, (void*) gp.hs_pmap2})
                 if (p) cudaFreeHost(p);
         }
         if (hs_prof && (hs_pn[0] > 0 || hs_pn[1] > 0)) {
@@ -13553,6 +13554,62 @@ struct Model::Impl {
         const CpuExperts& cx = l.cex;
         const size_t gb = cx.g_stride, db = cx.d_stride;
         if (!share && stream_pipe() && u.size() > (size_t) sc / 2) return streamed_pipe(l, gp, T, u, err);
+        static const int tp_ps_pipe = [] {
+            const char* v = std::getenv("HY4_TP_PSTREAM_PIPE");
+            return v ? std::max(0, std::atoi(v)) : 0;
+        }();
+        if (tp_ps_pipe > 0 && async_ps && share && tp_ps_on && l.ps_mem && stage_base == 0 &&
+            (int) u.size() > tp_ps_pipe && sc >= 2 * tp_ps_pipe) {
+            const int bsz = std::min(tp_ps_pipe, sc / 2);
+            CK(cudaSetDevice(gp.dev));
+            if (!gp.pmap2 && !gp.alloc(gp.pmap2, (size_t) ne, err)) return false;
+            if (!gp.hs_pmap2) CK(cudaMallocHost(&gp.hs_pmap2, sizeof(int) * (size_t) ne));
+            for (int b = 0; b < 2; ++b) {
+                if (!gp.ev_in[b]) CK(cudaEventCreateWithFlags(&gp.ev_in[b], cudaEventDisableTiming));
+                if (!gp.ev_used[b]) CK(cudaEventCreateWithFlags(&gp.ev_used[b], cudaEventDisableTiming));
+            }
+            auto& psa = gp.ps_async_state();
+            std::vector<PinnedCopyRun> runs;
+            for (size_t p0 = 0, step = 0; p0 < u.size(); p0 += (size_t) bsz, ++step) {
+                const int np = (int) std::min(u.size() - p0, (size_t) bsz);
+                const int bank = (int) (step & 1);
+                const int slot_off = bank * bsz;
+                int* pmap_d = bank ? gp.pmap2 : gp.pmap;
+                int* pmap_hb = bank ? gp.hs_pmap2 : pmap_h;
+                uint8_t* stage_b = gp.stage + (size_t) slot_off * l.blob;
+                if (step >= 2) {
+                    CK(cudaEventSynchronize(gp.ev_in[bank]));
+                    CK(cudaStreamWaitEvent(psa.s, gp.ev_used[bank], 0));
+                }
+                if (!coalesce_pinned_runs(u.data() + p0, np, l.ps_of.data(), l.ps_m, 0, runs)) {
+                    err = "HY4_TP_PSTREAM_PIPE: missing expert in pinned pool at layer " + std::to_string(l.il);
+                    return false;
+                }
+                for (const PinnedCopyRun& r : runs) {
+                    CK(cudaMemcpyAsync(stage_b + (size_t) r.dst_slot * l.blob,
+                                       l.ps_mem + (size_t) r.src_slot * l.blob,
+                                       (size_t) r.count * l.blob, cudaMemcpyHostToDevice, psa.s));
+                }
+                stage_slots_for_copy(pmap_hb, ne, u.data() + p0, np, 0);
+                CK(cudaMemcpyAsync(pmap_d, pmap_hb, sizeof(int) * ne, cudaMemcpyHostToDevice, psa.s));
+                CK(cudaEventRecord(gp.ev_in[bank], psa.s));
+                k::submit(psa.s);
+                CK(cudaStreamWaitEvent(s, gp.ev_in[bank], 0));
+                if (!experts_sets(l, gp, T, err, pmap_d, stage_b, np, true)) return false;
+                CK(cudaEventRecord(gp.ev_used[bank], s));
+                k::submit(s);
+                if (!own_ids) sst().streamed += np;
+            }
+            CK(cudaEventRecord(psa.ev_done, psa.s));
+            psa.pending = true;
+            static bool tp_pipe_reported = false;
+            if (l.tpm == 0 && !tp_pipe_reported) {
+                std::fprintf(stderr, "HY4_TP_PSTREAM_PIPE: 2-bank async DMA (bank=%d, %zu experts at layer %d)\n",
+                             bsz, u.size(), l.il);
+                tp_pipe_reported = true;
+            }
+            return true;
+        }
         for (size_t p0 = 0; p0 < u.size(); p0 += (size_t) sc) {
             const int np = (int) std::min(u.size() - p0, (size_t) sc);
             const TpPstreamAsyncPass ap =
