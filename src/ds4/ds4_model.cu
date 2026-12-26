@@ -1734,54 +1734,134 @@ struct Model::Impl {
         }
         return false;
     }
-    static StreamPollStatus poll_cuda_stream(cudaStream_t st) {
+    static StreamPollStatus poll_cuda_stream(cudaStream_t st, cudaError_t* out_err = nullptr) {
         const cudaError_t qe = cudaStreamQuery(st);
         if (qe == cudaSuccess) return StreamPollStatus::kDone;
         if (qe == cudaErrorNotReady) return StreamPollStatus::kPending;
+        if (out_err != nullptr) *out_err = qe;
         (void) cudaGetLastError();
         return StreamPollStatus::kError;
     }
-    bool drain_stream_checked(cudaStream_t st, bool bounded, std::chrono::steady_clock::time_point deadline) {
+    void dev_layer_range(int di, int& first_il, int& last_il) const {
+        first_il = -1;
+        last_il = -1;
+        if (di < 0) return;
+        for (int il = 0; il < (int) L.size(); ++il) {
+            if (away(il)) continue;
+            const Layer& l = L[(size_t) il];
+            for (int m = 0; m < l.nm; ++m) {
+                if (member(l, m).dev == di) {
+                    if (first_il < 0) first_il = il;
+                    last_il = il;
+                    break;
+                }
+            }
+        }
+    }
+    void record_drain_fault(DrainFaultKind kind, cudaError_t ce, int di, const char* stream_label,
+                            const char* stage) {
+        DrainFaultInfo info;
+        info.kind = kind;
+        if (ce != cudaSuccess) {
+            info.cuda_err = (int) ce;
+            const char* nm = cudaGetErrorName(ce);
+            const char* msg = cudaGetErrorString(ce);
+            if (nm != nullptr) info.cuda_name = nm;
+            if (msg != nullptr) info.cuda_msg = msg;
+        }
+        if (di >= 0 && (size_t) di < devs.size()) {
+            info.dev_id = devs[(size_t) di].id;
+            dev_layer_range(di, info.layer_first, info.layer_last);
+        }
+        if (di >= 0 && (size_t) di < chunks.size() && chunks[(size_t) di] != nullptr) {
+            info.chunk_idx = chunks[(size_t) di]->at_k.load(std::memory_order_acquire);
+            info.at_layer = chunks[(size_t) di]->at_il.load(std::memory_order_acquire);
+        }
+        info.stream_label = stream_label != nullptr ? stream_label : "unknown";
+        info.stage = stage != nullptr ? stage : "";
+        if (drain_fault.record(info)) {
+            const std::string detail = format_drain_fault(info);
+            std::fprintf(stderr, "ds4: first drain fault: %s\n", detail.c_str());
+        }
+    }
+    std::string drain_broken_msg() const {
+        const std::string detail = drain_fault.format();
+        if (detail.empty()) return kDrainBroken;
+        return std::string(kDrainBroken) + " [" + detail + "]";
+    }
+    bool drain_stream_checked(cudaStream_t st, bool bounded, std::chrono::steady_clock::time_point deadline,
+                              int di = -1, const char* stream_label = "stream",
+                              const char* stage = "drain_stream_checked") {
         if (st == nullptr) return true;
         if (!bounded && !any_run_abort_signal() && !admission.halt.load(std::memory_order_acquire)) {
             const cudaError_t se = cudaStreamSynchronize(st);
             if (se == cudaSuccess) return true;
+            record_drain_fault(DrainFaultKind::kCudaError, se, di, stream_label, stage);
             (void) cudaGetLastError();
             return false;
         }
-        const cudaStream_t one[1] = {st};
-        return drain_streams_bounded(
-            one, poll_cuda_stream, [this] { wake_aborted_waits(); }, [] {}, deadline, true);
+        const LabeledStream<cudaStream_t> one[1] = {{st, stream_label}};
+        return drain_labeled_streams_bounded(
+            one,
+            [](cudaStream_t s, int& out_code) {
+                cudaError_t ce = cudaSuccess;
+                const StreamPollStatus st_poll = poll_cuda_stream(s, &ce);
+                out_code = (int) ce;
+                return st_poll;
+            },
+            [this] { wake_aborted_waits(); },
+            [this, di, stage](const char* label, DrainFaultKind kind, int err_code) {
+                record_drain_fault(kind, (cudaError_t) err_code, di, label, stage);
+            },
+            deadline, true);
     }
     // a run's early end on device di: the expert reads still in flight land first (they count down items the next run
     // clears), then all device streams are verified idle within a bounded deadline
     bool halt_end(int di, std::string& err) {
         Chunk& c = *chunks[(size_t) di];
         c.at.store("stopping on a Stop: waiting for its expert reads and streams", std::memory_order_relaxed);
-        if (cudaSetDevice(devs[(size_t) di].id) != cudaSuccess) {
+        const cudaError_t sd_err = cudaSetDevice(devs[(size_t) di].id);
+        if (sd_err != cudaSuccess) {
+            record_drain_fault(DrainFaultKind::kCudaError, sd_err, di, "cudaSetDevice", "halt_end");
             (void) cudaGetLastError();
             mark_drain_broken();
             abort_run_waits();
-            err = kDrainBroken;
+            err = drain_broken_msg();
             return false;
         }
-        if (c.flow && !flow_retire(c)) {
+        if (c.flow && !flow_retire(c, di, "halt_end")) {
             abort_run_waits();
-            err = kDrainBroken;
+            err = drain_broken_msg();
             return false;
         }
-        const cudaStream_t streams[8] = {c.cs, c.hand_st, c.src_st, c.ar_s, c.ar_aux.s2, c.ar_aux2.s2,
-                                         devs[(size_t) di].st, devs[(size_t) di].st2};
+        const LabeledStream<cudaStream_t> streams[8] = {
+            {c.cs, "cs"},
+            {c.hand_st, "hand_st"},
+            {c.src_st, "src_st"},
+            {c.ar_s, "ar_s"},
+            {c.ar_aux.s2, "ar_aux.s2"},
+            {c.ar_aux2.s2, "ar_aux2.s2"},
+            {devs[(size_t) di].st, "st"},
+            {devs[(size_t) di].st2, "st2"},
+        };
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        const bool ok = drain_streams_bounded(
-            streams, poll_cuda_stream, [this] { wake_aborted_waits(); },
-            [this] {
+        const bool ok = drain_labeled_streams_bounded(
+            streams,
+            [](cudaStream_t s, int& out_code) {
+                cudaError_t ce = cudaSuccess;
+                const StreamPollStatus st_poll = poll_cuda_stream(s, &ce);
+                out_code = (int) ce;
+                return st_poll;
+            },
+            [this] { wake_aborted_waits(); },
+            [this, di](const char* label, DrainFaultKind kind, int err_code) {
+                record_drain_fault(kind, (cudaError_t) err_code, di, label, "halt_end");
                 mark_drain_broken();
                 abort_run_waits();
             },
             deadline, /*stop_on_error=*/true);
         if (!ok) {
-            err = kDrainBroken;
+            err = drain_broken_msg();
             return false;
         }
         if (any_run_abort_signal()) {
@@ -3173,6 +3253,7 @@ struct Model::Impl {
     // name a slot the prompt path's buffers overwrote - no later request runs (forward / forward_chunks refuse)
     bool lend_broken = false;
     ChunkDrainFlags drain_flags; // atomic sticky drain_broken + per-run need_chunk_reset across worker ranks
+    FirstDrainFault drain_fault; // first non-success drain fault (sticky; never overwritten by cascade failures)
     bool state_dirty = false;    // conversation KV/tokens invalidated by a failed local feed; cleared by reset/restore
     bool is_drain_broken() const { return drain_flags.is_drain_broken(); }
     void mark_drain_broken() { drain_flags.mark_drain_broken(); }
@@ -10260,7 +10341,7 @@ struct Model::Impl {
     }
     // Retire every submitted flow read in [c.base, c.n_read) and release its store pin before clearing items,
     // freeing layer-cache storage, or reusing staging buffers. Preserves storage and requires reload on failure.
-    bool flow_retire(Chunk& c) {
+    bool flow_retire(Chunk& c, int di = -1, const char* stage = "flow_retire") {
         if (!c.flow) return true;
         const bool retired = retire_submitted_flow_reads(
             c.items, c.base, c.n_read,
@@ -10271,15 +10352,17 @@ struct Model::Impl {
             },
             [&](Chunk::Item& it) { return flow_unpin(it); });
         if (!retired) {
+            record_drain_fault(DrainFaultKind::kFlowRetire, cudaSuccess, di, "flow_retire", stage);
             mark_drain_broken();
             return false;
         }
         return true;
     }
-    bool flow_reset_storage(Chunk& c) {
-        if (!flow_retire(c)) return false;
+    bool flow_reset_storage(Chunk& c, int di = -1, const char* stage = "flow_reset_storage") {
+        if (!flow_retire(c, di, stage)) return false;
         for (Chunk::Item& it : c.items) {
             if (!flow_unpin(it)) {
+                record_drain_fault(DrainFaultKind::kFlowRetire, cudaSuccess, di, "flow_reset_storage", stage);
                 mark_drain_broken();
                 return false;
             }
@@ -15383,7 +15466,7 @@ struct Model::Impl {
 
     uint64_t slot_save(std::vector<uint8_t>& out, std::string& err, const std::vector<PicMark>& pics) {
         if (is_drain_broken()) {
-            err = kDrainBroken;
+            err = drain_broken_msg();
             return 0;
         }
         if (state_dirty) {
@@ -15509,7 +15592,7 @@ struct Model::Impl {
 
     bool slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err, std::vector<PicMark>* pics) {
         if (is_drain_broken()) {
-            err = kDrainBroken;
+            err = drain_broken_msg();
             return false;
         }
         size_t off = 0;
@@ -24267,7 +24350,7 @@ struct Model::Impl {
         }
 #endif
         if (is_drain_broken()) {
-            err = kDrainBroken;
+            err = drain_broken_msg();
             return false;
         }
         if (state_dirty) {
@@ -26724,7 +26807,7 @@ struct Model::Impl {
     // each run of chunks, and a decode runs none)
     bool check_peer_ar(std::string& err, bool window_only = false) {
         if (is_drain_broken()) {
-            err = kDrainBroken;
+            err = drain_broken_msg();
             return false;
         }
         auto check = [&](Group& G, const std::array<PeerAr, 2>& pa, const char* kind) {
@@ -29215,8 +29298,8 @@ struct Model::Impl {
         if (c.flow) {   // (the flow decides its streams as the layers route; nothing planned here)
             CK(cudaStreamSynchronize(s));
             CK(cudaStreamSynchronize(c.cs));
-            if (!flow_reset_storage(c)) {
-                err = kDrainBroken;
+            if (!flow_reset_storage(c, di, "run_dev_chunks")) {
+                err = drain_broken_msg();
                 return false;
             }
             c.fl_layers.clear();
@@ -30453,12 +30536,23 @@ struct Model::Impl {
                 c.lm = false;
                 continue;
             }
-            const bool synced = cudaSetDevice(devs[di].id) == cudaSuccess &&
-                                cudaStreamSynchronize(devs[di].st) == cudaSuccess &&
-                                (c.cs == nullptr || cudaStreamSynchronize(c.cs) == cudaSuccess) &&
-                                flow_retire(c);
-            if (!synced) {
+            const cudaError_t sd_err = cudaSetDevice(devs[di].id);
+            cudaError_t st_err = cudaSuccess;
+            cudaError_t cs_err = cudaSuccess;
+            bool retired = false;
+            if (sd_err != cudaSuccess) {
+                record_drain_fault(DrainFaultKind::kCudaError, sd_err, (int) di, "cudaSetDevice", "lm_end");
                 (void) cudaGetLastError();
+            } else if ((st_err = cudaStreamSynchronize(devs[di].st)) != cudaSuccess) {
+                record_drain_fault(DrainFaultKind::kCudaError, st_err, (int) di, "st", "lm_end");
+                (void) cudaGetLastError();
+            } else if (c.cs != nullptr && (cs_err = cudaStreamSynchronize(c.cs)) != cudaSuccess) {
+                record_drain_fault(DrainFaultKind::kCudaError, cs_err, (int) di, "cs", "lm_end");
+                (void) cudaGetLastError();
+            } else {
+                retired = flow_retire(c, (int) di, "lm_end");
+            }
+            if (!retired) {
                 mark_drain_broken();
                 c.lm = false;
                 continue;
@@ -32326,7 +32420,7 @@ struct Model::Impl {
             return false;
         }
         if (is_drain_broken()) {
-            err = kDrainBroken;
+            err = drain_broken_msg();
             return false;
         }
         if (state_dirty) {
@@ -32644,8 +32738,11 @@ struct Model::Impl {
                                            G.arb_bflags_mem, G.arb_bflags_dev) ||
                         !clear_ar_flag_buf(G.arb.flags, (size_t) G.arb.nm * (size_t) G.arb.slots * 32,
                                            G.arb_flags_mem, G.arb_flags_dev)) {
+                        const cudaError_t ar_err = cudaGetLastError();
+                        record_drain_fault(DrainFaultKind::kCudaError, ar_err, G.mem.empty() ? -1 : G.mem[0],
+                                           "clear_ar_flag_buf", "forward_chunks_ar_reset");
                         mark_drain_broken();
-                        err = kDrainBroken;
+                        err = drain_broken_msg();
                         return false;
                     }
                     for (int di : G.mem)
@@ -32828,29 +32925,46 @@ struct Model::Impl {
                 }
             };
             for (size_t di = 0; di < devs.size(); ++di) {
-                if (cudaSetDevice(devs[di].id) != cudaSuccess) {
+                const cudaError_t sd_err = cudaSetDevice(devs[di].id);
+                if (sd_err != cudaSuccess) {
+                    record_drain_fault(DrainFaultKind::kCudaError, sd_err, (int) di, "cudaSetDevice",
+                                       "forward_chunks");
                     (void) cudaGetLastError();
                     on_drain_err();
                     continue;
                 }
                 const bool has_chunk = di < chunks.size() && chunks[di] != nullptr;
-                const cudaStream_t dev_streams[8] = {
-                    devs[di].st,
-                    devs[di].st2,
-                    has_chunk ? chunks[di]->cs : nullptr,
-                    has_chunk ? chunks[di]->hand_st : nullptr,
-                    has_chunk ? chunks[di]->src_st : nullptr,
-                    has_chunk ? chunks[di]->ar_s : nullptr,
-                    has_chunk ? chunks[di]->ar_aux.s2 : nullptr,
-                    has_chunk ? chunks[di]->ar_aux2.s2 : nullptr,
+                const LabeledStream<cudaStream_t> dev_streams[8] = {
+                    {devs[di].st, "st"},
+                    {devs[di].st2, "st2"},
+                    {has_chunk ? chunks[di]->cs : nullptr, "cs"},
+                    {has_chunk ? chunks[di]->hand_st : nullptr, "hand_st"},
+                    {has_chunk ? chunks[di]->src_st : nullptr, "src_st"},
+                    {has_chunk ? chunks[di]->ar_s : nullptr, "ar_s"},
+                    {has_chunk ? chunks[di]->ar_aux.s2 : nullptr, "ar_aux.s2"},
+                    {has_chunk ? chunks[di]->ar_aux2.s2 : nullptr, "ar_aux2.s2"},
                 };
                 if (bounded_drain) {
-                    if (!drain_streams_bounded(dev_streams, poll_cuda_stream, [this] { wake_aborted_waits(); },
-                                               on_drain_err, drain_deadline, /*stop_on_error=*/false))
+                    if (!drain_labeled_streams_bounded(
+                            dev_streams,
+                            [](cudaStream_t s, int& out_code) {
+                                cudaError_t ce = cudaSuccess;
+                                const StreamPollStatus st_poll = poll_cuda_stream(s, &ce);
+                                out_code = (int) ce;
+                                return st_poll;
+                            },
+                            [this] { wake_aborted_waits(); },
+                            [this, di, &on_drain_err](const char* label, DrainFaultKind kind, int err_code) {
+                                record_drain_fault(kind, (cudaError_t) err_code, (int) di, label, "forward_chunks");
+                                on_drain_err();
+                            },
+                            drain_deadline, /*stop_on_error=*/false))
                         on_drain_err();
                 } else {
-                    for (cudaStream_t st : dev_streams) {
-                        if (!drain_stream_checked(st, bounded_drain, drain_deadline)) on_drain_err();
+                    for (const auto& entry : dev_streams) {
+                        if (!drain_stream_checked(entry.stream, bounded_drain, drain_deadline, (int) di, entry.label,
+                                                  "forward_chunks"))
+                            on_drain_err();
                     }
                 }
             }
@@ -32860,11 +32974,11 @@ struct Model::Impl {
         for (size_t di = 0; di < chunks.size(); ++di) {
             if (chunks[di] == nullptr || !chunks[di]->flow) continue;
             Chunk& mc = *chunks[di];
-            if (!flow_retire(mc)) {
+            if (!flow_retire(mc, (int) di, "forward_chunks")) {
                 drain_err = true;
                 abort_run_waits();
             } else if (!drain_err && !is_drain_broken() && (run_aborted || any_halted)) {
-                if (!flow_reset_storage(mc)) {
+                if (!flow_reset_storage(mc, (int) di, "forward_chunks")) {
                     drain_err = true;
                     abort_run_waits();
                 }
@@ -32885,7 +32999,7 @@ struct Model::Impl {
             }
         }
         if (drain_err) {
-            err = kDrainBroken;
+            err = drain_broken_msg();
             return false;
         }
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
@@ -33448,7 +33562,7 @@ struct Model::Impl {
             return false;
         }
         if (is_drain_broken()) {
-            err = kDrainBroken;
+            err = drain_broken_msg();
             return false;
         }
         if (state_dirty) {
@@ -36846,7 +36960,7 @@ struct Model::Impl {
             return false;
         }
         if (is_drain_broken()) {
-            err = kDrainBroken;
+            err = drain_broken_msg();
             return false;
         }
         int T = 0;
@@ -37017,7 +37131,7 @@ struct Model::Impl {
     bool verify_multi(int i, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                       uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err) {
         if (is_drain_broken()) {
-            err = kDrainBroken;
+            err = drain_broken_msg();
             return false;
         }
         if (i < 0 || i >= (int) mruns.size() || !mruns[(size_t) i].open) {
