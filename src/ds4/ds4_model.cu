@@ -7743,7 +7743,48 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4 pool: %s - every layer runs here\n", e.c_str());
             }
         }
+#if defined(MAYA_USE_HIP)
+        // (#2162) With low --reserve-mib (< 512 MiB) on HIP, wait for prompt GEMM warmup to finish before
+        // measuring post-load free VRAM so rocBLAS/hipBLASLt workspaces and lazy code-object allocations are
+        // captured by late_check(true) and the post-load headroom guard rather than racing into the first request.
+        if (o.reserve_mib < 512 && blas_th.joinable()) blas_th.join();
+#endif
         late_check(true);   // (#1026: what the start took after the experts' plan, against the reserve)
+#if defined(MAYA_USE_HIP)
+        // (#2162) Guard against discrete HIP GPUs starting with dangerously low free VRAM under a low
+        // --reserve-mib (e.g. if MAYA_DS4_LATE_MB=0 or dense weights consumed the HIP late floor).
+        {
+            const size_t res_b = (size_t) std::max<int64_t>(0, o.reserve_mib) << 20;
+            for (const Dev& d : devs) {
+                if (d.integrated) continue;
+                size_t fr = 0, tot = 0;
+                if (cudaSetDevice(d.id) != cudaSuccess || mem_info(&fr, &tot) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    continue;
+                }
+                const int risk = hip_post_load_headroom_risk(fr, res_b, /*is_hip=*/true, d.integrated);
+                if (risk >= 2) {
+                    char msg[512];
+                    std::snprintf(msg, sizeof msg,
+                                  "CUDA%d has only %zu MiB of VRAM free after load (--reserve-mib %lld): discrete HIP "
+                                  "GPUs need at least 256 MiB free for lazy kernel code-object and workspace "
+                                  "allocations, or the first request fails with 'no kernel image' "
+                                  "(HSA_STATUS_ERROR_INVALID_CODE_OBJECT). Raise --reserve-mib to 512 or higher "
+                                  "(or unset MAYA_DS4_LATE_MB=0)",
+                                  d.id, fr >> 20, (long long) o.reserve_mib);
+                    err = msg;
+                    return false;
+                }
+                if (risk == 1) {
+                    std::fprintf(stderr,
+                                 "ds4: WARNING - CUDA%d has only %zu MiB of VRAM free after load with --reserve-mib %lld: "
+                                 "discrete HIP GPUs may hit 'no kernel image' (HSA_STATUS_ERROR_INVALID_CODE_OBJECT) "
+                                 "during lazy kernel loading on the first request; raise --reserve-mib to 512 or higher\n",
+                                 d.id, fr >> 20, (long long) o.reserve_mib);
+                }
+            }
+        }
+#endif
         return true;
     }
 
@@ -13276,22 +13317,42 @@ struct Model::Impl {
     void late_read() {
         const char* fixed = late_fixed();
         const std::string f = late_file();
+        const size_t res_b = (size_t) std::max<int64_t>(0, o.reserve_mib) << 20;
+        const bool asked = vramlate::asked(o.reserve_given, res_b);
         for (size_t di = 0; di < devs.size(); ++di) {
             Dev& d = devs[di];
+            bool used_hip_floor = false;
             if (fixed != nullptr) {
                 d.late = (size_t) std::max(0LL, std::atoll(fixed)) << 20;
-            } else if (!f.empty()) {
-                const std::string v = pcie::cal_get(f, late_key(di));
-                d.late_kept = v.empty() ? 0 : (size_t) std::max(0LL, std::atoll(v.c_str())) << 20;
-                // (the default reserve, not asked for: v1.1.72's plan wherever it holds what the run takes after the
-                //  plan with 128 MiB to spare - only a PC whose default reserve it uses up keeps more free)
-                d.late = vramlate::kept_for(d.late_kept, (size_t) std::max<int64_t>(0, o.reserve_mib) << 20,
-                                            vramlate::asked(o.reserve_given, (size_t) std::max<int64_t>(0, o.reserve_mib) << 20));
+            } else {
+                if (!f.empty()) {
+                    const std::string v = pcie::cal_get(f, late_key(di));
+                    d.late_kept = v.empty() ? 0 : (size_t) std::max(0LL, std::atoll(v.c_str())) << 20;
+                    // (the default reserve, not asked for: v1.1.72's plan wherever it holds what the run takes after the
+                    //  plan with 128 MiB to spare - only a PC whose default reserve it uses up keeps more free)
+                    d.late = vramlate::kept_for(d.late_kept, res_b, asked);
+                }
+#if defined(MAYA_USE_HIP)
+                // (#2162) On discrete HIP GPUs with low --reserve-mib (< 512 MiB), hold a cold-start floor beside
+                // the reserve so ROCr lazy code-object mapping and rocBLAS workspaces do not exhaust VRAM on the
+                // first request before vram-late.txt has been populated.
+                const size_t hip_floor =
+                    hip_cold_late_floor_bytes(res_b, d.total, /*is_hip=*/true, d.integrated, /*fixed_override=*/false);
+                if (hip_floor > d.late) {
+                    d.late = hip_floor;
+                    used_hip_floor = true;
+                }
+#endif
             }
-            if (d.late > 0)
+            if (used_hip_floor) {
+                std::fprintf(stderr,
+                             "ds4: CUDA%d keeps %zu MiB free beside the %lld MiB reserve (HIP discrete runtime floor "
+                             "for lazy code-object and workspace allocations; MAYA_DS4_LATE_MB=0 overrides)\n",
+                             d.id, d.late >> 20, (long long) o.reserve_mib);
+            } else if (d.late > 0) {
                 std::fprintf(stderr, "ds4: CUDA%d keeps %zu MiB free beside the %lld MiB reserve%s\n", d.id, d.late >> 20,
-                             (long long) o.reserve_mib, vramlate::why(fixed != nullptr,
-                                           vramlate::asked(o.reserve_given, (size_t) std::max<int64_t>(0, o.reserve_mib) << 20)).c_str());
+                             (long long) o.reserve_mib, vramlate::why(fixed != nullptr, asked).c_str());
+            }
         }
     }
     // once loaded (`loaded`) and between requests: the least free VRAM this run has seen against the reserve - the
