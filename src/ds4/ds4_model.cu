@@ -1734,31 +1734,40 @@ struct Model::Impl {
         }
         return false;
     }
-    static StreamPollStatus poll_cuda_stream(cudaStream_t st) {
+    static void log_cuda_error(int dev_id, const char* what, cudaError_t e) {
+        std::fprintf(stderr, "ds4: CUDA%d: %s: %s\n", dev_id, what, cudaGetErrorString(e));
+    }
+    static StreamPollStatus poll_cuda_stream(int dev_id, cudaStream_t st) {
         const cudaError_t qe = cudaStreamQuery(st);
         if (qe == cudaSuccess) return StreamPollStatus::kDone;
         if (qe == cudaErrorNotReady) return StreamPollStatus::kPending;
+        log_cuda_error(dev_id, "cudaStreamQuery during stream drain", qe);
         (void) cudaGetLastError();
         return StreamPollStatus::kError;
     }
-    bool drain_stream_checked(cudaStream_t st, bool bounded, std::chrono::steady_clock::time_point deadline) {
+    bool drain_stream_checked(int dev_id, cudaStream_t st, bool bounded,
+                              std::chrono::steady_clock::time_point deadline) {
         if (st == nullptr) return true;
         if (!bounded && !any_run_abort_signal() && !admission.halt.load(std::memory_order_acquire)) {
             const cudaError_t se = cudaStreamSynchronize(st);
             if (se == cudaSuccess) return true;
+            log_cuda_error(dev_id, "cudaStreamSynchronize during stream drain", se);
             (void) cudaGetLastError();
             return false;
         }
         const cudaStream_t one[1] = {st};
         return drain_streams_bounded(
-            one, poll_cuda_stream, [this] { wake_aborted_waits(); }, [] {}, deadline, true);
+            one, [dev_id](cudaStream_t stream) { return poll_cuda_stream(dev_id, stream); },
+            [this] { wake_aborted_waits(); }, [] {}, deadline, true);
     }
     // a run's early end on device di: the expert reads still in flight land first (they count down items the next run
     // clears), then all device streams are verified idle within a bounded deadline
     bool halt_end(int di, std::string& err) {
         Chunk& c = *chunks[(size_t) di];
         c.at.store("stopping on a Stop: waiting for its expert reads and streams", std::memory_order_relaxed);
-        if (cudaSetDevice(devs[(size_t) di].id) != cudaSuccess) {
+        const cudaError_t de = cudaSetDevice(devs[(size_t) di].id);
+        if (de != cudaSuccess) {
+            log_cuda_error(devs[(size_t) di].id, "cudaSetDevice during halt drain", de);
             (void) cudaGetLastError();
             mark_drain_broken();
             abort_run_waits();
@@ -1773,8 +1782,10 @@ struct Model::Impl {
         const cudaStream_t streams[8] = {c.cs, c.hand_st, c.src_st, c.ar_s, c.ar_aux.s2, c.ar_aux2.s2,
                                          devs[(size_t) di].st, devs[(size_t) di].st2};
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        const int dev_id = devs[(size_t) di].id;
         const bool ok = drain_streams_bounded(
-            streams, poll_cuda_stream, [this] { wake_aborted_waits(); },
+            streams, [dev_id](cudaStream_t stream) { return poll_cuda_stream(dev_id, stream); },
+            [this] { wake_aborted_waits(); },
             [this] {
                 mark_drain_broken();
                 abort_run_waits();
@@ -10182,6 +10193,7 @@ struct Model::Impl {
             },
             [&](Chunk::Item& it) { return flow_unpin(it); });
         if (!retired) {
+            std::fprintf(stderr, "ds4: prompt stream flow read retirement failed; model state invalid\n");
             mark_drain_broken();
             return false;
         }
@@ -10191,6 +10203,7 @@ struct Model::Impl {
         if (!flow_retire(c)) return false;
         for (Chunk::Item& it : c.items) {
             if (!flow_unpin(it)) {
+                std::fprintf(stderr, "ds4: prompt stream flow unpin failed; model state invalid\n");
                 mark_drain_broken();
                 return false;
             }
@@ -30281,10 +30294,12 @@ struct Model::Impl {
                 c.lm = false;
                 continue;
             }
-            const bool synced = cudaSetDevice(devs[di].id) == cudaSuccess &&
-                                cudaStreamSynchronize(devs[di].st) == cudaSuccess &&
-                                (c.cs == nullptr || cudaStreamSynchronize(c.cs) == cudaSuccess) &&
-                                flow_retire(c);
+            cudaError_t se = cudaSetDevice(devs[di].id);
+            if (se == cudaSuccess) se = cudaStreamSynchronize(devs[di].st);
+            if (se == cudaSuccess && c.cs != nullptr) se = cudaStreamSynchronize(c.cs);
+            if (se != cudaSuccess)
+                log_cuda_error(devs[di].id, "stream sync at lm_end", se);
+            const bool synced = se == cudaSuccess && flow_retire(c);
             if (!synced) {
                 (void) cudaGetLastError();
                 mark_drain_broken();
@@ -32656,7 +32671,9 @@ struct Model::Impl {
                 }
             };
             for (size_t di = 0; di < devs.size(); ++di) {
-                if (cudaSetDevice(devs[di].id) != cudaSuccess) {
+                const cudaError_t de = cudaSetDevice(devs[di].id);
+                if (de != cudaSuccess) {
+                    log_cuda_error(devs[di].id, "cudaSetDevice during stream drain", de);
                     (void) cudaGetLastError();
                     on_drain_err();
                     continue;
@@ -32672,13 +32689,17 @@ struct Model::Impl {
                     has_chunk ? chunks[di]->ar_aux.s2 : nullptr,
                     has_chunk ? chunks[di]->ar_aux2.s2 : nullptr,
                 };
+                const int dev_id = devs[di].id;
                 if (bounded_drain) {
-                    if (!drain_streams_bounded(dev_streams, poll_cuda_stream, [this] { wake_aborted_waits(); },
-                                               on_drain_err, drain_deadline, /*stop_on_error=*/false))
+                    if (!drain_streams_bounded(
+                            dev_streams,
+                            [dev_id](cudaStream_t stream) { return poll_cuda_stream(dev_id, stream); },
+                            [this] { wake_aborted_waits(); }, on_drain_err, drain_deadline,
+                            /*stop_on_error=*/false))
                         on_drain_err();
                 } else {
                     for (cudaStream_t st : dev_streams) {
-                        if (!drain_stream_checked(st, bounded_drain, drain_deadline)) on_drain_err();
+                        if (!drain_stream_checked(dev_id, st, bounded_drain, drain_deadline)) on_drain_err();
                     }
                 }
             }
