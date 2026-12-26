@@ -311,13 +311,13 @@ LINE_PATCH = {
     ),
     "src/hy4/hy4_model.cu": (   # (the PCI fields: no Intel answer; Linux's APU carve-out reading: a discrete card's is 0)
         (3130, "(double) gpu_own_free(pr.pciDomainID, pr.pciBusID, pr.pciDeviceID)", "0.0"),
-        (10533, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
-        (21023, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
+        (10534, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
+        (21024, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
         # (the prompt route: its turns timed while the CPU lane's 4-bit copies are on trial too - no hold of 64 chunks
         #  of turns; and two windows settle where both put this PC's chunks clearly on one side of the break-even:
         #  include/maya/sycl_compat/hy4/maya_hy4_sycl.h, route_clear)
-        (10717, "(!q4x_open || r.wait_calls > 64LL * g.n_layer);", "(q4x_open || true);"),
-        (10746, "steady = steady && std::fabs(be[gi] - r.prev_be[gi]) <= 0.08 * r.prev_be[gi];",
+        (10718, "(!q4x_open || r.wait_calls > 64LL * g.n_layer);", "(q4x_open || true);"),
+        (10747, "steady = steady && std::fabs(be[gi] - r.prev_be[gi]) <= 0.08 * r.prev_be[gi];",
          "steady = steady && (std::fabs(be[gi] - r.prev_be[gi]) <= 0.08 * r.prev_be[gi] || "
          "::maya::sycl_compat::hy4::route_clear(r.n_ent, (double) r.c_lane, r.mb_str[gi], (double) r.c_str[gi], "
          "be[gi], r.prev_be[gi]));"),
@@ -495,7 +495,7 @@ _DS4_AMD = {"src/ds4/ds4_kernels.cu": (2258, 7625, 7996, 8424, 8448, 8645),
                                      9059, 9092, 10568, 13020, 13335, 22239, 27126, 27200, 28155, 28244, 32847)}
 KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (851, 2880, 5083, 7804, 9114, 13009),
                  "src/hy4/hy4_kernels.cuh": (613,),
-                 "src/hy4/hy4_model.cu": (762, 771, 2766, 5136, 5257, 6973, 7937, 8109, 9192, 10683, 13222, 13236, 13760, 13919, 14113, 15694, 16711, 16903, 17281),
+                 "src/hy4/hy4_model.cu": (762, 771, 2766, 5137, 5258, 6974, 7938, 8110, 9193, 10684, 13223, 13237, 13761, 13920, 14114, 15695, 16712, 16904, 17282),
                  "src/hy4/hy4_vision.cu": (427, 456, 768, 797, 811),
                  "src/ds4/ds4_iq.cu": (3, 16, 567, 585, 2327, 2351, 3158, 3170, 3242, 3387, 3416, 3647, 3777, 3786, 3851, 4346, 4389, 4517, 4725, 4729, 4744, 5039, 5149, 5207)})
 for _f in sorted(set(_DS4_PEER) | set(_DS4_AMD)):

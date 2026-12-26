@@ -4366,7 +4366,8 @@ struct Model::Impl {
                     head_rows = ru;
                     need += slice;
                 }
-            } else if (ot && N >= 2 && head_gpu == mem[0] && !mtp_counted() && df_room == 0.0 &&
+            } else if (ot && N >= 2 && head_gpu == mem[0] && !mtp_counted() && !df_room &&
+                       !(o.dfly2 && pk.num("dfly_layers") >= 1 && pk.num("dfly_own_lm_head") <= 0) &&
                        !(e && std::atoi(e) == 0) && !std::getenv("HY4_DUMP") && !std::getenv("HY4_INJECT")) {
                 // Homogeneous TP: shard output.weight rows evenly across all N members (members 1..N-1 run
                 // member_head in parallel with member 0's head_tail) for any supported weight type.
@@ -19049,8 +19050,8 @@ struct Model::Impl {
                     launched_graph = true;
                     if (m == 0) {
                         st.experts += (int64_t) (g.n_layer - g.n_dense_lead) * T * g.n_used;
-                        if (df.on && df.tp_shadow) {
-                            df.tp_snap_nr = ix_all ? 0 : T;
+                        if (df.on) {
+                            if (df.tp_shadow) df.tp_snap_nr = ix_all ? 0 : T;
                             df.snap_p0 = p0;
                             df.snap_T = T;
                         }
