@@ -17,16 +17,21 @@ __device__ __forceinline__ maya::kernels::wmma_h16 hy4_rm_frag(const uint16_t* p
 }
 #endif
 
-// Fast 128x128x64 swizzled WMMA FP16 GEMM:
+// Fast 128x128x64 swizzled WMMA FP16 GEMM (LD=72, zero VGPR spill):
 //   Y[b][t][n] = beta * Y[b][t][n] + alpha * sum_{k=0..K-1} W[b][n][k] * X[b][t][k]
+// Optional MASK_N (causal/SWA score tile skip) and MASK_K (causal/SWA value K-block skip).
 // Requires: (K & 63) == 0, (ldW & 7) == 0, (ldX & 7) == 0, 16-byte aligned W and X.
-template <bool OUT_F16 = false>
+template <bool OUT_F16 = false, bool MASK_N = false, bool MASK_K = false, bool OUT_HT = false, bool GATE_F16 = false>
 __global__ void __launch_bounds__(256)
 hy4_rdna_gemm_f16_128_kernel(const uint16_t* __restrict__ W, int ldW, long long strideW,
                              int N, int K,
                              const uint16_t* __restrict__ X, int ldX, long long strideX, int T,
                              void* __restrict__ Yv, int ldY, long long strideY,
-                             float alpha, float beta) {
+                             float alpha, float beta,
+                             int H_attn = 0, int k0_attn = 0, int nkr_attn = 0,
+                             const int* __restrict__ pos_attn = nullptr, int win_attn = 0,
+                             int out_T_tot = 0, int out_t0 = 0,
+                             const uint16_t* __restrict__ G16 = nullptr, int ldG = 0, long long strideG = 0) {
 #if defined(MAYA_RDNA_WMMA)
     using namespace maya::kernels;
     constexpr int BM = 128, BN = 128, BK = 64, LD = 72;
@@ -46,54 +51,76 @@ hy4_rdna_gemm_f16_128_kernel(const uint16_t* __restrict__ W, int ldW, long long 
     const int rem = idx - gid * gsize;
     const int bx = first_x + (rem % gw), by = rem / gw;
     const int m0 = by * BM, n0 = bx * BN;
+
+    int kb_lo = 0, kb_hi = K / BK;
+    if constexpr (MASK_N || MASK_K) {
+        const int ts_max = T / H_attn - 1;
+        const int t_lo = min(ts_max, m0 / H_attn);
+        const int t_hi = min(ts_max, (min(T, m0 + BM) - 1) / H_attn);
+        const int p_min = pos_attn[t_lo], p_max = pos_attn[t_hi];
+        const int j_lo = win_attn > 0 ? max(0, p_min - win_attn + 1 - k0_attn) : 0;
+        const int j_hi = min(nkr_attn, p_max + 1 - k0_attn);
+        if constexpr (MASK_N) {
+            if (n0 >= j_hi || n0 + BN <= j_lo) return;
+        }
+        if constexpr (MASK_K) {
+            kb_lo = j_lo >> 6;
+            kb_hi = min(K / BK, (j_hi + 63) >> 6);
+        }
+    }
+
     const int r = tid >> 1, c = (tid & 1) * 32;
     const bool mok = m0 + r < T, nok = n0 + r < N;
     const uint4* xsrc = (const uint4*) (Xb + (size_t) (m0 + (mok ? r : 0)) * (size_t) ldX + c);
     const uint4* wsrc = (const uint4*) (Wb + (size_t) (n0 + (nok ? r : 0)) * (size_t) ldW + c);
 
-    uint4 xv[4], wv[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        xv[i] = mok ? xsrc[i] : make_uint4(0u, 0u, 0u, 0u);
-        wv[i] = nok ? wsrc[i] : make_uint4(0u, 0u, 0u, 0u);
-    }
     wmma_f8 acc[2][4];
 #pragma unroll
     for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
         for (int ni = 0; ni < 4; ++ni) acc[mi][ni] = wmma_f8{};
-    const int nk = K / BK;
-    for (int kb = 0; kb < nk; ++kb) {
-        lds_sync();
+
+    if (kb_lo < kb_hi) {
+        uint4 xv[4], wv[4];
+        const int o0 = kb_lo * 8;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            *(uint4*) (Xs + r * LD + c + 8 * i) = xv[i];
-            *(uint4*) (Ws + r * LD + c + 8 * i) = wv[i];
+            xv[i] = mok ? xsrc[o0 + i] : make_uint4(0u, 0u, 0u, 0u);
+            wv[i] = nok ? wsrc[o0 + i] : make_uint4(0u, 0u, 0u, 0u);
         }
-        lds_sync();
-        if (kb + 1 < nk) {
-            const int o = (kb + 1) * 8;
+        for (int kb = kb_lo; kb < kb_hi; ++kb) {
+            lds_sync();
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                xv[i] = mok ? xsrc[o + i] : make_uint4(0u, 0u, 0u, 0u);
-                wv[i] = nok ? wsrc[o + i] : make_uint4(0u, 0u, 0u, 0u);
+                *(uint4*) (Xs + r * LD + c + 8 * i) = xv[i];
+                *(uint4*) (Ws + r * LD + c + 8 * i) = wv[i];
             }
-        }
+            lds_sync();
+            if (kb + 1 < kb_hi) {
+                const int o = (kb + 1) * 8;
 #pragma unroll
-        for (int kk = 0; kk < 4; ++kk) {
-            const wmma_h16 a0 = hy4_rm_frag(Xs + (32 * wm + (lane & 15)) * LD + kk * 16);
-            const wmma_h16 a1 = hy4_rm_frag(Xs + (32 * wm + 16 + (lane & 15)) * LD + kk * 16);
+                for (int i = 0; i < 4; ++i) {
+                    xv[i] = mok ? xsrc[o + i] : make_uint4(0u, 0u, 0u, 0u);
+                    wv[i] = nok ? wsrc[o + i] : make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
 #pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                const wmma_h16 b = hy4_rm_frag(Ws + (64 * wn + 16 * ni + (lane & 15)) * LD + kk * 16);
-                acc[0][ni] = wmma_f16(a0, b, acc[0][ni]);
-                acc[1][ni] = wmma_f16(a1, b, acc[1][ni]);
+            for (int kk = 0; kk < 4; ++kk) {
+                const wmma_h16 a0 = hy4_rm_frag(Xs + (32 * wm + (lane & 15)) * LD + kk * 16);
+                const wmma_h16 a1 = hy4_rm_frag(Xs + (32 * wm + 16 + (lane & 15)) * LD + kk * 16);
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const wmma_h16 b = hy4_rm_frag(Ws + (64 * wn + 16 * ni + (lane & 15)) * LD + kk * 16);
+                    acc[0][ni] = wmma_f16(a0, b, acc[0][ni]);
+                    acc[1][ni] = wmma_f16(a1, b, acc[1][ni]);
+                }
             }
         }
     }
     const int hi = lane >> 4;
     if constexpr (OUT_F16) {
         uint16_t* Yb = (uint16_t*) Yv + (size_t) batch * (size_t) strideY;
+        const uint16_t* Gb = GATE_F16 ? (G16 + (size_t) batch * (size_t) strideG) : nullptr;
 #pragma unroll
         for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
@@ -104,10 +131,23 @@ hy4_rdna_gemm_f16_128_kernel(const uint16_t* __restrict__ W, int ldW, long long 
                 for (int i = 0; i < 8; ++i) {
                     const int row = m0 + 32 * wm + 16 * mi + wmma_row(i, hi);
                     if (row < T) {
-                        uint16_t* dst = Yb + (size_t) row * (size_t) ldY + col;
+                        uint16_t* dst;
+                        if constexpr (OUT_HT) {
+                            const int tok_rel = row / H_attn;
+                            const int head = row - tok_rel * H_attn;
+                            dst = Yb + ((size_t) head * (size_t) out_T_tot + (size_t) (out_t0 + tok_rel)) * (size_t) ldY + col;
+                        } else {
+                            dst = Yb + (size_t) row * (size_t) ldY + col;
+                        }
                         const float val = alpha * acc[mi][ni][i];
-                        const float out_v = beta != 0.0f ? fmaf(beta, __half2float(__ushort_as_half(*dst)), val) : val;
-                        *dst = __half_as_ushort(__float2half_rn(out_v));
+                        if constexpr (GATE_F16) {
+                            const float q16 = __half2float(__float2half_rn(val));
+                            const float gv = __half2float(__ushort_as_half(Gb[(size_t) row * (size_t) ldG + col]));
+                            *dst = __half_as_ushort(__float2half_rn(q16 / (1.0f + expf(-gv))));
+                        } else {
+                            const float out_v = beta != 0.0f ? fmaf(beta, __half2float(__ushort_as_half(*dst)), val) : val;
+                            *dst = __half_as_ushort(__float2half_rn(out_v));
+                        }
                     }
                 }
             }
@@ -133,8 +173,34 @@ hy4_rdna_gemm_f16_128_kernel(const uint16_t* __restrict__ W, int ldW, long long 
 #else
     (void) W; (void) ldW; (void) strideW; (void) N; (void) K; (void) X; (void) ldX; (void) strideX;
     (void) T; (void) Yv; (void) ldY; (void) strideY; (void) alpha; (void) beta;
+    (void) H_attn; (void) k0_attn; (void) nkr_attn; (void) pos_attn; (void) win_attn;
+    (void) out_T_tot; (void) out_t0; (void) G16; (void) ldG; (void) strideG;
     __trap();
 #endif
+}
+
+// Fast 32x32 LDS-tiled transpose K[0..nkr-1][0..KL-1] -> VT[0..KL-1][0..nk_pad-1] (zero-pads j >= nkr).
+__global__ void __launch_bounds__(256)
+hy4_transpose_k_to_v_f16_kernel(const uint16_t* __restrict__ K, int ldK, int nkr, int nk_pad, int KL,
+                                uint16_t* __restrict__ VT, int ldVT) {
+    __shared__ uint16_t tile[32][33];
+    const int d0 = (int) blockIdx.x * 32;
+    const int j0 = (int) blockIdx.y * 32;
+    const int tx = (int) threadIdx.x & 31;
+    const int ty = (int) threadIdx.x >> 5;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int jr = j0 + ty + p * 8;
+        const int dc = d0 + tx;
+        tile[ty + p * 8][tx] = (jr < nkr && dc < KL) ? K[(size_t) jr * (size_t) ldK + dc] : (uint16_t) 0;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int dr = d0 + ty + p * 8;
+        const int jc = j0 + tx;
+        if (dr < KL && jc < nk_pad) VT[(size_t) dr * (size_t) ldVT + jc] = tile[tx][ty + p * 8];
+    }
 }
 
 // General 64x64x32 WMMA FP16 GEMM (any N, T, K, strides, alpha, beta; batched via blockIdx.z).
@@ -968,8 +1034,8 @@ bool rdna_gemm_f16_tn(const uint16_t* W, int ldW, int N, int K,
             (batch == 1 || ((strideW & 7) == 0 && (strideX & 7) == 0)) &&
             (((uintptr_t) W & 15u) == 0) && (((uintptr_t) X & 15u) == 0)) {
             const dim3 g((unsigned) ((N + 127) / 128), (unsigned) ((T + 127) / 128), (unsigned) batch);
-            hy4_rdna_gemm_f16_128_kernel<false><<<g, 256, 0, s>>>(W, ldW, strideW, N, K, X, ldX, strideX, T, Y, ldY,
-                                                                  strideY, alpha, beta);
+            hy4_rdna_gemm_f16_128_kernel<false, false, false><<<g, 256, 0, s>>>(
+                W, ldW, strideW, N, K, X, ldX, strideX, T, Y, ldY, strideY, alpha, beta);
             check("hy4_rdna_gemm_f16_128");
             return true;
         }
@@ -998,8 +1064,8 @@ bool rdna_gemm_f16_tn_out16(const uint16_t* W, int ldW, int N, int K,
             (batch == 1 || ((strideW & 7) == 0 && (strideX & 7) == 0)) &&
             (((uintptr_t) W & 15u) == 0) && (((uintptr_t) X & 15u) == 0)) {
             const dim3 g((unsigned) ((N + 127) / 128), (unsigned) ((T + 127) / 128), (unsigned) batch);
-            hy4_rdna_gemm_f16_128_kernel<true><<<g, 256, 0, s>>>(W, ldW, strideW, N, K, X, ldX, strideX, T, Y, ldY,
-                                                                 strideY, alpha, beta);
+            hy4_rdna_gemm_f16_128_kernel<true, false, false><<<g, 256, 0, s>>>(
+                W, ldW, strideW, N, K, X, ldX, strideX, T, Y, ldY, strideY, alpha, beta);
             check("hy4_rdna_gemm_f16_128_out16");
             return true;
         }
@@ -1007,6 +1073,77 @@ bool rdna_gemm_f16_tn_out16(const uint16_t* W, int ldW, int N, int K,
         hy4_rdna_gemm_f16_64_kernel<true><<<g, 128, 0, s>>>(W, ldW, strideW, N, K, X, ldX, strideX, T, Y, ldY, strideY,
                                                             alpha, beta);
         check("hy4_rdna_gemm_f16_64_out16");
+        return true;
+    }
+#endif
+    return false;
+}
+
+bool rdna_gemm_f16_tn_out16_gate(const uint16_t* W, int ldW, int N, int K,
+                                 const uint16_t* X, int ldX, int T,
+                                 uint16_t* Y, int ldY, float alpha, cudaStream_t s,
+                                 int batch, long long strideW, long long strideX, long long strideY,
+                                 const uint16_t* G16, int ldG, long long strideG) {
+    if (N <= 0 || T <= 0 || K <= 0 || batch <= 0) return true;
+#if defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
+    if (rdna_wmma_gpu() && T >= 128 && N >= 128 && (K & 63) == 0 && (ldW & 7) == 0 && (ldX & 7) == 0 &&
+        (batch == 1 || ((strideW & 7) == 0 && (strideX & 7) == 0)) &&
+        (((uintptr_t) W & 15u) == 0) && (((uintptr_t) X & 15u) == 0)) {
+        const dim3 g((unsigned) ((N + 127) / 128), (unsigned) ((T + 127) / 128), (unsigned) batch);
+        hy4_rdna_gemm_f16_128_kernel<true, false, false, false, true><<<g, 256, 0, s>>>(
+            W, ldW, strideW, N, K, X, ldX, strideX, T, Y, ldY, strideY, alpha, 0.0f, 0, 0, 0, nullptr, 0, 0, 0,
+            G16, ldG, strideG);
+        check("hy4_rdna_gemm_f16_128_out16_gate");
+        return true;
+    }
+#endif
+    return false;
+}
+
+bool rdna_gemm_f16_tn_scores(const uint16_t* W, int ldW, int N, int K, const uint16_t* X, int ldX, int T,
+                             uint16_t* Y, int ldY, float alpha, int H, int k0, int nkr, const int* pos, int window,
+                             cudaStream_t s) {
+    if (N <= 0 || T <= 0 || K <= 0 || H <= 0) return false;
+#if defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
+    if (rdna_wmma_gpu() && T >= 128 && N >= 128 && (K & 63) == 0 && (ldW & 7) == 0 && (ldX & 7) == 0 &&
+        (((uintptr_t) W & 15u) == 0) && (((uintptr_t) X & 15u) == 0)) {
+        const dim3 g((unsigned) ((N + 127) / 128), (unsigned) ((T + 127) / 128), 1u);
+        hy4_rdna_gemm_f16_128_kernel<true, true, false><<<g, 256, 0, s>>>(
+            W, ldW, 0, N, K, X, ldX, 0, T, Y, ldY, 0, alpha, 0.0f, H, k0, nkr, pos, window);
+        check("hy4_rdna_gemm_f16_128_scores");
+        return true;
+    }
+#endif
+    return false;
+}
+
+void rdna_transpose_k_to_v_f16(const uint16_t* K, int ldK, int nkr, int nk_pad, int KL, uint16_t* VT, int ldVT,
+                               cudaStream_t s) {
+    if (nkr <= 0 || nk_pad <= 0 || KL <= 0) return;
+    const dim3 g((unsigned) ((KL + 31) / 32), (unsigned) ((nk_pad + 31) / 32));
+    hy4_transpose_k_to_v_f16_kernel<<<g, 256, 0, s>>>(K, ldK, nkr, nk_pad, KL, VT, ldVT);
+    check("hy4_transpose_k_to_v_f16");
+}
+
+bool rdna_gemm_f16_tn_values(const uint16_t* VT, int ldVT, int N, int K, const uint16_t* P, int ldP, int T,
+                             void* Y, int ldY, bool out_f16, int H, int k0, int nkr, const int* pos, int window,
+                             cudaStream_t s, int out_T_tot, int out_t0) {
+    if (N <= 0 || T <= 0 || K <= 0 || H <= 0) return false;
+#if defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
+    if (rdna_wmma_gpu() && T >= 128 && N >= 128 && (K & 63) == 0 && (ldVT & 7) == 0 && (ldP & 7) == 0 &&
+        (((uintptr_t) VT & 15u) == 0) && (((uintptr_t) P & 15u) == 0)) {
+        const dim3 g((unsigned) ((N + 127) / 128), (unsigned) ((T + 127) / 128), 1u);
+        if (out_f16 && out_T_tot > 0) {
+            hy4_rdna_gemm_f16_128_kernel<true, false, true, true, false><<<g, 256, 0, s>>>(
+                VT, ldVT, 0, N, K, P, ldP, 0, T, Y, ldY, 0, 1.0f, 0.0f, H, k0, nkr, pos, window, out_T_tot, out_t0);
+        } else if (out_f16) {
+            hy4_rdna_gemm_f16_128_kernel<true, false, true, false, false><<<g, 256, 0, s>>>(
+                VT, ldVT, 0, N, K, P, ldP, 0, T, Y, ldY, 0, 1.0f, 0.0f, H, k0, nkr, pos, window);
+        } else {
+            hy4_rdna_gemm_f16_128_kernel<false, false, true, false, false><<<g, 256, 0, s>>>(
+                VT, ldVT, 0, N, K, P, ldP, 0, T, Y, ldY, 0, 1.0f, 0.0f, H, k0, nkr, pos, window);
+        }
+        check("hy4_rdna_gemm_f16_128_values");
         return true;
     }
 #endif
