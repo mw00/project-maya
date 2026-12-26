@@ -6466,6 +6466,243 @@ __global__ void __launch_bounds__(kThreads) ar_rs16_post_kernel(float* x, int n4
         }
 }
 
+
+#if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
+static constexpr unsigned kPeerSentinel = 0x7FC0BEEFu;
+static constexpr unsigned kPeerNaNEscape = 0x7FC00000u;
+
+__global__ void peer_fill_u32_kernel(unsigned* dst, size_t n, unsigned val) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        dst[i] = val;
+}
+
+__device__ __forceinline__ void st_peer_v4_u32(uint4* p, uint4 v) {
+#if !defined(MAYA_USE_HIP)
+    asm volatile("st.volatile.global.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+#else
+    *(volatile uint4*) p = v;
+#endif
+}
+
+__device__ __forceinline__ uint4 ld_peer_cv_v4_u32(const uint4* p) {
+#if !defined(MAYA_USE_HIP)
+    uint4 v;
+    asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
+    return v;
+#else
+    return *(const volatile uint4*) p;
+#endif
+}
+
+// Zero-barrier 1-stage sentinel-push P2P all-reduce (100% bit-exact FP32), with optional fused hc_post4.
+template <bool kPost>
+__global__ void __launch_bounds__(kThreads) ar_peer_sentinel_kernel(float* x, int n4, PeerAr a, int mi, unsigned seq,
+                                                                    HcPost hp) {
+    if ((*reinterpret_cast<const volatile unsigned*>(a.error) & 1u) != 0u) return;
+    const int slot = int(seq & 1u);
+    uint4* peer = reinterpret_cast<uint4*>(a.peer_recv + (size_t) slot * a.stride);
+    uint4* recv = reinterpret_cast<uint4*>(a.recv + (size_t) slot * a.stride);
+    float4* x4 = reinterpret_cast<float4*>(x);
+    const uint4 kEmpty = make_uint4(kPeerSentinel, kPeerSentinel, kPeerSentinel, kPeerSentinel);
+
+    for (int q = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x; q < n4;
+         q += (int) gridDim.x * (int) blockDim.x) {
+        const float4 local = x4[q];
+        uint4 tx;
+        tx.x = __float_as_uint(local.x);
+        tx.y = __float_as_uint(local.y);
+        tx.z = __float_as_uint(local.z);
+        tx.w = __float_as_uint(local.w);
+        if (__builtin_expect(tx.x == kPeerSentinel || tx.y == kPeerSentinel ||
+                             tx.z == kPeerSentinel || tx.w == kPeerSentinel, 0)) {
+            if (tx.x == kPeerSentinel) tx.x = kPeerNaNEscape;
+            if (tx.y == kPeerSentinel) tx.y = kPeerNaNEscape;
+            if (tx.z == kPeerSentinel) tx.z = kPeerNaNEscape;
+            if (tx.w == kPeerSentinel) tx.w = kPeerNaNEscape;
+        }
+        st_peer_v4_u32(peer + q, tx);
+
+        float4 r0, r1, r2, r3;
+        int t_post = 0, e0_post = 0;
+        if constexpr (kPost) {
+            t_post = (4 * q) / hp.dim;
+            e0_post = 4 * q - t_post * hp.dim;
+            if (hp.hc == 4) {
+                const float* rr = hp.res + (size_t) t_post * 4 * hp.dim + e0_post;
+                r0 = *(const float4*) (rr + (size_t) 0 * hp.dim);
+                r1 = *(const float4*) (rr + (size_t) 1 * hp.dim);
+                r2 = *(const float4*) (rr + (size_t) 2 * hp.dim);
+                r3 = *(const float4*) (rr + (size_t) 3 * hp.dim);
+            }
+        }
+
+        uint4 rx;
+        uint64_t begin = 0;
+        while (true) {
+            rx = ld_peer_cv_v4_u32(recv + q);
+            if (rx.x != kPeerSentinel && rx.y != kPeerSentinel &&
+                rx.z != kPeerSentinel && rx.w != kPeerSentinel) break;
+            if (begin == 0) {
+                begin = uint64_t(wall_clock64());
+            } else {
+                const uint64_t elapsed = uint64_t(wall_clock64()) - begin;
+                if (elapsed >= a.timeout_ticks) {
+                    if ((atomicOr(a.error, 1u) & 1u) == 0u && a.failure != nullptr) {
+                        a.failure->sequence = seq;
+                        a.failure->observed = rx.x;
+                        a.failure->block = blockIdx.x;
+                        a.failure->n4 = unsigned(n4);
+                        a.failure->rank = unsigned(mi);
+                        a.failure->elapsed_ticks = elapsed;
+                        a.failure->timeout_ticks = a.timeout_ticks;
+                        a.failure->captured = 1;
+                    }
+                    return;
+                }
+            }
+        }
+        st_peer_v4_u32(recv + q, kEmpty);
+
+        const float4 remote = make_float4(__uint_as_float(rx.x), __uint_as_float(rx.y),
+                                          __uint_as_float(rx.z), __uint_as_float(rx.w));
+        const float4 left = mi == 0 ? local : remote;
+        const float4 right = mi == 0 ? remote : local;
+        const float4 v = make_float4(__fadd_rn(left.x, right.x), __fadd_rn(left.y, right.y),
+                                     __fadd_rn(left.z, right.z), __fadd_rn(left.w, right.w));
+        x4[q] = v;
+
+        if constexpr (kPost) {
+            if (hp.hc == 4) {
+                float* oo = hp.out + (size_t) t_post * 4 * hp.dim + e0_post;
+                const float* pp = hp.post + (size_t) t_post * 8;
+                const float* cc = hp.comb + (size_t) t_post * 64;
+#pragma unroll
+                for (int kk = 0; kk < 4; ++kk) {
+                    const float pk = pp[kk];
+                    float4 acc = make_float4(__fmul_rn(pk, v.x), __fmul_rn(pk, v.y),
+                                             __fmul_rn(pk, v.z), __fmul_rn(pk, v.w));
+                    const float c0 = cc[0 * 4 + kk], c1 = cc[1 * 4 + kk], c2 = cc[2 * 4 + kk], c3 = cc[3 * 4 + kk];
+                    acc.x = __fmaf_rn(c3, r3.x, __fmaf_rn(c2, r2.x, __fmaf_rn(c1, r1.x, __fmaf_rn(c0, r0.x, acc.x))));
+                    acc.y = __fmaf_rn(c3, r3.y, __fmaf_rn(c2, r2.y, __fmaf_rn(c1, r1.y, __fmaf_rn(c0, r0.y, acc.y))));
+                    acc.z = __fmaf_rn(c3, r3.z, __fmaf_rn(c2, r2.z, __fmaf_rn(c1, r1.z, __fmaf_rn(c0, r0.z, acc.z))));
+                    acc.w = __fmaf_rn(c3, r3.w, __fmaf_rn(c2, r2.w, __fmaf_rn(c1, r1.w, __fmaf_rn(c0, r0.w, acc.w))));
+                    *(float4*) (oo + (size_t) kk * hp.dim) = acc;
+                }
+            } else {
+                hc_post4(v, t_post, e0_post, hp);
+            }
+        }
+    }
+}
+
+// Single-launch pipelined P2P chunk all-reduce over a 2-slot VRAM ring.
+template <bool F16>
+__global__ void __launch_bounds__(kThreads) ar_peer_pipe_kernel(float* x, int n4, PeerAr a, int mi, unsigned seq) {
+    __shared__ int alive;
+    if (threadIdx.x == 0) alive = (*reinterpret_cast<const volatile unsigned*>(a.error) & 1u) == 0u;
+    __syncthreads();
+    if (!alive) return;
+
+    float4* x4 = reinterpret_cast<float4*>(x);
+    const int nblocks = (int) gridDim.x;
+    const int b = (int) blockIdx.x;
+    const int per = (n4 + nblocks - 1) / nblocks;
+    const int lo = min(n4, b * per), hi = min(n4, lo + per);
+    const int slot_f4_per_blk = (int) ((a.stride / 4) / (size_t) kPeerArBlocks);
+    const int piece = F16 ? slot_f4_per_blk * 2 : slot_f4_per_blk;
+    if (piece <= 0) return;
+    const int np = (hi - lo + piece - 1) / piece;
+    if (np <= 0) return;
+
+    const size_t fi = (size_t) b * kPeerArFlagStride;
+    volatile unsigned* my_ready = a.flags + fi;
+    volatile unsigned* my_ack = a.flags + fi + 1;
+    volatile unsigned* peer_ready = a.peer_flags + fi;
+    volatile unsigned* peer_ack = a.peer_flags + fi + 1;
+    const unsigned base = seq << 12;
+
+    auto wait_ge = [&](volatile unsigned* ptr, unsigned want) -> bool {
+        const uint64_t begin = uint64_t(wall_clock64());
+        unsigned obs;
+        while (int((obs = *ptr) - want) < 0) {
+            const uint64_t elapsed = uint64_t(wall_clock64()) - begin;
+            if (elapsed >= a.timeout_ticks) {
+                if ((atomicOr(a.error, 1u) & 1u) == 0u && a.failure != nullptr) {
+                    a.failure->sequence = seq;
+                    a.failure->observed = obs;
+                    a.failure->block = blockIdx.x;
+                    a.failure->n4 = unsigned(n4);
+                    a.failure->rank = unsigned(mi);
+                    a.failure->elapsed_ticks = elapsed;
+                    a.failure->timeout_ticks = a.timeout_ticks;
+                    a.failure->captured = 1;
+                }
+                return false;
+            }
+        }
+        return true;
+    };
+
+    for (int k = 0; k <= np; ++k) {
+        if (k < np) {
+            const int s = k & 1;
+            if (k >= 2) {
+                if (threadIdx.x == 0) alive = wait_ge(my_ack, base + (unsigned) (k - 1)) ? 1 : 0;
+                __syncthreads();
+                if (!alive) return;
+            }
+            const int q0 = lo + k * piece;
+            const int q1 = min(hi, q0 + piece);
+            if constexpr (F16) {
+                uint2* dst = reinterpret_cast<uint2*>(a.peer_recv + (size_t) s * a.stride) + (size_t) b * piece;
+                for (int i = (int) threadIdx.x; q0 + i < q1; i += (int) blockDim.x)
+                    dst[i] = to_h4(sat4(x4[q0 + i]));
+            } else {
+                float4* dst = reinterpret_cast<float4*>(a.peer_recv + (size_t) s * a.stride) + (size_t) b * piece;
+                for (int i = (int) threadIdx.x; q0 + i < q1; i += (int) blockDim.x)
+                    dst[i] = x4[q0 + i];
+            }
+            __threadfence_system();
+            __syncthreads();
+            if (threadIdx.x == 0) *peer_ready = base + (unsigned) (k + 1);
+        }
+        if (k > 0) {
+            const int ps = (k - 1) & 1;
+            if (threadIdx.x == 0) alive = wait_ge(my_ready, base + (unsigned) k) ? 1 : 0;
+            __syncthreads();
+            if (!alive) return;
+            const int q0 = lo + (k - 1) * piece;
+            const int q1 = min(hi, q0 + piece);
+            if constexpr (F16) {
+                const uint2* src = reinterpret_cast<const uint2*>(a.recv + (size_t) ps * a.stride) + (size_t) b * piece;
+                for (int i = (int) threadIdx.x; q0 + i < q1; i += (int) blockDim.x) {
+                    const float4 loc = from_h4(to_h4(sat4(x4[q0 + i])));
+                    const float4 rem = from_h4(ld_fresh_v(src + i));
+                    const float4 p = mi == 0 ? loc : rem, r = mi == 0 ? rem : loc;
+                    x4[q0 + i] = make_float4(__fadd_rn(p.x, r.x), __fadd_rn(p.y, r.y),
+                                             __fadd_rn(p.z, r.z), __fadd_rn(p.w, r.w));
+                }
+            } else {
+                const float4* src = reinterpret_cast<const float4*>(a.recv + (size_t) ps * a.stride) + (size_t) b * piece;
+                for (int i = (int) threadIdx.x; q0 + i < q1; i += (int) blockDim.x) {
+                    const float4 loc = x4[q0 + i];
+                    const float4 rem = ld_fresh(src + i);
+                    const float4 p = mi == 0 ? loc : rem, r = mi == 0 ? rem : loc;
+                    x4[q0 + i] = make_float4(__fadd_rn(p.x, r.x), __fadd_rn(p.y, r.y),
+                                             __fadd_rn(p.z, r.z), __fadd_rn(p.w, r.w));
+                }
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) *peer_ack = base + (unsigned) k;
+        }
+    }
+    if (threadIdx.x == 0) alive = wait_ge(my_ack, base + (unsigned) np) ? 1 : 0;
+    __syncthreads();
+}
+#endif
+
 template <bool F16, bool kPost = false>
 __global__ void __launch_bounds__(kThreads) ar2_kernel(float* x, int n4, float* rows, size_t stride, unsigned* pflags,
                                                       int mi, int slot, int slots, unsigned seq,
@@ -9118,6 +9355,34 @@ bool allreduce_peer(float* x, int n, const PeerAr& a, int mi, unsigned seq, cuda
     ar_peer_kernel<<<blocks, kThreads, 0, s>>>(x, n / 4, a, mi, seq);
     return cudaPeekAtLastError() == cudaSuccess;
 }
+bool peer_ar_init_sentinel(float* recv, size_t n_floats, cudaStream_t s) {
+    if (!recv || n_floats == 0) return false;
+    const int blocks = (int) std::min<size_t>(1024, (n_floats + 255) / 256);
+    peer_fill_u32_kernel<<<blocks, 256, 0, s>>>(reinterpret_cast<unsigned*>(recv), n_floats, kPeerSentinel);
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+bool allreduce_peer_sentinel(float* x, int n, const PeerAr& a, int mi, unsigned seq, cudaStream_t s, const HcPost* hp) {
+    if (!x || (reinterpret_cast<uintptr_t>(x) & 15u) || n <= 0 || n % 4 || mi < 0 || mi > 1 || !a.recv || !a.peer_recv ||
+        (reinterpret_cast<uintptr_t>(a.recv) & 15u) || (reinterpret_cast<uintptr_t>(a.peer_recv) & 15u) ||
+        !a.error || !a.timeout_ticks || a.stride < size_t(n) || a.stride % 4) return false;
+    const int blocks = std::max(1, std::min(kPeerArBlocks, cdiv(n / 4, kThreads)));
+    if (hp != nullptr && hp->res != nullptr && hp->out != nullptr && hp->dim > 0 && (hp->dim % 4) == 0) {
+        ar_peer_sentinel_kernel<true><<<blocks, kThreads, 0, s>>>(x, n / 4, a, mi, seq, *hp);
+    } else {
+        HcPost empty{};
+        ar_peer_sentinel_kernel<false><<<blocks, kThreads, 0, s>>>(x, n / 4, a, mi, seq, empty);
+    }
+    return cudaPeekAtLastError() == cudaSuccess;
+}
+bool allreduce_peer_pipe(float* x, int n, const PeerAr& a, int mi, unsigned seq, bool f16_wire, cudaStream_t s) {
+    if (!x || (reinterpret_cast<uintptr_t>(x) & 15u) || n <= 0 || n % 4 || mi < 0 || mi > 1 || !a.recv || !a.peer_recv ||
+        (reinterpret_cast<uintptr_t>(a.recv) & 15u) || (reinterpret_cast<uintptr_t>(a.peer_recv) & 15u) || !a.flags ||
+        !a.peer_flags || !a.error || !a.timeout_ticks || a.stride < (size_t) kPeerArBlocks * 4 || a.stride % 4) return false;
+    const int blocks = std::max(1, std::min(kPeerArBlocks, cdiv(n / 4, kThreads)));
+    if (f16_wire) ar_peer_pipe_kernel<true><<<blocks, kThreads, 0, s>>>(x, n / 4, a, mi, seq);
+    else ar_peer_pipe_kernel<false><<<blocks, kThreads, 0, s>>>(x, n / 4, a, mi, seq);
+    return cudaPeekAtLastError() == cudaSuccess;
+}
 // CUDA loads a kernel on a device at its first launch there (lazy loading, the default since CUDA 12.2), and with
 // peer access on that load can wait for the device's or its peer's running work. The transports' kernels spin for
 // their partner, so a first launch beside a spinning partner never returns: calibrate_peer submits both ranks from
@@ -9126,6 +9391,10 @@ void peer_ar_preload() {
 #if !defined(MAYA_USE_HIP)
     cudaFuncAttributes fa{};
     (void) cudaFuncGetAttributes(&fa, ar_peer_kernel);
+    (void) cudaFuncGetAttributes(&fa, ar_peer_sentinel_kernel<false>);
+    (void) cudaFuncGetAttributes(&fa, ar_peer_sentinel_kernel<true>);
+    (void) cudaFuncGetAttributes(&fa, ar_peer_pipe_kernel<false>);
+    (void) cudaFuncGetAttributes(&fa, ar_peer_pipe_kernel<true>);
     (void) cudaFuncGetAttributes(&fa, ar_sum_kernel);
     (void) cudaFuncGetAttributes(&fa, xfer_put_kernel);
     (void) cudaFuncGetAttributes(&fa, xfer_get_kernel);

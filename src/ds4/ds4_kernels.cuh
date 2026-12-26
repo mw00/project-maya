@@ -745,6 +745,15 @@ struct PeerAr {
     uint64_t timeout_ticks = 0; // HIP wall_clock64 ticks, calibrated with hipDeviceAttributeWallClockRate.
 };
 bool allreduce_peer(float* x, int n, const PeerAr& a, int mi, unsigned seq, cudaStream_t s);
+/// DS4_PEER_AR_SENTINEL=1 (MAYA_DS4_PEER_AR_SENTINEL=1): zero-barrier 1-stage quiet-NaN sentinel-push exact FP32 decode P2P AR,
+/// with optional fused hc_post4 (overlapping local residual HBM reads with PCIe P2P flight).
+bool allreduce_peer_sentinel(float* x, int n, const PeerAr& a, int mi, unsigned seq, cudaStream_t s,
+                             const HcPost* hp = nullptr);
+/// Initialize both slots of a PeerAr receive buffer to the quiet-NaN sentinel pattern.
+bool peer_ar_init_sentinel(float* recv, size_t n_floats, cudaStream_t s);
+/// DS4_PEER_AR_PIPE=1/2 (MAYA_DS4_PEER_AR_PIPE=1/2): single-launch pipelined P2P chunk all-reduce through a 2-slot piece ring.
+/// f16_wire=false: bit-exact FP32; f16_wire=true: saturating FP16 on wire, FP32 sum in member order.
+bool allreduce_peer_pipe(float* x, int n, const PeerAr& a, int mi, unsigned seq, bool f16_wire, cudaStream_t s);
 /// load the transports' kernels on the current device before any of them spins (CUDA lazy loading; HIP: no-op)
 void peer_ar_preload();
 enum class PeerTransport { host, ar2, peer };
