@@ -21100,7 +21100,7 @@ __global__ void pack_rhelper_req_graph_kernel(const int32_t * __restrict__ rids,
     }
 }
 
-#if !defined(_WIN32)
+#if !defined(MAYA_USE_SYCL)
 __global__ void rh_signal_done_u64_kernel(volatile uint64_t * __restrict__ done_seq, uint64_t seq,
                                           const uint32_t * __restrict__ bad_id_flag,
                                           volatile uint32_t * __restrict__ dead_flag) {
@@ -26120,7 +26120,7 @@ class cuda_backend final : public backend {
                 }
             }
 
-#if !defined(MAYA_USE_SYCL)
+#if 1  // (rhelper lead handshake compiled for SYCL too: remote helper over shared memory works there)
             // Cross-vendor CUDA/HIP POSIX SHM remote helper handshake (before RAM/SSD planning so Lead
             // avoids duplicating Helper-owned experts into host RAM).
             std::vector<uint32_t> layer_rh_cnt(n_layer_, 0);
@@ -49100,9 +49100,9 @@ int cuda_kv_convert_self_test(int device_id, std::ostream & out) {
 }
 
 int run_cuda_rhelper_serve(const model & m, const cuda_backend_options & opt, const std::string & shm_name) {
-#if defined(MAYA_USE_SYCL) || defined(_WIN32)
+#if defined(MAYA_USE_SYCL)
     (void) m; (void) opt; (void) shm_name;
-    throw error("rhelper-serve: cross-vendor remote helper is supported on Linux CUDA and HIP builds only");
+    throw error("rhelper-serve: cross-vendor remote helper is supported on CUDA and HIP builds only");
 #else
     const hparams & hp = m.hp;
     const uint32_t n_layer = hp.n_layer;
