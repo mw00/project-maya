@@ -110,6 +110,28 @@ class Api(Served):
         self.assertTrue(lines[-1]["done"])
         self.assertIn("hello", "".join(x["message"]["content"] for x in lines[:-1]))
         self.assertTrue(h["Content-Type"].startswith("application/x-ndjson"))
+        # HTTP/1.1 chunked framing + sequential keep-alive reuse over one socket on /api/chat
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=15)
+        try:
+            ports = []
+            for prompt in ("first", "second"):
+                body_req = json.dumps({"model": self.run_name + ":latest", "stream": True,
+                                       "messages": [{"role": "user", "content": prompt}]}).encode()
+                conn.request("POST", "/api/chat", body=body_req, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                raw = resp.read().decode()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.version, 11)
+                self.assertEqual((resp.getheader("Transfer-Encoding") or "").lower(), "chunked")
+                self.assertEqual((resp.getheader("X-Accel-Buffering") or "").lower(), "no")
+                evs = [json.loads(x) for x in raw.splitlines() if x.strip()]
+                self.assertTrue(evs[-1]["done"])
+                self.assertIn("hello", "".join(e["message"]["content"] for e in evs[:-1]))
+                ports.append(conn.sock.getsockname()[1])
+            self.assertEqual(len(set(ports)), 1, ports)
+        finally:
+            conn.close()
         s, b = self.req("POST", "/api/generate", {"model": self.run_name, "prompt": "hi", "stream": False})
         self.assertEqual((s, b["done"]), (200, True))
         self.assertIn("hello", b["response"])

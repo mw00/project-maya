@@ -49,6 +49,10 @@ public:
     Pick choose(int t_mtp, int lookup_k, int match) const;
     /// After the round: the window it used, the drafts accepted, and the round's time (verify + commit + draft).
     void observe(bool lookup, int t, int accepted, int match, double round_ms);
+    /// Record only a round's timing at its verified row count without updating lookup/MTP acceptance statistics.
+    void observe_round_ms(int t, double round_ms);
+    /// Gently fade a below-prior lookup bucket back toward its prior on skipped matches (also decays win_ for trust).
+    void fade_lookup(int match);
     /// A lookup proposal trusted enough to be verified alone, the drafter not run for the round (its draft time
     /// saved; the drafter's context still follows every verified token): its match is kTrustMatch tokens or longer,
     /// lookup windows of that match length were measured (kTrustN, decayed) with their drafts holding at kTrustQ or
@@ -85,6 +89,8 @@ public:
     void observe_cost(int rows, double ms, double committed = 0.0);
     /// After a block drafter's window: its drafts' confidences, how many were verified, how many held.
     void observe_drafts(const float* conf, int offered, int accepted);
+    /// Marginal tokens per added verify row required to beat the current step's tokens-per-ms.
+    double marginal_row_cost(int base_rows, double base_tokens) const;
     /// The measured cost of every size, by band: "ctx<8K: 1:41.8(12) 2:44.0(30) ..." (the log's line; empty: none).
     std::string cost_text() const;
 

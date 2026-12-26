@@ -304,7 +304,7 @@ void test_backend_source_invariants() {
         }
         pos = arg_start;
     }
-    check(n_online_true == 2, "expected 2 gemv_bf16_output_fused_cuda_kernel<true> launch sites",
+    check(n_online_true == 3, "expected 3 gemv_bf16_output_fused_cuda_kernel<true> launch sites (one in draft_batch)",
           "found=" + std::to_string(n_online_true));
     check(n_online_false == 2, "expected 2 gemv_bf16_output_fused_cuda_kernel<false> launch sites",
           "found=" + std::to_string(n_online_false));

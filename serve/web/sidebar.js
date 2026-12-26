@@ -287,8 +287,8 @@ function SavedLine() {
   </div>`;
 }
 
-function StatusCard() {
-  const st = status(S.view === "monitor");
+export function StatusCard() {
+  const st = status(S.view === "monitor" || (S.view === "chat" && !!S.busy && S.busy.chat === S.current));
   // the model with its files when the setup wrote the config ("MiniMax M3.1 · Maya-XS": the server's model_label)
   const name = S.health.model_label || modelName(S.health.model);
   return html`<div class="side__foot">

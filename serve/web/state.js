@@ -144,7 +144,7 @@ export const DEFAULTS = {thinking: "high", temperature: 0.6, top_p: 0.95, top_k:
 export const PENALTIES = ["repetition_penalty", "frequency_penalty", "presence_penalty"];
 // CYBER-FROST-3.8-PS (Qwen3.8's template, thinking always on): Off (the think block closed the way its Qwen base writes
 // thinking off - frontend.ChatTemplate) and its three reasoning efforts, low / medium / xhigh
-// Hy4-flash (Tencent's template): High, or Off (its no_think) - the only two it is made for
+// Hy4.1-Flash (Tencent's template): High, or Off (its no_think) - the only two it is made for
 // Inkling 2 (thinkingmachines' template: an effort level 0 .. 0.99 by name, its author's levels): Off (effort 0, the
 // answer's text opened at once - the server's), Low 0.2, Medium 0.7, High 0.9 (its template's default, "auto") and Max
 // 0.99 (its xhigh is the same 0.99; its minimal, 0.1, the server reads as off - as a client's "minimal" for every model)
@@ -175,7 +175,7 @@ export const THINK_TITLES = {
             high: "Effort high: it decides whether to think, and thinks it through",
             xhigh: "Effort extra-high: it decides whether to think, and thinks hard",
             max: "Effort max: it decides whether to think - the most thorough, and the longest"},
-  hy4: {none: "No thinking: it answers right away (Hy4's no_think)", high: "Hy4's High: thinks it through (its default)"},
+  hy4: {none: "No thinking: it answers right away (Hy4.1-Flash's no_think)", high: "Hy4.1-Flash's High: thinks it through (its default)"},
   ik2: {none: "No thinking: it answers right away (effort 0)", low: "Effort 0.2: a short think",
         medium: "Effort 0.7: a moderate think", high: "Effort 0.9 (its default): thinks it through",
         max: "Effort 0.99: the most thorough, and the longest"},

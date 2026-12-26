@@ -1348,6 +1348,41 @@ int run(int argc, char ** argv) {
                      "batched steps (MAYA_NC_PAR_DRAFT_MAX=%d)",
                      a.parallel, so.spec.c_str(), so.par_draft_max, so.par_draft_max));
         }
+        // MAYA_NC_BATCH_DRAFT=mtp (opt-in): while several conversations decode, every one drafts, the MTP head drafts
+        // for all of them in one batched draft and a round's verify windows share one batched step
+        if (const char * bd = std::getenv("MAYA_NC_BATCH_DRAFT"); bd != nullptr && *bd != 0) {
+            if (std::strcmp(bd, "mtp") == 0) {
+                so.batch_draft = true;
+                say(strf("maya-nemochonk: batched drafting on (MAYA_NC_BATCH_DRAFT=mtp): while more than %d "
+                         "conversation%s decode%s, every one drafts, the MTP head drafts for all of them in one batched "
+                         "draft, and a round's verify windows share one batched step of at most %d rows, the drafts "
+                         "taken by expected value; otherwise %s as without the setting",
+                         std::max(1, so.par_draft_max), std::max(1, so.par_draft_max) == 1 ? "" : "s",
+                         std::max(1, so.par_draft_max) == 1 ? "s" : "", std::max(2, (int) bi.verify_window),
+                         so.spec.c_str()));
+            } else if (std::strcmp(bd, "0") != 0) {
+                say(std::string("maya-nemochonk: WARNING - MAYA_NC_BATCH_DRAFT=") + bd +
+                    " is not a mode (mtp): batched drafting stays off");
+            }
+        }
+    }
+    // MAYA_NC_LOOKUP_JSON=1: the prompt lookup follows text copied into a JSON string of a tool call's arguments
+    static nc::draft_vocab lookup_vocab;
+    if (env_i64("MAYA_NC_LOOKUP_JSON", 0, 1, 0) == 1 && so.draft.lookup) {
+        std::vector<uint32_t> ty;
+        std::vector<int32_t>  types;
+        if (m->file().get_arr("tokenizer.ggml.token_type", ty)) {
+            types.assign(ty.begin(), ty.end());
+        }
+        if (vf.model == "gpt2" && lookup_vocab.from_gguf(vf.tokens, types, "[ARGS]")) {
+            so.lookup_vocab = &lookup_vocab;
+            say(strf("maya-nemochonk: lookup through JSON escaping on (MAYA_NC_LOOKUP_JSON=1): inside a tool call's "
+                     "string arguments the prompt lookup proposes the copied text's continuation escaped (arguments "
+                     "token %d)", (int) lookup_vocab.args_id));
+        } else {
+            say("maya-nemochonk: WARNING - MAYA_NC_LOOKUP_JSON=1 needs a byte-level vocabulary (tokenizer.ggml.model "
+                "gpt2) with token types and an [ARGS] token: off");
+        }
     }
     // prefill interleave (opt-in): MAYA_NC_PREFILL_INTERLEAVE=<tokens>[,<rounds>[,<pct>]]; unset: default turns
     if (const char * iv = std::getenv("MAYA_NC_PREFILL_INTERLEAVE"); a.parallel > 1 && iv && *iv) {

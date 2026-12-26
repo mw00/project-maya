@@ -26,6 +26,8 @@ import threading
 import time
 from pathlib import Path
 
+from serve import gpu_map
+
 PLAN_TIMEOUT_S = 180
 PLAN_SETTLE_S = 90   # (back on both GPUs: how long the NVIDIA card may take to free the front's memory)
 SPLIT_HOST = "127.0.0.1"   # the split's two engines always run on the same PC
@@ -323,6 +325,22 @@ def plan(exe: str, pack: str, env: dict, cwd: str | None) -> tuple[int, str]:
     return int(m.group(1)), m.group(2)
 
 
+def _helper_vram(log, start: int) -> dict | None:
+    """The DS4 helper flushes its VRAM line just before signalling ready. Read this launch's tail once."""
+    try:
+        end = os.fstat(log.fileno()).st_size
+        offset = max(start, end - 65536)
+        tail = os.pread(log.fileno(), max(0, end - offset), offset)
+    except OSError:
+        return None
+    for raw in reversed(tail.splitlines()):
+        if raw.startswith(b"VRAM "):
+            row = gpu_map.parse(raw.decode("ascii", "replace"))
+            if row and row.get("pci") and "helper" in row:
+                return row
+    return None
+
+
 def engine_class(base, wait_gpu_release):
     """The server's engine class for a two-GPU config: `base` (StrataEngine) with the second engine beside it."""
 
@@ -467,10 +485,6 @@ def engine_class(base, wait_gpu_release):
                         pass   # (a CPU that is not there: the engine runs on all, as without the setting)
             part_log = (str(Path(log).with_suffix("")) + ".helper.log") if log else os.devnull
             self.part_log = part_log
-            with open(part_log, "a", encoding="utf-8") as plog:
-                self.part = subprocess.Popen([m["exe"], "--pack", pack, "--serve", *HELPER_ARGS], cwd=cwd,
-                                             stdin=subprocess.DEVNULL, stdout=plog, stderr=subprocess.STDOUT, env=henv,
-                                             preexec_fn=helper_pre)
             lenv = run_env_clean(env or os.environ)
             for k_, v_ in lead_env.items():
                 lenv.setdefault(k_, v_)   # (the config's env wins: a switch can be turned off for a test)
@@ -478,15 +492,21 @@ def engine_class(base, wait_gpu_release):
             what = "the experts its VRAM does not hold" if m.get("experts") == "cold" else "its most-routed experts"
             print(f"[maya] two GPUs: the model on the AMD GPU, the NVIDIA card computes {what} for it"
                   f"{' on CPUs ' + ','.join(map(str, cpus)) if cpus else ''} (its log: {part_log})", flush=True)
-            ready = threading.Event()
-            threading.Thread(target=self._watch_load, args=(ready,), daemon=True).start()
-            try:
-                base.__init__(self, exe, list(args), cwd, log, lenv)
-            except RuntimeError as e:
-                why = "the NVIDIA card's engine stopped while loading" if self.part.poll() is not None else str(e)
-                raise Unavailable(f"{why} (logs: {log}, {part_log})") from None
-            finally:
-                ready.set()
+            with (open(part_log, "a+b") if log else tempfile.TemporaryFile()) as plog:
+                start = os.fstat(plog.fileno()).st_size
+                self.part = subprocess.Popen([m["exe"], "--pack", pack, "--serve", *HELPER_ARGS], cwd=cwd,
+                                             stdin=subprocess.DEVNULL, stdout=plog, env=henv, preexec_fn=helper_pre,
+                                             stderr=subprocess.STDOUT if log else subprocess.DEVNULL)
+                ready = threading.Event()
+                threading.Thread(target=self._watch_load, args=(ready,), daemon=True).start()
+                try:
+                    base.__init__(self, exe, list(args), cwd, log, lenv)
+                except RuntimeError as e:
+                    why = "the NVIDIA card's engine stopped while loading" if self.part.poll() is not None else str(e)
+                    raise Unavailable(f"{why} (logs: {log}, {part_log})") from None
+                finally:
+                    ready.set()
+                self.helper_vram = _helper_vram(plog, start)
             self.mixed_on = True
             self.helper_mode = True
             self.info["mixed_gpus"] = "helper"

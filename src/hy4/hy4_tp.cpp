@@ -248,6 +248,12 @@ bool has_f16c_avx2() {
 #endif
 }
 const bool g_f16c = has_f16c_avx2();
+const bool g_avx512 =
+#if defined(_MSC_VER) || defined(_WIN32) || defined(SYCL_LANGUAGE_VERSION)
+    false;
+#else
+    __builtin_cpu_supports("avx512f");
+#endif
 #endif
 }  // namespace
 
@@ -363,6 +369,74 @@ bool Summer::stream(float* dst, const float* parts, int n_parts, size_t stride, 
     return !stop_.load(std::memory_order_relaxed);
 }
 #if HY4_X86
+__attribute__((target("avx512f"))) void bf16_load_avx512(const uint16_t* src, float* dst, size_t m) {
+    size_t k = 0;
+    for (; k + 16 <= m; k += 16) {
+        const __m256i h = _mm256_loadu_si256((const __m256i*) (src + k));
+        const __m512i u = _mm512_slli_epi32(_mm512_cvtepu16_epi32(h), 16);
+        _mm512_storeu_ps(dst + k, _mm512_castsi512_ps(u));
+    }
+    for (; k < m; ++k) {
+        const uint32_t u = (uint32_t) src[k] << 16;
+        std::memcpy(dst + k, &u, 4);
+    }
+}
+__attribute__((target("avx512f"))) void bf16_add_avx512(const uint16_t* src, float* acc, size_t m) {
+    size_t k = 0;
+    for (; k + 16 <= m; k += 16) {
+        const __m256i h = _mm256_loadu_si256((const __m256i*) (src + k));
+        const __m512 v = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(h), 16));
+        _mm512_storeu_ps(acc + k, _mm512_add_ps(_mm512_loadu_ps(acc + k), v));
+    }
+    for (; k < m; ++k) {
+        const uint32_t u = (uint32_t) src[k] << 16;
+        float v;
+        std::memcpy(&v, &u, 4);
+        acc[k] += v;
+    }
+}
+__attribute__((target("avx512f"))) void bf16_store_avx512(const float* acc, uint16_t* dst, size_t m) {
+    const __m512i c7fff = _mm512_set1_epi32(0x7fff);
+    const __m512i c1 = _mm512_set1_epi32(1);
+    size_t k = 0;
+    for (; k + 16 <= m; k += 16) {
+        __m512i u = _mm512_castps_si512(_mm512_loadu_ps(acc + k));
+        __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), c1);
+        u = _mm512_srli_epi32(_mm512_add_epi32(_mm512_add_epi32(u, c7fff), lsb), 16);
+        _mm256_storeu_si256((__m256i*) (dst + k), _mm512_cvtepi32_epi16(u));
+    }
+    for (; k < m; ++k) {
+        uint32_t u;
+        std::memcpy(&u, acc + k, 4);
+        u += 0x7fffu + ((u >> 16) & 1u);
+        dst[k] = (uint16_t) (u >> 16);
+    }
+}
+__attribute__((target("avx512f"))) void bf16_add_store_avx512(const uint16_t* src, const float* acc, uint16_t* dst,
+                                                             size_t m) {
+    const __m512i c7fff = _mm512_set1_epi32(0x7fff);
+    const __m512i c1 = _mm512_set1_epi32(1);
+    size_t k = 0;
+    for (; k + 16 <= m; k += 16) {
+        const __m256i h = _mm256_loadu_si256((const __m256i*) (src + k));
+        const __m512 v = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(h), 16));
+        const __m512 s = _mm512_add_ps(_mm512_loadu_ps(acc + k), v);
+        __m512i u = _mm512_castps_si512(s);
+        __m512i lsb = _mm512_and_si512(_mm512_srli_epi32(u, 16), c1);
+        u = _mm512_srli_epi32(_mm512_add_epi32(_mm512_add_epi32(u, c7fff), lsb), 16);
+        _mm256_storeu_si256((__m256i*) (dst + k), _mm512_cvtepi32_epi16(u));
+    }
+    for (; k < m; ++k) {
+        const uint32_t us = (uint32_t) src[k] << 16;
+        float vs;
+        std::memcpy(&vs, &us, 4);
+        const float sum = acc[k] + vs;
+        uint32_t u;
+        std::memcpy(&u, &sum, 4);
+        u += 0x7fffu + ((u >> 16) & 1u);
+        dst[k] = (uint16_t) (u >> 16);
+    }
+}
 __attribute__((target("avx2"))) void bf16_load_avx2(const uint16_t* src, float* dst, size_t m) {
     size_t k = 0;
     for (; k + 8 <= m; k += 8) {
@@ -471,6 +545,7 @@ void Summer::run_stream_bf16(size_t a0, size_t a1) const {
         const uint16_t* pj = parts16_ + (size_t) j * stride_ + a0;
         if (step == 0) {
 #if HY4_X86
+            if (g_avx512) { bf16_load_avx512(pj, acc, m); continue; }
             if (g_f16c) { bf16_load_avx2(pj, acc, m); continue; }
 #endif
             for (size_t k = 0; k < m; ++k) {
@@ -479,6 +554,11 @@ void Summer::run_stream_bf16(size_t a0, size_t a1) const {
             }
         } else if (j < n_parts_) {
 #if HY4_X86
+            if (g_avx512) {
+                if (is_last) { bf16_add_store_avx512(pj, acc, dst, m); return; }
+                bf16_add_avx512(pj, acc, m);
+                continue;
+            }
             if (g_f16c) {
                 if (is_last) { bf16_add_store_avx2(pj, acc, dst, m); return; }
                 bf16_add_avx2(pj, acc, m);
@@ -494,6 +574,11 @@ void Summer::run_stream_bf16(size_t a0, size_t a1) const {
         } else if (a0 < n_short_) {
             const size_t ms = std::min(m, n_short_ - a0);
 #if HY4_X86
+            if (g_avx512) {
+                if (is_last && ms == m) { bf16_add_store_avx512(pj, acc, dst, m); return; }
+                bf16_add_avx512(pj, acc, ms);
+                continue;
+            }
             if (g_f16c) {
                 if (is_last && ms == m) { bf16_add_store_avx2(pj, acc, dst, m); return; }
                 bf16_add_avx2(pj, acc, ms);
@@ -509,6 +594,7 @@ void Summer::run_stream_bf16(size_t a0, size_t a1) const {
         }
     }
 #if HY4_X86
+    if (g_avx512) { bf16_store_avx512(acc, dst, m); return; }
     if (g_f16c) { bf16_store_avx2(acc, dst, m); return; }
 #endif
     for (size_t k = 0; k < m; ++k) {

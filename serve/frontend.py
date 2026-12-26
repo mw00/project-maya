@@ -92,7 +92,7 @@ class ChatTemplate:
         # gets the nearest level it knows.  Every other model renders exactly as before.
         self.glm_dsa = bool(glm_dsa)
         self.dialect = effort_dialect(self.source)
-        # Hy4-flash (Tencent's own template, the GGUF's): every tag carries the template's suffix (HYTK, ':6124c78e' -
+        # Hy4.1-Flash (tencent/Hy4.1-flash template, the GGUF's): every tag carries the template's suffix (HYTK, ':opensource' -
         # <think:6124c78e>, <tool_call:6124c78e>, <｜hy_end:6124c78e｜>), reasoning_effort no_think / low / high / max
         # beside a reasoning_mode token, tool calls in GLM's form (NAME<arg_key>K</arg_key><arg_value>V...) inside a
         # <tool_calls> wrapper.  The pack's tokenizer names each suffixed tag token by GLM's spelling (its aliases), so
@@ -115,7 +115,7 @@ class ChatTemplate:
             self.keeps_thinking = True
 
     def effort_shown(self, value) -> str | None:
-        """Hy4-flash / Ling-3.2-air: a thinking level as given (a config's, a client's) -> the level this model really
+        """Hy4.1-Flash / Ling-3.2-air: a thinking level as given (a config's, a client's) -> the level this model really
         runs it at, in the server's words: "none", or "high" for every other level (render's rule) - what /health and
         the start's line report.  None for another model's template, or a value that is no level.  Qwen4: its four
         levels (none, low, high, max), auto being its default, high."""
@@ -134,7 +134,7 @@ class ChatTemplate:
         return "none" if level == "none" else "high"
 
     def thinking_levels(self) -> list | None:
-        """Hy4-flash / Ling-3.2-air: the two levels they are made for, in the server's words (none / high) - /health's
+        """Hy4.1-Flash / Ling-3.2-air: the two levels they are made for, in the server's words (none / high) - /health's
         "thinking_levels".  Qwen4: none, low, high and max.  NemoChonk: low, high and max.  None for every other model."""
         if self.qwen4:
             return list(qwen4moe_chat.LEVELS)
@@ -143,12 +143,12 @@ class ChatTemplate:
         return ["none", "high"] if (self.hy4 or self.ling) else None
 
     def opens_thinking(self, prompt: str) -> bool:
-        """Whether a rendered prompt ends in an open thinking block (Hy4-flash: its suffixed <think:..>)."""
+        """Whether a rendered prompt ends in an open thinking block (Hy4.1-Flash: its suffixed <think:..>)."""
         end = prompt.rstrip()
         return end.endswith("<think>") or (self.hy4 and end.endswith("<think%s>" % self.hy4_tag))
 
     def hy4_call_open(self, name: str = "") -> str:
-        """Hy4-flash: a tool call's opening as its template writes one (the wrapper, the call, the tool's name) - what
+        """Hy4.1-Flash: a tool call's opening as its template writes one (the wrapper, the call, the tool's name) - what
         a required call's prompt ends with.  (The parser reads the same opening in GLM's spelling, CALL_START + name.)"""
         return "<tool_calls%s><tool_call%s>%s" % (self.hy4_tag, self.hy4_tag, name or "")
 
@@ -239,8 +239,9 @@ class ChatTemplate:
             return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                         **kwargs)
         if self.hy4:
-            # Hy4-flash thinks at one level, high, or not at all (no_think): thinking off is no_think, every other level
-            # (low, max ... - the template would take them, the model is not made for them) and none named are high.
+            # Hy4.1-Flash (tencent/Hy4.1-flash) thinks at one level, high, or not at all (no_think); its official
+            # template strictly rejects anything outside ['no_think', 'high']. Thinking off is no_think; every other
+            # level (low, medium, high, xhigh, max, auto) and none named clamp to high.
             # Its template reads tool['function'] where a tool has one.
             off = kwargs.pop("enable_thinking", None) is False
             level = kwargs.pop("reasoning_effort", None)
@@ -323,7 +324,7 @@ VIDEO_PARTS = ("video_url", "input_video", "video")
 # "auto" (or "default") is the model's own default: the template is told no level at all (MiniMax-M3.1's adaptive
 # thinking with no effort named, GLM's Max, DeepSeek's encoder default).
 AUTO = "auto"
-# ("no_think" is Hy4-flash's own word for off, the one its card sets in chat_template_kwargs.)
+# ("no_think" is Hy4.1-Flash's own word for off, the one its card sets in chat_template_kwargs.)
 EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None, "no_think": None,
           "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max", "maximum": "max",
           "auto": AUTO, "default": AUTO}
@@ -761,8 +762,10 @@ def _late_system_to_user(messages: list[dict]) -> list[dict]:
     """The chat template takes a system message only at the start ("System message must be at the beginning").
     Clients also send them mid-conversation - Claude Code's hook context as {"role": "system"} after the first user
     turn, some OpenAI clients a late "developer" message (issue #56) - so those become user messages, in place:
-    merging them into the first one would change the prompt's start and cost the conversation cache every turn."""
-    return [dict(m, role="user") if m.get("role") == "system" and i > 0 else m for i, m in enumerate(messages)]
+    merging them into the first one would change the prompt's start and cost the conversation cache every turn.
+    `_system` tells the loop guard that this turn is harness context, not the user speaking."""
+    return [dict(m, role="user", _system=True) if m.get("role") == "system" and i > 0 else m
+            for i, m in enumerate(messages)]
 
 
 _TOOL_ORDERS: "OrderedDict[frozenset, tuple]" = OrderedDict()   # a set of tool names -> the order it first came in
@@ -815,6 +818,38 @@ def _clear_thinking(req: dict) -> dict:
     if isinstance(ctk, dict) and isinstance(ctk.get("clear_thinking"), bool):
         return {"clear_thinking": ctk["clear_thinking"]}
     return {}
+
+
+def _should_strip_nemochonk_thinking(req: dict) -> bool:
+    """NemoChonk: check if thinking should be stripped from history. Supports both clear_thinking=True
+    and preserve_thinking=False conventions."""
+    ctk = req.get("chat_template_kwargs") or {}
+    if ctk.get("clear_thinking") is True:
+        return True
+    if ctk.get("preserve_thinking") is False:
+        return True
+    return False
+
+
+_NEMOCHONK_THINK_RE = re.compile(r'\[THINK\].*?\[/THINK\]\s*', re.DOTALL)
+
+
+def _strip_nemochonk_thinking(content):
+    """Strip [THINK]...[/THINK] blocks from NemoChonk assistant message content.
+    Handles both string content and list-of-parts content (for multimodal)."""
+    if isinstance(content, str):
+        return _NEMOCHONK_THINK_RE.sub('', content)
+    if isinstance(content, list):
+        result = []
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "text" and "text" in part:
+                stripped = _NEMOCHONK_THINK_RE.sub('', part["text"])
+                if stripped:  # only keep non-empty text parts
+                    result.append({"type": "text", "text": stripped})
+            else:
+                result.append(part)  # keep images/videos as-is
+        return result
+    return content
 
 
 _JSON_KINDS = {str: "a string", bool: "a boolean", int: "a number", float: "a number", list: "a list",
@@ -915,11 +950,14 @@ def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False,
     if qwen4:
         qwen4moe_chat.check_tools(req.get("tools"))
     messages = qwen4moe_chat.request_messages(req.get("messages", []), _media_item) if qwen4 else []
+    strip_nemochonk = nemochonk and _should_strip_nemochonk_thinking(req)
     for m in [] if qwen4 else req.get("messages", []):
         role = m.get("role")
         if role == "developer":
             role = "system"
         out = {"role": role, "content": _parts_of(m.get("content")) if role in ("user", "tool", "assistant") else _text_of(m.get("content"))}
+        if strip_nemochonk and role == "assistant":
+            out["content"] = _strip_nemochonk_thinking(out["content"])
         if m.get("reasoning_content"):
             out["reasoning_content"] = m["reasoning_content"]
         if (glm_dsa or inkling or nemochonk) and role == "tool":
@@ -993,10 +1031,14 @@ def anthropic_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = Fal
         else:
             text = system
         messages.append({"role": "system", "content": text})
+    strip_nemochonk = nemochonk and _should_strip_nemochonk_thinking(req)
     for m in req.get("messages", []):
         content = m.get("content")
         if isinstance(content, str):
-            messages.append({"role": m["role"], "content": content})
+            msg = {"role": m["role"], "content": content}
+            if strip_nemochonk and m["role"] == "assistant":
+                msg["content"] = _strip_nemochonk_thinking(content)
+            messages.append(msg)
             continue
         content = _sanitize_content(content)
         if m.get("role") == "user" and _has_media(content) and not any(
@@ -1042,6 +1084,8 @@ def anthropic_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = Fal
         if text or calls or reasoning or has_media_part:
             out = {"role": m["role"],
                    "content": media_parts if has_media_part else ("\n\n" if deepseek else "").join(text)}
+            if strip_nemochonk and m["role"] == "assistant":
+                out["content"] = _strip_nemochonk_thinking(out["content"])
             if reasoning:
                 out["reasoning_content"] = "".join(reasoning)
             if calls:
@@ -2248,6 +2292,12 @@ class NemoChonkRewriter:
                 self.mode, self.name = "name", ""
         return "".join(out)
 
+    def _open_call(self) -> str:
+        if not self.streamed:
+            self.streamed = True
+            return self._close() + CALL_START + self.name
+        return ""
+
     def finish(self) -> str:
         rest, self.buf = self.buf, ""
         if self.mode == "name":
@@ -2255,10 +2305,10 @@ class NemoChonkRewriter:
             return self._close() + NC_CALL + self.name + rest
         if self.mode == "call":
             self.body += rest
-            out = self._stream()
+            out = self._stream(final=True)
             if not self.streamed:
                 self.mode = "text"
-                return out + self._close() + NC_CALL + self.name + NC_ARGS + self.body[self.sp:]
+                return out + self._close() + NC_CALL + self.name + NC_ARGS + self.body
             if self.st == "astr":
                 out += '"' + ARG_VAL_END
             if self.st != "done":
@@ -2267,9 +2317,9 @@ class NemoChonkRewriter:
             return out
         return rest
 
-    def _stream(self) -> str:
+    def _stream(self, final: bool = False) -> str:
         b, out = self.body, []
-        dec = json.JSONDecoder()
+        dec = json.JSONDecoder(strict=False)
         while True:
             if self.st == "head":
                 while self.sp < len(b) and b[self.sp] in self._WS:
@@ -2290,10 +2340,7 @@ class NemoChonkRewriter:
                     break
                 if b[self.sp] == "}":
                     self.sp += 1
-                    if not self.streamed:
-                        out.append(self._close() + CALL_START + self.name)
-                        self.streamed = True
-                    out.append(CALL_END)
+                    out.append(self._open_call() + CALL_END)
                     self.buf = b[self.sp:] + self.buf
                     self.body = ""
                     self.mode = "text"
@@ -2310,9 +2357,6 @@ class NemoChonkRewriter:
                 except ValueError:
                     self.st = "broken"
                     continue
-                if not self.streamed:
-                    out.append(self._close() + CALL_START + self.name)
-                    self.streamed = True
                 self.sp, self.st = k.end(), "acolon"
             elif self.st == "acolon":
                 while self.sp < len(b) and b[self.sp] in self._WS:
@@ -2330,19 +2374,22 @@ class NemoChonkRewriter:
                     break
                 head = ARG_KEY + self.akey + ARG_KEY_END + ARG_VAL
                 if b[self.sp] == '"':
-                    out.append(head + '"')
+                    out.append(self._open_call() + head + '"')
                     self.sp, self.st, self.esc = self.sp + 1, "astr", False
                     continue
                 try:
                     v, e = dec.raw_decode(b, self.sp)
                 except ValueError:
                     break
-                j = e
-                while j < len(b) and b[j] in self._WS:
-                    j += 1
-                if j >= len(b) or b[j] not in ",}":
-                    break
-                out.append(head + json.dumps(v, ensure_ascii=False).replace("<", "\\u003c") + ARG_VAL_END)
+                # Containers ([...], {...}) are self-delimited once raw_decode succeeds; primitives (numbers,
+                # booleans, null) wait for a delimiter unless the stream has ended (final=True).
+                if b[self.sp] not in "[{":
+                    j = e
+                    while j < len(b) and b[j] in self._WS:
+                        j += 1
+                    if not final and (j >= len(b) or (b[j] not in ",}" and not b[j:].startswith(NC_CALL))):
+                        break
+                out.append(self._open_call() + head + json.dumps(v, ensure_ascii=False).replace("<", "\\u003c") + ARG_VAL_END)
                 self.sp, self.st = e, "akey"
             elif self.st == "astr":
                 j, esc = self.sp, self.esc

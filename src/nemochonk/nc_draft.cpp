@@ -350,12 +350,20 @@ void mtp_drafter::propose(const draft_query & q, draft_proposal & out) {
     // floor is applied here, from its confidences
     const bool own_floor = q.n_free > 0;
     q.be->draft_p(q.seq, last, q.n_max, own_floor ? 0.0f : q.p_min, out.tokens, p_);
+    from_top(q, out, 0);
+}
+
+// The proposal from the head's top tokens (out.tokens) and their confidences (p_), as draft_p() gave them.
+// steps: the head steps that ran, when the backend said (a batched chain); 0: as draft_p() runs them.
+void mtp_drafter::from_top(const draft_query & q, draft_proposal & out, int32_t steps) {
+    const bool own_floor = q.n_free > 0;
     if (out.tokens.size() > (size_t) q.n_max) {
         out.tokens.resize((size_t) q.n_max);
     }
     const size_t raw_n = out.tokens.size();
-    out.steps_run      = own_floor ? (int32_t) raw_n
-                                   : (raw_n < (size_t) q.n_max ? (int32_t) raw_n + 1 : q.n_max);
+    out.steps_run      = steps > 0 ? steps
+                                   : own_floor ? (int32_t) raw_n
+                                               : (raw_n < (size_t) q.n_max ? (int32_t) raw_n + 1 : q.n_max);
     const bool told    = p_.size() >= out.tokens.size();
     if (own_floor && told) {
         for (size_t i = (size_t) q.n_free; i < out.tokens.size(); ++i) {
@@ -374,6 +382,89 @@ void mtp_drafter::propose(const draft_query & q, draft_proposal & out) {
         c *= sp;
         out.cum.push_back(c);
     }
+}
+
+// batched MTP drafting: propose() around backend::draft_batch(). The chain asks the backend for what propose()
+// asks it: the head's top tokens (draft_p) or, for a request with a sample that reads the compact summaries, the
+// head's rows one step at a time (draft_nucleus), each drawn from here as propose() draws it. Everything else
+// (a request whose draws read the full rows, a query without a backend) is left to batch_end(), which then
+// proposes alone.
+void mtp_drafter::batch_begin(const draft_query & q, draft_chain & c, draft_proposal & out) {
+    out.clear();
+    c       = draft_chain();
+    b_mode_ = 0;
+    b_ok_   = true;
+    b_any_  = false;
+    b_c_    = 1.0f;
+    if (q.be == nullptr || q.n_hist == 0 || q.n_max <= 0) {
+        return;
+    }
+    const int32_t last = q.hist[q.n_hist - 1];
+    if (q.q_smp != nullptr && q.rng != nullptr) {
+        if (!q.q_smp->nucleus_eligible()) {
+            return;
+        }
+        b_mode_ = 2;
+        c.seq   = q.seq;
+        c.last  = last;
+        c.n_max = q.n_max;
+        draft_proposal * const o  = &out;
+        const draft_query      qq = q;
+        c.pick = [this, o, qq](int32_t i, const top_nucleus * tn, float p_top) -> int32_t {
+            if (tn == nullptr) {
+                if (!b_any_) { b_ok_ = false; }
+                return -1;
+            }
+            ++o->steps_run;
+            b_any_ = true;
+            const float eff_p_min = sampled_mtp_step_min_p(i, qq.p_min, qq.progressive_conf);
+            if (i >= qq.n_free && p_top < eff_p_min) {
+                return -1;
+            }
+            std::vector<std::pair<int32_t, double>> dist;
+            if (!qq.q_smp->distribution_nucleus(*tn, dist)) {
+                if (o->tokens.empty()) { b_ok_ = false; }
+                return -1;
+            }
+            const int32_t d = spec_draw(dist, qq.rng->uniform());
+            if (d < 0) {
+                return -1;
+            }
+            const double qd = sparse_prob(dist, d);
+            const float  sp = std::min(1.0f, std::max(0.0f, (float) qd));
+            o->q_sparse.push_back(std::move(dist));
+            o->tokens.push_back(d);
+            o->step_p.push_back(sp);
+            b_c_ *= sp;
+            o->cum.push_back(b_c_);
+            return d;
+        };
+        return;
+    }
+    b_mode_ = 1;
+    c.seq   = q.seq;
+    c.last  = last;
+    c.n_max = q.n_max;
+    c.p_min = q.n_free > 0 ? 0.0f : q.p_min;
+}
+
+void mtp_drafter::batch_end(const draft_query & q, draft_chain & c, draft_proposal & out) {
+    if (b_mode_ == 2) {
+        c.pick = nullptr;
+        if (b_ok_ && b_any_) {
+            return;  // drawn from the head's rows, as propose() does
+        }
+        propose(q, out);  // no summary for its first row: alone, through the full rows (nothing was drawn yet)
+        return;
+    }
+    if (b_mode_ != 1) {
+        propose(q, out);
+        return;
+    }
+    out.clear();
+    out.tokens = c.tokens;
+    p_         = c.p;
+    from_top(q, out, c.steps);
 }
 
 // --- the prompt lookup -------------------------------------------------------------------------------------------------
@@ -457,6 +548,7 @@ void lookup_drafter::wrote(int32_t tok) {
 void lookup_drafter::propose(const draft_query & q, draft_proposal & out) {
     out.clear();
     match_ = 0;
+    pos_   = -1;
     if (q.n_max <= 0 || toks_.size() < (size_t) m_ + 1) {
         return;
     }
@@ -488,6 +580,7 @@ void lookup_drafter::propose(const draft_query & q, draft_proposal & out) {
         return;
     }
     match_ = best_len;
+    pos_   = best;
     // what followed an occurrence at c: its tokens up to the conversation's end, then the same again (a text that
     // repeats with the period e - c goes on repeating)
     auto follow = [&](int64_t c, int i) {
@@ -599,6 +692,349 @@ void lookup_drafter::propose_after(const int32_t * tail, size_t n_tail, int32_t 
     for (int i = 0; i < n_max; ++i) {
         ext[(size_t) i] = at((size_t) (best + 1 + (int64_t) i % d));
     }
+}
+
+// --- the lookup through JSON escaping --------------------------------------------------------------------------------
+
+bool draft_vocab::from_gguf(const std::vector<std::string> & tokens, const std::vector<int32_t> & types,
+                            const std::string & args_text) {
+    bytes.clear();
+    ids_.clear();
+    max_len_ = 0;
+    args_id  = -1;
+    if (tokens.empty() || types.size() != tokens.size()) {
+        return false;
+    }
+    // GPT-2's byte alphabet: the printable Latin-1 bytes are their own characters, the others U+0100 up in order
+    int32_t of_cp[256 + 256];
+    std::fill(of_cp, of_cp + 512, -1);
+    int n_other = 0;
+    for (int b = 0; b < 256; ++b) {
+        const bool self = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174);
+        of_cp[self ? b : 256 + n_other++] = b;
+    }
+    bytes.assign(tokens.size(), std::string());
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        if (tokens[i] == args_text && args_id < 0) {
+            args_id = (int32_t) i;
+        }
+        if (types[i] != 1) {
+            continue;  // (control, user-defined, unused: not text a string is made of)
+        }
+        const std::string & t = tokens[i];
+        std::string         raw;
+        bool                ok = !t.empty();
+        for (size_t k = 0; ok && k < t.size();) {
+            const uint8_t c = (uint8_t) t[k];
+            uint32_t      cp;
+            if (c < 0x80) {
+                cp = c;
+                k += 1;
+            } else if ((c & 0xe0) == 0xc0 && k + 1 < t.size()) {
+                cp = ((uint32_t) (c & 0x1f) << 6) | ((uint8_t) t[k + 1] & 0x3f);
+                k += 2;
+            } else {
+                ok = false;
+                break;
+            }
+            if (cp >= 512 || of_cp[cp] < 0) {
+                ok = false;
+                break;
+            }
+            raw.push_back((char) of_cp[cp]);
+        }
+        if (ok) {
+            bytes[i].swap(raw);
+        }
+    }
+    if (args_id < 0) {
+        bytes.clear();
+        return false;
+    }
+    bytes[(size_t) args_id].clear();
+    index();
+    return true;
+}
+
+void draft_vocab::index() {
+    ids_.clear();
+    max_len_ = 0;
+    ids_.reserve(bytes.size() * 2u);
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        const std::string & b = bytes[i];
+        if (b.empty() || b.size() > 48u) {  // (longer tokens are runs of one character: shorter ones make them up)
+            continue;
+        }
+        ids_.emplace(std::string_view(b), (int32_t) i);  // (the first id of a text)
+        max_len_ = std::max(max_len_, b.size());
+    }
+}
+
+void draft_vocab::encode(const char * s, size_t n, int32_t n_max, std::vector<int32_t> & out) const {
+    size_t p = 0;
+    for (int32_t k = 0; k < n_max && p < n; ++k) {
+        size_t l = std::min(max_len_, n - p);
+        for (; l > 0; --l) {
+            const auto it = ids_.find(std::string_view(s + p, l));
+            if (it != ids_.end()) {
+                out.push_back(it->second);
+                break;
+            }
+        }
+        if (l == 0) {
+            return;
+        }
+        p += l;
+    }
+}
+
+void json_lookup::text_to(size_t n_tokens) {
+    if (off_.empty()) {
+        off_.push_back(0);
+    }
+    const std::vector<int32_t> & h = *hist_;
+    for (size_t i = off_.size() - 1; i < n_tokens && i < h.size(); ++i) {
+        const int32_t t = h[i];
+        if (t >= 0 && (size_t) t < v_->bytes.size() && !v_->bytes[(size_t) t].empty()) {
+            text_ += v_->bytes[(size_t) t];
+        } else {
+            text_.push_back('\0');  // a control token: no source runs across it
+        }
+        off_.push_back((uint64_t) text_.size());
+    }
+}
+
+void json_lookup::begin() {
+    text_.clear();
+    off_.clear();
+    on_ = in_str_ = quit_ = false;
+    anchor_ = -1;
+    if (v_ == nullptr || v_->args_id < 0 || hist_ == nullptr) {
+        return;
+    }
+    // a prompt that ends inside a tool call's arguments: the last control token before its end is [ARGS]
+    const std::vector<int32_t> & h   = *hist_;
+    const size_t                 n   = h.size();
+    const size_t                 far = n > 262144u ? n - 262144u : 0;
+    for (size_t i = n; i > far; --i) {
+        const int32_t t = h[i - 1];
+        if (t >= 0 && (size_t) t < v_->bytes.size() && !v_->bytes[(size_t) t].empty()) {
+            continue;
+        }
+        if (t == v_->args_id) {
+            text_to(n);
+            on_     = true;
+            in_str_ = false;
+            depth_  = 0;
+            part_   = 0;
+            for (size_t k = i; k < n && on_; ++k) {
+                feed(h[k], k);
+            }
+        }
+        break;
+    }
+}
+
+void json_lookup::wrote() {
+    if (v_ == nullptr || v_->args_id < 0 || hist_ == nullptr || hist_->empty()) {
+        return;
+    }
+    const size_t  at = hist_->size() - 1;
+    const int32_t t  = (*hist_)[at];
+    if (t == v_->args_id) {
+        text_to(at + 1);  // (the first time: the whole conversation so far)
+        on_     = true;
+        in_str_ = false;
+        quit_   = false;
+        depth_  = 0;
+        part_   = 0;
+        anchor_ = -1;
+        return;
+    }
+    if (!on_) {
+        return;
+    }
+    text_to(at + 1);
+    feed(t, at);
+}
+
+void json_lookup::ubyte(uint8_t b) {
+    if (n_tail_ < 8) {
+        tail_[n_tail_++] = b;
+    } else {
+        std::copy(tail_ + 1, tail_ + 8, tail_);
+        tail_[7] = b;
+    }
+    if (anchor_ >= 0) {
+        if ((uint64_t) anchor_ < text_.size() && (uint8_t) text_[(size_t) anchor_] == b) {
+            ++anchor_;
+            ++run_;
+        } else {
+            anchor_ = -1;
+            run_    = 0;
+        }
+    }
+}
+
+void json_lookup::feed(int32_t tok, size_t index) {
+    if (tok < 0 || (size_t) tok >= v_->bytes.size() || v_->bytes[(size_t) tok].empty()) {
+        on_ = in_str_ = false;  // a control token: the call is over
+        anchor_ = -1;
+        return;
+    }
+    for (const char ch : v_->bytes[(size_t) tok]) {
+        const uint8_t c = (uint8_t) ch;
+        if (!in_str_) {
+            if (c == '"') {
+                in_str_  = true;
+                quit_    = false;
+                part_    = 0;
+                str_tok_ = (int64_t) index;
+                anchor_  = -1;
+                run_     = 0;
+                n_tail_  = 0;
+                strikes_ = 0;
+                crossed_ = false;
+            } else if (c == '{' || c == '[') {
+                ++depth_;
+            } else if (c == '}' || c == ']') {
+                if (--depth_ <= 0) {
+                    on_ = false;  // the arguments are closed
+                    return;
+                }
+            }
+            continue;
+        }
+        if (part_ == 1) {  // the character after a backslash
+            part_ = 0;
+            if (c == 'u') {
+                part_   = 2;  // \uXXXX: not followed (models write such text as it is)
+                anchor_ = -1;
+                run_    = 0;
+                continue;
+            }
+            const bool    had = anchor_ >= 0;
+            const uint8_t u   = c == 'n' ? '\n' : c == 't' ? '\t' : c == 'r' ? '\r' : c == 'b' ? '\b' : c == 'f' ? '\f' : c;
+            ubyte(u);
+            if (had && anchor_ < 0) {
+                // the source did not go on with the escaped character. A source that is escaped text itself (an
+                // earlier tool call) fails so at every escape: after two such, this string is the token lookup's
+                if (++strikes_ >= 2 && !crossed_) {
+                    quit_ = true;
+                }
+            } else if (had) {
+                crossed_ = true;
+            }
+        } else if (part_ >= 2) {
+            part_ = part_ < 5 ? part_ + 1 : 0;
+        } else if (c == '\\') {
+            part_ = 1;
+        } else if (c == '"') {
+            in_str_ = false;
+            anchor_ = -1;
+        } else {
+            ubyte(c);
+        }
+    }
+}
+
+bool json_lookup::propose(int64_t lk_pos, int32_t lk_match, int32_t n_max, std::vector<int32_t> & out, int32_t & match) {
+    out.clear();
+    if (!in_string() || part_ > 1 || n_max <= 0) {
+        return false;
+    }
+    if (anchor_ < 0 && part_ == 0 && lk_pos >= 0 && lk_pos < str_tok_ && (size_t) lk_pos + 1 < off_.size() &&
+        n_tail_ > 0) {
+        // the token lookup found the string's last tokens before the string: the source goes on after them, when
+        // the string's last bytes are the bytes there
+        const uint64_t a = off_[(size_t) lk_pos + 1];
+        if (a >= (uint64_t) n_tail_ && std::equal(tail_, tail_ + n_tail_, text_.data() + (size_t) a - (size_t) n_tail_,
+                                                   [](uint8_t x, char y) { return x == (uint8_t) y; })) {
+            anchor_ = (int64_t) a;
+            run_    = n_tail_;
+        }
+    }
+    if (anchor_ < 0) {
+        return false;
+    }
+    // The source's own tokens first, while the anchor stands at one's start and the token needs no escaping: they
+    // are the tokenizer's cut of that text, which the longest match below only approximates.
+    size_t a = (size_t) anchor_;
+    if (part_ == 0) {
+        const auto it = std::lower_bound(off_.begin(), off_.end(), (uint64_t) a);
+        if (it != off_.end() && *it == (uint64_t) a) {
+            for (size_t idx = (size_t) (it - off_.begin()); idx + 1 < off_.size() && (int32_t) out.size() < n_max; ++idx) {
+                const int32_t t = (*hist_)[idx];
+                if (t < 0 || (size_t) t >= v_->bytes.size() || v_->bytes[(size_t) t].empty()) {
+                    break;
+                }
+                const std::string & b = v_->bytes[(size_t) t];
+                bool                plain = true;
+                for (const char ch : b) {
+                    const uint8_t c = (uint8_t) ch;
+                    plain           = plain && c >= 0x20 && c != '"' && c != '\\';
+                }
+                if (!plain) {
+                    break;
+                }
+                out.push_back(t);
+                a += b.size();
+            }
+        }
+    }
+    const int32_t n_copied = (int32_t) out.size();
+    n_max -= n_copied;
+    // then the source's next bytes, up to a control token, as a JSON string writes them
+    const size_t lim = std::min(text_.size(), a + (size_t) n_max * 16u + 64u + v_->max_len());
+    esc_.clear();
+    size_t e = a;
+    for (; e < lim; ++e) {
+        const uint8_t c = (uint8_t) text_[e];
+        if (c == 0) {
+            break;
+        }
+        switch (c) {
+            case '"':  esc_ += "\\\""; break;
+            case '\\': esc_ += "\\\\"; break;
+            case '\n': esc_ += "\\n"; break;
+            case '\r': esc_ += "\\r"; break;
+            case '\t': esc_ += "\\t"; break;
+            case '\b': esc_ += "\\b"; break;
+            case '\f': esc_ += "\\f"; break;
+            default:
+                if (c < 0x20) {
+                    static const char hex[] = "0123456789abcdef";
+                    esc_ += "\\u00";
+                    esc_.push_back(hex[c >> 4]);
+                    esc_.push_back(hex[c & 15]);
+                } else {
+                    esc_.push_back((char) c);
+                }
+        }
+    }
+    size_t from = 0;
+    if (part_ == 1) {  // the string ends at a backslash: the source's next character must be an escaped one
+        if (esc_.empty() || esc_[0] != '\\') {
+            return false;
+        }
+        from = 1;
+    }
+    if (n_max <= 0) {
+        esc_.clear();
+        from = 0;
+    }
+    // (a text cut by `lim` and not by its end: the last max_len bytes are not cut into tokens, their tokens could
+    // be other ones with the bytes that follow)
+    size_t n = esc_.size() - from;
+    if (e == lim && lim < text_.size() && n > v_->max_len()) {
+        n -= v_->max_len();
+    }
+    v_->encode(esc_.data() + from, n, n_max, out);
+    if (out.empty()) {
+        return false;
+    }
+    match = std::max<int32_t>(lk_match, (int32_t) std::min<int64_t>(64, run_ / 3));
+    return true;
 }
 
 // --- online cost-aware drafting policy -------------------------------------------------------------------------------
@@ -1159,6 +1595,10 @@ spec_decoder::spec_decoder(const decode_setup & s) : s_(s), dp_(s.draft) {
         if (dp_.lookup) {
             lookup_.reset(new lookup_drafter(dp_.lookup_min));
             lookup_->begin(s_.prompt, s_.n_prompt);
+            if (s_.vocab != nullptr && s_.vocab->args_id >= 0) {
+                json_.reset(new json_lookup(s_.vocab, &hist_));
+                json_->begin();
+            }
         }
         for (drafter * d : s_.more) {
             d->begin(s_.prompt, s_.n_prompt);
@@ -1204,6 +1644,11 @@ void spec_decoder::cut(draft_proposal & p, bool trusted) const {
 }
 
 void spec_decoder::record_round(size_t k, size_t kept) {
+    if (json_round_ && k > 0 && src_ == draft_source::lookup) {
+        ++json_rounds_;
+        json_offered_ += k;
+        json_kept_ += kept;
+    }
     if (adaptive_ && pol_ != nullptr && base_ == 0) {
         pol_->set_context((int64_t) s_.live->size());
         const double v_ms = (s_.be != nullptr && s_.be->last_step_warmup()) ? 0.0 : last_verify_ms_;
@@ -1310,6 +1755,9 @@ bool spec_decoder::write_token(const float * row, int64_t at, int32_t tok, bool 
         if (lookup_) {
             lookup_->wrote(tok);
         }
+        if (json_) {
+            json_->wrote();
+        }
         for (drafter * d : s_.more) {
             d->wrote(tok);
         }
@@ -1413,7 +1861,70 @@ void spec_decoder::flush_carry() {
     }
 }
 
+// prepare() in three pieces, so that the head's drafts may come from a batched draft of several conversations
+// (prepare_split / prepare_join): prepare_ask() is the round up to the head's proposal and says whether the head is
+// to be asked (pq_.qm), prepare_head() takes its proposal (prop_, last_draft_ms_), prepare_plan() is the rest.
 const spec_decoder::plan & spec_decoder::prepare() {
+    if (prepare_ask()) {
+        const clk::time_point tm = clk::now();
+        mtp_.propose(pq_.qm, prop_);
+        last_draft_ms_ = ms_since(tm);
+        prepare_head();
+    }
+    return prepare_plan();
+}
+
+bool spec_decoder::prepare_split(draft_chain & ask) {
+    if (!prepare_ask()) {
+        prepare_plan();
+        return false;
+    }
+    mtp_.batch_begin(pq_.qm, ask, prop_);
+    pq_.held_ms = ms_since(pq_.t);
+    return true;
+}
+
+const spec_decoder::plan & spec_decoder::prepare_join(draft_chain & ask, double draft_ms) {
+    const clk::time_point tm = clk::now();
+    mtp_.batch_end(pq_.qm, ask, prop_);
+    last_draft_ms_ = draft_ms + ms_since(tm);
+    // (the round's draft time: its own two halves and its share of the batched draft, not the wait between them)
+    pq_.t = clk::now() - std::chrono::duration_cast<clk::duration>(
+                             std::chrono::duration<double, std::milli>(pq_.held_ms + last_draft_ms_));
+    prepare_head();
+    return prepare_plan();
+}
+
+void spec_decoder::trim_plan(size_t k) {
+    if (k >= prop_.tokens.size()) {
+        return;
+    }
+    prop_.resize_to(k, n_vocab_);
+    plan_.input.resize(base_ + 1 + k);
+    if (k == 0) {  // a round without drafts, as prepare() leaves one (finish() frees a restore point taken for them)
+        plan_.logits        = logits_mode::last;
+        plan_.verify_window = false;
+        src_                = draft_source::none;
+    }
+}
+
+void spec_decoder::plan_keep_p(std::vector<float> & out) const {
+    out.clear();
+    const size_t k = prop_.tokens.size();
+    // the lookup's drafts: how its drafts fared in this request so far, when that says more than the proposal
+    const double r = src_ == draft_source::lookup ? rate(draft_source::lookup) : 0.0;
+    double       rp = 1.0;
+    float        lo = 1.0f;
+    for (size_t i = 0; i < k; ++i) {
+        rp *= r;
+        float c = i < prop_.cum.size() ? prop_.cum[i] : 0.0f;
+        c       = std::max(c, (float) rp);
+        lo      = std::min(lo, std::min(1.0f, std::max(0.0f, c)));
+        out.push_back(lo);
+    }
+}
+
+bool spec_decoder::prepare_ask() {
     // STAT can fire mid-verification, before the current token is counted. Report completed rounds only.
     if (s_.stat_every > 0 && eff_window_ > 1) {
         stat_kept_    = st_.kept_all();
@@ -1422,6 +1933,7 @@ const spec_decoder::plan & spec_decoder::prepare() {
     plan_.input.clear();
     prop_.clear();
     src_              = draft_source::none;
+    json_round_       = false;
     last_match_       = 0;
     last_asked_k_     = 0;
     last_draft_steps_ = 0;
@@ -1441,6 +1953,9 @@ const spec_decoder::plan & spec_decoder::prepare() {
         const int64_t cap  = next - held - (int64_t) carry_.size() - 1;
         hard_max           = (int32_t) std::max<int64_t>(0, std::min<int64_t>(hard_max, cap));
     }
+    if (row_cap_ > 0) {  // batched drafting: this round's share of the batched step's rows
+        hard_max = std::max<int32_t>(0, std::min<int32_t>(hard_max, row_cap_ - 1));
+    }
     // Legacy mode (and sampled MTP with q, which must stay seed-deterministic independent of wall-clock jitter)
     // caps drafts at n_cur_; greedy adaptive policy opens up to hard_max and sizes each round from measured
     // draft_ms / verify_ms and acceptance rates.
@@ -1448,12 +1963,17 @@ const spec_decoder::plan & spec_decoder::prepare() {
     const int32_t n       = use_pol
                                 ? hard_max
                                 : std::min<int32_t>(hard_max, std::max(n_cur_, dp_.n_min));
-    if (n >= 1 && !no_draft_) {
+    pq_          = prep();
+    pq_.hard_max = hard_max;
+    pq_.n        = n;
+    pq_.use_pol  = use_pol;
+    pq_.drafting = n >= 1 && !no_draft_;
+    if (pq_.drafting) {
         if (adaptive_ && pol_ != nullptr) {
             pol_->set_context((int64_t) s_.live->size());
         }
-        const clk::time_point t = clk::now();
-        draft_query           q;
+        pq_.t = clk::now();
+        draft_query q;
         q.be     = s_.be;
         q.seq    = s_.seq;
         q.n_max  = n;
@@ -1477,8 +1997,8 @@ const spec_decoder::plan & spec_decoder::prepare() {
         if (src_ == draft_source::none) {
             q.hist       = hist_.data();
             q.n_hist     = hist_.size();
-            bool have_lk = false;
-            int  lk_take = 0;
+            bool & have_lk = pq_.have_lk;
+            int &  lk_take = pq_.lk_take;
             if (lookup_) {
                 draft_query ql = q;
                 if (adaptive_ || dp_.lookup_trust) {
@@ -1490,6 +2010,20 @@ const spec_decoder::plan & spec_decoder::prepare() {
                 cut(lk_, adaptive_ || dp_.lookup_trust);
                 have_lk     = !lk_.tokens.empty();
                 last_match_ = lookup_->last_match();
+                if (json_ && json_->in_string()) {
+                    // a string of a tool call's arguments: the source's own continuation, escaped, when the
+                    // string has been following one (MAYA_NC_LOOKUP_JSON)
+                    int32_t jm = 0;
+                    if (json_->propose(lookup_->last_pos(), last_match_, ql.n_max, json_toks_, jm)) {
+                        lk_.clear();
+                        lk_.tokens = json_toks_;
+                        lk_.step_p.assign(json_toks_.size(), 1.0f);
+                        lk_.cum.assign(json_toks_.size(), 1.0f);
+                        have_lk     = true;
+                        last_match_ = jm;
+                        json_round_ = true;
+                    }
+                }
                 if (have_lk && use_pol) {
                     lk_take = pol_->choose_lookup(n, (int) lk_.tokens.size(), last_match_, dp_.mtp, dp_.lookup_trust);
                 } else if (have_lk && adaptive_ && q_smp_) {
@@ -1521,76 +2055,95 @@ const spec_decoder::plan & spec_decoder::prepare() {
                         qm.p_min = pol_->plan_mtp_min_p(dp_.min_p);
                     }
                 }
+                if (mtp_ask_cap_ > 0 && qm.n_max > mtp_ask_cap_) {  // batched drafting: the chains' depth
+                    qm.n_max  = mtp_ask_cap_;
+                    qm.n_free = std::min(qm.n_free, qm.n_max);
+                }
                 last_asked_k_ = qm.n_max;
                 if (qm.n_max > 0) {
                     flush_carry();  // the head reads the sequence's last hidden state
-                    const clk::time_point tm = clk::now();
-                    mtp_.propose(qm, prop_);
-                    last_draft_ms_    = ms_since(tm);
-                    last_draft_steps_ = prop_.steps_run;
-                    cut(prop_, false);
-                    if (use_pol && !prop_.tokens.empty()) {
-                        const int keep_k = pol_->trim_mtp(prop_.step_p.data(), (int) prop_.tokens.size(),
-                                                          std::min(dp_.n_min, (int) prop_.tokens.size()));
-                        prop_.resize_to((size_t) std::max(0, keep_k), n_vocab_);
-                    }
-                    if (!prop_.tokens.empty()) {
-                        const bool can_chain_sparse = (q_smp_ != nullptr) && (prop_.q_sparse.size() == prop_.tokens.size());
-                        if (lookup_ && (!q_smp_ || can_chain_sparse) && (int32_t) prop_.tokens.size() < hard_max) {
-                            const int32_t rem = hard_max - (int32_t) prop_.tokens.size();
-                            std::vector<int32_t> tail_ext;
-                            int32_t tail_m = 0;
-                            lookup_->propose_after(prop_.tokens.data(), prop_.tokens.size(), rem, tail_ext, tail_m);
-                            int take_ext = 0;
-                            if (tail_m >= 4 && !tail_ext.empty()) {
-                                take_ext = use_pol
-                                    ? pol_->choose_lookup(rem, (int) tail_ext.size(), tail_m, /*mtp_on=*/false, dp_.lookup_trust)
-                                    : std::min<int>(rem, tail_m >= 6 ? (int) tail_ext.size() : std::min<int>(4, (int) tail_ext.size()));
-                            }
-                            if (take_ext > 0) {
-                                float c = prop_.cum.empty() ? 1.0f : prop_.cum.back();
-                                for (int i = 0; i < take_ext && i < (int) tail_ext.size(); ++i) {
-                                    const int32_t te = tail_ext[(size_t) i];
-                                    prop_.tokens.push_back(te);
-                                    prop_.step_p.push_back(1.0f);
-                                    prop_.cum.push_back(c);
-                                    if (can_chain_sparse) {
-                                        prop_.q_sparse.push_back({{te, 1.0}});
-                                    }
-                                }
-                                cut(prop_, true);
-                            }
-                        }
-                        src_ = draft_source::mtp;
-                    }
+                    pq_.qm  = qm;
+                    pq_.ask = true;
                 }
             }
-            if (src_ == draft_source::none && have_lk) {
-                if (adaptive_ && lk_take > 0 && (size_t) lk_take < lk_.tokens.size()) {
-                    lk_.resize_to((size_t) lk_take, n_vocab_);
+        }
+    }
+    return pq_.ask;
+}
+
+// the head's proposal (prop_, made by prepare() or prepare_join()): cut, trimmed by the policy, a lookup tail added
+void spec_decoder::prepare_head() {
+    const int32_t hard_max = pq_.hard_max;
+    const bool    use_pol  = pq_.use_pol;
+    last_draft_steps_ = prop_.steps_run;
+    cut(prop_, false);
+    if (use_pol && !prop_.tokens.empty()) {
+        const int keep_k = pol_->trim_mtp(prop_.step_p.data(), (int) prop_.tokens.size(),
+                                          std::min(dp_.n_min, (int) prop_.tokens.size()));
+        prop_.resize_to((size_t) std::max(0, keep_k), n_vocab_);
+    }
+    if (!prop_.tokens.empty()) {
+        const bool can_chain_sparse = (q_smp_ != nullptr) && (prop_.q_sparse.size() == prop_.tokens.size());
+        if (lookup_ && (!q_smp_ || can_chain_sparse) && (int32_t) prop_.tokens.size() < hard_max) {
+            const int32_t rem = hard_max - (int32_t) prop_.tokens.size();
+            std::vector<int32_t> tail_ext;
+            int32_t tail_m = 0;
+            lookup_->propose_after(prop_.tokens.data(), prop_.tokens.size(), rem, tail_ext, tail_m);
+            int take_ext = 0;
+            if (tail_m >= 4 && !tail_ext.empty()) {
+                take_ext = use_pol
+                    ? pol_->choose_lookup(rem, (int) tail_ext.size(), tail_m, /*mtp_on=*/false, dp_.lookup_trust)
+                    : std::min<int>(rem, tail_m >= 6 ? (int) tail_ext.size() : std::min<int>(4, (int) tail_ext.size()));
+            }
+            if (take_ext > 0) {
+                float c = prop_.cum.empty() ? 1.0f : prop_.cum.back();
+                for (int i = 0; i < take_ext && i < (int) tail_ext.size(); ++i) {
+                    const int32_t te = tail_ext[(size_t) i];
+                    prop_.tokens.push_back(te);
+                    prop_.step_p.push_back(1.0f);
+                    prop_.cum.push_back(c);
+                    if (can_chain_sparse) {
+                        prop_.q_sparse.push_back({{te, 1.0}});
+                    }
                 }
-                if (!adaptive_ || lk_take > 0 || !dp_.mtp || last_match_ >= dp_.lookup_min) {
-                    int use_lk = lk_take;
-                    if (use_pol && use_lk == 0) {
-                        use_lk = pol_->choose_lookup(n, (int) lk_.tokens.size(), last_match_, /*mtp_on=*/false,
-                                                     dp_.lookup_trust);
-                    } else if (adaptive_ && !use_pol && use_lk == 0 && (dp_.lookup_trust || last_match_ >= 4)) {
-                        use_lk = std::min<int>(n, (int) lk_.tokens.size());
+                cut(prop_, true);
+            }
+        }
+        src_ = draft_source::mtp;
+    }
+}
+
+const spec_decoder::plan & spec_decoder::prepare_plan() {
+    const int32_t n       = pq_.n;
+    const bool    use_pol = pq_.use_pol;
+    const bool    have_lk = pq_.have_lk;
+    const int     lk_take = pq_.lk_take;
+    if (pq_.drafting) {
+        if (src_ == draft_source::none && have_lk) {
+            if (adaptive_ && lk_take > 0 && (size_t) lk_take < lk_.tokens.size()) {
+                lk_.resize_to((size_t) lk_take, n_vocab_);
+            }
+            if (!adaptive_ || lk_take > 0 || !dp_.mtp || last_match_ >= dp_.lookup_min) {
+                int use_lk = lk_take;
+                if (use_pol && use_lk == 0) {
+                    use_lk = pol_->choose_lookup(n, (int) lk_.tokens.size(), last_match_, /*mtp_on=*/false,
+                                                 dp_.lookup_trust);
+                } else if (adaptive_ && !use_pol && use_lk == 0 && (dp_.lookup_trust || last_match_ >= 4)) {
+                    use_lk = std::min<int>(n, (int) lk_.tokens.size());
+                }
+                if (!adaptive_ || use_lk > 0) {
+                    if (adaptive_ && (size_t) use_lk < lk_.tokens.size()) {
+                        lk_.resize_to((size_t) use_lk, n_vocab_);
                     }
-                    if (!adaptive_ || use_lk > 0) {
-                        if (adaptive_ && (size_t) use_lk < lk_.tokens.size()) {
-                            lk_.resize_to((size_t) use_lk, n_vocab_);
-                        }
-                        std::swap(prop_, lk_);
-                        src_ = draft_source::lookup;
-                    }
+                    std::swap(prop_, lk_);
+                    src_ = draft_source::lookup;
                 }
             }
         }
         if (prop_.tokens.size() > (size_t) n) {
             prop_.resize_to((size_t) n, n_vocab_);
         }
-        st_.draft_ms += ms_since(t);
+        st_.draft_ms += ms_since(pq_.t);
     }
     if (!carry_.empty() && carry_.size() + 1 + prop_.tokens.size() > (size_t) SPEC_MAX) {
         flush_carry();  // too many to ride along with this round

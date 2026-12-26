@@ -126,6 +126,24 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
     }
 }
 
+void DraftPolicy::observe_round_ms(int t, double round_ms) {
+    const size_t ti = (size_t) std::clamp(t, 1, kMaxT);
+    if (!(std::isfinite(round_ms) && round_ms > 0.0)) return;
+    double& c = cost_[(size_t) band_][ti];
+    double& cn = cost_n_[(size_t) band_][ti];
+    c = cn > 0 ? (1.0 - kCostAlpha) * c + kCostAlpha * round_ms : round_ms;
+    cn += 1.0;
+}
+
+void DraftPolicy::fade_lookup(int match) {
+    const size_t b = (size_t) bucket(match);
+    if (lookup_rate(match) >= kPriorQ[b]) return;
+    constexpr double kFade = 0.995;
+    ok_[b] *= kFade;
+    bad_[b] *= kFade;
+    win_[b] *= kFade;
+}
+
 bool DraftPolicy::trust(int t_mtp, int lookup_k, int match) const {
     if (lookup_k < 2 || match < kTrustMatch) return false;
     const int b = bucket(match);
@@ -385,6 +403,21 @@ void DraftPolicy::observe_drafts(const float* conf, int offered, int accepted) {
         held_[p][b] = kOddsDecay * held_[p][b] + (i < accepted ? 1.0 : 0.0);
         seen_[p][b] = kOddsDecay * seen_[p][b] + 1.0;
     }
+}
+
+double DraftPolicy::marginal_row_cost(int base_rows, double base_tokens) const {
+    base_rows = std::clamp(base_rows, 1, kMaxT);
+    base_tokens = (std::isfinite(base_tokens) && base_tokens > 1.0) ? base_tokens : 1.0;
+    const Fit& f = fit_[(size_t) band_];
+    const int r0 = std::min(base_rows, kMaxT - 1);
+    if (f.n > 0.0 && f.sw > 0.0) {
+        const double dc = std::max(0.0, row_ms(r0 + 1) - row_ms(r0));
+        const double var_x = (f.sw * f.sxx - f.sx * f.sx) / (f.sw * f.sw);
+        const bool fit_ready = f.n >= kFitMinN && var_x > kFitMinVarX;
+        if (fit_ready && f.ew_ms > 0.0 && f.ew_tok > 0.0) return (f.ew_tok / f.ew_ms) * dc;
+        return (base_tokens / std::max(row_ms(base_rows), 1e-6)) * dc;
+    }
+    return (base_tokens / kShape[base_rows]) * (kShape[r0 + 1] - kShape[r0]);
 }
 
 std::string DraftPolicy::cost_text() const {

@@ -1958,6 +1958,7 @@ struct Work {
     int* pos;
     float* rlog;
     int* route_d;       // contiguous [S] top (int) followed by [S] weights (float)
+    uint32_t* cape_mask = nullptr;   // caller-owned 128-bit pool mask for IK2_CAPE_POOL (4 uint32_t words)
     // the experts
     uint16_t *ex16, *w16, *h16;
     float *gu32, *y32, *sg, *su, *wt;
@@ -2997,6 +2998,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
 // of them in VRAM (the expert cache's slots: Ly.tab_blob, null where an expert is not there) and the rest copied by
 // the GPU from pinned host memory into staging slots after the router, the same expert kernels on the same bytes
 bool g_off = false;        // set at load
+int g_cape_pool = 0;       // IK2_CAPE_POOL: opt-in lossy prefill expert pool size (0: off, single-GPU CUDA E=128 K=8)
 bool g_off_want = false;   // the layout chosen (the fit, IK2_OFF)
 struct OffState {
     std::vector<const uint8_t*> host;   // [n_layer] the layer's pinned experts as the device sees them
@@ -12966,7 +12968,13 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         const int S = T * c.K;
         int* rtop = W.route_d;
         float* rw = (float*) (W.route_d + S);
-        k::route(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, rtop, rw, g_s);
+        const bool use_cape = g_cape_pool > 0 && !all_logits && dump.empty() && !g_rec && !g_trace && !dual() &&
+                              !g_two.on && W.cape_mask != nullptr && c.E == 128 && c.K == 8 && T >= k::kCapeMinSeg &&
+                              T <= k::kCapeMaxSeg;
+        if (use_cape)
+            k::route_cape(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, g_cape_pool, W.cape_mask, rtop, rw, g_s);
+        else
+            k::route(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, rtop, rw, g_s);
         CU(cudaMemcpyAsync(W.route_h, W.route_d, (size_t) S * 8, cudaMemcpyDeviceToHost, g_s));
         const bool cpu_lane = g_cpu && g_overlap && !g_prof && T <= 8 && Ly.ty[0] == k::kNVFP4 &&
                               Ly.ty[1] == k::kNVFP4 && Ly.ty[2] == k::kNVFP4;
@@ -14053,7 +14061,12 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
         const int S = T * c.K;
         int* rtop = W.route_d;
         float* rw = (float*) (W.route_d + S);
-        k::route(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, rtop, rw, g_s);
+        const bool use_cape = g_cape_pool > 0 && !g_trace && !dual() && !g_two.on && W.cape_mask != nullptr &&
+                              c.E == 128 && c.K == 8 && T >= k::kCapeMinSeg && T <= k::kCapeMaxSeg;
+        if (use_cape)
+            k::route_cape(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, g_cape_pool, W.cape_mask, rtop, rw, g_s);
+        else
+            k::route(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, rtop, rw, g_s);
         CU(cudaMemcpyAsync(W.route_h, W.route_d, (size_t) S * 8, cudaMemcpyDeviceToHost, g_s));
         CU(cudaStreamSynchronize(g_s));
         const int* top_h = W.route_h;
@@ -18849,6 +18862,43 @@ int main(int argc, char** argv) {
         for (auto& D : g_dev) v += (double) f(D.EC);
         return v;
     };
+
+    // IK2_CAPE_POOL=N (default 0 / off): opt-in CAPE-inspired lossy prefill expert pooling (single-GPU CUDA, E=128 K=8).
+    if (const char* ce = getenv("IK2_CAPE_POOL"); ce && *ce) {
+        char* end = nullptr;
+        const long v = std::strtol(ce, &end, 10);
+        if (end == ce || *end != '\0' || v < 0) {
+            std::fprintf(stderr, "NOTE maya-ik2: IK2_CAPE_POOL=%s ignored (expected 0 or integer in %d .. %d)\n", ce,
+                         c.K + 1, c.E - 1);
+        } else if (v > 0) {
+#if defined(MAYA_GPU_PORTABLE)
+            std::fprintf(stderr, "NOTE maya-ik2: IK2_CAPE_POOL=%ld ignored (currently qualified on single-GPU CUDA only; "
+                                 "using exact routing)\n", v);
+#else
+            if (n_gpu != 1 || dual() || g_two.on || g_two.want) {
+                std::fprintf(stderr, "NOTE maya-ik2: IK2_CAPE_POOL=%ld ignored (single-GPU only; using exact routing)\n", v);
+            } else if (c.E != 128 || c.K != 8) {
+                std::fprintf(stderr, "NOTE maya-ik2: IK2_CAPE_POOL=%ld ignored (requires E=128 K=8, model has E=%d K=%d; "
+                                     "using exact routing)\n", v, c.E, c.K);
+            } else if (v <= c.K || v >= c.E) {
+                std::fprintf(stderr, "NOTE maya-ik2: IK2_CAPE_POOL=%ld ignored (expected %d .. %d, e.g. 64; "
+                                     "using exact routing)\n", v, c.K + 1, c.E - 1);
+            } else {
+                g_cape_pool = (int) v;
+                use_dev(0);
+                dev_work(0).cape_mask = dalloc<uint32_t>(4);
+                const char* cs_env = getenv("IK2_CASE_SKIP");
+                const bool case_on = cs_env && std::atoi(cs_env) > 0;
+                std::fprintf(stderr, "NOTE maya-ik2: IK2_CAPE_POOL=%d enabled (CAPE-inspired lossy prefill expert pooling, "
+                                     "single-GPU CUDA %s, %d<=T<=%d; outputs approximate, %s, exact on all-logits/dumps)\n",
+                             g_cape_pool, g_off ? "offload" : g_fast ? "resident" : "cache", k::kCapeMinSeg,
+                             k::kCapeMaxSeg,
+                             case_on ? "combined with IK2_CASE_SKIP on decode"
+                                     : "exact decode routing over approximate prefill KV");
+            }
+#endif
+        }
+    }
 
     if (serve) {
         // --serve: requests on stdin, a line each - "GEN max_new temperature top_p seed stop,stop ids,ids,..." - and

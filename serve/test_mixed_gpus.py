@@ -1,8 +1,10 @@
 """serve/mixed_gpus.py: the two-GPU mode's config switch (on by itself where found), its arguments, and its fallback to one GPU."""
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import mixed_gpus as MG  # noqa: E402
@@ -22,6 +24,31 @@ class Base:
 
 
 class TestMixedGpus(unittest.TestCase):
+    @unittest.skipUnless(hasattr(os, "pread"), "Linux remote helper")
+    def test_ds4_helper_vram_is_from_this_start_only(self):
+        class Lead(Base):
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.info = {}
+
+        cls = MG.engine_class(Lead, lambda pid: None)
+        mixed = {"engine": "maya-ds4", "mode": "helper", "exe": sys.executable, "gpu": 0}
+        row = b"VRAM dev=0 pci=00000000:C5:00.0 total=1000 free=200 helper=600\n"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(MG.subprocess, "Popen") as spawn:
+            log = str(Path(tmp) / "test.log")
+            for target, output, expected in ((log, row, 600), (log, b"no report\n", None),
+                                             (None, row, 600), (log, b"VRAM dev=0 pci=- helper=1\n", None)):
+                with self.subTest(log=target, output=output):
+                    def launch(*args, **kwargs):
+                        os.write(kwargs["stdout"].fileno(), output)
+                        return spawn.return_value
+
+                    spawn.side_effect = launch
+                    eng = cls("maya-ds4", ["--pack", "/p"], log=target, mixed=mixed)
+                    self.assertEqual((eng.helper_vram or {}).get("helper"), expected)
+                    if expected:
+                        self.assertEqual(eng.helper_vram["pci"], "0000:c5:00")
+
     def test_auto_where_found(self):
         real = (MG.nvidia_listed, MG.windows, MG.Path.is_file, MG.AUTO)
         try:

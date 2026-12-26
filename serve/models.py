@@ -49,18 +49,18 @@ CONTEXTS = [8192, 32768, 65536, 131072]       # the setup's choices (a config's 
 DS4_CONTEXTS = [32768, 65536, 131072, 262144, 524288, 1048576]   # ... for DeepSeek (maya.py's DS4_CONTEXTS)
 MM3_CONTEXTS = DS4_CONTEXTS                                       # ... and MiniMax (maya.py's MM3_CONTEXTS)
 QWEN_CONTEXTS = [32768, 65536, 131072, 262144]                    # ... and CYBER-FROST (maya.py's QWEN_CONTEXTS)
-HY4_CONTEXTS = [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]          # ... and Hy4-Flash (maya.py's HY4_CONTEXTS)
+HY4_CONTEXTS = [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]          # ... and Hy4.1-Flash (maya.py's HY4_CONTEXTS)
 CONTEXT_MIN = 4096          # the dashboard's Context size: the smallest it offers ...
 CONTEXT_FALLBACK_MAX = 262144   # ... and the largest when the model file does not say what it was trained for
 # the largest context the dashboard offers without an "untested" warning, by engine: maya-ds4 its model's own 1M; the
 # GLM engine's 256K, and maya-mm3's 256K (MiniMax-M3.1 is offered up to its 1M; past 256K it has not been run end to
 # end yet)
-# (maya-hy4: Tencent's own Q4_K_M run end to end up to 256K; Maya's sizes up to 32K so far - the model is trained for 1M)
+# (maya-hy4: Hy4.1-Flash and Tencent's Q4_K_M run end to end up to 256K; the model is trained for 1M)
 # (maya-ik2: Inkling-2-Mini run to 262,144 by its contributor - every expert in VRAM with an FP8 cache)
 # (maya-qwen4moe: 32,768, the most it starts with by itself - its default context is the trained one capped there; no
 #  longer context has been run end to end on it yet, though Qwen4-35B-A3B is trained for 1,048,576.  Raised as the
 #  long-context runs of docs/QWEN4MOE_PLAN.md (steps 8 and 9) pass)
-CONTEXT_TESTED = {"ds4": 1048576, "mm3": 262144, "hy4": 32768, "hy4-q4": 262144, "ik2": 262144, "ling": 262144,
+CONTEXT_TESTED = {"ds4": 1048576, "mm3": 262144, "hy4": 262144, "hy4-q4": 262144, "ik2": 262144, "ling": 262144,
                   "qwen4moe": 32768, "nemochonk": 32768}
 CONTEXT_TESTED_DEFAULT = 262144
 # Qwen4-35B-A3B (maya-qwen4moe): the contexts offered - the setup's choices (tools/qwen4moe_setup.py CONTEXTS), up to
@@ -73,7 +73,7 @@ QWEN4MOE_OFF = {"images": False}
 QWEN4MOE_NOT_YET = {"images": "Images: Qwen4 needs its vision projector (--mmproj) for pictures, and Intel GPUs do not read them yet"}
 # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): one conversation by default.
 NEMOCHONK_CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
-NEMOCHONK_KV = ("auto", "f16", "q8")
+NEMOCHONK_KV = ("auto", "f16", "q8", "seal4")
 NEMOCHONK_KEYS = ("context", "draft", "images", "gpus", "env", "kv", "parallel", "reserve_gb", "prefill_chunk", "cpu_threads")
 NEMOCHONK_OFF = {"images": False}
 NEMOCHONK_NOT_YET = {"images": "Images: this NemoChonk config has no vision projector (--mmproj)"}
@@ -108,9 +108,9 @@ HY4_STREAM_RAM_BYTES = {"f16": 13 * (512 + 64) * 2, "q8": 13 * (512 + 512 // 32 
 # what maya-hy4 does not have yet, said in plain words when a client asks for it (apply; each one's "off" - HY4_OFF,
 # or nothing - is taken as it is: the page sends back what it was shown)
 HY4_OFF = {"kv_streaming": False}
-HY4_NOT_YET = {"kv_cache": "KV cache: Hy4-Flash's cache rows are auto, f16, 8-bit, NVFP4 or RQ4 (its setting kv)",
-               "kv_streaming": "KV streaming: Hy4-Flash's engine turns it on by itself where the context needs it",
-               "kv_resident": "KV streaming: Hy4-Flash's engine turns it on by itself where the context needs it"}
+HY4_NOT_YET = {"kv_cache": "KV cache: Hy4.1-Flash's cache rows are auto, f16, 8-bit, NVFP4 or RQ4 (its setting kv)",
+               "kv_streaming": "KV streaming: Hy4.1-Flash's engine turns it on by itself where the context needs it",
+               "kv_resident": "KV streaming: Hy4.1-Flash's engine turns it on by itself where the context needs it"}
 # Inkling-2-Mini (maya-ik2): its settings, and what its engine does not have yet - said in
 # plain words when a client asks for it (each one's "off": IK2_OFF)
 import ik2_fit as IK2F  # noqa: E402  (tools/) what fits on its card: the setup's own figures
@@ -1142,12 +1142,17 @@ def apply(cfg: dict, settings: dict) -> dict:
             if not NCKV.profile(args, int(flag(args, "--max-context")), flag(args, "--backend", "cpu")):
                 raise ValueError("No custom NemoChonk KV cache in this configuration")
         else:
-            kv = NCKV.normalize(s.get("kv") or "auto")
-            if kv not in NEMOCHONK_KV:
-                raise ValueError("KV cache: auto, F16 or Q8 (int8)")
-            if "custom" in can["kv"]:
-                args = NCKV.without_profile(args)
-            args = set_flag(args, "--kv", kv)
+            cur_kv = str(flag(args, "--kv", "auto")).lower()
+            want_kv = str(s.get("kv") or cur_kv).lower()
+            # A form that does not know about a custom/unknown KV mode falls back to "auto";
+            # never silently erase that mode on an unrelated settings save.
+            if not (want_kv == "auto" and cur_kv not in ("auto", "f16", "fp16", "q8", "q8_0", "int8", "f32")):
+                kv = NCKV.normalize(want_kv)
+                if kv not in NEMOCHONK_KV:
+                    raise ValueError("KV cache: auto, F16 or Q8 (int8)")
+                if "custom" in can["kv"]:
+                    args = NCKV.without_profile(args)
+                args = set_flag(args, "--kv", kv)
         # The dashboard submits the whole form. Keep a larger CLI value unchanged on unrelated saves.
         current = _int(flag(args, "--parallel"), 1)
         if "parallel" in settings and _int(settings["parallel"]) != current:
@@ -1232,9 +1237,6 @@ def apply(cfg: dict, settings: dict) -> dict:
         args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
         if par > 1:   # (what the engine refuses with --parallel N: said here, not at the next start)
             bad = []
-            tpv = flag(args, "--tp")
-            if tpv not in (None, "auto") and str(tpv) not in ("0", "1"):
-                bad.append("--tp above 1")
             for fl in ("--gpu-fetch", "--snap-every", "--kv-spill"):
                 v = flag(args, fl)
                 if v is None:
@@ -1843,7 +1845,7 @@ def hy4_room_own(gpus: list | None = None) -> dict:
 
 
 def hy4_room(cfg: dict) -> dict | None:
-    """What Hy4-Flash's config has in VRAM for a context, worked out as the setup does it (maya.py's
+    """What Hy4.1-Flash's config has in VRAM for a context, worked out as the setup does it (maya.py's
     hy4_config_need_gib and hy4_usable_gib: the plan of its size and layout - installer.hy4_quant / layout - in
     tools/hy4/download.json, its --chunk and --reserve-gb): {"usable": GiB on its cards, "need": GiB by context (a
     function: the least it takes - with the latent cache in F16 rows, or in the 8-bit rows the engine's --kv auto
@@ -1869,6 +1871,7 @@ def hy4_room(cfg: dict) -> dict | None:
         # (the prompt chunk: the config's own at the context it has; at another one the page writes the layout's
         #  choice again - hy4_chunk_again - so only a chunk set by hand counts there)
         cur, own = _int(flag(args, "--max-context"), 32768), hy4_chunk_by_hand(cfg)
+        parallel = max(1, _int(flag(args, "--parallel"), 1))
         # (the drafters' room as the engine counts it: by the pack, with drafting on and off alike - the MTP block it
         #  holds, the DFly2 drafter on one GPU or with --dfly2; both: the larger once)
         mtp = hy4_has_mtp(cfg)
@@ -1877,7 +1880,8 @@ def hy4_room(cfg: dict) -> dict | None:
         def one(ctx: int, kv_fmt: bool | str):
             return maya.hy4_config_need_gib(inst.get("hy4_quant") or "", inst.get("layout") or maya.HY4_STANDARD, ctx,
                                             chunk=_int(flag(args, "--chunk")) if own or ctx == cur else None,
-                                            reserve_gb=_float(flag(args, "--reserve-gb")), q8=kv_fmt, mtp=mtp, dfly2=dfly2)
+                                            reserve_gb=_float(flag(args, "--reserve-gb")), q8=kv_fmt, mtp=mtp,
+                                            dfly2=dfly2, parallel=parallel)
 
         def need_vram(ctx: int):
             if kv in ("f16", "q8", "nvfp4", "rq4") or one(ctx, "f16") is None:
@@ -1904,7 +1908,7 @@ def hy4_room(cfg: dict) -> dict | None:
                 streamed[ctx] = maya.hy4_config_stream(
                     inst.get("hy4_quant") or "", inst.get("layout") or maya.HY4_STANDARD, ctx, usable, ram,
                     chunk=_int(flag(args, "--chunk")) if own or ctx == cur else None,
-                    reserve_gb=_float(flag(args, "--reserve-gb")), mtp=mtp, kv=kv)
+                    reserve_gb=_float(flag(args, "--reserve-gb")), mtp=mtp, kv=kv, parallel=parallel)
             return streamed[ctx]
 
         def need(ctx: int):
@@ -1974,7 +1978,8 @@ def hy4_refit(new: dict) -> dict | None:
                            layout=inst.get("layout") or maya.HY4_STANDARD,
                            pictures=flag(args, "--vision") != "off" and hy4_has_vision(new),
                            drafter=maya.hy4_dfly2_gib(inst.get("hy4_quant") or "") if dfly else 0.0,
-                           kv=flag(args, "--kv"))      # (the config's own rows: --kv q8, the faster drafting's)
+                           kv=flag(args, "--kv"),      # (the config's own rows: --kv q8, the faster drafting's)
+                           parallel=max(1, _int(flag(args, "--parallel"), 1)))
     except Exception:  # noqa: BLE001
         return None
     return None if fit.get("error") else fit
@@ -2020,42 +2025,45 @@ def hy4_chunk_again(cfg: dict, new: dict) -> tuple:
 
 
 def hy4_contexts(cfg: dict) -> list:
-    """The contexts the Models page offers for Hy4-Flash's config: those of HY4_CONTEXTS that fit its cards
+    """The contexts the Models page offers for Hy4.1-Flash's config: those of HY4_CONTEXTS that fit its cards
     (hy4_room) and those up to the one it has (the setup worked that one out); no VRAM figure: only the latter."""
     if hy4_plain(cfg):
         # (no VRAM plan: the setup's own list, and up to the model's 1M where the smallest card is large enough for the
         #  cache - maya.py's hy4_q4_contexts; the one the config has stays offered)
         cards, cur = {g["index"]: g for g in machine_gpus(cfg.get("backend") or "cuda")}, settings_of(cfg)["context"]
         vram = min((float((cards.get(i) or {}).get("vram_gb") or 0) for i in gpus_of(cfg)), default=0.0)
-        return HY4_Q4_CONTEXTS + [c for c in HY4_Q4_LONG if c <= cur or c * HY4_KV_Q8_BYTES / 2**30 <= HY4_Q4_LONG_SHARE * vram]
+        par = max(1, _int(flag(cfg.get("args") or [], "--parallel"), 1))
+        return HY4_Q4_CONTEXTS + [c for c in HY4_Q4_LONG if c <= cur or c * par * HY4_KV_Q8_BYTES / 2**30 <= HY4_Q4_LONG_SHARE * vram]
     cur, room = settings_of(cfg)["context"], hy4_room(cfg)
     return [c for c in HY4_CONTEXTS if c <= cur or (room is not None and c in room["contexts"])]
 
 
 def hy4_context_check(cfg: dict, new: dict):
-    """apply's: a ValueError where Hy4-Flash's config `new` (cfg with the page's settings) asks for a context that
+    """apply's: a ValueError where Hy4.1-Flash's config `new` (cfg with the page's settings) asks for a context that
     does not fit its cards - the engine would stop at every start from then on.  A context up to the config's own on
-    the same cards, with the same VRAM kept free and the same KV row format, passes as it is (the setup worked it out;
-    less never needs more).  True: the context fits only with KV streaming (apply then writes --kv-streaming auto)."""
+    the same cards, with the same VRAM kept free, the same KV row format and no more parallel slots, passes as it is
+    (the setup worked it out; less never needs more).  True: the context fits only with KV streaming (apply then writes
+    --kv-streaming auto)."""
     if hy4_plain(cfg):
         return False
     ctx, cur = _int(flag(new.get("args") or [], "--max-context"), 32768), settings_of(cfg)["context"]
     same = sorted(set(gpus_of(new))) == sorted(set(gpus_of(cfg))) and \
         flag(new.get("args") or [], "--reserve-gb") == flag(cfg.get("args") or [], "--reserve-gb") and \
-        flag(new.get("args") or [], "--kv") == flag(cfg.get("args") or [], "--kv")
+        flag(new.get("args") or [], "--kv") == flag(cfg.get("args") or [], "--kv") and \
+        max(1, _int(flag(new.get("args") or [], "--parallel"), 1)) <= max(1, _int(flag(cfg.get("args") or [], "--parallel"), 1))
     if same and ctx <= cur:
         return False
     room = hy4_room(new)
     if room is None:
         if ctx > cur:
-            raise ValueError(f"Context: the VRAM of this config's cards could not be read, so Hy4-Flash keeps at most "
+            raise ValueError(f"Context: the VRAM of this config's cards could not be read, so Hy4.1-Flash keeps at most "
                              f"the {cur} tokens its setup worked out")
         return False
     if room["need"](ctx) <= room["usable"]:
         return bool(room["streamed"](ctx))
     fits = [c for c in room["contexts"] if c < ctx] + ([cur] if same else [])
     cards = f"these {room['cards']} cards have" if room["cards"] > 1 else "this card has"
-    raise ValueError(f"Context: Hy4-Flash's parts that must sit on the GPU need about {room['need'](ctx):.1f} GB of VRAM "
+    raise ValueError(f"Context: Hy4.1-Flash's parts that must sit on the GPU need about {room['need'](ctx):.1f} GB of VRAM "
                      f"at {ctx} tokens; {cards} {room['usable']:.1f} GB for them - "
                      + (f"the largest that fits is {max(fits)}" if fits else "no context fits"))
 

@@ -2335,7 +2335,7 @@ __global__ void __launch_bounds__(kThreads) index_score_sdot4_kernel(
             int32_t dot = 0;
 #pragma unroll
             for (int u = 0; u < 8; ++u) {
-#if defined(__gfx906__)
+#if defined(__gfx906__) || defined(__gfx1030__)
                 dot = __builtin_amdgcn_sdot4(qp[u], k_i32[u], dot, false);
 #else
                 const int32_t qa = qp[u], kb = k_i32[u];
@@ -7479,7 +7479,7 @@ void hc_mix_split_bf16(const float* h, const uint16_t* fn16, int hcdim, int n_mi
 }
 void hc_pre_norm(const float* h, const float* mix, const float* w, int dim, int hc, int T, float eps, float* x,
                  cudaStream_t s, uint16_t* x16) {
-    if (hc == 4 && dim <= 8192) {
+    if (hc == 4 && dim <= 8192 && T > 16) {
         if ((dim & 7) == 0 && (((uintptr_t) h | (uintptr_t) x | (uintptr_t) w) & 31u) == 0u &&
             (x16 == nullptr || ((uintptr_t) x16 & 15u) == 0u)) {
             pdl_launch(hc_pre_norm4_vec8_kernel, T, 256, 0, s, h, mix, w, dim, eps, x, x16);
@@ -7504,7 +7504,7 @@ void hc_post_inplace(const float* y, float* h, const float* post, const float* c
                      cudaStream_t s, float* h_inv, float eps,
                      const float* next_pre, const float* next_w, float* next_x, uint16_t* next_x16) {
     if (next_x != nullptr && next_pre != nullptr && hc == 4 && dim <= 8192) {
-        if ((dim & 7) == 0 && (((uintptr_t) y | (uintptr_t) h | (uintptr_t) next_x | (uintptr_t) next_w) & 31u) == 0u &&
+        if (T > 16 && (dim & 7) == 0 && (((uintptr_t) y | (uintptr_t) h | (uintptr_t) next_x | (uintptr_t) next_w) & 31u) == 0u &&
             (next_x16 == nullptr || ((uintptr_t) next_x16 & 15u) == 0u)) {
             pdl_launch(hc_post_inplace4_inv_vec8_kernel<true>, T, 256, 0, s, y, h, post, comb, dim, h_inv, eps,
                        next_pre, next_w, next_x, next_x16);
@@ -7515,7 +7515,7 @@ void hc_post_inplace(const float* y, float* h, const float* post, const float* c
         return;
     }
     if (h_inv != nullptr && hc == 4) {
-        if (dim <= 8192 && (dim & 7) == 0 && (((uintptr_t) y | (uintptr_t) h) & 31u) == 0u) {
+        if (T > 16 && dim <= 8192 && (dim & 7) == 0 && (((uintptr_t) y | (uintptr_t) h) & 31u) == 0u) {
             pdl_launch(hc_post_inplace4_inv_vec8_kernel<false>, T, 256, 0, s, y, h, post, comb, dim, h_inv, eps,
                        nullptr, nullptr, nullptr, nullptr);
             return;
@@ -8005,7 +8005,7 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
             cudaGetDevice(&dev);
             if (!(sdot4_checked.load(std::memory_order_relaxed) >> dev & 1u)) {
                 cudaDeviceProp p{};
-                if (cudaGetDeviceProperties(&p, dev) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx906", 6) == 0) {
+                if (cudaGetDeviceProperties(&p, dev) == cudaSuccess && (std::strncmp(p.gcnArchName, "gfx906", 6) == 0 || std::strncmp(p.gcnArchName, "gfx1030", 7) == 0)) {
                     sdot4_cap.fetch_or(1ull << dev);
                     std::fprintf(stderr, "ds4: GPU%d (%s) the indexer's scores on sdot4 int8 (DS4_INDEX_SDOT4=1)\n", dev,
                                  p.gcnArchName);
@@ -9781,7 +9781,7 @@ void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, in
         const int t0 = p0 / r4, nt = (p1 - p0) / r4;
         if (nt <= 0) return;
         const bool pn = hc->next_x != nullptr && hc->next_pre != nullptr;
-        const bool vec8 = hc->dim <= 8192 && (hc->dim & 7) == 0 && (((uintptr_t) y16 & 15u) == 0u) &&
+        const bool vec8 = nt > 16 && hc->dim <= 8192 && (hc->dim & 7) == 0 && (((uintptr_t) y16 & 15u) == 0u) &&
                           (((uintptr_t) hc->h & 31u) == 0u) &&
                           (!pn || ((((uintptr_t) hc->next_x | (uintptr_t) hc->next_w) & 31u) == 0u &&
                                    (hc->next_x16 == nullptr || ((uintptr_t) hc->next_x16 & 15u) == 0u)));

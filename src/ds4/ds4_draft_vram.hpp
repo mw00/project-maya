@@ -213,6 +213,38 @@ inline bool draft_late_allow_shrink(size_t draft_reserve_b, bool loaded) {
     return draft_reserve_b == 0 || loaded;
 }
 
+// (#2162) Minimum post-plan late-allocation headroom floor on discrete HIP GPUs (e.g. RX 7900 XTX 24 GB)
+// when --reserve-mib is below 512 MiB on a cold start (before vram-late.txt has measured late allocations).
+// ROCm/HIP lazy code-object loading, rocBLAS/hipBLASLt workspaces, and post-plan runtime scratch can exhaust
+// a low reserve (e.g. 256 MiB) and fail on the first request with HSA_STATUS_ERROR_INVALID_CODE_OBJECT
+// ("no kernel image"). Returns extra bytes to hold beside reserve_b (32 MiB steps, capped at min(1 GiB, tot/4));
+// returns 0 on CUDA, integrated UMA APUs, explicit MAYA_DS4_LATE_MB overrides, or reserve_b >= 512 MiB.
+inline size_t hip_cold_late_floor_bytes(size_t reserve_b, size_t total_vram_b, bool is_hip,
+                                        bool is_integrated, bool fixed_override) {
+    if (!is_hip || is_integrated || fixed_override) return 0u;
+    constexpr size_t kHipMinTotalHeadroom = (size_t) 512u << 20;
+    if (reserve_b >= kHipMinTotalHeadroom) return 0u;
+    const size_t raw = draft_round_up_step(kHipMinTotalHeadroom - reserve_b);
+    const size_t cap = total_vram_b > 0 ? std::min((size_t) 1024u << 20, total_vram_b / 4u) : raw;
+    return std::min(raw, cap);
+}
+
+// (#2162) Startup safety check for discrete HIP GPUs after load + BLAS warmup finish:
+//   2 = critical (< 192 MiB free with low reserve): refuse start cleanly with an actionable error instead of
+//       letting the first request crash with HSA_STATUS_ERROR_INVALID_CODE_OBJECT ("no kernel image");
+//   1 = risky (< 384 MiB free with low reserve < 512 MiB): emit an explicit warning to raise --reserve-mib;
+//   0 = safe (or non-HIP / integrated UMA).
+inline int hip_post_load_headroom_risk(size_t free_b, size_t reserve_b, bool is_hip, bool is_integrated) {
+    if (!is_hip || is_integrated) return 0;
+    constexpr size_t kHipMinTotalHeadroom = (size_t) 512u << 20;
+    constexpr size_t kHipWarnFree         = (size_t) 384u << 20;
+    constexpr size_t kHipCriticalFree     = (size_t) 192u << 20;
+    if (reserve_b >= kHipMinTotalHeadroom) return 0;
+    if (free_b < kHipCriticalFree) return 2;
+    if (free_b < kHipWarnFree) return 1;
+    return 0;
+}
+
 // Exact per-member slot trimming for a multi-GPU TP group (EXL3 uneven split128, GGUF uneven blocks, or FITQ):
 // Each entry represents a layer in the group with its current planned n_vram, whether it is split across all TP
 // members (`split == true`, e.g. trunk layers) or single-device (`split == false`, e.g. MTP blocks), and the exact

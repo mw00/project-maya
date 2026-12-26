@@ -11,8 +11,8 @@ FLAGS = ("--kv", "--k", "--v", "--kv-tail", "--kv-kvarn-iters")
 def normalize(value: str) -> str:
     mode = str(value).lower()
     mode = {"q8_0": "q8", "int8": "q8", "fp16": "f16"}.get(mode, mode)
-    if mode not in ("auto", "q8", "f16", "f32"):
-        raise ValueError("KV cache needs auto, F16, Q8 or F32")
+    if mode not in ("auto", "q8", "f16", "f32", "seal4"):
+        raise ValueError("KV cache needs auto, F16, Q8, F32 or seal4")
     return mode
 
 
@@ -72,7 +72,7 @@ def profile(args: list, context: int, backend: str) -> Profile | None:
         k, v = int(options["--k"][-1]), int(options["--v"][-1])
     elif "--kv-kvarn-iters" in options:
         raise ValueError("--kv-kvarn-iters requires KVarN")
-    elif options.get("--kv", "f16") not in ("auto", "f16", "fp16", "q8", "f32"):
+    elif options.get("--kv", "f16") not in ("auto", "f16", "fp16", "q8", "f32", "seal4"):
         raise ValueError("Invalid --kv for custom cache")
     for flag in ("--kv-tail", "--kv-kvarn-iters"):
         if flag in options and not re.fullmatch("[0-9]+", options[flag]):
