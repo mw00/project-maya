@@ -143,6 +143,16 @@ public:
     /// `logits_out` is null, runs exact GPU-side Gumbel-Max plain sampling without copying logits to the host.
     bool forward(const int* ids, int n, int64_t pos0, int want, float* logits_out, std::string& err,
                  const SampleSpec* samp = nullptr);
+    /// One slot's 1-token decode entry for forward_batch() (--parallel N).
+    struct BatchSlot {
+        int seq = 0;      // conversation slot [0, n_seq())
+        int tok = 0;      // input token id
+        int64_t pos = 0;  // position in this slot's KV cache
+    };
+    /// Batched 1-token decode across B active conversations (1 <= B <= min(n_seq(), 8)) sharing all dense, attention
+    /// projection, output head, and TP all-reduce passes while reading/writing each slot's own KV/indexer caches.
+    bool forward_batch(const BatchSlot* slots, int B, float* logits_out, std::string& err,
+                       const SampleSpec* samp = nullptr);
     /// The MTP block's drafts (Options::mtp): up to n tokens after `tok` at position pos (the caches hold the positions
     /// before it), each MTP step's top token and its probability, stopping after one below `floor`.  A forward keeps
     /// the block's caches in step with the trunk's (every forward runs it over its tokens), so the drafts after an

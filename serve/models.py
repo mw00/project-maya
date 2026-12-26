@@ -1232,9 +1232,6 @@ def apply(cfg: dict, settings: dict) -> dict:
         args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
         if par > 1:   # (what the engine refuses with --parallel N: said here, not at the next start)
             bad = []
-            tpv = flag(args, "--tp")
-            if tpv not in (None, "auto") and str(tpv) not in ("0", "1"):
-                bad.append("--tp above 1")
             for fl in ("--gpu-fetch", "--snap-every", "--kv-spill"):
                 v = flag(args, fl)
                 if v is None:

@@ -383,7 +383,7 @@ struct Mat {
 };
 
 struct Layer {
-    int il = 0, gpu = -1, H = 0;
+    int il = 0, gpu = -1, H = 0, cache_idx = -1;
     bool swa = false, ix = false, dense = false;
     int eg = -1;                 // its Engram module (-1: none)
     float base = 1e4f;
@@ -1500,8 +1500,8 @@ struct Model::Impl {
     bool ablate_loaded() const { return !abl_on.empty(); }
     bool ablating() const {
         if (abl_suppress || abl_on.empty()) return false;
-        const int sq = cur_ >= 0 && cur_ < (int) abl_on.size() ? cur_ : 0;
-        return abl_on[(size_t) sq] != 0;
+        const int sq = batch_n > 0 ? batch_slots[0].seq : cur_;
+        return (sq >= 0 && sq < (int) abl_on.size()) ? (abl_on[(size_t) sq] != 0) : (abl_on[0] != 0);
     }
     // Applies post-norm + optional refusal ablation (or MAYA_ABLATE_CAPTURE read-out) + hc_post.
     // When !ablating(), executes the exact original fused hc_post_norm_part / hc_post_norm path (zero overhead, bit-exact).
@@ -1536,6 +1536,8 @@ struct Model::Impl {
     int n_seq_ = 1;                      // Model::n_seq()
     size_t cache_copies() const { return n_seq_ > 1 ? (size_t) n_seq_ : 1; }   // (PR2) cache sets to plan for; N=1 -> 1
     int cur_ = 0;                        // the bound slot
+    int batch_n = 0;                     // >0 during Model::forward_batch (T == batch_n <= W)
+    Model::BatchSlot batch_slots[W] = {};
     struct SessionCache {
         uint16_t* kv = nullptr;          // latent cache (a row a position, or the SWA layer's ring)
         float* pooled = nullptr;         // indexer pooled keys
@@ -1632,10 +1634,22 @@ struct Model::Impl {
         ext_rebind();
     }
     // Allocate one more full set of caches per extra slot, after the load's ordinary allocation.  N=1 is a no-op.
+    k::KvHost hs_for(const Layer& l, const SessionCache& sc) const {
+        return l.res > 0 ? k::KvHost{sc.tag, sc.hrows, l.hidx, l.htag, l.hidx ? l.hres : 0} : k::KvHost{};
+    }
+    k::KvHost hs_store_for(const Layer& l, const SessionCache& sc, int seq) const {
+        if (l.res <= 0) return {};
+        return k::KvHost{sc.tag, (l.tpm > 0 && seq == 0) ? nullptr : sc.hrows, l.hidx, l.htag, l.hidx ? l.hres : 0};
+    }
     bool session_alloc(std::string& err) {
         if (n_seq_ <= 1) return true;
         cache_layers_.clear();
-        auto add = [&](Layer& l) { if (l.kv != nullptr || l.pooled != nullptr || l.ivg != nullptr) cache_layers_.push_back(&l); };
+        auto add = [&](Layer& l) {
+            if (l.kv != nullptr || l.pooled != nullptr || l.ivg != nullptr) {
+                l.cache_idx = (int) cache_layers_.size();
+                cache_layers_.push_back(&l);
+            }
+        };
         for (Layer& l : L) add(l);
         for (auto& ml : TL) for (Layer& l : ml) add(l);
         for (auto& hl : hel) for (auto& ml : hl.L) for (Layer& l : ml) add(l);
@@ -4665,8 +4679,9 @@ struct Model::Impl {
             const char* mt_all = std::getenv("HY4_TP_P2P_MAX_T");
             const char* mt_attn = std::getenv("HY4_TP_P2P_ATTN_MAX_T");
             const char* mt_ffn = std::getenv("HY4_TP_P2P_FFN_MAX_T");
-            tp_p2p_attn_max_t = mt_attn ? std::atoi(mt_attn) : (mt_all ? std::atoi(mt_all) : 3);
-            tp_p2p_ffn_max_t = mt_ffn ? std::atoi(mt_ffn) : (mt_all ? std::atoi(mt_all) : 3);
+            const int def_mt = n_seq_ > 1 ? std::max(3, std::min(W, n_seq_)) : 3;
+            tp_p2p_attn_max_t = mt_attn ? std::atoi(mt_attn) : (mt_all ? std::atoi(mt_all) : def_mt);
+            tp_p2p_ffn_max_t = mt_ffn ? std::atoi(mt_ffn) : (mt_all ? std::atoi(mt_all) : def_mt);
             tp_p2p_attn_max_t = std::max(0, std::min(W, tp_p2p_attn_max_t));
             tp_p2p_ffn_max_t = std::max(0, std::min(W, tp_p2p_ffn_max_t));
             const int max_t = std::max(tp_p2p_attn_max_t, tp_p2p_ffn_max_t);
@@ -5988,6 +6003,9 @@ struct Model::Impl {
             err = "GPU " + std::to_string(gp.dev) + ": cuBLAS did not start";
             return false;
         }
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        if (use_blas && gp.cc >= 70 && gp.cc < 80) (void) cublasSetMathMode(gp.blas, CUBLAS_TENSOR_OP_MATH);
+#endif
         // (the second stream: only for a GPU's own scratch - not for a size-only pass, arena_bytes' stand-in GPU)
         gp.ixf = !only_bytes && (hs_on ? ix_fork == 1 : fork_wanted(gp.dev, ix_fork));
         gp.atf = !only_bytes && (hs_on ? attn_fork == 1 : fork_wanted(gp.dev, attn_fork));
@@ -6096,11 +6114,6 @@ struct Model::Impl {
         // cache_copies() = n_seq_ (N=1 -> 1), so expert placement must reserve all N cache sets here.
         n_seq_ = std::max(1, o.parallel);
         if (n_seq_ > 1) {   // (PR2) --parallel N: features that are single-conversation today are refused, not half-shared
-            if (o.tp > 1) {
-                err = "--parallel N: tensor parallel is not supported with multiple conversations (--tp 0)";
-                return false;
-            }
-            if (o.tp < 0) o.tp = 0;   // (--parallel: the layers split over the GPUs; tensor parallel is not tried)
             if (o.snap_every > 0) {
                 err = "--parallel N: --snap-every (restore points) is not supported with multiple conversations";
                 return false;
@@ -8873,7 +8886,7 @@ struct Model::Impl {
         if (!attn_core(l, gp, T, p0, err, tpm, v, false, xa_pre)) return false;
         if (tpm >= 0) {
             mark(tpm, gp, l.il, 1);
-            all_reduce(tpm, gp, T, v, &l, 1);
+            all_reduce(tpm, gp, gp.y, (size_t) T * g.n_embd, v, true, &l, 1, T);
             mark(tpm, gp, l.il, 2);
         }
         hc_post_write(gp, gp.x, gp.y, T, gp.post, l.post_attn, tpm, next_fn, dump || inject ? gp.cur : nullptr, true);
@@ -8916,7 +8929,7 @@ struct Model::Impl {
         // (a token window's layer without an indexer: the query's chain - q_a, its norm, q_b, the rotation, k_b - on the
         //  stream, the cache's row and the gate - kv_a and the gate's GEMVs, kv_store - beside it on the side stream,
         //  joined before the attention.  The same GEMVs a job each: the same sums.  HY4_ATTN_FORK=0: one launch, in line)
-        const bool afork = !l.ix && T <= W && gp.atf && gp.s4 != nullptr && !dump && !inject;
+        const bool afork = !l.ix && T <= W && batch_n == 0 && gp.atf && gp.s4 != nullptr && !dump && !inject;
         static const bool hip_win_wmma =
             std::getenv("HY4_ATTN_WIN_WMMA") && std::atoi(std::getenv("HY4_ATTN_WIN_WMMA")) != 0;
         // Inside dense_max on sm_70+ with H <= 8, dense attn_prompt with FP16 qcat/o + large sub-batch is much faster
@@ -8973,7 +8986,7 @@ struct Model::Impl {
         }
         // (the token path, q8f: the norm writes qr's int8 rows for q_b - and for the forked indexer's ix_q_b beside it)
         const bool f8 = q8f(T);
-        const bool fork8 = l.ix && T <= W && gp.ixf && gp.s4 != nullptr && !dump && !inject;
+        const bool fork8 = l.ix && T <= W && batch_n == 0 && gp.ixf && gp.s4 != nullptr && !dump && !inject;
         bool qr_pre = false;
 #if !defined(MAYA_USE_HIP) && defined(MAYA_HY4_HAS_SM120A)
         if (!l.ix && !f8 && !dump && !inject && g.q_lora <= 2048 && l.q_b.k == g.q_lora &&
@@ -9004,7 +9017,7 @@ struct Model::Impl {
         // (a token window's indexer on its own stream from here - HY4_IX_FORK=0: in line.  Both chains are short kernels,
         //  each waiting for the one before it; side by side the layer waits for the longer one only.  The same kernels
         //  on the same inputs: the same picks)
-        const bool fork = l.ix && T <= W && gp.ixf && gp.s4 != nullptr && !dump && !inject;
+        const bool fork = l.ix && T <= W && batch_n == 0 && gp.ixf && gp.s4 != nullptr && !dump && !inject;
         if (fork) {
             CK(cudaEventRecord(gp.evf, s));
             CK(cudaStreamWaitEvent(gp.s4, gp.evf, 0));
@@ -9108,10 +9121,18 @@ struct Model::Impl {
         }
         ok = ok && mm(gp, l.q_b, gp.qr, g.q_lora, T, gp.q, ldq_qb, 1.0f, qr_pre, false, hip_qb_f16);
         part(gp, "attn: q_a, kv_a, gate, q_b", T);
-        if (!afork)
+        if (batch_n > 0) {
+            for (int b = 0; b < T; ++b) {
+                SessionCache& sc = sessions_[(size_t) batch_slots[b].seq].caches[(size_t) l.cache_idx];
+                k::kv_store(gp.kvr + (size_t) b * KR, 1, KL, R, l.kv_a_norm, g.eps, gp.pos + b, l.base, sc.kv,
+                            l.res > 0 ? l.res : l.ring, s, (int) kv_fmt, hs_store_for(l, sc, batch_slots[b].seq));
+                if (l.res > 0) sc.hi = std::max(sc.hi, batch_slots[b].pos + 1);
+            }
+        } else if (!afork) {
             k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, (int) kv_fmt,
                         l.hs_store());
-        if (df.on && df.tp_shadow && tpm == 0 && !l.ext && l.res == 0) {
+        }
+        if (!batch_n && df.on && df.tp_shadow && tpm == 0 && !l.ext && l.res == 0) {
             const int dsl = df.slot(l.il);
             if (dsl >= 0) {
                 const size_t rb = kv_rb();
@@ -9130,7 +9151,7 @@ struct Model::Impl {
                 }
             }
         }
-        if (l.res > 0) l.hi = std::max(l.hi, p0 + T);
+        if (l.res > 0 && batch_n == 0) l.hi = std::max(l.hi, p0 + T);
         Deq dq;
         // Prompt FP16 attention pipeline: keep qcat & o in FP16 end-to-end across k_b -> attn_prompt -> v_b -> sigmoid_mul
         // (eliminates 4 full FP16<->FP32 conversion passes per layer!)
@@ -9213,7 +9234,66 @@ struct Model::Impl {
         const bool vb8 = f8 && KL == 512 && l.v_b.k == KL && l.v_b.type != kF32 && l.v_b.type != kBF16;
         bool vb_pre = false;
         bool ix_joined = true;
-        if (l.ix) {
+        if (l.ix && batch_n > 0) {
+            const int D = g.ix_dim, IH = g.ix_heads, KP = g.ix_kpool;
+            const int npool_ld = (int) (o.max_ctx / KP + 1), maxk = g.ix_top_k + KP;
+            const int top = g.ix_top_k / KP - 1;
+            bool all_ix_all = !dump && !inject && !ix_check;
+            if (t_tp_cap) {
+                all_ix_all = all_ix_all && t_tp_cap_ix_all;
+            } else {
+                for (int b = 0; b < T && all_ix_all; ++b)
+                    if (batch_slots[b].pos / KP > top) all_ix_all = false;
+            }
+            if (!all_ix_all) {
+                ok = ok && mm(gp, l.ix_q_b, gp.qr, g.q_lora, T, gp.iq, (size_t) IH * D, 1.0f, false);
+                k::rope(gp.iq, T, IH, D, (size_t) IH * D, D - R, R, gp.pos, l.base, s);
+            }
+            const bool ik_pre = k::rmsnorm(gp.ik, D, T, D, l.ix_k_norm, g.eps, gp.ik, D, s, q8o(f8, gp.xq, gp.xd));
+            ok = ok && mm_multi(gp, {{&l.ix_val, gp.ivt, (size_t) 2 * D}, {&l.ix_gate, gp.ivt + D, (size_t) 2 * D}},
+                                gp.ik, D, T, ik_pre);
+            if (!all_ix_all)
+                ok = ok && mm(gp, l.ix_proj, gp.xa, E, T, gp.wt, IH, 1.0f / std::sqrt((float) D * IH));
+            for (int b = 0; b < T; ++b) {
+                SessionCache& sc = sessions_[(size_t) batch_slots[b].seq].caches[(size_t) l.cache_idx];
+                const int64_t pb = batch_slots[b].pos;
+                k::store_rows(gp.ivt + (size_t) b * 2 * D, 1, 2 * D, sc.ivg, ring, gp.pos + b, s, kv_8bit());
+                if (t_tp_cap) {
+                    k::ix_pool_dev(sc.ivg, ring, gp.pos + b, 1, KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
+                                   sc.pooled, s, kv_8bit());
+                } else {
+                    const int64_t g0 = pb / KP, g1 = (pb + 1) / KP;
+                    if (g1 > g0)
+                        k::ix_pool(sc.ivg, ring, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
+                                   sc.pooled, s, kv_8bit());
+                }
+                const bool wrapped_b = !t_tp_cap && l.res > 0 && sc.hi > l.res;
+                const bool ix_all_b = !dump && !inject && !ix_check && (t_tp_cap ? t_tp_cap_ix_all : (pb / KP <= top));
+                if (ix_all_b && !wrapped_b) {
+                    k::pos_plus1(gp.pos + b, 1, gp.knk + b, s);
+                    k::attention(gp.qcat + (size_t) b * H * KR, 1, H, KL, R, sc.kv, 0, nullptr, 0, nullptr, gp.knk + b,
+                                 maxk, scale, l.sinks, gp.ws, gp.o + (size_t) b * H * KL, s, (int) kv_fmt);
+                } else {
+                    if (!ix_all_b)
+                        k::ix_score(gp.iq + (size_t) b * IH * D, gp.wt + (size_t) b * IH, 1, IH, D, sc.pooled,
+                                    gp.pos + b, KP, t_tp_cap ? t_tp_cap_npool : (int) (pb / KP), gp.score, npool_ld, s,
+                                    kv_8bit(), top);
+                    k::ix_select(gp.score, npool_ld, 1, gp.pos + b, KP, top, gp.keys + (size_t) b * maxk, maxk,
+                                 gp.knk + b, s);
+                    if (wrapped_b) {
+                        k::kv_pick(sc.kv, l.res, kv_rb(), gp.keys + (size_t) b * maxk, maxk, gp.knk + b, 1, gp.kpick, s,
+                                   hs_for(l, sc));
+                        k::attention(gp.qcat + (size_t) b * H * KR, 1, H, KL, R, gp.kpick, 0, nullptr, 0, gp.plo,
+                                     gp.knk + b, maxk, scale, l.sinks, gp.ws, gp.o + (size_t) b * H * KL, s,
+                                     (int) kv_fmt);
+                    } else {
+                        k::attention(gp.qcat + (size_t) b * H * KR, 1, H, KL, R, sc.kv, 0, gp.keys + (size_t) b * maxk,
+                                     maxk, nullptr, gp.knk + b, maxk, scale, l.sinks, gp.ws, gp.o + (size_t) b * H * KL,
+                                     s, (int) kv_fmt);
+                    }
+                }
+            }
+        } else if (l.ix) {
             // the indexer: its query, the window's pooling rows, the groups they complete, every token's picks
             const int D = g.ix_dim, IH = g.ix_heads, KP = g.ix_kpool;
             const int npool_ld = (int) (o.max_ctx / KP + 1), maxk = g.ix_top_k + KP;
@@ -9578,6 +9658,12 @@ struct Model::Impl {
             } else {
                 k::attention(gp.qcat, T, H, KL, R, l.kv, 0, df.cur_keys, df.ldk, nullptr, df.cur_nk, df.ldk, scale, l.sinks,
                              df.ws ? df.ws : gp.ws, gp.o, s, (int) kv_fmt);
+            }
+        } else if (batch_n > 0) {
+            for (int b = 0; b < T; ++b) {
+                SessionCache& sc = sessions_[(size_t) batch_slots[b].seq].caches[(size_t) l.cache_idx];
+                k::attention(gp.qcat + (size_t) b * H * KR, 1, H, KL, R, sc.kv, l.ring, nullptr, 0, gp.lo + b,
+                             gp.nk + b, g.n_swa, scale, l.sinks, gp.ws, gp.o + (size_t) b * H * KL, s, (int) kv_fmt);
             }
         } else {
             if (afork) CK(cudaStreamWaitEvent(s, gp.evj, 0));   // (the cache's rows and the gate: before the attention)
@@ -10247,7 +10333,7 @@ struct Model::Impl {
                 return;
             }
         }
-#if defined(MAYA_USE_SYCL)
+#if !defined(MAYA_USE_HIP)
         if (!(again && std::atoi(again) != 0) && G.size() == 1 && r.layers[0] > 0 && G[0].h2d_gbs >= 4.0) {
             r.lane_us = r.probe_lane_us > 0.0 ? r.probe_lane_us : 65.0;
             r.str_us[0] = 1000.0 / G[0].h2d_gbs * 1.45;
@@ -12805,10 +12891,6 @@ struct Model::Impl {
             if (!expert_fat(l, gp, a, e, b[(size_t) e], b[(size_t) e + 1] - b[(size_t) e], err)) return false;
         part(gp, "experts: busy ones as FP16 GEMMs", T);
         iq::SetArgs d = a;
-        if (l.td != iq::kIQ2_XXS && l.td != iq::kIQ3_XXS && l.td != iq::kIQ4_XS) {
-            d.tiles = nullptr;
-            d.n_tiles = 0;
-        }
         d.xf = nullptr;
         d.idx = nullptr;
         d.xh = gp.sh16;
@@ -13139,9 +13221,6 @@ struct Model::Impl {
         // (the bounce's halves and the host maps are the next call's: their DMA copies done; compute overlaps across layers)
         CK(cudaEventSynchronize(gp.ev_in[0]));
         CK(cudaEventSynchronize(gp.ev_in[1]));
-#if !defined(MAYA_USE_SYCL)
-        CK(cudaStreamSynchronize(s));
-#endif
         return true;
     }
 
@@ -13643,10 +13722,10 @@ struct Model::Impl {
                         static const bool hyb_on = [] {
                             const char* e = std::getenv("HY4_HYBRID_PF");
                             if (e && *e) return std::atoi(e) != 0;
-#if defined(MAYA_USE_HIP)
-                            return true;
-#else
+#if defined(MAYA_USE_SYCL)
                             return false;
+#else
+                            return true;
 #endif
                         }();
                         static const int hyb_min_t = [] {
@@ -13672,7 +13751,7 @@ struct Model::Impl {
 #if defined(MAYA_USE_HIP)
                                 return 0.95;
 #else
-                                return 0.6;
+                                return 1.0;
 #endif
                             }();
                             const double blob_mb = (double) l.blob * 1e-6;
@@ -14036,13 +14115,14 @@ struct Model::Impl {
         auto cid = [&](int tk) -> int64_t {
             return tk < 0 || tk >= eg.vocab ? -1 : (int64_t) eg.token_map[(size_t) tk];
         };
-        const int64_t p = p0 + t;
+        const int64_t p = batch_n > 0 ? batch_slots[t].pos : (p0 + t);
+        const std::vector<int>& toks_v = batch_n > 0 ? sessions_[(size_t) batch_slots[t].seq].tokens : tokens;
         uint64_t toks[8];
-        const int64_t c0 = cid(tokens[(size_t) p]);
+        const int64_t c0 = cid(toks_v[(size_t) p]);
         const bool dead = c0 < 0;
         toks[0] = (uint64_t) (dead ? eg.pad : c0);
         for (int sft = 1; sft < n; ++sft) {
-            const int64_t c = p - sft < 0 ? -1 : cid(tokens[(size_t) (p - sft)]);
+            const int64_t c = p - sft < 0 ? -1 : cid(toks_v[(size_t) (p - sft)]);
             toks[sft] = (uint64_t) (c < 0 ? eg.pad : c);
         }
         uint64_t rolling = toks[0] * mult[0];
@@ -14076,13 +14156,14 @@ struct Model::Impl {
         auto cid = [&](int tk) -> int64_t {
             return tk < 0 || tk >= eg.vocab ? -1 : (int64_t) eg.token_map[(size_t) tk];
         };
-        const int64_t p = p0 + t;
+        const int64_t p = batch_n > 0 ? batch_slots[t].pos : (p0 + t);
+        const std::vector<int>& toks_v = batch_n > 0 ? sessions_[(size_t) batch_slots[t].seq].tokens : tokens;
         uint64_t toks[8];
-        const int64_t c0 = cid(tokens[(size_t) p]);
+        const int64_t c0 = cid(toks_v[(size_t) p]);
         const bool dead = c0 < 0;
         toks[0] = (uint64_t) (dead ? eg.pad : c0);
         for (int sft = 1; sft < n; ++sft) {
-            const int64_t c = p - sft < 0 ? -1 : cid(tokens[(size_t) (p - sft)]);
+            const int64_t c = p - sft < 0 ? -1 : cid(toks_v[(size_t) (p - sft)]);
             toks[sft] = (uint64_t) (c < 0 ? eg.pad : c);
         }
         const bool do_willneed = allow_willneed && !direct_inline && !eg_io.direct_active() && eg_willneed_on();
@@ -15714,7 +15795,7 @@ struct Model::Impl {
                 else tok_row(tok_type, row, E, h_x + (size_t) t * E);   // ([T][E]: the GPUs copy each row into the hc streams)
             }
         }
-        if (!imgs.empty()) image_rows(p0, T, h_x);   // (a picture's image tokens: its rows)
+        if (!imgs.empty() && batch_n == 0) image_rows(p0, T, h_x);   // (a picture's image tokens: its rows)
         const double te = now_s();
         const int n_look = pk.eg.modules * T;
         eg_wait = (tp > 1 || (!hs_on && !pp_live.load(std::memory_order_relaxed))) && T <= W && eg_async &&
@@ -15818,7 +15899,7 @@ struct Model::Impl {
             }
         }
         for (int t = 0; t < T; ++t) {
-            const int64_t p = p0 + t;
+            const int64_t p = batch_n > 0 ? batch_slots[t].pos : (p0 + t);
             hp[t] = (int) p;
             hp[Tc + t] = (int) std::max<int64_t>(0, p - g.n_swa + 1);
             hp[2 * Tc + t] = (int) (p - hp[Tc + t] + 1);
@@ -16399,7 +16480,7 @@ struct Model::Impl {
                         CK(cudaMemcpyAsync(logits_out, lgp.logits, sizeof(float) * want * g.n_vocab,
                                            cudaMemcpyDeviceToHost, lgp.s));
                     for (Layer& l : L)
-                        if (l.res > 0) l.hi = std::max(l.hi, p0 + T);
+                        if (l.res > 0 && batch_n == 0) l.hi = std::max(l.hi, p0 + T);
                     sst().experts += (int64_t) T * g.n_used * (g.n_layer - g.n_dense_lead);
                     CK(cudaStreamSynchronize(lgp.s));
                     hs_stop(true);
@@ -16762,7 +16843,13 @@ struct Model::Impl {
                 q8o(q8f(T) && want == T && out.type != kBF16 && out.type != kF32, hg.xq, hg.xd));
             dbg("result_norm", -1, hg, hg.hcur + (size_t) (T - 1) * E, 1, E);
         }
-        k::store_rows(hg.hcur, T, E, hring, ring, hg.pos, hg.s);
+        if (batch_n > 0) {
+            for (int b = 0; b < T; ++b)
+                k::store_rows(hg.hcur + (size_t) b * E, 1, E, sessions_[(size_t) batch_slots[b].seq].hring, ring,
+                              hg.pos + b, hg.s);
+        } else {
+            k::store_rows(hg.hcur, T, E, hring, ring, hg.pos, hg.s);
+        }
         if (want > 0 && head_tp) {   // (its rows of the head: the members' beside it - member_head)
             const int r0 = tp * head_rows, nr = g.n_vocab - r0;
             if (!mm(hg, out, hg.hcur + (size_t) (T - want) * E, E, want, hg.logits, (size_t) nr, 1.0f, out_pre)) {
@@ -16805,7 +16892,7 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(logits_out, hg.logits, sizeof(float) * want * g.n_vocab, cudaMemcpyDeviceToHost, hg.s));
             }
         }
-        if (M.mtp && (T > W || mtp_eager)) {
+        if (!batch_n && M.mtp && (T > W || mtp_eager)) {
             if (p0 > mtp_done && !mtp_catch_up(p0, err)) return false;
             mtp_settle();   // (mtp_hin and hm.pos rewritten below: the queued pass first)
             // the MTP block's input rows: the state a position before each token (the first: the ring's, the rest: this
@@ -18200,17 +18287,31 @@ struct Model::Impl {
         auto& Ls = TL[(size_t) m];
         bool launched_graph = false;
 #if !defined(MAYA_USE_HIP)
-        if (tp_graph_on && !maya::ablcap::on() && T <= W && !staggered(T) && !dump && !inject && !tp_prof && !tp_ev && !check_tp &&
+        if (batch_n <= 8 && tp_graph_on && !maya::ablcap::on() && T <= W && !staggered(T) && !dump && !inject && !tp_prof && !tp_ev && !check_tp &&
             gp.vbase != nullptr && tp_vbase != nullptr && gp.heads_one >= 0 && o.profile_out.empty() &&
             kv_res() == 0 && g.ix_kpool > 0) {
             bool all_res = true;
             for (const Layer& l : Ls)
                 if (!l.dense && l.partial()) { all_res = false; break; }
             if (all_res) {
-                const bool ix_all = g.ix_top_k > 0 && g.ix_kpool > 0 && p0 + T <= (int64_t) g.ix_top_k;
-                const uint64_t gkey = (uint64_t) T | (ix_all ? 0x100ull : 0ull) | (ablating() ? 0x200ull : 0ull);
+                bool ix_all = g.ix_top_k > 0 && g.ix_kpool > 0 && p0 + T <= (int64_t) g.ix_top_k;
+                uint64_t bkey = 0;
+                if (batch_n > 0) {
+                    ix_all = g.ix_top_k > 0 && g.ix_kpool > 0;
+                    for (int b = 0; b < batch_n; ++b) {
+                        if (batch_slots[b].pos + 1 > (int64_t) g.ix_top_k) ix_all = false;
+                        bkey |= ((uint64_t) (batch_slots[b].seq & 0xf) << (4 * b));
+                    }
+                }
+                const uint64_t gkey = (uint64_t) T | (ix_all ? 0x100ull : 0ull) | (ablating() ? 0x200ull : 0ull) |
+                                      (batch_n > 0 ? (0x400ull | (bkey << 16)) : ((uint64_t) cur_ << 16));
                 auto it = gp.tp_graphs.find(gkey);
                 if (it == gp.tp_graphs.end()) {
+                    if (gp.tp_graphs.size() >= 32) {
+                        for (auto& [k2, ex2] : gp.tp_graphs)
+                            if (ex2) cudaGraphExecDestroy(ex2);
+                        gp.tp_graphs.clear();
+                    }
                     const double tg0 = now_s();
                     cudaGraph_t gr = nullptr;
                     cudaGraphExec_t ex = nullptr;
@@ -18953,7 +19054,7 @@ struct Model::Impl {
                 if (!head_tail(ids + off, want, p0 + off, want, logits_out, err)) ok = false;
             }
         }
-        if (ok && df.on && df.tp_shadow) {
+        if (ok && !batch_n && df.on && df.tp_shadow) {
             Gpu& hg = G[(size_t) head_gpu];
             CK(cudaSetDevice(hg.dev));
             cudaStream_t sh = df.s_h2d ? df.s_h2d : hg.s;
@@ -20090,6 +20191,90 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
     }
     m->hot.rec = false;
     if (m->inject) m->inject_report();
+    return true;
+}
+bool Model::forward_batch(const BatchSlot* slots, int n, float* logits_out, std::string& err,
+                          const SampleSpec* samp) {
+    if (n <= 0 || n > W || n > m->n_seq_) {
+        err = "forward_batch: invalid batch size " + std::to_string(n);
+        return false;
+    }
+    if (n == 1) {
+        seq_bind(slots[0].seq);
+        return forward(&slots[0].tok, 1, slots[0].pos, 1, logits_out, err, samp);
+    }
+    if (m->n_seq_ <= 1) {
+        err = "forward_batch: requires --parallel N (N > 1)";
+        return false;
+    }
+    if (m->sessions_.size() < (size_t) m->n_seq_) {
+        err = "forward_batch: sessions not allocated";
+        return false;
+    }
+    m->save_state(m->sessions_[(size_t) m->cur_]);
+    int ids[W];
+    bool seen[W] = {};
+    for (int b = 0; b < n; ++b) {
+        const int seq = slots[b].seq;
+        if (seq < 0 || seq >= m->n_seq_ || (seq < W && seen[seq])) {
+            err = "forward_batch: invalid or duplicate seq " + std::to_string(seq);
+            return false;
+        }
+        if (seq < W) seen[seq] = true;
+        if (slots[b].pos < 0 || slots[b].pos >= m->o.max_ctx) {
+            err = "forward_batch: position " + std::to_string(slots[b].pos) + " outside max_ctx";
+            return false;
+        }
+        if (slots[b].tok < 0 || slots[b].tok >= m->g.n_vocab) {
+            err = "forward_batch: token id " + std::to_string(slots[b].tok) + " outside vocabulary";
+            return false;
+        }
+        ids[b] = slots[b].tok;
+    }
+    m->tops_n = 0;
+    m->samps_n = 0;
+    m->topk_n = 0;
+    m->cur_samp = samp;
+    m->last_samp_drafts = {};
+    struct ClearBatch {
+        Impl* im;
+        ~ClearBatch() {
+            im->cur_samp = nullptr;
+            im->batch_n = 0;
+        }
+    } clear_batch{m.get()};
+    m->hot.rec = false;
+    for (int b = 0; b < n; ++b) {
+        Impl::SessionState& S = m->sessions_[(size_t) slots[b].seq];
+        const int64_t pos = slots[b].pos;
+        S.ring_lo = ring_lo_at(pos, S.ring_lo, S.end, m->ring);
+        snap_drop(S.snaps, pos);
+        S.tokens.resize((size_t) pos);
+        S.tokens.push_back(slots[b].tok);
+        S.mtp_done = std::min(S.mtp_done, pos);
+        S.mtp_apos = -1;
+        S.end = pos;
+        m->batch_slots[b] = slots[b];
+    }
+    if (!m->lend_enter(n, err)) {
+        m->name_fault(err);
+        return false;
+    }
+    m->batch_n = n;
+    if (!m->window(ids, n, slots[0].pos, n, logits_out, err)) {
+        m->name_fault(err);
+        return false;
+    }
+    if (!m->sp_err.empty()) {
+        err = m->sp_err;
+        return false;
+    }
+    for (int b = 0; b < n; ++b) {
+        Impl::SessionState& S = m->sessions_[(size_t) slots[b].seq];
+        S.end = slots[b].pos + 1;
+        S.st.tokens += 1;
+    }
+    m->apply_state(m->sessions_[(size_t) m->cur_]);
     return true;
 }
 void Model::answered(int64_t end) {
