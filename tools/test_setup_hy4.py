@@ -174,7 +174,7 @@ class Manifest(unittest.TestCase):
         self.assertEqual(TABLE41["drafter"], {
             "drafter/Hy4.1-Flash-drafter.dfly2": [
                 703016096, "364ffbb0d5e0eec7c6276dccf808f1edb1f8b9850acf97af63306253b7baa226"]})
-        self.assertEqual(TABLE41["drafter_revision"], "")
+        self.assertEqual(TABLE41["drafter_revision"], "0c76cf2bd643eb5106d80df41575f5f74373b809")
         with with_manifest(TABLE, manifest41("b" * 40, only=None)):
             self.assertEqual([k for k in maya.HY41_QUANTS if maya.hy4_published(k)],
                              ["41-maya-xs", "41-maya-s", "41-maya-m", "41-maya-l"])
@@ -197,8 +197,9 @@ class Manifest(unittest.TestCase):
             self.assertEqual(maya.file_url(v, "mmproj-Hy4.1-Flash.gguf"), base + "vision/mmproj-Hy4.1-Flash.gguf")
             self.assertIsNone(maya.hy4_mtp_entry(quant="41-maya-xs"))
             dr = maya.hy4_dfly2_entry("41-maya-xs")
-            self.assertEqual((dr["name"], dr["folder"], dr["shared"], dr["published"]),
-                             ("Hy4.1-Flash-drafter.dfly2", "drafter", True, False))
+            self.assertEqual((dr["name"], dr["folder"], dr["shared"], dr["published"], dr["revision"]),
+                             ("Hy4.1-Flash-drafter.dfly2", "drafter", True, True,
+                              "0c76cf2bd643eb5106d80df41575f5f74373b809"))
 
     def test_hy41_xs_8gb_layout(self):
         """Hy4.1-Flash Maya-XS 8GB layout is published, renames .gguf_file to .gguf, and auto-selects on 8 GB GPUs."""
@@ -1966,11 +1967,14 @@ class Drafts(unittest.TestCase):
                                base + maya.hy4_dfly2_gib("maya-xs"), places=6)
 
     def test_hy41_shared_dfly2_drafter(self):
-        """Hy4.1-Flash shares one DFly2.1 drafter across XS/S/M/L, gated on drafter_revision and hard-linked."""
+        """Hy4.1-Flash shares one DFly2.1 drafter across XS/S/M/L, pinned to the live HF revision and hard-linked."""
+        pinned = "0c76cf2bd643eb5106d80df41575f5f74373b809"
         for q in ("41-maya-xs", "41-maya-s", "41-maya-m", "41-maya-l"):
             e = maya.hy4_dfly2_entry(q)
-            self.assertEqual((e["repo"], e["folder"], e["name"], e["shared"], e["published"]),
-                             (TABLE41["repo"], "drafter", "Hy4.1-Flash-drafter.dfly2", True, False))
+            self.assertEqual((e["repo"], e["folder"], e["name"], e["shared"], e["published"], e["revision"]),
+                             (TABLE41["repo"], "drafter", "Hy4.1-Flash-drafter.dfly2", True, True, pinned))
+            self.assertEqual(maya.file_url(e, "Hy4.1-Flash-drafter.dfly2"),
+                             f"https://huggingface.co/{TABLE41['repo']}/resolve/{pinned}/drafter/Hy4.1-Flash-drafter.dfly2")
             self.assertEqual(e["files"]["Hy4.1-Flash-drafter.dfly2"], 703016096)
             self.assertAlmostEqual(maya.hy4_dfly2_gib(q), (703016096 + maya.HY4_DFLY2_EXTRA) / 2**30, places=6)
         base41 = maya.hy4_config_need_gib("41-maya-xs", "standard", 32768)

@@ -16,11 +16,11 @@
  "engram_scales": {
   "Engram/Hy4.1-Flash-engram-scales.bf16": [1320012832, "93d1419ee6328e04dcbcc9e1a68028022c5336d3dd9336c6f7f8aac376ba503d"]
  },
- "_drafter": "shared Hy4.1-Flash DFly2.1 drafter (5 layers, block size 8 / 7 speculative tokens, fuse012, rank-128 logit correction + confidence head, Q6_K; one file for every Maya size, hard-linked across folders). Pending HF upload: once drafter/Hy4.1-Flash-drafter.dfly2 is uploaded to peasantsmith/Hy4.1-Flash-Maya-GGUF, set drafter_revision to the upload commit SHA.",
+ "_drafter": "shared Hy4.1-Flash DFly2.1 drafter (5 layers, block size 8 / 7 speculative tokens, fuse012, rank-128 logit correction + confidence head, Q6_K; one file for every Maya size, hard-linked across folders), live on peasantsmith/Hy4.1-Flash-Maya-GGUF",
  "drafter": {
   "drafter/Hy4.1-Flash-drafter.dfly2": [703016096, "364ffbb0d5e0eec7c6276dccf808f1edb1f8b9850acf97af63306253b7baa226"]
  },
- "drafter_revision": "",
+ "drafter_revision": "0c76cf2bd643eb5106d80df41575f5f74373b809",
  "ablate": {
   "_": "Refusal ablation: Hy4.1-Flash's direction file (a control vector, stored on the Hub as .bin so the Hub's model card keeps describing the model, saved locally as Hy4.1-Flash-refusal-direction.gguf), pinned by revision and sha256 (maya.ablate_pin).",
   "repo": "peasantsmith/Hy4.1-Flash-Maya-GGUF",
