@@ -21929,6 +21929,7 @@ struct DevMat {
     uint64_t       rb = 0, expert_stride = 0;
     const int4 *   q8_q = nullptr;
     const __half * q8_d = nullptr;
+    const uint16_t * bf16_d = nullptr;   // MAYA_NC_ROUTER_BF16: the same values of an F32 matrix in BF16 (exact, else null)
 };
 
 struct Workspace {
@@ -24375,6 +24376,30 @@ class cuda_backend final : public backend {
             dm.expert_stride = dm.rb * (uint64_t) tp->ne[1];
             return dm;
         };
+        // MAYA_NC_ROUTER_BF16=1: an F32 router whose every value is exactly a BF16 one gets a BF16 copy, which small
+        // steps read together with the latent projection (one launch, half the router's bytes).  One value that is
+        // not exact: no copy, the F32 path as before.  Prompt steps (T > 8) keep the F32 matrix.
+        auto upload_router_bf16 = [&](DevMat & dm, const gguf_tensor * tp, int di, uint64_t & up) {
+            static const bool on = env_flag("MAYA_NC_ROUTER_BF16") == 1;
+            if (!on || !tp || tp->type != T_F32) { return; }
+            const std::vector<float> v = tensor_f32(*tp);
+            std::vector<uint16_t> b(v.size());
+            for (size_t i = 0; i < v.size(); ++i) {
+                uint32_t u;
+                std::memcpy(&u, &v[i], sizeof(u));
+                if ((u & 0xffffu) != 0u) { return; }
+                b[i] = (uint16_t) (u >> 16);
+            }
+            const size_t nb = b.size() * sizeof(uint16_t);
+            if (!nb) { return; }
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            uint8_t * p = nullptr;
+            NCCK(cudaMalloc(&p, nb));
+            NCCK(cudaMemcpy(p, b.data(), nb, cudaMemcpyHostToDevice));
+            push_alloc(di, p);
+            up += nb;
+            dm.bf16_d = reinterpret_cast<const uint16_t *>(p);
+        };
         auto upload_row_slice = [&](const gguf_tensor * tp, int di, int64_t row0, int64_t n_rows,
                                     uint64_t & up) -> DevMat {
             DevMat dm;
@@ -25564,6 +25589,7 @@ class cuda_backend final : public backend {
                             l.ffn_routed_norm = upload_float_dev(*t.ffn_routed_norm, di, uploaded_vram);
                             l.ffn_gate_inp = upload_mat_dev(t.ffn_gate_inp, di, uploaded_vram);
                             l.ffn_latent_down = upload_mat_dev(t.ffn_latent_down, di, uploaded_vram);
+                            upload_router_bf16(l.ffn_gate_inp, t.ffn_gate_inp, di, uploaded_vram);
                             l.ffn_latent_up = upload_mat_dev(t.ffn_latent_up, di, uploaded_vram);
                             l.ffn_up_shexp = upload_row_slice(t.ffn_up_shexp, di, sh.fx0, sh.fx_n, uploaded_vram);
                             l.ffn_down_shexp = upload_col_slice(t.ffn_down_shexp, di, sh.fx0, sh.fx_n, uploaded_vram);
@@ -44479,10 +44505,12 @@ class cuda_backend final : public backend {
         const int fast_nu    = (std::max(fast_nu_up, fast_nu_dn) + 31) >> 5;
 #endif
         bool fused_rl = false;
-        if (T <= 8 && l.ffn_gate_inp.type == T_BF16 && l.ffn_latent_down.type == T_BF16) {
+        const uint16_t * router16 = l.ffn_gate_inp.type == T_BF16 ? reinterpret_cast<const uint16_t *>(l.ffn_gate_inp.d)
+                                                                  : l.ffn_gate_inp.bf16_d;
+        if (T <= 8 && router16 != nullptr && l.ffn_latent_down.type == T_BF16) {
             Bf16Proj6 p{};
             p.n_mats = 2;
-            p.W[0] = reinterpret_cast<const uint16_t *>(l.ffn_gate_inp.d);
+            p.W[0] = router16;
             p.y[0] = w.router_logits; p.n_out[0] = (int) l.ffn_gate_inp.n_out; p.y_stride[0] = (int) n_exp_;
             p.W[1] = reinterpret_cast<const uint16_t *>(l.ffn_latent_down.d);
             p.y[1] = w.latent;        p.n_out[1] = (int) l.ffn_latent_down.n_out; p.y_stride[1] = (int) L_;
