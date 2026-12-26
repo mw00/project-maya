@@ -163,6 +163,10 @@ struct serve_options {
     // MAYA_NC_PREFIX_WAIT, with prefix_share: a new prompt whose system prompt another conversation
     // is reading right now waits for that read to reach the shared point, then starts from it
     bool                 prefix_wait    = true;
+    // MAYA_NC_FOLLOWUP_BATCH=N (--parallel above 1, default 0 = off): a prompt that goes on from its conversation's
+    // state with at most N new tokens is appended as plain rows of the batched decode steps, one a step, while
+    // another conversation decodes, instead of by a prompt pass of its own that the others wait for
+    int                  followup_batch = 0;
     bool                 no_reuse       = false;  // every prompt is read from 0 (MAYA_NC_NO_REUSE: cold measurements;
                                                  // state, restore points and kept conversations are still kept)
     int                  logprobs_max   = 20;    // INFO logprobs: the most LP alternatives (0: no LP lines, a
