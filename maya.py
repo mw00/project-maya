@@ -5511,6 +5511,17 @@ def fetch_files(m: dict, shards: list, missing: list, urls: dict) -> None:
     connection drops or stalls - a download stopped half way (a dropped line, Ctrl+C, a restart) loses nothing: the
     next run continues every file from its size on disk.  One line says how far the model is.  A gated repo's ("gated"):
     the token in an Authorization header, read by curl from a file only the user can read (not on its command line)."""
+    from contextlib import nullcontext
+    ui = S.UI
+    with getattr(ui, "downloading", nullcontext()):
+        problem = _fetch_files(m, shards, missing, urls, getattr(ui, "stopped", None))
+    if problem:
+        fail(*problem)                                 # fail waits for a key: release the screen's stop lock first
+
+
+def _fetch_files(m, shards, missing, urls, stopped):
+    if stopped is not None and stopped.is_set():
+        raise KeyboardInterrupt
     want = {s: (m.get("files") or {}).get(hf_name(m, s)) for s in shards}
     auth = None
     token = hf_token() if m.get("gated") else None
@@ -5533,9 +5544,14 @@ def fetch_files(m: dict, shards: list, missing: list, urls: dict) -> None:
                 start_size[s] = size(s)
                 cmd = ["curl", "-sS", "-L", "--fail"] + (["-H", f"@{auth}"] if auth else []) + CURL_RESUME + \
                     ["-o", str(s), urls[s]]
+                if stopped is not None and stopped.is_set():
+                    raise KeyboardInterrupt
                 running[s] = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                               stderr=subprocess.PIPE)
-            time.sleep(1)
+            if stopped is None:
+                time.sleep(1)
+            elif stopped.wait(1):
+                raise KeyboardInterrupt
             for s, p in list(running.items()):
                 rc = p.poll()
                 if rc is None:
@@ -5544,16 +5560,22 @@ def fetch_files(m: dict, shards: list, missing: list, urls: dict) -> None:
                 err = (p.communicate()[1] or b"").decode(errors="replace").strip().splitlines()
                 have = size(s)
                 if want[s] is not None and have > want[s]:   # (more than the file: its tail is wrong - start it over)
-                    s.unlink()
+                    try:
+                        s.unlink()
+                    except PermissionError as e:
+                        if getattr(e, "winerror", None) != 32:
+                            raise
+                        return (f"{s.name} is larger than expected and still open in another process",
+                                f"close the program using it, then run {ME} --download-model again")
                     have = 0
                 if want[s] is None and rc == 0 or want[s] is not None and have == want[s]:
                     continue
                 stuck[s] = 0 if have > start_size[s] else stuck[s] + 1
                 if stuck[s] >= DL_STUCK:
-                    S.progress()
-                    fail(f"the download of {s.name} keeps stopping without progress "
-                         f"({err[-1] if err else f'curl exit code {rc}'})",
-                         f"check the connection, then run {ME} --download-model again: it continues where it stopped")
+                    return (f"the download of {s.name} keeps stopping without progress "
+                            f"({err[-1] if err else f'curl exit code {rc}'})",
+                            f"check the connection, then run {ME} --download-model again: "
+                            "it continues where it stopped")
                 after[s] = time.time() + min(60, 5 * stuck[s])   # (again at once after progress, slower when stuck)
                 queue.append(s)
             if time.time() - last > 2 or not (queue or running):
@@ -5566,8 +5588,18 @@ def fetch_files(m: dict, shards: list, missing: list, urls: dict) -> None:
                 S.progress(f"{have / 1e9:.1f} / {total / 1e9:.1f} GB{share} · {rate / 1e6:.0f} MB/s{left} · "
                          f"{len(running)} files at once", have / total if total else None)
     finally:
-        for p in running.values():   # (stopped half way: no curl keeps writing behind the setup's back)
-            p.terminate()
+        for p in running.values():
+            try:
+                p.terminate()
+            except OSError:                            # it may have exited already: still wait for every file to close
+                pass
+        for p in running.values():                     # terminate is asynchronous on Windows
+            try:
+                p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+            p.stderr.close()
         if auth is not None:
             auth.unlink(missing_ok=True)
             try:
