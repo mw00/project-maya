@@ -10714,7 +10714,8 @@ struct Model::Impl {
         Route& r = route;
         const int side = (int) ((r.turn[(size_t) l.il]++ + l.il) & 1);
         const bool q4x_open = q4x_adaptive && !q4x_decided;
-        timed = !r.quiet && prompt_route_chunk_eligible(T, Tc) && !placing.load(std::memory_order_relaxed) &&
+        const int route_tc = (l.tpm >= 0 && !l.stream_e.empty()) ? std::min(Tc, kTpStream - 1) : Tc;
+        timed = !r.quiet && prompt_route_chunk_eligible(T, route_tc) && !placing.load(std::memory_order_relaxed) &&
                 (!q4x_open || r.wait_calls > 64LL * g.n_layer);
         if (!timed) ++r.wait_calls;
         return side;
@@ -20076,6 +20077,7 @@ bool Model::load(const Options& o, std::string& err) {
         const char* on = std::getenv("HY4_MEASURE");
         const char* path = std::getenv("HY4_MEASURE_IDS");
         if (!x.lane || (on && std::atoi(on) == 0) || !path || !*path) return true;
+        if (!route_persist_ctx_safe(x.o.max_ctx, x.kv_res() > 0)) return true;
         // (the copies' verdict to come, remembered; the route measured once it is in - or now, nothing before it)
         const bool want_q = x.q4x_adaptive && !x.q4x_decided && !x.q4x_file.empty();
         const bool q_open = x.q4x_adaptive && !x.q4x_decided;
