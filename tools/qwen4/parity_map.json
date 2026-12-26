@@ -446,6 +446,14 @@
    "status": "n/a: maya-nemochonk's own engine path (opt-in, CUDA); maya-qwen4moe has its own"
   },
   {
+   "id": "nc-iq-dense-tc",
+   "feature": "NemoChonk Nano's IQ / K-quant dense matrices on the tensor cores in prompt reading",
+   "covers": [
+    "setting:MAYA_NC_IQ_DENSE_TC"
+   ],
+   "status": "n/a: maya-nemochonk's own engine path (CUDA); maya-qwen4moe has its own"
+  },
+  {
    "id": "nc-startup",
    "feature": "NemoChonk Nano's faster start: per-GPU upload threads, prefault, background unmap, states while idle, slot check at take-back",
    "covers": [
