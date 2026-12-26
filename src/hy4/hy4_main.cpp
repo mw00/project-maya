@@ -103,7 +103,6 @@
 #include <sstream>
 #include <string>
 #include <vector>
-
 #include <atomic>
 #include <condition_variable>
 #include <csignal>
@@ -128,18 +127,16 @@
 #include <intrin.h>
 #endif
 #endif
-
 #include "hy4_kernels.cuh"
 #include "hy4_lane.hpp"
 #include "hy4_model.hpp"
 #include "hy4_pack.hpp"
 #include "mm3_os.hpp"
 #include "mm3_sample.hpp"
-
+#include "hy4_gpu_topp.hpp"
 #include "maya/spec/suffix_drafter.hpp"
 
 namespace {
-
 using mm3::sample::Req;
 
 std::vector<int> parse_ids(const std::string& a) {
@@ -1703,6 +1700,9 @@ static DecodeRound decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::ve
             }
             if (k == 0) {
                 extra.seen(0, 0, n_draft);
+                const auto nucleus = hy4::try_topp(hy4::topp_on() && gpu_samp_on, m, cs, lg.data(), fail);
+                if (nucleus == hy4::ToppStep::sampled) continue;
+                if (nucleus == hy4::ToppStep::failed) { ended = true; break; }
                 hy4::Model::SampleSpec ss;
                 if (gpu_samp || gpu_topk) {
                     ss.temperature = r.temperature;

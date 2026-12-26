@@ -56,7 +56,7 @@
 #include <sys/mman.h>
 #endif
 #include <cuda_runtime.h>
-
+#include "hy4_gpu_topp.hpp"
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -20961,7 +20961,7 @@ void Model::idle() {
     if (m->grow_any() && !m->grow_set(m->end + Impl::kGrowRoom, err))
         std::fprintf(stderr, "maya-hy4: HY4_KV_GROW: %s\n", err.c_str());
 }
-
+#include "hy4_gpu_topp.cuh"
 int Model::vocab() const { return m->g.n_vocab; }
 int Model::row_top(int r) const { return m->row_top(r); }
 bool Model::has_row_top() const { return m->h_top != nullptr; }

@@ -246,6 +246,10 @@ public:
     SampleRow row_sample(int r) const;
     /// Merged GPU top-K candidates (1 <= top_k <= 64) for wanted row r; returns false on fallback/error
     bool row_topk(int r, std::vector<std::pair<int, float>>& out) const;
+    /// One-token nucleus. A miss fills the caller's full row and leaves the prefix empty.
+    bool gpu_topp() const;
+    bool forward_topp(int tok, int64_t pos, float t, float p, std::vector<std::pair<int, float>>& prefix,
+                      float* row, std::string& err);
     int64_t max_ctx() const;
     /// the most tokens a forward reads at once (the prompt path's chunk): a prompt in calls of this many reports its
     /// progress between them

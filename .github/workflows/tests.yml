@@ -220,6 +220,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_tp_hot_test.cpp -o "$RUNNER_TEMP/hy4_tp_hot_test"
           "$RUNNER_TEMP/hy4_tp_hot_test"
+      - name: Hy4 GPU nucleus opt-in, RNG and fallback (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Wshadow -Iinclude -Isrc/mm3 tests/hy4_gpu_topp_test.cpp -o "$RUNNER_TEMP/hy4_gpu_topp_test"
+          "$RUNNER_TEMP/hy4_gpu_topp_test"
       - name: DS4 MTP CUDA graph per-sequence slot policy (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Isrc/ds4 tests/ds4_mtp_graph_policy_test.cpp -o "$RUNNER_TEMP/ds4_mtp_graph_policy_test"
