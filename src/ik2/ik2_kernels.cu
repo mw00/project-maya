@@ -5420,7 +5420,8 @@ __global__ void route_token_kernel(const float* __restrict__ logits, const float
                                    float scale, const uint8_t* const* __restrict__ tab, const float* __restrict__ sg_t,
                                    const float* __restrict__ su_t, const float* __restrict__ sd_t, int* top, float* w,
                                    const uint8_t** blob, int* tok, int* inv, float* sg, float* su, float* wt,
-                                   const float* x, int width, uint16_t* x_limbs, uint32_t* heat, int heat_off) {
+                                   const float* x, int width, uint16_t* x_limbs, uint32_t* heat, int heat_off,
+                                   int profimoe_drop) {
     if (blockIdx.x) {   // (the blocks after the first: x = hi + lo in FP16, [2][width] - experts_gate_up_swiglu_mma's input)
         const int i = (blockIdx.x - 1) * blockDim.x + threadIdx.x;
         if (i < width) {
@@ -5449,25 +5450,54 @@ __global__ void route_token_kernel(const float* __restrict__ logits, const float
     __syncthreads();
     int pos = __popc(mine & ((1u << lane) - 1u));
     for (int ww = 0; ww < warp; ++ww) pos += __popc(picked[ww]);
-    if (pick) sig[pos] = sl;
+    __shared__ float pm_util[16];
+    __shared__ uint32_t pm_drop;
+    __shared__ float pm_omr;
+    if (pick) {
+        sig[pos] = sl;
+        if (profimoe_drop > 0 && pos < 16) pm_util[pos] = sl * (sd_t ? fabsf(sd_t[e]) : 1.0f);
+    }
     __syncthreads();
     if (e == 0) {   // (the sum in route's order: the same weights to the bit)
         float sum = 0.0f;
         for (int k = 0; k < K; ++k) sum += sig[k];
         sig[K] = sum;
+        // Opt-in ProFiMoE (arXiv:2612.38535; Zukang Xu, Xinpei Gao, Xing Hu, Zhe Jiang, Xin Si, Dawei Yang):
+        // Promotion-Aware Allocation + first-order Observed-Mass Rescaling (OMR) on decode.
+        uint32_t dm = 0u;
+        float omr = 1.0f;
+        if (profimoe_drop > 0 && K == 8 && profimoe_drop < K) {
+            for (int r = 0; r < profimoe_drop; ++r) {
+                int lo = -1;
+                float lv = 1e30f;
+                for (int k = 0; k < K; ++k) {
+                    if (dm & (1u << k)) continue;
+                    if (pm_util[k] < lv) { lv = pm_util[k]; lo = k; }
+                }
+                if (lo >= 0) dm |= (1u << lo);
+            }
+            float kept_sig = 0.0f;
+            for (int k = 0; k < K; ++k) if (!(dm & (1u << k))) kept_sig += sig[k];
+            const float cov = kept_sig / (sum + 1e-20f);
+            omr = 1.0f / (0.5f + 0.5f * cov);
+        }
+        pm_drop = dm;
+        pm_omr = omr;
     }
     __syncthreads();
     if (pick) {
+        const bool skip = profimoe_drop > 0 && (pm_drop & (1u << pos)) != 0u;
         const float wk = sl / (sig[K] + 1e-20f) * scale;
+        const float wk_eff = profimoe_drop > 0 ? (skip ? 0.0f : wk * pm_omr) : wk;
         top[pos] = e;
-        w[pos] = wk;
-        blob[pos] = tab[e];
+        w[pos] = wk_eff;
+        blob[pos] = skip ? (const uint8_t*) (uintptr_t) 1u : tab[e];
         tok[pos] = 0;
         inv[pos] = pos;
         sg[pos] = sg_t ? sg_t[e] : 1.0f;
         su[pos] = su_t ? su_t[e] : 1.0f;
-        wt[pos] = wk * (sd_t ? sd_t[e] : 1.0f);
-        if (heat) atomicAdd(heat + heat_off + e, 1u);
+        wt[pos] = wk_eff * (sd_t ? sd_t[e] : 1.0f);
+        if (heat && !skip) atomicAdd(heat + heat_off + e, 1u);
     }
 }
 
@@ -10880,11 +10910,18 @@ void route_token(const float* logits, const float* bias, int E, int K, float sca
         route_gather(top, w, tab, sg_t, su_t, sd_t, K, K, blob, tok, inv, sg, su, wt, s);
         return;
     }
+    static const int profimoe_drop = []() {
+        const char* v = std::getenv("MAYA_IK2_PROFIMOE");
+        if (!v || !*v) return 0;
+        const int n = std::atoi(v);
+        if (n == 1) return 2;
+        return (n > 0 && n <= 4) ? n : 0;
+    }();
     const unsigned nt = (unsigned) ((E + 31) / 32 * 32);
     const unsigned blocks = 1 + (x_limbs ? (width + nt - 1) / nt : 0);
     MAYA_LAUNCH_DYN(blocks, nt, (size_t) (E + nt / 32 + K + 1) * sizeof(float), s, route_token_kernel)(
         logits, bias, E, K, scale, tab, sg_t, su_t, sd_t, top, w, blob, tok, inv, sg, su, wt, x, width, x_limbs,
-        heat, heat_off);
+        heat, heat_off, profimoe_drop);
     check("route_token");
 }
 
