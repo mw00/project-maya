@@ -420,7 +420,9 @@ class PageJs(unittest.TestCase):
     def test_glm53_fields(self):
         g = rows_of(self.got["g53"])
         self.assertIn("KV streaming", g)                                          # (opt-in: the switch is shown, off)
-        self.assertNotIn("KV streaming", rows_of(self.got["g53shut"]))            # (the gate closed: no row)
+        shut = rows_of(self.got["g53shut"])
+        self.assertIn("KV streaming", shut)                                       # (the gate closed: shown, grayed out)
+        self.assertIn("Not available for this model", shut["KV streaming"]["hint"])
         self.assertIn("52 KB a token", g["KV streaming"]["hint"])                 # (53,088 bytes: latent + k_pe)
         self.assertIn("the indexer's keys stay in VRAM", g["KV streaming"]["hint"])
         on = json.dumps(rows_of(self.got["g53on"])["Context size"])               # (streamed at 1M, a 20480 window)
