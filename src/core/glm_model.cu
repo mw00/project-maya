@@ -3157,7 +3157,15 @@ static bool pack_shard_mmap(const std::string& path, maya::core::Glm5Model::Shar
     s.fd = fd;   // kept open: the prefetch fadvises its ranges (the mapping itself does not need it)
     // the fast path reads experts with O_DIRECT (no page cache: on a host whose RAM is mostly the pinned
     // expert tier, buffered reads pushed the system into swap); absent where the filesystem refuses it
-    s.fd_direct = open(path.c_str(), O_RDONLY | O_DIRECT);
+    // honor MAYA_EXPERT_DIRECT=0 to allow buffered reads, consistent with the generic expert loader
+    const char* direct_io = std::getenv("MAYA_EXPERT_DIRECT");
+
+    if (direct_io == nullptr || std::atoi(direct_io) != 0) {
+        s.fd_direct = open(path.c_str(), O_RDONLY | O_DIRECT);
+    } else {
+        s.fd_direct = -1;
+    }
+
     return true;
 #endif
 }
