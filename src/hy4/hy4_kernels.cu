@@ -530,12 +530,12 @@ __device__ __forceinline__ float4 gemv4_w(const W* __restrict__ wr, int i) {
 // F32 rows at a quarter of the memory's speed on a Radeon; one column gains nothing from it).  Each lane's steps, their
 // order and the warp's sum are gemv4_kernel's: the same bits.
 template <typename W, int NC>
-__global__ void __launch_bounds__(256) gemv4s_kernel(const W* __restrict__ w, size_t ld, int k, int n,
+__global__ void __launch_bounds__(128) gemv4s_kernel(const W* __restrict__ w, size_t ld, int k, int n,
                                                      const float* __restrict__ x, size_t ldx, int ncol,
                                                      float* __restrict__ y, size_t ldy, float alpha) {
-    constexpr int KC = 1024;
+    constexpr int KC = 512;
     __shared__ float4 xs[NC][KC / 4];
-    const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     const bool live = row < n;
     const W* wr = w + (size_t) (live ? row : 0) * ld;
     for (int c0 = (int) blockIdx.y * NC; c0 < ncol; c0 += (int) gridDim.y * NC) {
@@ -545,7 +545,7 @@ __global__ void __launch_bounds__(256) gemv4s_kernel(const W* __restrict__ w, si
         for (int k0 = 0; k0 < k; k0 += KC) {
             const int kq = min(KC, k - k0) / 4;   // (k a multiple of 128)
             __syncthreads();
-            for (int idx = (int) threadIdx.x; idx < NC * kq; idx += (int) blockDim.x) {
+            for (int idx = (int) threadIdx.x; idx < NC * kq; idx += 128) {
                 const int c = idx / kq, q = idx - c * kq;
                 xs[c][q] = c0 + c < ncol ? *(const float4*) (x + (size_t) (c0 + c) * ldx + k0 + 4 * q)
                                          : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -826,10 +826,11 @@ void gemv(const W* w, size_t ld, int k, int n, const float* x, size_t ldx, int n
                     ((uintptr_t) x & 15) == 0;
 #if defined(MAYA_USE_HIP)
     if (v4 && ncol > 1) {   // (AMD, a window's columns: x staged in shared memory - the same sums; one column: below)
-        const dim3 b(256), g1((unsigned) ((n + 7) / 8), 1);
+        const dim3 b(128), g1((unsigned) ((n + 3) / 4), 1);
         if (ncol <= 4) gemv4s_kernel<W, 4><<<g1, b, 0, s>>>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
+        else if (ncol <= 6) gemv4s_kernel<W, 6><<<g1, b, 0, s>>>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
         else
-            gemv4s_kernel<W, 8><<<dim3((unsigned) ((n + 7) / 8), (unsigned) std::min((ncol + 7) / 8, 65535)), b, 0, s>>>(
+            gemv4s_kernel<W, 8><<<dim3((unsigned) ((n + 3) / 4), (unsigned) std::min((ncol + 7) / 8, 65535)), b, 0, s>>>(
                 w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
         check("gemv4s");
         return;
@@ -1498,7 +1499,8 @@ hc_post_pre_prompt_kernel(void* __restrict__ x_raw, int E, const float* __restri
                           const float* __restrict__ post_prev, const float* __restrict__ w_post, float eps,
                           const float* __restrict__ fn, const float* __restrict__ scale, const float* __restrict__ base,
                           float hc_eps, float mag, float* __restrict__ cur, float* __restrict__ post_next,
-                          const float* __restrict__ nw, float neps) {
+                          const float* __restrict__ nw, float neps, uint16_t* __restrict__ cur_f16 = nullptr,
+                          int ldc16 = 0) {
     __shared__ float sh[8][9];
     __shared__ float s_mix[9], s_pre[4];
     const int t = blockIdx.x, tid = threadIdx.x, wp = tid >> 5, lane = tid & 31;
@@ -1538,10 +1540,10 @@ hc_post_pre_prompt_kernel(void* __restrict__ x_raw, int E, const float* __restri
         const int d = (q * 256 + tid) * 4;
         if (d < E) {
             const float4 wv = *(const float4*) (w_post + d);
-            yv[q].x *= ry * wv.x;
-            yv[q].y *= ry * wv.y;
-            yv[q].z *= ry * wv.z;
-            yv[q].w *= ry * wv.w;
+            yv[q].x = yv[q].x * ry * wv.x;
+            yv[q].y = yv[q].y * ry * wv.y;
+            yv[q].z = yv[q].z * ry * wv.z;
+            yv[q].w = yv[q].w * ry * wv.w;
         }
     }
 
@@ -1646,6 +1648,12 @@ hc_post_pre_prompt_kernel(void* __restrict__ x_raw, int E, const float* __restri
                 v.w *= rc * nwv.w;
             }
             *(float4*) (cur + (size_t) t * E + d) = v;
+            if (cur_f16 != nullptr) {
+                const __half2 h0 = __floats2half2_rn(v.x, v.y);
+                const __half2 h1 = __floats2half2_rn(v.z, v.w);
+                *(uint2*) (cur_f16 + (size_t) t * (size_t) ldc16 + d) =
+                    make_uint2(*(const uint32_t*) &h0, *(const uint32_t*) &h1);
+            }
         }
     }
 }
@@ -2537,6 +2545,7 @@ __global__ void __launch_bounds__(32 * HB) attn_kernel(const float* __restrict__
     const int c = blockIdx.x, t = blockIdx.z, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int h = blockIdx.y * HB + w;
     const int n = nk[t], k0 = c * kc, k1 = min(n, k0 + kc);
+    if (k0 >= n) return;
     float qr[18];
     if (h < H) {
         const float* qh = q + ((size_t) t * H + h) * (2 * kRowW);
@@ -2670,6 +2679,7 @@ __global__ void __launch_bounds__(256) attn2_kernel(const float* __restrict__ q,
     const int c = blockIdx.x, t = blockIdx.z, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int h = blockIdx.y * 8 + w;
     const int n = nk[t], k0 = c * kc, k1 = min(n, k0 + kc);
+    if (k0 >= n) return;
     float qr[18];
     if (h < H) {   // (the head's query: this lane's 18 of its 576 values, in 16-byte loads where they are aligned)
         const float* qh = q + ((size_t) t * H + h) * (2 * kRowW);
@@ -4243,6 +4253,17 @@ __global__ void swiglu_kernel(const float* g, const float* u, size_t ldg, int n,
     h[r * ldh + c] = o;
     if (q8.q != nullptr) q8_put(o, i, q8);   // (n a multiple of 32: row r's block c / 32)
 }
+// Matches swiglu_vec4_kernel's __expf(-gv) bit-for-bit while emitting Q8Out in the same launch.
+__global__ void __launch_bounds__(256)
+swiglu_fast_q8_kernel(const float* __restrict__ g, const float* __restrict__ u, float* __restrict__ h, size_t total,
+                      const Q8Out q8) {
+    const size_t i = (size_t) blockIdx.x * 256 + threadIdx.x;
+    if (i >= total) return;
+    const float gv = g[i];
+    const float o = gv / (1.0f + __expf(-gv)) * u[i];
+    h[i] = o;
+    if (q8.q != nullptr) q8_put(o, i, q8);
+}
 __global__ void __launch_bounds__(256)
 swiglu_vec4_kernel(const float* __restrict__ g, const float* __restrict__ u, float* __restrict__ h, size_t n4,
                    float* __restrict__ amax_out) {
@@ -5094,6 +5115,35 @@ __global__ void __launch_bounds__(256) moe_sort_order_kernel(const int* __restri
     }
 }
 #endif
+__global__ void __launch_bounds__(256) moe_combine_vec4_kernel(const float4* __restrict__ y4,
+                                                               const int* __restrict__ row_of,
+                                                               const float* __restrict__ w, int T, int n_used, int n4,
+                                                               float4* __restrict__ out4, int acc) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    for (int t = (int) blockIdx.y; t < T; t += (int) gridDim.y) {
+        float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+        const size_t base = (size_t) t * n_used;
+        for (int j = 0; j < n_used; ++j) {
+            const int r = row_of[base + j];
+            if (r >= 0) {
+                const float wt = w[base + j];
+                const float4 yv = y4[(size_t) r * n4 + i];
+                v0 = fmaf(wt, yv.x, v0);
+                v1 = fmaf(wt, yv.y, v1);
+                v2 = fmaf(wt, yv.z, v2);
+                v3 = fmaf(wt, yv.w, v3);
+            }
+        }
+        const size_t oi = (size_t) t * n4 + i;
+        if (acc) {
+            const float4 cur = out4[oi];
+            out4[oi] = make_float4(cur.x + v0, cur.y + v1, cur.z + v2, cur.w + v3);
+        } else {
+            out4[oi] = make_float4(v0, v1, v2, v3);
+        }
+    }
+}
 __global__ void moe_combine_kernel(const float* __restrict__ y, const int* __restrict__ row_of,
                                    const float* __restrict__ w, int T, int n_used, int n, float* __restrict__ out,
                                    int acc) {
@@ -6554,6 +6604,101 @@ __global__ void __launch_bounds__(512) dfly_lc_enorm_q8_kernel(const float* __re
     }
 }
 
+// Fused DFly2/2.1 mid-layer transition: y_norm = rmsnorm(y, w_post), x += y_norm, out = rmsnorm(x, w_next) (+ optional q8).
+// Uses exact 256-thread j*256 reduction order matching rms_a_kernel / rms_kernel for 100% bit-exact parity.
+__global__ void __launch_bounds__(256) dfly_post_add_norm_q8_kernel(float* __restrict__ x, const float* __restrict__ y,
+                                                                    int E, const float* __restrict__ w_post,
+                                                                    const float* __restrict__ w_next, float eps,
+                                                                    float* __restrict__ out, const Q8Out q8) {
+    const int row = (int) blockIdx.x, tid = (int) threadIdx.x;
+    float* xr = x + (size_t) row * E;
+    const float* yr = y + (size_t) row * E;
+    float* orow = out + (size_t) row * E;
+    float yv[kRmsPer], xv[kRmsPer];
+    float ssy = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kRmsPer; ++j) {
+        const int i = tid + j * 256;
+        const float v = i < E ? yr[i] : 0.0f;
+        yv[j] = v;
+        if (i < E) ssy += v * v;
+    }
+    ssy = block_sum(ssy);
+    const float ry = 1.0f / sqrtf(ssy / (float) E + eps);
+    float ssx = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kRmsPer; ++j) {
+        const int i = tid + j * 256;
+        if (i < E) {
+            const float v = xr[i] + yv[j] * ry * (w_post ? w_post[i] : 1.0f);
+            xv[j] = v;
+            xr[i] = v;
+            ssx += v * v;
+        } else {
+            xv[j] = 0.0f;
+        }
+    }
+    ssx = block_sum(ssx);
+    const float rx = 1.0f / sqrtf(ssx / (float) E + eps);
+#pragma unroll
+    for (int j = 0; j < kRmsPer; ++j) {
+        const int i = tid + j * 256;
+        if (i < E) {
+            const float o = xv[j] * rx * (w_next ? w_next[i] : 1.0f);
+            orow[i] = o;
+            if (q8.q != nullptr) q8_put(o, (size_t) row * E + i, q8);
+        }
+    }
+}
+
+// Fused DFly2/2.1 end-of-layer transition: x += y, out = rmsnorm(x, w_next) (+ optional q8).
+__global__ void __launch_bounds__(256) dfly_add_norm_q8_kernel(float* __restrict__ x, const float* __restrict__ y,
+                                                               int E, const float* __restrict__ w_next, float eps,
+                                                               float* __restrict__ out, const Q8Out q8) {
+    const int row = (int) blockIdx.x, tid = (int) threadIdx.x;
+    float* xr = x + (size_t) row * E;
+    const float* yr = y + (size_t) row * E;
+    float* orow = out + (size_t) row * E;
+    float xv[kRmsPer];
+    float ssx = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kRmsPer; ++j) {
+        const int i = tid + j * 256;
+        if (i < E) {
+            const float v = xr[i] + yr[i];
+            xv[j] = v;
+            xr[i] = v;
+            ssx += v * v;
+        } else {
+            xv[j] = 0.0f;
+        }
+    }
+    ssx = block_sum(ssx);
+    const float rx = 1.0f / sqrtf(ssx / (float) E + eps);
+#pragma unroll
+    for (int j = 0; j < kRmsPer; ++j) {
+        const int i = tid + j * 256;
+        if (i < E) {
+            const float o = xv[j] * rx * (w_next ? w_next[i] : 1.0f);
+            orow[i] = o;
+            if (q8.q != nullptr) q8_put(o, (size_t) row * E + i, q8);
+        }
+    }
+}
+
+// Fused DFly2.1 split-LC add + swiglu (+ optional q8): g = cg[i] + cgh[i], u = cg[ci+i] + cgh[ci+i], h[i] = silu(g)*u.
+__global__ void __launch_bounds__(256) dfly_add_swiglu_q8_kernel(const float* __restrict__ cg,
+                                                                 const float* __restrict__ cgh, int ci,
+                                                                 float* __restrict__ h, const Q8Out q8) {
+    const int i = (int) blockIdx.x * 256 + (int) threadIdx.x;
+    if (i >= ci) return;
+    const float gv = cg[i] + cgh[i];
+    const float uv = cg[ci + i] + cgh[ci + i];
+    const float o = gv / (1.0f + expf(-gv)) * uv;
+    h[i] = o;
+    if (q8.q != nullptr) q8_put(o, (size_t) i, q8);
+}
+
 __global__ void __launch_bounds__(256) probe_compute_kernel(const int* __restrict__ a, const int* __restrict__ b,
                                                             int* __restrict__ out, int iters) {
     const int tid = (int) (blockIdx.x * blockDim.x + threadIdx.x);
@@ -7075,22 +7220,26 @@ void hc_post_norm(float* x, int T, int hc, int E, const float* y, const float* p
 bool hc_post_pre_prompt(float* x, int T, int hc, int E, const float* y, const float* post_prev, const float* w_post,
                         float eps, const float* fn, const float* scale, const float* base, float hc_eps, float mag,
                         float* cur, float* post_next, const float* norm_w, float norm_eps, bool fn_by_element,
-                        cudaStream_t s, const float* y_add) {
+                        cudaStream_t s, const float* y_add, uint16_t* cur_f16, int ldc16) {
     if (T < 32 || hc != 4 || (E & 3) != 0 || E > 4096 || g_mix_out != nullptr) return false;
     if (E <= 3072) {
         if (fn_by_element)
             hc_post_pre_prompt_kernel<true, 3, false><<<(unsigned) T, 256, 0, s>>>(
-                x, E, y, y_add, post_prev, w_post, eps, fn, scale, base, hc_eps, mag, cur, post_next, norm_w, norm_eps);
+                x, E, y, y_add, post_prev, w_post, eps, fn, scale, base, hc_eps, mag, cur, post_next, norm_w, norm_eps,
+                cur_f16, ldc16);
         else
             hc_post_pre_prompt_kernel<false, 3, false><<<(unsigned) T, 256, 0, s>>>(
-                x, E, y, y_add, post_prev, w_post, eps, fn, scale, base, hc_eps, mag, cur, post_next, norm_w, norm_eps);
+                x, E, y, y_add, post_prev, w_post, eps, fn, scale, base, hc_eps, mag, cur, post_next, norm_w, norm_eps,
+                cur_f16, ldc16);
     } else {
         if (fn_by_element)
             hc_post_pre_prompt_kernel<true, 4, false><<<(unsigned) T, 256, 0, s>>>(
-                x, E, y, y_add, post_prev, w_post, eps, fn, scale, base, hc_eps, mag, cur, post_next, norm_w, norm_eps);
+                x, E, y, y_add, post_prev, w_post, eps, fn, scale, base, hc_eps, mag, cur, post_next, norm_w, norm_eps,
+                cur_f16, ldc16);
         else
             hc_post_pre_prompt_kernel<false, 4, false><<<(unsigned) T, 256, 0, s>>>(
-                x, E, y, y_add, post_prev, w_post, eps, fn, scale, base, hc_eps, mag, cur, post_next, norm_w, norm_eps);
+                x, E, y, y_add, post_prev, w_post, eps, fn, scale, base, hc_eps, mag, cur, post_next, norm_w, norm_eps,
+                cur_f16, ldc16);
     }
     check("hc_post_pre_prompt");
     return true;
@@ -7622,6 +7771,17 @@ bool swiglu(const float* g, const float* u, size_t ldg, int rows, int n, float* 
     check("swiglu");
     return q8.q != nullptr;
 }
+bool swiglu_fast_q8(const float* g, const float* u, int rows, int n, float* h, cudaStream_t s, Q8Out q8) {
+    const size_t total = (size_t) rows * n;
+    if (total == 0) return false;
+    if (n % 32 != 0) q8 = Q8Out{};
+    if (q8.q != nullptr && total >= 1024 && (total & 3) == 0) {
+        swiglu_fast_q8_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, s>>>(g, u, h, total, q8);
+        check("swiglu_fast_q8");
+        return true;
+    }
+    return swiglu(g, u, (size_t) n, rows, n, h, (size_t) n, s, q8);
+}
 void add(float* y, const float* x, size_t n, cudaStream_t s) {
     if ((n & 3) == 0 && n >= 1024) {
         const size_t n4 = n >> 2;
@@ -8056,6 +8216,29 @@ void dfly_lc_enorm_q8(const float* e0, const uint8_t* tok_d, int tok_type, size_
                       int n_vocab, const float* enorm, int E, float eps, int8_t* xq, float* xd, cudaStream_t s) {
     dfly_lc_enorm_q8_kernel<<<1, 512, 0, s>>>(e0, tok_d, tok_type, tok_ld, id_ptr, n_vocab, enorm, E, eps, xq, xd);
     check("dfly_lc_enorm_q8");
+}
+bool dfly_post_add_norm_q8(float* x, const float* y, int T, int E, const float* w_post, const float* w_next, float eps,
+                           float* out, cudaStream_t s, Q8Out q8) {
+    if (T <= 0) return false;
+    if (E % 32 != 0) q8 = Q8Out{};
+    dfly_post_add_norm_q8_kernel<<<(unsigned) T, 256, 0, s>>>(x, y, E, w_post, w_next, eps, out, q8);
+    check("dfly_post_add_norm_q8");
+    return q8.q != nullptr;
+}
+bool dfly_add_norm_q8(float* x, const float* y, int T, int E, const float* w_next, float eps, float* out,
+                      cudaStream_t s, Q8Out q8) {
+    if (T <= 0) return false;
+    if (E % 32 != 0) q8 = Q8Out{};
+    dfly_add_norm_q8_kernel<<<(unsigned) T, 256, 0, s>>>(x, y, E, w_next, eps, out, q8);
+    check("dfly_add_norm_q8");
+    return q8.q != nullptr;
+}
+bool dfly_add_swiglu_q8(const float* cg, const float* cgh, int ci, float* h, cudaStream_t s, Q8Out q8) {
+    if (ci <= 0) return false;
+    if (ci % 32 != 0) q8 = Q8Out{};
+    dfly_add_swiglu_q8_kernel<<<(unsigned) ((ci + 255) / 256), 256, 0, s>>>(cg, cgh, ci, h, q8);
+    check("dfly_add_swiglu_q8");
+    return q8.q != nullptr;
 }
 double probe_compute() {
     int dev = 0, sms = 0;
@@ -8789,6 +8972,13 @@ void moe_sort(const int* ids, int T, int n_used, int n_exp, int* bounds, int* to
 void moe_combine(const float* y, const int* row_of, const float* w, int T, int n_used, int n, float* out,
                  cudaStream_t s, bool accumulate) {
     if (T <= 0) return;
+    if ((n & 3) == 0 && (((uintptr_t) y) & 15) == 0 && (((uintptr_t) out) & 15) == 0) {
+        const int n4 = n >> 2;
+        moe_combine_vec4_kernel<<<dim3((unsigned) ((n4 + 255) / 256), (unsigned) std::min(T, 65535)), 256, 0, s>>>(
+            (const float4*) y, row_of, w, T, n_used, n4, (float4*) out, accumulate ? 1 : 0);
+        check("moe_combine_vec4");
+        return;
+    }
     moe_combine_kernel<<<dim3((unsigned) ((n + 255) / 256), (unsigned) std::min(T, 65535)), 256, 0, s>>>(
         y, row_of, w, T, n_used, n, out, accumulate ? 1 : 0);
     check("moe_combine");
@@ -11710,22 +11900,24 @@ void bf16_to_fp8_e4m3(const uint16_t* w, size_t w_ld_bytes, int N, int K, uint8_
 #endif
 }
 __global__ void __launch_bounds__(256)
-bf16_to_f16_kernel(const uint8_t* __restrict__ w, size_t w_ld_bytes, int N, int K4, uint16_t* __restrict__ w16) {
+bf16_to_f16_kernel(const uint8_t* __restrict__ w, size_t w_ld_bytes, int N, int K4, uint16_t* __restrict__ w16,
+                   size_t ldd4) {
     const size_t tot = (size_t) N * (size_t) K4;
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < tot; i += (size_t) gridDim.x * blockDim.x) {
         const size_t r = i / (size_t) K4, c4 = i % (size_t) K4;
         const uint2 raw = *(const uint2*) (w + r * w_ld_bytes + c4 * 8);
         const float4 v = bf16x4_to_f32(raw);
         const __half2 h0 = __floats2half2_rn(v.x, v.y), h1 = __floats2half2_rn(v.z, v.w);
-        ((uint2*) w16)[i] = make_uint2(*(const uint32_t*) &h0, *(const uint32_t*) &h1);
+        ((uint2*) w16)[r * ldd4 + c4] = make_uint2(*(const uint32_t*) &h0, *(const uint32_t*) &h1);
     }
 }
-void bf16_to_f16(const uint16_t* w, size_t w_ld_bytes, int N, int K, uint16_t* w16, cudaStream_t s) {
+void bf16_to_f16(const uint16_t* w, size_t w_ld_bytes, int N, int K, uint16_t* w16, cudaStream_t s, size_t ldd) {
     if (N <= 0 || K <= 0) return;
     const int K4 = K >> 2;
+    const size_t ldd4 = (ldd > 0 ? ldd : (size_t) K) >> 2;
     const size_t tot = (size_t) N * (size_t) K4;
     bf16_to_f16_kernel<<<(unsigned) std::min<size_t>(4096, (tot + 255) / 256), 256, 0, s>>>(
-        (const uint8_t*) w, w_ld_bytes, N, K4, w16);
+        (const uint8_t*) w, w_ld_bytes, N, K4, w16, ldd4);
     check("bf16_to_f16");
 }
 #if !defined(MAYA_USE_HIP)

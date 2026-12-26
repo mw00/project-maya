@@ -21,7 +21,7 @@ __device__ __forceinline__ maya::kernels::wmma_h16 hy4_rm_frag(const uint16_t* p
 //   Y[b][t][n] = beta * Y[b][t][n] + alpha * sum_{k=0..K-1} W[b][n][k] * X[b][t][k]
 // Optional MASK_N (causal/SWA score tile skip) and MASK_K (causal/SWA value K-block skip).
 // Requires: (K & 63) == 0, (ldW & 7) == 0, (ldX & 7) == 0, 16-byte aligned W and X.
-template <bool OUT_F16 = false, bool MASK_N = false, bool MASK_K = false>
+template <bool OUT_F16 = false, bool MASK_N = false, bool MASK_K = false, bool OUT_HT = false, bool GATE_F16 = false>
 __global__ void __launch_bounds__(256)
 hy4_rdna_gemm_f16_128_kernel(const uint16_t* __restrict__ W, int ldW, long long strideW,
                              int N, int K,
@@ -29,7 +29,9 @@ hy4_rdna_gemm_f16_128_kernel(const uint16_t* __restrict__ W, int ldW, long long 
                              void* __restrict__ Yv, int ldY, long long strideY,
                              float alpha, float beta,
                              int H_attn = 0, int k0_attn = 0, int nkr_attn = 0,
-                             const int* __restrict__ pos_attn = nullptr, int win_attn = 0) {
+                             const int* __restrict__ pos_attn = nullptr, int win_attn = 0,
+                             int out_T_tot = 0, int out_t0 = 0,
+                             const uint16_t* __restrict__ G16 = nullptr, int ldG = 0, long long strideG = 0) {
 #if defined(MAYA_RDNA_WMMA)
     using namespace maya::kernels;
     constexpr int BM = 128, BN = 128, BK = 64, LD = 72;
@@ -118,6 +120,7 @@ hy4_rdna_gemm_f16_128_kernel(const uint16_t* __restrict__ W, int ldW, long long 
     const int hi = lane >> 4;
     if constexpr (OUT_F16) {
         uint16_t* Yb = (uint16_t*) Yv + (size_t) batch * (size_t) strideY;
+        const uint16_t* Gb = GATE_F16 ? (G16 + (size_t) batch * (size_t) strideG) : nullptr;
 #pragma unroll
         for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
@@ -128,10 +131,23 @@ hy4_rdna_gemm_f16_128_kernel(const uint16_t* __restrict__ W, int ldW, long long 
                 for (int i = 0; i < 8; ++i) {
                     const int row = m0 + 32 * wm + 16 * mi + wmma_row(i, hi);
                     if (row < T) {
-                        uint16_t* dst = Yb + (size_t) row * (size_t) ldY + col;
+                        uint16_t* dst;
+                        if constexpr (OUT_HT) {
+                            const int tok_rel = row / H_attn;
+                            const int head = row - tok_rel * H_attn;
+                            dst = Yb + ((size_t) head * (size_t) out_T_tot + (size_t) (out_t0 + tok_rel)) * (size_t) ldY + col;
+                        } else {
+                            dst = Yb + (size_t) row * (size_t) ldY + col;
+                        }
                         const float val = alpha * acc[mi][ni][i];
-                        const float out_v = beta != 0.0f ? fmaf(beta, __half2float(__ushort_as_half(*dst)), val) : val;
-                        *dst = __half_as_ushort(__float2half_rn(out_v));
+                        if constexpr (GATE_F16) {
+                            const float q16 = __half2float(__float2half_rn(val));
+                            const float gv = __half2float(__ushort_as_half(Gb[(size_t) row * (size_t) ldG + col]));
+                            *dst = __half_as_ushort(__float2half_rn(q16 / (1.0f + expf(-gv))));
+                        } else {
+                            const float out_v = beta != 0.0f ? fmaf(beta, __half2float(__ushort_as_half(*dst)), val) : val;
+                            *dst = __half_as_ushort(__float2half_rn(out_v));
+                        }
                     }
                 }
             }
@@ -158,6 +174,7 @@ hy4_rdna_gemm_f16_128_kernel(const uint16_t* __restrict__ W, int ldW, long long 
     (void) W; (void) ldW; (void) strideW; (void) N; (void) K; (void) X; (void) ldX; (void) strideX;
     (void) T; (void) Yv; (void) ldY; (void) strideY; (void) alpha; (void) beta;
     (void) H_attn; (void) k0_attn; (void) nkr_attn; (void) pos_attn; (void) win_attn;
+    (void) out_T_tot; (void) out_t0; (void) G16; (void) ldG; (void) strideG;
     __trap();
 #endif
 }
@@ -1062,6 +1079,27 @@ bool rdna_gemm_f16_tn_out16(const uint16_t* W, int ldW, int N, int K,
     return false;
 }
 
+bool rdna_gemm_f16_tn_out16_gate(const uint16_t* W, int ldW, int N, int K,
+                                 const uint16_t* X, int ldX, int T,
+                                 uint16_t* Y, int ldY, float alpha, cudaStream_t s,
+                                 int batch, long long strideW, long long strideX, long long strideY,
+                                 const uint16_t* G16, int ldG, long long strideG) {
+    if (N <= 0 || T <= 0 || K <= 0 || batch <= 0) return true;
+#if defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
+    if (rdna_wmma_gpu() && T >= 128 && N >= 128 && (K & 63) == 0 && (ldW & 7) == 0 && (ldX & 7) == 0 &&
+        (batch == 1 || ((strideW & 7) == 0 && (strideX & 7) == 0)) &&
+        (((uintptr_t) W & 15u) == 0) && (((uintptr_t) X & 15u) == 0)) {
+        const dim3 g((unsigned) ((N + 127) / 128), (unsigned) ((T + 127) / 128), (unsigned) batch);
+        hy4_rdna_gemm_f16_128_kernel<true, false, false, false, true><<<g, 256, 0, s>>>(
+            W, ldW, strideW, N, K, X, ldX, strideX, T, Y, ldY, strideY, alpha, 0.0f, 0, 0, 0, nullptr, 0, 0, 0,
+            G16, ldG, strideG);
+        check("hy4_rdna_gemm_f16_128_out16_gate");
+        return true;
+    }
+#endif
+    return false;
+}
+
 bool rdna_gemm_f16_tn_scores(const uint16_t* W, int ldW, int N, int K, const uint16_t* X, int ldX, int T,
                              uint16_t* Y, int ldY, float alpha, int H, int k0, int nkr, const int* pos, int window,
                              cudaStream_t s) {
@@ -1089,17 +1127,20 @@ void rdna_transpose_k_to_v_f16(const uint16_t* K, int ldK, int nkr, int nk_pad, 
 
 bool rdna_gemm_f16_tn_values(const uint16_t* VT, int ldVT, int N, int K, const uint16_t* P, int ldP, int T,
                              void* Y, int ldY, bool out_f16, int H, int k0, int nkr, const int* pos, int window,
-                             cudaStream_t s) {
+                             cudaStream_t s, int out_T_tot, int out_t0) {
     if (N <= 0 || T <= 0 || K <= 0 || H <= 0) return false;
 #if defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
     if (rdna_wmma_gpu() && T >= 128 && N >= 128 && (K & 63) == 0 && (ldVT & 7) == 0 && (ldP & 7) == 0 &&
         (((uintptr_t) VT & 15u) == 0) && (((uintptr_t) P & 15u) == 0)) {
         const dim3 g((unsigned) ((N + 127) / 128), (unsigned) ((T + 127) / 128), 1u);
-        if (out_f16) {
-            hy4_rdna_gemm_f16_128_kernel<true, false, true><<<g, 256, 0, s>>>(
+        if (out_f16 && out_T_tot > 0) {
+            hy4_rdna_gemm_f16_128_kernel<true, false, true, true, false><<<g, 256, 0, s>>>(
+                VT, ldVT, 0, N, K, P, ldP, 0, T, Y, ldY, 0, 1.0f, 0.0f, H, k0, nkr, pos, window, out_T_tot, out_t0);
+        } else if (out_f16) {
+            hy4_rdna_gemm_f16_128_kernel<true, false, true, false, false><<<g, 256, 0, s>>>(
                 VT, ldVT, 0, N, K, P, ldP, 0, T, Y, ldY, 0, 1.0f, 0.0f, H, k0, nkr, pos, window);
         } else {
-            hy4_rdna_gemm_f16_128_kernel<false, false, true><<<g, 256, 0, s>>>(
+            hy4_rdna_gemm_f16_128_kernel<false, false, true, false, false><<<g, 256, 0, s>>>(
                 VT, ldVT, 0, N, K, P, ldP, 0, T, Y, ldY, 0, 1.0f, 0.0f, H, k0, nkr, pos, window);
         }
         check("hy4_rdna_gemm_f16_128_values");

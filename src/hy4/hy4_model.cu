@@ -7380,16 +7380,20 @@ struct Model::Impl {
         }
         if (!quant || outs.size() > 64) {
             // (a prompt's GEMMs over the same x: its F16/FP8/NVFP4 rows made once - gemm's x16_made - for every matrix of its width)
-            const bool reuse_fp8 = T > W && (gp.x16_mode == 3 || gp.x16_mode == 4) && gp.x16_made == x &&
-                                   gp.x16_ld == ldx && gp.x16_T == T && gp.x16_k == k;
+            const bool reuse_x16 = T > W && (gp.x16_mode == 1 || gp.x16_mode == 3 || gp.x16_mode == 4) &&
+                                   gp.x16_made == x && gp.x16_ld == ldx && gp.x16_T == T && gp.x16_k == k;
             gp.x16_multi = T > W;
-            if (!reuse_fp8) { gp.x16_made = nullptr; gp.x16_ptr = nullptr; }
+            if (!reuse_x16) { gp.x16_made = nullptr; gp.x16_ptr = nullptr; gp.x16_mode = 0; }
             for (const Out& o : outs)   // (pre: the int8 rows are the first matrix's width of x)
                 if (!mm(gp, *o.m, x, ldx, T, o.y, o.ldy, o.alpha, pre && o.m->k == k, false, o.out_f16)) {
                     gp.x16_multi = false;
+                    gp.x16_made = nullptr;
+                    gp.x16_mode = 0;
                     return false;
                 }
             gp.x16_multi = false;
+            gp.x16_made = nullptr;
+            gp.x16_mode = 0;
             return true;
         }
         if (!pre) k::q8_rows(x, ldx, T, k, gp.xq, gp.xd, gp.s);
@@ -7663,8 +7667,8 @@ struct Model::Impl {
         std::vector<std::vector<const Mat*>> mats(G.size());
         auto add_mat = [&](int gi, const Mat& M) {
             if (gi < 0 || (size_t) gi >= G.size() || !M.w) return;
-            if (M.type == kF16 || M.type == kBF16) return;
-            if (M.type != kF32 && !iq::mv_supported(M.type)) return;
+            if (M.type == kF16) return;
+            if (M.type != kF32 && M.type != kBF16 && !iq::mv_supported(M.type)) return;
             if ((M.k & 31) != 0 || M.n <= 0) return;
             auto& v = mats[(size_t) gi];
             for (const Mat* p : v)
@@ -7731,6 +7735,9 @@ struct Model::Impl {
                 bool ok_d = false;
                 if (mp->type == kF32) {
                     k::to_f16((const float*) mp->w, mp->ld / 4, rows, mp->k, dst, (size_t) ldw, gp.s);
+                    ok_d = true;
+                } else if (mp->type == kBF16) {
+                    k::bf16_to_f16((const uint16_t*) mp->w, mp->ld, rows, mp->k, dst, gp.s, (size_t) ldw);
                     ok_d = true;
                 } else {
                     ok_d = iq::f16_rows(mp->type, mp->w, mp->k, rows, dst, ldw, gp.s);
@@ -8060,6 +8067,43 @@ struct Model::Impl {
                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS)
                     return true;
             }
+#if defined(MAYA_USE_HIP)
+            // Lossless FP16 WMMA path for BF16 matrices (e.g. l.router 3072->512) on RDNA3/3.5/4:
+            // BF16 has 7 mantissa bits vs FP16's 10; eliminates scalar FP32 GEMM (~75 ms on p2048).
+            if (!gp.blas && k::rdna_wmma_gpu() && T >= 64 && (M.k & 3) == 0 && (M.n & 1) == 0 && (M.ld & 7) == 0) {
+                const bool rdna_pad = M.k >= 512 && (M.k & 511) == 0;
+                const int ldx16 = (rdna_pad && (size_t) T * (size_t) (M.k + 64) <= gp.xh16_n) ? (M.k + 64) : M.k;
+                const bool reuse_f16 = (gp.x16_mode == 1 && gp.x16_made == x && gp.x16_ld == ldx &&
+                                        gp.x16_T == T && gp.x16_k == M.k);
+                if (!reuse_f16) {
+                    k::to_f16(x, ldx, T, M.k, gp.xh16, (size_t) ldx16, gp.s);
+                }
+                gp.x16_made = gp.x16_multi ? x : nullptr;
+                gp.x16_ptr = nullptr;
+                gp.x16_mode = gp.x16_multi ? 1 : 0;
+                gp.x16_ld = ldx;
+                gp.x16_T = T;
+                gp.x16_k = M.k;
+                if (gp.rdna_f16_wcache) {
+                    auto wit = gp.rdna_f16_wcache->find(M.w);
+                    if (wit != gp.rdna_f16_wcache->end() && wit->second.w16 != nullptr) {
+                        return k::rdna_gemm_f16_tn(wit->second.w16, wit->second.ldw, M.n, M.k, gp.xh16, ldx16, T, y,
+                                                   (int) ldy, alpha, beta, gp.s);
+                    }
+                }
+                const int ldw16 = rdna_pad ? (M.k + 64) : M.k;
+                const int band16 = (int) std::max<size_t>(1, gp.wband_n / (size_t) ldw16);
+                for (int r0 = 0; r0 < M.n; r0 += band16) {
+                    const int nb = std::min(band16, M.n - r0);
+                    k::bf16_to_f16((const uint16_t*) (M.w + (size_t) r0 * M.ld), M.ld, nb, M.k, gp.wband, gp.s,
+                                   (size_t) ldw16);
+                    if (!k::rdna_gemm_f16_tn(gp.wband, ldw16, nb, M.k, gp.xh16, ldx16, T, y + r0, (int) ldy, alpha,
+                                             beta, gp.s))
+                        return false;
+                }
+                return true;
+            }
+#endif
             const int band = (int) std::max<size_t>(1, (gp.wband_n / 2) / (size_t) M.k);
             for (int r0 = 0; r0 < M.n; r0 += band) {
                 const int nb = std::min(band, M.n - r0);
@@ -8336,7 +8380,8 @@ struct Model::Impl {
     }
     // a 3D matrix head by head: y head h = M[h] x head h; x [T][H][..] (ldt, ldh), y + h ldyh, columns ldyt apart
     bool mm_heads(Gpu& gp, const Mat& M, const float* x, size_t ldt, size_t ldh, int T, int H, float* y, size_t ldyt,
-                  size_t ldyh, bool pre = false, bool in_f16 = false, bool out_f16 = false) {
+                  size_t ldyh, bool pre = false, bool in_f16 = false, bool out_f16 = false, bool x_packed = false,
+                  const uint16_t* gate_f16 = nullptr, int ldg_f16 = 0) {
         if (M.type == kBF16) {
             if (T > W) {
                 const float one = 1.0f, zero = 0.0f;
@@ -8484,7 +8529,10 @@ struct Model::Impl {
                 }
                 const long long stride_w = (long long) ((size_t) M.n * (size_t) ldw);
                 const float one = 1.0f, zero = 0.0f;
-                const bool can_pack = wmma_rdna && (M.k & 7) == 0 && (ldt & 7) == 0 && (ldh & 7) == 0 &&
+                static const bool no_pack_kb = !(std::getenv("HY4_NO_PACK_KB") && std::atoi(std::getenv("HY4_NO_PACK_KB")) == 0);
+                const bool direct_f16 = x_packed || (no_pack_kb && in_f16 && wmma_rdna && (M.k & 7) == 0 &&
+                                                     (ldt & 7) == 0 && (ldh & 7) == 0 && (ldt & 511) != 0);
+                const bool can_pack = !direct_f16 && wmma_rdna && (M.k & 7) == 0 && (ldt & 7) == 0 && (ldh & 7) == 0 &&
                                       (size_t) H * (size_t) T * (size_t) k_pad <= gp.xh16_n;
                 const uint16_t* xh_ptr = nullptr;
                 int ldx_h = (int) ldt;
@@ -8498,6 +8546,11 @@ struct Model::Impl {
                     xh_ptr = in_f16 ? (const uint16_t*) x : gp.xh16;
                     if (!in_f16) k::to_f16(x, ldt, T, (int) (ldh * (H - 1) + M.k), gp.xh16, ldt, gp.s);
                 }
+                if (out_f16 && gate_f16 != nullptr && !can_pack &&
+                    k::rdna_gemm_f16_tn_out16_gate(wh, ldw, M.n, M.k, xh_ptr, ldx_h, T, (uint16_t*) y, (int) ldyt,
+                                                   one, gp.s, H, stride_w, stride_x, (long long) ldyh, gate_f16,
+                                                   ldg_f16, (long long) ldyh))
+                    return true;
                 if (out_f16)
                     return k::rdna_gemm_f16_tn_out16(wh, ldw, M.n, M.k, xh_ptr, ldx_h, T, (uint16_t*) y, (int) ldyt,
                                                      one, zero, gp.s, H, stride_w, stride_x, (long long) ldyh);
@@ -8678,7 +8731,7 @@ struct Model::Impl {
     }
     bool attn_prompt(Layer& l, Gpu& gp, int t0, int ts, int64_t p0, bool all, float scale, Deq& dq,
                      bool qcat_f16 = false, bool o_f16 = false, bool attn_fp8 = false, const uint8_t* q8_base = nullptr,
-                     int max_rows_hint = 0) {
+                     int max_rows_hint = 0, int out_T_tot = 0, bool* out_packed = nullptr) {
         const int H = l.H, KR = g.kv_row(), KL = g.kv_lora, maxk = g.ix_top_k + g.ix_kpool;
         const int64_t P0 = p0 + t0, k1 = P0 + ts;
         const int64_t k0_raw = l.swa ? std::max<int64_t>(0, P0 - g.n_swa + 1) : 0;
@@ -8902,10 +8955,15 @@ struct Model::Impl {
             const int ldVT = (nk8 >= 512 && (nk8 & 511) == 0) ? (nk8 + 64) : nk8;
             if ((size_t) KL * (size_t) ldVT <= gp.wband_n) {
                 k::rdna_transpose_k_to_v_f16(K, KR, nkr, nk8, KL, gp.wband, ldVT, gp.s);
-                void* od_v = o_f16 ? (void*) ((uint16_t*) gp.o + (size_t) t0 * H * KL)
-                                   : (void*) (gp.o + (size_t) t0 * H * KL);
-                ok = k::rdna_gemm_f16_tn_values(gp.wband, ldVT, KL, nk8, gp.sP, ldS, ts * H, od_v, KL, o_f16,
-                                                H, (int) k0, nkr, gp.pos + t0, window, gp.s);
+                const bool use_ht = o_f16 && out_T_tot > 0 && out_packed != nullptr && ts * H >= 128 && KL >= 128;
+                const int ldo_ht = (use_ht && KL >= 512 && (KL & 511) == 0) ? (KL + 64) : KL;
+                void* od_v = use_ht ? (void*) gp.o
+                                    : (o_f16 ? (void*) ((uint16_t*) gp.o + (size_t) t0 * H * KL)
+                                             : (void*) (gp.o + (size_t) t0 * H * KL));
+                ok = k::rdna_gemm_f16_tn_values(gp.wband, ldVT, KL, nk8, gp.sP, ldS, ts * H, od_v, ldo_ht, o_f16,
+                                                H, (int) k0, nkr, gp.pos + t0, window, gp.s, use_ht ? out_T_tot : 0,
+                                                use_ht ? t0 : 0);
+                if (ok && use_ht) *out_packed = true;
             }
         }
         if (!ok)
@@ -9017,7 +9075,7 @@ struct Model::Impl {
     // A trunk layer's attention half: the hyper-connections' pre-mix, the norm, attn_core, the post-mix
     // (tensor parallel: member tpm's partial output summed over the members - sync v - before the post-mix)
     bool attention(Layer& l, Gpu& gp, int T, int64_t p0, std::string& err, int tpm = -1, unsigned v = 0,
-                   const float* next_fn = nullptr) {
+                   const float* next_fn = nullptr, bool skip_hc_pre = false, bool skip_hc_post = false) {
         const int E = g.n_embd;
         cudaStream_t s = gp.s;
         if (inject) k::set_mix_out(gp.rl);
@@ -9025,9 +9083,11 @@ struct Model::Impl {
         const bool f8 = q8f(T), af8 = !l.ix && T <= W && gp.atf && gp.s4 != nullptr && !dump && !inject;
         const bool pr = gp.hc_part_ready && !dump && !inject;
         gp.hc_part_ready = false;
-        const bool xa_pre = k::hc_pre(gp.x, T, g.hc, E, l.hca_fn, l.hca_scale, l.hca_base, g.eps, g.hc_eps, g.hc_mag, gp.xa,
-                                      gp.post, s, l.attn_norm, g.eps, hc_el(),
-                                      q8o(f8, gp.xq, gp.xd, af8 ? gp.xq4 : nullptr, af8 ? gp.xd4 : nullptr), pr);
+        const bool xa_pre = skip_hc_pre
+                                ? false
+                                : k::hc_pre(gp.x, T, g.hc, E, l.hca_fn, l.hca_scale, l.hca_base, g.eps, g.hc_eps,
+                                            g.hc_mag, gp.xa, gp.post, s, l.attn_norm, g.eps, hc_el(),
+                                            q8o(f8, gp.xq, gp.xd, af8 ? gp.xq4 : nullptr, af8 ? gp.xd4 : nullptr), pr);
         if (inject) {
             k::set_mix_out(nullptr);
             ref_cmp("hc_mixes", l.il, gp, gp.rl, (size_t) T * 2 * g.hc, T);
@@ -9040,7 +9100,9 @@ struct Model::Impl {
             all_reduce(tpm, gp, T, v, &l, 1);
             mark(tpm, gp, l.il, 2);
         }
-        hc_post_write(gp, gp.x, gp.y, T, gp.post, l.post_attn, tpm, next_fn, dump || inject ? gp.cur : nullptr, true);
+        if (!skip_hc_post) {
+            hc_post_write(gp, gp.x, gp.y, T, gp.post, l.post_attn, tpm, next_fn, dump || inject ? gp.cur : nullptr, true);
+        }
         if (dump || inject) {   // (the normed output where the read-outs look for it)
             cudaMemcpyAsync(gp.y, gp.cur, sizeof(float) * T * E, cudaMemcpyDeviceToDevice, s);
             dbg("attn_out", l.il, gp, gp.y, T, E);
@@ -9376,6 +9438,13 @@ struct Model::Impl {
         //  the window's rows and v_b reads KL = 512 quantized values a head)
         const bool vb8 = f8 && KL == 512 && l.v_b.k == KL && l.v_b.type != kF32 && l.v_b.type != kBF16;
         bool vb_pre = false;
+        static const bool no_pack_o_env = !(std::getenv("HY4_NO_PACK_O") && std::atoi(std::getenv("HY4_NO_PACK_O")) == 0);
+        const bool all_chunk_o =
+            l.swa || (l.ix && g.ix_kpool > 0 && g.ix_top_k > 0 &&
+                      (p0 + T - 1) / g.ix_kpool <= (g.ix_top_k / g.ix_kpool - 1));
+        const bool want_o_packed = no_pack_o_env && attn_f16_ok && all_chunk_o && !gp.blas && k::rdna_wmma_gpu() &&
+                                   (KL & 63) == 0 && KL >= 128 && (T * H >= 128);
+        int o_packed_cnt = 0, o_total_cnt = 0;
         bool ix_joined = true;
         if (l.ix) {
             // the indexer: its query, the window's pooling rows, the groups they complete, every token's picks
@@ -9551,9 +9620,13 @@ struct Model::Impl {
                 if (T > W && use_sparse_in_dense && span > kDenseBase && span <= dense_max &&
                     attn_sparse(l, gp, t0, ts, p0, scale, dq, (int) (span * sparse_frac / 100)))
                     return;
+                bool opk = false;
                 if (T > W && attn_prompt(l, gp, t0, ts, p0, false, scale, dq, attn_f16_ok, attn_f16_ok, attn_fp8_ok,
-                                         q8_base, max_kv_hint))
+                                         q8_base, max_kv_hint, want_o_packed ? T : 0, want_o_packed ? &opk : nullptr)) {
+                    ++o_total_cnt;
+                    if (opk) ++o_packed_cnt;
                     return;
+                }
                 // (AMD RDNA 3 / 4: the picks' attention on the matrix cores - past the dense span alone, within
                 //  rounding of the gathering kernel's sums; HY4_ATTN_WMMA=0: that kernel.  Consecutive sub-batches
                 //  wait to go in one launch - a block a token, a sub-batch's 64 left most of the GPU idle; the
@@ -9695,12 +9768,15 @@ struct Model::Impl {
                     const int ts = std::min(kSub, T - t0);
                     // the picks are every pool the tokens see until a token sees more than `top` of them
                     const bool all = (p0 + t0 + ts - 1) / KP <= top;
+                    bool opk_all = false;
                     if (T > W && all &&
                         ((fl_dense && k::attn_flash(gp.qcat + (size_t) t0 * H * KR, ts, H, KL, R, l.kv, 0, nullptr, 0,
                                                     nullptr, gp.pos + t0, 0, scale, l.sinks, gp.o + (size_t) t0 * H * KL, s,
                                                     (int) kv_fmt)) ||
                          attn_prompt(l, gp, t0, ts, p0, true, scale, dq, attn_f16_ok, attn_f16_ok, attn_fp8_ok,
-                                     q8_base, max_kv_hint))) {
+                                     q8_base, max_kv_hint, want_o_packed ? T : 0, want_o_packed ? &opk_all : nullptr))) {
+                        ++o_total_cnt;
+                        if (opk_all) ++o_packed_cnt;
                         // (made there too where the DFly2 drafter needs this layer's picks: see attend)
                         const int dsl = df.on && t0 + ts == T ? df.slot(l.il) : -1;
                         if (dsl >= 0) {
@@ -9769,9 +9845,13 @@ struct Model::Impl {
             }
             for (int t0 = 0; !fl && !wf && t0 < T; t0 += swa_step) {
                 const int ts = std::min(swa_step, T - t0);
+                bool opk_swa = false;
                 if (T > W && attn_prompt(l, gp, t0, ts, p0, false, scale, dq, attn_f16_ok, attn_f16_ok, attn_fp8_ok,
-                                         q8_base, max_kv_hint))
+                                         q8_base, max_kv_hint, want_o_packed ? T : 0, want_o_packed ? &opk_swa : nullptr)) {
+                    ++o_total_cnt;
+                    if (opk_swa) ++o_packed_cnt;
                     continue;
+                }
                 const bool vo = vb8 && t0 == 0 && ts == T;
                 k::attention(gp.qcat + (size_t) t0 * H * KR, ts, H, KL, R, l.kv, l.ring, nullptr, 0, gp.lo + t0,
                              gp.nk + t0, g.n_swa, scale, l.sinks, gp.ws, gp.o + (size_t) t0 * H * KL, s, (int) kv_fmt,
@@ -9797,31 +9877,22 @@ struct Model::Impl {
                                (size_t) T * (size_t) (vb_w + 64) <= (size_t) gp.max_gemm_T * (size_t) H * (size_t) g.k_mla * 2)
                                   ? (vb_w + 64)
                                   : vb_w;
-            ok = ok && mm_heads(gp, l.v_b, gp.o, (size_t) H * KL, KL, T, H, gp.q, (size_t) ldq16, g.v_mla, false,
-                                true, true);
-            part(gp, "attn: v_b", T);
-#if !defined(MAYA_USE_HIP) && defined(MAYA_HY4_HAS_SM120A)
-            if (!dump && l.wo.k == H * g.v_mla && can_nvfp4_mat(gp, l.wo, T)) {
-                const int tp = nvfp4_pad_T(gp, T);
-                const size_t x4_b = (((size_t) tp * (size_t) (l.wo.k / 2)) + 511ull) & ~511ull;
-                uint8_t* x4 = (uint8_t*) gp.xh16;
-                uint8_t* xsf = x4 + x4_b;
-                k::sigmoid_mul_f16_to_nvfp4_vec16((const uint16_t*) gp.q, gp.g, T, l.wo.k, x4, xsf, kNvfp4XPrescale, s, tp);
-                gp.x16_made = gp.ob;
-                gp.x16_ptr = nullptr;
-                gp.x16_mode = 4;
-                gp.x16_ld = (size_t) l.wo.k;
-                gp.x16_T = T;
-                gp.x16_k = l.wo.k;
-            } else
-#endif
-            if (hip_wo_f16) {
-                const int wo_k = l.wo.k;
-                const int ldo16 = (wo_k >= 512 && (wo_k & 511) == 0 && (size_t) T * (size_t) (wo_k + 64) <= gp.xh16_n)
-                                      ? (wo_k + 64)
-                                      : wo_k;
-                k::sigmoid_mul_f16_to_f16((const uint16_t*) gp.q, ldq16, gp.g, (int) ldg16, hip_gate_f16, gp.xh16, T,
-                                          wo_k, ldo16, s);
+            const bool o_packed = want_o_packed && o_total_cnt > 0 && o_packed_cnt == o_total_cnt;
+            const size_t ldo_ht = (o_packed && KL >= 512 && (KL & 511) == 0) ? (size_t) (KL + 64) : (size_t) KL;
+            const int wo_k = l.wo.k;
+            const int ldo16 = (hip_wo_f16 && wo_k >= 512 && (wo_k & 511) == 0 &&
+                               (size_t) T * (size_t) (wo_k + 64) <= gp.xh16_n)
+                                  ? (wo_k + 64)
+                                  : wo_k;
+            static const bool fuse_vb_gate_env =
+                !(std::getenv("HY4_FUSE_VB_GATE") && std::atoi(std::getenv("HY4_FUSE_VB_GATE")) == 0);
+            const bool fused_vb_gate = fuse_vb_gate_env && o_packed && hip_wo_f16 && hip_gate_f16 && T >= 128 &&
+                                       g.v_mla >= 128 && (KL & 63) == 0 && (size_t) T * (size_t) ldo16 <= gp.xh16_n;
+            if (fused_vb_gate) {
+                ok = ok && mm_heads(gp, l.v_b, gp.o, ldo_ht, (size_t) T * ldo_ht, T, H, (float*) gp.xh16,
+                                    (size_t) ldo16, g.v_mla, false, true, true, true, (const uint16_t*) gp.g,
+                                    (int) ldg16);
+                part(gp, "attn: v_b", T);
                 gp.x16_multi = true;
                 gp.x16_made = gp.ob;
                 gp.x16_mode = 1;
@@ -9830,10 +9901,41 @@ struct Model::Impl {
                 gp.x16_k = wo_k;
                 wo_xh16_ready = true;
             } else {
-                k::sigmoid_mul_f16_to_f32((const uint16_t*) gp.q, gp.g, gp.ob, (size_t) T * H * g.v_mla, ob_am, s);
-#if !defined(MAYA_USE_HIP)
-                if (ob_am) gp.fp8_pre_x = gp.ob;
+                ok = ok && mm_heads(gp, l.v_b, gp.o, o_packed ? ldo_ht : (size_t) H * KL,
+                                    o_packed ? ((size_t) T * ldo_ht) : (size_t) KL, T, H, gp.q, (size_t) ldq16,
+                                    g.v_mla, false, true, true, o_packed);
+                part(gp, "attn: v_b", T);
+#if !defined(MAYA_USE_HIP) && defined(MAYA_HY4_HAS_SM120A)
+                if (!dump && l.wo.k == H * g.v_mla && can_nvfp4_mat(gp, l.wo, T)) {
+                    const int tp = nvfp4_pad_T(gp, T);
+                    const size_t x4_b = (((size_t) tp * (size_t) (l.wo.k / 2)) + 511ull) & ~511ull;
+                    uint8_t* x4 = (uint8_t*) gp.xh16;
+                    uint8_t* xsf = x4 + x4_b;
+                    k::sigmoid_mul_f16_to_nvfp4_vec16((const uint16_t*) gp.q, gp.g, T, l.wo.k, x4, xsf, kNvfp4XPrescale, s, tp);
+                    gp.x16_made = gp.ob;
+                    gp.x16_ptr = nullptr;
+                    gp.x16_mode = 4;
+                    gp.x16_ld = (size_t) l.wo.k;
+                    gp.x16_T = T;
+                    gp.x16_k = l.wo.k;
+                } else
 #endif
+                if (hip_wo_f16) {
+                    k::sigmoid_mul_f16_to_f16((const uint16_t*) gp.q, ldq16, gp.g, (int) ldg16, hip_gate_f16, gp.xh16, T,
+                                              wo_k, ldo16, s);
+                    gp.x16_multi = true;
+                    gp.x16_made = gp.ob;
+                    gp.x16_mode = 1;
+                    gp.x16_ld = (size_t) wo_k;
+                    gp.x16_T = T;
+                    gp.x16_k = wo_k;
+                    wo_xh16_ready = true;
+                } else {
+                    k::sigmoid_mul_f16_to_f32((const uint16_t*) gp.q, gp.g, gp.ob, (size_t) T * H * g.v_mla, ob_am, s);
+#if !defined(MAYA_USE_HIP)
+                    if (ob_am) gp.fp8_pre_x = gp.ob;
+#endif
+                }
             }
         } else {
             ok = ok && mm_heads(gp, l.v_b, gp.o, (size_t) H * KL, KL, T, H, gp.ob, (size_t) H * g.v_mla, g.v_mla, vb_pre);
@@ -13312,19 +13414,24 @@ struct Model::Impl {
 
     // A trunk layer's FFN half: the pre-mix, the norm, ffn_core, the post-mix
     bool ffn(Layer& l, Gpu& gp, int T, std::string& err, int tpm = -1, unsigned v = 0,
-             const float* next_fn = nullptr) {
+             const float* next_fn = nullptr, bool skip_hc_pre = false, bool skip_hc_post = false) {
         const int E = g.n_embd;
         cudaStream_t s = gp.s;
         const bool ff8 = ffn_forks(l, gp, T) || ffn_partial_forks(l, gp, T);
         const bool pr = gp.hc_part_ready && !dump && !inject;
         gp.hc_part_ready = false;
-        const bool xf_pre = k::hc_pre(gp.x, T, g.hc, E, l.hcf_fn, l.hcf_scale, l.hcf_base, g.eps, g.hc_eps, g.hc_mag, gp.xf,
-                                      gp.post, s, l.ffn_norm, g.eps, hc_el(),
-                                      q8o(q8f(T), gp.xq, gp.xd, ff8 ? gp.xq4 : nullptr, ff8 ? gp.xd4 : nullptr), pr);
+        const bool xf_pre = skip_hc_pre
+                                ? false
+                                : k::hc_pre(gp.x, T, g.hc, E, l.hcf_fn, l.hcf_scale, l.hcf_base, g.eps, g.hc_eps,
+                                            g.hc_mag, gp.xf, gp.post, s, l.ffn_norm, g.eps, hc_el(),
+                                            q8o(q8f(T), gp.xq, gp.xd, ff8 ? gp.xq4 : nullptr, ff8 ? gp.xd4 : nullptr),
+                                            pr);
         dbg("ffn_norm", l.il, gp, gp.xf, T, E);
         if (inject) ref_cmp("ffn_norm", l.il, gp, gp.xf, (size_t) T * E, T);
-        if (!ffn_core(l, gp, T, err, v, xf_pre)) return false;   // (tensor parallel: its sum is ffn_core's)
-        hc_post_write(gp, gp.x, gp.y, T, gp.post, l.post_ffn, tpm, next_fn, dump || inject ? gp.cur : nullptr, true);
+        if (!ffn_core(l, gp, T, err, v, xf_pre, skip_hc_post && tpm < 0 && !l.dense)) return false;   // (tensor parallel: its sum is ffn_core's)
+        if (!skip_hc_post) {
+            hc_post_write(gp, gp.x, gp.y, T, gp.post, l.post_ffn, tpm, next_fn, dump || inject ? gp.cur : nullptr, true);
+        }
         if (dump || inject) {
             cudaMemcpyAsync(gp.y, gp.cur, sizeof(float) * T * E, cudaMemcpyDeviceToDevice, s);
             dbg("ffn_out", l.il, gp, gp.y, T, E);
@@ -13337,7 +13444,8 @@ struct Model::Impl {
     // (tensor parallel, l a member's slice: its partial summed over the members - sync v - inside: the routed experts'
     //  sum in the latent space beside the shared expert's, so ffn_routed_up projects the whole sum)
     // (xf_pre: gp.xq / gp.xd hold xf's int8 rows already)
-    bool ffn_core(Layer& l, Gpu& gp, int T, std::string& err, unsigned v = 0, bool xf_pre = false) {
+    bool ffn_core(Layer& l, Gpu& gp, int T, std::string& err, unsigned v = 0, bool xf_pre = false,
+                  bool defer_sh_add = false) {
         StageHost& S = shost();   // (HY4_PP: the calling stage's host buffers)
         const int E = g.n_embd;
         cudaStream_t s = gp.s;
@@ -13419,13 +13527,15 @@ struct Model::Impl {
 #if !defined(MAYA_USE_HIP)
                 T >= 64 && gp.cc >= 89 && gp.fp8_wcache && gp.fp8_wcache->count(l.router.w) > 0;
 #else
-                false;
+                !gp.blas && k::rdna_wmma_gpu() && T > W && l.router.type == kBF16 && (E & 3) == 0;
 #endif
             if (router_fp8_reuse) {
                 gp.x16_multi = true;
-                if (!(gp.x16_mode == 4 && gp.x16_made == gp.xf && gp.x16_ld == (size_t) E && gp.x16_T == T &&
-                      gp.x16_k == E))
+                if (!((gp.x16_mode == 1 || gp.x16_mode == 4) && gp.x16_made == gp.xf && gp.x16_ld == (size_t) E &&
+                      gp.x16_T == T && gp.x16_k == E)) {
                     gp.x16_made = nullptr;
+                    gp.x16_mode = 0;
+                }
             }
             ok = ok && mm(gp, l.router, gp.xf, E, T, gp.rl, g.n_expert, 1.0f, xf_pre);
             if (router_fp8_reuse) gp.x16_multi = false;
@@ -13929,7 +14039,8 @@ struct Model::Impl {
                 }
             } else if (!routed_early) {
                 ok = ok && routed_token(l, gp, T, slot, gp.latout, nullptr, nullptr,
-                                        l.tpm >= 0 && model_sum && !lane_on ? &lat_pre : nullptr, forked || hand_q8);
+                                        (!lane_on && (l.tpm >= 0 ? model_sum : (f8 && T <= W))) ? &lat_pre : nullptr,
+                                        forked || hand_q8);
             }
             if (lane_on && !streamed) {   // (the GPU's experts run meanwhile)
                 k::submit(s);   // (AMD under Windows: they would sit in the queue until the next wait - after the lane's)
@@ -14152,13 +14263,14 @@ struct Model::Impl {
                     gp.x16_made = nullptr;
                     gp.x16_mode = 0;
                 } else {
-                    k::swiglu(gp.gu, gp.gu + (size_t) T * sf, sf, T, sf, gp.hd, sf, s);
-                    ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, gp.cur, E);
+                    const bool hd_pre = k::swiglu_fast_q8(gp.gu, gp.gu + (size_t) T * sf, T, sf, gp.hd, s,
+                                                          q8o(f8 && l.sh_down.k == sf, gp.xq, gp.xd));
+                    ok = ok && mm(gp, l.sh_down, gp.hd, sf, T, gp.cur, E, 1.0f, hd_pre);
                 }
             }
             dbg("ffn_shexp", l.il, gp, gp.cur, T, E);
             if (inject) ref_cmp("ffn_shexp", l.il, gp, gp.cur, (size_t) T * E, T);
-            k::add(gp.y, gp.cur, (size_t) T * E, s);
+            if (!defer_sh_add) k::add(gp.y, gp.cur, (size_t) T * E, s);
         }
         if (!ok && err.empty()) err = "layer " + std::to_string(l.il) + ": an FFN kernel did not take its shapes";
         return ok;
@@ -15213,9 +15325,9 @@ struct Model::Impl {
             df.h_ctl[2] = (int) row;
             df.h_ctl[3] = (int) ((pos - 1) % ring);
             CK(cudaMemcpyAsync(df.ctl, df.h_ctl, sizeof(int) * 4, cudaMemcpyHostToDevice, s));
-            auto run_body = [&]() -> bool {
+            auto run_body = [&](bool capturing) -> bool {
                 static const bool dfly_prof = std::getenv("HY4_DFLY_PROF") != nullptr;
-                const bool dpr = dfly_prof && !df.graphs[n] && df.rounds == 5;
+                const bool dpr = dfly_prof && !capturing && !df.graphs[n] && df.rounds == 5;
                 cudaEvent_t pe[6] = {};
                 if (dpr) for (int k = 0; k < 6; ++k) cudaEventCreate(&pe[k]);
                 if (dpr) cudaEventRecord(pe[0], s);
@@ -15237,28 +15349,56 @@ struct Model::Impl {
                 }
                 if (dpr) cudaEventRecord(pe[1], s);
                 const bool f8 = q8f(T), af8 = T <= W && hg.atf && hg.s4 != nullptr && !dump && !inject;
+                const bool df_fuse = E <= 4096 && !dump && !inject;
+                const bool want_h_q8 = f8 && df.lc && slot0 == 0 && n == T && head_m.type != kBF16 && head_m.type != kF32;
                 std::swap(hg.gu, df.gu);
                 std::swap(hg.hd, df.hd);
+                bool xa_pre = false;
+                bool h_pre = false;
+                if (df_fuse && df.n > 0) {
+                    xa_pre = k::rmsnorm(df.x, E, T, E, df.L[0].attn_norm, g.eps, hg.xa, E, s,
+                                        q8o(f8, hg.xq, hg.xd, af8 ? hg.xq4 : nullptr, af8 ? hg.xd4 : nullptr));
+                }
                 for (int i = 0; ok2 && i < df.n; ++i) {
                     Layer& l = df.L[(size_t) i];
                     df.cur_keys = df.keys + (size_t) i * W * df.ldk;
                     df.cur_nk = df.nk + (size_t) i * W;
-                    const bool xa_pre = k::rmsnorm(df.x, E, T, E, l.attn_norm, g.eps, hg.xa, E, s,
-                                                   q8o(f8, hg.xq, hg.xd, af8 ? hg.xq4 : nullptr, af8 ? hg.xd4 : nullptr));
+                    if (!df_fuse) {
+                        xa_pre = k::rmsnorm(df.x, E, T, E, l.attn_norm, g.eps, hg.xa, E, s,
+                                            q8o(f8, hg.xq, hg.xd, af8 ? hg.xq4 : nullptr, af8 ? hg.xd4 : nullptr));
+                    }
                     ok2 = attn_core(l, hg, T, pos, err, -1, 0, false, xa_pre);
-                    k::rmsnorm(hg.y, E, T, E, l.post_attn, g.eps, hg.y, E, s);
-                    k::add(df.x, hg.y, (size_t) T * E, s);
-                    const bool xf_pre = k::rmsnorm(df.x, E, T, E, l.ffn_norm, g.eps, hg.xf, E, s, q8o(f8, hg.xq, hg.xd));
+                    bool xf_pre = false;
+                    if (df_fuse) {
+                        xf_pre = k::dfly_post_add_norm_q8(df.x, hg.y, T, E, l.post_attn, l.ffn_norm, g.eps, hg.xf, s,
+                                                          q8o(f8, hg.xq, hg.xd));
+                    } else {
+                        k::rmsnorm(hg.y, E, T, E, l.post_attn, g.eps, hg.y, E, s);
+                        k::add(df.x, hg.y, (size_t) T * E, s);
+                        xf_pre = k::rmsnorm(df.x, E, T, E, l.ffn_norm, g.eps, hg.xf, E, s, q8o(f8, hg.xq, hg.xd));
+                    }
                     ok2 = ok2 && ffn_core(l, hg, T, err, 0, xf_pre);
-                    k::add(df.x, hg.y, (size_t) T * E, s);
+                    if (df_fuse) {
+                        if (i + 1 < df.n) {
+                            xa_pre = k::dfly_add_norm_q8(
+                                df.x, hg.y, T, E, df.L[(size_t) (i + 1)].attn_norm, g.eps, hg.xa, s,
+                                q8o(f8, hg.xq, hg.xd, af8 ? hg.xq4 : nullptr, af8 ? hg.xd4 : nullptr));
+                        } else {
+                            h_pre = k::dfly_add_norm_q8(df.x, hg.y, T, E, df.fin_norm, g.eps, df.h, s,
+                                                        q8o(want_h_q8, hg.xq, hg.xd));
+                        }
+                    } else {
+                        k::add(df.x, hg.y, (size_t) T * E, s);
+                    }
                 }
                 std::swap(hg.gu, df.gu);
                 std::swap(hg.hd, df.hd);
                 if (dpr) cudaEventRecord(pe[2], s);
                 if (!ok2) return false;
-                const bool h_pre = k::rmsnorm(df.x, E, T, E, df.fin_norm, g.eps, df.h, E, s,
-                                              q8o(f8 && df.lc && slot0 == 0 && n == T && head_m.type != kBF16 &&
-                                                  head_m.type != kF32, hg.xq, hg.xd));
+                if (!df_fuse || df.n == 0) {
+                    h_pre = k::rmsnorm(df.x, E, T, E, df.fin_norm, g.eps, df.h, E, s,
+                                       q8o(want_h_q8, hg.xq, hg.xd));
+                }
                 const bool lc_pre = f8_1 && (E % 32 == 0) && df.c_gate.type != kBF16 && df.c_gate.type != kF32 &&
                                     df.c_up.type != kBF16 && df.c_up.type != kF32;
                 if (df.lc) {
@@ -15281,19 +15421,25 @@ struct Model::Impl {
                     }
                     for (int i = 0; ok2 && i < n; ++i) {
                         const float* hrow = df.h + (size_t) (slot0 + i) * E;
+                        bool ch_pre = false;
                         if (split_lc) {
                             k::dfly_lc_enorm_q8(df.e0, df.tok_d, tok_type, tok_ld,
                                                 i > 0 ? (df.d_ids + (i - 1)) : nullptr, g.n_vocab, df.c_enorm, E, g.eps,
                                                 hg.xq, hg.xd, s);
                             ok2 = mm_multi(hg, {{&cg_hi, df.cg, (size_t) ci}, {&cu_hi, df.cg + ci, (size_t) ci}},
                                            df.in, E, 1, true);
-                            k::add(df.cg, df.cg_h + (size_t) i * 2 * (size_t) ci, 2 * (size_t) ci, s);
+                            ch_pre = k::dfly_add_swiglu_q8(
+                                df.cg, df.cg_h + (size_t) i * 2 * (size_t) ci, ci, df.ch, s,
+                                q8o(f8_1 && df.c_down.type != kBF16 && df.c_down.type != kF32, hg.xq, hg.xd));
                         } else if (lc_pre) {
                             k::dfly_lc_prep_q8(hrow, df.c_hnorm, df.e0, df.tok_d, tok_type, tok_ld,
                                                i > 0 ? (df.d_ids + (i - 1)) : nullptr, g.n_vocab, df.c_enorm, E, g.eps,
                                                hg.xq, hg.xd, s);
                             ok2 = mm_multi(hg, {{&df.c_gate, df.cg, (size_t) ci}, {&df.c_up, df.cg + ci, (size_t) ci}},
                                            df.in, 2 * (size_t) E, 1, true);
+                            ch_pre = k::swiglu(df.cg, df.cg + ci, (size_t) ci, 1, ci, df.ch, (size_t) ci, s,
+                                               q8o(f8_1 && df.c_down.type != kBF16 && df.c_down.type != kF32,
+                                                   hg.xq, hg.xd));
                         } else {
                             const float* prev = df.e0;
                             if (i > 0) {
@@ -15305,10 +15451,10 @@ struct Model::Impl {
                             k::rmsnorm(prev, E, 1, E, df.c_enorm, g.eps, df.in + E, 2 * (size_t) E, s);
                             ok2 = mm_multi(hg, {{&df.c_gate, df.cg, (size_t) ci}, {&df.c_up, df.cg + ci, (size_t) ci}},
                                            df.in, 2 * (size_t) E, 1, false);
+                            ch_pre = k::swiglu(df.cg, df.cg + ci, (size_t) ci, 1, ci, df.ch, (size_t) ci, s,
+                                               q8o(f8_1 && df.c_down.type != kBF16 && df.c_down.type != kF32,
+                                                   hg.xq, hg.xd));
                         }
-                        const bool ch_pre = k::swiglu(df.cg, df.cg + ci, (size_t) ci, 1, ci, df.ch, (size_t) ci, s,
-                                                      q8o(f8_1 && df.c_down.type != kBF16 && df.c_down.type != kF32,
-                                                          hg.xq, hg.xd));
                         const float ss = i < (int) df.slot_scale.size() ? df.slot_scale[(size_t) i] : 1.0f;
                         ok2 = ok2 && mm(hg, df.c_down, df.ch, (size_t) ci, 1, df.lc_low, (size_t) df.lc_rank, ss, ch_pre);
                         float* row_logits = hg.logits + (size_t) i * g.n_vocab;
@@ -15388,7 +15534,7 @@ struct Model::Impl {
                     launched = true;
                 } else if (df.graph_seen[n] && heads_ready) {
                     if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                        const bool okc = run_body();
+                        const bool okc = run_body(true);
                         cudaGraph_t gr = nullptr;
                         if (cudaStreamEndCapture(s, &gr) == cudaSuccess && okc && gr) {
                             cudaGraphExec_t ex = nullptr;
@@ -15415,7 +15561,7 @@ struct Model::Impl {
             }
 #endif
             if (!launched) {
-                if (!run_body()) {
+                if (!run_body(false)) {
                     if (err.empty()) err = "the DFly2 drafter: a GEMV the kernels do not take";
                     return false;
                 }
@@ -16700,7 +16846,29 @@ struct Model::Impl {
                         df.snap_T = T;
                         df.tp_snap_nr = 0;
                     }
-                    CK(cudaStreamSynchronize(lgp.s));
+                    if (ev_poll_s > 0.0 && lgp.ev != nullptr) {
+                        CK(cudaEventRecord(lgp.ev, lgp.s));
+                        k::submit(lgp.s);
+                        const double tw = now_s();
+                        for (cudaError_t q;;) {
+                            if ((q = cudaEventQuery(lgp.ev)) == cudaErrorNotReady) {
+                                if (now_s() - tw < ev_poll_s) {
+#if defined(__x86_64__) || defined(__i386__)
+                                    __builtin_ia32_pause();
+#elif defined(_WIN32)
+                                    YieldProcessor();
+#endif
+                                    continue;
+                                }
+                                CK(cudaEventSynchronize(lgp.ev));
+                                break;
+                            }
+                            CK(q);
+                            break;
+                        }
+                    } else {
+                        CK(cudaStreamSynchronize(lgp.s));
+                    }
                     if (use_hs_graph) {
                         hs_stop(true);
                         if (!hs_err.empty() && hs_err != "stopped") {
@@ -16845,11 +17013,14 @@ struct Model::Impl {
             CK(cudaEventRecord(fx.pe0, G[0].s));
         }
         const double hsp_t0 = do_hs_prof ? now_s() : 0.0;
+        static const bool sg_hc_fuse_env = !(std::getenv("HY4_SG_HC_FUSE") && std::atoi(std::getenv("HY4_SG_HC_FUSE")) == 0);
         int cur = -1;
+        bool hc_pre_done = false;
         for (size_t li = 0; li < L.size(); ++li) {
             Layer& l = L[li];
             Gpu& gp = G[(size_t) l.gpu];
             if (l.gpu != cur) {
+                hc_pre_done = false;
                 gp.hc_part_ready = false;
                 const bool pos_ok =
                     cudaSetDevice(gp.dev) == cudaSuccess &&
@@ -16914,9 +17085,41 @@ struct Model::Impl {
                 continue;
             }
             if (l.eg >= 0 && !engram(l, gp, T, err)) { hs_stop(false); return false; }
-            if (l.eg >= 0) lap("engram");
+            if (l.eg >= 0) { lap("engram"); hc_pre_done = false; }
             if (inject && l.eg >= 0) ref_cmp("engram_out", l.il, gp, gp.x, nx, T);
-            if (!attention(l, gp, T, p0, err, -1, 0, l.hcf_fn)) { hs_stop(false); return false; }
+            const bool fuse_hc_pf = sg_hc_fuse_env && T >= 32 && !ablating() && !dump && !inject && g.hc == 4 &&
+                                    (E & 3) == 0 && E <= 4096;
+            const bool emit_f16 =
+#if defined(MAYA_USE_HIP)
+                fuse_hc_pf && !gp.blas && k::rdna_wmma_gpu() && gp.xh16 != nullptr;
+#else
+                false;
+#endif
+            const int ldc16 = (emit_f16 && E >= 512 && (E & 511) == 0 && (size_t) T * (size_t) (E + 64) <= gp.xh16_n)
+                                  ? (E + 64)
+                                  : E;
+            uint16_t* cur16 = (emit_f16 && (size_t) T * (size_t) ldc16 <= gp.xh16_n) ? gp.xh16 : nullptr;
+            if (!attention(l, gp, T, p0, err, -1, 0, fuse_hc_pf ? nullptr : l.hcf_fn, hc_pre_done, fuse_hc_pf)) {
+                hs_stop(false);
+                return false;
+            }
+            hc_pre_done = false;
+            bool ffn_pre_done = false;
+            if (fuse_hc_pf) {
+                ffn_pre_done = k::hc_post_pre_prompt(gp.x, T, g.hc, E, gp.y, gp.post, l.post_attn, g.eps, l.hcf_fn,
+                                                     l.hcf_scale, l.hcf_base, g.hc_eps, g.hc_mag, gp.xf, gp.post,
+                                                     l.ffn_norm, g.eps, hc_el(), gp.s, nullptr, cur16, ldc16);
+                if (ffn_pre_done && cur16 != nullptr) {
+                    gp.x16_made = gp.xf;
+                    gp.x16_ptr = nullptr;
+                    gp.x16_mode = 1;
+                    gp.x16_ld = (size_t) E;
+                    gp.x16_T = T;
+                    gp.x16_k = E;
+                } else if (!ffn_pre_done) {
+                    hc_post_write(gp, gp.x, gp.y, T, gp.post, l.post_attn, -1, l.hcf_fn, nullptr, true);
+                }
+            }
             if (do_hs_prof) cudaEventRecord(hs_ev[l.il][1], gp.s);
             lap(l.swa ? "attention, window" : "attention, indexed");
             if (inject) {
@@ -16928,10 +17131,31 @@ struct Model::Impl {
                     cudaStreamSynchronize(gp.s);
                 }
             }
-            const float* next_fn = (li + 1 < L.size() && L[li + 1].eg < 0 && L[li + 1].gpu == l.gpu)
-                                       ? L[li + 1].hca_fn
-                                       : nullptr;
-            if (!ffn(l, gp, T, err, -1, 0, next_fn)) { hs_stop(false); return false; }
+            const bool next_same_no_eg = li + 1 < L.size() && L[li + 1].eg < 0 && L[li + 1].gpu == l.gpu;
+            const bool fuse_ffn_next = fuse_hc_pf && next_same_no_eg;
+            const float* next_fn = next_same_no_eg ? L[li + 1].hca_fn : nullptr;
+            if (!ffn(l, gp, T, err, -1, 0, fuse_ffn_next ? nullptr : next_fn, ffn_pre_done, fuse_ffn_next)) {
+                hs_stop(false);
+                return false;
+            }
+            if (fuse_ffn_next) {
+                Layer& nl = L[li + 1];
+                const float* y_add = l.dense ? nullptr : gp.cur;
+                hc_pre_done = k::hc_post_pre_prompt(gp.x, T, g.hc, E, gp.y, gp.post, l.post_ffn, g.eps, nl.hca_fn,
+                                                    nl.hca_scale, nl.hca_base, g.hc_eps, g.hc_mag, gp.xa, gp.post,
+                                                    nl.attn_norm, g.eps, hc_el(), gp.s, y_add, cur16, ldc16);
+                if (hc_pre_done && cur16 != nullptr) {
+                    gp.x16_made = gp.xa;
+                    gp.x16_ptr = nullptr;
+                    gp.x16_mode = 1;
+                    gp.x16_ld = (size_t) E;
+                    gp.x16_T = T;
+                    gp.x16_k = E;
+                } else if (!hc_pre_done) {
+                    if (y_add) k::add(gp.y, y_add, (size_t) T * E, gp.s);
+                    hc_post_write(gp, gp.x, gp.y, T, gp.post, l.post_ffn, -1, next_fn, nullptr, true);
+                }
+            }
             if (do_hs_prof) cudaEventRecord(hs_ev[l.il][5], gp.s);
             lap(l.dense ? "ffn, dense" : "ffn, experts");
             if (inject) {

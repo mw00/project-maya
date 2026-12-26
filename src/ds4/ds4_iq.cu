@@ -1940,21 +1940,65 @@ __global__ void __launch_bounds__(kThreads) mv_kernel(const Jobs J) {
 //  most 1024 wide): the rows' sub-blocks decoded first and each column's activations loaded beside its dots, not all
 //  the columns' at once - Q6_K 3 blocks an SM with it (attn_output 16384 -> 3072, 5 columns 110 -> 94 us; attn_q_b
 //  1024 -> 16384 51 -> 43 us; Q8_0 8192 -> 3072, 8 columns 83 -> 72 us).  3072-wide rows of 5-6 columns: as before)
-template <int T, int NC, int R, bool WIDE = false, bool HOLD = (NC >= 8)>
+template <int T, int NC, int R, bool WIDE = false, bool HOLD = (NC >= 8), bool SH_X = false>
 __global__ void __launch_bounds__(kThreads, T == kQ6_K && (NC <= 4 || HOLD) ? 3 : 1) mv_rows_kernel(const Jobs J) {
     pdl_wait();
     pdl_trigger();
     const MvJob& b = J.j[blockIdx.y];
-    const int row0 = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * R, lane = threadIdx.x & 31;
-    if (row0 >= b.n) return;
-    const int nr = min(R, b.n - row0);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * kWarps + warp) * R;
+    if constexpr (!SH_X) {
+        if (row0 >= b.n) return;
+    }
+    const int nr = row0 < b.n ? min(R, b.n - row0) : 0;
     const int nsb = b.k / 32;
     float acc[R][NC];
 #pragma unroll
     for (int r = 0; r < R; ++r)
 #pragma unroll
         for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
-    if constexpr (HOLD) {
+    if constexpr (SH_X && T == kQ6_K && HOLD && NC >= 1 && NC <= kWarps) {
+        // Cooperative per-block LDS staging of activations + q6k_neg32_sum16 across all kWarps=8 warps:
+        // warp c loads column c once and computes nlo/nhi once (cuts q6k_neg32_sum16 __dp4a ops and L1/L2
+        // activation traffic by up to 8x while overlapping weight decode_q6k_u6 before __syncthreads()).
+        __shared__ int4 s_xa[NC][32];
+        __shared__ int4 s_xb[NC][32];
+        __shared__ float s_xd[NC][32];
+        __shared__ int s_nlo[NC][32];
+        __shared__ int s_nhi[NC][32];
+        for (int kb0 = 0; kb0 < nsb; kb0 += 32) {
+            const int kb = kb0 + lane;
+            if (kb0 > 0) __syncthreads();
+            if (warp < b.ncol && kb < nsb) {
+                const int4* xp = (const int4*) (b.xq + (size_t) warp * b.k + (size_t) kb * 32);
+                const int4 xa = xp[0], xb = xp[1];
+                s_xa[warp][lane] = xa;
+                s_xb[warp][lane] = xb;
+                s_xd[warp][lane] = b.xd[(size_t) warp * nsb + kb];
+                s_nlo[warp][lane] = q6k_neg32_sum16(xa);
+                s_nhi[warp][lane] = q6k_neg32_sum16(xb);
+            }
+            Sub sr[R];
+            if (kb < nsb) {
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+                    if (r < nr) decode_q6k_u6(b.w + (size_t) (row0 + r) * b.ld, kb, sr[r]);
+            }
+            __syncthreads();
+            if (kb < nsb && nr > 0) {
+#pragma unroll
+                for (int c = 0; c < NC; ++c)
+                    if (c < b.ncol) {
+                        const int4 xa = s_xa[c][lane], xb = s_xb[c][lane];
+                        const float xd = s_xd[c][lane];
+                        const int nlo = s_nlo[c][lane], nhi = s_nhi[c][lane];
+#pragma unroll
+                        for (int r = 0; r < R; ++r)
+                            if (r < nr) acc[r][c] = fmaf(xd, sub_dot_q6k_u6(sr[r], xa, xb, nlo, nhi), acc[r][c]);
+                    }
+            }
+        }
+    } else if constexpr (HOLD) {
     // (the R rows' sub-blocks decoded first, then each column's activations loaded and dotted with them - R Subs held,
     //  not NC columns' activations: fewer registers.  Each acc[r][c] still takes one fmaf a sub-block: the same bits)
     for (int kb = lane; kb < nsb; kb += 32) {
@@ -2476,20 +2520,71 @@ __global__ void __launch_bounds__(kThreads) mv_heads_rows_kernel(const MvJob b0,
                                                                  size_t xd_st, size_t y_st) {
     pdl_wait();
     pdl_trigger();
-    __shared__ uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
-    load_tab<T>(tab);
-    __syncthreads();
     MvJob b = b0;
     b.w += (size_t) blockIdx.y * w_st;
     b.xq += (size_t) blockIdx.y * xq_st;
     b.xd += (size_t) blockIdx.y * xd_st;
     b.y += (size_t) blockIdx.y * y_st;
     constexpr int LPR = 32 / RW;
-    const int lane32 = threadIdx.x & 31, lane = lane32 % LPR;
-    const int row = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * RW + lane32 / LPR;
+    const int warp = threadIdx.x >> 5, lane32 = threadIdx.x & 31, lane = lane32 % LPR;
+    const int row = (blockIdx.x * kWarps + warp) * RW + lane32 / LPR;
+    const int nsb = b.k / 32;
+    if constexpr ((T == kQ6_K || T == kQ8_0) && NC >= 2 && NC <= kWarps && RW >= 2) {
+        // Cooperative 1-barrier LDS staging of activations (+ q6k_neg32_sum16 for Q6_K) overlapped with weight decode:
+        // cuts L1/L2 activation reads and Q6_K neg32_sum16 ops by 16x-32x per block with bit-identical results.
+        __shared__ int4 s_xa[NC][LPR];
+        __shared__ int4 s_xb[NC][LPR];
+        __shared__ float s_xd[NC][LPR];
+        __shared__ int s_nlo[T == kQ6_K ? NC : 1][T == kQ6_K ? LPR : 1];
+        __shared__ int s_nhi[T == kQ6_K ? NC : 1][T == kQ6_K ? LPR : 1];
+        if (warp < b.ncol && lane32 < nsb) {
+            const int4* xp = (const int4*) (b.xq + (size_t) warp * b.k + (size_t) lane32 * 32);
+            const int4 xa = xp[0], xb = xp[1];
+            s_xa[warp][lane32] = xa;
+            s_xb[warp][lane32] = xb;
+            s_xd[warp][lane32] = b.xd[(size_t) warp * nsb + lane32];
+            if constexpr (T == kQ6_K) {
+                s_nlo[warp][lane32] = q6k_neg32_sum16(xa);
+                s_nhi[warp][lane32] = q6k_neg32_sum16(xb);
+            }
+        }
+        Sub s;
+        const bool active = row < b.n && lane < nsb;
+        if (active) {
+            const uint8_t* w = b.w + (size_t) row * b.ld;
+            if constexpr (T == kQ6_K) decode_q6k_u6(w, lane, s);
+            else decode<T>(w, lane, nullptr, s);
+        }
+        __syncthreads();
+        if (row >= b.n) return;
+        float acc[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+        if (active) {
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+                if (c < b.ncol) {
+                    const int4 xa = s_xa[c][lane], xb = s_xb[c][lane];
+                    const float xd = s_xd[c][lane];
+                    if constexpr (T == kQ6_K)
+                        acc[c] = fmaf(xd, sub_dot_q6k_u6(s, xa, xb, s_nlo[c][lane], s_nhi[c][lane]), acc[c]);
+                    else
+                        acc[c] = fmaf(xd, sub_dot<T, kMinMV>(s, xa, xb), acc[c]);
+                }
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c < b.ncol) {
+                const float v = lanes_sum<RW>(acc[c]);
+                if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+            }
+        return;
+    }
+    __shared__ uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
+    load_tab<T>(tab);
+    __syncthreads();
     if (row >= b.n) return;   // (a whole warp: n % RW == 0)
     const uint8_t* w = b.w + (size_t) row * b.ld;
-    const int nsb = b.k / 32;
     float acc[NC];
 #pragma unroll
     for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
@@ -3860,12 +3955,37 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
             }
             return v == 2;
         };
+        static const bool q6k_sh = [] {
+            const char* e = std::getenv("MAYA_IQ_Q6K_SH");
+            if (e && *e) return std::atoi(e) != 0;
+#if defined(MAYA_USE_HIP)
+            return true;
+#else
+            return false;
+#endif
+        }();
+        static const bool q6k_sh1 = [] {
+            const char* e = std::getenv("MAYA_IQ_Q6K_SH1");
+            if (e && *e) return std::atoi(e) != 0;
+            return q6k_sh;
+        }();
 #define MR_(NC)                                                                                                         \
     {                                                                                                                   \
         const dim3 g2((unsigned) ((max_n + kWarps * R - 1) / (kWarps * R)), (unsigned) nj);                             \
         if constexpr (T == kQ6_K && NC >= 1 && NC <= 8) {                                                               \
             if (hold_mode == 4) {                                                                                       \
                 const dim3 g1((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);                               \
+                if constexpr (NC >= 2) {                                                                                \
+                    if (q6k_sh) {                                                                                       \
+                        pdl_launch(mv_rows_kernel<T, NC, 1, false, true, true>, g1, kThreads, 0, s, J);                 \
+                        return;                                                                                         \
+                    }                                                                                                   \
+                } else if constexpr (NC == 1) {                                                                         \
+                    if (q6k_sh1) {                                                                                      \
+                        pdl_launch(mv_rows_kernel<T, 1, 1, false, true, true>, g1, kThreads, 0, s, J);                  \
+                        return;                                                                                         \
+                    }                                                                                                   \
+                }                                                                                                       \
                 pdl_launch(mv_rows_kernel<T, NC, 1, false, true>, g1, kThreads, 0, s, J);                               \
                 return;                                                                                                 \
             }                                                                                                           \
@@ -3897,6 +4017,7 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
             if (max_c <= 2) MR_(2)
             if (max_c <= 3) MR_(3)
             if (max_c <= 4) MR_(4)
+            if (max_c <= 5 && mv56()) MR_(5)
             if (max_c <= 6 && mv56()) MR_(6)
             if (max_c <= 7 && mv8()) MR_(7)
             if (max_c <= 8 && mv8()) MR_(8)
@@ -3906,13 +4027,31 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
             // per-weight -32 sign extension with bit-identical results.
             if ((hold_mode == 2 || hold_mode == 3 || hold_mode == 4) && max_c >= 1 && max_c <= 8) {
                 const dim3 g1((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
-                if (max_c <= 1) pdl_launch(mv_rows_kernel<T, 1, 1, false, true>, g1, kThreads, 0, s, J);
-                else if (max_c <= 2) pdl_launch(mv_rows_kernel<T, 2, 1, false, true>, g1, kThreads, 0, s, J);
-                else if (max_c <= 3) pdl_launch(mv_rows_kernel<T, 3, 1, false, true>, g1, kThreads, 0, s, J);
-                else if (max_c <= 4) pdl_launch(mv_rows_kernel<T, 4, 1, false, true>, g1, kThreads, 0, s, J);
-                else if (max_c <= 6) pdl_launch(mv_rows_kernel<T, 6, 1, false, true>, g1, kThreads, 0, s, J);
-                else if (max_c <= 7) pdl_launch(mv_rows_kernel<T, 7, 1, false, true>, g1, kThreads, 0, s, J);
-                else pdl_launch(mv_rows_kernel<T, 8, 1, false, true>, g1, kThreads, 0, s, J);
+                if (max_c <= 1) {
+                    if (q6k_sh1) pdl_launch(mv_rows_kernel<T, 1, 1, false, true, true>, g1, kThreads, 0, s, J);
+                    else pdl_launch(mv_rows_kernel<T, 1, 1, false, true>, g1, kThreads, 0, s, J);
+                } else if (max_c <= 2) {
+                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 2, 1, false, true, true>, g1, kThreads, 0, s, J);
+                    else pdl_launch(mv_rows_kernel<T, 2, 1, false, true>, g1, kThreads, 0, s, J);
+                } else if (max_c <= 3) {
+                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 3, 1, false, true, true>, g1, kThreads, 0, s, J);
+                    else pdl_launch(mv_rows_kernel<T, 3, 1, false, true>, g1, kThreads, 0, s, J);
+                } else if (max_c <= 4) {
+                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 4, 1, false, true, true>, g1, kThreads, 0, s, J);
+                    else pdl_launch(mv_rows_kernel<T, 4, 1, false, true>, g1, kThreads, 0, s, J);
+                } else if (max_c <= 5) {
+                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 5, 1, false, true, true>, g1, kThreads, 0, s, J);
+                    else pdl_launch(mv_rows_kernel<T, 5, 1, false, true>, g1, kThreads, 0, s, J);
+                } else if (max_c <= 6) {
+                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 6, 1, false, true, true>, g1, kThreads, 0, s, J);
+                    else pdl_launch(mv_rows_kernel<T, 6, 1, false, true>, g1, kThreads, 0, s, J);
+                } else if (max_c <= 7) {
+                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 7, 1, false, true, true>, g1, kThreads, 0, s, J);
+                    else pdl_launch(mv_rows_kernel<T, 7, 1, false, true>, g1, kThreads, 0, s, J);
+                } else {
+                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 8, 1, false, true, true>, g1, kThreads, 0, s, J);
+                    else pdl_launch(mv_rows_kernel<T, 8, 1, false, true>, g1, kThreads, 0, s, J);
+                }
                 return;
             }
         }
