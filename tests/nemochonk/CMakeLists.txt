@@ -76,6 +76,10 @@ if(TARGET nc_test_batch_draft)
   add_test(NAME nc_test_batch_draft COMMAND $<TARGET_FILE:nc_test_batch_draft>)
 endif()
 
+if(TARGET nc_test_lookup_json)
+  add_test(NAME nc_test_lookup_json COMMAND $<TARGET_FILE:nc_test_lookup_json>)
+endif()
+
 if(TARGET nc_test_vision_prefix)
   add_test(NAME nc_test_vision_prefix COMMAND $<TARGET_FILE:nc_test_vision_prefix>)
 endif()

@@ -67,6 +67,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -230,6 +231,7 @@ class lookup_drafter final : public drafter {
                                std::vector<int32_t> & ext, int32_t & match_len) const;
 
     int32_t last_match() const { return match_; }  // the suffix length the last proposal matched (0: none)
+    int64_t last_pos() const { return pos_; }      // ... and where: the earlier occurrence's last token (-1: none)
 
   private:
     struct slot {
@@ -247,6 +249,86 @@ class lookup_drafter final : public drafter {
     size_t               mask_  = 0;
     size_t               used_  = 0;
     int32_t              match_ = 0;
+    int64_t              pos_   = -1;
+};
+
+// --- the lookup through JSON escaping (MAYA_NC_LOOKUP_JSON=1) --------------------------------------------------------
+// A tool call's arguments are JSON ([ARGS]{"path": "...", "content": "..."}), so text the model copies into a string
+// argument - a file it writes back - is written escaped: a line break is the two characters \n, a quote is \". The
+// tokens of the escaped text are not the tokens of the plain text it copies (the text of a line is, the tokens
+// around every line break and quote are not), so the token lookup above loses its match at every line and needs
+// lookup_min tokens of the next one to find it again.
+//
+// json_lookup follows the written text instead. While the request writes a string inside a tool call's arguments,
+// it keeps an ANCHOR: the place in the conversation's plain text (its tokens' bytes) that the string's own text,
+// unescaped, has been following. The anchor is taken from the token lookup's match (the earlier occurrence must lie
+// before the string, and the string's last bytes must be the bytes before it) and moves on with every byte the
+// string writes that is the source's next byte; a byte that is not drops it. A round then proposes the source's next
+// bytes, escaped as JSON and cut into tokens by longest match over the vocabulary. That is not the tokenizer (no
+// pre-tokenizer, no merge ranks), and need not be: a draft only proposes, the model's own row at each position
+// decides what is written, exactly as for every other draft; a token the model would not have written ends the
+// round there. Nothing here depends on the tool, its argument names or the kind of text.
+
+// The vocabulary as bytes, and the token after which a tool call's JSON arguments follow.
+struct draft_vocab {
+    std::vector<std::string> bytes;         // per id: the token's bytes; empty: not ordinary text (a control token)
+    int32_t                  args_id = -1;  // [ARGS] (-1: the model has none: nothing is followed)
+
+    // From a GGUF's tokenizer.ggml.tokens in the byte-level alphabet (tokenizer.ggml.model "gpt2": a byte is the
+    // character GPT-2's table gives it) and tokenizer.ggml.token_type (1: ordinary text). `args_text` is the
+    // arguments token's text. False (and nothing kept) when the lists do not fit or the token is not there.
+    bool from_gguf(const std::vector<std::string> & tokens, const std::vector<int32_t> & types,
+                   const std::string & args_text);
+    // After `bytes` was filled by hand (a test): the encoder's table.
+    void index();
+    // `n` bytes cut into at most n_max tokens, the longest token first at every place; stops at a byte no token
+    // starts with. Appends to `out`.
+    void encode(const char * s, size_t n, int32_t n_max, std::vector<int32_t> & out) const;
+    size_t max_len() const { return max_len_; }
+
+  private:
+    std::unordered_map<std::string_view, int32_t> ids_;
+    size_t                                        max_len_ = 0;
+};
+
+class json_lookup {
+  public:
+    // `hist`: the conversation's tokens, kept by the caller (the prompt, then every written token)
+    json_lookup(const draft_vocab * v, const std::vector<int32_t> * hist) : v_(v), hist_(hist) {}
+    // a request starts (hist holds its prompt): a prompt that ends inside a tool call's arguments - a request that
+    // goes on from a cut answer - is followed from there
+    void begin();
+    // a token was written (hist's new last token)
+    void wrote();
+    // true while the request writes a string of a tool call's arguments
+    bool in_string() const { return on_ && in_str_ && !quit_; }
+    // The round's drafts from the anchor: at most n_max tokens into `out`; false when there is none. `lk_pos` and
+    // `lk_match` are the token lookup's match for this round (last_pos(), last_match()), from which an anchor is
+    // taken when there is none. `match` is the length the policy should take the proposal for (in tokens).
+    bool propose(int64_t lk_pos, int32_t lk_match, int32_t n_max, std::vector<int32_t> & out, int32_t & match);
+
+  private:
+    void text_to(size_t n_tokens);
+    void feed(int32_t tok, size_t index);
+    void ubyte(uint8_t b);
+
+    const draft_vocab *          v_    = nullptr;
+    const std::vector<int32_t> * hist_ = nullptr;
+    std::string                  text_;     // the bytes of hist[0 .. off_.size() - 1); a control token is one 0 byte
+    std::vector<uint64_t>        off_;      // per token: where its bytes start in text_ (one more: the end)
+    bool     on_     = false;  // after [ARGS], until the arguments close
+    bool     in_str_ = false;
+    bool     quit_   = false;  // this string's source is escaped text itself: left to the token lookup
+    int      depth_  = 0;
+    int      part_   = 0;      // 0: none; 1: after a backslash; 2..5: the hex digits of a \u still to come
+    int64_t  str_tok_ = -1;    // the token that opened the string
+    int64_t  anchor_  = -1;    // in text_: the source's next byte (-1: none)
+    int64_t  run_     = 0;     // bytes the string has followed the source
+    int      strikes_ = 0;     // anchors lost at an escape before any escape was followed
+    bool     crossed_ = false;
+    uint8_t  tail_[8] = {};    // the string's last bytes, unescaped
+    int      n_tail_  = 0;
+    std::string esc_;          // (propose: the escaped continuation)
 };
 
 // --- online cost-aware drafting policy (modeled on maya-ds4 DraftPolicy) -------------------------------------------
@@ -384,6 +466,7 @@ struct decode_setup {
     bool                   ablate       = false;  // every append projects the loaded refusal direction out
     draft_params           draft;               // (mtp is dropped when the backend has no MTP head)
     draft_policy *         policy   = nullptr;  // optional persistent policy across requests (serve_session)
+    const draft_vocab *    vocab    = nullptr;  // optional: the lookup follows JSON-escaped copies (MAYA_NC_LOOKUP_JSON)
     std::vector<drafter *> more;                // further draft sources (a trained drafter), asked before the others
     std::string            tag;                 // "" or "<rid> ": after every reply line's type
     int                    stat_every = 8;      // a STAT line after every n-th T (0: none)
@@ -485,6 +568,12 @@ class spec_decoder {
     int                 halt_code() const { return halt_; }
     const draft_stats & stats() const { return st_; }
     bool                drafting() const { return dp_.on(); }
+    // the lookup through JSON escaping: its rounds, drafts offered and kept (they are in stats() as the lookup's)
+    void                json_stats(uint64_t & rounds, uint64_t & offered, uint64_t & kept) const {
+        rounds  = json_rounds_;
+        offered = json_offered_;
+        kept    = json_kept_;
+    }
 
   private:
     bool   consume(const float * row, int64_t at);
@@ -565,6 +654,10 @@ class spec_decoder {
 
     mtp_drafter                     mtp_;
     std::unique_ptr<lookup_drafter> lookup_;
+    std::unique_ptr<json_lookup>    json_;   // the lookup through JSON escaping (decode_setup::vocab)
+    std::vector<int32_t>            json_toks_;
+    uint64_t                        json_rounds_ = 0, json_offered_ = 0, json_kept_ = 0;
+    bool                            json_round_  = false;
     std::unique_ptr<sampler>        q_smp_;  // the draft's distribution q: the request's settings, a copy
     rng256                          d_rng_;  // the drafts' draws, the acceptance tests, the residuals
     std::vector<std::pair<int32_t, double>> pdist_;  // the target's distribution at the row being verified

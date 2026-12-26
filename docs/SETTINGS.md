@@ -3746,3 +3746,9 @@ Both need `MAYA_NC_TP_IDX0=1` and the index pool.
 | `MAYA_NC_IDX_POOL_FOCUS_GPU` | the planner's pick | With `MAYA_NC_IDX_POOL_FOCUS=1`: which GPU. |
 | `MAYA_NC_IDX_TIMING` | unset | Debug: per-chunk index timing lines. |
 | `MAYA_NC_IDX_SEL_DUMP` | unset | Debug, `<file>`: a per-query hash of the selected rows (with `MAYA_NC_GRAPH=0`). |
+
+## NemoChonk Nano: the prompt lookup through JSON escaping (`MAYA_NC_LOOKUP_JSON`)
+
+| Setting | Default | What it does |
+|---|---|---|
+| `MAYA_NC_LOOKUP_JSON=1` | off | A tool call's arguments are JSON (`[TOOL_CALLS]name[ARGS]{...}`), so text the model copies into a string argument - a file it writes back - is written escaped (`\n`, `\"`), and its tokens are not the tokens of the plain text it copies: the prompt lookup lost its match at every line. With the setting, while a request writes a string inside a tool call's arguments, the lookup follows the string's own text (unescaped) through the conversation's plain text and proposes the source's next bytes escaped again, cut into tokens by longest match over the vocabulary. Any tool, any argument name, any kind of text; a source that is escaped text itself (an earlier call) is left to the token lookup. The drafts are the lookup's (the same verify step, the same statistics; the request's log line adds `json lookup kept/offered in N rounds`): every written token is still the model's own row. Needs the prompt lookup (`--drafting auto`, `on`, `lookup`, `mtp+lookup`) and a byte-level vocabulary with an `[ARGS]` token; costs the vocabulary as bytes once (about 10 MB) and, from a request's first tool call on, its conversation as text (about 4 bytes a token). |

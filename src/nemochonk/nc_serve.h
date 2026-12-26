@@ -132,6 +132,9 @@ struct serve_options {
     // (each conversation's pending token and its drafts) go through ONE batched step, the drafts fitted to its rows
     // by expected value (nc_draft.h, bd_fit). Otherwise, and when unset, a round is the one above.
     bool                 batch_draft       = false;
+    // MAYA_NC_LOOKUP_JSON=1: the vocabulary as bytes (it outlives the session), with which a request's prompt
+    // lookup follows text it copies into a JSON string of a tool call's arguments (nc_draft.h, json_lookup)
+    const draft_vocab *  lookup_vocab      = nullptr;
     std::vector<int32_t> end_ids;                // the end set (4.4): INFO eos=
     int                  stat_every     = 8;     // a STAT line after every n-th T (0: none)
     int                  snapshots_max  = 8;     // restore points kept (0: none, a prompt is reused only from the

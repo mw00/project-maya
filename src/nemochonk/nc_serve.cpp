@@ -2328,6 +2328,7 @@ struct serve_session::impl {
                     ds.ablate       = ablate_on;
                     ds.draft        = r.draft;
                     ds.policy       = &dpol;
+                    ds.vocab        = opt.lookup_vocab;
                     ds.first_pos    = plan.next_pos;  // (a prompt that ended at a picture: the text goes on at p0 + max(nx, ny))
                     ds.stat_every   = opt.stat_every;
                     ds.emit         = [&](const std::string & s) { emit(s); };
@@ -2675,6 +2676,12 @@ struct serve_session::impl {
             fin += strf("; batched drafting: %llu windows + %llu plain rows in batched steps, %llu rounds alone",
                         (unsigned long long) s.bd_win, (unsigned long long) s.bd_plain,
                         (unsigned long long) s.bd_alone);
+        }
+        if (opt.lookup_vocab != nullptr && s.dec) {  // the lookup's drafts that came through JSON escaping
+            uint64_t jr = 0, jo = 0, jk = 0;
+            s.dec->json_stats(jr, jo, jk);
+            fin += strf("; json lookup %llu/%llu in %llu rounds", (unsigned long long) jk, (unsigned long long) jo,
+                        (unsigned long long) jr);
         }
         say(strf("nemochonk serve: prompt %lld tokens (%lld reused) in %s ms, %s tok/s; decode %lld tokens in %s ms, "
                  "%s tok/s; %s", (long long) s.n, (long long) s.reused, num(s.prompt_ms, 1).c_str(),
@@ -3024,6 +3031,7 @@ struct serve_session::impl {
         ds.tag          = std::to_string(s.rid) + " ";
         ds.stat_every   = opt.stat_every;
         ds.policy       = &s.policy;
+        ds.vocab        = opt.lookup_vocab;
         ds.draft        = s.r.draft;
         ds.be           = &be;
         ds.seq          = s.cv->seq();
