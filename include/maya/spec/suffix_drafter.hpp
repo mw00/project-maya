@@ -35,6 +35,8 @@ public:
 
     /// Length of the match behind the last proposal (0 if none).
     int last_match() const { return last_match_; }
+    /// Copy up to `max_n` of the newest history tokens (oldest first) into out; returns how many were copied.
+    int recent(int32_t* out, int max_n) const;
     size_t size() const { return hist_.size(); }
     size_t table_slots() const { return table_.size(); }
 

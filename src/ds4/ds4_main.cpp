@@ -40,6 +40,7 @@
 #include "maya/platform/idle_gate.hpp"
 #include "maya/spec/draft_policy.hpp"
 #include "maya/spec/suffix_drafter.hpp"
+#include "maya/spec/global_lookup.hpp"
 
 #include <cuda_profiler_api.h>
 
@@ -356,6 +357,7 @@ struct LookupShared {
     maya::ds4::ParLookupGate par_lk;                // unbiased continuation-rate gate for parallel and solo lookup
     long long windows = 0, offered = 0, accepted = 0;   // lookup rounds and drafts across all slots
     long long trusted = 0;                               // ... of them verified alone (solo trust)
+    long long global_hits = 0, global_offered = 0, global_accepted = 0;   // the process-wide ring's
     double draft_ms = 0.0;                               // solo draft() time (EMA)
     int last_t_mtp = 3;                                  // last non-trivial DSpark window (keep + 1 >= 2)
     explicit LookupShared(int max_t)
@@ -369,16 +371,60 @@ struct Lookup {
     int t_mtp = 1;                                       // this slot's last drafted window's tokens
     int trust_req = -1;                                  // the request's lookup_trust key (-1: MAYA_DS4_LOOKUP_TRUST)
     int min_match = 3;
+    bool global_on = false;
+    uint64_t global_owner = 0;
+    int global_match = 0;
+    bool last_global = false;
     Lookup(int min_match_, int max_t, size_t cap, std::shared_ptr<LookupShared> shared_ = nullptr)
         : sfx(min_match_, 64, cap),
           shared(shared_ ? std::move(shared_) : std::make_shared<LookupShared>(max_t)),
           buf((size_t) max_t),
-          min_match(min_match_) {}
+          min_match(min_match_),
+          global_on(maya::spec::global_lookup_enabled()) {}
     void start(const std::vector<int32_t>& ctx) {   // a request's history: what the state has consumed
         sfx.reset();
+        last_global = false;
+        global_match = 0;
+        if (global_on) {
+            auto& ring = maya::spec::global_lookup_ring();
+            global_owner = ring.new_owner();
+            ring.append(ctx.data(), ctx.size(), global_owner);
+        }
         sfx.append(ctx.data(), ctx.size());
         t_mtp = 1;
     }
+    void append_token(int32_t tok) {   // a committed token: the per-request history and the process-wide ring
+        sfx.append(tok);
+        if (global_on && global_owner != 0) {
+            const int32_t t = tok;
+            maya::spec::global_lookup_ring().append(&t, 1, global_owner);
+        }
+    }
+    int propose(int max_k, int32_t* out) {
+        int k = sfx.propose(max_k, out);
+        int mlen = sfx.last_match();
+        last_global = false;
+        global_match = 0;
+        if (global_on && mlen < 4 && max_k > 0) {
+            int32_t suf[32];
+            const int n = sfx.recent(suf, 32);
+            const int gmax = max_k < 64 ? max_k : 64;
+            int32_t gout[64];
+            int gm = 0;
+            const int gk = maya::spec::global_lookup_ring().propose(suf, n, gmax, global_owner, gout, &gm);
+            if (gk > 0 && gm > mlen) {
+                for (int i = 0; i < gk; ++i) out[i] = gout[i];
+                k = gk;
+                mlen = gm;
+                global_match = gm;
+                last_global = true;
+                ++shared->global_hits;
+                shared->global_offered += gk;
+            }
+        }
+        return k;
+    }
+    int last_match() const { return last_global ? global_match : sfx.last_match(); }
 };
 
 // DS4_ROUND_LOG=<file>: a line a decoding round that drafted (appended) - the tag (ids: the CLI's run, p<n>: a
@@ -489,8 +535,8 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         std::vector<float> conf;
         // (the lookup's proposal first: with one, the drafter makes its first row even past the cut - the lazy head
         //  would skip it at a cut first draft, leaving none to weigh the lookup against; past it, the lazy cut)
-        const int k = lk != nullptr ? lk->sfx.propose(std::min(room, m.verify_max()) - 1, lk->buf.data()) : 0;
-        const int lk_m = (lk != nullptr && k > 0) ? lk->sfx.last_match() : 0;
+        const int k = lk != nullptr ? lk->propose(std::min(room, m.verify_max()) - 1, lk->buf.data()) : 0;
+        const int lk_m = (lk != nullptr && k > 0) ? lk->last_match() : 0;
         const int eff_t_mtp = (lk != nullptr && m.draft_block() > 0 && lk->t_mtp <= 1)
                                   ? lk->shared->last_t_mtp
                                   : (lk != nullptr ? lk->t_mtp : 1);
@@ -521,6 +567,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             ++lk->shared->trusted;
             lk->shared->offered += t - 1;
             lk->shared->accepted += acc;
+            if (lk->last_global) lk->shared->global_accepted += acc;
             return true;
         }
         // Pre-draft lookup eligibility (depends only on prior state, preserving exact speculative sampling).
@@ -644,6 +691,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
                     ++lk->shared->windows;
                     lk->shared->offered += keep;
                     lk->shared->accepted += acc;
+            if (lk->last_global) lk->shared->global_accepted += acc;
                 }
             }
             return true;
@@ -654,8 +702,8 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
     // lookup's drafts alone, where the policy expects more committed tokens a millisecond from them than from a plain
     // step - each a point to verify(), as beside DSpark
     if (lk != nullptr && !drafter && room > 1) {
-        const int k = lk->sfx.propose(std::min(room, m.verify_max()) - 1, lk->buf.data());
-        match = lk->sfx.last_match();
+        const int k = lk->propose(std::min(room, m.verify_max()) - 1, lk->buf.data());
+        match = lk->last_match();
         maya::spec::DraftPolicy::Pick pk;
         if (k > 0) pk = lk->shared->policy.choose(1, k, match);
         if (pk.lookup && pk.t > 1) {
@@ -673,6 +721,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
             ++lk->shared->windows;
             lk->shared->offered += offered;
             lk->shared->accepted += acc;
+            if (lk->last_global) lk->shared->global_accepted += acc;
             return true;
         }
     }
@@ -2370,7 +2419,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (r.logprobs >= 0) lp_out(-1, tok, tok_lp);
             beat();
             ++produced;
-            if (lk) lk->sfx.append(tok);
+            if (lk) lk->append_token(tok);
             if (in_think && tok == r.think_end) in_think = false;   // (closed: by the model, or by the budget)
             else if (in_think && r.soft_check(tok, produced)) r.soft_hit = true;   // (#746: closed like the budget)
             if (produced % 8 == 0) stat_line();
@@ -2485,6 +2534,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             std::fprintf(stderr, "maya ds4 serve: prompt lookup: %lld rounds (%lld without a draft), %lld of its %lld "
                          "drafts kept (in the above)\n", lk->shared->windows - lk_w0, lk->shared->trusted - lk_t0,
                          lk->shared->accepted - lk_a0, lk->shared->offered - lk_o0);
+        if (lk && lk->shared->global_hits > 0)
+            std::fprintf(stderr, "maya ds4 serve: prompt lookup global ring: %lld hits, %lld drafts offered, %lld accepted (process totals)\n",
+                         lk->shared->global_hits, lk->shared->global_offered, lk->shared->global_accepted);
         if (dc != nullptr && d_off > 0)
             std::fprintf(stderr, "maya ds4 serve: draft cost (DS4_DRAFT_COST), ms a round by its rows: %s\n", dc->text().c_str());
         prof_line(s_dec, s);   // DS4_PROF: this request's decode (the CLI's line, a request at a time)
@@ -2600,7 +2652,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                                  lk->shared);
             if (slot_lk_owner[(size_t) a.seq] != a.r.rid) {
                 p->start(m.seq_tokens(a.seq));
-                p->sfx.append(a.tok);
+                p->append_token(a.tok);
                 slot_lk_owner[(size_t) a.seq] = a.r.rid;
             }
             p->trust_req = a.r.trust;
@@ -2720,6 +2772,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                              a.store_wait_ms, a.produced > 0 ? a.store_wait_ms / (double) a.produced : 0.0,
                              a.engram_ms, a.produced > 0 ? a.engram_ms / (double) a.produced : 0.0,
                              (long long) a.stream_exp, (long long) a.solo_steps, (long long) a.batch_steps);
+            if ((size_t) a.seq < slot_lks.size() && slot_lks[(size_t) a.seq] &&
+                slot_lks[(size_t) a.seq]->shared->global_hits > 0) {
+                const LookupShared* GS = slot_lks[(size_t) a.seq]->shared.get();
+                std::fprintf(stderr,
+                             "maya ds4 serve: request %lld prompt lookup global ring: %lld hits, %lld drafts offered, "
+                             "%lld accepted (process totals)\n",
+                             a.r.rid, GS->global_hits, GS->global_offered, GS->global_accepted);
+            }
             if (dc != nullptr && a.d_off > 0)
                 std::fprintf(stderr, "maya ds4 serve: draft cost (DS4_DRAFT_COST), ms a round by its rows: %s\n",
                              dc->text().c_str());
@@ -3024,7 +3084,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     ++a.produced;
                     ++busy_n;
                     if (lk != nullptr && slot_lks[(size_t) a.seq] && slot_lk_owner[(size_t) a.seq] == a.r.rid)
-                        slot_lks[(size_t) a.seq]->sfx.append(a.tok);
+                        slot_lks[(size_t) a.seq]->append_token(a.tok);
                     if (a.in_think && a.tok == a.r.think_end) a.in_think = false;
                     else if (a.in_think && a.r.soft_check(a.tok, a.produced)) a.r.soft_hit = true;
                     bool eos_tok = false;
@@ -3173,8 +3233,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     if (L != nullptr) {
                         const int lk_cap = std::min({room_all[(size_t) i] - 1, max_rows - 1, (int) L->buf.size()});
                         if (lk_cap >= 2) {
-                            lk_k[(size_t) i] = L->sfx.propose(lk_cap, L->buf.data());
-                            lk_match[(size_t) i] = L->sfx.last_match();
+                            lk_k[(size_t) i] = L->propose(lk_cap, L->buf.data());
+                            lk_match[(size_t) i] = L->last_match();
                         }
                     }
                     tried[(size_t) i] = 1;
@@ -3490,6 +3550,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                 ++L->shared->windows;
                                 L->shared->offered += (long long) d.size();
                                 L->shared->accepted += acc;
+                                if (L->last_global) L->shared->global_accepted += acc;
                                 ++a.lk_win;
                                 a.lk_off += (long long) d.size();
                                 a.lk_acc += acc;
@@ -5244,7 +5305,7 @@ int main(int argc, char** argv) {
             out.push_back(tok);
             std::printf("%d,", tok);
             std::fflush(stdout);
-            if (lk) lk->sfx.append(tok);
+            if (lk) lk->append_token(tok);
             if (tok == 1 || (int) out.size() >= n) break;
             if (got.empty()) {
                 int off = 0, acc = 0;
@@ -5270,6 +5331,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "prompt lookup: %lld rounds (%lld without a draft), %lld of its %lld drafts kept (in "
                          "the dspark line's)\n", lk->shared->windows - lk_w0, lk->shared->trusted - lk_t0,
                          lk->shared->accepted - lk_a0, lk->shared->offered - lk_o0);
+        if (lk && lk->shared->global_hits > 0)
+            std::fprintf(stderr, "prompt lookup global ring: %lld hits, %lld drafts offered, %lld accepted (process totals)\n",
+                         lk->shared->global_hits, lk->shared->global_offered, lk->shared->global_accepted);
         if (dc != nullptr) std::fprintf(stderr, "draft cost (DS4_DRAFT_COST), ms a round by its rows: %s\n", dc->text().c_str());
     }
     if (prof && rep == reps - 1) cudaProfilerStop();
