@@ -409,6 +409,15 @@ class draft_policy {
     double mtp_ms_ema_  = 0.0;
     double mtp_n_       = 0.0;
 
+    // Bounded MTP lockout cooldown with periodic re-probe bursts so a brief hard-entropy
+    // segment recovers quickly while genuinely unprofitable hardware backs off cleanly.
+    bool   mtp_locked_      = false;
+    double mtp_lock_until_  = 0.0;
+    int    mtp_lock_streak_ = 0;
+    int    mtp_probe_left_  = 0;
+    double mtp_probe_tok_   = 0.0;
+    double mtp_probe_ms_    = 0.0;
+
     // Conditional per-position acceptance P(pos i holds | pos 0..i-1 held).
     double pos_kept_[kOddsPos]  = {};
     double pos_tried_[kOddsPos] = {};
