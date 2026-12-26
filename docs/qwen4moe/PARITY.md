@@ -20,10 +20,10 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 56 flags here, 54 in the plan.
 - hy4: 59 flags here, 48 in the plan.
 - distinct flags: 270 here, 264 in the plan.
-- docs/SETTINGS.md: 928 rows of its setting tables name a setting (ds4 280, hy4 142, ik2 85, ling 1, maya 241, mm3 45, shared 134); 1 more names none and is not an item (`Models page: Refusal ablation`). 819 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (819).
+- docs/SETTINGS.md: 929 rows of its setting tables name a setting (ds4 280, hy4 142, ik2 85, ling 1, maya 241, mm3 45, shared 135); 1 more names none and is not an item (`Models page: Refusal ablation`). 820 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (820).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 179, serve/server.py 21, serve/models.py 60.
 
-Rows: 130 (done 32, partial 23, planned 35, open 2, n/a 38).
+Rows: 131 (done 32, partial 23, planned 35, open 2, n/a 39).
 
 ## 2. The rows
 
@@ -103,6 +103,7 @@ Rows: 130 (done 32, partial 23, planned 35, open 2, n/a 38).
 | `mtp-drafting` | MTP speculative decoding with the model's own head, a verify window of N drafts in one pass (--mtp, --mtp-max-t, --mtp-window, --mtp-check); INFO mtp, mtp_max | maya, hy4, ling | partial: MTP drafting with the model's own block and a verify window (GEN spec, spec_mtp; INFO mtp; DONE / DP drafts), the same greedy tokens as without drafts (test_draft.cpp; the harness's row f, MTP on vs off); on the CPU reference only - the GPU backends: 3A (MTP speculative decoding) in 4.1-4.7; a --mtp-check mode comes with 3A's check modes | `key:mtp`, `gen:spec_mtp`, `gen:spec` | `tests/qwen4moe/test_draft.cpp`, `tools/test_qwen4moe_hw_validate.py` | CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6) | CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6) | CPU reference only: the SYCL backend drafts nothing yet (backend::draft, 4.7) | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); the hardware harness's row f on a CPU; no test PC yet (Step 9) |
 | `nc-idx-fast` | NemoChonk Nano's fused index scoring with exact top-k, and the adaptive index stripe across GPUs | - | n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning | - | - | - | - | - | - | - |
 | `nc-idx-pool` | NemoChonk Nano's index pool with host spill, index owner per conversation, load-time KV-stage buffers, workspace sizing, graph cap | - | n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning | - | - | - | - | - | - | - |
+| `nc-iq-dense-tc` | NemoChonk Nano's IQ / K-quant dense matrices on the tensor cores in prompt reading | - | n/a: maya-nemochonk's own engine path (CUDA); maya-qwen4moe has its own | - | - | - | - | - | - | - |
 | `nc-kv-host-shared` | NemoChonk Nano's one pinned host K/V copy shared by every TP GPU, fast pinned buffers | - | n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning | - | - | - | - | - | - | - |
 | `nc-kv-stage` | NemoChonk Nano's KV staging: a long prompt chunk's streamed K/V history staged in VRAM (MAYA_NC_KV_STAGE, MAYA_NC_KV_STAGE_ROWS, MAYA_NC_KV_PIECES, MAYA_NC_KV_IDX_HOST) | - | n/a: maya-nemochonk's own prompt path for its sparse attention (a CUDA-only opt-in); maya-qwen4moe has its own KV streaming (kv-streaming) | - | - | - | - | - | - | - |
 | `nc-mtp-draft-vocab` | NemoChonk Nano's short output head for the tensor-parallel MTP drafts | - | n/a: maya-nemochonk's own engine path (opt-in, CUDA); maya-qwen4moe has its own | - | - | - | - | - | - | - |
@@ -672,6 +673,12 @@ NemoChonk Nano's fused index scoring with exact top-k, and the adaptive index st
 NemoChonk Nano's index pool with host spill, index owner per conversation, load-time KV-stage buffers, workspace sizing, graph cap
 
 - docs/SETTINGS.md: 12 rows: `MAYA_NC_BATCH_3072`, `MAYA_NC_GRAPH_MAX_PER_SEQ`, `MAYA_NC_IDX_OWNERS`, `MAYA_NC_IDX_POOL`, `MAYA_NC_IDX_POOL_FLOOR_TOKENS`, `MAYA_NC_IDX_POOL_MIB`, `MAYA_NC_IDX_POOL_MIN_TOKENS`, `MAYA_NC_KV_RESIDENT_CLAMP`, `MAYA_NC_KV_STAGE_EAGER`, `MAYA_NC_KV_STAGE_SHRINK`, `MAYA_NC_MTP_IDX_OWN`, `MAYA_NC_WS_ALIAS`
+
+### nc-iq-dense-tc
+
+NemoChonk Nano's IQ / K-quant dense matrices on the tensor cores in prompt reading
+
+- docs/SETTINGS.md: 1 row: `MAYA_NC_IQ_DENSE_TC`
 
 ### nc-kv-host-shared
 
@@ -2782,6 +2789,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_NC_BF16_TC_ROWS` | shared | nc-small-step-kernels |
 | `MAYA_NC_MOE_FAST` | shared | nc-small-step-kernels |
 | `MAYA_NC_Q8_FLOAT` | shared | nc-q8-float |
+| `MAYA_NC_IQ_DENSE_TC` | shared | nc-iq-dense-tc |
 
 #### NemoChonk Nano: a short output head for the drafts (`MAYA_NC_MTP_DRAFT_VOCAB`)
 
