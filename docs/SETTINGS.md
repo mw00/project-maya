@@ -423,6 +423,12 @@ the experts do not all fit in VRAM, answers with a drafter can differ from answe
 CPU-lane thread on the IQ and mixed IQ/MXFP4 expert paths. Small calls then use fewer rows per job, down to 8 rows for
 IQ and 32 for MXFP4. With it unset or `0`, jobs retain the stock 64 rows. The parity path is unchanged.
 
+`MAYA_DS4_Q3K_VNNI=1` (off by default) tries AVX-512 VNNI rows for Q3_K CPU experts on x86-64 GCC/Clang builds.
+The gate/up and down projections use the same Q8_K activations. For one or two tokens sharing an expert, the
+first use checks both implementations against the ggml dot bit for bit. More tokens and unsupported CPUs keep the
+regular path. `DS4_IQ_OWN=0`, `DS4_IQ_AVX2=1` or setting `MAYA_NO_IQ512` disables this path. Set `DS4_IQ_VERBOSE=1`
+to see the self-check result.
+
 `MAYA_DS4_LANE_WAVE` (or `DS4_LANE_WAVE`) is off by default. Set it to `1` (when `MAYA_DS4_LANE_JOBS` is unset or `0`)
 to pick wave-balanced row-block sizes for small GGUF CPU-lane calls (`1-2` experts per layer, across IQ, MXFP4, and
 mixed IQ/MXFP4) while keeping stock 64-row jobs for `3+` experts. Outputs are bit-for-bit identical; the parity path is unchanged.
