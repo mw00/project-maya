@@ -29215,6 +29215,15 @@ class cuda_backend final : public backend {
     uint32_t tpx_early_ = 0;
     bool     tpx_inline_ = false;          // (MAYA_NC_PROMPT_EXP_AR: tpx_early_'s launches were on the cards' streams)
     uint64_t tpx_prompt_blocks_ = 0;       // (MoE blocks of prompt batches whose experts went out inline)
+    // MAYA_NC_PROMPT_HELPER_AHEAD=1: the next sub-batch of a layer-major prompt step (set by run_prompt_layer_major_tp
+    // before each sub-batch: its rows and the first card's stream buffer, 0 / null for the last) and the request a
+    // block sent ahead for it (consumed by that sub-batch's tpmx_route)
+    int            tpa_next_T_       = 0;
+    float *        tpa_next_streams_ = nullptr;
+    const LayerGpu * tpa_layer_      = nullptr;
+    int            tpa_T_            = 0;
+    int            tpa_slot_         = -1;
+    uint64_t       tpa_blocks_       = 0;
     uint64_t tpx_blocks_ = 0, tpx_plain_ = 0;   // (blocks that went early / MoE blocks that did not: timed, not EXL3)
     // MAYA_NC_LAUNCH_FIRST=1 (with MAYA_NC_PROMPT_SUBBATCH): between two sub-batches of a block the host waits for
     // the first card's request (the ids it counts) instead of draining the first card's stream
@@ -43496,6 +43505,19 @@ class cuda_backend final : public backend {
         }
         DevCtx & d0 = devs_[0];
         cudaSetDevice(d0.runtime);
+        if (tpa_layer_ != nullptr) {
+            // MAYA_NC_PROMPT_HELPER_AHEAD: the block before sent this sub-batch's request (tpmx_route_ahead): the first
+            // card's router ids, weights and latent are this sub-batch's already (their buffers are persistent with a
+            // helper, and nothing between wrote them), and the helper has its request
+            const bool mine = tpa_layer_ == &lv[0] && tpa_T_ == T;
+            const int  slot = tpa_slot_;
+            tpa_layer_ = nullptr;
+            tpa_T_     = 0;
+            tpa_slot_  = -1;
+            if (!mine) { throw error("cuda backend: MAYA_NC_PROMPT_HELPER_AHEAD: a request sent ahead was not taken"); }
+            tpmx_rs_sync(RS_ROUTE);
+            return slot;
+        }
         const int slot = exch_slot_;
         exch_slot_ ^= 1;
         if (tpf_layer_ok(lv[0], T)) {   // MAYA_NC_TP_FLAG_SYNC=1
@@ -43507,6 +43529,81 @@ class cuda_backend final : public backend {
         if (tp_ids_check_ > 0 && tp_ids_checked_ < (uint64_t) tp_ids_check_) { tpmx_check_ids(lv[0], T); }
         tpmx_rs_sync(RS_ROUTE);
         return slot;
+    }
+
+    static bool prompt_helper_ahead_on() {
+        static const bool on = [] {
+            const bool v = env_flag("MAYA_NC_PROMPT_HELPER_AHEAD") == 1;
+            if (v) {
+                std::fprintf(stderr, "maya-nemochonk: prompt helper ahead: in a layer-major prompt step the first card "
+                                     "routes the next sub-batch and sends the helper its request right after this "
+                                     "block's helper sum, before the pair all-reduce (MAYA_NC_PROMPT_HELPER_AHEAD)\n");
+            }
+            return v;
+        }();
+        return on;
+    }
+
+    // MAYA_NC_PROMPT_HELPER_AHEAD: may this prompt sub-batch's block send the next one's request (tpmx_route_ahead)
+    bool helper_ahead_ok(uint32_t il, int T, int late_slot) const {
+        return prompt_helper_ahead_on() && tpa_next_T_ >= 9 && T >= 9 && !rs_on_ && tpa_next_streams_ != nullptr &&
+               tpa_layer_ == nullptr && tp_ids_check_ <= 0 && late_slot < 0 && layers_tp_[il][0].has_helper &&
+               !tpf_layer_ok(layers_tp_[il][0], tpa_next_T_);
+    }
+
+    // The first card's reads of a MoE block (block_reads in the layer loop, the same launches): w.x and w.shortcut
+    void tpmx_block_reads_moe(LayerGpu & l, Workspace & w, int T, cudaStream_t st) {
+        if ((E_ & 3) == 0 && E_ <= wide_fuse_max_e_ && (S_ == 3 || S_ == 4)) {
+            wide_read_rmsnorm2_kernel<<<T, 256, (size_t) (2 * E_) * sizeof(float), st>>>(
+                w.streams, l.hc_attn_read, l.attn_norm, w.x,
+                l.hc_moe_read, l.ffn_pre_exp_norm, w.shortcut, (int) E_, (int) S_, rms_eps_,
+                nullptr, nullptr);
+        } else {
+            launch_wide_read(w, l.hc_attn_read, l.attn_norm, w.x, T, st);
+            launch_wide_read(w, l.hc_moe_read, l.ffn_pre_exp_norm, w.shortcut, T, st);
+        }
+    }
+
+    // MAYA_NC_PROMPT_HELPER_AHEAD=1: once a prompt sub-batch's block has the helper's sum on the first card (after
+    // tpmx_experts) and its pair all-reduce is out (tp_ar_dma_begin), the first card reads the next sub-batch's rows
+    // of this block (its own stream buffer: the layer before wrote it), routes them and sends the helper their request
+    // - what that sub-batch's block_reads and tpmx_route would do - so the helper starts them while this sub-batch's
+    // all-reduce, routed norm, latent-up and write and the next sub-batch's mixer run.  Its buffers: w.x, w.shortcut
+    // (read again by the next sub-batch's block_reads, the same values), the router logits (scratch: the latent-up's
+    // output, written after them) and the persistent ids, weights and latent; none is read by this sub-batch from here
+    // on.  The request goes after this block's helper sum on the first card's stream, so the helper's buffers and the
+    // exchange slot are free.  This sub-batch's ids are tallied first (the slot's record is the next one's after).
+    // Same kernels on the same inputs: bit-identical
+    void tpmx_route_ahead(std::vector<LayerGpu> & lv) {
+        DevCtx & d0 = devs_[0];
+        LayerGpu & l0 = lv[0];
+        Workspace & w = d0.ws;
+        const int T = tpa_next_T_;
+        cudaSetDevice(d0.runtime);
+        if (l0.has_ids_pending) {
+            if (lm_launch_first_ && l0.last_req_slot >= 0 && l0.last_req_slot < 2 && d0.ev_req[l0.last_req_slot] != nullptr) {
+                NCCK(cudaEventSynchronize(d0.ev_req[l0.last_req_slot]));
+            } else {
+                NCCK(cudaStreamSynchronize(d0.stream));
+            }
+            tally_layer_ids(l0);
+        }
+        float * const own = w.streams;
+        w.streams = tpa_next_streams_;
+#if defined(MAYA_USE_HIP)
+        w.x16_is_bf16 = false;   // (w.shortcut gets new rows: no reuse of a bf16 copy of the old ones)
+#endif
+        w.q8_x_src = nullptr;
+        tpmx_block_reads_moe(l0, w, T, d0.stream);
+        NCCK(cudaGetLastError());
+        w.streams = own;
+        const int slot = exch_slot_;
+        exch_slot_ ^= 1;
+        dispatch_moe_router_and_helper(l0, w, T, slot, d0.stream);
+        tpa_layer_ = &l0;
+        tpa_T_     = T;
+        tpa_slot_  = slot;
+        ++tpa_blocks_;
     }
 
     // Step 2, once w.ffn_in is on every card: each card's slice of the shared expert (w.ffn_out) and its own routed
@@ -45077,6 +45174,11 @@ class cuda_backend final : public backend {
                     // card, the routed norm, the latent-up and the write - the loops below, as for the sliced experts.
                     if (tpmx_experts(layers_tp_[il], T, tpmx_slot)) { tpmx_late = tpmx_slot; }
                 }
+                if (!use_dma_ar && tp_n_ == 1 && tpmx_moe && helper_ahead_ok(il, T, tpmx_late)) {
+                    // (MAYA_NC_PROMPT_HELPER_AHEAD, one lead card: no host all-reduce to hide it in - the next
+                    //  sub-batch's request goes right behind this block's helper sum, before the local all-reduce)
+                    tpmx_route_ahead(layers_tp_[il]);
+                }
                 if (!use_dma_ar) {
                     for (int di = 0; di < tp_n_; ++di) {
                         DevCtx & d = devs_[(size_t) di];
@@ -45137,13 +45239,20 @@ class cuda_backend final : public backend {
                                 [&](int) -> const float * { return nullptr; });
                         }
                     } else {
-                        tp_allreduce_dma_host<2>(
-                            tl4, te4, e4,
-                            [&](int di) { return devs_[(size_t) di].ws.routed; },
-                            [&](int di) { return devs_[(size_t) di].ws.ffn_out; },
-                            [&](int) -> float * { return nullptr; },
-                            [&](int) -> const float * { return nullptr; },
-                            [&](int) -> const float * { return nullptr; });
+                        // (MAYA_NC_PROMPT_HELPER_AHEAD: the next sub-batch's request goes out between the pair
+                        //  all-reduce's packing and its host sum - tpmx_route_ahead)
+                        auto x1 = [&](int di) { return devs_[(size_t) di].ws.routed; };
+                        auto x2 = [&](int di) { return devs_[(size_t) di].ws.ffn_out; };
+                        auto null_f  = [&](int) -> float * { return nullptr; };
+                        auto null_cf = [&](int) -> const float * { return nullptr; };
+                        if (tpmx_moe && helper_ahead_ok(il, T, tpmx_late)) {
+                            const DmaArHandle h_pr = tp_ar_dma_begin<2>(0, tl4, te4, x1, x2);
+                            tpmx_route_ahead(layers_tp_[il]);
+                            tp_ar_dma_drive(h_pr);
+                            tp_ar_dma_finish<2>(h_pr, e4, x1, x2, null_f, null_cf, null_cf);
+                        } else {
+                            tp_allreduce_dma_host<2>(tl4, te4, e4, x1, x2, null_f, null_cf, null_cf);
+                        }
                         if (rs_tp) { tpmx_rs_sync(RS_AR); }
                         for (int di = 0; di < tp_n_; ++di) {
                             DevCtx & d = devs_[(size_t) di];
@@ -45481,6 +45590,9 @@ class cuda_backend final : public backend {
             cuda_backend & be;
             ~streams_guard_t() {
                 be.lm_step_rows_ = 0;
+                be.tpa_next_T_       = 0;          // (MAYA_NC_PROMPT_HELPER_AHEAD)
+                be.tpa_next_streams_ = nullptr;
+                be.tpa_layer_        = nullptr;
                 for (int di = 0; di < be.tp_n_; ++di) {
                     be.devs_[(size_t) di].ws.streams = be.lm_streams_[0][(size_t) di];
                 }
@@ -45527,6 +45639,8 @@ class cuda_backend final : public backend {
             int64_t off = 0;
             for (int s = 0; s < ns; ++s) {
                 use_streams(s);
+                tpa_next_T_       = (s + 1 < ns) ? Ts[s + 1] : 0;   // (MAYA_NC_PROMPT_HELPER_AHEAD)
+                tpa_next_streams_ = (s + 1 < ns) ? lm_streams_[(size_t) (s + 1)][0] : nullptr;
                 const int64_t pos0 = len0 + off;
                 sync_off = run_tokens_batch_tp_impl(st, tokens ? tokens + off : nullptr,
                                                     embd ? embd + off * (int64_t) E_ : nullptr, pos0, Ts[s],
@@ -45559,6 +45673,9 @@ class cuda_backend final : public backend {
                 fl_b ^= 1;
             }
         }
+        tpa_next_T_       = 0;
+        tpa_next_streams_ = nullptr;
+        if (tpa_layer_ != nullptr) { throw error("cuda backend: MAYA_NC_PROMPT_HELPER_AHEAD: a request left over"); }
         ar_seq_base_ += std::max<uint32_t>(1u, sync_off);
         for (int di = 0; di < tp_n_; ++di) {
             cudaSetDevice(devs_[(size_t) di].runtime);
