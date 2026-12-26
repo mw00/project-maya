@@ -120,6 +120,13 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
     return k;
 }
 
+int SuffixDrafter::recent(int32_t* out, int max_n) const {
+    if (out == nullptr || max_n <= 0) return 0;
+    const size_t n = std::min<size_t>(hist_.size(), (size_t) max_n);
+    for (size_t i = 0; i < n; ++i) out[i] = hist_[hist_.size() - n + i];
+    return (int) n;
+}
+
 int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out, int& match_len) const {
     match_len = 0;
     const size_t nh = hist_.size();
