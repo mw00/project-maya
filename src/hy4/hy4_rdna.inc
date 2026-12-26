@@ -7,13 +7,8 @@
 namespace {
 
 #if defined(MAYA_RDNA_WMMA)
-__device__ __forceinline__ maya::kernels::wmma_h16 hy4_rm_frag(const uint16_t* p) {
-    maya::kernels::wmma_h16 v;
-    const uint4* q = (const uint4*) p;
-    const uint4 a = q[0], b = q[1];
-    __builtin_memcpy(&v, &a, 16);
-    __builtin_memcpy(((char*) &v) + 16, &b, 16);
-    return v;
+__device__ __forceinline__ HyFrag hy4_rm_frag(const uint16_t* p) {
+    return hy_load((const uint4*) p);
 }
 #endif
 
@@ -106,13 +101,13 @@ hy4_rdna_gemm_f16_128_kernel(const uint16_t* __restrict__ W, int ldW, long long 
             }
 #pragma unroll
             for (int kk = 0; kk < 4; ++kk) {
-                const wmma_h16 a0 = hy4_rm_frag(Xs + (32 * wm + (lane & 15)) * LD + kk * 16);
-                const wmma_h16 a1 = hy4_rm_frag(Xs + (32 * wm + 16 + (lane & 15)) * LD + kk * 16);
+                const HyFrag a0 = hy4_rm_frag(Xs + (32 * wm + (lane & 15)) * LD + kk * 16);
+                const HyFrag a1 = hy4_rm_frag(Xs + (32 * wm + 16 + (lane & 15)) * LD + kk * 16);
 #pragma unroll
                 for (int ni = 0; ni < 4; ++ni) {
-                    const wmma_h16 b = hy4_rm_frag(Ws + (64 * wn + 16 * ni + (lane & 15)) * LD + kk * 16);
-                    acc[0][ni] = wmma_f16(a0, b, acc[0][ni]);
-                    acc[1][ni] = wmma_f16(a1, b, acc[1][ni]);
+                    const HyFrag b = hy4_rm_frag(Ws + (64 * wn + 16 * ni + (lane & 15)) * LD + kk * 16);
+                    acc[0][ni] = hy_mma(a0, b, acc[0][ni]);
+                    acc[1][ni] = hy_mma(a1, b, acc[1][ni]);
                 }
             }
         }
@@ -255,14 +250,14 @@ hy4_rdna_gemm_f16_64_kernel(const uint16_t* __restrict__ W, int ldW, long long s
         lds_sync();
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
-            const wmma_h16 a0 = hy4_rm_frag(Xs + (32 * wm + (lane & 15)) * LD + kk * 16);
-            const wmma_h16 a1 = hy4_rm_frag(Xs + (32 * wm + 16 + (lane & 15)) * LD + kk * 16);
-            const wmma_h16 b0 = hy4_rm_frag(Ws + (32 * wn + (lane & 15)) * LD + kk * 16);
-            const wmma_h16 b1 = hy4_rm_frag(Ws + (32 * wn + 16 + (lane & 15)) * LD + kk * 16);
-            acc[0][0] = wmma_f16(a0, b0, acc[0][0]);
-            acc[0][1] = wmma_f16(a0, b1, acc[0][1]);
-            acc[1][0] = wmma_f16(a1, b0, acc[1][0]);
-            acc[1][1] = wmma_f16(a1, b1, acc[1][1]);
+            const HyFrag a0 = hy4_rm_frag(Xs + (32 * wm + (lane & 15)) * LD + kk * 16);
+            const HyFrag a1 = hy4_rm_frag(Xs + (32 * wm + 16 + (lane & 15)) * LD + kk * 16);
+            const HyFrag b0 = hy4_rm_frag(Ws + (32 * wn + (lane & 15)) * LD + kk * 16);
+            const HyFrag b1 = hy4_rm_frag(Ws + (32 * wn + 16 + (lane & 15)) * LD + kk * 16);
+            acc[0][0] = hy_mma(a0, b0, acc[0][0]);
+            acc[0][1] = hy_mma(a0, b1, acc[0][1]);
+            acc[1][0] = hy_mma(a1, b0, acc[1][0]);
+            acc[1][1] = hy_mma(a1, b1, acc[1][1]);
         }
         lds_sync();
     }
@@ -389,13 +384,13 @@ hy4_rdna_gemm_f16_nn_128_kernel(const uint16_t* __restrict__ A, int ldA,
         }
 #pragma unroll
         for (int kk = 0; kk < 4; ++kk) {
-            const wmma_h16 a0 = hy4_rm_frag(Xs + (32 * wm + (lane & 15)) * LD + kk * 16);
-            const wmma_h16 a1 = hy4_rm_frag(Xs + (32 * wm + 16 + (lane & 15)) * LD + kk * 16);
+            const HyFrag a0 = hy4_rm_frag(Xs + (32 * wm + (lane & 15)) * LD + kk * 16);
+            const HyFrag a1 = hy4_rm_frag(Xs + (32 * wm + 16 + (lane & 15)) * LD + kk * 16);
 #pragma unroll
             for (int ni = 0; ni < 4; ++ni) {
-                const wmma_h16 b = hy4_rm_frag(Ws + (64 * wn + 16 * ni + (lane & 15)) * LD + kk * 16);
-                acc[0][ni] = wmma_f16(a0, b, acc[0][ni]);
-                acc[1][ni] = wmma_f16(a1, b, acc[1][ni]);
+                const HyFrag b = hy4_rm_frag(Ws + (64 * wn + 16 * ni + (lane & 15)) * LD + kk * 16);
+                acc[0][ni] = hy_mma(a0, b, acc[0][ni]);
+                acc[1][ni] = hy_mma(a1, b, acc[1][ni]);
             }
         }
     }
@@ -501,14 +496,14 @@ hy4_rdna_gemm_f16_nn_64_kernel(const uint16_t* __restrict__ A, int ldA,
         lds_sync();
 #pragma unroll
         for (int kk = 0; kk < 2; ++kk) {
-            const wmma_h16 a0 = hy4_rm_frag(Xs + (32 * wm + (lane & 15)) * LD + kk * 16);
-            const wmma_h16 a1 = hy4_rm_frag(Xs + (32 * wm + 16 + (lane & 15)) * LD + kk * 16);
-            const wmma_h16 b0 = hy4_rm_frag(Ws + (32 * wn + (lane & 15)) * LD + kk * 16);
-            const wmma_h16 b1 = hy4_rm_frag(Ws + (32 * wn + 16 + (lane & 15)) * LD + kk * 16);
-            acc[0][0] = wmma_f16(a0, b0, acc[0][0]);
-            acc[0][1] = wmma_f16(a0, b1, acc[0][1]);
-            acc[1][0] = wmma_f16(a1, b0, acc[1][0]);
-            acc[1][1] = wmma_f16(a1, b1, acc[1][1]);
+            const HyFrag a0 = hy4_rm_frag(Xs + (32 * wm + (lane & 15)) * LD + kk * 16);
+            const HyFrag a1 = hy4_rm_frag(Xs + (32 * wm + 16 + (lane & 15)) * LD + kk * 16);
+            const HyFrag b0 = hy4_rm_frag(Ws + (32 * wn + (lane & 15)) * LD + kk * 16);
+            const HyFrag b1 = hy4_rm_frag(Ws + (32 * wn + 16 + (lane & 15)) * LD + kk * 16);
+            acc[0][0] = hy_mma(a0, b0, acc[0][0]);
+            acc[0][1] = hy_mma(a0, b1, acc[0][1]);
+            acc[1][0] = hy_mma(a1, b0, acc[1][0]);
+            acc[1][1] = hy_mma(a1, b1, acc[1][1]);
         }
         lds_sync();
     }
