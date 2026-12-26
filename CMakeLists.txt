@@ -498,6 +498,17 @@ if(MAYA_ENABLE_SYCL)
     endif()
     target_link_libraries(${_t} PRIVATE maya_sycl_runtime maya_kernels_cpu Threads::Threads
                                         "-fsycl-device-code-split=${MAYA_SYCL_GLM_SPLIT}")
+    if(MAYA_HY4_SYCL_TARGETS)
+      target_compile_options(${_t} PRIVATE -fsycl-targets=${MAYA_HY4_SYCL_TARGETS})
+      target_link_options(${_t} PRIVATE -fsycl-targets=${MAYA_HY4_SYCL_TARGETS})
+      string(REPLACE "," ";" _hy4_aot_list "${MAYA_HY4_SYCL_TARGETS}")
+      foreach(_aot IN LISTS _hy4_aot_list)
+        if(NOT _aot STREQUAL "spir64")
+          target_link_options(${_t} PRIVATE
+                              "SHELL:-Xsycl-target-backend=${_aot} \"-options -cl-fp32-correctly-rounded-divide-sqrt\"")
+        endif()
+      endforeach()
+    endif()
     set_target_properties(${_t} PROPERTIES CXX_STANDARD 20)
   endforeach()
   # ---- DeepSeek-V4.1-Flash's engine (`maya-ds4`) on Intel: src/ds4 whole through the same pass into the same copy

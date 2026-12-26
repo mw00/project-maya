@@ -144,6 +144,14 @@ bool set_down(const SetArgs& a, cudaStream_t s);
 /// apart - as FP16 rows (ldd apart), the values the tensor-core tiles multiply (their loader's, rounded to FP16 the same
 /// way), for the caller's GEMM: the tiles decode an expert's weights again for every 64 of its rows.
 bool f16_rows(int type, const uint8_t* w, int k, int n, uint16_t* dst, int ldd, cudaStream_t s);
+/// Batched expert decode into contiguous FP16 slabs (up to 8 experts in one launch):
+/// when tr1 >= 0, decodes gate (tr0) and up (tr1) back-to-back per expert (2*n rows/expert);
+/// when tr1 < 0, decodes one matrix (tr0, n rows/expert).
+struct F16BatchSlots {
+    int slot[8];
+};
+bool f16_rows_experts_batch(int type, const uint8_t* wbase, size_t stride, size_t tr0, long long tr1,
+                            F16BatchSlots slots, int count, int k, int n, uint16_t* dst, int ldd, cudaStream_t s);
 /// dst[r] = x[idx[r]] for r < n (FP16 rows of k values; x ldx apart, dst k apart)
 void gather_f16(const uint16_t* x, int ldx, const int* idx, int n, int k, uint16_t* dst, cudaStream_t s);
 /// h[r][c] = FP16 of the tiles' clamped SwiGLU of gu[r][c] (gate) and gu[r][ff + c] (up), F32 rows ld apart

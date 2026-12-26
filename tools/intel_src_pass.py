@@ -284,18 +284,18 @@ KEEP_AMD = {"src/kernels/cuda/glm_batch.cu": (384, 2106, 3070, 3081, 3496), "src
 # properties that has no Intel answer.
 LINE_PATCH = {
     "src/hy4/hy4_kernels.cu": (   # (a kernel's own variables: device_globals, include/maya/sycl_compat/hy4/maya_hy4_sycl.h)
-        (5690, "__device__ unsigned g_top1_done = 0;",
+        (5699, "__device__ unsigned g_top1_done = 0;",
          "#define g_top1_done (::maya::sycl_compat::hy4::top1_done.get())", True),
-        (5691, "__device__ float g_top1_part[kTop1Blocks * 3];",
+        (5700, "__device__ float g_top1_part[kTop1Blocks * 3];",
          "#define g_top1_part (::maya::sycl_compat::hy4::top1_part.get())", True),
         # (the DFly2 drafter's 8-wide prefix: a sub-group shuffle inside `if (tid < 8)` is undefined in SYCL - the
         #  whole first sub-group runs the branch, lanes 8+ add zeros and write nothing)
-        (7087, "if (tid < 8) {", "if (tid < 32) {"),
-        (7088, "int wa = s_warp[tid];", "int wa = tid < 8 ? s_warp[tid] : 0;"),
-        (7101, "s_warp[tid] = wa - s_warp[tid];", "if (tid < 8) s_warp[tid] = wa - s_warp[tid];"),
-        (9988, "__device__ unsigned g_wait_timeouts = 0;",
+        (7096, "if (tid < 8) {", "if (tid < 32) {"),
+        (7097, "int wa = s_warp[tid];", "int wa = tid < 8 ? s_warp[tid] : 0;"),
+        (7110, "s_warp[tid] = wa - s_warp[tid];", "if (tid < 8) s_warp[tid] = wa - s_warp[tid];"),
+        (10062, "__device__ unsigned g_wait_timeouts = 0;",
          "#define g_wait_timeouts (::maya::sycl_compat::hy4::wait_timeouts.get())", True),
-        (12295, "cudaMemcpyFromSymbol(&n, g_wait_timeouts, sizeof n) != cudaSuccess", "true"),
+        (12369, "cudaMemcpyFromSymbol(&n, g_wait_timeouts, sizeof n) != cudaSuccess", "true"),
     ),
     "src/ds4/ds4_pdl.cuh": (   # (a kernel through a pointer: none on Intel - pdl_calls makes every call a plain launch)
         (187, "kernel<<<grid, block, smem, s>>>(std::forward<A>(args)...);",
@@ -311,13 +311,13 @@ LINE_PATCH = {
     ),
     "src/hy4/hy4_model.cu": (   # (the PCI fields: no Intel answer; Linux's APU carve-out reading: a discrete card's is 0)
         (3134, "(double) gpu_own_free(pr.pciDomainID, pr.pciBusID, pr.pciDeviceID)", "0.0"),
-        (10564, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
-        (21054, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
+        (10572, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
+        (21160, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
         # (the prompt route: its turns timed while the CPU lane's 4-bit copies are on trial too - no hold of 64 chunks
         #  of turns; and two windows settle where both put this PC's chunks clearly on one side of the break-even:
         #  include/maya/sycl_compat/hy4/maya_hy4_sycl.h, route_clear)
-        (10748, "(!q4x_open || r.wait_calls > 64LL * g.n_layer);", "(q4x_open || true);"),
-        (10777, "steady = steady && std::fabs(be[gi] - r.prev_be[gi]) <= 0.08 * r.prev_be[gi];",
+        (10756, "(!q4x_open || r.wait_calls > 64LL * g.n_layer);", "(q4x_open || true);"),
+        (10785, "steady = steady && std::fabs(be[gi] - r.prev_be[gi]) <= 0.08 * r.prev_be[gi];",
          "steady = steady && (std::fabs(be[gi] - r.prev_be[gi]) <= 0.08 * r.prev_be[gi] || "
          "::maya::sycl_compat::hy4::route_clear(r.n_ent, (double) r.c_lane, r.mb_str[gi], (double) r.c_str[gi], "
          "be[gi], r.prev_be[gi]));"),
@@ -381,7 +381,7 @@ LINE_PATCH = {
     ),
     "src/ds4/ds4_iq.cu": (   # (the gate / up's PAIR form for IQ3_XXS's token form alone: on Intel not RW 1's bits -
                              #  hy4_experts_test's token vs window form - so the token form takes the window's RW 1)
-        (3269, "(T == kIQ2_XXS || T == kQ4_0 || (T == kIQ3_XXS && NE == 1))", "(T == kIQ2_XXS || T == kQ4_0)"),
+        (3279, "(T == kIQ2_XXS || T == kQ4_0 || (T == kIQ3_XXS && NE == 1))", "(T == kIQ2_XXS || T == kQ4_0)"),
     ),
     "src/program/generate.cpp": (   # (the start's plain line: how the model is held)
         (1150, "const auto st = model.fast_stats();",
@@ -493,11 +493,11 @@ _DS4_AMD = {"src/ds4/ds4_kernels.cu": (2258, 7625, 7996, 8447, 8471, 8668),
             "src/ds4/ds4_gguf.cu": (37, 1461, 1601),
             "src/ds4/ds4_model.cu": (2605, 3398, 5715, 5847, 5880, 5894, 5987, 7863, 7870, 7976, 8164, 9077, 9117,
                                      9176, 9209, 10687, 13139, 13454, 22420, 27308, 27382, 28337, 28426, 33060)}
-KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (851, 2914, 5115, 7829, 9139, 13034),
-                 "src/hy4/hy4_kernels.cuh": (613,),
-                 "src/hy4/hy4_model.cu": (764, 773, 2770, 5167, 5288, 7004, 7968, 8140, 9223, 10714, 13253, 13267, 13791, 13950, 14144, 15725, 16742, 16934, 17312),
+KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (860, 2923, 5124, 7838, 9213, 13108),
+                 "src/hy4/hy4_kernels.cuh": (622,),
+                 "src/hy4/hy4_model.cu": (764, 773, 2770, 5167, 5288, 7004, 7976, 8148, 9231, 10722, 13262, 13276, 13891, 14050, 14240, 15831, 16848, 17040, 17418),
                  "src/hy4/hy4_vision.cu": (427, 456, 768, 797, 811),
-                 "src/ds4/ds4_iq.cu": (3, 17, 568, 586, 2328, 2352, 3159, 3171, 3243, 3388, 3417, 3648, 3778, 3787, 3852, 4347, 4390, 4518, 4726, 4730, 4745, 5040, 5150, 5208)})
+                 "src/ds4/ds4_iq.cu": (3, 17, 568, 586, 2328, 2360, 3168, 3180, 3252, 3397, 3426, 3657, 3787, 3796, 3802, 3868, 4298, 4343, 4387, 4430, 4559, 4767, 4771, 4786, 5081, 5191, 5249)})
 for _f in sorted(set(_DS4_PEER) | set(_DS4_AMD)):
     KEEP_AMD[_f] = tuple(sorted(_DS4_PEER.get(_f, ()) + _DS4_AMD.get(_f, ())))
 
