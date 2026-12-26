@@ -3613,6 +3613,20 @@ Measured on 3x RTX 3090 (PCIe, P2P), `--tp 3`, Mistral 5 Nano MXFP4, 1M-token co
 `MAYA_NC_KV_STAGE=1` (pieces). At 768K context: 3,246 tok/s at 98K tokens, 2,206 tok/s at 352K tokens. Decode is the
 same (92-94 tok/s at 337K tokens). Greedy (temperature 0) output matched word for word with staging off.
 
+## NemoChonk Nano: dense IQ / K-quant matrices as BF16 (`MAYA_NC_DENSE_IQ_BF16`, CUDA, opt-in)
+
+A GGUF whose dense (non-expert) matrices are IQ / K-quant runs them on the packed dp4a path for every prompt token,
+which makes prompt reading several times slower than with a file that stores them as BF16. With this setting each
+such matrix is dequantized once at load to BF16 and served by the BF16 kernels.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `MAYA_NC_DENSE_IQ_BF16` | `0` | `1`: keep a BF16 copy of every dense 2-D IQ / K-quant matrix (width a multiple of 256, at most 2^28 elements) and use it instead of the packed one. CUDA only, layer split only (under tensor parallel the row-slice uploads stay packed). Costs `n_in * n_out * 2` bytes of VRAM a matrix, which the planner counts, so more experts may go to RAM. Opt-in because the dequantized weights go through BF16 rounding and answers can differ in the last bits. |
+
+Measured on 2x RTX 3090, `--layer-split 22,18`, Mistral 5 Nano GSQ-RCO IQ3_XXS: prompt reading 515-530 tok/s off,
+2,340-2,430 tok/s on (the MXFP4 file: 2,290-2,340); 24 hidden-code prompts 23 / 24 off, 24 / 24 on; about 4 GB of
+VRAM, experts in RAM 1,656 -> 2,689 of 14,336.
+
 ## NemoChonk Nano: the TP index on GPU 0 only (`MAYA_NC_TP_IDX0`, CUDA, opt-in)
 
 Under tensor parallel (`--tp N`) every GPU keeps a full copy of the sparse indexer's key cache, 2 GiB per GPU at
