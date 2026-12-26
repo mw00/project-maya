@@ -4,6 +4,75 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.43 - 2026-12-26
+
+**Hy4.1-Flash** now serves parallel chats from one model split across GPUs. Four chats on three NVIDIA V100s generated **195.87 tok/s combined**. In a single chat, DFly2.1 reached **169.65 tok/s** generating JSON on two AMD GPUs and **149.62 tok/s** editing code on three V100s. This release also improves streaming in Open WebUI and includes **25 community pull requests**.
+
+### Hy4.1-Flash (`maya-hy4`)
+
+**Four chats in parallel.** Use `--parallel 4` with `--tp auto` or an explicit tensor-parallel GPU count. Each chat keeps its own state. On one, two and three V100s, all four chats matched their solo runs for every one of the 64 tokens checked per chat. When we cancelled one chat on three V100s, the other three finished normally.
+
+The tests used `Hy4.1-Flash-Maya-XS-8GB` on NVIDIA and `Hy4.1-Flash-Maya-XS` on AMD with `--kv q8`. The table shows the best combined rates for each timing measure across four chats with drafting and lookup off. Decode measures generation alone. End-to-end timing includes prompt processing.
+
+| Hardware | Combined decode (tok/s) | End to end (tok/s) |
+| --- | ---: | ---: |
+| 3× NVIDIA V100 (TP3) | **195.87** | 150.01 |
+| 2× NVIDIA V100 (TP2) | **171.36** | 129.05 |
+| 1× NVIDIA V100 | 72.94 | 45.48 |
+| RX 7900 XTX + Gorgon Halo | **146.04** | 130.61 |
+| Gorgon Halo | 67.04 | 61.46 |
+
+A separate four-chat run on three V100s reached **156.10 tok/s end to end** and **194.54 tok/s** during decode.
+
+**DFly2.1 in a single chat.** These warm runs used the shared `Q6_K` drafter. The default draft length is five tokens with prompt lookup on. The last column shows the result after changing the indicated setting.
+
+| Hardware | Task | Default (tok/s) | With one setting changed (tok/s) |
+| --- | --- | ---: | --- |
+| RX 7900 XTX + Gorgon Halo | JSON generation | 148.56 | **169.65** with `--draft 7` |
+| RX 7900 XTX + Gorgon Halo | Code edits | **154.19** | 164.12 with `--draft 7` |
+| 3× NVIDIA V100 (TP3) | Code edits | 140.78 | **149.62** with `--lookup off` |
+| 2× NVIDIA V100 (TP2) | Code edits | 127.76 | **132.16** with `--lookup off` |
+| RX 7900 XTX alone | Code edits | 103.10 | **103.30** with `--draft 7` |
+| Gorgon Halo alone | JSON generation | 70.90 | **80.55** with `--draft 7` |
+
+- **AMD.** With default drafting settings, the two GPUs reached **116.11 tok/s** answering questions about a 2K-token document and **92.57 tok/s** in general chat. Gorgon Halo alone reached **76.03 tok/s** on code edits.
+- **NVIDIA.** TP CUDA Graphs stayed on without environment overrides. With lookup off, the main three-V100 code edit run delivered **146.04 tok/s**. With lookup on, document Q&A reached **143.55 tok/s** on the 3,700-token `doc_2k` prompt. On three V100s, greedy decoding with and without drafting matched for **128/128 tokens** on both short and long prompts.
+- **Prompt reading.** Three V100s read an 8K prompt at **2,255.0 tok/s**, the AMD pair read a 4K prompt at **2,210.65 tok/s** and Gorgon Halo alone read a 2K prompt at **993.8 tok/s**. In a separate test without drafting, Gorgon Halo generated **27.09 tok/s**, or **90.1%** of its estimated LPDDR5X weight-read limit of 30.07 tok/s.
+- **Setup and context.** Setup offers the same `Q6_K` DFly2.1 drafter across model sizes and estimates memory for each parallel chat. The dashboard now marks **256K tokens** of context as tested, up from 32K in v1.2.42. The chat template fixture matches the upstream Hy4.1-Flash template.
+
+### Server and Chat (`serve`)
+- **Smoother streaming in Open WebUI and API clients.** Maya now streams over reusable HTTP/1.1 connections with HTTP/1.0 fallback. The loop guard holds back less text when Markdown, JSON or code repeats short sequences. In a warm Markdown table and JSON test, no gap between chunks exceeded **500 ms**.
+- **Live progress in Chat.** Prompt progress and live generation speed in tok/s appear under the active answer, with no duplicate speed in the sidebar.
+- **Template preview (#2015 by @mkultraware).** The new `POST /apply-template` endpoint renders a prompt without generating a reply.
+
+### Mistral 5 Nano (`maya-nemochonk`)
+- **Thinking controls.** Set `MAYA_NC_THINK_OFF=1` for direct answers (#1989 by @cuda-cat). Use `preserve_thinking=false` or `clear_thinking=true` to omit earlier reasoning from chat history (#1993 by @lunarnexus).
+- **Memory and CPU.** The dashboard offers `seal4` streaming KV (#2176 by @saatvik-viniak). The engine reuses quantised inputs across tensor-parallel projections (#2181 by @saatvik-viniak) and prefetches MXFP4 experts on the CPU (#2169 by @Cass67).
+- **Opt-in serving controls by @ButterMeWaffle.** Batch GPU work and replay CUDA graphs across chats (#2238), draft and verify several conversations together (`MAYA_NC_BATCH_DRAFT=mtp`, #2240) and reuse prompt text inside JSON file-writing calls (`MAYA_NC_LOOKUP_JSON=1`, #2241).
+- **Opt-in memory and indexing controls by @ButterMeWaffle.** Count other applications' VRAM towards the load reserve (#2119), distribute exact top-k indexing across GPUs (#2131) and use FP32 activations with `Q8_0` weights or a `Q8_0` draft head (#2207).
+
+### DeepSeek-V4.1-Flash (`maya-ds4`)
+- **Mixed GPUs (#2048 by @acmebiella-spec).** `MAYA_DS4_RHELPER_TP` lets a secondary NVIDIA GPU help an AMD tensor-parallel setup.
+- **Expert processing and indexing.** Groups of two experts can run together (#2233 by @trappsquid). The integer indexer now supports RDNA2 `gfx1030` GPUs (#2237 by @WhatIsMyOldUserName).
+- **Parallel prompt lookup (#2199 by @embogomolov).** Maya skips lookups when too few continuations match to justify the extra work.
+
+### Inkling 2, Qwen4 and CPU
+- **Inkling 2 (`maya-ik2`, #2041 by @discochuck).** Adds opt-in expert pooling while reading prompts (`IK2_CAPE_POOL`) and selective expert skipping during generation (`IK2_CASE_SKIP`).
+- **Qwen4-35B-A3B (`maya-qwen4moe`, #2074 by @gopinath87607 with @mercant1982).** Adds automated checks for multi-GPU MTP drafting state changes.
+- **CPU (#2007 by @oscarlius).** Simplifies AVX-512 sign packing for `IQ2_XXS` and `IQ1` weights with bit-identical results.
+
+### Fixes
+- **Hy4.1-Flash on two AMD GPUs.** Fixed a bug that could corrupt prompts of 64 to 511 tokens when the RX 7900 XTX and Gorgon Halo shared the model. All 24 checks passed with drafting and hot-expert caching independently switched on and off.
+- **Hy4.1-Flash on matching GPUs.** With tensor parallelism enabled, `--dfly2` now loads the shared-head DFly2.1 drafter automatically and keeps drafting active during CUDA Graph replay. No environment overrides are needed.
+- **Hy4.1-Flash (#1328).** Five safeguards keep incomplete measurements, long-context runs and concurrent starts from overwriting saved routing choices for later sessions.
+- **Mistral 5 Nano (#2235).** Preserves array and object arguments that could arrive as empty `{}` in streamed tool calls, including multiline commands. Unrelated dashboard saves also preserve custom KV modes (#2175 by @saatvik-viniak).
+- **DeepSeek-V4.1-Flash.** Reserves memory for first-request allocations on discrete AMD GPUs with `--reserve-mib` below 512 (#2162) and fixes the `hc_fuse_check` load failure for small batches (#2239, #2229 by @trappsquid). On RDNA2 systems using GPU passthrough, `DS4_STREAM_PRIO=0` can avoid hangs with two GPUs (#2236 by @WhatIsMyOldUserName).
+- **Monitor (#2051, #2173 by @coffee405).** A remote DeepSeek helper GPU now appears on its own card, matched by PCI address.
+- **Loop detection.** Thinking penalties now end before the answer starts. `MAYA_LOOP_P_MAX` sets the maximum cycle length, defaulting to 4,096 tokens (#2155 by @stas-dok). Mid-turn reminders no longer reset loop detection across turns (#2164 by @oscarlius).
+
+### Contributors
+Thanks to @acmebiella-spec (#2048), @ButterMeWaffle (#2119, #2131, #2207, #2238, #2240, #2241), @Cass67 (#2169), @coffee405 (#2173), @cuda-cat (#1989), @discochuck (#2041), @embogomolov (#2199), @gopinath87607 (#2074), @lunarnexus (#1993), @mercant1982 (#2074), @mkultraware (#2015), @oscarlius (#2007, #2164), @saatvik-viniak (#2175, #2176, #2181), @stas-dok (#2155), @trappsquid (#2229, #2233), and @WhatIsMyOldUserName (#2236, #2237), plus everyone who reported and checked issues #1328, #2051, #2162, #2235 and #2239. Thanks also for the performance investigation in #2178.
+
 ## v1.2.42 - 2026-12-25
 
 Major Hy4.1-Flash prefill and decode speedup, stability, vision-cache, Windows/AMD/Intel compatibility, and community release. Ships verified Hy4.1-Flash speedups across NVIDIA CUDA (V100), AMD HIP (Gorgon Halo, RX 7900 XTX, and 2-GPU split), and Intel SYCL (Arc B580), fixes #2218 2D gridDim.y overflows, #2219 2-GPU layer-split corruption, #2221 CUDA 12.0 build compatibility, and 6 runtime/VRAM/logging bugs, resolves Volta/Turing flash warm-up and Windows Intel SYCL SPIR-V JIT stalls, fixes a NemoChonk RX 7900 XTX cross-stream race, and merges 8 community pull requests.
