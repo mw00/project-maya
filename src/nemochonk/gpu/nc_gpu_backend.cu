@@ -901,6 +901,17 @@ __global__ void gemm_q8_0_packed_multi_f32_kernel(Q8MultiBatch mb, const float *
 }
 #endif
 
+#if !defined(MAYA_USE_HIP)
+// Undoes prep_x_f16_kernel's per-token scale on finished rows of a product.
+__global__ void scale_y_cols_kernel(float * __restrict__ y, const float * __restrict__ x16_scale,
+                                    int row0, int rows, int y_stride, int T) {
+    const int r = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    const int t = (int) blockIdx.y;
+    if (r >= rows || t >= T) { return; }
+    y[(size_t) t * (size_t) y_stride + (size_t) (row0 + r)] *= x16_scale[t];
+}
+#endif
+
 __global__ void prep_x_f16_kernel(const float * __restrict__ x, int x_stride, __half * __restrict__ x16,
                                   float * __restrict__ x16_scale, int n_in) {
     __shared__ float red[8];
@@ -1988,14 +1999,6 @@ __global__ void dequant_bf16_to_f16_kernel(const uint16_t * __restrict__ W, __ha
     if (v > 65504.0f) { v = 65504.0f; }
     if (v < -65504.0f) { v = -65504.0f; }
     dst[idx] = __float2half_rn(v);
-}
-
-__global__ void scale_y_cols_kernel(float * __restrict__ y, const float * __restrict__ x16_scale,
-                                    int row0, int rows, int y_stride, int T) {
-    const int r = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
-    const int t = (int) blockIdx.y;
-    if (r >= rows || t >= T) { return; }
-    y[(size_t) t * (size_t) y_stride + (size_t) (row0 + r)] *= x16_scale[t];
 }
 
 __global__ void dequant_mxfp4_to_f16_kernel(const uint8_t * __restrict__ W, __half * __restrict__ dst,
@@ -21941,6 +21944,9 @@ struct Workspace {
     const float * x16_bf16_src = nullptr;
     int     x16_bf16_T = 0;
     int     x16_bf16_nin = 0;
+    const float * x16_src = nullptr;   // the input prep_x_f16_kernel last left in x16 / x16_scale (CUDA, SYCL)
+    int     x16_T = 0;
+    int     x16_n_in = 0;
     float * streams = nullptr;
     float * x = nullptr, * shortcut = nullptr, * mixer = nullptr, * ffn_in = nullptr, * ffn_out = nullptr;
     float * hidden = nullptr, * final_mixed = nullptr;
@@ -21996,9 +22002,6 @@ struct Workspace {
     cublasHandle_t blas = nullptr;
     __half * w16 = nullptr;
     size_t   w16_cap = 0;
-    const float * x16_src = nullptr;
-    int      x16_T = 0;
-    int      x16_n_in = 0;
 #else
     uint32_t * d_nf = nullptr, * d_nuc_hist = nullptr, * d_nuc_cnt = nullptr;
     unsigned long long * d_q40_sum = nullptr;
@@ -22007,7 +22010,10 @@ struct Workspace {
     nc::top_logit * d_nuc_cands = nullptr;
 #endif
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
-    cublasHandle_t blas = nullptr;   // CUDA without WMMA: Q8_0 / BF16 prompt reading through cuBLAS SGEMM
+    cublasHandle_t blas = nullptr;   // CUDA without WMMA: Q8_0 / BF16 prompt reading through cuBLAS SGEMM;
+                                     // with WMMA: IQ / K dense matrices through w16
+    __half * w16 = nullptr;      // CUDA with WMMA: FP16 strip of dequantised IQ / K rows for prompt reading
+    size_t   w16_cap = 0;        // (halfs)
     float *  w32 = nullptr;      // CUDA without WMMA: FP32 strip of dequantised Q8_0 rows for prefill SGEMM
     size_t   w32_cap = 0;        // (floats)
 #endif
@@ -27696,6 +27702,25 @@ class cuda_backend final : public backend {
             w.sycl_has_onemkl = ::maya::sycl_compat::nc::onemkl_active();
 #endif
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            // CUDA with WMMA: IQ / K dense matrices (GSQ-RCO, K-quants) read prompts through FP16 strips (launch_gemm).
+            static const int iq_dense_tc_env = env_flag("MAYA_NC_IQ_DENSE_TC");
+            if (w.has_wmma && iq_dense_tc_env != 0) {
+                bool iq_dense = false;
+                for (const auto & tn : m.file().tensors()) {
+                    if (iq_gpu_is_iq_or_k(tn.type) && tn.name.find("_exps") == std::string::npos &&
+                        tn.name != "token_embd.weight" && tn.name != "output.weight") { iq_dense = true; break; }
+                }
+                if (iq_dense && cublasCreate(&w.blas) == CUBLAS_STATUS_SUCCESS) {
+                    w.w16_cap = (size_t) 8u << 20;  // 16 MiB
+                    if (cudaMalloc(&w.w16, w.w16_cap * sizeof(__half)) != cudaSuccess) {
+                        cudaGetLastError();
+                        w.w16 = nullptr;
+                        w.w16_cap = 0;
+                        cublasDestroy(w.blas);
+                        w.blas = nullptr;
+                    }
+                }
+            }
             // CUDA without WMMA (Pascal): Q8_0 and BF16 prompt reading through cuBLAS SGEMM (launch_gemm).
             // Try a 64 MiB FP32 strip first; fall back to 16 MiB on tight VRAM so SGEMM stays active.
             if (!w.has_wmma) {
@@ -28736,6 +28761,7 @@ class cuda_backend final : public backend {
                                     };
 #else
                                     prep_x_f16_kernel<<<T_wp, 256, 0, d.stream>>>(d.ws.latent, (int) L_, d.ws.x16, d.ws.x16_scale, (int) L_);
+                                    d.ws.x16_src = nullptr;   // x16 holds something else now
                                     __half * exp_up_h_p = reinterpret_cast<__half *>(d.ws.exp_up);
                                     static const bool no_moe_k64_p = (env_flag("MAYA_NC_NO_MOE_K64") == 1);
                                     auto run_wmma_probe = [&]() {
@@ -29406,6 +29432,7 @@ class cuda_backend final : public backend {
 #endif
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
             if (d.ws.w32) { cudaFree(d.ws.w32); d.ws.w32 = nullptr; }
+            if (d.ws.w16) { cudaFree(d.ws.w16); d.ws.w16 = nullptr; }
             if (d.ws.blas) { cublasDestroy(d.ws.blas); d.ws.blas = nullptr; }
 #endif
             d.ws.allocs.clear();
@@ -35955,7 +35982,7 @@ class cuda_backend final : public backend {
             return;
         }
         const int n_out = (int) w.n_out, n_in = (int) w.n_in;
-        if (!reuse_q) { ws.q8_x_src = nullptr; }
+        if (!reuse_q) { ws.q8_x_src = nullptr; ws.x16_src = nullptr; }
         auto apply_relu2 = [&](float * dst, int rows) {
             if (!relu2) { return; }
             if (y_stride == n_out) {
@@ -36048,8 +36075,13 @@ class cuda_backend final : public backend {
             }
             if (!relu2_done) { apply_relu2(y, T); }
 #else
-            if (!reuse_q) {
+            // reuse_q only says that the caller's previous matrix had the same input. If that matrix was IQ / K it did
+            // not fill x16, which then still holds an older input (GDP: IQ q / k / v / gate, then BF16 alpha / beta).
+            if (!reuse_q || ws.x16_src != x || ws.x16_T != T || ws.x16_n_in != n_in) {
                 prep_x_f16_kernel<<<T, 256, 0, st>>>(x, x_stride, ws.x16, ws.x16_scale, n_in);
+                ws.x16_src = x;
+                ws.x16_T = T;
+                ws.x16_n_in = n_in;
             }
             if (w.type == T_Q8_0) {
                 static const bool no_wmma_k64_q8 = (env_flag("MAYA_NC_NO_WMMA_K64") == 1);
@@ -36137,7 +36169,6 @@ class cuda_backend final : public backend {
             return;
         }
 #else
-        if (!reuse_q) { ws.x16_src = nullptr; }
         static const int xmx_gemm_env = env_flag("MAYA_NC_SYCL_XMX_GEMM");
         const bool want_xmx_gemm = (xmx_gemm_env == 1) || (xmx_gemm_env < 0 && !ws.sycl_has_onemkl);
         if (T > 8 && ws.sycl_xmx_ok && want_xmx_gemm && (n_in % 32) == 0 &&
@@ -36249,6 +36280,35 @@ class cuda_backend final : public backend {
             return;
         }
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        // CUDA with WMMA, prompt reading, IQ / K dense matrix: a strip of rows is dequantised to FP16 and multiplied with
+        // cuBLAS on the tensor cores (as the SYCL path above does), instead of unpacking the matrix for every 8 tokens.
+        if (T >= 32 && ws.has_wmma && ws.blas != nullptr && ws.w16 != nullptr && iq_gpu_is_iq_or_k(w.type) &&
+            (n_in % 256) == 0) {
+            const int max_rows = (int) std::min<size_t>(ws.w16_cap / (size_t) n_in, (size_t) n_out);
+            if (max_rows > 0 && cublasSetStream(ws.blas, st) == CUBLAS_STATUS_SUCCESS) {
+                if (!reuse_q || ws.x16_src != x || ws.x16_T != T || ws.x16_n_in != n_in) {
+                    prep_x_f16_kernel<<<T, 256, 0, st>>>(x, x_stride, ws.x16, ws.x16_scale, n_in);
+                    ws.x16_src = x;
+                    ws.x16_T = T;
+                    ws.x16_n_in = n_in;
+                }
+                const float alpha = 1.0f, beta = 0.0f;
+                for (int r0 = 0; r0 < n_out; r0 += max_rows) {
+                    const int chunk = std::min(max_rows, n_out - r0);
+                    iq_gpu_dequant_to_f16(w.type, w.d, ws.w16, r0, chunk, n_in, 1.0f, st);
+                    if (cublasGemmEx(ws.blas, CUBLAS_OP_T, CUBLAS_OP_N, chunk, T, n_in, &alpha,
+                                     ws.w16, CUDA_R_16F, n_in, ws.x16, CUDA_R_16F, n_in, &beta,
+                                     y + r0, CUDA_R_32F, y_stride, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                        throw error("cuda backend: cublasGemmEx failed");
+                    }
+                }
+                scale_y_cols_kernel<<<dim3((unsigned) grid_for(n_out, 256), (unsigned) T, 1u), 256, 0, st>>>(
+                    y, ws.x16_scale, 0, n_out, y_stride, T);
+                apply_relu2(y, T);
+                NCCK(cudaGetLastError());
+                return;
+            }
+        }
         // CUDA without WMMA (Pascal), prompt reading: the 8-token tiles re-read a Q8_0 or BF16 matrix for every 8
         // tokens, and Q8_0's quantise the activations to int8 (test_iq_engine maya-m-q8dense: KL 0.18 at 36 tokens).
         // Here a strip of rows is dequantised to FP32 (the CPU reference's values) and multiplied with cuBLAS SGEMM,
@@ -36824,6 +36884,7 @@ class cuda_backend final : public backend {
             ((up.type == T_BF16 && dn.type == T_BF16) || (up.type == T_Q8_0 && dn.type == T_Q8_0)) &&
             (E_ % 64) == 0 && (width % 64) == 0 && ws.x16 != nullptr && ws.buf_a != nullptr) {
             prep_x_f16_kernel<<<T, 256, 0, st>>>(x, (int) E_, ws.x16, ws.x16_scale, (int) E_);
+            ws.x16_src = nullptr;   // x16 holds something else now
             __half * mid_h = reinterpret_cast<__half *>(ws.buf_a);
             if (up.type == T_BF16) {
                 if (!no_cuda_wmma_128 && width >= 512) {
@@ -37373,6 +37434,7 @@ class cuda_backend final : public backend {
             if (w.has_sm120a && up_m.type == T_MXFP4 && dn_m.type == T_MXFP4 &&
                 use_mxfp4_db && !no_moe_k64 && (L_ % 64) == 0 && (Fx_ % 64) == 0) {
                 uint8_t * x_fp8 = reinterpret_cast<uint8_t *>(w.x16);
+                w.x16_src = nullptr;   // x16 holds something else now
                 uint8_t * x_sf  = x_fp8 + (((size_t) T * (size_t) L_ + 255u) & ~size_t(255u));
                 uint8_t * u_fp8 = reinterpret_cast<uint8_t *>(w.exp_up);
                 uint8_t * u_sf  = u_fp8 + (((size_t) n_pairs * (size_t) Fx_ + 255u) & ~size_t(255u));
@@ -37391,6 +37453,7 @@ class cuda_backend final : public backend {
 #endif
             {
             prep_x_f16_kernel<<<T, 256, 0, st>>>(latent_d, (int) L_, w.x16, w.x16_scale, (int) L_);
+            w.x16_src = nullptr;   // x16 holds something else now
             NCCK(cudaGetLastError());
             __half * exp_up_h = reinterpret_cast<__half *>(w.exp_up);
             if (up_m.type == T_MXFP4) {
@@ -40713,6 +40776,7 @@ class cuda_backend final : public backend {
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
             if (w.has_wmma && ((n_gpu_u > 0 && T >= 32) || n_stage_u > 0)) {
                 prep_x_f16_kernel<<<T, 256, 0, st>>>(w.latent, (int) L_, w.x16, w.x16_scale, (int) L_);
+                w.x16_src = nullptr;   // x16 holds something else now
                 NCCK(cudaGetLastError());
             } else if (!w.has_wmma && n_stage_u > 0) {
                 quant_x_q8_kernel<<<dim3((unsigned) grid_for((int) (L_ >> 5), 8), (unsigned) T, 1u), 256, 0, st>>>(
@@ -44540,6 +44604,7 @@ class cuda_backend final : public backend {
             if (w.has_sm120a && l.ffn_up_exps.type == T_MXFP4 && l.ffn_down_exps.type == T_MXFP4 &&
                 use_mxfp4_db && !no_moe_k64 && (L_ % 64) == 0 && (fx_loc % 64) == 0) {
                 uint8_t * x_fp8 = reinterpret_cast<uint8_t *>(w.x16);
+                w.x16_src = nullptr;   // x16 holds something else now
                 uint8_t * x_sf  = x_fp8 + (((size_t) T * (size_t) L_ + 255u) & ~size_t(255u));
                 uint8_t * u_fp8 = reinterpret_cast<uint8_t *>(w.exp_up);
                 uint8_t * u_sf  = u_fp8 + (((size_t) n_pairs * (size_t) fx_loc + 255u) & ~size_t(255u));
@@ -44558,6 +44623,7 @@ class cuda_backend final : public backend {
 #endif
             {
             prep_x_f16_kernel<<<T, 256, 0, st>>>(w.latent, (int) L_, w.x16, w.x16_scale, (int) L_);
+            w.x16_src = nullptr;   // x16 holds something else now
             NCCK(cudaGetLastError());
             __half * exp_up_h = reinterpret_cast<__half *>(w.exp_up);
             if (l.ffn_up_exps.type == T_MXFP4) {
