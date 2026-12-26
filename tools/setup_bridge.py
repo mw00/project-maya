@@ -153,6 +153,7 @@ class Bridge:
         self.proc: subprocess.Popen | None = None       # the command running now: a stop ends it
         self.interrupted: subprocess.Popen | None = None   # the one a stop interrupted
         self.stopped = threading.Event()
+        self.downloading = threading.Lock()             # held until the setup thread has reaped every parallel curl
         self.closed = False
 
     def _here(self) -> bool:
@@ -287,7 +288,14 @@ class Bridge:
         """Stopped on the screen: the command running now gets Ctrl+C's SIGINT, with its children (the server closes
         the engine; finish() ends what is left), anything else this process started ends (the engine the tuning loads:
         without the screen Ctrl+C reached it too), and the setup's thread ends at its next line."""
+        # A launch can start or finish as we signal the worker. In a download only the worker's own curls should end.
+        downloading = self.downloading.locked()
         self.stopped.set()
+        if downloading or self.downloading.locked():
+            if threading.current_thread() is not self.thread:
+                with self.downloading:                # wait even for a Popen that has not returned its handle yet
+                    pass
+            return
         p = self.interrupted = self.proc
         if p is not None and p.poll() is None:
             try:
