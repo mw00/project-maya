@@ -9857,5 +9857,25 @@ void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, in
     }
 }
 
+__global__ void add_sparse_rows_kernel(float4* __restrict__ acc, const float4* __restrict__ src,
+                                       const int* __restrict__ tok_idx, int n_rows, int D4) {
+    const int r = blockIdx.x;
+    if (r >= n_rows) return;
+    const int tok = tok_idx[r];
+    float4* dst_row = acc + (size_t) tok * (size_t) D4;
+    const float4* src_row = src + (size_t) r * (size_t) D4;
+    for (int i = threadIdx.x; i < D4; i += blockDim.x) {
+        float4 a = dst_row[i];
+        const float4 b = src_row[i];
+        a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
+        dst_row[i] = a;
+    }
+}
+
+void add_sparse_rows(float* acc, const float* src, const int* tok_idx, int n_rows, int D, cudaStream_t s) {
+    if (n_rows <= 0 || D <= 0) return;
+    add_sparse_rows_kernel<<<n_rows, 256, 0, s>>>((float4*) acc, (const float4*) src, tok_idx, n_rows, D / 4);
+}
+
 }  // namespace maya::ds4
 

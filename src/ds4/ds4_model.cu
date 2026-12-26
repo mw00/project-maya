@@ -1524,17 +1524,24 @@ struct Group {
     bool all_skip_ready = false;         // every member has RAM-backed non-flow copy_ahead
     struct CpuPrefill {
         int nm = 0, C = 0, D = 0, FF = 0, cap_rows = 0;
+        bool direct_join = false;
         std::vector<int> dev_ids;
         uint16_t* x16_host[2] = {nullptr, nullptr};
         int* ridx_host[2] = {nullptr, nullptr};
         float* rw_host[2] = {nullptr, nullptr};
+        float* acc_cpu_pin[2] = {nullptr, nullptr};
+        int* touched_tok[2] = {nullptr, nullptr};
+        int n_touched[2] = {0, 0};
         cudaEvent_t x16_ev[2][16] = {};
+        cudaEvent_t join_ev[2] = {nullptr, nullptr};
+        bool join_ev_valid[2] = {false, false};
         CpuPrefillSync sync;
         HostReducer* hred = nullptr;
         std::vector<int> row_map[2];
         std::vector<float> acc_cpu[2];
         // Reusable worker buffers (single worker thread per group)
         std::vector<float> xhd, xsd, yd;
+        std::vector<uint8_t> gg_xq, gg_hq;
         struct Job {
             int sl = 0, T = 0;
             uint64_t seq = 0;
@@ -1576,6 +1583,12 @@ struct Group {
                         cudaEventDestroy(x16_ev[sl][m]);
                     }
                 }
+                if (join_ev[sl] != nullptr && !dev_ids.empty()) {
+                    cudaSetDevice(dev_ids[0]);
+                    cudaEventDestroy(join_ev[sl]);
+                }
+                if (acc_cpu_pin[sl] != nullptr) cudaFreeHost(acc_cpu_pin[sl]);
+                if (touched_tok[sl] != nullptr) cudaFreeHost(touched_tok[sl]);
                 if (x16_host[sl] != nullptr) cudaFreeHost(x16_host[sl]);
                 if (ridx_host[sl] != nullptr) cudaFreeHost(ridx_host[sl]);
                 if (rw_host[sl] != nullptr) cudaFreeHost(rw_host[sl]);
@@ -8515,13 +8528,39 @@ struct Model::Impl {
             return e != nullptr ? std::atoi(e) : 0;
         }();
         if (env_on == 0) return false;
-        if (!kc::exl3_cpu_available() || !kc::exl3_cpu_vector()) return false;
         if (NH <= 0 || pools.empty() || total_cpu_pool_threads() < 8) return false;
+        if (pk.gguf) {
+            if (g.dim % (NH * 32) != 0 || g.ff % (NH * 32) != 0 || g.dim % 4 != 0) return false;
+            return true;
+        }
+        if (!kc::exl3_cpu_available() || !kc::exl3_cpu_vector()) return false;
         if (g.dim % (NH * 128) != 0 || g.ff % 128 != 0) return false;
+        return true;
+    }
+    bool gguf_cpu_prefill_layer_ok(const Layer& L0) const {
+        if (L0.host_list.empty() || L0.packed_host || L0.n_cls > 1 || L0.lay.fmt != gg::kFmtMXFP4) return false;
+        if (L0.k_exp > kPicks || L0.ram.empty()) return false;
+        const int tg = gg::expert_type(L0.lay, 0), tu = gg::expert_type(L0.lay, 1), td = gg::expert_type(L0.lay, 2);
+        if (tg != tu) return false;
+        const bool mx_gu = (tg == gg::kTypeMXFP4), mx_dn = (td == gg::kTypeMXFP4);
+        if (!mx_gu || !mx_dn) {
+            gg::IqCpu fm{};
+            std::string ferr;
+            const int qg = mx_gu ? td : tg, qd = mx_dn ? tg : td;
+            if (!gg::iq_cpu_fmt(qg, qd, g.dim, g.ff, fm, ferr)) return false;
+        }
         return true;
     }
     void init_cpu_prefill() {
         const bool on = cpu_prefill_enabled();
+        static const int grp_filter = [] {
+            const char* e = std::getenv("DS4_CPU_PREFILL_GROUPS");
+            return e != nullptr ? std::atoi(e) : 0;
+        }();
+        static const int cap_env = [] {
+            const char* e = std::getenv("DS4_CPU_PREFILL_CAP_ROWS");
+            return e != nullptr ? std::max(256, std::atoi(e)) : 0;
+        }();
         for (Group& G : groups) {
             G.max_spec_j = 0;
             G.min_link_gbs = 0.0;
@@ -8530,7 +8569,7 @@ struct Model::Impl {
             for (int di : G.mem) {
                 Dev& d = devs[(size_t) di];
                 const Chunk* cp = chunks[(size_t) di].get();
-                if (cp == nullptr || cp->flow || cp->stage != nullptr || cp->C < 256) {
+                if (cp == nullptr || cp->flow || (!pk.gguf && cp->stage != nullptr) || cp->C < 256) {
                     G.all_skip_ready = false;
                     continue;
                 }
@@ -8540,16 +8579,19 @@ struct Model::Impl {
                 if (lgbs > 0.1)
                     G.min_link_gbs = G.min_link_gbs == 0.0 ? lgbs : std::min(G.min_link_gbs, lgbs);
             }
-            // Require confirmed host-reducer transport with allocated block flags (nm > 2) and no peer chunk transport.
-            if (!on || G.hred == nullptr || G.arb.bflags == nullptr || G.peer_arb_on || !G.all_skip_ready ||
-                G.arb.nm <= 2 || G.arb.nm > 16 || min_C < 256)
-                continue;
+            const int nm = (int) G.mem.size();
+            if (!on || !G.all_skip_ready || nm < 1 || nm > 16 || min_C < 256) continue;
+            if (grp_filter == 1 && nm < 2) continue;
+            if (grp_filter == 2 && nm != 1) continue;
+            const bool hred_ok = (G.hred != nullptr && G.arb.bflags != nullptr && !G.peer_arb_on && nm > 2);
+            const bool direct_join = !hred_ok;
             auto cp = std::make_shared<Group::CpuPrefill>();
-            cp->nm = G.arb.nm;
+            cp->nm = nm;
+            cp->direct_join = direct_join;
             cp->C = min_C;
             cp->D = g.dim;
             cp->FF = g.ff;
-            cp->cap_rows = std::min(min_C, 2048);
+            cp->cap_rows = std::min(min_C, cap_env > 0 ? cap_env : (pk.gguf ? 3072 : 2048));
             bool ok = true;
             for (int m = 0; m < cp->nm; ++m) cp->dev_ids.push_back(devs[(size_t) G.mem[(size_t) m]].id);
             for (int sl = 0; sl < 2 && ok; ++sl) {
@@ -8563,19 +8605,29 @@ struct Model::Impl {
                     cudaSetDevice(cp->dev_ids[(size_t) m]);
                     ok = ok && cudaEventCreateWithFlags(&cp->x16_ev[sl][m], cudaEventDisableTiming) == cudaSuccess;
                 }
+                if (direct_join && ok) {
+                    ok = ok && cudaHostAlloc(&cp->acc_cpu_pin[sl], (size_t) cp->cap_rows * (size_t) cp->D * sizeof(float),
+                                             cudaHostAllocPortable) == cudaSuccess;
+                    ok = ok && cudaHostAlloc(&cp->touched_tok[sl], (size_t) cp->cap_rows * sizeof(int),
+                                             cudaHostAllocPortable) == cudaSuccess;
+                    cudaSetDevice(cp->dev_ids[0]);
+                    ok = ok && cudaEventCreateWithFlags(&cp->join_ev[sl], cudaEventDisableTiming) == cudaSuccess;
+                } else if (ok) {
+                    cp->acc_cpu[sl].assign((size_t) cp->cap_rows * (size_t) cp->D, 0.0f);
+                }
                 cp->row_map[sl].assign((size_t) cp->C, -1);
-                cp->acc_cpu[sl].assign((size_t) cp->cap_rows * (size_t) cp->D, 0.0f);
             }
             if (!ok) continue;
             cp->xhd.assign((size_t) cp->cap_rows * (size_t) cp->FF, 0.0f);
-            cp->xsd.assign((size_t) cp->cap_rows * (size_t) (cp->FF / 128), 0.0f);
+            if (!pk.gguf) cp->xsd.assign((size_t) cp->cap_rows * (size_t) (cp->FF / 128), 0.0f);
             cp->yd.assign((size_t) cp->cap_rows * (size_t) cp->D, 0.0f);
-            cp->hred = G.hred.get();
+            cp->hred = direct_join ? nullptr : G.hred.get();
             Group::CpuPrefill* raw = cp.get();
             cp->worker = std::thread([this, raw] { cpu_prefill_loop(*raw); });
-            std::fprintf(stderr, "ds4: hybrid CPU+GPU prefill enabled on TP%d group (CUDA%d..CUDA%d): %d CPU threads, "
+            std::fprintf(stderr, "ds4: hybrid CPU+GPU prefill enabled on TP%d group (CUDA%d..CUDA%d, %s, %s): %d CPU threads, "
                                  "%.1f GB/s link (DS4_PREFILL_CPU_EXPERTS=0 disables)\n",
-                         cp->nm, cp->dev_ids.front(), cp->dev_ids.back(), total_cpu_pool_threads(), G.min_link_gbs);
+                         cp->nm, cp->dev_ids.front(), cp->dev_ids.back(), pk.gguf ? "GGUF" : "EXL3",
+                         direct_join ? "direct-GPU join" : "HostReducer", total_cpu_pool_threads(), G.min_link_gbs);
             G.cpre = std::move(cp);
         }
     }
@@ -8617,10 +8669,12 @@ struct Model::Impl {
         cpu_skip.assign(nh, 0);
         if (exp_out != nullptr) exp_out->clear();
         if (G.cpre == nullptr || (size_t) j_min >= nh) return 0;
-        static const int max_rows = [] {
+        const bool is_gguf = (L0.lay.fmt == gg::kFmtMXFP4);
+        static const int max_rows_env = [] {
             const char* e = std::getenv("DS4_CPU_PREFILL_MAX_ROWS");
-            return e != nullptr ? std::max(1, std::atoi(e)) : 28;
+            return e != nullptr ? std::max(1, std::atoi(e)) : 0;
         }();
+        const int max_rows = max_rows_env > 0 ? max_rows_env : (is_gguf ? 32 : 28);
         static const double cpu_scale_env = [] {
             const char* e = std::getenv("DS4_CPU_PREFILL_SCALE");
             return e != nullptr && std::atof(e) > 0.0 ? std::atof(e) : 1.0;
@@ -8637,13 +8691,19 @@ struct Model::Impl {
             if (r > max_rows) continue;
             const int e = L0.host_list[j];
             bool ram_ok = true;
-            for (int X = 0; X < NH; ++X)
-                if (L0.hh[(size_t) e][(size_t) X] == nullptr) { ram_ok = false; break; }
+            if (is_gguf) {
+                ram_ok = !L0.ram.empty() && L0.ram[(size_t) e] >= 0;
+            } else {
+                for (int X = 0; X < NH; ++X)
+                    if (L0.hh[(size_t) e][(size_t) X] == nullptr) { ram_ok = false; break; }
+            }
             if (ram_ok) cands.emplace_back(r, (int) j);
         }
         if (cands.empty()) return 0;
         std::sort(cands.begin(), cands.end());   // ascending (rows, j): fewest rows first = max PCIe saved per CPU ms
-        const double unit_mb = (double) unit(member(L0, 0)) / 1e6;
+        size_t umax = 0;
+        for (int m = 0; m < L0.nm; ++m) umax = std::max(umax, unit(member(L0, m)));
+        const double unit_mb = (double) umax / 1e6;
         const double link_gbs = G.min_link_gbs > 0.5 ? G.min_link_gbs : 6.5;
         const double t_gpu_exp = unit_mb / link_gbs;
         const int vram_rows = b[(size_t) L0.pv_n];
@@ -8651,20 +8711,26 @@ struct Model::Impl {
         const int spec_rows = b[(size_t) spec_end] - vram_rows;
         const double t_gpu_base = 8.0 + 0.00040 * (double) (vram_rows + spec_rows) + 0.00035 * (double) T;
         double full_mb = 0.0;
-        for (int X = 0; X < NH; ++X) full_mb += (double) L0.hls[X].bytes / 1e6;
+        if (is_gguf) {
+            full_mb = (double) (mx_part_bytes(L0, 0) + mx_part_bytes(L0, 1) + mx_part_bytes(L0, 2)) / 1e6;
+        } else {
+            for (int X = 0; X < NH; ++X) full_mb += (double) L0.hls[X].bytes / 1e6;
+        }
         const int th = std::max(8, total_cpu_pool_threads());
-        const double tier_mult = kc::exl3_cpu_tier() >= 2 ? 1.0 : 1.6;
-        const double cpu_scale = (44.0 / (double) th) * tier_mult * cpu_scale_env;
         const double dim_scale = ((double) g.dim * (double) g.ff) / (5120.0 * 2048.0);
+        const double cpu_scale = is_gguf ? ((32.0 / (double) th) * cpu_scale_env)
+                                         : ((44.0 / (double) th) * (kc::exl3_cpu_tier() >= 2 ? 1.0 : 1.6) * cpu_scale_env);
         double cpu_ms = 0.0;
         int n_cpu = 0, sum_rows = 0;
         for (const auto& pr : cands) {
             const int r = pr.first, j = pr.second;
             if (sum_rows + r > cap_rows) continue;
-            const double te = (0.28 * (full_mb / 12.7) + 0.028 * (double) r * dim_scale) * cpu_scale;
+            const double te = is_gguf
+                ? ((0.22 * (full_mb / 14.0) + 0.037 * (double) r * dim_scale) * cpu_scale)
+                : ((0.28 * (full_mb / 12.7) + 0.028 * (double) r * dim_scale) * cpu_scale);
             const double gpu_stream_rem = (double) std::max(0, total_picked - (n_cpu + 1)) * t_gpu_exp;
             // Only offload while remaining PCIe streaming is still a meaningful share of GPU time, and CPU finishes before GPU.
-            if (gpu_stream_rem < 0.45 * t_gpu_base) break;
+            if (gpu_stream_rem < 0.35 * t_gpu_base) break;
             if (cpu_ms + te > t_gpu_base + gpu_stream_rem) break;
             cpu_ms += te;
             sum_rows += r;
@@ -8730,6 +8796,7 @@ struct Model::Impl {
         const int R = exp_off[(size_t) M];
         std::fill(rmap, rmap + T, -1);
         if (R == 0) {
+            cp.n_touched[sl] = 0;
             cp.sync.mark_job_ok(sl, job.seq);
             return;
         }
@@ -8737,7 +8804,9 @@ struct Model::Impl {
         std::vector<float> r_w((size_t) R);
         std::vector<int> exp_cur(exp_off.begin(), exp_off.begin() + M);
         std::vector<int> tok_cnt;
+        std::vector<int> tok_list;
         tok_cnt.reserve((size_t) R);
+        tok_list.reserve((size_t) R);
         int n_touched = 0;
         for (int t = 0; t < T; ++t) {
             const int base = t * kPicks;
@@ -8752,6 +8821,7 @@ struct Model::Impl {
                         if (rmap[t] < 0) {
                             rmap[t] = n_touched++;
                             tok_cnt.push_back(1);
+                            tok_list.push_back(t);
                         } else {
                             ++tok_cnt[(size_t) rmap[t]];
                         }
@@ -8759,6 +8829,9 @@ struct Model::Impl {
                 }
             }
         }
+        cp.n_touched[sl] = n_touched;
+        if (cp.direct_join && n_touched > 0)
+            std::memcpy(cp.touched_tok[sl], tok_list.data(), (size_t) n_touched * sizeof(int));
         // Build CSR per touched token for lock-free Phase C reduction.
         std::vector<int> tok_off((size_t) n_touched + 1, 0);
         for (int ti = 0; ti < n_touched; ++ti) tok_off[(size_t) ti + 1] = tok_off[(size_t) ti] + tok_cnt[(size_t) ti];
@@ -8771,6 +8844,157 @@ struct Model::Impl {
             tok_rows[(size_t) dst] = r;
             tok_ws[(size_t) dst] = r_w[(size_t) r];
         }
+        const uint16_t* x16_h = cp.x16_host[sl];
+        const float lim = g.lim;
+        float* xhd = cp.xhd.data();
+        float* yd = cp.yd.data();
+        float* acc_out = cp.direct_join ? cp.acc_cpu_pin[sl] : cp.acc_cpu[sl].data();
+
+        std::lock_guard<std::mutex> pool_lk(cpu_prefill_mu);
+        if (L0.lay.fmt == gg::kFmtMXFP4) {
+            const int tg = gg::expert_type(L0.lay, 0), td = gg::expert_type(L0.lay, 2);
+            const bool mx_gu = (tg == gg::kTypeMXFP4), mx_dn = (td == gg::kTypeMXFP4);
+            const size_t gr = mx_row_b(L0, 0), dr = mx_row_b(L0, 2);
+            gg::IqCpu fm{};
+            if (!mx_gu || !mx_dn) {
+                std::string ferr;
+                const int qg = mx_gu ? td : tg, qd = mx_dn ? tg : td;
+                if (!gg::iq_cpu_fmt(qg, qd, D, FF, fm, ferr)) {
+                    cp.sync.mark_job_failed(sl, job.seq);
+                    return;
+                }
+            }
+            const size_t xq_stride = ((mx_gu ? gg::mx_act_bytes(D) : fm.act_bytes) + 63u) & ~size_t(63u);
+            const size_t hq_stride = ((mx_dn ? gg::mx_act_bytes(FF) : fm.h_bytes) + 63u) & ~size_t(63u);
+            if (cp.gg_xq.size() < (size_t) n_touched * xq_stride) cp.gg_xq.resize((size_t) n_touched * xq_stride);
+            if (cp.gg_hq.size() < (size_t) R * hq_stride) cp.gg_hq.resize((size_t) R * hq_stride);
+            uint8_t* xq_base = cp.gg_xq.data();
+            uint8_t* hq_base = cp.gg_hq.data();
+            // Step 0: Convert & quantize each touched token x16 ONCE across all sockets/threads.
+            const int nx_jobs = (n_touched + NH - 1) / NH;
+            std::function<void(int)> fX[4];
+            for (int X = 0; X < NH; ++X) {
+                fX[X] = [&, X](int j) {
+                    const int ti = j * NH + X;
+                    if (ti >= n_touched) return;
+                    const int tok = tok_list[(size_t) ti];
+                    thread_local std::vector<float> xtmp;
+                    if ((int) xtmp.size() < D) xtmp.resize((size_t) D);
+                    host_f16_to_f32(x16_h + (size_t) tok * (size_t) D, xtmp.data(), D);
+                    uint8_t* dst = xq_base + (size_t) ti * xq_stride;
+                    if (mx_gu) gg::mx_quant(xtmp.data(), D, dst);
+                    else gg::iq_cpu_quant(fm.gu_act, xtmp.data(), D, dst);
+                };
+            }
+            run_nodes(nx_jobs, fX, -1);
+            // Phase A: Gate + Up + SwiGLU, 100% NUMA-local.
+            const int FFh = FF / NH;
+            const int nb_g32 = FFh / 32;
+            const int sub_g = M < 24 ? 4 : (M < 64 ? 2 : 1);
+            std::function<void(int)> fGA[4];
+            for (int X = 0; X < NH; ++X) {
+                fGA[X] = [&, X](int job_id) {
+                    const int ei = job_id / sub_g, su = job_id % sub_g;
+                    const int r0 = exp_off[(size_t) ei], nr = exp_off[(size_t) ei + 1] - r0;
+                    if (nr <= 0) return;
+                    const int r0_loc = (nb_g32 * su / sub_g) * 32;
+                    const int r1_loc = (nb_g32 * (su + 1) / sub_g) * 32;
+                    const int band = r1_loc - r0_loc;
+                    if (band <= 0) return;
+                    const int e = job.exp_ids[(size_t) ei];
+                    const uint8_t* wg = mx_part_ptr(L0, e, 0, X);
+                    const uint8_t* wu = mx_part_ptr(L0, e, 1, X);
+                    constexpr int kB = 16;
+                    const void* ap[kB];
+                    float* hp[kB];
+                    thread_local std::vector<float> tg_buf, tu_buf;
+                    if (mx_gu && (int) tg_buf.size() < kB * band) {
+                        tg_buf.resize((size_t) kB * (size_t) band);
+                        tu_buf.resize((size_t) kB * (size_t) band);
+                    }
+                    float* gp[kB];
+                    float* up[kB];
+                    for (int off = 0; off < nr; off += kB) {
+                        const int cn = std::min(kB, nr - off);
+                        for (int i = 0; i < cn; ++i) {
+                            const int row = r0 + off + i;
+                            const int ti = rmap[r_tok[(size_t) row]];
+                            ap[i] = xq_base + (size_t) ti * xq_stride;
+                            hp[i] = xhd + (size_t) row * (size_t) FF + (size_t) X * (size_t) FFh;
+                            if (mx_gu) {
+                                gp[i] = tg_buf.data() + (size_t) i * (size_t) band;
+                                up[i] = tu_buf.data() + (size_t) i * (size_t) band;
+                            }
+                        }
+                        if (mx_gu) {
+                            gg::mx_rows(wg, gr, D, r0_loc, r1_loc, ap, cn, gp);
+                            gg::mx_rows(wu, gr, D, r0_loc, r1_loc, ap, cn, up);
+                            for (int i = 0; i < cn; ++i) {
+                                float* hb = hp[i] + r0_loc;
+                                for (int r = 0; r < band; ++r) {
+                                    float gv = gp[i][r], uv = up[i][r];
+                                    if (lim > 0.0f) {
+                                        gv = std::min(gv, lim);
+                                        uv = std::min(std::max(uv, -lim), lim);
+                                    }
+                                    hb[r] = gv / (1.0f + std::exp(-gv)) * uv;
+                                }
+                            }
+                        } else {
+                            gg::iq_cpu_gate_up(fm, wg, wu, ap, cn, hp, r0_loc, r1_loc, lim);
+                        }
+                    }
+                };
+            }
+            run_nodes(M * sub_g, fGA, -1);
+            // Quantize full h rows across all threads (avoids splitting 8-block MXFP4 quant groups across threads/sockets).
+            {
+                const int nh_jobs = (R + NH - 1) / NH;
+                std::function<void(int)> fHQ[4];
+                for (int X = 0; X < NH; ++X) {
+                    fHQ[X] = [&, X](int j) {
+                        const int row = j * NH + X;
+                        if (row >= R) return;
+                        const float* h_src = xhd + (size_t) row * (size_t) FF;
+                        uint8_t* h_dst = hq_base + (size_t) row * hq_stride;
+                        if (mx_dn) gg::mx_quant(h_src, FF, h_dst);
+                        else gg::iq_cpu_quant(fm.d_act, h_src, FF, h_dst);
+                    };
+                }
+                run_nodes(nh_jobs, fHQ, -1);
+            }
+            // Phase B: Down projection, 100% NUMA-local per socket X.
+            const int nb_d32 = Eh / 32;
+            const int sub_d = M < 24 ? 4 : (M < 64 ? 2 : 1);
+            std::function<void(int)> fGB[4];
+            for (int X = 0; X < NH; ++X) {
+                fGB[X] = [&, X](int job_id) {
+                    const int ei = job_id / sub_d, su = job_id % sub_d;
+                    const int r0 = exp_off[(size_t) ei], nr = exp_off[(size_t) ei + 1] - r0;
+                    if (nr <= 0) return;
+                    const int r0_loc = (nb_d32 * su / sub_d) * 32;
+                    const int r1_loc = (nb_d32 * (su + 1) / sub_d) * 32;
+                    if (r1_loc <= r0_loc) return;
+                    const int e = job.exp_ids[(size_t) ei];
+                    const uint8_t* wd = mx_part_ptr(L0, e, 2, X);
+                    constexpr int kB = 16;
+                    const void* hp[kB];
+                    float* yp[kB];
+                    for (int off = 0; off < nr; off += kB) {
+                        const int cn = std::min(kB, nr - off);
+                        for (int i = 0; i < cn; ++i) {
+                            const int row = r0 + off + i;
+                            hp[i] = hq_base + (size_t) row * hq_stride;
+                            yp[i] = yd + (size_t) row * (size_t) D + (size_t) X * (size_t) Eh +
+                                    (mx_dn ? (size_t) r0_loc : size_t(0));
+                        }
+                        if (mx_dn) gg::mx_rows(wd, dr, FF, r0_loc, r1_loc, hp, cn, yp);
+                        else gg::iq_cpu_down(fm, wd, hp, cn, yp, r0_loc, r1_loc);
+                    }
+                };
+            }
+            run_nodes(M * sub_d, fGB, -1);
+        } else {
         int ff_off[4] = {}, ff_n[4] = {};
         for (int X = 0; X < NH; ++X) split128(FF, NH, X, ff_off[X], ff_n[X]);
         auto part = [&](int e, int X, int r) {
@@ -8793,15 +9017,8 @@ struct Model::Impl {
                 return reinterpret_cast<float*>(p);
             }
         };
-        const uint16_t* x16_h = cp.x16_host[sl];
-        const float lim = g.lim;
         const size_t wc_n = kc::exl3_cpu_gemm_scratch();
-        float* xhd = cp.xhd.data();
         float* xsd = cp.xsd.data();
-        float* yd = cp.yd.data();
-        float* acc_out = cp.acc_cpu[sl].data();
-
-        std::lock_guard<std::mutex> pool_lk(cpu_prefill_mu);
         // Phase A: Gate + Up + SwiGLU + Down prepare_block (100% NUMA-local per socket X).
         const int sub_g = M < 32 ? 2 : 1;
         std::function<void(int)> fA[4];
@@ -8932,6 +9149,7 @@ struct Model::Impl {
             };
         }
         run_nodes(M * sub_d, fB, -1);
+        }
 
         // Phase C: Lock-free weighted token accumulation into acc_cpu[sl][0..n_touched-1][D].
         std::function<void(int)> fC[4];
@@ -27816,6 +28034,8 @@ struct Model::Impl {
         cpcfg.layer_exl3_ok = !L0.host_list.empty() && !L0.packed_host && L0.n_cls <= 1 && L0.lay.fmt == 0 &&
                               L0.hls[0].bytes != 0 && L0.k_exp <= kPicks && kc::exl3_cpu_k2_ok(L0.lay.k2[0]) &&
                               kc::exl3_cpu_k2_ok(L0.lay.k2[1]) && kc::exl3_cpu_k2_ok(L0.lay.k2[2]);
+        cpcfg.layer_gguf_ok = gguf_cpu_prefill_layer_ok(L0);
+        cpcfg.direct_gpu_join = (grp.cpre != nullptr && grp.cpre->direct_join);
         cpcfg.cpu_env = cpu_prefill_env;
         cpcfg.moe_slab_mode = moe_slab_mode;
         cpcfg.min_uncached = cpu_min_uncached;
@@ -28136,6 +28356,10 @@ struct Model::Impl {
                 return false;
             }
             if (mi == 0) {
+                if (cp.direct_join && cp.join_ev_valid[xsl]) {
+                    CK(cudaEventSynchronize(cp.join_ev[xsl]));
+                    cp.join_ev_valid[xsl] = false;
+                }
                 cpu_slot_guard.cp = &cp;
                 cpu_slot_guard.hred = grp.hred.get();
                 cpu_slot_guard.sl = xsl;
@@ -28609,10 +28833,44 @@ struct Model::Impl {
             if (!yc_trigger_restore(di, L0.il, err)) return false;
         }
         if (xsum) moe_x_finish(c.acc, c.acc64, (size_t) T * D, s);
+        if (cpu_ok && n_cpu > 0 && mi == 0 && grp.cpre->direct_join) {
+            Group::CpuPrefill& cp = *grp.cpre;
+            int spins = 0;
+            while (cp.sync.ready_seq[xsl].load(std::memory_order_acquire) < lseq) {
+                if (cp.sync.slot_failed(xsl, lseq) || chunk_sig.is_aborted()) {
+                    err = "CPU prefill worker aborted";
+                    return false;
+                }
+                if (++spins > 2000) std::this_thread::sleep_for(std::chrono::microseconds(20));
+                else cpu_relax();
+            }
+            if (cp.sync.slot_failed(xsl, lseq)) {
+                err = "CPU prefill worker failed";
+                return false;
+            }
+            const int nt = cp.n_touched[xsl];
+            if (nt > 0) {
+                const size_t sg_floats = (size_t) c.C * (size_t) c.FF;
+                const int batch_rows = std::max(1, (int) (sg_floats / (size_t) D));
+                int* d_tok = reinterpret_cast<int*>(c.su);
+                CK(cudaMemcpyAsync(d_tok, cp.touched_tok[xsl], (size_t) nt * sizeof(int),
+                                   cudaMemcpyHostToDevice, s));
+                for (int off = 0; off < nt; off += batch_rows) {
+                    const int cn = std::min(batch_rows, nt - off);
+                    CK(cudaMemcpyAsync(c.sg, cp.acc_cpu_pin[xsl] + (size_t) off * (size_t) D,
+                                       (size_t) cn * (size_t) D * sizeof(float),
+                                       cudaMemcpyHostToDevice, s));
+                    add_sparse_rows(c.acc, c.sg, d_tok + off, cn, D, s);
+                }
+                CK(cudaEventRecord(cp.join_ev[xsl], s));
+                cp.join_ev_valid[xsl] = true;
+            }
+            cpu_slot_guard.complete_once();
+        }
         if (nm > 1) {
             CpuAdd ca;
             const CpuAdd* cap = nullptr;
-            if (cpu_ok && n_cpu > 0 && mi == 0) {
+            if (cpu_ok && n_cpu > 0 && mi == 0 && !grp.cpre->direct_join) {
                 Group::CpuPrefill& cp = *grp.cpre;
                 ca.acc = cp.acc_cpu[xsl].data();
                 ca.row_map = cp.row_map[xsl].data();

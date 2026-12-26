@@ -835,5 +835,7 @@ struct ArHcFused {
 void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, int mi, unsigned seq, void* scratch,
                     cudaStream_t s, const ArAux& aux, const ArHcFused* hc = nullptr, bool* hc_done = nullptr,
                     cudaStream_t d2h_src_s = nullptr, int ev_slot = 0, bool input_is_f16 = false);
+/// Sparse-row FP32 accumulation for direct-GPU hybrid CPU+GPU prefill join: acc[tok_idx[r]][0..D) += src[r][0..D).
+void add_sparse_rows(float* acc, const float* src, const int* tok_idx, int n_rows, int D, cudaStream_t s);
 
 }  // namespace maya::ds4
