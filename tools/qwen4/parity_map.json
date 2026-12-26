@@ -323,6 +323,14 @@
    "status": "n/a: maya-nemochonk's own on-demand vision tower and host picture cache"
   },
   {
+   "id": "nc-think-off",
+   "feature": "NemoChonk Nano's opt-in thinking-off prefill for Mistral 5 Nano (MAYA_NC_THINK_OFF)",
+   "covers": [
+    "setting:MAYA_NC_THINK_OFF"
+   ],
+   "status": "n/a: server-side opt-in for Mistral 5 Nano's chat template (which has no off level); maya-qwen4moe's template has native enable_thinking=false"
+  },
+  {
    "id": "nc-ssd-prefill",
    "feature": "NemoChonk Nano SSD-tier prefill acceleration (MAYA_NC_SSD_THREADS, MAYA_NC_SSD_HOST_MOE, MAYA_NC_SSD_PREFETCH)",
    "covers": [
