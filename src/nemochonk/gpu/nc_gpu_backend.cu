@@ -20699,6 +20699,106 @@ __global__ void tp_online_local_kernel(const float * __restrict__ part_max, cons
 }
 
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+// ---- MAYA_NC_MTP_HEAD_ROWS: the head of a batched draft depth for all of its chains in one read of the matrix.
+// A batched draft step ran gemv_bf16_output_fused_cuda_kernel once a chain, each a read of this GPU's whole head (or
+// draft list). This kernel takes the T (2..8) hidden rows x[t * x_stride ..] at once: gemm_bf16_mma_rows_kernel's
+// tensor-core product, 32 matrix rows a pass of a block, and for each hidden row the running (maximum, its row,
+// sum of exp(v - maximum)) the fused kernel keeps, without writing the logits. Block b leaves row t's summary in
+// part_*[t * part_stride + b]; tp_online_local_rows_kernel makes each row's summary of this GPU from them.
+// The products are summed in another order than the one-row kernel's, so a logit differs in its last bits.
+// Grid: at most part_stride blocks (a block takes rows b * 32, (b + grid) * 32, ...), 256 threads.
+__global__ __launch_bounds__(256) void gemv_bf16_output_online_rows_kernel(
+    const uint16_t * __restrict__ W, const float * __restrict__ x, int x_stride, int n_out, int n_in, int T,
+    float * __restrict__ part_max, int32_t * __restrict__ part_id, nc_sumexp_t * __restrict__ part_sum,
+    int part_stride) {
+    __shared__ float   red[8 * 32 * 8];
+    __shared__ float   s_v[256], s_s[256];
+    __shared__ int32_t s_i[256];
+    const int tid = (int) threadIdx.x;
+    const int r   = tid >> 3, col = tid & 7;   // the thread's matrix row of a pass and its hidden row
+    float   bv = -3.402823466e+38f, bs = 0.0f;
+    int32_t bi = 0x7fffffff;
+    for (int row0 = (int) blockIdx.x * 32; row0 < n_out; row0 += (int) gridDim.x * 32) {
+        nc_bf16_mma_rows<2>(W, x, x_stride, n_out, n_in, T, row0, red);
+        __syncthreads();
+        if (row0 + r < n_out && col < T) {
+            float v = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) { v += red[((size_t) w * 32u + (size_t) r) * 8u + col]; }
+            const int32_t idx = row0 + r;
+            if (isfinite(v)) {
+                if (bi == 0x7fffffff) { bv = v; bi = idx; bs = 1.0f; }
+                else if (v > bv) { bs = bs * __expf(bv - v) + 1.0f; bv = v; bi = idx; }
+                else { if (v == bv && idx < bi) { bi = idx; } bs += __expf(v - bv); }
+            }
+        }
+        __syncthreads();   // red is written again
+    }
+    s_v[tid] = bv; s_i[tid] = bi; s_s[tid] = bs;
+    __syncthreads();
+    if (tid < 8 && tid < T) {
+        float   fv = -3.402823466e+38f, fs = 0.0f;
+        int32_t fi = 0x7fffffff;
+        for (int q = 0; q < 32; ++q) {
+            const float   rv = s_v[q * 8 + tid];
+            const int32_t ri = s_i[q * 8 + tid];
+            const float   rs = s_s[q * 8 + tid];
+            if (ri == 0x7fffffff) { continue; }
+            if (fi == 0x7fffffff) { fv = rv; fi = ri; fs = rs; }
+            else if (rv > fv) { fs = fs * __expf(fv - rv) + rs; fv = rv; fi = ri; }
+            else { if (rv == fv && ri < fi) { fi = ri; } fs += rs * __expf(rv - fv); }
+        }
+        const size_t at = (size_t) tid * (size_t) part_stride + blockIdx.x;
+        part_max[at] = fv;
+        part_id[at]  = fi;
+        part_sum[at] = (nc_sumexp_t) fs;
+    }
+}
+
+// MAYA_NC_MTP_HEAD_ROWS: tp_online_local_kernel for the n_rows rows of gemv_bf16_output_online_rows_kernel in one
+// launch (a thread a row; 32 threads): row t's summary of this GPU to out_*[t], then the flag.
+__global__ void tp_online_local_rows_kernel(const float * __restrict__ part_max, const int32_t * __restrict__ part_id,
+                                            const nc_sumexp_t * __restrict__ part_sum, int part_stride, int n_parts,
+                                            int n_rows, int id_offset, volatile float * __restrict__ out_val,
+                                            volatile int32_t * __restrict__ out_id,
+                                            volatile nc_sumexp_t * __restrict__ out_sum,
+                                            volatile uint32_t * __restrict__ flag, const uint32_t * __restrict__ d_seq,
+                                            uint32_t seq_off, const int32_t * __restrict__ id_map) {
+    const int t = (int) threadIdx.x;
+    if (blockIdx.x == 0u && t < n_rows) {
+        float       bv = -3.402823466e+38f;
+        int32_t     bi = 0x7fffffff;
+        nc_sumexp_t bs = (nc_sumexp_t) 0;
+        for (int p = 0; p < n_parts; ++p) {
+            const size_t      at = (size_t) t * (size_t) part_stride + (size_t) p;
+            const float       rv = part_max[at];
+            const int32_t     ri = part_id[at];
+            const nc_sumexp_t rs = part_sum[at];
+            if (ri != 0x7fffffff) {
+                if (bi == 0x7fffffff) { bv = rv; bi = ri; bs = rs; }
+                else if (rv > bv) { bs = bs * exp((double) (bv - rv)) + rs; bv = rv; bi = ri; }
+                else { if (rv == bv && ri < bi) { bi = ri; } bs += rs * exp((double) (rv - bv)); }
+            }
+        }
+        out_val[t] = bv;
+        out_id[t]  = (bi == 0x7fffffff) ? 0x7fffffff : (id_map != nullptr ? id_map[bi] : (bi + id_offset));
+        out_sum[t] = bs;
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (blockIdx.x == 0u && t == 0 && flag && d_seq) { nc_sys_store_u32(flag, (*d_seq) + seq_off); }
+}
+
+// MAYA_NC_MTP_HEAD_ROWS: n rows of E floats, row j from src + rows.r[j] * E, to dst + j * E
+struct NcRows8 { int32_t r[8]; };
+__global__ void nc_gather_rows_kernel(const float * __restrict__ src, float * __restrict__ dst, int E, NcRows8 rows) {
+    const float * s = src + (size_t) rows.r[blockIdx.y] * (size_t) E;
+    float *       d = dst + (size_t) blockIdx.y * (size_t) E;
+    for (int i = (int) (blockIdx.x * blockDim.x + threadIdx.x); i < E; i += (int) (gridDim.x * blockDim.x)) { d[i] = s[i]; }
+}
+#endif
+
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
 // The draft head (MAYA_NC_MTP_DRAFT_VOCAB, tensor parallel): one row of this GPU's own shard of the head copied into
 // a row of its draft head, and that row's token id set. On the GPU's stream, so a draft step launched before it reads
 // the old row with the old token and one launched after it the new row with the new token: a real token either way.
@@ -29774,6 +29874,7 @@ class cuda_backend final : public backend {
         idx_trim(s, 0, false);   // every index block back to its pool (the owner is picked again on next use)
         s.mtp_pend_toks.clear();
         s.mtp_pend_from_pos0 = false;
+        s.mtp_skip_toks.clear();
         if (tp_) {
             for (int di = 0; di < (int) s.last_h_tp.size(); ++di) {
                 if (s.last_h_tp[(size_t) di]) {
@@ -29803,6 +29904,9 @@ class cuda_backend final : public backend {
         }
         if (a.kv_mode != (kv_auto_ ? 1 : kv_mode_)) {
             throw error("seq_copy_prefix: the source's K/V switched type");
+        }
+        if (mtp_ && tp_ && !a.mtp_skip_toks.empty() && !a.mtp_kv_tp.empty() && a.mtp_kv_tp[0].n < len - 1) {
+            mtp_unskip(*seqs_[(size_t) src], false);   // MTP lazy: the source's waiting rows are part of the prefix
         }
         if (mtp_) {
             const int64_t mn = len - 1;
@@ -29913,6 +30017,7 @@ class cuda_backend final : public backend {
             const int64_t mn = std::max<int64_t>(0, L - 1);
             b.mtp_pend_toks.clear();
             b.mtp_pend_from_pos0 = false;
+            b.mtp_skip_toks.clear();
             if (tp_) {
                 if (mtp_own_ && a.own != b.own) {   // MTP index on the owner only
                     const SeqGpu::KvSt & ia = idx_kv_of(a, -1, tp_, tp_n_, mtp_own_);
@@ -30468,6 +30573,7 @@ class cuda_backend final : public backend {
         SeqGpu & st = *seqs_[(size_t) seq];
         if (st.len <= 0) { throw error("draft: sequence is empty"); }
         idx_ensure(st, st.len + (int64_t) n_max + 1);   // the MTP index rows the drafts write
+        if (tp_) { mtp_unskip(st, /*to_pend=*/true); }   // MTP lazy: the rows waiting, before the head is read
         if (last < 0 || (uint32_t) last >= info_.n_vocab) {
             throw error("draft: token " + std::to_string(last) + " is outside the vocabulary");
         }
@@ -30518,6 +30624,12 @@ class cuda_backend final : public backend {
                         run_mtp_batch_tp(st, &tok, 1, /*h_src_mode=*/1, /*want_h_out=*/true,
                                          /*want_logits=*/true, /*want_top=*/true, &best, &p_top,
                                          /*embd=*/nullptr, /*want_full_logits=*/false);
+                    }
+                    // MAYA_NC_DRAFT_TRACE=1: every draft the head gives (to compare two runs' MTP state)
+                    static const bool draft_trace = (env_flag("MAYA_NC_DRAFT_TRACE") == 1);
+                    if (draft_trace) {
+                        std::fprintf(stderr, "nemochonk: draft trace seq %d len %lld i %d: %d %.4f\n", (int) seq,
+                                     (long long) st.len, (int) i, (int) best, (double) p_top);
                     }
                     if (best < 0 || p_top < p_min) { break; }
                     out.push_back(best);
@@ -30684,6 +30796,7 @@ class cuda_backend final : public backend {
         for (Ch & x : ch) {
             SeqGpu & st = *x.st;
             idx_ensure(st, st.len + (int64_t) x.c->n_max + 1);
+            mtp_unskip(st, /*to_pend=*/true);   // MTP lazy
             if (!st.mtp_pend_toks.empty() && !st.mtp_pend_from_pos0 &&
                 (int) st.mtp_pend_toks.size() + 1 <= kVerifyWindow) {
                 x.k = (int) st.mtp_pend_toks.size();
@@ -30838,6 +30951,40 @@ class cuda_backend final : public backend {
                     const int32_t * id_map = dh_use ? dhead_[(size_t) di].map : nullptr;
                     const int      parts  = std::min(256, std::max(1, (nv_loc + 255) / 256));
                     cudaSetDevice(dv.runtime);
+                    // MAYA_NC_MTP_HEAD_ROWS=1: the depth's chains in one read of the head (the one-row kernel reads
+                    // it once a chain). The hidden rows must lie one after the other: at depth 0 a chain's catch-up
+                    // rows lie between them, so they are gathered first. The gathered rows and the kernel's
+                    // per-block summaries lie in the logits buffer, which this path does not use.
+                    static const bool head_rows_env = (env_flag("MAYA_NC_MTP_HEAD_ROWS") == 1);
+                    const size_t hr_x_fl = (size_t) 8 * (size_t) E_, hr_need_fl = hr_x_fl + 4u * 2048u;
+                    if (head_rows_env && !want_full_logits && tf32_ok_ && !w.integrated && n_slot >= 2 && n_slot <= 8 &&
+                        out_m.type == T_BF16 && (E_ & 15) == 0 && w.logits != nullptr &&
+                        hr_need_fl <= (size_t) kVerifyWindow * (size_t) dv.sh.v_n) {
+                        NcRows8 rows{};
+                        bool    in_order = true;
+                        for (int j = 0; j < n_slot; ++j) {
+                            rows.r[j] = ch[(size_t) slot_of[(size_t) j]].row;
+                            in_order  = in_order && rows.r[j] == rows.r[0] + j;
+                        }
+                        const float * hx = w.hidden + (size_t) rows.r[0] * (size_t) E_;
+                        if (!in_order) {
+                            nc_gather_rows_kernel<<<dim3(4u, (unsigned) n_slot), 256, 0, dv.stream>>>(
+                                w.hidden, w.logits, (int) E_, rows);
+                            hx = w.logits;
+                        }
+                        float *       hr_pm = w.logits + hr_x_fl;
+                        int32_t *     hr_pi = reinterpret_cast<int32_t *>(hr_pm + 2048);
+                        nc_sumexp_t * hr_ps = reinterpret_cast<nc_sumexp_t *>(hr_pm + 4096);
+                        const int     hr_g  = std::min(256, std::max(1, (nv_loc + 31) / 32));
+                        gemv_bf16_output_online_rows_kernel<<<hr_g, 256, 0, dv.stream>>>(
+                            reinterpret_cast<const uint16_t *>(out_m.d), hx, (int) E_, nv_loc, (int) E_, n_slot,
+                            hr_pm, hr_pi, hr_ps, 256);
+                        tp_online_local_rows_kernel<<<1, 32, 0, dv.stream>>>(
+                            hr_pm, hr_pi, hr_ps, 256, hr_g, n_slot, (int) dv.sh.v0, dv.d_tp_v, dv.d_tp_id, dv.d_tp_sum,
+                            dv.d_ar_f, w.d_seq, sync_off, id_map);
+                        NCCK(cudaGetLastError());
+                        continue;
+                    }
                     for (int j = 0; j < n_slot; ++j) {
                         float *    h    = w.hidden + (size_t) ch[(size_t) slot_of[(size_t) j]].row * (size_t) E_;
                         const bool last = j + 1 == n_slot;
@@ -31023,6 +31170,7 @@ class cuda_backend final : public backend {
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
             dh_rows = !dhead_.empty() && dh_nuc_;
 #endif
+            if (first) { mtp_unskip(st, /*to_pend=*/true); }   // MTP lazy: the rows waiting, before the head is read
             if (first && !st.mtp_pend_toks.empty() && !st.mtp_pend_from_pos0 &&
                 (int) st.mtp_pend_toks.size() + 1 <= kVerifyWindow) {
                 const int k = (int) st.mtp_pend_toks.size();
@@ -31178,6 +31326,11 @@ class cuda_backend final : public backend {
         std::vector<float *> last_h_tp, prev_h_tp, draft_h_tp;
         std::vector<int32_t> mtp_pend_toks;
         bool                 mtp_pend_from_pos0 = false;
+        // MTP lazy (MAYA_NC_MTP_LAZY): the inputs of MTP rows not made yet - per GPU the hidden rows, and their tokens.
+        // Row i of them is MTP row (len - 1 - n + i); the MTP K/V holds the rows before it.
+        std::vector<float *> mtp_skip_h_tp;
+        std::vector<int32_t> mtp_skip_toks;
+        bool                 mtp_skip_bad = false;   // no VRAM for the rows: this sequence catches up at once
         bool    vw_active = false;
         int64_t vw_len0 = 0;
         int64_t vw_n = 0;
@@ -32727,7 +32880,7 @@ class cuda_backend final : public backend {
     // index rows stored at pos0 .. pos0 + n, the gdp convolution and recurrence stepped n times with their per-row
     // state saved in the engine-wide vw_gdp_ rows at the group's first row (SeqGpu::vw_row0), the hidden rows kept
     // in the sequence's own verify_hidden rows.
-    struct BatchGrp { SeqGpu * st = nullptr; int r0 = 0; int64_t pos0 = 0; int n = 1; bool vw = false; };
+    struct BatchGrp { SeqGpu * st = nullptr; int r0 = 0; int64_t pos0 = 0; int n = 1; bool vw = false; bool lazy = false; };
     // batched MTP chain (draft_batch): the pass's row groups are on the MTP head's K/V, not on a trunk layer's
     bool bgrp_mtp_ = false;
     // ... its picks, on GPU 0: kBmDepth depths of kVerifyWindow rows (token ids, probabilities), made on first use
@@ -33184,6 +33337,7 @@ class cuda_backend final : public backend {
             grp[i].r0 = (int) r;
             grp[i].n  = 1 + nm;
             grp[i].vw = nm > 0;
+            grp[i].lazy = nm == 0 && grp[i].st->len > 0 && mtp_lazy_ready(*grp[i].st);   // MTP lazy
             grp[i].st->vw_active = false;
             toks[r++] = v[i]->token;
             for (int q = 0; q < nm; ++q) { toks[r++] = v[i]->more[q]; }
@@ -33253,6 +33407,8 @@ class cuda_backend final : public backend {
                     st.mtp_pend_toks.assign(toks.begin() + grp[j].r0, toks.begin() + grp[j].r0 + grp[j].n);
                     st.mtp_pend_from_pos0 = false;
                 }
+            } else if (grp[j].lazy) {
+                // MTP lazy: the row's inputs were kept before the pass
             } else if (mtp_ && grp[j].pos0 != 0 && v[j]->mtp_later) {
                 // a plain row of a sequence that drafts: its catch-up waits too (one pending token, as a window
                 // cut back to its first row leaves), so the next draft's pass makes it
@@ -33307,11 +33463,14 @@ class cuda_backend final : public backend {
         const int R = (int) toks.size();   // rows: one per sequence, or more for a sequence with a verify window
         for (BatchGrp & g : grp) {   // per-sequence work run_tokens_batch_tp does before its pass
             SeqGpu & st = *g.st;
-            if (mtp_) { flush_mtp_tp(st); }
+            int n_wait = 0;   // MTP lazy: rows waiting before this step's (the MTP K/V is that many rows short)
+            if (mtp_ && g.lazy && kv_auto_ && st.kv_mode == 1 && st.len + g.n > kv_switch_) { g.lazy = false; }
+            if (mtp_ && g.lazy) { n_wait = mtp_lazy_keep(st, toks[(size_t) g.r0]); }
+            else if (mtp_) { flush_mtp_tp(st); }
             maybe_switch_kv_auto(st, g.n);
             g.pos0 = st.len;
             if (mtp_) {
-                const int64_t mn = std::max<int64_t>(0, g.pos0 - 1);
+                const int64_t mn = std::max<int64_t>(0, g.pos0 - 1 - (int64_t) n_wait);
                 for (int di = 0; di < tp_n_; ++di) {
                     cudaSetDevice(devs_[(size_t) di].runtime);
                     truncate_kv_st(st.mtp_kv_tp[(size_t) di], mn, st.kv_mode, devs_[(size_t) di].stream);
@@ -34935,7 +35094,10 @@ class cuda_backend final : public backend {
                 if (di < (int) s.last_h_tp.size() && s.last_h_tp[(size_t) di]) { cudaFree(s.last_h_tp[(size_t) di]); }
                 if (di < (int) s.prev_h_tp.size() && s.prev_h_tp[(size_t) di]) { cudaFree(s.prev_h_tp[(size_t) di]); }
                 if (di < (int) s.draft_h_tp.size() && s.draft_h_tp[(size_t) di]) { cudaFree(s.draft_h_tp[(size_t) di]); }
+                if (di < (int) s.mtp_skip_h_tp.size() && s.mtp_skip_h_tp[(size_t) di]) { cudaFree(s.mtp_skip_h_tp[(size_t) di]); }
             }
+            s.mtp_skip_h_tp.clear();
+            s.mtp_skip_toks.clear();
             s.mtp_kv_tp.clear();
             s.last_h_tp.clear();
             s.prev_h_tp.clear();
@@ -35269,6 +35431,7 @@ class cuda_backend final : public backend {
         }
         st.mtp_pend_toks.clear();
         st.mtp_pend_from_pos0 = false;
+        st.mtp_skip_toks.clear();
         st.vw_active = false;
         st.len = saved_len;
         for (auto & kv : st.kv) {
@@ -35656,6 +35819,7 @@ class cuda_backend final : public backend {
         st.kv_mode = saved_kv_mode;
         st.mtp_pend_toks.clear();
         st.mtp_pend_from_pos0 = false;
+        st.mtp_skip_toks.clear();
         st.vw_active = false;
     }
 
@@ -46700,7 +46864,154 @@ class cuda_backend final : public backend {
         return sync_off;
     }
 
+    // MTP lazy (MAYA_NC_MTP_LAZY=1 or a row count, default off). The MTP head's K/V row for an input is made from
+    // the hidden state before that input and the input's token (the "catch-up"), and only the head's own drafts
+    // read those rows. A batched decode step made each plain row's catch-up right after the step, one small pass
+    // per conversation, whether or not anyone drafts. With MTP lazy the step keeps the row's inputs instead (the
+    // hidden row, per GPU, and the token) and the rows are made later in one pass: when a draft, a restore point,
+    // a copy, a state write or a windowed step needs the head's rows (all through flush_mtp_tp or the draft
+    // entries), or when mtp_lazy_rows_ of them are waiting. The rows made are the same rows from the same inputs
+    // in the same order; only the pass that makes them holds several rows at once, as a prompt's does (with
+    // MAYA_NC_MTP_LAZY=8 at most a verify window's rows, which run the decode kernels and graphs: slower).
+    int  mtp_lazy_rows_ = -1;       // 0: off; else the rows a sequence may have waiting
+    bool mtp_lazy_said_ = false;
+    uint64_t mtp_lazy_kept_ = 0, mtp_lazy_passes_ = 0;
+    int mtp_lazy_rows() {
+        if (mtp_lazy_rows_ < 0) {
+            mtp_lazy_rows_ = 0;
+            if (const char * e = std::getenv("MAYA_NC_MTP_LAZY"); e && *e) {
+                const int v = std::atoi(e);
+                if (v == 1) { mtp_lazy_rows_ = 64; }
+                else if (v >= 8) { mtp_lazy_rows_ = std::min(v, 1024); }
+                mtp_lazy_rows_ = std::min(mtp_lazy_rows_, (int) batch_max_);
+            }
+        }
+        return mtp_lazy_rows_;
+    }
+    // may this sequence's plain row wait? (its buffers are made on first use; none while streams are busy)
+    bool mtp_lazy_ready(SeqGpu & st) {
+        const int cap = mtp_lazy_rows();
+        if (cap <= 0 || !tp_ || !mtp_ || st.mtp_skip_bad || st.last_h_tp.empty()) { return false; }
+        if (st.mtp_skip_h_tp.empty()) {
+            std::vector<float *> bufs((size_t) tp_n_, nullptr);
+            bool ok = true;
+            for (int di = 0; di < tp_n_ && ok; ++di) {
+                cudaSetDevice(devs_[(size_t) di].runtime);
+                if (cudaMalloc(&bufs[(size_t) di], (size_t) cap * (size_t) E_ * sizeof(float)) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    bufs[(size_t) di] = nullptr;
+                    ok = false;
+                }
+            }
+            if (!ok) {
+                for (int di = 0; di < tp_n_; ++di) {
+                    if (bufs[(size_t) di]) { cudaSetDevice(devs_[(size_t) di].runtime); cudaFree(bufs[(size_t) di]); }
+                }
+                st.mtp_skip_bad = true;
+                std::fprintf(stderr, "nemochonk: MTP lazy: no VRAM for a conversation's %d waiting rows, it catches up at once\n", cap);
+                return false;
+            }
+            st.mtp_skip_h_tp = std::move(bufs);
+            st.mtp_skip_toks.clear();
+            if (!mtp_lazy_said_) {
+                mtp_lazy_said_ = true;
+                std::fprintf(stderr, "nemochonk: MTP lazy on: a batched step's plain rows leave the MTP head's catch-up for later, "
+                             "up to %d rows a conversation in one pass (MAYA_NC_MTP_LAZY)\n", cap);
+            }
+        }
+        return true;
+    }
+    // make the waiting MTP rows now. to_pend: a few of them may instead become the pending tokens the next draft's
+    // first pass makes together with its draft (the form a verify window leaves), which saves that pass.
+    void mtp_unskip(SeqGpu & st, bool to_pend) {
+        if (!tp_ || !mtp_ || st.mtp_skip_toks.empty()) { return; }
+        const int n = (int) st.mtp_skip_toks.size();
+        const int k = (int) st.mtp_pend_toks.size();
+        if (to_pend && k == 0 && n + 1 <= kVerifyWindow) {
+            for (int di = 0; di < tp_n_; ++di) {
+                DevCtx & d = devs_[(size_t) di];
+                cudaSetDevice(d.runtime);
+                NCCK(cudaMemcpyAsync(st.prev_h_tp[(size_t) di], st.mtp_skip_h_tp[(size_t) di], (size_t) E_ * sizeof(float),
+                                     cudaMemcpyDeviceToDevice, d.stream));
+                if (n > 1) {
+                    NCCK(cudaMemcpyAsync(verify_hidden(st, di), st.mtp_skip_h_tp[(size_t) di] + E_,
+                                         (size_t) (n - 1) * E_ * sizeof(float), cudaMemcpyDeviceToDevice, d.stream));
+                }
+            }
+            st.mtp_pend_toks = st.mtp_skip_toks;
+            st.mtp_pend_from_pos0 = false;
+            st.mtp_skip_toks.clear();
+            return;
+        }
+        // the rows before the waiting ones are in the MTP K/V; pending tokens (none in practice) come after them
+        const int64_t kv_n0 = std::max<int64_t>(0, st.len - 1 - (int64_t) n - (int64_t) k);
+        for (int di = 0; di < tp_n_; ++di) {
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            truncate_kv_st(st.mtp_kv_tp[(size_t) di], kv_n0, st.kv_mode, devs_[(size_t) di].stream);
+        }
+        const std::vector<int32_t> toks(std::move(st.mtp_skip_toks));
+        st.mtp_skip_toks.clear();
+        for (int off = 0; off < n; ) {
+            const int c = std::min(n - off, std::max(1, mtp_lazy_rows()));
+            for (int di = 0; di < tp_n_; ++di) {
+                DevCtx & d = devs_[(size_t) di];
+                cudaSetDevice(d.runtime);
+                NCCK(cudaMemcpyAsync(d.ws.streams, st.mtp_skip_h_tp[(size_t) di] + (size_t) off * E_,
+                                     (size_t) c * E_ * sizeof(float), cudaMemcpyDeviceToDevice, d.stream));
+            }
+            run_mtp_batch_tp(st, toks.data() + off, c, /*h_src_mode=*/0, false, false, false);
+            ++mtp_lazy_passes_;
+            off += c;
+        }
+        if (k > 0) {   // keep the convention of pending tokens: the K/V count is ahead of them
+            for (int di = 0; di < tp_n_; ++di) {
+                cudaSetDevice(devs_[(size_t) di].runtime);
+                truncate_kv_st(st.mtp_kv_tp[(size_t) di], std::max<int64_t>(0, st.len - 1), st.kv_mode, devs_[(size_t) di].stream);
+            }
+        }
+    }
+    // a lazy row's step, before its pass (last_h is still the hidden state before the row): pending tokens join the
+    // waiting rows, a full buffer is made first, then the row's own inputs are kept. Returns the waiting rows
+    // before this one (the MTP K/V holds len - 1 - that many).
+    int mtp_lazy_keep(SeqGpu & st, int32_t tok) {
+        const int cap = mtp_lazy_rows();
+        if (!st.mtp_pend_toks.empty()) {
+            const int k = (int) st.mtp_pend_toks.size();
+            if (st.mtp_pend_from_pos0 || !st.mtp_skip_toks.empty() || k + 1 > cap) {
+                flush_mtp_tp(st);
+            } else {
+                const int64_t kv_n0 = std::max<int64_t>(0, st.len - (int64_t) k - 1);
+                for (int di = 0; di < tp_n_; ++di) {
+                    DevCtx & d = devs_[(size_t) di];
+                    cudaSetDevice(d.runtime);
+                    truncate_kv_st(st.mtp_kv_tp[(size_t) di], kv_n0, st.kv_mode, d.stream);
+                    NCCK(cudaMemcpyAsync(st.mtp_skip_h_tp[(size_t) di], st.prev_h_tp[(size_t) di], (size_t) E_ * sizeof(float),
+                                         cudaMemcpyDeviceToDevice, d.stream));
+                    if (k > 1) {
+                        NCCK(cudaMemcpyAsync(st.mtp_skip_h_tp[(size_t) di] + E_, verify_hidden(st, di),
+                                             (size_t) (k - 1) * E_ * sizeof(float), cudaMemcpyDeviceToDevice, d.stream));
+                    }
+                }
+                st.mtp_skip_toks = st.mtp_pend_toks;
+                st.mtp_pend_toks.clear();
+                st.mtp_pend_from_pos0 = false;
+            }
+        }
+        if ((int) st.mtp_skip_toks.size() + 1 > cap) { mtp_unskip(st, false); }
+        const int n0 = (int) st.mtp_skip_toks.size();
+        for (int di = 0; di < tp_n_; ++di) {
+            DevCtx & d = devs_[(size_t) di];
+            cudaSetDevice(d.runtime);
+            NCCK(cudaMemcpyAsync(st.mtp_skip_h_tp[(size_t) di] + (size_t) n0 * E_, st.last_h_tp[(size_t) di],
+                                 (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, d.stream));
+        }
+        st.mtp_skip_toks.push_back(tok);
+        ++mtp_lazy_kept_;
+        return n0;
+    }
+
     void flush_mtp_tp(SeqGpu & st) {
+        if (tp_ && mtp_ && !st.mtp_skip_toks.empty()) { mtp_unskip(st, false); }   // MTP lazy: the waiting rows first
         if (!tp_ || !mtp_ || st.mtp_pend_toks.empty()) { return; }
         const int k = (int) st.mtp_pend_toks.size();
         const int64_t kv_n0 = std::max<int64_t>(0, st.len - (int64_t) k - 1);
