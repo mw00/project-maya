@@ -314,8 +314,17 @@ void cand_blocks(const float* score, long long stride, int T, const Rows& r, int
 struct AttnScratch {
     uint16_t* rows = nullptr;   // [max_t * cap][512] BF16
     int max_t = 0, cap = 0;     // queries, rows a query (at least the sel_stride)
+    // (MAYA_DS4_ATTN_SPLIT) the split-KV path's part scratch, allocated at load when the switch is on (else
+    // all null and the few-queries path stays the incumbent unpack + BF16 kernel one):
+    float* split_part = nullptr;   // [max_t][heads][split_nsplit][512] the chunks' partial outputs
+    float* split_ml = nullptr;     // [max_t][heads][split_nsplit][2] the chunks' {max, sum}
+    int split_nsplit = 0;          // the chunk cap: the phase-1 grid's second dim (the live count can be fewer)
 };
 constexpr int kAttnScratchT = 7;   // (the staged kernel wins from 8 queries: V100, Sun)
+// the split-KV attention's chunking: a phase-1 block covers kAttnSplitRows rows; the part scratch covers a
+// query up to kAttnSplitMaxRows rows (the window ring's 128 + the pack's index_topk 512 fit well under)
+constexpr int kAttnSplitRows = 32;
+constexpr int kAttnSplitMaxRows = 2048;
 // heads_per_block kAttnWmma (a prompt chunk's queries): on RDNA 3/4 (gfx11/gfx12), 16 heads a block on matrix cores - the
 // products in BF16 (the query and the probabilities as a high and a low part: within rounding of the FP32 kernels,
 // not their bits); on Ampere and newer (sm_80+) the same on the tensor cores (mma.sync, BF16; DS4_ATTN_MMA=0 for
