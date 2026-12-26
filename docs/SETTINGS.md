@@ -3613,6 +3613,25 @@ Measured on 3x RTX 3090 (PCIe, P2P), `--tp 3`, Mistral 5 Nano MXFP4, 1M-token co
 `MAYA_NC_KV_STAGE=1` (pieces). At 768K context: 3,246 tok/s at 98K tokens, 2,206 tok/s at 352K tokens. Decode is the
 same (92-94 tok/s at 337K tokens). Greedy (temperature 0) output matched word for word with staging off.
 
+## NemoChonk Nano: dense IQ / K-quant matrices as BF16 (`MAYA_NC_DENSE_IQ_BF16`, CUDA, opt-in)
+
+A GGUF whose dense (non-expert) matrices are IQ / K-quant runs them on the packed dp4a path for every prompt token.
+That makes prompt reading several times slower than with a file that stores them as BF16, and under tensor parallel
+the packed dense slices misread prompts above ~2K tokens. With this setting each such matrix is dequantized once at
+load to BF16 and served by the BF16 kernels, in layer split and under tensor parallel.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `MAYA_NC_DENSE_IQ_BF16` | `0` | `1`: turn every dense 2-D IQ / K-quant matrix (width a multiple of 256, at most 2^28 elements) into BF16 at load and use that. CUDA only. Costs `n_in * n_out * 2` bytes of VRAM a matrix, which the planner counts; where the packed copy was allocated for that matrix alone it is freed. In layer split more experts may go to RAM; under tensor parallel less context fits. Opt-in because the dequantized weights go through BF16 rounding and answers can differ in the last bits. |
+
+Measured on 2x RTX 3090, Mistral 5 Nano GSQ-RCO IQ3_XXS, 24 prompts of 1.9K-7.3K tokens each hiding one code,
+temperature 0:
+
+- `--tp 2`, 131K context, off: 8 / 24 found, prompt reading 561 tok/s. On, 65K context: 24 / 24, 2,819 tok/s. On, 98K:
+  24 / 24, 718 tok/s (the TP graph does not fit and decode runs eager). On, 131K: the KV allocation runs out of VRAM.
+- `--layer-split 22,18`, 262K context: off 23 / 24 and 495 tok/s, on 24 / 24 and 2,278 tok/s; experts in RAM
+  1,656 -> 2,952 of 14,336.
+
 ## NemoChonk Nano: the TP index on GPU 0 only (`MAYA_NC_TP_IDX0`, CUDA, opt-in)
 
 Under tensor parallel (`--tp N`) every GPU keeps a full copy of the sparse indexer's key cache, 2 GiB per GPU at

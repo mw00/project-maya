@@ -352,6 +352,14 @@
    "status": "n/a: maya-nemochonk's own prompt path for its sparse attention (a CUDA-only opt-in); maya-qwen4moe has its own KV streaming (kv-streaming)"
   },
   {
+   "id": "nc-dense-iq-bf16",
+   "feature": "NemoChonk Nano's dense IQ / K-quant matrices dequantized once at load to BF16 (MAYA_NC_DENSE_IQ_BF16)",
+   "covers": [
+    "setting:MAYA_NC_DENSE_IQ_BF16"
+   ],
+   "status": "n/a: maya-nemochonk's own dense GEMM path (a CUDA-only opt-in); maya-qwen4moe has its own dense kernels"
+  },
+  {
    "id": "nc-tp-idx0",
    "feature": "NemoChonk Nano's TP sparse index on GPU 0 only, selections broadcast over P2P (MAYA_NC_TP_IDX0)",
    "covers": [
