@@ -2153,7 +2153,15 @@ struct Model::Impl {
     // rule exact); DS4_DSPARK_MAX=n: at most n drafts a round; DS4_DSPARK_DUMP=file: the drafter's inputs and outputs
     // (tools/ds4/dspark_ref.py checks them against DeepSeek's checkpoint)
     bool sample_drafts = std::getenv("DS4_DSPARK_SAMPLE") != nullptr && std::atoi(std::getenv("DS4_DSPARK_SAMPLE")) != 0;
-    float q_temp_scale = std::getenv("DS4_DSPARK_QTEMP") ? (float) std::atof(std::getenv("DS4_DSPARK_QTEMP")) : 1.0f;
+    // DS4_DSPARK_QTEMP=f / MAYA_DS4_DSPARK_QTEMP=f / MAYA_DS4_DRAFT_TSCALE=f (alias): sampled drafts at
+    // f x the request's temperature; greedy (T=0) unchanged; default 1.0.
+    float q_temp_scale = [] {
+        const char* e = std::getenv("MAYA_DS4_DRAFT_TSCALE");
+        if (e == nullptr) e = std::getenv("DS4_DRAFT_TSCALE");
+        if (e == nullptr) e = std::getenv("MAYA_DS4_DSPARK_QTEMP");
+        if (e == nullptr) e = std::getenv("DS4_DSPARK_QTEMP");
+        return e != nullptr ? (float) std::atof(e) : 1.0f;
+    }();
     int max_drafts = std::getenv("DS4_DSPARK_MAX") ? std::atoi(std::getenv("DS4_DSPARK_MAX")) : 0;
     // DS4_DSPARK_LAZY=0: the drafter's head, markov steps and confidences on every row of its block (else only the
     // rows the round's cut can still keep - the same drafts and confidences, bit for bit)
