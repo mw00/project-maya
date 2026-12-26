@@ -4767,21 +4767,18 @@ struct Q8fProj6 {
     int              relu2;
 };
 
-__device__ __forceinline__ uint2 nc_q8f_ld_u2(const void * p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint2 r;
-    asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(p));
-    return r;
-#else
-    return __ldg(reinterpret_cast<const uint2 *>(p));
-#endif
-}
 __device__ __forceinline__ float nc_q8f_f(uint32_t w, int sh) { return (float) ((int32_t) (w << (24 - sh)) >> 24); }
 __device__ __forceinline__ float nc_q8f_scale(uint16_t h) { return __half2float(__ushort_as_half(h)); }
 __device__ __forceinline__ float nc_q8f_relu2(float s) {
     const float tv = 16.0f * tanhf(s / 16.0f);
     const float rv = fmaxf(tv, 0.0f);
     return rv * rv;
+}
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ uint2 nc_q8f_ld_u2(const void * p) {
+    uint2 r;
+    asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(p));
+    return r;
 }
 // two int8 (the bytes at bit sh and sh + 8 of w) as two BF16 in one register: an int8 has 7 bits, so the low 16
 // bits of its FP32 form are zero and the upper half is its exact BF16 form
@@ -4790,6 +4787,7 @@ __device__ __forceinline__ uint32_t nc_q8f_pair_bf16(uint32_t w, int sh) {
     const float f1 = (float) ((int32_t) (w << (16 - sh)) >> 24);
     return (__float_as_uint(f0) >> 16) | __float_as_uint(f1);
 }
+#endif
 
 // plain FP32 sums (1 and 2 rows, and wherever the tensor-core reader cannot run): a warp holds RW weight
 // rows, a lane 16 columns (half a block) of each. A block's sum is multiplied by its scale once. Every matrix but
