@@ -59,7 +59,8 @@ MIN_SPAN = 96           # ... and the copies together cover this many tokens at 
 REPS_SHORT_THINK = 5    # in the thinking: more copies (a model re-drafting its plan is not looping)
 REPS_LONG_THINK = 4
 MIN_SPAN_THINK = 192
-HOLD_MAX = 64           # the most the stream holds back (~1-3 s): a copied block streams on; past this tail, a
+HOLD_MIN_RUN = 4        # shortest repeating run before the stream holds back: 1..3 token overlaps stream immediately
+HOLD_MAX = 12           # the most the stream holds back (~150-300 ms): a copied block streams on; past this tail, a
                         # loop's repeats are already on screen and only the ones not sent yet are dropped
 THINK_PENALTIES = 2     # loops in the thinking broken by the penalty before the guard closes the thinking
 STOP_AFTER = 4          # loops in all after which the answer ends (in the answer; the thinking is closed first)
@@ -276,9 +277,11 @@ class LoopGuard:
 
     @property
     def hold(self) -> int:
-        """The tail held back now: what could still be a loop's repeats, never more than HOLD_MAX tokens (a whole
-        copied block held until it ends was a long silence, then a burst)."""
-        return min(self.det.hold, HOLD_MAX)
+        """The tail held back now: what could still be a loop's repeats, starting at HOLD_MIN_RUN (so routine 1 to 3
+        token overlaps stream immediately) and never more than HOLD_MAX tokens (a whole copied block held until it ends
+        was a long silence, then a burst)."""
+        h = self.det.hold
+        return 0 if h < HOLD_MIN_RUN else min(h, HOLD_MAX)
 
     def push(self, t: int, written: int | None = None) -> Action | None:
         if self.in_think and t == self.think_end:

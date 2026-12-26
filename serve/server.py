@@ -7311,21 +7311,21 @@ def carry_embeddings(local, path, chunks):
     yield from chunks
 
 
-def watch_client(handler, cancel: threading.Event, every: float = 0.5) -> None:
+def watch_client(handler, cancel: threading.Event, every: float = 0.5):
     """A request's client watched on its own thread (#314): an API request writes nothing while it waits in the queue,
     and a non-streamed one nothing until its answer is done, so a client that timed out or went away was only noticed
     at its first write - queued requests nobody waited for any more piled up for hours, and each then ran its whole
     answer.  A connection the client closed (or reset) reads as end-of-file: `cancel` is set, the request leaves the
     queue (or its engine work stops).  Data the client sent meanwhile (its next request on a kept-alive connection) is
-    not an end.  The watch ends with the request's cancel, the connection, or the next request on that connection
-    (one watch a connection)."""
+    not an end.  The watch ends with the returned stop callback, the request's cancel, the connection, or the next
+    request on that connection (one watch a connection)."""
     import select
     import socket
-    conn, token = handler.connection, object()
+    conn, token, done = handler.connection, object(), threading.Event()
     handler._client_watch = token
 
     def watch():
-        while not cancel.wait(every) and getattr(handler, "_client_watch", None) is token:
+        while not done.wait(every) and not cancel.is_set() and getattr(handler, "_client_watch", None) is token:
             try:
                 ready, _, _ = select.select([conn], [], [], 0)
                 if ready and conn.recv(1, socket.MSG_PEEK) == b"":
@@ -7337,6 +7337,7 @@ def watch_client(handler, cancel: threading.Event, every: float = 0.5) -> None:
             except (OSError, ValueError):               # (closed by this server: the request is done)
                 return
     threading.Thread(target=watch, name="client-watch", daemon=True).start()
+    return done.set
 
 
 class StreamJob:
@@ -7703,9 +7704,17 @@ def parse_cors_origins(value) -> list[str]:
 
 def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
+        protocol_version = "HTTP/1.1"
         answer_started = False                              # a malformed request's 400 only replaces an answer not begun
+        _chunked = False                                    # current streaming response uses Transfer-Encoding: chunked
         timeout = request_timeout()
+
+        def handle_one_request(self):
+            self.answer_started = False
+            self._chunked = False
+            self._last_ping = 0.0
+            self._client_watch = None
+            super().handle_one_request()
 
         def log_message(self, fmt, *args):
             pass
@@ -7921,16 +7930,59 @@ def make_handler(svc: Service):
             self._ndjson_start()
             try:
                 for ev in model_pull.ndjson_events(pull, 1.0):
-                    self.wfile.write((json.dumps(ev) + "\n").encode())
-                    self.wfile.flush()
+                    self._stream_write((json.dumps(ev) + "\n").encode())
+                self._stream_end()
             except OSError:
-                pass                                         # (the download goes on without the client)
+                self.close_connection = True                 # (the download goes on without the client)
+
+        def _stream_start(self, content_type: str):
+            # token frames are small and flushed as they come; Nagle would otherwise hold one
+            # for the peer's delayed ACK (~40 ms) on its way to the client.
+            try:
+                import socket
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            hdrs = getattr(self, "headers", None)
+            conn_hdr = (hdrs.get("Connection") if hdrs else "") or ""
+            want_close = "close" in [t.strip().lower() for t in conn_hdr.split(",")]
+            chunked = getattr(self, "request_version", "HTTP/1.0") == "HTTP/1.1" and not want_close
+            self._chunked = chunked
+            self._last_ping = 0.0
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
+            if chunked:
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Connection", "keep-alive")
+            else:
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            self.end_headers()
+
+        def _stream_write(self, data: bytes):
+            if not data:
+                return
+            if self._chunked:
+                self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+            else:
+                self.wfile.write(data)
+            self.wfile.flush()
+
+        def _stream_end(self):
+            if self._chunked:
+                self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+
+        def _stream_keepalive(self):
+            now = time.monotonic()
+            if now - getattr(self, "_last_ping", 0.0) >= queue_ping_seconds():
+                self._last_ping = now
+                self._stream_write(b": keep-alive\n\n")
 
         def _ndjson_start(self):
-            self.send_response(200)
-            self.send_header("Content-Type", "application/x-ndjson")
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
+            self._stream_start("application/x-ndjson")
             self.answer_started = True
 
         def _mapi_target(self, name) -> bool:
@@ -8017,12 +8069,12 @@ def make_handler(svc: Service):
                     "_think_max": kw.get("_think_max"),         # (GLM-5.3: Max's long budget, Service.asked_max)
                     "_think_after": kw.get("_think_after")}      # (Inkling 2: what may follow a closed thinking)
             cancel = threading.Event()
-            watch_client(self, cancel)
+            stop_watch = watch_client(self, cancel)
             chunks = openai_chunks(svc, oreq, ids, thinking, tools, max_new, cancel)
             tr = model_api.Translator(name, kind)
 
             def line(ev):
-                self.wfile.write((json.dumps(ev, ensure_ascii=False) + "\n").encode())
+                self._stream_write((json.dumps(ev, ensure_ascii=False) + "\n").encode())
             try:
                 if not oreq.get("stream"):
                     pieces = [ev for c in with_partial(chunks, openai_texts) for ev in tr.feed(c)]
@@ -8044,16 +8096,20 @@ def make_handler(svc: Service):
                     for c in chunks:
                         for ev in tr.feed(c):
                             line(ev)
-                            self.wfile.flush()
                     for ev in tr.finish_calls() + [tr.done()]:
                         line(ev)
-                    self.wfile.flush()
+                    self._stream_end()
             except OSError:
                 cancel.set()
                 chunks.close()
+                self.close_connection = True
             except EngineFault as e:                             # (#827: not streamed - a 422 with what it wrote)
                 if self.answer_started:
-                    line({"error": died_text(e)})
+                    try:
+                        line({"error": died_text(e)})
+                        self._stream_end()
+                    except OSError:
+                        self.close_connection = True
                 else:
                     self._json(ENGINE_ERROR_STATUS, {"error": died_text(e), "error_type": "engine_error",
                                                      "partial_text": e.partial_text,
@@ -8061,10 +8117,15 @@ def make_handler(svc: Service):
                                                         if e.partial_reasoning else {})})
             except EngineDied as e:
                 if self.answer_started:
-                    line({"error": died_text(e)})
+                    try:
+                        line({"error": died_text(e)})
+                        self._stream_end()
+                    except OSError:
+                        self.close_connection = True
                 else:
                     self._json(503, {"error": died_text(e)})
             finally:
+                stop_watch()
                 if ka == 0:                                      # keep_alive 0: out of memory as soon as it is idle
                     threading.Thread(target=svc.unload, daemon=True).start()
 
@@ -8076,21 +8137,16 @@ def make_handler(svc: Service):
                 return
             if not self._authorized():
                 return
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "close")
-            self.end_headers()
+            self._sse()
             try:
                 while True:
                     alive = not hasattr(svc.engine, "alive") or svc.engine.alive()
                     value = "loaded" if alive else ("unloaded" if svc.unloaded else "loading")
                     payload = {"object": "list", "data": [{"id": svc.model, "status": {"value": value}}]}
-                    self.wfile.write(("data: " + json.dumps(payload) + "\n\n").encode())
-                    self.wfile.flush()
+                    self._stream_write(("data: " + json.dumps(payload) + "\n\n").encode())
                     time.sleep(5)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                self.close_connection = True
 
         def _cors_allow(self):
             """The Access-Control-Allow-Origin value for this request, or None: only /v1/* paths and only an origin the
@@ -8173,24 +8229,30 @@ def make_handler(svc: Service):
             try:
                 for item in events:
                     if item is None:
-                        self.wfile.write(b": keep-alive\n\n")
+                        self._stream_keepalive()
                     else:
                         name, payload = item
                         after = payload["sequence_number"]
-                        self.wfile.write(f"event: {name}\n".encode() + b"data: " +
-                                         json.dumps(payload, ensure_ascii=False).encode() + b"\n\n")
-                    self.wfile.flush()
+                        self._stream_write(f"event: {name}\n".encode() + b"data: " +
+                                           json.dumps(payload, ensure_ascii=False).encode() + b"\n\n")
+                self._stream_end()
             except (JobError, KeyError) as exc:
                 payload = {"type": "error", "code": "event_history_unavailable", "param": None,
                            "message": str(exc), "sequence_number": after + 1}
                 try:
-                    self.wfile.write(b"event: error\ndata: " + json.dumps(payload).encode() + b"\n\n")
+                    self._stream_write(b"event: error\ndata: " + json.dumps(payload).encode() + b"\n\n")
+                    self._stream_end()
                 except OSError:
-                    pass
+                    self.close_connection = True
             except OSError:
-                pass
+                self.close_connection = True
             finally:
                 events.close()
+                if not self.close_connection:
+                    try:
+                        self.connection.settimeout(self.timeout)
+                    except OSError:
+                        pass
 
         def _response_resource(self, delete=False):
             if not self._authorized():
@@ -8847,17 +8909,7 @@ def make_handler(svc: Service):
                                            **({"text_only": svc.text_only()} if svc.text_only() else {})))
 
         def _sse(self):
-            # token frames are small and flushed as they come; Nagle would otherwise hold one
-            # for the peer's delayed ACK (~40 ms) on its way to the client.
-            try:
-                import socket
-                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except OSError:
-                pass
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
+            self._stream_start("text/event-stream")
 
         def _responses(self, req):
             owner = self._response_owner()
@@ -8895,7 +8947,7 @@ def make_handler(svc: Service):
                     return self._background_stream(owner, out["id"])
                 return self._json(200, out)
             cancel = threading.Event()
-            watch_client(self, cancel)
+            stop_watch = watch_client(self, cancel)
             events = self._response_work(req, sampling, history, validation, owner, cancel)
             try:
                 if not req.get("stream"):
@@ -8909,17 +8961,20 @@ def make_handler(svc: Service):
                 self._sse()
                 for item in itertools.chain([first], events):
                     if item is None:
-                        self.wfile.write(b": keep-alive\n\n")
+                        self._stream_keepalive()
                     else:
                         name, data = item
-                        self.wfile.write(f"event: {name}\n".encode() + b"data: " +
-                                         json.dumps(data, ensure_ascii=False).encode() + b"\n\n")
-                    self.wfile.flush()
+                        self._stream_write(f"event: {name}\n".encode() + b"data: " +
+                                           json.dumps(data, ensure_ascii=False).encode() + b"\n\n")
+                self._stream_end()
             except OSError:
                 cancel.set()
-                if not self.answer_started:
+                if self.answer_started:
+                    self.close_connection = True
+                else:
                     self._json(500, {"error": {"type": "server_error", "message": "could not prepare the response"}})
             finally:
+                stop_watch()
                 events.close()
 
         def _response_work(self, req, sampling, history, validation, owner, cancel, response_id=None, persist=True):
@@ -8987,14 +9042,17 @@ def make_handler(svc: Service):
             req = {**req, "_think_after": kw.get("_think_after")}      # (Inkling 2: what may follow a closed thinking)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             cancel = threading.Event()
-            if not (req.get("stream") and req.get("strata_resume") is True):   # (the web app's runs on, by design)
-                watch_client(self, cancel)
+            stop_watch = watch_client(self, cancel) if not (req.get("stream") and req.get("strata_resume") is True) else None
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run)
             if not req.get("stream"):
-                return self._json(200, openai_collect(with_partial(chunks, openai_texts),
-                                                      logprobs=logprobs_asked(req) is not None))
+                try:
+                    return self._json(200, openai_collect(with_partial(chunks, openai_texts),
+                                                          logprobs=logprobs_asked(req) is not None))
+                finally:
+                    if stop_watch:
+                        stop_watch()
             if req.get("strata_resume") is True:
                 # the web app: the answer runs on if the connection drops; the page reconnects to it by id
                 first = next(chunks)
@@ -9008,20 +9066,32 @@ def make_handler(svc: Service):
             try:
                 for c in chunks:
                     if c is None:
-                        self.wfile.write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
+                        self._stream_keepalive()             # an SSE comment: clients ignore it
                     else:
-                        self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
-                    self.wfile.flush()
-                self.wfile.write(b"data: [DONE]\n\n")
+                        self._stream_write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                self._stream_write(b"data: [DONE]\n\n")
+                self._stream_end()
             except OSError:
                 cancel.set()                                 # client went away: stop the engine
                 chunks.close()
+                self.close_connection = True
             except EngineDied as e:                          # mid-stream: say so, then end the stream properly
                 err = {"error": {"type": "server_error", "message": died_text(e)}}
-                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+                try:
+                    self._stream_write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+                    self._stream_end()
+                except OSError:
+                    self.close_connection = True
             except ValueError as e:                          # the engine's ERR after the stream started: the
                 err = {"error": {"type": "server_error", "message": str(e)}}   # headers are sent, so no 400 now
-                self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+                try:
+                    self._stream_write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+                    self._stream_end()
+                except OSError:
+                    self.close_connection = True
+            finally:
+                if stop_watch:
+                    stop_watch()
 
         def _stream_job(self, job: StreamJob, n: int):
             """A StreamJob's chunks from index n as SSE until it completes; a reader that goes away leaves it running."""
@@ -9030,16 +9100,16 @@ def make_handler(svc: Service):
                 while True:
                     items, done = job.wait(n, 10.0)
                     if not items and not done:
-                        self.wfile.write(b": keep-alive\n\n")
+                        self._stream_keepalive()
                     for c in items:
-                        self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                        self._stream_write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
                     n += len(items)
-                    self.wfile.flush()
                     if done and n >= len(job.items):
-                        self.wfile.write(b"data: [DONE]\n\n")
-                        self.wfile.flush()
+                        self._stream_write(b"data: [DONE]\n\n")
+                        self._stream_end()
                         return
             except OSError:
+                self.close_connection = True
                 return
             finally:
                 job.reader(False)
@@ -9089,29 +9159,43 @@ def make_handler(svc: Service):
             req = {**req, "_think_after": kw.get("_think_after")}      # (Inkling 2: what may follow a closed thinking)
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             cancel = threading.Event()
-            watch_client(self, cancel)
+            stop_watch = watch_client(self, cancel)
             events = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel)
             if not req.get("stream"):
-                return self._json(200, anthropic_collect(with_partial(events, anthropic_texts)))
+                try:
+                    return self._json(200, anthropic_collect(with_partial(events, anthropic_texts)))
+                finally:
+                    stop_watch()
             self._sse()
             try:
                 for item in events:
                     if item is None:
-                        self.wfile.write(b": keep-alive\n\n")
+                        self._stream_keepalive()
                     else:
                         name, e = item
-                        self.wfile.write(f"event: {name}\n".encode() + b"data: " +
-                                         json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
-                    self.wfile.flush()
+                        self._stream_write(f"event: {name}\n".encode() + b"data: " +
+                                           json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                self._stream_end()
             except OSError:
                 cancel.set()
                 events.close()
+                self.close_connection = True
             except EngineDied as e:                          # mid-stream: Anthropic's error event
                 err = {"type": "error", "error": {"type": "api_error", "message": died_text(e)}}
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                try:
+                    self._stream_write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                    self._stream_end()
+                except OSError:
+                    self.close_connection = True
             except ValueError as e:                          # the engine's ERR after the stream started
                 err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
-                self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                try:
+                    self._stream_write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+                    self._stream_end()
+                except OSError:
+                    self.close_connection = True
+            finally:
+                stop_watch()
 
     return Handler
 

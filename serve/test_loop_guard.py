@@ -576,7 +576,9 @@ class Server(unittest.TestCase):
         eng = LoopingEngine(Tok(), HEAD, BLOCK, escape=ESCAPE)
         svc = self.service(eng)
         _, content, _, seen = run(svc)
-        self.assertEqual(content.count(BLOCK), 1)                  # a dropped copy never reached the client
+        body = kept_block(self, content, after=ESCAPE)
+        self.assertLessEqual(len(body), 4 * len(BLOCK) - LG.HOLD_MAX)   # held tail repeats never reached the client
+        self.assertLess(content.count(BLOCK), 4)                        # loop cut before the 4th copy finished
         # what is not a repeat goes out as it comes: the head while the engine is still writing it
         n_head = len(svc.tok.encode(HEAD))
         early = [made for chars, made in seen if chars <= len(HEAD) - 4]
@@ -1920,6 +1922,79 @@ class BlockSampling(unittest.TestCase):
         smp = LG.block_sampling(LG.block_sampling(smp, 2), 3)
         self.assertAlmostEqual(smp["temperature"], 1.30, places=6)
         self.assertEqual(LG.block_sampling({"top_k": 5}, 1), {"top_k": 5})
+
+
+class SmoothHold(unittest.TestCase):
+    """Stream holdback refinement: routine 1..3 token overlaps never pause streaming (guard.hold == 0) and holdback
+    never exceeds HOLD_MAX (12), while LoopDetector detection, THINK_RECLOSE_HOLD, and partial-drop recovery stay
+    unchanged."""
+
+    def test_short_overlaps_never_hold_and_cap_enforced(self):
+        g = LG.LoopGuard()
+        # Write 20 distinct tokens, then overlap 1..3 tokens from earlier: det.hold tracks the run, guard.hold stays 0
+        prefix = list(range(100, 120))
+        for t in prefix:
+            self.assertIsNone(g.push(t))
+            self.assertEqual(g.hold, 0)
+        for k in range(1, LG.HOLD_MIN_RUN):
+            self.assertIsNone(g.push(prefix[k - 1]))
+            self.assertEqual(g.det.hold, k)
+            self.assertEqual(g.hold, 0)
+        # Once the run reaches HOLD_MIN_RUN, guard.hold kicks in and caps at HOLD_MAX
+        for k in range(LG.HOLD_MIN_RUN, 20):
+            self.assertIsNone(g.push(prefix[k - 1]))
+            self.assertEqual(g.det.hold, k)
+            self.assertEqual(g.hold, min(k, LG.HOLD_MAX))
+
+    def test_markdown_json_and_code_stream_without_long_holds(self):
+        w = Words()
+        for name in ("markdown table", "JSON array", "JSON objects", "similar code lines"):
+            with self.subTest(name=name):
+                g = LG.LoopGuard()
+                ids = w(LEGIT[name])
+                holds, raw_holds = [], []
+                for t in ids:
+                    self.assertIsNone(g.push(t))
+                    holds.append(g.hold)
+                    raw_holds.append(min(g.det.hold, 64))
+                self.assertLessEqual(max(holds), LG.HOLD_MAX)
+                # Routine short overlaps (1..HOLD_MIN_RUN-1) produce zero hold
+                self.assertEqual(sum(1 for h in holds if 0 < h < LG.HOLD_MIN_RUN), 0)
+                # Strictly lower total holdback than the old HOLD_MAX=64 / no-min-run behavior
+                self.assertLess(sum(holds), sum(raw_holds))
+
+    def test_detector_fires_at_identical_token_as_plain_detector(self):
+        block = list(range(500, 520))
+        seq = list(range(1, 30)) + block * 10
+        det = LG.LoopDetector()
+        g_ans = LG.LoopGuard()
+        det_at = next(i for i, t in enumerate(seq) if det.push(t) is not None)
+        g_at = next(i for i, t in enumerate(seq) if g_ans.push(t) is not None)
+        self.assertEqual(g_at, det_at)
+        det_t = LG.LoopDetector()
+        g_think = LG.LoopGuard(think_end=999, in_think=True)
+        det_t_at = next(i for i, t in enumerate(seq) if det_t.push(t, thinking=True) is not None)
+        g_t_at = next(i for i, t in enumerate(seq) if g_think.push(t) is not None)
+        self.assertEqual(g_t_at, det_t_at)
+
+    def test_partial_drop_and_think_reclose_with_smaller_hold(self):
+        # Genuine loop in thinking -> CLOSE_THINKING + answer with a second </think> (THINK_RECLOSE_HOLD #1392):
+        # guard.hold (12) < act.drop (87+), yet Service._sliced keeps sent intact, appends </think>, and does not leak it.
+        tok = DeepTok()
+        tag = "</think>"
+        think_end = tok.encode(tag, parse_special=True)[0]
+        eng = LoopingEngine(tok, "Thinking:\n", BLOCK,
+                            answer="more thinking" + tag + "\n\nFINAL ANSWER",
+                            think_end=think_end)
+        svc = Server().service(eng, tok=tok)
+        svc.template.deepseek = True
+        reasoning, content, done, _ = run(svc, thinking=True)
+        self.assertEqual(done["finish"], "stop")
+        self.assertEqual(svc.loop_guard_counts["thinking_closed"], 1)
+        self.assertNotIn(tag, reasoning)
+        self.assertNotIn(tag, content)
+        self.assertIn("more thinking", reasoning)
+        self.assertIn("FINAL ANSWER", content)
 
 
 if __name__ == "__main__":

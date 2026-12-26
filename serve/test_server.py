@@ -2771,8 +2771,8 @@ class RequestBodies(unittest.TestCase):
     def raw(self, headers: str, body: bytes = b"") -> tuple[int, dict]:
         """One POST written by hand (headers urllib would not send) -> (status, JSON answer)."""
         import socket
-        head = ("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n" + headers +
-                "\r\n").encode()
+        head = ("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                "Connection: close\r\n" + headers + "\r\n").encode()
         with socket.create_connection(("127.0.0.1", self.port), timeout=30) as s:
             s.sendall(head + body)
             data = b""
@@ -3651,12 +3651,28 @@ class QueuedKeepAlives(GoneClients):
         # the answer after a wait: unchanged
         s = self.send_to("/v1/chat/completions", {"model": "m", "max_tokens": 64, "stream": True, "messages": msg})
         self.assertTrue(self.wait(lambda: self.queued() == 1))
-        self.assertIn(b": keep-alive", self.read_for(s, 0.5))
+        first_part = self.read_for(s, 0.5)
+        self.assertIn(b": keep-alive", first_part)
         self.engine.release.set()
-        rest = self.read_for(s, 10, b"data: [DONE]")
+        rest = first_part + self.read_for(s, 10, b"\r\n0\r\n\r\n")
         s.close()
+        head, _, raw_body = rest.partition(b"\r\n\r\n")
+        self.assertIn(b"HTTP/1.1 200 OK", head)
+        self.assertIn(b"Transfer-Encoding: chunked", head)
+        self.assertIn(b"X-Accel-Buffering: no", head)
+        self.assertTrue(raw_body.endswith(b"0\r\n\r\n"), raw_body[-40:])
+        body = b""
+        pos = 0
+        while pos < len(raw_body):
+            nl = raw_body.index(b"\r\n", pos)
+            sz = int(raw_body[pos:nl], 16)
+            pos = nl + 2
+            if sz == 0:
+                break
+            body += raw_body[pos:pos + sz]
+            pos += sz + 2
         text = "".join(json.loads(line[6:])["choices"][0]["delta"].get("content") or ""
-                       for line in rest.decode().splitlines() if line.startswith("data: {"))
+                       for line in body.decode().splitlines() if line.startswith("data: {"))
         self.assertIn("hello", text)
         first.settimeout(10)
         self.assertIn(b"200 OK", first.recv(65536))
@@ -3967,23 +3983,25 @@ class NoDelayStreaming(unittest.TestCase):
         import socket
 
         from serve.server import make_handler
-        listener = socket.socket()
-        listener.bind(("127.0.0.1", 0))
-        listener.listen(1)
-        client = socket.create_connection(listener.getsockname())
-        conn, _ = listener.accept()
-        try:
-            handler_cls = make_handler(None)
-            handler = handler_cls.__new__(handler_cls)
-            handler.connection = conn
-            handler.send_response = lambda *a, **k: None
-            handler.send_header = lambda *a, **k: None
-            handler.end_headers = lambda *a, **k: None
-            self.assertEqual(conn.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY), 0)
-            handler._sse()
-            self.assertEqual(conn.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY), 1)
-        finally:
-            conn.close(), client.close(), listener.close()
+        for method in ("_sse", "_ndjson_start"):
+            with self.subTest(method=method):
+                listener = socket.socket()
+                listener.bind(("127.0.0.1", 0))
+                listener.listen(1)
+                client = socket.create_connection(listener.getsockname())
+                conn, _ = listener.accept()
+                try:
+                    handler_cls = make_handler(None)
+                    handler = handler_cls.__new__(handler_cls)
+                    handler.connection = conn
+                    handler.send_response = lambda *a, **k: None
+                    handler.send_header = lambda *a, **k: None
+                    handler.end_headers = lambda *a, **k: None
+                    self.assertEqual(conn.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY), 0)
+                    getattr(handler, method)()
+                    self.assertEqual(conn.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY), 1)
+                finally:
+                    conn.close(), client.close(), listener.close()
 
 
 class EngineEndTests(unittest.TestCase):
@@ -4340,6 +4358,190 @@ class GlmLateClose(unittest.TestCase):
         msg = openai_collect(chunks)["choices"][0]["message"]
         self.assertEqual(msg["content"], "answer")
         self.assertEqual(msg["reasoning_content"], "rlate work ")
+
+
+class Http11Streaming(unittest.TestCase):
+    """HTTP/1.1 chunked streaming, keep-alive connection reuse, HTTP/1.0 fallback, and PP ping throttling."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tok = ByteTokenizer()
+        cls.svc = Service(MockEngine(cls.tok, "</think>\n\nhello world", max_context=CTX), cls.tok,
+                          ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.svc.model_management = True
+        cls.httpd = serve(cls.svc, port=0)
+        cls.port = cls.httpd.server_address[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    @staticmethod
+    def _decode_chunked(raw_body: bytes) -> bytes:
+        out, pos = b"", 0
+        while pos < len(raw_body):
+            nl = raw_body.index(b"\r\n", pos)
+            sz = int(raw_body[pos:nl], 16)
+            pos = nl + 2
+            if sz == 0:
+                assert raw_body[pos:pos + 2] == b"\r\n", raw_body[pos:]
+                return out
+            out += raw_body[pos:pos + sz]
+            assert raw_body[pos + sz:pos + sz + 2] == b"\r\n"
+            pos += sz + 2
+        raise AssertionError("missing chunked 0-terminator")
+
+    def _raw_post(self, path: str, body: dict, version: str = "HTTP/1.1", extra_headers: str = ""):
+        import socket
+        payload = json.dumps(body).encode()
+        req = (f"POST {path} {version}\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+               f"Content-Length: {len(payload)}\r\n{extra_headers}\r\n").encode() + payload
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as s:
+            s.sendall(req)
+            s.settimeout(5)
+            data = b""
+            while True:
+                if version == "HTTP/1.1" and "Connection: close" not in extra_headers and b"\r\n0\r\n\r\n" in data:
+                    break
+                try:
+                    c = s.recv(65536)
+                except OSError:
+                    break
+                if not c:
+                    break
+                data += c
+        head, _, rest = data.partition(b"\r\n\r\n")
+        return head.decode("latin-1"), rest
+
+    def test_http11_chunked_headers_and_terminator(self):
+        cases = [
+            ("/v1/chat/completions", {"model": "m", "stream": True, "max_tokens": 64,
+                                      "messages": [{"role": "user", "content": "hi"}]}, b"data: [DONE]"),
+            ("/v1/messages", {"model": "m", "stream": True, "max_tokens": 64,
+                              "messages": [{"role": "user", "content": "hi"}]}, b"event: message_stop"),
+            ("/v1/responses", {"model": "m", "stream": True, "max_output_tokens": 64, "input": "hi"},
+             b"event: response.completed"),
+            ("/api/chat", {"model": "", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+             b'"done": true'),
+        ]
+        for path, body, marker in cases:
+            with self.subTest(path=path):
+                head, raw_body = self._raw_post(path, body)
+                self.assertTrue(head.startswith("HTTP/1.1 200 OK"), head)
+                self.assertIn("Transfer-Encoding: chunked", head)
+                self.assertIn("Connection: keep-alive", head)
+                self.assertIn("Cache-Control: no-cache", head)
+                self.assertIn("X-Accel-Buffering: no", head)
+                self.assertTrue(raw_body.endswith(b"0\r\n\r\n"), raw_body[-40:])
+                decoded = self._decode_chunked(raw_body)
+                self.assertIn(marker, decoded)
+
+    def test_models_sse_chunked_headers(self):
+        import socket
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as s:
+            s.sendall(b"GET /models/sse HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            s.settimeout(5)
+            data = b""
+            while b"\n\n\r\n" not in data:
+                c = s.recv(4096)
+                if not c:
+                    break
+                data += c
+        head, _, rest = data.partition(b"\r\n\r\n")
+        head_s = head.decode("latin-1")
+        self.assertTrue(head_s.startswith("HTTP/1.1 200 OK"), head_s)
+        self.assertIn("Transfer-Encoding: chunked", head_s)
+        self.assertIn("X-Accel-Buffering: no", head_s)
+        self.assertIn(b'"status": {"value": "loaded"}', rest)
+
+    def test_http10_and_connection_close_fallback_unchunked(self):
+        body = {"model": "m", "stream": True, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]}
+        for ver, extra in (("HTTP/1.0", ""), ("HTTP/1.1", "Connection: close\r\n")):
+            with self.subTest(ver=ver, extra=extra):
+                head, raw_body = self._raw_post("/v1/chat/completions", body, version=ver, extra_headers=extra)
+                self.assertIn("200 OK", head)
+                self.assertNotIn("Transfer-Encoding: chunked", head)
+                self.assertIn("Connection: close", head)
+                self.assertIn("X-Accel-Buffering: no", head)
+                self.assertIn(b"data: [DONE]\n\n", raw_body)
+                self.assertNotIn(b"0\r\n\r\n", raw_body)
+
+    def test_keepalive_reuse_across_sequential_requests(self):
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        try:
+            ports = []
+            seq = [
+                ("/v1/chat/completions", {"model": "m", "stream": True, "max_tokens": 64,
+                                          "messages": [{"role": "user", "content": "one"}]}, 200),
+                ("/v1/chat/completions", {"model": "m", "stream": True, "max_tokens": 64,
+                                          "messages": [{"role": "user", "content": "two"}]}, 200),
+                ("/v1/chat/completions", {"model": "m", "stream": False, "max_tokens": 64,
+                                          "messages": [{"role": "user", "content": "three"}]}, 200),
+                ("/v1/chat/completions", {"model": "m", "messages": "bad"}, 400),
+                ("/v1/messages", {"model": "m", "stream": True, "max_tokens": 64,
+                                  "messages": [{"role": "user", "content": "four"}]}, 200),
+                ("/v1/responses", {"model": "m", "stream": True, "max_output_tokens": 64, "input": "five"}, 200),
+            ]
+            for path, payload, want_code in seq:
+                conn.request("POST", path, body=json.dumps(payload).encode(),
+                             headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                raw = resp.read()
+                self.assertEqual(resp.status, want_code, (path, raw))
+                self.assertEqual(resp.version, 11)
+                self.assertIsNotNone(conn.sock)
+                ports.append(conn.sock.getsockname()[1])
+                if want_code == 200 and payload.get("stream"):
+                    self.assertEqual((resp.getheader("Transfer-Encoding") or "").lower(), "chunked")
+                    self.assertEqual((resp.getheader("X-Accel-Buffering") or "").lower(), "no")
+                    # ByteTokenizer streams one byte per delta; verify text reached the client
+                    self.assertTrue(b'"h"' in raw and b'"o"' in raw, raw)
+                elif want_code == 200:
+                    self.assertIn(b"hello", raw)
+            # Every sequential request reused the exact same TCP connection (watch_client exited cleanly)
+            self.assertEqual(len(set(ports)), 1, ports)
+        finally:
+            conn.close()
+
+    def test_pp_keepalive_throttling(self):
+        class RapidPingEngine(MockEngine):
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                for i in range(1, 7):
+                    self.progress = (i * 100, 600, 0, i * 10.0)
+                    yield None
+                yield from super().generate(ids, max_new, sampling, cancel, embeddings)
+
+        tok = ByteTokenizer()
+        svc = Service(RapidPingEngine(tok, "</think>\n\nhello", max_context=CTX), tok,
+                      ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        port = httpd.server_address[1]
+        try:
+            with unittest.mock.patch.dict(os.environ, {"MAYA_QUEUE_PING_S": "2.0"}):
+                import http.client
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+                try:
+                    # Without return_progress: 6 rapid PP heartbeats throttle to 1 SSE keep-alive comment
+                    body = json.dumps({"model": "m", "stream": True, "max_tokens": 64,
+                                       "messages": [{"role": "user", "content": "hi"}]}).encode()
+                    conn.request("POST", "/v1/chat/completions", body=body,
+                                 headers={"Content-Type": "application/json"})
+                    raw = conn.getresponse().read()
+                    self.assertEqual(raw.count(b": keep-alive"), 1, raw)
+                    # With return_progress=True: every prompt_progress chunk is delivered unthrottled
+                    body_p = json.dumps({"model": "m", "stream": True, "return_progress": True, "max_tokens": 64,
+                                         "messages": [{"role": "user", "content": "hi"}]}).encode()
+                    conn.request("POST", "/v1/chat/completions", body=body_p,
+                                 headers={"Content-Type": "application/json"})
+                    raw_p = conn.getresponse().read()
+                    self.assertEqual(raw_p.count(b'"prompt_progress"'), 6, raw_p)
+                finally:
+                    conn.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":
