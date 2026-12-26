@@ -255,6 +255,8 @@ struct CpuPrefillGroupCfg {
     bool has_bflags = false;
     bool peer_arb_on = false;
     bool layer_exl3_ok = false;
+    bool layer_gguf_ok = false;
+    bool direct_gpu_join = false;
     int cpu_env = 0;
     int moe_slab_mode = 0;
     int min_uncached = 128;
@@ -278,8 +280,11 @@ inline CpuPrefillGroupPlan plan_group_cpu_prefill(const CpuPrefillGroupCfg& cfg,
     CpuPrefillGroupPlan plan;
     plan.use_cpu = false;
     plan.j_min = cfg.yc_n;
-    if (!cfg.has_cpre || !cfg.has_hred || !cfg.has_bflags || cfg.peer_arb_on || !cfg.layer_exl3_ok ||
-        cfg.cpu_env == 0 || nm <= 2 || nm > 16 || cfg.T < 256 || members == nullptr)
+    const bool transport_ok = cfg.direct_gpu_join ||
+                              (cfg.has_hred && cfg.has_bflags && !cfg.peer_arb_on && nm > 2);
+    const bool layer_ok = cfg.layer_exl3_ok || cfg.layer_gguf_ok;
+    if (!cfg.has_cpre || !transport_ok || !layer_ok ||
+        cfg.cpu_env == 0 || nm < 1 || nm > 16 || cfg.T < 256 || members == nullptr)
         return plan;
     if (cfg.cpu_env == 1 && cfg.moe_slab_mode >= 2 && cfg.T >= 3072 && cfg.yc_n > 0 &&
         cfg.n_host - cfg.yc_n < cfg.min_uncached)
@@ -288,7 +293,7 @@ inline CpuPrefillGroupPlan plan_group_cpu_prefill(const CpuPrefillGroupCfg& cfg,
     int max_spec_cutoff = 0;
     for (int m = 0; m < nm; ++m) {
         const CpuPrefillMember& mem = members[m];
-        if (mem.flow || mem.has_stage || mem.rhp || cfg.T > mem.chunk_cap || mem.ring_parts <= 0) return plan;
+        if (mem.flow || (!cfg.layer_gguf_ok && mem.has_stage) || mem.rhp || cfg.T > mem.chunk_cap || mem.ring_parts <= 0) return plan;
         const bool shallow = cfg.sur > 0 && mem.n_layers > 0 &&
                              ((size_t) mem.ring_n * 2u * mem.n_layers < mem.cold ||
                               (cfg.skip_heat && !mem.has_stage && !mem.flow && mem.cold > 0));

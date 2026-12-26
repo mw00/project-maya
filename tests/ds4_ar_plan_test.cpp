@@ -409,6 +409,30 @@ static void test_group_cpu_prefill_unequal_rings() {
         mems[0].rhp = true;
         CHECK(!plan_group_cpu_prefill(cfg, mems.data(), 4).use_cpu);
     }
+
+    // 6. GGUF + direct_gpu_join: works for solo GPU (nm == 1) and TP2 with peer_arb_on=true and staged ring.
+    {
+        CpuPrefillGroupCfg gcfg = cfg;
+        gcfg.has_hred = false;
+        gcfg.has_bflags = false;
+        gcfg.peer_arb_on = true;
+        gcfg.layer_exl3_ok = false;
+        gcfg.layer_gguf_ok = true;
+        gcfg.direct_gpu_join = true;
+
+        CpuPrefillMember staged = small_ring;
+        staged.has_stage = true;
+        std::vector<CpuPrefillMember> tp1 = {staged};
+        std::vector<CpuPrefillMember> tp2 = {staged, staged};
+        CHECK(plan_group_cpu_prefill(gcfg, tp1.data(), 1).use_cpu);
+        CHECK(plan_group_cpu_prefill(gcfg, tp2.data(), 2).use_cpu);
+
+        // EXL3 with staged ring still declines even with direct_gpu_join.
+        CpuPrefillGroupCfg ecfg = gcfg;
+        ecfg.layer_gguf_ok = false;
+        ecfg.layer_exl3_ok = true;
+        CHECK(!plan_group_cpu_prefill(ecfg, tp2.data(), 2).use_cpu);
+    }
 }
 
 static void test_gguf_flow_host_reducer_route() {
