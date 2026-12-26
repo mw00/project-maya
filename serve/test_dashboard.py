@@ -1858,6 +1858,100 @@ console.log(JSON.stringify({
         self.assertEqual(got["noHead"], 2 * 8 * 2560)
         self.assertEqual(got["autoLong"], 2 * 9 * (544 + 256))
 
+    def test_chat_live_speed_helpers_and_sidebar_dedup(self):
+        # Chat view live decode speed: liveSpeedText during streaming, finalSpeedText after completion, and
+        # StatusCard plain-mode deduplication while the active chat is already showing the live rate.
+        got = self.node("""
+const cv = await import(web + "/chat-view.js");
+const sb = await import(web + "/sidebar.js");
+const live = {
+  readingPct: cv.liveSpeedText({text: "", reasoning: ""}, {live: {state: "reading", prompt_read: 400, prompt_total: 1000}}, true),
+  readingNoTotal: cv.liveSpeedText({text: "", reasoning: ""}, {live: {state: "reading", prompt_read: 0, prompt_total: 0}}, true),
+  readingMissingTotal: cv.liveSpeedText({text: "", reasoning: ""}, {live: {state: "reading"}}, true),
+  readingAfterText: cv.liveSpeedText({text: "hi", reasoning: ""}, {live: {state: "reading", prompt_read: 50, prompt_total: 100}}, true),
+  readingAfterReasoning: cv.liveSpeedText({text: "", reasoning: "hmm"}, {live: {state: "reading", prompt_read: 50, prompt_total: 100}}, true),
+  genSingle: cv.liveSpeedText({text: "hi"}, {live: {state: "generating", tok_s: 42.84, active: 1}}, true),
+  genParallel: cv.liveSpeedText({text: "hi"}, {live: {state: "generating", tok_s: 61.5, active: 3}}, true),
+  genZero: cv.liveSpeedText({text: "hi"}, {live: {state: "generating", tok_s: 0, active: 1}}, true),
+  genMissing: cv.liveSpeedText({text: "hi"}, {live: {state: "generating", active: 1}}, true),
+  notStreaming: cv.liveSpeedText({text: "hi"}, {live: {state: "generating", tok_s: 42.8, active: 1}}, false),
+  idleStreaming: cv.liveSpeedText({text: ""}, {live: {state: "idle"}}, true),
+  nullMetrics: cv.liveSpeedText({text: ""}, null, true),
+};
+const fin = {
+  timings: cv.finalSpeedText({timings: {predicted_per_second: 42.84}}),
+  metaFallback: cv.finalSpeedText({meta: "120 tokens · 31.4 tok/s · Read 40 new prompt tokens in 0.2 s"}),
+  metaComma: cv.finalSpeedText({meta: "500 tokens · 1,234.5 tok/s"}),
+  stoppedWithTimings: cv.finalSpeedText({timings: {predicted_per_second: 18.26}, stopped: true}),
+  stoppedWithMeta: cv.finalSpeedText({meta: "80 tokens · 24.0 tok/s · Stopped", stopped: true}),
+  stoppedNoTimings: cv.finalSpeedText({meta: "Stopped", stopped: true}),
+  missingTimings: cv.finalSpeedText({meta: "120 tokens"}),
+  zeroTimings: cv.finalSpeedText({timings: {predicted_per_second: 0}}),
+  emptyObj: cv.finalSpeedText({}),
+};
+const findStatus = (node) => {
+  if (!node || typeof node !== "object") return "";
+  if (node.props && typeof node.props.class === "string" && node.props.class.startsWith("status status--")) {
+    const ch = Array.isArray(node.props.children) ? node.props.children : [node.props.children];
+    return ch.filter((x) => typeof x === "string").join("");
+  }
+  const ch = node.props && node.props.children;
+  for (const c of Array.isArray(ch) ? ch : [ch]) {
+    const r = findStatus(c);
+    if (r) return r;
+  }
+  return "";
+};
+const c1 = {id: "c1", messages: []}, c2 = {id: "c2", messages: []};
+st.S.conn = "ok";
+st.S.health = {model: "glm-5.3-flash", max_context: 32768};
+st.S.metrics = {live: {state: "generating", tok_s: 42.8, active: 1,
+                       requests: [{id: "r1", state: "generating", tok_s: 42.8}]}};
+const card = (view, current, busy) => {
+  st.S.view = view; st.S.current = current; st.S.busy = busy;
+  return findStatus(sb.StatusCard());
+};
+const side = {
+  activeChatBusy: card("chat", c1, {chat: c1}),
+  otherChatBusy: card("chat", c2, {chat: c1}),
+  modelsBusy: card("models", c1, {chat: c1}),
+  chatIdleExternal: card("chat", c1, null),
+  monitorBusy: card("monitor", c1, null),
+};
+st.S.metrics = {live: {state: "reading", prompt_read: 50, prompt_total: 100,
+                       requests: [{id: "r1", state: "reading", prompt_read: 50, prompt_total: 100}]}};
+side.activeChatReading = card("chat", c1, {chat: c1});
+side.modelsReading = card("models", c1, {chat: c1});
+console.log(JSON.stringify({live, fin, side}));""")
+        self.assertEqual(got["live"]["readingPct"], "Reading prompt · 40%")
+        self.assertEqual(got["live"]["readingNoTotal"], "Reading prompt\u2026")
+        self.assertEqual(got["live"]["readingMissingTotal"], "Reading prompt\u2026")
+        self.assertEqual(got["live"]["readingAfterText"], "")
+        self.assertEqual(got["live"]["readingAfterReasoning"], "")
+        self.assertEqual(got["live"]["genSingle"], "42.8 tok/s")
+        self.assertEqual(got["live"]["genParallel"], "61.5 tok/s · 3 at once")
+        self.assertEqual(got["live"]["genZero"], "")
+        self.assertEqual(got["live"]["genMissing"], "")
+        self.assertEqual(got["live"]["notStreaming"], "")
+        self.assertEqual(got["live"]["idleStreaming"], "")
+        self.assertEqual(got["live"]["nullMetrics"], "")
+        self.assertEqual(got["fin"]["timings"], "42.8 tok/s")
+        self.assertEqual(got["fin"]["metaFallback"], "31.4 tok/s")
+        self.assertEqual(got["fin"]["metaComma"], "1,234.5 tok/s")
+        self.assertEqual(got["fin"]["stoppedWithTimings"], "18.3 tok/s · Stopped")
+        self.assertEqual(got["fin"]["stoppedWithMeta"], "24.0 tok/s · Stopped")
+        self.assertEqual(got["fin"]["stoppedNoTimings"], "Stopped")
+        self.assertEqual(got["fin"]["missingTimings"], "")
+        self.assertEqual(got["fin"]["zeroTimings"], "")
+        self.assertEqual(got["fin"]["emptyObj"], "")
+        self.assertEqual(got["side"]["activeChatBusy"], "Writing")
+        self.assertEqual(got["side"]["otherChatBusy"], "Writing · 42.8 tok/s")
+        self.assertEqual(got["side"]["modelsBusy"], "Writing · 42.8 tok/s")
+        self.assertEqual(got["side"]["chatIdleExternal"], "Writing · 42.8 tok/s")
+        self.assertEqual(got["side"]["monitorBusy"], "Writing")
+        self.assertEqual(got["side"]["activeChatReading"], "Reading")
+        self.assertEqual(got["side"]["modelsReading"], "Reading · 50%")
+
 
 if __name__ == "__main__":
     unittest.main()
