@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <random>
 #include <string>
 #include <thread>
@@ -121,27 +122,59 @@ void test_io_queue(bool iocp_direct) {
     std::remove(path.c_str());
 }
 
-// `rounds` batches of 1..64 jobs on the pool: each job's slot in this caller's own array counted once, checked when
-// run() returns (a job still running then, or another caller's, shows as a count that is not 1)
-void caller(maya::ds4::Pool& pool, int rounds, unsigned seed) {
+enum class CallMode { kRun, kStartHelpWait, kStartWaitOnly, kMixed };
+
+// `rounds` batches of 0..64 jobs on the pool: each job's slot in this caller's own array counted once, checked when
+// the batch finishes (a job still running then, or another caller's, shows as a count that is not 1).
+// Stack-allocated std::function goes out of scope immediately after each batch to catch UAF under ASan/TSan.
+void caller_mode(maya::ds4::Pool& pool, int rounds, unsigned seed, CallMode mode) {
     std::mt19937 rng(seed);
     std::vector<std::atomic<int>> hit(64);
     for (int r = 0; r < rounds && failures.load() == 0; ++r) {
-        const int n = 1 + (int) (rng() % 64);
-        for (int i = 0; i < 64; ++i) hit[(size_t) i].store(0);
-        pool.run(n, [&](int i) {
-            if (i < 0 || i >= n) {
-                fail("job index out of the batch", i, n);
-                return;
+        const bool allow_zero = (mode != CallMode::kRun);
+        const int n = (allow_zero && (r & 15) == 0) ? 0 : (1 + (int) (rng() % 64));
+        for (int i = 0; i < 64; ++i) hit[(size_t) i].store(0, std::memory_order_relaxed);
+        const int expected_tag = (int) (seed * 131u + (unsigned) r * 17u + 1u);
+        {
+            auto guard = std::make_unique<int>(expected_tag);
+            std::function<void(int)> fn = [&, tag_ptr = guard.get(), expected_tag, n](int i) {
+                if (*tag_ptr != expected_tag) {
+                    fail("captured state mismatch or UAF", *tag_ptr, expected_tag);
+                    return;
+                }
+                if (i < 0 || i >= n) {
+                    fail("job index out of the batch", i, n);
+                    return;
+                }
+                if ((i & 7) == 0) std::this_thread::yield();
+                hit[(size_t) i].fetch_add(1, std::memory_order_relaxed);
+            };
+            const CallMode m = mode == CallMode::kMixed
+                                   ? (r % 3 == 0 ? CallMode::kRun
+                                                 : (r % 3 == 1 ? CallMode::kStartHelpWait : CallMode::kStartWaitOnly))
+                                   : mode;
+            if (m == CallMode::kRun) {
+                pool.run(n, fn);
+            } else if (m == CallMode::kStartHelpWait) {
+                pool.start(n, fn);
+                pool.help();
+                pool.wait();
+            } else {
+                pool.start(n, fn);
+                pool.wait();
             }
-            if ((i & 7) == 0) std::this_thread::yield();   // (some jobs slower: the batch's end is not the order)
-            hit[(size_t) i].fetch_add(1);
-        });
+            // Poison captured heap block right before releasing it to surface any late worker access under ASan.
+            *guard = -1;
+        }
         for (int i = 0; i < 64; ++i) {
-            const int h = hit[(size_t) i].load();
+            const int h = hit[(size_t) i].load(std::memory_order_acquire);
             if (h != (i < n ? 1 : 0)) fail("a job ran not exactly once (job, count)", i, h);
         }
     }
+}
+
+void caller(maya::ds4::Pool& pool, int rounds, unsigned seed) {
+    caller_mode(pool, rounds, seed, CallMode::kRun);
 }
 
 bool within(std::thread& t, std::atomic<bool>& done, int seconds) {
@@ -197,6 +230,71 @@ int main(int argc, char** argv) {
         }
         if (failures.load()) return 1;
         std::printf("ds4_pool_test: two callers ok\n");
+    }
+    {   // #2113: concurrent start()/help()/wait(), start()/wait(), and run() on one pool
+        maya::ds4::Pool pool(7, {}, 20);
+        const int mix_rounds = std::min(rounds, 4000);
+        std::atomic<bool> d0{false}, d1{false}, d2{false}, d3{false};
+        std::thread t0([&] { caller_mode(pool, mix_rounds, 101u, CallMode::kRun); d0 = true; });
+        std::thread t1([&] { caller_mode(pool, mix_rounds, 202u, CallMode::kStartHelpWait); d1 = true; });
+        std::thread t2([&] { caller_mode(pool, mix_rounds, 303u, CallMode::kStartWaitOnly); d2 = true; });
+        std::thread t3([&] { caller_mode(pool, mix_rounds, 404u, CallMode::kMixed); d3 = true; });
+        if (!within(t0, d0, 120) || !within(t1, d1, 120) || !within(t2, d2, 120) || !within(t3, d3, 120)) {
+            std::fprintf(stderr, "FAIL: concurrent start/help/wait + run did not finish in 120 s\n");
+            std::fflush(stderr);
+            std::_Exit(2);
+        }
+        if (failures.load()) return 1;
+        std::printf("ds4_pool_test: concurrent start/help/wait + run ok\n");
+    }
+    {   // #2113: two-pool NUMA pattern (start both in ascending order, help pool 0, wait both) + concurrent run() on pool 0
+        maya::ds4::Pool p0(4, {}, 20);
+        maya::ds4::Pool p1(4, {}, 20);
+        const int numa_rounds = std::min(rounds, 2000);
+        auto numa_caller = [&](unsigned seed) {
+            std::mt19937 rng(seed);
+            std::vector<std::atomic<int>> h0(32), h1(32);
+            for (int r = 0; r < numa_rounds && failures.load() == 0; ++r) {
+                const int n0 = (r & 7) == 0 ? 0 : (1 + (int) (rng() % 32));
+                const int n1 = (r & 11) == 0 ? 0 : (1 + (int) (rng() % 32));
+                for (int i = 0; i < 32; ++i) {
+                    h0[(size_t) i].store(0, std::memory_order_relaxed);
+                    h1[(size_t) i].store(0, std::memory_order_relaxed);
+                }
+                {
+                    std::function<void(int)> f0 = [&](int i) {
+                        if (i < 0 || i >= n0) fail("numa p0 index out of range", i, n0);
+                        else h0[(size_t) i].fetch_add(1, std::memory_order_relaxed);
+                    };
+                    std::function<void(int)> f1 = [&](int i) {
+                        if (i < 0 || i >= n1) fail("numa p1 index out of range", i, n1);
+                        else h1[(size_t) i].fetch_add(1, std::memory_order_relaxed);
+                    };
+                    p0.start(n0, f0);
+                    p1.start(n1, f1);
+                    p0.help();
+                    p0.wait();
+                    p1.wait();
+                }
+                for (int i = 0; i < 32; ++i) {
+                    if (h0[(size_t) i].load(std::memory_order_acquire) != (i < n0 ? 1 : 0))
+                        fail("numa p0 count mismatch", i, h0[(size_t) i].load());
+                    if (h1[(size_t) i].load(std::memory_order_acquire) != (i < n1 ? 1 : 0))
+                        fail("numa p1 count mismatch", i, h1[(size_t) i].load());
+                }
+            }
+        };
+        std::atomic<bool> d0{false}, d1{false}, d2{false};
+        std::thread a([&] { numa_caller(501u); d0 = true; });
+        std::thread b([&] { numa_caller(602u); d1 = true; });
+        std::thread c([&] { caller_mode(p0, numa_rounds, 703u, CallMode::kRun); d2 = true; });
+        if (!within(a, d0, 120) || !within(b, d1, 120) || !within(c, d2, 120)) {
+            std::fprintf(stderr, "FAIL: two-pool NUMA concurrent callers did not finish in 120 s\n");
+            std::fflush(stderr);
+            std::_Exit(2);
+        }
+        if (failures.load()) return 1;
+        std::printf("ds4_pool_test: two-pool NUMA pattern ok\n");
     }
     {   // IoQueue: standard workers + prefetch + direct I/O (+ Windows IOCP with decoupled mem_loop)
         test_io_queue(false);

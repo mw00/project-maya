@@ -22741,6 +22741,7 @@ struct Model::Impl {
             ++next;
             last = std::chrono::steady_clock::now();
         }
+        if (ln_job.n > 0) (void) lane_wait();
     }
 
     // ---- the decode path's PCIe lane (ds4_pcie.hpp).  A decoded token's routed experts that VRAM does not hold were all
