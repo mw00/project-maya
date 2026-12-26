@@ -111,6 +111,7 @@ static inline void nc_win_prefetch_ranges(const void * const * ptrs, const size_
 #include <cstring>
 #include <fstream>
 #include <cerrno>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -4751,6 +4752,238 @@ __global__ __launch_bounds__(256) void gemm_bf16_fused6_mma_rows_kernel(Bf16Proj
         }
     }
 }
+
+// ---- MAYA_NC_Q8_FLOAT=1: readers of a packed Q8_0 matrix (aligned int8 rows, separate FP16 block scales: q8_q /
+// q8_d) that keep the activations in FP32. The other Q8_0 decode kernels round the activations to int8 too
+// (quant_x_q8_kernel); these do not. Up to six matrices on one input in a launch.
+struct Q8fProj6 {
+    const int8_t *   Wq[6];   // [n_out][n_in] int8, rows 16-byte aligned
+    const uint16_t * Wd[6];   // [n_out][n_in / 32] FP16 scales
+    float *          y[6];
+    int              n_out[6];
+    int              y_stride[6];
+    int              cum_out[7];
+    int              n_mats;
+    int              relu2;
+};
+
+__device__ __forceinline__ uint2 nc_q8f_ld_u2(const void * p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint2 r;
+    asm volatile("ld.global.nc.L1::no_allocate.v2.u32 {%0,%1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(p));
+    return r;
+#else
+    return __ldg(reinterpret_cast<const uint2 *>(p));
+#endif
+}
+__device__ __forceinline__ float nc_q8f_f(uint32_t w, int sh) { return (float) ((int32_t) (w << (24 - sh)) >> 24); }
+__device__ __forceinline__ float nc_q8f_scale(uint16_t h) { return __half2float(__ushort_as_half(h)); }
+__device__ __forceinline__ float nc_q8f_relu2(float s) {
+    const float tv = 16.0f * tanhf(s / 16.0f);
+    const float rv = fmaxf(tv, 0.0f);
+    return rv * rv;
+}
+// two int8 (the bytes at bit sh and sh + 8 of w) as two BF16 in one register: an int8 has 7 bits, so the low 16
+// bits of its FP32 form are zero and the upper half is its exact BF16 form
+__device__ __forceinline__ uint32_t nc_q8f_pair_bf16(uint32_t w, int sh) {
+    const float f0 = (float) ((int32_t) (w << (24 - sh)) >> 24);
+    const float f1 = (float) ((int32_t) (w << (16 - sh)) >> 24);
+    return (__float_as_uint(f0) >> 16) | __float_as_uint(f1);
+}
+
+// plain FP32 sums (1 and 2 rows, and wherever the tensor-core reader cannot run): a warp holds RW weight
+// rows, a lane 16 columns (half a block) of each. A block's sum is multiplied by its scale once. Every matrix but
+// the last must have a multiple of RW rows.
+template <int NT, int RW>
+__global__ void gemm_q8f_fused6_tile_kernel(Q8fProj6 p, const float * __restrict__ x, int x_stride, int n_in) {
+    nc_pdl_wait();
+    nc_pdl_trigger();
+    const float4 * x4  = reinterpret_cast<const float4 *>(x);
+    const int      xs4 = x_stride >> 2;
+    const int warp = (int) threadIdx.x >> 5, lane = (int) threadIdx.x & 31;
+    const int g_row0 = ((int) blockIdx.x * ((int) blockDim.x >> 5) + warp) * RW;
+    if (g_row0 >= p.cum_out[p.n_mats]) { return; }
+    int m = 0;
+    while (m + 1 < p.n_mats && g_row0 >= p.cum_out[m + 1]) { ++m; }
+    const int row0 = g_row0 - p.cum_out[m];
+    const int nb   = n_in >> 5, n16 = n_in >> 4;
+    const uint4 *    rq[RW];
+    const uint16_t * rd[RW];
+    #pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        const int row = (row0 + r < p.n_out[m]) ? row0 + r : row0;
+        rq[r] = reinterpret_cast<const uint4 *>(p.Wq[m] + (size_t) row * (size_t) n_in);
+        rd[r] = p.Wd[m] + (size_t) row * (size_t) nb;
+    }
+    float acc[RW][NT];
+    #pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) { acc[r][t] = 0.0f; }
+    }
+    for (int i = lane; i < n16; i += 32) {
+        float4 xv[NT][4];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) { xv[t][q] = __ldg(&x4[(size_t) t * xs4 + 4 * i + q]); }
+        }
+        #pragma unroll
+        for (int r = 0; r < RW; ++r) {
+            const uint4 w = nc_ld_stream_u4(&rq[r][i]);
+            const float d = nc_q8f_scale(__ldg(&rd[r][i >> 1]));
+            const uint32_t wu[4] = {w.x, w.y, w.z, w.w};
+            float wf[16];
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                wf[4 * q]     = nc_q8f_f(wu[q], 0);
+                wf[4 * q + 1] = nc_q8f_f(wu[q], 8);
+                wf[4 * q + 2] = nc_q8f_f(wu[q], 16);
+                wf[4 * q + 3] = nc_q8f_f(wu[q], 24);
+            }
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                float sq[4];
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const float4 v = xv[t][q];
+                    sq[q] = __fmaf_rn(wf[4 * q + 3], v.w,
+                            __fmaf_rn(wf[4 * q + 2], v.z, __fmaf_rn(wf[4 * q + 1], v.y, wf[4 * q] * v.x)));
+                }
+                acc[r][t] = __fmaf_rn(d, (sq[0] + sq[1]) + (sq[2] + sq[3]), acc[r][t]);
+            }
+        }
+    }
+    float *   ym = p.y[m];
+    const int ys = p.y_stride[m];
+    #pragma unroll
+    for (int r = 0; r < RW; ++r) {
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            float sv = nc_warp_sum(acc[r][t]);
+            if (lane == 0 && row0 + r < p.n_out[m]) {
+                if (p.relu2) { sv = nc_q8f_relu2(sv); }
+                ym[(size_t) t * ys + row0 + r] = sv;
+            }
+        }
+    }
+}
+
+// tensor cores (3 to 8 rows, a width that is a multiple of 64): gemm_bf16_mma_rows_kernel's shape. The int8 become
+// BF16 (exact), each activation its three BF16 parts (all 24 bits), as the BF16 kernels do. An m16n8k16 product
+// must stay inside one 32-column block, so a thread holds columns 8c..8c+7 of each of the chunk's two blocks, 4
+// for each of the block's two products; the block's FP32 partial sums are multiplied by the row's scale.
+template <int R>
+__device__ __forceinline__ void nc_q8f_mma_rows(const int8_t * __restrict__ Wq, const uint16_t * __restrict__ Wd,
+                                                const float * __restrict__ x, int x_stride, int n_out, int n_in,
+                                                int T, int row0, float * __restrict__ red) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int lane = (int) threadIdx.x & 31, wp = (int) threadIdx.x >> 5;
+    const int g = lane >> 2, c = lane & 3;
+    const int nb = n_in >> 5, nch = n_in >> 6;
+    float hi[R][4], lo[R][4];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) { hi[r][i] = 0.0f; lo[r][i] = 0.0f; }
+    }
+    for (int ch = wp; ch < nch; ch += 8) {
+        const int k0 = ch * 64;
+        uint32_t xh[2][4], xm[2][4], xl[2][4];   // [block][2 * product + half]
+        if (g < T) {
+            #pragma unroll
+            for (int b = 0; b < 2; ++b) {
+                const float4 * xp = reinterpret_cast<const float4 *>(x + (size_t) g * (size_t) x_stride + k0 + 32 * b + 8 * c);
+                const float4 v0 = __ldg(xp), v1 = __ldg(xp + 1);
+                nc_bf16x3_split(v0.x, v0.y, xh[b][0], xm[b][0], xl[b][0]);
+                nc_bf16x3_split(v0.z, v0.w, xh[b][1], xm[b][1], xl[b][1]);
+                nc_bf16x3_split(v1.x, v1.y, xh[b][2], xm[b][2], xl[b][2]);
+                nc_bf16x3_split(v1.z, v1.w, xh[b][3], xm[b][3], xl[b][3]);
+            }
+        } else {
+            #pragma unroll
+            for (int b = 0; b < 2; ++b) {
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) { xh[b][q] = 0u; xm[b][q] = 0u; xl[b][q] = 0u; }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int ra = row0 + 16 * r + g, rb = ra + 8;
+            uint32_t qa[2][2] = {{0u, 0u}, {0u, 0u}}, qb[2][2] = {{0u, 0u}, {0u, 0u}};   // [block][product]
+            uint32_t sa = 0u, sb = 0u;
+            if (ra < n_out) {
+                const int8_t * wa = Wq + (size_t) ra * (size_t) n_in + k0;
+                const uint2 u0 = nc_q8f_ld_u2(wa + 8 * c), u1 = nc_q8f_ld_u2(wa + 32 + 8 * c);
+                qa[0][0] = u0.x; qa[0][1] = u0.y; qa[1][0] = u1.x; qa[1][1] = u1.y;
+                sa = __ldg(reinterpret_cast<const uint32_t *>(Wd + (size_t) ra * (size_t) nb + 2 * ch));
+            }
+            if (rb < n_out) {
+                const int8_t * wb = Wq + (size_t) rb * (size_t) n_in + k0;
+                const uint2 u0 = nc_q8f_ld_u2(wb + 8 * c), u1 = nc_q8f_ld_u2(wb + 32 + 8 * c);
+                qb[0][0] = u0.x; qb[0][1] = u0.y; qb[1][0] = u1.x; qb[1][1] = u1.y;
+                sb = __ldg(reinterpret_cast<const uint32_t *>(Wd + (size_t) rb * (size_t) nb + 2 * ch));
+            }
+            #pragma unroll
+            for (int b = 0; b < 2; ++b) {
+                float ph[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float pl[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const uint32_t a0 = nc_q8f_pair_bf16(qa[b][j], 0), a2 = nc_q8f_pair_bf16(qa[b][j], 16);
+                    const uint32_t a1 = nc_q8f_pair_bf16(qb[b][j], 0), a3 = nc_q8f_pair_bf16(qb[b][j], 16);
+                    nc_mma_bf16_16816(ph, a0, a1, a2, a3, xh[b][2 * j], xh[b][2 * j + 1]);
+                    nc_mma_bf16_16816(pl, a0, a1, a2, a3, xm[b][2 * j], xm[b][2 * j + 1]);
+                    nc_mma_bf16_16816(pl, a0, a1, a2, a3, xl[b][2 * j], xl[b][2 * j + 1]);
+                }
+                const float da = nc_q8f_scale((uint16_t) (b ? (sa >> 16) : (sa & 0xffffu)));
+                const float db = nc_q8f_scale((uint16_t) (b ? (sb >> 16) : (sb & 0xffffu)));
+                hi[r][0] = __fmaf_rn(da, ph[0], hi[r][0]); hi[r][1] = __fmaf_rn(da, ph[1], hi[r][1]);
+                hi[r][2] = __fmaf_rn(db, ph[2], hi[r][2]); hi[r][3] = __fmaf_rn(db, ph[3], hi[r][3]);
+                lo[r][0] = __fmaf_rn(da, pl[0], lo[r][0]); lo[r][1] = __fmaf_rn(da, pl[1], lo[r][1]);
+                lo[r][2] = __fmaf_rn(db, pl[2], lo[r][2]); lo[r][3] = __fmaf_rn(db, pl[3], lo[r][3]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float * rr = red + ((size_t) wp * (size_t) (16 * R) + (size_t) (16 * r)) * 8u;
+        rr[(size_t) g * 8u + 2 * c]           = hi[r][0] + lo[r][0];
+        rr[(size_t) g * 8u + 2 * c + 1]       = hi[r][1] + lo[r][1];
+        rr[(size_t) (g + 8) * 8u + 2 * c]     = hi[r][2] + lo[r][2];
+        rr[(size_t) (g + 8) * 8u + 2 * c + 1] = hi[r][3] + lo[r][3];
+    }
+#else
+    (void) Wq; (void) Wd; (void) x; (void) x_stride; (void) n_out; (void) n_in; (void) T; (void) row0; (void) red;
+#endif
+}
+
+// a block holds 16 * R rows of one matrix; the grid is the sum of the matrices' ceil(n_out / (16 * R))
+template <int R>
+__global__ __launch_bounds__(256) void gemm_q8f_fused6_mma_rows_kernel(Q8fProj6 p, const float * __restrict__ x,
+                                                                       int x_stride, int n_in, int T) {
+    nc_pdl_wait();
+    nc_pdl_trigger();
+    __shared__ float red[8 * 16 * R * 8];
+    int m = 0, blk = (int) blockIdx.x;
+    while (m < p.n_mats && blk >= (p.n_out[m] + 16 * R - 1) / (16 * R)) { blk -= (p.n_out[m] + 16 * R - 1) / (16 * R); ++m; }
+    if (m >= p.n_mats) { return; }
+    const int row0 = blk * (16 * R), n_out = p.n_out[m];
+    nc_q8f_mma_rows<R>(p.Wq[m], p.Wd[m], x, x_stride, n_out, n_in, T, row0, red);
+    __syncthreads();
+    float *   ym = p.y[m];
+    const int ys = p.y_stride[m];
+    for (int i = (int) threadIdx.x; i < 16 * R * 8; i += 256) {
+        const int r = i >> 3, col = i & 7;
+        if (row0 + r < n_out && col < T) {
+            float s = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) { s += red[((size_t) w * (size_t) (16 * R) + (size_t) r) * 8u + col]; }
+            if (p.relu2) { s = nc_q8f_relu2(s); }
+            ym[(size_t) col * (size_t) ys + (row0 + r)] = s;
+        }
+    }
+}
 #endif
 
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
@@ -6917,11 +7150,11 @@ __global__ void gdp_norm_qk_128_kernel(float * __restrict__ conv, int G, int ch)
     }
 }
 
-__global__ void gdp_step_reg_batch_kernel(const float * __restrict__ conv, const float * __restrict__ decay_log,
+__device__ __forceinline__ void gdp_step_reg_batch_body(const float * __restrict__ conv, const float * __restrict__ decay_log,
                                           const float * __restrict__ beta_log, const float * __restrict__ ssm_a,
                                           const float * __restrict__ dt_bias, float * __restrict__ S,
                                           float * __restrict__ o, int G, int Vh, int T,
-                                          float * __restrict__ vw_s_dst, int pre_normed = 0) {
+                                          float * __restrict__ vw_s_dst, int pre_normed) {
 #if defined(MAYA_USE_HIP)
     // HIP 4-warp / 16-row-chunk specialization: K == 128, Vh <= 64, blockDim.x == 128 (4 warps, 4 rows/warp).
     // Grid is (G, ceil(Vh/16)) -> 64 blocks on 40 CUs instead of 16 blocks, half VGPRs, bit-identical reductions.
@@ -7223,6 +7456,65 @@ __global__ void gdp_step_reg_batch_kernel(const float * __restrict__ conv, const
     }
 #endif
 }
+
+__global__ void gdp_step_reg_batch_kernel(const float * __restrict__ conv, const float * __restrict__ decay_log,
+                                          const float * __restrict__ beta_log, const float * __restrict__ ssm_a,
+                                          const float * __restrict__ dt_bias, float * __restrict__ S,
+                                          float * __restrict__ o, int G, int Vh, int T,
+                                          float * __restrict__ vw_s_dst, int pre_normed = 0) {
+    gdp_step_reg_batch_body(conv, decay_log, beta_log, ssm_a, dt_bias, S, o, G, Vh, T, vw_s_dst, pre_normed);
+}
+
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+// MAYA_NC_GDP_MERGE=1: the row groups of a batched step (one a conversation, each on its own history and state) in one
+// launch, a group a z block, where the default launches them one after another. The same body and arithmetic per group.
+constexpr int kGdpMergeMax = 8;
+struct GdpMergeGrp { float * hist; float * vw_hist; float * S; float * vw_s; int r0; int n; };
+struct GdpMergeArgs { GdpMergeGrp g[kGdpMergeMax]; };
+
+__global__ void gdp_conv_merge_kernel(const float * __restrict__ qkv, const float * __restrict__ conv_w,
+                                      float * __restrict__ conv_out, int channels, GdpMergeArgs a) {
+    const int c = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    if (c >= channels) { return; }
+    const GdpMergeGrp & g = a.g[blockIdx.z];
+    const float * w  = conv_w + (size_t) c * 4u;
+    const float   w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+    float         h0 = g.hist[c];
+    float         h1 = g.hist[channels + c];
+    float         h2 = g.hist[2 * channels + c];
+    const size_t  vw_stride = (size_t) 3 * (size_t) channels;
+    const float * x_g = qkv + (size_t) g.r0 * channels;
+    float *       y_g = conv_out + (size_t) g.r0 * channels;
+    for (int t = 0; t < g.n; ++t) {
+        const float   x = x_g[(size_t) t * channels + c];
+        const float   y = w0 * h0 + w1 * h1 + w2 * h2 + w3 * x;
+        y_g[(size_t) t * channels + c] = y / (1.0f + __expf(-y));
+        h0 = h1;
+        h1 = h2;
+        h2 = x;
+        if (g.vw_hist) {
+            float * dst = g.vw_hist + (size_t) t * vw_stride;
+            dst[c]                = h0;
+            dst[channels + c]     = h1;
+            dst[2 * channels + c] = h2;
+        }
+    }
+    g.hist[c]                = h0;
+    g.hist[channels + c]     = h1;
+    g.hist[2 * channels + c] = h2;
+}
+
+__global__ void gdp_step_merge_kernel(const float * __restrict__ conv, const float * __restrict__ decay_log,
+                                      const float * __restrict__ beta_log, const float * __restrict__ ssm_a,
+                                      const float * __restrict__ dt_bias, float * __restrict__ o, int G, int Vh, int ch,
+                                      int pre_normed, GdpMergeArgs a) {
+    const GdpMergeGrp & g = a.g[blockIdx.z];
+    const size_t        r = (size_t) g.r0;
+    gdp_step_reg_batch_body(conv + r * ch, decay_log + r * G, beta_log + r * (G * 3), ssm_a, dt_bias, g.S,
+                            o + r * (G * Vh), G, Vh, g.n, g.vw_s, pre_normed);
+}
+#endif
+
 
 // ---------------------------------------------------------------- batched decode slots (step_batch)
 // Tiny by-value pointer tables (max 64 slots) so one launch can run B independent decode steps, one row per
@@ -9885,9 +10177,36 @@ __device__ __forceinline__ void kv_quantize_q8_warp(float v, int lane, bool acti
     }
 }
 
+// index stripe, MAYA_NC_IDX_STRIPE: a conversation's pooled index starts on one owner GPU; past a
+// row count its NEW pool blocks (pages of 2^kPtBits rows) go to the other TP GPUs, old blocks never move. A page
+// table per (conversation, GPU) in that GPU's memory says which pages the GPU holds; every GPU scores only its own
+// pages. Kernels count a GPU's rows with a compact local index j (local pages in ascending global order, so local
+// row order is global row order). The table is read at run time, so captured graphs stay valid when pages are added.
+//   pt[q]           q < kPtMax: (local pages below global page q) << 1 | (page q is held by this GPU)
+//   pt[kPtMax + j]  global page of local page j (unused entries: kPtNoPg, a page past every context)
+// pt == nullptr: not striped; every helper is then the identity, so one-owner paths run exactly as before.
+static constexpr int kPtBits = 14;
+static constexpr int kPtMax  = 4096;
+static constexpr int kPtNoPg = 1 << 16;
+__device__ __forceinline__ int nc_pt_row(int j, const int32_t * pt) {
+    if (pt == nullptr) { return j; }
+    return (pt[kPtMax + (j >> kPtBits)] << kPtBits) | (j & ((1 << kPtBits) - 1));
+}
+// rows below global row count n that this GPU holds (its local row count)
+__device__ __forceinline__ int nc_pt_cnt(int n, const int32_t * pt) {
+    if (pt == nullptr || n <= 0) { return n; }
+    const int e = pt[n >> kPtBits];
+    return ((e >> 1) << kPtBits) + ((e & 1) ? (n & ((1 << kPtBits) - 1)) : 0);
+}
+__device__ __forceinline__ bool nc_pt_mine(int64_t row, const int32_t * pt) {
+    if (pt == nullptr) { return true; }
+    return (pt[(int) (row >> kPtBits)] & 1) != 0;
+}
+
 __global__ void kv_store_kernel(uint8_t * __restrict__ dst_base, const float * __restrict__ src_base, int dim,
                                 int mode, int64_t pos0_imm, const int64_t * __restrict__ d_pos0 = nullptr,
-                                uint8_t * __restrict__ ram_base = nullptr, int64_t kv_res = 0, int T_batch = 1) {
+                                uint8_t * __restrict__ ram_base = nullptr, int64_t kv_res = 0, int T_batch = 1,
+                                const int32_t * __restrict__ pt = nullptr) {
     const int t      = (int) blockIdx.y;
     const int lane   = (int) (threadIdx.x & 31);
     const int b      = (int) blockIdx.x;
@@ -9896,6 +10215,7 @@ __global__ void kv_store_kernel(uint8_t * __restrict__ dst_base, const float * _
     const float * src = src_base + (size_t) t * dim;
     const int64_t pos0 = d_pos0 ? *d_pos0 : pos0_imm;
     const int64_t row  = pos0 + t;
+    if (!nc_pt_mine(row, pt)) { return; }   // an index row is stored by the GPU that holds its page
     const int     m    = kv_effective_mode(mode, dim);
     const size_t  rb   = kv_row_bytes_dev(m, dim);
     const float   v    = active ? src[idx] : 0.0f;
@@ -12123,12 +12443,12 @@ __global__ void indexer_scores_decode_128_h4_kernel(
         const uint8_t * __restrict__ idx_k_cache, float * __restrict__ scores,
         int n_vis_base, int t_base, int mode,
         uint32_t * __restrict__ g_hist, int n_sel,
-        const int64_t * __restrict__ d_pos0 = nullptr) {
+        const int64_t * __restrict__ d_pos0 = nullptr, const int32_t * __restrict__ pt = nullptr) {
     __shared__ uint32_t sh_hist[2048];
     const int tid   = (int) threadIdx.x;
     const int warp  = tid >> 5;
     const int lane  = tid & 31;
-    const int n_vis = d_pos0 ? (int) (*d_pos0 + t_base + 1) : n_vis_base;
+    const int n_vis = nc_pt_cnt(d_pos0 ? (int) (*d_pos0 + t_base + 1) : n_vis_base, pt);   // local rows
     const bool do_h = (g_hist != nullptr) && (n_vis > n_sel);
 
     if (do_h) {
@@ -12153,7 +12473,7 @@ __global__ void indexer_scores_decode_128_h4_kernel(
     uint32_t z_cnt = 0u;
     for (int n = wid; n < n_vis; n += stride) {
         float k0, k1, k2, k3;
-        nc_load_idx_k_128_lane4(idx_k_cache, n, m, lane, k0, k1, k2, k3);
+        nc_load_idx_k_128_lane4(idx_k_cache, nc_pt_row(n, pt), m, lane, k0, k1, k2, k3);
 
         float d0 = q0.x * k0 + q0.y * k1 + q0.z * k2 + q0.w * k3;
         float d1 = q1.x * k0 + q1.y * k1 + q1.z * k2 + q1.w * k3;
@@ -12200,7 +12520,7 @@ __global__ void indexer_scores_decode_128_h4_kernel(
 __global__ void indexer_scores_fast_128_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
                                                const uint8_t * __restrict__ idx_k_cache, float * __restrict__ scores,
                                                int score_stride, int T, int n_vis_base, int t_base, int Ih, int mode,
-                                               const int64_t * __restrict__ d_pos0 = nullptr) {
+                                               const int64_t * __restrict__ d_pos0 = nullptr, const int32_t * __restrict__ pt = nullptr) {
     extern __shared__ float sh[];
     float * sh_q = sh;
     float * sh_w = sh_q + (size_t) T * (size_t) Ih * 128u;
@@ -12220,12 +12540,15 @@ __global__ void indexer_scores_fast_128_kernel(const float * __restrict__ idx_q,
     const int wid      = (int) blockIdx.x * n_warps + warp;
     const int stride   = (int) gridDim.x * n_warps;
 
-    for (int n = wid; n < n_vis_mx; n += stride) {
+    // n is the GPU-local row (scores are stored compactly), gr its global row (visibility, key address)
+    const int n_loc_mx = nc_pt_cnt(n_vis_mx, pt);
+    for (int n = wid; n < n_loc_mx; n += stride) {
+        const int gr = nc_pt_row(n, pt);
         float k0, k1, k2, k3;
-        nc_load_idx_k_128_lane4(idx_k_cache, n, m, lane, k0, k1, k2, k3);
+        nc_load_idx_k_128_lane4(idx_k_cache, gr, m, lane, k0, k1, k2, k3);
         if (Ih == 4) {
             for (int t = 0; t < T; ++t) {
-                if (n < n_vis0 + t) {
+                if (gr < n_vis0 + t) {
                     const float * qt = sh_q + (size_t) (t * 4) * 128u;
                     const float4 q0 = reinterpret_cast<const float4 *>(qt +   0u)[lane];
                     const float4 q1 = reinterpret_cast<const float4 *>(qt + 128u)[lane];
@@ -12255,7 +12578,7 @@ __global__ void indexer_scores_fast_128_kernel(const float * __restrict__ idx_q,
             }
         } else {
             for (int t = 0; t < T; ++t) {
-                if (n < n_vis0 + t) {
+                if (gr < n_vis0 + t) {
                     float sc = 0.0f;
                     for (int h = 0; h < Ih; ++h) {
                         const float4 q4 = reinterpret_cast<const float4 *>(sh_q + (size_t) (t * Ih + h) * 128u)[lane];
@@ -12294,7 +12617,7 @@ __global__ void indexer_scores_fast_128_kernel(const float * __restrict__ idx_q,
 template <int MODE>
 __global__ void indexer_scores_wmma_128_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
                                                const uint8_t * __restrict__ idx_k_cache, float * __restrict__ scores,
-                                               int score_stride, int T, int n_vis_base) {
+                                               int score_stride, int T, int n_vis_base, const int32_t * __restrict__ pt = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
     __trap();
 #else
@@ -12312,7 +12635,7 @@ __global__ void indexer_scores_wmma_128_kernel(const float * __restrict__ idx_q,
     const int t0   = (int) blockIdx.y * 16;
     const int m_t  = (T - t0 < 16) ? (T - t0) : 16;
     const int n_mx = n_vis_base + t0 + m_t - 1;
-    if (n0 >= n_mx) { return; }
+    if (nc_pt_row(n0, pt) >= n_mx) { return; }   // n0/gn are GPU-local rows, n_mx and n_vis_base global
 
     const int tid   = (int) threadIdx.x;
     const int warp  = tid >> 5;
@@ -12338,7 +12661,7 @@ __global__ void indexer_scores_wmma_128_kernel(const float * __restrict__ idx_q,
         {
             const int kr = tid >> 2;
             const int c8 = (tid & 3) * 8;
-            const int gn = n0 + kr;
+            const int gn = nc_pt_row(n0 + kr, pt);
             uint4 kv = make_uint4(0u, 0u, 0u, 0u);
             if (gn < n_mx) {
                 if constexpr (MODE == 1) {
@@ -12391,7 +12714,7 @@ __global__ void indexer_scores_wmma_128_kernel(const float * __restrict__ idx_q,
             const int dt  = w_col * 8 + sub * 4 + (e & 3);
             const int gn  = n0 + w_row * 16 + kr;
             const int tok = t0 + dt;
-            if (dt < m_t && gn < n_vis_base + tok) {
+            if (dt < m_t && nc_pt_row(gn, pt) < n_vis_base + tok) {
                 const float * d4 = warp_C + kr * 16 + (e & 3) * 4;
                 const float * w4 = s_w + dt * 4;
                 float sc = 0.0f;
@@ -12412,7 +12735,7 @@ __global__ void indexer_scores_wmma_128_kernel(const float * __restrict__ idx_q,
 template <int MODE>
 __global__ void indexer_scores_wmma_128_m32_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
                                                    const uint8_t * __restrict__ idx_k_cache, float * __restrict__ scores,
-                                                   int score_stride, int T, int n_vis_base) {
+                                                   int score_stride, int T, int n_vis_base, const int32_t * __restrict__ pt = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // Pascal (sm_6x): no WMMA; has_wmma is false, never launched
     __trap();
 #else
@@ -12430,7 +12753,7 @@ __global__ void indexer_scores_wmma_128_m32_kernel(const float * __restrict__ id
     const int t0   = (int) blockIdx.y * 32;
     const int m_t  = (T - t0 < 32) ? (T - t0) : 32;
     const int n_mx = n_vis_base + t0 + m_t - 1;
-    if (n0 >= n_mx) { return; }
+    if (nc_pt_row(n0, pt) >= n_mx) { return; }   // n0/gn are GPU-local rows, n_mx and n_vis_base global
 
     const int tid   = (int) threadIdx.x;
     const int warp  = tid >> 5;
@@ -12458,7 +12781,7 @@ __global__ void indexer_scores_wmma_128_m32_kernel(const float * __restrict__ id
         {
             const int kr = tid >> 2;
             const int c8 = (tid & 3) * 8;
-            const int gn = n0 + kr;
+            const int gn = nc_pt_row(n0 + kr, pt);
             uint4 kv = make_uint4(0u, 0u, 0u, 0u);
             if (gn < n_mx) {
                 if constexpr (MODE == 1) {
@@ -12518,7 +12841,7 @@ __global__ void indexer_scores_wmma_128_m32_kernel(const float * __restrict__ id
             const int dt  = w_col * 16 + sub * 4 + (e & 3);
             const int gn  = n0 + w_row * 16 + kr;
             const int tok = t0 + dt;
-            if (dt < m_t && gn < n_vis_base + tok) {
+            if (dt < m_t && nc_pt_row(gn, pt) < n_vis_base + tok) {
                 const float * d4 = warp_C + kr * 16 + (e & 3) * 4;
                 const float * w4 = s_w + dt * 4;
                 float sc = 0.0f;
@@ -12650,7 +12973,7 @@ __global__ void indexer_scores_wmma_128_f16_kernel(const float * __restrict__ id
 // Exact pivot + lock-free warp-aggregated gt gather + exact lowest-index tie-break for eq.
 __global__ void indexer_topk_batched_kernel(const float * __restrict__ scores, int score_stride,
                                             int n_vis_base, int t_base, int n_sel, int32_t * __restrict__ sel,
-                                            const int64_t * __restrict__ d_pos0 = nullptr) {
+                                            const int64_t * __restrict__ d_pos0 = nullptr, const int32_t * __restrict__ pt = nullptr) {
     __shared__ uint32_t hist[2048];
     __shared__ uint32_t s_warp_cnt[16];
     __shared__ uint32_t s_prefix;
@@ -12664,7 +12987,7 @@ __global__ void indexer_topk_batched_kernel(const float * __restrict__ scores, i
     const int lane  = tid & 31;
     const float * s_in = scores + (size_t) t * (size_t) score_stride;
     int32_t * sel_out  = sel + (size_t) t * (size_t) n_sel;
-    const int n_vis    = d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t);
+    const int n_vis    = nc_pt_cnt(d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t), pt);
 
     if (n_vis <= n_sel) {
         for (int i = tid; i < n_vis; i += 512) { sel_out[i] = (int32_t) i; }
@@ -12858,14 +13181,14 @@ __global__ void indexer_topk_hist_kernel(const float * __restrict__ scores, int 
                                          int n_vis_base, int t_base, int n_sel,
                                          uint32_t * __restrict__ g_hist,
                                          const uint32_t * __restrict__ state,
-                                         const int64_t * __restrict__ d_pos0 = nullptr) {
+                                         const int64_t * __restrict__ d_pos0 = nullptr, const int32_t * __restrict__ pt = nullptr) {
     __shared__ uint32_t sh_hist[2048];
     const int p     = (int) blockIdx.x;
     const int t     = (int) blockIdx.y;
     const int P     = (int) gridDim.x;
     const int tid   = (int) threadIdx.x;
     const int lane  = tid & 31;
-    const int n_vis = d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t);
+    const int n_vis = nc_pt_cnt(d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t), pt);
     if (n_vis <= n_sel) { return; }
 
     int lo = 0, hi = 0;
@@ -12940,13 +13263,13 @@ __global__ void indexer_topk_select_kernel(int n_vis_base, int t_base, int n_sel
                                            uint32_t * __restrict__ g_hist,
                                            uint32_t * __restrict__ state,
                                            int32_t * __restrict__ sel,
-                                           const int64_t * __restrict__ d_pos0 = nullptr) {
+                                           const int64_t * __restrict__ d_pos0 = nullptr, const int32_t * __restrict__ pt = nullptr) {
     __shared__ uint32_t s_warp_cnt[16];
     const int t     = (int) blockIdx.y;
     const int tid   = (int) threadIdx.x;
     const int warp  = tid >> 5;
     const int lane  = tid & 31;
-    const int n_vis = d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t);
+    const int n_vis = nc_pt_cnt(d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t), pt);
 
     constexpr int shift  = (PASS == 0) ? 21 : ((PASS == 1) ? 10 : 0);
     constexpr int n_bins = (PASS == 2) ? 1024 : 2048;
@@ -13022,7 +13345,7 @@ __global__ void indexer_topk_count_kernel(const float * __restrict__ scores, int
                                           int n_vis_base, int t_base, int n_sel,
                                           const uint32_t * __restrict__ state,
                                           uint32_t * __restrict__ counts,
-                                          const int64_t * __restrict__ d_pos0 = nullptr) {
+                                          const int64_t * __restrict__ d_pos0 = nullptr, const int32_t * __restrict__ pt = nullptr) {
     __shared__ uint32_t s_gt[8];
     __shared__ uint32_t s_eq[8];
     const int p     = (int) blockIdx.x;
@@ -13031,7 +13354,7 @@ __global__ void indexer_topk_count_kernel(const float * __restrict__ scores, int
     const int tid   = (int) threadIdx.x;
     const int warp  = tid >> 5;
     const int lane  = tid & 31;
-    const int n_vis = d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t);
+    const int n_vis = nc_pt_cnt(d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t), pt);
     if (n_vis <= n_sel) { return; }
 
     int lo = 0, hi = 0;
@@ -13089,7 +13412,7 @@ __global__ void indexer_topk_scatter_kernel(const float * __restrict__ scores, i
                                             const uint32_t * __restrict__ state,
                                             const uint32_t * __restrict__ counts,
                                             int32_t * __restrict__ sel,
-                                            const int64_t * __restrict__ d_pos0 = nullptr) {
+                                            const int64_t * __restrict__ d_pos0 = nullptr, const int32_t * __restrict__ pt = nullptr) {
     __shared__ uint32_t s_warp[16];
     const int p     = (int) blockIdx.x;
     const int t     = (int) blockIdx.y;
@@ -13097,7 +13420,7 @@ __global__ void indexer_topk_scatter_kernel(const float * __restrict__ scores, i
     const int tid   = (int) threadIdx.x;
     const int warp  = tid >> 5;
     const int lane  = tid & 31;
-    const int n_vis = d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t);
+    const int n_vis = nc_pt_cnt(d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t), pt);
     if (n_vis <= n_sel) { return; }
 
     const uint32_t * cnts = counts + (size_t) t * (size_t) (2 * kTopkMaxP);
@@ -13175,6 +13498,386 @@ __global__ void indexer_topk_scatter_kernel(const float * __restrict__ scores, i
         cur_eq += eq_step;
     }
 }
+
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+// ---- idxfast (MAYA_NC_IDX_FAST=1): prompt-chunk indexer scores fused with a streaming exact top-k -----------------
+// The reference path scores 32 query tokens per pass over the whole index, writes 32 x n_vis scores and reads them
+// five times (three histograms, count, scatter). Here the index is walked once per pass of up to ~1000 query tokens
+// in rounds of kFuseSlice rows; each key tile is read once per CTA and serves `tpc` tokens, and a score leaves the
+// score kernel only if it can still be among the token's top n_sel.
+//
+// Same scores: every (key row, query token) score is the same chain of 16x16x16 half->float mma_sync steps over
+// dims 0..127 in steps of 16 as indexer_scores_wmma_128(_m32)_kernel (key row at gn % 16 of its tile, the token's
+// four heads at ((tok - first token) % 4) * 4 of theirs, zero start, same __float22half2_rn of the queries, same
+// ReLU-weight epilogue expression); a matrix product element depends on its own row and column only.
+// Same selection: the reference keeps the first n_sel rows under (ord(score) descending, row ascending) and writes
+// [ord > pivot by row][ord == pivot by row]. An element outside the first n_sel of a subset is outside the first
+// n_sel of every superset, so after each round only the first n_sel of (kept so far + this round's rows) are kept.
+// Rounds go up in rows, so a later row with ord == tau (the n_sel-th kept ord) loses its tie to every kept row and
+// only ord > tau has to leave the score kernel once n_sel rows are kept. The kept list stays sorted by row (stable
+// compaction), which gives the tie-break and the output order.
+static constexpr int kFuseSlice = 16384;   // rows per round (512 threads x 32 mask bits in the merge)
+static constexpr int kFuseKS    = 136;     // shared-memory row stride of the staged keys / queries, in halves
+
+// Grid: dim3(kFuseSlice / 128, ceil(T / tpc)), 256 threads; warp w holds the 16 keys n0 + 16 w .. of its tile as
+// eight A fragments for the whole CTA and walks the CTA's tokens four at a time.
+// st[t * 4 + 0] = rows kept for token t, st[t * 4 + 1] = tau (meaningful once n_sel rows are kept).
+// Out: mask16[t * 1024 + (row - r0) / 16] bit (row - r0) % 16 = the row's score was written to
+// dense[t * kFuseSlice + row - r0]. Every mask word of every token of the pass is written.
+// index stripe: a slice is one page of the GPU's own (a round = one local page, pages in ascending global
+// order); r0 counts the GPU's local rows and koff = the page's global first row - r0 turns a local row into the
+// global row that the key address and the causal bound use. koff = 0: one owner, as before.
+__global__ void indexer_fuse_score_kernel(const float * __restrict__ idx_q, const float * __restrict__ idx_w,
+                                          const uint8_t * __restrict__ idx_k_cache, int r0, int T, int n_vis_base,
+                                          int tpc, const uint32_t * __restrict__ st, uint16_t * __restrict__ mask16,
+                                          float * __restrict__ dense, int n_sel, int koff = 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700  // no WMMA; never launched (has_wmma is false)
+    __trap();
+#else
+    using namespace nvcuda;
+    alignas(16) __shared__ __half s_kq[128 * kFuseKS];   // the 128 keys first, then 128 query rows per token group
+    __shared__ float    s_c[8 * 256];
+    __shared__ float    s_w[32 * 4];
+    __shared__ uint32_t s_tau[32];
+    __shared__ uint32_t s_full[32];
+
+    const int tid  = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int k16  = (int) blockIdx.x * 8 + warp;        // this warp's 16-key group in the slice
+    const int n0   = r0 + (int) blockIdx.x * 128;
+    const int tA   = (int) blockIdx.y * tpc;
+    const int tE   = (T < tA + tpc) ? T : (tA + tpc);
+    const int n_mx = n_vis_base + T - 1;                 // index rows written so far
+    if (n0 + koff >= n_vis_base + tE - 1) {              // no token of this CTA sees the tile
+        const int cnt = (tE - tA) * 8;
+        for (int i = tid; i < cnt; i += 256) {
+            mask16[(size_t) (tA + (i >> 3)) * 1024u + (size_t) ((int) blockIdx.x * 8 + (i & 7))] = (uint16_t) 0;
+        }
+        return;
+    }
+
+    for (int i = tid; i < 128 * 16; i += 256) {
+        const int kr = i >> 4;
+        const int c  = i & 15;
+        const int gn = n0 + koff + kr;                   // global row
+        uint4 kv = make_uint4(0u, 0u, 0u, 0u);
+        if (gn < n_mx) {
+            kv = __ldg(reinterpret_cast<const uint4 *>(idx_k_cache + (size_t) gn * 256u + (size_t) c * 16u));
+        }
+        *reinterpret_cast<uint4 *>(s_kq + kr * kFuseKS + c * 8) = kv;
+    }
+    __syncthreads();
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        wmma::load_matrix_sync(fa[k], s_kq + warp * 16 * kFuseKS + k * 16, kFuseKS);
+    }
+    __syncthreads();
+
+    for (int tg = tA; tg < tE; tg += 32) {
+        const int m_t    = (tE - tg < 32) ? (tE - tg) : 32;
+        const int q_rows = m_t * 4;
+        for (int i = tid; i < 128 * 16; i += 256) {
+            const int qr = i >> 4;
+            const int c  = i & 15;
+            uint4 * dst4 = reinterpret_cast<uint4 *>(s_kq + qr * kFuseKS + c * 8);
+            if (qr < q_rows) {
+                const float * qp = idx_q + (size_t) (tg * 4 + qr) * 128u + (size_t) (c * 8);
+                const float4 f0 = __ldg(reinterpret_cast<const float4 *>(qp));
+                const float4 f1 = __ldg(reinterpret_cast<const float4 *>(qp + 4));
+                __half2 h[4];
+                h[0] = __float22half2_rn(make_float2(f0.x, f0.y));
+                h[1] = __float22half2_rn(make_float2(f0.z, f0.w));
+                h[2] = __float22half2_rn(make_float2(f1.x, f1.y));
+                h[3] = __float22half2_rn(make_float2(f1.z, f1.w));
+                *dst4 = *reinterpret_cast<const uint4 *>(h);
+            } else {
+                *dst4 = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        if (tid < 128) {
+            const int dt = tid >> 2;
+            const int h  = tid & 3;
+            s_w[tid] = (dt < m_t) ? idx_w[(size_t) (tg + dt) * 4u + (size_t) h] : 0.0f;
+        }
+        if (tid < 32) {
+            uint32_t c = 0u, ta = 0u;
+            if (tid < m_t) {
+                c  = st[(size_t) (tg + tid) * 4u];
+                ta = st[(size_t) (tg + tid) * 4u + 1u];
+            }
+            s_full[tid] = (c >= (uint32_t) n_sel) ? 1u : 0u;
+            s_tau[tid]  = ta;
+        }
+        __syncthreads();
+
+        float * warp_C = s_c + warp * 256;
+        for (int sub = 0; sub < 8; ++sub) {
+            if (sub * 4 >= m_t) { break; }
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float>                fc;
+            wmma::fill_fragment(fc, 0.0f);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                wmma::load_matrix_sync(fb, s_kq + (sub * 16) * kFuseKS + k * 16, kFuseKS);
+                wmma::mma_sync(fc, fa[k], fb, fc);
+            }
+            wmma::store_matrix_sync(warp_C, fc, 16, wmma::mem_row_major);
+            __syncwarp();
+            bool p0 = false, p1 = false;
+            // 16 keys x 4 tokens (each token has 4 consecutive head columns) = 64 (key, token) outputs per warp
+            for (int e = lane; e < 64; e += 32) {
+                const int kr  = e >> 2;
+                const int dt  = sub * 4 + (e & 3);
+                const int gn  = n0 + warp * 16 + kr;     // local row (its slot in dense / mask16)
+                const int tok = tg + dt;
+                bool pass = false;
+                if (dt < m_t && gn + koff < n_vis_base + tok) {
+                    const float * d4 = warp_C + kr * 16 + (e & 3) * 4;
+                    const float * w4 = s_w + dt * 4;
+                    float sc = 0.0f;
+                    if (d4[0] > 0.0f) { sc += w4[0] * d4[0]; }
+                    if (d4[1] > 0.0f) { sc += w4[1] * d4[1]; }
+                    if (d4[2] > 0.0f) { sc += w4[2] * d4[2]; }
+                    if (d4[3] > 0.0f) { sc += w4[3] * d4[3]; }
+                    if (s_full[dt] == 0u || nc_float_to_ord(sc) > s_tau[dt]) {
+                        dense[(size_t) tok * (size_t) kFuseSlice + (size_t) (gn - r0)] = sc;
+                        pass = true;
+                    }
+                }
+                if (e < 32) { p0 = pass; } else { p1 = pass; }
+            }
+            const uint32_t b0 = __ballot_sync(0xffffffffu, p0);   // bit kr * 4 + j: key kr (0..7), token sub * 4 + j
+            const uint32_t b1 = __ballot_sync(0xffffffffu, p1);   // the same for keys 8..15
+            if (lane < 4 && sub * 4 + lane < m_t) {
+                uint32_t mk = 0u;
+                #pragma unroll
+                for (int kr = 0; kr < 8; ++kr) {
+                    mk |= ((b0 >> (kr * 4 + lane)) & 1u) << kr;
+                    mk |= ((b1 >> (kr * 4 + lane)) & 1u) << (kr + 8);
+                }
+                mask16[(size_t) (tg + sub * 4 + lane) * 1024u + (size_t) k16] = (uint16_t) mk;
+            }
+            __syncwarp();
+        }
+        __syncthreads();
+    }
+#endif
+}
+
+// exclusive prefix sum of v over the 512 threads of the block (thread order) and the block total
+__device__ __forceinline__ uint32_t nc_fuse_scan512(uint32_t v, uint32_t * s_ws, uint32_t & total) {
+    const int lane = (int) (threadIdx.x & 31u);
+    const int warp = (int) (threadIdx.x >> 5);
+    uint32_t inc = v;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const uint32_t x = __shfl_up_sync(0xffffffffu, inc, off);
+        if (lane >= off) { inc += x; }
+    }
+    if (lane == 31) { s_ws[warp] = inc; }
+    __syncthreads();
+    uint32_t base = 0u, tot = 0u;
+    #pragma unroll
+    for (int w = 0; w < 16; ++w) {
+        const uint32_t x = s_ws[w];
+        if (w < warp) { base += x; }
+        tot += x;
+    }
+    __syncthreads();
+    total = tot;
+    return base + inc - v;
+}
+
+// One block of 512 threads per query token: the first n_sel under (ord descending, row ascending) of
+// [kept list (row_in / sc_in, st count, sorted by row)] + [this round's rows (mask bits, dense scores; all above
+// the list's rows)]. Thread i owns list entries 4 i .. 4 i + 3 and slice rows 32 i .. 32 i + 31, so thread order is
+// row order. sel == nullptr: writes the kept rows sorted by row to row_out / sc_out and the new count and tau.
+// sel != nullptr (last round): writes the selection, [ord > pivot by row][ord == pivot by row]. Needs n_sel <= 2048.
+__global__ void indexer_fuse_merge_kernel(const uint32_t * __restrict__ mask, const float * __restrict__ dense,
+                                          const int32_t * __restrict__ row_in, const float * __restrict__ sc_in,
+                                          int32_t * __restrict__ row_out, float * __restrict__ sc_out,
+                                          uint32_t * __restrict__ st, int r0, int n_sel, int32_t * __restrict__ sel) {
+    __shared__ uint32_t hist[2048];
+    __shared__ uint32_t s_ws[16];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_rem;
+    const size_t   t       = (size_t) blockIdx.x;
+    const int      tid     = (int) threadIdx.x;
+    const uint32_t cnt_old = st[t * 4u];
+    const uint32_t m       = mask[t * 512u + (size_t) tid];
+    const float *   dn = dense + t * (size_t) kFuseSlice + (size_t) tid * 32u;
+    const int32_t * ri = row_in + t * (size_t) n_sel;
+    const float *   si = sc_in + t * (size_t) n_sel;
+    const bool      fin = (sel != nullptr);
+
+    uint32_t oo[4] = {0u, 0u, 0u, 0u};
+    int n_old = 0;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t i = (uint32_t) tid * 4u + (uint32_t) k;
+        if (i < cnt_old) { oo[k] = nc_float_to_ord(si[i]); n_old = k + 1; }
+    }
+
+    uint32_t new_tot = 0u;
+    (void) nc_fuse_scan512((uint32_t) __popc(m), s_ws, new_tot);
+    const uint32_t m_tot = cnt_old + new_tot;
+    if (new_tot == 0u && !fin) {   // nothing new: the list as it is (count and tau stay)
+        for (int k = 0; k < n_old; ++k) {
+            const size_t i = t * (size_t) n_sel + (size_t) tid * 4u + (size_t) k;
+            row_out[i] = ri[(size_t) tid * 4u + (size_t) k];
+            sc_out[i]  = si[(size_t) tid * 4u + (size_t) k];
+        }
+        return;
+    }
+
+    // pivot = the n_sel-th largest ord, need = how many rows with ord == pivot are kept (3-pass radix select);
+    // fewer than n_sel candidates: everything is kept
+    uint32_t pivot = 0u, need = 0xffffffffu;
+    if (m_tot >= (uint32_t) n_sel) {
+        if (tid == 0) { s_prefix = 0u; s_rem = (uint32_t) n_sel; }
+        __syncthreads();
+        for (int pass = 0; pass < 3; ++pass) {
+            const int      shift    = (pass == 0) ? 21 : ((pass == 1) ? 10 : 0);
+            const int      n_bins   = (pass == 2) ? 1024 : 2048;
+            const uint32_t bin_mask = (pass == 2) ? 1023u : 2047u;
+            const uint32_t pfx_mask = (pass == 0) ? 0u : ((pass == 1) ? 0xffe00000u : 0xfffffc00u);
+            const uint32_t pfx      = s_prefix;
+            const uint32_t rem      = s_rem;
+            for (int b = tid; b < n_bins; b += 512) { hist[b] = 0u; }
+            __syncthreads();
+            for (int k = 0; k < n_old; ++k) {
+                if ((oo[k] & pfx_mask) == pfx) { atomicAdd(&hist[(oo[k] >> shift) & bin_mask], 1u); }
+            }
+            for (uint32_t mm = m; mm != 0u; mm &= mm - 1u) {
+                const uint32_t o = nc_float_to_ord(dn[__ffs((int) mm) - 1]);
+                if ((o & pfx_mask) == pfx) { atomicAdd(&hist[(o >> shift) & bin_mask], 1u); }
+            }
+            __syncthreads();
+            const int base_d = tid * 4;   // this thread's four bins, from the top bin down
+            uint32_t v[4] = {0u, 0u, 0u, 0u};
+            if (base_d < n_bins) {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) { v[k] = hist[n_bins - 1 - (base_d + k)]; }
+            }
+            uint32_t tot = 0u;
+            uint32_t cur = nc_fuse_scan512(v[0] + v[1] + v[2] + v[3], s_ws, tot);
+            if (base_d < n_bins) {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const uint32_t nxt = cur + v[k];
+                    if (cur < rem && nxt >= rem) {
+                        s_prefix = pfx | ((uint32_t) (n_bins - 1 - (base_d + k)) << shift);
+                        s_rem    = rem - cur;
+                    }
+                    cur = nxt;
+                }
+            }
+            __syncthreads();
+        }
+        pivot = s_prefix;
+        need  = s_rem;
+    }
+
+    uint32_t g_o = 0u, e_o = 0u, g_n = 0u, e_n = 0u;
+    for (int k = 0; k < n_old; ++k) {
+        if (oo[k] > pivot) { ++g_o; } else if (oo[k] == pivot) { ++e_o; }
+    }
+    for (uint32_t mm = m; mm != 0u; mm &= mm - 1u) {
+        const uint32_t o = nc_float_to_ord(dn[__ffs((int) mm) - 1]);
+        if (o > pivot) { ++g_n; } else if (o == pivot) { ++e_n; }
+    }
+    // (packed: counts of ord > pivot in the low half, of ord == pivot in the high half; at most 18432 each)
+    uint32_t tot_o = 0u, tot_n = 0u;
+    const uint32_t bo = nc_fuse_scan512(g_o | (e_o << 16), s_ws, tot_o);
+    const uint32_t bn = nc_fuse_scan512(g_n | (e_n << 16), s_ws, tot_n);
+    const uint32_t g_all = (tot_o & 0xffffu) + (tot_n & 0xffffu);
+    int32_t * ro = fin ? (sel + t * (size_t) n_sel) : (row_out + t * (size_t) n_sel);
+    float *   so = sc_out + t * (size_t) n_sel;
+
+    uint32_t gb = bo & 0xffffu, eb = bo >> 16;   // rows before this one with ord > pivot / ord == pivot
+    for (int k = 0; k < n_old; ++k) {
+        const size_t   i = (size_t) tid * 4u + (size_t) k;
+        const uint32_t o = oo[k];
+        if (o > pivot) {
+            const uint32_t pos = fin ? gb : gb + (eb < need ? eb : need);
+            if (pos < (uint32_t) n_sel) { ro[pos] = ri[i]; if (!fin) { so[pos] = si[i]; } }
+            ++gb;
+        } else if (o == pivot) {
+            if (eb < need) {
+                const uint32_t pos = fin ? g_all + eb : gb + eb;
+                if (pos < (uint32_t) n_sel) { ro[pos] = ri[i]; if (!fin) { so[pos] = si[i]; } }
+            }
+            ++eb;
+        }
+    }
+    gb = (tot_o & 0xffffu) + (bn & 0xffffu);
+    eb = (tot_o >> 16) + (bn >> 16);
+    for (uint32_t mm = m; mm != 0u; mm &= mm - 1u) {
+        const int      b   = __ffs((int) mm) - 1;
+        const float    sc  = dn[b];
+        const uint32_t o   = nc_float_to_ord(sc);
+        const int32_t  row = (int32_t) (r0 + tid * 32 + b);
+        if (o > pivot) {
+            const uint32_t pos = fin ? gb : gb + (eb < need ? eb : need);
+            if (pos < (uint32_t) n_sel) { ro[pos] = row; if (!fin) { so[pos] = sc; } }
+            ++gb;
+        } else if (o == pivot) {
+            if (eb < need) {
+                const uint32_t pos = fin ? g_all + eb : gb + eb;
+                if (pos < (uint32_t) n_sel) { ro[pos] = row; if (!fin) { so[pos] = sc; } }
+            }
+            ++eb;
+        }
+    }
+    if (tid == 0) {
+        st[t * 4u]      = (m_tot >= (uint32_t) n_sel) ? (uint32_t) n_sel : m_tot;
+        st[t * 4u + 1u] = pivot;
+    }
+}
+
+// index stripe: a GPU's kept list after its last round (rows sorted by row, with their scores; st count) as a
+// candidate record for the chain merge: n_sel global rows, then n_sel ords; unused entries (row INT_MAX, ord 0).
+__global__ void nc_str_fuse_rec_kernel(const int32_t * __restrict__ rows, const float * __restrict__ sc,
+                                       const uint32_t * __restrict__ st, int n_sel, int32_t * __restrict__ rec) {
+    const size_t    t   = (size_t) blockIdx.x;
+    const uint32_t  cnt = st[t * 4u];
+    const int32_t * r   = rows + t * (size_t) n_sel;
+    const float *   s   = sc + t * (size_t) n_sel;
+    int32_t *       c   = rec + t * (size_t) (2 * n_sel);
+    for (int i = (int) threadIdx.x; i < n_sel; i += (int) blockDim.x) {
+        if ((uint32_t) i < cnt) {
+            c[i]         = r[i];
+            c[n_sel + i] = (int32_t) nc_float_to_ord(s[i]);
+        } else {
+            c[i]         = INT_MAX;
+            c[n_sel + i] = 0;
+        }
+    }
+}
+
+// debug (MAYA_NC_IDX_SEL_DUMP): per query token, an order-dependent hash and a plain sum of its selected rows
+__global__ void nc_sel_hash_kernel(const int32_t * __restrict__ sel, int topk, uint64_t * __restrict__ out) {
+    __shared__ uint64_t s_h[256];
+    __shared__ uint64_t s_s[256];
+    const int32_t * row = sel + (size_t) blockIdx.x * (size_t) topk;
+    uint64_t h = 0ull, sm = 0ull;
+    for (int i = (int) threadIdx.x; i < topk; i += (int) blockDim.x) {
+        const uint64_t v = (uint64_t) (uint32_t) row[i] + 1ull;
+        h  += v * (0x9e3779b97f4a7c15ull * (uint64_t) (i + 1) | 1ull);
+        sm += v;
+    }
+    s_h[threadIdx.x] = h;
+    s_s[threadIdx.x] = sm;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int i = 1; i < (int) blockDim.x; ++i) { h += s_h[i]; sm += s_s[i]; }
+        out[(size_t) blockIdx.x * 2u]      = h;
+        out[(size_t) blockIdx.x * 2u + 1u] = sm;
+    }
+}
+#endif
 
 __device__ __forceinline__ void nc_load_kv_256_lane8(const uint8_t * row_ptr, int m, int lane, float out[8]) {
     if (m == 1) {
@@ -14433,7 +15136,212 @@ __global__ void nc_bc_wait_kernel(const uint32_t * flag, const uint32_t * __rest
     __threadfence_system();
 }
 
-// dense selections (rows 0..n-1) for a chunk's early queries that see fewer rows than top-k
+// index shard: each GPU's local top-k becomes a candidate list, the lists are exchanged over P2P
+// and every GPU merges them into the selection the one-GPU path makes.
+//
+// The one-GPU top-k orders rows by (ord(score) descending, row ascending), keeps the first n_sel and writes them as
+// [rows with ord > pivot, by row][rows with ord == pivot, by row], pivot = the n_sel-th largest ord. A row among the
+// global first n_sel is among the first n_sel of its own shard (fewer rows beat it there), so the union of the
+// shard lists holds the global selection, and the first n_sel of the union under the same order are that selection.
+//
+// Pack: one block per query token. Sorts the shard's local selection by row (the local order is local-gt rows then
+// local-eq rows; local row order is global row order) and writes one record: n_sel global rows, then n_sel ords.
+// Unused entries are (row INT_MAX, ord 0): ord 0 is the lowest ord and INT_MAX the highest row, so they come last.
+__global__ void nc_str_pack_kernel(const int32_t * __restrict__ lsel, const float * __restrict__ scores,
+                                   int score_stride, int n_vis_base, int t_base, int n_sel, int n2, const int32_t * __restrict__ pt,
+                                   int32_t * __restrict__ cand, const int64_t * __restrict__ d_pos0) {
+    extern __shared__ int32_t s_sort[];
+    const int t     = (int) blockIdx.x;
+    const int n_vis = d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t);
+    const int n_loc = nc_pt_cnt(n_vis, pt);
+    const int cnt   = n_loc < n_sel ? (n_loc < 0 ? 0 : n_loc) : n_sel;
+    const int32_t * row = lsel + (size_t) t * (size_t) n_sel;
+    for (int i = (int) threadIdx.x; i < n2; i += (int) blockDim.x) {
+        int32_t v = INT_MAX;
+        if (i < cnt) {
+            v = (n_loc <= n_sel) ? (int32_t) i : row[i];   // few rows: all of them, in order
+            if (v < 0 || v >= n_loc) { v = INT_MAX; }
+        }
+        s_sort[i] = v;
+    }
+    __syncthreads();
+    if (n_loc > n_sel) {   // (n_loc <= n_sel: the local top-k wrote rows 0..n_loc-1 in order)
+        for (int k = 2; k <= n2; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                for (int i = (int) threadIdx.x; i < n2; i += (int) blockDim.x) {
+                    const int ixj = i ^ j;
+                    if (ixj > i) {
+                        const int32_t a = s_sort[i], b = s_sort[ixj];
+                        const bool    up = ((i & k) == 0);
+                        if ((a > b) == up) { s_sort[i] = b; s_sort[ixj] = a; }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+    int32_t *     c  = cand + (size_t) t * (size_t) (2 * n_sel);
+    const float * sc = scores + (size_t) t * (size_t) score_stride;
+    for (int i = (int) threadIdx.x; i < n_sel; i += (int) blockDim.x) {
+        const int32_t v = s_sort[i];
+        if (v == INT_MAX) {
+            c[i] = INT_MAX;
+            c[n_sel + i] = 0;
+        } else {
+            c[i] = (int32_t) nc_pt_row(v, pt);
+            c[n_sel + i] = (int32_t) nc_float_to_ord(sc[v]);
+        }
+    }
+}
+
+// Merge: one block of 512 threads per query token over two records (la, lb; each sorted by row). The GPUs form a
+// chain (0018b): GPU i merges the record it got from GPU i-1 with its own and passes the result on as a record
+// (rec_out: the kept candidates sorted by row, with their ords); the last GPU writes the selection (sel).
+// The first n_sel of (first n_sel of A+B) + C are the first n_sel of A+B+C, so the chain is exact. 3-pass radix select of the pivot over every candidate ord, then each kept candidate's output slot
+// is its rank by row among the kept ones: the number of gt (or eq) candidates on lower rows, summed over the lists
+// from per-list prefix counts and a lower bound of its row in each other list (rows are unique across lists).
+// Needs n_lists * n_sel <= 8192.
+__global__ void nc_str_merge_kernel(const int32_t * __restrict__ la, const int32_t * __restrict__ lb,
+                                    int n_vis_base, int t_base, int n_sel, int32_t * __restrict__ sel,
+                                    int32_t * __restrict__ rec_out, const int64_t * __restrict__ d_pos0) {
+    const int n_lists = 2;
+    __shared__ uint32_t hist[2048];
+    __shared__ uint16_t s_pg[8192];
+    __shared__ uint16_t s_pe[8192];
+    __shared__ uint32_t s_wg[16];
+    __shared__ uint32_t s_we[16];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_rem;
+    const int t     = (int) blockIdx.x;
+    const int tid   = (int) threadIdx.x;
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int n_vis = d_pos0 ? (int) (*d_pos0 + t_base + t + 1) : (n_vis_base + t);
+    int32_t * sel_out = sel ? sel + (size_t) t * (size_t) n_sel : nullptr;
+    if (n_vis <= n_sel) {   // (every row is taken: the last GPU writes them, nobody reads a record)
+        if (sel_out) { for (int i = tid; i < n_vis; i += 512) { sel_out[i] = (int32_t) i; } }
+        return;
+    }
+    const int    M   = n_lists * n_sel;
+    const size_t rec = (size_t) t * (size_t) (2 * n_sel);
+    int32_t * r_out = rec_out ? rec_out + rec : nullptr;
+    if (r_out) {   // fewer than n_sel candidates so far: the rest of the record stays (row INT_MAX, ord 0)
+        for (int i = tid; i < n_sel; i += 512) { r_out[i] = INT_MAX; r_out[n_sel + i] = 0; }
+    }
+    #define NC_SHD_ROWS(a) (((a) == 0 ? la : lb) + rec)
+    #define NC_SHD_ORD(a, k) ((uint32_t) (((a) == 0 ? la : lb) + rec)[n_sel + (k)])
+
+    if (tid == 0) { s_prefix = 0u; s_rem = (uint32_t) n_sel; }
+    __syncthreads();
+    for (int pass = 0; pass < 3; ++pass) {
+        const int      shift    = (pass == 0) ? 21 : ((pass == 1) ? 10 : 0);
+        const int      n_bins   = (pass == 2) ? 1024 : 2048;
+        const uint32_t bin_mask = (pass == 2) ? 1023u : 2047u;
+        const uint32_t pfx_mask = (pass == 0) ? 0u : ((pass == 1) ? 0xffe00000u : 0xfffffc00u);
+        const uint32_t pfx      = s_prefix;
+        const uint32_t rem      = s_rem;
+        for (int b = tid; b < n_bins; b += 512) { hist[b] = 0u; }
+        __syncthreads();
+        for (int e = tid; e < M; e += 512) {
+            const int a = e / n_sel;
+            const uint32_t o = NC_SHD_ORD(a, e - a * n_sel);
+            if ((o & pfx_mask) == pfx) { atomicAdd(&hist[(o >> shift) & bin_mask], 1u); }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t cur = 0u;
+            for (int b = n_bins - 1; b >= 0; --b) {
+                const uint32_t nxt = cur + hist[b];
+                if (cur < rem && nxt >= rem) {
+                    s_prefix = pfx | ((uint32_t) b << shift);
+                    s_rem    = rem - cur;
+                    break;
+                }
+                cur = nxt;
+            }
+        }
+        __syncthreads();
+    }
+    const uint32_t pivot = s_prefix;
+
+    // exclusive prefix counts of gt / eq candidates over the concatenated lists
+    const int C  = (M + 511) / 512;
+    const int e0 = tid * C;
+    const int e1 = (e0 + C < M) ? (e0 + C) : M;
+    uint32_t my_g = 0u, my_e = 0u;
+    for (int e = e0; e < e1; ++e) {
+        const int a = e / n_sel;
+        const uint32_t o = NC_SHD_ORD(a, e - a * n_sel);
+        if (o > pivot) { ++my_g; } else if (o == pivot) { ++my_e; }
+    }
+    uint32_t inc_g = my_g, inc_e = my_e;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const uint32_t vg = __shfl_up_sync(0xffffffffu, inc_g, off);
+        const uint32_t ve = __shfl_up_sync(0xffffffffu, inc_e, off);
+        if (lane >= off) { inc_g += vg; inc_e += ve; }
+    }
+    if (lane == 31) { s_wg[warp] = inc_g; s_we[warp] = inc_e; }
+    __syncthreads();
+    uint32_t base_g = 0u, base_e = 0u, gt_tot = 0u, eq_tot = 0u;
+    #pragma unroll
+    for (int w = 0; w < 16; ++w) {
+        const uint32_t g = s_wg[w], q = s_we[w];
+        if (w < warp) { base_g += g; base_e += q; }
+        gt_tot += g; eq_tot += q;
+    }
+    {
+        uint32_t cg = base_g + inc_g - my_g, ce = base_e + inc_e - my_e;
+        for (int e = e0; e < e1; ++e) {
+            const int a = e / n_sel;
+            const uint32_t o = NC_SHD_ORD(a, e - a * n_sel);
+            s_pg[e] = (uint16_t) cg;
+            s_pe[e] = (uint16_t) ce;
+            if (o > pivot) { ++cg; } else if (o == pivot) { ++ce; }
+        }
+    }
+    __syncthreads();
+    const uint32_t eq_need = (gt_tot < (uint32_t) n_sel) ? ((uint32_t) n_sel - gt_tot) : 0u;
+
+    for (int e = e0; e < e1; ++e) {
+        const int a = e / n_sel;
+        const int k = e - a * n_sel;
+        const uint32_t o = NC_SHD_ORD(a, k);
+        if (o < pivot) { continue; }
+        const int32_t r = NC_SHD_ROWS(a)[k];
+        uint32_t rg = 0u, re = 0u;
+        for (int b = 0; b < n_lists; ++b) {
+            int x = k;
+            if (b != a) {   // lower bound of r in list b
+                const int32_t * rb = NC_SHD_ROWS(b);
+                int lo = 0, hi = n_sel;
+                while (lo < hi) {
+                    const int mid = (lo + hi) >> 1;
+                    if (rb[mid] < r) { lo = mid + 1; } else { hi = mid; }
+                }
+                x = lo;
+            }
+            const int i0 = b * n_sel, i1 = i0 + x;
+            const uint32_t g1 = (i1 < M) ? (uint32_t) s_pg[i1] : gt_tot;
+            const uint32_t q1 = (i1 < M) ? (uint32_t) s_pe[i1] : eq_tot;
+            rg += g1 - (uint32_t) s_pg[i0];
+            re += q1 - (uint32_t) s_pe[i0];
+        }
+        if (r_out) {   // record: kept candidates by row (gt and kept eq interleaved)
+            if (r != INT_MAX && (o > pivot || re < eq_need)) {
+                const uint32_t p = rg + (re < eq_need ? re : eq_need);
+                if (p < (uint32_t) n_sel) { r_out[p] = r; r_out[n_sel + p] = (int32_t) o; }
+            }
+        } else if (o > pivot) {
+            if (rg < (uint32_t) n_sel) { sel_out[rg] = r; }
+        } else if (re < eq_need) {
+            sel_out[gt_tot + re] = r;
+        }
+    }
+    #undef NC_SHD_ROWS
+    #undef NC_SHD_ORD
+}
+
 __global__ void nc_sel_dense_kernel(int32_t * __restrict__ sel, int topk, int n_vis0) {
     const int nv = n_vis0 + (int) blockIdx.x;
     int32_t * row = sel + (size_t) blockIdx.x * (size_t) topk;
@@ -14713,6 +15621,227 @@ __global__ void mqa_merge_256_kernel(const float * __restrict__ part_o, const fl
     }
     out[(size_t) (t * H + h) * 256u + (size_t) d] = (gsum > 0.0f) ? (acc / gsum) : 0.0f;
 }
+
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+// batch merge (MAYA_NC_BATCH_MERGE): a batched decode step's rows belong to several sequences. These two kernels are
+// kv_store_kernel and mqa_splitk_256_kernel<false> with the per-sequence arguments (caches, host rows, first
+// position, K/V type) read per row from a small table passed by value, so one launch serves every row group where
+// the step made one launch per group. A row's arithmetic is the one of those kernels, operation for operation.
+static constexpr int kRowSetMax = 8;   // = kVerifyWindow
+struct NcStoreRows {
+    uint8_t * dst[kRowSetMax];   // the row's sequence: VRAM cache (nullptr with no ram: the row is not stored here)
+    uint8_t * ram[kRowSetMax];   // ... its host rows (K/V streaming), or nullptr
+    int64_t   pos0[kRowSetMax];  // ... its first position of this step
+    int32_t   t[kRowSetMax];     // the row's place in its group
+    int32_t   n[kRowSetMax];     // the group's rows
+    int32_t   mode[kRowSetMax];
+};
+// d_pos (batch graph, MAYA_NC_BATCH_GRAPH): the rows' first positions in device memory ([row]), read instead of the
+// table's, so a captured launch serves every later step of the same conversations; nullptr: the table's.
+__global__ void kv_store_rows_kernel(NcStoreRows rs, const float * __restrict__ src_base, int dim, int64_t kv_res,
+                                     const int64_t * __restrict__ d_pos) {
+    const int r      = (int) blockIdx.y;
+    const int lane   = (int) (threadIdx.x & 31);
+    const int b      = (int) blockIdx.x;
+    const int idx    = b * 32 + lane;
+    const bool active = idx < dim;
+    uint8_t * const dst_base = rs.dst[r];
+    uint8_t * const ram_base = rs.ram[r];
+    if (dst_base == nullptr && ram_base == nullptr) { return; }
+    const float * src = src_base + (size_t) r * dim;
+    const int64_t pos0 = d_pos ? d_pos[r] : rs.pos0[r];
+    const int64_t row  = pos0 + rs.t[r];
+    const int     m    = kv_effective_mode(rs.mode[r], dim);
+    const size_t  rb   = kv_row_bytes_dev(m, dim);
+    const float   v    = active ? src[idx] : 0.0f;
+
+    uint8_t * dst_vram = nullptr;
+    uint8_t * dst_ram  = nullptr;
+    if (kv_res > 0 && ram_base != nullptr) {
+        const int64_t n_stored = pos0 + (int64_t) rs.n[r];
+        const int64_t ring_lo  = (n_stored > kv_res) ? (n_stored - kv_res) : 0;
+        dst_ram = ram_base + (size_t) row * rb;
+        if (row >= ring_lo) {
+            dst_vram = dst_base + (size_t) (row % kv_res) * rb;
+        }
+    } else {
+        dst_vram = dst_base + (size_t) row * rb;
+    }
+
+    if (m == 0) {
+        if (active) {
+            if (dst_vram) { reinterpret_cast<float *>(dst_vram)[idx] = v; }
+            if (dst_ram)  { reinterpret_cast<float *>(dst_ram)[idx]  = v; }
+        }
+    } else if (m == 1) {
+        if (active) {
+            const __half vh = __float2half_rn(v);
+            if (dst_vram) { reinterpret_cast<__half *>(dst_vram)[idx] = vh; }
+            if (dst_ram)  { reinterpret_cast<__half *>(dst_ram)[idx]  = vh; }
+        }
+    } else {
+        uint8_t * blk0 = dst_vram ? (dst_vram + (size_t) b * 34u) : nullptr;
+        uint8_t * blk1 = dst_ram  ? (dst_ram  + (size_t) b * 34u) : nullptr;
+        kv_quantize_q8_warp(v, lane, active, blk0, blk1);
+    }
+}
+
+struct NcAttnRows {
+    const uint8_t * kc[kRowSetMax];     // the row's sequence: K and V caches of this layer on this GPU
+    const uint8_t * vc[kRowSetMax];
+    const uint8_t * k_ram[kRowSetMax];  // ... their host rows (K/V streaming), or nullptr
+    const uint8_t * v_ram[kRowSetMax];
+    int64_t         pos0[kRowSetMax];   // ... its first position of this step
+    int32_t         t[kRowSetMax];      // the row's place in its group
+    int32_t         n[kRowSetMax];      // the group's rows
+    int32_t         mode[kRowSetMax];
+    int32_t         use_sel[kRowSetMax];  // the row reads its selection (sel row r), else its first n_vis rows
+};
+// Grid: dim3(kMqaSplits, rows, (H + 3) / 4), Block: 128 threads. q, sel, part_o, part_ml are indexed by the step's row.
+__global__ void mqa_splitk_256_rows_kernel(NcAttnRows rs, const float * __restrict__ q, const int32_t * __restrict__ sel,
+                                           float * __restrict__ part_o, float * __restrict__ part_ml,
+                                           int H, int topk, float scale, int64_t kv_res,
+                                           const int64_t * __restrict__ d_pos) {
+    __shared__ float sh_buf[4 * 256];
+    __shared__ float sh_m[4];
+    __shared__ float sh_l[4];
+
+    const int sp   = (int) blockIdx.x;
+    const int t    = (int) blockIdx.y;
+    const int h0   = (int) blockIdx.z * 4;
+    const int hc   = (H - h0 < 4) ? (H - h0) : 4;
+    const int tid  = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const uint8_t * const k_cache = rs.kc[t];
+    const uint8_t * const v_cache = rs.vc[t];
+    const uint8_t * const k_ram   = rs.k_ram[t];
+    const uint8_t * const v_ram   = rs.v_ram[t];
+    const int64_t pos0_v = d_pos ? d_pos[t] : rs.pos0[t];
+    const int n_vis = (int) (pos0_v + (int64_t) rs.t[t] + 1);
+    const int n_sel = (n_vis < topk) ? n_vis : topk;
+    const int j_beg = (sp * n_sel) / kMqaSplits;
+    const int j_end = ((sp + 1) * n_sel) / kMqaSplits;
+
+    if (j_beg >= j_end) {
+        if (tid < hc) {
+            const size_t idx = (size_t) (t * H + (h0 + tid)) * (size_t) kMqaSplits + (size_t) sp;
+            part_ml[idx * 2u + 0u] = -3.402823466e+38f;
+            part_ml[idx * 2u + 1u] = 0.0f;
+        }
+        return;
+    }
+
+    const float * qt = q + (size_t) (t * H + h0) * 256u;
+    const int q_tot4 = (hc * 256) >> 2;
+    const float4 * qt4 = reinterpret_cast<const float4 *>(qt);
+    float4 * sh4 = reinterpret_cast<float4 *>(sh_buf);
+    for (int i = tid; i < q_tot4; i += 128) { sh4[i] = qt4[i]; }
+    __syncthreads();
+
+    float mx[4]   = { -3.402823466e+38f, -3.402823466e+38f, -3.402823466e+38f, -3.402823466e+38f };
+    float lsum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float acc[4][8];
+    #pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) { acc[h][e] = 0.0f; }
+    }
+
+    const int m = kv_effective_mode(rs.mode[t], 256);
+    const size_t rb = kv_row_bytes_dev(m, 256);
+    const int64_t n_stored = pos0_v + (int64_t) rs.n[t];
+    const int64_t ring_lo  = (kv_res > 0 && n_stored > kv_res) ? (n_stored - kv_res) : 0;
+    const int32_t * sel_t = rs.use_sel[t] ? (sel + (size_t) t * (size_t) topk) : nullptr;
+
+    for (int j = j_beg + warp; j < j_end; j += 4) {
+        const int64_t key = sel_t ? (int64_t) sel_t[j] : (int64_t) j;
+        float kv[8];
+        nc_load_kv_256_lane8(kv_row_ptr(k_cache, k_ram, kv_res, ring_lo, key, rb), m, lane, kv);
+
+        float sc[4];
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            if (h < hc) {
+                const float4 * qh4 = reinterpret_cast<const float4 *>(sh_buf + (size_t) h * 256u);
+                const float4 q0 = qh4[lane * 2];
+                const float4 q1 = qh4[lane * 2 + 1];
+                float d = q0.x * kv[0] + q0.y * kv[1] + q0.z * kv[2] + q0.w * kv[3]
+                        + q1.x * kv[4] + q1.y * kv[5] + q1.z * kv[6] + q1.w * kv[7];
+                sc[h] = nc_warp_sum(d) * scale;
+            }
+        }
+
+        float vv[8];
+        nc_load_kv_256_lane8(kv_row_ptr(v_cache, v_ram, kv_res, ring_lo, key, rb), m, lane, vv);
+
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            if (h < hc) {
+                const float s = sc[h];
+                if (lsum[h] == 0.0f) {
+                    mx[h]   = s;
+                    lsum[h] = 1.0f;
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) { acc[h][e] = vv[e]; }
+                } else if (s > mx[h]) {
+                    const float alpha = expf(mx[h] - s);
+                    lsum[h] = lsum[h] * alpha + 1.0f;
+                    mx[h]   = s;
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) { acc[h][e] = acc[h][e] * alpha + vv[e]; }
+                } else {
+                    const float w = expf(s - mx[h]);
+                    lsum[h] += w;
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) { acc[h][e] += w * vv[e]; }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int h = 0; h < hc; ++h) {
+        if (lane == 0) {
+            sh_m[warp] = mx[h];
+            sh_l[warp] = lsum[h];
+        }
+        float4 * dst4 = reinterpret_cast<float4 *>(sh_buf + (size_t) warp * 256u);
+        dst4[lane * 2]     = make_float4(acc[h][0], acc[h][1], acc[h][2], acc[h][3]);
+        dst4[lane * 2 + 1] = make_float4(acc[h][4], acc[h][5], acc[h][6], acc[h][7]);
+        __syncthreads();
+
+        float bm = -3.402823466e+38f;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            if (sh_l[w] > 0.0f && sh_m[w] > bm) { bm = sh_m[w]; }
+        }
+        float ww[4];
+        float bl = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            ww[w] = (sh_l[w] > 0.0f) ? expf(sh_m[w] - bm) : 0.0f;
+            bl += sh_l[w] * ww[w];
+        }
+        const int d0 = tid;
+        const int d1 = tid + 128;
+        const float v0 = ww[0] * sh_buf[d0] + ww[1] * sh_buf[256 + d0]
+                       + ww[2] * sh_buf[512 + d0] + ww[3] * sh_buf[768 + d0];
+        const float v1 = ww[0] * sh_buf[d1] + ww[1] * sh_buf[256 + d1]
+                       + ww[2] * sh_buf[512 + d1] + ww[3] * sh_buf[768 + d1];
+        const size_t idx = (size_t) (t * H + (h0 + h)) * (size_t) kMqaSplits + (size_t) sp;
+        float * po = part_o + idx * 256u;
+        po[d0] = v0;
+        po[d1] = v1;
+        if (tid == 0) {
+            part_ml[idx * 2u + 0u] = bm;
+            part_ml[idx * 2u + 1u] = bl;
+        }
+        __syncthreads();
+    }
+}
+#endif
 
 __global__ void router_topk_256_kernel(const float * __restrict__ logits, const float * __restrict__ bias, int n_exp,
                                        int k, int bias_logit, float scale, int32_t * __restrict__ ids,
@@ -19580,6 +20709,16 @@ __global__ void nc_dhead_put_kernel(const uint16_t * __restrict__ src, uint16_t 
     for (int i = (int) threadIdx.x; i < n_in; i += (int) blockDim.x) { dst[i] = src[i]; }
     if (threadIdx.x == 0u) { *id_slot = id; }
 }
+// the same from a packed Q8_0 shard: the row's values (int8 times its block's FP16 scale) rounded to BF16
+__global__ void nc_dhead_put_q8_kernel(const int8_t * __restrict__ q, const uint16_t * __restrict__ d,
+                                       uint16_t * __restrict__ dst, int n_in, int32_t * __restrict__ id_slot,
+                                       int32_t id) {
+    for (int i = (int) threadIdx.x; i < n_in; i += (int) blockDim.x) {
+        const float v = (float) q[i] * __half2float(__ushort_as_half(d[i >> 5]));
+        dst[i] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
+    }
+    if (threadIdx.x == 0u) { *id_slot = id; }
+}
 #endif
 
 // Packs router_ids + router_wts + latent into one contiguous buffer for a single small D2H DMA (SYCL/fallback)
@@ -20231,6 +21370,62 @@ __global__ void tp_online_draft_final_kernel(TpArgmaxPtrs p, const uint32_t * __
     }
 }
 
+// batched MTP chain (draft_batch): tp_online_draft_final_kernel for the n_rows chains of one depth. Row r's pick
+// (the head's top token over every GPU's shard, with its probability) goes to res_id[r] / res_p[r] for the host,
+// and to tok_out[r] (GPU 0's token buffer) for the next depth's embedding: no host round trip between the depths.
+// A row that is not finite gives res_id -1 (the host ends its chain there) and token 0, so that a next depth that
+// is already launched still embeds a token.
+__global__ void tp_online_draft_rows_final_kernel(TpArgmaxPtrs p, const uint32_t * __restrict__ d_seq, uint32_t seq_off,
+                                                  int n_rows, int32_t * __restrict__ tok_out,
+                                                  int32_t * __restrict__ res_id, float * __restrict__ res_p) {
+    if (threadIdx.x == 0u) {
+        const uint32_t s = (*d_seq) + seq_off;
+        for (int g = 0; g < p.n_devs; ++g) {
+            nc_wait_flag(const_cast<const uint32_t *>(reinterpret_cast<const volatile uint32_t *>(p.flags[g])), s);
+        }
+        __threadfence_system();
+        for (int r = 0; r < n_rows; ++r) {
+            float       bv = -3.402823466e+38f;
+            int32_t     bi = 0x7fffffff;
+            nc_sumexp_t bs = (nc_sumexp_t) 0;
+            for (int g = 0; g < p.n_devs; ++g) {
+                const float       rv = p.vals[g][r];
+                const int32_t     ri = p.ids[g][r];
+                const nc_sumexp_t rs = p.sums[g][r];
+                if (ri != 0x7fffffff) {
+                    if (bi == 0x7fffffff) {
+                        bv = rv; bi = ri; bs = rs;
+                    } else if (rv > bv) {
+#if defined(MAYA_USE_SYCL)
+                        bs = bs * expf(bv - rv) + rs;
+#else
+                        bs = bs * exp((double) (bv - rv)) + rs;
+#endif
+                        bv = rv; bi = ri;
+                    } else {
+                        if (rv == bv && ri < bi) { bi = ri; }
+#if defined(MAYA_USE_SYCL)
+                        bs += rs * expf(rv - bv);
+#else
+                        bs += rs * exp((double) (rv - bv));
+#endif
+                    }
+                }
+            }
+            const bool ok = bi != 0x7fffffff;
+            res_id[r]  = ok ? bi : -1;
+            res_p[r]   = (ok && bs > (nc_sumexp_t) 0) ? (float) ((nc_sumexp_t) 1 / bs) : 0.0f;
+            tok_out[r] = ok ? bi : 0;
+        }
+    }
+}
+
+// batched MTP chain: the all-reduce sequence base of the next depth, set on the device (a host copy from pageable
+// memory would wait for the stream)
+__global__ void nc_set_u32_kernel(uint32_t * __restrict__ dst, uint32_t v) {
+    if (threadIdx.x == 0u && blockIdx.x == 0u) { *dst = v; }
+}
+
 // --- Exact GPU top_nucleus (matches nc_sampler.cpp::pow2_neg_q40 bit-for-bit) ---
 static constexpr int kNucCandCap = 512;
 
@@ -20602,6 +21797,25 @@ static int env_flag(const char * name) {
     if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0) { return 0; }
     if (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 || std::strcmp(v, "true") == 0) { return 1; }
     return -1;
+}
+
+// MAYA_NC_Q8_FLOAT=1 (CUDA): a Q8_0 dense matrix outside the experts is read with FP32 activations at 1 to 8 rows
+// (gemm_q8f_*). Unset: the int8-activation kernels as before.
+[[maybe_unused]] static bool nc_q8_float() {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    static const bool on = env_flag("MAYA_NC_Q8_FLOAT") == 1;
+    return on;
+#else
+    return false;
+#endif
+}
+// with the setting on, a Q8_0 dense matrix that still reaches a kernel which rounds the activations: said once
+[[maybe_unused]] static void nc_q8_int8_warn(const char * where, int n_out, int n_in, int T) {
+    static std::atomic<bool> said{false};
+    if (!nc_q8_float() || said.exchange(true)) { return; }
+    std::fprintf(stderr, "nemochonk: WARNING MAYA_NC_Q8_FLOAT=1 but a Q8_0 matrix (%d x %d, %d rows, %s) runs on a "
+                         "kernel that rounds the activations to int8; further cases are not reported\n",
+                 n_out, n_in, T, where);
 }
 
 // MAYA_NC_KV_STAGE=1 (opt-in, CUDA only): with --kv-streaming on, stage a layer's K/V history host->VRAM per prompt
@@ -20980,6 +22194,24 @@ static bool split_aligned(int64_t total, int64_t align, const std::vector<double
         cur += cnt[i];
     }
     return cur == total;
+}
+
+// "a,b,c" -> {a, b, c} (MAYA_NC_RESERVE_COVERS_EXTERNAL, MAYA_NC_EXTERNAL_MIB_PER_GPU);
+// entries are per GPU in the engine's device order, a missing or negative entry leaves that GPU as it is
+static std::vector<long long> nc_env_list(const char * name) {
+    std::vector<long long> v;
+    const char * q = std::getenv(name);
+    if (!q) { return v; }
+    while (*q) {
+        while (*q == ',' || *q == ' ') { ++q; }
+        if (!*q) { break; }
+        char * end = nullptr;
+        const long long x = std::strtoll(q, &end, 10);
+        if (end == q) { break; }
+        v.push_back(x);
+        q = end;
+    }
+    return v;
 }
 
 struct DevCtx {
@@ -21706,6 +22938,45 @@ class cuda_backend final : public backend {
             }
             name_ += (i ? ", " : "") + devs_[i].name;
 #endif
+        }
+        // MAYA_NC_RESERVE_COVERS_EXTERNAL="c0,c1,..." (per GPU, default 0 = unchanged): where 1, the reserve is the
+        // room kept for other programs on that GPU (e.g. a video transcoder), so the VRAM they already hold at load
+        // counts inside the reserve instead of on top of it; only their use past the reserve takes room from the
+        // load. Their use is that GPU's used VRAM minus this process's context, taken as the smallest used VRAM of
+        // the GPUs (one with nothing else on it), or MAYA_NC_EXTERNAL_MIB_PER_GPU="m0,m1,..." when given.
+        // Measured once at load: if the other program grows past the reserve later, that VRAM is not there.
+        if (const std::vector<long long> cov = nc_env_list("MAYA_NC_RESERVE_COVERS_EXTERNAL"); !cov.empty()) {
+            const std::vector<long long> ext_env = nc_env_list("MAYA_NC_EXTERNAL_MIB_PER_GPU");
+            uint64_t ctx_min = ~0ull;
+            for (const DevCtx & dv : devs_) {
+                if (!dv.integrated && dv.total_bytes > 0) {
+                    ctx_min = std::min<uint64_t>(ctx_min, dv.total_bytes > dv.free_bytes ? dv.total_bytes - dv.free_bytes : 0ull);
+                }
+            }
+            for (size_t i = 0; i < devs_.size() && i < cov.size(); ++i) {
+                DevCtx & dv = devs_[i];
+                if (cov[i] != 1 || dv.integrated) { continue; }
+                uint64_t ext = 0;
+                if (i < ext_env.size() && ext_env[i] >= 0) {
+                    ext = (uint64_t) ext_env[i] << 20;
+                } else if (devs_.size() > 1 && ctx_min != ~0ull) {
+                    const uint64_t used = dv.total_bytes > dv.free_bytes ? dv.total_bytes - dv.free_bytes : 0ull;
+                    ext = used > ctx_min ? used - ctx_min : 0ull;
+                    if (ext < (64ull << 20)) { ext = 0; }   // context-size noise
+                } else {
+                    std::fprintf(stderr, "nemochonk: GPU%zu: MAYA_NC_RESERVE_COVERS_EXTERNAL needs another GPU to compare "
+                                 "with or MAYA_NC_EXTERNAL_MIB_PER_GPU; reserve unchanged\n", i);
+                    continue;
+                }
+                std::fprintf(stderr, "nemochonk: GPU%zu: other programs hold %.0f MiB, counted inside the %.0f MiB reserve "
+                             "(MAYA_NC_RESERVE_COVERS_EXTERNAL)%s\n", i, (double) ext / 1048576.0,
+                             (double) dv.reserve_b / 1048576.0,
+                             ext > dv.reserve_b ? "; they hold more than the reserve, so the load gets less room" : "");
+                // what is left of the reserve is still to be kept free, here and where the load checks it again
+                // (the index pool, the conversation buffers)
+                dv.reserve_b -= std::min<uint64_t>(ext, dv.reserve_b);
+                dv.budget = dv.free_bytes > dv.reserve_b ? dv.free_bytes - dv.reserve_b : 0;
+            }
         }
 #if !defined(MAYA_USE_SYCL)
         // Measure sustained streaming DRAM read bandwidth (256 MiB > L2 cache on all GPUs) when running multi-GPU
@@ -22675,6 +23946,47 @@ class cuda_backend final : public backend {
                         }
                     }
                     pool_plan_ = waterfill_(head, demand);
+                    // idxfast, MAYA_NC_IDX_POOL_FOCUS=1 (default off): a conversation's index is scored by its owner
+                    // GPU from that GPU's pool only, so a conversation longer than one GPU's pool spills to host RAM
+                    // and every score pass reads those rows over PCIe, although the pools together hold it. Same
+                    // total, but one GPU's pool is made large enough for one whole context (taken from the other
+                    // GPUs' pools); the TP split below moves weights off that GPU to make the room. New conversations
+                    // start on the GPU with the most free blocks, which is that GPU.
+                    if (env_flag("MAYA_NC_IDX_POOL_FOCUS") == 1 && N_dev >= 2 && idx_per_seq > 0) {
+                        uint64_t tot = 0;
+                        int g = 0;
+                        for (int d = 0; d < N_dev; ++d) {
+                            tot += pool_plan_[(size_t) d];
+                            if (head[(size_t) d] > head[(size_t) g]) { g = d; }
+                        }
+                        if (const char * fg = std::getenv("MAYA_NC_IDX_POOL_FOCUS_GPU"); fg && *fg) {
+                            const int v = std::atoi(fg);
+                            if (v >= 0 && v < N_dev) { g = v; }
+                        }
+                        const uint64_t want = std::min<uint64_t>(tot, idx_per_seq + idx_per_seq / 64u);
+                        if (pool_plan_[(size_t) g] < want) {
+                            const uint64_t need0  = want - pool_plan_[(size_t) g];
+                            const uint64_t others = tot - pool_plan_[(size_t) g];
+                            uint64_t need = need0;
+                            pool_plan_[(size_t) g] = want;
+                            for (int d = 0; d < N_dev && others > 0; ++d) {   // each other GPU gives in proportion
+                                if (d == g) { continue; }
+                                const uint64_t give = std::min<uint64_t>(pool_plan_[(size_t) d],
+                                    (uint64_t) ((double) need0 * (double) pool_plan_[(size_t) d] / (double) others) + 1u);
+                                const uint64_t gv = std::min<uint64_t>(give, need);
+                                pool_plan_[(size_t) d] -= gv;
+                                need -= gv;
+                            }
+                            pool_plan_[(size_t) g] -= need;   // (rounding left-over)
+                        }
+                        std::string pl;
+                        for (int d = 0; d < N_dev; ++d) {
+                            pl += (d ? "/" : "") + std::to_string((unsigned long long) (pool_plan_[(size_t) d] >> 20));
+                        }
+                        std::fprintf(stderr, "nemochonk: index pool focus: GPU%d's pool planned for one whole context "
+                                     "(%s MiB per GPU, same total); the TP split gives that GPU fewer weights "
+                                     "(MAYA_NC_IDX_POOL_FOCUS)\n", g, pl.c_str());
+                    }
                     pool_floor_b_ = std::min<uint64_t>(min_demand, demand);
                     plan_free_b_.assign((size_t) N_dev, 0ull);
                     for (int d = 0; d < N_dev; ++d) {
@@ -27870,6 +29182,23 @@ class cuda_backend final : public backend {
             const uint32_t nl = n_layer_ + (mtp_ ? 1u : 0u);
             tiers::save_expert_profile(profile_out_path_, nl, n_exp_, exp_counts_);
         }
+        bg_drop(nullptr);
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        for (int di = 0; di < kMaxTpDevs && (size_t) di < devs_.size(); ++di) {
+            if (bg_pos_[di]) {
+                cudaSetDevice(devs_[(size_t) di].runtime);
+                (void) cudaFree(bg_pos_[di]);
+                bg_pos_[di] = nullptr;
+            }
+        }
+#endif
+        if (bm_res_id_ != nullptr && !devs_.empty()) {   // the batched MTP draft's picks
+            cudaSetDevice(devs_[0].runtime);
+            (void) cudaFree(bm_res_id_);
+            (void) cudaFree(bm_res_p_);
+            bm_res_id_ = nullptr;
+            bm_res_p_  = nullptr;
+        }
         for (size_t di = 0; di < batch_gdp_tabs_.size(); ++di) {
             if (batch_gdp_tabs_[di] || (di < batch_kv_tabs_.size() && batch_kv_tabs_[di])) {
                 cudaSetDevice(devs_[di].runtime);
@@ -28315,6 +29644,7 @@ class cuda_backend final : public backend {
     // destroys every captured graph of one sequence (seq_free; 0013: its index owner changes)
     void drop_seq_graphs(const void * sp) {   // (SeqGpu is declared further down)
         tp_graph_oom_ = false; mtp_graph_oom_ = false;   // freed graphs give the room back; capture may retry
+        bg_drop(sp);   // batch graph: every graph of a step this sequence was part of
         for (auto it = tp_graphs_.begin(); it != tp_graphs_.end(); ) {
             if (it->first.seq == sp) {
                 for (int d = 0; d < tp_n_; ++d) {
@@ -28708,6 +30038,7 @@ class cuda_backend final : public backend {
                 if (save_vw) {
                     st.vw_len0 = len0;
                     st.vw_n    = in.n;
+                    st.vw_row0 = 0;
                 }
                 const int32_t * sub_tok  = in.tokens ? (in.tokens + cur) : nullptr;
                 const float *   sub_embd = in.embd ? (in.embd + cur * E_) : nullptr;
@@ -28768,6 +30099,55 @@ class cuda_backend final : public backend {
     // weights (projections, experts, LM head shard) are read once per layer with T = B and one all-reduce per
     // sub-step, while GDP state and sparse KV are per-slot via BatchGdpTab/BatchKvTab (see run_step_batch_tp_impl).
     // Anything unsupported falls back to the serial base implementation, which preserves append() semantics exactly.
+    // The entries one after another (backend::step_batch). Several entries may hold a verify window each (batched
+    // drafting), all open until the caller's window_keep calls after the step, and the gdp state snapshots of a
+    // window's rows are engine-wide (vw_gdp_, written from row 0 by every windowed append): each window's rows are
+    // moved out of the later appends' way, the first window to the top, and its sequence told where (vw_row0).
+    void step_batch_serial(const std::vector<step_input> & in) {
+        int n_win = 0, top = 0;
+        const auto is_win = [](const step_input & s) {
+            return s.seq >= 0 && s.logits_out != nullptr && s.n_more > 0 && s.more != nullptr && s.verify_window;
+        };
+        for (const step_input & s : in) {
+            if (is_win(s)) { ++n_win; top += 1 + (int) s.n_more; }
+        }
+        if (n_win < 2) {
+            backend::step_batch(in);
+            return;
+        }
+        if (top > kVerifyWindow) {
+            throw error(strf_("step_batch: verify windows of %d rows in one step, the backend holds %d", top,
+                              (int) kVerifyWindow));
+        }
+        std::vector<step_input> one(1);
+        for (const step_input & s : in) {
+            one[0] = s;
+            backend::step_batch(one);
+            if (!is_win(s)) { continue; }
+            const int n = 1 + (int) s.n_more;
+            top -= n;
+            SeqGpu & st = *seqs_[(size_t) s.seq];
+            if (!st.vw_active || top <= 0) { continue; }   // (the last window's rows stay at row 0)
+            for (size_t gi = 0; gi < st.gdp.size(); ++gi) {
+                const auto & v = vw_gdp_[gi];
+                cudaSetDevice(devs_[(size_t) v.di].runtime);
+                const cudaStream_t vs = devs_[(size_t) v.di].stream;
+                const size_t cf = v.conv_bytes / sizeof(float), sf = v.s_bytes / sizeof(float);
+                for (int q = n - 1; q >= 0; --q) {   // (from the last row: the two ranges may overlap)
+                    NCCK(cudaMemcpyAsync(v.conv + (size_t) (top + q) * cf, v.conv + (size_t) q * cf, v.conv_bytes,
+                                         cudaMemcpyDeviceToDevice, vs));
+                    NCCK(cudaMemcpyAsync(v.s + (size_t) (top + q) * sf, v.s + (size_t) q * sf, v.s_bytes,
+                                         cudaMemcpyDeviceToDevice, vs));
+                }
+            }
+            st.vw_row0 = top;
+            for (const DevCtx & d : devs_) {   // (before the next append, whatever streams it uses)
+                cudaSetDevice(d.runtime);
+                NCCK(cudaStreamSynchronize(d.stream));
+            }
+        }
+    }
+
     void step_batch(const std::vector<step_input> & in) override {
         if (try_step_batch_bgrp(in)) { return; }
         for (const step_input & s : in) {
@@ -28803,7 +30183,7 @@ class cuda_backend final : public backend {
         } use{*this, in, counters_};
         const auto one_by_one = [&]() {
             use.on = false;  // (it counts each entry's own)
-            backend::step_batch(in);
+            step_batch_serial(in);
         };
         if (env_flag("MAYA_NC_STEP_BATCH") != 1 || !tp_ || mtp_ || kv_cfg_.extended() || idx0_) { one_by_one(); return; }
         std::vector<BatchSlot> slots;
@@ -28813,6 +30193,7 @@ class cuda_backend final : public backend {
             if (s.seq < 0 || s.logits_out == nullptr) { continue; }
             if (first) { cvec0 = s.cvec; ablate0 = s.ablate; first = false; }
             else if (s.cvec != cvec0 || s.ablate != ablate0) { uniform = false; }
+            if (s.n_more > 0 && s.more != nullptr) { uniform = false; }   // (drafts after its token: its own window)
             BatchSlot bs;
             bs.token      = s.token;
             bs.logits_out = s.logits_out;
@@ -28917,9 +30298,10 @@ class cuda_backend final : public backend {
                 auto & g = st.gdp[gi];
                 if (g.di != (int) di) { continue; }
                 const auto & v = vw_gdp_[gi];
-                NCCK(cudaMemcpyAsync(g.conv_hist, v.conv + (size_t) keep_idx * (v.conv_bytes / sizeof(float)),
+                const size_t vrow = (size_t) (st.vw_row0 + keep_idx);
+                NCCK(cudaMemcpyAsync(g.conv_hist, v.conv + vrow * (v.conv_bytes / sizeof(float)),
                                      v.conv_bytes, cudaMemcpyDeviceToDevice, s));
-                NCCK(cudaMemcpyAsync(g.s, v.s + (size_t) keep_idx * (v.s_bytes / sizeof(float)),
+                NCCK(cudaMemcpyAsync(g.s, v.s + vrow * (v.s_bytes / sizeof(float)),
                                      v.s_bytes, cudaMemcpyDeviceToDevice, s));
             }
             if (mtp_ && tp_) {
@@ -29208,6 +30590,364 @@ class cuda_backend final : public backend {
         return (int32_t) out.size();
     }
 
+    // batched MTP chain (MAYA_NC_BATCH_DRAFT=mtp; backend::draft_batch). Several conversations' draft chains run
+    // together: one pass of the MTP head a depth for every chain that is still that deep, instead of one pass a
+    // conversation and draft. A pass is run_mtp_batch_tp_impl's with the batched step's row groups (bgrp_) on the
+    // head's K/V (bgrp_mtp_): the weight GEMMs, the MoE and the all-reduces run once for all rows; the K/V store,
+    // the index selection and the attention run per row on that row's conversation. So each row gets the
+    // arithmetic draft_p() gives it alone, in a pass of more rows.
+    //   depth 0   a group a chain: its pending catch-up rows (what a verify window or a batched step left for the
+    //             next draft: draft_p()'s fused first pass) and its first draft row.
+    //   depth d   a row a chain, on the hidden row its last pass left.
+    // Chains without pick (the head's top token): the pick is made on GPU 0 (tp_online_draft_rows_final_kernel)
+    // and written where the next depth's embedding reads it, every depth is launched at once and the host waits
+    // once, at the end; such a chain runs its n_max steps and is cut at p_min afterwards (the same drafts: a chain
+    // is cut where it would have stopped). With a chain that draws its drafts on the host (pick), the host waits
+    // after every depth, reads the picks and the rows' nucleus summaries, and a chain ends where draft_nucleus()'s
+    // loop ends it.
+    // Every sequence is left as draft_p() leaves it: its pending catch-up made, the head's K/V cut back to the
+    // rows before the pending token. What the batched pass does not cover goes through the calls one by one:
+    // fewer than two chains, another backend build, a failed check below.
+    // VRAM: 1 KiB on GPU 0 (the picks), on first use.
+    void draft_batch(std::vector<draft_chain> & chains) override {
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
+        backend::draft_batch(chains);
+#else
+        static const bool batch_env = (env_flag("MAYA_NC_BATCH") == 1);
+        const int row_cap = std::min(std::min(kRowSetMax, kVerifyWindow), std::min(kBcRecvRows - 1, (int) batch_max_));
+        std::vector<int> act;
+        bool ok = batch_env && tp_ && mtp_ && !kv_cfg_.extended() && K_ == 128 && Vh_ <= 64 && !mtp_tp_.empty();
+        for (size_t i = 0; ok && i < chains.size(); ++i) {
+            const draft_chain & c = chains[i];
+            if (c.seq < 0 || c.n_max <= 0) { continue; }
+            if (c.seq >= (int32_t) seqs_.size() || !seqs_[(size_t) c.seq]) { ok = false; break; }   // the calls throw
+            const SeqGpu & st = *seqs_[(size_t) c.seq];
+            if (st.len <= 0 || st.len + (int64_t) c.n_max > n_ctx_) { ok = false; break; }
+            if (c.last < 0 || (uint32_t) c.last >= info_.n_vocab) { ok = false; break; }
+            if (st.last_h_tp.empty() || st.prev_h_tp.empty() || st.mtp_kv_tp.size() != (size_t) tp_n_) { ok = false; break; }
+            for (int a : act) {
+                if (chains[(size_t) a].seq == c.seq) { ok = false; break; }
+            }
+            act.push_back((int) i);
+        }
+        const int C = (int) act.size();
+        ok = ok && C >= 2 && C <= row_cap && (size_t) C * sizeof(nc_sumexp_t) <= 64u &&
+             !(ws_alias_ && row_cap > ar_rows_cap_);
+        if (ok && bm_res_id_ == nullptr) {
+            cudaSetDevice(devs_[0].runtime);
+            const size_t n = (size_t) kBmDepth * (size_t) kVerifyWindow;
+            if (cudaMalloc(&bm_res_id_, n * sizeof(int32_t)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                bm_res_id_ = nullptr;
+                ok = false;
+            } else if (cudaMalloc(&bm_res_p_, n * sizeof(float)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                (void) cudaFree(bm_res_id_);
+                bm_res_id_ = nullptr;
+                bm_res_p_  = nullptr;
+                ok = false;
+            }
+        }
+        if (!ok) {
+            backend::draft_batch(chains);
+            return;
+        }
+        // the longest chains first: the chains of a depth are then the first ones, and so are their rows
+        std::stable_sort(act.begin(), act.end(), [&](int a, int b) {
+            return chains[(size_t) a].n_max > chains[(size_t) b].n_max;
+        });
+        struct Ch {
+            draft_chain * c = nullptr;
+            SeqGpu *      st = nullptr;
+            int           k = 0;        // pending catch-up rows that ride in depth 0
+            int64_t       n_keep = 0;   // the head's K/V rows when the chain is done
+            int           row = 0;      // its (last) row in the pass just launched
+            int32_t       tok = 0;      // host picks: the token its next step follows
+            bool          live = true;
+        };
+        std::vector<Ch> ch((size_t) C);
+        bool any_pick = false;
+        int  depth    = 0;
+        for (int i = 0; i < C; ++i) {
+            Ch & x = ch[(size_t) i];
+            x.c    = &chains[(size_t) act[(size_t) i]];
+            x.st   = seqs_[(size_t) x.c->seq].get();
+            x.c->tokens.clear();
+            x.c->p.clear();
+            x.c->steps = 0;
+            x.tok      = x.c->last;
+            any_pick   = any_pick || (bool) x.c->pick;
+            depth      = std::max(depth, std::min((int) x.c->n_max, kBmDepth));
+        }
+        const bool stepped = any_pick;   // the host picks: a wait a depth
+        // what draft_p() does before its first pass: the index rows the drafts write, and a pending catch-up that
+        // cannot ride in a pass made now
+        int T0 = 0;
+        for (Ch & x : ch) {
+            SeqGpu & st = *x.st;
+            idx_ensure(st, st.len + (int64_t) x.c->n_max + 1);
+            if (!st.mtp_pend_toks.empty() && !st.mtp_pend_from_pos0 &&
+                (int) st.mtp_pend_toks.size() + 1 <= kVerifyWindow) {
+                x.k = (int) st.mtp_pend_toks.size();
+            } else {
+                flush_mtp_tp(st);
+                x.k = 0;
+            }
+            x.n_keep = std::max<int64_t>(0, st.len - 1);
+            T0 += x.k + 1;
+        }
+        while (T0 > row_cap) {   // more rows than a pass holds: the longest catch-up is made alone
+            Ch * big = nullptr;
+            for (Ch & x : ch) {
+                if (x.k > 0 && (big == nullptr || x.k > big->k)) { big = &x; }
+            }
+            if (big == nullptr) { break; }
+            flush_mtp_tp(*big->st);
+            T0 -= big->k;
+            big->k = 0;
+        }
+        if (!bm_said_) {
+            bm_said_ = true;
+            std::fprintf(stderr, "nemochonk: batched MTP drafts on: the head drafts for several conversations in one pass "
+                         "a depth (MAYA_NC_BATCH_DRAFT=mtp)\n");
+        }
+        const size_t          Eb = (size_t) E_ * sizeof(float);
+        std::vector<BatchGrp> grp;
+        std::vector<int32_t>  toks;
+        std::vector<int>      slot_of;   // the chains of the depth, in row order
+        std::vector<int32_t>  h_id((size_t) kBmDepth * (size_t) kVerifyWindow, -1);
+        std::vector<float>    h_p((size_t) kBmDepth * (size_t) kVerifyWindow, 0.0f);
+        auto sync_all = [&]() {
+            for (int di = 0; di < tp_n_; ++di) {
+                cudaSetDevice(devs_[(size_t) di].runtime);
+                NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
+            }
+        };
+        auto cut_back = [&]() {   // every chain's K/V back to the rows before its pending token, as draft_p() leaves it
+            for (Ch & x : ch) {
+                for (int di = 0; di < tp_n_; ++di) {
+                    cudaSetDevice(devs_[(size_t) di].runtime);
+                    truncate_kv_st(x.st->mtp_kv_tp[(size_t) di], x.n_keep, x.st->kv_mode, devs_[(size_t) di].stream);
+                }
+            }
+        };
+        try {
+            int done = 0;   // depths launched
+            for (int d = 0; d < depth; ++d) {
+                grp.clear();
+                toks.clear();
+                slot_of.clear();
+                int T = 0;
+                for (int i = 0; i < C; ++i) {
+                    Ch &     x  = ch[(size_t) i];
+                    SeqGpu & st = *x.st;
+                    if (!(stepped ? x.live : (int) x.c->n_max > d)) { continue; }
+                    BatchGrp g;
+                    g.st = &st;
+                    g.r0 = T;
+                    if (d == 0) {
+                        const int     k     = x.k;
+                        const int64_t kv_n0 = std::max<int64_t>(0, st.len - (int64_t) k - 1);
+                        for (int di = 0; di < tp_n_; ++di) {
+                            DevCtx & dv = devs_[(size_t) di];
+                            cudaSetDevice(dv.runtime);
+                            truncate_kv_st(st.mtp_kv_tp[(size_t) di], kv_n0, st.kv_mode, dv.stream);
+                            float * dst = dv.ws.streams + (size_t) T * (size_t) E_;
+                            if (k > 0) {
+                                NCCK(cudaMemcpyAsync(dst, st.prev_h_tp[(size_t) di], Eb, cudaMemcpyDeviceToDevice, dv.stream));
+                                if (k > 1) {
+                                    NCCK(cudaMemcpyAsync(dst + E_, verify_hidden(st, (size_t) di), (size_t) (k - 1) * Eb,
+                                                         cudaMemcpyDeviceToDevice, dv.stream));
+                                }
+                            }
+                            NCCK(cudaMemcpyAsync(dst + (size_t) k * (size_t) E_, st.last_h_tp[(size_t) di], Eb,
+                                                 cudaMemcpyDeviceToDevice, dv.stream));
+                        }
+                        toks.insert(toks.end(), st.mtp_pend_toks.begin(), st.mtp_pend_toks.begin() + k);
+                        toks.push_back(x.c->last);
+                        st.mtp_pend_toks.clear();
+                        st.mtp_pend_from_pos0 = false;
+                        g.pos0 = kv_n0;
+                        g.n    = k + 1;
+                    } else {
+                        for (int di = 0; di < tp_n_; ++di) {   // its hidden row of the pass before (before this one's)
+                            DevCtx & dv = devs_[(size_t) di];
+                            cudaSetDevice(dv.runtime);
+                            NCCK(cudaMemcpyAsync(dv.ws.streams + (size_t) T * (size_t) E_,
+                                                 dv.ws.hidden + (size_t) x.row * (size_t) E_, Eb,
+                                                 cudaMemcpyDeviceToDevice, dv.stream));
+                        }
+                        toks.push_back(x.tok);
+                        g.pos0 = st.mtp_kv_tp[0].n;
+                        g.n    = 1;
+                    }
+                    x.row = T + g.n - 1;
+                    T    += g.n;
+                    grp.push_back(g);
+                    slot_of.push_back(i);
+                }
+                const int n_slot = (int) slot_of.size();
+                if (n_slot == 0) { break; }
+                if (T > row_cap) { throw error("nemochonk: batched MTP drafts: a pass of more rows than it holds"); }
+                // the rows' tokens: from the host at depth 0 and when the host picks; else GPU 0 wrote them
+                if (d == 0 || stepped) {
+                    cudaSetDevice(devs_[0].runtime);
+                    NCCK(cudaMemcpyAsync(devs_[0].ws.d_tokens, toks.data(), (size_t) T * sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, devs_[0].stream));
+                }
+                const uint32_t seq_base = ar_seq_base_ + 1u;
+                for (int di = 0; di < tp_n_; ++di) {
+                    DevCtx & dv = devs_[(size_t) di];
+                    cudaSetDevice(dv.runtime);
+                    nc_set_u32_kernel<<<1, 1, 0, dv.stream>>>(dv.ws.d_seq, seq_base);
+                    NCCK(cudaGetLastError());
+                }
+                if (mtp_tp_[0].ffn == ffn_kind::moe && k_ > 0) {
+                    host_vram_hits_    += (uint64_t) T * (uint64_t) k_;
+                    host_vram_lookups_ += (uint64_t) T * (uint64_t) k_;
+                }
+                // the head's pass over the T rows: tokens from GPU 0's buffer, hidden rows from the stream buffers,
+                // positions and K/V by row group; it leaves the final hidden rows in ws.hidden
+                uint32_t sync_off = 0;
+                bgrp_     = &grp;
+                bgrp_mtp_ = true;
+                try {
+                    sync_off = run_mtp_batch_tp_impl(*grp[0].st, nullptr, nullptr, grp[0].pos0, T, /*h_src_mode=*/0,
+                                                     /*want_h_out=*/false, /*want_logits=*/false, /*want_top=*/false,
+                                                     /*use_sel=*/false, /*use_d_pos0=*/true);
+                } catch (...) {
+                    bgrp_     = nullptr;
+                    bgrp_mtp_ = false;
+                    throw;
+                }
+                bgrp_     = nullptr;
+                bgrp_mtp_ = false;
+                for (const BatchGrp & g : grp) {
+                    for (auto & kv : g.st->mtp_kv_tp) { kv.n = g.pos0 + g.n; }
+                }
+                // each chain's row through the sharded output: its top token and that token's probability over
+                // all shards (the summaries read the rows' logits: those are then kept, a row a chain)
+                const bool want_full_logits = stepped && any_pick;
+                // MAYA_NC_MTP_DRAFT_VOCAB: the draft head's rows, as a chain's steps alone read them (the top token
+                // always; the rows kept for the summaries with MAYA_NC_MTP_DRAFT_VOCAB_SAMPLED)
+                const bool dh_use = !dhead_.empty() && (!want_full_logits || dh_nuc_);
+                for (int di = 0; di < tp_n_; ++di) {
+                    DevCtx &       dv     = devs_[(size_t) di];
+                    Workspace &    w      = dv.ws;
+                    const DevMat & out_m  = dh_use ? dhead_[(size_t) di].mat
+                                                   : (mtp_output_shared_ ? dv.output_tp : mtp_output_tp_[(size_t) di]);
+                    const int      nv_loc = dh_use ? (int) out_m.n_out : (int) dv.sh.v_n;
+                    const int32_t * id_map = dh_use ? dhead_[(size_t) di].map : nullptr;
+                    const int      parts  = std::min(256, std::max(1, (nv_loc + 255) / 256));
+                    cudaSetDevice(dv.runtime);
+                    for (int j = 0; j < n_slot; ++j) {
+                        float *    h    = w.hidden + (size_t) ch[(size_t) slot_of[(size_t) j]].row * (size_t) E_;
+                        const bool last = j + 1 == n_slot;
+                        if (!want_full_logits && !w.integrated && out_m.type == T_BF16 && E_ <= 4096 && (E_ & 7) == 0) {
+                            gemv_bf16_output_fused_cuda_kernel<true><<<parts, 256, 0, dv.stream>>>(
+                                reinterpret_cast<const uint16_t *>(out_m.d), h, nv_loc, (int) E_,
+                                w.part_max, w.part_id, w.part_sum);
+                        } else {
+                            float * lg = w.logits + (size_t) j * (size_t) nv_loc;
+                            launch_gemm(w, out_m, h, (int) E_, lg, nv_loc, 1, false, dv.stream);
+                            logits_online_part_kernel<<<parts, 256, 0, dv.stream>>>(
+                                lg, nv_loc, w.part_max, w.part_id, w.part_sum);
+                        }
+                        tp_online_local_kernel<<<1, 1, 0, dv.stream>>>(
+                            w.part_max, w.part_id, w.part_sum, parts, (int) dv.sh.v0,
+                            dv.d_tp_v + j, dv.d_tp_id + j, dv.d_tp_sum + j,
+                            last ? dv.d_ar_f : nullptr, last ? w.d_seq : nullptr, sync_off, id_map);
+                        NCCK(cudaGetLastError());
+                    }
+                }
+                {
+                    const TpArgmaxPtrs aptrs = tp_argmax_ptrs();
+                    cudaSetDevice(devs_[0].runtime);
+                    tp_online_draft_rows_final_kernel<<<1, 32, 0, devs_[0].stream>>>(
+                        aptrs, devs_[0].ws.d_seq, sync_off, n_slot, devs_[0].ws.d_tokens,
+                        bm_res_id_ + (size_t) d * (size_t) kVerifyWindow, bm_res_p_ + (size_t) d * (size_t) kVerifyWindow);
+                    NCCK(cudaGetLastError());
+                    ++sync_off;
+                }
+                ar_seq_base_ += std::max<uint32_t>(1u, sync_off);
+                done = d + 1;
+                if (!stepped) {
+                    for (int j = 0; j < n_slot; ++j) { ++ch[(size_t) slot_of[(size_t) j]].c->steps; }
+                    continue;
+                }
+                // the host picks: wait, read the depth's picks (and the rows' summaries for the chains that draw)
+                sync_all();
+                cudaSetDevice(devs_[0].runtime);
+                NCCK(cudaMemcpy(h_id.data(), bm_res_id_ + (size_t) d * (size_t) kVerifyWindow,
+                                (size_t) n_slot * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                NCCK(cudaMemcpy(h_p.data(), bm_res_p_ + (size_t) d * (size_t) kVerifyWindow,
+                                (size_t) n_slot * sizeof(float), cudaMemcpyDeviceToHost));
+                std::vector<top_nucleus> nucs;
+                const bool got = want_full_logits && extract_nucleus_rows(n_slot, 0, 1.0f, 0.0f, nucs, /*check_cover=*/false, 0, 0,
+                                                              false, dh_use) &&
+                                 nucs.size() == (size_t) n_slot;
+                bool any_live = false;
+                for (int j = 0; j < n_slot; ++j) {
+                    Ch &          x  = ch[(size_t) slot_of[(size_t) j]];
+                    draft_chain & c  = *x.c;
+                    const int32_t id = h_id[(size_t) j];
+                    const float   pt = h_p[(size_t) j];
+                    ++c.steps;
+                    int32_t next = -1;
+                    if (c.pick) {
+                        const top_nucleus * tn = (got && id >= 0 && nucs[(size_t) j].ok) ? &nucs[(size_t) j] : nullptr;
+                        next = c.pick((int32_t) d, tn, tn != nullptr ? pt : 0.0f);
+                    } else if (id >= 0 && pt >= c.p_min) {
+                        c.tokens.push_back(id);
+                        c.p.push_back(pt);
+                        next = id;
+                    }
+                    x.live = next >= 0 && (uint32_t) next < info_.n_vocab && d + 1 < (int) c.n_max;
+                    x.tok  = x.live ? next : 0;
+                    any_live = any_live || x.live;
+                }
+                if (!any_live) { break; }
+            }
+            if (!stepped) {
+                // one wait for every depth, then the picks: a chain is cut where draft_p() ends it
+                sync_all();
+                if (done > 0) {
+                    cudaSetDevice(devs_[0].runtime);
+                    NCCK(cudaMemcpy(h_id.data(), bm_res_id_, (size_t) done * (size_t) kVerifyWindow * sizeof(int32_t),
+                                    cudaMemcpyDeviceToHost));
+                    NCCK(cudaMemcpy(h_p.data(), bm_res_p_, (size_t) done * (size_t) kVerifyWindow * sizeof(float),
+                                    cudaMemcpyDeviceToHost));
+                }
+                for (int i = 0; i < C; ++i) {   // (chain i is row i of every depth it is in)
+                    draft_chain & c = *ch[(size_t) i].c;
+                    for (int d = 0; d < done && d < (int) c.n_max; ++d) {
+                        const int32_t id = h_id[(size_t) d * (size_t) kVerifyWindow + (size_t) i];
+                        const float   pt = h_p[(size_t) d * (size_t) kVerifyWindow + (size_t) i];
+                        if (id < 0 || pt < c.p_min) { break; }
+                        c.tokens.push_back(id);
+                        c.p.push_back(pt);
+                    }
+                }
+            }
+        } catch (...) {
+            bgrp_     = nullptr;
+            bgrp_mtp_ = false;
+            try {
+                for (int di = 0; di < tp_n_; ++di) {
+                    cudaSetDevice(devs_[(size_t) di].runtime);
+                    (void) cudaStreamSynchronize(devs_[(size_t) di].stream);
+                }
+                (void) cudaGetLastError();
+                cut_back();
+            } catch (...) {
+            }
+            throw;
+        }
+        cut_back();
+        sync_exp_stats();
+#endif
+    }
+
     bool draft_row(int32_t seq, int32_t last, bool first, std::vector<float> & row, float & p_top) override {
         row.clear();
         p_top = 0.0f;
@@ -29409,6 +31149,11 @@ class cuda_backend final : public backend {
             int  own = 0;          // GPU that holds this conversation's index rows (idx0 mode)
             int64_t pool_rows = -1;   // index rows mapped from the pool (-1: contiguous buffer)
             bool h_alias = false;     // h_k/h_v belong to GPU 0's KvSt of this layer (one shared host copy)
+            int  tag = 0;             // debug: conversation * 64 + index layer (MAYA_NC_IDX_SEL_DUMP, MAYA_NC_IDX_TIMING)
+            // index stripe: set on every GPU's KvSt of a pooled index layer while the conversation is striped
+            uint8_t *       st_k   = nullptr;   // the layer's index range (one address on every GPU)
+            const int32_t * st_pt  = nullptr;   // this GPU's page table of the conversation (device memory)
+            const int32_t * st_pth = nullptr;   // its host copy
         };
         // one reserved range per owner-held index layer, its pages mapped from the pool (block id or -1)
         struct IdxMap { uint8_t * va = nullptr; size_t va_bytes = 0; std::vector<int> pg; };
@@ -29418,6 +31163,13 @@ class cuda_backend final : public backend {
         uint64_t last_use = 0;     // pool tick of the last append/step
         int      id = -1;
         int      spill_said = 0;   // spill percent last logged
+        // index stripe: single owner until `striped`; then pgdev[p] is the GPU that holds and scores page p
+        // (all index layers alike; the block itself may sit on the host tier). Pages below the switch stay the owner's.
+        bool                              striped = false;
+        int64_t                           str_said = 0;   // pages at the last layout log line
+        std::vector<int8_t>               pgdev;
+        std::vector<int32_t *>            pt_d;    // per GPU: device page table (2 * kPtMax words)
+        std::vector<std::vector<int32_t>> pt_h;    // per GPU: host copy
         std::vector<GdpSt> gdp;
         std::vector<KvSt> kv;
         KvSt mtp_kv;
@@ -29431,6 +31183,7 @@ class cuda_backend final : public backend {
         bool    vw_active = false;
         int64_t vw_len0 = 0;
         int64_t vw_n = 0;
+        int     vw_row0 = 0;   // the window's first row in the engine-wide vw_gdp_ rows (0 but in a batched step)
     };
     // One sequence's decode step inside a batched step_batch (see step_batch()): pos0 is its length before the step.
     struct BatchSlot {
@@ -29656,10 +31409,10 @@ class cuda_backend final : public backend {
         if (v <= 0) { return 0; }
         const gguf_tensor * ht = dhead_src(m);
         const int64_t       V  = (int64_t) m.hp.n_vocab;
-        if (ht == nullptr || ht->type != T_BF16 || (int64_t) ht->ne[0] != (int64_t) E_ || (int64_t) ht->ne[1] != V ||
-            E_ > 4096 || (E_ & 7) != 0) {
-            std::fprintf(stderr, "nemochonk: MAYA_NC_MTP_DRAFT_VOCAB: the tensor-parallel draft head needs a BF16 "
-                                 "output head; the drafts read the whole head\n");
+        if (ht == nullptr || (ht->type != T_BF16 && !(ht->type == T_Q8_0 && (E_ & 31) == 0)) ||
+            (int64_t) ht->ne[0] != (int64_t) E_ || (int64_t) ht->ne[1] != V || E_ > 4096 || (E_ & 7) != 0) {
+            std::fprintf(stderr, "nemochonk: MAYA_NC_MTP_DRAFT_VOCAB: the tensor-parallel draft head needs a BF16 or "
+                                 "Q8_0 output head; the drafts read the whole head\n");
             return 0;
         }
         int dyn = 2048;
@@ -29687,9 +31440,18 @@ class cuda_backend final : public backend {
         const gguf_tensor * ht = dhead_src(m);
         const int64_t       V  = (int64_t) m.hp.n_vocab;
         const size_t        rb = (size_t) E_ * 2u;
+        // a Q8_0 head: the draft head's rows are its values rounded to BF16 (drafts only: every written token
+        // still comes from the model's own head)
+        const bool          q8 = (ht->type == T_Q8_0);
+        const size_t        src_rb = q8 ? (size_t) (E_ >> 5) * 34u : rb;
         for (int di = 0; di < tp_n_; ++di) {   // the spare rows are copied from the GPU's shard: as the file has it
             const DevMat & om = mtp_output_shared_ ? devs_[(size_t) di].output_tp : mtp_output_tp_[(size_t) di];
-            if (om.type != T_BF16 || om.rb != rb || om.d == nullptr) { return; }
+            if (q8 ? (om.type != T_Q8_0 || om.q8_q == nullptr || om.q8_d == nullptr)
+                   : (om.type != T_BF16 || om.rb != rb || om.d == nullptr)) {
+                std::fprintf(stderr, "nemochonk: MAYA_NC_MTP_DRAFT_VOCAB: the head's shards are not as the file has "
+                                     "them; the drafts read the whole head\n");
+                return;
+            }
         }
         const size_t          need = (size_t) dh_k_ + (size_t) tp_n_ * (size_t) dh_dyn_;
         std::vector<int32_t>  ids;
@@ -29735,7 +31497,24 @@ class cuda_backend final : public backend {
             const size_t rows = h.hmap.size();
             hb.resize(rows * rb);
             for (size_t r = 0; r < rows; ++r) {
-                std::memcpy(hb.data() + r * rb, ht->data + (size_t) h.hmap[r] * rb, rb);
+                const uint8_t * sr = ht->data + (size_t) h.hmap[r] * src_rb;
+                if (!q8) {
+                    std::memcpy(hb.data() + r * rb, sr, rb);
+                    continue;
+                }
+                uint8_t * dr = hb.data() + r * rb;
+                for (int64_t b = 0; b < (E_ >> 5); ++b) {
+                    const uint8_t * sb = sr + (size_t) b * 34u;
+                    const float     dv = nc::fp16_to_fp32((uint16_t) ((uint16_t) sb[0] | ((uint16_t) sb[1] << 8)));
+                    for (int k = 0; k < 32; ++k) {
+                        const float v = (float) (int8_t) sb[2 + k] * dv;
+                        uint32_t    u;
+                        std::memcpy(&u, &v, sizeof(u));
+                        u += 0x7fffu + ((u >> 16) & 1u);   // to BF16, nearest even
+                        const uint16_t o = (uint16_t) (u >> 16);
+                        std::memcpy(dr + ((size_t) b * 32u + (size_t) k) * 2u, &o, 2);
+                    }
+                }
             }
             cudaSetDevice(devs_[(size_t) di].runtime);
             uint8_t * w = nullptr;
@@ -29800,9 +31579,17 @@ class cuda_backend final : public backend {
             h.hmap[row]                  = t;
             dh_in_[(size_t) t]           = 1;
             cudaSetDevice(d.runtime);
+            if (om.type == T_Q8_0) {
+                const size_t sr = (size_t) ((int64_t) t - d.sh.v0);
+                nc_dhead_put_q8_kernel<<<1, 256, 0, d.stream>>>(
+                    reinterpret_cast<const int8_t *>(om.q8_q) + sr * (size_t) E_,
+                    reinterpret_cast<const uint16_t *>(om.q8_d) + sr * (size_t) (E_ >> 5),
+                    reinterpret_cast<uint16_t *>(h.mat.d + row * (size_t) h.mat.rb), (int) E_, h.map + row, t);
+            } else {
             nc_dhead_put_kernel<<<1, 256, 0, d.stream>>>(
                 reinterpret_cast<const uint16_t *>(om.d + (size_t) ((int64_t) t - d.sh.v0) * (size_t) om.rb),
                 reinterpret_cast<uint16_t *>(h.mat.d + row * (size_t) h.mat.rb), (int) E_, h.map + row, t);
+            }
             NCCK(cudaGetLastError());
         }
     }
@@ -29814,6 +31601,7 @@ class cuda_backend final : public backend {
         for (const step_input & s : in) {
             if (s.seq < 0 || s.logits_out == nullptr) { continue; }
             if (s.token >= 0 && s.token < V) { dhead_note(&s.token, 1); }
+            if (s.n_more > 0 && s.more) { dhead_note(s.more, s.n_more); }
         }
 #else
         (void) in;
@@ -29874,6 +31662,10 @@ class cuda_backend final : public backend {
     // never moves, so kernels and graphs are unchanged; rows hold the same bytes wherever their block lives.
     static constexpr int64_t kIdxBlkRows = 16384;
     static constexpr int64_t kIdxPadRows = 64;       // mapped past the last row (drafts, tile reads near the end)
+    static_assert((int64_t) 1 << kPtBits == kIdxBlkRows, "a page of the stripe's page table is one pool block");
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    static_assert((int64_t) kFuseSlice == kIdxBlkRows, "an idxfast round is one pool block (striped rounds walk pages)");
+#endif
     struct PBlk { unsigned long long h = 0; int gpu = -1; };   // gpu -1: host tier
     bool                          pool_on_   = false;
     bool                          pool_made_ = false;
@@ -29888,6 +31680,36 @@ class cuda_backend final : public backend {
     uint8_t *                     pool_scratch_ = nullptr;   // one block of VA to copy through
     uint64_t                      pool_tick_ = 0;
     int                           pool_rr_ = 0;
+
+    // ---- this change: adaptive index stripe (MAYA_NC_IDX_STRIPE=1, default off) ---------------------------
+    // A conversation's index starts on one owner GPU (the 0012/0013 path, unchanged). Once it holds str_at_ rows, or
+    // its owner's pool has no block left while another GPU's has, its NEW pool blocks go to the other GPUs (the GPU
+    // holding the fewest of its blocks that has room); blocks never move between GPUs. From then on every GPU scores
+    // the rows of the blocks it holds (page table per conversation and GPU in device memory, see nc_pt_row), takes a
+    // local top-k and the GPUs merge their candidates along the chain GPU 0 -> 1 -> ... -> last into the exact
+    // one-GPU selection; the last GPU broadcasts it like an 0012 owner. Striped and one-owner conversations mix
+    // freely in one batched step. The switch drops the conversation's captured graphs once; later blocks only
+    // change table words the kernels read at run time.
+    bool      str_on_ = false;                    // asked for and possible
+    bool      str_checked_ = false;
+    int64_t   str_at_ = 262144;                   // MAYA_NC_IDX_STRIPE_AT: rows on the owner before the switch
+    int       str_x_ = 0;                         // records the own / merged buffers hold (rows of one exchange)
+    int32_t * str_mine_[kMaxTpDevs] = {};         // this GPU's candidate records of one exchange: [row][2 * topk]
+    int32_t * str_out_[kMaxTpDevs]  = {};         // merged records passed on (GPUs between the first and the last)
+    int32_t * str_rx_[kMaxTpDevs]   = {};         // records from the GPU before, small steps: one per step row
+    int32_t * str_rxc_[kMaxTpDevs]  = {};         // the same for a prompt chunk (may grow; never in a graph)
+    int       str_rxc_rows_[kMaxTpDevs] = {};
+    // rows below global row count n that the table's GPU holds (host twin of nc_pt_cnt)
+    static int pt_cnt_h(const int32_t * h, int n) {
+        if (h == nullptr || n <= 0) { return n; }
+        const int e = h[n >> kPtBits];
+        return ((e >> 1) << kPtBits) + ((e & 1) ? (n & ((1 << kPtBits) - 1)) : 0);
+    }
+    // the GPU that holds page p of s (its block may be on the host tier; that GPU then reads it over PCIe)
+    int pool_pg_gpu(const SeqGpu & s, int64_t p) const { return s.striped ? (int) s.pgdev[(size_t) p] : s.own; }
+    SeqGpu::KvSt & pool_kv_dev(SeqGpu & s, int m, int di) {
+        return m < (int) sparse_count_ ? s.kv[(size_t) m * (size_t) tp_n_ + (size_t) di] : s.mtp_kv_tp[(size_t) di];
+    }
 
     // even split of `total` over GPUs with room cap[d] each (smaller ones filled first, the rest share alike)
     static std::vector<uint64_t> waterfill_(const std::vector<uint64_t> & cap, uint64_t total) {
@@ -29918,7 +31740,12 @@ class cuda_backend final : public backend {
     int64_t pool_tot(const SeqGpu & s) const { return s.npg * (int64_t) pool_maps(); }
     bool pool_active(const SeqGpu & s) const { return pool_tick_ - s.last_use <= (uint64_t) n_seq_max_ + 2u; }
     void pool_set_rows(SeqGpu & s) {
-        for (int m = 0; m < (int) s.imaps.size(); ++m) { pool_kv(s, m).pool_rows = s.npg * kIdxBlkRows; }
+        for (int m = 0; m < (int) s.imaps.size(); ++m) {
+            pool_kv(s, m).pool_rows = s.npg * kIdxBlkRows;
+            if (s.striped) {   // every GPU stores rows
+                for (int di = 0; di < tp_n_; ++di) { pool_kv_dev(s, m, di).pool_rows = s.npg * kIdxBlkRows; }
+            }
+        }
     }
     void pool_sync_all() {
         for (int d = 0; d < tp_n_; ++d) {
@@ -29998,6 +31825,7 @@ class cuda_backend final : public backend {
             return;
         }
         pool_pages_max_ = (n_ctx_ + kIdxPadRows + kIdxBlkRows - 1) / kIdxBlkRows;
+        str_setup();   // the stripe's exchange buffers first; the pool takes the room that is left
         const int64_t demand = (int64_t) n_seq_max_ * (int64_t) pool_maps() * pool_pages_max_;
         pfree_.assign((size_t) tp_n_, {});
         pool_cap_.assign((size_t) tp_n_, 0);
@@ -30099,8 +31927,239 @@ class cuda_backend final : public backend {
         }
     }
 
+    // ---- idxfast: debug dump of the selections (MAYA_NC_IDX_SEL_DUMP, from this change) and index timing -------
+    // MAYA_NC_IDX_SEL_DUMP=<file>: one text line "tag pos hash sum" per query token and index layer whose selection
+    // came from the top-k (tag = conversation * 64 + index layer; hash depends on the order of the rows, sum does
+    // not). Same lines with MAYA_NC_IDX_FAST=0 and 1 = same selections. Needs MAYA_NC_GRAPH=0; lines are written when
+    // the next request or step starts and at shutdown.
+    struct SelRec { int tag; int tb; int64_t pos; size_t off; };
+    int                 seld_on_ = -1;
+    std::FILE *         seld_f_ = nullptr;
+    uint64_t *          seld_h_ = nullptr;            // pinned: 2 words per token
+    uint64_t *          seld_d_[kMaxTpDevs] = {};
+    size_t              seld_n_ = 0, seld_drop_ = 0;
+    static constexpr size_t kSeldCap = (size_t) 1 << 20;
+    std::vector<SelRec> seld_recs_;
+    void seld_flush() {
+        if (seld_f_ == nullptr || seld_recs_.empty()) { return; }
+        for (size_t d = 0; d < devs_.size(); ++d) {
+            cudaSetDevice(devs_[d].runtime);
+            (void) cudaDeviceSynchronize();
+        }
+        for (const SelRec & r : seld_recs_) {
+            for (int i = 0; i < r.tb; ++i) {
+                std::fprintf(seld_f_, "%d %lld %016llx %016llx\n", r.tag, (long long) (r.pos + i),
+                             (unsigned long long) seld_h_[(r.off + (size_t) i) * 2u],
+                             (unsigned long long) seld_h_[(r.off + (size_t) i) * 2u + 1u]);
+            }
+        }
+        if (seld_drop_ > 0) {
+            std::fprintf(seld_f_, "# %zu tokens not recorded (buffer full between two requests)\n", seld_drop_);
+            seld_drop_ = 0;
+        }
+        std::fflush(seld_f_);
+        seld_recs_.clear();
+        seld_n_ = 0;
+    }
+    // record the selections of tb query tokens (rows at sel) made on this stream
+    void seld_note(const SeqGpu::KvSt & kv, const int32_t * sel, int64_t pos, int tb, cudaStream_t st) {
+        if (seld_on_ < 0) {
+            seld_on_ = 0;
+            if (const char * f = std::getenv("MAYA_NC_IDX_SEL_DUMP"); f && *f) {
+                seld_f_ = std::fopen(f, "w");
+                if (seld_f_ && cudaHostAlloc(&seld_h_, kSeldCap * 2u * sizeof(uint64_t), cudaHostAllocPortable) == cudaSuccess) {
+                    seld_on_ = 1;
+                    std::fprintf(stderr, "nemochonk: selection dump to %s (MAYA_NC_IDX_SEL_DUMP; use MAYA_NC_GRAPH=0)\n", f);
+                } else {
+                    cudaGetLastError();
+                    std::fprintf(stderr, "nemochonk: MAYA_NC_IDX_SEL_DUMP=%s: cannot open the file or pin the buffer\n", f);
+                }
+            }
+        }
+        if (seld_on_ != 1 || tb <= 0 || kv.di < 0 || kv.di >= kMaxTpDevs) { return; }
+        if (seld_d_[kv.di] == nullptr) {
+            if (cudaMalloc(&seld_d_[kv.di], (size_t) 1024 * 2u * sizeof(uint64_t)) != cudaSuccess) {
+                cudaGetLastError();
+                seld_on_ = 0;
+                return;
+            }
+        }
+        for (int o = 0; o < tb; o += 1024) {   // (the device buffer holds 1024 tokens; copies queue in order)
+            const int nb = std::min(1024, tb - o);
+            if (seld_n_ + (size_t) nb > kSeldCap) { seld_drop_ += (size_t) (tb - o); return; }
+            nc_sel_hash_kernel<<<nb, 256, 0, st>>>(sel + (size_t) o * (size_t) topk_, (int) topk_, seld_d_[kv.di]);
+            NCCK(cudaGetLastError());
+            NCCK(cudaMemcpyAsync(seld_h_ + seld_n_ * 2u, seld_d_[kv.di], (size_t) nb * 2u * sizeof(uint64_t),
+                                 cudaMemcpyDeviceToHost, st));
+            seld_recs_.push_back(SelRec{kv.tag, nb, pos + o, seld_n_});
+            seld_n_ += (size_t) nb;
+        }
+    }
+    // MAYA_NC_IDX_TIMING=N: every N-th prompt chunk, cudaEvent times of the indexer score kernels and of the top-k
+    // (the merge rounds on the fast path) per index layer, on the GPU that scores. Nothing is waited for while a
+    // chunk is being launched (a wait there could sit behind a GPU launched later): the events are read when the
+    // next request or step starts, one line per layer and chunk. Needs MAYA_NC_GRAPH=0.
+    struct IdxTmRec {
+        int tag = 0, T = 0, dev = 0, n_fast = 0;
+        int64_t pos = 0;
+        std::vector<cudaEvent_t> ev;
+        std::vector<uint8_t>     kind;   // 0: start of a batch, 1: its scores are queued, 2: its top-k is queued
+    };
+    int                      idxtm_every_ = -1;
+    bool                     idxtm_open_ = false;
+    size_t                   idxtm_live_ = 0;
+    std::vector<IdxTmRec>    idxtm_recs_;
+    std::vector<cudaEvent_t> idxtm_free_[kMaxTpDevs];
+    void idxtm_begin(const SeqGpu::KvSt & kv, int64_t pos, int T) {
+        idxtm_open_ = false;
+        if (idxtm_every_ < 0) {
+            const char * v = std::getenv("MAYA_NC_IDX_TIMING");
+            idxtm_every_ = (v && std::atoi(v) > 0) ? std::atoi(v) : 0;
+            if (idxtm_every_ > 0) {
+                std::fprintf(stderr, "nemochonk: index timing of every %d. prompt chunk (MAYA_NC_IDX_TIMING; use "
+                             "MAYA_NC_GRAPH=0)\n", idxtm_every_);
+            }
+        }
+        if (idxtm_every_ <= 0 || T <= kVerifyWindow || kv.di < 0 || kv.di >= kMaxTpDevs) { return; }
+        if ((pos / 4096) % (int64_t) idxtm_every_ != 0 || idxtm_live_ > 400000u) { return; }
+        idxtm_recs_.emplace_back();
+        IdxTmRec & r = idxtm_recs_.back();
+        r.tag = kv.tag; r.T = T; r.dev = kv.di; r.pos = pos;
+        idxtm_open_ = true;
+    }
+    void idxtm_mark(int kind, cudaStream_t st) {
+        if (!idxtm_open_) { return; }
+        IdxTmRec & r = idxtm_recs_.back();
+        std::vector<cudaEvent_t> & fl = idxtm_free_[r.dev];
+        cudaEvent_t e = nullptr;
+        if (!fl.empty()) { e = fl.back(); fl.pop_back(); }
+        else if (cudaEventCreate(&e) != cudaSuccess) { cudaGetLastError(); idxtm_open_ = false; return; }
+        if (cudaEventRecord(e, st) != cudaSuccess) { cudaGetLastError(); fl.push_back(e); idxtm_open_ = false; return; }
+        r.ev.push_back(e);
+        r.kind.push_back((uint8_t) kind);
+        ++idxtm_live_;
+    }
+    void idxtm_flush() {
+        if (idxtm_recs_.empty()) { return; }
+        idxtm_open_ = false;
+        for (size_t d = 0; d < devs_.size(); ++d) {
+            cudaSetDevice(devs_[d].runtime);
+            (void) cudaDeviceSynchronize();
+        }
+        for (IdxTmRec & r : idxtm_recs_) {
+            cudaSetDevice(devs_[(size_t) r.dev].runtime);
+            double ms[3] = {0.0, 0.0, 0.0};
+            for (size_t i = 1; i < r.ev.size(); ++i) {
+                float d = 0.0f;
+                if (cudaEventElapsedTime(&d, r.ev[i - 1], r.ev[i]) == cudaSuccess) { ms[r.kind[i] % 3] += (double) d; }
+                else { cudaGetLastError(); }
+            }
+            if (!r.ev.empty()) {
+                std::fprintf(stderr, "nemochonk: idx-timing conv %d layer %d GPU%d pos %lld rows %d (fast path %d): "
+                             "score %.2f ms, top-k %.2f ms\n", r.tag / 64, r.tag % 64, r.dev, (long long) r.pos, r.T,
+                             r.n_fast, ms[1], ms[2]);
+            }
+            for (cudaEvent_t e : r.ev) { idxtm_free_[r.dev].push_back(e); }
+        }
+        idxtm_recs_.clear();
+        idxtm_live_ = 0;
+    }
+    void idx_dbg_flush() { seld_flush(); idxtm_flush(); }
+
+    // idxfast (MAYA_NC_IDX_FAST=1): selections of the prompt-chunk rows [t0, t0 + n) on the GPU that scores, written
+    // to dst ([row][topk]); returns n (0: not taken, the reference loop runs). Takes exactly the rows the reference
+    // loop would score with the WMMA kernels (batches of idx_batch_cap rows from t0; a last batch under 16 rows uses
+    // the float kernel there, so it is left to the loop). The scratch lies inside the index score buffer
+    // (idx_batch_cap x n_ctx floats), which the reference path writes at this very point: no new VRAM.
+    // index stripe: str_rec != nullptr = a striped conversation. The GPU walks only its own pages (one round
+    // per local page, ascending) and keeps the first n_sel of ITS rows; after the last round the kept list (sorted
+    // by row) goes out as candidate records to where (*str_rec)(first row, rows) says, for the chain merge. Every
+    // GPU takes the same rows of the chunk here (same caps and scratch size on every GPU: str_setup).
+    int idx_fast_run(const SeqGpu::KvSt & kv, Workspace & w, int64_t pos0, int t0, int T, int32_t * dst,
+                     cudaStream_t st, const std::function<int32_t *(int, int)> * str_rec = nullptr) {
+        static const bool on = (env_flag("MAYA_NC_IDX_FAST") == 1);
+        const bool            stp  = (str_rec != nullptr);
+        const uint8_t * const keys = stp ? kv.st_k : kv.idx_k;
+        const int32_t * const pth  = stp ? kv.st_pth : nullptr;
+        if (!on || !w.has_wmma || Ih_ != 4u || Id_ != 128u || idx_kv_mode() != 1 || topk_ < 1 || topk_ > 2048 ||
+            w.scores_idx == nullptr || (dst == nullptr && !stp) || keys == nullptr || (stp && pth == nullptr)) { return 0; }
+        const int cap = w.idx_batch_cap;
+        if (cap < 16 || (cap & 3) != 0 || pos0 + (int64_t) t0 + 1 <= (int64_t) topk_ ||
+            pos0 + (int64_t) T >= ((int64_t) 1 << 30)) { return 0; }
+        const int rem  = T - t0;
+        const int tail = rem % cap;
+        const int nf   = (tail >= 16) ? rem : rem - tail;
+        if (nf < 32) { return 0; }
+        static const int tp_env  = [] { const char * v = std::getenv("MAYA_NC_IDX_FAST_ROWS"); return v ? std::atoi(v) : 0; }();
+        static const int tpc_env = [] { const char * v = std::getenv("MAYA_NC_IDX_FAST_TPC"); return v ? std::atoi(v) : 0; }();
+        const size_t n_sel   = (size_t) topk_;
+        const size_t per_tok = ((size_t) kFuseSlice + 512u + 4u * n_sel + 4u) * 4u;   // bytes of scratch per query row
+        const size_t avail   = (size_t) cap * (size_t) w.idx_score_stride * sizeof(float);
+        int Tp = (int) std::min<size_t>(avail / per_tok, (size_t) (tp_env >= 32 ? std::min(tp_env, 4096) : 1024));
+        if (stp) { Tp = std::min(Tp, str_x_); }   // a pass's records fit one exchange window
+        Tp &= ~31;
+        if (Tp < 32) { return 0; }
+        const int tpc = (tpc_env >= 32 ? std::min(tpc_env, 4096) : 128) & ~31;
+        float *    dense = w.scores_idx;
+        uint32_t * mask  = reinterpret_cast<uint32_t *>(dense + (size_t) Tp * (size_t) kFuseSlice);
+        int32_t *  row_a = reinterpret_cast<int32_t *>(mask + (size_t) Tp * 512u);
+        int32_t *  row_b = row_a + (size_t) Tp * n_sel;
+        float *    sc_a  = reinterpret_cast<float *>(row_b + (size_t) Tp * n_sel);
+        float *    sc_b  = sc_a + (size_t) Tp * n_sel;
+        uint32_t * stt   = reinterpret_cast<uint32_t *>(sc_b + (size_t) Tp * n_sel);
+        static bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr, "nemochonk: idxfast on: prompt chunks score up to %d query rows per pass over the index "
+                         "(%d per key tile read), streaming exact top-%d; %.0f MiB scratch inside the index score "
+                         "buffer, no new VRAM (MAYA_NC_IDX_FAST=0: reference path)\n", Tp, tpc, (int) topk_,
+                         (double) ((size_t) Tp * per_tok) / 1048576.0);
+        }
+        const int iqdim = (int) (Ih_ * Id_);
+        for (int p = 0; p < nf; p += Tp) {
+            const int     Tn  = std::min(Tp, nf - p);
+            const int     tA  = t0 + p;
+            const int     nvb = (int) (pos0 + tA + 1);
+            int           nr  = (nvb + Tn - 1 + kFuseSlice - 1) / kFuseSlice;
+            if (stp) {   // this GPU's pages that hold a row below nvb + Tn - 1
+                const int e = pth[(size_t) ((nvb + Tn - 2) >> kPtBits)];
+                nr = (e >> 1) + (e & 1);
+            }
+            NCCK(cudaMemsetAsync(stt, 0, (size_t) Tn * 4u * sizeof(uint32_t), st));
+            idxtm_mark(0, st);
+            for (int r = 0; r < nr; ++r) {
+                const bool fin = !stp && (r == nr - 1);
+                const int  g0  = stp ? pth[(size_t) (kPtMax + r)] * kFuseSlice : r * kFuseSlice;   // the slice's global first row
+                indexer_fuse_score_kernel<<<dim3((unsigned) (kFuseSlice / 128), (unsigned) grid_for(Tn, tpc), 1u), 256, 0, st>>>(
+                    w.idx_q + (size_t) tA * (size_t) iqdim, w.idx_w + (size_t) tA * (size_t) Ih_, keys,
+                    r * kFuseSlice, Tn, nvb, tpc, stt, reinterpret_cast<uint16_t *>(mask), dense, (int) topk_,
+                    g0 - r * kFuseSlice);
+                NCCK(cudaGetLastError());
+                idxtm_mark(1, st);
+                indexer_fuse_merge_kernel<<<(unsigned) Tn, 512, 0, st>>>(
+                    mask, dense, (r & 1) ? row_b : row_a, (r & 1) ? sc_b : sc_a, (r & 1) ? row_a : row_b,
+                    (r & 1) ? sc_a : sc_b, stt, g0, (int) topk_,
+                    fin ? dst + (size_t) tA * n_sel : nullptr);
+                NCCK(cudaGetLastError());
+                idxtm_mark(2, st);
+            }
+            if (stp) {   // the kept list of the last round (round r writes list a when r is odd) as records
+                const bool la = (nr > 0) && (((nr - 1) & 1) != 0);
+                int32_t *  rec = (*str_rec)(tA, Tn);
+                nc_str_fuse_rec_kernel<<<(unsigned) Tn, 256, 0, st>>>(la ? row_a : row_b, la ? sc_a : sc_b, stt,
+                                                                    (int) topk_, rec);
+                NCCK(cudaGetLastError());
+            }
+        }
+        if (idxtm_open_) { idxtm_recs_.back().n_fast += nf; }
+        return nf;
+    }
+
     void pool_destroy() {
+        idx_dbg_flush();
+        if (seld_f_) { std::fclose(seld_f_); seld_f_ = nullptr; }
         if (!pool_made_) { return; }
+        str_free_bufs();
         const auto & a = nc::vmm::api();
         if (!a.ok) { return; }
         for (PBlk & b : pblk_) { if (b.h) { (void) a.release((CUmemGenericAllocationHandle) b.h); b.h = 0; } }
@@ -30108,6 +32167,220 @@ class cuda_backend final : public backend {
         pfree_.clear();
         hfree_.clear();
         if (pool_scratch_) { (void) a.addr_free((CUdeviceptr) pool_scratch_, pool_blk_); pool_scratch_ = nullptr; }
+    }
+
+    // ---- 0025: index stripe, host side --------------------------------------------------------------------------
+    void str_free_bufs() {
+        for (int d = 0; d < tp_n_ && d < kMaxTpDevs; ++d) {
+            cudaSetDevice(devs_[(size_t) d].runtime);
+            if (str_mine_[d]) { cudaFree(str_mine_[d]); str_mine_[d] = nullptr; }
+            if (str_out_[d])  { cudaFree(str_out_[d]);  str_out_[d] = nullptr; }
+            if (str_rx_[d])   { cudaFree(str_rx_[d]);   str_rx_[d] = nullptr; }
+            if (str_rxc_[d])  { cudaFree(str_rxc_[d]);  str_rxc_[d] = nullptr; str_rxc_rows_[d] = 0; }
+        }
+    }
+    // once, in pool_create before the pool blocks are made (the pool then takes the room that is left): can this
+    // engine stripe, the threshold, and the exchange buffers
+    void str_setup() {
+        if (str_checked_) { return; }
+        str_checked_ = true;
+        str_on_ = false;
+        if (env_flag("MAYA_NC_IDX_STRIPE") != 1) { return; }
+        bool ok = pool_on_ && tp_ && idx0_ && tp_n_ >= 2 && tp_n_ <= 4 && topk_ >= 1 && topk_ <= 2048 &&
+                  Id_ == 128 && Ih_ == 4 && n_ctx_ < ((int64_t) 1 << 30) &&
+                  (n_ctx_ + kIdxPadRows) / kIdxBlkRows + 2 < (int64_t) kPtMax;
+        for (int d = 1; ok && d < tp_n_; ++d) {   // every GPU must cut a step into the same batches and kernels
+            const Workspace & a = devs_[0].ws, & b = devs_[(size_t) d].ws;
+            ok = a.has_wmma == b.has_wmma && a.idx_batch_cap == b.idx_batch_cap && a.mqa_batch_cap == b.mqa_batch_cap &&
+                 a.idx_score_stride == b.idx_score_stride;
+        }
+        if (!ok) {
+            std::fprintf(stderr, "nemochonk: MAYA_NC_IDX_STRIPE ignored (needs the index pool under tensor parallel "
+                         "(MAYA_NC_TP_IDX0, MAYA_NC_IDX_POOL), 2-4 GPUs with the same kernels and batch caps, the "
+                         "128-wide 4-head indexer, top-k <= 2048); one owner GPU per conversation\n");
+            return;
+        }
+        if (const char * v = std::getenv("MAYA_NC_IDX_STRIPE_AT"); v && *v) {
+            const long long a = std::atoll(v);
+            if (a >= 0) { str_at_ = (int64_t) a; }
+        }
+        int xr = 1024;
+        if (const char * v = std::getenv("MAYA_NC_IDX_STRIPE_XROWS"); v && *v) {
+            const int a = std::atoi(v);
+            if (a >= 64 && a <= 4096) { xr = a; }
+        }
+        str_x_ = (std::max({xr, devs_[0].ws.idx_batch_cap, kVerifyWindow, kBcRecvRows}) + 31) & ~31;
+        const size_t rec_b = 2u * (size_t) topk_ * sizeof(int32_t);
+        const int    last  = tp_n_ - 1;
+        std::string  sz;
+        for (int d = 0; d < tp_n_ && ok; ++d) {
+            cudaSetDevice(devs_[(size_t) d].runtime);
+            size_t tot = (size_t) str_x_ * rec_b;
+            ok = cudaMalloc(&str_mine_[d], (size_t) str_x_ * rec_b) == cudaSuccess;
+            if (ok && d > 0 && d < last) {
+                ok = cudaMalloc(&str_out_[d], (size_t) str_x_ * rec_b) == cudaSuccess;
+                tot += (size_t) str_x_ * rec_b;
+            }
+            if (ok && d > 0) {
+                const int rows = std::max(batch_max_, 1024);
+                ok = cudaMalloc(&str_rx_[d], (size_t) kBcRecvRows * rec_b) == cudaSuccess &&
+                     cudaMalloc(&str_rxc_[d], (size_t) rows * rec_b) == cudaSuccess;
+                if (ok) { str_rxc_rows_[d] = rows; }
+                tot += (size_t) (kBcRecvRows + rows) * rec_b;
+            }
+            sz += strf_("%s%.0f", d ? "/" : "", (double) tot / 1048576.0);
+        }
+        if (!ok) {
+            cudaGetLastError();
+            str_free_bufs();
+            std::fprintf(stderr, "nemochonk: MAYA_NC_IDX_STRIPE off: no VRAM for the exchange buffers; one owner GPU per "
+                         "conversation\n");
+            return;
+        }
+        str_on_ = true;
+        std::fprintf(stderr, "nemochonk: index stripe on: a conversation's index stays on its owner GPU up to %lld rows "
+                     "(MAYA_NC_IDX_STRIPE_AT), or until that GPU's pool is full while another has room; new %lld-row "
+                     "blocks then go to the GPU holding the fewest of its blocks; each GPU scores its own blocks, local "
+                     "top-%d + exact chain merge over %d GPUs; exchange buffers %s MiB per GPU, %d rows per exchange "
+                     "(MAYA_NC_IDX_STRIPE=0: one owner GPU per conversation)\n", (long long) str_at_,
+                     (long long) kIdxBlkRows, (int) topk_, tp_n_, sz.c_str(), str_x_);
+        if (env_flag("MAYA_NC_IDX_POOL_FOCUS") == 1) {
+            std::fprintf(stderr, "nemochonk: index stripe: MAYA_NC_IDX_POOL_FOCUS=1 is set too (one GPU's pool planned "
+                         "for a whole context); with the stripe a long conversation uses every GPU's pool, so "
+                         "MAYA_NC_IDX_POOL_FOCUS=0 plans the pools evenly again\n");
+        }
+    }
+    // room for a prompt chunk's `rows` records on GPU d. Called for every GPU by the first one to run a layer:
+    // growing synchronizes that GPU's stream, which must happen before any wait on a later GPU is queued.
+    void str_ensure_rx(int d, int rows) {
+        if (d <= 0 || str_rxc_rows_[d] >= rows) { return; }
+        const int want = std::max(rows, 4096);
+        cudaSetDevice(devs_[(size_t) d].runtime);
+        cudaStreamSynchronize(devs_[(size_t) d].stream);
+        if (str_rxc_[d]) { cudaFree(str_rxc_[d]); str_rxc_[d] = nullptr; str_rxc_rows_[d] = 0; }
+        const size_t bytes = (size_t) want * 2u * (size_t) topk_ * sizeof(int32_t);
+        if (cudaMalloc(&str_rxc_[d], bytes) != cudaSuccess) {
+            cudaGetLastError();
+            str_rxc_[d] = nullptr;
+            throw error(strf_("nemochonk: index stripe: no VRAM for GPU%d's %.0f MiB candidate buffer (raise its reserve "
+                              "or set MAYA_NC_IDX_STRIPE=0)", d, (double) bytes / 1048576.0));
+        }
+        str_rxc_rows_[d] = want;
+        std::fprintf(stderr, "nemochonk: index stripe candidate buffer GPU%d %.0f MiB\n", d, (double) bytes / 1048576.0);
+    }
+    // every GPU's page table of s from pgdev[0, npg); the devices are idle (nothing reads a table meanwhile)
+    void str_tables(SeqGpu & s) {
+        for (int di = 0; di < tp_n_; ++di) {
+            std::vector<int32_t> & h = s.pt_h[(size_t) di];
+            int32_t cnt = 0;
+            for (int q = 0; q < kPtMax; ++q) {
+                const bool mine = (int64_t) q < s.npg && (int) s.pgdev[(size_t) q] == di;
+                h[(size_t) q] = (cnt << 1) | (mine ? 1 : 0);
+                h[(size_t) (kPtMax + q)] = kPtNoPg;
+                if (mine) { h[(size_t) (kPtMax + cnt)] = q; ++cnt; }
+            }
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            NCCK(cudaMemcpy(s.pt_d[(size_t) di], h.data(), h.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        }
+    }
+    std::string str_layout(const SeqGpu & s) const {
+        std::vector<int> c((size_t) tp_n_, 0);
+        for (int64_t p = 0; p < s.npg; ++p) { ++c[(size_t) pool_pg_gpu(s, p)]; }
+        std::string o;
+        for (int d = 0; d < tp_n_; ++d) { o += strf_("%s%d", d ? "/" : "", c[(size_t) d]); }
+        return o;
+    }
+    // page p (the next one) of a one-owner conversation: switch to striped first?
+    void str_maybe_switch(SeqGpu & s, int64_t p) {
+        if (!str_on_ || s.striped || s.pgdev.empty()) { return; }
+        const size_t per = (size_t) std::max(1, pool_maps());
+        const char * why = nullptr;
+        if (p * kIdxBlkRows >= str_at_) {
+            why = "row threshold";
+        } else if (pfree_[(size_t) s.own].size() < per) {
+            for (int d = 0; d < tp_n_; ++d) {
+                if (d != s.own && pfree_[(size_t) d].size() >= per) { why = "owner's pool is full, another has room"; }
+            }
+        }
+        if (why == nullptr) { return; }
+        pool_sync_all();
+        for (int di = 0; di < tp_n_; ++di) {
+            if (s.pt_d[(size_t) di] != nullptr) { continue; }
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            if (cudaMalloc(&s.pt_d[(size_t) di], (size_t) (2 * kPtMax) * sizeof(int32_t)) != cudaSuccess) {
+                cudaGetLastError();
+                s.pt_d[(size_t) di] = nullptr;
+                static bool said = false;
+                if (!said) {
+                    said = true;
+                    std::fprintf(stderr, "nemochonk: idx stripe: no VRAM for a page table on GPU%d; seq %d stays on its "
+                                 "owner\n", di, s.id);
+                }
+                return;
+            }
+            s.pt_h[(size_t) di].assign((size_t) (2 * kPtMax), 0);
+        }
+        drop_seq_graphs(&s);   // its graphs have one GPU scoring and the others waiting
+        for (int64_t q = 0; q < s.npg; ++q) { s.pgdev[(size_t) q] = (int8_t) s.own; }
+        s.striped = true;
+        s.str_said = s.npg;
+        str_tables(s);
+        for (int m = 0; m < (int) s.imaps.size(); ++m) {
+            for (int di = 0; di < tp_n_; ++di) {
+                SeqGpu::KvSt & k = pool_kv_dev(s, m, di);
+                k.st_k   = s.imaps[(size_t) m].va;
+                k.st_pt  = s.pt_d[(size_t) di];
+                k.st_pth = s.pt_h[(size_t) di].data();
+                k.tag    = s.id * 64 + m;
+            }
+        }
+        pool_set_rows(s);
+        std::fprintf(stderr, "nemochonk: idx stripe: seq %d switches to striped at %lld rows (%s): GPU%d keeps its %lld "
+                     "blocks per index layer, new blocks go to the other GPUs\n", s.id, (long long) (p * kIdxBlkRows),
+                     why, s.own, (long long) s.npg);
+    }
+    // the GPU for the next page of a striped conversation: fewest of its pages among the GPUs with a free block for
+    // every index layer (ties: most free blocks); no GPU has that room: fewest pages (pool_take then takes an idle
+    // conversation's block there, or a host block)
+    int str_pick_gpu(const SeqGpu & s) const {
+        std::vector<int> c((size_t) tp_n_, 0);
+        for (int64_t p = 0; p < s.npg; ++p) { ++c[(size_t) s.pgdev[(size_t) p]]; }
+        const size_t per = (size_t) std::max(1, pool_maps());
+        int best = -1, any = 0;
+        for (int d = 0; d < tp_n_; ++d) {
+            if (c[(size_t) d] < c[(size_t) any]) { any = d; }
+            if (pfree_[(size_t) d].size() < per) { continue; }
+            if (best < 0 || c[(size_t) d] < c[(size_t) best] ||
+                (c[(size_t) d] == c[(size_t) best] && pfree_[(size_t) d].size() > pfree_[(size_t) best].size())) {
+                best = d;
+            }
+        }
+        return best >= 0 ? best : any;
+    }
+    // back to one owner (no page left); the caller dropped the conversation's graphs with the devices idle
+    void str_clear(SeqGpu & s) {
+        if (!s.striped) { return; }
+        s.striped = false;
+        for (int m = 0; m < (int) s.imaps.size(); ++m) {
+            for (int di = 0; di < tp_n_; ++di) {
+                if (m < (int) sparse_count_ ? (size_t) m * (size_t) tp_n_ + (size_t) di >= s.kv.size()
+                                            : (size_t) di >= s.mtp_kv_tp.size()) { continue; }
+                SeqGpu::KvSt & k = pool_kv_dev(s, m, di);
+                k.st_k = nullptr; k.st_pt = nullptr; k.st_pth = nullptr;
+                if (di != s.own) { k.pool_rows = -1; }
+            }
+        }
+    }
+    // does v hold a VRAM block in GPU g's pool
+    bool pool_has_on(const SeqGpu & v, int g) const {
+        if (!v.striped) { return v.own == g; }
+        for (const SeqGpu::IdxMap & im : v.imaps) {
+            for (int64_t p = 0; p < v.npg; ++p) {
+                const int b = im.pg[(size_t) p];
+                if (b >= 0 && pblk_[(size_t) b].gpu == g) { return true; }
+            }
+        }
+        return false;
     }
 
     // a new conversation: one reserved range per owner-held index layer, nothing mapped yet
@@ -30125,9 +32398,16 @@ class cuda_backend final : public backend {
             SeqGpu::KvSt & k = pool_kv(s, m);
             k.idx_k = im.va;
             k.pool_rows = 0;
+            k.tag = s.id * 64 + m;
         }
         s.npg = 0;
         s.host_pg = 0;
+        s.striped = false;
+        if (str_on_) {
+            s.pgdev.assign((size_t) pool_pages_max_, (int8_t) -1);
+            s.pt_d.assign((size_t) tp_n_, nullptr);
+            s.pt_h.assign((size_t) tp_n_, {});
+        }
     }
     void pool_free_seq(SeqGpu & s) {
         if (s.imaps.empty()) { return; }
@@ -30148,6 +32428,10 @@ class cuda_backend final : public backend {
                 if (k.idx_k == im.va) { k.idx_k = nullptr; k.pool_rows = -1; }
             }
             if (im.va) { (void) a.addr_free((CUdeviceptr) im.va, im.va_bytes); }
+        }
+        str_clear(s);
+        for (size_t d = 0; d < s.pt_d.size(); ++d) {
+            if (s.pt_d[d]) { cudaSetDevice(devs_[d].runtime); cudaFree(s.pt_d[d]); s.pt_d[d] = nullptr; }
         }
         s.imaps.clear();
         s.npg = 0;
@@ -30198,6 +32482,7 @@ class cuda_backend final : public backend {
             SeqGpu::KvSt & k = pool_kv(s, m);
             k.idx_k = s.imaps[(size_t) m].va;
             k.pool_rows = 0;
+            k.tag = s.id * 64 + m;
         }
     }
 
@@ -30217,7 +32502,7 @@ class cuda_backend final : public backend {
         bool b_act = true;
         double b_sp = 2.0;
         for (SeqGpu * v : pool_live()) {
-            if (v == self || v->own != g || v->npg == 0 || v->host_pg >= pool_tot(*v)) { continue; }
+            if (v == self || v->npg == 0 || v->host_pg >= pool_tot(*v) || !pool_has_on(*v, g)) { continue; }
             const bool act = pool_active(*v);
             if (idle_only && act) { continue; }
             const double sp = (double) v->host_pg / (double) pool_tot(*v);
@@ -30228,17 +32513,18 @@ class cuda_backend final : public backend {
         }
         return best;
     }
-    // move v's highest VRAM page to the host tier; the freed VRAM block, or -1
-    int pool_demote_one(SeqGpu & v, bool & synced) {
+    // move v's highest VRAM page (0025: of GPU g's pool when g >= 0) to the host tier; the freed VRAM block, or -1
+    int pool_demote_one(SeqGpu & v, bool & synced, int g = -1) {
         if (hfree_.empty()) { return -1; }
         for (int64_t p = v.npg - 1; p >= 0; --p) {
             for (int m = 0; m < (int) v.imaps.size(); ++m) {
                 const int b = v.imaps[(size_t) m].pg[(size_t) p];
                 if (b < 0 || pblk_[(size_t) b].gpu < 0) { continue; }
+                if (g >= 0 && pblk_[(size_t) b].gpu != g) { continue; }
                 if (!synced) { pool_sync_all(); synced = true; }
                 const int hb = hfree_.back();
                 hfree_.pop_back();
-                pool_move(v.imaps[(size_t) m].va + (size_t) p * pool_blk_, hb, v.own);
+                pool_move(v.imaps[(size_t) m].va + (size_t) p * pool_blk_, hb, pblk_[(size_t) b].gpu);
                 v.imaps[(size_t) m].pg[(size_t) p] = hb;
                 ++v.host_pg;
                 pool_log_spill(v);
@@ -30247,9 +32533,9 @@ class cuda_backend final : public backend {
         }
         return -1;
     }
-    // a block for one more page of s: its owner's pool, else an idle (or less spilled) conversation's, else host
-    int pool_take(SeqGpu & s, int64_t s_tot, bool & synced) {
-        const int g = s.own;
+    // a block for one more page of s on GPU g (its owner; 0025: the page's GPU when striped): that GPU's pool, else
+    // an idle (or less spilled) conversation's block there, else host
+    int pool_take(SeqGpu & s, int64_t s_tot, bool & synced, int g) {
         if (!pfree_[(size_t) g].empty()) {
             const int b = pfree_[(size_t) g].back();
             pfree_[(size_t) g].pop_back();
@@ -30263,7 +32549,7 @@ class cuda_backend final : public backend {
                 ok = v_after <= s_after;
             }
             if (ok) {
-                const int b = pool_demote_one(*v, synced);
+                const int b = pool_demote_one(*v, synced, g);
                 if (b >= 0) { return b; }
             }
         }
@@ -30284,15 +32570,20 @@ class cuda_backend final : public backend {
                 const int hb = s.imaps[(size_t) m].pg[(size_t) p];
                 if (hb < 0 || pblk_[(size_t) hb].gpu >= 0) { continue; }
                 int vb = -1;
-                if (!pfree_[(size_t) s.own].empty()) {
-                    vb = pfree_[(size_t) s.own].back();
-                    pfree_[(size_t) s.own].pop_back();
-                } else if (SeqGpu * v = pool_victim(s.own, &s, true)) {
-                    vb = pool_demote_one(*v, synced);
+                const int g = pool_pg_gpu(s, p);   // back to the GPU that scores the page
+                if (!pfree_[(size_t) g].empty()) {
+                    vb = pfree_[(size_t) g].back();
+                    pfree_[(size_t) g].pop_back();
+                } else if (SeqGpu * v = pool_victim(g, &s, true)) {
+                    vb = pool_demote_one(*v, synced, g);
                 }
-                if (vb < 0) { p = s.npg; break; }
+                if (vb < 0) {
+                    if (s.striped) { break; }   // this GPU's pool is full; the next page may be another GPU's
+                    p = s.npg;
+                    break;
+                }
                 if (!synced) { pool_sync_all(); synced = true; }
-                pool_move(s.imaps[(size_t) m].va + (size_t) p * pool_blk_, vb, s.own);
+                pool_move(s.imaps[(size_t) m].va + (size_t) p * pool_blk_, vb, g);
                 s.imaps[(size_t) m].pg[(size_t) p] = vb;
                 hfree_.push_back(hb);
                 --s.host_pg;
@@ -30313,19 +32604,22 @@ class cuda_backend final : public backend {
 
     // map index pages so rows [0, rows) (+ pad) of every owner-held index layer are backed; before any state change
     void idx_ensure(SeqGpu & s, int64_t rows) {
+        idx_dbg_flush();   // debug dumps: a request or step starts, every earlier step is fully launched
         if (!pool_on_ || s.imaps.empty()) { return; }
         s.last_use = pool_tick_;
         const int64_t need = pool_pages_for(rows);
         if (s.npg == 0 && need > 0 && !owners_set_) { pool_set_owner(s, pool_pick_owner()); }
         if (need > s.npg) {
             bool synced = false;
-            const int g = s.own;
+            int g = s.own;
             int64_t tot = pool_tot(s);
             cudaSetDevice(devs_[(size_t) g].runtime);
             try {
                 for (int64_t p = s.npg; p < need; ++p) {
+                    str_maybe_switch(s, p);                       // from this page on the blocks go elsewhere
+                    g = s.striped ? str_pick_gpu(s) : s.own;      // the GPU that holds (and zeroes) the page
                     for (int m = 0; m < (int) s.imaps.size(); ++m) {
-                        const int b = pool_take(s, tot, synced);
+                        const int b = pool_take(s, tot, synced, g);
                         uint8_t * at = s.imaps[(size_t) m].va + (size_t) p * pool_blk_;
                         try {
                             pool_map(at, b);
@@ -30339,6 +32633,7 @@ class cuda_backend final : public backend {
                         cudaSetDevice(devs_[(size_t) g].runtime);
                         NCCK(cudaMemsetAsync(at, 0, pool_blk_, 0));
                     }
+                    if (s.striped) { s.pgdev[(size_t) p] = (int8_t) g; }
                     s.npg = p + 1;
                 }
             } catch (...) {   // give back a half-mapped page row; the sequence keeps what it had (append throws)
@@ -30350,12 +32645,25 @@ class cuda_backend final : public backend {
                     if (pblk_[(size_t) b].gpu < 0) { hfree_.push_back(b); --s.host_pg; } else { pfree_[(size_t) pblk_[(size_t) b].gpu].push_back(b); }
                     s.imaps[(size_t) m].pg[(size_t) p] = -1;
                 }
+                if (s.striped) {   // the tables name the pages that did get mapped
+                    try { pool_sync_all(); str_tables(s); } catch (...) {}
+                }
                 pool_set_rows(s);
                 throw;
             }
             s.npg = need;
-            cudaSetDevice(devs_[(size_t) g].runtime);
-            NCCK(cudaDeviceSynchronize());
+            if (s.striped) {   // the zero fills ran on each page's GPU; then the tables, with every GPU idle
+                pool_sync_all();
+                str_tables(s);
+                if (s.npg >= s.str_said + 8 || s.npg < s.str_said) {
+                    s.str_said = s.npg;
+                    std::fprintf(stderr, "nemochonk: idx stripe: seq %d holds %lld rows of index, blocks per GPU %s (per "
+                                 "index layer)\n", s.id, (long long) (s.npg * kIdxBlkRows), str_layout(s).c_str());
+                }
+            } else {
+                cudaSetDevice(devs_[(size_t) g].runtime);
+                NCCK(cudaDeviceSynchronize());
+            }
             pool_set_rows(s);
             if (s.host_pg > 0 || s.spill_said != 0) { pool_log_spill(s); }
         } else if (s.host_pg > 0) {
@@ -30380,6 +32688,15 @@ class cuda_backend final : public backend {
             }
         }
         s.npg = keep;
+        if (s.striped) {   // (every GPU is idle: pool_sync_all above)
+            if (keep == 0) {
+                drop_seq_graphs(&s);
+                str_clear(s);
+                std::fprintf(stderr, "nemochonk: idx stripe: seq %d emptied, one owner again\n", s.id);
+            } else {
+                str_tables(s);
+            }
+        }
         pool_set_rows(s);
         if (s.spill_said != 0) { pool_log_spill(s); }
     }
@@ -30390,6 +32707,12 @@ class cuda_backend final : public backend {
 #else
     void pool_create() {}
     void pool_destroy() {}
+    void idx_dbg_flush() {}
+    void seld_note(const SeqGpu::KvSt &, const int32_t *, int64_t, int, cudaStream_t) {}
+    void idxtm_begin(const SeqGpu::KvSt &, int64_t, int) {}
+    void idxtm_mark(int, cudaStream_t) {}
+    bool idxtm_open_ = false;
+    int  seld_on_ = 0;
     void pool_alloc_seq(SeqGpu &) {}
     void pool_free_seq(SeqGpu &) {}
     void idx_ensure(SeqGpu &, int64_t) {}
@@ -30401,11 +32724,388 @@ class cuda_backend final : public backend {
     static constexpr int kBcRecvRows = 16;
     // a batched decode step (MAYA_NC_BATCH=1): one row per sequence, rows go through the layers together; the
     // KV store, indexer, sparse attention and gdp recurrence run per row on that row's sequence.
-    struct BatchGrp { SeqGpu * st = nullptr; int r0 = 0; int64_t pos0 = 0; };
+    // batched drafting (step_input::more): a group may hold n rows, its sequence's pending token and the drafts
+    // after it (a verify window, vw), which run in order on that sequence as a windowed append's rows do: K/V and
+    // index rows stored at pos0 .. pos0 + n, the gdp convolution and recurrence stepped n times with their per-row
+    // state saved in the engine-wide vw_gdp_ rows at the group's first row (SeqGpu::vw_row0), the hidden rows kept
+    // in the sequence's own verify_hidden rows.
+    struct BatchGrp { SeqGpu * st = nullptr; int r0 = 0; int64_t pos0 = 0; int n = 1; bool vw = false; };
+    // batched MTP chain (draft_batch): the pass's row groups are on the MTP head's K/V, not on a trunk layer's
+    bool bgrp_mtp_ = false;
+    // ... its picks, on GPU 0: kBmDepth depths of kVerifyWindow rows (token ids, probabilities), made on first use
+    static constexpr int kBmDepth = 16;
+    int32_t * bm_res_id_ = nullptr;
+    float *   bm_res_p_  = nullptr;
+    bool      bm_said_   = false;
+    SeqGpu::KvSt & grp_kv(const BatchGrp & g, const LayerGpu & l, int di) const {
+        return bgrp_mtp_ ? g.st->mtp_kv_tp[(size_t) di]
+                         : g.st->kv[(size_t) l.sparse_index * (size_t) tp_n_ + (size_t) di];
+    }
     const std::vector<BatchGrp> * bgrp_ = nullptr;
     uint32_t bc_grp_k0_   = 0;                   // first broadcast slot of the current row group
     int      bc_grp_row0_ = 0;                   // its first row in bc_recv_
+    // batch merge (MAYA_NC_BATCH_MERGE=1, default off): a batched step's sparse layers store the rows' K/V and
+    // index keys, and run their attention, in one launch each for every row group together (otherwise
+    // these launches per group, one group after another); the GPUs that hold a group's index make its selection
+    // first, so the others wait once per owner, not once per group. Same rows, same arithmetic per row.
+    int  batch_merge_   = -1;                    // the env, read once
+    bool batch_merge_said_ = false;
+    bool sel_only_      = false;                 // run_sparse_attn_core: stop after the selection (and its broadcast)
     bool     batch_said_  = false;
+
+    // batch graph (MAYA_NC_BATCH_GRAPH=1, default off; needs MAYA_NC_BATCH_MERGE=1): a batched decode step of plain
+    // rows (one a conversation, no verify window) is captured as one CUDA graph a GPU and replayed, as the single
+    // path does for one conversation, so the host launches one graph where it launched every kernel. One graph for
+    // each ordered set of conversations. What a step changes is read from device memory: the positions (bg_pos_,
+    // one a row) and the all-reduce sequence base (d_seq); the rows' embeddings are launched before the graph, token
+    // by value, as the uncaptured step does. Everything else a captured launch holds (the conversations' caches,
+    // host rows, index ranges, owners, K/V type, the selection kernels' grid and top-k splits at this length) is in
+    // the graph's fingerprint, compared word for word before every replay: a difference captures the graph again.
+    // So a replay runs the kernels, grids and arguments the uncaptured step would. A step the graph does not cover
+    // runs uncaptured: verify windows, a conversation the batch merge does not take (a row group across
+    // the top-k length), a selection whose score grid still grows with the length (below sm_count * 32 rows).
+    // drop_seq_graphs() (owner change, seq_free) destroys the graphs of that conversation's sets.
+    // MAYA_NC_BATCH_GRAPH_MAX (default 12): sets kept, least recently used first out. MAYA_NC_BATCH_GRAPH_LOG=1
+    // prints every capture with its cost.
+    //
+    // MAYA_NC_BATCH_GRAPH_WIN=1 (default off; with the settings above): a step that holds verify windows (batched
+    // drafting, MAYA_NC_BATCH_DRAFT) is captured too. A graph belongs to a composition: the conversations in row
+    // order and each one's rows (the key: nc::bd_comp_word a conversation). Kernel arguments are copied into a
+    // graph's nodes when they are captured, so what a window adds is treated as the plain rows' are:
+    //   positions       every row reads its group's first position from bg_pos_ ([row]) and adds its place in the
+    //                   group, a constant of the composition: the K/V and index-key stores, the index scores' and
+    //                   top-k's visible rows, the attention's visible rows. A rollback changes the position
+    //                   (window_keep cuts the length back): the next step writes the new one to bg_pos_.
+    //   tokens          the embeddings are launched before the graph, by value, a row each.
+    //   recurrent state each conversation's gdp state and conv history are read and written in place through its
+    //                   own pointers (fingerprint); a window's rows also write the state and history after each
+    //                   row to rows [r0, r0 + n) of the engine's window snapshots (vw_gdp_: pointers in the
+    //                   fingerprint, r0 and n in the composition). window_keep() copies the kept row's snapshot
+    //                   back, outside the graph, from the conversation's vw_row0 - set every step.
+    //   hidden rows     last_h (the group's last row) and, for a window, its rows into the conversation's
+    //                   verify_hidden rows (behind last_h: in the fingerprint): what window_keep and the MTP
+    //                   head's catch-up read.
+    //   selections      a window's rows are scored together with the top-k splits of its last row's length in the
+    //                   fingerprint; the broadcast slots are the rows' own.
+    //   after the step  the rows' logits and summaries, window_keep, the MTP head's deferred catch-up: host code,
+    //                   the same after a replay as after an uncaptured step.
+    // The step's entries run in ascending sequence order (nc::bd_canon_order) with the setting, plain steps too:
+    // the callers' order moves on every round, and a row's result does not depend on its place (rounding apart).
+    // A composition with a window is captured the second time it is seen (kBgWinAfter): a capture costs several
+    // replays' gain. MAYA_NC_BATCH_GRAPH_MAX defaults to 64 with the setting.
+    bool     bg_cap_      = false;               // the pass being issued is a batch graph's capture
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    static constexpr int kBgWinAfter = 2;
+    int      bgraph_      = -1;                  // the env, read once (bg_env)
+    int      bgraph_win_  = 0;                   // MAYA_NC_BATCH_GRAPH_WIN=1
+    int      bgraph_max_  = 12;                  // MAYA_NC_BATCH_GRAPH_MAX
+    bool     bgraph_oom_  = false;               // a capture failed: uncaptured steps until graphs are freed
+    bool     bgraph_said_ = false, bgraph_win_said_ = false;
+    int      bgraph_log_  = 0;
+    int64_t * bg_pos_[kMaxTpDevs] = {};          // device: first position of each row's group in the step
+    int64_t  bg_pos_h_[kVerifyWindow] = {};
+    struct BgEntry {
+        cudaGraphExec_t       execs[kMaxTpDevs] = {};
+        uint32_t              n_syncs = 0;
+        uint64_t              last_use = 0;
+        std::vector<uint64_t> fp;                // everything the captured launches hold by value
+    };
+    std::map<std::vector<uint64_t>, BgEntry> bgraphs_;   // by composition (bg_key_)
+    std::vector<uint64_t>     bg_fp_;            // the fingerprint of the step being planned
+    std::vector<uint64_t>     bg_key_;           // ... and its composition: (conversation, nc::bd_comp_word) a group
+    bool                      bg_key_win_ = false;   // ... which holds a verify window
+    nc::bd_comp_seen          bg_seen_;          // window compositions seen without a graph
+    uint64_t bg_tick_ = 0, bg_caps_ = 0, bg_steps_ = 0, bg_plain_ = 0;   // captures, replayed steps, uncaptured steps
+    uint64_t bg_win_steps_ = 0, bg_win_wait_ = 0;   // of them: replays with a window; steps left to be seen again
+    double   bg_cap_ms_ = 0.0;
+    void bg_env() {
+        if (bgraph_ >= 0) { return; }
+        bgraph_ = (env_flag("MAYA_NC_BATCH_GRAPH") == 1 && env_flag("MAYA_NC_GRAPH") != 0) ? 1 : 0;
+        bgraph_log_ = (env_flag("MAYA_NC_BATCH_GRAPH_LOG") == 1) ? 1 : 0;
+        bgraph_win_ = (bgraph_ == 1 && env_flag("MAYA_NC_BATCH_GRAPH_WIN") == 1) ? 1 : 0;
+        const char * e = std::getenv("MAYA_NC_BATCH_GRAPH_MAX");
+        const int v = (e && *e) ? std::atoi(e) : 0;
+        bgraph_max_ = v > 0 ? v : (bgraph_win_ == 1 ? 64 : 12);
+    }
+    void bg_destroy(BgEntry & e) {
+        for (int d = 0; d < tp_n_; ++d) {
+            if (e.execs[d]) {
+                cudaSetDevice(devs_[(size_t) d].runtime);
+                cudaGraphExecDestroy(e.execs[d]);
+                e.execs[d] = nullptr;
+            }
+        }
+    }
+    // destroys the graphs of every set that holds this sequence (nullptr: all of them)
+    void bg_drop(const void * sp) {
+        bgraph_oom_ = false;   // freed graphs give room back: a capture may be tried again
+        if (sp == nullptr && bgraph_log_ == 1 && bg_steps_ + bg_plain_ > 0) {
+            std::fprintf(stderr, "nemochonk: batch graph: %llu steps replayed, %llu uncaptured, %llu captures (%.1f ms)\n",
+                         (unsigned long long) bg_steps_, (unsigned long long) bg_plain_, (unsigned long long) bg_caps_,
+                         bg_cap_ms_);
+            if (bgraph_win_ == 1) {
+                std::fprintf(stderr, "nemochonk: batch graph: of them with verify windows: %llu steps replayed, %llu left "
+                             "uncaptured to be seen again\n", (unsigned long long) bg_win_steps_,
+                             (unsigned long long) bg_win_wait_);
+            }
+        }
+        const uint64_t conv = (uint64_t) (uintptr_t) sp;
+        if (sp == nullptr) { bg_seen_.clear(); } else { bg_seen_.drop(conv); }
+        for (auto it = bgraphs_.begin(); it != bgraphs_.end(); ) {
+            if (sp == nullptr || nc::bd_comp_holds(it->first, conv)) {
+                bg_destroy(it->second);
+                it = bgraphs_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    void bg_evict_lru() {
+        if (bgraphs_.empty()) { return; }
+        auto lru = bgraphs_.begin();
+        for (auto jt = bgraphs_.begin(); jt != bgraphs_.end(); ++jt) {
+            if (jt->second.last_use < lru->second.last_use) { lru = jt; }
+        }
+        bg_destroy(lru->second);
+        bgraphs_.erase(lru);
+    }
+    // can this step (bgrp_ set, positions known) run as a graph? Fills bg_fp_ and bg_key_.
+    bool bg_plan(const std::vector<BatchGrp> & grp, int R) {
+        bg_env();
+        if (bgraph_ != 1 || bgraph_oom_ || !tp_ || !idx0_ || Ih_ != 4u) { return false; }
+        const int G = (int) grp.size();
+        if (R < 2 || R > kRowSetMax || R > kVerifyWindow || G > R || want_tp_dma_ar(R, false)) { return false; }
+        if (G != R && bgraph_win_ != 1) { return false; }   // (a group of several rows: a verify window)
+        std::vector<uint64_t> & fp = bg_fp_;
+        fp.clear();
+        bg_key_.clear();
+        bg_key_win_ = false;
+        fp.push_back((uint64_t) R);
+        fp.push_back((uint64_t) topk_);
+        fp.push_back((uint64_t) (kv_stream_on_ ? kv_res_ : 0));
+        int rows = 0;
+        for (int i = 0; i < G; ++i) {
+            const BatchGrp & g = grp[(size_t) i];
+            if (g.n < 1 || g.r0 != rows || g.pos0 + g.n >= (int64_t) 0x40000000) { return false; }
+            if (g.n != 1 || g.vw) {
+                // a verify window, as the batched step makes them: its rows kept by window_keep (g.vw)
+                if (bgraph_win_ != 1 || !g.vw || g.n < 2) { return false; }
+                bg_key_win_ = true;
+            }
+            rows += g.n;
+            const bool sel = g.pos0 + 1 > (int64_t) topk_;
+            bg_key_.push_back((uint64_t) (uintptr_t) g.st);
+            bg_key_.push_back(nc::bd_comp_word(g.n, g.vw));
+            fp.push_back((uint64_t) (uintptr_t) g.st);
+            fp.push_back((uint64_t) g.st->kv_mode | ((uint64_t) (sel ? 1 : 0) << 8) |
+                         ((uint64_t) (g.vw ? 1 : 0) << 10) | ((uint64_t) (uint32_t) g.st->own << 16) |
+                         ((uint64_t) g.n << 48));
+            for (int di = 0; di < tp_n_; ++di) {
+                const Workspace & w = devs_[(size_t) di].ws;
+                if (sel) {
+                    // the selection's launches as the uncaptured step shapes them: the score grid must have stopped
+                    // growing with the length (at the group's first row: its later rows see more); the top-k splits
+                    // (one more every 512 rows up to its cap, by the group's rows and its last row's length) are
+                    // part of the fingerprint
+                    const int n_vis = (int) (g.pos0 + 1);
+                    if (grid_for(n_vis, 8) < std::max(1, w.sm_count * 4)) { return false; }
+                    fp.push_back((uint64_t) pick_topk_splits(w, g.n, (int) (g.pos0 + g.n), false));
+                }
+                // (a window's hidden rows go behind this row: verify_hidden)
+                if (di < (int) g.st->last_h_tp.size()) { fp.push_back((uint64_t) (uintptr_t) g.st->last_h_tp[(size_t) di]); }
+            }
+        }
+        if (rows != R) { return false; }
+        for (uint32_t il = 0; il < n_layer_; ++il) {
+            for (int di = 0; di < tp_n_; ++di) {
+                LayerGpu & l = layers_tp_[il][(size_t) di];
+                if (l.mixer == mixer_kind::gdp) {
+                    const VwGdp & vw = vw_gdp_[(size_t) l.gdp_index * (size_t) tp_n_ + (size_t) di];
+                    for (const BatchGrp & g : grp) {
+                        const auto & gg = g.st->gdp[(size_t) l.gdp_index * (size_t) tp_n_ + (size_t) di];
+                        fp.push_back((uint64_t) (uintptr_t) gg.conv_hist);
+                        fp.push_back((uint64_t) (uintptr_t) gg.s);
+                        if (g.vw) {   // its rows' snapshots: rows [r0, r0 + n) of these
+                            fp.push_back((uint64_t) (uintptr_t) vw.conv);
+                            fp.push_back((uint64_t) (uintptr_t) vw.s);
+                        }
+                    }
+                    continue;
+                }
+                if (!batch_merge_ok(l, devs_[(size_t) di].ws, di, R)) { return false; }
+                for (const BatchGrp & g : grp) {
+                    const SeqGpu::KvSt & kg = g.st->kv[(size_t) l.sparse_index * (size_t) tp_n_ + (size_t) di];
+                    if (kg.pool_rows >= 0 && g.pos0 + g.n > kg.pool_rows) { return false; }   // the uncaptured step throws
+                    fp.push_back((uint64_t) (uintptr_t) kg.k);
+                    fp.push_back((uint64_t) (uintptr_t) kg.v);
+                    fp.push_back((uint64_t) (uintptr_t) kg.hd_k);
+                    fp.push_back((uint64_t) (uintptr_t) kg.hd_v);
+                    fp.push_back((uint64_t) (uintptr_t) kg.idx_k);
+                    fp.push_back((uint64_t) (kg.no_idx ? 1 : 0) | ((uint64_t) (kg.idx0 ? 1 : 0) << 1) |
+                                 ((uint64_t) (uint32_t) kg.own << 8));
+                }
+            }
+        }
+        for (int di = 0; di < tp_n_; ++di) {
+            if (bg_pos_[di] != nullptr) { continue; }
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            if (cudaMalloc(&bg_pos_[di], (size_t) kVerifyWindow * sizeof(int64_t)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                bg_pos_[di] = nullptr;
+                bgraph_oom_ = true;
+                return false;
+            }
+        }
+        return true;
+    }
+    // the planned step as a graph: captured first when its set has none (or one with another fingerprint), then
+    // replayed. false: no graph could be made (or the composition waits to be seen again), nothing was launched;
+    // the caller runs the step uncaptured.
+    bool bg_run(std::vector<BatchGrp> & grp, const std::vector<int32_t> & toks, int R, uint32_t & used) {
+        auto it = bgraphs_.find(bg_key_);
+        bool had = false;
+        if (it != bgraphs_.end() && it->second.fp != bg_fp_) {
+            bg_destroy(it->second);
+            bgraphs_.erase(it);
+            it = bgraphs_.end();
+            had = true;
+        }
+        if (it == bgraphs_.end()) {
+            if (bg_key_win_ && !had && !bg_seen_.note(bg_key_, kBgWinAfter)) {
+                ++bg_win_wait_;
+                return false;
+            }
+            while ((int) bgraphs_.size() >= bgraph_max_) { bg_evict_lru(); }
+            const auto c0 = std::chrono::steady_clock::now();
+            BgEntry ent;
+            std::vector<cudaGraph_t> graphs((size_t) tp_n_, nullptr);
+            cudaError_t gerr = cudaSuccess;
+            int cap_n = 0;
+            for (int di = 0; di < tp_n_; ++di) {
+                cudaSetDevice(devs_[(size_t) di].runtime);
+                gerr = cudaStreamBeginCapture(devs_[(size_t) di].stream, cudaStreamCaptureModeRelaxed);
+                if (gerr != cudaSuccess) { break; }
+                ++cap_n;
+            }
+            if (gerr == cudaSuccess) {
+                bg_cap_ = true;
+                try {
+                    ent.n_syncs = run_tokens_batch_tp_impl(*grp[0].st, toks.data(), nullptr, grp[0].pos0, R,
+                                                           logits_mode::all, /*want_argmax=*/false, /*save_vw=*/false,
+                                                           /*use_sel=*/false, /*use_d_pos0=*/false, false, false,
+                                                           ablate_capture_mode::writes);
+                } catch (...) {
+                    bg_cap_ = false;
+                    for (int di = 0; di < cap_n; ++di) {
+                        cudaSetDevice(devs_[(size_t) di].runtime);
+                        cudaGraph_t gph = nullptr;
+                        (void) cudaStreamEndCapture(devs_[(size_t) di].stream, &gph);
+                        if (gph) { (void) cudaGraphDestroy(gph); }
+                    }
+                    (void) cudaGetLastError();
+                    throw;
+                }
+                bg_cap_ = false;
+            }
+            for (int di = 0; di < cap_n; ++di) {
+                cudaSetDevice(devs_[(size_t) di].runtime);
+                const cudaError_t ee = cudaStreamEndCapture(devs_[(size_t) di].stream, &graphs[(size_t) di]);
+                if (gerr == cudaSuccess && ee != cudaSuccess) { gerr = ee; }
+            }
+            for (int di = 0; di < tp_n_; ++di) {
+                cudaSetDevice(devs_[(size_t) di].runtime);
+                if (gerr == cudaSuccess && graphs[(size_t) di]) {
+                    const cudaError_t ie = cudaGraphInstantiate(&ent.execs[di], graphs[(size_t) di], 0);
+                    if (ie != cudaSuccess) { gerr = ie; }
+                }
+                if (graphs[(size_t) di]) { (void) cudaGraphDestroy(graphs[(size_t) di]); }
+            }
+            if (gerr != cudaSuccess) {
+                (void) cudaGetLastError();
+                bg_destroy(ent);
+                if (bgraph_win_ == 1 && bgraphs_.size() >= 4) {
+                    // with a graph a composition the graphs themselves may have taken the room: half as many are
+                    // kept from now on, and this step runs uncaptured (with fewer than 4 held: as without the setting)
+                    bgraph_max_ = std::max(2, (int) bgraphs_.size() / 2);
+                    std::fprintf(stderr, "nemochonk: batch graph capture/instantiate failed (%s) with %zu sets held; at "
+                                 "most %d are kept from now on (MAYA_NC_BATCH_GRAPH_MAX)\n", cudaGetErrorString(gerr),
+                                 bgraphs_.size(), bgraph_max_);
+                    while ((int) bgraphs_.size() > bgraph_max_) { bg_evict_lru(); }
+                    return false;
+                }
+                if (!bgraph_oom_) {
+                    std::fprintf(stderr, "nemochonk: batch graph capture/instantiate failed (%s); batched steps run "
+                                 "uncaptured\n", cudaGetErrorString(gerr));
+                }
+                bgraph_oom_ = true;
+                return false;
+            }
+            ent.fp = bg_fp_;
+            it = bgraphs_.emplace(bg_key_, std::move(ent)).first;
+            last_step_warmup_ = true;
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+            ++bg_caps_;
+            bg_cap_ms_ += ms;
+            if (!bgraph_said_) {
+                bgraph_said_ = true;
+                std::fprintf(stderr, "nemochonk: batch graph on: a batched decode step of plain rows runs as one captured "
+                             "graph a GPU (MAYA_NC_BATCH_GRAPH)\n");
+            }
+            if (bg_key_win_ && !bgraph_win_said_) {
+                bgraph_win_said_ = true;
+                std::fprintf(stderr, "nemochonk: batch graph on for steps with verify windows: one graph a GPU for each "
+                             "composition of conversations and rows, at most %d kept (MAYA_NC_BATCH_GRAPH_WIN)\n",
+                             bgraph_max_);
+            }
+            if (bgraph_log_ == 1) {
+                std::string comp;
+                for (const BatchGrp & g : grp) { comp += (comp.empty() ? "" : "+") + std::to_string(g.n); }
+                std::fprintf(stderr, "nemochonk: batch graph: capture %llu, %d conversations (rows %s), %.1f ms (%.1f ms "
+                             "in all), %zu sets held; %llu steps replayed, %llu uncaptured\n",
+                             (unsigned long long) bg_caps_, (int) grp.size(), comp.c_str(), ms, bg_cap_ms_,
+                             bgraphs_.size(), (unsigned long long) bg_steps_, (unsigned long long) bg_plain_);
+            }
+        }
+        it->second.last_use = ++bg_tick_;
+        {   // the rows' embeddings, as the uncaptured step launches them
+            DevCtx & d0 = devs_[0];
+            cudaSetDevice(d0.runtime);
+            for (int t = 0; t < R; ++t) {
+                float * dst = d0.ws.streams + (size_t) t * S_ * E_;
+                const int32_t tok = toks[(size_t) t];
+                if (token_embd_.type == T_Q8_0) {
+                    const uint8_t * row = token_embd_.d + (size_t) tok * token_embd_.rb;
+                    embed_q8_0_kernel<<<grid_for((int) (E_ / 32), 256), 256, 0, d0.stream>>>(row, dst, (int) E_, (int) S_);
+                } else if (token_embd_.type == T_BF16) {
+                    const uint16_t * row = reinterpret_cast<const uint16_t *>(token_embd_.d + (size_t) tok * token_embd_.rb);
+                    embed_bf16_kernel<<<grid_for((int) E_, 256), 256, 0, d0.stream>>>(row, dst, (int) E_, (int) S_);
+                } else {
+                    const float * row = reinterpret_cast<const float *>(token_embd_.d + (size_t) tok * token_embd_.rb);
+                    embed_f32_kernel<<<grid_for((int) E_, 256), 256, 0, d0.stream>>>(row, dst, (int) E_, (int) S_);
+                }
+            }
+            NCCK(cudaGetLastError());
+        }
+        for (const BatchGrp & g : grp) {
+            for (int q = 0; q < g.n; ++q) { bg_pos_h_[g.r0 + q] = g.pos0; }   // (a row adds its place in the group)
+        }
+        for (int di = 0; di < tp_n_; ++di) {
+            DevCtx & d = devs_[(size_t) di];
+            cudaSetDevice(d.runtime);
+            NCCK(cudaMemcpyAsync(bg_pos_[di], bg_pos_h_, (size_t) R * sizeof(int64_t), cudaMemcpyHostToDevice, d.stream));
+        }
+        for (int di = 0; di < tp_n_; ++di) {
+            DevCtx & d = devs_[(size_t) di];
+            cudaSetDevice(d.runtime);
+            NCCK(cudaGraphLaunch(it->second.execs[di], d.stream));
+        }
+        used = it->second.n_syncs;
+        if (bg_key_win_) { ++bg_win_steps_; }
+        return true;
+    }
+#else
+    void bg_drop(const void *) {}
+#endif
 
     // Batched decode step for tensor parallel (opt-in: MAYA_NC_BATCH=1, CUDA only). N sequences advance by one token
     // each in one pass: weight GEMMs, MoE and all-reduces run once for all N rows; KV store, indexer/top-k (with the
@@ -30424,15 +33124,31 @@ class cuda_backend final : public backend {
             if (s.seq >= 0 && s.logits_out != nullptr) { v.push_back(&s); }
         }
         dhead_note_steps(in);   // MAYA_NC_MTP_DRAFT_VOCAB: the conversations' own tokens
-        bool ok = v.size() >= 2 && (int) v.size() <= kVerifyWindow && (int) v.size() < kBcRecvRows &&
-                  (int64_t) v.size() <= (int64_t) batch_max_ && K_ == 128 && Vh_ <= 64;
+        // batched drafting: an entry may carry drafts after its token (step_input::more): its rows are a verify
+        // window on its sequence. R counts every entry's rows; without drafts R is the entry count.
+        size_t R = 0;
+        const auto n_more_of = [](const step_input & s) { return (s.n_more > 0 && s.more != nullptr) ? (int) s.n_more : 0; };
+        for (const step_input * sp : v) { R += (size_t) 1 + (size_t) n_more_of(*sp); }
+        bool ok = v.size() >= 2 && (int) R <= kVerifyWindow && (int) R < kBcRecvRows &&
+                  (int64_t) R <= (int64_t) batch_max_ && K_ == 128 && Vh_ <= 64;
         for (size_t i = 0; ok && i < v.size(); ++i) {
             const step_input & s = *v[i];
             if (s.ablate) { ok = false; break; }
             if (s.seq >= (int32_t) seqs_.size() || !seqs_[(size_t) s.seq]) { ok = false; break; }
             if (s.token < 0 || (uint32_t) s.token >= info_.n_vocab) { ok = false; break; }
             const SeqGpu & st = *seqs_[(size_t) s.seq];
-            if (st.len + 1 > n_ctx_ || st.vw_active) { ok = false; break; }
+            const int nm = n_more_of(s);
+            if (st.len + 1 + nm > n_ctx_ || st.vw_active) { ok = false; break; }
+            if (nm > 0) {
+                // a window's rows are cut back by window_keep (the K/V cut, the gdp rows of vw_gdp_, the MTP head's
+                // deferred catch-up from the sequence's verify_hidden rows): so it must be a verify window, past
+                // the sequence's first input, and inside one K/V mode
+                if (!s.verify_window || st.len == 0) { ok = false; break; }
+                if (kv_auto_ && st.kv_mode == 1 && st.len < kv_switch_ && st.len + 1 + nm > kv_switch_) { ok = false; break; }
+                for (int q = 0; q < nm; ++q) {
+                    if (s.more[q] < 0 || (uint32_t) s.more[q] >= info_.n_vocab) { ok = false; break; }
+                }
+            }
             for (size_t j = 0; j < i; ++j) {
                 if (v[j]->seq == s.seq) { ok = false; break; }
             }
@@ -30444,19 +33160,35 @@ class cuda_backend final : public backend {
                          std::min(kVerifyWindow, kBcRecvRows - 1));
         }
         ++pool_tick_;
-        for (const step_input * sp : v) {   // index pages for each sequence's new row
+        bg_env();
+        if (bgraph_win_ == 1) {
+            // batch graph with windows: the entries in ascending sequence order, so that the callers' turn order
+            // does not make a composition of every rotation (each entry keeps its rows and its outputs)
+            std::vector<int32_t>  ids;
+            std::vector<uint32_t> order;
+            for (const step_input * sp : v) { ids.push_back(sp->seq); }
+            nc::bd_canon_order(ids.data(), ids.size(), order);
+            std::vector<const step_input *> vs(v.size());
+            for (size_t i = 0; i < v.size(); ++i) { vs[i] = v[order[i]]; }
+            v.swap(vs);
+        }
+        for (const step_input * sp : v) {   // index pages for each sequence's new row(s)
             need(sp->seq);
             SeqGpu & st = *seqs_[(size_t) sp->seq];
-            idx_ensure(st, st.len + 1);
+            idx_ensure(st, st.len + 1 + n_more_of(*sp));
         }
         std::vector<BatchGrp> grp(v.size());
-        std::vector<int32_t>  toks(v.size());
-        for (size_t i = 0; i < v.size(); ++i) {
+        std::vector<int32_t>  toks(R);
+        for (size_t i = 0, r = 0; i < v.size(); ++i) {
             need(v[i]->seq);
+            const int nm = n_more_of(*v[i]);
             grp[i].st = seqs_[(size_t) v[i]->seq].get();
-            grp[i].r0 = (int) i;
+            grp[i].r0 = (int) r;
+            grp[i].n  = 1 + nm;
+            grp[i].vw = nm > 0;
             grp[i].st->vw_active = false;
-            toks[i] = v[i]->token;
+            toks[r++] = v[i]->token;
+            for (int q = 0; q < nm; ++q) { toks[r++] = v[i]->more[q]; }
         }
         last_step_warmup_ = false;
         if (!any_offload_) { sync_exp_stats(); }
@@ -30467,8 +33199,9 @@ class cuda_backend final : public backend {
         const int nv = (int) m_.hp.n_vocab;
         // rows whose decoder takes the compact nucleus path get the GPU summary (the single path's
         // extract_nucleus_rows, the same summary a one-token append gives) instead of a synchronous n_vocab copy and
-        // a CPU pass; a row the summary does not cover, or any non-finite row, gets the full row as before.
-        // MAYA_NC_BATCH_NUCLEUS=0 copies every row (the reference).
+        // a CPU pass; an entry with a row the summary does not cover, or any non-finite row, gets its full rows as
+        // before (a window: all of its rows as summaries or none). MAYA_NC_BATCH_NUCLEUS=0 copies every row (the
+        // reference).
         static const bool batch_nuc_env = (env_flag("MAYA_NC_BATCH_NUCLEUS") != 0);
         std::vector<uint8_t> got_nuc(v.size(), 0);
         bool any_nuc = false;
@@ -30478,14 +33211,17 @@ class cuda_backend final : public backend {
         }
         if (batch_nuc_env && any_nuc) {
             std::vector<top_nucleus> nucs;
-            if (extract_nucleus_rows((int) v.size(), 0, 1.0f, 0.0f, nucs, /*check_cover=*/false) &&
-                nucs.size() == v.size()) {
+            if (extract_nucleus_rows((int) R, 0, 1.0f, 0.0f, nucs, /*check_cover=*/false) && nucs.size() == R) {
                 for (size_t j = 0; j < v.size(); ++j) {
                     const step_input & s = *v[j];
                     if (!s.want_nucleus || !s.nucleus_out) { continue; }
-                    if (!sampler::nucleus_covers(nucs[j], s.nucleus_top_k, s.nucleus_top_p, s.nucleus_min_p,
-                                                 (int32_t) nv)) { continue; }
-                    s.nucleus_out->assign(1, nucs[j]);
+                    bool cov = true;
+                    for (int q = 0; cov && q < grp[j].n; ++q) {
+                        cov = sampler::nucleus_covers(nucs[(size_t) (grp[j].r0 + q)], s.nucleus_top_k, s.nucleus_top_p,
+                                                      s.nucleus_min_p, (int32_t) nv);
+                    }
+                    if (!cov) { continue; }
+                    s.nucleus_out->assign(nucs.begin() + grp[j].r0, nucs.begin() + grp[j].r0 + grp[j].n);
                     s.logits_out->clear();
                     got_nuc[j] = 1;
                 }
@@ -30494,40 +33230,65 @@ class cuda_backend final : public backend {
         for (size_t j = 0; j < v.size(); ++j) {
             if (got_nuc[j]) { continue; }
             std::vector<float> & out = *v[j]->logits_out;
-            out.resize((size_t) nv);
+            out.resize((size_t) grp[j].n * (size_t) nv);
             for (int di = 0; di < tp_n_; ++di) {
                 const TpShard & sh = devs_[(size_t) di].sh;
                 cudaSetDevice(devs_[(size_t) di].runtime);
-                NCCK(cudaMemcpy(out.data() + (size_t) sh.v0, devs_[(size_t) di].ws.logits + j * (size_t) sh.v_n,
-                                (size_t) sh.v_n * sizeof(float), cudaMemcpyDeviceToHost));
+                for (int q = 0; q < grp[j].n; ++q) {
+                    NCCK(cudaMemcpy(out.data() + (size_t) q * (size_t) nv + (size_t) sh.v0,
+                                    devs_[(size_t) di].ws.logits + (size_t) (grp[j].r0 + q) * (size_t) sh.v_n,
+                                    (size_t) sh.v_n * sizeof(float), cudaMemcpyDeviceToHost));
+                }
             }
         }
-        if (mtp_) {   // the MTP head's catch-up for each sequence, as a one-token append does (after the logits)
-            for (size_t j = 0; j < v.size(); ++j) {
-                SeqGpu & st = *grp[j].st;
-                if (grp[j].pos0 == 0) { continue; }
+        for (size_t j = 0; j < v.size(); ++j) {
+            SeqGpu & st = *grp[j].st;
+            if (grp[j].vw) {
+                // a window's sequence is left as a windowed append leaves it: window_keep() can cut it back, and the
+                // MTP head's catch-up over its tokens waits for the next draft (or flush), reading the sequence's
+                // verify_hidden rows (pos0 > 0 was checked)
+                st.vw_len0   = grp[j].pos0;
+                st.vw_n      = grp[j].n;
+                st.vw_row0   = grp[j].r0;
+                st.vw_active = true;
+                if (mtp_) {
+                    st.mtp_pend_toks.assign(toks.begin() + grp[j].r0, toks.begin() + grp[j].r0 + grp[j].n);
+                    st.mtp_pend_from_pos0 = false;
+                }
+            } else if (mtp_ && grp[j].pos0 != 0 && v[j]->mtp_later) {
+                // a plain row of a sequence that drafts: its catch-up waits too (one pending token, as a window
+                // cut back to its first row leaves), so the next draft's pass makes it
+                st.mtp_pend_toks.assign(1, toks[(size_t) grp[j].r0]);
+                st.mtp_pend_from_pos0 = false;
+            } else if (mtp_ && grp[j].pos0 != 0) {
+                // the MTP head's catch-up for the sequence, as a one-token append does (after the logits)
                 for (int di = 0; di < tp_n_; ++di) {
                     DevCtx & d = devs_[(size_t) di];
                     cudaSetDevice(d.runtime);
                     NCCK(cudaMemcpyAsync(d.ws.streams, st.prev_h_tp[(size_t) di], (size_t) E_ * sizeof(float),
                                          cudaMemcpyDeviceToDevice, d.stream));
                 }
-                run_mtp_batch_tp(st, &toks[j], 1, /*h_src_mode=*/0, false, false, false, nullptr, nullptr, nullptr);
+                run_mtp_batch_tp(st, &toks[(size_t) grp[j].r0], 1, /*h_src_mode=*/0, false, false, false, nullptr,
+                                 nullptr, nullptr);
             }
         }
-        counters_.inputs += (uint64_t) v.size();
+        counters_.inputs += (uint64_t) R;
         if (kv_host_check_) {
-            for (size_t j = 0; j < v.size(); ++j) { kv_host_check(*grp[j].st, grp[j].pos0, grp[j].pos0 + 1); }
+            for (size_t j = 0; j < v.size(); ++j) { kv_host_check(*grp[j].st, grp[j].pos0, grp[j].pos0 + grp[j].n); }
         }
         sync_exp_stats();
         if (any_usage) {
-            // the rows ran as one pass: each conversation that asks gets an equal share of the pass's counters (the
-            // remainder to the first rows), so the shares add up to what the pass did
+            // the rows ran as one pass: each conversation that asks gets its share of the pass's counters, so the
+            // shares add up to what the pass did - an equal share (the remainder to the first rows) when every
+            // conversation has one row, else by its rows
             const backend_counters after = counters();
             const uint64_t n = (uint64_t) v.size();
-            auto share = [n](uint64_t before, uint64_t aft, size_t j) {
+            const uint64_t rows = (uint64_t) R;
+            auto share = [&](uint64_t before, uint64_t aft, size_t j) {
                 const uint64_t d = aft - before;
-                return d / n + ((uint64_t) j < d % n ? 1u : 0u);
+                if (rows == n) { return d / n + ((uint64_t) j < d % n ? 1u : 0u); }
+                const uint64_t r0 = (uint64_t) grp[j].r0, r1 = r0 + (uint64_t) grp[j].n;
+                return d * r1 / rows - d * r0 / rows;
             };
             for (size_t j = 0; j < v.size(); ++j) {
                 if (v[j]->usage == nullptr) { continue; }
@@ -30545,11 +33306,11 @@ class cuda_backend final : public backend {
     }
 
     void run_step_batch_tp(std::vector<BatchGrp> & grp, const std::vector<int32_t> & toks) {
-        const int R = (int) grp.size();
-        for (BatchGrp & g : grp) {   // per-sequence work a one-token run_tokens_batch_tp does before its pass
+        const int R = (int) toks.size();   // rows: one per sequence, or more for a sequence with a verify window
+        for (BatchGrp & g : grp) {   // per-sequence work run_tokens_batch_tp does before its pass
             SeqGpu & st = *g.st;
             if (mtp_) { flush_mtp_tp(st); }
-            maybe_switch_kv_auto(st, 1);
+            maybe_switch_kv_auto(st, g.n);
             g.pos0 = st.len;
             if (mtp_) {
                 const int64_t mn = std::max<int64_t>(0, g.pos0 - 1);
@@ -30578,9 +33339,16 @@ class cuda_backend final : public backend {
         bgrp_ = &grp;
         uint32_t used = 0;
         try {
+            bool ran = false;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            if (bg_plan(grp, R)) { ran = bg_run(grp, toks, R, used); }   // batch graph (MAYA_NC_BATCH_GRAPH)
+            if (bgraph_ == 1) { ++(ran ? bg_steps_ : bg_plain_); }
+#endif
+            if (!ran) {
             used = run_tokens_batch_tp_impl(*grp[0].st, toks.data(), nullptr, grp[0].pos0, R, logits_mode::all,
                                             /*want_argmax=*/false, /*save_vw=*/false, /*use_sel=*/false,
                                             /*use_d_pos0=*/false, false, false, ablate_capture_mode::writes);
+            }
         } catch (...) {
             bgrp_ = nullptr;
             throw;
@@ -30592,8 +33360,8 @@ class cuda_backend final : public backend {
             NCCK(cudaStreamSynchronize(devs_[(size_t) di].stream));
         }
         for (BatchGrp & g : grp) {
-            for (auto & kv : g.st->kv) { kv.n = g.pos0 + 1; }
-            g.st->len = g.pos0 + 1;
+            for (auto & kv : g.st->kv) { kv.n = g.pos0 + g.n; }
+            g.st->len = g.pos0 + g.n;
         }
     }
     bool mtp_output_shared_ = false;
@@ -31185,6 +33953,7 @@ class cuda_backend final : public backend {
     std::vector<float> ablate_cap_streams_;
     void clear_tp_graphs() {
         tp_graph_oom_ = false; mtp_graph_oom_ = false;
+        bg_drop(nullptr);
         for (auto & kv : tp_graphs_) {
             for (int d = 0; d < tp_n_; ++d) {
                 if (kv.second.execs[d]) {
@@ -32989,6 +35758,12 @@ class cuda_backend final : public backend {
 #endif
         } else if (w.type == T_Q8_0) {
             if (n_in % 32) { throw error("Q8_0 matrix with n_in not a multiple of 32"); }
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            if (ws != nullptr && expert < 0 && nc_q8_float()) {
+                if (launch_q8f_one(*ws, w, x, n_in, y, n_out, 1, relu2, st)) { return; }
+                nc_q8_int8_warn("launch_gemv", n_out, n_in, 1);
+            }
+#endif
             if (ws != nullptr && w.q8_q != nullptr && expert < 0) {
 #if defined(MAYA_USE_SYCL)
                 static const int sg16_gemv_env = env_flag("MAYA_NC_SYCL_SG16_GEMV");
@@ -33099,6 +35874,79 @@ class cuda_backend final : public backend {
             if (blocks >= std::max(ws.n_sm, 64)) { return r; }
         }
         return 1;
+    }
+#endif
+
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    // 16-row groups a block of gemm_q8f_fused6_mma_rows_kernel: the most that still leaves a block for every SM
+    static int q8f_rows_r(const Workspace & ws, const int * n_out, int n_mats) {
+        for (int r = 4; r > 1; r >>= 1) {
+            int blocks = 0;
+            for (int m = 0; m < n_mats; ++m) { blocks += grid_for(n_out[m], 16 * r); }
+            if (blocks >= std::max(ws.n_sm, 64)) { return r; }
+        }
+        return 1;
+    }
+    // MAYA_NC_Q8_FLOAT=1: up to six packed Q8_0 matrices on one input of 1 to 8 rows, activations in FP32.
+    // 1 and 2 rows: plain FP32 sums. From 3 rows the tensor cores (width a multiple of 64, Ampere and newer),
+    // else the plain sums. false: not launched (not packed Q8_0, a width or stride the readers cannot take).
+    bool launch_q8f(const Workspace & ws, const DevMat * const * mats, float * const * ys, const int * y_strides,
+                    int n_mats, const float * x, int x_stride, int n_in, int T, bool relu2, cudaStream_t st) {
+        if (!nc_q8_float() || T < 1 || T > 8 || n_mats < 1 || n_mats > 6 || (n_in % 32) != 0 || (x_stride & 3) != 0) {
+            return false;
+        }
+        Q8fProj6 p{};
+        p.n_mats = n_mats;
+        p.relu2  = relu2 ? 1 : 0;
+        int  tot = 0;
+        bool mul4 = true;
+        for (int i = 0; i < n_mats; ++i) {
+            const DevMat & w = *mats[i];
+            if (w.type != T_Q8_0 || w.q8_q == nullptr || w.q8_d == nullptr || w.n_in != n_in || w.n_out <= 0) { return false; }
+            p.Wq[i]       = reinterpret_cast<const int8_t *>(w.q8_q);
+            p.Wd[i]       = reinterpret_cast<const uint16_t *>(w.q8_d);
+            p.y[i]        = ys[i];
+            p.n_out[i]    = (int) w.n_out;
+            p.y_stride[i] = y_strides[i];
+            p.cum_out[i]  = tot;
+            tot += (int) w.n_out;
+            if (i + 1 < n_mats) {
+                if ((w.n_out & 1) != 0) { return false; }
+                if ((w.n_out & 3) != 0) { mul4 = false; }
+            }
+        }
+        p.cum_out[n_mats] = tot;
+        if (T >= 3 && tf32_ok_ && (n_in % 64) == 0) {
+            int nout[6];
+            for (int i = 0; i < n_mats; ++i) { nout[i] = p.n_out[i]; }
+            const int r = q8f_rows_r(ws, nout, n_mats);
+            int       g = 0;
+            for (int i = 0; i < n_mats; ++i) { g += grid_for(nout[i], 16 * r); }
+            if (r == 4)      { pdl_launch(gemm_q8f_fused6_mma_rows_kernel<4>, g, 256, 0, st, p, x, x_stride, n_in, T); }
+            else if (r == 2) { pdl_launch(gemm_q8f_fused6_mma_rows_kernel<2>, g, 256, 0, st, p, x, x_stride, n_in, T); }
+            else             { pdl_launch(gemm_q8f_fused6_mma_rows_kernel<1>, g, 256, 0, st, p, x, x_stride, n_in, T); }
+        } else if (T == 2 && mul4 && tot >= 4096) {
+            pdl_launch(gemm_q8f_fused6_tile_kernel<2, 4>, grid_for(tot, 16), 128, 0, st, p, x, x_stride, n_in);
+        } else {
+            const int g = grid_for(tot, 8);
+            switch (T) {
+                case 1:  pdl_launch(gemm_q8f_fused6_tile_kernel<1, 2>, g, 128, 0, st, p, x, x_stride, n_in); break;
+                case 2:  pdl_launch(gemm_q8f_fused6_tile_kernel<2, 2>, g, 128, 0, st, p, x, x_stride, n_in); break;
+                case 3:  pdl_launch(gemm_q8f_fused6_tile_kernel<3, 2>, g, 128, 0, st, p, x, x_stride, n_in); break;
+                case 4:  pdl_launch(gemm_q8f_fused6_tile_kernel<4, 2>, g, 128, 0, st, p, x, x_stride, n_in); break;
+                case 5:  pdl_launch(gemm_q8f_fused6_tile_kernel<5, 2>, g, 128, 0, st, p, x, x_stride, n_in); break;
+                case 6:  pdl_launch(gemm_q8f_fused6_tile_kernel<6, 2>, g, 128, 0, st, p, x, x_stride, n_in); break;
+                case 7:  pdl_launch(gemm_q8f_fused6_tile_kernel<7, 2>, g, 128, 0, st, p, x, x_stride, n_in); break;
+                default: pdl_launch(gemm_q8f_fused6_tile_kernel<8, 2>, g, 128, 0, st, p, x, x_stride, n_in); break;
+            }
+        }
+        NCCK(cudaGetLastError());
+        return true;
+    }
+    bool launch_q8f_one(const Workspace & ws, const DevMat & w, const float * x, int x_stride, float * y, int y_stride,
+                        int T, bool relu2, cudaStream_t st) {
+        const DevMat * m = &w;
+        return launch_q8f(ws, &m, &y, &y_stride, 1, x, x_stride, (int) w.n_in, T, relu2, st);
     }
 #endif
     void launch_gemm(Workspace & ws, const DevMat & w, const float * x, int x_stride, float * y, int y_stride,
@@ -33613,6 +36461,12 @@ class cuda_backend final : public backend {
                 }
             } else if (w.type == T_Q8_0) {
                 if (n_in % 32) { throw error("Q8_0 matrix with n_in not a multiple of 32"); }
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+                if (nc_q8_float()) {
+                    if (launch_q8f_one(ws, w, xb, x_stride, yb, y_stride, b, relu2, st)) { continue; }
+                    nc_q8_int8_warn("launch_gemm", n_out, n_in, b);
+                }
+#endif
                 if (w.q8_q != nullptr && b <= 8) {
 #if defined(MAYA_USE_SYCL)
                     static const int sg16_gemv_env = env_flag("MAYA_NC_SYCL_SG16_GEMV");
@@ -33812,6 +36666,12 @@ class cuda_backend final : public backend {
             mb.p[i] = Q8ProjDesc{w.q8_q, w.q8_d, ys[i], y_strides[i], (int) w.n_out, cur_blk, cur_blk + nb};
             cur_blk += nb;
         }
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        if (nc_q8_float()) {
+            if (launch_q8f(ws, mats, ys, y_strides, n_proj, x, x_stride, n_in, T, false, st)) { return true; }
+            nc_q8_int8_warn("launch_gemm_multi", (int) mats[0]->n_out, n_in, T);
+        }
+#endif
 #if defined(MAYA_USE_SYCL)
         (void) ws;
         static const int sg16_gemv_env = env_flag("MAYA_NC_SYCL_SG16_GEMV");
@@ -39309,10 +42169,11 @@ class cuda_backend final : public backend {
 
     void launch_indexer_topk(Workspace & w, const float * scores, int score_stride,
                              int n_vis_base, int t_base, int tb, int topk, int32_t * sel,
-                             const int64_t * d_p, cudaStream_t st, int P, bool pass0_fused) {
+                             const int64_t * d_p, cudaStream_t st, int P, bool pass0_fused,
+                             const int32_t * pt = nullptr) {   // pt = the GPU's page table (striped)
         if (P <= 1 && !pass0_fused) {
             indexer_topk_batched_kernel<<<dim3(1u, (unsigned) tb, 1u), 512, 0, st>>>(
-                scores, score_stride, n_vis_base, t_base, topk, sel, d_p);
+                scores, score_stride, n_vis_base, t_base, topk, sel, d_p, pt);
             NCCK(cudaGetLastError());
             return;
         }
@@ -39321,29 +42182,29 @@ class cuda_backend final : public backend {
         const dim3 g_1(1u, (unsigned) tb, 1u);
         if (!pass0_fused) {
             indexer_topk_hist_kernel<0><<<g_p, 256, 0, st>>>(
-                scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, d_p);
+                scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, d_p, pt);
             NCCK(cudaGetLastError());
         }
         indexer_topk_select_kernel<0><<<g_1, 512, 0, st>>>(
-            n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, sel, d_p);
+            n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, sel, d_p, pt);
         NCCK(cudaGetLastError());
         indexer_topk_hist_kernel<1><<<g_p, 256, 0, st>>>(
-            scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, d_p);
+            scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, d_p, pt);
         NCCK(cudaGetLastError());
         indexer_topk_select_kernel<1><<<g_1, 512, 0, st>>>(
-            n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, sel, d_p);
+            n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, sel, d_p, pt);
         NCCK(cudaGetLastError());
         indexer_topk_hist_kernel<2><<<g_p, 256, 0, st>>>(
-            scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, d_p);
+            scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, d_p, pt);
         NCCK(cudaGetLastError());
         indexer_topk_select_kernel<2><<<g_1, 512, 0, st>>>(
-            n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, sel, d_p);
+            n_vis_base, t_base, topk, w.idx_topk_hist, w.idx_topk_state, sel, d_p, pt);
         NCCK(cudaGetLastError());
         indexer_topk_count_kernel<<<g_p, 256, 0, st>>>(
-            scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_state, w.idx_topk_counts, d_p);
+            scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_state, w.idx_topk_counts, d_p, pt);
         NCCK(cudaGetLastError());
         indexer_topk_scatter_kernel<<<g_p, 256, 0, st>>>(
-            scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_state, w.idx_topk_counts, sel, d_p);
+            scores, score_stride, n_vis_base, t_base, topk, w.idx_topk_state, w.idx_topk_counts, sel, d_p, pt);
         NCCK(cudaGetLastError());
     }
 
@@ -39367,7 +42228,10 @@ class cuda_backend final : public backend {
             throw error(strf_("index pool: rows %lld..%lld not mapped (%lld rows)", (long long) pos0,
                               (long long) (pos0 + T), (long long) kv.pool_rows));
         }
-        if (!kv.no_idx) {
+        if (kv.st_pt != nullptr) {   // striped: each row's index key is stored by the GPU that holds its block
+            kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, st>>>(
+                kv.st_k, w.idx_k_norm, (int) Id_, idx_kv_mode(), pos0, d_p, nullptr, 0, T, kv.st_pt);
+        } else if (!kv.no_idx) {
             kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, st>>>(
                 kv.idx_k, w.idx_k_norm, (int) Id_, idx_kv_mode(), pos0, d_p, nullptr, 0, T);
         }
@@ -39540,6 +42404,39 @@ class cuda_backend final : public backend {
 #endif
     }
 
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    // index stripe: one step of the candidate chain for the n query rows from t0 on, whose records this GPU
+    // packed at str_mine_[di] (record i = row t0 + i). GPU 0 passes its records on; every later GPU waits for the
+    // record of the GPU before it (launched earlier, so the wait never sits on a GPU not launched yet), merges it
+    // with its own and passes the result on; the last GPU writes the selections to sel_dst ([n][topk]).
+    // rxs / rx_row: where the receiver keeps this exchange (a place of its own until the layer's all-reduce, which
+    // no GPU passes before every GPU has read its records). slot: sync offset of this exchange (one writer per flag
+    // word: the word of receiver di + 1 for sender di).
+    void str_chain(const SeqGpu::KvSt & kv, Workspace & w, int64_t pos0, int t0, int n, int32_t * const * rxs,
+                   size_t rx_row, uint32_t slot, int32_t * sel_dst, const int64_t * d_p, cudaStream_t st) {
+        const int    di   = kv.di;
+        const int    last = tp_n_ - 1;
+        const size_t rec  = 2u * (size_t) topk_;
+        const int32_t * fwd = str_mine_[di];
+        if (di > 0) {
+            nc_bc_wait(bc_flag_[di] + (di - 1), w.d_seq, slot, st);
+            nc_str_merge_kernel<<<n, 512, 0, st>>>(
+                rxs[di] + rx_row * rec, str_mine_[di], (int) (pos0 + t0 + 1), t0, (int) topk_,
+                di == last ? sel_dst : nullptr, di == last ? nullptr : str_out_[di], d_p);
+            NCCK(cudaGetLastError());
+            fwd = str_out_[di];
+        }
+        if (di < last) {
+            const size_t n_int   = (size_t) n * rec;
+            const int    pblocks = (int) std::min<size_t>(512, std::max<size_t>(1, (n_int + 2047) / 2048));
+            nc_bc_push_kernel<<<pblocks, 256, 0, st>>>(
+                fwd, (int) n_int, rxs[di + 1] + rx_row * rec, nullptr, nullptr, bc_flag_[di + 1] + di, nullptr, nullptr,
+                bc_arrive_[di], w.d_seq, slot);
+            NCCK(cudaGetLastError());
+        }
+    }
+#endif
+
     void run_sparse_attn_core(SeqGpu::KvSt & kv, Workspace & w, int H_loc, int64_t pos0, int T,
                               bool use_sel, bool use_d_pos0, cudaStream_t st, int kv_mode) {
         const int       mode     = kv_mode;
@@ -39553,9 +42450,21 @@ class cuda_backend final : public backend {
         bool            kv_whole = !kv_stream_on_;   // every row this chunk reads is in kc/vc, laid out by position
         bool            piece_mode = false;          // selections first, then the history in staged pieces
         const bool      bc_on    = kv.idx0 && tp_ && idx0_;
-        const bool      bc_peer  = bc_on && kv.di != kv.own;                     // owner scores, others wait
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        // index stripe: a striped conversation's rows are scored by every GPU (each its own pages, compact
+        // local rows through its page table); the candidates meet along the chain GPU 0 -> ... -> last and the last
+        // GPU has the selection and broadcasts it like an 0012 owner.
+        const bool      stp      = bc_on && str_on_ && kv.st_pt != nullptr && kv.st_k != nullptr;
+#else
+        const bool      stp      = false;
+#endif
+        const int32_t * pt       = stp ? kv.st_pt : nullptr;
+        const uint8_t * idx_rd   = stp ? kv.st_k : kv.idx_k;                      // the index rows this GPU scores
+        const int       bown     = stp ? tp_n_ - 1 : kv.own;                      // the GPU that has the selection
+        const bool      bc_peer  = bc_on && kv.di != bown;                       // owner scores, others wait
         const bool      bc_chunk = bc_on && T > kVerifyWindow && !use_d_pos0;
         uint32_t        bc_k     = bc_grp_k0_;                                    // per row group
+        if (stp && !((Id_ == 128u) && (Ih_ == 4u))) { throw error("nemochonk: index stripe needs the 128-wide indexer"); }
         const uint8_t * bc_src_k = nullptr, * bc_src_v = nullptr;
         int64_t         bc_P     = 0;
         bool            bc_host  = false;
@@ -39603,6 +42512,9 @@ class cuda_backend final : public backend {
                                 "MAYA_NC_TP_IDX0)");
                 }
             }
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            if (stp) { for (int dq = 1; dq < tp_n_; ++dq) { str_ensure_rx(dq, T); } }   // likewise
+#endif
             cudaSetDevice(devs_[di].runtime);
             if (kv_stream_on_ && rows > kv_res_) {
                 const int64_t P = (kv.h_k && kv.h_v) ? nc_ensure_stage(di, rows, mode, st) : 0;
@@ -39618,14 +42530,63 @@ class cuda_backend final : public backend {
         const bool      fast_idx = (Id_ == 128u) && (Ih_ <= 8u);
         const bool      fast_mqa = (D_ == 256u) && (Vd_ == 256u);
 
-        for (int t0 = 0; t0 < T && !(bc_chunk && bc_peer); ) {
+        if ((!bc_peer || stp) && !use_d_pos0) { idxtm_begin(kv, pos0, T); }
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        // a striped prompt chunk gathers the candidate records of up to str_x_ query rows [xw0, xw1) in
+        // str_mine_ and runs the chain once per such window (slot 0 is the selection broadcast, windows from 1)
+        int      xw0 = 0, xw1 = 0;
+        uint32_t xk  = 1u;
+        auto str_flush = [&]() {
+            if (xw1 <= xw0) { return; }
+            int32_t * sel_dst = kv_piece_sel_[(size_t) kv.di] + (size_t) xw0 * (size_t) topk_;
+            str_chain(kv, w, pos0, xw0, xw1 - xw0, str_rxc_, (size_t) xw0, bc_base_ + xk, sel_dst, nullptr, st);
+            if (!bc_peer && seld_on_ != 0) { seld_note(kv, sel_dst, pos0 + xw0, xw1 - xw0, st); }
+            ++xk;
+            xw0 = xw1;
+        };
+        // where the records of the chunk's rows [t0, t0 + n) go (rows come in ascending order, n <= str_x_)
+        auto str_rec_at = [&](int t0, int n) -> int32_t * {
+            if (n > str_x_ || (xw1 > xw0 && t0 != xw1)) { throw error("nemochonk: index stripe: exchange window"); }
+            if (xw1 > xw0 && t0 + n - xw0 > str_x_) { str_flush(); }
+            if (xw1 <= xw0) { xw0 = xw1 = t0; }
+            if (t0 + n > str_rxc_rows_[tp_n_ - 1]) { throw error("nemochonk: index stripe: chunk larger than its buffers"); }
+            xw1 = t0 + n;
+            return str_mine_[kv.di] + (size_t) (t0 - xw0) * 2u * (size_t) topk_;
+        };
+        const std::function<int32_t *(int, int)> str_rec_fn = str_rec_at;
+#endif
+        for (int t0 = 0; t0 < T && !(bc_chunk && bc_peer && !stp); ) {
             bool do_sel = false;
             int  tb     = 0;
+#if !defined(MAYA_USE_SYCL) && !defined(MAYA_USE_HIP)
+            // idxfast: the chunk's selections go straight to the chunk selection buffer (the loop below would copy
+            // them there batch by batch); rows the fast path does not take fall through to the reference batches
+            if (stp && bc_chunk) {
+                // striped: every GPU runs the fast path over its own pages; the passes' candidate records
+                // go to the chain windows (the last GPU's merges write the chunk selection buffer)
+                const int nfast = idx_fast_run(kv, w, pos0, t0, T, nullptr, st, &str_rec_fn);
+                if (nfast > 0) { t0 += nfast; continue; }
+            } else if ((piece_mode || bc_chunk) && !bc_peer && !stp && !use_d_pos0) {
+                int32_t * dst_all = kv_piece_sel_[(size_t) kv.di];
+                const int nfast = idx_fast_run(kv, w, pos0, t0, T, dst_all, st);
+                if (nfast > 0) {
+                    if (seld_on_ != 0) { seld_note(kv, dst_all + (size_t) t0 * (size_t) topk_, pos0 + t0, nfast, st); }
+                    t0 += nfast;
+                    continue;
+                }
+            }
+#endif
             if (use_d_pos0) {
                 do_sel = use_sel;
                 const int fast_idx_cap =
                     std::min(w.idx_batch_cap,
                              std::max(1, (int) (36864u / (((size_t) Ih_ * 128u + (size_t) Ih_) * sizeof(float)))));
+                // batch graph: a plain row, or (MAYA_NC_BATCH_GRAPH_WIN) a verify window's rows scored in one batch,
+                // as the uncaptured step scores them (batch_merge_ok holds a group to min(idx_batch_cap, 16) rows)
+                if (bg_cap_ && !(Ih_ == 4u && fast_idx && T >= 1 && T <= std::min(fast_idx_cap, 16) &&
+                                 (T == 1 || (bgrp_ != nullptr && sel_only_)))) {
+                    throw error("nemochonk: batch graph: unexpected row group");
+                }
                 tb     = std::min(T - t0, do_sel ? fast_idx_cap : kVerifyWindow);
             } else {
                 const int64_t n_vis0 = pos0 + t0 + 1;
@@ -39649,15 +42610,17 @@ class cuda_backend final : public backend {
                 tb = std::max(1, max_tb);
             }
             if (kv.ring_k) { tb = std::min(tb, w.mqa_batch_cap); }
-            if (do_sel && bc_peer) {
-                if (!bc_chunk) {
-                    nc_bc_wait(bc_flag_[kv.di] + kv.own, w.d_seq, bc_base_ + bc_k, st);
-                    ++bc_k;
-                }
-            } else if (do_sel) {
+            if (do_sel && (!bc_peer || stp)) {
                 if (fast_idx) {
-                    const int  n_vis_mx = (int) (pos0 + t0 + tb);
-                    const int  topk_p   = pick_topk_splits(w, tb, n_vis_mx, use_d_pos0);
+                    idxtm_mark(0, st);
+                    // a striped GPU scores its local rows (compact local index): grids and top-k splits follow
+                    // that count; the kernel per batch is chosen as before (tb, never the row count)
+                    const int  n_vis_mx = stp ? std::max(1, pt_cnt_h(kv.st_pth, (int) (pos0 + t0 + tb)))
+                                              : (int) (pos0 + t0 + tb);
+                    // batch graph (bg_cap_): the grid and the top-k splits the uncaptured step makes at this length
+                    // (the graph is captured again when they change), not the fixed ones of the single path's graphs
+                    const bool fix_shape = use_d_pos0 && !bg_cap_;
+                    const int  topk_p   = pick_topk_splits(w, tb, n_vis_mx, fix_shape);
                     bool       fuse_p0  = false;
 #if !defined(MAYA_USE_SYCL) && !defined(MAYA_USE_HIP)
                     if (w.has_wmma && !use_d_pos0 && tb >= 16 && Ih_ == 4u && (idx_mode == 1 || idx_mode == 2)) {
@@ -39666,22 +42629,22 @@ class cuda_backend final : public backend {
                             if (idx_mode == 1) {
                                 indexer_scores_wmma_128_m32_kernel<1><<<igrid, 256, 0, st>>>(
                                     w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                                    idx_rd, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1), pt);
                             } else {
                                 indexer_scores_wmma_128_m32_kernel<2><<<igrid, 256, 0, st>>>(
                                     w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                                    idx_rd, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1), pt);
                             }
                         } else {
                             const dim3 igrid((unsigned) grid_for(n_vis_mx, 64), (unsigned) grid_for(tb, 16), 1u);
                             if (idx_mode == 1) {
                                 indexer_scores_wmma_128_kernel<1><<<igrid, 256, 0, st>>>(
                                     w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                                    idx_rd, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1), pt);
                             } else {
                                 indexer_scores_wmma_128_kernel<2><<<igrid, 256, 0, st>>>(
                                     w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                                    kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1));
+                                    idx_rd, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1), pt);
                             }
                         }
                         NCCK(cudaGetLastError());
@@ -39697,12 +42660,12 @@ class cuda_backend final : public backend {
 #endif
                     if (tb == 1 && Ih_ == 4u) {
                         const int target_blk = std::max(1, w.sm_count * 4);
-                        const int idx_blocks = use_d_pos0 ? target_blk : std::min(target_blk, grid_for(n_vis_mx, 8));
+                        const int idx_blocks = fix_shape ? target_blk : std::min(target_blk, grid_for(n_vis_mx, 8));
                         fuse_p0 = (topk_p >= 2);
                         indexer_scores_decode_128_h4_kernel<<<idx_blocks, 256, 0, st>>>(
                             w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                            kv.idx_k, w.scores_idx, (int) (pos0 + t0 + 1), t0, idx_mode,
-                            fuse_p0 ? w.idx_topk_hist : nullptr, (int) topk_, d_p);
+                            idx_rd, w.scores_idx, (int) (pos0 + t0 + 1), t0, idx_mode,
+                            fuse_p0 ? w.idx_topk_hist : nullptr, (int) topk_, d_p, pt);
                         NCCK(cudaGetLastError());
                     } else {
                         const size_t sh_bytes = ((size_t) tb * (size_t) Ih_ * 128u + (size_t) tb * (size_t) Ih_) *
@@ -39711,12 +42674,33 @@ class cuda_backend final : public backend {
                         const int idx_blocks = use_d_pos0 ? target_blk : std::min(target_blk, grid_for(n_vis_mx, 8));
                         indexer_scores_fast_128_kernel<<<idx_blocks, 256, sh_bytes, st>>>(
                             w.idx_q + (size_t) t0 * (size_t) iqdim, w.idx_w + (size_t) t0 * (size_t) Ih_,
-                            kv.idx_k, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1), t0, (int) Ih_,
-                            idx_mode, d_p);
+                            idx_rd, w.scores_idx, w.idx_score_stride, tb, (int) (pos0 + t0 + 1), t0, (int) Ih_,
+                            idx_mode, d_p, pt);
                         NCCK(cudaGetLastError());
                     }
+                    idxtm_mark(1, st);
                     launch_indexer_topk(w, w.scores_idx, w.idx_score_stride, (int) (pos0 + t0 + 1), t0, tb,
-                                        (int) topk_, w.sel, d_p, st, topk_p, fuse_p0);
+                                        (int) topk_, w.sel, d_p, st, topk_p, fuse_p0, pt);
+                    idxtm_mark(2, st);
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+                    if (stp) {
+                        // w.sel holds this GPU's local top-k (local rows). Pack it as candidate records
+                        // (global rows sorted by row, with their ords); a small step runs the chain right away
+                        // (the last GPU's merge writes the selection over w.sel), a chunk at its window's end.
+                        int n2 = 1; while (n2 < (int) topk_) { n2 <<= 1; }
+                        if (tb > str_x_) { throw error("nemochonk: index stripe: batch larger than the exchange buffers"); }
+                        int32_t * recs = bc_chunk ? str_rec_at(t0, tb) : str_mine_[kv.di];
+                        nc_str_pack_kernel<<<tb, 1024, (size_t) n2 * sizeof(int32_t), st>>>(
+                            w.sel, w.scores_idx, w.idx_score_stride, (int) (pos0 + t0 + 1), t0, (int) topk_, n2, pt,
+                            recs, d_p);
+                        NCCK(cudaGetLastError());
+                        if (!bc_chunk) {
+                            if (bc_grp_row0_ + t0 + tb > kBcRecvRows) { throw error("nemochonk: index stripe step too large"); }
+                            str_chain(kv, w, pos0, t0, tb, str_rx_, (size_t) (bc_grp_row0_ + t0), bc_base_ + bc_k, w.sel,
+                                      d_p, st);
+                        }
+                    }
+#endif
                 } else {
                     for (int tt = 0; tt < tb; ++tt) {
                         const int     t          = t0 + tt;
@@ -39733,20 +42717,35 @@ class cuda_backend final : public backend {
                     }
                 }
             }
+            if (do_sel && bc_peer && !bc_chunk) {   // the selection comes from the owner (0025: the last GPU)
+                nc_bc_wait(bc_flag_[kv.di] + bown, w.d_seq, bc_base_ + bc_k, st);
+                ++bc_k;
+            }
+            // debug (MAYA_NC_IDX_SEL_DUMP), from the GPU that made them (a striped chunk: at its window's chain step)
+            if (do_sel && !bc_peer && !use_d_pos0 && seld_on_ != 0 && !(stp && bc_chunk)) {
+                if (bc_on || !tp_ || kv.di == 0) { seld_note(kv, w.sel, pos0 + t0, tb, st); }
+            }
             if (bc_on && !bc_chunk && do_sel && !bc_peer) {
                 if (bc_grp_row0_ + t0 + tb > kBcRecvRows) { throw error("nemochonk: TP selection broadcast step too large"); }
-                nc_bc_push(kv.own, w.sel, (size_t) tb * (size_t) topk_, (size_t) (bc_grp_row0_ + t0) * (size_t) topk_, false,
+                nc_bc_push(bown, w.sel, (size_t) tb * (size_t) topk_, (size_t) (bc_grp_row0_ + t0) * (size_t) topk_, false,
                            bc_base_ + bc_k, st);
                 ++bc_k;
             }
             if (piece_mode || bc_chunk) {
                 int32_t * dst = kv_piece_sel_[(size_t) kv.di] + (size_t) t0 * (size_t) topk_;
-                if (do_sel) {
+                if (stp && (do_sel || bc_peer)) {
+                    // the last GPU's chain merge writes these rows; the other GPUs get them with its broadcast
+                } else if (do_sel) {
                     NCCK(cudaMemcpyAsync(dst, w.sel, (size_t) tb * (size_t) topk_ * sizeof(int32_t),
                                          cudaMemcpyDeviceToDevice, st));
                 } else {
                     nc_sel_dense(dst, tb, (int) (pos0 + t0 + 1), st);
                 }
+                t0 += tb;
+                continue;
+            }
+            if (sel_only_) {   // batch merge: the caller runs the attention for every row group at once
+                if (t0 != 0 || tb != T) { throw error("nemochonk: batch merge: a row group's selection in more than one pass"); }
                 t0 += tb;
                 continue;
             }
@@ -39862,11 +42861,12 @@ class cuda_backend final : public backend {
             t0 += tb;
         }
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        if (stp && bc_chunk) { str_flush(); }   // the chain step of the last window
         if (bc_chunk) {
             if (bc_peer) {
-                nc_bc_wait(bc_flag_[kv.di] + kv.own, w.d_seq, bc_base_, st);
+                nc_bc_wait(bc_flag_[kv.di] + bown, w.d_seq, bc_base_, st);
             } else {
-                nc_bc_push(kv.own, kv_piece_sel_[(size_t) kv.own], (size_t) T * (size_t) topk_, 0, true, bc_base_, st);
+                nc_bc_push(bown, kv_piece_sel_[(size_t) bown], (size_t) T * (size_t) topk_, 0, true, bc_base_, st);
             }
             bc_k = 1;
         }
@@ -40637,7 +43637,7 @@ class cuda_backend final : public backend {
                         wb, last_h_src, eff_nv_c, (int) E_, w.part_max, w.part_id, w.part_sum);
                     logits_online_final_kernel<<<1, 256, 0, sst>>>(w.part_max, w.part_id, w.part_sum, eff_parts_c,
                                                                    w.id_scalar, w.ptop_scalar);
-                } else if (want_top && !want_full_logits && !w.integrated &&
+                } else if (want_top && !want_full_logits && !w.integrated && !nc_q8_float() &&
                            mtp_output_.type == T_Q8_0 && mtp_output_.q8_q != nullptr &&
                            E_ <= 4096 && (E_ & 31) == 0) {
                     const int qparts = std::min(eff_parts_c, std::max(1, w.n_sm * 4));
@@ -40861,7 +43861,7 @@ class cuda_backend final : public backend {
                 const int eff_nv2 = (want_top && !want_full_logits && dv_lim2 > 0 && dv_lim2 < nv)
                                         ? (dv_lim2 & ~7) : nv;
                 const int eff_parts2 = std::min(256, std::max(1, (eff_nv2 + 255) / 256));
-                if (want_top && !want_full_logits && best_out && p_top_out && !w.integrated &&
+                if (want_top && !want_full_logits && best_out && p_top_out && !w.integrated && !nc_q8_float() &&
                     mtp_output_.type == T_Q8_0 && mtp_output_.q8_q != nullptr &&
                     E_ <= 4096 && (E_ & 31) == 0) {
                     const int qparts = std::min(eff_parts2, std::max(1, w.n_sm * 4));
@@ -41048,17 +44048,37 @@ class cuda_backend final : public backend {
             }
         }
         const auto & vw = vw_gdp_[(size_t) l.gdp_index * (size_t) tp_n_ + (size_t) di];
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        static const bool gdp_merge_env = env_flag("MAYA_NC_GDP_MERGE") == 1;
+        const bool   gdp_merge = gdp_merge_env && bgrp_ != nullptr && bgrp_->size() >= 2 && bgrp_->size() <= (size_t) kGdpMergeMax &&
+                                 T < 16 && K_ == 128 && Vh_ <= 64;
+        GdpMergeArgs mg{};
+        if (gdp_merge) {
+            for (size_t i = 0; i < bgrp_->size(); ++i) {
+                const BatchGrp & g  = (*bgrp_)[i];
+                auto &           gg = g.st->gdp[(size_t) l.gdp_index * (size_t) tp_n_ + (size_t) di];
+                // (a window's rows: their state snapshots, rows [r0, r0 + n) of the engine-wide ones)
+                mg.g[i] = GdpMergeGrp{gg.conv_hist, g.vw ? vw.conv + (size_t) g.r0 * (vw.conv_bytes / sizeof(float)) : nullptr,
+                                      gg.s, g.vw ? vw.s + (size_t) g.r0 * (vw.s_bytes / sizeof(float)) : nullptr, g.r0, g.n};
+            }
+        }
+#endif
         if (K_ == 128 && Vh_ <= 64) {
             if (!save_vw && T > 16) {
                 const int ch_work = ((ch_loc & 3) == 0) ? (ch_loc >> 2) : ch_loc;
                 gdp_conv_batch_pf_kernel<<<dim3((unsigned) grid_for(ch_work, 256), (unsigned) grid_for(T, 32), 1u), 256, 0, st>>>(
                     w.qkv, l.ssm_conv_w, gs.conv_hist, w.conv, ch_loc, T);
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            } else if (gdp_merge) {
+                gdp_conv_merge_kernel<<<dim3((unsigned) grid_for(ch_loc, 256), 1u, (unsigned) bgrp_->size()), 256, 0, st>>>(
+                    w.qkv, l.ssm_conv_w, w.conv, ch_loc, mg);
+#endif
             } else if (bgrp_) {   // each row's conv on its own sequence's history
                 for (const BatchGrp & g : *bgrp_) {
                     auto & gg = g.st->gdp[(size_t) l.gdp_index * (size_t) tp_n_ + (size_t) di];
                     gdp_conv_batch_kernel<<<grid_for(ch_loc, 256), 256, 0, st>>>(
                         w.qkv + (size_t) g.r0 * ch_loc, l.ssm_conv_w, gg.conv_hist, w.conv + (size_t) g.r0 * ch_loc,
-                        ch_loc, 1, nullptr);
+                        ch_loc, g.n, g.vw ? vw.conv + (size_t) g.r0 * (vw.conv_bytes / sizeof(float)) : nullptr);
                 }
             } else {
                 gdp_conv_batch_kernel<<<grid_for(ch_loc, 256), 256, 0, st>>>(
@@ -41152,13 +44172,20 @@ class cuda_backend final : public backend {
                         w.conv, (int) sh.g_n, ch_loc);
                     NCCK(cudaGetLastError());
                 }
+#if !defined(MAYA_USE_SYCL)
+                if (gdp_merge) {
+                    gdp_step_merge_kernel<<<dim3((unsigned) sh.g_n, gy, (unsigned) bgrp_->size()), 256, 0, st>>>(
+                        w.conv, w.decay, w.beta, l.ssm_a, l.ssm_dt, w.o_all, (int) sh.g_n, (int) Vh_, ch_loc, pre_norm, mg);
+                } else
+#endif
                 if (bgrp_) {   // each row's recurrence on its own sequence's state
                     for (const BatchGrp & g : *bgrp_) {
                         auto & gg = g.st->gdp[(size_t) l.gdp_index * (size_t) tp_n_ + (size_t) di];
                         gdp_step_reg_batch_kernel<<<dim3((unsigned) sh.g_n, gy, 1u), 256, 0, st>>>(
                             w.conv + (size_t) g.r0 * ch_loc, w.decay + (size_t) g.r0 * sh.g_n,
                             w.beta + (size_t) g.r0 * (sh.g_n * R_), l.ssm_a, l.ssm_dt, gg.s,
-                            w.o_all + (size_t) g.r0 * sh.gdp_v, (int) sh.g_n, (int) Vh_, 1, nullptr, pre_norm);
+                            w.o_all + (size_t) g.r0 * sh.gdp_v, (int) sh.g_n, (int) Vh_, g.n,
+                            g.vw ? vw.s + (size_t) g.r0 * (vw.s_bytes / sizeof(float)) : nullptr, pre_norm);
                     }
                 } else {
                     gdp_step_reg_batch_kernel<<<dim3((unsigned) sh.g_n, gy, 1u), 256, 0, st>>>(
@@ -41203,6 +44230,36 @@ class cuda_backend final : public backend {
         launch_gemm(w, l.wo, w.onorm, (int) sh.gdp_v, w.mixer, (int) E_, T,
                     has_prepped_bf16(w, w.onorm, T, (int) sh.gdp_v), st);
     }
+
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    // batch merge: can this layer's row groups go through the merged launches on GPU di? The answer is the same on
+    // every GPU (it reads nothing that differs by GPU but the workspace caps, which are alike). Otherwise the
+    // loop over the groups runs: an indexer or K/V width without the fast kernels, a group whose
+    // rows straddle the top-k length, more rows than the buffers hold.
+    bool batch_merge_ok(const LayerGpu & l, const Workspace & w, int di, int T) {
+        if (batch_merge_ < 0) { batch_merge_ = (env_flag("MAYA_NC_BATCH_MERGE") == 1) ? 1 : 0; }
+        if (batch_merge_ != 1 || !bgrp_ || !tp_ || !idx0_) { return false; }
+        if (!(D_ == 256u && Vd_ == 256u && Id_ == 128u && Ih_ <= 8u)) { return false; }
+        if (T > kRowSetMax || T > kBcRecvRows || T > w.mqa_batch_cap || bc_recv_[di] == nullptr) { return false; }
+        const int idx_cap = std::min(std::min(w.idx_batch_cap, 16),
+                                     std::max(1, (int) (36864u / (((size_t) Ih_ * 128u + (size_t) Ih_) * sizeof(float)))));
+        int rows = 0;
+        for (const BatchGrp & g : *bgrp_) {
+            const SeqGpu::KvSt & kg = grp_kv(g, l, di);
+            if (!kg.idx0) { return false; }
+            if (kg.own < 0 || kg.own >= tp_n_ || g.n < 1 || g.n > idx_cap || g.r0 != rows) { return false; }
+            if (g.pos0 + 1 <= (int64_t) topk_ && g.pos0 + g.n > (int64_t) topk_) { return false; }
+            rows += g.n;
+        }
+        if (rows != T) { return false; }
+        if (!batch_merge_said_) {
+            batch_merge_said_ = true;
+            std::fprintf(stderr, "nemochonk: batch merge on: a batched step stores and attends every conversation's rows in "
+                         "one launch each (MAYA_NC_BATCH_MERGE)\n");
+        }
+        return true;
+    }
+#endif
 
     void run_sparse_kv_tp_dev(int di, LayerGpu & l, SeqGpu::KvSt & kv, Workspace & w, int64_t pos0, int T,
                               bool use_sel, bool use_d_pos0, cudaStream_t st, int kv_mode) {
@@ -41274,22 +44331,109 @@ class cuda_backend final : public backend {
             const int idx_mode_b = idx_kv_mode();
             const int64_t kv_res_b = kv_stream_on_ ? kv_res_ : 0;
             float * const qkv0 = w.qkv, * const iq0 = w.idx_q, * const iw0 = w.idx_w, * const ao0 = w.attn_out;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            if (batch_merge_ok(l, w, di, T)) {
+                NcStoreRows sk{}, sv{}, si{};
+                NcAttnRows  ar{};
+                bool any_idx = false;
+                for (const BatchGrp & g : *bgrp_) {
+                    SeqGpu::KvSt & kg = grp_kv(g, l, di);
+                    if (kg.pool_rows >= 0 && g.pos0 + g.n > kg.pool_rows) {   // the row must be mapped
+                        throw error(strf_("index pool: row %lld not mapped (%lld rows)", (long long) g.pos0, (long long) kg.pool_rows));
+                    }
+                    for (int q = 0; q < g.n; ++q) {
+                        const int r = g.r0 + q;
+                        sk.dst[r] = kg.k; sk.ram[r] = kv_stream_on_ ? kg.hd_k : nullptr;
+                        sv.dst[r] = kg.v; sv.ram[r] = kv_stream_on_ ? kg.hd_v : nullptr;
+                        si.dst[r] = kg.no_idx ? nullptr : kg.idx_k; si.ram[r] = nullptr;
+                        sk.pos0[r] = sv.pos0[r] = si.pos0[r] = ar.pos0[r] = g.pos0;
+                        sk.t[r] = sv.t[r] = si.t[r] = ar.t[r] = q;
+                        sk.n[r] = sv.n[r] = si.n[r] = ar.n[r] = g.n;
+                        sk.mode[r] = sv.mode[r] = ar.mode[r] = g.st->kv_mode;
+                        si.mode[r] = idx_mode_b;
+                        ar.kc[r] = kg.k; ar.vc[r] = kg.v;
+                        ar.k_ram[r] = kv_stream_on_ ? kg.hd_k : nullptr;
+                        ar.v_ram[r] = kv_stream_on_ ? kg.hd_v : nullptr;
+                        ar.use_sel[r] = (g.pos0 + 1 > (int64_t) topk_) ? 1 : 0;
+                    }
+                    any_idx = any_idx || !kg.no_idx;
+                }
+                // batch graph: the pass is being captured: every position is read from bg_pos_ ([row], device memory)
+                const int64_t * const bg_dp = bg_cap_ ? bg_pos_[di] : nullptr;
+                kv_store_rows_kernel<<<dim3((unsigned) grid_for((int) D_, 32), (unsigned) T, 1), 32, 0, st>>>(
+                    sk, w.k, (int) D_, kv_res_b, bg_dp);
+                kv_store_rows_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), (unsigned) T, 1), 32, 0, st>>>(
+                    sv, w.v, (int) Vd_, kv_res_b, bg_dp);
+                if (any_idx) {
+                    kv_store_rows_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), (unsigned) T, 1), 32, 0, st>>>(
+                        si, w.idx_k_norm, (int) Id_, 0, bg_dp);
+                }
+                NCCK(cudaGetLastError());
+                // the selections of the groups whose index this GPU holds (scores, top-k, broadcast), in group order
+                int32_t * const sel0 = w.sel;
+                int last_slot[kMaxTpDevs];
+                for (int o = 0; o < tp_n_; ++o) { last_slot[o] = -1; }
+                for (const BatchGrp & g : *bgrp_) {
+                    if (!(g.pos0 + 1 > (int64_t) topk_)) { continue; }   // its rows read their first rows: no selection
+                    SeqGpu::KvSt & kg = grp_kv(g, l, di);
+                    if (kg.own != di) { last_slot[kg.own] = g.r0; continue; }
+                    w.idx_q = iq0 + (size_t) g.r0 * (size_t) iqdim;
+                    w.idx_w = iw0 + (size_t) g.r0 * (size_t) Ih_;
+                    w.sel   = bc_recv_[di] + (size_t) g.r0 * (size_t) topk_;
+                    bc_grp_k0_ = (uint32_t) g.r0; bc_grp_row0_ = g.r0;
+                    sel_only_ = true;
+                    int64_t * const dp0 = w.d_pos0;
+                    if (bg_dp) { w.d_pos0 = bg_pos_[di] + g.r0; }   // batch graph: this group's position
+                    try {
+                        run_sparse_attn_core(kg, w, (int) sh.h_n, g.pos0, g.n, bg_dp != nullptr, bg_dp != nullptr, st,
+                                             g.st->kv_mode);
+                    } catch (...) {
+                        sel_only_ = false;
+                        w.idx_q = iq0; w.idx_w = iw0; w.sel = sel0; w.d_pos0 = dp0; bc_grp_k0_ = 0; bc_grp_row0_ = 0;
+                        throw;
+                    }
+                    sel_only_ = false;
+                    w.idx_q = iq0; w.idx_w = iw0; w.sel = sel0; w.d_pos0 = dp0; bc_grp_k0_ = 0; bc_grp_row0_ = 0;
+                }
+                // the other owners' selections: each owner broadcasts in group order, so its last one is the wait
+                for (int o = 0; o < tp_n_; ++o) {
+                    if (last_slot[o] < 0) { continue; }
+                    nc_bc_wait_kernel<<<1, 32, 0, st>>>(bc_flag_[di] + o, w.d_seq, bc_base_ + (uint32_t) last_slot[o]);
+                    NCCK(cudaGetLastError());
+                }
+                const int h_tiles = ((int) sh.h_n + 3) / 4;
+                mqa_splitk_256_rows_kernel<<<dim3((unsigned) kMqaSplits, (unsigned) T, (unsigned) h_tiles), 128, 0, st>>>(
+                    ar, qkv0, bc_recv_[di], w.mqa_part_o, w.mqa_part_ml, (int) sh.h_n, (int) topk_, attn_scale_, kv_res_b,
+                    bg_dp);
+                NCCK(cudaGetLastError());
+                mqa_merge_256_kernel<<<dim3((unsigned) sh.h_n, (unsigned) T, 1u), 256, 0, st>>>(
+                    w.mqa_part_o, w.mqa_part_ml, ao0, (int) sh.h_n);
+                NCCK(cudaGetLastError());
+                launch_gemm(w, l.wo, w.attn_out, adim_loc, w.mixer, (int) E_, T, false, st);
+                return;
+            }
+#endif
             for (size_t gi = 0; gi < bgrp_->size(); ++gi) {
                 const BatchGrp & g = (*bgrp_)[gi];
-                SeqGpu::KvSt & kg = g.st->kv[(size_t) l.sparse_index * (size_t) tp_n_ + (size_t) di];
+                SeqGpu::KvSt & kg = grp_kv(g, l, di);
                 const int gm = g.st->kv_mode;
-                kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), 1u, 1), 32, 0, st>>>(
+                const unsigned gn = (unsigned) g.n;   // 1, or a verify window's rows
+                kv_store_kernel<<<dim3((unsigned) grid_for((int) D_, 32), gn, 1), 32, 0, st>>>(
                     kg.k, w.k + (size_t) g.r0 * D_, (int) D_, gm, g.pos0, nullptr,
-                    kv_stream_on_ ? kg.hd_k : nullptr, kv_res_b, 1);
-                kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), 1u, 1), 32, 0, st>>>(
+                    kv_stream_on_ ? kg.hd_k : nullptr, kv_res_b, g.n);
+                kv_store_kernel<<<dim3((unsigned) grid_for((int) Vd_, 32), gn, 1), 32, 0, st>>>(
                     kg.v, w.v + (size_t) g.r0 * Vd_, (int) Vd_, gm, g.pos0, nullptr,
-                    kv_stream_on_ ? kg.hd_v : nullptr, kv_res_b, 1);
-                if (kg.pool_rows >= 0 && g.pos0 + 1 > kg.pool_rows) {   // the row must be mapped
+                    kv_stream_on_ ? kg.hd_v : nullptr, kv_res_b, g.n);
+                if (kg.pool_rows >= 0 && g.pos0 + g.n > kg.pool_rows) {   // the rows must be mapped
                     throw error(strf_("index pool: row %lld not mapped (%lld rows)", (long long) g.pos0, (long long) kg.pool_rows));
                 }
-                if (!kg.no_idx) {
-                    kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), 1u, 1), 32, 0, st>>>(
-                        kg.idx_k, w.idx_k_norm + (size_t) g.r0 * Id_, (int) Id_, idx_mode_b, g.pos0, nullptr, nullptr, 0, 1);
+                if (kg.st_pt != nullptr) {   // striped: the row's index key is stored by the GPU that holds its block
+                    kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), gn, 1), 32, 0, st>>>(
+                        kg.st_k, w.idx_k_norm + (size_t) g.r0 * Id_, (int) Id_, idx_mode_b, g.pos0, nullptr, nullptr, 0, g.n,
+                        kg.st_pt);
+                } else if (!kg.no_idx) {
+                    kv_store_kernel<<<dim3((unsigned) grid_for((int) Id_, 32), gn, 1), 32, 0, st>>>(
+                        kg.idx_k, w.idx_k_norm + (size_t) g.r0 * Id_, (int) Id_, idx_mode_b, g.pos0, nullptr, nullptr, 0, g.n);
                 }
                 NCCK(cudaGetLastError());
                 w.qkv      = qkv0 + (size_t) g.r0 * (size_t) qdim_loc;
@@ -41298,7 +44442,7 @@ class cuda_backend final : public backend {
                 w.attn_out = ao0 + (size_t) g.r0 * (size_t) adim_loc;
                 bc_grp_k0_ = (uint32_t) g.r0; bc_grp_row0_ = g.r0;
                 try {
-                    run_sparse_attn_core(kg, w, (int) sh.h_n, g.pos0, 1, false, false, st, gm);
+                    run_sparse_attn_core(kg, w, (int) sh.h_n, g.pos0, g.n, false, false, st, gm);
                 } catch (...) {
                     w.qkv = qkv0; w.idx_q = iq0; w.idx_w = iw0; w.attn_out = ao0; bc_grp_k0_ = 0; bc_grp_row0_ = 0;
                     throw;
@@ -41367,7 +44511,8 @@ class cuda_backend final : public backend {
         }
         NCCK(cudaGetLastError());
         if (!fused_rl) {
-            const bool reuse_sc = (T > 8 && l.ffn_gate_inp.type == l.ffn_latent_down.type &&
+            const bool reuse_sc = (T <= 8) ||
+                                  (T > 8 && l.ffn_gate_inp.type == l.ffn_latent_down.type &&
                                    (l.ffn_gate_inp.type == T_BF16 || l.ffn_gate_inp.type == T_Q8_0));
             launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, reuse_sc, st);
         }
@@ -41756,16 +44901,16 @@ class cuda_backend final : public backend {
                     tail_ok = try_launch_bf16_fused(w, pt, w.x, (int) E_, (int) E_, B, st);
                 }
                 if (!tail_ok) {
-                    launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) sh.g_n, B, false, st);
-                    launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (sh.g_n * R_), B, false, st);
+                    launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) sh.g_n, B, true, st);
+                    launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (sh.g_n * R_), B, true, st);
                 }
             } else {
                 launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, ch_loc, B, false, st);
-                launch_gemm(w, l.wk, w.x, (int) E_, w.qkv + sh.gdp_d, ch_loc, B, false, st);
-                launch_gemm(w, l.wv, w.x, (int) E_, w.qkv + sh.gdp_d + R_ * sh.gdp_d, ch_loc, B, false, st);
-                launch_gemm(w, l.wgate, w.x, (int) E_, w.gate, (int) sh.gdp_v, B, false, st);
-                launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) sh.g_n, B, false, st);
-                launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (sh.g_n * R_), B, false, st);
+                launch_gemm(w, l.wk, w.x, (int) E_, w.qkv + sh.gdp_d, ch_loc, B, true, st);
+                launch_gemm(w, l.wv, w.x, (int) E_, w.qkv + sh.gdp_d + R_ * sh.gdp_d, ch_loc, B, true, st);
+                launch_gemm(w, l.wgate, w.x, (int) E_, w.gate, (int) sh.gdp_v, B, true, st);
+                launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) sh.g_n, B, true, st);
+                launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (sh.g_n * R_), B, true, st);
             }
         }
         const int G_loc = (int) sh.g_n;
@@ -41842,8 +44987,8 @@ class cuda_backend final : public backend {
             if (launch_gemm_multi(w, w.x, (int) E_, (int) E_, B, smats, sys, slds, 5, st)) {
                 fused_sp = true;
             } else if (launch_gemm_multi(w, w.x, (int) E_, (int) E_, B, smats, sys, slds, 3, st)) {
-                launch_gemm(w, l.idx_k, w.x, (int) E_, w.idx_k_raw, (int) Id_, B, false, st);
-                launch_gemm(w, l.idx_proj, w.x, (int) E_, w.idx_w, (int) Ih_, B, false, st);
+                launch_gemm(w, l.idx_k, w.x, (int) E_, w.idx_k_raw, (int) Id_, B, true, st);
+                launch_gemm(w, l.idx_proj, w.x, (int) E_, w.idx_w, (int) Ih_, B, true, st);
                 fused_sp = true;
             } else if (B <= 8 && l.wk.type == T_BF16 && l.wv.type == T_BF16 &&
                        l.idx_k.type == T_BF16 && l.idx_proj.type == T_BF16) {
@@ -41859,10 +45004,10 @@ class cuda_backend final : public backend {
                     pt.cum_out[i + 1] = pt.cum_out[i] + pt.n_out[i];
                 }
                 if (!try_launch_bf16_fused(w, pt, w.x, (int) E_, (int) E_, B, st)) {
-                    launch_gemm(w, l.wk, w.x, (int) E_, w.k, (int) D_, B, false, st);
-                    launch_gemm(w, l.wv, w.x, (int) E_, w.v, (int) Vd_, B, false, st);
-                    launch_gemm(w, l.idx_k, w.x, (int) E_, w.idx_k_raw, (int) Id_, B, false, st);
-                    launch_gemm(w, l.idx_proj, w.x, (int) E_, w.idx_w, (int) Ih_, B, false, st);
+                    launch_gemm(w, l.wk, w.x, (int) E_, w.k, (int) D_, B, true, st);
+                    launch_gemm(w, l.wv, w.x, (int) E_, w.v, (int) Vd_, B, true, st);
+                    launch_gemm(w, l.idx_k, w.x, (int) E_, w.idx_k_raw, (int) Id_, B, true, st);
+                    launch_gemm(w, l.idx_proj, w.x, (int) E_, w.idx_w, (int) Ih_, B, true, st);
                 }
                 fused_sp = true;
             }
@@ -42242,7 +45387,7 @@ class cuda_backend final : public backend {
                                     (mtp_tp_[0].ffn == ffn_kind::moe) && (devs_[0].ar_stream != nullptr);
         if (mtp_own_ && !st.mtp_kv_tp.empty() && st.mtp_kv_tp[0].idx0) {   // MTP selection broadcasts
             bc_base_ = sync_off;
-            sync_off += (T > kVerifyWindow && !use_d_pos0) ? 1u : (uint32_t) T + 1u;
+            sync_off += (T > kVerifyWindow && !use_d_pos0 && !str_on_) ? 1u : (uint32_t) T + 1u;   // + chain windows
         }
         for (int di = 0; di < tp_n_; ++di) {
             DevCtx & d = devs_[(size_t) di];
@@ -42901,6 +46046,8 @@ class cuda_backend final : public backend {
                                          cudaMemcpyHostToDevice, d0.stream));
                     embed_f32_rows_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1u), 256, 0, d0.stream>>>(
                         d0.ws.x, d0.ws.streams, (int) E_, (int) S_);
+                } else if (bg_cap_) {
+                    // batch graph: the rows' embeddings are launched before the graph (bg_run), token by value
                 } else if (use_d_pos0 || T >= 32) {
                     if (!use_d_pos0) {
                         NCCK(cudaMemcpyAsync(d0.ws.d_tokens, tokens, (size_t) T * sizeof(int32_t),
@@ -42971,7 +46118,7 @@ class cuda_backend final : public backend {
             if (idx0_ && layers_tp_[il][0].mixer != mixer_kind::gdp) {   // MAYA_NC_TP_IDX0: this layer's broadcasts
                 bc_base_ = sync_off;
                 // An even count, so that this layer's all-reduce takes the other slot than the one before it
-                sync_off += ar_bc_reserve((T > kVerifyWindow && !use_d_pos0) ? 1u : (uint32_t) T + 1u);
+                sync_off += ar_bc_reserve((T > kVerifyWindow && !use_d_pos0 && !str_on_) ? 1u : (uint32_t) T + 1u);   // + chain windows
             }
             for (int di = 0; di < tp_n_; ++di) {
                 DevCtx & d = devs_[(size_t) di];
@@ -43490,10 +46637,16 @@ class cuda_backend final : public backend {
                         NCCK(cudaMemcpyAsync(verify_hidden(st, di), d.ws.hidden, (size_t) T * E_ * sizeof(float),
                                              cudaMemcpyDeviceToDevice, d.stream));
                     }
-                    if (bgrp_) {   // each sequence keeps its own row's hidden state
+                    if (bgrp_) {   // each sequence keeps its own (last) row's hidden state
                         for (const BatchGrp & g : *bgrp_) {
-                            NCCK(cudaMemcpyAsync(g.st->last_h_tp[(size_t) di], d.ws.hidden + (size_t) g.r0 * E_,
+                            NCCK(cudaMemcpyAsync(g.st->last_h_tp[(size_t) di],
+                                                 d.ws.hidden + (size_t) (g.r0 + g.n - 1) * E_,
                                                  (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, d.stream));
+                            if (g.vw) {   // ... and a window its rows', as a windowed append keeps them
+                                NCCK(cudaMemcpyAsync(verify_hidden(*g.st, (size_t) di), d.ws.hidden + (size_t) g.r0 * E_,
+                                                     (size_t) g.n * E_ * sizeof(float), cudaMemcpyDeviceToDevice,
+                                                     d.stream));
+                            }
                         }
                     } else {
                         NCCK(cudaMemcpyAsync(st.last_h_tp[(size_t) di], d.ws.hidden + (size_t) (T - 1) * E_,
@@ -44101,7 +47254,7 @@ class cuda_backend final : public backend {
                 logits_sumexp_part_kernel<<<1, 256, 0, s0>>>(
                     d.ws.logits, 0, d.ws.part_max, d.ws.part_id, parts, d.ws.mx_scalar, d.ws.argmax_buf, d.ws.part_sum);
                 NCCK(cudaGetLastError());
-            } else if (want_argmax && !d.ws.integrated &&
+            } else if (want_argmax && !d.ws.integrated && !nc_q8_float() &&
                        output_.type == T_Q8_0 && output_.q8_q != nullptr &&
                        E_ <= 4096 && (E_ & 31) == 0) {
                 const int qparts = std::min(parts, std::max(1, d.ws.n_sm * 4));
@@ -44160,7 +47313,7 @@ class cuda_backend final : public backend {
                 NCCK(cudaGetLastError());
             } else
 #elif !defined(MAYA_USE_SYCL)
-            if (want_argmax && !d.ws.integrated &&
+            if (want_argmax && !d.ws.integrated && !nc_q8_float() &&
                 output_.type == T_Q8_0 && output_.q8_q != nullptr &&
                 T >= 2 && T <= 4 && E_ <= 4096 && (E_ & 31) == 0) {
                 const int qparts = std::min(parts, std::max(1, d.ws.n_sm * (T == 4 ? 3 : 4)));
