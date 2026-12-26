@@ -1,6 +1,7 @@
 // src/hy4/hy4_lane.cpp - maya-hy4's CPU lane (hy4_lane.hpp).
 #include "hy4_lane.hpp"
 #include "hy4_lane_plan.hpp"
+#include "hy4_route_guard.hpp"
 
 #include "maya/kernels/cpu/pool.hpp"
 
@@ -1090,17 +1091,20 @@ Q4xMemo q4x_memo_get(const std::string& path, const std::string& key) {
         if (line.empty() || line[0] == '#') continue;
         const std::vector<std::string> v = split_tabs(line);   // key, kept|dropped, us with, us without, date
         if (v.size() < 5 || v[0] != key || (v[1] != "kept" && v[1] != "dropped")) continue;
+        const double uw = std::atof(v[2].c_str());
+        const double uwo = std::atof(v[3].c_str());
+        if (!q4x_memo_sane(uw, uwo)) continue;
         m.found = true;
         m.kept = v[1] == "kept";
-        m.us_with = std::atof(v[2].c_str());
-        m.us_without = std::atof(v[3].c_str());
+        m.us_with = uw;
+        m.us_without = uwo;
         m.date = v[4];
     }
     return m;
 }
 
 bool q4x_memo_put(const std::string& path, const std::string& key, Q4xMemo m) {
-    if (path.empty()) return false;
+    if (path.empty() || !q4x_memo_sane(m.us_with, m.us_without)) return false;
     std::vector<std::string> keep;
     {
         std::ifstream f(path);
@@ -1122,7 +1126,7 @@ bool q4x_memo_put(const std::string& path, const std::string& key, Q4xMemo m) {
     char nums[64];
     std::snprintf(nums, sizeof nums, "%.1f\t%.1f\t", m.us_with, m.us_without);
     keep.push_back(key + "\t" + (m.kept ? "kept" : "dropped") + "\t" + nums + m.date);
-    const std::string tmp = path + ".new";
+    const std::string tmp = route_temp_path(path);
     {
         std::ofstream o(tmp, std::ios::trunc);
         if (!o) return false;
@@ -1132,8 +1136,7 @@ bool q4x_memo_put(const std::string& path, const std::string& key, Q4xMemo m) {
         for (const std::string& l : keep) o << l << "\n";
         if (!o.flush()) return false;
     }
-    std::remove(path.c_str());   // (Windows: rename does not replace)
-    return std::rename(tmp.c_str(), path.c_str()) == 0;
+    return atomic_replace_file(tmp, path);
 }
 
 }  // namespace hy4
