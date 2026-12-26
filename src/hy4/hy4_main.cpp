@@ -2408,7 +2408,7 @@ struct DraftArgs {
 void draft_params(const hy4::Model& m, const DraftArgs& a, int& n_draft, float& floor, int& n_more) {
     n_draft = a.n_draft < 0 ? m.draft_default() : a.n_draft;
     if (m.has_dfly2()) n_draft = std::min(n_draft, m.draft_max());
-    floor = a.floor < 0 ? (m.has_dfly2() ? 0.8f : 0.55f) : a.floor;
+    floor = a.floor < 0 ? m.draft_floor_default() : a.floor;
     n_more = m.has_dfly2() ? 0 : std::min(a.n_more, std::max(0, hy4::k::kMaxWin - 1 - n_draft));
 }
 
@@ -3122,7 +3122,7 @@ int hy4_main_impl(int argc, char** argv) {
     if (m.has_dfly2()) n_draft = std::min(n_draft, m.draft_max());
     // (DFly2: 0.8 - its later drafts are kept less often than the block's and each costs a verified row; measured on a V100
     //  from 0 to all routed experts in VRAM: as fast as 0.55 with most experts in VRAM, 4-30% faster with few)
-    if (floor < 0) floor = m.has_dfly2() ? 0.8f : 0.55f;
+    if (floor < 0) floor = m.draft_floor_default();
     // (--draft-more: the MTP block's drafts - the DFly2 drafter's round is one pass of its own count; a step's window,
     //  the token and its drafts, is kMaxWin positions at most: the added drafts within it)
     n_more = m.has_dfly2() ? 0 : std::min(n_more, std::max(0, hy4::k::kMaxWin - 1 - n_draft));

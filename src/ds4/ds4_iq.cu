@@ -2956,7 +2956,8 @@ void launch_dn(const Args& a, dim3 grid, cudaStream_t s) {
     //  16 evenly, e.g. DS4's 2304 -> 72 sub-blocks: RW 2 ran 5 iterations with lanes 8-15 idle on the last, PAIR's
     //  8 lanes/row runs 9 full iterations)
     if constexpr ((dn_pair_type_ok(T, NE, kIQ3_XXS, kIQ3_S) ||
-                   ((T == kIQ1_S || T == kIQ2_XXS) && NE > 1 && NE <= 8)) && kDnRW == 2) {
+                   (T == kIQ1_S && NE > 1 && NE <= 8) ||
+                   (T == kIQ2_XXS && NE >= 1 && NE <= 8)) && kDnRW == 2) {
         if (dn_pair() && dn_pair_shape_ok(grid.x, a.n_ff)) {
             pdl_launch(down_kernel<T, NE, 1, false, 4, false, true>, dim3(grid.x / 2, grid.y), kThreads, 0, s, a,
                        (int) grid.y);
@@ -3759,7 +3760,7 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
 #else
         const bool lpr8_on = lpr8_env < 0 ? sm70_dev() : (lpr8_env != 0);
 #endif
-        if (lpr8_on && max_c <= 6 && max_n >= kWarps * 4) {
+        if (lpr8_on && max_c <= 8 && max_n >= kWarps * 4) {
             bool ok = true;
             for (int i = 0; ok && i < nj; ++i) {
                 const int nsb = J.j[i].k / 32;
@@ -3771,7 +3772,9 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
                 else if (max_c <= 2) pdl_launch(mv_q6k_lpr8_kernel<2>, g8, kThreads, 0, s, J);
                 else if (max_c <= 3) pdl_launch(mv_q6k_lpr8_kernel<3>, g8, kThreads, 0, s, J);
                 else if (max_c <= 4) pdl_launch(mv_q6k_lpr8_kernel<4>, g8, kThreads, 0, s, J);
-                else pdl_launch(mv_q6k_lpr8_kernel<6>, g8, kThreads, 0, s, J);
+                else if (max_c <= 6) pdl_launch(mv_q6k_lpr8_kernel<6>, g8, kThreads, 0, s, J);
+                else if (max_c <= 7) pdl_launch(mv_q6k_lpr8_kernel<7>, g8, kThreads, 0, s, J);
+                else pdl_launch(mv_q6k_lpr8_kernel<8>, g8, kThreads, 0, s, J);
                 return;
             }
         }
@@ -3787,7 +3790,7 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
 #else
         const bool q8_lpr16_on = q8_lpr16_env < 0 ? sm70_dev() : (q8_lpr16_env != 0);
 #endif
-        if (q8_lpr16_on && wide && max_c <= 4 && max_n >= kWarps * 2) {
+        if (q8_lpr16_on && wide && max_c <= 8 && max_n >= kWarps * 2) {
             bool ok = true;
             for (int i = 0; ok && i < nj; ++i) {
                 const int nsb = J.j[i].k / 32;
@@ -3798,7 +3801,10 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
                 if (max_c <= 1) pdl_launch(mv_q8_lpr16_kernel<1>, g16, kThreads, 0, s, J);
                 else if (max_c <= 2) pdl_launch(mv_q8_lpr16_kernel<2>, g16, kThreads, 0, s, J);
                 else if (max_c <= 3) pdl_launch(mv_q8_lpr16_kernel<3>, g16, kThreads, 0, s, J);
-                else pdl_launch(mv_q8_lpr16_kernel<4>, g16, kThreads, 0, s, J);
+                else if (max_c <= 4) pdl_launch(mv_q8_lpr16_kernel<4>, g16, kThreads, 0, s, J);
+                else if (max_c <= 6) pdl_launch(mv_q8_lpr16_kernel<6>, g16, kThreads, 0, s, J);
+                else if (max_c <= 7) pdl_launch(mv_q8_lpr16_kernel<7>, g16, kThreads, 0, s, J);
+                else pdl_launch(mv_q8_lpr16_kernel<8>, g16, kThreads, 0, s, J);
                 return;
             }
         }
@@ -3857,21 +3863,21 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
 #define MR_(NC)                                                                                                         \
     {                                                                                                                   \
         const dim3 g2((unsigned) ((max_n + kWarps * R - 1) / (kWarps * R)), (unsigned) nj);                             \
-        if constexpr (T == kQ6_K && NC >= 1 && NC <= 6) {                                                               \
+        if constexpr (T == kQ6_K && NC >= 1 && NC <= 8) {                                                               \
             if (hold_mode == 4) {                                                                                       \
                 const dim3 g1((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);                               \
                 pdl_launch(mv_rows_kernel<T, NC, 1, false, true>, g1, kThreads, 0, s, J);                               \
                 return;                                                                                                 \
             }                                                                                                           \
         }                                                                                                               \
-        if constexpr (T == kQ6_K && NC >= 1 && NC <= 6) {                                                               \
+        if constexpr (T == kQ6_K && NC >= 1 && NC <= 8) {                                                               \
             static std::atomic<signed char> occ_cache[64];                                                              \
             const bool use_hold = R == 2 &&                                                                             \
                                   (hold_mode == 2 ||                                                                    \
                                    (hold_mode == 3 &&                                                                   \
                                     hold_occ_wins(mv_rows_kernel<T, NC, 2, false, true>,                                \
                                                   mv_rows_kernel<T, NC, 2, false, false>, occ_cache)) ||                \
-                                   ((NC == 5 || NC == 6) && hold56));                                                   \
+                                   ((NC == 5 || NC == 6 || NC == 7 || NC == 8) && hold56));                             \
             if (use_hold) {                                                                                             \
                 pdl_launch(mv_rows_kernel<T, NC, 2, false, true>, g2, kThreads, 0, s, J);                               \
                 return;                                                                                                 \
@@ -3892,18 +3898,21 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
             if (max_c <= 3) MR_(3)
             if (max_c <= 4) MR_(4)
             if (max_c <= 6 && mv56()) MR_(6)
+            if (max_c <= 7 && mv8()) MR_(7)
             if (max_c <= 8 && mv8()) MR_(8)
         } else if constexpr (T == kQ6_K) {
             // Even when a single-job or small-N Q6_K matrix keeps R=1 (e.g., wo_a[0..15], wq_a, wkv),
             // HOLD=true with decode_q6k_u6 cuts VGPRs from ~110 -> ~49 (higher occupancy) and eliminates
             // per-weight -32 sign extension with bit-identical results.
-            if ((hold_mode == 2 || hold_mode == 3 || hold_mode == 4) && max_c >= 1 && max_c <= 6) {
+            if ((hold_mode == 2 || hold_mode == 3 || hold_mode == 4) && max_c >= 1 && max_c <= 8) {
                 const dim3 g1((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
                 if (max_c <= 1) pdl_launch(mv_rows_kernel<T, 1, 1, false, true>, g1, kThreads, 0, s, J);
                 else if (max_c <= 2) pdl_launch(mv_rows_kernel<T, 2, 1, false, true>, g1, kThreads, 0, s, J);
                 else if (max_c <= 3) pdl_launch(mv_rows_kernel<T, 3, 1, false, true>, g1, kThreads, 0, s, J);
                 else if (max_c <= 4) pdl_launch(mv_rows_kernel<T, 4, 1, false, true>, g1, kThreads, 0, s, J);
-                else pdl_launch(mv_rows_kernel<T, 6, 1, false, true>, g1, kThreads, 0, s, J);
+                else if (max_c <= 6) pdl_launch(mv_rows_kernel<T, 6, 1, false, true>, g1, kThreads, 0, s, J);
+                else if (max_c <= 7) pdl_launch(mv_rows_kernel<T, 7, 1, false, true>, g1, kThreads, 0, s, J);
+                else pdl_launch(mv_rows_kernel<T, 8, 1, false, true>, g1, kThreads, 0, s, J);
                 return;
             }
         }

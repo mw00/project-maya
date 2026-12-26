@@ -331,6 +331,8 @@ void dfly_lc_enorm_q8(const float* e0, const uint8_t* tok_d, int tok_type, size_
 // Fused DFly2.1 LC c_out (Q4_0, R<=256, R%32==0) + add_argmax(row_logits + delta) -> out_id[0].
 void dfly_cout_argmax_q40(const uint8_t* w, size_t ld, int R, int n_vocab, const float* lc_low,
                           const float* row_logits, float* ws_val, int* ws_idx, int* out_id, cudaStream_t s);
+void dfly_cout_argmax_q80(const uint8_t* w, size_t ld, int R, int n_vocab, const float* lc_low,
+                          const float* row_logits, float* ws_val, int* ws_idx, int* out_id, cudaStream_t s);
 // Brief compute throughput probe on the current device (returns relative T-ops/s, > 0 on success).
 double probe_compute();
 
@@ -604,6 +606,14 @@ bool rdna_gemm_f16_nn(const uint16_t* A, int ldA, int N, int K, const uint16_t* 
                       float alpha, float beta, cudaStream_t s);
 bool rdna_gemm_f16_nn_out16(const uint16_t* A, int ldA, int N, int K, const uint16_t* X, int ldX, int T, uint16_t* Y,
                             int ldY, float alpha, float beta, cudaStream_t s);
+bool rdna_gemm_f16_tn_scores(const uint16_t* W, int ldW, int N, int K, const uint16_t* X, int ldX, int T,
+                             uint16_t* Y, int ldY, float alpha, int H, int k0, int nkr, const int* pos, int window,
+                             cudaStream_t s);
+void rdna_transpose_k_to_v_f16(const uint16_t* K, int ldK, int nkr, int nk_pad, int KL, uint16_t* VT, int ldVT,
+                               cudaStream_t s);
+bool rdna_gemm_f16_tn_values(const uint16_t* VT, int ldVT, int N, int K, const uint16_t* P, int ldP, int T,
+                             void* Y, int ldY, bool out_f16, int H, int k0, int nkr, const int* pos, int window,
+                             cudaStream_t s);
 void pack_heads_f16(const void* x, bool in_f16, size_t ldt, size_t ldh, int T, int H, int K, uint16_t* dst, int ldd,
                     cudaStream_t s);
 void sigmoid_mul_f16_to_f16(const uint16_t* x16, int ldx, const void* g, int ldg, bool g_f16, uint16_t* out16,
@@ -637,6 +647,15 @@ inline bool rdna_gemm_f16_nn(const uint16_t*, int, int, int, const uint16_t*, in
 }
 inline bool rdna_gemm_f16_nn_out16(const uint16_t*, int, int, int, const uint16_t*, int, int, uint16_t*, int, float,
                                    float, cudaStream_t) {
+    return false;
+}
+inline bool rdna_gemm_f16_tn_scores(const uint16_t*, int, int, int, const uint16_t*, int, int, uint16_t*, int, float,
+                                    int, int, int, const int*, int, cudaStream_t) {
+    return false;
+}
+inline void rdna_transpose_k_to_v_f16(const uint16_t*, int, int, int, int, uint16_t*, int, cudaStream_t) {}
+inline bool rdna_gemm_f16_tn_values(const uint16_t*, int, int, int, const uint16_t*, int, int, void*, int, bool, int,
+                                    int, int, const int*, int, cudaStream_t) {
     return false;
 }
 inline void pack_heads_f16(const void*, bool, size_t, size_t, int, int, int, uint16_t*, int, cudaStream_t) {}

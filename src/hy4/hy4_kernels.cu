@@ -6667,6 +6667,95 @@ __global__ void __launch_bounds__(256) dfly_cout_argmax_q40_kernel(const uint8_t
     }
 }
 
+// Fused DFly2.1 LC c_out (Q8_0, R<=256, R%32==0) + add_argmax(row_logits + delta) -> (ws_val, ws_idx).
+template <int LPR>
+__global__ void __launch_bounds__(256) dfly_cout_argmax_q80_kernel(const uint8_t* __restrict__ w, size_t ld, int R,
+                                                                   int n_vocab, const float* __restrict__ lc_low,
+                                                                   const float* __restrict__ row_logits,
+                                                                   float* __restrict__ ws_val,
+                                                                   int* __restrict__ ws_idx) {
+    __shared__ int4 sxq[16];     // up to 8 Q8_0 blocks (256 int8 = 16 int4)
+    __shared__ float sxd[8];
+    const int tid = (int) threadIdx.x;
+    const int nsb = R >> 5;
+    if (tid < R) {
+        const float v = lc_low[tid];
+        float am = fabsf(v);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+        const float sc = am / 127.0f;
+        ((int8_t*) sxq)[tid] = (int8_t) (am > 0.0f ? __float2int_rn(v / sc) : 0);
+        if ((tid & 31) == 0) sxd[tid >> 5] = sc;
+    }
+    __syncthreads();
+
+    constexpr int RPW = 32 / LPR;
+    constexpr int RPB = 8 * RPW;
+    const int lane32 = tid & 31, warp = tid >> 5;
+    const int lane = lane32 & (LPR - 1), r_in_w = lane32 / LPR;
+    const int r_in_b = warp * RPW + r_in_w;
+    float best = -INFINITY;
+    int bi = 0x7fffffff;
+    int nan = 0;
+
+    for (int row0 = (int) blockIdx.x * RPB; row0 < n_vocab; row0 += (int) gridDim.x * RPB) {
+        const int row = row0 + r_in_b;
+        if (row < n_vocab) {
+            const uint8_t* wr = w + (size_t) row * ld;
+            float acc = 0.0f;
+            if (lane < nsb) {
+                const uint8_t* b = wr + (size_t) lane * 34;
+                const float d = __half2float(__ushort_as_half(*(const uint16_t*) b));
+                const uint8_t* qs = b + 2;
+                uint32_t q[8];
+                if (((uintptr_t) qs & 3u) == 0u) {
+                    const uint32_t* p = (const uint32_t*) qs;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) q[i] = p[i];
+                } else {
+                    const uint16_t* p = (const uint16_t*) qs;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) q[i] = (uint32_t) p[2 * i] | ((uint32_t) p[2 * i + 1] << 16);
+                }
+                const int4 xa = sxq[2 * lane], xb = sxq[2 * lane + 1];
+                int a = __dp4a((int) q[0], xa.x, 0);
+                a = __dp4a((int) q[1], xa.y, a);
+                a = __dp4a((int) q[2], xa.z, a);
+                a = __dp4a((int) q[3], xa.w, a);
+                a = __dp4a((int) q[4], xb.x, a);
+                a = __dp4a((int) q[5], xb.y, a);
+                a = __dp4a((int) q[6], xb.z, a);
+                a = __dp4a((int) q[7], xb.w, a);
+                acc = sxd[lane] * (d * (float) a);
+            }
+#pragma unroll
+            for (int o = LPR >> 1; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+            if (lane == 0) {
+                const float v = row_logits[row] + acc;
+                nan |= (v != v);
+                if (v > best) best = v, bi = row;
+            }
+        }
+    }
+    nan = __syncthreads_or(nan);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ob = __shfl_xor_sync(0xffffffffu, best, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ob > best || (ob == best && oi < bi)) best = ob, bi = oi;
+    }
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    if (lane32 == 0) sv[warp] = best, si[warp] = bi;
+    __syncthreads();
+    if (tid == 0) {
+        for (int k = 1; k < 8; ++k)
+            if (sv[k] > sv[0] || (sv[k] == sv[0] && si[k] < si[0])) sv[0] = sv[k], si[0] = si[k];
+        ws_val[blockIdx.x] = sv[0];
+        ws_idx[blockIdx.x] = nan ? -1 : si[0];
+    }
+}
+
 __global__ void __launch_bounds__(32) dfly_record_slot_kernel(const float* __restrict__ top, int* __restrict__ out_id,
                                                               float* __restrict__ out_conf) {
     if (threadIdx.x == 0) {
@@ -8016,6 +8105,16 @@ void dfly_cout_argmax_q40(const uint8_t* w, size_t ld, int R, int n_vocab, const
         dfly_cout_argmax_q40_kernel<8><<<nb, 256, 0, s>>>(w, ld, R, n_vocab, lc_low, row_logits, ws_val, ws_idx);
     add_argmax_p2_kernel<<<1, 256, 0, s>>>(ws_val, ws_idx, nb, out_id);
     check("dfly_cout_argmax_q40");
+}
+void dfly_cout_argmax_q80(const uint8_t* w, size_t ld, int R, int n_vocab, const float* lc_low,
+                          const float* row_logits, float* ws_val, int* ws_idx, int* out_id, cudaStream_t s) {
+    constexpr int nb = 256;
+    if (R <= 128)
+        dfly_cout_argmax_q80_kernel<4><<<nb, 256, 0, s>>>(w, ld, R, n_vocab, lc_low, row_logits, ws_val, ws_idx);
+    else
+        dfly_cout_argmax_q80_kernel<8><<<nb, 256, 0, s>>>(w, ld, R, n_vocab, lc_low, row_logits, ws_val, ws_idx);
+    add_argmax_p2_kernel<<<1, 256, 0, s>>>(ws_val, ws_idx, nb, out_id);
+    check("dfly_cout_argmax_q80");
 }
 void attn_softmax(const float* S, size_t ldS, int T, int H, int nkr, int k0, const int* pos, int window,
                   const float* mask, size_t ldm, float scale, const float* sinks, uint16_t* P, size_t ldP,

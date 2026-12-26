@@ -162,6 +162,9 @@ public:
     int pack_drafters() const;
     int gpu_count() const;
     int draft_default() const;
+    /// Recommended default --draft-floor for the loaded drafter (MTP: 0.55; legacy DFly2: 0.80;
+    /// DFly2.1 with confidence head: adaptive to GPU-resident expert fraction).
+    float draft_floor_default() const;
     /// (#1026) every GPU's free VRAM against its reserve, once loaded (`loaded`) and before each request: what the start
     /// and the requests allocate after the plan is kept for the next start (the pack's vram-late.txt); > 0: this start
     /// came out short - the MiB the next one keeps beside it
