@@ -1090,14 +1090,10 @@ class LoopGuard(_Api):
         self.assertEqual(out["choices"][0]["finish_reason"], "stop")
         self.assertEqual(out["usage"]["completion_tokens"], len(kept) + more)
 
-    @unittest.expectedFailure
     def test_the_figures_after_a_loop_are_the_requests(self):
         """The usage and timings of a request the loop guard called the engine twice for: its prompt as the first
-        call read it (cached_tokens: that call's reused) and the decode time of both calls.  Expected failure: the
-        answer ends at its <|im_end|> before the server merges its calls' DONE lines, and own_prompt_figures takes
-        the second call's reused less the kept tokens - right for an engine that keeps what it wrote, but a
-        recurrent one (Qwen4) went back to its restore point at the first prompt's end: 12 cached tokens of a
-        49-token prompt read from 0, and predicted_ms only the last call's (shared code: Service._sliced)."""
+        call read it (cached_tokens: that call's reused) and the decode time of both calls, merged by
+        Service._sliced (merge_calls) even when the second call ends at <|im_end|>."""
         self.answer(self.loop + END, "Done." + END)
         out, (first, second) = self.ask()
         self.assertEqual(out["usage"]["prompt_tokens_details"]["cached_tokens"], first["reused"])

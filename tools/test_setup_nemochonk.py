@@ -748,17 +748,19 @@ class NemoChonkPlatformSetup(unittest.TestCase):
         self.assertAlmostEqual(b_1m_auto / (1 << 30), 7.03125, places=5)
         self.assertAlmostEqual(b_1m_f16 / (1 << 30), 11.25, places=5)
         self.assertLess(b_1m_auto, b_1m_f16)
-        # serve/models.py exposes auto, f16, q8 and keeps kv streaming flags in NEMOCHONK_KEPT_FLAGS
+        # serve/models.py exposes auto, f16, q8, seal4 and keeps kv streaming flags in NEMOCHONK_KEPT_FLAGS
         self.assertIn("--kv-streaming", maya.NEMOCHONK_KEPT_FLAGS)
         self.assertIn("--kv-resident", maya.NEMOCHONK_KEPT_FLAGS)
         cfg = {"exe": str(maya.NEMOCHONK_EXE), "backend": "cuda",
                "args": ["--serve", "--backend", "cuda", "--model", "/tmp/fake-00001-of-00002.gguf", "--kv", "auto"],
                "installer": {"family": "nemochonk", "quant": "NemoChonk-Nano-95B-A7B-Preview-Maya-L",
                              "nemochonk_quant": "maya-l", "mtp": "builtin"}}
-        self.assertEqual(models.choices(cfg)["kv"], ["auto", "f16", "q8"])
+        self.assertEqual(models.choices(cfg)["kv"], ["auto", "f16", "q8", "seal4"])
         self.assertEqual(models.settings_of(cfg)["kv"], "auto")
         updated = models.apply(cfg, {"kv": "f16"})
         self.assertEqual(models.settings_of(updated)["kv"], "f16")
+        updated_seal4 = models.apply(updated, {"kv": "seal4"})
+        self.assertEqual(updated_seal4["args"][updated_seal4["args"].index("--kv") + 1], "seal4")
         updated2 = models.apply(updated, {"kv": "auto"})
         self.assertEqual(models.settings_of(updated2)["kv"], "auto")
 
