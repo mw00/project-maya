@@ -1117,12 +1117,88 @@ void iq1s_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int
         }
     }
 }
+#if !defined(MAYA_DS4_IQ_ONLY) && !defined(MAYA_LING_SWIGLU) && (defined(__GNUC__) || defined(__clang__))
+#define DS4_Q3K_VNNI __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c")))
+// The 16 signed 6-bit scales of a Q3_K block. Two nibbles per byte in the
+// first eight bytes, the high two bits in the last four bytes.
+DS4_Q3K_VNNI inline __m512i q3k_scales(const uint8_t* p) {
+    const uint32_t a = u32(p), b = u32(p + 4), c = u32(p + 8);
+    constexpr uint32_t m4 = 0x0f0f0f0f, m2 = 0x03030303;
+    const __m128i sc = _mm_setr_epi32((a & m4) | ((c & m2) << 4),
+                                     (b & m4) | (((c >> 2) & m2) << 4),
+                                     ((a >> 4) & m4) | (((c >> 4) & m2) << 4),
+                                     ((b >> 4) & m4) | (((c >> 6) & m2) << 4));
+    return _mm512_cvtepi8_epi32(_mm_sub_epi8(sc, _mm_set1_epi8(32)));
+}
+
+template <int A, int B>
+DS4_Q3K_VNNI inline __m512i q3k_shift(__m512i x) {
+    const __m512i shifts = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi16(A)), _mm256_set1_epi16(B), 1);
+    return _mm512_srlv_epi16(x, shifts);
+}
+
+template <int P, int NT>
+DS4_Q3K_VNNI inline void q3k_part(__m512i codes, __m512i inv, __m512i scales, const block_q8_K* const* y,
+                                int b, __m512i* sum) {
+    // One 64-value slice. Each signed code is the low two bits minus four
+    // times the inverted high bit. Two unsigned x signed VNNI dots keep -128 exact.
+    constexpr int shift = 4 * (P & 1);
+    const __m512i lo = _mm512_and_si512(q3k_shift<shift, shift + 2>(codes), _mm512_set1_epi8(3));
+    const __m512i bit = _mm512_and_si512(q3k_shift<2 * P, 2 * P + 1>(inv), _mm512_set1_epi8(1));
+    const __m512i hi = _mm512_slli_epi16(bit, 2);
+    const __m512i idx = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    const __m512i sc = _mm512_permutexvar_epi32(_mm512_add_epi32(idx, _mm512_set1_epi32(P * 4)), scales);
+    for (int t = 0; t < NT; ++t) {
+        const __m512i q = _mm512_loadu_si512(y[t][b].qs + P * 64);
+        const __m512i pos = _mm512_dpbusd_epi32(_mm512_setzero_si512(), lo, q);
+        const __m512i neg = _mm512_dpbusd_epi32(_mm512_setzero_si512(), hi, q);
+        sum[t] = _mm512_add_epi32(sum[t], _mm512_mullo_epi32(_mm512_sub_epi32(pos, neg), sc));
+    }
+}
+
+template <int NT>
+DS4_Q3K_VNNI void q3k_rows(const uint8_t* w, size_t rb, int n, const void* const* act, int, float* const* out,
+                          int r0, int r1) {
+    static_assert(QK_K == 256 && sizeof(block_q3_K) == 110);
+    const block_q8_K* y[NT];
+    for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* blk = w + (size_t) r * rb;
+        __m256 acc[NT]{};
+        for (int b = 0; b < n / QK_K; ++b, blk += sizeof(block_q3_K)) {
+            const __m512i sc = q3k_scales(blk + 96);
+            const __m512i mask = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i*) blk));
+            const __m512i inv = _mm512_xor_si512(mask, _mm512_set1_epi8(-1));
+            const __m512i a = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i*) (blk + 32)));
+            const __m512i c = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i*) (blk + 64)));
+            __m512i sum[NT]{};
+            q3k_part<0, NT>(a, inv, sc, y, b, sum);
+            q3k_part<1, NT>(a, inv, sc, y, b, sum);
+            q3k_part<2, NT>(c, inv, sc, y, b, sum);
+            q3k_part<3, NT>(c, inv, sc, y, b, sum);
+            uint16_t half;
+            std::memcpy(&half, blk + 108, sizeof half);
+            const float dx = _cvtsh_ss(half);
+            for (int t = 0; t < NT; ++t)
+                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][b].d), _mm256_cvtepi32_ps(fold(sum[t])), acc[t]);
+        }
+        for (int t = 0; t < NT; ++t) out[t][r - r0] = hsum_ggml(acc[t]);
+    }
+}
+bool q3k_vnni_ok();
+#endif
 #endif  // IQ_X86
 
 // out[t][r - r0] for the rows of `type` (an own type only)
 void own_rows(int type, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0,
               int r1) {
 #if defined(IQ_X86)
+#ifdef DS4_Q3K_VNNI
+    if (type == GGML_TYPE_Q3_K) {
+        const auto fn = nt == 1 ? q3k_rows<1> : q3k_rows<2>;
+        return fn(w, rb, n, act, nt, out, r0, r1);
+    }
+#endif
     if (type == GGML_TYPE_IQ2_XXS) {
         if (g_iq2v > 0) return kc::iq2v::rows(g_iq2v, w, rb, n, act, nt, out, r0, r1);
         return iq_rows_n<16>(w, rb, n, act, nt, out, r0, r1);
@@ -1799,6 +1875,9 @@ std::atomic<bool> g_iq1_on{true};
 // taking pdep's microcode on such a CPU
 bool own_nt(int type, int nt) {
     (void) nt;
+#ifdef DS4_Q3K_VNNI
+    if (type == GGML_TYPE_Q3_K) return (nt == 1 || nt == 2) && q3k_vnni_ok();
+#endif
     if (type == GGML_TYPE_IQ1_S && !iq1_no_pdep() && !g_iq1_on.load(std::memory_order_relaxed)) return false;
 #if defined(IQ_X86)
     if (!own(type)) return false;
@@ -1944,6 +2023,8 @@ static bool iq1v_check_exact(int type, Fn&& fn, int nt = 3) {
                 sw = (uint16_t) ((sw & 0x0fffu) | (((unsigned) d >> (4 * j)) & 15u) << 12);
                 std::memcpy(&w[o + 48 + 2 * j], &sw, 2);
             }
+        } else if (type == GGML_TYPE_Q3_K) {
+            std::memcpy(&w[o + 108], &d, sizeof d);
         } else {
             std::memcpy(&w[o], &d, 2);
         }
@@ -2118,6 +2199,24 @@ static bool fast_iq2xxs_use(int nt) {
     if (nt <= 4 || nt == 7 || nt == 8) return c.ok4;
     return c.ok6;
 }
+#ifdef DS4_Q3K_VNNI
+namespace {
+bool q3k_vnni_ok() {
+    static const bool ok = [] {
+        const char* v = std::getenv("MAYA_DS4_Q3K_VNNI");
+        if (!v || std::strcmp(v, "1") != 0 || iq1v_disabled_by_env("MAYA_DS4_Q3K_VNNI") ||
+            std::getenv("MAYA_NO_IQ512") || !isa().vnni512 || !isa().f16c) return false;
+        if (iq_cpu_act_type(GGML_TYPE_Q3_K) != GGML_TYPE_Q8_K) return false;
+        const bool same = iq1v_check_exact(GGML_TYPE_Q3_K, q3k_rows<1>, 1) &&
+                          iq1v_check_exact(GGML_TYPE_Q3_K, q3k_rows<2>, 2);
+        if (std::getenv("DS4_IQ_VERBOSE"))
+            std::fprintf(stderr, "ds4: Q3_K VNNI %s\n", same ? "ready (nt=1,2)" : "disabled (dot mismatch)");
+        return same;
+    }();
+    return ok;
+}
+}  // namespace
+#endif
 #endif
 
 void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,

@@ -1658,6 +1658,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     target_link_libraries(ds4_iq512_rows_test PRIVATE maya_kernels_cpu)
     add_test(NAME ds4_iq512_rows COMMAND ds4_iq512_rows_test)
     set_tests_properties(ds4_iq512_rows PROPERTIES ENVIRONMENT DS4_IQ512=1 TIMEOUT 120)
+    set_property(TEST ds4_iq512_rows APPEND PROPERTY ENVIRONMENT MAYA_DS4_Q3K_VNNI=1)
     add_test(NAME ds4_iq512_rows_default COMMAND ds4_iq512_rows_test)
     set_tests_properties(ds4_iq512_rows_default PROPERTIES TIMEOUT 120)
     # the CPU lane's own rows for AVX without AVX2 (Sandy / Ivy Bridge: IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S) bit for bit
