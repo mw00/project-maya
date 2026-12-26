@@ -825,7 +825,11 @@ void gemv(const W* w, size_t ld, int k, int n, const float* x, size_t ldx, int n
     const bool v4 = !old && n >= 128 && k % 128 == 0 && ld % 8 == 0 && ldx % 4 == 0 && ((uintptr_t) w & 15) == 0 &&
                     ((uintptr_t) x & 15) == 0;
 #if defined(MAYA_USE_HIP)
-    if (v4 && ncol > 1) {   // (AMD, a window's columns: x staged in shared memory - the same sums; one column: below)
+    static const int hip_ahead = [] {
+        const char* e = std::getenv("HY4_GEMV_HIP_AHEAD");
+        return e && *e ? std::atoi(e) : 2;   // 1: ncol==1 uses gemv4a_kernel; 2: all ncol use gemv4a_kernel
+    }();
+    if (v4 && ncol > 1 && hip_ahead < 2) {   // (AMD, a window's columns: x staged in shared memory - the same sums; one column: below)
         const dim3 b(128), g1((unsigned) ((n + 3) / 4), 1);
         if (ncol <= 4) gemv4s_kernel<W, 4><<<g1, b, 0, s>>>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
         else if (ncol <= 6) gemv4s_kernel<W, 6><<<g1, b, 0, s>>>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
@@ -841,7 +845,20 @@ void gemv(const W* w, size_t ld, int k, int n, const float* x, size_t ldx, int n
         // (5 and 6 columns: their own instances - a window of 5 tokens paid for the 8-column one's code; a column's
         //  sums are the same lanes' in the same order whatever the instance.  HY4_GEMV56=0: as before)
         static const bool nc56 = !(std::getenv("HY4_GEMV56") && std::getenv("HY4_GEMV56")[0] == '0');
-#if !defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_HIP)
+        if (hip_ahead >= 1 && nc56) {
+            if (ncol == 1) gemv4a_kernel<W, 1, 4><<<g1, b, 0, s>>>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
+            else if (ncol == 2) gemv4a_kernel<W, 2, 4><<<g1, b, 0, s>>>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
+            else if (ncol <= 4) gemv4a_kernel<W, 4, 4><<<g1, b, 0, s>>>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
+            else if (ncol == 5) gemv4a_kernel<W, 5, 3><<<g1, b, 0, s>>>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
+            else if (ncol == 6) gemv4a_kernel<W, 6, 3><<<g1, b, 0, s>>>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
+            else
+                gemv4a_kernel<W, 8, 3><<<dim3((unsigned) ((n + 7) / 8), (unsigned) std::min((ncol + 7) / 8, 65535)), b, 0, s>>>(
+                    w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
+            check("gemv4a");
+            return;
+        }
+#else
         // (gemv4a_kernel: 4 steps' loads together up to 4 columns, 3 with more - the registers; HY4_GEMV_AHEAD=0: as before)
         static const bool ahead = !(std::getenv("HY4_GEMV_AHEAD") && std::getenv("HY4_GEMV_AHEAD")[0] == '0');
         if (ahead && nc56) {
@@ -1647,7 +1664,7 @@ hc_post_pre_prompt_kernel(void* __restrict__ x_raw, int E, const float* __restri
                 v.z *= rc * nwv.z;
                 v.w *= rc * nwv.w;
             }
-            *(float4*) (cur + (size_t) t * E + d) = v;
+            if (cur != nullptr) *(float4*) (cur + (size_t) t * E + d) = v;
             if (cur_f16 != nullptr) {
                 const __half2 h0 = __floats2half2_rn(v.x, v.y);
                 const __half2 h1 = __floats2half2_rn(v.z, v.w);
@@ -2967,12 +2984,8 @@ __global__ void __launch_bounds__(256 * G) HY4_WMMA_OCC attn_wmma_kernel(const f
             const uint4* kr = (const uint4*) (tile + m16 * kWDS + d0);
             const uint4 x0 = kr[0], x1 = kr[1];
             wmma_h16 kb;
-            const uint32_t w8[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                kb[2 * e] = __builtin_bit_cast(_Float16, (unsigned short) (w8[e] & 0xffffu));
-                kb[2 * e + 1] = __builtin_bit_cast(_Float16, (unsigned short) (w8[e] >> 16));
-            }
+            __builtin_memcpy(&kb, &x0, 16);
+            __builtin_memcpy(((char*) &kb) + 16, &x1, 16);
             s = wmma_f16(qa[kk], kb, s);
             if (split) s = wmma_f16(qb[kk], kb, s);   // (split 0: F16 queries alone, as attn_prompt's GEMMs)
         }
@@ -12165,8 +12178,119 @@ __global__ void __launch_bounds__(256) row_top_kernel(const float* __restrict__ 
         out[2 * blockIdx.x + 1] = sv[0];
     }
 }
+// Multi-block parallel argmax for wide vocabularies (e.g. 120,832) when rows <= 16:
+// eliminates single-CU bottleneck in row_top_kernel (~155 us -> ~6 us on 40-CU RDNA3.5) with bit-exact NaN and tie-breaking.
+static constexpr int kRowTopBlocks = 64;
+static constexpr int kRowTopMaxRows = 16;
+
+struct RowTopPart {
+    float val;
+    int idx;
+    int nan;
+};
+
+__global__ void __launch_bounds__(256) row_top_part_kernel(const float* __restrict__ x, int n, size_t ld,
+                                                           RowTopPart* __restrict__ parts) {
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    const int row_i = (int) blockIdx.y;
+    const int blk = (int) blockIdx.x;
+    const float* row = x + (size_t) row_i * ld;
+    const int stride = kRowTopBlocks * 256;
+    float best = -INFINITY;
+    int bi = 0x7fffffff;
+    int nan = 0;
+    for (int i = blk * 256 + (int) threadIdx.x; i < n; i += stride) {
+        const float v = row[i];
+        nan |= v != v;
+        if (v > best) best = v, bi = i;
+    }
+    nan = __syncthreads_or(nan);
+    const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ob = __shfl_xor_sync(0xffffffffu, best, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ob > best || (ob == best && oi < bi)) best = ob, bi = oi;
+    }
+    if (l == 0) sv[w] = best, si[w] = bi;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int k = 1; k < 8; ++k)
+            if (sv[k] > sv[0] || (sv[k] == sv[0] && si[k] < si[0])) sv[0] = sv[k], si[0] = si[k];
+        parts[row_i * kRowTopBlocks + blk] = {sv[0], si[0], nan};
+    }
+}
+
+__global__ void __launch_bounds__(64) row_top_merge_kernel(const RowTopPart* __restrict__ parts, int i0,
+                                                           float* __restrict__ out) {
+    __shared__ float sv[2];
+    __shared__ int si[2];
+    const int row_i = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const RowTopPart p = parts[row_i * kRowTopBlocks + tid];
+    float best = p.val;
+    int bi = p.idx;
+    const int nan = __syncthreads_or(p.nan);
+    const int w = tid >> 5, l = tid & 31;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ob = __shfl_xor_sync(0xffffffffu, best, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ob > best || (ob == best && oi < bi)) best = ob, bi = oi;
+    }
+    if (l == 0) sv[w] = best, si[w] = bi;
+    __syncthreads();
+    if (tid == 0) {
+        if (sv[1] > sv[0] || (sv[1] == sv[0] && si[1] < si[0])) sv[0] = sv[1], si[0] = si[1];
+        const bool none = nan || si[0] == 0x7fffffff;
+        out[2 * row_i] = __int_as_float(none ? -1 : i0 + si[0]);
+        out[2 * row_i + 1] = sv[0];
+    }
+}
+
+static RowTopPart* row_top_scratch(cudaStream_t s, bool allow_alloc) {
+    static std::mutex mu;
+    static RowTopPart* bufs[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    if (bufs[dev] != nullptr) return bufs[dev];
+    if (!allow_alloc) return nullptr;
+#if !defined(MAYA_USE_SYCL)
+    if (s != nullptr) {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(s, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) {
+            (void) cudaGetLastError();
+            return nullptr;
+        }
+    }
+#endif
+    std::lock_guard<std::mutex> lk(mu);
+    if (bufs[dev] != nullptr) return bufs[dev];
+    RowTopPart* p = nullptr;
+    if (cudaMalloc(&p, sizeof(RowTopPart) * (size_t) kRowTopMaxRows * kRowTopBlocks) == cudaSuccess) {
+        bufs[dev] = p;
+    } else {
+        (void) cudaGetLastError();
+    }
+    return bufs[dev];
+}
+
+void row_top_reserve() { (void) row_top_scratch(nullptr, true); }
+
 void row_top(const float* x, int rows, int n, size_t ld, int i0, float* out, cudaStream_t s) {
     if (rows <= 0) return;
+    if (rows <= kRowTopMaxRows && n >= 16384) {
+        if (RowTopPart* parts = row_top_scratch(s, true)) {
+            row_top_part_kernel<<<dim3(kRowTopBlocks, (unsigned) rows), 256, 0, s>>>(x, n, ld, parts);
+            row_top_merge_kernel<<<(unsigned) rows, 64, 0, s>>>(parts, i0, out);
+            check("row_top_par");
+            return;
+        }
+    }
     row_top_kernel<<<rows, 256, 0, s>>>(x, n, ld, i0, out);
     check("row_top");
 }

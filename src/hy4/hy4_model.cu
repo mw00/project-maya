@@ -33,6 +33,7 @@
 #include "hy4_kv_quant.hpp"   // KvFmt / kv_row_bytes / fmt_name: the cache row format framework
 #include "hy4_pstream.hpp"
 #include "hy4_ring.hpp"
+#include "hy4_route_guard.hpp"
 #include "hy4_snap.hpp"
 #include "hy4_spill.hpp"
 #include "../ds4/ds4_iq.cuh"
@@ -782,14 +783,17 @@ struct Model::Impl {
     bool hs_cap_ix_all = false;
     struct HsGraphKey {
         int T = 0, want = 0, p_bkt = 0;
-        bool abl = false, ix_all = false, greedy_top = false;
+        bool abl = false, ix_all = false, greedy_top = false, is_batch = false;
+        uint64_t bkey = 0;
         bool operator<(const HsGraphKey& o) const {
             if (T != o.T) return T < o.T;
             if (want != o.want) return want < o.want;
             if (p_bkt != o.p_bkt) return p_bkt < o.p_bkt;
             if (abl != o.abl) return abl < o.abl;
             if (ix_all != o.ix_all) return ix_all < o.ix_all;
-            return greedy_top < o.greedy_top;
+            if (greedy_top != o.greedy_top) return greedy_top < o.greedy_top;
+            if (is_batch != o.is_batch) return is_batch < o.is_batch;
+            return bkey < o.bkey;
         }
     };
     std::map<HsGraphKey, cudaGraphExec_t> hs_lead_graphs;
@@ -9471,9 +9475,12 @@ struct Model::Impl {
             const int D = g.ix_dim, IH = g.ix_heads, KP = g.ix_kpool;
             const int npool_ld = (int) (o.max_ctx / KP + 1), maxk = g.ix_top_k + KP;
             const int top = g.ix_top_k / KP - 1;
+            const bool cap_b = t_tp_cap || hs_capturing;
+            const bool cap_ix_all = t_tp_cap ? t_tp_cap_ix_all : hs_cap_ix_all;
+            const int cap_npool = t_tp_cap ? t_tp_cap_npool : hs_cap_npool;
             bool all_ix_all = !dump && !inject && !ix_check;
-            if (t_tp_cap) {
-                all_ix_all = all_ix_all && t_tp_cap_ix_all;
+            if (cap_b) {
+                all_ix_all = all_ix_all && cap_ix_all;
             } else {
                 for (int b = 0; b < T && all_ix_all; ++b)
                     if (batch_slots[b].pos / KP > top) all_ix_all = false;
@@ -9491,7 +9498,7 @@ struct Model::Impl {
                 SessionCache& sc = sessions_[(size_t) batch_slots[b].seq].caches[(size_t) l.cache_idx];
                 const int64_t pb = batch_slots[b].pos;
                 k::store_rows(gp.ivt + (size_t) b * 2 * D, 1, 2 * D, sc.ivg, ring, gp.pos + b, s, kv_8bit());
-                if (t_tp_cap) {
+                if (cap_b) {
                     k::ix_pool_dev(sc.ivg, ring, gp.pos + b, 1, KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
                                    sc.pooled, s, kv_8bit());
                 } else {
@@ -9500,8 +9507,8 @@ struct Model::Impl {
                         k::ix_pool(sc.ivg, ring, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
                                    sc.pooled, s, kv_8bit());
                 }
-                const bool wrapped_b = !t_tp_cap && l.res > 0 && sc.hi > l.res;
-                const bool ix_all_b = !dump && !inject && !ix_check && (t_tp_cap ? t_tp_cap_ix_all : (pb / KP <= top));
+                const bool wrapped_b = !cap_b && l.res > 0 && sc.hi > l.res;
+                const bool ix_all_b = !dump && !inject && !ix_check && (cap_b ? cap_ix_all : (pb / KP <= top));
                 if (ix_all_b && !wrapped_b) {
                     k::pos_plus1(gp.pos + b, 1, gp.knk + b, s);
                     k::attention(gp.qcat + (size_t) b * H * KR, 1, H, KL, R, sc.kv, 0, nullptr, 0, nullptr, gp.knk + b,
@@ -9509,7 +9516,7 @@ struct Model::Impl {
                 } else {
                     if (!ix_all_b)
                         k::ix_score(gp.iq + (size_t) b * IH * D, gp.wt + (size_t) b * IH, 1, IH, D, sc.pooled,
-                                    gp.pos + b, KP, t_tp_cap ? t_tp_cap_npool : (int) (pb / KP), gp.score, npool_ld, s,
+                                    gp.pos + b, KP, cap_b ? cap_npool : (int) (pb / KP), gp.score, npool_ld, s,
                                     kv_8bit(), top);
                     k::ix_select(gp.score, npool_ld, 1, gp.pos + b, KP, top, gp.keys + (size_t) b * maxk, maxk,
                                  gp.knk + b, s);
@@ -10383,6 +10390,9 @@ struct Model::Impl {
             note = "; the times did not settle: not remembered, measured again at the next start";
         } else if (q4x_file.empty()) {
             note = "; not remembered (no data folder named)";
+        } else if (!route_persist_ctx_safe(o.max_ctx, kv_res() > 0) ||
+                   !q4x_memo_sane(w1 * 1e6, w0 * 1e6, route.probe_lane_us)) {
+            note = "; not remembered (long-context or anomalous timing kept for this run only)";
         } else {
             Q4xMemo mm;
             mm.kept = keep;
@@ -10425,6 +10435,7 @@ struct Model::Impl {
     struct Route {
         int mode = 0;                    // 0 measuring (turns), 1 the rates fixed, 2 pinned stream, 3 pinned lane
         bool any = false;                // (a layer whose prompt chunks choose: a CPU lane layer, not shared out)
+        bool quiet = false;              // (BOS warm-up only: repeated 1-token routing distorts stream us/MB)
         std::string file, key, desc;     // (the memo's file and this PC's line: empty file, not remembered)
         double lane_us = 15.0;           // the lane's microseconds an expert-token
         double probe_lane_us = 0.0;      // load-time q4x_probe lane rate (us/expert-token)
@@ -10477,8 +10488,14 @@ struct Model::Impl {
         d += buf;
         return q4x_memo_key(d, lane->threads() + 1);
     }
-    // the route's line in route.file for `key` (false: none, or one it cannot read)
+    // the route's line in route.file for `key` (false: none, or one it cannot read / fails sanity guard)
+    std::vector<double> route_h2d_gbs() const {
+        std::vector<double> v(G.size(), 0.0);
+        for (size_t gi = 0; gi < G.size(); ++gi) v[gi] = G[gi].h2d_gbs;
+        return v;
+    }
     bool route_get(const std::string& key, double& lane_us, std::vector<double>& str_us, std::string& date) {
+        const std::vector<double> h2d = route_h2d_gbs();
         std::ifstream f(route.file);
         bool found = false;
         for (std::string line; f && std::getline(f, line);) {
@@ -10496,13 +10513,15 @@ struct Model::Impl {
                 p = c + 1;
             }
             const double lu = std::atof(v[1].c_str());
-            if (lu <= 0 || s.size() != G.size()) continue;
+            if (s.size() != G.size() || !prompt_route_rates_sane(lu, s, route.layers, h2d, route.probe_lane_us)) continue;
             lane_us = lu, str_us = s, date = v[3], found = true;
         }
         return found;
     }
     bool route_put() {
         if (route.file.empty()) return false;
+        if (!prompt_route_rates_sane(route.lane_us, route.str_us, route.layers, route_h2d_gbs(), route.probe_lane_us))
+            return false;
         std::vector<std::string> keep;
         {
             std::ifstream f(route.file);
@@ -10527,7 +10546,7 @@ struct Model::Impl {
             line += num;
         }
         keep.push_back(line + "\t" + day);
-        const std::string tmp = route.file + ".new";
+        const std::string tmp = route_temp_path(route.file);
         {
             std::ofstream o(tmp, std::ios::trunc);
             if (!o) return false;
@@ -10537,8 +10556,7 @@ struct Model::Impl {
             for (const std::string& l : keep) o << l << "\n";
             if (!o.flush()) return false;
         }
-        std::remove(route.file.c_str());   // (Windows: rename does not replace)
-        return std::rename(tmp.c_str(), route.file.c_str()) == 0;
+        return atomic_replace_file(tmp, route.file);
     }
     void route_start() {
         Route& r = route;
@@ -10629,16 +10647,17 @@ struct Model::Impl {
     }
     // measuring: this layer's side for this chunk (1 stream, 0 lane) - neighbouring layers and a layer's next chunk
     // take the other; timed: the lane's experts warm and the 4-bit copies' verdict in (a long wait: timed anyway)
-    int route_turn(const Layer& l, bool& timed) {
+    int route_turn(const Layer& l, int T, bool& timed) {
         Route& r = route;
         const int side = (int) ((r.turn[(size_t) l.il]++ + l.il) & 1);
         const bool q4x_open = q4x_adaptive && !q4x_decided;
-        timed = !placing.load(std::memory_order_relaxed) && (!q4x_open || r.wait_calls > 64LL * g.n_layer);
+        timed = !r.quiet && prompt_route_chunk_eligible(T, Tc) && !placing.load(std::memory_order_relaxed) &&
+                (!q4x_open || r.wait_calls > 64LL * g.n_layer);
         if (!timed) ++r.wait_calls;
         return side;
     }
     void route_add(const Layer& l, int side, double secs, double amount) {
-        if (hot.quiet) return;   // (warm-up repeats one BOS token: tiny unique experts distort stream us/MB)
+        if (route.quiet) return;   // (warm-up repeats one BOS token: tiny unique experts distort stream us/MB)
         Route& r = route;
         if (side == 0) {
             r.s_lane += secs, r.n_ent += amount, ++r.c_lane;
@@ -10679,6 +10698,9 @@ struct Model::Impl {
             note = "; the times did not settle: kept for this run, measured again at the next start";
         } else if (r.file.empty()) {
             note = "; kept for this run (no data folder named)";
+        } else if (!route_persist_ctx_safe(o.max_ctx, kv_res() > 0) ||
+                   !prompt_route_rates_sane(r.lane_us, r.str_us, r.layers, route_h2d_gbs(), r.probe_lane_us)) {
+            note = "; kept for this run only (long-context or anomalous rates not persisted)";
         } else {
             r.key = route_key(q4x_in_use());
             note = route_put() ? "; remembered for this PC in " + r.file
@@ -10738,6 +10760,7 @@ struct Model::Impl {
         std::vector<std::vector<unsigned long long>> hptr_h;   // host-backed helper: [layer][expert] pinned blob ptrs
         double gb = 0, fill_s = 0, pin_s = 0, gbs = 0;
         int layers = 0;          // layers the GPU can fetch for
+        int total_lane_layers = 0;   // total CPU-lane layers eligible for GPU fetch (guards partial-RAM persist)
         double ms[3] = {0, 0, 0};   // (measured: a token's ms on the lane, gpu, mix)
         std::string file, key;
         bool dirty = false;      // the device moved slots since the host's tables were read
@@ -11217,6 +11240,7 @@ struct Model::Impl {
             fx.want = 0;
             return true;
         }
+        fx.total_lane_layers = (int) ls.size();
         fx.file = fetch_file();
         fx.key = fetch_key(n_vram, blob);
         const char* a1 = std::getenv("HY4_FETCH_MEASURE");
@@ -11227,7 +11251,8 @@ struct Model::Impl {
             char md[16] = "", day[32] = "?";
             int mk = 0;
             if (!m.empty() && std::sscanf(m.c_str(), "%15s %d %lf %lf %lf %31s", md, &mk, &fx.ms[0], &fx.ms[1], &fx.ms[2],
-                                          day) >= 5) {
+                                          day) >= 5 &&
+                fetch_memo_sane(0, 0, fx.ms[0], fx.ms[1], fx.ms[2])) {
                 fx.memo = true;
                 const std::string mds = md;
                 fx.mode = mds == "gpu" ? 1 : mds == "mix" && mk > 0 ? 2 : 0;
@@ -14081,7 +14106,7 @@ struct Model::Impl {
                         }
                     } else {
                         bool timed = false;
-                        const int side = route_turn(l, timed);
+                        const int side = route_turn(l, T, timed);
                         stream = side == 1;
                         if (timed && n_ent > 0) S.route_side = side, S.route_amount = side ? mb : (double) n_ent;
                     }
@@ -16820,7 +16845,7 @@ struct Model::Impl {
 #endif
         const bool gpu_samp_skip = cur_samp != nullptr && logits_out == nullptr;
         const bool greedy_top = logits_out == nullptr && cur_samp == nullptr && h_top != nullptr;
-        if ((use_hs_graph || use_sg_graph) && !maya::ablcap::on() && n_seq_ <= 1 && T <= W && want >= 0 &&
+        if ((use_hs_graph || use_sg_graph) && !maya::ablcap::on() && batch_n <= 8 && T <= W && want >= 0 &&
             want <= T && !prof && !wprof && !do_hs_prof && !dump && !inject && !mtp_eager && !head_tp &&
             !gpu_samp_skip && hs_heads_ready && g.ix_kpool > 0) {
             bool all_ok = true;
@@ -16829,6 +16854,16 @@ struct Model::Impl {
                     all_ok = false;
                     break;
                 }
+                if (batch_n > 0 && l.res > 0) {
+                    for (int b = 0; b < batch_n; ++b) {
+                        const SessionCache& sc = sessions_[(size_t) batch_slots[b].seq].caches[(size_t) l.cache_idx];
+                        if (sc.hi > l.res) {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if (!all_ok) break;
+                }
             }
             if (all_ok) {
                 if (eg_join.active) {
@@ -16836,13 +16871,22 @@ struct Model::Impl {
                     eg_join.active = false;
                     st.engram_ms += eg_last_s * 1e3;
                 }
-                const int64_t last_p = p0 + T - 1;
+                int64_t last_p = p0 + T - 1;
+                uint64_t bkey = (uint64_t) cur_;
+                if (batch_n > 0) {
+                    last_p = 0;
+                    bkey = 0;
+                    for (int b = 0; b < batch_n; ++b) {
+                        last_p = std::max(last_p, batch_slots[b].pos);
+                        bkey |= ((uint64_t) (batch_slots[b].seq & 0xff) << (8 * b));
+                    }
+                }
                 const int top = g.ix_top_k > 0 ? g.ix_top_k / g.ix_kpool - 1 : -1;
                 const bool ix_all = top >= 0 && (last_p / g.ix_kpool <= top);
                 const int n_pool = ix_all ? 0 : (int) (last_p / g.ix_kpool);
                 const int npool_ld = (int) (o.max_ctx / g.ix_kpool + 1);
                 const int p_bkt = n_pool == 0 ? 0 : std::min(npool_ld, ((n_pool + 63) / 64) * 64);
-                const HsGraphKey key{T, want, p_bkt, ablating(), ix_all, greedy_top};
+                const HsGraphKey key{T, want, p_bkt, ablating(), ix_all, greedy_top, batch_n > 0, bkey};
                 Gpu& lgp = G[(size_t) g_lead_idx];
                 CK(cudaSetDevice(lgp.dev));
                 auto it = hs_lead_graphs.find(key);
@@ -16852,6 +16896,7 @@ struct Model::Impl {
                             if (e2) cudaGraphExecDestroy(e2);
                         hs_lead_graphs.clear();
                     }
+                    k::row_top_reserve();
                     hs_win_v0 = 0u;
                     hs_capturing = true;
                     hs_cap_npool = p_bkt;
@@ -17187,8 +17232,11 @@ struct Model::Impl {
             hc_pre_done = false;
             bool ffn_pre_done = false;
             if (fuse_hc_pf) {
+                const bool skip_xf32 = cur16 != nullptr && T >= 64 && !dump && !inject && !l.wrapped() && !l.partial() &&
+                                       !l.dense && l.router.type != kF32;
                 ffn_pre_done = k::hc_post_pre_prompt(gp.x, T, g.hc, E, gp.y, gp.post, l.post_attn, g.eps, l.hcf_fn,
-                                                     l.hcf_scale, l.hcf_base, g.hc_eps, g.hc_mag, gp.xf, gp.post,
+                                                     l.hcf_scale, l.hcf_base, g.hc_eps, g.hc_mag,
+                                                     skip_xf32 ? nullptr : gp.xf, gp.post,
                                                      l.ffn_norm, g.eps, hc_el(), gp.s, nullptr, cur16, ldc16);
                 if (ffn_pre_done && cur16 != nullptr) {
                     gp.x16_made = gp.xf;
@@ -17222,8 +17270,10 @@ struct Model::Impl {
             if (fuse_ffn_next) {
                 Layer& nl = L[li + 1];
                 const float* y_add = l.dense ? nullptr : gp.cur;
+                const bool skip_xa32 = cur16 != nullptr && T >= 64 && !dump && !inject && !nl.wrapped() && !nl.ix;
                 hc_pre_done = k::hc_post_pre_prompt(gp.x, T, g.hc, E, gp.y, gp.post, l.post_ffn, g.eps, nl.hca_fn,
-                                                    nl.hca_scale, nl.hca_base, g.hc_eps, g.hc_mag, gp.xa, gp.post,
+                                                    nl.hca_scale, nl.hca_base, g.hc_eps, g.hc_mag,
+                                                    skip_xa32 ? nullptr : gp.xa, gp.post,
                                                     nl.attn_norm, g.eps, hc_el(), gp.s, y_add, cur16, ldc16);
                 if (hc_pre_done && cur16 != nullptr) {
                     gp.x16_made = gp.xa;
@@ -19892,10 +19942,10 @@ bool Model::load(const Options& o, std::string& err) {
             if (std::strftime(d, sizeof d, "%Y-%m-%d", std::localtime(&now)) > 0) day = d;
         }
         bool kept = false;
-        if (!x.fx.file.empty())
+        if (!x.fx.file.empty() && route_persist_ctx_safe(x.o.max_ctx, x.kv_res() > 0) &&
+            fetch_memo_sane(x.fx.layers, x.fx.total_lane_layers, x.fx.ms[0], x.fx.ms[1], x.fx.ms[2]))
             pcie::cal_put(x.fx.file, x.fx.key, std::string(vals) + day, [&](const std::string& tmp, const std::string& f) {
-                std::remove(f.c_str());   // (Windows: rename does not replace)
-                kept = std::rename(tmp.c_str(), f.c_str()) == 0;
+                kept = atomic_replace_file(tmp, f);
                 return kept;
             });
         char buf[640];
@@ -20132,6 +20182,7 @@ bool Model::load(const Options& o, std::string& err) {
     std::vector<int> ids((size_t) std::max(T, hy4::k::kMaxWin), m->g.bos >= 0 && m->g.bos < V ? m->g.bos : 0);
     std::vector<float> lg((size_t) hy4::k::kMaxWin * V);
     m->hot.quiet = true;   // (HY4_HOT: the warm-up's routes not counted)
+    m->route.quiet = true; // (BOS warm-up repeats one token: tiny unique experts distort route rates)
     m->pf_probe();         // (the members' caches, before a window reads the experts the probe times)
     bool ok = forward(ids.data(), T, 0, 1, lg.data(), err) && forward(ids.data(), 4, T, 4, lg.data(), err);
     // (the other window sizes a decode takes - 1 to 3 and 5 with the drafter's drafts, up to 16 with the copy's: each
@@ -20145,6 +20196,7 @@ bool Model::load(const Options& o, std::string& err) {
             wpos += t;
         }
     m->hot.quiet = false;
+    m->route.quiet = false;
     if (ok) {   // (NaN logits: every answer wrong and a draft without a top token - #1084 - said at the start instead)
         size_t nan = 0;
         for (size_t i = 0; i < (size_t) 4 * V; ++i) nan += std::isnan(lg[i]) ? 1 : 0;

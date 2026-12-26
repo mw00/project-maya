@@ -2754,15 +2754,17 @@ constexpr int kLightMaxExp = 512;   // a set's experts at most (the scratch: kLi
 __global__ void __launch_bounds__(kThreads) light_q8_kernel(const float* __restrict__ xf, const uint16_t* __restrict__ xh,
                                                            const int* __restrict__ idx, int ldx, int k,
                                                            const int* __restrict__ bounds, int row0, int max_rows,
-                                                           int8_t* __restrict__ q, float* __restrict__ d) {
+                                                           int8_t* __restrict__ q, float* __restrict__ d,
+                                                           const int* __restrict__ active_e = nullptr) {
     pdl_wait();
     pdl_trigger();
-    const int e = blockIdx.y / kLightRows, i = blockIdx.y % kLightRows;
+    const int e_idx = (int) (blockIdx.y / kLightRows), i = (int) (blockIdx.y % kLightRows);
+    const int e = active_e != nullptr ? active_e[e_idx] : e_idx;
     const int rows = bounds[e + 1] - bounds[e];
     const int b = blockIdx.x * kWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (i >= rows || rows > max_rows || b * 32 >= k) return;
     const int lr = bounds[e] - row0 + i;
-    const size_t at = (size_t) b * 32 + lane, qr = (size_t) blockIdx.y;
+    const size_t at = (size_t) b * 32 + lane, qr = (size_t) e * kLightRows + (size_t) i;
     const float v = xf != nullptr ? xf[(size_t) idx[lr] * ldx + at] : __half2float(__ushort_as_half(xh[(size_t) lr * ldx + at]));
     float am = fabsf(v);
 #if defined(MAYA_USE_HIP) && defined(__gfx906__)
@@ -2783,22 +2785,24 @@ __global__ void __launch_bounds__(kThreads) light_q8_kernel(const float* __restr
 // grid (n_ff / 8 or n_embd / 8, n_exp): a light expert's rows, a warp a row of the weights (gate and up, or down), every
 // row of the expert a pass -> h16 (the F16 swiglu) or y.  PS: the persistent grid (as the token kernels'), an item the
 // full grid's block (bx, expert)
-template <int T, int NE, bool GATE_UP, int EPI = 0, bool PS = false>
+template <int T, int NE, bool GATE_UP, int EPI = 0, bool PS = false, bool SH_X = false>
 __global__ void __launch_bounds__(kThreads) light_kernel(const SetArgs a, const int8_t* __restrict__ xq,
-                                                          const float* __restrict__ xd) {
+                                                          const float* __restrict__ xd,
+                                                          const int* __restrict__ active_e = nullptr) {
     pdl_wait();
     pdl_trigger();
     constexpr bool TWO = GATE_UP && kBoth<EPI>;   // (gate and up in this pass; EPI 2 / 3: one of them, as w0)
     constexpr bool CT = kCodes<T, PS>;
     __shared__ __align__(16) uint32_t tab[kTabW<T, CT>];
     const int K = GATE_UP ? a.n_embd : a.n_ff, N = GATE_UP ? a.n_ff : a.n_embd, nsb = K / 32;
-    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const size_t rb = row_bytes_t<T>(K);
     const int nbx = PS ? (N + kWarps - 1) / kWarps : 1;
     const int items = PS ? a.n_exp * nbx : 1;
     bool loaded = false;
     for (int it = PS ? (int) blockIdx.x : 0; it < items; it += PS ? (int) gridDim.x : 1) {
-        const int e = PS ? it / nbx : (int) blockIdx.y, bx = PS ? it % nbx : (int) blockIdx.x;
+        const int e = PS ? it / nbx : (active_e != nullptr ? active_e[blockIdx.y] : (int) blockIdx.y);
+        const int bx = PS ? it % nbx : (int) blockIdx.x;
         const int lo = a.bounds[e] - a.row0, ne = a.bounds[e + 1] - a.bounds[e];
         if (ne <= 0 || ne > NE) continue;   // (uniform: the tiles take an expert of more rows)
         if (!loaded) {   // (the codebook once a block: the only barrier, at the first live item - every warp is there)
@@ -2806,15 +2810,53 @@ __global__ void __launch_bounds__(kThreads) light_kernel(const SetArgs a, const 
             __syncthreads();
             loaded = true;
         }
-        const int row = bx * kWarps + (threadIdx.x >> 5);
-        if (row >= N) continue;   // (a warp's)
+        const int row = bx * kWarps + warp;
+        const bool live = row < N;
+        if constexpr (!SH_X) {
+            if (!live) continue;   // (a warp's)
+        }
         const uint8_t* blob = a.wbase + (size_t) e * a.stride;
-        const uint8_t* w0 = blob + a.tr[GATE_UP ? kRole0<EPI> : 2] + (size_t) row * rb;
-        const uint8_t* w1 = blob + a.tr[1] + (size_t) row * rb;
+        const uint8_t* w0 = blob + a.tr[GATE_UP ? kRole0<EPI> : 2] + (size_t) (live ? row : 0) * rb;
+        const uint8_t* w1 = blob + a.tr[1] + (size_t) (live ? row : 0) * rb;
         const size_t q0 = (size_t) e * kLightRows;
         float a0[NE], a1[NE];
 #pragma unroll
         for (int i = 0; i < NE; ++i) a0[i] = a1[i] = 0.0f;
+        if constexpr (SH_X && !PS) {
+            // Cooperative LDS staging of xq/xd across all kWarps=8 warps per 32-subblock chunk:
+            // eliminates 7/8 of redundant activation loads while overlapping weight decode before __syncthreads().
+            __shared__ int4 s_xa[NE][32];
+            __shared__ int4 s_xb[NE][32];
+            __shared__ float s_xd[NE][32];
+            for (int kb0 = 0; kb0 < nsb; kb0 += 32) {
+                const int kb = kb0 + lane;
+                if (kb0 > 0) __syncthreads();
+                if (kb < nsb) {
+                    for (int i = warp; i < ne; i += kWarps) {
+                        const int4* xp = (const int4*) (xq + (q0 + i) * K + (size_t) kb * 32);
+                        s_xa[i][lane] = xp[0];
+                        s_xb[i][lane] = xp[1];
+                        s_xd[i][lane] = xd[(q0 + i) * nsb + kb];
+                    }
+                }
+                Sub s0, s1;
+                if (live && kb < nsb) {
+                    decode<T, CT>(w0, kb, tab, s0);
+                    if (TWO) decode<T, CT>(w1, kb, tab, s1);
+                }
+                __syncthreads();
+                if (live && kb < nsb) {
+#pragma unroll
+                    for (int i = 0; i < NE; ++i)
+                        if (i < ne) {
+                            const int4 xa = s_xa[i][lane], xb = s_xb[i][lane];
+                            const float dx = s_xd[i][lane];
+                            a0[i] = fmaf(dx, sub_dot<T>(s0, xa, xb), a0[i]);
+                            if (TWO) a1[i] = fmaf(dx, sub_dot<T>(s1, xa, xb), a1[i]);
+                        }
+                }
+            }
+        } else {
         for (int kb = lane; kb < nsb; kb += 32) {
             Sub s0, s1;
             decode<T, CT>(w0, kb, tab, s0);
@@ -2829,11 +2871,126 @@ __global__ void __launch_bounds__(kThreads) light_kernel(const SetArgs a, const 
                     if (TWO) a1[i] = fmaf(dx, sub_dot<T>(s1, xa, xb), a1[i]);
                 }
         }
+        }
+        if (live) {
 #pragma unroll
         for (int i = 0; i < NE; ++i)
             if (i < ne) {
                 const float v0 = warp_sum(a0[i]);
                 const float v1 = TWO ? warp_sum(a1[i]) : 0.0f;
+                if (lane == 0) {
+                    const size_t lr = (size_t) (lo + i);
+                    if constexpr (!GATE_UP) a.y[lr * a.ldo + row] = v0;
+                    else if constexpr (TWO) a.h[lr * a.ldo + row] = __half_as_ushort(__float2half_rn(act_out<EPI>(v0, v1, a.limit)));
+                    else if constexpr (EPI == 2) a.graw[lr * a.n_ff + row] = v0;
+                    else a.h[lr * a.ldo + row] = __half_as_ushort(__float2half_rn(act_split(a.graw[lr * a.n_ff + row], v0, a.limit, a.act)));
+                }
+            }
+        }
+    }
+}
+
+// 16 lanes/row (2 rows/warp = 16 rows/block) light_kernel for K where (nsb & 31) == 16 (e.g. K=1536 -> 48 sub-blocks,
+// where 32 lanes/row wastes 50% of every warp on the final pass). Keeps a0 (even-16 sub-blocks) and a1 (odd-16
+// sub-blocks) separately so lanes_sum<2>(a0 + a1) reproduces the exact 32-lane warp_sum reduction tree bit for bit,
+// while cooperatively staging xq/xd in LDS across all 16 rows/block (half the LDS and 2x fewer blocks).
+template <int T, int NE, bool GATE_UP, int EPI = 0>
+__global__ void __launch_bounds__(kThreads) light_lpr16_kernel(const SetArgs a, const int8_t* __restrict__ xq,
+                                                                const float* __restrict__ xd,
+                                                                const int* __restrict__ active_e) {
+    pdl_wait();
+    pdl_trigger();
+    constexpr bool TWO = GATE_UP && kBoth<EPI>;
+    constexpr bool CT = kCodes<T, false>;
+    __shared__ __align__(16) uint32_t tab[kTabW<T, CT>];
+    __shared__ int4 s_xa[NE][16];
+    __shared__ int4 s_xb[NE][16];
+    __shared__ float s_xd[NE][16];
+    const int K = GATE_UP ? a.n_embd : a.n_ff, N = GATE_UP ? a.n_ff : a.n_embd, nsb = K / 32;
+    const int e = active_e != nullptr ? active_e[blockIdx.y] : (int) blockIdx.y;
+    const int lo = a.bounds[e] - a.row0, ne = a.bounds[e + 1] - a.bounds[e];
+    if (ne <= 0 || ne > NE) return;
+    load_tab_k<T, CT>(tab);
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, lane32 = threadIdx.x & 31;
+    const int half = lane32 >> 4, lane = lane32 & 15;
+    const int half_id = (warp << 1) | half;   // 0..15 across the 256-thread block
+    const int row = ((int) blockIdx.x * kWarps + warp) * 2 + half;
+    const bool live = row < N;
+    const size_t rb = row_bytes_t<T>(K);
+    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* w0 = blob + a.tr[GATE_UP ? kRole0<EPI> : 2] + (size_t) (live ? row : 0) * rb;
+    const uint8_t* w1 = blob + a.tr[1] + (size_t) (live ? row : 0) * rb;
+    const size_t q0 = (size_t) e * kLightRows;
+    float a0[NE], a1[NE], b0[NE], b1[NE];
+#pragma unroll
+    for (int i = 0; i < NE; ++i) a0[i] = a1[i] = b0[i] = b1[i] = 0.0f;
+    for (int kb0 = 0; kb0 < nsb; kb0 += 32) {
+        // Phase 0: sub-blocks [kb0, kb0 + 16) -> a0 / b0
+        if (kb0 > 0) __syncthreads();
+        {
+            const int kb = kb0 + lane;
+            if (kb < nsb) {
+                if (half_id < ne) {
+                    const int4* xp = (const int4*) (xq + (q0 + half_id) * K + (size_t) kb * 32);
+                    s_xa[half_id][lane] = xp[0];
+                    s_xb[half_id][lane] = xp[1];
+                    s_xd[half_id][lane] = xd[(q0 + half_id) * nsb + kb];
+                }
+            }
+            Sub s0, s1;
+            if (live && kb < nsb) {
+                decode<T, CT>(w0, kb, tab, s0);
+                if (TWO) decode<T, CT>(w1, kb, tab, s1);
+            }
+            __syncthreads();
+            if (live && kb < nsb) {
+#pragma unroll
+                for (int i = 0; i < NE; ++i)
+                    if (i < ne) {
+                        const int4 xa = s_xa[i][lane], xb = s_xb[i][lane];
+                        const float dx = s_xd[i][lane];
+                        a0[i] = fmaf(dx, sub_dot<T>(s0, xa, xb), a0[i]);
+                        if (TWO) b0[i] = fmaf(dx, sub_dot<T>(s1, xa, xb), b0[i]);
+                    }
+            }
+        }
+        // Phase 1: sub-blocks [kb0 + 16, kb0 + 32) -> a1 / b1
+        if (kb0 + 16 < nsb) {
+            __syncthreads();
+            const int kb = kb0 + 16 + lane;
+            if (kb < nsb) {
+                if (half_id < ne) {
+                    const int4* xp = (const int4*) (xq + (q0 + half_id) * K + (size_t) kb * 32);
+                    s_xa[half_id][lane] = xp[0];
+                    s_xb[half_id][lane] = xp[1];
+                    s_xd[half_id][lane] = xd[(q0 + half_id) * nsb + kb];
+                }
+            }
+            Sub s0, s1;
+            if (live && kb < nsb) {
+                decode<T, CT>(w0, kb, tab, s0);
+                if (TWO) decode<T, CT>(w1, kb, tab, s1);
+            }
+            __syncthreads();
+            if (live && kb < nsb) {
+#pragma unroll
+                for (int i = 0; i < NE; ++i)
+                    if (i < ne) {
+                        const int4 xa = s_xa[i][lane], xb = s_xb[i][lane];
+                        const float dx = s_xd[i][lane];
+                        a1[i] = fmaf(dx, sub_dot<T>(s0, xa, xb), a1[i]);
+                        if (TWO) b1[i] = fmaf(dx, sub_dot<T>(s1, xa, xb), b1[i]);
+                    }
+            }
+        }
+    }
+    if (live) {
+#pragma unroll
+        for (int i = 0; i < NE; ++i)
+            if (i < ne) {
+                const float v0 = lanes_sum<2>(a0[i] + a1[i]);
+                const float v1 = TWO ? lanes_sum<2>(b0[i] + b1[i]) : 0.0f;
                 if (lane == 0) {
                     const size_t lr = (size_t) (lo + i);
                     if constexpr (!GATE_UP) a.y[lr * a.ldo + row] = v0;
@@ -3545,9 +3702,18 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
 // the light sets' int8 rows, per device and stream (kLightMaxExp kLightRows rows of k): the default stream is one handle
 // on every device (and a destroyed stream's handle may come back on another)
 struct LightBuf {
+    static constexpr int kActRing = 16;
     int8_t* q = nullptr;
     float* d = nullptr;
+    int* act_d = nullptr;
+    int* act_h = nullptr;
+    int act_slot = 0;
     size_t cap = 0;
+};
+struct LightCompact {
+    const int* act_d = nullptr;
+    int n4 = 0, n8 = 0, n16 = 0;
+    bool on = false;
 };
 std::mutex g_lmu;
 std::map<std::pair<int, cudaStream_t>, LightBuf> g_light;
@@ -3560,8 +3726,17 @@ LightBuf* light_buf(cudaStream_t s, int k) {
     if (b.cap < need) {
         if (b.q != nullptr) cudaFree(b.q);
         if (b.d != nullptr) cudaFree(b.d);
+        if (b.act_d != nullptr) cudaFree(b.act_d);
+        if (b.act_h != nullptr) cudaFreeHost(b.act_h);
         b = LightBuf{};
-        if (cudaMalloc(&b.q, need) != cudaSuccess || cudaMalloc(&b.d, need / 32 * sizeof(float)) != cudaSuccess) {
+        const size_t act_bytes = (size_t) LightBuf::kActRing * (size_t) kLightMaxExp * sizeof(int);
+        if (cudaMalloc(&b.q, need) != cudaSuccess || cudaMalloc(&b.d, need / 32 * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&b.act_d, act_bytes) != cudaSuccess || cudaMallocHost(&b.act_h, act_bytes) != cudaSuccess) {
+            if (b.q != nullptr) cudaFree(b.q);
+            if (b.d != nullptr) cudaFree(b.d);
+            if (b.act_d != nullptr) cudaFree(b.act_d);
+            if (b.act_h != nullptr) cudaFreeHost(b.act_h);
+            b = LightBuf{};
             std::fprintf(stderr, "ds4 iq: the light sets' scratch (%zu MB) failed\n", need >> 20);
             return nullptr;
         }
@@ -3591,20 +3766,72 @@ int light_max_rows(int max_rows = 0) {   // DS4_IQ_LIGHT_MAX=0|4|8|16 (default 1
     return max_rows >= 32 ? 4 : kLightRows;
 }
 template <int T, bool GU, int EPI = 0>
-void launch_light(const SetArgs& a, const LightBuf& b, cudaStream_t s) {
+void launch_light(const SetArgs& a, const LightBuf& b, const LightCompact& lc, cudaStream_t s) {
+    const int K = GU ? a.n_embd : a.n_ff;
+    const int N = GU ? a.n_ff : a.n_embd;
+    const unsigned gx = (unsigned) ((N + kWarps - 1) / kWarps);
+    const unsigned gx16 = (unsigned) ((N + kWarps * 2 - 1) / (kWarps * 2));
+    static const bool sh_on = [] {
+        const char* e = std::getenv("DS4_LIGHT_SH");
+        if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
+#if defined(MAYA_USE_HIP)
+        return true;
+#else
+        return false;
+#endif
+    }();
+    static const bool lpr16_env = [] {
+        const char* e = std::getenv("DS4_LIGHT_LPR16");
+        if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
+#if defined(MAYA_USE_HIP)
+        return true;
+#else
+        return false;
+#endif
+    }();
+    const bool use_lpr16 = lpr16_env && ((K / 32) & 31) == 16;
+    if (lc.on) {
+        if (lc.n4 > 0) {
+            if (use_lpr16)
+                pdl_launch(light_lpr16_kernel<T, 4, GU, EPI>, dim3(gx16, (unsigned) lc.n4), kThreads, 0, s, a, b.q, b.d, lc.act_d);
+            else if (sh_on)
+                pdl_launch(light_kernel<T, 4, GU, EPI, false, true>, dim3(gx, (unsigned) lc.n4), kThreads, 0, s, a, b.q, b.d, lc.act_d);
+            else
+                pdl_launch(light_kernel<T, 4, GU, EPI, false, false>, dim3(gx, (unsigned) lc.n4), kThreads, 0, s, a, b.q, b.d, lc.act_d);
+        }
+        if (lc.n8 > 0) {
+            const int* p8 = lc.act_d + lc.n4;
+            if (use_lpr16)
+                pdl_launch(light_lpr16_kernel<T, 8, GU, EPI>, dim3(gx16, (unsigned) lc.n8), kThreads, 0, s, a, b.q, b.d, p8);
+            else if (sh_on)
+                pdl_launch(light_kernel<T, 8, GU, EPI, false, true>, dim3(gx, (unsigned) lc.n8), kThreads, 0, s, a, b.q, b.d, p8);
+            else
+                pdl_launch(light_kernel<T, 8, GU, EPI, false, false>, dim3(gx, (unsigned) lc.n8), kThreads, 0, s, a, b.q, b.d, p8);
+        }
+        if (lc.n16 > 0) {
+            const int* p16 = lc.act_d + lc.n4 + lc.n8;
+            if (use_lpr16)
+                pdl_launch(light_lpr16_kernel<T, kLightRows, GU, EPI>, dim3(gx16, (unsigned) lc.n16), kThreads, 0, s, a, b.q, b.d, p16);
+            else if (sh_on)
+                pdl_launch(light_kernel<T, kLightRows, GU, EPI, false, true>, dim3(gx, (unsigned) lc.n16), kThreads, 0, s, a, b.q, b.d, p16);
+            else
+                pdl_launch(light_kernel<T, kLightRows, GU, EPI, false, false>, dim3(gx, (unsigned) lc.n16), kThreads, 0, s, a, b.q, b.d, p16);
+        }
+        return;
+    }
     const int cap = std::min(a.max_rows, light_max_rows(a.max_rows));
-    const dim3 grid((unsigned) (((GU ? a.n_ff : a.n_embd) + kWarps - 1) / kWarps), (unsigned) a.n_exp);
+    const dim3 grid(gx, (unsigned) a.n_exp);
 #if DS4_IQ_PERSIST_BUILD
     if constexpr (kPersist<T, EPI>)
         if (cap <= 4 && persist_on()) {   // (experts of a few rows: the codebook a block is then the cost)
             constexpr auto K = light_kernel<T, 4, GU, EPI, true>;
-            pdl_launch(K, persist_blocks<K>((long long) grid.x * grid.y), kThreads, 0, s, a, b.q, b.d);
+            pdl_launch(K, persist_blocks<K>((long long) grid.x * grid.y), kThreads, 0, s, a, b.q, b.d, nullptr);
             return;
         }
 #endif
-    if (cap <= 4) pdl_launch(light_kernel<T, 4, GU, EPI>, grid, kThreads, 0, s, a, b.q, b.d);
-    else if (cap <= 8) pdl_launch(light_kernel<T, 8, GU, EPI>, grid, kThreads, 0, s, a, b.q, b.d);
-    else pdl_launch(light_kernel<T, kLightRows, GU, EPI>, grid, kThreads, 0, s, a, b.q, b.d);
+    if (cap <= 4) pdl_launch(light_kernel<T, 4, GU, EPI>, grid, kThreads, 0, s, a, b.q, b.d, nullptr);
+    else if (cap <= 8) pdl_launch(light_kernel<T, 8, GU, EPI>, grid, kThreads, 0, s, a, b.q, b.d, nullptr);
+    else pdl_launch(light_kernel<T, kLightRows, GU, EPI>, grid, kThreads, 0, s, a, b.q, b.d, nullptr);
 }
 // a set's gate and up of different types (SetArgs::tu): two passes, the gate's sums in graw between them
 bool split_gu(const SetArgs& a) { return a.tu != 0 && a.tu != a.tg; }
@@ -3620,66 +3847,85 @@ bool light_set(const SetArgs& a, bool gu, cudaStream_t s) {
     if (b == nullptr) return false;
     const int lmax = light_max_rows(a.max_rows);
     if (lmax <= 0) return false;
-#if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
-    static const bool skip_empty = [] {
-        if (const char* e = std::getenv("DS4_LIGHT_SKIP"); e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
+    LightCompact lc;
+    static const bool compact_on = [] {
+        const char* e = std::getenv("DS4_LIGHT_COMPACT");
+        if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
         return true;
     }();
-    if (skip_empty) {
-        if (const int* const hb = mmq_host_bounds_ptr(); hb != nullptr && a.n_exp > 0) {
-            bool any = false;
+    if (compact_on) {
+        if (const int* const hb = mmq_host_bounds_ptr(); hb != nullptr && a.n_exp > 0 && a.n_exp <= kLightMaxExp) {
+            int e4[kLightMaxExp], e8[kLightMaxExp], e16[kLightMaxExp];
+            int n4 = 0, n8 = 0, n16 = 0;
             for (int e = 0; e < a.n_exp; ++e) {
                 const int ne = hb[e + 1] - hb[e];
-                if (ne > 0 && ne <= lmax) {
-                    any = true;
-                    break;
-                }
+                if (ne <= 0 || ne > lmax) continue;
+                if (ne <= 4) e4[n4++] = e;
+                else if (ne <= 8) e8[n8++] = e;
+                else e16[n16++] = e;
             }
-            if (!any) return true;
+            const int n_act = n4 + n8 + n16;
+            if (n_act == 0) return true;
+            const int slot = b->act_slot;
+            b->act_slot = (slot + 1) % LightBuf::kActRing;
+            int* dst_h = b->act_h + (size_t) slot * kLightMaxExp;
+            int* dst_d = b->act_d + (size_t) slot * kLightMaxExp;
+            if (n4 > 0) std::memcpy(dst_h, e4, sizeof(int) * (size_t) n4);
+            if (n8 > 0) std::memcpy(dst_h + n4, e8, sizeof(int) * (size_t) n8);
+            if (n16 > 0) std::memcpy(dst_h + n4 + n8, e16, sizeof(int) * (size_t) n16);
+            if (cudaMemcpyAsync(dst_d, dst_h, sizeof(int) * (size_t) n_act, cudaMemcpyHostToDevice, s) == cudaSuccess) {
+                lc.act_d = dst_d;
+                lc.n4 = n4;
+                lc.n8 = n8;
+                lc.n16 = n16;
+                lc.on = true;
+            } else {
+                (void) cudaGetLastError();
+            }
         }
     }
-#endif
-    const dim3 gq((unsigned) ((K / 32 + kWarps - 1) / kWarps), (unsigned) (a.n_exp * kLightRows));
+    const unsigned q_y = (unsigned) ((lc.on ? (lc.n4 + lc.n8 + lc.n16) : a.n_exp) * kLightRows);
+    const dim3 gq((unsigned) ((K / 32 + kWarps - 1) / kWarps), q_y);
     pdl_launch(light_q8_kernel, gq, kThreads, 0, s, gu ? a.xf : nullptr, gu ? nullptr : a.xh, a.idx, a.ldx, K, a.bounds,
-               a.row0, lmax, b->q, b->d);
+               a.row0, lmax, b->q, b->d, lc.on ? lc.act_d : nullptr);
     if (gu && a.act != kActSwiglu) {   // (MiniMax's: one pass, or the gate's then the up's on the same int8 rows)
         if (!split_gu(a)) {
-#define LO_(T) launch_light<T, true, 1>(a, *b, s)
+#define LO_(T) launch_light<T, true, 1>(a, *b, lc, s)
             DS4_IQ_SWITCH(a.tg, LO_)
 #undef LO_
             return true;
         }
-#define LO2_(T) launch_light<T, true, 2>(a, *b, s)
+#define LO2_(T) launch_light<T, true, 2>(a, *b, lc, s)
         DS4_IQ_SWITCH(a.tg, LO2_)
 #undef LO2_
-#define LO3_(T) launch_light<T, true, 3>(a, *b, s)
+#define LO3_(T) launch_light<T, true, 3>(a, *b, lc, s)
         DS4_IQ_SWITCH(a.tu, LO3_)
 #undef LO3_
         return true;
     }
     if (gu && split_gu(a)) {   // (the clamped SwiGLU, gate and up of different types: maya-ling's - as MiniMax's two)
-#define LS2_(T) launch_light<T, true, 2>(a, *b, s)
+#define LS2_(T) launch_light<T, true, 2>(a, *b, lc, s)
         DS4_IQ_SWITCH_EXP(a.tg, LS2_)
 #undef LS2_
-#define LS3_(T) launch_light<T, true, 3>(a, *b, s)
+#define LS3_(T) launch_light<T, true, 3>(a, *b, lc, s)
         DS4_IQ_SWITCH_EXP(a.tu, LS3_)
 #undef LS3_
         return true;
     }
     if (gu) {
         if (a.tg == kMXFP4) {
-            launch_light<kMXFP4, true>(a, *b, s);
+            launch_light<kMXFP4, true>(a, *b, lc, s);
             return true;
         }
-#define LG_(T) launch_light<T, true>(a, *b, s)
+#define LG_(T) launch_light<T, true>(a, *b, lc, s)
         DS4_IQ_SWITCH_EXP(a.tg, LG_)
 #undef LG_
     } else {
         if (a.td == kMXFP4) {
-            launch_light<kMXFP4, false>(a, *b, s);
+            launch_light<kMXFP4, false>(a, *b, lc, s);
             return true;
         }
-#define LD_(T) launch_light<T, false>(a, *b, s)
+#define LD_(T) launch_light<T, false>(a, *b, lc, s)
         DS4_IQ_SWITCH_EXP(a.td, LD_)
 #undef LD_
     }

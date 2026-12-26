@@ -2328,7 +2328,6 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
                         lg_ptr = lg_batch.data();
                     }
                     std::string berr;
-                    m.sync_all();
                     const bool ok = m.forward_batch(bslots, B, lg_ptr, berr);
                     for (int b = 0; b < B; ++b) {
                         const ReadySlot& rc = grp[off + (size_t) b];

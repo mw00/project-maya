@@ -742,6 +742,7 @@ void top1(const float* row, int n, float* out, cudaStream_t s);
 void top1_part(const float* row, int n, float* out, cudaStream_t s);
 /// rows of n values, ld apart: each row's largest value's index (of equals the lowest, as a walk from the first) plus
 /// i0 at out[2 r] (as bits) and the value at out[2 r + 1] - the index -1 where the row has a NaN or nothing above -inf
+void row_top_reserve();
 void row_top(const float* x, int rows, int n, size_t ld, int i0, float* out, cudaStream_t s);
 /// Per-row draft token ids passed by value to row_sample_part (-1 for rows without a draft)
 struct DraftIds {
