@@ -749,13 +749,13 @@ class Settings(unittest.TestCase):
         for bad in (0, 9, "two"):
             with self.assertRaisesRegex(ValueError, "Answers at once"):
                 M.apply(cfg, {"parallel": bad})
-        # (--parallel N refuses what the engine refuses with it: --tp above 1, --gpu-fetch, --snap-every,
-        #  --kv-spill, HY4_FETCH, HY4_KV_GROW)
+        # (--parallel N supports --tp > 1, and refuses --gpu-fetch, --snap-every, --kv-spill, HY4_FETCH, HY4_KV_GROW)
+        tp_par = M.apply({**cfg, "args": cfg["args"] + ["--tp", "2"]}, {"parallel": 2})
+        self.assertEqual((M.flag(tp_par["args"], "--tp"), M.flag(tp_par["args"], "--parallel")), ("2", "2"))
         for badcfg, why in (
                 ({**cfg, "args": cfg["args"] + ["--gpu-fetch", "gpu"]}, "--gpu-fetch"),
                 ({**cfg, "args": cfg["args"] + ["--snap-every", "512"]}, "--snap-every"),
                 ({**cfg, "args": cfg["args"] + ["--kv-spill", "on"]}, "--kv-spill"),
-                ({**cfg, "args": cfg["args"] + ["--tp", "2"]}, "--tp above 1"),
                 ({**cfg, "env": {"HY4_FETCH": "gpu"}}, "HY4_FETCH"),
                 ({**cfg, "env": {"HY4_KV_GROW": "1"}}, "HY4_KV_GROW")):
             with self.assertRaises(ValueError, msg=why) as e:

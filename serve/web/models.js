@@ -820,7 +820,7 @@ function hy4Fields(m, d, s, ch, images, gpus) {
           onChange=${(v) => setDraft({draft: v})}/><//>`,
       images,
       html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
-        hint="Up to 8 conversations at once in one engine: each keeps its own context's caches (in VRAM; with KV streaming on, the streamed layers in RAM as for one conversation) and its own answers' state, and each answer is decoded a step at a time in turn. The engine plans for all of them at every start, so a larger N leaves the routed experts less VRAM. Not with --gpu-fetch, --tp above 1, --snap-every, --kv-spill or HY4_KV_GROW."
+        hint="Up to 8 conversations at once in one engine (including tensor parallel): each keeps its own context's caches (in VRAM; with KV streaming on, the streamed layers in RAM as for one conversation) and its own answers' state, and active conversations decode together in batched steps. The engine plans for all of them at every start, so a larger N leaves the routed experts less VRAM. Not with --gpu-fetch, --snap-every, --kv-spill or HY4_KV_GROW."
         warn=${d.parallel > 1 && d.context * d.parallel > 1048576 ? `${d.parallel} conversations of ${ctxfmt(d.context)} each: a smaller context leaves the experts more VRAM.` : null}>
         <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${8} on=${(v) => setDraft({parallel: v})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,

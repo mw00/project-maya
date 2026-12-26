@@ -7446,16 +7446,16 @@ bool attn_tc_on(int fmt, int T = 0) {
     (void) T;
     return false;
 #else
-    // Default on for multi-token windows (T >= 4, e.g. DFly2.1 / multi-token verify) when H % 16 == 0 on Volta+;
-    // HY4_ATTN_TC=1 forces on for all T, HY4_ATTN_TC=0 forces off.
+    // Default on for multi-token windows (T >= 4) on sm_80+, and all T >= 1 on Volta/Turing (major == 7) where TC
+    // outperforms attn2_kernel even at T=1; HY4_ATTN_TC=1 forces on for all T, HY4_ATTN_TC=0 forces off.
     static const int mode = [] {
         const char* e = std::getenv("HY4_ATTN_TC");
         if (!e || !e[0]) return 2;
         return std::atoi(e) != 0 ? 1 : 0;
     }();
-    static std::atomic<int> known[64][2];   // 0: not asked yet, 1: no, 2: yes (slot 0: F16/Q8, 1: 4-bit)
+    static std::atomic<int> known[64][2];   // 0: not asked yet, 1: no, 2: yes (sm_80+), 3: yes (sm_7x)
     int dev = 0;
-    if (mode == 0 || (mode == 2 && T < 4) || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (mode == 0 || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
     const int slot = fmt >= 2 ? 1 : 0;
     int v = known[dev][slot].load(std::memory_order_relaxed);
     if (v == 0) {
@@ -7490,10 +7490,12 @@ bool attn_tc_on(int fmt, int T = 0) {
                                    cudaFuncSetAttribute(attn_tc_kernel<3>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                         (int) kTcSmem) == cudaSuccess);
         if (!ok) (void) cudaGetLastError();
-        v = ok ? 2 : 1;
+        v = ok ? (major == 7 ? 3 : 2) : 1;
         known[dev][slot].store(v, std::memory_order_relaxed);
     }
-    return v == 2;
+    if (v < 2) return false;
+    if (mode == 2 && T < 4 && v != 3) return false;
+    return true;
 #endif
 }
 // 4-bit attention/dequant fast paths (warp-register dequant + Q/O H256 basis shift). Opt-in.

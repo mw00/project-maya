@@ -2068,6 +2068,52 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
     };
     std::vector<RunSlot> S((size_t) N);
     for (auto& s : S) s.init_lg(m);
+    const bool batch_on = !(std::getenv("HY4_BATCH_DECODE") && std::atoi(std::getenv("HY4_BATCH_DECODE")) == 0);
+    std::vector<float> lg_batch;
+    bool lg_batch_pin = false;
+    auto ensure_lg_batch = [&](int B) {
+        const size_t need_el = (size_t) B * (size_t) m.vocab();
+        if (lg_batch.size() < need_el) {
+            if (lg_batch_pin) { hy4::Model::unpin(lg_batch.data()); lg_batch_pin = false; }
+            lg_batch.assign(need_el, 0.0f);
+            lg_batch_pin = hy4::Model::pin(lg_batch.data(), lg_batch.size() * sizeof(float));
+        }
+    };
+    auto finish_slot_tail = [&](RunSlot& s, const std::string& fail) {
+        ConvState& cs = s.cs;
+        if (cs.tail_done) return;
+        cs.ended = true;
+        cs.tail_done = true;
+        const bool failed = !fail.empty();
+        m.set_images({});
+        if (failed) {
+            emit_ERR(fail.c_str());
+            std::fprintf(stderr, "hy4: %s\n", fail.c_str());
+            cs.finish = "cancel";
+            cs.state.clear();
+            cs.held.clear();
+        }
+        const double ms = now() * 1e3 - cs.t1;
+        const long long d_ex = (long long) m.stats().experts - cs.ex0;
+        const long long d_cpu = (long long) m.stats().cpu_experts - cs.cpu0;
+        const double d_eg = m.stats().engram_ms - cs.eg0;
+        std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f cpu=%.3f",
+                    ms > 0 ? 1000.0 * (double) cs.produced / ms : 0.0,
+                    cs.produced > 0 ? ms / (double) cs.produced : 0.0,
+                    d_ex > 0 ? 1.0 - (double) d_cpu / (double) d_ex : 1.0,
+                    cs.produced > 0 ? (double) d_cpu / (double) cs.produced : 0.0);
+        if (cs.d_off > 0) std::printf(" drafts=%.3f draft_acc=%lld draft_off=%lld",
+                                      (double) cs.d_acc / (double) cs.d_off, cs.d_acc, cs.d_off);
+        std::printf(" engram_ms=%.3f\n", cs.produced > 0 ? d_eg / (double) cs.produced : 0.0);
+        const double t2 = now() * 1e3;
+        emit_DONE(cs.produced, cs.r.ids.size(), cs.t1 - cs.t0, t2 - cs.t1, cs.finish, cs.d_acc, cs.d_off, cs.from,
+                  std::max(0LL, d_ex - d_cpu), std::max(0LL, d_ex));
+        std::fflush(stdout);
+        m.answered(std::max<int64_t>(0, (int64_t) cs.r.ids.size() + cs.produced - 1));
+        std::string perr;
+        if (!m.save_profile(perr)) std::fprintf(stderr, "hy4: the expert profile: %s\n", perr.c_str());
+        m.idle();
+    };
     Slots slots(m);   // (N>1) prefix KEEP off: never start()ed, so slots.on == false (no cross-slot put/take)
     std::deque<Pending> waiting;
     Lines& in = *new Lines;
@@ -2150,39 +2196,193 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
         }
         // round over busy slots
         bool any = false;
+        // Pass 1: prefill any admitted slots that have not begun decoding yet (and honor early STOP).
         for (size_t i = 0; i < S.size(); ++i) {
             RunSlot& s = S[i];
-            if (!s.busy) continue;
+            if (!s.busy || s.begun) continue;
             any = true;
             m.sync_all();
             m.seq_bind((int) i);
             t_rid = s.rid;
             s.cs.err.clear();
             bool done = false;
-            if (!s.begun && in.asked_stop(s.rid)) {
-                // (PR2) a STOP that arrived while this request waited: do not read any of its prompt
+            if (in.asked_stop(s.rid)) {
                 s.cs.finish = "cancel";
                 s.cs.ended = true;
                 emit_done_cancel(s.cs.r.ids.size(), 0.0, 0);
                 std::fflush(stdout);
                 done = true;
             }
-            if (!done && !s.begun) {
-                // prefill path: prefix KEEP is off for N>1, so slots.on is false (no put/take).
-                if (!prefill_step(s.cs, m, slots, in, s.lg, s.cs.err, abl_default)) done = true;   // PF_EARLY: ERR/DONE already printed
+            if (!done) {
+                if (!prefill_step(s.cs, m, slots, in, s.lg, s.cs.err, abl_default)) done = true;
                 else {
                     begin_decode(s.cs, m, s.lg, counter, n_draft, floor0, n_more, sure, need, la);
                     s.begun = true;
                 }
             }
-            if (!done) {
-                // decode step: exactly one draft/verify round; momentum stays in cs across re-entry.
-                const DecodeRound dr = decode_round(s.cs, m, in, s.lg, s.cs.err, counter, eos,
-                                                    n_draft, floor0, n_more, sure, need, la, 1);
-                if (dr != DR_MORE) done = true;   // DR_END/DR_ERR: tail (DONE/STAT/answered) already ran
-            }
             if (done) {
-                m.sync_all();     // drain this slot's streams before it can be rebound to another request
+                m.sync_all();
+                s.busy = false;
+                in.forget(s.rid);
+            }
+        }
+        // Pass 2: collect active decoding slots; batch compatible plain-decode slots (no draft/lookup window)
+        // in one Model::forward_batch call sharing dense/attention/expert weight reads and TP all-reduces.
+        struct ReadySlot {
+            int idx = 0;
+            int nl = 0;
+            int64_t pos = 0;
+            bool ablated = false;
+        };
+        std::vector<ReadySlot> batch_cand;
+        std::vector<int> single_cand;
+        int n_busy_begun = 0;
+        for (size_t i = 0; i < S.size(); ++i)
+            if (S[i].busy && S[i].begun) ++n_busy_begun;
+        if (n_busy_begun > 0) any = true;
+        if (batch_on && n_busy_begun >= 2) {
+            for (size_t i = 0; i < S.size(); ++i) {
+                RunSlot& s = S[i];
+                if (!s.busy || !s.begun) continue;
+                ConvState& cs = s.cs;
+                t_rid = s.rid;
+                cs.err.clear();
+                if (in.asked_stop(s.rid)) {
+                    m.sync_all();
+                    m.seq_bind((int) i);
+                    cs.finish = "cancel";
+                    finish_slot_tail(s, "");
+                    m.sync_all();
+                    s.busy = false;
+                    in.forget(s.rid);
+                    continue;
+                }
+                if (cs.in_think && (cs.produced >= cs.r.think_budget || in.wrap.load()) && cs.tok != cs.r.think_end)
+                    cs.tok = cs.r.think_end;
+                // Check whether this slot wants a draft/lookup verify window; if so, let decode_round handle it.
+                const int64_t pos = (int64_t) cs.state.size();
+                long long room = std::min<long long>(cs.r.max_new - (cs.produced + 1), m.max_ctx() - pos - 2);
+                if (cs.in_think && cs.tok != cs.r.think_end)
+                    room = std::min<long long>(room, cs.r.think_budget - (cs.produced + 1));
+                if (cs.in_think && in.wrap.load()) room = 0;
+                if (cs.spec && room > 0) {
+                    single_cand.push_back((int) i);
+                    continue;
+                }
+                // Emit current token now (same order/semantics as decode_round).
+                emit_T(cs.tok);
+                ++cs.produced;
+                cs.lk.add(cs.tok);
+                if (cs.in_think && cs.tok == cs.r.think_end) cs.in_think = false;
+                if (cs.produced % 8 == 0) {
+                    const double ms = now() * 1e3 - cs.t1;
+                    const long long d_ex = (long long) m.stats().experts - cs.ex0;
+                    const long long d_cpu = (long long) m.stats().cpu_experts - cs.cpu0;
+                    const double d_eg = m.stats().engram_ms - cs.eg0;
+                    std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f cpu=%.3f engram_ms=%.3f\n",
+                                ms > 0 ? 1000.0 * (double) cs.produced / ms : 0.0,
+                                cs.produced > 0 ? ms / (double) cs.produced : 0.0,
+                                d_ex > 0 ? 1.0 - (double) d_cpu / (double) d_ex : 1.0,
+                                cs.produced > 0 ? (double) d_cpu / (double) cs.produced : 0.0,
+                                cs.produced > 0 ? d_eg / (double) cs.produced : 0.0);
+                }
+                std::fflush(stdout);
+                const bool is_eos = std::find(eos.begin(), eos.end(), cs.tok) != eos.end();
+                const bool more = !is_eos && cs.produced < cs.r.max_new && (int64_t) cs.state.size() + 2 < m.max_ctx();
+                if (!more) {
+                    if (is_eos) cs.finish = "stop";
+                    m.sync_all();
+                    m.seq_bind((int) i);
+                    finish_slot_tail(s, "");
+                    m.sync_all();
+                    s.busy = false;
+                    in.forget(s.rid);
+                    continue;
+                }
+                long long room2 = std::min<long long>(cs.r.max_new - cs.produced, m.max_ctx() - pos - 2);
+                if (cs.in_think) room2 = std::min<long long>(room2, cs.r.think_budget - cs.produced);
+                if (cs.in_think && in.wrap.load()) room2 = 0;
+                const int nl = cs.lk.propose(room2);
+                batch_cand.push_back({(int) i, nl, pos, m.ablate_loaded() && cs.ablated});
+            }
+            // Group batch_cand by ablated flag so per-slot --ablate stays 100% isolated.
+            for (int abl_v = 0; abl_v < 2; ++abl_v) {
+                std::vector<ReadySlot> grp;
+                for (const auto& rc : batch_cand)
+                    if ((rc.ablated ? 1 : 0) == abl_v) grp.push_back(rc);
+                if (grp.empty()) continue;
+                const int V = m.vocab();
+                for (size_t off = 0; off < grp.size(); ) {
+                    const int B = (int) std::min<size_t>(grp.size() - off, 16);
+                    hy4::Model::BatchSlot bslots[16];
+                    bool all_greedy = m.has_row_top();
+                    for (int b = 0; b < B; ++b) {
+                        const ReadySlot& rc = grp[off + (size_t) b];
+                        ConvState& cs = S[(size_t) rc.idx].cs;
+                        bslots[b] = {rc.idx, cs.tok, rc.pos};
+                        if (!greedy_top(cs.r)) all_greedy = false;
+                    }
+                    float* lg_ptr = nullptr;
+                    if (!all_greedy) {
+                        ensure_lg_batch(B);
+                        lg_ptr = lg_batch.data();
+                    }
+                    std::string berr;
+                    m.sync_all();
+                    const bool ok = m.forward_batch(bslots, B, lg_ptr, berr);
+                    for (int b = 0; b < B; ++b) {
+                        const ReadySlot& rc = grp[off + (size_t) b];
+                        RunSlot& s = S[(size_t) rc.idx];
+                        ConvState& cs = s.cs;
+                        t_rid = s.rid;
+                        if (!ok) {
+                            m.sync_all();
+                            m.seq_bind(rc.idx);
+                            finish_slot_tail(s, berr);
+                            m.sync_all();
+                            s.busy = false;
+                            in.forget(s.rid);
+                            continue;
+                        }
+                        cs.extra.seen(0, 0, n_draft);
+                        cs.state.push_back(cs.tok);
+                        if (all_greedy) {
+                            const int t = m.row_top(b);
+                            cs.tok = t >= 0 ? t : 0;
+                        } else {
+                            const float* row = lg_ptr + (size_t) b * (size_t) V;
+                            if (greedy_top(cs.r)) {
+                                const int t = m.row_top(b);
+                                cs.tok = t >= 0 ? t : (int) (std::max_element(row, row + V) - row);
+                            } else if (plain_sampling(cs.r)) {
+                                cs.wts.of(row, V, cs.r.temperature, m.row_top(b));
+                                cs.tok = cs.wts.draw(std::uniform_real_distribution<double>(0.0, 1.0)(cs.rng));
+                            } else {
+                                cs.tok = mm3::sample::draw(row_dist(row, V, cs.r, cs.state, m.row_top(b)), cs.rng);
+                            }
+                        }
+                        cs.lk.judge(rc.nl, nullptr, 0, cs.tok);
+                    }
+                    off += (size_t) B;
+                }
+            }
+        } else {
+            for (size_t i = 0; i < S.size(); ++i)
+                if (S[i].busy && S[i].begun) single_cand.push_back((int) i);
+        }
+        // Any remaining single or drafting slot runs the standard 1-round decode_round path.
+        for (int idx : single_cand) {
+            RunSlot& s = S[(size_t) idx];
+            if (!s.busy) continue;
+            m.sync_all();
+            m.seq_bind(idx);
+            if (m.ablate_loaded()) m.set_ablate(s.cs.ablated);
+            t_rid = s.rid;
+            s.cs.err.clear();
+            const DecodeRound dr = decode_round(s.cs, m, in, s.lg, s.cs.err, counter, eos,
+                                                n_draft, floor0, n_more, sure, need, la, 1);
+            if (dr != DR_MORE) {
+                m.sync_all();
                 s.busy = false;
                 in.forget(s.rid);
             }
@@ -2197,6 +2397,7 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
         }
     }
     t_rid = -1;
+    if (lg_batch_pin) hy4::Model::unpin(lg_batch.data());
     for (auto& s : S) if (s.lg_pin) hy4::Model::unpin(s.lg.data());
     return 0;
 }

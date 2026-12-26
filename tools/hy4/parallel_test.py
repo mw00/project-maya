@@ -293,8 +293,8 @@ def main() -> int:
     finally:
         eng.quit()
 
-    # 4. what --parallel N>1 refuses at the start
-    for extra, why in ((["--tp", "2"], "tensor parallel"), (["--kv-spill", "on"], "--kv-spill"),
+    # 4. what --parallel N>1 refuses at the start (--tp > 1 is now supported!)
+    for extra, why in ((["--kv-spill", "on"], "--kv-spill"),
                        (["--snap-every", "512"], "--snap-every"), (["--gpu-fetch", "lane"], "--gpu-fetch")):
         r = subprocess.run([a.exe] + engine_args(a, extra), env=env, capture_output=True, text=True, timeout=120)
         said = r.stdout + r.stderr
