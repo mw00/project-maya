@@ -18,7 +18,7 @@
 #include "hy4_tp_pstream.hpp"
 #include "hy4_tp_hot.hpp"
 #include "hy4_load_threads.hpp"
-
+#include "hy4_ix_p2p_guard.hpp"
 #if defined(MAYA_HY4_RDNA_FUSED)
 #include "maya/prefill/moe_fused_rdna4.hpp"
 #endif
@@ -4977,7 +4977,7 @@ struct Model::Impl {
                                     }
                                 }
                                 if (all_p2p) {
-                                    const size_t ix_b = (size_t) ((Tc + 1) / 2) * (size_t) ixw_ld * sizeof(uint16_t);
+                                    const size_t ix_b = (size_t) hy4::ix_p2p_half_rows(Tc) * (size_t) ixw_ld * sizeof(uint16_t);
                                     bool ix_ok = true;
                                     for (int j = 0; j < tp && ix_ok; ++j) {
                                         Gpu& gpi = G[(size_t) mem[(size_t) j]];
@@ -9319,7 +9319,7 @@ struct Model::Impl {
             static const bool ix_p2p_env = std::getenv("HY4_IX_P2P") && std::atoi(std::getenv("HY4_IX_P2P")) != 0;
             const int nsb = (T + kSub - 1) / kSub;
             const bool p2p_ix =
-                ix_p2p_env && gp.ix_p2p[gp.half] != nullptr && nsb >= 2 * tp && (nsb % (2 * tp)) == 0 && (T % kSub) == 0;
+                hy4::ix_p2p_exchange_ok(ix_p2p_env, gp.ix_p2p[gp.half] != nullptr, T, Tc, tp, kSub);
             if (p2p_ix) {
                 const int csb = nsb / (2 * tp);
                 const int slabs[2] = {tpm * csb, (2 * tp - 1 - tpm) * csb};
