@@ -981,6 +981,21 @@ def loop_guard_setting(cfg: dict | None, env=None) -> bool:
     return str(v).strip().lower() not in off if isinstance(v, str) else v is not False and v != 0
 
 
+# An engine error's text that means the engine's own state is broken: a sticky CUDA fault (every later launch fails -
+# the context is dead from there on) or its sequence slots leaked ("GPU backend: 2 sequences exist already" - the
+# fault's request was never freed).  The engine is not to be trusted with another request: with the global setting
+# "reload on crash" on, the next request starts a fresh engine instead (Service.crash_check / ensure_engine).
+CRASH_ERRORS = ("illegal memory access", "device-side assert", "unspecified launch failure", "device uninitialized",
+                "cuda context is broken", "sequences exist already")
+
+
+def engine_crashed(why) -> bool:
+    """Whether an engine's error message says the engine's state is broken (see CRASH_ERRORS)."""
+    low = str(why).lower()
+    return any(p in low for p in CRASH_ERRORS)
+
+
+
 def idle_unload_setting(cfg: dict | None, cli: float | None = None, env=None) -> float:
     """Seconds without a request before the engine unloads (--idle-unload, "idle_unload_s" in the run config, or the
     MAYA_IDLE_UNLOAD_S fallback so the setting survives dashboard model switches; 0 = never)."""
@@ -3845,6 +3860,7 @@ class Service:
         self.keep_alive_s = None                          # a request's keep_alive (None: idle_unload_s; -1: never)
         self.puller = None                               # serve/model_pull.py: the one model download (the Models page, /api/pull)
         self.unloaded = False                            # the engine was ended by the idle unload (not by a crash)
+        self.crash_reload = False                        # a crash error broke the engine's state: a fresh one next request
         self._engine_start = threading.Lock()            # ensure_engine: one start, also with --parallel's requests
         self.updater = Updater(MAYA_VERSION)             # About > Updates: a newer release, and updating to it
         # The ids that end an answer server-side.  A string that is not a special token in this vocabulary
@@ -4147,16 +4163,41 @@ class Service:
             with self._engine_start:
                 use(alone)
 
+    def reload_on_crash(self) -> bool:
+        """The global setting (Settings > Engine recovery; global-settings.json beside the configs; the environment's
+        MAYA_RELOAD_ON_CRASH, when set, wins): after an engine error that leaves its state broken, start a fresh engine
+        on the next request."""
+        return bool(self.global_settings().get("reload_on_crash", True))
+
+    def crash_check(self, why) -> bool:
+        """An engine error was caught (the ERR line it sent, or an EngineFault that left it running): when its text
+        says the engine's state is broken (engine_crashed) and reload on crash is on, mark it so the next request
+        starts a fresh engine (ensure_engine).  True when it is marked."""
+        if not self.reload_on_crash() or not engine_crashed(why):
+            return False
+        if not self.crash_reload:
+            self.crash_reload = True
+            print("[maya] that error leaves the engine's state broken: the next request starts a fresh engine "
+                  "(reload on crash; Settings > Engine recovery turns it off)", flush=True)
+        return True
+
     def ensure_engine(self):
-        """The engine running (the caller holds the FIFO): started again after an idle unload, or after it died in an
-        earlier request (issue #27) instead of failing every request.  With --parallel several requests hold a place
-        each: the first one starts it, the others wait for that start."""
-        if not hasattr(self.engine, "alive") or self.engine.alive():
+        """The engine running (the caller holds the FIFO): started again after an idle unload, after it died in an
+        earlier request (issue #27), or after an error that broke its state (self.crash_reload, reload on crash: the
+        process is alive but its GPU state cannot be trusted) - instead of failing every request.  With --parallel
+        several requests hold a place each: the first one starts it, the others wait for that start."""
+        if not hasattr(self.engine, "alive"):
+            return
+        if self.engine.alive() and not self.crash_reload:
             return
         with self._engine_start:
-            if self.engine.alive():                      # (another request started it meanwhile)
+            if self.engine.alive() and not self.crash_reload:   # (another request started it meanwhile)
                 return
-            if self.unloaded:
+            crashed, self.crash_reload = self.crash_reload, False
+            if crashed:
+                print("[maya] the engine's state was broken after a crash error: starting a fresh engine "
+                      "(reload on crash, a minute or so) ...", flush=True)
+            elif self.unloaded:
                 print("[maya] loading the model again after an idle unload (a minute or so) ...", flush=True)
             else:
                 code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
@@ -4465,6 +4506,22 @@ class Service:
     def models_root(self) -> Path:
         """Where the configs are: beside this server's own (maya.py's folder)."""
         return Path(self.config_path).parent if self.config_path else ROOT
+
+    def global_settings(self) -> dict:
+        """Maya's own settings (Settings > Engine recovery): global-settings.json beside the configs, with the
+        environment's MAYA_RELOAD_ON_CRASH winning over the saved value when it is set."""
+        out = models.global_settings(self.models_root())
+        v = maya_names.lookup(os.environ, "MAYA_RELOAD_ON_CRASH")
+        if v is not None and str(v).strip():
+            out["reload_on_crash"] = str(v).strip().lower() not in ("0", "off", "false", "no", "none")
+        return out
+
+    def set_global_settings(self, patch: dict) -> dict:
+        """Settings > Engine recovery: saved into global-settings.json beside the configs; applies from the next
+        error on, nothing restarts.  A ValueError says what is wrong (nothing saved)."""
+        out = models.save_global_settings(self.models_root(), patch)
+        print("[maya] global settings: " + ", ".join(f"{k}={'on' if v else 'off'}" for k, v in out.items()), flush=True)
+        return self.global_settings()
 
     def models_info(self) -> dict:
         """The configs the setup wrote, the running one marked, each with its engine settings; whether a switch or a
@@ -6919,6 +6976,7 @@ class Service:
                         print(f"[maya] {e}. {note} The next request starts the engine again.", flush=True)
                     else:
                         print(f"[maya] {e}. The answer ends there as an error, not as its length.", flush=True)
+                        self.crash_check(e)
                     raise
                 except EngineDied as e:
                     finish = "error"
@@ -6949,6 +7007,7 @@ class Service:
                     else:
                         finish = "error"
                         print(f"[maya] the engine reported an error: {e}", flush=True)
+                        self.crash_check(e)
                         if getattr(e, "body", None):                    # (a malformed tool call: the whole of it, #613)
                             print(f"[maya] the malformed tool call, whole ({len(e.body)} characters): {e.body!r}", flush=True)
                         raise
@@ -8511,6 +8570,10 @@ def make_handler(svc: Service):
                 # the Turbo button (Settings > Chat defaults): on or off, and what it would change in the engine
                 if self._authorized():
                     self._json(200, svc.turbo_info())
+            elif path == "/api/settings/global":
+                # Maya's own settings (Settings > Engine recovery): reload_on_crash and the rest of global-settings.json
+                if self._authorized():
+                    self._json(200, svc.global_settings())
             elif path == "/api/models":
                 # the Models page: the configs the setup wrote, the running one, each one's engine settings
                 if self._authorized():
@@ -8662,6 +8725,19 @@ def make_handler(svc: Service):
                     return
                 if path == "/api/turbo":
                     self._turbo()
+                    return
+                if path == "/api/settings/global":
+                    # Maya's own settings (Settings > Engine recovery): saved beside the configs, nothing restarts
+                    body = self._body()
+                    if not self._own_page("Maya's settings can be changed"):
+                        return
+                    try:
+                        req = json.loads(body or b"{}")
+                        out = svc.set_global_settings(req)
+                    except (TypeError, ValueError, OSError) as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                        return
+                    self._json(200, out)
                     return
                 if path in ("/api/models/settings", "/api/models/switch", "/api/models/delete", "/api/models/leftovers"):
                     self._models(path.rsplit("/", 1)[1])
