@@ -236,7 +236,7 @@ def run_serve_geni_multi(engine: str, gguf: pathlib.Path, mmproj: pathlib.Path, 
             raise RuntimeError(f"engine exited before READY: {err}")
         if line.startswith("READY "):
             break
-    results: list[tuple[list[int], int, str]] = []
+    results: list[tuple[list[int], int, str, int]] = []
     for kind, prompt_ids, mmi1, flags in turns:
         ids_s = ",".join(str(x) for x in prompt_ids)
         if kind == "GENI":
@@ -248,6 +248,7 @@ def run_serve_geni_multi(engine: str, gguf: pathlib.Path, mmproj: pathlib.Path, 
         toks: list[int] = []
         reused = 0
         finish = ""
+        vis_reads = 0
         while True:
             line = p.stdout.readline()
             if not line:
@@ -255,6 +256,8 @@ def run_serve_geni_multi(engine: str, gguf: pathlib.Path, mmproj: pathlib.Path, 
                 raise RuntimeError(f"engine exited before DONE: {err}")
             if line.startswith("T "):
                 toks.append(int(line.split()[1]))
+            elif line.startswith("NOTE the vision tower reads a picture"):
+                vis_reads += 1
             elif line.startswith("ERR ") or line.startswith("REFUSED "):
                 raise RuntimeError(f"engine error: {line.strip()}")
             elif line.startswith("DONE "):
@@ -262,7 +265,7 @@ def run_serve_geni_multi(engine: str, gguf: pathlib.Path, mmproj: pathlib.Path, 
                 finish = f[5]
                 reused = int(f[8])
                 break
-        results.append((toks, reused, finish))
+        results.append((toks, reused, finish, vis_reads))
     p.stdin.write("QUIT\n")
     p.stdin.flush()
     p.wait(timeout=30)
@@ -473,7 +476,22 @@ def main() -> int:
             print(f"[{be}] picture prefix reuse PASS (reused: add2={warm_res[1][1]}, add3={warm_res[2][1]}, "
                   f"replace={warm_res[3][1]}, text={warm_res[5][1]})")
 
-            # 6. Issue #1915 Part A: STOP cancel during vision + MAYA_NC_VISION_CPU=1 fallback parity
+            # 6. Issue #2215: pictures wholly covered by reused KV skip vision encoding even with cache disabled
+            nocache_res = run_serve_geni_multi(a.engine, gguf, mmproj, be, [
+                ("GENI", p_base, m_p1, f"marks={pic1_at}"),
+                ("GENI", p_add2, m_p2, f"marks={pic1_at},{pic2_at}"),
+                ("GENI", p_add3, m_p3, f"marks={pic1_at},{pic2_at},{pic3_at}"),
+                ("GENI", p_add3 + [27], m_p3, f"marks={pic1_at},{pic2_at},{pic3_at}"),
+            ], extra_env={"MAYA_NC_VISION_CACHE_MIB": "0"})
+            assert nocache_res[0][3] == 1, (be, "turn 0 encodes pic1", nocache_res[0])
+            assert nocache_res[1][3] == 1, (be, "turn 1 skips reused pic1, encodes only pic2", nocache_res[1])
+            assert nocache_res[2][3] == 1, (be, "turn 2 skips reused pic1+pic2, encodes only pic3", nocache_res[2])
+            assert nocache_res[3][3] == 0, (be, "turn 3 skips all 3 reused pictures", nocache_res[3])
+            assert nocache_res[1][0] == cold_res[0][0], (be, "nocache turn 1 parity", nocache_res[1][0], cold_res[0][0])
+            assert nocache_res[2][0] == cold_res[1][0], (be, "nocache turn 2 parity", nocache_res[2][0], cold_res[1][0])
+            print(f"[{be}] reused-prefix picture encode skip PASS (reads={[r[3] for r in nocache_res]})")
+
+            # 7. Issue #1915 Part A: STOP cancel during vision + MAYA_NC_VISION_CPU=1 fallback parity
             test_stop_during_vision(a.engine, gguf, mmproj, be, p_base, m_p1)
             vcpu_res = run_serve_geni_multi(a.engine, gguf, mmproj, be,
                                             [("GENI", p_add2, m_p2, "cold=1")],

@@ -1571,15 +1571,19 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
     auto stage = [&](int kb, Tiles& Tl) {
         for (int m = 0; m < (TWO ? 2 : 1); ++m) {
             __half* dst = m == 0 ? &Tl.wg[tr][tq * 8] : &Tl.wu[tr][tq * 8];
+            union {
+                uint4 v;
+                __half h[8];
+            } u;
             if (c0 + tr < Nout) {
                 float w8[8];
                 deq8<T>(blob + a.tr[GATE_UP ? (TWO ? m : kRole0<EPI>) : 2] + (size_t) (c0 + tr) * rb, kb, tq, tab, w8);
 #pragma unroll
-                for (int j = 0; j < 8; ++j) dst[j] = __float2half_rn(w8[j]);
+                for (int j = 0; j < 8; ++j) u.h[j] = __float2half_rn(w8[j]);
             } else {
-#pragma unroll
-                for (int j = 0; j < 8; ++j) dst[j] = __float2half_rn(0.0f);
+                u.v = make_uint4(0u, 0u, 0u, 0u);
             }
+            *reinterpret_cast<uint4*>(dst) = u.v;
         }
 #pragma unroll
         for (int q = 0; q < RM; ++q) {
@@ -2466,7 +2470,7 @@ __global__ void __launch_bounds__(kThreads) mv_heads_reg_short_kernel(const MvJo
 // only add the idle lanes' +0.0f (the sums never hold -0.0f: an fmaf onto +0.0f and adds of such values can't make
 // one): every output the same bits.  Only Q6_K and Q8_0 (the types Hy4's heads take), n % RW == 0.
 template <int T>
-constexpr bool kMvRows = T == kQ6_K || T == kQ8_0;
+constexpr bool kMvRows = T == kQ6_K || T == kQ8_0 || T == kQ4_K;
 template <int T, int NC, int RW>
 __global__ void __launch_bounds__(kThreads) mv_heads_rows_kernel(const MvJob b0, size_t w_st, size_t xq_st,
                                                                  size_t xd_st, size_t y_st) {
@@ -3047,11 +3051,7 @@ static int tc_rows_mult() {   // (set_tc_kernel's RM for this device: DS4_IQ_TC_
 #endif
 }
 #if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
-#if !defined(MAYA_DS4_IQ_ONLY)
 const int* mmq_host_bounds_ptr();
-#else
-inline const int* mmq_host_bounds_ptr() { return nullptr; }
-#endif
 #include "ds4_rdna_pf.inc"
 #endif
 
@@ -3299,6 +3299,23 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
             else pdl_launch(set_tc_kernel<T, GU, EPI, 2>, g2, kThreads, 0, s, b);
             return;
         }
+        // Request max shared-memory carveout (96 KB on Volta sm_70) once so double-buffered 33 KB blocks fit 2/SM
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        static std::atomic<uint64_t> carved_mask{0};
+        {
+            int dev = 0;
+            if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+                const uint64_t bit = 1ull << (unsigned) dev;
+                if ((carved_mask.load(std::memory_order_relaxed) & bit) == 0u) {
+                    (void) cudaFuncSetAttribute(set_tc_kernel<T, GU, EPI, 1>,
+                                                cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                cudaSharedmemCarveoutMaxShared);
+                    (void) cudaGetLastError();
+                    carved_mask.fetch_or(bit, std::memory_order_relaxed);
+                }
+            }
+        }
+#endif
         pdl_launch(set_tc_kernel<T, GU, EPI>, grid, kThreads, 0, s, b);
         return;
     }
@@ -3399,8 +3416,7 @@ bool light_set(const SetArgs& a, bool gu, cudaStream_t s) {
 #if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
     static const bool skip_empty = [] {
         if (const char* e = std::getenv("DS4_LIGHT_SKIP"); e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
-        const char* pf = std::getenv("DS4_PROMPT_FAST");
-        return pf != nullptr && std::atoi(pf) != 0;
+        return true;
     }();
     if (skip_empty) {
         if (const int* const hb = mmq_host_bounds_ptr(); hb != nullptr && a.n_exp > 0) {
@@ -3732,14 +3748,40 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
             }
         }
     }
-    if constexpr (T == kQ6_K) {
-        static const bool lpr8_on = [] {
-            const char* v = std::getenv("MAYA_IQ_Q6_LPR8");
-#if defined(MAYA_USE_HIP)
-            if (v == nullptr || v[0] == '\0') return true;   // default on on HIP (MAYA_IQ_Q6_LPR8=0: off)
+    static auto sm70_dev = []() -> bool {
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
+        return false;
+#else
+        static std::atomic<signed char> known[64];
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        int v = known[dev].load(std::memory_order_relaxed);
+        if (v == 0) {
+            int maj = 0, mn = 0;
+            const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                            cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                            maj == 7 && mn == 0;
+            (void) cudaGetLastError();
+            v = ok ? 2 : 1;
+            known[dev].store((signed char) v, std::memory_order_relaxed);
+        }
+        return v == 2;
 #endif
-            return v != nullptr && std::atoi(v) != 0;
+    };
+    if constexpr (T == kQ6_K) {
+        static const int lpr8_env = [] {
+            const char* v = std::getenv("MAYA_IQ_Q6_LPR8");
+            if (v == nullptr || v[0] == '\0') return -1;
+            return std::atoi(v) != 0 ? 1 : 0;
         }();
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
+        const bool lpr8_on = lpr8_env < 0 ? true : (lpr8_env != 0);
+#else
+        const bool lpr8_on = lpr8_env < 0 ? sm70_dev() : (lpr8_env != 0);
+#endif
         if (lpr8_on && max_c <= 6 && max_n >= kWarps * 4) {
             bool ok = true;
             for (int i = 0; ok && i < nj; ++i) {
@@ -3758,13 +3800,16 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
         }
     }
     if constexpr (T == kQ8_0) {
-        static const bool q8_lpr16_on = [] {
+        static const int q8_lpr16_env = [] {
             const char* v = std::getenv("MAYA_IQ_Q8_LPR16");
-#if defined(MAYA_USE_HIP)
-            if (v == nullptr || v[0] == '\0') return true;   // default on on HIP (MAYA_IQ_Q8_LPR16=0: off)
-#endif
-            return v != nullptr && std::atoi(v) != 0;
+            if (v == nullptr || v[0] == '\0') return -1;
+            return std::atoi(v) != 0 ? 1 : 0;
         }();
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
+        const bool q8_lpr16_on = q8_lpr16_env < 0 ? true : (q8_lpr16_env != 0);
+#else
+        const bool q8_lpr16_on = q8_lpr16_env < 0 ? sm70_dev() : (q8_lpr16_env != 0);
+#endif
         if (q8_lpr16_on && wide && max_c <= 4 && max_n >= kWarps * 2) {
             bool ok = true;
             for (int i = 0; ok && i < nj; ++i) {
@@ -3810,7 +3855,7 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
                 hold_mode = 3;
             }
 #else
-            hold_mode = 1;
+            hold_mode = sm70_dev() ? 4 : 1;
 #endif
         }
         bool hold56 = hold_mode == 1;
@@ -4124,12 +4169,7 @@ bool persist_on() {
 }
 void set_persist(int on) { g_persist_set.store(on < 0 ? -1 : on != 0 ? 1 : 0, std::memory_order_relaxed); }
 
-#if defined(MAYA_USE_HIP) && !defined(MAYA_DS4_IQ_ONLY)
-// Prompt expert sets through the existing GLM MMQ path (HIP, opt-in).
-// The same q8_1/MMA path the GLM prompt uses (maya::prefill::mmq): the packed expert is read once, activations are
-// rounded to q8_1, and the products run on int8 tensor cores.  Opt-in (MAYA_DS4_EXPERT_MMQ=1), sets of at least 32 rows;
-// smaller sets, unsupported shapes/types and allocation failure keep the FP32 tiled kernel above.  MMQ launches a kernel a
-// matrix an expert, so an IQ1_S set's experts of few rows stay on the light kernels and the tiles (mmq_min_rows).
+#if defined(MAYA_USE_HIP)
 namespace {
 thread_local int mmq_rows = 0;
 thread_local const int* mmq_host_bounds = nullptr;
@@ -4146,6 +4186,14 @@ MmqRowsScope::~MmqRowsScope() {
     mmq_rows = previous_rows_;
     mmq_host_bounds = previous_bounds_;
 }
+#endif
+
+#if defined(MAYA_USE_HIP) && !defined(MAYA_DS4_IQ_ONLY)
+// Prompt expert sets through the existing GLM MMQ path (HIP, opt-in).
+// The same q8_1/MMA path the GLM prompt uses (maya::prefill::mmq): the packed expert is read once, activations are
+// rounded to q8_1, and the products run on int8 tensor cores.  Opt-in (MAYA_DS4_EXPERT_MMQ=1), sets of at least 32 rows;
+// smaller sets, unsupported shapes/types and allocation failure keep the FP32 tiled kernel above.  MMQ launches a kernel a
+// matrix an expert, so an IQ1_S set's experts of few rows stay on the light kernels and the tiles (mmq_min_rows).
 namespace {
 
 constexpr int kMmqCap = 32768;  // maximum compact rows in one prompt set
@@ -4653,7 +4701,7 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
     // the jobs by type, up to kMaxJobs a launch
     bool done[64] = {};
     if (n > 64) return false;
-#if defined(MAYA_USE_SYCL)
+#if defined(MAYA_USE_SYCL) && !defined(MAYA_DS4_IQ_ONLY)   // (maya-hy4 builds ds4_iq.cu with maya_hy4_sycl.h in front, where ds4::mv_q6k is not declared)
     if (mv_q6k_on()) {   // the one-column Q6_K jobs in the vector API, the rest as before
         bool taken[64] = {};
         maya::sycl_compat::ds4::mv_q6k(jobs, n, taken, s);

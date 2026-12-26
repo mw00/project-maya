@@ -258,4 +258,40 @@ inline bool trim_tp_member_slots(std::vector<TpTrimLayer>& layers, const std::ve
     return true;
 }
 
+// ---- DSpark auto-yield policy ------------------------------------------------------------------
+// Pure host policy (no CUDA): called by place_experts() after the main layers' mixed-precision placements and
+// before the DSpark blocks take room. If the main trunk's routed experts fit less than `threshold` of their
+// bytes in the group's tightest member's remaining room, keep DSpark's routed experts off VRAM (or only
+// `hot` per block) so the trunk gets the room. Explicit MAYA_DS4_DRAFT_VRAM always wins over the auto rule.
+struct DsparkAutoYieldInput {
+    bool enabled = false;       // MAYA_DS4_DSPARK_AUTO_YIELD (default false)
+    bool explicit_cap = false;  // MAYA_DS4_DRAFT_VRAM set: explicit per-block caps win
+    double main_budget = 0.0;   // min member room for the group's main experts, bytes (pre-DSpark)
+    double main_want = 0.0;     // sum of main routed expert bytes (ucount * n_exp)
+    double threshold = 0.60;    // auto-yield when fit is strictly below this
+};
+
+inline double dspark_main_fit(double main_budget, double main_want) {
+    return main_want > 0.0 ? main_budget / main_want : 0.0;
+}
+
+inline bool dspark_auto_yield(const DsparkAutoYieldInput& in) {
+    if (!in.enabled || in.explicit_cap) return false;
+    if (!(in.main_want > 0.0) || !(in.main_budget >= 0.0)) return false;
+    if (!(in.threshold > 0.0)) return false;
+    return in.main_budget < in.threshold * in.main_want;
+}
+
+// How many of one DSpark block's experts the auto-yield path may keep in VRAM: `hot` requested, capped by the
+// block's expert count and by the member's remaining room. hot <= 0 (default) keeps none (all on CPU/RAM).
+inline int dspark_auto_yield_keep(int hot, int n_exp, double member_room, double ucount) {
+    if (hot <= 0 || n_exp <= 0 || !(member_room > 0.0) || !(ucount > 0.0)) return 0;
+    const int cap = std::min(hot, n_exp);
+    // Clamp before the cast: with a tiny ucount the quotient can exceed INT_MAX or be infinite, and a
+    // floating value out of int's range converted to int is undefined behaviour.
+    const double raw = member_room / ucount;
+    const int room_slots = raw >= (double) cap ? cap : std::max(0, (int) raw);
+    return std::min(cap, room_slots);
+}
+
 }  // namespace maya::ds4

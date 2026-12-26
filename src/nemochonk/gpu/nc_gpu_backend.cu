@@ -160,10 +160,25 @@ static std::unordered_map<void *, size_t> g_nc_host_reg;   // mmap'd + registere
 static bool nc_host_alloc_legacy() {
     static const bool legacy = [] {
         const char * e = std::getenv("MAYA_NC_HOST_ALLOC");
-        return !(e != nullptr && std::string(e) == "fast");   // opt-in: MAYA_NC_HOST_ALLOC=fast
+        const std::string v = (e != nullptr) ? e : "";
+        return !(v == "fast" || v == "nostall");   // opt-in: MAYA_NC_HOST_ALLOC=fast (or nostall)
     }();
     return legacy;
 }
+
+#if defined(__linux__) && !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+// MAYA_NC_HOST_ALLOC=nostall: as "fast", but the buffers are not marked MADV_HUGEPAGE. With the kernel's usual THP
+// setting (defrag "madvise") a marked region makes every first touch that finds no free huge page compact and
+// reclaim memory on the spot before it falls back to small pages. Unmarked, a touch takes a huge page when one is
+// free (THP "always") and a small page at once when none is: the same zeroed, pinned memory.
+static bool nc_host_alloc_nostall() {
+    static const bool on = [] {
+        const char * e = std::getenv("MAYA_NC_HOST_ALLOC");
+        return e != nullptr && std::string(e) == "nostall";
+    }();
+    return on;
+}
+#endif
 
 // zeroed, pinned, device-mapped, portable host memory; touch_threads: first-touch threads (1 when the caller is
 // already running several of these at once)
@@ -172,7 +187,7 @@ static cudaError_t nc_host_alloc_zeroed(void ** out, size_t bytes, unsigned int 
     if (!nc_host_alloc_legacy() && bytes >= ((size_t) 16 << 20)) {
         void * p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p != MAP_FAILED) {
-            (void) madvise(p, bytes, MADV_HUGEPAGE);
+            if (!nc_host_alloc_nostall()) { (void) madvise(p, bytes, MADV_HUGEPAGE); }
             const size_t   huge  = (size_t) 2 << 20;
             const unsigned nt    = std::max(1u, touch_threads);
             const size_t   chunk = ((bytes + nt - 1) / nt + huge - 1) & ~(huge - 1);
@@ -4605,6 +4620,136 @@ __global__ __launch_bounds__(256) void gemm_bf16_mma_tile_kernel(const uint16_t 
 #else
     (void) W; (void) x; (void) x_stride; (void) y; (void) y_stride; (void) n_out; (void) n_in; (void) T;
 #endif
+}
+
+// MAYA_NC_BF16_TC_ROWS: gemm_bf16_mma_tile_kernel's arithmetic with R groups of 16 weight rows a block. A warp
+// splits its 64 input columns into the three BF16 parts once and uses them for every row group, where the 16-row
+// kernel splits them again in each block; that split is most of the kernel's work at 5 to 8 rows. Each output is
+// summed in the order of the 16-row kernel, so the result is bit-identical to it. An input width that is a multiple
+// of 16 but not of 64 (a tensor-parallel slice of the shared expert) runs its last columns in a partial chunk with
+// zeros in the missing ones. red: [8][16 * R][8] floats.
+template <int R>
+__device__ __forceinline__ void nc_bf16_mma_rows(const uint16_t * __restrict__ W, const float * __restrict__ x,
+                                                 int x_stride, int n_out, int n_in, int T, int row0,
+                                                 float * __restrict__ red) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int lane = (int) threadIdx.x & 31, wp = (int) threadIdx.x >> 5;
+    const int g = lane >> 2, c = lane & 3;
+    float hi[R][4], lo[R][4];
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) { hi[r][i] = 0.0f; lo[r][i] = 0.0f; }
+    }
+    const uint16_t * wc = W + (size_t) row0 * (size_t) n_in + 16 * c;
+    const int nch = (n_in + 63) >> 6;
+    for (int ch = wp; ch < nch; ch += 8) {
+        const int  k0 = ch * 64;
+        const bool in = (k0 + 16 * c < n_in);
+        uint32_t xh[8], xm[8], xl[8];
+        if (g < T && in) {
+            const float4 * xp = reinterpret_cast<const float4 *>(x + (size_t) g * (size_t) x_stride + k0 + 16 * c);
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float4 v = __ldg(xp + q);
+                nc_bf16x3_split(v.x, v.y, xh[2 * q], xm[2 * q], xl[2 * q]);
+                nc_bf16x3_split(v.z, v.w, xh[2 * q + 1], xm[2 * q + 1], xl[2 * q + 1]);
+            }
+        } else {
+            #pragma unroll
+            for (int q = 0; q < 8; ++q) { xh[q] = 0u; xm[q] = 0u; xl[q] = 0u; }
+        }
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int ra = row0 + 16 * r + g, rb = ra + 8;
+            uint4 A0 = make_uint4(0u, 0u, 0u, 0u), A1 = A0, B0 = A0, B1 = A0;
+            if (ra < n_out && in) {
+                const uint16_t * wa = wc + (size_t) (16 * r + g) * (size_t) n_in + k0;
+                A0 = nc_ld_stream_u4(reinterpret_cast<const uint4 *>(wa));
+                A1 = nc_ld_stream_u4(reinterpret_cast<const uint4 *>(wa + 8));
+            }
+            if (rb < n_out && in) {
+                const uint16_t * wb = wc + (size_t) (16 * r + g + 8) * (size_t) n_in + k0;
+                B0 = nc_ld_stream_u4(reinterpret_cast<const uint4 *>(wb));
+                B1 = nc_ld_stream_u4(reinterpret_cast<const uint4 *>(wb + 8));
+            }
+            const uint32_t ar[8] = {A0.x, A0.y, A0.z, A0.w, A1.x, A1.y, A1.z, A1.w};
+            const uint32_t br[8] = {B0.x, B0.y, B0.z, B0.w, B1.x, B1.y, B1.z, B1.w};
+            float ch_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float ch_lo[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int st = 0; st < 4; ++st) {
+                const uint32_t a0 = ar[2 * st], a1 = br[2 * st], a2 = ar[2 * st + 1], a3 = br[2 * st + 1];
+                nc_mma_bf16_16816(ch_hi, a0, a1, a2, a3, xh[2 * st], xh[2 * st + 1]);
+                nc_mma_bf16_16816(ch_lo, a0, a1, a2, a3, xm[2 * st], xm[2 * st + 1]);
+                nc_mma_bf16_16816(ch_lo, a0, a1, a2, a3, xl[2 * st], xl[2 * st + 1]);
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) { hi[r][i] += ch_hi[i]; lo[r][i] += ch_lo[i]; }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float * rr = red + ((size_t) wp * (size_t) (16 * R) + (size_t) (16 * r)) * 8u;
+        rr[(size_t) g * 8u + 2 * c]           = hi[r][0] + lo[r][0];
+        rr[(size_t) g * 8u + 2 * c + 1]       = hi[r][1] + lo[r][1];
+        rr[(size_t) (g + 8) * 8u + 2 * c]     = hi[r][2] + lo[r][2];
+        rr[(size_t) (g + 8) * 8u + 2 * c + 1] = hi[r][3] + lo[r][3];
+    }
+#else
+    (void) W; (void) x; (void) x_stride; (void) n_out; (void) n_in; (void) T; (void) row0; (void) red;
+#endif
+}
+
+template <int R, bool RELU2 = false>
+__global__ __launch_bounds__(256) void gemm_bf16_mma_rows_kernel(const uint16_t * __restrict__ W,
+                                                                 const float * __restrict__ x, int x_stride,
+                                                                 float * __restrict__ y, int y_stride,
+                                                                 int n_out, int n_in, int T) {
+    nc_pdl_wait();
+    nc_pdl_trigger();
+    __shared__ float red[8 * 16 * R * 8];
+    const int row0 = (int) blockIdx.x * (16 * R);
+    if (row0 >= n_out) { return; }
+    nc_bf16_mma_rows<R>(W, x, x_stride, n_out, n_in, T, row0, red);
+    __syncthreads();
+    for (int i = (int) threadIdx.x; i < 16 * R * 8; i += 256) {
+        const int r = i >> 3, col = i & 7;
+        if (row0 + r < n_out && col < T) {
+            float s = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) { s += red[((size_t) w * (size_t) (16 * R) + (size_t) r) * 8u + col]; }
+            if (RELU2) { const float tv = 16.0f * tanhf(s / 16.0f); const float rv = fmaxf(tv, 0.0f); s = rv * rv; }
+            y[(size_t) col * (size_t) y_stride + (row0 + r)] = s;
+        }
+    }
+}
+
+// the matrices of a Bf16Proj6 in one launch; a block holds 16 * R rows of one matrix, the grid is the sum of the
+// matrices' ceil(n_out / (16 * R))
+template <int R>
+__global__ __launch_bounds__(256) void gemm_bf16_fused6_mma_rows_kernel(Bf16Proj6 p, const float * __restrict__ x,
+                                                                        int x_stride, int n_in, int T) {
+    nc_pdl_wait();
+    nc_pdl_trigger();
+    __shared__ float red[8 * 16 * R * 8];
+    int m = 0, blk = (int) blockIdx.x;
+    while (m < p.n_mats && blk >= (p.n_out[m] + 16 * R - 1) / (16 * R)) { blk -= (p.n_out[m] + 16 * R - 1) / (16 * R); ++m; }
+    if (m >= p.n_mats) { return; }
+    const int row0 = blk * (16 * R), n_out = p.n_out[m];
+    nc_bf16_mma_rows<R>(p.W[m], x, x_stride, n_out, n_in, T, row0, red);
+    __syncthreads();
+    float *   ym = p.y[m];
+    const int ys = p.y_stride[m];
+    for (int i = (int) threadIdx.x; i < 16 * R * 8; i += 256) {
+        const int r = i >> 3, col = i & 7;
+        if (row0 + r < n_out && col < T) {
+            float s = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) { s += red[((size_t) w * (size_t) (16 * R) + (size_t) r) * 8u + col]; }
+            ym[(size_t) col * (size_t) ys + (row0 + r)] = s;
+        }
+    }
 }
 #endif
 
@@ -15352,6 +15497,239 @@ __global__ void moe_down_slot_mxfp4_dp4a_blk32_kernel(const uint8_t * __restrict
 }
 #endif
 
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+// ---- MAYA_NC_MOE_FAST: routed MXFP4 experts for steps of up to 8 rows ----
+// quant_x_q8_kernel with the bytes of a 32-value block in the order the MXFP4 code bytes hold their values: word w
+// of a block is x[2w], x[16 + 2w], x[2w + 1], x[17 + 2w] (a code byte j holds value j in its low nibble and value
+// 16 + j in its high one). The values are the same as quant_x_q8_kernel's.
+__device__ __forceinline__ void nc_quant_q8_il_warp(float v, int lane, int32_t * __restrict__ xq8, float * __restrict__ xd1) {
+    const float mx = nc_warp_max(fabsf(v));
+    const float d  = mx / 127.0f;
+    const float id = mx > 1e-30f ? (127.0f / mx) : 0.0f;
+    int qi = (int) rintf(v * id);
+    if (qi > 127) { qi = 127; }
+    if (qi < -127) { qi = -127; }
+    uint32_t u = ((uint32_t) (uint8_t) (int8_t) qi) << ((((lane & 1) << 1) | (lane >> 4)) * 8);
+    u |= __shfl_xor_sync(0xffffffffu, u, 1);
+    u |= __shfl_xor_sync(0xffffffffu, u, 16);
+    if ((lane & 17) == 0) { xq8[lane >> 1] = static_cast<int32_t>(u); }
+    if (lane == 0) { *xd1 = d; }
+}
+
+__global__ void quant_x_q8_il_kernel(const float * __restrict__ x, int x_stride, int32_t * __restrict__ xq,
+                                     float * __restrict__ xd, int n_in) {
+    nc_pdl_wait();
+    nc_pdl_trigger();
+    const int nb = n_in >> 5;
+    const int b  = (int) blockIdx.x * ((int) blockDim.x >> 5) + ((int) threadIdx.x >> 5);
+    const int t  = (int) blockIdx.y;
+    if (b >= nb) { return; }
+    const int lane = (int) (threadIdx.x & 31);
+    const float v  = x[(size_t) t * x_stride + (size_t) b * 32u + lane];
+    nc_quant_q8_il_warp(v, lane, xq + ((size_t) t * nb + b) * 8u, xd + (size_t) t * nb + b);
+}
+
+// PTX prmt in its generic form: byte i of the result is byte (c >> 4i) & 7 of b:a where bit 4i + 3 of c is clear,
+// and that byte's sign bit in all 8 bits where it is set (PTX ISA, "prmt"). __byte_perm documents and keeps only
+// the low 3 bits of a selector nibble.
+__device__ __forceinline__ uint32_t nc_prmt(uint32_t a, uint32_t b, uint32_t c) {
+    uint32_t d;
+    asm volatile("prmt.b32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+    return d;
+}
+
+// The 8 values of 4 code bytes as int8 (twice the E2M1 value, as nc_cuda_e2m1_4nibs_i8), split by sign: p holds the
+// magnitudes of the positive values, n those of the negative ones, in the order of the code's nibbles. One prmt for
+// 4 values: a code nibble's low 3 bits pick the magnitude from the table, and its top bit, the sign, makes prmt
+// write the picked byte's sign bit (0: the table's bytes are all below 128) in place of the byte.
+__device__ __forceinline__ void nc_mxfp4_split_4b(uint32_t c, uint32_t & p0, uint32_t & p1, uint32_t & n0, uint32_t & n1) {
+    const uint32_t cn = c ^ 0x88888888u;
+    p0 = nc_prmt(0x03020100u, 0x0c080604u, c);
+    p1 = nc_prmt(0x03020100u, 0x0c080604u, c >> 16);
+    n0 = nc_prmt(0x03020100u, 0x0c080604u, cn);
+    n1 = nc_prmt(0x03020100u, 0x0c080604u, cn >> 16);
+}
+
+// One kernel for the up (UP: clamped ReLU^2, output quantised in place for the down kernel) and the down product
+// of the routed experts of a step of up to 8 rows. Grid (ceil(n_out / (8 * RW)), k, T), 256 threads, dynamic shared
+// memory 8 * 32 * NU * 16 bytes with 32 * NU * 16 >= RW * (n_in / 32) * 17 + 15.
+//  - A block is one (row, slot) pair of the step. It first looks its expert up in the step's other pairs: if a
+//    lower pair has the same expert the block ends, otherwise it runs every pair of that expert. With no expert
+//    shared this is the per-row kernels' work; with shared experts (the rows of a draft window) each distinct
+//    expert is read once, without the grouping kernel's launch.
+//  - A warp runs RW weight rows, which are contiguous in memory: it issues the loads of all of them at once, in
+//    aligned 16-byte pieces, into shared memory, then goes over them once for every NC_MOE_SG_PP pairs.
+//  - A lane takes a whole 17-byte block (scale and 32 values) and the 32 activations of the pair.
+// x is in quant_x_q8_il_kernel's byte order: row r's block b at xq[r * xs + b * 8 ..] and xd[r * xs_d + b], r the
+// step row (UP) or the pair (down). UP: n_out is a multiple of 32 and 8 * RW == 32; the block quantises its 32
+// outputs of each pair as quant_x_q8_il_kernel would and writes them into the pair's n_out floats of `out`
+// (n_out / 32 * 8 words, then n_out / 32 scales), which is the down kernel's x with xs = xs_d = its n_in.
+// NC_MOE_SG_PP: the pairs of one expert a pass over its staged rows takes. 2 and 4 share a block's decode among the
+// rows of a shared expert but measured slower where few experts are shared (RTX 3090, 4 rows, none shared: 95 ->
+// 113 us a layer).
+#define NC_MOE_SG_PP 1
+template <bool UP, int RW, int NU>
+__global__ __launch_bounds__(256) void moe_mxfp4_sg_kernel(const uint8_t * __restrict__ W, uint64_t expert_stride,
+                                                           int n_in, int n_out, const int32_t * __restrict__ ids,
+                                                           const float * __restrict__ wts, int k, int T,
+                                                           const int32_t * __restrict__ xq, const float * __restrict__ xd,
+                                                           int xs, int xs_d, float * __restrict__ out) {
+    nc_pdl_wait();
+    nc_pdl_trigger();
+    extern __shared__ uint4 s_dyn[];
+    __shared__ float s_v[8][32];
+    const int warp = (int) threadIdx.x >> 5, lane = (int) threadIdx.x & 31;
+    const int slot = (int) blockIdx.y, t = (int) blockIdx.z;
+    static_assert(!UP || RW * 8 == 32, "the up kernel quantises 32 outputs a block");
+    const int n_pairs = T * k, me = t * k + slot;
+    const int32_t eid = ids[me];
+    // the pairs of this expert, as bit masks over the step's (at most 96) pairs
+    uint32_t pm[3];
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        const int j = c * 32 + lane;
+        pm[c] = __ballot_sync(0xffffffffu, j < n_pairs && ids[j] == eid);
+    }
+    {
+        const int first = pm[0] ? (__ffs((int) pm[0]) - 1) : pm[1] ? (31 + __ffs((int) pm[1])) : (63 + __ffs((int) pm[2]));
+        if (first != me) { return; }
+    }
+    const int row0  = ((int) blockIdx.x * 8 + warp) * RW;
+    const int nrows = min(RW, n_out - row0);
+    const int nb    = n_in >> 5;
+    const int nflat = nrows > 0 ? nrows * nb : 0;
+    uint4 *   sw    = s_dyn + (size_t) warp * (size_t) (32 * NU);
+    uint32_t  bo    = 0u;
+    if (nflat > 0) {
+        const uintptr_t ad = reinterpret_cast<uintptr_t>(W + (uint64_t) eid * expert_stride + (size_t) row0 * (size_t) nb * 17u);
+        const uint4 *   ap = reinterpret_cast<const uint4 *>(ad & ~uintptr_t(15u));
+        bo = (uint32_t) (ad & 15u);
+        const int nu = (int) ((bo + (uint32_t) nflat * 17u + 15u) >> 4);
+        uint4 v[NU];
+        #pragma unroll
+        for (int j = 0; j < NU; ++j) {
+            if (lane + 32 * j < nu) { v[j] = nc_ld_stream_u4(ap + lane + 32 * j); }
+        }
+        #pragma unroll
+        for (int j = 0; j < NU; ++j) {
+            if (lane + 32 * j < nu) { sw[lane + 32 * j] = v[j]; }
+        }
+    }
+    __syncwarp();
+    const uint32_t * sw32 = reinterpret_cast<const uint32_t *>(sw);
+    while ((pm[0] | pm[1] | pm[2]) != 0u) {
+        // up to 8 pairs a pass
+        int pr[8], M = 0;
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            pr[m] = 0;
+            const int c = pm[0] ? 0 : pm[1] ? 1 : 2;
+            if (pm[c] != 0u) {
+                pr[m] = c * 32 + __ffs((int) pm[c]) - 1;
+                pm[c] &= pm[c] - 1u;
+                M = m + 1;
+            }
+        }
+        // NC_MOE_SG_PP pairs a pass over the staged rows: the decode of a block is shared by them
+        #pragma unroll 1
+        for (int m0 = 0; m0 < M; m0 += NC_MOE_SG_PP) {
+            int             pair[NC_MOE_SG_PP];
+            const int32_t * xqm[NC_MOE_SG_PP];
+            const float *   xdm[NC_MOE_SG_PP];
+            float           acc[NC_MOE_SG_PP][RW];
+            #pragma unroll
+            for (int j = 0; j < NC_MOE_SG_PP; ++j) {
+                pair[j] = pr[0];
+                #pragma unroll
+                for (int q = 1; q < 8; ++q) { pair[j] = (m0 + j == q) ? pr[q] : pair[j]; }
+                const int xr = UP ? (pair[j] / k) : pair[j];
+                xqm[j] = xq + (size_t) xr * (size_t) xs;
+                xdm[j] = xd + (size_t) xr * (size_t) xs_d;
+                #pragma unroll
+                for (int r = 0; r < RW; ++r) { acc[j][r] = 0.0f; }
+            }
+            for (int f = lane; f < nflat; f += 32) {
+                int r = 0;
+                #pragma unroll
+                for (int q = 1; q < RW; ++q) { r += (f >= q * nb) ? 1 : 0; }
+                const int        bi = f - r * nb;
+                const uint32_t   o  = bo + (uint32_t) f * 17u;
+                const uint32_t * sp = sw32 + (o >> 2);
+                const uint32_t   sh = (o & 3u) << 3;
+                const uint32_t w0 = sp[0], w1 = sp[1], w2 = sp[2], w3 = sp[3], w4 = sp[4];
+                const float sc = nc_e8m0_half((uint8_t) (w0 >> sh));
+                uint32_t p[8], n[8];
+                nc_mxfp4_split_4b(__funnelshift_rc(w0, w1, sh + 8u), p[0], p[1], n[0], n[1]);
+                nc_mxfp4_split_4b(__funnelshift_rc(w1, w2, sh + 8u), p[2], p[3], n[2], n[3]);
+                nc_mxfp4_split_4b(__funnelshift_rc(w2, w3, sh + 8u), p[4], p[5], n[4], n[5]);
+                nc_mxfp4_split_4b(__funnelshift_rc(w3, w4, sh + 8u), p[6], p[7], n[6], n[7]);
+                #pragma unroll
+                for (int j = 0; j < NC_MOE_SG_PP; ++j) {
+                    if (m0 + j < M) {
+                        const int4 * xp = reinterpret_cast<const int4 *>(xqm[j] + (size_t) bi * 8u);
+                        const int4   xa = __ldg(xp), xb = __ldg(xp + 1);
+                        const float  xsc = __ldg(xdm[j] + bi);
+                        int dp = __dp4a((int) p[0], xa.x, 0);
+                        dp = __dp4a((int) p[1], xa.y, dp);
+                        dp = __dp4a((int) p[2], xa.z, dp);
+                        dp = __dp4a((int) p[3], xa.w, dp);
+                        dp = __dp4a((int) p[4], xb.x, dp);
+                        dp = __dp4a((int) p[5], xb.y, dp);
+                        dp = __dp4a((int) p[6], xb.z, dp);
+                        dp = __dp4a((int) p[7], xb.w, dp);
+                        int dn = __dp4a((int) n[0], xa.x, 0);
+                        dn = __dp4a((int) n[1], xa.y, dn);
+                        dn = __dp4a((int) n[2], xa.z, dn);
+                        dn = __dp4a((int) n[3], xa.w, dn);
+                        dn = __dp4a((int) n[4], xb.x, dn);
+                        dn = __dp4a((int) n[5], xb.y, dn);
+                        dn = __dp4a((int) n[6], xb.z, dn);
+                        dn = __dp4a((int) n[7], xb.w, dn);
+                        const float v = (sc * xsc) * (float) (dp - dn);
+                        #pragma unroll
+                        for (int q = 0; q < RW; ++q) { acc[j][q] += (r == q) ? v : 0.0f; }
+                    }
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < NC_MOE_SG_PP; ++j) {
+                if (m0 + j < M) {
+                    const float wt = UP ? 1.0f : wts[pair[j]];
+                    #pragma unroll
+                    for (int q = 0; q < RW; ++q) {
+                        if (q < nrows) {
+                            const float s = nc_warp_sum(acc[j][q]);
+                            if (lane == 0) {
+                                if (UP) {
+                                    const float tv = 16.0f * tanhf(s / 16.0f);
+                                    const float rv = fmaxf(tv, 0.0f);
+                                    s_v[m0 + j][warp * RW + q] = rv * rv;
+                                } else {
+                                    out[(size_t) pair[j] * (size_t) n_out + row0 + q] = wt * s;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (UP) {
+            __syncthreads();
+            if (warp < M) {
+                int pair = pr[0];
+                #pragma unroll
+                for (int j = 1; j < 8; ++j) { pair = (warp == j) ? pr[j] : pair; }
+                const int nbo = n_out >> 5;
+                float *   o   = out + (size_t) pair * (size_t) n_out;
+                nc_quant_q8_il_warp(s_v[warp][lane], lane, reinterpret_cast<int32_t *>(o) + (size_t) blockIdx.x * 8u,
+                                    o + (size_t) nbo * 8u + blockIdx.x);
+            }
+            __syncthreads();
+        }
+    }
+}
+#endif
+
 __global__ void moe_group_kernel(const int32_t * __restrict__ router_ids, int n_pairs, int n_exp,
                                  int32_t * __restrict__ uniq_eids, int32_t * __restrict__ exp_off,
                                  int32_t * __restrict__ sorted_pairs, int32_t * __restrict__ n_uniq_out,
@@ -18348,6 +18726,10 @@ __global__ void tp_ar_rs_kernel(TpArBuf ar, int mi, const uint32_t * __restrict_
 //   peers' local HBM2 and polls its own local HBM2 flags.
 // - Small payloads (n4 <= 4096, decode T <= 4): 1-stage direct push (cuts cross-GPU barriers in half: 160 -> 80/tok).
 // - Large payloads (n4 > 4096, prefill): 2-stage push-only reduce-scatter + all-gather across all GPU links symmetrically.
+// - Slots: the 1-stage form has no acknowledgement - a GPU ends its kernel once it holds its peers' rows, whether or not
+//   they have read its own. A late peer's rows stay whole because the next all-reduce uses the other slot (seq_off & 1)
+//   and cannot end before every peer has started it. So consecutive all-reduces of a pass must lie on offsets of
+//   different parity; offsets set aside between them come in even counts (nc::ar_bc_reserve).
 template <int MODE>
 __global__ void tp_ar_p2p_push_kernel(TpArBuf ar, int mi, const uint32_t * __restrict__ d_seq, uint32_t seq_off,
                                       float * __restrict__ x1, int n1_f4, float * __restrict__ x2, int n2_f4,
@@ -19149,7 +19531,9 @@ __global__ void tp_online_local_kernel(const float * __restrict__ part_max, cons
                                        const nc_sumexp_t * __restrict__ part_sum, int n_parts, int id_offset,
                                        volatile float * __restrict__ out_val, volatile int32_t * __restrict__ out_id,
                                        volatile nc_sumexp_t * __restrict__ out_sum, volatile uint32_t * __restrict__ flag,
-                                       const uint32_t * __restrict__ d_seq, uint32_t seq_off) {
+                                       const uint32_t * __restrict__ d_seq, uint32_t seq_off,
+                                       const int32_t * __restrict__ id_map = nullptr) {
+    // id_map (the draft head, MAYA_NC_MTP_DRAFT_VOCAB): the rows are a gathered list, row r is token id_map[r]
     if (threadIdx.x == 0u) {
         float       bv = -3.402823466e+38f;
         int32_t     bi = 0x7fffffff;
@@ -19179,13 +19563,24 @@ __global__ void tp_online_local_kernel(const float * __restrict__ part_max, cons
             }
         }
         out_val[0] = bv;
-        out_id[0]  = (bi == 0x7fffffff) ? 0x7fffffff : (bi + id_offset);
+        out_id[0]  = (bi == 0x7fffffff) ? 0x7fffffff : (id_map != nullptr ? id_map[bi] : (bi + id_offset));
         out_sum[0] = bs;
         if (flag && d_seq) {
             nc_sys_store_u32(flag, (*d_seq) + seq_off);
         }
     }
 }
+
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+// The draft head (MAYA_NC_MTP_DRAFT_VOCAB, tensor parallel): one row of this GPU's own shard of the head copied into
+// a row of its draft head, and that row's token id set. On the GPU's stream, so a draft step launched before it reads
+// the old row with the old token and one launched after it the new row with the new token: a real token either way.
+__global__ void nc_dhead_put_kernel(const uint16_t * __restrict__ src, uint16_t * __restrict__ dst, int n_in,
+                                    int32_t * __restrict__ id_slot, int32_t id) {
+    for (int i = (int) threadIdx.x; i < n_in; i += (int) blockDim.x) { dst[i] = src[i]; }
+    if (threadIdx.x == 0u) { *id_slot = id; }
+}
+#endif
 
 // Packs router_ids + router_wts + latent into one contiguous buffer for a single small D2H DMA (SYCL/fallback)
 // or direct coherent mapped-host write with trailing system-scope sequence flag (zero D2H DMA / zero event wait).
@@ -22092,13 +22487,17 @@ class cuda_backend final : public backend {
             const uint64_t idx0_save = idx0_try ? std::min<uint64_t>(sparse_kv_tot,
                                                    idx_per_seq * (uint64_t) n_seq_max_) : 0ull;
             std::vector<uint64_t> fixed_wo((size_t) N_dev, 0ull);
+            uint64_t dhead_b = 0;   // MAYA_NC_MTP_DRAFT_VOCAB: a GPU's draft head, part of its fixed demand (0: off)
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            dhead_b = dhead_plan(m, N_dev);
+#endif
             for (int d = 0; d < N_dev; ++d) {
                 const uint64_t ws_base = (d == 0) ? (128ull << 20) : (96ull << 20);
                 const uint64_t g0_x = (d == 0) ? (m.token_embd->nbytes + (32ull << 20) +
                                                   (mtp_ && m.mtp_token_embd && m.mtp_token_embd != m.token_embd
                                                        ? m.mtp_token_embd->nbytes : 0ull))
                                                : 0ull;
-                fixed_wo[(size_t) d] = tp_replicated_bytes + sparse_kv_tot - idx0_save + ws_base + g0_x;
+                fixed_wo[(size_t) d] = tp_replicated_bytes + sparse_kv_tot - idx0_save + ws_base + g0_x + dhead_b;
             }
             // the prompt workspace for the target batch is part of each GPU's fixed demand, so the pool, the
             // --kv-resident window and the weight split are all planned around it (before, the pool took everything
@@ -24023,6 +24422,9 @@ class cuda_backend final : public backend {
                     total_model_bytes += m.mtp_output->nbytes;
                     mtp_output_shared_ = false;
                 }
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+                dhead_build(m);   // MAYA_NC_MTP_DRAFT_VOCAB: the drafts' short head (the model's own stays whole)
+#endif
             }
         } else {
             layer_dev_.assign(n_layer_, 0);
@@ -28250,6 +28652,9 @@ class cuda_backend final : public backend {
         if (opt.verify_window && (in.n < 2 || in.n > kVerifyWindow)) {
             throw error("append: invalid verify_window size");
         }
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        if (in.tokens) { dhead_note(in.tokens, in.n); }   // MAYA_NC_MTP_DRAFT_VOCAB: the conversation's own tokens
+#endif
         ++pool_tick_;
         if (in.n > 0) { idx_ensure(st, len0 + in.n); }   // index pages for the new rows, before any change
         st.vw_active = false;
@@ -28874,6 +29279,12 @@ class cuda_backend final : public backend {
         }
         if (tp_) {
             int32_t best = -1;
+            // MAYA_NC_MTP_DRAFT_VOCAB: the summary is the draft head's rows' (the tokens the draw can give and
+            // their sum): the distribution the caller builds from it is the one it draws the draft from
+            bool dh_rows = false;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+            dh_rows = !dhead_.empty() && dh_nuc_;
+#endif
             if (first && !st.mtp_pend_toks.empty() && !st.mtp_pend_from_pos0 &&
                 (int) st.mtp_pend_toks.size() + 1 <= kVerifyWindow) {
                 const int k = (int) st.mtp_pend_toks.size();
@@ -28898,7 +29309,7 @@ class cuda_backend final : public backend {
                 st.mtp_pend_from_pos0 = false;
                 run_mtp_batch_tp(st, fused_toks.data(), k + 1, /*h_src_mode=*/0, /*want_h_out=*/true,
                                  /*want_logits=*/true, /*want_top=*/true, &best, &p_top,
-                                 /*embd=*/nullptr, /*want_full_logits=*/true);
+                                 /*embd=*/nullptr, /*want_full_logits=*/true, dh_rows);
             } else {
                 if (first) {
                     flush_mtp_tp(st);
@@ -28913,11 +29324,12 @@ class cuda_backend final : public backend {
                 }
                 run_mtp_batch_tp(st, &last, 1, /*h_src_mode=*/1, /*want_h_out=*/true,
                                  /*want_logits=*/true, /*want_top=*/true, &best, &p_top,
-                                 /*embd=*/nullptr, /*want_full_logits=*/true);
+                                 /*embd=*/nullptr, /*want_full_logits=*/true, dh_rows);
             }
             if (best < 0) { return false; }
             std::vector<top_nucleus> nucs;
-            if (!extract_nucleus_rows(1, 0, 1.0f, 0.0f, nucs, /*check_cover=*/false) || nucs.empty()) {
+            if (!extract_nucleus_rows(1, 0, 1.0f, 0.0f, nucs, /*check_cover=*/false, 0, 0, false, dh_rows) ||
+                nucs.empty()) {
                 return false;
             }
             out = nucs[0];
@@ -29203,6 +29615,210 @@ class cuda_backend final : public backend {
     std::vector<std::vector<LayerGpu>> layers_tp_;
     std::vector<LayerGpu> mtp_tp_;
     std::vector<DevMat> mtp_output_tp_;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    // The draft head (MAYA_NC_MTP_DRAFT_VOCAB with tensor parallelism). A draft step reads the whole head: every
+    // GPU its shard of n_vocab rows. Here every GPU also holds a gathered copy of the rows of a short list of
+    // likely tokens, its share of it, and the draft steps (the top token and its confidence; the compact summary
+    // a request with a sample draws from) read those rows instead. Only the drafts: the model's own head, which
+    // every written token comes from, is never this one.
+    //   the list     MAYA_NC_MTP_DRAFT_VOCAB entries of MAYA_NC_MTP_DRAFT_VOCAB_FILE (int32 token ids, the most
+    //                likely first; without a file the token ids in order), entry i on GPU i % tp_n_
+    //   the spare    MAYA_NC_MTP_DRAFT_VOCAB_DYN more rows a GPU (2048): the list's next entries at first, then, as
+    //                a ring, the tokens the conversations hold that the head lacks (dhead_note: prompts and written
+    //                tokens), each on the GPU whose shard of the whole head has its row (copied there on the GPU)
+    // Every row is always a real token and no token has two rows, so the confidence is the softmax over the tokens
+    // of the head: a little above the whole vocabulary's.
+    struct DraftHead {
+        DevMat               mat;             // rows x E_, BF16
+        int32_t *            map = nullptr;   // the row's token id (device)
+        std::vector<int32_t> hmap;            // the same on the host
+        int                  n_base = 0, n_dyn = 0, next = 0;
+    };
+    std::vector<DraftHead> dhead_;        // a GPU each; empty: off
+    std::vector<uint8_t>   dh_in_;        // token id: a row of some GPU's draft head holds it
+    int                    dh_k_ = 0;     // list entries (set by dhead_plan)
+    int                    dh_dyn_ = 0;   // spare rows a GPU
+    bool                   dh_nuc_ = false;   // a request with a sample draws from the draft head's summary too
+
+    static const gguf_tensor * dhead_src(const model & m) {
+        return (m.mtp_output && m.mtp_output != m.output) ? m.mtp_output : m.output;
+    }
+    static uint64_t dhead_rows(int k, int dyn, int n_dev, int di) {
+        return (uint64_t) (k / n_dev + (di < k % n_dev ? 1 : 0)) + (uint64_t) dyn;
+    }
+    // The plan: reads the settings, returns the bytes a GPU needs for its draft head (0: off).
+    uint64_t dhead_plan(const model & m, int n_dev) {
+        dh_k_   = 0;
+        dh_dyn_ = 0;
+        const char * e = std::getenv("MAYA_NC_MTP_DRAFT_VOCAB");
+        if (e == nullptr || !*e || !mtp_ || repeatable_ || n_dev < 2 || n_dev > kMaxTpDevs) { return 0; }
+        const int v = std::atoi(e);
+        if (v <= 0) { return 0; }
+        const gguf_tensor * ht = dhead_src(m);
+        const int64_t       V  = (int64_t) m.hp.n_vocab;
+        if (ht == nullptr || ht->type != T_BF16 || (int64_t) ht->ne[0] != (int64_t) E_ || (int64_t) ht->ne[1] != V ||
+            E_ > 4096 || (E_ & 7) != 0) {
+            std::fprintf(stderr, "nemochonk: MAYA_NC_MTP_DRAFT_VOCAB: the tensor-parallel draft head needs a BF16 "
+                                 "output head; the drafts read the whole head\n");
+            return 0;
+        }
+        int dyn = 2048;
+        if (const char * de = std::getenv("MAYA_NC_MTP_DRAFT_VOCAB_DYN"); de && *de) {
+            dyn = std::min(16384, std::max(0, std::atoi(de)));
+        }
+        const int k = std::max(1024, v) & ~7;
+        if ((int64_t) k + (int64_t) n_dev * dyn >= V) { return 0; }   // nothing shorter than the head itself
+        dh_k_   = k;
+        dh_dyn_ = dyn;
+        return dhead_rows(k, dyn, n_dev, 0) * ((uint64_t) E_ * 2u + sizeof(int32_t));
+    }
+    void dhead_free() {
+        for (size_t di = 0; di < dhead_.size(); ++di) {
+            cudaSetDevice(devs_[di].runtime);
+            if (dhead_[di].mat.d) { (void) cudaFree(dhead_[di].mat.d); }
+            if (dhead_[di].map) { (void) cudaFree(dhead_[di].map); }
+        }
+        dhead_.clear();
+        dh_in_.clear();
+    }
+    // The load: the list, then every GPU's rows from the model file's head (the bytes its shard was uploaded from).
+    void dhead_build(const model & m) {
+        if (dh_k_ <= 0 || !tp_ || tp_n_ < 2 || !mtp_) { return; }
+        const gguf_tensor * ht = dhead_src(m);
+        const int64_t       V  = (int64_t) m.hp.n_vocab;
+        const size_t        rb = (size_t) E_ * 2u;
+        for (int di = 0; di < tp_n_; ++di) {   // the spare rows are copied from the GPU's shard: as the file has it
+            const DevMat & om = mtp_output_shared_ ? devs_[(size_t) di].output_tp : mtp_output_tp_[(size_t) di];
+            if (om.type != T_BF16 || om.rb != rb || om.d == nullptr) { return; }
+        }
+        const size_t          need = (size_t) dh_k_ + (size_t) tp_n_ * (size_t) dh_dyn_;
+        std::vector<int32_t>  ids;
+        std::vector<uint8_t>  in((size_t) V, 0);
+        ids.reserve(need);
+        auto add = [&](int64_t t) {
+            if (t >= 0 && t < V && !in[(size_t) t] && ids.size() < need) {
+                in[(size_t) t] = 1;
+                ids.push_back((int32_t) t);
+            }
+        };
+        size_t       from_file = 0;
+        const char * path      = std::getenv("MAYA_NC_MTP_DRAFT_VOCAB_FILE");
+        if (path != nullptr && *path) {
+            std::FILE * f = std::fopen(path, "rb");
+            if (f == nullptr) {
+                std::fprintf(stderr, "nemochonk: MAYA_NC_MTP_DRAFT_VOCAB_FILE: cannot read %s; the drafts read the "
+                                     "whole head\n", path);
+                return;
+            }
+            int32_t buf[4096];
+            size_t  got = 0;
+            while (ids.size() < need && (got = std::fread(buf, sizeof(int32_t), 4096, f)) > 0) {
+                for (size_t i = 0; i < got; ++i) { add(buf[i]); }
+            }
+            std::fclose(f);
+            from_file = ids.size();
+        }
+        for (int64_t t = 0; t < V && ids.size() < need; ++t) { add(t); }   // then, or without a file: the ids in order
+        if (ids.size() < need) { return; }
+        std::vector<DraftHead> hs((size_t) tp_n_);
+        std::vector<uint8_t>   hb;
+        uint64_t               bytes = 0;
+        bool                   ok = true;
+        for (int di = 0; ok && di < tp_n_; ++di) {
+            DraftHead & h = hs[(size_t) di];
+            for (size_t i = (size_t) di; i < (size_t) dh_k_; i += (size_t) tp_n_) { h.hmap.push_back(ids[i]); }
+            h.n_base = (int) h.hmap.size();
+            h.n_dyn  = dh_dyn_;
+            for (int j = 0; j < dh_dyn_; ++j) {
+                h.hmap.push_back(ids[(size_t) dh_k_ + (size_t) di * (size_t) dh_dyn_ + (size_t) j]);
+            }
+            const size_t rows = h.hmap.size();
+            hb.resize(rows * rb);
+            for (size_t r = 0; r < rows; ++r) {
+                std::memcpy(hb.data() + r * rb, ht->data + (size_t) h.hmap[r] * rb, rb);
+            }
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            uint8_t * w = nullptr;
+            ok = cudaMalloc(&w, rows * rb) == cudaSuccess;
+            if (ok) {
+                h.mat.d = w;
+                ok = cudaMalloc(&h.map, rows * sizeof(int32_t)) == cudaSuccess &&
+                     cudaMemcpy(w, hb.data(), rows * rb, cudaMemcpyHostToDevice) == cudaSuccess &&
+                     cudaMemcpy(h.map, h.hmap.data(), rows * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess;
+            }
+            h.mat.type          = T_BF16;
+            h.mat.n_in          = (int64_t) E_;
+            h.mat.n_out         = (int64_t) rows;
+            h.mat.rb            = rb;
+            h.mat.expert_stride = rows * rb;
+            bytes += rows * (rb + sizeof(int32_t));
+        }
+        dhead_ = std::move(hs);
+        if (!ok) {
+            (void) cudaGetLastError();
+            dhead_free();
+            std::fprintf(stderr, "nemochonk: MAYA_NC_MTP_DRAFT_VOCAB: no VRAM for the draft head; the drafts read the "
+                                 "whole head\n");
+            return;
+        }
+        dh_in_  = std::move(in);
+        dh_nuc_ = env_flag("MAYA_NC_MTP_DRAFT_VOCAB_SAMPLED") != 0;
+        for (int di = 0; di < tp_n_; ++di) {   // freed with the weights
+            const uint64_t b = (uint64_t) dhead_[(size_t) di].hmap.size() * (rb + sizeof(int32_t));
+            devs_[(size_t) di].vram_drafter += b;
+            allocs_.emplace_back(di, dhead_[(size_t) di].mat.d);
+            allocs_.emplace_back(di, reinterpret_cast<uint8_t *>(dhead_[(size_t) di].map));
+        }
+        std::fprintf(stderr, "nemochonk: draft head on: %d of %lld tokens (%zu from %s) + %d spare rows a GPU for the "
+                             "conversations' own, %.1f MiB a GPU; drafts only, the model's head is whole "
+                             "(MAYA_NC_MTP_DRAFT_VOCAB)\n",
+                     dh_k_, (long long) V, std::min(from_file, (size_t) dh_k_),
+                     from_file > 0 ? "MAYA_NC_MTP_DRAFT_VOCAB_FILE" : "no file: token ids in order", dh_dyn_,
+                     (double) bytes / (double) tp_n_ / 1048576.0);
+    }
+    // The conversations' own tokens: those the draft head lacks take a spare row of the GPU whose shard has them,
+    // the newest of a call first and at most a ring's worth a GPU.
+    void dhead_note(const int32_t * toks, int64_t n) {
+        if (dhead_.empty() || dh_dyn_ <= 0 || toks == nullptr) { return; }
+        int put[kMaxTpDevs] = {};
+        for (int64_t i = n - 1; i >= 0; --i) {
+            const int32_t t = toks[i];
+            if (t < 0 || (size_t) t >= dh_in_.size() || dh_in_[(size_t) t]) { continue; }
+            int di = 0;
+            for (; di < tp_n_; ++di) {
+                const TpShard & sh = devs_[(size_t) di].sh;
+                if ((int64_t) t >= sh.v0 && (int64_t) t < sh.v0 + sh.v_n) { break; }
+            }
+            if (di >= tp_n_ || put[di] >= dh_dyn_) { continue; }
+            ++put[di];
+            DevCtx &       d   = devs_[(size_t) di];
+            DraftHead &    h   = dhead_[(size_t) di];
+            const DevMat & om  = mtp_output_shared_ ? d.output_tp : mtp_output_tp_[(size_t) di];
+            const size_t   row = (size_t) h.n_base + (size_t) h.next;
+            h.next = (h.next + 1) % h.n_dyn;
+            dh_in_[(size_t) h.hmap[row]] = 0;
+            h.hmap[row]                  = t;
+            dh_in_[(size_t) t]           = 1;
+            cudaSetDevice(d.runtime);
+            nc_dhead_put_kernel<<<1, 256, 0, d.stream>>>(
+                reinterpret_cast<const uint16_t *>(om.d + (size_t) ((int64_t) t - d.sh.v0) * (size_t) om.rb),
+                reinterpret_cast<uint16_t *>(h.mat.d + row * (size_t) h.mat.rb), (int) E_, h.map + row, t);
+            NCCK(cudaGetLastError());
+        }
+    }
+#endif
+    void dhead_note_steps(const std::vector<step_input> & in) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        if (dhead_.empty() || dh_dyn_ <= 0) { return; }
+        const int32_t V = (int32_t) info_.n_vocab;
+        for (const step_input & s : in) {
+            if (s.seq < 0 || s.logits_out == nullptr) { continue; }
+            if (s.token >= 0 && s.token < V) { dhead_note(&s.token, 1); }
+        }
+#else
+        (void) in;
+#endif
+    }
     LayerGpu mtp_layer_;
     bool mtp_ = false;
     bool tp_ = false;
@@ -29807,6 +30423,7 @@ class cuda_backend final : public backend {
         for (const step_input & s : in) {
             if (s.seq >= 0 && s.logits_out != nullptr) { v.push_back(&s); }
         }
+        dhead_note_steps(in);   // MAYA_NC_MTP_DRAFT_VOCAB: the conversations' own tokens
         bool ok = v.size() >= 2 && (int) v.size() <= kVerifyWindow && (int) v.size() < kBcRecvRows &&
                   (int64_t) v.size() <= (int64_t) batch_max_ && K_ == 128 && Vh_ <= 64;
         for (size_t i = 0; ok && i < v.size(); ++i) {
@@ -32466,6 +33083,24 @@ class cuda_backend final : public backend {
         NCCK(cudaGetLastError());
     }
 
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    // MAYA_NC_BF16_TC_ROWS=1: BF16 products of 5 to 8 rows that run on the plain kernels today (the fused
+    // projections of a DeltaProduct or attention layer and of the router with the latent projection, and a matrix
+    // whose width is not a multiple of 64) run on the tensor cores, with several 16-row groups a block.
+    static bool bf16_tc_rows() {
+        static const bool on = env_flag("MAYA_NC_BF16_TC_ROWS") == 1;
+        return on;
+    }
+    // row groups a block: the most of 4, 2, 1 that still leaves a block for every multiprocessor
+    static int bf16_tc_rows_r(const Workspace & ws, const int * n_out, int n_mats) {
+        for (int r = 4; r > 1; r >>= 1) {
+            int blocks = 0;
+            for (int m = 0; m < n_mats; ++m) { blocks += grid_for(n_out[m], 16 * r); }
+            if (blocks >= std::max(ws.n_sm, 64)) { return r; }
+        }
+        return 1;
+    }
+#endif
     void launch_gemm(Workspace & ws, const DevMat & w, const float * x, int x_stride, float * y, int y_stride,
                      int T, bool reuse_q = false, cudaStream_t st = 0, bool relu2 = false) {
         if (T <= 0 || w.n_out <= 0 || w.n_in <= 0) { return; }
@@ -32915,6 +33550,26 @@ class cuda_backend final : public backend {
                 }
 #endif
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+                else if (bf16_tc_on && bf16_tc_rows() && tf32_ok_ && b <= 8 && n_out >= 512 &&
+                         (b >= 5 || (b >= 3 && n_out >= 16384 && (n_in % 64) == 0)) &&
+                         (n_in % 16) == 0 && (x_stride & 3) == 0 &&
+                         ((n_in % 64) != 0 || bf16_tc_rows_r(ws, &n_out, 1) > 1)) {
+                    // MAYA_NC_BF16_TC_ROWS=1: a width that is not a multiple of 64 (the shared expert's slice),
+                    // and several row groups a block where the matrix is large enough. At 3 and 4 rows only a
+                    // matrix of 16384 rows or more (the output head and its tensor-parallel slices): it ran
+                    // gemm_bf16_mma_tile_kernel, whose blocks each split the input again; the same bits.
+                    const int r = bf16_tc_rows_r(ws, &n_out, 1);
+                    const int g = grid_for(n_out, 16 * r);
+                    if (relu2) {
+                        if (r == 4)      { pdl_launch(gemm_bf16_mma_rows_kernel<4, true>, g, 256, 0, st, wb, xb, x_stride, yb, y_stride, n_out, n_in, b); }
+                        else if (r == 2) { pdl_launch(gemm_bf16_mma_rows_kernel<2, true>, g, 256, 0, st, wb, xb, x_stride, yb, y_stride, n_out, n_in, b); }
+                        else             { pdl_launch(gemm_bf16_mma_rows_kernel<1, true>, g, 256, 0, st, wb, xb, x_stride, yb, y_stride, n_out, n_in, b); }
+                    } else {
+                        if (r == 4)      { pdl_launch(gemm_bf16_mma_rows_kernel<4, false>, g, 256, 0, st, wb, xb, x_stride, yb, y_stride, n_out, n_in, b); }
+                        else if (r == 2) { pdl_launch(gemm_bf16_mma_rows_kernel<2, false>, g, 256, 0, st, wb, xb, x_stride, yb, y_stride, n_out, n_in, b); }
+                        else             { pdl_launch(gemm_bf16_mma_rows_kernel<1, false>, g, 256, 0, st, wb, xb, x_stride, yb, y_stride, n_out, n_in, b); }
+                    }
+                }
                 else if (bf16_tc_on && tf32_ok_ && b >= 3 && b <= 8 && n_out >= 512 &&
                          (n_in % 64) == 0 && (x_stride & 3) == 0) {
                     const int tc_b = grid_for(n_out, 16);
@@ -33534,6 +34189,21 @@ class cuda_backend final : public backend {
                 return true;
             }
         }
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        if (bf16_tc_rows() && tf32_ok_ && T >= 5 && (n_in % 16) == 0 && (x_stride & 3) == 0) {
+            static const bool bf16_tc_on = (env_flag("MAYA_NC_BF16_TC") != 0);
+            if (bf16_tc_on) {
+                const int r = bf16_tc_rows_r(ws, p.n_out, p.n_mats);
+                int       g = 0;
+                for (int m = 0; m < p.n_mats; ++m) { g += grid_for(p.n_out[m], 16 * r); }
+                if (r == 4)      { pdl_launch(gemm_bf16_fused6_mma_rows_kernel<4>, g, 256, 0, st, p, x, x_stride, n_in, T); }
+                else if (r == 2) { pdl_launch(gemm_bf16_fused6_mma_rows_kernel<2>, g, 256, 0, st, p, x, x_stride, n_in, T); }
+                else             { pdl_launch(gemm_bf16_fused6_mma_rows_kernel<1>, g, 256, 0, st, p, x, x_stride, n_in, T); }
+                NCCK(cudaGetLastError());
+                return true;
+            }
+        }
+#endif
 #if defined(MAYA_USE_HIP)
         if (bf16_gemv_mode_ > 0 && !ws.integrated && T >= 2 && T <= 5 && n_in >= 2048) {
 #elif !defined(MAYA_USE_SYCL)
@@ -40241,6 +40911,11 @@ class cuda_backend final : public backend {
         DevCtx & d0 = devs_[0];
         const cudaStream_t st0 = mtp_stream0();
         cudaSetDevice(d0.runtime);
+        if (st0 != 0) {
+            // Drain legacy stream 0 before launching on non-blocking devs_[0].stream
+            // so prior stream-0 work writing st.prev_h / verify_hidden / st.mtp_kv finishes first.
+            NCCK(cudaStreamSynchronize(0));
+        }
         truncate_kv_st(st.mtp_kv, kv_n0, st.kv_mode, st0);
         if (st.mtp_pend_from_pos0) {
             if (k > 1) {
@@ -40255,6 +40930,12 @@ class cuda_backend final : public backend {
                                      cudaMemcpyDeviceToDevice, st0));
             }
             run_mtp_batch_pipe(st, st.mtp_pend_toks.data(), k, /*h_src_mode=*/0, false, false, false);
+        }
+        if (st0 != 0) {
+            // Drain non-blocking devs_[0].stream so subsequent legacy stream-0 callers
+            // (multimodal/prefill run_tokens_batch, seq_copy_rows, rp_take, seq_write)
+            // cannot race with MTP catch-up on shared workspace d0.ws.* or st.prev_h / st.mtp_kv.
+            NCCK(cudaStreamSynchronize(st0));
         }
         st.mtp_pend_toks.clear();
         st.mtp_pend_from_pos0 = false;
@@ -40642,6 +41323,19 @@ class cuda_backend final : public backend {
 
     void run_moe_routed_tp_dev(int di, LayerGpu & l, Workspace & w, int T, cudaStream_t st) {
         const int64_t fx_loc = devs_[(size_t) di].sh.fx_n;
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        // MAYA_NC_MOE_FAST=N: steps of N to 8 rows run the routed experts in moe_mxfp4_sg_kernel (each distinct
+        // expert of the step read once, its loads issued together, the weights decoded with one prmt for 4 values,
+        // the up product's output quantised in the kernel). The weights, the int8 activations and their scales are
+        // those of the kernels below.
+        static const int moe_fast_min = [] {
+            const char * e = std::getenv("MAYA_NC_MOE_FAST");
+            return e && *e ? std::atoi(e) : 0;
+        }();
+        // 16-byte pieces a warp's 4 weight rows take, a lane's share of them (the kernel's NU)
+        const int fast_nu_up = (int) ((4 * (L_ >> 5) * 17 + 30) >> 4), fast_nu_dn = (int) ((4 * (fx_loc >> 5) * 17 + 30) >> 4);
+        const int fast_nu    = (std::max(fast_nu_up, fast_nu_dn) + 31) >> 5;
+#endif
         bool fused_rl = false;
         if (T <= 8 && l.ffn_gate_inp.type == T_BF16 && l.ffn_latent_down.type == T_BF16) {
             Bf16Proj6 p{};
@@ -40859,6 +41553,32 @@ class cuda_backend final : public backend {
                                                         w.router_wts, exp_up_bf16, w.buf_a, st);
                 }
             }
+        } else
+#endif
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+        if (moe_fast_min > 0 && T >= moe_fast_min && T <= 8 && T * (int) k_ <= 96 && fast_nu <= 8 &&
+            l.ffn_up_exps.type == T_MXFP4 && l.ffn_down_exps.type == T_MXFP4 && tp_dim_ok) {
+            const int    nu_u = (fast_nu_up + 31) >> 5, nu_d = (fast_nu_dn + 31) >> 5;
+            const dim3   g_up((unsigned) (fx_loc >> 5), k_, (unsigned) T), g_dn((unsigned) (L_ >> 5), k_, (unsigned) T);
+            const int    nb_l = (int) (L_ >> 5), nb_f = (int) (fx_loc >> 5);
+            const int32_t * up_q = reinterpret_cast<const int32_t *>(w.exp_up);
+            const float *   up_d = w.exp_up + (size_t) nb_f * 8u;
+            pdl_launch(quant_x_q8_il_kernel, dim3((unsigned) nb_l, (unsigned) T, 1u), 32, 0, st,
+                       (const float *) w.latent, (int) L_, w.xq, w.xd, (int) L_);
+            NCCK(cudaGetLastError());
+#define NC_MOE_SG(UP_, NU_, grid_, W_, n_in_, n_out_, xq_, xd_, xs_, xsd_, out_) \
+            pdl_launch(moe_mxfp4_sg_kernel<UP_, 4, NU_>, grid_, 256, (size_t) (8 * 32 * NU_ * 16), st, \
+                       (const uint8_t *) (W_).d, (uint64_t) (W_).expert_stride, (int) (n_in_), (int) (n_out_), \
+                       (const int32_t *) w.router_ids, (const float *) w.router_wts, (int) k_, T, \
+                       (const int32_t *) (xq_), (const float *) (xd_), (int) (xs_), (int) (xsd_), (float *) (out_))
+            if (nu_u <= 4)      { NC_MOE_SG(true, 4, g_up, l.ffn_up_exps, L_, fx_loc, w.xq, w.xd, nb_l * 8, nb_l, w.exp_up); }
+            else if (nu_u <= 6) { NC_MOE_SG(true, 6, g_up, l.ffn_up_exps, L_, fx_loc, w.xq, w.xd, nb_l * 8, nb_l, w.exp_up); }
+            else                { NC_MOE_SG(true, 8, g_up, l.ffn_up_exps, L_, fx_loc, w.xq, w.xd, nb_l * 8, nb_l, w.exp_up); }
+            NCCK(cudaGetLastError());
+            if (nu_d <= 4)      { NC_MOE_SG(false, 4, g_dn, l.ffn_down_exps, fx_loc, L_, up_q, up_d, fx_loc, fx_loc, w.buf_a); }
+            else if (nu_d <= 6) { NC_MOE_SG(false, 6, g_dn, l.ffn_down_exps, fx_loc, L_, up_q, up_d, fx_loc, fx_loc, w.buf_a); }
+            else                { NC_MOE_SG(false, 8, g_dn, l.ffn_down_exps, fx_loc, L_, up_q, up_d, fx_loc, fx_loc, w.buf_a); }
+#undef NC_MOE_SG
         } else
 #endif
         if (T >= 3 && (!w.has_wmma || T <= 32 ||
@@ -41408,7 +42128,11 @@ class cuda_backend final : public backend {
 
     uint32_t run_mtp_batch_tp_impl(SeqGpu & st, const int32_t * tokens, const float * embd, int64_t pos0, int T,
                                    int h_src_mode, bool want_h_out, bool want_logits, bool want_top,
-                                   bool use_sel, bool use_d_pos0, bool want_full_logits = false) {
+                                   bool use_sel, bool use_d_pos0, bool want_full_logits = false,
+                                   bool dh_rows = false) {
+        // dh_rows (with want_full_logits): the logits kept are the draft head's rows, for the compact summary of a
+        // request with a sample (draft_nucleus); a top token alone (no want_full_logits) reads the draft head whenever
+        // there is one, in a captured graph as in a plain step
         uint32_t sync_off = 0;
         const bool use_dma_ar = want_tp_dma_ar(T, use_d_pos0);
         if (ws_alias_ && !use_dma_ar && T > ar_rows_cap_) {   // wsshrink: never true (want_tp_dma_ar and tp_ar_rows_cap share their rule)
@@ -41729,8 +42453,18 @@ class cuda_backend final : public backend {
                                      cudaMemcpyDeviceToDevice, d.stream));
             }
             if (want_logits) {
-                const DevMat & out_m = mtp_output_shared_ ? d.output_tp : mtp_output_tp_[(size_t) di];
-                const int nv_loc = (int) d.sh.v_n;
+                const DevMat *  out_p  = mtp_output_shared_ ? &d.output_tp : &mtp_output_tp_[(size_t) di];
+                int             nv_loc = (int) d.sh.v_n;
+                const int32_t * id_map = nullptr;   // the draft head: the row's token (else row + the shard's first)
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+                if (!dhead_.empty() && want_top && (!want_full_logits || dh_rows)) {
+                    const DraftHead & dh = dhead_[(size_t) di];
+                    out_p  = &dh.mat;
+                    nv_loc = (int) dh.mat.n_out;
+                    id_map = dh.map;
+                }
+#endif
+                const DevMat & out_m = *out_p;
                 const int parts = std::min(256, std::max(1, (nv_loc + 255) / 256));
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
                 if (want_top && !want_full_logits && !w.integrated && out_m.type == T_BF16 && E_ <= 4096 && (E_ & 7) == 0) {
@@ -41739,7 +42473,7 @@ class cuda_backend final : public backend {
                         w.part_max, w.part_id, w.part_sum);
                     tp_online_local_kernel<<<1, 1, 0, d.stream>>>(
                         w.part_max, w.part_id, w.part_sum, parts, (int) d.sh.v0,
-                        d.d_tp_v, d.d_tp_id, d.d_tp_sum, d.d_ar_f, w.d_seq, sync_off);
+                        d.d_tp_v, d.d_tp_id, d.d_tp_sum, d.d_ar_f, w.d_seq, sync_off, id_map);
                 } else
 #endif
                 {
@@ -41749,7 +42483,7 @@ class cuda_backend final : public backend {
                             w.logits, nv_loc, w.part_max, w.part_id, w.part_sum);
                         tp_online_local_kernel<<<1, 1, 0, d.stream>>>(
                             w.part_max, w.part_id, w.part_sum, parts, (int) d.sh.v0,
-                            d.d_tp_v, d.d_tp_id, d.d_tp_sum, d.d_ar_f, w.d_seq, sync_off);
+                            d.d_tp_v, d.d_tp_id, d.d_tp_sum, d.d_ar_f, w.d_seq, sync_off, id_map);
                     }
                 }
             }
@@ -41769,7 +42503,7 @@ class cuda_backend final : public backend {
     void run_mtp_batch_tp(SeqGpu & st, const int32_t * tokens, int T, int h_src_mode, bool want_h_out,
                           bool want_logits, bool want_top, int32_t * best_id_out = nullptr,
                           float * p_top_out = nullptr, const float * embd = nullptr,
-                          bool want_full_logits = false) {
+                          bool want_full_logits = false, bool dh_rows = false) {
         if (T <= 0) { return; }
         if (!mtp_tp_.empty() && mtp_tp_[0].ffn == ffn_kind::moe && k_ > 0) {
             host_vram_hits_    += (uint64_t) T * (uint64_t) k_;
@@ -41790,7 +42524,7 @@ class cuda_backend final : public backend {
         const uint8_t use_sel = (pos0 + 1 > (int64_t) topk_) ? 1u : 0u;
         const uint8_t flag_k  = (uint8_t) ((h_src_mode & 1) | (want_h_out ? 2 : 0));
         const uint8_t mode_k  = (uint8_t) ((want_logits ? 1 : 0) | (want_top ? 2 : 0) |
-                                           (want_full_logits ? 4 : 0));
+                                           (want_full_logits ? 4 : 0) | (dh_rows ? 8 : 0));
         bool ran_graph = false;
         if (can_graph) {
             TpGraphKey key{&st, T, use_sel, flag_k, mode_k, 0u, (uint8_t) st.kv_mode};
@@ -41810,7 +42544,7 @@ class cuda_backend final : public backend {
                 if (gerr == cudaSuccess) {
                     ent.n_syncs = run_mtp_batch_tp_impl(st, tokens, nullptr, pos0, T, h_src_mode, want_h_out,
                                                         want_logits, want_top, use_sel != 0, /*use_d_pos0=*/true,
-                                                        want_full_logits);
+                                                        want_full_logits, dh_rows);
                 }
                 for (int di = 0; di < cap_n; ++di) {
                     cudaSetDevice(devs_[(size_t) di].runtime);
@@ -41877,7 +42611,7 @@ class cuda_backend final : public backend {
             }
             const uint32_t used = run_mtp_batch_tp_impl(st, tokens, embd, pos0, T, h_src_mode, want_h_out,
                                                         want_logits, want_top, use_sel != 0, /*use_d_pos0=*/false,
-                                                        want_full_logits);
+                                                        want_full_logits, dh_rows);
             ar_seq_base_ += std::max<uint32_t>(1u, used);
             for (int di = 0; di < tp_n_; ++di) {
                 cudaSetDevice(devs_[(size_t) di].runtime);
@@ -42236,7 +42970,8 @@ class cuda_backend final : public backend {
             }
             if (idx0_ && layers_tp_[il][0].mixer != mixer_kind::gdp) {   // MAYA_NC_TP_IDX0: this layer's broadcasts
                 bc_base_ = sync_off;
-                sync_off += (T > kVerifyWindow && !use_d_pos0) ? 1u : (uint32_t) T + 1u;
+                // An even count, so that this layer's all-reduce takes the other slot than the one before it
+                sync_off += ar_bc_reserve((T > kVerifyWindow && !use_d_pos0) ? 1u : (uint32_t) T + 1u);
             }
             for (int di = 0; di < tp_n_; ++di) {
                 DevCtx & d = devs_[(size_t) di];
@@ -42883,14 +43618,28 @@ class cuda_backend final : public backend {
     bool extract_nucleus_rows(int n_rows, int32_t top_k, float top_p, float min_p,
                               std::vector<top_nucleus> & out, bool check_cover,
                               cudaStream_t st0 = 0, int eff_nv_override = 0,
-                              bool already_enqueued = false) {
+                              bool already_enqueued = false, bool dh_rows = false) {
+        // dh_rows (tensor parallel, MAYA_NC_MTP_DRAFT_VOCAB): the rows kept are the draft head's - a GPU's logits
+        // are of its draft rows, the candidates' ids its row numbers, mapped to tokens here before the merge
         out.clear();
 #if defined(MAYA_USE_SYCL)
         (void) n_rows; (void) top_k; (void) top_p; (void) min_p; (void) check_cover; (void) st0; (void) eff_nv_override; (void) already_enqueued;
+        (void) dh_rows;
         return false;
 #else
         if (n_rows <= 0 || n_rows > kVerifyWindow) { return false; }
         const int nd = tp_ ? tp_n_ : 1;
+        std::vector<const std::vector<int32_t> *> dh_map;   // a GPU's row -> token (empty: the whole head)
+#if !defined(MAYA_USE_HIP)
+        if (dh_rows && nd > 1 && dhead_.size() == (size_t) nd) {
+            for (int di = 0; di < nd; ++di) { dh_map.push_back(&dhead_[(size_t) di].hmap); }
+        }
+#endif
+        if (dh_rows && dh_map.empty()) { return false; }
+        auto loc_rows = [&](int di) -> int {
+            if (!dh_map.empty()) { return (int) dh_map[(size_t) di]->size(); }
+            return tp_ ? (int) devs_[(size_t) di].sh.v_n : (int) m_.hp.n_vocab;
+        };
         float lmax[kVerifyWindow];
         if (nd == 1) {
             DevCtx & d = devs_[0];
@@ -42914,7 +43663,7 @@ class cuda_backend final : public backend {
             DevCtx & d = devs_[(size_t) di];
             Workspace & w = d.ws;
             const cudaStream_t st = tp_ ? d.stream : st0;
-            const int nv_loc = tp_ ? (int) d.sh.v_n : (int) m_.hp.n_vocab;
+            const int nv_loc = loc_rows(di);
             const int parts  = std::min(256, std::max(1, (nv_loc + 255) / 256));
             cudaSetDevice(d.runtime);
             NCCK(cudaMemsetAsync(w.d_nf, 0, (size_t) n_rows * sizeof(uint32_t), st));
@@ -42946,8 +43695,8 @@ class cuda_backend final : public backend {
             DevCtx & d = devs_[(size_t) di];
             Workspace & w = d.ws;
             const cudaStream_t st = tp_ ? d.stream : st0;
-            const int nv_loc = tp_ ? (int) d.sh.v_n : (int) m_.hp.n_vocab;
-            const int id_off = tp_ ? (int) d.sh.v0 : 0;
+            const int nv_loc = loc_rows(di);
+            const int id_off = (tp_ && dh_map.empty()) ? (int) d.sh.v0 : 0;
             const int parts  = std::min(256, std::max(1, (nv_loc + 255) / 256));
             cudaSetDevice(d.runtime);
             NCCK(cudaMemsetAsync(w.d_q40_sum, 0, (size_t) n_rows * sizeof(unsigned long long), st));
@@ -42987,6 +43736,17 @@ class cuda_backend final : public backend {
                 total1 += d.h_nuc_q40[r];
                 const top_logit * base = d.h_nuc_cands + (size_t) r * (size_t) kNucCandCap;
                 merged.insert(merged.end(), base, base + cnt);
+                if (!dh_map.empty()) {
+                    const std::vector<int32_t> & mp = *dh_map[(size_t) di];
+                    for (size_t q = merged.size() - cnt; q < merged.size(); ++q) {
+                        const int32_t rr = merged[q].id;
+                        if (rr < 0 || (size_t) rr >= mp.size()) {
+                            out.clear();
+                            return false;
+                        }
+                        merged[q].id = mp[(size_t) rr];
+                    }
+                }
             }
             const int keep = std::min<int>((int) merged.size(), top_nucleus::kMax);
             if (keep <= 0 || total1 == 0ull) {
@@ -43532,6 +44292,12 @@ class cuda_backend final : public backend {
             }
         } else if (!use_mixed_graph) {
             drain_mixed_helper_if_needed();
+            if (st0 == 0 && !devs_.empty() && devs_[0].stream != nullptr) {
+                // Drain non-blocking devs_[0].stream before running on legacy stream 0
+                // (e.g. multimodal embd or ungraphed prefill after a graphed/MTP step).
+                NCCK(cudaSetDevice(devs_[0].runtime));
+                NCCK(cudaStreamSynchronize(devs_[0].stream));
+            }
         }
         if (mtp_) {
             cudaSetDevice(devs_[0].runtime);
@@ -44480,7 +45246,7 @@ class cuda_backend final : public backend {
                 } else if (pos0 == 0) {
                     if (T > 1) {
                         const cudaStream_t mtp_eager_st = mixed_helper_ ? devs_[0].stream : 0;
-                        if (use_layer_graph) { NCCK(cudaStreamSynchronize(st0)); }
+                        if (head_st != mtp_eager_st) { NCCK(cudaStreamSynchronize(head_st)); }
                         // hidden[0..T-2] are in d.ws.hidden; st.kv/w.hidden will be overwritten by run_mtp_batch,
                         // so copy hidden[0..T-2] to d.ws.streams first as safe h_in storage.
                         NCCK(cudaMemcpyAsync(d.ws.streams, d.ws.hidden, (size_t) (T - 1) * E_ * sizeof(float),
@@ -44491,7 +45257,7 @@ class cuda_backend final : public backend {
                     }
                 } else {
                     const cudaStream_t mtp_eager_st = mixed_helper_ ? devs_[0].stream : 0;
-                    if (use_layer_graph) { NCCK(cudaStreamSynchronize(st0)); }
+                    if (head_st != mtp_eager_st) { NCCK(cudaStreamSynchronize(head_st)); }
                     NCCK(cudaMemcpyAsync(d.ws.streams, st.prev_h, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, mtp_eager_st));
                     if (T > 1) {
                         NCCK(cudaMemcpyAsync(d.ws.streams + E_, d.ws.hidden, (size_t) (T - 1) * E_ * sizeof(float),
@@ -44499,6 +45265,13 @@ class cuda_backend final : public backend {
                     }
                     run_mtp_batch(st, tokens, embd, d.ws.streams, T, false, nullptr, false);
                     ran_eager_mtp = true;
+                }
+            }
+            if (ran_eager_mtp) {
+                const cudaStream_t mtp_eager_st = mixed_helper_ ? devs_[0].stream : 0;
+                if (mtp_eager_st != mtp_stream0() || embd != nullptr || used_graph_head) {
+                    NCCK(cudaSetDevice(d.runtime));
+                    NCCK(cudaStreamSynchronize(mtp_eager_st));
                 }
             }
             if ((mixed_helper_ && !used_graph_head) || embd != nullptr || (used_graph_head && ran_eager_mtp) ||

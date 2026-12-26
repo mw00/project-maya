@@ -289,6 +289,30 @@ class Pull(Api):
         self.assertEqual(cmd[cmd.index("--models-dir") + 1], "/m")
         self.assertEqual(cmd[cmd.index("--backend") + 1], "hip")
 
+    def test_pull_forces_utf8_for_middle_dot(self):
+        # Issue #2216: on Japanese Windows (cp932), piped stdout without PYTHONIOENCODING=utf-8
+        # crashes with UnicodeEncodeError on U+00B7 (middle dot) in setup/progress lines.
+        script = (
+            "import os, sys\n"
+            "assert os.environ.get('PYTHONIOENCODING') == 'utf-8', os.environ.get('PYTHONIOENCODING')\n"
+            "assert os.environ.get('PYTHONUTF8') == '1', os.environ.get('PYTHONUTF8')\n"
+            "assert sys.stdout.encoding.lower().replace('_', '-') == 'utf-8', sys.stdout.encoding\n"
+            "print('  [ok] files: Hy4.1-Flash \\u00b7 Maya-XS', flush=True)\n"
+            "sys.stdout.write('\\r  1.5 / 3.0 GB (50%) \\u00b7 40 MB/s   ')\n"
+            "sys.stdout.flush()\n"
+            "print('\\n  done', flush=True)\n"
+        )
+        with mock.patch.dict(os.environ, {"PYTHONIOENCODING": "cp932", "PYTHONUTF8": "0"}):
+            pull = model_pull.Pull("glm-maya-s", [sys.executable, "-c", script])
+            pull.proc.wait(timeout=15)
+        deadline = time.time() + 5.0
+        while pull.active() and time.time() < deadline:
+            time.sleep(0.02)
+        snap = pull.snapshot()
+        self.assertEqual(snap["state"], "success", snap)
+        self.assertTrue(any("Hy4.1-Flash \u00b7 Maya-XS" in ln for ln in snap["log"]), snap["log"])
+        self.assertEqual(snap["percent"], 50, snap)
+
 
 class OtherQuantsTest(unittest.TestCase):
     """The Models page's "Other quants": the other files the setup offers, each through the setup's own flags."""

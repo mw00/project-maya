@@ -9272,7 +9272,7 @@ REPORT_LINES = re.compile(r"glm fast:|glm prefill: (?:CUDA|HIP)|glm split|glm st
                           r"^ds4: (?!copying experts |experts \d+ / |loading \d)|^ds4 (?:slots|cache):|^maya-ds4:|"
                           r"^(?:prompt|decode): \d+ tokens in |^decode per token:|^decode (?:reads|left out)|^dspark|"
                           # maya-mm3's: where the model went (its --serve start) and each answer's prompt / decode speed
-                          r"^maya-mm3:|^maya mm3 serve: (?:prompt|DSpark) |^maya-hy4:|^maya-ling:|^ling |"
+                          r"^maya-mm3:|^maya mm3 serve: (?:prompt|DSpark) |^maya-hy4:|^hy4 |^maya-ling:|^ling |"
                           # maya-qwen4moe's and maya-nemochonk's: where the model went and each answer's prompt / decode speed
                           r"^maya-qwen4moe:|^qwen4moe serve: |^maya-nemochonk:|^nemochonk serve: |"
                           # the Monitor's GPU readings: a reading that failed, a reader that stopped and why

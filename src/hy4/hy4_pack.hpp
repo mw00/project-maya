@@ -122,7 +122,7 @@ struct Pack {
         map.assign(files.size(), nullptr);
         map_bytes.assign(files.size(), 0);
         for (size_t i = 0; i < files.size(); ++i) {
-            const std::string p = files[i].size() && files[i][0] == '/' ? files[i] : model_dir + "/" + files[i];
+            const std::string p = file_path((int) i);
             size_t sz = 0;
             const uint8_t* m = mm3::os::map_file(p, sz);
             if (m == nullptr) {
