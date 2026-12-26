@@ -34,6 +34,20 @@ std::atomic<int> g_errors{0};
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
+#if defined(MAYA_USE_HIP)
+        if (e == hipErrorNoBinaryForGpu) {
+            size_t fr = 0, tot = 0;
+            if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr < ((size_t) 512u << 20)) {
+                std::fprintf(stderr,
+                             "ds4 gguf %s: %s (only %zu MiB VRAM free on HIP - likely ROCr lazy code-object OOM; "
+                             "raise --reserve-mib to 512 or higher)\n",
+                             what, cudaGetErrorString(e), fr >> 20);
+                g_errors.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            (void) cudaGetLastError();
+        }
+#endif
         std::fprintf(stderr, "ds4 gguf %s: %s\n", what, cudaGetErrorString(e));
         g_errors.fetch_add(1, std::memory_order_relaxed);
     }
