@@ -391,6 +391,15 @@ void gather_f16(const float* x, size_t ldx, const int* idx, int n, int k, uint16
 /// ... h[j * ldh + c] = F16 of silu(min(g, limit)) clamp(u, -limit, limit) (limit 0: none), g = gu[j][c] and u =
 /// gu[j][ff + c] (F16, the gate | up GEMM's rows) - ds4_iq's swiglu on those values
 void swiglu_gu16(const uint16_t* gu, int n, int ff, float limit, uint16_t* h, size_t ldh, cudaStream_t s);
+struct FatBatchMeta {
+    int r0[8];
+    int n[8];
+};
+void gather_f16_batch(const float* x, const uint16_t* xh, size_t ldx, const int* idx, FatBatchMeta meta, int count,
+                      int n_pad, int k, uint16_t* dst, cudaStream_t s);
+void swiglu_gu16_batch(const uint16_t* gu, FatBatchMeta meta, int count, int n_pad, int ff, float limit, uint16_t* hd,
+                       cudaStream_t s);
+void scatter_f32_batch(const float* src, FatBatchMeta meta, int count, int n_pad, int lat, float* sy, cudaStream_t s);
 /// Fused 1-block-per-token prompt transition (T >= 32, hc == 4, E % 4 == 0, E <= 4096): updates x in place via
 /// post-normed (y + y_add) and immediately computes the next sublayer's hc_pre (post_next and RMS-normed cur) while x
 /// is still in registers (zero second DRAM read of x, zero partial buffer). post_next may alias post_prev.

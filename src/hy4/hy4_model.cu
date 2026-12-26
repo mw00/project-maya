@@ -7156,6 +7156,14 @@ struct Model::Impl {
                         (void) cublasGemmEx(gp.blas, CUBLAS_OP_N, CUBLAS_OP_N, 64, 64, 64, &one, a16, CUDA_R_16F, 64,
                                             b16, CUDA_R_16F, 64, &zero, c32, CUDA_R_32F, 64, CUBLAS_COMPUTE_32F,
                                             CUBLAS_GEMM_DEFAULT);
+                        (void) cublasGemmStridedBatchedEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, 64, 64, 64, &one, a16,
+                                                          CUDA_R_16F, 64, 4096, b16, CUDA_R_16F, 64, 4096, &zero, c16,
+                                                          CUDA_R_16F, 64, 4096, 2, CUBLAS_COMPUTE_32F,
+                                                          CUBLAS_GEMM_DEFAULT);
+                        (void) cublasGemmStridedBatchedEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, 64, 64, 64, &one, a16,
+                                                          CUDA_R_16F, 64, 4096, b16, CUDA_R_16F, 64, 4096, &zero, c32,
+                                                          CUDA_R_32F, 64, 4096, 2, CUBLAS_COMPUTE_32F,
+                                                          CUBLAS_GEMM_DEFAULT);
                     }
                     (void) cudaStreamSynchronize(gp.s);
                 }
@@ -12347,6 +12355,7 @@ struct Model::Impl {
         gt.mtp = M.mtp;
         gt.lend_mtp = env_i("HY4_LEND_MTP", 0) != 0;
         gt.dfly = df.on;
+        gt.lend_dfly = env_i("HY4_LEND_DFLY", 1) != 0;
         gt.tp = tp;
         gt.helper_split = hs_on;
         gt.parallel = n_seq_;
@@ -13242,8 +13251,7 @@ struct Model::Impl {
             return false;
         }
         part(gp, "experts: gate / up sets", T);
-        for (const int e : fat)
-            if (!expert_fat(l, gp, a, e, b[(size_t) e], b[(size_t) e + 1] - b[(size_t) e], err)) return false;
+        if (!fat.empty() && !experts_fat_run(l, gp, a, fat, b, err)) return false;
         part(gp, "experts: busy ones as FP16 GEMMs", T);
         iq::SetArgs d = a;
         d.xf = nullptr;
@@ -13331,6 +13339,97 @@ struct Model::Impl {
                          lat, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
             err = "layer " + std::to_string(l.il) + ": a busy expert's GEMMs did not run";
             return false;
+        }
+        return true;
+    }
+    // Batched busy experts (up to 8 per cublasGemmStridedBatchedEx / oneMKL gemm_batch inside gp.wband):
+    // sorts fat experts by row count to minimize padding (<3%), cuts host launch & BLAS dispatch overhead ~6x,
+    // and keeps XMX units saturated across mid-sized experts. Zero extra VRAM; falls back to expert_fat if needed.
+    bool experts_fat_run(Layer& l, Gpu& gp, const iq::SetArgs& a, std::vector<int>& fat, const std::vector<int>& b,
+                         std::string& err) {
+        static const bool batch_on = [] {
+            const char* v = std::getenv("HY4_FAT_BATCH");
+            if (v && *v) return std::atoi(v) != 0;
+#if defined(MAYA_USE_SYCL) && defined(__linux__)
+            return true;
+#else
+            return false;
+#endif
+        }();
+        const int lat = a.n_embd, ff = a.n_ff;
+        if (!batch_on || fat.size() < 2 || (a.tu != 0 && a.tu != a.tg) || (lat & 7) != 0 || (ff & 7) != 0) {
+            for (const int e : fat)
+                if (!expert_fat(l, gp, a, e, b[(size_t) e], b[(size_t) e + 1] - b[(size_t) e], err)) return false;
+            return true;
+        }
+        std::sort(fat.begin(), fat.end(), [&](int x, int y) {
+            const int rx = b[(size_t) x + 1] - b[(size_t) x], ry = b[(size_t) y + 1] - b[(size_t) y];
+            return rx != ry ? rx < ry : x < y;
+        });
+        cudaStream_t s = gp.s;
+        const float one = 1.0f, zero = 0.0f;
+        for (size_t i = 0; i < fat.size();) {
+            int B = 0, n_pad = 0;
+            for (int cand = 1; cand <= 8 && i + (size_t) cand <= fat.size(); ++cand) {
+                const int e = fat[i + (size_t) (cand - 1)];
+                const int nr = b[(size_t) e + 1] - b[(size_t) e];
+                const int np = std::max(n_pad, nr);
+                const size_t off_gu = (size_t) cand * ((size_t) 2 * ff * lat + (size_t) np * lat);
+                const size_t hd_end = (size_t) cand * ((size_t) lat * ff + (size_t) np * ff);
+                const size_t tail = (size_t) cand * (size_t) np * (size_t) (2 * std::max(ff, lat));
+                if (hd_end <= off_gu && off_gu + tail <= gp.wband_n) {
+                    B = cand;
+                    n_pad = np;
+                } else {
+                    break;
+                }
+            }
+            if (B < 2) {
+                const int e = fat[i++];
+                if (!expert_fat(l, gp, a, e, b[(size_t) e], b[(size_t) e + 1] - b[(size_t) e], err)) return false;
+                continue;
+            }
+            iq::F16BatchSlots slots{};
+            k::FatBatchMeta meta{};
+            for (int j = 0; j < B; ++j) {
+                const int e = fat[i + (size_t) j];
+                slots.slot[j] = e;
+                meta.r0[j] = b[(size_t) e];
+                meta.n[j] = b[(size_t) e + 1] - b[(size_t) e];
+            }
+            uint16_t* wf = (uint16_t*) gp.wband;
+            uint16_t* xh = wf + (size_t) B * 2 * ff * lat;
+            uint16_t* gu = xh + (size_t) B * n_pad * lat;
+            if (!iq::f16_rows_experts_batch(l.tg, a.wbase, a.stride, a.tr[0], (long long) a.tr[1], slots, B, lat, ff,
+                                            wf, lat, s)) {
+                err = "layer " + std::to_string(l.il) + ": batched busy experts' gate/up did not decode";
+                return false;
+            }
+            k::gather_f16_batch(a.xf, a.xh, (size_t) a.ldx, a.idx, meta, B, n_pad, lat, xh, s);
+            if (cublasGemmStridedBatchedEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, 2 * ff, n_pad, lat, &one, wf, CUDA_R_16F,
+                                           lat, (long long) 2 * ff * lat, xh, CUDA_R_16F, lat, (long long) n_pad * lat,
+                                           &zero, gu, CUDA_R_16F, 2 * ff, (long long) n_pad * 2 * ff, B,
+                                           CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                err = "layer " + std::to_string(l.il) + ": batched busy experts' gate/up GEMM did not run";
+                return false;
+            }
+            uint16_t* wd = (uint16_t*) gp.wband;
+            uint16_t* hd = wd + (size_t) B * lat * ff;
+            float* sy_b = (float*) gu;
+            k::swiglu_gu16_batch(gu, meta, B, n_pad, ff, a.limit, hd, s);
+            if (!iq::f16_rows_experts_batch(l.td, a.wbase, a.stride, a.tr[2], -1, slots, B, ff, lat, wd, ff, s)) {
+                err = "layer " + std::to_string(l.il) + ": batched busy experts' down did not decode";
+                return false;
+            }
+            if (cublasGemmStridedBatchedEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, lat, n_pad, ff, &one, wd, CUDA_R_16F, ff,
+                                           (long long) lat * ff, hd, CUDA_R_16F, ff, (long long) n_pad * ff, &zero,
+                                           sy_b, CUDA_R_32F, lat, (long long) n_pad * lat, B, CUBLAS_COMPUTE_32F,
+                                           CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS) {
+                err = "layer " + std::to_string(l.il) + ": batched busy experts' down GEMM did not run";
+                return false;
+            }
+            k::scatter_f32_batch(sy_b, meta, B, n_pad, lat, gp.sy, s);
+            i += (size_t) B;
         }
         return true;
     }
@@ -13523,7 +13622,8 @@ struct Model::Impl {
                 } else {
                     static const int cthr = [] {
                         if (const char* e = std::getenv("HY4_HYBRID_COPY_THR"); e && *e) return std::max(1, std::atoi(e));
-                        return std::thread::hardware_concurrency() >= 16 ? 4 : 1;
+                        const unsigned hc = std::thread::hardware_concurrency();
+                        return (int) std::max(2u, std::min(4u, hc / 2));
                     }();
                     const int n_items = np * 3;
                     if (cthr > 1 && n_items >= cthr * 4) {
@@ -14085,11 +14185,7 @@ struct Model::Impl {
                         static const bool hyb_on = [] {
                             const char* e = std::getenv("HY4_HYBRID_PF");
                             if (e && *e) return std::atoi(e) != 0;
-#if defined(MAYA_USE_SYCL)
-                            return false;
-#else
                             return true;
-#endif
                         }();
                         static const int hyb_min_t = [] {
                             const char* e = std::getenv("HY4_HYBRID_MIN_T");
@@ -15347,10 +15443,20 @@ struct Model::Impl {
             CK(cudaEventCreateWithFlags(&df.ev_h2d, cudaEventDisableTiming));
         }
         // Optional GPU-resident token_embd on head_gpu (zero-sync drafting + graph) when headroom permits;
-        // otherwise fall back to zero-copy mapped host memory (0 B VRAM, ~26 KB/round) so tight-VRAM GPUs
-        // still get split_lc + fused cout_argmax + graph capture without evicting routed experts.
+        // on partial-VRAM GPUs (where routed experts offload to the CPU lane), prefer zero-copy mapped host
+        // memory (0 B VRAM, ~15 KB/round) so routed experts keep the VRAM while retaining split_lc + fused
+        // cout_argmax + graph capture. HY4_DFLY_GPU_EMB=1 forces GPU-resident; =0 forces mapped/host.
         const char* tg_env = std::getenv("HY4_DFLY_GPU_EMB");
-        const bool want_tok_d = !(tg_env && std::atoi(tg_env) == 0) && (tok_type == 8 || tok_type == kBF16);
+        const int tg_mode = tg_env && *tg_env ? std::atoi(tg_env) : -1;
+        const char* mp_env = std::getenv("HY4_DFLY_MAPPED_EMB");
+        const bool want_mapped = !(mp_env && std::atoi(mp_env) == 0);
+        bool any_partial = false;
+        for (const Layer& l : lane_layers())
+            if (!l.dense && l.partial()) {
+                any_partial = true;
+                break;
+            }
+        const bool want_tok_d = (tg_mode != 0 || want_mapped) && (tok_type == 8 || tok_type == kBF16);
         if (want_tok_d) {
             size_t free_b = 0, tot_b = 0;
             const size_t tbytes = (size_t) g.n_vocab * tok_ld;
@@ -15368,7 +15474,8 @@ struct Model::Impl {
                 }
                 return true;
             };
-            if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b > tbytes + (512ull << 20)) {
+            const bool prefer_gpu_emb = (tg_mode > 0) || (tg_mode < 0 && !any_partial);
+            if (prefer_gpu_emb && cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b > tbytes + (512ull << 20)) {
                 std::string terr;
                 if (hg.alloc(df.tok_d, tbytes, terr) && alloc_fast_scratch()) {
                     CK(cudaMemcpy(df.tok_d, tok_embd, tbytes, cudaMemcpyHostToDevice));
@@ -15376,8 +15483,7 @@ struct Model::Impl {
                     df.tok_d = nullptr;
                 }
             } else {
-                const char* mp_env = std::getenv("HY4_DFLY_MAPPED_EMB");
-                const bool want_mapped = !(mp_env && std::atoi(mp_env) == 0);
+                if (free_b == 0) (void) cudaMemGetInfo(&free_b, &tot_b);
                 if (want_mapped && free_b > (16ull << 20) &&
                     cudaHostAlloc(&df.tok_h, tbytes, cudaHostAllocMapped) == cudaSuccess) {
                     void* dptr = nullptr;
@@ -21089,9 +21195,10 @@ float Model::draft_floor_default() const {
         }
     }
     const float gpu_frac = tot > 0 ? (float) on_gpu / (float) tot : 1.0f;
-    // 100% GPU-resident -> 0.45f; <=30% GPU-resident (heavy CPU lane) -> 0.58f
+    // 100% GPU-resident -> 0.45f; <=30% GPU-resident (heavy CPU lane) -> 0.70f
+    // (rejected draft tokens pay near-linear CPU-lane expert verification cost on partial-VRAM GPUs)
     const float t = std::max(0.0f, std::min(1.0f, (0.90f - gpu_frac) / 0.60f));
-    return 0.45f + 0.13f * t;
+    return 0.45f + 0.25f * t;
 }
 int Model::draft_max() const { return W - 1; }
 bool Model::pin(void* p, size_t bytes) {

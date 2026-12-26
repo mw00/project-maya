@@ -848,7 +848,16 @@ void gemv(const W* w, size_t ld, int k, int n, const float* x, size_t ldx, int n
         // (5 and 6 columns: their own instances - a window of 5 tokens paid for the 8-column one's code; a column's
         //  sums are the same lanes' in the same order whatever the instance.  HY4_GEMV56=0: as before)
         static const bool nc56 = !(std::getenv("HY4_GEMV56") && std::getenv("HY4_GEMV56")[0] == '0');
-#if defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_SYCL)
+        // On Intel SYCL (SIMD32, 128 GRFs), gemv4a_kernel's float4 xs[AH][NC] spills heavily for ncol > 1;
+        // keep gemv4a_kernel<W, 1, 4> for T=1 decode and use spill-free gemv4_kernel for ncol > 1.
+        static const bool ahead = !(std::getenv("HY4_GEMV_AHEAD") && std::getenv("HY4_GEMV_AHEAD")[0] == '0');
+        if (ahead && ncol == 1) {
+            gemv4a_kernel<W, 1, 4><<<g1, b, 0, s>>>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
+            check("gemv4a");
+            return;
+        }
+#elif defined(MAYA_USE_HIP)
         if (hip_ahead >= 1 && nc56) {
             if (ncol == 1) gemv4a_kernel<W, 1, 4><<<g1, b, 0, s>>>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
             else if (ncol == 2) gemv4a_kernel<W, 2, 4><<<g1, b, 0, s>>>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
@@ -8998,6 +9007,71 @@ void swiglu_gu16(const uint16_t* gu, int n, int ff, float limit, uint16_t* h, si
     if (n <= 0) return;
     swiglu_gu16_kernel<<<n, 256, 0, s>>>((const __half*) gu, ff, limit, (__half*) h, ldh);
     check("swiglu_gu16");
+}
+namespace {
+__global__ void gather_f16_batch_kernel(const float* __restrict__ x, const uint16_t* __restrict__ xh, size_t ldx,
+                                        const int* __restrict__ idx, FatBatchMeta meta, int n_pad, int k,
+                                        uint16_t* __restrict__ dst) {
+    const int r = (int) blockIdx.x, b = (int) blockIdx.y;
+    uint16_t* d = dst + ((size_t) b * (size_t) n_pad + (size_t) r) * (size_t) k;
+    if (r >= meta.n[b]) {
+        for (int c = (int) threadIdx.x; c < k; c += (int) blockDim.x) d[c] = 0;
+        return;
+    }
+    const int src_row = idx[meta.r0[b] + r];
+    if (xh != nullptr) {
+        const uint16_t* s = xh + (size_t) src_row * ldx;
+        for (int c = (int) threadIdx.x; c < k; c += (int) blockDim.x) d[c] = s[c];
+    } else {
+        const float* s = x + (size_t) src_row * ldx;
+        for (int c = (int) threadIdx.x; c < k; c += (int) blockDim.x) d[c] = __half_as_ushort(__float2half_rn(s[c]));
+    }
+}
+__global__ void swiglu_gu16_batch_kernel(const __half* __restrict__ gu, FatBatchMeta meta, int n_pad, int ff,
+                                         float limit, __half* __restrict__ hd) {
+    const int r = (int) blockIdx.x, b = (int) blockIdx.y;
+    __half* d = hd + ((size_t) b * (size_t) n_pad + (size_t) r) * (size_t) ff;
+    if (r >= meta.n[b]) {
+        for (int c = (int) threadIdx.x; c < ff; c += (int) blockDim.x) d[c] = __float2half_rn(0.0f);
+        return;
+    }
+    const __half* g = gu + ((size_t) b * (size_t) n_pad + (size_t) r) * (size_t) (2 * ff);
+    for (int c = (int) threadIdx.x; c < ff; c += (int) blockDim.x) {
+        float gv = __half2float(g[c]), uv = __half2float(g[ff + c]);
+        if (limit > 0.0f) {
+            gv = fminf(gv, limit);
+            uv = fminf(fmaxf(uv, -limit), limit);
+        }
+        d[c] = __float2half_rn(__fmul_rn(__fdiv_rn(gv, __fadd_rn(1.0f, expf(-gv))), uv));
+    }
+}
+__global__ void scatter_f32_batch_kernel(const float* __restrict__ src, FatBatchMeta meta, int n_pad, int lat,
+                                         float* __restrict__ sy) {
+    const int r = (int) blockIdx.x, b = (int) blockIdx.y;
+    if (r >= meta.n[b]) return;
+    const float* s = src + ((size_t) b * (size_t) n_pad + (size_t) r) * (size_t) lat;
+    float* d = sy + (size_t) (meta.r0[b] + r) * (size_t) lat;
+    for (int c = (int) threadIdx.x; c < lat; c += (int) blockDim.x) d[c] = s[c];
+}
+}  // namespace
+void gather_f16_batch(const float* x, const uint16_t* xh, size_t ldx, const int* idx, FatBatchMeta meta, int count,
+                      int n_pad, int k, uint16_t* dst, cudaStream_t s) {
+    if (count <= 0 || n_pad <= 0) return;
+    gather_f16_batch_kernel<<<dim3((unsigned) n_pad, (unsigned) count), 256, 0, s>>>(x, xh, ldx, idx, meta, n_pad, k,
+                                                                                     dst);
+    check("gather_f16_batch");
+}
+void swiglu_gu16_batch(const uint16_t* gu, FatBatchMeta meta, int count, int n_pad, int ff, float limit, uint16_t* hd,
+                       cudaStream_t s) {
+    if (count <= 0 || n_pad <= 0) return;
+    swiglu_gu16_batch_kernel<<<dim3((unsigned) n_pad, (unsigned) count), 256, 0, s>>>((const __half*) gu, meta, n_pad,
+                                                                                      ff, limit, (__half*) hd);
+    check("swiglu_gu16_batch");
+}
+void scatter_f32_batch(const float* src, FatBatchMeta meta, int count, int n_pad, int lat, float* sy, cudaStream_t s) {
+    if (count <= 0 || n_pad <= 0) return;
+    scatter_f32_batch_kernel<<<dim3((unsigned) n_pad, (unsigned) count), 256, 0, s>>>(src, meta, n_pad, lat, sy);
+    check("scatter_f32_batch");
 }
 __global__ void bf16_f32_vec4_kernel(const uint2* __restrict__ src, float4* __restrict__ dst, size_t n4) {
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (size_t) gridDim.x * blockDim.x)
