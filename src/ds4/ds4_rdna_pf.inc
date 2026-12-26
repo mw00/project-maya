@@ -790,7 +790,8 @@ static bool enabled() {
     int k = known[dev].load(std::memory_order_relaxed);
     if (k == 0) {
         cudaDeviceProp p{};
-        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess && rdna_pf_arch_supported(p.gcnArchName);
+        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                        ::ds4::iq::rdna_pf::rdna_pf_arch_supported(p.gcnArchName);
         k = ok ? 1 : -1;
         known[dev].store(k, std::memory_order_relaxed);
     }
@@ -800,7 +801,7 @@ static bool enabled() {
 template <int T, bool GU, int EPI>
 bool try_launch(const SetArgs& a, unsigned grid_z, cudaStream_t s) {
     if constexpr ((T == kIQ1_S || T == kIQ2_XXS || T == kIQ3_XXS || T == kIQ4_XS) && EPI == 0) {
-        static const int opt_env = parse_rdna_pf_env(std::getenv("DS4_IQ1_RDNA_PF"));
+        static const int opt_env = ::ds4::iq::rdna_pf::parse_rdna_pf_env(std::getenv("DS4_IQ1_RDNA_PF"));
         if (opt_env <= 0 || !enabled() || !tc_ok() || (GU && a.act != kActSwiglu)) return false;
         const int K = GU ? a.n_embd : a.n_ff;
         const int N = GU ? a.n_ff : a.n_embd;
@@ -821,7 +822,7 @@ bool try_launch(const SetArgs& a, unsigned grid_z, cudaStream_t s) {
                     int integ = 0;
                     (void) cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev);
                     const int cus = dev_effective_cus(dev);
-                    const int resolved = resolve_rdna_pf_opt(6, arch, integ, cus);
+                    const int resolved = ::ds4::iq::rdna_pf::resolve_rdna_pf_opt(6, arch, integ, cus);
                     m = resolved > 0 ? resolved : -1;
                     per_dev[dev].store(m, std::memory_order_relaxed);
                 }
