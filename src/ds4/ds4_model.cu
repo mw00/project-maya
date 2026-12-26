@@ -26793,6 +26793,18 @@ struct Model::Impl {
                 d.scratch += 2 * a[m].stride * sizeof(float) +
                              (2 * kPeerArBlocks * kPeerArFlagStride + 1) * sizeof(unsigned) + sizeof(PeerArFailure);
             }
+            const bool use_sentinel = [] {
+                const char* e = ds4_env("DS4_PEER_AR_SENTINEL");
+                return e != nullptr && std::atoi(e) != 0;
+            }();
+            if (use_sentinel) {
+                for (int m = 0; m < 2; ++m) {
+                    cudaSetDevice(devs[(size_t) G.mem[m]].id);
+                    peer_ar_init_sentinel(a[m].recv, 2 * a[m].stride, 0);
+                    cudaDeviceSynchronize();
+                }
+                std::fprintf(stderr, "ds4: zero-barrier sentinel-push peer decode AR enabled (DS4_PEER_AR_SENTINEL=1)\n");
+            }
             G.peer_ar = a;
             G.peer_ar_on = true;
             std::fprintf(stderr, "ds4: exact peer decode all-reduce enabled on GPU%d/GPU%d (%zu KiB/rank%s)%s\n",
@@ -26819,12 +26831,37 @@ struct Model::Impl {
         return false;
 #endif
     }
+    static bool peer_sentinel_on() {
+        static const bool v = [] {
+            const char* e = ds4_env("DS4_PEER_AR_SENTINEL");
+            return e != nullptr && std::atoi(e) != 0;
+        }();
+        return v;
+    }
+    bool window_allreduce_post(Dev& d, float* buf, int n, int mi, const ArGroup& ag, cudaStream_t s, const HcPost& hp) {
+#if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
+        Group& G = groups[(size_t) d.grp];
+        if (window_peer(d, n)) {
+            if (peer_sentinel_on()) {
+                if (!allreduce_peer_sentinel(buf, n, G.peer_ar[(size_t) mi], mi, ++d.ar_seq, s, &hp))
+                    peer_ar_failed.store(true, std::memory_order_relaxed);
+                return true;
+            }
+            if (!allreduce_peer(buf, n, G.peer_ar[(size_t) mi], mi, ++d.ar_seq, s))
+                peer_ar_failed.store(true, std::memory_order_relaxed);
+            return false;
+        }
+#endif
+        return allreduce_post(buf, n, ag, mi, ++d.ar_seq, d.xcnt, s, hp);
+    }
     void window_allreduce(Dev& d, float* buf, int n, int mi, const ArGroup& ag, cudaStream_t s) {
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         Group& G = groups[(size_t) d.grp];
         if (window_peer(d, n)) {
-            // A failed launch cannot silently switch a single rank to another transport.
-            if (!allreduce_peer(buf, n, G.peer_ar[(size_t) mi], mi, ++d.ar_seq, s))
+            const bool ok = peer_sentinel_on()
+                ? allreduce_peer_sentinel(buf, n, G.peer_ar[(size_t) mi], mi, ++d.ar_seq, s, nullptr)
+                : allreduce_peer(buf, n, G.peer_ar[(size_t) mi], mi, ++d.ar_seq, s);
+            if (!ok)
                 peer_ar_failed.store(true, std::memory_order_relaxed);
             return;
         }
@@ -26851,9 +26888,20 @@ struct Model::Impl {
                 cudaEventRecord(c.ar_go, d2h_src_s);
                 cudaStreamWaitEvent(s, c.ar_go, 0);
             }
+            const PeerAr& pa = pg.peer_arb[(size_t) mi];
+            static const int pipe_mode = [] {
+                const char* e = ds4_env("DS4_PEER_AR_PIPE");
+                return e != nullptr ? std::atoi(e) : 0;
+            }();
+            if (pipe_mode > 0) {
+                if (!allreduce_peer_pipe(buf, n, pa, mi, ++c.arb_seq, pipe_mode >= 2, s)) {
+                    peer_ar_failed.store(true, std::memory_order_relaxed);
+                    return false;
+                }
+                return true;
+            }
             // The row in slices of the pool's slot (the whole row at once where two full rows fit; a piece ring's
             // kPeerPiece floats else), each its own exact two-rank round.
-            const PeerAr& pa = pg.peer_arb[(size_t) mi];
             const int piece = (int) std::min<size_t>(pa.stride, (size_t) INT_MAX);
             for (int off = 0; off < n; off += piece) {
                 // A failed launch cannot silently switch a single rank to another transport.
@@ -35721,7 +35769,7 @@ struct Model::Impl {
         bool ap = false;   // (DS4_AR_POST: hc_post done in the all-reduce)
         if (nm > 1) {
             // (DS4_HIP_PEER_AR_DECODE: a window the peer pool takes goes there - its kernel sums alone, hc_post below)
-            if (ar_post && !hs && !abl_active(d, T, wp) && !window_peer(d, T * D)) {
+            if (ar_post && !hs && !abl_active(d, T, wp) && (!window_peer(d, T * D) || peer_sentinel_on())) {
                 HcPost hp;
                 hp.res = d.h;
                 hp.post = d.a_post;
@@ -35729,7 +35777,7 @@ struct Model::Impl {
                 hp.dim = D;
                 hp.hc = H;
                 hp.out = d.h2;
-                ap = allreduce_post(d.ao, T * D, ag, mi, ++d.ar_seq, d.xcnt, s, hp);
+                ap = window_allreduce_post(d, d.ao, T * D, mi, ag, s, hp);
             } else
                 window_allreduce(d, d.ao, T * D, mi, ag, s);
         }
@@ -36108,7 +36156,7 @@ struct Model::Impl {
                     hp.dim = D;
                     hp.hc = H;
                     hp.out = d.h2;
-                    fp = allreduce_post(d.moe_out, T * D, ag, mi, ++d.ar_seq, d.xcnt, s, hp);
+                    fp = window_allreduce_post(d, d.moe_out, T * D, mi, ag, s, hp);
                 } else
                     window_allreduce(d, d.moe_out, T * D, mi, ag, s);
             }
