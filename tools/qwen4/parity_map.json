@@ -2591,6 +2591,17 @@
     "serve/test_qwen4moe_models.py"
    ],
    "note": "the GGUF read in place (pack_of), the trained context from its header with CONTEXT_TESTED and the contexts offered, the settings shown and applied as the engine's own flags, the choices, the description, what it runs from and what deleting it deletes, the drafting the config allows, and its catalog rows"
+  },
+  {
+   "id": "nc-tp-cpu",
+   "feature": "NemoChonk multi-dGPU tensor parallel with whole VRAM experts and NUMA CPU-RAM overflow (MAYA_NC_TP_CPU)",
+   "covers": [
+    "setting:MAYA_NC_TP_CPU",
+    "setting:MAYA_NC_TP_CPU_ROOM_MIB",
+    "setting:MAYA_NC_TP_CPU_STAGE_PCT",
+    "setting:MAYA_NC_TP_CPU_STAGE_MIN_T"
+   ],
+   "status": "n/a: maya-nemochonk's own opt-in multi-dGPU TP + CPU offload path"
   }
  ]
 }
