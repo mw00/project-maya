@@ -94,6 +94,8 @@
 .mdl-warn { padding: 8px 12px; border-radius: var(--st-r-row); background: var(--st-warn-tint); color: var(--st-warn-text); font-size: var(--st-fs-sm); line-height: 1.45; }
 .mdl-warn--err { margin-top: 12px; background: var(--st-danger-tint); color: var(--st-danger-text); }
 .mdl-gpus { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; }
+/* a model with engine plans: the plans picked on top, the picked plan's own GPU cards under them */
+.mdl-gpus + .mdl-gpus { margin-top: 8px; }
 .mdl-gpu { display: flex; align-items: center; gap: 10px; min-width: 180px; min-height: 46px; padding: 0 14px 0 12px; border: 1px solid transparent; background: var(--st-fill);
            border-radius: var(--st-r-md); color: var(--st-ink); text-align: left; }
 .mdl-gpu[aria-checked="true"] { border-color: color-mix(in srgb, var(--st-accent) 55%, var(--st-line)); background: var(--st-accent-tint); }

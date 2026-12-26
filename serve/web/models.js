@@ -82,6 +82,17 @@ export const gpusFor = (m) => {
 // the other engines' cards on this PC (models.py listing's gpus_all): shown in the GPUs row greyed out and unclickable -
 // this engine has no build for them yet
 const GPU_VENDOR = {cuda: "NVIDIA (CUDA)", intel: "Intel Arc (SYCL)", hip: "AMD (HIP)"};
+// the card a mixed run (this config: "mixed_gpus" on) uses as its experts helper: the other vendor's card, shown
+// beside the lead card as a helper used automatically, not as a lead GPU you tick or as an "unsupported" one
+export const helperGpus = (m) => {
+  if (!m.mixed) return [];
+  const own = backendKey(m);
+  if (!own) return [];
+  // (a helper card the server already named in this row's own list is not shown twice)
+  const have = new Set(gpusFor(m).filter((g) => /\(experts helper\)/.test(g.name || ""))
+    .map((g) => (g.name || "").replace(" (experts helper)", "")));
+  return ((MS.data && MS.data.gpus_all) || []).filter((g) => g.backend !== own && g.name && !have.has(g.name));
+};
 export const otherGpus = (m) => {
   const own = backendKey(m);
   const all = (MS.data && MS.data.gpus_all) || [];
@@ -90,8 +101,13 @@ export const otherGpus = (m) => {
   //  "unsupported" one of another engine)
   const helpers = new Set(gpusFor(m).filter((g) => /\(experts helper\)/.test(g.name || ""))
     .map((g) => (g.name || "").replace(" (experts helper)", "")));
-  return all.filter((g) => g.backend !== own && !helpers.has(g.name || ""));
+  const help = new Set(helperGpus(m).map((g) => g.backend + "|" + g.name));
+  return all.filter((g) => g.backend !== own && !helpers.has(g.name || "") && !help.has(g.backend + "|" + g.name));
 };
+// a mixed run's helper card: in the row, not ticked (the engine uses it by itself), said as the helper
+const helperGpu = (g) => html`<span class="mdl-gpu is-helper" title="Experts helper: used automatically in a mixed run; not a lead GPU">
+  <span class="mdl-gpu__box">${html`<${Icon} name="info" sm/>`}</span>
+  <span><b>${GPU_VENDOR[g.backend] || g.backend} \u00b7 helper</b><span>${[shortGpu(g.name), g.vram_gb ? `${fmt(g.vram_gb)} GB` : null].filter(Boolean).join(" \u00b7 ")}</span></span></span>`;
 // a card of another engine: in the row, not pickable, said why
 const offGpu = (g) => html`<span class="mdl-gpu is-off" role="checkbox" aria-checked="false" aria-disabled="true"
   title=${`${GPU_VENDOR[g.backend] || g.backend}: not supported by this engine yet`}>
@@ -450,9 +466,17 @@ function rawFieldsOf(m, d) {
               onInput=${(e) => setGpuUse(g, e.target.value)}/><span>GB used${total != null ? ` of ${fmt(total)}` : ""}</span></span></label>`;
       })}
       <p class="mdl-gpuuse__hint">Auto lets the engine decide what fits on each card. A number caps how much VRAM Maya uses on that GPU (the rest stays free: <code>--reserve-gb</code>).</p></div>`);
-  let gpus = html`<${Row} k="gpus" label="GPUs" flag="gpu" changed=${ch("gpus")} hint=${gpuHint}
-    below=${html`<div class="mdl-gpus">${gpusFor(m).map((g) => {
+  // this config's own cards: the GPUs of its backend (tickable lead cards), a mixed run's helper chip (used by the
+  // engine by itself), and another engine's cards greyed out.  Shown in the plain GPUs row and under the engine plan
+  // picked in a model that has more than one.
+  const gpuCards = () => html`<div class="mdl-gpus">${gpusFor(m).map((g) => {
       const on = d.gpus.includes(g.index);
+      if (!g.name) {   // (GPU a config names that this PC does not list: shown, not tickable - ticking it broke a start)
+        return html`<span class="mdl-gpu is-off" role="checkbox" aria-checked=${on ? "true" : "false"} aria-disabled="true"
+          title=${`This PC lists no GPU ${g.index} now: a config names it, so it is shown, not pickable`}>
+          <span class="mdl-gpu__box"></span>
+          <span><b>GPU ${g.index}</b><span>not on this PC now</span></span></span>`;
+      }
       if (/\(experts helper\)/.test(g.name || "")) {   // (the mixed run's helper card: not a lead GPU you tick)
         return html`<span class="mdl-gpu is-helper" title="Experts helper: used automatically in a mixed run; not a lead GPU">
           <span class="mdl-gpu__box">${html`<${Icon} name="info" sm/>`}</span>
@@ -462,7 +486,9 @@ function rawFieldsOf(m, d) {
         onClick=${() => { if (on && d.gpus.length === 1) return; setDraft({gpus: on ? d.gpus.filter((x) => x !== g.index) : [...d.gpus, g.index].sort((a, b) => a - b)}); }}>
         <span class="mdl-gpu__box">${on ? html`<${Icon} name="check" sm/>` : null}</span>
         <span><b>GPU ${g.index}</b><span>${[shortGpu(g.name), g.vram_gb ? `${fmt(g.vram_gb)} GB` : null].filter(Boolean).join(" \u00b7 ") || "on this PC"}</span></span></button>`;
-    })}${otherGpus(m).map(offGpu)}</div>${gpuUseBlock()}`}/>`;
+    })}${helperGpus(m).map(helperGpu)}${otherGpus(m).map(offGpu)}</div>`;
+  let gpus = html`<${Row} k="gpus" label="GPUs" flag="gpu" changed=${ch("gpus")} hint=${gpuHint}
+    below=${html`${gpuCards()}${gpuUseBlock()}`}/>`;
   // One model, more than one engine build: the GPUs row is the engine chooser - each offered GPU/engine plan is a
   // checkbox; a plan whose engine is not built (config ok=false) can't be picked.  The same family + model name on
   // the same model files (pack) counts as one model even when a config's quant label falls back to its file name
@@ -474,13 +500,15 @@ function rawFieldsOf(m, d) {
     // the cards a plan uses, named (NVIDIA (CUDA) / RTX 3090 · 24 GB; Intel Arc (SYCL) / Arc Pro B70 · 32 GB)
     const _planGpus = (v) => {
       const by = (MS.data.gpus_by_backend || {})[backendKey(v)] || (MS.data.gpus || []);
-      return (v.settings.gpus || []).map((x) => {
+      const own = (v.settings.gpus || []).length ? (v.settings.gpus || []).map((x) => {
         const g = by.find((q) => q.index === x);
         return [shortGpu(g && g.name) || `GPU ${x}`, g && g.vram_gb ? `${fmt(g.vram_gb)} GB` : null].filter(Boolean).join(" \u00b7 ");
-      }).join(", ") || "CPU";
+      }).join(", ") : "CPU";
+      const help = helperGpus(v)[0];
+      return v.mixed && help && own !== "CPU" ? `${own} + ${shortGpu(help.name)} helper (both GPUs)` : own;
     };
-    gpus = html`<${Row} k="gpus" label="GPUs" flag="gpu" changed=${false}
-      hint="One engine build per vendor: pick the plan to edit and run. They are alternatives, not a split - a model whose engine uses two vendors together (NemoChonk's Intel + NVIDIA) shows both cards inside its plan's GPUs row; an engine without that helper runs on one vendor's card at a time."
+    gpus = html`<${Row} k="gpus" label="GPUs" flag="gpu" changed=${ch("gpus")}
+      hint="One engine build per vendor: pick the plan to edit and run. They are alternatives, not a split - pick a plan, then tick its cards below it. A model whose engine uses two vendors together (NemoChonk's Intel + NVIDIA) shows both cards: the lead ticked, the other vendor's card as its experts helper."
       below=${html`<div class="mdl-gpus">${_grp.map((v) => {
         const on = v.file === m.file;
         return html`<button type="button" role="radio" aria-checked=${String(on)} class="mdl-gpu" disabled=${!v.ok}
@@ -488,7 +516,7 @@ function rawFieldsOf(m, d) {
           onClick=${() => { if (on || !v.ok) return; MS.pick = {...(MS.pick || {}), [modelKey(m)]: v.file}; MS.sheet = {...MS.sheet, file: v.file}; MS.draft = JSON.parse(JSON.stringify(v.settings)); MS.preview = v.command; MS.check = ""; emit(); }}>
           <span class="mdl-gpu__box">${on ? html`<${Icon} name="check" sm/>` : null}</span>
           <span><b>${_engName(v)}</b><span>${_planGpus(v)}${v.running ? " \u00b7 running" : ""}${!v.ok ? " \u00b7 not available" : ""}</span></span></button>`;
-      })}</div>${gpuUseBlock()}`}/>`;
+      })}</div>${gpuCards()}${gpuUseBlock()}`}/>`;
   }
   const reserve = html`<${Row} k="reserve" label="VRAM kept free" flag=${glm ? "--vram-reserve-mib" : "--reserve-mib"} changed=${ch("reserve_mib")}
     hint=${glm ? "For the driver, the desktop and other programs. Empty: 700 MiB." : "Per GPU, for the driver, the desktop and other programs. Empty: the engine's own."}
@@ -1330,7 +1358,7 @@ function Sheet() {
           tabIndex=${t.id === s.tab ? 0 : -1} disabled=${t.off} title=${t.off ? "It can't start: its files are missing" : undefined}
           onClick=${() => sheetTab(m, t.id)}>${t.label}</button>`)}</div>
       <div class="dialog__body mdl-sheet__body" role="tabpanel" id="mdl-sheet-p" aria-labelledby=${`mdl-sheet-t-${s.tab}`}>
-        ${s.tab === "engine" ? html`<${Editor} m=${m} key=${m.file}/>` : s.tab === "storage" ? html`<${Storage} m=${m}/>` : html`<${Overview} m=${m}/>`}
+        ${s.tab === "engine" ? html`<${Editor} m=${m}/>` : s.tab === "storage" ? html`<${Storage} m=${m}/>` : html`<${Overview} m=${m}/>`}
       </div>
     </div></div>`;
 }
@@ -1578,7 +1606,7 @@ export function ModelsPage() {
         ? "Switching, or saving the running model's engine settings, starts Maya again through its start script, as a port change does. Each model keeps its own chat settings."
         : "This server was not started by maya.sh or START-MAYA.bat, so it cannot start again by itself: a switch or new settings apply from Maya's next start."}</span></p>` : null}
     </div></div>
-    ${MS.sheet ? html`<${Sheet} key=${MS.sheet.file}/>` : null}
+    ${MS.sheet ? html`<${Sheet}/>` : null}
     ${MS.del ? html`<${DeleteDialog} key=${MS.del.m.file}/>` : null}
   </main>`;
 }

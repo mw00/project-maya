@@ -156,8 +156,8 @@ class Page(Base):
         self.assertEqual((g["shown"], g["kv_bytes"], g["kv_index_bytes"], g["quant"], g["model"], g["family"], g["ok"]),
                          ("GLM-5.3 (744B)", 64352, 11264, "UD-IQ2_M", "glm-5.3", "glm", True))
         f = M.describe(self.flash, None)
-        self.assertEqual(list(f), ["file", "path", "model", "family", "quant", "backend", "written", "used", "running",
-                                   "port", "script", "folder", "size", "ok", "missing", "settings", "setup", "choices",
+        self.assertEqual(list(f), ["file", "path", "model", "family", "quant", "backend", "mixed", "written", "used", "running",
+                                   "port", "script", "folder", "pack", "size", "ok", "missing", "settings", "setup", "choices",
                                    "command", "not_yet", "supported", "contexts", "context_range"])  # (universal page: not_yet, supported)
         self.assertEqual((f["quant"], f["model"], f["ok"], f["choices"]), ("Maya-M", "glm-5.3-flash", True,
                                                                            {"draft": ["mtp"], "images": True,
