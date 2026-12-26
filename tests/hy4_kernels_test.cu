@@ -1541,6 +1541,123 @@ void test_lend_slots() {
     CHECK(bad == 0);
 }
 
+static float f16_normal_to_f32_host(uint16_t h) {
+    const uint32_t s = (uint32_t) (h >> 15) << 31;
+    const uint32_t e = (uint32_t) ((h >> 10) & 0x1fu);
+    const uint32_t m = (uint32_t) (h & 0x3ffu);
+    const uint32_t u = (e == 0) ? s : (s | ((e + 112u) << 23) | (m << 13));
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof f);
+    return f;
+}
+
+void test_large_grid_y() {
+    // Regression test for #2218: gridDim.y > 65535 (T = 1094, H = 64 -> 70016 rows) in f16_to_f32_2d and q8_heads.
+    const int T = 1094, H = 64, rows = T * H;   // 70016 > 65535
+    const int check_rows[] = {0, 65534, 65535, rows - 1};
+    const int err0 = hy4::k::errors();
+
+    // 1. f16_to_f32_2d with non-packed stride ldy > N
+    {
+        const int N = 64;
+        const size_t ldy = 96;
+        std::vector<uint16_t> h_src((size_t) rows * N);
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < N; ++c) {
+                const uint32_t sign = ((uint32_t) (r + c) & 1u) << 15;
+                const uint32_t exp = (uint32_t) (10 + ((r * 7 + c * 3) % 10));   // normal half exponent in [10..19]
+                const uint32_t mant = (uint32_t) ((r * 131 + c * 17) & 0x3ff);
+                h_src[(size_t) r * N + c] = (uint16_t) (sign | (exp << 10) | mant);
+            }
+        }
+        uint16_t* d_src = dev(h_src);
+        std::vector<float> h_zero((size_t) rows * ldy, -12345.0f);
+        float* d_dst = dev(h_zero);
+        hy4::k::f16_to_f32_2d(d_src, d_dst, ldy, rows, N, nullptr);
+        std::vector<float> h_dst = host(d_dst, (size_t) rows * ldy);
+        int bad = 0;
+        for (int r : check_rows) {
+            for (int c = 0; c < N; ++c) {
+                const float want = f16_normal_to_f32_host(h_src[(size_t) r * N + c]);
+                const float got = h_dst[(size_t) r * ldy + c];
+                uint32_t wb = 0, gb = 0;
+                std::memcpy(&wb, &want, 4);
+                std::memcpy(&gb, &got, 4);
+                if (wb != gb) ++bad;
+            }
+            for (size_t c = (size_t) N; c < ldy; ++c) {
+                if (h_dst[(size_t) r * ldy + c] != -12345.0f) ++bad;
+            }
+        }
+        cudaFree(d_src);
+        cudaFree(d_dst);
+        std::printf("  f16_to_f32_2d (%d rows > 65535): %d bit mismatches\n", rows, bad);
+        CHECK(bad == 0);
+        CHECK(hy4::k::errors() == err0);
+    }
+
+    // 2. q8_heads with T * H = 70016 > 65535
+    {
+        const int K = 64;
+        const size_t ldh = (size_t) K, ldt = (size_t) H * ldh;
+        std::vector<float> h_x((size_t) T * ldt);
+        // Pick exact power-of-two block scales so am/127 and v/sc are exact integers with zero rounding ties.
+        auto block_scale = [](int r, int b) -> float {
+            const float scales[4] = {0.0625f, 0.125f, 0.25f, 0.5f};
+            return scales[(r + b) & 3];
+        };
+        auto block_code = [](int r, int b, int lane) -> int8_t {
+            if (lane == 0) return (int8_t) ((r & 1) ? -127 : 127);
+            const int v = ((r * 19 + b * 7 + lane * 11) % 253) - 126;
+            return (int8_t) v;
+        };
+        for (int r = 0; r < rows; ++r) {
+            const int h = r / T, t = r % T;
+            for (int b = 0; b < K / 32; ++b) {
+                const float sc = block_scale(r, b);
+                for (int lane = 0; lane < 32; ++lane) {
+                    h_x[(size_t) t * ldt + (size_t) h * ldh + (size_t) b * 32 + lane] =
+                        (float) block_code(r, b, lane) * sc;
+                }
+            }
+        }
+        float* d_x = dev(h_x);
+        int8_t* d_q = nullptr;
+        float* d_d = nullptr;
+        cudaMalloc(&d_q, (size_t) rows * K);
+        cudaMalloc(&d_d, (size_t) rows * (K / 32) * sizeof(float));
+        cudaMemset(d_q, 0x5a, (size_t) rows * K);
+        cudaMemset(d_d, 0, (size_t) rows * (K / 32) * sizeof(float));
+        hy4::k::q8_heads(d_x, ldt, ldh, T, H, K, d_q, d_d, nullptr);
+        std::vector<int8_t> h_q = host(d_q, (size_t) rows * K);
+        std::vector<float> h_d = host(d_d, (size_t) rows * (K / 32));
+        int bad_q = 0, bad_d = 0;
+        for (int r : check_rows) {
+            for (int b = 0; b < K / 32; ++b) {
+                const float want_sc = block_scale(r, b);
+                const float got_sc = h_d[(size_t) r * (K / 32) + b];
+                uint32_t wb = 0, gb = 0;
+                std::memcpy(&wb, &want_sc, 4);
+                std::memcpy(&gb, &got_sc, 4);
+                if (wb != gb) ++bad_d;
+                for (int lane = 0; lane < 32; ++lane) {
+                    const int8_t want_q = block_code(r, b, lane);
+                    const int8_t got_q = h_q[(size_t) r * K + (size_t) b * 32 + lane];
+                    if (want_q != got_q) ++bad_q;
+                }
+            }
+        }
+        cudaFree(d_x);
+        cudaFree(d_q);
+        cudaFree(d_d);
+        std::printf("  q8_heads (T=%d H=%d -> %d rows > 65535): %d code mismatches, %d scale mismatches\n", T, H, rows,
+                    bad_q, bad_d);
+        CHECK(bad_q == 0);
+        CHECK(bad_d == 0);
+        CHECK(hy4::k::errors() == err0);
+    }
+}
+
 int main(int argc, char** argv) {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
@@ -1564,6 +1681,7 @@ int main(int argc, char** argv) {
     test_dfly_expand_keys(200, 256, {180, 0, 5, 195});
     test_dfly_expand_keys(2112, 2176, {2100, 1, 700, 1333});
     test_lend_slots();
+    test_large_grid_y();
     CHECK(hy4::k::errors() == 0);
     std::printf("hy4_kernels_test: %s\n", fails ? "FAILED" : "ok");
     return fails ? 1 : 0;

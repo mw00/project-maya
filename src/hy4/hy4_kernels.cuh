@@ -597,8 +597,21 @@ bool rdna_wmma_gpu();
 bool rdna_gemm_f16_tn(const uint16_t* W, int ldW, int N, int K, const uint16_t* X, int ldX, int T, float* Y, int ldY,
                       float alpha, float beta, cudaStream_t s, int batch = 1, long long strideW = 0,
                       long long strideX = 0, long long strideY = 0);
+bool rdna_gemm_f16_tn_out16(const uint16_t* W, int ldW, int N, int K, const uint16_t* X, int ldX, int T, uint16_t* Y,
+                            int ldY, float alpha, float beta, cudaStream_t s, int batch = 1, long long strideW = 0,
+                            long long strideX = 0, long long strideY = 0);
 bool rdna_gemm_f16_nn(const uint16_t* A, int ldA, int N, int K, const uint16_t* X, int ldX, int T, float* Y, int ldY,
                       float alpha, float beta, cudaStream_t s);
+bool rdna_gemm_f16_nn_out16(const uint16_t* A, int ldA, int N, int K, const uint16_t* X, int ldX, int T, uint16_t* Y,
+                            int ldY, float alpha, float beta, cudaStream_t s);
+void pack_heads_f16(const void* x, bool in_f16, size_t ldt, size_t ldh, int T, int H, int K, uint16_t* dst, int ldd,
+                    cudaStream_t s);
+void sigmoid_mul_f16_to_f16(const uint16_t* x16, int ldx, const void* g, int ldg, bool g_f16, uint16_t* out16,
+                            int T, int K, int ldo, cudaStream_t s);
+void rope_copy_f16_in16(const uint16_t* q16, size_t ldt, int T, int nh, size_t ld, int off, int n_rot, const int* pos,
+                        float base, uint16_t* qcat16, size_t ldq, int kl, cudaStream_t s);
+void swiglu_f16_to_f16(const uint16_t* g16, const uint16_t* u16, int ldg, int T, int K, uint16_t* out16, int ldo,
+                       cudaStream_t s);
 bool rdna_gemm_f32_tn(const float* W, int ldW, int N, int K, const float* X, int ldX, int T, float* Y, int ldY,
                       float alpha, float beta, cudaStream_t s, int batch = 1, long long strideW = 0,
                       long long strideX = 0, long long strideY = 0);
@@ -614,10 +627,24 @@ inline bool rdna_gemm_f16_tn(const uint16_t*, int, int, int, const uint16_t*, in
                              cudaStream_t, int = 1, long long = 0, long long = 0, long long = 0) {
     return false;
 }
+inline bool rdna_gemm_f16_tn_out16(const uint16_t*, int, int, int, const uint16_t*, int, int, uint16_t*, int, float,
+                                   float, cudaStream_t, int = 1, long long = 0, long long = 0, long long = 0) {
+    return false;
+}
 inline bool rdna_gemm_f16_nn(const uint16_t*, int, int, int, const uint16_t*, int, int, float*, int, float, float,
                              cudaStream_t) {
     return false;
 }
+inline bool rdna_gemm_f16_nn_out16(const uint16_t*, int, int, int, const uint16_t*, int, int, uint16_t*, int, float,
+                                   float, cudaStream_t) {
+    return false;
+}
+inline void pack_heads_f16(const void*, bool, size_t, size_t, int, int, int, uint16_t*, int, cudaStream_t) {}
+inline void sigmoid_mul_f16_to_f16(const uint16_t*, int, const void*, int, bool, uint16_t*, int, int, int,
+                                   cudaStream_t) {}
+inline void rope_copy_f16_in16(const uint16_t*, size_t, int, int, size_t, int, int, const int*, float, uint16_t*,
+                               size_t, int, cudaStream_t) {}
+inline void swiglu_f16_to_f16(const uint16_t*, const uint16_t*, int, int, int, uint16_t*, int, cudaStream_t) {}
 inline bool rdna_gemm_f32_tn(const float*, int, int, int, const float*, int, int, float*, int, float, float,
                              cudaStream_t, int = 1, long long = 0, long long = 0, long long = 0) {
     return false;

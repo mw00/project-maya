@@ -16,6 +16,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -787,10 +788,127 @@ inline void* huge_alloc(size_t bytes, int node, int nodes, size_t* got) {
 #endif
 }
 
-/// The calling thread, or `t`, on logical CPU `cpu` (Windows: the first 64 CPUs, processor group 0).
+/// A physical core: the logical CPUs of it this process may run on (the first one first), and its efficiency class
+/// (Windows' EfficiencyClass - higher is faster; Linux: 1 for a hybrid Intel CPU's performance cores, 0 otherwise).
+struct Core {
+    std::vector<int> cpus;
+    int eff = 0;
+};
+
+namespace detail {
+constexpr int kWinGroupBits = 64;
+constexpr int kWinMaxGroups = 64;
+
+struct WinGroupMask {
+    uint16_t group = 0;
+    uint64_t mask = 0;
+};
+
+struct WinNumaRecord {
+    uint32_t node = 0;
+    std::vector<WinGroupMask> groups;
+};
+
+struct WinCoreRecord {
+    int eff = 0;
+    std::vector<WinGroupMask> groups;
+};
+
+inline bool win_cpu_affinity(int cpu, uint16_t& group, uint64_t& mask) {
+    if (cpu < 0 || cpu >= kWinMaxGroups * kWinGroupBits) return false;
+    group = (uint16_t) (cpu / kWinGroupBits);
+    mask = uint64_t{1} << (cpu % kWinGroupBits);
+    return true;
+}
+
+inline std::vector<std::vector<Core>> build_win_numa_nodes(std::vector<WinNumaRecord> numa_nodes,
+                                                           const std::vector<WinCoreRecord>& cores,
+                                                           bool single_group, uint16_t pgrp,
+                                                           uint64_t proc_mask, uint64_t sys_mask) {
+    std::vector<std::vector<Core>> nodes;
+    if (numa_nodes.empty()) return nodes;
+    std::sort(numa_nodes.begin(), numa_nodes.end(),
+              [](const WinNumaRecord& a, const WinNumaRecord& b) { return a.node < b.node; });
+    nodes.resize(numa_nodes.size());
+    const bool have_mask = proc_mask != 0;
+    const bool restricted = single_group && have_mask && sys_mask != 0 && proc_mask != sys_mask;
+    for (const WinCoreRecord& cr : cores) {
+        Core c;
+        c.eff = cr.eff;
+        for (const WinGroupMask& gm : cr.groups) {
+            uint64_t m = gm.mask;
+            if (restricted && gm.group != pgrp) m = 0;
+            else if (single_group && gm.group == pgrp && have_mask) m &= proc_mask;
+            for (int b = 0; b < kWinGroupBits; ++b)
+                if (((m >> b) & 1u) != 0) c.cpus.push_back((int) gm.group * kWinGroupBits + b);
+        }
+        if (c.cpus.empty()) continue;
+        const uint16_t grp0 = (uint16_t) (c.cpus[0] / kWinGroupBits);
+        const int bit0 = c.cpus[0] % kWinGroupBits;
+        for (size_t n = 0; n < numa_nodes.size(); ++n) {
+            bool matched = false;
+            for (const WinGroupMask& gm : numa_nodes[n].groups) {
+                if (gm.group == grp0 && (((gm.mask >> bit0) & 1u) != 0)) {
+                    nodes[n].push_back(std::move(c));
+                    matched = true;
+                    break;
+                }
+            }
+            if (matched) break;
+        }
+    }
+    nodes.erase(std::remove_if(nodes.begin(), nodes.end(), [](const std::vector<Core>& v) { return v.empty(); }),
+                nodes.end());
+    for (auto& v : nodes)
+        std::sort(v.begin(), v.end(), [](const Core& a, const Core& b) { return a.cpus[0] < b.cpus[0]; });
+    return nodes;
+}
+
+#if defined(_WIN32)
+template <typename T, typename = void>
+struct has_numa_group_masks : std::false_type {};
+template <typename T>
+struct has_numa_group_masks<T, std::void_t<decltype(std::declval<const T&>().GroupCount),
+                                           decltype(std::declval<const T&>().GroupMasks[0])>> : std::true_type {};
+
+template <typename NumaRel>
+inline void append_numa_groups(const NumaRel& r, bool is_ex, std::vector<WinGroupMask>& out) {
+    if constexpr (has_numa_group_masks<NumaRel>::value) {
+        if (is_ex && r.GroupCount > 0) {
+            for (WORD g = 0; g < r.GroupCount; ++g)
+                out.push_back({(uint16_t) r.GroupMasks[g].Group, (uint64_t) r.GroupMasks[g].Mask});
+            return;
+        }
+    } else {
+        (void) is_ex;
+    }
+    out.push_back({(uint16_t) r.GroupMask.Group, (uint64_t) r.GroupMask.Mask});
+}
+#endif
+}  // namespace detail
+
+/// Total active logical CPUs across all processor groups (Windows: GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)).
+inline unsigned logical_cpu_count() {
+#if defined(_WIN32)
+    const DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (n > 0) return (unsigned) n;
+#endif
+    return std::max(1u, std::thread::hardware_concurrency());
+}
+
+/// The calling thread, or `t`, on logical CPU `cpu` (Windows: any processor group; cpu = group * 64 + bit).
+/// The group is always set explicitly via SetThreadGroupAffinity: SetThreadAffinityMask applies to the thread's
+/// current processor group, so a process launched in group 1 would otherwise pin cpu 0..31 onto socket 1 (#2201).
 inline void pin_self(int cpu) {
 #if defined(_WIN32)
-    if (cpu >= 0 && cpu < 64) SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << cpu);
+    uint16_t grp = 0;
+    uint64_t mask = 0;
+    if (detail::win_cpu_affinity(cpu, grp, mask)) {
+        GROUP_AFFINITY ga{};
+        ga.Group = (WORD) grp;
+        ga.Mask = (KAFFINITY) mask;
+        SetThreadGroupAffinity(GetCurrentThread(), &ga, nullptr);
+    }
 #else
     cpu_set_t set;
     CPU_ZERO(&set);
@@ -800,7 +918,14 @@ inline void pin_self(int cpu) {
 }
 inline void pin_thread(std::thread& t, int cpu) {
 #if defined(_WIN32)
-    if (cpu >= 0 && cpu < 64) SetThreadAffinityMask((HANDLE) t.native_handle(), (DWORD_PTR) 1 << cpu);
+    uint16_t grp = 0;
+    uint64_t mask = 0;
+    if (detail::win_cpu_affinity(cpu, grp, mask)) {
+        GROUP_AFFINITY ga{};
+        ga.Group = (WORD) grp;
+        ga.Mask = (KAFFINITY) mask;
+        SetThreadGroupAffinity((HANDLE) t.native_handle(), &ga, nullptr);
+    }
 #else
     cpu_set_t set;
     CPU_ZERO(&set);
@@ -809,18 +934,10 @@ inline void pin_thread(std::thread& t, int cpu) {
 #endif
 }
 
-/// A physical core: the logical CPUs of it this process may run on (the first one first), and its efficiency class
-/// (Windows' EfficiencyClass - higher is faster; Linux: 1 for a hybrid Intel CPU's performance cores, 0 otherwise).
-struct Core {
-    std::vector<int> cpus;
-    int eff = 0;
-};
-
 #if defined(_WIN32)
-/// Each NUMA node's physical cores (their logical CPUs the process's affinity allows), processor group 0 - Windows'
-/// answer to /sys/devices/system/node; empty if the OS does not say.
+/// Each NUMA node's physical cores (their logical CPUs the process's affinity allows), across all processor groups -
+/// Windows' answer to /sys/devices/system/node; empty if the OS does not say.
 inline std::vector<std::vector<Core>> node_core_threads() {
-    std::vector<std::vector<Core>> nodes;
     auto query = [](LOGICAL_PROCESSOR_RELATIONSHIP rel, std::vector<uint8_t>& buf) {
         DWORD len = 0;
         GetLogicalProcessorInformationEx(rel, nullptr, &len);
@@ -828,35 +945,35 @@ inline std::vector<std::vector<Core>> node_core_threads() {
         return len > 0 && GetLogicalProcessorInformationEx(rel, (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) buf.data(), &len);
     };
     std::vector<uint8_t> nb, cb;
-    if (!query(RelationNumaNode, nb) || !query(RelationProcessorCore, cb)) return nodes;
+    bool numa_ex = false;
+    if constexpr (detail::has_numa_group_masks<NUMA_NODE_RELATIONSHIP>::value) {
+        // RelationNumaNodeEx (6, Win10 2004+ / Win11 / Server 2022) returns all groups when one node exceeds 64 CPUs.
+        numa_ex = query((LOGICAL_PROCESSOR_RELATIONSHIP) 6, nb);
+    }
+    if ((!numa_ex && !query(RelationNumaNode, nb)) || !query(RelationProcessorCore, cb)) return {};
     DWORD_PTR proc_mask = 0, sys_mask = 0;
-    const KAFFINITY allowed = GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) && proc_mask != 0
-                                  ? (KAFFINITY) proc_mask : ~(KAFFINITY) 0;
-    std::vector<KAFFINITY> masks;
+    const bool have_mask = GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) && proc_mask != 0;
+    USHORT pgrp_n = 1, pgrp = 0;
+    const bool single_group = GetProcessGroupAffinity(GetCurrentProcess(), &pgrp_n, &pgrp) && pgrp_n == 1;
+    std::vector<detail::WinNumaRecord> numa_nodes;
     for (size_t o = 0; o < nb.size();) {
         auto* e = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) (nb.data() + o);
-        if (e->NumaNode.GroupMask.Group == 0) masks.push_back(e->NumaNode.GroupMask.Mask);
+        detail::WinNumaRecord rec{(uint32_t) e->NumaNode.NodeNumber, {}};
+        detail::append_numa_groups(e->NumaNode, numa_ex, rec.groups);
+        numa_nodes.push_back(std::move(rec));
         o += e->Size;
     }
-    nodes.resize(masks.size());
+    std::vector<detail::WinCoreRecord> cores;
     for (size_t o = 0; o < cb.size();) {
         auto* e = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) (cb.data() + o);
-        if (e->Processor.GroupCount > 0 && e->Processor.GroupMask[0].Group == 0) {
-            const KAFFINITY m = e->Processor.GroupMask[0].Mask & allowed;
-            Core c;
-            c.eff = (int) e->Processor.EfficiencyClass;
-            for (int b = 0; b < 64; ++b)
-                if ((m >> b) & 1) c.cpus.push_back(b);
-            for (size_t n = 0; n < masks.size() && !c.cpus.empty(); ++n)
-                if ((masks[n] >> c.cpus[0]) & 1) nodes[n].push_back(c);
-        }
+        detail::WinCoreRecord rec{(int) e->Processor.EfficiencyClass, {}};
+        for (WORD g = 0; g < e->Processor.GroupCount; ++g)
+            rec.groups.push_back({(uint16_t) e->Processor.GroupMask[g].Group, (uint64_t) e->Processor.GroupMask[g].Mask});
+        cores.push_back(std::move(rec));
         o += e->Size;
     }
-    nodes.erase(std::remove_if(nodes.begin(), nodes.end(), [](const std::vector<Core>& v) { return v.empty(); }),
-                nodes.end());
-    for (auto& v : nodes)
-        std::sort(v.begin(), v.end(), [](const Core& a, const Core& b) { return a.cpus[0] < b.cpus[0]; });
-    return nodes;
+    return detail::build_win_numa_nodes(std::move(numa_nodes), cores, single_group, (uint16_t) pgrp,
+                                        have_mask ? (uint64_t) proc_mask : 0, have_mask ? (uint64_t) sys_mask : 0);
 }
 /// The RAM this process can still get (~0: not known).
 inline uint64_t ram_avail() {

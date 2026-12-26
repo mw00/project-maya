@@ -315,11 +315,12 @@
   },
   {
    "id": "nc-vision-gpu",
-   "feature": "NemoChonk Nano's vision tower on a chosen GPU (MAYA_NC_VISION_GPU)",
+   "feature": "NemoChonk Nano's vision tower GPU choice and picture cache budget (MAYA_NC_VISION_GPU, MAYA_NC_VISION_CACHE_MIB)",
    "covers": [
-    "setting:MAYA_NC_VISION_GPU"
+    "setting:MAYA_NC_VISION_GPU",
+    "setting:MAYA_NC_VISION_CACHE_MIB"
    ],
-   "status": "n/a: maya-nemochonk's own on-demand vision tower (an opt-in)"
+   "status": "n/a: maya-nemochonk's own on-demand vision tower and host picture cache"
   },
   {
    "id": "nc-ssd-prefill",
@@ -390,6 +391,26 @@
     "setting:MAYA_NC_HOST_ALLOC"
    ],
    "status": "n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning"
+  },
+  {
+   "id": "nc-small-step-kernels",
+   "feature": "NemoChonk Nano's decode kernels for steps of 3 to 8 rows (BF16 row groups, routed MXFP4 experts)",
+   "covers": [
+    "setting:MAYA_NC_BF16_TC_ROWS",
+    "setting:MAYA_NC_MOE_FAST"
+   ],
+   "status": "n/a: maya-nemochonk's own engine path (opt-in, CUDA); maya-qwen4moe has its own"
+  },
+  {
+   "id": "nc-mtp-draft-vocab",
+   "feature": "NemoChonk Nano's short output head for the tensor-parallel MTP drafts",
+   "covers": [
+    "setting:MAYA_NC_MTP_DRAFT_VOCAB",
+    "setting:MAYA_NC_MTP_DRAFT_VOCAB_FILE",
+    "setting:MAYA_NC_MTP_DRAFT_VOCAB_DYN",
+    "setting:MAYA_NC_MTP_DRAFT_VOCAB_SAMPLED"
+   ],
+   "status": "n/a: maya-nemochonk's own engine path (opt-in, CUDA); maya-qwen4moe has its own"
   },
   {
    "id": "nc-startup",

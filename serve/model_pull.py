@@ -482,7 +482,9 @@ class Pull:
         self.log: list = []
         self._lock = threading.Lock()
         self.proc = subprocess.Popen(command, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                     stderr=subprocess.STDOUT, env={**os.environ, "PYTHONUNBUFFERED": "1"})
+                                     stderr=subprocess.STDOUT,
+                                     env={**os.environ, "PYTHONUNBUFFERED": "1",
+                                          "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"})
         threading.Thread(target=self._read, daemon=True).start()
 
     def _line(self, text: str):

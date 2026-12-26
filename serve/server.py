@@ -30,8 +30,10 @@ import contextlib
 import dataclasses
 import base64
 import bisect
+import faulthandler
 import hashlib
 import hmac
+import io
 import codecs
 import itertools
 import json
@@ -41,6 +43,7 @@ import queue
 import socket
 import re
 import shutil
+import signal
 import subprocess
 import struct
 import sys
@@ -302,7 +305,7 @@ def nvml_pids(pid: int | None, listed: set) -> set:
 CONTEXT_MIN, CONTEXT_FALLBACK_MAX = models.CONTEXT_MIN, models.CONTEXT_FALLBACK_MAX
 CONTEXT_TESTED, CONTEXT_TESTED_DEFAULT = models.CONTEXT_TESTED, models.CONTEXT_TESTED_DEFAULT
 # the engine log's lines a report carries (maya.py's --report reads the same ones)
-REPORT_LINES = re.compile(r"glm fast:|glm prefill: (?:CUDA|HIP)|glm split|glm stat|glm slots|glm vram|ds4 serve: prompt read|glm prefill: \d|^maya-ling:|^ling (?:prompt|stat|split|vram|cal|numa|profile|env|draft)|ERR|error|"
+REPORT_LINES = re.compile(r"glm fast:|glm prefill: (?:CUDA|HIP)|glm split|glm stat|glm slots|glm vram|ds4 serve: prompt read|glm prefill: \d|^maya-ling:|^ling (?:prompt|stat|split|vram|cal|numa|profile|env|draft)|^maya-hy4:|^hy4 |ERR|error|"
                           r"failed|out of memory|WARNING|^maya-qwen4moe:|^qwen4moe serve: ", re.I)
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
@@ -1441,6 +1444,58 @@ def relay_helper_lines(log_path: str, offset: int, proc, poll: float = 0.5) -> N
     HelperRelay(log_path, offset, proc, poll).run()
 
 
+_NTSTATUS_NAMES = {
+    0xC0000005: "access violation",
+    0xC000001D: "illegal instruction",
+    0xC000008C: "array bounds exceeded",
+    0xC000008D: "floating-point denormal",
+    0xC000008E: "floating-point divide by zero",
+    0xC0000090: "floating-point invalid operation",
+    0xC0000094: "integer divide by zero",
+    0xC0000096: "privileged instruction",
+    0xC00000FD: "stack overflow",
+    0xC0000135: "missing DLL",
+    0xC000013A: "Ctrl+C / console close",
+    0xC0000409: "stack buffer overrun / fast-fail",
+}
+
+
+_POSIX_SIGNAL_NAMES = {
+    3: "SIGQUIT",
+    4: "SIGILL",
+    5: "SIGTRAP",
+    6: "SIGABRT",
+    7: "SIGBUS",
+    8: "SIGFPE",
+    9: "SIGKILL",
+    11: "SIGSEGV",
+    13: "SIGPIPE",
+    15: "SIGTERM",
+}
+
+
+def format_exit_code(rc: int | None) -> str:
+    """Format a subprocess return code cleanly: POSIX signal name, Windows NTSTATUS hex, or plain integer."""
+    if rc is None:
+        return ""
+    try:
+        rc_int = int(rc)
+    except (TypeError, ValueError):
+        return str(rc)
+    if -64 <= rc_int < 0:
+        sig_num = -rc_int
+        try:
+            name = signal.Signals(sig_num).name
+        except ValueError:
+            name = _POSIX_SIGNAL_NAMES.get(sig_num, f"signal {sig_num}")
+        return f"{name} ({rc_int})"
+    if rc_int >= 0x80000000 or rc_int < -64:
+        u32 = rc_int & 0xFFFFFFFF
+        label = _NTSTATUS_NAMES.get(u32)
+        return f"0x{u32:08X} ({label})" if label else f"0x{u32:08X}"
+    return str(rc_int)
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -1540,7 +1595,20 @@ class StrataEngine:
             if self.helper_relay is not None:
                 self.helper_relay.drain()
             self.ended = True
-            raise RuntimeError("the engine exited before it was ready" + (f" (see {log})" if log else ""))
+            rc = self.exit_code() if hasattr(self.proc, "wait") else getattr(self.proc, "returncode", None)
+            rc_s = format_exit_code(rc)
+            note = self.death_note()
+            print("[maya] the engine exited before it was ready"
+                  + (f" (exit code {rc_s})" if rc_s else "")
+                  + (f": {note}" if note else ""), flush=True)
+            if self.log is not subprocess.DEVNULL:
+                try:
+                    self.log.close()
+                except OSError:
+                    pass
+            raise RuntimeError("the engine exited before it was ready"
+                               + (f" (exit code {rc_s})" if rc_s else "")
+                               + (f" (see {log})" if log else ""))
         # (#1026) a start that came out short of its VRAM reserve (maya-ds4: INFO reserve_short=<MiB>) - the engine
         # measured what it allocates after its experts' plan and keeps that free from its next start on: started
         # once more now, so the first start after an update or a new setting never serves with the reserve used up
@@ -1721,12 +1789,13 @@ class StrataEngine:
                         "Its log line: " + line.strip() + " - the lines above it name the GPU and the error; please "
                         "report it at github.com/mw00/project-maya/issues.")
         rc = getattr(getattr(self, "proc", None), "returncode", None)
-        if rc in (-2, -15):   # (#539: read as a lack of RAM)
+        rc_s = format_exit_code(rc)
+        if rc in (-2, -15) or (isinstance(rc, int) and (rc >= 0x80000000 or rc < -64) and (rc & 0xFFFFFFFF) == 0xC000013A):
             return ("A signal from outside ended it (SIGINT or SIGTERM: Ctrl+C, kill, a service manager), not a lack "
                     "of RAM.")
         if rc == -6:   # (#1007: SIGABRT is a check that failed - Linux's out-of-memory killer sends SIGKILL, -9)
             hit = next((ln.strip() for ln in reversed(tail.splitlines())
-                        if any(k in ln for k in ("Assertion", "terminate called", "what():", "GGML_ASSERT"))), "")
+                        if any(k in ln for k in ("Assertion", "terminate called", "what():", "GGML_ASSERT", "fatal signal", "terminate:"))), "")
             return ("The engine aborted (SIGABRT): a check inside it or inside a library it calls (the GPU's runtime) "
                     "failed - not a lack of RAM; a fresh engine starts with the next request. "
                     + (f"Its log line: {hit[:600]} - please" if hit else "The lines above in its log name it; please")
@@ -1735,7 +1804,15 @@ class StrataEngine:
             kind = "a segmentation fault (SIGSEGV)" if rc == -11 else "an access violation (0xC0000005)"
             hit = next((ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), "")
             return (f"The engine crashed with {kind} - a bug, not a lack of RAM; a fresh engine starts with the "
-                    "next request. " + (f"Its last log line: {hit[:600]} - please" if hit else "Please")
+                    "next request. "
+                    + (f"Its last log line: {hit[:600]} - please" if hit else "No trailing error line was written to its log. Please")
+                    + " report it at github.com/mw00/project-maya/issues with its log, the model, the settings and "
+                    "maya-report.txt.")
+        if isinstance(rc, int) and (rc in (-4, -5, -7, -8, -3) or ((rc >= 0x80000000 or rc < -64) and (rc & 0xFFFFFFFF) >= 0xC0000000)):
+            hit = next((ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), "")
+            return (f"The engine crashed with exit code {rc_s} - a bug or runtime fault, not a lack of RAM; a fresh "
+                    "engine starts with the next request. "
+                    + (f"Its last log line: {hit[:600]} - please" if hit else "No trailing error line was written to its log. Please")
                     + " report it at github.com/mw00/project-maya/issues with its log, the model, the settings and "
                     "maya-report.txt.")
         if rc == 1:   # (#1306: terminal engine diagnostic takes priority over any earlier warning)
@@ -1745,7 +1822,7 @@ class StrataEngine:
                     return ("The engine ran out of GPU VRAM (not system RAM); a fresh engine starts with the next request. "
                             f"Its log line: {hit[:600]} - raise --vram-reserve-mib / --reserve-mib, close other programs "
                             "using the GPU, or lower --max-context.")
-                return ("The engine stopped itself with an error, not for a lack of RAM; a fresh engine starts with "
+                return ("The engine stopped itself with an error (exit code 1), not for a lack of RAM; a fresh engine starts with "
                         f"the next request. Its log line: {hit[:600]} - please report it at "
                         "github.com/mw00/project-maya/issues.")
         if rc != -9:   # (#1912: explicit GPU VRAM OOM is not a system RAM kill; SIGKILL -9 stays Linux's RAM OOM killer)
@@ -1754,7 +1831,10 @@ class StrataEngine:
                 return ("The engine ran out of GPU VRAM (not system RAM); a fresh engine starts with the next request. "
                         f"Its log line: {oom[:600]} - raise --vram-reserve-mib / --reserve-mib, close other programs "
                         "using the GPU, or lower --max-context.")
-        return ("The usual cause is running out of RAM: Linux then ends the biggest program (check: sudo dmesg | "
+        prefix = f"Exit code: {rc_s}. " if rc_s and rc != 0 else ""
+        if not tail.strip():
+            prefix += "No error line was written to the engine log. "
+        return (prefix + "The usual cause is running out of RAM: Linux then ends the biggest program (check: sudo dmesg | "
                 "grep -i -E 'killed process|out of memory'); Windows slows down instead. Close other programs or use a "
                 "smaller model (Q2_0 / IQ2_XS).")
 
@@ -9502,9 +9582,9 @@ class ServerLogTee:
     no record of what it did: a request that waited minutes for its turn, an engine restarted mid-session, a queue that
     stopped moving.  That record is what a report of a stuck server needs."""
 
-    def __init__(self, stream, handle):
+    def __init__(self, stream, handle, lock=None):
         self.stream, self.handle = stream, handle
-        self.lock = threading.Lock()
+        self.lock = lock if lock is not None else threading.Lock()
 
     def write(self, text):
         with self.lock:
@@ -9553,8 +9633,9 @@ class StampedStdout:
 
 
 def tee_server_log(path: str) -> None:
-    """This server's own lines (`[maya] ...`) go to `path` as well as this terminal (MAYA_SERVER_LOG=0: terminal
-    only).  The engine's stderr is already appended there, so the file tells both sides of a request."""
+    """This server's own stdout and stderr (including uncaught Python tracebacks and fatal native faults) go to
+    `path` as well as this terminal (MAYA_SERVER_LOG=0: terminal only).  The engine's stderr is already appended
+    there, so the file tells both sides of a request and never loses a crash."""
     path = os.path.abspath(path)
     if not path or isinstance(sys.stdout, ServerLogTee):
         return
@@ -9564,7 +9645,68 @@ def tee_server_log(path: str) -> None:
         print(f"[maya] this server's lines cannot also go to {path} ({e}): they stay on this terminal", flush=True)
         return
     print(f"[maya] this server's lines go to {path} too", flush=True)
-    sys.stdout = ServerLogTee(sys.stdout, handle)
+    lock = threading.Lock()
+    orig_stderr = sys.stderr
+    sys.stdout = ServerLogTee(sys.stdout, handle, lock=lock)
+    if not isinstance(sys.stderr, ServerLogTee):
+        sys.stderr = ServerLogTee(orig_stderr, handle, lock=lock)
+    try:
+        if hasattr(handle, "fileno"):
+            handle.fileno()
+            faulthandler.enable(handle, all_threads=True)
+    except (AttributeError, OSError, ValueError, io.UnsupportedOperation):
+        pass
+
+    orig_excepthook = sys.excepthook
+
+    def _log_excepthook(exc_type, exc_value, exc_tb):
+        stamp = time.strftime("%H:%M:%S ")
+        body = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        msg = f"{stamp}[maya] uncaught exception:\n{body}"
+        with lock:
+            try:
+                handle.write(msg)
+                handle.flush()
+            except (OSError, ValueError):
+                pass
+        try:
+            orig_stderr.write(msg)
+            orig_stderr.flush()
+        except (OSError, ValueError):
+            pass
+        if orig_excepthook is not sys.__excepthook__:
+            try:
+                orig_excepthook(exc_type, exc_value, exc_tb)
+            except Exception:  # noqa: BLE001
+                pass
+
+    sys.excepthook = _log_excepthook
+
+    orig_thread_excepthook = threading.excepthook
+
+    def _log_thread_excepthook(args):
+        stamp = time.strftime("%H:%M:%S ")
+        tname = getattr(getattr(args, "thread", None), "name", None) or "thread"
+        body = "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))
+        msg = f"{stamp}[maya] uncaught thread exception ({tname}):\n{body}"
+        with lock:
+            try:
+                handle.write(msg)
+                handle.flush()
+            except (OSError, ValueError):
+                pass
+        try:
+            orig_stderr.write(msg)
+            orig_stderr.flush()
+        except (OSError, ValueError):
+            pass
+        if orig_thread_excepthook is not threading.__excepthook__:
+            try:
+                orig_thread_excepthook(args)
+            except Exception:  # noqa: BLE001
+                pass
+
+    threading.excepthook = _log_thread_excepthook
 
 
 def main() -> int:

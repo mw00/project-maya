@@ -92,6 +92,25 @@ class HipCompat(unittest.TestCase):
             hits = [(f.replace("\\", "/"), n) for f, n, _ in C.bad_attr_order(root)]
             self.assertEqual(hits, [("src/k.cu", 4), ("src/k.cu", 9)])
 
+    def test_amdgcn_s_sleep_takes_constant_immediate(self):
+        # Issue #2213: __builtin_amdgcn_s_sleep requires an integer constant operand (0..15);
+        # passing a runtime expression (e.g. from __nanosleep(sleep_ns) on gfx906) fails to compile.
+        import re
+        compat = REPO / "include" / "maya" / "hip_compat"
+        call_re = re.compile(r"__builtin_amdgcn_s_sleep\s*\(([^)]*)\)")
+        found = 0
+        for h in sorted(compat.rglob("*")):
+            if not h.is_file() or h.suffix not in (".h", ".hpp"):
+                continue
+            text = C.strip_comments_and_strings(h.read_text(encoding="utf-8", errors="replace"))
+            for m in call_re.finditer(text):
+                found += 1
+                arg = m.group(1).strip()
+                self.assertRegex(arg, r"^[0-9]+[uU]?$", f"{h.name}: non-constant s_sleep arg {arg!r}")
+                val = int(arg.rstrip("uU"))
+                self.assertTrue(0 <= val <= 15, f"{h.name}: s_sleep immediate out of range 0..15: {val}")
+        self.assertGreater(found, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

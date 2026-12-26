@@ -34,6 +34,18 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
+
 #ifndef NC_VERSION
 #define NC_VERSION "0.1.0-dev"
 #endif
@@ -104,6 +116,58 @@ int64_t env_sched_i64(const char * name, int64_t fallback) {
         return fallback;
     }
     return x < 0 ? 0 : (int64_t) x;
+}
+
+uint64_t query_host_ram_bytes() {
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        return (uint64_t) ms.ullTotalPhys;
+    }
+    return 0;
+#elif defined(__APPLE__)
+    uint64_t mem = 0;
+    size_t   len = sizeof(mem);
+    if (sysctlbyname("hw.memsize", &mem, &len, nullptr, 0) == 0) {
+        return mem;
+    }
+    return 0;
+#elif defined(__linux__)
+    std::FILE * f = std::fopen("/proc/meminfo", "r");
+    if (!f) {
+        return 0;
+    }
+    char     line[256];
+    uint64_t bytes = 0;
+    while (std::fgets(line, sizeof(line), f)) {
+        unsigned long long kb = 0;
+        if (std::sscanf(line, "MemTotal: %llu kB", &kb) == 1) {
+            bytes = (uint64_t) kb * 1024u;
+            break;
+        }
+    }
+    std::fclose(f);
+    return bytes;
+#else
+    return 0;
+#endif
+}
+
+uint64_t resolve_vision_cache_bytes(const serve_options & opt) {
+    if (const char * e = std::getenv("MAYA_NC_VISION_CACHE_MIB"); e != nullptr && *e != '\0') {
+        char *          end = nullptr;
+        const long long mib = std::strtoll(e, &end, 10);
+        if (end != e && mib >= 0) {
+            const uint64_t max_mib = UINT64_MAX >> 20;
+            const uint64_t u       = (uint64_t) mib > max_mib ? max_mib : (uint64_t) mib;
+            return u << 20;
+        }
+    }
+    if (opt.vision_cache_bytes != UINT64_MAX) {
+        return opt.vision_cache_bytes;
+    }
+    return default_vision_cache_bytes(query_host_ram_bytes());
 }
 
 // a message for an ERR line or the log: one line
@@ -630,16 +694,27 @@ struct prompt_plan {
         const float *   embd   = nullptr;  // n rows of n_embd floats,
         const int32_t * pos    = nullptr;  // with their positions: n for tokens, 4 a row for embd
     };
+    struct pending_pic {
+        size_t    piece_idx  = 0;
+        int64_t   start      = 0;
+        int64_t   span_len   = 0;
+        int32_t   p0         = 0;
+        int64_t   nx         = 0;
+        int64_t   ny         = 0;
+        bool      use_breaks = false;
+        rgb_image image;
+    };
     std::vector<piece>                                pieces;
-    std::vector<std::shared_ptr<const vision_output>> held;       // the pictures the pieces point into
-    std::vector<std::vector<float>>                   spliced;    // spliced [IMG]/[IMG_BREAK]/[IMG_END] rows
-    std::vector<int32_t>                              token_pos;  // every token's position (a picture was read)
-    std::vector<picture_mark>                         pictures;   // [{start, digest, span_len}] for prefix reuse cap
-    std::string                                       signature;  // the pictures and where they sit ("" : none)
+    std::vector<pending_pic>                          pending_pics;  // unencoded pictures; drained after reused is known
+    std::vector<std::shared_ptr<const vision_output>> held;          // the pictures the pieces point into
+    std::vector<std::vector<float>>                   spliced;       // spliced [IMG]/[IMG_BREAK]/[IMG_END] rows
+    std::vector<int32_t>                              token_pos;     // every token's position (a picture was read)
+    std::vector<picture_mark>                         pictures;      // [{start, digest, span_len}] for prefix reuse cap
+    std::string                                       signature;     // the pictures and where they sit ("" : none)
     int64_t                                           n = 0;
     // The position the first token of the answer takes (-1: linear, one past the sequence's last position).
     int32_t next_pos = -1;
-    bool has_pictures() const { return !held.empty(); }
+    bool has_pictures() const { return !pictures.empty(); }
 };
 
 // A picture's bytes, as the key of the rows the tower made of it (a conversation sends its pictures with every turn).
@@ -1402,15 +1477,8 @@ struct serve_session::impl {
     // it runs on the CPU, and nothing of it is kept beside the model on a GPU. A picture's rows are kept by its
     // pixels and the position it is placed at (cached_picture), so the next turn of a conversation costs the tower
     // nothing: the KV cache holds the model's state of the picture, this holds what the picture cost to read.
-    std::unique_ptr<vision_tower> tower_;
-    struct cached_picture {
-        std::shared_ptr<const vision_output> out;
-        uint64_t                             bytes = 0;
-        uint64_t                             used  = 0;
-    };
-    std::map<std::string, cached_picture> pictures_;
-    uint64_t                              pictures_bytes = 0;
-    uint64_t                              picture_clock  = 0;
+    std::unique_ptr<vision_tower>                               tower_;
+    picture_lru_cache<std::shared_ptr<const vision_output>>     pictures_;
 
     // Several conversations (--parallel, 3.4): a slot per conversation, each with its own sequence (its own convo),
     // sampler, end set, logits and request. One thread drives them (the worker), a step each in turn.
@@ -1528,6 +1596,12 @@ struct serve_session::impl {
         }
         sched_prefill_budget = env_sched_i64("MAYA_NC_PREFILL_BUDGET", sched_prefill_budget);
         sched_mixed_chunk    = env_sched_i64("MAYA_NC_MIXED_CHUNK", sched_mixed_chunk);
+        const uint64_t vis_cap = resolve_vision_cache_bytes(opt);
+        pictures_.set_limits(vis_cap, 512);
+        if (opt.vision_proj) {
+            say(strf("maya-nemochonk: vision: picture cache budget %llu MiB (MAYA_NC_VISION_CACHE_MIB overrides)",
+                     (unsigned long long) (vis_cap >> 20)));
+        }
         end_mask.assign(n_vocab, 0);
         for (int32_t id : opt.end_ids) {
             if (id < 0 || (uint32_t) id >= n_vocab) {
@@ -1804,10 +1878,8 @@ struct serve_session::impl {
             throw vision_cancelled();
         }
         const std::string key = strf("%016llx", (unsigned long long) picture_digest(pic));
-        const auto        it  = pictures_.find(key);
-        if (it != pictures_.end()) {
-            it->second.used = ++picture_clock;
-            return it->second.out;
+        if (const auto * hit = pictures_.find(key)) {
+            return *hit;
         }
         auto emit_vis_pp = [&]() {
             const double ms = ms_between(req_t0, clk::now());
@@ -1847,26 +1919,7 @@ struct serve_session::impl {
                              (long long) out->n_rows(), out->n_embd, out->width, out->height));
         }
         const uint64_t bytes = (uint64_t) out->embd.size() * sizeof(float) + (uint64_t) out->pos.size() * sizeof(int32_t);
-        // room: the rows at most 512 MiB together (the least recently used first), and at most 64 entries - a count far
-        // above any prompt's pictures, since a turn walks them in prompt order: at 8 every turn dropped the picture it
-        // began with and missed on all of them (a kept conversation ran the tower again for every picture)
-        const uint64_t cap = UINT64_C(512) << 20;
-        while (!pictures_.empty() && (pictures_.size() > 64 || pictures_bytes + bytes > cap)) {
-            auto lru = pictures_.begin();
-            for (auto q = pictures_.begin(); q != pictures_.end(); ++q) {
-                if (q->second.used < lru->second.used) {
-                    lru = q;
-                }
-            }
-            pictures_bytes -= lru->second.bytes;
-            pictures_.erase(lru);
-        }
-        cached_picture cp;
-        cp.out   = out;
-        cp.bytes = bytes;
-        cp.used  = ++picture_clock;
-        pictures_bytes += bytes;
-        pictures_[key] = cp;
+        pictures_.put(key, out, bytes);
         say(strf("maya-nemochonk: vision: picture %d x %d, %lld rows of %d read in %s ms at position %d; the text "
                  "after it continues at %d", out->width, out->height, (long long) out->n_rows(), out->n_embd,
                  num(ms, 1).c_str(), (int) p0, (int) (p0 + out->n_pos)));
@@ -1874,13 +1927,10 @@ struct serve_session::impl {
         return out;
     }
 
-    // Lays the request's prompt out (prompt_plan): text tokens, a picture's rows at the positions mtmd gives them,
-    // text again. Returns "" or the reason the request is refused. A prompt without pictures is one token piece and
-    // no positions, as every request was before. If cancelled via STOP during vision encoding, sets *cancelled = true
-    // and returns "".
-    std::string plan_prompt(const gen_req & r, prompt_plan & plan, clk::time_point req_t0, int64_t rid,
-                            const std::function<bool()> & cancel_fn, bool * cancelled = nullptr) {
-        if (cancelled) { *cancelled = false; }
+    // Phase 1 of prompt layout (3.3, GENI): validates the MMI1 pictures, dimensions, and image placeholder tokens,
+    // building plan.pieces (with embd == nullptr for pictures) and plan.pictures ([{start, digest, span_len}]) without
+    // running the vision tower. Encoding is deferred to encode_prompt_pictures() once reused KV length is known.
+    std::string plan_prompt_layout(const gen_req & r, prompt_plan & plan) {
         plan = prompt_plan();
         plan.n = (int64_t) r.ids.size();
         if (!r.geni) {
@@ -1905,18 +1955,19 @@ struct serve_session::impl {
         std::sort(pics.begin(), pics.end(),
                   [](const mmi1_picture & a, const mmi1_picture & b) { return a.start < b.start; });
         const int64_t n_embd = (int64_t) be.info().n_embd;
-        plan.spliced.reserve(pics.size());
+        const int32_t factor = (int32_t) opt.vision_proj->hp().factor();
+        const int32_t max_sz = (int32_t) opt.vision_proj->hp().image_size;
+        const bool use_breaks = opt.image_break >= 0 && opt.image_end >= 0 &&
+                                (int64_t) opt.image_break_embd.size() == n_embd &&
+                                (int64_t) opt.image_end_embd.size() == n_embd;
+        plan.pending_pics.reserve(pics.size());
         plan.pictures.reserve(pics.size());
         plan.token_pos.resize((size_t) plan.n);  // every input's t position (the text's are the tokens' positions)
         int64_t next   = 0;                      // the position the next input gets
         int64_t cursor = 0;
         std::string sig;
         for (size_t i = 0; i < pics.size(); ++i) {
-            if (cancel_fn && cancel_fn()) {
-                if (cancelled) { *cancelled = true; }
-                return "";
-            }
-            const mmi1_picture & p = pics[i];
+            mmi1_picture & p = pics[i];
             if (p.start < cursor || p.start >= plan.n) {
                 return strf("GENI: picture %zu is placed at %lld: it must lie inside the prompt's %lld ids and after "
                             "the picture before it (input %lld)", i + 1, (long long) p.start, (long long) plan.n,
@@ -1930,26 +1981,24 @@ struct serve_session::impl {
                                                          nullptr});
                 next += p.start - cursor;
             }
-            std::shared_ptr<const vision_output> out;
-            try {
-                out = rows_for(p.image, (int32_t) next, i, pics.size(), plan.n, req_t0, rid, cancel_fn);
-            } catch (const vision_cancelled &) {
-                if (cancelled) { *cancelled = true; }
-                return "";
-            } catch (const std::exception & e) {
-                return std::string("GENI: ") + e.what();
+            if (p.image.width <= 0 || p.image.height <= 0 ||
+                (int64_t) p.image.rgb.size() != (int64_t) p.image.width * (int64_t) p.image.height * 3) {
+                return strf("GENI: picture %zu has invalid RGB dimensions (%d x %d, %zu bytes)",
+                            i + 1, p.image.width, p.image.height, p.image.rgb.size());
             }
-            const int64_t nx = (int64_t) out->nx;
-            const int64_t ny = (int64_t) out->ny;
-            const int64_t rows = out->n_rows();
-            if (out->n_embd != n_embd) {
-                return strf("GENI: the vision tower gave rows of %d, the text model reads %lld", out->n_embd,
-                            (long long) n_embd);
+            const image_size tgt = vision_target_size(p.image.width, p.image.height, factor, max_sz);
+            if (factor <= 0 || tgt.width <= 0 || tgt.height <= 0 || (tgt.width % factor) != 0 ||
+                (tgt.height % factor) != 0) {
+                return strf("GENI: picture %zu (%d x %d) cannot be resized for vision factor %d",
+                            i + 1, p.image.width, p.image.height, factor);
             }
-            const bool use_breaks = opt.image_break >= 0 && opt.image_end >= 0 &&
-                                    (int64_t) opt.image_break_embd.size() == n_embd &&
-                                    (int64_t) opt.image_end_embd.size() == n_embd;
-            const int64_t span_len = use_breaks ? out->n_span_tokens() : rows;
+            const int64_t nx       = (int64_t) (tgt.width / factor);
+            const int64_t ny       = (int64_t) (tgt.height / factor);
+            const int64_t rows     = nx * ny;
+            const int64_t span_len = use_breaks ? ny * (nx + 1) : rows;
+            if (rows <= 0 || span_len <= 0) {
+                return strf("GENI: picture %zu (%d x %d) yielded an empty token grid", i + 1, p.image.width, p.image.height);
+            }
             if (p.start + span_len > plan.n) {
                 return strf("GENI: picture %zu needs %lld tokens from %lld; the prompt's ids hold %lld",
                             i + 1, (long long) span_len, (long long) p.start, (long long) (plan.n - p.start));
@@ -1973,16 +2022,6 @@ struct serve_session::impl {
                         }
                     }
                 }
-                std::vector<float> sp((size_t) (span_len * n_embd));
-                for (int64_t rr = 0; rr < ny; ++rr) {
-                    const float * src_row = out->embd.data() + (size_t) (rr * nx * n_embd);
-                    float *       dst_row = sp.data() + (size_t) (rr * (nx + 1) * n_embd);
-                    std::memcpy(dst_row, src_row, (size_t) (nx * n_embd) * sizeof(float));
-                    const float * sep = (rr + 1 < ny) ? opt.image_break_embd.data() : opt.image_end_embd.data();
-                    std::memcpy(dst_row + (size_t) (nx * n_embd), sep, (size_t) n_embd * sizeof(float));
-                }
-                plan.spliced.push_back(std::move(sp));
-                plan.pieces.push_back(prompt_plan::piece{p.start, span_len, nullptr, plan.spliced.back().data(), nullptr});
             } else {
                 if (opt.image_token >= 0) {
                     for (int64_t k = 0; k < rows; ++k) {
@@ -1993,10 +2032,20 @@ struct serve_session::impl {
                         }
                     }
                 }
-                plan.pieces.push_back(prompt_plan::piece{p.start, rows, nullptr, out->embd.data(), nullptr});
             }
-            plan.held.push_back(out);
-            const uint64_t digest = picture_digest(p.image);
+            const uint64_t digest    = picture_digest(p.image);
+            const size_t   piece_idx = plan.pieces.size();
+            plan.pieces.push_back(prompt_plan::piece{p.start, span_len, nullptr, nullptr, nullptr});
+            prompt_plan::pending_pic pp;
+            pp.piece_idx  = piece_idx;
+            pp.start      = p.start;
+            pp.span_len   = span_len;
+            pp.p0         = (int32_t) next;
+            pp.nx         = nx;
+            pp.ny         = ny;
+            pp.use_breaks = use_breaks;
+            pp.image      = std::move(p.image);
+            plan.pending_pics.push_back(std::move(pp));
             plan.pictures.push_back(picture_mark{p.start, digest, span_len});
             sig += strf("%016llx@%lld;", (unsigned long long) digest, (long long) next);
             if (span_len > INT32_MAX - next) {
@@ -2010,6 +2059,90 @@ struct serve_session::impl {
         }
         plan.signature = sig;
         plan.next_pos  = -1;  // NemoChonk is NoPE (linear sequence positions)
+        return "";
+    }
+
+    // Phase 2 of prompt layout: encodes only pictures whose spans extend past `reused` (pictures wholly inside the
+    // reused KV prefix never need their embeddings re-computed), fills plan.pieces[*].embd, and frees raw RGB buffers.
+    std::string encode_prompt_pictures(prompt_plan & plan, int64_t reused, clk::time_point req_t0, int64_t rid,
+                                       const std::function<bool()> & cancel_fn, bool * cancelled = nullptr) {
+        if (cancelled) { *cancelled = false; }
+        if (plan.pending_pics.empty()) {
+            return "";
+        }
+        size_t need_total = 0;
+        size_t skipped    = 0;
+        for (const prompt_plan::pending_pic & pp : plan.pending_pics) {
+            if (picture_needs_encode(pp.start, pp.span_len, reused)) {
+                ++need_total;
+            } else {
+                ++skipped;
+            }
+        }
+        if (skipped > 0) {
+            say(strf("maya-nemochonk: vision: skipped %zu of %zu picture(s) covered by reused KV prefix (%lld tokens)",
+                     skipped, plan.pending_pics.size(), (long long) reused));
+        }
+        if (need_total == 0) {
+            plan.pending_pics.clear();
+            return "";
+        }
+        const int64_t n_embd = (int64_t) be.info().n_embd;
+        plan.spliced.reserve(plan.spliced.size() + need_total);
+        plan.held.reserve(plan.held.size() + need_total);
+        size_t need_idx = 0;
+        for (prompt_plan::pending_pic & pp : plan.pending_pics) {
+            if (!picture_needs_encode(pp.start, pp.span_len, reused)) {
+                pp.image.rgb.clear();
+                pp.image.rgb.shrink_to_fit();
+                continue;
+            }
+            if (cancel_fn && cancel_fn()) {
+                if (cancelled) { *cancelled = true; }
+                plan.pending_pics.clear();
+                return "";
+            }
+            std::shared_ptr<const vision_output> out;
+            try {
+                out = rows_for(pp.image, pp.p0, need_idx, need_total, plan.n, req_t0, rid, cancel_fn);
+            } catch (const vision_cancelled &) {
+                if (cancelled) { *cancelled = true; }
+                plan.pending_pics.clear();
+                return "";
+            } catch (const std::exception & e) {
+                plan.pending_pics.clear();
+                return std::string("GENI: ") + e.what();
+            }
+            ++need_idx;
+            pp.image.rgb.clear();
+            pp.image.rgb.shrink_to_fit();
+            if (out->n_embd != n_embd) {
+                plan.pending_pics.clear();
+                return strf("GENI: the vision tower gave rows of %d, the text model reads %lld", out->n_embd,
+                            (long long) n_embd);
+            }
+            if ((int64_t) out->nx != pp.nx || (int64_t) out->ny != pp.ny) {
+                plan.pending_pics.clear();
+                return strf("GENI: vision grid mismatch (%d x %d vs planned %lld x %lld)",
+                            out->nx, out->ny, (long long) pp.nx, (long long) pp.ny);
+            }
+            if (pp.use_breaks) {
+                std::vector<float> sp((size_t) (pp.span_len * n_embd));
+                for (int64_t rr = 0; rr < pp.ny; ++rr) {
+                    const float * src_row = out->embd.data() + (size_t) (rr * pp.nx * n_embd);
+                    float *       dst_row = sp.data() + (size_t) (rr * (pp.nx + 1) * n_embd);
+                    std::memcpy(dst_row, src_row, (size_t) (pp.nx * n_embd) * sizeof(float));
+                    const float * sep = (rr + 1 < pp.ny) ? opt.image_break_embd.data() : opt.image_end_embd.data();
+                    std::memcpy(dst_row + (size_t) (pp.nx * n_embd), sep, (size_t) n_embd * sizeof(float));
+                }
+                plan.spliced.push_back(std::move(sp));
+                plan.pieces[pp.piece_idx].embd = plan.spliced.back().data();
+            } else {
+                plan.pieces[pp.piece_idx].embd = out->embd.data();
+            }
+            plan.held.push_back(std::move(out));
+        }
+        plan.pending_pics.clear();
         return "";
     }
 
@@ -2044,17 +2177,13 @@ struct serve_session::impl {
             refuse(why, r.n_ids, idx);
             return;
         }
-        // the prompt's layout: text tokens, a picture's rows, text again (3.3). A picture is read by the tower here,
-        // before anything is read into the model; STOP is checked between pictures and tower layers.
+        // the prompt's layout: validate pictures and token spans before touching cv; actual vision encoding runs
+        // after cv.prepare() so pictures wholly covered by the reused KV prefix skip the vision tower.
         prompt_plan plan;
         bool        plan_cancelled = false;
         halt        stopped_by     = halted(idx);  // a STOP that came with its GEN: nothing is read
         if (stopped_by == halt::none) {
-            auto vis_cancel = [&]() {
-                stopped_by = halted(idx);
-                return stopped_by != halt::none || out_broken;
-            };
-            why = plan_prompt(r, plan, t0, -1, vis_cancel, &plan_cancelled);
+            why = plan_prompt_layout(r, plan);
             if (!why.empty()) {
                 refuse(why, r.n_ids, idx);
                 return;
@@ -2092,6 +2221,16 @@ struct serve_session::impl {
                 ao.ablate = ablate_on;
                 cv.set_steer((cvec_on ? 1u : 0u) | (ablate_on ? 2u : 0u));  // (a change starts the conversation over)
                 reused = cv.prepare(r.ids, r.marks, ao.snap_at, opt.no_reuse || r.cold, plan.pictures);
+                if (!plan.pending_pics.empty()) {
+                    auto vis_cancel = [&]() {
+                        stopped_by = halted(idx);
+                        return stopped_by != halt::none || out_broken;
+                    };
+                    const std::string enc_why = encode_prompt_pictures(plan, reused, t0, -1, vis_cancel, &plan_cancelled);
+                    if (!enc_why.empty()) {
+                        throw error(enc_why);
+                    }
+                }
                 const std::vector<int64_t> snaps = ao.snap_at;  // the prompt's points, in id indices
                 const int32_t seq = cv.seq();
 
@@ -2102,7 +2241,7 @@ struct serve_session::impl {
                 ao.chunk      = opt.prefill_chunk;
                 logits.clear();
                 int64_t done_before = 0;  // the inputs of the pieces before this one (from `reused` on)
-                bool    quiet       = stopped_by != halt::none || out_broken;
+                bool    quiet       = plan_cancelled || stopped_by != halt::none || out_broken;
                 for (size_t pi = 0; !quiet && pi < plan.pieces.size(); ++pi) {
                     const prompt_plan::piece & pc = plan.pieces[pi];
                     if (pc.at + pc.n <= reused) {
@@ -2116,6 +2255,9 @@ struct serve_session::impl {
                         pin.tokens = pc.tokens + skip;
                         pin.pos    = pc.pos ? pc.pos + skip : nullptr;
                     } else {
+                        if (pc.embd == nullptr) {
+                            throw error("serve: picture piece missing embeddings");
+                        }
                         pin.embd = pc.embd + skip * (int64_t) be.info().n_embd;
                         pin.pos  = pc.pos ? pc.pos + 4 * skip : nullptr;
                     }
@@ -2769,6 +2911,22 @@ struct serve_session::impl {
             }
             s.prepared = true;
             s.wait_on  = -1;
+            if (!s.plan.pending_pics.empty()) {
+                bool enc_cancelled = false;
+                auto vis_cancel = [&]() { return halted_rid(s.rid) != halt::none || out_broken; };
+                const std::string enc_why = encode_prompt_pictures(s.plan, s.reused, s.t0, s.rid, vis_cancel,
+                                                                   &enc_cancelled);
+                if (enc_cancelled) {
+                    s.stopped_by = halted_rid(s.rid);
+                    s.finish     = "cancel";
+                    s.prompt_ms  = ms_between(s.t0, clk::now());
+                    slot_end(s);
+                    return 0;
+                }
+                if (!enc_why.empty()) {
+                    throw error(enc_why);
+                }
+            }
         }
         const int64_t total = (int64_t) s.r.ids.size() - s.reused;
         const int64_t off   = s.reused + s.off;  // the id index the next input is
@@ -2804,6 +2962,9 @@ struct serve_session::impl {
             pin.tokens = pc->tokens + skip;
             pin.pos    = pc->pos ? pc->pos + skip : nullptr;
         } else {
+            if (pc->embd == nullptr) {
+                throw error("serve: picture piece missing embeddings");
+            }
             pin.embd = pc->embd + skip * (int64_t) be.info().n_embd;
             pin.pos  = pc->pos ? pc->pos + 4 * skip : nullptr;
         }
@@ -3374,26 +3535,10 @@ struct serve_session::impl {
         }
         s.rid      = rid;
         s.r        = std::move(tmp);
-        const clk::time_point admit_t0 = clk::now();
-        // the prompt's layout (3.3): a picture is read by the tower here, before the slot is taken
-        s.plan          = prompt_plan();
-        bool plan_cancelled = false;
-        auto vis_cancel = [&]() { return halted_rid(rid) != halt::none || out_broken; };
-        const std::string plan_why = plan_prompt(s.r, s.plan, admit_t0, rid, vis_cancel, &plan_cancelled);
-        if (plan_cancelled) {
-            const int64_t n_ids = (int64_t) s.r.ids.size();
-            const double  ms    = ms_between(admit_t0, clk::now());
-            std::string   tail;
-            if (s.r.draft.on()) {
-                tail = draft_stats().dp_line(std::to_string(rid) + " ") + "\n";
-            }
-            s.r                 = gen_req();
-            s.rid               = -1;
-            ch->done_rid(rid);
-            emit(tail + strf("DONE %lld 0 %lld %s 0.0 cancel 0 0 0 0 0\n",
-                             (long long) rid, (long long) n_ids, num(ms, 1).c_str()));
-            return;
-        }
+        // the prompt's layout (3.3): validate pictures and token spans before taking the slot; encoding runs in
+        // prompt_step once s.reused is known so pictures covered by reused KV skip the vision tower.
+        s.plan                     = prompt_plan();
+        const std::string plan_why = plan_prompt_layout(s.r, s.plan);
         if (!plan_why.empty()) {
             const int64_t n_ids = s.r.n_ids;
             s.r                 = gen_req();

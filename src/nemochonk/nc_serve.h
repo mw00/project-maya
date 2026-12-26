@@ -76,8 +76,10 @@
 #include <cstdint>
 #include <functional>
 #include <iosfwd>
+#include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace nc {
@@ -189,8 +191,113 @@ struct serve_options {
     std::string vision_off;           // why a --mmproj this start was given leaves pictures off
     int         vision_threads = 0;   // CPU threads for vision tower (0: backend's)
     int         vision_gpu     = -1;  // >= 0: run vision tower on demand on this GPU
+    uint64_t    vision_cache_bytes = UINT64_MAX;  // UINT64_MAX: auto from host RAM / MAYA_NC_VISION_CACHE_MIB; 0: off
     std::vector<float> image_break_embd;  // token_embd row for image_break (spliced at row ends)
     std::vector<float> image_end_embd;    // token_embd row for image_end (spliced at last row end)
+};
+
+// Returns true when a picture covering prompt inputs [start, start + span_len) extends past the reused KV prefix
+// and therefore still needs vision-tower embeddings; pictures with start + span_len <= reused are already in KV.
+inline bool picture_needs_encode(int64_t start, int64_t span_len, int64_t reused) {
+    return start + span_len > reused;
+}
+
+// Adaptive host RAM budget for the vision picture embedding cache when MAYA_NC_VISION_CACHE_MIB is unset:
+// 1/32 of host RAM clamped to [512 MiB, 4096 MiB] (2048 MiB fallback when host RAM is unknown).
+inline uint64_t default_vision_cache_bytes(uint64_t host_ram_bytes) {
+    constexpr uint64_t kMin      = UINT64_C(512) << 20;
+    constexpr uint64_t kMax      = UINT64_C(4096) << 20;
+    constexpr uint64_t kFallback = UINT64_C(2048) << 20;
+    if (host_ram_bytes == 0) {
+        return kFallback;
+    }
+    const uint64_t share = host_ram_bytes / 32u;
+    if (share < kMin) {
+        return kMin;
+    }
+    if (share > kMax) {
+        return kMax;
+    }
+    return share;
+}
+
+// Bounded LRU cache for encoded vision picture outputs (keyed by pixel digest).
+// Entries larger than cap_bytes (or when cap_bytes == 0) are not stored, avoiding full-cache wipes.
+template <typename T>
+class picture_lru_cache {
+  public:
+    struct entry {
+        T        value;
+        uint64_t bytes = 0;
+        uint64_t used  = 0;
+    };
+
+    explicit picture_lru_cache(uint64_t cap_bytes = UINT64_C(2048) << 20, size_t max_entries = 512)
+        : cap_bytes_(cap_bytes), max_entries_(max_entries) {}
+
+    void set_limits(uint64_t cap_bytes, size_t max_entries = 512) {
+        cap_bytes_   = cap_bytes;
+        max_entries_ = max_entries;
+        evict_to_fit(max_entries_, cap_bytes_);
+    }
+
+    uint64_t cap_bytes() const { return cap_bytes_; }
+    size_t   max_entries() const { return max_entries_; }
+    uint64_t bytes() const { return bytes_; }
+    size_t   size() const { return map_.size(); }
+
+    const T * find(const std::string & key) {
+        auto it = map_.find(key);
+        if (it == map_.end()) {
+            return nullptr;
+        }
+        it->second.used = ++clock_;
+        return &it->second.value;
+    }
+
+    bool put(const std::string & key, T value, uint64_t entry_bytes) {
+        if (cap_bytes_ == 0 || max_entries_ == 0 || entry_bytes > cap_bytes_) {
+            return false;
+        }
+        auto existing = map_.find(key);
+        if (existing != map_.end()) {
+            bytes_ -= existing->second.bytes;
+            map_.erase(existing);
+        }
+        evict_to_fit(max_entries_ - 1, cap_bytes_ - entry_bytes);
+        entry e;
+        e.value   = std::move(value);
+        e.bytes   = entry_bytes;
+        e.used    = ++clock_;
+        bytes_   += entry_bytes;
+        map_[key] = std::move(e);
+        return true;
+    }
+
+    void clear() {
+        map_.clear();
+        bytes_ = 0;
+    }
+
+  private:
+    void evict_to_fit(size_t target_entries, uint64_t target_bytes) {
+        while (!map_.empty() && (map_.size() > target_entries || bytes_ > target_bytes)) {
+            auto lru = map_.begin();
+            for (auto q = map_.begin(); q != map_.end(); ++q) {
+                if (q->second.used < lru->second.used) {
+                    lru = q;
+                }
+            }
+            bytes_ -= lru->second.bytes;
+            map_.erase(lru);
+        }
+    }
+
+    std::map<std::string, entry> map_;
+    uint64_t                     cap_bytes_   = 0;
+    size_t                       max_entries_ = 0;
+    uint64_t                     bytes_       = 0;
+    uint64_t                     clock_       = 0;
 };
 
 // --- what nc_main decides at the start (here, where test_serve reaches it) -----------------------------------------
