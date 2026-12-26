@@ -110,6 +110,7 @@ Rows: 126 (done 32, partial 23, planned 35, open 2, n/a 34).
 | `nc-small-step-kernels` | NemoChonk Nano's decode kernels for steps of 3 to 8 rows (BF16 row groups, routed MXFP4 experts) | - | n/a: maya-nemochonk's own engine path (opt-in, CUDA); maya-qwen4moe has its own | - | - | - | - | - | - | - |
 | `nc-ssd-prefill` | NemoChonk Nano SSD-tier prefill acceleration (MAYA_NC_SSD_THREADS, MAYA_NC_SSD_HOST_MOE, MAYA_NC_SSD_PREFETCH) | - | n/a: maya-nemochonk's own SSD-tier expert staging and opt-in prefill acceleration | - | - | - | - | - | - | - |
 | `nc-startup` | NemoChonk Nano's faster start: per-GPU upload threads, prefault, background unmap, states while idle, slot check at take-back | - | n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning | - | - | - | - | - | - | - |
+| `nc-tp-cpu` | NemoChonk multi-dGPU tensor parallel with whole VRAM experts and NUMA CPU-RAM overflow (MAYA_NC_TP_CPU) | - | n/a: maya-nemochonk's own opt-in multi-dGPU TP + CPU offload path | - | - | - | - | - | - | - |
 | `nc-tp-idx0` | NemoChonk Nano's TP sparse index on GPU 0 only, selections broadcast over P2P (MAYA_NC_TP_IDX0) | - | n/a: maya-nemochonk's own sparse indexer under tensor parallel (a CUDA-only opt-in) | - | - | - | - | - | - | - |
 | `nc-vision-gpu` | NemoChonk Nano's vision tower GPU choice and picture cache budget (MAYA_NC_VISION_GPU, MAYA_NC_VISION_CACHE_MIB) | - | n/a: maya-nemochonk's own on-demand vision tower and host picture cache | - | - | - | - | - | - | - |
 | `numa` | NUMA placement of the CPU lane and its memory | maya, ds4, ik2 | partial: the OS layer reads the host's NUMA nodes, CPU groups and affinity and is tested (tests/qwen4moe/test_os.cpp test_numa / test_groups / test_affinity); nothing places the CPU lane or its memory yet - the layer is not linked into the engine: GPU backend (G12), 3A (NUMA placement) | `file:src/qwen4moe/q4_os.h` | `tests/qwen4moe/test_os.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
@@ -710,6 +711,12 @@ NemoChonk Nano SSD-tier prefill acceleration (MAYA_NC_SSD_THREADS, MAYA_NC_SSD_H
 NemoChonk Nano's faster start: per-GPU upload threads, prefault, background unmap, states while idle, slot check at take-back
 
 - docs/SETTINGS.md: 5 rows: `MAYA_NC_PREFAULT`, `MAYA_NC_SEQ_PREALLOC_BG`, `MAYA_NC_SLOT_CHECK_AT_LOAD`, `MAYA_NC_UNMAP_BG`, `MAYA_NC_UPLOAD_THREADS`
+
+### nc-tp-cpu
+
+NemoChonk multi-dGPU tensor parallel with whole VRAM experts and NUMA CPU-RAM overflow (MAYA_NC_TP_CPU)
+
+- docs/SETTINGS.md: 5 rows: `MAYA_NC_RAM_SKIP_FROM`, `MAYA_NC_RAM_SKIP_TO`, `MAYA_NC_RAM_SKIP_W`, `MAYA_NC_TP_CPU`, `MAYA_NC_TP_CPU_ROOM_MIB`
 
 ### nc-tp-idx0
 
@@ -2650,6 +2657,11 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | --- | --- | --- |
 | `--repeatable, MAYA_NC_REPEATABLE` | shared | repeatable |
 | `MAYA_NC_DRAFT_PROG_CONF` | shared | draft-length |
+| `MAYA_NC_TP_CPU` | shared | nc-tp-cpu |
+| `MAYA_NC_TP_CPU_ROOM_MIB` | shared | nc-tp-cpu |
+| `MAYA_NC_RAM_SKIP_W` | shared | nc-tp-cpu |
+| `MAYA_NC_RAM_SKIP_FROM` | shared | nc-tp-cpu |
+| `MAYA_NC_RAM_SKIP_TO` | shared | nc-tp-cpu |
 
 #### NemoChonk Nano: the vision tower's GPU (`MAYA_NC_VISION_GPU`, opt-in)
 
