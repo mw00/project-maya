@@ -108,11 +108,17 @@ export const otherGpus = (m) => {
 const helperGpu = (g) => html`<span class="mdl-gpu is-helper" title="Experts helper: used automatically in a mixed run; not a lead GPU">
   <span class="mdl-gpu__box">${html`<${Icon} name="info" sm/>`}</span>
   <span><b>${GPU_VENDOR[g.backend] || g.backend} \u00b7 helper</b><span>${[shortGpu(g.name), g.vram_gb ? `${fmt(g.vram_gb)} GB` : null].filter(Boolean).join(" \u00b7 ")}</span></span></span>`;
-// a card of another engine: in the row, not pickable, said why
-const offGpu = (g) => html`<span class="mdl-gpu is-off" role="checkbox" aria-checked="false" aria-disabled="true"
-  title=${`${GPU_VENDOR[g.backend] || g.backend}: not supported by this engine yet`}>
+// a card of another engine: in the row, not pickable, said why.  NemoChonk's NVIDIA plan can use the Intel Arc only
+// through its Intel plan's mixed run, which is a different config: say so instead of "not supported".
+const offGpu = (g, m) => {
+  const mixed = m && m.family === "nemochonk" && m.backend === "cuda" && g.backend === "intel"
+    ? "Both GPUs: pick the Intel Arc (SYCL) plan above (the Arc leads, the NVIDIA card computes the experts)"
+    : null;
+  return html`<span class="mdl-gpu is-off" role="checkbox" aria-checked="false" aria-disabled="true"
+  title=${mixed || `${GPU_VENDOR[g.backend] || g.backend}: not supported by this engine yet`}>
   <span class="mdl-gpu__box"></span>
-  <span><b>${GPU_VENDOR[g.backend] || g.backend}</b><span>${[shortGpu(g.name), g.vram_gb ? `${fmt(g.vram_gb)} GB` : null, "not supported by this engine yet"].filter(Boolean).join(" \u00b7 ")}</span></span></span>`;
+  <span><b>${GPU_VENDOR[g.backend] || g.backend}</b><span>${[shortGpu(g.name), g.vram_gb ? `${fmt(g.vram_gb)} GB` : null, mixed ? "both GPUs: its Intel plan" : "not supported by this engine yet"].filter(Boolean).join(" \u00b7 ")}</span></span></span>`;
+};
 const setUpOn = (w) => {
   const d = w ? new Date(String(w).replace(" ", "T")) : null;
   return d && !Number.isNaN(d.getTime()) ? `set up ${d.toLocaleDateString([], {month: "short", day: "numeric"})}` : null;
@@ -486,7 +492,7 @@ function rawFieldsOf(m, d) {
         onClick=${() => { if (on && d.gpus.length === 1) return; setDraft({gpus: on ? d.gpus.filter((x) => x !== g.index) : [...d.gpus, g.index].sort((a, b) => a - b)}); }}>
         <span class="mdl-gpu__box">${on ? html`<${Icon} name="check" sm/>` : null}</span>
         <span><b>GPU ${g.index}</b><span>${[shortGpu(g.name), g.vram_gb ? `${fmt(g.vram_gb)} GB` : null].filter(Boolean).join(" \u00b7 ") || "on this PC"}</span></span></button>`;
-    })}${helperGpus(m).map(helperGpu)}${otherGpus(m).map(offGpu)}</div>`;
+    })}${helperGpus(m).map(helperGpu)}${otherGpus(m).map((g) => offGpu(g, m))}</div>`;
   let gpus = html`<${Row} k="gpus" label="GPUs" flag="gpu" changed=${ch("gpus")} hint=${gpuHint}
     below=${html`${gpuCards()}${gpuUseBlock()}`}/>`;
   // One model, more than one engine build: the GPUs row is the engine chooser - each offered GPU/engine plan is a
@@ -787,7 +793,7 @@ function ik2Fields(m, d, ch) {
       return html`<button type="button" role=${two ? "checkbox" : "radio"} aria-checked=${String(on)} class="mdl-gpu" onClick=${() => setDraft({gpus: pick(g.index)})}>
         <span class="mdl-gpu__box">${on ? html`<${Icon} name="check" sm/>` : null}</span>
         <span><b>GPU ${g.index}</b><span>${[shortGpu(g.name), g.vram_gb ? `${fmt(g.vram_gb)} GB` : null].filter(Boolean).join(" · ") || "on this PC"}</span></span></button>`;
-    })}${otherGpus(m).map(offGpu)}</div>`}/>`;
+    })}${otherGpus(m).map((g) => offGpu(g, m))}</div>`}/>`;
   return [
     {label: "Model", rows: [
       contextRow(m, d, ch, {vram: kvb}, ["kv"],
