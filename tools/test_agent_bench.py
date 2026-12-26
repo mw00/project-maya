@@ -84,6 +84,25 @@ def req(kind, t_send, t_first, t_done, prompt, cached, out, read_ms=None):
 
 
 class SummaryTest(unittest.TestCase):
+    def test_two_request_tail_percentiles_are_not_below_medians(self):
+        samples = [req("turn", 0, 1, 4, 1000, 0, 100),
+                   req("turn", 5, 14, 25, 1000, 0, 100)]
+        result = ab.summarize(samples, 0, 30)
+        self.assertGreaterEqual(result["latency_p90"], result["latency_median"])
+        self.assertGreaterEqual(result["ttft_p90"], result["ttft_median"])
+        self.assertLessEqual(result["decode_p10"], result["decode_median"])
+
+    def test_percentiles_interpolate_between_two_samples(self):
+        self.assertAlmostEqual(ab.pct([10.0, 20.0], 0.9), 19.0)
+        self.assertAlmostEqual(ab.pct([20.0, 10.0], 0.1), 11.0)
+        self.assertEqual(ab.pct([10.0, 20.0], 0.5), 15.0)
+
+    def test_percentile_empty_single_and_endpoints(self):
+        self.assertIsNone(ab.pct([], 0.9))
+        self.assertEqual(ab.pct([7.0], 0.9), 7.0)
+        self.assertEqual(ab.pct([20.0, 10.0], 0), 10.0)
+        self.assertEqual(ab.pct([20.0, 10.0], 1), 20.0)
+
     def test_window_rates_and_bins(self):
         reqs = [req("turn", 10, 12, 20, 5000, 0, 100),                 # ends in the warm-up: left out
                 req("turn", 150, 151, 161, 70000, 69000, 101),          # 1000 new tokens in 1 s, 100 tokens in 10 s
