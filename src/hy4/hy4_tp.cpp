@@ -1,6 +1,7 @@
 // src/hy4/hy4_tp.cpp - maya-hy4's tensor parallel: the host's threads (see hy4_tp.hpp).
 #include "hy4_tp.hpp"
 #include "hy4_tp_affinity.hpp"
+#include "hy4_tp_summer_plan.hpp"
 #include "hy4_lane.hpp"
 
 #include <algorithm>
@@ -252,9 +253,21 @@ const bool g_f16c = has_f16c_avx2();
 }  // namespace
 
 void Summer::run16(size_t r0, size_t r1) const {
-    std::vector<float> acc((size_t) E_);
-    std::vector<const uint16_t*> p((size_t) n_parts_);
-    std::vector<float> sc((size_t) n_parts_);
+    if (r0 == r1) return;
+    // The caller and helpers keep their own scratch between sums. No shared row or per-job allocation.
+    static thread_local std::vector<float> acc, sc;
+    static thread_local std::vector<const uint16_t*> p;
+    if (acc.size() < (size_t) E_) acc.resize((size_t) E_);
+    if (p.size() < (size_t) n_parts_) p.resize((size_t) n_parts_);
+    if (sc.size() < (size_t) n_parts_) sc.resize((size_t) n_parts_);
+    [[maybe_unused]] bool use_f16c = false;
+#if HY4_X86
+    use_f16c = g_f16c && E_ % 8 == 0;
+#endif
+#if defined(HY4_TP_HOST_ONLY)
+    if (summer_test::force_scalar) use_f16c = false;
+    if (summer_test::observe_rows) summer_test::observe_rows(r0, r1, use_f16c);
+#endif
     for (size_t r = r0; r < r1; ++r) {
         for (int j = 0; j < n_parts_; ++j) {
             p[(size_t) j] = parts16_ + (size_t) j * stride_ + r * (size_t) E_;
@@ -262,7 +275,7 @@ void Summer::run16(size_t r0, size_t r1) const {
         }
         int k0 = 0;
 #if HY4_X86
-        if (g_f16c && E_ % 8 == 0) {
+        if (use_f16c) {
             row16_f16c(p.data(), sc.data(), n_parts_, E_, acc.data());
             k0 = E_;
         }
@@ -280,7 +293,7 @@ void Summer::run16(size_t r0, size_t r1) const {
         const float inv = 1.0f / f;
         uint16_t* o = out16_ + r * (size_t) E_;
 #if HY4_X86
-        if (g_f16c && E_ % 8 == 0) {
+        if (use_f16c) {
             pack16_f16c(acc.data(), E_, inv, o);
             continue;
         }
@@ -607,13 +620,15 @@ void Summer::windows_solo(bool on) {
 }
 void Summer::go(size_t n) {
     const int threads = (int) th_.size() + 1;
-    if (th_.empty() || ((mode_ == 4 || mode_ == 5) && solo_) || (mode_ != 3 && n < 2 * kPerThread) || (mode_ == 3 && n < 4)) {   // (a token's few thousand values: the caller alone)
-        per_ = n;
-        run(0, n);
-        return;
+    int act = 1;
+    if (mode_ == 3) {
+        const auto plan = plan_sum16(n, threads);
+        per_ = plan.per;
+        act = plan.active;
+    } else if (!th_.empty() && !((mode_ == 4 || mode_ == 5) && solo_) && n >= 2 * kPerThread) {
+        per_ = std::max(kPerThread, ((n + (size_t) threads - 1) / (size_t) threads + 15) / 16 * 16);
+        act = std::min(threads, (int) ((n + per_ - 1) / per_));
     }
-    per_ = std::max(kPerThread, ((n + (size_t) threads - 1) / (size_t) threads + 15) / 16 * 16);
-    const int act = std::min(threads, (int) ((n + per_ - 1) / per_));
     if (act <= 1) {
         per_ = n;
         run(0, n);
