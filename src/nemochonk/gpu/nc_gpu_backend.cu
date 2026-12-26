@@ -21797,6 +21797,16 @@ static int env_flag(const char * name) {
     return -1;
 }
 
+// MAYA_NC_DENSE_IQ_BF16=1 (opt-in, CUDA only): see dense_iq_to_bf16.
+static bool dense_iq_bf16_enabled() {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    static const bool on = (env_flag("MAYA_NC_DENSE_IQ_BF16") == 1);
+    return on;
+#else
+    return false;
+#endif
+}
+
 // MAYA_NC_Q8_FLOAT=1 (CUDA): a Q8_0 dense matrix outside the experts is read with FP32 activations at 1 to 8 rows
 // (gemm_q8f_*). Unset: the int8-activation kernels as before.
 [[maybe_unused]] static bool nc_q8_float() {
@@ -21921,6 +21931,19 @@ static void hip_linux_prefilter_visible_devices(const cuda_backend_options & opt
 
 static constexpr int kBatchMax = 64;
 static constexpr int kVerifyWindow = 8;
+
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+// MAYA_NC_DENSE_IQ_BF16=1: FP16 -> BF16, round to nearest even, for the dense IQ / K-quant matrices that are
+// dequantized once at load (dense_iq_to_bf16) instead of on every token.
+__global__ void f16_to_bf16_kernel(const __half * __restrict__ src, uint16_t * __restrict__ dst, size_t total) {
+    const size_t idx = (size_t) blockIdx.x * (size_t) blockDim.x + (size_t) threadIdx.x;
+    if (idx >= total) { return; }
+    const float f = __half2float(src[idx]);
+    uint32_t u = __float_as_uint(f);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    dst[idx] = (uint16_t) (u >> 16);
+}
+#endif
 
 struct DevMat {
     uint8_t *      d = nullptr;
@@ -22631,8 +22654,16 @@ class cuda_backend final : public backend {
         std::vector<uint64_t> layer_exp_bytes(n_layer_, 0);
         uint64_t              global_bytes = 0;
         uint64_t              mtp_mand_bytes = 0, mtp_exp_bytes = 0;
-        auto add_t_bytes = [](const gguf_tensor * t, uint64_t & dst) {
-            if (t) { dst += t->nbytes; }
+        // MAYA_NC_DENSE_IQ_BF16=1: a dense IQ / K-quant matrix also keeps a BF16 copy (dense_iq_to_bf16), so the
+        // planner counts it here; the predicate must match dense_iq_to_bf16.
+        const bool dense_iq_bf16_plan = dense_iq_bf16_enabled();
+        auto add_t_bytes = [dense_iq_bf16_plan](const gguf_tensor * t, uint64_t & dst) {
+            if (!t) { return; }
+            dst += t->nbytes;
+            if (dense_iq_bf16_plan && t->n_dims == 2 && iq_gpu_is_iq_or_k(t->type) && t->ne[0] > 0 && t->ne[1] > 0 &&
+                (t->ne[0] % 256) == 0 && (uint64_t) t->ne[0] * (uint64_t) t->ne[1] <= ((uint64_t) 1 << 28)) {
+                dst += (uint64_t) t->ne[0] * (uint64_t) t->ne[1] * 2u;
+            }
         };
         auto add_f_bytes = [](const gguf_tensor * t, uint64_t & dst) {
             if (t) { dst += (uint64_t) t->nelements() * sizeof(float); }
@@ -24278,6 +24309,60 @@ class cuda_backend final : public backend {
             std::lock_guard<std::mutex> lk(up_alloc_m);
             allocs_.emplace_back(di, p);
         };
+        // Opt-in MAYA_NC_DENSE_IQ_BF16=1 (CUDA): a dense (non-expert) 2-D IQ / K-quant matrix is dequantized ONCE here to
+        // BF16 and served by the BF16 kernels. Without it every prompt token runs launch_dense_dp4a_impl on the packed
+        // weights (issue #2265: 525 tok/s prompt reading with the GSQ-RCO IQ3_XXS Nano file, 2,300 with the MXFP4 one).
+        // Under tensor parallel it is also a correctness fix: the packed dense slices misread long prompts (issue in the
+        // PR). Costs VRAM (n_in * n_out * 2 bytes a matrix; the planner counts it in add_t_bytes).
+        auto dense_iq_to_bf16 = [&](DevMat dm, int di, uint64_t & up, bool free_src = false) -> DevMat {
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
+            (void) di;
+            (void) up;
+            (void) free_src;
+            return dm;
+#else
+            if (!dense_iq_bf16_enabled() || !dm.d || !iq_gpu_is_iq_or_k(dm.type) || dm.n_in <= 0 || dm.n_out <= 0 ||
+                (dm.n_in % 256) != 0) {
+                return dm;
+            }
+            const size_t elems = (size_t) dm.n_in * (size_t) dm.n_out;
+            if (elems > ((size_t) 1 << 28)) { return dm; }   // experts and other huge tensors stay packed
+            cudaSetDevice(devs_[(size_t) di].runtime);
+            __half *   tmp = nullptr;
+            uint16_t * dst = nullptr;
+            if (cudaMalloc(&tmp, elems * 2) != cudaSuccess) { cudaGetLastError(); return dm; }
+            if (cudaMalloc(&dst, elems * 2) != cudaSuccess) { cudaGetLastError(); cudaFree(tmp); return dm; }
+            iq_gpu_dequant_to_f16(dm.type, dm.d, tmp, 0, (int) dm.n_out, (int) dm.n_in, 1.0f, nullptr);
+            f16_to_bf16_kernel<<<(unsigned) ((elems + 255) / 256), 256>>>(tmp, dst, elems);
+            NCCK(cudaGetLastError());
+            NCCK(cudaDeviceSynchronize());
+            cudaFree(tmp);
+            push_alloc(di, reinterpret_cast<uint8_t *>(dst));
+            up += elems * 2;
+            if (free_src) {   // the packed copy was allocated for this matrix alone: give its VRAM back
+                uint8_t * old = dm.d;
+                bool      mine = false;
+                {
+                    std::lock_guard<std::mutex> lk(up_alloc_m);
+                    for (size_t ai = allocs_.size(); ai-- > 0;) {
+                        if (allocs_[ai].first == di && allocs_[ai].second == old) {
+                            allocs_.erase(allocs_.begin() + (std::ptrdiff_t) ai);
+                            mine = true;
+                            break;
+                        }
+                    }
+                }
+                if (mine) { cudaFree(old); }
+            }
+            dm.d = reinterpret_cast<uint8_t *>(dst);
+            dm.type = T_BF16;
+            dm.rb = row_bytes(T_BF16, dm.n_in);
+            dm.expert_stride = dm.rb * (uint64_t) dm.n_out;
+            dm.q8_q = nullptr;
+            dm.q8_d = nullptr;
+            return dm;
+#endif
+        };
         auto upload_raw_dev = [&](const gguf_tensor & t, int di, uint64_t & up) -> uint8_t * {
             cudaSetDevice(devs_[(size_t) di].runtime);
             uint8_t * p = nullptr;
@@ -24373,6 +24458,7 @@ class cuda_backend final : public backend {
             dm.n_out = tp->ne[1];
             dm.rb = row_bytes(tp->type, tp->ne[0]);
             dm.expert_stride = dm.rb * (uint64_t) tp->ne[1];
+            if (tp->n_dims == 2) { dm = dense_iq_to_bf16(dm, di, up, true); }
             return dm;
         };
         auto upload_row_slice = [&](const gguf_tensor * tp, int di, int64_t row0, int64_t n_rows,
@@ -24396,6 +24482,7 @@ class cuda_backend final : public backend {
             dm.n_out = n_rows;
             dm.rb = rb;
             dm.expert_stride = nb;
+            dm = dense_iq_to_bf16(dm, di, up, true);   // the tensor-parallel slices; frees the packed slice
             return dm;
         };
         auto upload_col_slice = [&](const gguf_tensor * tp, int di, int64_t col0, int64_t n_cols,
@@ -24424,6 +24511,7 @@ class cuda_backend final : public backend {
             dm.n_out = tp->ne[1];
             dm.rb = rb_loc;
             dm.expert_stride = nb;
+            dm = dense_iq_to_bf16(dm, di, up, true);   // the tensor-parallel slices; frees the packed slice
             return dm;
         };
         auto upload_multi_row_slice = [&](const gguf_tensor * tp, int di, int n_blocks, int64_t block_rows,
@@ -24453,6 +24541,7 @@ class cuda_backend final : public backend {
             dm.n_out = n_out_tot;
             dm.rb = rb;
             dm.expert_stride = nb;
+            dm = dense_iq_to_bf16(dm, di, up, true);   // the tensor-parallel slices; frees the packed slice
             return dm;
         };
         auto upload_vec_slice = [&](const gguf_tensor * tp, int di, int64_t off, int64_t cnt, uint64_t & up) -> float * {
@@ -24562,6 +24651,7 @@ class cuda_backend final : public backend {
                 dm.n_out = tp->ne[1];
                 dm.rb = row_bytes(tp->type, tp->ne[0]);
                 dm.expert_stride = dm.rb * (uint64_t) tp->ne[1];
+                if (tp->n_dims == 2) { dm = dense_iq_to_bf16(dm, di, uploaded_vram); }
                 return dm;
             };
             auto mat_meta = [&](const gguf_tensor * tp) -> DevMat {
