@@ -20,6 +20,7 @@
 #include "ds4_ablate.hpp"
 #include "ds4_fly.hpp"
 #include "ds4_pdl.cuh"   // (MAYA_DS4_GRAPHS: the launch hooks the window's graphs journal through)
+#include "ds4_attn_split_rule.hpp"
 #include "../core/ablate_capture.hpp"   // (MAYA_ABLATE_CAPTURE: the direction fitting's read-out)
 #include "ds4_engram_io.hpp"
 #include "ds4_draft_placement.hpp"
@@ -6790,6 +6791,20 @@ struct Model::Impl {
             d.attn_scr.max_t = kAttnScratchT;
             d.attn_scr.cap = (int) topk_stride();
             if (!dalloc(d, d.attn_scr.rows, (size_t) kAttnScratchT * topk_stride() * g.hd, err)) return false;
+            // (MAYA_DS4_ATTN_SPLIT) the split-KV path's part scratch: sized for the window ring's rows plus
+            // the pack's whole top-k selection (a query never holds more), a chunk a kAttnSplitRows rows.  Allocated
+            // only when the switch is on - off, the fields stay null and the few-queries path stays the incumbent's.
+            if (attn_split_env_on(std::getenv("MAYA_DS4_ATTN_SPLIT"), std::getenv("DS4_ATTN_SPLIT"))) {
+                d.attn_scr.split_nsplit =
+                    (int) ((g.win + topk_stride() + kAttnSplitRows - 1) / kAttnSplitRows);
+                const size_t ap = (size_t) kAttnScratchT * g.heads * d.attn_scr.split_nsplit;
+                if (!dalloc(d, d.attn_scr.split_part, ap * 512, err) ||
+                    !dalloc(d, d.attn_scr.split_ml, ap * 2, err))
+                    return false;
+                std::fprintf(stderr, "ds4: split-KV attention on: %d heads, a chunk %d rows, %d chunks (%.1f MB a query set)\n",
+                             g.heads, kAttnSplitRows, d.attn_scr.split_nsplit,
+                             (double) (ap * (512 + 2) * 4) / 1048576.0);
+            }
             if (tp > 0) d.tks.T = (int) kTksRows, d.tks.P = (int) tp, d.tks.K = g.ix_topk;
             else d.tks.T = 0, d.tks.P = 0, d.tks.K = 0;
             if ((decode_trim & 1) && !(dalloc(d, d.shq8, (size_t) kWin * g.ff, err) &&
