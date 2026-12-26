@@ -39538,6 +39538,11 @@ class cuda_backend final : public backend {
                 host_vram_lookups_ += (uint64_t) T * (uint64_t) k_;
             }
 #endif
+            // MAYA_NC_SSD_AHEAD on the one-device path (the 8060S alone): the next block's guess, as the helper layout
+            // makes it - queued behind this block's router (its logits are consumed by the top-k above), read back by
+            // the sync in stage_ssd_experts_if_needed below, posted to the lookahead thread after this block's reads.
+            // Without it ssd_ahead_post finds no guess in a decode round and advises nothing
+            if (ssd_ahead_on_ && l.has_ssd) { ssd_ahead_launch_guess(l, w, T, st); }
         }
         bool moe_done = false;
         bool moe_reduced = false;
