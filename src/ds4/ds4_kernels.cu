@@ -7504,7 +7504,7 @@ void hc_post_inplace(const float* y, float* h, const float* post, const float* c
                      cudaStream_t s, float* h_inv, float eps,
                      const float* next_pre, const float* next_w, float* next_x, uint16_t* next_x16) {
     if (next_x != nullptr && next_pre != nullptr && hc == 4 && dim <= 8192) {
-        if ((dim & 7) == 0 && (((uintptr_t) y | (uintptr_t) h | (uintptr_t) next_x | (uintptr_t) next_w) & 31u) == 0u &&
+        if (T > 16 && (dim & 7) == 0 && (((uintptr_t) y | (uintptr_t) h | (uintptr_t) next_x | (uintptr_t) next_w) & 31u) == 0u &&
             (next_x16 == nullptr || ((uintptr_t) next_x16 & 15u) == 0u)) {
             pdl_launch(hc_post_inplace4_inv_vec8_kernel<true>, T, 256, 0, s, y, h, post, comb, dim, h_inv, eps,
                        next_pre, next_w, next_x, next_x16);
@@ -7515,7 +7515,7 @@ void hc_post_inplace(const float* y, float* h, const float* post, const float* c
         return;
     }
     if (h_inv != nullptr && hc == 4) {
-        if (dim <= 8192 && (dim & 7) == 0 && (((uintptr_t) y | (uintptr_t) h) & 31u) == 0u) {
+        if (T > 16 && dim <= 8192 && (dim & 7) == 0 && (((uintptr_t) y | (uintptr_t) h) & 31u) == 0u) {
             pdl_launch(hc_post_inplace4_inv_vec8_kernel<false>, T, 256, 0, s, y, h, post, comb, dim, h_inv, eps,
                        nullptr, nullptr, nullptr, nullptr);
             return;
@@ -9781,7 +9781,7 @@ void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, in
         const int t0 = p0 / r4, nt = (p1 - p0) / r4;
         if (nt <= 0) return;
         const bool pn = hc->next_x != nullptr && hc->next_pre != nullptr;
-        const bool vec8 = hc->dim <= 8192 && (hc->dim & 7) == 0 && (((uintptr_t) y16 & 15u) == 0u) &&
+        const bool vec8 = nt > 16 && hc->dim <= 8192 && (hc->dim & 7) == 0 && (((uintptr_t) y16 & 15u) == 0u) &&
                           (((uintptr_t) hc->h & 31u) == 0u) &&
                           (!pn || ((((uintptr_t) hc->next_x | (uintptr_t) hc->next_w) & 31u) == 0u &&
                                    (hc->next_x16 == nullptr || ((uintptr_t) hc->next_x16 & 15u) == 0u)));
