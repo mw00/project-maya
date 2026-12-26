@@ -12,6 +12,12 @@ namespace hy4::k {
 
 constexpr int kMaxWin = 16;   // the token / window path's tokens at most (ds4_iq's GEMVs take 16 columns)
 
+/// Per-slot device pointers for batched multi-session decode (T <= kMaxWin).
+/// When p[0] == nullptr, kernels use the single-pointer parameter unchanged.
+struct BatchPtrs {
+    void* p[kMaxWin] = {};
+};
+
 /// int8 rows with an F32 scale a 32 values (ds4_iq's GEMV / expert input): q[r][k], d[r][k / 32]; k % 32 == 0
 void q8_rows(const float* x, size_t ldx, int rows, int k, int8_t* q, float* d, cudaStream_t s);
 /// A kernel's own output as q8_rows' int8 rows as well (the token path: the GEMV after it then needs no q8_rows launch):
@@ -33,7 +39,8 @@ void q8_heads(const float* x, size_t ldt, size_t ldh, int T, int H, int k, int8_
 void copy_cols(const float* src, size_t lds, float* dst, size_t ldd, int rows, int n, cudaStream_t s);
 /// ring[pos[t] % R] = src[t] (rows of n floats)
 /// (f16: the ring holds F16 values - --kv q8's indexer rows -, n / 2 floats a row)
-void store_rows(const float* src, int T, int n, float* ring, int R, const int* pos, cudaStream_t s, bool f16 = false);
+void store_rows(const float* src, int T, int n, float* ring, int R, const int* pos, cudaStream_t s, bool f16 = false,
+                const BatchPtrs* rings = nullptr);
 /// y[c * ldy + r] = sum_i W[r][i] x[c * ldx + i], W F32 or BF16 rows of k (ld elements apart),
 /// c < ncol (any), r < n
 void gemv_f32w(const float* W, size_t ld, int k, int n, const float* x, size_t ldx, int ncol, float* y, size_t ldy,
@@ -122,7 +129,8 @@ void kv_hidx(const int* set, int n_set, const int* drop, int n_drop, int* hidx, 
 /// `fmt` is the KvFmt code; 0 F16 / 1 Q8 are unchanged, 2 NVFP4 / 3 RQ4 write 400B rows
 /// (H256-rotated, quantized latent + untouched F16 k_pe).
 void kv_store(const float* kv, int T, int kv_lora, int n_rot, const float* w, float eps, const int* pos, float base,
-              uint16_t* cache, int ring, cudaStream_t s, int fmt = 0, const KvHost& hs = KvHost{});
+              uint16_t* cache, int ring, cudaStream_t s, int fmt = 0, const KvHost& hs = KvHost{},
+              const BatchPtrs* caches = nullptr);
 /// The picked rows of a sub-batch side by side: dst[t * ldk + j] = the cache row (row_bytes bytes, F16 or 8-bit: as
 /// stored) of position keys[t * ldk + j], j < nk[t] - the attention then reads dst as a cache of consecutive rows
 /// (lo[t] = t * ldk), each row fetched once whichever heads read it.
@@ -145,7 +153,7 @@ size_t attn_ws_floats(int T, int H, int kv_lora, int max_keys);
 /// `fmt` is the KvFmt code (0/1 legacy; 2/3 4-bit dequant at tile load).
 void attention(const float* q, int T, int H, int kv_lora, int n_rot, const uint16_t* cache, int ring, const int* keys,
                int ldk, const int* lo, const int* nk, int max_keys, float scale, const float* sinks, float* ws,
-               float* out, cudaStream_t s, int fmt = 0, Q8Out q8o = {});
+               float* out, cudaStream_t s, int fmt = 0, Q8Out q8o = {}, const BatchPtrs* caches = nullptr);
 /// A prompt's attention in one pass on NVIDIA's tensor cores (attn_flash_kernel): out[t][h] (512 values) for T tokens
 /// at positions pos[t], each over its window (keys null: the `window` positions up to its own; window 0: every one
 /// from 0) or its list keys[t][0 .. nk[t]) (positions); the cache's rows `ring` (0: a row a position), Q8 or F16; the
@@ -271,6 +279,10 @@ void ix_pool(const float* ivg, int ring, int g0, int n, int kpool, int dim, cons
 /// CUDA-graph-safe ix_pool reading g0 = pos[0] / kpool, g1 = (pos[T-1] + 1) / kpool on device.
 void ix_pool_dev(const float* ivg, int ring, const int* pos, int T, int kpool, int dim, const float* ape, const float* w,
                  float eps, int n_rot, float base, float* pooled, cudaStream_t s, bool f16 = false);
+/// Batched multi-session ix_pool_dev (one block per slot t < T; updates pool g = pos[t] / kpool when (pos[t]+1) % kpool == 0).
+void ix_pool_dev_batch(const BatchPtrs& ivgs, int ring, const int* pos, int T, int kpool, int dim, const float* ape,
+                       const float* w, float eps, int n_rot, float base, const BatchPtrs& pooleds, cudaStream_t s,
+                       bool f16 = false);
 /// CUDA-graph-safe copy of T KV cache rows at positions pos[0..T-1] into contiguous dst (device or mapped host).
 void kv_copy_rows(const uint8_t* cache, uint8_t* dst, const int* pos, int T, size_t rb, cudaStream_t s);
 /// Each token's scores over the pools it sees (g < nv[t] = pos[t] / kpool): score[t][g] = sum_h relu(q[t][h] . pk[g])

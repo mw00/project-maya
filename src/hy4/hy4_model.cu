@@ -1095,7 +1095,7 @@ struct Model::Impl {
     // had a NaN or nothing above -inf - the caller's own walk over the row
     int row_top(int r) const {
         if (r < 0 || r >= tops_n || h_top == nullptr) return -1;
-        const int nparts = head_tp ? (tp + 1) : 1;
+        const int nparts = head_tp ? (head_member() ? tp : (tp + 1)) : 1;
         float best = 0.0f;
         int bi = -1;
         for (int p = 0; p < nparts; ++p) {
@@ -1110,7 +1110,7 @@ struct Model::Impl {
     Model::SampleRow row_sample(int r, float temperature, int draft_id) const {
         Model::SampleRow out;
         if (r < 0 || r >= samps_n || h_samp == nullptr || !(temperature > 0.0f)) return out;
-        const int nparts = head_tp ? (tp + 1) : 1;
+        const int nparts = head_tp ? (head_member() ? tp : (tp + 1)) : 1;
         double mx = -INFINITY, dlog = -INFINITY;
         float g1 = -INFINITY, g2 = -INFINITY;
         int id1 = -1, id2 = -1;
@@ -1157,7 +1157,7 @@ struct Model::Impl {
     bool row_topk(int r, std::vector<std::pair<int, float>>& out) const {
         out.clear();
         if (r < 0 || r >= topk_n || h_topk == nullptr || last_topk <= 0) return false;
-        const int nparts = head_tp ? (tp + 1) : 1;
+        const int nparts = head_tp ? (head_member() ? tp : (tp + 1)) : 1;
         out.reserve((size_t) nparts * (size_t) last_topk);
         for (int p = 0; p < nparts; ++p) {
             const float* q = h_topk + ((size_t) p * W + (size_t) r) * 130;
@@ -4362,6 +4362,24 @@ struct Model::Impl {
                     head_rows = ru;
                     need += slice;
                 }
+            } else if (ot && N >= 2 && head_gpu == mem[0] && !mtp_counted() && df_room == 0.0 &&
+                       !(e && std::atoi(e) == 0) && !std::getenv("HY4_DUMP") && !std::getenv("HY4_INJECT")) {
+                // Homogeneous TP: shard output.weight rows evenly across all N members (members 1..N-1 run
+                // member_head in parallel with member 0's head_tail) for any supported weight type.
+                const int ru = (g.n_vocab / N) / 8 * 8;
+                const double row_b = (double) ot->bytes / (double) std::max(1, g.n_vocab);
+                const double slice = row_b * (double) ru + (double) W * ru * 4 +
+                                     (double) g.hc * g.hc * g.n_embd * 4 + (double) (1u << 20);
+                const double head_b_shrunk = head_b - row_b * (double) (N - 1) * (double) ru;
+                bool ok_h = ru >= 128 && (need <= free_b[(size_t) head_gpu] - head_b_shrunk);
+                for (int j = 1; j < N && ok_h; ++j)
+                    if (need + slice > free_b[(size_t) mem[(size_t) j]]) ok_h = false;
+                if (ok_h) {
+                    head_tp = true;
+                    head_rows = ru;
+                    head_b = head_b_shrunk;
+                    need += slice;
+                }
             }
         }
         // Replicate shared expert (sh_gate/sh_up/sh_down) across TP members when free VRAM allows so MoE FFN AllReduce
@@ -4476,11 +4494,12 @@ struct Model::Impl {
                 for (Layer& l : TL[(size_t) j])
                     if (!load_layer(l, errs[(size_t) j], j, tp, U)) return;
                 if (!scratch(G[(size_t) mem[(size_t) j]], errs[(size_t) j])) return;
-                if (head_tp) {   // (its rows of the output head, and the head's small vectors)
+                if (head_tp && (!head_member() || j > 0)) {   // (its rows of the output head, and the head's small vectors)
                     Gpu& gp = G[(size_t) mem[(size_t) j]];
                     HeadPart& hp = head_m[(size_t) j];
                     std::string& e = errs[(size_t) j];
-                    const int r0 = j * head_rows, r1 = r0 + head_rows;
+                    const int h_slot = head_member() ? (j - 1) : j;
+                    const int r0 = h_slot * head_rows, r1 = r0 + head_rows;
                     if (!mat_part(gp, "output.weight", hp.w, e, g.n_embd, g.n_vocab, 1, r0, r1, 0, g.n_embd, 0, 1) ||
                         !f32(gp, "output_norm.weight", hp.norm, e, g.n_embd) ||
                         !hc_fn(gp, "output_hc_fn.weight", hp.fn, e, g.hc) ||
@@ -4761,7 +4780,9 @@ struct Model::Impl {
                     }
                     const bool small_p2p_ok = p2p_forced_on || !cross_numa || all_nvlink;
                     tp_p2p = {};
-                    tp_p2p.slot_elems = std::max((size_t) max_t * E, (size_t) tp * E);
+                    tp_p2p.slot_elems = (tp <= 4 && (size_t) max_t * E <= 16384)
+                                            ? ((size_t) tp * (size_t) max_t * E)
+                                            : std::max((size_t) max_t * E, (size_t) tp * E);
                     bool alloc_ok = small_p2p_ok;
                     for (int j = 0; j < tp && alloc_ok; ++j) {
                         Gpu& gp = G[(size_t) mem[(size_t) j]];
@@ -6797,14 +6818,15 @@ struct Model::Impl {
         // the head
         Gpu& hg = G[(size_t) head_gpu];
         CK(cudaSetDevice(hg.dev));
+        const int head_off = head_tp ? (head_member() ? (tp - 1) * head_rows : tp * head_rows) : 0;
         const bool head_ok = head_tp   // (tensor parallel with the head shared: its GPU's rows - the rest of them)
-                                 ? mat_part(hg, "output.weight", out, err, g.n_embd, g.n_vocab, 1, tp * head_rows, g.n_vocab,
+                                 ? mat_part(hg, "output.weight", out, err, g.n_embd, g.n_vocab, 1, head_off, g.n_vocab,
                                             0, g.n_embd, 0, 1)
                                  : mat(hg, "output.weight", out, err, g.n_embd, g.n_vocab);
         if (head_tp) {
             char buf[240];
             std::snprintf(buf, sizeof buf, "INFO tensor parallel: the output head's rows over the members (%d each) and "
-                          "GPU %d (%d)", head_rows, hg.dev, g.n_vocab - tp * head_rows);
+                          "GPU %d (%d)", head_rows, hg.dev, g.n_vocab - head_off);
             info.push_back(buf);
         }
         if (!head_ok || !f32(hg, "output_norm.weight", out_norm, err, g.n_embd) ||
@@ -9155,7 +9177,7 @@ struct Model::Impl {
         // (a token window's layer without an indexer: the query's chain - q_a, its norm, q_b, the rotation, k_b - on the
         //  stream, the cache's row and the gate - kv_a and the gate's GEMVs, kv_store - beside it on the side stream,
         //  joined before the attention.  The same GEMVs a job each: the same sums.  HY4_ATTN_FORK=0: one launch, in line)
-        const bool afork = !l.ix && T <= W && batch_n == 0 && gp.atf && gp.s4 != nullptr && !dump && !inject;
+        const bool afork = !l.ix && T <= W && (batch_n == 0 || l.res == 0) && gp.atf && gp.s4 != nullptr && !dump && !inject;
         static const bool hip_win_wmma =
             std::getenv("HY4_ATTN_WIN_WMMA") && std::atoi(std::getenv("HY4_ATTN_WIN_WMMA")) != 0;
         // Inside dense_max on sm_70+ with H <= 8, dense attn_prompt with FP16 qcat/o + large sub-batch is much faster
@@ -9193,8 +9215,16 @@ struct Model::Impl {
             CK(cudaStreamWaitEvent(gp.s4, gp.evf, 0));
             ok = mm_multi(gi, {{&l.kv_a, gp.kvr, (size_t) KR}, {&l.gate, gp.g, (size_t) H * g.v_mla}}, gp.xa, E, T,
                           xa_pre);
-            k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, gp.s4,
-                        (int) kv_fmt, l.hs_store());
+            if (batch_n > 0) {
+                k::BatchPtrs bc;
+                for (int b = 0; b < T; ++b)
+                    bc.p[b] = sessions_[(size_t) batch_slots[b].seq].caches[(size_t) l.cache_idx].kv;
+                k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, nullptr, l.ring, gp.s4, (int) kv_fmt,
+                            k::KvHost{}, &bc);
+            } else {
+                k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, gp.s4,
+                            (int) kv_fmt, l.hs_store());
+            }
             CK(cudaEventRecord(gp.evj, gp.s4));
             ok = ok && mm(gp, l.q_a, gp.xa, E, T, gp.qa, (size_t) g.q_lora, 1.0f, xa_pre);
         } else if (ix_proj_grouped) {
@@ -9347,12 +9377,20 @@ struct Model::Impl {
         }
         ok = ok && mm(gp, l.q_b, gp.qr, g.q_lora, T, gp.q, ldq_qb, 1.0f, qr_pre, false, hip_qb_f16);
         part(gp, "attn: q_a, kv_a, gate, q_b", T);
-        if (batch_n > 0) {
-            for (int b = 0; b < T; ++b) {
-                SessionCache& sc = sessions_[(size_t) batch_slots[b].seq].caches[(size_t) l.cache_idx];
-                k::kv_store(gp.kvr + (size_t) b * KR, 1, KL, R, l.kv_a_norm, g.eps, gp.pos + b, l.base, sc.kv,
-                            l.res > 0 ? l.res : l.ring, s, (int) kv_fmt, hs_store_for(l, sc, batch_slots[b].seq));
-                if (l.res > 0) sc.hi = std::max(sc.hi, batch_slots[b].pos + 1);
+        if (batch_n > 0 && !afork) {
+            if (l.res == 0) {
+                k::BatchPtrs bc;
+                for (int b = 0; b < T; ++b)
+                    bc.p[b] = sessions_[(size_t) batch_slots[b].seq].caches[(size_t) l.cache_idx].kv;
+                k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, nullptr, l.ring, s, (int) kv_fmt,
+                            k::KvHost{}, &bc);
+            } else {
+                for (int b = 0; b < T; ++b) {
+                    SessionCache& sc = sessions_[(size_t) batch_slots[b].seq].caches[(size_t) l.cache_idx];
+                    k::kv_store(gp.kvr + (size_t) b * KR, 1, KL, R, l.kv_a_norm, g.eps, gp.pos + b, l.base, sc.kv,
+                                l.res, s, (int) kv_fmt, hs_store_for(l, sc, batch_slots[b].seq));
+                    sc.hi = std::max(sc.hi, batch_slots[b].pos + 1);
+                }
             }
         } else if (!afork) {
             k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, (int) kv_fmt,
@@ -9487,42 +9525,64 @@ struct Model::Impl {
                                 gp.ik, D, T, ik_pre);
             if (!all_ix_all)
                 ok = ok && mm(gp, l.ix_proj, gp.xa, E, T, gp.wt, IH, 1.0f / std::sqrt((float) D * IH));
+            k::BatchPtrs bivg, bpool, bkv;
+            bool any_wrapped = false;
             for (int b = 0; b < T; ++b) {
                 SessionCache& sc = sessions_[(size_t) batch_slots[b].seq].caches[(size_t) l.cache_idx];
-                const int64_t pb = batch_slots[b].pos;
-                k::store_rows(gp.ivt + (size_t) b * 2 * D, 1, 2 * D, sc.ivg, ring, gp.pos + b, s, kv_8bit());
-                if (t_tp_cap) {
-                    k::ix_pool_dev(sc.ivg, ring, gp.pos + b, 1, KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
-                                   sc.pooled, s, kv_8bit());
-                } else {
-                    const int64_t g0 = pb / KP, g1 = (pb + 1) / KP;
-                    if (g1 > g0)
-                        k::ix_pool(sc.ivg, ring, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
-                                   sc.pooled, s, kv_8bit());
+                bivg.p[b] = sc.ivg;
+                bpool.p[b] = sc.pooled;
+                bkv.p[b] = sc.kv;
+                if (!t_tp_cap && l.res > 0 && sc.hi > l.res) any_wrapped = true;
+            }
+            k::store_rows(gp.ivt, T, 2 * D, nullptr, ring, gp.pos, s, kv_8bit(), &bivg);
+            k::ix_pool_dev_batch(bivg, ring, gp.pos, T, KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base, bpool, s,
+                                 kv_8bit());
+            if (all_ix_all && !any_wrapped) {
+                k::pos_plus1(gp.pos, T, gp.knk, s);
+                k::attention(gp.qcat, T, H, KL, R, nullptr, 0, nullptr, 0, nullptr, gp.knk, maxk, scale, l.sinks,
+                             gp.ws, gp.o, s, (int) kv_fmt, q8o(vb8, gp.xq, gp.xd), &bkv);
+                vb_pre = vb8;
+            } else if (!any_wrapped) {
+                for (int b = 0; b < T; ++b) {
+                    SessionCache& sc = sessions_[(size_t) batch_slots[b].seq].caches[(size_t) l.cache_idx];
+                    const int64_t pb = batch_slots[b].pos;
+                    k::ix_score(gp.iq + (size_t) b * IH * D, gp.wt + (size_t) b * IH, 1, IH, D, sc.pooled,
+                                gp.pos + b, KP, t_tp_cap ? t_tp_cap_npool : (int) (pb / KP), gp.score + (size_t) b * npool_ld,
+                                npool_ld, s, kv_8bit(), top);
                 }
-                const bool wrapped_b = !t_tp_cap && l.res > 0 && sc.hi > l.res;
-                const bool ix_all_b = !dump && !inject && !ix_check && (t_tp_cap ? t_tp_cap_ix_all : (pb / KP <= top));
-                if (ix_all_b && !wrapped_b) {
-                    k::pos_plus1(gp.pos + b, 1, gp.knk + b, s);
-                    k::attention(gp.qcat + (size_t) b * H * KR, 1, H, KL, R, sc.kv, 0, nullptr, 0, nullptr, gp.knk + b,
-                                 maxk, scale, l.sinks, gp.ws, gp.o + (size_t) b * H * KL, s, (int) kv_fmt);
-                } else {
-                    if (!ix_all_b)
-                        k::ix_score(gp.iq + (size_t) b * IH * D, gp.wt + (size_t) b * IH, 1, IH, D, sc.pooled,
-                                    gp.pos + b, KP, t_tp_cap ? t_tp_cap_npool : (int) (pb / KP), gp.score, npool_ld, s,
-                                    kv_8bit(), top);
-                    k::ix_select(gp.score, npool_ld, 1, gp.pos + b, KP, top, gp.keys + (size_t) b * maxk, maxk,
-                                 gp.knk + b, s);
-                    if (wrapped_b) {
-                        k::kv_pick(sc.kv, l.res, kv_rb(), gp.keys + (size_t) b * maxk, maxk, gp.knk + b, 1, gp.kpick, s,
-                                   hs_for(l, sc));
-                        k::attention(gp.qcat + (size_t) b * H * KR, 1, H, KL, R, gp.kpick, 0, nullptr, 0, gp.plo,
+                k::ix_select(gp.score, npool_ld, T, gp.pos, KP, top, gp.keys, maxk, gp.knk, s);
+                k::attention(gp.qcat, T, H, KL, R, nullptr, 0, gp.keys, maxk, nullptr, gp.knk, maxk, scale, l.sinks,
+                             gp.ws, gp.o, s, (int) kv_fmt, q8o(vb8, gp.xq, gp.xd), &bkv);
+                vb_pre = vb8;
+            } else {
+                for (int b = 0; b < T; ++b) {
+                    SessionCache& sc = sessions_[(size_t) batch_slots[b].seq].caches[(size_t) l.cache_idx];
+                    const int64_t pb = batch_slots[b].pos;
+                    const bool wrapped_b = !t_tp_cap && l.res > 0 && sc.hi > l.res;
+                    const bool ix_all_b = !dump && !inject && !ix_check && (t_tp_cap ? t_tp_cap_ix_all : (pb / KP <= top));
+                    if (ix_all_b && !wrapped_b) {
+                        k::pos_plus1(gp.pos + b, 1, gp.knk + b, s);
+                        k::attention(gp.qcat + (size_t) b * H * KR, 1, H, KL, R, sc.kv, 0, nullptr, 0, nullptr,
                                      gp.knk + b, maxk, scale, l.sinks, gp.ws, gp.o + (size_t) b * H * KL, s,
                                      (int) kv_fmt);
                     } else {
-                        k::attention(gp.qcat + (size_t) b * H * KR, 1, H, KL, R, sc.kv, 0, gp.keys + (size_t) b * maxk,
-                                     maxk, nullptr, gp.knk + b, maxk, scale, l.sinks, gp.ws, gp.o + (size_t) b * H * KL,
-                                     s, (int) kv_fmt);
+                        if (!ix_all_b)
+                            k::ix_score(gp.iq + (size_t) b * IH * D, gp.wt + (size_t) b * IH, 1, IH, D, sc.pooled,
+                                        gp.pos + b, KP, t_tp_cap ? t_tp_cap_npool : (int) (pb / KP), gp.score, npool_ld,
+                                        s, kv_8bit(), top);
+                        k::ix_select(gp.score, npool_ld, 1, gp.pos + b, KP, top, gp.keys + (size_t) b * maxk, maxk,
+                                     gp.knk + b, s);
+                        if (wrapped_b) {
+                            k::kv_pick(sc.kv, l.res, kv_rb(), gp.keys + (size_t) b * maxk, maxk, gp.knk + b, 1,
+                                       gp.kpick, s, hs_for(l, sc));
+                            k::attention(gp.qcat + (size_t) b * H * KR, 1, H, KL, R, gp.kpick, 0, nullptr, 0, gp.plo,
+                                         gp.knk + b, maxk, scale, l.sinks, gp.ws, gp.o + (size_t) b * H * KL, s,
+                                         (int) kv_fmt);
+                        } else {
+                            k::attention(gp.qcat + (size_t) b * H * KR, 1, H, KL, R, sc.kv, 0,
+                                         gp.keys + (size_t) b * maxk, maxk, nullptr, gp.knk + b, maxk, scale, l.sinks,
+                                         gp.ws, gp.o + (size_t) b * H * KL, s, (int) kv_fmt);
+                        }
                     }
                 }
             }
@@ -9901,11 +9961,13 @@ struct Model::Impl {
                              df.ws ? df.ws : gp.ws, gp.o, s, (int) kv_fmt);
             }
         } else if (batch_n > 0) {
-            for (int b = 0; b < T; ++b) {
-                SessionCache& sc = sessions_[(size_t) batch_slots[b].seq].caches[(size_t) l.cache_idx];
-                k::attention(gp.qcat + (size_t) b * H * KR, 1, H, KL, R, sc.kv, l.ring, nullptr, 0, gp.lo + b,
-                             gp.nk + b, g.n_swa, scale, l.sinks, gp.ws, gp.o + (size_t) b * H * KL, s, (int) kv_fmt);
-            }
+            if (afork) CK(cudaStreamWaitEvent(s, gp.evj, 0));
+            k::BatchPtrs bkv;
+            for (int b = 0; b < T; ++b)
+                bkv.p[b] = sessions_[(size_t) batch_slots[b].seq].caches[(size_t) l.cache_idx].kv;
+            k::attention(gp.qcat, T, H, KL, R, nullptr, l.ring, nullptr, 0, gp.lo, gp.nk, g.n_swa, scale, l.sinks,
+                         gp.ws, gp.o, s, (int) kv_fmt, q8o(vb8, gp.xq, gp.xd), &bkv);
+            vb_pre = vb8;
         } else {
             if (afork) CK(cudaStreamWaitEvent(s, gp.evj, 0));   // (the cache's rows and the gate: before the attention)
             // (NVIDIA, the prompt path: use large dynamic sub-batch attn_prompt with aligned pad8 + 16F TC for SWA when
@@ -17372,25 +17434,26 @@ struct Model::Impl {
             dbg("result_norm", -1, hg, hg.hcur + (size_t) (T - 1) * E, 1, E);
         }
         if (batch_n > 0) {
-            for (int b = 0; b < T; ++b)
-                k::store_rows(hg.hcur + (size_t) b * E, 1, E, sessions_[(size_t) batch_slots[b].seq].hring, ring,
-                              hg.pos + b, hg.s);
+            k::BatchPtrs bhr;
+            for (int b = 0; b < T; ++b) bhr.p[b] = sessions_[(size_t) batch_slots[b].seq].hring;
+            k::store_rows(hg.hcur, T, E, nullptr, ring, hg.pos, hg.s, false, &bhr);
         } else {
             k::store_rows(hg.hcur, T, E, hring, ring, hg.pos, hg.s);
         }
         if (want > 0 && head_tp) {   // (its rows of the head: the members' beside it - member_head)
-            const int r0 = tp * head_rows, nr = g.n_vocab - r0;
+            const int h_parts = head_member() ? (tp - 1) : tp;
+            const int r0 = h_parts * head_rows, nr = g.n_vocab - r0;
             if (!mm(hg, out, hg.hcur + (size_t) (T - want) * E, E, want, hg.logits, (size_t) nr, 1.0f, out_pre)) {
                 err = "output head: a GEMV the kernels do not take";
                 return false;
             }
             if (cur_samp != nullptr && cur_samp->top_k > 0 && logits_out == nullptr && h_topk != nullptr) {
-                k::row_topk_part(hg.logits, want, nr, (size_t) nr, r0, cur_samp->top_k, h_topk + (size_t) tp * W * 130, hg.s);
-            } else if (cur_samp != nullptr && logits_out == nullptr && h_samp != nullptr) {
+                k::row_topk_part(hg.logits, want, nr, (size_t) nr, r0, cur_samp->top_k, h_topk + (size_t) h_parts * W * 130, hg.s);
+            } else if (cur_samp != nullptr && cur_samp->top_k <= 0 && logits_out == nullptr && h_samp != nullptr) {
                 k::row_sample_part(hg.logits, want, nr, (size_t) nr, r0, cur_samp->temperature, cur_samp->seed,
-                                   last_samp_drafts, h_samp + (size_t) tp * W * 8, hg.s);
+                                   last_samp_drafts, h_samp + (size_t) h_parts * W * 8, hg.s);
             } else {
-                if (h_top) k::row_top(hg.logits, want, nr, (size_t) nr, r0, h_top + (size_t) tp * W * 2, hg.s);
+                if (h_top) k::row_top(hg.logits, want, nr, (size_t) nr, r0, h_top + (size_t) h_parts * W * 2, hg.s);
                 // (the rows' parts in one copy: the host's rows n_vocab apart, the device's nr; skipped when greedy caller passes nullptr)
                 if (logits_out != nullptr)
                     CK(cudaMemcpy2DAsync(logits_out + r0, sizeof(float) * g.n_vocab, hg.logits, sizeof(float) * nr,
@@ -18374,6 +18437,17 @@ struct Model::Impl {
     // sum goes through the host - the members' sums hidden behind their own work.  B's attention at a layer follows A's
     // there (its keys are written), so the halves are the chunk's tokens in order.  The weights are read twice a layer -
     // a chunk's GEMMs are bound by their compute, not by the weights.  (HY4_TP_NO_STAGGER: the chunk in one piece)
+    bool stagger_sm70_large_only() const {
+        const bool p2p_ok = !(std::getenv("HY4_TP_P2P") && std::atoi(std::getenv("HY4_TP_P2P")) == 0) &&
+                            !(std::getenv("HY4_TP_P2P_RING") && std::atoi(std::getenv("HY4_TP_P2P_RING")) == 0);
+        if (p2p_ok && !G.empty()) {
+            bool all_sm70 = true;
+            for (const Gpu& gi : G)
+                if (gi.cc < 70 || gi.cc >= 80) all_sm70 = false;
+            return all_sm70;
+        }
+        return false;
+    }
     bool stagger_on() const {
         static const int env = [] {
             const char* e = std::getenv("HY4_TP_NO_STAGGER");
@@ -18381,19 +18455,18 @@ struct Model::Impl {
             return (e[0] == '0' && e[1] == '\0') ? 1 : 0;
         }();
         if (env >= 0) return env != 0;
-        // On Volta (sm_70) with P2P Ring enabled, whole-chunk prefill avoids 2x weight reads and half-filled BM=64 MoE tiles
-        const bool p2p_ok = !(std::getenv("HY4_TP_P2P") && std::atoi(std::getenv("HY4_TP_P2P")) == 0) &&
-                            !(std::getenv("HY4_TP_P2P_RING") && std::atoi(std::getenv("HY4_TP_P2P_RING")) == 0);
-        if (p2p_ok && !G.empty()) {
-            bool all_sm70 = true;
-            for (const Gpu& gi : G)
-                if (gi.cc < 70 || gi.cc >= 80) all_sm70 = false;
-            if (all_sm70) return false;
-        }
         return true;
     }
     const bool pull_main = std::getenv("HY4_TP_PULL_MAIN") != nullptr;   // (the read-backs on the main stream: before)
-    bool staggered(int T) const { return stagger_on() && blocked && model_sum && T > 4 * W && !maya::ablcap::on(); }
+    bool staggered(int T) const {
+        if (!stagger_on() || !blocked || !model_sum || maya::ablcap::on()) return false;
+        // On Volta (sm_70) with P2P Ring, stagger only chunks above max(2048, (Tc+1)/2) so each half stays >= 2048
+        // (full MoE tiles + hidden Ring AllReduce on 4096 chunks, while <= 2048 chunks run whole-chunk).
+        static const bool env_set = std::getenv("HY4_TP_NO_STAGGER") != nullptr;
+        const int min_t = (!env_set && stagger_sm70_large_only()) ? std::max(4 * W, std::max(2048, (Tc + 1) / 2))
+                                                                  : 4 * W;
+        return T > min_t;
+    }
     int half_rows(int T) const {
         const int h = T / 2;
         const int ha = (h + 3) & ~3;
@@ -18995,7 +19068,8 @@ struct Model::Impl {
             }
             CK(cudaEventRecord(df.ev_tp, gp.s));
         }
-        if (head_tp && want > 0 && !member_head(m, gp, T, want, logits_out, xv, err, m == 0 && pre_hcur, x_bf16))
+        if (head_tp && want > 0 && (!head_member() || m > 0) &&
+            !member_head(m, gp, T, want, logits_out, xv, err, m == 0 && pre_hcur, x_bf16))
             return false;
         if (m != 0) return true;
         if (head_member()) return head_tail(ids, T, p0, want, logits_out, err);
@@ -19005,7 +19079,8 @@ struct Model::Impl {
     // copy of the final state, its rows' logits into the caller's buffer, its counter
     bool member_head(int m, Gpu& gp, int T, int want, float* logits_out, unsigned xv, std::string& err,
                      bool pub_hcur = false, bool x_tail_zero = false) {
-        const int E = g.n_embd, hc = g.hc, nr = head_rows, r0 = m * head_rows;
+        const int h_slot = head_member() ? (m - 1) : m;
+        const int E = g.n_embd, hc = g.hc, nr = head_rows, r0 = h_slot * head_rows;
         const HeadPart& hp = head_m[(size_t) m];
         k::hc_head(gp.x + (x_tail_zero ? 0 : (size_t) (T - want) * hc * E), want, hc, E, hp.fn, hp.scale, hp.base,
                    g.eps, g.hc_eps, gp.hcur, gp.s, hc_el());
@@ -19022,12 +19097,12 @@ struct Model::Impl {
             return false;
         }
         if (cur_samp != nullptr && cur_samp->top_k > 0 && logits_out == nullptr && h_topk != nullptr) {
-            k::row_topk_part(gp.logits, want, nr, (size_t) nr, r0, cur_samp->top_k, h_topk + (size_t) m * W * 130, gp.s);
+            k::row_topk_part(gp.logits, want, nr, (size_t) nr, r0, cur_samp->top_k, h_topk + (size_t) h_slot * W * 130, gp.s);
         } else if (cur_samp != nullptr && logits_out == nullptr && h_samp != nullptr) {
             k::row_sample_part(gp.logits, want, nr, (size_t) nr, r0, cur_samp->temperature, cur_samp->seed,
-                               last_samp_drafts, h_samp + (size_t) m * W * 8, gp.s);
+                               last_samp_drafts, h_samp + (size_t) h_slot * W * 8, gp.s);
         } else {
-            if (h_top) k::row_top(gp.logits, want, nr, (size_t) nr, r0, h_top + (size_t) m * W * 2, gp.s);
+            if (h_top) k::row_top(gp.logits, want, nr, (size_t) nr, r0, h_top + (size_t) h_slot * W * 2, gp.s);
             if (logits_out != nullptr)
                 CK(cudaMemcpy2DAsync(logits_out + r0, sizeof(float) * g.n_vocab, gp.logits, sizeof(float) * nr,
                                      sizeof(float) * nr, (size_t) want, cudaMemcpyDeviceToHost, gp.s));
@@ -19611,7 +19686,7 @@ struct Model::Impl {
         const double tl1 = tp_prof ? now_s() : 0.0;
         if (ok && head_tp && want > 0) {   // (every member's rows of the logits in the caller's buffer)
             const double t0 = now_s();
-            for (int j = 0; j < N && ok; ++j) {
+            for (int j = head_member() ? 1 : 0; j < N && ok; ++j) {
                 const volatile unsigned* f = tp_fhead + (size_t) j * kLine;
                 for (long spin = 0; (int) (*f - xv) < 0; ++spin) {
 #if defined(__x86_64__)
