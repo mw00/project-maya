@@ -579,6 +579,7 @@ struct Gpu {
     int pf_early_il = -1;   // (the layer whose FFN has queued the next layer's attention matrices already)
     int pf_blocks = 0;   // (the prefetch kernel's blocks: one a multiprocessor)
     bool ixf = false, atf = false;   // (this GPU's forks: the indexer's, the window layers' - fork_wanted)
+    bool hand1 = false;   // (a token window's routing hand-off in line with its layer - one_stream)
     int8_t* xq4 = nullptr;
     float* xd4 = nullptr;
     cudaStream_t s2 = nullptr;  // (... a member's side stream: the routing copied out beside its experts)
@@ -6062,6 +6063,7 @@ struct Model::Impl {
         // (the second stream: only for a GPU's own scratch - not for a size-only pass, arena_bytes' stand-in GPU)
         gp.ixf = !only_bytes && (hs_on ? ix_fork == 1 : fork_wanted(gp.dev, ix_fork));
         gp.atf = !only_bytes && (hs_on ? attn_fork == 1 : fork_wanted(gp.dev, attn_fork));
+        gp.hand1 = !only_bytes && env_tri("HY4_TP_HAND_INLINE") != 0 && one_stream(gp.dev);
         if (!only_bytes && !gp.s4 && (gp.ixf || gp.atf)) {
             CK(cudaStreamCreateWithFlags(&gp.s4, cudaStreamNonBlocking));
             CK(cudaEventCreateWithFlags(&gp.evf, cudaEventDisableTiming));
@@ -13794,7 +13796,7 @@ struct Model::Impl {
                 float* trt = gp.half ? tp_route2 : tp_route;
                 unsigned* tfr = gp.half ? tp_froute2 : tp_froute;
                 if (T <= W && tp_route_q8()) {
-                    if (forked && gp.s2 && !hand_inline) {
+                    if (forked && gp.s2 && !hand_inline && !gp.hand1) {
                         CK(cudaEventRecord(gp.ev2, s));
                         k::submit(s);
                         CK(cudaStreamWaitEvent(gp.s2, gp.ev2, 0));
@@ -13864,7 +13866,7 @@ struct Model::Impl {
                     const size_t rn = rbf ? (size_t) T * (lat / 2 + 32) : (size_t) T * (lat + 32);
                     if (rbf) k::pack3_bf16(gp.lat, (size_t) T * lat, gp.ids, (size_t) T * 16, gp.rw, (size_t) T * 16, rt, s);
                     else k::pack3(gp.lat, (size_t) T * lat, gp.ids, (size_t) T * 16, gp.rw, (size_t) T * 16, rt, s);
-                    if (gp.s2 && !hand_inline) {   // (copied out on the side stream: member 0's own work goes on meanwhile)
+                    if (gp.s2 && !hand_inline && !(T <= W && gp.hand1)) {   // (copied out on the side stream: member 0's own work goes on meanwhile)
                         CK(cudaEventRecord(gp.ev2, s));
                         k::submit(s);   // (AMD under Windows: the side stream's publish waits for this on the GPU)
                         CK(cudaStreamWaitEvent(gp.s2, gp.ev2, 0));
@@ -14829,6 +14831,18 @@ struct Model::Impl {
     }
     const int ix_fork = env_tri("HY4_IX_FORK");
     const int attn_fork = env_tri("HY4_ATTN_FORK");
+    // RDNA 4: a token window on one stream.  With two at work every kernel of that GPU could turn 2 to 3 times slower for
+    // whole requests, at the same clocks (found by turning the streams off; the mechanism is not known).  Prompts keep
+    // their side streams.  HY4_IX_FORK=1 HY4_ATTN_FORK=1 HY4_TP_HAND_INLINE=0: the side streams as before.
+    static bool one_stream(int dev) {
+#if defined(MAYA_USE_HIP)
+        cudaDeviceProp p{};
+        return cudaGetDeviceProperties(&p, dev) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx12", 5) == 0;
+#else
+        (void) dev;
+        return false;
+#endif
+    }
     // Whether a GPU's token windows take the second stream (set: as set).  Its joins cost a few microseconds each, the
     // chains it overlaps are short kernels: measured slower on Volta (three V100s, tensor parallel, a token a window:
     // -17%), so off there; on the newer GPUs it was measured on, on.  The same sums either way.
@@ -14842,7 +14856,7 @@ struct Model::Impl {
 #if defined(MAYA_USE_HIP) && defined(_WIN32)
         return false;   // (Windows' HIP submits queued work only at a host wait: no second stream there untested)
 #elif defined(MAYA_USE_HIP)
-        return true;
+        return !one_stream(dev);
 #else
         return p.major >= 7;
 #endif
@@ -18480,7 +18494,7 @@ struct Model::Impl {
     //  a chunk's partials and sums are not copied, only their counters - each bounds what that part costs)
     const bool skip_sum = std::getenv("HY4_TP_SKIP_SUM") != nullptr;
     const bool skip_copy = std::getenv("HY4_TP_SKIP_COPY") != nullptr;
-    const bool hand_inline = std::getenv("HY4_TP_HAND_INLINE") != nullptr;   // (a window's routing copy on its stream)
+    const bool hand_inline = env_tri("HY4_TP_HAND_INLINE") == 1;   // (a window's routing copy on its stream; unset: hand1)
     const bool hand_rot = std::getenv("HY4_TP_HAND0") == nullptr;   // (HY4_TP_HAND0: member 0 hands every layer's)
     const int ev_m = std::getenv("HY4_TP_EV_M") ? std::atoi(std::getenv("HY4_TP_EV_M")) : 0;   // (HY4_TP_EV's member)
     // (HY4_TP_SUM_EACH: each part added as it comes - measured slower on a window of 4: the team's one sum over every
