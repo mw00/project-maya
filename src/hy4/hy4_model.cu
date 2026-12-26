@@ -17294,8 +17294,12 @@ struct Model::Impl {
             hc_pre_done = false;
             bool ffn_pre_done = false;
             if (fuse_hc_pf) {
-                const bool skip_xf32 = cur16 != nullptr && T >= 64 && !dump && !inject && !l.wrapped() && !l.partial() &&
-                                       !l.dense && l.router.type != kF32;
+                const bool skip_xf32 =
+                    cur16 != nullptr && T >= 64 && !dump && !inject && !l.wrapped() && !l.partial() && !l.dense &&
+                    !hs_on && !l.hs_peer && l.router.type == kBF16 &&
+                    l.rdown.type != kF32 && l.rdown.type != kBF16 && l.rdown.type != kF16 &&
+                    l.sh_gate.type != kF32 && l.sh_gate.type != kBF16 && l.sh_gate.type != kF16 &&
+                    l.sh_up.type != kF32 && l.sh_up.type != kBF16 && l.sh_up.type != kF16;
                 ffn_pre_done = k::hc_post_pre_prompt(gp.x, T, g.hc, E, gp.y, gp.post, l.post_attn, g.eps, l.hcf_fn,
                                                      l.hcf_scale, l.hcf_base, g.hc_eps, g.hc_mag,
                                                      skip_xf32 ? nullptr : gp.xf, gp.post,
@@ -17332,7 +17336,11 @@ struct Model::Impl {
             if (fuse_ffn_next) {
                 Layer& nl = L[li + 1];
                 const float* y_add = l.dense ? nullptr : gp.cur;
-                const bool skip_xa32 = cur16 != nullptr && T >= 64 && !dump && !inject && !nl.wrapped() && !nl.ix;
+                const bool skip_xa32 =
+                    cur16 != nullptr && T >= 64 && !dump && !inject && !nl.wrapped() && !nl.ix &&
+                    nl.q_a.type != kF32 && nl.q_a.type != kBF16 && nl.q_a.type != kF16 &&
+                    nl.kv_a.type != kF32 && nl.kv_a.type != kBF16 && nl.kv_a.type != kF16 &&
+                    nl.gate.type != kF32 && nl.gate.type != kBF16 && nl.gate.type != kF16;
                 hc_pre_done = k::hc_post_pre_prompt(gp.x, T, g.hc, E, gp.y, gp.post, l.post_ffn, g.eps, nl.hca_fn,
                                                     nl.hca_scale, nl.hca_base, g.hc_eps, g.hc_mag,
                                                     skip_xa32 ? nullptr : gp.xa, gp.post,
