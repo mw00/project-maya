@@ -1045,6 +1045,13 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ds4_iq_dn_pair_test.cpp")
   target_link_libraries(ds4_iq_dn_pair_test PRIVATE maya_warnings)
   add_test(NAME ds4_iq_dn_pair_test COMMAND ds4_iq_dn_pair_test)
 endif()
+# DeepSeek RDNA3/4 DS4_IQ1_RDNA_PF auto/opt-in selection policy (CPU only).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ds4_rdna_pf_select_test.cpp")
+  add_executable(ds4_rdna_pf_select_test tests/ds4_rdna_pf_select_test.cpp)
+  target_include_directories(ds4_rdna_pf_select_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ds4")
+  target_link_libraries(ds4_rdna_pf_select_test PRIVATE maya_warnings)
+  add_test(NAME ds4_rdna_pf_select_test COMMAND ds4_rdna_pf_select_test)
+endif()
 # DeepSeek topk_merge_kernel per-device dynamic shared memory cap policy and 32K/52K/128K merge parity (CPU only).
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ds4_topk_policy_test.cpp")
   add_executable(ds4_topk_policy_test EXCLUDE_FROM_ALL tests/ds4_topk_policy_test.cpp)

@@ -790,8 +790,7 @@ static bool enabled() {
     int k = known[dev].load(std::memory_order_relaxed);
     if (k == 0) {
         cudaDeviceProp p{};
-        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-                        (std::strncmp(p.gcnArchName, "gfx11", 5) == 0 || std::strncmp(p.gcnArchName, "gfx12", 5) == 0);
+        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess && rdna_pf_arch_supported(p.gcnArchName);
         k = ok ? 1 : -1;
         known[dev].store(k, std::memory_order_relaxed);
     }
@@ -801,12 +800,7 @@ static bool enabled() {
 template <int T, bool GU, int EPI>
 bool try_launch(const SetArgs& a, unsigned grid_z, cudaStream_t s) {
     if constexpr ((T == kIQ1_S || T == kIQ2_XXS || T == kIQ3_XXS || T == kIQ4_XS) && EPI == 0) {
-        static const int opt_env = [] {
-            const char* v = std::getenv("DS4_IQ1_RDNA_PF");
-            if (v == nullptr || v[0] == '\0') return 6;   // default auto on HIP RDNA3/4 (DS4_IQ1_RDNA_PF=0: off)
-            if (std::strcmp(v, "auto") == 0) return 6;
-            return std::atoi(v);
-        }();
+        static const int opt_env = parse_rdna_pf_env(std::getenv("DS4_IQ1_RDNA_PF"));
         if (opt_env <= 0 || !enabled() || !tc_ok() || (GU && a.act != kActSwiglu)) return false;
         const int K = GU ? a.n_embd : a.n_ff;
         const int N = GU ? a.n_ff : a.n_embd;
@@ -815,23 +809,27 @@ bool try_launch(const SetArgs& a, unsigned grid_z, cudaStream_t s) {
             return false;
         int opt = opt_env;
         if (opt == 6) {
-            // Adaptive tiering per active device: integrated / lower-CU GPUs prefer BM=64 max occupancy (opt=5),
-            // wider discrete GPUs prefer 3-tier BM=32/64/128 (opt=4).
+            // Adaptive tiering per active device: RDNA 4 (gfx12xx) stays off in auto mode (#2031);
+            // RDNA 3 integrated / <= 60 CU GPUs prefer BM=64 max occupancy (opt=5), wider discrete GPUs prefer opt=4.
             static std::atomic<int> per_dev[64];
             int dev = 0;
             if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
                 int m = per_dev[dev].load(std::memory_order_relaxed);
                 if (m == 0) {
+                    cudaDeviceProp p{};
+                    const char* arch = (cudaGetDeviceProperties(&p, dev) == cudaSuccess) ? p.gcnArchName : "";
                     int integ = 0;
                     (void) cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev);
                     const int cus = dev_effective_cus(dev);
-                    m = (integ != 0 || (cus > 0 && cus <= 60)) ? 5 : 4;
+                    const int resolved = resolve_rdna_pf_opt(6, arch, integ, cus);
+                    m = resolved > 0 ? resolved : -1;
                     per_dev[dev].store(m, std::memory_order_relaxed);
                 }
-                opt = m;
+                opt = m > 0 ? m : 0;
             } else {
-                opt = 4;
+                opt = 0;
             }
+            if (opt <= 0) return false;
         }
         // opt=1: single-launch BM=32/64/128 by max_rows; opt=2: cap at BM=64; opt=3: BM=128 only;
         // opt=4: 3-tier per-expert row-count split (<=32 -> BM=32, 33..64 -> BM=64, 65+ -> BM=128);

@@ -7,6 +7,7 @@
 #include "maya/kernels/dp4a.hpp"
 #include "ds4_iq1_codes.hpp"
 #include "ds4_iq_dn_pair.hpp"
+#include "ds4_rdna_pf_select.hpp"
 #include "ds4_par_exp.h"
 #include "ds4_pdl.cuh"
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA

@@ -144,6 +144,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Isrc/ds4 tests/ds4_iq_dn_pair_test.cpp -o "$RUNNER_TEMP/ds4_iq_dn_pair_test"
           "$RUNNER_TEMP/ds4_iq_dn_pair_test"
+      - name: DS4 RDNA3/4 DS4_IQ1_RDNA_PF selection policy (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Isrc/ds4 tests/ds4_rdna_pf_select_test.cpp -o "$RUNNER_TEMP/ds4_rdna_pf_select_test"
+          "$RUNNER_TEMP/ds4_rdna_pf_select_test"
       - name: Ling slot-order regression, restore-point validation, NUMA & direct-read (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -Isrc/ling -Isrc/ds4 tests/ling_unit_test.cpp -o "$RUNNER_TEMP/ling_unit_test"
