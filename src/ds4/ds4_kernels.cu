@@ -6,6 +6,7 @@
 #include "ds4_index_tc_policy.hpp"
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
 #include "ds4_pdl.cuh"
+#include "ds4_attn_split_rule.hpp"
 #if defined(MAYA_DS4_HAS_SM120A) && !defined(MAYA_USE_HIP)
 #include "ds4_sm120a.cuh"
 #endif
@@ -8501,6 +8502,8 @@ bool attn_few(int T, int sel_stride, const AttnScratch* scr) {
 bool sparse_attn_wmma_ready(int heads, int d) {
     return d == 512 && heads > 0 && (heads % 16) == 0 && attn_wmma_now();
 }
+#include "ds4_attn_split.cuh"   // (the split-KV few-queries kernels, after the helpers they use)
+
 void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int* sel, int sel_stride,
                  const AttnRows& a, const float* sink, int heads, int d, int T, float scale, float* out, cudaStream_t s,
                  int ckv_fmt, int heads_per_block, const AttnScratch* scr, const Finish* fin, bool* fin_done,
@@ -8583,6 +8586,18 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
         }
         if (!sm120a::unpack_sel_fp4((const uint8_t*) ckv, sel, sel_stride, a, T, scr->cap, scr->rows, s))
 #endif
+        // (MAYA_DS4_ATTN_SPLIT: the split-KV path - the rows chunked over blocks, G heads sharing the decode,
+        //  a part buffer merged with the sink.  Opt-in: off, or out of scope, falls through to the incumbent path)
+        if (ckv_fmt == kKvFp4 && a.gen == 0 && d == 512 && attnsplit::split_on()) {
+            int split_total_max = 0;
+            for (int t = 0; t < T; ++t) split_total_max = std::max(split_total_max, a.nwin[t] + a.nsel[t]);
+            if (heads % 8 == 0
+                    ? attnsplit::attn_split_go<8>(q, win, ckv, sel, sel_stride, a, sink, heads, T, scale, out, scr,
+                                                  fin, fin_done, split_total_max, s)
+                    : attnsplit::attn_split_go<4>(q, win, ckv, sel, sel_stride, a, sink, heads, T, scale, out, scr,
+                                                  fin, fin_done, split_total_max, s))
+                return;
+        }
         pdl_launch(unpack_sel_kernel, dim3(cdiv(sel_stride, kStage), T), kThreads, 0, s, (const uint8_t*) ckv, sel, sel_stride, a,
                    scr->cap, scr->rows);
 #if !defined(MAYA_USE_HIP)
