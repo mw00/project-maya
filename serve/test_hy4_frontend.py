@@ -27,7 +27,7 @@ from serve.server import ByteTokenizer, Service, StrataEngine
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC = ROOT / "serve" / "fixtures" / "hy4_flash" / "chat_template.jinja"
-PUBLIC_SHA256 = "63ddd5de294df36f10c8f2c8e5f7b2a9dc2011c8481335422f04554256aee4ad"
+PUBLIC_SHA256 = "11b12531403da5726b7e1f6003f479043b05999e6746d39af949cbcdfd715c35"
 TAG = ":opensource"
 HY_START, HY_MIDDLE, HY_END = (f"<｜hy_{n}{TAG}｜>" for n in ("start", "middle", "end"))
 MODE = f"<｜reasoning_mode{TAG}｜>reasoning_effort:"
@@ -50,7 +50,7 @@ def public() -> ChatTemplate:
 def with_low(tmp: Path) -> ChatTemplate:
     """The earlier template of the model: another suffix, and "low" among its levels."""
     src = PUBLIC.read_text(encoding="utf-8").replace(TAG, ":6124c78e")
-    src = src.replace("not in ['max', 'high', 'no_think']", "not in ['max', 'high', 'low', 'no_think']")
+    src = src.replace("not in ['no_think', 'high']", "not in ['max', 'high', 'low', 'no_think']")
     path = tmp / "chat_template.jinja"
     path.write_text(src, encoding="utf-8", newline="")
     return ChatTemplate(path)
@@ -483,6 +483,30 @@ class Http(unittest.TestCase):
     def test_logprobs_are_a_400(self):
         code, out = self.call("/v1/chat/completions", {"messages": ASK, "logprobs": True})
         self.assertEqual(code, 400, out)
+
+    def test_hy41_strict_template_clamps_every_effort_without_error(self):
+        tpl = public()
+        # Raw Jinja template strictly rejects levels outside ['no_think', 'high']
+        for bad in ("max", "low", "medium", None):
+            with self.subTest(raw_bad=bad):
+                with self.assertRaises(Exception):
+                    tpl.template.render(messages=ASK, add_generation_prompt=True, reasoning_effort=bad)
+        # ChatTemplate.render() clamps every API effort cleanly to no_think or high
+        for kw, want in (
+            ({}, "high"),
+            ({"reasoning_effort": AUTO}, "high"),
+            ({"reasoning_effort": "none"}, "no_think"),
+            ({"reasoning_effort": "no_think"}, "no_think"),
+            ({"enable_thinking": False}, "no_think"),
+            ({"reasoning_effort": "low"}, "high"),
+            ({"reasoning_effort": "medium"}, "high"),
+            ({"reasoning_effort": "high"}, "high"),
+            ({"reasoning_effort": "xhigh"}, "high"),
+            ({"reasoning_effort": "max"}, "high"),
+        ):
+            with self.subTest(kw=kw):
+                out = tpl.render(ASK, **kw)
+                self.assertIn(MODE + want, out)
 
 
 if __name__ == "__main__":

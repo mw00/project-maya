@@ -908,6 +908,10 @@ if(MAYA_BUILD_TESTS)
   # no GPU)
   add_executable(hy4_lane_plan_test tests/hy4_lane_plan_test.cpp)
   add_test(NAME hy4_lane_plan_test COMMAND hy4_lane_plan_test)
+
+  add_executable(hy4_route_guard_test tests/hy4_route_guard_test.cpp)
+  target_include_directories(hy4_route_guard_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  add_test(NAME hy4_route_guard_test COMMAND hy4_route_guard_test)
   add_executable(hy4_load_threads_test tests/hy4_load_threads_test.cpp)
   add_test(NAME hy4_load_threads_test COMMAND hy4_load_threads_test)
   # hy4::Lane::parallel_for thread safety under concurrent callers (e.g. Ling 2-GPU stage_worker threads)
@@ -3148,6 +3152,11 @@ if(MAYA_BUILD_TESTS)
   target_include_directories(ds4_mtp_graph_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ds4)
   target_link_libraries(ds4_mtp_graph_policy_test PRIVATE maya_warnings)
   add_test(NAME ds4_mtp_graph_policy_test COMMAND ds4_mtp_graph_policy_test)
+  # Unbiased continuation tracking and pure-extension prompt lookup gating under --parallel (CPU only).
+  add_executable(ds4_parallel_lookup_test tests/ds4_parallel_lookup_test.cpp)
+  target_include_directories(ds4_parallel_lookup_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ds4 ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(ds4_parallel_lookup_test PRIVATE maya_spec maya_warnings)
+  add_test(NAME ds4_parallel_lookup_test COMMAND ds4_parallel_lookup_test)
   # maya-ds4's RAM expert store (--ssd-cache, src/ds4/ds4_store.hpp) over files of fake experts written in the build
   # directory (~1 MB, removed): reads, where they land, eviction, the read queue, giving RAM back, preload, the miss
   # split's order, put - host code only, no GPU

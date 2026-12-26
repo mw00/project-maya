@@ -49,6 +49,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -217,6 +218,98 @@ struct step_input {
     float                          nucleus_top_p = 1.0f;
     float                          nucleus_min_p = 0.0f;
     std::vector<nc::top_nucleus> * nucleus_out   = nullptr;
+    // batched drafting (MAYA_NC_BATCH_DRAFT): the entry appends `token` and then the n_more tokens at `more` (the
+    // drafts proposed to follow it) and wants a row for each: append(..., logits_mode::all) of those 1 + n_more
+    // inputs. logits_out then gets 1 + n_more rows (nucleus_out 1 + n_more summaries: all of the entry's rows or
+    // none). With verify_window (append_options::verify_window: 2 .. backend_info::verify_window inputs),
+    // window_keep(seq, len) cuts the sequence back inside the entry's inputs afterwards; the caller makes every
+    // entry's window_keep before the next call that appends. Without it the caller holds a restore point.
+    const int32_t *                more          = nullptr;
+    int32_t                        n_more        = 0;
+    bool                           verify_window = false;
+    // The caller drafts for this sequence: a backend whose MTP head catches up on appended inputs may leave that
+    // for the sequence's next draft (one pass with it) or its next append, as it does after a verify window's
+    // append. A hint: nothing the caller reads changes.
+    bool                           mtp_later     = false;
+};
+
+// One conversation's chain of MTP drafts in a batched draft (backend::draft_batch): what draft_p() takes and gives,
+// or - with `pick` - the steps of draft_nucleus().
+struct draft_chain {
+    int32_t seq   = -1;    // an existing sequence that holds inputs (seq < 0 or n_max <= 0: the entry is skipped)
+    int32_t last  = 0;     // the token written after its inputs, not yet appended: the drafts follow it
+    int32_t n_max = 0;     // drafts wanted at most
+    float   p_min = 0.0f;  // without pick: the chain ends before the first draft whose confidence is below it
+    // Without pick, the head's top token at every step (draft_p): the drafts and their confidences.
+    std::vector<int32_t> tokens;
+    std::vector<float>   p;
+    // With pick (a request with a sample): after step i the backend hands the head's row as a nucleus summary
+    // (draft_nucleus's; nullptr when it has none for this step) and the head's confidence in the row's top token;
+    // pick returns the token the next step follows, or a negative value to end the chain. The caller keeps what
+    // it drew; tokens and p stay empty.
+    std::function<int32_t(int32_t step, const top_nucleus * row, float p_top)> pick;
+    int32_t steps = 0;     // out: head steps the backend ran for this chain (0: it does not say)
+};
+
+// Batch graph compositions (MAYA_NC_BATCH_GRAPH_WIN): a backend that replays a batched step as a captured graph
+// keeps one graph for each composition of a step - its conversations in row order and each one's rows. The host
+// bookkeeping of that is here, so that it is tested without a GPU (tests/nemochonk/test_batch_draft.cpp).
+//
+// A composition's key: two words a conversation, in row order - the conversation (any id that names it for as long
+// as its graphs live) and bd_comp_word() of its rows.
+inline uint64_t bd_comp_word(int rows, bool window) {
+    return (uint64_t) (uint32_t) rows | ((uint64_t) (window ? 1 : 0) << 32);
+}
+inline bool bd_comp_holds(const std::vector<uint64_t> & key, uint64_t conv) {
+    for (size_t i = 0; i + 1 < key.size(); i += 2) {
+        if (key[i] == conv) { return true; }
+    }
+    return false;
+}
+// The canonical row order of a step's entries: ascending sequence id (entries of one sequence keep their order).
+// The callers' order moves on every round (the turn that plans first), which would make a composition of every
+// rotation; a row's result does not depend on its place in the step, so the step may run in this order.
+// order[i]: the entry that takes place i.
+inline void bd_canon_order(const int32_t * seq, size_t n, std::vector<uint32_t> & order) {
+    order.resize(n);
+    for (size_t i = 0; i < n; ++i) { order[i] = (uint32_t) i; }
+    for (size_t i = 1; i < n; ++i) {   // (insertion sort: a handful of entries, stable)
+        const uint32_t x = order[i];
+        size_t         j = i;
+        for (; j > 0 && seq[order[j - 1]] > seq[x]; --j) { order[j] = order[j - 1]; }
+        order[j] = x;
+    }
+}
+// The compositions `convs` conversations in a fixed order can make with 1 .. rows_max rows each and at most `cap`
+// rows in all (4 conversations, 3 rows, a cap of 8: 50; with the callers' four turn orders: four times that).
+inline int bd_comp_sets(int convs, int cap, int rows_max) {
+    if (convs <= 0) { return cap >= 0 ? 1 : 0; }
+    int n = 0;
+    for (int r = 1; r <= rows_max && r <= cap; ++r) { n += bd_comp_sets(convs - 1, cap - r, rows_max); }
+    return n;
+}
+// A capture costs some steps' worth of what a replay saves, so a composition is captured when it comes back:
+// note() counts a sighting of a composition that has no graph and says whether it has now been seen `after` times
+// (after <= 1: at once). Bounded: past kMax compositions the counts start again.
+struct bd_comp_seen {
+    static constexpr size_t kMax = 2048;
+    std::map<std::vector<uint64_t>, uint32_t> n;
+    bool note(const std::vector<uint64_t> & key, int after) {
+        if (after <= 1) { return true; }
+        auto it = n.find(key);
+        if (it == n.end()) {
+            if (n.size() >= kMax) { n.clear(); }
+            it = n.emplace(key, 0u).first;
+        }
+        if (it->second < (uint32_t) after) { ++it->second; }
+        return it->second >= (uint32_t) after;
+    }
+    void drop(uint64_t conv) {   // a conversation is gone (or its caches moved): its compositions start again
+        for (auto it = n.begin(); it != n.end(); ) {
+            if (bd_comp_holds(it->first, conv)) { it = n.erase(it); } else { ++it; }
+        }
+    }
+    void clear() { n.clear(); }
 };
 
 // The sequence offsets a tensor-parallel pass sets aside for an attention layer's selection broadcasts, rounded up to an
@@ -275,17 +368,29 @@ class backend {
     // pass must give every sequence the same logits: a conversation's tokens do not depend on the others it runs
     // beside (the engine's promise to the server). Throws as append() does; the sequences already appended stay
     // appended (the caller clears the ones it cannot trust). An entry with seq < 0 or a logits_out that is null is
-    // skipped.
+    // skipped. An entry with n_more > 0 appends its token and the drafts after it (step_input::more); the verify
+    // windows of one call hold at most info().verify_window rows together, and all of them stay open until the
+    // caller's window_keep calls.
     virtual void step_batch(const std::vector<step_input> & in) {
         for (const step_input & s : in) {
             if (s.seq < 0 || s.logits_out == nullptr) {
                 continue;
             }
-            seq_input one;
+            seq_input            one;
+            std::vector<int32_t> win;
             one.n      = 1;
             one.tokens = &s.token;
             append_options ao;
             ao.logits     = logits_mode::last;
+            if (s.n_more > 0 && s.more != nullptr) {   // a token and its drafts: the single path's append
+                win.reserve((size_t) s.n_more + 1);
+                win.push_back(s.token);
+                win.insert(win.end(), s.more, s.more + s.n_more);
+                one.n            = (int64_t) win.size();
+                one.tokens       = win.data();
+                ao.logits        = logits_mode::all;
+                ao.verify_window = s.verify_window;
+            }
             ao.logits_out = s.logits_out;
             ao.cvec       = s.cvec;
             ao.ablate     = s.ablate;
@@ -457,6 +562,36 @@ class backend {
         (void) seq;
         out.clear();
         return false;
+    }
+
+    // --- batched MTP drafting (MAYA_NC_BATCH_DRAFT=mtp) ----------------------------------------------------------------
+    // Several conversations' draft chains in one call: every entry gets what draft_p() (without pick) or a loop
+    // of draft_nucleus() steps (with pick) gives it alone, and every sequence is left as those calls leave it. The
+    // default runs them one after another through those calls, so a backend that does not batch gives exactly their
+    // drafts. A backend that runs the chains' steps together (one pass of the head a depth for all of them) must
+    // give each chain the drafts it gets alone, up to the rounding of a batched pass: a draft is only ever a
+    // proposal, the verify step decides every token. It may run a chain without pick to n_max steps and cut it at
+    // p_min afterwards. Throws as draft_p() does; the sequences are then left without drafts' rows.
+    virtual void draft_batch(std::vector<draft_chain> & chains) {
+        for (draft_chain & c : chains) {
+            c.tokens.clear();
+            c.p.clear();
+            c.steps = 0;
+            if (c.seq < 0 || c.n_max <= 0) {
+                continue;
+            }
+            if (!c.pick) {
+                draft_p(c.seq, c.last, c.n_max, c.p_min, c.tokens, c.p);
+                continue;
+            }
+            int32_t tok = c.last;
+            for (int32_t i = 0; i < c.n_max && tok >= 0; ++i) {
+                top_nucleus tn;
+                float       p_top = 0.0f;
+                const bool  ok    = draft_nucleus(c.seq, tok, i == 0, tn, p_top);
+                tok               = c.pick(i, ok ? &tn : nullptr, p_top);
+            }
+        }
     }
 
     // True when the last seq_append paid a one-time warmup cost (e.g. CUDA/HIP graph capture & instantiation)

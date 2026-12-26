@@ -846,7 +846,7 @@ __global__ void __launch_bounds__(256) off_gate_up_x_kernel(const uint8_t* const
                                                              float gcap, float ucap, float* __restrict__ h) {
     const int slot = blockIdx.y;
     const uint8_t* base = blob[slot];
-    if (cls[slot] || !base) return;
+    if (cls[slot] || (uintptr_t) base <= 1u) return;
     MAYA_SHARED_DYN(float, xs);
     for (int i = threadIdx.x; i < C; i += blockDim.x) xs[i] = xin[i];
     __syncthreads();
@@ -866,7 +866,7 @@ __global__ void __launch_bounds__(256) off_down_x_kernel(const uint8_t* const* b
                                                           float* __restrict__ y) {
     const int slot = blockIdx.y;
     const uint8_t* base = blob[slot];
-    if (cls[slot] || !base) return;
+    if (cls[slot] || (uintptr_t) base <= 1u) return;
     MAYA_SHARED_DYN(float, xs);
     for (int i = threadIdx.x; i < F; i += blockDim.x) xs[i] = h[(size_t) slot * F + i];
     __syncthreads();

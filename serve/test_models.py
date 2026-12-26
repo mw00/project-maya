@@ -749,13 +749,13 @@ class Settings(unittest.TestCase):
         for bad in (0, 9, "two"):
             with self.assertRaisesRegex(ValueError, "Answers at once"):
                 M.apply(cfg, {"parallel": bad})
-        # (--parallel N refuses what the engine refuses with it: --tp above 1, --gpu-fetch, --snap-every,
-        #  --kv-spill, HY4_FETCH, HY4_KV_GROW)
+        # (--parallel N supports --tp > 1, and refuses --gpu-fetch, --snap-every, --kv-spill, HY4_FETCH, HY4_KV_GROW)
+        tp_par = M.apply({**cfg, "args": cfg["args"] + ["--tp", "2"]}, {"parallel": 2})
+        self.assertEqual((M.flag(tp_par["args"], "--tp"), M.flag(tp_par["args"], "--parallel")), ("2", "2"))
         for badcfg, why in (
                 ({**cfg, "args": cfg["args"] + ["--gpu-fetch", "gpu"]}, "--gpu-fetch"),
                 ({**cfg, "args": cfg["args"] + ["--snap-every", "512"]}, "--snap-every"),
                 ({**cfg, "args": cfg["args"] + ["--kv-spill", "on"]}, "--kv-spill"),
-                ({**cfg, "args": cfg["args"] + ["--tp", "2"]}, "--tp above 1"),
                 ({**cfg, "env": {"HY4_FETCH": "gpu"}}, "HY4_FETCH"),
                 ({**cfg, "env": {"HY4_KV_GROW": "1"}}, "HY4_KV_GROW")):
             with self.assertRaises(ValueError, msg=why) as e:
@@ -788,7 +788,40 @@ class Settings(unittest.TestCase):
             row = M.listing(self.d, None)["models"][0]
         # (no VRAM figure: the contexts up to the one the setup wrote - test_hy4_contexts_that_fit)
         self.assertEqual((row["family"], row["quant"], row["contexts"]), ("hy4", "Maya-XS", [4096, 8192, 16384, 32768]))
-        self.assertEqual(row["context_range"], {"min": 4096, "max": 32768, "trained": 1048576, "tested": 32768})
+        self.assertEqual(row["context_range"], {"min": 4096, "max": 32768, "trained": 1048576, "tested": 262144})
+
+    def test_hy41_dfly2_settings_and_room(self):
+        """Hy4.1-Flash with its shared DFly2.1 drafter offers auto/dfly2/none and counts drafter VRAM."""
+        p = hy4_cfg(self.d, "maya-hy4.1-flash-maya-xs.json")
+        c = json.loads(p.read_text())
+        pack = M.pack_of(c)
+        (pack / "hy4.txt").write_text(
+            (pack / "hy4.txt").read_text() + "dfly_layers 5\ndfly_lc 1\ndfly_lc_rank 128\n",
+            encoding="utf-8",
+        )
+        c["model_name"] = "hy4.1-flash"
+        c["gpu"] = [0]
+        c["args"] = ["--pack", str(pack), "--max-context", "32768", "--drafting", "auto"]
+        c["installer"].update(hy4_quant="41-maya-xs", quant="Hy4.1-Flash-Maya-XS", dfly2=True)
+        p.write_text(json.dumps(c), encoding="utf-8")
+        cfg = M.read(p)
+        self.assertTrue(M.hy4_has_dfly2(cfg))
+        self.assertFalse(M.hy4_has_mtp(cfg))
+        self.assertEqual(M.choices(cfg)["draft"], ["auto", "dfly2", "none"])
+        self.assertEqual(M.settings_of(cfg)["draft"], "auto")
+        df = M.apply(cfg, {"draft": "dfly2"})
+        self.assertIn("--dfly2", df["args"])
+        self.assertNotIn("--drafting", df["args"])
+        off = M.apply(df, {"draft": "none"})
+        self.assertNotIn("--dfly2", off["args"])
+        cards = [{"index": 0, "name": "GPU", "vram_gb": 24.0}]
+        with mock.patch.object(M, "machine_gpus", return_value=cards), \
+                mock.patch.object(M, "hy4_used", return_value={0: 512}):
+            room = M.hy4_room(cfg)
+            self.assertIsNotNone(room)
+            self.assertIn(32768, room["contexts"])
+            fit = M.hy4_refit(df)
+            self.assertIsNotNone(fit)
 
     def test_hy4_tensor_parallel_auto_round_trip(self):
         """#1249: Hy4-Flash shows tp "auto"; saving it (or going back to it) writes no --tp, a number writes one."""
@@ -1049,6 +1082,37 @@ class Settings(unittest.TestCase):
             M._HY4_BEFORE.clear()
             self.used.start()
 
+    def test_hy4_parallel_scales_vram_and_ram_and_context_tested_is_256k(self):
+        import maya
+        self.assertEqual(M.CONTEXT_TESTED["hy4"], 262144)
+        cfg = M.read(hy4_cfg(self.d))
+        cfg["gpu"] = [0]
+        cfg["args"] = ["--pack", M.flag(cfg["args"], "--pack"), "--max-context", "32768", "--reserve-gb", "0.5"]
+        cfg_p4 = {**cfg, "args": cfg["args"] + ["--parallel", "4"]}
+        with mock.patch.object(M, "machine_gpus", return_value=[{"index": 0, "name": "RTX 4090", "vram_gb": 24.0}]), \
+                mock.patch.object(M, "hy4_ram_gb", return_value=64.0):
+            r1 = M.hy4_room(cfg)
+            r4 = M.hy4_room(cfg_p4)
+            self.assertIsNotNone(r1)
+            self.assertIsNotNone(r4)
+            self.assertGreater(r4["need"](131072), r1["need"](131072))
+            self.assertLessEqual(max(r4["contexts"]), max(r1["contexts"]))
+            # Raising parallel on a tight card triggers hy4_context_check even at the same context
+            tight = {**cfg, "args": ["--pack", M.flag(cfg["args"], "--pack"), "--max-context", "32768",
+                                     "--reserve-gb", "0.5", "--kv-streaming", "off"],
+                     "installer": {**cfg["installer"], "layout": "8gb"}}
+            with mock.patch.object(M, "machine_gpus", return_value=[{"index": 0, "name": "RTX 4060", "vram_gb": 8.0}]):
+                with self.assertRaisesRegex(ValueError, "Hy4.1-Flash"):
+                    M.apply(tight, {"parallel": 4})
+        # maya.hy4_fit & hy4_stream_ram_gib scale linearly with parallel
+        xs = maya.hy4_quant_table("maya-xs")
+        f1 = maya.hy4_fit(xs, [{"index": 0, "vram_gb": 24.0}], ctx_wanted=131072, ram_gb=64.0, parallel=1)
+        f4 = maya.hy4_fit(xs, [{"index": 0, "vram_gb": 24.0}], ctx_wanted=131072, ram_gb=64.0, parallel=4)
+        self.assertNotIn("error", f1)
+        self.assertGreater(f4["need"], f1["need"])
+        self.assertAlmostEqual(maya.hy4_stream_ram_gib(65536, "f16", parallel=4),
+                               4 * maya.hy4_stream_ram_gib(65536, "f16", parallel=1))
+
     def test_hy4_page_counts_the_vram_windows_gives_the_engine(self):
         """Windows keeps part of every card from the programs on it: the setup measured what the engine's CUDA gets
         (maya.py's hy4_engine_room, kept in the config with the card's VRAM) and the page counts no more than that -
@@ -1133,7 +1197,7 @@ class Settings(unittest.TestCase):
             #  on a card taken to have 1 GB in use)
             self.assertEqual(M.flag(M.apply(small, {"context": 16384})["args"], "--max-context"), "16384")
             self.assertNotIn("--kv", M.apply(small, {"context": 16384})["args"])
-            with self.assertRaisesRegex(ValueError, r"Context: Hy4-Flash's parts that must sit on the GPU need about "
+            with self.assertRaisesRegex(ValueError, r"Context: Hy4\.1-Flash's parts that must sit on the GPU need about "
                                                     r"7\.1 GB of VRAM at 32768 tokens; this card has 7\.0 GB for them - "
                                                     r"the largest that fits is 16384"):
                 M.apply(small, {"context": 32768})
@@ -1186,8 +1250,8 @@ class Settings(unittest.TestCase):
         # no VRAM figure (nvidia-smi does not answer, or a card the PC does not list): only up to the context it has
         for none in (cards(), cards(None), mock.patch.object(M, "hy4_room", return_value=None)):
             with none:
-                with self.assertRaisesRegex(ValueError, "Context: the VRAM of this config's cards could not be read, "
-                                                        "so Hy4-Flash keeps at most the 32768 tokens"):
+                with self.assertRaisesRegex(ValueError, r"Context: the VRAM of this config's cards could not be read, "
+                                                        r"so Hy4\.1-Flash keeps at most the 32768 tokens"):
                     M.apply(big, {"context": 65536})
                 for c in (32768, 16384, 4096):
                     self.assertEqual(M.flag(M.apply(big, {"context": c})["args"], "--max-context"), str(c))

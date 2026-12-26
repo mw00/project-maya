@@ -486,6 +486,66 @@ void test_dspark_auto_yield_policy() {
           "huge quotient clamps to the block's experts before the int cast");
 }
 
+void test_hip_low_reserve_late_floor_and_guard_2162() {
+    using namespace maya::ds4;
+    using namespace maya::vramlate;
+    constexpr size_t kMiB = (size_t) 1u << 20;
+    constexpr size_t k24GiB = (size_t) 24560u * kMiB;
+
+    // #2162: Discrete 24 GB HIP card (RX 7900 XTX, gfx1100) with --reserve-mib 256 holds a 256 MiB cold-start
+    // late floor beside the reserve (512 MiB total headroom) so ROCr lazy code-object loading and rocBLAS
+    // workspaces do not exhaust VRAM on the first request.
+    check(hip_cold_late_floor_bytes(256u * kMiB, k24GiB, true, false, false) == 256u * kMiB,
+          "HIP discrete --reserve-mib 256 keeps 256 MiB cold late floor (512 MiB total)");
+    check(hip_cold_late_floor_bytes(300u * kMiB, k24GiB, true, false, false) == 224u * kMiB,
+          "HIP discrete --reserve-mib 300 rounds cold floor up to 32 MiB step (224 MiB)");
+    check(hip_cold_late_floor_bytes(512u * kMiB, k24GiB, true, false, false) == 0u,
+          "HIP discrete --reserve-mib 512 needs no extra cold floor");
+    check(hip_cold_late_floor_bytes(600u * kMiB, k24GiB, true, false, false) == 0u,
+          "HIP discrete default --reserve-mib 600 unchanged (0 extra floor)");
+    // Non-HIP (CUDA), integrated UMA APU (Gorgon Halo), and explicit MAYA_DS4_LATE_MB override keep 0.
+    check(hip_cold_late_floor_bytes(256u * kMiB, k24GiB, false, false, false) == 0u,
+          "CUDA --reserve-mib 256 gets 0 HIP floor");
+    check(hip_cold_late_floor_bytes(256u * kMiB, k24GiB, true, true, false) == 0u,
+          "HIP integrated UMA APU gets 0 discrete floor");
+    check(hip_cold_late_floor_bytes(256u * kMiB, k24GiB, true, false, true) == 0u,
+          "explicit MAYA_DS4_LATE_MB override bypasses HIP cold floor");
+    // Tiny hypothetical card caps floor at total_vram / 4.
+    check(hip_cold_late_floor_bytes(0u, 1024u * kMiB, true, false, false) == 256u * kMiB,
+          "HIP cold floor capped at total_vram / 4");
+
+    // Post-load headroom risk classifier for discrete HIP cards under low --reserve-mib.
+    check(hip_post_load_headroom_risk(180u * kMiB, 256u * kMiB, true, false) == 2,
+          "HIP discrete <192 MiB free with --reserve-mib 256 is critical (refuse cleanly)");
+    check(hip_post_load_headroom_risk(228u * kMiB, 256u * kMiB, true, false) == 1,
+          "HIP discrete 228 MiB free with --reserve-mib 256 is risky (warn)");
+    check(hip_post_load_headroom_risk(400u * kMiB, 256u * kMiB, true, false) == 0,
+          "HIP discrete >=384 MiB free with --reserve-mib 256 is safe");
+    check(hip_post_load_headroom_risk(180u * kMiB, 512u * kMiB, true, false) == 0,
+          "HIP discrete --reserve-mib 512 is not flagged by low-reserve guard");
+    check(hip_post_load_headroom_risk(180u * kMiB, 256u * kMiB, false, false) == 0,
+          "CUDA is not flagged by HIP low-reserve guard");
+    check(hip_post_load_headroom_risk(180u * kMiB, 256u * kMiB, true, true) == 0,
+          "HIP integrated UMA is not flagged by discrete HIP guard");
+
+    // vram_late shortfall detection at --reserve-mib 256: #2162 reported 228 MiB and 210 MiB free (short by
+    // 28 and 46 MiB) silently passing without warning or restart because of the flat 64 MiB tolerance.
+    {
+        Gpu g0;
+        const Step s0 = maya::vramlate::check(g0, 228u * kMiB, k24GiB, 256u * kMiB, true);
+        check(s0.moved && s0.short_ && s0.want == (int64_t) (32u * kMiB),
+              "228 MiB free vs explicit 256 MiB reserve triggers short_ warning/restart");
+        Gpu g1;
+        const Step s1 = maya::vramlate::check(g1, 210u * kMiB, k24GiB, 256u * kMiB, true);
+        check(s1.moved && s1.short_ && s1.want == (int64_t) (64u * kMiB),
+              "210 MiB free vs explicit 256 MiB reserve triggers short_ warning/restart");
+        Gpu g2;
+        const Step s2 = maya::vramlate::check(g2, 245u * kMiB, k24GiB, 256u * kMiB, true);
+        check(s2.moved && !s2.short_ && s2.want == (int64_t) (32u * kMiB),
+              "tiny 11 MiB dip (<16 MiB tol) updates vram-late without spurious restart");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -498,6 +558,7 @@ int main() {
     test_checkpoint_snap_protects_non_snapshot_draft_allowance_and_effective_free();
     test_checkpoint_snap_default_reserve_and_warmed_drafting();
     test_dspark_auto_yield_policy();
+    test_hip_low_reserve_late_floor_and_guard_2162();
     if (g_fail != 0) {
         std::fprintf(stderr, "ds4_draft_vram_test: %d failure(s)\n", g_fail);
         return 1;

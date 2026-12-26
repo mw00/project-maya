@@ -323,6 +323,14 @@
    "status": "n/a: maya-nemochonk's own on-demand vision tower and host picture cache"
   },
   {
+   "id": "nc-think-off",
+   "feature": "NemoChonk Nano's opt-in thinking-off prefill for Mistral 5 Nano (MAYA_NC_THINK_OFF)",
+   "covers": [
+    "setting:MAYA_NC_THINK_OFF"
+   ],
+   "status": "n/a: server-side opt-in for Mistral 5 Nano's chat template (which has no off level); maya-qwen4moe's template has native enable_thinking=false"
+  },
+  {
    "id": "nc-ssd-prefill",
    "feature": "NemoChonk Nano SSD-tier prefill acceleration (MAYA_NC_SSD_THREADS, MAYA_NC_SSD_HOST_MOE, MAYA_NC_SSD_PREFETCH)",
    "covers": [
@@ -357,6 +365,14 @@
    "covers": [
     "setting:MAYA_NC_BATCH",
     "setting:MAYA_NC_BATCH_NUCLEUS",
+    "setting:MAYA_NC_BATCH_MERGE",
+    "setting:MAYA_NC_GDP_MERGE",
+    "setting:MAYA_NC_BATCH_GRAPH",
+    "setting:MAYA_NC_BATCH_GRAPH_MAX",
+    "setting:MAYA_NC_BATCH_GRAPH_LOG",
+    "setting:MAYA_NC_BATCH_GRAPH_WIN",
+    "setting:MAYA_NC_BATCH_DRAFT",
+    "setting:MAYA_NC_BATCH_DRAFT_STATS",
     "setting:MAYA_NC_PREFILL_INTERLEAVE",
     "setting:MAYA_NC_SEQ_PREALLOC",
     "setting:MAYA_NC_PAR_DRAFT_MAX"
@@ -413,6 +429,23 @@
    "status": "n/a: maya-nemochonk's own engine path (opt-in, CUDA); maya-qwen4moe has its own"
   },
   {
+   "id": "nc-reserve-external",
+   "feature": "NemoChonk Nano: other programs' VRAM counted inside the load reserve",
+   "covers": [
+    "setting:MAYA_NC_RESERVE_COVERS_EXTERNAL",
+    "setting:MAYA_NC_EXTERNAL_MIB_PER_GPU"
+   ],
+   "status": "n/a: maya-nemochonk's own engine path (opt-in, CUDA); maya-qwen4moe has its own"
+  },
+  {
+   "id": "nc-q8-float",
+   "feature": "NemoChonk Nano's Q8_0 dense matrices read with FP32 activations at 1 to 8 rows",
+   "covers": [
+    "setting:MAYA_NC_Q8_FLOAT"
+   ],
+   "status": "n/a: maya-nemochonk's own engine path (opt-in, CUDA); maya-qwen4moe has its own"
+  },
+  {
    "id": "nc-startup",
    "feature": "NemoChonk Nano's faster start: per-GPU upload threads, prefault, background unmap, states while idle, slot check at take-back",
    "covers": [
@@ -430,6 +463,23 @@
    "covers": [
     "setting:MAYA_NC_PREFIX_SHARE",
     "setting:MAYA_NC_PREFIX_WAIT"
+   ],
+   "status": "n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning"
+  },
+  {
+   "id": "nc-idx-fast",
+   "feature": "NemoChonk Nano's fused index scoring with exact top-k, and the adaptive index stripe across GPUs",
+   "covers": [
+    "setting:MAYA_NC_IDX_FAST",
+    "setting:MAYA_NC_IDX_FAST_ROWS",
+    "setting:MAYA_NC_IDX_FAST_TPC",
+    "setting:MAYA_NC_IDX_STRIPE",
+    "setting:MAYA_NC_IDX_STRIPE_AT",
+    "setting:MAYA_NC_IDX_STRIPE_XROWS",
+    "setting:MAYA_NC_IDX_POOL_FOCUS",
+    "setting:MAYA_NC_IDX_POOL_FOCUS_GPU",
+    "setting:MAYA_NC_IDX_TIMING",
+    "setting:MAYA_NC_IDX_SEL_DUMP"
    ],
    "status": "n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning"
   },
@@ -1553,7 +1603,8 @@
     "setting:MAYA_GLM_NGRAM_DRAFT",
     "setting:ngram",
     "setting:MAYA_DS4_LOOKUP_TRUST",
-    "setting:MAYA_MM3_LOOKUP_TRUST"
+    "setting:MAYA_MM3_LOOKUP_TRUST",
+    "setting:MAYA_NC_LOOKUP_JSON"
    ],
    "status": "partial: prompt-lookup drafting (--drafting lookup or mtp+lookup; GEN suffix_draft, lookup_trust; INFO lookup; DP lk_*) on the CPU reference, the same greedy tokens as without drafts (test_draft.cpp); the GPU backends: 3A in 4.1-4.7",
    "qwen4moe": [

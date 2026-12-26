@@ -34,6 +34,20 @@ std::atomic<int> g_errors{0};
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
+#if defined(MAYA_USE_HIP)
+        if (e == hipErrorNoBinaryForGpu) {
+            size_t fr = 0, tot = 0;
+            if (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr < ((size_t) 512u << 20)) {
+                std::fprintf(stderr,
+                             "ds4 gguf %s: %s (only %zu MiB VRAM free on HIP - likely ROCr lazy code-object OOM; "
+                             "raise --reserve-mib to 512 or higher)\n",
+                             what, cudaGetErrorString(e), fr >> 20);
+                g_errors.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            (void) cudaGetLastError();
+        }
+#endif
         std::fprintf(stderr, "ds4 gguf %s: %s\n", what, cudaGetErrorString(e));
         g_errors.fetch_add(1, std::memory_order_relaxed);
     }
@@ -2284,7 +2298,7 @@ __global__ void __launch_bounds__(kThreads) mx_down_rows2_kernel(const MxArgs a)
 template <int NE>
 struct DownK {
     static void run(const MxArgs& m, dim3 grid, cudaStream_t s) {
-        if constexpr (NE == 1 || NE == 8) {
+        if constexpr (NE == 1 || NE == 2 || NE == 8) {
             if ((m.n_embd & 1) == 0 && (grid.x & 1u) == 0) {
                 const dim3 g2(grid.x / 2, grid.y);
                 if (mx_row_bytes(m.n_ff) % 4 == 0) pdl_launch(mx_down_rows2_kernel<NE, true>, g2, kThreads, 0, s, m);
@@ -2300,6 +2314,7 @@ template <template <int> class Kern>
 void launch_groups(const MxArgs& m, int rows, int groups, int ne_max, cudaStream_t s) {
     const dim3 grid((unsigned) ((rows + kWarps - 1) / kWarps), (unsigned) groups);
     if (ne_max <= 1) Kern<1>::run(m, grid, s);
+    else if (ne_max <= 2) Kern<2>::run(m, grid, s);
     else if (ne_max <= 4) Kern<4>::run(m, grid, s);
     else if (ne_max <= 8) Kern<8>::run(m, grid, s);
     else Kern<16>::run(m, grid, s);

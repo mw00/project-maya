@@ -1527,20 +1527,23 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
     static_assert(sizeof(Tiles) >= (size_t) (kThreads / 32) * 16 * 16 * sizeof(float), "the warps' output tiles");
 #if defined(MAYA_USE_HIP)
     constexpr int NB = 1;
+    constexpr bool kFastIq2 = false;
 #else
     // (NVIDIA: two tiles - k-step kb + 1 decoded and staged into one while the warps' MMAs read kb's from the other, a
     //  barrier a step; a V100's tiles waited on each step's loads between its two barriers.  The same values into the
     //  same MMAs in the same order: the same bits.  DS4_IQ_TC_DB=0 builds one tile, as before)
+    constexpr bool kFastIq2 = (T == kIQ2_XXS);
 #if defined(DS4_IQ_TC_DB) && DS4_IQ_TC_DB == 0
     constexpr int NB = 1;
 #else
     // (a static block's shared memory, the code table and the rows' sources with the tiles: RM 4's, and the big
     //  tables' types, one tile)
-    constexpr int NB = 2 * sizeof(Tiles) + 4 * (Ty<T>::TAB > 0 ? Ty<T>::TAB : 1) + 4 * BR <= 48 * 1024 ? 2 : 1;
+    constexpr int kTabWords = kFastIq2 ? 1024 : (Ty<T>::TAB > 0 ? Ty<T>::TAB : 1);
+    constexpr int NB = 2 * sizeof(Tiles) + 4 * kTabWords + 4 * BR <= 48 * 1024 ? 2 : 1;
 #endif
 #endif
     __shared__ __align__(32) unsigned char smem[NB * sizeof(Tiles)];
-    __shared__ uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
+    __shared__ __align__(16) uint32_t tab[kFastIq2 ? 1024 : (Ty<T>::TAB > 0 ? Ty<T>::TAB : 1)];
     __shared__ int src[BR];
     Tiles* TB = reinterpret_cast<Tiles*>(smem);
     const int e = blockIdx.z;
@@ -1548,14 +1551,33 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
     const int r0 = lo + blockIdx.x * BR;
     if (r0 >= hi || hi - lo <= a.skip_le) return;   // (uniform; skip_le: the light kernels' experts)
     if (a.skip_ge > 0 && hi - lo >= a.skip_ge) return;   // (the caller's FP16 GEMMs')
-    load_tab<T>(tab);
+    const int tid = (int) threadIdx.x, warp = tid >> 5;
+#if !defined(MAYA_USE_HIP)
+    if constexpr (kFastIq2) {
+        if (tid < 256) {
+            const uint2 g = ((const uint2*) iq2xxs_grid)[tid];
+            const __half2 h0 = __floats2half2_rn((float) (g.x & 255u), (float) ((g.x >> 8) & 255u));
+            const __half2 h1 = __floats2half2_rn((float) ((g.x >> 16) & 255u), (float) ((g.x >> 24) & 255u));
+            const __half2 h2 = __floats2half2_rn((float) (g.y & 255u), (float) ((g.y >> 8) & 255u));
+            const __half2 h3 = __floats2half2_rn((float) ((g.y >> 16) & 255u), (float) ((g.y >> 24) & 255u));
+            uint4 gv;
+            gv.x = *reinterpret_cast<const uint32_t*>(&h0);
+            gv.y = *reinterpret_cast<const uint32_t*>(&h1);
+            gv.z = *reinterpret_cast<const uint32_t*>(&h2);
+            gv.w = *reinterpret_cast<const uint32_t*>(&h3);
+            reinterpret_cast<uint4*>(tab)[tid] = gv;
+        }
+    } else
+#endif
+    {
+        load_tab<T>(tab);
+    }
     const int nr = min(BR, hi - r0);
     const int nrm = (nr + BM - 1) / BM;   // (the row groups that hold rows: uniform, the others skipped)
     const int c0 = blockIdx.y * BN;
     const uint8_t* blob = a.wbase + (size_t) e * a.stride;
     const int K = GATE_UP ? a.n_embd : a.n_ff;
     const size_t rb = row_bytes_t<T>(K);
-    const int tid = (int) threadIdx.x, warp = tid >> 5;
     for (int t = tid; t < BR; t += kThreads) src[t] = t < nr ? (GATE_UP ? a.idx[r0 + t] : r0 + t) : -1;
     __syncthreads();
     const int wm_ = warp >> 1, wn = (warp & 1) * 2;
@@ -1576,10 +1598,32 @@ __global__ void __launch_bounds__(kThreads) set_tc_kernel(const SetArgs a) {
                 __half h[8];
             } u;
             if (c0 + tr < Nout) {
-                float w8[8];
-                deq8<T>(blob + a.tr[GATE_UP ? (TWO ? m : kRole0<EPI>) : 2] + (size_t) (c0 + tr) * rb, kb, tq, tab, w8);
+#if !defined(MAYA_USE_HIP)
+                if constexpr (kFastIq2) {
+                    const uint8_t* blk = blob + a.tr[GATE_UP ? (TWO ? m : kRole0<EPI>) : 2] +
+                                         (size_t) (c0 + tr) * rb + (size_t) (kb >> 3) * 66;
+                    const uint8_t* q = blk + 2 + 8 * (kb & 7);
+                    const uint32_t a1 = ld2(q + 4);
+                    const uint4 g = reinterpret_cast<const uint4*>(tab)[q[tq]];
+                    const uint32_t v = (a1 >> (7 * tq)) & 127u, sg = v | ((__popc(v) & 1u) << 7);
+                    const __half2 dl2 = __float2half2_rn(h2f(blk) * (float) (2 * (int) (a1 >> 28) + 1) * 0.125f);
+                    const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&g.x), dl2);
+                    const __half2 h1 = __hmul2(*reinterpret_cast<const __half2*>(&g.y), dl2);
+                    const __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&g.z), dl2);
+                    const __half2 h3 = __hmul2(*reinterpret_cast<const __half2*>(&g.w), dl2);
+                    u.v = make_uint4(
+                        (*reinterpret_cast<const uint32_t*>(&h0)) ^ (((sg & 0x01u) << 15) | ((sg & 0x02u) << 30)),
+                        (*reinterpret_cast<const uint32_t*>(&h1)) ^ (((sg & 0x04u) << 13) | ((sg & 0x08u) << 28)),
+                        (*reinterpret_cast<const uint32_t*>(&h2)) ^ (((sg & 0x10u) << 11) | ((sg & 0x20u) << 26)),
+                        (*reinterpret_cast<const uint32_t*>(&h3)) ^ (((sg & 0x40u) << 9)  | ((sg & 0x80u) << 24)));
+                } else
+#endif
+                {
+                    float w8[8];
+                    deq8<T>(blob + a.tr[GATE_UP ? (TWO ? m : kRole0<EPI>) : 2] + (size_t) (c0 + tr) * rb, kb, tq, tab, w8);
 #pragma unroll
-                for (int j = 0; j < 8; ++j) u.h[j] = __float2half_rn(w8[j]);
+                    for (int j = 0; j < 8; ++j) u.h[j] = __float2half_rn(w8[j]);
+                }
             } else {
                 u.v = make_uint4(0u, 0u, 0u, 0u);
             }
@@ -1890,6 +1934,95 @@ __global__ void __launch_bounds__(WK * 32) mv_q4k_mma_kernel(const Jobs J) {
         }
     }
 }
+
+// Vectorized coalesced Q4_K GEMV (4 lanes per 256-weight superblock, LPR = 4/8/16 lanes/row -> 8/4/2 rows/warp):
+// Lane 0 of each 4-lane quad loads the 16-byte superblock header once and broadcasts via __shfl_sync (8x fewer header
+// loads), while the 4 lanes load 128 contiguous bytes of qs (2 x uint4 each, 100% coalesced) and dot both low & high
+// nibbles against NC activation columns (NC = 1..8) with zero idle lanes on any K multiple of 256.
+template <int NC, int LPR>
+__global__ void __launch_bounds__(kThreads) mv_q4k_fast_kernel(const Jobs J) {
+    pdl_wait();
+    pdl_trigger();
+    constexpr int RPW = 32 / LPR;
+    constexpr int QPR = LPR >> 2;
+    const MvJob& b = J.j[blockIdx.y];
+    const int lane32 = (int) (threadIdx.x & 31);
+    const int row = ((int) blockIdx.x * kWarps + (int) (threadIdx.x >> 5)) * RPW + (lane32 / LPR);
+    const bool valid = row < b.n;
+    const int l = lane32 & (LPR - 1);
+    const int qid = l >> 2, t = l & 3, qbase = lane32 & ~3;
+    const int nsb256 = b.k / 256, nsb32 = b.k / 32;
+    const uint8_t* w = b.w + (size_t) (valid ? row : 0) * b.ld;
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+    const int sb_end = ((nsb256 + QPR - 1) / QPR) * QPR;
+    for (int sb = qid; sb < sb_end; sb += QPR) {
+        const bool sb_ok = valid && sb < nsb256;
+        const uint8_t* blk = w + (size_t) (sb_ok ? sb : 0) * 144;
+        uint4 hdr = make_uint4(0u, 0u, 0u, 0u);
+        if (sb_ok && t == 0) hdr = *reinterpret_cast<const uint4*>(blk);
+        const uint32_t dm = __shfl_sync(0xffffffffu, hdr.x, qbase);
+        const uint32_t s0 = __shfl_sync(0xffffffffu, hdr.y, qbase);
+        const uint32_t s1 = __shfl_sync(0xffffffffu, hdr.z, qbase);
+        const uint32_t s2 = __shfl_sync(0xffffffffu, hdr.w, qbase);
+        if (!sb_ok) continue;
+        const float d = __half2float(__ushort_as_half((uint16_t) (dm & 0xffffu)));
+        const float dmin = __half2float(__ushort_as_half((uint16_t) (dm >> 16)));
+        const uint4* qp = reinterpret_cast<const uint4*>(blk + 16 + 32 * t);
+        const uint4 q0 = qp[0], q1 = qp[1];
+        const int ib0 = 2 * t, ib1 = ib0 + 1;
+        int sc0, m0, sc1, m1;
+        q4k_scale_u32(s0, s1, s2, ib0, sc0, m0);
+        q4k_scale_u32(s0, s1, s2, ib1, sc1, m1);
+        const float ds0 = d * (float) sc0, mn0 = dmin * (float) m0;
+        const float ds1 = d * (float) sc1, mn1 = dmin * (float) m1;
+        const int kb0 = sb * 8 + ib0, kb1 = sb * 8 + ib1;
+        const int ql0 = (int) (q0.x & 0x0f0f0f0fu), ql1 = (int) (q0.y & 0x0f0f0f0fu);
+        const int ql2 = (int) (q0.z & 0x0f0f0f0fu), ql3 = (int) (q0.w & 0x0f0f0f0fu);
+        const int ql4 = (int) (q1.x & 0x0f0f0f0fu), ql5 = (int) (q1.y & 0x0f0f0f0fu);
+        const int ql6 = (int) (q1.z & 0x0f0f0f0fu), ql7 = (int) (q1.w & 0x0f0f0f0fu);
+        const int qh0 = (int) ((q0.x >> 4) & 0x0f0f0f0fu), qh1 = (int) ((q0.y >> 4) & 0x0f0f0f0fu);
+        const int qh2 = (int) ((q0.z >> 4) & 0x0f0f0f0fu), qh3 = (int) ((q0.w >> 4) & 0x0f0f0f0fu);
+        const int qh4 = (int) ((q1.x >> 4) & 0x0f0f0f0fu), qh5 = (int) ((q1.y >> 4) & 0x0f0f0f0fu);
+        const int qh6 = (int) ((q1.z >> 4) & 0x0f0f0f0fu), qh7 = (int) ((q1.w >> 4) & 0x0f0f0f0fu);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (c < b.ncol) {
+                const int4* xp0 = reinterpret_cast<const int4*>(b.xq + (size_t) c * b.k + (size_t) kb0 * 32);
+                const int4 xa0 = xp0[0], xb0 = xp0[1];
+                int dot0 = __dp4a(ql0, xa0.x, 0);
+                dot0 = __dp4a(ql1, xa0.y, dot0); dot0 = __dp4a(ql2, xa0.z, dot0); dot0 = __dp4a(ql3, xa0.w, dot0);
+                dot0 = __dp4a(ql4, xb0.x, dot0); dot0 = __dp4a(ql5, xb0.y, dot0); dot0 = __dp4a(ql6, xb0.z, dot0);
+                dot0 = __dp4a(ql7, xb0.w, dot0);
+                int sum0 = __dp4a(0x01010101, xa0.x, 0);
+                sum0 = __dp4a(0x01010101, xa0.y, sum0); sum0 = __dp4a(0x01010101, xa0.z, sum0); sum0 = __dp4a(0x01010101, xa0.w, sum0);
+                sum0 = __dp4a(0x01010101, xb0.x, sum0); sum0 = __dp4a(0x01010101, xb0.y, sum0); sum0 = __dp4a(0x01010101, xb0.z, sum0);
+                sum0 = __dp4a(0x01010101, xb0.w, sum0);
+                acc[c] = fmaf(b.xd[(size_t) c * nsb32 + kb0], ds0 * (float) dot0 - mn0 * (float) sum0, acc[c]);
+
+                const int4* xp1 = reinterpret_cast<const int4*>(b.xq + (size_t) c * b.k + (size_t) kb1 * 32);
+                const int4 xa1 = xp1[0], xb1 = xp1[1];
+                int dot1 = __dp4a(qh0, xa1.x, 0);
+                dot1 = __dp4a(qh1, xa1.y, dot1); dot1 = __dp4a(qh2, xa1.z, dot1); dot1 = __dp4a(qh3, xa1.w, dot1);
+                dot1 = __dp4a(qh4, xb1.x, dot1); dot1 = __dp4a(qh5, xb1.y, dot1); dot1 = __dp4a(qh6, xb1.z, dot1);
+                dot1 = __dp4a(qh7, xb1.w, dot1);
+                int sum1 = __dp4a(0x01010101, xa1.x, 0);
+                sum1 = __dp4a(0x01010101, xa1.y, sum1); sum1 = __dp4a(0x01010101, xa1.z, sum1); sum1 = __dp4a(0x01010101, xa1.w, sum1);
+                sum1 = __dp4a(0x01010101, xb1.x, sum1); sum1 = __dp4a(0x01010101, xb1.y, sum1); sum1 = __dp4a(0x01010101, xb1.z, sum1);
+                sum1 = __dp4a(0x01010101, xb1.w, sum1);
+                acc[c] = fmaf(b.xd[(size_t) c * nsb32 + kb1], ds1 * (float) dot1 - mn1 * (float) sum1, acc[c]);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        if (c < b.ncol) {
+            const float v = lanes_sum<RPW>(acc[c]);
+            if (valid && l == 0) b.y[(size_t) c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+        }
+    }
+}
 #endif
 
 template <int T, int NC, bool WIDE = false>
@@ -1940,21 +2073,65 @@ __global__ void __launch_bounds__(kThreads) mv_kernel(const Jobs J) {
 //  most 1024 wide): the rows' sub-blocks decoded first and each column's activations loaded beside its dots, not all
 //  the columns' at once - Q6_K 3 blocks an SM with it (attn_output 16384 -> 3072, 5 columns 110 -> 94 us; attn_q_b
 //  1024 -> 16384 51 -> 43 us; Q8_0 8192 -> 3072, 8 columns 83 -> 72 us).  3072-wide rows of 5-6 columns: as before)
-template <int T, int NC, int R, bool WIDE = false, bool HOLD = (NC >= 8)>
+template <int T, int NC, int R, bool WIDE = false, bool HOLD = (NC >= 8), bool SH_X = false>
 __global__ void __launch_bounds__(kThreads, T == kQ6_K && (NC <= 4 || HOLD) ? 3 : 1) mv_rows_kernel(const Jobs J) {
     pdl_wait();
     pdl_trigger();
     const MvJob& b = J.j[blockIdx.y];
-    const int row0 = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * R, lane = threadIdx.x & 31;
-    if (row0 >= b.n) return;
-    const int nr = min(R, b.n - row0);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * kWarps + warp) * R;
+    if constexpr (!SH_X) {
+        if (row0 >= b.n) return;
+    }
+    const int nr = row0 < b.n ? min(R, b.n - row0) : 0;
     const int nsb = b.k / 32;
     float acc[R][NC];
 #pragma unroll
     for (int r = 0; r < R; ++r)
 #pragma unroll
         for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
-    if constexpr (HOLD) {
+    if constexpr (SH_X && T == kQ6_K && HOLD && NC >= 1 && NC <= kWarps) {
+        // Cooperative per-block LDS staging of activations + q6k_neg32_sum16 across all kWarps=8 warps:
+        // warp c loads column c once and computes nlo/nhi once (cuts q6k_neg32_sum16 __dp4a ops and L1/L2
+        // activation traffic by up to 8x while overlapping weight decode_q6k_u6 before __syncthreads()).
+        __shared__ int4 s_xa[NC][32];
+        __shared__ int4 s_xb[NC][32];
+        __shared__ float s_xd[NC][32];
+        __shared__ int s_nlo[NC][32];
+        __shared__ int s_nhi[NC][32];
+        for (int kb0 = 0; kb0 < nsb; kb0 += 32) {
+            const int kb = kb0 + lane;
+            if (kb0 > 0) __syncthreads();
+            if (warp < b.ncol && kb < nsb) {
+                const int4* xp = (const int4*) (b.xq + (size_t) warp * b.k + (size_t) kb * 32);
+                const int4 xa = xp[0], xb = xp[1];
+                s_xa[warp][lane] = xa;
+                s_xb[warp][lane] = xb;
+                s_xd[warp][lane] = b.xd[(size_t) warp * nsb + kb];
+                s_nlo[warp][lane] = q6k_neg32_sum16(xa);
+                s_nhi[warp][lane] = q6k_neg32_sum16(xb);
+            }
+            Sub sr[R];
+            if (kb < nsb) {
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+                    if (r < nr) decode_q6k_u6(b.w + (size_t) (row0 + r) * b.ld, kb, sr[r]);
+            }
+            __syncthreads();
+            if (kb < nsb && nr > 0) {
+#pragma unroll
+                for (int c = 0; c < NC; ++c)
+                    if (c < b.ncol) {
+                        const int4 xa = s_xa[c][lane], xb = s_xb[c][lane];
+                        const float xd = s_xd[c][lane];
+                        const int nlo = s_nlo[c][lane], nhi = s_nhi[c][lane];
+#pragma unroll
+                        for (int r = 0; r < R; ++r)
+                            if (r < nr) acc[r][c] = fmaf(xd, sub_dot_q6k_u6(sr[r], xa, xb, nlo, nhi), acc[r][c]);
+                    }
+            }
+        }
+    } else if constexpr (HOLD) {
     // (the R rows' sub-blocks decoded first, then each column's activations loaded and dotted with them - R Subs held,
     //  not NC columns' activations: fewer registers.  Each acc[r][c] still takes one fmaf a sub-block: the same bits)
     for (int kb = lane; kb < nsb; kb += 32) {
@@ -2476,20 +2653,71 @@ __global__ void __launch_bounds__(kThreads) mv_heads_rows_kernel(const MvJob b0,
                                                                  size_t xd_st, size_t y_st) {
     pdl_wait();
     pdl_trigger();
-    __shared__ uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
-    load_tab<T>(tab);
-    __syncthreads();
     MvJob b = b0;
     b.w += (size_t) blockIdx.y * w_st;
     b.xq += (size_t) blockIdx.y * xq_st;
     b.xd += (size_t) blockIdx.y * xd_st;
     b.y += (size_t) blockIdx.y * y_st;
     constexpr int LPR = 32 / RW;
-    const int lane32 = threadIdx.x & 31, lane = lane32 % LPR;
-    const int row = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * RW + lane32 / LPR;
+    const int warp = threadIdx.x >> 5, lane32 = threadIdx.x & 31, lane = lane32 % LPR;
+    const int row = (blockIdx.x * kWarps + warp) * RW + lane32 / LPR;
+    const int nsb = b.k / 32;
+    if constexpr ((T == kQ6_K || T == kQ8_0) && NC >= 2 && NC <= kWarps && RW >= 2) {
+        // Cooperative 1-barrier LDS staging of activations (+ q6k_neg32_sum16 for Q6_K) overlapped with weight decode:
+        // cuts L1/L2 activation reads and Q6_K neg32_sum16 ops by 16x-32x per block with bit-identical results.
+        __shared__ int4 s_xa[NC][LPR];
+        __shared__ int4 s_xb[NC][LPR];
+        __shared__ float s_xd[NC][LPR];
+        __shared__ int s_nlo[T == kQ6_K ? NC : 1][T == kQ6_K ? LPR : 1];
+        __shared__ int s_nhi[T == kQ6_K ? NC : 1][T == kQ6_K ? LPR : 1];
+        if (warp < b.ncol && lane32 < nsb) {
+            const int4* xp = (const int4*) (b.xq + (size_t) warp * b.k + (size_t) lane32 * 32);
+            const int4 xa = xp[0], xb = xp[1];
+            s_xa[warp][lane32] = xa;
+            s_xb[warp][lane32] = xb;
+            s_xd[warp][lane32] = b.xd[(size_t) warp * nsb + lane32];
+            if constexpr (T == kQ6_K) {
+                s_nlo[warp][lane32] = q6k_neg32_sum16(xa);
+                s_nhi[warp][lane32] = q6k_neg32_sum16(xb);
+            }
+        }
+        Sub s;
+        const bool active = row < b.n && lane < nsb;
+        if (active) {
+            const uint8_t* w = b.w + (size_t) row * b.ld;
+            if constexpr (T == kQ6_K) decode_q6k_u6(w, lane, s);
+            else decode<T>(w, lane, nullptr, s);
+        }
+        __syncthreads();
+        if (row >= b.n) return;
+        float acc[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+        if (active) {
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+                if (c < b.ncol) {
+                    const int4 xa = s_xa[c][lane], xb = s_xb[c][lane];
+                    const float xd = s_xd[c][lane];
+                    if constexpr (T == kQ6_K)
+                        acc[c] = fmaf(xd, sub_dot_q6k_u6(s, xa, xb, s_nlo[c][lane], s_nhi[c][lane]), acc[c]);
+                    else
+                        acc[c] = fmaf(xd, sub_dot<T, kMinMV>(s, xa, xb), acc[c]);
+                }
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c < b.ncol) {
+                const float v = lanes_sum<RW>(acc[c]);
+                if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+            }
+        return;
+    }
+    __shared__ uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
+    load_tab<T>(tab);
+    __syncthreads();
     if (row >= b.n) return;   // (a whole warp: n % RW == 0)
     const uint8_t* w = b.w + (size_t) row * b.ld;
-    const int nsb = b.k / 32;
     float acc[NC];
 #pragma unroll
     for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
@@ -2526,15 +2754,17 @@ constexpr int kLightMaxExp = 512;   // a set's experts at most (the scratch: kLi
 __global__ void __launch_bounds__(kThreads) light_q8_kernel(const float* __restrict__ xf, const uint16_t* __restrict__ xh,
                                                            const int* __restrict__ idx, int ldx, int k,
                                                            const int* __restrict__ bounds, int row0, int max_rows,
-                                                           int8_t* __restrict__ q, float* __restrict__ d) {
+                                                           int8_t* __restrict__ q, float* __restrict__ d,
+                                                           const int* __restrict__ active_e = nullptr) {
     pdl_wait();
     pdl_trigger();
-    const int e = blockIdx.y / kLightRows, i = blockIdx.y % kLightRows;
+    const int e_idx = (int) (blockIdx.y / kLightRows), i = (int) (blockIdx.y % kLightRows);
+    const int e = active_e != nullptr ? active_e[e_idx] : e_idx;
     const int rows = bounds[e + 1] - bounds[e];
     const int b = blockIdx.x * kWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (i >= rows || rows > max_rows || b * 32 >= k) return;
     const int lr = bounds[e] - row0 + i;
-    const size_t at = (size_t) b * 32 + lane, qr = (size_t) blockIdx.y;
+    const size_t at = (size_t) b * 32 + lane, qr = (size_t) e * kLightRows + (size_t) i;
     const float v = xf != nullptr ? xf[(size_t) idx[lr] * ldx + at] : __half2float(__ushort_as_half(xh[(size_t) lr * ldx + at]));
     float am = fabsf(v);
 #if defined(MAYA_USE_HIP) && defined(__gfx906__)
@@ -2555,22 +2785,24 @@ __global__ void __launch_bounds__(kThreads) light_q8_kernel(const float* __restr
 // grid (n_ff / 8 or n_embd / 8, n_exp): a light expert's rows, a warp a row of the weights (gate and up, or down), every
 // row of the expert a pass -> h16 (the F16 swiglu) or y.  PS: the persistent grid (as the token kernels'), an item the
 // full grid's block (bx, expert)
-template <int T, int NE, bool GATE_UP, int EPI = 0, bool PS = false>
+template <int T, int NE, bool GATE_UP, int EPI = 0, bool PS = false, bool SH_X = false>
 __global__ void __launch_bounds__(kThreads) light_kernel(const SetArgs a, const int8_t* __restrict__ xq,
-                                                          const float* __restrict__ xd) {
+                                                          const float* __restrict__ xd,
+                                                          const int* __restrict__ active_e = nullptr) {
     pdl_wait();
     pdl_trigger();
     constexpr bool TWO = GATE_UP && kBoth<EPI>;   // (gate and up in this pass; EPI 2 / 3: one of them, as w0)
     constexpr bool CT = kCodes<T, PS>;
     __shared__ __align__(16) uint32_t tab[kTabW<T, CT>];
     const int K = GATE_UP ? a.n_embd : a.n_ff, N = GATE_UP ? a.n_ff : a.n_embd, nsb = K / 32;
-    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const size_t rb = row_bytes_t<T>(K);
     const int nbx = PS ? (N + kWarps - 1) / kWarps : 1;
     const int items = PS ? a.n_exp * nbx : 1;
     bool loaded = false;
     for (int it = PS ? (int) blockIdx.x : 0; it < items; it += PS ? (int) gridDim.x : 1) {
-        const int e = PS ? it / nbx : (int) blockIdx.y, bx = PS ? it % nbx : (int) blockIdx.x;
+        const int e = PS ? it / nbx : (active_e != nullptr ? active_e[blockIdx.y] : (int) blockIdx.y);
+        const int bx = PS ? it % nbx : (int) blockIdx.x;
         const int lo = a.bounds[e] - a.row0, ne = a.bounds[e + 1] - a.bounds[e];
         if (ne <= 0 || ne > NE) continue;   // (uniform: the tiles take an expert of more rows)
         if (!loaded) {   // (the codebook once a block: the only barrier, at the first live item - every warp is there)
@@ -2578,15 +2810,53 @@ __global__ void __launch_bounds__(kThreads) light_kernel(const SetArgs a, const 
             __syncthreads();
             loaded = true;
         }
-        const int row = bx * kWarps + (threadIdx.x >> 5);
-        if (row >= N) continue;   // (a warp's)
+        const int row = bx * kWarps + warp;
+        const bool live = row < N;
+        if constexpr (!SH_X) {
+            if (!live) continue;   // (a warp's)
+        }
         const uint8_t* blob = a.wbase + (size_t) e * a.stride;
-        const uint8_t* w0 = blob + a.tr[GATE_UP ? kRole0<EPI> : 2] + (size_t) row * rb;
-        const uint8_t* w1 = blob + a.tr[1] + (size_t) row * rb;
+        const uint8_t* w0 = blob + a.tr[GATE_UP ? kRole0<EPI> : 2] + (size_t) (live ? row : 0) * rb;
+        const uint8_t* w1 = blob + a.tr[1] + (size_t) (live ? row : 0) * rb;
         const size_t q0 = (size_t) e * kLightRows;
         float a0[NE], a1[NE];
 #pragma unroll
         for (int i = 0; i < NE; ++i) a0[i] = a1[i] = 0.0f;
+        if constexpr (SH_X && !PS) {
+            // Cooperative LDS staging of xq/xd across all kWarps=8 warps per 32-subblock chunk:
+            // eliminates 7/8 of redundant activation loads while overlapping weight decode before __syncthreads().
+            __shared__ int4 s_xa[NE][32];
+            __shared__ int4 s_xb[NE][32];
+            __shared__ float s_xd[NE][32];
+            for (int kb0 = 0; kb0 < nsb; kb0 += 32) {
+                const int kb = kb0 + lane;
+                if (kb0 > 0) __syncthreads();
+                if (kb < nsb) {
+                    for (int i = warp; i < ne; i += kWarps) {
+                        const int4* xp = (const int4*) (xq + (q0 + i) * K + (size_t) kb * 32);
+                        s_xa[i][lane] = xp[0];
+                        s_xb[i][lane] = xp[1];
+                        s_xd[i][lane] = xd[(q0 + i) * nsb + kb];
+                    }
+                }
+                Sub s0, s1;
+                if (live && kb < nsb) {
+                    decode<T, CT>(w0, kb, tab, s0);
+                    if (TWO) decode<T, CT>(w1, kb, tab, s1);
+                }
+                __syncthreads();
+                if (live && kb < nsb) {
+#pragma unroll
+                    for (int i = 0; i < NE; ++i)
+                        if (i < ne) {
+                            const int4 xa = s_xa[i][lane], xb = s_xb[i][lane];
+                            const float dx = s_xd[i][lane];
+                            a0[i] = fmaf(dx, sub_dot<T>(s0, xa, xb), a0[i]);
+                            if (TWO) a1[i] = fmaf(dx, sub_dot<T>(s1, xa, xb), a1[i]);
+                        }
+                }
+            }
+        } else {
         for (int kb = lane; kb < nsb; kb += 32) {
             Sub s0, s1;
             decode<T, CT>(w0, kb, tab, s0);
@@ -2601,11 +2871,126 @@ __global__ void __launch_bounds__(kThreads) light_kernel(const SetArgs a, const 
                     if (TWO) a1[i] = fmaf(dx, sub_dot<T>(s1, xa, xb), a1[i]);
                 }
         }
+        }
+        if (live) {
 #pragma unroll
         for (int i = 0; i < NE; ++i)
             if (i < ne) {
                 const float v0 = warp_sum(a0[i]);
                 const float v1 = TWO ? warp_sum(a1[i]) : 0.0f;
+                if (lane == 0) {
+                    const size_t lr = (size_t) (lo + i);
+                    if constexpr (!GATE_UP) a.y[lr * a.ldo + row] = v0;
+                    else if constexpr (TWO) a.h[lr * a.ldo + row] = __half_as_ushort(__float2half_rn(act_out<EPI>(v0, v1, a.limit)));
+                    else if constexpr (EPI == 2) a.graw[lr * a.n_ff + row] = v0;
+                    else a.h[lr * a.ldo + row] = __half_as_ushort(__float2half_rn(act_split(a.graw[lr * a.n_ff + row], v0, a.limit, a.act)));
+                }
+            }
+        }
+    }
+}
+
+// 16 lanes/row (2 rows/warp = 16 rows/block) light_kernel for K where (nsb & 31) == 16 (e.g. K=1536 -> 48 sub-blocks,
+// where 32 lanes/row wastes 50% of every warp on the final pass). Keeps a0 (even-16 sub-blocks) and a1 (odd-16
+// sub-blocks) separately so lanes_sum<2>(a0 + a1) reproduces the exact 32-lane warp_sum reduction tree bit for bit,
+// while cooperatively staging xq/xd in LDS across all 16 rows/block (half the LDS and 2x fewer blocks).
+template <int T, int NE, bool GATE_UP, int EPI = 0>
+__global__ void __launch_bounds__(kThreads) light_lpr16_kernel(const SetArgs a, const int8_t* __restrict__ xq,
+                                                                const float* __restrict__ xd,
+                                                                const int* __restrict__ active_e) {
+    pdl_wait();
+    pdl_trigger();
+    constexpr bool TWO = GATE_UP && kBoth<EPI>;
+    constexpr bool CT = kCodes<T, false>;
+    __shared__ __align__(16) uint32_t tab[kTabW<T, CT>];
+    __shared__ int4 s_xa[NE][16];
+    __shared__ int4 s_xb[NE][16];
+    __shared__ float s_xd[NE][16];
+    const int K = GATE_UP ? a.n_embd : a.n_ff, N = GATE_UP ? a.n_ff : a.n_embd, nsb = K / 32;
+    const int e = active_e != nullptr ? active_e[blockIdx.y] : (int) blockIdx.y;
+    const int lo = a.bounds[e] - a.row0, ne = a.bounds[e + 1] - a.bounds[e];
+    if (ne <= 0 || ne > NE) return;
+    load_tab_k<T, CT>(tab);
+    __syncthreads();
+    const int warp = threadIdx.x >> 5, lane32 = threadIdx.x & 31;
+    const int half = lane32 >> 4, lane = lane32 & 15;
+    const int half_id = (warp << 1) | half;   // 0..15 across the 256-thread block
+    const int row = ((int) blockIdx.x * kWarps + warp) * 2 + half;
+    const bool live = row < N;
+    const size_t rb = row_bytes_t<T>(K);
+    const uint8_t* blob = a.wbase + (size_t) e * a.stride;
+    const uint8_t* w0 = blob + a.tr[GATE_UP ? kRole0<EPI> : 2] + (size_t) (live ? row : 0) * rb;
+    const uint8_t* w1 = blob + a.tr[1] + (size_t) (live ? row : 0) * rb;
+    const size_t q0 = (size_t) e * kLightRows;
+    float a0[NE], a1[NE], b0[NE], b1[NE];
+#pragma unroll
+    for (int i = 0; i < NE; ++i) a0[i] = a1[i] = b0[i] = b1[i] = 0.0f;
+    for (int kb0 = 0; kb0 < nsb; kb0 += 32) {
+        // Phase 0: sub-blocks [kb0, kb0 + 16) -> a0 / b0
+        if (kb0 > 0) __syncthreads();
+        {
+            const int kb = kb0 + lane;
+            if (kb < nsb) {
+                if (half_id < ne) {
+                    const int4* xp = (const int4*) (xq + (q0 + half_id) * K + (size_t) kb * 32);
+                    s_xa[half_id][lane] = xp[0];
+                    s_xb[half_id][lane] = xp[1];
+                    s_xd[half_id][lane] = xd[(q0 + half_id) * nsb + kb];
+                }
+            }
+            Sub s0, s1;
+            if (live && kb < nsb) {
+                decode<T, CT>(w0, kb, tab, s0);
+                if (TWO) decode<T, CT>(w1, kb, tab, s1);
+            }
+            __syncthreads();
+            if (live && kb < nsb) {
+#pragma unroll
+                for (int i = 0; i < NE; ++i)
+                    if (i < ne) {
+                        const int4 xa = s_xa[i][lane], xb = s_xb[i][lane];
+                        const float dx = s_xd[i][lane];
+                        a0[i] = fmaf(dx, sub_dot<T>(s0, xa, xb), a0[i]);
+                        if (TWO) b0[i] = fmaf(dx, sub_dot<T>(s1, xa, xb), b0[i]);
+                    }
+            }
+        }
+        // Phase 1: sub-blocks [kb0 + 16, kb0 + 32) -> a1 / b1
+        if (kb0 + 16 < nsb) {
+            __syncthreads();
+            const int kb = kb0 + 16 + lane;
+            if (kb < nsb) {
+                if (half_id < ne) {
+                    const int4* xp = (const int4*) (xq + (q0 + half_id) * K + (size_t) kb * 32);
+                    s_xa[half_id][lane] = xp[0];
+                    s_xb[half_id][lane] = xp[1];
+                    s_xd[half_id][lane] = xd[(q0 + half_id) * nsb + kb];
+                }
+            }
+            Sub s0, s1;
+            if (live && kb < nsb) {
+                decode<T, CT>(w0, kb, tab, s0);
+                if (TWO) decode<T, CT>(w1, kb, tab, s1);
+            }
+            __syncthreads();
+            if (live && kb < nsb) {
+#pragma unroll
+                for (int i = 0; i < NE; ++i)
+                    if (i < ne) {
+                        const int4 xa = s_xa[i][lane], xb = s_xb[i][lane];
+                        const float dx = s_xd[i][lane];
+                        a1[i] = fmaf(dx, sub_dot<T>(s0, xa, xb), a1[i]);
+                        if (TWO) b1[i] = fmaf(dx, sub_dot<T>(s1, xa, xb), b1[i]);
+                    }
+            }
+        }
+    }
+    if (live) {
+#pragma unroll
+        for (int i = 0; i < NE; ++i)
+            if (i < ne) {
+                const float v0 = lanes_sum<2>(a0[i] + a1[i]);
+                const float v1 = TWO ? lanes_sum<2>(b0[i] + b1[i]) : 0.0f;
                 if (lane == 0) {
                     const size_t lr = (size_t) (lo + i);
                     if constexpr (!GATE_UP) a.y[lr * a.ldo + row] = v0;
@@ -2956,7 +3341,8 @@ void launch_dn(const Args& a, dim3 grid, cudaStream_t s) {
     //  16 evenly, e.g. DS4's 2304 -> 72 sub-blocks: RW 2 ran 5 iterations with lanes 8-15 idle on the last, PAIR's
     //  8 lanes/row runs 9 full iterations)
     if constexpr ((dn_pair_type_ok(T, NE, kIQ3_XXS, kIQ3_S) ||
-                   ((T == kIQ1_S || T == kIQ2_XXS) && NE > 1 && NE <= 8)) && kDnRW == 2) {
+                   (T == kIQ1_S && NE > 1 && NE <= 8) ||
+                   (T == kIQ2_XXS && NE >= 1 && NE <= 8)) && kDnRW == 2) {
         if (dn_pair() && dn_pair_shape_ok(grid.x, a.n_ff)) {
             pdl_launch(down_kernel<T, NE, 1, false, 4, false, true>, dim3(grid.x / 2, grid.y), kThreads, 0, s, a,
                        (int) grid.y);
@@ -3265,18 +3651,7 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
     if (tc_ok()) {
         SetArgs b = a;   // (gate / up: FP16 rows when the caller gave them - set_gate_up's x16)
         b.xh_vec = b.xh != nullptr && ((uintptr_t) b.xh & 15) == 0 && (b.ldx & 7) == 0 ? 1 : 0;
-        // a block's rows, 64 x rm, for the sets whose busiest expert has more than 64 rows: 4 on AMD gfx11 (a Radeon
-        // 8065S, Maya-XS's IQ1_S sets: prompts 2K / 8K / 32K +10 / +11 / +10 %, the same tokens), 1 elsewhere (not
-        // measured); DS4_IQ_TC_RM=N (1, 2, 4) sets it
-        const int rm = tc_rows_mult();
-        if (rm > 1 && a.max_rows > BM) {
-            dim3 g2 = grid;
-            g2.x = (unsigned) ((a.max_rows + BM * rm - 1) / (BM * rm));
-            if (rm == 4) pdl_launch(set_tc_kernel<T, GU, EPI, 4>, g2, kThreads, 0, s, b);
-            else pdl_launch(set_tc_kernel<T, GU, EPI, 2>, g2, kThreads, 0, s, b);
-            return;
-        }
-        // Request max shared-memory carveout (96 KB on Volta sm_70) once so double-buffered 33 KB blocks fit 2/SM
+        // Request max shared-memory carveout (96 KB on Volta sm_70) once per device for both RM=1 and RM=2
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
         static std::atomic<uint64_t> carved_mask{0};
         {
@@ -3287,12 +3662,24 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
                     (void) cudaFuncSetAttribute(set_tc_kernel<T, GU, EPI, 1>,
                                                 cudaFuncAttributePreferredSharedMemoryCarveout,
                                                 cudaSharedmemCarveoutMaxShared);
+                    (void) cudaFuncSetAttribute(set_tc_kernel<T, GU, EPI, 2>,
+                                                cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                cudaSharedmemCarveoutMaxShared);
                     (void) cudaGetLastError();
                     carved_mask.fetch_or(bit, std::memory_order_relaxed);
                 }
             }
         }
 #endif
+        // a block's rows, 64 x rm, for the sets whose busiest expert has more than 64 rows: 4 on AMD gfx11, 2 on Volta
+        const int rm = tc_rows_mult();
+        if (rm > 1 && a.max_rows > BM) {
+            dim3 g2 = grid;
+            g2.x = (unsigned) ((a.max_rows + BM * rm - 1) / (BM * rm));
+            if (rm == 4) pdl_launch(set_tc_kernel<T, GU, EPI, 4>, g2, kThreads, 0, s, b);
+            else pdl_launch(set_tc_kernel<T, GU, EPI, 2>, g2, kThreads, 0, s, b);
+            return;
+        }
         pdl_launch(set_tc_kernel<T, GU, EPI>, grid, kThreads, 0, s, b);
         return;
     }
@@ -3315,9 +3702,18 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
 // the light sets' int8 rows, per device and stream (kLightMaxExp kLightRows rows of k): the default stream is one handle
 // on every device (and a destroyed stream's handle may come back on another)
 struct LightBuf {
+    static constexpr int kActRing = 16;
     int8_t* q = nullptr;
     float* d = nullptr;
+    int* act_d = nullptr;
+    int* act_h = nullptr;
+    int act_slot = 0;
     size_t cap = 0;
+};
+struct LightCompact {
+    const int* act_d = nullptr;
+    int n4 = 0, n8 = 0, n16 = 0;
+    bool on = false;
 };
 std::mutex g_lmu;
 std::map<std::pair<int, cudaStream_t>, LightBuf> g_light;
@@ -3330,8 +3726,17 @@ LightBuf* light_buf(cudaStream_t s, int k) {
     if (b.cap < need) {
         if (b.q != nullptr) cudaFree(b.q);
         if (b.d != nullptr) cudaFree(b.d);
+        if (b.act_d != nullptr) cudaFree(b.act_d);
+        if (b.act_h != nullptr) cudaFreeHost(b.act_h);
         b = LightBuf{};
-        if (cudaMalloc(&b.q, need) != cudaSuccess || cudaMalloc(&b.d, need / 32 * sizeof(float)) != cudaSuccess) {
+        const size_t act_bytes = (size_t) LightBuf::kActRing * (size_t) kLightMaxExp * sizeof(int);
+        if (cudaMalloc(&b.q, need) != cudaSuccess || cudaMalloc(&b.d, need / 32 * sizeof(float)) != cudaSuccess ||
+            cudaMalloc(&b.act_d, act_bytes) != cudaSuccess || cudaMallocHost(&b.act_h, act_bytes) != cudaSuccess) {
+            if (b.q != nullptr) cudaFree(b.q);
+            if (b.d != nullptr) cudaFree(b.d);
+            if (b.act_d != nullptr) cudaFree(b.act_d);
+            if (b.act_h != nullptr) cudaFreeHost(b.act_h);
+            b = LightBuf{};
             std::fprintf(stderr, "ds4 iq: the light sets' scratch (%zu MB) failed\n", need >> 20);
             return nullptr;
         }
@@ -3361,20 +3766,72 @@ int light_max_rows(int max_rows = 0) {   // DS4_IQ_LIGHT_MAX=0|4|8|16 (default 1
     return max_rows >= 32 ? 4 : kLightRows;
 }
 template <int T, bool GU, int EPI = 0>
-void launch_light(const SetArgs& a, const LightBuf& b, cudaStream_t s) {
+void launch_light(const SetArgs& a, const LightBuf& b, const LightCompact& lc, cudaStream_t s) {
+    const int K = GU ? a.n_embd : a.n_ff;
+    const int N = GU ? a.n_ff : a.n_embd;
+    const unsigned gx = (unsigned) ((N + kWarps - 1) / kWarps);
+    const unsigned gx16 = (unsigned) ((N + kWarps * 2 - 1) / (kWarps * 2));
+    static const bool sh_on = [] {
+        const char* e = std::getenv("DS4_LIGHT_SH");
+        if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
+#if defined(MAYA_USE_HIP)
+        return true;
+#else
+        return false;
+#endif
+    }();
+    static const bool lpr16_env = [] {
+        const char* e = std::getenv("DS4_LIGHT_LPR16");
+        if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
+#if defined(MAYA_USE_HIP)
+        return true;
+#else
+        return false;
+#endif
+    }();
+    const bool use_lpr16 = lpr16_env && ((K / 32) & 31) == 16;
+    if (lc.on) {
+        if (lc.n4 > 0) {
+            if (use_lpr16)
+                pdl_launch(light_lpr16_kernel<T, 4, GU, EPI>, dim3(gx16, (unsigned) lc.n4), kThreads, 0, s, a, b.q, b.d, lc.act_d);
+            else if (sh_on)
+                pdl_launch(light_kernel<T, 4, GU, EPI, false, true>, dim3(gx, (unsigned) lc.n4), kThreads, 0, s, a, b.q, b.d, lc.act_d);
+            else
+                pdl_launch(light_kernel<T, 4, GU, EPI, false, false>, dim3(gx, (unsigned) lc.n4), kThreads, 0, s, a, b.q, b.d, lc.act_d);
+        }
+        if (lc.n8 > 0) {
+            const int* p8 = lc.act_d + lc.n4;
+            if (use_lpr16)
+                pdl_launch(light_lpr16_kernel<T, 8, GU, EPI>, dim3(gx16, (unsigned) lc.n8), kThreads, 0, s, a, b.q, b.d, p8);
+            else if (sh_on)
+                pdl_launch(light_kernel<T, 8, GU, EPI, false, true>, dim3(gx, (unsigned) lc.n8), kThreads, 0, s, a, b.q, b.d, p8);
+            else
+                pdl_launch(light_kernel<T, 8, GU, EPI, false, false>, dim3(gx, (unsigned) lc.n8), kThreads, 0, s, a, b.q, b.d, p8);
+        }
+        if (lc.n16 > 0) {
+            const int* p16 = lc.act_d + lc.n4 + lc.n8;
+            if (use_lpr16)
+                pdl_launch(light_lpr16_kernel<T, kLightRows, GU, EPI>, dim3(gx16, (unsigned) lc.n16), kThreads, 0, s, a, b.q, b.d, p16);
+            else if (sh_on)
+                pdl_launch(light_kernel<T, kLightRows, GU, EPI, false, true>, dim3(gx, (unsigned) lc.n16), kThreads, 0, s, a, b.q, b.d, p16);
+            else
+                pdl_launch(light_kernel<T, kLightRows, GU, EPI, false, false>, dim3(gx, (unsigned) lc.n16), kThreads, 0, s, a, b.q, b.d, p16);
+        }
+        return;
+    }
     const int cap = std::min(a.max_rows, light_max_rows(a.max_rows));
-    const dim3 grid((unsigned) (((GU ? a.n_ff : a.n_embd) + kWarps - 1) / kWarps), (unsigned) a.n_exp);
+    const dim3 grid(gx, (unsigned) a.n_exp);
 #if DS4_IQ_PERSIST_BUILD
     if constexpr (kPersist<T, EPI>)
         if (cap <= 4 && persist_on()) {   // (experts of a few rows: the codebook a block is then the cost)
             constexpr auto K = light_kernel<T, 4, GU, EPI, true>;
-            pdl_launch(K, persist_blocks<K>((long long) grid.x * grid.y), kThreads, 0, s, a, b.q, b.d);
+            pdl_launch(K, persist_blocks<K>((long long) grid.x * grid.y), kThreads, 0, s, a, b.q, b.d, nullptr);
             return;
         }
 #endif
-    if (cap <= 4) pdl_launch(light_kernel<T, 4, GU, EPI>, grid, kThreads, 0, s, a, b.q, b.d);
-    else if (cap <= 8) pdl_launch(light_kernel<T, 8, GU, EPI>, grid, kThreads, 0, s, a, b.q, b.d);
-    else pdl_launch(light_kernel<T, kLightRows, GU, EPI>, grid, kThreads, 0, s, a, b.q, b.d);
+    if (cap <= 4) pdl_launch(light_kernel<T, 4, GU, EPI>, grid, kThreads, 0, s, a, b.q, b.d, nullptr);
+    else if (cap <= 8) pdl_launch(light_kernel<T, 8, GU, EPI>, grid, kThreads, 0, s, a, b.q, b.d, nullptr);
+    else pdl_launch(light_kernel<T, kLightRows, GU, EPI>, grid, kThreads, 0, s, a, b.q, b.d, nullptr);
 }
 // a set's gate and up of different types (SetArgs::tu): two passes, the gate's sums in graw between them
 bool split_gu(const SetArgs& a) { return a.tu != 0 && a.tu != a.tg; }
@@ -3390,66 +3847,87 @@ bool light_set(const SetArgs& a, bool gu, cudaStream_t s) {
     if (b == nullptr) return false;
     const int lmax = light_max_rows(a.max_rows);
     if (lmax <= 0) return false;
+    LightCompact lc;
 #if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
-    static const bool skip_empty = [] {
-        if (const char* e = std::getenv("DS4_LIGHT_SKIP"); e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
+    static const bool compact_on = [] {
+        const char* e = std::getenv("DS4_LIGHT_COMPACT");
+        if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
         return true;
     }();
-    if (skip_empty) {
-        if (const int* const hb = mmq_host_bounds_ptr(); hb != nullptr && a.n_exp > 0) {
-            bool any = false;
+    if (compact_on) {
+        if (const int* const hb = mmq_host_bounds_ptr(); hb != nullptr && a.n_exp > 0 && a.n_exp <= kLightMaxExp) {
+            int e4[kLightMaxExp], e8[kLightMaxExp], e16[kLightMaxExp];
+            int n4 = 0, n8 = 0, n16 = 0;
             for (int e = 0; e < a.n_exp; ++e) {
                 const int ne = hb[e + 1] - hb[e];
-                if (ne > 0 && ne <= lmax) {
-                    any = true;
-                    break;
-                }
+                if (ne <= 0 || ne > lmax) continue;
+                if (ne <= 4) e4[n4++] = e;
+                else if (ne <= 8) e8[n8++] = e;
+                else e16[n16++] = e;
             }
-            if (!any) return true;
+            const int n_act = n4 + n8 + n16;
+            if (n_act == 0) return true;
+            const int slot = b->act_slot;
+            b->act_slot = (slot + 1) % LightBuf::kActRing;
+            int* dst_h = b->act_h + (size_t) slot * kLightMaxExp;
+            int* dst_d = b->act_d + (size_t) slot * kLightMaxExp;
+            if (n4 > 0) std::memcpy(dst_h, e4, sizeof(int) * (size_t) n4);
+            if (n8 > 0) std::memcpy(dst_h + n4, e8, sizeof(int) * (size_t) n8);
+            if (n16 > 0) std::memcpy(dst_h + n4 + n8, e16, sizeof(int) * (size_t) n16);
+            if (cudaMemcpyAsync(dst_d, dst_h, sizeof(int) * (size_t) n_act, cudaMemcpyHostToDevice, s) == cudaSuccess) {
+                lc.act_d = dst_d;
+                lc.n4 = n4;
+                lc.n8 = n8;
+                lc.n16 = n16;
+                lc.on = true;
+            } else {
+                (void) cudaGetLastError();
+            }
         }
     }
 #endif
-    const dim3 gq((unsigned) ((K / 32 + kWarps - 1) / kWarps), (unsigned) (a.n_exp * kLightRows));
+    const unsigned q_y = (unsigned) ((lc.on ? (lc.n4 + lc.n8 + lc.n16) : a.n_exp) * kLightRows);
+    const dim3 gq((unsigned) ((K / 32 + kWarps - 1) / kWarps), q_y);
     pdl_launch(light_q8_kernel, gq, kThreads, 0, s, gu ? a.xf : nullptr, gu ? nullptr : a.xh, a.idx, a.ldx, K, a.bounds,
-               a.row0, lmax, b->q, b->d);
+               a.row0, lmax, b->q, b->d, lc.on ? lc.act_d : nullptr);
     if (gu && a.act != kActSwiglu) {   // (MiniMax's: one pass, or the gate's then the up's on the same int8 rows)
         if (!split_gu(a)) {
-#define LO_(T) launch_light<T, true, 1>(a, *b, s)
+#define LO_(T) launch_light<T, true, 1>(a, *b, lc, s)
             DS4_IQ_SWITCH(a.tg, LO_)
 #undef LO_
             return true;
         }
-#define LO2_(T) launch_light<T, true, 2>(a, *b, s)
+#define LO2_(T) launch_light<T, true, 2>(a, *b, lc, s)
         DS4_IQ_SWITCH(a.tg, LO2_)
 #undef LO2_
-#define LO3_(T) launch_light<T, true, 3>(a, *b, s)
+#define LO3_(T) launch_light<T, true, 3>(a, *b, lc, s)
         DS4_IQ_SWITCH(a.tu, LO3_)
 #undef LO3_
         return true;
     }
     if (gu && split_gu(a)) {   // (the clamped SwiGLU, gate and up of different types: maya-ling's - as MiniMax's two)
-#define LS2_(T) launch_light<T, true, 2>(a, *b, s)
+#define LS2_(T) launch_light<T, true, 2>(a, *b, lc, s)
         DS4_IQ_SWITCH_EXP(a.tg, LS2_)
 #undef LS2_
-#define LS3_(T) launch_light<T, true, 3>(a, *b, s)
+#define LS3_(T) launch_light<T, true, 3>(a, *b, lc, s)
         DS4_IQ_SWITCH_EXP(a.tu, LS3_)
 #undef LS3_
         return true;
     }
     if (gu) {
         if (a.tg == kMXFP4) {
-            launch_light<kMXFP4, true>(a, *b, s);
+            launch_light<kMXFP4, true>(a, *b, lc, s);
             return true;
         }
-#define LG_(T) launch_light<T, true>(a, *b, s)
+#define LG_(T) launch_light<T, true>(a, *b, lc, s)
         DS4_IQ_SWITCH_EXP(a.tg, LG_)
 #undef LG_
     } else {
         if (a.td == kMXFP4) {
-            launch_light<kMXFP4, false>(a, *b, s);
+            launch_light<kMXFP4, false>(a, *b, lc, s);
             return true;
         }
-#define LD_(T) launch_light<T, false>(a, *b, s)
+#define LD_(T) launch_light<T, false>(a, *b, lc, s)
         DS4_IQ_SWITCH_EXP(a.td, LD_)
 #undef LD_
     }
@@ -3703,6 +4181,52 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
                 }
             }
         }
+        static const bool q4k_fast_on = !(std::getenv("MAYA_IQ_Q4K_FAST") && std::atoi(std::getenv("MAYA_IQ_Q4K_FAST")) == 0);
+        if (q4k_fast_on && max_c >= 1 && max_c <= 8) {
+            bool ok = true;
+            int min_sb = 1 << 30, all_even = 1, all_div4 = 1;
+            for (int i = 0; ok && i < nj; ++i) {
+                ok = J.j[i].k >= 256 && (J.j[i].k & 255) == 0 && (J.j[i].ld & 15) == 0 &&
+                     (((uintptr_t) J.j[i].w & 15u) == 0u);
+                const int sb = J.j[i].k / 256;
+                min_sb = std::min(min_sb, sb);
+                if ((sb & 1) != 0) all_even = 0;
+                if ((sb & 3) != 0) all_div4 = 0;
+            }
+            if (ok) {
+                const int sms = dev_sm_count();
+                const int min_blk = sms > 0 ? sms * 2 : 128;
+                auto nblk = [&](int rpw) -> int64_t {
+                    int64_t tot = 0;
+                    for (int i = 0; i < nj; ++i) tot += (J.j[i].n + kWarps * rpw - 1) / (kWarps * rpw);
+                    return tot;
+                };
+                int lpr = 0;
+                if (all_div4 && min_sb >= 4 && nblk(2) >= min_blk) {
+                    lpr = 16;
+                } else if (all_even && min_sb >= 2 && nblk(4) >= min_blk) {
+                    lpr = 8;
+                } else if (min_sb <= 3 && nblk(8) >= min_blk) {
+                    lpr = 4;
+                }
+#define Q4F_(LPR)                                                                                               \
+                {                                                                                               \
+                    constexpr int RPW = 32 / LPR;                                                               \
+                    const dim3 gq((unsigned) ((max_n + kWarps * RPW - 1) / (kWarps * RPW)), (unsigned) nj);     \
+                    if (max_c <= 1) pdl_launch(mv_q4k_fast_kernel<1, LPR>, gq, kThreads, 0, s, J);              \
+                    else if (max_c <= 2) pdl_launch(mv_q4k_fast_kernel<2, LPR>, gq, kThreads, 0, s, J);         \
+                    else if (max_c <= 3) pdl_launch(mv_q4k_fast_kernel<3, LPR>, gq, kThreads, 0, s, J);         \
+                    else if (max_c <= 4) pdl_launch(mv_q4k_fast_kernel<4, LPR>, gq, kThreads, 0, s, J);         \
+                    else if (max_c <= 6) pdl_launch(mv_q4k_fast_kernel<6, LPR>, gq, kThreads, 0, s, J);         \
+                    else pdl_launch(mv_q4k_fast_kernel<8, LPR>, gq, kThreads, 0, s, J);                         \
+                    return;                                                                                     \
+                }
+                if (lpr == 16) Q4F_(16)
+                else if (lpr == 8) Q4F_(8)
+                else if (lpr == 4) Q4F_(4)
+#undef Q4F_
+            }
+        }
     }
 #endif
     if constexpr (T == kQ4_0) {
@@ -3759,7 +4283,7 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
 #else
         const bool lpr8_on = lpr8_env < 0 ? sm70_dev() : (lpr8_env != 0);
 #endif
-        if (lpr8_on && max_c <= 6 && max_n >= kWarps * 4) {
+        if (lpr8_on && max_c <= 8 && max_n >= kWarps * 4) {
             bool ok = true;
             for (int i = 0; ok && i < nj; ++i) {
                 const int nsb = J.j[i].k / 32;
@@ -3771,7 +4295,9 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
                 else if (max_c <= 2) pdl_launch(mv_q6k_lpr8_kernel<2>, g8, kThreads, 0, s, J);
                 else if (max_c <= 3) pdl_launch(mv_q6k_lpr8_kernel<3>, g8, kThreads, 0, s, J);
                 else if (max_c <= 4) pdl_launch(mv_q6k_lpr8_kernel<4>, g8, kThreads, 0, s, J);
-                else pdl_launch(mv_q6k_lpr8_kernel<6>, g8, kThreads, 0, s, J);
+                else if (max_c <= 6) pdl_launch(mv_q6k_lpr8_kernel<6>, g8, kThreads, 0, s, J);
+                else if (max_c <= 7) pdl_launch(mv_q6k_lpr8_kernel<7>, g8, kThreads, 0, s, J);
+                else pdl_launch(mv_q6k_lpr8_kernel<8>, g8, kThreads, 0, s, J);
                 return;
             }
         }
@@ -3787,7 +4313,7 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
 #else
         const bool q8_lpr16_on = q8_lpr16_env < 0 ? sm70_dev() : (q8_lpr16_env != 0);
 #endif
-        if (q8_lpr16_on && wide && max_c <= 4 && max_n >= kWarps * 2) {
+        if (q8_lpr16_on && wide && max_c <= 8 && max_n >= kWarps * 2) {
             bool ok = true;
             for (int i = 0; ok && i < nj; ++i) {
                 const int nsb = J.j[i].k / 32;
@@ -3798,7 +4324,10 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
                 if (max_c <= 1) pdl_launch(mv_q8_lpr16_kernel<1>, g16, kThreads, 0, s, J);
                 else if (max_c <= 2) pdl_launch(mv_q8_lpr16_kernel<2>, g16, kThreads, 0, s, J);
                 else if (max_c <= 3) pdl_launch(mv_q8_lpr16_kernel<3>, g16, kThreads, 0, s, J);
-                else pdl_launch(mv_q8_lpr16_kernel<4>, g16, kThreads, 0, s, J);
+                else if (max_c <= 4) pdl_launch(mv_q8_lpr16_kernel<4>, g16, kThreads, 0, s, J);
+                else if (max_c <= 6) pdl_launch(mv_q8_lpr16_kernel<6>, g16, kThreads, 0, s, J);
+                else if (max_c <= 7) pdl_launch(mv_q8_lpr16_kernel<7>, g16, kThreads, 0, s, J);
+                else pdl_launch(mv_q8_lpr16_kernel<8>, g16, kThreads, 0, s, J);
                 return;
             }
         }
@@ -3854,24 +4383,49 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
             }
             return v == 2;
         };
+        static const bool q6k_sh = [] {
+            const char* e = std::getenv("MAYA_IQ_Q6K_SH");
+            if (e && *e) return std::atoi(e) != 0;
+#if defined(MAYA_USE_HIP)
+            return true;
+#else
+            return false;
+#endif
+        }();
+        static const bool q6k_sh1 = [] {
+            const char* e = std::getenv("MAYA_IQ_Q6K_SH1");
+            if (e && *e) return std::atoi(e) != 0;
+            return q6k_sh;
+        }();
 #define MR_(NC)                                                                                                         \
     {                                                                                                                   \
         const dim3 g2((unsigned) ((max_n + kWarps * R - 1) / (kWarps * R)), (unsigned) nj);                             \
-        if constexpr (T == kQ6_K && NC >= 1 && NC <= 6) {                                                               \
+        if constexpr (T == kQ6_K && NC >= 1 && NC <= 8) {                                                               \
             if (hold_mode == 4) {                                                                                       \
                 const dim3 g1((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);                               \
+                if constexpr (NC >= 2) {                                                                                \
+                    if (q6k_sh) {                                                                                       \
+                        pdl_launch(mv_rows_kernel<T, NC, 1, false, true, true>, g1, kThreads, 0, s, J);                 \
+                        return;                                                                                         \
+                    }                                                                                                   \
+                } else if constexpr (NC == 1) {                                                                         \
+                    if (q6k_sh1) {                                                                                      \
+                        pdl_launch(mv_rows_kernel<T, 1, 1, false, true, true>, g1, kThreads, 0, s, J);                  \
+                        return;                                                                                         \
+                    }                                                                                                   \
+                }                                                                                                       \
                 pdl_launch(mv_rows_kernel<T, NC, 1, false, true>, g1, kThreads, 0, s, J);                               \
                 return;                                                                                                 \
             }                                                                                                           \
         }                                                                                                               \
-        if constexpr (T == kQ6_K && NC >= 1 && NC <= 6) {                                                               \
+        if constexpr (T == kQ6_K && NC >= 1 && NC <= 8) {                                                               \
             static std::atomic<signed char> occ_cache[64];                                                              \
             const bool use_hold = R == 2 &&                                                                             \
                                   (hold_mode == 2 ||                                                                    \
                                    (hold_mode == 3 &&                                                                   \
                                     hold_occ_wins(mv_rows_kernel<T, NC, 2, false, true>,                                \
                                                   mv_rows_kernel<T, NC, 2, false, false>, occ_cache)) ||                \
-                                   ((NC == 5 || NC == 6) && hold56));                                                   \
+                                   ((NC == 5 || NC == 6 || NC == 7 || NC == 8) && hold56));                             \
             if (use_hold) {                                                                                             \
                 pdl_launch(mv_rows_kernel<T, NC, 2, false, true>, g2, kThreads, 0, s, J);                               \
                 return;                                                                                                 \
@@ -3891,19 +4445,41 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
             if (max_c <= 2) MR_(2)
             if (max_c <= 3) MR_(3)
             if (max_c <= 4) MR_(4)
+            if (max_c <= 5 && mv56()) MR_(5)
             if (max_c <= 6 && mv56()) MR_(6)
+            if (max_c <= 7 && mv8()) MR_(7)
             if (max_c <= 8 && mv8()) MR_(8)
         } else if constexpr (T == kQ6_K) {
             // Even when a single-job or small-N Q6_K matrix keeps R=1 (e.g., wo_a[0..15], wq_a, wkv),
             // HOLD=true with decode_q6k_u6 cuts VGPRs from ~110 -> ~49 (higher occupancy) and eliminates
             // per-weight -32 sign extension with bit-identical results.
-            if ((hold_mode == 2 || hold_mode == 3 || hold_mode == 4) && max_c >= 1 && max_c <= 6) {
+            if ((hold_mode == 2 || hold_mode == 3 || hold_mode == 4) && max_c >= 1 && max_c <= 8) {
                 const dim3 g1((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
-                if (max_c <= 1) pdl_launch(mv_rows_kernel<T, 1, 1, false, true>, g1, kThreads, 0, s, J);
-                else if (max_c <= 2) pdl_launch(mv_rows_kernel<T, 2, 1, false, true>, g1, kThreads, 0, s, J);
-                else if (max_c <= 3) pdl_launch(mv_rows_kernel<T, 3, 1, false, true>, g1, kThreads, 0, s, J);
-                else if (max_c <= 4) pdl_launch(mv_rows_kernel<T, 4, 1, false, true>, g1, kThreads, 0, s, J);
-                else pdl_launch(mv_rows_kernel<T, 6, 1, false, true>, g1, kThreads, 0, s, J);
+                if (max_c <= 1) {
+                    if (q6k_sh1) pdl_launch(mv_rows_kernel<T, 1, 1, false, true, true>, g1, kThreads, 0, s, J);
+                    else pdl_launch(mv_rows_kernel<T, 1, 1, false, true>, g1, kThreads, 0, s, J);
+                } else if (max_c <= 2) {
+                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 2, 1, false, true, true>, g1, kThreads, 0, s, J);
+                    else pdl_launch(mv_rows_kernel<T, 2, 1, false, true>, g1, kThreads, 0, s, J);
+                } else if (max_c <= 3) {
+                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 3, 1, false, true, true>, g1, kThreads, 0, s, J);
+                    else pdl_launch(mv_rows_kernel<T, 3, 1, false, true>, g1, kThreads, 0, s, J);
+                } else if (max_c <= 4) {
+                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 4, 1, false, true, true>, g1, kThreads, 0, s, J);
+                    else pdl_launch(mv_rows_kernel<T, 4, 1, false, true>, g1, kThreads, 0, s, J);
+                } else if (max_c <= 5) {
+                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 5, 1, false, true, true>, g1, kThreads, 0, s, J);
+                    else pdl_launch(mv_rows_kernel<T, 5, 1, false, true>, g1, kThreads, 0, s, J);
+                } else if (max_c <= 6) {
+                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 6, 1, false, true, true>, g1, kThreads, 0, s, J);
+                    else pdl_launch(mv_rows_kernel<T, 6, 1, false, true>, g1, kThreads, 0, s, J);
+                } else if (max_c <= 7) {
+                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 7, 1, false, true, true>, g1, kThreads, 0, s, J);
+                    else pdl_launch(mv_rows_kernel<T, 7, 1, false, true>, g1, kThreads, 0, s, J);
+                } else {
+                    if (q6k_sh) pdl_launch(mv_rows_kernel<T, 8, 1, false, true, true>, g1, kThreads, 0, s, J);
+                    else pdl_launch(mv_rows_kernel<T, 8, 1, false, true>, g1, kThreads, 0, s, J);
+                }
                 return;
             }
         }
@@ -4720,6 +5296,57 @@ __global__ void __launch_bounds__(kThreads) f16_rows_kernel(const uint8_t* __res
         *reinterpret_cast<uint4*>(dst + (size_t) r * ldd + (size_t) q * 8) = u.v;
     }
 }
+#if !defined(MAYA_USE_HIP)
+// Vectorized Q4_K -> FP16 row dequantizer: 4 threads per 256-weight superblock (1 header load + 2 coalesced uint4 qs
+// loads per thread -> 64 FP16 outputs written as 8 x uint4). Bit-exact with f16_rows_kernel<kQ4_K>.
+__global__ void __launch_bounds__(kThreads) f16_rows_q4k_kernel(const uint8_t* __restrict__ w, int k, int n,
+                                                                uint16_t* __restrict__ dst, int ldd) {
+    pdl_wait();
+    pdl_trigger();
+    const int nsb = k / 256;
+    const long long total_q = (long long) n * (long long) nsb * 4LL;
+    const size_t rb = (size_t) nsb * 144u;
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < total_q;
+         i += (long long) gridDim.x * blockDim.x) {
+        const int t = (int) (i & 3);
+        const long long sb_all = i >> 2;
+        const int r = (int) (sb_all / nsb);
+        const int sb = (int) (sb_all % nsb);
+        const uint8_t* blk = w + (size_t) r * rb + (size_t) sb * 144u;
+        const uint4 hdr = *reinterpret_cast<const uint4*>(blk);
+        const float d = __half2float(__ushort_as_half((uint16_t) (hdr.x & 0xffffu)));
+        const float dmin = __half2float(__ushort_as_half((uint16_t) (hdr.x >> 16)));
+        int sc0, m0, sc1, m1;
+        q4k_scale_u32(hdr.y, hdr.z, hdr.w, 2 * t, sc0, m0);
+        q4k_scale_u32(hdr.y, hdr.z, hdr.w, 2 * t + 1, sc1, m1);
+        const float d0 = d * (float) sc0, mn0 = dmin * (float) m0;
+        const float d1 = d * (float) sc1, mn1 = dmin * (float) m1;
+        const uint4* qp = reinterpret_cast<const uint4*>(blk + 16 + 32 * t);
+        const uint4 qv[2] = {qp[0], qp[1]};
+        uint16_t* out0 = dst + (size_t) r * ldd + (size_t) sb * 256u + (size_t) (2 * t) * 32u;
+        uint16_t* out1 = out0 + 32u;
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const uint32_t ws[4] = {qv[p].x, qv[p].y, qv[p].z, qv[p].w};
+            union { uint4 v; __half2 h2[4]; } lo_u, hi_u;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const uint32_t u0 = ws[2 * j], u1 = ws[2 * j + 1];
+                lo_u.h2[0] = __floats2half2_rn(d0 * (float) (u0 & 15u) - mn0, d0 * (float) ((u0 >> 8) & 15u) - mn0);
+                lo_u.h2[1] = __floats2half2_rn(d0 * (float) ((u0 >> 16) & 15u) - mn0, d0 * (float) ((u0 >> 24) & 15u) - mn0);
+                lo_u.h2[2] = __floats2half2_rn(d0 * (float) (u1 & 15u) - mn0, d0 * (float) ((u1 >> 8) & 15u) - mn0);
+                lo_u.h2[3] = __floats2half2_rn(d0 * (float) ((u1 >> 16) & 15u) - mn0, d0 * (float) ((u1 >> 24) & 15u) - mn0);
+                *reinterpret_cast<uint4*>(out0 + p * 16 + j * 8) = lo_u.v;
+                hi_u.h2[0] = __floats2half2_rn(d1 * (float) ((u0 >> 4) & 15u) - mn1, d1 * (float) ((u0 >> 12) & 15u) - mn1);
+                hi_u.h2[1] = __floats2half2_rn(d1 * (float) ((u0 >> 20) & 15u) - mn1, d1 * (float) ((u0 >> 28) & 15u) - mn1);
+                hi_u.h2[2] = __floats2half2_rn(d1 * (float) ((u1 >> 4) & 15u) - mn1, d1 * (float) ((u1 >> 12) & 15u) - mn1);
+                hi_u.h2[3] = __floats2half2_rn(d1 * (float) ((u1 >> 20) & 15u) - mn1, d1 * (float) ((u1 >> 28) & 15u) - mn1);
+                *reinterpret_cast<uint4*>(out1 + p * 16 + j * 8) = hi_u.v;
+            }
+        }
+    }
+}
+#endif
 __global__ void __launch_bounds__(kThreads) gather_f16_kernel(const uint16_t* __restrict__ x, int ldx,
                                                                const int* __restrict__ idx, int n, int k,
                                                                uint16_t* __restrict__ dst) {
@@ -4751,6 +5378,13 @@ bool f16_rows(int type, const uint8_t* w, int k, int n, uint16_t* dst, int ldd, 
     const int bv = type == kMXFP4 ? 32 : block_values(type);
     if (k % bv != 0 || k % 32 != 0 || n < 1 || ldd % 8 != 0 || ((uintptr_t) dst & 15) != 0)
         return false;
+#if !defined(MAYA_USE_HIP)
+    if (type == kQ4_K && (((uintptr_t) w & 15u) == 0u) && (k % 256) == 0) {
+        const unsigned bq = grid_for((long long) n * (k / 256) * 4LL);
+        pdl_launch(f16_rows_q4k_kernel, bq, kThreads, 0, s, w, k, n, dst, ldd);
+        return cudaGetLastError() == cudaSuccess;
+    }
+#endif
     const unsigned blocks = grid_for((long long) n * (k / 8));
 #define FR_(T) pdl_launch(f16_rows_kernel<T>, blocks, kThreads, 0, s, w, k, n, dst, ldd)
     if (type == kMXFP4) {

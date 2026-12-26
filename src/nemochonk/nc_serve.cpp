@@ -1516,6 +1516,9 @@ struct serve_session::impl {
         draft_policy                  policy;
         uint64_t                      policy_gen = 0;
         std::unique_ptr<spec_decoder> dec;
+        // batched drafting: its rounds whose window went through a batched step, whose single row did, and that
+        // were appended alone (the log line)
+        uint64_t                      bd_win = 0, bd_plain = 0, bd_alone = 0;
         uint64_t         used    = 0;       // when this slot was last used
         // the prompt's share anchor (-1: none) and the steps a read of it from 0 starts at (ending
         // with its length): a step read as one of them keeps the conversation's state shareable
@@ -2325,6 +2328,7 @@ struct serve_session::impl {
                     ds.ablate       = ablate_on;
                     ds.draft        = r.draft;
                     ds.policy       = &dpol;
+                    ds.vocab        = opt.lookup_vocab;
                     ds.first_pos    = plan.next_pos;  // (a prompt that ended at a picture: the text goes on at p0 + max(nx, ny))
                     ds.stat_every   = opt.stat_every;
                     ds.emit         = [&](const std::string & s) { emit(s); };
@@ -2668,11 +2672,25 @@ struct serve_session::impl {
         } else if (s.stopped_by != halt::none && s.finish == "cancel") {
             fin += strf(" (%s)", halt_name(s.stopped_by));
         }
+        if (opt.batch_draft && s.dec && s.bd_win + s.bd_plain + s.bd_alone > 0) {  // its batched rounds, by how they ran
+            fin += strf("; batched drafting: %llu windows + %llu plain rows in batched steps, %llu rounds alone",
+                        (unsigned long long) s.bd_win, (unsigned long long) s.bd_plain,
+                        (unsigned long long) s.bd_alone);
+        }
+        if (opt.lookup_vocab != nullptr && s.dec) {  // the lookup's drafts that came through JSON escaping
+            uint64_t jr = 0, jo = 0, jk = 0;
+            s.dec->json_stats(jr, jo, jk);
+            fin += strf("; json lookup %llu/%llu in %llu rounds", (unsigned long long) jk, (unsigned long long) jo,
+                        (unsigned long long) jr);
+        }
         say(strf("nemochonk serve: prompt %lld tokens (%lld reused) in %s ms, %s tok/s; decode %lld tokens in %s ms, "
                  "%s tok/s; %s", (long long) s.n, (long long) s.reused, num(s.prompt_ms, 1).c_str(),
                  num(s.prompt_ms > 0.0 ? (double) s.read * 1000.0 / s.prompt_ms : 0.0, 1).c_str(),
                  (long long) s.n_gen, num(s.decode_ms, 1).c_str(),
                  num(s.decode_ms > 0.0 ? (double) s.n_gen * 1000.0 / s.decode_ms : 0.0, 1).c_str(), fin.c_str()));
+        if (bd_stats && opt.batch_draft && s.dec) {
+            bd_stats_say();
+        }
         const backend_counters usage = slot_usage(s);
         const draft_stats      dst = s.dec ? s.dec->stats() : draft_stats();
         std::string            tail;
@@ -3013,6 +3031,7 @@ struct serve_session::impl {
         ds.tag          = std::to_string(s.rid) + " ";
         ds.stat_every   = opt.stat_every;
         ds.policy       = &s.policy;
+        ds.vocab        = opt.lookup_vocab;
         ds.draft        = s.r.draft;
         ds.be           = &be;
         ds.seq          = s.cv->seq();
@@ -3057,6 +3076,7 @@ struct serve_session::impl {
         s.policy.set_repeatable(opt.repeatable);
         decode_setup ds = slot_setup(s);
         s.dec.reset(new spec_decoder(ds));
+        s.bd_win = s.bd_plain = s.bd_alone = 0;
         s.dec->set_round_cap(round_cap);
         s.dec->begin(s.logits.data());
     }
@@ -3075,6 +3095,8 @@ struct serve_session::impl {
         } else {
             s.dec->set_no_draft(false);
             s.dec->set_round_cap(round_cap);
+            s.dec->set_row_cap(0);  // (a round of its own again after batched drafting: no share of a step's rows)
+            s.dec->set_mtp_ask_cap(0);
             s.dec->round();
         }
         if (s.dec->done()) {
@@ -3250,6 +3272,8 @@ struct serve_session::impl {
             return false;
         }
         s.dec->set_no_draft(true);
+        s.dec->set_row_cap(0);
+        s.dec->set_mtp_ask_cap(0);
         const spec_decoder::plan & p = s.dec->prepare();
         if (p.input.size() == 1 && p.logits == logits_mode::last && !p.verify_window) {
             tok = p.input[0];
@@ -3265,9 +3289,302 @@ struct serve_session::impl {
         return false;
     }
 
+    // --- batched drafting (MAYA_NC_BATCH_DRAFT=mtp) ----------------------------------------------------------------
+    // While several conversations decode, every one of them drafts and a round's verify windows (each conversation's
+    // pending token and its drafts) go through ONE batched step; each conversation then keeps or cuts back its own
+    // window. Drafts only propose: every written token is picked from the model's own row by the request's decode
+    // loop, exactly as in a round of its own.
+    uint64_t   bd_turn = 0;       // the conversation that plans first, moving on a round
+    bd_cost    bd_costs;          // what a round cost its conversation, for its draft policy
+    bd_rows_ms bd_rows;           // what a round of a row count takes (without its draft): the fit's cost of a row
+    // MAYA_NC_BATCH_DRAFT_STATS=1: the batched steps by their rows (count, time) and the batched drafts, a line when a
+    // request ends
+    const bool bd_stats = [] { const char * e = std::getenv("MAYA_NC_BATCH_DRAFT_STATS"); return e && e[0] == '1' && !e[1]; }();
+    uint64_t   bd_steps[SPEC_MAX + 1]   = {};
+    double     bd_step_ms[SPEC_MAX + 1] = {}, bd_round_ms[SPEC_MAX + 1] = {}, bd_draft_ms[SPEC_MAX + 1] = {};
+    uint64_t   bd_chains = 0, bd_chain_steps = 0, bd_drafts_in = 0, bd_drafts_cut = 0;
+    void       bd_stats_say() {
+        std::string b = "nemochonk serve: batched drafting rounds by rows (rows:rounds@mean ms round = draft + step + "
+                        "rest):";
+        for (int r = 1; r <= SPEC_MAX; ++r) {
+            if (bd_steps[r] > 0) {
+                const double n = (double) bd_steps[r];
+                b += strf(" %d:%llu@%.2f=%.2f+%.2f+%.2f", r, (unsigned long long) bd_steps[r], bd_round_ms[r] / n,
+                          bd_draft_ms[r] / n, bd_step_ms[r] / n,
+                          (bd_round_ms[r] - bd_draft_ms[r] - bd_step_ms[r]) / n);
+            }
+        }
+        say(b);
+        double     step_ms = 0.0, row_ms = 0.0;
+        const bool fit = bd_rows.line(1, step_ms, row_ms);
+        say(strf("nemochonk serve: batched MTP drafts: %llu chains, %llu head steps, %llu drafts proposed, %llu cut by the "
+                 "fit; a row costs %s ms",
+                 (unsigned long long) bd_chains, (unsigned long long) bd_chain_steps, (unsigned long long) bd_drafts_in,
+                 (unsigned long long) bd_drafts_cut, fit ? num(row_ms, 2).c_str() : "(not measured)"));
+    }
+
+    // A step of one drafting conversation in a batched-drafting round: backend work that is its own alone (an append,
+    // a cut-back) is counted to its usage; a failure ends it. fn returns nothing; the request may end in it.
+    template <class F> void bd_own_step(mslot & s, F fn) {
+        run_step(s, [&] {
+            s.round_base = be.counters();
+            fn();
+            if (s.rid >= 0 && s.dec) {
+                s.usage      = slot_usage(s);
+                s.round_base = be.counters();
+            }
+        });
+    }
+    void bd_done(mslot & s) {
+        s.finish = s.dec->finish_word();
+        slot_end(s);
+    }
+
+    // The plans of a batched-drafting round. Every decode loop plans up to the MTP head (its prompt lookup first, as
+    // alone); the loops that ask the head are drafted for in ONE backend::draft_batch(); the plans are then made and
+    // their drafts fitted to the step's rows by expected value (bd_fit: the drafts most likely to be kept, while a
+    // draft pays for its row). A plan that cannot ride (a carry, first positions, no verify window) is appended
+    // alone, as in a round of its own. Fills the step's entries; draft_ms: the batched draft; alone: a conversation
+    // appended on its own beside the step.
+    struct bd_ent {
+        mslot * s     = nullptr;
+        int     chain = -1;     // its chain in the batched draft (-1: the head was not asked)
+        bool    rides = false;  // its plan goes into the batched step
+        bool    win   = false;  // ... as a verify window
+    };
+    void batch_draft_plan(std::vector<step_input> & items, std::vector<mslot *> & owners, std::vector<bool> & is_dec,
+                          double & draft_ms, bool & alone) {
+        const size_t n_slots = slots.size();
+        const size_t first   = n_slots > 0 ? (size_t) (bd_turn++ % n_slots) : 0;
+        const int    vw      = (int) be.info().verify_window;
+        const int    cap     = vw >= 2 ? vw : 8;  // (a backend without a window takes them one by one: any cap serves)
+        draft_ms = 0.0;
+        alone    = false;
+        std::vector<bd_ent> ents;
+        int                 n_loops = 0;
+        for (size_t k = 0; k < n_slots; ++k) {
+            mslot & s = *slots[(first + k) % n_slots];
+            if (s.rid < 0 || s.ph != mslot::ph::decode) {
+                continue;
+            }
+            if (s.r.draft.on()) {
+                bd_own_step(s, [&] {
+                    s.stopped_by = halted_rid(s.rid);
+                    if (s.stopped_by != halt::none || out_broken) {
+                        slot_end(s);
+                    } else if (!s.dec) {  // a prompt just read: its loop starts on the prompt's last row
+                        s.fresh = false;
+                        begin_drafts(s, -1);
+                        if (s.dec->done()) {
+                            bd_done(s);
+                        }
+                    }
+                });
+                if (s.rid < 0 || !s.dec) {
+                    continue;
+                }
+                ++n_loops;
+            } else if (s.pending < 0 || s.dec) {
+                continue;
+            }
+            bd_ent e;
+            e.s = &s;
+            ents.push_back(e);
+        }
+        const int n_conv = (int) ents.size();
+        // a plan's inputs at most: every other conversation keeps its row. The head's chains are an even share of
+        // the draft rows and one more deep (what a round with weak drafts leaves the others)
+        const int each  = std::max(1, cap - (n_conv - 1));
+        const int spare = std::max(0, cap - n_conv);
+        const int depth = n_loops > 0 ? (spare + n_loops - 1) / n_loops + 1 : 1;
+        std::vector<draft_chain> chains;
+        chains.reserve(ents.size());
+        for (bd_ent & e : ents) {
+            mslot & s = *e.s;
+            if (!s.dec) {
+                continue;
+            }
+            bool        asked = false;
+            draft_chain c;
+            bd_own_step(s, [&] {
+                s.dec->set_no_draft(false);
+                s.dec->set_round_cap(-1);
+                s.dec->set_row_cap(each);
+                s.dec->set_mtp_ask_cap(depth);
+                asked = s.dec->prepare_split(c);
+            });
+            if (s.rid >= 0 && s.dec && asked) {
+                e.chain = (int) chains.size();
+                chains.push_back(std::move(c));
+            }
+        }
+        if (!chains.empty()) {
+            std::string            why;
+            const clk::time_point  t      = clk::now();
+            const backend_counters before = be.counters();
+            for (const bd_ent & e : ents) {
+                if (e.chain >= 0) {
+                    wd_req.store(e.s->rid);
+                    break;
+                }
+            }
+            try {
+                be.draft_batch(chains);
+            } catch (const std::exception & e) {
+                why = e.what();
+            } catch (...) {
+                why = "the batched draft failed";
+            }
+            draft_ms = ms_between(t, clk::now());
+            // the chains ran as one draft: each conversation that asked gets an equal share of what it counted
+            backend_counters rest;
+            rest.add_delta(before, be.counters());
+            uint64_t left        = chains.size();
+            int64_t  asked_steps = 0;
+            for (const draft_chain & c : chains) {
+                asked_steps += std::max<int32_t>(1, c.steps > 0 ? c.steps : c.n_max);
+            }
+            for (bd_ent & e : ents) {
+                if (e.chain < 0) {
+                    continue;
+                }
+                mslot & s = *e.s;
+                const auto part = [&](uint64_t backend_counters::* f) {
+                    const uint64_t x = rest.*f / left;
+                    s.usage.*f += x;
+                    rest.*f -= x;
+                };
+                part(&backend_counters::expert_hits);     part(&backend_counters::expert_lookups);
+                part(&backend_counters::expert_ram_hits); part(&backend_counters::expert_ssd_hits);
+                part(&backend_counters::expert_promos);   part(&backend_counters::inputs);
+                --left;
+                if (!why.empty()) {
+                    slot_error(s, why);  // (its pick reads the decode loop: nothing of the chain is used after it)
+                    continue;
+                }
+                draft_chain & c = chains[(size_t) e.chain];
+                const int32_t steps = std::max<int32_t>(1, c.steps > 0 ? c.steps : c.n_max);
+                ++bd_chains;
+                bd_chain_steps += (uint64_t) steps;
+                const double share = draft_ms * (double) steps / (double) std::max<int64_t>(1, asked_steps);
+                bd_own_step(s, [&] { s.dec->prepare_join(c, share); });
+            }
+        }
+        // the plans that ride, and the fit of their drafts to the step's rows
+        std::vector<std::vector<float>> keep_p(ents.size());
+        std::vector<bd_fit_in>          fit_in;
+        std::vector<size_t>             fit_of;
+        int                             base_rows = 0;
+        for (size_t i = 0; i < ents.size(); ++i) {
+            bd_ent & e = ents[i];
+            mslot &  s = *e.s;
+            if (s.rid < 0 || (!s.dec && s.pending < 0)) {
+                continue;  // (ended in its draft)
+            }
+            if (!s.dec) {
+                e.rides = true;
+                ++base_rows;
+                continue;
+            }
+            const spec_decoder::plan & p = s.dec->planned();
+            e.rides = p.input.size() == 1 && p.logits == logits_mode::last && !p.verify_window;
+            if (!e.rides && p.logits == logits_mode::all && p.input.size() >= 2 && p.input.size() <= (size_t) each &&
+                s.dec->plan_carry() == 0 && s.dec->plan_placed() && (p.verify_window || vw < 2)) {
+                e.rides = true;
+                e.win   = p.verify_window;
+                s.dec->plan_keep_p(keep_p[i]);
+                bd_fit_in f;
+                f.p      = keep_p[i].data();
+                f.n      = (int) keep_p[i].size();
+                f.n_free = (int) s.dec->plan_free();
+                fit_in.push_back(f);
+                fit_of.push_back(i);
+            }
+            base_rows += e.rides ? 1 : 0;
+        }
+        if (!fit_in.empty()) {
+            std::vector<int> take;
+            double           step_ms = 0.0, row_ms = 0.0;
+            if (!bd_rows.line(base_rows, step_ms, row_ms)) {
+                step_ms = row_ms = 0.0;  // (not measured yet: every draft that fits rides)
+            }
+            bd_fit(fit_in, cap, base_rows, step_ms, row_ms, take);
+            for (size_t j = 0; j < fit_in.size(); ++j) {
+                mslot & s = *ents[fit_of[j]].s;
+                bd_drafts_in += (uint64_t) fit_in[j].n;
+                if (take[j] < fit_in[j].n) {
+                    bd_drafts_cut += (uint64_t) (fit_in[j].n - take[j]);
+                    s.dec->trim_plan((size_t) take[j]);
+                }
+            }
+        }
+        for (bd_ent & e : ents) {
+            mslot & s = *e.s;
+            if (s.rid < 0 || (!s.dec && s.pending < 0)) {
+                continue;
+            }
+            int32_t seq_id = -1;
+            try {
+                seq_id = s.cv->seq();
+            } catch (const std::exception & ex) {
+                slot_error(s, ex.what());
+                continue;
+            } catch (...) {
+                slot_error(s, "could not acquire conversation sequence");
+                continue;
+            }
+            step_input si;
+            si.seq        = seq_id;
+            si.logits_out = &s.logits;
+            si.usage      = &s.usage;
+            si.cvec       = s.cvec_on;  // each conversation with its own setting (a batch may mix them)
+            si.ablate     = s.ablate_on;
+            if (!s.dec) {  // the held token of a conversation that does not draft
+                si.token = s.pending;
+                items.push_back(si);
+                owners.push_back(&s);
+                is_dec.push_back(false);
+                continue;
+            }
+            if (!e.rides) {
+                alone = true;
+                bd_own_step(s, [&] {
+                    s.dec->run_planned();  // (a carry, first positions): its own append, the single path's
+                    if (s.dec->done()) {
+                        bd_done(s);
+                    }
+                });
+                if (s.rid >= 0 && s.dec) {
+                    ++s.bd_alone;
+                }
+                continue;
+            }
+            const spec_decoder::plan & p    = s.dec->planned();
+            const size_t               n_in = p.input.size();
+            ++(n_in > 1 ? s.bd_win : s.bd_plain);
+            si.token     = p.input[0];
+            si.mtp_later = true;  // (its next round drafts: the head's catch-up rides with that pass)
+            if (n_in > 1) {  // the drafts after the pending token (the plan lives until its finish)
+                si.more          = p.input.data() + 1;
+                si.n_more        = (int32_t) (n_in - 1);
+                si.verify_window = e.win;
+            }
+            s.nucs.clear();
+            if (s.dec->nucleus_request(si.nucleus_top_k, si.nucleus_top_p, si.nucleus_min_p)) {
+                si.want_nucleus = true;
+                si.nucleus_out  = &s.nucs;
+            }
+            items.push_back(si);
+            owners.push_back(&s);
+            is_dec.push_back(true);
+        }
+    }
+
     // The decode phase of a turn: the held tokens in one batched step, then a token each; false when nothing decodes.
     // With MAYA_NC_PAR_DRAFT_MAX=n and more than n conversations decoding, no conversation drafts that round: every
     // one's single token goes through the batched step together (n = 0, the default: every one drafts, unchanged).
+    // With MAYA_NC_BATCH_DRAFT=mtp and several conversations decoding (more than MAYA_NC_PAR_DRAFT_MAX, when that is
+    // set), every one drafts and the round's verify windows share the batched step (batch_draft_plan).
     // The batch is never split - only prefill is sliced (see multi_prompt_phase). wd_req names the batch's
     // first owner during step_batch, then each fresh slot as its token is picked.
     bool multi_decode_phase() {
@@ -3286,13 +3603,20 @@ struct serve_session::impl {
         if (n_dec == 0) {
             return false;
         }
-        const bool batch_drafts = opt.par_draft_max > 0 && n_dec > opt.par_draft_max;
+        const bool bd           = opt.batch_draft && n_active_draft > 0 && n_dec > std::max(1, opt.par_draft_max);
+        const bool batch_drafts = !bd && opt.par_draft_max > 0 && n_dec > opt.par_draft_max;
         std::vector<step_input> items;
         std::vector<mslot *>    owners;
-        std::vector<bool>       is_dec;  // per item: a drafting conversation's plain token (else a held token)
+        std::vector<bool>       is_dec;  // per item: a drafting conversation's entry (else a held token)
+        const clk::time_point   bd_t0 = clk::now();
+        double                  bd_dms = 0.0;
+        bool                    bd_alone = false;
+        if (bd) {
+            batch_draft_plan(items, owners, is_dec, bd_dms, bd_alone);
+        }
         for (auto & sp : slots) {
             mslot & s = *sp;
-            if (s.rid < 0 || s.ph != mslot::ph::decode) {
+            if (bd || s.rid < 0 || s.ph != mslot::ph::decode) {
                 continue;
             }
             if (batch_drafts && s.r.draft.on()) {
@@ -3340,6 +3664,8 @@ struct serve_session::impl {
                 is_dec.push_back(false);
             }
         }
+        size_t bd_step_rows = 0;  // batched drafting: the step's rows (0: no step, or it failed) and its time
+        double bd_sms       = 0.0;
         if (!items.empty()) {
             wd_req.store(owners[0]->rid);
             std::string           why;
@@ -3357,12 +3683,26 @@ struct serve_session::impl {
                     slot_error(*s, why);  // the sequences it worked on are unknown: cleared
                 }
             } else {
+                size_t rows = 0;
+                for (const step_input & si : items) {
+                    rows += (size_t) 1 + (size_t) si.n_more;
+                }
+                if (bd) {
+                    bd_costs.observe((int) items.size(), (int) rows, ms);
+                    bd_step_rows = rows;
+                    bd_sms       = ms;
+                }
                 for (size_t i = 0; i < items.size(); ++i) {
                     mslot & s = *owners[i];
                     if (is_dec[i]) {
                         run_step(s, [&] {
                             s.round_base = be.counters();  // the batch's counters are in s.usage already
-                            s.dec->add_verify_ms(ms / (double) items.size());
+                            if (bd) {  // what its own rows added to the step; its window is cut back in the finish
+                                s.dec->note_verify_ms(bd_costs.charge((int) items.size(), (int) rows, ms,
+                                                                      1 + (int) items[i].n_more));
+                            } else {
+                                s.dec->add_verify_ms(ms / (double) items.size());
+                            }
                             s.dec->finish_batched(s.logits, s.nucs);   // the summary when the backend gave one
                             if (s.dec->done()) {
                                 s.finish = s.dec->finish_word();
@@ -3391,11 +3731,24 @@ struct serve_session::impl {
                 continue;
             }
             if (s.r.draft.on()) {
-                if (!batch_drafts) {
+                if (!batch_drafts && !bd) {
                     run_step(s, [&] { draft_step(s, round_cap); });
                 }
             } else if (s.fresh) {
                 run_step(s, [&] { decode_step(s); });
+            }
+        }
+        if (bd && bd_step_rows > 0 && bd_step_rows <= (size_t) SPEC_MAX) {
+            // what the round took by its step's rows: the fit's cost of a row (the batched draft is not a row's
+            // cost: it is left out). A round that paid a warm-up (a graph's capture) or held an append of its own is
+            // left out.
+            const double round_ms = ms_between(bd_t0, clk::now());
+            if (!be.last_step_warmup() && !bd_alone) {
+                bd_rows.observe((int) bd_step_rows, round_ms - bd_dms);
+                ++bd_steps[bd_step_rows];
+                bd_step_ms[bd_step_rows]  += bd_sms;
+                bd_round_ms[bd_step_rows] += round_ms;
+                bd_draft_ms[bd_step_rows] += bd_dms;
             }
         }
         return true;

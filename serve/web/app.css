@@ -216,8 +216,15 @@
 .answer__body.is-streaming > ul:last-child::after, .answer__body.is-streaming > ol:last-child::after { display: none; }
 .answer__wait { height: 26px; display: flex; align-items: center; }
 .dot-pulse { width: 10px; height: 10px; border-radius: 50%; background: var(--st-ink); animation: pulse 1s ease-in-out infinite; }
+.answer__live { display: flex; align-items: center; gap: 8px; min-height: 32px; min-width: 0; padding-left: 3px;
+                font-size: var(--st-fs-sm); color: var(--st-ink-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.answer__live[hidden] { display: none; }
+.answer__live-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--st-accent);
+                    box-shadow: 0 0 0 3px var(--st-accent-tint); animation: pulse 1.2s ease-in-out infinite; }
+.answer__live-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .answer__actions { display: flex; align-items: center; gap: 2px; margin-left: -8px; min-height: 32px; }
-.answer__meta { margin-left: 8px; font-size: var(--st-fs-sm); color: var(--st-ink-muted); font-variant-numeric: tabular-nums; }
+.answer__meta { margin-left: 8px; min-width: 0; font-size: var(--st-fs-sm); color: var(--st-ink-muted); font-variant-numeric: tabular-nums;
+                white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 /* the answer's numbers, behind its info button: a line each, below it */
 .answer__pop { position: absolute; z-index: 20; left: 0; top: calc(100% + 6px); width: max-content; max-width: min(320px, 80vw);
                display: flex; flex-direction: column; gap: 3px; padding: 10px 12px; border-radius: var(--st-r-md); background: var(--st-surface);
