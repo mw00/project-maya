@@ -284,18 +284,18 @@ KEEP_AMD = {"src/kernels/cuda/glm_batch.cu": (384, 2106, 3070, 3081, 3496), "src
 # properties that has no Intel answer.
 LINE_PATCH = {
     "src/hy4/hy4_kernels.cu": (   # (a kernel's own variables: device_globals, include/maya/sycl_compat/hy4/maya_hy4_sycl.h)
-        (5658, "__device__ unsigned g_top1_done = 0;",
+        (5690, "__device__ unsigned g_top1_done = 0;",
          "#define g_top1_done (::maya::sycl_compat::hy4::top1_done.get())", True),
-        (5659, "__device__ float g_top1_part[kTop1Blocks * 3];",
+        (5691, "__device__ float g_top1_part[kTop1Blocks * 3];",
          "#define g_top1_part (::maya::sycl_compat::hy4::top1_part.get())", True),
         # (the DFly2 drafter's 8-wide prefix: a sub-group shuffle inside `if (tid < 8)` is undefined in SYCL - the
         #  whole first sub-group runs the branch, lanes 8+ add zeros and write nothing)
-        (7062, "if (tid < 8) {", "if (tid < 32) {"),
-        (7063, "int wa = s_warp[tid];", "int wa = tid < 8 ? s_warp[tid] : 0;"),
-        (7076, "s_warp[tid] = wa - s_warp[tid];", "if (tid < 8) s_warp[tid] = wa - s_warp[tid];"),
-        (9963, "__device__ unsigned g_wait_timeouts = 0;",
+        (7087, "if (tid < 8) {", "if (tid < 32) {"),
+        (7088, "int wa = s_warp[tid];", "int wa = tid < 8 ? s_warp[tid] : 0;"),
+        (7101, "s_warp[tid] = wa - s_warp[tid];", "if (tid < 8) s_warp[tid] = wa - s_warp[tid];"),
+        (9988, "__device__ unsigned g_wait_timeouts = 0;",
          "#define g_wait_timeouts (::maya::sycl_compat::hy4::wait_timeouts.get())", True),
-        (12270, "cudaMemcpyFromSymbol(&n, g_wait_timeouts, sizeof n) != cudaSuccess", "true"),
+        (12295, "cudaMemcpyFromSymbol(&n, g_wait_timeouts, sizeof n) != cudaSuccess", "true"),
     ),
     "src/ds4/ds4_pdl.cuh": (   # (a kernel through a pointer: none on Intel - pdl_calls makes every call a plain launch)
         (187, "kernel<<<grid, block, smem, s>>>(std::forward<A>(args)...);",
@@ -493,7 +493,7 @@ _DS4_AMD = {"src/ds4/ds4_kernels.cu": (2258, 7625, 7996, 8424, 8448, 8645),
             "src/ds4/ds4_gguf.cu": (37, 1461, 1601),
             "src/ds4/ds4_model.cu": (2525, 3296, 5598, 5730, 5763, 5777, 5870, 7746, 7753, 7859, 8047, 8960, 9000,
                                      9059, 9092, 10568, 13020, 13335, 22239, 27126, 27200, 28155, 28244, 32847)}
-KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (851, 2880, 5083, 7804, 9114, 13009),
+KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (851, 2914, 5115, 7829, 9139, 13034),
                  "src/hy4/hy4_kernels.cuh": (613,),
                  "src/hy4/hy4_model.cu": (762, 771, 2766, 5137, 5258, 6974, 7938, 8110, 9193, 10684, 13223, 13237, 13761, 13920, 14114, 15695, 16712, 16904, 17282),
                  "src/hy4/hy4_vision.cu": (427, 456, 768, 797, 811),
