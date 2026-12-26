@@ -125,6 +125,7 @@ template <> struct IqTraits<T_IQ4_XS>  { static constexpr int B = 136; static co
 template <> struct IqTraits<T_Q2_K>    { static constexpr int B = 84;  static constexpr int TAB = 1;    static constexpr bool HAS_MIN = true;  };
 template <> struct IqTraits<T_Q3_K>    { static constexpr int B = 110; static constexpr int TAB = 1;    static constexpr bool HAS_MIN = false; };
 template <> struct IqTraits<T_Q4_K>    { static constexpr int B = 144; static constexpr int TAB = 1;    static constexpr bool HAS_MIN = true;  };
+template <> struct IqTraits<T_Q5_K>    { static constexpr int B = 176; static constexpr int TAB = 1;    static constexpr bool HAS_MIN = true;  };
 template <> struct IqTraits<T_Q6_K>    { static constexpr int B = 210; static constexpr int TAB = 1;    static constexpr bool HAS_MIN = false; };
 
 __device__ __forceinline__ uint32_t iq_ldg_u32(const uint32_t * p) {
@@ -379,6 +380,25 @@ __device__ __forceinline__ void iq_decode8_d(const uint8_t * __restrict__ blk, c
         }
         wlo = (int32_t) u0;
         whi = (int32_t) u1;
+    } else if constexpr (TYPE == T_Q5_K) {
+        int sc = 0, mn = 0;
+        iq_q4k_scale_min(blk + 4, ib, sc, mn);
+        db    = d_raw    * (float) sc;
+        min_v = dmin_raw * (float) mn;
+        const uint8_t * qs  = blk + 48 + 32 * (ib >> 1) + 8 * l;
+        const uint8_t * qh  = blk + 16 + 8 * l;
+        const int       sh  = (ib & 1) ? 4 : 0;
+        const int       bit = ib;
+        uint32_t u0 = 0u, u1 = 0u;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t v0 = ((qs[j]     >> sh) & 15u) | (((qh[j]     >> bit) & 1u) << 4);
+            const uint32_t v1 = ((qs[j + 4] >> sh) & 15u) | (((qh[j + 4] >> bit) & 1u) << 4);
+            u0 |= v0 << (8 * j);
+            u1 |= v1 << (8 * j);
+        }
+        wlo = (int32_t) u0;
+        whi = (int32_t) u1;
     } else if constexpr (TYPE == T_Q6_K) {
         const int   hf = ib >> 2;
         const int   qt = ib & 3;
@@ -409,6 +429,7 @@ __device__ __forceinline__ void iq_decode8(const uint8_t * __restrict__ blk, con
     if constexpr (TYPE == T_Q2_K)      { d_raw = iq_load_f16(blk + 80); dmin_raw = iq_load_f16(blk + 82); }
     else if constexpr (TYPE == T_Q3_K) { d_raw = iq_load_f16(blk + 108); }
     else if constexpr (TYPE == T_Q4_K) { d_raw = iq_load_f16(blk);      dmin_raw = iq_load_f16(blk + 2); }
+    else if constexpr (TYPE == T_Q5_K) { d_raw = iq_load_f16(blk);      dmin_raw = iq_load_f16(blk + 2); }
     else if constexpr (TYPE == T_Q6_K) { d_raw = iq_load_f16(blk + 208); }
     else                               { d_raw = iq_load_f16(blk); }
     iq_decode8_d<TYPE, UseSmemTab>(blk, s_tab, d_raw, dmin_raw, ib, l, wlo, whi, db, min_v);
@@ -1033,6 +1054,7 @@ __device__ __forceinline__ void iq_unpack_32_to_bf16(const uint8_t * __restrict_
     if constexpr (TYPE == T_Q2_K)      { d_raw = iq_load_f16(blk + 80); dmin_raw = iq_load_f16(blk + 82); }
     else if constexpr (TYPE == T_Q3_K) { d_raw = iq_load_f16(blk + 108); }
     else if constexpr (TYPE == T_Q4_K) { d_raw = iq_load_f16(blk);      dmin_raw = iq_load_f16(blk + 2); }
+    else if constexpr (TYPE == T_Q5_K) { d_raw = iq_load_f16(blk);      dmin_raw = iq_load_f16(blk + 2); }
     else if constexpr (TYPE == T_Q6_K) { d_raw = iq_load_f16(blk + 208); }
     else                               { d_raw = iq_load_f16(blk); }
     uint4 * dst4 = reinterpret_cast<uint4 *>(dst32);
@@ -1241,6 +1263,7 @@ __device__ __forceinline__ void iq_load_sb_scales(const uint8_t * __restrict__ b
     if constexpr (TYPE == T_Q2_K)      { d_raw = iq_load_f16(blk + 80); dmin_raw = iq_load_f16(blk + 82); }
     else if constexpr (TYPE == T_Q3_K) { d_raw = iq_load_f16(blk + 108); }
     else if constexpr (TYPE == T_Q4_K) { d_raw = iq_load_f16(blk);      dmin_raw = iq_load_f16(blk + 2); }
+    else if constexpr (TYPE == T_Q5_K) { d_raw = iq_load_f16(blk);      dmin_raw = iq_load_f16(blk + 2); }
     else if constexpr (TYPE == T_Q6_K) { d_raw = iq_load_f16(blk + 208); }
     else                               { d_raw = iq_load_f16(blk); }
 }
@@ -1646,6 +1669,106 @@ __global__ void embed_tokens_q6_k_kernel(const uint8_t * __restrict__ table, uin
     }
 }
 
+__global__ void embed_iq4_xs_kernel(const uint8_t * __restrict__ row, float * __restrict__ dst, int E, int S) {
+    const int nb256 = E >> 8;
+    const int tid   = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    const int b     = tid >> 5;
+    const int lane  = tid & 31;
+    if (b >= nb256) { return; }
+    const int ib = lane >> 2;
+    const int l  = lane & 3;
+    int32_t wlo = 0, whi = 0;
+    float   db = 0.0f, min_v = 0.0f;
+    uint32_t dummy = 0u;
+    iq_decode8<T_IQ4_XS, false>(row + (size_t) b * 136u, &dummy, ib, l, wlo, whi, db, min_v);
+    const int base = b * 256 + lane * 8;
+    for (int s = 0; s < S; ++s) {
+        float * out = dst + (size_t) s * (size_t) E + (size_t) base;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            out[j]     = db * (float) (int8_t) ((wlo >> (8 * j)) & 0xff);
+            out[j + 4] = db * (float) (int8_t) ((whi >> (8 * j)) & 0xff);
+        }
+    }
+}
+
+__global__ void embed_tokens_iq4_xs_kernel(const uint8_t * __restrict__ table, uint64_t rb,
+                                           const int32_t * __restrict__ d_tokens,
+                                           float * __restrict__ dst, int E, int S) {
+    const int t     = (int) blockIdx.y;
+    const int nb256 = E >> 8;
+    const int tid   = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    const int b     = tid >> 5;
+    const int lane  = tid & 31;
+    if (b >= nb256) { return; }
+    const uint8_t * row = table + (size_t) d_tokens[t] * (size_t) rb;
+    const int ib = lane >> 2;
+    const int l  = lane & 3;
+    int32_t wlo = 0, whi = 0;
+    float   db = 0.0f, min_v = 0.0f;
+    uint32_t dummy = 0u;
+    iq_decode8<T_IQ4_XS, false>(row + (size_t) b * 136u, &dummy, ib, l, wlo, whi, db, min_v);
+    const int base = b * 256 + lane * 8;
+    for (int s = 0; s < S; ++s) {
+        float * out = dst + ((size_t) t * (size_t) S + (size_t) s) * (size_t) E + (size_t) base;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            out[j]     = db * (float) (int8_t) ((wlo >> (8 * j)) & 0xff);
+            out[j + 4] = db * (float) (int8_t) ((whi >> (8 * j)) & 0xff);
+        }
+    }
+}
+
+__global__ void embed_iq3_s_kernel(const uint8_t * __restrict__ row, float * __restrict__ dst, int E, int S) {
+    const int nb256 = E >> 8;
+    const int tid   = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    const int b     = tid >> 5;
+    const int lane  = tid & 31;
+    if (b >= nb256) { return; }
+    const int ib = lane >> 2;
+    const int l  = lane & 3;
+    int32_t wlo = 0, whi = 0;
+    float   db = 0.0f, min_v = 0.0f;
+    uint32_t dummy = 0u;
+    iq_decode8<T_IQ3_S, false>(row + (size_t) b * 110u, &dummy, ib, l, wlo, whi, db, min_v);
+    const int base = b * 256 + lane * 8;
+    for (int s = 0; s < S; ++s) {
+        float * out = dst + (size_t) s * (size_t) E + (size_t) base;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            out[j]     = db * (float) (int8_t) ((wlo >> (8 * j)) & 0xff);
+            out[j + 4] = db * (float) (int8_t) ((whi >> (8 * j)) & 0xff);
+        }
+    }
+}
+
+__global__ void embed_tokens_iq3_s_kernel(const uint8_t * __restrict__ table, uint64_t rb,
+                                          const int32_t * __restrict__ d_tokens,
+                                          float * __restrict__ dst, int E, int S) {
+    const int t     = (int) blockIdx.y;
+    const int nb256 = E >> 8;
+    const int tid   = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    const int b     = tid >> 5;
+    const int lane  = tid & 31;
+    if (b >= nb256) { return; }
+    const uint8_t * row = table + (size_t) d_tokens[t] * (size_t) rb;
+    const int ib = lane >> 2;
+    const int l  = lane & 3;
+    int32_t wlo = 0, whi = 0;
+    float   db = 0.0f, min_v = 0.0f;
+    uint32_t dummy = 0u;
+    iq_decode8<T_IQ3_S, false>(row + (size_t) b * 110u, &dummy, ib, l, wlo, whi, db, min_v);
+    const int base = b * 256 + lane * 8;
+    for (int s = 0; s < S; ++s) {
+        float * out = dst + ((size_t) t * (size_t) S + (size_t) s) * (size_t) E + (size_t) base;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            out[j]     = db * (float) (int8_t) ((wlo >> (8 * j)) & 0xff);
+            out[j + 4] = db * (float) (int8_t) ((whi >> (8 * j)) & 0xff);
+        }
+    }
+}
+
 // ================================================================================================
 // 6. Standalone unit-test helpers (Q8_0 activation quant + CSR grouping)
 // ================================================================================================
@@ -1928,6 +2051,7 @@ __global__ __launch_bounds__(256) void moe_iq_tiled_dp4a_kernel(
         case T_Q2_K:    FN<T_Q2_K,    IqTraits<T_Q2_K>::TAB>(__VA_ARGS__);    break; \
         case T_Q3_K:    FN<T_Q3_K,    IqTraits<T_Q3_K>::TAB>(__VA_ARGS__);    break; \
         case T_Q4_K:    FN<T_Q4_K,    IqTraits<T_Q4_K>::TAB>(__VA_ARGS__);    break; \
+        case T_Q5_K:    FN<T_Q5_K,    IqTraits<T_Q5_K>::TAB>(__VA_ARGS__);    break; \
         case T_Q6_K:    FN<T_Q6_K,    IqTraits<T_Q6_K>::TAB>(__VA_ARGS__);    break; \
         default:                                                               \
             throw nc::error("nc_iq_gpu: unsupported quant type " + std::string(type_name(TYPE))); \
@@ -2168,6 +2292,7 @@ bool iq_gpu_is_iq_or_k(uint32_t type) {
         case T_Q2_K:
         case T_Q3_K:
         case T_Q4_K:
+        case T_Q5_K:
         case T_Q6_K:
             return true;
         default:
@@ -2355,6 +2480,46 @@ void iq_gpu_launch_embed_tokens_q6_k(const uint8_t * table_d, uint64_t rb, const
     cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
     const int n_threads = (E >> 8) * 32;
     embed_tokens_q6_k_kernel<<<dim3((unsigned) iq_grid_for(n_threads, 256), (unsigned) T, 1u), 256, 0, st>>>(
+        table_d, rb, d_tokens, dst, E, S);
+    NC_IQ_CK(cudaGetLastError());
+}
+
+void iq_gpu_launch_embed_iq4_xs(const uint8_t * row_d, float * dst, int E, int S, void * stream) {
+    if (E <= 0 || S <= 0) { return; }
+    if ((E & 255) != 0) { throw nc::error("nc_iq_gpu: E must be a multiple of 256 for IQ4_XS embedding"); }
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    const int n_threads = (E >> 8) * 32;
+    embed_iq4_xs_kernel<<<iq_grid_for(n_threads, 256), 256, 0, st>>>(row_d, dst, E, S);
+    NC_IQ_CK(cudaGetLastError());
+}
+
+void iq_gpu_launch_embed_tokens_iq4_xs(const uint8_t * table_d, uint64_t rb, const int32_t * d_tokens,
+                                       float * dst, int E, int S, int T, void * stream) {
+    if (E <= 0 || S <= 0 || T <= 0) { return; }
+    if ((E & 255) != 0) { throw nc::error("nc_iq_gpu: E must be a multiple of 256 for IQ4_XS embedding"); }
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    const int n_threads = (E >> 8) * 32;
+    embed_tokens_iq4_xs_kernel<<<dim3((unsigned) iq_grid_for(n_threads, 256), (unsigned) T, 1u), 256, 0, st>>>(
+        table_d, rb, d_tokens, dst, E, S);
+    NC_IQ_CK(cudaGetLastError());
+}
+
+void iq_gpu_launch_embed_iq3_s(const uint8_t * row_d, float * dst, int E, int S, void * stream) {
+    if (E <= 0 || S <= 0) { return; }
+    if ((E & 255) != 0) { throw nc::error("nc_iq_gpu: E must be a multiple of 256 for IQ3_S embedding"); }
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    const int n_threads = (E >> 8) * 32;
+    embed_iq3_s_kernel<<<iq_grid_for(n_threads, 256), 256, 0, st>>>(row_d, dst, E, S);
+    NC_IQ_CK(cudaGetLastError());
+}
+
+void iq_gpu_launch_embed_tokens_iq3_s(const uint8_t * table_d, uint64_t rb, const int32_t * d_tokens,
+                                      float * dst, int E, int S, int T, void * stream) {
+    if (E <= 0 || S <= 0 || T <= 0) { return; }
+    if ((E & 255) != 0) { throw nc::error("nc_iq_gpu: E must be a multiple of 256 for IQ3_S embedding"); }
+    cudaStream_t st = reinterpret_cast<cudaStream_t>(stream);
+    const int n_threads = (E >> 8) * 32;
+    embed_tokens_iq3_s_kernel<<<dim3((unsigned) iq_grid_for(n_threads, 256), (unsigned) T, 1u), 256, 0, st>>>(
         table_d, rb, d_tokens, dst, E, S);
     NC_IQ_CK(cudaGetLastError());
 }
