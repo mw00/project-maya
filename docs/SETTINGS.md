@@ -417,6 +417,14 @@ tokens parted after 17 of 48. With the CPU lane off, the decode does not depend 
 prompt read token by token (`MAYA_GLM_NO_PREFILL=1`, far slower prompts) both gave the same logits. So on a rig where
 the experts do not all fit in VRAM, answers with a drafter can differ from answers without one.
 
+## DeepSeek: gfx1201 MXFP4 expert WMMA (build time)
+
+| HIP compiler definition | Default | Effect |
+| --- | --- | --- |
+| `MAYA_DS4_MXFP4_WMMA_FIXED_FRAGMENT` | `0` | `1`: load only the eight elements each lane supplies to MXFP4 expert WMMA on gfx1201. Other targets retain the original path. |
+
+Pass `-DMAYA_DS4_MXFP4_WMMA_FIXED_FRAGMENT=1` in `CMAKE_HIP_FLAGS` and rebuild. This is not a runtime environment variable.
+
 ## DeepSeek: CPU-lane jobs
 
 `MAYA_DS4_LANE_JOBS` (or `DS4_LANE_JOBS`) is off by default. Set it to a positive number to target that many jobs per
