@@ -16865,13 +16865,22 @@ struct Model::Impl {
         const int J0 = ne * GB, J2 = ne * DB;
         // step 0: entry (ord ? ord[j / GB] : j / GB)'s gate / up band j % GB over node X's rows (part X's rows of
         // h in c_xhd); step 1: entry (ord ? ord[j] : j)'s h quantized; step 2: its down band j % DB
+        static const bool act_copy_iq =
+            std::getenv("DS4_ACT_COPY") == nullptr || std::atoi(std::getenv("DS4_ACT_COPY")) != 0;
         auto step0 = [&](int X, int j) {
             const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / GB] : j / GB)];
             const int r0 = X * FFh + (j % GB) * RB, r1 = std::min(X * FFh + FFh, r0 + RB);
             const void* ap[gg::kMxCpuMaxN];
             float* hp[gg::kMxCpuMaxN];
+            constexpr size_t kXAct = 6144;
+            alignas(64) uint8_t xbuf[gg::kMxCpuMaxN * kXAct];
+            const bool cp_x = act_copy_iq && NH > 1 && X != 0 && fm.act_bytes <= kXAct;
             for (int i = 0; i < en.n; ++i) {
                 ap[i] = x_act(en, i);
+                if (cp_x) {
+                    std::memcpy(xbuf + (size_t) i * kXAct, ap[i], fm.act_bytes);
+                    ap[i] = xbuf + (size_t) i * kXAct;
+                }
                 hp[i] = c_xhd.data() + (size_t) (en.slot0 + i) * FF + (size_t) X * FFh;   // (part X's rows of h)
             }
             // (part X's rows, from where they are: a copy's part on node X, or the file's - whole rows, so any
@@ -16890,8 +16899,15 @@ struct Model::Impl {
             const int r0 = X * Eh + (j % DB) * RD, r1 = std::min(X * Eh + Eh, r0 + RD);
             const void* hp[gg::kMxCpuMaxN];
             float* yp[gg::kMxCpuMaxN];
+            constexpr size_t kAct = 3072;
+            alignas(64) uint8_t abuf[gg::kMxCpuMaxN * kAct];
+            const bool cp_h = act_copy_iq && fm.h_bytes <= kAct;
             for (int i = 0; i < en.n; ++i) {
                 hp[i] = aq + (size_t) (kWin + en.slot0 + i) * E * 4;
+                if (cp_h) {
+                    std::memcpy(abuf + (size_t) i * kAct, hp[i], fm.h_bytes);
+                    hp[i] = abuf + (size_t) i * kAct;
+                }
                 yp[i] = c_yd.data() + (size_t) (en.slot0 + i) * E + (size_t) X * Eh;   // (part X's rows of it)
             }
             gg::iq_cpu_down(fm, ent_part(l, en, 2, X), hp, en.n, yp, r0 - X * Eh, r1 - X * Eh);
@@ -17072,13 +17088,24 @@ struct Model::Impl {
         const int J0 = ne * GB, J2 = ne * DB;
         // step 0: entry (ord ? ord[j / GB] : j / GB)'s gate / up band j % GB over node X's rows (part X's rows of
         // h in c_xhd); step 1: entry (ord ? ord[j] : j)'s h quantized; step 2: its down band j % DB
+        static const bool act_copy_both =
+            std::getenv("DS4_ACT_COPY") == nullptr || std::atoi(std::getenv("DS4_ACT_COPY")) != 0;
+        const size_t xa_both = mx_gu ? gg::mx_act_bytes(E) : fm.act_bytes;
+        const size_t ha_both = mx_gu ? fm.h_bytes : gg::mx_act_bytes(FF);
         auto step0 = [&](int X, int j) {
             const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / GB] : j / GB)];
             const int r0 = X * FFh + (j % GB) * RB, r1 = std::min(X * FFh + FFh, r0 + RB);
             const void* ap[gg::kMxCpuMaxN];
             float* hp[gg::kMxCpuMaxN];
+            constexpr size_t kXAct = 6144;
+            alignas(64) uint8_t xbuf[gg::kMxCpuMaxN * kXAct];
+            const bool cp_x = act_copy_both && NH > 1 && X != 0 && xa_both <= kXAct;
             for (int i = 0; i < en.n; ++i) {
                 ap[i] = x_act(en, i);
+                if (cp_x) {
+                    std::memcpy(xbuf + (size_t) i * kXAct, ap[i], xa_both);
+                    ap[i] = xbuf + (size_t) i * kXAct;
+                }
                 hp[i] = c_xhd.data() + (size_t) (en.slot0 + i) * FF + (size_t) X * FFh;   // (part X's rows of h)
             }
             if (!mx_gu) {
@@ -17114,8 +17141,15 @@ struct Model::Impl {
             const int r0 = X * Eh + (j % DB) * RD, r1 = std::min(X * Eh + Eh, r0 + RD);
             const void* hp[gg::kMxCpuMaxN];
             float* yp[gg::kMxCpuMaxN];
+            constexpr size_t kAct = 3072;
+            alignas(64) uint8_t abuf[gg::kMxCpuMaxN * kAct];
+            const bool cp_h = act_copy_both && ha_both <= kAct;
             for (int i = 0; i < en.n; ++i) {
                 hp[i] = h_act(en, i);
+                if (cp_h) {
+                    std::memcpy(abuf + (size_t) i * kAct, hp[i], ha_both);
+                    hp[i] = abuf + (size_t) i * kAct;
+                }
                 yp[i] = c_yd.data() + (size_t) (en.slot0 + i) * E + (size_t) X * Eh;   // (part X's rows of it)
             }
             if (mx_gu) {
