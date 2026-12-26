@@ -1179,7 +1179,7 @@ console.log(JSON.stringify(out));""")
         self.assertEqual([(lv["id"], lv["name"]) for lv in got["levels"]], [("none", "Off"), ("high", "High")])
         self.assertEqual((got["dflt"], got["key"], got["fastest"]), ("high", "sampling_hy4", "none"))
         self.assertEqual(sorted(got["titles"]), ["high", "none"])
-        self.assertEqual(got["titles"]["none"], "No thinking: it answers right away (Hy4's no_think)")
+        self.assertEqual(got["titles"]["none"], "No thinking: it answers right away (Hy4.1-Flash's no_think)")
         self.assertEqual(got["nearest"], ["none", None, None, "high", "high", "high", "high"])   # (None: its default, High)
         self.assertEqual(len(got["pills"]), 2)
         self.assertEqual((got["name"], got["logo"], got["catalogLogo"]),
