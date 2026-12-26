@@ -3613,6 +3613,29 @@ Measured on 3x RTX 3090 (PCIe, P2P), `--tp 3`, Mistral 5 Nano MXFP4, 1M-token co
 `MAYA_NC_KV_STAGE=1` (pieces). At 768K context: 3,246 tok/s at 98K tokens, 2,206 tok/s at 352K tokens. Decode is the
 same (92-94 tok/s at 337K tokens). Greedy (temperature 0) output matched word for word with staging off.
 
+## NemoChonk Nano: dense IQ / K-quant matrices unpacked at load (`MAYA_NC_DENSE_IQ`, CUDA, opt-in)
+
+A GGUF whose dense (non-expert) matrices are IQ / K-quant runs them on the packed dp4a path for every token. That
+makes prompt reading several times slower than with a file that stores them as BF16, the outputs drift from the
+reference (more with longer prompts), and under tensor parallel prompts above ~2K tokens are misread. With this
+setting each such matrix is dequantized once at load and served by the Q8 or BF16 kernels, in layer split and under
+tensor parallel.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `MAYA_NC_DENSE_IQ` | unset (off) | `q8`: turn every dense 2-D IQ / K-quant matrix (width a multiple of 256, at most 2^28 elements) into packed Q8 at load (int8 values, one FP16 scale per 32). `bf16`: into BF16. CUDA only. Q8 costs about `n_in * n_out * 1.06` bytes of VRAM a matrix and BF16 `n_in * n_out * 2`; the planner counts it, and a packed copy that was allocated for that matrix alone is freed. In layer split more experts may go to RAM; under tensor parallel less context fits, which is why `q8` is the form to use there. Opt-in because the outputs change. |
+
+Measured on 2x RTX 3090, Mistral 5 Nano GSQ-RCO IQ3_XXS (dense matrices IQ4_XS / Q4_K / IQ2-3), 24 prompts of
+1.9K-7.3K tokens each hiding one code, temperature 0:
+
+- `--tp 2`, 262K context: off 7 / 24 found, prompt reading 579 tok/s; `q8` 24 / 24, 2,230 tok/s (2.7 GB of copies).
+- `--tp 2` with `bf16` (5.1 GB of copies): 24 / 24 and 3,564 tok/s at 65K context; 262K does not fit on 2x24 GB.
+- `--layer-split 22,18`, 262K context: off 23 / 24 and 495 tok/s; `q8` 24 / 24 and 2,438 tok/s.
+
+Against llama.cpp on the same token ids (mean absolute logprob difference over its top-20 first-token candidates,
+2.6K / 6.9K-token prompts): `q8` under TP 0.25 / 0.21, `bf16` under TP 0.20 / 0.69, off in layer split 3.91 / 9.11,
+off under TP 13.53 / 13.30.
+
 ## NemoChonk Nano: the TP index on GPU 0 only (`MAYA_NC_TP_IDX0`, CUDA, opt-in)
 
 Under tensor parallel (`--tp N`) every GPU keeps a full copy of the sparse indexer's key cache, 2 GiB per GPU at
