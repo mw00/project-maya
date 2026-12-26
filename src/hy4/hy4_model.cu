@@ -18,7 +18,7 @@
 #include "hy4_tp_pstream.hpp"
 #include "hy4_tp_hot.hpp"
 #include "hy4_load_threads.hpp"
-
+#include "hy4_attn_flash_guard.hpp"
 #if defined(MAYA_HY4_RDNA_FUSED)
 #include "maya/prefill/moe_fused_rdna4.hpp"
 #endif
@@ -9713,10 +9713,10 @@ struct Model::Impl {
             };
             // (NVIDIA, the prompt path: the sub-batches [fl_a, fl_b) waiting for one attn_flash launch - attend; a
             //  sub-batch's 64 tokens are 64 blocks, too few for the GPU)
-            const bool fl_on = T > W && !l.wrapped() && flash_on(gp) && !attn_fp8_ok && (H % 32 == 0) &&
-                               ((int) kv_fmt < 2 || flash_4bit_on());
-            const bool fl_dense = T > W && !l.wrapped() && flash_on(gp) && !attn_fp8_ok &&
-                                  ((int) kv_fmt < 2 || (H % 32 == 0 && flash_4bit_on()));
+            const auto fl_flags = attn_prompt_flash_flags(T > W, l.wrapped(), flash_on(gp), attn_fp8_ok, attn_f16_ok,
+                                                          H, (int) kv_fmt, (int) kv_fmt >= 2 && flash_4bit_on(), false);
+            const bool fl_on = fl_flags.fl_on;
+            const bool fl_dense = fl_flags.fl_dense;
             int fl_a = 0, fl_b = 0;
             auto flush_flash = [&] {
                 if (fl_b > fl_a &&
@@ -9980,9 +9980,9 @@ struct Model::Impl {
             if (afork) CK(cudaStreamWaitEvent(s, gp.evj, 0));   // (the cache's rows and the gate: before the attention)
             // (NVIDIA, the prompt path: use large dynamic sub-batch attn_prompt with aligned pad8 + 16F TC for SWA when
             //  H <= 8 (2.5x faster than 1-block/SM attn_flash_mt!), or attn_flash when H >= 16 / HY4_ATTN_FLASH=1)
-            const bool fl_swa = T > W && !l.wrapped() && flash_on(gp) && !attn_fp8_ok &&
-                                ((int) kv_fmt < 2 || (H % 32 == 0 && flash_4bit_on())) &&
-                                (H >= 16 || (std::getenv("HY4_ATTN_FLASH") && std::atoi(std::getenv("HY4_ATTN_FLASH")) > 0));
+            const char* force = T > W && H < 16 ? std::getenv("HY4_ATTN_FLASH") : nullptr;
+            const bool fl_swa = attn_prompt_flash_flags(T > W, l.wrapped(), flash_on(gp), attn_fp8_ok, attn_f16_ok, H,
+                (int) kv_fmt, (int) kv_fmt >= 2 && flash_4bit_on(), force && std::atoi(force) > 0).fl_swa;
             const bool fl = fl_swa && k::attn_flash(gp.qcat, T, H, KL, R, l.kv, l.ring, nullptr, 0, nullptr, gp.pos,
                                                     g.n_swa, scale, l.sinks, gp.o, s, (int) kv_fmt);
             if (fl) part(gp, "attn: one pass (flash)", T);

@@ -152,6 +152,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -DHY4_TP_HOST_ONLY tests/hy4_tp_summer_test.cpp src/hy4/hy4_tp.cpp -o "$RUNNER_TEMP/hy4_tp_summer_test"
           "$RUNNER_TEMP/hy4_tp_summer_test"
+      - name: Hy4 prompt attn_flash vs attn_f16_ok guard (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_attn_flash_guard_test.cpp -o "$RUNNER_TEMP/hy4_attn_flash_guard_test"
+          "$RUNNER_TEMP/hy4_attn_flash_guard_test"
       - name: DS4 prefill reader NUMA core ordering (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Isrc tests/ds4_reader_cpus_test.cpp -o "$RUNNER_TEMP/ds4_reader_cpus_test"
