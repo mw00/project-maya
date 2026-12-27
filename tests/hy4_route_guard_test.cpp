@@ -29,6 +29,9 @@ int main() {
     CHECK(prompt_route_chunk_eligible(256, 4096), "256-token chunk must be accepted");
     CHECK(prompt_route_chunk_eligible(2048, 4096), "2048-token chunk must be accepted");
     CHECK(prompt_route_chunk_eligible(128, 128), "full small configured chunk must be accepted");
+    CHECK(prompt_route_chunk_eligible(255, 255), "TP+CPU-lane Rc=kTpStream-1 (255) chunk must be accepted");
+    CHECK(!prompt_route_chunk_eligible(254, 255), "TP+CPU-lane partial 254-token chunk must be rejected");
+    CHECK(!prompt_route_chunk_eligible(64, 255), "TP+CPU-lane tiny 64-token chunk must be rejected");
     CHECK(!prompt_route_chunk_eligible(0, 4096), "zero chunk must be rejected");
 
     // 2. Extreme long-context (e.g. 512K) or KV-streaming runs must not persist to shared route files.

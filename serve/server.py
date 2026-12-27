@@ -3746,6 +3746,8 @@ class RequestStat:
         self.spec_off = False                           # it asked for no drafting (spec=1)
         self.generated = 0
         self.phase = "reading the prompt"
+        self.tool = None
+        self.tail = ""
         self.prompt_tokens = 0
         self.started = None
         self.max_tokens = None
@@ -4867,7 +4869,7 @@ class Service:
         if nxt is not None:
             self.status.update(phase=nxt.phase, prompt_tokens=nxt.prompt_tokens, generated=nxt.generated,
                                started=nxt.started if nxt.started is not None else self.status.get("started"),
-                               max_tokens=nxt.max_tokens)
+                               tool=nxt.tool, tail=nxt.tail, max_tokens=nxt.max_tokens)
 
     def _prefill_tok_s_mean_locked(self):
         """status_lock held: (aggregate reading rate, any_reading).  Sums active readers' per-request rates and drops
@@ -5546,9 +5548,11 @@ class Service:
 
     def _note(self, n, evs, stat):
         with self.status_lock:
+            is_latest = self.latest_request is None or stat is self.latest_request
             s = self.status
-            s["generated"] = n
             stat.generated = n
+            if is_latest:
+                s["generated"] = n
             now = time.time()
             if stat.first_token is None:
                 stat.first_token = now
@@ -5556,15 +5560,20 @@ class Service:
             stat.note(now, n)                           # this request's window over the last RATE_WINDOW_S
             for ev in evs:
                 if ev.kind == "reasoning":
-                    s["phase"] = stat.phase = "thinking"
+                    stat.phase = "thinking"
                 elif ev.kind == "content":
-                    s["phase"] = stat.phase = "answering"
+                    stat.phase = "answering"
                 elif ev.kind == "tool_start":
-                    s["phase"] = stat.phase = f"writing a tool call: {ev.call.name}"
-                    s["tool"] = ev.call.name
+                    stat.phase = f"writing a tool call: {ev.call.name}"
+                    stat.tool = ev.call.name
                 elif ev.kind == "tool_call":
-                    s["phase"] = stat.phase = "tool call complete"
-                s["tail"] = (s["tail"] + (ev.text or ""))[-600:]
+                    stat.phase = "tool call complete"
+                stat.tail = (stat.tail + (ev.text or ""))[-600:]
+                if is_latest:
+                    s["phase"] = stat.phase
+                    if ev.kind == "tool_start":
+                        s["tool"] = stat.tool
+                    s["tail"] = stat.tail
 
     def _progress(self, last_print, every=1.0, stat=None):
         """A progress line in the server window every `every` seconds while a request runs."""
@@ -6209,8 +6218,8 @@ class Service:
                     continue
                 break
             with self.status_lock:
-                mine = dict(self.status)
                 stat.clear()                            # queued again: not decoding, so no part of the live rate
+                self.current_requests.discard(stat)
                 stat.holding = False
                 self.active -= 1
                 hold[1] = False
@@ -6238,9 +6247,13 @@ class Service:
                 self.touch_telemetry()
                 hold[1] = True
                 stat.holding = True
-                self.status.update({k: mine[k] for k in ("busy", "phase", "prompt_tokens", "started", "tool", "tail",
-                                                         "max_tokens") if k in mine},
-                                   generated=len(produced))
+                stat.generated = len(produced)
+                self.latest_request = stat
+                if stat.first_token is not None:
+                    self.current_requests.add(stat)
+                self.status.update(busy=True, phase=stat.phase, prompt_tokens=stat.prompt_tokens,
+                                   generated=stat.generated, started=stat.started,
+                                   tool=stat.tool, tail=stat.tail, max_tokens=stat.max_tokens)
             if self.stopping or cancel.is_set():
                 break
             if hasattr(self.engine, "alive") and not self.engine.alive():   # it died in the request in between
@@ -6405,6 +6418,8 @@ class Service:
                     stat.started = my_started
                     stat.prompt_tokens = len(ids)
                     stat.max_tokens = max_new
+                    stat.tool = None
+                    stat.tail = ""
                     stat.holding = True
                     self.last_request_at = time.time()
                 before = getattr(self.engine, "last", None)

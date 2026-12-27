@@ -848,7 +848,16 @@ void gemv(const W* w, size_t ld, int k, int n, const float* x, size_t ldx, int n
         // (5 and 6 columns: their own instances - a window of 5 tokens paid for the 8-column one's code; a column's
         //  sums are the same lanes' in the same order whatever the instance.  HY4_GEMV56=0: as before)
         static const bool nc56 = !(std::getenv("HY4_GEMV56") && std::getenv("HY4_GEMV56")[0] == '0');
-#if defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_SYCL)
+        // On Intel SYCL (SIMD32, 128 GRFs), gemv4a_kernel's float4 xs[AH][NC] spills heavily for ncol > 1;
+        // keep gemv4a_kernel<W, 1, 4> for T=1 decode and use spill-free gemv4_kernel for ncol > 1.
+        static const bool ahead = !(std::getenv("HY4_GEMV_AHEAD") && std::getenv("HY4_GEMV_AHEAD")[0] == '0');
+        if (ahead && ncol == 1) {
+            gemv4a_kernel<W, 1, 4><<<g1, b, 0, s>>>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
+            check("gemv4a");
+            return;
+        }
+#elif defined(MAYA_USE_HIP)
         if (hip_ahead >= 1 && nc56) {
             if (ncol == 1) gemv4a_kernel<W, 1, 4><<<g1, b, 0, s>>>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
             else if (ncol == 2) gemv4a_kernel<W, 2, 4><<<g1, b, 0, s>>>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
@@ -2874,6 +2883,40 @@ __global__ void __launch_bounds__(256) attn2_kernel(const float* __restrict__ q,
 // softmax; warp w's output dimensions w * 64 .. + 64; the sink and the division at the end (attn_combine's sums, in
 // one pass: no partial results).  Only past the dense span on the prompt path: every token window - decode, a draft's
 // verify - keeps attn_kernel's own sums.
+#if defined(MAYA_RDNA_WMMA)
+// gfx12 splits each K step between lanes l and l+16. Load just the native half.
+#if defined(__GFX12__)
+constexpr int kFrag = 8;
+#else
+constexpr int kFrag = 16;
+#endif
+using HyFrag = _Float16 __attribute__((ext_vector_type(kFrag)));
+__device__ __forceinline__ int hy_offset() {
+    return (threadIdx.x & 16) ? 16 - kFrag : 0;
+}
+__device__ __forceinline__ HyFrag hy_load(const uint4* p) {
+    HyFrag v;
+    __builtin_memcpy(&v, p + hy_offset() / 8, sizeof(v));
+    return v;
+}
+__device__ __forceinline__ maya::kernels::wmma_f8 hy_mma(HyFrag a, HyFrag b, maya::kernels::wmma_f8 c) {
+#if defined(__GFX12__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#else
+    return maya::kernels::wmma_f16(a, b, c);
+#endif
+}
+#endif
+
+// On gfx12 a wave writes rows i and i+8. Swap adjacent rows in the
+// upper half so both the WMMA stores and linear reads span 32 LDS banks.
+__device__ __forceinline__ int hy_score_row(int h) {
+#if defined(__GFX12__)
+    return h ^ (h >> 3);
+#else
+    return h;
+#endif
+}
 constexpr int kWR = 16, kWDS = 576 + 8;   // (the tile's rows; a row's stride in F16 values: 16-byte reads on other banks)
 // (AMD: registers for 8 waves a SIMD - two blocks of 512 threads a WGP rather than one at the 200 the compiler takes
 //  on its own: the kernel waits on its loads and barriers, so the second block hides them)
@@ -2916,15 +2959,15 @@ __global__ void __launch_bounds__(256 * G) HY4_WMMA_OCC attn_wmma_kernel(const f
     float *m_run = m_run_[g], *den = den_[g], *tsc = tsc_[g];
     const int lane = lt & 31, wp = lt >> 5, m16 = lane & 15, hi = lane >> 4;
     const int nkk = wp < 4 ? 5 : 4;   // (k-steps: the latent's 4, the rotated part's 1 for warps 0 .. 3)
-    wmma_h16 qa[5], qb[5];
+    HyFrag qa[5], qb[5];
     {
         const float* qh = q + ((size_t) t * H + hb + m16) * 576;
 #pragma unroll
         for (int kk = 0; kk < 5; ++kk) {
             const int d0 = kk < 4 ? wp * 64 + kk * 16 : 512 + wp * 16;
 #pragma unroll
-            for (int e = 0; e < 16; ++e) {
-                const float v = kk < nkk ? qh[d0 + e] : 0.0f;
+            for (int e = 0; e < kFrag; ++e) {
+                const float v = kk < nkk ? qh[d0 + hy_offset() + e] : 0.0f;
                 const _Float16 h = (_Float16) v;
                 qa[kk][e] = h;
                 qb[kk][e] = (_Float16) (v - (float) h);
@@ -2994,21 +3037,18 @@ __global__ void __launch_bounds__(256 * G) HY4_WMMA_OCC attn_wmma_kernel(const f
             if (kk >= nkk) break;
             const int d0 = kk < 4 ? wp * 64 + kk * 16 : 512 + wp * 16;
             const uint4* kr = (const uint4*) (tile + m16 * kWDS + d0);
-            const uint4 x0 = kr[0], x1 = kr[1];
-            wmma_h16 kb;
-            __builtin_memcpy(&kb, &x0, 16);
-            __builtin_memcpy(((char*) &kb) + 16, &x1, 16);
-            s = wmma_f16(qa[kk], kb, s);
-            if (split) s = wmma_f16(qb[kk], kb, s);   // (split 0: F16 queries alone, as attn_prompt's GEMMs)
+            const HyFrag kb = hy_load(kr);
+            s = hy_mma(qa[kk], kb, s);
+            if (split) s = hy_mma(qb[kk], kb, s);   // (split 0: F16 queries alone, as attn_prompt's GEMMs)
         }
 #pragma unroll
-        for (int i = 0; i < 8; ++i) sp[wp][wmma_row(i, hi) * kWR + m16] = s[i];
+        for (int i = 0; i < 8; ++i) sp[wp][hy_score_row(wmma_row(i, hi)) * kWR + m16] = s[i];
         lds_sync();
         {   // thread (head lt / 16, row lt % 16): the tile's score, the head's running max and denominator
             const int h = lt >> 4, r = lt & 15;
             float v = 0.0f;
 #pragma unroll
-            for (int w = 0; w < 8; ++w) v += sp[w][lt];
+            for (int w = 0; w < 8; ++w) v += sp[w][hy_score_row(h) * kWR + r];
             v = r < nr ? v * scale : -INFINITY;
             float mx = v;
 #pragma unroll
@@ -3027,10 +3067,10 @@ __global__ void __launch_bounds__(256 * G) HY4_WMMA_OCC attn_wmma_kernel(const f
             }
         }
         lds_sync();
-        wmma_h16 pa, pb;   // A of the weighted sums: head m16's probabilities of the tile's rows
+        HyFrag pa, pb;   // A of the weighted sums: head m16's probabilities of the tile's rows
 #pragma unroll
-        for (int r = 0; r < kWR; ++r) {
-            const float p = pr[m16 * PS + r];
+        for (int r = 0; r < kFrag; ++r) {
+            const float p = pr[m16 * PS + hy_offset() + r];
             const _Float16 h = (_Float16) p;
             pa[r] = h;
             pb[r] = (_Float16) (p - (float) h);
@@ -3040,23 +3080,24 @@ __global__ void __launch_bounds__(256 * G) HY4_WMMA_OCC attn_wmma_kernel(const f
 #pragma unroll
             for (int i = 0; i < 8; ++i) acc[nt][i] *= tsc[wmma_row(i, hi)];
             const _Float16* vc = tile + wp * 64 + nt * 16 + m16;
-            wmma_h16 vb;
+            HyFrag vb;
 #pragma unroll
-            for (int r = 0; r < kWR; ++r) vb[r] = vc[r * kWDS];
-            acc[nt] = wmma_f16(pa, vb, acc[nt]);
-            if (split) acc[nt] = wmma_f16(pb, vb, acc[nt]);
+            for (int r = 0; r < kFrag; ++r) vb[r] = vc[(hy_offset() + r) * kWDS];
+            acc[nt] = hy_mma(pa, vb, acc[nt]);
+            if (split) acc[nt] = hy_mma(pb, vb, acc[nt]);
         }
         lds_sync();
     }
 #pragma unroll
-    for (int nt = 0; nt < 4; ++nt)
+    for (int i = 0; i < 8; ++i) {
+        // Reuse each head's normalization across its four output fragments.
+        const int h = wmma_row(i, hi);
+        const float mr = m_run[h], M = sinks ? fmaxf(mr, sinks[hb + h]) : mr, f = expf(mr - M);
+        const float dn = den[h] * f + (sinks ? expf(sinks[hb + h] - M) : 0.0f);
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int h = wmma_row(i, hi);   // (attn_combine's: the largest of the sink and the scores the base)
-            const float mr = m_run[h], M = sinks ? fmaxf(mr, sinks[hb + h]) : mr, f = expf(mr - M);
-            const float dn = den[h] * f + (sinks ? expf(sinks[hb + h] - M) : 0.0f);
+        for (int nt = 0; nt < 4; ++nt)
             out[((size_t) t * H + hb + h) * 512 + wp * 64 + nt * 16 + m16] = dn > 0.0f ? acc[nt][i] * f / dn : 0.0f;
-        }
+    }
 #else
     (void) q, (void) H, (void) cache_v, (void) ring, (void) keys, (void) ldk, (void) nk, (void) scale, (void) sinks;
     (void) out, (void) rb, (void) pos, (void) window, (void) split;
@@ -6174,15 +6215,15 @@ __global__ void __launch_bounds__(256) ix_score_wmma_kernel(const float* __restr
     const int t = blockIdx.y * 8 + wp, g0 = blockIdx.x * kIxPB, g1 = min(n_pool, g0 + kIxPB);
     const bool live = t < T;
     const int nv = live ? pos[t] / kpool : 0;
-    wmma_h16 qa[8], qb[8];
+    HyFrag qa[8], qb[8];
     float w8[8];
     if (live) {
         const float* qh = q + ((size_t) t * 16 + m16) * 128;
 #pragma unroll
         for (int kk = 0; kk < 8; ++kk)
 #pragma unroll
-            for (int e = 0; e < 16; ++e) {
-                const float v = qh[kk * 16 + e];
+            for (int e = 0; e < kFrag; ++e) {
+                const float v = qh[kk * 16 + hy_offset() + e];
                 const _Float16 h = (_Float16) v;
                 qa[kk][e] = h;
                 qb[kk][e] = (_Float16) (v - (float) h);
@@ -6226,16 +6267,9 @@ __global__ void __launch_bounds__(256) ix_score_wmma_kernel(const float* __restr
 #pragma unroll
                 for (int kk = 0; kk < 8; ++kk) {   // B: pool g's dimensions kk * 16 .. + 15
                     const uint4* kr = (const uint4*) (ks + (sub * 16 + m16) * kIxLD + kk * 16);
-                    const uint4 x0 = kr[0], x1 = kr[1];
-                    const uint32_t u[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
-                    wmma_h16 kb;
-#pragma unroll
-                    for (int e = 0; e < 8; ++e) {
-                        kb[2 * e] = __builtin_bit_cast(_Float16, (unsigned short) (u[e] & 0xffffu));
-                        kb[2 * e + 1] = __builtin_bit_cast(_Float16, (unsigned short) (u[e] >> 16));
-                    }
-                    c = wmma_f16(qa[kk], kb, c);
-                    c = wmma_f16(qb[kk], kb, c);
+                    const HyFrag kb = hy_load(kr);
+                    c = hy_mma(qa[kk], kb, c);
+                    c = hy_mma(qb[kk], kb, c);
                 }
                 float s = 0.0f;
 #pragma unroll
@@ -8998,6 +9032,71 @@ void swiglu_gu16(const uint16_t* gu, int n, int ff, float limit, uint16_t* h, si
     if (n <= 0) return;
     swiglu_gu16_kernel<<<n, 256, 0, s>>>((const __half*) gu, ff, limit, (__half*) h, ldh);
     check("swiglu_gu16");
+}
+namespace {
+__global__ void gather_f16_batch_kernel(const float* __restrict__ x, const uint16_t* __restrict__ xh, size_t ldx,
+                                        const int* __restrict__ idx, FatBatchMeta meta, int n_pad, int k,
+                                        uint16_t* __restrict__ dst) {
+    const int r = (int) blockIdx.x, b = (int) blockIdx.y;
+    uint16_t* d = dst + ((size_t) b * (size_t) n_pad + (size_t) r) * (size_t) k;
+    if (r >= meta.n[b]) {
+        for (int c = (int) threadIdx.x; c < k; c += (int) blockDim.x) d[c] = 0;
+        return;
+    }
+    const int src_row = idx[meta.r0[b] + r];
+    if (xh != nullptr) {
+        const uint16_t* s = xh + (size_t) src_row * ldx;
+        for (int c = (int) threadIdx.x; c < k; c += (int) blockDim.x) d[c] = s[c];
+    } else {
+        const float* s = x + (size_t) src_row * ldx;
+        for (int c = (int) threadIdx.x; c < k; c += (int) blockDim.x) d[c] = __half_as_ushort(__float2half_rn(s[c]));
+    }
+}
+__global__ void swiglu_gu16_batch_kernel(const __half* __restrict__ gu, FatBatchMeta meta, int n_pad, int ff,
+                                         float limit, __half* __restrict__ hd) {
+    const int r = (int) blockIdx.x, b = (int) blockIdx.y;
+    __half* d = hd + ((size_t) b * (size_t) n_pad + (size_t) r) * (size_t) ff;
+    if (r >= meta.n[b]) {
+        for (int c = (int) threadIdx.x; c < ff; c += (int) blockDim.x) d[c] = __float2half_rn(0.0f);
+        return;
+    }
+    const __half* g = gu + ((size_t) b * (size_t) n_pad + (size_t) r) * (size_t) (2 * ff);
+    for (int c = (int) threadIdx.x; c < ff; c += (int) blockDim.x) {
+        float gv = __half2float(g[c]), uv = __half2float(g[ff + c]);
+        if (limit > 0.0f) {
+            gv = fminf(gv, limit);
+            uv = fminf(fmaxf(uv, -limit), limit);
+        }
+        d[c] = __float2half_rn(__fmul_rn(__fdiv_rn(gv, __fadd_rn(1.0f, expf(-gv))), uv));
+    }
+}
+__global__ void scatter_f32_batch_kernel(const float* __restrict__ src, FatBatchMeta meta, int n_pad, int lat,
+                                         float* __restrict__ sy) {
+    const int r = (int) blockIdx.x, b = (int) blockIdx.y;
+    if (r >= meta.n[b]) return;
+    const float* s = src + ((size_t) b * (size_t) n_pad + (size_t) r) * (size_t) lat;
+    float* d = sy + (size_t) (meta.r0[b] + r) * (size_t) lat;
+    for (int c = (int) threadIdx.x; c < lat; c += (int) blockDim.x) d[c] = s[c];
+}
+}  // namespace
+void gather_f16_batch(const float* x, const uint16_t* xh, size_t ldx, const int* idx, FatBatchMeta meta, int count,
+                      int n_pad, int k, uint16_t* dst, cudaStream_t s) {
+    if (count <= 0 || n_pad <= 0) return;
+    gather_f16_batch_kernel<<<dim3((unsigned) n_pad, (unsigned) count), 256, 0, s>>>(x, xh, ldx, idx, meta, n_pad, k,
+                                                                                     dst);
+    check("gather_f16_batch");
+}
+void swiglu_gu16_batch(const uint16_t* gu, FatBatchMeta meta, int count, int n_pad, int ff, float limit, uint16_t* hd,
+                       cudaStream_t s) {
+    if (count <= 0 || n_pad <= 0) return;
+    swiglu_gu16_batch_kernel<<<dim3((unsigned) n_pad, (unsigned) count), 256, 0, s>>>((const __half*) gu, meta, n_pad,
+                                                                                      ff, limit, (__half*) hd);
+    check("swiglu_gu16_batch");
+}
+void scatter_f32_batch(const float* src, FatBatchMeta meta, int count, int n_pad, int lat, float* sy, cudaStream_t s) {
+    if (count <= 0 || n_pad <= 0) return;
+    scatter_f32_batch_kernel<<<dim3((unsigned) n_pad, (unsigned) count), 256, 0, s>>>(src, meta, n_pad, lat, sy);
+    check("scatter_f32_batch");
 }
 __global__ void bf16_f32_vec4_kernel(const uint2* __restrict__ src, float4* __restrict__ dst, size_t n4) {
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (size_t) gridDim.x * blockDim.x)
