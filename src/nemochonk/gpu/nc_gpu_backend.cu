@@ -13,6 +13,7 @@
 #include "nc_model.h"
 #include "nc_quant.h"
 #include "nc_kv_stream_plan.h"
+#include "nc_prefill_stage_guard.h"
 #include "nc_uma_plan.h"
 #include "nc_threads.h"
 #include "nc_startup.h"
@@ -22378,14 +22379,18 @@ struct DevCtx {
     bool             sdma_vram_meta_used = false;
 #endif
     // Multi-bank ring VRAM staging for hybrid GPU+CPU prefill of heavy RAM-resident experts
-    static constexpr int kStageMaxBanks = 8;
-    static constexpr int kStageBatch    = 8;
+    static constexpr int kStageMaxBanks = nc::kPrefillStageMaxBanks;
+    static constexpr int kStageBatch    = nc::kPrefillStageBatch;
     int          stage_banks = 0;
+    uint64_t     stage_up_bank_bytes = 0;
+    uint64_t     stage_dn_bank_bytes = 0;
+    size_t       stage_meta_ints = 0;
     uint8_t *    stage_up_d[kStageMaxBanks] = {};
     uint8_t *    stage_dn_d[kStageMaxBanks] = {};
     int32_t *    stage_meta_d[kStageMaxBanks] = {};
     cudaEvent_t  ev_stage_h2d[kStageMaxBanks] = {};
     cudaEvent_t  ev_stage_done[kStageMaxBanks] = {};
+    nc::PrefillStageRingState stage_ring{};
     bool         stage_ready = false;
     double       pcie_gbps = 0.0;
 };
@@ -28452,6 +28457,10 @@ class cuda_backend final : public backend {
                     }
                     if (ok) {
                         d.stage_banks = nb;
+                        d.stage_up_bank_bytes = bank_up_b;
+                        d.stage_dn_bank_bytes = bank_dn_b;
+                        d.stage_meta_ints = 32u;
+                        d.stage_ring.reset_all();
                         d.stage_ready = true;
                         if (nb > max_dev_banks) { max_dev_banks = nb; }
                     }
@@ -28476,6 +28485,7 @@ class cuda_backend final : public backend {
                     }
                     if (host_ok && cudaHostAlloc(&h_stage_pairs_, max_pairs * sizeof(int32_t), cudaHostAllocPortable) == cudaSuccess) {
                         host_pinned_allocs_.push_back(h_stage_pairs_);
+                        stage_pairs_cap_ = max_pairs;
                         // One-time load-time hardware calibration for T >= 128 hybrid GPU/CPU prefill split:
                         // measures real host-NUMA memcpy + PCIe H2D staging cost per (device, quant pair) and
                         // real CPU batched MoE cost (per-expert + per-pair) on the loaded model's RAM experts,
@@ -34281,6 +34291,7 @@ class cuda_backend final : public backend {
     uint8_t * h_stage_dn_[DevCtx::kStageMaxBanks] = {};
     int32_t * h_stage_meta_[DevCtx::kStageMaxBanks] = {};
     int32_t * h_stage_pairs_ = nullptr;
+    size_t    stage_pairs_cap_ = 0;
     std::vector<int32_t> moe_ram_eids_, moe_stage_rslots_, moe_stage_off_;
     std::vector<uint8_t> moe_is_staged_;
     std::vector<int32_t> moe_ram_cnts_;
@@ -40945,12 +40956,24 @@ class cuda_backend final : public backend {
             constexpr int kNuniqPos = 2 * DevCtx::kStageBatch + 1;
             constexpr size_t kMetaInts = (size_t) (2 * DevCtx::kStageBatch + 2);
             const int n_banks = std::max(2, d.stage_banks);
+            const size_t max_stage_pairs = std::min<size_t>(
+                stage_pairs_cap_, (size_t) batch_max_ * (size_t) std::max<uint32_t>(1u, k_));
             auto stage_enqueue_batch = [&](int b, bool parallel_copy) {
                 const int bc   = std::min(DevCtx::kStageBatch, n_stage_u - b);
                 const int bank = (b / DevCtx::kStageBatch) % n_banks;
+                if (!nc::stage_batch_bounds_ok(bank, n_banks, bc, DevCtx::kStageBatch,
+                                               l.up_stride, l.dn_stride,
+                                               d.stage_up_bank_bytes, d.stage_dn_bank_bytes,
+                                               kMetaInts, d.stage_meta_ints,
+                                               g_tot, s_tot, max_stage_pairs)) {
+                    throw error("cuda backend: prefill staging batch exceeds allocated bank/pair bounds");
+                }
                 const bool wrapped = (b >= n_banks * DevCtx::kStageBatch);
-                if (wrapped) {
-                    // Host only waits for PCIe DMA to finish reading h_stage_up_[bank] (never blocked on GPU WMMA!).
+                const bool need_bank_wait = wrapped || d.stage_ring.needs_wait(bank);
+                if (need_bank_wait) {
+                    // Flush compute stream so any prior WMMA releasing ev_stage_done[bank] is submitted on WDDM,
+                    // then wait only for PCIe DMA to finish reading h_stage_*[bank] before reusing host memory.
+                    (void) cudaStreamQuery(st);
                     NCCK(cudaEventSynchronize(d.ev_stage_h2d[bank]));
                 }
                 auto copy_one = [&](int i) {
@@ -40984,8 +41007,8 @@ class cuda_backend final : public backend {
                 for (int i = 0; i <= bc; ++i) { h_stage_meta_[bank][kOffPos + i] = moe_stage_off_[(size_t) (b + i)] - base_p; }
                 h_stage_meta_[bank][kNuniqPos] = bc;
 
-                if (wrapped) {
-                    // GPU DMA waits in hardware for prior WMMA on d.stage_up_d[bank] (zero host wake-up bubble!).
+                if (need_bank_wait) {
+                    // GPU DMA waits in hardware for prior WMMA on d.stage_*_d[bank] (zero host wake-up bubble).
                     NCCK(cudaStreamWaitEvent(d.copy_h2d_stream, d.ev_stage_done[bank], 0));
                 }
                 NCCK(cudaMemcpyAsync(d.stage_up_d[bank], h_stage_up_[bank], (size_t) bc * (size_t) l.up_stride,
@@ -40995,6 +41018,7 @@ class cuda_backend final : public backend {
                 NCCK(cudaMemcpyAsync(d.stage_meta_d[bank], h_stage_meta_[bank], kMetaInts * sizeof(int32_t),
                                      cudaMemcpyHostToDevice, d.copy_h2d_stream));
                 NCCK(cudaEventRecord(d.ev_stage_h2d[bank], d.copy_h2d_stream));
+                (void) cudaStreamQuery(d.copy_h2d_stream);
 
                 NCCK(cudaStreamWaitEvent(st, d.ev_stage_h2d[bank], 0));
 #if defined(MAYA_USE_HIP)
@@ -41112,12 +41136,19 @@ class cuda_backend final : public backend {
 #endif
                 NCCK(cudaGetLastError());
                 NCCK(cudaEventRecord(d.ev_stage_done[bank], st));
+                (void) cudaStreamQuery(st);
+                d.stage_ring.mark_enqueued(bank);
             };
 
             // Pre-copy Bank 0 in parallel across the CPU pool BEFORE launching CPU MoE so PCIe DMA
             // starts immediately (~0.3 ms) without contending with busy CPU MoE worker threads!
             if (n_stage_u > 0) {
                 stage_enqueue_batch(0, /*parallel_copy=*/true);
+            }
+            // Wait for latent D2H before spawning stage_th so main thread and stage_th never issue
+            // concurrent CUDA/WDDM API calls on the same context and ev_pack failure cannot orphan stage_th.
+            if (split_ids_sync) {
+                NCCK(cudaEventSynchronize(d.ev_pack));
             }
             auto run_stage_feeder = [&](int start_b) {
                 cudaSetDevice(d.runtime);
@@ -41128,14 +41159,17 @@ class cuda_backend final : public backend {
 
             std::thread stage_th;
             std::exception_ptr stage_err;
+            struct StageThreadJoinGuard {
+                std::thread & th;
+                ~StageThreadJoinGuard() {
+                    if (th.joinable()) { th.join(); }
+                }
+            } stage_guard{stage_th};
             if (n_stage_u > DevCtx::kStageBatch && n_cpu_u > 0) {
                 stage_th = std::thread([&]() {
                     try { run_stage_feeder(DevCtx::kStageBatch); }
                     catch (...) { stage_err = std::current_exception(); }
                 });
-            }
-            if (split_ids_sync) {
-                NCCK(cudaEventSynchronize(d.ev_pack));
             }
 #endif
             if (n_cpu_u > 0) {
@@ -41201,7 +41235,7 @@ class cuda_backend final : public backend {
                 NCCK(cudaMemsetAsync(w.routed, 0, (size_t) T * (size_t) L_ * sizeof(float), st));
             }
 #if !defined(MAYA_USE_SYCL)
-            else if (n_stage_u > 0 && d.copy_h2d_stream) {
+            else if ((n_stage_u > 0 || (async_meta_h2d && n_gpu_u > 0)) && d.copy_h2d_stream) {
                 NCCK(cudaEventRecord(d.ev_h2d_done, d.copy_h2d_stream));
                 last_moe_di_ = l.di;
             }
@@ -42617,6 +42651,7 @@ class cuda_backend final : public backend {
         };
         const std::function<int32_t *(int, int)> str_rec_fn = str_rec_at;
 #endif
+        int sp_batch_idx = 0;
         for (int t0 = 0; t0 < T && !(bc_chunk && bc_peer && !stp); ) {
             bool do_sel = false;
             int  tb     = 0;
@@ -42921,6 +42956,12 @@ class cuda_backend final : public backend {
                 }
             }
             t0 += tb;
+            ++sp_batch_idx;
+#if !defined(MAYA_USE_SYCL)
+            if (!use_d_pos0 && nc::should_flush_sparse_prefill_batch(sp_batch_idx, (int) (pos0 + t0), T)) {
+                (void) cudaStreamQuery(st);
+            }
+#endif
         }
 #if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
         if (stp && bc_chunk) { str_flush(); }   // the chain step of the last window
@@ -48638,6 +48679,7 @@ class cuda_backend final : public backend {
             if (d.stream) { NCCK(cudaStreamSynchronize(d.stream)); }
             if (d.copy_h2d_stream) { NCCK(cudaStreamSynchronize(d.copy_h2d_stream)); }
             NCCK(cudaStreamSynchronize(0));
+            d.stage_ring.reset_all();
             const int    nh    = l.ram_n_parts;
             const size_t up_ps = (size_t) l.up_part_stride;
             const size_t dn_ps = (size_t) l.dn_part_stride;
@@ -49033,6 +49075,7 @@ class cuda_backend final : public backend {
                 if (devs_[di].copy_d2h_stream) { NCCK(cudaStreamSynchronize(devs_[di].copy_d2h_stream)); }
                 if (devs_[di].copy_h2d_stream) { NCCK(cudaStreamSynchronize(devs_[di].copy_h2d_stream)); }
                 NCCK(cudaStreamSynchronize(0));
+                devs_[di].stage_ring.reset_all();
             }
             const int max_swaps = (T >= 128) ? std::min<int>(32, std::max<int>(16, T / 24)) : 24;
             for (auto & l : layers_) { promote_layer(l, max_swaps); }
