@@ -2128,6 +2128,27 @@ class HarnessRemindersAcrossTurns(unittest.TestCase):
                     msgs5, _, _ = openai_to_messages(self._openai_req(LG.TOOL_BLOCK, inj), **kwargs)
                     self.assertEqual(len(LG.tool_blocked(msgs5)), 1)
 
+    def test_unclosed_harness_tags_are_stripped_in_linear_time(self):
+        import time
+        strip = LG._strip_harness_notes
+        # an opening tag with no closing tag stays; one with a closing tag removes the whole element, case-insensitively
+        self.assertEqual(strip("<system-reminder> text <system-reminder>"), "<system-reminder> text <system-reminder>")
+        self.assertEqual(strip("a <System-Reminder x> keep? </SYSTEM-REMINDER> b"), "a  b")
+        # the first closing tag after an opening tag ends the element (an inner, nested opening tag and all is removed)
+        self.assertEqual(strip("<system-reminder> <system-reminder> x </system-reminder> y"), " y")
+        # a tag is only removed by its own closing tag
+        self.assertEqual(strip("<system-reminder> <environment_details></environment_details>"), "<system-reminder> ")
+        # characters whose str.lower() changes length (U+0130 İ) must not shift the element's bounds
+        self.assertEqual(strip("İ <system-reminder>keep</system-reminder> tail"), "İ  tail")
+        self.assertEqual(strip("İİ <system-reminder>keep</system-reminder> tail"), "İİ  tail")
+        self.assertEqual(strip("aİb<system-reminder>a</system-reminder>c"), "aİbc")
+        self.assertEqual(strip("<system-reminder>İ</system-reminder> tail"), " tail")
+        # a long text of unclosed tags is not rescanned at every tag (it used to take ~8 s here, quadratic)
+        s = "<system-reminder>" * 8000
+        t = time.monotonic()
+        self.assertEqual(strip(s), s)
+        self.assertLess(time.monotonic() - t, 1.0)
+
     def test_deepseek_latest_reminder_keeps_tail_position_when_noted(self):
         from pathlib import Path
         from serve.frontend import openai_to_messages

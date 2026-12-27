@@ -619,10 +619,9 @@ def _tool_result_tail(m: dict) -> bool:
     return m.get("role") == "tool" or (m.get("role") == "user" and bool(_result_blocks(m)))
 
 
-_HARNESS_XML = re.compile(
-    r"<(system-reminder|environment_details|user-prompt-submit-hook)\b[^>]*>.*?</\1>",
-    re.I | re.S,
-)
+_HARNESS_XML_TAGS = ("system-reminder", "environment_details", "user-prompt-submit-hook")
+_HARNESS_XML_OPEN = re.compile(r"<(?:(system-reminder)|(environment_details)|(user-prompt-submit-hook))\b", re.I)
+_HARNESS_XML_CLOSE = {tag: re.compile(r"</" + tag + r">", re.I) for tag in _HARNESS_XML_TAGS}
 _HARNESS_STEP_TIME = re.compile(
     r"(?m)^Time sampled while preparing turn \d+(?:, step \d+)?:[^\n]*"
     r"(?:\nBrowser time zone for this request:[^\n]*)?"
@@ -642,13 +641,49 @@ _HARNESS_MEMORY = re.compile(
 )
 
 
+def _strip_harness_xml(text: str) -> str:
+    """`text` without the harness XML elements that carry a closing tag (<system-reminder>, <environment_details>,
+    <user-prompt-submit-hook>, case-insensitively).  A linear scan: for each opening tag take the first `>` after it,
+    then the first matching closing tag after that; an opening tag with no matching closing tag is kept as it is.
+    Every search runs on `text` itself (a lowered copy can change length on some Unicode characters, e.g. U+0130,
+    which would shift the indices).  (The regex `<(tag)\\b[^>]*>.*?</tag>` scanned the whole rest of the text for a
+    closing tag at every opening tag - quadratic on a long text of unclosed tags.)"""
+    out, start = [], 0
+    gt_pos, gt_none = -1, False                 # first ">" at or after the last opening tag's name
+    closer: dict[str, tuple[int, int]] = {}     # tag -> the first closing tag at/after the last check; (-1, -1): none
+    for m in _HARNESS_XML_OPEN.finditer(text):
+        if m.start() < start:
+            continue                            # inside an element already left out
+        if not gt_none and gt_pos < m.end():
+            gt_pos = text.find(">", m.end())
+            if gt_pos < 0:
+                gt_none = True
+        if gt_none:
+            continue                            # no opening tag closes: what is left is kept as it is
+        end_open = gt_pos + 1
+        tag = _HARNESS_XML_TAGS[next(i for i, g in enumerate(m.groups()) if g)]
+        c = closer.get(tag)
+        if c is not None and c[0] < 0:
+            continue                            # no closing tag at or after a later opening tag either
+        if c is None or c[0] < end_open:
+            found = _HARNESS_XML_CLOSE[tag].search(text, end_open)  # (end_open grows: the scan advances)
+            c = (found.start(), found.end()) if found else (-1, -1)
+            closer[tag] = c
+        if c[0] < 0:
+            continue                            # no closing tag after this opening one
+        out.append(text[start:m.start()])
+        start = c[1]
+    out.append(text[start:])
+    return "".join(out)
+
+
 def _strip_harness_notes(text: str) -> str:
     """`text` without client-injected harness reminders (<system-reminder>, step clocks, repeat-tool warnings,
     auto-retrieved memory blocks) that accompany turns without the user speaking."""
     if not text:
         return ""
     if "<" in text:
-        text = _HARNESS_XML.sub("", text)
+        text = _strip_harness_xml(text)
     if "Time sampled while preparing turn " in text:
         text = _HARNESS_STEP_TIME.sub("", text)
     if "Repeated tool call detected:" in text:
