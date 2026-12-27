@@ -16,6 +16,7 @@
 #include "hy4_tp_stage_slots.hpp"
 #include "hy4_tp_sffe.hpp"
 #include "hy4_attn_flash_guard.hpp"
+#include "hy4_attn_fp8_guard.hpp"
 #include "hy4_stage_reuse.hpp"
 #include "hy4_tp_pstream.hpp"
 #include "hy4_tp_hot.hpp"
@@ -591,7 +592,7 @@ struct Gpu {
     cublasHandle_t blas = nullptr;
 #if !defined(MAYA_USE_HIP)
     struct LtKey {
-        int m, n, k, ldc, lda, ctype, batch;
+        int m, n, k, ldc, lda, ctype, batch, ldb = 0;
         bool operator<(const LtKey& o) const {
             if (m != o.m) return m < o.m;
             if (n != o.n) return n < o.n;
@@ -599,7 +600,8 @@ struct Gpu {
             if (ldc != o.ldc) return ldc < o.ldc;
             if (lda != o.lda) return lda < o.lda;
             if (ctype != o.ctype) return ctype < o.ctype;
-            return batch < o.batch;
+            if (batch != o.batch) return batch < o.batch;
+            return ldb < o.ldb;
         }
     };
     struct Fp8Entry {
@@ -8771,10 +8773,7 @@ struct Model::Impl {
     // keys span more than dense_max positions (the caller's gathering kernel instead).
     // (an 8-bit cache: the rows [base, hi) of a layer's call dequantized in gp.kbuf so far - each sub-batch adds the
     //  rows it needs beyond them, so a chunk's rows are dequantized once a layer)
-    struct Deq {
-        int64_t base = -1, hi = 0;
-        int vt_stride = 0;
-    };
+    using Deq = hy4::AttnDeqState;
     // (attn_flash on the prompt path: NVIDIA sm_80+ on by default, HY4_ATTN_FLASH=0 off)
     static bool flash_on(const Gpu& gp) {
 #if defined(MAYA_USE_HIP)
@@ -8808,7 +8807,7 @@ struct Model::Impl {
         return on;
     }
     bool attn_prompt(Layer& l, Gpu& gp, int t0, int ts, int64_t p0, bool all, float scale, Deq& dq,
-                     bool qcat_f16 = false, bool o_f16 = false, bool attn_fp8 = false, const uint8_t* q8_base = nullptr,
+                     bool qcat_f16 = false, bool o_f16 = false, bool attn_fp8 = false, uint8_t* q8_scratch = nullptr,
                      int max_rows_hint = 0, int out_T_tot = 0, bool* out_packed = nullptr) {
         const int H = l.H, KR = g.kv_row(), KL = g.kv_lora, maxk = g.ix_top_k + g.ix_kpool;
         const int64_t P0 = p0 + t0, k1 = P0 + ts;
@@ -8818,15 +8817,14 @@ struct Model::Impl {
         if (!l.swa && !all && nkr > dense_max) return false;
         const int window = l.swa ? g.n_swa : all ? (1 << 30) : 0;
 #if !defined(MAYA_USE_HIP)
-        if (attn_fp8 && q8_base && gp.blas_lt && gp.fp8_sa && kv_8bit() && !l.wrapped() && (ts * H) >= 64) {
+        if (attn_fp8 && qcat_f16 && q8_scratch && gp.blas_lt && gp.fp8_sa && kv_8bit() && !l.wrapped() && (ts * H) >= 64) {
             const int nk16 = (nkr + 15) & ~15;
             if ((size_t) nk16 <= deq_rows() && (size_t) ts * (size_t) H * (size_t) nk16 <= gp.sS_n * 2) {
                 uint8_t* K8 = (uint8_t*) gp.kbuf;
                 uint8_t* VT8 = K8 + ((deq_rows() * (size_t) KR + 255ull) & ~255ull);
-                if (dq.base < 0 || k0 < dq.base || k1 - dq.base > (int64_t) dq.vt_stride) {
-                    dq.base = dq.hi = k0;
+                if (dq.needs_reset(k0, k1, /*want_fp8=*/true, (int64_t) deq_rows())) {
                     const int want_v = max_rows_hint > 0 ? max_rows_hint : (int) deq_rows();
-                    dq.vt_stride = std::min((int) (deq_rows() & ~15ull), (std::max(want_v, nk16) + 15) & ~15);
+                    dq.reset_fp8(k0, std::min((int) (deq_rows() & ~15ull), (std::max(want_v, nk16) + 15) & ~15));
                 }
                 if (k1 > dq.hi) {
                     const int dst_off = (int) (dq.hi - dq.base);
@@ -8837,12 +8835,17 @@ struct Model::Impl {
                                        VT8, 2.0f, gp.s);
                     dq.hi = k1;
                 }
+                // Quantize Q per sub-batch (ts * H rows) instead of one chunk-wide amax so outlier tokens in one
+                // sub-batch cannot crush the FP8 dynamic range of the rest of the chunk.
+                const uint16_t* q16_sub = (const uint16_t*) gp.qcat + (size_t) t0 * (size_t) H * (size_t) KR;
+                k::f16_to_fp8_e4m3_tensor(q16_sub, ts * H, KR, q8_scratch, gp.fp8_amax, gp.fp8_sq, gp.s);
                 const int ldS = nk16;
                 const uint8_t* K_sub = K8 + (size_t) (k0 - dq.base) * (size_t) KR;
-                const uint8_t* Q_sub = q8_base + (size_t) t0 * (size_t) H * (size_t) KR;
+                const uint8_t* Q_sub = q8_scratch;
                 if (!gp.fp8_algos) gp.fp8_algos = std::make_shared<std::map<Gpu::LtKey, cublasLtMatmulAlgo_t>>();
                 auto run_lt_f16 = [&](int M, int N, int K_dim, const uint8_t* A, int lda, const uint8_t* B, int ldb,
-                                      uint16_t* C, int ldc, float alpha_v, float* sa_p, float* sb_p) -> bool {
+                                      uint16_t* C, int ldc, float alpha_v, float* sa_p, float* sb_p,
+                                      int op_tag) -> bool {
                     cublasLtMatmulDesc_t desc = nullptr;
                     cublasLtMatrixLayout_t la = nullptr, lb = nullptr, lc = nullptr;
                     cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
@@ -8854,40 +8857,27 @@ struct Model::Impl {
                     cublasLtMatrixLayoutCreate(&la, CUDA_R_8F_E4M3, K_dim, M, lda);
                     cublasLtMatrixLayoutCreate(&lb, CUDA_R_8F_E4M3, K_dim, N, ldb);
                     cublasLtMatrixLayoutCreate(&lc, CUDA_R_16F, M, N, ldc);
-                    // Bucketed algo cache for variable-length attention shapes (avoids 2-7 ms CPU GetHeuristic stalls
-                    // on every new nk16 in Chunk 2+!), with exact-key fallback if a bucketed algo rejects a shape.
-                    const int mb = (M >= 2048) ? 2048 : ((M >= 512) ? 512 : M);
-                    const int kb = (K_dim >= 2048) ? 2048 : ((K_dim >= 512) ? 512 : K_dim);
-                    const Gpu::LtKey bkey{mb, N, kb, 0, 0, 3, 1};
                     const float beta0 = 0.0f;
-                    bool ok_lt = false;
-                    auto bit = gp.fp8_algos->find(bkey);
-                    if (bit != gp.fp8_algos->end()) {
-                        ok_lt = cublasLtMatmul(gp.blas_lt, desc, &alpha_v, A, la, B, lb, &beta0, C, lc, C, lc,
-                                               &bit->second, gp.lt_ws, gp.lt_ws_b, gp.s) == CUBLAS_STATUS_SUCCESS;
-                    }
-                    if (!ok_lt) {
-                        const Gpu::LtKey key{M, N, K_dim, ldc, lda, 1, 1};
-                        auto it = gp.fp8_algos->find(key);
-                        if (it == gp.fp8_algos->end()) {
-                            cublasLtMatmulPreference_t pref = nullptr;
-                            cublasLtMatmulPreferenceCreate(&pref);
-                            cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                                                                 &gp.lt_ws_b, sizeof(gp.lt_ws_b));
-                            cublasLtMatmulHeuristicResult_t hr{};
-                            int nret = 0;
-                            if (cublasLtMatmulAlgoGetHeuristic(gp.blas_lt, desc, la, lb, lc, lc, pref, 1, &hr, &nret) ==
-                                    CUBLAS_STATUS_SUCCESS &&
-                                nret > 0) {
-                                it = gp.fp8_algos->emplace(key, hr.algo).first;
-                                if (bit == gp.fp8_algos->end()) gp.fp8_algos->emplace(bkey, hr.algo);
-                            }
-                            cublasLtMatmulPreferenceDestroy(pref);
+                    const Gpu::LtKey key{M, N, K_dim, ldc, lda, op_tag, 1, ldb};
+                    auto it = gp.fp8_algos->find(key);
+                    if (it == gp.fp8_algos->end()) {
+                        cublasLtMatmulPreference_t pref = nullptr;
+                        cublasLtMatmulPreferenceCreate(&pref);
+                        cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                             &gp.lt_ws_b, sizeof(gp.lt_ws_b));
+                        cublasLtMatmulHeuristicResult_t hr{};
+                        int nret = 0;
+                        if (cublasLtMatmulAlgoGetHeuristic(gp.blas_lt, desc, la, lb, lc, lc, pref, 1, &hr, &nret) ==
+                                CUBLAS_STATUS_SUCCESS &&
+                            nret > 0) {
+                            it = gp.fp8_algos->emplace(key, hr.algo).first;
                         }
-                        ok_lt = it != gp.fp8_algos->end() &&
-                                cublasLtMatmul(gp.blas_lt, desc, &alpha_v, A, la, B, lb, &beta0, C, lc, C, lc,
-                                               &it->second, gp.lt_ws, gp.lt_ws_b, gp.s) == CUBLAS_STATUS_SUCCESS;
+                        cublasLtMatmulPreferenceDestroy(pref);
                     }
+                    const bool ok_lt =
+                        it != gp.fp8_algos->end() &&
+                        cublasLtMatmul(gp.blas_lt, desc, &alpha_v, A, la, B, lb, &beta0, C, lc, C, lc, &it->second,
+                                       gp.lt_ws, gp.lt_ws_b, gp.s) == CUBLAS_STATUS_SUCCESS;
                     cublasLtMatrixLayoutDestroy(la);
                     cublasLtMatrixLayoutDestroy(lb);
                     cublasLtMatrixLayoutDestroy(lc);
@@ -8895,7 +8885,7 @@ struct Model::Impl {
                     return ok_lt;
                 };
                 if (run_lt_f16(nk16, ts * H, KR, K_sub, KR, Q_sub, KR, (uint16_t*) gp.sS, ldS, scale, gp.fp8_sk,
-                               gp.fp8_sq)) {
+                               gp.fp8_sq, hy4::kAttnFp8LtTagQK)) {
                     const size_t ldm = ((size_t) ts * (size_t) nk16 <= (size_t) kSub * (size_t) dense_max)
                                            ? (size_t) nk16
                                            : (size_t) dense_max;
@@ -8907,7 +8897,7 @@ struct Model::Impl {
                     uint16_t* od16 = (uint16_t*) gp.o + (size_t) t0 * (size_t) H * (size_t) KL;
                     const uint8_t* VT_sub = VT8 + (size_t) (k0 - dq.base);
                     if (run_lt_f16(KL, ts * H, nk16, VT_sub, dq.vt_stride, (const uint8_t*) gp.sP, ldS, od16, KL, 1.0f,
-                                   gp.fp8_svp, gp.fp8_one))
+                                   gp.fp8_svp, gp.fp8_one, hy4::kAttnFp8LtTagPV))
                         return true;
                 }
             }
@@ -8918,7 +8908,7 @@ struct Model::Impl {
         //  once a layer's call - as the 8-bit and 4-bit rows are dequantized)
         const bool st = l.wrapped();
         if (kv_fmt != kv::KvFmt::F16 || st) {
-            if (dq.base < 0 || k0 < dq.base || k1 - dq.base > (int64_t) deq_rows()) dq.base = dq.hi = k0;
+            if (dq.needs_reset(k0, k1, /*want_fp8=*/false, (int64_t) deq_rows())) dq.reset_f16(k0);
             if (k1 > dq.hi) {
                 if (st) spill_need(l, gp, nullptr, 0, nullptr, 0, nullptr, 1, 0, (int) dq.hi, (int) (k1 - dq.hi));
                 if (kv_fmt != kv::KvFmt::F16)
@@ -9465,8 +9455,7 @@ struct Model::Impl {
         const bool attn_fp8_env =
 #if !defined(MAYA_USE_HIP)
             kv_8bit() && !l.wrapped() && gp.cc >= 89 && gp.blas_lt != nullptr && gp.fp8_sa != nullptr &&
-            (KR & 15) == 0 && (KL & 15) == 0 &&
-            !(std::getenv("HY4_ATTN_FP8") && std::atoi(std::getenv("HY4_ATTN_FP8")) == 0);
+            (KR & 15) == 0 && (KL & 15) == 0 && hy4::attn_fp8_enabled(std::getenv("HY4_ATTN_FP8"));
 #else
             false;
 #endif
@@ -9493,13 +9482,11 @@ struct Model::Impl {
 #endif
         const bool attn_fp8_ok =
 #if !defined(MAYA_USE_HIP)
-            attn_f16_ok && kv_8bit() && !l.wrapped() && gp.cc >= 89 && gp.blas_lt != nullptr && gp.fp8_sa != nullptr &&
-            (KR & 15) == 0 && (KL & 15) == 0 &&
-            !(std::getenv("HY4_ATTN_FP8") && std::atoi(std::getenv("HY4_ATTN_FP8")) == 0);
+            attn_f16_ok && attn_fp8_env;
 #else
             false;
 #endif
-        const uint8_t* q8_base = nullptr;
+        uint8_t* q8_base = nullptr;
         const int max_kv_hint =
             l.swa ? (int) std::min<int64_t>((int64_t) deq_rows(), (int64_t) T + (int64_t) g.n_swa + 32)
                   : (int) std::min<int64_t>((int64_t) deq_rows(), p0 + (int64_t) T + 32);
@@ -9523,9 +9510,7 @@ struct Model::Impl {
 #if !defined(MAYA_USE_HIP)
             if (attn_fp8_ok) {
                 const size_t q8_off = (((size_t) T * (size_t) H * (size_t) KR * 2) + 255ull) & ~255ull;
-                uint8_t* q8_dst = (uint8_t*) gp.qcat + q8_off;
-                k::f16_to_fp8_e4m3_tensor((const uint16_t*) gp.qcat, T * H, KR, q8_dst, gp.fp8_amax, gp.fp8_sq, s);
-                q8_base = q8_dst;
+                q8_base = (uint8_t*) gp.qcat + q8_off;
             }
 #endif
         } else {
