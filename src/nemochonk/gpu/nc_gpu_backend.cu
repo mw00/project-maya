@@ -29369,12 +29369,24 @@ class cuda_backend final : public backend {
     struct SsdAheadGuess {
         uint32_t  layer = UINT32_MAX;   // the block the ids in ids_h are a guess for (UINT32_MAX: none)
         int       T = 0;
+        int       k = 0;                // ids a row (k_, plus MAYA_NC_SSD_AHEAD_WIDE)
         size_t    cap = 0;              // ids the buffers hold
         int32_t * ids_d = nullptr;
         float *   wts_d = nullptr;
         int32_t * ids_h = nullptr;      // pinned; read only after a sync that follows its copy
     };
     SsdAheadGuess ssd_ahead_guess_;
+    // MAYA_NC_SSD_AHEAD_WIDE=N (opt-in, 0..32, with MAYA_NC_SSD_AHEAD=1): the guess takes each row's k + N best experts
+    // of the next block, not its k - a wider net for the picks the residual stream moves between blocks, read with the
+    // NVMe bandwidth a decode round leaves idle.  Posted rank by rank (every row's best first), so a post that the next
+    // block's own reads overtake has advised the likeliest ones.  Unset or 0: the k picks, as before
+    int ssd_ahead_k() const {
+        static const int wide = [] {
+            const char * v = std::getenv("MAYA_NC_SSD_AHEAD_WIDE");
+            return v == nullptr ? 0 : std::max(0, std::min(32, std::atoi(v)));
+        }();
+        return std::min<int>((int) k_ + wide, (int) n_exp_);
+    }
     std::vector<uint8_t> ssd_ahead_mark_;   // (layer, expert) advised and not yet read
     uint64_t ssd_ahead_posted_ = 0, ssd_ahead_used_ = 0, ssd_ahead_unused_ = 0;
     // MAYA_NC_SSD_PREFETCH=1|2 (opt-in, with MAYA_NC_TP_MIXED=1): in a prompt batch (T >= 9, the split NVMe path), once
@@ -36675,11 +36687,12 @@ class cuda_backend final : public backend {
             nx.ffn_gate_inp.n_out != (int64_t) n_exp_) {
             return;
         }
-        const size_t n_sel = (size_t) T * (size_t) k_;
+        const int    kg    = ssd_ahead_k();
+        const size_t n_sel = (size_t) T * (size_t) kg;
         SsdAheadGuess & g = ssd_ahead_guess_;
         if (g.cap < n_sel) {
             if (g.cap != 0) { return; }   // (sized once, for the largest batch)
-            const size_t cap = (size_t) std::max<int>(batch_max_, T) * (size_t) std::max<uint32_t>(1, k_);
+            const size_t cap = (size_t) std::max<int>(batch_max_, T) * (size_t) std::max<int>(1, kg);
             NCCK(cudaMalloc(reinterpret_cast<void **>(&g.ids_d), cap * sizeof(int32_t)));
             NCCK(cudaMalloc(reinterpret_cast<void **>(&g.wts_d), cap * sizeof(float)));
             NCCK(cudaHostAlloc(reinterpret_cast<void **>(&g.ids_h), cap * sizeof(int32_t), cudaHostAllocPortable));
@@ -36689,11 +36702,11 @@ class cuda_backend final : public backend {
         launch_gemm(w, nx.ffn_gate_inp, w.shortcut, (int) E_, w.router_logits, (int) n_exp_, T,
                     has_prepped_bf16(w, w.shortcut, T, (int) E_), st);
         if (n_exp_ <= 512) {
-            router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, nx.router_bias_d, (int) n_exp_, (int) k_,
+            router_topk_256_kernel<<<T, 256, 0, st>>>(w.router_logits, nx.router_bias_d, (int) n_exp_, kg,
                                                       m_.hp.router_bias_space == "logit" ? 1 : 0,
                                                       m_.hp.expert_weights_scale, g.ids_d, g.wts_d);
         } else {
-            router_topk_kernel<32><<<T, 32, 0, st>>>(w.router_logits, nx.router_bias_d, (int) n_exp_, (int) k_,
+            router_topk_kernel<32><<<T, 32, 0, st>>>(w.router_logits, nx.router_bias_d, (int) n_exp_, kg,
                                                      m_.hp.router_bias_space == "logit" ? 1 : 0,
                                                      m_.hp.expert_weights_scale, g.ids_d, g.wts_d);
         }
@@ -36701,6 +36714,7 @@ class cuda_backend final : public backend {
         NCCK(cudaMemcpyAsync(g.ids_h, g.ids_d, n_sel * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
         g.layer = nx.layer_idx;
         g.T = T;
+        g.k = kg;
     }
 
     // MAYA_NC_SSD_AHEAD: after block cur's NVMe reads (all of them done - the ring is not touched here), the next
@@ -36758,8 +36772,11 @@ class cuda_backend final : public backend {
             }
         };
         if (guess) {
-            const size_t n_sel = (size_t) T * (size_t) k_;
-            for (size_t i = 0; i < n_sel; ++i) { add(ssd_ahead_guess_.ids_h[i]); }
+            // rank by rank: every row's best pick, then every row's second, ... (MAYA_NC_SSD_AHEAD_WIDE's extras last)
+            const int kg = ssd_ahead_guess_.k;
+            for (int j = 0; j < kg; ++j) {
+                for (int r = 0; r < T; ++r) { add(ssd_ahead_guess_.ids_h[(size_t) r * (size_t) kg + (size_t) j]); }
+            }
         } else {
             for (uint32_t e = 0; e < n_exp_; ++e) { add((int32_t) e); }
         }
@@ -36821,8 +36838,11 @@ class cuda_backend final : public backend {
             want.push_back(eid);
         };
         if (guess) {
-            const size_t n_sel = (size_t) T * (size_t) k_;
-            for (size_t i = 0; i < n_sel; ++i) { add(ssd_ahead_guess_.ids_h[i]); }
+            // rank by rank: every row's best pick, then every row's second, ... (MAYA_NC_SSD_AHEAD_WIDE's extras last)
+            const int kg = ssd_ahead_guess_.k;
+            for (int j = 0; j < kg; ++j) {
+                for (int r = 0; r < T; ++r) { add(ssd_ahead_guess_.ids_h[(size_t) r * (size_t) kg + (size_t) j]); }
+            }
         } else {
             for (uint32_t e = 0; e < n_exp_; ++e) { add((int32_t) e); }
         }
