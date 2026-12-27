@@ -9060,7 +9060,19 @@ struct Model::Impl {
                 if (ok && use_ht) *out_packed = true;
             }
         }
-        if (!ok)
+        // (the chunk's o is head-major: a sub-batch the kernel above does not take - under 128 rows, keys not padded to 64 -
+        //  goes there through wband.  Every sub-batch in one layout: v_b reads them all as one)
+        const bool pack_o = !ok && !gp.blas && o_f16 && out_T_tot > 0 && out_packed != nullptr;
+        if (pack_o) {
+            const int ldo_ht = (KL >= 512 && (KL & 511) == 0) ? (KL + 64) : KL;
+            ok = (size_t) ts * (size_t) H * (size_t) KL <= gp.wband_n &&
+                 k::rdna_gemm_f16_nn_out16(K, KR, KL, nk8, gp.sP, ldS, ts * H, gp.wband, KL, one, zero, gp.s);
+            if (ok) {
+                k::pack_heads_f16(gp.wband, true, (size_t) H * KL, (size_t) KL, ts, H, KL, (uint16_t*) gp.o, ldo_ht, gp.s,
+                                  out_T_tot, t0);
+                *out_packed = true;
+            }
+        } else if (!ok)
             ok = !gp.blas
                      ? (o_f16 ? k::rdna_gemm_f16_nn_out16(K, KR, KL, nk8, gp.sP, ldS, ts * H,
                                                           (uint16_t*) gp.o + (size_t) t0 * H * KL, KL, one, zero, gp.s)
@@ -10088,6 +10100,10 @@ struct Model::Impl {
                                   ? (vb_w + 64)
                                   : vb_w;
             const bool o_packed = want_o_packed && o_total_cnt > 0 && o_packed_cnt == o_total_cnt;
+            if (o_packed_cnt > 0 && !o_packed) {
+                err = "layer " + std::to_string(l.il) + ": the prompt attention's sub-batches left two layouts";
+                return false;
+            }
             const size_t ldo_ht = (o_packed && KL >= 512 && (KL & 511) == 0) ? (size_t) (KL + 64) : (size_t) KL;
             const int wo_k = l.wo.k;
             const int ldo16 = (hip_wo_f16 && wo_k >= 512 && (wo_k & 511) == 0 &&
