@@ -249,8 +249,15 @@ def build(gguf: pathlib.Path, out_dir: pathlib.Path, n_layers: int | None, skip_
                 if t.type_name not in MAPPINGS:
                     print("  %s: NO MAPPING for %s - refusing to build" % (t.name, t.type_name))
                     return 1
-                raw = head[data_off + t.offset: data_off + t.offset + (t.expected_bytes() or 0)]
-                if len(raw) != (t.expected_bytes() or 0):
+                nb = t.expected_bytes()
+                if nb is None:   # (the element count is not a whole number of blocks: the header's
+                    # geometry does not hold together - `or 0` would build the tensor from no bytes
+                    # while the manifest records its declared shape)
+                    print("  %s: %s's geometry is not a whole number of blocks - refusing to build" %
+                          (t.name, t.type_name))
+                    return 1
+                raw = head[data_off + t.offset: data_off + t.offset + nb]
+                if len(raw) != nb:
                     print("  %s: SHORT READ - refusing to build" % t.name)
                     return 1
                 blob, ent = tensor_entry(t.name, t, t.type_name, raw, seg_base)
@@ -360,7 +367,12 @@ def verify(gguf: pathlib.Path, out_dir: pathlib.Path, limit: int | None, expert_
         if ent["file"] not in files:
             files[ent["file"]] = open_shard(out_dir / ent["file"])[0]
         t = by_name[name]
-        raw = head[data_off + t.offset: data_off + t.offset + (t.expected_bytes() or 0)]
+        nb = t.expected_bytes()
+        if nb is None:   # (a built pack's tensors always have whole-block geometry; the source moved)
+            print("  %s: %s's geometry is not a whole number of blocks - refusing to verify" %
+                  (t.name, t.type_name))
+            return 1
+        raw = head[data_off + t.offset: data_off + t.offset + nb]
         ref = reference_values(t.type_name, raw)
         got = decode_entry(files[ent["file"]], ent)
         n_t += 1

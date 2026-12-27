@@ -623,9 +623,16 @@ def data_section_offset(f, filelen: int) -> int:
     """Byte offset of the tensor data, from the tensor table alone.
 
     `filelen - max(offset + expected_bytes)` needs no header parsing and no dependency on ref/load.py's
-    private accessors.
+    private accessors.  A tensor whose geometry is not a whole number of blocks has no byte count; one
+    sitting at or past the computed end makes the span - and so the section - not derivable: refuse
+    rather than place the section past where a tensor starts.
     """
-    return filelen - max(x.offset + (x.expected_bytes() or 0) for x in f.tensors)
+    end = max((x.offset + x.expected_bytes() for x in f.tensors if x.expected_bytes() is not None),
+              default=0)
+    if any(x.expected_bytes() is None and x.offset >= end for x in f.tensors):
+        raise SystemExit("%s: a tensor's geometry is not a whole number of blocks - the data section "
+                         "cannot be placed from the tensor table" % f.path.name)
+    return filelen - end
 
 
 def run_full(args) -> int:
