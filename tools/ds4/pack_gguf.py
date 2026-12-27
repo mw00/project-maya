@@ -63,6 +63,10 @@ def file_size(path: pathlib.Path) -> int:
 ENGRAM_SETS = ("Engram",)
 
 
+class GgufHeaderCut(SystemExit):
+    """A GGUF whose bytes stop before its header ends (a download still running, a cut header prefix)."""
+
+
 class Gguf:
     """One GGUF shard's metadata and tensor infos (offsets absolute in the file)."""
 
@@ -73,17 +77,19 @@ class Gguf:
             magic = f.read(4)
             if magic != b"GGUF":
                 raise SystemExit("%s: not a GGUF file" % path)
-            self.version, nt, nkv = struct.unpack("<IQQ", f.read(20))
+            self.version, nt, nkv = struct.unpack("<IQQ", self._take(20, "the header"))
             self.kv = {}
             for _ in range(nkv):
                 k = self._str()
-                self.kv[k] = self._val(struct.unpack("<I", f.read(4))[0])
+                self.kv[k] = self._val(struct.unpack("<I", self._take(4, "a metadata type"))[0])
             self.tensors = []
             for _ in range(nt):
                 name = self._str()
-                nd = struct.unpack("<I", f.read(4))[0]
-                dims = list(struct.unpack("<%dQ" % nd, f.read(8 * nd)))
-                typ, off = struct.unpack("<IQ", f.read(12))
+                nd = struct.unpack("<I", self._take(4, "%s's dimension count" % name))[0]
+                if nd > 8:
+                    raise SystemExit("%s: %s claims %d dimensions - not a GGUF file" % (self.path.name, name, nd))
+                dims = list(struct.unpack("<%dQ" % nd, self._take(8 * nd, "%s's shape" % name)))
+                typ, off = struct.unpack("<IQ", self._take(12, "%s's tensor info" % name))
                 self.tensors.append((name, typ, dims, off))
             align = int(self.kv.get("general.alignment", 32))
             pos = f.tell()
@@ -109,22 +115,44 @@ class Gguf:
                 raise SystemExit("%s: %s is in upstream llama.cpp's F8_E4M3 (ggml type 43, one byte a value without "
                                  "block scales) - the pack reads type 43 as unsloth's MXFP8 only" % (self.path.name, name))
 
+    def _take(self, n: int, what: str) -> bytes:
+        b = self.f.read(n)
+        if len(b) < n:
+            raise GgufHeaderCut("%s: the header ends inside %s" % (self.path.name, what))
+        return b
+
     def _str(self):
-        n = struct.unpack("<Q", self.f.read(8))[0]
-        return self.f.read(n).decode("utf-8", "replace")
+        cnt = self.f.read(8)
+        if len(cnt) < 8:
+            raise GgufHeaderCut("%s: the header ends inside a length" % self.path.name)
+        n = struct.unpack("<Q", cnt)[0]
+        if n > (1 << 31):
+            raise SystemExit("%s: a string claims %d bytes - not a GGUF file" % (self.path.name, n))
+        b = self.f.read(n)
+        if len(b) < n:
+            raise GgufHeaderCut("%s: the header ends inside a %d-byte string" % (self.path.name, n))
+        return b.decode("utf-8", "replace")
 
     def _val(self, t):
         fmt = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
         if t in fmt:
             n = struct.calcsize(fmt[t])
-            return struct.unpack("<" + fmt[t], self.f.read(n))[0]
+            return struct.unpack("<" + fmt[t], self._take(n, "a metadata value"))[0]
         if t == 8:
             return self._str()
         if t == 9:
-            at, n = struct.unpack("<IQ", self.f.read(12))
+            cnt = self.f.read(12)
+            if len(cnt) < 12:
+                raise GgufHeaderCut("%s: the header ends inside an array's count" % self.path.name)
+            at, n = struct.unpack("<IQ", cnt)
+            if n > (1 << 31):
+                raise SystemExit("%s: an array claims %d elements - not a GGUF file" % (self.path.name, n))
             if at in fmt:
                 n_b = struct.calcsize(fmt[at])
-                return list(struct.unpack("<%d%s" % (n, fmt[at]), self.f.read(n * n_b)))
+                raw = self.f.read(n * n_b)
+                if len(raw) < n * n_b:
+                    raise GgufHeaderCut("%s: the header ends inside an array of %d elements" % (self.path.name, n))
+                return list(struct.unpack("<%d%s" % (n, fmt[at]), raw))
             return [self._val(at) for _ in range(n)]
         raise SystemExit("%s: metadata type %d" % (self.path, t))
 
@@ -606,7 +634,7 @@ def main() -> int:
                          "%s: not there" % next(p for p in shards if not p.is_file()))
     try:
         gs = [Gguf(p) for p in shards]
-    except struct.error as e:   # (a header prefix shorter than the header itself)
+    except (struct.error, GgufHeaderCut) as e:   # (a header prefix shorter than the header itself)
         raise SystemExit("a GGUF's header ends past the bytes there (%s): a header prefix must hold the whole header"
                          % e)
     # (a folder of shards beside a separate Engram GGUF: its tables, read below, not a shard)
@@ -655,7 +683,11 @@ def main() -> int:
         eg_dir, egs = None, []
         st_dir, st_eg = engram_safetensors_set(a.engram, list(layers), kv, arch, have_dims)
     elif lacking and not a.engram and (side or (own and (model / own).is_file())):
-        eg_dir, egs = model, side or [Gguf(model / own)]
+        try:
+            eg_dir, egs = model, side or [Gguf(model / own)]
+        except (struct.error, GgufHeaderCut) as e:   # (the quant's own engram GGUF: as a shard's cut header above)
+            raise SystemExit("the engram GGUF %s names (%s) ends past its bytes (%s): a header prefix "
+                             "must hold the whole header" % (model, own, e))
     else:
         eg_dir, egs = engram_set(model, a.engram) if lacking or a.engram else (None, [])
     eg_from = {}
@@ -815,7 +847,10 @@ def main() -> int:
     if a.drafter and not drafter.is_file():
         raise SystemExit("%s: no drafter there" % drafter)
     drafter_in = drafter.is_file() and drafter.with_suffix(".bin").is_file()
-    vocab = next(t[5][0] for t in tensors if t[0] == "embed.weight")
+    vocab = next((t[5][0] for t in tensors if t[0] == "embed.weight"), None)
+    if vocab is None:
+        raise SystemExit("%s: no embed.weight tensor among the shards - the vocabulary is not there "
+                         "(name the model's own shards with --shards)" % model)
     geo = geometry(kv, vocab)
     dinfo = json.loads(drafter.read_text()) if drafter_in else {}
     if drafter_in:   # (its geometry: the GGUF's, else filled in - a drafter without it never drafts: left out, said so)
