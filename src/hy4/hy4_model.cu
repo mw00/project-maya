@@ -34,6 +34,7 @@
 #include "hy4_pstream.hpp"
 #include "hy4_ring.hpp"
 #include "hy4_route_guard.hpp"
+#include "hy4_slot_dfly2.hpp"
 #include "hy4_snap.hpp"
 #include "hy4_spill.hpp"
 #include "../ds4/ds4_iq.cuh"
@@ -74,7 +75,6 @@
 #include <mutex>
 #include <thread>
 #include <type_traits>
-
 namespace hy4 {
 
 namespace iq = maya::ds4::gguf::iq;
@@ -20362,12 +20362,11 @@ void Model::seq_bind(int s) {
 int64_t Model::restore(const int* ids, int64_t upto, std::string& err) { return m->snap_restore(ids, upto, err); }
 
 // ---- conversations kept aside (hy4_main.cpp's MAYA_HY4_SLOT_*; DeepSeek's slot_save / slot_load, #356).  A slot, by
-// position (u64 little endian but the tokens, int32): "HY4SLOT1", the identity's length and bytes, n, keep, the MTP
-// cache's valid rows, the n tokens; then each layer of the trunk in order and the MTP block, a block each - its byte
-// count, then (an indexed layer) its latent rows of positions [0, n), its pooled keys of the n / kpool complete groups,
-// its value | gate rows of positions [n - keep, n), or (a sliding-window layer) its latent rows of [n - keep, n); the
-// final-state ring's rows of [n - keep, n) (a block too); "HY4SLOT1" again.  Under tensor parallel member 0's copy is
-// saved (the members' are the same: the same sums feed every one) and a load writes every member's.
+// position (u64 little endian; tokens int32): "HY4SLOT1", identity length and bytes, n, keep, MTP valid rows, n tokens;
+// then each trunk layer in order and the MTP block, a block each - byte count, then (indexed) latent rows [0, n),
+// pooled keys of n / kpool complete groups, value | gate rows [n - keep, n), or (sliding-window) latent rows
+// [n - keep, n); the final-state ring's rows of [n - keep, n) (a block too); "HY4SLOT1" again.  Under tensor parallel
+// member 0's copy is saved (the members' are the same) and a load writes every member's.
 namespace {
 constexpr uint64_t kHy4SlotMagic = 0x31544f4c53345948ull;   // "HY4SLOT1"
 }
@@ -20627,10 +20626,8 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
     };
     const int64_t N = (int64_t) n;
     const size_t kvb = I.kv_rb(), pb = I.pool_b(), D = (size_t) I.g.ix_dim, kp = (size_t) I.g.ix_kpool;
-    // KV streaming: an indexed layer's rows of every position into pinned memory (once: its tensor-parallel members
-    // share them), the newest res into the VRAM ring with their tags (every other slot's tag -1: read from the host).
-    // KV spill: the newest tier's rows (hres) in their slots, htag and hidx naming them, the older ones onto the drive
-    // (the region's mark there: sp_done), each copy's slots for a read from the drive empty
+    // KV streaming: an indexed layer's rows into pinned memory once, newest res into the VRAM ring with their tags.
+    // KV spill: newest hres rows in their slots (htag / hidx), older ones onto the drive (sp_done), drive-read slots empty.
     std::vector<const void*> hosts_done;
     auto stream_rows = [&](Layer* l, size_t src) {
         const int64_t res = l->res, v0 = std::max<int64_t>(0, N - res);
@@ -20688,6 +20685,7 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
             } else {
                 if (l->res > 0) stream_rows(l, src);
                 else put_rows(l->kv, kvb, 0, N, 0, src);
+                if (!hy4::slot_layer_has_indexer_caches(l->swa, l->ext)) continue;
                 src += (size_t) N * kvb;
                 put_rows(l->pooled, D * pb, 0, N / (int64_t) kp, 0, src);
                 src += (size_t) (N / (int64_t) kp) * D * pb;
@@ -20734,20 +20732,20 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
             I.ring_lo = 0;
             I.mtp_done = 0;
             I.mtp_apos = -1;
+            hy4::reset_dfly_slot_cursor(I.df.snap_p0, I.df.snap_T, I.df.tp_snap_nr);
             std::fill(I.sp_done.begin(), I.sp_done.end(), 0);   // (KV spill: the drive's rows are not this one's)
         }
         return false;
     }
-    // the caches now hold the slot's conversation: as after a rewind to its end (a forward from n, or back to any
-    // position whose window is kept, continues it)
+    // the caches now hold the slot's conversation: as after a rewind to its end
     I.tokens = toks;
     I.end = N;
     I.ring_lo = N - keep;
     I.mtp_done = (int64_t) md;
     I.mtp_apos = -1;
     I.mtp_atok = -1;
-    I.df.snap_p0 = -1;
-    I.df.snap_T = 0;
+    hy4::reset_dfly_slot_cursor(I.df.snap_p0, I.df.snap_T, I.df.tp_snap_nr);
+    if (hy4::slot_load_needs_ext_rebind(I.df.on, I.df.tp_shadow)) I.ext_rebind();
     return true;
 }
 
