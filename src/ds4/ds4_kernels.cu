@@ -9164,7 +9164,7 @@ void peer_ar_preload() {
 // from host memory; past DS4_AR_ZC's members or without aux, ar_rs_kernel.  The rows and the sums are F32-sized
 // already (G.arb.data, G.arb.sums).  x's slice [q0, q1) of a piece takes its sums in place and goes out from there;
 // the gather writes the rest of the piece only past this member's own flags, so past every copy out of x
-// DS4_AR_ZC_BLOCKS (1024 unless set): the zero-copy all-reduce kernels' grid at most - they spend their time waiting
+// DS4_AR_ZC_BLOCKS (24 unless set): the zero-copy all-reduce kernels' grid at most - they spend their time waiting
 // on PCIe loads, so a full grid holds every SM through them; a few dozen blocks keep the link as busy and leave the
 // rest of the device to work beside them (a paired prompt run, the slabs' sums).  Each sum is its element's alone:
 // the same bits at any grid

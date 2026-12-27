@@ -302,7 +302,7 @@ python tools/nemochonk/kv_quick.py --control $control --engine build/nc/maya-nem
   - `MAYA_DS4_LAST_WINDOW=1` (**fixed in v1.2.31**): Evaluate the prompt's final token in its own 1-token decode window (auto-enabled under `--repeatable` or `MAYA_DS4_LANE_PARITY=1`; set `0` to disable).
   - `DS4_YOCO_CONE=1`: Fast long-prompt prefill cone (set via `--fast-prefill on`).
   - `DS4_REQUIRE_ALL_RAM=1`: Fail instead of spilling experts to SSD when `--mmap-experts off`.
-  - `DS4_INDEX_TC=1`: Run MLA indexer scores on matrix/tensor cores (AMD).
+  - `DS4_INDEX_TC=1`: Run MLA indexer scores on matrix/tensor cores (on by default for AMD `gfx11`; `=1` is the opt-in for NVIDIA, compute capability 8.0+).
 
 ### `maya-hy4` (Hy4-Flash)
 
