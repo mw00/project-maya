@@ -164,6 +164,27 @@ int main(int argc, char** argv) {
         if (failures.load()) return 1;
         std::printf("ds4_pool_test: one caller ok\n");
     }
+    {   // single-job batches across many workers with rapid generation turnover (catches late-worker fn_ races)
+        maya::ds4::Pool pool(8, {}, 20);
+        const int single_rounds = std::min(rounds, 8000);
+        for (int r = 0; r < single_rounds && failures.load() == 0; ++r) {
+            std::atomic<int> hits{0};
+            const int expect = r * 3 + 7;
+            int got = 0;
+            {
+                std::function<void(int)> fn = [&](int i) {
+                    if (i != 0) fail("single-job index out of range", i, r);
+                    got = expect;
+                    hits.fetch_add(1, std::memory_order_relaxed);
+                };
+                pool.run(1, fn);
+            }
+            if (hits.load() != 1 || got != expect) fail("single-job mismatch", hits.load(), got);
+            if ((r & 255) == 0) std::this_thread::yield();
+        }
+        if (failures.load()) return 1;
+        std::printf("ds4_pool_test: single-job turnover ok\n");
+    }
     {   // two threads on one pool at once, as two GPU threads' copies could
         maya::ds4::Pool pool(7, {}, 50);
         std::atomic<bool> d0{false}, d1{false};

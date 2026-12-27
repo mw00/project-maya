@@ -114,3 +114,65 @@ jobs:
       - name: GPU tests skipped
         if: steps.metal.outputs.gpu != 'yes'
         run: echo "::notice::GPU tests skipped - this runner has no usable Metal device (see the first step)"
+
+  # The Qwen4 MoE engine (src/qwen4moe) with its Metal backend (src/qwen4moe/metal; docs/qwen4moe/GPU_DESIGN.md 5.7):
+  # maya-qwen4moe and the q4_metal_* test programs built as MAYA_QWEN4MOE_ONLY with MAYA_ENABLE_METAL, the kernel
+  # library compiled by the Metal runtime compiler where the runner's macOS has Metal Shading Language 4.1 (macOS 27),
+  # and the Metal tests on an Apple7 GPU (a virtual Mac's GPU has none: they report themselves skipped, exit 77).
+  qwen4moe-metal:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tiny models (numpy)
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet numpy
+          "$RUNNER_TEMP/venv/bin/python" tools/qwen4/make_tiny_gguf.py --out bench/qwen4moe --variant all
+      - name: Configure
+        run: |
+          cmake -S . -B build-q4m -DCMAKE_BUILD_TYPE=Release -DMAYA_QWEN4MOE_ONLY=ON -DMAYA_ENABLE_METAL=ON \
+            -DMAYA_BUILD_TESTS=ON -DQ4_BUILD_EMU_TESTS=OFF -DQ4_BUILD_CPU_TESTS=OFF \
+            -DPython3_EXECUTABLE="$RUNNER_TEMP/venv/bin/python"
+      - name: Build maya-qwen4moe and the Metal tests
+        run: cmake --build build-q4m -j "$(sysctl -n hw.ncpu)"
+      - name: The engine carries the Metal backend
+        run: |
+          ./build-q4m/maya-qwen4moe --backends | tee backends.txt
+          grep -qx "cpu metal" backends.txt || { echo "::error::maya-qwen4moe --backends does not list metal"; exit 1; }
+      - name: Compile the kernel library (Metal Shading Language 4.1)
+        run: |
+          major="$(sw_vers -productVersion | cut -d. -f1)"
+          if [ "$major" -lt 27 ]; then
+            echo "::notice::macOS $(sw_vers -productVersion): Metal Shading Language 4.1 needs macOS 27; the library is not compiled here"
+            exit 0
+          fi
+          python tools/qwen4/metal_flatten.py src/qwen4moe/metal/q4m_kernels.metal -I src/qwen4moe -o "$RUNNER_TEMP/q4m.metal"
+          cat > "$RUNNER_TEMP/q4m_compile.m" <<'EOM'
+          #import <Foundation/Foundation.h>
+          #import <Metal/Metal.h>
+          int main(int argc, char ** argv) {
+              @autoreleasepool {
+                  NSString * src = [NSString stringWithContentsOfFile:@(argv[1]) encoding:NSUTF8StringEncoding error:nil];
+                  id<MTLDevice> d = MTLCreateSystemDefaultDevice();
+                  if (d == nil || src == nil) { printf("no Metal device or no source\n"); return 2; }
+                  MTLCompileOptions * o = [MTLCompileOptions new];
+                  o.languageVersion = (MTLLanguageVersion) ((4 << 16) + 1);  // 4.1 (the macOS 26 SDK lacks the name)
+                  o.mathMode = MTLMathModeSafe;
+                  o.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+                  NSError * e = nil;
+                  id<MTLLibrary> lib = [d newLibraryWithSource:src options:o error:&e];
+                  if (lib == nil) { printf("%s\n", e.localizedDescription.UTF8String); return 1; }
+                  printf("the qwen4moe Metal library compiles: %lu kernels\n", (unsigned long) lib.functionNames.count);
+              }
+              return 0;
+          }
+          EOM
+          clang -fobjc-arc -framework Foundation -framework Metal "$RUNNER_TEMP/q4m_compile.m" -o "$RUNNER_TEMP/q4m_compile"
+          "$RUNNER_TEMP/q4m_compile" "$RUNNER_TEMP/q4m.metal"
+      - name: Metal tests (skipped without an Apple7 GPU)
+        working-directory: build-q4m
+        run: ctest --output-on-failure --timeout 1800 -R '^q4_metal_'

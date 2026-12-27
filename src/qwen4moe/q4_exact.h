@@ -22,9 +22,13 @@
 
 #pragma once
 
-#include <cmath>
-#include <cstdint>
-#include <cstring>
+#if defined(__METAL_VERSION__)
+#    include <metal_stdlib>
+#else
+#    include <cmath>
+#    include <cstdint>
+#    include <cstring>
+#endif
 
 #if defined(SYCL_LANGUAGE_VERSION)
 #    include <sycl/sycl.hpp>
@@ -43,7 +47,9 @@
 
 // the bits of a float, and the float of some bits
 Q4X_HD uint32_t q4x_u32(float f) {
-#if defined(__CUDA_ARCH__)
+#if defined(__METAL_VERSION__)
+    return as_type<uint32_t>(f);
+#elif defined(__CUDA_ARCH__)
     return __float_as_uint(f);
 #elif (defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 11)) && !defined(__CUDACC__)
     return __builtin_bit_cast(uint32_t, f);
@@ -55,7 +61,9 @@ Q4X_HD uint32_t q4x_u32(float f) {
 }
 
 Q4X_HD float q4x_f32(uint32_t u) {
-#if defined(__CUDA_ARCH__)
+#if defined(__METAL_VERSION__)
+    return as_type<float>(u);
+#elif defined(__CUDA_ARCH__)
     return __uint_as_float(u);
 #elif (defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 11)) && !defined(__CUDACC__)
     return __builtin_bit_cast(float, u);
@@ -68,7 +76,9 @@ Q4X_HD float q4x_f32(uint32_t u) {
 
 // a*b + c with one rounding (IEEE fusedMultiplyAdd), on every compiler and device
 Q4X_HD float q4x_fma(float a, float b, float c) {
-#if defined(__SYCL_DEVICE_ONLY__)
+#if defined(__METAL_VERSION__)
+    return metal::fma(a, b, c);
+#elif defined(__SYCL_DEVICE_ONLY__)
     return sycl::fma(a, b, c);
 #elif defined(__CUDA_ARCH__)
     return __fmaf_rn(a, b, c);

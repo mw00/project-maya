@@ -327,6 +327,106 @@ inline void k_scales(const uint8_t* s12, uint32_t utmp[4]) {
     utmp[0] &= kmask1;
 }
 
+// Q3_K (11): 110 B blocks (hmask[32], qs[64], scales[12], fp16 d) against Q8_K activations.
+// Unpacks each block's scales, low 2-bit quants, and inverted high-bit masks once for all NT tokens;
+// exact integer lanes and float recurrence match ggml_vec_dot_q3_K_q8_K bit for bit.
+template <int NT>
+inline void row_dot_q3k(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
+    constexpr size_t bytes = 110;
+    constexpr uint32_t kmask1 = 0x03030303u, kmask2 = 0x0f0f0f0fu;
+    alignas(32) static const uint8_t k_shuf[128] = {
+         0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,   2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+         4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5,   6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7,
+         8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9,  10,11,10,11,10,11,10,11,10,11,10,11,10,11,10,11,
+        12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,  14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,
+    };
+    const __m256i m3 = _mm256_set1_epi8(3), mone = _mm256_set1_epi8(1);
+    const __m128i m32 = _mm_set1_epi8(32);
+    const __m256i sh0 = _mm256_load_si256((const __m256i*) k_shuf + 0);
+    const __m256i sh1 = _mm256_load_si256((const __m256i*) k_shuf + 1);
+    const __m256i sh2 = _mm256_load_si256((const __m256i*) k_shuf + 2);
+    const __m256i sh3 = _mm256_load_si256((const __m256i*) k_shuf + 3);
+    __m256 accf[NT];
+    for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+
+    for (int i = 0; i < nblocks; ++i) {
+        const uint8_t* blk = row + (size_t) i * bytes;
+        if (i + 2 < nblocks) _mm_prefetch((const char*) (blk + 2 * bytes), _MM_HINT_T0);
+        const float dx = h2f(u16(blk + 108));
+
+        uint32_t aux[3];
+        std::memcpy(aux, blk + 96, 12);
+        __m128i scales128 = _mm_set_epi32(
+            (int) (((aux[1] >> 4) & kmask2) | (((aux[2] >> 6) & kmask1) << 4)),
+            (int) (((aux[0] >> 4) & kmask2) | (((aux[2] >> 4) & kmask1) << 4)),
+            (int) ((aux[1] & kmask2) | (((aux[2] >> 2) & kmask1) << 4)),
+            (int) ((aux[0] & kmask2) | (((aux[2] >> 0) & kmask1) << 4)));
+        scales128 = _mm_sub_epi8(scales128, m32);
+        const __m256i all_scales = _mm256_cvtepi8_epi16(scales128);
+        const __m128i l_scales = _mm256_extracti128_si256(all_scales, 0);
+        const __m128i h_scales = _mm256_extracti128_si256(all_scales, 1);
+        const __m256i scales[2] = {
+            _mm256_inserti128_si256(_mm256_castsi128_si256(l_scales), l_scales, 1),
+            _mm256_inserti128_si256(_mm256_castsi128_si256(h_scales), h_scales, 1),
+        };
+        const __m256i hbits = _mm256_loadu_si256((const __m256i*) blk);
+
+        __m256i sumi[NT];
+        for (int t = 0; t < NT; ++t) sumi[t] = _mm256_setzero_si256();
+
+        const uint8_t* q3 = blk + 32;
+        int bit = 0;
+        for (int j = 0; j < 2; ++j) {
+            const __m256i q3bits = _mm256_loadu_si256((const __m256i*) q3);
+            q3 += 32;
+            const __m256i q3l_0 = _mm256_and_si256(q3bits, m3);
+            const __m256i q3h_0 = _mm256_slli_epi16(_mm256_srli_epi16(_mm256_andnot_si256(hbits, _mm256_slli_epi16(mone, bit)), bit), 2);
+            ++bit;
+            const __m256i q3l_1 = _mm256_and_si256(_mm256_srli_epi16(q3bits, 2), m3);
+            const __m256i q3h_1 = _mm256_slli_epi16(_mm256_srli_epi16(_mm256_andnot_si256(hbits, _mm256_slli_epi16(mone, bit)), bit), 2);
+            ++bit;
+            const __m256i q3l_2 = _mm256_and_si256(_mm256_srli_epi16(q3bits, 4), m3);
+            const __m256i q3h_2 = _mm256_slli_epi16(_mm256_srli_epi16(_mm256_andnot_si256(hbits, _mm256_slli_epi16(mone, bit)), bit), 2);
+            ++bit;
+            const __m256i q3l_3 = _mm256_and_si256(_mm256_srli_epi16(q3bits, 6), m3);
+            const __m256i q3h_3 = _mm256_slli_epi16(_mm256_srli_epi16(_mm256_andnot_si256(hbits, _mm256_slli_epi16(mone, bit)), bit), 2);
+            ++bit;
+
+            const __m256i sc0 = _mm256_shuffle_epi8(scales[j], sh0);
+            const __m256i sc1 = _mm256_shuffle_epi8(scales[j], sh1);
+            const __m256i sc2 = _mm256_shuffle_epi8(scales[j], sh2);
+            const __m256i sc3 = _mm256_shuffle_epi8(scales[j], sh3);
+
+            const int q8_off = j * 128;
+            for (int t = 0; t < NT; ++t) {
+                const int8_t* q8 = y[t][i].qs + q8_off;
+                const __m256i q8_0 = _mm256_loadu_si256((const __m256i*) (q8 + 0));
+                const __m256i q8_1 = _mm256_loadu_si256((const __m256i*) (q8 + 32));
+                const __m256i q8_2 = _mm256_loadu_si256((const __m256i*) (q8 + 64));
+                const __m256i q8_3 = _mm256_loadu_si256((const __m256i*) (q8 + 96));
+
+                __m256i p16_0 = _mm256_sub_epi16(_mm256_maddubs_epi16(q3l_0, q8_0), _mm256_maddubs_epi16(q3h_0, q8_0));
+                __m256i p16_1 = _mm256_sub_epi16(_mm256_maddubs_epi16(q3l_1, q8_1), _mm256_maddubs_epi16(q3h_1, q8_1));
+                __m256i p16_2 = _mm256_sub_epi16(_mm256_maddubs_epi16(q3l_2, q8_2), _mm256_maddubs_epi16(q3h_2, q8_2));
+                __m256i p16_3 = _mm256_sub_epi16(_mm256_maddubs_epi16(q3l_3, q8_3), _mm256_maddubs_epi16(q3h_3, q8_3));
+
+                p16_0 = _mm256_madd_epi16(sc0, p16_0);
+                p16_1 = _mm256_madd_epi16(sc1, p16_1);
+                p16_2 = _mm256_madd_epi16(sc2, p16_2);
+                p16_3 = _mm256_madd_epi16(sc3, p16_3);
+
+                sumi[t] = _mm256_add_epi32(sumi[t], _mm256_add_epi32(_mm256_add_epi32(p16_0, p16_1),
+                                                                     _mm256_add_epi32(p16_2, p16_3)));
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            const float d = y[t][i].d * dx;
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi[t]), accf[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = hsum_ggml(accf[t]);
+}
+
 // Q4_K (12) / Q5_K (13): the layout and ggml's min term as in iq_avx512.cpp's row_dot_k; each 32-value chunk's
 // unsigned values decoded once, every token a load, a maddubs, a madd and an add per chunk.
 template <int TY, int NT>
@@ -520,6 +620,7 @@ inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const
         else row_dot_iq1m<NT, false>(row, nblocks, y, res);
     }
     else if constexpr (TY == 17) row_dot_iq2xs<NT>(row, nblocks, y, res);
+    else if constexpr (TY == 11) row_dot_q3k<NT>(row, nblocks, y, res);
     else if constexpr (TY == 12 || TY == 13) row_dot_k<TY, NT>(row, nblocks, y, res);
     else                    row_dot<TY, NT>(row, nblocks, y, res);
 }
@@ -817,12 +918,12 @@ void iq256_rows1(int type, const uint8_t* w, size_t row_bytes, int n, const void
 }
 
 bool iq256_supported(int type) noexcept {
-    return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23 || type == 29 || type == 12 || type == 13;
+    return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23 || type == 29 || type == 11 || type == 12 || type == 13;
 }
 
 void iq256_set_q5k_fused(bool fused) noexcept { q5k_fused.store(fused); }
 
-#define IQ256_TYPES(F) F(12) F(13) F(16) F(17) F(18) F(21) F(22) F(23) F(29)
+#define IQ256_TYPES(F) F(11) F(12) F(13) F(16) F(17) F(18) F(21) F(22) F(23) F(29)
 
 void iq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {

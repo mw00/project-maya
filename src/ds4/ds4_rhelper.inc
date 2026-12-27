@@ -24,6 +24,18 @@
     // thread's answer), the service thread sends the helper's picks out and adds its sums to the CPU lane's part.
     bool rh_cold = std::getenv("DS4_RHELPER_COLD") != nullptr && std::atoi(std::getenv("DS4_RHELPER_COLD")) != 0;
     bool rh_mir() const { return rh_lead && !rh_cold; }   // (the request's mirror and the answers by DMA: not a cold lead's)
+    // DS4_RHELPER_TP=1 (MAYA_DS4_RHELPER_TP; a cold lead only): the helper also takes the experts of tensor-parallel
+    // layers that the group's VRAM leaves over.  A cold lead's helper picks go through the service thread into the CPU
+    // lane's answer (helper_answer), which a group already adds once, as for any CPU-lane pick - nothing on the GPUs
+    // waits on the block, so a lead of several GPUs only needs the requests' block mapped on each of them (portable)
+    bool rh_tp() const {
+        static const bool on = [] {
+            const char* v = std::getenv("MAYA_DS4_RHELPER_TP");
+            if (v == nullptr) v = std::getenv("DS4_RHELPER_TP");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on && rh_lead && rh_cold;
+    }
     // (DS4_RHELPER_SKIP_FILE, the helper engine: "layer count" lines, written by the lead of the same start -
     //  DS4_RHELPER_SKIP_OUT - and closed by its "-1 0" line; the helper waits for that line, the lead writes it before
     //  it waits for the helper's list)
@@ -216,7 +228,7 @@
                 uint8_t* bits = rh_bits + (size_t) l.il * (size_t) g.n_exp;
                 for (int e = 0; e < l.n_exp; ++e) {
                     if (!bits[e]) continue;
-                    if (l.mtp || l.nm != 1 || l.slot[(size_t) e] >= 0) {   // (this GPU's own: struck from the helper's list)
+                    if (l.mtp || (l.nm != 1 && !rh_tp()) || l.slot[(size_t) e] >= 0) {   // (this GPU's own - its group's with DS4_RHELPER_TP: struck from the helper's list)
                         bits[e] = 0;
                         ++both;
                         continue;
@@ -405,8 +417,9 @@
         return true;
     }
     bool rh_reqs(std::string& err) {   // (the lead: the requests in the block, where the helper's takes read them)
-        if (devs.size() != 1 || lane_par) {
-            err = "a helper in another engine: a lead of one GPU (and no MAYA_DS4_LANE_PARITY)";
+        if ((devs.size() != 1 && !rh_tp()) || lane_par) {
+            err = "a helper in another engine: a lead of one GPU (and no MAYA_DS4_LANE_PARITY; a cold lead of several "
+                  "GPUs with MAYA_DS4_RHELPER_TP=1)";
             return false;
         }
         cudaSetDevice(devs[0].id);
@@ -432,11 +445,19 @@
         devs[0].allocs.push_back(rh_dreq);
         devs[0].allocs.push_back(rh_dresp);
         reqs = (Req*) (rh_base + rh_off_reqs);
-        void* d = nullptr;
-        if (cudaHostGetDevicePointer(&d, reqs, 0) != cudaSuccess || d != (void*) reqs) {
-            err = "a helper in another engine: the requests' device address is not the host's";
-            return false;
+        for (size_t di = 0; di < (rh_tp() ? devs.size() : (size_t) 1); ++di) {   // (DS4_RHELPER_TP: every GPU of the lead)
+            cudaSetDevice(devs[di].id);
+            void* d = nullptr;
+            if (cudaHostGetDevicePointer(&d, reqs, 0) != cudaSuccess || d != (void*) reqs) {
+                err = "a helper in another engine: the requests' device address is not the host's on CUDA" +
+                      std::to_string(devs[di].id);
+                return false;
+            }
         }
+        cudaSetDevice(devs[0].id);
+        if (rh_tp())
+            std::fprintf(stderr, "ds4: helper engine: a cold lead of %zu GPUs (DS4_RHELPER_TP) - the helper's picks of "
+                                 "tensor-parallel layers through the service thread, as the CPU lane's\n", devs.size());
         return true;
     }
     void rh_push(int T, const WinPlan& wp) {
@@ -811,6 +832,16 @@
                 return false;
             }
             l.helper_tab = (unsigned long long*) p;
+        }
+        // The remote engine doesn't enter the normal serve loop. Publish its expert pool before the lead
+        // can announce READY, so the Monitor has the allocation in bytes, separate from the CUDA context.
+        char pci[32] = {};
+        size_t fr = 0, tot = 0;
+        if (cudaDeviceGetPCIBusId(pci, sizeof pci, helper_id) == cudaSuccess && mem_info(&fr, &tot) == cudaSuccess) {
+            std::printf("VRAM dev=%d pci=%s total=%zu free=%zu helper=%zu\n", helper_id, pci, tot, fr, devs[0].experts);
+            std::fflush(stdout);
+        } else {
+            (void) cudaGetLastError();
         }
         std::atomic_thread_fence(std::memory_order_release);
         rh_hdr->helper_ready = 1;

@@ -89,6 +89,17 @@ class DeepSeek1214NamingAndAliases(unittest.TestCase):
             "ds1214-maya-s",
         ):
             self.assertEqual(Q.resolve(alias), ("deepseek", "1214-maya-s"), alias)
+        self.assertEqual(Q.full_name("deepseek", "1214-maya-m"), "DeepSeek-V4.1-Flash-1214-Maya-M")
+        self.assertEqual(Q.shown("deepseek", "1214-maya-m"), "DeepSeek V4.1 1214 · Maya-M")
+        self.assertEqual(Q.setup_id("deepseek", "1214-maya-m"), "deepseek-1214-maya-m")
+        self.assertEqual(Q.config_stem("deepseek", "1214-maya-m"), "maya-deepseek-1214-maya-m")
+        for alias in (
+            "deepseek-1214-maya-m",
+            "DeepSeek-V4.1-Flash-1214-Maya-M",
+            "deepseek-v4.1-1214-maya-m",
+            "ds1214-maya-m",
+        ):
+            self.assertEqual(Q.resolve(alias), ("deepseek", "1214-maya-m"), alias)
         # the model by its own names: the model, its files asked - Maya-XS first and recommended (the owner, 15 Dec)
         for alias in ("deepseek-v4.1-flash-1214", "deepseek-v4.1-1214", "deepseek-1214", "ds1214"):
             self.assertEqual(Q.resolve(alias), ("deepseek", Q.DS4_1214_MODEL_KEY), alias)
@@ -130,6 +141,21 @@ class DeepSeek1214ManifestAndPins(unittest.TestCase):
             self.assertIsNotNone(s_dr)
             self.assertEqual(s_dr["json"], "dspark-xs2.json")
             self.assertEqual(s_dr["sha256"], maya.ds4_quant_drafter("1214-maya-xs")["sha256"])
+            # Maya-M: 6-shard IQ3_XXS split pinned at its own revision, sharing the 161 GB Q6_K tables and drafter
+            m_q = man["quants"]["Maya-M"]
+            self.assertEqual(len(m_q["files"]), 6)
+            self.assertTrue(maya.ds4_maya_published("1214-maya-m"))
+            m_mod = maya.ds4_gguf_model("1214-maya-m")
+            self.assertEqual(m_mod["revision"], m_q["revision"])
+            self.assertEqual(len(m_mod["files"]), 6)
+            self.assertEqual(maya.ds4_memory_gb("1214-maya-m"), 177.0)
+            m_tbl = maya.ds4_1214_maya_table_files("1214-maya-m")
+            self.assertEqual(len(m_tbl), 2)
+            self.assertEqual(sorted(v[0] for v in m_tbl.values()), [80641295472, 80643503412])
+            m_dr = maya.ds4_quant_drafter("1214-maya-m")
+            self.assertIsNotNone(m_dr)
+            self.assertEqual(m_dr["json"], "dspark-xs2.json")
+            self.assertEqual(m_dr["sha256"], maya.ds4_quant_drafter("1214-maya-xs")["sha256"])
             return
         self.assertFalse(maya.ds4_maya_published("1214-maya-xs"))   # (placeholders, or some files not pinned yet)
         if man["revision"].startswith("TBD"):
@@ -171,7 +197,8 @@ class DeepSeek1214ManifestAndPins(unittest.TestCase):
                             "installer": {"family": "deepseek", "quant": q, "ds4_quant": k}}
         self.assertEqual(Q.model_defaults(cfg("1214-maya-xs", maya.DS4_1214)), (balanced, "high"))
         deepseek = ({"temperature": 1.0, "top_p": 1.0}, "high")
-        for k, q in (("1214-gguf-iq1_s", maya.DS4_1214), ("1214-gguf-q8", maya.DS4_1214), ("maya-xs", maya.DS4),
+        for k, q in (("1214-maya-s", maya.DS4_1214), ("1214-maya-m", maya.DS4_1214),
+                     ("1214-gguf-iq1_s", maya.DS4_1214), ("1214-gguf-q8", maya.DS4_1214), ("maya-xs", maya.DS4),
                      ("maya-s", maya.DS4), ("exl3", maya.DS4)):
             with self.subTest(quant=k):
                 self.assertEqual(Q.model_defaults(cfg(k, q)), deepseek)
@@ -182,7 +209,7 @@ class DeepSeek1214ManifestAndPins(unittest.TestCase):
         failed setup, no "missing" error)."""
         name = "DeepSeek-V4.1-Flash-1214-refusal-direction.bin"   # (its Hub name: .bin; saved locally as .gguf)
         man = json.loads(maya.DS4_1214_MANIFEST.read_text(encoding="utf-8"))
-        self.assertEqual(maya.ABLATE_HUB_NAMES, {"deepseek-1214": name})
+        self.assertEqual(maya.ABLATE_HUB_NAMES.get("deepseek-1214"), name)
         self.assertEqual((man["ablate"]["repo"], man["ablate"]["folder"]),
                          ("peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF", "refusal-directions"))
         self.assertEqual(maya.ABLATE_DIRECTIONS["deepseek-1214"][1], man["ablate"]["repo"])
@@ -264,6 +291,10 @@ class DeepSeek1214SetupAndCatalog(unittest.TestCase):
             self.assertIn("deepseek-1214-maya-s", cat)
             self.assertEqual(cat["deepseek-1214-maya-s"]["name"], "DeepSeek V4.1 1214 · Maya-S")
             self.assertGreater(cat["deepseek-1214-maya-s"]["size_gb"], 300.0)
+            self.assertIn("deepseek-1214-maya-m", cat)
+            self.assertEqual(cat["deepseek-1214-maya-m"]["name"], "DeepSeek V4.1 1214 · Maya-M")
+            self.assertGreater(cat["deepseek-1214-maya-m"]["size_gb"], 330.0)
+            self.assertIn("172 GB", cat["deepseek-1214-maya-m"]["note"])
 
     def test_dir_config_path_and_written_config_isolated_from_1017(self):
         models = self.tmp / "models"
@@ -301,6 +332,46 @@ class DeepSeek1214SetupAndCatalog(unittest.TestCase):
             self.assertNotIn("--dspark", cfg["args"])  # did not inherit 1017's --dspark off
             # 1017 config untouched
             self.assertEqual(json.loads(old_1017.read_text(encoding="utf-8"))["installer"]["ds4_quant"], "maya-xs")
+
+    def test_maya_m_reuses_existing_engram_tables(self):
+        models = self.tmp / "models"
+        s_dir = models / f"{maya.DS4_1214}-Maya-GGUF" / "Maya-S"
+        m_dir = models / f"{maya.DS4_1214}-Maya-GGUF" / "Maya-M"
+        s_dir.mkdir(parents=True)
+        m_dir.mkdir(parents=True)
+        b1, b2 = b"engram-table-0" * 8, b"engram-table-1" * 9
+        h1, h2 = hashlib.sha256(b1).hexdigest(), hashlib.sha256(b2).hexdigest()
+        (s_dir / "s-00005-of-00006.gguf").write_bytes(b1)
+        (s_dir / "s-00006-of-00006.gguf").write_bytes(b2)
+        fake_man = {
+            "quants": {
+                "Maya-XS": {"files": {"Maya-XS/xs-00001-of-00005.gguf": [10, "a" * 64],
+                                      "Maya-XS/xs-00004-of-00005.gguf": [len(b1), "e" * 64],
+                                      "Maya-XS/xs-00005-of-00005.gguf": [len(b2), "f" * 64]}},
+                "Maya-S": {"files": {"Maya-S/s-00001-of-00006.gguf": [20, "b" * 64],
+                                     "Maya-S/s-00005-of-00006.gguf": [len(b1), h1],
+                                     "Maya-S/s-00006-of-00006.gguf": [len(b2), h2]}},
+                "Maya-M": {"files": {"Maya-M/m-00001-of-00006.gguf": [30, "c" * 64],
+                                     "Maya-M/m-00005-of-00006.gguf": [len(b1), h1],
+                                     "Maya-M/m-00006-of-00006.gguf": [len(b2), h2]}},
+            },
+            "unsloth": {"side": {"tables": {"files": {
+                "Maya-XS/xs-00004-of-00005.gguf": [len(b1), "e" * 64],
+                "Maya-XS/xs-00005-of-00005.gguf": [len(b2), "f" * 64],
+            }}}},
+        }
+        mod = {
+            "files": {"m-00001-of-00006.gguf": 30, "m-00005-of-00006.gguf": len(b1), "m-00006-of-00006.gguf": len(b2)},
+            "sha256": {"m-00001-of-00006.gguf": "c" * 64, "m-00005-of-00006.gguf": h1, "m-00006-of-00006.gguf": h2},
+            "download_gb": (30 + len(b1) + len(b2)) / 1e9,
+        }
+        with patch.object(maya, "read_json", return_value=fake_man), patch.object(maya, "say"):
+            plan = maya.ds4_shared_tables("1214-maya-m", m_dir, models, mod)
+        self.assertIsNotNone(plan)
+        self.assertEqual(sorted(plan["without"]), ["m-00005-of-00006.gguf", "m-00006-of-00006.gguf"])
+        self.assertEqual(list(plan["model"]["files"]), ["m-00001-of-00006.gguf"])
+        self.assertEqual(set(plan["src"]), {"s-00005-of-00006.gguf", "s-00006-of-00006.gguf"})
+        self.assertEqual(plan["folder"], models / f"{maya.DS4_1214}-Maya-GGUF" / "Engram-Q6_K")
 
 
 if __name__ == "__main__":

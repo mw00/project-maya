@@ -59,8 +59,11 @@ class q4_dev_hcfast_ops {
     virtual void hc_combine_norm(const q4_launch & l, const q4a_hc_combine & c, const q4a_norm & n) = 0;
     virtual bool shexp_gu_swiglu(const q4_launch & l, const q4a_mm & gate, const q4a_mm & up, float * y) = 0;
     virtual bool shexp_down_swiglu(const q4_launch &, const q4a_mm &, const float *, int32_t) { return false; }
+    virtual bool shexp_pf_fused(const q4_launch &, const q4a_mm &, const q4a_mm &, const q4a_mm &) { return false; }
     virtual bool gdn_step_t1(const q4_launch & l, const q4a_gdn & g) = 0;
     virtual bool gdn_conv_prep(const q4_launch &, const q4a_gdn &) { return false; }
+    virtual bool gdn_pf_compact_ok(const q4_launch &, const q4a_gdn &) { return false; }
+    virtual bool gdn_out_rot_mm(const q4_launch &, const q4a_gdn &, const q4a_mm &) { return false; }
     virtual bool moe_pf_up(const q4_launch &, const q4a_moe &) { return false; }
     virtual bool moe_pf_up_bf16(const q4_launch &, const q4a_moe &) { return false; }
     virtual bool moe_pf_down_bf16(const q4_launch &, const q4a_moe &, bool /*gu_bf16*/, const q4a_fb & /*comb*/) {
@@ -84,6 +87,11 @@ class q4_dev_hcfast_ops {
     }
     virtual bool fitq_moe_down_split(const q4_launch &, const q4a_moe & /*a*/, int /*phase*/) { return false; }
     virtual bool window_commit(const q4_launch &, const q4a_win_commit & /*a*/) { return false; }
+    virtual bool embed_raw_supported(uint32_t /*type*/) const { return false; }
+    virtual bool embed_raw(const q4_launch &, const uint8_t *, uint32_t, uint64_t, int32_t, int32_t, int32_t,
+                           float *) {
+        return false;
+    }
     virtual void set_head_hi4(bool /*on*/) {}
 };
 
@@ -123,6 +131,20 @@ inline bool q4_dev_gdn_conv_prep(q4_dev_ops & ops, const q4_launch & l, const q4
     return false;
 }
 
+inline bool q4_dev_gdn_pf_compact_ok(q4_dev_ops & ops, const q4_launch & l, const q4a_gdn & g) {
+    if (auto * f = dynamic_cast<q4_dev_hcfast_ops *>(&ops)) {
+        return f->gdn_pf_compact_ok(l, g);
+    }
+    return false;
+}
+
+inline bool q4_dev_gdn_out_rot_mm(q4_dev_ops & ops, const q4_launch & l, const q4a_gdn & g, const q4a_mm & a) {
+    if (auto * f = dynamic_cast<q4_dev_hcfast_ops *>(&ops)) {
+        return f->gdn_out_rot_mm(l, g, a);
+    }
+    return false;
+}
+
 inline bool q4_dev_shexp_gu_swiglu(q4_dev_ops & ops, const q4_launch & l, const q4a_mm & gate, const q4a_mm & up,
                                    float * y) {
     if (auto * f = dynamic_cast<q4_dev_hcfast_ops *>(&ops)) {
@@ -135,6 +157,29 @@ inline bool q4_dev_shexp_down_swiglu(q4_dev_ops & ops, const q4_launch & l, cons
                                      int32_t ld_shgu) {
     if (auto * f = dynamic_cast<q4_dev_hcfast_ops *>(&ops)) {
         return f->shexp_down_swiglu(l, down, shgu, ld_shgu);
+    }
+    return false;
+}
+
+inline bool q4_dev_shexp_pf_fused(q4_dev_ops & ops, const q4_launch & l, const q4a_mm & gate, const q4a_mm & up,
+                                  const q4a_mm & down) {
+    if (auto * f = dynamic_cast<q4_dev_hcfast_ops *>(&ops)) {
+        return f->shexp_pf_fused(l, gate, up, down);
+    }
+    return false;
+}
+
+inline bool q4_dev_embed_raw_supported(q4_dev_ops & ops, uint32_t type) {
+    if (auto * f = dynamic_cast<q4_dev_hcfast_ops *>(&ops)) {
+        return f->embed_raw_supported(type);
+    }
+    return false;
+}
+
+inline bool q4_dev_embed_raw(q4_dev_ops & ops, const q4_launch & l, const uint8_t * raw, uint32_t type,
+                             uint64_t row_bytes, int32_t T, int32_t n_embd, int32_t hc, float * res) {
+    if (auto * f = dynamic_cast<q4_dev_hcfast_ops *>(&ops)) {
+        return f->embed_raw(l, raw, type, row_bytes, T, n_embd, hc, res);
     }
     return false;
 }

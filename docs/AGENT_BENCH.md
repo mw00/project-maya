@@ -67,6 +67,8 @@ Over the window from `--warmup` to `--duration` (a request counts when it ends i
 | `vram_hit_per_request`, `vram_hit`, `ram_fetch`, `promo` | Maya with experts in RAM: the routed experts found in VRAM per request (median), and the tiers' readings over the run (VRAM hit, RAM-tier experts fetched over PCIe a token, promotions a token) |
 
 The run's JSON keeps every request's times, sizes and the server's records, for anything the summary does not show.
+If the server sends an error after starting a reply, the request counts towards `errors`, not completed turns,
+even if the stream ends with `[DONE]`. As with HTTP errors, `run` exits with status 1.
 
 ## Reading the results
 

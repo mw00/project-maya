@@ -123,6 +123,9 @@ def at_start(cfg: dict) -> tuple[dict, str]:
     """(the config to start, the line the server prints): unchanged unless "mixed_gpus" is true."""
     if cfg.get("mixed_gpus") is not True or not is_glm(cfg):
         return cfg, ""
+    if not cfg.get("mixed_exe") and os.environ.get("MAYA_MIXED_SKIP_MANAGED") == "1":
+        return cfg, ("[maya] both GPUs (mixed_gpus): stale managed partner build failed to refresh for this start; "
+                     "the model runs on the AMD GPU alone")
     cards = nvidia_cards()
     why = why_not(cfg, cards)
     if why:

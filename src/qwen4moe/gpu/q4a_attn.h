@@ -54,6 +54,9 @@ Q4A_HD int32_t q4a_attn_ns(int32_t n_kept) {
 // v[t][h*hd ..] -> the V row in the KV type. Indexer head h: RMSNorm of iq[t][h*idim ..] times iq_norm, RoPE ->
 // iq_out[t][h]. Rows of tokens t >= T (the record's live T) are not touched.
 struct q4a_attn_prep {
+    // Optional contiguous staging planes for this append only, copied into host pages before QSA.
+    uint8_t * dma_k = nullptr;
+    uint8_t * dma_v = nullptr;
     q4a_seq       seq;
     q4a_kv        kv;
     const float * qg   = nullptr;  int32_t ldqg = 0;  // [T][ldqg]: wq output, per head [q_h | gate_h]
@@ -116,6 +119,7 @@ struct q4a_qsa_sel {
 // each kept when the causal position rule lets it through (q4_ref.cpp:1468-1481). q4k_attn_merge<256>, grid
 // (nh, Ta): the slots ascending, att = o/l, out = att*sigmoid(gate) (and pregate = att when set).
 struct q4a_attn {
+    const int *     pf_fallback = nullptr;  // device flag for bounded packed prefill scratch
     q4a_seq         seq;
     q4a_kv          kv;
     const float *   q    = nullptr;      // [T][nh][hd] (q4k_attn_prep)

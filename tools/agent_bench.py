@@ -351,6 +351,12 @@ def stream_request(base: str, body: dict, timeout: float, key: str | None, t0: f
                 c = json.loads(data)
             except ValueError:
                 continue
+            # Maya can report an engine failure after HTTP 200 and still send [DONE].
+            error = c.get("error")
+            if error is not None:
+                if isinstance(error, dict):
+                    error = error.get("message") or error.get("type")
+                raise ValueError(f"stream error: {error or 'unspecified'}")
             for ch in c.get("choices") or []:
                 d = ch.get("delta") or {}
                 if rec["t_first"] is None and (d.get("content") or d.get("reasoning_content")):

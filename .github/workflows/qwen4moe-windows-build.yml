@@ -12,7 +12,8 @@
 #   cpu     MSVC (Visual Studio 2022), Ninja                             -
 #   cuda12    CUDA 12.9 (NVIDIA's redistributable archives), MSVC, Ninja   sm_70 sm_120
 #   cuda13    CUDA 13.5, the same way                                      sm_80 sm_100
-#   ds4-cuda  CUDA 12.9 (+ libcublas, cuda_profiler_api), MSVC, Ninja      sm_86 (maya-ds4.exe compile + link)
+#   ds4-cuda  CUDA 12.9 (+ libcublas, cuda_profiler_api), MSVC, Ninja      sm_86 (maya-ds4.exe compile + link;
+#             then src/ds4/ds4_host_ar.cpp compiled with clang-cl, the HIP build's host compiler)
 #   hip     ROCm 10.0.0 for Windows (the HIP SDK, AMD's wheels), Ninja   gfx1151 gfx1100 gfx1201
 #   sycl    oneAPI DPC++/C++ 2026.2 (icx), Intel's installer, cached     spir64
 #
@@ -354,6 +355,20 @@ jobs:
           cmake --build "%BDIR%" --target maya-ds4 --parallel 4
           if errorlevel 1 exit /b 1
           if not exist "%BDIR%\maya-ds4.exe" (echo maya-ds4.exe missing & exit /b 1)
+      - name: maya-ds4 host all-reduce under clang-cl (the AMD build's host compiler on Windows)
+        # The AMD (HIP) build compiles the host files with ROCm's clang, which defines _MSC_VER as well as __clang__:
+        # an MSVC-only intrinsics path must not be compiled there (it has no target("avx2,f16c") attribute).
+        shell: cmd
+        run: |
+          setlocal
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALL=%%i"
+          call "%VSINSTALL%\VC\Auxiliary\Build\vcvarsall.bat" x64
+          if errorlevel 1 exit /b 1
+          set "CLANGCL=%ProgramFiles%\LLVM\bin\clang-cl.exe"
+          if not exist "%CLANGCL%" (echo clang-cl not found at %CLANGCL% & exit /b 1)
+          "%CLANGCL%" --version
+          "%CLANGCL%" /nologo /c /std:c++17 /O2 /W3 /Fo"%RUNNER_TEMP%\ds4_host_ar.obj" src\ds4\ds4_host_ar.cpp
+          if errorlevel 1 exit /b 1
       - name: Job summary
         if: ${{ always() }}
         run: |

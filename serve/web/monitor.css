@@ -78,6 +78,9 @@
 .stat__value small { margin-left: 4px; font-size: var(--st-fs-sm); }
 
 .now { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+/* Right now: one bar per request in the engine now (--parallel: several, each its own state and progress) */
+.reqs { display: flex; flex-direction: column; gap: 12px; }
+.req { display: flex; flex-direction: column; gap: 6px; }
 .now__detail { font-size: var(--st-fs-md); color: var(--st-ink-soft); }
 .bar { height: 8px; border-radius: var(--st-r-pill); background: var(--st-surface-3); overflow: hidden; }
 .bar > span { display: block; height: 100%; border-radius: inherit; background: var(--st-accent); transition: width 400ms var(--st-ease); }

@@ -178,19 +178,53 @@ class Ledger:
                     self.doc = d
             except (OSError, ValueError):
                 pass
+        self._clean()
         me = self.doc["models"].setdefault(key, {"since": time.time(), "bands": zero()})
         me.update(model=model, quant=quant)
         for b in BANDS:
             me["bands"].setdefault(b, zero()[b])
-        if not isinstance(self.doc.get("prices"), dict):
-            self.doc["prices"] = {}
+
+    def _clean(self):
+        """A hand-edited or truncated file: keep every well-formed field and replace the rest (a malformed model entry,
+        price or usage row must not raise at startup or on a request)."""
+        now = time.time()
+        models = {}
+        for k, m in self.doc.get("models", {}).items():
+            if not isinstance(k, str) or not isinstance(m, dict):
+                continue
+            bands = m.get("bands") if isinstance(m.get("bands"), dict) else {}
+            clean = {}
+            for b in BANDS:
+                row = bands.get(b) if isinstance(bands.get(b), dict) else {}
+                clean[b] = {f: row[f] if type(row.get(f)) is int and row[f] >= 0 else 0
+                            for f in ("input", "cached", "output", "requests")}
+            entry = {"since": m["since"] if type(m.get("since")) in (int, float) else now, "bands": clean}
+            for f in ("model", "quant"):
+                if isinstance(m.get(f), str):
+                    entry[f] = m[f]
+            models[k] = entry
+        self.doc["models"] = models
+        self.doc["since"] = self.doc["since"] if type(self.doc.get("since")) in (int, float) else now
+        prices = self.doc.get("prices")
+        if not isinstance(prices, dict):
+            prices = {}
+        clean_prices = {}
+        for k, p in prices.items():
+            if isinstance(k, str):
+                try:
+                    clean_prices[k] = check_price(k, p)
+                except ValueError:
+                    continue
+        self.doc["prices"] = clean_prices
         u = self.doc.get("usage")
         if not isinstance(u, dict) or not isinstance(u.get("days"), dict):
-            self.doc["usage"] = {"since": time.time(), "days": {}}
-        else:                                          # (a hand-edited file: only well-formed rows are kept)
+            self.doc["usage"] = {"since": now, "days": {}}
+        else:
+            u["since"] = u["since"] if type(u.get("since")) in (int, float) else now
             u["days"] = {d: {k: [int(x) for x in r] for k, r in b.items()
                              if isinstance(r, list) and len(r) == 4 and all(type(x) is int and x >= 0 for x in r)}
                          for d, b in u["days"].items() if isinstance(b, dict) and re.fullmatch(r"\d{4}-\d\d-\d\d", d)}
+            self.doc["usage"] = u
 
     def price(self, model: str | None) -> dict | None:
         """The model's prices: the page's (Settings > Savings), else the built-in ones; None: none known."""

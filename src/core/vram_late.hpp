@@ -142,7 +142,10 @@ inline Step check(Gpu& g, size_t fr, size_t tot, size_t res, bool given, size_t 
     if (std::llabs(want - (int64_t) g.kept) < kStep) return s;
     s.moved = true;
     s.want = want;
-    s.short_ = (int64_t) fr + 2 * kStep < (int64_t) res && (given || want + 4 * kStep > (int64_t) res) &&
+    const int64_t short_tol = (given && (int64_t) res < 16 * kStep)
+                                  ? std::min<int64_t>(2 * kStep, (int64_t) res / 16)
+                                  : 2 * kStep;
+    s.short_ = (int64_t) fr + short_tol < (int64_t) res && (given || want + 4 * kStep > (int64_t) res) &&
                want > (int64_t) g.late;
     g.kept = (size_t) want;
     return s;

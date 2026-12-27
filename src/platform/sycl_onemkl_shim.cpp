@@ -8,9 +8,9 @@
 
 extern "C" __attribute__((visibility("default"))) bool maya_onemkl_gemm(
         void* q, bool at, size_t M, size_t N, size_t K, float alpha, const void* A, int type, size_t la,
-        size_t a_stride, const void* B, size_t lb, size_t b_stride, float beta, float* C, size_t lc, size_t c_stride,
-        size_t batch) {
+        size_t a_stride, const void* B, size_t lb, size_t b_stride, float beta, void* C, int c_type, size_t lc,
+        size_t c_stride, size_t batch) {
     return maya::sycl_compat::gemm_mkl(*(sycl::queue*) q, at, M, N, K, alpha, A, type, la, a_stride, B, lb, b_stride,
-                                       beta, C, lc, c_stride, batch);
+                                       beta, C, c_type, lc, c_stride, batch);
 }
 #endif

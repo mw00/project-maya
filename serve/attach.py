@@ -34,6 +34,24 @@ TOTAL_MAX = 256 << 20         # ... and all of them together
 READS = ("text and code files, PDFs, Word, Excel and PowerPoint documents, OpenDocument files, EPUB and RTF")
 
 
+def _int_arg(v, default: int = 0, cap: int = 1 << 20) -> int:
+    """A non-negative numeric XML attribute as an int, capped: a malformed or huge value must not raise or allocate."""
+    t = (v or "").strip() if isinstance(v, str) else ""
+    if not t.isascii() or not t.isdigit():
+        return default
+    if len(t) > 12 or int(t) > cap:                 # int() raises on a long digit run (Python 3.11+)
+        return cap
+    return int(t)
+
+
+def _signed_arg(v: str) -> int | None:
+    """A signed decimal RTF control-word argument as an int, None when malformed or too long."""
+    t = v[1:] if v[:1] in "+-" else v
+    if not t or len(t) > 12 or not (t.isascii() and t.isdigit()):
+        return None
+    return int(v)
+
+
 class Unreadable(ValueError):
     pass
 
@@ -196,11 +214,11 @@ def _xlsx(z: _Zip) -> str:
                 if _local(c.tag) != "c":
                     continue
                 ref = re.match(r"([A-Z]+)", c.get("r") or "")
-                if ref:                                   # empty cells skipped in the XML keep their column
+                if ref and len(ref.group(1)) <= 3:        # at most XFD (16384): a long letter run is not a column
                     col = 0
                     for ch in ref.group(1):
                         col = col * 26 + ord(ch) - 64
-                    cells.extend([""] * max(0, col - 1 - len(cells)))
+                    cells.extend([""] * max(0, min(col, 16384) - 1 - len(cells)))
                 kind, val = c.get("t"), None
                 for el in c:
                     if _local(el.tag) == "v":
@@ -260,7 +278,7 @@ def _odf(z: _Zip) -> str:
         for c in el:
             tag = _local(c.tag)
             if tag == "s":
-                bits.append(" " * int(next((v for k, v in c.attrib.items() if _local(k) == "c"), "1") or 1))
+                bits.append(" " * _int_arg(next((v for k, v in c.attrib.items() if _local(k) == "c"), "1"), 1, 65536))
             elif tag == "tab":
                 bits.append("\t")
             elif tag == "line-break":
@@ -288,7 +306,7 @@ def _odf(z: _Zip) -> str:
                             rep = next((v for k, v in cell.attrib.items() if _local(k) == "number-columns-repeated"),
                                        "1")
                             val = "\n".join(text(p) for p in cell if _local(p.tag) in ("p", "h"))
-                            cells.extend([val] * min(int(rep) if rep.isdigit() else 1, 64 if val else 1))
+                            cells.extend([val] * min(_int_arg(rep, 1, 64), 64 if val else 1))
                         while cells and not cells[-1]:
                             cells.pop()
                         if cells:
@@ -366,6 +384,8 @@ def _rtf(data: bytes) -> str:
     while i < n:
         c = s[i]
         if c == "{":
+            if len(stack) >= 10000:                 # ("{" * 1M must not become a million-tuple stack)
+                raise Unreadable("an RTF file nested more than 10000 groups deep")
             stack.append((skip, uc))
             i += 1
         elif c == "}":
@@ -393,7 +413,9 @@ def _rtf(data: bytes) -> str:
                 if word in skip_dest:
                     skip = True
                 elif word == "uc" and arg:
-                    uc = int(arg)
+                    val = _signed_arg(arg)
+                    if val is not None:
+                        uc = min(max(val, 0), 4096)     # (a negative \uc used to step the cursor backwards)
                 elif skip:
                     pass
                 elif word in ("par", "line", "row", "sect", "page"):
@@ -401,7 +423,9 @@ def _rtf(data: bytes) -> str:
                 elif word in ("tab", "cell"):
                     out.append("\t")
                 elif word == "u" and arg:
-                    out.append(chr(int(arg) % 65536))
+                    val = _signed_arg(arg)
+                    if val is not None:
+                        out.append(chr(val % 65536))
                     i += uc                                  # the fallback characters after \uN
         elif c in "\r\n":
             i += 1
@@ -461,6 +485,8 @@ def extract(name: str, data: bytes, *, want_images: bool, text_limit: int, text_
         return {"error": {"message": str(e)}}
     except (zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError, EOFError) as e:
         return {"error": {"message": f"the file could not be read ({e})"}}
+    except (ValueError, TypeError, OverflowError, MemoryError, IndexError, RecursionError) as e:
+        return {"error": {"message": f"the file could not be read ({type(e).__name__}: {e})"}}
 
 
 def _extract(name: str, data: bytes, *, want_images: bool, text_limit: int, text_only: str | None = None) -> dict:

@@ -49,6 +49,10 @@ public:
     Pick choose(int t_mtp, int lookup_k, int match) const;
     /// After the round: the window it used, the drafts accepted, and the round's time (verify + commit + draft).
     void observe(bool lookup, int t, int accepted, int match, double round_ms);
+    /// Record only a round's timing at its verified row count without updating lookup/MTP acceptance statistics.
+    void observe_round_ms(int t, double round_ms);
+    /// Gently fade a below-prior lookup bucket back toward its prior on skipped matches (also decays win_ for trust).
+    void fade_lookup(int match);
     /// A lookup proposal trusted enough to be verified alone, the drafter not run for the round (its draft time
     /// saved; the drafter's context still follows every verified token): its match is kTrustMatch tokens or longer,
     /// lookup windows of that match length were measured (kTrustN, decayed) with their drafts holding at kTrustQ or
@@ -80,20 +84,24 @@ public:
     /// size that pays best. q[i]: window i's chain.
     void plan(const double* const* q, const int* len, const int* cap, int n, int max_rows, int fixed_rows,
               double fixed_tokens, int* rows) const;
-    /// After a round or step of the cost-aware window: its rows in all and its time (the drafting included).
-    void observe_cost(int rows, double ms);
+    /// After a round or step of the cost-aware window: its rows in all, its time (the drafting included),
+    /// and optionally the tokens committed (used to track global tok/ms for Dinkelbach window sizing).
+    void observe_cost(int rows, double ms, double committed = 0.0);
     /// After a block drafter's window: its drafts' confidences, how many were verified, how many held.
     void observe_drafts(const float* conf, int offered, int accepted);
+    /// Marginal tokens per added verify row required to beat the current step's tokens-per-ms.
+    double marginal_row_cost(int base_rows, double base_tokens) const;
     /// The measured cost of every size, by band: "ctx<8K: 1:41.8(12) 2:44.0(30) ..." (the log's line; empty: none).
     std::string cost_text() const;
 
 private:
     static int bucket(int match);
     double mtp_tokens(int t) const;
-    double row_ms(int rows) const;     // the cost-aware window's cost of a size (never above a larger fresh one's)
+    bool fit_curve(int band, double curve[kMaxT + 1], double& c0, double& c1, double* d_out = nullptr,
+                   bool* fit_ready_out = nullptr) const;
+    double row_ms(int rows) const;     // smooth monotone convex-or-linear cost estimate for this context band
     double sample_cap(int rows) const; // a round time counts as this at most (twice what the size is known to cost)
     bool stale(int rows) const;        // measured, but not for kStale rounds
-    bool unsure(int rows) const;       // fewer than kProbes rounds, or stale
 
     static constexpr int kOddsPos = 8, kOddsBins = 10;   // accept_rate's table: draft position x confidence tenth
 
@@ -103,6 +111,13 @@ private:
     double rounds_ = 0;                                    // observe_cost() calls so far
     std::array<std::array<double, kMaxT + 1>, kBands> cost_{}, cost_n_{};   // round ms by band and window size
     std::array<std::array<double, kMaxT + 1>, kBands> last_{};              // the round each size was last measured
+    struct Fit {
+        double n = 0.0;
+        double sw = 0.0, sx = 0.0, sxx = 0.0, sxxx = 0.0, sxxxx = 0.0;
+        double sy = 0.0, sxy = 0.0, sxxy = 0.0;
+        double ew_tok = 0.0, ew_ms = 0.0;
+    };
+    std::array<Fit, kBands> fit_{};
     std::array<double, kMaxT + 1> mtp_tok_{}, mtp_n_{};    // tokens committed by MTP windows of that size
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
     std::array<double, kBuckets> win_{};                   // lookup windows, decayed (trust())

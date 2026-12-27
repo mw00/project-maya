@@ -344,5 +344,225 @@ class PackGgufTablesAndPlanTest(unittest.TestCase):
             self.assertIn("header ends past the bytes there", cut.stderr)
 
 
+def write_safetensors(path: pathlib.Path, tensors: list):
+    """Minimal safetensors writer: tensors [(name, dtype, shape, nbytes)]."""
+    hdr = {}
+    off = 0
+    chunks = []
+    for i, (name, dtype, shape, nb) in enumerate(tensors):
+        hdr[name] = {"dtype": dtype, "shape": shape, "data_offsets": [off, off + nb]}
+        chunks.append(bytes([(i + 3) % 251]) * nb)
+        off += nb
+    hb = json.dumps(hdr).encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as f:
+        f.write(struct.pack("<Q", len(hb)) + hb)
+        for c in chunks:
+            f.write(c)
+
+
+class PackGgufSafetensorsEngramTest(unittest.TestCase):
+    """tools/ds4/pack_gguf.py --engram pointing at official DeepSeek FP8 safetensors Engram shards."""
+
+    def make_st_dir(self, d: pathlib.Path, rows: int = ROWS, cfg: dict | None = None,
+                    include_scale: bool = True, weight_dt: str = "F8_E4M3") -> pathlib.Path:
+        items = [("layers.1.engram.embed.weight", weight_dt, [rows, HD], rows * HD)]
+        if include_scale:
+            items.append(("layers.1.engram.embed.scale", "F8_E8M0", [rows, HD // 32], rows * (HD // 32)))
+        # Orphan wkv/q/k tensors present in official shards 47/48 must be ignored.
+        items.append(("layers.1.engram.wkv.weight", "F8_E4M3", [4, 32], 128))
+        write_safetensors(d / "model-00047-of-00048.safetensors", items)
+        if cfg is not None:
+            (d / "config.json").write_text(json.dumps(cfg))
+        return d
+
+    def test_fills_missing_engram_from_safetensors_dir(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            m = root / "quant"
+            write_gguf(m / "model-00001-of-00001.gguf", base_kv(split_count=1), trunk_tensors())
+            eg = self.make_st_dir(root / "official", cfg={
+                "text_config": {
+                    "engram_layer_ids": [1],
+                    "engram_num_embeddings": [ROWS],
+                    "engram_head_dim": HD,
+                    "engram_max_ngram_size": 3,
+                    "engram_n_heads": 2,
+                    "engram_pad_token_id": 2,
+                }
+            })
+            out = root / "out"
+            p = run_pack("--model", str(m), "--engram", str(eg), "--out", str(out))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            files, tensors = parse_tensors_txt(out / "tensors.txt")
+            self.assertEqual(files, {0: "model-00001-of-00001.gguf", 1: "../official/model-00047-of-00048.safetensors"})
+            self.assertEqual(tensors["layers.1.engram.embed.weight"][:2], ("F8_E4M3", 1))
+            self.assertEqual(tensors["layers.1.engram.embed.scale"][:2], ("F8_E8M0", 1))
+            self.assertEqual(tensors["layers.1.engram.embed.weight"][4], [ROWS, HD])
+            self.assertEqual(tensors["layers.1.engram.embed.scale"][4], [ROWS, HD // 32])
+            self.assertEqual(tensors["layers.1.engram.wkv.weight"][1], 0)
+
+    def test_replaces_existing_engram_and_drops_empty_shard(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            m = root / "quant"
+            write_gguf(m / "model-00001-of-00002.gguf", base_kv(split_count=2), trunk_tensors())
+            write_gguf(m / "model-00002-of-00002.gguf", {"split.no": (4, 1)},
+                       [("blk.1.engram_embd.weight", 14, [HD, ROWS])])
+            base_out = root / "base"
+            self.assertEqual(run_pack("--model", str(m), "--out", str(base_out)).returncode, 0)
+            base_sha = hashlib.sha256((base_out / "engram.bin").read_bytes()).hexdigest()
+            eg = self.make_st_dir(root / "official")
+            out = root / "out"
+            p = run_pack("--model", str(m), "--engram", str(eg), "--out", str(out))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            files, tensors = parse_tensors_txt(out / "tensors.txt")
+            self.assertEqual(files, {0: "model-00001-of-00002.gguf", 1: "../official/model-00047-of-00048.safetensors"})
+            self.assertEqual(tensors["layers.1.engram.embed.weight"][:2], ("F8_E4M3", 1))
+            self.assertEqual(tensors["layers.1.engram.embed.scale"][:2], ("F8_E8M0", 1))
+            self.assertEqual(hashlib.sha256((out / "engram.bin").read_bytes()).hexdigest(), base_sha)
+
+    def test_single_safetensors_file_and_dry_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            m = root / "quant"
+            write_gguf(m / "model-00001-of-00001.gguf", base_kv(split_count=1), trunk_tensors())
+            eg = self.make_st_dir(root / "official") / "model-00047-of-00048.safetensors"
+            p = run_pack("--model", str(m), "--engram", str(eg), "--dry-run")
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("DRY RUN quant:", p.stdout)
+            self.assertIn("F8_E4M3", p.stdout)
+            self.assertIn("F8_E8M0", p.stdout)
+            self.assertFalse((m / "maya-ds4").exists())
+
+    def test_rejects_mismatched_config_json(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            m = root / "quant"
+            write_gguf(m / "model-00001-of-00001.gguf", base_kv(split_count=1), trunk_tensors())
+            eg = self.make_st_dir(root / "official", cfg={"text_config": {"engram_num_embeddings": [ROWS + 1]}})
+            p = run_pack("--model", str(m), "--engram", str(eg), "--out", str(root / "out"))
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("does not match the GGUF", p.stderr)
+
+    def test_rejects_mismatched_config_json_single_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            m = root / "quant"
+            write_gguf(m / "model-00001-of-00001.gguf", base_kv(split_count=1), trunk_tensors())
+            eg = self.make_st_dir(root / "official", cfg={"text_config": {"engram_num_embeddings": [ROWS + 1]}})
+            shard = eg / "model-00047-of-00048.safetensors"
+            p = run_pack("--model", str(m), "--engram", str(shard), "--out", str(root / "out"))
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("does not match the GGUF", p.stderr)
+
+    def test_rejects_missing_scale_and_wrong_dtype(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            m = root / "quant"
+            write_gguf(m / "model-00001-of-00001.gguf", base_kv(split_count=1), trunk_tensors())
+            eg1 = self.make_st_dir(root / "noscale", include_scale=False)
+            p1 = run_pack("--model", str(m), "--engram", str(eg1), "--out", str(root / "out1"))
+            self.assertNotEqual(p1.returncode, 0)
+            self.assertIn("layers.1.engram.embed.scale", p1.stderr)
+            eg2 = self.make_st_dir(root / "baddt", weight_dt="BF16")
+            p2 = run_pack("--model", str(m), "--engram", str(eg2), "--out", str(root / "out2"))
+            self.assertNotEqual(p2.returncode, 0)
+            self.assertIn("expected F8_E4M3", p2.stderr)
+
+
+class PackGgufDsparkPrunedTest(unittest.TestCase):
+    """End-to-end pack_gguf.py checks for expert-pruned DeepSeek-V4.1-Flash trunks with a DSpark drafter."""
+
+    @staticmethod
+    def parse_ds4_txt(path: pathlib.Path) -> dict[str, str]:
+        out = {}
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if " " in line:
+                k, v = line.split(" ", 1)
+                out[k] = v
+        return out
+
+    def make_model_and_drafter(self, root: pathlib.Path, n_experts: int) -> tuple[pathlib.Path, pathlib.Path]:
+        m = root / "pruned"
+        kv = base_kv(split_count=1)
+        kv[ARCH + ".embedding_length"] = (4, 5120)
+        kv[ARCH + ".block_count"] = (4, 40)
+        kv[ARCH + ".expert_count"] = (4, n_experts)
+        kv[ARCH + ".dspark.target_layers"] = (9, (5, [37, 38, 39]))
+        # Use [1, 128800] BF16 for token_embd.weight so vocab > 128799 while keeping the synthetic GGUF tiny.
+        tensors = [
+            ("token_embd.weight", 30, [1, 128800]),
+            ("output_norm.weight", 0, [D]),
+            ("output.weight", 30, [D, 5]),
+            ("blk.1.engram_embd.weight", 14, [HD, ROWS]),
+            ("blk.1.engram_wkv.weight", 30, [D, HD]),
+            ("blk.1.engram_q.weight", 0, [HD, D]),
+            ("blk.1.engram_k.weight", 0, [HD, D]),
+        ]
+        write_gguf(m / "model-00001-of-00001.gguf", kv, tensors)
+        ddir = root / "dspark"
+        ddir.mkdir(parents=True, exist_ok=True)
+        (ddir / "dspark.bin").write_bytes(b"\0" * (128 * 17 + 8))
+        dtensors = [["mtp.0.attn_norm.weight", "BF16", 0, 8, [4]]] + [
+            ["mtp.0.ffn.experts.%d.w1.weight" % e, "MXFP4", 8 + e * 17, 17, [1, 32]] for e in range(128)
+        ]
+        dj = ddir / "dspark.json"
+        dj.write_text(json.dumps({"tensors": dtensors}), encoding="utf-8")
+        return m, dj
+
+    def test_pruned_v41_flash_trunk_fills_dspark_geometry(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            m, dj = self.make_model_and_drafter(root, n_experts=192)
+            out = root / "pack"
+            p = run_pack("--model", str(m), "--drafter", str(dj), "--out", str(out))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("DeepSeek-V4.1-Flash's own values", p.stdout)
+            geo = self.parse_ds4_txt(out / "ds4.txt")
+            self.assertEqual(
+                {
+                    "dspark_block_size": geo["dspark_block_size"],
+                    "dspark_noise_token_id": geo["dspark_noise_token_id"],
+                    "dspark_markov_rank": geo["dspark_markov_rank"],
+                    "dspark_n_routed_experts": geo["dspark_n_routed_experts"],
+                    "dspark_num_experts_per_tok": geo["dspark_num_experts_per_tok"],
+                    "dspark_target_layer_ids": geo["dspark_target_layer_ids"],
+                },
+                {
+                    "dspark_block_size": "5",
+                    "dspark_noise_token_id": "128799",
+                    "dspark_markov_rank": "256",
+                    "dspark_n_routed_experts": "128",
+                    "dspark_num_experts_per_tok": "3",
+                    "dspark_target_layer_ids": "37,38,39",
+                },
+            )
+            files, tensors = parse_tensors_txt(out / "tensors.txt")
+            self.assertEqual(files, {0: "model-00001-of-00001.gguf", 1: "../dspark/dspark.bin"})
+            self.assertEqual(tensors["mtp.0.attn_norm.weight"][1], 1)
+            self.assertEqual(tensors["mtp.0.ffn.experts.127.w1.weight"][1], 1)
+
+    def test_out_of_range_expert_count_skips_drafter_with_warning(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            m, dj = self.make_model_and_drafter(root, n_experts=512)
+            out = root / "pack"
+            p = run_pack("--model", str(m), "--drafter", str(dj), "--out", str(out))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("WARNING: the DSpark drafter", p.stderr)
+            self.assertIn("dspark_block_size", p.stderr)
+            geo = self.parse_ds4_txt(out / "ds4.txt")
+            self.assertEqual(geo["dspark_block_size"], "0")
+            self.assertEqual(geo["dspark_noise_token_id"], "0")
+            self.assertEqual(geo["dspark_markov_rank"], "0")
+            self.assertEqual(geo["dspark_n_routed_experts"], "0")
+            self.assertEqual(geo["dspark_num_experts_per_tok"], "0")
+            self.assertEqual(geo["dspark_target_layer_ids"], "37,38,39")
+            files, tensors = parse_tensors_txt(out / "tensors.txt")
+            self.assertEqual(files, {0: "model-00001-of-00001.gguf"})
+            self.assertFalse(any(name.startswith("mtp.") for name in tensors))
+
+
 if __name__ == "__main__":
     unittest.main()

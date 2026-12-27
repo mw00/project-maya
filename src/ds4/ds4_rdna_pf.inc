@@ -243,13 +243,49 @@ __device__ __forceinline__ void decode_iq2xxs_32(const uint8_t* blk, float d, in
     for (int p = 0; p < 4; ++p) d4[p] = wv[p];
 }
 
+__device__ __forceinline__ void decode_iq2xxs_32_reg_f16(const uint8_t* blk, float d, int ib, uint4 wv[4],
+                                                         const uint4* __restrict__ Gs16) {
+    const uint8_t* q = blk + 2 + 8 * ib;
+    const uint32_t a0 = ld2(q), a1 = ld2(q + 4);
+    const float dl = d * (float) (2 * (int) (a1 >> 28) + 1) * 0.125f;
+    const __half2 dl2 = __float2half2_rn(dl);
+    auto mul_sign = [&](uint32_t pair_bits, uint32_t smask) __attribute__((always_inline)) -> uint32_t {
+        __half2 h;
+        __builtin_memcpy(&h, &pair_bits, 4);
+        h = __hmul2(h, dl2);
+        uint32_t u;
+        __builtin_memcpy(&u, &h, 4);
+        return u ^ smask;
+    };
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const uint4 g = Gs16[(a0 >> (8 * p)) & 255u];
+        const uint32_t v = (a1 >> (7 * p)) & 127u;
+        const uint32_t sg = v | ((__popc(v) & 1u) << 7);
+        const uint32_t m0 = ((sg & 0x01u) << 15) | ((sg & 0x02u) << 30);
+        const uint32_t m1 = ((sg & 0x04u) << 13) | ((sg & 0x08u) << 28);
+        const uint32_t m2 = ((sg & 0x10u) << 11) | ((sg & 0x20u) << 26);
+        const uint32_t m3 = ((sg & 0x40u) << 9)  | ((sg & 0x80u) << 24);
+        wv[p] = make_uint4(mul_sign(g.x, m0), mul_sign(g.y, m1), mul_sign(g.z, m2), mul_sign(g.w, m3));
+    }
+}
+
+__device__ __forceinline__ void decode_iq2xxs_32_f16(const uint8_t* blk, float d, int ib, uint16_t* dst,
+                                                     const uint4* __restrict__ Gs16) {
+    uint4 wv[4];
+    decode_iq2xxs_32_reg_f16(blk, d, ib, wv, Gs16);
+    uint4* d4 = (uint4*) dst;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) d4[p] = wv[p];
+}
+
 // 128-row, 8-wave (256-thread) RDNA3/4 WMMA prefill kernel: 2 threads/weight row (half decode cycles) & 2x row reuse.
 template <int T, bool GU, bool L1G = false, bool FastFrag = false>
 __global__ void __launch_bounds__(256) set_rdna_pf_128_kernel(const SetArgs a) {
 #if defined(MAYA_RDNA_WMMA)
     using namespace maya::kernels;
     constexpr int BM = 128;
-    constexpr int kTabN = (L1G && T == kIQ1_S) ? 1 : (Ty<T>::TAB > 0 ? Ty<T>::TAB : 1);
+    constexpr int kTabN = (L1G && T == kIQ1_S) ? 1 : (L1G && T == kIQ2_XXS) ? 1024 : (Ty<T>::TAB > 0 ? Ty<T>::TAB : 1);
     __shared__ __align__(16) uint16_t Xs[BM * kLd];
     __shared__ __align__(16) uint16_t Ws[kBN * kLd];
     __shared__ __align__(16) uint32_t Gs[kTabN];
@@ -281,7 +317,16 @@ __global__ void __launch_bounds__(256) set_rdna_pf_128_kernel(const SetArgs a) {
     if constexpr (T == kIQ1_S) {
         if constexpr (!L1G) load_tab<T>(Gs);
     } else if constexpr (T == kIQ2_XXS) {
-        load_tab<T>(Gs);
+        if constexpr (L1G) {
+            const uint2 g = ((const uint2*) iq2xxs_grid)[tid];
+            ((uint4*) Gs)[tid] = make_uint4(
+                pack_h2((float) (g.x & 255u), (float) ((g.x >> 8) & 255u)),
+                pack_h2((float) ((g.x >> 16) & 255u), (float) ((g.x >> 24) & 255u)),
+                pack_h2((float) (g.y & 255u), (float) ((g.y >> 8) & 255u)),
+                pack_h2((float) ((g.y >> 16) & 255u), (float) ((g.y >> 24) & 255u)));
+        } else {
+            load_tab<T>(Gs);
+        }
     } else if constexpr (T == kIQ3_XXS) {
         Gs[tid] = iq3xxs_grid[tid];
     } else {
@@ -388,7 +433,8 @@ __global__ void __launch_bounds__(256) set_rdna_pf_128_kernel(const SetArgs a) {
             for (int s = 0; s < 4; ++s) {
                 const int ks = 4 * kb + s;
                 uint4 wv[4];
-                decode_iq2xxs_32_reg(blk, d, 2 * s + wh, wv, Gs);
+                if constexpr (L1G) decode_iq2xxs_32_reg_f16(blk, d, 2 * s + wh, wv, (const uint4*) Gs);
+                else decode_iq2xxs_32_reg(blk, d, 2 * s + wh, wv, Gs);
                 lds_sync();
                 x_store();
 #pragma unroll
@@ -483,7 +529,7 @@ __global__ void __launch_bounds__(128) set_rdna_pf_kernel(const SetArgs a) {
     using namespace maya::kernels;
     constexpr int BM = 32 * G;
     constexpr int XV = 2 * G;
-    constexpr int kTabN = (L1G && T == kIQ1_S) ? 1 : (T == kIQ1_S ? 2048 : (T == kIQ2_XXS ? 512 : (T == kIQ3_XXS ? 256 : 4)));
+    constexpr int kTabN = (L1G && T == kIQ1_S) ? 1 : (T == kIQ1_S ? 2048 : (T == kIQ2_XXS ? (L1G ? 1024 : 512) : (T == kIQ3_XXS ? 256 : 4)));
     __shared__ __align__(16) uint16_t Xs[BM * kLd];
     __shared__ __align__(16) uint16_t Ws[kBN * kLd];
     __shared__ __align__(16) uint32_t Gs[kTabN];
@@ -518,9 +564,20 @@ __global__ void __launch_bounds__(128) set_rdna_pf_kernel(const SetArgs a) {
             for (int i = tid; i < 512; i += 128) s4[i] = g4[i];
         }
     } else if constexpr (T == kIQ2_XXS) {
-        const uint4* g4 = (const uint4*) iq2xxs_grid;
-        uint4* s4 = (uint4*) Gs;
-        for (int i = tid; i < 128; i += 128) s4[i] = g4[i];
+        if constexpr (L1G) {
+            for (int i = tid; i < 256; i += 128) {
+                const uint2 g = ((const uint2*) iq2xxs_grid)[i];
+                ((uint4*) Gs)[i] = make_uint4(
+                    pack_h2((float) (g.x & 255u), (float) ((g.x >> 8) & 255u)),
+                    pack_h2((float) ((g.x >> 16) & 255u), (float) ((g.x >> 24) & 255u)),
+                    pack_h2((float) (g.y & 255u), (float) ((g.y >> 8) & 255u)),
+                    pack_h2((float) ((g.y >> 16) & 255u), (float) ((g.y >> 24) & 255u)));
+            }
+        } else {
+            const uint4* g4 = (const uint4*) iq2xxs_grid;
+            uint4* s4 = (uint4*) Gs;
+            for (int i = tid; i < 128; i += 128) s4[i] = g4[i];
+        }
     } else if constexpr (T == kIQ3_XXS) {
         for (int i = tid; i < 256; i += 128) Gs[i] = iq3xxs_grid[i];
     } else {
@@ -630,8 +687,13 @@ __global__ void __launch_bounds__(128) set_rdna_pf_kernel(const SetArgs a) {
                 const int ks = 4 * kb + s;
                 if (ks > 0) lds_sync();
                 x_store();
-                decode_iq2xxs_32(blk, d, 2 * s, Ws + tid * kLd, Gs);
-                decode_iq2xxs_32(blk, d, 2 * s + 1, Ws + tid * kLd + 32, Gs);
+                if constexpr (L1G) {
+                    decode_iq2xxs_32_f16(blk, d, 2 * s, Ws + tid * kLd, (const uint4*) Gs);
+                    decode_iq2xxs_32_f16(blk, d, 2 * s + 1, Ws + tid * kLd + 32, (const uint4*) Gs);
+                } else {
+                    decode_iq2xxs_32(blk, d, 2 * s, Ws + tid * kLd, Gs);
+                    decode_iq2xxs_32(blk, d, 2 * s + 1, Ws + tid * kLd + 32, Gs);
+                }
                 lds_sync();
                 if (ks + 1 < nk) x_load(ks + 1);
                 products();
@@ -738,15 +800,19 @@ static bool enabled() {
 
 template <int T, bool GU, int EPI>
 bool try_launch(const SetArgs& a, unsigned grid_z, cudaStream_t s) {
-#if !defined(MAYA_DS4_IQ_ONLY)
-    if constexpr ((T == kIQ1_S || T == kIQ2_XXS) && EPI == 0) {
+    if constexpr ((T == kIQ1_S || T == kIQ2_XXS || T == kIQ3_XXS || T == kIQ4_XS) && EPI == 0) {
         static const int opt_env = [] {
             const char* v = std::getenv("DS4_IQ1_RDNA_PF");
             if (v == nullptr || v[0] == '\0') return 6;   // default auto on HIP RDNA3/4 (DS4_IQ1_RDNA_PF=0: off)
             if (std::strcmp(v, "auto") == 0) return 6;
             return std::atoi(v);
         }();
-        if (opt_env <= 0 || !enabled() || !tc_ok() || a.tiles || (GU && a.act != kActSwiglu)) return false;
+        if (opt_env <= 0 || !enabled() || !tc_ok() || (GU && a.act != kActSwiglu)) return false;
+        const int K = GU ? a.n_embd : a.n_ff;
+        const int N = GU ? a.n_ff : a.n_embd;
+        constexpr int bn = GU ? 64 : 128;
+        if (K <= 0 || K % 256 || N <= 0 || N % bn || !a.xh || ((uintptr_t) a.xh & 15u) || (a.ldx & 7))
+            return false;
         int opt = opt_env;
         if (opt == 6) {
             // Adaptive tiering per active device: integrated / lower-CU GPUs prefer BM=64 max occupancy (opt=5),
@@ -756,10 +822,10 @@ bool try_launch(const SetArgs& a, unsigned grid_z, cudaStream_t s) {
             if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
                 int m = per_dev[dev].load(std::memory_order_relaxed);
                 if (m == 0) {
-                    int sms = 0, integ = 0;
-                    (void) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+                    int integ = 0;
                     (void) cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev);
-                    m = (integ != 0 || (sms > 0 && sms <= 60)) ? 5 : 4;
+                    const int cus = dev_effective_cus(dev);
+                    m = (integ != 0 || (cus > 0 && cus <= 60)) ? 5 : 4;
                     per_dev[dev].store(m, std::memory_order_relaxed);
                 }
                 opt = m;
@@ -767,15 +833,10 @@ bool try_launch(const SetArgs& a, unsigned grid_z, cudaStream_t s) {
                 opt = 4;
             }
         }
-        const int K = GU ? a.n_embd : a.n_ff;
-        const int N = GU ? a.n_ff : a.n_embd;
-        constexpr int bn = GU ? 64 : 128;
-        if (K <= 0 || K % 256 || N <= 0 || N % bn || !a.xh || ((uintptr_t) a.xh & 15u) || (a.ldx & 7))
-            return false;
         // opt=1: single-launch BM=32/64/128 by max_rows; opt=2: cap at BM=64; opt=3: BM=128 only;
         // opt=4: 3-tier per-expert row-count split (<=32 -> BM=32, 33..64 -> BM=64, 65+ -> BM=128);
         // opt=5: 2-tier per-expert row-count split (<=32 -> BM=32, 33+ -> BM=64, max occupancy).
-        if (opt == 4 || opt == 5) {
+        if (!a.tiles && (opt == 4 || opt == 5)) {
             static const bool compact_on = [] {
                 const char* e = std::getenv("DS4_IQ1_COMPACT");
                 return e == nullptr || e[0] == '\0' ? true : std::atoi(e) != 0;   // default on (DS4_IQ1_COMPACT=0: off)
@@ -806,21 +867,56 @@ bool try_launch(const SetArgs& a, unsigned grid_z, cudaStream_t s) {
                 const char* pf = std::getenv("DS4_PROMPT_FAST");
                 return pf != nullptr && std::atoi(pf) != 0;
             }();
-            const bool ffrag_on = ffrag_env && a.max_rows >= 32;
+            static const bool iq2_fast_deq = [] {
+                const char* e = std::getenv("DS4_IQ2_FAST_DEQ");
+                return e == nullptr || e[0] == '\0' ? true : std::atoi(e) != 0;
+            }();
+            static const bool iq2_ffrag = [] {
+                if (const char* e = std::getenv("DS4_IQ1_FAST_FRAG"); e != nullptr && e[0] != '\0')
+                    return std::atoi(e) != 0;
+                return true;
+            }();
+            const bool ffrag_on = (T == kIQ2_XXS ? iq2_ffrag : ffrag_env) && a.max_rows >= 32;
             const auto launch_bm = [&](dim3 grid, const SetArgs& ta, int bm) {
                 if (bm == 128) {
-                    if (T == kIQ1_S && ffrag_on && l1g_on) set_rdna_pf_128_kernel<T, GU, true, true><<<grid, 256, 0, s>>>(ta);
-                    else if (T == kIQ1_S && ffrag_on) set_rdna_pf_128_kernel<T, GU, false, true><<<grid, 256, 0, s>>>(ta);
-                    else set_rdna_pf_128_kernel<T, GU, false, false><<<grid, 256, 0, s>>>(ta);
+                    if constexpr (T == kIQ1_S) {
+                        if (ffrag_on && l1g_on) set_rdna_pf_128_kernel<T, GU, true, true><<<grid, 256, 0, s>>>(ta);
+                        else if (ffrag_on) set_rdna_pf_128_kernel<T, GU, false, true><<<grid, 256, 0, s>>>(ta);
+                        else set_rdna_pf_128_kernel<T, GU, false, false><<<grid, 256, 0, s>>>(ta);
+                    } else if constexpr (T == kIQ2_XXS) {
+                        if (iq2_fast_deq && ffrag_on) set_rdna_pf_128_kernel<T, GU, true, true><<<grid, 256, 0, s>>>(ta);
+                        else if (iq2_fast_deq) set_rdna_pf_128_kernel<T, GU, true, false><<<grid, 256, 0, s>>>(ta);
+                        else if (ffrag_on) set_rdna_pf_128_kernel<T, GU, false, true><<<grid, 256, 0, s>>>(ta);
+                        else set_rdna_pf_128_kernel<T, GU, false, false><<<grid, 256, 0, s>>>(ta);
+                    } else {
+                        set_rdna_pf_128_kernel<T, GU, false, false><<<grid, 256, 0, s>>>(ta);
+                    }
                 } else if (bm == 64) {
-                    if (l1g_on && T == kIQ1_S) {
-                        if (ffrag_on) set_rdna_pf_kernel<T, GU, 2, true, true><<<grid, 128, 0, s>>>(ta);
-                        else set_rdna_pf_kernel<T, GU, 2, true, false><<<grid, 128, 0, s>>>(ta);
-                    } else
+                    if constexpr (T == kIQ1_S) {
+                        if (l1g_on && ffrag_on) set_rdna_pf_kernel<T, GU, 2, true, true><<<grid, 128, 0, s>>>(ta);
+                        else if (l1g_on) set_rdna_pf_kernel<T, GU, 2, true, false><<<grid, 128, 0, s>>>(ta);
+                        else if (ffrag_on) set_rdna_pf_kernel<T, GU, 2, false, true><<<grid, 128, 0, s>>>(ta);
+                        else set_rdna_pf_kernel<T, GU, 2, false, false><<<grid, 128, 0, s>>>(ta);
+                    } else if constexpr (T == kIQ2_XXS) {
+                        if (iq2_fast_deq && ffrag_on) set_rdna_pf_kernel<T, GU, 2, true, true><<<grid, 128, 0, s>>>(ta);
+                        else if (iq2_fast_deq) set_rdna_pf_kernel<T, GU, 2, true, false><<<grid, 128, 0, s>>>(ta);
+                        else if (ffrag_on) set_rdna_pf_kernel<T, GU, 2, false, true><<<grid, 128, 0, s>>>(ta);
+                        else set_rdna_pf_kernel<T, GU, 2, false, false><<<grid, 128, 0, s>>>(ta);
+                    } else {
                         set_rdna_pf_kernel<T, GU, 2, false, false><<<grid, 128, 0, s>>>(ta);
+                    }
                 } else {
-                    if (ffrag_on && T == kIQ1_S) set_rdna_pf_kernel<T, GU, 1, false, true><<<grid, 128, 0, s>>>(ta);
-                    else set_rdna_pf_kernel<T, GU, 1, false, false><<<grid, 128, 0, s>>>(ta);
+                    if constexpr (T == kIQ1_S) {
+                        if (ffrag_on) set_rdna_pf_kernel<T, GU, 1, false, true><<<grid, 128, 0, s>>>(ta);
+                        else set_rdna_pf_kernel<T, GU, 1, false, false><<<grid, 128, 0, s>>>(ta);
+                    } else if constexpr (T == kIQ2_XXS) {
+                        if (iq2_fast_deq && ffrag_on) set_rdna_pf_kernel<T, GU, 1, true, true><<<grid, 128, 0, s>>>(ta);
+                        else if (iq2_fast_deq) set_rdna_pf_kernel<T, GU, 1, true, false><<<grid, 128, 0, s>>>(ta);
+                        else if (ffrag_on) set_rdna_pf_kernel<T, GU, 1, false, true><<<grid, 128, 0, s>>>(ta);
+                        else set_rdna_pf_kernel<T, GU, 1, false, false><<<grid, 128, 0, s>>>(ta);
+                    } else {
+                        set_rdna_pf_kernel<T, GU, 1, false, false><<<grid, 128, 0, s>>>(ta);
+                    }
                 }
             };
             const auto run_tier = [&](int t_le, int t_ge, int bm) {
@@ -889,7 +985,7 @@ bool try_launch(const SetArgs& a, unsigned grid_z, cudaStream_t s) {
             }
             return true;
         }
-        const bool use128 = (opt == 3) || (opt == 1 && a.max_rows > 64);
+        const bool use128 = (opt == 3) || ((opt == 1 || opt == 4) && a.max_rows > 64);
         const bool use64 = !use128 && a.max_rows > 32;
         const int bm = use128 ? 128 : (use64 ? 64 : 32);
         const dim3 grid = (a.tiles != nullptr && a.n_tiles > 0)
@@ -908,39 +1004,36 @@ bool try_launch(const SetArgs& a, unsigned grid_z, cudaStream_t s) {
         }();
         const bool ffrag_on = ffrag_env && a.max_rows >= 32;
         if (use128) {
-            if (T == kIQ1_S && ffrag_on && l1g_on) set_rdna_pf_128_kernel<T, GU, true, true><<<grid, 256, 0, s>>>(a);
-            else if (T == kIQ1_S && ffrag_on) set_rdna_pf_128_kernel<T, GU, false, true><<<grid, 256, 0, s>>>(a);
-            else set_rdna_pf_128_kernel<T, GU, false, false><<<grid, 256, 0, s>>>(a);
+            if constexpr (T == kIQ1_S) {
+                if (ffrag_on && l1g_on) set_rdna_pf_128_kernel<T, GU, true, true><<<grid, 256, 0, s>>>(a);
+                else if (ffrag_on) set_rdna_pf_128_kernel<T, GU, false, true><<<grid, 256, 0, s>>>(a);
+                else set_rdna_pf_128_kernel<T, GU, false, false><<<grid, 256, 0, s>>>(a);
+            } else if constexpr (T == kIQ2_XXS) {
+                if (ffrag_on) set_rdna_pf_128_kernel<T, GU, false, true><<<grid, 256, 0, s>>>(a);
+                else set_rdna_pf_128_kernel<T, GU, false, false><<<grid, 256, 0, s>>>(a);
+            } else {
+                set_rdna_pf_128_kernel<T, GU, false, false><<<grid, 256, 0, s>>>(a);
+            }
         } else if (use64) {
-            if (l1g_on && T == kIQ1_S) {
-                if (ffrag_on) set_rdna_pf_kernel<T, GU, 2, true, true><<<grid, 128, 0, s>>>(a);
-                else set_rdna_pf_kernel<T, GU, 2, true, false><<<grid, 128, 0, s>>>(a);
-            } else
+            if constexpr (T == kIQ1_S) {
+                if (l1g_on && ffrag_on) set_rdna_pf_kernel<T, GU, 2, true, true><<<grid, 128, 0, s>>>(a);
+                else if (l1g_on) set_rdna_pf_kernel<T, GU, 2, true, false><<<grid, 128, 0, s>>>(a);
+                else if (ffrag_on) set_rdna_pf_kernel<T, GU, 2, false, true><<<grid, 128, 0, s>>>(a);
+                else set_rdna_pf_kernel<T, GU, 2, false, false><<<grid, 128, 0, s>>>(a);
+            } else if constexpr (T == kIQ2_XXS) {
+                if (ffrag_on) set_rdna_pf_kernel<T, GU, 2, false, true><<<grid, 128, 0, s>>>(a);
+                else set_rdna_pf_kernel<T, GU, 2, false, false><<<grid, 128, 0, s>>>(a);
+            } else {
                 set_rdna_pf_kernel<T, GU, 2, false, false><<<grid, 128, 0, s>>>(a);
+            }
         } else {
-            if (ffrag_on && T == kIQ1_S) set_rdna_pf_kernel<T, GU, 1, false, true><<<grid, 128, 0, s>>>(a);
-            else set_rdna_pf_kernel<T, GU, 1, false, false><<<grid, 128, 0, s>>>(a);
+            if constexpr (T == kIQ1_S || T == kIQ2_XXS) {
+                if (ffrag_on) set_rdna_pf_kernel<T, GU, 1, false, true><<<grid, 128, 0, s>>>(a);
+                else set_rdna_pf_kernel<T, GU, 1, false, false><<<grid, 128, 0, s>>>(a);
+            } else {
+                set_rdna_pf_kernel<T, GU, 1, false, false><<<grid, 128, 0, s>>>(a);
+            }
         }
-        return true;
-    }
-#endif
-    if constexpr ((T == kIQ3_XXS || T == kIQ4_XS) && EPI == 0) {
-        if (!enabled()) return false;
-        if (GU && a.act != kActSwiglu) return false;
-        const int K = GU ? a.n_embd : a.n_ff;
-        const int N = GU ? a.n_ff : a.n_embd;
-        const int bn = GU ? 64 : 128;
-        if (K <= 0 || (K & 255) != 0 || N <= 0 || (N % bn) != 0) return false;
-        if (a.xh == nullptr || (((uintptr_t) a.xh & 15u) != 0) || (a.ldx & 7) != 0) return false;
-        const bool use128 = a.max_rows > 64;
-        const bool use64 = !use128 && a.max_rows > 32;
-        const int bm = use128 ? 128 : (use64 ? 64 : 32);
-        const dim3 grid = (a.tiles != nullptr && a.n_tiles > 0)
-                              ? dim3((unsigned) (N / bn), (unsigned) a.n_tiles, 1u)
-                              : dim3((unsigned) ((a.max_rows + bm - 1) / bm), (unsigned) (N / bn), grid_z);
-        if (use128) set_rdna_pf_128_kernel<T, GU><<<grid, 256, 0, s>>>(a);
-        else if (use64) set_rdna_pf_kernel<T, GU, 2><<<grid, 128, 0, s>>>(a);
-        else set_rdna_pf_kernel<T, GU, 1><<<grid, 128, 0, s>>>(a);
         return true;
     }
     return false;

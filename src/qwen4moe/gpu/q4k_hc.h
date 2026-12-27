@@ -225,6 +225,7 @@ Q4_DEV void q4k_hc_combine(const q4_item & it, unsigned char * lds, const q4a_hc
     *p              = b + *p;
 }
 
+#if !defined(__METAL_VERSION__)  // the host side: the Metal compiler reads only the kernels above
 // ----------------------------------------------------------------------------------------------------------------
 // host side of the launchers (gpu/q4g_hc.cu, sycl/q4s_hc.cpp)
 
@@ -296,3 +297,4 @@ void q4g_hc_mix_gate(q4g_stream_t s, const q4a_hc_mix_gate & a);
 void q4g_hc_combine(q4g_stream_t s, const q4a_hc_combine & a, bool prompt_fast = false);
 void q4g_hc_check();  // at context creation (rule R4): every instance runs NT threads on the current device
 #endif
+#endif  // !__METAL_VERSION__

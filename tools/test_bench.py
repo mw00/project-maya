@@ -189,6 +189,17 @@ class BenchStandard(unittest.TestCase):
         self.assertEqual(MB.stats([]), (0.0, 0.0, 0.0))
         self.assertEqual(MB.fmt_stats((61.2, 60.8, 61.5)), "61.2 (60.8-61.5)")
 
+    def test_gpu_summary_on_a_mac_names_the_chip_and_macos(self):
+        mac = [{"index": 0, "name": "Apple M4 Max", "vram_gb": 108.8, "unified_gb": 128.0, "vendor": "apple"}]
+        with patch.object(MB.platform, "mac_ver", return_value=("27.3", ("", "", ""), "arm64")):
+            self.assertEqual(MB.gpu_summary("metal", mac), ("Apple M4 Max 128 GB", "macOS 27.3"))
+            self.assertEqual(MB.gpu_summary("metal", []), ("Apple GPU", "macOS 27.3"))
+        with patch.object(MB.platform, "mac_ver", return_value=("", ("", "", ""), "")):
+            self.assertEqual(MB.gpu_summary("metal", mac[:1]), ("Apple M4 Max 128 GB", "?"))
+        self.assertEqual(MB.gpu_summary("cuda", []), ("?", "?"))
+        self.assertEqual(MB.gpu_summary("cuda", [{"name": "Tesla V100-PCIE-32GB", "driver": "580.178.04"}] * 3),
+                         ("3x Tesla V100-PCIE-32GB", "580.178.04"))
+
     def test_record_round_trip(self):
         r = {"machine": "jupiter", "gpus": "3x Tesla V100-PCIE-32GB", "driver": "580.178.04",
              "model": "glm-5.3-flash Maya-S-v2-IQ2_XXS", "config": "32K MTP", "commit": "ead35d2b",
@@ -262,6 +273,30 @@ class BenchStandard(unittest.TestCase):
             with patch.object(MB, "on_windows", return_value=False):
                 self.assertEqual(MB.machine_quiet("cuda", [0]), ["GPU 0 is in use (pid 1780 dwm.exe)",
                                                                  "GPU 0 is in use (pid 10680 notes.exe)"])
+
+    def test_machine_quiet_reads_the_mac_gpu(self):
+        # (ioreg's answer as an M4 Max gives it; a job working in bursts shows in one reading of four)
+        def ioreg(pct):
+            return ('+-o AGXAcceleratorG16X  <class AGXAcceleratorG16X, registered, matched, active, busy 0>\n'
+                    '      "PerformanceStatistics" = {"Tiler Utilization %"=4,"Renderer Utilization %"=70,'
+                    f'"Device Utilization %"={pct},"SplitSceneCount"=0}}\n')
+        self.assertEqual(MB.metal_utilization(ioreg(82)), 82)
+        self.assertIsNone(MB.metal_utilization(""))
+        self.assertEqual(MB.gpus_busy_metal([6, 7, 19, None]), [])
+        self.assertEqual(MB.gpus_busy_metal([None, None]), [])
+        self.assertEqual(MB.gpus_busy_metal([6, 82, None, 7]), [(0, "82% busy, the highest of 3 readings")])
+        for answers, want in (([6, 7, 6, 7], []),
+                              ([6, 82, 7, 6], ["GPU 0 is in use (82% busy, the highest of 4 readings)"])):
+            asked = []
+            with patch.object(MB, "_out", side_effect=lambda cmd, timeout=15: asked.append(cmd) or
+                              ioreg(answers[len(asked) - 1])), \
+                    patch.object(MB.time, "sleep") as slept, patch.object(MB, "cpu_load_now", return_value=None), \
+                    patch.object(MB, "held_locks", return_value=[]), patch.object(MB, "HOT_FLAGS", ()), \
+                    patch.dict(MB.os.environ, {"MAYA_HOT_FLAG": ""}):
+                self.assertEqual(MB.machine_quiet("metal", [0]), want)
+            self.assertEqual(len(asked), MB.METAL_READS)
+            self.assertEqual(asked[0][0], "ioreg")
+            self.assertEqual(slept.call_count, MB.METAL_READS - 1)
 
     def test_busy_gpus_linux_stays_strict(self):
         # (Linux: any compute app on our GPU counts, whatever its name or memory; memory in use alone does not)

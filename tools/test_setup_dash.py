@@ -109,6 +109,20 @@ class Boxes(unittest.TestCase):
         for other in ("Pinned RAM", "SSD only", "From SSD"):        # (GLM's names: not this engine's)
             self.assertNotIn(other, out)
 
+    def test_qwen4moe_tiers_use_startup_counts_until_live_counts_arrive(self):
+        engine = {"engine_kind": "qwen4moe", "backend": "cuda", "experts": 10240,
+                  "expert_slots": "1792", "ram_slots": "8448"}
+        for now in (None, {"vram_hit": 0.73}):
+            with self.subTest(now=now):
+                out = text(D.tiers({"engine": engine, "tiers": {"now": now}}, 120), 122)
+                self.assertRegex(out, r"VRAM\s+1,792")
+                self.assertRegex(out, r"RAM\s+8,448")
+                self.assertRegex(out, r"Model file \(in place\)\s+0\b")
+        out = text(D.tiers({"engine": engine, "tiers": {"now": {"vram_used": 0}}}, 120), 122)
+        self.assertRegex(out, r"VRAM\s+0\b")
+        self.assertRegex(out, r"RAM\s+8,448")
+        self.assertRegex(out, r"Model file \(in place\)\s+1,792")
+
     def test_the_tiers_bar_fits_when_the_tiers_overlap(self):   # (Maya-L on 9 GPUs: 10,813 + 1,571 of 12,096)
         now = {**METRICS["tiers"]["now"], "vram_used": 10813, "ram_used": 1571}
         m = {**METRICS, "engine": {**METRICS["engine"], "experts": 12096}, "tiers": {**METRICS["tiers"], "now": now}}

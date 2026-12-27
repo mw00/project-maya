@@ -12,7 +12,7 @@
 //   q4fb_moe_x     the prefill's gathered FFN input: y[slot][:] = a[slot / k0][:]
 //   q4fb_moe_comb  y[t][:] = sum_j a[t * k0 + j][:] * wts[t][j] + b[t][:]
 #pragma once
-#include "../q4_dev_forward.h"
+#include "q4a_fb.h"
 #include "../q4_exact.h"
 #include "q4_gpu.h"
 
@@ -62,9 +62,10 @@ template <int OP> Q4_DEV void q4fb_elementwise(const q4_item & it, const q4a_fb 
             const uint16_t * const ab  = reinterpret_cast<const uint16_t *>(a.a);
             float                  acc = 0.0f;
             for (int32_t j = 0; j < a.k_il; ++j) {
-                const float v = q4_bf16_to_f32(ab[(int64_t) (r * a.k0 + j) * a.n + i]) *
-                                a.wts[(int64_t) r * a.lwt + j];
-                acc           = j == 0 ? v : acc + v;
+                const int32_t slot = r * a.k0 + j;
+                const int32_t row  = (a.idx != nullptr) ? a.idx[slot] : slot;
+                const float   v    = q4_bf16_to_f32(ab[(int64_t) row * a.n + i]) * a.wts[(int64_t) r * a.lwt + j];
+                acc                = j == 0 ? v : acc + v;
             }
             a.y[(int64_t) r * a.n + i] = acc + a.b[(int64_t) r * a.n + i];
         }
@@ -85,8 +86,10 @@ template <bool BF16> Q4_DEV void q4fb_moe_comb_vec4(const q4_item & it, const q4
         const float w = a.wts[(int64_t) r * a.lwt + j];
         float       x0, x1, x2, x3;
         if constexpr (BF16) {
-            const uint16_t * const p = reinterpret_cast<const uint16_t *>(a.a) + (int64_t) (r * a.k0 + j) * a.n +
-                                       (int64_t) i4 * 4;
+            const int32_t          slot = r * a.k0 + j;
+            const int32_t          row  = (a.idx != nullptr) ? a.idx[slot] : slot;
+            const uint16_t * const p    = reinterpret_cast<const uint16_t *>(a.a) + (int64_t) row * a.n +
+                                          (int64_t) i4 * 4;
 #if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
             const uint2 u = *reinterpret_cast<const uint2 *>(p);
             x0            = q4_bf16_to_f32((uint16_t) (u.x & 0xFFFFu));

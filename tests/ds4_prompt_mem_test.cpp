@@ -236,6 +236,69 @@ int main() {
             }
         }
     }
+    {   // UMA / post-VRAM warm_bytes clamping and page-cache expert residency reporting
+        const uint64_t GiB = 1ull << 30, unknown = ~uint64_t{0};
+        // 128 GiB Strix Halo (shared UMA): pre-place_experts warm_bytes was 40.5 GiB, but after allocating ~99 GiB of
+        // GTT VRAM only 15 GiB of MemAvailable remains beside an 8 GiB margin -> warm_bytes clamps to 7 GiB.
+        CHECK(d::clamp_warm_bytes(41 * GiB, 15 * GiB, 8 * GiB, 41 * GiB) == 7 * GiB);
+        // If post-VRAM MemAvailable is at or below the margin, warm_bytes clamps to 0 (never negative / wrap).
+        CHECK(d::clamp_warm_bytes(41 * GiB, 6 * GiB, 8 * GiB, 41 * GiB) == 0);
+        // Discrete GPU with plenty of RAM: bounded only by actual non-VRAM expert need.
+        CHECK(d::clamp_warm_bytes(60 * GiB, 150 * GiB, 8 * GiB, 40 * GiB) == 40 * GiB);
+        // Unknown avail (~0): preserves min(warm_bytes, need).
+        CHECK(d::clamp_warm_bytes(50 * GiB, unknown, 8 * GiB, 40 * GiB) == 40 * GiB);
+        // Page-cache expert count: Linux measured mincore takes precedence and clamps to [0, cpu_experts].
+        const double blob = 9.13 * 1048576.0;   // ~9.13 MiB/expert (DeepSeek)
+        CHECK(d::page_cache_ram_experts(4492, blob, 40 * GiB, 10 * GiB, 920) == 920);
+        CHECK(d::page_cache_ram_experts(4492, blob, 40 * GiB, 10 * GiB, 9999) == 4492);
+        CHECK(d::page_cache_ram_experts(4492, blob, 40 * GiB, 10 * GiB, 0) == 0);
+        // Windows / fallback (measured_resident < 0): capped by min(warm_bytes, avail_now).
+        const int win_n = d::page_cache_ram_experts(4492, blob, 40 * GiB, 7 * GiB, -1);
+        CHECK(win_n > 750 && win_n < 850);
+        // When warm_bytes was already re-clamped to 7 GiB and 12 GiB is free, uses warm_bytes.
+        const int win_n2 = d::page_cache_ram_experts(4492, blob, 7 * GiB, 12 * GiB, -1);
+        CHECK(win_n2 == win_n);
+        // Unknown avail (~0) falls back to warm_bytes; zero cpu_experts or blob returns 0.
+        CHECK(d::page_cache_ram_experts(0, blob, 7 * GiB, 12 * GiB, -1) == 0);
+        CHECK(d::page_cache_ram_experts(4492, 0.0, 7 * GiB, 12 * GiB, -1) == 0);
+    }
+    {   // #1815: GGUF uneven TP member slices must be multiples of kGgufExpertTile (BN = 64 in mx_geometry)
+        int bad = -1;
+        // MXFP4 / IQ4_NL (blk = 32) on DeepSeek n_ff = 2304:
+        // --tp 8 gives n_ff = 288 (4.5 tiles of 64) -> rejected, bad_slice = 288
+        CHECK(!d::gguf_tp_splitb_ok(2304, 32, 8, &bad) && bad == 288);
+        // --tp 5 gives 480 / 448 and --tp 7 gives 352 / 320 -> rejected on the unaligned slice
+        CHECK(!d::gguf_tp_splitb_ok(2304, 32, 5, &bad) && bad == 480);
+        CHECK(!d::gguf_tp_splitb_ok(2304, 32, 7, &bad) && bad == 352);
+        // --tp 2 (1152), 3 (768), 4 (576), 6 (384), 9 (256) are all multiples of 64 -> accepted
+        for (int w : {1, 2, 3, 4, 6, 9}) CHECK(d::gguf_tp_splitb_ok(2304, 32, w, &bad) && bad == 0);
+        // 256-value expert types (Maya-XS/S/M, IQ1..Q4_K): every whole block is already a multiple of 64
+        for (int w = 1; w <= 9; ++w) CHECK(d::gguf_tp_splitb_ok(2304, 256, w, &bad) && bad == 0);
+        CHECK(!d::gguf_tp_splitb_ok(2304, 256, 10, &bad) && bad == 0);   // (fewer blocks than members)
+        // Fallback width simulation for --tp 8 with heads=64, o_groups=8:
+        // even mode (default): drops to 2 (1152 % 128 == 0); uneven mode: drops to 4 (576 % 64 == 0)
+        int tp_even = 8;
+        while (tp_even > 1 && (!d::gguf_tp_ff_fits(2304, 32, tp_even, false) || 64 % tp_even != 0 || 8 % tp_even != 0))
+            --tp_even;
+        CHECK(tp_even == 2);
+        int tp_uneven = 8;
+        while (tp_uneven > 1 && (!d::gguf_tp_ff_fits(2304, 32, tp_uneven, true) || 64 % tp_uneven != 0 || 8 % tp_uneven != 0))
+            --tp_uneven;
+        CHECK(tp_uneven == 4);
+        // DS4_TP_SHARES: catches unaligned member slices and accepts valid 64-aligned ones
+        const int s_bad8[8] = {1, 1, 1, 1, 1, 1, 1, 1};           // 288 each -> invalid
+        CHECK(!d::gguf_tp_shares_ok(2304, 32, s_bad8, 8, &bad) && bad == 288);
+        const int s_ok8[8] = {5, 5, 5, 5, 4, 4, 4, 4};            // 320 / 256 -> valid (sum 36, unit 64)
+        CHECK(d::gguf_tp_shares_ok(2304, 32, s_ok8, 8, &bad) && bad == 0);
+        const int s_bad2[2] = {5, 3};                             // 1440 / 864 -> invalid (sum 8, unit 288)
+        CHECK(!d::gguf_tp_shares_ok(2304, 32, s_bad2, 2, &bad) && bad == 1440);
+        const int s_ok2[2] = {3, 1};                              // 1728 / 576 -> valid (sum 4, unit 576)
+        CHECK(d::gguf_tp_shares_ok(2304, 32, s_ok2, 2, &bad) && bad == 0);
+        const int s_zero[2] = {2, 0};                             // non-positive weight -> invalid (bad = 0)
+        CHECK(!d::gguf_tp_shares_ok(2304, 32, s_zero, 2, &bad) && bad == 0);
+        // With explicit 8-way DS4_TP_SHARES present, width 8 passes the top-level ff check so the shares validator runs
+        CHECK(d::gguf_tp_ff_fits(2304, 32, 8, true, true));
+    }
     if (fails == 0) std::printf("ds4 prompt / memory rules: ok\n");
     return fails == 0 ? 0 : 1;
 }

@@ -5,7 +5,8 @@
 //      size;
 //   3. an outlier round (a stall, a cold read) moves neither the cost nor the window, a first round included;
 //   4. context bands keep their own costs, and a band with none starts from the nearest one;
-//   5. a size priced out in a slow stretch is measured again once it is stale, and taken back when it pays;
+//   5. a sustained slow stretch shrinks the window via the affine fit, stale diagnostic costs reset cleanly, and
+//      unmeasured sizes probe only before fit_ready (then follow the fitted slope directly);
 //   6. several windows in one step: the step's cost by its rows in all decides; a confident window takes more rows
 //      than a doubtful one; the rows in all stay within the limit; no window can move to a better step alone; the
 //      step is never worse than each request's share cut by the product of the confidences;
@@ -201,29 +202,39 @@ int main() {
         check(p.cost_text().find("ctx<8K:") != std::string::npos && p.cost_text().find("ctx>=64K:") != std::string::npos,
               "the log line names every band measured");
     }
-    {   // 5. stale sizes
+    {   // 5. slow bursts, stale diagnostic costs, and unmeasured sizes under the smooth affine fit
         DraftPolicy p(16);
         const auto cost = [](int r) { return 30.0 + 3.0 * (r - 1); };
         teach(p, 1, 6, 5, cost);
         check(p.window(q90, 5, 16) == 6, "before the slow stretch: the whole block");
         for (int i = 0; i < 40; ++i) p.observe_cost(6, 120.0);   // a slow stretch (a prompt's cold experts, say)
-        check(p.window(q90, 5, 16) == 5, "a slow stretch prices the whole block out");
+        check(p.window(q90, 5, 16) < 6 && p.cost_ms(6) > 1.5 * cost(6),
+              "a sustained slow stretch steepens the affine fit and shrinks the window");
         for (int i = 0; i < 100; ++i) p.observe_cost(5, cost(5));
-        check(p.window(q90, 5, 16) == 5, "100 rounds later: not tried yet");
+        check(p.cost_ms(6) > 1.5 * cost(6), "100 rounds later: diagnostic cost_ms(6) is not stale yet");
         for (int i = 0; i < 200; ++i) p.observe_cost(5, cost(5));
-        check(p.window(q90, 5, 16) == 6, "300 rounds later: the stale size is tried again");
+        check(p.window(q90, 5, 16) == 6, "300 rounds later: the whole block stays active as size 6 ages out");
         p.observe_cost(6, cost(6));
-        check(std::fabs(p.cost_ms(6) - cost(6)) < 1e-9, "... its new round replaces the old figure");
-        check(p.window(q90, 5, 16) == 6, "... and it is taken again, now that it pays");
+        check(std::fabs(p.cost_ms(6) - cost(6)) < 1e-9, "... its new round replaces the stale diagnostic figure");
+        check(p.window(q90, 5, 16) == 6, "... and the whole block is still taken");
         const std::vector<float> c60(5, 0.6f);
         double q60[5];
         p.chain(c60.data(), 5, q60);
+        // Before the affine slope is identifiable (single size observed, var_x == 0): probe one extra row if q >= 0.5.
+        DraftPolicy probe(16);
+        for (int i = 0; i < 10; ++i) probe.observe_cost(1, 30.0);
+        const double q_hi[5] = {0.95, 0.90, 0.85, 0.52, 0.10};
+        const double q_lo[5] = {0.95, 0.90, 0.85, 0.45, 0.10};
+        check(probe.window(q_hi, 5, 16) == 5 && probe.window(q_lo, 5, 16) == 4,
+              "before fit_ready: probes one extra row only while its drafts likely hold");
+        // Once the affine slope is identified from sizes 1..3, unmeasured sizes 4..6 follow the smooth fit directly.
         DraftPolicy u(16);
         teach(u, 1, 3, 5, cost);
-        check(u.window(q90, 5, 16) == 4, "a size not measured yet is tried while its drafts likely hold");
-        check(u.window(q60, 5, 16) == 3 && best_rows(u, q60, 5, 16) == 3, "... but not for drafts that likely fail");
-        for (int i = 0; i < 3; ++i) u.observe_cost(4, 80.0);
-        check(u.window(q90, 5, 16) != 4, "... and once measured a few times, its cost decides");
+        check(u.window(q90, 5, 16) == 6 && u.window(q60, 5, 16) == 4,
+              "fitted slope extrapolates to unmeasured sizes (full block for q90, optimum 4 for q60)");
+        // Once fit_ready on a steep slope (c1 = 10.5), probing stops and the fitted optimum decides.
+        teach(probe, 1, 3, 5, [](int r) { return 30.0 + 10.5 * (r - 1); });
+        check(probe.window(q_hi, 5, 16) == 4, "... and once fit_ready, probing stops and the fitted optimum decides");
     }
     {   // 6. several windows in a step
         DraftPolicy p(16);

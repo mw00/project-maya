@@ -2575,6 +2575,125 @@ __global__ void route_warp_kernel(const float* logits, const float* bias, int T,
     }
 }
 
+__device__ __forceinline__ bool cape_better(float va, int ia, float vb, int ib) {
+    if (ia == 0x7fffffff) return false;
+    if (ib == 0x7fffffff) return true;
+    const bool na = (va != va);
+    const bool nb = (vb != vb);
+    if (na != nb) return !na;
+    if (na) return ia < ib;
+    return va > vb || (va == vb && ia < ib);
+}
+
+// CAPE-inspired (arXiv:2612.24005) shared prefill expert pool for E == 128, K == 8: retains anchor row (T - 1)'s
+// top-K experts plus the top (pool_size - K) remaining experts ranked by 0.5 * anchor_score + 0.5 * preceding mean.
+// Uses Neumaier compensated FP32 accumulation (portable without FP64) and a 4-warp parallel deterministic argmax.
+__global__ void cape_pool_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int T, int K,
+                                 int pool_size, uint32_t* __restrict__ pool_mask) {
+    MAYA_SHARED(float, bv, 4);
+    MAYA_SHARED(int, bi, 4);
+    MAYA_SHARED(uint32_t, mask, 4);
+    MAYA_SHARED_VAR(int, win);
+    const int e = threadIdx.x;   // 128 threads, one per expert
+    const int lane = e & 31, warp = e >> 5;
+    float sum_p = 0.0f, comp = 0.0f;
+    for (int t = 0; t < T - 1; ++t) {
+        const float p = 1.0f / (1.0f + expf(-__ldg(logits + (size_t) t * 128 + e)));
+        const float s = sum_p + p;
+        comp += (sum_p >= p) ? ((sum_p - s) + p) : ((p - s) + sum_p);
+        sum_p = s;
+    }
+    const float b = __ldg(bias + e);
+    const float a_prob = 1.0f / (1.0f + expf(-__ldg(logits + (size_t) (T - 1) * 128 + e)));
+    const float anchor_s = a_prob + b;
+    const float prev_mean_s = (sum_p + comp) / (float) (T - 1) + b;
+    const float blend_s = 0.5f * anchor_s + 0.5f * prev_mean_s;
+    if (e == 0) {
+        mask[0] = 0u;
+        mask[1] = 0u;
+        mask[2] = 0u;
+        mask[3] = 0u;
+    }
+    bool picked = false;
+    for (int step = 0; step < pool_size; ++step) {
+        float best = picked ? -INFINITY : (step < K ? anchor_s : blend_s);
+        int idx = picked ? 0x7fffffff : e;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ob = __shfl_xor_sync(0xffffffffu, best, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, idx, o);
+            if (cape_better(ob, oi, best, idx)) best = ob, idx = oi;
+        }
+        if (lane == 0) bv[warp] = best, bi[warp] = idx;
+        __syncthreads();
+        if (e == 0) {
+            float b0 = bv[0];
+            int i0 = bi[0];
+            for (int w = 1; w < 4; ++w)
+                if (cape_better(bv[w], bi[w], b0, i0)) b0 = bv[w], i0 = bi[w];
+            win = i0;
+            if (i0 < 128) mask[i0 >> 5] |= (1u << (i0 & 31));
+        }
+        __syncthreads();
+        if (e == win) picked = true;
+    }
+    if (e < 4) pool_mask[e] = mask[e];
+}
+
+// Single-warp router restricted to caller-owned 128-bit pool_mask (E == 128, K == 8).
+__global__ void route_warp_cape_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int T, int K,
+                                       float scale, const uint32_t* __restrict__ pool_mask, int* __restrict__ top,
+                                       float* __restrict__ w) {
+    const int t = blockIdx.x, lane = threadIdx.x;   // 32 threads
+    const float* l = logits + (size_t) t * 128;
+    const uint32_t pm[4] = {__ldg(pool_mask + 0), __ldg(pool_mask + 1), __ldg(pool_mask + 2), __ldg(pool_mask + 3)};
+    float val[4];
+    bool avail[4];
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const int e = lane + m * 32;
+        avail[m] = (pm[m] & (1u << lane)) != 0u;
+        val[m] = avail[m] ? (1.0f / (1.0f + expf(-__ldg(l + e))) + __ldg(bias + e)) : -INFINITY;
+    }
+    int ch[kRouteMax];
+    for (int k = 0; k < K; ++k) {
+        float best = -INFINITY;
+        int idx = 0x7fffffff;
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const int e = lane + m * 32;
+            if (avail[m] && cape_better(val[m], e, best, idx)) best = val[m], idx = e;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ob = __shfl_xor_sync(0xffffffffu, best, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, idx, o);
+            if (cape_better(ob, oi, best, idx)) best = ob, idx = oi;
+        }
+        ch[k] = idx;
+        if (idx < 128 && (idx & 31) == lane) avail[idx >> 5] = false;
+    }
+    if (lane == 0) {
+        for (int a = 1; a < K; ++a) {   // ascending expert order
+            const int x = ch[a];
+            int b = a - 1;
+            for (; b >= 0 && ch[b] > x; --b) ch[b + 1] = ch[b];
+            ch[b + 1] = x;
+        }
+        float sc[kRouteMax], sum = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            const float x = __ldg(l + ch[k]);
+            const float s = (x == x) ? (1.0f / (1.0f + expf(-x))) : 0.0f;
+            sc[k] = s;
+            sum += s;
+        }
+        for (int k = 0; k < K; ++k) {
+            top[(size_t) t * K + k] = ch[k];
+            w[(size_t) t * K + k] = sc[k] / (sum + 1e-20f) * scale;
+        }
+    }
+}
+
 // a block a token: the scores in shared memory, then K rounds of the block's argmax (ties: the lower expert)
 __global__ void route_kernel(const float* logits, const float* bias, int T, int E, int K, float scale, int* top,
                              float* w) {
@@ -2649,7 +2768,10 @@ __global__ void moe_combine_kernel(const uint16_t* y, const int* inv, const floa
     if (i >= (size_t) T * C) return;
     const size_t t = i / C, c = i % C;
     float a = 0.0f;
-    for (int k = 0; k < K; ++k) a += wt[t * K + k] * h2f(y[(size_t) inv[t * K + k] * C + c]);
+    for (int k = 0; k < K; ++k) {
+        const float wk = wt[t * K + k];
+        if (wk != 0.0f) a += wk * h2f(y[(size_t) inv[t * K + k] * C + c]);
+    }
     out[i] = add ? out[i] + a : a;
 }
 
@@ -2670,7 +2792,10 @@ __global__ void moe_combine_conv_kernel(const float* __restrict__ y, const int* 
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     float a = 0.0f;
-    for (int k = 0; k < K; ++k) a += wt[k] * y[(size_t) inv[k] * C + c];
+    for (int k = 0; k < K; ++k) {
+        const float wk = wt[k];
+        if (wk != 0.0f) a += wk * y[(size_t) inv[k] * C + c];
+    }
     const float h0 = hist[c], h1 = hist[(size_t) C + c], h2 = hist[(size_t) 2 * C + c];
     const float* wc = w + (size_t) c * 4;
     const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
@@ -2687,7 +2812,10 @@ __global__ void moe_combine_f32_kernel(const float* y, const int* inv, const flo
     if (i >= (size_t) T * C) return;
     const size_t t = i / C, c = i % C;
     float a = 0.0f;
-    for (int k = 0; k < K; ++k) a += wt[t * K + k] * y[(size_t) inv[t * K + k] * C + c];
+    for (int k = 0; k < K; ++k) {
+        const float wk = wt[t * K + k];
+        if (wk != 0.0f) a += wk * y[(size_t) inv[t * K + k] * C + c];
+    }
     out[i] = add ? out[i] + a : a;
 }
 
@@ -4078,9 +4206,17 @@ experts_mma_kernel(const uint8_t* const* __restrict__ blob, size_t off, int C, i
 // / h23 their high nibbles; the signs by byte permutes that copy a byte's top bit (a word's low nibbles' sign bits
 // moved up first) - Volta's experts wait on these instructions.
 __device__ __forceinline__ uint32_t prmt_b32(uint32_t a, uint32_t b, uint32_t sel) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     uint32_t r;
     asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(sel));
     return r;
+#else
+    (void) a;
+    (void) b;
+    (void) sel;
+    __trap();
+    return 0u;
+#endif
 }
 __device__ __forceinline__ void nv_word_h2(uint32_t w, uint32_t scale, uint32_t& l01, uint32_t& l23, uint32_t& h01,
                                            uint32_t& h23) {
@@ -4094,7 +4230,7 @@ __device__ __forceinline__ void nv_word_h2(uint32_t w, uint32_t scale, uint32_t&
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const uint32_t v = m[i] | (sg[i] & 0x80008000u);
-        asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(r[i]) : "r"(v), "r"(scale));
+        r[i] = h2_mul(v, scale);
     }
     l01 = r[0], l23 = r[1], h01 = r[2], h23 = r[3];
 }
@@ -4214,6 +4350,7 @@ __global__ void experts_gate_up_kernel(const uint8_t* const* blob, const int* to
                                        const float* x, int C, int F, size_t rb_gate, size_t rb_up, float* gu) {
     MAYA_SHARED_DYN(float, xs);
     const int s = blockIdx.y;
+    if ((uintptr_t) blob[s] <= 1u) return;
     load_xs_f32(x + (size_t) tok[s] * C, C, xs);
     __syncthreads();
     const int warp = threadIdx.x >> 5;
@@ -5029,6 +5166,12 @@ __global__ void experts_gate_up_swiglu_g_kernel(const uint8_t* const* blob, cons
     const uint8_t* bl = blob[g];
     const int* tok_g = tok + g * kGroupMax;
     const int* orow_g = orow + g * kGroupMax;
+#ifdef MAYA_USE_SYCL
+    // Intel IGC crashes (SIGSEGV) when all four N_CAP specializations are force-inlined into one kernel;
+    // kGroupMax computes identical per-token sums for any 1 <= ng <= kGroupMax.
+    experts_gate_up_swiglu_g_run<kGroupMax, QF>(bl, tok_g, orow_g, ng, ty_gate, ty_up, eb0, x, C, F, rb_gate, rb_up,
+                                                sg, su, gcap, ucap, h);
+#else
     if (ng == 1)
         experts_gate_up_swiglu_g_run<1, QF>(bl, tok_g, orow_g, ng, ty_gate, ty_up, eb0, x, C, F, rb_gate, rb_up, sg, su,
                                         gcap, ucap, h);
@@ -5041,6 +5184,7 @@ __global__ void experts_gate_up_swiglu_g_kernel(const uint8_t* const* blob, cons
     else
         experts_gate_up_swiglu_g_run<kGroupMax, QF>(bl, tok_g, orow_g, ng, ty_gate, ty_up, eb0, x, C, F, rb_gate, rb_up,
                                                 sg, su, gcap, ucap, h);
+#endif
 }
 
 template <bool QF = true>
@@ -5405,7 +5549,8 @@ __global__ void route_token_kernel(const float* __restrict__ logits, const float
                                    float scale, const uint8_t* const* __restrict__ tab, const float* __restrict__ sg_t,
                                    const float* __restrict__ su_t, const float* __restrict__ sd_t, int* top, float* w,
                                    const uint8_t** blob, int* tok, int* inv, float* sg, float* su, float* wt,
-                                   const float* x, int width, uint16_t* x_limbs, uint32_t* heat, int heat_off) {
+                                   const float* x, int width, uint16_t* x_limbs, uint32_t* heat, int heat_off,
+                                   int case_skip) {
     if (blockIdx.x) {   // (the blocks after the first: x = hi + lo in FP16, [2][width] - experts_gate_up_swiglu_mma's input)
         const int i = (blockIdx.x - 1) * blockDim.x + threadIdx.x;
         if (i < width) {
@@ -5418,6 +5563,8 @@ __global__ void route_token_kernel(const float* __restrict__ logits, const float
     float* val = rt_sm;                                       // [E] sigmoid + bias
     uint32_t* picked = (uint32_t*) (rt_sm + E);               // [warps] a warp's picks, a bit a lane
     float* sig = (float*) (picked + (blockDim.x >> 5));       // [K] the picks' sigmoids in order, [K]: their sum
+    float* case_sal = sig + K + 1;                            // [K] CASE contribution score g_i * |sd_t[e]|
+    uint32_t* case_drop = (uint32_t*) (case_sal + K);         // [1] bitmask of skipped slots (0 when off)
     const int e = threadIdx.x, lane = e & 31, warp = e >> 5;
     const float sl = e < E ? 1.0f / (1.0f + expf(-__ldg(logits + e))) : 0.0f;
     const float v = e < E ? sl + __ldg(bias + e) : -INFINITY;
@@ -5434,25 +5581,44 @@ __global__ void route_token_kernel(const float* __restrict__ logits, const float
     __syncthreads();
     int pos = __popc(mine & ((1u << lane) - 1u));
     for (int ww = 0; ww < warp; ++ww) pos += __popc(picked[ww]);
-    if (pick) sig[pos] = sl;
+    if (pick) {
+        sig[pos] = sl;
+        if (case_skip > 0) case_sal[pos] = sl * (sd_t ? fabsf(sd_t[e]) : 1.0f);
+    }
     __syncthreads();
     if (e == 0) {   // (the sum in route's order: the same weights to the bit)
         float sum = 0.0f;
         for (int k = 0; k < K; ++k) sum += sig[k];
         sig[K] = sum;
+        uint32_t dm = 0u;
+        // Opt-in CASE (arXiv:2612.18209): skip case_skip lowest-contribution decode experts without renormalizing gates.
+        if (case_skip > 0 && K > 1 && K <= 32) {
+            const int n_skip = case_skip < K ? case_skip : K - 1;
+            for (int r = 0; r < n_skip; ++r) {
+                int lo = -1;
+                float lv = INFINITY;
+                for (int k = 0; k < K; ++k) {
+                    if (dm & (1u << k)) continue;
+                    if (case_sal[k] < lv) { lv = case_sal[k]; lo = k; }
+                }
+                if (lo >= 0) dm |= (1u << lo);
+            }
+        }
+        *case_drop = dm;
     }
     __syncthreads();
     if (pick) {
+        const bool skip = ((*case_drop) & (1u << pos)) != 0u;
         const float wk = sl / (sig[K] + 1e-20f) * scale;
         top[pos] = e;
-        w[pos] = wk;
-        blob[pos] = tab[e];
+        w[pos] = skip ? 0.0f : wk;
+        blob[pos] = skip ? (const uint8_t*) (uintptr_t) 1u : tab[e];
         tok[pos] = 0;
         inv[pos] = pos;
         sg[pos] = sg_t ? sg_t[e] : 1.0f;
         su[pos] = su_t ? su_t[e] : 1.0f;
-        wt[pos] = wk * (sd_t ? sd_t[e] : 1.0f);
-        if (heat) atomicAdd(heat + heat_off + e, 1u);
+        wt[pos] = skip ? 0.0f : wk * (sd_t ? sd_t[e] : 1.0f);
+        if (heat && !skip) atomicAdd(heat + heat_off + e, 1u);
     }
 }
 
@@ -8398,6 +8564,23 @@ void route(const float* logits, const float* bias, int T, int E, int K, float sc
     check("route");
 }
 
+void route_cape(const float* logits, const float* bias, int T, int E, int K, float scale, int pool_size,
+                uint32_t* pool_mask, int* top, float* w, cudaStream_t s) {
+    if (T <= 0) return;
+    if (K < 1 || K > kRouteMax) {
+        std::fprintf(stderr, "ik2::k::route_cape: K %d\n", K);
+        std::abort();
+    }
+    if (!pool_mask || E != 128 || K != 8 || T < kCapeMinSeg || T > kCapeMaxSeg || pool_size <= K || pool_size >= E) {
+        route(logits, bias, T, E, K, scale, top, w, s);
+        return;
+    }
+    MAYA_LAUNCH(1, 128, s, cape_pool_kernel)(logits, bias, T, K, pool_size, pool_mask);
+    check("cape_pool");
+    MAYA_LAUNCH(T, 32, s, route_warp_cape_kernel)(logits, bias, T, K, scale, pool_mask, top, w);
+    check("route_warp_cape");
+}
+
 void gather_f16(const float* x, const int* idx, int n, int C, uint16_t* y, cudaStream_t s) {
     if (n <= 0) return;
     MAYA_LAUNCH(grid((size_t) n * C), kBlk, s, gather_f16_kernel)(x, idx, n, C, y);
@@ -9879,6 +10062,7 @@ static void launch_experts_mma(const uint8_t* const* blob, int S, size_t off, co
                                cudaStream_t s) {
     const int w = experts_mma_split(Gate);
     const dim3 g((unsigned) (Gate ? F / 8 : C / 16), (unsigned) S);
+#if !defined(MAYA_GPU_PORTABLE)
     if (arch_class() == 70) {   // (Volta: mma.m8n8k4, the same rows and splits)
 #define IK2_V70_LAUNCH(W) MAYA_LAUNCH(g, W * 32, s, experts_v70_kernel<Gate, W>)(blob, off, C, F, x16, x_ld, h, y, sg, su, gcap, ucap)
         if (w == 1) IK2_V70_LAUNCH(1);
@@ -9890,6 +10074,7 @@ static void launch_experts_mma(const uint8_t* const* blob, int S, size_t off, co
 #undef IK2_V70_LAUNCH
         return;
     }
+#endif
 #define IK2_MMA_LAUNCH(W) MAYA_LAUNCH(g, W * 32, s, experts_mma_kernel<Gate, W>)(blob, off, C, F, x16, x_ld, h, y, sg, su, gcap, ucap)
     if (w == 1) IK2_MMA_LAUNCH(1);
     else if (w == 2) IK2_MMA_LAUNCH(2);
@@ -10856,18 +11041,25 @@ void route_gather(const int* top, const float* w, const uint8_t* const* tab, con
 void route_token(const float* logits, const float* bias, int E, int K, float scale, const uint8_t* const* tab,
                  const float* sg_t, const float* su_t, const float* sd_t, int* top, float* w, const uint8_t** blob,
                  int* tok, int* inv, float* sg, float* su, float* wt, cudaStream_t s, const float* x, int width,
-                 uint16_t* x_limbs, uint32_t* heat, int heat_off) {
+                 uint16_t* x_limbs, uint32_t* heat, int heat_off, int case_skip) {
     if (E > 1024 || K > E) {   // (more experts than a block's threads: the two kernels)
         if (x_limbs) to_f16_limbs(x, (size_t) width, x_limbs, s);
         route(logits, bias, 1, E, K, scale, top, w, s);
         route_gather(top, w, tab, sg_t, su_t, sd_t, K, K, blob, tok, inv, sg, su, wt, s);
         return;
     }
+    static const int env_case_skip = [] {
+        const char* e = std::getenv("IK2_CASE_SKIP");
+        const int n = e ? std::atoi(e) : 0;
+        if (n > 0) std::fprintf(stderr, "ik2: IK2_CASE_SKIP=%d (contribution-aware decode expert skipping, lossy)\n", n);
+        return n > 0 ? n : 0;
+    }();
+    const int skip_n = case_skip >= 0 ? case_skip : env_case_skip;
     const unsigned nt = (unsigned) ((E + 31) / 32 * 32);
     const unsigned blocks = 1 + (x_limbs ? (width + nt - 1) / nt : 0);
-    MAYA_LAUNCH_DYN(blocks, nt, (size_t) (E + nt / 32 + K + 1) * sizeof(float), s, route_token_kernel)(
+    MAYA_LAUNCH_DYN(blocks, nt, (size_t) (E + nt / 32 + 2 * K + 2) * sizeof(float), s, route_token_kernel)(
         logits, bias, E, K, scale, tab, sg_t, su_t, sd_t, top, w, blob, tok, inv, sg, su, wt, x, width, x_limbs,
-        heat, heat_off);
+        heat, heat_off, skip_n);
     check("route_token");
 }
 
@@ -11334,6 +11526,7 @@ void experts_block_gu(const uint8_t* const* blob, const int* n, const int* tok, 
                       size_t off_up, int C, int F, const uint16_t* limbs, const float* sg, const float* su, float gcap,
                       float ucap, uint16_t* h, cudaStream_t s) {
     if (G <= 0) return;
+#if !defined(MAYA_GPU_PORTABLE)
     if (arch_class() == 70) {   // (Volta: mma.m8n8k4, the one-token kernel's rows, splits and sums)
         const dim3 gv((unsigned) (F / 8), (unsigned) G);
         if (T <= 4) MAYA_LAUNCH(gv, 256, s, experts_block_gu_v70_kernel<8, 1>)(blob, n, tok, row, off_up, C, F, limbs, sg, su, gcap, ucap, h);
@@ -11341,6 +11534,7 @@ void experts_block_gu(const uint8_t* const* blob, const int* n, const int* tok, 
         check("experts_block_gu (Volta)");
         return;
     }
+#endif
     need_class(75, "experts_block_gu");
     const dim3 g((unsigned) (F / 8), (unsigned) G);
     if (T <= 4) MAYA_LAUNCH(g, 256, s, experts_block_gu_kernel<8, 1>)(blob, n, tok, row, off_up, C, F, limbs, sg, su, gcap, ucap, h);
@@ -11350,12 +11544,14 @@ void experts_block_gu(const uint8_t* const* blob, const int* n, const int* tok, 
 void experts_block_down(const uint8_t* const* blob, const int* n, const int* row, int G, size_t off_down, int C,
                         int F, const uint16_t* h, float* y, cudaStream_t s) {
     if (G <= 0) return;
+#if !defined(MAYA_GPU_PORTABLE)
     if (arch_class() == 70) {
         MAYA_LAUNCH(dim3((unsigned) (C / 16), (unsigned) G), 128, s, experts_block_down_v70_kernel<4>)(blob, n, row, off_down,
                                                                                                  C, F, h, y);
         check("experts_block_down (Volta)");
         return;
     }
+#endif
     need_class(75, "experts_block_down");
     MAYA_LAUNCH(dim3((unsigned) (C / 16), (unsigned) G), 128, s, experts_block_down_kernel<4>)(blob, n, row, off_down, C, F,
                                                                                          h, y);

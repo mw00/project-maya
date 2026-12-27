@@ -171,7 +171,7 @@ def normalize_request(req):
     allowed = {"model", "input", "instructions", "tools", "tool_choice", "parallel_tool_calls", "reasoning",
                "max_output_tokens", "temperature", "top_p", "stream", "store", "metadata", "previous_response_id",
                "background", "text", "truncation", "include", "service_tier", "prompt_cache_key", "client_metadata",
-               "top_logprobs", "ablate"}   # (ablate: Maya's refusal-ablation switch, as on Chat Completions)
+               "top_logprobs", "ablate", "thinking_budget", "reasoning_budget", "answer_reserve"}   # (Maya request controls, as on Chat Completions)
     for key in req:
         if key not in allowed:
             raise ValueError(f"unsupported Responses parameter: {key}")
@@ -340,7 +340,8 @@ def normalize_request(req):
     instruction = validation.prompt()
     if instruction:
         messages = with_system_note(messages, instruction)
-    normalized = {k: req[k] for k in ("temperature", "top_p", "reasoning", "stream", "parallel_tool_calls", "ablate")
+    normalized = {k: req[k] for k in ("temperature", "top_p", "reasoning", "stream", "parallel_tool_calls", "ablate",
+                                      "thinking_budget", "reasoning_budget", "answer_reserve")
                   if k in req}
     normalized.update(messages=messages, tools=tools, tool_choice=choice, _response_validation=validation)
     if "max_output_tokens" in req:

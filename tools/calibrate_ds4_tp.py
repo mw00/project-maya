@@ -154,6 +154,19 @@ def layout_search(apu: int, discrete: list[int], measure, say=print):
     return base, trials
 
 
+def selected_cards(cfg: dict, hipinfo: str | None = None) -> list[dict]:
+    """The selected cards in engine order, with empty records for absent cards."""
+    import setup as S
+    from serve.server import gpu_list
+
+    if cfg.get("backend") == "hip":
+        cards = S.amd_gpus(hipinfo or shutil.which("hipInfo")) if S.WIN else S.amd_gpus()
+    else:
+        cards = S.gpus()
+    by_index = {card["index"]: card for card in cards or []}
+    return [by_index.get(i, {}) for i in gpu_list(cfg)]
+
+
 def tp_candidates(vram: list[float]) -> list[int]:
     """The --tp values that group these GPUs (their memory, in the engine's order) differently: 2, 4, 8, 16 up to the
     longest run of equal GPUs, that run's length, and every GPU in one group when there are more than that run; with no
@@ -459,7 +472,5 @@ if __name__ == "__main__":
     import json
     if len(sys.argv) != 2:
         sys.exit("usage: calibrate_ds4_tp.py <maya-ds4.json>")
-    import setup as S
     c = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-    found = {g["index"]: g for g in S.gpus() or []}
-    print(json.dumps(run(c, [found[i]["vram_gb"] for i in c.get("gpu") or [] if i in found]), indent=1))
+    print(json.dumps(run(c, [card["vram_gb"] for card in selected_cards(c) if card]), indent=1))

@@ -31,10 +31,13 @@ PROGRESS = re.compile(r"([\d.]+) / ([\d.]+) GB(?: \((\d+)%\))?(?: · ([\d.]+) MB
 # EXL3-sc_4.10bpw (maya.MODELS_BY_HAND).  /api/pull still accepts DS4_MANUAL when asked for by exact id.
 DS4_1214_UD_ORDER = ("1214-gguf-iq1_s", "1214-gguf-iq1_m", "1214-gguf-iq2_xxs", "1214-gguf-q2_k_xl",
                      "1214-gguf-iq3_xxs", "1214-gguf-iq3_s", "1214-gguf-q3_k_xl", "1214-gguf-q4", "1214-gguf-q8")
-DS4_OTHER = (("exl3-2.25", "turboderp"), ("exl3", "LibertAIDAI"), ("exl3-3.5", "LibertAIDAI"),
-             # (unsloth's listed GGUFs of DeepSeek-V4.1-Flash-1214, smallest first: maya.DS4_1214_UD_LISTED)
-             *((k, "unsloth") for k in DS4_1214_UD_ORDER if k not in Q.DS4_1214_RETIRED))
-DS4_MANUAL = (("gguf-q8", "unsloth"), ("gguf-q4", "unsloth"),
+DS4_OTHER = (("exl3-2.25", "turboderp"),
+             # (unsloth's listed GGUFs and LibertAIDAI's EXL3 quants of DeepSeek-V4.1-Flash-1214, smallest first:
+             #  maya.DS4_1214_UD_LISTED, maya.DS4_1214_EXL3)
+             *((k, "unsloth") for k in DS4_1214_UD_ORDER if k not in Q.DS4_1214_RETIRED),
+             ("1214-exl3", "LibertAIDAI"), ("1214-exl3-3.5", "LibertAIDAI"))
+DS4_MANUAL = (("exl3", "LibertAIDAI"), ("exl3-3.5", "LibertAIDAI"),
+              ("gguf-q8", "unsloth"), ("gguf-q4", "unsloth"),
               ("gguf-iq1_s", "unsloth"), ("gguf-iq1_m", "unsloth"), ("gguf-iq2_xxs", "unsloth"),
               ("gguf-q2_k_xl", "unsloth"), ("gguf-iq3_xxs", "unsloth"), ("gguf-iq3_s", "unsloth"),
               ("gguf-q3_k_xl", "unsloth"),
@@ -207,6 +210,9 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
     lin, win = sys.platform.startswith("linux"), sys.platform == "win32"
     ling = _ling_downloads() if (backend == "hip" and lin) or (
         backend == "cuda" and (lin or win) and (not ccs or max(ccs) >= LING_MIN_CC)) else {}
+    # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): lossless Maya-L on CUDA (V100+), AMD HIP, and Intel Arc SYCL
+    nc = _nemochonk_downloads() if backend != "metal" and (
+        backend in ("hip", "intel") or ((lin or win) and (not ccs or max(ccs) >= NEMOCHONK_MIN_CC))) else {}
     # Qwen4-35B-A3B (maya-qwen4moe): unsloth's and ISTA-DASLab's quants the download manifest lists, once the setup
     # sets the model up - by their makers, under "Other quants" (none is Maya's own, Q.QWEN4_QUANTS)
     q4 = _qwen4_downloads() if _offered(Q.QWEN4, "", backend, ccs) else {}
@@ -233,6 +239,16 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
                             "installed": (fam, key) in have,
                             "size_gb": round(float(ling[key]["download_gb"]), 1)})
             continue
+        if fam == "nemochonk":
+            if key in nc:
+                hw = ("Intel Arc" if backend == "intel" else "AMD" if backend == "hip"
+                      else "CPU" if backend == "cpu" else "NVIDIA")
+                kind = {"maya-l": "MXFP4 + BF16", "maya-m": "IQ3_S experts", "maya-s": "IQ2 experts"}.get(key, "GGUF")
+                note = f"{hw}; {kind}, MTP built in; reads pictures; one answer at a time"
+                out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya",
+                            "note": note, "installed": (fam, key) in have,
+                            "size_gb": round(float(nc[key]["download_gb"]), 1)})
+            continue
         if fam == "hy4":
             if key in hy4:
                 out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya",
@@ -245,7 +261,8 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
         if fam == "deepseek" and key in Q.DS4_1214_QUANTS:
             ds1214 = _ds4_1214_download(key)
             if ds1214 is not None and _offered(fam, key, backend, ccs):
-                note = "reads pictures; ~149 GB of weights in memory" if key == "1214-maya-s" else "reads pictures"
+                note = ("reads pictures; ~172 GB of weights in memory" if key == "1214-maya-m" else
+                        "reads pictures; ~149 GB of weights in memory" if key == "1214-maya-s" else "reads pictures")
                 out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya",
                             "note": note, "installed": (fam, key) in have,
                             "size_gb": round(float(ds1214["download_gb"]), 1), "section": DS4_1214_SECTION,
@@ -313,14 +330,25 @@ def _ds4_1214_download(key: str) -> dict | None:
 
 
 def _hy4_downloads() -> dict:
-    """Hy4-Flash's downloads, by the setup's key ("maya-xs"): the sizes whose files are uploaded (maya.hy4_published),
-    each as maya.hy4_entry says it - a size is listed the day its files are, by the setup's data alone."""
+    """Hy4.1-Flash's downloads, by the setup's key ("41-maya-xs"): the sizes whose files are uploaded
+    (maya.hy4_published), each as maya.hy4_entry says it - replaces legacy Hy4-Flash in the catalog."""
     try:
         sys.path.insert(0, str(ROOT))
         import maya                                    # (the setup's own table; nothing runs on import)
-        return {k: maya.hy4_entry(k) for k in maya.HY4_QUANTS if maya.hy4_published(k)}
+        return {k: maya.hy4_entry(k) for k in maya.HY41_QUANTS if maya.hy4_published(k)}
     except (Exception, SystemExit):  # noqa: BLE001 - a manifest not readable: not offered
         return {}
+
+
+def _hy4_legacy_ids() -> set:
+    """Legacy Hy4-Flash setup ids (hy4-flash-maya-*) accepted by /api/pull when requested explicitly, though hidden
+    from /api/catalog (replaced by Hy4.1-Flash)."""
+    try:
+        sys.path.insert(0, str(ROOT))
+        import maya
+        return {Q.setup_id("hy4", k) for k in maya.HY4_LEGACY_QUANTS if maya.hy4_published(k) and Q.setup_id("hy4", k)}
+    except (Exception, SystemExit):  # noqa: BLE001
+        return set()
 
 
 def _qwen4_downloads() -> dict:
@@ -343,6 +371,7 @@ def _qwen4_downloads() -> dict:
 
 
 LING_MIN_CC = 70                                     # (tools/ling_fit.py MIN_CC: maya-ling's kernels, V100 / RTX 20 on)
+NEMOCHONK_MIN_CC = 60                                # (maya-nemochonk CUDA kernels: Pascal-only rigs build sm_6x SIMT paths; sm_70+ adds WMMA)
 
 
 def _ling_downloads() -> dict:
@@ -352,6 +381,16 @@ def _ling_downloads() -> dict:
         sys.path.insert(0, str(ROOT))
         import maya                                    # (the setup's own table; nothing runs on import)
         return {k: maya.ling_entry(k) for k in maya.LING_QUANTS if maya.ling_published(k)}
+    except (Exception, SystemExit):  # noqa: BLE001 - a manifest not readable: not offered
+        return {}
+
+
+def _nemochonk_downloads() -> dict:
+    """NemoChonk-Nano-95B-A7B-Preview's downloads, by the setup's key ("maya-l"), from tools/nemochonk/download.json."""
+    try:
+        sys.path.insert(0, str(ROOT))
+        import maya
+        return {k: maya.nemochonk_entry(k) for k in maya.NEMOCHONK_QUANTS if maya.nemochonk_published(k)}
     except (Exception, SystemExit):  # noqa: BLE001 - a manifest not readable: not offered
         return {}
 
@@ -443,7 +482,9 @@ class Pull:
         self.log: list = []
         self._lock = threading.Lock()
         self.proc = subprocess.Popen(command, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                     stderr=subprocess.STDOUT, env={**os.environ, "PYTHONUNBUFFERED": "1"})
+                                     stderr=subprocess.STDOUT,
+                                     env={**os.environ, "PYTHONUNBUFFERED": "1",
+                                          "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"})
         threading.Thread(target=self._read, daemon=True).start()
 
     def _line(self, text: str):
@@ -513,6 +554,8 @@ class Puller:
         backend = (cfg or {}).get("backend") or "cuda"
         ccs = _nvidia_ccs(backend)
         manual = {i for i, fam, key, _ in MANUAL_OTHER if _offered(fam, key, backend, ccs)}
+        if backend != "metal" and (backend in ("hip", "intel") or not ccs or max(ccs) >= HY4_MIN_CC):
+            manual |= _hy4_legacy_ids()
         ident = str(ident or "").strip().lower()
         ident = ident.removesuffix(":latest")
         if ident not in known and ident not in manual:

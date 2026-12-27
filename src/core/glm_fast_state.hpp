@@ -9,6 +9,7 @@
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/glm_kv_stream.hpp"
 #include "maya/kernels/cpu/native_expert.hpp"
+#include "glm_helper_health.hpp"
 #include "glm_memory.hpp"
 #include "glm_layer_graphs.hpp"
 
@@ -967,6 +968,20 @@ struct Glm5Model::FastState {
     uint64_t helper_swaps = 0;
     std::atomic<bool> helper_failed{false};
     std::string helper_error;
+    // Test-only fault injection (MAYA_GLM_HELPER_FAULT_INJECT=<n>, disabled unless positive).
+    glmhh::Fault helper_fault{std::getenv("MAYA_GLM_HELPER_FAULT_INJECT")};
+    // Records the first helper failure, logs "glm helper link: FAILED: <error>" once to stderr, and stays sticky.
+    void mark_helper_failed(const std::string& why) {
+        glmhh::mark_failed(helper_failed, helper_error, why);
+    }
+    // Returns true on the injected fault call and writes the diagnostic reason into `why`.
+    bool helper_fault_hit(std::string& why) {
+        if (!helper_fault.hit()) return false;
+        why = "injected helper fault (MAYA_GLM_HELPER_FAULT_INJECT=" + std::to_string(helper_fault.at) + ")";
+        return true;
+    }
+    // Returns false with the prefixed helper error once any helper call has failed.
+    bool helper_ok(std::string& err) const { return glmhh::ok(helper_failed, helper_error, err); }
     std::atomic<uint64_t> helper_experts{0}, helper_routes{0}, helper_us{0};
     // MAYA_GLM_HELPER_OVERLAP=1: a route's helper call runs beside its CPU-lane experts (enqueue, the CPU lane, wait)
     // instead of before them.  The routes that had both, their CPU-lane time (beside the helper), the time then spent
@@ -1228,7 +1243,7 @@ struct Glm5Model::FastState {
         return e;
     }
     bool route_ok(std::string& err) const {
-        if (helper_failed.load(std::memory_order_acquire)) { err = helper_error; return false; }
+        if (!helper_ok(err)) return false;
         const int e = route_error_h ? *route_error_h : 0;
         if (e == 0) return true;
         const char* kind = (e % 4 == 1) ? "decode" : (e % 4 == 2) ? "predicted" : "lookahead";
@@ -1241,6 +1256,39 @@ namespace glmfast {
 /// this member's slice in place - gate and up rows [f0, f0 + ff), every down row's columns [f0, f0 + ff) - at the
 /// layout of Ly.gu_bytes / Ly.d_row (Ly.blob bytes).
 void tp_compact(uint8_t* blob, const Glm5Model::FastState::Layer& Ly, int n_embd);
+
+/// One member's contiguous source range for gate or up: rows [f0, f0 + ff) of the role's whole tensor.
+struct TpSliceRange {
+    uint64_t src_off;   // bytes into the role's expert block in the shard
+    size_t len;         // Ly.gu_bytes
+    size_t dst_off;     // bytes into Ly.blob (gate 0, up Ly.gu_bytes)
+};
+/// Fills out[0] (gate) and out[1] (up); 2 on success, 0 when the layer holds no FFN slice. The down projection
+/// has no range: its per-row column cut is seek- and alignment-hostile at the shard, so it keeps the whole read
+/// and tp_down_extract (a measured follow-up if its third of the bytes shows up in the cold-start counters).
+int tp_gate_up_ranges(const Glm5Model::FastState::Layer& Ly, TpSliceRange out[2]);
+/// Row r's columns [f0, f0 + ff) out of n_embd whole source rows: exactly what tp_compact cuts from a staged
+/// expert - the loader and MAYA_GLM_TP_SLICE_READ share it so the two paths cannot drift (glm_tp_slice_test).
+void tp_down_extract(const uint8_t* src, uint8_t* dst, const Glm5Model::FastState::Layer& Ly, int n_embd);
+/// MAYA_GLM_TP_SLICE_READ=1: the warm reads take the ranges above instead of staging whole experts per member.
+bool tp_slice_reads();
+/// The value of MAYA_GLM_TP_SLICE_READ clamped to 0..2: 1 is the shape above, 2 additionally reads the down
+/// projection through the shards' buffered fd (read_slice_cached) so the four members' identical whole-down
+/// spans dedup in the page cache and the disk fetches them once. Linux only; elsewhere 2 runs 1's shape.
+int tp_slice_mode();
+/// [off, off + len) of a shard through its buffered fd (the mapping as the fallback, like read_slice): mode 2's
+/// down reads. Each span is evicted when the last member finishes the batch that read it (tp_warm_batch_last),
+/// so the cache never grows past a batch on a host whose RAM is mostly the pinned tiers - the swap risk that
+/// puts every other expert read through O_DIRECT (glm_fast_path.cu).
+void read_slice_cached(const Glm5Model::Shard& sh, uint64_t off, size_t len, uint8_t* dst);
+/// Mode 2's warm-up batch counters: tp_warm_reset belongs to the load before any member starts;
+/// one member calls tp_warm_batches(nb) once the batch count is known (all members agree on it), and
+/// tp_warm_batch_last(bi, n) bumps batch bi's counter, returning true exactly once per batch - for the
+/// member that finishes it last, which then evicts the batch's spans. It never waits on the others, so
+/// it cannot deadlock the workers' pool; a diverged count (bi >= nb) says false and the load's sweep evicts.
+void tp_warm_batches(size_t nb);
+bool tp_warm_batch_last(size_t bi, int n);
+void tp_warm_reset();
 }  // namespace glmfast
 
 // KV streaming (Glm5Model::kv_stream_setup): per DSA layer of this part (the NextN block's too), its latent cache in

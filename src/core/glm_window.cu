@@ -1796,6 +1796,8 @@ bool Glm5Model::window(const int32_t* tokens, int T, int32_t* out, std::string& 
         err = "glm window: " + std::to_string(gf::launch_errors()) + " kernel launch(es) failed (see stderr)";
         return false;
     }
+    // Fail closed on sticky helper errors because no fast_boundary follows the final verify window.
+    if (!helper_chain_ok(err)) return false;
     hlap(WH.h_wait);
     if (stag_trial >= 0 && !WH.per_token) {   // (a window that ran again token by token is not a sample)
         auto& st = WH.stag[T];
@@ -2573,6 +2575,8 @@ bool Glm5Model::win_pipe_end(int32_t* out, std::string& err) {
         err = "glm window: " + std::to_string(gf::launch_errors()) + " kernel launch(es) failed (see stderr)";
         return false;
     }
+    // Fail closed on sticky helper errors because no fast_boundary follows the final verify window.
+    if (!helper_chain_ok(err)) return false;
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
         m->pos_ = p0 + T;
         // MAYA_GLM_PROF: the T tokens' phases on each part (its "start" holds the wait for the previous part)

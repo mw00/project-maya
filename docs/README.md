@@ -12,6 +12,7 @@ Every page in this folder, by what you want to do. Back to the [README](../READM
 
 ## Use it
 
+- [FLAGS.md](FLAGS.md): all CLI flags across `maya.sh`, `serve/server.py`, and every engine, with a cross-engine support matrix.
 - [SETTINGS.md](SETTINGS.md): the `MAYA_*` environment variables and config entries that tune the engine.
 - [RESPONSES.md](RESPONSES.md): the `/v1/responses` API, its options and limits.
 - [DOCKER.md](DOCKER.md): a recipe to build a Docker image of Maya (there is no official image).

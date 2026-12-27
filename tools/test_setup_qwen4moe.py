@@ -1047,7 +1047,7 @@ class SideSources(TempDir):
 # ---------------------------------------------------------------------------------------------------- the config
 class Config(TempDir):
     def write(self, a, key="ud-q4_k_xl", pc=None, files=None, drafting="auto", ctx=32768, options=None,
-              build="cpu cuda"):
+              build="cpu cuda", kv="f16"):
         """write_config_qwen4moe on a fake install.  build: what the stand-in engine answers to --backends ("" = no
         engine built yet: the setup reads ENGINE_BACKENDS)."""
         repo = self.root / "repo"
@@ -1063,7 +1063,7 @@ class Config(TempDir):
         with mock.patch.object(maya, "ROOT", repo), mock.patch.object(maya, "QWEN4_EXE", exe), \
                 mock.patch.object(maya, "write_run_script", lambda p, port: p.with_name("run-" + p.stem + ".sh")), \
                 mock.patch.object(maya, "hip_reserve_mib", return_value=1536):
-            path, _ = said(maya.write_config_qwen4moe, a, pc, {"lib_dirs": ["/cuda/lib64"]}, first, tok, ctx, "f16",
+            path, _ = said(maya.write_config_qwen4moe, a, pc, {"lib_dirs": ["/cuda/lib64"]}, first, tok, ctx, kv,
                            drafting, self.root / "models", d, {}, key, options,
                            files or {"table": None, "mtp": None, "mmproj": None})
         return path, json.loads(path.read_text(encoding="utf-8"))
@@ -1144,6 +1144,52 @@ class Config(TempDir):
             self.assertEqual(ar[ar.index(flag) + 1], str(files[role]))
         self.assertEqual(cfg["installer"]["engram"], "Q8_0")
         self.assertEqual(Q4S.model_files(cfg)[1:], [files["table"], files["mtp"], files["mmproj"]])
+
+    def test_regenerate_custom_cache(self):
+        path, cfg = self.write(args(), build="")
+        profile = ["-k", "kvarn6", "--v", "kvarn4", "--kv-tail-tokens", "256", "--kv-kvarn-iters", "8",
+                   "--kv-streaming", "on", "--kv-resident", "4096", "--kv-prefetch", "off",
+                   "--kv-host-dma", "off", "--kv-host-register", "off"]
+        i = cfg["args"].index("--kv")
+        cfg["args"][i:i + 2] = profile
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        self.assertEqual(Q4S.kv_in_args(["--kv", "kvarn5"]), Q4S.DEFAULT_KV)
+        self.assertEqual(Q4S.kv_in_args(["--kv", "q4"]), Q4S.DEFAULT_KV)
+        self.assertEqual(Q4S.custom_kv_args(["--kv", "q4"]), ["--kv", "q4"])
+        self.assertEqual(Q4S.custom_kv_args(["--kv", "q8", "--kv-streaming", "off", "--kv-resident", "4096"]), [])
+        self.assertEqual(Q4S.custom_kv_args(["--kv-streaming", "off"]), [])
+        self.assertEqual(Q4S.kv_in_args(["--kv", "f16", "--kv-streaming", "off"]), "f16")
+        _, kept = self.write(args(), ctx=65536, build="")
+        self.assertEqual(kept["args"][i:i + len(profile)], profile)
+        self.assertNotIn("--kv", kept["args"])
+        _, reset = self.write(args(qwen4moe_kv="f16"), build="")
+        self.assertEqual(reset["args"][i:i + 2], ["--kv", "f16"])
+        self.assertFalse(Q4S.custom_kv_args(reset["args"]))
+
+        # --kv q4 alias is preserved as a custom profile without crashing kv_of().
+        q4_cfg = dict(reset, args=list(reset["args"]))
+        q4_cfg["args"][q4_cfg["args"].index("--kv") + 1] = "q4"
+        path.write_text(json.dumps(q4_cfg), encoding="utf-8")
+        _, q4_kept = self.write(args(), ctx=65536, build="")
+        self.assertEqual(q4_kept["args"][q4_kept["args"].index("--kv") + 1], "q4")
+
+        # Legacy --kv-streaming off (without --kv) must not drop the setup's --kv q8.
+        legacy_cfg = dict(reset, args=[x for idx, x in enumerate(reset["args"])
+                                       if idx not in (reset["args"].index("--kv"), reset["args"].index("--kv") + 1)]
+                          + ["--kv-streaming", "off", "--kv-resident", "4096"])
+        path.write_text(json.dumps(legacy_cfg), encoding="utf-8")
+        _, legacy_kept = self.write(args(), ctx=65536, kv="q8", build="")
+        self.assertEqual(legacy_kept["args"][legacy_kept["args"].index("--kv") + 1], "q8")
+        self.assertNotIn("--kv-streaming", legacy_kept["args"])
+
+        # Modifier-only custom KV flags (e.g. --kv-tail 128 without --kv) must keep --kv q8 intact.
+        tail_cfg = dict(reset, args=[x for idx, x in enumerate(reset["args"])
+                                     if idx not in (reset["args"].index("--kv"), reset["args"].index("--kv") + 1)]
+                        + ["--kv-tail", "128"])
+        path.write_text(json.dumps(tail_cfg), encoding="utf-8")
+        _, tail_kept = self.write(args(), ctx=65536, kv="q8", build="")
+        self.assertEqual(tail_kept["args"][tail_kept["args"].index("--kv") + 1], "q8")
+        self.assertEqual(tail_kept["args"][tail_kept["args"].index("--kv-tail") + 1], "128")
 
     def test_a_setup_again_keeps_the_users_choices(self):
         path, c1 = self.write(args(port=8099))
@@ -1454,7 +1500,8 @@ class IntelAndMixed(TempDir):
         self.assertTrue(maya.intel_runs(args(backend="intel"), "qwen4moe"))
         self.assertIn("Qwen4-35B-A3B", maya.INTEL_MODELS_ONLY)
         seen = []
-        with mock.patch.object(maya, "check_intel_pc", lambda a, glm=False: seen.append(glm) or {"backend": "intel"}):
+        with mock.patch.object(maya, "check_intel_pc",
+                               lambda a, glm=False, **kw: seen.append(glm) or {"backend": "intel"}):
             maya.check_pc(args(backend="intel"), "qwen4moe")
         self.assertEqual(seen, [True])                                # (the RAM said, not judged: the fit line does)
         got, out = said(maya.check_pc, args(backend="intel"), "minimax")
@@ -1466,6 +1513,42 @@ class IntelAndMixed(TempDir):
             got, _ = said(maya._set_up, args(backend="intel", model=maya.QWEN4), {})
         self.assertEqual(got, "set up")
         q4.assert_called_once()
+
+    def test_intel_cards_for_the_multi_gpu_families(self):
+        cards = [{"index": 0, "name": "Intel Arc (Battlemage, e223)", "vram_gb": 32.0, "device": 0xE223,
+                  "family": "Battlemage", "discrete": True, "driver": "", "vendor": "intel"},
+                 {"index": 1, "name": "Intel Arc (Battlemage, e223)", "vram_gb": 32.0, "device": 0xE223,
+                  "family": "Battlemage", "discrete": True, "driver": "", "vendor": "intel"}]
+
+        def check(a, family):
+            with mock.patch.object(maya.S, "intel_gpus", return_value=cards), \
+                    mock.patch.object(maya.S, "intel_verdict", return_value=(cards, None)), \
+                    mock.patch.object(maya, "mem_gb", return_value=(448.0, 424.0)), \
+                    mock.patch.object(maya.S, "find_oneapi", return_value={
+                        "root": "/opt/intel/oneapi", "setvars": "s", "compiler": "icpx", "lib_dirs": []}), \
+                    mock.patch.object(maya, "select_build_backend"):
+                return maya.check_intel_pc(a, glm=True, family=family)
+
+        # Qwen4-35B-A3B and NemoChonk: every usable card by default, and --gpu / --gpus pick cards
+        self.assertEqual([g["index"] for g in check(args(backend="intel"), "qwen4moe")["gpus"]], [0, 1])
+        self.assertEqual([g["index"] for g in check(args(backend="intel"), "nemochonk")["gpus"]], [0, 1])
+        self.assertEqual([g["index"] for g in check(args(backend="intel", gpus="1"), "qwen4moe")["gpus"]], [1])
+        self.assertEqual([g["index"] for g in check(args(backend="intel", gpu=1), "nemochonk")["gpus"]], [1])
+        # DeepSeek-V4.1-Flash: every usable card by default (its layer split), --gpus picks cards
+        self.assertEqual([g["index"] for g in check(args(backend="intel"), "deepseek")["gpus"]], [0, 1])
+        self.assertEqual([g["index"] for g in check(args(backend="intel", gpus="0,1"), "deepseek")["gpus"]], [0, 1])
+        # GLM-5.3-Flash Maya-XS: every usable card by default too (its layer split), --gpus picks cards
+        self.assertEqual([g["index"] for g in check(args(backend="intel"), "glm")["gpus"]], [0, 1])
+        self.assertEqual([g["index"] for g in check(args(backend="intel", gpus="0,1"), "glm")["gpus"]], [0, 1])
+        # one GPU still for the engines that run one, and --gpus there is refused
+        self.assertEqual([g["index"] for g in check(args(backend="intel"), "")["gpus"]], [0])
+        got, out = said(check, args(backend="intel", gpus="0,1"), "")
+        self.assertIsInstance(got, SystemExit)
+        self.assertIn("one GPU", out)
+        # a number that is not a card of this PC is refused in words
+        got, out = said(check, args(backend="intel", gpus="0,5"), "qwen4moe")
+        self.assertIsInstance(got, SystemExit)
+        self.assertIn("not a set of the cards", out)
 
     def test_the_intel_picker(self):
         rows = []
@@ -1479,11 +1562,11 @@ class IntelAndMixed(TempDir):
                 mock.patch.object(maya, "qwen4_fitq_runs_here", return_value=True), \
                 mock.patch.object(maya.S, "is_wsl", return_value=False):
             self.assertEqual(maya.choose_intel_model(args(backend="intel"), {}), maya.QWEN4)
-            self.assertEqual(len(rows), 4)                            # (Qwen4-35B-A3B first on Intel with FITQ live;
-            self.assertEqual(rows[0][0], "Qwen4-35B-A3B")             #  DeepSeek Maya-XS last, experimental)
+            self.assertEqual(len(rows), 5)                            # (Qwen4-35B-A3B first on Intel with FITQ live;
+            self.assertEqual(rows[0][0], "Qwen4-35B-A3B")             #  NemoChonk and DeepSeek Maya-XS last)
             with mock.patch.object(Q4S, "ENGINE_BACKENDS", ("cpu", "hip")):
                 self.assertEqual(maya.choose_intel_model(args(backend="intel"), {}), maya.INTEL_GLM_QUANT)
-                self.assertEqual(len(rows), 3)                        # (a build without the SYCL kernels: not offered)
+                self.assertEqual(len(rows), 4)                        # (a build without the SYCL kernels: not offered)
 
     def test_two_gpus_not_yet(self):
         exe = self.root / "build-hip" / "maya-qwen4moe"
