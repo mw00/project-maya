@@ -8295,8 +8295,11 @@ def make_handler(svc: Service):
             self.send_response(204 if allow else 403)
             if allow:
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-                asked = self.headers.get("Access-Control-Request-Headers")
-                self.send_header("Access-Control-Allow-Headers", asked or "Content-Type, Authorization, x-api-key")
+                asked = self.headers.get("Access-Control-Request-Headers") or ""
+                if not asked or not all(re.fullmatch(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+", h.strip())
+                                        for h in asked.split(",")):
+                    asked = "Content-Type, Authorization, x-api-key"   # (also on a CR/LF obs-fold value)
+                self.send_header("Access-Control-Allow-Headers", asked)
                 self.send_header("Access-Control-Max-Age", "600")
             self.send_header("Content-Length", "0")
             self.end_headers()

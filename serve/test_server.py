@@ -2407,6 +2407,28 @@ class CorsOptIn(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse_cors_origins(bad)
 
+    def test_preflight_does_not_echo_a_malformed_request_headers_value(self):
+        # a header continuation line (obs-fold) in Access-Control-Request-Headers was echoed into the 204's header:
+        # a CR/LF inside a response header value (malformed header, splitting risk at a strict proxy)
+        import socket
+        self.svc.cors_origins = [self.PAGE]
+        host, port = self.httpd.server_address[:2]
+        with socket.create_connection((host, port), timeout=10) as s:
+            s.sendall((f"OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: {host}\r\nOrigin: {self.PAGE}\r\n"
+                       "Access-Control-Request-Method: POST\r\n"
+                       "Access-Control-Request-Headers: content-type\r\n X-Injected: yes\r\n"
+                       "Connection: close\r\n\r\n").encode())
+            data = b""
+            s.settimeout(5)
+            while True:
+                more = s.recv(65536)
+                if not more:
+                    break
+                data += more
+        head = data.split(b"\r\n\r\n", 1)[0]
+        self.assertIn(b"Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key", head)
+        self.assertNotIn(b"X-Injected", head)
+
 
 class WebApp(unittest.TestCase):
     """The web app (PR #22's dashboard idea, rebuilt): its page and files, and GET /metrics."""
