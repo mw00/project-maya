@@ -168,6 +168,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_attn_fp8_guard_test.cpp -o "$RUNNER_TEMP/hy4_attn_fp8_guard_test"
           "$RUNNER_TEMP/hy4_attn_fp8_guard_test"
+      - name: Hy4 DFly2 draft graph per-slot cache invariants (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Wshadow tests/hy4_dfly_graph_test.cpp -o "$RUNNER_TEMP/hy4_dfly_graph_test"
+          "$RUNNER_TEMP/hy4_dfly_graph_test"
       - name: DS4 prefill reader NUMA core ordering (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Isrc tests/ds4_reader_cpus_test.cpp -o "$RUNNER_TEMP/ds4_reader_cpus_test"
