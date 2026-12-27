@@ -3713,12 +3713,44 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
 // on every device (and a destroyed stream's handle may come back on another)
 struct LightBuf {
     static constexpr int kActRing = 16;
+    int device = -1;
     int8_t* q = nullptr;
     float* d = nullptr;
     int* act_d = nullptr;
     int* act_h = nullptr;
+    cudaEvent_t act_ev[kActRing] = {};
+    bool act_armed[kActRing] = {};
     int act_slot = 0;
     size_t cap = 0;
+
+    LightBuf() = default;
+    LightBuf(const LightBuf&) = delete;
+    LightBuf& operator=(const LightBuf&) = delete;
+    ~LightBuf() {
+        if (device < 0) return;
+        int prev = 0;
+        if (cudaGetDevice(&prev) != cudaSuccess || cudaSetDevice(device) != cudaSuccess) return;
+        release();
+        if (prev != device) (void) cudaSetDevice(prev);
+    }
+    void release() {
+        for (int i = 0; i < kActRing; ++i) {
+            if (act_armed[i] && act_ev[i] != nullptr) (void) cudaEventSynchronize(act_ev[i]);
+            if (act_ev[i] != nullptr) (void) cudaEventDestroy(act_ev[i]);
+            act_ev[i] = nullptr;
+            act_armed[i] = false;
+        }
+        if (q != nullptr) (void) cudaFree(q);
+        if (d != nullptr) (void) cudaFree(d);
+        if (act_d != nullptr) (void) cudaFree(act_d);
+        if (act_h != nullptr) (void) cudaFreeHost(act_h);
+        q = nullptr;
+        d = nullptr;
+        act_d = nullptr;
+        act_h = nullptr;
+        act_slot = 0;
+        cap = 0;
+    }
 };
 struct LightCompact {
     const int* act_d = nullptr;
@@ -3734,22 +3766,21 @@ LightBuf* light_buf(cudaStream_t s, int k) {
     LightBuf& b = g_light[{dev, s}];
     const size_t need = (size_t) kLightMaxExp * kLightRows * (size_t) std::max(k, 8192);
     if (b.cap < need) {
-        if (b.q != nullptr) cudaFree(b.q);
-        if (b.d != nullptr) cudaFree(b.d);
-        if (b.act_d != nullptr) cudaFree(b.act_d);
-        if (b.act_h != nullptr) cudaFreeHost(b.act_h);
-        b = LightBuf{};
+        b.release();
         const size_t act_bytes = (size_t) LightBuf::kActRing * (size_t) kLightMaxExp * sizeof(int);
-        if (cudaMalloc(&b.q, need) != cudaSuccess || cudaMalloc(&b.d, need / 32 * sizeof(float)) != cudaSuccess ||
-            cudaMalloc(&b.act_d, act_bytes) != cudaSuccess || cudaMallocHost(&b.act_h, act_bytes) != cudaSuccess) {
-            if (b.q != nullptr) cudaFree(b.q);
-            if (b.d != nullptr) cudaFree(b.d);
-            if (b.act_d != nullptr) cudaFree(b.act_d);
-            if (b.act_h != nullptr) cudaFreeHost(b.act_h);
-            b = LightBuf{};
+        bool ok = cudaMalloc(&b.q, need) == cudaSuccess &&
+                  cudaMalloc(&b.d, need / 32 * sizeof(float)) == cudaSuccess &&
+                  cudaMalloc(&b.act_d, act_bytes) == cudaSuccess &&
+                  cudaMallocHost(&b.act_h, act_bytes) == cudaSuccess;
+        for (int i = 0; ok && i < LightBuf::kActRing; ++i) {
+            ok = cudaEventCreateWithFlags(&b.act_ev[i], cudaEventDisableTiming) == cudaSuccess;
+        }
+        if (!ok) {
+            b.release();
             std::fprintf(stderr, "ds4 iq: the light sets' scratch (%zu MB) failed\n", need >> 20);
             return nullptr;
         }
+        b.device = dev;
         b.cap = need;
     }
     return &b;
@@ -3886,12 +3917,20 @@ bool light_set(const SetArgs& a, bool gu, cudaStream_t s) {
             if (n_act == 0) return true;
             const int slot = b->act_slot;
             b->act_slot = (slot + 1) % LightBuf::kActRing;
+            if (b->act_armed[slot] && b->act_ev[slot] != nullptr) {
+                const cudaError_t se = cudaEventSynchronize(b->act_ev[slot]);
+                b->act_armed[slot] = false;
+                if (se != cudaSuccess) return false;
+            }
             int* dst_h = b->act_h + (size_t) slot * kLightMaxExp;
             int* dst_d = b->act_d + (size_t) slot * kLightMaxExp;
             if (n4 > 0) std::memcpy(dst_h, e4, sizeof(int) * (size_t) n4);
             if (n8 > 0) std::memcpy(dst_h + n4, e8, sizeof(int) * (size_t) n8);
             if (n16 > 0) std::memcpy(dst_h + n4 + n8, e16, sizeof(int) * (size_t) n16);
             if (cudaMemcpyAsync(dst_d, dst_h, sizeof(int) * (size_t) n_act, cudaMemcpyHostToDevice, s) == cudaSuccess) {
+                if (b->act_ev[slot] != nullptr && cudaEventRecord(b->act_ev[slot], s) == cudaSuccess) {
+                    b->act_armed[slot] = true;
+                }
                 lc.act_d = dst_d;
                 lc.n4 = n4;
                 lc.n8 = n8;
