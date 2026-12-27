@@ -270,8 +270,14 @@ class Answer extends Component {
       }
       const body = this.body;
       if (m.error) {
-        body.innerHTML = `<div class="msg-error"></div>`;
-        body.firstChild.textContent = m.error;
+        // (the part that streamed stays readable - it is what the conversation holds; the error goes
+        // under it, not in its place)
+        if (m.text) patchHtml(body, answerHtml(m, streaming));
+        else body.innerHTML = "";
+        const err = document.createElement("div");
+        err.className = "msg-error";
+        err.textContent = m.error;
+        body.appendChild(err);
       } else if (!m.text && streaming && !(m.tools && m.tools.length)) {
         body.innerHTML = m.reasoning ? "" : `<p class="answer__wait"><span class="dot-pulse"></span></p>`;
       } else {

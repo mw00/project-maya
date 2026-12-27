@@ -519,6 +519,7 @@ export async function answer(resumeJob = null) {
         }
       } catch (e2) {
         if (e2.name === "AbortError" || e2 === gone) throw e2;
+        if (finished) throw e2;   // (the engine's own error, not a lost connection: it ends the answer)
         /* still offline: try again */
       }
       // (checked after a try, not before one: a page woken from a long sleep tries once before it gives up)
