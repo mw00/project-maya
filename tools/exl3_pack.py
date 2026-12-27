@@ -700,9 +700,13 @@ def check(plan: Plan, d: pathlib.Path, ref: pathlib.Path, n_cols: int) -> int:
         il, e = L["layer"], 7
         for ri, r in enumerate(ROLES):
             p = "model.language_model.layers.%d.mlp.experts.%d.%s_proj." % (il, e, r)
+            en = "blk.%d.ffn_%s_exps.weight" % (il, r)
+            if en not in R:   # (the matrix loop above prints the same for its names)
+                print("  %-40s not in the GGUF" % en)
+                continue
             tr = st.raw(p + "trellis").view(np.int16).reshape(st.t[p + "trellis"][2])
             got = exl3_rows(tr, st.f32(p + "suh"), st.f32(p + "svh"), L["k2"][ri], L["cb"])
-            tt = R["blk.%d.ffn_%s_exps.weight" % (il, r)]
+            tt = R[en]
             want = dequantize(tt.data[e], tt.tensor_type).astype(np.float32)
             cos = float((got * want).sum() / math.sqrt((got * got).sum() * (want * want).sum()))
             ok = cos > 0.85
