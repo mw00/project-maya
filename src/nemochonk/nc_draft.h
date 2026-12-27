@@ -256,6 +256,9 @@ class draft_policy {
 
     void set_repeatable(bool on);
     bool repeatable() const { return repeatable_; }
+    // MAYA_NC_DRAFT_POLICY_FRESH=2: forget the learned acceptance (MTP odds, per-position holds, tokens a round,
+    // lookup buckets) and keep the measured costs (verify and draft times per band)
+    void reset_odds();
 
     void set_context(int64_t pos);
 

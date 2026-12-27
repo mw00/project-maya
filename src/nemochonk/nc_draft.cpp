@@ -638,6 +638,25 @@ void draft_policy::set_repeatable(bool on) {
     repeatable_ = on;
 }
 
+void draft_policy::reset_odds() {
+    mtp_tok_ema_ = 0.0;
+    mtp_ms_ema_  = 0.0;
+    mtp_n_       = 0.0;
+    for (int i = 0; i < kOddsPos; ++i) {
+        pos_kept_[i]  = 0.0;
+        pos_tried_[i] = 0.0;
+        for (int b = 0; b < kOddsBins; ++b) {
+            held_[i][b] = 0.0;
+            seen_[i][b] = 0.0;
+        }
+    }
+    for (int b = 0; b < kBuckets; ++b) {
+        lk_ok_[b]  = 0.0;
+        lk_bad_[b] = 0.0;
+        lk_win_[b] = 0.0;
+    }
+}
+
 int draft_policy::bucket(int match) {
     return match < 6 ? 0 : match < 12 ? 1 : match < 24 ? 2 : 3;
 }
@@ -1135,6 +1154,21 @@ spec_decoder::spec_decoder(const decode_setup & s) : s_(s), dp_(s.draft) {
         dp_.mtp = dp_.lookup = false;
     }
     pol_        = s_.policy != nullptr ? s_.policy : &local_pol_;
+    // MAYA_NC_DRAFT_POLICY_FRESH (opt-in, serve): what the shared policy carries from one request into the next.
+    // 1: nothing - each request starts from a new policy, as the first request after a load does (it measures the
+    // costs again in its first rounds); 2: the measured costs only - the acceptance it learned on earlier requests
+    // (another text's odds) is forgotten.  Unset or 0: all of it, as before.  Only how many drafts a round asks for
+    // changes: greedy answers are identical
+    static const int pol_fresh = [] {
+        const char * v = std::getenv("MAYA_NC_DRAFT_POLICY_FRESH");
+        return v != nullptr ? std::clamp(std::atoi(v), 0, 2) : 0;
+    }();
+    if (s_.policy != nullptr && pol_fresh == 1) {
+        local_pol_.set_repeatable(s_.policy->repeatable());
+        pol_ = &local_pol_;
+    } else if (s_.policy != nullptr && pol_fresh == 2) {
+        s_.policy->reset_odds();
+    }
     adaptive_   = dp_.on() && dp_.adaptive;
     eff_window_ = dp_.window;
     if (adaptive_ && !dp_.window_explicit && s_.be->info().verify_window > eff_window_) {
