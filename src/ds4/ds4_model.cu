@@ -1629,7 +1629,7 @@ struct BcPack64 {
 __global__ void write_bc64_kernel(int* __restrict__ dst, BcPack64 p, int n) {
     const int i = (int) threadIdx.x;
     if (i < n) dst[i] = p.v[i];
-}
+} __global__ void rh_wait_kernel(const volatile unsigned* done, unsigned seq, const volatile unsigned* dead) { while (threadIdx.x == 0 && (int) (*done - seq) < 0 && *dead == 0) {} __threadfence_system(); }   // (ds4_rhelper.inc: the helper's prompt sums, or its end)
 struct VsPack512 {
     int v[512];
 };
@@ -28011,7 +28011,7 @@ struct Model::Impl {
         cpcfg.T = T;
         const CpuPrefillGroupPlan cpu_plan = plan_group_cpu_prefill(cpcfg, cp_members.data(), nm);
         const bool cpu_ok = cpu_plan.use_cpu && grp.cpre != nullptr && T <= grp.cpre->C;
-        const bool rhp = mi == 0 && rh_p_ok(L0, c, T);
+        const bool rhp = (mi == 0 || rh_cold) && rh_p_ok(L0, c, T);   // (a cold lead's group: every member sends its share of the rows)
         const bool hpp = mi == 0 && hp_layer_ok(L0, c);
         HelperPrompt* stage = hpp ? &hp_by_dev[(size_t) l.dev] : nullptr;
         const bool side = hpp && hp_overlap && adaptive_helper() && o.seqs == 1 && d.st2 != nullptr;
@@ -28420,7 +28420,7 @@ struct Model::Impl {
         }
         if (c.ev_bounds != nullptr) CK(cudaEventRecord(c.ev_bounds, s));
         // (MAYA_MIXED_HELPER, DS4_RHELPER_PROMPT: the helper's share of the chunk's experts out before the shared expert)
-        if (rhp && !rh_p_early(c, L0, T, n_vs, s, rh_vt, rh_sq, err)) return false;
+        if (rhp && !rh_p_early(c, L0, T, n_vs, s, rh_vt, rh_sq, err, mi)) return false;
         // the shared expert into acc while the host waits for the bounds
         bool sh_f16_done = false;
 #if defined(MAYA_USE_HIP)
@@ -28723,7 +28723,7 @@ struct Model::Impl {
             }
         } else {
         int v_done = 0;
-        if (rhp) {   // (the lead's experts but the helper's, then its sums added; no streamed batches: host_list empty)
+        if (rhp && !rh_cold) {   // (the lead's experts but the helper's, then its sums added; no streamed batches: host_list empty)
             if (!rh_p_lead(d, c, L0, l, b, rh_vt, 0, L0.pv_n, T, err) || !rh_p_join(d, c, L0, l, b, rh_vt, rh_sq, T, err))
                 return false;
             v_done = L0.pv_n;
@@ -28786,7 +28786,7 @@ struct Model::Impl {
             v_done = std::max(v_done, v_to);
         }
         if (!run_vram(d, c, L0, l, l, b.data(), v_done, L0.pv_n, T, err)) return false;
-        if (hp_ran && !hp_join(*stage, d, c, T, err)) return false;
+        if ((hp_ran && !hp_join(*stage, d, c, T, err)) || (rhp && rh_cold && !rh_p_join_cold(d, c, L0, rh_sq, T, err, mi))) return false;
         if (L0.yc_n > 0 && wp.k + 1 == wp.nk) {
             if (!yc_trigger_restore(di, L0.il, err)) return false;
         }
@@ -28875,7 +28875,7 @@ struct Model::Impl {
                 std::stable_sort(l.host_list.begin(), l.host_list.end(),
                                  [&](int a, int b) { return pr[a] > pr[b]; });
             }
-            const int hp_v0 = l.pv_n + (int) l.host_list.size();
+            rh_plan(l); const int hp_v0 = l.pv_n + (int) l.host_list.size();   // (rh_plan: the helper's experts last)
             for (int m = 0; m < l.nm; ++m) {   // (a group's members: each its own copy)
                 Layer& x = member(l, m);
                 for (int e = 0; e < l.n_exp; ++e) {
@@ -29379,8 +29379,8 @@ struct Model::Impl {
                 bool here = false;
                 for (int m = 0; m < L0.nm; ++m) here = here || member(L0, m).dev == di;
                 if (!here) continue;
-                for (int j0 = L0.yc_n; j0 < (int) L0.host_list.size(); j0 += B)
-                    S.b.push_back({k, il, j0, std::min(B, (int) L0.host_list.size() - j0)});
+                for (int j0 = L0.yc_n, j1 = (int) L0.host_list.size() - rh_planned(L0); j0 < j1; j0 += B)   // (not the helper's)
+                    S.b.push_back({k, il, j0, std::min(B, j1 - j0)});
             }
         if (ra_picked() && file_experts) S.ra_pick.assign(S.b.size(), {});   // (before read_ahead's thread starts)
         if (!S.b.empty() && c.ring == nullptr) {

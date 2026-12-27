@@ -48,6 +48,28 @@ MODE = "helper"
 HELPER_ARGS = ["--max-context", "4352", "--threads", "on", "--dspark", "off", "--mmap-experts", "on",
                "--prefill-chunk", "4096", "--reserve-mib", "1024"]
 HELPER_ENV = {"DS4_RHELPER_HOT": "1", "DS4_RHELPER_ONLY": "1", "DS4_BORROW": "0"}
+
+
+def helper_setup(env) -> tuple[list[str], dict[str, str]]:
+    """The helper's engine settings for this run's environment. MAYA_DS4_RHELPER_TP_PROMPT=1 (a tensor-parallel lead's
+    prompt chunks through the card too): chunks up to 8192 rows, as the lead's. MAYA_DS4_RHELPER_PS=N with it (N more
+    experts a layer streamed by the card): 15 MiB of VRAM kept for each one's slot, and no expert read ahead into the page
+    cache - the RAM is for their pinned copy."""
+    def value(name):
+        try:
+            return int(env.get("MAYA_" + name, env.get(name)) or 0)
+        except ValueError:
+            return 0
+    args, extra = list(HELPER_ARGS), dict(HELPER_ENV)
+    if value("DS4_RHELPER_TP") and value("DS4_RHELPER_TP_PROMPT"):
+        args = set_flag(args, "--prefill-chunk", "8192")
+        more = max(0, value("DS4_RHELPER_PS"))
+        if more:
+            args = set_flag(args, "--reserve-mib", str(1024 + 15 * more))
+            extra["DS4_WARM_CAP_GB"] = "0"
+    return args, extra
+
+
 # Names that belong to one run of the pair. When the server starts the engines once more because the VRAM reserve
 # came out short (server.py: self.__init__ with the lead's environment), both engines would inherit them from the
 # run before: the card's engine got DS4_RHELPER beside its DS4_RHELPER_SERVE and stopped ("one of them"), and the
@@ -460,7 +482,8 @@ def engine_class(base, wait_gpu_release):
             m = self.mixed_cfg
             name = f"maya-rh-{os.getpid()}-{int(time.time())}"
             henv = run_env_clean(fenv)
-            henv.update(HELPER_ENV)
+            helper_args, helper_env = helper_setup(henv)
+            henv.update(helper_env)
             henv["DS4_RHELPER_SERVE"] = name
             lead_env = dict(LEAD_ENV)
             if m.get("experts") == "cold":
@@ -494,7 +517,7 @@ def engine_class(base, wait_gpu_release):
                   f"{' on CPUs ' + ','.join(map(str, cpus)) if cpus else ''} (its log: {part_log})", flush=True)
             with (open(part_log, "a+b") if log else tempfile.TemporaryFile()) as plog:
                 start = os.fstat(plog.fileno()).st_size
-                self.part = subprocess.Popen([m["exe"], "--pack", pack, "--serve", *HELPER_ARGS], cwd=cwd,
+                self.part = subprocess.Popen([m["exe"], "--pack", pack, "--serve", *helper_args], cwd=cwd,
                                              stdin=subprocess.DEVNULL, stdout=plog, env=henv, preexec_fn=helper_pre,
                                              stderr=subprocess.STDOUT if log else subprocess.DEVNULL)
                 ready = threading.Event()

@@ -108,6 +108,24 @@ class TestMixedGpus(unittest.TestCase):
         self.assertEqual(MG.set_flag(["--prefill-chunk", "2048"], "--prefill-chunk", "4096", keep=True),
                          ["--prefill-chunk", "2048"])
 
+    def test_helper_setup(self):
+        value = lambda args, flag: args[args.index(flag) + 1]
+        args, env = MG.helper_setup({"MAYA_DS4_RHELPER_TP": "1"})
+        self.assertEqual((args, env), (MG.HELPER_ARGS, MG.HELPER_ENV))
+        # (each setting needs the one before it; not a number: as not set)
+        for off in ({"MAYA_DS4_RHELPER_TP_PROMPT": "1", "MAYA_DS4_RHELPER_PS": "90"},
+                    {"MAYA_DS4_RHELPER_TP": "1", "MAYA_DS4_RHELPER_PS": "90"},
+                    {"MAYA_DS4_RHELPER_TP": "1", "MAYA_DS4_RHELPER_TP_PROMPT": "x"}):
+            self.assertEqual(MG.helper_setup(off), (MG.HELPER_ARGS, MG.HELPER_ENV))
+        on = {"MAYA_DS4_RHELPER_TP": "1", "MAYA_DS4_RHELPER_TP_PROMPT": "1"}
+        args, env = MG.helper_setup(on)
+        self.assertEqual((value(args, "--prefill-chunk"), value(args, "--reserve-mib")), ("8192", "1024"))
+        self.assertEqual(env, MG.HELPER_ENV)
+        args, env = MG.helper_setup(dict(on, MAYA_DS4_RHELPER_PS="90"))
+        self.assertEqual((value(args, "--prefill-chunk"), value(args, "--reserve-mib")), ("8192", "2374"))
+        self.assertEqual(env["DS4_WARM_CAP_GB"], "0")
+        self.assertEqual(value(MG.HELPER_ARGS, "--prefill-chunk"), "4096")   # (the constants untouched)
+
     def test_no_cuda_build_runs_one_gpu(self):
         cls = MG.engine_class(Base, lambda pid: None)
         e = cls("/x/build-hip/maya-ds4", ["--pack", "/p"], mixed={"layers": "auto", "exe": "/nope/maya-ds4", "gpu": 0})
