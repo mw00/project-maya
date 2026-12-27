@@ -824,6 +824,13 @@ struct Core {
     int eff = 0;
 };
 
+/// Physical cores grouped by L3 cache domain (CCD / LLC slice) across processor groups, sorted by L3 cache size
+/// descending (putting larger/3D V-Cache domains first) then lowest CPU ID ascending. Empty if OS does not report L3.
+struct L3Domain {
+    std::vector<Core> cores;
+    size_t cache_bytes = 0;
+};
+
 namespace detail {
 constexpr int kWinGroupBits = 64;
 constexpr int kWinMaxGroups = 64;
@@ -848,6 +855,121 @@ inline bool win_cpu_affinity(int cpu, uint16_t& group, uint64_t& mask) {
     group = (uint16_t) (cpu / kWinGroupBits);
     mask = uint64_t{1} << (cpu % kWinGroupBits);
     return true;
+}
+
+// Windows threads belong to one processor group at a time (SetThreadGroupAffinity): pick the group of the
+// first valid CPU and accumulate the bitmask of all requested CPUs in that group.
+inline bool win_group_mask_for_cpus(const std::vector<int>& cpus, uint16_t& group, uint64_t& mask) {
+    bool has_grp = false;
+    uint16_t target_grp = 0;
+    uint64_t combined = 0;
+    for (int cpu : cpus) {
+        uint16_t g = 0;
+        uint64_t bit = 0;
+        if (!win_cpu_affinity(cpu, g, bit)) continue;
+        if (!has_grp) {
+            target_grp = g;
+            has_grp = true;
+        }
+        if (g == target_grp) combined |= bit;
+    }
+    if (!has_grp || combined == 0) return false;
+    group = target_grp;
+    mask = combined;
+    return true;
+}
+
+struct WinL3Record {
+    size_t cache_bytes = 0;
+    std::vector<WinGroupMask> groups;
+};
+
+inline std::vector<L3Domain> build_win_l3_domains(const std::vector<WinL3Record>& caches,
+                                                  const std::vector<WinCoreRecord>& cores,
+                                                  bool single_group, uint16_t pgrp,
+                                                  uint64_t proc_mask, uint64_t sys_mask) {
+    std::vector<L3Domain> out;
+    if (caches.empty() || cores.empty()) return out;
+    const bool have_mask = proc_mask != 0;
+    const bool restricted = single_group && have_mask && sys_mask != 0 && proc_mask != sys_mask;
+
+    struct DomKey {
+        std::vector<WinGroupMask> groups;   // canonicalized: sorted by group, merged masks, non-zero only
+        size_t sz = 0;
+    };
+    std::vector<DomKey> dms;
+    for (const WinL3Record& rec : caches) {
+        std::vector<WinGroupMask> gms;
+        for (const WinGroupMask& gm : rec.groups) {
+            uint64_t m = gm.mask;
+            if (restricted && gm.group != pgrp) m = 0;
+            else if (single_group && gm.group == pgrp && have_mask) m &= proc_mask;
+            if (m == 0) continue;
+            bool merged = false;
+            for (WinGroupMask& existing : gms)
+                if (existing.group == gm.group) {
+                    existing.mask |= m;
+                    merged = true;
+                    break;
+                }
+            if (!merged) gms.push_back({gm.group, m});
+        }
+        if (gms.empty()) continue;
+        std::sort(gms.begin(), gms.end(),
+                  [](const WinGroupMask& a, const WinGroupMask& b) { return a.group < b.group; });
+        bool dup = false;
+        for (const DomKey& dm : dms) {
+            if (dm.groups.size() != gms.size()) continue;
+            bool eq = true;
+            for (size_t i = 0; i < gms.size(); ++i)
+                if (dm.groups[i].group != gms[i].group || dm.groups[i].mask != gms[i].mask) {
+                    eq = false;
+                    break;
+                }
+            if (eq) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) dms.push_back({std::move(gms), rec.cache_bytes});
+    }
+    if (dms.empty()) return out;
+
+    out.resize(dms.size());
+    for (size_t i = 0; i < dms.size(); ++i) out[i].cache_bytes = dms[i].sz;
+    for (const WinCoreRecord& cr : cores) {
+        Core c;
+        c.eff = cr.eff;
+        for (const WinGroupMask& gm : cr.groups) {
+            uint64_t m = gm.mask;
+            if (restricted && gm.group != pgrp) m = 0;
+            else if (single_group && gm.group == pgrp && have_mask) m &= proc_mask;
+            for (int b = 0; b < kWinGroupBits; ++b)
+                if (((m >> b) & 1u) != 0) c.cpus.push_back((int) gm.group * kWinGroupBits + b);
+        }
+        if (c.cpus.empty()) continue;
+        const uint16_t grp0 = (uint16_t) (c.cpus[0] / kWinGroupBits);
+        const int bit0 = c.cpus[0] % kWinGroupBits;
+        for (size_t i = 0; i < dms.size(); ++i) {
+            bool matched = false;
+            for (const WinGroupMask& gm : dms[i].groups) {
+                if (gm.group == grp0 && (((gm.mask >> bit0) & 1u) != 0)) {
+                    out[i].cores.push_back(std::move(c));
+                    matched = true;
+                    break;
+                }
+            }
+            if (matched) break;
+        }
+    }
+    out.erase(std::remove_if(out.begin(), out.end(), [](const L3Domain& d) { return d.cores.empty(); }), out.end());
+    for (L3Domain& d : out)
+        std::sort(d.cores.begin(), d.cores.end(), [](const Core& a, const Core& b) { return a.cpus[0] < b.cpus[0]; });
+    std::sort(out.begin(), out.end(), [](const L3Domain& a, const L3Domain& b) {
+        if (a.cache_bytes != b.cache_bytes) return a.cache_bytes > b.cache_bytes;
+        return a.cores[0].cpus[0] < b.cores[0].cpus[0];
+    });
+    return out;
 }
 
 inline std::vector<std::vector<Core>> build_win_numa_nodes(std::vector<WinNumaRecord> numa_nodes,
@@ -913,6 +1035,19 @@ inline void append_numa_groups(const NumaRel& r, bool is_ex, std::vector<WinGrou
     }
     out.push_back({(uint16_t) r.GroupMask.Group, (uint64_t) r.GroupMask.Mask});
 }
+
+template <typename CacheRel>
+inline void append_cache_groups(const CacheRel& r, std::vector<WinGroupMask>& out) {
+    if constexpr (has_numa_group_masks<CacheRel>::value) {
+        // Win11 SDK exposes GroupCount/GroupMasks[], while Win10 runtimes leave GroupCount == 0 -> fall back to GroupMask.
+        if (r.GroupCount > 0) {
+            for (WORD g = 0; g < r.GroupCount; ++g)
+                out.push_back({(uint16_t) r.GroupMasks[g].Group, (uint64_t) r.GroupMasks[g].Mask});
+            return;
+        }
+    }
+    out.push_back({(uint16_t) r.GroupMask.Group, (uint64_t) r.GroupMask.Mask});
+}
 #endif
 }  // namespace detail
 
@@ -965,10 +1100,14 @@ inline void pin_thread(std::thread& t, int cpu) {
 inline void pin_thread_mask(std::thread& t, const std::vector<int>& cpus) {
     if (cpus.empty()) return;
 #if defined(_WIN32)
-    DWORD_PTR mask = 0;
-    for (int cpu : cpus)
-        if (cpu >= 0 && cpu < 64) mask |= (DWORD_PTR) 1 << cpu;
-    if (mask != 0) SetThreadAffinityMask((HANDLE) t.native_handle(), mask);
+    uint16_t grp = 0;
+    uint64_t mask = 0;
+    if (detail::win_group_mask_for_cpus(cpus, grp, mask)) {
+        GROUP_AFFINITY ga{};
+        ga.Group = (WORD) grp;
+        ga.Mask = (KAFFINITY) mask;
+        SetThreadGroupAffinity((HANDLE) t.native_handle(), &ga, nullptr);
+    }
 #else
     cpu_set_t set;
     CPU_ZERO(&set);
@@ -1031,12 +1170,6 @@ inline uint64_t ram_avail() {
 }
 #endif
 
-/// Physical cores grouped by L3 cache domain (CCD / LLC slice) within processor group 0, sorted by L3 cache size
-/// descending (putting larger/3D V-Cache domains first) then lowest CPU ID ascending. Empty if OS does not report L3.
-struct L3Domain {
-    std::vector<Core> cores;
-    size_t cache_bytes = 0;
-};
 inline std::vector<L3Domain> l3_core_groups() {
     std::vector<L3Domain> out;
 #if defined(_WIN32)
@@ -1049,45 +1182,32 @@ inline std::vector<L3Domain> l3_core_groups() {
     std::vector<uint8_t> kb, cb;
     if (!query(RelationCache, kb) || !query(RelationProcessorCore, cb)) return out;
     DWORD_PTR proc_mask = 0, sys_mask = 0;
-    const KAFFINITY allowed = GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) && proc_mask != 0
-                                  ? (KAFFINITY) proc_mask : ~(KAFFINITY) 0;
-    struct DomMask { KAFFINITY mask = 0; size_t sz = 0; };
-    std::vector<DomMask> dms;
+    const bool have_mask = GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) && proc_mask != 0;
+    USHORT pgrp_n = 1, pgrp = 0;
+    const bool single_group = GetProcessGroupAffinity(GetCurrentProcess(), &pgrp_n, &pgrp) && pgrp_n == 1;
+    std::vector<detail::WinL3Record> caches;
     for (size_t o = 0; o < kb.size();) {
         auto* e = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) (kb.data() + o);
-        if (e->Relationship == RelationCache && e->Cache.Level == 3 && e->Cache.GroupMask.Group == 0) {
-            const KAFFINITY m = e->Cache.GroupMask.Mask & allowed;
-            if (m != 0) {
-                bool dup = false;
-                for (const DomMask& dm : dms)
-                    if (dm.mask == m) { dup = true; break; }
-                if (!dup) dms.push_back({m, (size_t) e->Cache.CacheSize});
-            }
+        if (e->Relationship == RelationCache && e->Cache.Level == 3) {
+            detail::WinL3Record rec{(size_t) e->Cache.CacheSize, {}};
+            detail::append_cache_groups(e->Cache, rec.groups);
+            caches.push_back(std::move(rec));
         }
         o += e->Size;
     }
-    if (dms.empty()) return out;
-    out.resize(dms.size());
-    for (size_t i = 0; i < dms.size(); ++i) out[i].cache_bytes = dms[i].sz;
+    std::vector<detail::WinCoreRecord> cores;
     for (size_t o = 0; o < cb.size();) {
         auto* e = (PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) (cb.data() + o);
-        if (e->Relationship == RelationProcessorCore && e->Processor.GroupCount > 0 &&
-            e->Processor.GroupMask[0].Group == 0) {
-            const KAFFINITY m = e->Processor.GroupMask[0].Mask & allowed;
-            Core c;
-            c.eff = (int) e->Processor.EfficiencyClass;
-            for (int b = 0; b < 64; ++b)
-                if ((m >> b) & 1) c.cpus.push_back(b);
-            if (!c.cpus.empty()) {
-                for (size_t i = 0; i < dms.size(); ++i)
-                    if ((dms[i].mask >> c.cpus[0]) & 1) {
-                        out[i].cores.push_back(c);
-                        break;
-                    }
-            }
+        if (e->Relationship == RelationProcessorCore) {
+            detail::WinCoreRecord rec{(int) e->Processor.EfficiencyClass, {}};
+            for (WORD g = 0; g < e->Processor.GroupCount; ++g)
+                rec.groups.push_back({(uint16_t) e->Processor.GroupMask[g].Group, (uint64_t) e->Processor.GroupMask[g].Mask});
+            cores.push_back(std::move(rec));
         }
         o += e->Size;
     }
+    return detail::build_win_l3_domains(caches, cores, single_group, (uint16_t) pgrp,
+                                        have_mask ? (uint64_t) proc_mask : 0, have_mask ? (uint64_t) sys_mask : 0);
 #else
     auto read_str = [](const std::string& p) -> std::string {
         std::FILE* f = std::fopen(p.c_str(), "r");
@@ -1181,7 +1301,6 @@ inline std::vector<L3Domain> l3_core_groups() {
         }
         out[idx].cores.push_back(c);
     }
-#endif
     out.erase(std::remove_if(out.begin(), out.end(), [](const L3Domain& d) { return d.cores.empty(); }), out.end());
     for (L3Domain& d : out)
         std::sort(d.cores.begin(), d.cores.end(), [](const Core& a, const Core& b) { return a.cpus[0] < b.cpus[0]; });
@@ -1190,6 +1309,7 @@ inline std::vector<L3Domain> l3_core_groups() {
         return a.cores[0].cpus[0] < b.cores[0].cpus[0];
     });
     return out;
+#endif
 }
 
 /// Windows' commit (RAM + page file, what every private allocation is charged to - on an integrated GPU the GPU's
