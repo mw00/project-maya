@@ -43,7 +43,7 @@
 #include "../core/ablate_capture.hpp"
 #include "mm3_ablate.hpp"
 #include "maya/platform/memory.hpp"   // (--pin-experts/--pin-engram: lock_resident, the engines' own resident lock)   // (#1026: the reserve held for the whole run)
-
+#include "hy4_pstream_cap.hpp"
 #include <atomic>
 #include <functional>
 #include <limits>
@@ -11016,10 +11016,10 @@ struct Model::Impl {
                     }
                 }
             }
-        if (ls.empty()) {
-            info.push_back("INFO HY4_TP_PSTREAM: off (no TP streamed experts outside VRAM)");
-            return true;
-        }
+        if (ls.empty()) info.push_back("INFO HY4_TP_PSTREAM: off (no TP streamed experts outside VRAM)");
+        else pstream_cap::apply(ls, std::getenv("HY4_TP_PSTREAM_MAX_GB"), need, info);
+        if (ls.empty()) return true;   // the cap may leave every layer on the bounce path
+
         const double tot = (double) ram_total(), avail = (double) ram_available();
         double head = std::max(4.0 * 1073741824.0, 0.1 * tot);
         if (const char* hg = std::getenv("HY4_PSTREAM_HEAD_GB")) head = std::max(head, std::atof(hg) * 1e9);
