@@ -8,7 +8,10 @@
 // memory and the copy), the GPU's time an expert after the wait, and a read from the disk for experts not in RAM.
 #pragma once
 
+#include "ds4_os.hpp"
+
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -158,7 +161,9 @@ inline bool direct_allowed(bool integrated, bool has_host_dev, bool zc_active, b
 }
 
 /// The times file (DS4_LANE_CAL, by default <pack>/lane-times.txt): a line a key, "key<TAB>values".  get: the values
-/// of `key` (empty: none); put: key's line replaced by vals (empty vals: dropped), through a temporary file.
+/// of `key` (empty: none); put: key's line replaced by vals (empty vals: dropped), through a temporary file - under
+/// the store's lock, with a temp name of its own: engines sharing a pack on network storage all write the same
+/// file, and an unlocked read-modify-write silently drops whichever of them wrote in between.
 inline std::string cal_get(const std::string& file, const std::string& key) {
     std::string out;
     if (FILE* f = std::fopen(file.c_str(), "r")) {
@@ -175,6 +180,7 @@ inline std::string cal_get(const std::string& file, const std::string& key) {
 }
 template <class Replace>
 inline void cal_put(const std::string& file, const std::string& key, const std::string& vals, Replace replace) {
+    const os::file_lock lock(file);   // the whole read-modify-write is one critical section
     std::string keep;
     if (FILE* f = std::fopen(file.c_str(), "r")) {
         char line[4096];
@@ -185,7 +191,7 @@ inline void cal_put(const std::string& file, const std::string& key, const std::
         std::fclose(f);
     }
     if (!vals.empty()) keep += key + "\t" + vals + "\n";
-    const std::string tmp = file + ".tmp";
+    const std::string tmp = file + ".tmp." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     if (FILE* f = std::fopen(tmp.c_str(), "w")) {
         const bool ok = std::fputs(keep.c_str(), f) >= 0;
         if (std::fclose(f) == 0 && ok && replace(tmp, file)) return;

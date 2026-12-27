@@ -32,6 +32,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -299,6 +300,53 @@ inline bool replace_file(const std::string& from, const std::string& to) {
     return std::rename(from.c_str(), to.c_str()) == 0;
 #endif
 }
+/// An advisory exclusive lock on `path` + ".lock", held for the scope's life: one engine's
+/// read-modify-write of a shared file at a time (a pack's calibration stores, which every engine
+/// running that pack on shared storage writes).  The sidecar is never removed - an empty file,
+/// made by whoever locks first.  Both POSIX and Windows hand it back if the process dies, so a
+/// crash cannot leave it held; one that cannot even be opened simply runs unlocked, as before.
+class file_lock {
+public:
+    explicit file_lock(const std::string& path) {
+#if defined(_WIN32)
+        h_ = (void*) ::CreateFileW(wide(path + ".lock").c_str(), GENERIC_READ | GENERIC_WRITE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h_ != nullptr && h_ != (void*) INVALID_HANDLE_VALUE) {
+            OVERLAPPED ov{};
+            ::LockFileEx((HANDLE) h_, LOCKFILE_EXCLUSIVE_LOCK, 0, ~0u, ~0u, &ov);
+        } else {
+            h_ = nullptr;
+        }
+#else
+        fd_ = ::open((path + ".lock").c_str(), O_RDWR | O_CREAT, 0666);
+        if (fd_ >= 0) ::flock(fd_, LOCK_EX);
+#endif
+    }
+    ~file_lock() {
+#if defined(_WIN32)
+        if (h_ != nullptr) {
+            OVERLAPPED ov{};
+            ::UnlockFileEx((HANDLE) h_, 0, ~0u, ~0u, &ov);
+            ::CloseHandle((HANDLE) h_);
+        }
+#else
+        if (fd_ >= 0) {
+            ::flock(fd_, LOCK_UN);
+            ::close(fd_);
+        }
+#endif
+    }
+    file_lock(const file_lock&) = delete;
+    file_lock& operator=(const file_lock&) = delete;
+
+private:
+#if defined(_WIN32)
+    void* h_ = nullptr;
+#else
+    int fd_ = -1;
+#endif
+};
 inline void close_fd(fd_t f) {
     if (f == kBadFd) return;
 #if defined(_WIN32)

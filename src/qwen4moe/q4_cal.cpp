@@ -23,7 +23,9 @@
 #    include <winreg.h>   // RegOpenKeyExW, RegQueryValueExW (after windows.h: its types)
 #    include <process.h>  // _getpid
 #else
-#    include <unistd.h>  // getpid, fsync
+#    include <fcntl.h>    // open
+#    include <sys/file.h> // flock
+#    include <unistd.h>   // getpid, fsync
 #endif
 
 namespace q4 {
@@ -189,6 +191,52 @@ long process_id() {
     return (long) getpid();
 #endif
 }
+
+// One engine's read-modify-write of the calibration store at a time: engines sharing a model
+// directory on network storage all write the same store, and an unlocked one silently drops
+// whichever of them wrote in between.  The sidecar lock file is never removed; the OS hands it
+// back if the process dies.  One that cannot be opened simply runs unlocked, as before.
+class cal_lock {
+public:
+    explicit cal_lock(const std::string & path) {
+#if defined(_WIN32)
+        _h = ::CreateFileW(std::filesystem::u8path(path + ".lock").c_str(), GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (_h == INVALID_HANDLE_VALUE) {
+            _h = nullptr;
+        } else {
+            OVERLAPPED ov{};
+            ::LockFileEx(_h, LOCKFILE_EXCLUSIVE_LOCK, 0, ~0u, ~0u, &ov);
+        }
+#else
+        _fd = ::open((path + ".lock").c_str(), O_RDWR | O_CREAT, 0666);
+        if (_fd >= 0) ::flock(_fd, LOCK_EX);
+#endif
+    }
+    ~cal_lock() {
+#if defined(_WIN32)
+        if (_h != nullptr) {
+            OVERLAPPED ov{};
+            ::UnlockFileEx(_h, 0, ~0u, ~0u, &ov);
+            ::CloseHandle(_h);
+        }
+#else
+        if (_fd >= 0) {
+            ::flock(_fd, LOCK_UN);
+            ::close(_fd);
+        }
+#endif
+    }
+    cal_lock(const cal_lock &) = delete;
+    cal_lock & operator=(const cal_lock &) = delete;
+
+private:
+#if defined(_WIN32)
+    HANDLE _h = nullptr;
+#else
+    int _fd = -1;
+#endif
+};
 
 }  // namespace
 
@@ -382,7 +430,9 @@ bool cal_put(const std::string & path, const cal_record & in, std::string * warn
         rec.fields.emplace_back(k, slug(f.second));   // (a value with a space would split the line)
     }
 
-    // every line but the record this replaces stays, in order
+    // every line but the record this replaces stays, in order - the whole read-modify-write under
+    // the store's lock (see cal_lock)
+    const cal_lock lock(path);
     std::vector<std::string> keep;
     {
         std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
