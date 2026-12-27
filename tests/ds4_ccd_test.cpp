@@ -8,6 +8,8 @@
 #include <functional>
 #include <memory>
 #include <set>
+#include <atomic>
+#include <thread>
 #include <vector>
 
 #include "ds4_cpu_exl3.hpp"
@@ -153,14 +155,10 @@ static void run_shape_cases(int E, int FF, const int* ws, int max_nd, const int*
                         lanes[d] = &dbufs[d].lane;
                     }
                     auto run_doms = [&](int n_dom, const int* counts, const std::function<void(int)>* fns, int /*st*/) {
-                        for (int d = 1; d < n_dom; ++d)
+                        for (int d = 0; d < n_dom; ++d)
                             if (counts[d] > 0) plist[d]->start(counts[d], fns[d]);
-                        if (counts[0] > 0) {
-                            plist[0]->start(counts[0], fns[0]);
-                            plist[0]->help();
-                            plist[0]->wait();
-                        }
-                        for (int d = 1; d < n_dom; ++d)
+                        if (counts[0] > 0) plist[0]->help();
+                        for (int d = n_dom - 1; d >= 0; --d)
                             if (counts[d] > 0) plist[d]->wait();
                     };
                     exl3_experts_domains(lanes, ws, nd, x.data(), (size_t) E, ents.data(), ne, part, run_doms, nop,
@@ -212,8 +210,89 @@ static void test_l3_topology_probe() {
                  doms.size(), seen.size());
 }
 
+static void test_ccd_run_flat_and_weighted_partition() {
+    // 1. Skewed ascending item weights (mimicking pick_cpu_experts() sorted ascending by row count).
+    const int n_exp = 16;
+    int exp_w[n_exp];
+    int64_t tot_w = 0;
+    for (int i = 0; i < n_exp; ++i) {
+        exp_w[i] = 1 + i * 2;
+        tot_w += exp_w[i];
+    }
+    const int dom_w[2] = {8, 4};   // 8T CCD0 + 4T CCD1 (2:1)
+    int off[8] = {}, cnt[8] = {};
+    const int ad = ccd_partition_weighted(n_exp, exp_w, dom_w, 2, off, cnt);
+    EXPECT(ad == 2);
+    EXPECT(off[0] == 0 && cnt[0] + cnt[1] == n_exp && off[1] == cnt[0]);
+    // Weighted split puts ~2/3 of total row weight on dom0 (~13..14 light items) and ~1/3 on dom1 (~2..3 heavy items),
+    // NOT an unweighted 11/5 split that dumps >55% of work onto the smaller 4T CCD1.
+    int64_t w0 = 0, w1 = 0;
+    for (int i = 0; i < cnt[0]; ++i) w0 += exp_w[i];
+    for (int i = off[1]; i < off[1] + cnt[1]; ++i) w1 += exp_w[i];
+    EXPECT(w0 + w1 == tot_w);
+    EXPECT(w0 > w1);
+    EXPECT(std::llabs(w0 * 3 - tot_w * 2) <= 3 * exp_w[n_exp - 1]);
+
+    // 2. Large int64 weights (overflow check: would overflow 32-bit int if not int64_t).
+    const int big_w[4] = {1000000000, 1000000000, 1000000000, 1000000000};
+    const int dom3[3] = {8, 4, 4};
+    const int ad_big = ccd_partition_weighted(4, big_w, dom3, 3, off, cnt);
+    EXPECT(ad_big == 3 && cnt[0] == 2 && cnt[1] == 1 && cnt[2] == 1);
+
+    // 3. n_items < nd leaves trailing domains at 0; zero/negative guards.
+    const int ad_small = ccd_partition_weighted(1, big_w, dom3, 3, off, cnt);
+    EXPECT(ad_small == 1 && off[0] == 0 && cnt[0] == 1 && cnt[1] == 0 && cnt[2] == 0);
+    EXPECT(ccd_partition_weighted(0, nullptr, dom3, 3, off, cnt) == 0);
+
+    // 4. ccd_run_flat correctness across unit=1,2, M==1 sub-split, and n_items < nd.
+    Pool p0(3, {}, 200);
+    Pool p1(2, {}, 200);
+    Pool p2(2, {}, 200);
+    Pool* plist[3] = {&p0, &p1, &p2};
+    for (int unit : {1, 2}) {
+        for (int n_items : {1, 2, 5, 16}) {
+            std::vector<int> w((size_t) n_items);
+            for (int i = 0; i < n_items; ++i) w[(size_t) i] = 1 + i * 3;
+            std::vector<std::atomic<int>> hits((size_t) (n_items * unit));
+            for (auto& a : hits) a.store(0, std::memory_order_relaxed);
+            ccd_run_flat(plist, dom3, 3, n_items, unit, w.data(), [&](int j) {
+                hits[(size_t) j].fetch_add(1, std::memory_order_relaxed);
+            });
+            for (int j = 0; j < n_items * unit; ++j) EXPECT(hits[(size_t) j].load() == 1);
+        }
+    }
+
+    // 5. Concurrent #2113 lock-order stress test: two threads calling ccd_run_flat simultaneously across 3 pools.
+    std::atomic<int> bad_sum{0};
+    auto stress = [&](int seed) {
+        for (int it = 0; it < 200; ++it) {
+            const int n = 1 + ((it + seed) % 12);
+            const int u = 1 + ((it + seed) & 1);
+            std::vector<int> out((size_t) (n * u), 0);
+            ccd_run_flat(plist, dom3, 3, n, u, nullptr, [&](int j) { out[(size_t) j] = j + seed + 1; });
+            for (int j = 0; j < n * u; ++j)
+                if (out[(size_t) j] != j + seed + 1) bad_sum.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+    std::thread t1(stress, 10), t2(stress, 200);
+    t1.join();
+    t2.join();
+    EXPECT(bad_sum.load() == 0);
+
+    // 6. Exl3Lane::alloc_counters safety when slots == 0 (must not return non-null 0-byte allocation).
+    Exl3Lane zlane;
+    zlane.alloc_counters(1);
+    EXPECT(zlane.cnt == nullptr);
+    zlane.slots = 16;
+    zlane.alloc_counters(0);
+    EXPECT(zlane.cnt == nullptr);
+    zlane.alloc_counters(1);
+    EXPECT(zlane.cnt != nullptr);
+}
+
 int main() {
     test_bit_exact_domains();
+    test_ccd_run_flat_and_weighted_partition();
     test_l3_topology_probe();
     if (failures == 0) std::fprintf(stderr, "ds4_ccd_test: ALL OK\n");
     else std::fprintf(stderr, "ds4_ccd_test: %d FAILED\n", failures);

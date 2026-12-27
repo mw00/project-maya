@@ -44,7 +44,10 @@ struct Exl3Lane {
     float* yd = nullptr;     // [slots][E]: the outputs
     int ff_off[4] = {}, ff_n[4] = {}, ff_stride = 0;   // whole 128-column bands on each node
     std::unique_ptr<std::atomic<int>[]> cnt;   // flow: [NH][slots] step 0, [slots] step 1, [NH][slots] step 2
-    void alloc_counters(int max_nh) { cnt.reset(new std::atomic<int>[(size_t) (2 * max_nh + 1) * (size_t) slots]); }
+    void alloc_counters(int max_nh) {
+        if (max_nh <= 0 || slots <= 0) { cnt.reset(); return; }
+        cnt.reset(new std::atomic<int>[(size_t) (2 * max_nh + 1) * (size_t) slots]);
+    }
     // DS4_CPU_SPLIT_COLS: the threads a node's batch runs on (its pool's, the caller's included on node 0's), from
     // which a small call's pieces are cut by columns too (exl3_split_runs); 0: every piece whole, as before
     int split_w = 0;
@@ -408,10 +411,11 @@ void exl3_experts_domains(const Exl3Lane* const* lanes, const int* weights, int 
     const int ND = std::min(nd, kMaxD);
     // Partition whole experts contiguously across domains proportional to weights[d], weighted by en.n.
     int off[kMaxD] = {}, cnt[kMaxD] = {};
-    int tot_rows = 0, tot_w = 0;
+    int64_t tot_rows = 0, tot_w = 0;
     for (int i = 0; i < ne; ++i) tot_rows += std::max(1, ents[i].n);
     for (int d = 0; d < ND; ++d) tot_w += std::max(1, weights[d]);
-    int cur = 0, acc_w = 0, acc_rows = 0;
+    int cur = 0;
+    int64_t acc_w = 0, acc_rows = 0;
     for (int d = 0; d < ND && cur < ne; ++d) {
         off[d] = cur;
         if (d == ND - 1) {
@@ -420,9 +424,9 @@ void exl3_experts_domains(const Exl3Lane* const* lanes, const int* weights, int 
             break;
         }
         acc_w += std::max(1, weights[d]);
-        const int target = (tot_rows * acc_w + tot_w / 2) / tot_w;
+        const int64_t target = (tot_rows * acc_w + tot_w / 2) / tot_w;
         while (cur < ne) {
-            const int r = std::max(1, ents[cur].n);
+            const int64_t r = std::max(1, ents[cur].n);
             const int rem_domains = ND - 1 - d;
             // Keep at least 1 expert for remaining domains only if enough experts remain and taking another overshoots.
             if (cnt[d] > 0 && acc_rows + r > target && (acc_rows + r - target) > (target - acc_rows)) break;
@@ -656,6 +660,81 @@ void exl3_experts_domains(const Exl3Lane* const* lanes, const int* weights, int 
         };
     }
     run_domains(active_d, Jtot, f, -1);
+}
+
+
+/// Contiguous weighted item partition across `nd` L3 domains (max 8): preserves whole-item locality, uses 64-bit
+/// prefix-sum math (overflow-safe), clamps item/domain weights to >= 1, and leaves trailing domains at 0 when
+/// `n_items < nd`. Returns number of active domains with `out_cnt[d] > 0` (upper bound index).
+inline int ccd_partition_weighted(int n_items, const int* item_weights, const int* dom_weights, int nd,
+                                  int* out_off, int* out_cnt) {
+    constexpr int kMaxD = 8;
+    const int ND = std::min(std::max(nd, 0), kMaxD);
+    for (int d = 0; d < ND; ++d) out_off[d] = out_cnt[d] = 0;
+    if (n_items <= 0 || ND <= 0) return 0;
+    if (ND == 1) {
+        out_off[0] = 0;
+        out_cnt[0] = n_items;
+        return 1;
+    }
+    int64_t tot_items_w = 0, tot_dom_w = 0;
+    for (int i = 0; i < n_items; ++i) tot_items_w += item_weights != nullptr ? std::max(1, item_weights[i]) : 1;
+    for (int d = 0; d < ND; ++d) tot_dom_w += std::max(1, dom_weights[d]);
+    int cur = 0;
+    int64_t acc_dom_w = 0, acc_items_w = 0;
+    for (int d = 0; d < ND && cur < n_items; ++d) {
+        out_off[d] = cur;
+        if (d == ND - 1) {
+            out_cnt[d] = n_items - cur;
+            cur = n_items;
+            break;
+        }
+        acc_dom_w += std::max(1, dom_weights[d]);
+        const int64_t target = (tot_items_w * acc_dom_w + tot_dom_w / 2) / tot_dom_w;
+        while (cur < n_items) {
+            const int64_t w = item_weights != nullptr ? std::max(1, item_weights[cur]) : 1;
+            const int rem_doms = ND - 1 - d;
+            if (out_cnt[d] > 0 && acc_items_w + w > target && (acc_items_w + w - target) > (target - acc_items_w)) break;
+            if (out_cnt[d] > 0 && (n_items - cur) <= rem_doms && acc_items_w >= target) break;
+            acc_items_w += w;
+            ++out_cnt[d];
+            ++cur;
+        }
+        if (out_cnt[d] == 0 && cur < n_items) {
+            acc_items_w += item_weights != nullptr ? std::max(1, item_weights[cur]) : 1;
+            out_cnt[d] = 1;
+            ++cur;
+        }
+    }
+    int active_d = 0;
+    for (int d = 0; d < ND; ++d)
+        if (out_cnt[d] > 0) active_d = d + 1;
+    return active_d;
+}
+
+/// Dispatch `n_items * unit` independent jobs contiguously across `nd` L3 domain pools (e.g. hybrid CPU prefill
+/// Phase A/B/C), weighted by `item_weights` (optional). Enforces strict ascending `Pool::start()` (`0..active_d-1`)
+/// and strict reverse `Pool::wait()` (`active_d-1..0`) with matching `counts[d] > 0` guards (#2113 call_mu_ safety).
+inline void ccd_run_flat(Pool* const* dom_pools, const int* dom_weights, int nd, int n_items, int unit,
+                         const int* item_weights, const std::function<void(int)>& fn) {
+    if (n_items <= 0 || unit <= 0 || nd <= 0) return;
+    constexpr int kMaxD = 8;
+    int off[kMaxD] = {}, cnt[kMaxD] = {}, counts[kMaxD] = {};
+    const int active_d = ccd_partition_weighted(n_items, item_weights, dom_weights, nd, off, cnt);
+    if (active_d <= 0) return;
+    std::function<void(int)> dfns[kMaxD];
+    for (int d = 0; d < active_d; ++d) {
+        counts[d] = cnt[d] * unit;
+        if (counts[d] > 0) {
+            const int base = off[d] * unit;
+            dfns[d] = [&fn, base](int j) { fn(base + j); };
+        }
+    }
+    for (int d = 0; d < active_d; ++d)
+        if (counts[d] > 0) dom_pools[d]->start(counts[d], dfns[d]);
+    if (counts[0] > 0) dom_pools[0]->help();
+    for (int d = active_d - 1; d >= 0; --d)
+        if (counts[d] > 0) dom_pools[d]->wait();
 }
 
 }  // namespace maya::ds4
