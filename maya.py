@@ -4450,7 +4450,10 @@ def cmake_steps(conf, build, env, bat_name: str, vcvars=None, nvcc=None, what="t
     if feats:
         try:
             bdir = Path(conf[conf.index("-B") + 1]) if "-B" in conf else BUILD
-            note = cpu_guard_note(steps.path.read_text(encoding="utf-8", errors="replace"), feats, bdir)
+            portable = any(str(c).upper() in ("-DMAYA_PORTABLE=ON", "-DMAYA_PORTABLE=1", "-DMAYA_PORTABLE=TRUE")
+                           for c in conf)
+            note = cpu_guard_note(steps.path.read_text(encoding="utf-8", errors="replace"), feats, bdir,
+                                  portable=portable)
         except OSError:
             note = None
         if note:
@@ -4458,13 +4461,15 @@ def cmake_steps(conf, build, env, bat_name: str, vcvars=None, nvcc=None, what="t
     return stopped
 
 
-def cpu_guard_note(text: str, feats, build_dir: Path) -> str | None:
+def cpu_guard_note(text: str, feats, build_dir: Path, portable: bool = False) -> str | None:
     """One line when a Windows configure's log shows ggml-cpu built below what this CPU has - Smart App Control can
     block CMake's check programs, and a blocked check reads as "the CPU lacks it" (no error, slower CPU experts) -
     or shows that cmake/win_cpu_guard.cmake corrected such a result from an earlier configure.  None otherwise."""
     variants = re.findall(r"Adding CPU backend variant ggml-cpu:\s*(.*)", text)
     want = "GGML_AVX512" if "avx512" in feats else "GGML_AVX2" if {"avx2", "fma"} <= set(feats) else None
     if variants and want and want not in variants[-1]:
+        if portable and want == "GGML_AVX512":
+            return None
         return (f"ggml-cpu was built without {want[5:]} although this CPU has it (Windows Smart App Control may have "
                 f"blocked a build check): the CPU experts run slower - delete {build_dir / 'CMakeCache.txt'} and start "
                 "Maya again")
