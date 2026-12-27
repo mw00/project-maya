@@ -874,9 +874,12 @@ struct Model::Impl {
               *ch = nullptr, *lc_low = nullptr, *lc_delta = nullptr, *gu = nullptr, *hd = nullptr, *top = nullptr;
         float* ws = nullptr;                    // (the attention's partial sums, when the GPU's own is too small)
         float* h_emb = nullptr;                 // pinned [W][E]
-        // tensor parallel shadow KV & picks staging (member 0 -> pinned host -> head_gpu)
+        // shadow KV & picks staging (remote GPU / TP member 0 -> pinned host -> head_gpu)
         uint8_t* h_kv = nullptr;                // pinned [n][Tc][kv_rb()]
         int *h_snap = nullptr, *h_snap_nk = nullptr;   // pinned [n][W][maxk], [n][W]
+        std::vector<uint8_t> slot_remote;       // [n]: 1 if tgt[i] is remote from head_gpu, 0 if local
+        std::vector<cudaEvent_t> ev_slot;       // [n]: per-slot D2H completion event (tp <= 1 remote slots)
+        std::vector<int> ev_slot_dev;           // [n]: device ordinal owning ev_slot[i]
         cudaEvent_t ev_tp = nullptr, ev_h2d = nullptr;
         cudaStream_t s_h2d = nullptr;
         bool h2d_pending = false;
@@ -1603,8 +1606,9 @@ struct Model::Impl {
     std::vector<uint16_t*> slot_host_;      // per-slot pinned KV host rows (freed in ~Impl)
     // A DFly2 draft layer borrows its trunk layer's latent cache; after a swap its kv/tag/... must name the bound slot's.
     void ext_rebind() {
-        if (!df.on || df.tp_shadow) return;
+        if (!df.on) return;
         for (int i = 0; i < df.n && (size_t) i < df.L.size() && (size_t) i < df.tgt.size(); ++i) {
+            if ((size_t) i < df.slot_remote.size() && df.slot_remote[(size_t) i]) continue;
             Layer& l = df.L[(size_t) i];
             if (!l.ext) continue;
             const int tgt = df.tgt[(size_t) i];
@@ -1652,6 +1656,10 @@ struct Model::Impl {
 #undef X
     }
     void apply_state(const SessionState& S) {
+        if (df.h2d_pending && df.ev_h2d) {
+            (void) cudaEventSynchronize(df.ev_h2d);
+            df.h2d_pending = false;
+        }
         for (size_t k = 0; k < cache_layers_.size() && k < S.caches.size(); ++k) {
             Layer& l = *cache_layers_[k];
             l.kv = S.caches[k].kv; l.pooled = S.caches[k].pooled; l.ivg = S.caches[k].ivg;
@@ -1684,7 +1692,10 @@ struct Model::Impl {
         for (Layer& l : L) add(l);
         for (auto& ml : TL) for (Layer& l : ml) add(l);
         for (auto& hl : hel) for (auto& ml : hl.L) for (Layer& l : ml) add(l);
-        add(M); if (df.on && df.tp_shadow) for (Layer& l : df.L) add(l);
+        add(M);
+        if (df.on && df.tp_shadow)
+            for (int i = 0; i < df.n && (size_t) i < df.L.size(); ++i)
+                if ((size_t) i < df.slot_remote.size() && df.slot_remote[(size_t) i]) add(df.L[(size_t) i]);
         sessions_.assign((size_t) n_seq_, SessionState{});
         save_state(sessions_[0]);
         const size_t pooled_b = ((size_t) (o.max_ctx / g.ix_kpool) + 1) * (size_t) g.ix_dim * pool_b();
@@ -1968,6 +1979,13 @@ struct Model::Impl {
         if (df.h_snap) cudaFreeHost(df.h_snap);
         if (df.h_snap_nk) cudaFreeHost(df.h_snap_nk);
         if (df.ev_tp) cudaEventDestroy(df.ev_tp);
+        for (size_t i = 0; i < df.ev_slot.size(); ++i) {
+            if (df.ev_slot[i]) {
+                if (i < df.ev_slot_dev.size() && df.ev_slot_dev[i] >= 0) (void) cudaSetDevice(df.ev_slot_dev[i]);
+                cudaEventDestroy(df.ev_slot[i]);
+            }
+        }
+        if (!G.empty() && head_gpu >= 0 && (size_t) head_gpu < G.size()) (void) cudaSetDevice(G[(size_t) head_gpu].dev);
         if (df.ev_h2d) cudaEventDestroy(df.ev_h2d);
         if (df.s_h2d) cudaStreamDestroy(df.s_h2d);
         if (df.h_ctl) cudaFreeHost(df.h_ctl);
@@ -3484,9 +3502,11 @@ struct Model::Impl {
             return true;
         }
         const Tensor* ot = pk.get("output.weight");
+        const bool ls_shadow = devs.size() > 1;
         double head_b = (ot ? (double) ot->bytes : 0) + (double) g.n_vocab * W * 4 + (64u << 20) +
                         (double) ring * g.n_embd * 4 * (double) cache_copies();   // (the states' ring)
-        head_b += draft_plan_bytes();
+        const double head_df_b = draft_plan_bytes(ls_shadow);
+        head_b += head_df_b;
         L.resize((size_t) g.n_layer);
         free_b[(size_t) main_gi] -= head_b;   // (the head and the MTP block on the main GPU)
         // the layers over the GPUs in order, each with `rho` of its routed experts in VRAM (the others on the CPU
@@ -3553,9 +3573,10 @@ struct Model::Impl {
         auto do_pick = [&]() { return kv_pick([&](kv::KvFmt fmt, double room) {
             const kv::KvFmt was = kv_fmt;
             kv_fmt = fmt;
-            free_b[(size_t) main_gi] += vk - room;
+            const double df_d = head_df_b - draft_plan_bytes(ls_shadow);
+            free_b[(size_t) main_gi] += vk - room + df_d;
             const bool fit = place(rho, false) || place(0.0, false);
-            free_b[(size_t) main_gi] -= vk - room;
+            free_b[(size_t) main_gi] -= vk - room + df_d;
             kv_fmt = was;
             return fit;
         }, kv_fmt, o.kv < 0 && kv_fmt_rows(), vr > 0, o.vision_auto, vis_n,
@@ -3635,6 +3656,7 @@ struct Model::Impl {
             info.push_back(qb);
             kv_fmt = pick.fmt;
         }
+        free_b[(size_t) main_gi] += head_df_b - draft_plan_bytes(ls_shadow);
         if (vr > 0 && !pick.vision) {
             // (a card the model's own parts fill: no room kept for a picture - text only, said, rather than no start;
             //  --vision on asks for the tower by name and gets the error below)
@@ -7594,7 +7616,9 @@ struct Model::Impl {
             for (const auto& ml : TL) for (const Layer& l : ml) add_layer(l);
             for (const auto& hl : hel) for (const auto& ml : hl.L) for (const Layer& l : ml) add_layer(l);
             add_layer(M);
-            if (df.on && df.tp_shadow) for (const Layer& l : df.L) add_layer(l);
+            if (df.on && df.tp_shadow)
+                for (int i = 0; i < df.n && (size_t) i < df.L.size(); ++i)
+                    if ((size_t) i < df.slot_remote.size() && df.slot_remote[(size_t) i]) add_layer(df.L[(size_t) i]);
             if (hring && head_gpu >= 0 && (size_t) head_gpu < G.size())
                 extra_sess_b[(size_t) head_gpu] += sizeof(float) * (size_t) ring * (size_t) g.n_embd * extra;
         }
@@ -9431,14 +9455,14 @@ struct Model::Impl {
             k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, (int) kv_fmt,
                         l.hs_store());
         }
-        if (!batch_n && df.on && df.tp_shadow && tpm == 0 && !l.ext && l.res == 0) {
+        if (!batch_n && df.on && df.tp_shadow && (tp <= 1 || tpm == 0) && !l.ext && l.res == 0) {
             const int dsl = df.slot(l.il);
-            if (dsl >= 0) {
+            if (dsl >= 0 && (size_t) dsl < df.slot_remote.size() && df.slot_remote[(size_t) dsl]) {
                 const size_t rb = kv_rb();
                 uint8_t* dst = df.h_kv + ((size_t) dsl * (size_t) Tc + (size_t) gp.row0) * rb;
-                if (t_tp_cap && T <= W) {
+                if (tp > 1 && t_tp_cap && T <= W) {
                     k::kv_copy_rows((const uint8_t*) l.kv, dst, gp.pos, T, rb, s);
-                } else if (T > W && gp.s2 && gp.ev2 && p2p_ring_active(gp.ring_full_T > 0 ? gp.ring_full_T : T * 2)) {
+                } else if (tp > 1 && T > W && gp.s2 && gp.ev2 && p2p_ring_active(gp.ring_full_T > 0 ? gp.ring_full_T : T * 2)) {
                     CK(cudaEventRecord(gp.ev2, s));
                     CK(cudaStreamWaitEvent(gp.s2, gp.ev2, 0));
                     gp.s2_forked = true;
@@ -9981,6 +10005,11 @@ struct Model::Impl {
                 std::fprintf(stderr, "IXCHK layer %d to %lld: %lld tokens, %lld with another pick; %lld picks, %lld other\n",
                              l.il, (long long) (p0 + T), ix_chk[0].load(), ix_chk[1].load(), ix_chk[2].load(),
                              ix_chk[3].load());
+            if (!batch_n && tp <= 1 && df.on && df.tp_shadow && !l.ext) {
+                const int dsl = df.slot(l.il);
+                if (dsl >= 0 && (size_t) dsl < df.ev_slot.size() && df.ev_slot[(size_t) dsl])
+                    CK(cudaEventRecord(df.ev_slot[(size_t) dsl], s));
+            }
         } else if (l.ext) {   // (a DFly2 draft layer: the drafter's lists over its trunk layer's cache; T <= W)
             if (afork) CK(cudaStreamWaitEvent(s, gp.evj, 0));   // (the cache's rows and the gate: before the attention)
             if (l.res > 0) {
@@ -15226,7 +15255,7 @@ struct Model::Impl {
         if (tp > 1 && tpm != 0) return true;
         const size_t maxk = (size_t) g.ix_top_k + g.ix_kpool;
         const int r0 = T <= W ? 0 : T - 1, nr = T <= W ? T : 1;
-        if (df.tp_shadow) {
+        if (df.tp_shadow && (size_t) i < df.slot_remote.size() && df.slot_remote[(size_t) i]) {
             int *sk = df.h_snap + (size_t) i * W * maxk, *sn = df.h_snap_nk + (size_t) i * W;
             CK(cudaMemcpyAsync(sk, gp.keys + (size_t) r0 * maxk, sizeof(int) * nr * maxk, cudaMemcpyDeviceToHost, gp.s));
             CK(cudaMemcpyAsync(sn, gp.knk + r0, sizeof(int) * nr, cudaMemcpyDeviceToHost, gp.s));
@@ -15283,6 +15312,8 @@ struct Model::Impl {
         }
         // (a layout the drafter does not run in yet: no drafts, said so - the model itself is unchanged)
         std::string why;
+        df.slot_remote.assign((size_t) df.n, 0);
+        bool any_remote = false;
         for (int i = 0; i < df.n; ++i) {
             const int il = df.tgt[(size_t) i];
             const Layer& tl = tp > 1 ? TL[0][(size_t) il] : L[(size_t) il];
@@ -15290,16 +15321,23 @@ struct Model::Impl {
                 err = "--dfly2: the drafter reads layer " + std::to_string(il) + ", which is no indexed layer of this model";
                 return false;
             }
-            if (tp <= 1 && why.empty() && L[(size_t) il].gpu != head_gpu)
-                why = "layer " + std::to_string(il) + " on GPU " + std::to_string(G[(size_t) L[(size_t) il].gpu].dev) +
-                      ", the head on GPU " + std::to_string(hg.dev);
+            const bool rem = tp > 1 ? !head_member() : (L[(size_t) il].gpu != head_gpu);
+            if (rem) {
+                if (tl.res > 0 && (!tl.hrows || tl.hidx)) {
+                    if (why.empty())
+                        why = "layer " + std::to_string(il) + " on GPU " + std::to_string(G[(size_t) tl.gpu].dev) +
+                              " has streamed KV without flat host rows";
+                }
+                df.slot_remote[(size_t) i] = 1;
+                any_remote = true;
+            }
         }
         if (!why.empty()) {
-            info.push_back("INFO the DFly2 drafter runs with the layers it reads (" + pk.str("dfly_targets") +
-                           ") and the head on one GPU (here: " + why + "): decoding without drafts");
+            df.slot_remote.clear();
+            info.push_back("INFO the DFly2 drafter cannot shadow a remote layer (" + why + "): decoding without drafts");
             return true;
         }
-        df.tp_shadow = tp > 1 && !head_member();
+        df.tp_shadow = any_remote;
         const std::string top = "model.dfly_layers.";
         const char* bf_env = std::getenv("HY4_DFLY_BF16");
         const bool keep_bf16 = bf_env && std::atoi(bf_env) != 0;
@@ -15317,7 +15355,7 @@ struct Model::Impl {
             l.H = df.H;
             l.ext = l.dense = true;
             l.base = tl.base;   // (its trunk layer's RoPE: its rows sit in that cache)
-            if (df.tp_shadow) {
+            if (df.slot_remote[(size_t) i]) {
                 if (!hg.alloc(l.kv, (size_t) o.max_ctx * kv_rb() / 2, err)) return false;
                 l.ring = 0;
             } else {
@@ -15466,8 +15504,20 @@ struct Model::Impl {
                              cudaHostAllocPortable | cudaHostAllocMapped));
             CK(cudaMallocHost(&df.h_snap, sizeof(int) * (size_t) df.n * w * maxk));
             CK(cudaMallocHost(&df.h_snap_nk, sizeof(int) * (size_t) df.n * w));
-            CK(cudaSetDevice(G[(size_t) mem[0]].dev));
-            CK(cudaEventCreateWithFlags(&df.ev_tp, cudaEventDisableTiming));
+            if (tp > 1) {
+                CK(cudaSetDevice(G[(size_t) mem[0]].dev));
+                CK(cudaEventCreateWithFlags(&df.ev_tp, cudaEventDisableTiming));
+            } else {
+                df.ev_slot.assign((size_t) df.n, nullptr);
+                df.ev_slot_dev.assign((size_t) df.n, -1);
+                for (int i = 0; i < df.n; ++i) {
+                    if (!df.slot_remote[(size_t) i]) continue;
+                    const int dev = G[(size_t) L[(size_t) df.tgt[(size_t) i]].gpu].dev;
+                    CK(cudaSetDevice(dev));
+                    CK(cudaEventCreateWithFlags(&df.ev_slot[(size_t) i], cudaEventDisableTiming));
+                    df.ev_slot_dev[(size_t) i] = dev;
+                }
+            }
             CK(cudaSetDevice(hg.dev));
             CK(cudaStreamCreateWithFlags(&df.s_h2d, cudaStreamNonBlocking));
             CK(cudaEventCreateWithFlags(&df.ev_h2d, cudaEventDisableTiming));
@@ -15539,7 +15589,7 @@ struct Model::Impl {
         std::snprintf(buf, sizeof buf, "INFO the DFly%s drafter (drafts): %d layers over the caches of the trunk's "
                       "layers %s%s, %.2f GB on GPU %d (up to %d tokens a pass%s%s)",
                       df.lc || df.fuse012 ? "2.1" : "2", df.n, pk.str("dfly_targets").c_str(),
-                      df.tp_shadow ? " (TP shadow KV)" : "", (double) df.vram / 1e9, hg.dev, max_tok,
+                      df.tp_shadow ? (tp > 1 ? " (TP shadow KV)" : " (shadow KV)") : "", (double) df.vram / 1e9, hg.dev, max_tok,
                       keep_bf16 ? ", BF16" : "",
                       df.tok_d ? (df.tok_mapped ? ", mapped-emb/graph" : ", GPU-emb/graph") : "");
         info.push_back(buf);
@@ -16942,6 +16992,10 @@ struct Model::Impl {
         if (!win_begin(ids, T, p0, err)) return false;
         const int E = g.n_embd, hc = g.hc;
         if (tp > 1) return window_tp(ids, T, p0, want, logits_out, err);
+        if (df.h2d_pending && df.ev_h2d) {
+            CK(cudaEventSynchronize(df.ev_h2d));
+            df.h2d_pending = false;
+        }
 
         struct EgJoin {
             Crew* c = nullptr;
@@ -17397,6 +17451,7 @@ struct Model::Impl {
                     Gpu gs = gp;
                     gs.x = gp.x + (size_t) r0 * hc * E;
                     gs.pos = gp.pos + r0;   // (its three arrays Tc apart: the sub-chunk's rows of each)
+                    gs.row0 = r0;
                     if (l.eg >= 0 && !engram(l, gs, ts, err, r0)) { hs_stop(false); return false; }
                     if (!attention(l, gs, ts, p0 + r0, err)) { hs_stop(false); return false; }
                     if (l.dense && !ffn(l, gs, ts, err)) { hs_stop(false); return false; }
@@ -17517,6 +17572,32 @@ struct Model::Impl {
         if (!head_tail(ids, T, p0, want, logits_out, err)) {
             hs_stop(false);
             return false;
+        }
+        if (!batch_n && df.on && df.tp_shadow) {
+            cudaStream_t sh = df.s_h2d ? df.s_h2d : hg.s;
+            const size_t rb = kv_rb(), maxk = (size_t) g.ix_top_k + g.ix_kpool;
+            for (int i = 0; i < df.n; ++i) {
+                if ((size_t) i >= df.slot_remote.size() || !df.slot_remote[(size_t) i]) continue;
+                if ((size_t) i < df.ev_slot.size() && df.ev_slot[(size_t) i])
+                    CK(cudaStreamWaitEvent(sh, df.ev_slot[(size_t) i], 0));
+                const Layer& tl = L[(size_t) df.tgt[(size_t) i]];
+                const uint8_t* src_kv = (tl.res > 0 && tl.hrows && !tl.hidx)
+                                            ? ((const uint8_t*) tl.hrows + (size_t) p0 * rb)
+                                            : (df.h_kv + (size_t) i * (size_t) Tc * rb);
+                CK(cudaMemcpyAsync((uint8_t*) df.L[(size_t) i].kv + (size_t) p0 * rb, src_kv, (size_t) T * rb,
+                                   cudaMemcpyHostToDevice, sh));
+                if (df.tp_snap_nr > 0) {
+                    CK(cudaMemcpyAsync(df.snap + (size_t) i * W * maxk, df.h_snap + (size_t) i * W * maxk,
+                                       sizeof(int) * (size_t) df.tp_snap_nr * maxk, cudaMemcpyHostToDevice, sh));
+                    CK(cudaMemcpyAsync(df.snap_nk + (size_t) i * W, df.h_snap_nk + (size_t) i * W,
+                                       sizeof(int) * (size_t) df.tp_snap_nr, cudaMemcpyHostToDevice, sh));
+                }
+            }
+            if (df.s_h2d && df.ev_h2d) {
+                CK(cudaEventRecord(df.ev_h2d, sh));
+                df.h2d_pending = true;
+            }
+            df.tp_snap_nr = 0;
         }
         if (do_hs_prof) cudaEventRecord(hs_ev_end, hg.s);
         const double hsp_tq = do_hs_prof ? (now_s() - hsp_t0) * 1e3 : 0.0;
@@ -20747,6 +20828,7 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
         cudaSetDevice(gp.dev);
         cudaDeviceSynchronize();
     }
+    I.df.h2d_pending = false;
     // (from the first row written on, a failure leaves the model empty: never two conversations' rows mixed)
     bool ok = true, wrote = false;
     auto put_rows = [&](void* dev, size_t rb, int64_t p0, int64_t cnt, int64_t ring, size_t src) {
@@ -20826,9 +20908,9 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
                 if (l->res > 0) stream_rows(l, src);
                 else put_rows(l->kv, kvb, 0, N, 0, src);
                 src += (size_t) N * kvb;
-                put_rows(l->pooled, D * pb, 0, N / (int64_t) kp, 0, src);
+                if (l->pooled) put_rows(l->pooled, D * pb, 0, N / (int64_t) kp, 0, src);
                 src += (size_t) (N / (int64_t) kp) * D * pb;
-                put_rows(l->ivg, 2 * D * pb, N - keep, keep, R, src);
+                if (l->ivg) put_rows(l->ivg, 2 * D * pb, N - keep, keep, R, src);
             }
         }
         off += (size_t) b;
@@ -20837,12 +20919,13 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
         std::vector<Layer*> copies;
         if (I.tp > 1) {
             for (auto& tl : I.TL) copies.push_back(&tl[(size_t) il]);
-            if (I.df.on && I.df.tp_shadow) {
-                const int dsl = I.df.slot(il);
-                if (dsl >= 0) copies.push_back(&I.df.L[(size_t) dsl]);
-            }
         } else {
             copies.push_back(&I.L[(size_t) il]);
+        }
+        if (I.df.on && I.df.tp_shadow) {
+            const int dsl = I.df.slot(il);
+            if (dsl >= 0 && (size_t) dsl < I.df.slot_remote.size() && I.df.slot_remote[(size_t) dsl])
+                copies.push_back(&I.df.L[(size_t) dsl]);
         }
         layer(copies);
     }
