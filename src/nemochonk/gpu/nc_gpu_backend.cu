@@ -36787,10 +36787,15 @@ class cuda_backend final : public backend {
             }
         };
         if (guess) {
-            // rank by rank: every row's best pick, then every row's second, ... (MAYA_NC_SSD_AHEAD_WIDE's extras last)
+            // MAYA_NC_SSD_AHEAD_WIDE: rank by rank - every row's best pick, then every row's second, ... (the extras
+            // last); without it row by row, as before
             const int kg = ssd_ahead_guess_.k;
-            for (int j = 0; j < kg; ++j) {
-                for (int r = 0; r < T; ++r) { add(ssd_ahead_guess_.ids_h[(size_t) r * (size_t) kg + (size_t) j]); }
+            if (kg > (int) k_) {
+                for (int j = 0; j < kg; ++j) {
+                    for (int r = 0; r < T; ++r) { add(ssd_ahead_guess_.ids_h[(size_t) r * (size_t) kg + (size_t) j]); }
+                }
+            } else {
+                for (size_t i = 0; i < (size_t) T * (size_t) kg; ++i) { add(ssd_ahead_guess_.ids_h[i]); }
             }
         } else {
             for (uint32_t e = 0; e < n_exp_; ++e) { add((int32_t) e); }
@@ -36853,10 +36858,15 @@ class cuda_backend final : public backend {
             want.push_back(eid);
         };
         if (guess) {
-            // rank by rank: every row's best pick, then every row's second, ... (MAYA_NC_SSD_AHEAD_WIDE's extras last)
+            // MAYA_NC_SSD_AHEAD_WIDE: rank by rank - every row's best pick, then every row's second, ... (the extras
+            // last); without it row by row, as before
             const int kg = ssd_ahead_guess_.k;
-            for (int j = 0; j < kg; ++j) {
-                for (int r = 0; r < T; ++r) { add(ssd_ahead_guess_.ids_h[(size_t) r * (size_t) kg + (size_t) j]); }
+            if (kg > (int) k_) {
+                for (int j = 0; j < kg; ++j) {
+                    for (int r = 0; r < T; ++r) { add(ssd_ahead_guess_.ids_h[(size_t) r * (size_t) kg + (size_t) j]); }
+                }
+            } else {
+                for (size_t i = 0; i < (size_t) T * (size_t) kg; ++i) { add(ssd_ahead_guess_.ids_h[i]); }
             }
         } else {
             for (uint32_t e = 0; e < n_exp_; ++e) { add((int32_t) e); }
