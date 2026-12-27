@@ -483,6 +483,7 @@
     "setting:MAYA_NC_IDX_FAST_TPC",
     "setting:MAYA_NC_IDX_STRIPE",
     "setting:MAYA_NC_IDX_STRIPE_AT",
+    "setting:MAYA_NC_IDX_STRIPE_GATHER",
     "setting:MAYA_NC_IDX_STRIPE_XROWS",
     "setting:MAYA_NC_IDX_POOL_FOCUS",
     "setting:MAYA_NC_IDX_POOL_FOCUS_GPU",
