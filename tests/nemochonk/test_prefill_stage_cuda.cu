@@ -89,12 +89,14 @@ int main() {
     cudaEvent_t ev_moe_start = nullptr;
     cudaEvent_t ev_vram_meta = nullptr;
     cudaEvent_t ev_h2d_done = nullptr;
+    cudaEvent_t ev_layer_done = nullptr;
     cudaEvent_t ev_stage_h2d[n_banks] = {};
     cudaEvent_t ev_stage_done[n_banks] = {};
     CUDA_CHECK(cudaStreamCreateWithFlags(&copy_h2d_stream, cudaStreamNonBlocking));
     CUDA_CHECK(cudaEventCreateWithFlags(&ev_moe_start, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&ev_vram_meta, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&ev_h2d_done, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&ev_layer_done, cudaEventDisableTiming));
 
     uint8_t * stage_up_d[n_banks] = {};
     uint8_t * stage_dn_d[n_banks] = {};
@@ -147,9 +149,12 @@ int main() {
             expected_sum += (uint64_t) (uint32_t) h_stage_pairs[p];
         }
 
-        // Wait for prior layer's async H2D on copy_h2d_stream before overwriting h_stage_pairs / h_moe_routed.
+        // Wait for prior layer's async H2D on copy_h2d_stream before overwriting h_stage_pairs / h_moe_routed,
+        // and fence copy_h2d_stream on ev_layer_done so d_sorted_pairs is not overwritten while prior
+        // layer's kernels on st are still reading it (mirroring ev_d2h[0] -> ev_ids in nc_gpu_backend.cu).
         if (il > 0) {
             CUDA_CHECK(cudaEventSynchronize(ev_h2d_done));
+            CUDA_CHECK(cudaStreamWaitEvent(copy_h2d_stream, ev_layer_done, 0));
         }
         CUDA_CHECK(cudaEventRecord(ev_moe_start, st));
         CUDA_CHECK(cudaMemcpyAsync(d_sorted_pairs, h_stage_pairs, (size_t) n_pairs * sizeof(int32_t),
@@ -237,6 +242,7 @@ int main() {
         CUDA_CHECK(cudaStreamWaitEvent(st, ev_h2d_done, 0));
         accumulate_routed_kernel<<<(unsigned) ((T * L + 255) / 256), 256, 0, st>>>(d_routed, d_routed_norm, T * L);
         CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaEventRecord(ev_layer_done, st));
     }
 
     CUDA_CHECK(cudaStreamSynchronize(copy_h2d_stream));
@@ -269,6 +275,7 @@ int main() {
     cudaEventDestroy(ev_moe_start);
     cudaEventDestroy(ev_vram_meta);
     cudaEventDestroy(ev_h2d_done);
+    cudaEventDestroy(ev_layer_done);
     cudaStreamDestroy(copy_h2d_stream);
 
     if (got_sum != expected_sum) {
