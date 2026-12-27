@@ -1220,9 +1220,24 @@ struct Slots {
         std::memcpy(&idn, buf->data() + 8, 8);
         std::memcpy(&kp, buf->data() + 16 + idn + 8, 8);
         const bool cur_abl = m.ablating();
-        for (size_t i = list.size(); i-- > 0;)   // (the older states this one continues: superseded)
+        // (the older states this one continues: superseded - and only when their pictures agree, as
+        // take() reads them: the same tokens with other pictures are another conversation, because a
+        // picture's tokens are placeholders that say nothing about which picture they carry)
+        const auto pics_agree = [&](const Slot& s) {
+            for (const Held& q : s.pics)   // every picture the old state holds, the new one holds the same
+                if (std::none_of(held.begin(), held.end(),
+                                 [&](const Held& x) { return x.start == q.start && x.hash == q.hash; }))
+                    return false;
+            for (const Held& x : held)   // and the new state added none inside the old one's range
+                if (x.start < (long long) s.tokens.size() &&
+                    std::none_of(s.pics.begin(), s.pics.end(),
+                                 [&](const Held& q) { return q.start == x.start && q.hash == x.hash; }))
+                    return false;
+            return true;
+        };
+        for (size_t i = list.size(); i-- > 0;)
             if (list[i].ablated == cur_abl && list[i].tokens.size() <= state.size() &&
-                std::equal(list[i].tokens.begin(), list[i].tokens.end(), state.begin()))
+                std::equal(list[i].tokens.begin(), list[i].tokens.end(), state.begin()) && pics_agree(list[i]))
                 drop(i);
         Slot s;
         s.tokens = state;
