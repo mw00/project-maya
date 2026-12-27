@@ -534,14 +534,22 @@ def write_engram(out: pathlib.Path, kv: dict, vocab: int):
     if not layers:
         return 0, 0
     ngram, heads, hd = g("engram.max_ngram_size"), g("engram.head_count"), g("engram.head_dim")
-    tm = list(g("engram.token_map"))
+    need = g("engram.token_map")
+    if need is None:
+        raise SystemExit("engram: no token map (the engram_token_map.weight tensor or %s.engram.token_map; "
+                         "ple-sourced GGUFs do not carry one)" % a)
+    tm = list(need)
+    pad_id = g("engram.pad_token_id")
+    if not isinstance(pad_id, int) or not 0 <= pad_id < len(tm):
+        raise SystemExit("engram: no usable pad token id (%s.engram.pad_token_id = %r for a %d-entry map)" %
+                         (a, pad_id, len(tm)))
     mult, primes, offs = list(g("engram.multipliers")), list(g("engram.primes")), list(g("engram.offsets"))
     cols = (ngram - 1) * heads
     nl = len(layers)
     if len(mult) != nl * ngram or len(primes) != nl * cols or len(offs) != nl * cols:
         raise SystemExit("engram: %d multipliers, %d primes, %d offsets for %d layers x %d columns (ngram %d)" %
                          (len(mult), len(primes), len(offs), nl, cols, ngram))
-    pad = int(tm[g("engram.pad_token_id")])
+    pad = int(tm[pad_id])
     full = tm + [0] * max(0, vocab - len(tm))
     with out.open("wb") as f:
         f.write(struct.pack("<4s6i", b"DSE1", vocab, nl, ngram, heads, hd, pad))
