@@ -27644,7 +27644,7 @@ class cuda_backend final : public backend {
     }
 
     ~cuda_backend() override {
-        if (ts_on_ && mixed_helper_) { ts_print_window(); }   // (MAYA_NC_TIER_STATS: the last window)
+        if (ts_on_ && (mixed_helper_ || any_ssd_)) { ts_print_window(); }   // (MAYA_NC_TIER_STATS: the last window)
         ssd_pf_rd_.stop();   // (MAYA_NC_SSD_PREFETCH: no ring write after this)
         ssd_keep_warm_.stop();   // (MAYA_NC_SSD_KEEP_WARM: no read of the files after this)
         if (mixed_helper_ && !profile_path_.empty() && mixed_lookups_ > 0) {
@@ -30367,8 +30367,16 @@ class cuda_backend final : public backend {
     // (a sequence reset) and at shutdown, so a run whose requests reuse their prefix still reports
     void ts_print_window() {
         const uint64_t ids = ts_ids_[0] + ts_ids_[1] + ts_ids_[2] + ts_ids_[3];
-        if (ids > 0) {
-            const double idn = (double) ids;
+        // (one device alone tallies no routed ids - they are counted at the helper exchange - but its NVMe ring
+        //  lookups, page-cache reads and lookahead are the same and print below)
+        if (ids > 0 || ssd_lookups_ != ts_ssd0_) {
+            const double idn = (double) std::max<uint64_t>(1, ids);
+            if (ids == 0) {
+                std::fprintf(stderr, "maya-nemochonk: tier stats: %llu rows (one device: routed ids not tallied); "
+                             "ssd ring lookups %llu / misses %llu\n", (unsigned long long) ts_rows_,
+                             (unsigned long long) (ssd_lookups_ - ts_ssd0_),
+                             (unsigned long long) ((ssd_lookups_ - ts_ssd0_) - (ssd_hits_ - ts_hit0_)));
+            } else
             std::fprintf(stderr, "maya-nemochonk: tier stats: %llu rows, routed ids %llu: lead %.1f %% helper %.1f %% "
                          "ram %.1f %% ssd %.1f %%; ssd ring lookups %llu / misses %llu; read direct %.0f MiB / "
                          "bounce %.0f MiB\n",
@@ -30456,7 +30464,14 @@ class cuda_backend final : public backend {
     }
     void process_expert_hits_and_rebalance(int T, bool force_boundary = false) {
         ssd_pf_finish();   // (MAYA_NC_SSD_PREFETCH: nothing stays pending past a batch's blocks)
-        if (!mixed_helper_) { return; }
+        if (!mixed_helper_) {
+            // one device alone (MAYA_NC_TIER_STATS): its rows and, at a request boundary, its NVMe window
+            if (ts_on_ && any_ssd_) {
+                ts_rows_ += (uint64_t) std::max(0, T);
+                if (force_boundary) { ts_print_window(); }
+            }
+            return;
+        }
         for (uint32_t il = 0; il < n_prim_layers(); ++il) { tally_layer_ids(prim_layer(il)); }
         if (mtp_) { tally_layer_ids(prim_mtp()); }
         if (settle_on_ && T > 0 && T <= 8) { settle_decay(T); }
