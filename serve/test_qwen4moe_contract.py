@@ -1183,6 +1183,8 @@ class Qwen4moeContract(unittest.TestCase):
         self.assertIn("usage: maya-qwen4moe --serve --model", usage, "--help: not the usage")
         for flag in ("--max-context", "--prefill-chunk", "--version, --help", "--licence", "--license"):
             self.assertIn(flag, usage, f"--help: {flag} is not listed")
+        notice = "Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya"
+        self.assertIn(notice, usage.splitlines(), f"--help: missing Attribution Notice line: {usage[-200:]!r}")
 
     def test_30_licence(self):
         """11.30a [licence] `--licence` (and its American spelling `--license`) prints the engine's licence in full -

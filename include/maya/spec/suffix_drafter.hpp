@@ -30,6 +30,8 @@ public:
 
     /// Write up to `max_k` proposed next tokens to `out`; returns how many (0 = no match of at least min_match).
     int propose(int max_k, int32_t* out);
+    /// Read-only suffix lookup after virtual suffix `extra[0..n_extra-1]` appended to history (no mutation).
+    int propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out, int& match_len) const;
 
     /// Length of the match behind the last proposal (0 if none).
     int last_match() const { return last_match_; }

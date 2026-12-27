@@ -105,7 +105,25 @@ int main() {
     CHECK(!pcie::one_gpu_keep(false, true, 9910, 11536) && !pcie::one_gpu_keep(false, false, 0, 11536));
     CHECK(pcie::one_gpu_keep(true, pcie::streams_any(slow, 8, 6, false), 9910, 11536));
 
+    // #1752: a direct-reading (integrated) layer device runs stream_fetch_kernel with copy=0 and never copies weights
+    // into a landing slot, so land_dst must refuse before reserving any slot; discrete / copy-mode devices stay allowed.
+    CHECK(pcie::land_allowed(true, 16, 1, 7, -1, false, false));
+    CHECK(!pcie::land_allowed(true, 16, 1, 7, -1, false, true));   // direct device refused
+    CHECK(!pcie::land_allowed(false, 16, 1, 7, -1, false, false)); // DS4_LAND off
+    CHECK(!pcie::land_allowed(true, 0, 1, 7, -1, false, false));   // no recent slots
+    CHECK(!pcie::land_allowed(true, 16, 2, 7, -1, false, false));  // TP > 1
+    CHECK(!pcie::land_allowed(true, 16, 1, 7, 7, false, false));   // pending swap owns expert
+    CHECK(!pcie::land_allowed(true, 16, 1, 7, -1, true, false));   // recent slots lent to prompt
+    // direct-read mode requires integrated + host_dev and is incompatible with zero-copy / pinned ExpertStore
+    CHECK(pcie::direct_allowed(true, true, false, false));
+    CHECK(!pcie::direct_allowed(false, true, false, false));
+    CHECK(!pcie::direct_allowed(true, false, false, false));
+    CHECK(!pcie::direct_allowed(true, true, true, false));
+    CHECK(!pcie::direct_allowed(true, true, false, true));
+    CHECK(!pcie::direct_allowed(true, true, true, true));
+
     std::puts("DS4 PCIe gates: persisted lane off, no/zero/partial pinning, force and hold cases passed; the warm-only "
               "decision where no pick can be cold (#551) passed; decode's checks keep streaming on a tie on one GPU "
-              "(#697), a layer split turns a tie off (#956); the one-GPU path's warm rule (#920) passed");
+              "(#697), a layer split turns a tie off (#956); the one-GPU path's warm rule (#920) passed; direct-mode "
+              "landing and zero-copy guards (#1752) passed");
 }

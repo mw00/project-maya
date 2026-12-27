@@ -530,6 +530,7 @@ Q4_DEV void q4k_gemv_q8(const q4_item & it, unsigned char * lds, const q4a_mm & 
     }
 }
 
+#if !defined(__METAL_VERSION__)  // the host side: the Metal compiler reads only the kernels above
 // ----------------------------------------------------------------------------------------------------------------
 // host side of the launchers (gpu/q4g_gemv.cu, sycl/q4s_gemv.cpp)
 
@@ -611,3 +612,4 @@ bool q4g_gemv_supported(uint32_t type);
 bool q4g_gemv_q8_supported(uint32_t type);
 void q4g_gemv_check();                                 // at context creation (rule R4)
 #endif
+#endif  // !__METAL_VERSION__

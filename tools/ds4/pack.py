@@ -229,7 +229,10 @@ def write_tokenizer(out: pathlib.Path, model: pathlib.Path):
 
 def check_k_map(model: pathlib.Path, st: SafeTensors) -> int | None:
     """exl3_k_map.json (if the repo has one) against every EXL3 matrix: its K (the trellis's last dim / 16) and the
-    codebook; a mismatch stops the pack.  -> the matrices checked, None without a map."""
+    codebook; a mismatch stops the pack.  The map has no key of its own for the drafter's dense matrices (attention,
+    shared expert, main_proj): LibertAIDAI's 1017 quant has them at head_bits, its 1214 quant at mtp_bits (K 4, its
+    README says 6), so either passes; the engine reads K from the trellis.  -> the matrices checked, None without a
+    map."""
     path = model / "exl3_k_map.json"
     if not path.exists():
         return None
@@ -240,7 +243,9 @@ def check_k_map(model: pathlib.Path, st: SafeTensors) -> int | None:
 
     def want(name: str):
         if name.startswith("mtp."):
-            return km.get("mtp_bits") if ".ffn.experts." in name else km.get("head_bits")
+            if ".ffn.experts." in name:
+                return km.get("mtp_bits")
+            return tuple(k for k in (km.get("head_bits"), km.get("mtp_bits")) if k is not None) or None
         if name.startswith("head."):
             return km.get("head_bits")
         parts = name.split(".")
@@ -270,8 +275,9 @@ def check_k_map(model: pathlib.Path, st: SafeTensors) -> int | None:
         if w is None:
             continue
         n += 1
-        if shape[-1] // 16 != int(w):
-            bad.append("%s: K %d, the map %d" % (name, shape[-1] // 16, int(w)))
+        ks = [int(k) for k in (w if isinstance(w, tuple) else (w,))]
+        if shape[-1] // 16 not in ks:
+            bad.append("%s: K %d, the map %s" % (name, shape[-1] // 16, " or ".join(map(str, dict.fromkeys(ks)))))
     if bad:
         raise SystemExit("%s disagrees with the tensors:\n  %s" % (path, "\n  ".join(bad[:20])))
     return n
@@ -386,6 +392,14 @@ def main() -> int:
     elif any(v[1] == "F8_E4M3" and not k.startswith("vision.") and ".engram.embed." not in k and
              not (k.endswith(".weight") and k[:-len("weight")] + "trellis" in st.t) for k, v in st.t.items()):
         raise SystemExit("%s keeps dense weights in FP8: python tools/ds4/fp8_dense.py --model %s first" % (model, model))
+    # (the same Engram shards' FP8 wkv.scale beside the quant's own stored wkv (F16/BF16 or an EXL3 trellis) is an
+    #  orphan: the engine has no dense F8_E8M0 kernel outside the Engram tables)
+    for name in list(st.t):
+        if ".engram.wkv." not in name or st.t[name][1] not in ("F8_E4M3", "F8_E8M0"):
+            continue
+        stem = name.rsplit(".", 1)[0]
+        if stem + ".trellis" in st.t or (stem + ".weight" in st.t and st.t[stem + ".weight"][1] != "F8_E4M3"):
+            del st.t[name]
     vis = vision_bf16(st, model, pathlib.Path(a.vision).expanduser().resolve() if a.vision else model.parent / "vision")
     miss = need(st, t)
     if miss:

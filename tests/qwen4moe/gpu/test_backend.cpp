@@ -32,8 +32,9 @@
 //   The first model of the run gets every check; the others (the emulation is slow) the F32 prompt and decode rows
 //   and the drafts (Q4T_FULL=all: every check on every model). Q4T_N: the prompt's length (default 10).
 // Built by the generic rule of cmake/qwen4moe.cmake (q4_gpu_test_backend_w<W>; through
-// tests/qwen4moe/sycl/test_backend_sycl.cpp the same checks on the SYCL backend, q4_sycl_test_backend_sg<SG>). Usage: run
-// from the repository root.
+// tests/qwen4moe/sycl/test_backend_sycl.cpp the same checks on the SYCL backend, q4_sycl_test_backend_sg<SG>; through
+// tests/qwen4moe/metal/test_backend_metal.cpp on the Metal backend, q4_metal_test_backend). Usage: run from the
+// repository root.
 
 #if defined(SYCL_LANGUAGE_VERSION)  // tests/qwen4moe/sycl/test_backend_sycl.cpp: the SYCL twins
 #    if !defined(Q4_GPU_SYCL)
@@ -60,6 +61,10 @@
 #    include "sycl/q4s_fitq.cpp"
 #    include "sycl/q4s_k2_dec.cpp"
 #    include "sycl/q4s_backend.cpp"
+#elif defined(Q4_TEST_METAL)  // tests/qwen4moe/metal/test_backend_metal.cpp: the Metal backend, linked (q4_metal)
+#    include "metal/q4m_ctx.h"      // q4m_probe_devices
+#    include "metal/q4m_structs.h"  // the argument structs (gpu/q4a_*.h)
+#    include "q4_dev_forward.h"
 #else
 #    include "gpu/q4g_ctx.cu"  // first: it defines the probe kernel of q4_gpu.h
 #    include "gpu/q4g_attn.cu"
@@ -1008,13 +1013,18 @@ void test_budget(const std::string & name) {
 //   - Pipelined multi-chunk prompt vs 1-GPU single-step (bit-for-bit!)
 //   - state_io cross-device portability: save on 2-GPU -> load on 1-GPU and save on 1-GPU -> load on 2-GPU
 //   - Restore points (rp_take / seq_restore), verify window (window_keep), MTP draft_p, hybrid VRAM+RAM tiers
-void test_multi_gpu(const std::string & name) {
+void test_multi_gpu(const std::string & name, bool require_mtp = false) {
     int n_emu = 0;
     CHECK(hipGetDeviceCount(&n_emu) == hipSuccess, "multi: hipGetDeviceCount");
     if (n_emu < 2) {
+        CHECK(!require_mtp, "multi MTP: at least two emulated devices are required");
         return;
     }
     std::unique_ptr<q4::model> m  = q4::model::load("bench/qwen4moe/" + name + ".gguf");
+    if (require_mtp && !m->has_mtp()) {
+        CHECK(false, "multi MTP: %s has no MTP block", name.c_str());
+        return;
+    }
     const q4::hparams &        hp = m->hp();
     const int64_t              V  = hp.n_vocab;
     std::vector<int32_t>       prompt(8);
@@ -1050,6 +1060,7 @@ void test_multi_gpu(const std::string & name) {
     std::vector<float>   p1;
     if (m->has_mtp()) {
         g1->draft_p(s1, cur, 3, 0.0f, d1, p1);
+        CHECK(d1.size() == 3 && p1.size() == 3, "multi MTP: reference did not produce three drafts/confidences");
     }
     std::printf("  multi: 1-GPU ref ready\n");
 
@@ -1095,6 +1106,17 @@ void test_multi_gpu(const std::string & name) {
         const int32_t s2b = g2->seq_new();
         g1->seq_read(s1b, st_2gpu.data(), st_2gpu.size());
         g2->seq_read(s2b, st_1gpu.data(), st_1gpu.size());
+        if (m->has_mtp()) {
+            const auto check_drafts = [&](q4::backend & b, int32_t seq) {
+                std::vector<int32_t> drafts;
+                std::vector<float>   probs;
+                b.draft_p(seq, cur, 3, 0.0f, drafts, probs);
+                CHECK(drafts == d1 && probs == p1, "multi MTP after cross-device seq_read differs from reference");
+            };
+            check_drafts(*g1, s1b);
+            check_drafts(*g2, s2b);
+            std::printf("  multi MTP: cross-device seq_read drafts/confidences ok\n");
+        }
         const std::vector<float> a1 = append(*g1, s1b, {cur}, q4::logits_mode::last);
         const std::vector<float> a2 = append(*g2, s2b, {cur}, q4::logits_mode::last);
         CHECK(compare(a1, a2, V).same, "multi cross-device state_io next token differs");
@@ -1114,6 +1136,20 @@ void test_multi_gpu(const std::string & name) {
         g2->seq_restore(s2r, rp.id);
         const std::vector<float> r_again = append(*g2, s2r, p_rest, q4::logits_mode::last);
         CHECK(compare(r_again, r1_prompt, V).same, "multi 2-GPU restore differs from 1-GPU");
+        if (m->has_mtp()) {
+            const int32_t sr = g1->seq_new();
+            append(*g1, sr, prompt, q4::logits_mode::none);
+            std::vector<int32_t> expected_drafts, drafts;
+            std::vector<float> expected_probs, probs;
+            g1->draft_p(sr, tok1[0], 3, 0.0f, expected_drafts, expected_probs);
+            g2->draft_p(s2r, tok1[0], 3, 0.0f, drafts, probs);
+            CHECK(expected_drafts.size() == 3 && expected_probs.size() == 3,
+                  "multi MTP: fresh prompt reference did not produce three drafts/confidences");
+            CHECK(drafts == expected_drafts && probs == expected_probs,
+                  "multi MTP after restore differs from fresh prompt reference");
+            std::printf("  multi MTP: restore drafts/confidences ok\n");
+            g1->seq_free(sr);
+        }
         q4::append_options vo;
         vo.logits                  = q4::logits_mode::last;
         vo.verify_window           = true;
@@ -1126,6 +1162,13 @@ void test_multi_gpu(const std::string & name) {
         const std::vector<float> after_win = append(*g2, s2r, {tok1[1]}, q4::logits_mode::last);
         std::vector<float>       want_row(r1_dec.begin() + V, r1_dec.begin() + 2 * V);
         CHECK(compare(after_win, want_row, V).same, "multi 2-GPU window_keep differs from 1-GPU");
+        if (m->has_mtp()) {
+            std::vector<int32_t> drafts;
+            std::vector<float> probs;
+            g2->draft_p(s2r, tok1[2], 3, 0.0f, drafts, probs);
+            CHECK(drafts == d1 && probs == p1, "multi MTP after window_keep differs from uninterrupted reference");
+            std::printf("  multi MTP: window_keep drafts/confidences ok\n");
+        }
         g2->rp_free(rp.id);
         g2->seq_free(s2r);
     }
@@ -1321,7 +1364,7 @@ void test_verify_window_norm() {
     opt.devices = {0};
     auto        ops_fast  = q4::make_gpu_dev_ops(opt);
     auto        ops_canon = q4::make_gpu_dev_ops(opt);
-#if !defined(Q4_GPU_SYCL)
+#if !defined(Q4_GPU_SYCL) && !defined(Q4_TEST_METAL)
     CHECK(q4g_fitq_imma_launch_count() == 0ull, "GGUF backend start must launch zero FITQ IMMA kernels");
     CHECK(ops_fast->info(0).caps.fitq_imma_state == 0, "GGUF backend start must leave fitq_imma_state == 0");
     CHECK(q4g_i8g128_imma_launch_count() == 0ull, "GGUF backend start must launch zero T_I8G128 IMMA kernels");
@@ -1426,7 +1469,7 @@ void test_verify_window_norm() {
               "verify_window_norm E=%d T=%d hc=%d g=%d w=%d: single launch differs from per-token split", s.E, s.T,
               s.hc, s.w_groups, (int) s.has_w);
 
-#if !defined(Q4_GPU_HIP) && !defined(SYCL_LANGUAGE_VERSION)
+#if !defined(Q4_GPU_HIP) && !defined(SYCL_LANGUAGE_VERSION) && !defined(Q4_TEST_METAL)
         // 3. Non-window multi-row norm (rows > 8, !scale_enabled) stays bit-identical to canonical (--repeatable),
         //    while single-launch verify-window norm genuinely runs the fast norm (differs from canonical at E=2048).
         if (!scale_on && rows > 8) {
@@ -1482,7 +1525,7 @@ void test_verify_window_norm() {
 // Verify T=1 vs window (T=4) bit-for-bit parity in q4g_dec_mm, q4g_shexp_gu_swiglu, and q4g_gemv_exact across
 // every lane-group count the scaled planners can return (scale_cu in {0, 36, 80, 82, 96, 108, 128, 170}).
 void test_dec_mm_and_gemvx_t1_vs_window() {
-#if !defined(Q4_GPU_SYCL)
+#if !defined(Q4_GPU_SYCL) && !defined(Q4_TEST_METAL)
     q4::gpu_backend_options opt{};
     opt.devices = {0};
     auto   ops  = q4::make_gpu_dev_ops(opt);
@@ -1699,7 +1742,7 @@ void test_dec_mm_and_gemvx_t1_vs_window() {
 // Verify T=1 vs verify-window (T=4) bit-for-bit parity on a long KV range (2,600 positions, > 64 chunks so slots
 // fold multiple chunks) for q4g_attn_fast (fast_slots=64 and 128) and canonical q4g_attn with Q8_0 KV.
 void test_long_kv_window_parity() {
-#if !defined(Q4_GPU_SYCL)
+#if !defined(Q4_GPU_SYCL) && !defined(Q4_TEST_METAL)
     q4::gpu_backend_options opt{};
     opt.devices = {0};
     auto   ops  = q4::make_gpu_dev_ops(opt);
@@ -1904,7 +1947,7 @@ void test_long_kv_window_parity() {
 // IMMA and 8-bit layers at zero, and verify dec_bf16_v2 + hc_up_mix_bf16_v2 against canonical kernels with
 // 0-bit parity across T=1 vs T=4 and n_cu=36 vs 170.
 void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
-#if !defined(Q4_GPU_SYCL)
+#if !defined(Q4_GPU_SYCL) && !defined(Q4_TEST_METAL)
     CHECK(q4_gpu_kernels2_active(q4_gpu_scale_mode::auto_mode, /*is_fitq=*/false, /*repeatable=*/false),
           "kernels2 auto must be on for GGUF");
     CHECK(q4_gpu_kernels2_active(q4_gpu_scale_mode::auto_mode, /*is_fitq=*/true, /*repeatable=*/false),
@@ -2627,7 +2670,7 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
         ops->release(0, dm2, q4_mem::device);
     }
     std::printf("  kernels2_gguf_zero_and_parity: ok\n");
-#else
+#elif defined(Q4_GPU_SYCL)
     auto set_k2_env = [](const char * v) {
 #    if defined(_WIN32)
         _putenv_s("MAYA_Q4_GPU_KERNELS2", v != nullptr ? v : "");
@@ -2821,6 +2864,8 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
         }
     }
     set_k2_env(had_k2 ? saved_k2.c_str() : nullptr);
+#else  // Metal: no kernels2 or dense8 bodies (the canonical paths only)
+    (void) gguf_name;
 #endif
 }
 
@@ -2833,7 +2878,7 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
 //      (<64,128,256> vs <32,64,128>) -> 0-bit identical outputs.
 //   6. End-to-end q4g_ops::reserve_fitq() + mm / mm_multi / hc_up_mix dispatch -> 0-bit identical to portable decode path.
 void test_i8g128_imma() {
-#if !defined(Q4_GPU_SYCL) && Q4K_I8G128_IMMA_HOST_ENABLED
+#if !defined(Q4_GPU_SYCL) && !defined(Q4_TEST_METAL) && Q4K_I8G128_IMMA_HOST_ENABLED
     q4g_i8g128_imma_test_reset();
 
     // 1. Self-check & declarative coverage manifest guard.
@@ -3457,17 +3502,26 @@ void test_sm75_tc() {
 
 int main(int argc, char ** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+#if defined(Q4_TEST_METAL)
+    if (q4m_probe_devices().empty()) {
+        std::printf("test_backend: no Metal GPU of family Apple7 under macOS 27 here: skipped\n");
+        return 77;
+    }
+#endif
     // q4tiny-sparse first, with a prompt of 20 (2 pools picked of 5): every check then runs over the pool picks
-    bool                     multi_only      = false;
-    bool                     separate_mtp    = false;
+    bool                     multi_only       = false;
+    bool                     separate_mtp     = false;
     bool                     verify_norm_only = false;
-    bool                     kernels2_only    = false;
-    bool                     i8g128_imma_only = false;
+    bool                     kernels2_only         = false;
+    bool                     i8g128_imma_only      = false;
     bool                     repeatable_scale_only = false;
+    bool                     require_mtp           = false;
     std::vector<std::string> names;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--multi-only") {
             multi_only = true;
+        } else if (std::string(argv[i]) == "--require-mtp") {
+            require_mtp = true;
         } else if (std::string(argv[i]) == "--separate-mtp") {
             separate_mtp = true;
         } else if (std::string(argv[i]) == "--verify-norm-only") {
@@ -3533,7 +3587,7 @@ int main(int argc, char ** argv) {
 #if defined(Q4_GPU_EMU)
     if (multi_only) {
         try {
-            test_multi_gpu(names[0]);
+            test_multi_gpu(names[0], require_mtp);
         } catch (const std::exception & e) {
             CHECK(false, "multi: %s", e.what());
         }

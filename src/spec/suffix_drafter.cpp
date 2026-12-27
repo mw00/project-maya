@@ -120,4 +120,35 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
     return k;
 }
 
+int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out, int& match_len) const {
+    match_len = 0;
+    const size_t nh = hist_.size();
+    const size_t tot = nh + (size_t) std::max(0, n_extra);
+    if (nh < 4 || n_extra <= 0 || tot < 4 || max_k <= 0) return 0;
+    auto at = [&](size_t idx) -> int32_t { return idx < nh ? hist_[idx] : extra[idx - nh]; };
+    const size_t cur = tot - 1;
+    const uint64_t a = (uint32_t) at(cur - 2), b = (uint32_t) at(cur - 1), c = (uint32_t) at(cur);
+    const uint64_t key = mix(a * 0x9E3779B97F4A7C15ull ^ mix(b + 0x632BE59BD9B4E019ull) ^ (c << 1)) | 1ull;
+    const Slot* s = nullptr;
+    for (size_t i = key & mask_, probes = 0; probes <= mask_; i = (i + 1) & mask_, ++probes) {
+        if (table_[i].key == key) { s = &table_[i]; break; }
+        if (table_[i].key == 0) break;
+    }
+    if (s == nullptr) return 0;
+    size_t best_end = 0;
+    int best_len = 0;
+    for (int w = 0; w < s->n; ++w) {
+        const size_t p = s->pos[w];
+        if (p + 1 >= nh) continue;
+        int len = 0;
+        while (len < max_match_ && len <= (int) p && hist_[p - len] == at(cur - len)) ++len;
+        if (len > best_len) { best_len = len; best_end = p; }
+    }
+    if (best_len < min_match_) return 0;
+    match_len = best_len;
+    int k = 0;
+    for (size_t q = best_end + 1; q < nh && k < max_k; ++q) out[k++] = hist_[q];
+    return k;
+}
+
 }  // namespace maya::spec

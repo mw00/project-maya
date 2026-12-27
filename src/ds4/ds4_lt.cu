@@ -33,16 +33,18 @@ namespace {
 
 constexpr size_t kWorkspace = (size_t) 64 << 20;
 constexpr int kCandidates = 16;
+constexpr int kCandidatesF16 = 64;
 
 // kind: 0 gemm's shapes (W^T x), 1 gemm_n's (A as it lies, la its row stride), + 2 a loose pick (n and k rounded up
-// to powers of two, the strides left out: one measurement serves every shape of the bucket that takes its kernel)
+// to powers of two, the strides left out: one measurement serves every shape of the bucket that takes its kernel),
+// + 4 FP16 output (HIP_R_16F out, HIPBLAS_COMPUTE_32F accumulation)
 struct Key {
     int n, k, ldx, ldy, tb, la = 0, kind = 0;
     bool operator<(const Key& o) const {
         return std::tie(n, k, ldx, ldy, tb, la, kind) < std::tie(o.n, o.k, o.ldx, o.ldy, o.tb, o.la, o.kind);
     }
 };
-const char* const kKindTag[4] = {"", "/n", "/b", "/nb"};   // (after the arch in the store: an older build skips them)
+const char* const kKindTag[8] = {"", "/n", "/b", "/nb", "/f16", "/nf16", "/bf16", "/nbf16"};   // (after the arch in the store: an older build skips them)
 struct Pick {
     bool ok = false;
     hipblasLtMatmulAlgo_t algo{};
@@ -76,15 +78,16 @@ struct Desc {
         if (b) hipblasLtMatrixLayoutDestroy(b);
         if (c) hipblasLtMatrixLayoutDestroy(c);
     }
-    bool init(int n, int k, int ldx, int t, int ldy, bool as_lies = false, int la = 0) {
+    bool init(int n, int k, int ldx, int t, int ldy, bool as_lies = false, int la = 0, bool out_f16 = false) {
         const hipblasOperation_t ta = as_lies ? HIPBLAS_OP_N : HIPBLAS_OP_T, tb = HIPBLAS_OP_N;
         const int ar = as_lies ? n : k, ac = as_lies ? k : n, ald = as_lies ? la : k;
+        const hipDataType ctype = out_f16 ? HIP_R_16F : HIP_R_32F;
         return hipblasLtMatmulDescCreate(&op, HIPBLAS_COMPUTE_32F, HIP_R_32F) == HIPBLAS_STATUS_SUCCESS &&
                hipblasLtMatmulDescSetAttribute(op, HIPBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof ta) == HIPBLAS_STATUS_SUCCESS &&
                hipblasLtMatmulDescSetAttribute(op, HIPBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof tb) == HIPBLAS_STATUS_SUCCESS &&
                hipblasLtMatrixLayoutCreate(&a, HIP_R_16F, ar, ac, ald) == HIPBLAS_STATUS_SUCCESS &&
                hipblasLtMatrixLayoutCreate(&b, HIP_R_16F, k, t, ldx) == HIPBLAS_STATUS_SUCCESS &&
-               hipblasLtMatrixLayoutCreate(&c, HIP_R_32F, n, t, ldy) == HIPBLAS_STATUS_SUCCESS;
+               hipblasLtMatrixLayoutCreate(&c, ctype, n, t, ldy) == HIPBLAS_STATUS_SUCCESS;
     }
 };
 
@@ -110,10 +113,10 @@ void load_saved(Dev& d, const std::string& store) {
         int ver = 0, sol = -1;
         Key k{};
         if (!(is >> arch >> ver >> k.n >> k.k >> k.ldx >> k.ldy >> k.tb >> sol) || ver != d.ver) continue;
-        for (int kind = 0; kind < 4; ++kind)
+        for (int kind = 0; kind < 8; ++kind)
             if (arch == d.arch + kKindTag[kind]) {
                 k.kind = kind;
-                if (kind == 1) is >> k.la;   // (gemm_n's: the row stride after the solution; a loose pick has none)
+                if ((kind & 3) == 1) is >> k.la;   // (gemm_n's: the row stride after the solution; a loose pick has none)
                 d.saved[k] = sol;
             }
     }
@@ -135,8 +138,8 @@ int pow2_up(int v) {
     return b;
 }
 // as_lies: gemm_n's operand (la its row stride); loose: the pick by bucket, each exact shape checked once
-bool run(void* stream, bool as_lies, bool loose, const uint16_t* W, int la, int n, int k, const uint16_t* x, int ldx,
-         int t, float* y, int ldy) {
+bool run(void* stream, bool as_lies, bool loose, bool out_f16, const uint16_t* W, int la, int n, int k,
+         const uint16_t* x, int ldx, int t, void* y, int ldy) {
     if (off() || t < kMinRows || n <= 0 || k <= 0 || ldx < k || ldy < n || (as_lies && la < n)) return false;
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return false;
@@ -168,10 +171,10 @@ bool run(void* stream, bool as_lies, bool loose, const uint16_t* W, int la, int 
     }
     if (!d.live) return false;
     Desc desc;
-    if (!desc.init(n, k, ldx, t, ldy, as_lies, la)) return false;
+    if (!desc.init(n, k, ldx, t, ldy, as_lies, la, out_f16)) return false;
     const float alpha = 1.0f, beta = 0.0f;
     hipStream_t s = (hipStream_t) stream;
-    const int kind = (as_lies ? 1 : 0) + (loose ? 2 : 0);
+    const int kind = (as_lies ? 1 : 0) + (loose ? 2 : 0) + (out_f16 ? 4 : 0);
     const Key shape{n, k, ldx, ldy, bucket(t), as_lies ? la : 0, kind};
     const Key key = loose ? Key{pow2_up(n), pow2_up(k), 0, 0, bucket(t), 0, kind} : shape;
     if (loose) {   // (this exact shape met before: its checked kernel, or none)
@@ -209,13 +212,14 @@ bool run(void* stream, bool as_lies, bool loose, const uint16_t* W, int la, int 
         }
         if (!pick.ok) {   // the shape's first product here: every candidate timed on this GPU, the fastest kept
             hipblasLtMatmulPreference_t pref = nullptr;
-            std::vector<hipblasLtMatmulHeuristicResult_t> res(kCandidates);
+            const int ncand = out_f16 ? kCandidatesF16 : kCandidates;
+            std::vector<hipblasLtMatmulHeuristicResult_t> res((size_t) ncand);
             int got = 0;
             size_t wsb = kWorkspace;
             if (hipblasLtMatmulPreferenceCreate(&pref) == HIPBLAS_STATUS_SUCCESS &&
                 hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsb, sizeof wsb) ==
                     HIPBLAS_STATUS_SUCCESS)
-                (void) hipblasLtMatmulAlgoGetHeuristic(d.h, desc.op, desc.a, desc.b, desc.c, desc.c, pref, kCandidates,
+                (void) hipblasLtMatmulAlgoGetHeuristic(d.h, desc.op, desc.a, desc.b, desc.c, desc.c, pref, ncand,
                                                       res.data(), &got);
             if (pref) hipblasLtMatmulPreferenceDestroy(pref);
             hipEvent_t e0 = nullptr, e1 = nullptr;
@@ -265,7 +269,7 @@ bool run(void* stream, bool as_lies, bool loose, const uint16_t* W, int la, int 
                 }
                 f << d.arch << kKindTag[kind] << ' ' << d.ver << ' ' << key.n << ' ' << key.k << ' ' << key.ldx << ' '
                   << key.ldy << ' ' << key.tb << ' ' << hipblaslt_ext::getIndexFromAlgo(pick.algo);
-                if (kind == 1) f << ' ' << key.la;
+                if ((kind & 3) == 1) f << ' ' << key.la;
                 f << '\n';
             }
         }
@@ -298,14 +302,21 @@ bool run(void* stream, bool as_lies, bool loose, const uint16_t* W, int la, int 
 }  // namespace
 
 bool gemm(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int ldx, int t, float* y, int ldy) {
-    return run(stream, false, false, W, 0, n, k, x, ldx, t, y, ldy);
+    return run(stream, false, false, false, W, 0, n, k, x, ldx, t, y, ldy);
 }
 bool gemm_loose(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int ldx, int t, float* y, int ldy) {
-    return run(stream, false, true, W, 0, n, k, x, ldx, t, y, ldy);
+    return run(stream, false, true, false, W, 0, n, k, x, ldx, t, y, ldy);
 }
 bool gemm_n(void* stream, const uint16_t* A, int la, int n, int k, const uint16_t* x, int ldx, int t, float* y, int ldy,
             bool loose) {
-    return run(stream, true, loose, A, la, n, k, x, ldx, t, y, ldy);
+    return run(stream, true, loose, false, A, la, n, k, x, ldx, t, y, ldy);
+}
+bool gemm_f16(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int ldx, int t, uint16_t* y16, int ldy) {
+    return run(stream, false, false, true, W, 0, n, k, x, ldx, t, y16, ldy);
+}
+bool gemm_loose_f16(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int ldx, int t, uint16_t* y16,
+                    int ldy) {
+    return run(stream, false, true, true, W, 0, n, k, x, ldx, t, y16, ldy);
 }
 #else
 void set_store(const char*, const char*) {}
@@ -313,6 +324,8 @@ bool available() { return false; }
 bool gemm(void*, const uint16_t*, int, int, const uint16_t*, int, int, float*, int) { return false; }
 bool gemm_loose(void*, const uint16_t*, int, int, const uint16_t*, int, int, float*, int) { return false; }
 bool gemm_n(void*, const uint16_t*, int, int, int, const uint16_t*, int, int, float*, int, bool) { return false; }
+bool gemm_f16(void*, const uint16_t*, int, int, const uint16_t*, int, int, uint16_t*, int) { return false; }
+bool gemm_loose_f16(void*, const uint16_t*, int, int, const uint16_t*, int, int, uint16_t*, int) { return false; }
 #endif
 
 }  // namespace maya::ds4::lt

@@ -378,8 +378,25 @@ struct Vision::Impl {
         return pk.data(*t);
     }
 
-    // an F32 tensor whose values are BF16 values (the file's convolutions) -> BF16 here (exact; refused otherwise)
+    // an F32 tensor whose values are BF16 values (or an F16 tensor from an F16 mmproj) -> BF16 here
     const uint8_t* bf16_of_f32(const Pack& pk, const std::string& n, size_t elems, std::string& err) {
+        const Tensor* t = pk.get(n);
+        if (!t) {
+            err = "vision: " + n + " missing (pack the model again with its mmproj file)";
+            return nullptr;
+        }
+        if (t->type == "F16" && t->bytes == elems * 2) {
+            const uint8_t* src = pk.data(*t);
+            hostb.emplace_back(elems);
+            std::vector<uint16_t>& v = hostb.back();
+            for (size_t i = 0; i < elems; ++i) {
+                uint16_t h;
+                std::memcpy(&h, src + 2 * i, 2);
+                v[i] = f32_bf16(half_f32(h));
+            }
+            host_b += elems * 2;
+            return (const uint8_t*) v.data();
+        }
         const uint8_t* src = need(pk, n, "F32", elems, err);
         if (!src) return nullptr;
         hostb.emplace_back(elems);
@@ -468,7 +485,27 @@ struct Vision::Impl {
             std::memcpy(pre_h.data() + off, src, n * 4);
             return true;
         };
-        if (!pre(need(pk, "v.patch_embd.weight", "F32", (size_t) D * P, err), (size_t) D * P, o_wpatch) ||
+        auto pre_f32_or_f16 = [&](const std::string& n, size_t elems, size_t& off) {
+            const Tensor* t = pk.get(n);
+            if (!t) {
+                err = "vision: " + n + " missing (pack the model again with its mmproj file)";
+                return false;
+            }
+            if (t->type == "F16" && t->bytes == elems * 2) {
+                off = al(pre_h.size());
+                pre_h.resize(off + elems * 4);
+                const uint8_t* src = pk.data(*t);
+                float* dst = (float*) (pre_h.data() + off);
+                for (size_t i = 0; i < elems; ++i) {
+                    uint16_t h;
+                    std::memcpy(&h, src + 2 * i, 2);
+                    dst[i] = half_f32(h);
+                }
+                return true;
+            }
+            return pre(need(pk, n, "F32", elems, err), elems, off);
+        };
+        if (!pre_f32_or_f16("v.patch_embd.weight", (size_t) D * P, o_wpatch) ||
             !pre(need(pk, "v.patch_embd.bias", "F32", D, err), D, o_bpatch) ||
             !pre(need(pk, "mm.pre_norm.weight", "F32", D, err), D, o_norm) ||
             !pre(need(pk, "mm.0.bias", "F32", M4, err), M4, o_b0) ||

@@ -144,7 +144,7 @@ export const DEFAULTS = {thinking: "high", temperature: 0.6, top_p: 0.95, top_k:
 export const PENALTIES = ["repetition_penalty", "frequency_penalty", "presence_penalty"];
 // CYBER-FROST-3.8-PS (Qwen3.8's template, thinking always on): Off (the think block closed the way its Qwen base writes
 // thinking off - frontend.ChatTemplate) and its three reasoning efforts, low / medium / xhigh
-// Hy4-flash (Tencent's template): High, or Off (its no_think) - the only two it is made for
+// Hy4.1-Flash (Tencent's template): High, or Off (its no_think) - the only two it is made for
 // Inkling 2 (thinkingmachines' template: an effort level 0 .. 0.99 by name, its author's levels): Off (effort 0, the
 // answer's text opened at once - the server's), Low 0.2, Medium 0.7, High 0.9 (its template's default, "auto") and Max
 // 0.99 (its xhigh is the same 0.99; its minimal, 0.1, the server reads as off - as a client's "minimal" for every model)
@@ -157,9 +157,9 @@ export const PENALTIES = ["repetition_penalty", "frequency_penalty", "presence_p
 const THINK_LEVELS = {glm: ["none", "low", "high", "max"], deepseek: ["none", "low", "high", "max"],
                       minimax: ["none", "auto", "low", "medium", "high", "xhigh", "max"], qwen: ["none", "low", "medium", "xhigh"],
                       hy4: ["none", "high"], ik2: ["none", "low", "medium", "high", "max"], ling: ["none", "high"],
-                      qwen4: ["none", "low", "high", "max"]};
+                      qwen4: ["none", "low", "high", "max"], nemochonk: ["low", "high", "max"]};
 const THINK_DEFAULT = {glm: "max", deepseek: "high", minimax: "auto", qwen: "xhigh", hy4: "high", ik2: "high", ling: "high",
-                       qwen4: "high"};   // (the run config's level wins: loadHealth)
+                       qwen4: "high", nemochonk: "high"};   // (the run config's level wins: loadHealth)
 const LEVEL = {none: ["Off", "Answers right away"], auto: ["Auto", "It decides whether to think"], low: ["Low", "A short think"],
                medium: ["Medium", "A moderate think"], high: ["High", "Thinks it through"], xhigh: ["XHigh", "Thinks hard"],
                max: ["Max", "The most thorough, and the longest"]};
@@ -175,7 +175,7 @@ export const THINK_TITLES = {
             high: "Effort high: it decides whether to think, and thinks it through",
             xhigh: "Effort extra-high: it decides whether to think, and thinks hard",
             max: "Effort max: it decides whether to think - the most thorough, and the longest"},
-  hy4: {none: "No thinking: it answers right away (Hy4's no_think)", high: "Hy4's High: thinks it through (its default)"},
+  hy4: {none: "No thinking: it answers right away (Hy4.1-Flash's no_think)", high: "Hy4.1-Flash's High: thinks it through (its default)"},
   ik2: {none: "No thinking: it answers right away (effort 0)", low: "Effort 0.2: a short think",
         medium: "Effort 0.7: a moderate think", high: "Effort 0.9 (its default): thinks it through",
         max: "Effort 0.99: the most thorough, and the longest"},
@@ -186,6 +186,9 @@ export const THINK_TITLES = {
   qwen4: {none: "No thinking: it answers right away (reasoning effort off)", low: "Reasoning effort low: a short think",
           high: "Reasoning effort high (its default): thinks it through",
           max: "Reasoning effort xhigh: the most thorough, and the longest"},
+  nemochonk: {low: "Reasoning effort low: a short think",
+              high: "Reasoning effort high (its default): thinks it through",
+              max: "Reasoning effort max: the most thorough, and the longest"},
 };
 // Qwen4 (Qwen4-35B-A3B on maya-qwen4moe) by any of its names: the API's qwen4-35b-a3b, Qwen's and unsloth's names
 // (Qwen4-35B-A3B[-UD-Q4_K_XL], unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL), Maya's (the setup's qwen4-ud-q4_k_xl, the
@@ -197,6 +200,7 @@ const isQwen4 = (model) => QWEN4_RX.test(model || "") && !/cyber-frost/i.test(mo
 // the running model's family, its thinking levels (THINKING, LEVELS: live bindings) and their titles
 export const familyOf = (model = S.health.model) =>
   (/deepseek/i.test(model || "") ? "deepseek" : /minimax/i.test(model || "") ? "minimax"
+    : /nemochonk/i.test(model || "") ? "nemochonk"
     : isQwen4(model) ? "qwen4" : /cyber-frost|qwen/i.test(model || "") ? "qwen" : /hy4/i.test(model || "") ? "hy4"
     : /inkling/i.test(model || "") ? "ik2" : /^ling-/i.test(model || "") ? "ling" : "glm");
 export let THINKING = THINK_LEVELS.glm;

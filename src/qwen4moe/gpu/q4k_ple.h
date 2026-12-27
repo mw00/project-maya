@@ -260,6 +260,13 @@ Q4_DEV void q4k_ple_conv(const q4_item & it, unsigned char * lds, const q4a_ple 
                 hw[j]           = p < a.hist ? h[p] : a.normalized[(int64_t) (p - a.hist) * d + c];
             }
         }
+        if (a.st.snap_prev != nullptr && t == T - 2) {
+            float * hp = reinterpret_cast<float *>(q4a_state_snap_prev(a.st)) + (int64_t) c * a.hist;
+            for (int32_t j = 0; j < a.hist; ++j) {
+                const int32_t p = t + 1 + j;
+                hp[j]           = p < a.hist ? h[p] : a.normalized[(int64_t) (p - a.hist) * d + c];
+            }
+        }
     }
     // history = the last hist values of padded; ascending j reads only entries it has not written yet (T >= 1)
     for (int32_t j = 0; j < a.hist; ++j) {
@@ -389,6 +396,13 @@ Q4_DEV void q4k_ple_conv_hist(const q4_item & it, unsigned char * lds, const q4a
         return;
     }
     float * h = reinterpret_cast<float *>(q4a_state_at(a.st, a.seq.step->slot)) + (int64_t) c * a.hist;
+    if (a.st.snap_prev != nullptr && T >= 2) {
+        float * hp = reinterpret_cast<float *>(q4a_state_snap_prev(a.st)) + (int64_t) c * a.hist;
+        for (int32_t j = 0; j < a.hist; ++j) {
+            const int32_t p = (T - 1) + j;
+            hp[j]           = p < a.hist ? h[p] : a.normalized[(int64_t) (p - a.hist) * d + c];
+        }
+    }
     for (int32_t j = 0; j < a.hist; ++j) {
         const int32_t p = T + j;
         h[j]            = p < a.hist ? h[p] : a.normalized[(int64_t) (p - a.hist) * d + c];
@@ -413,6 +427,7 @@ inline unsigned q4a_ple_conv_2d_gy(const q4a_ple & a) {
     return (unsigned) (gy < 65535 ? gy : 65535);
 }
 
+#if !defined(__METAL_VERSION__)  // the host side: the Metal compiler reads only the kernels above
 // ----------------------------------------------------------------------------------------------------------------
 // host side of the launchers (gpu/q4g_ple.cu, sycl/q4s_ple.cpp)
 
@@ -471,3 +486,4 @@ void q4g_ple_gate(q4g_stream_t s, const q4a_ple & a);
 void q4g_ple_conv(q4g_stream_t s, const q4a_ple & a);
 void q4g_ple_check();  // at context creation (rule R4): every instance runs NT threads on the current device
 #endif
+#endif  // !__METAL_VERSION__

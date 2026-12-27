@@ -1429,6 +1429,55 @@ void part_tower() {
     std::printf("tower: %.2f s\n", seconds_since(t0));
 }
 
+void part_cancel() {
+    const tiny_spec   spec{};
+    const tiny_mmproj M  = make_tiny(spec);
+    const auto        mp = q4::mmproj::load(save_tiny(M));
+    q4::vision_tower  tw(*mp, vopts(1, false));
+    const q4::rgb_image img = make_rgb(16, 12, 21);
+    const q4::vision_output ref = tw.encode(img, 3);
+
+    // cancel callback returning false does not change a bit
+    int calls_false = 0;
+    q4::vision_stop_fn never_stop = [&]() {
+        ++calls_false;
+        return false;
+    };
+    const q4::vision_output same = tw.encode(img, 3, &never_stop);
+    CHECK(same_bits(ref.embd, same.embd) && ref.pos == same.pos);
+    CHECKF(calls_false == 1 + spec.n_layer, "expected %d cancel polls (entry + %d layers), got %d",
+           1 + spec.n_layer, spec.n_layer, calls_false);
+
+    // immediate cancel stops before the first block
+    int calls_imm = 0;
+    q4::vision_stop_fn stop_now = [&]() {
+        ++calls_imm;
+        return true;
+    };
+    bool caught_imm = false;
+    try {
+        (void) tw.encode(img, 3, &stop_now);
+    } catch (const q4::vision_stopped &) {
+        caught_imm = true;
+    }
+    CHECKF(caught_imm && calls_imm == 1, "immediate cancel: caught=%d calls=%d", (int) caught_imm, calls_imm);
+
+    // cancel after block 0 stops before block 1
+    int calls_mid = 0;
+    q4::vision_stop_fn stop_mid = [&]() {
+        ++calls_mid;
+        return calls_mid >= 3;  // poll 1 = entry, poll 2 = before layer 0, poll 3 = before layer 1
+    };
+    bool caught_mid = false;
+    try {
+        (void) tw.encode(img, 3, &stop_mid);
+    } catch (const q4::vision_stopped &) {
+        caught_mid = true;
+    }
+    CHECKF(caught_mid && calls_mid == 3, "mid-tower cancel: caught=%d calls=%d", (int) caught_mid, calls_mid);
+    std::printf("cancel: entry + mid-block vision_stopped checks passed\n");
+}
+
 // =====================================================================================================================
 // ref: a picture's rows through the reference engine
 
@@ -2341,6 +2390,7 @@ int main() {
     guarded("mmi1", part_mmi1);
     guarded("mmproj", part_mmproj);
     guarded("tower", part_tower);
+    guarded("cancel", part_cancel);
     guarded("ref", part_ref);
     guarded("oracle", part_oracle);
     std::error_code ec;

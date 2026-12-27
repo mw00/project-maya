@@ -547,6 +547,30 @@ int main() {
         cudaStreamDestroy(sa), cudaStreamDestroy(sb);
         cudaFree(src), cudaFree(dst);
     }
+#if defined(MAYA_USE_SYCL) && !defined(MAYA_USE_HIP)
+    {   // dynamic shared memory attributes respect min(local_mem_size, MAYA_SYCL_DYN_SHARED_BYTES)
+        int optin = 0, blocks_ok = 0, blocks_over = -1;
+        cudaDeviceProp prop{};
+        const bool ok_q = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0) == cudaSuccess &&
+                          cudaGetDeviceProperties(&prop, 0) == cudaSuccess &&
+                          optin > 0 && optin <= MAYA_SYCL_DYN_SHARED_BYTES &&
+                          prop.sharedMemPerBlockOptin == (size_t) optin &&
+                          prop.sharedMemPerBlock >= (size_t) optin;
+        const bool ok_set =
+            cudaFuncSetAttribute((void*) 0, cudaFuncAttributeMaxDynamicSharedMemorySize, optin) == cudaSuccess &&
+            cudaFuncSetAttribute((void*) 0, cudaFuncAttributeMaxDynamicSharedMemorySize, optin + 16) ==
+                cudaErrorInvalidValue &&
+            cudaFuncSetAttribute((void*) 0, cudaFuncAttributeMaxDynamicSharedMemorySize, -1) == cudaErrorInvalidValue;
+        const bool ok_occ =
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_ok, (void*) 0, 256, (size_t) optin) == cudaSuccess &&
+            blocks_ok >= 1 &&
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_over, (void*) 0, 256, (size_t) optin + 16) ==
+                cudaSuccess &&
+            blocks_over == 0;
+        check(ok_q && ok_set && ok_occ,
+              "dynamic shared memory attributes: optin, cudaFuncSetAttribute, and occupancy respect compiled cap");
+    }
+#endif
     std::printf("%s\n", fails ? "sycl_compat_test: FAILED" : "sycl_compat_test: all passed");
     return fails ? 1 : 0;
 }

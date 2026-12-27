@@ -131,11 +131,7 @@ void exl3_experts_cols(const Exl3Lane& c, const float* x, size_t ldx, const Lane
             const int sl = en.slot0 + i;
             float y[2][128], a[128], hb[128];
             for (int r = 0; r < 2; ++r) {
-                for (int cc = 0; cc < 128; ++cc) a[cc] = 0.0f;
-                for (int q = 0; q < GQ; ++q) {
-                    const float* aq = acc(X, sl, r, q) + b * 128;
-                    for (int cc = 0; cc < 128; ++cc) a[cc] += aq[cc];
-                }
+                kc::exl3_cpu_reduce_sum(acc(X, sl, r, 0) + b * 128, (size_t) FFh, GQ, a);
                 double xs = 0.0;
                 for (int k = 0; k < EB; ++k) xs += xsb(X, sl, r)[k];
                 kc::exl3_cpu_band_out(r == 0 ? pg : pu, a, (float) xs, b * 128, y[r]);
@@ -175,11 +171,7 @@ void exl3_experts_cols(const Exl3Lane& c, const float* x, size_t ldx, const Lane
         for (int i = 0; i < en.n; ++i) {
             const int sl = en.slot0 + i;
             float a[128];
-            for (int cc = 0; cc < 128; ++cc) a[cc] = 0.0f;
-            for (int q = 0; q < DQ; ++q) {
-                const float* aq = accd(X, sl, q) + b * 128;
-                for (int cc = 0; cc < 128; ++cc) a[cc] += aq[cc];
-            }
+            kc::exl3_cpu_reduce_sum(accd(X, sl, 0) + b * 128, (size_t) Eh, DQ, a);
             double xs = 0.0;
             for (int k = 0; k < FB; ++k) xs += xsd(sl)[k];
             kc::exl3_cpu_band_out(pd, a, (float) xs, b * 128, c.yd + (size_t) sl * E + (size_t) X * Eh + b * 128);
@@ -291,11 +283,7 @@ void exl3_experts(const Exl3Lane& c, const float* x, size_t ldx, const LaneEnt* 
             const int sl = en.slot0 + i;
             float y[2][128], a[128], hb[128];
             for (int r = 0; r < 2; ++r) {
-                for (int cc = 0; cc < 128; ++cc) a[cc] = 0.0f;
-                for (int q = 0; q < GQ; ++q) {
-                    const float* aq = acc(X, sl, r, q) + b * 128;
-                    for (int cc = 0; cc < 128; ++cc) a[cc] += aq[cc];
-                }
+                kc::exl3_cpu_reduce_sum(acc(X, sl, r, 0) + b * 128, (size_t) FFh, GQ, a);
                 double xs = 0.0;
                 for (int k = 0; k < EB; ++k) xs += xsb(X, sl, r)[k];
                 kc::exl3_cpu_band_out(r == 0 ? pg : pu, a, (float) xs, b * 128, y[r]);
@@ -334,11 +322,7 @@ void exl3_experts(const Exl3Lane& c, const float* x, size_t ldx, const LaneEnt* 
         for (int i = 0; i < en.n; ++i) {
             const int sl = en.slot0 + i;
             float a[128];
-            for (int cc = 0; cc < 128; ++cc) a[cc] = 0.0f;
-            for (int q = 0; q < DQ; ++q) {
-                const float* aq = accd(X, sl, q) + b * 128;
-                for (int cc = 0; cc < 128; ++cc) a[cc] += aq[cc];
-            }
+            kc::exl3_cpu_reduce_sum(accd(X, sl, 0) + b * 128, (size_t) Eh, DQ, a);
             double xs = 0.0;
             for (int k = 0; k < FB; ++k) xs += xsd(sl)[k];
             kc::exl3_cpu_band_out(pd, a, (float) xs, b * 128, c.yd + (size_t) sl * E + (size_t) X * Eh + b * 128);

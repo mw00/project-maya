@@ -32,8 +32,6 @@ inline bool on() { return file() != nullptr; }
 inline void put(const float* y, int T, int dim, cudaStream_t s) {
     std::FILE* f = file();
     if (f == nullptr || y == nullptr || T <= 0 || dim <= 0) return;
-    static std::mutex mu;
-    std::lock_guard<std::mutex> lock(mu);
     std::vector<float> row((size_t) dim);
     if (cudaStreamSynchronize(s) != cudaSuccess ||
         cudaMemcpy(row.data(), y + (size_t) (T - 1) * (size_t) dim, (size_t) dim * sizeof(float),
@@ -42,6 +40,8 @@ inline void put(const float* y, int T, int dim, cudaStream_t s) {
         return;
     }
     const int32_t h[2] = {(int32_t) T, (int32_t) dim};
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lock(mu);
     std::fwrite(h, sizeof(int32_t), 2, f);
     std::fwrite(row.data(), sizeof(float), (size_t) dim, f);
     std::fflush(f);

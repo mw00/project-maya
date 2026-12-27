@@ -18,6 +18,7 @@ BADGES = [
     ("inkling", "Inkling 2 Mini Maya downloads", ("peasantsmith/Inkling-2-Mini-Maya-GGUF",)),
     ("inkling-small", "Inkling 2 Small downloads", ("peasantsmith/Inkling-2-Small-GGUF",)),
     ("ling", "Ling-3.2-air Maya downloads", ("peasantsmith/Ling-3.2-air-Maya-GGUF",)),
+    ("nemochonk", "Mistral 5 Nano Maya downloads", ("peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF",)),
     ("qwen4", "Qwen4-35B-A3B Maya downloads", (
         "peasantsmith/Qwen4-35B-A3B-FITQ",
         "peasantsmith/Qwen4-35B-A3B-Maya-GGUF",

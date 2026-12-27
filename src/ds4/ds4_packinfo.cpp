@@ -5,6 +5,7 @@
 // looked at (there, and as long as its last tensor's end): such a pack is called a dead pack.  The checks follow the
 // loader's (ds4_model.cu: Pack::load, Geometry::from, expert_layout, mat, the embedding and Engram tables).
 #include "ds4_packinfo.hpp"
+#include "ds4_fitq_pack.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -37,6 +38,7 @@ struct Desc {
     std::unordered_map<std::string, std::string> kv;
     std::vector<std::string> files;
     std::unordered_map<std::string, Tensor> t;
+    fitq::FitqPackIndex fitq;
 
     bool has(const char* k) const { return kv.count(k) != 0; }
     std::string str(const char* k, const std::string& def = "") const {
@@ -156,12 +158,16 @@ struct Ctx {
     }
     Role role(const std::string& pre) const {
         Role r;
-        if (const Tensor* w = d.get(pre + ".weight")) {
+        if (const fitq::PackEntry* fe = d.fitq.get(pre)) {
+            r.found = r.ok = true;
+            r.type = std::string("FITQ ") + fitq::code_name(fe->code);
+            r.bytes = fe->bytes_streams + fe->bytes_s_row + fe->bytes_out_signs + fe->bytes_in_signs;
+        } else if (const Tensor* w = d.get(pre + ".weight")) {
             r.found = true;
             r.type = w->dtype;
             r.bytes = w->bytes;
             const int id = id_of(w->dtype);
-            r.ok = id >= 0 && kt.expert != nullptr && kt.expert(id);
+            r.ok = (id >= 0 && kt.expert != nullptr && kt.expert(id)) || (d.str("format") == "fitq" && w->dtype == "F32");
         } else if (const Tensor* tr = d.get(pre + ".trellis")) {
             r.found = r.exl3 = true;
             r.ok = exl3_ok(pre, *tr, r.type);
@@ -213,7 +219,8 @@ Layer layer_map(const Ctx& c, const std::string& label, const std::string& prefi
 int count_experts(const Desc& d, const std::string& prefix) {
     int n = 0;
     while (d.get(prefix + std::to_string(n) + ".w1.weight") != nullptr ||
-           d.get(prefix + std::to_string(n) + ".w1.trellis") != nullptr)
+           d.get(prefix + std::to_string(n) + ".w1.trellis") != nullptr ||
+           d.fitq.get(prefix + std::to_string(n) + ".w1") != nullptr)
         ++n;
     return n;
 }
@@ -232,6 +239,14 @@ double gb(double b) { return b / 1e9; }
 int pack_info(const std::string& dir, const std::string& profile_path, const KernelTypes& kt, std::FILE* out) {
     Desc d;
     if (!read_desc(dir, d, out)) return 1;
+    const bool fitq_fmt = d.str("format") == "fitq";
+    if (fitq_fmt) {
+        std::string ferr;
+        if (!d.fitq.load(dir + "/fitq.txt", ferr)) {
+            std::fprintf(out, "pack-info: %s\n", ferr.c_str());
+            return 1;
+        }
+    }
     Ctx c{d, kt, {}};
     for (int ty = 0; ty < 64 && kt.name != nullptr; ++ty) {
         const char* n = kt.name(ty);
@@ -352,23 +367,28 @@ int pack_info(const std::string& dir, const std::string& profile_path, const Ker
             b_engram += (double) x.bytes;
             if (ends_with(name, ".weight")) eg_types.insert(x.dtype);
             if (ends_with(name, ".weight") && x.dtype != "Q6_K" && x.dtype != "Q5_K" && x.dtype != "IQ4_NL" &&
-                x.dtype != "MXFP8" && x.dtype != "F8_E4M3")
-                bad("an Engram table in " + x.dtype + " (the reader takes Q6_K, Q5_K, IQ4_NL, MXFP8 or FP8)");
+                x.dtype != "MXFP8" && x.dtype != "F8_E4M3" && x.dtype != "FITQ_INT8ROW" &&
+                x.dtype != "FITQ_PACKEDROW_T4")
+                bad("an Engram table in " + x.dtype + " (the reader takes Q6_K, Q5_K, IQ4_NL, FITQ_INT8ROW, FITQ_PACKEDROW_T4, MXFP8 or FP8)");
             continue;
         }
-        if (name == "embed.weight") {   // the token embedding: pinned RAM, decoded to BF16 rows at the load
+        if (name == "embed.weight" || name == "embed.weight.scale") {   // the token embedding: pinned RAM, decoded to BF16 rows at the load
             b_embed += (double) x.bytes;
-            embed_ram = (uint64_t) std::max(0LL, vocab) * (uint64_t) std::max(0LL, dim) * 2;
-            if (x.dtype != "BF16" && x.dtype != "F16" && x.dtype != "Q8_0" && x.dtype != "Q4_K" && x.dtype != "Q5_K" && x.dtype != "Q6_K")
-                bad("the token embedding in " + x.dtype + " (BF16, exact F16, Q8_0, Q4_K, Q5_K or Q6_K)");
-            if (x.shape.size() == 2 && (x.shape[0] != vocab || x.shape[1] != dim))
-                cannot.push_back("embed.weight is [" + std::to_string(x.shape[0]) + "][" + std::to_string(x.shape[1]) +
-                                 "], ds4.txt says [" + std::to_string(vocab) + "][" + std::to_string(dim) + "]");
+            if (name == "embed.weight") {
+                embed_ram = (uint64_t) std::max(0LL, vocab) * (uint64_t) std::max(0LL, dim) * 2;
+                if (x.dtype != "BF16" && x.dtype != "F16" && x.dtype != "Q8_0" && x.dtype != "Q4_K" && x.dtype != "Q5_K" &&
+                    x.dtype != "Q6_K" && x.dtype != "FITQ_INT8ROW")
+                    bad("the token embedding in " + x.dtype + " (BF16, exact F16, Q8_0, Q4_K, Q5_K, Q6_K or FITQ_INT8ROW)");
+                if (x.shape.size() == 2 && (x.shape[0] != vocab || x.shape[1] != dim))
+                    cannot.push_back("embed.weight is [" + std::to_string(x.shape[0]) + "][" + std::to_string(x.shape[1]) +
+                                     "], ds4.txt says [" + std::to_string(vocab) + "][" + std::to_string(dim) + "]");
+            }
             continue;
         }
         if (starts_with(name, "vision.") || starts_with(name, "aligner.") || starts_with(name, "image_")) {
             b_vision += (double) x.bytes;   // (the tower borrows its room while a picture is read)
-            if (x.dtype != "BF16" && x.dtype != "F16" && x.dtype != "F32") bad("the vision tower in " + x.dtype);
+            if (x.dtype != "BF16" && x.dtype != "F16" && x.dtype != "F32" && x.dtype != "FITQ_INT8ROW")
+                bad("the vision tower in " + x.dtype);
             continue;
         }
         if (!ends_with(name, ".trellis") && !ends_with(name, ".suh") && !ends_with(name, ".svh") &&
@@ -389,6 +409,13 @@ int pack_info(const std::string& dir, const std::string& profile_path, const Ker
         if (x.dtype == "BF16" || x.dtype == "F16" || x.dtype == "F32" || x.dtype == "I32") continue;   // (vectors, norms)
         const int id = c.id_of(x.dtype);
         if (id < 0 || kt.dense == nullptr || !kt.dense(id)) bad("a dense tensor in " + x.dtype);
+    }
+    for (const auto& [name, fe] : d.fitq.entries) {
+        if (name.find(".ffn.experts.") != std::string::npos) continue;
+        const uint64_t nb = fe.bytes_streams + fe.bytes_s_row + fe.bytes_out_signs + fe.bytes_in_signs;
+        double& part = starts_with(name, "mtp.") ? b_mtp : (name == "head" || starts_with(name, "head.")) ? b_head : b_dense;
+        part += (double) nb;
+        dense_types.insert(std::string("FITQ-") + fitq::code_name(fe.code));
     }
 
     // ---- the expert profile: [layer][expert] uint32 counts, the trunk's layers first (then the drafter's)
@@ -479,7 +506,8 @@ int pack_info(const std::string& dir, const std::string& profile_path, const Ker
 
     // ---- the report
     std::fprintf(out, "pack-info %s\n", dir.c_str());
-    std::fprintf(out, "  %s, model_dir %s\n", gguf ? "GGUF" : "EXL3", md.empty() ? "(none)" : md.c_str());
+    std::fprintf(out, "  %s, model_dir %s\n", fitq_fmt ? "FITQ 1.0" : (gguf ? "GGUF" : "EXL3"),
+                 md.empty() ? "(none)" : md.c_str());
     std::fprintf(out, "  %lld layers x %lld routed experts, %lld a token; dim %lld, ff %lld, vocab %lld; %s\n", nl, ne, k,
                  dim, ff, vocab,
                  n_mtp > 0 ? ("the DSpark drafter: " + std::to_string(n_mtp) + " blocks").c_str()

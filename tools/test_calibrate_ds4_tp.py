@@ -21,6 +21,82 @@ C4.usable_cpus = lambda: 88   # (a host with more CPUs than the 44 threads below
 NINE = [24.0] + [16.0] * 8               # a 24 GB GPU and eight 16 GB ones, in the engine's order
 
 
+class LayoutTests(unittest.TestCase):
+    def test_layout_caches_are_copied_not_shared(self):
+        with tempfile.TemporaryDirectory() as td:
+            pack = Path(td)
+            for key, filename in (("MAYA_DS4_LATE_FILE", "vram-late.txt"), ("DS4_LANE_CAL", "lane-times.txt"),
+                                  ("MAYA_DS4_LT_STORE", "lt-picks.txt")):
+                (pack / filename).write_text("old")
+                with tempfile.TemporaryDirectory() as dst:
+                    env = C4.layout_env({}, ["--pack", str(pack)], Path(dst))
+                    self.assertEqual(Path(env[key]).read_text(), "old")
+                    Path(env[key]).write_text("new")
+                    self.assertEqual((pack / filename).read_text(), "old")
+            off = {"DS4_LANE_CAL": "none", "MAYA_DS4_LT_STORE": "", "MAYA_DS4_LATE_FILE": "none"}
+            env = C4.layout_env(off, [], pack)
+            self.assertTrue(off.items() <= env.items())
+
+    def test_layout_timings(self):
+        lines = [
+            "ds4 layout link 1: 6.200 GB/s H2D, 12345 bytes each way in 36.00 us",
+            "GPU per window (DS4_PROF): 55.50 ms (5.23 rows: 10.62 ms a row) - between layers 0.38, "
+            "attention 22.10, routing + shared expert 7.15, experts gate/up 0.10, "
+            "waiting for the CPU lane 0.01, down + post 25.87; 31 windows, 5.23 rows a window"]
+        diag = C4.layout_timings(lines)
+        self.assertEqual(diag["experts_wait_post_ms"], 25.98)
+        self.assertEqual(diag["attention_ms"], 22.1)
+        self.assertEqual(diag["routing_shared_ms"], 7.15)
+        self.assertEqual(diag["links"], [dict(visible=1, h2d_gbs=6.2, row_bytes=12345, row_rtt_us=36.0)])
+        self.assertEqual(C4.layout_timings([]), {})
+
+    def test_no_pair_no_benchmark(self):
+        for apu, cards in [(None, [0, 1]), (2, [])]:
+            self.assertEqual(C4.layout_search(apu, cards, self.fail), (None, []))
+
+    def test_measured_helper_uses_visible_order_and_measured_split(self):
+        def measure(ids, env):
+            if "DS4_HELPER_RATES" in env:
+                self.assertEqual(ids, [7, 3, 5])
+                self.assertEqual(env["DS4_HELPER_RATES"], "80.0,60.0")
+                return (90, 550, 840)
+            if "DS4_HELPER" in env:
+                self.assertEqual(ids[-1], 5)
+                self.assertEqual(int(env["DS4_HELPER"]), len(ids) - 1)
+                self.assertEqual(env["DS4_HELPER_GB"], "auto")
+                return (80 if ids[0] == 7 else 60, 500, 810)
+            return (40, 300, 550)
+        winner, rows = C4.layout_search(5, [3, 7], measure, say=lambda _: None)
+        self.assertEqual(winner["gpu"], [7, 3, 5])
+        self.assertEqual(rows[-1], winner)
+        self.assertEqual(rows[-2], rows[0])
+        self.assertTrue(any(x["kind"] == "split" for x in rows))
+
+    def test_unconfirmed_slow_link_missing_rates_and_oom_keep_baseline(self):
+        for second in [(0, 500, 800), (45, 298, 800), (39, 500, 800), (41, 310, 555), (52, 390)]:
+            h = iter([(70, 430, 560), second])
+
+            def measure(ids, env):
+                if "DS4_HELPER" in env:
+                    return next(h)
+                if len(ids) == 2:
+                    raise RuntimeError("out of room")
+                return (40, 300, 550)
+            best, _ = C4.layout_search(2, [0], measure, say=lambda _: None)
+            self.assertEqual(best["gpu"], [2])
+            self.assertEqual(best["env"], {})
+
+    def test_split_or_discrete_can_win(self):
+        for chosen in ([1], [1, 4]):
+            def measure(ids, env):
+                if not env and ids == chosen:
+                    return (50, 340, 570)
+                return (40, 300, 550)
+            best, _ = C4.layout_search(4, [1], measure, say=lambda _: None)
+            self.assertEqual(best["gpu"], chosen)
+            self.assertEqual(best["env"], {})
+
+
 class FakeEngine:
     """Started with cfg["args"]: decode tok/s = speed(tp, threads), a long prompt's read tok/s = read(tp)."""
 

@@ -5,6 +5,7 @@ the fake MCP server in serve/mcp_fake_server.py (no GPU, no pack, no MCP SDK).
 """
 from __future__ import annotations
 
+import http.server
 import json
 import os
 import sys
@@ -19,7 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import mcp_fake_server as fake  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.mcp import McpCancelled, McpHub, hub_from_config  # noqa: E402
+from serve.mcp import HttpTransport, McpCancelled, McpError, McpHub, hub_from_config  # noqa: E402
 from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -201,6 +202,64 @@ class HttpClient(unittest.TestCase):
         self.assertIn("could not reach", self.hub.servers["down"].error)
 
 
+class HttpClientFaults(unittest.TestCase):
+    """A server whose HTTP answer goes wrong below urllib (http.client's HTTPExceptions are not OSError): the call
+    must end as a McpError.  Before, the fault escaped _post's except lists, the slot got neither msg nor error and
+    _wait's `"error" in msg` raised TypeError on the None."""
+
+    @staticmethod
+    def _serve(handler):
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        return httpd, f"http://127.0.0.1:{httpd.server_address[1]}/mcp"
+
+    def test_incomplete_read_is_an_mcp_error(self):
+        # Content-Length overstates the body (the server goes away mid-answer) -> http.client.IncompleteRead
+        class Lie(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "200")
+                self.end_headers()
+                self.wfile.write(b'{"jsonrpc":"2.0","id":1,')
+                self.close_connection = True
+
+        httpd, url = self._serve(Lie)
+        try:
+            with self.assertRaises(McpError) as cm:
+                HttpTransport("lie", {"url": url}).request("tools/list", {}, 2)
+            self.assertIn("could not reach", str(cm.exception))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_bad_status_line_is_an_mcp_error(self):
+        # an answer that is no HTTP status line -> http.client.BadStatusLine, on a request and a notification alike
+        class Garbage(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                self.wfile.write(b"NOT HTTP AT ALL\r\n\r\n")
+                self.close_connection = True
+
+        httpd, url = self._serve(Garbage)
+        try:
+            t = HttpTransport("garbage", {"url": url})
+            with self.assertRaises(McpError):
+                t.request("tools/list", {}, 2)
+            with self.assertRaises(McpError):
+                t.notify("notifications/initialized")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
 class Config(unittest.TestCase):
     def test_both_spellings_and_the_file(self):
         with tempfile.TemporaryDirectory() as d:
@@ -352,11 +411,34 @@ class ToolLoop(unittest.TestCase):
         self.start(call_script("fake__echo", text="again"))          # the model never stops calling
         code, text = self.post({"strata_mcp": True})
         mcp = [c["strata_mcp"] for c in self.chunks(text) if "strata_mcp" in c]
-        self.assertEqual(len(self.engine.prompts), 3)                # 2 rounds of tools, then the limit
+        # 2 rounds of tools; the third call is closed with the limit note and the model gets one last answer, whose
+        # call is not run either
+        self.assertEqual(len(self.engine.prompts), 4)
+        self.assertEqual(sum(m["event"] == "call" for m in mcp), 2)
+        self.assertEqual([m for m in mcp if m["event"] == "limit"], [{"event": "limit", "max_rounds": 2}])
+        self.assertEqual(sum(bool(m.get("skipped")) for m in mcp), 2)
+        self.assertTrue(mcp[-1].get("skipped"))
+        self.assertIn("Not run: this answer has used its 2 rounds of tool calls.", self.engine.prompt_text(3))
+        self.assertEqual(self.chunks(text)[-1]["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(Path(self.log.name).read_text().count('"call"'), 2)   # the server ran 2 calls only
+
+    def test_max_rounds_ends_in_an_answer(self):
+        """The model still asks for a tool at the limit: it is told so and answers from what it has."""
+        again = call_script("fake__echo", text="again")
+        self.start(again, again, again, "</think>\n\nFrom what I found: again.")
+        code, text = self.post({"strata_mcp": True})
+        self.assertEqual(code, 200, text)
+        cs = self.chunks(text)
+        mcp = [c["strata_mcp"] for c in cs if "strata_mcp" in c]
+        self.assertEqual(len(self.engine.prompts), 4)
         self.assertEqual(sum(m["event"] == "call" for m in mcp), 2)
         self.assertIn({"event": "limit", "max_rounds": 2}, mcp)
-        self.assertTrue(mcp[-1].get("skipped"))
-        self.assertEqual(self.chunks(text)[-1]["choices"][0]["finish_reason"], "stop")
+        last = self.engine.prompt_text(3)
+        self.assertIn("<tool_response>\nNot run: this answer has used its 2 rounds of tool calls. Answer the user "
+                      "now", last)
+        content = "".join((c["choices"][0]["delta"].get("content") or "") for c in cs)
+        self.assertTrue(content.endswith("From what I found: again."), content)
+        self.assertEqual(cs[-1]["choices"][0]["finish_reason"], "stop")
 
     def test_stop_during_a_tool(self):
         """Closing the connection while a slow tool runs stops the tool (notifications/cancelled) and the loop."""
@@ -428,6 +510,118 @@ class NoServers(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+class MalformedServerResponses(unittest.TestCase):
+    """A misbehaving MCP server (bad JSON-RPC result shapes, bad ids, a closed pipe): the client fails that server or
+    call cleanly instead of raising AttributeError/TypeError or killing a reader thread."""
+
+    def test_result_text_malformed_shapes(self):
+        from serve import mcp
+        self.assertEqual(mcp.result_text("oops"), "oops")
+        self.assertEqual(mcp.result_text({"content": [{"type": "text", "text": "ok"}]}), "ok")
+        for res in ({"content": "not-a-list"},
+                    {"content": [{"type": "resource", "resource": [1]}]},
+                    {"content": [{"type": "image", "data": 123}]},
+                    {"content": [{"type": "unknown", "x": object()}]}):
+            with self.subTest(res=res):
+                self.assertIsInstance(mcp.result_text(res), str)
+
+    def test_mcp_call_non_object_result_is_error_text(self):
+        from serve import mcp
+        hub = mcp.McpHub({"fake": stdio()}, {"timeout_s": 1})
+        server = hub.servers["fake"]
+        server.status, server.tools = "ready", [{"name": "echo", "description": "d", "inputSchema": {}}]
+        server.call = lambda *a, **k: "oops"                 # a malformed transport result
+        hub.routes()
+        r = hub.call("fake__echo", {})
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["text"].startswith("error:"))
+
+    def test_malformed_initialize_or_tools_list_fails_cleanly(self):
+        from serve import mcp
+        from unittest import mock
+
+        class Fake:
+            def __init__(self, replies):
+                self.replies, self.protocol, self.closed = iter(replies), None, False
+
+            def start(self):
+                pass
+
+            def request(self, method, params, timeout, cancel=None):
+                return next(self.replies)
+
+            def notify(self, *a, **k):
+                pass
+
+            def close(self):
+                self.closed = True
+
+            def alive(self):
+                return True
+
+        good = {"protocolVersion": mcp.PROTOCOL, "serverInfo": {"name": "x"}}
+        for name, replies, want in (
+                ("init string", ["oops"], False),
+                ("init list", [[]], False),
+                ("tools string", [good, "oops"], False),
+                ("tools field", [good, {"tools": 5}], False),
+                ("cursor list", [good, {"tools": [], "nextCursor": []}], False),
+                ("serverInfo list", [{"protocolVersion": mcp.PROTOCOL, "serverInfo": []}, {"tools": []}], True)):
+            with self.subTest(name=name):
+                fake = Fake(replies)
+                with mock.patch.object(mcp, "HttpTransport", lambda *a, **k: fake):
+                    s = mcp.McpServer("bad", {"url": "http://example.invalid/mcp"}, {**mcp.DEFAULTS})
+                    self.assertEqual(s.start(), want)
+                    if want:
+                        self.assertEqual((s.status, s.info.get("name")), ("ready", None))
+                    else:
+                        self.assertEqual(s.status, "failed")
+                        self.assertTrue(s.error)
+
+    def test_stdio_malformed_id_does_not_kill_reader(self):
+        import io
+        from serve import mcp
+
+        class Proc:
+            def __init__(self):
+                self.stdout = io.BytesIO(b'{"jsonrpc":"2.0","id":[],"result":{}}\n'
+                                         b'{"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n')
+                self.stderr = io.BytesIO(b"")
+
+            def poll(self):
+                return None
+
+        t = mcp.StdioTransport("bad", {"command": "x"})
+        t.proc = Proc()
+        slot = mcp._Slot()
+        t.pending[1] = slot
+        t._read()
+        self.assertEqual(slot.msg, {"jsonrpc": "2.0", "id": 1, "result": {"ok": True}})
+        self.assertTrue(slot.done.is_set())
+
+    def test_stdio_send_failure_clears_pending(self):
+        from serve import mcp
+
+        class Stdin:
+            def write(self, data):
+                raise OSError("closed")
+
+            def flush(self):
+                pass
+
+        class Proc:
+            stdin = Stdin()
+
+            def poll(self):
+                return None
+
+        t = mcp.StdioTransport("dead", {"command": "x"})
+        t.proc = Proc()
+        with self.assertRaises(mcp.McpError):
+            t.request("tools/list", {}, 0.5)
+        self.assertEqual(t.pending, {})
 
 
 if __name__ == "__main__":

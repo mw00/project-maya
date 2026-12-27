@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#include "hy4_kv_quant.hpp"   // KvFmt / kv_row_bytes: the plan's cache-row format codes
+
 namespace hy4 {
 
 /// A MoE layer's routed experts in VRAM (the INFO line's vram_slots, the Monitor's "Where the experts live"): those a GPU
@@ -29,9 +31,10 @@ inline int experts_held(int n_expert, const std::vector<const std::vector<int>*>
 
 struct KvPick {
     bool fits = false;       // the model's own parts fit in VRAM this way (false: nothing fits - the plan's error)
-    bool q8 = false;         // the latent cache in 8-bit rows
+    bool q8 = false;         // the latent cache in 8-bit rows (a legacy mirror of `fmt` for existing callers)
     bool vision = false;     // a picture's room kept on the main GPU
     long long patches = 0;   // ... for a picture of this many patches at most (the tower's largest, or fewer)
+    kv_quant::KvFmt fmt = kv_quant::KvFmt::F16;   // the cache row format this pick came to
 };
 
 /// The VRAM a start gives up on the main GPU for a picture whose encode takes `room` bytes: none where the head
@@ -41,41 +44,61 @@ struct KvPick {
 /// picture's room lent, its steps with a picture are its steps without one.
 inline double vision_keep(double room, double lend) { return room <= lend ? 0.0 : room - lend; }
 
-/// What is tried, in order, and the first that fits taken - `fits(q8, room)`: the model's own parts fit in VRAM with
-/// the cache in 8-bit rows (or F16) and `room` bytes kept free on the main GPU for a picture (0: none).  Pictures go
-/// before the rows' precision, a picture of the tower's largest size before a smaller one:
+/// What is tried, in order, and the first that fits taken - `fits(fmt, room)`: the model's own parts fit in VRAM with
+/// the cache's rows in `fmt` and `room` bytes kept free on the main GPU for a picture (0: none).  Pictures go before
+/// the rows' precision, a picture of the tower's largest size before a smaller one:
 ///   1. as asked: F16 rows (8-bit with --kv q8) and the room of the largest picture (`n_max` patches: `room(n_max)`);
-///   2. 8-bit rows (--kv auto only: `may_q8`) and that room;
+///   2. a smaller row format (--kv auto only) and that room: Q8 (NVFP4/RQ4 only if kAuto4BitEnabled is ever enabled);
 ///   3. F16 rows and the room of a smaller picture - the most patches that fit, `n_min` at least (the pictures are
 ///      then made smaller before they are read);
-///   4. 8-bit rows (`may_q8`) and the room of a smaller picture;
+///   4. each smaller row format and the room of a smaller picture;
 ///   5. F16 rows and no room: text only - only where pictures were not asked for by name (`vision_auto`);
-///   6. 8-bit rows and no room (`may_q8` and `vision_auto`).
-/// `q8`: --kv q8 (forced: the F16 steps are then its own, the 8-bit ones fall away).  `vision` false: 5 and 6 alone.
+///   6. each smaller row format and no room.
+/// `fmt0`: the asked row format (--kv q8 forces Q8: the F16 steps are then its own, the smaller ones fall away).
+/// `vision` false: 5 and 6 alone.
 /// Nothing fits: {false, q8, vision && !vision_auto}.
+///
+/// The 4-bit formats are runnable but STRICTLY OPT-IN: auto keeps the Legacy F16 -> Q8 sequence
+/// (byte-for-byte as before).  4-bit is selected only by an explicit --kv nvfp4|rq4.  Note:
+/// letting auto silently downgrade to a lossy format when VRAM is tight broke the "opt-in default
+/// off" contract and activated unverified combinations (e.g. TC-attention + 4-bit).  Flip this only
+/// with an explicit product decision plus the corresponding acceptance tests.
+inline constexpr bool kAuto4BitEnabled = false;   // opt-in: 4-bit only via explicit --kv nvfp4|rq4
+
 template <class Fits, class Room>
-KvPick kv_pick(Fits&& fits, bool q8, bool may_q8, bool vision, bool vision_auto, long long n_max, long long n_min,
-               Room&& room) {
-    const bool try_q8 = !q8 && may_q8;
+KvPick kv_pick(Fits&& fits, kv_quant::KvFmt fmt0, bool may_q8, bool vision, bool vision_auto, long long n_max,
+               long long n_min, Room&& room) {
+    using kv_quant::KvFmt;
+    const bool q8 = fmt0 == KvFmt::Q8;   // the forced-8-bit case; F16/Q8 are the legacy runnable formats
+    const KvFmt base = fmt0;
+    KvFmt small[3] = {KvFmt::Q8, KvFmt::NVFP4, KvFmt::RQ4};
+    int n_small = 0;
+    if (!q8 && may_q8 && fmt0 == KvFmt::F16) small[n_small++] = KvFmt::Q8;
+    if (kAuto4BitEnabled && !q8) { small[n_small++] = KvFmt::NVFP4; small[n_small++] = KvFmt::RQ4; }
+    const int n_step = n_small + 1;   // step 0: as asked; 1..n_small: smaller rows in that order
+    auto fmt_at = [&](int s) { return s == 0 ? base : small[s - 1]; };
+    auto pick = [&](bool fit, KvFmt f, bool vis, long long patches) {
+        return KvPick{fit, f == KvFmt::Q8, vis, patches, f};
+    };
     if (vision) {
-        if (fits(q8, room(n_max))) return {true, q8, true, n_max};
-        if (try_q8 && fits(true, room(n_max))) return {true, true, true, n_max};
-        for (int step = 0; step < (try_q8 ? 2 : 1) && n_min > 0 && n_min < n_max; ++step) {
-            const bool r = step ? true : q8;
-            if (!fits(r, room(n_min))) continue;
+        for (int s = 0; s < n_step; ++s)
+            if (fits(fmt_at(s), room(n_max))) return pick(true, fmt_at(s), true, n_max);
+        for (int s = 0; s < n_step && n_min > 0 && n_min < n_max; ++s) {
+            const KvFmt f = fmt_at(s);
+            if (!fits(f, room(n_min))) continue;
             long long lo = n_min, hi = n_max;          // (lo fits, hi does not)
             while (hi - lo > 64) {
                 const long long mid = lo + (hi - lo) / 2;
-                if (fits(r, room(mid))) lo = mid;
+                if (fits(f, room(mid))) lo = mid;
                 else hi = mid;
             }
-            return {true, r, true, lo};
+            return pick(true, f, true, lo);
         }
-        if (!vision_auto) return {false, q8, true, n_max};
+        if (!vision_auto) return pick(false, base, true, n_max);
     }
-    if (fits(q8, 0.0)) return {true, q8, false, 0};
-    if (try_q8 && fits(true, 0.0)) return {true, true, false, 0};
-    return {false, q8, false, 0};
+    for (int s = 0; s < n_step; ++s)
+        if (fits(fmt_at(s), 0.0)) return pick(true, fmt_at(s), false, 0);
+    return pick(false, base, false, 0);
 }
 
 /// What a start's plan comes to with one prompt chunk: whether it fits at all, the GPUs in tensor parallel (0: the
@@ -90,6 +113,7 @@ struct ChunkTry {
     bool head = false;       // tensor parallel: the output head's rows over the members too (dense_pick's alone)
     bool lane = false;       // tensor parallel: a part of the routed experts on the CPU lane (the group holds the rest)
     long long res = 0;       // the routed experts the plan keeps in VRAM, over the layers (dense_pick's alone)
+    kv_quant::KvFmt fmt = kv_quant::KvFmt::F16;   // q8's format-bearing counterpart for chunk comparisons
 };
 
 /// The prompt chunk of a start that names none (--chunk auto): the largest of `cands` (largest first) whose plan
@@ -104,8 +128,8 @@ int chunk_pick(PlanAt&& plan_at, const Cands& cands, int base) {
     for (int c : cands) {
         if (c <= base) continue;
         const ChunkTry t = plan_at(c);
-        if (t.ok && t.tp == ref.tp && t.q8 == ref.q8 && t.vision == ref.vision && t.pixels >= ref.pixels &&
-            (t.lane == ref.lane || ref.lane))
+        if (t.ok && t.tp == ref.tp && t.q8 == ref.q8 && t.fmt == ref.fmt && t.vision == ref.vision &&
+            t.pixels >= ref.pixels && (t.lane == ref.lane || ref.lane))
             return c;
     }
     return base;
@@ -191,7 +215,7 @@ int dense_pick(PlanAt&& plan_at, const Cands& cands, int base) {
     for (int d : cands) {
         if (d <= base) continue;
         const ChunkTry t = plan_at(d);
-        if (t.ok && t.tp == ref.tp && t.q8 == ref.q8 && t.vision == ref.vision && t.pixels >= ref.pixels &&
+        if (t.ok && t.tp == ref.tp && t.q8 == ref.q8 && t.fmt == ref.fmt && t.vision == ref.vision && t.pixels >= ref.pixels &&
             t.own == ref.own && t.head == ref.head && t.res >= ref.res)
             return d;
     }

@@ -268,6 +268,27 @@ void run_case(int tg, int td, int n_exp, int T, std::mt19937& rng, int F = 1536,
             a.hd = dhd;
             CHECK(iq::down(a, groups, T, s));
             hy4::k::moe_sum(dpart, T, nu, E, dw_, dout, s);
+            // (PR #1280: windows of > 8 tokens split experts with > 8 entries into groups of at most 8 - must be bit-identical)
+            if (T > 8) {
+                std::vector<float> uncap((size_t) T * E), cap8((size_t) T * E);
+                CU(cudaMemcpy(uncap.data(), dout, sizeof(float) * T * E, cudaMemcpyDeviceToHost));
+                const bool capped = hy4::k::group_experts(dids, T, nu, n_exp, dw, blob, gp, gs, ge, ng, s,
+                                                          nullptr, nullptr, nullptr, nullptr, 8);
+                CHECK(capped);
+                const int cgroups = std::min(nu * T, n_exp + nu * T / 9);
+                CHECK(iq::gate_up(a, cgroups, 8, s));
+                hy4::k::q8_rows(dh, F, 16 * T, F, dhq, dhd, s);
+                a.hq = dhq;
+                a.hd = dhd;
+                CHECK(iq::down(a, cgroups, 8, s));
+                hy4::k::moe_sum(dpart, T, nu, E, dw_, dout, s);
+                CU(cudaMemcpy(cap8.data(), dout, sizeof(float) * T * E, cudaMemcpyDeviceToHost));
+                int cdiff = 0;
+                for (size_t i = 0; i < uncap.size(); ++i) cdiff += std::memcmp(&uncap[i], &cap8[i], 4) != 0;
+                std::printf("  group_experts cap=8 vs uncapped, types %s/%s, %d tokens: %d of %zu values differ\n",
+                            iq::name(tg), iq::name(td), T, cdiff, uncap.size());
+                CHECK(cdiff == 0);
+            }
             cudaFree(gp);
             cudaFree(gs);
             cudaFree(ge);

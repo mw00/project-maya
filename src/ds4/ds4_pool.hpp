@@ -98,22 +98,22 @@ private:
     void work(uint64_t g) {
         int local_done = 0;
         const int n = total_.load(std::memory_order_acquire);
+        const std::function<void(int)>* fn = nullptr;
         const int nthr = (int) th_.size() + 1;
         // One job a ticket, as before #1717: contiguous blocks of n / (2 x threads) jobs measured 13.6% slower decode
         // on 3 V100s with DeepSeek-V4.1-Flash-1214 Maya-XS (CPU lane: ~4,200 experts a token, 20 threads; 49.8 vs
         // 57.7 tok/s, back to 56.9 with this; Jupiter, 15 Dec 2026) - uneven expert costs leave threads idle at the
         // end of a block.  (nthr is kept for a measured return to blocks.)
         (void) nthr;
-        const int chunk = 1;
         for (;;) {
             uint64_t t = ticket_.load(std::memory_order_acquire);
             if ((t >> 32) != g) break;
             const int i0 = (int) (t & 0xffffffffu);
             if (i0 >= n) break;
-            const int take = std::min(chunk, n - i0);
-            if (!ticket_.compare_exchange_weak(t, t + (uint64_t) take, std::memory_order_acq_rel)) continue;
-            for (int i = i0; i < i0 + take; ++i) (*fn_)(i);
-            local_done += take;
+            if (!ticket_.compare_exchange_weak(t, t + 1, std::memory_order_acq_rel)) continue;
+            if (fn == nullptr) fn = fn_;
+            (*fn)(i0);
+            ++local_done;
         }
         if (local_done > 0) done_.fetch_add(local_done, std::memory_order_acq_rel);
     }

@@ -139,7 +139,10 @@ class StdioTransport:
                 continue
             for m in msg if isinstance(msg, list) else [msg]:
                 if isinstance(m, dict):
-                    self._dispatch(m)
+                    try:
+                        self._dispatch(m)
+                    except Exception as e:  # noqa: BLE001 - one malformed message must not stop the reader thread
+                        self.stderr.append(f"ignored malformed message from {self.name}: {e}")
         self.ended = True
         code = self.proc.poll()
         err = McpError(f"the server stopped{f' (exit code {code})' if code is not None else ''}{self._tail()}")
@@ -164,8 +167,11 @@ class StdioTransport:
                 except McpError:
                     pass
             return                                       # notifications (log messages, list changes): not used
+        rid = m.get("id")
+        if isinstance(rid, bool) or not isinstance(rid, (int, str)):
+            return                                       # a malformed id (object, array, missing): not ours
         with self.lock:
-            slot = self.pending.pop(m.get("id"), None)
+            slot = self.pending.pop(rid, None)
         if slot is not None:                             # an answer to a call that timed out is simply dropped
             slot.msg = m
             slot.done.set()
@@ -197,6 +203,10 @@ class StdioTransport:
                 self.notify("notifications/cancelled", {"requestId": rid, "reason": str(e)})
             except McpError:
                 pass
+            raise
+        except McpError:
+            with self.lock:
+                self.pending.pop(rid, None)              # (the send failed: the slot would wait out its timeout)
             raise
 
     def notify(self, method: str, params: dict | None = None):
@@ -304,13 +314,17 @@ class HttpTransport:
             if slot is None:
                 raise err from None
             slot.error = err
-        except (OSError, ValueError, McpError) as e:
+        except Exception as e:   # (http.client's own faults - IncompleteRead and the other HTTPExceptions - are not
+            #  OSError: each escaped the catch lists before, left the slot with neither msg nor error, and
+            #  _wait's "error" in msg blew up on the None)
             err = e if isinstance(e, McpError) else McpError(f"could not reach {self.url}: {e}")
             if slot is None:
                 raise err from None
             slot.error = err
         finally:
             if slot is not None:
+                if slot.msg is None and slot.error is None:   # (belt and braces: a wait must never see a bare set)
+                    slot.error = McpError("the call failed")
                 slot.done.set()
 
     @staticmethod
@@ -400,8 +414,12 @@ class McpServer:
             res = t.request("initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
                                            "clientInfo": {"name": "maya", "title": "Maya", "version": "1"}},
                             timeout)
+            if not isinstance(res, dict):
+                raise McpError("the initialize result was not an object")
             t.protocol = str(res.get("protocolVersion") or PROTOCOL)
-            self.info = {k: v for k, v in (res.get("serverInfo") or {}).items() if k in ("name", "title", "version")}
+            server_info = res.get("serverInfo")
+            server_info = server_info if isinstance(server_info, dict) else {}
+            self.info = {k: v for k, v in server_info.items() if k in ("name", "title", "version")}
             self.info["protocol"] = t.protocol
             t.notify("notifications/initialized")
             tools, cursor = [], None
@@ -412,8 +430,16 @@ class McpServer:
                     if "code -32601" in str(e) and not tools:   # a server without tools (prompts/resources only)
                         break
                     raise
-                tools += [x for x in page.get("tools") or [] if isinstance(x, dict) and x.get("name")]
+                if not isinstance(page, dict):
+                    raise McpError("the tools/list result was not an object")
+                page_tools = page.get("tools")
+                if page_tools is not None and not isinstance(page_tools, list):
+                    raise McpError("the tools/list tools field was not an array")
+                tools += [x for x in page_tools or []
+                          if isinstance(x, dict) and isinstance(x.get("name"), str) and x["name"]]
                 cursor = page.get("nextCursor")
+                if cursor is not None and not isinstance(cursor, str):
+                    raise McpError("the tools/list nextCursor was not a string")
                 if not cursor:
                     break
             self.tools, self.status = tools, "ready"
@@ -456,27 +482,40 @@ class McpServer:
 
 # ------------------------------------------------------------------------------------------------ the hub
 def result_text(result: dict) -> str:
-    """An MCP tool result as the text the model reads: the text blocks as they are, other blocks named."""
+    """An MCP tool result as the text the model reads: the text blocks as they are, other blocks named.  A server's
+    malformed result shape (not an object, a block that is not an object, a non-object resource) is text, never an
+    AttributeError/TypeError."""
+    if not isinstance(result, dict):
+        return "" if result is None else str(result)
     parts = []
-    for block in result.get("content") or []:
+    content = result.get("content")
+    for block in content if isinstance(content, list) else []:
         if not isinstance(block, dict):
             continue
         kind = block.get("type")
         if kind == "text":
             parts.append(str(block.get("text", "")))
         elif kind == "resource":
-            res = block.get("resource") or {}
-            parts.append(str(res["text"]) if "text" in res else f"[resource {res.get('uri', '')} "
-                                                                  f"({res.get('mimeType', 'binary')}), not shown]")
+            res = block.get("resource")
+            res = res if isinstance(res, dict) else {}
+            parts.append(str(res.get("text", "")) if "text" in res else f"[resource {res.get('uri', '')} "
+                                                                        f"({res.get('mimeType', 'binary')}), not shown]")
         elif kind == "resource_link":
             parts.append(f"[resource link: {block.get('name') or ''} {block.get('uri', '')}]".replace("  ", " "))
         elif kind in ("image", "audio"):
-            size = len(block.get("data") or "") * 3 // 4
+            data = block.get("data")
+            size = len(data) * 3 // 4 if isinstance(data, str) else 0
             parts.append(f"[{kind} ({block.get('mimeType', '?')}, {size:,} bytes): not shown to the model]")
         else:
-            parts.append(json.dumps(block, ensure_ascii=False))
+            try:
+                parts.append(json.dumps(block, ensure_ascii=False, default=str))
+            except (TypeError, ValueError):
+                parts.append(str(block))
     if not parts and result.get("structuredContent") is not None:
-        parts.append(json.dumps(result["structuredContent"], ensure_ascii=False))
+        try:
+            parts.append(json.dumps(result["structuredContent"], ensure_ascii=False, default=str))
+        except (TypeError, ValueError):
+            parts.append(str(result["structuredContent"]))
     return "\n".join(parts)
 
 
@@ -553,6 +592,8 @@ class McpHub:
             try:
                 res = server.call(tool, arguments if isinstance(arguments, dict) else {},
                                   float(self.settings["timeout_s"]), cancel)
+                if not isinstance(res, dict):
+                    raise McpError("the server's tools/call result was not an object")
                 text, ok = result_text(res), not res.get("isError")
                 if not ok:
                     text = "error: " + (text or "the tool reported an error")

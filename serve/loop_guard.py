@@ -42,7 +42,6 @@ it on for that request when the server has it off).
 """
 from __future__ import annotations
 
-import functools
 import json
 import os
 import re
@@ -51,8 +50,7 @@ from collections import Counter
 from typing import Callable, NamedTuple
 
 P_MIN = 8               # the shortest block: shorter loops (one token, "0, 0, 0") repeat a multiple of it in 8..15
-P_MAX = 2048            # the longest: a loop of whole paragraphs or a plan written again (Maya-S thought a ~1,170-
-                        # token plan four times); answers without a loop hold back and cost the same as with 400
+P_MAX = 4096            # maximum block length by default (MAYA_LOOP_P_MAX overrides this per detector)
 SHORT_BELOW = 32        # blocks under this many tokens must repeat REPS_SHORT times, longer ones REPS_LONG times
 REPS_SHORT = 4
 REPS_LONG = 3
@@ -60,7 +58,8 @@ MIN_SPAN = 96           # ... and the copies together cover this many tokens at 
 REPS_SHORT_THINK = 5    # in the thinking: more copies (a model re-drafting its plan is not looping)
 REPS_LONG_THINK = 4
 MIN_SPAN_THINK = 192
-HOLD_MAX = 64           # the most the stream holds back (~1-3 s): a copied block streams on; past this tail, a
+HOLD_MIN_RUN = 4        # shortest repeating run before the stream holds back: 1..3 token overlaps stream immediately
+HOLD_MAX = 12           # the most the stream holds back (~150-300 ms): a copied block streams on; past this tail, a
                         # loop's repeats are already on screen and only the ones not sent yet are dropped
 THINK_PENALTIES = 2     # loops in the thinking broken by the penalty before the guard closes the thinking
 STOP_AFTER = 4          # loops in all after which the answer ends (in the answer; the thinking is closed first)
@@ -196,6 +195,15 @@ class StormDetector:
         return hit
 
 
+def configured_period() -> int:
+    """Read at construction so the service can supply the setting after module import."""
+    try:
+        period = int(os.environ.get("MAYA_LOOP_P_MAX", P_MAX))
+    except ValueError:
+        return P_MAX
+    return period if P_MIN <= period <= 65536 else P_MAX
+
+
 class LoopDetector:
     """The tail's exact periodicity, updated a token at a time.  `runs[p]` is how many tokens in a row (to the last
     one) equal the token p before them; p is a loop's period once its run covers the copies it needs (`need[p]`).
@@ -203,10 +211,12 @@ class LoopDetector:
     every other run ends - so the work a token is the number of times its id occurred in the last P_MAX tokens.
     `hold` is the longest run now: the tokens that could still turn out to be a loop's repeats."""
 
-    def __init__(self, p_min: int = P_MIN, p_max: int = P_MAX, min_span: int = MIN_SPAN,
+    def __init__(self, p_min: int = P_MIN, p_max: int | None = None, min_span: int = MIN_SPAN,
                  reps_short: int = REPS_SHORT, reps_long: int = REPS_LONG, short_below: int = SHORT_BELOW,
                  reps_short_think: int = REPS_SHORT_THINK, reps_long_think: int = REPS_LONG_THINK,
                  min_span_think: int = MIN_SPAN_THINK):
+        if p_max is None:
+            p_max = configured_period()
         self.p_min, self.p_max = p_min, p_max
         self.need = [0] * (p_max + 1)           # the run a period needs in the answer ...
         self.need_think = [0] * (p_max + 1)     # ... and in the thinking (more copies)
@@ -277,13 +287,16 @@ class LoopGuard:
 
     @property
     def hold(self) -> int:
-        """The tail held back now: what could still be a loop's repeats, never more than HOLD_MAX tokens (a whole
-        copied block held until it ends was a long silence, then a burst)."""
-        return min(self.det.hold, HOLD_MAX)
+        """The tail held back now: what could still be a loop's repeats, starting at HOLD_MIN_RUN (so routine 1 to 3
+        token overlaps stream immediately) and never more than HOLD_MAX tokens (a whole copied block held until it ends
+        was a long silence, then a burst)."""
+        h = self.det.hold
+        return 0 if h < HOLD_MIN_RUN else min(h, HOLD_MAX)
 
     def push(self, t: int, written: int | None = None) -> Action | None:
         if self.in_think and t == self.think_end:
             self.in_think = False
+            self.until = 0  # the temporary window belongs to the reasoning only
         loop = self.det.push(t, self.in_think)
         if loop is None:
             return None
@@ -300,17 +313,19 @@ class LoopGuard:
     def resume(self, kept: list[int], act: Action) -> None:
         """After the repeats were dropped (and the thinking closed): check on from what is kept, with the temporary
         penalty for the next 2 x period + PENALTY_EXTRA tokens."""
-        if act.kind == CLOSE_THINKING:
-            self.in_think = False
+        if act.kind == CLOSE_THINKING or (act.where == "thinking" and not self.in_think):
+            # A fragment storm can also be reported when the final word is flushed by think_end.
+            self.thinking_closed(kept)
+            return
         self.det.reset(kept)
         if act.kind != STOP:
             self.window = penalty_window(act.period)
             self.until = len(kept) + 2 * act.period + PENALTY_EXTRA
 
     def thinking_closed(self, kept: list[int]) -> None:
-        """The server closed the thinking itself (its budget, at a sentence's end: `kept` ends with think_end): check on
-        from what is kept, with no penalty - nothing looped."""
+        """The budget or the guard closed thinking. Keep checking, without the temporary thinking penalty."""
         self.in_think = False
+        self.until = 0
         self.det.reset(kept)
 
     def sampling(self, base: dict | None, written: int, left: int) -> tuple[dict | None, int]:
@@ -508,8 +523,8 @@ def args_key(v) -> str:
     return _same(v)
 
 
-GO_ON = re.compile(r"(?i)\s*(please\s+)?(continue|proceed|go on|go ahead|keep going|carry on|resume|next|ok(ay)?|"
-                   r"yes|y|sure|do it)\s*[.!]*\s*")
+GO_ON = re.compile(r"(?i)\s*(?:(please\s+)?(continue|proceed|go on|go ahead|keep going|carry on|resume|next|ok(ay)?|"
+                   r"yes|y|sure|do it)|继续(吧|执行)?|接着(做|往下)?|好的?|[?？>》]+)\s*[.!。！]*\s*")
 
 
 def _text(c) -> str:
@@ -522,41 +537,221 @@ def _text(c) -> str:
     return ""
 
 
+def _blocks(m: dict) -> list:
+    """A message's content blocks: DeepSeek's content_blocks, else an OpenAI / Anthropic content list."""
+    b = m.get("content_blocks")
+    if isinstance(b, list):
+        return b
+    c = m.get("content")
+    return c if isinstance(c, list) else []
+
+
+def _msg_text(m: dict) -> str:
+    """A message's own text (content and/or text content blocks), tool_result blocks left out."""
+    out = [_text(m.get("content"))]
+    cb = m.get("content_blocks")
+    if isinstance(cb, list):
+        out.append(" ".join(b.get("text", "") for b in cb if isinstance(b, dict)
+                            and b.get("type") in ("text", "input_text", None)
+                            and isinstance(b.get("text"), str)))
+    return " ".join(p for p in out if p)
+
+
+def _calls(m: dict) -> list:
+    tc = m.get("tool_calls")
+    return tc if isinstance(tc, list) else []
+
+
+def _call_parts(c) -> tuple:
+    """(name, arguments) of a tool call entry; a malformed entry ({}, a string, a non-dict function) gives (None, None)."""
+    if not isinstance(c, dict):
+        return None, None
+    fn = c.get("function")
+    if not isinstance(fn, dict):
+        fn = c if ("name" in c or "arguments" in c) else {}
+    return fn.get("name"), fn.get("arguments")
+
+
+def _call_pending(m: dict) -> list[tuple]:
+    """The calls of an assistant message, in order: [(name, arguments, call id or None)]."""
+    out = []
+    for c in _calls(m):
+        name, args = _call_parts(c)
+        cid = c.get("id") if isinstance(c, dict) and isinstance(c.get("id"), str) else None
+        out.append((name, _akey(args), cid))
+    return out
+
+
+def _result_from_block(v) -> str:
+    """A tool_result block's content as _res() gives a tool message's content (a string, or text parts joined)."""
+    if isinstance(v, str):
+        return _res(v)
+    if isinstance(v, list) and not any(isinstance(b, dict) and b.get("type") not in (None, "text") for b in v):
+        return _res("".join(b.get("text", "") for b in v if isinstance(b, dict) and isinstance(b.get("text"), str)))
+    return _res(v)
+
+
+def _result_blocks(m: dict) -> list[tuple]:
+    """The tool_result blocks of a message (DeepSeek's content_blocks): [(tool_use_id or None, result)]."""
+    out = []
+    for b in _blocks(m):
+        if isinstance(b, dict) and b.get("type") == "tool_result":
+            rid = b.get("tool_use_id")
+            out.append((rid if isinstance(rid, str) else None, _result_from_block(b.get("content"))))
+    return out
+
+
+def _pair_results(pending: list[tuple], results: list[tuple]) -> tuple[list[tuple], list[tuple]]:
+    """(used, leftover): pair tool results [(id, result)] with pending calls [(name, args, id)].  By tool_use_id when
+    both name one, otherwise in order; a result with no call left is ignored."""
+    used, left = [], list(pending)
+    for rid, text in results:
+        if not left:
+            break
+        k = next((n for n, p in enumerate(left) if rid and p[2] and p[2] == rid), 0)
+        name, args, _ = left.pop(k)
+        used.append((name, args, text, _gist(text)))
+    return used, left
+
+
+def _tool_result_tail(m: dict) -> bool:
+    """Does this message carry tool results: role "tool", or a user turn of tool_result content blocks (DeepSeek)?"""
+    return m.get("role") == "tool" or (m.get("role") == "user" and bool(_result_blocks(m)))
+
+
+_HARNESS_XML = re.compile(
+    r"<(system-reminder|environment_details|user-prompt-submit-hook)\b[^>]*>.*?</\1>",
+    re.I | re.S,
+)
+_HARNESS_STEP_TIME = re.compile(
+    r"(?m)^Time sampled while preparing turn \d+(?:, step \d+)?:[^\n]*"
+    r"(?:\nBrowser time zone for this request:[^\n]*)?"
+    r"(?:\nElapsed since the preceding [^\n]*)?"
+)
+_HARNESS_TOOL_REPEAT = re.compile(
+    r"(?ms)^Repeated tool call detected:\n- tool: [^\n]+\n- consecutive_calls: \d+\n.*?"
+    r"(?:enough evidence has been gathered\.|\Z)"
+)
+_HARNESS_TOOL_PROSE = re.compile(
+    r"(?m)^You are repeating the exact same tool call with identical arguments\."
+    r" Carefully analyze the previous result before calling again:[^\n]*"
+)
+_HARNESS_MEMORY = re.compile(
+    r"(?m)^Relevant [^\n]*memory was retrieved automatically for the latest human input\."
+    r"[^\n]*\n\{[^\n]*\}"
+)
+
+
+def _strip_harness_notes(text: str) -> str:
+    """`text` without client-injected harness reminders (<system-reminder>, step clocks, repeat-tool warnings,
+    auto-retrieved memory blocks) that accompany turns without the user speaking."""
+    if not text:
+        return ""
+    if "<" in text:
+        text = _HARNESS_XML.sub("", text)
+    if "Time sampled while preparing turn " in text:
+        text = _HARNESS_STEP_TIME.sub("", text)
+    if "Repeated tool call detected:" in text:
+        text = _HARNESS_TOOL_REPEAT.sub("", text)
+    if "You are repeating the exact same tool call" in text:
+        text = _HARNESS_TOOL_PROSE.sub("", text)
+    if "memory was retrieved automatically for the latest human input." in text:
+        text = _HARNESS_MEMORY.sub("", text)
+    return text
+
+
+def _harness_role(m: dict) -> bool:
+    """A non-user system/developer/reminder message (including one frontend._late_system_to_user rewrote in place)."""
+    return m.get("role") in ("system", "developer", "latest_reminder") or bool(m.get("_system"))
+
+
+def _user_text(m: dict) -> str:
+    """A user message's human-written text, with harness-injected reminder blocks stripped out."""
+    return "" if _harness_role(m) else _strip_harness_notes(_msg_text(m)).strip()
+
+
+def _harness_msg(m: dict) -> bool:
+    """A message injected by the client harness rather than the user: a system/developer/latest_reminder turn, or a
+    user turn carrying no tool results whose non-empty text consists solely of harness reminder blocks."""
+    if _harness_role(m):
+        return True
+    if m.get("role") != "user" or _result_blocks(m):
+        return False
+    raw = _msg_text(m).strip()
+    return bool(raw) and not _strip_harness_notes(raw).strip()
+
+
 def go_on(m: dict) -> bool:
     """A user message that only says to go on ("continue", "proceed", "ok"): it says nothing new, so it does not
     start the count over (a user's "continue" set GLM-5.3 off on the same loop again, twice)."""
-    return bool(GO_ON.fullmatch(_text(m.get("content"))))
+    return not _harness_role(m) and bool(GO_ON.fullmatch(_user_text(m)))
+
+
+def ends_with_go_on(messages: list[dict]) -> bool:
+    """Does the conversation end with a user's "continue" (ignoring trailing harness notes)?"""
+    tail = next((m for m in reversed(messages) if not _harness_msg(m)), None)
+    return tail is not None and tail.get("role") == "user" and not _result_blocks(tail) and go_on(tail)
+
+
+def _gist_plain(result: str) -> str:
+    return re.sub(r"\d+|[^\x21-\x7e]+", "", result)
+
+
+_GIST = _Memo(_gist_plain, lambda k, v: len(k) + len(v) + 96)   # (bounded by chars, unlike an entry-count LRU: a result may be MBs)
 
 
 def _gist(result: str) -> str:
     """A result without its numbers, white space and anything outside printable ASCII: "bytes received: 12 ..."
     and "bytes received: 15 ..." the same."""
     if MEMO or os.environ.get("MAYA_PROMPT_MEMO", "1") != "0":   # (a re-sent history's results: by text, the same)
-        return _gist_memo(result)
-    return re.sub(r"\d+|[^\x21-\x7e]+", "", result)
+        return _GIST(result)
+    return _gist_plain(result)
 
 
-@functools.lru_cache(maxsize=8192)
-def _gist_memo(result: str) -> str:
-    return re.sub(r"\d+|[^\x21-\x7e]+", "", result)
+def _tool_history(messages: list[dict]) -> tuple[list[tuple], list[list[tuple]]]:
+    """(calls, rounds) since the user's last message (one that says more than "continue"), in order.
+    Each round is the completed list of (name, arguments, result, gist) tuples for one assistant turn
+    (empty when an assistant turn had no calls or did not receive all of its results)."""
+    calls, rounds, pending, cur = [], [], [], []
+    for m in messages:
+        if _harness_msg(m):
+            continue
+        role = m.get("role")
+        if role == "user":
+            results = _result_blocks(m)
+            if results and pending:             # DeepSeek: tool results in a user message's content_blocks
+                used, pending = _pair_results(pending, results)
+                calls.extend(used)
+                cur.extend(used)
+                if not pending:
+                    rounds.append(cur)
+                    cur = []
+            text = _user_text(m)
+            if not go_on(m) and (not results or text):   # the user spoke: not this loop
+                calls, rounds, pending, cur = [], [], [], []
+        elif role == "assistant":
+            if pending:                         # an incomplete round breaks any consecutive batch run
+                rounds.append([])
+            pending = _call_pending(m)
+            cur = []
+            if not pending:
+                rounds.append([])
+        elif role == "tool" and pending:        # results answer the calls in their order
+            used, pending = _pair_results(pending, [("", _res(m.get("content")))])
+            calls.extend(used)
+            cur.extend(used)
+            if not pending:
+                rounds.append(cur)
+                cur = []
+    if pending:
+        rounds.append([])
+    return calls, rounds
 
 
 def _tool_calls(messages: list[dict]) -> list[tuple]:
     """(name, arguments, result, gist) of each tool call since the user's last message (one that says more than
     "continue"), in order."""
-    calls, pending = [], []
-    for m in messages:
-        role = m.get("role")
-        if role == "user" and not go_on(m):    # the user spoke: what came before is not this loop
-            calls, pending = [], []
-        elif role == "assistant":
-            pending = [((c.get("function") or c).get("name"), _akey((c.get("function") or c).get("arguments")))
-                       for c in m.get("tool_calls") or []]
-        elif role == "tool" and pending:        # results answer the calls in their order
-            name, args = pending.pop(0)
-            result = _res(m.get("content"))
-            calls.append((name, args, result, _gist(result)))
-    return calls
+    return _tool_history(messages)[0]
 
 
 def _times(window: list[tuple], c: tuple) -> int:
@@ -590,27 +785,66 @@ def _cycle(calls: list[tuple]) -> tuple[int, int]:
     return 0, 0
 
 
+def _batch(rounds: list[list[tuple]]) -> list[tuple[tuple, int]]:
+    """Repeated multi-call batches across consecutive assistant turns: for the trailing run of rounds that share
+    the last round's (name, arguments) sequence (width >= 2), return ((name, arguments), streak) for each call
+    position whose result stayed stuck across at least TOOL_REPS consecutive rounds at the tail (exact result for
+    `sleep` polls, gist otherwise)."""
+    if len(rounds) < TOOL_REPS or len(rounds[-1]) < 2:
+        return []
+    last = rounds[-1]
+    sig = [c[:2] for c in last]
+    run = 1
+    while run < len(rounds) and [c[:2] for c in rounds[-1 - run]] == sig:
+        run += 1
+    if run < TOOL_REPS:
+        return []
+    matched = rounds[-run:]
+    idx = 2 if any("sleep" in c[1] for c in last) else 3
+    stuck = []
+    for j, ref in enumerate(last):
+        streak = 0
+        for r in reversed(matched):
+            if r[j][idx] != ref[idx]:
+                break
+            streak += 1
+        if streak >= TOOL_REPS:
+            stuck.append((ref[:2], streak))
+    return stuck
+
+
 def tool_repeat(messages: list[dict]) -> ToolRepeat | None:
     """The template messages (frontend.openai_to_messages / anthropic_to_messages) of a request that ends with tool
     results: is the last call one the model made TOOL_REPS times among its last TOOL_WINDOW since the user's last
-    message, with the same arguments, and got the same result each time (_times)?  A command run again after an edit
-    gives another result, a poll that finally changes another one too: neither counts."""
-    if not messages or messages[-1].get("role") != "tool":
+    message, with the same arguments, and got the same result each time (_times) - or part of a repeated multi-call
+    batch across consecutive assistant turns (_batch)?  A command run again after an edit gives another result, a
+    poll that finally changes another one too: neither counts."""
+    tail = next((m for m in reversed(messages) if not _harness_msg(m)), None)
+    if tail is None or not _tool_result_tail(tail):
         return None
-    calls = _tool_calls(messages)
+    if tail.get("role") == "user" and _user_text(tail) and not go_on(tail):
+        return None
+    calls, rounds = _tool_history(messages)
     if not calls:
         return None
     times = _times(calls[-TOOL_WINDOW:], calls[-1])
     if times < TOOL_REPS:
         times = _cycle(calls)[0]                # (a round of more than TOOL_WINDOW calls, repeated whole)
-    return ToolRepeat(str(calls[-1][0]), times) if times >= TOOL_REPS else None
+    rep = ToolRepeat(str(calls[-1][0]), times) if times >= TOOL_REPS else None
+    batch = _batch(rounds)
+    if batch:
+        best_key, best_times = max(reversed(batch), key=lambda item: item[1])
+        if rep is None or best_times > rep.times:
+            rep = ToolRepeat(str(best_key[0]), best_times)
+    return rep
 
 
 def tool_blocked(messages: list[dict]) -> dict[tuple[str, str], ToolRepeat]:
     """The calls this request's answer may not make again, by (name, args_key(arguments)): each made TOOL_BLOCK times
-    among the last TOOL_WINDOW since the user's last message with the same arguments and result (_times) - the notes
-    after TOOL_REPS of them did not stop it.  The model may still run anything else, these too with other arguments."""
-    calls = _tool_calls(messages)
+    among the last TOOL_WINDOW since the user's last message with the same arguments and result (_times), or stuck in
+    a repeated multi-call batch (_batch) - the notes after TOOL_REPS of them did not stop it.  The model may still
+    run anything else, these too with other arguments."""
+    calls, rounds = _tool_history(messages)
     window = calls[-TOOL_WINDOW:]
     out = {}
     for c in window:
@@ -622,6 +856,9 @@ def tool_blocked(messages: list[dict]) -> dict[tuple[str, str], ToolRepeat]:
         for c in calls[-p:]:
             if reps > out.get(c[:2], ToolRepeat("", 0)).times:
                 out[c[:2]] = ToolRepeat(str(c[0]), reps)
+    for key, t in _batch(rounds):
+        if t >= TOOL_BLOCK and t > out.get(key, ToolRepeat("", 0)).times:
+            out[key] = ToolRepeat(str(key[0]), t)
     return {(str(k[0]), k[1]): v for k, v in out.items()}
 
 
@@ -675,7 +912,7 @@ def block_sampling(sampling: dict | None, tries: int) -> dict:
     if tries >= 2:
         t = smp.get("temperature")
         t = float(t) if isinstance(t, (int, float)) and not isinstance(t, bool) else 1.0
-        smp["temperature"] = min(BLOCK_HEAT_MAX, max(t, 1.0) + BLOCK_HEAT * (tries - 1))
+        smp["temperature"] = round(min(BLOCK_HEAT_MAX, max(t, 1.0) + BLOCK_HEAT), 6)   # (the caller's is the last one)
     return smp
 
 
@@ -752,11 +989,22 @@ def _said(m: dict) -> tuple | None:
 
 def _round_keys(messages: list[dict], i: int) -> tuple[list[tuple], int]:
     """The (name, arguments, result) of messages[i]'s calls and the index after its results."""
-    calls = [((c.get("function") or c).get("name"), _akey((c.get("function") or c).get("arguments")))
-             for c in messages[i].get("tool_calls") or []]
+    pending = _call_pending(messages[i])
     j, keys = i + 1, []
-    while j < len(messages) and messages[j].get("role") == "tool" and len(keys) < len(calls):
-        keys.append(calls[len(keys)] + (_res(messages[j].get("content")),))
+    while j < len(messages) and pending:
+        m = messages[j]
+        results = [("", _res(m.get("content")))] if m.get("role") == "tool" else _result_blocks(m)
+        if not results:
+            if _harness_msg(m):
+                j += 1
+                continue
+            break
+        if m.get("role") == "user" and _user_text(m) and not go_on(m):
+            break                               # real user text alongside results: collapse() must keep it
+        used, pending = _pair_results(pending, results)
+        keys.extend(u[:3] for u in used)
+        j += 1
+    while j < len(messages) and keys and _harness_msg(messages[j]):
         j += 1
     return keys, j
 
@@ -791,19 +1039,41 @@ def echoes(messages: list[dict]) -> bool:
 COLLAPSE_MAX_CHARS = 32000
 
 
-def conv_chars(messages: list[dict]) -> int:
-    """The conversation's size in characters (content, reasoning and tool calls): what COLLAPSE_MAX_CHARS bounds."""
+def _msg_chars(m: dict) -> int:
+    """One message's size in characters: content, content_blocks (text and tool results), reasoning, tool calls."""
     n = 0
-    for m in messages:
-        c = m.get("content")
-        if isinstance(c, str):
-            n += len(c)
-        r = m.get("reasoning_content")
-        if isinstance(r, str):
-            n += len(r)
-        for tc in m.get("tool_calls") or []:
-            n += len(json.dumps(tc, ensure_ascii=False))
+    c = m.get("content")
+    if isinstance(c, str):
+        n += len(c)
+    elif isinstance(c, list):
+        for b in c:
+            if isinstance(b, dict):
+                if b.get("type") == "tool_result":
+                    n += len(_result_from_block(b.get("content")))
+                else:
+                    t = b.get("text")
+                    n += len(t) if isinstance(t, str) else 0
+    cb = m.get("content_blocks")
+    if isinstance(cb, list):
+        for b in cb:
+            if isinstance(b, dict):
+                if b.get("type") == "tool_result":
+                    n += len(_result_from_block(b.get("content")))
+                else:
+                    t = b.get("text")
+                    n += len(t) if isinstance(t, str) else 0
+    r = m.get("reasoning_content")
+    if isinstance(r, str):
+        n += len(r)
+    for tc in _calls(m):
+        n += len(json.dumps(tc, ensure_ascii=False, default=str))
     return n
+
+
+def conv_chars(messages: list[dict]) -> int:
+    """The conversation's size in characters (content, content_blocks, reasoning and tool calls): what
+    COLLAPSE_MAX_CHARS bounds."""
+    return sum(_msg_chars(m) for m in messages)
 
 
 def _conv_over(messages: list[dict], limit: int) -> bool:
@@ -811,14 +1081,7 @@ def _conv_over(messages: list[dict], limit: int) -> bool:
     so a long conversation is over the limit after its first messages)."""
     n = 0
     for m in messages:
-        c = m.get("content")
-        if isinstance(c, str):
-            n += len(c)
-        r = m.get("reasoning_content")
-        if isinstance(r, str):
-            n += len(r)
-        for tc in m.get("tool_calls") or []:
-            n += len(json.dumps(tc, ensure_ascii=False))
+        n += _msg_chars(m)
         if n > limit:
             return True
     return n > limit
@@ -864,18 +1127,19 @@ def collapse(messages: list[dict]) -> Collapse | None:
         keys, j = _round_keys(messages, i)
         gists = [k[:2] + (_gist(k[2]),) for k in keys]
         again = all(k in made for k in keys) or gists == last and "sleep" not in str(keys)
-        if keys and len(keys) == len(m.get("tool_calls") or []) and again:
+        if keys and len(keys) == len(_calls(m)) and again:
             # a round that repeats: the call and its result go, and the thinking around them (the loop's own
             # talk); text the model wrote to the user, if new, stays
             rounds += 1
-            if _text(m.get("content")).strip():
-                out.append({"role": "assistant", "content": m["content"]})
+            if _msg_text(m).strip():
+                out.append({"role": "assistant", "content": m.get("content", _msg_text(m))})
             i = j
             continue
         made.update(keys)
         if keys:
             last = gists
-        if _text(m.get("content")).strip() or (m.get("reasoning_content") or "").strip() or m.get("tool_calls"):
+        rc = m.get("reasoning_content")
+        if _msg_text(m).strip() or (isinstance(rc, str) and rc.strip()) or _calls(m):
             out.append(m)
         i += 1
     return Collapse(out, paras, rounds) if paras or rounds else None
@@ -918,14 +1182,13 @@ def answers_user(messages: list[dict]) -> bool:
     answer that carries a tool result is a tool result, with text beside it or not: an Anthropic client's user turn
     of tool_result blocks and text arrives as tool messages then a user message (DeepSeek's: one user message whose
     content_blocks hold the tool_result blocks)."""
-    if not messages or messages[-1].get("role") != "user":
+    tail = next((m for m in reversed(messages) if not _harness_msg(m)), None)
+    if tail is None or tail.get("role") != "user":
         return False
     for m in reversed(messages):
         if m.get("role") == "assistant":
             break
-        blocks = m.get("content_blocks")
-        if m.get("role") == "tool" or (isinstance(blocks, list) and any(
-                isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks)):
+        if _tool_result_tail(m):
             return False
     return True
 

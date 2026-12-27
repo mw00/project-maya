@@ -8,9 +8,11 @@ special about it. Back to the [README](../README.md).
 - [GLM-5.3 (744B)](#glm-53-744b)
 - [DeepSeek-V4.1-Flash-1017](#deepseek-v41-flash-1017)
 - [MiniMax-M3.1-Flash](#minimax-m31-flash)
+- [Hy4.1-Flash](#hy41-flash)
 - [Hy4-Flash](#hy4-flash)
 - [Inkling-2-Mini](#inkling-2-mini)
 - [Inkling-2-Small](#inkling-2-small)
+- [Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview)](#mistral-5-nano-nemochonk-nano-95b-a7b-preview)
 - [Community quants of GLM-5.3-Flash](#community-quants-of-glm-53-flash)
 
 ## How the quants are named
@@ -90,40 +92,41 @@ results. See [the prompt format notes](deepseek-prompt-format.md) for API detail
 | --- | ---: | --- |
 | **[DeepSeek V4.1 · Maya-S](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF)** (`deepseek-maya-s`), Project Maya's own quant (default): the experts in 2-3 bits, 92.6% the same next token as the original | 340 GB, with the Engram tables (Q6_K) | NVIDIA from Volta (V100) on, and AMD; Linux and Windows |
 | **[DeepSeek V4.1 · Maya-XS](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF)** (`deepseek-maya-xs`): the experts in ~1.6 bits, with its own 2-bit drafter - the whole model in a 128 GB PC's memory (the Engram tables stay on the SSD) | 277 GB, with the Engram tables (Q6_K) | the same |
-| unsloth's [UD-IQ1_M GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) (`--ds4-quant gguf-iq1_m`): for PCs with about 150 GB of VRAM + RAM | 301 GB, with Maya's n-gram tables | the same |
-| unsloth's [UD-IQ3_S GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) (`--ds4-quant gguf-iq3_s`): close to Q8's quality, for PCs with about 270 GB of VRAM + RAM; shares its n-gram tables with Maya's quants | 424 GB, with the n-gram tables | the same |
-| unsloth's [UD-Q8_K_XL GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF) (`--ds4-quant gguf-q8`; DeepSeek's own formats): the closest to the original, for PCs with about 310 GB of VRAM + RAM | 467 GB, with Maya's n-gram tables | the same |
 | turboderp's [EXL3 2.25 bpw](https://huggingface.co/turboderp/DeepSeek-V4.1-Flash-1017-exl3/tree/2.25bpw) + the same Engram tables (`--ds4-quant exl3-2.25`: the smallest EXL3, ~160 GB of VRAM + RAM; its vision tower is DeepSeek's own, shared with the GGUFs) | 362 GB | the same |
-| LibertAIDAI's [EXL3 2.9 bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw) + DeepSeek's Engram tables | 414 GB | NVIDIA from Volta (V100) on; pictures from RTX 30 / A100 on; and AMD |
-| LibertAIDAI's [EXL3 3.5 bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw) + the same Engram tables (`--ds4-quant exl3-3.5`: closer to the original, ~280 GB of VRAM + RAM) | 461 GB | the same |
-| orcarouter's [Abliterated GGUFs](https://huggingface.co/orcarouter/DeepSeek-V4.1-Flash-1017-abliterated-GGUF), the model with its refusals removed: Mix-128G (`--ds4-quant abliterated-128g`, ~114 GB of VRAM + RAM) or Mix-256G (`abliterated-256g`, ~236 GB); `abliterated` picks the one your PC holds. Their n-gram table is left out and Maya's Q6_K tables are read instead (once for both). A gated repo: accept its terms, then `HF_TOKEN` or `hf auth login` | 275 / 397 GB, with the 161 GB of n-gram tables shared with Maya's DeepSeek quants (downloaded once) | NVIDIA from Volta (V100) on (AMD not tried yet) |
 
-### DeepSeek-V4.1-Flash-1214 in unsloth's GGUFs
+Third-party 1017 GGUFs (unsloth's 1017 UD GGUFs and orcarouter's abliterated Mix-128G / Mix-256G) and LibertAIDAI's 1017 EXL3 quants (`exl3` / `exl3-3.5`) are no longer listed
+in the setup picker or the Models page; they still work when added by name (`--ds4-quant`) or by hand, and existing
+installs keep working. For a new install, use DeepSeek-V4.1-Flash-1214 below (Maya's own files, unsloth's GGUFs, or LibertAIDAI's 1214 EXL3 quants).
+
+### DeepSeek-V4.1-Flash-1214
 
 The newer checkpoint, [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), runs
-on the same engine and has its own entry in the setup's list and on the Models page. Maya's own Maya-XS comes first
-and is recommended. Below it are all nine of unsloth's GGUFs from
+on the same engine and has its own entry in the setup's list and on the Models page. Maya's own Maya-XS, Maya-S and
+Maya-M come first (Maya-XS recommended; Maya-XS and Maya-S also run on Intel Arc as experimental — see
+[docs/INTEL_ARC.md](INTEL_ARC.md)). Below them are unsloth's two listed GGUFs (UD-Q4_K_XL and UD-Q8_K_XL) from
 [unsloth/DeepSeek-V4.1-Flash-1214-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF), smallest
 first, every file pinned and checked. For each of them the setup downloads only unsloth's model files: the n-gram
 tables (Q6_K, 161 GB, one copy shared by all of them), the 2-bit DSpark drafter and the BF16 vision tower come from
 [Maya's 1214 repo](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF). Pick
-DeepSeek-V4.1-Flash-1214 in `./setup.sh --setup`, or name one: `./setup.sh --model deepseek-1214-ud-iq1_m`.
+DeepSeek-V4.1-Flash-1214 in `./setup.sh --setup`, or name one: `./setup.sh --model deepseek-1214-maya-m`.
+
+unsloth's smaller 1214 GGUFs (`UD-IQ1_S`, `UD-IQ1_M`, `UD-IQ2_XXS`, `UD-Q2_K_XL`, `UD-IQ3_XXS`, `UD-IQ3_S`,
+`UD-Q3_K_XL`) are no longer listed in the setup picker or the Models page; they still work when added by name
+(`--model deepseek-1214-ud-*` / `--ds4-quant`) or by hand, and existing installs keep working.
 
 Maya-XS of 1214 answers with the web page's Balanced sampling by default (temperature 0.6, top-p 0.95, top-k 20,
-min-p 0). Unsloth's 1214 files and every other DeepSeek file keep
+min-p 0). Maya-S, Maya-M, unsloth's 1214 files and every other DeepSeek file keep
 DeepSeek's own (temperature 1.0, top-p 1.0); a request that names its own values gets those.
 
 | Files | Size | Runs on |
 | --- | ---: | --- |
-| unsloth's UD-IQ1_S (`deepseek-1214-ud-iq1_s`): about 123 GB of VRAM + RAM | 284 GB, with Maya's n-gram tables | NVIDIA from Volta (V100) on, and AMD; Linux and Windows |
-| unsloth's UD-IQ1_M (`deepseek-1214-ud-iq1_m`): about 140 GB of VRAM + RAM | 301 GB, with Maya's n-gram tables | the same |
-| unsloth's UD-IQ2_XXS (`deepseek-1214-ud-iq2_xxs`): about 166 GB of VRAM + RAM | 327 GB, with Maya's n-gram tables | the same |
-| unsloth's UD-Q2_K_XL (`deepseek-1214-ud-q2_k_xl`): about 200 GB of VRAM + RAM | 361 GB, with Maya's n-gram tables | the same |
-| unsloth's UD-IQ3_XXS (`deepseek-1214-ud-iq3_xxs`): about 234 GB of VRAM + RAM | 395 GB, with Maya's n-gram tables | the same |
-| unsloth's UD-IQ3_S (`deepseek-1214-ud-iq3_s`): about 263 GB of VRAM + RAM | 424 GB, with Maya's n-gram tables | the same |
-| unsloth's UD-Q3_K_XL (`deepseek-1214-ud-q3_k_xl`): about 283 GB of VRAM + RAM | 444 GB, with Maya's n-gram tables | the same |
-| unsloth's UD-Q4_K_XL (`deepseek-1214-ud-q4_k_xl`): about 298 GB of VRAM + RAM | 459 GB, with Maya's n-gram tables | the same |
+| **[DeepSeek V4.1 1214 · Maya-XS](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** (`deepseek-1214-maya-xs`, recommended): experts in ~1.6 bits (IQ1_S), dense weights Q6_K; about 121 GB of VRAM + RAM | 283 GB, with the Engram tables (Q6_K) | NVIDIA from Volta (V100) on, AMD, and Intel Arc (experimental); Linux and Windows |
+| **[DeepSeek V4.1 1214 · Maya-S](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** (`deepseek-1214-maya-s`): experts in ~2.2 bits (IQ2_XXS), dense weights Q8_0; about 154 GB of VRAM + RAM | 316 GB, with the Engram tables (Q6_K) | the same |
+| **[DeepSeek V4.1 1214 · Maya-M](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** (`deepseek-1214-maya-m`): experts in ~2.5 bits (IQ3_XXS / IQ2_XXS), dense weights Q8_0; about 177 GB of VRAM + RAM | 338 GB, with the Engram tables (Q6_K) | NVIDIA from Volta (V100) on, and AMD; Linux and Windows |
+| unsloth's UD-Q4_K_XL (`deepseek-1214-ud-q4_k_xl`): about 298 GB of VRAM + RAM | 459 GB, with Maya's n-gram tables | NVIDIA from Volta (V100) on, and AMD; Linux and Windows |
 | unsloth's UD-Q8_K_XL (`deepseek-1214-ud-q8_k_xl`) - DeepSeek's own formats: about 306 GB of VRAM + RAM | 467 GB, with Maya's n-gram tables | the same |
+| LibertAIDAI's [EXL3 2.9 bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw) + DeepSeek's 1214 Engram tables (`deepseek-1214-exl3-2.9bpw` / `--ds4-quant 1214-exl3`: ~230 GB of VRAM + RAM; built-in DSpark drafter and BF16 vision tower) | 414 GB | NVIDIA from Volta (V100) on, and AMD; Linux and Windows |
+| LibertAIDAI's [EXL3 3.5 bpw](https://huggingface.co/LibertAIDAI/DeepSeek-V4.1-Flash-1214-EXL3-3.5bpw) + the same 1214 Engram tables (`deepseek-1214-exl3-3.5bpw` / `--ds4-quant 1214-exl3-3.5`: closer to the original, ~280 GB of VRAM + RAM) | 461 GB | the same |
 
 unsloth's `BF16/` and `Q8_0/` folders are not listed: their model files are the same bytes as UD-Q8_K_XL's and only
 their n-gram table differs, and the setup reads Maya's tables for every variant. A folder set up by hand with its own
@@ -216,6 +219,16 @@ pictures and drafting, on NVIDIA and AMD alike.
 
 Its engine settings: [SETTINGS.md](SETTINGS.md#minimax-m31-flash).
 
+## Hy4.1-Flash
+
+**[Hy4.1-Flash](https://huggingface.co/tencent/Hy4.1-flash)** (Tencent's Hy4.1-flash; 220 B parameters: 155.5 B language
+backbone with 512 experts a layer, 63.5 B of n-gram "Engram" tables, and a vision encoder) uses the same `maya-hy4`
+engine family as Hy4-Flash.
+
+- **Status:** all four Maya GGUFs (including the 43.6 GB Maya-XS 8 GB layout for cards under ~10 GB VRAM), the shared 63.4 GB FP8 Engram n-gram table, 1.32 GB BF16 scales file, and on-demand Q8_0 vision projector (`mmproj`) are live on **[peasantsmith/Hy4.1-Flash-Maya-GGUF](https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF)**.
+- **Setup IDs:** `hy4.1-flash-maya-xs` (44.8 GB standard trunk, or 43.6 GB 8 GB layout auto-selected under ~10 GB VRAM), `hy4.1-flash-maya-s` (53.0 GB trunk), `hy4.1-flash-maya-m` (68.4 GB trunk), `hy4.1-flash-maya-l` (89.5 GB trunk). Legacy `hy4-flash-*` IDs and existing installs continue to work unchanged.
+- **KV cache & refusal ablation:** defaults to 8-bit KV (`--kv q8`) with TP shadow-KV DFly2 streaming up to 1M context, and supports opt-in per-request refusal ablation (`--ablate FILE`, off by default with zero overhead when disabled).
+
 ## Hy4-Flash
 
 The setup also offers **[Hy4-Flash](https://huggingface.co/tencent/Hy4-flash)** (Tencent's Hy4-flash; 220 B
@@ -249,7 +262,7 @@ the [model card](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF).
   VRAM at 4K / 8K context, and about 7.0 / 7.1 GiB at 16K / 32K, where the engine keeps the context's cache in 8
   bits by itself (the setup says so). A card with less than about 7 GB cannot run it.
 - **Set up for your PC:** the setup checks the PC, picks the layout and the context that fit the card (4K to 1M,
-  each offered where it fits the card's VRAM; run end to end up to 32K so far), downloads the model file and
+  each offered where it fits the card's VRAM; run end to end up to 256K so far), downloads the model file and
   the n-gram table from Maya's repo, builds the engine's index of them (the pack) and the engine, and writes
   `maya-hy4-flash-maya-xs.json`. `--model-dir <folder>` uses files you already have (checked by size and sha256).
 - **Tencent's own settings:** temperature 0.9, top-p 1.0, no top-k, with the release's own chat template (inside the
@@ -400,6 +413,32 @@ IQ2_XXS-mix GGUF, or its IQ1_S-mix GGUF where that does not fit: `maya.py --setu
   a tokenizer folder and a run config, then `serve/server.py` ([INKLING2.md](INKLING2.md) section 6). Contributors'
   runs: H200 35 tok/s (Q4_K_XL) and 44.6 (Q3_K_XL), RTX PRO 6000 22 (two: 42). Its engine settings:
   [SETTINGS.md](SETTINGS.md#inkling-2-small).
+
+## Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview)
+
+**[Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)**
+(Mistral AI, Mistral 5 Ecosystem Open-Weight License; 95 B parameters, 7 B active per token, 512 experts a layer, top-10,
+hybrid Gated-Delta-Product + sparse attention, up to 1 M context, built-in MTP drafter) runs on its own engine,
+`maya-nemochonk` (base engine contributed by [@needmorevram](https://github.com/needmorevram)). Supports text and pictures.
+
+| Files | Size | Runs on |
+| --- | ---: | --- |
+| **[NemoChonk-Nano-95B-A7B-Preview · Maya-L](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (two shards; lossless MXFP4 routed experts + BF16 dense weights + inline MTP; plus `3.34 GB` BF16 vision `mmproj`) | 60.0 GB (+ 3.34 GB vision) | NVIDIA (CUDA, built for Volta and newer `sm_70+`; tested on Tesla V100 1/2/3 cards, and by `@needmorevram` on RTX 3090 + RTX 5060 Ti); AMD Gorgon Halo, Halo + RX 7900 XTX mixed lead/helper, and standalone RX 7900 XTX (HIP); Intel Arc B580 on Windows 11 and Linux / WSL2 (SYCL) |
+| **[NemoChonk-Nano-95B-A7B-Preview · Maya-M](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (two shards; `IQ3_S` routed experts + `Q8_0` dense weights + inline MTP; held-out KL `0.0197` vs Maya-L; shares the same `3.34 GB` BF16 vision `mmproj`) | 45.9 GB (+ 3.34 GB vision) | NVIDIA (CUDA, built for `sm_70+`; tested on Tesla V100 1/2/3 cards and NVIDIA L4 `sm_89`); AMD Gorgon Halo, Halo + RX 7900 XTX mixed, and standalone RX 7900 XTX (HIP); Intel Arc B580 on Windows 11 (SYCL) |
+| **[NemoChonk-Nano-95B-A7B-Preview · Maya-S](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (single file; `IQ2_M` routed experts + `Q8_0` dense weights + inline MTP; held-out KL `0.0444` vs Maya-L; shares the same `3.34 GB` BF16 vision `mmproj`) | 38.6 GB (+ 3.34 GB vision) | NVIDIA (CUDA, built for `sm_70+`; tested on Tesla V100 1/2/3 cards); AMD Gorgon Halo, Halo + RX 7900 XTX mixed, and standalone RX 7900 XTX (HIP); Intel Arc (SYCL) |
+
+- **Where the experts live:** all weights stay in VRAM when they fit (for example on two or three 32 GB GPUs with
+  tensor parallel, or on a 96–192 GB unified-memory AMD APU via direct read); on a mixed APU + discrete Radeon PC,
+  the discrete card holds the dense weights, MTP and hottest experts while the APU computes the remaining experts in
+  unified memory; on a single smaller GPU (such as a 24 GB Radeon, 1× V100, or a 12 GB Intel Arc B580), hot experts
+  stay in VRAM (with automatic `.nc_eprof` warm-up across runs) while RAM-resident experts run on the CPU in parallel
+  and cold experts stream from NVMe SSD. Under WSL2, setup defaults to storing the model on native Linux ext4
+  (`~/maya-models`) for full disk throughput.
+- **Drafting:** uses the model's built-in MTP block (`--drafting mtp` / `auto`) with adaptive cost-aware draft depth
+  and fast suffix prompt lookup; every drafted token is verified by the model, keeping greedy answers identical.
+- **Text and pictures:** `mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf` (`3.34 GB`) runs on demand on CUDA, HIP, SYCL, or CPU with zero persistent VRAM held between pictures; one request at a time.
+- **Thinking length and budget:** Mistral 5 Nano thinks at length on hard tasks (a coding answer can take 5,000–6,000 tokens at the default level): leave `max_tokens` unset or at `8,192` or more, pick a lower thinking level, or pass per-request `thinking_budget` (alias `reasoning_budget`; `0` disables the cap for that request) and optional `answer_reserve` on `/v1/chat/completions`, `/v1/responses`, or `/v1/messages` to cap thinking and reserve tokens for the final answer without changing the server default. On Anthropic `/v1/messages`, `thinking.budget_tokens` selects the reasoning effort level (`<2048` low, `<8192` high, `>=8192` max); add `thinking_budget` / `reasoning_budget` if you also want a numeric token cap.
+- **Refusal ablation (opt-in):** setup downloads the pinned single direction file (layer 25, scale `1.75`, shared across Maya-L, Maya-M, and Maya-S) and leaves it **off by default** (bit-identical to plain runs when off); switch it on from the **Models** page or per request with `"ablate"`.
 
 ## Community quants of GLM-5.3-Flash
 

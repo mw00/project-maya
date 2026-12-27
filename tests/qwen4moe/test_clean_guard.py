@@ -425,6 +425,24 @@ class LicenceTest(GuardCase):
         self.assertEqual(r.returncode, 1 if listed else 0,
                          f"expected exit {1 if listed else 0}, got {r.returncode}:\n{r.stderr[-500:]}")
 
+    def test_5_nemochonk_licence_copies(self):
+        q4_lic = ("Project Maya Attribution License 1.0\n\n"
+                  "Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya\n")
+        nc_lic = q4_lic.replace("Qwen4 engine by", "Mistral 5 Nano engine by")
+        files = {"LICENSE": "MIT License\n\nPermission is hereby granted, free of charge.\n",
+                 "src/qwen4moe/LICENSE": q4_lic,
+                 "tests/qwen4moe/LICENSE": q4_lic,
+                 "tools/qwen4/LICENSE": q4_lic,
+                 "docs/qwen4moe/LICENSE": q4_lic,
+                 "src/nemochonk/LICENSE": nc_lic,
+                 "tests/nemochonk/LICENSE": nc_lic,
+                 "tools/nemochonk/LICENSE": nc_lic,
+                 "src/nemochonk/nc_ok.cpp": "// " + self.SPDX + "\nint nc_ok();\n"}
+        self.check_tree(files, [])
+        bad = dict(files)
+        bad["tests/nemochonk/LICENSE"] = q4_lic  # wrong engine notice
+        self.check_tree(bad, [("L1", "tests/nemochonk/LICENSE", 0)])
+
 
 class RegressionTest(GuardCase):
     """The Step 1 clean-room review's problems, one test each (P0, P2 to P10), and its controls."""
@@ -686,6 +704,250 @@ ok = importlib.util.spec_from_file_location("q4gguf", Path(__file__).resolve().p
             ("R2", cm, line_of(files[cm], lines[1])),
             ("R2", cm, line_of(files[cm], lines[2])),
             ("R2", cm, line_of(files[cm], "${q4_dep})")),
+        ])
+
+    def test_sibling_provenance_and_negative_controls(self):
+        """Sibling engine files stay in the R4 corpus: only pinned 8-line window digests per exact (clean, sibling)
+        pair pass R4, while novel non-shared Mistral code (exact or renamed, in pinned or new files), wrong-file
+        copies, renamed copies of exact-only code, transitive legacy copies, compat headers, manifest tampering,
+        R1, R2, R3, and L1 all fail."""
+        if ROOT not in sys.path:
+            sys.path.insert(0, ROOT)
+        from tools import check_qwen4moe_clean as guard_mod
+
+        shared_cpp = (
+            "// Project Maya - qwen4moe\n"
+            "static int q4_slot_hash(int layer, int expert, int buckets, int salt) {\n"
+            "    unsigned v = (unsigned) (layer * 131 + expert * 17 + salt);\n"
+            "    v ^= v >> 11;\n"
+            "    v *= 2654435761u;\n"
+            "    v ^= v >> 7;\n"
+            "    if (buckets <= 1) {\n"
+            "        return 0;\n"
+            "    }\n"
+            "    int slot = (int) (v % (unsigned) buckets);\n"
+            "    return slot < 0 ? slot + buckets : slot;\n"
+            "}\n"
+        )
+        # Renamed copy of the exact-only verified function (must fail when only exact digests are pinned)
+        shared_cpp_renamed = (
+            "// Project Maya - qwen4moe\n"
+            "static int alt_bucket_id(int lyr, int exp_id, int nb, int seed) {\n"
+            "    unsigned h = (unsigned) (lyr * 131 + exp_id * 17 + seed);\n"
+            "    h ^= h >> 11;\n"
+            "    h *= 2654435761u;\n"
+            "    h ^= h >> 7;\n"
+            "    if (nb <= 1) {\n"
+            "        return 0;\n"
+            "    }\n"
+            "    int idx = (int) (h % (unsigned) nb);\n"
+            "    return idx < 0 ? idx + nb : idx;\n"
+            "}\n"
+        )
+        # A second shared function whose identifiers were renamed in the sibling (exercises verified renamed digests)
+        shared_ren_q4 = (
+            "static int q4_wrap_idx(int pos, int cap, int step, int tag) {\n"
+            "    int cur = pos + step;\n"
+            "    if (cur >= cap) {\n"
+            "        cur -= cap;\n"
+            "    }\n"
+            "    int mix = (cur * 7) ^ tag;\n"
+            "    if (mix < 0) {\n"
+            "        mix = -mix;\n"
+            "    }\n"
+            "    return mix % (cap > 0 ? cap : 1);\n"
+            "}\n"
+        )
+        shared_ren_nc = (
+            "static int nc_wrap_idx(int off, int lim, int inc, int salt) {\n"
+            "    int nxt = off + inc;\n"
+            "    if (nxt >= lim) {\n"
+            "        nxt -= lim;\n"
+            "    }\n"
+            "    int key = (nxt * 7) ^ salt;\n"
+            "    if (key < 0) {\n"
+            "        key = -key;\n"
+            "    }\n"
+            "    return key % (lim > 0 ? lim : 1);\n"
+            "}\n"
+        )
+        novel_nc_cpp = (
+            "static float nc_novel_score(const float * src, int n, float bias, int stride) {\n"
+            "    float acc = bias;\n"
+            "    for (int i = 0; i < n; ++i) {\n"
+            "        float v = src[i * stride] * 0.5f + bias;\n"
+            "        if (v < -2.0f) {\n"
+            "            v = -2.0f;\n"
+            "        }\n"
+            "        acc += v * v * 0.25f;\n"
+            "    }\n"
+            "    return acc / (float) (n > 0 ? n : 1);\n"
+            "}\n"
+        )
+        novel_nc_renamed = (
+            "static float q4_copied_score(const float * buf, int cnt, float off, int step) {\n"
+            "    float sum = off;\n"
+            "    for (int j = 0; j < cnt; ++j) {\n"
+            "        float u = buf[j * step] * 0.5f + off;\n"
+            "        if (u < -2.0f) {\n"
+            "            u = -2.0f;\n"
+            "        }\n"
+            "        sum += u * u * 0.25f;\n"
+            "    }\n"
+            "    return sum / (float) (cnt > 0 ? cnt : 1);\n"
+            "}\n"
+        )
+        future_nc_cpp = (
+            "static int nc_future_stage(int batch, int banks, int active, int cap) {\n"
+            "    int span = batch * banks + active;\n"
+            "    if (span > cap) {\n"
+            "        span = cap - (span & 7);\n"
+            "    }\n"
+            "    int rem = span % (banks > 0 ? banks : 1);\n"
+            "    if (rem < 0) {\n"
+            "        rem += banks;\n"
+            "    }\n"
+            "    return span + rem;\n"
+            "}\n"
+        )
+        shared_py = (
+            "def tile_grid(w, h, patch, merge):\n"
+            "    step = patch * merge\n"
+            "    if step <= 0:\n"
+            "        raise ValueError('bad step')\n"
+            "    nx = (w + step - 1) // step\n"
+            "    ny = (h + step - 1) // step\n"
+            "    total = nx * ny\n"
+            "    return (nx, ny, total, nx * step, ny * step)\n"
+        )
+        compat_h = (
+            "#pragma once\n"
+            "static inline float nc_compat_scale(float x, float lo, float hi, int steps) {\n"
+            "    float span = hi - lo;\n"
+            "    if (span <= 0.0f || steps <= 0) {\n"
+            "        return lo;\n"
+            "    }\n"
+            "    float norm = (x - lo) / span;\n"
+            "    norm = norm < 0.0f ? 0.0f : (norm > 1.0f ? 1.0f : norm);\n"
+            "    int q = (int) (norm * (float) steps + 0.5f);\n"
+            "    return lo + ((float) q / (float) steps) * span;\n"
+            "}\n"
+        )
+        slot_exact, _ = guard_mod._build_window_digests(shared_cpp, "c")
+        _, ren_digests = guard_mod._build_window_digests(shared_ren_q4, "c")
+        py_exact, _ = guard_mod._build_window_digests("# Project Maya - qwen4moe\n" + shared_py, "py")
+        manifest = {
+            "format": 1,
+            "anchor_commit": "223fb900e78bd4bca0eb41e987428686c353c1ce",
+            "window": guard_mod.WINDOW,
+            "pairs": [
+                {
+                    "clean": "src/qwen4moe/q4_slot.cpp",
+                    "sibling": "src/nemochonk/nc_slot.cpp",
+                    "exact": sorted(slot_exact),
+                    "renamed": sorted(ren_digests),
+                },
+                {
+                    "clean": "src/qwen4moe/q4_slot.cpp",
+                    "sibling": "tests/nemochonk/test_slot.cpp",
+                    "exact": sorted(slot_exact),
+                    "renamed": [],
+                },
+                {
+                    "clean": "serve/qwen4moe_vision.py",
+                    "sibling": "serve/nemochonk_vision.py",
+                    "exact": sorted(py_exact),
+                    "renamed": [],
+                },
+            ],
+        }
+        files = base_tree()
+        files[guard_mod.SIBLING_PROVENANCE_FILE] = json.dumps(manifest, indent=2) + "\n"
+        files["CMakeLists.txt"] += "add_library(nc_core STATIC src/nemochonk/nc_slot.cpp)\n"
+        files["src/qwen4moe/q4_slot.cpp"] = shared_cpp + "\n" + shared_ren_q4
+        files["serve/qwen4moe_vision.py"] = "# Project Maya - qwen4moe\n" + shared_py
+        files["tools/qwen4/make_tiny_gguf.py"] = "# Project Maya - qwen4moe\nTAG = 'q4'\n"
+        files["tools/qwen4/vision/make_tiny_hf.py"] = (
+            "# Project Maya - qwen4moe\nfrom tools.qwen4 import make_tiny_gguf as T\n"
+        )
+        files["src/nemochonk/nc_slot.h"] = "#pragma once\nint nc_slot_hash(int a, int b, int c, int d);\n"
+        files["src/nemochonk/nc_slot.cpp"] = shared_cpp + "\n" + shared_ren_nc + "\n" + novel_nc_cpp
+        files["src/nemochonk/nc_future.cpp"] = future_nc_cpp
+        files["tests/nemochonk/test_slot.cpp"] = shared_cpp
+        files["serve/nemochonk_vision.py"] = "# Project Maya - nemochonk\n" + shared_py
+        files["tools/nemochonk/make_tiny_gguf.py"] = "# Project Maya - nemochonk\nTAG = 'nc'\n"
+        files["include/maya/sycl_compat/nemochonk/maya_nc_sycl.h"] = compat_h
+        report = self.check_tree(files, [])
+        self.assertGreaterEqual(report["stats"].get("R4_verified_shared_exact_windows", 0), 2)
+        self.assertGreaterEqual(report["stats"].get("R4_verified_shared_renamed_windows", 0), 1)
+
+        # Negative controls: every prohibited copy or boundary breach must fail
+        dirty = dict(files)
+        dirty["src/qwen4moe/q4_inc_nc.cpp"] = '#include "../nemochonk/nc_slot.h"\n'
+        cm = "cmake/qwen4moe.cmake"
+        dirty[cm] += (
+            "target_link_libraries(q4_core PRIVATE nc_core)\n"
+            'target_sources(q4_core PRIVATE "${_q4_root}/src/nemochonk/nc_slot.cpp")\n'
+        )
+        dirty["tools/qwen4/vision/bad_bare.py"] = "import make_tiny_gguf\n"
+        dirty["tools/qwen4/bad_nc_import.py"] = (
+            "from serve import nemochonk_vision\n"
+            "from tools.nemochonk import make_tiny_gguf\n"
+        )
+        # 1. Novel non-shared Mistral code copied directly after the verified block in the pinned file pair
+        dirty["src/qwen4moe/q4_slot.cpp"] = shared_cpp + "\n" + shared_ren_q4 + "\n" + novel_nc_cpp
+        # 2. Novel non-shared Mistral code copied with identifiers consistently renamed
+        dirty["src/qwen4moe/q4_novel_renamed.cpp"] = "// Project Maya - qwen4moe\n" + novel_nc_renamed
+        # 3. Novel non-shared Mistral code from a future/unlisted file under src/nemochonk/
+        dirty["src/qwen4moe/q4_from_future_nc.cpp"] = "// Project Maya - qwen4moe\n" + future_nc_cpp
+        # 4. Verified shared code copied into a different clean-set file (not in manifest)
+        dirty["src/qwen4moe/q4_wrong_dest.cpp"] = shared_cpp
+        # 5. Renamed copy of verified exact-only code from tests/nemochonk/test_slot.cpp
+        dirty["src/qwen4moe/q4_exact_only_renamed.cpp"] = shared_cpp_renamed
+        # 6. Transitive legacy copy via src/nemochonk/
+        dirty["src/nemochonk/nc_legacy_dup.cpp"] = LEGACY_MIX
+        dirty["src/qwen4moe/q4_via_nc.cpp"] = "// Project Maya - qwen4moe\n" + section(LEGACY_MIX, "float acc", "return rms")
+        # 7. Compat header copy
+        dirty["src/qwen4moe/q4_nc_compat_copy.cpp"] = "// Project Maya - qwen4moe\n" + compat_h
+        self.check_tree(dirty, [
+            ("R1", "src/qwen4moe/q4_inc_nc.cpp", 1),
+            ("R2", cm, line_of(dirty[cm], "PRIVATE nc_core)")),
+            ("R2", cm, line_of(dirty[cm], "nc_slot.cpp")),
+            ("R3", "tools/qwen4/vision/bad_bare.py", 1),
+            ("R3", "tools/qwen4/bad_nc_import.py", 1),
+            ("R3", "tools/qwen4/bad_nc_import.py", 2),
+            ("R4", "src/qwen4moe/q4_slot.cpp", line_of(dirty["src/qwen4moe/q4_slot.cpp"], "static float nc_novel_score")),
+            ("R4", "src/qwen4moe/q4_novel_renamed.cpp", 2),
+            ("R4", "src/qwen4moe/q4_from_future_nc.cpp", 2),
+            ("R4", "src/qwen4moe/q4_wrong_dest.cpp", 2),
+            ("R4", "src/qwen4moe/q4_exact_only_renamed.cpp", 2),
+            ("R4", "src/qwen4moe/q4_via_nc.cpp", 2),
+            ("R4", "src/qwen4moe/q4_nc_compat_copy.cpp", 3),
+        ])
+
+        # 8. Manifest tampering controls: wildcards, non-sibling paths, compat headers, non-clean paths, empty entries
+        tampered = dict(files)
+        tampered[guard_mod.SIBLING_PROVENANCE_FILE] = json.dumps({
+            "format": 1,
+            "anchor_commit": "223fb900e78bd4bca0eb41e987428686c353c1ce",
+            "window": guard_mod.WINDOW,
+            "pairs": [
+                {"clean": "src/qwen4moe/q4_slot.cpp", "sibling": "src/nemochonk/*", "exact": sorted(slot_exact), "renamed": []},
+                {"clean": "src/qwen4moe/q4_slot.cpp", "sibling": "src/core/legacy_mix.cpp", "exact": sorted(slot_exact), "renamed": []},
+                {"clean": "src/qwen4moe/q4_slot.cpp", "sibling": "include/maya/sycl_compat/nemochonk/maya_nc_sycl.h", "exact": sorted(slot_exact), "renamed": []},
+                {"clean": "src/core/legacy_mix.cpp", "sibling": "src/nemochonk/nc_slot.cpp", "exact": sorted(slot_exact), "renamed": []},
+                {"clean": "src/qwen4moe/q4_slot.cpp", "sibling": "src/nemochonk/nc_slot.cpp", "exact": [], "renamed": []},
+            ],
+        }) + "\n"
+        rep = self.check_tree(tampered, [("R4", guard_mod.SIBLING_PROVENANCE_FILE, 0)])
+        manifest_errs = [v for v in rep["violations"] if v["path"] == guard_mod.SIBLING_PROVENANCE_FILE]
+        self.assertGreaterEqual(len(manifest_errs), 5, manifest_errs)
+
+        # 9. Exact-only pinned pair must reject a renamed copy pasted into the same clean file
+        exact_only_bad = dict(files)
+        exact_only_bad["src/qwen4moe/q4_slot.cpp"] = shared_cpp + "\n" + shared_cpp_renamed
+        self.check_tree(exact_only_bad, [
+            ("R4", "src/qwen4moe/q4_slot.cpp", line_of(exact_only_bad["src/qwen4moe/q4_slot.cpp"], "static int alt_bucket_id")),
         ])
 
 

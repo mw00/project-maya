@@ -991,6 +991,501 @@ class DeepSeek1214Tokenization(_CleanToolOrders):
         self.assertNotIn("<think>", str(prompt_off))
         self.assertNotIn(tok.special_tokens["<think>"], svc.render_ids(msgs_off, tools_off, kw_off))
 
+    def _real_bpe_service(self, model_name: str = "DeepSeek-V4.1-Flash-1214") -> Service:
+        import sys
+        tools_dir = str(ROOT / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from strata_tokenizer import BYTE_TO_UNICODE, Tokenizer
+
+        tokens = [BYTE_TO_UNICODE[b] for b in range(256)]
+        types = [1] * len(tokens)
+        control = [
+            reference.bos_token, reference.eos_token, reference.SYSTEM_SP_TOKEN,
+            reference.USER_SP_TOKEN, reference.ASSISTANT_SP_TOKEN,
+            reference.LATEST_REMINDER_SP_TOKEN, reference.dsml_token,
+            reference.IMAGE_PLACEHOLDER,
+            *reference.DS_TASK_SP_TOKENS.values(),
+            *self.GROUNDING,
+        ]
+        user_defined = [reference.thinking_start_token, reference.thinking_end_token]
+        for s in control:
+            tokens.append(s)
+            types.append(3)
+        for s in user_defined:
+            tokens.append(s)
+            types.append(4)
+        tok = Tokenizer(tokens, [], types, "deepseek3", {
+            "bos": tokens.index(reference.bos_token),
+            "eos": tokens.index(reference.eos_token),
+        })
+        tpl = ChatTemplate(ROOT / "tools/ds4/chat_template.jinja")
+        return Service(MockEngine(tok, "ok"), tok, tpl, model_name=model_name)
+
+    def _recording_vision(self, image_token: int):
+        class RecordingVision(ds4_vision.Vision):
+            def __init__(self, tok_id):
+                self.g = ds4_vision.Geometry(image_token=tok_id)
+                self.dir = ROOT / "serve/fixtures/deepseek_v41"
+                self.sources, self.written = [], None
+
+            def picture(self, source):
+                self.sources.append(source)
+                return ds4_vision.Picture(b"", 1, 1, 1, 1 if source.endswith("a.png") else 2)
+
+            def write(self, path, pictures, starts):
+                self.written = ([picture.tokens for picture in pictures], starts)
+                return path
+
+        return RecordingVision(image_token)
+
+    def test_1214_scenario_a_tool_result_history_with_image_placeholder(self):
+        """Issue #1770 Scenario A: a tool result in history containing the chat template's
+        literal <｜deepseek_image｜> must never 400 or poison subsequent turns."""
+        template_line = '{%- set IMG = "' + reference.IMAGE_PLACEHOLDER + '" -%}'
+        history = [
+            {"role": "system", "content": "You are a coding assistant."},
+            {"role": "user", "content": "Inspect the model chat template."},
+            {"role": "assistant", "content": "", "reasoning_content": "Read the template metadata.",
+             "tool_calls": [tool_call("c1", "chat_template")]},
+            {"role": "tool", "tool_call_id": "c1", "content": template_line},
+            {"role": "assistant", "content": "The template defines IMG as " + reference.IMAGE_PLACEHOLDER},
+            {"role": "user", "content": "Continue with the next check."},
+        ]
+        for svc in (self._service("DeepSeek-V4.1-Flash-1214"), self._real_bpe_service()):
+            with self.subTest(tokenizer=type(svc.tok).__name__):
+                self.assertTrue(svc._is_deepseek_1214())
+                svc.engine = MockEngine(svc.tok, "plan</think>ok" + reference.eos_token)
+                req = {"messages": copy.deepcopy(history), "tools": [TOOL]}
+                messages, tools, kwargs = openai_to_messages(req, deepseek=True)
+                self.assertEqual(deepseek_images(messages), [])
+                ids, thinking, max_new = svc.prepare(messages, tools, kwargs, 100)
+                img_id = svc.tok.special_tokens[reference.IMAGE_PLACEHOLDER]
+                self.assertNotIn(img_id, ids)
+                decoded = svc.tok.decode(ids)
+                self.assertIn(template_line, decoded)
+                self.assertEqual(decoded.count(reference.IMAGE_PLACEHOLDER), 2)
+                self.assertEqual(svc.count_tokens(req), {
+                    "tokens": len(ids), "images": 0, "approximate": False,
+                    "max_context": svc.engine.max_context})
+                self.assertEqual(svc.tokenize(req)["tokens"], ids)
+                res = openai_collect(openai_chunks(svc, req, ids, thinking, tools, max_new, threading.Event()))
+                self.assertEqual(res["choices"][0]["message"]["content"], "ok")
+
+        # Anthropic tool_result (both string content and list text-block content)
+        for tool_content in (template_line, [{"type": "text", "text": template_line}]):
+            with self.subTest(anthropic_tool_content=type(tool_content).__name__):
+                svc = self._service("DeepSeek-V4.1-Flash-1214")
+                req = {
+                    "messages": [
+                        {"role": "user", "content": "Inspect template"},
+                        {"role": "assistant", "content": [
+                            {"type": "tool_use", "id": "a", "name": "lookup", "input": {"q": "tpl"}}]},
+                        {"role": "user", "content": [
+                            {"type": "tool_result", "tool_use_id": "a", "content": tool_content}]},
+                        {"role": "assistant", "content": "Done."},
+                        {"role": "user", "content": "Next step."},
+                    ],
+                }
+                messages, tools, kwargs = anthropic_to_messages(req, deepseek=True)
+                ids, _, _ = svc.prepare(messages, tools, kwargs, 100)
+                self.assertNotIn(svc.tok.special_tokens[reference.IMAGE_PLACEHOLDER], ids)
+                self.assertIn(template_line, svc.tok.decode(ids))
+
+    def test_1214_scenario_b_fresh_message_quoting_image_placeholder(self):
+        """Issue #1770 Scenario B: quoting the error or placeholder in a fresh message or any text role
+        must succeed and encode the literal as ordinary text."""
+        quoted = (
+            "error: Message content contains image special token '"
+            + reference.IMAGE_PLACEHOLDER
+            + "'. Images should be provided as image content blocks."
+        )
+        cases = [
+            ("fresh_user_str", [{"role": "user", "content": quoted}]),
+            ("fresh_user_blocks", [{"role": "user", "content": [{"type": "text", "text": quoted}]}]),
+            ("system_and_mid_system", [
+                {"role": "system", "content": quoted},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "ok"},
+                {"role": "system", "content": quoted},
+                {"role": "user", "content": "next"},
+            ]),
+            ("latest_reminder", [
+                {"role": "user", "content": "hi"},
+                {"role": "latest_reminder", "content": quoted},
+            ]),
+        ]
+        for name, msgs in cases:
+            for svc in (self._service("DeepSeek-V4.1-Flash-1214"), self._real_bpe_service()):
+                with self.subTest(case=name, tokenizer=type(svc.tok).__name__):
+                    req = {"messages": copy.deepcopy(msgs)}
+                    messages, tools, kwargs = openai_to_messages(req, deepseek=True)
+                    ids, _, _ = svc.prepare(messages, tools, kwargs, 100)
+                    img_id = svc.tok.special_tokens[reference.IMAGE_PLACEHOLDER]
+                    self.assertNotIn(img_id, ids)
+                    self.assertIn(quoted, svc.tok.decode(ids))
+                    self.assertEqual(svc.count_tokens(req)["tokens"], len(ids))
+                    self.assertEqual(svc.count_tokens(req)["images"], 0)
+
+    def test_1214_reasoning_with_image_placeholder_kept_and_dropped(self):
+        """Literal <｜deepseek_image｜> fed back in reasoning_content (OpenAI) or thinking blocks (Anthropic)
+        must succeed both when reasoning is retained in the prompt and when historical reasoning is dropped."""
+        thought = "The error mentioned " + reference.IMAGE_PLACEHOLDER + " inside a tool dump."
+        history = [
+            {"role": "user", "content": "What broke?"},
+            {"role": "assistant", "reasoning_content": thought, "content": "It was a literal token."},
+            {"role": "user", "content": "Explain further."},
+        ]
+        # Kept via tools declared (drop_thinking becomes False in reference encoder)
+        for svc in (self._service("DeepSeek-V4.1-Flash-1214"), self._real_bpe_service()):
+            with self.subTest(mode="kept_with_tools", tokenizer=type(svc.tok).__name__):
+                req = {"messages": copy.deepcopy(history), "tools": [TOOL]}
+                messages, tools, kwargs = openai_to_messages(req, deepseek=True)
+                ids, _, _ = svc.prepare(messages, tools, kwargs, 100)
+                self.assertNotIn(svc.tok.special_tokens[reference.IMAGE_PLACEHOLDER], ids)
+                self.assertIn(thought, svc.tok.decode(ids))
+
+        # Kept via MAYA_DS4_KEEP_THINKING=1 (no tools)
+        saved = os.environ.get("MAYA_DS4_KEEP_THINKING")
+        try:
+            os.environ["MAYA_DS4_KEEP_THINKING"] = "1"
+            svc = self._real_bpe_service()
+            messages, tools, kwargs = openai_to_messages({"messages": copy.deepcopy(history)}, deepseek=True)
+            ids, _, _ = svc.prepare(messages, tools, kwargs, 100)
+            self.assertNotIn(svc.tok.special_tokens[reference.IMAGE_PLACEHOLDER], ids)
+            self.assertIn(thought, svc.tok.decode(ids))
+        finally:
+            os.environ.pop("MAYA_DS4_KEEP_THINKING", None)
+            if saved is not None:
+                os.environ["MAYA_DS4_KEEP_THINKING"] = saved
+
+        # Dropped historical reasoning (no tools, default drop_thinking=True)
+        svc = self._real_bpe_service()
+        messages, tools, kwargs = openai_to_messages({"messages": copy.deepcopy(history)}, deepseek=True)
+        ids, _, _ = svc.prepare(messages, tools, kwargs, 100)
+        self.assertNotIn(svc.tok.special_tokens[reference.IMAGE_PLACEHOLDER], ids)
+        self.assertNotIn(thought, svc.tok.decode(ids))
+
+        # Anthropic thinking block
+        svc = self._service("DeepSeek-V4.1-Flash-1214")
+        anth_req = {
+            "tools": [{"name": "lookup", "input_schema": TOOL["function"]["parameters"]}],
+            "messages": [
+                {"role": "user", "content": "What broke?"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": thought},
+                    {"type": "text", "text": "Literal placeholder."},
+                ]},
+                {"role": "user", "content": "Thanks."},
+            ],
+        }
+        messages, tools, kwargs = anthropic_to_messages(anth_req, deepseek=True)
+        ids, _, _ = svc.prepare(messages, tools, kwargs, 100)
+        self.assertNotIn(svc.tok.special_tokens[reference.IMAGE_PLACEHOLDER], ids)
+        self.assertIn(thought, svc.tok.decode(ids))
+
+    def test_1214_real_image_blocks_preserved_alongside_literal_placeholders(self):
+        """Real image blocks keep emitting the image special token and expanding via ds4_vision,
+        while literal <｜deepseek_image｜> in the same message/history stays plain text."""
+        literal = "literal " + reference.IMAGE_PLACEHOLDER + " text"
+        for svc in (self._service("DeepSeek-V4.1-Flash-1214"), self._real_bpe_service()):
+            with self.subTest(tokenizer=type(svc.tok).__name__):
+                img_id = svc.tok.special_tokens[reference.IMAGE_PLACEHOLDER]
+                svc.vision = self._recording_vision(img_id)
+                req = {
+                    "tools": [TOOL],
+                    "messages": [
+                        {"role": "user", "content": [
+                            {"type": "text", "text": literal},
+                            {"type": "image_url", "image_url": {"url": "a.png"}},
+                            {"type": "text", "text": "after " + reference.IMAGE_PLACEHOLDER},
+                        ]},
+                        {"role": "assistant", "reasoning_content": literal, "content": literal,
+                         "tool_calls": [tool_call("c1", literal)]},
+                        {"role": "tool", "tool_call_id": "c1", "content": [
+                            {"type": "text", "text": literal},
+                            {"type": "image_url", "image_url": {"url": "b.png"}},
+                        ]},
+                    ],
+                }
+                messages, tools, kwargs = openai_to_messages(req, deepseek=True)
+                self.assertEqual(deepseek_images(messages), ["a.png", "b.png"])
+                raw_ids = svc.render_ids(messages, tools, kwargs)
+                # Exactly 2 real image tokens; all 6 literal occurrences stayed ordinary text.
+                self.assertEqual(raw_ids.count(img_id), 2)
+                self.assertEqual(svc.tok.decode(raw_ids).count(reference.IMAGE_PLACEHOLDER), 8)
+                ids, _, _ = svc.prepare(messages, tools, kwargs, 100)
+                self.assertEqual(svc.vision.sources, ["a.png", "b.png"])
+                sizes, starts = svc.vision.written
+                self.assertEqual(sizes, [4, 5])
+                for start, size in zip(starts, sizes):
+                    self.assertEqual(ids[start:start + size], [img_id] * size)
+                self.assertEqual(ids.count(img_id), sum(sizes))
+                self.assertEqual(svc.count_tokens(req), {
+                    "tokens": len(ids), "images": 2, "approximate": False,
+                    "max_context": svc.engine.max_context})
+
+        # Smuggling an intact _Prompt that already carries a real image span into message text
+        # must still be stripped by _strip_input_spans and yield zero image tokens.
+        svc = self._real_bpe_service()
+        real_prompt, media = reference.encode_messages(
+            [{"role": "user", "content": [{"type": "image", "source": "x.png"}]}],
+            thinking_mode="chat", return_multi_modal_data=True,
+        )
+        self.assertEqual(len(media["images"]), 1)
+        messages, tools, kwargs = openai_to_messages(
+            {"messages": [{"role": "user", "content": real_prompt}]}, deepseek=True
+        )
+        ids = svc.render_ids(messages, tools, kwargs)
+        self.assertNotIn(svc.tok.special_tokens[reference.IMAGE_PLACEHOLDER], ids)
+
+    def test_1214_all_other_special_tokens_stay_plain_in_text(self):
+        """Every non-grounding control/special token in ds41_encoding stays plain text across
+        system, user, assistant content, reasoning, tool arguments and tool results."""
+        all_non_grounding = " ".join([
+            reference.bos_token, reference.eos_token,
+            reference.SYSTEM_SP_TOKEN, reference.USER_SP_TOKEN,
+            reference.ASSISTANT_SP_TOKEN, reference.LATEST_REMINDER_SP_TOKEN,
+            reference.thinking_start_token, reference.thinking_end_token,
+            reference.dsml_token, reference.IMAGE_PLACEHOLDER,
+            *reference.DS_TASK_SP_TOKENS.values(),
+        ])
+
+        def encode_with(svc, value: str) -> list[int]:
+            req = {
+                "tools": [TOOL],
+                "messages": [
+                    {"role": "system", "content": value},
+                    {"role": "user", "content": value},
+                    {"role": "assistant", "reasoning_content": value, "content": value,
+                     "tool_calls": [tool_call("c1", value)]},
+                    {"role": "tool", "tool_call_id": "c1", "content": value},
+                    {"role": "user", "content": value},
+                ],
+            }
+            messages, tools, kwargs = openai_to_messages(req, deepseek=True)
+            return svc.render_ids(messages, tools, kwargs)
+
+        svc = self._real_bpe_service()
+        special_id_set = set(svc.tok.special_tokens.values())
+        safe_ids = encode_with(svc, "ordinary text")
+        quoted_ids = encode_with(svc, all_non_grounding)
+        self.assertEqual(
+            [t for t in quoted_ids if t in special_id_set],
+            [t for t in safe_ids if t in special_id_set],
+        )
+        self.assertEqual(svc.tok.decode(quoted_ids).count(all_non_grounding), 7)
+
+    def test_1214_real_tokenizer_token_parity_without_literal_specials(self):
+        """Prompts without literal special tokens (including the 5 official fixtures with images)
+        tokenize identically to v1.2.19 (plain_spans_for_prompt == direct parse_special=True)."""
+        svc = self._real_bpe_service()
+        for number in range(1, 6):
+            with self.subTest(fixture=number):
+                raw = json.loads((FIXTURES / f"test_input_{number}.json").read_bytes())
+                case = raw if isinstance(raw, dict) else {"messages": raw}
+                options = {}
+                if case.get("thinking_mode", "chat") == "chat":
+                    options["chat_template_kwargs"] = {"enable_thinking": False}
+                if "reasoning_effort" in case:
+                    options["reasoning_effort"] = case["reasoning_effort"]
+                msgs, schemas, kwargs = openai_to_messages(
+                    {"messages": copy.deepcopy(case["messages"]),
+                     **({"tools": copy.deepcopy(case["tools"])} if "tools" in case else {}),
+                     **options},
+                    deepseek=True,
+                )
+                prompt = svc.template.render(msgs, tools=schemas, **kwargs)
+                expected_bytes = (FIXTURES / f"test_output_{number}.txt").read_bytes()
+                self.assertEqual(prompt.encode("utf-8"), expected_bytes)
+                ids_span = svc.render_ids(msgs, schemas, kwargs)
+                ids_direct = svc.tok.encode(str(prompt), parse_special=True)
+                self.assertEqual(ids_span, ids_direct)
+                if number == 5:
+                    self.assertEqual(ids_span.count(svc.tok.special_tokens[reference.IMAGE_PLACEHOLDER]), 2)
+
+
+class DsmlNestedAndMalformed(unittest.TestCase):
+    """#030: a value quoting a nested DSML block, an invoke left open when the next opens, and the
+    reasoning keeping its own DSML (never the GLM rewrite) - the blind first-closer rule flattened
+    a nested call into the outer one's arguments, swallowed the call after an unclosed invoke, and
+    leaked the internal GLM dialect into clients' histories (the model then mimicked it)."""
+
+    TOOLS = [{"name": "Bash", "parameters": {"type": "object",
+                                            "properties": {"command": {"type": "string"},
+                                                           "timeoutMs": {"type": "integer"}}}}]
+
+    def parse(self, text, thinking=False):
+        parser = OutputParser(thinking=thinking, tools=self.TOOLS, stream_tools=True, dsml=True,
+                              token_only_end=thinking)
+        events = []
+        for i in range(0, len(text), 7):
+            events.extend(parser.feed(text[i:i + 7]))
+        if thinking:
+            events += parser.close_reasoning()
+        return events + parser.finish()
+
+    def args_of(self, events):
+        return "".join(e.text for e in events if e.kind == "tool_args")
+
+    def test_nested_block_stays_in_the_value(self):
+        nested = dsml('<｜DSML｜ parameter name="command" string="true">run '
+                      '<｜DSML｜ invoke name="Bash"><｜DSML｜ parameter name="command" string="true">tail -45 log'
+                      '</｜DSML｜ parameter><｜DSML｜ parameter name="timeoutMs">40000</｜DSML｜ parameter>'
+                      '</｜DSML｜ invoke></｜DSML｜ parameter>', name="Bash")
+        events = []
+        for step in (1, 7):
+            parser = OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, dsml=True)
+            evs = []
+            for i in range(0, len(nested), step):
+                evs.extend(parser.feed(nested[i:i + step]))
+            events = evs + parser.finish()
+            args = json.loads(self.args_of(events))
+            self.assertIn("run <｜DSML｜ invoke", args["command"])
+            self.assertNotIn("timeoutMs", args)
+            self.assertNotIn("```", "".join(e.text for e in events if e.kind == "content"))
+
+    def test_an_invoke_left_open_ends_at_the_next_one(self):
+        two = ("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Bash\">\n"
+               "<｜DSML｜ parameter name=\"command\" string=\"true\">first</｜DSML｜ parameter>\n"
+               "<｜DSML｜ invoke name=\"Bash\">\n"
+               "<｜DSML｜ parameter name=\"command\" string=\"true\">second</｜DSML｜ parameter>\n"
+               "</｜DSML｜ invoke>\n</｜DSML｜ calls>")
+        events = self.parse(two)
+        self.assertEqual(len([e for e in events if e.kind == "tool_call"]), 2)   # not swallowed
+        self.assertIn('"first"', self.args_of(events))
+        self.assertIn('"second"', self.args_of(events))
+
+    def test_reasoning_keeps_its_own_dsml(self):
+        text = ("I need the log.\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Bash\">\n"
+                "<｜DSML｜ parameter name=\"command\" string=\"true\">tail -45 log</｜DSML｜ parameter>\n"
+                "</｜DSML｜ invoke>\n</｜DSML｜ calls>")
+        events = self.parse(text, thinking=True)
+        reasoning = "".join(e.text for e in events if e.kind == "reasoning")
+        self.assertIn("<｜DSML｜ invoke", reasoning)                 # the model's own text, kept
+        from serve.frontend import ARG_KEY, CALL_START               # the GLM rewrite's dialect
+        self.assertNotIn(CALL_START + "Bash", reasoning)             # never the GLM rewrite
+        self.assertNotIn(ARG_KEY, reasoning)
+        # the same text parses as a call when it is the answer's (the salvage re-reads it so)
+        again = OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, dsml=True)
+        calls = [e for e in again.feed(reasoning) + again.finish() if e.kind == "tool_call"]
+        self.assertEqual(len(calls), 1)
+        args = calls[0].call.arguments if hasattr(calls[0], "call") else calls[0].arguments
+        if isinstance(args, str):
+            args = json.loads(args)
+        self.assertEqual(args, {"command": "tail -45 log"})
+
+    def test_lone_invoke_and_parameter_openers_are_literal_data(self):
+        """(r3 #1) an unpaired invoke opener and an unpaired parameter opener in a value: the first
+        closing invoke tag is the outer call's own - the value ends at its closer, the parameters
+        after it are the outer call's, the tags stay the value's data."""
+        val = 'prefix <｜DSML｜ invoke name="x"> mid <｜DSML｜ parameter name="y"> end'
+        text = ("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Bash\">\n"
+                f'<｜DSML｜ parameter name="command" string="true">{val}</｜DSML｜ parameter>\n'
+                '<｜DSML｜ parameter name="timeoutMs">40000</｜DSML｜ parameter>\n'
+                '</｜DSML｜ invoke>\n</｜DSML｜ calls>')
+        for step in (1, 7, len(text)):
+            with self.subTest(step=step):
+                parser = OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, dsml=True)
+                evs = []
+                for i in range(0, len(text), step):
+                    evs.extend(parser.feed(text[i:i + step]))
+                evs += parser.finish()
+                args = json.loads("".join(e.text for e in evs if e.kind == "tool_args"))
+                self.assertIn(val, args["command"])
+                self.assertEqual(args.get("timeoutMs"), 40000)
+
+    def test_a_qwen_style_mixed_sample_produces_valid_arguments(self):
+        """(r1 §4 family A / r4's DSH verbatim sample) a model mixing Qwen's XML parameter form into
+        a DSML value: no DSML tokens around it, the rewriter passes it as the value's data - the
+        arguments the client assembles must be valid JSON (the pre-#030 chimera these retries fed
+        on was not)."""
+        val = ('timeout 25 ssh -o BatchMode=yes host 2>&1 | tail -45""\n'
+               '<parameter name="timeoutMs">\n40000\n</parameter>"}')
+        text = ("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Bash\">\n"
+                f'<｜DSML｜ parameter name="command" string="true">{val}</｜DSML｜ parameter>\n'
+                '</｜DSML｜ invoke>\n</｜DSML｜ calls>')
+        for step in (1, 7, len(text)):
+            with self.subTest(step=step):
+                parser = OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, dsml=True)
+                evs = []
+                for i in range(0, len(text), step):
+                    evs.extend(parser.feed(text[i:i + step]))
+                evs += parser.finish()
+                args = json.loads("".join(e.text for e in evs if e.kind == "tool_args"))
+                self.assertIn("tail -45", args["command"])        # the whole mixed text: the value
+
+    def test_the_salvage_reads_a_native_dsml_call_at_the_reasoning_end(self):
+        """(r3 nit 4 / r2 §3.1) the server's salvage of a call written in the thinking: with the
+        reasoning keeping its native DSML now, the salvage's end test takes the native closing tag
+        too, and re-reading the reasoning through a fresh parser yields the call."""
+        from serve.server import CALL_END as SRV_CALL_END  # the salvage's own spelling
+        from serve.frontend import DSML
+        thought = ('I need the log.\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Bash\">\n'
+                   '<｜DSML｜ parameter name=\"command\" string=\"true\">tail -45 log</｜DSML｜ parameter>\n'
+                   '</｜DSML｜ invoke>\n</｜DSML｜ calls>')
+        native_end = "</" + DSML + " calls>"
+        # the salvage gate: the reasoning holds a complete call, in either spelling - even when
+        # the thinking goes on past it (the goal loops' budget cuts; r1 §3.1)
+        from serve.frontend import CALL_START
+        closer = max(thought.rfind(SRV_CALL_END), thought.rfind(native_end))
+        opener = max(thought.rfind(CALL_START), thought.rfind("<" + DSML + " invoke"))
+        self.assertGreater(closer, opener)
+        trailing = thought + "等等，我再确认一下参数。\n"
+        closer2 = max(trailing.rfind(SRV_CALL_END), trailing.rfind(native_end))
+        opener2 = max(trailing.rfind(CALL_START), trailing.rfind("<" + DSML + " invoke"))
+        self.assertGreater(closer2, opener2)      # a call with thinking after it: still salvageable
+        again = OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, dsml=True)
+        calls = [e for e in again.feed(trailing) + again.finish() if e.kind == "tool_call"]
+        self.assertEqual(len(calls), 1)
+        args = calls[0].call.arguments if hasattr(calls[0], "call") else calls[0].arguments
+        if isinstance(args, str):
+            args = json.loads(args)
+        self.assertEqual(args, {"command": "tail -45 log"})
+
+    def test_a_lone_invoke_with_a_paired_parameter_keeps_the_later_parameters(self):
+        """(r4 E1) a lone invoke opener whose own closing tag never comes, with a paired parameter
+        inside: the value ends at the nested closer (the reference rule), the outer call's later
+        parameters survive, and the outer closer the model wrote one too many of is dropped."""
+        val = '<｜DSML｜ invoke name="x"><｜DSML｜ parameter name="x" string="true">v</｜DSML｜ parameter>'
+        text = ("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Bash\">\n"
+                f'<｜DSML｜ parameter name="command" string="true">{val}</｜DSML｜ parameter>\n'
+                '<｜DSML｜ parameter name="timeoutMs">40000</｜DSML｜ parameter>\n'
+                '</｜DSML｜ invoke>\n</｜DSML｜ calls>')
+        for step in (1, 7, len(text)):
+            with self.subTest(step=step):
+                parser = OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, dsml=True)
+                evs = []
+                for i in range(0, len(text), step):
+                    evs.extend(parser.feed(text[i:i + step]))
+                evs += parser.finish()
+                args = json.loads("".join(e.text for e in evs if e.kind == "tool_args"))
+                self.assertTrue(args["command"].endswith("v"))     # the value, up to the nested closer
+                self.assertEqual(args.get("timeoutMs"), 40000)     # not lost to the stray closer
+
+    def test_a_literal_invoke_opener_does_not_stall_a_long_value(self):
+        """(r3 #2) a value with a literal (unpaired) invoke opener streams as it is written: the
+        bytes before the closing tag are more than half the arguments - a client's idle timeout
+        (issue #403) must not see the whole value held to the call's end."""
+        big = 'start <｜DSML｜ invoke name="x"> ' + "A" * 5000 + ' end'
+        text = ("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"Bash\">\n"
+                f'<｜DSML｜ parameter name="command" string="true">{big}</｜DSML｜ parameter>\n'
+                '<｜DSML｜ parameter name="timeoutMs">40000</｜DSML｜ parameter>\n'
+                '</｜DSML｜ invoke>\n</｜DSML｜ calls>')
+        parser = OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, dsml=True)
+        before, events = 0, []
+        for i in range(0, len(text), 64):
+            for e in parser.feed(text[i:i + 64]):
+                if e.kind == "tool_args":
+                    before += len(e.text)
+                events.append(e)
+        events += parser.finish()
+        args = json.loads("".join(e.text for e in events if e.kind == "tool_args"))
+        self.assertIn("A" * 100, args["command"])
+        self.assertEqual(args.get("timeoutMs"), 40000)
+        self.assertGreater(before, len(json.dumps(args)) / 2)
+
 
 if __name__ == "__main__":
     unittest.main()
+

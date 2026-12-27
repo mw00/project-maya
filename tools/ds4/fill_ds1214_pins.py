@@ -99,6 +99,9 @@ def fill_manifest(manifest: dict, ref: str = "main", token: str | None = None,
     missing: list[str] = []
     out = json.loads(json.dumps(manifest))
     out["revision"] = sha
+    for q in (out.get("quants") or {}).values():
+        if isinstance(q, dict) and "revision" in q:
+            q["revision"] = sha
 
     for _section, fmap in _file_maps(out):
         for rel_path in list(fmap):

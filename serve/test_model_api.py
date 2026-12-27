@@ -110,6 +110,28 @@ class Api(Served):
         self.assertTrue(lines[-1]["done"])
         self.assertIn("hello", "".join(x["message"]["content"] for x in lines[:-1]))
         self.assertTrue(h["Content-Type"].startswith("application/x-ndjson"))
+        # HTTP/1.1 chunked framing + sequential keep-alive reuse over one socket on /api/chat
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=15)
+        try:
+            ports = []
+            for prompt in ("first", "second"):
+                body_req = json.dumps({"model": self.run_name + ":latest", "stream": True,
+                                       "messages": [{"role": "user", "content": prompt}]}).encode()
+                conn.request("POST", "/api/chat", body=body_req, headers={"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                raw = resp.read().decode()
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.version, 11)
+                self.assertEqual((resp.getheader("Transfer-Encoding") or "").lower(), "chunked")
+                self.assertEqual((resp.getheader("X-Accel-Buffering") or "").lower(), "no")
+                evs = [json.loads(x) for x in raw.splitlines() if x.strip()]
+                self.assertTrue(evs[-1]["done"])
+                self.assertIn("hello", "".join(e["message"]["content"] for e in evs[:-1]))
+                ports.append(conn.sock.getsockname()[1])
+            self.assertEqual(len(set(ports)), 1, ports)
+        finally:
+            conn.close()
         s, b = self.req("POST", "/api/generate", {"model": self.run_name, "prompt": "hi", "stream": False})
         self.assertEqual((s, b["done"]), (200, True))
         self.assertIn("hello", b["response"])
@@ -289,6 +311,30 @@ class Pull(Api):
         self.assertEqual(cmd[cmd.index("--models-dir") + 1], "/m")
         self.assertEqual(cmd[cmd.index("--backend") + 1], "hip")
 
+    def test_pull_forces_utf8_for_middle_dot(self):
+        # Issue #2216: on Japanese Windows (cp932), piped stdout without PYTHONIOENCODING=utf-8
+        # crashes with UnicodeEncodeError on U+00B7 (middle dot) in setup/progress lines.
+        script = (
+            "import os, sys\n"
+            "assert os.environ.get('PYTHONIOENCODING') == 'utf-8', os.environ.get('PYTHONIOENCODING')\n"
+            "assert os.environ.get('PYTHONUTF8') == '1', os.environ.get('PYTHONUTF8')\n"
+            "assert sys.stdout.encoding.lower().replace('_', '-') == 'utf-8', sys.stdout.encoding\n"
+            "print('  [ok] files: Hy4.1-Flash \\u00b7 Maya-XS', flush=True)\n"
+            "sys.stdout.write('\\r  1.5 / 3.0 GB (50%) \\u00b7 40 MB/s   ')\n"
+            "sys.stdout.flush()\n"
+            "print('\\n  done', flush=True)\n"
+        )
+        with mock.patch.dict(os.environ, {"PYTHONIOENCODING": "cp932", "PYTHONUTF8": "0"}):
+            pull = model_pull.Pull("glm-maya-s", [sys.executable, "-c", script])
+            pull.proc.wait(timeout=15)
+        deadline = time.time() + 5.0
+        while pull.active() and time.time() < deadline:
+            time.sleep(0.02)
+        snap = pull.snapshot()
+        self.assertEqual(snap["state"], "success", snap)
+        self.assertTrue(any("Hy4.1-Flash \u00b7 Maya-XS" in ln for ln in snap["log"]), snap["log"])
+        self.assertEqual(snap["percent"], 50, snap)
+
 
 class OtherQuantsTest(unittest.TestCase):
     """The Models page's "Other quants": the other files the setup offers, each through the setup's own flags."""
@@ -304,61 +350,88 @@ class OtherQuantsTest(unittest.TestCase):
         sys.path.insert(0, str(model_pull.ROOT))
         import maya
         ds4 = {k for k, _ in model_pull.DS4_OTHER}
-        self.assertEqual(ds4, set(maya.DS4_QUANTS) - set(maya.DS4_MAYA) - set(maya.DS4_BY_HAND))
+        self.assertEqual(ds4, set(maya.DS4_QUANTS) - set(maya.DS4_MAYA) - set(maya.DS4_RETIRED))
+        self.assertEqual({k for k, _ in model_pull.DS4_MANUAL}, set(maya.DS4_RETIRED))
         self.assertEqual(set(model_pull.GLM_EXL3), {k for k in maya.MODELS if maya.is_exl3(k)} - set(maya.MODELS_BY_HAND))
         self.assertIn("exl3", maya.MM3_QUANTS)
-        self.assertEqual(set(model_pull.GATED), set(maya.DS4_ABL))
+        self.assertEqual(set(model_pull.GATED), set())
 
     def test_groups_names_and_notes(self):
         c = {m["id"]: m for m in self.cat()}
         self.assertEqual(c["glm-maya-s"]["group"], "maya")
-        self.assertEqual(c["deepseek-exl3"]["group"], "other")
-        self.assertEqual(c["deepseek-exl3"]["name"], "DeepSeek V4.1 · EXL3 2.9 bpw")
-        self.assertEqual(c["deepseek-exl3-3.5"]["by"], "LibertAIDAI")
-        self.assertEqual(c["deepseek-gguf-q8"]["name"], "DeepSeek V4.1 · UD-Q8_K_XL")
-        self.assertIn("deepseek-gguf-iq1_s", c)
-        self.assertNotIn("deepseek-gguf-q4", c)                   # (by hand only, as in the setup's list)
+        self.assertEqual(c["deepseek-1214-exl3-2.9bpw"]["group"], "other")
+        self.assertEqual(c["deepseek-1214-exl3-2.9bpw"]["name"], "DeepSeek V4.1 1214 · EXL3 2.9 bpw")
+        self.assertEqual(c["deepseek-1214-exl3-2.9bpw"]["by"], "LibertAIDAI")
+        self.assertEqual(c["deepseek-1214-exl3-2.9bpw"]["section"], model_pull.DS4_1214_SECTION)
+        self.assertEqual(c["deepseek-1214-exl3-3.5bpw"]["group"], "other")
+        self.assertEqual(c["deepseek-1214-exl3-3.5bpw"]["name"], "DeepSeek V4.1 1214 · EXL3 3.5 bpw")
+        self.assertEqual(c["deepseek-1214-exl3-3.5bpw"]["by"], "LibertAIDAI")
+        self.assertEqual(c["deepseek-1214-exl3-3.5bpw"]["section"], model_pull.DS4_1214_SECTION)
+        self.assertIn("deepseek-maya-s", c)
+        self.assertIn("deepseek-maya-xs", c)
+        self.assertIn("deepseek-exl3-2.25", c)
+        self.assertIn("deepseek-1214-maya-xs", c)
+        self.assertIn("deepseek-1214-maya-s", c)
+        self.assertIn("deepseek-1214-maya-m", c)
+        self.assertIn("deepseek-1214-ud-q8_k_xl", c)
+        for hidden in ("deepseek-exl3", "deepseek-exl3-3.5",
+                       "deepseek-gguf-q8", "deepseek-gguf-q4", "deepseek-gguf-iq1_s", "deepseek-gguf-iq1_m",
+                       "deepseek-gguf-iq2_xxs", "deepseek-gguf-q2_k_xl", "deepseek-gguf-iq3_xxs",
+                       "deepseek-gguf-iq3_s", "deepseek-gguf-q3_k_xl",
+                       "deepseek-abliterated-128g", "deepseek-abliterated-256g",
+                       "deepseek-1214-ud-iq1_s", "deepseek-1214-ud-iq1_m",
+                       "deepseek-1214-ud-iq2_xxs", "deepseek-1214-ud-q2_k_xl",
+                       "deepseek-1214-ud-iq3_xxs", "deepseek-1214-ud-iq3_s", "deepseek-1214-ud-q3_k_xl"):
+            self.assertNotIn(hidden, c)
         self.assertNotIn("glm-exl3-sc_4.10bpw", c)
-        self.assertIn("HF_TOKEN", c["deepseek-abliterated-128g"]["note"])
         self.assertEqual(c["minimax-exl3"]["name"], "MiniMax M3.1 · EXL3 3.5 bpw")
         self.assertEqual(c["glm-exl3-3.05bpw"]["name"], "GLM-5.3-Flash · EXL3 3.05 bpw")
-        self.assertEqual(c["deepseek-exl3"]["note"], "")
+        self.assertEqual(c["deepseek-1214-exl3-2.9bpw"]["note"], "")
         self.assertEqual(c["glm-exl3-4.05bpw"]["note"], "")         # (the EXL3 quants: no longer experimental)
         ids = [m["id"] for m in self.cat()]
         self.assertEqual(len(ids), len(set(ids)))
 
     def test_backends(self):
         old = {m["id"] for m in self.cat(ccs=(61,))}             # (Pascal only: no EXL3, no DeepSeek GGUFs)
-        self.assertNotIn("deepseek-exl3", old)
+        self.assertNotIn("deepseek-1214-exl3-2.9bpw", old)
+        self.assertNotIn("deepseek-1214-exl3-3.5bpw", old)
         self.assertNotIn("minimax-exl3", old)
-        self.assertNotIn("deepseek-gguf-q8", old)
+        self.assertNotIn("deepseek-1214-maya-m", old)
+        self.assertNotIn("deepseek-1214-ud-q8_k_xl", old)
         self.assertIn("glm-exl3-3.05bpw", old)
-        self.assertIn("deepseek-exl3", {m["id"] for m in self.cat(ccs=())})   # (no GPU readable: the setup's check says)
+        self.assertIn("deepseek-1214-exl3-2.9bpw", {m["id"] for m in self.cat(ccs=())})   # (no GPU readable: the setup's check says)
         amd = {m["id"]: m for m in self.cat("hip", ())}
-        self.assertEqual(amd["deepseek-exl3"]["note"], "")
+        self.assertIn("deepseek-1214-maya-m", amd)
+        self.assertEqual(amd["deepseek-1214-exl3-2.9bpw"]["note"], "")
         self.assertEqual(amd["minimax-exl3"]["note"], "")
+        intel = {m["id"] for m in self.cat("intel", ())}
+        self.assertNotIn("deepseek-1214-maya-m", intel)
+        self.assertNotIn("deepseek-1214-exl3-2.9bpw", intel)
         self.assertEqual({m["group"] for m in self.cat("metal", ())}, {"maya"})
 
     def test_installed(self):
-        (self.root / "maya-ds4.json").write_text(json.dumps(
-            {"exe": "x", "args": ["--pack", "p"], "installer": {"family": "deepseek", "ds4_quant": "exl3-3.5"}}))
+        (self.root / "maya-deepseek-1214-exl3-3.5bpw.json").write_text(json.dumps(
+            {"exe": "x", "args": ["--pack", "p"], "installer": {"family": "deepseek", "ds4_quant": "1214-exl3-3.5"}}))
         c = {m["id"]: m for m in self.cat()}
-        self.assertTrue(c["deepseek-exl3-3.5"]["installed"])
-        self.assertFalse(c["deepseek-exl3"]["installed"])
+        self.assertTrue(c["deepseek-1214-exl3-3.5bpw"]["installed"])
+        self.assertFalse(c["deepseek-1214-exl3-2.9bpw"]["installed"])
 
     def test_setup_commands(self):
         def which(ident, backend="cuda"):
             cmd = model_pull.setup_command(ident, {"installer": {"models_dir": "/m"}, "backend": backend})
             return cmd[cmd.index("--model"):cmd.index("--download-model")], cmd
+        self.assertEqual(which("deepseek-1214-exl3-2.9bpw")[0], ["--model", "deepseek-1214-exl3-2.9bpw"])
+        self.assertEqual(which("deepseek-1214-exl3-3.5bpw")[0], ["--model", "deepseek-1214-exl3-3.5bpw"])
         self.assertEqual(which("deepseek-exl3")[0], ["--model", "DeepSeek-V4.1-Flash-1017", "--ds4-quant", "exl3"])
         self.assertEqual(which("deepseek-exl3-3.5")[0], ["--model", "DeepSeek-V4.1-Flash-1017", "--ds4-quant", "exl3-3.5"])
+        self.assertEqual(which("deepseek-1214-ud-iq3_s")[0], ["--model", "deepseek-1214-ud-iq3_s"])
         self.assertEqual(which("deepseek-gguf-iq3_s")[0], ["--model", "DeepSeek-V4.1-Flash-1017", "--ds4-quant", "gguf-iq3_s"])
         self.assertEqual(which("deepseek-abliterated-256g")[0],
                          ["--model", "DeepSeek-V4.1-Flash-1017", "--ds4-quant", "abliterated-256g"])
         self.assertEqual(which("minimax-exl3")[0], ["--model", "MiniMax-M3.1-Flash", "--mm3-quant", "exl3"])
         self.assertEqual(which("glm-exl3-4.05bpw")[0], ["--model", "EXL3-4.05bpw"])
         self.assertEqual(which("glm-maya-s")[0], ["--model", "glm-maya-s"])
-        _, cmd = which("deepseek-exl3", "hip")
+        _, cmd = which("deepseek-1214-exl3-2.9bpw", "hip")
         self.assertEqual(cmd[cmd.index("--backend") + 1], "hip")
         self.assertEqual(cmd[cmd.index("--models-dir") + 1], "/m")
 
@@ -366,7 +439,7 @@ class OtherQuantsTest(unittest.TestCase):
         """maya.py's own argument check takes each command's --model / --ds4-quant / --mm3-quant."""
         sys.path.insert(0, str(model_pull.ROOT))
         import maya
-        for ident, fam, key, _ in model_pull.OTHER:
+        for ident, fam, key, _ in (*model_pull.OTHER, *model_pull.MANUAL_OTHER):
             cmd = model_pull.setup_command(ident, None)
             a = argparse.Namespace(model=cmd[cmd.index("--model") + 1], ds4_quant=None, mm3_quant=None)
             if "--ds4-quant" in cmd:
@@ -378,46 +451,53 @@ class OtherQuantsTest(unittest.TestCase):
             self.assertIsNone(maya.model_option(a), ident)
 
     def test_hy4_only_its_published_sizes_on_nvidia(self):
-        """Hy4-Flash: a size is listed once its files are uploaded (the setup's data), on NVIDIA from V100 on,
-        AMD HIP and Intel Arc - not on a Mac; pulled by its setup id."""
+        """Hy4.1-Flash replaces legacy Hy4-Flash in the catalog: a size is listed once its files are uploaded
+        (the setup's data), on NVIDIA from V100 on, AMD HIP and Intel Arc - not on a Mac; pulled by its setup id.
+        Legacy hy4-flash-* IDs stay hidden from the catalog but still work when pulled explicitly."""
         hy4 = lambda rows: {m["id"]: m for m in rows if m["family"] == "hy4"}   # noqa: E731
-        with mock.patch.object(model_pull, "_hy4_downloads", return_value={}):
+        with mock.patch.object(model_pull, "_hy4_downloads", return_value={}), \
+                mock.patch.object(model_pull, "_hy4_legacy_ids", return_value=set()):
             self.assertEqual(hy4(self.cat()), {})                              # (nothing uploaded: nothing offered)
             with self.assertRaises(ValueError):
-                model_pull.Puller(self.root, lambda i, c: []).start("hy4-flash-maya-xs", None)
-        up = {"maya-xs": {"download_gb": 78.44, "memory_gb": 84, "files": {"a.gguf": 1}, "sha256": {"a.gguf": "0" * 64},
-                          "repo": "peasantsmith/Hy4-Flash-Maya-GGUF", "revision": "abc"}}
+                model_pull.Puller(self.root, lambda i, c: []).start("hy4.1-flash-maya-xs", None)
+        up = {"41-maya-xs": {"download_gb": 109.46, "memory_gb": 52, "files": {"a.gguf": 1}, "sha256": {"a.gguf": "0" * 64},
+                             "repo": "peasantsmith/Hy4.1-Flash-Maya-GGUF", "revision": "abc"}}
         with mock.patch.object(model_pull, "_hy4_downloads", return_value=up):
             got = hy4(self.cat())
-            self.assertEqual(list(got), ["hy4-flash-maya-xs"])                 # (S, M, L: not uploaded)
-            self.assertEqual(got["hy4-flash-maya-xs"], {
-                "id": "hy4-flash-maya-xs", "family": "hy4", "name": "Hy4-Flash · Maya-XS", "group": "maya", "by": "Maya",
-                "note": "reads pictures", "installed": False, "size_gb": 78.4})
-            self.assertIn("hy4-flash-maya-xs", hy4(self.cat(ccs=(70,))))
-            self.assertIn("hy4-flash-maya-xs", hy4(self.cat(ccs=())))          # (no GPU readable: the setup's check says)
+            self.assertEqual(list(got), ["hy4.1-flash-maya-xs"])               # (S, M, L: not uploaded; legacy hidden)
+            self.assertNotIn("hy4-flash-maya-xs", got)
+            self.assertEqual(got["hy4.1-flash-maya-xs"], {
+                "id": "hy4.1-flash-maya-xs", "family": "hy4", "name": "Hy4.1-Flash · Maya-XS", "group": "maya", "by": "Maya",
+                "note": "reads pictures", "installed": False, "size_gb": 109.5})
+            self.assertIn("hy4.1-flash-maya-xs", hy4(self.cat(ccs=(70,))))
+            self.assertIn("hy4.1-flash-maya-xs", hy4(self.cat(ccs=())))        # (no GPU readable: the setup's check says)
             self.assertEqual(hy4(self.cat(ccs=(61,))), {})                     # (Pascal: before maya-hy4's kernels)
-            self.assertIn("hy4-flash-maya-xs", hy4(self.cat("hip", ())))
+            self.assertIn("hy4.1-flash-maya-xs", hy4(self.cat("hip", ())))
             intel_hy4 = hy4(self.cat("intel", ()))
-            self.assertIn("hy4-flash-maya-xs", intel_hy4)
-            self.assertIn("text only", intel_hy4["hy4-flash-maya-xs"]["note"])
+            self.assertIn("hy4.1-flash-maya-xs", intel_hy4)
+            self.assertIn("text only", intel_hy4["hy4.1-flash-maya-xs"]["note"])
             self.assertEqual(hy4(self.cat("metal", ())), {})
-            (self.root / "maya-hy4-flash-maya-xs.json").write_text(json.dumps(
-                {"exe": "maya-hy4", "args": ["--pack", "p"], "installer": {"family": "hy4", "hy4_quant": "maya-xs"}}))
-            self.assertTrue(hy4(self.cat())["hy4-flash-maya-xs"]["installed"])
-        cmd = model_pull.setup_command("hy4-flash-maya-xs", {"installer": {"models_dir": "/m"}})
-        self.assertEqual(cmd[cmd.index("--model"):cmd.index("--download-model")], ["--model", "hy4-flash-maya-xs"])
+            (self.root / "maya-hy4.1-flash-maya-xs.json").write_text(json.dumps(
+                {"exe": "maya-hy4", "args": ["--pack", "p"], "installer": {"family": "hy4", "hy4_quant": "41-maya-xs"}}))
+            self.assertTrue(hy4(self.cat())["hy4.1-flash-maya-xs"]["installed"])
+        cmd = model_pull.setup_command("hy4.1-flash-maya-xs", {"installer": {"models_dir": "/m"}})
+        self.assertEqual(cmd[cmd.index("--model"):cmd.index("--download-model")], ["--model", "hy4.1-flash-maya-xs"])
+        legacy_cmd = model_pull.setup_command("hy4-flash-maya-xs", {"installer": {"models_dir": "/m"}})
+        self.assertEqual(legacy_cmd[legacy_cmd.index("--model"):legacy_cmd.index("--download-model")],
+                         ["--model", "hy4-flash-maya-xs"])
+        self.assertIn("hy4-flash-maya-xs", model_pull._hy4_legacy_ids())
 
     def test_hy4_downloads_read_from_the_setup(self):
-        """_hy4_downloads: maya.py's own table - the published sizes only; a setup without it offers none."""
+        """_hy4_downloads: maya.py's own Hy4.1-Flash table - the published sizes only; a setup without it offers none."""
         sys.path.insert(0, str(model_pull.ROOT))
         import maya
-        entry = {"download_gb": 78.4, "memory_gb": 84, "files": {}, "sha256": {}, "repo": "r", "revision": "c"}
-        with mock.patch.object(maya, "HY4_QUANTS", {"maya-xs": "Hy4-Flash-Maya-XS", "maya-s": "Hy4-Flash-Maya-S"},
+        entry = {"download_gb": 109.5, "memory_gb": 52, "files": {}, "sha256": {}, "repo": "r", "revision": "c"}
+        with mock.patch.object(maya, "HY41_QUANTS", {"41-maya-xs": "Hy4.1-Flash-Maya-XS", "41-maya-s": "Hy4.1-Flash-Maya-S"},
                                create=True), \
-                mock.patch.object(maya, "hy4_published", lambda k: k == "maya-xs", create=True), \
+                mock.patch.object(maya, "hy4_published", lambda k: k == "41-maya-xs", create=True), \
                 mock.patch.object(maya, "hy4_entry", lambda k: dict(entry, key=k), create=True):
-            self.assertEqual(model_pull._hy4_downloads(), {"maya-xs": dict(entry, key="maya-xs")})
-        with mock.patch.object(maya, "HY4_QUANTS", {"maya-xs": "x"}, create=True), \
+            self.assertEqual(model_pull._hy4_downloads(), {"41-maya-xs": dict(entry, key="41-maya-xs")})
+        with mock.patch.object(maya, "HY41_QUANTS", {"41-maya-xs": "x"}, create=True), \
                 mock.patch.object(maya, "hy4_published", mock.Mock(side_effect=SystemExit(1)), create=True):
             self.assertEqual(model_pull._hy4_downloads(), {})
 
@@ -425,8 +505,25 @@ class OtherQuantsTest(unittest.TestCase):
         slot = model_pull.Puller(self.root, lambda ident, cfg: [sys.executable, "-c", "print('ok')"])
         p = slot.start("deepseek-exl3", {"backend": "cuda"})
         p.proc.wait(10)
+        # Hidden 1017 & low-bit 1214 GGUFs stay out of /api/catalog, but /api/pull accepts exact manual ids on supported backends.
+        with mock.patch.object(model_pull, "_nvidia_ccs", return_value=[86]):
+            for ident in ("deepseek-gguf-q4", "deepseek-gguf-q8", "deepseek-gguf-iq1_m",
+                          "deepseek-abliterated-128g", "deepseek-abliterated-256g",
+                          "deepseek-1214-ud-iq1_s", "deepseek-1214-ud-iq1_m",
+                          "deepseek-1214-ud-iq2_xxs", "deepseek-1214-ud-q2_k_xl",
+                          "deepseek-1214-ud-iq3_xxs", "deepseek-1214-ud-iq3_s", "deepseek-1214-ud-q3_k_xl"):
+                p = slot.start(ident, {"backend": "cuda"})
+                p.proc.wait(10)
+                t0 = time.monotonic()
+                while p.active() and time.monotonic() - t0 < 5.0:
+                    time.sleep(0.02)
+                self.assertEqual(p.snapshot()["state"], "success", ident)
         with self.assertRaises(ValueError):
-            model_pull.Puller(self.root, lambda i, c: []).start("deepseek-gguf-q4", None)
+            model_pull.Puller(self.root, lambda i, c: []).start("deepseek-gguf-q8", {"backend": "metal"})
+        with self.assertRaises(ValueError):
+            model_pull.Puller(self.root, lambda i, c: []).start("deepseek-1214-ud-iq1_s", {"backend": "intel"})
+        with self.assertRaises(ValueError):
+            model_pull.Puller(self.root, lambda i, c: []).start("deepseek-gguf-nope", None)
 
     def test_inkling_2_mini_note(self):
         """Inkling-2-Mini (maya-ik2): Maya's Maya-L among Maya's, unsloth's UD-Q4_K_XL (the setup's file before

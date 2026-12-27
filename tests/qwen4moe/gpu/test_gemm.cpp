@@ -30,6 +30,8 @@
 #if defined(Q4_GPU_SYCL)
 #    include "../../../src/qwen4moe/sycl/q4s_gemm.cpp"
 #    include "../../../src/qwen4moe/sycl/q4s_gemv.cpp"  // the canonical GEMV's column, for the cross-check
+#elif defined(Q4_TEST_METAL)  // tests/qwen4moe/metal/test_gemm_metal.cpp: the Metal launchers
+#    include "metal/q4t_metal.h"
 #else
 #    include "../../../src/qwen4moe/gpu/q4g_gemm.cu"
 #    include "../../../src/qwen4moe/gpu/q4g_gemv.cu"  // the canonical GEMV's column, for the cross-check
@@ -823,6 +825,10 @@ std::vector<uint8_t> fast_weight(q4t::rng & r, uint32_t t, int64_t n_in, int64_t
 }
 
 Q4T_CASE(fast_f16) {
+#if defined(Q4_TEST_METAL)
+    q4t::note("fast_f16: not built on Metal (the canonical path only)");
+    return;
+#endif
     q4t::rng       r(0x6e3e0003);
     // F32: rows near 1e6 that overflow F16 unless the row is scaled (fast_weight)
     const uint32_t types[] = {q4::T_Q4_K, q4::T_Q6_K, q4::T_Q8_0, q4::T_IQ1_S, q4::T_F16, q4::T_F32};
@@ -893,6 +899,10 @@ Q4T_CASE(fast_f16) {
 }
 
 Q4T_CASE(mma) {
+#if defined(Q4_TEST_METAL)
+    q4t::note("mma: not built on Metal (the canonical path only)");
+    return;
+#endif
     q4t::rng       r(0x6e3e0004);
     const uint32_t types[] = {q4::T_Q4_K, q4::T_Q8_0, q4::T_IQ1_S, q4::T_F16, q4::T_F32};
     const double   eps     = 2e-3;

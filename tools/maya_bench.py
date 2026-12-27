@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import socket
@@ -302,6 +303,29 @@ def gpus_busy_nvidia(apps_csv: str, util_csv: str, ours, windows: bool = False) 
     return out
 
 
+# (a Mac has one GPU and no list of the programs on it without sudo: the I/O registry's utilization is what is read.
+#  The figure is a short average, and a job that works in bursts reads 82, 6, 7 one second apart - so several
+#  readings, and the highest one counts.  The desktop alone reads under 10.)
+METAL_BUSY_PCT = 20       # (the AMD check's line)
+METAL_READS = 4
+METAL_READ_GAP = 0.5      # seconds between two readings
+
+
+def metal_utilization(ioreg_txt: str):
+    """The Mac GPU's 'Device Utilization %' in `ioreg -r -d 1 -w 0 -c IOAccelerator`'s answer; None when it has none."""
+    found = re.findall(r'"Device Utilization %"\s*=\s*(\d+)', ioreg_txt or "")
+    return max(int(x) for x in found) if found else None
+
+
+def gpus_busy_metal(reads) -> list:
+    """[(0, '82% busy, the highest of 4 readings')] when the highest reading is 20 or more; a reading of None (ioreg
+    gave no figure) is left out, and with no figure at all the GPU counts as quiet, as before this check."""
+    got = [r for r in reads if r is not None]
+    if not got or max(got) < METAL_BUSY_PCT:
+        return []
+    return [(0, f"{max(got)}% busy, the highest of {len(got)} readings")]
+
+
 def lock_names(backend: str, gpus) -> list:
     """The lock files our run takes: gpu<N> for each NVIDIA GPU it uses, radeon on AMD."""
     if backend == "hip":
@@ -380,7 +404,12 @@ def machine_quiet(backend: str, gpus, lock_note="", lock_ok: bool = False) -> li
         except (ValueError, AttributeError):
             pass
     elif backend == "metal":
-        busy = []
+        reads = []
+        for i in range(METAL_READS):
+            if i:
+                time.sleep(METAL_READ_GAP)
+            reads.append(metal_utilization(_out(["ioreg", "-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"])))
+        busy = gpus_busy_metal(reads)
     else:
         # (compute apps name their GPU by bus id: mapped to nvidia-smi's index first)
         idx, util = {}, []
@@ -455,10 +484,16 @@ def release_locks(taken, note):
 
 
 def gpu_summary(backend: str, found) -> tuple:
-    """('3x Tesla V100-PCIE-32GB', driver) of the GPUs a run uses."""
+    """('3x Tesla V100-PCIE-32GB', driver) of the GPUs a run uses.  On a Mac: the chip with its unified memory
+    ('Apple M4 Max 128 GB') and the macOS release in the driver's place ('macOS 27.3')."""
+    if backend == "metal":
+        g = found[0] if found else {}
+        name, gb = g.get("name") or "Apple GPU", float(g.get("unified_gb") or 0)
+        ver = platform.mac_ver()[0]
+        return (f"{name} {gb:.0f} GB" if gb > 0 else name), (f"macOS {ver}" if ver else "?")
     names = [g.get("name", "?") for g in found]
     if not names:
-        return ("Apple GPU" if backend == "metal" else "?"), "?"
+        return "?", "?"
     groups = []
     for n in dict.fromkeys(names):
         c = names.count(n)

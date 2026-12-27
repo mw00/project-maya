@@ -53,6 +53,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -173,6 +174,13 @@ struct vision_gelu_input {
 };
 using vision_gelu_fn = std::function<void(const vision_gelu_input &)>;
 
+// A picture's encode can be stopped from the outside (a STOP / PAUSE for the request, QUIT): fn() true ends it with
+// vision_stopped at the next layer boundary - the tower reads a large picture for tens of seconds on the CPU.
+using vision_stop_fn = std::function<bool()>;
+struct vision_stopped : std::runtime_error {
+    vision_stopped() : std::runtime_error("the picture read was stopped") {}
+};
+
 struct vision_output {
     int32_t width  = 0;  // the pixels encoded
     int32_t height = 0;
@@ -214,12 +222,14 @@ public:
     int64_t max_rows() const;
 
     // Encodes one still picture whose sides are multiples of factor() (from MMI1, or from prepare()) placed at text
-    // position p0. Throws q4::error for a picture of the wrong size or with too few bytes.
-    vision_output encode(const rgb_image & picture, int32_t p0 = 0);
+    // position p0. Throws q4::error for a picture of the wrong size or with too few bytes; vision_stopped when
+    // `cancel` says so (between blocks).
+    vision_output encode(const rgb_image & picture, int32_t p0 = 0, const vision_stop_fn * cancel = nullptr);
     // Encodes two video frames of the same size merged in time (Qwen-VL's temporal merge: the first frame through the
     // first temporal kernel, the second through the second). A clip's frames are taken in pairs; a last odd frame is
     // encoded alone with encode(), as mtmd does.
-    vision_output encode_frames(const rgb_image & frame0, const rgb_image & frame1, int32_t p0 = 0);
+    vision_output encode_frames(const rgb_image & frame0, const rgb_image & frame1, int32_t p0 = 0,
+                                const vision_stop_fn * cancel = nullptr);
 
     // While set, every named activation of the next encodes is reported (see vision_tensor). nullptr stops it.
     void set_dump(vision_dump_fn fn);

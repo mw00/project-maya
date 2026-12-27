@@ -23,6 +23,8 @@
 
 #if defined(Q4_GPU_SYCL)
 #    include "../../../src/qwen4moe/sycl/q4s_selftest.cpp"
+#elif defined(Q4_TEST_METAL)  // tests/qwen4moe/metal/test_selftest_metal.cpp: the Metal launcher (q4t_metal.h)
+#    include "metal/q4t_metal.h"
 #else
 #    include "../../../src/qwen4moe/gpu/q4g_selftest.cu"
 #endif
@@ -251,7 +253,7 @@ void check_run(int nt, bool struct_form) {
         w3[i] = want.tf[i * Q4K_ST_TF + 3];
     }
     q4t::check_bits(tag + ": tf[0..2] (sum16, max16, shuffles + group-local memory + conversions)", g02, w02);
-#if defined(Q4_GPU_EMU)
+#if defined(Q4_GPU_EMU) && !defined(Q4_TEST_METAL)
     q4t::check_bits(tag + ": tf[3] (math wrappers, the host's library)", g3, w3);
 #else
     double worst = 0.0;
@@ -282,7 +284,31 @@ Q4T_CASE(selftest_nt) {
 Q4T_CASE(selftest_checks) {
     const std::vector<float> x = inputs(512, 7);
     dev_out                  dev(512, x);
-#if defined(Q4_GPU_SYCL)
+#if defined(Q4_TEST_METAL)
+    // the pipeline of the 512-thread kernel launched with 1024 threads, and the shapes the launcher refuses
+    {
+        bool        refused = false;
+        std::string msg;
+        try {
+            q4a_selftest a = dev.args(512);
+            q4t::metal_ops().launch(q4t::metal_launch, "q4m_selftest_512", q4m_grid{ 1u, 1u, 1u }, 1024,
+                                    q4k_selftest_lds_bytes(512), a);
+        } catch (const std::exception & ex) {
+            msg     = ex.what();
+            refused = msg.find("q4m_selftest_512") != std::string::npos;
+        }
+        q4t::record("rejected: the 512-thread pipeline launched with 1024 threads", "R", refused ? 0 : 1, 0, refused,
+                    msg);
+    }
+    for (const int nt : { 1024, 32, 0 }) {
+        Q4T_CHECK(q4g_selftest(nt, n_groups, dev.x.p, dev.tf.p, dev.ti.p, dev.gf.p, dev.gi.p, dev.info.p,
+                               (q4g_stream_t) 0) != Q4G(Success),
+                  "q4m_selftest accepted nt = %d", nt);
+    }
+    Q4T_CHECK(q4g_selftest(64, 0, dev.x.p, dev.tf.p, dev.ti.p, dev.gf.p, dev.gi.p, dev.info.p, (q4g_stream_t) 0) !=
+                  Q4G(Success),
+              "q4m_selftest accepted an empty grid");
+#elif defined(Q4_GPU_SYCL)
     sycl::queue & q = q4t::queue();
     bool          fine = true;
     std::string   msg;

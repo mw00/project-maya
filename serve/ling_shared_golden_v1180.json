@@ -592,7 +592,13 @@
    "draft": [
     "none"
    ],
-   "images": false
+   "images": false,
+   "kv": [
+    "auto",
+    "q8",
+    "nvfp4",
+    "rq4"
+   ]
   },
   "family": "hy4",
   "gpus": [
@@ -612,6 +618,7 @@
    ],
    "images": false,
    "kv": "auto",
+   "parallel": 1,
    "prefill_chunk": null,
    "reserve_gb": null,
    "tp": "auto"
@@ -631,7 +638,13 @@
    "draft": [
     "none"
    ],
-   "images": false
+   "images": false,
+   "kv": [
+    "auto",
+    "q8",
+    "nvfp4",
+    "rq4"
+   ]
   },
   "family": "hy4",
   "gpus": [
@@ -651,6 +664,7 @@
    ],
    "images": false,
    "kv": "auto",
+   "parallel": 1,
    "prefill_chunk": null,
    "reserve_gb": null,
    "tp": "auto"
@@ -668,7 +682,13 @@
    "draft": [
     "none"
    ],
-   "images": false
+   "images": false,
+   "kv": [
+    "auto",
+    "q8",
+    "nvfp4",
+    "rq4"
+   ]
   },
   "family": "hy4",
   "gpus": [
@@ -688,6 +708,7 @@
    ],
    "images": false,
    "kv": "auto",
+   "parallel": 1,
    "prefill_chunk": null,
    "reserve_gb": null,
    "tp": "auto"
@@ -705,7 +726,13 @@
    "draft": [
     "none"
    ],
-   "images": false
+   "images": false,
+   "kv": [
+    "auto",
+    "q8",
+    "nvfp4",
+    "rq4"
+   ]
   },
   "family": "hy4",
   "gpus": [
@@ -725,6 +752,7 @@
    ],
    "images": false,
    "kv": "auto",
+   "parallel": 1,
    "prefill_chunk": null,
    "reserve_gb": null,
    "tp": "auto"
@@ -742,7 +770,13 @@
    "draft": [
     "none"
    ],
-   "images": false
+   "images": false,
+   "kv": [
+    "auto",
+    "q8",
+    "nvfp4",
+    "rq4"
+   ]
   },
   "family": "hy4",
   "gpus": [
@@ -762,6 +796,7 @@
    ],
    "images": false,
    "kv": "auto",
+   "parallel": 1,
    "prefill_chunk": null,
    "reserve_gb": null,
    "tp": "auto"
@@ -779,7 +814,13 @@
    "draft": [
     "none"
    ],
-   "images": false
+   "images": false,
+   "kv": [
+    "auto",
+    "q8",
+    "nvfp4",
+    "rq4"
+   ]
   },
   "family": "hy4",
   "gpus": [
@@ -799,6 +840,7 @@
    ],
    "images": false,
    "kv": "auto",
+   "parallel": 1,
    "prefill_chunk": null,
    "reserve_gb": null,
    "tp": "auto"
@@ -816,7 +858,13 @@
    "draft": [
     "none"
    ],
-   "images": false
+   "images": false,
+   "kv": [
+    "auto",
+    "q8",
+    "nvfp4",
+    "rq4"
+   ]
   },
   "family": "hy4",
   "gpus": [
@@ -836,6 +884,7 @@
    ],
    "images": false,
    "kv": "auto",
+   "parallel": 1,
    "prefill_chunk": null,
    "reserve_gb": null,
    "tp": "auto"
