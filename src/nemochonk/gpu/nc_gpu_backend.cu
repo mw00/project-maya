@@ -26468,6 +26468,7 @@ class cuda_backend final : public backend {
             ar_f16_ = (env_flag("MAYA_NC_AR_F16") != 0);
             ar_buf_.one_stage = (env_flag("MAYA_NC_AR_ONE") == 1) ? 1 : 0;
             if (ar_buf_.one_stage) { std::fprintf(stderr, "nemochonk: MAYA_NC_AR_ONE: one-barrier decode all-reduces\n"); }
+            if (ssd_ahead_late_) { std::fprintf(stderr, "nemochonk: MAYA_NC_SSD_AHEAD_LATE: the NVMe guess follows the helper request\n"); }
             if (f32_rows_wg_ != 8) { std::fprintf(stderr, "nemochonk: MAYA_NC_F32_ROWS_WG: %d rows a workgroup\n", f32_rows_wg_); }
             const int ar_thr = std::min<int>(12, std::max<int>(1, opt.n_threads > 0 ? opt.n_threads : nc::physical_core_count()));
             if (ar_f16_ && (!ar_p2p_
@@ -29414,8 +29415,17 @@ class cuda_backend final : public backend {
         int32_t * ids_d = nullptr;
         float *   wts_d = nullptr;
         int32_t * ids_h = nullptr;      // pinned; read only after a sync that follows its copy
+        cudaEvent_t ev = nullptr;       // MAYA_NC_SSD_AHEAD_LATE: recorded after the copy; ssd_ahead_post waits for it
+        bool      ev_pending = false;
     };
     SsdAheadGuess ssd_ahead_guess_;
+    // MAYA_NC_SSD_AHEAD_LATE=1 (opt-in, with MAYA_NC_SSD_AHEAD=1, the flag-exchange layout MAYA_NC_TP_FLAG_SYNC): the
+    // guess goes out on the lead's stream after the block's request (latent_down and the pack that starts the
+    // helper) instead of before it, so the helper's pass no longer waits for a second router GEMV and top-k.  The
+    // request flag then no longer covers the guess's copy: an event recorded after it does, and ssd_ahead_post waits
+    // for that event before it reads the ids (by then the guess has long run).  The guess only steers page-cache
+    // advice: logits, answers and ring contents are those of the knob off.  Unset / 0: as before
+    bool ssd_ahead_late_ = (env_flag("MAYA_NC_SSD_AHEAD_LATE") == 1);
     // MAYA_NC_SSD_AHEAD_WIDE=N (opt-in, 0..32, with MAYA_NC_SSD_AHEAD=1): the guess takes each row's k + N best experts
     // of the next block, not its k - a wider net for the picks the residual stream moves between blocks, read with the
     // NVMe bandwidth a decode round leaves idle.  Posted rank by rank (every row's best first), so a post that the next
@@ -36800,6 +36810,10 @@ class cuda_backend final : public backend {
         const bool guess = ssd_ahead_guess_.layer != UINT32_MAX && ssd_ahead_guess_.layer == cur.layer_idx + 1 &&
                            ssd_ahead_guess_.T == T;
         if (guess) { ssd_ahead_guess_.layer = UINT32_MAX; }
+        if (ssd_ahead_guess_.ev_pending) {   // (MAYA_NC_SSD_AHEAD_LATE: the copy of the ids read below)
+            ssd_ahead_guess_.ev_pending = false;
+            if (guess) { NCCK(cudaEventSynchronize(ssd_ahead_guess_.ev)); }
+        }
         if (cur.layer_idx + 1 >= n_prim_layers() || cur.layer_idx >= n_layer_) { return; }
         LayerGpu & nx = prim_layer(cur.layer_idx + 1);
         const bool whole = (uint64_t) T * (uint64_t) k_ >= (uint64_t) n_exp_;
@@ -37412,7 +37426,7 @@ class cuda_backend final : public backend {
         complete_ssd_split();     // (as in dispatch_moe_router_and_helper: nothing is left open before this block's
         resolve_ssd_late(lead);   //  pass goes out - an open late check also raises its own done flag here)
         const bool ssd_late = l.has_ssd;   // (tpf_layer_ok: an NVMe block here is a late-check one)
-        if (ssd_ahead_on_) { ssd_ahead_launch_guess(l, w, T, st); }
+        if (ssd_ahead_on_ && !ssd_ahead_late_) { ssd_ahead_launch_guess(l, w, T, st); }
         rs_tick(RS_SSD, st);
         if (!fused_rl) {
             const bool reuse_sc = has_prepped_bf16(w, w.shortcut, T, (int) E_);
@@ -37427,6 +37441,15 @@ class cuda_backend final : public backend {
         tpf_pack_req_signal_kernel<<<1, 256, 0, st>>>(w.latent, w.router_ids, w.router_wts, n_lat, n_kw,
                                                        ex.d_lead_req, tpf_word(0, idx, false), val);
         NCCK(cudaGetLastError());
+        if (ssd_ahead_on_ && ssd_ahead_late_) {   // (MAYA_NC_SSD_AHEAD_LATE: behind the request, its own event)
+            ssd_ahead_launch_guess(l, w, T, st);
+            SsdAheadGuess & g = ssd_ahead_guess_;
+            if (g.layer != UINT32_MAX) {
+                if (g.ev == nullptr) { NCCK(cudaEventCreateWithFlags(&g.ev, cudaEventDisableTiming)); }
+                NCCK(cudaEventRecord(g.ev, st));
+                g.ev_pending = true;
+            }
+        }
         l.last_T_recorded = T;
         l.has_ids_pending = true;
         l.last_req_bf16   = false;
