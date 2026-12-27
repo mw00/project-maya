@@ -3757,9 +3757,10 @@ struct LightCompact {
     int n4 = 0, n8 = 0, n16 = 0;
     bool on = false;
 };
-std::mutex g_lmu;
-std::map<std::pair<int, cudaStream_t>, LightBuf> g_light;
 LightBuf* light_buf(cudaStream_t s, int k) {
+    // Function-local statics so g_light is constructed after GPU runtime singletons and destroyed before them.
+    static std::mutex g_lmu;
+    static std::map<std::pair<int, cudaStream_t>, LightBuf> g_light;
     std::lock_guard<std::mutex> lk(g_lmu);
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
