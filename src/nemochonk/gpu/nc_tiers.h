@@ -905,8 +905,38 @@ inline void run_ssd_jobs(const std::vector<SsdCopyJob> & jobs, bool drop_mmap, b
         if (drop_mmap && !cached) { drop_clean_pages(j.mmap_src, j.nbytes); }
         done();
     };
-    if (jobs.size() < 4) {
-        for (const auto & j : jobs) { run_one(j); }
+    // MAYA_NC_SSD_SPLIT_KB=n (opt-in, 256 .. 65536): each job is cut into pieces of n KiB (cut at multiples of n KiB
+    // of the file, so the pieces' page-cache drops line up) and the pieces go to the reader threads - a decode block
+    // that misses one or two experts (two to four jobs) reads them with every thread instead of one, the drive
+    // seeing that many reads in flight.  The same bytes to the same places: only who reads which part changes
+    static const uint64_t split_b = [] {
+        const char * v = std::getenv("MAYA_NC_SSD_SPLIT_KB");
+        const long kb = v != nullptr ? std::atol(v) : 0;
+        return kb <= 0 ? (uint64_t) 0 : (uint64_t) std::min(65536L, std::max(256L, kb)) * 1024ull;
+    }();
+    std::vector<SsdCopyJob> pieces;
+    const std::vector<SsdCopyJob> * work = &jobs;
+    if (split_b != 0) {
+        for (const SsdCopyJob & j : jobs) {
+            uint64_t done = 0;
+            while (done < j.nbytes) {
+                const uint64_t at   = j.file_off + done;
+                const uint64_t next = (at / split_b + 1) * split_b;   // (the next cut of the file)
+                const uint64_t n    = std::min<uint64_t>(j.nbytes - done, next - at);
+                SsdCopyJob q = j;
+                q.dst      = j.dst + done;
+                q.mmap_src = j.mmap_src != nullptr ? j.mmap_src + done : nullptr;
+                q.file_off = at;
+                q.nbytes   = (size_t) n;
+                pieces.push_back(q);
+                done += n;
+            }
+        }
+        work = &pieces;
+    }
+    const std::vector<SsdCopyJob> & wk = *work;
+    if (wk.size() < 4) {
+        for (const auto & j : wk) { run_one(j); }
         return;
     }
     const unsigned hw = std::max(2u, std::thread::hardware_concurrency());
@@ -916,13 +946,13 @@ inline void run_ssd_jobs(const std::vector<SsdCopyJob> & jobs, bool drop_mmap, b
         const int n = v != nullptr ? std::atoi(v) : 8;
         return (size_t) std::min(32, std::max(1, n));
     }();
-    const size_t nt = std::min<size_t>({jobs.size(), (size_t) hw, max_nt});
+    const size_t nt = std::min<size_t>({wk.size(), (size_t) hw, max_nt});
     std::vector<std::thread> th;
     th.reserve(nt);
     for (size_t t = 0; t < nt; ++t) {
-        th.emplace_back([&jobs, t, nt, &run_one]() {
-            for (size_t i = t; i < jobs.size(); i += nt) {
-                run_one(jobs[i]);
+        th.emplace_back([&wk, t, nt, &run_one]() {
+            for (size_t i = t; i < wk.size(); i += nt) {
+                run_one(wk[i]);
             }
         });
     }
