@@ -1146,7 +1146,9 @@ def apply(cfg: dict, settings: dict) -> dict:
             want_kv = str(s.get("kv") or cur_kv).lower()
             # A form that does not know about a custom/unknown KV mode falls back to "auto";
             # never silently erase that mode on an unrelated settings save.
-            if not (want_kv == "auto" and cur_kv not in ("auto", "f16", "fp16", "q8", "q8_0", "int8", "f32")):
+            # NCKV.custom: a --kv value outside the plain modes (f32, ...), --k/--v, --kv-tail, --kv-kvarn-iters
+            # or a repeated --kv.
+            if not (want_kv == "auto" and NCKV.custom(args)):
                 kv = NCKV.normalize(want_kv)
                 if kv not in NEMOCHONK_KV:
                     raise ValueError("KV cache: auto, F16 or Q8 (int8)")

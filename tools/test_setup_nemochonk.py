@@ -637,6 +637,22 @@ class NemoChonkPlatformSetup(unittest.TestCase):
                     reset = models.apply(cfg, {"kv": "q8"})["args"]
                     self.assertEqual(reset, prefix + ["--kv", "q8"])
 
+    def test_a_form_that_falls_back_to_auto_keeps_a_custom_kv_profile(self):
+        """A form that does not know about the custom KV mode sends "auto" (its default): the custom profile stays,
+        whichever way it is expressed (--k/--v, --kv-tail, an unknown --kv value, f32); an explicit other mode
+        still replaces it."""
+        prefix = ["--backend", "cuda", "--max-context", "524288"]
+        for flags in (["--k", "kvarn4", "--v", "kvarn4"], ["--kv", "q8", "--kv-tail", "128"],
+                      ["--kv", "paged"], ["--kv", "f32"], ["--kv", "q8", "--kv", "q8"]):
+            with self.subTest(flags=flags):
+                cfg = {"exe": "maya-nemochonk", "args": prefix + flags, "gpu": [0]}
+                self.assertEqual(models.shown_settings(cfg)["kv"], "custom")
+                saved = models.apply(cfg, {"kv": "auto"})["args"]
+                self.assertEqual(saved[:len(prefix + flags)], prefix + flags)
+                self.assertEqual(models.shown_settings({**cfg, "args": saved})["kv"], "custom")
+                reset = models.apply(cfg, {"kv": "q8"})["args"]
+                self.assertEqual(reset, prefix + ["--kv", "q8"])
+
     def test_setup_ring_budget_independent_of_prefill_chunk(self):
         flags = ["--k", "kvarn7", "--v", "kvarn7", "--kv-tail", "1024"]
         budget = maya.nemochonk_kv_bytes(32768, "q8") - (8 << 20)
