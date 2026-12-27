@@ -12,15 +12,15 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 
 | | maya | ds4 | mm3 | hy4 | ik2 | ling | distinct |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| flags (this tool) | 129 | 56 | 57 | 59 | 24 | 63 | 270 |
+| flags (this tool) | 129 | 58 | 57 | 59 | 24 | 63 | 272 |
 | flags (plan 3C) | 129 | 54 | 57 | 48 | 24 | 63 | 264 |
 | INFO / STAT keys | 46 | 91 | 39 | 46 | 42 | 48 | 147 |
 | GEN keys | 24 | 30 | 18 | 16 | 16 | 18 | 42 |
 
-- ds4: 56 flags here, 54 in the plan.
+- ds4: 58 flags here, 54 in the plan.
 - hy4: 59 flags here, 48 in the plan.
-- distinct flags: 270 here, 264 in the plan.
-- docs/SETTINGS.md: 932 rows of its setting tables name a setting (ds4 282, hy4 143, ik2 85, ling 1, maya 241, mm3 45, shared 135); 1 more names none and is not an item (`Models page: Refusal ablation`). 823 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (823).
+- distinct flags: 272 here, 264 in the plan.
+- docs/SETTINGS.md: 938 rows of its setting tables name a setting (ds4 288, hy4 143, ik2 85, ling 1, maya 241, mm3 45, shared 135); 1 more names none and is not an item (`Models page: Refusal ablation`). 829 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (829).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 179, serve/server.py 21, serve/models.py 60.
 
 Rows: 131 (done 32, partial 23, planned 35, open 2, n/a 39).
@@ -286,7 +286,7 @@ Drafting chosen at the start: --drafting auto\|on\|off (measured on the model's 
 
 maya-ds4's own switches: kernels, launches, streams, tensor-parallel internals, loading, traces
 
-- docs/SETTINGS.md: 151 rows: `DS4_AI_RUN`, `DS4_AR_F16`, `DS4_AR_HOST_PIN`, `DS4_AR_P2P`, `DS4_AR_ZC_BLOCKS`, `DS4_ATTN_SM120A`, `DS4_CHUNK_AUTO`, `DS4_CHUNK_AUTO_MIN`, `DS4_CHUNK_GFX11`, `DS4_CHUNK_PER_GROUP`, `DS4_COPY_FAIR`, `DS4_COPY_PIN`, `DS4_DUMP_ACC`, `DS4_EG_Q8`, `DS4_EG_TP`, `DS4_FAST_IQ1S, DS4_FAST_IQ1M, DS4_FAST_IQ2XXS`, `DS4_FLOW_COPY_DMA`, `DS4_FUSED_MOE_ACC`, `DS4_GATE_BLAS`, `DS4_HC_BF16`, `DS4_HC_INV_REUSE`, `DS4_INDEX_SM120A`, `DS4_INDEX_TC`, `DS4_INDEX_TC_GFX12`, `DS4_IO_IOCP`, `DS4_IO_QD`, `DS4_IO_QD_PRE`, `DS4_IQ1M_PDEP`, `DS4_IQ1_PDEP`, `DS4_IQ512`, `DS4_LAND`, `DS4_MOE_SLAB_AR`, `DS4_MOE_T1_OL`, `DS4_MTP_GRAPH`, `DS4_MX_FAST_FMA`, `DS4_MX_FMA_UNGUARDED`, `DS4_MX_FMA_VERIFY`, `DS4_MX_SSSE3`, `DS4_PEER_AR_PROBE_MS`, `DS4_PIN_HEADROOM_GB`, `DS4_PREFILL_CPU_EXPERTS`, `DS4_PREROT_DOWN`, `DS4_PUB_FOLD`, `DS4_RING_MB`, `DS4_ROUTER_ROWS`, `DS4_ROUTE_WARP`, `DS4_RUN_POLL_MS`, `DS4_SFX_EXT`, `DS4_STREAM_ONE_WARM`, `DS4_STREAM_PRIO`, `DS4_STREAM_SLOTS`, `DS4_STREAM_TIE`, `DS4_STREAM_TOKEN_AB`, `DS4_STREAM_WIN`, `DS4_STREAM_ZC`, `DS4_STREAM_ZC_ALL`, `DS4_STREAM_ZC_NOWAIT`, `DS4_TP_ROT_BAL`, `DS4_TP_SHARES`, `DS4_TP_UNEVEN_HEADS`, `DS4_TREE_SPEC`, `DS4_TURN_TRACE`, `DS4_UNPACK_SM120A`, `DS4_XFER_TIMEOUT_S`, `DS4_YOCO_CACHE`, `MAYA_DS4_AR2`, `MAYA_DS4_AR2_DECODE`, `MAYA_DS4_ARENA_THP`, `MAYA_DS4_AR_POST`, `MAYA_DS4_ATTN_PF`, `MAYA_DS4_BAR1_GB`, `MAYA_DS4_BATCH_MARKED_TAIL`, `MAYA_DS4_BF16_ROWS`, `MAYA_DS4_BF16_TC`, `MAYA_DS4_COPY_HUGETLB`, `MAYA_DS4_COPY_PART_MIN`, `MAYA_DS4_COPY_PIN_RO`, `MAYA_DS4_COPY_ROOM`, `MAYA_DS4_DECODE_TRIM`, `MAYA_DS4_DENSE_REQ`, `MAYA_DS4_DENSE_REQ_MATCH`, `MAYA_DS4_DSPARK_AUTO_YIELD`, `MAYA_DS4_ENGRAM_PIN_THREADS`, `MAYA_DS4_EXL3_LEND`, `MAYA_DS4_EXPERT_MMQ`, `MAYA_DS4_EXPERT_MMQ_MIN`, `MAYA_DS4_FAT_MXFP4`, `MAYA_DS4_FIN_FOLD`, `MAYA_DS4_FLOW_AR_DMA`, `MAYA_DS4_FLOW_DOWN_PART`, `MAYA_DS4_FLOW_DOWN_SHARE`, `MAYA_DS4_FLY_MIN_P`, `MAYA_DS4_FLY_STATS`, `MAYA_DS4_FLY_TOPK`, `MAYA_DS4_FLY_WINDOW`, `MAYA_DS4_GRAPHS`, `MAYA_DS4_GRAPHS_DEBUG`, `MAYA_DS4_GRAPHS_FUSE`, `MAYA_DS4_HC_FUSE`, `MAYA_DS4_HC_MIX_SPLIT`, `MAYA_DS4_HC_MSN`, `MAYA_DS4_HEAD_COLS`, `MAYA_DS4_HIP_PEER_AR`, `MAYA_DS4_HIP_PEER_AR_DECODE`, `MAYA_DS4_HOST_FREE_TP`, `MAYA_DS4_INDEX_TC_MIN_N`, `MAYA_DS4_IQ_PERSIST`, `MAYA_DS4_KV_ONE`, `MAYA_DS4_LANE_PAR_QUANT`, `MAYA_DS4_LAST_WINDOW`, `MAYA_DS4_LATE_POST`, `MAYA_DS4_LOAD_INTERLEAVE`, `MAYA_DS4_LOAD_THREADS`, `MAYA_DS4_LT_STORE`, `MAYA_DS4_MOE_LATE_PART`, `MAYA_DS4_MTP_QUANT, DS4_MTP_QUANT`, `MAYA_DS4_MULTI_ATTN`, `MAYA_DS4_PARALLEL_LOOKUP`, `MAYA_DS4_PEER_VMM`, `MAYA_DS4_PREFILL_FUSED`, `MAYA_DS4_PROMPT_F16`, `MAYA_DS4_PROMPT_F16_CHECK`, `MAYA_DS4_PROMPT_PICK`, `MAYA_DS4_PROMPT_WARM`, `MAYA_DS4_Q8MV_TC`, `MAYA_DS4_Q8_BATCH`, `MAYA_DS4_Q8_CHECK`, `MAYA_DS4_Q8_SHARE`, `MAYA_DS4_READAHEAD_PICKED`, `MAYA_DS4_REUSE_CHECK`, `MAYA_DS4_RHELPER_TP`, `MAYA_DS4_ROUTER_BF16`, `MAYA_DS4_ROUTER_CHECK`, `MAYA_DS4_ROUTE_FUSE`, `MAYA_DS4_ROUTE_PRIOR, DS4_ROUTE_PRIOR`, `MAYA_DS4_SERVICE_DEEP_S`, `MAYA_DS4_SERVICE_IDLE_MS`, `MAYA_DS4_SERVICE_NAP_US`, `MAYA_DS4_SERVICE_SLEEP_MS`, `MAYA_DS4_SETTLE_MS`, `MAYA_DS4_SKIP_KEEP_MIN`, `MAYA_DS4_SKIP_TOPP`, `MAYA_DS4_SPEC_HEAD`, `MAYA_DS4_STREAM`, `MAYA_DS4_TP_BORROW`, `MAYA_DS4_TP_CHECK`, `MAYA_DS4_TP_ERROR`, `MAYA_DS4_TP_GGUF_UNEVEN`, `MAYA_DS4_TRUNK_HOST_TIMING`, `MAYA_DS4_X_EARLY`, `MAYA_TURN_TRACE`
+- docs/SETTINGS.md: 154 rows: `DS4_AHEAD_PRED`, `DS4_AHEAD_PRED_MIN_PAR`, `DS4_AI_RUN`, `DS4_AR_F16`, `DS4_AR_HOST_PIN`, `DS4_AR_P2P`, `DS4_AR_ZC_BLOCKS`, `DS4_ATTN_SM120A`, `DS4_CHUNK_AUTO`, `DS4_CHUNK_AUTO_MIN`, `DS4_CHUNK_GFX11`, `DS4_CHUNK_PER_GROUP`, `DS4_COPY_FAIR`, `DS4_COPY_PIN`, `DS4_DUMP_ACC`, `DS4_EG_Q8`, `DS4_EG_TP`, `DS4_FAST_IQ1S, DS4_FAST_IQ1M, DS4_FAST_IQ2XXS`, `DS4_FLOW_COPY_DMA`, `DS4_FUSED_MOE_ACC`, `DS4_GATE_BLAS`, `DS4_HC_BF16`, `DS4_HC_INV_REUSE`, `DS4_INDEX_SM120A`, `DS4_INDEX_TC`, `DS4_INDEX_TC_GFX12`, `DS4_IO_IOCP`, `DS4_IO_QD`, `DS4_IO_QD_PRE`, `DS4_IQ1M_PDEP`, `DS4_IQ1_PDEP`, `DS4_IQ512`, `DS4_LAND`, `DS4_MOE_SLAB_AR`, `DS4_MOE_T1_OL`, `DS4_MTP_GRAPH`, `DS4_MX_FAST_FMA`, `DS4_MX_FMA_UNGUARDED`, `DS4_MX_FMA_VERIFY`, `DS4_MX_SSSE3`, `DS4_PEER_AR_PROBE_MS`, `DS4_PIN_HEADROOM_GB`, `DS4_PREFILL_CPU_EXPERTS`, `DS4_PREROT_DOWN`, `DS4_PRESTAGE`, `DS4_PUB_FOLD`, `DS4_RING_MB`, `DS4_ROUTER_ROWS`, `DS4_ROUTE_WARP`, `DS4_RUN_POLL_MS`, `DS4_SFX_EXT`, `DS4_STREAM_ONE_WARM`, `DS4_STREAM_PRIO`, `DS4_STREAM_SLOTS`, `DS4_STREAM_TIE`, `DS4_STREAM_TOKEN_AB`, `DS4_STREAM_WIN`, `DS4_STREAM_ZC`, `DS4_STREAM_ZC_ALL`, `DS4_STREAM_ZC_NOWAIT`, `DS4_TP_ROT_BAL`, `DS4_TP_SHARES`, `DS4_TP_UNEVEN_HEADS`, `DS4_TREE_SPEC`, `DS4_TURN_TRACE`, `DS4_UNPACK_SM120A`, `DS4_XFER_TIMEOUT_S`, `DS4_YOCO_CACHE`, `MAYA_DS4_AR2`, `MAYA_DS4_AR2_DECODE`, `MAYA_DS4_ARENA_THP`, `MAYA_DS4_AR_POST`, `MAYA_DS4_ATTN_PF`, `MAYA_DS4_BAR1_GB`, `MAYA_DS4_BATCH_MARKED_TAIL`, `MAYA_DS4_BF16_ROWS`, `MAYA_DS4_BF16_TC`, `MAYA_DS4_COPY_HUGETLB`, `MAYA_DS4_COPY_PART_MIN`, `MAYA_DS4_COPY_PIN_RO`, `MAYA_DS4_COPY_ROOM`, `MAYA_DS4_DECODE_TRIM`, `MAYA_DS4_DENSE_REQ`, `MAYA_DS4_DENSE_REQ_MATCH`, `MAYA_DS4_DSPARK_AUTO_YIELD`, `MAYA_DS4_ENGRAM_PIN_THREADS`, `MAYA_DS4_EXL3_LEND`, `MAYA_DS4_EXPERT_MMQ`, `MAYA_DS4_EXPERT_MMQ_MIN`, `MAYA_DS4_FAT_MXFP4`, `MAYA_DS4_FIN_FOLD`, `MAYA_DS4_FLOW_AR_DMA`, `MAYA_DS4_FLOW_DOWN_PART`, `MAYA_DS4_FLOW_DOWN_SHARE`, `MAYA_DS4_FLY_MIN_P`, `MAYA_DS4_FLY_STATS`, `MAYA_DS4_FLY_TOPK`, `MAYA_DS4_FLY_WINDOW`, `MAYA_DS4_GRAPHS`, `MAYA_DS4_GRAPHS_DEBUG`, `MAYA_DS4_GRAPHS_FUSE`, `MAYA_DS4_HC_FUSE`, `MAYA_DS4_HC_MIX_SPLIT`, `MAYA_DS4_HC_MSN`, `MAYA_DS4_HEAD_COLS`, `MAYA_DS4_HIP_PEER_AR`, `MAYA_DS4_HIP_PEER_AR_DECODE`, `MAYA_DS4_HOST_FREE_TP`, `MAYA_DS4_INDEX_TC_MIN_N`, `MAYA_DS4_IQ_PERSIST`, `MAYA_DS4_KV_ONE`, `MAYA_DS4_LANE_PAR_QUANT`, `MAYA_DS4_LAST_WINDOW`, `MAYA_DS4_LATE_POST`, `MAYA_DS4_LOAD_INTERLEAVE`, `MAYA_DS4_LOAD_THREADS`, `MAYA_DS4_LT_STORE`, `MAYA_DS4_MOE_LATE_PART`, `MAYA_DS4_MTP_QUANT, DS4_MTP_QUANT`, `MAYA_DS4_MULTI_ATTN`, `MAYA_DS4_PARALLEL_LOOKUP`, `MAYA_DS4_PEER_VMM`, `MAYA_DS4_PREFILL_FUSED`, `MAYA_DS4_PROMPT_F16`, `MAYA_DS4_PROMPT_F16_CHECK`, `MAYA_DS4_PROMPT_PICK`, `MAYA_DS4_PROMPT_WARM`, `MAYA_DS4_Q8MV_TC`, `MAYA_DS4_Q8_BATCH`, `MAYA_DS4_Q8_CHECK`, `MAYA_DS4_Q8_SHARE`, `MAYA_DS4_READAHEAD_PICKED`, `MAYA_DS4_REUSE_CHECK`, `MAYA_DS4_RHELPER_TP`, `MAYA_DS4_ROUTER_BF16`, `MAYA_DS4_ROUTER_CHECK`, `MAYA_DS4_ROUTE_FUSE`, `MAYA_DS4_ROUTE_PRIOR, DS4_ROUTE_PRIOR`, `MAYA_DS4_SERVICE_DEEP_S`, `MAYA_DS4_SERVICE_IDLE_MS`, `MAYA_DS4_SERVICE_NAP_US`, `MAYA_DS4_SERVICE_SLEEP_MS`, `MAYA_DS4_SETTLE_MS`, `MAYA_DS4_SKIP_KEEP_MIN`, `MAYA_DS4_SKIP_TOPP`, `MAYA_DS4_SPEC_HEAD`, `MAYA_DS4_STREAM`, `MAYA_DS4_TP_BORROW`, `MAYA_DS4_TP_CHECK`, `MAYA_DS4_TP_ERROR`, `MAYA_DS4_TP_GGUF_UNEVEN`, `MAYA_DS4_TRUNK_HOST_TIMING`, `MAYA_DS4_X_EARLY`, `MAYA_TURN_TRACE`
 
 ### dump-logits
 
@@ -768,7 +768,7 @@ NUMA placement of the CPU lane and its memory
 
 Drafters with their own trained weights: DFlash / DFlash2 (maya), DSpark (ds4, mm3), DFly2 (hy4), ik2's drafter
 
-- Flags: `--dflash` (maya), `--dfly2` (hy4), `--draft` (ik2), `--dspark` (ds4, mm3), `--dspark-conf` (ds4, mm3), `--dspark-cost` (mm3)
+- Flags: `--ahead-pred` (ds4), `--ahead-pred-min-par` (ds4), `--dflash` (maya), `--dfly2` (hy4), `--draft` (ik2), `--dspark` (ds4, mm3), `--dspark-conf` (ds4, mm3), `--dspark-cost` (mm3)
 - INFO / STAT keys: `dflash` (maya), `dfly2` (hy4), `dspark` (mm3, hy4, ik2, ling)
 - GEN keys: `dspark_conf` (ds4, mm3, hy4), `dspark_cum` (ds4)
 - docs/SETTINGS.md: 34 rows: `--dflash`, `--dfly2`, `--dspark`, `--dspark-conf`, `--dspark-cost`, `DS4_DSPARK_LAZY`, `HY4_DRAFT_FILE, HY4_DRAFT_MEASURE`, `HY4_DRAFT_HEAD`, `HY4_DRAFT_PROF`, `HY4_TP_DRAFT_HEAD`, `IK2_DRAFT_COUPLE`, `IK2_DRAFT_CTX`, `IK2_DRAFT_GRAPH, IK2_DRAFT_FOLD, IK2_DRAFT_ATTN`, `IK2_DRAFT_KV`, `IK2_DRAFT_START, IK2_DRAFT_LEARN`, `IK2_DRAFT_VOCAB, IK2_DRAFT_VOCAB_N, IK2_DRAFT_VOCAB_DYN`, `IK2_SPEC_LOG`, `MAYA_DS4_DRAFT_COST`, `MAYA_DS4_DRAFT_DEV`, `MAYA_DS4_DRAFT_GPU`, `MAYA_DS4_DRAFT_MAX`, `MAYA_DS4_DRAFT_SPREAD`, `MAYA_DS4_DRAFT_VRAM`, `MAYA_DS4_DSPARK_CUM`, `MAYA_DS4_MARKOV_Q8`, `MAYA_GLM_DFLASH_AHEAD`, `MAYA_GLM_DFLASH_FUSED`, `MAYA_GLM_DFLASH_GPU_STAGE`, `MAYA_GLM_DFLASH_GRAPH`, `MAYA_GLM_DFLASH_HEAD_SPLIT`, `MAYA_GLM_DFLASH_INJ_OVERLAP`, `MAYA_GLM_DFLASH_PRIO`, `MAYA_GLM_DFLASH_STATS, MAYA_GLM_DFLASH_PROF`, `MAYA_GLM_DFLASH_TL`
@@ -951,7 +951,7 @@ An SSD cache in RAM for the experts read from the SSD, LRU or LFU (--ssd-cache, 
 
 - Flags: `--ssd-cache` (ds4), `--ssd-policy` (ds4)
 - INFO / STAT keys: `store_cancel` (ds4), `store_evict` (ds4), `store_guess` (ds4), `store_guse` (ds4), `store_gwaste` (ds4), `store_hit` (ds4), `store_miss` (ds4), `store_noslot` (ds4), `store_put` (ds4), `store_wait_ms` (ds4)
-- docs/SETTINGS.md: 18 rows: `--ssd-cache, DS4_STORE_GB`, `--ssd-policy, DS4_STORE_POLICY`, `DS4_STORE_AHEAD`, `DS4_STORE_DECAY`, `DS4_STORE_DECAY_EVERY`, `DS4_STORE_FLOOR_GB`, `DS4_STORE_FLOW`, `DS4_STORE_GROW_GB`, `DS4_STORE_PIN`, `DS4_STORE_PIN_GB`, `DS4_STORE_PRELOAD`, `DS4_STORE_PUT`, `DS4_STORE_ROOM_GB`, `DS4_STORE_SPARE`, `DS4_STORE_SPLIT`, `DS4_STORE_THREADS`, `DS4_STORE_UNBUFFERED`, `MAYA_DS4_AHEAD_EXL3`
+- docs/SETTINGS.md: 21 rows: `--ssd-cache, DS4_STORE_GB`, `--ssd-policy, DS4_STORE_POLICY`, `DS4_STORE_AHEAD`, `DS4_STORE_AHEAD_MIN_ACC`, `DS4_STORE_DECAY`, `DS4_STORE_DECAY_EVERY`, `DS4_STORE_FLOOR_GB`, `DS4_STORE_FLOW`, `DS4_STORE_GROW_GB`, `DS4_STORE_HYP_K`, `DS4_STORE_MAX_GUESS_INFLIGHT`, `DS4_STORE_PIN`, `DS4_STORE_PIN_GB`, `DS4_STORE_PRELOAD`, `DS4_STORE_PUT`, `DS4_STORE_ROOM_GB`, `DS4_STORE_SPARE`, `DS4_STORE_SPLIT`, `DS4_STORE_THREADS`, `DS4_STORE_UNBUFFERED`, `MAYA_DS4_AHEAD_EXL3`
 
 ### standalone-run
 
@@ -1066,6 +1066,8 @@ Windows: the pinned and commit caps reported (INFO gpu_commit_capped_gb, pagefil
 | `--ablate-scale` | maya, ds4, mm3, hy4, ik2 | ablation |
 | `--adapt-every` | maya | expert-hot-cache |
 | `--adapt-swaps` | maya | expert-hot-cache |
+| `--ahead-pred` | ds4 | other-drafters |
+| `--ahead-pred-min-par` | ds4 | other-drafters |
 | `--auto-sort-gpus` | ling | gpu-auto-sort |
 | `--batch` | mm3 | standalone-run |
 | `--bench-experts` | hy4 | bench-lane |
@@ -1953,6 +1955,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `--ssd-policy, DS4_STORE_POLICY` | ds4 | ssd-cache |
 | `DS4_STORE_DECAY` | ds4 | ssd-cache |
 | `DS4_STORE_DECAY_EVERY` | ds4 | ssd-cache |
+| `DS4_STORE_HYP_K` | ds4 | ssd-cache |
 | `DS4_STORE_ROOM_GB` | ds4 | ssd-cache |
 | `DS4_STORE_FLOOR_GB` | ds4 | ssd-cache |
 | `DS4_STORE_GROW_GB` | ds4 | ssd-cache |
@@ -1963,6 +1966,11 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `DS4_STORE_SPLIT` | ds4 | ssd-cache |
 | `DS4_STORE_FLOW` | ds4 | ssd-cache |
 | `DS4_STORE_AHEAD` | ds4 | ssd-cache |
+| `DS4_STORE_MAX_GUESS_INFLIGHT` | ds4 | ssd-cache |
+| `DS4_STORE_AHEAD_MIN_ACC` | ds4 | ssd-cache |
+| `DS4_AHEAD_PRED` | ds4 | ds4-internals |
+| `DS4_AHEAD_PRED_MIN_PAR` | ds4 | ds4-internals |
+| `DS4_PRESTAGE` | ds4 | ds4-internals |
 | `DS4_STORE_PIN` | ds4 | ssd-cache |
 | `DS4_STORE_PIN_GB` | ds4 | ssd-cache |
 | `DS4_PIN_HEADROOM_GB` | ds4 | ds4-internals |

@@ -1745,7 +1745,9 @@
         "setting:HY4_DRAFT_*",
         "setting:HY4_TP_DRAFT_HEAD",
         "setting:IK2_DRAFT_*",
-        "setting:IK2_SPEC_LOG"
+        "setting:IK2_SPEC_LOG",
+        "flag:--ahead-pred",
+        "flag:--ahead-pred-min-par"
       ],
       "status": "n/a: each needs drafter weights trained for its model and none exists for Qwen4 (3A); maya-qwen4moe has the drafting rounds, the DP line's ds_* source and the layer tap (backend::tap_layers / tap_read, on the CPU backend) so that one can be added; INFO dspark, dflash, dfly2 are never written (PROTOCOL.md 8.1); --dflash is taken and ignored (a Models-page config)"
     },

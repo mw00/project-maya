@@ -3038,7 +3038,8 @@ struct Model::Impl {
     // WS2b: RAM->VRAM async PCIe PreStage state & auto-governor
     int prestage_cfg = [] {
         const char* v = ds4_env("DS4_PRESTAGE");
-        if (v == nullptr || v[0] == '\0' || std::strcmp(v, "auto") == 0) return -1;
+        if (v == nullptr || v[0] == '\0') return 0;
+        if (std::strcmp(v, "auto") == 0) return -1;
         return std::max(0, std::min(pcie::kMaxPreStage, std::atoi(v)));
     }();
     bool prestage_on = false;
@@ -23623,7 +23624,7 @@ struct Model::Impl {
             // WS2b: pre-allocate disjoint double-buffered PreStage VRAM slots BEFORE place_experts()
             // Only allocate when zero-copy pinning is plausible (static pinned RAM or store_pin or explicit DS4_PRESTAGE>0).
             const bool zc_cand = prestage_cfg > 0 || !file_experts ||
-                                 (o.ssd_cache_gb != 0.0 && (std::getenv("DS4_STORE_PIN") == nullptr || std::atoi(std::getenv("DS4_STORE_PIN")) != 0));
+                                 (store_request() != 0.0 && store_env("DS4_STORE_PIN", 0.0) != 0);
             const int want_pk = prestage_cfg < 0 ? ((double) fr > 16e9 ? 2 : 1) : prestage_cfg;
             if (want_pk > 0 && ahead_mode > 0 && !graphs_env() && zc_cand && !D.integrated && (double) fr > 1.5e9) {
                 const int pk_n = std::min(want_pk, pcie::kMaxPreStage);
@@ -36921,10 +36922,11 @@ struct Model::Impl {
                 for (int a = 1; lead && a <= h_lim; ++a) {
                     const Layer* nx = ahead_layer(L0, a);
                     if (nx == nullptr) break;
-                    static const int far_m = [] {
+                    static const int far_m_env = [] {
                         const char* v = ds4_env("DS4_AHEAD_FAR_M");
-                        return (v != nullptr && v[0] != '\0') ? std::max(1, std::min(kPicks, std::atoi(v))) : 2;
+                        return (v != nullptr && v[0] != '\0') ? std::max(1, std::min(kPicks, std::atoi(v))) : 0;
                     }();
+                    const int far_m = far_m_env > 0 ? far_m_env : (use_ap ? 2 : kPicks);
                     const int m = a == 1 ? std::max(1, std::min(kAhead1, nx->k_exp + ahead_extra))
                                          : std::min({kPicks, nx->k_exp, far_m});
                     float* gl = d.glog_a + (size_t) (a - 1) * kWin * 1024;
