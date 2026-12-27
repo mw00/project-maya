@@ -17641,6 +17641,7 @@ struct TpArBuf {
     uint32_t * peer_bflags[kMaxP2pMesh];
     size_t     peer_rows_stride_f4;
     int        p2p_push;
+    int        one_stage;   // MAYA_NC_AR_ONE (tp_ar_rs_kernel, decode-sized all-reduces): one barrier, every card sums
 };
 
 struct TpArgmaxPtrs {
@@ -17705,6 +17706,13 @@ __global__ void tp_ar_rs_kernel(TpArBuf ar, int mi, const uint32_t * __restrict_
     const int      cs   = (hi - lo + nm - 1) / nm;
     const int      c0   = (lo + mi * cs < hi) ? (lo + mi * cs) : hi;
     const int      c1   = (c0 + cs < hi) ? (c0 + cs) : hi;
+    // MAYA_NC_AR_ONE (decode-sized exchanges only): after the rows' barrier every member sums the block's whole range
+    // itself - the sum of the reduce-scatter (members in order 0..nm-1, F16 rounded as there) - and the second barrier
+    // and the read-back of the sums go away.  The same values: bit-identical.  A member reads its peers' whole range
+    // instead of its share, the bytes the all-gather read before.  Two row slots stay enough: a member writes slot s
+    // again two exchanges later, and the exchange in between waits for every peer's rows, written after its peers
+    // finished reading slot s (one stream: their earlier kernel had ended)
+    const bool     one  = ar.one_stage != 0 && n4 <= 32768;
 
     auto rflag = [&](int m) -> uint32_t * {
         return ar.bflags + ((((size_t) m * kArSlots + (size_t) slot) * kArBlocks + (size_t) blockIdx.x) * 8u);
@@ -17761,6 +17769,21 @@ __global__ void tp_ar_rs_kernel(TpArBuf ar, int mi, const uint32_t * __restrict_
         if (tid < nm && tid != mi) { nc_wait_flag(rflag(tid), seq); }
         __syncthreads();
 
+        if (one) {   // (MAYA_NC_AR_ONE: the block's whole range here, the same sum in the same member order)
+            for (int q = lo + tid; q < hi; q += (int) blockDim.x) {
+                float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                for (int m = 0; m < nm; ++m) {
+                    const uint2  u = (m == mi) ? nc_to_h4(nc_sat4(load_x(q))) : nc_ld_fresh_u2(row_h(m) + q);
+                    const float4 p = nc_from_h4(u);
+                    if (m == 0) { acc = p; }
+                    else {
+                        acc.x += p.x; acc.y += p.y; acc.z += p.z; acc.w += p.w;
+                    }
+                }
+                store_out(q, nc_from_h4(nc_to_h4(nc_sat4(acc))));
+            }
+            return;
+        }
         for (int q = c0 + tid; q < c1; q += (int) blockDim.x) {
             float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             for (int m = 0; m < nm; ++m) {
@@ -17797,6 +17820,20 @@ __global__ void tp_ar_rs_kernel(TpArBuf ar, int mi, const uint32_t * __restrict_
         if (tid < nm && tid != mi) { nc_wait_flag(rflag(tid), seq); }
         __syncthreads();
 
+        if (one) {   // (MAYA_NC_AR_ONE, as in the F16 exchange above)
+            for (int q = lo + tid; q < hi; q += (int) blockDim.x) {
+                float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                for (int m = 0; m < nm; ++m) {
+                    const float4 p = (m == mi) ? load_x(q) : nc_ld_fresh_f4(row_f(m) + q);
+                    if (m == 0) { acc = p; }
+                    else {
+                        acc.x += p.x; acc.y += p.y; acc.z += p.z; acc.w += p.w;
+                    }
+                }
+                store_out(q, acc);
+            }
+            return;
+        }
         for (int q = c0 + tid; q < c1; q += (int) blockDim.x) {
             float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             for (int m = 0; m < nm; ++m) {
@@ -26429,6 +26466,9 @@ class cuda_backend final : public backend {
             }
             ar_p2p_ = p2p_ok;
             ar_f16_ = (env_flag("MAYA_NC_AR_F16") != 0);
+            ar_buf_.one_stage = (env_flag("MAYA_NC_AR_ONE") == 1) ? 1 : 0;
+            if (ar_buf_.one_stage) { std::fprintf(stderr, "nemochonk: MAYA_NC_AR_ONE: one-barrier decode all-reduces\n"); }
+            if (f32_rows_wg_ != 8) { std::fprintf(stderr, "nemochonk: MAYA_NC_F32_ROWS_WG: %d rows a workgroup\n", f32_rows_wg_); }
             const int ar_thr = std::min<int>(12, std::max<int>(1, opt.n_threads > 0 ? opt.n_threads : nc::physical_core_count()));
             if (ar_f16_ && (!ar_p2p_
 #if !defined(MAYA_USE_SYCL)
@@ -29492,6 +29532,12 @@ class cuda_backend final : public backend {
     bool moe_wmma_enabled_ = true;
     int  bf16_gemv_mode_   = 2;  // 0=base 2r/4r, 1=coop sw4 (__ldg), 2=coop sw4 + 128-bit NT (default)
 #endif
+    // MAYA_NC_F32_ROWS_WG=1|2|4 (opt-in): rows a workgroup in the F32 decode products (gemv_f32_kernel and the <= 8-row
+    // gemm_f32_tile_kernel: the router, its NVMe guess).  One wave a row as before, so every row's sum is the same
+    // lanes in the same order: bit-identical.  The default 8 rows give the router's 512 rows 64 workgroups - fewer than
+    // a 7900 XTX's 96 compute units; 2 rows give 256.  Unset / 8: as before
+    int  f32_rows_wg_ = [] { const char * e = std::getenv("MAYA_NC_F32_ROWS_WG"); const int v = e ? std::atoi(e) : 8;
+                                return (v == 1 || v == 2 || v == 4) ? v : 8; }();
     int  helper_di_ = -1;
     int  n_lead_devs_ = 0;
     int  exch_slot_ = 0;
@@ -34110,7 +34156,8 @@ class cuda_backend final : public backend {
         const int       n_out = (int) w.n_out, n_in = (int) w.n_in;
         const int       blocks = grid_for(n_out, 8);
         if (w.type == T_F32) {
-            gemv_f32_kernel<<<blocks, 256, 0, st>>>(reinterpret_cast<const float *>(p), x, y, n_out, n_in);
+            gemv_f32_kernel<<<grid_for(n_out, f32_rows_wg_), 32 * f32_rows_wg_, 0, st>>>(reinterpret_cast<const float *>(p), x, y,
+                                                                                       n_out, n_in);
             if (relu2) { clamped_relu2_kernel<<<grid_for(n_out, 256), 256, 0, st>>>(y, n_out, 16.0f); }
         } else if (w.type == T_BF16) {
             const uint16_t * wb = reinterpret_cast<const uint16_t *>(p);
@@ -34697,11 +34744,12 @@ class cuda_backend final : public backend {
             float *       yb = y + (size_t) t0 * y_stride;
             if (w.type == T_F32) {
                 const float * wf = reinterpret_cast<const float *>(w.d);
-                if (b == 1)      { gemv_f32_kernel<<<blocks, 256, 0, st>>>(wf, xb, yb, n_out, n_in); }
-                else if (b == 2) { gemm_f32_tile_kernel<2><<<blocks, 256, 0, st>>>(wf, xb, x_stride, yb, y_stride, n_out, n_in, 2); }
-                else if (b == 3) { gemm_f32_tile_kernel<3><<<blocks, 256, 0, st>>>(wf, xb, x_stride, yb, y_stride, n_out, n_in, 3); }
-                else if (b == 4) { gemm_f32_tile_kernel<4><<<blocks, 256, 0, st>>>(wf, xb, x_stride, yb, y_stride, n_out, n_in, 4); }
-                else             { gemm_f32_tile_kernel<8><<<blocks, 256, 0, st>>>(wf, xb, x_stride, yb, y_stride, n_out, n_in, b); }
+                const int fb = grid_for(n_out, f32_rows_wg_), ft = 32 * f32_rows_wg_;   // (MAYA_NC_F32_ROWS_WG)
+                if (b == 1)      { gemv_f32_kernel<<<fb, ft, 0, st>>>(wf, xb, yb, n_out, n_in); }
+                else if (b == 2) { gemm_f32_tile_kernel<2><<<fb, ft, 0, st>>>(wf, xb, x_stride, yb, y_stride, n_out, n_in, 2); }
+                else if (b == 3) { gemm_f32_tile_kernel<3><<<fb, ft, 0, st>>>(wf, xb, x_stride, yb, y_stride, n_out, n_in, 3); }
+                else if (b == 4) { gemm_f32_tile_kernel<4><<<fb, ft, 0, st>>>(wf, xb, x_stride, yb, y_stride, n_out, n_in, 4); }
+                else             { gemm_f32_tile_kernel<8><<<fb, ft, 0, st>>>(wf, xb, x_stride, yb, y_stride, n_out, n_in, b); }
                 apply_relu2(yb, b);
             } else if (w.type == T_BF16) {
                 const uint16_t * wb = reinterpret_cast<const uint16_t *>(w.d);
