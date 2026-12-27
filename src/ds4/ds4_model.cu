@@ -2823,10 +2823,12 @@ struct Model::Impl {
             if (w > tab[idx]) tab[idx] = w;
         }
     }
-    void warm_hint_experts(const std::vector<std::pair<int, int>>& list) {
-        if (!store) return;
+    static bool slot_experts_enabled() {
         const char* v = ds4_env("DS4_SLOT_EXPERTS");
-        if (v != nullptr && std::atoi(v) == 0) return;
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }
+    void warm_hint_experts(const std::vector<std::pair<int, int>>& list) {
+        if (!store || !slot_experts_enabled()) return;
         if (list.empty()) {
             if (sqs.size() <= 1) store->clear_warm();
         } else {
@@ -7784,12 +7786,15 @@ struct Model::Impl {
             ahead_fl.assign(L.size() * 1024, 0);
             ahead_rank.assign(L.size() * 1024, 0);
             ahead_for.assign(L.size(), 0);
-            {
+            if (slot_experts_enabled()) {
                 int mx_e = 0;
                 for (int il = 0; il < g.nl && (size_t) il < L.size(); ++il) mx_e = std::max(mx_e, L[(size_t) il].n_exp);
                 seq_exp_stride = mx_e;
                 const size_t nsq = std::max<size_t>(1, (size_t) std::max(1, o.seqs));
                 seq_exp_hits.assign(nsq, std::vector<uint16_t>((size_t) std::max(0, g.nl) * (size_t) seq_exp_stride, 0));
+            } else {
+                seq_exp_stride = 0;
+                seq_exp_hits.clear();
             }
             {
                 selfcheck::State sc;

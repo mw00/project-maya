@@ -1066,7 +1066,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     const bool slot_experts_on = [] {
         const char* v = std::getenv("MAYA_DS4_SLOT_EXPERTS");
         if (v == nullptr || v[0] == '\0') v = std::getenv("DS4_SLOT_EXPERTS");
-        return v == nullptr || std::atoi(v) != 0;
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }();
     const auto slot_exp_geo = m.expert_geometry_fingerprint();
     struct Slot {
