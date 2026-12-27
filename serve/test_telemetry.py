@@ -26,6 +26,18 @@ spec = json.loads(sys.argv[1])
 def crash():
     if os.name == "nt":
         ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002 | 0x8000)
+    elif sys.platform == "darwin":
+        # Clear Mach EXC_MASK_CRASH | EXC_MASK_CORPSE_NOTIFY so intentional SIGSEGV tests
+        # do not wake Apple ReportCrash, spam DiagnosticReports/*.ips, or pop crash dialogs.
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        lib.mach_task_self.restype = ctypes.c_uint32
+        lib.task_set_exception_ports.argtypes = [
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int, ctypes.c_int,
+        ]
+        lib.task_set_exception_ports.restype = ctypes.c_int
+        # THREAD_STATE_NONE is 5 on arm64 (<mach/arm/thread_status.h>) and 13 on x86_64 (<mach/i386/thread_status.h>).
+        flavor = 5 if os.uname().machine == "arm64" else 13
+        lib.task_set_exception_ports(lib.mach_task_self(), 0x400 | 0x2000, 0, 1, flavor)
     getattr(faulthandler, "_sigsegv", os.abort)()     # a real access violation / SIGSEGV
     os.abort()
 
