@@ -28114,7 +28114,7 @@ class cuda_backend final : public backend {
             cudaSetDevice(devs_[0].runtime);
             NCCK(cudaMemset(s.last_h, 0, (size_t) E_ * sizeof(float)));
         }
-        if (mixed_helper_) {
+        if (mixed_helper_ || (ts_on_ && any_ssd_)) {   // (one device alone: MAYA_NC_TIER_STATS's window only)
             process_expert_hits_and_rebalance(0, /*force_boundary=*/true);
         }
     }
