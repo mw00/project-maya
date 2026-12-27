@@ -212,6 +212,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_ix_p2p_guard_test.cpp -o "$RUNNER_TEMP/hy4_ix_p2p_guard_test"
           "$RUNNER_TEMP/hy4_ix_p2p_guard_test"
+      - name: Hy4 indexer 16-bit pool exchange boundary (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_ix_split_test.cpp -o "$RUNNER_TEMP/hy4_ix_split_test"
+          "$RUNNER_TEMP/hy4_ix_split_test"
       - name: Hy4 load-time --cpu-threads bounding (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_load_threads_test.cpp -o "$RUNNER_TEMP/hy4_load_threads_test"

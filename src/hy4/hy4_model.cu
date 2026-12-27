@@ -22,6 +22,7 @@
 #include "hy4_tp_hot.hpp"
 #include "hy4_load_threads.hpp"
 #include "hy4_ix_p2p_guard.hpp"
+#include "hy4_ix_split.hpp"
 #if defined(MAYA_HY4_RDNA_FUSED)
 #include "maya/prefill/moe_fused_rdna4.hpp"
 #endif
@@ -46,7 +47,6 @@
 #include "../core/ablate_capture.hpp"
 #include "mm3_ablate.hpp"
 #include "maya/platform/memory.hpp"   // (--pin-experts/--pin-engram: lock_resident, the engines' own resident lock)   // (#1026: the reserve held for the whole run)
-
 #include <atomic>
 #include <functional>
 #include <limits>
@@ -6401,7 +6401,7 @@ struct Model::Impl {
 #else
                 ix_split = true;
 #endif
-                if (const char* se = std::getenv("HY4_IX_SPLIT")) ix_split = std::atoi(se) != 0;
+                ix_split = ix_split_enabled(std::getenv("HY4_IX_SPLIT"), ix_split, o.max_ctx, g.ix_kpool);
                 if (const char* se = std::getenv("HY4_IX_SPLIT_FROM")) ix_split_from = std::max(0, std::atoi(se));
                 else if (g.ix_top_k > 0) ix_split_from = g.ix_top_k;
                 if (de) {
@@ -9322,7 +9322,7 @@ struct Model::Impl {
         const bool split_ov =
             l.ix && tpm >= 0 && tp > 1 && ix_split && !ix_check && tp_ixw && tp_ixf && T > W &&
             p0 >= (int64_t) (ix_top + 1) * ix_KP && p0 + T > (int64_t) ix_split_from &&
-            (int64_t) o.max_ctx / ix_KP < 65536 && gp.row0 + T <= Tc && ix_top <= ixw_ld && gp.s4 != nullptr &&
+            ix_split_fits(o.max_ctx, ix_KP) && gp.row0 + T <= Tc && ix_top <= ixw_ld && gp.s4 != nullptr &&
             !dump && !inject &&
             (size_t) T * (size_t) ixw_ld * sizeof(uint16_t) <= (size_t) kSub * (size_t) ix_npool_ld * sizeof(float);
         bool split_ov_done = false;
@@ -9884,7 +9884,7 @@ struct Model::Impl {
             // (ix_split: every sub-batch past `top` pools from the first token on, and a pool's number in 16 bits)
             const bool split = tpm >= 0 && tp > 1 && ix_split && !ix_check && tp_ixw && tp_ixf && T > W &&
                                p0 >= (int64_t) (top + 1) * KP && p0 + T > (int64_t) ix_split_from &&
-                               (int64_t) o.max_ctx / KP < 65536 && gp.row0 + T <= Tc && top <= ixw_ld;
+                               ix_split_fits(o.max_ctx, KP) && gp.row0 + T <= Tc && top <= ixw_ld;
             if (split) {
                 if (split_ov_done) {
                     // Wait for overlapped wait_flag + H2D wire DMA + ix_unpack on gp.s4 to finish!
