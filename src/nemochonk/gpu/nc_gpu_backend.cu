@@ -32933,8 +32933,8 @@ class cuda_backend final : public backend {
             bg_key_.push_back(nc::bd_comp_word(g.n, g.vw));
             fp.push_back((uint64_t) (uintptr_t) g.st);
             fp.push_back((uint64_t) g.st->kv_mode | ((uint64_t) (sel ? 1 : 0) << 8) |
-                         ((uint64_t) (g.vw ? 1 : 0) << 10) | ((uint64_t) (uint32_t) g.st->own << 16) |
-                         ((uint64_t) g.n << 48));
+                         ((uint64_t) (g.st->striped ? 1 : 0) << 9) | ((uint64_t) (g.vw ? 1 : 0) << 10) |
+                         ((uint64_t) (uint32_t) g.st->own << 16) | ((uint64_t) g.n << 48));
             for (int di = 0; di < tp_n_; ++di) {
                 const Workspace & w = devs_[(size_t) di].ws;
                 if (sel) {
@@ -44350,6 +44350,9 @@ class cuda_backend final : public backend {
         for (const BatchGrp & g : *bgrp_) {
             const SeqGpu::KvSt & kg = grp_kv(g, l, di);
             if (!kg.idx0) { return false; }
+            // index stripe: every GPU scores a striped conversation and the candidates pass along a chain of flag
+            // waits; the merged launches score on the owner alone, whose wait would never end. The loop runs it.
+            if (kg.st_pt != nullptr || kg.st_k != nullptr || g.st->striped) { return false; }
             if (kg.own < 0 || kg.own >= tp_n_ || g.n < 1 || g.n > idx_cap || g.r0 != rows) { return false; }
             if (g.pos0 + 1 <= (int64_t) topk_ && g.pos0 + g.n > (int64_t) topk_) { return false; }
             rows += g.n;
