@@ -624,6 +624,9 @@ def main() -> int:
         raise SystemExit("%s: %d of the %d shards are here" % (model, len(shards), split) if len(counts) < 2 else
                          "%s: the shards of more than one GGUF split (-of-%s): name the model's own with --shards" %
                          (model, ", -of-".join(counts)))
+    why = next((w for w in map(short, gs) if w), None)
+    if why:   # the model's own shards are checked whole, as the Engram tables' set is: a download still
+        raise SystemExit("%s - a download still running?" % why)   # running packs byte ranges past the file's end
     newer_keys(gs, kv)
     ple_to_engram(kv)
     for g in gs:
