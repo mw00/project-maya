@@ -417,6 +417,14 @@ To share a result, run `./maya.sh --bench`, then `./maya.sh --report`. Review th
 
 </details>
 
+<details><summary><b>Hy4.1-Flash speed benchmarks</b></summary>
+
+| Machine | Model | Decode (writing the answer) | Prefill (reading your prompt) | Release | By |
+| --- | --- | ---: | ---: | --- | --- |
+| **4x RTX 4090 24 GB** (PCIe 4.0 x16, BAR1 P2P, 255 W each, `--tp 4`), 2x Xeon Platinum 8380, 251 GB RAM, Linux | Maya-L, 64K context, Q8 streaming KV, official Q6_K DFly2.1 (CLI/API bench) | **296.1-300.7 tokens/s** (DFly2.1, peak 453.9; 145.1-157.6 plain; 365.6 at 4x parallel) | **5,214 tokens/s** (8K; 4,128 at 32K; 2,118 at 227K) | v1.2.43 + #2250-#2252, #2267, #2288, #2296, #2306 + local patches | @oscarlius |
+
+</details>
+
 <details><summary><b>Hy4-Flash speed benchmarks</b></summary>
 
 | Machine | Model | Decode (writing the answer) | Prefill (reading your prompt) | Release | By |
