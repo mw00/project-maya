@@ -7836,14 +7836,44 @@ def make_handler(svc: Service):
             self._chunked = False
             self._last_ping = 0.0
             self._client_watch = None
+            self._body_read = False
+            self._close_unread = False
+            self._connection_header = False
             super().handle_one_request()
 
         def log_message(self, fmt, *args):
             pass
 
+        def _request_has_body(self) -> bool:
+            """Does this request declare body bytes (that the handler must read, or else the connection closes)?
+            Any Transfer-Encoding (chunked or not) counts as a body here: the conservative answer is to close."""
+            hdrs = getattr(self, "headers", None)
+            if hdrs is None:
+                return False
+            if (hdrs.get("Transfer-Encoding") or "").strip():
+                return True
+            cl = hdrs.get("Content-Length")
+            if cl is None:
+                return False
+            try:
+                return int(cl) != 0
+            except ValueError:
+                return True
+
         def send_response(self, code, message=None):
             self.answer_started = True
+            if not getattr(self, "_body_read", False) and self._request_has_body():
+                # The request's body is still unread in rfile: on a kept-alive HTTP/1.1 connection its bytes would
+                # be parsed as the next request line (a spurious 400 for the next request on that connection), so
+                # this answer ends the connection instead.
+                self.close_connection = True
+                self._close_unread = True
             super().send_response(code, message)
+
+        def send_header(self, keyword, value):
+            if keyword.lower() == "connection":
+                self._connection_header = True
+            super().send_header(keyword, value)
 
         def _body(self) -> bytes:
             """The request body: Content-Length checked first (a bad one is a 400, one over body_limit() a 413 before
@@ -7884,6 +7914,7 @@ def make_handler(svc: Service):
                         else:                                # more than 64 trailer lines: refuse and close (the
                             self.close_connection = True     # remainder must not be read as the next request)
                             raise BadBody(400, "malformed chunked request body")
+                        self._body_read = True
                         return bytes(buf)
                     total += size
                     if total > limit:
@@ -7907,7 +7938,9 @@ def make_handler(svc: Service):
                 self.close_connection = True                 # not read: the connection ends with the answer
                 raise BadBody(413, f"the request body is larger than {limit >> 20} MiB "
                                    "(MAYA_MAX_BODY_MIB raises the limit)")
-            return self.rfile.read(length)
+            data = self.rfile.read(length)
+            self._body_read = True
+            return data
 
         def _json(self, code, obj):
             body = json.dumps(obj, ensure_ascii=False).encode()
@@ -8091,7 +8124,8 @@ def make_handler(svc: Service):
             hdrs = getattr(self, "headers", None)
             conn_hdr = (hdrs.get("Connection") if hdrs else "") or ""
             want_close = "close" in [t.strip().lower() for t in conn_hdr.split(",")]
-            chunked = getattr(self, "request_version", "HTTP/1.0") == "HTTP/1.1" and not want_close
+            unread = not getattr(self, "_body_read", False) and self._request_has_body()
+            chunked = getattr(self, "request_version", "HTTP/1.0") == "HTTP/1.1" and not want_close and not unread
             self._chunked = chunked
             self._last_ping = 0.0
             self.send_response(200)
@@ -8304,6 +8338,8 @@ def make_handler(svc: Service):
             return origin if origin and origin in svc.cors_origins else None
 
         def end_headers(self):
+            if getattr(self, "_close_unread", False) and not getattr(self, "_connection_header", False):
+                self.send_header("Connection", "close")     # (answered before the body was read: see send_response)
             # every answer (JSON, a stream, an error) to an allowed page carries the CORS header - one place for all
             allow = self._cors_allow()
             if allow:

@@ -4658,6 +4658,45 @@ class Http11Streaming(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_refusal_before_the_body_closes_the_connection_instead_of_desyncing(self):
+        """A response sent before the request body was read ends the connection: the unread body must not be
+        parsed as the next request line on a kept-alive HTTP/1.1 connection (a spurious 400 for the next request)."""
+        import http.client
+        body = {"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}
+        cases = [
+            ("401 wrong API key", "/v1/chat/completions", "secret", {}, 401),
+            ("403 foreign Origin", "/v1/chat/completions", "", {"Origin": "http://evil.example"}, 403),
+            ("404 /models/load, model management off", "/models/load", "", {}, 404),
+        ]
+        for name, path, key, headers, want in cases:
+            with self.subTest(name):
+                old = self.svc.api_key, self.svc.model_management
+                self.svc.api_key = key
+                if path == "/models/load":
+                    self.svc.model_management = False      # its 404 comes before the body is read
+                try:
+                    conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+                    try:
+                        conn.request("POST", path, body=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json", **headers})
+                        resp = conn.getresponse()
+                        resp.read()
+                        self.assertEqual(resp.status, want)
+                        self.assertEqual((resp.getheader("Connection") or "").lower(), "close")
+                        self.assertIsNone(conn.sock)          # not kept in the pool
+                        # The next request on the same client reconnects and is answered normally
+                        auth = {"Authorization": "Bearer secret"} if self.svc.api_key else {}
+                        conn.request("POST", "/v1/chat/completions", body=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json", **auth})
+                        resp = conn.getresponse()
+                        raw = resp.read()
+                        self.assertEqual(resp.status, 200, raw)
+                        self.assertEqual(resp.version, 11)
+                    finally:
+                        conn.close()
+                finally:
+                    self.svc.api_key, self.svc.model_management = old
+
     def test_pp_keepalive_throttling(self):
         class RapidPingEngine(MockEngine):
             def generate(self, ids, max_new, sampling, cancel, embeddings=None):
