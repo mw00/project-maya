@@ -45,6 +45,7 @@
 #include "ds4_lt.hpp"
 #include "ds4_marks.hpp"
 #include "ds4_slot_check.hpp"
+#include "ds4_slot_prefault.hpp"
 #include "ds4_markov_q8.hpp"
 #include "ds4_mtp_cache.hpp"
 #include "ds4_mtp_graph_policy.hpp"
@@ -15375,7 +15376,9 @@ struct Model::Impl {
             }
         }
         const std::string id = slot_identity();
-        out.assign(slot_bytes(pics.size()), 0);
+        const size_t bytes = slot_bytes(pics.size());
+        slot_prefault::prepare(out, bytes, slot_prefault::configured_threads());
+        out.assign(bytes, 0);
         uint8_t* p = out.data();
         size_t off = 0;
         const auto put = [&](const void* s, size_t b) {
