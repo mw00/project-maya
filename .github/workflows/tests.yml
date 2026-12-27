@@ -228,6 +228,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_tp_ffn0_test.cpp -o "$RUNNER_TEMP/hy4_tp_ffn0_test"
           "$RUNNER_TEMP/hy4_tp_ffn0_test"
+      - name: Hy4 streamed KV host writers across TP members and parallel slots (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Wshadow tests/hy4_kv_slot_host_test.cpp -o "$RUNNER_TEMP/hy4_kv_slot_host_test"
+          "$RUNNER_TEMP/hy4_kv_slot_host_test"
       - name: HY4 TP stage-slot capacity clamping and pass splitting (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_tp_stage_slots_test.cpp -o "$RUNNER_TEMP/hy4_tp_stage_slots_test"

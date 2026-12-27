@@ -35,6 +35,7 @@
 #include "hy4_pack.hpp"
 #include "hy4_plan.hpp"
 #include "hy4_kv_quant.hpp"   // KvFmt / kv_row_bytes / fmt_name: the cache row format framework
+#include "hy4_kv_slot_host.hpp"
 #include "hy4_pstream.hpp"
 #include "hy4_ring.hpp"
 #include "hy4_route_guard.hpp"
@@ -472,11 +473,10 @@ struct Layer {
     int64_t hi = 0;
     bool wrapped() const { return res > 0 && hi > res; }
     k::KvHost hs() const { return res > 0 ? k::KvHost{tag, hrows, hidx, htag, hidx ? hres : 0} : k::KvHost{}; }
-    // For kv_store under TP: all members share one pinned host copy (hrows), so only member 0 mirrors to host
-    // (eliminates (tp-1)x redundant PCIe write contention while every member still updates its own VRAM ring tag).
-    k::KvHost hs_store() const {
-        if (res <= 0) return {};
-        return k::KvHost{tag, tpm > 0 ? nullptr : hrows, hidx, htag, hidx ? hres : 0};
+    // Only slot 0 shares hrows. After the ring wraps, each member of an extra slot
+    // must be able to fetch the prompt rows it stored in its own host copy.
+    k::KvHost hs_store(int seq) const {
+        return kv_slot_host::hs_store(hs(), tpm, seq);
     }
     // KV spill (Options::kv_spill): hidx / htag on this GPU (k::KvHost's), the newest tier's slots (hres); the slots
     // this layer's reads fill from the drive [fbase, fbase + fpos.size()), the position each holds (fpos), the next one
@@ -1676,9 +1676,9 @@ struct Model::Impl {
     k::KvHost hs_for(const Layer& l, const SessionCache& sc) const {
         return l.res > 0 ? k::KvHost{sc.tag, sc.hrows, l.hidx, l.htag, l.hidx ? l.hres : 0} : k::KvHost{};
     }
-    k::KvHost hs_store_for(const Layer& l, const SessionCache& sc, int seq) const {
-        if (l.res <= 0) return {};
-        return k::KvHost{sc.tag, (l.tpm > 0 && seq == 0) ? nullptr : sc.hrows, l.hidx, l.htag, l.hidx ? l.hres : 0};
+    k::KvHost hs_store_for(const Layer& l, const SessionCache& sc, const Model::BatchSlot& slot) const {
+        // Keep the session's own tag and rows even when another slot is bound.
+        return kv_slot_host::hs_store_for(hs_for(l, sc), l.tpm, slot);
     }
     bool session_alloc(std::string& err) {
         if (n_seq_ <= 1) return true;
@@ -9229,7 +9229,7 @@ struct Model::Impl {
             bool ok2 = l.ix ? mm_multi(gp, {{&l.kv_a, gp.kvr, (size_t) KR}, {&l.ix_k, gp.ik, (size_t) g.ix_dim}}, gp.xa, E, T)
                             : mm(gp, l.kv_a, gp.xa, E, T, gp.kvr, (size_t) KR);
             k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, (int) kv_fmt,
-                        l.hs_store());
+                        l.hs_store(cur_));
             if (l.res > 0) l.hi = std::max(l.hi, p0 + T);
             if (l.ix) {
                 const int D = g.ix_dim, KP = g.ix_kpool;
@@ -9294,7 +9294,7 @@ struct Model::Impl {
                             k::KvHost{}, &bc);
             } else {
                 k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, gp.s4,
-                            (int) kv_fmt, l.hs_store());
+                            (int) kv_fmt, l.hs_store(cur_));
             }
             CK(cudaEventRecord(gp.evj, gp.s4));
             ok = ok && mm(gp, l.q_a, gp.xa, E, T, gp.qa, (size_t) g.q_lora, 1.0f, xa_pre);
@@ -9459,13 +9459,13 @@ struct Model::Impl {
                 for (int b = 0; b < T; ++b) {
                     SessionCache& sc = sessions_[(size_t) batch_slots[b].seq].caches[(size_t) l.cache_idx];
                     k::kv_store(gp.kvr + (size_t) b * KR, 1, KL, R, l.kv_a_norm, g.eps, gp.pos + b, l.base, sc.kv,
-                                l.res, s, (int) kv_fmt, hs_store_for(l, sc, batch_slots[b].seq));
+                                l.res, s, (int) kv_fmt, hs_store_for(l, sc, batch_slots[b]));
                     sc.hi = std::max(sc.hi, batch_slots[b].pos + 1);
                 }
             }
         } else if (!afork) {
             k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, (int) kv_fmt,
-                        l.hs_store());
+                        l.hs_store(cur_));
         }
         if (!batch_n && df.on && df.tp_shadow && (tp <= 1 || tpm == 0) && !l.ext && l.res == 0) {
             const int dsl = df.slot(l.il);
