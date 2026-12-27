@@ -23,6 +23,11 @@ talks to it over stdin/stdout; `MockEngine` is a scripted stand-in that makes ev
 """
 from __future__ import annotations
 
+import sys
+if sys.version_info < (3, 10):  # (the supported floor; serve uses str.removesuffix (3.9) and zip(strict=...) (3.10):
+    #          an older Python fails per request, its AttributeError/TypeError surfacing as a misleading 400)
+    print(f"serve needs Python 3.10 or newer; this is {sys.version.split()[0]}", file=sys.stderr)
+    raise SystemExit(2)
 import argparse
 import atexit
 import collections
