@@ -35,6 +35,7 @@
 #include "ds4_parallel_lookup.hpp"
 #include "ds4_packinfo.hpp"
 #include "ds4_watchdog.hpp"
+#include "maya/core/file_stamp.hpp"
 #include "maya/core/vram_mark.hpp"
 #include "maya/platform/env_alias.hpp"
 #include "maya/platform/idle_gate.hpp"
@@ -1393,10 +1394,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         }
         whole = len == whole_len;
         slots[best].used = ++slot_clock;
-        if (!ram) {   // its age counts from its last use (a file slot's only)
-            std::error_code ec;
-            fs::last_write_time(meta_of(slots[best].path), fs::file_time_type::clock::now(), ec);
-        }
+        if (!ram)   // its age counts from its last use (a file slot's only); re-stamped through the
+            // data path, not a plain mtime set - some cluster filesystems drop that on a freshly
+            // written file (maya/core/file_stamp.hpp)
+            maya::core::restamp_mtime(meta_of(slots[best].path));
         char msg[256];
         std::string part;
         if (!whole) part = " at token " + std::to_string(len) + " of " + std::to_string(whole_len);

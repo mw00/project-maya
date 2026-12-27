@@ -2,6 +2,8 @@
 // (include/maya/core/glm_prompt_cache.hpp).
 #include "maya/core/glm_prompt_cache.hpp"
 
+#include "maya/core/file_stamp.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -243,8 +245,10 @@ bool Store::room_on_disk() const {
 void Store::touch(size_t i) {
     if (i >= e_.size()) return;
     e_[i].used = ++clock_;
-    std::error_code ec;
-    fs::last_write_time(e_[i].meta(), fs::file_time_type::clock::now(), ec);
+    // the .meta time carries the recency across a re-open; a plain mtime set is silently dropped by
+    // some cluster filesystems on a freshly written file (file_stamp.hpp), so re-stamp it through
+    // the data path instead
+    restamp_mtime(e_[i].meta());
 }
 
 void Store::drop(size_t i) {

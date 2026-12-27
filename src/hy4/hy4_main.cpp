@@ -136,6 +136,7 @@
 #include "mm3_os.hpp"
 #include "mm3_sample.hpp"
 
+#include "maya/core/file_stamp.hpp"
 #include "maya/spec/suffix_drafter.hpp"
 
 namespace {
@@ -1320,11 +1321,9 @@ struct Slots {
             return 0;
         }
         s.used = ++clock;
-        if (!s.path.empty()) {
-            std::error_code ec;
-            std::filesystem::last_write_time(s.path.substr(0, s.path.size() - 4) + ".meta",
-                                             std::filesystem::file_time_type::clock::now(), ec);
-        }
+        if (!s.path.empty())   // re-stamped through the data path, not a plain mtime set - some
+            // cluster filesystems drop that on a freshly written file (maya/core/file_stamp.hpp)
+            maya::core::restamp_mtime(s.path.substr(0, s.path.size() - 4) + ".meta");
         char nb[240];
         std::snprintf(nb, sizeof nb, "took back a %zu-token conversation%s from %s (%.2f s); %zu new tokens to read",
                       s.tokens.size(), len < s.tokens.size() ? (" at token " + std::to_string(len)).c_str() : "",

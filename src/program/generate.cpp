@@ -15,6 +15,7 @@
 // (`phase-2-correct-engine.md:5-9`).  What it is FOR is the honest tok/s figure and the logit dump.
 
 #include "maya/core/expert_cache.hpp"
+#include "maya/core/file_stamp.hpp"
 #include "maya/platform/env_alias.hpp"
 #include "maya/platform/idle_gate.hpp"
 #include "maya/platform/env_report.hpp"
@@ -1692,10 +1693,10 @@ static int glm_pack_generate(const Options& o) {
         snap_in_slot = true;
         slots[best].used = ++slot_clock;
         slots[best].anchor = false;
-        if (slot_keep && !slots[best].data) {   // its age counts from its last use (a file slot's only)
-            std::error_code ec;
-            fs::last_write_time(meta_of(slots[best].path), fs::file_time_type::clock::now(), ec);
-        }
+        if (slot_keep && !slots[best].data)   // its age counts from its last use (a file slot's only);
+            // re-stamped through the data path, not a plain mtime set - some cluster filesystems
+            // drop that on a freshly written file (maya/core/file_stamp.hpp)
+            maya::core::restamp_mtime(meta_of(slots[best].path));
         char m[160];
         std::snprintf(m, sizeof m, "took back a %zu-token conversation from %s (%.1f s); %zu new tokens to read", len,
                       slots[best].data ? "RAM" : "disk",
