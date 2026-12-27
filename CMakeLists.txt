@@ -1994,7 +1994,8 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       endif()
       # (DS4_IQ_MIN_FORMS: on AMD the K-quants' minimum term rounded one way in the token and the window kernels -
       #  ds4_iq.cu's kMinG ..; a verify window's rows are then the rows the tokens get one at a time)
-      target_compile_definitions(maya-hy4 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+      # (DS4_IQ_RDNA4_PF_AUTO: ds4_rdna_pf.inc's prompt kernels on RDNA 4 as on RDNA 3 - maya-ds4 keeps them off there, #2031)
+      target_compile_definitions(maya-hy4 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS DS4_IQ_RDNA4_PF_AUTO)
       # the CPU lane kernels' build: a hash of their sources (maya-hy4 remembers per PC whether its 4-bit expert
       # copies pay, by this too - changed kernels are measured again); a change to one of them configures again
       file(GLOB _hy4_lane_src src/hy4/hy4_lane.cpp src/hy4/hy4_lane.hpp src/ds4/ds4_iq_cpu.* src/ds4/ds4_iq512_kern.inc
