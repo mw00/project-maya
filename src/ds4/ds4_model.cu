@@ -11,6 +11,7 @@
 //   h = post * moe + comb^T h;  pre = f_pre
 // and after the last layer logits = head(rmsnorm(sum_s pre[s] h[s])).
 #include "ds4_model.hpp"
+#include "ds4_draft_multi_fit_policy.hpp"
 #include "ds4_adapt.hpp"
 #include "ds4_ar_plan.hpp"
 #include "ds4_borrow.hpp"
@@ -25,7 +26,6 @@
 #include "ds4_draft_placement.hpp"
 #include "ds4_draft_vram.hpp"
 #include "ds4_embedding_f16.hpp"
-
 #include "ds4_gguf.cuh"
 #if defined(MAYA_USE_HIP)
 #include "ds4_iq.cuh"
@@ -10998,7 +10998,7 @@ struct Model::Impl {
                                  th->bytes == (uint64_t) g.vocab * R * 2;
                 if (f16 && markov_q8) {   // (DS4_MARKOV_Q8: its rows as Q8_0 blocks, the whole head's bytes for them)
                     if (!mk_q8(d, *th, d.mk_v0, d.mk_vn, d.mk_share_q8, err, acct) ||
-                        !dalloc(d, d.mk_erow, (size_t) R, err) || !dalloc(d, d.mk_ints, (size_t) kWin + 2, err) ||
+                        !dalloc(d, d.mk_erow, (size_t) R, err) || !dalloc(d, d.mk_ints, mk_ints_alloc_count(kWin, draft_multi_fit4_on()), err) ||
                         !dalloc(d, d.mk_arg_v, (size_t) 3 * kMkArgMaxBlocks, err) ||
                         !dalloc(d, d.mk_arg_i, (size_t) 3 * kMkArgMaxBlocks, err) ||
                         !dalloc(d, d.mk_arg_cnt, 1, err))
@@ -11012,7 +11012,7 @@ struct Model::Impl {
                     if (th->dtype == "BF16")
                         for (uint16_t& h : rows) h = maya::kernels::f16_from_f32(bf16_to_f32(h));
                     if (!dalloc(d, d.mk_share, rows.size(), err, acct) || !dalloc(d, d.mk_erow, (size_t) R, err) ||
-                        !dalloc(d, d.mk_ints, (size_t) kWin + 2, err) ||
+                        !dalloc(d, d.mk_ints, mk_ints_alloc_count(kWin, draft_multi_fit4_on()), err) ||
                         !dalloc(d, d.mk_arg_v, (size_t) 3 * kMkArgMaxBlocks, err) ||
                         !dalloc(d, d.mk_arg_i, (size_t) 3 * kMkArgMaxBlocks, err) ||
                         !dalloc(d, d.mk_arg_cnt, 1, err))
@@ -25385,10 +25385,10 @@ struct Model::Impl {
     // conversation) - and the trunk's head for all of them; then each conversation's markov chain and confidences, as
     // draft_() makes them for one.  The drafter's argmax only (no sampled drafts).  draft_() itself is not used here:
     // one conversation drafts exactly as before.
+    static bool draft_multi_fit4_on() { static const bool v = parse_draft_multi_fit4_env(std::getenv("MAYA_DS4_DRAFT_MULTI_FIT4"), std::getenv("DS4_DRAFT_MULTI_FIT4")); return v; }
     bool can_draft_multi(const int* sv, int n) const {
-        const int T = g.d_block;
-        if (g.n_mtp == 0 || sqs.empty() || n < 2 || T < 1 || n * T > kWin || n * (T + 1) > kWin + 2 ||
-            dump_d != nullptr || lend_broken)
+        const int T = draft_multi_block(n, g.d_block, kWin, draft_multi_fit4_on());
+        if (g.n_mtp == 0 || sqs.empty() || T < 1 || dump_d != nullptr || lend_broken)
             return false;
         for (int c = 0; c < n; ++c) {
             if (sv[c] < 0 || sv[c] >= (int) sqs.size() || seq_pos(sv[c]) + T > o.max_context) return false;
@@ -25422,7 +25422,7 @@ struct Model::Impl {
     bool draft_multi_(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
                       std::vector<std::vector<float>>& conf, std::string& err) {
         PriorScope ps(prior_now, route_prior);
-        const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank, NR = n * T;
+        const int T = draft_multi_block(n, g.d_block, kWin, draft_multi_fit4_on()), D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank, NR = n * T; if (T < 1) { err = "draft_multi: invalid effective block"; return false; }
         WinPlan dp;   // (the rows: conversation sv[c]'s block at rows c * T .., its positions pos ..)
         dp.nrow = NR;
         int tk[kWin];

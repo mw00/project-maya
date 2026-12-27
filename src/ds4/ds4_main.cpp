@@ -3189,8 +3189,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 const bool one_pass = nd > 1 && m.can_draft_multi(dsv.data(), nd);
                 int cap = 0;   // (the conversations one drafter pass holds: n * T <= the window, n * (T + 1) <= it + 2)
                 if (nd > 1 && !one_pass && m.draft_block() >= 1)
-                    for (cap = std::min(nd, m.verify_max() / m.draft_block()); cap >= 2; --cap)
-                        if (cap * (m.draft_block() + 1) <= m.verify_max() + 2) break;
+                    for (cap = std::min(nd, m.verify_max() / 2); cap >= 2; --cap)
+                        if (m.can_draft_multi(dsv.data(), cap)) break;
                 // MAYA_DS4_DRAFT_MAX=<n> (opt-in, 0: no limit): at most n conversations draft in a step. With more
                 // wanting a draft the round drops every draft (a token of each), as when no group fits a pass - the
                 // cost gate under --parallel: on a TP4 host with a CPU lane, grouped drafting gained 38% at one
