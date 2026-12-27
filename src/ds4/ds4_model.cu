@@ -10667,8 +10667,8 @@ struct Model::Impl {
             }
             if (it.stage >= 0) {
                 static const bool flow_pin_dma = [] {
-                    const char* v = std::getenv("DS4_FLOW_PIN_DMA");
-                    return v == nullptr || std::atoi(v) != 0;
+                    const char* v = ds4_env("DS4_FLOW_PIN_DMA");
+                    return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
                 }();
                 const Layer& l = L[(size_t) it.il];
                 const bool ex3 = flow_exl3_ok(l);
