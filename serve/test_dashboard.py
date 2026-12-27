@@ -876,6 +876,23 @@ class PageLogic(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         return json.loads(r.stdout.strip().splitlines()[-1])
 
+    def test_markdown_fence_length(self):
+        # A fence opens at three or more backticks and closes at a run at least as long: the four-backtick block
+        # this app's own file attachments wrap (and answers showing a ``` example inside one) rendered as plain
+        # text before, and a ``` line inside a ``` block closed it early - the rest of the answer as markdown
+        got = self.node('''
+const out = {};
+const md = await import(web + "/md.js");
+const NL = String.fromCharCode(10);
+const nested = md.markdown(["before", "", "````", "example:", "```js", "const a = 1;", "```", "", "done", "````", "", "after"].join(NL));
+out.fourOpens = nested.startsWith(String.raw`<p>before</p><div class="code"`);       // the block, not visible backticks
+out.doneInside = nested.indexOf("done") < nested.lastIndexOf("</div>");          // the inner ``` did not close it
+out.afterStillText = nested.endsWith("<p>after</p>");
+out.three = md.markdown(["```js", "const a = 1;", "```"].join(NL)).startsWith('<div class="code" data-lang="js">');
+console.log(JSON.stringify(out));
+''')
+        self.assertTrue(got["fourOpens"] and got["doneInside"] and got["afterStillText"] and got["three"], got)
+
     def test_glm53_keeps_its_own_chat_defaults(self):
         # GLM-5.3 (744B, "glm-5.3") and GLM-5.3-Flash shared "maya.sampling" before v1.1.59: the 744B gets its own
         # key, which starts once from what was saved there - Flash's stays as it was, and nothing is lost

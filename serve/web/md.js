@@ -163,19 +163,42 @@ function blocks(text) {
   flushPara();
   return out.join("");
 }
+// a fence opens at a line of three or more backticks and closes at a line of at least that many: a
+// shorter run inside is content (an answer that shows a \`\`\` example inside a \`\`\`\` block, or wraps
+// one in the four backticks this app's own file attachments use)
+const OPEN_FENCE = /(^|\n)(`{3,})([^\n`]*)\n/;
+const CLOSE_FENCE = /(^|\n)(`{3,})[ \t]*(\n|$)/g;
 export function markdown(text) {
   let html = "", rest = text;
   for (;;) {
-    const m = rest.match(/(^|\n)```([^\n`]*)\n/);
+    const m = rest.match(OPEN_FENCE);
     if (!m) { html += blocks(rest); break; }
     html += blocks(rest.slice(0, m.index));
     rest = rest.slice(m.index + m[0].length);
-    const end = rest.match(/(^|\n)```[ \t]*(\n|$)/);
-    if (!end) { html += codeBlock(m[2].trim(), rest, false); break; }         // still streaming
-    html += codeBlock(m[2].trim(), rest.slice(0, end.index));
+    const n = m[2].length;
+    let end = null;
+    CLOSE_FENCE.lastIndex = 0;
+    for (let e; (e = CLOSE_FENCE.exec(rest)); )
+      if (e[2].length >= n) { end = e; break; }   // (a shorter run is content of the block)
+    if (!end) { html += codeBlock(m[3].trim(), rest, false); break; }         // still streaming
+    html += codeBlock(m[3].trim(), rest.slice(0, end.index));
     rest = rest.slice(end.index + end[0].length);
   }
   return html;
+}
+// Whether `s` ends inside a fence that has not closed - the same rule markdown() renders by, so the
+// streaming cut below never freezes a prefix inside a block.
+function endsInsideFence(s) {
+  for (;;) {
+    const m = s.match(OPEN_FENCE);
+    if (!m) return false;
+    const n = m[2].length;
+    let closed = false;
+    CLOSE_FENCE.lastIndex = 0;
+    for (let e, from = m.index + m[0].length; (e = CLOSE_FENCE.exec(s)); )
+      if (e.index >= from && e[2].length >= n) { s = s.slice(e.index + e[0].length); closed = true; break; }
+    if (!closed) return true;
+  }
 }
 // While a long answer streams, the part before its last blank line (outside a code block) is rendered once and kept;
 // only the tail is rendered again each frame (a 14K-token answer stays smooth).
@@ -184,7 +207,7 @@ export function streamingMarkdown(m) {
   if (t.length < 6000) return markdown(t);
   const c = m._md || (Object.defineProperty(m, "_md", {value: {upto: 0, html: ""}, enumerable: false, writable: true}), m._md);
   let cut = t.lastIndexOf("\n\n", t.length - 3);
-  while (cut > c.upto && ((t.slice(0, cut).match(/(^|\n)```/g) || []).length % 2)) cut = t.lastIndexOf("\n\n", cut - 1);
+  while (cut > c.upto && endsInsideFence(t.slice(0, cut))) cut = t.lastIndexOf("\n\n", cut - 1);
   if (cut > c.upto) { c.html += markdown(t.slice(c.upto, cut)); c.upto = cut; }
   return c.html + markdown(t.slice(c.upto));
 }
