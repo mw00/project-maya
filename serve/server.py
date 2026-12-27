@@ -7775,6 +7775,7 @@ def make_handler(svc: Service):
             self._chunked = False
             self._last_ping = 0.0
             self._client_watch = None
+            self.path = ""                                  # (a malformed request line leaves it unset; no stale path)
             super().handle_one_request()
 
         def log_message(self, fmt, *args):
@@ -8212,11 +8213,15 @@ def make_handler(svc: Service):
         def _cors_allow(self):
             """The Access-Control-Allow-Origin value for this request, or None: only /v1/* paths and only an origin the
             config's cors_origins lists (or "*")."""
-            if not svc.cors_origins or not self.path.split("?")[0].startswith("/v1/"):
+            # end_headers runs for the base class's own error answers too (a malformed request line: no path or
+            # headers parsed yet), so neither is assumed to exist here.
+            path = getattr(self, "path", "") or ""
+            if not svc.cors_origins or not path.split("?")[0].startswith("/v1/"):
                 return None
             if "*" in svc.cors_origins:
                 return "*"
-            origin = (self.headers.get("Origin") or "").rstrip("/")
+            hdrs = getattr(self, "headers", None)
+            origin = ((hdrs.get("Origin") if hdrs is not None else None) or "").rstrip("/")
             return origin if origin and origin in svc.cors_origins else None
 
         def end_headers(self):

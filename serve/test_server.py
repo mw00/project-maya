@@ -2407,6 +2407,45 @@ class CorsOptIn(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse_cors_origins(bad)
 
+    def test_a_malformed_request_line_gets_its_400_with_cors_configured(self):
+        # the base class answers a malformed request line from send_error -> end_headers; _cors_allow must not
+        # assume a path or headers that were not parsed (it used to raise AttributeError and drop the connection)
+        import http.client
+        import socket
+        self.svc.cors_origins = [self.PAGE]
+        host, port = self.httpd.server_address[:2]
+        # the base class answers an unparseable first line in its HTTP/0.9 form: the 400's HTML body, no status line
+        for path in (None, "/health"):
+            with self.subTest(after=path):
+                conn = None
+                if path:
+                    conn = http.client.HTTPConnection(host, port, timeout=10)
+                    conn.request("GET", path)
+                    r = conn.getresponse()
+                    r.read()
+                    self.assertEqual(r.status, 200)
+                    sock = conn.sock
+                else:
+                    sock = socket.create_connection((host, port), timeout=10)
+                try:
+                    sock.sendall(b"GARBAGE\r\n\r\n")
+                    data = b""
+                    sock.settimeout(5)
+                    try:
+                        while True:
+                            more = sock.recv(65536)
+                            if not more:
+                                break
+                            data += more
+                    except OSError:
+                        pass
+                    self.assertIn(b"Error response", data)       # the base class's 400 body, not a dropped connection
+                    self.assertNotIn(b"Access-Control-Allow-Origin", data)
+                finally:
+                    sock.close()
+                    if conn is not None:
+                        conn.close()
+
 
 class WebApp(unittest.TestCase):
     """The web app (PR #22's dashboard idea, rebuilt): its page and files, and GET /metrics."""
