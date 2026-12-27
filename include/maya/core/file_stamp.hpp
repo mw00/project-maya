@@ -13,18 +13,20 @@
 // writes always take, and an interrupted write of the bytes that are already there cannot damage
 // the file.  (Every caller stamps a slot's .meta, which is at least a few dozen bytes.)
 #pragma once
+#include <filesystem>
 #include <fstream>
 #include <string>
 
 namespace maya::core {
 
 inline bool restamp_mtime(const std::string& path) {
-    std::fstream f(path, std::ios::binary | std::ios::in | std::ios::out);
+    std::fstream f(std::filesystem::path(path), std::ios::binary | std::ios::in | std::ios::out);
     char tail[8];
     f.seekg(-8, std::ios::end);
     if (!f.read(tail, 8)) return false;   // missing, unreadable or shorter than 8 bytes
     f.seekp(-8, std::ios::end);
     f.write(tail, 8);
+    f.flush();                            // (the buffer flushes at the close: judge after it)
     return bool(f);
 }
 
