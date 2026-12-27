@@ -30,7 +30,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
-#include <cuda_runtime.h>
+#include "maya/core/cuda_types.hpp"
 #include <condition_variable>
 #include <functional>
 #include <map>
