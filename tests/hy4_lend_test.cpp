@@ -147,6 +147,8 @@ int test_off_reason() {
         hy4::LendGate g = on();
         g.dfly = true;
         CHECK(same(hy4::lend_off_reason(g), kDfly));
+        g.lend_dfly = true;
+        CHECK(hy4::lend_off_reason(g) == nullptr);
     }
     for (int tp : {2, 3, 4, 8}) {
         hy4::LendGate g = on();

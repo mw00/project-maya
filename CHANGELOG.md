@@ -4,6 +4,33 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.44 - 2026-12-27
+
+**Hy4.1-Flash** gets major speedups on Intel Arc B580 across both Windows and WSL2 Linux, cutting `Q6_K` DFly2.1 draft step latency by **6.6x** on Windows (`9.4 ms` down from `62.0 ms`) and **52-61x** on WSL2 (`11.3 to 13.2 ms` down from `690.0 ms`), while lifting prompt reading up to **484.9 tok/s** on Windows (+25.3%) and **392.2 tok/s** on WSL2 (+32.7%). This release also ships P0 long-prompt stability and recall fixes for Hy4.1-Flash (#2269) and Mistral 5 Nano (#2277), targeted DeepSeek-V4.1-Flash and AMD RDNA 4 fixes, and **13 community pull requests**.
+
+### Hy4.1-Flash (`maya-hy4`)
+- **Intel Arc B580 (Windows and WSL2 Linux SYCL).** Measured on `Hy4.1-Flash-Maya-XS-IQ2_XXS` with the `Q6_K` DFly2.1 drafter and zero tuning environment variables:
+  - **Windows SYCL:** `Q6_K` DFly2.1 draft step is **6.6x** faster (`9.4 ms` down from `62.0 ms`). Prompt reading reached **484.9 tok/s** at 4K (+25.3%), **476.0 tok/s** at 8K (+23.0%), **453.1 tok/s** at 2K steady (+19.8%), and **405.5 to 422.0 tok/s** on `doc_2k` (+21.5%). DFly2.1 generation reached **14.29 tok/s** aggregate (`16.90 tok/s` on JSON/code, `--lookup off`) and **13.37 to 13.88 tok/s** aggregate (`--lookup on`). Partial-VRAM cards also keep more hot experts resident beside DFly2.1.
+  - **WSL2 Linux SYCL:** `Q6_K` DFly2.1 draft step is **52-61x** faster (`11.3 to 13.2 ms` down from `690.0 ms`). Prompt reading rose to **392.2 tok/s** at 8K (+32.7%), **376.5 tok/s** at 4K (+28.9%), and **354.9 tok/s** at 2K steady (+14.2%). Plain decode rose to **10.71 tok/s** aggregate (+18.1%), and DFly2.1 generation reached **11.06 tok/s** aggregate (`14.84 tok/s` on JSON/code, `--lookup on`).
+- **AMD RDNA 4 and CPU improvements.** Loads native RDNA 4 WMMA operands during prompt reading (#2253 by @mulder-fbi), keeps RDNA 4 token windows on a single stream to prevent 2-3x decode slowdowns and greedy drift (#2270 by @mulder-fbi), and parallelizes multi-GPU host reduction across rows (#2252 by @oscarlius).
+
+### DeepSeek-V4.1-Flash (`maya-ds4`), Inkling 2 (`maya-ik2`), Server and Setup
+- **Inkling 2 on AMD RDNA 4 (#1758 by @mulder-fbi).** Avoids variable WMMA operand indexing on RDNA 4 to keep prompt reading fast on HIP.
+- **DeepSeek-V4.1-Flash.** Honors `MAYA_EXPERT_DIRECT=0` for buffered expert reads consistently across loaders (#2247 by @TheCrockett) and disambiguates the CPU `IQ1_M` VNNI self-check rounding (#2261 by @RevueDryve).
+- **Server (`serve`, #1828 by @saika-m).** Keeps live decode metrics accurate for the active request when an older overlapping request finishes.
+- **Setup (#2243, #2245 by @KimGLee).** Waits for parallel model downloads to exit cleanly when setup is cancelled, preventing partial or corrupt files on resume.
+
+### Fixes
+- **Hy4.1-Flash long-prompt recall (#2269).** Makes FP8 prompt attention strictly opt-in (`HY4_ATTN_FP8=1`) and fixes attention plan keying, tile format tracking, and per-sub-batch scaling so long prompts (>=4.8K tokens) no longer lose content silently on NVIDIA `sm_89+` / `sm_120` GPUs.
+- **Mistral 5 Nano long-prompt CUDA stability (#2277).** Hardens prefill staging ring synchronization, runtime bounds checks, worker thread teardown, and periodic stream flushes for large `--prefill-chunk 4096` prompts.
+- **Mistral 5 Nano mixed IQ/BF16 GGUF prompt path (#2263 by @mkultraware).** Fixes a CUDA input-cache bug and slow prompt path when loading generic Mistral 5 Nano GGUFs that mix IQ/K-quant and BF16 dense matrices (zero impact on Maya Nano quants, which keep dense layers in BF16/Q8).
+- **Mistral 5 Nano MTP recovery (#1935).** Bounds adaptive MTP lockout cooldown and re-probes drafting automatically so heterogeneous dual-GPU setups recover drafting across decode segments.
+- **Hy4.1-Flash multi-GPU and routing guards.** Sizes tensor-parallel scratch for the widest placed routed expert (#2246, #2251 by @oscarlius), guards prompt attention flags against the FP16 pipeline (#2250 by @oscarlius), bounds indexer P2P exchange to half-buffer capacity (#2267 by @oscarlius), and fixes the tensor-parallel prompt-route chunk guard off-by-one while skipping non-persisting calibration (#2284 by @Cass67).
+- **DeepSeek-V4.1-Flash fixes.** Disables automatic `DS4_IQ1_RDNA_PF` on RDNA 4 (`gfx12xx`) to restore prompt speed (#2031), fixes HIP dynamic shared-memory sizing to avoid decode regressions past 154K context on dual RX 7900 XTX TP2 (#2062), fences MXFP4 expert-cache swaps after per-device table flushes (#2166), serializes CPU-lane pool start/wait to prevent long-context worker faults (#2113), and preserves and logs the first drain fault details before latching fail-closed (#2167).
+
+### Contributors
+Thanks to @Cass67 (#2284), @KimGLee (#2245), @mkultraware (#2263), @mulder-fbi (#1758, #2253, #2270), @oscarlius (#2250, #2251, #2252, #2267), @RevueDryve (#2261), @saika-m (#1828), and @TheCrockett (#2247), plus everyone who reported, investigated, and contributed to issues and PRs #1935, #1990, #2031, #2062, #2113, #2166, #2167, #2179, #2243, #2246, #2269, and #2277.
+
 ## v1.2.43 - 2026-12-26
 
 **Hy4.1-Flash** now serves parallel chats from one model split across GPUs. Four chats on three NVIDIA V100s generated **195.87 tok/s combined**. In a single chat, DFly2.1 reached **169.65 tok/s** generating JSON on two AMD GPUs and **149.62 tok/s** editing code on three V100s. This release also improves streaming in Open WebUI and includes **25 community pull requests**.
