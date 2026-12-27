@@ -39,6 +39,7 @@
 #include "hy4_pstream.hpp"
 #include "hy4_ring.hpp"
 #include "hy4_route_guard.hpp"
+#include "hy4_slot_dfly2.hpp"
 #include "hy4_snap.hpp"
 #include "hy4_spill.hpp"
 #include "../ds4/ds4_iq.cuh"
@@ -20923,6 +20924,7 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
             } else {
                 if (l->res > 0) stream_rows(l, src);
                 else put_rows(l->kv, kvb, 0, N, 0, src);
+                if (!hy4::slot_layer_has_indexer_caches(l->swa, l->ext)) continue;
                 src += (size_t) N * kvb;
                 if (l->pooled) put_rows(l->pooled, D * pb, 0, N / (int64_t) kp, 0, src);
                 src += (size_t) (N / (int64_t) kp) * D * pb;
@@ -20970,6 +20972,7 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
             I.ring_lo = 0;
             I.mtp_done = 0;
             I.mtp_apos = -1;
+            hy4::reset_dfly_slot_cursor(I.df.snap_p0, I.df.snap_T, I.df.tp_snap_nr);
             std::fill(I.sp_done.begin(), I.sp_done.end(), 0);   // (KV spill: the drive's rows are not this one's)
         }
         return false;
@@ -20982,8 +20985,11 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
     I.mtp_done = (int64_t) md;
     I.mtp_apos = -1;
     I.mtp_atok = -1;
-    I.df.snap_p0 = -1;
-    I.df.snap_T = 0;
+    hy4::reset_dfly_slot_cursor(I.df.snap_p0, I.df.snap_T, I.df.tp_snap_nr);
+    bool has_local_dfly = false;
+    for (int i = 0; i < I.df.n; ++i)
+        if ((size_t) i >= I.df.slot_remote.size() || !I.df.slot_remote[(size_t) i]) { has_local_dfly = true; break; }
+    if (hy4::slot_load_needs_ext_rebind(I.df.on, I.df.tp_shadow, has_local_dfly)) I.ext_rebind();
     return true;
 }
 
