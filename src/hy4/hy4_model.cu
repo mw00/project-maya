@@ -30,6 +30,7 @@
 #include "hy4_lane.hpp"
 #include "hy4_lend.hpp"
 #include "hy4_tp.hpp"
+#include "hy4_dfly_graph.hpp"
 #include "hy4_tp_ffn0.hpp"
 #include "hy4_pack.hpp"
 #include "hy4_plan.hpp"
@@ -90,7 +91,6 @@ extern "C" void quantize_row_q4_K_ref(const float* x, void* y, int64_t k);   // 
 extern "C" void dequantize_row_q4_K(const void* x, float* y, int64_t k);
 extern "C" void dequantize_row_q5_K(const void* x, float* y, int64_t k);
 extern "C" void dequantize_row_q6_K(const void* x, float* y, int64_t k);
-
 namespace {
 
 constexpr int kF32 = 0, kF16 = 1, kBF16 = 30, kF8 = 43;
@@ -887,9 +887,9 @@ struct Model::Impl {
         bool tok_mapped = false;
         int *ctl = nullptr, *h_ctl = nullptr, *d_ids = nullptr, *h_ids = nullptr, *am_idx = nullptr;
         float *hl_tmp = nullptr, *d_conf = nullptr, *h_conf = nullptr, *am_val = nullptr;
-        cudaGraphExec_t graphs[W + 1] = {};
-        bool graph_seen[W + 1] = {};
-        bool graph_fail[W + 1] = {};
+        // Per-(slot, n) captured DFly2 draft graphs keyed by bound session pointers (hy4_dfly_graph.hpp); under
+        // --parallel N, seq_bind() swaps hring, df.snap/snap_nk, and df.L[i] caches so graphs cannot share [n].
+        DflyGraphCache<cudaGraphExec_t> graph_cache;
         // each trunk layer's picks of its last window's rows [n][W][maxk] and their counts [n][W] (device), the
         // window's first position and rows (a prompt chunk: its last row alone); the query block's lists (device)
         int *snap = nullptr, *snap_nk = nullptr, *keys = nullptr, *nk = nullptr;
@@ -1974,8 +1974,8 @@ struct Model::Impl {
         if (df.h_ids) cudaFreeHost(df.h_ids);
         if (df.h_conf) cudaFreeHost(df.h_conf);
         if (df.tok_h) cudaFreeHost(df.tok_h);
-        for (int i = 0; i <= W; ++i)
-            if (df.graphs[i]) cudaGraphExecDestroy(df.graphs[i]);
+        df.graph_cache.clear([](cudaGraphExec_t ex) {
+            if (ex) cudaGraphExecDestroy(ex); });
         if (sh[0].h_ids) cudaFreeHost(sh[0].h_ids);
         if (h_who) cudaFreeHost(h_who);
         if (sh[0].h_w) cudaFreeHost(sh[0].h_w);
@@ -15625,14 +15625,14 @@ struct Model::Impl {
         const Mat& head_m = df.own_lm_head ? df.lm_head : out_draft;
         // Fast zero-sync GPU-resident path (with lazy per-n CUDA Graph capture on NVIDIA)
         if (!dmp && df.tok_d != nullptr) {
-            df.h_ctl[0] = tok;
-            df.h_ctl[1] = (int) pos;
-            df.h_ctl[2] = (int) row;
-            df.h_ctl[3] = (int) ((pos - 1) % ring);
+            df.h_ctl[0] = tok; df.h_ctl[1] = (int) pos; df.h_ctl[2] = (int) row; df.h_ctl[3] = (int) ((pos - 1) % ring);
             CK(cudaMemcpyAsync(df.ctl, df.h_ctl, sizeof(int) * 4, cudaMemcpyHostToDevice, s));
+            DflyGraphKey gkey{};
+            const bool gkey_ok = make_dfly_graph_key(cur_, n, df.n, df.snap, df.snap_nk, hring, [&](int li) {
+                const Layer& dl = df.L[(size_t) li]; return DflyGraphLayerPtrs{dl.kv, dl.res > 0 ? dl.tag : nullptr, dl.res > 0 ? dl.hrows : nullptr}; }, gkey);
             auto run_body = [&](bool capturing) -> bool {
                 static const bool dfly_prof = std::getenv("HY4_DFLY_PROF") != nullptr;
-                const bool dpr = dfly_prof && !capturing && !df.graphs[n] && df.rounds == 5;
+                const bool dpr = dfly_prof && !capturing && !(gkey_ok && df.graph_cache.lookup(gkey)) && df.rounds == 5;
                 cudaEvent_t pe[6] = {};
                 if (dpr) for (int k = 0; k < 6; ++k) cudaEventCreate(&pe[k]);
                 if (dpr) cudaEventRecord(pe[0], s);
@@ -15833,35 +15833,35 @@ struct Model::Impl {
 #else
                 hg.heads_one >= 0;
 #endif
-            if (use_graph && !df.graph_fail[n]) {
-                if (df.graphs[n]) {
-                    CK(cudaGraphLaunch(df.graphs[n], s));
+            if (use_graph && gkey_ok) {
+                auto destroy_df = [](cudaGraphExec_t ex) { if (ex) cudaGraphExecDestroy(ex); };
+                df.graph_cache.reconcile(gkey, destroy_df);
+                if (cudaGraphExec_t ex = df.graph_cache.lookup(gkey)) {
+                    CK(cudaGraphLaunch(ex, s));
                     launched = true;
-                } else if (df.graph_seen[n] && heads_ready) {
+                } else if (!df.graph_cache.failed(gkey) && df.graph_cache.seen(gkey) && heads_ready) {
                     if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
                         const bool okc = run_body(true);
                         cudaGraph_t gr = nullptr;
                         if (cudaStreamEndCapture(s, &gr) == cudaSuccess && okc && gr) {
-                            cudaGraphExec_t ex = nullptr;
-                            if (cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0) == cudaSuccess) {
-                                df.graphs[n] = ex;
-                                CK(cudaGraphLaunch(df.graphs[n], s));
+                            cudaGraphExec_t ex2 = nullptr;
+                            if (cudaGraphInstantiate(&ex2, gr, nullptr, nullptr, 0) == cudaSuccess) {
+                                df.graph_cache.store(gkey, ex2, destroy_df);
+                                CK(cudaGraphLaunch(ex2, s));
                                 launched = true;
                                 if (std::getenv("HY4_DFLY_PROF"))
-                                    std::fprintf(stderr, "HY4_DFLY_PROF: captured GPU graph for n=%d (T=%d)\n", n, T);
+                                    std::fprintf(stderr, "HY4_DFLY_PROF: captured GPU graph for seq=%d n=%d (T=%d)\n", cur_, n, T);
                             }
                             cudaGraphDestroy(gr);
                         } else {
                             cudaError_t ce = cudaGetLastError();
                             if (std::getenv("HY4_DFLY_PROF"))
-                                std::fprintf(stderr, "HY4_DFLY_PROF: graph capture failed for n=%d (okc=%d err=%s)\n",
-                                             n, (int) okc, cudaGetErrorString(ce));
+                                std::fprintf(stderr, "HY4_DFLY_PROF: graph capture failed for seq=%d n=%d (okc=%d err=%s)\n",
+                                             cur_, n, (int) okc, cudaGetErrorString(ce));
                             if (gr) cudaGraphDestroy(gr);
                         }
-                    } else {
-                        (void) cudaGetLastError();
-                    }
-                    if (!launched) df.graph_fail[n] = true;
+                    } else { (void) cudaGetLastError(); }
+                    if (!launched) df.graph_cache.mark_failed(gkey);
                 }
             }
 #endif
@@ -15870,7 +15870,7 @@ struct Model::Impl {
                     if (err.empty()) err = "the DFly2 drafter: a GEMV the kernels do not take";
                     return false;
                 }
-                df.graph_seen[n] = true;
+                if (gkey_ok) df.graph_cache.mark_seen(gkey);
             }
             CK(cudaMemcpyAsync(df.h_ids, df.d_ids, sizeof(int) * (size_t) n, cudaMemcpyDeviceToHost, s));
             CK(cudaMemcpyAsync(df.h_conf, df.d_conf, sizeof(float) * (size_t) n, cudaMemcpyDeviceToHost, s));
