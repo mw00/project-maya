@@ -683,9 +683,9 @@ struct Gpu {
     uint8_t* hs_stage = nullptr;
     int* hs_pmap = nullptr;
     // (HY4_TP_PSTREAM_ASYNC=1: dedicated DMA stream & routing/completion events, created lazily on first prompt pass)
-    cudaStream_t ps_s = nullptr;
-    cudaEvent_t ps_ev_route = nullptr, ps_ev_done = nullptr;
-    bool ps_pending = false;
+    TpPstreamAsyncState<cudaStream_t, cudaEvent_t> ps_own{};
+    TpPstreamAsyncState<cudaStream_t, cudaEvent_t>* ps_ref = nullptr;
+    TpPstreamAsyncState<cudaStream_t, cudaEvent_t>& ps_async_state() { return tp_pstream_async_state(ps_own, ps_ref); }
     // ... and its attention as GEMMs: the scores, the probabilities (F16), a ring's keys in order, the picks' mask
     float *sS = nullptr, *dmask = nullptr;
     uint16_t *sP = nullptr, *kbuf = nullptr;
@@ -1899,7 +1899,7 @@ struct Model::Impl {
             cudaSetDevice(gp.dev);
             if (gp.s) cudaStreamSynchronize(gp.s);
             if (gp.fxst) cudaStreamSynchronize(gp.fxst);
-            if (gp.ps_s) cudaStreamSynchronize(gp.ps_s);
+            if (gp.ps_own.s) cudaStreamSynchronize(gp.ps_own.s);
         }
         for (size_t i = 0; i < fx.mem.size(); ++i) {
             if (fx.pinned[i]) cudaHostUnregister(fx.mem[i]);
@@ -1912,9 +1912,9 @@ struct Model::Impl {
             if (gp.fx_ev1) cudaEventDestroy(gp.fx_ev1);
             if (gp.fx_ev2) cudaEventDestroy(gp.fx_ev2);
             if (gp.fxst) cudaStreamDestroy(gp.fxst);
-            if (gp.ps_ev_route) cudaEventDestroy(gp.ps_ev_route);
-            if (gp.ps_ev_done) cudaEventDestroy(gp.ps_ev_done);
-            if (gp.ps_s) cudaStreamDestroy(gp.ps_s);
+            if (gp.ps_own.ev_route) cudaEventDestroy(gp.ps_own.ev_route);
+            if (gp.ps_own.ev_done) cudaEventDestroy(gp.ps_own.ev_done);
+            if (gp.ps_own.s) cudaStreamDestroy(gp.ps_own.s);
             for (void* p : gp.allocs) cudaFree(p);
 #if defined(MAYA_HY4_RDNA_FUSED)
             if (gp.rdna_tiles_p) cudaFree(gp.rdna_tiles_p);
@@ -12019,8 +12019,8 @@ struct Model::Impl {
                 for (auto& gp : G) {
                     CK(cudaSetDevice(gp.dev));
                     if (gp.s) CK(cudaStreamSynchronize(gp.s));
-                    if (gp.ps_s) CK(cudaStreamSynchronize(gp.ps_s));
-                    gp.ps_pending = false;
+                    if (gp.ps_async_state().s) CK(cudaStreamSynchronize(gp.ps_async_state().s));
+                    gp.ps_async_state().pending = false;
                 }
                 std::fill(std::begin(stg_il), std::end(stg_il), -1);
                 std::fill(std::begin(stg_np), std::end(stg_np), 0);
@@ -13348,13 +13348,13 @@ struct Model::Impl {
         int* ids = own_ids ? gp.hs_ids : S.h_ids;
         uint8_t* bounce = share ? gp.hs_stage : S.h_stage;
         int* pmap_h = share ? gp.hs_pmap : S.h_pmap;
-        if (share && gp.ps_pending) {
-            CK(cudaEventSynchronize(gp.ps_ev_done));
-            gp.ps_pending = false;
+        if (share && gp.ps_async_state().pending) {
+            CK(cudaEventSynchronize(gp.ps_async_state().ev_done));
+            gp.ps_async_state().pending = false;
         }
         if (own_ids) {
             if (async_ps) {
-                CK(cudaStreamSynchronize(gp.ps_s));
+                CK(cudaStreamSynchronize(gp.ps_async_state().s));
             } else {
                 CK(cudaMemcpyAsync(ids, gp.ids, sizeof(int) * T * nu, cudaMemcpyDeviceToHost, s));
                 CK(cudaStreamSynchronize(s));
@@ -13397,7 +13397,7 @@ struct Model::Impl {
             const int np = (int) std::min(u.size() - p0, (size_t) sc);
             const TpPstreamAsyncPass ap =
                 plan_tp_pstream_async_pass(async_ps && share && tp_ps_on && l.ps_mem != nullptr, p0, np, u.size());
-            cudaStream_t copy_s = ap.use_async_stream ? gp.ps_s : s;
+            cudaStream_t copy_s = ap.use_async_stream ? gp.ps_async_state().s : s;
             if (share && tp_ps_on && l.ps_mem) {
                 std::vector<PinnedCopyRun> runs;
                 if (!coalesce_pinned_runs(u.data() + p0, np, l.ps_of.data(), l.ps_m, stage_base, runs)) {
@@ -13445,16 +13445,16 @@ struct Model::Impl {
             stage_slots_for_copy(pmap_h, ne, u.data() + p0, np, stage_base);
             CK(cudaMemcpyAsync(gp.pmap, pmap_h, sizeof(int) * ne, cudaMemcpyHostToDevice, copy_s));
             if (ap.signal_compute_wait) {
-                CK(cudaEventRecord(gp.ps_ev_done, copy_s));
+                CK(cudaEventRecord(gp.ps_async_state().ev_done, copy_s));
                 k::submit(copy_s);
-                CK(cudaStreamWaitEvent(s, gp.ps_ev_done, 0));
+                CK(cudaStreamWaitEvent(s, gp.ps_async_state().ev_done, 0));
             }
             if (!experts_sets(l, gp, T, err, gp.pmap, gp.stage, stage_base + np, true)) return false;
             if (ap.sync_compute_after) {
                 CK(cudaStreamSynchronize(s));   // (the bounce and the map are the next pass's)
-                gp.ps_pending = false;
+                gp.ps_async_state().pending = false;
             } else {
-                gp.ps_pending = ap.leave_pending;
+                gp.ps_async_state().pending = ap.leave_pending;
             }
             if (!own_ids) sst().streamed += np;
         }
@@ -14032,17 +14032,17 @@ struct Model::Impl {
                     gp.lat16_cur = gp.lat16;
                 }
                 if (ps_async) {
-                    if (!gp.ps_s) {
-                        CK(cudaStreamCreateWithFlags(&gp.ps_s, cudaStreamNonBlocking));
-                        CK(cudaEventCreateWithFlags(&gp.ps_ev_route, cudaEventDisableTiming));
-                        CK(cudaEventCreateWithFlags(&gp.ps_ev_done, cudaEventDisableTiming));
+                    if (!gp.ps_async_state().s) {
+                        CK(cudaStreamCreateWithFlags(&gp.ps_async_state().s, cudaStreamNonBlocking));
+                        CK(cudaEventCreateWithFlags(&gp.ps_async_state().ev_route, cudaEventDisableTiming));
+                        CK(cudaEventCreateWithFlags(&gp.ps_async_state().ev_done, cudaEventDisableTiming));
                     }
-                    CK(cudaEventRecord(gp.ps_ev_route, s));
+                    CK(cudaEventRecord(gp.ps_async_state().ev_route, s));
                     k::submit(s);
-                    CK(cudaStreamWaitEvent(gp.ps_s, gp.ps_ev_route, 0));
+                    CK(cudaStreamWaitEvent(gp.ps_async_state().s, gp.ps_async_state().ev_route, 0));
                     if (l.tpm > 0) {
-                        CK(cudaMemcpyAsync(gp.hs_ids, gp.ids, sizeof(int) * T * nu, cudaMemcpyDeviceToHost, gp.ps_s));
-                        k::submit(gp.ps_s);
+                        CK(cudaMemcpyAsync(gp.hs_ids, gp.ids, sizeof(int) * T * nu, cudaMemcpyDeviceToHost, gp.ps_async_state().s));
+                        k::submit(gp.ps_async_state().s);
                     }
                 }
                 if (!(hs_l && l.n_res == 0)) ok = ok && experts_sets(l, gp, T, err, slot, nullptr, -1, false, hand_pf_q8);
@@ -18538,8 +18538,8 @@ struct Model::Impl {
     Gpu view(const Gpu& gp, int r0, int half, int full_T = 0, bool x_bf16 = false) const {
         Gpu v = gp;
         v.allocs.clear();
-        const size_t r = (size_t) r0, E = (size_t) g.n_embd, hc = (size_t) g.hc;
-        const size_t lat = (size_t) g.n_lat;
+        bind_tp_pstream_view(gp.ps_own, gp.ps_ref, v.ps_own, v.ps_ref);
+        const size_t r = (size_t) r0, E = (size_t) g.n_embd, hc = (size_t) g.hc, lat = (size_t) g.n_lat;
         const size_t egc = (size_t) std::max(1, pk.eg.cols()) * std::max(1, pk.eg.head_dim);
         if (x_bf16) v.x = (float*) ((uint16_t*) v.x + r * hc * E);
         else v.x += r * hc * E;
