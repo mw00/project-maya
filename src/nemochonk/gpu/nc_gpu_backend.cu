@@ -26468,6 +26468,7 @@ class cuda_backend final : public backend {
             ar_f16_ = (env_flag("MAYA_NC_AR_F16") != 0);
             ar_buf_.one_stage = (env_flag("MAYA_NC_AR_ONE") == 1) ? 1 : 0;
             if (ar_buf_.one_stage) { std::fprintf(stderr, "nemochonk: MAYA_NC_AR_ONE: one-barrier decode all-reduces\n"); }
+            if (ssd_ahead_whole_skip_) { std::fprintf(stderr, "nemochonk: MAYA_NC_SSD_AHEAD_WHOLE_SKIP: no NVMe guess in whole-block prefetch steps\n"); }
             if (ssd_ahead_late_) { std::fprintf(stderr, "nemochonk: MAYA_NC_SSD_AHEAD_LATE: the NVMe guess follows the helper request\n"); }
             if (f32_rows_wg_ != 8) { std::fprintf(stderr, "nemochonk: MAYA_NC_F32_ROWS_WG: %d rows a workgroup\n", f32_rows_wg_); }
             const int ar_thr = std::min<int>(12, std::max<int>(1, opt.n_threads > 0 ? opt.n_threads : nc::physical_core_count()));
@@ -29426,6 +29427,7 @@ class cuda_backend final : public backend {
     // for that event before it reads the ids (by then the guess has long run).  The guess only steers page-cache
     // advice: logits, answers and ring contents are those of the knob off.  Unset / 0: as before
     bool ssd_ahead_late_ = (env_flag("MAYA_NC_SSD_AHEAD_LATE") == 1);
+    bool ssd_ahead_whole_skip_ = (env_flag("MAYA_NC_SSD_AHEAD_WHOLE_SKIP") == 1);
     // MAYA_NC_SSD_AHEAD_WIDE=N (opt-in, 0..32, with MAYA_NC_SSD_AHEAD=1): the guess takes each row's k + N best experts
     // of the next block, not its k - a wider net for the picks the residual stream moves between blocks, read with the
     // NVMe bandwidth a decode round leaves idle.  Posted rank by rank (every row's best first), so a post that the next
@@ -36748,6 +36750,13 @@ class cuda_backend final : public backend {
         //  experts, which may lie past blocks without them)
         const bool pf = ssd_pf_eff() == 1 && T >= 9 && tp_mixed_;
         if (!(ssd_ahead_on_ || pf) || !l.has_ssd || l.layer_idx + 1 >= n_prim_layers() || l.layer_idx >= n_layer_) {
+            return;
+        }
+        // MAYA_NC_SSD_AHEAD_WHOLE_SKIP=1 (opt-in): a prompt step the prefetch reads whole blocks for (MAYA_NC_SSD_PREFETCH
+        // 2, or 3 at >= MAYA_NC_SSD_PREFETCH_WHOLE_ROWS rows) never reads the guess - ssd_pf_post takes the whole set,
+        // and ssd_ahead_post returns before the ids in a prompt batch with the prefetch on - so its router GEMM and
+        // top-k are skipped there.  Nothing read changes: bit-identical.  Unset / 0: computed as before
+        if (ssd_ahead_whole_skip_ && T >= 9 && tp_mixed_ && ssd_overlap_ && ssd_pf_mode_ != 0 && ssd_pf_eff() == 2) {
             return;
         }
         LayerGpu * nxp = pf ? ssd_next_moe(l) : &prim_layer(l.layer_idx + 1);
