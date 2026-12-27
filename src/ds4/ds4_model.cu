@@ -23527,7 +23527,12 @@ struct Model::Impl {
             if (cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, d.id) != cudaSuccess) cudaGetLastError();
             if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, d.id) != cudaSuccess) cudaGetLastError();
             D.integrated = integ != 0;
-            D.blocks = std::max(1, std::min(32, sms));   // 32 blocks saturate PCIe 5.0 (53.3 GB/s) without filling all SMs
+            const int max_pcie_blocks = [&] {
+                if (const char* v = ds4_env("DS4_PCIE_BLOCKS"); v != nullptr && v[0] != '\0')
+                    return std::max(1, std::min(128, std::atoi(v)));
+                return (exl3_flat.active && store_request() != 0.0) ? 32 : 128;
+            }();
+            D.blocks = std::max(1, std::min(max_pcie_blocks, sms));   // 32 blocks saturate PCIe 5.0 under EXL3 store without filling all SMs
         }
         return true;
     }

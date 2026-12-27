@@ -1061,6 +1061,7 @@ experts left in the files); all 101 GB of copies pinned in 3.3 s.
 | `DS4_STREAM_SLOTS` | 16 | a verify window's streamed experts at most, a layer (1-16) |
 | `DS4_STREAM_WARM_ONLY` | off (0) | `1`: skip decode PCIe streaming on any layer with cold SSD misses (same as `DS4_STREAM_MAX_COLD=0`) |
 | `DS4_STREAM_MAX_COLD` | off (`-1`) | cap decode PCIe streaming to layers with at most N cold SSD misses (`0`: warm-only; negative: unlimited) |
+| `DS4_PCIE_BLOCKS` | `32` (EXL3 store) / `128` | override CUDA block count for the PCIe fetch kernel (`1..128`); defaults to `32` under EXL3 flat/striped store (`--ssd-cache`) and `128` otherwise |
 | `DS4_LAND` | on with one NVIDIA GPU (Linux or Windows) where experts stream | `0`: a streamed expert does not stay in VRAM, and a GGUF gets no recent slots |
 | `DS4_STREAM_ONE_WARM` | on (1) | where the RAM copies hold at least half of the CPU lane's experts, the one-GPU path (`DS4_STREAM_WIN`, `DS4_LAND`, `DS4_STREAM_ZC`) stays on only if the PCIe lane's timing streams some experts that are all in RAM; else it ends after the timing and the next start places the experts without the recent slots (`lane-times.txt` in the pack keeps it; delete it to measure again). `0`: a split of experts read from the disk keeps the path too, as in v1.1.57 (#920) |
 | `DS4_RECENT` | 32 (a GGUF: with `DS4_LAND`) | the recent slots a layer (VRAM slots taken from the profile's coldest experts) |
