@@ -28,6 +28,7 @@
 #endif
 #include "hy4_kernels.cuh"
 #include "hy4_engram_io.hpp"
+#include "hy4_eg_threads.hpp"
 #include "hy4_lane.hpp"
 #include "hy4_lend.hpp"
 #include "hy4_tp.hpp"
@@ -80,7 +81,6 @@
 #include <mutex>
 #include <thread>
 #include <type_traits>
-
 namespace hy4 {
 
 namespace iq = maya::ds4::gguf::iq;
@@ -14622,10 +14622,10 @@ struct Model::Impl {
         static const bool on = std::getenv("HY4_EG_SERIAL") != nullptr && std::atoi(std::getenv("HY4_EG_SERIAL")) != 0;
         return on;
     }
-    int eg_crew_threads() const {
+    int eg_crew_threads(bool embedding = false) const {
+        const char* raw = std::getenv("HY4_EG_THREADS");
         const int hw = (int) std::thread::hardware_concurrency();
-        const int want = eg_io.direct_active() ? 16 : 8;
-        return std::max(4, std::min(want, hw > 0 ? hw : 8));
+        return eg_report_threads(eg_threads(raw, hw, raw ? Lane::cpus() : 0, eg_io.direct_active(), embedding));
     }
     void engram_dump_token(int e, int t, int64_t p0) {
         if (eg_dump == nullptr) return;
@@ -16427,8 +16427,8 @@ struct Model::Impl {
             }
         };
         if (T > W && !std::getenv("HY4_EG_SERIAL")) {
-            const int want_nt = std::min(24, std::max(8, (int) std::thread::hardware_concurrency() / 3));
-            if (!eg_crew) eg_crew = std::make_unique<Crew>(want_nt);
+            // Embedding and Engram share the crew. Only the first creator chooses its size.
+            if (!eg_crew) eg_crew = std::make_unique<Crew>(eg_crew_threads(true));
             const int nt = eg_crew->size();
             eg_crew->start([&](int w) {
                 for (int t = w; t < T; t += nt) {

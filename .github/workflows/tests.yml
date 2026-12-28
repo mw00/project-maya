@@ -252,6 +252,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_tp_pstream_test.cpp -o "$RUNNER_TEMP/hy4_tp_pstream_test"
           "$RUNNER_TEMP/hy4_tp_pstream_test"
+      - name: Hy4 shared Engram crew sizing (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_eg_threads_test.cpp -o "$RUNNER_TEMP/hy4_eg_threads_test"
+          "$RUNNER_TEMP/hy4_eg_threads_test"
       - name: HY4 TP dynamic hot-swap planning and ownership invariants (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_tp_hot_test.cpp -o "$RUNNER_TEMP/hy4_tp_hot_test"
