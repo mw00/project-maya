@@ -99,6 +99,16 @@ void iq_gpu_launch_embed_q6_k(const uint8_t * row_d, float * dst, int E, int S, 
 void iq_gpu_launch_embed_tokens_q6_k(const uint8_t * table_d, uint64_t rb, const int32_t * d_tokens,
                                      float * dst, int E, int S, int T, void * stream);
 
+// Token embedding lookup for IQ4_XS (replicated across S streams; same contract as the Q6_K lookups).
+void iq_gpu_launch_embed_iq4_xs(const uint8_t * row_d, float * dst, int E, int S, void * stream);
+void iq_gpu_launch_embed_tokens_iq4_xs(const uint8_t * table_d, uint64_t rb, const int32_t * d_tokens,
+                                       float * dst, int E, int S, int T, void * stream);
+
+// Token embedding lookup for IQ3_S (replicated across S streams; same contract as the Q6_K lookups).
+void iq_gpu_launch_embed_iq3_s(const uint8_t * row_d, float * dst, int E, int S, void * stream);
+void iq_gpu_launch_embed_tokens_iq3_s(const uint8_t * table_d, uint64_t rb, const int32_t * d_tokens,
+                                      float * dst, int E, int S, int T, void * stream);
+
 // Standalone self-test helper (used by nc_test_iq_gpu): quantizes FP32 [rows, n_in] to Q8_0 (int8 xq + float xd) on GPU.
 void iq_gpu_quant_x_q8(const float * x, int x_stride, int8_t * xq, float * xd,
                        int n_in, int rows, void * stream);

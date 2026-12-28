@@ -46130,6 +46130,10 @@ class cuda_backend final : public backend {
                     embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
                         reinterpret_cast<const uint16_t *>(token_embd_.d), token_embd_.rb, d0.ws.d_tokens,
                         d0.ws.x, (int) E_, 1);
+                } else if (token_embd_.type == T_IQ4_XS) {
+                    iq_gpu_launch_embed_tokens_iq4_xs(token_embd_.d, token_embd_.rb, d0.ws.d_tokens, d0.ws.x, (int) E_, 1, T, d0.stream);
+                } else if (token_embd_.type == T_IQ3_S) {
+                    iq_gpu_launch_embed_tokens_iq3_s(token_embd_.d, token_embd_.rb, d0.ws.d_tokens, d0.ws.x, (int) E_, 1, T, d0.stream);
                 } else {
                     embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
                         reinterpret_cast<const float *>(token_embd_.d), token_embd_.rb, d0.ws.d_tokens,
@@ -46172,6 +46176,10 @@ class cuda_backend final : public backend {
                         embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
                             reinterpret_cast<const uint16_t *>(token_embd_.d), token_embd_.rb, d0.ws.d_tokens,
                             d0.ws.streams, (int) E_, (int) S_);
+                    } else if (token_embd_.type == T_IQ4_XS) {
+                        iq_gpu_launch_embed_tokens_iq4_xs(token_embd_.d, token_embd_.rb, d0.ws.d_tokens, d0.ws.streams, (int) E_, (int) S_, T, d0.stream);
+                    } else if (token_embd_.type == T_IQ3_S) {
+                        iq_gpu_launch_embed_tokens_iq3_s(token_embd_.d, token_embd_.rb, d0.ws.d_tokens, d0.ws.streams, (int) E_, (int) S_, T, d0.stream);
                     } else {
                         embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
                             reinterpret_cast<const float *>(token_embd_.d), token_embd_.rb, d0.ws.d_tokens,
@@ -46186,6 +46194,15 @@ class cuda_backend final : public backend {
                         } else if (token_embd_.type == T_BF16) {
                             const uint16_t * row = reinterpret_cast<const uint16_t *>(token_embd_.d + (size_t) tokens[t] * token_embd_.rb);
                             embed_bf16_kernel<<<grid_for((int) E_, 256), 256, 0, d0.stream>>>(row, dst, (int) E_, (int) S_);
+                        } else if (token_embd_.type == T_Q6_K) {
+                            const uint8_t * row = token_embd_.d + (size_t) tokens[t] * token_embd_.rb;
+                            iq_gpu_launch_embed_q6_k(row, dst, (int) E_, (int) S_, d0.stream);
+                        } else if (token_embd_.type == T_IQ4_XS) {
+                            const uint8_t * row = token_embd_.d + (size_t) tokens[t] * token_embd_.rb;
+                            iq_gpu_launch_embed_iq4_xs(row, dst, (int) E_, (int) S_, d0.stream);
+                        } else if (token_embd_.type == T_IQ3_S) {
+                            const uint8_t * row = token_embd_.d + (size_t) tokens[t] * token_embd_.rb;
+                            iq_gpu_launch_embed_iq3_s(row, dst, (int) E_, (int) S_, d0.stream);
                         } else {
                             const float * row = reinterpret_cast<const float *>(token_embd_.d + (size_t) tokens[t] * token_embd_.rb);
                             embed_f32_kernel<<<grid_for((int) E_, 256), 256, 0, d0.stream>>>(row, dst, (int) E_, (int) S_);
@@ -47628,6 +47645,10 @@ class cuda_backend final : public backend {
                             embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
                                 reinterpret_cast<const uint16_t *>(token_embd_.d), token_embd_.rb, d0.ws.d_tokens,
                                 d0.ws.streams, (int) E_, (int) S_);
+                        } else if (token_embd_.type == T_IQ4_XS) {
+                            iq_gpu_launch_embed_tokens_iq4_xs(token_embd_.d, token_embd_.rb, d0.ws.d_tokens, d0.ws.streams, (int) E_, (int) S_, T, d0.stream);
+                        } else if (token_embd_.type == T_IQ3_S) {
+                            iq_gpu_launch_embed_tokens_iq3_s(token_embd_.d, token_embd_.rb, d0.ws.d_tokens, d0.ws.streams, (int) E_, (int) S_, T, d0.stream);
                         } else {
                             embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d0.stream>>>(
                                 reinterpret_cast<const float *>(token_embd_.d), token_embd_.rb, d0.ws.d_tokens,
@@ -47718,6 +47739,10 @@ class cuda_backend final : public backend {
                                 embed_tokens_bf16_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d.stream>>>(
                                     reinterpret_cast<const uint16_t *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
                                     d.ws.streams, (int) E_, (int) S_);
+                            } else if (token_embd_.type == T_IQ4_XS) {
+                                iq_gpu_launch_embed_tokens_iq4_xs(token_embd_.d, token_embd_.rb, d.ws.d_tokens, d.ws.streams, (int) E_, (int) S_, T, d.stream);
+                            } else if (token_embd_.type == T_IQ3_S) {
+                                iq_gpu_launch_embed_tokens_iq3_s(token_embd_.d, token_embd_.rb, d.ws.d_tokens, d.ws.streams, (int) E_, (int) S_, T, d.stream);
                             } else {
                                 embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1), 256, 0, d.stream>>>(
                                     reinterpret_cast<const float *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
@@ -47857,6 +47882,10 @@ class cuda_backend final : public backend {
                         embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1u), 256, 0, st0>>>(
                             reinterpret_cast<const float *>(token_embd_.d), token_embd_.rb, d.ws.d_tokens,
                             d.ws.streams, (int) E_, (int) S_);
+                    } else if (token_embd_.type == T_IQ4_XS) {
+                        iq_gpu_launch_embed_tokens_iq4_xs(token_embd_.d, token_embd_.rb, d.ws.d_tokens, d.ws.streams, (int) E_, (int) S_, T, st0);
+                    } else if (token_embd_.type == T_IQ3_S) {
+                        iq_gpu_launch_embed_tokens_iq3_s(token_embd_.d, token_embd_.rb, d.ws.d_tokens, d.ws.streams, (int) E_, (int) S_, T, st0);
                     } else {
                         throw error("cuda backend: token_embd type is not supported");
                     }
@@ -47891,6 +47920,10 @@ class cuda_backend final : public backend {
                         embed_tokens_f32_kernel<<<dim3((unsigned) grid_for((int) E_, 256), (unsigned) T, 1u), 256, 0, st0>>>(
                             reinterpret_cast<const float *>(d.ws.embd_row_d), token_embd_.rb, d.ws.d_iota,
                             d.ws.streams, (int) E_, (int) S_);
+                    } else if (token_embd_.type == T_IQ4_XS) {
+                        iq_gpu_launch_embed_tokens_iq4_xs(d.ws.embd_row_d, token_embd_.rb, d.ws.d_iota, d.ws.streams, (int) E_, (int) S_, T, st0);
+                    } else if (token_embd_.type == T_IQ3_S) {
+                        iq_gpu_launch_embed_tokens_iq3_s(d.ws.embd_row_d, token_embd_.rb, d.ws.d_iota, d.ws.streams, (int) E_, (int) S_, T, st0);
                     } else {
                         throw error("cuda backend: token_embd type is not supported");
                     }
@@ -47930,6 +47963,10 @@ class cuda_backend final : public backend {
                         } else if (token_embd_.type == T_F32) {
                             const float * row = reinterpret_cast<const float *>(row_d);
                             embed_f32_kernel<<<grid_for((int) E_, 256), 256, 0, st0>>>(row, dst, (int) E_, (int) S_);
+                        } else if (token_embd_.type == T_IQ4_XS) {
+                            iq_gpu_launch_embed_iq4_xs(row_d, dst, (int) E_, (int) S_, st0);
+                        } else if (token_embd_.type == T_IQ3_S) {
+                            iq_gpu_launch_embed_iq3_s(row_d, dst, (int) E_, (int) S_, st0);
                         } else {
                             throw error("cuda backend: token_embd type is not supported");
                         }
