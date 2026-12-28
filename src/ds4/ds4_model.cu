@@ -47,6 +47,7 @@
 #include "ds4_marks.hpp"
 #include "ds4_slot_check.hpp"
 #include "ds4_slot_prefault.hpp"
+#include "ds4_rhelper_shm.hpp"
 #include "ds4_markov_q8.hpp"
 #include "ds4_markov_q8_rule.hpp"
 #include "ds4_mtp_cache.hpp"
@@ -3707,6 +3708,7 @@ struct Model::Impl {
         if (hr_th.joinable()) hr_th.join();
         if (hr_busy.load()) helper_keep = true;   // (a copy that did not finish: its stage and the pool stay)
         helper_close();   // (before any memory its stream reads or writes goes: the requests, its flags and answers)
+        rh_unmap(rh_serve);
         if (hr_st != nullptr && !helper_keep) {   // (after the helper's stream: its last 'tables' job's hr_tab_ev)
             int cur = 0;
             cudaGetDevice(&cur);
