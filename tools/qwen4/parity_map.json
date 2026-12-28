@@ -2466,6 +2466,9 @@
     "setting:HY4_*",
     "setting:HY4_GEMV_OLD",
     "setting:MAYA_IQ*",
+    "key:hy4/selected_bytes",
+    "key:hy4/cap_bytes",
+    "key:hy4/rank_layers",
     "flag:--pin-experts",
     "flag:--pin-engram"
    ],

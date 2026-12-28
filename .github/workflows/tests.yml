@@ -248,6 +248,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_stage_reuse_test.cpp -o "$RUNNER_TEMP/hy4_stage_reuse_test"
           "$RUNNER_TEMP/hy4_stage_reuse_test"
+      - name: HY4 TP pinned expert payload cap (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Wshadow tests/hy4_pstream_cap_test.cpp -o "$RUNNER_TEMP/hy4_pstream_cap_test"
+          "$RUNNER_TEMP/hy4_pstream_cap_test"
       - name: HY4 TP pinned expert DMA coalescing (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_tp_pstream_test.cpp -o "$RUNNER_TEMP/hy4_tp_pstream_test"
