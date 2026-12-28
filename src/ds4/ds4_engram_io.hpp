@@ -523,6 +523,34 @@ private:
             }
             return true;
         }
+        if (!r.mx8 && r.n2 != 0 && r.file >= 0 && r.file2 == r.file &&
+            (size_t) r.file < direct_.size() && direct_[(size_t) r.file] &&
+            os::direct_span(r.off, r.n) <= 2 * os::kDirectAlign &&
+            os::direct_span(r.off2, r.n2) <= 2 * os::kDirectAlign) {
+            os::fd_t& u = ufds[(size_t) r.file];
+            if (u == os::kBadFd) u = os::open_unbuffered(paths_[(size_t) r.file]);
+            if (u != os::kBadFd && os::pread_unbuffered(u, al, r.n, r.off)) {
+                const uint8_t* src = al + r.off % os::kDirectAlign;
+                std::memcpy(r.dst, src, r.n);
+                if (os::pread_unbuffered(u, al, r.n2, r.off2)) {
+                    const uint8_t* src2 = al + r.off2 % os::kDirectAlign;
+                    std::memcpy(r.scales, src2, r.n2);
+                    static const bool check = std::getenv("DS4_EG_CHECK") != nullptr;
+                    if (check) {
+                        std::vector<uint8_t> ref(r.n), ref2(r.n2);
+                        os::fd_t& f2 = fds[(size_t) r.file];
+                        if (f2 == os::kBadFd) f2 = os::open_ro(paths_[(size_t) r.file]);
+                        const bool ok = f2 != os::kBadFd && os::pread_full(f2, ref.data(), r.n, r.off) &&
+                                        os::pread_full(f2, ref2.data(), r.n2, r.off2);
+                        if (!ok || std::memcmp(ref.data(), r.dst, r.n) != 0 ||
+                            std::memcmp(ref2.data(), r.scales, r.n2) != 0)
+                            ++check_bad_;
+                        ++check_n_;
+                    }
+                    return true;
+                }
+            }   // (else buffered, below)
+        }
         if (r.mx8 && r.file >= 0 && (size_t) r.file < direct_.size() && direct_[(size_t) r.file] &&
             os::direct_span(r.off, r.n) <= 2 * os::kDirectAlign) {
             os::fd_t& u = ufds[(size_t) r.file];
