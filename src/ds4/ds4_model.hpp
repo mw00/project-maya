@@ -153,7 +153,7 @@ struct Stats {
     // experts the VRAM cache put in, experts given up, failed reads, the CPU lane's waits for its reads
     int64_t store_slots = 0, store_held = 0;
     int64_t store_hits = 0, store_misses = 0, store_no_slot = 0;
-    int64_t store_guesses = 0, store_guess_used = 0, store_cancelled = 0;
+    int64_t store_guesses = 0, store_guess_used = 0, store_guess_wasted = 0, store_cancelled = 0;
     int64_t store_put = 0, store_evicted = 0, store_failed = 0;
     double store_wait_ms = 0.0;
     double prof_ms[12] = {};        // DS4_PROF: the GPU's time in decode by stage (between layers, attention, routing +
