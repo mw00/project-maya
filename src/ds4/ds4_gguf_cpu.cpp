@@ -175,14 +175,23 @@ void quant_scalar(const float* x, int b0, int b1, uint8_t* act, int k) {
     float* dx = (float*) (act + act_qbytes(k));
     int32_t* corr = (int32_t*) (act + act_qbytes(k) + 32 * act_groups(k));
     for (int b = b0; b < b1; ++b, x += kBlock) {
-        float am = 0.0f;
-        for (int j = 0; j < kBlock; ++j) am = std::max(am, std::fabs(x[j]));
+        float xs[kBlock], am = 0.0f;
+        for (int j = 0; j < kBlock; ++j) {
+            xs[j] = std::isfinite(x[j]) ? x[j] : 0.0f;        // (NaN/Inf: 0, as the vector quantizer's mask)
+            am = std::max(am, std::fabs(xs[j]));
+        }
         const float sc = am / 127.0f;
+        const bool quantizable = am > 0.0f && sc > 0.0f;    // (sc underflows to 0 for tiny subnormals)
         int8_t v[kBlock];
         int s = 0;
         for (int j = 0; j < kBlock; ++j) {
-            v[j] = am > 0.0f ? (int8_t) (int) std::nearbyint(x[j] / sc) : (int8_t) 0;
-            s += v[j];
+            int qv = 0;
+            if (quantizable) {
+                const float r = xs[j] / sc;
+                if (std::isfinite(r)) qv = std::max(-127, std::min(127, (int) std::nearbyint(r)));
+            }
+            v[j] = (int8_t) qv;
+            s += qv;
         }
         int8_t* lo = q + (b >> 2) * 128 + 16 * (b & 3);
         for (int j = 0; j < 16; ++j) {
@@ -360,10 +369,19 @@ void q8_round(const float* x, int k, float* out) {
     for (int b = 0; b < k / kBlock; ++b) {
         const float* xb = x + b * kBlock;
         float am = 0.0f;
-        for (int j = 0; j < kBlock; ++j) am = std::max(am, std::fabs(xb[j]));
-        const float sc = am / 127.0f;
         for (int j = 0; j < kBlock; ++j)
-            out[b * kBlock + j] = am > 0.0f ? std::nearbyint(xb[j] / sc) * sc : 0.0f;
+            am = std::max(am, std::fabs(std::isfinite(xb[j]) ? xb[j] : 0.0f));
+        const float sc = am / 127.0f;
+        const bool quantizable = am > 0.0f && sc > 0.0f;
+        for (int j = 0; j < kBlock; ++j) {
+            const float xv = std::isfinite(xb[j]) ? xb[j] : 0.0f;
+            float q = 0.0f;
+            if (quantizable) {
+                const float r = xv / sc;
+                if (std::isfinite(r)) q = std::max(-127.0f, std::min(127.0f, std::nearbyint(r)));
+            }
+            out[b * kBlock + j] = q * sc;
+        }
     }
 }
 
