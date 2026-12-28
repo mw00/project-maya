@@ -3719,15 +3719,7 @@ struct Model::Impl {
         if (!place(rho, false)) {
             double lo = 0.0, hi = rho;
             if (!place(0.0, false)) {
-                // (what helps: a smaller context only above the smallest one offered - the setup's 4K, maya.py's
-                //  HY4_CONTEXTS - else a smaller size of the model or more VRAM)
-                constexpr long long kLeastCtx = 4096;
-                err = std::string("the model's dense parts and caches do not fit in the GPUs' VRAM even with every routed "
-                                  "expert on the CPU") + (o.kv < 0 && kv_fmt_rows() ? " and the latent cache in 8-bit rows" : "") +
-                      ((long long) o.max_ctx > kLeastCtx
-                           ? " (--max-context smaller, a smaller size of the model, or more GPUs)"
-                           : " (at the smallest context, 4096 tokens: a smaller size of the model, a card with more VRAM, "
-                             "or more GPUs)");
+                err = chunk_oom_error(o.prefill_chunk, false, (long long) o.max_ctx, o.kv < 0 && kv_fmt_rows());
                 return false;
             }
             for (int it = 0; it < 30; ++it) {
@@ -6397,7 +6389,12 @@ struct Model::Impl {
                 c = !chunk_auto ? o.prefill_chunk
                                 : chunk_pick([&](int ch) { return plan_at(ch, kDenseBase); }, kChunks, kChunkBase);
                 again(c, kDenseBase);
-                if (!plan(e)) return false;   // (the start as it was before the span: its own error)
+                if (!plan(e)) {
+                    if (!chunk_auto && c > kChunkBase && plan_at(kChunkBase, kDenseBase).ok) {
+                        e = chunk_oom_error(o.prefill_chunk, true, (long long) o.max_ctx, false);
+                    }
+                    return false;   // (the start as it was before the span: its own error)
+                }
                 // the spans tried: kDense on GPUs with tensor cores (compute capability 7.0 and later: on the others
                 // the F16 products of a longer span were not measured against the gathering kernel), or HY4_DENSE_MAX's
                 std::vector<int> spans;

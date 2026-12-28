@@ -446,6 +446,18 @@ int main() {
         CHECK(hy4::experts_held(8, {&short_map}) == 2);
         CHECK(hy4::experts_held(0, {&all}) == 0);
     }
+    // explicit --chunk OOM diagnostic (#2279)
+    {
+        const std::string e_chunk = hy4::chunk_oom_error(57600, true, 262144, false);
+        CHECK(e_chunk.find("--chunk 57600") != std::string::npos);
+        CHECK(e_chunk.find("omit --chunk for auto") != std::string::npos);
+        const std::string e_both = hy4::chunk_oom_error(4096, false, 262144, true);
+        CHECK(e_both.find("--chunk") != std::string::npos);
+        CHECK(e_both.find("--max-context") != std::string::npos);
+        const std::string e_auto = hy4::chunk_oom_error(0, false, 262144, false);
+        CHECK(e_auto.find("--chunk") == std::string::npos);
+        CHECK(e_auto.find("--max-context smaller") != std::string::npos);
+    }
     std::puts("hy4_plan_test: ok");
     return 0;
 }
