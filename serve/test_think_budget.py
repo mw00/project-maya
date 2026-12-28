@@ -55,7 +55,8 @@ class Field(unittest.TestCase):
     def test_validation(self):
         for ok in (0, 256, 8192, 262144, 8192.0):
             self.assertEqual(Q.check_thinking_budget(ok), int(ok))
-        for bad in (1, 255, 262145, -5, 1.5, "8192", True, None):
+        for bad in (1, 255, 262145, -5, 1.5, "8192", True, None,
+                    float("inf"), float("-inf"), float("nan")):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 Q.check_thinking_budget(bad)
 

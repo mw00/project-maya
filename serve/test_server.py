@@ -2793,10 +2793,11 @@ class RequestBodies(unittest.TestCase):
         cls.httpd.shutdown()
         cls.httpd.server_close()
 
-    def raw(self, headers: str, body: bytes = b"") -> tuple[int, dict]:
+    def raw(self, headers: str, body: bytes = b"",
+            path: str = "/v1/chat/completions") -> tuple[int, dict]:
         """One POST written by hand (headers urllib would not send) -> (status, JSON answer)."""
         import socket
-        head = ("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+        head = (f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
                 "Connection: close\r\n" + headers + "\r\n").encode()
         with socket.create_connection(("127.0.0.1", self.port), timeout=30) as s:
             s.sendall(head + body)
@@ -2830,6 +2831,18 @@ class RequestBodies(unittest.TestCase):
         bad = json.dumps({"model": "m", "messages": [{"role": "user", "content": {"no": "list"}}, 7]}).encode()
         code, b = self.raw(f"Content-Length: {len(bad)}\r\n", bad)
         self.assertEqual(code, 400, b)
+
+    def test_a_non_finite_thinking_budget_is_a_400_not_a_closed_connection(self):
+        saved = self.svc.think_end_id
+        self.svc.think_end_id = 1                       # the model closes thinking, so the field is available
+        try:
+            for raw in (b'{"budget": Infinity}', b'{"budget": 1e400}', b'{"budget": NaN}'):
+                with self.subTest(raw=raw):
+                    code, b = self.raw(f"Content-Length: {len(raw)}\r\n", raw, path="/api/thinking-budget")
+                    self.assertEqual(code, 400, b)
+                    self.assertEqual(b["error"]["type"], "invalid_request_error")
+        finally:
+            self.svc.think_end_id = saved
 
     def test_several_api_keys(self):
         self.svc.api_key = "k1, k2"

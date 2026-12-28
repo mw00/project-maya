@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -231,7 +232,8 @@ def thinking_budget_is_default(cfg: dict) -> bool:
 
 def check_thinking_budget(value) -> int:
     """A thinking budget from the dashboard: 0 (no limit) or 256..262144 tokens; ValueError otherwise."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != int(value):
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or (isinstance(value, float) and not math.isfinite(value)) or value != int(value)):
         raise ValueError("the thinking budget must be a whole number of tokens")
     value = int(value)
     if value != 0 and not THINK_BUDGET_MIN <= value <= THINK_BUDGET_MAX:
