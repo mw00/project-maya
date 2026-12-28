@@ -2,7 +2,7 @@
 #include "hy4_lane.hpp"
 #include "hy4_lane_plan.hpp"
 #include "hy4_route_guard.hpp"
-
+#include "hy4_lane_wave.hpp"
 #include "maya/kernels/cpu/pool.hpp"
 
 #include <algorithm>
@@ -842,9 +842,9 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
         const char* v = std::getenv("HY4_LANE_SMALL_FAST");
         return v && std::atoi(v) != 0;
     }();
-    const int ng = (int) groups.size();
-    const int gu_rc = choose_row_chunk(ng, F, T, small_fast);
-    const int dn_rc = choose_row_chunk(ng, E, T, small_fast);
+    const int ng = (int) groups.size(), workers = lane_wave_enabled() ? lane.active() : 0;
+    const int gu_rc = lane_wave_chunk(choose_row_chunk(ng, F, T, small_fast), F, ng, T, workers, workers > 0);
+    const int dn_rc = lane_wave_chunk(choose_row_chunk(ng, E, T, small_fast), E, ng, T, workers, workers > 0);
     const int gu_chunks = (F + gu_rc - 1) / gu_rc, dn_chunks = (E + dn_rc - 1) / dn_rc;
     const int nnodes = lane.nodes();
     int gu_node_items[8] = {}, dn_node_items[8] = {}, node_workers[8] = {};
@@ -1080,7 +1080,7 @@ std::string q4x_memo_key(const std::string& model, int lane_threads) {
     std::string k = cpu_brand() + buf + model + "|lane kernels " + lane_kernels_id();
     for (char& ch : k)
         if (ch == '\t' || ch == '\n' || ch == '\r') ch = ' ';
-    return k;
+    return lane_wave_enabled() ? k + "|wave=1" : k;
 }
 
 Q4xMemo q4x_memo_get(const std::string& path, const std::string& key) {

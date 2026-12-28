@@ -15,6 +15,7 @@ Chat in your browser or connect your tools through the OpenAI and Anthropic APIs
 <a href="https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/inkling-small.svg" alt="Inkling 2 Small downloads"></a>
 <a href="https://huggingface.co/peasantsmith/MiniMax-M3.1-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/minimax.svg" alt="MiniMax-M3.1-Flash Maya downloads"></a>
 <a href="https://huggingface.co/peasantsmith/GLM-5.3-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/glm.svg" alt="GLM-5.3-Flash Maya downloads"></a>
+<a href="https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/hy41.svg" alt="Hy4.1-Flash Maya downloads"></a>
 <a href="https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/hy4.svg" alt="Hy4-Flash Maya downloads"></a>
 <a href="https://huggingface.co/peasantsmith/CYBER-FROST-3.8-PS-GUFF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/qwen38.svg" alt="Qwen3.8-Flash-Next downloads"></a>
 <a href="https://huggingface.co/peasantsmith/Ling-3.2-air-Maya-GGUF"><img src="https://raw.githubusercontent.com/mw00/project-maya/badges/ling.svg" alt="Ling-3.2-air Maya downloads"></a>
@@ -255,7 +256,7 @@ To share a result, run `./maya.sh --bench`, then `./maya.sh --report`. Review th
 | **8x RTX 5090 32 GB**, Xeon Gold 6530, 1 TB RAM | Maya-S, 512K context, `--parallel 4` | **184.2 tokens/s** | 2510 tokens/s | v1.1.34 | @etevrfed34-commits (#585) |
 | **4x RTX 4090 24 GB** (PCIe 4.0 x16, BAR1 P2P, 300 W each, `--tp 2`), 2x Xeon Platinum 8380, 251 GB RAM, SSD | Maya-S of 1214 (IQ4_NL Engram in RAM), 1M context, `--parallel 4`, DSpark (API bench) | **130-211 tokens/s** (code; 108-132 prose; 170-187 at 362K, 172 at 728K) | **6,168-6,845 tokens/s** (128K-362K cold; 5,890 at 728K) | v1.2.35 + #1845, #2007, #2012, #2044, #2045, #2096 + local patches | @oscarlius |
 | **2x H100 80 GB** (PCIe 5.0 x8 and x16), Xeon Platinum 8488C, 504 GB RAM, Debian 13 | Maya-M, 1M context, FP4 KV, DSpark, `--tp 2 --parallel 4` | **179.2 tokens/s** | 3852 tokens/s (1965 at 2K) | v1.2.35 | @Molyleaf (#2047) |
-| **1x RTX PRO 6000 Blackwell 96 GB** (PCIe 5.0 x16), Core i9-14900K, 192 GB RAM, Windows 11 | Maya-S of 1214, 256K context, DSpark (API bench) | **100.7 tokens/s** (short; 88.4 at 80K) | **5,053 tokens/s** (80K cold) | v1.2.21 | @DikiyLifter (#1801) |
+| **1x RTX PRO 6000 Blackwell 96 GB** (PCIe 5.0 x16), Core i9-14900K, 192 GB RAM, Windows 11 | Maya-S of 1214, 256K context, DSpark (API bench) | **102.5 tokens/s** (short; 101.4 at 80K; 107.7 warm) | **5,915 tokens/s** (80K cold; 6,126 warm) | v1.2.39 | @DikiyLifter (#2182) |
 | **10x RTX 3090 24 GB** (tensor parallel 2, PCIe 4.0 x4 each, 200 W), Xeon (24 threads), 64 GB RAM | EXL3 2.9 bpw, 1M context | **97.0 tokens/s** | 2390 tokens/s (128K) | v1.1.28 | @DoktorMincs (#494) |
 | **2x RTX 3090 24 GB + 1x RTX PRO 5000 Blackwell 48 GB**, EPYC 7302P, 224 GB DDR4-2666, Arch Linux | Maya-XS, 1M context, DSpark | **91.3 tokens/s** | 1344 tokens/s (716 at 2K) | v1.1.93 | @apriori (#1552) |
 | **4x RTX 4090 24 GB** (350 W each), EPYC 7702, 252 GB RAM | Maya-S, 256K context, DSpark | 89.8 tokens/s | 1101 tokens/s (523 at 2K) | v1.1.74 | @morlz (#1096) |
@@ -273,6 +274,7 @@ To share a result, run `./maya.sh --bench`, then `./maya.sh --report`. Review th
 | **3x Tesla V100 32 GB** (PCIe 3.0), 2x Xeon Gold 6138 | Maya-XS of 1214, 256K context, DSpark | 58.3 tokens/s | 842 tokens/s (475 at 2K) | v1.2.17 | maintainer |
 | **2x NVIDIA CMP 170HX 80 GB** (unlocked, 225 W each, TP=2, PCIe 3.0 x16), 2x Xeon E5-2673 v4, 188 GB RAM | Maya-S (IQ2_XXS experts, Q8_0 dense), 65K context, DSpark + suffix lookup (API bench, 32K prompt, 512 tokens) | 58-169 tokens/s (60 prose, 133 Python, 169 repeating) | 2,147-3,559 tokens/s (32K; 2,182 prose, 2,875 Python, 3,559 repeating) | v1.2.22 | @weicj (#1824) |
 | **2x NVIDIA CMP 170HX 64 GB**, EPYC 7R13, 512 GB RAM | Maya-S, 1M context | 57.4 tokens/s | 360 tokens/s (117 at 2K) | v1.1.58 | @uris-code1 (#961) |
+| **1x RTX 4080 SUPER 32 GB** (a 32 GB modded card, PCIe 4.0 x16), EPYC 7713P, 256 GB DDR4-2666, Ubuntu 24.04 | Maya-M of 1214, 1M context, DSpark | 54.3 tokens/s | 1,031 tokens/s (359 at 2K) | v1.2.25 | @Vrownie (#2295) |
 | **RTX 3090 24 GB + RTX 3060 12 GB** helper (PCIe 4.0 x16), Threadripper PRO 3975WX, 247 GB RAM, Ubuntu 26.04.1 | Maya-S of 1214, 1M context, DSpark | 53.7 tokens/s | 1,136 tokens/s (401 at 2K) | v1.2.19 | @zeljkokalezic (#1809) |
 | **4x AMD Instinct MI100 32 GB** (gfx908, PCIe 4.0 x16 each), EPYC 7402, 252 GB RAM | Maya-XS, 32K context | 51.8 tokens/s | 172 tokens/s | v1.1.22 | @nsaxploit (#396) |
 | **4x RTX 3090 24 GB** (PCIe 3.0, SM clocks capped at 1500 MHz), Threadripper 1950X, 126 GB RAM | Maya-S, 256K context | 50-53 tokens/s (code), 40-43 (prose) | 947 tokens/s (10K), 1954 (90K) | v1.1.26 | @mgabor3141 (#448) |
@@ -280,6 +282,7 @@ To share a result, run `./maya.sh --bench`, then `./maya.sh --report`. Review th
 | **2x NVIDIA A40 48 GB** (PCIe 4.0 x16), 2x Xeon Gold 6330, 256 GB RAM, Windows Server 2022 | Maya-S, 256K context | 48.9 tokens/s (tuned) | ~660 tokens/s (3K) | v1.1.28 | @yjyz1011 (#508) |
 | **2x RX 7900 XTX 24 GB** (tensor parallel 2, PCIe 4.0 x4 each) + **Radeon 8060S** helper (Ryzen AI Max+ 395, 128 GB), the model on a USB4 NVMe | turboderp EXL3 2.25 bpw, 1M context, DSpark | 48.6 tokens/s | 650 tokens/s (8K) | v1.1.56 | @pepuscz (#905) |
 | **2x RTX PRO 6000 Blackwell 96 GB** (tensor parallel 2, PCIe 5.0), Core Ultra 7 270K Plus, 188 GB DDR5 | UD-Q8_K_XL, 1M context, DSpark | 48.3 tokens/s | 1245 tokens/s (3360 at 48K) | v1.1.51 | @markrussi (#819) |
+| **2x RTX 3090 24 GB**, EPYC 7413, 256 GB RAM, Debian testing | Maya-M of 1214, 256K context | 48.1 tokens/s | 953 tokens/s (8K `--bench`) | v1.2.43 | @FidoWue (#2280) |
 | **RTX 5090 32 GB** (600 W, PCIe 5.0 x16) + **2x RTX 3090 24 GB** (about 297 W each, flat 787 mV curve), Threadripper PRO 9965WX (overclocked, 5.4 GHz on all cores), 255 GB DDR5-6400, Windows 11 | UD-Q3_K_XL, 384K context, DSpark | 47.2 tokens/s | 566 tokens/s (8K) | v1.1.76 | @kyle-see (#1242) |
 | **RTX 5090 32 GB** (PCIe 5.0 x16) + **2x Quadro RTX 8000 48 GB** (OCuLink / USB4, Gen3 x2), Ryzen 9 9950X3D, 64 GB DDR5-6000, Linux | UD-IQ1_M of 1214 (hand-made pack), 64K context | 45.7 tokens/s | 712 tokens/s (433 at 2K) | v1.2.19 | @KCrawford100 (#1776) |
 | **RTX 4090 24 GB** (PCIe 4.0 x8), Ryzen 9 9950X3D, 192 GB DDR5 | Maya-XS, 64K context | 44.1 tokens/s | 539 tokens/s | v1.1.27 | @naeq (#503) |
@@ -294,11 +297,13 @@ To share a result, run `./maya.sh --bench`, then `./maya.sh --report`. Review th
 | **4x RTX 3090 24 GB** (PCIe 4.0 x16), Threadripper PRO 3975WX, 502 GB RAM | UD-Q8_K_XL, 256K context | 37.1 tokens/s | 596 tokens/s | v1.1.50 | @bandito1 (#766) |
 | **2x AMD Radeon 8060S** (Strix Halo, 128 GB unified memory each, two nodes over USB4), Ryzen AI Max+ 395 | Maya-XS, 1M context, DSpark, local abliteration vector | 36.5 tokens/s | 672 tokens/s (495 at 2K) | v1.2.27 + local USB4 patch | @rjnevins (#2102) |
 | **4x RX 7900 XT 20 GB** (gfx1100, `--tp 4`, tuned), 2x Xeon E5-2699C v4 (a Dell T7910), 1 TB DDR4-2400 | UD-Q4_K_XL | 35.0 tokens/s | - | v1.1.32 | @Cass67 (#566) |
+| **1x GTX 1080 Ti 11 GB + 1x RTX 2060 6 GB**, EPYC 9654, 256 GB RAM, Ubuntu | Maya-S of 1214, 128K context, DSpark + suffix lookup, `--parallel 2`, tuned (`DS4_SPLIT=36,4`) | 34.4 tokens/s | 108 tokens/s (8K) | v1.2.39 | @tannerln7 (#2254) |
 | **2x Radeon AI PRO R9700 32 GB** (gfx1201, PCIe 3.0 x16 each), Xeon E5-2690 v4, 126 GB RAM | Maya-XS, 256K context | 34.0 tokens/s | 444 tokens/s | v1.1.55 | @imaginitivename (#890) |
 | **2x RTX 3090 24 GB** (PCIe 4.0 x8, 270 W), Core Ultra 7 265K, 192 GB DDR5 | Maya-S, 1M context, tuned | 33.3 tokens/s | 467 tokens/s | v1.1.35 | @Jellepepe (#614) |
 | **2x RX 7900 XTX 24 GB** (tensor parallel 2, PCIe 4.0 x4 each) + **Radeon 8060S** helper (Ryzen AI Max+ 395, 128 GB), the model on the internal NVMe | LibertAIDAI EXL3 2.9 bpw, 1M context, DSpark | 32.6 tokens/s | 1455 tokens/s (160K; 376 at 8K) | v1.1.56 + #867, #904, #945, #967, #968 | @pepuscz (#987) |
 | **2x Tesla V100 16 GB** (PCIe 3.0 x16), 2x Xeon E5-2696 v4, 128 GB DDR3-1866 | Maya-XS (v2), 256K context, DSpark | 32.0 tokens/s | 420 tokens/s | v1.1.51 | @c200762620-max (#815) |
 | **RTX 5070 12 GB** (PCIe 4.0 x16), EPYC 7302 (4-channel DDR4-2666), 126 GB RAM, Ubuntu 24.04 | Maya-XS of 1214, 128K context, DSpark | 32.0 tokens/s | 1094 tokens/s (459 at 2K) | v1.2.21 | @hugou74130 (#1812) |
+| **2x Radeon AI PRO R9700 32 GB** (gfx1201, tensor parallel 2), 2x Xeon E5-2696 v3, 252 GB DDR4, Ubuntu 26.04.1, ROCm 7.14.1 | Maya-M of 1214, 256K context, DSpark, `MAYA_DS4_TP_GGUF_UNEVEN=1` (tuned) | 30.7 tokens/s (27-55 warm) | 690 tokens/s (210 at 2K) | v1.2.44 | @acmebiella-spec (#2309) |
 | **2x Radeon AI PRO R9700 32 GB** (gfx1201, tensor parallel 2), 2x Xeon E5-2696 v3, 252 GB RAM, Ubuntu 26.04.1 | LibertAIDAI EXL3 2.9 bpw (1214), 262K context, DSpark | 25.7 tokens/s (cold `--bench`; ~40 warm) | 725 tokens/s (8K; 232 at 2K) | v1.2.35 + local server patch | @acmebiella-spec (#2036) |
 | **Tesla V100 32 GB** (PCIe 3.0 x16, power-capped at 150 W), Xeon E5-2680 v4, 128 GB DDR4-2400 | Maya-XS (v2) | 24.5 tokens/s | 510 tokens/s after `--calibrate` (355 before) | v1.1.61 | @wairentiun (#978) |
 | **Radeon AI PRO R9700 32 GB** (gfx1201, in a Proxmox VM), Ryzen 9 7900 (20 vCPU), 126 GB RAM | Maya-XS (v2), 256K context | 23.9 tokens/s | 686 tokens/s (255 at 2K) | v1.1.65 | @paq85 (#1010) |
@@ -414,6 +419,14 @@ To share a result, run `./maya.sh --bench`, then `./maya.sh --report`. Review th
 | **2x RTX 4060 Ti 16 GB** (PCIe 3.0 x8 each), Core i7-10700K, 128 GB DDR4, SATA SSD | UD-IQ3_XXS, 128K context | 13.0 tokens/s | 385 tokens/s | v1.1.42 | @oisee (#723) |
 | **RTX 4090 24 GB**, Core i9-13900K, 64 GB DDR5-6000, Windows 11, dual NVMe | Maya-S24, 256K context, 4 GB RAM reserve, drafting off | 12.15 tokens/s | 1,118.5 tokens/s (298 at 2K) | v1.2.22 | @Vyviel (#1825) |
 | **Quadro P5200 16 GB** (Pascal, a laptop: HP ZBook 17 G5, PCIe 3.0 x16), Core i7-8850H, 64 GB DDR4-2667, Windows 11 | Maya-XS, 32K context, drafting off | 5.5 tokens/s | 95 tokens/s (92 at 2K) | v1.1.88 + #1431 | @Haukr777 (#1440) |
+
+</details>
+
+<details><summary><b>Hy4.1-Flash speed benchmarks</b></summary>
+
+| Machine | Model | Decode (writing the answer) | Prefill (reading your prompt) | Release | By |
+| --- | --- | ---: | ---: | --- | --- |
+| **4x RTX 4090 24 GB** (PCIe 4.0 x16, BAR1 P2P, 255 W each, `--tp 4`), 2x Xeon Platinum 8380, 251 GB RAM, Linux | Maya-L, 64K context, Q8 streaming KV, official Q6_K DFly2.1 (CLI/API bench) | **296.1-300.7 tokens/s** (DFly2.1, peak 453.9; 145.1-157.6 plain; 365.6 at 4x parallel) | **5,214 tokens/s** (8K; 4,128 at 32K; 2,118 at 227K) | v1.2.43 + #2250-#2252, #2267, #2288, #2296, #2306 + local patches | @oscarlius (#2318) |
 
 </details>
 

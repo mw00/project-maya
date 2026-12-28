@@ -1022,6 +1022,61 @@ class TestNemoChonkFrontend(unittest.TestCase):
         self.assertEqual(tool_starts, ["run_commands"])
         self.assertEqual(json.loads("".join(json_parts)), {"commands": ["pwd\nls"]})
 
+    def test_issue_2290_malformed_call_preserves_sibling_valid_calls(self):
+        # Issue #2290: a malformed JSON argument (e.g. a stray key inside an array) in one [TOOL_CALLS]
+        # must not swallow subsequent valid [TOOL_CALLS] in the same turn.
+        stream = (
+            "I will inspect the parser."
+            '[TOOL_CALLS]run_commands[ARGS]{"commands": ["pwd", "description": "Inspect layout"]}'
+            '[TOOL_CALLS]read_files[ARGS]{"files": [{"path": "src/a.py"}, {"path": "src/b.py"}]}'
+            '[TOOL_CALLS]run_commands[ARGS]{"commands": ["git status"]}'
+        )
+        expected_calls = [
+            ("read_files", {"files": [{"path": "src/a.py"}, {"path": "src/b.py"}]}),
+            ("run_commands", {"commands": ["git status"]}),
+        ]
+        for chunk in (1, 3, 17, len(stream)):
+            with self.subTest(chunk=chunk):
+                p = OutputParser(thinking=False, nemochonk=True, stream_tools=True)
+                evs = []
+                for i in range(0, len(stream), chunk):
+                    evs.extend(p.feed(stream[i:i + chunk]))
+                evs.extend(p.finish())
+                self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
+                                 expected_calls)
+                content = "".join(e.text for e in evs if e.kind == "content")
+                self.assertIn("I will inspect the parser.", content)
+                self.assertIn("run_commands", content)
+                self.assertNotIn("read_files", content)
+
+        # Truncated string inside a broken call before a valid sibling (missing closing brace at EOF)
+        # still recovers the valid sibling at finish(), while a valid array string containing literal
+        # "[TOOL_CALLS]" stays intact across single-char streaming.
+        trunc = (
+            '[TOOL_CALLS]run_commands[ARGS]{"commands": ["unterminated'
+            '[TOOL_CALLS]read_files[ARGS]{"files": [{"path": "src/a.py"}]'
+        )
+        for chunk in (1, 7, len(trunc)):
+            with self.subTest(case="trunc", chunk=chunk):
+                p = OutputParser(thinking=False, nemochonk=True, stream_tools=True)
+                evs = []
+                for i in range(0, len(trunc), chunk):
+                    evs.extend(p.feed(trunc[i:i + chunk]))
+                evs.extend(p.finish())
+                self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
+                                 [("read_files", {"files": [{"path": "src/a.py"}]})])
+
+        quoted = '[TOOL_CALLS]run_commands[ARGS]{"commands": ["echo [TOOL_CALLS]"]}'
+        for chunk in (1, 5, len(quoted)):
+            with self.subTest(case="quoted", chunk=chunk):
+                p = OutputParser(thinking=False, nemochonk=True, stream_tools=True)
+                evs = []
+                for i in range(0, len(quoted), chunk):
+                    evs.extend(p.feed(quoted[i:i + chunk]))
+                evs.extend(p.finish())
+                self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
+                                 [("run_commands", {"commands": ["echo [TOOL_CALLS]"]})])
+
 
 if __name__ == "__main__":
     unittest.main()

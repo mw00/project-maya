@@ -31842,10 +31842,11 @@ class cuda_backend final : public backend {
             if (a.granularity(&g, &pr, CU_MEM_ALLOC_GRANULARITY_MINIMUM) == CUDA_SUCCESS) { gran = std::max(gran, g); }
         }
         CUmemAllocationProp hp_ = {};
+        bool host_vmm_ok = false;
+#if CUDA_VERSION >= 12020  // Older driver headers only expose device locations.
         hp_.type = CU_MEM_ALLOCATION_TYPE_PINNED;
         hp_.location.type = CU_MEM_LOCATION_TYPE_HOST;
         hp_.location.id = 0;
-        bool host_vmm_ok = false;
         {
             size_t g = 0;
             if (a.granularity(&g, &hp_, CU_MEM_ALLOC_GRANULARITY_MINIMUM) == CUDA_SUCCESS && g > 0 && pool_blk_ % g == 0) {
@@ -31853,6 +31854,7 @@ class cuda_backend final : public backend {
                 host_vmm_ok = true;
             }
         }
+#endif
         if (gran == 0 || pool_blk_ % gran != 0) {
             std::fprintf(stderr, "nemochonk: index pool off (block %zu B, granularity %zu B); contiguous index buffers\n",
                          pool_blk_, gran);
@@ -31902,7 +31904,7 @@ class cuda_backend final : public backend {
         const int64_t slack = (int64_t) ((256ull << 20) / pool_blk_);
         const int64_t host_want = host_vmm_ok ? (std::max<int64_t>(0, demand - vram_tot) + slack) : 0;
         if (!host_vmm_ok && demand > vram_tot) {
-            std::fprintf(stderr, "nemochonk: index pool host tier unavailable on this driver (CU_MEM_LOCATION_TYPE_HOST)\n");
+            std::fprintf(stderr, "nemochonk: index pool host tier unavailable with this toolkit or driver (CU_MEM_LOCATION_TYPE_HOST)\n");
         }
         for (int64_t i = 0; i < host_want; ++i) {
             CUmemGenericAllocationHandle h = 0;
@@ -32933,8 +32935,8 @@ class cuda_backend final : public backend {
             bg_key_.push_back(nc::bd_comp_word(g.n, g.vw));
             fp.push_back((uint64_t) (uintptr_t) g.st);
             fp.push_back((uint64_t) g.st->kv_mode | ((uint64_t) (sel ? 1 : 0) << 8) |
-                         ((uint64_t) (g.vw ? 1 : 0) << 10) | ((uint64_t) (uint32_t) g.st->own << 16) |
-                         ((uint64_t) g.n << 48));
+                         ((uint64_t) (g.st->striped ? 1 : 0) << 9) | ((uint64_t) (g.vw ? 1 : 0) << 10) |
+                         ((uint64_t) (uint32_t) g.st->own << 16) | ((uint64_t) g.n << 48));
             for (int di = 0; di < tp_n_; ++di) {
                 const Workspace & w = devs_[(size_t) di].ws;
                 if (sel) {
@@ -44350,6 +44352,9 @@ class cuda_backend final : public backend {
         for (const BatchGrp & g : *bgrp_) {
             const SeqGpu::KvSt & kg = grp_kv(g, l, di);
             if (!kg.idx0) { return false; }
+            // index stripe: every GPU scores a striped conversation and the candidates pass along a chain of flag
+            // waits; the merged launches score on the owner alone, whose wait would never end. The loop runs it.
+            if (kg.st_pt != nullptr || kg.st_k != nullptr || g.st->striped) { return false; }
             if (kg.own < 0 || kg.own >= tp_n_ || g.n < 1 || g.n > idx_cap || g.r0 != rows) { return false; }
             if (g.pos0 + 1 <= (int64_t) topk_ && g.pos0 + g.n > (int64_t) topk_) { return false; }
             rows += g.n;

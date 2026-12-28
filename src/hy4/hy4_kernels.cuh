@@ -646,8 +646,9 @@ bool rdna_gemm_f16_tn_out16_gate(const uint16_t* W, int ldW, int N, int K,
 bool rdna_gemm_f16_tn_values(const uint16_t* VT, int ldVT, int N, int K, const uint16_t* P, int ldP, int T,
                              void* Y, int ldY, bool out_f16, int H, int k0, int nkr, const int* pos, int window,
                              cudaStream_t s, int out_T_tot = 0, int out_t0 = 0);
+// (T_tot > 0: tokens t0 .. t0 + T - 1 of a head-major dst of T_tot tokens a head)
 void pack_heads_f16(const void* x, bool in_f16, size_t ldt, size_t ldh, int T, int H, int K, uint16_t* dst, int ldd,
-                    cudaStream_t s);
+                    cudaStream_t s, int T_tot = 0, int t0 = 0);
 void sigmoid_mul_f16_to_f16(const uint16_t* x16, int ldx, const void* g, int ldg, bool g_f16, uint16_t* out16,
                             int T, int K, int ldo, cudaStream_t s);
 void rope_copy_f16_in16(const uint16_t* q16, size_t ldt, int T, int nh, size_t ld, int off, int n_rot, const int* pos,
@@ -695,7 +696,8 @@ inline bool rdna_gemm_f16_tn_values(const uint16_t*, int, int, int, const uint16
                                     int, int, const int*, int, cudaStream_t, int = 0, int = 0) {
     return false;
 }
-inline void pack_heads_f16(const void*, bool, size_t, size_t, int, int, int, uint16_t*, int, cudaStream_t) {}
+inline void pack_heads_f16(const void*, bool, size_t, size_t, int, int, int, uint16_t*, int, cudaStream_t, int = 0,
+                           int = 0) {}
 inline void sigmoid_mul_f16_to_f16(const uint16_t*, int, const void*, int, bool, uint16_t*, int, int, int,
                                    cudaStream_t) {}
 inline void rope_copy_f16_in16(const uint16_t*, size_t, int, int, size_t, int, int, const int*, float, uint16_t*,

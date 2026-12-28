@@ -168,6 +168,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_attn_fp8_guard_test.cpp -o "$RUNNER_TEMP/hy4_attn_fp8_guard_test"
           "$RUNNER_TEMP/hy4_attn_fp8_guard_test"
+      - name: Hy4 DFly2 draft graph per-slot cache invariants (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Wshadow tests/hy4_dfly_graph_test.cpp -o "$RUNNER_TEMP/hy4_dfly_graph_test"
+          "$RUNNER_TEMP/hy4_dfly_graph_test"
       - name: DS4 prefill reader NUMA core ordering (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Isrc tests/ds4_reader_cpus_test.cpp -o "$RUNNER_TEMP/ds4_reader_cpus_test"
@@ -176,6 +180,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread tests/hy4_tp_affinity_test.cpp -o "$RUNNER_TEMP/hy4_tp_affinity_test"
           "$RUNNER_TEMP/hy4_tp_affinity_test"
+      - name: Hy4 slot_load DFly2 shadow-KV and cache-rebind invariants (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Wshadow tests/hy4_slot_dfly2_test.cpp -o "$RUNNER_TEMP/hy4_slot_dfly2_test"
+          "$RUNNER_TEMP/hy4_slot_dfly2_test"
       - name: DeepSeek MXFP4 CPU tiers (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -ffp-contract=off -Iinclude -pthread \
@@ -204,6 +212,10 @@ jobs:
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -ffp-contract=off tests/ds4_mx_ro_test.cpp \
             -o "$RUNNER_TEMP/ds4_mx_ro_test"
           "$RUNNER_TEMP/ds4_mx_ro_test" 4000000
+      - name: Hy4 lane wave planning (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_lane_wave_test.cpp -o "$RUNNER_TEMP/hy4_lane_wave_test"
+          "$RUNNER_TEMP/hy4_lane_wave_test"
       - name: Hy4 CPU lane small-batch dispatch plan (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_lane_plan_test.cpp -o "$RUNNER_TEMP/hy4_lane_plan_test"
@@ -212,6 +224,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_ix_p2p_guard_test.cpp -o "$RUNNER_TEMP/hy4_ix_p2p_guard_test"
           "$RUNNER_TEMP/hy4_ix_p2p_guard_test"
+      - name: Hy4 indexer 16-bit pool exchange boundary (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_ix_split_test.cpp -o "$RUNNER_TEMP/hy4_ix_split_test"
+          "$RUNNER_TEMP/hy4_ix_split_test"
       - name: Hy4 load-time --cpu-threads bounding (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_load_threads_test.cpp -o "$RUNNER_TEMP/hy4_load_threads_test"
@@ -224,6 +240,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_tp_ffn0_test.cpp -o "$RUNNER_TEMP/hy4_tp_ffn0_test"
           "$RUNNER_TEMP/hy4_tp_ffn0_test"
+      - name: Hy4 streamed KV host writers across TP members and parallel slots (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Wshadow tests/hy4_kv_slot_host_test.cpp -o "$RUNNER_TEMP/hy4_kv_slot_host_test"
+          "$RUNNER_TEMP/hy4_kv_slot_host_test"
       - name: HY4 TP stage-slot capacity clamping and pass splitting (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_tp_stage_slots_test.cpp -o "$RUNNER_TEMP/hy4_tp_stage_slots_test"
@@ -232,10 +252,18 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_stage_reuse_test.cpp -o "$RUNNER_TEMP/hy4_stage_reuse_test"
           "$RUNNER_TEMP/hy4_stage_reuse_test"
+      - name: HY4 TP pinned expert payload cap (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Wshadow tests/hy4_pstream_cap_test.cpp -o "$RUNNER_TEMP/hy4_pstream_cap_test"
+          "$RUNNER_TEMP/hy4_pstream_cap_test"
       - name: HY4 TP pinned expert DMA coalescing (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_tp_pstream_test.cpp -o "$RUNNER_TEMP/hy4_tp_pstream_test"
           "$RUNNER_TEMP/hy4_tp_pstream_test"
+      - name: Hy4 shared Engram crew sizing (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_eg_threads_test.cpp -o "$RUNNER_TEMP/hy4_eg_threads_test"
+          "$RUNNER_TEMP/hy4_eg_threads_test"
       - name: HY4 TP dynamic hot-swap planning and ownership invariants (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_tp_hot_test.cpp -o "$RUNNER_TEMP/hy4_tp_hot_test"
