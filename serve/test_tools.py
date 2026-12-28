@@ -628,5 +628,30 @@ class CallEndRescan(unittest.TestCase):
         self.assertEqual([e.kind for e in out].count("tool_call"), 1)
 
 
+class NemoChonkMalformedSibling(unittest.TestCase):
+    """Issue #2290: one malformed [TOOL_CALLS] entry must not drop valid sibling calls to plain text."""
+
+    def test_malformed_call_does_not_swallow_valid_siblings(self):
+        text = (
+            "Checking workspace."
+            '[TOOL_CALLS]run_commands[ARGS]{"commands": ["pwd", "description": "bad"]}'
+            '[TOOL_CALLS]read_files[ARGS]{"files": [{"path": "a.py"}]}'
+            '[TOOL_CALLS]run_commands[ARGS]{"commands": ["ls"]}'
+        )
+        for chunk in (1, 5, len(text)):
+            with self.subTest(chunk=chunk):
+                p = OutputParser(thinking=False, nemochonk=True, stream_tools=True)
+                evs = []
+                for i in range(0, len(text), chunk):
+                    evs.extend(p.feed(text[i:i + chunk]))
+                evs.extend(p.finish())
+                self.assertEqual(
+                    [(c.name, c.arguments) for c in calls(evs)],
+                    [("read_files", {"files": [{"path": "a.py"}]}), ("run_commands", {"commands": ["ls"]})],
+                )
+                self.assertIn("Checking workspace.", content(evs))
+                self.assertNotIn("read_files", content(evs))
+
+
 if __name__ == "__main__":
     unittest.main()

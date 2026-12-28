@@ -51,28 +51,32 @@ public:
     }
     int size() const { return (int) th_.size() + 1; }
 
-    /// One batch at a time: the pool has one batch's state (fn_, n_, done_), so a second thread's run() waits for the
-    /// first's to end (#1421: two threads in run() at once mixed their batches - a worker called the other caller's fn,
-    /// a caller returned while its own jobs still ran).  Uncontended, the lock is all it costs.
+    /// One batch at a time: the pool has one batch's state (fn_, n_, done_), so a second thread's run() or start()
+    /// waits for the first's to end (#1421, #2113: two threads overlapping batches mixed fn_ or outlived stack lambdas).
+    /// Uncontended, the lock is all it costs.
     void run(int n, const std::function<void(int)>& fn) {
-        std::unique_lock<std::mutex> lk(call_mu_, std::try_to_lock);
-        if (!lk.owns_lock()) {
-            if (!shared_said_.exchange(true))
-                std::fprintf(stderr, "ds4: two threads ran one CPU worker pool at once: the second waits for the first\n");
-            lk.lock();
-        }
         start(n, fn);
         help();
         wait();
     }
     /// The batch goes to the workers; the caller may help() and must wait() before fn goes out of scope.  (Two pools
     /// - one a NUMA node - run at once this way: start both, help one, wait for both.)
+    /// Acquires call_mu_ until the matching wait() returns, keeping start()..wait() mutually exclusive with run().
     void start(int n, const std::function<void(int)>& fn) {
+        if (!call_mu_.try_lock()) {
+            if (!shared_said_.exchange(true))
+                std::fprintf(stderr, "ds4: two threads ran one CPU worker pool at once: the second waits for the first\n");
+            call_mu_.lock();
+        }
         n_ = n;
-        if (n <= 0) return;
-        const uint64_t g = (gen_.load(std::memory_order_relaxed) + 1) & 0xffffffffu;
+        if (n <= 0) {
+            fn_.store(nullptr, std::memory_order_release);
+            return;
+        }
+        uint64_t g = (gen_.load(std::memory_order_relaxed) + 1) & 0xffffffffu;
+        if (g == 0) g = 1;
         ticket_.store((g << 32) | 0x7fffffffu, std::memory_order_seq_cst);
-        fn_ = &fn;
+        fn_.store(&fn, std::memory_order_release);
         total_.store(n, std::memory_order_release);
         done_.store(0, std::memory_order_relaxed);
         ticket_.store(g << 32, std::memory_order_release);
@@ -81,7 +85,7 @@ public:
         // at that instant - its fetch_add, then gen_ - misses both the generation and the notify)
         std::atomic_thread_fence(std::memory_order_seq_cst);
         if (sleeping_.load(std::memory_order_acquire) > 0) {
-            std::lock_guard<std::mutex> lk(mu_);
+            std::lock_guard<std::mutex> slk(mu_);
             cv_.notify_all();
         }
     }
@@ -89,15 +93,17 @@ public:
         if (n_ > 0) work(gen_.load(std::memory_order_acquire));
     }
     void wait() {
-        if (n_ <= 0) return;
-        while (done_.load(std::memory_order_acquire) < n_) cpu_relax();
-        n_ = 0;
+        if (n_ > 0) {
+            while (done_.load(std::memory_order_acquire) < n_) cpu_relax();
+            n_ = 0;
+        }
+        fn_.store(nullptr, std::memory_order_release);
+        call_mu_.unlock();
     }
 
 private:
     void work(uint64_t g) {
         int local_done = 0;
-        const int n = total_.load(std::memory_order_acquire);
         const std::function<void(int)>* fn = nullptr;
         const int nthr = (int) th_.size() + 1;
         // One job a ticket, as before #1717: contiguous blocks of n / (2 x threads) jobs measured 13.6% slower decode
@@ -108,10 +114,12 @@ private:
         for (;;) {
             uint64_t t = ticket_.load(std::memory_order_acquire);
             if ((t >> 32) != g) break;
+            const int n = total_.load(std::memory_order_acquire);
             const int i0 = (int) (t & 0xffffffffu);
             if (i0 >= n) break;
-            if (!ticket_.compare_exchange_weak(t, t + 1, std::memory_order_acq_rel)) continue;
-            if (fn == nullptr) fn = fn_;
+            if (!ticket_.compare_exchange_weak(t, t + 1, std::memory_order_acq_rel, std::memory_order_acquire))
+                continue;
+            if (fn == nullptr) fn = fn_.load(std::memory_order_acquire);
             (*fn)(i0);
             ++local_done;
         }
@@ -143,8 +151,8 @@ private:
 
     std::vector<std::thread> th_;
     int spin_us_;
-    int n_ = 0;   // the current batch's size (the caller's side)
-    const std::function<void(int)>* fn_ = nullptr;
+    int n_ = 0;   // the current batch's size (protected by call_mu_)
+    std::atomic<const std::function<void(int)>*> fn_{nullptr};
     alignas(64) std::atomic<uint64_t> ticket_{0};
     alignas(64) std::atomic<uint64_t> gen_{0};
     alignas(64) std::atomic<int> total_{0};
@@ -153,7 +161,7 @@ private:
     std::atomic<bool> quit_{false};
     std::mutex mu_;
     std::condition_variable cv_;
-    std::mutex call_mu_;                     // run()'s callers, one at a time
+    std::mutex call_mu_;                     // start()..wait() and run() callers, one at a time
     std::atomic<bool> shared_said_{false};   // (its log line once)
 };
 

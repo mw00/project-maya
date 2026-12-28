@@ -460,6 +460,12 @@ inline cudaError_t cudaDeviceSynchronize() {
 // ---- the host calls of the kernel tests and the engines' launch code
 inline cudaError_t cudaGetLastError() { return cudaSuccess; }   // (a failed launch throws: wait_and_throw reports it)
 inline cudaError_t cudaPeekAtLastError() { return cudaSuccess; }
+inline const char* cudaGetErrorName(cudaError_t e) {
+    return e == cudaSuccess ? "cudaSuccess" :
+           e == cudaErrorInvalidValue ? "cudaErrorInvalidValue" :
+           e == cudaErrorMemoryAllocation ? "cudaErrorMemoryAllocation" :
+           e == cudaErrorInvalidDevice ? "cudaErrorInvalidDevice" : "cudaErrorUnknown";
+}
 inline const char* cudaGetErrorString(cudaError_t e) {
     return e == cudaSuccess ? "no error" :
            e == cudaErrorInvalidValue ? "invalid argument" :

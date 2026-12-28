@@ -48,13 +48,26 @@ class HfBadgesTest(unittest.TestCase):
             qwen4_expected = (
                 counts["peasantsmith/Qwen4-35B-A3B-FITQ"]
                 + counts["peasantsmith/Qwen4-35B-A3B-Maya-GGUF"]
+                + counts["peasantsmith/Qwen4-35B-A3B-Maya-Experimental-Kernel-FT"]
+                + counts["peasantsmith/Qwen4-35B-A3B-exl3-4.0bpw"]
             )
+            inkling_expected = (
+                counts["peasantsmith/Inkling-2-Mini-Maya-GGUF"]
+                + counts["peasantsmith/Inkling-2-Mini-exl3-4.0bpw"]
+            )
+            hy41_expected = counts["peasantsmith/Hy4.1-Flash-Maya-GGUF"]
             glm_svg = (out / "glm.svg").read_text(encoding="utf-8")
             qwen4_svg = (out / "qwen4.svg").read_text(encoding="utf-8")
+            inkling_svg = (out / "inkling.svg").read_text(encoding="utf-8")
+            hy41_svg = (out / "hy41.svg").read_text(encoding="utf-8")
             self.assertIn(f'aria-label="GLM-5.3-Flash Maya downloads: {glm_expected:,}"', glm_svg)
             self.assertIn(f">{glm_expected:,}</text>", glm_svg)
             self.assertIn(f'aria-label="Qwen4-35B-A3B Maya downloads: {qwen4_expected:,}"', qwen4_svg)
             self.assertIn(f">{qwen4_expected:,}</text>", qwen4_svg)
+            self.assertIn(f'aria-label="Inkling 2 Mini Maya downloads: {inkling_expected:,}"', inkling_svg)
+            self.assertIn(f">{inkling_expected:,}</text>", inkling_svg)
+            self.assertIn(f'aria-label="Hy4.1-Flash Maya downloads: {hy41_expected:,}"', hy41_svg)
+            self.assertIn(f">{hy41_expected:,}</text>", hy41_svg)
             self.assertFalse((out / "glm-m-derisked.svg").exists())
 
     def test_partial_sum_failure_keeps_previous_svg(self):

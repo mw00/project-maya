@@ -368,6 +368,7 @@
     "setting:MAYA_NC_BATCH_MERGE",
     "setting:MAYA_NC_GDP_MERGE",
     "setting:MAYA_NC_ROUTER_BF16",
+    "setting:MAYA_NC_BATCH_FIT_CONVS",
     "setting:MAYA_NC_BATCH_GRAPH",
     "setting:MAYA_NC_BATCH_GRAPH_MAX",
     "setting:MAYA_NC_BATCH_GRAPH_LOG",
@@ -445,6 +446,14 @@
     "setting:MAYA_NC_Q8_FLOAT"
    ],
    "status": "n/a: maya-nemochonk's own engine path (opt-in, CUDA); maya-qwen4moe has its own"
+  },
+  {
+   "id": "nc-iq-dense-tc",
+   "feature": "NemoChonk Nano's IQ / K-quant dense matrices on the tensor cores in prompt reading",
+   "covers": [
+    "setting:MAYA_NC_IQ_DENSE_TC"
+   ],
+   "status": "n/a: maya-nemochonk's own engine path (CUDA); maya-qwen4moe has its own"
   },
   {
    "id": "nc-startup",
@@ -2459,6 +2468,9 @@
     "setting:HY4_*",
     "setting:HY4_GEMV_OLD",
     "setting:MAYA_IQ*",
+    "key:hy4/selected_bytes",
+    "key:hy4/cap_bytes",
+    "key:hy4/rank_layers",
     "flag:--pin-experts",
     "flag:--pin-engram"
    ],
