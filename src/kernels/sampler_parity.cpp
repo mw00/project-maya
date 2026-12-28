@@ -13,6 +13,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <limits>
+#include <utility>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -844,6 +846,160 @@ int main(int argc, char** argv) {
         std::printf("  sampler draw counter segmentation/repeat: %s\n", valid ? "PASS" : "FAIL");
         bad += !valid;
         cudaFree(input); cudaFree(output);
+    }
+
+    // Verify diagnostics parity: sample_verify_diag (MODE=2, DIAG=true) and sample_verify_greedy_diag (MODE=3, DIAG=true).
+    {
+        constexpr int R = 6, V = 512, KMAX = 64;
+        std::vector<float> h_logits(R * V);
+        uint64_t rng = 0x123456789ABCDEF0ull;
+        auto next_f = [&]() {
+            rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+            return (float) ((int) (rng >> 33) - 1073741824) * (1.0f / 536870912.0f);
+        };
+        for (int r = 0; r < R; ++r)
+            for (int v = 0; v < V; ++v) h_logits[r * V + v] = next_f() * 2.5f;
+        // Row 1: peak + 14 tail logits at 0.8f so top_p=0.95 keeps ~12 tokens and min_p=0.02 cuts to 2
+        for (int v = 0; v < V; ++v) h_logits[1 * V + v] = -10.0f;
+        h_logits[1 * V + 20] = 5.0f;
+        h_logits[1 * V + 21] = 2.0f;
+        for (int v = 22; v < 36; ++v) h_logits[1 * V + v] = 0.8f;   // 5.0 + ln(0.02) ~= 1.088 -> cut by min_p
+        // Row 2: exact tie at top between indices 17 and 42 (lowest index 17 must win)
+        for (int v = 0; v < V; ++v) h_logits[2 * V + v] = -5.0f;
+        h_logits[2 * V + 17] = 4.0f;
+        h_logits[2 * V + 42] = 4.0f;
+        // Row 4: all -inf degenerate row (index 0 must win, finite diag)
+        for (int v = 0; v < V; ++v) h_logits[4 * V + v] = -std::numeric_limits<float>::infinity();
+
+        std::vector<int> h_draft = {10, 20, 42, 99, 5, -1};
+        std::vector<maya::kernels::SpecList> h_q(R);
+        for (int r = 0; r < R; ++r) {
+            h_q[r].n = 2;
+            h_q[r].ids[0] = (h_draft[r] >= 0 ? h_draft[r] : 0);
+            h_q[r].p[0] = 0.7;
+            h_q[r].ids[1] = (h_q[r].ids[0] + 1) % V;
+            h_q[r].p[1] = 0.3;
+        }
+        h_q[3].ids[0] = 0; h_q[3].ids[1] = 1;
+
+        float* d_logits = nullptr;
+        int *d_draft = nullptr, *d_out_ref = nullptr, *d_out_diag = nullptr;
+        maya::kernels::SpecList* d_q = nullptr;
+        maya::kernels::VerifyRowDiag* d_dg = nullptr;
+        check(cudaMalloc(&d_logits, h_logits.size() * sizeof(float)), "diag logits");
+        check(cudaMalloc(&d_draft, R * sizeof(int)), "diag draft");
+        check(cudaMalloc(&d_out_ref, R * sizeof(int)), "diag out_ref");
+        check(cudaMalloc(&d_out_diag, R * sizeof(int)), "diag out_diag");
+        check(cudaMalloc(&d_q, R * sizeof(maya::kernels::SpecList)), "diag q");
+        check(cudaMalloc(&d_dg, R * sizeof(maya::kernels::VerifyRowDiag)), "diag dg");
+        check(cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice), "cp lg");
+        check(cudaMemcpy(d_draft, h_draft.data(), R * sizeof(int), cudaMemcpyHostToDevice), "cp dr");
+        check(cudaMemcpy(d_q, h_q.data(), R * sizeof(maya::kernels::SpecList), cudaMemcpyHostToDevice), "cp q");
+
+        auto host_row_stats = [&](int r, int k_lim, float top_p, float min_p, int min_keep, float inv_t,
+                                  int draft_id, int& out_top1, double& out_pmax, double& out_pd,
+                                  int& out_rank, double& out_ent) {
+            std::vector<std::pair<float, int>> items(V);
+            for (int v = 0; v < V; ++v) items[v] = {h_logits[r * V + v], v};
+            std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+                const bool an = std::isnan(a.first), bn = std::isnan(b.first);
+                if (an != bn) return bn;
+                if (!an && a.first != b.first) return a.first > b.first;
+                return a.second < b.second;
+            });
+            const int k_cap = (k_lim > 0 && k_lim < KMAX) ? k_lim : KMAX;
+            const int k_eff = std::min(k_cap, V);
+            int nk = k_eff;
+            const float mx = items[0].first;
+            if (top_p < 1.0f) {
+                double s = 0.0;
+                for (int i = 0; i < k_eff; ++i) s += std::exp((double) items[i].first - (double) mx);
+                double cum = 0.0;
+                int cut = k_eff;
+                for (int i = 0; i < k_eff; ++i) {
+                    cum += std::exp((double) items[i].first - (double) mx) / s;
+                    if (cum >= (double) top_p) { cut = i + 1; break; }
+                }
+                if (cut < min_keep) cut = min_keep < k_eff ? min_keep : k_eff;
+                nk = cut;
+            }
+            if (min_p > 0.0f) {
+                const float thr = mx + std::log(min_p);
+                for (int i = 0; i < nk; ++i) if (items[i].first < thr) { nk = i; break; }
+                if (nk < 1) nk = 1;
+            }
+            const float smx = items[0].first * inv_t;
+            double z = 0.0;
+            for (int i = 0; i < nk; ++i) z += std::exp((double) (items[i].first * inv_t) - (double) smx);
+            const bool sum_ok = (z > 0.0) && std::isfinite(z);
+            out_top1 = items[0].second;
+            out_pmax = sum_ok ? (1.0 / z) : 1.0;
+            out_pd = 0.0;
+            out_rank = KMAX;
+            out_ent = 0.0;
+            for (int i = 0; i < nk; ++i) {
+                const double wi = sum_ok ? (std::exp((double) (items[i].first * inv_t) - (double) smx) / z) : (i == 0 ? 1.0 : 0.0);
+                if (draft_id >= 0 && items[i].second == draft_id) { out_pd = wi; out_rank = i; }
+                if (wi > 1e-30) out_ent -= wi * std::log(wi);
+            }
+        };
+
+        maya::kernels::SamplerParams ps;
+        ps.greedy = false; ps.temperature = 0.85f; ps.top_k = 16; ps.top_p = 0.95f; ps.min_p = 0.02f;
+        ps.seed = 0xCAFEBABE1234ull; ps.counter = 77;
+        maya::kernels::sample_verify(d_logits, R - 1, V, ps, d_q, d_draft, d_out_ref, nullptr);
+        maya::kernels::sample_verify_diag(d_logits, R - 1, V, ps, d_q, d_draft, d_out_diag, d_dg, nullptr);
+        std::vector<int> ref_s(R - 1), got_s(R - 1);
+        std::vector<maya::kernels::VerifyRowDiag> h_dg(R);
+        check(cudaMemcpy(ref_s.data(), d_out_ref, (R - 1) * sizeof(int), cudaMemcpyDeviceToHost), "cp ref_s");
+        check(cudaMemcpy(got_s.data(), d_out_diag, (R - 1) * sizeof(int), cudaMemcpyDeviceToHost), "cp got_s");
+        check(cudaMemcpy(h_dg.data(), d_dg, (R - 1) * sizeof(maya::kernels::VerifyRowDiag), cudaMemcpyDeviceToHost), "cp dg_s");
+        int s_err = 0;
+        for (int r = 0; r < R - 1; ++r) {
+            if (ref_s[r] != got_s[r] || h_dg[r].pick != ref_s[r]) ++s_err;
+            if (!std::isfinite(h_dg[r].entropy) || !std::isfinite(h_dg[r].log_ratio)) ++s_err;
+            if (r == 3 ? (h_dg[r].q_draft != 0.0f) : (std::fabs(h_dg[r].q_draft - 0.7f) > 1e-5f)) ++s_err;
+            int top1_ref = -1, rank_ref = KMAX; double pm_ref = 0.0, pd_ref = 0.0, h_ref = 0.0;
+            host_row_stats(r, ps.top_k, ps.top_p, ps.min_p, ps.min_keep, 1.0f / ps.temperature,
+                           h_draft[r], top1_ref, pm_ref, pd_ref, rank_ref, h_ref);
+            const double lr_ref = std::log(std::max(pm_ref, 1e-12) / std::max(pd_ref, 1e-12));
+            if (h_dg[r].top1 != top1_ref || h_dg[r].rank != rank_ref ||
+                std::fabs(pm_ref - (double) h_dg[r].p_max) > 1e-4 ||
+                std::fabs(pd_ref - (double) h_dg[r].p_draft) > 1e-4 ||
+                std::fabs(lr_ref - (double) h_dg[r].log_ratio) > 1e-3 ||
+                std::fabs(h_ref - (double) h_dg[r].entropy) > 1e-4) ++s_err;
+        }
+        std::printf("  %-34s %s (%d errs)\n", "sample_verify_diag (MODE=2)", s_err ? "*** WRONG ***" : "matches", s_err);
+        bad += s_err;
+
+        maya::kernels::SamplerParams pg;
+        pg.greedy = true; pg.temperature = 0.0f; pg.top_k = 10; pg.top_p = 0.5f; pg.min_p = 0.2f;
+        maya::kernels::sample_tokens(d_logits, R, V, nullptr, 0, pg, d_out_ref, nullptr);
+        maya::kernels::sample_verify_greedy_diag(d_logits, R, V, pg, d_draft, d_out_diag, d_dg, nullptr);
+        std::vector<int> ref_g(R), got_g(R);
+        check(cudaMemcpy(ref_g.data(), d_out_ref, R * sizeof(int), cudaMemcpyDeviceToHost), "cp ref_g");
+        check(cudaMemcpy(got_g.data(), d_out_diag, R * sizeof(int), cudaMemcpyDeviceToHost), "cp got_g");
+        check(cudaMemcpy(h_dg.data(), d_dg, R * sizeof(maya::kernels::VerifyRowDiag), cudaMemcpyDeviceToHost), "cp dg_g");
+        int g_err = 0;
+        for (int r = 0; r < R; ++r) {
+            if (ref_g[r] != got_g[r] || h_dg[r].pick != ref_g[r] || h_dg[r].top1 != ref_g[r]) ++g_err;
+            if (!std::isfinite(h_dg[r].entropy) || !std::isfinite(h_dg[r].log_ratio)) ++g_err;
+            if (r == 2 && (got_g[r] != 17 || h_dg[r].rank != 1 || std::fabs(h_dg[r].p_draft - h_dg[r].p_max) > 1e-5f)) ++g_err;
+            if (r == 4 && got_g[r] != 0) ++g_err;
+            if (r == 5 && (h_dg[r].q_draft != 0.0f || h_dg[r].rank != KMAX || h_dg[r].log_ratio != 0.0f)) ++g_err;
+            if (r == 0) {
+                int top1_ref = -1, rank_ref = KMAX; double pm_ref = 0.0, pd_ref = 0.0, h_ref = 0.0;
+                host_row_stats(0, KMAX, 1.0f, 0.0f, 1, 1.0f, h_draft[0], top1_ref, pm_ref, pd_ref, rank_ref, h_ref);
+                if (h_dg[0].rank != rank_ref || std::fabs(pm_ref - (double) h_dg[0].p_max) > 1e-4 ||
+                    std::fabs(pd_ref - (double) h_dg[0].p_draft) > 1e-4 ||
+                    std::fabs(h_ref - (double) h_dg[0].entropy) > 1e-4) ++g_err;
+            }
+        }
+        std::printf("  %-34s %s (%d errs)\n", "sample_verify_greedy_diag (MODE=3)", g_err ? "*** WRONG ***" : "matches", g_err);
+        bad += g_err;
+
+        cudaFree(d_logits); cudaFree(d_draft); cudaFree(d_out_ref); cudaFree(d_out_diag);
+        cudaFree(d_q); cudaFree(d_dg);
     }
 
     std::printf("\nsampler: %d failures\n", bad);
