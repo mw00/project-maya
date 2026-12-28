@@ -14371,12 +14371,53 @@ struct Model::Impl {
                 count_routes(l.il, T);
                 if (hot.rec) hot_count(l, T);   // (HY4_HOT: a token window of a forward)
                 S.lane_entries.clear();
+                static const float ram_skip_w = [] {
+                    const char* v = std::getenv("HY4_RAM_SKIP_W");
+                    if (!v || !*v) return 0.0f;
+                    const float x = (float) std::atof(v);
+                    return (x > 0.0f && x < 1.0f) ? x : 0.0f;
+                }();
+                static const int ram_skip_from = [] {
+                    const char* v = std::getenv("HY4_RAM_SKIP_FROM");
+                    return (v && *v) ? std::max(0, std::atoi(v)) : 0;
+                }();
+                static const int ram_skip_to = [] {
+                    const char* v = std::getenv("HY4_RAM_SKIP_TO");
+                    return (v && *v) ? std::max(0, std::atoi(v)) : 999;
+                }();
+                static bool ram_skip_logged = false;
+                if (ram_skip_w > 0.0f && !ram_skip_logged) {
+                    std::fprintf(stderr, "INFO HY4_RAM_SKIP_W=%.4f (layers %d..%d, decode T<=%d, lossy)\n",
+                                 ram_skip_w, ram_skip_from, ram_skip_to, W);
+                    ram_skip_logged = true;
+                }
+                const bool do_ram_skip = (ram_skip_w > 0.0f && T <= W &&
+                                          l.il >= ram_skip_from && l.il <= ram_skip_to);
+                static std::atomic<uint64_t> ram_skip_dropped{0}, ram_skip_kept{0}, ram_skip_layers{0};
                 for (int t = 0; t < T; ++t)
                     for (int j = 0; j < nu; ++j) {
                         const int e = S.h_ids[t * nu + j];
-                        if (fxl ? h_who[t * nu + j] != 0 : l.on_lane(e))
-                            S.lane_entries.push_back({t, e, S.h_w[t * nu + j]});
+                        if (fxl ? h_who[t * nu + j] != 0 : l.on_lane(e)) {
+                            const float w = S.h_w[t * nu + j];
+                            if (do_ram_skip && w < ram_skip_w) {
+                                ram_skip_dropped.fetch_add(1, std::memory_order_relaxed);
+                                continue;
+                            }
+                            if (do_ram_skip) ram_skip_kept.fetch_add(1, std::memory_order_relaxed);
+                            S.lane_entries.push_back({t, e, w});
+                        }
                     }
+                if (do_ram_skip) {
+                    const uint64_t nl = ram_skip_layers.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (nl == 500 || (nl % 2000) == 0) {
+                        const uint64_t dr = ram_skip_dropped.load(std::memory_order_relaxed);
+                        const uint64_t kp = ram_skip_kept.load(std::memory_order_relaxed);
+                        const uint64_t tot = dr + kp;
+                        std::fprintf(stderr, "HY4_RAM_SKIP_W: skipped %llu / %llu CPU entries (%.1f%%)\n",
+                                     (unsigned long long) dr, (unsigned long long) tot,
+                                     tot ? 100.0 * (double) dr / (double) tot : 0.0);
+                    }
+                }
                 if (S.lane_entries.empty() || tp_ffn0_skip_zero_miss(tp_ffn0_fast, S.lane_entries.empty())) {
                     if (T > W && S.route_side == 0) route_add(l, 0, 0.0, 0.0);
                     S.route_side = -1;
