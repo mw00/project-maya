@@ -2386,6 +2386,7 @@ engine is unchanged unless asked.
 | `MAYA_DS4_SLOT_GB` | 16 | the folder's conversations' total size (GB, over their `.bin` files): at start, and after every conversation written to it, the least recently used in the folder is removed while they are over it - never the one just written, so a conversation bigger than the cap stays |
 | `MAYA_DS4_SLOT_DIR` | `<pack>/slots` | the folder: a conversation is a `.bin` (its state) and a `.meta` (this model's identity, its tokens and its size), both written under a temporary name first |
 | `MAYA_DS4_SLOT_MIN` | 1024 | the shortest conversation set aside (tokens): a shorter one is read again in about the time its slot would take |
+| `MAYA_DS4_SLOT_PREFAULT` | off (0) | On Linux, prepare writable pages before saving a conversation or shared prefix into a fresh buffer of at least 32 MiB. Set to `1`, `2`, `4` or `8` threads including the caller. Other values disable it. Uses `MADV_POPULATE_WRITE` where available. Normal buffer initialization still runs, including on failure. Does not change the cache format or budget. |
 | `MAYA_DS4_SLOT_DAYS` | 7 | a slot not used for this many days is removed at start; so is any file not this model's, another engine's, or incomplete. The engine's end (QUIT or the end of its input) writes the conversations in RAM to the folder, so a restart reads on from them (the server gives it `MAYA_ENGINE_QUIT_S`, 50 s, to do so) |
 
 The client sends each assistant turn's `reasoning_content` back with the turn, as it got it: from `content` alone the
