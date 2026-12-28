@@ -1296,7 +1296,9 @@ def _spread_restore_points(marks, out, n_ids, least, cap) -> None:
             # within the gap of a kept one would be dropped and the cap's slot lost.  Moved to the nearest spot
             # clear of every point (right first, then left), else left out.
             cands = [q] if all(abs(q - u) >= RESTORE_MARK_GAP for u in used) else [
-                c for d in range(1, RESTORE_MARK_GAP) for c in (q + d, q - d)
+                # d runs to GAP inclusive: a spot exactly GAP away is clear (the merge rule is "closer
+                # than GAP"), and when it is the only clear spot the old range(1, GAP) dropped the point
+                c for d in range(1, RESTORE_MARK_GAP + 1) for c in (q + d, q - d)
                 if lo <= c < end and all(abs(c - u) >= RESTORE_MARK_GAP for u in used)]
             if cands:
                 marks.append(cands[0])
