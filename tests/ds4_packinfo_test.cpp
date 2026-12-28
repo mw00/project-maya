@@ -157,6 +157,16 @@ bool has(const std::string& text, const char* s) { return text.find(s) != std::s
 int main() {
     const fs::path base = fs::temp_directory_path() / ("ds4_packinfo_test_" + std::to_string((long long) std::time(nullptr)));
     std::string out;
+    for (const char* type : {"Q8_0", "Q4_K"}) {
+        Pack p(base / type);
+        p.standard();
+        for (auto& t : p.t)
+            if (t.name == "layers.1.engram.embed.weight") t.dtype = type;
+        p.write();
+        expect(run(p, out) == 0, std::string("Engram ") + type + " accepted\n" + out);
+        expect(out.find(std::string("Engram: layers 1, tables in ") + type) != std::string::npos,
+               std::string("Engram ") + type + " reported\n" + out);
+    }
     {   // healthy (GGUF experts, the drafter loaded): it can load, every file there
         Pack p(base / "a");
         p.standard();
