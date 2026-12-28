@@ -1052,6 +1052,11 @@ constexpr double  kPolPriorN                             = 4.0;
 constexpr double  kPolCostAlpha                          = 0.10;
 constexpr double  kPolDraftAlpha                         = 0.12;
 constexpr double  kPolMtpAlpha                           = 0.06;
+constexpr double  kPolMtpLockMinN                        = 16.0;
+constexpr double  kPolMtpLockRatio                       = 0.94;
+constexpr double  kPolMtpCooldownBase                    = 16.0;
+constexpr int     kPolMtpMaxBackoff                      = 3;
+constexpr int     kPolMtpProbeRounds                     = 4;
 constexpr double  kPolLkDecay                            = 0.97;
 constexpr double  kPolOddsDecay                          = 0.995;
 constexpr double  kPolPosDecay                           = 0.96;
@@ -1311,16 +1316,14 @@ int draft_policy::plan_mtp_ask(int hard_max, int n_min) const {
     const int floor_k = std::clamp(n_min, 0, hard_max);
     // If MTP has been measured enough times and consistently loses to plain 1-token decode
     // (e.g. heavy CPU-offload where verify_ms(2) + draft_ms(1) outweighs expected gain), skip MTP
-    // until verify_ms(2) goes stale so plain decode and 0-ms prompt lookup run at full speed.
+    // for a bounded backoff cooldown and then re-probe a short burst so regime shifts (such as
+    // thinking -> answer code segments) recover quickly without re-locking on a single probe.
     const char * min_k_env = std::getenv("MAYA_NC_MTP_MIN_K");
     const int eff_floor = (min_k_env && *min_k_env) ? std::clamp(std::atoi(min_k_env), floor_k, hard_max) : floor_k;
-    if (eff_floor == 0 && mtp_n_ >= 12.0 && (repeatable_ || dstep_n_ >= 3.0) && !unsure(1) && !unsure(2)) {
-        const double plain_v = 1.0 / row_ms(1);
-        // Do not let cold-SSD warmup outliers permanently lock out MTP once plain verify warms up.
-        const bool cold_stale = (mtp_ms_ema_ > 0.0 && mtp_ms_ema_ > row_ms(1) * 3.0 && !unsure(1));
-        if (!cold_stale && mtp_tps() < plain_v * 0.94) {
-            return 0;
-        }
+    const bool cold_stale = (mtp_ms_ema_ > 0.0 && mtp_ms_ema_ > row_ms(1) * 3.0 && !unsure(1));
+    const bool reprobing  = mtp_locked_ && (mtp_probe_left_ > 0 || rounds_ >= mtp_lock_until_);
+    if (eff_floor == 0 && mtp_locked_ && !reprobing && !cold_stale) {
+        return 0;
     }
     // Evaluate maximum profitable burst depth k <= hard_max from exact conditional per-position acceptance
     // (blended with a high-confidence burst prior) and measured draft_ms(k) + verify_ms(k+1).
@@ -1345,7 +1348,10 @@ int draft_policy::plan_mtp_ask(int hard_max, int n_min) const {
             max_k = std::max(max_k, k);
         }
     }
-    if (max_k == 0 && !repeatable_ && (unsure(1) || unsure(2) || dstep_n_ < 3.0)) {
+    // Empirical mtp_locked_ (with bounded cooldown + re-probe) is the sole authority for disabling MTP.
+    // While MTP is active or re-probing, keep at least k=1 so temporary per-position dips tighten
+    // burst depth instead of silently returning 0 and freezing out MTP without a cooldown timer.
+    if (max_k == 0) {
         max_k = 1;
     }
     return std::clamp(max_k, eff_floor, hard_max);
@@ -1442,6 +1448,18 @@ void draft_policy::observe_draft_steps(int steps, double draft_ms) {
 
 void draft_policy::observe_mtp(const float * step_p, int offered, int accepted, int steps_run, int asked_k,
                                double draft_ms, double verify_ms) {
+    const bool probe_due = mtp_locked_ && (mtp_probe_left_ > 0 || rounds_ >= mtp_lock_until_);
+    if (probe_due && mtp_probe_left_ <= 0) {
+        mtp_probe_left_ = kPolMtpProbeRounds;
+        mtp_probe_tok_  = 0.0;
+        mtp_probe_ms_   = 0.0;
+        // Softly decay stale pre-lockout per-position odds so the fresh re-probe burst can
+        // immediately reflect a regime shift (e.g. hard thinking -> structured code answer).
+        for (int i = 0; i < kOddsPos; ++i) {
+            pos_kept_[i] *= 0.25;
+            pos_tried_[i] *= 0.25;
+        }
+    }
     observe_draft_steps(steps_run, draft_ms);
     observe_verify(offered + 1, verify_ms);
     if (step_p != nullptr) {
@@ -1459,15 +1477,71 @@ void draft_policy::observe_mtp(const float * step_p, int offered, int accepted, 
         pos_kept_[i]  = kPolPosDecay * pos_kept_[i] + (i < accepted ? 1.0 : 0.0);
         pos_tried_[i] = kPolPosDecay * pos_tried_[i] + 1.0;
     }
-    const double got   = (double) accepted + 1.0;
-    const double total = repeatable_
-                             ? (mtp_draft_ms(steps_run) + row_ms(offered + 1))
-                             : (std::max(0.0, draft_ms) + std::max(0.0, verify_ms));
-    if (total > 0.0 && std::isfinite(total)) {
-        const double a = std::max(kPolMtpAlpha, 1.0 / (mtp_n_ + 1.0));
-        mtp_tok_ema_   = mtp_n_ > 0.0 ? (1.0 - a) * mtp_tok_ema_ + a * got : got;
-        mtp_ms_ema_    = mtp_n_ > 0.0 ? (1.0 - a) * mtp_ms_ema_ + a * total : total;
-        mtp_n_ += 1.0;
+    const double got       = (double) accepted + 1.0;
+    const bool   timing_ok = repeatable_ || (verify_ms > 0.0 && std::isfinite(verify_ms) && std::isfinite(draft_ms));
+    if (!timing_ok) {
+        return;
+    }
+    const double raw_total = repeatable_
+                                 ? (mtp_draft_ms(steps_run) + row_ms(offered + 1))
+                                 : (std::max(0.0, draft_ms) + verify_ms);
+    if (!(raw_total > 0.0) || !std::isfinite(raw_total)) {
+        return;
+    }
+    double cap = std::numeric_limits<double>::infinity();
+    if (!repeatable_ && mtp_n_ >= 3.0 && mtp_ms_ema_ > 0.0) {
+        cap = std::max(kPolOutlier * mtp_ms_ema_, mtp_draft_ms(steps_run) + sample_cap(offered + 1));
+    }
+    const double w     = raw_total > cap ? kPolOutlierW : 1.0;
+    const double total = std::min(raw_total, cap);
+
+    if (probe_due) {
+        mtp_probe_tok_ += got;
+        mtp_probe_ms_  += total;
+        --mtp_probe_left_;
+        if (mtp_probe_left_ == 0) {
+            const double plain_v   = 1.0 / row_ms(1);
+            const double probe_tps = mtp_probe_ms_ > 0.0 ? mtp_probe_tok_ / mtp_probe_ms_ : 0.0;
+            if (probe_tps >= plain_v * kPolMtpLockRatio) {
+                mtp_locked_      = false;
+                mtp_lock_streak_ = 0;
+                mtp_tok_ema_     = mtp_probe_tok_ / (double) kPolMtpProbeRounds;
+                mtp_ms_ema_      = mtp_probe_ms_ / (double) kPolMtpProbeRounds;
+                mtp_n_           = std::max(mtp_n_, kPolMtpLockMinN);
+            } else {
+                mtp_lock_streak_ = std::min(mtp_lock_streak_ + 1, kPolMtpMaxBackoff);
+                mtp_lock_until_  = rounds_ + kPolMtpCooldownBase * (double) (1 << mtp_lock_streak_);
+                const double a   = std::max(kPolMtpAlpha, 1.0 / (mtp_n_ + 1.0));
+                mtp_tok_ema_     = (1.0 - a) * mtp_tok_ema_ + a * (mtp_probe_tok_ / (double) kPolMtpProbeRounds);
+                mtp_ms_ema_      = (1.0 - a) * mtp_ms_ema_ + a * (mtp_probe_ms_ / (double) kPolMtpProbeRounds);
+            }
+        }
+        return;
+    }
+
+    const double a = w * std::max(kPolMtpAlpha, 1.0 / (mtp_n_ + w));
+    mtp_tok_ema_   = mtp_n_ > 0.0 ? (1.0 - a) * mtp_tok_ema_ + a * got : got;
+    mtp_ms_ema_    = mtp_n_ > 0.0 ? (1.0 - a) * mtp_ms_ema_ + a * total : total;
+    mtp_n_ += w;
+
+    if (mtp_locked_) {
+        const double plain_v = 1.0 / row_ms(1);
+        if (mtp_tps() >= plain_v * kPolMtpLockRatio) {
+            mtp_locked_      = false;
+            mtp_lock_streak_ = 0;
+            mtp_probe_left_  = 0;
+        }
+        return;
+    }
+
+    if (mtp_n_ >= kPolMtpLockMinN && (repeatable_ || dstep_n_ >= 3.0) && !unsure(1) && !unsure(2)) {
+        const double plain_v    = 1.0 / row_ms(1);
+        const bool   cold_stale = (mtp_ms_ema_ > 0.0 && mtp_ms_ema_ > row_ms(1) * 3.0 && !unsure(1));
+        if (!cold_stale && mtp_tps() < plain_v * kPolMtpLockRatio) {
+            mtp_locked_     = true;
+            mtp_probe_left_ = 0;
+            mtp_lock_until_ = rounds_ + kPolMtpCooldownBase * (double) (1 << mtp_lock_streak_);
+        }
     }
 }
 

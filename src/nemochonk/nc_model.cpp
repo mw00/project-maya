@@ -398,7 +398,7 @@ bool same_tensor_bytes(const gguf_tensor * a, const gguf_tensor * b) {
     if (a == b) {
         return true;
     }
-    if (a->type != b->type || a->n_dims != b->n_dims || a->nbytes != b->nbytes) {
+    if (a->type != b->type || a->nbytes != b->nbytes) {
         return false;
     }
     for (uint32_t d = 0; d < 4; ++d) {

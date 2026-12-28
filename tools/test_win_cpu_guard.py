@@ -38,6 +38,11 @@ class GuardNote(unittest.TestCase):
     def test_avx512_cpu_built_avx2_is_said(self):
         self.assertIn("without AVX512", maya.cpu_guard_note(AVX2, ["avx", "avx2", "fma", "avx512"], BD))
 
+    def test_portable_avx2_build_on_avx512_cpu_skips_smart_app_control_warning(self):
+        self.assertIsNone(maya.cpu_guard_note(AVX2, ["avx", "avx2", "fma", "f16c", "avx512"], BD, portable=True))
+        # A broken AVX-only build on an AVX2 CPU still warns even when portable=True.
+        self.assertIn("without AVX2", maya.cpu_guard_note(AVX_ONLY, ["avx", "avx2", "fma", "f16c"], BD, portable=True))
+
     def test_last_configure_counts(self):
         self.assertIsNone(maya.cpu_guard_note(AVX_ONLY + AVX2, ["avx", "avx2", "fma"], BD))
 
@@ -82,6 +87,14 @@ class CMakeWiring(unittest.TestCase):
         self.assertLess(txt.index("set(GGML_NATIVE ON CACHE BOOL"), i)
         self.assertLess(i, txt.index("maya_win_cpu_guard_check()"))
 
+    def test_portable_honors_win_cpu_features_avx512(self):
+        txt = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        p = txt.index("elseif(MAYA_PORTABLE)")
+        e = txt.index("set(GGML_NATIVE ON CACHE BOOL", p)
+        block = txt[p:e]
+        self.assertIn("MAYA_WIN_CPU_FEATURES", block)
+        self.assertIn("set(GGML_AVX512 ON CACHE BOOL", block)
+
     def test_guard_writes_findsimd_cache_names(self):
         g = (ROOT / "cmake" / "win_cpu_guard.cmake").read_text(encoding="utf-8")
         self.assertIn('set(${_t}_FOUND TRUE CACHE BOOL "${_t} support" FORCE)', g)
@@ -92,7 +105,7 @@ class CMakeWiring(unittest.TestCase):
 class Injection(unittest.TestCase):
     """cmake_steps on Windows: the CPU's features go into the configure line, and an AVX-only log is said."""
 
-    def steps(self, feats, log_text):
+    def steps(self, feats, log_text, extra_conf=()):
         import tempfile
         tmp = Path(tempfile.mkdtemp())
         logp = tmp / "build-engine.log"
@@ -120,9 +133,17 @@ class Injection(unittest.TestCase):
                 patch.object(S, "vcvars_args", return_value=("", None)), \
                 patch.object(maya, "vs_env", side_effect=lambda e: e), patch.object(S, "BuildLog", Log), \
                 patch.object(maya, "warn", side_effect=warned.append):
-            stopped = maya.cmake_steps(["cmake", "-S", "src", "-B", str(tmp / "b")], ["cmake", "--build", "b"],
-                                       {}, "x.bat")
+            stopped = maya.cmake_steps(["cmake", *extra_conf, "-S", "src", "-B", str(tmp / "b")],
+                                       ["cmake", "--build", "b"], {}, "x.bat")
         return stopped, (tmp / "x.bat").read_text(encoding="utf-8"), warned
+
+    def test_portable_hip_avx512_passes_features_without_false_warning(self):
+        stopped, bat, warned = self.steps(["avx", "avx2", "fma", "f16c", "avx512"], AVX2,
+                                          extra_conf=("-DMAYA_PORTABLE=ON",))
+        self.assertIsNone(stopped)
+        self.assertIn("-DMAYA_PORTABLE=ON", bat)
+        self.assertIn("-DMAYA_WIN_CPU_FEATURES=avx,avx2,fma,f16c,avx512", bat)
+        self.assertEqual(warned, [])
 
     def test_features_in_the_configure_line(self):
         stopped, bat, warned = self.steps(["avx", "avx2", "fma", "f16c"], AVX2)

@@ -7,6 +7,7 @@
 #include "maya/kernels/dp4a.hpp"
 #include "ds4_iq1_codes.hpp"
 #include "ds4_iq_dn_pair.hpp"
+#include "ds4_rdna_pf_select.hpp"
 #include "ds4_par_exp.h"
 #include "ds4_pdl.cuh"
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
@@ -2345,6 +2346,14 @@ static int dev_effective_cus(int dev) {
 }
 #endif
 static int rows_a_warp(int max_n, int max_c, bool q6 = false) {
+#if defined(MAYA_USE_SYCL)
+    // On Intel SYCL (SIMD32, 128-GRF hard limit), R>=2 spills heavily to scratch memory for NC>=2
+    // (6x-50x slower on DFly2.1 and T=4..8 verify windows), whereas NC=1 large Q6_K (output.weight) wins.
+    static const int env = std::getenv("MAYA_IQ_MV_ROWS") ? std::atoi(std::getenv("MAYA_IQ_MV_ROWS")) : 0;
+    if (env == 1 || env == 2 || env == 4) return env;
+    if (q6 && max_c == 1 && max_n >= 8192) return 2;
+    return 1;
+#else
     static const int env = std::getenv("MAYA_IQ_MV_ROWS") ? std::atoi(std::getenv("MAYA_IQ_MV_ROWS")) : 0;
     if (env == 1 || env == 2 || env == 4) return env;
     const int sms = dev_sm_count();
@@ -2358,6 +2367,7 @@ static int rows_a_warp(int max_n, int max_c, bool q6 = false) {
     //  27.3 -> 23.7 us, attn_output 16384 -> 3072 71 -> 67 us; fewer rows: mv_kernel's warps a row are faster)
     if (q6 && max_c == 1 && sms > 0 && max_n >= 8192) return 2;
     return max_c >= 2 && sms > 0 && max_n / 2 >= 8 * sms ? 2 : 1;
+#endif
 }
 
 // mv_kernel for H jobs alike but for their offsets (a 3D matrix's heads: grid y = the head): head h's job is b0 with w,
@@ -3703,44 +3713,133 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
 // on every device (and a destroyed stream's handle may come back on another)
 struct LightBuf {
     static constexpr int kActRing = 16;
+    int device = -1;
     int8_t* q = nullptr;
     float* d = nullptr;
     int* act_d = nullptr;
     int* act_h = nullptr;
+    cudaEvent_t act_ev[kActRing] = {};
+    bool act_armed[kActRing] = {};
     int act_slot = 0;
     size_t cap = 0;
+    size_t failed_need = 0;   // (the size whose allocation failed: throttle retries; 0: none; the GEMM tiles take the sets)
+    unsigned retries = 0;
+
+    LightBuf() = default;
+    LightBuf(const LightBuf&) = delete;
+    LightBuf& operator=(const LightBuf&) = delete;
+    ~LightBuf() {
+        if (device < 0) return;
+        int prev = 0;
+        if (cudaGetDevice(&prev) != cudaSuccess || cudaSetDevice(device) != cudaSuccess) return;
+        release();
+        if (prev != device) (void) cudaSetDevice(prev);
+    }
+    void release() {
+        // Free old buffers and events keeping their errors to themselves; a failed runtime call leaves a sticky
+        // error that every later check() in the engine would otherwise report as its own.
+        for (int i = 0; i < kActRing; ++i) {
+            if (act_armed[i] && act_ev[i] != nullptr) {
+                if (cudaEventSynchronize(act_ev[i]) != cudaSuccess) (void) cudaGetLastError();
+            }
+            if (act_ev[i] != nullptr) {
+                if (cudaEventDestroy(act_ev[i]) != cudaSuccess) (void) cudaGetLastError();
+            }
+            act_ev[i] = nullptr;
+            act_armed[i] = false;
+        }
+        if (q != nullptr && cudaFree(q) != cudaSuccess) (void) cudaGetLastError();
+        if (d != nullptr && cudaFree(d) != cudaSuccess) (void) cudaGetLastError();
+        if (act_d != nullptr && cudaFree(act_d) != cudaSuccess) (void) cudaGetLastError();
+        if (act_h != nullptr && cudaFreeHost(act_h) != cudaSuccess) (void) cudaGetLastError();
+        q = nullptr;
+        d = nullptr;
+        act_d = nullptr;
+        act_h = nullptr;
+        act_slot = 0;
+        cap = 0;
+    }
 };
 struct LightCompact {
     const int* act_d = nullptr;
     int n4 = 0, n8 = 0, n16 = 0;
     bool on = false;
 };
-std::mutex g_lmu;
-std::map<std::pair<int, cudaStream_t>, LightBuf> g_light;
 LightBuf* light_buf(cudaStream_t s, int k) {
+    // Function-local statics so g_light is constructed after GPU runtime singletons and destroyed before them.
+    static std::mutex g_lmu;
+    static std::map<std::pair<int, cudaStream_t>, LightBuf> g_light;
     std::lock_guard<std::mutex> lk(g_lmu);
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
     LightBuf& b = g_light[{dev, s}];
     const size_t need = (size_t) kLightMaxExp * kLightRows * (size_t) std::max(k, 8192);
+    const size_t dbytes = need / 32 * sizeof(float);
+    const size_t act_bytes = (size_t) LightBuf::kActRing * (size_t) kLightMaxExp * sizeof(int);
     if (b.cap < need) {
-        if (b.q != nullptr) cudaFree(b.q);
-        if (b.d != nullptr) cudaFree(b.d);
-        if (b.act_d != nullptr) cudaFree(b.act_d);
-        if (b.act_h != nullptr) cudaFreeHost(b.act_h);
-        b = LightBuf{};
-        const size_t act_bytes = (size_t) LightBuf::kActRing * (size_t) kLightMaxExp * sizeof(int);
-        if (cudaMalloc(&b.q, need) != cudaSuccess || cudaMalloc(&b.d, need / 32 * sizeof(float)) != cudaSuccess ||
-            cudaMalloc(&b.act_d, act_bytes) != cudaSuccess || cudaMallocHost(&b.act_h, act_bytes) != cudaSuccess) {
-            if (b.q != nullptr) cudaFree(b.q);
-            if (b.d != nullptr) cudaFree(b.d);
-            if (b.act_d != nullptr) cudaFree(b.act_d);
-            if (b.act_h != nullptr) cudaFreeHost(b.act_h);
-            b = LightBuf{};
-            std::fprintf(stderr, "ds4 iq: the light sets' scratch (%zu MB) failed\n", need >> 20);
+        if (b.failed_need != 0) {   // (no room: retry now and then, and only when it may have room again)
+            if (b.failed_need == need && ++b.retries < 64u) return nullptr;
+            b.retries = 0;
+            size_t free_b = 0;
+            size_t total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return nullptr;
+            }
+            if (free_b < need + dbytes + 2 * act_bytes + (size_t) (1 << 20)) {
+                b.failed_need = need;   // (keep this size's throttle)
+                return nullptr;
+            }
+        }
+        b.release();
+        int8_t* q = nullptr;
+        float* d = nullptr;
+        int* act_d = nullptr;
+        int* act_h = nullptr;
+        cudaEvent_t ev[LightBuf::kActRing] = {};
+        cudaError_t e = cudaMalloc(&q, need);
+        if (e == cudaSuccess) e = cudaMalloc(&d, dbytes);
+        if (e == cudaSuccess) e = cudaMalloc(&act_d, act_bytes);
+        if (e == cudaSuccess) e = cudaMallocHost(&act_h, act_bytes);
+        for (int i = 0; e == cudaSuccess && i < LightBuf::kActRing; ++i) {
+            e = cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming);
+        }
+        if (e != cudaSuccess) {
+            (void) cudaGetLastError();   // (clear the failed call's sticky error)
+            for (int i = 0; i < LightBuf::kActRing; ++i) {
+                if (ev[i] != nullptr) (void) cudaEventDestroy(ev[i]);
+            }
+            if (q != nullptr) (void) cudaFree(q);
+            if (d != nullptr) (void) cudaFree(d);
+            if (act_d != nullptr) (void) cudaFree(act_d);
+            if (act_h != nullptr) (void) cudaFreeHost(act_h);
+            (void) cudaGetLastError();   // (the GEMM tiles' check() must not see a cleanup error either)
+            b.failed_need = need;
+            b.retries = 0;
+            static bool warned[64] = {};
+            if (dev >= 0 && dev < 64 && !warned[dev]) {
+                warned[dev] = true;
+                std::fprintf(stderr, "ds4 iq: the light sets' scratch (%zu MB) failed on CUDA%d; the GEMM tiles take them\n",
+                             need >> 20, dev);
+            }
             return nullptr;
         }
+        b.device = dev;
+        b.q = q;
+        b.d = d;
+        b.act_d = act_d;
+        b.act_h = act_h;
+        for (int i = 0; i < LightBuf::kActRing; ++i) {
+            b.act_ev[i] = ev[i];
+            b.act_armed[i] = false;
+        }
+        b.act_slot = 0;
         b.cap = need;
+        b.failed_need = 0;
+        b.retries = 0;
     }
     return &b;
 }
@@ -3789,6 +3888,7 @@ void launch_light(const SetArgs& a, const LightBuf& b, const LightCompact& lc, c
         return false;
 #endif
     }();
+#if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
     const bool use_lpr16 = lpr16_env && ((K / 32) & 31) == 16;
     if (lc.on) {
         if (lc.n4 > 0) {
@@ -3819,6 +3919,12 @@ void launch_light(const SetArgs& a, const LightBuf& b, const LightCompact& lc, c
         }
         return;
     }
+#else
+    (void) gx16;
+    (void) sh_on;
+    (void) lpr16_env;
+    (void) lc;
+#endif
     const int cap = std::min(a.max_rows, light_max_rows(a.max_rows));
     const dim3 grid(gx, (unsigned) a.n_exp);
 #if DS4_IQ_PERSIST_BUILD
@@ -3869,12 +3975,20 @@ bool light_set(const SetArgs& a, bool gu, cudaStream_t s) {
             if (n_act == 0) return true;
             const int slot = b->act_slot;
             b->act_slot = (slot + 1) % LightBuf::kActRing;
+            if (b->act_armed[slot] && b->act_ev[slot] != nullptr) {
+                const cudaError_t se = cudaEventSynchronize(b->act_ev[slot]);
+                b->act_armed[slot] = false;
+                if (se != cudaSuccess) return false;
+            }
             int* dst_h = b->act_h + (size_t) slot * kLightMaxExp;
             int* dst_d = b->act_d + (size_t) slot * kLightMaxExp;
             if (n4 > 0) std::memcpy(dst_h, e4, sizeof(int) * (size_t) n4);
             if (n8 > 0) std::memcpy(dst_h + n4, e8, sizeof(int) * (size_t) n8);
             if (n16 > 0) std::memcpy(dst_h + n4 + n8, e16, sizeof(int) * (size_t) n16);
             if (cudaMemcpyAsync(dst_d, dst_h, sizeof(int) * (size_t) n_act, cudaMemcpyHostToDevice, s) == cudaSuccess) {
+                if (b->act_ev[slot] != nullptr && cudaEventRecord(b->act_ev[slot], s) == cudaSuccess) {
+                    b->act_armed[slot] = true;
+                }
                 lc.act_d = dst_d;
                 lc.n4 = n4;
                 lc.n8 = n8;
@@ -4283,6 +4397,20 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
 #else
         const bool lpr8_on = lpr8_env < 0 ? sm70_dev() : (lpr8_env != 0);
 #endif
+#if defined(MAYA_USE_SYCL)
+        if (lpr8_on && max_c <= 1 && max_n >= kWarps * 4) {
+            bool ok = true;
+            for (int i = 0; ok && i < nj; ++i) {
+                const int nsb = J.j[i].k / 32;
+                ok = nsb >= 8 && (nsb & 7) == 0 && (nsb & 31) != 0;
+            }
+            if (ok) {
+                const dim3 g8((unsigned) ((max_n + kWarps * 4 - 1) / (kWarps * 4)), (unsigned) nj);
+                pdl_launch(mv_q6k_lpr8_kernel<1>, g8, kThreads, 0, s, J);
+                return;
+            }
+        }
+#else
         if (lpr8_on && max_c <= 8 && max_n >= kWarps * 4) {
             bool ok = true;
             for (int i = 0; ok && i < nj; ++i) {
@@ -4301,6 +4429,7 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
                 return;
             }
         }
+#endif
     }
     if constexpr (T == kQ8_0) {
         static const int q8_lpr16_env = [] {
@@ -4332,6 +4461,15 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
             }
         }
     }
+#if defined(MAYA_USE_SYCL)
+    if constexpr (T == kQ6_K) {
+        if (max_c <= 1 && rows_a_warp(max_n, max_c, true) == 2 && max_n >= kWarps * 2) {
+            const dim3 gr((unsigned) ((max_n + kWarps * 2 - 1) / (kWarps * 2)), (unsigned) nj);
+            pdl_launch(mv_rows_kernel<T, 1, 2, false>, gr, kThreads, 0, s, J);
+            return;
+        }
+    }
+#else
     if constexpr (T == kQ6_K || T == kQ8_0) {   // (R rows a warp: mv_rows_kernel - mv_kernel's columns, sums and order)
         const int R = rows_a_warp(max_n, max_c, T == kQ6_K);
         const bool wd = T == kQ8_0 && wide;
@@ -4485,6 +4623,7 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
         }
 #undef MR_
     }
+#endif
     if constexpr (T == kQ8_0)
         if (wide && mv56() && mv8()) {   // (every job's blocks readable in aligned words: mv's check)
             if (max_c <= 1) pdl_launch(mv_kernel<T, 1, true>, grid, kThreads, 0, s, J);
@@ -5393,6 +5532,54 @@ bool f16_rows(int type, const uint8_t* w, int k, int n, uint16_t* dst, int ldd, 
         DS4_IQ_SWITCH_MV(type, FR_)
     }
 #undef FR_
+    return cudaGetLastError() == cudaSuccess;
+}
+template <int T>
+__global__ void __launch_bounds__(kThreads) f16_rows_experts_batch_kernel(const uint8_t* __restrict__ wbase,
+                                                                          size_t stride, size_t tr0, long long tr1,
+                                                                          F16BatchSlots slots, int k, int n,
+                                                                          uint16_t* __restrict__ dst, int ldd) {
+    pdl_wait();
+    pdl_trigger();
+    __shared__ uint32_t tab[Ty<T>::TAB > 0 ? Ty<T>::TAB : 1];
+    load_tab<T>(tab);
+    __syncthreads();
+    const int mat_idx = (int) blockIdx.y;
+    const int b = tr1 >= 0 ? (mat_idx >> 1) : mat_idx;
+    const size_t tr = (tr1 >= 0 && (mat_idx & 1)) ? (size_t) tr1 : tr0;
+    const uint8_t* w = wbase + (size_t) slots.slot[b] * stride + tr;
+    uint16_t* d = dst + (size_t) mat_idx * (size_t) n * (size_t) ldd;
+    const int nq = k / 8;
+    const size_t rb = row_bytes_t<T>(k);
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < (long long) n * nq;
+         i += (long long) gridDim.x * blockDim.x) {
+        const int r = (int) (i / nq), q = (int) (i % nq);
+        float w8[8];
+        deq8<T>(w + (size_t) r * rb, q >> 2, q & 3, tab, w8);
+        union {
+            uint4 v;
+            uint16_t h[8];
+        } u;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) u.h[j] = __half_as_ushort(__float2half_rn(w8[j]));
+        *reinterpret_cast<uint4*>(d + (size_t) r * ldd + (size_t) q * 8) = u.v;
+    }
+}
+bool f16_rows_experts_batch(int type, const uint8_t* wbase, size_t stride, size_t tr0, long long tr1,
+                            F16BatchSlots slots, int count, int k, int n, uint16_t* dst, int ldd, cudaStream_t s) {
+    const int bv = type == kMXFP4 ? 32 : block_values(type);
+    if (count < 1 || count > 8 || k % bv != 0 || k % 32 != 0 || n < 1 || ldd % 8 != 0 || ((uintptr_t) dst & 15) != 0)
+        return false;
+    const unsigned bx = grid_for((long long) n * (k / 8));
+    const unsigned by = (unsigned) (tr1 >= 0 ? 2 * count : count);
+    const dim3 grid(bx, by);
+#define FRB_(T) pdl_launch(f16_rows_experts_batch_kernel<T>, grid, kThreads, 0, s, wbase, stride, tr0, tr1, slots, k, n, dst, ldd)
+    if (type == kMXFP4) {
+        FRB_(kMXFP4);
+    } else {
+        DS4_IQ_SWITCH_EXP(type, FRB_)
+    }
+#undef FRB_
     return cudaGetLastError() == cudaSuccess;
 }
 void gather_f16(const uint16_t* x, int ldx, const int* idx, int n, int k, uint16_t* dst, cudaStream_t s) {

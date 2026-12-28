@@ -1872,16 +1872,17 @@ def hy4_room(cfg: dict) -> dict | None:
         #  choice again - hy4_chunk_again - so only a chunk set by hand counts there)
         cur, own = _int(flag(args, "--max-context"), 32768), hy4_chunk_by_hand(cfg)
         parallel = max(1, _int(flag(args, "--parallel"), 1))
-        # (the drafters' room as the engine counts it: by the pack, with drafting on and off alike - the MTP block it
-        #  holds, the DFly2 drafter on one GPU or with --dfly2; both: the larger once)
+        # (the drafters' room as the engine counts it: by the pack, with drafting on and off alike - the MTP block
+        #  or the DFly2 drafter including shadow KV on multi-GPU; both: the larger once)
         mtp = hy4_has_mtp(cfg)
-        dfly2 = hy4_has_dfly2(cfg) and (len(set(gpus)) == 1 or "--dfly2" in [str(x) for x in args])
+        ngpus = len(set(gpus))
+        dfly2 = hy4_has_dfly2(cfg)
 
         def one(ctx: int, kv_fmt: bool | str):
             return maya.hy4_config_need_gib(inst.get("hy4_quant") or "", inst.get("layout") or maya.HY4_STANDARD, ctx,
                                             chunk=_int(flag(args, "--chunk")) if own or ctx == cur else None,
                                             reserve_gb=_float(flag(args, "--reserve-gb")), q8=kv_fmt, mtp=mtp,
-                                            dfly2=dfly2, parallel=parallel)
+                                            dfly2=dfly2, parallel=parallel, gpus=ngpus)
 
         def need_vram(ctx: int):
             if kv in ("f16", "q8", "nvfp4", "rq4") or one(ctx, "f16") is None:
@@ -1969,17 +1970,22 @@ def hy4_refit(new: dict) -> dict | None:
         maya, plan = _hy4_plan(new)
         if not plan.get("need_gib"):
             return None
-        # (the DFly2 drafter's room first, as the setup's fit - where the engine counts it: the pack holds it, on one
-        #  GPU or with --dfly2, drafting on or off)
-        dfly = hy4_has_dfly2(new) and (len(set(gpus)) == 1 or "--dfly2" in [str(x) for x in args])
+        # (the DFly2 drafter's room first, as the setup's fit - where the engine counts it: the pack holds it,
+        #  single or multi-GPU, drafting on or off)
+        dfly = hy4_has_dfly2(new)
+        ctx_new = _int(flag(args, "--max-context"), 32768)
+        par_new = max(1, _int(flag(args, "--parallel"), 1))
+        ngpus_new = len(set(gpus))
+        dfly_gib = (maya.hy4_dfly2_gib(inst.get("hy4_quant") or "") +
+                    maya.hy4_dfly2_shadow_kv_gib(ctx_new, flag(args, "--kv"), parallel=par_new, gpus=ngpus_new)) if dfly else 0.0
         fit = maya.hy4_fit(maya.hy4_quant_table(inst.get("hy4_quant") or ""), [cards[i] for i in gpus],
-                           _int(flag(args, "--max-context"), 32768),
+                           ctx_new,
                            used=hy4_used(gpus),
                            layout=inst.get("layout") or maya.HY4_STANDARD,
                            pictures=flag(args, "--vision") != "off" and hy4_has_vision(new),
-                           drafter=maya.hy4_dfly2_gib(inst.get("hy4_quant") or "") if dfly else 0.0,
+                           drafter=dfly_gib,
                            kv=flag(args, "--kv"),      # (the config's own rows: --kv q8, the faster drafting's)
-                           parallel=max(1, _int(flag(args, "--parallel"), 1)))
+                           parallel=par_new)
     except Exception:  # noqa: BLE001
         return None
     return None if fit.get("error") else fit

@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import collections
+import copy
 import contextlib
 import dataclasses
 import base64
@@ -2702,6 +2703,7 @@ class Vision:
         if cfg.get("no_flash_attn"):   # GLM-5.3's encoder on a GPU: full-precision attention (cosine 0.9997 vs 0.999)
             args.append("--no-flash-attn")
         self.args, self.log, self.env = args, log, env
+        self.max_tokens = int(cfg["max_tokens"]) if cfg.get("max_tokens") else None   # the encoder's own cap
         self.dir = picture_dir("maya-vision-")
         self.proc = None
         self.lend = self.reclaim = None   # on demand: callables (the engine's VLEND / VRECLAIM), wired by main()
@@ -3746,6 +3748,8 @@ class RequestStat:
         self.spec_off = False                           # it asked for no drafting (spec=1)
         self.generated = 0
         self.phase = "reading the prompt"
+        self.tool = None
+        self.tail = ""
         self.prompt_tokens = 0
         self.started = None
         self.max_tokens = None
@@ -4867,7 +4871,7 @@ class Service:
         if nxt is not None:
             self.status.update(phase=nxt.phase, prompt_tokens=nxt.prompt_tokens, generated=nxt.generated,
                                started=nxt.started if nxt.started is not None else self.status.get("started"),
-                               max_tokens=nxt.max_tokens)
+                               tool=nxt.tool, tail=nxt.tail, max_tokens=nxt.max_tokens)
 
     def _prefill_tok_s_mean_locked(self):
         """status_lock held: (aggregate reading rate, any_reading).  Sums active readers' per-request rates and drops
@@ -5483,14 +5487,73 @@ class Service:
         prompt = self.template.render(messages, tools=tools, **kw)
         return {"prompt": str(prompt)}
 
+    def _media_token_delta(self, messages: list[dict]) -> int:
+        """The tokens the media in `messages` add over their single markers, matching prepare() (0 without a
+        vision encoder or without media).  Engine-native vision towers count by pure geometry (no GPU) and a
+        resident maya-vision counts from its encode (its cache makes the request that follows free); an on-demand
+        encoder (lend or room set) is only read through its cache and, on a miss, a conservative 28x28 patch-grid
+        estimate: /tokenize never starts it (no lend, no VRAM churn)."""
+        if self.vision is None:
+            return 0
+        media = media_of(messages)
+        if not media:
+            return 0
+        if isinstance(self.vision, ENGINE_VISION):
+            # DeepSeek / MiniMax / Hy4 / Qwen4 / NemoChonk: picture() is geometry alone; each image's span
+            # replaces its one marker token.  (A video raises in prepare() all the same, so leave its marker.)
+            images = (deepseek_images(messages) if getattr(self.template, "deepseek", False)
+                      else [src for kind, src in media if kind == "image"])
+            return sum(self.vision.picture(src).tokens - 1 for src in images)
+        resident = getattr(self.vision, "lend", None) is None and getattr(self.vision, "room", None) is None
+        delta = 0
+        for kind, src in media:
+            if kind == "video":
+                if resident:      # every frame its own begin + pads + end (2 + n), replacing the single video marker:
+                    counts = self.vision.encode_video(src)[1]
+                    delta += sum(2 + n for n in counts) - 1 if counts else 0
+                continue          # on-demand video requires the encoder; keep its single marker
+            if resident:
+                delta += self.vision.encode(src)[1] - 1
+                continue
+            try:
+                data = Vision.normalize(Vision.load(src))
+                key = hashlib.sha256(data).hexdigest()[:32]
+                lock = getattr(self.vision, "lock", None)
+                with (lock if lock is not None else contextlib.nullcontext()):
+                    hit = self.vision.cache.get(key)
+                if hit is not None and hit[0].is_file():
+                    delta += hit[1] - 1
+                    continue
+                if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24 and data[12:16] == b"IHDR":
+                    w, h = struct.unpack(">II", data[16:24])
+                else:
+                    from PIL import Image
+                    with Image.open(io.BytesIO(data)) as im:
+                        w, h = im.size
+            except (ValueError, OSError, ImportError):
+                w = h = None      # (prepare() fails on it all the same; the count only needs to round up)
+            cap = int(getattr(self.vision, "max_tokens", None) or 4096)
+            delta += min(-(-w // 28) * -(-h // 28) + 1, cap) if w else cap   # 28x28 patch grid, ceiled: >= real
+        return delta
+
     def tokenize(self, req: dict) -> dict:
         """POST /tokenize (llama.cpp's and vLLM's): the ids of `content` (llama.cpp's name) or `prompt` (vLLM's), or
-        of a chat request's whole prompt (`messages`, with its `tools`: chat_prompt, as /api/tokens counts it - a
-        picture as its marker).  A special token's text in the text is that token unless parse_special is false;
-        add_special (or add_special_tokens) puts the tokenizer's BOS first."""
+        of a chat request's whole prompt (`messages`, with its `tools` and attachments expanded: `tokens` keeps each
+        picture or video as its marker, while `count` adds the vision token expansion as prepare() computes it).  A
+        special token's text in the text is that token unless parse_special is false; add_special (or
+        add_special_tokens) puts the tokenizer's BOS first."""
         if "messages" in req:
-            messages, tools, kw = self.chat_prompt(req)
+            body = copy.deepcopy(req)        # (attach may rewrite the messages: the caller's body stays as it is)
+            attach.expand_request(
+                body, "openai", want_images=self.vision is not None,
+                text_limit=text_file_limit(self.engine.max_context),
+                **({"text_only": self.text_only()} if self.text_only() else {}))
+            messages, tools, kw = self.chat_prompt(body)
             ids = self.render_ids(messages, tools, kw)
+            # `tokens` stays the prompt's ids with each picture or video as its one marker (the expansion belongs
+            # to prepare()); `count` is the prompt's real size, the markers expanded as prepare() does
+            return {"tokens": ids, "count": len(ids) + self._media_token_delta(messages),
+                    "max_model_len": self.engine.max_context}
         else:
             text = req.get("content", req.get("prompt"))
             if not isinstance(text, str):
@@ -5546,9 +5609,11 @@ class Service:
 
     def _note(self, n, evs, stat):
         with self.status_lock:
+            is_latest = self.latest_request is None or stat is self.latest_request
             s = self.status
-            s["generated"] = n
             stat.generated = n
+            if is_latest:
+                s["generated"] = n
             now = time.time()
             if stat.first_token is None:
                 stat.first_token = now
@@ -5556,15 +5621,20 @@ class Service:
             stat.note(now, n)                           # this request's window over the last RATE_WINDOW_S
             for ev in evs:
                 if ev.kind == "reasoning":
-                    s["phase"] = stat.phase = "thinking"
+                    stat.phase = "thinking"
                 elif ev.kind == "content":
-                    s["phase"] = stat.phase = "answering"
+                    stat.phase = "answering"
                 elif ev.kind == "tool_start":
-                    s["phase"] = stat.phase = f"writing a tool call: {ev.call.name}"
-                    s["tool"] = ev.call.name
+                    stat.phase = f"writing a tool call: {ev.call.name}"
+                    stat.tool = ev.call.name
                 elif ev.kind == "tool_call":
-                    s["phase"] = stat.phase = "tool call complete"
-                s["tail"] = (s["tail"] + (ev.text or ""))[-600:]
+                    stat.phase = "tool call complete"
+                stat.tail = (stat.tail + (ev.text or ""))[-600:]
+                if is_latest:
+                    s["phase"] = stat.phase
+                    if ev.kind == "tool_start":
+                        s["tool"] = stat.tool
+                    s["tail"] = stat.tail
 
     def _progress(self, last_print, every=1.0, stat=None):
         """A progress line in the server window every `every` seconds while a request runs."""
@@ -6209,8 +6279,8 @@ class Service:
                     continue
                 break
             with self.status_lock:
-                mine = dict(self.status)
                 stat.clear()                            # queued again: not decoding, so no part of the live rate
+                self.current_requests.discard(stat)
                 stat.holding = False
                 self.active -= 1
                 hold[1] = False
@@ -6238,9 +6308,13 @@ class Service:
                 self.touch_telemetry()
                 hold[1] = True
                 stat.holding = True
-                self.status.update({k: mine[k] for k in ("busy", "phase", "prompt_tokens", "started", "tool", "tail",
-                                                         "max_tokens") if k in mine},
-                                   generated=len(produced))
+                stat.generated = len(produced)
+                self.latest_request = stat
+                if stat.first_token is not None:
+                    self.current_requests.add(stat)
+                self.status.update(busy=True, phase=stat.phase, prompt_tokens=stat.prompt_tokens,
+                                   generated=stat.generated, started=stat.started,
+                                   tool=stat.tool, tail=stat.tail, max_tokens=stat.max_tokens)
             if self.stopping or cancel.is_set():
                 break
             if hasattr(self.engine, "alive") and not self.engine.alive():   # it died in the request in between
@@ -6405,6 +6479,8 @@ class Service:
                     stat.started = my_started
                     stat.prompt_tokens = len(ids)
                     stat.max_tokens = max_new
+                    stat.tool = None
+                    stat.tail = ""
                     stat.holding = True
                     self.last_request_at = time.time()
                 before = getattr(self.engine, "last", None)

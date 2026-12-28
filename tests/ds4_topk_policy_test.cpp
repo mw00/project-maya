@@ -185,6 +185,69 @@ void test_cap_policy() {
         expect(cap == 1024, "0 opt-in fallback -> cap 1024");
         expect(topk_merge_smem_bytes(cap) == 8192u, "0 opt-in fallback -> 8192 B");
     }
+    // HIP RDNA 3 / 3.5 (64 KiB LDS, measured static sharedSizeBytes = 3008 B on gfx1100/gfx1151)
+    {
+        const TopkMergeCapPlan plan = plan_topk_merge_cap(65536, 3008, true);
+        expect(plan.cap == 7680, "HIP 64 KiB LDS + 3008 B static -> cap 7680");
+        expect(plan.max_dyn_bytes == 62528u, "HIP 64 KiB LDS + 3008 B static -> max_dyn 62528 B");
+        expect(!plan.need_optin_attr, "HIP skips CUDA opt-in carveout when cap fits in max_dyn");
+        expect(topk_merge_smem_bytes(plan.cap) + 3008u <= 65536u, "HIP dynamic + static <= 64 KiB");
+    }
+    // HIP 64 KiB LDS when static shared memory exceeds the 4 KiB default reserve (e.g. 4608 B or 8192 B)
+    {
+        const TopkMergeCapPlan plan4608 = plan_topk_merge_cap(65536, 4608, true);
+        expect(plan4608.cap == 7616, "HIP 64 KiB LDS + 4608 B static -> cap 7616");
+        expect(!plan4608.need_optin_attr, "HIP 4608 B static skips opt-in carveout");
+        expect(topk_merge_smem_bytes(plan4608.cap) + 4608u <= 65536u, "HIP 4608 B static fits in 64 KiB");
+
+        const TopkMergeCapPlan plan8192 = plan_topk_merge_cap(65536, 8192, true);
+        expect(plan8192.cap == 7168, "HIP 64 KiB LDS + 8192 B static -> cap 7168");
+        expect(!plan8192.need_optin_attr, "HIP 8192 B static skips opt-in carveout");
+        expect(topk_merge_smem_bytes(plan8192.cap) + 8192u <= 65536u, "HIP 8192 B static fits in 64 KiB");
+    }
+    // CUDA Turing / Ampere still request opt-in carveout and step down cleanly in 256-entry increments
+    {
+        const TopkMergeCapPlan turing = plan_topk_merge_cap(65536, 3008, false);
+        expect(turing.cap == 7680 && turing.need_optin_attr, "CUDA Turing requests opt-in attr for cap 7680");
+
+        const TopkMergeCapPlan ampere = plan_topk_merge_cap(98304, 3008, false);
+        expect(ampere.cap == 8192 && ampere.need_optin_attr, "CUDA Ampere requests opt-in attr for cap 8192");
+
+        expect(topk_merge_step_down_cap(60928, 7680, 256) == 7424, "step_down(60928, 7680, 256) == 7424");
+        expect(topk_merge_step_down_cap(57344, 7680, 256) == 7168, "step_down(57344, 7680, 256) == 7168");
+        expect(topk_merge_step_down_cap(45056, 7680, 256) == 5632, "step_down(45056, 7680, 256) == 5632");
+        expect(topk_merge_step_down_cap(0, 7680, 256) == 1024, "step_down(0, 7680, 256) == 1024");
+    }
+}
+
+void test_long_context_hip_cap_avoids_fallback() {
+    // 155648 positions -> P=10 segments of ~15565, K=2048; construct exact >4096 surviving candidates
+    // (base_n = 2048 + 9 * 384 = 5504) so clamped cap=4096 falls back while HIP cap=7680 stays in LDS.
+    constexpr int n = 155648;
+    constexpr int k = 2048;
+    std::mt19937 rng(2062);
+    std::vector<float> v((size_t) n, -10.0f);
+    std::uniform_real_distribution<float> seg0_dist(1.0f, 2.0f);
+    std::uniform_real_distribution<float> hi_dist(2.1f, 4.0f);
+    std::uniform_real_distribution<float> lo_dist(-1.0f, 0.5f);
+    const int P = 10;
+    const int S = (n + P - 1) / P;
+    for (int j = 0; j < k; ++j) v[(size_t) j] = seg0_dist(rng);
+    for (int p = 1; p < P; ++p) {
+        const int lo = p * S;
+        for (int j = 0; j < 384 && lo + j < n; ++j) v[(size_t) (lo + j)] = hi_dist(rng);
+        for (int j = 384; j < k && lo + j < n; ++j) v[(size_t) (lo + j)] = lo_dist(rng);
+    }
+    float kth = 0.0f;
+    const std::vector<int> want = ref_topk_single(v, k, kth);
+    bool fb_clamped = false;
+    bool fb_hip = false;
+    const std::vector<int> got_clamped = ref_topk_segmented(v, k, 4096, fb_clamped);
+    const std::vector<int> got_hip = ref_topk_segmented(v, k, 7680, fb_hip);
+    expect(fb_clamped, "155K P=10 with 5504 survivors triggers fallback when cap is clamped to 4096");
+    expect(!fb_hip, "155K P=10 with 5504 survivors stays in LDS fast path when cap is 7680");
+    expect(got_clamped == want, "clamped cap=4096 matches exact top-K reference");
+    expect(got_hip == want, "HIP cap=7680 matches exact top-K reference");
 }
 
 void test_segmented_merge_parity() {
@@ -242,6 +305,7 @@ void test_segmented_merge_parity() {
 int main() {
     test_cap_policy();
     test_segmented_merge_parity();
+    test_long_context_hip_cap_avoids_fallback();
     if (g_fails != 0) {
         std::printf("FAIL (%d failures)\n", g_fails);
         return 1;

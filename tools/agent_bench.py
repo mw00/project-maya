@@ -49,6 +49,7 @@ twice its standard error: run each setting at least twice. Standard library only
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import math
 import random
@@ -56,7 +57,6 @@ import statistics as st
 import sys
 import threading
 import time
-import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -317,7 +317,7 @@ def served_model(base: str, key: str | None) -> tuple[str, int | None]:
     try:
         d = (get_json(base + "/v1/models", 10, key).get("data") or [{}])[0]
         return str(d.get("id") or ""), (d.get("meta") or {}).get("n_ctx")
-    except (OSError, ValueError, IndexError):
+    except (OSError, http.client.HTTPException, ValueError, IndexError):
         return "", None
 
 
@@ -339,6 +339,7 @@ def stream_request(base: str, body: dict, timeout: float, key: str | None, t0: f
     req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(), headers=headers)
     rec = {"t_send": time.time() - t0, "t_first": None}
     usage, timings = {}, None
+    complete = False
     with urllib.request.urlopen(req, timeout=timeout) as r:
         for raw in r:
             line = raw.decode("utf-8", errors="replace").strip()
@@ -346,23 +347,37 @@ def stream_request(base: str, body: dict, timeout: float, key: str | None, t0: f
                 continue
             data = line[5:].strip()
             if data == "[DONE]":
+                complete = complete or rec["t_first"] is not None
                 break
             try:
                 c = json.loads(data)
             except ValueError:
                 continue
+            if not isinstance(c, dict):
+                raise ValueError("invalid stream chunk")
             # Maya can report an engine failure after HTTP 200 and still send [DONE].
             error = c.get("error")
             if error is not None:
                 if isinstance(error, dict):
                     error = error.get("message") or error.get("type")
                 raise ValueError(f"stream error: {error or 'unspecified'}")
-            for ch in c.get("choices") or []:
+            choices = c.get("choices") or []
+            if not isinstance(choices, list):
+                raise ValueError("invalid stream choices")
+            for ch in choices:
+                if not isinstance(ch, dict) or not isinstance(ch.get("delta") or {}, dict):
+                    raise ValueError("invalid stream choice")
+                if ch.get("finish_reason"):
+                    complete = True   # some servers close here, others still send usage or an error
                 d = ch.get("delta") or {}
                 if rec["t_first"] is None and (d.get("content") or d.get("reasoning_content")):
                     rec["t_first"] = time.time() - t0
             usage = c.get("usage") or usage
             timings = c.get("timings") or timings
+            if not isinstance(usage, dict) or not isinstance(timings or {}, dict):
+                raise ValueError("invalid stream usage or timings")
+    if not complete:
+        raise ValueError("incomplete stream: expected a finish reason or output followed by [DONE]")
     rec["t_done"] = time.time() - t0
     rec["prompt_tokens"] = usage.get("prompt_tokens")
     rec["output_tokens"] = usage.get("completion_tokens")
@@ -381,9 +396,12 @@ def run(a) -> int:
              checks_per_hour=a.checks_per_hour, burst_clients=a.burst_clients)
     texts = Texts(p, Corpus(Path(a.corpus) if a.corpus else None))
     ban = ban_of(a.ban, model)
-    lock = threading.Lock()
+    changed = threading.Condition()
     reqs = []
     t0 = time.time()
+    end = time.monotonic() + p["duration"]
+    drain = max(0.0, a.drain)
+    deadline = end + drain
     stop = threading.Event()
 
     def post(msgs, max_tokens, kind, c):
@@ -392,14 +410,23 @@ def run(a) -> int:
                 "chat_template_kwargs": {"enable_thinking": False}}
         if ban:
             body["logit_bias"] = ban
-        s = time.time() - t0
+        # Admit checks and turns under the same lock used to stop the run. Keep a record
+        # even if the worker is still reading when the shared drain deadline expires.
+        with changed:
+            if stop.is_set() or time.monotonic() >= end:
+                return
+            s = time.time() - t0
+            index = len(reqs)
+            reqs.append({"kind": kind, "client": c, "t_send": s, "t_done": None, "error": "drain timeout"})
         try:
             rec = stream_request(base, body, a.timeout, a.api_key, t0)
-        except (OSError, urllib.error.HTTPError, ValueError) as e:
-            rec = {"t_send": s, "t_done": time.time() - t0, "error": str(e)[:200]}
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            rec = {"t_send": s, "t_done": time.time() - t0, "error": str(e)[:200] or type(e).__name__}
         rec.update({"kind": kind, "client": c})
-        with lock:
-            reqs.append(rec)
+        with changed:
+            if time.monotonic() <= deadline:
+                reqs[index] = rec   # replace, never mutate a record held by the summary
+                changed.notify()
 
     def client(c):
         restarts, k, start = 0, 0, 0
@@ -436,8 +463,11 @@ def run(a) -> int:
         while not stop.is_set() and maya[0]:
             try:
                 m = get_json(base + "/metrics", 10, a.api_key)
-                tiers.append((time.time() - t0, (m.get("tiers") or {}).get("now")))
-            except (OSError, ValueError):
+                with changed:
+                    if stop.is_set():
+                        return
+                    tiers.append((time.time() - t0, (m.get("tiers") or {}).get("now")))
+            except (OSError, http.client.HTTPException, ValueError):
                 maya[0] = False                       # not a Maya server (or no /metrics): client-side only
             stop.wait(a.poll)
 
@@ -445,20 +475,19 @@ def run(a) -> int:
     threads += [threading.Thread(target=checker, daemon=True), threading.Thread(target=poller, daemon=True)]
     for th in threads:
         th.start()
-    end = t0 + p["duration"]
-    while time.time() < end and any(th.is_alive() for th in threads[:a.clients]):
-        time.sleep(1)
-    stop.set()
     for th in threads[:a.clients]:
-        th.join(timeout=a.drain)                     # the answers in flight come back (they end after the window)
+        th.join(timeout=max(0.0, end - time.monotonic()))
+    with changed:
+        stop.set()
+        deadline = min(end, time.monotonic()) + drain
+        changed.wait_for(lambda: all(r["t_done"] is not None for r in reqs), max(0.0, deadline - time.monotonic()))
+        done = sorted(reqs, key=lambda r: r["t_send"])
     records = []
     try:
         records = get_json(base + "/metrics?requests=all", 30, a.api_key).get("requests") or []
-    except (OSError, ValueError):
+    except (OSError, http.client.HTTPException, ValueError):
         pass
     server = server_summary(records, tiers, t0, a.warmup, a.duration) if (records or tiers) else None
-    with lock:
-        done = sorted(reqs, key=lambda r: r["t_send"])
     summary = summarize(done, a.warmup, a.duration, server)
     out = {"label": a.label, "rep": a.rep, "seed": a.seed, "clients": a.clients, "duration": a.duration,
            "warmup": a.warmup, "started": t0, "model": model, "max_context": max_context, "url": base,
@@ -494,7 +523,7 @@ def main(argv=None) -> int:
     r.add_argument("--warmup", type=float, default=180, help="seconds left out of the summary (default 180)")
     r.add_argument("--poll", type=float, default=10, help="seconds between two reads of a Maya server's /metrics")
     r.add_argument("--timeout", type=float, default=3600)
-    r.add_argument("--drain", type=float, default=120, help="seconds to wait for the answers in flight at the end")
+    r.add_argument("--drain", type=float, default=120, help="total seconds to wait for in-flight turns and checks")
     r.add_argument("--ban", default="auto", help="end tokens banned so every answer writes its max_tokens: auto "
                                                  "(known by the model's name: GLM), none, or token ids")
     r.add_argument("--corpus", help="a folder of text files to cut the prompts from (default: this repository)")

@@ -34,6 +34,7 @@ struct LendGate {
     bool mtp = false;              // the MTP block is loaded
     bool lend_mtp = false;         // HY4_LEND_MTP set and non-zero
     bool dfly = false;             // the DFly2 drafter is loaded
+    bool lend_dfly = false;        // HY4_LEND_DFLY set and non-zero (safe: dfly_draft runs within D_W)
     int tp = 1;                    // tensor-parallel members (>1: tensor parallel)
     bool helper_split = false;     // HY4_SPLIT_HELPER (Lead+Helper / HY4_HS_HOST)
     int parallel = 1;              // --parallel N (>1: multiple conversations)
@@ -49,7 +50,7 @@ struct LendGate {
 inline const char* lend_off_reason(const LendGate& g) {
     if (!g.asked) return "HY4_LEND unset";
     if (g.mtp && !g.lend_mtp) return "the MTP block is loaded; HY4_LEND_MTP=1 lends beside it";
-    if (g.dfly) return "the DFly2 drafter is loaded";
+    if (g.dfly && !g.lend_dfly) return "the DFly2 drafter is loaded";
     if (g.tp > 1) return "tensor parallel";
     if (g.helper_split) return "helper split";
     if (g.parallel > 1) return "--parallel N";

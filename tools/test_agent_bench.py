@@ -3,6 +3,7 @@ the summary's window, rates and bins, the comparison, the end-token choice, and 
 server (with and without a Maya /metrics).
 Run: python -m unittest discover -s tools -p test_agent_bench.py"""
 import contextlib
+import http.client
 import http.server
 import io
 import json
@@ -13,6 +14,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # runnable from the repo root too
 
@@ -146,6 +148,84 @@ class BanTest(unittest.TestCase):
         self.assertEqual(ab.ban_of("auto", "some-other-model"), {})
         self.assertEqual(ab.ban_of("none", "glm-5.3-flash"), {})
         self.assertEqual(ab.ban_of("7, 9", ""), {"7": -100, "9": -100})
+
+
+class StreamTest(unittest.TestCase):
+    token = b'data: {"choices":[{"delta":{"content":"x"},"finish_reason":null}]}\n\n'
+    finish = b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'
+    done = b'data: [DONE]\n\n'
+
+    def read(self, data):
+        with mock.patch.object(ab.urllib.request, "urlopen", return_value=io.BytesIO(data)):
+            return ab.stream_request("http://test.invalid", {}, 1, None, time.time())
+
+    def test_empty_or_cut_short(self):
+        role = b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'
+        for data in (b"", self.done, role + self.done, self.token, self.token + b'data: {"usage":'):
+            with self.subTest(data=data), self.assertRaisesRegex(ValueError, "incomplete stream"):
+                self.read(data)
+
+    def test_finish_or_done_and_optional_usage(self):
+        self.assertIsNone(self.read(self.finish)["t_first"])
+        for end in (self.done, self.finish):
+            self.assertIsNotNone(self.read(self.token + end)["t_first"])
+        usage = b'data: {"choices":[],"usage":{"completion_tokens":1}}\n\n'
+        self.assertEqual(self.read(self.token + self.finish + usage + self.done)["output_tokens"], 1)
+
+    def test_bad_chunk_fails_without_losing_the_worker(self):
+        for chunk in (None, [], {"choices": 1}, {"choices": [None]}, {"usage": 1}):
+            bad = b"data: " + json.dumps(chunk).encode() + b"\n\n"
+            with self.subTest(chunk=chunk), self.assertRaisesRegex(ValueError, "invalid stream"):
+                self.read(self.token + bad + self.done)
+
+
+class DrainTest(unittest.TestCase):
+    def burst(self, send, drain):
+        # One conversation and one check start together. No server or corpus on disk.
+        p = ab.plan(clients=1, duration=0.3)
+        p["checks"] = [{"at": 0, "fresh": 100}]
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(ab, "plan", return_value=p), mock.patch.object(ab, "Corpus", return_value=CORPUS), \
+                mock.patch.object(ab, "stream_request", side_effect=send), mock.patch.object(ab, "get_json", return_value={}):
+            out = Path(d) / "run.json"
+            rc = ab.main(["run", "--label", "test", "--clients", "1", "--duration", "0.3", "--warmup", "0",
+                          "--drain", str(drain), "--out", str(out)])
+            return rc, json.loads(out.read_text(encoding="utf-8"))
+
+    def test_expired_drain_keeps_both_in_flight(self):
+        release = threading.Event()
+
+        def stall(*args):
+            release.wait(5)
+            raise OSError("late reply")
+
+        try:
+            rc, r = self.burst(stall, 0)
+        finally:
+            release.set()
+        self.assertEqual(rc, 1)
+        self.assertEqual(sorted(x["kind"] for x in r["requests"]), ["check", "turn"])
+        self.assertTrue(all(x["t_done"] is None and "drain" in x["error"] for x in r["requests"]))
+        self.assertEqual((r["summary"]["requests"], r["summary"]["errors"]), (0, 2))
+        self.assertGreater(r["summary"]["in_flight"], 0)
+
+    def test_check_finishing_during_drain_and_interrupted_read(self):
+        stopped = threading.Event()
+
+        def send(base, body, *args):
+            if body["max_tokens"] == 16:
+                stopped.wait(5)
+                return req("check", 0.01, 0.1, 0.4, 1000, 0, 16)
+            raise http.client.IncompleteRead(b"")
+
+        with mock.patch.object(ab, "threading", wraps=threading) as threads:
+            threads.Event.return_value = stopped
+            rc, r = self.burst(send, 2)
+        self.assertEqual(rc, 1)
+        self.assertEqual((r["summary"]["requests"], r["summary"]["errors"]), (0, 1))
+        by_kind = {x["kind"]: x for x in r["requests"]}
+        self.assertIn("IncompleteRead", by_kind["turn"]["error"])
+        self.assertEqual(by_kind["check"]["output_tokens"], 16)
 
 
 class FakeServer(http.server.ThreadingHTTPServer):

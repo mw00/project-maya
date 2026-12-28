@@ -48,13 +48,13 @@ struct q4_item {
 // - device_has(): the kernel needs no optional device aspect, fp64 in particular. icpx then rejects any double in
 //   the kernel, a literal such as 0.5 included, at compile time (-Wsycl-aspect-mismatch, an error with -Werror),
 //   instead of an Arc A770 (no FP64) rejecting the kernel at run time.
-#if defined(Q4_SYCL_XMX_XE1)
-#    define Q4S_KERNEL(NT) \
-        [[sycl::reqd_sub_group_size(8), sycl::reqd_work_group_size(1, 1, NT), sycl::device_has(sycl::aspect::fp16)]]
-#else
-#    define Q4S_KERNEL(NT) \
-        [[sycl::reqd_sub_group_size(Q4_SYCL_SG), sycl::reqd_work_group_size(1, 1, NT), sycl::device_has(sycl::aspect::fp16)]]
-#endif
+#define Q4S_KERNEL(NT) \
+    [[sycl::reqd_sub_group_size(Q4_SYCL_SG), sycl::reqd_work_group_size(1, 1, NT), sycl::device_has(sycl::aspect::fp16)]]
+
+// Intel Xe1 / Alchemist (acm_g10/g11/g12) XMX joint_matrix<8, 8, 16> kernels require sub-group size 8.
+// Keep Q4S_KERNEL(NT) and q4s_probe strictly at Q4_SYCL_SG (16) so Xe1 TUs never poison shared kernels (#1647).
+#define Q4S_KERNEL_XE1(NT) \
+    [[sycl::reqd_sub_group_size(8), sycl::reqd_work_group_size(1, 1, NT), sycl::device_has(sycl::aspect::fp16)]]
 
 // Force-inline attribute for SYCL device helpers that invoke joint_matrix / cooperative-matrix builtins:
 // older Intel ocloc / IGC releases (e.g. 24.52) only lower SPV_KHR_cooperative_matrix calls inside the
