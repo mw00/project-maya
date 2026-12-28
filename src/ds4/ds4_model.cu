@@ -2250,15 +2250,16 @@ struct Model::Impl {
     // DS4_DSPARK_QTEMP=f / MAYA_DS4_DSPARK_QTEMP=f / MAYA_DS4_DRAFT_TSCALE=f (alias): sampled drafts at
     // f x the request's temperature; greedy (T=0) unchanged; default 1.0.
     float q_temp_scale = [] {
-        const char* e = std::getenv("MAYA_DS4_DRAFT_TSCALE");
-        if (e == nullptr) e = std::getenv("DS4_DRAFT_TSCALE");
-        if (e == nullptr) e = std::getenv("MAYA_DS4_DSPARK_QTEMP");
-        if (e == nullptr) e = std::getenv("DS4_DSPARK_QTEMP");
+        const char* name = "MAYA_DS4_DRAFT_TSCALE";   // (the message names the variable the value came from)
+        const char* e = std::getenv(name);
+        if (e == nullptr) { name = "DS4_DRAFT_TSCALE"; e = std::getenv(name); }
+        if (e == nullptr) { name = "MAYA_DS4_DSPARK_QTEMP"; e = std::getenv(name); }
+        if (e == nullptr) { name = "DS4_DSPARK_QTEMP"; e = std::getenv(name); }
         if (e == nullptr || *e == '\0') return 1.0f;
         char* end = nullptr;
         const float f = std::strtof(e, &end);   // (bare atof took "abc" as 0 and "" as 0 - a typo silently disabled
         if (end == e || *end != '\0' || !std::isfinite(f) || f <= 0.0f) {   // the scale, and an inf scaled every temperature)
-            std::fprintf(stderr, "DS4_DSPARK_QTEMP: a positive finite number is needed, not \"%s\" (scale 1.0)\n", e);
+            std::fprintf(stderr, "%s: a positive finite number is needed, not \"%s\" (scale 1.0)\n", name, e);
             return 1.0f;
         }
         return f;
