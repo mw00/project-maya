@@ -391,6 +391,15 @@ void gather_f16(const float* x, size_t ldx, const int* idx, int n, int k, uint16
 /// ... h[j * ldh + c] = F16 of silu(min(g, limit)) clamp(u, -limit, limit) (limit 0: none), g = gu[j][c] and u =
 /// gu[j][ff + c] (F16, the gate | up GEMM's rows) - ds4_iq's swiglu on those values
 void swiglu_gu16(const uint16_t* gu, int n, int ff, float limit, uint16_t* h, size_t ldh, cudaStream_t s);
+struct FatBatchMeta {
+    int r0[8];
+    int n[8];
+};
+void gather_f16_batch(const float* x, const uint16_t* xh, size_t ldx, const int* idx, FatBatchMeta meta, int count,
+                      int n_pad, int k, uint16_t* dst, cudaStream_t s);
+void swiglu_gu16_batch(const uint16_t* gu, FatBatchMeta meta, int count, int n_pad, int ff, float limit, uint16_t* hd,
+                       cudaStream_t s);
+void scatter_f32_batch(const float* src, FatBatchMeta meta, int count, int n_pad, int lat, float* sy, cudaStream_t s);
 /// Fused 1-block-per-token prompt transition (T >= 32, hc == 4, E % 4 == 0, E <= 4096): updates x in place via
 /// post-normed (y + y_add) and immediately computes the next sublayer's hc_pre (post_next and RMS-normed cur) while x
 /// is still in registers (zero second DRAM read of x, zero partial buffer). post_next may alias post_prev.
@@ -637,8 +646,9 @@ bool rdna_gemm_f16_tn_out16_gate(const uint16_t* W, int ldW, int N, int K,
 bool rdna_gemm_f16_tn_values(const uint16_t* VT, int ldVT, int N, int K, const uint16_t* P, int ldP, int T,
                              void* Y, int ldY, bool out_f16, int H, int k0, int nkr, const int* pos, int window,
                              cudaStream_t s, int out_T_tot = 0, int out_t0 = 0);
+// (T_tot > 0: tokens t0 .. t0 + T - 1 of a head-major dst of T_tot tokens a head)
 void pack_heads_f16(const void* x, bool in_f16, size_t ldt, size_t ldh, int T, int H, int K, uint16_t* dst, int ldd,
-                    cudaStream_t s);
+                    cudaStream_t s, int T_tot = 0, int t0 = 0);
 void sigmoid_mul_f16_to_f16(const uint16_t* x16, int ldx, const void* g, int ldg, bool g_f16, uint16_t* out16,
                             int T, int K, int ldo, cudaStream_t s);
 void rope_copy_f16_in16(const uint16_t* q16, size_t ldt, int T, int nh, size_t ld, int off, int n_rot, const int* pos,
@@ -686,7 +696,8 @@ inline bool rdna_gemm_f16_tn_values(const uint16_t*, int, int, int, const uint16
                                     int, int, const int*, int, cudaStream_t, int = 0, int = 0) {
     return false;
 }
-inline void pack_heads_f16(const void*, bool, size_t, size_t, int, int, int, uint16_t*, int, cudaStream_t) {}
+inline void pack_heads_f16(const void*, bool, size_t, size_t, int, int, int, uint16_t*, int, cudaStream_t, int = 0,
+                           int = 0) {}
 inline void sigmoid_mul_f16_to_f16(const uint16_t*, int, const void*, int, bool, uint16_t*, int, int, int,
                                    cudaStream_t) {}
 inline void rope_copy_f16_in16(const uint16_t*, size_t, int, int, size_t, int, int, const int*, float, uint16_t*,

@@ -409,6 +409,15 @@ class draft_policy {
     double mtp_ms_ema_  = 0.0;
     double mtp_n_       = 0.0;
 
+    // Bounded MTP lockout cooldown with periodic re-probe bursts so a brief hard-entropy
+    // segment recovers quickly while genuinely unprofitable hardware backs off cleanly.
+    bool   mtp_locked_      = false;
+    double mtp_lock_until_  = 0.0;
+    int    mtp_lock_streak_ = 0;
+    int    mtp_probe_left_  = 0;
+    double mtp_probe_tok_   = 0.0;
+    double mtp_probe_ms_    = 0.0;
+
     // Conditional per-position acceptance P(pos i holds | pos 0..i-1 held).
     double pos_kept_[kOddsPos]  = {};
     double pos_tried_[kOddsPos] = {};
@@ -739,6 +748,75 @@ struct bd_rows_ms {
         step_ms        = a + b * (double) rows;
         row_ms         = b;
         return b > 0.0 && step_ms > 0.0;
+    }
+    // MAYA_NC_BATCH_FIT_CONVS=1: the same by the step's conversations. One line through every row count mixes steps
+    // of different conversation counts: with one or two conversations a step has one or two rows and no weight read
+    // in common with a third, so the line from them to the 8 rows of four conversations is far steeper than what a
+    // draft row adds to a step of four (measured: 1.1 to 2.4 ms a row from the line, 0.65 ms from 4 to 8 rows), and
+    // drafts that pay are cut. Here a moving mean is kept per (conversations, rows) and the cost of a row is the
+    // slope within the conversation counts, pooled over them (each count with its own level); the step's time is
+    // the level of its own count. False while no count was seen with two row counts or the slope does not rise.
+    static constexpr int kMaxConvs = 16;
+    double gms[kMaxConvs + 1][kMax + 1] = {};
+    bool   gknown[kMaxConvs + 1][kMax + 1] = {};
+    void   observe(int convs, int rows, double t) {
+        observe(rows, t);
+        if (convs < 1 || convs > kMaxConvs || rows < convs || rows > kMax || !(t > 0.0) || !std::isfinite(t)) {
+            return;
+        }
+        // a round held up by something else (a request that starts or ends) says little about its rows: capped
+        double & m          = gms[convs][rows];
+        m                   = gknown[convs][rows] ? 0.8 * m + 0.2 * std::min(t, 1.5 * m) : t;
+        gknown[convs][rows] = true;
+    }
+    // Rounds whose drafts were all cut measure one row count only, so a cost of a row that came out too high would
+    // stay: after kProbeEvery of them in a row the next round's drafts ride whatever the cost, and are measured.
+    static constexpr int kProbeEvery = 32;
+    int  cut_run = 0;
+    bool probe_due() const { return cut_run >= kProbeEvery; }
+    void fitted(int offered, int taken) {
+        if (offered > 0) {
+            cut_run = taken > 0 ? 0 : cut_run + 1;
+        }
+    }
+    bool line_convs(int convs, int rows, double & step_ms, double & row_ms) const {
+        double sxx = 0.0, sxy = 0.0, own_x = 0.0, own_y = 0.0;
+        bool   own = false;
+        for (int g = 1; g <= kMaxConvs; ++g) {
+            double n = 0.0, sx = 0.0, sy = 0.0;
+            for (int r = g; r <= kMax; ++r) {
+                if (gknown[g][r]) {
+                    n += 1.0;
+                    sx += r;
+                    sy += gms[g][r];
+                }
+            }
+            if (n < 1.0) {
+                continue;
+            }
+            const double mx = sx / n, my = sy / n;
+            for (int r = g; r <= kMax; ++r) {
+                if (gknown[g][r]) {
+                    sxx += ((double) r - mx) * ((double) r - mx);
+                    sxy += ((double) r - mx) * (gms[g][r] - my);
+                }
+            }
+            if (g == convs) {
+                own   = true;
+                own_x = mx;
+                own_y = my;
+            }
+        }
+        if (!(sxx > 0.0)) {
+            return false;
+        }
+        const double b = sxy / sxx;
+        if (!(b > 0.0) || !own) {
+            return false;
+        }
+        step_ms = own_y + b * ((double) rows - own_x);
+        row_ms  = b;
+        return step_ms > 0.0;
     }
 };
 

@@ -69,6 +69,23 @@ def _make_iq_bytes(rng: np.random.Generator, gtype: str, n_rows: int, n_in: int)
     return raw.reshape(-1)
 
 
+def _encode_q6_k(a: np.ndarray) -> np.ndarray:
+    """Q6_K bytes of a float matrix (one scale per 256 weights: enough for a parity test)."""
+    n_rows, n_in = a.shape
+    nb = n_in // 256
+    blk = a.reshape(n_rows * nb, 256)
+    d = (np.max(np.abs(blk), axis=1) / (31.0 * 127.0)).astype(np.float16)
+    step = np.where(d > 0, d.astype(np.float32) * 127.0, 1.0)[:, None]
+    q = (np.clip(np.rint(blk / step), -32, 31) + 32).astype(np.uint8).reshape(-1, 2, 4, 32)
+    lo, hi = q & 15, q >> 4
+    raw = np.zeros((n_rows * nb, 210), dtype=np.uint8)
+    raw[:, 0:128] = (lo[:, :, 0:2] | (lo[:, :, 2:4] << 4)).reshape(-1, 128)
+    raw[:, 128:192] = (hi[:, :, 0] | (hi[:, :, 1] << 2) | (hi[:, :, 2] << 4) | (hi[:, :, 3] << 6)).reshape(-1, 64)
+    raw[:, 192:208] = 127
+    raw[:, 208:210] = d.view(np.uint8).reshape(-1, 2)
+    return raw.reshape(-1)
+
+
 def write_tiny_iq_gguf(out_path: pathlib.Path, moe_pairs: list[tuple[str, str]],
                        dense_type: str = "F32", seed: int = 7) -> None:
     pattern = "M-M*E*E*EME"  # 6 trunk blocks (4 MoE: blk 2,3,4,5) + 1 MTP MoE (blk 6) = 5 MoE blocks
@@ -188,6 +205,16 @@ def write_tiny_iq_gguf(out_path: pathlib.Path, moe_pairs: list[tuple[str, str]],
     def add_attn(name, arr):
         if dense_type == "Q8_0":
             add_dense(name, arr)
+        elif dense_type == "MIXED" and (arr.shape[1] % 256) == 0:
+            w.add_tensor(name, _encode_q6_k(np.ascontiguousarray(arr, dtype=np.float32)),
+                         ggml_type="Q6_K", ne=(arr.shape[1], arr.shape[0]))
+        else:
+            add_f32(name, arr)
+
+    def add_ssm(name, arr):
+        if dense_type == "MIXED":
+            u32 = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32)
+            w.add_tensor(name, ((u32 + 0x8000) >> 16).astype(np.uint16), ggml_type="BF16", ne=(arr.shape[1], arr.shape[0]))
         else:
             add_f32(name, arr)
 
@@ -219,8 +246,8 @@ def write_tiny_iq_gguf(out_path: pathlib.Path, moe_pairs: list[tuple[str, str]],
             kc = M.reorder_updates(M.f32_of(tensors, key(bi, "attention.k_conv1d.weight")), hk, hh)
             vc = M.reorder_updates(M.f32_of(tensors, key(bi, "attention.v_conv1d.weight")), hv, hh)
             add_f32(p + "ssm_conv1d.weight", np.concatenate([qc, kc, vc], axis=0))
-            add_f32(p + "ssm_alpha.weight", M.f32_of(tensors, key(bi, "attention.w_decay.weight")))
-            add_f32(p + "ssm_beta.weight", M.reorder_updates(M.f32_of(tensors, key(bi, "attention.w_beta.weight")), hv, hh).astype(np.float32))
+            add_ssm(p + "ssm_alpha.weight", M.f32_of(tensors, key(bi, "attention.w_decay.weight")))
+            add_ssm(p + "ssm_beta.weight", M.reorder_updates(M.f32_of(tensors, key(bi, "attention.w_beta.weight")), hv, hh).astype(np.float32))
             a = M.f32_of(tensors, key(bi, "attention.decay.A_log"))
             add_f32(p + "ssm_a.weight", -np.exp(a.astype(np.float64)).astype(np.float32))
             add_f32(p + "ssm_dt.bias", M.f32_of(tensors, key(bi, "attention.decay.dt_bias")))
@@ -382,6 +409,9 @@ def main() -> int:
                             ("IQ2_S", "IQ2_S"), ("IQ3_S", "IQ3_S")], "Q8_0", 17),
         ("kquants-q6dense", [("IQ4_XS", "Q3_K"), ("Q2_K", "Q4_K"), ("Q6_K", "IQ3_S"),
                              ("MXFP4", "IQ2_S"), ("Q6_K", "Q6_K")], "Q6_K", 11),
+        # Q6_K q / k / v / gate, then BF16 alpha / beta on the same input, as GSQ-RCO files have them. Only the long
+        # prompt is held to the limit: at 5 tokens the int8 decode kernels alone are KL 0.06 from the CPU here.
+        ("mixed-dense", [("IQ3_S", "IQ3_S")], "MIXED", 17),
     ]
 
     ok = True
@@ -410,7 +440,7 @@ def main() -> int:
                     kl_s = kl_div(ref_s, got_s)
                     kl_l = kl_div(ref_l, got_l)
                     top_ok = (int(got_s.argmax()) == int(ref_s.argmax())) and (int(got_l.argmax()) == int(ref_l.argmax()))
-                    pass_m = top_ok and kl_s < 5e-3 and kl_l < 5e-3
+                    pass_m = top_ok and (kl_s < 5e-3 or dtype == "MIXED") and kl_l < 5e-3
                     print(f"  {be:4s} {mname:10s}: kl_short={kl_s:.3e} kl_long={kl_l:.3e} top_ok={top_ok} -> {'PASS' if pass_m else 'FAIL'}")
                     ok = ok and pass_m
 

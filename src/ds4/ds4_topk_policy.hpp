@@ -33,4 +33,38 @@ inline int topk_merge_cap_for(size_t block_slm_bytes, size_t dyn_cap_bytes = 0) 
 
 inline size_t topk_merge_smem_bytes(int cap) { return (size_t) cap * 8u; }
 
+struct TopkMergeCapPlan {
+    int cap;                // chosen dynamic shared memory candidate capacity
+    size_t max_dyn_bytes;   // dynamic shared memory headroom (block_slm_bytes - static_shared)
+    bool need_optin_attr;   // whether cudaFuncSetAttribute(..., MaxDynamicSharedMemorySize, ...) is needed
+};
+
+// Plan topk_merge_kernel's dynamic shared memory capacity using the hardware per-block limit and the kernel's
+// actual static shared memory usage (attr.sharedSizeBytes). On AMD HIP, LDS is a unified pool without CUDA's
+// L1/SMEM opt-in carveout, so skip cudaFuncSetAttribute whenever the chosen dynamic LDS fits inside max_dyn.
+inline TopkMergeCapPlan plan_topk_merge_cap(size_t block_slm_bytes, size_t static_shared_bytes, bool is_hip_amd,
+                                            size_t dyn_cap_bytes = 0) {
+    const size_t reserve = static_shared_bytes > 0 ? static_shared_bytes : (size_t) kTopkMergeStaticReserveBytes;
+    const size_t max_dyn = block_slm_bytes > reserve ? block_slm_bytes - reserve : (size_t) 0;
+    size_t effective_dyn = dyn_cap_bytes;
+    if (max_dyn > 0 && (effective_dyn == 0 || max_dyn < effective_dyn)) effective_dyn = max_dyn;
+    const int cap = topk_merge_cap_for(block_slm_bytes, effective_dyn);
+    const bool need_attr = !(is_hip_amd && max_dyn > 0 && topk_merge_smem_bytes(cap) <= max_dyn);
+    return TopkMergeCapPlan{cap, max_dyn, need_attr};
+}
+
+// Compute an aligned fallback capacity from max_dyn_bytes when cudaFuncSetAttribute fails on CUDA, avoiding a
+// jump straight down to 4096 when the device can still hold a larger dynamic shared memory window.
+inline int topk_merge_step_down_cap(size_t max_dyn_bytes, int current_cap, int align = 256) {
+    const size_t mask = align > 1 ? (size_t) (align - 1) : (size_t) 0;
+    int stepped = (int) ((max_dyn_bytes / 8u) & ~mask);
+    if (stepped > kTopkMergeCapMax) stepped = kTopkMergeCapMax;
+    if (current_cap > 0 && stepped > current_cap) stepped = current_cap;
+    if (stepped < 1024) {
+        const int max_by_dyn = (int) ((max_dyn_bytes / 8u) & ~(size_t) 31u);
+        stepped = max_by_dyn < 1024 ? max_by_dyn : 1024;
+    }
+    return stepped > 0 ? stepped : 1024;
+}
+
 }  // namespace maya::ds4
