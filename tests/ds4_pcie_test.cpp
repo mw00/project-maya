@@ -1,9 +1,17 @@
 #include "../src/ds4/ds4_pcie.hpp"
 
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <initializer_list>
 #include <string>
+#include <system_error>
 #include <vector>
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace pcie = maya::ds4::pcie;
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
@@ -122,8 +130,73 @@ int main() {
     CHECK(!pcie::direct_allowed(true, true, false, true));
     CHECK(!pcie::direct_allowed(true, true, true, true));
 
+    // TokAB single-token whole-step verdict persistence: preserve global "| lane" when zero-copy verify-window
+    // streaming stays active (or during a temporary DS4_STREAM_WIN=0 run on a one-GPU zero-copy setup).
+    for (bool ln_win : {false, true})
+        for (bool ln_zc : {false, true})
+            for (bool dev_has_win : {false, true}) {
+                CHECK(pcie::tok_ab_keeps_lane(ln_win, ln_zc, dev_has_win) == (ln_win && ln_zc && dev_has_win));
+                for (bool ln_one : {false, true})
+                    for (int win_env : {-1, 0, 1}) {
+                        const bool expected = (ln_win || (ln_one && win_env == 0)) && ln_zc && dev_has_win;
+                        CHECK(pcie::tok_ab_keeps_lane(ln_win, ln_zc, dev_has_win, ln_one, win_env) == expected);
+                    }
+            }
+    CHECK(pcie::tok_ab_persisted_off("", "off"));
+    CHECK(!pcie::tok_ab_persisted_off("", "on"));
+    CHECK(!pcie::tok_ab_persisted_off("", ""));
+    CHECK(!pcie::tok_ab_persisted_off("7", "off"));
+    for (bool keep_lane : {false, true})
+        for (bool ln_one : {false, true})
+            for (int win_env : {-1, 0, 1})
+                for (int zc_env : {-1, 0, 1}) {
+                    const bool expected = !keep_lane && !ln_one && win_env < 0 && zc_env < 0;
+                    CHECK(pcie::tok_ab_reclaim_lane(keep_lane, ln_one, win_env, zc_env) == expected);
+                }
+    {
+        namespace fs = std::filesystem;
+        struct TempCal {
+            fs::path path;
+            ~TempCal() {
+                std::error_code ec;
+                fs::remove(path, ec);
+                fs::remove(fs::path(path.string() + ".tmp"), ec);
+            }
+        };
+        const long long pid =
+#if defined(_WIN32)
+            static_cast<long long>(_getpid());
+#else
+            static_cast<long long>(getpid());
+#endif
+        const auto ticks = static_cast<long long>(std::chrono::steady_clock::now().time_since_epoch().count());
+        TempCal tmp{fs::temp_directory_path() /
+                    ("maya_ds4_pcie_tok_ab_test_" + std::to_string(pid) + "_" + std::to_string(ticks) + ".txt")};
+        const auto replace_file = [](const std::string& a, const std::string& b) {
+            std::error_code ec;
+            fs::remove(fs::path(b), ec);
+            ec.clear();
+            fs::rename(fs::path(a), fs::path(b), ec);
+            return !ec;
+        };
+        const std::string f = tmp.path.string();
+        const std::string lane_key = "scope | lane", tok_key = "scope | tok_ab";
+        pcie::cal_put(f, lane_key, "on", replace_file);
+        pcie::cal_put(f, tok_key, "off", replace_file);
+        CHECK(pcie::cal_get(f, lane_key) == "on");
+        CHECK(pcie::cal_get(f, tok_key) == "off");
+        pcie::cal_put(f, tok_key, "", replace_file);
+        CHECK(pcie::cal_get(f, lane_key) == "on");
+        CHECK(pcie::cal_get(f, tok_key).empty());
+        pcie::cal_put(f, tok_key, "off", replace_file);
+        pcie::cal_put(f, lane_key, "off", replace_file);
+        pcie::cal_put(f, tok_key, "", replace_file);
+        CHECK(pcie::baseline_lane_off("", pcie::cal_get(f, lane_key)));
+        CHECK(!pcie::tok_ab_persisted_off("", pcie::cal_get(f, tok_key)));
+    }
+
     std::puts("DS4 PCIe gates: persisted lane off, no/zero/partial pinning, force and hold cases passed; the warm-only "
               "decision where no pick can be cold (#551) passed; decode's checks keep streaming on a tie on one GPU "
               "(#697), a layer split turns a tie off (#956); the one-GPU path's warm rule (#920) passed; direct-mode "
-              "landing and zero-copy guards (#1752) passed");
+              "landing and zero-copy guards (#1752) passed; TokAB verify-window persistence and reclaim guards passed");
 }
