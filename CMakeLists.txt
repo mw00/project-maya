@@ -424,7 +424,7 @@ if(MAYA_ENABLE_SYCL)
   set_target_properties(hy4_sycl_cpu PROPERTIES CXX_STANDARD 20)
   # (the CPU lane kernels' build: a hash of their sources, as the NVIDIA / AMD build names it - maya-hy4 remembers per
   #  PC whether its 4-bit expert copies pay by this too, and its route key reads "unknown" without it)
-  file(GLOB _hy4_sycl_lane src/hy4/hy4_lane.cpp src/hy4/hy4_lane.hpp src/ds4/ds4_iq_cpu.* src/ds4/ds4_iq512_kern.inc
+  file(GLOB _hy4_sycl_lane src/hy4/hy4_lane.cpp src/hy4/hy4_lane.hpp src/hy4/hy4_lane_wave.hpp src/ds4/ds4_iq_cpu.* src/ds4/ds4_iq512_kern.inc
        src/kernels/cpu/iq*.cpp src/kernels/cpu/iq*.inc include/maya/kernels/cpu/iq*.hpp)
   list(SORT _hy4_sycl_lane)
   set(_hy4_sycl_lane_sum "")
@@ -935,6 +935,8 @@ if(MAYA_BUILD_TESTS)
     target_link_libraries(hy4_tp_affinity_test PRIVATE Threads::Threads)
   endif()
   add_test(NAME hy4_tp_affinity_test COMMAND hy4_tp_affinity_test)
+  add_executable(hy4_lane_wave_test tests/hy4_lane_wave_test.cpp)
+  add_test(NAME hy4_lane_wave_test COMMAND hy4_lane_wave_test)
   # maya-hy4's HY4_LANE_SMALL_FAST: small-batch CPU lane row chunking and NUMA node/worker planning (src/hy4/hy4_lane_plan.hpp;
   # no GPU)
   add_executable(hy4_lane_plan_test tests/hy4_lane_plan_test.cpp)
@@ -2014,7 +2016,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       target_compile_definitions(maya-hy4 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS DS4_IQ_RDNA4_PF_AUTO)
       # the CPU lane kernels' build: a hash of their sources (maya-hy4 remembers per PC whether its 4-bit expert
       # copies pay, by this too - changed kernels are measured again); a change to one of them configures again
-      file(GLOB _hy4_lane_src src/hy4/hy4_lane.cpp src/hy4/hy4_lane.hpp src/ds4/ds4_iq_cpu.* src/ds4/ds4_iq512_kern.inc
+      file(GLOB _hy4_lane_src src/hy4/hy4_lane.cpp src/hy4/hy4_lane.hpp src/hy4/hy4_lane_wave.hpp src/ds4/ds4_iq_cpu.* src/ds4/ds4_iq512_kern.inc
            src/kernels/cpu/iq*.cpp src/kernels/cpu/iq*.inc include/maya/kernels/cpu/iq*.hpp)
       list(SORT _hy4_lane_src)
       set(_hy4_lane_sum "")
