@@ -37,6 +37,7 @@ public:
     uint64_t new_owner() { return next_owner_.fetch_add(1, std::memory_order_relaxed); }
     size_t capacity() const { return cap_; }
     size_t size() const;
+    uint64_t rebuilds() const;   // (table rebuilds since clear)
     void clear();
     long long hits() const { return hits_.load(std::memory_order_relaxed); }
     long long offered() const { return offered_.load(std::memory_order_relaxed); }
@@ -66,6 +67,7 @@ private:
     std::vector<Slot> table_;
     size_t mask_ = 0;
     size_t used_ = 0;
+    uint64_t rebuilds_ = 0;   // (diagnostics: table rebuilds - the regression bounds this)
     bool rebuilding_ = false;
     std::atomic<long long> hits_{0}, offered_{0};
     std::atomic<uint64_t> next_owner_{1};

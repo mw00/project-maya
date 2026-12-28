@@ -27,6 +27,11 @@ GlobalLookupRing::GlobalLookupRing(size_t capacity_tokens, int min_match, int ma
     mask_ = slots - 1;
 }
 
+uint64_t GlobalLookupRing::rebuilds() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return rebuilds_;
+}
+
 size_t GlobalLookupRing::size() const {
     std::lock_guard<std::mutex> lk(mu_);
     return (size_t) std::min<uint64_t>(next_pos_, cap_);
@@ -50,7 +55,11 @@ uint64_t GlobalLookupRing::key_at(uint64_t end) const {
 }
 
 GlobalLookupRing::Slot* GlobalLookupRing::find_slot(uint64_t key, bool insert) {
-    if (insert && !rebuilding_ && used_ * 2 >= table_.size()) rebuild_table();
+    // 75% load, not 50%: after a wrap the steady-state load is the ring's distinct-key count over
+    // a 2x table (at most cap over cap*2 = 50%), so a 50% trigger refires every few inserts - a
+    // full table rebuild on nearly every appended token (measured ~550 us/token). Rebuilding is
+    // for clearing wrapped-out stale keys; 75% leaves that its whole second half of headroom.
+    if (insert && !rebuilding_ && used_ * 4 >= table_.size() * 3) rebuild_table();
     for (size_t i = key & mask_, probes = 0; probes <= mask_; i = (i + 1) & mask_, ++probes) {
         Slot& s = table_[i];
         if (s.key == key) return &s;
@@ -66,6 +75,7 @@ GlobalLookupRing::Slot* GlobalLookupRing::find_slot(uint64_t key, bool insert) {
 
 void GlobalLookupRing::rebuild_table() {
     rebuilding_ = true;
+    ++rebuilds_;
     std::fill(table_.begin(), table_.end(), Slot{});
     used_ = 0;
     const uint64_t start = lo() + 3;   // (a key ends at p and reads p-3..p; skip wrapped-in stale slots)

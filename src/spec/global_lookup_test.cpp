@@ -120,7 +120,7 @@ int main() {
         int32_t suf[5] = {3, 4, 5, 6, 7};   // position 7 ends 4-gram 4,5,6,7 -> continuation 8,9,...
         // positions 0..2 wrapped out (lo=368); this suffix has no valid occurrence in the last 32 -> no proposal
         CHECK(r.propose(suf, 5, 4, 2, out, &ml) == 0);
-        int32_t tail[] = {seq[398], seq[399]};   // last 2 tokens: too short for key; use last 4
+        // (the last 2 tokens alone are too short for a key; the case below uses the last 4)
         int32_t suf2[4] = {seq[396], seq[397], seq[398], seq[399]};
         CHECK(r.propose(suf2, 4, 4, 2, out, &ml) == 0);   // ends at ring tail: no continuation after it
     }
@@ -132,6 +132,23 @@ int main() {
         int32_t suf[] = {1, 2, 3};
         CHECK(r.propose(suf, 3, 4, 2, out, nullptr) == 0);
     }
+    // 8) a wrapped ring must not rebuild its table on nearly every append: at capacity the ring
+    // sits at ~50% table load (its distinct keys over a 2x table), so a 50% trigger refires every
+    // few appends (~550 us/token, a full rebuild per ~3 tokens); 75% rebuilds only as stale keys
+    // accumulate. (the regression: thousands of rebuilds here before the fix)
+    {
+        GlobalLookupRing r(4096, 4, 8);
+        std::vector<int32_t> seq(20000);
+        for (size_t i = 0; i < seq.size(); ++i) seq[i] = (int32_t) (i * 2654435761u);   // distinct-ish
+        for (size_t i = 0; i < seq.size(); i += 64) r.append(&seq[i], std::min<size_t>(64, seq.size() - i), 1);
+        CHECK(r.size() == 4096);
+        CHECK(r.rebuilds() < 50);
+        r.clear();
+        CHECK(r.size() == 0);
+        CHECK(r.rebuilds() == 0);
+    }
+
     if (failures == 0) std::printf("global_lookup_test: ALL OK\n");
-    return failures == 0 ? 0 : 1;
+return failures == 0 ? 0 : 1;
 }
+
