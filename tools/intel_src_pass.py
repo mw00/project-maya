@@ -325,12 +325,12 @@ LINE_PATCH = {
     "src/ds4/ds4_kernels.cu": (   # (the waits for the host's answers: by the launching thread on Intel -
                                   #  include/maya/sycl_compat/ds4/maya_ds4_sycl.h, host_wait; wait_seq_pf's read ahead
                                   #  of the next layer's weights, DS4_ATTN_PF, has nothing to run beside there)
-        (7266, "pdl_launch(wait_seq_kernel, 1, 32, 0, s, seq_ptr, seq);",
+        (7271, "pdl_launch(wait_seq_kernel, 1, 32, 0, s, seq_ptr, seq);",
          "::maya::sycl_compat::ds4::host_wait(s, seq_ptr, seq);"),
-        (7271, "pdl_launch(wait_seq_add_kernel, 1, 256, 0, s, seq_ptr, seq, cpu_part, cpu_flag, sh_out, out, dim);",
+        (7276, "pdl_launch(wait_seq_add_kernel, 1, 256, 0, s, seq_ptr, seq, cpu_part, cpu_flag, sh_out, out, dim);",
          "::maya::sycl_compat::ds4::host_wait(s, seq_ptr, seq); "
          "pdl_launch(wait_seq_add_kernel, 1, 256, 0, s, (const unsigned*) nullptr, 0u, cpu_part, cpu_flag, sh_out, out, dim);"),
-        (7276, "pdl_launch(wait_seq_pf_kernel, 1 + std::max(1, blocks), 256, 0, s, seq_ptr, seq, pf, stop, tok);",
+        (7281, "pdl_launch(wait_seq_pf_kernel, 1 + std::max(1, blocks), 256, 0, s, seq_ptr, seq, pf, stop, tok);",
          "(void) pf, (void) stop, (void) tok, (void) blocks; ::maya::sycl_compat::ds4::host_wait(s, seq_ptr, seq);"),
         # (the packed attention's running max / sum: set by the first threads, read by all at the end - a row with no
         #  keys at all reads them with no barrier between; the barrier here, before anything else reads them)
@@ -339,17 +339,17 @@ LINE_PATCH = {
         #  name as it always did)
         (114, "Glmf_Hook_Install() { glmf_install_launch_hook(&glmf_hook); }", "Glmf_Hook_Install() { (void) &glmf_hook; }"),
         # (the WMMA attention's launch through a lambda's kernel argument: no matrix cores on Intel - never reached)
-        (8558, "pdl_launch(kern, dim3(heads / (16 * g), T), kThreads * g, 0, s, q, win, (const uint8_t*) ckv, sel, sel_stride, a,",
+        (8563, "pdl_launch(kern, dim3(heads / (16 * g), T), kThreads * g, 0, s, q, win, (const uint8_t*) ckv, sel, sel_stride, a,",
          "                (void) kern, (void) g;", True),
-        (8559, "sink, heads, scale, out, q16, o16, fin_rd, fin_pos, fin_freqs, fin_og);", "", True),
+        (8564, "sink, heads, scale, out, q16, o16, fin_rd, fin_pos, fin_freqs, fin_og);", "", True),
     ),
     "src/ds4/ds4_model.cu": (
         # (a discrete Arc card only: a processor's integrated GPU refused in words - maya_ds4_sycl.h, discrete_ok)
-        (5702, "if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {",
+        (5724, "if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {",
          "if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0 || !::maya::sycl_compat::ds4::discrete_ok(err)) {"),
-        (5703, 'err = "no CUDA device";', 'if (err.empty()) err = "no Intel GPU found (Level Zero)";'),
+        (5725, 'err = "no CUDA device";', 'if (err.empty()) err = "no Intel GPU found (Level Zero)";'),
         # (the PCIe lane: its fetch kernel polls the host's ready flags while it runs - no Intel form; off there)
-        (23001, "return v != nullptr && std::atoi(v) == 0;", "(void) v; return true;"),
+        (23025, "return v != nullptr && std::atoi(v) == 0;", "(void) v; return true;"),
     ),
     "tests/ds4_gguf_test.cu": (   # (the PCIe lane's test: its fetch kernel polls host flags while it runs - the lane is
                                   #  off on Intel, and a running kernel there does not see the host's writes)
@@ -482,15 +482,15 @@ LINE_PATCH = {
 # maya-ds4's AMD-only conditions: AMD's device names (gcnArchName), its symbol copies, its RDNA kernels and its prompt
 # experts' MMQ path (ds4_iq.cu's !MAYA_DS4_IQ_ONLY blocks); and every "AMD or the CUDA peer all-reduce" condition - the
 # Intel build has no peer all-reduce (one GPU; CMakeLists.txt takes DS4_CUDA_PEER_AR away), so Intel reads them false
-_DS4_PEER = {"src/ds4/ds4_kernels.cu": (6195, 9135),
-             "src/ds4/ds4_model.cu": (1523, 1663, 3313, 7833, 24393, 26117, 26204, 26611, 27042, 27052, 27076, 27201, 32455, 33052, 33601, 36662, 36995)}
-_DS4_AMD = {"src/ds4/ds4_kernels.cu": (2258, 7625, 7996, 8447, 8471, 8668),
+_DS4_PEER = {"src/ds4/ds4_kernels.cu": (6195, 9140),
+             "src/ds4/ds4_model.cu": (1523, 1663, 3313, 7857, 24417, 26141, 26228, 26635, 27066, 27076, 27100, 27225, 32479, 33076, 33625, 36686, 37019)}
+_DS4_AMD = {"src/ds4/ds4_kernels.cu": (2258, 7630, 8001, 8452, 8476, 8673),
             # (the EXL3 kernels maya-ds4 runs: AMD's byte-sum / permute / funnel-shift builtins, its packed 16-bit
             #  multiplies, its address-space cast, its gfx11 prompt kernels - Intel takes CUDA's plain forms there and
             #  AMD's portable kernels everywhere else, its per-arch choices answered "not that arch": maya_ds4_sycl.h)
             "src/kernels/cuda/exl3.cu": (101, 112, 138, 174, 193, 498, 4794, 4934, 6301, 6790, 6818, 7118),
             "src/ds4/ds4_gguf.cu": (37, 1461, 1601),
-            "src/ds4/ds4_model.cu": (2619, 3412, 5748, 5880, 5913, 5927, 6028, 7908, 7915, 8021, 8209, 9122, 9162, 9221, 9254, 10732, 13184, 13499, 22467, 27355, 27429, 28384, 28473, 33107)}
+            "src/ds4/ds4_model.cu": (2619, 3412, 5770, 5902, 5935, 5949, 6050, 7932, 7939, 8045, 8233, 9146, 9186, 9245, 9278, 10756, 13208, 13523, 22491, 27379, 27453, 28408, 28497, 33131)}
 KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (860, 2923, 5124, 7838, 9213, 13108),
                  "src/hy4/hy4_kernels.cuh": (622,),
                  "src/hy4/hy4_model.cu": (769, 778, 2793, 5186, 5307, 7029, 8003, 8175, 9258, 10753, 13293, 13307, 13922, 14081, 14271, 14993, 15895, 16912, 17108, 17487),
