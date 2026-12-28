@@ -267,6 +267,167 @@ int test_async_multilayer_stream_model() {
     return 0;
 }
 
+int test_view_shared_async_state_lifecycle() {
+    struct HandlePool {
+        int next_id = 1, total_streams_created = 0, total_events_created = 0;
+        std::vector<int> live_streams, live_events;
+        int* create_stream() {
+            int* h = new int(next_id++);
+            live_streams.push_back(*h);
+            ++total_streams_created;
+            return h;
+        }
+        int* create_event() {
+            int* h = new int(next_id++);
+            live_events.push_back(*h);
+            ++total_events_created;
+            return h;
+        }
+        bool is_live_stream(const int* h) const {
+            return h && std::find(live_streams.begin(), live_streams.end(), *h) != live_streams.end();
+        }
+        bool is_live_event(const int* h) const {
+            return h && std::find(live_events.begin(), live_events.end(), *h) != live_events.end();
+        }
+        bool destroy(std::vector<int>& live, int*& h) {
+            if (!h) return false;
+            auto it = std::find(live.begin(), live.end(), *h);
+            if (it == live.end()) return false;
+            live.erase(it);
+            delete h;
+            h = nullptr;
+            return true;
+        }
+    };
+    struct MockGpu {
+        hy4::TpPstreamAsyncState<int*, int*> ps_own{};
+        hy4::TpPstreamAsyncState<int*, int*>* ps_ref = nullptr;
+        hy4::TpPstreamAsyncState<int*, int*>& ps_async_state() { return hy4::tp_pstream_async_state(ps_own, ps_ref); }
+    };
+    auto make_view = [](const MockGpu& gp) {
+        MockGpu v = gp;
+        hy4::bind_tp_pstream_view(gp.ps_own, gp.ps_ref, v.ps_own, v.ps_ref);
+        return v;
+    };
+
+    // 1. Default mode (async_ps == false): zero handles allocated across staggered views.
+    {
+        HandlePool pool;
+        std::vector<MockGpu> G(4);
+        for (int chunk = 0; chunk < 8; ++chunk)
+            for (size_t r = 0; r < 4; ++r) {
+                MockGpu gA = make_view(G[r]), gB = make_view(G[r]);
+                CHECK(!gA.ps_async_state().s && !gB.ps_async_state().s);
+                CHECK(!gA.ps_async_state().pending && !gB.ps_async_state().pending);
+            }
+        CHECK(pool.total_streams_created == 0 && pool.total_events_created == 0);
+    }
+
+    // 2. Async mode across staggered gA/gB prompt chunks, helper per-layer views, nested views,
+    //    between-request HY4_TP_HOT sync, and ~Impl() destruction.
+    {
+        HandlePool pool;
+        constexpr int kRanks = 4;
+        std::vector<MockGpu> G(kRanks);
+        std::array<bool, kRanks> pmap_in_flight{};
+        pmap_in_flight.fill(false);
+        int fence_waits = 0;
+
+        auto run_half_layer = [&](MockGpu& view_gp, size_t rank, size_t total_misses, int stage_cap) -> int {
+            auto& ps = view_gp.ps_async_state();
+            if (!ps.s) {
+                ps.s = pool.create_stream();
+                ps.ev_route = pool.create_event();
+                ps.ev_done = pool.create_event();
+            }
+            CHECK(pool.is_live_stream(ps.s));
+            CHECK(pool.is_live_event(ps.ev_route));
+            CHECK(pool.is_live_event(ps.ev_done));
+
+            // Before overwriting hs_pmap on the host, a pending async DMA from the prior half/chunk MUST be awaited.
+            if (ps.pending) {
+                CHECK(pmap_in_flight[rank]);
+                CHECK(pool.is_live_event(ps.ev_done));
+                ps.pending = false;
+                pmap_in_flight[rank] = false;
+                ++fence_waits;
+            }
+            CHECK(!pmap_in_flight[rank]);
+
+            for (size_t p0 = 0; p0 < total_misses; p0 += static_cast<size_t>(stage_cap)) {
+                const int np = static_cast<int>(std::min(total_misses - p0, static_cast<size_t>(stage_cap)));
+                const auto ap = hy4::plan_tp_pstream_async_pass(true, p0, np, total_misses);
+                CHECK(ap.use_async_stream);
+                pmap_in_flight[rank] = true;
+                if (ap.sync_compute_after) {
+                    ps.pending = false;
+                    pmap_in_flight[rank] = false;
+                } else {
+                    CHECK(ap.leave_pending);
+                    ps.pending = true;
+                }
+            }
+            return 0;
+        };
+
+        std::mt19937 rng(0x17272026);
+        for (int chunk = 0; chunk < 24; ++chunk) {
+            for (size_t r = 0; r < kRanks; ++r) {
+                // window_tp creates gA and gB BEFORE layer 0 lazily creates ps_s.
+                MockGpu gA = make_view(G[r]);
+                MockGpu gB = make_view(G[r]);
+                MockGpu gNested = make_view(gA);
+                CHECK(gA.ps_own.s == nullptr && gB.ps_own.s == nullptr && gNested.ps_own.s == nullptr);
+                CHECK(&gA.ps_async_state() == &G[r].ps_own);
+                CHECK(&gB.ps_async_state() == &G[r].ps_own);
+                CHECK(&gNested.ps_async_state() == &G[r].ps_own);
+
+                for (int il = 0; il < 8; ++il) {
+                    const size_t misses_a = 1 + (rng() % 48);
+                    const size_t misses_b = 1 + (rng() % 48);
+                    CHECK(run_half_layer(gA, r, misses_a, 16) == 0);
+                    // Half B immediately observes Half A's pending state on the shared G[r].ps_own.
+                    CHECK(G[r].ps_own.pending);
+                    CHECK(gB.ps_async_state().pending);
+                    CHECK(run_half_layer(gB, r, misses_b, 16) == 0);
+
+                    // Helper path creates a fresh view per (layer, half) inside the loop.
+                    MockGpu gv = make_view(G[r]);
+                    CHECK(gv.ps_own.s == nullptr);
+                    CHECK(&gv.ps_async_state() == &G[r].ps_own);
+                    CHECK(run_half_layer(gv, r, 4, 16) == 0);
+                }
+            }
+
+            // Simulate between-request HY4_TP_HOT sync every 6 chunks on canonical G[r].
+            if (chunk % 6 == 5) {
+                for (size_t r = 0; r < kRanks; ++r) {
+                    CHECK(pool.is_live_stream(G[r].ps_async_state().s));
+                    G[r].ps_async_state().pending = false;
+                    pmap_in_flight[r] = false;
+                }
+            }
+        }
+
+        // Exactly 1 stream and 2 events per rank were ever created across 24 staggered chunks.
+        CHECK(pool.total_streams_created == kRanks);
+        CHECK(pool.total_events_created == 2 * kRanks);
+        CHECK(static_cast<int>(pool.live_streams.size()) == kRanks);
+        CHECK(static_cast<int>(pool.live_events.size()) == 2 * kRanks);
+        CHECK(fence_waits > 0);
+
+        // ~Impl() destroys handles on G[r].ps_own cleanly with 0 leaks.
+        for (auto& gp : G) {
+            CHECK(pool.destroy(pool.live_events, gp.ps_own.ev_route));
+            CHECK(pool.destroy(pool.live_events, gp.ps_own.ev_done));
+            CHECK(pool.destroy(pool.live_streams, gp.ps_own.s));
+        }
+        CHECK(pool.live_streams.empty());
+        CHECK(pool.live_events.empty());
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -317,7 +478,8 @@ int main() {
 
     CHECK(test_async_parser_and_eligibility() == 0);
     CHECK(test_async_multilayer_stream_model() == 0);
+    CHECK(test_view_shared_async_state_lifecycle() == 0);
 
-    std::printf("hy4_tp_pstream_test: 4 full payloads + negative + 2048 coalesced + 32 eligibility + 2048 async stream checks passed (memcmp==0)\n");
+    std::printf("hy4_tp_pstream_test: 4 full payloads + negative + 2048 coalesced + 32 eligibility + 2048 async + staggered view ownership checks passed\n");
     return 0;
 }
