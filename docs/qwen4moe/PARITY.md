@@ -14,13 +14,13 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | flags (this tool) | 129 | 56 | 57 | 59 | 24 | 63 | 270 |
 | flags (plan 3C) | 129 | 54 | 57 | 48 | 24 | 63 | 264 |
-| INFO / STAT keys | 46 | 84 | 39 | 46 | 42 | 48 | 140 |
+| INFO / STAT keys | 46 | 91 | 39 | 46 | 42 | 48 | 147 |
 | GEN keys | 24 | 30 | 18 | 16 | 16 | 18 | 42 |
 
 - ds4: 56 flags here, 54 in the plan.
 - hy4: 59 flags here, 48 in the plan.
 - distinct flags: 270 here, 264 in the plan.
-- docs/SETTINGS.md: 930 rows of its setting tables name a setting (ds4 280, hy4 143, ik2 85, ling 1, maya 241, mm3 45, shared 135); 1 more names none and is not an item (`Models page: Refusal ablation`). 821 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (821).
+- docs/SETTINGS.md: 932 rows of its setting tables name a setting (ds4 282, hy4 143, ik2 85, ling 1, maya 241, mm3 45, shared 135); 1 more names none and is not an item (`Models page: Refusal ablation`). 823 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (823).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 179, serve/server.py 21, serve/models.py 60.
 
 Rows: 131 (done 32, partial 23, planned 35, open 2, n/a 39).
@@ -950,8 +950,8 @@ Decode speed on STAT lines (tok_s, ms_tok)
 An SSD cache in RAM for the experts read from the SSD, LRU or LFU (--ssd-cache, --ssd-policy); its hit / miss counts
 
 - Flags: `--ssd-cache` (ds4), `--ssd-policy` (ds4)
-- INFO / STAT keys: `store_hit` (ds4), `store_miss` (ds4), `store_wait_ms` (ds4)
-- docs/SETTINGS.md: 16 rows: `--ssd-cache, DS4_STORE_GB`, `--ssd-policy, DS4_STORE_POLICY`, `DS4_STORE_AHEAD`, `DS4_STORE_FLOOR_GB`, `DS4_STORE_FLOW`, `DS4_STORE_GROW_GB`, `DS4_STORE_PIN`, `DS4_STORE_PIN_GB`, `DS4_STORE_PRELOAD`, `DS4_STORE_PUT`, `DS4_STORE_ROOM_GB`, `DS4_STORE_SPARE`, `DS4_STORE_SPLIT`, `DS4_STORE_THREADS`, `DS4_STORE_UNBUFFERED`, `MAYA_DS4_AHEAD_EXL3`
+- INFO / STAT keys: `store_cancel` (ds4), `store_evict` (ds4), `store_guess` (ds4), `store_guse` (ds4), `store_gwaste` (ds4), `store_hit` (ds4), `store_miss` (ds4), `store_noslot` (ds4), `store_put` (ds4), `store_wait_ms` (ds4)
+- docs/SETTINGS.md: 18 rows: `--ssd-cache, DS4_STORE_GB`, `--ssd-policy, DS4_STORE_POLICY`, `DS4_STORE_AHEAD`, `DS4_STORE_DECAY`, `DS4_STORE_DECAY_EVERY`, `DS4_STORE_FLOOR_GB`, `DS4_STORE_FLOW`, `DS4_STORE_GROW_GB`, `DS4_STORE_PIN`, `DS4_STORE_PIN_GB`, `DS4_STORE_PRELOAD`, `DS4_STORE_PUT`, `DS4_STORE_ROOM_GB`, `DS4_STORE_SPARE`, `DS4_STORE_SPLIT`, `DS4_STORE_THREADS`, `DS4_STORE_UNBUFFERED`, `MAYA_DS4_AHEAD_EXL3`
 
 ### standalone-run
 
@@ -1453,8 +1453,15 @@ A key's kind: INFO or STAT (a line that starts with the word), fragment (a piece
 | `ssd_gb` | ling (INFO/STAT) | expert-tier-stats |
 | `ssd_slots` | ling (INFO/STAT) | expert-tier-stats |
 | `starts` | ik2 (INFO) | starts |
+| `store_cancel` | ds4 (fragment) | ssd-cache |
+| `store_evict` | ds4 (fragment) | ssd-cache |
+| `store_guess` | ds4 (fragment) | ssd-cache |
+| `store_guse` | ds4 (fragment) | ssd-cache |
+| `store_gwaste` | ds4 (fragment) | ssd-cache |
 | `store_hit` | ds4 (fragment) | ssd-cache |
 | `store_miss` | ds4 (fragment) | ssd-cache |
+| `store_noslot` | ds4 (fragment) | ssd-cache |
+| `store_put` | ds4 (fragment) | ssd-cache |
 | `store_wait_ms` | ds4 (fragment) | ssd-cache |
 | `think` | ik2 (INFO) | ik2-thinking |
 | `tok_s` | maya (STAT), ds4 (fragment), mm3 (STAT), hy4 (STAT), ik2 (STAT), ling (STAT) | speed-stat |
@@ -1944,6 +1951,8 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | --- | --- | --- |
 | `--ssd-cache, DS4_STORE_GB` | ds4 | ssd-cache |
 | `--ssd-policy, DS4_STORE_POLICY` | ds4 | ssd-cache |
+| `DS4_STORE_DECAY` | ds4 | ssd-cache |
+| `DS4_STORE_DECAY_EVERY` | ds4 | ssd-cache |
 | `DS4_STORE_ROOM_GB` | ds4 | ssd-cache |
 | `DS4_STORE_FLOOR_GB` | ds4 | ssd-cache |
 | `DS4_STORE_GROW_GB` | ds4 | ssd-cache |
