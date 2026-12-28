@@ -592,6 +592,7 @@ void iq_rows(int f, int ty, const uint8_t* W, int K, int r0, int r1, const float
 }
 #endif  // x86-64's iq kernels: AVX-512 / AVX2, taken only where detect() finds them
 
+#if defined(__x86_64__) || defined(_M_X64)
 // ---- EXL3 experts (ik2_exact_x3.h).  AVX-512: a tile's 4 K2 words in two registers (K2 <= 8), a tile row's 16
 // outputs at once - each lane's state cut from its two words by the position's shifts (a table a K2), the weights
 // byte-summed by two multiply-adds and rounded to FP16 by the conversion instructions (to nearest even, every value a
@@ -700,6 +701,8 @@ IK2L_T512 void x3_finish_512(const float* parts, const uint16_t* svh, int n0, fl
         _mm512_storeu_ps(y + i, _mm512_mul_ps(_mm512_mul_ps(_mm512_load_ps(z + i), sc),
                                               _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i*) (svh + n0 + i)))));
 }
+#endif  // x86-64's x3 kernels: the same AVX-512 island, named here because the compiler does not stop at the
+        // guard above - x3_rot_in/x3_chain/x3_finish below reach for these names on every architecture
 // the scalar forms (x3x's reference: chain j of col_z's sums)
 void x3_chain_scalar(const uint32_t* tr, int k, int n, int K2, const float* xr, int n0, int j, float* part) {
     const int nw = 4 * K2;
@@ -722,16 +725,22 @@ void x3_finish_scalar(const float* parts, const uint16_t* svh, int n0, float* y)
 }  // namespace
 
 void x3_rot_in(const float* x, const uint16_t* suh, int k, float* xr) {
+#if defined(__x86_64__) || defined(_M_X64)
     if (form() == kAvx512) return x3_rot_in_512(x, suh, k, xr);
-    x3x::rot_in(x, suh, k, xr);
+#endif
+    x3x::rot_in(x, suh, k, xr);   // (arm64: the header's scalar reference form, which is what x3_rot_in_512 mirrors)
 }
 bool x3_fast(int K2) { return form() == kAvx512 && K2 >= 2 && K2 <= 8; }
 void x3_chain(const uint32_t* tr, int k, int n, int K2, const float* xr, int n0, int j, float* part) {
+#if defined(__x86_64__) || defined(_M_X64)
     if (x3_fast(K2)) return x3_chain_512(tr, k, n, K2, xr, n0, j, part);
+#endif
     x3_chain_scalar(tr, k, n, K2, xr, n0, j, part);
 }
 void x3_finish(const float* parts, const uint16_t* svh, int n0, float* y) {
+#if defined(__x86_64__) || defined(_M_X64)
     if (form() == kAvx512) return x3_finish_512(parts, svh, n0, y);
+#endif
     x3_finish_scalar(parts, svh, n0, y);
 }
 void x3_block(const uint32_t* tr, const uint16_t* svh, int k, int n, int K2, const float* xr, int n0, float* y) {
