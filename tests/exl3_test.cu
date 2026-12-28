@@ -2738,6 +2738,11 @@ int main(int argc, char** argv) {
     }
     // a half-integer K with another codebook is no bitrate exllamav3 writes: refused, nothing launched
     test_refuse_half_non_mul1();
+#if !defined(MAYA_USE_HIP)
+    // Volta dense verify windows: 2, 3 and 4 columns, plus a 4+3 tail in the same job.
+    for (int k2 : {10, 12})
+        for (int nc : {2, 3, 4, 7}) test_mv_n(5120, 256, k2, 2, nc == 3 || nc == 7, nc);
+#endif
     std::printf("exl3_test: %s (%d failures, %d launch errors)\n", g_fail ? "FAIL" : "ok", g_fail,
                 ex::launch_errors());
     return g_fail || ex::launch_errors() ? 1 : 0;

@@ -339,20 +339,20 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
     __syncthreads();
 }
 
-// block_gemv for nc activations at once (nc <= kNC; activation c's rotated slice at xs + c * kMaxKR): each lane decodes
+// block_gemv for nc activations at once (nc <= kNC; activation c's rotated slice at xs + c * pitch): each lane decodes
 // its 8 weights of a tile once and adds them into every activation's sums - as exllamav3's small-m GEMV and fused MoE
 // kernels share a tile's decode among the rows of an MMA, but with block_gemv's own F32 arithmetic, so outc[c * 128 +
 // i] (i < 128) is bit for bit block_gemv's red[i] for activation c alone.  Ends with a __syncthreads.
 constexpr int kNC = 4;
-template <int K2, int cb, bool F32>
+template <int K2, int cb, bool F32, int Count = kNC>
 __device__ void block_gemv_n(const uint32_t* __restrict__ tr, int ld, int tc0, int ks0, int ks1, const __half* xs,
-                             int nc, uint32_t* stage, float* red, float* outc) {
+                             int nc, uint32_t* stage, float* red, float* outc, int pitch = kMaxKR) {
     constexpr int W = 4 * K2, TW = 8 * W;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     uint32_t* st = stage + warp * TW;
-    float acc[kNC][8][2];
+    float acc[Count][8][2];
 #pragma unroll
-    for (int c = 0; c < kNC; ++c)
+    for (int c = 0; c < Count; ++c)
 #pragma unroll
         for (int t = 0; t < 8; ++t) acc[c][t][0] = acc[c][t][1] = 0.0f;
     const int kk = (lane & 3) * 2;
@@ -362,10 +362,10 @@ __device__ void block_gemv_n(const uint32_t* __restrict__ tr, int ld, int tc0, i
 #pragma unroll
         for (int i = lane; i < TW; i += 32) st[i] = src[i];
         __syncwarp();
-        float x[kNC][4];
+        float x[Count][4];
 #pragma unroll
-        for (int c = 0; c < kNC; ++c) {
-            const __half* xk = xs + c * kMaxKR + (ks - ks0) * 16;
+        for (int c = 0; c < Count; ++c) {
+            const __half* xk = xs + c * pitch + (ks - ks0) * 16;
             if (c < nc) {
                 x[c][0] = __half2float(xk[kk]);
                 x[c][1] = __half2float(xk[kk + 1]);
@@ -378,7 +378,7 @@ __device__ void block_gemv_n(const uint32_t* __restrict__ tr, int ld, int tc0, i
             float v[8];
             decode8<K2, cb, F32>(st + t * W, lane, v);
 #pragma unroll
-            for (int c = 0; c < kNC; ++c)
+            for (int c = 0; c < Count; ++c)
                 if (c < nc) {
                     acc[c][t][0] = dot4_acc(acc[c][t][0], v, x[c][0], x[c][1], x[c][2], x[c][3]);
                     acc[c][t][1] = dot4_acc(acc[c][t][1], v + 4, x[c][0], x[c][1], x[c][2], x[c][3]);
@@ -387,7 +387,7 @@ __device__ void block_gemv_n(const uint32_t* __restrict__ tr, int ld, int tc0, i
     }
     // per activation, block_gemv's reduction
 #pragma unroll
-    for (int c = 0; c < kNC; ++c) {
+    for (int c = 0; c < Count; ++c) {
         if (c >= nc) break;
 #pragma unroll
         for (int t = 0; t < 8; ++t)
@@ -450,25 +450,27 @@ struct KBatch {
     int n;
 };
 
-// the dynamic shared memory of the several-activation kernels (mv_n_kernel, win_gu_kernel, win_down_kernel):
-// red[kWarps][128] outc[kNC][128] gu[2][kNC][128] (F32), stage[kWarps * 32 K2] (words), xs[kNC][kMaxKR] (FP16) - up to
-// 58 KB, past the 48 KB a launch gets without asking (set_smem)
-constexpr size_t smem_n_bytes(int K2) {
-    return (size_t) (kWarps * kCols + kNC * kCols + 2 * kNC * kCols) * 4 + (size_t) kWarps * 32 * K2 * 4 +
-           (size_t) kNC * kMaxKR * 2;
+// The generic layout has red, outc and two gu buffers, then stage and kNC rotated rows of kMaxKR inputs.
+// A fixed-width dense projection needs only its output rows and the actual input slice (no gu buffers).
+__host__ __device__ constexpr int stage_offset(int fixed) {
+    return (kWarps + (fixed ? fixed : 3 * kNC)) * kCols;   // in floats
+}
+constexpr size_t smem_n_bytes(int K2, int fixed = 0, int kr = kMaxKR) {
+    return stage_offset(fixed) * sizeof(float) + kWarps * 32 * K2 * sizeof(uint32_t) +
+           (fixed ? fixed : kNC) * kr * sizeof(__half);
 }
 struct SmemN {
     float *red, *outc, *gu;
     uint32_t* stage;
     __half* xs;
 };
-template <int K2>
+template <int K2, int Fixed = 0>
 __device__ __forceinline__ SmemN smem_n(unsigned char* p) {
     SmemN s;
     s.red = (float*) p;
     s.outc = s.red + kWarps * kCols;
-    s.gu = s.outc + kNC * kCols;
-    s.stage = (uint32_t*) (s.gu + 2 * kNC * kCols);
+    s.gu = Fixed ? nullptr : s.outc + kNC * kCols;
+    s.stage = (uint32_t*) (s.red + stage_offset(Fixed));
     s.xs = (__half*) (s.stage + kWarps * 32 * K2);
     return s;
 }
@@ -517,33 +519,36 @@ __global__ void __launch_bounds__(kThreads) mv_kernel(const KBatch b) {
 // mv_kernel for a job's nc activations at once (a verify window's tokens): the same input split, the weights read and
 // decoded once for all of them (block_gemv_n), each activation's partials and sums in mv_kernel's order - every
 // activation's y is mv_kernel's for it alone, bit for bit
-template <int K2, int cb, bool F32>
+template <int K2, int cb, bool F32, int Fixed = 0>
 __global__ void __launch_bounds__(kThreads) mv_n_kernel(const KBatch b) {
     EXL3_F32_KERNEL(F32);
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    const SmemN sm = smem_n<K2>(smem_raw);
+    const SmemN sm = smem_n<K2, Fixed>(smem_raw);
     __shared__ int last;
     int ji = 0;
     while ((int) blockIdx.x >= b.blk_end[ji]) ++ji;
     const KJob& J = b.j[ji];
+    const int cols = Fixed ? Fixed : J.nc;
+    const int pitch = Fixed ? J.kr : kMaxKR;
     const int local = (int) blockIdx.x - (ji > 0 ? b.blk_end[ji - 1] : 0);
     const int g = local / J.S, sp = local % J.S;
     const int k0 = sp * J.kr, k1 = min(J.k, k0 + J.kr);
-    for (int c = 0; c < J.nc; ++c)
+    for (int c = 0; c < cols; ++c)
         rotate_in(J.xf != nullptr ? J.xf + c * J.xf_cs : nullptr,
                   J.xq != nullptr ? (const Q81*) ((const uint8_t*) J.xq + c * J.xq_cs) : nullptr, J.suh, k0, k1 - k0,
-                  sm.xs + c * kMaxKR);
+                  sm.xs + c * pitch);
     __syncthreads();
-    block_gemv_n<K2, cb, F32>(J.tr, J.ld, g * 8, k0 / 16, k1 / 16, sm.xs, J.nc, sm.stage, sm.red, sm.outc);
+    block_gemv_n<K2, cb, F32, Fixed ? Fixed : kNC>(J.tr, J.ld, g * 8, k0 / 16, k1 / 16, sm.xs, cols,
+                                                   sm.stage, sm.red, sm.outc, pitch);
     const int warp = threadIdx.x >> 5;
     const float* bias = J.bias != nullptr ? J.bias + g * kCols : nullptr;
     if (J.S == 1) {
-        if (warp < J.nc)
+        if (warp < cols)
             epilogue(sm.outc + warp * kCols, J.svh + g * kCols, J.alpha, bias, J.y + warp * J.y_cs + g * kCols);
         return;
     }
     if (threadIdx.x < kCols)
-        for (int c = 0; c < J.nc; ++c)
+        for (int c = 0; c < cols; ++c)
             J.part[((size_t) c * J.S + sp) * J.n + g * kCols + threadIdx.x] = sm.outc[c * kCols + threadIdx.x];
     __threadfence();
     __syncthreads();
@@ -552,14 +557,14 @@ __global__ void __launch_bounds__(kThreads) mv_n_kernel(const KBatch b) {
     if (!last) return;
     __threadfence();
     if (threadIdx.x < kCols)
-        for (int c = 0; c < J.nc; ++c) {
+        for (int c = 0; c < cols; ++c) {
             float s = 0.0f;
             for (int i = 0; i < J.S; ++i)
                 s += *(volatile const float*) &J.part[((size_t) c * J.S + i) * J.n + g * kCols + threadIdx.x];
             sm.outc[c * kCols + threadIdx.x] = s;
         }
     __syncthreads();
-    if (warp < J.nc) epilogue(sm.outc + warp * kCols, J.svh + g * kCols, J.alpha, bias, J.y + warp * J.y_cs + g * kCols);
+    if (warp < cols) epilogue(sm.outc + warp * kCols, J.svh + g * kCols, J.alpha, bias, J.y + warp * J.y_cs + g * kCols);
     if (threadIdx.x == 0) J.cnt[g] = 0u;
 }
 
@@ -842,8 +847,28 @@ template <int K2, int cb, bool F32> struct RunMv {
         mv_kernel<K2, cb, F32><<<blocks, kThreads, 0, s>>>(b);
     }
 };
+// On sm_70 a fixed column count cuts the live accumulators for short verify windows. Specialize
+// only the 5- and 6-bit mul1 dense projections used by DeepSeek V4.1.
+constexpr bool fixed_mv_n(int k2, int cb, bool f32) {
+    return (k2 == 10 || k2 == 12) && cb == 2 && !f32;
+}
 template <int K2, int cb, bool F32> struct RunMvN {
-    static void run(const KBatch& b, int blocks, cudaStream_t s) {
+    static void run(const KBatch& b, int blocks, cudaStream_t s, int fixed) {
+        if constexpr (fixed_mv_n(K2, cb, F32)) {
+            if (fixed) {
+                int kr = 0;
+                for (int i = 0; i < b.n; ++i) kr = std::max(kr, b.j[i].kr);
+                const size_t bytes = smem_n_bytes(K2, fixed, kr);
+                // Leave room for the static counter without opting in to larger shared memory.
+                if (bytes <= 48 * 1024 - 256) {
+                    switch (fixed) {
+                        case 2: mv_n_kernel<K2, cb, F32, 2><<<blocks, kThreads, bytes, s>>>(b); return;
+                        case 3: mv_n_kernel<K2, cb, F32, 3><<<blocks, kThreads, bytes, s>>>(b); return;
+                        case 4: mv_n_kernel<K2, cb, F32, 4><<<blocks, kThreads, bytes, s>>>(b); return;
+                    }
+                }
+            }
+        }
         mv_n_kernel<K2, cb, F32><<<blocks, kThreads, smem_n_bytes(K2), s>>>(b);
     }
 };
@@ -896,6 +921,7 @@ constexpr size_t kPartFloats = (size_t) 2 << 20;   // split partials: 8 MB
 constexpr size_t kCounters = 16384;
 constexpr size_t kHFloats = (size_t) 8 * 8192;     // the experts' h
 struct Scratch {
+    bool sm70 = false;
     float* part = nullptr;
     unsigned* cnt = nullptr;
     float* h = nullptr;
@@ -915,6 +941,10 @@ Scratch* scratch(cudaStream_t s) {
         return nullptr;
     }
     Scratch sc;
+    int major = 0, minor = -1;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    sc.sm70 = major == 7 && minor == 0;
     if (cudaMalloc(&sc.part, kPartFloats * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&sc.cnt, kCounters * sizeof(unsigned)) != cudaSuccess ||
         cudaMalloc(&sc.h, kHFloats * sizeof(float)) != cudaSuccess ||
@@ -1044,6 +1074,7 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
         if (done[i]) continue;
         const Mat& m0 = *jobs[units[i].j].m;
         const bool multi = units[i].nc > 1;
+        const int fixed = multi && sc->sm70 && fixed_mv_n(m0.k2, m0.cb, f32) ? units[i].nc : 0;
         // a launch: the units of one (K, codebook, kernel), as many as KBatch and the split scratch take (the next
         // launch on the stream may use the scratch again: this one's last blocks are done with it by then)
         KBatch b{};
@@ -1053,6 +1084,7 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
             const MvJob& job = jobs[units[u].j];
             const Mat& m = *job.m;
             if (done[u] || m.k2 != m0.k2 || m.cb != m0.cb || (units[u].nc > 1) != multi) continue;
+            if (fixed && units[u].nc != fixed) continue;
             const int c0 = units[u].c0, nc = units[u].nc, groups = m.n / kCols;
             int S = 1, kr = 0;
             mv_split(m, sms, S, kr);
@@ -1089,7 +1121,7 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
             b.blk_end[nb++] = blocks;
         }
         b.n = nb;
-        if (!(multi ? dispatch<RunMvN>(m0.k2, m0.cb, f32, b, blocks, s)
+        if (!(multi ? dispatch<RunMvN>(m0.k2, m0.cb, f32, b, blocks, s, fixed)
                     : dispatch<RunMv>(m0.k2, m0.cb, f32, b, blocks, s)))
             return false;
     }
