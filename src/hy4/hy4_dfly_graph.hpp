@@ -32,11 +32,12 @@ struct DflyGraphKey {
     const void* snap = nullptr;
     const void* snap_nk = nullptr;
     const void* hring = nullptr;
+    const void* rp = nullptr;   // the block's M-RoPE positions (a conversation with pictures), else null
     std::array<DflyGraphLayerPtrs, kMaxDflyGraphLayers> layers{};
 
     bool operator==(const DflyGraphKey& o) const {
         if (seq != o.seq || n != o.n || n_layers != o.n_layers ||
-            snap != o.snap || snap_nk != o.snap_nk || hring != o.hring)
+            snap != o.snap || snap_nk != o.snap_nk || hring != o.hring || rp != o.rp)
             return false;
         if (n_layers < 0 || n_layers > kMaxDflyGraphLayers) return false;
         for (int i = 0; i < n_layers; ++i)

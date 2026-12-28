@@ -270,10 +270,11 @@ public:
     /// Pictures (Options::vision): the tower's geometry (nullptr: none loaded); a picture's rows, F32 [tokens][n_embd]
     /// (VisionGeo::tokens of them); and the request's pictures - each one's image tokens, the positions start ..
     /// start + rows - 1, take its rows instead of their embedding (the MTP block's too) and have no Engram lookups.
-    /// Kept until set_images({}) at the request's end (the drafts' first step may read rows of the prompt).
+    /// All of the conversation's pictures, by start.  Kept until set_images({}) at the request's end (the drafts' first step may read rows of the prompt).
     struct Image {
         int64_t start = 0;
-        std::vector<float> rows;
+        std::vector<float> rows;   // (empty: a picture the caches hold already - its place still turns what follows)
+        int gh = 0, gw = 0;        // its rows of image tokens, the tokens a row (the newline counted): hy4_picture_pos.hpp
     };
     const VisionGeo* vision() const;
     /// Where a picture's room comes from: "chunk" - lent by the head GPU's prompt buffers (idle while a picture is

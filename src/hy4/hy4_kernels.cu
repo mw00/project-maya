@@ -2330,20 +2330,28 @@ __device__ __forceinline__ void rope_pair(float& a, float& b, float pos, int i, 
     a = x0 * c - x1 * s;
     b = x0 * s + x1 * c;
 }
+// Where pair i of the row t turns (M-RoPE, the model's mrope_section [12, 10, 10], interleaved): of the pairs 0 .. 29 every
+// second and third of three take the row and the column, the others and the last two the time.  rp [T][6] (null: a
+// conversation without pictures, every axis the position p): (t, row, column) of the row's token, then (g = 3) those of
+// the first member of its indexer group.  A picture's tokens share one time; a text's three are equal.
+constexpr int kRopeHW = 30;
+__device__ __forceinline__ float rope_at(const int* rp, int t, int i, int p, int g = 0) {
+    return (float) (rp ? rp[6 * t + g + (i < kRopeHW ? i % 3 : 0)] : p);
+}
 __global__ void rope_kernel(float* __restrict__ x, int T, int nh, size_t ld, size_t ldt, int off, int n_rot,
-                            const int* __restrict__ pos, float base) {
+                            const int* __restrict__ pos, float base, const int* __restrict__ rp) {
     const int half = n_rot / 2;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;   // (head, pair)
     if (i >= nh * half) return;
     const int h = i / half, p = i % half;
     for (int t = (int) blockIdx.y; t < T; t += (int) gridDim.y) {
         float* v = x + (size_t) t * ldt + (size_t) h * ld + off + 2 * p;
-        rope_pair(v[0], v[1], (float) pos[t], p, n_rot, base);
+        rope_pair(v[0], v[1], rope_at(rp, t, p, pos[t]), p, n_rot, base);
     }
 }
 __global__ void rope_copy_f16_kernel(const float* __restrict__ q, int T, int nh, size_t ld, int off, int n_rot,
                                      const int* __restrict__ pos, float base, uint16_t* __restrict__ qcat16,
-                                     size_t ldq, int kl) {
+                                     size_t ldq, int kl, const int* __restrict__ rp) {
     const int half = n_rot / 2;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= nh * half) return;
@@ -2352,7 +2360,7 @@ __global__ void rope_copy_f16_kernel(const float* __restrict__ q, int T, int nh,
         const size_t r = (size_t) t * nh + (size_t) h;
         const float* v = q + r * ld + off + 2 * p;
         float a = v[0], b = v[1];
-        rope_pair(a, b, (float) pos[t], p, n_rot, base);
+        rope_pair(a, b, rope_at(rp, t, p, pos[t]), p, n_rot, base);
         const __half2 h2 = __floats2half2_rn(a, b);
         *(uint32_t*) (qcat16 + r * ldq + kl + 2 * p) = *(const uint32_t*) &h2;
     }
@@ -2363,7 +2371,8 @@ __global__ void rope_copy_f16_kernel(const float* __restrict__ q, int T, int nh,
 // values' int8 rows for k_b (q8_heads' layout: row h T + t) - three launches' work, each value's arithmetic the same
 __global__ void __launch_bounds__(256) rope_q8_copy_kernel(float* __restrict__ q, int T, int k, int nope, int n_rot,
                                                            const int* __restrict__ pos, float base,
-                                                           float* __restrict__ qcat, size_t ldq, int kl, const Q8Out q8) {
+                                                           float* __restrict__ qcat, size_t ldq, int kl, const Q8Out q8,
+                                                           const int* __restrict__ rp) {
     const int h = blockIdx.x, c = threadIdx.x;
     for (int t = (int) blockIdx.y; t < T; t += (int) gridDim.y) {
         const size_t r = (size_t) t * gridDim.x + h;
@@ -2371,7 +2380,7 @@ __global__ void __launch_bounds__(256) rope_q8_copy_kernel(float* __restrict__ q
         if (c < nope) {   // (nope a multiple of 32: a warp's lanes together)
             q8_put(v[c], ((size_t) h * T + t) * nope + c, q8);
         } else if (c < nope + n_rot && ((c - nope) & 1) == 0) {
-            rope_pair(v[c], v[c + 1], (float) pos[t], (c - nope) >> 1, n_rot, base);
+            rope_pair(v[c], v[c + 1], rope_at(rp, t, (c - nope) >> 1, pos[t]), (c - nope) >> 1, n_rot, base);
             float* d = qcat + r * ldq + kl + (c - nope);
             d[0] = v[c];
             d[1] = v[c + 1];
@@ -2420,7 +2429,7 @@ template <bool BATCH = false, typename B = NoBatch>
 __global__ void kv_store_kernel(const float* __restrict__ kv, int kv_lora, int n_rot, const float* __restrict__ w,
                                 float eps, const int* __restrict__ pos, float base, __half* __restrict__ cache,
                                 int ring, int* __restrict__ tag, uint32_t* __restrict__ host, int* htag, int* hidx,
-                                int hres, B caches = {}) {
+                                int hres, const int* __restrict__ rp, B caches = {}) {
     const int t = blockIdx.x, row = kv_lora + n_rot;
     if constexpr (BATCH) cache = (__half*) caches.p[t];
     const float* x = kv + (size_t) t * row;
@@ -2434,7 +2443,7 @@ __global__ void kv_store_kernel(const float* __restrict__ kv, int kv_lora, int n
     for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) dst[i] = __float2half_rn(x[i] * r * w[i]);
     for (int i = threadIdx.x; i < n_rot / 2; i += blockDim.x) {
         float a = x[kv_lora + 2 * i], b = x[kv_lora + 2 * i + 1];
-        rope_pair(a, b, (float) p, i, n_rot, base);
+        rope_pair(a, b, rope_at(rp, t, i, p), i, n_rot, base);
         dst[kv_lora + 2 * i] = __float2half_rn(a);
         dst[kv_lora + 2 * i + 1] = __float2half_rn(b);
     }
@@ -2448,7 +2457,7 @@ template <bool BATCH = false, typename B = NoBatch>
 __global__ void kv_store_q8_kernel(const float* __restrict__ kv, int kv_lora, int n_rot, const float* __restrict__ w,
                                    float eps, const int* __restrict__ pos, float base, uint8_t* __restrict__ cache,
                                    int ring, int rb, int* __restrict__ tag, uint32_t* __restrict__ host,
-                                   int* htag, int* hidx, int hres, B caches = {}) {
+                                   int* htag, int* hidx, int hres, const int* __restrict__ rpos, B caches = {}) {
     __shared__ float v[1024];
     const int t = blockIdx.x, row = kv_lora + n_rot;
     if constexpr (BATCH) cache = (uint8_t*) caches.p[t];
@@ -2463,7 +2472,7 @@ __global__ void kv_store_q8_kernel(const float* __restrict__ kv, int kv_lora, in
     for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) v[i] = x[i] * r * w[i];
     for (int i = threadIdx.x; i < n_rot / 2; i += blockDim.x) {
         float a = x[kv_lora + 2 * i], b = x[kv_lora + 2 * i + 1];
-        rope_pair(a, b, (float) p, i, n_rot, base);
+        rope_pair(a, b, rope_at(rpos, t, i, p), i, n_rot, base);
         v[kv_lora + 2 * i] = a;
         v[kv_lora + 2 * i + 1] = b;
     }
@@ -2494,7 +2503,7 @@ __global__ void kv_store_4bit_kernel(const float* __restrict__ kv, int kv_lora, 
                                     const float* __restrict__ w, float eps, const int* __restrict__ pos,
                                     float base, uint8_t* __restrict__ cache, int ring, int rb,
                                     int* __restrict__ tag, uint32_t* __restrict__ host,
-                                    int* htag, int* hidx, int hres, B caches = {}) {
+                                    int* htag, int* hidx, int hres, const int* __restrict__ rp, B caches = {}) {
     __shared__ float v[1024];
     const int t = blockIdx.x, row = kv_lora + n_rot;
     if constexpr (BATCH) cache = (uint8_t*) caches.p[t];
@@ -2509,7 +2518,7 @@ __global__ void kv_store_4bit_kernel(const float* __restrict__ kv, int kv_lora, 
     for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) v[i] = x[i] * r * w[i];
     for (int i = threadIdx.x; i < n_rot / 2; i += blockDim.x) {
         float a = x[kv_lora + 2 * i], b = x[kv_lora + 2 * i + 1];
-        rope_pair(a, b, (float) p, i, n_rot, base);
+        rope_pair(a, b, rope_at(rp, t, i, p), i, n_rot, base);
         v[kv_lora + 2 * i] = a; v[kv_lora + 2 * i + 1] = b;
     }
     __syncthreads();
@@ -5931,7 +5940,7 @@ __global__ void engram_mix_kernel(float* __restrict__ x, const float* __restrict
 template <typename P, typename V>   // (the pooled keys' and the value | gate ring's types: float, or __half with --kv q8)
 __global__ void ix_pool_kernel(const V* __restrict__ ivg, int ring, int g0, int kpool, int dim,
                                const float* __restrict__ ape, const float* __restrict__ w, float eps, int n_rot,
-                               float base, P* __restrict__ pooled) {
+                               float base, P* __restrict__ pooled, const int* __restrict__ rp, int p0) {
     __shared__ float sv[1024];
     const int g = g0 + blockIdx.x, c = threadIdx.x;
     float lg[8], mx = -INFINITY;
@@ -5954,7 +5963,7 @@ __global__ void ix_pool_kernel(const V* __restrict__ ivg, int ring, int g0, int 
     const int nope = dim - n_rot;
     if (c >= nope && ((c - nope) & 1) == 0) {
         float a = sv[c], b = sv[c + 1];
-        rope_pair(a, b, (float) (g * kpool), (c - nope) / 2, n_rot, base);
+        rope_pair(a, b, rope_at(rp, g * kpool + kpool - 1 - p0, (c - nope) / 2, g * kpool, 3), (c - nope) / 2, n_rot, base);
         sv[c] = a;
         sv[c + 1] = b;
     }
@@ -5964,7 +5973,7 @@ __global__ void ix_pool_kernel(const V* __restrict__ ivg, int ring, int g0, int 
 template <typename P, typename V>
 __global__ void ix_pool_dev_kernel(const V* __restrict__ ivg, int ring, const int* __restrict__ pos, int T, int kpool,
                                    int dim, const float* __restrict__ ape, const float* __restrict__ w, float eps,
-                                   int n_rot, float base, P* __restrict__ pooled) {
+                                   int n_rot, float base, P* __restrict__ pooled, const int* __restrict__ rp) {
     __shared__ float sv[1024];
     const int g0 = pos[0] / kpool, g1 = (pos[T - 1] + 1) / kpool;
     if ((int) blockIdx.x >= g1 - g0) return;
@@ -5989,7 +5998,7 @@ __global__ void ix_pool_dev_kernel(const V* __restrict__ ivg, int ring, const in
     const int nope = dim - n_rot;
     if (c >= nope && ((c - nope) & 1) == 0) {
         float a = sv[c], b = sv[c + 1];
-        rope_pair(a, b, (float) (g * kpool), (c - nope) / 2, n_rot, base);
+        rope_pair(a, b, rope_at(rp, g * kpool + kpool - 1 - pos[0], (c - nope) / 2, g * kpool, 3), (c - nope) / 2, n_rot, base);
         sv[c] = a;
         sv[c + 1] = b;
     }
@@ -5999,7 +6008,8 @@ __global__ void ix_pool_dev_kernel(const V* __restrict__ ivg, int ring, const in
 template <typename P, typename V>
 __global__ void ix_pool_dev_batch_kernel(BatchPtrs ivgs, int ring, const int* __restrict__ pos, int kpool,
                                          int dim, const float* __restrict__ ape, const float* __restrict__ w,
-                                         float eps, int n_rot, float base, BatchPtrs pooleds) {
+                                         float eps, int n_rot, float base, BatchPtrs pooleds,
+                                         const int* __restrict__ rp) {
     __shared__ float sv[1024];
     const int t = (int) blockIdx.y;
     const int pt = pos[t];
@@ -6027,7 +6037,7 @@ __global__ void ix_pool_dev_batch_kernel(BatchPtrs ivgs, int ring, const int* __
     const int nope = dim - n_rot;
     if (c >= nope && ((c - nope) & 1) == 0) {
         float a = sv[c], b = sv[c + 1];
-        rope_pair(a, b, (float) (g * kpool), (c - nope) / 2, n_rot, base);
+        rope_pair(a, b, rope_at(rp, t, (c - nope) / 2, g * kpool, 3), (c - nope) / 2, n_rot, base);
         sv[c] = a;
         sv[c + 1] = b;
     }
@@ -7471,27 +7481,28 @@ bool hc_post_norm_part(float* x, int T, int hc, int E, const float* y, const flo
     return true;
 }
 bool rope_q8_copy(float* q, int T, int H, int k, int nope, int n_rot, const int* pos, float base, float* qcat, size_t ldq,
-                  int kl, Q8Out q8, cudaStream_t s) {
+                  int kl, Q8Out q8, cudaStream_t s, const int* rp) {
     if (T <= 0 || H <= 0 || q8.q == nullptr || k != 256 || nope + n_rot != k || nope % 32 != 0 || n_rot % 2 != 0)
         return false;   // (the caller's three launches instead)
     rope_q8_copy_kernel<<<dim3((unsigned) H, (unsigned) std::min(T, 65535)), 256, 0, s>>>(
-        q, T, k, nope, n_rot, pos, base, qcat, ldq, kl, q8);
+        q, T, k, nope, n_rot, pos, base, qcat, ldq, kl, q8, rp);
     check("rope_q8_copy");
     return true;
 }
-void rope(float* x, int T, int nh, size_t ld, size_t ldt, int off, int n_rot, const int* pos, float base, cudaStream_t s) {
+void rope(float* x, int T, int nh, size_t ld, size_t ldt, int off, int n_rot, const int* pos, float base, cudaStream_t s,
+          const int* rp) {
     if (T <= 0) return;
     const int n = nh * n_rot / 2;
     rope_kernel<<<dim3((unsigned) ((n + 255) / 256), (unsigned) std::min(T, 65535)), 256, 0, s>>>(
-        x, T, nh, ld, ldt, off, n_rot, pos, base);
+        x, T, nh, ld, ldt, off, n_rot, pos, base, rp);
     check("rope");
 }
 void rope_copy_f16(const float* q, int T, int nh, size_t ld, int off, int n_rot, const int* pos, float base,
-                   uint16_t* qcat16, size_t ldq, int kl, cudaStream_t s) {
+                   uint16_t* qcat16, size_t ldq, int kl, cudaStream_t s, const int* rp) {
     if (T <= 0) return;
     const int n = nh * n_rot / 2;
     rope_copy_f16_kernel<<<dim3((unsigned) ((n + 255) / 256), (unsigned) std::min(T, 65535)), 256, 0, s>>>(
-        q, T, nh, ld, off, n_rot, pos, base, qcat16, ldq, kl);
+        q, T, nh, ld, off, n_rot, pos, base, qcat16, ldq, kl, rp);
     check("rope_copy_f16");
 }
 size_t kv_q8_row_bytes(int kv_lora, int n_rot) {
@@ -7502,7 +7513,8 @@ size_t kv_row_bytes(int fmt, int kv_lora, int n_rot) {
 }
 // 4-bit: fmt = hy4::kv_quant::KvFmt (0 F16, 1 Q8, 2 NVFP4, 3 RQ4).  FMT 0/1 launches are unchanged.
 void kv_store(const float* kv, int T, int kv_lora, int n_rot, const float* w, float eps, const int* pos, float base,
-              uint16_t* cache, int ring, cudaStream_t s, int fmt, const KvHost& hs, const BatchPtrs* caches) {
+              uint16_t* cache, int ring, cudaStream_t s, int fmt, const KvHost& hs, const BatchPtrs* caches,
+              const int* rp) {
     const int row = kv_lora + n_rot;
     if (fmt < 0 || fmt > 3 || (fmt >= 1 && (kv_lora % 32 || n_rot % 2 || row > 1024)) ||
         (fmt >= 2 && (kv_lora != 512 || n_rot != 64))) {
@@ -7515,33 +7527,33 @@ void kv_store(const float* kv, int T, int kv_lora, int n_rot, const float* w, fl
         if (fmt == 1)
             kv_store_q8_kernel<true, BatchPtrs><<<T, 256, 0, s>>>(kv, kv_lora, n_rot, w, eps, pos, base, (uint8_t*) cache, ring,
                                                                   (int) kv_q8_row_bytes(kv_lora, n_rot), hs.tag, (uint32_t*) hs.rows,
-                                                                  hs.htag, hs.hidx, hs.hres, bp);
+                                                                  hs.htag, hs.hidx, hs.hres, rp, bp);
         else if (fmt == 2)
             kv_store_4bit_kernel<2, true, BatchPtrs><<<T, 256, 0, s>>>(kv, kv_lora, n_rot, w, eps, pos, base, (uint8_t*) cache, ring,
                                                                        (int) kv_row_bytes(2, kv_lora, n_rot), hs.tag, (uint32_t*) hs.rows,
-                                                                       hs.htag, hs.hidx, hs.hres, bp);
+                                                                       hs.htag, hs.hidx, hs.hres, rp, bp);
         else if (fmt == 3)
             kv_store_4bit_kernel<3, true, BatchPtrs><<<T, 256, 0, s>>>(kv, kv_lora, n_rot, w, eps, pos, base, (uint8_t*) cache, ring,
                                                                        (int) kv_row_bytes(3, kv_lora, n_rot), hs.tag, (uint32_t*) hs.rows,
-                                                                       hs.htag, hs.hidx, hs.hres, bp);
+                                                                       hs.htag, hs.hidx, hs.hres, rp, bp);
         else
             kv_store_kernel<true, BatchPtrs><<<T, 256, 0, s>>>(kv, kv_lora, n_rot, w, eps, pos, base, (__half*) cache, ring, hs.tag,
-                                                               (uint32_t*) hs.rows, hs.htag, hs.hidx, hs.hres, bp);
+                                                               (uint32_t*) hs.rows, hs.htag, hs.hidx, hs.hres, rp, bp);
     } else if (fmt == 1) {
         kv_store_q8_kernel<<<T, 256, 0, s>>>(kv, kv_lora, n_rot, w, eps, pos, base, (uint8_t*) cache, ring,
                                              (int) kv_q8_row_bytes(kv_lora, n_rot), hs.tag, (uint32_t*) hs.rows,
-                                             hs.htag, hs.hidx, hs.hres);
+                                             hs.htag, hs.hidx, hs.hres, rp);
     } else if (fmt == 2) {
         kv_store_4bit_kernel<2><<<T, 256, 0, s>>>(kv, kv_lora, n_rot, w, eps, pos, base, (uint8_t*) cache, ring,
                                                   (int) kv_row_bytes(2, kv_lora, n_rot), hs.tag, (uint32_t*) hs.rows,
-                                                  hs.htag, hs.hidx, hs.hres);
+                                                  hs.htag, hs.hidx, hs.hres, rp);
     } else if (fmt == 3) {
         kv_store_4bit_kernel<3><<<T, 256, 0, s>>>(kv, kv_lora, n_rot, w, eps, pos, base, (uint8_t*) cache, ring,
                                                   (int) kv_row_bytes(3, kv_lora, n_rot), hs.tag, (uint32_t*) hs.rows,
-                                                  hs.htag, hs.hidx, hs.hres);
+                                                  hs.htag, hs.hidx, hs.hres, rp);
     } else {
         kv_store_kernel<<<T, 256, 0, s>>>(kv, kv_lora, n_rot, w, eps, pos, base, (__half*) cache, ring, hs.tag,
-                                          (uint32_t*) hs.rows, hs.htag, hs.hidx, hs.hres);
+                                          (uint32_t*) hs.rows, hs.htag, hs.hidx, hs.hres, rp);
     }
     check("kv_store");
 }
@@ -8229,37 +8241,38 @@ void engram_mix_bf16(uint16_t* x16, const float* kv, const float* kv_b, int T, i
     check("engram_mix_bf16");
 }
 void ix_pool(const float* ivg, int ring, int g0, int n, int kpool, int dim, const float* ape, const float* w, float eps,
-             int n_rot, float base, float* pooled, cudaStream_t s, bool f16) {
+             int n_rot, float base, float* pooled, cudaStream_t s, bool f16, const int* rp, int p0) {
     if (n <= 0) return;
     if (f16)
         ix_pool_kernel<__half, __half><<<n, dim, 0, s>>>((const __half*) ivg, ring, g0, kpool, dim, ape, w, eps, n_rot,
-                                                         base, (__half*) pooled);
+                                                         base, (__half*) pooled, rp, p0);
     else
-        ix_pool_kernel<float, float><<<n, dim, 0, s>>>(ivg, ring, g0, kpool, dim, ape, w, eps, n_rot, base, pooled);
+        ix_pool_kernel<float, float><<<n, dim, 0, s>>>(ivg, ring, g0, kpool, dim, ape, w, eps, n_rot, base, pooled, rp,
+                                                       p0);
     check("ix_pool");
 }
 void ix_pool_dev(const float* ivg, int ring, const int* pos, int T, int kpool, int dim, const float* ape, const float* w,
-                 float eps, int n_rot, float base, float* pooled, cudaStream_t s, bool f16) {
+                 float eps, int n_rot, float base, float* pooled, cudaStream_t s, bool f16, const int* rp) {
     if (T <= 0) return;
     const int max_g = (T + kpool - 1) / kpool + 1;
     if (f16)
         ix_pool_dev_kernel<__half, __half><<<max_g, dim, 0, s>>>((const __half*) ivg, ring, pos, T, kpool, dim, ape, w,
-                                                                 eps, n_rot, base, (__half*) pooled);
+                                                                 eps, n_rot, base, (__half*) pooled, rp);
     else
         ix_pool_dev_kernel<float, float><<<max_g, dim, 0, s>>>(ivg, ring, pos, T, kpool, dim, ape, w, eps, n_rot, base,
-                                                               pooled);
+                                                               pooled, rp);
     check("ix_pool_dev");
 }
 void ix_pool_dev_batch(const BatchPtrs& ivgs, int ring, const int* pos, int T, int kpool, int dim, const float* ape,
                        const float* w, float eps, int n_rot, float base, const BatchPtrs& pooleds, cudaStream_t s,
-                       bool f16) {
+                       bool f16, const int* rp) {
     if (T <= 0 || kpool > 8 || dim > 1024) return;
     if (f16)
         ix_pool_dev_batch_kernel<__half, __half><<<dim3(1u, (unsigned) T), dim, 0, s>>>(
-            ivgs, ring, pos, kpool, dim, ape, w, eps, n_rot, base, pooleds);
+            ivgs, ring, pos, kpool, dim, ape, w, eps, n_rot, base, pooleds, rp);
     else
         ix_pool_dev_batch_kernel<float, float><<<dim3(1u, (unsigned) T), dim, 0, s>>>(
-            ivgs, ring, pos, kpool, dim, ape, w, eps, n_rot, base, pooleds);
+            ivgs, ring, pos, kpool, dim, ape, w, eps, n_rot, base, pooleds, rp);
     check("ix_pool_dev_batch");
 }
 void kv_copy_rows(const uint8_t* cache, uint8_t* dst, const int* pos, int T, size_t rb, cudaStream_t s) {

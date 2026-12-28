@@ -81,16 +81,19 @@ bool hc_post_norm_part(float* x, int T, int hc, int E, const float* y, const flo
 /// (hc_pre with norm_w: cur is the RMS norm of the mix with that weight - the layer's attn_norm / ffn_norm folded in)
 
 /// RoPE (ggml's NORM: consecutive pairs) in place over dims [off, off + n_rot) of every head: x[t][h][ld], h < nh,
-/// theta = pos[t] base^(-i / n_rot)
-void rope(float* x, int T, int nh, size_t ld, size_t ldt, int off, int n_rot, const int* pos, float base, cudaStream_t s);
+/// theta = pos[t] base^(-i / n_rot).  rp (here and below; null: a conversation without pictures): the rows' M-RoPE
+/// positions [T][6] - time, row and column of the token, then of its indexer group's first member - that the rotation
+/// takes instead of pos; pos stays the token's place in the cache
+void rope(float* x, int T, int nh, size_t ld, size_t ldt, int off, int n_rot, const int* pos, float base, cudaStream_t s,
+          const int* rp = nullptr);
 /// Rotate q_pe in q [T][nh][ld] at [off..off+n_rot) and store directly as FP16 into qcat16 [T*nh][ldq] at [kl..kl+n_rot)
 void rope_copy_f16(const float* q, int T, int nh, size_t ld, int off, int n_rot, const int* pos, float base,
-                   uint16_t* qcat16, size_t ldq, int kl, cudaStream_t s);
+                   uint16_t* qcat16, size_t ldq, int kl, cudaStream_t s, const int* rp = nullptr);
 /// A window's queries q [T][H][k] (k = nope + n_rot = 256) in one launch: rope over the last n_rot of each head, those
 /// rotated values into qcat [T H][ldq] at column kl (copy_cols), and the first nope values' int8 rows for k_b
 /// (q8_heads' layout).  false: not these shapes - nothing done (rope, q8_heads and copy_cols instead)
 bool rope_q8_copy(float* q, int T, int H, int k, int nope, int n_rot, const int* pos, float base, float* qcat, size_t ldq,
-                  int kl, Q8Out q8, cudaStream_t s);
+                  int kl, Q8Out q8, cudaStream_t s, const int* rp = nullptr);
 
 /// The latent cache rows of a window: kv [T][kv_lora + rope] (the kv_a output) -> cache row slot(pos) as F16: the first
 /// kv_lora normed (w, eps), the rest rotated at pos (base); slot = pos % ring (ring 0: pos).  q8: the row in 8 bits
@@ -130,7 +133,7 @@ void kv_hidx(const int* set, int n_set, const int* drop, int n_drop, int* hidx, 
 /// (H256-rotated, quantized latent + untouched F16 k_pe).
 void kv_store(const float* kv, int T, int kv_lora, int n_rot, const float* w, float eps, const int* pos, float base,
               uint16_t* cache, int ring, cudaStream_t s, int fmt = 0, const KvHost& hs = KvHost{},
-              const BatchPtrs* caches = nullptr);
+              const BatchPtrs* caches = nullptr, const int* rp = nullptr);
 /// The picked rows of a sub-batch side by side: dst[t * ldk + j] = the cache row (row_bytes bytes, F16 or 8-bit: as
 /// stored) of position keys[t * ldk + j], j < nk[t] - the attention then reads dst as a cache of consecutive rows
 /// (lo[t] = t * ldk), each row fetched once whichever heads read it.
@@ -273,16 +276,18 @@ void engram_mix_bf16(uint16_t* x16, const float* kv, const float* kv_b, int T, i
 
 /// The indexer's pooled keys.  ivg ring [R][2 dim] (each token's value | gate row at slot pos % R): the groups g of
 /// [g0, g0 + n) -> pooled[g] = rope(rmsnorm(sum_k softmax_k(gate_k + ape[k]) value_k) w) at position kpool g
+/// (rp: the window's, its first row at position p0; a group's last member is in the window)
 /// (f16: pooled and the ivg ring hold F16 values - --kv q8's -, their rows half as many floats apart)
 void ix_pool(const float* ivg, int ring, int g0, int n, int kpool, int dim, const float* ape, const float* w, float eps,
-             int n_rot, float base, float* pooled, cudaStream_t s, bool f16 = false);
+             int n_rot, float base, float* pooled, cudaStream_t s, bool f16 = false, const int* rp = nullptr, int p0 = 0);
 /// CUDA-graph-safe ix_pool reading g0 = pos[0] / kpool, g1 = (pos[T-1] + 1) / kpool on device.
 void ix_pool_dev(const float* ivg, int ring, const int* pos, int T, int kpool, int dim, const float* ape, const float* w,
-                 float eps, int n_rot, float base, float* pooled, cudaStream_t s, bool f16 = false);
+                 float eps, int n_rot, float base, float* pooled, cudaStream_t s, bool f16 = false,
+                 const int* rp = nullptr);
 /// Batched multi-session ix_pool_dev (one block per slot t < T; updates pool g = pos[t] / kpool when (pos[t]+1) % kpool == 0).
 void ix_pool_dev_batch(const BatchPtrs& ivgs, int ring, const int* pos, int T, int kpool, int dim, const float* ape,
                        const float* w, float eps, int n_rot, float base, const BatchPtrs& pooleds, cudaStream_t s,
-                       bool f16 = false);
+                       bool f16 = false, const int* rp = nullptr);
 /// CUDA-graph-safe copy of T KV cache rows at positions pos[0..T-1] into contiguous dst (device or mapped host).
 void kv_copy_rows(const uint8_t* cache, uint8_t* dst, const int* pos, int T, size_t rb, cudaStream_t s);
 /// Each token's scores over the pools it sees (g < nv[t] = pos[t] / kpool): score[t][g] = sum_h relu(q[t][h] . pk[g])
@@ -652,7 +657,7 @@ void pack_heads_f16(const void* x, bool in_f16, size_t ldt, size_t ldh, int T, i
 void sigmoid_mul_f16_to_f16(const uint16_t* x16, int ldx, const void* g, int ldg, bool g_f16, uint16_t* out16,
                             int T, int K, int ldo, cudaStream_t s);
 void rope_copy_f16_in16(const uint16_t* q16, size_t ldt, int T, int nh, size_t ld, int off, int n_rot, const int* pos,
-                        float base, uint16_t* qcat16, size_t ldq, int kl, cudaStream_t s);
+                        float base, uint16_t* qcat16, size_t ldq, int kl, cudaStream_t s, const int* rp = nullptr);
 void swiglu_f16_to_f16(const uint16_t* g16, const uint16_t* u16, int ldg, int T, int K, uint16_t* out16, int ldo,
                        cudaStream_t s);
 bool rdna_gemm_f32_tn(const float* W, int ldW, int N, int K, const float* X, int ldX, int T, float* Y, int ldY,
@@ -701,7 +706,7 @@ inline void pack_heads_f16(const void*, bool, size_t, size_t, int, int, int, uin
 inline void sigmoid_mul_f16_to_f16(const uint16_t*, int, const void*, int, bool, uint16_t*, int, int, int,
                                    cudaStream_t) {}
 inline void rope_copy_f16_in16(const uint16_t*, size_t, int, int, size_t, int, int, const int*, float, uint16_t*,
-                               size_t, int, cudaStream_t) {}
+                               size_t, int, cudaStream_t, const int* = nullptr) {}
 inline void swiglu_f16_to_f16(const uint16_t*, const uint16_t*, int, int, int, uint16_t*, int, cudaStream_t) {}
 inline bool rdna_gemm_f32_tn(const float*, int, int, int, const float*, int, int, float*, int, float, float,
                              cudaStream_t, int = 1, long long = 0, long long = 0, long long = 0) {

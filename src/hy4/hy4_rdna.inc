@@ -920,7 +920,7 @@ hy4_sigmoid_mul_f16_to_f16_kernel(const uint16_t* __restrict__ x16, int ldx, con
 __global__ void __launch_bounds__(256)
 hy4_rope_copy_f16_in16_kernel(const uint16_t* __restrict__ q16, size_t ldt, int T, int nh, size_t ld, int off,
                               int n_rot, const int* __restrict__ pos, float base, uint16_t* __restrict__ qcat16,
-                              size_t ldq, int kl) {
+                              size_t ldq, int kl, const int* __restrict__ rp) {
     const int half = n_rot / 2;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= nh * half) return;
@@ -929,7 +929,7 @@ hy4_rope_copy_f16_in16_kernel(const uint16_t* __restrict__ q16, size_t ldt, int 
         const uint32_t w = *(const uint32_t*) (q16 + (size_t) t * ldt + (size_t) h * ld + off + 2 * p);
         const __half2 in2 = *(const __half2*) &w;
         float a = __low2float(in2), b = __high2float(in2);
-        rope_pair(a, b, (float) pos[t], p, n_rot, base);
+        rope_pair(a, b, rope_at(rp, t, p, pos[t]), p, n_rot, base);
         const __half2 h2 = __floats2half2_rn(a, b);
         const size_t r = (size_t) t * (size_t) nh + (size_t) h;
         *(uint32_t*) (qcat16 + r * ldq + kl + 2 * p) = *(const uint32_t*) &h2;
@@ -1219,11 +1219,11 @@ void sigmoid_mul_f16_to_f16(const uint16_t* x16, int ldx, const void* g, int ldg
 }
 
 void rope_copy_f16_in16(const uint16_t* q16, size_t ldt, int T, int nh, size_t ld, int off, int n_rot, const int* pos,
-                        float base, uint16_t* qcat16, size_t ldq, int kl, cudaStream_t s) {
+                        float base, uint16_t* qcat16, size_t ldq, int kl, cudaStream_t s, const int* rp) {
     if (T <= 0 || nh <= 0 || n_rot <= 0) return;
     const int n = nh * (n_rot / 2);
     hy4_rope_copy_f16_in16_kernel<<<dim3((unsigned) ((n + 255) / 256), (unsigned) std::min(T, 65535)), 256, 0, s>>>(
-        q16, ldt, T, nh, ld, off, n_rot, pos, base, qcat16, ldq, kl);
+        q16, ldt, T, nh, ld, off, n_rot, pos, base, qcat16, ldq, kl, rp);
     check("rope_copy_f16_in16");
 }
 

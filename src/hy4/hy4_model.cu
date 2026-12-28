@@ -35,6 +35,7 @@
 #include "hy4_dfly_graph.hpp"
 #include "hy4_tp_ffn0.hpp"
 #include "hy4_pack.hpp"
+#include "hy4_picture_pos.hpp"
 #include "hy4_plan.hpp"
 #include "hy4_kv_quant.hpp"   // KvFmt / kv_row_bytes / fmt_name: the cache row format framework
 #include "hy4_kv_slot_host.hpp"
@@ -543,6 +544,8 @@ struct Gpu {
     int *grp_start = nullptr, *grp_ent = nullptr, *n_groups = nullptr;
     // attention
     float* ws = nullptr;
+    int* rp0 = nullptr;         // (a conversation with pictures: the rows' M-RoPE positions [6] beside pos ...
+    const int* rp = nullptr;    //  ... - null in every other one: hy4_picture_pos.hpp, rp_up)
     int *pos = nullptr, *lo = nullptr, *nk = nullptr, *keys = nullptr, *knk = nullptr;
     // the indexer
     float *iq = nullptr, *ik = nullptr, *ivt = nullptr, *wt = nullptr, *score = nullptr;
@@ -792,7 +795,9 @@ struct Model::Impl {
         int T = 0, want = 0, p_bkt = 0;
         bool abl = false, ix_all = false, greedy_top = false, is_batch = false;
         uint64_t bkey = 0;
+        bool pics = false;   // (rp_on: the rotations read gp.rp)
         bool operator<(const HsGraphKey& o) const {
+            if (pics != o.pics) return pics < o.pics;
             if (T != o.T) return T < o.T;
             if (want != o.want) return want < o.want;
             if (p_bkt != o.p_bkt) return p_bkt < o.p_bkt;
@@ -1515,6 +1520,39 @@ struct Model::Impl {
     long long vis_lent_n = 0, vis_own_n = 0;   // (pictures read in the scratch / in an allocation of their own)
     int vis_tok = -1, vis_tok_map = -1;  // (the image token's n-gram map entry before the tower took it)
     std::vector<Model::Image> imgs;      // the request's pictures (their positions' rows)
+    // The rows' M-RoPE positions (hy4_picture_pos.hpp) beside h_pos: only a conversation with pictures has them - gp.rp is
+    // null in every other, whose rotations read pos as before.  HY4_PICTURE_POS=0: a picture's tokens numbered as text.
+    int* h_rp = nullptr;                 // pinned [Tc + W][6]: a window's, then the drafter's block's
+    int rp_T = 0;                        // (the window's rows in it)
+    const std::vector<Model::Image>& imgs_of(int t) const {   // (a batched window's row: its own conversation's)
+        if (batch_n == 0 || batch_slots[t].seq == cur_) return imgs;
+        return sessions_[(size_t) batch_slots[t].seq].imgs;
+    }
+    bool rp_on() const {
+        static const bool env = !(std::getenv("HY4_PICTURE_POS") && std::atoi(std::getenv("HY4_PICTURE_POS")) == 0);
+        if (!env) return false;
+        for (int t = 0; t < std::max(1, batch_n); ++t)
+            if (!imgs_of(t).empty()) return true;
+        return false;
+    }
+    void rp_fill(const int* hp, int T, bool window = true) {
+        if (window) rp_T = T;
+        if (!rp_on()) return;
+        int* r = h_rp + (window ? 0 : (size_t) 6 * Tc);
+        for (int t = 0; t < T; ++t, r += 6) {
+            const auto& im = window && batch_n > 0 ? imgs_of(t) : imgs;
+            picture_pos(im, hp[t], r);
+            picture_pos(im, hp[t] / g.ix_kpool * g.ix_kpool, r + 3);
+        }
+    }
+    // (the rows off .. off + T - 1 of what rp_fill made, to the GPU that takes their positions; none: gp.rp null)
+    bool rp_up(Gpu& gp, int T, cudaStream_t s, int off = 0, bool window = true) {
+        gp.rp = nullptr;
+        if (!rp_on()) return true;
+        gp.rp = gp.rp0;
+        const int* r = h_rp + (size_t) 6 * ((window ? 0 : Tc) + off);
+        return cudaMemcpyAsync(gp.rp0, r, sizeof(int) * 6 * (size_t) T, cudaMemcpyHostToDevice, s) == cudaSuccess;
+    }
     // the embeddings of positions p0 .. p0 + T - 1 that are a picture's image tokens: its rows (dst [T][E])
     void image_rows(int64_t p0, int T, float* dst) const {
         const int E = g.n_embd;
@@ -1975,6 +2013,7 @@ struct Model::Impl {
         if (h_egs) cudaFreeHost(h_egs);
         if (eg_dump) std::fclose(eg_dump);
         if (h_pos) cudaFreeHost(h_pos);
+        if (h_rp) cudaFreeHost(h_rp);
         if (h_emb) cudaFreeHost(h_emb);
         if (df.h_emb) cudaFreeHost(df.h_emb);
         if (df.h_kv) cudaFreeHost(df.h_kv);
@@ -6066,7 +6105,7 @@ struct Model::Impl {
                take(gp.grp_start, 16 * W + 2) && take(gp.grp_ent, 16 * W) &&
                take(gp.n_groups, 1) &&
                take(gp.ws, k::attn_ws_floats(kSub, (int) H, g.kv_lora, (int) maxk)) &&
-               take(gp.pos, 3 * Tp) && take(gp.keys, As * maxk) && take(gp.knk, As) &&
+               take(gp.pos, 3 * Tp) && (!o.vision || take(gp.rp0, 6 * Tp)) && take(gp.keys, As * maxk) && take(gp.knk, As) &&
                take(gp.iq, As * g.ix_heads * g.ix_dim) && take(gp.ik, As * g.ix_dim) &&
                take(gp.ivt, As * 2 * g.ix_dim) && take(gp.wt, As * g.ix_heads) &&
                take(gp.score, (size_t) kSub * npool) && take(gp.eg_rows, As * egc * eg_elem_bytes()) &&
@@ -6973,6 +7012,7 @@ struct Model::Impl {
                          cudaHostAllocPortable | cudaHostAllocMapped));
         CK(cudaHostAlloc(&h_valid, sizeof(float) * Tc, cudaHostAllocPortable | cudaHostAllocMapped));
         CK(cudaMallocHost(&h_pos, sizeof(int) * 3 * Tc));
+        if (o.vision) CK(cudaMallocHost(&h_rp, sizeof(int) * 6 * (size_t) (Tc + W)));
         // the routed experts in VRAM (INFO vram_slots): the layer split's per layer (n_res); tensor parallel's L holds
         // none - its members (TL) and helpers hold every expert's slices, so they are counted there
         int n_partial = 0, n_res = 0, n_all = 0;
@@ -9228,7 +9268,7 @@ struct Model::Impl {
             bool ok2 = l.ix ? mm_multi(gp, {{&l.kv_a, gp.kvr, (size_t) KR}, {&l.ix_k, gp.ik, (size_t) g.ix_dim}}, gp.xa, E, T)
                             : mm(gp, l.kv_a, gp.xa, E, T, gp.kvr, (size_t) KR);
             k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, (int) kv_fmt,
-                        l.hs_store(cur_));
+                        l.hs_store(cur_), nullptr, gp.rp);
             if (l.res > 0) l.hi = std::max(l.hi, p0 + T);
             if (l.ix) {
                 const int D = g.ix_dim, KP = g.ix_kpool;
@@ -9239,7 +9279,7 @@ struct Model::Impl {
                 const int64_t last = p0 + T - 1, g0 = p0 / KP, g1 = (last + 1) / KP;
                 if (g1 > g0)
                     k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
-                               l.pooled, s, kv_8bit());
+                               l.pooled, s, kv_8bit(), gp.rp, (int) p0);
             }
             if (!ok2) err = "layer " + std::to_string(l.il) + ": a GEMV the kernels do not take";
             return ok2;
@@ -9290,10 +9330,10 @@ struct Model::Impl {
                 for (int b = 0; b < T; ++b)
                     bc.p[b] = sessions_[(size_t) batch_slots[b].seq].caches[(size_t) l.cache_idx].kv;
                 k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, nullptr, l.ring, gp.s4, (int) kv_fmt,
-                            k::KvHost{}, &bc);
+                            k::KvHost{}, &bc, gp.rp);
             } else {
                 k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, gp.s4,
-                            (int) kv_fmt, l.hs_store(cur_));
+                            (int) kv_fmt, l.hs_store(cur_), nullptr, gp.rp);
             }
             CK(cudaEventRecord(gp.evj, gp.s4));
             ok = ok && mm(gp, l.q_a, gp.xa, E, T, gp.qa, (size_t) g.q_lora, 1.0f, xa_pre);
@@ -9363,7 +9403,7 @@ struct Model::Impl {
         bool split_ov_done = false;
         if (split_ov) {
             ok = ok && mm(gp, l.ix_q_b, gp.qr, g.q_lora, T, gp.iq, (size_t) ix_IH * ix_D, 1.0f, false);
-            k::rope(gp.iq, T, ix_IH, ix_D, (size_t) ix_IH * ix_D, ix_D - R, R, gp.pos, l.base, s);
+            k::rope(gp.iq, T, ix_IH, ix_D, (size_t) ix_IH * ix_D, ix_D - R, R, gp.pos, l.base, s, gp.rp);
             k::rmsnorm(gp.ik, ix_D, T, ix_D, l.ix_k_norm, g.eps, gp.ik, ix_D, s);
             ok = ok && mm_multi(gp, {{&l.ix_val, gp.ivt, (size_t) 2 * ix_D}, {&l.ix_gate, gp.ivt + ix_D, (size_t) 2 * ix_D}},
                                 gp.ik, ix_D, T, false);
@@ -9371,7 +9411,7 @@ struct Model::Impl {
             const int64_t last = p0 + T - 1, g0 = p0 / ix_KP, g1 = (last + 1) / ix_KP;
             if (g1 > g0)
                 k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), ix_KP, ix_D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
-                           l.pooled, s, kv_8bit());
+                           l.pooled, s, kv_8bit(), gp.rp, (int) p0);
             if (!ix_proj_grouped)
                 ok = ok && mm(gp, l.ix_proj, gp.xa, E, T, gp.wt, ix_IH, 1.0f / std::sqrt((float) ix_D * ix_IH));
             const bool gemm_ix = ix_gemm != 0 && p0 + T > (int64_t) ix_gemm_from && (ix_gemm == 16 || !kv_8bit()) &&
@@ -9453,18 +9493,19 @@ struct Model::Impl {
                 for (int b = 0; b < T; ++b)
                     bc.p[b] = sessions_[(size_t) batch_slots[b].seq].caches[(size_t) l.cache_idx].kv;
                 k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, nullptr, l.ring, s, (int) kv_fmt,
-                            k::KvHost{}, &bc);
+                            k::KvHost{}, &bc, gp.rp);
             } else {
                 for (int b = 0; b < T; ++b) {
                     SessionCache& sc = sessions_[(size_t) batch_slots[b].seq].caches[(size_t) l.cache_idx];
                     k::kv_store(gp.kvr + (size_t) b * KR, 1, KL, R, l.kv_a_norm, g.eps, gp.pos + b, l.base, sc.kv,
-                                l.res, s, (int) kv_fmt, hs_store_for(l, sc, batch_slots[b]));
+                                l.res, s, (int) kv_fmt, hs_store_for(l, sc, batch_slots[b]), nullptr,
+                                gp.rp ? gp.rp + 6 * b : nullptr);
                     sc.hi = std::max(sc.hi, batch_slots[b].pos + 1);
                 }
             }
         } else if (!afork) {
             k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, (int) kv_fmt,
-                        l.hs_store(cur_));
+                        l.hs_store(cur_), nullptr, gp.rp);
         }
         if (!batch_n && df.on && df.tp_shadow && (tp <= 1 || tpm == 0) && !l.ext && l.res == 0) {
             const int dsl = df.slot(l.il);
@@ -9532,17 +9573,17 @@ struct Model::Impl {
         //  launch - else the three)
         const bool kb_pre = !attn_f16_ok && f8 && l.k_b.k == nope && l.k_b.type != kF32 && l.k_b.type != kBF16 &&
                             k::rope_q8_copy(gp.q, T, H, g.k_mla, nope, R, gp.pos, l.base, gp.qcat, (size_t) KR, KL,
-                                            q8o(true, gp.xq, gp.xd), s);
+                                            q8o(true, gp.xq, gp.xd), s, gp.rp);
         if (attn_f16_ok) {
             if (hip_qb_f16) {
                 ok = ok && mm_heads(gp, l.k_b, gp.q, ldq_qb, g.k_mla, T, H, gp.qcat, (size_t) H * KR, KR, false, true,
                                     true);
                 k::rope_copy_f16_in16((const uint16_t*) gp.q, ldq_qb, T, H, g.k_mla, nope, R, gp.pos, l.base,
-                                      (uint16_t*) gp.qcat, (size_t) KR, KL, s);
+                                      (uint16_t*) gp.qcat, (size_t) KR, KL, s, gp.rp);
             } else {
                 ok = ok && mm_heads(gp, l.k_b, gp.q, (size_t) H * g.k_mla, g.k_mla, T, H, gp.qcat, (size_t) H * KR, KR,
                                     false, false, true);
-                k::rope_copy_f16(gp.q, T, H, g.k_mla, nope, R, gp.pos, l.base, (uint16_t*) gp.qcat, (size_t) KR, KL, s);
+                k::rope_copy_f16(gp.q, T, H, g.k_mla, nope, R, gp.pos, l.base, (uint16_t*) gp.qcat, (size_t) KR, KL, s, gp.rp);
             }
 #if !defined(MAYA_USE_HIP)
             if (attn_fp8_ok) {
@@ -9551,7 +9592,7 @@ struct Model::Impl {
             }
 #endif
         } else {
-            if (!kb_pre) k::rope(gp.q, T, H, g.k_mla, (size_t) H * g.k_mla, nope, R, gp.pos, l.base, s);
+            if (!kb_pre) k::rope(gp.q, T, H, g.k_mla, (size_t) H * g.k_mla, nope, R, gp.pos, l.base, s, gp.rp);
             dbg("q_pe", l.il, gp, gp.q, (size_t) T * H, g.k_mla, R, nope);
             ok = ok && mm_heads(gp, l.k_b, gp.q, (size_t) H * g.k_mla, g.k_mla, T, H, gp.qcat, (size_t) H * KR, KR, kb_pre);
             if (!kb_pre) k::copy_cols(gp.q + nope, g.k_mla, gp.qcat + KL, KR, T * H, R, s);
@@ -9586,7 +9627,7 @@ struct Model::Impl {
             }
             if (!all_ix_all) {
                 ok = ok && mm(gp, l.ix_q_b, gp.qr, g.q_lora, T, gp.iq, (size_t) IH * D, 1.0f, false);
-                k::rope(gp.iq, T, IH, D, (size_t) IH * D, D - R, R, gp.pos, l.base, s);
+                k::rope(gp.iq, T, IH, D, (size_t) IH * D, D - R, R, gp.pos, l.base, s, gp.rp);
             }
             const bool ik_pre = k::rmsnorm(gp.ik, D, T, D, l.ix_k_norm, g.eps, gp.ik, D, s, q8o(f8, gp.xq, gp.xd));
             ok = ok && mm_multi(gp, {{&l.ix_val, gp.ivt, (size_t) 2 * D}, {&l.ix_gate, gp.ivt + D, (size_t) 2 * D}},
@@ -9604,7 +9645,7 @@ struct Model::Impl {
             }
             k::store_rows(gp.ivt, T, 2 * D, nullptr, ring, gp.pos, s, kv_8bit(), &bivg);
             k::ix_pool_dev_batch(bivg, ring, gp.pos, T, KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base, bpool, s,
-                                 kv_8bit());
+                                 kv_8bit(), gp.rp);
             if (all_ix_all && !any_wrapped) {
                 k::pos_plus1(gp.pos, T, gp.knk, s);
                 k::attention(gp.qcat, T, H, KL, R, nullptr, 0, nullptr, 0, nullptr, gp.knk, maxk, scale, l.sinks,
@@ -9678,7 +9719,7 @@ struct Model::Impl {
             if (!split_ov_done && !ix_all) {
                 // (forked: qr's int8 rows are the norm's second copy; ik's are its norm's own, forked or not)
                 ok = ok && mm(gi, l.ix_q_b, gp.qr, g.q_lora, T, gp.iq, (size_t) IH * D, 1.0f, fork && fork8 && qr_pre);
-                k::rope(gp.iq, T, IH, D, (size_t) IH * D, D - R, R, gp.pos, l.base, si);
+                k::rope(gp.iq, T, IH, D, (size_t) IH * D, D - R, R, gp.pos, l.base, si, gp.rp);
             }
             if (!split_ov_done) {
                 const bool ik_pre = k::rmsnorm(gp.ik, D, T, D, l.ix_k_norm, g.eps, gp.ik, D, si, q8o(f8, gi.xq, gi.xd));
@@ -9692,10 +9733,10 @@ struct Model::Impl {
                 const int64_t last = p0 + T - 1, g0 = p0 / KP, g1 = (last + 1) / KP;
                 if ((t_tp_cap || hs_capturing) && T <= W)
                     k::ix_pool_dev(l.ivg, ring, gp.pos, T, KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base, l.pooled, si,
-                                   kv_8bit());
+                                   kv_8bit(), gp.rp);
                 else if (g1 > g0)
                     k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
-                               l.pooled, si, kv_8bit());
+                               l.pooled, si, kv_8bit(), gp.rp, (int) p0);
                 if (!ix_all && !ix_proj_grouped) {
                     ok = ok && mm(gi, l.ix_proj, gp.xa, E, T, gp.wt, IH, 1.0f / std::sqrt((float) D * IH));
                     dbg("indexer_weights", l.il, gp, gp.wt, T, IH);
@@ -14916,6 +14957,7 @@ struct Model::Impl {
                 const int ts = std::min(A, T - r0);
                 Gpu gs = hg;
                 gs.pos = hg.pos + r0;
+                if (hg.rp) gs.rp = hg.rp + 6 * r0;
                 float* const saved_hin = mtp_hin;
                 mtp_hin = saved_hin + (size_t) r0 * E;
                 const bool ok_sub = mtp_forward(ids + r0, ts, p0 + r0, 0, err, head, &gs, no_head, emb_off + r0);
@@ -15055,6 +15097,10 @@ struct Model::Impl {
             const int nT = (int) std::min<int64_t>(upto - a, step);
             for (int t = 0; t < nT; ++t) cpos[t] = (int) (a + t);
             CK(cudaMemcpyAsync(hg.pos, cpos, sizeof(int) * nT, cudaMemcpyHostToDevice, hg.s));
+            const int win_T = rp_T;
+            rp_fill(cpos, nT);
+            rp_T = win_T;
+            if (!rp_up(hg, nT, hg.s)) return false;
             for (int t = 0; t < nT; ) {
                 const int64_t q = a + t;
                 if (q == 0) {
@@ -15073,6 +15119,8 @@ struct Model::Impl {
         }
         if (!pp_hpos) std::copy(pos_save.begin(), pos_save.end(), h_pos);
         CK(cudaMemcpyAsync(hg.pos, pp_hpos ? pp_hpos : h_pos, sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, hg.s));
+        rp_fill(pp_hpos ? pp_hpos : h_pos, rp_T);
+        if (!rp_up(hg, rp_T, hg.s)) return false;
         mtp_done = upto;
         return true;
     }
@@ -15196,6 +15244,8 @@ struct Model::Impl {
             const int64_t q0 = c0 + (int64_t) a;
             for (int t = 0; t < nT; ++t) h_pos[t] = (int) (q0 + t);
             CK(cudaMemcpyAsync(hg.pos, h_pos, sizeof(int) * nT, cudaMemcpyHostToDevice, hg.s));
+            rp_fill(h_pos, nT);
+            if (!rp_up(hg, nT, hg.s)) return false;
             for (int t = 0; t < nT; ) {   // (the trunk's state a position before each row: the ring's, in runs)
                 const int64_t q = q0 + t;
                 if (q == 0) {
@@ -15226,6 +15276,8 @@ struct Model::Impl {
                 if (dprof) tq = now_s();
                 h_pos[0] = (int) (pos + i);
                 CK(cudaMemcpyAsync(hg.pos, h_pos, sizeof(int), cudaMemcpyHostToDevice, hg.s));
+                rp_fill(h_pos, 1);
+                if (!rp_up(hg, 1, hg.s)) return false;
                 if (!mtp_forward(&cur, 1, pos + i, 1, err, &out_draft, nullptr, draft_tp)) return false;
                 if (dprof) dp_q[1] += now_s() - tq;
             }
@@ -15691,9 +15743,14 @@ struct Model::Impl {
         if (!dmp && df.tok_d != nullptr) {
             df.h_ctl[0] = tok; df.h_ctl[1] = (int) pos; df.h_ctl[2] = (int) row; df.h_ctl[3] = (int) ((pos - 1) % ring);
             CK(cudaMemcpyAsync(df.ctl, df.h_ctl, sizeof(int) * 4, cudaMemcpyHostToDevice, s));
+            int bp[W];   // (the block's places: dfly_prep_block makes hg.pos of them on the GPU)
+            for (int t = 0; t < T; ++t) bp[t] = (int) (pos + t);
+            rp_fill(bp, T, false);
+            if (!rp_up(hg, T, s, 0, false)) return false;
             DflyGraphKey gkey{};
             const bool gkey_ok = make_dfly_graph_key(cur_, n, df.n, df.snap, df.snap_nk, hring, [&](int li) {
                 const Layer& dl = df.L[(size_t) li]; return DflyGraphLayerPtrs{dl.kv, dl.res > 0 ? dl.tag : nullptr, dl.res > 0 ? dl.hrows : nullptr}; }, gkey);
+            gkey.rp = hg.rp;   // (a captured graph holds the pointer: null without pictures)
             auto run_body = [&](bool capturing) -> bool {
                 static const bool dfly_prof = std::getenv("HY4_DFLY_PROF") != nullptr;
                 const bool dpr = dfly_prof && !capturing && !(gkey_ok && df.graph_cache.lookup(gkey)) && df.rounds == 5;
@@ -15995,6 +16052,8 @@ struct Model::Impl {
         CK(cudaMemcpyAsync(df.e0, df.x, rb, cudaMemcpyDeviceToDevice, s));
         for (int t = 0; t < T; ++t) h_pos[t] = (int) (pos + t);
         CK(cudaMemcpyAsync(hg.pos, h_pos, sizeof(int) * T, cudaMemcpyHostToDevice, s));
+        rp_fill(h_pos, T, false);
+        if (!rp_up(hg, T, s, 0, false)) return false;
         // the trunk's state at pos - 1 into the first row (and rows 1..2 under fuse012)
         const float* hl = hring + (size_t) ((pos - 1) % ring) * E;
         k::rmsnorm(df.x, E, 1, E, df.enorm, g.eps, df.in, 2 * (size_t) E, s);
@@ -16551,6 +16610,7 @@ struct Model::Impl {
             hp[Tc + t] = (int) std::max<int64_t>(0, p - g.n_swa + 1);
             hp[2 * Tc + t] = (int) (p - hp[Tc + t] + 1);
         }
+        rp_fill(hp, T);
         return true;
     }
     // Peer GPU worker loop for helper split: runs each MoE layer's cold routed experts in parallel with Lead.
@@ -17153,7 +17213,7 @@ struct Model::Impl {
                 const int n_pool = ix_all ? 0 : (int) (last_p / g.ix_kpool);
                 const int npool_ld = (int) (o.max_ctx / g.ix_kpool + 1);
                 const int p_bkt = n_pool == 0 ? 0 : std::min(npool_ld, ((n_pool + 63) / 64) * 64);
-                const HsGraphKey key{T, want, p_bkt, ablating(), ix_all, greedy_top, batch_n > 0, bkey};
+                const HsGraphKey key{T, want, p_bkt, ablating(), ix_all, greedy_top, batch_n > 0, bkey, rp_on()};
                 Gpu& lgp = G[(size_t) g_lead_idx];
                 CK(cudaSetDevice(lgp.dev));
                 auto it = hs_lead_graphs.find(key);
@@ -17175,6 +17235,7 @@ struct Model::Impl {
                         cap_ok = cudaMemcpyAsync(lgp.pos, h_pos, sizeof(int) * T, cudaMemcpyHostToDevice, lgp.s) == cudaSuccess &&
                                  cudaMemcpyAsync(lgp.lo, h_pos + Tc, sizeof(int) * T, cudaMemcpyHostToDevice, lgp.s) == cudaSuccess &&
                                  cudaMemcpyAsync(lgp.nk, h_pos + 2 * Tc, sizeof(int) * T, cudaMemcpyHostToDevice, lgp.s) == cudaSuccess &&
+                                 rp_up(lgp, T, lgp.s) &&
                                  cudaMemcpyAsync(lgp.cur, h_x, sizeof(float) * T * E, cudaMemcpyHostToDevice, lgp.s) == cudaSuccess;
                         if (cap_ok) k::expand_streams(lgp.cur, T, hc, E, lgp.x, lgp.s);
                         lgp.hc_part_ready = false;
@@ -17305,6 +17366,7 @@ struct Model::Impl {
             Gpu& gp = G[(size_t) hs_lead];
             CK(cudaSetDevice(gp.dev));
             CK(cudaMemcpyAsync(gp.pos, h_pos, sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, gp.s));
+            if (!rp_up(gp, T, gp.s)) return false;
             CK(cudaMemcpyAsync(gp.cur, h_x, sizeof(float) * T * E, cudaMemcpyHostToDevice, gp.s));
             k::expand_streams(gp.cur, T, hc, E, gp.x, gp.s);
 
@@ -17327,13 +17389,16 @@ struct Model::Impl {
                 const int r0 = h * T0, Th = h == 0 ? T0 : T1;
                 float* const sx = gp.x;
                 int* const sp = gp.pos;
+                const int* const srp = gp.rp;
                 gp.x = sx + (size_t) r0 * hc * E;
                 gp.pos = sp + r0;
+                if (srp) gp.rp = srp + 6 * r0;
                 bool ok_h = true;
                 if (l.eg >= 0 && !engram(l, gp, Th, err, r0)) ok_h = false;
                 if (ok_h && !attention(l, gp, Th, p0 + r0, err)) ok_h = false;
                 gp.x = sx;
                 gp.pos = sp;
+                gp.rp = srp;
                 return ok_h;
             };
             // Lead dense layers (L[0 .. n_dense_lead-1]) on XTX alone
@@ -17343,12 +17408,15 @@ struct Model::Impl {
                     const int r0 = h * T0, Th = h == 0 ? T0 : T1;
                     float* const sx = gp.x;
                     int* const sp = gp.pos;
+                    const int* const srp = gp.rp;
                     gp.x = sx + (size_t) r0 * hc * E;
                     gp.pos = sp + r0;
+                    if (srp) gp.rp = srp + 6 * r0;
                     const bool ok_d = (l.eg < 0 || engram(l, gp, Th, err, r0)) &&
                                       attention(l, gp, Th, p0 + r0, err) && ffn(l, gp, Th, err);
                     gp.x = sx;
                     gp.pos = sp;
+                    gp.rp = srp;
                     if (!ok_d) { hs_stop(false); return false; }
                 }
             }
@@ -17420,7 +17488,8 @@ struct Model::Impl {
                     (T <= W ? (cudaMemcpyAsync(gp.pos, h_pos, sizeof(int) * T, cudaMemcpyHostToDevice, gp.s) == cudaSuccess &&
                                cudaMemcpyAsync(gp.lo, h_pos + Tc, sizeof(int) * T, cudaMemcpyHostToDevice, gp.s) == cudaSuccess &&
                                cudaMemcpyAsync(gp.nk, h_pos + 2 * Tc, sizeof(int) * T, cudaMemcpyHostToDevice, gp.s) == cudaSuccess)
-                            : cudaMemcpyAsync(gp.pos, h_pos, sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, gp.s) == cudaSuccess);
+                            : cudaMemcpyAsync(gp.pos, h_pos, sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, gp.s) == cudaSuccess) &&
+                    rp_up(gp, T, gp.s);
                 if (!pos_ok) {
                     err = "GPU " + std::to_string(gp.dev) + ": host-to-device copy failed";
                     hs_stop(false);
@@ -17466,6 +17535,7 @@ struct Model::Impl {
                     gs.x = gp.x + (size_t) r0 * hc * E;
                     gs.pos = gp.pos + r0;   // (its three arrays Tc apart: the sub-chunk's rows of each)
                     gs.row0 = r0;
+                    if (gp.rp) gs.rp = gp.rp + 6 * r0;
                     if (l.eg >= 0 && !engram(l, gs, ts, err, r0)) { hs_stop(false); return false; }
                     if (!attention(l, gs, ts, p0 + r0, err)) { hs_stop(false); return false; }
                     if (l.dense && !ffn(l, gs, ts, err)) { hs_stop(false); return false; }
@@ -17578,6 +17648,7 @@ struct Model::Impl {
         }
         if (cur != head_gpu) {   // (the final state and the positions: the head's GPU may hold no layer)
             CK(cudaMemcpyAsync(hg.pos, h_pos, sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, hg.s));
+            if (!rp_up(hg, T, hg.s)) return false;
             if (!hand_off(cur, head_gpu, hg.x, G[(size_t) cur].x, sizeof(float) * T * hc * E, err)) {
                 hs_stop(false);
                 return false;
@@ -17785,6 +17856,8 @@ struct Model::Impl {
             const double tm = prof ? (cudaStreamSynchronize(hg.s), now_s()) : 0.0;
             if (mtp_async && T > W) {   // (its own scratch and stream, queued by its thread: beside the next chunk)
                 CK(cudaMemcpyAsync(hm.pos, hg.pos, sizeof(int) * 3 * Tc, cudaMemcpyDeviceToDevice, hg.s));
+                hm.rp = hg.rp ? hm.rp0 : nullptr;
+                if (hm.rp) CK(cudaMemcpyAsync(hm.rp0, hg.rp, sizeof(int) * 6 * (size_t) T, cudaMemcpyDeviceToDevice, hg.s));
                 CK(cudaEventRecord(ev_hin, hg.s));
                 k::submit(hg.s);   // (AMD under Windows: the MTP pass's stream waits for this on the GPU)
                 mtp_ids.assign(ids, ids + T);
@@ -19195,7 +19268,7 @@ struct Model::Impl {
                     }
                 }
                 const uint64_t gkey = (uint64_t) T | (ix_all ? 0x100ull : 0ull) | (ablating() ? 0x200ull : 0ull) |
-                                      (batch_n > 0 ? (0x400ull | (bkey << 16)) : ((uint64_t) cur_ << 16));
+                                      (rp_on() ? 0x800ull : 0ull) | (batch_n > 0 ? (0x400ull | (bkey << 16)) : ((uint64_t) cur_ << 16));
                 auto it = gp.tp_graphs.find(gkey);
                 if (it == gp.tp_graphs.end()) {
                     if (gp.tp_graphs.size() >= 32) {
@@ -19226,6 +19299,7 @@ struct Model::Impl {
                                 cudaSuccess &&
                             cudaMemcpyAsync(gp.nk, h_pos + 2 * Tc, sizeof(int) * T, cudaMemcpyHostToDevice, gp.s) ==
                                 cudaSuccess &&
+                            rp_up(gp, T, gp.s) &&
                             cudaMemcpyAsync(gp.cur, h_x, sizeof(float) * T * g.n_embd, cudaMemcpyHostToDevice, gp.s) ==
                                 cudaSuccess;
                         if (cap_ok) k::expand_streams(gp.cur, T, g.hc, g.n_embd, gp.x, gp.s);
@@ -19300,6 +19374,7 @@ struct Model::Impl {
             } else {
                 CK(cudaMemcpyAsync(gp.pos, h_pos, sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, gp.s));
             }
+            if (!rp_up(gp, T, gp.s)) return false;
             if (x_bf16 && h_x_bf16) {
                 CK(cudaMemcpyAsync(gp.cur, h_x, sizeof(uint16_t) * T * g.n_embd, cudaMemcpyHostToDevice, gp.s));
                 const int hA = half_rows(T), hB = T - hA;
@@ -19778,7 +19853,8 @@ struct Model::Impl {
                              : helper_forward(m - N, T, v0, errs[(size_t) m]);
             if (ok2 && pre_head && m == N) {
                 Gpu& hg = G[(size_t) head_gpu];
-                if (cudaMemcpyAsync(hg.pos, h_pos, sizeof(int) * T, cudaMemcpyHostToDevice, hg.s) != cudaSuccess) {
+                if (cudaMemcpyAsync(hg.pos, h_pos, sizeof(int) * T, cudaMemcpyHostToDevice, hg.s) != cudaSuccess ||
+                    !rp_up(hg, T, hg.s)) {
                     errs[(size_t) m] = "head_tail: pos copy failed";
                     ok2 = false;
                 } else if (pre_hcur) {
@@ -19936,6 +20012,7 @@ struct Model::Impl {
                 CK(cudaSetDevice(hg.dev));
                 if (T <= W) CK(cudaMemcpyAsync(hg.pos, h_pos, sizeof(int) * T, cudaMemcpyHostToDevice, hg.s));
                 else CK(cudaMemcpyAsync(hg.pos, h_pos, sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, hg.s));
+                if (!rp_up(hg, T, hg.s)) return false;
                 k::wait_pull(tp_fx, xv, hg.x, tp_xo, (size_t) T * g.hc * E, hg.s);
                 if (!head_tail(ids, T, p0, want, logits_out, err)) ok = false;
             } else if (want > 0) {
@@ -19943,6 +20020,7 @@ struct Model::Impl {
                 CK(cudaSetDevice(hg.dev));
                 const int off = T - want;
                 CK(cudaMemcpyAsync(hg.pos, h_pos + off, sizeof(int) * want, cudaMemcpyHostToDevice, hg.s));
+                if (!rp_up(hg, want, hg.s, off)) return false;
                 k::wait_pull(tp_fx, xv, hg.x, tp_xo, (size_t) want * g.hc * E, hg.s);
                 if (!head_tail(ids + off, want, p0 + off, want, logits_out, err)) ok = false;
             }
@@ -20613,7 +20691,8 @@ std::string Model::slot_identity_for(bool ablated) const {
                      std::string(kv::fmt_name(I.kv_fmt)) +
                      (I.kv_fmt == kv::KvFmt::F16 || I.kv_fmt == kv::KvFmt::Q8 ? "" : "#" + std::to_string((int) I.kv_fmt)) +
                      " swa=" + std::to_string(I.g.n_swa) + " ix=" +
-                     std::to_string(I.g.ix_dim) + "/" + std::to_string(I.g.ix_kpool) + " mtp=" + (I.M.mtp ? "1" : "0");
+                     std::to_string(I.g.ix_dim) + "/" + std::to_string(I.g.ix_kpool) + " mtp=" + (I.M.mtp ? "1" : "0") +
+                     (I.o.vision ? " pics=mrope" : "");   // (kept before pictures had rows and columns: not taken back)
     std::vector<std::pair<std::string, uintmax_t>> files;
     std::error_code ec;
     for (const auto& e : std::filesystem::directory_iterator(I.pk.dir, ec))
@@ -21390,6 +21469,7 @@ bool Model::encode_image(const uint8_t* rgb, int width, int height, std::vector<
 void Model::set_images(std::vector<Image> images) {
     m->mtp_settle();   // (a queued MTP pass may still read the pictures' rows)
     m->imgs = std::move(images);
+    for (auto& gp : m->G) gp.rp = nullptr;   // (the next window's upload sets it again)
 }
 const Stats& Model::stats() const { return m->st; }
 std::vector<std::string> Model::info_lines() const { return m->info; }
