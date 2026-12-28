@@ -7,6 +7,9 @@ device queries from #44 (fixed in v1.0.22 by #52).  No ROCm or GPU is needed: it
 
 Names inside CUDA-only code (#ifndef MAYA_USE_HIP, #if !defined(MAYA_USE_HIP), the #else of a MAYA_USE_HIP
 block), comments and string literals are not counted.
+
+Two more things no CI build shows, read the same way: a C++11 attribute after a HIP qualifier (bad_attr_order) and
+std::memcpy in device-only code, which the Windows AMD build cannot compile (device_memcpy).
 """
 from __future__ import annotations
 
@@ -19,6 +22,11 @@ NAME = re.compile(r"\b(cuda[A-Z]\w*|cublas[A-Z]\w*|CUBLAS_[A-Z0-9_]+|CUDA_R_\w+)
 # attribute-specifier (alignas(...) or [[...]]) placed after it ("an attribute list cannot appear here").
 # Put alignas(N) before __shared__ (accepted by clang 21, newer clang, nvcc, and intel_src_pass.py).
 BAD_ATTR_ORDER = re.compile(r"\b__(?:shared|constant|device|managed)__\s+(?:alignas\s*\(|\[\[)")
+# ROCm's clang on Windows: std::memcpy is the MSVC CRT's memcpy, a host function, so a call in device code does not
+# compile (device_memcpy).  A plain memcpy( is HIP's own device function (amd_device_functions.h) and is not matched.
+DEVICE_QUALIFIER = re.compile(r"\b__(?:device|global)__\b")
+HOST_QUALIFIER = re.compile(r"\b__host__\b")
+DEVICE_MEMCPY = re.compile(r"\bstd\s*::\s*memcpy\s*\(")
 SOURCES = ("*.cu", "*.cuh", "*.cpp", "*.hpp", "*.h", "*.inc")
 CUDA_ONLY_FILES = frozenset({
     "src/qwen4moe/gpu/q4g_p4.cu",                      # Pascal sm_6x CUDA-only unit (cmake/qwen4moe.cmake)
@@ -66,18 +74,23 @@ def strip_comments_and_strings(text: str) -> str:
     return "".join(out)
 
 
-def kind(cond: str) -> str:
-    """'hip' when the condition holds only in the HIP build, 'cuda' when only in CUDA's, else 'other'."""
+def kind(cond: str, names=("MAYA_USE_HIP",)) -> str:
+    """'hip' when the condition holds only in the HIP build, 'cuda' when only in CUDA's, else 'other'.
+    names: the macros that say so (hip_lines' device_side adds the HIP device pass's own)."""
     c = cond.replace(" ", "")
-    if "MAYA_USE_HIP" not in c or "||" in c:
+    name = next((n for n in names if n in c), None)
+    if name is None or "||" in c:
         return "other"
-    if "!defined(MAYA_USE_HIP)" in c or "!MAYA_USE_HIP" in c:
+    if f"!defined({name})" in c or f"!{name}" in c:
         return "cuda"
     return "hip"
 
 
-def hip_lines(text: str):
-    """(line number, code) for each line the HIP build compiles, as far as MAYA_USE_HIP decides."""
+def hip_lines(text: str, device_side: bool = False):
+    """(line number, code) for each line the HIP build compiles, as far as MAYA_USE_HIP decides.
+    device_side: only what its device pass compiles - the #else of an #if defined(__HIP_DEVICE_COMPILE__) block is
+    the host pass's and is left out too."""
+    names = ("MAYA_USE_HIP", "__HIP_DEVICE_COMPILE__") if device_side else ("MAYA_USE_HIP",)
     stack = []          # per open #if: [kind of the condition, in its #else branch]
     for no, line in enumerate(text.split("\n"), 1):
         s = line.strip()
@@ -85,11 +98,11 @@ def hip_lines(text: str):
         if m:
             d, rest = m.group(1), m.group(2)
             if d == "ifdef":
-                stack.append(["hip" if rest.strip() == "MAYA_USE_HIP" else "other", False])
+                stack.append(["hip" if rest.strip() in names else "other", False])
             elif d == "ifndef":
-                stack.append(["cuda" if rest.strip() == "MAYA_USE_HIP" else "other", False])
+                stack.append(["cuda" if rest.strip() in names else "other", False])
             elif d == "if":
-                stack.append([kind(rest), False])
+                stack.append([kind(rest, names), False])
             elif d == "elif" and stack:
                 stack[-1] = ["other", False]        # (an #elif chain: counted as compiled)
             elif d == "else" and stack:
@@ -144,6 +157,52 @@ def bad_attr_order(repo: Path) -> list:
     return found
 
 
+def device_memcpy(repo: Path) -> list:
+    """[(file, line, snippet)] for every std::memcpy call the HIP build's device pass compiles inside a function that
+    is device code only (__device__ or __global__, no __host__).  ROCm's clang on Windows takes std::memcpy from the
+    MSVC CRT, where it is a host function: "reference to __host__ function 'memcpy' in __global__ function"
+    (v1.2.44's src/ds4/ds4_kernels.cu: no Windows AMD build of maya-ds4 compiled).  A plain memcpy( is fine: in
+    device code it is HIP's own __device__ memcpy (amd_device_functions.h, a __builtin_memcpy), and nvcc takes it too.
+    A function is seen by its qualifier: from a line with __device__ or __global__ to the brace that closes the body
+    opened after it (a declaration, ended by ';' before any '{', opens none).  Not seen: a qualifier that comes from
+    a macro, and a __host__ __device__ function, which clang only refuses once device code calls it."""
+    compat = repo / "include" / "maya" / "hip_compat"
+    found = []
+    for top in ("src", "include", "tests"):
+        base = repo / top
+        if not base.is_dir():
+            continue
+        for pat in SOURCES:
+            for f in sorted(base.rglob(pat)):
+                if (compat in f.parents or compat.parent / "sycl_compat" in f.parents or
+                        f.relative_to(repo).as_posix() in CUDA_ONLY_FILES):
+                    continue
+                text = strip_comments_and_strings(f.read_text(encoding="utf-8", errors="replace"))
+                pending, depth = False, 0           # a qualifier seen and its body not open yet; the body's braces
+                in_macro = False                    # inside a #define and its continuation lines: no function
+                for no, line in hip_lines(text, device_side=True):
+                    code = line
+                    if in_macro or code.lstrip().startswith("#"):
+                        in_macro = code.rstrip().endswith("\\")
+                        continue
+                    if depth == 0:
+                        q = DEVICE_QUALIFIER.search(code)
+                        if q and not HOST_QUALIFIER.search(code):
+                            pending, code = True, code[q.end():]
+                        if not pending:
+                            continue
+                        semi, brace = code.find(";"), code.find("{")
+                        if brace < 0 or (0 <= semi < brace):
+                            pending = brace < 0 and semi < 0    # (the signature goes on, or a declaration ended)
+                            continue
+                        pending, code = False, code[brace:]
+                    for m in DEVICE_MEMCPY.finditer(code):
+                        found.append((str(f.relative_to(repo)), no, m.group(0).rstrip(" (")))
+                    depth += code.count("{") - code.count("}")
+                    depth = max(depth, 0)
+    return found
+
+
 def main() -> int:
     repo = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1]
     bad = unmapped(repo)
@@ -153,9 +212,14 @@ def main() -> int:
     for f, no, snippet in bad_attr:
         print(f"{f}:{no}: '{snippet}' puts a C++11 attribute after a HIP qualifier "
               f"(clang 21 / ROCm 7.2 rejects this; put alignas(...) before __shared__)")
-    if not bad and not bad_attr:
-        print("hip_compat: every CUDA name is mapped and no __shared__ alignas(...) order issues found")
-    return 1 if (bad or bad_attr) else 0
+    bad_memcpy = device_memcpy(repo)
+    for f, no, snippet in bad_memcpy:
+        print(f"{f}:{no}: '{snippet}' in a __device__ / __global__ function (the MSVC CRT's memcpy is a host "
+              f"function: the Windows AMD build will not compile; write memcpy, which is HIP's device function there)")
+    if not bad and not bad_attr and not bad_memcpy:
+        print("hip_compat: every CUDA name is mapped, no __shared__ alignas(...) order issues and no host memcpy "
+              "in device code found")
+    return 1 if (bad or bad_attr or bad_memcpy) else 0
 
 
 if __name__ == "__main__":

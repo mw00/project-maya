@@ -56,7 +56,7 @@ python3 -m unittest tools.test_intel_src_pass
 python3 tools/qwen4/parity_inventory.py --check --qwen4-doc-only
 ```
 
-- `tools/check_hip_compat.py` — checks that every HIP-compiled CUDA/cuBLAS call is mapped in `include/maya/hip_compat/` and checks HIP attribute ordering.
+- `tools/check_hip_compat.py` — checks that every HIP-compiled CUDA/cuBLAS call is mapped in `include/maya/hip_compat/`, checks HIP attribute ordering, and checks that device-only code does not call `std::memcpy` (a host function for ROCm's clang on Windows).
 - `tools.test_intel_src_pass` — checks that `tools/intel_src_pass.py` runs cleanly across every Intel Arc SYCL configure invocation in `CMakeLists.txt`.
 - `tools/qwen4/parity_inventory.py --check --qwen4-doc-only` — checks for unclaimed engine flags/settings/branches and Qwen4 parity doc drift (use `--check` for a full check, or `--write` to refresh `docs/qwen4moe/PARITY.md` when adding tracked items).
 

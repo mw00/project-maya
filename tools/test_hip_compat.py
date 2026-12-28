@@ -92,6 +92,52 @@ class HipCompat(unittest.TestCase):
             hits = [(f.replace("\\", "/"), n) for f, n, _ in C.bad_attr_order(root)]
             self.assertEqual(hits, [("src/k.cu", 4), ("src/k.cu", 9)])
 
+    def test_no_host_memcpy_in_device_code_in_repo(self):
+        bad = C.device_memcpy(REPO)
+        self.assertEqual(bad, [], "\n".join(f"{f}:{n}: {s} in device code - the MSVC CRT's memcpy is a host "
+                                            "function, write memcpy (HIP's device function)" for f, n, s in bad))
+
+    def test_device_memcpy_catches_the_windows_amd_error(self):
+        # v1.2.44: std::memcpy in ds4_kernels.cu's device code - ROCm's clang on Windows: "reference to __host__
+        # function 'memcpy' in __global__ function", and no Windows AMD build of maya-ds4 compiled
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "include" / "maya" / "hip_compat").mkdir(parents=True)
+            (root / "src").mkdir()
+            (root / "src" / "k.cu").write_text(
+                "#define HD __host__ __device__ inline\n"                        # 1  a macro: no function
+                "#define BODY(x) __device__ void x() { \\\n"                     # 2
+                "    std::memcpy(a, b, 4); }\n"                                  # 3  its continuation line
+                "__device__ void declared(float* p);\n"                          # 4  a declaration: no body
+                "void host_only(float* p) { std::memcpy(p, p + 1, 4); }\n"       # 5  host code
+                "__device__ __forceinline__ void st(uint4& u, const __half2& h) {\n"   # 6
+                "    std::memcpy(&u.x, &h, 4);\n"                                # 7  bad
+                "    memcpy(&u.y, &h, 4);\n"                                     # 8  HIP's own device memcpy
+                "    __builtin_memcpy(&u.z, &h, 4);\n"                           # 9  the builtin
+                "    // std::memcpy(&u.w, &h, 4);\n"                             # 10 a comment
+                "}\n"                                                            # 11
+                "__host__ __device__ inline float both(uint32_t b) {\n"          # 12 refused only when device calls it
+                "    float f; std::memcpy(&f, &b, 4); return f;\n"               # 13
+                "}\n"                                                            # 14
+                "template <bool kF16>\n"                                         # 15
+                "__global__ void k(const uint16_t* __restrict__ y,\n"            # 16 the signature goes on
+                "                  float* __restrict__ out, int n) {\n"          # 17
+                "    if constexpr (kF16) {\n"                                    # 18
+                "        __half2 h; std::memcpy(&h, y, 4);\n"                    # 19 bad
+                "    }\n"                                                        # 20
+                "#if defined(__HIP_DEVICE_COMPILE__)\n"                          # 21
+                "    __builtin_memcpy(out, y, 4);\n"                             # 22
+                "#else\n"                                                        # 23
+                "    std::memcpy(out, y, 4);\n"                                  # 24 the host pass's
+                "#endif\n"                                                       # 25
+                "#ifndef MAYA_USE_HIP\n"                                         # 26
+                "    std::memcpy(out, y, 4);\n"                                  # 27 CUDA only
+                "#endif\n"                                                       # 28
+                "}\n"                                                            # 29
+                "void host_after(float* p) { std::memcpy(p, p + 1, 4); }\n")     # 30 host code after a kernel
+            hits = [(f.replace("\\", "/"), n) for f, n, _ in C.device_memcpy(root)]
+            self.assertEqual(hits, [("src/k.cu", 7), ("src/k.cu", 19)])
+
     def test_amdgcn_s_sleep_takes_constant_immediate(self):
         # Issue #2213: __builtin_amdgcn_s_sleep requires an integer constant operand (0..15);
         # passing a runtime expression (e.g. from __nanosleep(sleep_ns) on gfx906) fails to compile.
