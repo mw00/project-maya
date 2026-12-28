@@ -20,7 +20,7 @@ from serve import ds41_encoding as reference  # noqa: E402
 from serve.frontend import ChatTemplate, openai_to_messages  # noqa: E402
 from serve.server import (ByteTokenizer, MockEngine, Service, StrataEngine, RESTORE_MARK_GAP,  # noqa: E402
                           deepseek_restore_points, deepseek_restore_points_fast, openai_chunks, openai_collect,
-                          restore_point_settings)
+                          restore_point_settings, _spread_restore_points)
 import maya_names  # noqa: E402  (tools/, on the path server.py set)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -275,6 +275,28 @@ class RestorePoints(unittest.TestCase):
         _, other = self.run_request(self.chat(), {ON: "4"}, svc=glm)
         self.assertNotIn("_restore", other)
 
+
+
+class SpreadRelocation(unittest.TestCase):
+    """A spread grid point that lands exactly on a kept point relocates to the nearest clear spot - a spot exactly
+    RESTORE_MARK_GAP away is clear (the engine merges only closer than GAP), and when it is the only one the old
+    search (1..GAP-1) dropped the point and the cap's slot was lost."""
+
+    def test_a_point_exactly_on_a_kept_one_moves_gap_away(self):
+        # q = lo + (end - lo) // 2 == 1000 (the kept point), spread 1, no tail: the only clear spots are
+        # 1000 +- RESTORE_MARK_GAP, and the grid point must move there, not be dropped
+        lo, n_ids = 16, 1985                      # end = n_ids - 1 = 1984, q = 16 + 1984//2 - 8 = 1000
+        marks = [1000]
+        _spread_restore_points(marks, {}, n_ids, least=lo, cap=2)
+        self.assertEqual(sorted(marks), [1000, 1000 + RESTORE_MARK_GAP])
+
+    def test_a_point_exactly_gap_away_stays_where_it_is(self):
+        # distance exactly GAP is clear by the merge rule itself: no relocation needed
+        lo, n_ids = 16, 3000
+        out = {"tail": 2016}
+        marks = [1000]                             # the single grid point lands on 1016 == 1000 + GAP
+        _spread_restore_points(marks, out, n_ids, least=lo, cap=3)
+        self.assertIn(1016, marks)
 
 if __name__ == "__main__":
     unittest.main()
