@@ -20,7 +20,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 56 flags here, 54 in the plan.
 - hy4: 59 flags here, 48 in the plan.
 - distinct flags: 270 here, 264 in the plan.
-- docs/SETTINGS.md: 933 rows of its setting tables name a setting (ds4 280, hy4 145, ik2 85, ling 1, maya 241, mm3 45, shared 136); 1 more names none and is not an item (`Models page: Refusal ablation`). 824 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (824).
+- docs/SETTINGS.md: 935 rows of its setting tables name a setting (ds4 281, hy4 146, ik2 85, ling 1, maya 241, mm3 45, shared 136); 1 more names none and is not an item (`Models page: Refusal ablation`). 826 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (826).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 179, serve/server.py 21, serve/models.py 60.
 
 Rows: 131 (done 32, partial 23, planned 35, open 2, n/a 39).
@@ -228,7 +228,7 @@ The CPU expert lane: experts the GPUs do not hold computed on the CPU by the eng
 
 - Flags: `--no-host-worker` (maya), `--no-pool` (maya), `--pool-workers` (maya), `--threads` (ds4, ik2)
 - INFO / STAT keys: `cpu` (ds4, mm3, hy4, ik2), `cpu_n` (ds4), `lane` (ik2), `pool_workers` (maya)
-- docs/SETTINGS.md: 28 rows: `HY4_LANE_NT`, `HY4_LANE_PIN_CALLER`, `HY4_LANE_RESERVE, HY4_LANE_RESERVE_CORES`, `HY4_LANE_SMALL_FAST`, `HY4_LANE_SPIN_US`, `HY4_LANE_WAITS`, `HY4_LANE_WARM`, `IK2_CPU`, `IK2_LANE`, `IK2_LANE_ROWS`, `IK2_LANE_TUNE`, `IK2_LANE_WAIT`, `MAYA_DS4_CPU_LANE`, `MAYA_DS4_CPU_LANE_CPUS`, `MAYA_DS4_CPU_PREPARE_ROWS`, `MAYA_DS4_CPU_W16`, `MAYA_DS4_LANE_SPIN_US`, `MAYA_EXL3_AVX2_SHUF`, `MAYA_EXL3_NO_VBMI2`, `MAYA_GLM_CPU_CONCURRENT`, `MAYA_GLM_CPU_LANE`, `MAYA_GLM_CPU_LANE<n>`, `MAYA_GLM_CPU_LANE_MAX`, `MAYA_GLM_CPU_PIN`, `MAYA_GLM_CPU_PIN_1S`, `MAYA_GLM_CPU_SHARED`, `MAYA_GLM_LANE_CPUS<n>`, `MAYA_GLM_POOL_CPUS, MAYA_GLM_SVC_CPUS<n>`
+- docs/SETTINGS.md: 29 rows: `HY4_LANE_NT`, `HY4_LANE_PIN_CALLER`, `HY4_LANE_RESERVE, HY4_LANE_RESERVE_CORES`, `HY4_LANE_SMALL_FAST`, `HY4_LANE_SPIN_US`, `HY4_LANE_WAITS`, `HY4_LANE_WARM`, `HY4_LANE_WAVE`, `IK2_CPU`, `IK2_LANE`, `IK2_LANE_ROWS`, `IK2_LANE_TUNE`, `IK2_LANE_WAIT`, `MAYA_DS4_CPU_LANE`, `MAYA_DS4_CPU_LANE_CPUS`, `MAYA_DS4_CPU_PREPARE_ROWS`, `MAYA_DS4_CPU_W16`, `MAYA_DS4_LANE_SPIN_US`, `MAYA_EXL3_AVX2_SHUF`, `MAYA_EXL3_NO_VBMI2`, `MAYA_GLM_CPU_CONCURRENT`, `MAYA_GLM_CPU_LANE`, `MAYA_GLM_CPU_LANE<n>`, `MAYA_GLM_CPU_LANE_MAX`, `MAYA_GLM_CPU_PIN`, `MAYA_GLM_CPU_PIN_1S`, `MAYA_GLM_CPU_SHARED`, `MAYA_GLM_LANE_CPUS<n>`, `MAYA_GLM_POOL_CPUS, MAYA_GLM_SVC_CPUS<n>`
 
 ### cpu-threads
 
@@ -478,7 +478,7 @@ Kept conversations: an agent's parent and workers on one model, PAUSE keep, kept
 
 - Flags: `--restore-dir` (ling), `--restore-dir-max-mb` (ling)
 - INFO / STAT keys: `slot_disk` (ds4), `slot_ram` (ds4), `slot_ram_bytes` (ds4), `slot_ram_cap` (ds4)
-- docs/SETTINGS.md: 29 rows: `IK2_PFX`, `IK2_PFX_LOG`, `IK2_PFX_STAGE`, `IK2_SESSION_CACHE_GB, IK2_SESSION_CACHE_MIN`, `MAYA_DS4_KEEP_THINKING`, `MAYA_DS4_PREFIX_GB`, `MAYA_DS4_PREFIX_KEEP`, `MAYA_DS4_PREFIX_MIN`, `MAYA_DS4_SLOT_CAP`, `MAYA_DS4_SLOT_DAYS`, `MAYA_DS4_SLOT_DIR`, `MAYA_DS4_SLOT_GB`, `MAYA_DS4_SLOT_KEEP`, `MAYA_DS4_SLOT_MIN`, `MAYA_DS4_SLOT_RAM_GB`, `MAYA_GLM_KEEP_CANCELLED`, `MAYA_GLM_PREFIX_CUT`, `MAYA_GLM_PROMPT_CACHE_DIR`, `MAYA_GLM_SLOTS`, `MAYA_GLM_SLOT_KEEP, MAYA_GLM_SLOT_DAYS`, `MAYA_GLM_SLOT_MIN, MAYA_GLM_SLOT_GB, MAYA_GLM_SLOT_DIR`, `MAYA_HY4_SLOT_CAP`, `MAYA_HY4_SLOT_DAYS`, `MAYA_HY4_SLOT_DIR`, `MAYA_HY4_SLOT_GB`, `MAYA_HY4_SLOT_KEEP`, `MAYA_HY4_SLOT_MIN`, `MAYA_HY4_SLOT_RAM_GB`, `MAYA_HY4_SLOT_RING`
+- docs/SETTINGS.md: 30 rows: `IK2_PFX`, `IK2_PFX_LOG`, `IK2_PFX_STAGE`, `IK2_SESSION_CACHE_GB, IK2_SESSION_CACHE_MIN`, `MAYA_DS4_KEEP_THINKING`, `MAYA_DS4_PREFIX_GB`, `MAYA_DS4_PREFIX_KEEP`, `MAYA_DS4_PREFIX_MIN`, `MAYA_DS4_SLOT_CAP`, `MAYA_DS4_SLOT_DAYS`, `MAYA_DS4_SLOT_DIR`, `MAYA_DS4_SLOT_GB`, `MAYA_DS4_SLOT_KEEP`, `MAYA_DS4_SLOT_MIN`, `MAYA_DS4_SLOT_PREFAULT`, `MAYA_DS4_SLOT_RAM_GB`, `MAYA_GLM_KEEP_CANCELLED`, `MAYA_GLM_PREFIX_CUT`, `MAYA_GLM_PROMPT_CACHE_DIR`, `MAYA_GLM_SLOTS`, `MAYA_GLM_SLOT_KEEP, MAYA_GLM_SLOT_DAYS`, `MAYA_GLM_SLOT_MIN, MAYA_GLM_SLOT_GB, MAYA_GLM_SLOT_DIR`, `MAYA_HY4_SLOT_CAP`, `MAYA_HY4_SLOT_DAYS`, `MAYA_HY4_SLOT_DIR`, `MAYA_HY4_SLOT_GB`, `MAYA_HY4_SLOT_KEEP`, `MAYA_HY4_SLOT_MIN`, `MAYA_HY4_SLOT_RAM_GB`, `MAYA_HY4_SLOT_RING`
 
 ### kv-format
 
@@ -2251,6 +2251,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_DS4_SLOT_GB` | ds4 | kept-conversations |
 | `MAYA_DS4_SLOT_DIR` | ds4 | kept-conversations |
 | `MAYA_DS4_SLOT_MIN` | ds4 | kept-conversations |
+| `MAYA_DS4_SLOT_PREFAULT` | ds4 | kept-conversations |
 | `MAYA_DS4_SLOT_DAYS` | ds4 | kept-conversations |
 
 #### DeepSeek: restore points inside a prompt (opt-in until measured)
@@ -2441,6 +2442,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `HY4_LANE_NT` | hy4 | cpu-lane |
 | `HY4_LANE_SMALL_FAST` | hy4 | cpu-lane |
 | `HY4_RAM_HEADROOM_GB` | hy4 | expert-ram-tier |
+| `HY4_LANE_WAVE` | hy4 | cpu-lane |
 | `HY4_VISION_F32` | hy4 | vision |
 | `HY4_TP_HELPER` | hy4 | hy4-internals |
 | `HY4_TP_EXPERTS` | hy4 | hy4-internals |
