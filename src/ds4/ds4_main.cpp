@@ -2256,7 +2256,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             // the conversation's own only).
             static const bool stop_keep_read = [] {
                 const char* v = ds4_env("DS4_STOP_KEEP");   // (ds4_env tries MAYA_DS4_STOP_KEEP first, then this name)
-                return v != nullptr && std::strcmp(v, "0") != 0;
+                // (an empty value is "not set", not "on": MAYA_DS4_STOP_KEEP=  on a command line or an exported
+                //  empty var would otherwise turn the switch on)
+                return v != nullptr && *v != '\0' && std::strcmp(v, "0") != 0;
             }();
             int64_t back_at = (int64_t) from;
             if (stop_keep_read)
@@ -2634,7 +2636,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // (env_count would turn a 0 into the default - read it directly: 0 is the off switch)
         const int serial_min = [&] {
             const char* v = read_env("MAYA_DS4_SERIAL_MIN");
-            return v != nullptr ? std::max(0, std::atoi(v)) : 0;
+            if (v == nullptr || *v == '\0') return 0;
+            char* end = nullptr;
+            const long long n = std::strtoll(v, &end, 10);   // (bare atoi took "30a" as 30 and "abc" as 0, silently)
+            if (end == v || *end != '\0' || n < 0) {
+                std::fprintf(stderr, "MAYA_DS4_SERIAL_MIN: a whole non-negative token count is needed, not \"%s\" (serialisation off)\n", v);
+                return 0;
+            }
+            return n > (1 << 30) ? (1 << 30) : (int) n;
         }();
         // MAYA_DS4_READ_SLOTS=<n>: how many of the prompts being read take turns a piece at a time when several long
         // ones came at once (a burst of users each pouring a document in).  The pieces' round robin is fair, but fair
