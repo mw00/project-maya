@@ -936,6 +936,8 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME hy4_lane_plan_test COMMAND hy4_lane_plan_test)
   add_executable(hy4_ix_p2p_guard_test tests/hy4_ix_p2p_guard_test.cpp)
   add_test(NAME hy4_ix_p2p_guard_test COMMAND hy4_ix_p2p_guard_test)
+  add_executable(hy4_ix_split_test tests/hy4_ix_split_test.cpp)
+  add_test(NAME hy4_ix_split_test COMMAND hy4_ix_split_test)
 
   add_executable(hy4_route_guard_test tests/hy4_route_guard_test.cpp)
   target_include_directories(hy4_route_guard_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
