@@ -235,9 +235,11 @@ int main() {
     // Test 3: fq::rows (FP16 & BF16 reconstruction) + fq::view slicing
     // -----------------------------------------------------------------------
     std::printf("[Test 3] fq::rows (FP16 & BF16 exact weight reconstruction) + fq::view...\n");
-    {
+    const auto rows_rng = rng;
+    for (int rot_out : {1, 128}) {
+        rng = rows_rng;   // same weights and input for both paths of the column cast
         DevMat m;
-        CHECK(m.init(fq::kT4, 256, 512, 256, 128, 0.1202f, rng), "DevMat rows init");
+        CHECK(m.init(fq::kT4, 256, 512, 256, rot_out, 0.1202f, rng), "DevMat rows init");
         std::vector<float> x(512);
         for (float& v : x) v = nd(rng);
         std::vector<float> yref(256);
@@ -262,7 +264,7 @@ int main() {
         for (int r = 0; r < 256; ++r)
             for (int c = 0; c < 512; ++c) ybf[(size_t) r] += bf16_to_f32(hw[(size_t) r * 512 + c]) * x[(size_t) c];
         double errbf = rel_rmse(ybf, yref);
-        std::printf("  fq::rows FP16 rel_rmse=%.6f, BF16 rel_rmse=%.6f\n", err16, errbf);
+        std::printf("  fq::rows rot_out=%d FP16 rel_rmse=%.6f, BF16 rel_rmse=%.6f\n", rot_out, err16, errbf);
         CHECK(err16 < 2e-3 && errbf < 8e-3, "fq::rows accuracy mismatch: f16=%.6f bf16=%.6f", err16, errbf);
 
         // fq::view slice [128, 256)
