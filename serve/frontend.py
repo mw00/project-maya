@@ -831,19 +831,42 @@ def _should_strip_nemochonk_thinking(req: dict) -> bool:
     return False
 
 
-_NEMOCHONK_THINK_RE = re.compile(r'\[THINK\].*?\[/THINK\]\s*', re.DOTALL)
+_NEMOCHONK_THINK_OPEN = "[THINK]"
+_NEMOCHONK_THINK_CLOSE = "[/THINK]"
+_NEMOCHONK_THINK_WS = re.compile(r"\s*")
+
+
+def _strip_nemochonk_think_text(text: str) -> str:
+    """`text` without [THINK]...[/THINK] blocks (+ the whitespace after each closing tag), as the old
+    re.sub(r"\\[THINK\\].*?\\[/THINK\\]\\s*", "", text) did - a linear scan instead of the regex's quadratic scan
+    for a closing tag at every (unclosed) [THINK] (a 56 KB history of "[THINK]" took 1.5 s in the request path)."""
+    out, pos, n = [], 0, len(text)
+    olen, clen = len(_NEMOCHONK_THINK_OPEN), len(_NEMOCHONK_THINK_CLOSE)
+    while True:
+        a = text.find(_NEMOCHONK_THINK_OPEN, pos)
+        if a < 0:
+            break
+        b = text.find(_NEMOCHONK_THINK_CLOSE, a + olen)
+        if b < 0:                                  # no closing tag after this opening one (or any later one)
+            break
+        out.append(text[pos:a])
+        pos = _NEMOCHONK_THINK_WS.match(text, b + clen).end()
+        if pos > n:                                # (a match never passes the end; kept defensive)
+            pos = n
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def _strip_nemochonk_thinking(content):
     """Strip [THINK]...[/THINK] blocks from NemoChonk assistant message content.
     Handles both string content and list-of-parts content (for multimodal)."""
     if isinstance(content, str):
-        return _NEMOCHONK_THINK_RE.sub('', content)
+        return _strip_nemochonk_think_text(content)
     if isinstance(content, list):
         result = []
         for part in content:
             if isinstance(part, dict) and part.get("type") == "text" and "text" in part:
-                stripped = _NEMOCHONK_THINK_RE.sub('', part["text"])
+                stripped = _strip_nemochonk_think_text(part["text"])
                 if stripped:  # only keep non-empty text parts
                     result.append({"type": "text", "text": stripped})
             else:
