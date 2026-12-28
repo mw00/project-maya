@@ -384,26 +384,40 @@ struct Lookup {
 // DS4_ROUND_LOG=<file>: a line a decoding round that drafted (appended) - the tag (ids: the CLI's run, p<n>: a
 // --spec-eval prompt, r<n> / rid<n>: a serve request), the position, the drafts' source (dspark / lookup), how many
 // were made, verified and kept, and the drafter's confidences for its drafts (- for the lookup's): the drafter's
-// acceptance read off afterwards, for any confidence floor.  The rounds of one conversation at a time (a --parallel
-// step of several is not logged).  --spec-eval reads the last round's note (record) without a file too
+// acceptance read off afterwards, for any confidence floor.  The rounds of one conversation at a time; a --parallel
+// step of several logs one JSONL line for each conversation that drafted (tag rid<id>, batch = the step's
+// conversations; the TSV keeps its one-conversation-at-a-time lines).  --spec-eval reads the last round's note
+// (record) without a file too
 struct RoundLog {
     std::FILE* f = nullptr;
+    std::FILE* fj = nullptr;   // MAYA_DS4_SPEC_LOG (alias DS4_SPEC_LOG): the same rounds as JSON lines
     bool record = false;
     std::string tag = "-";
     // the last round's note: drafts made (-1: no drafter round), verified, kept; the drafter's confidences
     int made = -1, verified = 0, kept = 0;
     bool lookup = false;
     std::vector<float> conf;
-    bool on() const { return f != nullptr || record; }
-    void note(long long pos, bool lk, int made_, int verified_, int kept_, const std::vector<float>& c) {
+    bool on() const { return f != nullptr || fj != nullptr || record; }
+    void note(long long pos, bool lk, int made_, int verified_, int kept_, const std::vector<float>& c,
+              int batch = 1, bool tsv = true) {
         made = made_, verified = verified_, kept = kept_, lookup = lk;
         conf = c;
-        if (f == nullptr) return;
-        std::fprintf(f, "%s\t%lld\t%s\t%d\t%d\t%d\t", tag.c_str(), pos, lk ? "lookup" : "dspark", made_, verified_, kept_);
-        if (lk || c.empty()) std::fputc('-', f);
-        for (size_t i = 0; !lk && i < c.size(); ++i) std::fprintf(f, "%s%.4f", i ? "," : "", c[i]);
-        std::fputc('\n', f);
-        std::fflush(f);
+        if (f != nullptr && tsv) {
+            std::fprintf(f, "%s\t%lld\t%s\t%d\t%d\t%d\t", tag.c_str(), pos, lk ? "lookup" : "dspark", made_,
+                         verified_, kept_);
+            if (lk || c.empty()) std::fputc('-', f);
+            for (size_t i = 0; !lk && i < c.size(); ++i) std::fprintf(f, "%s%.4f", i ? "," : "", c[i]);
+            std::fputc('\n', f);
+            std::fflush(f);
+        }
+        if (fj != nullptr) {
+            std::fprintf(fj, "{\"tag\":\"%s\",\"pos\":%lld,\"source\":\"%s\",\"batch\":%d,\"made\":%d,"
+                         "\"verified\":%d,\"rows\":%d,\"accepted\":%d,\"conf\":[",
+                         tag.c_str(), pos, lk ? "lookup" : "dspark", batch, made_, verified_, verified_ + 1, kept_);
+            for (size_t i = 0; !lk && i < c.size(); ++i) std::fprintf(fj, "%s%.4f", i ? "," : "", c[i]);
+            std::fprintf(fj, "]}\n");
+            std::fflush(fj);
+        }
     }
 };
 RoundLog& round_log() {
@@ -413,6 +427,12 @@ RoundLog& round_log() {
             x.f = std::fopen(p, "a");
             if (x.f == nullptr) std::fprintf(stderr, "maya-ds4: DS4_ROUND_LOG=%s: cannot open it\n", p);
             else std::fprintf(x.f, "# tag\tposition\tsource\tmade\tverified\tkept\tconfidences\n");
+        }
+        const char* sj = std::getenv("MAYA_DS4_SPEC_LOG");
+        if (sj == nullptr) sj = std::getenv("DS4_SPEC_LOG");
+        if (sj != nullptr) {
+            x.fj = std::fopen(sj, "a");
+            if (x.fj == nullptr) std::fprintf(stderr, "maya-ds4: MAYA_DS4_SPEC_LOG=%s: cannot open it\n", sj);
         }
         return x;
     }();
@@ -2305,7 +2325,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         }
         const double tr_parsed = now_ms();
         m.begin_request();   // (DISK_SKIP_AUTO: between requests only)
-        if (round_log().f != nullptr) round_log().tag = "r" + std::to_string(++log_req);   // (DS4_ROUND_LOG)
+        if (round_log().on()) round_log().tag = "r" + std::to_string(++log_req);   // (DS4_ROUND_LOG / SPEC_LOG)
         // a request's own seed: its draws from the start of its stream, so the same seed gives the same answer (the
         // counter ran on across requests: a seed was not reproducible); without one the stream runs on as before
         if (r.seed != 0) counter = 0;
@@ -3093,7 +3113,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (need.size() == 1) {   // alone (or the last of several still running): its rounds, as with one conversation
                 Act& a = *need[0];
                 bind(a.seq);
-                if (round_log().f != nullptr) round_log().tag = "rid" + std::to_string(a.r.rid);   // (DS4_ROUND_LOG)
+                if (round_log().on()) round_log().tag = "rid" + std::to_string(a.r.rid);   // (DS4_ROUND_LOG / SPEC_LOG)
                 int room = (int) std::min<long long>(a.limit - a.produced, m.max_context() - m.pos());
                 const bool closing = close_think(a);
                 if (closing) room = 1;
@@ -3140,6 +3160,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 const int max_rows = std::min(m.verify_max(), maya::spec::DraftPolicy::kMaxT);
                 const double t_step = now_ms();   // (DS4_DRAFT_COST / par_cost: the step's time, its drafting included)
                 const maya::ds4::Stats ms0 = m.stats();
+                std::vector<long long> log_pos((size_t) nn, 0);
+                for (int i = 0; i < nn; ++i) log_pos[(size_t) i] = m.seq_pos(need[(size_t) i]->seq);
+                const auto log_note = [&](int i, bool lk, int made_, int verified_, int kept_,
+                                          const std::vector<float>& c) {
+                    RoundLog& rl = round_log();
+                    if (!rl.on()) return;
+                    rl.tag = "rid" + std::to_string(need[(size_t) i]->r.rid);
+                    rl.note(log_pos[(size_t) i], lk, made_, verified_, kept_, c, nn, false);
+                };
                 const auto cancel_all = [&] {
                     std::fprintf(stderr, "ds4: %s\n", err.c_str());
                     fault_why = err;
@@ -3447,6 +3476,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                             if (closing[(size_t) i]) a.tok = a.r.think_end;
                             if (a.r.logprobs >= 0) a.tok_lp = lp_take(m, 1).back();
                             a.cool = tried[(size_t) i] != 0 && (dc == nullptr || a.r.cum >= 0 || made_none[(size_t) i]);
+                            if (tried[(size_t) i] && !confs[(size_t) i].empty())
+                                log_note(i, false, (int) confs[(size_t) i].size(), 0, 0, confs[(size_t) i]);
                         }
                         toks_all = nn;
                         stepped = true;
@@ -3477,6 +3508,16 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                             }
                             toks_all += acc + 1;
                             stepped = i == nn - 1;   // (every verdict taken)
+                            const bool lkf = from_lk[(size_t) i] != 0;
+                            if (lkf && !d.empty())
+                                log_note(i, true, (int) d.size(), (int) d.size(), acc, {});
+                            else if (tried[(size_t) i]) {
+                                if (!d.empty())
+                                    log_note(i, false, (int) confs[(size_t) i].size(), (int) d.size(), acc,
+                                             confs[(size_t) i]);
+                                else if (!confs[(size_t) i].empty())
+                                    log_note(i, false, (int) confs[(size_t) i].size(), 0, 0, confs[(size_t) i]);
+                            }
                             if (dc != nullptr && !d.empty()) {
                                 if (!from_lk[(size_t) i]) {
                                     dc->alone.observe_drafts(confs[(size_t) i].data(), (int) d.size(), acc);
