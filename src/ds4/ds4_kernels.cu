@@ -7421,7 +7421,7 @@ bool finish_rows(float* x, int n_vec, int len, long long stride, const Finish& f
     }
     return true;
 }
-
+static void hc_post_dispatch(const float*, const float*, const float*, const float*, int, int, int, float*, cudaStream_t); static void route_dispatch(const float*, const float*, int, int, int, float, int*, float*, cudaStream_t, const float*, const VlBits*); static void swiglu_dispatch(const float*, const float*, int, float, float*, cudaStream_t); static void hc_mean_dispatch(const float*, int, int, int, float*, long long, cudaStream_t); static void combine_dispatch(const float*, const float*, const float*, const Combine&, int, int, float*, cudaStream_t);
 void hc_mix(const float* h, const float* fn, int hcdim, int n_mix, int T, float eps, float* mixes, cudaStream_t s) {
     pdl_launch(hc_mix_kernel<float>, dim3(n_mix, T), kThreads, 0, s, h, fn, hcdim, eps, mixes);
 }
@@ -7492,7 +7492,7 @@ void hc_pre_norm(const float* h, const float* mix, const float* w, int dim, int 
 }
 void hc_post(const float* y, const float* res, const float* post, const float* comb, int dim, int hc, int T,
              float* out, cudaStream_t s) {
-    pdl_launch(hc_post_kernel, dim3(cdiv(dim * hc, kThreads), T), kThreads, 0, s, y, res, post, comb, dim, hc, out);
+    hc_post_dispatch(y, res, post, comb, dim, hc, T, out, s);
 }
 
 static bool kern_prompt_fast(const char* name) {
@@ -7776,8 +7776,8 @@ void route(const float* logits, const float* bias, int n, int k, int T, float ro
            cudaStream_t s, const float* bias_vl, const VlBits* vl) {
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the host-routed path's, too - it never runs under graphs, the mark costs nothing)
     static const VlBits none = {};
-    pdl_launch(route_kernel, T, 512, 0, s, logits, bias, n, k, route_scale, idx, w, vl != nullptr ? bias_vl : nullptr,
-               vl != nullptr ? *vl : none);
+    (void) none;
+    route_dispatch(logits, bias, n, k, T, route_scale, idx, w, s, bias_vl, vl);
 }
 
 __global__ void __launch_bounds__(kThreads) swiglu_f16_io_kernel(const uint16_t* __restrict__ g,
@@ -7802,7 +7802,7 @@ __global__ void __launch_bounds__(kThreads) bf16_to_f16_kernel(const uint16_t* _
         dst[i] = __half_as_ushort(__float2half_rn(bf16f(src[i])));
 }
 void swiglu(const float* g, const float* u, int n, float lim, float* h, cudaStream_t s) {
-    if (n > 0) pdl_launch(swiglu_kernel, cdiv(n, kThreads), kThreads, 0, s, g, u, n, lim, h);
+    if (n > 0) swiglu_dispatch(g, u, n, lim, h, s);
 }
 void swiglu_f16_io(const uint16_t* g, const uint16_t* u, int n, float lim, uint16_t* h, cudaStream_t s) {
     if (n > 0) pdl_launch(swiglu_f16_io_kernel, cdiv(n, kThreads), kThreads, 0, s, g, u, n, lim, h);
@@ -8749,7 +8749,7 @@ void comp_restore_batch(const CompBatch& b, int64_t p0, int keep, int d, cudaStr
     if (b.n > 0) pdl_launch(comp_restore_batch_kernel, b.n, kThreads, 0, s, b, (long long) p0, keep, d);
 }
 void hc_mean(const float* h, int T, int hc, int dim, float* out, long long out_stride, cudaStream_t s) {
-    pdl_launch(hc_mean_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, h, hc, dim, out, out_stride);
+    hc_mean_dispatch(h, T, hc, dim, out, out_stride, s);
 }
 void iota_rows(int* out, int T, int n, int stride, cudaStream_t s) { pdl_launch(iota_rows_kernel, T, 64, 0, s, out, n, stride); }
 void iota_rows_at(int* out, int T, const IotaRows& r, int stride, cudaStream_t s) {
@@ -8845,7 +8845,7 @@ void gather_cols(const uint8_t* src, size_t pitch, size_t col0, size_t width, in
 
 void combine(const float* ed, const float* cpu, const float* sh, const Combine& c, int T, int dim, float* out,
              cudaStream_t s) {
-    pdl_launch(combine_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, ed, cpu, sh, c, dim, out);
+    combine_dispatch(ed, cpu, sh, c, T, dim, out, s);
 }
 
 namespace {
@@ -9880,5 +9880,256 @@ void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, in
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// 0-ULP 128-bit float4 vectorizations (hc_post, hc_mean, swiglu, combine) and
+// 1-warp 0-SMEM 0-barrier 0B-stack MoE top-k router (route_warp384_kernel).
+// ---------------------------------------------------------------------------
+namespace {
+
+static inline bool ds4_ptr_aligned_16(const void* p) noexcept {
+    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
+}
+
+__global__ void __launch_bounds__(kThreads) hc_post_f4_hc4_kernel(
+    const float* __restrict__ y, const float* __restrict__ res,
+    const float* __restrict__ post, const float* __restrict__ comb, int dim4, float* __restrict__ out) {
+    pdl_wait();
+    pdl_trigger();
+    const int e4 = (int) blockIdx.x * blockDim.x + (int) threadIdx.x;
+    const int t = (int) blockIdx.y;
+    if (e4 >= dim4) return;
+    const float4 y4 = reinterpret_cast<const float4*>(y)[(size_t) t * dim4 + e4];
+    const float4* r4 = reinterpret_cast<const float4*>(res) + (size_t) t * 4 * dim4 + e4;
+    const float4 r0 = r4[0];
+    const float4 r1 = r4[dim4];
+    const float4 r2 = r4[2 * dim4];
+    const float4 r3 = r4[3 * dim4];
+    const float* pp = post + (size_t) t * 8;
+    const float* cc = comb + (size_t) t * 64;
+    float4* o4 = reinterpret_cast<float4*>(out) + (size_t) t * 4 * dim4 + e4;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float pk = pp[k];
+        const float c0 = cc[0 * 4 + k];
+        const float c1 = cc[1 * 4 + k];
+        const float c2 = cc[2 * 4 + k];
+        const float c3 = cc[3 * 4 + k];
+        float4 a = make_float4(pk * y4.x, pk * y4.y, pk * y4.z, pk * y4.w);
+        a.x += c0 * r0.x; a.y += c0 * r0.y; a.z += c0 * r0.z; a.w += c0 * r0.w;
+        a.x += c1 * r1.x; a.y += c1 * r1.y; a.z += c1 * r1.z; a.w += c1 * r1.w;
+        a.x += c2 * r2.x; a.y += c2 * r2.y; a.z += c2 * r2.z; a.w += c2 * r2.w;
+        a.x += c3 * r3.x; a.y += c3 * r3.y; a.z += c3 * r3.z; a.w += c3 * r3.w;
+        o4[(size_t) k * dim4] = a;
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) swiglu_f4_kernel(
+    const float* __restrict__ g, const float* __restrict__ u, int n4, float lim, float* __restrict__ h) {
+    pdl_wait();
+    pdl_trigger();
+    const int i = (int) blockIdx.x * blockDim.x + (int) threadIdx.x;
+    if (i >= n4) return;
+    float4 gv = reinterpret_cast<const float4*>(g)[i];
+    float4 uv = reinterpret_cast<const float4*>(u)[i];
+    if (lim > 0.0f) {
+        gv.x = fminf(gv.x, lim); gv.y = fminf(gv.y, lim); gv.z = fminf(gv.z, lim); gv.w = fminf(gv.w, lim);
+        uv.x = fminf(fmaxf(uv.x, -lim), lim); uv.y = fminf(fmaxf(uv.y, -lim), lim);
+        uv.z = fminf(fmaxf(uv.z, -lim), lim); uv.w = fminf(fmaxf(uv.w, -lim), lim);
+    }
+    const float4 o = make_float4(
+        gv.x / (1.0f + expf(-gv.x)) * uv.x,
+        gv.y / (1.0f + expf(-gv.y)) * uv.y,
+        gv.z / (1.0f + expf(-gv.z)) * uv.z,
+        gv.w / (1.0f + expf(-gv.w)) * uv.w);
+    reinterpret_cast<float4*>(h)[i] = o;
+}
+
+__global__ void __launch_bounds__(kThreads) hc_mean_f4_hc4_kernel(
+    const float* __restrict__ h, int dim, float* __restrict__ out, long long out_stride) {
+    pdl_wait();
+    pdl_trigger();
+    const int e4 = ((int) blockIdx.x * blockDim.x + (int) threadIdx.x) * 4;
+    if (e4 >= dim) return;
+    const size_t base = (size_t) blockIdx.y * 4u * (size_t) dim + (size_t) e4;
+    const float4 s0 = *reinterpret_cast<const float4*>(h + base);
+    const float4 s1 = *reinterpret_cast<const float4*>(h + base + (size_t) dim);
+    const float4 s2 = *reinterpret_cast<const float4*>(h + base + (size_t) dim * 2u);
+    const float4 s3 = *reinterpret_cast<const float4*>(h + base + (size_t) dim * 3u);
+    float4 o;
+    o.x = (((s0.x + s1.x) + s2.x) + s3.x) * 0.25f;
+    o.y = (((s0.y + s1.y) + s2.y) + s3.y) * 0.25f;
+    o.z = (((s0.z + s1.z) + s2.z) + s3.z) * 0.25f;
+    o.w = (((s0.w + s1.w) + s2.w) + s3.w) * 0.25f;
+    *reinterpret_cast<float4*>(out + (long long) blockIdx.y * out_stride + e4) = o;
+}
+
+__global__ void __launch_bounds__(kThreads) combine_f4_kernel(
+    const float* __restrict__ ed, const float* __restrict__ cpu,
+    const float* __restrict__ sh, Combine cm, int dim4, float* __restrict__ out) {
+    pdl_wait();
+    pdl_trigger();
+    const int e4 = (int) blockIdx.x * blockDim.x + (int) threadIdx.x;
+    const int t = (int) blockIdx.y;
+    if (e4 >= dim4) return;
+    const float4* ed4 = reinterpret_cast<const float4*>(ed);
+    float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const int nj = cm.n[t];
+    for (int j = 0; j < nj; ++j) {
+        const float wj = cm.w[t][j];
+        const float4 v = ed4[(size_t) cm.row[t][j] * dim4 + e4];
+        a.x += wj * v.x; a.y += wj * v.y; a.z += wj * v.z; a.w += wj * v.w;
+    }
+    if (cpu != nullptr && cm.cpu[t]) {
+        const float4 c = reinterpret_cast<const float4*>(cpu)[(size_t) t * dim4 + e4];
+        a.x += c.x; a.y += c.y; a.z += c.z; a.w += c.w;
+    }
+    if (sh != nullptr) {
+        const float4 s = reinterpret_cast<const float4*>(sh)[(size_t) t * dim4 + e4];
+        a.x += s.x; a.y += s.y; a.z += s.z; a.w += s.w;
+    }
+    reinterpret_cast<float4*>(out)[(size_t) t * dim4 + e4] = a;
+}
+
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+__global__ void __launch_bounds__(128) route_warp384_kernel(
+    const float* __restrict__ logits, const float* __restrict__ bias,
+    int n, int k, int T, float route_scale, int* __restrict__ idx, float* __restrict__ w,
+    const float* __restrict__ bias_vl, const VlBits vl) {
+    pdl_wait();
+    pdl_trigger();
+    const int warp_in_cta = (int) threadIdx.x >> 5;
+    const int lane = (int) threadIdx.x & 31;
+    const int t = (int) blockIdx.x * 4 + warp_in_cta;
+    if (t >= T) return;
+    const float* row_l = logits + (size_t) t * 1024;
+    if (bias_vl != nullptr && ((vl.w[t >> 5] >> (t & 31)) & 1u)) bias = bias_vl;
+
+    constexpr int kRegs = 12;  // 12 * 32 = 384 experts/warp in registers (0 SMEM, 0 barriers, 0 stack spills)
+    float sc[kRegs];
+    float bs[kRegs];
+#pragma unroll
+    for (int j = 0; j < kRegs; ++j) {
+        const int e = j * 32 + lane;
+        if (e < n) {
+            const float l = row_l[e];
+            const float sp = l > 20.0f ? l : log1pf(expf(l));
+            const float s_val = sqrtf(sp);
+            sc[j] = s_val;
+            bs[j] = s_val + bias[e];
+        } else {
+            sc[j] = 0.0f;
+            bs[j] = -FLT_MAX;
+        }
+    }
+
+    int lane_pick = 0;
+    float lane_pick_sc = 0.0f;
+    unsigned lane_nf = 0u;
+    for (int r = 0; r < k; ++r) {
+        float best = -FLT_MAX;
+        int bix = 0x7fffffff;
+#pragma unroll
+        for (int j = 0; j < kRegs; ++j) {
+            const int e = j * 32 + lane;
+            const float v = bs[j];
+            if (v > best || (v == best && e < bix)) {
+                best = v;
+                bix = e;
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bix, o);
+            if (ov > best || (ov == best && oi < bix)) {
+                best = ov;
+                bix = oi;
+            }
+        }
+        int ix = bix;
+        const unsigned is_nf = (ix >= n) ? 1u : 0u;
+        if (is_nf) ix = 0;
+        const int win_lane = ix & 31;
+        const int win_j = ix >> 5;
+        float my_sc = 0.0f;
+        if (lane == win_lane) {
+#pragma unroll
+            for (int j = 0; j < kRegs; ++j) {
+                if (j == win_j) {
+                    my_sc = sc[j];
+                    bs[j] = -FLT_MAX;
+                }
+            }
+        }
+        const float win_sc = is_nf ? 0.0f : __shfl_sync(0xffffffffu, my_sc, win_lane);
+        if (lane == r) {
+            lane_pick = ix;
+            lane_pick_sc = win_sc;
+            lane_nf = is_nf;
+        }
+    }
+    float s = 0.0f;
+    for (int r = 0; r < k; ++r) s += __shfl_sync(0xffffffffu, lane_pick_sc, r);
+    if (lane < k) {
+        idx[(size_t) t * kPicks + lane] = lane_pick;
+        w[(size_t) t * kPicks + lane] = lane_nf ? 0.0f : lane_pick_sc / (s + 1e-20f) * route_scale;
+    }
+}
+#endif
+
+}  // namespace
+
+static void hc_post_dispatch(const float* y, const float* res, const float* post, const float* comb,
+                             int dim, int hc, int T, float* out, cudaStream_t s) {
+    if (hc == 4 && dim > 0 && (dim % 4 == 0) && ds4_ptr_aligned_16(y) && ds4_ptr_aligned_16(res) && ds4_ptr_aligned_16(out)) {
+        const int dim4 = dim / 4;
+        pdl_launch(hc_post_f4_hc4_kernel, dim3(cdiv(dim4, kThreads), T), kThreads, 0, s, y, res, post, comb, dim4, out);
+    } else {
+        pdl_launch(hc_post_kernel, dim3(cdiv(dim * hc, kThreads), T), kThreads, 0, s, y, res, post, comb, dim, hc, out);
+    }
+}
+
+static void route_dispatch(const float* logits, const float* bias, int n, int k, int T, float route_scale,
+                           int* idx, float* w, cudaStream_t s, const float* bias_vl, const VlBits* vl) {
+    static const VlBits none = {};
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+    if (T > 0 && n > 0 && n <= 384 && k > 0 && k <= 8) {
+        pdl_launch(route_warp384_kernel, cdiv(T, 4), 128, 0, s, logits, bias, n, k, T, route_scale, idx, w,
+                   vl != nullptr ? bias_vl : nullptr, vl != nullptr ? *vl : none);
+        return;
+    }
+#endif
+    pdl_launch(route_kernel, T, 512, 0, s, logits, bias, n, k, route_scale, idx, w,
+               vl != nullptr ? bias_vl : nullptr, vl != nullptr ? *vl : none);
+}
+
+static void swiglu_dispatch(const float* g, const float* u, int n, float lim, float* h, cudaStream_t s) {
+    if ((n % 4 == 0) && ds4_ptr_aligned_16(g) && ds4_ptr_aligned_16(u) && ds4_ptr_aligned_16(h)) {
+        const int n4 = n / 4;
+        pdl_launch(swiglu_f4_kernel, cdiv(n4, kThreads), kThreads, 0, s, g, u, n4, lim, h);
+    } else {
+        pdl_launch(swiglu_kernel, cdiv(n, kThreads), kThreads, 0, s, g, u, n, lim, h);
+    }
+}
+
+static void hc_mean_dispatch(const float* h, int T, int hc, int dim, float* out, long long out_stride, cudaStream_t s) {
+    if (hc == 4 && dim > 0 && (dim % 4 == 0) && (out_stride % 4 == 0) && ds4_ptr_aligned_16(h) && ds4_ptr_aligned_16(out)) {
+        pdl_launch(hc_mean_f4_hc4_kernel, dim3(cdiv(dim / 4, kThreads), T), kThreads, 0, s, h, dim, out, out_stride);
+    } else {
+        pdl_launch(hc_mean_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, h, hc, dim, out, out_stride);
+    }
+}
+
+static void combine_dispatch(const float* ed, const float* cpu, const float* sh, const Combine& c,
+                             int T, int dim, float* out, cudaStream_t s) {
+    if (dim > 0 && (dim % 4 == 0) && ds4_ptr_aligned_16(ed) && ds4_ptr_aligned_16(out) &&
+        (cpu == nullptr || ds4_ptr_aligned_16(cpu)) && (sh == nullptr || ds4_ptr_aligned_16(sh))) {
+        const int dim4 = dim / 4;
+        pdl_launch(combine_f4_kernel, dim3(cdiv(dim4, kThreads), T), kThreads, 0, s, ed, cpu, sh, c, dim4, out);
+    } else {
+        pdl_launch(combine_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, ed, cpu, sh, c, dim, out);
+    }
+}
 }  // namespace maya::ds4
 
