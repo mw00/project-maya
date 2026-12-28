@@ -153,7 +153,7 @@ struct Stats {
     // experts the VRAM cache put in, experts given up, failed reads, the CPU lane's waits for its reads
     int64_t store_slots = 0, store_held = 0;
     int64_t store_hits = 0, store_misses = 0, store_no_slot = 0;
-    int64_t store_guesses = 0, store_guess_used = 0, store_cancelled = 0;
+    int64_t store_guesses = 0, store_guess_used = 0, store_guess_wasted = 0, store_cancelled = 0;
     int64_t store_put = 0, store_evicted = 0, store_failed = 0;
     double store_wait_ms = 0.0;
     double prof_ms[12] = {};        // DS4_PROF: the GPU's time in decode by stage (between layers, attention, routing +
@@ -401,6 +401,11 @@ public:
     /// blocks - a slot naming anything else is not this model's state (a file's .meta says so; slot_load refuses).
     std::string slot_identity() const;
     std::string slot_identity_for(bool ablated) const;
+    /// WS3: Per-conversation non-VRAM expert profile beside KV slots + lazy background warmup hints.
+    std::vector<std::pair<int, int>> export_seq_experts(int max_k = 0) const;
+    void seed_seq_experts(const std::vector<std::pair<int, int>>& list);
+    void warm_hint_experts(const std::vector<std::pair<int, int>>& list);
+    std::pair<uint32_t, uint64_t> expert_geometry_fingerprint() const;
 
     /// (MAYA_DS4_GRAPHS) graphs on or off from here on in this model, the window counter reset - the same-state
     /// check (tools and the --graphs-check run): decode a stretch eager, slot_load back, decode it with the graphs
