@@ -7324,13 +7324,21 @@ def json_from_text(text: str) -> str:
         try:
             json.loads(c)
             return c
-        except ValueError:
+        except (ValueError, RecursionError):
             pass
     dec = json.JSONDecoder()
-    for m in re.finditer(r"[\[{]", s):
+    # Bound the scan: a text full of stray "[" / "{" makes raw_decode scan the rest of s at every bracket
+    # (8 KB of "[" took 1.3 s).  A fixed cap of 256 brackets keeps prose with a few non-JSON brackets
+    # working (the target JSON is normally the first or second real object) while capping the pathological
+    # all-brackets case, and each candidate is parsed at most once.
+    for attempts, m in enumerate(re.finditer(r"[\[{]", s), 1):
+        if attempts > 256:
+            break
         try:
             _, end = dec.raw_decode(s, m.start())
             return s[m.start():end]
+        except RecursionError:
+            return text                  # (nested past the JSON reader's depth: not readable, as written)
         except ValueError:
             continue
     return text

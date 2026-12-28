@@ -427,6 +427,20 @@ class JsonMode(unittest.TestCase):
                  ('[1, 2, 3]', '[1, 2, 3]'), ('no json here', 'no json here')]
         for given, want in cases:
             self.assertEqual(json_from_text(given), want, given)
+        # a long run of stray brackets stays bounded (used to scan the rest for each: 8 KB took 1.3 s)
+        import time
+        bad = "[" * 8000
+        t0 = time.perf_counter()
+        self.assertEqual(json_from_text(bad), bad)
+        self.assertLess(time.perf_counter() - t0, 0.2)
+        # a long answer with a few stray brackets before the real JSON still extracts that JSON (a budget that
+        # shrank with len(text) used to stop after the first brackets and return the whole text)
+        prose = "[note] " + "x" * 100000 + " [a] [b] [c] {\"ok\": 1} " + "x" * 100000
+        self.assertEqual(json_from_text(prose), '{"ok": 1}')
+        # nested past the JSON reader's depth: left as written (from 114; no RecursionError escapes)
+        deep = "[" * 10000 + "]" * 10000
+        self.assertEqual(json_from_text(deep), deep)
+        self.assertEqual(json_from_text("Sure: " + deep + " done"), "Sure: " + deep + " done")
 
     def test_over_http(self):
         tok = ByteTokenizer()
