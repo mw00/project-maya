@@ -15,7 +15,7 @@
 namespace nc {
 
 struct mmproj_hparams {
-    std::string projector;                                 // "nemochonk" or "patch_merge"
+    std::string projector;                                 // "nemochonk", "patch_merge" or "pixtral"
     uint32_t    image_size         = 1540;                 // max_image_size (pixels per side)
     uint32_t    patch_size         = 14;                   // raw patch side (pixels)
     uint32_t    spatial_merge_size = 2;                    // 2x2 spatial patch merger
