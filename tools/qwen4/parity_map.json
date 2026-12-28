@@ -367,6 +367,7 @@
     "setting:MAYA_NC_BATCH_NUCLEUS",
     "setting:MAYA_NC_BATCH_MERGE",
     "setting:MAYA_NC_GDP_MERGE",
+    "setting:MAYA_NC_BATCH_FIT_CONVS",
     "setting:MAYA_NC_BATCH_GRAPH",
     "setting:MAYA_NC_BATCH_GRAPH_MAX",
     "setting:MAYA_NC_BATCH_GRAPH_LOG",

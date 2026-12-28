@@ -3297,6 +3297,9 @@ struct serve_session::impl {
     uint64_t   bd_turn = 0;       // the conversation that plans first, moving on a round
     bd_cost    bd_costs;          // what a round cost its conversation, for its draft policy
     bd_rows_ms bd_rows;           // what a round of a row count takes (without its draft): the fit's cost of a row
+    // MAYA_NC_BATCH_FIT_CONVS=1: the fit's cost of a row from steps of one conversation count (bd_rows_ms::line_convs)
+    const bool bd_fit_convs = [] { const char * e = std::getenv("MAYA_NC_BATCH_FIT_CONVS"); return e && e[0] == '1' && !e[1]; }();
+    int        bd_last_convs = 0;
     // MAYA_NC_BATCH_DRAFT_STATS=1: the batched steps by their rows (count, time) and the batched drafts, a line when a
     // request ends
     const bool bd_stats = [] { const char * e = std::getenv("MAYA_NC_BATCH_DRAFT_STATS"); return e && e[0] == '1' && !e[1]; }();
@@ -3316,7 +3319,8 @@ struct serve_session::impl {
         }
         say(b);
         double     step_ms = 0.0, row_ms = 0.0;
-        const bool fit = bd_rows.line(1, step_ms, row_ms);
+        const bool fit = bd_fit_convs ? bd_rows.line_convs(bd_last_convs, bd_last_convs, step_ms, row_ms)
+                                      : bd_rows.line(1, step_ms, row_ms);
         say(strf("nemochonk serve: batched MTP drafts: %llu chains, %llu head steps, %llu drafts proposed, %llu cut by the "
                  "fit; a row costs %s ms",
                  (unsigned long long) bd_chains, (unsigned long long) bd_chain_steps, (unsigned long long) bd_drafts_in,
@@ -3505,10 +3509,20 @@ struct serve_session::impl {
         if (!fit_in.empty()) {
             std::vector<int> take;
             double           step_ms = 0.0, row_ms = 0.0;
-            if (!bd_rows.line(base_rows, step_ms, row_ms)) {
+            if (!(bd_fit_convs ? bd_rows.line_convs(base_rows, base_rows, step_ms, row_ms)
+                               : bd_rows.line(base_rows, step_ms, row_ms))) {
                 step_ms = row_ms = 0.0;  // (not measured yet: every draft that fits rides)
             }
+            if (bd_fit_convs && bd_rows.probe_due()) {
+                step_ms = row_ms = 0.0;
+            }
             bd_fit(fit_in, cap, base_rows, step_ms, row_ms, take);
+            int offered = 0, taken = 0;
+            for (size_t j = 0; j < fit_in.size(); ++j) {
+                offered += fit_in[j].n;
+                taken += take[j];
+            }
+            bd_rows.fitted(offered, taken);
             for (size_t j = 0; j < fit_in.size(); ++j) {
                 mslot & s = *ents[fit_of[j]].s;
                 bd_drafts_in += (uint64_t) fit_in[j].n;
@@ -3744,7 +3758,12 @@ struct serve_session::impl {
             // left out.
             const double round_ms = ms_between(bd_t0, clk::now());
             if (!be.last_step_warmup() && !bd_alone) {
-                bd_rows.observe((int) bd_step_rows, round_ms - bd_dms);
+                if (bd_fit_convs) {
+                    bd_rows.observe((int) items.size(), (int) bd_step_rows, round_ms - bd_dms);
+                    bd_last_convs = (int) items.size();
+                } else {
+                    bd_rows.observe((int) bd_step_rows, round_ms - bd_dms);
+                }
                 ++bd_steps[bd_step_rows];
                 bd_step_ms[bd_step_rows]  += bd_sms;
                 bd_round_ms[bd_step_rows] += round_ms;
