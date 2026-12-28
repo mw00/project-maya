@@ -259,6 +259,40 @@ def run_shared(exe: str, gguf: pathlib.Path, backend: str, label: str, kv: str, 
     print(f"[{label}] PASS: 5 agents on 3 slots, nothing read twice")
 
 
+def run_shared_file(exe: str, gguf: pathlib.Path, backend: str, label: str, kv: str, extra: list[str],
+                    slot_file: pathlib.Path, gpus: str | None = None) -> None:
+    """Conversations live in different slots at QUIT all come back after a restart, not only the first slot's."""
+    env = {"MAYA_NC_SLOT_KEEP": "1", "MAYA_NC_SLOT_CAP": "8", "MAYA_NC_SLOT_MIN": "16", "MAYA_NC_SLOT_FILE": str(slot_file)}
+    first = [[1 + ((i * (2 * a + 3) + 7 * a) % 29) for i in range(120 + 30 * a)] for a in range(3)]
+    c = ServeClient(exe, gguf, backend, kv, "off", extra, env, gpus=gpus, max_ctx=1024, parallel=3)
+    try:
+        # all three at once, so that each is in a slot of its own
+        assert c.p.stdin is not None and c.p.stdout is not None
+        for a, ids in enumerate(first):
+            c.p.stdin.write(f"GEN 40 rid={a} temperature=0 no_stop=1 {','.join(map(str, ids))}\n")
+        c.p.stdin.flush()
+        out, left = [[], [], []], 3
+        while left:
+            f = c.p.stdout.readline().split()
+            assert f and f[0] != "ERR", f"[{label}] {f}"
+            if f[0] == "T":
+                out[int(f[1])].append(int(f[2]))
+            left -= f[0] == "DONE"
+    finally:
+        err = c.quit_and_read_stderr()
+    assert "slots: set aside" not in err, f"[{label}] a conversation was set aside: not the case this tests\n{err}"
+    assert "slots: wrote 3 conversations" in err, f"[{label}] not every live conversation was written\n{err}"
+    c = ServeClient(exe, gguf, backend, kv, "off", extra, env, gpus=gpus, max_ctx=1024, parallel=3)
+    try:
+        for a in range(3):
+            ids = first[a] + out[a]
+            _, reused = c.gen_rid(10 + a, ids + [3, 9, 4])
+            assert reused == len(ids) - 1, f"[{label}] conversation {a} reused {reused} of {len(ids) - 1}"
+    finally:
+        c.quit_and_read_stderr()
+    print(f"[{label}] PASS: every slot's conversation is in the file")
+
+
 def run_shared_cases(args, td: pathlib.Path, gguf: pathlib.Path, no_stream: list[str]) -> None:
     run_shared(args.engine, gguf, args.backend, f"{args.backend}:shared-f16", "f16", no_stream, gpus=args.gpus)
 
@@ -278,6 +312,8 @@ def main() -> int:
 
         no_stream = ["--kv-streaming", "off"] if args.backend != "cpu" else []
         run_shared_cases(args, td, gguf, no_stream)
+        run_shared_file(args.engine, gguf, args.backend, f"{args.backend}:shared-file", "f16", no_stream,
+                        td / "shared.ncslots", gpus=args.gpus)
         if args.only == "shared":
             return 0
         run_case(args.engine, gguf, args.backend, f"{args.backend}:f16", "f16", "off",
