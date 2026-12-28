@@ -8788,6 +8788,13 @@ def make_handler(svc: Service):
                     self._json(ENGINE_ERROR_STATUS, engine_error_body(e, anthropic=path == "/v1/messages"))
             except EngineDied as e:
                 self._fail(503, "server_error", died_text(e))
+            except RecursionError as e:
+                # a JSON body nested past Python's recursion limit (json.loads raises RecursionError, a RuntimeError
+                # subclass: before this clause it fell into the engine-start clause below and answered 503 "the engine
+                # could not be started").  It is a malformed request: 400, named as the other malformed bodies are.
+                # Handler-level: any RecursionError in this try (a deeply nested content/template too) is refused so.
+                traceback.print_exc()
+                self._fail(400, "invalid_request_error", f"malformed request ({type(e).__name__}: {e})")
             except (RuntimeError, OSError) as e:
                 # (an engine restart that failed raises one of these off ensure_engine - the engine's own #351
                 #  promised the next request "starts it again or says why it cannot": this is the says-why half.

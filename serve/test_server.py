@@ -2831,6 +2831,23 @@ class RequestBodies(unittest.TestCase):
         code, b = self.raw(f"Content-Length: {len(bad)}\r\n", bad)
         self.assertEqual(code, 400, b)
 
+    def test_deeply_nested_json_is_a_400_not_a_503(self):
+        """json.loads raises RecursionError (a RuntimeError) past its nesting limit; it used to land in do_POST's
+        engine-restart clause and answer 503 "the engine could not be started" for a malformed body."""
+        def body(depth):
+            return ('{"model":"m","messages":[{"role":"user","content":' + "[" * depth + "]" * depth +
+                    "}]}").encode()
+        # a shallow body of the same shape stays a normal 200 (only the parse recursion is refused)
+        code, b = self.raw(f"Content-Length: {len(body(100))}\r\n", body(100))
+        self.assertEqual(code, 200, b)
+        for depth in (12000, 30000):
+            raw = body(depth)
+            with self.subTest(depth=depth):
+                code, b = self.raw(f"Content-Length: {len(raw)}\r\n", raw)
+                self.assertEqual(code, 400, b)
+                self.assertIn("malformed request", b["error"]["message"])
+                self.assertNotIn("engine", b["error"]["message"].split("(")[0])
+
     def test_several_api_keys(self):
         self.svc.api_key = "k1, k2"
         try:
