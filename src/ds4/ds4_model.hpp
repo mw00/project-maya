@@ -52,6 +52,8 @@ struct Options {
     // gives way, 0 lru, 1 lfu
     double ssd_cache_gb = 0.0;
     int ssd_policy = 0;
+    std::string ahead_pred;           // (--ahead-pred FILE / DS4_AHEAD_PRED: trained FP16 routing predictor)
+    int ahead_pred_min_par = -1;      // (--ahead-pred-min-par N / DS4_AHEAD_PRED_MIN_PAR: 0=off [default], 1=always, >=2=active at >=N parallel streams)
     int experts = 0;                  // routed experts a token takes: the router's top n, renormalised (0: the model's)
     bool dspark = true;              // load the DSpark drafter (the checkpoint's mtp.* blocks) for speculative decoding
     float dspark_conf = 0.5f;         // a draft is verified while its confidence (sigmoid) is at least this
@@ -153,7 +155,7 @@ struct Stats {
     // experts the VRAM cache put in, experts given up, failed reads, the CPU lane's waits for its reads
     int64_t store_slots = 0, store_held = 0;
     int64_t store_hits = 0, store_misses = 0, store_no_slot = 0;
-    int64_t store_guesses = 0, store_guess_used = 0, store_cancelled = 0;
+    int64_t store_guesses = 0, store_guess_used = 0, store_guess_wasted = 0, store_cancelled = 0;
     int64_t store_put = 0, store_evicted = 0, store_failed = 0;
     double store_wait_ms = 0.0;
     double prof_ms[12] = {};        // DS4_PROF: the GPU's time in decode by stage (between layers, attention, routing +

@@ -22,7 +22,8 @@ constexpr int kSlots = 16;          // a pull's streamed experts at most (a wind
 struct Pull {
     unsigned seq;
     unsigned done;
-    unsigned pad[2];
+    unsigned skip_copy_mask;   // bit i: slot i already resident in dst[i] (WS2b PreStage: skip copy, patch plan)
+    unsigned pad;
     unsigned long long src[kSlots];
     unsigned ready[kSlots][4];
     unsigned bad[kSlots];
@@ -70,7 +71,7 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
                                                            unsigned long long* plan2, int k, unsigned long long* wplan,
                                                            int went) {
     __shared__ unsigned long long s_src[kSlots], s_mat[kSlots][3], s_dst[kSlots];
-    __shared__ unsigned s_bad[kSlots];
+    __shared__ unsigned s_bad[kSlots], s_skip;
     const int tid = threadIdx.x;
     volatile const Pull* vp = (volatile const Pull*) p;
     volatile unsigned* df = dflag;
@@ -85,6 +86,7 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
             while (df[0] != seq) pull_nap();
             __threadfence();
         }
+        s_skip = vp->skip_copy_mask;
     }
     __syncthreads();
     if (tid < kSlots) {
@@ -95,7 +97,7 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
     }
     __syncthreads();
     for (int i = 0; i < k; ++i) {
-        if (s_src[i] == 0ull) continue;
+        if (s_src[i] == 0ull || ((s_skip >> i) & 1u) != 0u) continue;
         for (int r = 0; r < 3; ++r) {
             const int f = 1 + 3 * i + r;
             if (tid == 0) {
@@ -131,7 +133,8 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
         }
     }
     if (blockIdx.x == 0 && tid < k && wplan == nullptr) {
-        const unsigned long long d = s_src[tid] == 0ull || s_bad[tid] ? 0ull : copy ? s_dst[tid] : s_src[tid];
+        const bool pre = ((s_skip >> tid) & 1u) != 0u;
+        const unsigned long long d = (!pre && (s_src[tid] == 0ull || s_bad[tid])) ? 0ull : (pre || copy) ? s_dst[tid] : s_src[tid];
         plan2[tid] = d;
         if (d != 0ull) plan[tid] = d;
     }
@@ -141,8 +144,10 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
     if (blockIdx.x == 0 && wplan != nullptr)
         for (int e = tid; e < went; e += blockDim.x) {
             const int i = vp->ent[e];
-            if (i < 0 || i >= k || s_src[i] == 0ull || s_bad[i]) continue;
-            wplan[e] = copy ? s_dst[i] : s_src[i];
+            if (i < 0 || i >= k) continue;
+            const bool pre = ((s_skip >> i) & 1u) != 0u;
+            if (!pre && (s_src[i] == 0ull || s_bad[i])) continue;
+            wplan[e] = (pre || copy) ? s_dst[i] : s_src[i];
         }
 }
 
@@ -159,6 +164,97 @@ inline void stream_fetch_win(Pull* p, unsigned seq, unsigned* dflag, uint8_t* vr
     graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: p - the pull's ring slot - and its seq)
     raw_launch(stream_fetch_kernel, blocks, 256, 0, s, p, seq, dflag, vram, stride, m, copy ? 1 : 0,
                (unsigned long long*) nullptr, (unsigned long long*) nullptr, kSlots, wplan, T * 8);
+}
+
+
+// WS2b: Asynchronous dead-window RAM->VRAM PreStage pull (runs on dedicated st_pre during attention(L) with a small
+// 4-8 block grid so attention keeps >90% of SMs; host only writes host-mapped PrePull flags, zero CUDA calls).
+constexpr int kMaxPreStage = 4;
+struct PrePull {
+    unsigned ready;
+    unsigned done;
+    int n;
+    unsigned pad;
+    unsigned long long mat[kMaxPreStage][3];
+    unsigned long long dst[kMaxPreStage];
+    unsigned char contig[kMaxPreStage];
+};
+
+// blk_dflag: 4 device unsigneds per ring slot (zero-initialized once at load):
+// [0] = seq broadcast from block 0, [1] = n broadcast, [2] = finished-block counter.
+__global__ void __launch_bounds__(256) prestage_pull_kernel(PrePull* pp, unsigned seq, unsigned* blk_dflag, Mats m) {
+    __shared__ int s_n;
+    __shared__ unsigned long long s_mat[kMaxPreStage][3], s_dst[kMaxPreStage];
+    __shared__ unsigned char s_contig[kMaxPreStage];
+    const int tid = threadIdx.x;
+    volatile const PrePull* vp = (volatile const PrePull*) pp;
+    volatile unsigned* df = blk_dflag;
+    if (tid == 0) {
+        if (blockIdx.x == 0) {
+            while (vp->ready != seq) pull_nap();
+            __threadfence_system();
+            const int n = vp->n;
+            df[1] = (unsigned) (n > 0 ? (n <= kMaxPreStage ? n : kMaxPreStage) : 0);
+            __threadfence();
+            df[0] = seq;
+            __threadfence();
+        } else {
+            while (df[0] != seq) pull_nap();
+            __threadfence_system();
+        }
+        s_n = (int) df[1];
+    }
+    __syncthreads();
+    if (tid < kMaxPreStage) {
+        if (tid < s_n) {
+            for (int r = 0; r < 3; ++r) s_mat[tid][r] = vp->mat[tid][r];
+            s_dst[tid] = vp->dst[tid];
+            s_contig[tid] = vp->contig[tid];
+        } else {
+            for (int r = 0; r < 3; ++r) s_mat[tid][r] = 0ull;
+            s_dst[tid] = 0ull;
+            s_contig[tid] = 0;
+        }
+    }
+    __syncthreads();
+    const bool contig_ok = m.off[0] == 0 && m.off[1] == m.bytes[0] && m.off[2] == m.bytes[0] + m.bytes[1] &&
+                           (m.bytes[0] & 15) == 0 && (m.bytes[1] & 15) == 0;
+    const size_t total_n16 = (m.bytes[0] + m.bytes[1] + m.bytes[2] + 15) / 16;
+    const size_t step = (size_t) gridDim.x * blockDim.x;
+    const size_t base = (size_t) blockIdx.x * blockDim.x + tid;
+    for (int i = 0; i < s_n; ++i) {
+        if (s_dst[i] == 0ull || s_mat[i][0] == 0ull) continue;
+        const bool slot_contig = contig_ok && s_contig[i] != 0 &&
+                                 s_mat[i][1] == s_mat[i][0] + m.bytes[0] &&
+                                 s_mat[i][2] == s_mat[i][0] + m.bytes[0] + m.bytes[1];
+        if (slot_contig) {
+            const uint4* src = (const uint4*) s_mat[i][0];
+            uint4* dst = (uint4*) s_dst[i];
+            for (size_t j = base; j < total_n16; j += step) dst[j] = src[j];
+        } else {
+            for (int r = 0; r < 3; ++r) {
+                if (s_mat[i][r] == 0ull) continue;
+                const uint4* src = (const uint4*) s_mat[i][r];
+                uint4* dst = (uint4*) (s_dst[i] + m.off[r]);
+                const size_t n16 = (m.bytes[r] + 15) / 16;
+                for (size_t j = base; j < n16; j += step) dst[j] = src[j];
+            }
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        if (atomicAdd(&blk_dflag[2], 1u) == gridDim.x - 1) {
+            blk_dflag[2] = 0u;
+            __threadfence_system();
+            ((volatile PrePull*) pp)->done = seq;
+            __threadfence_system();
+        }
+    }
+}
+
+inline void prestage_pull(PrePull* pp, unsigned seq, unsigned* blk_dflag, const Mats& m, int blocks, cudaStream_t s) {
+    raw_launch(prestage_pull_kernel, blocks, 256, 0, s, pp, seq, blk_dflag, m);
 }
 
 }  // namespace maya::ds4::pcie
