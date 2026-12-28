@@ -45,7 +45,8 @@ BLOCK_TENSORS = {
     "ffn_up_exps.weight", "ffn_up_shexp.weight", "hc_attn_base.weight", "hc_attn_fn.weight",
     "hc_attn_scale.weight", "hc_ffn_base.weight", "hc_ffn_fn.weight", "hc_ffn_scale.weight",
 }
-PRECISIONS = {0, 30, 39}  # F32, BF16, MXFP4
+PRECISIONS = {0, 1, 8, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 29, 30, 39}
+EXPERT_DTYPES = {"MXFP4", "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "IQ4_NL", "Q4_K", "Q5_K", "Q6_K", "Q8_0"}
 WINDOWS = os.name == "nt"
 
 
@@ -95,7 +96,7 @@ def manifest(source: Path) -> dict:
             if target.endswith(".attn.wo_a.slice"):
                 target = target[:-len(".slice")] + ".weight"
             if ".ffn.experts." in target:
-                if dtype != "MXFP4" or len(shape) != 3 or shape[0] != expert_count:
+                if dtype not in EXPERT_DTYPES or len(shape) != 3 or shape[0] != expert_count:
                     raise SystemExit(f"Unexpected expert geometry for {name}")
                 per_expert = byte_count // expert_count
                 if per_expert * expert_count != byte_count:
