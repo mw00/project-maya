@@ -367,6 +367,7 @@
     "setting:MAYA_NC_BATCH_NUCLEUS",
     "setting:MAYA_NC_BATCH_MERGE",
     "setting:MAYA_NC_GDP_MERGE",
+    "setting:MAYA_NC_BATCH_FIT_CONVS",
     "setting:MAYA_NC_BATCH_GRAPH",
     "setting:MAYA_NC_BATCH_GRAPH_MAX",
     "setting:MAYA_NC_BATCH_GRAPH_LOG",
@@ -2467,6 +2468,9 @@
     "setting:HY4_*",
     "setting:HY4_GEMV_OLD",
     "setting:MAYA_IQ*",
+    "key:hy4/selected_bytes",
+    "key:hy4/cap_bytes",
+    "key:hy4/rank_layers",
     "flag:--pin-experts",
     "flag:--pin-engram"
    ],

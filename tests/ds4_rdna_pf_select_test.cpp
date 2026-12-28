@@ -57,6 +57,15 @@ int main() {
     CHECK(resolve_rdna_pf_opt(6, "gfx1100:sramecc-:xnack-", 0, 96) == 4);
     CHECK(resolve_rdna_pf_opt(6, "gfx1100", 0, 0) == 4);
 
+    // A build that asks for them on RDNA 4 (rdna4_auto, maya-hy4): the RDNA 3 rule there, nothing else changed.
+    CHECK(resolve_rdna_pf_opt(6, "gfx1201", 0, 64, true) == 4);
+    CHECK(resolve_rdna_pf_opt(6, "gfx1200", 0, 32, true) == 5);
+    CHECK(resolve_rdna_pf_opt(6, "gfx1100", 0, 96, true) == 4);
+    CHECK(resolve_rdna_pf_opt(6, "gfx1151", 1, 40, true) == 5);
+    CHECK(resolve_rdna_pf_opt(6, "gfx1030", 0, 72, true) == 0);
+    CHECK(resolve_rdna_pf_opt(0, "gfx1201", 0, 64, true) == 0);
+    CHECK(resolve_rdna_pf_opt(5, "gfx1201", 0, 64, true) == 5);
+
     // Non-RDNA3/4 cards stay disabled in auto and explicit modes.
     CHECK(resolve_rdna_pf_opt(6, "gfx1030", 0, 72) == 0);
     CHECK(resolve_rdna_pf_opt(6, "", 0, 64) == 0);

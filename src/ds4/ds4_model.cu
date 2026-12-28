@@ -22,6 +22,7 @@
 #include "ds4_pdl.cuh"   // (MAYA_DS4_GRAPHS: the launch hooks the window's graphs journal through)
 #include "../core/ablate_capture.hpp"   // (MAYA_ABLATE_CAPTURE: the direction fitting's read-out)
 #include "ds4_engram_io.hpp"
+#include "ds4_engram_check.hpp"
 #include "ds4_draft_placement.hpp"
 #include "ds4_draft_vram.hpp"
 #include "ds4_embedding_f16.hpp"
@@ -45,7 +46,10 @@
 #include "ds4_lt.hpp"
 #include "ds4_marks.hpp"
 #include "ds4_slot_check.hpp"
+#include "ds4_slot_prefault.hpp"
+#include "ds4_rhelper_shm.hpp"
 #include "ds4_markov_q8.hpp"
+#include "ds4_markov_q8_rule.hpp"
 #include "ds4_mtp_cache.hpp"
 #include "ds4_mtp_graph_policy.hpp"
 #include "ds4_multi_attn.hpp"
@@ -635,23 +639,31 @@ struct Pack {
         }
         char magic[4];
         int32_t hdr[6];
-        bool ok = std::fread(magic, 1, 4, e) == 4 && std::memcmp(magic, "DSE1", 4) == 0 &&
+        std::error_code ec;
+        const uint64_t flen = std::filesystem::file_size(d + "/engram.bin", ec);
+        bool ok = !ec && std::fread(magic, 1, 4, e) == 4 && std::memcmp(magic, "DSE1", 4) == 0 &&
                   std::fread(hdr, 4, 6, e) == 6;
         if (ok) {
-            eg_vocab = hdr[0], eg_layers = hdr[1], eg_ngram = hdr[2], eg_heads = hdr[3], eg_hd = hdr[4], eg_pad = hdr[5];
-            const int cols = (eg_ngram - 1) * eg_heads;
-            eg_map.resize((size_t) eg_vocab);
-            eg_mult.resize((size_t) eg_layers * eg_ngram);
-            eg_primes.resize((size_t) eg_layers * cols);
-            eg_off.resize((size_t) eg_layers * cols);
-            ok = std::fread(eg_map.data(), 4, eg_map.size(), e) == eg_map.size() &&
-                 std::fread(eg_mult.data(), 8, eg_mult.size(), e) == eg_mult.size() &&
-                 std::fread(eg_primes.data(), 8, eg_primes.size(), e) == eg_primes.size() &&
-                 std::fread(eg_off.data(), 8, eg_off.size(), e) == eg_off.size();
+            uint64_t cols = 0;
+            ok = engram_header_ok(hdr[0], hdr[1], hdr[2], hdr[3], hdr[4], hdr[5], flen, cols) &&
+                 cols <= (uint64_t) INT_MAX;
+            if (ok) {
+                eg_vocab = hdr[0], eg_layers = hdr[1], eg_ngram = hdr[2], eg_heads = hdr[3], eg_hd = hdr[4],
+                eg_pad = hdr[5];
+                const int cols_i = (int) cols;
+                eg_map.resize((size_t) eg_vocab);
+                eg_mult.resize((size_t) eg_layers * eg_ngram);
+                eg_primes.resize((size_t) eg_layers * cols_i);
+                eg_off.resize((size_t) eg_layers * cols_i);
+                ok = std::fread(eg_map.data(), 4, eg_map.size(), e) == eg_map.size() &&
+                     std::fread(eg_mult.data(), 8, eg_mult.size(), e) == eg_mult.size() &&
+                     std::fread(eg_primes.data(), 8, eg_primes.size(), e) == eg_primes.size() &&
+                     std::fread(eg_off.data(), 8, eg_off.size(), e) == eg_off.size();
+            }
         }
         std::fclose(e);
         if (!ok) {
-            err = d + "/engram.bin: unreadable";
+            err = d + "/engram.bin: unreadable or damaged header";
             return false;
         }
         return true;
@@ -1956,9 +1968,11 @@ struct Model::Impl {
     // come from the trunk's head); main_proj / main_norm on every device that holds a block (Dev::d_proj)
     float *d_norm = nullptr, *d_conf = nullptr;
     uint16_t *d_mk_embed = nullptr, *d_mk_head = nullptr;   // BF16 [vocab][rank], F16 [vocab][rank]
-    // DS4_MARKOV_Q8=1 (opt-in until measured): the markov head as Q8_0 blocks, rounded as it loads (ds4_markov_q8.hpp;
-    // d_mk_head_q8 and each member's mk_share_q8 in place of the F16 rows) - half the bytes every markov step reads and
-    // half the memory, the bias off by the rounding: the drafts may change, never the tokens verify keeps
+    // DS4_MARKOV_Q8 (default on when the pack's markov head is an F16 / BF16 [vocab][rank] table and the rank is whole
+    // 32-value blocks; DS4_MARKOV_Q8=0 off, =1 on: ds4_markov_q8_rule.hpp): the markov head as Q8_0 blocks, rounded as
+    // it loads (ds4_markov_q8.hpp; d_mk_head_q8 and each member's mk_share_q8 in place of the F16 rows) - half the bytes
+    // every markov step reads and half the memory, the bias off by the rounding: the drafts may change, never the
+    // tokens verify keeps
     bool markov_q8 = false;
     uint8_t* d_mk_head_q8 = nullptr;
     // a head group of two or more: the markov steps over its members (each its rows of the bias and an argmax of its
@@ -3694,6 +3708,7 @@ struct Model::Impl {
         if (hr_th.joinable()) hr_th.join();
         if (hr_busy.load()) helper_keep = true;   // (a copy that did not finish: its stage and the pool stay)
         helper_close();   // (before any memory its stream reads or writes goes: the requests, its flags and answers)
+        rh_unmap(rh_serve);
         if (hr_st != nullptr && !helper_keep) {   // (after the helper's stream: its last 'tables' job's hr_tab_ev)
             int cur = 0;
             cudaGetDevice(&cur);
@@ -5661,6 +5676,24 @@ struct Model::Impl {
                   std::to_string(g.ix_hd) + ", experts per token " + std::to_string(g.k_exp) + ")";
             return false;
         }
+        if (pk.eg_vocab != g.vocab || (int) g.eg_layers.size() != pk.eg_layers) {
+            err = o.pack + "/ds4.txt and engram.bin: Engram geometry does not match (vocab " +
+                  std::to_string(g.vocab) + " vs " + std::to_string(pk.eg_vocab) + ", layers " +
+                  std::to_string(g.eg_layers.size()) + " vs " + std::to_string(pk.eg_layers) + ")";
+            return false;
+        }
+        for (size_t i = 0; i < g.eg_layers.size(); ++i) {
+            const int id = g.eg_layers[i];
+            if (id < 0 || id >= g.nl) {
+                err = o.pack + "/ds4.txt: Engram layer " + std::to_string(id) + " out of range";
+                return false;
+            }
+            for (size_t j = 0; j < i; ++j)
+                if (g.eg_layers[j] == id) {
+                    err = o.pack + "/ds4.txt: Engram layer " + std::to_string(id) + " listed twice";
+                    return false;
+                }
+        }
         freqs_win = rope_freqs(g.rd, 0, g.rope_theta, g.factor, g.beta_fast, g.beta_slow);
         freqs_comp = rope_freqs(g.rd, g.orig_ctx, g.comp_theta, g.factor, g.beta_fast, g.beta_slow);
 
@@ -5947,27 +5980,35 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4: a window's HC mix and split in one launch %s (DS4_HC_MIX_SPLIT=%d)\n",
                              hc_ms == 2 ? "on the side stream too" : "where they run on the layer's stream", hc_ms);
         }
-        if (const char* v = ds4_env("DS4_MARKOV_Q8")) {   // (MAYA_DS4_MARKOV_Q8)
-            if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
+        {
+            const char* v = ds4_env("DS4_MARKOV_Q8");   // (MAYA_DS4_MARKOV_Q8; rules: ds4_markov_q8_rule.hpp)
+            const int mq = markov_q8_env(v);
+            if (mq < 0) {
                 err = std::string("DS4_MARKOV_Q8=") + v + ": 1 or 0";
                 return false;
             }
-            markov_q8 = std::strcmp(v, "1") == 0 && g.n_mtp > 0;
-            if (markov_q8 && g.d_rank % 32 != 0) {
-                err = "DS4_MARKOV_Q8=1: the markov head's rank " + std::to_string(g.d_rank) +
-                      " is not whole 32-value blocks";
-                return false;
-            }
-            if (markov_q8)
-                std::fprintf(stderr, "ds4: the drafter's markov head as Q8_0 blocks, half its bytes a step - the "
-                                     "drafts may change, the verified tokens do not (DS4_MARKOV_Q8)\n");
-        } else if (g.n_mtp > 0 && g.d_rank > 0 && g.d_rank % 32 == 0) {
-            const Tensor* th = pk.get("mtp." + std::to_string(g.n_mtp - 1) + ".markov_head.head.weight");
-            if (th != nullptr && (th->dtype == "F16" || th->dtype == "BF16") &&
-                th->bytes == (uint64_t) g.vocab * (uint64_t) g.d_rank * 2) {
-                markov_q8 = true;
-                std::fprintf(stderr, "ds4: the drafter's markov head as Q8_0 blocks, half its bytes a step - the "
-                                     "drafts may change, the verified tokens do not (DS4_MARKOV_Q8=0 disables)\n");
+            if (mq == 1 || mq == 2) {
+                if (mq == 1) {
+                    markov_q8 = g.n_mtp > 0;
+                    if (markov_q8 && g.d_rank % 32 != 0) {
+                        err = "DS4_MARKOV_Q8=1: the markov head's rank " + std::to_string(g.d_rank) +
+                              " is not whole 32-value blocks";
+                        return false;
+                    }
+                } else {
+                    // unset: default on when the pack's markov head is an F16 / BF16 [vocab][rank] table
+                    const Tensor* th =
+                        g.n_mtp > 0 ? pk.get("mtp." + std::to_string(g.n_mtp - 1) + ".markov_head.head.weight") : nullptr;
+                    markov_q8 = markov_q8_default_on(g.n_mtp, g.d_rank,
+                                                     th != nullptr && (th->dtype == "F16" || th->dtype == "BF16"),
+                                                     th != nullptr ? th->bytes : 0, g.vocab);
+                }
+                if (markov_q8)
+                    std::fprintf(stderr, "ds4: the drafter's markov head as Q8_0 blocks, half its bytes a step - the "
+                                         "drafts may change, the verified tokens do not (%s)\n",
+                                 mq == 1 ? "DS4_MARKOV_Q8" : "DS4_MARKOV_Q8=0 disables");
+            } else {
+                markov_q8 = false;   // explicit DS4_MARKOV_Q8=0
             }
         }
         if (const char* v = ds4_env("DS4_HEAD_COLS")) {   // (MAYA_DS4_HEAD_COLS)
@@ -7343,6 +7384,10 @@ struct Model::Impl {
             for (int li = 0; li < pk.eg_layers; ++li) {
                 eg_win.emplace_back(new EgBatch());
                 const Tensor* tw = pk.get("layers." + std::to_string(g.eg_layers[(size_t) li]) + ".engram.embed.weight");
+                if (tw == nullptr) {
+                    err = "Engram layer " + std::to_string(g.eg_layers[(size_t) li]) + ": table missing";
+                    return false;
+                }
                 const bool q6k = tw != nullptr && tw->dtype == "Q6_K", iq4 = tw != nullptr && tw->dtype == "IQ4_NL";
                 const bool q5k = tw != nullptr && tw->dtype == "Q5_K";   // (unsloth's UD-IQ2_XXS, UD-Q2_K_XL)
                 const bool fi8 = tw != nullptr && tw->dtype == "FITQ_INT8ROW";
@@ -15494,7 +15539,9 @@ struct Model::Impl {
             }
         }
         const std::string id = slot_identity();
-        out.assign(slot_bytes(pics.size()), 0);
+        const size_t bytes = slot_bytes(pics.size());
+        slot_prefault::prepare(out, bytes, slot_prefault::configured_threads());
+        out.assign(bytes, 0);
         uint8_t* p = out.data();
         size_t off = 0;
         const auto put = [&](const void* s, size_t b) {

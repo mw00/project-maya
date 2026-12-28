@@ -864,6 +864,7 @@ HY4_MTP_QUANT_VRAM = 1.0
 # (... and where the block does not fit, with the size's DFly2 drafter - its "drafter": its matrices as they are in the
 #  file, beside them its lists and rows, under HY4_DFLY2_EXTRA bytes)
 HY4_DFLY2_EXTRA = 32 << 20
+HY4_DFLY2_LAYERS = 5
 # (where both fit, which drafts is measured on the PC - speed_calibration_hy4: a short A/B, the faster kept unless
 #  within HY4_DRAFT_TIE, where this rule stays; until it runs, the rule: the faster for the size on the V100 measured
 #  (32 and 16 GB, server answers of code and chat, greedy and sampled): XS DFly2 (+10-20% over the block), S the block
@@ -4449,7 +4450,10 @@ def cmake_steps(conf, build, env, bat_name: str, vcvars=None, nvcc=None, what="t
     if feats:
         try:
             bdir = Path(conf[conf.index("-B") + 1]) if "-B" in conf else BUILD
-            note = cpu_guard_note(steps.path.read_text(encoding="utf-8", errors="replace"), feats, bdir)
+            portable = any(str(c).upper() in ("-DMAYA_PORTABLE=ON", "-DMAYA_PORTABLE=1", "-DMAYA_PORTABLE=TRUE")
+                           for c in conf)
+            note = cpu_guard_note(steps.path.read_text(encoding="utf-8", errors="replace"), feats, bdir,
+                                  portable=portable)
         except OSError:
             note = None
         if note:
@@ -4457,13 +4461,15 @@ def cmake_steps(conf, build, env, bat_name: str, vcvars=None, nvcc=None, what="t
     return stopped
 
 
-def cpu_guard_note(text: str, feats, build_dir: Path) -> str | None:
+def cpu_guard_note(text: str, feats, build_dir: Path, portable: bool = False) -> str | None:
     """One line when a Windows configure's log shows ggml-cpu built below what this CPU has - Smart App Control can
     block CMake's check programs, and a blocked check reads as "the CPU lacks it" (no error, slower CPU experts) -
     or shows that cmake/win_cpu_guard.cmake corrected such a result from an earlier configure.  None otherwise."""
     variants = re.findall(r"Adding CPU backend variant ggml-cpu:\s*(.*)", text)
     want = "GGML_AVX512" if "avx512" in feats else "GGML_AVX2" if {"avx2", "fma"} <= set(feats) else None
     if variants and want and want not in variants[-1]:
+        if portable and want == "GGML_AVX512":
+            return None
         return (f"ggml-cpu was built without {want[5:]} although this CPU has it (Windows Smart App Control may have "
                 f"blocked a build check): the CPU experts run slower - delete {build_dir / 'CMakeCache.txt'} and start "
                 "Maya again")
@@ -8253,7 +8259,7 @@ def hy4_both_drafters(cfg: dict) -> bool:
     "auto": both in the pack, one GPU): which of the two drafts is the speed calibration's to measure."""
     inst = cfg.get("installer") or {}
     return config_family(cfg) == "hy4" and Q.config_key(cfg) != HY4_Q4 and inst.get("draft_choice") == "auto" and \
-        bool(inst.get("draft_block")) and bool(inst.get("dfly2")) and len(cfg.get("gpu") or [0]) < 2
+        bool(inst.get("draft_block")) and bool(inst.get("dfly2"))
 
 
 def hy4_with_drafter(cfg: dict, drafter: str) -> dict:
@@ -12998,7 +13004,7 @@ def hy4_kv_rows(need_f16: float, need_q8: float, usable: float, kv: str | None =
 
 def hy4_config_need_gib(quant: str, layout: str, ctx: int, chunk: int | None = None,
                         reserve_gb: float | None = None, q8: bool | str = False, mtp: bool = False,
-                        dfly2: bool = False, margin: bool = True, parallel: int = 1) -> float | None:
+                        dfly2: bool = False, margin: bool = True, parallel: int = 1, gpus: int = 1) -> float | None:
     """The VRAM (GiB) a size already set up needs at a context, as hy4_fit counts it (the dashboard's Models page
     asks before it writes a context into a config - serve/models.py's hy4_room): its layout's plan
     (hy4_fit_need_gib), a prompt chunk above the plan's as hy4_fit doubles it (HY4_CHUNK_UP_GIB), and a --reserve-gb
@@ -13019,8 +13025,9 @@ def hy4_config_need_gib(quant: str, layout: str, ctx: int, chunk: int | None = N
     if reserve_gb is not None and "reserve_gb" in plan:
         need += float(reserve_gb) - float(plan["reserve_gb"])
     # (one drafter at a time: the engine counts the larger room of the two a pack holds, with drafting on and off)
+    dfly_need = (hy4_dfly2_gib(quant) + hy4_dfly2_shadow_kv_gib(int(ctx), fmt, parallel=parallel, gpus=gpus)) if dfly2 else 0.0
     return need + max(hy4_mtp_gib(int(chunk or plan.get("chunk") or 1024), quant=quant) if mtp and quant != HY4_Q4 else 0.0,
-                      hy4_dfly2_gib(quant) if dfly2 else 0.0)
+                      dfly_need)
 
 
 def hy4_amd(gpus: list) -> bool:
@@ -13877,6 +13884,14 @@ def hy4_dfly2_gib(quant: str) -> float:
     return 0.0 if e is None else (e["files"][e["name"]] + HY4_DFLY2_EXTRA) / 2**30
 
 
+def hy4_dfly2_shadow_kv_gib(ctx: int, q8: bool | str = False, parallel: int = 1, gpus: int = 1) -> float:
+    """Upper bound on shadow KV VRAM (GiB) allocated on the head GPU when DFly2 runs across multiple GPUs."""
+    if int(gpus or 1) <= 1 or not ctx:
+        return 0.0
+    fmt = hy4_kv_fmt(q8)
+    return HY4_DFLY2_LAYERS * int(ctx) * HY4_KV_ROW_BYTES[fmt] * max(1, int(parallel or 1)) / 2**30
+
+
 def hy4_drafter_need_gib(plan: dict, fit: dict, drafter: float) -> float:
     """The VRAM (GiB) a start hy4_fit worked out on a layout's plan needs with a drafter of `drafter` GiB beside it (the
     DFly2 drafter: hy4_dfly2_gib): the fit's own figure ("need", with the cache's rows it chose), a prompt chunk it
@@ -13905,10 +13920,11 @@ def hy4_drafter_need_gib(plan: dict, fit: dict, drafter: float) -> float:
     return float(fit.get("need") or 0) + up + drafter + margin
 
 
-def hy4_dfly2_need_gib(quant: str, fit: dict) -> float:
+def hy4_dfly2_need_gib(quant: str, fit: dict, gpus: int = 1, parallel: int = 1) -> float:
     """hy4_drafter_need_gib for a size's DFly2 drafter beside the start hy4_fit worked out for it (fit["layout"])."""
     plan = (hy4_layouts(hy4_quant_table(quant)).get(fit.get("layout") or HY4_STANDARD) or {}).get("plan") or {}
-    return hy4_drafter_need_gib(plan, fit, hy4_dfly2_gib(quant))
+    sh = hy4_dfly2_shadow_kv_gib(int(fit.get("context") or 0), fit.get("kv"), parallel=parallel, gpus=gpus)
+    return hy4_drafter_need_gib(plan, fit, hy4_dfly2_gib(quant) + sh)
 
 
 def hy4_mtp_need_gib(quant: str, fit: dict, entry: dict | None = None) -> float:
@@ -14161,11 +14177,12 @@ def hy4_fit_step(a, pc: dict, quant: str, prev_ctx: int | None = None, have=None
     forced = hy4_layout_in(Path(a.model_dir).expanduser(), quant) if a.model_dir else None
     ram = mem_gb()[0]
     par = max(1, int(parallel or getattr(a, "parallel", None) or 1))
-    # (the DFly2 drafter where the setup would pack it - one GPU, not --drafting mtp: its room first; with drafting off
-    #  too - the engine counts the room of the drafter the pack holds either way, so on and off keep one start)
+    # (the DFly2 drafter where the setup would pack it - single or multi-GPU, not --drafting mtp: its room first;
+    #  with drafting off too - the engine counts the room of the drafter the pack holds either way)
     de = hy4_dfly2_entry(quant)
-    dg = hy4_dfly2_gib(quant) if de and de["published"] and len(pc["gpus"] or []) == 1 and \
-        getattr(a, "drafting", None) != "mtp" else 0.0
+    ng = len(pc["gpus"] or [])
+    want_dfly = bool(de and de["published"] and getattr(a, "drafting", None) != "mtp")
+    dg = (hy4_dfly2_gib(quant) + hy4_dfly2_shadow_kv_gib(int(a.context or HY4_DEFAULT_CONTEXT), kv, parallel=par, gpus=ng)) if want_dfly else 0.0
     fit = hy4_fit(q, pc["gpus"], a.context, layout=forced, pictures=not a.no_vision, name=name, ram_gb=ram, drafter=dg,
                   kv=kv, parallel=par)
     if "error" not in fit and hy4_layouts(q)[fit["layout"]].get("published") == "hub" and not forced and \
@@ -14185,8 +14202,9 @@ def hy4_fit_step(a, pc: dict, quant: str, prev_ctx: int | None = None, have=None
                  "needed); a card with about 10 GB of VRAM or more runs the standard file now")
     if "error" not in fit and not a.context and not getattr(a, "check", False):
         ctx = choose_context(a, prev_ctx, fit["contexts"], fit["recommended"])
+        dg_ctx = (hy4_dfly2_gib(quant) + hy4_dfly2_shadow_kv_gib(int(ctx), kv, parallel=par, gpus=ng)) if want_dfly else 0.0
         fit = hy4_fit(q, pc["gpus"], ctx, layout=fit["layout"], pictures=not a.no_vision, name=name, ram_gb=ram,
-                      drafter=dg, kv=kv, parallel=par)
+                      drafter=dg_ctx, kv=kv, parallel=par)
     if "error" in fit:
         hint = fit["hint"]
         alt = hy4_smaller_fit(quant, pc["gpus"], not a.no_vision) if fit.get("too_big") and not forced else None
@@ -14482,11 +14500,11 @@ def set_up_hy4(a, prev: dict) -> Path | None:
     #  The engine loads the drafter only where its room leaves the start as it is but for the experts' places (the
     #  cache's rows, the prompt chunk, KV streaming): elsewhere it decodes without drafts, and the setup says so
     if how != "mtp" and hy4_dfly2_entry(quant) is not None:
-        room = hy4_dfly2_need_gib(quant, fit)
-        if len(pc["gpus"]) > 1:
-            dfly_why = f"the DFly2 drafter runs on one GPU for now (this PC: {len(pc['gpus'])})"
-        elif fit.get("kv_streaming") or room > usable:
-            dfly_why = (f"the DFly2 drafter needs about {hy4_dfly2_gib(quant):.1f} GB beside the model's own parts " +
+        ng = len(pc["gpus"] or [])
+        room = hy4_dfly2_need_gib(quant, fit, gpus=ng, parallel=par)
+        dfly_tot = hy4_dfly2_gib(quant) + hy4_dfly2_shadow_kv_gib(int(fit.get("context") or 0), fit.get("kv"), parallel=par, gpus=ng)
+        if fit.get("kv_streaming") or room > usable:
+            dfly_why = (f"the DFly2 drafter needs about {dfly_tot:.1f} GB beside the model's own parts " +
                         ("(at this context the cache's older rows live in RAM, and beside it fewer would stay in VRAM)"
                          if fit.get("kv_streaming") else
                          f"({room:.1f} GB with it at this context, {usable:.1f} GB free)") +
@@ -14494,9 +14512,10 @@ def set_up_hy4(a, prev: dict) -> Path | None:
                         "the prompt chunk), so the answers with drafts are those without")
             q, used, ram = hy4_quant_table(quant), gpu_used_mib(), mem_gb()[0]
             for c in sorted((c for c in fit.get("contexts") or [] if c < fit["context"]), reverse=True):
+                dg_c = hy4_dfly2_gib(quant) + hy4_dfly2_shadow_kv_gib(c, None, parallel=par, gpus=ng)
                 f = hy4_fit(q, pc["gpus"], c, used=used, layout=fit["layout"], pictures=bool(fit.get("vision", True)),
-                            ram_gb=ram, drafter=hy4_dfly2_gib(quant))
-                if "error" not in f and not f.get("kv_streaming") and hy4_dfly2_need_gib(quant, f) <= f["usable"]:
+                            ram_gb=ram, drafter=dg_c, parallel=par)
+                if "error" not in f and not f.get("kv_streaming") and hy4_dfly2_need_gib(quant, f, gpus=ng, parallel=par) <= f["usable"]:
                     dfly_why += f" (at a context of {context_label(c)} it fits: {ME} --setup --context {c})"
                     break
             if fast_alt:                               # (the opt-in: this context, the cache in 8-bit rows)

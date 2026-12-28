@@ -841,7 +841,7 @@ hy4_rdna_gemm_bf16_tn_32_kernel(const uint16_t* __restrict__ W, int ldW,
 
 __global__ void __launch_bounds__(256)
 hy4_pack_heads_f32_to_f16_kernel(const float* __restrict__ x, size_t ldt, size_t ldh, int T, int H, int K,
-                                 uint16_t* __restrict__ dst, int ldd) {
+                                 uint16_t* __restrict__ dst, int ldd, int T_tot, int t0) {
     const int k4 = K >> 2;
     const size_t hk4 = (size_t) H * (size_t) k4;
     const size_t total = (size_t) T * hk4;
@@ -857,13 +857,13 @@ hy4_pack_heads_f32_to_f16_kernel(const float* __restrict__ x, size_t ldt, size_t
         uint2 u;
         __builtin_memcpy(&u.x, &h0, 4);
         __builtin_memcpy(&u.y, &h1, 4);
-        *(uint2*) (dst + ((size_t) h * (size_t) T + (size_t) t) * (size_t) ldd + (size_t) c4 * 4) = u;
+        *(uint2*) (dst + ((size_t) h * (size_t) T_tot + (size_t) (t0 + t)) * (size_t) ldd + (size_t) c4 * 4) = u;
     }
 }
 
 __global__ void __launch_bounds__(256)
 hy4_pack_heads_f16_to_f16_kernel(const uint16_t* __restrict__ x, size_t ldt, size_t ldh, int T, int H, int K,
-                                 uint16_t* __restrict__ dst, int ldd) {
+                                 uint16_t* __restrict__ dst, int ldd, int T_tot, int t0) {
     const int k8 = K >> 3;
     const size_t hk8 = (size_t) H * (size_t) k8;
     const size_t total = (size_t) T * hk8;
@@ -873,7 +873,7 @@ hy4_pack_heads_f16_to_f16_kernel(const uint16_t* __restrict__ x, size_t ldt, siz
         const size_t rem = idx - (size_t) t * hk8;
         const int h = (int) (rem / (size_t) k8);
         const int c8 = (int) (rem - (size_t) h * (size_t) k8);
-        *(uint4*) (dst + ((size_t) h * (size_t) T + (size_t) t) * (size_t) ldd + (size_t) c8 * 8) =
+        *(uint4*) (dst + ((size_t) h * (size_t) T_tot + (size_t) (t0 + t)) * (size_t) ldd + (size_t) c8 * 8) =
             *(const uint4*) (x + (size_t) t * ldt + (size_t) h * ldh + (size_t) c8 * 8);
     }
 }
@@ -1193,17 +1193,18 @@ bool rdna_gemm_f16_nn_out16(const uint16_t* A, int ldA, int N, int K,
 }
 
 void pack_heads_f16(const void* x, bool in_f16, size_t ldt, size_t ldh, int T, int H, int K, uint16_t* dst, int ldd,
-                    cudaStream_t s) {
+                    cudaStream_t s, int T_tot, int t0) {
     if (T <= 0 || H <= 0 || K <= 0) return;
+    if (T_tot <= 0) T_tot = T, t0 = 0;
     if (in_f16) {
         const size_t total = (size_t) H * (size_t) T * (size_t) (K >> 3);
         const unsigned nb = (unsigned) std::min<size_t>(4096, (total + 255) / 256);
-        hy4_pack_heads_f16_to_f16_kernel<<<nb, 256, 0, s>>>((const uint16_t*) x, ldt, ldh, T, H, K, dst, ldd);
+        hy4_pack_heads_f16_to_f16_kernel<<<nb, 256, 0, s>>>((const uint16_t*) x, ldt, ldh, T, H, K, dst, ldd, T_tot, t0);
         check("pack_heads_f16_to_f16");
     } else {
         const size_t total = (size_t) H * (size_t) T * (size_t) (K >> 2);
         const unsigned nb = (unsigned) std::min<size_t>(4096, (total + 255) / 256);
-        hy4_pack_heads_f32_to_f16_kernel<<<nb, 256, 0, s>>>((const float*) x, ldt, ldh, T, H, K, dst, ldd);
+        hy4_pack_heads_f32_to_f16_kernel<<<nb, 256, 0, s>>>((const float*) x, ldt, ldh, T, H, K, dst, ldd, T_tot, t0);
         check("pack_heads_f32_to_f16");
     }
 }

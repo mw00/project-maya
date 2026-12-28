@@ -429,6 +429,59 @@ void test_fit() {
     flat.observe(4, 10.0);
     flat.observe(6, 9.0);
     check(!flat.line(4, step, row), "bd_rows_ms: steps that do not rise with the rows give no cost");
+    // by conversations (MAYA_NC_BATCH_FIT_CONVS): the measured rounds, 1 or 2 conversations beside 4. The line through
+    // every row count is steep; within 4 conversations a row costs a fraction of that
+    nc::bd_rows_ms gc;
+    check(!gc.line_convs(4, 4, step, row), "bd_rows_ms by conversations: nothing seen");
+    gc.observe(1, 1, 7.3);
+    gc.observe(2, 2, 8.4);
+    gc.observe(4, 4, 13.5);
+    check(!gc.line_convs(4, 4, step, row), "bd_rows_ms by conversations: no count with two row counts");
+    check(gc.line(4, step, row) && row > 1.5, "bd_rows_ms: the mixed line is steep");
+    gc.observe(4, 5, 13.6);
+    gc.observe(4, 6, 13.8);
+    gc.observe(4, 7, 14.8);
+    gc.observe(4, 8, 16.0);
+    check(gc.line(4, step, row) && row > 1.0, "bd_rows_ms: the mixed line stays steep");
+    check(gc.line_convs(4, 4, step, row) && row > 0.5 && row < 0.8 && step > 12.5 && step < 13.5,
+          "bd_rows_ms by conversations: the slope within 4 conversations");
+    check(!gc.line_convs(3, 3, step, row), "bd_rows_ms by conversations: a count never seen has no level");
+    gc.observe(3, 3, 12.0);
+    check(gc.line_convs(3, 5, step, row) && row > 0.5 && row < 0.8 && step > 13.0 && step < 13.7,
+          "bd_rows_ms by conversations: a count seen once takes the pooled slope");
+    gc.observe(4, 3, 9.0);   // fewer rows than conversations: ignored by the table
+    check(!gc.gknown[4][3], "bd_rows_ms by conversations: rows below the conversations are ignored");
+    // a round held up (200 ms) counts at 1.5 times the mean at most
+    gc.observe(4, 8, 200.0);
+    check(gc.gms[4][8] > 16.0 && gc.gms[4][8] < 18.0, "bd_rows_ms by conversations: a held-up round is capped");
+    // a cost of a row that came out too high cuts every draft, and then only the 4-row steps are measured. The
+    // probe rounds measure the others again, and the drafts come back; without them they never do
+    for (const bool probes : {false, true}) {
+        nc::bd_rows_ms   st;
+        const auto       ms_of = [](int rows) { return 13.0 + 0.65 * (rows - 4); };
+        const float      keep[2] = {0.5f, 0.3f};
+        std::vector<int> take;
+        st.observe(4, 4, ms_of(4));
+        st.observe(4, 8, 40.0);  // the first 8-row round was held up
+        int late = 0;
+        for (int round = 0; round < 1200; ++round) {
+            std::vector<nc::bd_fit_in> in(4);
+            for (auto & f : in) {
+                f.p = keep;
+                f.n = 2;
+            }
+            if (!st.line_convs(4, 4, step, row) || (probes && st.probe_due())) {
+                step = row = 0.0;
+            }
+            nc::bd_fit(in, 8, 4, step, row, take);
+            const int n = take[0] + take[1] + take[2] + take[3];
+            st.fitted(8, n);
+            st.observe(4, 4 + n, ms_of(4 + n));
+            late += round >= 1000 && n > 0 ? 1 : 0;
+        }
+        check(probes ? late == 200 : late == 0, probes ? "bd_rows_ms by conversations: the probe rounds end a stall"
+                                                       : "bd_rows_ms by conversations: a stall lasts without them");
+    }
 }
 
 // one conversation's request for the batched MTP tests: the prompt, the sampler (its seed from the id), the loop.

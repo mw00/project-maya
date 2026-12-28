@@ -161,6 +161,26 @@ def _skip_managed_partner(cfg: dict) -> bool:
     return not cfg.get("mixed_exe") and os.environ.get("MAYA_MIXED_SKIP_MANAGED") == "1"
 
 
+def _ds4_helper_multi_gpu_why(cfg: dict, eng: str | None) -> str | None:
+    """DS4 helper mode only supports a single-GPU lead unless cold TP helper opt-in (MAYA_DS4_RHELPER_TP=1) is set."""
+    if eng != "maya-ds4":
+        return None
+    mode = str(cfg.get("mixed_mode", MODE)).lower()
+    if mode not in ("helper", "split"):
+        mode = MODE
+    if mode != "helper":
+        return None
+    if len(cfg.get("gpu") or []) <= 1:
+        return None
+    experts = str(cfg.get("mixed_helper_experts", "hot")).lower()
+    if experts not in ("hot", "cold"):
+        experts = "hot"
+    tp_env = (os.environ.get("MAYA_DS4_RHELPER_TP") or os.environ.get("DS4_RHELPER_TP") or "").strip()
+    if experts == "cold" and tp_env not in ("", "0"):
+        return None
+    return "a lead of one GPU only in helper mode (set MAYA_DS4_RHELPER_TP=1 with mixed_helper_experts \"cold\", or mixed_mode \"split\")"
+
+
 def auto_found(cfg: dict) -> bool:
     """Two GPUs found for a config that does not set "mixed_gpus": Linux, a supported CUDA+AMD pair
     (DeepSeek on HIP + NVIDIA CUDA card; or NemoChonk on HIP + NVIDIA CUDA card OR CUDA + AMD HIP GPU)
@@ -170,6 +190,8 @@ def auto_found(cfg: dict) -> bool:
         return False
     ok, _ = _pair_ok(cfg, eng)
     if not ok:
+        return False
+    if _ds4_helper_multi_gpu_why(cfg, eng):
         return False
     partner_ok = amd_listed() if cfg.get("backend") == "cuda" else nvidia_listed()
     return partner_ok and Path(helper_exe(cfg)).is_file()
@@ -187,6 +209,9 @@ def why_not(cfg: dict) -> str | None:
         return f"not for {ENGINES[eng]} yet: its engine runs on the AMD GPU alone for now (its two-GPU run comes later)"
     if int(cfg.get("parallel") or 1) > 1:
         return "not with --parallel"
+    mg_why = _ds4_helper_multi_gpu_why(cfg, eng)
+    if mg_why:
+        return mg_why
     if cfg.get("backend") == "cuda":
         if not amd_listed():
             return "no AMD ROCm/HIP GPU found"
@@ -255,6 +280,10 @@ def config_of(cfg: dict) -> dict | None:
     if experts not in ("hot", "cold"):
         print(f"[maya] two GPUs: mixed_helper_experts {experts!r} is not \"hot\" or \"cold\" - hot", flush=True)
         experts = "hot"
+    mg_why = _ds4_helper_multi_gpu_why(cfg, eng)
+    if mg_why:
+        print(f"[maya] two GPUs (mixed_gpus): {mg_why} - this config runs on the AMD GPU alone", flush=True)
+        return None
     return {"engine": eng, "lead_backend": "hip", "helper_backend": "cuda",
             "layers": layers, "exe": cuda_exe(cfg), "gpu": int(cfg.get("mixed_gpu", 0)), "mode": mode,
             "experts": experts, "cpus": cpu_list(cfg.get("mixed_helper_cpus"))}
@@ -359,9 +388,10 @@ def engine_class(base, wait_gpu_release):
                     return
                 except Unavailable as e:
                     p = getattr(self, "proc", None)   # (a front that started: ended before the AMD GPU loads alone)
-                    if p is not None and p.poll() is None:
-                        p.kill()
-                        p.wait(timeout=20)
+                    if p is not None:
+                        if p.poll() is None:
+                            p.kill()
+                            p.wait(timeout=20)
                         wait_gpu_release(p.pid)
                     self._stop_part()
                     self._fall(str(e), e.again)
@@ -617,9 +647,10 @@ def engine_class(base, wait_gpu_release):
                 except Unavailable as e:
                     self.spawn = spawn
                     p = getattr(self, "proc", None)
-                    if p is not None and p.poll() is None:
-                        p.kill()
-                        p.wait(timeout=20)
+                    if p is not None:
+                        if p.poll() is None:
+                            p.kill()
+                            p.wait(timeout=20)
                         wait_gpu_release(p.pid)
                     self._stop_part()
                     self._fall(str(e), e.again)

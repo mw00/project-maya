@@ -1551,6 +1551,43 @@ static float f16_normal_to_f32_host(uint16_t h) {
     return f;
 }
 
+#if defined(MAYA_USE_HIP)
+// A chunk's head-major rows made a sub-batch at a time, the last under the WMMA kernel's 128 rows (attn_prompt's o):
+// each piece in its own tokens of every head, the row padding untouched
+void test_pack_heads_pieces() {
+    const int H = 16, K = 512, T = 68, ldd = K + 64;
+    std::vector<uint16_t> x((size_t) T * H * K);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = (uint16_t) (i * 40503u >> 7);
+    std::vector<float> xf((size_t) T * H * K);
+    for (size_t i = 0; i < xf.size(); ++i) xf[i] = (float) ((int) (i % 2039) - 1019);   // (whole numbers: F16 holds them)
+    uint16_t* dx = dev(x);
+    float* dxf = dev(xf);
+    for (const bool f16 : {true, false}) {
+        uint16_t* whole = dev(std::vector<uint16_t>((size_t) H * T * ldd, 0x1234));
+        uint16_t* parts = dev(std::vector<uint16_t>((size_t) H * T * ldd, 0x1234));
+        const auto at = [&](int t) {
+            return f16 ? (const void*) (dx + (size_t) t * H * K) : (const void*) (dxf + (size_t) t * H * K);
+        };
+        hy4::k::pack_heads_f16(at(0), f16, (size_t) H * K, K, T, H, K, whole, ldd, nullptr);
+        for (const auto& [t0, n] : {std::pair<int, int>{64, 4}, {0, 64}})
+            hy4::k::pack_heads_f16(at(t0), f16, (size_t) H * K, K, n, H, K, parts, ldd, nullptr, T, t0);
+        const std::vector<uint16_t> a = host(whole, (size_t) H * T * ldd), b = host(parts, (size_t) H * T * ldd);
+        CHECK(a == b);
+        bool right = true;
+        for (int h = 0; f16 && h < H; ++h)
+            for (int t = 0; t < T; ++t)
+                for (int c = 0; c < ldd; ++c)
+                    right = right && b[((size_t) h * T + t) * ldd + c] ==
+                                         (c < K ? x[((size_t) t * H + h) * K + c] : (uint16_t) 0x1234);
+        CHECK(right);
+        cudaFree(whole);
+        cudaFree(parts);
+    }
+    cudaFree(dx);
+    cudaFree(dxf);
+}
+#endif
+
 void test_large_grid_y() {
     // Regression test for #2218: gridDim.y > 65535 (T = 1094, H = 64 -> 70016 rows) in f16_to_f32_2d and q8_heads.
     const int T = 1094, H = 64, rows = T * H;   // 70016 > 65535
@@ -1682,6 +1719,9 @@ int main(int argc, char** argv) {
     test_dfly_expand_keys(2112, 2176, {2100, 1, 700, 1333});
     test_lend_slots();
     test_large_grid_y();
+#if defined(MAYA_USE_HIP)
+    test_pack_heads_pieces();
+#endif
     CHECK(hy4::k::errors() == 0);
     std::printf("hy4_kernels_test: %s\n", fails ? "FAILED" : "ok");
     return fails ? 1 : 0;

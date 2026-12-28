@@ -338,10 +338,10 @@ __device__ __forceinline__ void ds4_st_f16x8(uint16_t* __restrict__ dst, const f
     const __half2 h1 = __float22half2_rn(make_float2(lo.z, lo.w));
     const __half2 h2 = __float22half2_rn(make_float2(hi.x, hi.y));
     const __half2 h3 = __float22half2_rn(make_float2(hi.z, hi.w));
-    std::memcpy(&pack.x, &h0, 4);
-    std::memcpy(&pack.y, &h1, 4);
-    std::memcpy(&pack.z, &h2, 4);
-    std::memcpy(&pack.w, &h3, 4);
+    memcpy(&pack.x, &h0, 4);
+    memcpy(&pack.y, &h1, 4);
+    memcpy(&pack.z, &h2, 4);
+    memcpy(&pack.w, &h3, 4);
     *reinterpret_cast<uint4*>(dst) = pack;
 }
 
@@ -6671,8 +6671,8 @@ __global__ void __launch_bounds__(256) hc_post_inplace4_inv_vec8_kernel(
             if constexpr (kF16Y) {
                 const uint4 yh = *reinterpret_cast<const uint4*>(yt_h + e);
                 __half2 h0, h1, h2, h3;
-                std::memcpy(&h0, &yh.x, 4); std::memcpy(&h1, &yh.y, 4);
-                std::memcpy(&h2, &yh.z, 4); std::memcpy(&h3, &yh.w, 4);
+                memcpy(&h0, &yh.x, 4); memcpy(&h1, &yh.y, 4);
+                memcpy(&h2, &yh.z, 4); memcpy(&h3, &yh.w, 4);
                 const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
                 const float2 f2 = __half22float2(h2), f3 = __half22float2(h3);
                 ya = make_float4(f0.x, f0.y, f1.x, f1.y);

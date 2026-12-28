@@ -778,6 +778,13 @@ __global__ void __launch_bounds__(128) set_rdna_pf_kernel(const SetArgs a) {
 #endif
 }
 
+// (DS4_IQ_RDNA4_PF_AUTO: a build whose experts gain from these kernels on RDNA 4 too - maya-hy4's)
+#if defined(DS4_IQ_RDNA4_PF_AUTO)
+constexpr bool kRdna4Auto = true;
+#else
+constexpr bool kRdna4Auto = false;
+#endif
+
 static bool enabled() {
     static const int env = [] {
         const char* v = std::getenv("DS4_IQ_RDNA_PF");
@@ -810,7 +817,7 @@ bool try_launch(const SetArgs& a, unsigned grid_z, cudaStream_t s) {
             return false;
         int opt = opt_env;
         if (opt == 6) {
-            // Adaptive tiering per active device: RDNA 4 (gfx12xx) stays off in auto mode (#2031);
+            // Adaptive tiering per active device: RDNA 4 (gfx12xx) stays off in auto mode (#2031) unless kRdna4Auto;
             // RDNA 3 integrated / <= 60 CU GPUs prefer BM=64 max occupancy (opt=5), wider discrete GPUs prefer opt=4.
             static std::atomic<int> per_dev[64];
             int dev = 0;
@@ -822,7 +829,7 @@ bool try_launch(const SetArgs& a, unsigned grid_z, cudaStream_t s) {
                     int integ = 0;
                     (void) cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev);
                     const int cus = dev_effective_cus(dev);
-                    const int resolved = ::ds4::iq::rdna_pf::resolve_rdna_pf_opt(6, arch, integ, cus);
+                    const int resolved = ::ds4::iq::rdna_pf::resolve_rdna_pf_opt(6, arch, integ, cus, kRdna4Auto);
                     m = resolved > 0 ? resolved : -1;
                     per_dev[dev].store(m, std::memory_order_relaxed);
                 }
