@@ -304,6 +304,119 @@ bool run(void* stream, bool as_lies, bool loose, bool out_f16, const uint16_t* W
 bool gemm(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int ldx, int t, float* y, int ldy) {
     return run(stream, false, false, false, W, 0, n, k, x, ldx, t, y, ldy);
 }
+bool gemm_heads(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int ldx, int t, float* y, int ldy,
+                int H, long long sa, long long sb, long long sc) {
+    if (off() || H < 2 || t < kMinRows || n <= 0 || k <= 0 || ldx < k || ldy < n) return false;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return false;
+    Dev& d = g_dev[dev];
+    // (the same d.mu as run(): the device's first-call init and the saved picks are shared with run())
+    std::lock_guard<std::mutex> lk(d.mu);
+    if (!d.tried) {
+        d.tried = true;
+        d.live = hipblasLtCreate(&d.h) == HIPBLAS_STATUS_SUCCESS && hipMalloc(&d.ws, kWorkspace) == hipSuccess;
+        if (!d.live) std::fprintf(stderr, "ds4 gemm: hipBLASLt unavailable on device %d - hipBLAS instead\n", dev);
+        hipDeviceProp_t p{};
+        int ver = 0;
+        if (d.live && hipGetDeviceProperties(&p, dev) == hipSuccess &&
+            hipblasLtGetVersion(d.h, &ver) == HIPBLAS_STATUS_SUCCESS) {
+            std::string store;
+            {
+                std::lock_guard<std::mutex> store_lk(g_mu);
+                store = g_store;
+            }
+            std::string arch(p.gcnArchName);
+            const size_t colon = arch.find(':');
+            if (colon != std::string::npos) arch.resize(colon);
+            d.tag = arch + " " + std::to_string(ver);
+            d.arch = arch;
+            d.ver = ver;
+            load_saved(d, store);
+        }
+    }
+    if (!d.live) return false;
+    Desc desc;
+    if (!desc.init(n, k, ldx, t, ldy, false, 0, false)) return false;
+    const int32_t bc = H;
+    const int64_t as = sa, bs = sb, cs = sc;
+    if (hipblasLtMatrixLayoutSetAttribute(desc.a, HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof bc) !=
+            HIPBLAS_STATUS_SUCCESS ||
+        hipblasLtMatrixLayoutSetAttribute(desc.b, HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof bc) !=
+            HIPBLAS_STATUS_SUCCESS ||
+        hipblasLtMatrixLayoutSetAttribute(desc.c, HIPBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof bc) !=
+            HIPBLAS_STATUS_SUCCESS ||
+        hipblasLtMatrixLayoutSetAttribute(desc.a, HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &as, sizeof as) !=
+            HIPBLAS_STATUS_SUCCESS ||
+        hipblasLtMatrixLayoutSetAttribute(desc.b, HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &bs, sizeof bs) !=
+            HIPBLAS_STATUS_SUCCESS ||
+        hipblasLtMatrixLayoutSetAttribute(desc.c, HIPBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &cs, sizeof cs) !=
+            HIPBLAS_STATUS_SUCCESS)
+        return false;
+    struct BKey {
+        int n, k, ldx, ldy, H;
+        long long sa, sb, sc;
+        bool operator<(const BKey& o) const {
+            return std::tie(n, k, ldx, ldy, H, sa, sb, sc) <
+                   std::tie(o.n, o.k, o.ldx, o.ldy, o.H, o.sa, o.sb, o.sc);
+        }
+    };
+    static std::map<int, std::map<BKey, Pick>> cache;
+    const BKey bk{n, k, ldx, ldy, H, sa, sb, sc};
+    // (unlike run()'s fixed g_dev array, the outer map grows on first use per device: guard it across threads)
+    static std::mutex cache_mu;
+    std::unique_lock<std::mutex> cl(cache_mu);
+    auto& m = cache[dev];
+    const float alpha = 1.0f, beta = 0.0f;
+    hipStream_t s = (hipStream_t) stream;
+    auto it = m.find(bk);
+    if (it == m.end()) {
+        Pick pick;
+        hipblasLtMatmulPreference_t pref = nullptr;
+        std::vector<hipblasLtMatmulHeuristicResult_t> res(kCandidates);
+        int got = 0;
+        size_t wsb = kWorkspace;
+        if (hipblasLtMatmulPreferenceCreate(&pref) == HIPBLAS_STATUS_SUCCESS &&
+            hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &wsb, sizeof wsb) ==
+                HIPBLAS_STATUS_SUCCESS)
+            (void) hipblasLtMatmulAlgoGetHeuristic(d.h, desc.op, desc.a, desc.b, desc.c, desc.c, pref, kCandidates,
+                                                   res.data(), &got);
+        if (pref) hipblasLtMatmulPreferenceDestroy(pref);
+        hipEvent_t e0 = nullptr, e1 = nullptr;
+        float best = 1e30f;
+        if (got > 0 && hipEventCreate(&e0) == hipSuccess && hipEventCreate(&e1) == hipSuccess) {
+            for (int i = 0; i < got; ++i) {
+                if (res[(size_t) i].state != HIPBLAS_STATUS_SUCCESS || res[(size_t) i].workspaceSize > kWorkspace)
+                    continue;
+                const hipblasLtMatmulAlgo_t* algo = &res[(size_t) i].algo;
+                if (hipblasLtMatmul(d.h, desc.op, &alpha, W, desc.a, x, desc.b, &beta, y, desc.c, y, desc.c, algo, d.ws,
+                                    kWorkspace, s) != HIPBLAS_STATUS_SUCCESS)
+                    continue;
+                (void) hipEventRecord(e0, s);
+                bool ran = true;
+                for (int r = 0; r < 2 && ran; ++r)
+                    ran = hipblasLtMatmul(d.h, desc.op, &alpha, W, desc.a, x, desc.b, &beta, y, desc.c, y, desc.c, algo,
+                                          d.ws, kWorkspace, s) == HIPBLAS_STATUS_SUCCESS;
+                (void) hipEventRecord(e1, s);
+                float ms = 0.0f;
+                if (!ran || hipEventSynchronize(e1) != hipSuccess || hipEventElapsedTime(&ms, e0, e1) != hipSuccess)
+                    continue;
+                if (ms < best) {
+                    best = ms;
+                    pick.ok = true;
+                    pick.algo = *algo;
+                }
+            }
+        }
+        if (e0) (void) hipEventDestroy(e0);
+        if (e1) (void) hipEventDestroy(e1);
+        (void) hipGetLastError();
+        it = m.emplace(bk, pick).first;
+    }
+    cl.unlock();   // (the map only grows, so the iterator stays valid; don't hold the lock through the matmul)
+    if (!it->second.ok) return false;
+    return hipblasLtMatmul(d.h, desc.op, &alpha, W, desc.a, x, desc.b, &beta, y, desc.c, y, desc.c, &it->second.algo,
+                           d.ws, kWorkspace, s) == HIPBLAS_STATUS_SUCCESS;
+}
 bool gemm_loose(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int ldx, int t, float* y, int ldy) {
     return run(stream, false, true, false, W, 0, n, k, x, ldx, t, y, ldy);
 }
@@ -322,6 +435,10 @@ bool gemm_loose_f16(void* stream, const uint16_t* W, int n, int k, const uint16_
 void set_store(const char*, const char*) {}
 bool available() { return false; }
 bool gemm(void*, const uint16_t*, int, int, const uint16_t*, int, int, float*, int) { return false; }
+bool gemm_heads(void*, const uint16_t*, int, int, const uint16_t*, int, int, float*, int, int, long long, long long,
+                long long) {
+    return false;
+}
 bool gemm_loose(void*, const uint16_t*, int, int, const uint16_t*, int, int, float*, int) { return false; }
 bool gemm_n(void*, const uint16_t*, int, int, int, const uint16_t*, int, int, float*, int, bool) { return false; }
 bool gemm_f16(void*, const uint16_t*, int, int, const uint16_t*, int, int, uint16_t*, int) { return false; }

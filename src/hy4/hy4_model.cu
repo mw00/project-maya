@@ -2735,6 +2735,7 @@ struct Model::Impl {
     // --chunk auto: the chunks tried above kChunkBase, largest first (hy4_plan.hpp's chunk_pick)
     static constexpr int kChunkBase = 1024;
     static constexpr int kChunks[2] = {4096, 2048};
+    static constexpr int kChunksGfx90a[3] = {8192, 4096, 2048};   // (8192 measured on MI210 only)
     static constexpr int kStage = 128;   // (a prompt's streamed experts a pass)
     static constexpr int kPs = 96;       // (HY4_PSTREAM: experts a pass, at most - its second buffer's slots)
     char ps_route[160] = {0};           // (its INFO line about the route)
@@ -6386,8 +6387,12 @@ struct Model::Impl {
             const char* de = std::getenv("HY4_DENSE_MAX");
             // the whole choice - the chunk, then the span - into c and the plan's state (false: its error in e)
             auto choose = [&](std::string& e) -> bool {
-                c = !chunk_auto ? o.prefill_chunk
-                                : chunk_pick([&](int ch) { return plan_at(ch, kDenseBase); }, kChunks, kChunkBase);
+                if (!chunk_auto)
+                    c = o.prefill_chunk;
+                else if (k::cdna2_gpu())
+                    c = chunk_pick([&](int ch) { return plan_at(ch, kDenseBase); }, kChunksGfx90a, kChunkBase);
+                else
+                    c = chunk_pick([&](int ch) { return plan_at(ch, kDenseBase); }, kChunks, kChunkBase);
                 again(c, kDenseBase);
                 if (!plan(e)) {
                     if (!chunk_auto && c > kChunkBase && plan_at(kChunkBase, kDenseBase).ok) {
@@ -6646,9 +6651,16 @@ struct Model::Impl {
             if (o.trial && (opt.mtp || opt.dfly2) && !o.mtp && !o.dfly2) return true;   // (a drafting trial: nothing to time)
             char cb[320];
             if (chunk_auto) {
-                std::snprintf(cb, sizeof cb, "INFO prompt chunk: %d tokens (auto: the largest of %d / %d / %d this VRAM "
-                              "holds beside the model, its cache and the pictures; --chunk N sets one)", c, kChunks[0],
-                              kChunks[1], kChunkBase);
+                if (k::cdna2_gpu())
+                    std::snprintf(cb, sizeof cb,
+                                  "INFO prompt chunk: %d tokens (auto: the largest of %d / %d / %d / %d this VRAM "
+                                  "holds beside the model, its cache and the pictures; --chunk N sets one)", c,
+                                  kChunksGfx90a[0], kChunksGfx90a[1], kChunksGfx90a[2], kChunkBase);
+                else
+                    std::snprintf(cb, sizeof cb,
+                                  "INFO prompt chunk: %d tokens (auto: the largest of %d / %d / %d this VRAM "
+                                  "holds beside the model, its cache and the pictures; --chunk N sets one)", c,
+                                  kChunks[0], kChunks[1], kChunkBase);
                 info.push_back(cb);
             }
             if (dense_max != kDenseBase || de || span_free > dense_max) {
@@ -7480,6 +7492,38 @@ struct Model::Impl {
             quant = quant && o.m->type != kF32 && o.m->type != kBF16 && o.m->type != kF16 && o.alpha == 1.0f;
             if (k < 0) k = o.m->k;
             quant = quant && o.m->k == k;
+        }
+        static const bool mm_mixed = [] {
+            const char* e = std::getenv("HY4_MM_MULTI_MIXED");
+            if (e != nullptr && *e != '\0') return std::atoi(e) != 0;
+            return k::cdna2_gpu();
+        }();
+        if (!quant && T <= W && outs.size() <= 64 && mm_mixed) {
+            std::vector<int> qk_keys;
+            std::map<int, std::vector<iq::MvJob>> qjobs;
+            std::vector<const Out*> nonq;
+            for (const Out& o : outs) {
+                if (o.m->type != kF32 && o.m->type != kBF16 && o.m->type != kF16 && o.alpha == 1.0f) {
+                    auto& v = qjobs[o.m->k];
+                    if (v.empty()) qk_keys.push_back(o.m->k);
+                    iq::MvJob j{};
+                    j.w = o.m->w; j.ld = o.m->ld; j.type = o.m->type; j.k = o.m->k; j.n = o.m->n;
+                    j.ncol = T; j.xq = gp.xq; j.xd = gp.xd; j.y = o.y; j.ycs = o.ldy;
+                    v.push_back(j);
+                } else nonq.push_back(&o);
+            }
+            if (!qk_keys.empty() && !nonq.empty()) {   // e.g. F32 ix_k no longer breaks quant batching
+                gp.x16_made = nullptr; gp.x16_ptr = nullptr; gp.x16_mode = 0;
+                for (const Out* o : nonq)
+                    if (!mm(gp, *o->m, x, ldx, T, o->y, o->ldy, o->alpha, pre && o->m->k == k, false, o->out_f16))
+                        return false;
+                for (int qk : qk_keys) {
+                    auto& jobs = qjobs[qk];
+                    if (!pre) k::q8_rows(x, ldx, T, qk, gp.xq, gp.xd, gp.s);
+                    if (!iq::mv(jobs.data(), (int) jobs.size(), gp.s)) return false;
+                }
+                return true;
+            }
         }
         if (!quant || outs.size() > 64) {
             // (a prompt's GEMMs over the same x: its F16/FP8/NVFP4 rows made once - gemm's x16_made - for every matrix of its width)
@@ -8668,6 +8712,16 @@ struct Model::Impl {
             const uint16_t* xh_ptr = in_f16 ? (const uint16_t*) x : gp.xh16;
             if (!in_f16) k::to_f16(x, ldt, T, (int) (ldh * (H - 1) + M.k), gp.xh16, ldt, gp.s);
             const float one = 1.0f, zero = 0.0f;
+            static const bool batch_heads = [] {
+                const char* e = std::getenv("HY4_LT_BATCH_HEADS");
+                if (e != nullptr && *e != '\0') return std::atoi(e) != 0;
+                return k::cdna2_gpu();   // CDNA2 (MI210): strided-batched head GEMMs beat H per-head products
+            }();
+            if (lt_on && batch_heads && !out_f16 && T >= lt::kMinRows && H >= 2 && H <= 256 && ldt <= (size_t) INT_MAX &&
+                ldyh <= (size_t) INT_MAX && ldh <= (size_t) INT_MAX &&
+                lt::gemm_heads(gp.s, wh, M.n, M.k, xh_ptr, (int) ldt, T, y, (int) ldyt, H, (long long) per,
+                               (long long) ldh, (long long) ldyh))
+                return true;
             if (lt_on) {   // (AMD: a head a product - false at the first head: the BLAS's batched GEMM for them all)
                 int h = 0;
                 while (h < H && lt::gemm(gp.s, wh + (size_t) h * per, M.n, M.k, xh_ptr + (size_t) h * ldh, (int) ldt,
@@ -10203,7 +10257,9 @@ struct Model::Impl {
         cudaStream_t s = gp.s;
         bool ok = true;
         const bool f8 = q8f(T);
+        part0(gp);
         if (!lat_made && (T == 1 || !f8)) k::q8_rows(gp.lat, lat, T, lat, gp.xq, gp.xd, s);
+        part(gp, "experts: token q8 lat", T);
         iq::Args a;
         a.tr[0] = l.tr[0];
         a.tr[1] = l.tr[1];
@@ -10243,16 +10299,20 @@ struct Model::Impl {
             groups = std::min(nu * T, g.n_expert + (capped ? nu * T / 9 : 0));
             ne_max = capped ? 8 : T;
         }
+        part(gp, "experts: token plan/group", T);
         ok = ok && iq::gate_up(a, groups, ne_max, s);
+        part(gp, "experts: token gate / up", T);
         // Lightly prefetch l.rup at T>=6 (pf_blocks/4) to warm L2 without starving down_q40_shortk_kernel.
         if (gp.s5 != nullptr && l.tpm >= 0 && T >= 6 && (pf_bits & 2) != 0)
             pf_queue(gp, {&l.rup}, nullptr, {}, std::max(1, gp.pf_blocks / 4));
         // h's rows: every entry's (the plan form: nu of them; the grouped form: t 16 + j)
         const int rows = T == 1 ? nu : 16 * T;
         k::q8_rows(gp.eh, ffe, rows, ffe, gp.ehq, gp.ehd, s);
+        part(gp, "experts: token h q8", T);
         a.hq = gp.ehq;
         a.hd = gp.ehd;
         ok = ok && iq::down(a, groups, ne_max, s);
+        part(gp, "experts: token down", T);
         // (the next layer's attention matrices read ahead from here - behind the experts' last kernel, the memory's last
         //  busy one of the layer - not from behind the FFN's partial some 20 us later: the job is 22 MB on most layers,
         //  about 55 us of reading, where the sum's round trip and the mix leave some 43 before the first of them is
@@ -10266,6 +10326,7 @@ struct Model::Impl {
             }
         }
         const bool pre = k::moe_sum(gp.part, T, nu, lat, gp.rw, out, s, q8o(f8 && out_pre != nullptr, gp.xq, gp.xd));
+        part(gp, "experts: token sum", T);
         if (out_pre != nullptr) *out_pre = pre;
         return ok;
     }
@@ -17544,6 +17605,7 @@ struct Model::Impl {
                 const float* y_add = l.dense ? nullptr : gp.cur;
                 const bool skip_xa32 =
                     cur16 != nullptr && T >= 64 && !dump && !inject && !nl.wrapped() && !nl.ix &&
+                    nl.q_a.k == E && nl.kv_a.k == E && nl.gate.k == E &&
                     nl.q_a.type != kF32 && nl.q_a.type != kBF16 && nl.q_a.type != kF16 &&
                     nl.kv_a.type != kF32 && nl.kv_a.type != kBF16 && nl.kv_a.type != kF16 &&
                     nl.gate.type != kF32 && nl.gate.type != kBF16 && nl.gate.type != kF16;
@@ -21328,6 +21390,12 @@ float Model::draft_floor_default() const {
         }
     }
     const float gpu_frac = tot > 0 ? (float) on_gpu / (float) tot : 1.0f;
+#if defined(MAYA_USE_HIP)
+    // CDNA2 (MI210) with DFly2.1 and all routed experts GPU-resident: bench-tuned floor (0.70 gives ~70% draft
+    // acceptance and the best decode throughput; the shared curve gives 0.45 there, which wastes verify rounds
+    // on low-confidence drafts).
+    if (k::cdna2_gpu() && gpu_frac >= 0.9f) return 0.70f;
+#endif
     // 100% GPU-resident -> 0.45f; <=30% GPU-resident (heavy CPU lane) -> 0.70f
     // (rejected draft tokens pay near-linear CPU-lane expert verification cost on partial-VRAM GPUs)
     const float t = std::max(0.0f, std::min(1.0f, (0.90f - gpu_frac) / 0.60f));

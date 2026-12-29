@@ -5,10 +5,36 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <cuda_runtime.h>
 
 namespace hy4::k {
+
+/// true on CDNA2 (gfx90a / MI200) - the only arch this branch's default-on kernels were measured on; the other
+/// wave64 archs (gfx906/908/942/950), RDNA and every non-HIP backend keep their upstream paths unless an env
+/// switch opts in.
+inline bool cdna2_gpu() {
+#if defined(MAYA_USE_HIP)
+    static signed char known[64] = {};
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (known[dev] == 0) {
+        cudaDeviceProp p{};
+        known[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                             std::strncmp(p.gcnArchName, "gfx90a", 6) == 0
+                         ? 1
+                         : -1;
+        (void) cudaGetLastError();
+    }
+    return known[dev] == 1;
+#else
+    return false;
+#endif
+}
 
 constexpr int kMaxWin = 16;   // the token / window path's tokens at most (ds4_iq's GEMVs take 16 columns)
 
