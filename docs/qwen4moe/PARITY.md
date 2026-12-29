@@ -20,7 +20,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 56 flags here, 54 in the plan.
 - hy4: 59 flags here, 48 in the plan.
 - distinct flags: 270 here, 264 in the plan.
-- docs/SETTINGS.md: 935 rows of its setting tables name a setting (ds4 281, hy4 146, ik2 85, ling 1, maya 241, mm3 45, shared 136); 1 more names none and is not an item (`Models page: Refusal ablation`). 826 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (826).
+- docs/SETTINGS.md: 936 rows of its setting tables name a setting (ds4 281, hy4 146, ik2 85, ling 1, maya 241, mm3 45, shared 137); 1 more names none and is not an item (`Models page: Refusal ablation`). 827 of the rows name an environment variable, 98 a flag (both: 5), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (827).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 179, serve/server.py 21, serve/models.py 60.
 
 Rows: 131 (done 32, partial 23, planned 35, open 2, n/a 39).
@@ -105,7 +105,7 @@ Rows: 131 (done 32, partial 23, planned 35, open 2, n/a 39).
 | `nc-idx-pool` | NemoChonk Nano's index pool with host spill, index owner per conversation, load-time KV-stage buffers, workspace sizing, graph cap | - | n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning | - | - | - | - | - | - | - |
 | `nc-iq-dense-tc` | NemoChonk Nano's IQ / K-quant dense matrices on the tensor cores in prompt reading | - | n/a: maya-nemochonk's own engine path (CUDA); maya-qwen4moe has its own | - | - | - | - | - | - | - |
 | `nc-kv-host-shared` | NemoChonk Nano's one pinned host K/V copy shared by every TP GPU, fast pinned buffers | - | n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning | - | - | - | - | - | - | - |
-| `nc-kv-stage` | NemoChonk Nano's KV staging: a long prompt chunk's streamed K/V history staged in VRAM (MAYA_NC_KV_STAGE, MAYA_NC_KV_STAGE_ROWS, MAYA_NC_KV_PIECES, MAYA_NC_KV_IDX_HOST) | - | n/a: maya-nemochonk's own prompt path for its sparse attention (a CUDA-only opt-in); maya-qwen4moe has its own KV streaming (kv-streaming) | - | - | - | - | - | - | - |
+| `nc-kv-stage` | NemoChonk Nano's KV staging: a long prompt chunk's streamed K/V history staged in VRAM (MAYA_NC_KV_STAGE, MAYA_NC_KV_STAGE_ROWS, MAYA_NC_KV_PIECES, MAYA_NC_KV_IDX_HOST) and packed streamed Q8 prompt attention (MAYA_NC_PROMPT_PACKED_Q8) | - | n/a: maya-nemochonk's own prompt path for its sparse attention (a CUDA-only opt-in); maya-qwen4moe has its own KV streaming (kv-streaming) | - | - | - | - | - | - | - |
 | `nc-mtp-draft-vocab` | NemoChonk Nano's short output head for the tensor-parallel MTP drafts | - | n/a: maya-nemochonk's own engine path (opt-in, CUDA); maya-qwen4moe has its own | - | - | - | - | - | - | - |
 | `nc-parallel-batch` | NemoChonk Nano's --parallel extras: batched TP decode steps, prefill interleave, states before READY, a cap on drafting conversations | - | n/a: maya-nemochonk's own multi-conversation serve loop and TP step (opt-ins); maya-qwen4moe has its own --parallel path | - | - | - | - | - | - | - |
 | `nc-prefix-share` | NemoChonk Nano's prefix share across conversations | - | n/a: maya-nemochonk's own engine path (opt-ins); maya-qwen4moe has its own memory planning | - | - | - | - | - | - | - |
@@ -689,9 +689,9 @@ NemoChonk Nano's one pinned host K/V copy shared by every TP GPU, fast pinned bu
 
 ### nc-kv-stage
 
-NemoChonk Nano's KV staging: a long prompt chunk's streamed K/V history staged in VRAM (MAYA_NC_KV_STAGE, MAYA_NC_KV_STAGE_ROWS, MAYA_NC_KV_PIECES, MAYA_NC_KV_IDX_HOST)
+NemoChonk Nano's KV staging: a long prompt chunk's streamed K/V history staged in VRAM (MAYA_NC_KV_STAGE, MAYA_NC_KV_STAGE_ROWS, MAYA_NC_KV_PIECES, MAYA_NC_KV_IDX_HOST) and packed streamed Q8 prompt attention (MAYA_NC_PROMPT_PACKED_Q8)
 
-- docs/SETTINGS.md: 4 rows: `MAYA_NC_KV_IDX_HOST`, `MAYA_NC_KV_PIECES`, `MAYA_NC_KV_STAGE`, `MAYA_NC_KV_STAGE_ROWS`
+- docs/SETTINGS.md: 5 rows: `MAYA_NC_KV_IDX_HOST`, `MAYA_NC_KV_PIECES`, `MAYA_NC_KV_STAGE`, `MAYA_NC_KV_STAGE_ROWS`, `MAYA_NC_PROMPT_PACKED_Q8`
 
 ### nc-mtp-draft-vocab
 
@@ -2728,6 +2728,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_NC_KV_STAGE` | shared | nc-kv-stage |
 | `MAYA_NC_KV_STAGE_ROWS` | shared | nc-kv-stage |
 | `MAYA_NC_KV_PIECES` | shared | nc-kv-stage |
+| `MAYA_NC_PROMPT_PACKED_Q8` | shared | nc-kv-stage |
 | `MAYA_NC_KV_IDX_HOST` | shared | nc-kv-stage |
 
 #### NemoChonk Nano: the TP index on GPU 0 only (`MAYA_NC_TP_IDX0`, CUDA, opt-in)

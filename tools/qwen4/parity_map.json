@@ -342,12 +342,13 @@
   },
   {
    "id": "nc-kv-stage",
-   "feature": "NemoChonk Nano's KV staging: a long prompt chunk's streamed K/V history staged in VRAM (MAYA_NC_KV_STAGE, MAYA_NC_KV_STAGE_ROWS, MAYA_NC_KV_PIECES, MAYA_NC_KV_IDX_HOST)",
+   "feature": "NemoChonk Nano's KV staging: a long prompt chunk's streamed K/V history staged in VRAM (MAYA_NC_KV_STAGE, MAYA_NC_KV_STAGE_ROWS, MAYA_NC_KV_PIECES, MAYA_NC_KV_IDX_HOST) and packed streamed Q8 prompt attention (MAYA_NC_PROMPT_PACKED_Q8)",
    "covers": [
     "setting:MAYA_NC_KV_STAGE",
     "setting:MAYA_NC_KV_STAGE_ROWS",
     "setting:MAYA_NC_KV_PIECES",
-    "setting:MAYA_NC_KV_IDX_HOST"
+    "setting:MAYA_NC_KV_IDX_HOST",
+    "setting:MAYA_NC_PROMPT_PACKED_Q8"
    ],
    "status": "n/a: maya-nemochonk's own prompt path for its sparse attention (a CUDA-only opt-in); maya-qwen4moe has its own KV streaming (kv-streaming)"
   },
