@@ -2408,15 +2408,17 @@ class CorsOptIn(unittest.TestCase):
                 parse_cors_origins(bad)
 
     def test_preflight_does_not_echo_a_malformed_request_headers_value(self):
-        # a header continuation line (obs-fold) in Access-Control-Request-Headers was echoed into the 204's header:
-        # a CR/LF inside a response header value (malformed header, splitting risk at a strict proxy)
+        # an item that is not an RFC 7230 token in Access-Control-Request-Headers was echoed into the 204's header
+        # (a CR/LF inside a response header value: a malformed header, splitting risk at a strict proxy).  (The
+        # original shape of the bug - the value arriving as an obs-fold continuation line - is now refused at
+        # request parsing, before this handler; here the line itself is legal and only the item is not.)
         import socket
         self.svc.cors_origins = [self.PAGE]
         host, port = self.httpd.server_address[:2]
         with socket.create_connection((host, port), timeout=10) as s:
             s.sendall((f"OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: {host}\r\nOrigin: {self.PAGE}\r\n"
                        "Access-Control-Request-Method: POST\r\n"
-                       "Access-Control-Request-Headers: content-type\r\n X-Injected: yes\r\n"
+                       "Access-Control-Request-Headers: content-type, x-injected yes\r\n"
                        "Connection: close\r\n\r\n").encode())
             data = b""
             s.settimeout(5)
