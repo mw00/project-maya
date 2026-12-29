@@ -43060,7 +43060,8 @@ class cuda_backend final : public backend {
                     // Subdivide only the attention step, leaving index math intact.
                     static const bool pack_q8 = env_flag("MAYA_NC_PROMPT_PACKED_Q8") == 1;
                     const int64_t end = pos0 + (int64_t) T;
-                    if (pack_q8 && kv_stream_on_ && !kv_whole && tp_ && tp_n_ == 2 &&
+                    const bool pack_single = !tp_ && tp_n_ == 1 && devs_.size() == 1 && !mixed_helper_ && H_loc == 16;
+                    if (pack_q8 && kv_stream_on_ && !kv_whole && ((tp_ && tp_n_ == 2) || pack_single) &&
                         !bc_on && !use_d_pos0 &&
                         devs_[kv.di].cc_major == 7 && devs_[kv.di].cc_minor == 0 &&
                         !ws_pool_ && !kv_auto_ && !kv_cfg_.extended() && do_sel && mode == 2 &&
@@ -43078,8 +43079,9 @@ class cuda_backend final : public backend {
                             // Even tiles avoid an underfilled final launch (e.g. 27 + 5).
                             const int chunks = (tb + capacity - 1) / capacity;
                             const int tile = (tb + chunks - 1) / chunks;
-                            static const bool announced = [] {
-                                fprintf(stderr, "nemochonk: packed Q8 prompt attention active (Volta TP2)\n");
+                            static const bool announced = [pack_single] {
+                                fprintf(stderr, "nemochonk: packed Q8 prompt attention active (Volta %s)\n",
+                                        pack_single ? "single GPU" : "TP2");
                                 return true;
                             }();
                             (void) announced;
