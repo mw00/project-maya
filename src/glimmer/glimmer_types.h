@@ -19,8 +19,8 @@ extern "C" {
 #define GL_DRAFT_WIDTHS_MAX 4u
 #define GL_MAX_THINK_SEQ 16u
 #define GL_MAX_THINK_STOPS 128u
-#define GL_MAX_START_SEQS 64u
-#define GL_MAX_START_LEN 16u
+#define GL_MAX_START_SEQS 256u
+#define GL_MAX_START_LEN 32u
 #define GL_MAX_LOGIT_BIAS 256u
 #define GL_MAX_STOP_IDS 16u
 

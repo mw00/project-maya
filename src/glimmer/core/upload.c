@@ -15,7 +15,8 @@ typedef HANDLE GlFile;
 #define GL_FILE_INVALID INVALID_HANDLE_VALUE
 static GlFile gl_file_open_ro(const char *path)
 {
-  return CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  return CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                     FILE_ATTRIBUTE_NORMAL, NULL);
 }
 static void gl_file_close(GlFile f)
 {
@@ -124,7 +125,11 @@ bool gpu_upload_table(GlLedger *l, const Gguf *g, uint64_t piece, gpu_upload_ski
       fd = gl_file_open_ro(g->paths[cur_file]);
       if (fd == GL_FILE_INVALID)
       {
+#if defined(_WIN32)
+        ok = gl_fail(err, "%s: could not open (win32 error %lu)", g->paths[cur_file], (unsigned long)GetLastError());
+#else
         ok = gl_fail(err, "%s: could not open (%s)", g->paths[cur_file], strerror(errno));
+#endif
         break;
       }
     }

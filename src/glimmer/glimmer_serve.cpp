@@ -212,10 +212,20 @@ struct LaneModifiers
   ThinkBudgetSpec think;
   bool in_think = false;
   bool think_done = false;
+  bool force_end = false;
   uint32_t think_toks = 0;
+  int32_t think_prev = -1;
+  std::vector<int32_t> sorted_stops;
+  std::vector<int32_t> sorted_weak;
+  std::vector<int32_t> sorted_dig;
   bool forcing_after = false;
   std::vector<std::vector<int32_t>> after_active;
   size_t after_pos = 0;
+
+  static bool has_id(const std::vector<int32_t> &sorted, int32_t id)
+  {
+    return !sorted.empty() && std::binary_search(sorted.begin(), sorted.end(), id);
+  }
 
   void init(const GenRequest &req)
   {
@@ -228,7 +238,15 @@ struct LaneModifiers
     think = req.think;
     in_think = think.active && think.open_id < 0;
     think_done = false;
+    force_end = false;
     think_toks = 0;
+    think_prev = -1;
+    sorted_stops = think.stop_ids;
+    sorted_weak = think.weak_ids;
+    sorted_dig = think.dig_ids;
+    std::sort(sorted_stops.begin(), sorted_stops.end());
+    std::sort(sorted_weak.begin(), sorted_weak.end());
+    std::sort(sorted_dig.begin(), sorted_dig.end());
     forcing_after = false;
     after_active.clear();
     after_pos = 0;
@@ -239,9 +257,9 @@ struct LaneModifiers
 
   bool needs_host() const
   {
-    return has_pen || has_bias || has_starts || forcing_after || (think.active && !think_done && in_think &&
-                                                                  ((think.soft > 0 && think_toks >= think.soft) ||
-                                                                   (think.hard > 0 && think_toks >= think.hard)));
+    return has_pen || has_bias || has_starts || forcing_after ||
+           (think.active && !think_done && in_think &&
+            (force_end || (think.hard > 0 && think_toks >= think.hard)));
   }
 
   /* Compute allowed / banned sets for the next token. */
@@ -265,7 +283,7 @@ struct LaneModifiers
     }
     if (think.active && !think_done && in_think)
     {
-      if (think.hard > 0 && think_toks >= think.hard && think.end_id >= 0)
+      if ((force_end || (think.hard > 0 && think_toks >= think.hard)) && think.end_id >= 0)
       {
         allowed.push_back(think.end_id);
         if (think.end_also >= 0)
@@ -303,6 +321,7 @@ struct LaneModifiers
       if (!in_think && think.open_id >= 0 && tok == think.open_id)
       {
         in_think = true;
+        think_prev = -1;
       }
       else if (in_think)
       {
@@ -310,6 +329,7 @@ struct LaneModifiers
         {
           in_think = false;
           think_done = true;
+          force_end = false;
           if (!think.after_seqs.empty())
           {
             forcing_after = true;
@@ -322,14 +342,10 @@ struct LaneModifiers
           think_toks++;
           if (think.soft > 0 && think_toks >= think.soft && think.end_id >= 0)
           {
-            for (int32_t sid : think.stop_ids)
-              if (sid == tok)
-              {
-                /* Soft stop hit a sentence boundary: force think_end on next step */
-                think.hard = think_toks;
-                break;
-              }
+            if (has_id(sorted_stops, tok) || (has_id(sorted_weak, tok) && !has_id(sorted_dig, think_prev)))
+              force_end = true;
           }
+          think_prev = tok;
         }
       }
     }
@@ -446,7 +462,7 @@ struct InCmd
   std::string raw;
 };
 
-struct InputQueue
+struct InputQueue : std::enable_shared_from_this<InputQueue>
 {
   std::mutex mu;
   std::condition_variable cv;
@@ -455,50 +471,38 @@ struct InputQueue
   bool stop_all = false;  /* a STOP came: every lane, and the first stop_gens of gens */
   bool wrap_all = false;  /* WRAP came: active thinking lanes close reasoning at next token */
   size_t stop_gens = 0;
-  std::atomic<bool> quit{false};
+  std::atomic<bool> quit_now{false}; /* explicit QUIT command: cancel work and exit immediately */
+  std::atomic<bool> eof{false};      /* stdin EOF: drain queued/active work cleanly before exit */
   std::thread reader;
-
-  ~InputQueue() { join(); }
 
   void start()
   {
-    reader = std::thread([this]() {
+    auto self = shared_from_this();
+    reader = std::thread([self]() {
       std::string line;
-      uint32_t coalesced = 0;
       while (std::getline(std::cin, line))
       {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
           line.pop_back();
         if (line.empty())
-        {
-          /* Never leave coalesced GENs sleeping behind a trailing blank line when stdin has no more buffered bytes. */
-          if (coalesced > 0 && std::cin.rdbuf()->in_avail() <= 0)
-          {
-            std::lock_guard<std::mutex> lk(mu);
-            cv.notify_all();
-            coalesced = 0;
-          }
           continue;
-        }
-        std::lock_guard<std::mutex> lk(mu);
+        std::lock_guard<std::mutex> lk(self->mu);
         if (line == "QUIT")
         {
-          quit.store(true);
-          cv.notify_all();
+          self->quit_now.store(true);
+          self->cv.notify_all();
           return;
         }
         if (line == "WRAP")
         {
-          wrap_all = true;
-          cv.notify_all();
-          coalesced = 0;
+          self->wrap_all = true;
+          self->cv.notify_all();
           continue;
         }
         if (line == "STOP")
         {
-          stop_every();
-          cv.notify_all();
-          coalesced = 0;
+          self->stop_every();
+          self->cv.notify_all();
           continue;
         }
         if (line.rfind("STOP ", 0) == 0)
@@ -511,24 +515,18 @@ struct InputQueue
             errno = 0;
             long long rid = std::strtoll(arg.c_str(), &end, 10);
             if (errno == 0 && end && (size_t)(end - arg.c_str()) == arg.size() && rid > 0)
-              cancel_rids.insert((int64_t)rid);
+              self->cancel_rids.insert((int64_t)rid);
           }
-          cv.notify_all();
-          coalesced = 0;
+          self->cv.notify_all();
           continue;
         }
-        gens.push_back({InCmd::GEN, 0, std::move(line)});
-        coalesced++;
-        /* Coalesce sibling GEN lines already buffered in stdin so simultaneous bursts enter batched prefill together. */
-        if (std::cin.rdbuf()->in_avail() <= 0 || coalesced >= GL_MAX_LANES)
-        {
-          cv.notify_all();
-          coalesced = 0;
-        }
+        self->gens.push_back({InCmd::GEN, 0, std::move(line)});
+        /* Always notify on push so partial buffered lines never leave a queued GEN stalled. */
+        self->cv.notify_all();
       }
-      std::lock_guard<std::mutex> lk(mu);
-      quit.store(true);
-      cv.notify_all();
+      std::lock_guard<std::mutex> lk(self->mu);
+      self->eof.store(true);
+      self->cv.notify_all();
     });
   }
 
@@ -539,9 +537,14 @@ struct InputQueue
     cancel_rids.clear();
   }
 
-  void join()
+  void finish(bool broken_stdout)
   {
-    if (reader.joinable())
+    if (!reader.joinable())
+      return;
+    /* If stdout broke while stdin is still open, reader may be blocked in getline(cin): detach so exit does not hang. */
+    if (broken_stdout && !eof.load() && !quit_now.load())
+      reader.detach();
+    else
       reader.join();
   }
 
@@ -613,11 +616,11 @@ int run_serve(GlEngine *eng, const CliArgs &args)
     for (uint32_t i = 0; i < st.n_eos; i++)
       eos.push_back(st.eos_ids[i]);
   }
-  const bool multi = args.parallel > 1;
   const uint32_t eff_ctx = args.max_context < st.max_context ? args.max_context : st.max_context;
   const uint32_t raw_chunk = args.prefill_chunk ? args.prefill_chunk : 2048u;
   const uint32_t prefill_chunk = std::min(raw_chunk, eff_ctx);
   const uint32_t max_lanes = st.round_tokens ? std::min(args.parallel, st.round_tokens) : args.parallel;
+  const bool multi = max_lanes > 1;
 
   if (args.draft_widths && st.draft_widths.n == 0)
   {
@@ -637,8 +640,8 @@ int run_serve(GlEngine *eng, const CliArgs &args)
   if (!stdout_ok)
     return 0;
 
-  InputQueue iq;
-  iq.start();
+  auto iq = std::make_shared<InputQueue>();
+  iq->start();
 
   PrefixCache pcache;
   pcache.enabled = !args.no_slots;
@@ -664,7 +667,7 @@ int run_serve(GlEngine *eng, const CliArgs &args)
     d.drafts_offered = L.drafts_offered;
     d.reused = L.reused;
     emit_out(fmt_done_line(L.req.rid, multi, d));
-    iq.clear_cancel(L.req.rid);
+    iq->clear_cancel(L.req.rid);
     if (L.seq)
       gl_seq_destroy(L.seq);
     lanes.erase(lanes.begin() + (ptrdiff_t)idx);
@@ -673,7 +676,7 @@ int run_serve(GlEngine *eng, const CliArgs &args)
   const auto fail_lane = [&](size_t idx, const std::string &msg) {
     ActiveLane &L = *lanes[idx];
     emit_out(fmt_err_line(L.req.rid, multi, msg));
-    iq.clear_cancel(L.req.rid);
+    iq->clear_cancel(L.req.rid);
     if (L.seq)
       gl_seq_destroy(L.seq);
     lanes.erase(lanes.begin() + (ptrdiff_t)idx);
@@ -684,7 +687,7 @@ int run_serve(GlEngine *eng, const CliArgs &args)
     d.prompt_tokens = (uint32_t)req.prompt.size();
     d.finish = "cancel";
     emit_out(fmt_done_line(req.rid, multi, d));
-    iq.clear_cancel(req.rid);
+    iq->clear_cancel(req.rid);
   };
 
   const auto kv_plan = [&]() {
@@ -711,7 +714,7 @@ int run_serve(GlEngine *eng, const CliArgs &args)
     else
     {
       emit_out(fmt_err_line(L.req.rid, multi, "KV cache pool full"));
-      iq.clear_cancel(L.req.rid);
+      iq->clear_cancel(L.req.rid);
     }
     gl_seq_destroy(L.seq);
     lanes.erase(lanes.begin() + (ptrdiff_t)idx);
@@ -744,36 +747,54 @@ int run_serve(GlEngine *eng, const CliArgs &args)
     std::deque<InCmd> cmds;
     bool stop = false;
     bool wrap = false;
+    bool quit_now = false;
+    bool eof_done = false;
     size_t stop_gens = 0;
     {
-      std::unique_lock<std::mutex> lk(iq.mu);
+      std::unique_lock<std::mutex> lk(iq->mu);
       if (lanes.empty() && waiting.empty())
       {
         /* Prune any stale cancel_rids from already-finished/unknown requests once idle. */
-        if (iq.gens.empty())
-          iq.cancel_rids.clear();
-        iq.cv.wait(lk, [&]() { return !iq.gens.empty() || iq.quit.load() || iq.stop_all || iq.wrap_all; });
+        if (iq->gens.empty())
+          iq->cancel_rids.clear();
+        iq->cv.wait(lk, [&]() {
+          return !iq->gens.empty() || iq->quit_now.load() || iq->eof.load() || iq->stop_all || iq->wrap_all;
+        });
       }
-      if (iq.quit.load())
+      if (iq->quit_now.load())
       {
-        while (!lanes.empty())
-          finish_lane(lanes.size() - 1, "cancel");
-        for (const Waiting &w : waiting)
-          cancel_waiting(w.req);
-        waiting.clear();
-        break;
+        quit_now = true;
       }
-      cmds.swap(iq.gens);
-      std::swap(stop, iq.stop_all);
-      std::swap(wrap, iq.wrap_all);
-      std::swap(stop_gens, iq.stop_gens);
+      else if (iq->eof.load() && iq->gens.empty() && lanes.empty() && waiting.empty())
+      {
+        eof_done = true;
+      }
+      else
+      {
+        cmds.swap(iq->gens);
+        std::swap(stop, iq->stop_all);
+        std::swap(wrap, iq->wrap_all);
+        std::swap(stop_gens, iq->stop_gens);
+      }
     }
+
+    if (quit_now)
+    {
+      while (!lanes.empty())
+        finish_lane(lanes.size() - 1, "cancel");
+      for (const Waiting &w : waiting)
+        cancel_waiting(w.req);
+      waiting.clear();
+      break;
+    }
+    if (eof_done)
+      break;
 
     if (wrap)
     {
       for (auto &L : lanes)
         if (L->mod.think.active && !L->mod.think_done && L->mod.in_think && L->mod.think.end_id >= 0)
-          L->mod.think.hard = L->mod.think_toks;
+          L->mod.force_end = true;
     }
 
     if (stop)
@@ -840,7 +861,7 @@ int run_serve(GlEngine *eng, const CliArgs &args)
     }
 
     for (size_t i = waiting.size(); i-- > 0;)
-      if (iq.is_cancelled(waiting[i].req.rid))
+      if (iq->is_cancelled(waiting[i].req.rid))
       {
         cancel_waiting(waiting[i].req);
         waiting.erase(waiting.begin() + (ptrdiff_t)i);
@@ -864,7 +885,7 @@ int run_serve(GlEngine *eng, const CliArgs &args)
       if (!seq)
       {
         emit_out(fmt_err_line(req.rid, multi, err[0] ? err : "failed to allocate sequence"));
-        iq.clear_cancel(req.rid);
+        iq->clear_cancel(req.rid);
         continue;
       }
 
@@ -899,7 +920,7 @@ int run_serve(GlEngine *eng, const CliArgs &args)
     /* Check cancellations before stepping, then pages for the step */
     for (size_t i = lanes.size(); i-- > 0;)
     {
-      if (iq.is_cancelled(lanes[i]->req.rid))
+      if (iq->is_cancelled(lanes[i]->req.rid))
         finish_lane(i, "cancel");
     }
     for (int v; (v = kv_pick_victim(kv_plan())) >= 0;)
@@ -969,27 +990,31 @@ int run_serve(GlEngine *eng, const CliArgs &args)
       char err[GL_ERR_CAP] = "";
       bool step_ok = gl_engine_step_runs(eng, pf_seqs.data(), pf_lens.data(), (uint32_t)pf_seqs.size(),
                                          pf_toks.data(), err);
+      std::vector<std::pair<size_t, std::string>> solo_failed;
       if (!step_ok && pf_items.size() > 1)
       {
-        /* Retry lane 0 solo in case the failure was pre-launch validation; if lane 0's sequence was already marked
-           broken by a post-launch GPU failure, every lane in the batch is broken and must be failed cleanly. */
+        /* Retry lanes individually so a single lane's pre-launch validation error never kills healthy siblings;
+           if a post-launch GPU failure marked all sequences broken, every solo retry fails cleanly. */
         const std::string batch_err = err[0] ? err : "prefill failed";
-        char rerr[GL_ERR_CAP] = "";
-        if (gl_engine_step_runs(eng, pf_seqs.data(), pf_lens.data(), 1u, pf_toks.data(), rerr))
+        for (size_t b = 0; b < pf_items.size(); b++)
         {
-          pf_items.resize(1);
-          pf_seqs.resize(1);
-          pf_lens.resize(1);
-          step_ok = true;
+          char rerr[GL_ERR_CAP] = "";
+          if (gl_engine_step_runs(eng, &pf_seqs[b], &pf_lens[b], 1u, pf_toks.data() + pf_items[b].off, rerr))
+          {
+            PfItem winner = pf_items[b];
+            winner.off = 0u;
+            pf_items.assign(1, winner);
+            step_ok = true;
+            break;
+          }
+          solo_failed.push_back({pf_items[b].lane_idx, rerr[0] ? std::string(rerr) : batch_err});
         }
-        else
+        if (!step_ok)
         {
-          std::vector<size_t> drop_idxs;
-          for (const auto &it : pf_items)
-            drop_idxs.push_back(it.lane_idx);
-          std::sort(drop_idxs.begin(), drop_idxs.end(), std::greater<size_t>());
-          for (size_t idx : drop_idxs)
-            fail_lane(idx, batch_err);
+          std::sort(solo_failed.begin(), solo_failed.end(),
+                    [](const auto &a, const auto &b) { return a.first > b.first; });
+          for (const auto &sf : solo_failed)
+            fail_lane(sf.first, sf.second);
           continue;
         }
       }
@@ -1094,8 +1119,15 @@ int run_serve(GlEngine *eng, const CliArgs &args)
       }
 
       /* Save prefix snapshots, emit first tokens, and retire finished/failed lanes in reverse order. */
-      std::vector<std::pair<size_t, std::string>> pf_retire;
-      std::vector<bool> pf_is_err;
+      struct PfRetire
+      {
+        size_t idx;
+        bool is_err;
+        std::string msg;
+      };
+      std::vector<PfRetire> pf_retire;
+      for (const auto &sf : solo_failed)
+        pf_retire.push_back({sf.first, true, sf.second});
       for (size_t b = 0; b < pf_items.size(); b++)
       {
         const PfItem &it = pf_items[b];
@@ -1104,8 +1136,7 @@ int run_serve(GlEngine *eng, const CliArgs &args)
         ActiveLane &L = *lanes[it.lane_idx];
         if (pf_failed[b])
         {
-          pf_retire.push_back({it.lane_idx, pf_err[b]});
-          pf_is_err.push_back(true);
+          pf_retire.push_back({it.lane_idx, true, pf_err[b]});
           continue;
         }
         if (pcache.enabled && !L.req.cold)
@@ -1114,18 +1145,15 @@ int run_serve(GlEngine *eng, const CliArgs &args)
         const char *reason = "stop";
         emit_and_check(L, pf_picked[b], (uint32_t)gl_seq_position(L.seq), done, reason);
         if (done)
-        {
-          pf_retire.push_back({it.lane_idx, reason});
-          pf_is_err.push_back(false);
-        }
+          pf_retire.push_back({it.lane_idx, false, reason});
       }
-      for (size_t r = pf_retire.size(); r-- > 0;)
+      std::sort(pf_retire.begin(), pf_retire.end(), [](const auto &a, const auto &b) { return a.idx > b.idx; });
+      for (const auto &pr : pf_retire)
       {
-        const size_t idx = pf_retire[r].first;
-        if (pf_is_err[r])
-          fail_lane(idx, pf_retire[r].second);
+        if (pr.is_err)
+          fail_lane(pr.idx, pr.msg);
         else
-          finish_lane(idx, pf_retire[r].second.c_str());
+          finish_lane(pr.idx, pr.msg.c_str());
       }
       continue;
     }
@@ -1424,7 +1452,7 @@ int run_serve(GlEngine *eng, const CliArgs &args)
           /* Break immediately if observe() entered host-constrained mode (think_hard / think_soft / think_after). */
           if (L.mod.needs_host())
             break;
-          if (m < k && m + 1u < valid_rows && y == drafts[dj][m])
+          if (m < k && m + 1u < valid_rows && picked[m + 1u] >= 0 && y == drafts[dj][m])
             accepted++;
           else
             break;
@@ -1474,7 +1502,7 @@ int run_serve(GlEngine *eng, const CliArgs &args)
   for (size_t i = lanes.size(); i-- > 0;)
     if (lanes[i]->seq)
       gl_seq_destroy(lanes[i]->seq);
-  iq.join();
+  iq->finish(!stdout_ok);
   return 0;
 }
 

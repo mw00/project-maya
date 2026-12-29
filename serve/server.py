@@ -5195,7 +5195,11 @@ class Service:
                 msg = (getattr(self.tok, "ids", None) or {}).get("<|message|>")
             if msg is None:
                 return None
-            return [self.tok.encode(f" to={n}") + [msg] for n in names]
+            seqs = [self.tok.encode(f" to={n}") + [msg] for n in names]
+            # Stay within maya-glimmer's GL_MAX_START_SEQS (256) / GL_MAX_START_LEN (32) wire limits.
+            if len(seqs) > 256 or any(not q or len(q) > 32 for q in seqs):
+                return None
+            return seqs
         seg = (getattr(self.tok, "special_tokens", None) or {}).get("<|content_invoke_tool_json|>")
         if seg is None:
             return None
@@ -8215,8 +8219,8 @@ def make_handler(svc: Service):
                                                      glimmer=getattr(svc.template, "glimmer", False))
             max_new = int(oreq.get("max_tokens") or 0)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq))
-            if kw.get("_prefill"):
-                oreq = {**oreq, "_prefill": kw["_prefill"], "_starts": kw.get("_starts")}
+            if kw.get("_prefill") or kw.get("_starts"):
+                oreq = {**oreq, "_prefill": kw.get("_prefill") or "", "_starts": kw.get("_starts")}
             oreq = {**oreq, "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume"),
                     "_think_max": kw.get("_think_max"),         # (GLM-5.3: Max's long budget, Service.asked_max)
                     "_think_after": kw.get("_think_after")}      # (Inkling 2: what may follow a closed thinking)
@@ -9148,8 +9152,8 @@ def make_handler(svc: Service):
                     raise ValueError("generation was cancelled before preparation")
                 ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, cancel=cancel,
                                                      guard=svc._loop_guard_on(sampling))
-                if kw.get("_prefill"):
-                    sampling["_prefill"] = kw["_prefill"]
+                if kw.get("_prefill") or kw.get("_starts"):
+                    sampling["_prefill"] = kw.get("_prefill") or ""
                     sampling["_starts"] = kw.get("_starts")
                 sampling["_blocked"] = kw.get("_blocked")
                 sampling["_think_resume"] = kw.get("_think_resume")
@@ -9192,8 +9196,8 @@ def make_handler(svc: Service):
             turn_mark("prepare_start")
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
             turn_mark("prepared")
-            if kw.get("_prefill"):                             # a required tool call starts the answer
-                req = {**req, "_prefill": kw["_prefill"], "_starts": kw.get("_starts")}
+            if kw.get("_prefill") or kw.get("_starts"):        # a required tool call starts the answer
+                req = {**req, "_prefill": kw.get("_prefill") or "", "_starts": kw.get("_starts")}
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
             req = {**req, "_think_resume": kw.get("_think_resume")}
             req = {**req, "_think_max": kw.get("_think_max")}          # (GLM-5.3: Max's long budget, Service.asked_max)
@@ -9310,8 +9314,8 @@ def make_handler(svc: Service):
                                                         glimmer=getattr(svc.template, "glimmer", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
-            if kw.get("_prefill"):                             # a required tool call starts the answer
-                req = {**req, "_prefill": kw["_prefill"], "_starts": kw.get("_starts")}
+            if kw.get("_prefill") or kw.get("_starts"):        # a required tool call starts the answer
+                req = {**req, "_prefill": kw.get("_prefill") or "", "_starts": kw.get("_starts")}
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
             req = {**req, "_think_resume": kw.get("_think_resume")}
             req = {**req, "_think_max": kw.get("_think_max")}          # (GLM-5.3: Max's long budget, Service.asked_max)

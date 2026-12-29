@@ -18,7 +18,14 @@ bool rt_check(cudaError_t rc)
     return true;
   const char *msg = cudaGetErrorString(rc);
   std::snprintf(g_last_err, sizeof g_last_err, "%s (%d)", msg ? msg : "gpu error", (int)rc);
-  if (rc != cudaErrorMemoryAllocation && rc != cudaErrorInvalidValue && rc != cudaErrorNotReady)
+  if (rc != cudaErrorMemoryAllocation && rc != cudaErrorInvalidValue && rc != cudaErrorNotReady
+#if !defined(MAYA_USE_HIP)
+      && rc != cudaErrorStreamCaptureUnsupported && rc != cudaErrorStreamCaptureInvalidated
+      && rc != cudaErrorStreamCaptureMerge && rc != cudaErrorStreamCaptureUnmatched
+      && rc != cudaErrorStreamCaptureUnjoined && rc != cudaErrorStreamCaptureIsolation
+      && rc != cudaErrorStreamCaptureImplicit && rc != cudaErrorCapturedEvent
+#endif
+  )
     g_dead = true;
   return false;
 }
@@ -118,6 +125,7 @@ bool gl_rt_mem_info(uint64_t *free_b, uint64_t *total_b)
 
 bool gl_rt_alive(void) { return !g_dead; }
 bool gl_rt_last_error_ok(void) { return rt_check(cudaGetLastError()); }
+void gl_rt_clear_error(void) { (void)cudaGetLastError(); }
 const char *gl_rt_last_err(void) { return g_last_err; }
 
 bool gl_rt_malloc(void **p, size_t bytes)
@@ -292,6 +300,7 @@ static bool rt_check_soft(cudaError_t rc)
 {
   if (rc == cudaSuccess)
     return true;
+  (void)cudaGetLastError();
   const char *msg = cudaGetErrorString(rc);
   std::snprintf(g_last_err, sizeof g_last_err, "%s (%d)", msg ? msg : "gpu error", (int)rc);
   return false;

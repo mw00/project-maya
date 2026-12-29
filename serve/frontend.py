@@ -2545,10 +2545,11 @@ class GlimmerRewriter:
     Schema-aware coercion keeps string parameter values verbatim (preserving whitespace) and parses scalars/JSON
     for non-string parameters; unclosed/malformed ATEM falls back cleanly to plain content."""
 
-    _HDR_START = re.compile(r"^\s*<\|start\|>assistant\s+to=([^\s<]+)<\|message\|>")
-    _HDR_START_PLAIN = re.compile(r"^\s*<\|start\|>assistant<\|message\|>")
-    _HDR_BARE = re.compile(r"^\s*to=([^\s<]+)<\|message\|>")
-    _HDR_MSG_ONLY = re.compile(r"^\s*<\|message\|>")
+    _HDR_START = re.compile(r"^[ \t\r\n]*<\|start\|>assistant[ \t\r\n]+to=([^\s<]+)<\|message\|>")
+    _HDR_START_PLAIN = re.compile(r"^[ \t\r\n]*<\|start\|>assistant<\|message\|>")
+    _HDR_BARE = re.compile(r"^[ \t\r\n]*to=([^\s<]+)<\|message\|>")
+    _HDR_MSG_ONLY = re.compile(r"^[ \t\r\n]*<\|message\|>")
+    _INVOKE_OPEN_RE = re.compile(r'<atem:invoke\s+name="[^"]*"\s*>')
     _INVOKE_RE = re.compile(r'<atem:invoke\s+name="([^"]*)"\s*>(.*?)</atem:invoke>', re.DOTALL)
     _PARAM_RE = re.compile(r'<atem:parameter\s+name="([^"]*)"\s*>(.*?)</atem:parameter>', re.DOTALL)
     _TURN_MARKS = ("<|eom|>", "<|eot|>", "<|start|>")
@@ -2571,7 +2572,48 @@ class GlimmerRewriter:
         self.open = bool(thinking)
         self.in_atem = False
         self.atem_emitted = False
+        self.tool_from_text = False
+        self.fence = ""
+        self.line = ""
         self.buf = ""
+
+    def _reset_fence(self) -> None:
+        self.fence = ""
+        self.line = ""
+
+    def _track_text(self, s: str) -> None:
+        for ch in s:
+            if ch == "\n":
+                stripped = self.line.lstrip(" ")
+                if len(self.line) - len(stripped) <= 3:
+                    if not self.fence:
+                        if stripped.startswith("```"):
+                            n = len(stripped) - len(stripped.lstrip("`"))
+                            if "`" not in stripped[n:]:
+                                self.fence = "`" * n
+                        elif stripped.startswith("~~~"):
+                            n = len(stripped) - len(stripped.lstrip("~"))
+                            self.fence = "~" * n
+                    else:
+                        c = self.fence[0]
+                        if stripped.startswith(self.fence) and stripped.rstrip(" \t\r").lstrip(c) == "":
+                            self.fence = ""
+                self.line = ""
+            elif len(self.line) < 64:
+                self.line += ch
+
+    @staticmethod
+    def _is_partial_header(ls: str) -> bool:
+        if not ls:
+            return True
+        if any(tok.startswith(ls) for tok in (
+                "<|eom|>", "<|eot|>", "<|start|>assistant to=",
+                "<|start|>assistant<|message|>", "to=", "<|message|>")):
+            return True
+        if (ls.startswith("<|start|>assistant") or ls.startswith("to=")) and \
+                "<|message|>" not in ls and "\n" not in ls and len(ls) < 160:
+            return True
+        return False
 
     def _close(self) -> str:
         if self.open:
@@ -2623,12 +2665,14 @@ class GlimmerRewriter:
                 return THINK_AGAIN
             return ""
         out = self._close()
-        if recip in ("user", "commentary"):
+        if recip in ("user", "commentary") or not self.has_tools:
             self.mode = "text"
+            self._reset_fence()
         else:
             self.mode = "tool"
             self.in_atem = False
             self.atem_emitted = False
+            self.tool_from_text = False
         return out
 
     def _find_first(self, marks: tuple[str, ...]) -> tuple[int, str]:
@@ -2677,19 +2721,17 @@ class GlimmerRewriter:
                 if not ls:
                     if len(self.buf) < 16:
                         break
-                elif any(tok.startswith(ls) for tok in (
-                        "<|eom|>", "<|eot|>", "<|start|>assistant to=",
-                        "<|start|>assistant<|message|>", "to=", "<|message|>")):
-                    break
-                elif (ls.startswith("<|start|>assistant") or ls.startswith("to=")) and \
-                        "<|message|>" not in ls and "\n" not in ls and len(ls) < 160:
+                elif self._is_partial_header(ls):
                     break
                 out.append(self._close())
+                self._reset_fence()
                 if ls.startswith("<|start|>"):
                     # Consume the literal <|start|> as plain text before switching to text mode,
                     # otherwise text mode immediately bounces back to header mode on the same token.
                     cut = len(self.buf) - len(ls) + 9
-                    out.append(self.buf[:cut])
+                    chunk = self.buf[:cut]
+                    self._track_text(chunk)
+                    out.append(chunk)
                     self.buf = self.buf[cut:]
                 self.mode = "text"
             elif self.mode == "think":
@@ -2711,22 +2753,32 @@ class GlimmerRewriter:
                 if i < 0:
                     keep = self._hold(self.buf, marks)
                     if len(self.buf) > keep:
-                        out.append(self.buf[:len(self.buf) - keep])
+                        chunk = self.buf[:len(self.buf) - keep]
+                        self._track_text(chunk)
+                        out.append(chunk)
                         self.buf = self.buf[len(self.buf) - keep:]
                     break
                 if i:
-                    out.append(self.buf[:i])
+                    chunk = self.buf[:i]
+                    self._track_text(chunk)
+                    out.append(chunk)
                 if mk == self._ATEM_OPEN:
+                    if self.fence:
+                        self._track_text(self._ATEM_OPEN)
+                        out.append(self._ATEM_OPEN)
+                        self.buf = self.buf[i + len(self._ATEM_OPEN):]
+                        continue
                     self.buf = self.buf[i:]
                     self.mode = "tool"
                     self.in_atem = False
                     self.atem_emitted = False
+                    self.tool_from_text = True
                 else:
                     self.buf = self.buf[i + (0 if mk == "<|start|>" else len(mk)):]
                     self.mode = "header"
             else:  # self.mode == "tool"
                 if not self.in_atem:
-                    ls = self.buf.lstrip()
+                    ls = self.buf.lstrip(" \t\r\n")
                     if not ls:
                         break
                     if ls.startswith(self._ATEM_OPEN):
@@ -2745,11 +2797,12 @@ class GlimmerRewriter:
                     if any(tok.startswith(ls) for tok in (self._ATEM_OPEN, "<|eom|>", "<|eot|>", "<|start|>")):
                         break
                     self.mode = "text"
+                    self._reset_fence()
                     continue
                 ci = self.buf.find(self._ATEM_CLOSE)
                 m = self._INVOKE_RE.search(self.buf)
                 ti, tmk = self._find_first(self._TURN_MARKS)
-                if m and (ci < 0 or m.start() < ci) and (ti < 0 or m.start() < ti):
+                if m and (ci < 0 or m.start() < ci) and (ti < 0 or m.end() <= ti):
                     pre = self.buf[:m.start()]
                     if pre.strip():
                         out.append(pre)
@@ -2758,16 +2811,27 @@ class GlimmerRewriter:
                     self.buf = self.buf[m.end():]
                     continue
                 if ci >= 0 and (ti < 0 or ci < ti):
-                    pre = self.buf[:ci]
-                    if not self.atem_emitted and pre.strip():
-                        out.append(self._ATEM_OPEN + pre + self._ATEM_CLOSE)
-                    elif pre.strip():
-                        out.append(pre)
-                    self.buf = self.buf[ci + len(self._ATEM_CLOSE):]
-                    self.in_atem = False
-                    self.atem_emitted = False
-                    self.mode = "header"
-                    continue
+                    # Do not close on a literal </atem:function_calls> inside an unclosed <atem:invoke>.
+                    if self._INVOKE_OPEN_RE.search(self.buf, 0, ci) is not None:
+                        if ti < 0:
+                            break
+                    else:
+                        pre = self.buf[:ci]
+                        if not self.atem_emitted and (pre.strip() or self.tool_from_text):
+                            lit = self._ATEM_OPEN + pre + self._ATEM_CLOSE
+                            if self.tool_from_text:
+                                self._track_text(lit)
+                            out.append(lit)
+                        elif pre.strip():
+                            if self.tool_from_text:
+                                self._track_text(pre)
+                            out.append(pre)
+                        self.buf = self.buf[ci + len(self._ATEM_CLOSE):]
+                        self.in_atem = False
+                        self.atem_emitted = False
+                        self.mode = "text" if self.tool_from_text else "header"
+                        self.tool_from_text = False
+                        continue
                 if ti >= 0:
                     pre = self.buf[:ti]
                     if not self.atem_emitted:
@@ -2777,6 +2841,7 @@ class GlimmerRewriter:
                     self.buf = self.buf[ti + (0 if tmk == "<|start|>" else len(tmk)):]
                     self.in_atem = False
                     self.atem_emitted = False
+                    self.tool_from_text = False
                     self.mode = "header"
                     continue
                 break
@@ -2789,9 +2854,9 @@ class GlimmerRewriter:
                 out.append(self.buf)
             out.append(self._close())
         elif self.mode == "header":
-            rem = self.buf
-            if rem and rem.strip() not in ("", "<|eom|>", "<|eot|>"):
-                out.append(rem)
+            ls = self.buf.lstrip(" \t\r\n")
+            if ls and not self._is_partial_header(ls):
+                out.append(self.buf)
             out.append(self._close())
         else:
             out.append(self._close())
@@ -2802,6 +2867,8 @@ class GlimmerRewriter:
         self.buf = ""
         self.in_atem = False
         self.atem_emitted = False
+        self.tool_from_text = False
+        self._reset_fence()
         return "".join(out)
 
 
@@ -3272,8 +3339,24 @@ class OutputParser:
         self.buf += delta
         out: list[Event] = []
         while True:
-            if self.state != "content" and THINK_AGAIN in self.buf:
-                self.buf = self.buf.replace(THINK_AGAIN, "")    # (already reasoning; in a call: not an opening)
+            if self.state == "reasoning" and THINK_AGAIN in self.buf:
+                if self.token_only_end:
+                    self.buf = self.buf.replace(THINK_AGAIN, "")
+                elif self.q4 is None:
+                    te = THINK_CLOSE if isinstance(self.dsml, GlimmerRewriter) else THINK_END
+                    ti = self.buf.find(te)
+                    if ti < 0:
+                        self.buf = self.buf.replace(THINK_AGAIN, "")
+                    elif THINK_AGAIN in self.buf[:ti]:
+                        self.buf = self.buf[:ti].replace(THINK_AGAIN, "") + self.buf[ti:]
+            elif self.state == "call" and THINK_AGAIN in self.buf:
+                ci = self.buf.find(CALL_END, self._call_resume)
+                if ci < 0:
+                    self.buf = self.buf.replace(THINK_AGAIN, "")
+                    self._call_resume = 0
+                elif THINK_AGAIN in self.buf[:ci]:
+                    self.buf = self.buf[:ci].replace(THINK_AGAIN, "") + self.buf[ci:]
+                    self._call_resume = 0
             if self.state == "reasoning":
                 if self.token_only_end:
                     if self.buf:
@@ -3370,8 +3453,8 @@ class OutputParser:
                 if i < 0:
                     # Hold a partial tag AND the newlines before it: if a tool call follows, they are dropped,
                     # so emitting them early would make streamed and whole outputs differ.
-                    j = len(self.buf) - self._hold(self.buf, (CALL_START, THINK_END) if self.late_close
-                                                   else (CALL_START,))
+                    j = len(self.buf) - self._hold(self.buf, (CALL_START, THINK_AGAIN, THINK_END) if self.late_close
+                                                   else (CALL_START, THINK_AGAIN))
                     while j > 0 and self.buf[j - 1] == "\n" and self.q4 is None:
                         j -= 1
                     if self.q4 is not None:      # (Qwen4: at most two newlines are the separator)

@@ -294,6 +294,108 @@ class GlimmerRewriterTests(unittest.TestCase):
         _, _, kw2 = openai_to_messages(req_schema, glimmer=True)
         self.assertEqual(kw2["response_format"]["type"], "json_schema")
 
+    def test_tool_call_followed_by_reasoning_never_leaks_cot_or_sentinel(self):
+        tools = [{"name": "calc", "parameters": {"type": "object", "properties": {"a": {"type": "integer"}}}}]
+        raw = (
+            " to=calc<|message|><atem:function_calls>"
+            "<atem:invoke name=\"calc\"><atem:parameter name=\"a\">7</atem:parameter></atem:invoke>"
+            "</atem:function_calls><|eom|>"
+            "<|start|>assistant to=self<|message|>Secret chain of thought.<|eom|>"
+            "<|start|>assistant to=user<|message|>Done.<|eot|>"
+        )
+        for sz in (1, 3, 7, 19, len(raw)):
+            r, c, calls = collect(parse_stream(raw, chunk_size=sz, tools=tools))
+            self.assertEqual(r, "Secret chain of thought.", f"sz={sz}")
+            self.assertEqual(c, "Done.", f"sz={sz}")
+            self.assertNotIn("\x00", c, f"sz={sz}")
+            self.assertNotIn("\x00", r, f"sz={sz}")
+            self.assertEqual(calls, [{"name": "calc", "args": {"a": 7}}], f"sz={sz}")
+
+        # Two reasoning blocks in one chunk must both stay in reasoning without leaking THINK_CLOSE.
+        raw2 = (
+            " to=self<|message|>First.<|eom|>"
+            "<|start|>assistant to=commentary<|message|>Mid.<|eom|>"
+            "<|start|>assistant to=self<|message|>Second.<|eom|>"
+            "<|start|>assistant to=user<|message|>End.<|eot|>"
+        )
+        for sz in (1, 5, len(raw2)):
+            r, c, calls = collect(parse_stream(raw2, chunk_size=sz))
+            self.assertEqual(r, "First.Second.", f"sz={sz}")
+            self.assertEqual(c, "Mid.End.", f"sz={sz}")
+            self.assertNotIn("\x00", c, f"sz={sz}")
+            self.assertEqual(calls, [], f"sz={sz}")
+
+    def test_streaming_matches_whole_with_interior_atem_close_and_eom(self):
+        tools = [{"name": "write_file", "parameters": {"type": "object", "properties": {"body": {"type": "string"}}}}]
+        payload = "literal </atem:function_calls> inside param"
+        raw = (
+            " to=write_file<|message|><atem:function_calls>\n"
+            f"<atem:invoke name=\"write_file\"><atem:parameter name=\"body\">{payload}</atem:parameter></atem:invoke>\n"
+            "</atem:function_calls><|eot|>"
+        )
+        for sz in (1, 2, 5, 13, len(raw)):
+            r, c, calls = collect(parse_stream(raw, chunk_size=sz, tools=tools))
+            self.assertEqual(r, "", f"sz={sz}")
+            self.assertEqual(c, "", f"sz={sz}")
+            self.assertEqual(calls, [{"name": "write_file", "args": {"body": payload}}], f"sz={sz}")
+
+        # A turn boundary <|eom|> inside an unclosed invoke must behave identically across all chunk sizes.
+        raw_eom = (
+            " to=write_file<|message|><atem:function_calls>"
+            "<atem:invoke name=\"write_file\"><atem:parameter name=\"body\">a<|eom|>b</atem:parameter></atem:invoke>"
+            "</atem:function_calls><|eot|>"
+        )
+        ref = collect(parse_stream(raw_eom, chunk_size=len(raw_eom), tools=tools))
+        for sz in (1, 2, 5, 17):
+            self.assertEqual(collect(parse_stream(raw_eom, chunk_size=sz, tools=tools)), ref, f"sz={sz}")
+
+    def test_no_tools_fenced_atem_truncated_header_empty_block_and_nbsp(self):
+        tools = [{"name": "calc", "parameters": {"type": "object", "properties": {"a": {"type": "integer"}}}}]
+
+        # Without declared tools, even to=calc<|message|><atem:function_calls>... must NOT emit a tool call.
+        raw_notools = (
+            " to=calc<|message|><atem:function_calls>"
+            "<atem:invoke name=\"calc\"><atem:parameter name=\"a\">1</atem:parameter></atem:invoke>"
+            "</atem:function_calls><|eot|>"
+        )
+        for sz in (1, 7, len(raw_notools)):
+            r, c, calls = collect(parse_stream(raw_notools, chunk_size=sz, tools=None))
+            self.assertEqual(calls, [], f"sz={sz}")
+            self.assertIn("<atem:function_calls>", c, f"sz={sz}")
+
+        # Code-fenced ATEM inside to=user stays literal text even when tools are declared.
+        raw_fence = (
+            " to=user<|message|>Example:\n```xml\n"
+            "<atem:function_calls><atem:invoke name=\"calc\"><atem:parameter name=\"a\">1</atem:parameter></atem:invoke></atem:function_calls>\n"
+            "```\nDone.<|eot|>"
+        )
+        for sz in (1, 3, 11, len(raw_fence)):
+            r, c, calls = collect(parse_stream(raw_fence, chunk_size=sz, tools=tools))
+            self.assertEqual(calls, [], f"sz={sz}")
+            self.assertIn("<atem:function_calls>", c, f"sz={sz}")
+            self.assertIn("Done.", c, f"sz={sz}")
+
+        # Truncated protocol header at max_tokens must not leak raw <|start|>assistant to=... into content.
+        raw_trunc = " to=self<|message|>Thinking.<|eom|><|start|>assistant to=user"
+        for sz in (1, 4, len(raw_trunc)):
+            r, c, calls = collect(parse_stream(raw_trunc, chunk_size=sz))
+            self.assertEqual(r, "Thinking.", f"sz={sz}")
+            self.assertEqual(c, "", f"sz={sz}")
+            self.assertEqual(calls, [], f"sz={sz}")
+
+        # Empty <atem:function_calls></atem:function_calls> inside to=user is preserved and stays in text mode.
+        raw_empty = " to=user<|message|>Empty: <atem:function_calls></atem:function_calls> to=bar<|message|> tail.<|eot|>"
+        for sz in (1, 5, len(raw_empty)):
+            r, c, calls = collect(parse_stream(raw_empty, chunk_size=sz, tools=tools))
+            self.assertEqual(calls, [], f"sz={sz}")
+            self.assertEqual(c, "Empty: <atem:function_calls></atem:function_calls> to=bar<|message|> tail.", f"sz={sz}")
+
+        # Non-breaking space (\xa0) must not vanish differently depending on chunk boundaries.
+        raw_nbsp = " to=calc<|message|>\xa0<atem:function_calls><atem:invoke name=\"calc\"><atem:parameter name=\"a\">2</atem:parameter></atem:invoke></atem:function_calls><|eot|>"
+        ref = collect(parse_stream(raw_nbsp, chunk_size=len(raw_nbsp), tools=tools))
+        for sz in (1, 2, 7):
+            self.assertEqual(collect(parse_stream(raw_nbsp, chunk_size=sz, tools=tools)), ref, f"sz={sz}")
+
 
 if __name__ == "__main__":
     unittest.main()

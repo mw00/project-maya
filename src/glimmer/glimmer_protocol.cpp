@@ -50,7 +50,7 @@ bool parse_u64_strict(const std::string &s, uint64_t &out)
 
 bool parse_i64_strict(const std::string &s, int64_t &out, int64_t lo, int64_t hi)
 {
-  if (has_bad_ws_or_nul(s))
+  if (has_bad_ws_or_nul(s) || s[0] == '+')
     return false;
   char *end = nullptr;
   errno = 0;
@@ -463,19 +463,23 @@ bool parse_gen_line(const std::string &line, bool multi_mode, GenRequest &out, s
   while (iss >> w)
     toks.push_back(std::move(w));
 
-  /* Pre-scan rid= so any subsequent parse failure still routes ERR <rid> in multi mode instead of hanging the client. */
+  /* Pre-scan rid= across all tokens (including a misplaced/final rid= when prompt is missing) so parse
+     failures still route ERR <rid> in multi mode instead of hanging the client. */
   bool saw_rid = false;
-  for (size_t i = 2; i + 1 < toks.size(); i++)
+  if (!toks.empty() && toks[0] == "GEN")
   {
-    if (toks[i].rfind("rid=", 0) == 0)
+    for (size_t i = 1; i < toks.size(); i++)
     {
-      int64_t r = 0;
-      if (parse_i64_strict(toks[i].substr(4), r, 1, std::numeric_limits<int64_t>::max()))
+      if (toks[i].rfind("rid=", 0) == 0)
       {
-        out.rid = r;
-        saw_rid = true;
+        int64_t r = 0;
+        if (parse_i64_strict(toks[i].substr(4), r, 1, std::numeric_limits<int64_t>::max()))
+        {
+          out.rid = r;
+          saw_rid = true;
+          break;
+        }
       }
-      break;
     }
   }
 
@@ -536,7 +540,9 @@ bool parse_gen_line(const std::string &line, bool multi_mode, GenRequest &out, s
         err = "invalid spec: " + v;
         return false;
       }
-      out.spec = b != 0;
+      /* Maya serve protocol: spec=0 or spec=1 disables drafting (verify window 1 = anchor only);
+         spec=2..17 enables drafting with verify window W (1 anchor + W-1 drafts). */
+      out.spec = b >= 2u;
       if (b >= 2u && out.spec_max == 0u)
         out.spec_max = b - 1u;
     }
@@ -762,7 +768,8 @@ bool parse_gen_line(const std::string &line, bool multi_mode, GenRequest &out, s
 std::string fmt_info_lines(const GlEngineStats &st, const char *version, const std::vector<int32_t> &eos)
 {
   std::ostringstream os;
-  os << "INFO engine=maya-glimmer engine_kind=glimmer version=" << (version && *version ? version : "0.1.0")
+  os << "INFO engine=" << (version && *version ? version : "0.1.0")
+     << " engine_kind=glimmer"
      << " backend=" << (st.backend[0] ? st.backend : "cuda")
      << " vocab=" << st.vocab
      << " max_context=" << st.max_context

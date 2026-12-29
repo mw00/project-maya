@@ -1770,8 +1770,11 @@ def choose_hip_gpus(a, usable: list, ik2: bool = False, ds4: bool = False) -> li
     return opts[pick]
 
 
+GLIMMER_HIP_ARCHS = ("gfx1100", "gfx1101", "gfx1102", "gfx1150", "gfx1151")
+
+
 def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False, ds4: bool = False,
-                 layout_eligible: bool = False) -> dict:
+                 layout_eligible: bool = False, glimmer: bool = False) -> dict:
     """a.gpus_before: the GPUs this model's config ran on - a setup again without --gpu / --gpus keeps them."""
     if not WIN and (not sys.platform.startswith("linux") or S.is_wsl()):
         fail("Maya's HIP backend runs on native Linux or Windows")
@@ -1786,9 +1789,12 @@ def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False, ds4: boo
     root, bindir = windows_rocm() if WIN else (None, None)
     hipinfo = hip_info(bindir) if WIN else None
     found = S.amd_gpus(hipinfo) if WIN else S.amd_gpus()
-    usable = [g for g in found if g["arch"] in HIP_ARCHS + HIP_ARCHS_UNVALIDATED + HIP_ARCHS_WAVE64]
+    allowed_archs = GLIMMER_HIP_ARCHS if glimmer else (HIP_ARCHS + HIP_ARCHS_UNVALIDATED + HIP_ARCHS_WAVE64)
+    usable = [g for g in found if g["arch"] in allowed_archs]
     for g in found:
-        say(f"    {gpu_label(g)} - " + ("can be used" if g in usable else "not supported by Maya's HIP build"))
+        say(f"    {gpu_label(g)} - " + ("can be used" if g in usable else
+            ("not supported by maya-glimmer HIP (needs RDNA3/3.5 gfx1100/1101/1102/1150/1151)" if glimmer
+             else "not supported by Maya's HIP build")))
     if not usable:
         drm = [] if (WIN or found) else S.amd_drm_cards()
         if drm:
@@ -1796,6 +1802,9 @@ def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False, ds4: boo
             fail(f"no AMD GPU found in KFD (/sys/class/kfd/kfd/topology/nodes), though /sys/class/drm lists {seen}",
                  "Maya's Linux AMD path needs the amdgpu kernel driver with KFD enabled (CONFIG_HSA_AMD; in a "
                  "container, expose /sys/class/kfd and /dev/kfd) - see docs/AMD_MAYA.md")
+        if glimmer:
+            fail(f"no supported AMD GPU found for {GLIMMER_SHOWN}",
+                 "maya-glimmer HIP requires RDNA3/3.5 wave32 WMMA (gfx1100, gfx1101, gfx1102, gfx1150, gfx1151)")
         fail("no supported AMD GPU found", "this port targets RX 7900 XT / XTX (gfx1100), RX 9070 / AI PRO R9700 "
              "(gfx1201), and Strix Halo / Gorgon Halo, Radeon 8050S / 8060S / 8065S (gfx1151); experimental, not "
              "validated yet: RX 9060 XT (gfx1200), RX 6700 XT (gfx1031), RX 6800 / 6900, Radeon PRO V620 / W6800 "
@@ -1807,6 +1816,8 @@ def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False, ds4: boo
     elif WIN and len(found) > 1 and any(g.get("source") == "registry" for g in found):
         warn("these GPU numbers are Windows' order (ROCm's hipInfo was not found): HIP's own can differ")
     kept = None if (a.gpus or a.gpu is not None) else gpus_before(getattr(a, "gpus_before", None), usable)
+    if glimmer and kept and len(kept) > 1:
+        kept = None
     compare_layout = (ds4 and layout_eligible and not WIN and getattr(a, "ds4_calibrate_layout", False)
                       and not a.gpus and a.gpu is None and 1 < len(usable) <= MAX_GPUS
                       and sum(hip_unified_memory(g) for g in usable) == 1)
@@ -1823,19 +1834,32 @@ def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False, ds4: boo
             want = [int(x) for x in str(a.gpus).split(",") if x.strip()]
         except ValueError:
             fail(f"--gpus takes GPU numbers as --check shows them, e.g. --gpus 0,1, not {a.gpus!r}")
-        if not 2 <= len(want) <= MAX_GPUS or len(set(want)) != len(want):
-            fail("Maya's HIP port runs on one GPU or splits the model across two or more: --gpu 0, or --gpus 0,1,2,3")
-        picked = [next((g for g in usable if g["index"] == i), None) for i in want]
-        for i, g in zip(want, picked):
-            if g is None:
-                fail(f"GPU {i} is not a supported AMD card")
-        # A mixed pair puts the discrete GPU first and the unified-memory APU last.
-        chosen = sorted(picked, key=lambda g: (hip_unified_memory(g), -g["vram_gb"]))
+        if glimmer:
+            if len(want) != 1:
+                fail(f"{GLIMMER_SHOWN} runs on one GPU (got --gpus {a.gpus})",
+                     "pass a single GPU with --gpu N (or --gpus N)")
+            one = next((g for g in usable if g["index"] == want[0]), None)
+            if one is None:
+                fail(f"GPU {want[0]} is not a supported AMD card for {GLIMMER_SHOWN}")
+            chosen = [one]
+        else:
+            if not 2 <= len(want) <= MAX_GPUS or len(set(want)) != len(want):
+                fail("Maya's HIP port runs on one GPU or splits the model across two or more: --gpu 0, or --gpus 0,1,2,3")
+            picked = [next((g for g in usable if g["index"] == i), None) for i in want]
+            for i, g in zip(want, picked):
+                if g is None:
+                    fail(f"GPU {i} is not a supported AMD card")
+            # A mixed pair puts the discrete GPU first and the unified-memory APU last.
+            chosen = sorted(picked, key=lambda g: (hip_unified_memory(g), -g["vram_gb"]))
     elif a.gpu is not None:
         one = next((g for g in usable if g["index"] == a.gpu), None)
         if one is None:
-            fail(f"GPU {a.gpu} is not a supported AMD card")
+            fail(f"GPU {a.gpu} is not a supported AMD card" + (f" for {GLIMMER_SHOWN}" if glimmer else ""))
         chosen = [one]
+    elif glimmer and len(usable) >= 2:
+        big = sorted(usable, key=lambda g: (-round(float(g.get("vram_gb") or 0)), g["index"]))
+        chosen = [big[0]]
+        ok(f"GPU: {gpu_label(chosen[0])} - {GLIMMER_SHOWN} runs on one GPU (--gpu N picks another)")
     elif len(usable) >= 2:
         chosen = choose_hip_gpus(a, usable, ik2=ik2, ds4=ds4)
     else:
@@ -1847,7 +1871,7 @@ def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False, ds4: boo
         if missing and not installed and (root is None or not getattr(a, "check", False)):   # (--check: says so below)
             install_rocm(a, chosen)
             return check_hip_pc(a, installed=True, text_only=text_only, ik2=ik2, ds4=ds4,
-                                layout_eligible=layout_eligible)
+                                layout_eligible=layout_eligible, glimmer=glimmer)
         if root is None:
             fail("AMD's ROCm SDK for Windows was not found after its install", f"run {ME} again")
         if missing:
@@ -2834,6 +2858,9 @@ def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "", before=None) -
         if not 1 <= len(want) <= MAX_GPUS or len(set(want)) != len(want):
             fail(f"Maya runs on one GPU or splits the model's layers across up to {MAX_GPUS}: --gpu 0, or "
                  "--gpus 0,1,2,3 (each number once)")
+        if family == "glimmer" and len(want) > 1:
+            fail(f"{GLIMMER_SHOWN} runs on one GPU (got --gpus {a.gpus})",
+                 "pass a single GPU with --gpu N (or --gpus N)")
         for i in want:
             if i not in byid or int(byid[i]["arch"]) < min_cc:
                 fail(f"GPU {i} cannot be used" + ("" if i in byid else " (not found)"),
@@ -3036,7 +3063,8 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         if ik2:
             return check_hip_pc(a, text_only=False, ik2=True)
         return check_hip_pc(a, text_only=not (mm3 or hy4 or family in ("ling", "qwen4moe", "nemochonk")),
-                            **({"ds4": True, "layout_eligible": gguf} if family == "deepseek" else {}))
+                            **({"ds4": True, "layout_eligible": gguf} if family == "deepseek" else {}),
+                            **({"glimmer": True} if family == "glimmer" else {}))
     if a.backend == "metal":
         if family != "glm":
             fail(f"Maya's setup runs GLM-5.3-Flash only on a Mac (not {ds4 and DS4 or mm3 and MM3 or hy4 and HY4 or family == 'qwen4moe' and QWEN4_SHOWN or family == 'nemochonk' and NEMOCHONK_SHOWN or family == 'glimmer' and GLIMMER_SHOWN or QWEN_SHOWN})",
@@ -17165,7 +17193,8 @@ def write_config_glimmer(a, pc: dict, meta: dict | None, gguf: Path, draft: Path
     kept_flags = [s for s in GLIMMER_KEPT_SWITCHES if s in old_args and s not in args]
     w4a8_draft = (draft is not None and drafting != "off"
                   and "--int4" not in kept_flags and "--int4" not in args
-                  and "--no-w4a8" not in kept_flags and "--no-w4a8" not in args)
+                  and "--no-w4a8" not in kept_flags and "--no-w4a8" not in args
+                  and "--draft-max" not in args and "--draft-cum" not in args)
     switches = [s for s in kept_flags if w4a8_draft or s != "--draft-widths"]
     args += switches
     kept += switches
@@ -17244,9 +17273,15 @@ def set_up_glimmer(a, prev: dict) -> Path | None:
     except ValueError as exc:
         fail(f"Invalid {GLIMMER_SHOWN} cache: {exc}")
     draft_given = getattr(a, "drafting", None)
-    prev_drafting = flag_value(prev_args, "--drafting") or inst.get("drafting")
+    prev_draft_flag = flag_value(prev_args, "--drafting")
+    if prev_draft_flag is not None:
+        prev_drafting = prev_draft_flag
+    elif prev_args and flag_value(prev_args, "--draft"):
+        prev_drafting = "dflash2"
+    else:
+        prev_drafting = inst.get("drafting")
     draft_choice = draft_given if draft_given is not None else (prev_drafting if prev else None)
-    drafting = "off" if (draft is None or str(draft_choice or "").lower() in ("off", "none")) else "dflash2"
+    drafting = "off" if (draft is None or str(draft_choice or "").lower() in ("off", "none", "0", "false")) else "dflash2"
     slots = getattr(a, "parallel", None) or parallel_of(prev) or 1
     kv_gib = GLS.kv_bytes(ctx, kv, slots) / (1 << 30)
     ok(f"model: {gguf.name} ({context_label(ctx)}, {kv.upper()} cache ~{kv_gib:.2f} GiB, "

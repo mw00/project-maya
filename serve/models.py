@@ -802,8 +802,10 @@ def _choices(cfg: dict) -> dict:
 def settings_of(cfg: dict) -> dict:
     args = cfg.get("args") or []
     env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()}
-    # (maya-ling's and maya-qwen4moe's configs may name the context --ctx; every other model reads --max-context only)
-    ctx_flag = flag(args, "--max-context") or (flag(args, "--ctx") if family(cfg) in ("ling", "qwen4moe", "nemochonk", "glimmer") else None)
+    # (maya-ling's, maya-qwen4moe's, maya-nemochonk's and maya-glimmer's configs may name context --ctx; glimmer also accepts -c)
+    ctx_flag = (flag(args, "--max-context")
+                or (flag(args, "--ctx") if family(cfg) in ("ling", "qwen4moe", "nemochonk", "glimmer") else None)
+                or (flag(args, "-c") if family(cfg) == "glimmer" else None))
     out = {"context": _int(ctx_flag, 32768), "gpus": gpus_of(cfg), "env": env,
            # (refusal ablation: the default for requests that leave `ablate` out - ablate_default)
            "ablate": ablate_default(cfg)}
@@ -859,9 +861,12 @@ def settings_of(cfg: dict) -> dict:
         kv = "f16" if ("--kv-f16" in args or kv_raw in ("f16", "fp16")) else \
             "q8" if ("--kv-q8" in args or kv_raw in ("q8", "q8_0")) else "q4"
         dr_off = flag(args, "--drafting") in ("off", "none", "0", "false")
+        rv_raw = flag(args, "--reserve-gb")
+        rv_num = _float(rv_raw) if (rv_raw is not None and str(rv_raw).strip() != "") else None
+        rv_out = rv_num if rv_num is not None else (str(rv_raw).strip() if rv_raw and str(rv_raw).strip() else None)
         out.update(images=False, parallel=_int(flag(args, "--parallel"), 1), kv=kv,
                    draft="dflash2" if (flag(args, "--draft") and not dr_off) else "none",
-                   reserve_gb=_reserve_gb_out(flag(args, "--reserve-gb")),
+                   reserve_gb=rv_out,
                    prefill_chunk=_int(flag(args, "--prefill-chunk")))
         return out
     if family(cfg) == "ik2":                           # (maya-ik2's own defaults where the config names none)
@@ -1075,6 +1080,8 @@ def apply(cfg: dict, settings: dict) -> dict:
     if not isinstance(gpus, list) or not all(isinstance(g, int) and not isinstance(g, bool) and 0 <= g < 64
                                              for g in gpus) or (not gpus and (fam not in ("qwen4moe", "nemochonk") or gpus_of(cfg))):
         raise ValueError("GPUs: pick at least one")
+    if fam == "glimmer" and len(set(gpus)) > 1:
+        raise ValueError("GPUs: Muse Glimmer runs on one GPU (pick a single GPU)")
     if gpus != gpus_of(cfg):
         out["gpu"] = sorted(set(gpus))
 
@@ -1203,6 +1210,10 @@ def apply(cfg: dict, settings: dict) -> dict:
     elif fam == "glimmer":
         args = drop_flag(args, "--ctx")
         args = drop_flag(args, "-c")
+        if gpus != gpus_of(cfg):
+            # Maya isolates the chosen GPU via CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES (device 0 inside the engine).
+            for gf in ("--gpus", "--gpu", "--device"):
+                args = drop_flag(args, gf)
         kv = str(s.get("kv") or "q4").lower()
         if kv not in GLIMMER_KV:
             raise ValueError("KV cache: q4, q8 or f16")
@@ -1210,18 +1221,21 @@ def apply(cfg: dict, settings: dict) -> dict:
         args = set_flag(args, "--kv", kv)
         par = _num(s, "parallel", 1, 64, "Answers at once", none_ok=False)
         args = set_flag(args, "--parallel", par)
+        has_df = bool(flag(args, "--draft"))
         if s.get("draft") not in can["draft"]:
             raise ValueError("Drafting: this config has no DFlash-2 drafter (--draft)"
                              if s.get("draft") == "dflash2" else "Drafting: DFlash2 or none")
         if s.get("draft") == "none":
-            args = set_flag(args, "--drafting", "off")
+            args = set_flag(args, "--drafting", "off") if has_df else drop_flag(args, "--drafting")
             args = [a for a in args if a != "--draft-widths"]
         else:
             args = drop_flag(args, "--drafting")
+        if isinstance(out.get("installer"), dict):
+            out["installer"]["drafting"] = "dflash2" if s.get("draft") == "dflash2" else "off"
         v = _num(s, "prefill_chunk", 16, 32768, "Prompt chunk")
         args = set_flag(args, "--prefill-chunk", v) if v is not None else drop_flag(args, "--prefill-chunk")
-        rv = _reserve_gb_each(s, "reserve_gb", 1, "VRAM kept free")
-        args = set_flag(args, "--reserve-gb", ",".join(f"{x:g}" for x in rv)) if rv is not None else drop_flag(args, "--reserve-gb")
+        rv = _dec(s, "reserve_gb", 0.0, 128.0, "Host RAM kept free")
+        args = set_flag(args, "--reserve-gb", f"{rv:g}") if rv is not None else drop_flag(args, "--reserve-gb")
     elif fam == "qwen":
         if s.get("draft") not in can["draft"]:
             raise ValueError("Drafting: this pack has no MTP drafter (the setup builds it)" if s.get("draft") == "mtp"

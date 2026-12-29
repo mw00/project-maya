@@ -814,7 +814,7 @@ function glimmerFields(m, d, s, ch) {
   return [
     {label: "Model", rows: [
       contextRow(m, d, ch, {vram: slots * kv.bytes}, ["kv", "parallel"]),
-      html`<${Row} label="Drafting" flag=${d.draft === "none" ? "--drafting off" : "--draft"} changed=${ch("draft")}
+      html`<${Row} label="Drafting" flag=${d.draft === "none" ? (hasDraft ? "--drafting off" : null) : "--draft"} changed=${ch("draft")}
         hint=${hasDraft ? "DFlash-2 drafts up to 16 tokens in one pass for the model to check: the same answers, faster."
           : "This config has no DFlash-2 drafter (--draft)."}>
         <${Seg} label="Drafting" value=${d.draft} options=${[...(hasDraft ? [{id: "dflash2", label: "DFlash2"}] : []), {id: "none", label: "Off"}]}
@@ -823,10 +823,10 @@ function glimmerFields(m, d, s, ch) {
         hint="Up to 64 conversations decoded together in one engine; each keeps its own SWA-2048 ring and shares the paged global KV pool.">
         <${Stepper} label="Answers at once" value=${slots} min=${1} max=${64} on=${(v) => setDraft({parallel: v})}/><//>`]},
     {label: "GPUs and memory", rows: [gpu,
-      html`<${Row} label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
-        hint="For the driver, the desktop and other programs. Empty: the engine's own."
+      html`<${Row} label="Host RAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
+        hint="Host RAM kept free (also caps unified memory on APUs) for the OS and other programs. Empty: the engine's own."
         warn=${decimal(d.reserve_gb) ? null : "A number of GB, or empty for the default."}>
-        <${Dec} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
+        <${Dec} label="Host RAM kept free" value=${d.reserve_gb} ph="default" unit="GB" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
       html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
         hint="The global attention cache's format: Q4 is the default (4 KB/tok), Q8 (7.5 KB/tok) and F16 (14 KB/tok) are higher precision.">
         <${Seg} label="KV cache" value=${kv.id} options=${GLIMMER_KV.map((f) => ({id: f.id, label: f.label}))}

@@ -192,7 +192,7 @@ uint64_t ledger_vram_left(const GlLedger *l)
 }
 uint64_t ledger_ram_left(const GlLedger *l)
 {
-  return !l ? UINT64_MAX : (l->discrete ? pool_left(l->ram_room, l->ram_taken) : pool_left(l->room, l->taken));
+  return !l ? UINT64_MAX : (l->discrete ? pool_left(l->ram_room, l->ram_taken) : ledger_vram_left(l));
 }
 uint64_t ledger_left(const GlLedger *l) { return ledger_vram_left(l); }
 uint64_t ledger_vram_taken(const GlLedger *l) { return l ? l->taken : 0; }

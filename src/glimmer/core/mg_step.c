@@ -349,7 +349,7 @@ static bool step_impl(MgForward *f, MgSeq *const *seqs, const uint32_t *lens, ui
         if (!graphed)
         {
           f->graphs_off = true;
-          (void)gl_rt_last_error_ok();
+          gl_rt_clear_error();
           ok = true;
         }
       }

@@ -125,10 +125,44 @@ static void test_gen_parser()
             r.think.dig_ids.size() == 200,
         "gen wire alias values");
 
+  /* spec=0 and spec=1 both disable drafting (Maya verify window 1 = anchor only); spec>=2 enables drafting */
+  check(parse_gen_line("GEN 16 spec=0 1,2", false, r, err) && !r.spec && r.spec_max == 0, "gen spec=0 off");
+  check(parse_gen_line("GEN 16 spec=1 1,2", false, r, err) && !r.spec && r.spec_max == 0, "gen spec=1 off");
+  check(parse_gen_line("GEN 16 spec=2 1,2", false, r, err) && r.spec && r.spec_max == 1, "gen spec=2 max=1");
+
+  /* starts= supports up to GL_MAX_START_SEQS (256) sequences of length GL_MAX_START_LEN (32) */
+  std::string seq32;
+  for (int j = 0; j < 32; j++)
+  {
+    if (j)
+      seq32.push_back(',');
+    seq32 += std::to_string(10 + j);
+  }
+  std::string starts256;
+  for (int i = 0; i < 256; i++)
+  {
+    if (i)
+      starts256.push_back(';');
+    starts256 += seq32;
+  }
+  check(parse_gen_line("GEN 16 starts=" + starts256 + " 1,2", false, r, err) && r.starts.size() == 256 &&
+            r.starts[0].size() == 32,
+        "gen starts 256x32 accepted");
+  check(!parse_gen_line("GEN 16 starts=" + starts256 + ";1,2 1,2", false, r, err), "gen starts 257 refused");
+  check(!parse_gen_line("GEN 16 starts=" + seq32 + ",99 1,2", false, r, err), "gen starts len 33 refused");
+
   /* rid= pre-scan ensures multi-mode parse errors still route ERR <rid> */
   check(!parse_gen_line("GEN 0 rid=17 1,2,3", true, r, err) && r.rid == 17, "gen rid preserved on max_new=0");
   check(!parse_gen_line("GEN 10 temperature=nan rid=19 1,2", true, r, err) && r.rid == 19,
         "gen rid preserved on bad option");
+  check(!parse_gen_line("GEN 10 rid=21", true, r, err) && r.rid == 21, "gen rid preserved on missing prompt");
+  check(!parse_gen_line("GEN rid=23 1,2,3", true, r, err) && r.rid == 23, "gen rid preserved on missing max_new");
+  check(!parse_gen_line("GEN 10 rid=bad rid=29 1,2,3", true, r, err) && r.rid == 29,
+        "gen rid preserved past earlier bad rid=");
+
+  /* Leading '+' must be rejected on signed integer fields too */
+  check(!parse_gen_line("GEN 10 rid=+5 1,2,3", true, r, err), "gen rid=+5 refused");
+  check(!parse_gen_line("GEN 10 slot=+1 1,2,3", false, r, err), "gen slot=+1 refused");
 
   /* Adversarial / malformed GEN lines must fail closed */
   check(!parse_gen_line("GEN 0 1,2,3", false, r, err), "gen max_new=0 refused");
@@ -158,7 +192,7 @@ static void test_formatters()
   st.weights_bytes = 15ull << 30;
 
   const std::string info = fmt_info_lines(st, "0.1.0", {200001, 200008});
-  check(info.find("INFO ") != std::string::npos && info.find("engine_kind=glimmer") != std::string::npos &&
+  check(info.find("INFO engine=0.1.0 engine_kind=glimmer") == 0 &&
             info.find("eos=200001,200008") != std::string::npos && info.find("spec=dflash2") != std::string::npos &&
             info.find("starts=1") != std::string::npos,
         "fmt_info_lines");

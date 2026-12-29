@@ -120,7 +120,10 @@ GlEngine *gl_engine_create(const GlEngineConfig *cfg, char err[GL_ERR_CAP])
   if (!(e->ledger = ledger_create(ram_kept, err)))
     return gl_engine_destroy(e), NULL;
   if (cfg->budget_gb > 0.0)
-    ledger_cap(e->ledger, (uint64_t)(cfg->budget_gb * (double)(1ull << 30)));
+  {
+    const uint64_t cap = (uint64_t)(cfg->budget_gb * (double)(1ull << 30));
+    ledger_cap(e->ledger, cap ? cap : 1ull);
+  }
 
   if (!(e->g = gguf_create(cfg->model_path, err)))
     return gl_engine_destroy(e), NULL;

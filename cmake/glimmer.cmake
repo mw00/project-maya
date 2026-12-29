@@ -5,6 +5,16 @@
 option(MAYA_GLIMMER "Build maya-glimmer (the Muse Glimmer engine)" ON)
 
 if(MAYA_GLIMMER)
+  if(MAYA_ENABLE_CUDA AND MAYA_ENABLE_HIP)
+    message(FATAL_ERROR "maya-glimmer: MAYA_ENABLE_CUDA and MAYA_ENABLE_HIP cannot both be enabled")
+  endif()
+  if(DEFINED MAYA_BUILD_TESTS)
+    set(_gl_build_tests ${MAYA_BUILD_TESTS})
+  elseif(MAYA_GLIMMER_ONLY)
+    set(_gl_build_tests ON)
+  else()
+    set(_gl_build_tests OFF)
+  endif()
   get_filename_component(_gl_root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
   set(_gl_src "${_gl_root}/src/glimmer")
 
@@ -49,7 +59,7 @@ if(MAYA_GLIMMER)
   target_link_libraries(glimmer_proto PUBLIC Threads::Threads)
 
   # Host protocol unit test
-  if((MAYA_BUILD_TESTS OR MAYA_GLIMMER_ONLY) AND EXISTS "${_gl_root}/tests/glimmer/test_glimmer_protocol.cpp")
+  if(_gl_build_tests AND EXISTS "${_gl_root}/tests/glimmer/test_glimmer_protocol.cpp")
     add_executable(test_glimmer_protocol "${_gl_root}/tests/glimmer/test_glimmer_protocol.cpp")
     set_target_properties(test_glimmer_protocol PROPERTIES
       CXX_STANDARD 20
@@ -75,12 +85,16 @@ if(MAYA_GLIMMER)
   list(REMOVE_ITEM _gl_gpu_sources "${_gl_sm120a_src}")
 
   set(_gl_have_gpu OFF)
+  set(_gl_backend "")
   set(_gl_gpu_libs "")
 
   if(MAYA_ENABLE_CUDA AND _gl_gpu_sources)
+    set(GLIMMER_CUDA_ARCHITECTURES "" CACHE STRING "CUDA architectures for maya-glimmer (sm_80+, default native)")
     set(_gl_parent_cuda_arch "${CMAKE_CUDA_ARCHITECTURES}")
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
-      if(NOT "$ENV{CUDAARCHS}" STREQUAL "")
+      if(GLIMMER_CUDA_ARCHITECTURES)
+        set(CMAKE_CUDA_ARCHITECTURES "${GLIMMER_CUDA_ARCHITECTURES}")
+      elseif(NOT "$ENV{CUDAARCHS}" STREQUAL "")
         set(CMAKE_CUDA_ARCHITECTURES "$ENV{CUDAARCHS}")
       else()
         set(CMAKE_CUDA_ARCHITECTURES native)
@@ -94,7 +108,6 @@ if(MAYA_GLIMMER)
       list(APPEND _gl_cuda_all 100 120)
     endif()
 
-    set(GLIMMER_CUDA_ARCHITECTURES "" CACHE STRING "CUDA architectures for maya-glimmer (sm_80+, default native)")
     if(GLIMMER_CUDA_ARCHITECTURES)
       set(_gl_cuda_archs "${GLIMMER_CUDA_ARCHITECTURES}")
     elseif(_gl_parent_cuda_arch)
@@ -193,20 +206,23 @@ if(MAYA_GLIMMER)
     endif()
 
     list(PREPEND _gl_gpu_libs glimmer_gpu)
+    set(_gl_backend "CUDA")
     set(_gl_have_gpu ON)
     endif()
 
   elseif(MAYA_ENABLE_HIP AND _gl_gpu_sources)
-    if(NOT TARGET maya_hip_runtime)
-      if(NOT DEFINED CMAKE_HIP_ARCHITECTURES OR CMAKE_HIP_ARCHITECTURES STREQUAL "")
+    if(NOT DEFINED CMAKE_HIP_ARCHITECTURES OR CMAKE_HIP_ARCHITECTURES STREQUAL "")
+      if(DEFINED MAYA_HIP_ARCH_LIST AND MAYA_HIP_ARCH_LIST)
+        set(_gl_hip_raw "${MAYA_HIP_ARCH_LIST}")
+      else()
         set(CMAKE_HIP_ARCHITECTURES "gfx1100;gfx1151" CACHE STRING "HIP architectures for maya-glimmer")
+        set(_gl_hip_raw "${CMAKE_HIP_ARCHITECTURES}")
       endif()
+    else()
+      # Filter CMAKE_HIP_ARCHITECTURES directly so target-feature suffixes (e.g. :xnack-) are preserved.
+      set(_gl_hip_raw "${CMAKE_HIP_ARCHITECTURES}")
     endif()
     # Filter to RDNA3/3.5 wave32 WMMA architectures (port.h uses gfx11xx WMMA/sudot4/permlanex16 intrinsics).
-    set(_gl_hip_raw "${CMAKE_HIP_ARCHITECTURES}")
-    if(DEFINED MAYA_HIP_ARCH_LIST AND MAYA_HIP_ARCH_LIST)
-      set(_gl_hip_raw "${MAYA_HIP_ARCH_LIST}")
-    endif()
     string(REPLACE " " ";" _gl_hip_raw "${_gl_hip_raw}")
     set(_gl_hip_filtered "")
     foreach(_a IN LISTS _gl_hip_raw)
@@ -223,14 +239,14 @@ if(MAYA_GLIMMER)
       if(MAYA_GLIMMER_ONLY)
         message(FATAL_ERROR
           "maya-glimmer HIP requires RDNA3/3.5 wave32 WMMA (gfx1100/gfx1101/gfx1102/gfx1150/gfx1151; "
-          "got '${CMAKE_HIP_ARCHITECTURES}')")
+          "got '${_gl_hip_raw}')")
       endif()
       message(STATUS
         "maya-glimmer: skipping HIP target (requires RDNA3/3.5 gfx1100/gfx1101/gfx1102/gfx1150/gfx1151; "
-        "got '${CMAKE_HIP_ARCHITECTURES}')")
+        "got '${_gl_hip_raw}')")
     else()
       set_source_files_properties(${_gl_gpu_sources} PROPERTIES LANGUAGE HIP)
-      if(NOT TARGET maya_hip_runtime)
+      if(NOT TARGET hip::host)
         enable_language(HIP)
         string(STRIP "${CMAKE_HIP_FLAGS_RELEASE}" _gl_hip_rel)
         if(_gl_hip_rel STREQUAL "")
@@ -239,6 +255,9 @@ if(MAYA_GLIMMER)
         find_package(hip CONFIG REQUIRED)
       endif()
 
+      # Configure Glimmer HIP directly rather than linking maya_hip_runtime so mixed-arch parent builds
+      # (e.g. wave64 + RDNA3) cannot inject MAYA_HIP_WAVE64=1 or -ffp-contract=on into Glimmer kernels.
+      set(_gl_hip_compat "${_gl_root}/include/maya/hip_compat")
       add_library(glimmer_gpu STATIC ${_gl_gpu_sources})
       set_target_properties(glimmer_gpu PROPERTIES
         POSITION_INDEPENDENT_CODE ON
@@ -247,22 +266,19 @@ if(MAYA_GLIMMER)
         HIP_EXTENSIONS OFF
         HIP_ARCHITECTURES "${_gl_hip_filtered}")
       target_include_directories(glimmer_gpu PUBLIC "${_gl_src}" "${_gl_src}/gpu" "${_gl_src}/core")
+      target_include_directories(glimmer_gpu BEFORE PRIVATE "${_gl_hip_compat}" "${_gl_root}/include")
       target_compile_definitions(glimmer_gpu PUBLIC GLIMMER_WITH_HIP=1)
-      if(TARGET maya_hip_runtime)
-        # Keep maya_hip_runtime PRIVATE so its forced -include cuda_runtime.h does not leak into pure C++ targets.
-        target_link_libraries(glimmer_gpu PRIVATE maya_hip_runtime)
-        target_link_libraries(glimmer_gpu INTERFACE hip::host)
-      else()
-        set(_gl_hip_compat "${_gl_root}/include/maya/hip_compat")
-        target_include_directories(glimmer_gpu BEFORE PRIVATE "${_gl_hip_compat}" "${_gl_root}/include")
-        target_compile_definitions(glimmer_gpu PRIVATE MAYA_USE_HIP=1 MAYA_HAS_WMMA=1)
-        target_compile_options(glimmer_gpu PRIVATE
-          "$<$<COMPILE_LANGUAGE:HIP>:-include>"
-          "$<$<COMPILE_LANGUAGE:HIP>:${_gl_hip_compat}/cuda_runtime.h>")
-        target_link_libraries(glimmer_gpu PUBLIC hip::host)
-      endif()
-      target_compile_options(glimmer_gpu PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-ffp-contract=off -Wall -Wextra -Wno-unused-function>)
+      target_compile_definitions(glimmer_gpu PRIVATE MAYA_USE_HIP=1 MAYA_HAS_WMMA=1)
+      target_compile_options(glimmer_gpu PRIVATE
+        "$<$<COMPILE_LANGUAGE:HIP>:-include>"
+        "$<$<COMPILE_LANGUAGE:HIP>:${_gl_hip_compat}/cuda_runtime.h>"
+        $<$<COMPILE_LANGUAGE:HIP>:-ffp-contract=off>
+        $<$<COMPILE_LANGUAGE:HIP>:-Wall>
+        $<$<COMPILE_LANGUAGE:HIP>:-Wextra>
+        $<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-function>)
+      target_link_libraries(glimmer_gpu PUBLIC hip::host)
       list(APPEND _gl_gpu_libs glimmer_gpu)
+      set(_gl_backend "HIP")
       set(_gl_have_gpu ON)
     endif()
   endif()
@@ -275,7 +291,7 @@ if(MAYA_GLIMMER)
       C_STANDARD_REQUIRED ON
       C_EXTENSIONS OFF)
     target_include_directories(glimmer_c PUBLIC "${_gl_src}" "${_gl_src}/core")
-    if(MAYA_ENABLE_HIP)
+    if(_gl_backend STREQUAL "HIP")
       target_compile_definitions(glimmer_c PRIVATE GLIMMER_WITH_HIP=1 MAYA_USE_HIP=1)
     else()
       target_compile_definitions(glimmer_c PRIVATE GLIMMER_WITH_CUDA=1)
@@ -310,9 +326,9 @@ if(MAYA_GLIMMER)
       endif()
     endif()
 
-    if((MAYA_BUILD_TESTS OR MAYA_GLIMMER_ONLY) AND EXISTS "${_gl_root}/tests/glimmer/test_glimmer_gpu.cu")
+    if(_gl_build_tests AND EXISTS "${_gl_root}/tests/glimmer/test_glimmer_gpu.cu")
       set(_gl_gpu_test_src "${_gl_root}/tests/glimmer/test_glimmer_gpu.cu")
-      if(MAYA_ENABLE_HIP)
+      if(_gl_backend STREQUAL "HIP")
         set_source_files_properties("${_gl_gpu_test_src}" PROPERTIES LANGUAGE HIP)
       endif()
       add_executable(test_glimmer_gpu "${_gl_gpu_test_src}")
@@ -320,24 +336,20 @@ if(MAYA_GLIMMER)
         CXX_STANDARD 20
         CUDA_STANDARD 20
         HIP_STANDARD 20)
-      if(MAYA_ENABLE_CUDA)
+      if(_gl_backend STREQUAL "CUDA")
         set_target_properties(test_glimmer_gpu PROPERTIES CUDA_ARCHITECTURES "${_gl_cuda_filtered}")
         target_compile_options(test_glimmer_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)
         if(MSVC)
           target_compile_options(test_glimmer_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
         endif()
-      elseif(MAYA_ENABLE_HIP)
+      elseif(_gl_backend STREQUAL "HIP")
         set_target_properties(test_glimmer_gpu PROPERTIES HIP_ARCHITECTURES "${_gl_hip_filtered}")
-        if(TARGET maya_hip_runtime)
-          target_link_libraries(test_glimmer_gpu PRIVATE maya_hip_runtime)
-        else()
-          target_include_directories(test_glimmer_gpu BEFORE PRIVATE "${_gl_hip_compat}" "${_gl_root}/include")
-          target_compile_definitions(test_glimmer_gpu PRIVATE MAYA_USE_HIP=1 MAYA_HAS_WMMA=1)
-          target_compile_options(test_glimmer_gpu PRIVATE
-            "$<$<COMPILE_LANGUAGE:HIP>:-include>"
-            "$<$<COMPILE_LANGUAGE:HIP>:${_gl_hip_compat}/cuda_runtime.h>")
-        endif()
-        target_compile_options(test_glimmer_gpu PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-ffp-contract=off>)
+        target_include_directories(test_glimmer_gpu BEFORE PRIVATE "${_gl_hip_compat}" "${_gl_root}/include")
+        target_compile_definitions(test_glimmer_gpu PRIVATE MAYA_USE_HIP=1 MAYA_HAS_WMMA=1)
+        target_compile_options(test_glimmer_gpu PRIVATE
+          "$<$<COMPILE_LANGUAGE:HIP>:-include>"
+          "$<$<COMPILE_LANGUAGE:HIP>:${_gl_hip_compat}/cuda_runtime.h>"
+          $<$<COMPILE_LANGUAGE:HIP>:-ffp-contract=off>)
       endif()
       target_link_libraries(test_glimmer_gpu PRIVATE ${_gl_gpu_libs} glimmer_c ${_gl_gpu_libs} Threads::Threads)
       enable_testing()

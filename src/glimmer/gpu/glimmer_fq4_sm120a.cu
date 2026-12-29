@@ -701,6 +701,7 @@ static bool fq4_prepare_tma_bulk(const Fq4Act* act, uint32_t nb, uint32_t n_tok,
         if (cudaFuncSetAttribute(fq4_gate_up_swiglu_tma_ws_cuda<16>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  (int) sizeof(Fq4TmaGuShmem)) != cudaSuccess) {
           (void) cudaGetLastError();
+          g_cc[dev] = -1;
           return false;
         }
         g_smem_gu[dev] = true;
@@ -710,6 +711,7 @@ static bool fq4_prepare_tma_bulk(const Fq4Act* act, uint32_t nb, uint32_t n_tok,
         if (cudaFuncSetAttribute(fq4_wmma_tma_ws_cuda<16>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  (int) sizeof(Fq4TmaMatShmem)) != cudaSuccess) {
           (void) cudaGetLastError();
+          g_cc[dev] = -1;
           return false;
         }
         g_smem_mat[dev] = true;

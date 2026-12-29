@@ -45,6 +45,7 @@ bool gl_rt_device_info(int device_id, GlDeviceInfo *out);
 bool gl_rt_mem_info(uint64_t *free_b, uint64_t *total_b);
 bool gl_rt_alive(void);
 bool gl_rt_last_error_ok(void);
+void gl_rt_clear_error(void);
 const char *gl_rt_last_err(void);
 
 bool gl_rt_malloc(void **p, size_t bytes);

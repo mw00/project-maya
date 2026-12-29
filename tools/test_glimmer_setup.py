@@ -163,12 +163,14 @@ class GlimmerSetupUnitTests(unittest.TestCase):
             self.assertEqual(got, GLS.build_args(gguf, 32768, draft=draft, parallel=2) +
                              ["--reserve-gb", "2", "--int4", "--no-graphs", "--no-slots"])
 
-            # --draft-widths needs W4A8 + an active drafter: drop it when drafting is off or --int4/--no-w4a8 is kept
+            # --draft-widths needs W4A8 + an active drafter and cannot combine with --draft-max/--draft-cum
             for old_flags, drafting, keeps in (
                 (["--serve", "--draft-widths"], "dflash2", True),
                 (["--serve", "--draft-widths"], "off", False),
                 (["--serve", "--int4", "--draft-widths"], "dflash2", False),
                 (["--serve", "--no-w4a8", "--draft-widths"], "dflash2", False),
+                (["--serve", "--draft-widths", "--draft-max", "8"], "dflash2", False),
+                (["--serve", "--draft-widths", "--draft-cum", "0.3"], "dflash2", False),
             ):
                 (root / "maya-glimmer.json").write_text(json.dumps({"args": old_flags}), encoding="utf-8")
                 with mock.patch.object(maya, "ROOT", root), \
@@ -178,7 +180,7 @@ class GlimmerSetupUnitTests(unittest.TestCase):
                 self.assertEqual("--draft-widths" in maya.read_json(root / "maya-glimmer.json")["args"],
                                  keeps, (old_flags, drafting))
 
-    def test_choose_gpus_glimmer_picks_single_largest_gpu(self):
+    def test_choose_gpus_glimmer_picks_single_largest_and_rejects_multi_gpu(self):
         found = [
             {"index": 0, "name": "RTX 4090", "arch": "89", "vram_gb": 24.0},
             {"index": 1, "name": "RTX 5090", "arch": "120", "vram_gb": 32.0},
@@ -187,6 +189,98 @@ class GlimmerSetupUnitTests(unittest.TestCase):
         picked = maya.choose_gpus(a, found, min_cc=80, family="glimmer")
         self.assertEqual(len(picked), 1)
         self.assertEqual(picked[0]["index"], 1)
+
+        # Explicit --gpus 0,1 must be rejected for single-GPU Glimmer.
+        a_multi = argparse.Namespace(gpu=None, gpus="0,1", gpus_before=None, yes=True, check=False)
+        with self.assertRaises(SystemExit):
+            maya.choose_gpus(a_multi, found, min_cc=80, family="glimmer")
+
+        # Single --gpus 0 is accepted.
+        a_one = argparse.Namespace(gpu=None, gpus="0", gpus_before=None, yes=True, check=False)
+        picked_one = maya.choose_gpus(a_one, found, min_cc=80, family="glimmer")
+        self.assertEqual([g["index"] for g in picked_one], [0])
+
+    def test_check_hip_pc_glimmer_filters_rdna3_and_enforces_single_gpu(self):
+        amd_found = [
+            {"index": 0, "name": "RX 9070 XT", "arch": "gfx1201", "vram_gb": 16.0},
+            {"index": 1, "name": "RX 7900 XTX", "arch": "gfx1100", "vram_gb": 24.0},
+            {"index": 2, "name": "Radeon 8060S", "arch": "gfx1151", "vram_gb": 96.0},
+        ]
+        # Intercept right after GPU selection (before probing /opt/rocm on this NVIDIA host)
+        # by mocking Path.exists / hip_clang / rocm checks, or verifying via fail/choose_hip_gpus.
+        with mock.patch.object(maya, "WIN", False), \
+             mock.patch.object(maya.sys, "platform", "linux"), \
+             mock.patch.object(maya.S, "is_wsl", return_value=False), \
+             mock.patch.object(maya.S, "amd_gpus", return_value=amd_found), \
+             mock.patch.object(maya, "choose_hip_gpus", side_effect=AssertionError("must not ask for multi-GPU")):
+            # --gpus 1,2 must fail for glimmer.
+            a_multi = argparse.Namespace(gpu=None, gpus="1,2", gpus_before=None, yes=True, check=False)
+            with self.assertRaises(SystemExit):
+                maya.check_hip_pc(a_multi, glimmer=True)
+
+            # --gpu 0 (gfx1201, unsupported by Glimmer HIP) must fail.
+            a_bad = argparse.Namespace(gpu=0, gpus=None, gpus_before=None, yes=True, check=False)
+            with self.assertRaises(SystemExit):
+                maya.check_hip_pc(a_bad, glimmer=True)
+
+            # Auto-pick on multi-GPU RDNA3/3.5 must select the single largest RDNA3/3.5 GPU (index 2, 96 GB)
+            # without calling choose_hip_gpus; stop right at ROCm check by mocking hip_clang to raise a sentinel.
+            a_auto = argparse.Namespace(gpu=None, gpus=None, gpus_before=None, yes=True, check=False)
+            captured = []
+            orig_ok = maya.ok
+            with mock.patch.object(maya, "ok", side_effect=lambda msg: (captured.append(msg), orig_ok(msg))), \
+                 mock.patch.object(maya, "hip_clang", side_effect=RuntimeError("STOP_AT_ROCM")):
+                with self.assertRaisesRegex(RuntimeError, "STOP_AT_ROCM"):
+                    maya.check_hip_pc(a_auto, glimmer=True)
+            self.assertTrue(any("Radeon 8060S" in m and "runs on one GPU" in m for m in captured), captured)
+
+    def test_set_up_glimmer_re_setup_recovers_drafting_from_args(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gguf = root / "Muse-Glimmer-1.5.gguf"
+            draft = root / "dflash-Muse-Glimmer-1.5.gguf"
+            _write_min_gguf(gguf, "muse-glimmer", 6656)
+            _write_min_gguf(draft, "dflash", 6656)
+            # Previous config has --draft without --drafting, but stale installer.drafting="off"
+            prev = {
+                "gpu": [0],
+                "args": ["--serve", "--model", str(gguf), "--draft", str(draft), "--max-context", "32768"],
+                "installer": {"family": "glimmer", "drafting": "off", "model_dir": str(root)},
+            }
+            a = argparse.Namespace(
+                models_dir=str(root), model_dir=str(root), gguf_dir=None, context=32768, kv="q4",
+                drafting=None, parallel=1, rebuild=False, yes=True, port=8080, vram_reserve_mib=None,
+                env=None, host=None, api_key=None,
+            )
+            seen = {}
+
+            def fake_write(a_, pc_, meta_, gguf_, draft_, tok_, ctx_, kv_, drafting_, mr_, h_, prev_):
+                seen["drafting"] = drafting_
+                return root / "maya-glimmer.json"
+
+            with mock.patch.object(maya, "ROOT", root), \
+                 mock.patch.object(maya, "GLIMMER_EXE", gguf), \
+                 mock.patch.object(maya, "check_pc", return_value={"backend": "cuda", "gpus": [{"index": 0}]}), \
+                 mock.patch.object(maya, "check_build_disk_space"), \
+                 mock.patch.object(maya, "tools_step", return_value=None), \
+                 mock.patch.object(maya, "build_step", return_value={"lib_dirs": []}), \
+                 mock.patch.object(maya.GLS, "extract_tokenizer", return_value=root / "tok"), \
+                 mock.patch.object(maya, "write_config_glimmer", side_effect=fake_write):
+                maya.set_up_glimmer(a, prev)
+            self.assertEqual(seen["drafting"], "dflash2")
+
+            # And --drafting 0 / false in prev_args must be treated as off.
+            prev_zero = {**prev, "args": prev["args"] + ["--drafting", "0"]}
+            with mock.patch.object(maya, "ROOT", root), \
+                 mock.patch.object(maya, "GLIMMER_EXE", gguf), \
+                 mock.patch.object(maya, "check_pc", return_value={"backend": "cuda", "gpus": [{"index": 0}]}), \
+                 mock.patch.object(maya, "check_build_disk_space"), \
+                 mock.patch.object(maya, "tools_step", return_value=None), \
+                 mock.patch.object(maya, "build_step", return_value={"lib_dirs": []}), \
+                 mock.patch.object(maya.GLS, "extract_tokenizer", return_value=root / "tok"), \
+                 mock.patch.object(maya, "write_config_glimmer", side_effect=fake_write):
+                maya.set_up_glimmer(a, prev_zero)
+            self.assertEqual(seen["drafting"], "off")
 
 
 if __name__ == "__main__":
