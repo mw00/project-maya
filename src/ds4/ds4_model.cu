@@ -3191,14 +3191,14 @@ struct Model::Impl {
     int back_grp = -1;
     bool copy_open(int di, unsigned w) const {
         const int gi = devs[(size_t) di].grp;
-        if (idle_ev.empty() || (gi == devs[(size_t) head_dev].grp && gi != back_grp) ||
+        if (idle_ev.empty() || !copy_uses_idle_fence(groups.size(), gi, devs[(size_t) head_dev].grp, back_grp) ||
             copy_flush.load(std::memory_order_acquire))
             return true;
         const unsigned iw = idle_win[(size_t) di].load(std::memory_order_acquire);
         return (int) (iw - w) > 0 && (int) (iw - win_now.load(std::memory_order_acquire)) >= 0;
     }
     void copy_after_idle(int di, cudaStream_t cs) {   // (di's device current)
-        if (!idle_ev.empty()) cudaStreamWaitEvent(cs, idle_ev[(size_t) di], 0);
+        if (!idle_ev.empty() && copy_uses_idle_fence(groups.size(), devs[(size_t) di].grp, devs[(size_t) head_dev].grp, back_grp)) cudaStreamWaitEvent(cs, idle_ev[(size_t) di], 0);
     }
     bool wait_swap_turn(int di, unsigned win, cudaStream_t cs) {   // (di's device current; false: quitting or wait error)
         while (!copy_open(di, win)) {
@@ -7794,7 +7794,7 @@ struct Model::Impl {
             }
 #endif
         }
-        if (par && (!std::getenv("DS4_COPY_IDLE") || std::atoi(std::getenv("DS4_COPY_IDLE")) != 0)) {
+        if (par && groups.size() > 1 && (!std::getenv("DS4_COPY_IDLE") || std::atoi(std::getenv("DS4_COPY_IDLE")) != 0)) {
             idle_ev.assign(devs.size(), nullptr);
             idle_win.reset(new std::atomic<unsigned>[devs.size()]);
             for (size_t di = 0; di < devs.size(); ++di) {

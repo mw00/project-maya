@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <utility>
 
 namespace maya::ds4 {
@@ -67,6 +68,15 @@ inline bool discard_failed_cache_swap(bool ready, bool& pending, int& incoming, 
     incoming = -1;
     --inflight;
     return true;
+}
+
+// Whether a device's background cache copies should wait on its pipeline group's off-turn idle fence
+// (idle_ev / idle_win). Only multi-group pipeline topologies have an off-turn period while another group
+// runs; on single-group TP (group_count <= 1) and on the head group (when it is not back_group), waiting on
+// idle_ev latches onto the newly launched window's tail event and stalls copies behind a full decode window
+// (the prior window and tab_set are already fenced by swap_go / rc_go).
+inline bool copy_uses_idle_fence(std::size_t group_count, int dev_group, int head_group, int back_group) {
+    return group_count > 1 && !(dev_group == head_group && dev_group != back_group);
 }
 
 }  // namespace maya::ds4

@@ -175,5 +175,26 @@ int main() {
             if (fail_d2h_wait == 0) assert(copied_out[1] == 0);
         }
     }
+    // Off-turn idle_ev gating: only multi-group pipeline topologies have an off-turn window, and the head group
+    // (when not back_group) is already idle from the tick on (fenced by swap_go / rc_go).
+    {
+        // Single-GPU / single-group TP (e.g. --tp 2, --tp 4): never wait on idle_ev.
+        assert(!maya::ds4::copy_uses_idle_fence(0, 0, 0, -1));
+        assert(!maya::ds4::copy_uses_idle_fence(1, 0, 0, -1));
+        assert(!maya::ds4::copy_uses_idle_fence(1, 0, 0, 0));
+
+        // Multi-group pipeline (2 groups, group 1 holds head, no back_grp): group 0 waits, head group 1 goes at once.
+        assert(maya::ds4::copy_uses_idle_fence(2, 0, 1, -1));
+        assert(!maya::ds4::copy_uses_idle_fence(2, 1, 1, -1));
+
+        // Multi-group with DS4_SPLIT n@g (head group also runs early layers as back_grp): both groups wait.
+        assert(maya::ds4::copy_uses_idle_fence(2, 0, 0, 0));
+        assert(maya::ds4::copy_uses_idle_fence(2, 1, 0, 0));
+
+        // 3-group pipeline (group 2 holds head): groups 0 and 1 wait, head group 2 goes at once.
+        assert(maya::ds4::copy_uses_idle_fence(3, 0, 2, -1));
+        assert(maya::ds4::copy_uses_idle_fence(3, 1, 2, -1));
+        assert(!maya::ds4::copy_uses_idle_fence(3, 2, 2, -1));
+    }
     std::puts("ds4_cache_swap_test: ok");
 }
