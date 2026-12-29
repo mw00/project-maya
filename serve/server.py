@@ -7849,22 +7849,42 @@ def make_handler(svc: Service):
             """The request body: Content-Length checked first (a bad one is a 400, one over body_limit() a 413 before
             anything is read), or a Transfer-Encoding: chunked one from a relay that does not buffer it."""
             limit = body_limit()
-            te = self.headers.get("Transfer-Encoding", "") or ""
-            if te.split(",")[-1].strip().lower() == "chunked":
-                parts, total = [], 0
+            tes = self.headers.get_all("Transfer-Encoding") or []
+            cls = self.headers.get_all("Content-Length") or []
+            if tes and cls:                                      # (RFC 9112: a request with both is a smuggling risk)
+                self.close_connection = True
+                raise BadBody(400, "both Content-Length and Transfer-Encoding")
+            if tes:
+                # (one header, one "chunked" coding: a repeated header or an empty value is refused, as a strict
+                #  proxy may read the pair differently)
+                if len(tes) != 1 or [t.strip().lower() for t in tes[0].strip().split(",")] != ["chunked"]:
+                    self.close_connection = True
+                    raise BadBody(400, "Transfer-Encoding: one chunked coding is required")
+                buf, total = bytearray(), 0            # (one growing buffer: a list kept an object a chunk - a body
+                #                                        of many tiny chunks took ~90x its payload bytes in memory)
                 while True:
                     line = self.rfile.readline(1025)
-                    try:
-                        size = int(line.split(b";", 1)[0].strip(), 16)
-                    except ValueError:
-                        raise BadBody(400, "malformed chunked request body") from None
-                    if size < 0 or not line.endswith(b"\n"):
+                    core = line[:-2] if line.endswith(b"\r\n") else line[:-1] if line.endswith(b"\n") else b""
+                    head = core.split(b";", 1)[0]           # (RFC 9112: chunk-size = 1*HEXDIG, no sign or 0x)
+                    if not re.fullmatch(rb"[0-9A-Fa-f]+", head):
+                        self.close_connection = True        # nothing left for the next request to parse
                         raise BadBody(400, "malformed chunked request body")
+                    size = int(head, 16)
                     if size == 0:
-                        for _ in range(64):                  # the trailers, up to the blank line
-                            if self.rfile.readline(8193).strip() == b"":
-                                break
-                        return b"".join(parts)
+                        for _ in range(65):                  # up to 64 trailer lines and the blank line after them
+                            line = self.rfile.readline(8193)
+                            if line in (b"\r\n", b"\n", b""):
+                                break                        # (b"": EOF, the body ends with the connection)
+                            if not line.endswith(b"\n"):
+                                self.close_connection = True  # a cut or over-long trailer line: refuse, and leave
+                                raise BadBody(400, "malformed chunked request body")   # nothing for the next request
+                            if line.strip() == b"":          # (a whitespace-only line is not the blank end;
+                                self.close_connection = True  # strict proxies differ)
+                                raise BadBody(400, "malformed chunked request body")
+                        else:                                # more than 64 trailer lines: refuse and close (the
+                            self.close_connection = True     # remainder must not be read as the next request)
+                            raise BadBody(400, "malformed chunked request body")
+                        return bytes(buf)
                     total += size
                     if total > limit:
                         self.close_connection = True
@@ -7872,14 +7892,17 @@ def make_handler(svc: Service):
                                            "(MAYA_MAX_BODY_MIB raises the limit)")
                     piece = self.rfile.read(size)
                     if len(piece) != size or self.rfile.read(2) != b"\r\n":
+                        self.close_connection = True            # a bad terminator leaves the rest unread: close
                         raise BadBody(400, "malformed chunked request body")
-                    parts.append(piece)
-            try:
-                length = int(self.headers.get("Content-Length", 0))
-            except ValueError:
-                raise BadBody(400, "invalid Content-Length") from None
-            if length < 0:
+                    buf += piece
+            if len(cls) > 1:                                     # (duplicated headers: a proxy may read the other)
+                self.close_connection = True
                 raise BadBody(400, "invalid Content-Length")
+            raw = cls[0].strip() if cls else ""
+            if cls and not re.fullmatch(r"[0-9]+", raw):
+                self.close_connection = True
+                raise BadBody(400, "invalid Content-Length")
+            length = int(raw) if cls else 0
             if length > limit:
                 self.close_connection = True                 # not read: the connection ends with the answer
                 raise BadBody(413, f"the request body is larger than {limit >> 20} MiB "

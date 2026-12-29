@@ -2825,6 +2825,134 @@ class RequestBodies(unittest.TestCase):
         self.assertIn("hello", json.dumps(b))
         self.assertEqual(self.raw("Transfer-Encoding: chunked\r\n", b"zz\r\nab\r\n0\r\n\r\n")[0], 400)
 
+    def test_more_than_64_chunked_trailers_are_refused_and_close_the_connection(self):
+        # the trailer loop used to stop after 64 lines and leave the rest in rfile: on a kept-alive connection the
+        # leftover trailer lines were then read as the next request (a stray error answer, the next request lost).
+        # 64 trailer lines and the blank line after them are accepted; 65 trailer lines are refused.
+        import socket
+        def body(n):
+            return (b"%x\r\n%s\r\n0\r\n" % (len(self.MSG), self.MSG)) + b"X-T: v\r\n" * n + b"\r\n"
+        code, b = self.raw("Transfer-Encoding: chunked\r\n", body(64))
+        self.assertEqual(code, 200, b)
+        for n in (65, 70):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=10) as s:
+                s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                          b"Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n" + body(n))
+                data = b""
+                s.settimeout(10)
+                while True:
+                    more = s.recv(65536)
+                    if not more:
+                        break
+                    data += more
+            head = data.split(b"\r\n\r\n", 1)[0].decode("latin-1")
+            self.assertTrue(data.startswith(b"HTTP/1.1 400"), (n, head))
+            self.assertEqual(data.count(b"HTTP/1.1 "), 1, n)  # only that answer: no stray answer to a leftover "request"
+        # a cut trailer line (no newline) is refused and closes the connection too
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as s:
+            s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      b"Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n" +
+                      b"%x\r\n%s\r\n0\r\nX-T: v" % (len(self.MSG), self.MSG))
+            s.shutdown(socket.SHUT_WR)
+            s.settimeout(10)
+            data = b""
+            while True:
+                more = s.recv(65536)
+                if not more:
+                    break
+                data += more
+        self.assertTrue(data.startswith(b"HTTP/1.1 400"), data[:200])
+        # valid trailers (one line) are still accepted
+        code, b = self.raw("Transfer-Encoding: chunked\r\n",
+                           b"%x\r\n%s\r\n0\r\nX-T: v\r\n\r\n" % (len(self.MSG), self.MSG))
+        self.assertEqual(code, 200, b)
+
+    def test_chunked_trailers_end_only_on_a_blank_line(self):
+        # a whitespace-only line after the last chunk was taken for the empty line ending the trailers (RFC 9112:
+        # only the empty line ends them; a strict proxy reads what follows as a trailer and may disagree)
+        n = len(self.MSG)
+        body = b"%x\r\n%s\r\n0\r\n   \r\n" % (n, self.MSG)
+        code, b = self.raw("Transfer-Encoding: chunked\r\n", body)
+        self.assertEqual(code, 400, b)
+        body = b"%x\r\n%s\r\n0\r\nX-T: v\r\n\r\n" % (n, self.MSG)      # a trailer line and then the empty line: valid
+        code, b = self.raw("Transfer-Encoding: chunked\r\n", body)
+        self.assertEqual(code, 200, b)
+
+    def test_many_tiny_chunks_do_not_amplify_memory(self):
+        # a chunked body of 1-byte chunks was collected in a list (one bytes object a chunk): ~15x the body's bytes
+        # in memory (a body under the 256 MiB limit could take gigabytes) - it is one growing bytearray now
+        import http.client
+        import io
+        import tracemalloc
+        from serve.server import make_handler
+        handler_cls = make_handler(self.svc)
+        h = handler_cls.__new__(handler_cls)
+        h.headers = http.client.parse_headers(io.BytesIO(b"Transfer-Encoding: chunked\r\n\r\n"))
+        h.close_connection = False
+        n = 40000
+        h.rfile = io.BytesIO(b"1\r\na\r\n" * n + b"0\r\n\r\n")
+        tracemalloc.start()
+        try:
+            out = h._body()
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(out, b"a" * n)
+        self.assertLess(peak, 1_000_000, f"peak {peak} bytes for {n} bytes of body")   # baseline ~3.6 MB
+
+
+    def test_chunk_sizes_are_plain_hex_digits(self):
+        # RFC 9112 chunk-size = 1*HEXDIG: a sign or a 0x prefix is not a size (accepting them disagreed with strict
+        # proxies over where the body ends; "-0" also ended the body as a zero-size chunk)
+        for size in (b"+%x", b"0x%x"):
+            body = size % len(self.MSG) + b"\r\n" + self.MSG + b"\r\n0\r\n\r\n"
+            code, b = self.raw("Transfer-Encoding: chunked\r\n", body)
+            self.assertEqual(code, 400, (size, b))
+        body = b"%X\r\n%s\r\n0\r\n\r\n" % (len(self.MSG), self.MSG)   # upper-case hex digits are plain hex
+        code, b = self.raw("Transfer-Encoding: chunked\r\n", body)
+        self.assertEqual(code, 200, b)
+
+    def test_request_framing_headers_are_strict(self):
+        # RFC 9112: a body is framed by a digits-only Content-Length (one header) or Transfer-Encoding: chunked alone
+        # - not both, no sign, no duplicate, no other coding (a strict proxy would disagree over the body's end)
+        n = len(self.MSG)
+        chunked = b"%x\r\n%s\r\n0\r\n\r\n" % (n, self.MSG)
+        for headers, body, status in (
+            (f"Content-Length: +{n}\r\n", self.MSG, 400),
+            (f"Content-Length: {n}\r\nContent-Length: {n}\r\n", self.MSG, 400),
+            (f"Content-Length: {n}\r\nContent-Length: 5\r\n", self.MSG, 400),
+            (f"Content-Length: {n}\r\nTransfer-Encoding: chunked\r\n", chunked, 400),
+            (f"Content-Length: {n}\r\nTransfer-Encoding: gzip\r\n", self.MSG, 400),
+            ("Transfer-Encoding: chunked, gzip\r\n", chunked, 400),
+            ("Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n", chunked, 400),
+            ("Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n", chunked, 400),
+            (f"Transfer-Encoding:\r\nContent-Length: {n}\r\n", self.MSG, 400),
+            (f"Content-Length: {n}\r\n", self.MSG, 200),
+            ("Transfer-Encoding: chunked\r\n", chunked, 200),
+        ):
+            with self.subTest(headers=headers.splitlines()[0]):
+                code, b = self.raw(headers, body)
+                self.assertEqual(code, status, (headers, b))
+
+    def test_a_bad_chunk_terminator_closes_the_connection(self):
+        # the bytes after a chunk's data must be CRLF; when they are not, the rest stays unread in rfile - the
+        # answer closes the connection so it cannot be parsed as the next request
+        import socket
+        body = b"%x\r\n%sXX0\r\n\r\n" % (len(self.MSG), self.MSG)
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as s:
+            s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                      b"Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n" + body)
+            data = b""
+            s.settimeout(10)
+            while True:
+                more = s.recv(65536)
+                if not more:
+                    break
+                data += more
+        # (the recv loop above ending without a timeout is the closed connection)
+        self.assertTrue(data.startswith(b"HTTP/1.1 400"), data[:200])
+        self.assertEqual(data.count(b"HTTP/1.1 "), 1)
+
     def test_a_malformed_body_is_a_400(self):
         self.assertEqual(self.raw("Content-Length: 2\r\n", b"[]")[0], 400)
         bad = json.dumps({"model": "m", "messages": [{"role": "user", "content": {"no": "list"}}, 7]}).encode()
