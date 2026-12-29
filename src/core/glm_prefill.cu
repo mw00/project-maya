@@ -6338,6 +6338,16 @@ bool Glm5Model::prefill_run(const std::vector<int32_t>& tokens, std::string& err
             return true;
         };
         if (!prefill_stream_early(pos_start, chunk_len(0), 0, true, err)) return false;   // glm-dsa B9.9: before their threads
+        // a failure is thrown in the middle of a part's half (maya/prefill/failure.hpp): caught on the part's own
+        // thread - out of it, or past the later parts' joins, it would end the process
+        const auto half = [](Glm5Model* m, int64_t p0, int T, std::string& e, const int32_t* nx, const float* const* im) {
+            try {
+                return m->prefill_half(p0, T, e, nx, im);
+            } catch (const std::exception& x) {
+                e = x.what();
+                return false;
+            }
+        };
         std::vector<std::thread> later;
         for (int k = 1; k < np; ++k)
             later.emplace_back([&, k] {
@@ -6374,7 +6384,7 @@ bool Glm5Model::prefill_run(const std::vector<int32_t>& tokens, std::string& err
                     if (m->mtp_il_ >= 0) next_of(c, nx, im);
                     m->pf_->chunk_i = c + 1;
                     m->pf_->chunk_n = nc;
-                    if (!m->prefill_half(p0, T, e2, nx.empty() ? nullptr : nx.data(), im.empty() ? nullptr : im.data())) {
+                    if (!half(m, p0, T, e2, nx.empty() ? nullptr : nx.data(), im.empty() ? nullptr : im.data())) {
                         fail(e2.empty() ? "glm prefill: part " + std::to_string(k) + " failed" : e2);
                         return;
                     }
@@ -6415,7 +6425,7 @@ bool Glm5Model::prefill_run(const std::vector<int32_t>& tokens, std::string& err
             std::string e1;
             pf_->chunk_i = c + 1;
             pf_->chunk_n = nc;
-            if (!prefill_half(p0, T, e1)) {
+            if (!half(this, p0, T, e1, nullptr, nullptr)) {
                 fail(e1.empty() ? "glm prefill: the head half failed" : e1);
                 break;
             }

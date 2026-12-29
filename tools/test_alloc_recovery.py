@@ -154,7 +154,7 @@ class AllocRecovery(unittest.TestCase):
 
     def test_the_scratch_pool_runs_out_and_the_engine_lives(self):
         """The MMQ scratch pool cannot allocate: the request ends with an error, the engine answers the next one."""
-        e = self.engine({"MAYA_MMQ_POOL_FAIL": "1"})
+        e = self.engine({"MAYA_MMQ_POOL_FAIL": "1", "MAYA_GLM_PREFILL_MIN_CHUNKS": "1"})
         out = e.gen(self.ids, 8)
         self.assertTrue(any(line.startswith("ERR") for line in out),
                         f"the request should have failed with an error, not an answer: {out}")
@@ -163,9 +163,20 @@ class AllocRecovery(unittest.TestCase):
         out2 = e.gen(self.ids, 8)
         self.assertTrue(any(line.startswith("DONE") for line in out2), f"the engine did not answer: {out2}")
 
+    def test_the_scratch_pool_runs_out_while_the_cards_overlap(self):
+        """The same with the prompt in chunks that a split's GPUs read at once, each on its own thread."""
+        e = self.engine({"MAYA_MMQ_POOL_FAIL": "1", "MAYA_GLM_PREFILL_MIN_CHUNKS": "3"})
+        out = e.gen(self.ids, 8)
+        self.assertTrue(any(line.startswith("ERR") for line in out),
+                        f"the request should have failed with an error, not an answer: {out}")
+        self.assertTrue(e.alive(), "the engine died: the allocation failure must not end the process")
+        out2 = e.gen(self.ids, 8)
+        self.assertTrue(any(line.startswith("DONE") for line in out2), f"the engine did not answer: {out2}")
+
     def test_a_chunk_that_does_not_fit_is_read_again_smaller(self):
         """A layout that does not fit: the request is read again with a smaller chunk and answered."""
-        e = self.engine({"MAYA_PREALLOC_FAIL": str(PROMPT_TOKENS // 2)})
+        # (one chunk to start with: a config's own MAYA_GLM_PREFILL_MIN_CHUNKS may already read smaller ones)
+        e = self.engine({"MAYA_PREALLOC_FAIL": str(PROMPT_TOKENS // 2), "MAYA_GLM_PREFILL_MIN_CHUNKS": "1"})
         out = e.gen(self.ids, 8)
         self.assertTrue(any(line.startswith("DONE") for line in out),
                         f"the request should have been read with a smaller chunk: {out}")
