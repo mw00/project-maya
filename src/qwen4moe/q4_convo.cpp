@@ -409,7 +409,6 @@ struct convo::impl {
         kept_conv c;
         try {
             c.hist = live;
-            c.steer = steer_key;
             be.seq_write(seq, c.state);
             for (const point & p : pts) {
                 kept_point k;
@@ -418,6 +417,7 @@ struct convo::impl {
                 be.rp_write(p.id, k.bytes);
                 c.pts.push_back(std::move(k));
             }
+            c.steer = steer_key;
         } catch (const std::exception & e) {
             say(std::string("maya-qwen4moe: slots: could not set a conversation aside: ") + e.what());
             if (move) {
