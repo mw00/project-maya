@@ -13908,6 +13908,140 @@ __device__ __forceinline__ void nc_load_kv_256_lane8(const uint8_t * row_ptr, in
     }
 }
 
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+// Prompt-only Q8 gather. Every referenced row gets an owner in this
+// selection, so the owner table needs no clear. The choice of owner
+// cannot change the math: every contender names the same source bytes.
+// The next kernel on this stream sees the final owner for every key.
+__global__ void nc_prompt_q8_owners(const int32_t * selected, int * owner, int count) {
+    const int j = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (j < count) { atomicExch(owner + selected[j], j); }
+}
+
+// For streamed prompt attention only. Pack each distinct row once into dead
+// score storage. The warp reads a single vector per lane, with exact scales.
+struct NcPromptPack {
+    uint4 data[32];
+    float2 scales[8];
+};
+static_assert(sizeof(NcPromptPack)==576);
+
+__global__ void nc_prompt_pack(const int32_t * selected, const int * owner,
+                              int * remapped, const uint8_t * k, const uint8_t * v,
+                              const uint8_t * host_k, const uint8_t * host_v,
+                              int64_t resident, int64_t first, int count,
+                              NcPromptPack * dst) {
+    __shared__ uint4 buf[8][34];
+    const int j = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (j >= count) { return; }
+    const int lane = threadIdx.x & 31;
+    const int id = selected[j];
+    const int loc = owner[id];
+    if (lane == 0) { remapped[j] = loc; }
+    if (loc != j) { return; }
+    uint4 * tile = buf[threadIdx.x >> 5];
+    if (lane < 17) {
+        const auto * pk = kv_row_ptr(k,host_k,resident,first,id,272u);
+        const auto * pv = kv_row_ptr(v,host_v,resident,first,id,272u);
+        tile[lane] = reinterpret_cast<const uint4 *>(pk)[lane];
+        tile[17+lane] = reinterpret_cast<const uint4 *>(pv)[lane];
+    }
+    __syncwarp();
+    const auto * raw = reinterpret_cast<const uint8_t *>(tile);
+    const auto * p = reinterpret_cast<const uint16_t *>(raw + (lane>>2)*34 + 2 + (lane&3)*8);
+    dst[j].data[lane] = make_uint4(p[0] | (unsigned(p[1])<<16), p[2] | (unsigned(p[3])<<16),
+                                  p[136] | (unsigned(p[137])<<16), p[138] | (unsigned(p[139])<<16));
+    if (lane < 8) {
+        dst[j].scales[lane] = make_float2(nc_load_f16(raw+lane*34),nc_load_f16(raw+272+lane*34));
+    }
+}
+
+// Reduce selected rows in precisely the same order as mqa_splitk_256<true>.
+// Prefetch P independent vectors at a time, keeping all four warp sequences.
+template<int HC,int P>
+__global__ void nc_prompt_packed_mqa(const float * __restrict__ q, const NcPromptPack * __restrict__ keys,
+                                      const int * __restrict__ ids, float * __restrict__ out, int H, float scale) {
+    alignas(16) __shared__ float buf[4][256];
+    __shared__ float peak[4], den[4];
+    const int t = blockIdx.y, h0 = blockIdx.x * HC;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    float mx[HC], sum[HC] = {}, acc[HC][8] = {};
+    float4 qa[HC], qb[HC];
+    #pragma unroll
+    for (int h = 0; h < HC; ++h) {
+        const auto * qp = reinterpret_cast<const float4 *>(q+(t*H+h0+h)*256);
+        qa[h] = qp[lane*2];
+        qb[h] = qp[lane*2+1];
+        mx[h] = -3.402823466e+38f;
+    }
+    #pragma unroll 1
+    for (int j = warp; j < 2048; j += P*4) {
+        uint4 row[P];
+        float2 sc[P];
+        #pragma unroll
+        for (int i = 0; i < P; ++i) {
+            const NcPromptPack & r = keys[ids[t*2048+j+4*i]];
+            row[i] = r.data[lane];
+            sc[i] = r.scales[lane>>2];
+        }
+        #pragma unroll
+        for (int i = 0; i < P; ++i) {
+            const auto * bytes = reinterpret_cast<const int8_t *>(&row[i]);
+            float k[8], v[8];
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                k[e] = sc[i].x * (float)bytes[e];
+                v[e] = sc[i].y * (float)bytes[8+e];
+            }
+            #pragma unroll
+            for (int h = 0; h < HC; ++h) {
+                const auto a = qa[h], b = qb[h];
+                const float d = a.x*k[0]+a.y*k[1]+a.z*k[2]+a.w*k[3]+b.x*k[4]+b.y*k[5]+b.z*k[6]+b.w*k[7];
+                const float s = nc_warp_sum(d)*scale;
+                if (sum[h] == 0.0f) {
+                    mx[h] = s;
+                    sum[h] = 1.0f;
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) { acc[h][e] = v[e]; }
+                } else if (s > mx[h]) {
+                    const float alpha = expf(mx[h]-s);
+                    sum[h] = sum[h]*alpha + 1.0f;
+                    mx[h] = s;
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) { acc[h][e] = acc[h][e]*alpha + v[e]; }
+                } else {
+                    const float w = expf(s-mx[h]);
+                    sum[h] += w;
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) { acc[h][e] += w*v[e]; }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int h = 0; h < HC; ++h) {
+        if (lane == 0) { peak[warp] = mx[h]; den[warp] = sum[h]; }
+        auto * dst = reinterpret_cast<float4 *>(buf[warp]);
+        dst[lane*2] = make_float4(acc[h][0],acc[h][1],acc[h][2],acc[h][3]);
+        dst[lane*2+1] = make_float4(acc[h][4],acc[h][5],acc[h][6],acc[h][7]);
+        __syncthreads();
+        float bm = -3.402823466e+38f;
+        #pragma unroll
+        for (int i=0; i<4; ++i) { if (peak[i]>bm) { bm = peak[i]; } }
+        float w[4], bl = 0;
+        #pragma unroll
+        for (int i=0; i<4; ++i) { w[i] = expf(peak[i]-bm); bl += den[i]*w[i]; }
+        const float inv = bl > 0.0f ? 1.0f/bl : 0.0f;
+        #pragma unroll
+        for (int e=tid; e<256; e+=128) {
+            out[(t*H+h0+h)*256+e] = (w[0]*buf[0][e]+w[1]*buf[1][e]+w[2]*buf[2][e]+w[3]*buf[3][e])*inv;
+        }
+        __syncthreads();
+    }
+}
+
+#endif
+
 // Fused Split-K (or single-pass NOSPLIT for prefill tb >= 16) MQA FlashDecoding kernel for D == 256, Vd == 256.
 // Grid: dim3(NOSPLIT ? 1 : kMqaSplits, T, (H + 3) / 4), Block: 128 threads (4 warps).
 // Shares each coalesced 16B K/V load across up to 4 query heads with online softmax in registers.
@@ -42920,6 +43054,57 @@ class cuda_backend final : public backend {
                 } else
 #endif
                 if (tb >= 16) {
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
+                    // The index scores die after top-k. Reuse that space for one
+                    // owner per visible position, then a remap and packed rows.
+                    // Subdivide only the attention step, leaving index math intact.
+                    static const bool pack_q8 = env_flag("MAYA_NC_PROMPT_PACKED_Q8") == 1;
+                    const int64_t end = pos0 + (int64_t) T;
+                    if (pack_q8 && kv_stream_on_ && !kv_whole && tp_ && tp_n_ == 2 &&
+                        !bc_on && !use_d_pos0 &&
+                        devs_[kv.di].cc_major == 7 && devs_[kv.di].cc_minor == 0 &&
+                        !ws_pool_ && !kv_auto_ && !kv_cfg_.extended() && do_sel && mode == 2 &&
+                        topk_ == 2048 && kv_res >= 4096 && kv_res % 128 == 0 && pos0 >= 2048 &&
+                        end > kv_res && end <= w.idx_score_stride && k_ram && v_ram &&
+                        kc == kv.k && vc == kv.v && w.scores_idx &&
+                        (((uintptr_t) kc | (uintptr_t) vc | (uintptr_t) k_ram |
+                          (uintptr_t) v_ram | (uintptr_t) w.scores_idx) & 15u) == 0) {
+                        const size_t words = (size_t) w.idx_batch_cap * w.idx_score_stride;
+                        const size_t owners = ((size_t) end + 3u) & ~size_t(3);
+                        const size_t per_query = 2048u * (1u + sizeof(NcPromptPack) / sizeof(int));
+                        const int capacity = words > owners
+                            ? (int) std::min<size_t>(32, (words - owners) / per_query) : 0;
+                        if (capacity >= 16) {
+                            // Even tiles avoid an underfilled final launch (e.g. 27 + 5).
+                            const int chunks = (tb + capacity - 1) / capacity;
+                            const int tile = (tb + chunks - 1) / chunks;
+                            static const bool announced = [] {
+                                fprintf(stderr, "nemochonk: packed Q8 prompt attention active (Volta TP2)\n");
+                                return true;
+                            }();
+                            (void) announced;
+                            int * owner = reinterpret_cast<int *>(w.scores_idx);
+                            int * ids = owner + owners;
+                            for (int first = 0; first < tb; first += tile) {
+                                const int rows = std::min(tb - first, tile);
+                                const int count = rows * 2048;
+                                const auto * sel = sel_d + first * 2048;
+                                auto * keys = reinterpret_cast<NcPromptPack *>(ids + count);
+                                nc_prompt_q8_owners<<<grid_for(count, 256), 256, 0, st>>>(sel, owner, count);
+                                NCCK(cudaGetLastError());
+                                nc_prompt_pack<<<grid_for(count, 8), 256, 0, st>>>(
+                                    sel, owner, ids, kc, vc, k_ram, v_ram, kv_res, end - kv_res, count, keys);
+                                NCCK(cudaGetLastError());
+                                nc_prompt_packed_mqa<1, 4><<<dim3((unsigned) H_loc, (unsigned) rows), 128, 0, st>>>(
+                                    w.qkv + (size_t) (t0 + first) * qdim_loc, keys, ids,
+                                    w.attn_out + (size_t) (t0 + first) * adim_loc, H_loc, attn_scale_);
+                                NCCK(cudaGetLastError());
+                            }
+                            t0 += tb;
+                            continue;
+                        }
+                    }
+#endif
                     const int h_tiles = (H_loc + 3) / 4;
                     mqa_splitk_256_kernel<true><<<dim3(1u, (unsigned) tb, (unsigned) h_tiles), 128, 0, st>>>(
                         w.qkv + (size_t) t0 * (size_t) qdim_loc, kc, vc, sel_d,
