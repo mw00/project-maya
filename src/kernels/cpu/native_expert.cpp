@@ -5,8 +5,17 @@
 #include "maya/kernels/cpu/expert.hpp"
 #include "maya/kernels/cpu/iq_avx512.hpp"
 #include "maya/kernels/cpu/iq_avx512_one.hpp"
+#include "maya/kernels/cpu/iq2v_rows.hpp"
+#include "maya/kernels/cpu/iq3v_rows.hpp"
 #include "maya/kernels/cpu/iq_avx2.hpp"
 #include "maya/kernels/cpu/iq_avx1.hpp"
+#if defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+#endif
 #include "maya/kernels/cpu/expert_layout.hpp"
 #include "maya/kernels/cpu/glm_lane_row4.hpp"   // glm-dsa B14.9: MAYA_GLM_LANE_ROW4 lane hooks
 
@@ -35,6 +44,108 @@ void init_once() {
 bool iq128_on() {
     static const bool on = cpu_avx1_ok() && std::getenv("MAYA_NO_IQ128") == nullptr;
     return on;
+}
+
+// Opt-in second-generation IQ2/IQ3/IQ4 rows (iq2v_rows / iq3v_rows, MAYA_GLM_CPU_IQV2=1, #1186):
+// bit-identical to ggml-cpu's vec_dot (verified by rows_match_ggml at first use). Selects the best ISA form
+// supported by this CPU and build (AVX-512 VBMI+BITALG+VNNI+BMI2 -> AVX2+AVX-VNNI -> AVX2), honoring
+// MAYA_NO_IQ512 and MAYA_NO_IQ256.
+struct Iqv2Isa {
+    bool avx2 = false;
+    bool vnni256 = false;
+    bool z512 = false;   // AVX-512 F DQ BW VL VBMI BITALG VNNI + BMI2
+};
+
+const Iqv2Isa& iqv2_isa() {
+    static const Iqv2Isa c = [] {
+        Iqv2Isa out;
+#if defined(__x86_64__) || defined(_M_X64)
+        auto cpuid = [](unsigned leaf, unsigned sub, unsigned r[4]) {
+#if defined(_MSC_VER)
+            int x[4] = {0, 0, 0, 0};
+            __cpuidex(x, (int) leaf, (int) sub);
+            for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
+#else
+            __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
+#endif
+        };
+        unsigned r[4] = {0, 0, 0, 0};
+        cpuid(0, 0, r);
+        if (r[0] < 7) return out;
+        cpuid(1, 0, r);
+        if (!((r[2] >> 27) & 1u) || !((r[2] >> 28) & 1u)) return out;   // OSXSAVE, AVX
+        const bool fma = ((r[2] >> 12) & 1u) != 0;
+#if defined(_MSC_VER)
+        const unsigned long long xcr0 = _xgetbv(0);
+#else
+        unsigned lo = 0, hi = 0;
+        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+        const unsigned long long xcr0 = ((unsigned long long) hi << 32) | lo;
+#endif
+        if ((xcr0 & 0x6) != 0x6) return out;
+        cpuid(7, 0, r);
+        out.avx2 = fma && (((r[1] >> 5) & 1u) != 0);
+        const bool bmi2 = ((r[1] >> 8) & 1u) != 0;
+        const bool avx512_base = out.avx2 && (xcr0 & 0xE6) == 0xE6 &&
+                                 (((r[1] >> 16) & 1u) != 0) && (((r[1] >> 17) & 1u) != 0) &&
+                                 (((r[1] >> 30) & 1u) != 0) && (((r[1] >> 31) & 1u) != 0);
+        out.z512 = avx512_base && bmi2 && (((r[2] >> 1) & 1u) != 0) &&
+                   (((r[2] >> 11) & 1u) != 0) && (((r[2] >> 12) & 1u) != 0);
+        cpuid(7, 1, r);
+        out.vnni256 = out.avx2 && (((r[0] >> 4) & 1u) != 0);
+#endif
+        return out;
+    }();
+    return c;
+}
+
+bool iqv2_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_GLM_CPU_IQV2");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+int iqv2_form(int type) {
+    const Iqv2Isa& c = iqv2_isa();
+    const bool z512 = c.z512 && std::getenv("MAYA_NO_IQ512") == nullptr;
+    const bool avx2 = c.avx2 && std::getenv("MAYA_NO_IQ256") == nullptr;
+    switch (type) {
+        case GGML_TYPE_IQ2_XXS:
+            if (z512) return 3;
+            if (avx2 && c.vnni256 && iq2v::vnni_form()) return 2;
+            return avx2 ? 1 : 0;
+        case GGML_TYPE_IQ2_S:
+            if (z512) return 13;
+            if (avx2 && c.vnni256 && iq2v::vnni_form()) return 12;
+            return avx2 ? 11 : 0;
+        case GGML_TYPE_IQ3_XXS:
+            if (z512) return 5;
+            if (avx2 && c.vnni256 && iq3v::vnni_form()) return 2;
+            return avx2 ? 1 : 0;
+        case GGML_TYPE_IQ3_S:
+            return z512 ? 1 : 0;
+        case GGML_TYPE_IQ4_XS:
+            if (z512) return 3;
+            if (avx2 && c.vnni256 && iq3v::vnni_form()) return 2;
+            return avx2 ? 1 : 0;
+        default:
+            return 0;
+    }
+}
+
+void iqv2_rows(int type, const uint8_t* w, size_t rb, int n, const void* const* act, int nt,
+               float* const* out, int r0, int r1) {
+    const int v = iqv2_form(type);
+    switch (type) {
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_S:   iq2v::rows(v, w, rb, n, act, nt, out, r0, r1); return;
+        case GGML_TYPE_IQ3_XXS: iq3v::rows_iq3xxs(v, w, rb, n, act, nt, out, r0, r1); return;
+        case GGML_TYPE_IQ3_S:   iq3v::rows_iq3s(v, w, rb, n, act, nt, out, r0, r1); return;
+        case GGML_TYPE_IQ4_XS:  iq3v::rows_iq4xs(v, w, rb, n, act, nt, out, r0, r1); return;
+        default: std::abort();
+    }
 }
 
 // iq512_rows / iq256_rows / iq128_rows
@@ -126,6 +237,11 @@ RowsFn pick_rows(int type) {
     const bool avx2 = cpu_avx2_ok() && std::getenv("MAYA_NO_IQ256") == nullptr;
     RowsFn fn = nullptr;
     void (*set_q5k)(bool) noexcept = nullptr;
+    if (iqv2_on() && iqv2_form(type) > 0) {
+        if (rows_match_ggml(iqv2_rows, type)) return iqv2_rows;
+        std::fprintf(stderr, "native experts: the 2nd-gen multi-token %s rows differ from ggml-cpu's dot - "
+                             "falling back\n", ggml_type_name((ggml_type) type));
+    }
     if (avx512 && iq512_supported(type)) {
         fn = iq512_rows;
         set_q5k = iq512_set_q5k_fused;
@@ -172,6 +288,12 @@ RowsFn pick_rows1(int type) {
         return (mt == nullptr || std::atoi(mt) != 0) && (v == nullptr || std::atoi(v) != 0);
     }();
     if (!on) return nullptr;
+    if (iqv2_on() && iqv2_form(type) > 0) {
+        init_once();
+        if (rows_match_ggml(iqv2_rows, type, {1}, 306)) return iqv2_rows;
+        std::fprintf(stderr, "native experts: the 2nd-gen one-token %s rows differ from ggml-cpu's dot - "
+                             "not used\n", ggml_type_name((ggml_type) type));
+    }
     if (std::getenv("MAYA_NO_IQ512") == nullptr && iq512_one_supported(type)) {
         init_once();
         if (rows_match_ggml(iq512_one_rows, type, {1}, 306)) return iq512_one_rows;
