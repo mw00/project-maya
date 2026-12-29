@@ -2386,6 +2386,12 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
                 in.forget(s.rid);
             }
         }
+        // the last answer under way ended in this round: the experts in VRAM follow the routing now (as serve()'s idle()
+        // after each request) - never while another conversation is being answered
+        if (n_busy_begun > 0 && std::none_of(S.begin(), S.end(), [](const RunSlot& s) { return s.busy; })) {
+            m.sync_all();
+            m.idle(true);
+        }
         if (!any) {
             // no busy slot: block for the next input line, then re-loop to drain it
             if (!in.next(line)) { quit = true; break; }

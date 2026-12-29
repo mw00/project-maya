@@ -188,8 +188,9 @@ public:
     /// so the next placement is the same with drafting on or off; -1: every row fed.  Before save_profile and idle()
     void answered(int64_t end);
     /// Between requests: HY4_HOT moves the experts in VRAM to what the scores call for (the answers' routing) - the
-    /// only place it moves them, so an answer runs on one placement; nothing where it is off
-    void idle();
+    /// only place it moves them, so an answer runs on one placement; nothing where it is off.  --parallel N: nothing
+    /// unless `all_ended` - the scheduler's word that no conversation is being answered
+    void idle(bool all_ended = false);
     /// Page-lock a host buffer the logits go to (the copies then run at the link's speed, not through the driver's
     /// staging); unpin it before it is freed.  false: left as it was
     static bool pin(void* p, size_t bytes);

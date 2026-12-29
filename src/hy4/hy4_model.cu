@@ -12024,6 +12024,18 @@ struct Model::Impl {
         std::fill(hot.pend_on.begin(), hot.pend_on.end(), 0);
         hot.pend_T = 0;
     }
+    // (--parallel N) hot_settle for a conversation that is not bound: its own last window, the live one left as it is
+    void hot_settle_of(SessionState& S, int64_t end) {
+        auto swap_live = [&] {
+            std::swap(S.hot_pend, hot.pend);
+            std::swap(S.hot_pend_on, hot.pend_on);
+            std::swap(S.hot_pend_pos, hot.pend_pos);
+            std::swap(S.hot_pend_T, hot.pend_T);
+        };
+        swap_live();
+        hot_settle(end);
+        swap_live();
+    }
     // the kept picks folded into the scores (the old ones fading by the kept tokens), then up to max_swaps swaps of
     // a layer's lowest scored VRAM experts with its highest scored CPU-lane ones.  Between requests only (idle()):
     // the copies and the slot tables go on the layer GPU's stream, after what it has queued
@@ -21147,9 +21159,11 @@ bool Model::forward_batch(const BatchSlot* slots, int n, float* logits_out, std:
         }
     } clear_batch{m.get()};
     m->hot.rec = false;
+    const bool hot_on = m->hot.on && !m->hot.quiet;
     for (int b = 0; b < n; ++b) {
         Impl::SessionState& S = m->sessions_[(size_t) slots[b].seq];
         const int64_t pos = slots[b].pos;
+        if (hot_on) m->hot_settle_of(S, pos);   // (its window before this one: the rows before pos were kept)
         S.ring_lo = ring_lo_at(pos, S.ring_lo, S.end, m->ring);
         snap_drop(S.snaps, pos);
         S.tokens.resize((size_t) pos);
@@ -21164,7 +21178,18 @@ bool Model::forward_batch(const BatchSlot* slots, int n, float* logits_out, std:
         return false;
     }
     m->batch_n = n;
-    if (!m->window(ids, n, slots[0].pos, n, logits_out, err)) {
+    if (hot_on) {   // (HY4_HOT: a row a conversation, each a kept token - counted below, not left to a next forward)
+        std::fill(m->hot.pend_on.begin(), m->hot.pend_on.end(), char(0));
+        m->hot.rec = true;
+        m->hot.pend_pos = 0;
+        m->hot.pend_T = n;
+    }
+    const bool ran = m->window(ids, n, slots[0].pos, n, logits_out, err);
+    if (hot_on) {
+        m->hot_settle(ran ? n : 0);
+        m->hot.rec = false;
+    }
+    if (!ran) {
         m->name_fault(err);
         return false;
     }
@@ -21183,10 +21208,10 @@ bool Model::forward_batch(const BatchSlot* slots, int n, float* logits_out, std:
 void Model::answered(int64_t end) {
     if (m->hot.on && !m->hot.quiet) m->hot_settle(end < 0 ? m->o.max_ctx : end);
 }
-void Model::idle() {
-    // (PR2) N>1: hot_rebalance/grow_set are process-wide and keyed to the bound slot's cursor; a
-    // rebalance mid-conversation would move experts under other live slots. Skip it for N>1.
-    if (m->n_seq_ > 1) return;
+void Model::idle(bool all_ended) {
+    // (PR2) N>1: the experts in VRAM are every conversation's - moved only when none is being answered (the scheduler's
+    // call, once the last one ended), not at each answer's end.  (HY4_LEND and HY4_KV_GROW are off with N>1)
+    if (m->n_seq_ > 1 && !all_ended) return;
     std::string err;
     // (HY4_LEND: the refill finished and published first - its records join the maps here only, as HY4_HOT's moves -
     //  and its copiers held while HY4_HOT moves experts: never an expert in two slots, nor two uploads of a slot map
