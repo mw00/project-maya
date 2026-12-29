@@ -2149,6 +2149,34 @@ class HarnessRemindersAcrossTurns(unittest.TestCase):
         self.assertEqual(strip(s), s)
         self.assertLess(time.monotonic() - t, 1.0)
 
+    def test_a_warning_shaped_user_message_keeps_the_users_text(self):
+        # a real user message that starts with the harness warning's header and goes on in the user's words: the
+        # warning regex's `.*?\Z` arm used to swallow everything after the header, so the turn read as harness
+        # only (tool_repeat kept answering it as a tool result, the user's words ignored)
+        text = ("Repeated tool call detected:\n- tool: pwsh\n- consecutive_calls: 2\n"
+                "Actually stop calling the tool and tell me what you found.")
+        self.assertEqual(LG._strip_harness_notes(text),
+                         "Actually stop calling the tool and tell me what you found.")
+        self.assertFalse(LG._harness_msg({"role": "user", "content": text}))
+
+    def test_a_reminder_beside_a_picture_is_still_the_users_turn(self):
+        # a user turn that carries a picture (any non-text part) is the user speaking even when its text is only a
+        # harness reminder: the strip must not classify the whole turn as a harness note (it hid the user's turn,
+        # so tool_repeat kept answering the old tool result)
+        pic_text = [{"type": "text", "text": "<system-reminder>hook context</system-reminder>"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
+        self.assertFalse(LG._harness_msg({"role": "user", "content": pic_text}))
+        self.assertTrue(LG._harness_msg({"role": "user", "content": [pic_text[0]]}))
+        self.assertFalse(LG._harness_msg({"role": "user", "content": "", "content_blocks": pic_text}))
+        msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "go"}]
+        for i in range(3):
+            msgs.append({"role": "assistant", "content": "",
+                         "tool_calls": [{"id": f"c{i}", "type": "function",
+                                         "function": {"name": "pwsh", "arguments": '{"command":"ls"}'}}]})
+            msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": "a.csv"})
+        msgs.append({"role": "user", "content": pic_text})
+        self.assertIsNone(LG.tool_repeat(msgs))        # the user spoke: no repeat note for this turn
+
     def test_deepseek_latest_reminder_keeps_tail_position_when_noted(self):
         from pathlib import Path
         from serve.frontend import openai_to_messages

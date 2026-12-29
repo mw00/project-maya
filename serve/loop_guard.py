@@ -628,8 +628,9 @@ _HARNESS_STEP_TIME = re.compile(
     r"(?:\nElapsed since the preceding [^\n]*)?"
 )
 _HARNESS_TOOL_REPEAT = re.compile(
-    r"(?ms)^Repeated tool call detected:\n- tool: [^\n]+\n- consecutive_calls: \d+\n.*?"
-    r"(?:enough evidence has been gathered\.|\Z)"
+    r"(?m)^Repeated tool call detected:\n- tool: [^\n]+\n- consecutive_calls: \d+\n"
+    r"(?:- [^\n]*\n)*"                     # the warning's own fields (- arguments: ...)
+    r"(?:(?:(?!\n[ \t]*\n)[\s\S])*?enough evidence has been gathered\.[^\n]*\n?)?"
 )
 _HARNESS_TOOL_PROSE = re.compile(
     r"(?m)^You are repeating the exact same tool call with identical arguments\."
@@ -712,6 +713,8 @@ def _harness_msg(m: dict) -> bool:
         return True
     if m.get("role") != "user" or _result_blocks(m):
         return False
+    if any(not isinstance(b, dict) or b.get("type") not in ("text", "input_text", None) for b in _blocks(m)):
+        return False                           # (a picture, a file, ...: the user's own turn, not a harness note)
     raw = _msg_text(m).strip()
     return bool(raw) and not _strip_harness_notes(raw).strip()
 
