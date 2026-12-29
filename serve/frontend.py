@@ -16,8 +16,10 @@ and the formats change often; the engine boundary is token ids in, text deltas o
 """
 from __future__ import annotations
 
+import html
 import json
 import copy
+import math
 import os
 import re
 import threading
@@ -113,6 +115,12 @@ class ChatTemplate:
         self.nemochonk = "MODEL_SETTINGS" in self.source and "[INST]" in self.source
         if self.nemochonk and "[THINK]" in self.source:
             self.keeps_thinking = True
+        # Muse Glimmer 1.5 (maya-glimmer): recipient-routed turns (`<|start|>assistant to=self|user|commentary|<tool>
+        # <|message|>...<|eom|>/<|eot|>`) and ATEM XML tool calls (`<atem:function_calls>`), reasoning_effort_map
+        # low / medium / high / xhigh.
+        self.glimmer = "<atem:function_calls>" in self.source and "to=self" in self.source
+        if self.glimmer:
+            self.keeps_thinking = True
 
     def effort_shown(self, value) -> str | None:
         """Hy4.1-Flash / Ling-3.2-air: a thinking level as given (a config's, a client's) -> the level this model really
@@ -128,6 +136,18 @@ class ChatTemplate:
             if level == "auto":
                 return "high"
             return "low" if level in ("none", "low") else level
+        if self.glimmer:
+            raw = str(value).strip().lower() if isinstance(value, str) else ""
+            if raw == "medium":
+                return "medium"
+            if raw in ("xhigh", "max"):
+                return "max"
+            level = effort_level(value)
+            if level is None:
+                return None
+            if level == "auto":
+                return "max"
+            return level
         level = effort_level(value) if (self.hy4 or self.ling) else None
         if level is None:
             return None
@@ -140,6 +160,8 @@ class ChatTemplate:
             return list(qwen4moe_chat.LEVELS)
         if self.nemochonk:
             return ["low", "high", "max"]
+        if self.glimmer:
+            return ["none", "low", "medium", "high", "max"]
         return ["none", "high"] if (self.hy4 or self.ling) else None
 
     def opens_thinking(self, prompt: str) -> bool:
@@ -261,6 +283,24 @@ class ChatTemplate:
                 kwargs["reasoning_effort"] = "low"
             kwargs.setdefault("bos_token", "<s>")
             kwargs.setdefault("eos_token", "</s>")
+            tools = [t if "function" in t else {"type": "function", "function": t} for t in tools or []] or None
+            return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                                        **kwargs)
+        if self.glimmer:
+            off = kwargs.pop("enable_thinking", None) is False
+            kwargs.pop("thinking_mode", None)
+            level = kwargs.pop("reasoning_effort", None)
+            raw = (name or level or "").strip().lower() if isinstance(name or level, str) else ""
+            if off or raw in ("none", "no_think", "off", "minimal"):
+                kwargs["reasoning_effort"] = "low"
+            elif raw in ("low", "medium", "high", "xhigh"):
+                kwargs["reasoning_effort"] = raw
+            elif raw == "max":
+                kwargs["reasoning_effort"] = "xhigh"
+            elif level is not None:
+                shown = self.effort_shown(level)
+                kwargs["reasoning_effort"] = {"none": "low", "max": "xhigh"}.get(shown, shown or "xhigh")
+            kwargs.setdefault("bos_token", "<|begin_of_text|>")
             tools = [t if "function" in t else {"type": "function", "function": t} for t in tools or []] or None
             return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                         **kwargs)
@@ -885,12 +925,14 @@ def check_messages(req: dict, key: str = "messages", nonempty: bool = False) -> 
 
 
 def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False, inkling: bool = False,
-                       qwen4: bool = False, nemochonk: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+                       qwen4: bool = False, nemochonk: bool = False,
+                       glimmer: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  glm_dsa (GLM-5.3's template,
     ChatTemplate.glm_dsa): the tool call ids and clear_thinking go to the template too.  inkling (ChatTemplate.inkling):
     the tool call ids and a tool message's name do (its template names a tool result by them).  qwen4
     (ChatTemplate.qwen4): the messages and the thinking settings in its template's form (serve/qwen4moe_chat.py).
-    nemochonk (ChatTemplate.nemochonk): keeps tool_call_id / call ids and passes response_format to the template."""
+    nemochonk (ChatTemplate.nemochonk): keeps tool_call_id / call ids and passes response_format to the template.
+    glimmer (ChatTemplate.glimmer): keeps tool_call_id, call ids, tool names, and response_format."""
     check_messages(req)
     if deepseek:
         from serve.ds41_encoding import _tool_name_for_encoding, tools_from_openai_format
@@ -951,6 +993,7 @@ def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False,
         qwen4moe_chat.check_tools(req.get("tools"))
     messages = qwen4moe_chat.request_messages(req.get("messages", []), _media_item) if qwen4 else []
     strip_nemochonk = nemochonk and _should_strip_nemochonk_thinking(req)
+    glimmer_tool_names: dict[str, str] = {}
     for m in [] if qwen4 else req.get("messages", []):
         role = m.get("role")
         if role == "developer":
@@ -960,12 +1003,14 @@ def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False,
             out["content"] = _strip_nemochonk_thinking(out["content"])
         if m.get("reasoning_content"):
             out["reasoning_content"] = m["reasoning_content"]
-        if (glm_dsa or inkling or nemochonk) and role == "tool":
+        if (glm_dsa or inkling or nemochonk or glimmer) and role == "tool":
             tid = m.get("tool_call_id") or (m.get("call_id") if nemochonk else None)
             if tid:                                                              # GLM-5.3 orders parallel results by id
-                out["tool_call_id"] = tid                                        # (Inkling 2 / NemoChonk match by it)
-        if inkling and role == "tool" and m.get("name"):   # Inkling 2 writes the tool's name in a result's header
-            out["name"] = m["name"]
+                out["tool_call_id"] = tid                                        # (Inkling 2 / NemoChonk / Glimmer match by it)
+        if (inkling or glimmer) and role == "tool":
+            tname = m.get("name") or (glimmer_tool_names.get(out.get("tool_call_id", "")) if glimmer else None)
+            if tname:   # Inkling 2 / Muse Glimmer write the tool's name in a result's header
+                out["name"] = tname
         if m.get("tool_calls"):
             calls = []
             for c in m["tool_calls"] if isinstance(m["tool_calls"], list) else []:
@@ -976,8 +1021,10 @@ def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False,
                 if isinstance(args, str):               # the template requires a mapping, not a JSON string
                     args = json.loads(args) if args.strip() else {}
                 calls.append({"function": {"name": fn.get("name"), "arguments": args or {}}})
-                if (glm_dsa or inkling or nemochonk) and c.get("id"):
+                if (glm_dsa or inkling or nemochonk or glimmer) and c.get("id"):
                     calls[-1]["id"] = c["id"]
+                    if glimmer and fn.get("name"):
+                        glimmer_tool_names[c["id"]] = fn["name"]
             out["tool_calls"] = calls
         if role == "assistant" and not out["content"] and not out.get("tool_calls") and not out.get("reasoning_content"):
             continue   # an empty turn is not rendered: a history of them teaches the model to answer with nothing
@@ -1006,11 +1053,15 @@ def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False,
         kwargs["_force_tool"] = ""
     elif tools and isinstance(tc, dict) and tc.get("type") == "function" and (tc.get("function") or {}).get("name"):
         kwargs["_force_tool"] = tc["function"]["name"]
-    if nemochonk and isinstance(req.get("response_format"), dict):
+    if (nemochonk or glimmer) and isinstance(req.get("response_format"), dict):
         rf = req["response_format"]
         if rf.get("type") == "json_object" and isinstance(rf.get("schema"), dict):
             rf = {"type": "json_schema", "json_schema": {"schema": rf["schema"]}}
-        kwargs["response_format"] = rf
+            kwargs["response_format"] = rf
+        elif glimmer and rf.get("type") == "json_object":
+            messages = _json_format_note(req, messages)
+        else:
+            kwargs["response_format"] = rf
     else:
         messages = _json_format_note(req, messages)
     # (Qwen4's template takes a system message anywhere: each is a system turn where it is)
@@ -1018,7 +1069,8 @@ def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False,
 
 
 def anthropic_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False, inkling: bool = False,
-                          qwen4: bool = False, nemochonk: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+                          qwen4: bool = False, nemochonk: bool = False,
+                          glimmer: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, template tools, template kwargs).  glm_dsa, inkling: as
     openai_to_messages.  qwen4: the tool call ids too (its template orders a run of results by them)."""
     check_messages(req)
@@ -1032,6 +1084,7 @@ def anthropic_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = Fal
             text = system
         messages.append({"role": "system", "content": text})
     strip_nemochonk = nemochonk and _should_strip_nemochonk_thinking(req)
+    glimmer_tool_names: dict[str, str] = {}
     for m in req.get("messages", []):
         content = m.get("content")
         if isinstance(content, str):
@@ -1073,13 +1126,18 @@ def anthropic_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = Fal
                 call = {"function": {"name": block.get("name"), "arguments": block.get("input") or {}}}
                 if deepseek:
                     call.update(id=block.get("id", ""), type="function")
-                elif (glm_dsa or inkling or qwen4 or nemochonk) and block.get("id"):
+                elif (glm_dsa or inkling or qwen4 or nemochonk or glimmer) and block.get("id"):
                     call["id"] = block["id"]
+                    if glimmer and block.get("name"):
+                        glimmer_tool_names[block["id"]] = block["name"]
                 calls.append(call)
             elif kind == "tool_result":
                 messages.append({"role": "tool", "content": _parts_of(_sanitize_content(block.get("content")))})
-                if (glm_dsa or inkling or qwen4 or nemochonk) and block.get("tool_use_id"):
-                    messages[-1]["tool_call_id"] = block["tool_use_id"]
+                if (glm_dsa or inkling or qwen4 or nemochonk or glimmer) and block.get("tool_use_id"):
+                    tid = block["tool_use_id"]
+                    messages[-1]["tool_call_id"] = tid
+                    if glimmer and tid in glimmer_tool_names:
+                        messages[-1]["name"] = glimmer_tool_names[tid]
         has_media_part = any(p.get("type") in ("image", "video") for p in media_parts)
         if text or calls or reasoning or has_media_part:
             out = {"role": m["role"],
@@ -1650,6 +1708,7 @@ class DsmlRewriter:
 MINIMAX_NS = "]<]minimax[>["
 MM_THINK, MM_THINK_END = "<mm:think>", "</mm:think>"
 THINK_AGAIN = "\x00think\x00"   # MinimaxRewriter -> OutputParser: a reasoning block opens (never in model text)
+THINK_CLOSE = "\x00/think\x00"  # GlimmerRewriter -> OutputParser: a reasoning block closes (never in model text)
 
 
 def may_be_string(schema, defs: dict | None = None, seen: frozenset = frozenset()) -> bool:
@@ -2477,6 +2536,342 @@ class NemoChonkRewriter:
         return "".join(out)
 
 
+class GlimmerRewriter:
+    """Muse Glimmer 1.5 recipient-routed ATEM output rewritten, as it streams, into what OutputParser reads:
+    `to=self<|message|>...<|eom|>` -> `THINK_AGAIN ... </think>`,
+    `to=user|commentary<|message|>...<|eom|>/<|eot|>` -> content text,
+    `to=<tool><|message|><atem:function_calls><atem:invoke name="N"><atem:parameter name="K">V</atem:parameter>...</atem:invoke></atem:function_calls>` ->
+    `<tool_call>N<arg_key>K</arg_key><arg_value>JSON_V</arg_value>...</tool_call>`.
+    Schema-aware coercion keeps string parameter values verbatim (preserving whitespace) and parses scalars/JSON
+    for non-string parameters; unclosed/malformed ATEM falls back cleanly to plain content."""
+
+    _HDR_START = re.compile(r"^[ \t\r\n]*<\|start\|>assistant[ \t\r\n]+to=([^\s<]+)<\|message\|>")
+    _HDR_START_PLAIN = re.compile(r"^[ \t\r\n]*<\|start\|>assistant<\|message\|>")
+    _HDR_BARE = re.compile(r"^[ \t\r\n]*to=([^\s<]+)<\|message\|>")
+    _HDR_MSG_ONLY = re.compile(r"^[ \t\r\n]*<\|message\|>")
+    _INVOKE_OPEN_RE = re.compile(r'<atem:invoke\s+name="[^"]*"\s*>')
+    _INVOKE_RE = re.compile(r'<atem:invoke\s+name="([^"]*)"\s*>(.*?)</atem:invoke>', re.DOTALL)
+    _PARAM_RE = re.compile(r'<atem:parameter\s+name="([^"]*)"\s*>(.*?)</atem:parameter>', re.DOTALL)
+    _TURN_MARKS = ("<|eom|>", "<|eot|>", "<|start|>")
+    _TEXT_MARKS = ("<|eom|>", "<|eot|>", "<|start|>", "<atem:function_calls>")
+    _ATEM_OPEN = "<atem:function_calls>"
+    _ATEM_CLOSE = "</atem:function_calls>"
+
+    def __init__(self, thinking: bool = False, tools: list[dict] | None = None):
+        self.has_tools = bool(tools)
+        self.types: dict[str, dict[str, bool]] = {}
+        for t in tools or []:
+            f = t.get("function", t) if isinstance(t, dict) else {}
+            if not isinstance(f, dict):
+                continue
+            params = f.get("parameters") or {}
+            props = params.get("properties") or {}
+            defs = {**(params.get("definitions") or {}), **(params.get("$defs") or {})}
+            self.types[f.get("name", "")] = {k: may_be_string(v, defs) for k, v in props.items()}
+        self.mode = "think" if thinking else "header"   # header | think | text | tool
+        self.open = bool(thinking)
+        self.in_atem = False
+        self.atem_emitted = False
+        self.tool_from_text = False
+        self.fence = ""
+        self.line = ""
+        self.buf = ""
+
+    def _reset_fence(self) -> None:
+        self.fence = ""
+        self.line = ""
+
+    def _track_text(self, s: str) -> None:
+        for ch in s:
+            if ch == "\n":
+                stripped = self.line.lstrip(" ")
+                if len(self.line) - len(stripped) <= 3:
+                    if not self.fence:
+                        if stripped.startswith("```"):
+                            n = len(stripped) - len(stripped.lstrip("`"))
+                            if "`" not in stripped[n:]:
+                                self.fence = "`" * n
+                        elif stripped.startswith("~~~"):
+                            n = len(stripped) - len(stripped.lstrip("~"))
+                            self.fence = "~" * n
+                    else:
+                        c = self.fence[0]
+                        if stripped.startswith(self.fence) and stripped.rstrip(" \t\r").lstrip(c) == "":
+                            self.fence = ""
+                self.line = ""
+            elif len(self.line) < 64:
+                self.line += ch
+
+    @staticmethod
+    def _is_partial_header(ls: str) -> bool:
+        if not ls:
+            return True
+        if any(tok.startswith(ls) for tok in (
+                "<|eom|>", "<|eot|>", "<|start|>assistant to=",
+                "<|start|>assistant<|message|>", "to=", "<|message|>")):
+            return True
+        if (ls.startswith("<|start|>assistant") or ls.startswith("to=")) and \
+                "<|message|>" not in ls and "\n" not in ls and len(ls) < 160:
+            return True
+        return False
+
+    def _close(self) -> str:
+        if self.open:
+            self.open = False
+            return THINK_CLOSE
+        return ""
+
+    @staticmethod
+    def _hold(text: str, marks: tuple[str, ...]) -> int:
+        keep = 0
+        for m in marks:
+            lim = min(len(text), len(m) - 1)
+            for k in range(lim, keep, -1):
+                if text.endswith(m[:k]):
+                    keep = k
+                    break
+        return keep
+
+    def _coerce(self, tool_name: str, key: str, raw: str) -> str:
+        tmap = self.types.get(tool_name)
+        is_str = tmap.get(key, False) if tmap is not None else False
+        if is_str:
+            return json.dumps(raw, ensure_ascii=False)
+        s = raw.strip()
+        if s:
+            try:
+                v = json.loads(s)
+                if not (isinstance(v, float) and not math.isfinite(v)):
+                    return json.dumps(v, ensure_ascii=False)
+            except ValueError:
+                pass
+        return json.dumps(raw, ensure_ascii=False)
+
+    def _emit_invoke(self, name: str, body: str) -> str:
+        tname = html.unescape(name)
+        parts = [CALL_START, tname]
+        for pm in self._PARAM_RE.finditer(body):
+            k = html.unescape(pm.group(1))
+            v = self._coerce(tname, k, pm.group(2)).replace("<", "\\u003c")
+            parts.append(ARG_KEY + k + ARG_KEY_END + ARG_VAL + v + ARG_VAL_END)
+        parts.append(CALL_END)
+        return "".join(parts)
+
+    def _enter_recipient(self, recip: str) -> str:
+        if recip == "self":
+            self.mode = "think"
+            if not self.open:
+                self.open = True
+                return THINK_AGAIN
+            return ""
+        out = self._close()
+        if recip in ("user", "commentary") or not self.has_tools:
+            self.mode = "text"
+            self._reset_fence()
+        else:
+            self.mode = "tool"
+            self.in_atem = False
+            self.atem_emitted = False
+            self.tool_from_text = False
+        return out
+
+    def _find_first(self, marks: tuple[str, ...]) -> tuple[int, str]:
+        best_i, best_m = -1, ""
+        for m in marks:
+            i = self.buf.find(m)
+            if i >= 0 and (best_i < 0 or i < best_i):
+                best_i, best_m = i, m
+        return best_i, best_m
+
+    def feed(self, text: str) -> str:
+        if not text:
+            return ""
+        self.buf += text
+        out: list[str] = []
+        while self.buf:
+            if self.mode == "header":
+                ls = self.buf.lstrip(" \t\r\n")
+                if ls.startswith("<|eom|>"):
+                    self.buf = ls[7:]
+                    continue
+                if ls.startswith("<|eot|>"):
+                    self.buf = ls[7:]
+                    continue
+                m = self._HDR_START.match(self.buf)
+                if m:
+                    self.buf = self.buf[m.end():]
+                    out.append(self._enter_recipient(m.group(1)))
+                    continue
+                m = self._HDR_START_PLAIN.match(self.buf)
+                if m:
+                    self.buf = self.buf[m.end():]
+                    out.append(self._enter_recipient("user"))
+                    continue
+                m = self._HDR_BARE.match(self.buf)
+                if m:
+                    self.buf = self.buf[m.end():]
+                    out.append(self._enter_recipient(m.group(1)))
+                    continue
+                m = self._HDR_MSG_ONLY.match(self.buf)
+                if m:
+                    self.buf = self.buf[m.end():]
+                    out.append(self._enter_recipient("user"))
+                    continue
+                # Hold while buffer can still complete a turn marker or recipient header.
+                if not ls:
+                    if len(self.buf) < 16:
+                        break
+                elif self._is_partial_header(ls):
+                    break
+                out.append(self._close())
+                self._reset_fence()
+                if ls.startswith("<|start|>"):
+                    # Consume the literal <|start|> as plain text before switching to text mode,
+                    # otherwise text mode immediately bounces back to header mode on the same token.
+                    cut = len(self.buf) - len(ls) + 9
+                    chunk = self.buf[:cut]
+                    self._track_text(chunk)
+                    out.append(chunk)
+                    self.buf = self.buf[cut:]
+                self.mode = "text"
+            elif self.mode == "think":
+                i, mk = self._find_first(self._TURN_MARKS)
+                if i < 0:
+                    keep = self._hold(self.buf, self._TURN_MARKS)
+                    if len(self.buf) > keep:
+                        out.append(self.buf[:len(self.buf) - keep])
+                        self.buf = self.buf[len(self.buf) - keep:]
+                    break
+                if i:
+                    out.append(self.buf[:i])
+                out.append(self._close())
+                self.buf = self.buf[i + (0 if mk == "<|start|>" else len(mk)):]
+                self.mode = "header"
+            elif self.mode == "text":
+                marks = self._TEXT_MARKS if self.has_tools else self._TURN_MARKS
+                i, mk = self._find_first(marks)
+                if i < 0:
+                    keep = self._hold(self.buf, marks)
+                    if len(self.buf) > keep:
+                        chunk = self.buf[:len(self.buf) - keep]
+                        self._track_text(chunk)
+                        out.append(chunk)
+                        self.buf = self.buf[len(self.buf) - keep:]
+                    break
+                if i:
+                    chunk = self.buf[:i]
+                    self._track_text(chunk)
+                    out.append(chunk)
+                if mk == self._ATEM_OPEN:
+                    if self.fence:
+                        self._track_text(self._ATEM_OPEN)
+                        out.append(self._ATEM_OPEN)
+                        self.buf = self.buf[i + len(self._ATEM_OPEN):]
+                        continue
+                    self.buf = self.buf[i:]
+                    self.mode = "tool"
+                    self.in_atem = False
+                    self.atem_emitted = False
+                    self.tool_from_text = True
+                else:
+                    self.buf = self.buf[i + (0 if mk == "<|start|>" else len(mk)):]
+                    self.mode = "header"
+            else:  # self.mode == "tool"
+                if not self.in_atem:
+                    ls = self.buf.lstrip(" \t\r\n")
+                    if not ls:
+                        break
+                    if ls.startswith(self._ATEM_OPEN):
+                        self.buf = ls[len(self._ATEM_OPEN):]
+                        self.in_atem = True
+                        self.atem_emitted = False
+                        continue
+                    if ls.startswith("<|eom|>") or ls.startswith("<|eot|>"):
+                        self.buf = ls[7:]
+                        self.mode = "header"
+                        continue
+                    if ls.startswith("<|start|>"):
+                        self.buf = ls
+                        self.mode = "header"
+                        continue
+                    if any(tok.startswith(ls) for tok in (self._ATEM_OPEN, "<|eom|>", "<|eot|>", "<|start|>")):
+                        break
+                    self.mode = "text"
+                    self._reset_fence()
+                    continue
+                ci = self.buf.find(self._ATEM_CLOSE)
+                m = self._INVOKE_RE.search(self.buf)
+                ti, tmk = self._find_first(self._TURN_MARKS)
+                if m and (ci < 0 or m.start() < ci) and (ti < 0 or m.end() <= ti):
+                    pre = self.buf[:m.start()]
+                    if pre.strip():
+                        out.append(pre)
+                    out.append(self._emit_invoke(m.group(1), m.group(2)))
+                    self.atem_emitted = True
+                    self.buf = self.buf[m.end():]
+                    continue
+                if ci >= 0 and (ti < 0 or ci < ti):
+                    # Do not close on a literal </atem:function_calls> inside an unclosed <atem:invoke>.
+                    if self._INVOKE_OPEN_RE.search(self.buf, 0, ci) is not None:
+                        if ti < 0:
+                            break
+                    else:
+                        pre = self.buf[:ci]
+                        if not self.atem_emitted and (pre.strip() or self.tool_from_text):
+                            lit = self._ATEM_OPEN + pre + self._ATEM_CLOSE
+                            if self.tool_from_text:
+                                self._track_text(lit)
+                            out.append(lit)
+                        elif pre.strip():
+                            if self.tool_from_text:
+                                self._track_text(pre)
+                            out.append(pre)
+                        self.buf = self.buf[ci + len(self._ATEM_CLOSE):]
+                        self.in_atem = False
+                        self.atem_emitted = False
+                        self.mode = "text" if self.tool_from_text else "header"
+                        self.tool_from_text = False
+                        continue
+                if ti >= 0:
+                    pre = self.buf[:ti]
+                    if not self.atem_emitted:
+                        out.append(self._ATEM_OPEN + pre)
+                    elif pre:
+                        out.append(pre)
+                    self.buf = self.buf[ti + (0 if tmk == "<|start|>" else len(tmk)):]
+                    self.in_atem = False
+                    self.atem_emitted = False
+                    self.tool_from_text = False
+                    self.mode = "header"
+                    continue
+                break
+        return "".join(out)
+
+    def finish(self) -> str:
+        out: list[str] = []
+        if self.mode == "think":
+            if self.buf:
+                out.append(self.buf)
+            out.append(self._close())
+        elif self.mode == "header":
+            ls = self.buf.lstrip(" \t\r\n")
+            if ls and not self._is_partial_header(ls):
+                out.append(self.buf)
+            out.append(self._close())
+        else:
+            out.append(self._close())
+            if self.in_atem and not self.atem_emitted:
+                out.append(self._ATEM_OPEN + self.buf)
+            elif self.buf:
+                out.append(self.buf)
+        self.buf = ""
+        self.in_atem = False
+        self.atem_emitted = False
+        self.tool_from_text = False
+        self._reset_fence()
+        return "".join(out)
+
+
 class OutputParser:
     """Incremental parser of the model's text. Feed deltas; get events. A tag split across deltas is held back
     until it is complete, so clients never see `<tool_` or `</thi`."""
@@ -2485,7 +2880,7 @@ class OutputParser:
                  dsml: bool = False, strict_tools: bool = False, single_tool: bool = False, minimax: bool = False,
                  token_only_end: bool = False, unions: bool = False, inkling: bool = False,
                  inkling_note: bool = False, quoted_think_end: bool = False, qwen4: bool = False,
-                 reject_tool_protocol: bool = False, nemochonk: bool = False):
+                 reject_tool_protocol: bool = False, nemochonk: bool = False, glimmer: bool = False):
         self.state = "reasoning" if thinking else "content"
         # token_only_end: the vocabulary has the end of thinking as a token (DeepSeek's), so only that token closes the
         # reasoning - the text "</think>" in it does not (a model that quotes the tag while it talks about it, as in
@@ -2502,11 +2897,12 @@ class OutputParser:
         # both send JSON values, so the parser takes them without the tools' schemas
         self.dsml = DsmlRewriter() if dsml else MinimaxRewriter(tools) if minimax else \
             InklingRewriter(thinking, note=inkling_note) if inkling else \
-            NemoChonkRewriter(thinking, token_only_end=token_only_end) if nemochonk else None
+            NemoChonkRewriter(thinking, token_only_end=token_only_end) if nemochonk else \
+            GlimmerRewriter(thinking, tools=tools) if glimmer else None
         self.buf = ""
         self._call_resume = 0        # where the CALL_END search in call state resumes (see _feed)
         self.lead = False
-        self.schemas = {} if dsml or minimax or inkling or nemochonk else {t.get("name"): t for t in tools or []}
+        self.schemas = {} if dsml or minimax or inkling or nemochonk or glimmer else {t.get("name"): t for t in tools or []}
         # stream_tools: a tool call is also reported while it is being written - "tool_start" (its name and id) as
         # soon as the name is known, then "tool_args" pieces of its JSON arguments (string parameters character by
         # character; other types whole, once complete) - before the final "tool_call".  Without it, a client sees
@@ -2943,8 +3339,24 @@ class OutputParser:
         self.buf += delta
         out: list[Event] = []
         while True:
-            if self.state != "content" and THINK_AGAIN in self.buf:
-                self.buf = self.buf.replace(THINK_AGAIN, "")    # (already reasoning; in a call: not an opening)
+            if self.state == "reasoning" and THINK_AGAIN in self.buf:
+                if self.token_only_end:
+                    self.buf = self.buf.replace(THINK_AGAIN, "")
+                elif self.q4 is None:
+                    te = THINK_CLOSE if isinstance(self.dsml, GlimmerRewriter) else THINK_END
+                    ti = self.buf.find(te)
+                    if ti < 0:
+                        self.buf = self.buf.replace(THINK_AGAIN, "")
+                    elif THINK_AGAIN in self.buf[:ti]:
+                        self.buf = self.buf[:ti].replace(THINK_AGAIN, "") + self.buf[ti:]
+            elif self.state == "call" and THINK_AGAIN in self.buf:
+                ci = self.buf.find(CALL_END, self._call_resume)
+                if ci < 0:
+                    self.buf = self.buf.replace(THINK_AGAIN, "")
+                    self._call_resume = 0
+                elif THINK_AGAIN in self.buf[:ci]:
+                    self.buf = self.buf[:ci].replace(THINK_AGAIN, "") + self.buf[ci:]
+                    self._call_resume = 0
             if self.state == "reasoning":
                 if self.token_only_end:
                     if self.buf:
@@ -2966,9 +3378,10 @@ class OutputParser:
                     self.state, self.lead = "content", how == "think"   # (at a <tool_call>: the call comes next)
                     self.fence, self.line, self.ticks = "", "", 0
                     continue
-                i = self.buf.find(THINK_END)
+                think_end = THINK_CLOSE if isinstance(self.dsml, GlimmerRewriter) else THINK_END
+                i = self.buf.find(think_end)
                 if i < 0:
-                    keep = self._hold(self.buf, (THINK_END,))
+                    keep = self._hold(self.buf, (think_end,))
                     if len(self.buf) > keep:
                         out.append(self._reasoning(self.buf[:len(self.buf) - keep]))
                         self.buf = self.buf[len(self.buf) - keep:]
@@ -2976,7 +3389,7 @@ class OutputParser:
                 if i:
                     out.append(self._reasoning(self.buf[:i]))
                     self.buf = self.buf[i:]
-                after = self.buf[len(THINK_END):]
+                after = self.buf[len(think_end):]
                 if self.quoted_think_end:
                     # GLM can use the same token for a literal and for the protocol boundary.
                     before, quote = self._think_tail[-2:-1], self._think_tail[-1:]
@@ -2984,7 +3397,7 @@ class OutputParser:
                         if not after and not final:
                             return out
                         if after.startswith(quote):
-                            out.append(self._reasoning(THINK_END))
+                            out.append(self._reasoning(think_end))
                             self.buf = after
                             continue
                 self.buf = after
@@ -3040,8 +3453,8 @@ class OutputParser:
                 if i < 0:
                     # Hold a partial tag AND the newlines before it: if a tool call follows, they are dropped,
                     # so emitting them early would make streamed and whole outputs differ.
-                    j = len(self.buf) - self._hold(self.buf, (CALL_START, THINK_END) if self.late_close
-                                                   else (CALL_START,))
+                    j = len(self.buf) - self._hold(self.buf, (CALL_START, THINK_AGAIN, THINK_END) if self.late_close
+                                                   else (CALL_START, THINK_AGAIN))
                     while j > 0 and self.buf[j - 1] == "\n" and self.q4 is None:
                         j -= 1
                     if self.q4 is not None:      # (Qwen4: at most two newlines are the separator)

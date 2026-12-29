@@ -3110,7 +3110,7 @@ def engine_args(cfg: dict) -> list[str]:
                 args[idx + 1] = vis
         else:
             args += ["--gpus", vis]
-    if len(gl) > 1 and "--layer-split" not in args and models.family(cfg) not in ("ik2", "ling"):
+    if len(gl) > 1 and "--layer-split" not in args and models.family(cfg) not in ("ik2", "ling", "glimmer"):
         args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
     # --parallel N: each extra conversation's rings and KV come out of the experts' room, and the prompt path
     # needs its own room there.  On a card the model already fills (Maya-XS leaves ~130 MB) the third
@@ -3876,6 +3876,8 @@ class Service:
                             _special_ids("<|content_model_end_sampling|>") +
                             # Ling-3.2-air ends a turn with <|role_end|>
                             _special_ids("<|role_end|>") +
+                            # Muse Glimmer 1.5 ends a turn with <|eot|>
+                            _special_ids("<|eot|>") +
                             # Hy4-flash with <｜hy_end:..｜> (and would start the next turn with <｜hy_start:..｜>)
                             (_special_ids("<｜hy_end%s｜>" % template.hy4_tag) +
                              _special_ids("<｜hy_start%s｜>" % template.hy4_tag)
@@ -3887,7 +3889,7 @@ class Service:
         # ... and a model that spells a role marker out of ordinary pieces ('<|', 'user', '|>') has ended its turn just
         # the same: the text stops there.  Only markers that are special tokens in this vocabulary count.
         self.stop_texts = [s for s in ("<|user|>", "<|observation|>", "<|endoftext|>", "<｜end▁of▁sentence｜>", "<｜User｜>",
-                                       "[e~[", "]~b]")
+                                       "[e~[", "]~b]", "<|eot|>")
                            if _special_ids(s)]
         # the thinking budget (run config `thinking_budget`, tokens; 0 = none): a reasoning block that reaches it is
         # closed with the template's </think> and the answer follows - GLM at High can plan for 14k+ tokens
@@ -3899,7 +3901,10 @@ class Service:
         self.think_budget_max = 0
         # (MiniMax-M3.1 closes its reasoning with </mm:think>; its vocabulary may hold a plain "</think>" too)
         # (Hy4-flash with its suffixed </think:..>, which the pack's tokenizer names </think> in what the server reads)
-        end = _special_ids("</mm:think>") if getattr(template, "minimax", False) else \
+        # (Muse Glimmer 1.5 uses multi-token `to=self<|message|>...<|eom|>` and shares `<|eom|>` across commentary and
+        #  tool sub-turns, so it has no single unambiguous think_end_id.)
+        end = [] if getattr(template, "glimmer", False) else \
+            _special_ids("</mm:think>") if getattr(template, "minimax", False) else \
             (_special_ids("</think%s>" % template.hy4_tag) or _special_ids("</think>")) \
             if getattr(template, "hy4", False) else (_special_ids("[/THINK]") if getattr(template, "nemochonk", False)
                                                        else _special_ids("</think>"))
@@ -4944,7 +4949,7 @@ class Service:
                   **dict(getattr(self.engine, "info", {}) or {}), "maya_version": MAYA_VERSION,
                   "trained_context": self.trained_context,
                   **({"dspark": self.dspark} if self.dspark is not None else {})}
-        if engine.get("engine_kind") == "nemochonk":
+        if engine.get("engine_kind") in ("nemochonk", "glimmer"):
             # READY reports the capacity of the running engine, including CLI overrides.
             engine["parallel"] = getattr(self.engine, "multi", 0) or 1
         # the drafters on (empty: drafting is off): the Monitor's Speculation says "off", or the draft acceptance
@@ -5176,13 +5181,27 @@ class Service:
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
 
     def _call_openings(self, tools) -> list[list[int]] | None:
-        """Inkling 2, a call to any tool: each tool's name and the call's segment as the model writes them after
-        <|message_model|> (GEN's starts=, the engine's choice among them); None where the engine does not read it."""
+        """Inkling 2 / Muse Glimmer 1.5, a call to any tool: each tool's opening token sequence (GEN's starts=, the
+        engine's choice among them); None where the engine does not read it."""
         if (getattr(self.engine, "info", None) or {}).get("starts") != 1:
             return None
-        seg = (getattr(self.tok, "special_tokens", None) or {}).get("<|content_invoke_tool_json|>")
         names = [t.get("name") for t in tools or [] if isinstance(t, dict) and t.get("name")]
-        if seg is None or not names:
+        if not names:
+            return None
+        if getattr(self.template, "glimmer", False):
+            spec = getattr(self.tok, "special_tokens", None) or {}
+            msg = spec.get("<|message|>")
+            if msg is None:
+                msg = (getattr(self.tok, "ids", None) or {}).get("<|message|>")
+            if msg is None:
+                return None
+            seqs = [self.tok.encode(f" to={n}") + [msg] for n in names]
+            # Stay within maya-glimmer's GL_MAX_START_SEQS (256) / GL_MAX_START_LEN (32) wire limits.
+            if len(seqs) > 256 or any(not q or len(q) > 32 for q in seqs):
+                return None
+            return seqs
+        seg = (getattr(self.tok, "special_tokens", None) or {}).get("<|content_invoke_tool_json|>")
+        if seg is None:
             return None
         return [self.tok.encode(n) + [seg] for n in names]
 
@@ -5250,8 +5269,17 @@ class Service:
                     starts = self._call_openings(tools)
             elif getattr(self.template, "nemochonk", False):
                 prefill = "[TOOL_CALLS]" + (f"{force}[ARGS]" if force else "")
+            elif getattr(self.template, "glimmer", False):
+                prefill = (f" to={force}<|message|><atem:function_calls>\n<atem:invoke name=\"{force}\">\n"
+                           if force else "")
+                if not force:
+                    starts = self._call_openings(tools)
             else:
                 prefill = CALL_START + (force if glm_calls else "\n" + (f"<function={force}>\n" if force else ""))
+        if not prefill and not tools and getattr(self.template, "glimmer", False) and \
+                (kwargs.get("enable_thinking") is False or kwargs.get("reasoning_effort") == "none"):
+            kwargs = {**kwargs, "enable_thinking": False}
+            prefill = " to=user<|message|>"
         if not prefill and not tools and getattr(self.template, "inkling", False) and \
                 kwargs.get("effort_name") != "minimal" and \
                 (kwargs.get("enable_thinking") is False or kwargs.get("reasoning_effort") == "none"):
@@ -5468,7 +5496,8 @@ class Service:
         level included), for measuring its prompt without running it."""
         messages, tools, kw = openai_to_messages(req, deepseek=getattr(self.template, "deepseek", False), glm_dsa=getattr(self.template, "glm_dsa", False), inkling=getattr(self.template, "inkling", False),
                                                  qwen4=getattr(self.template, "qwen4", False),
-                                                 nemochonk=getattr(self.template, "nemochonk", False))
+                                                 nemochonk=getattr(self.template, "nemochonk", False),
+                                                 glimmer=getattr(self.template, "glimmer", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
         if req.get("strata_mcp") is True and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
@@ -5972,6 +6001,8 @@ class Service:
             call_end = "</tool_calls%s>" % self.template.hy4_tag
         elif getattr(self.template, "nemochonk", False):
             call_end = "</s>"
+        elif getattr(self.template, "glimmer", False):
+            call_end = "</atem:function_calls>"
         out = {}
         for key, rep in blocked.items():
             call = {"id": "call_loop_guard", "type": "function",
@@ -6361,7 +6392,8 @@ class Service:
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
             # is the answer's, not the reasoning's; NemoChonk opens its reasoning itself with [THINK])
             nemochonk = getattr(self.template, "nemochonk", False)
-            t_init = False if (nemochonk and in_thinking is None) else (
+            glimmer = getattr(self.template, "glimmer", False)
+            t_init = False if ((nemochonk or glimmer) and in_thinking is None) else (
                 thinking if in_thinking is None else thinking and in_thinking)
             return OutputParser(thinking=t_init, tools=tools,
                                 stream_tools=True, dsml=getattr(self.template, "deepseek", False),
@@ -6372,6 +6404,7 @@ class Service:
                                 minimax=getattr(self.template, "minimax", False),
                                 inkling=getattr(self.template, "inkling", False),
                                 nemochonk=nemochonk,
+                                glimmer=glimmer,
                                 strict_tools=responses, single_tool=single_tool,
                                 unions=getattr(self.template, "glm_dsa", False), inkling_note=note,
                                 qwen4=getattr(self.template, "qwen4", False),
@@ -8182,11 +8215,12 @@ def make_handler(svc: Service):
             svc.check_request(oreq)
             messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                      qwen4=getattr(svc.template, "qwen4", False),
-                                                     nemochonk=getattr(svc.template, "nemochonk", False))
+                                                     nemochonk=getattr(svc.template, "nemochonk", False),
+                                                     glimmer=getattr(svc.template, "glimmer", False))
             max_new = int(oreq.get("max_tokens") or 0)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq))
-            if kw.get("_prefill"):
-                oreq = {**oreq, "_prefill": kw["_prefill"], "_starts": kw.get("_starts")}
+            if kw.get("_prefill") or kw.get("_starts"):
+                oreq = {**oreq, "_prefill": kw.get("_prefill") or "", "_starts": kw.get("_starts")}
             oreq = {**oreq, "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume"),
                     "_think_max": kw.get("_think_max"),         # (GLM-5.3: Max's long budget, Service.asked_max)
                     "_think_after": kw.get("_think_after")}      # (Inkling 2: what may follow a closed thinking)
@@ -8543,7 +8577,8 @@ def make_handler(svc: Service):
                     if getattr(svc.template, "forced_thinking", False):
                         rec["reasoning_effort"] = QWEN_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
                     if getattr(svc.template, "hy4", False) or getattr(svc.template, "ling", False) or \
-                            getattr(svc.template, "qwen4", False) or getattr(svc.template, "nemochonk", False):
+                            getattr(svc.template, "qwen4", False) or getattr(svc.template, "nemochonk", False) or \
+                            getattr(svc.template, "glimmer", False):
                         rec["reasoning_effort"] = svc.template.effort_shown(svc.default_effort) or \
                             rec["reasoning_effort"]
                 # Hy4-flash alone: its two levels (the page offers these and no others)
@@ -9107,7 +9142,8 @@ def make_handler(svc: Service):
             # Shared thinking defaults must be resolved by the same normalizer as request values.
             messages, tools, kw = openai_to_messages(sampling, glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                      qwen4=getattr(svc.template, "qwen4", False),
-                                                     nemochonk=getattr(svc.template, "nemochonk", False))
+                                                     nemochonk=getattr(svc.template, "nemochonk", False),
+                                                     glimmer=getattr(svc.template, "glimmer", False))
             max_new = int(sampling.get("max_completion_tokens") or sampling.get("max_tokens") or 0)
             events = None
             svc.embeddings.path = None
@@ -9116,8 +9152,8 @@ def make_handler(svc: Service):
                     raise ValueError("generation was cancelled before preparation")
                 ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, cancel=cancel,
                                                      guard=svc._loop_guard_on(sampling))
-                if kw.get("_prefill"):
-                    sampling["_prefill"] = kw["_prefill"]
+                if kw.get("_prefill") or kw.get("_starts"):
+                    sampling["_prefill"] = kw.get("_prefill") or ""
                     sampling["_starts"] = kw.get("_starts")
                 sampling["_blocked"] = kw.get("_blocked")
                 sampling["_think_resume"] = kw.get("_think_resume")
@@ -9145,7 +9181,8 @@ def make_handler(svc: Service):
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                      qwen4=getattr(svc.template, "qwen4", False),
-                                                     nemochonk=getattr(svc.template, "nemochonk", False))
+                                                     nemochonk=getattr(svc.template, "nemochonk", False),
+                                                     glimmer=getattr(svc.template, "glimmer", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
@@ -9159,8 +9196,8 @@ def make_handler(svc: Service):
             turn_mark("prepare_start")
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
             turn_mark("prepared")
-            if kw.get("_prefill"):                             # a required tool call starts the answer
-                req = {**req, "_prefill": kw["_prefill"], "_starts": kw.get("_starts")}
+            if kw.get("_prefill") or kw.get("_starts"):        # a required tool call starts the answer
+                req = {**req, "_prefill": kw.get("_prefill") or "", "_starts": kw.get("_starts")}
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
             req = {**req, "_think_resume": kw.get("_think_resume")}
             req = {**req, "_think_max": kw.get("_think_max")}          # (GLM-5.3: Max's long budget, Service.asked_max)
@@ -9273,11 +9310,12 @@ def make_handler(svc: Service):
             svc.check_request(req)                             # a bad sampling field: a 400, now
             messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                         qwen4=getattr(svc.template, "qwen4", False),
-                                                        nemochonk=getattr(svc.template, "nemochonk", False))
+                                                        nemochonk=getattr(svc.template, "nemochonk", False),
+                                                        glimmer=getattr(svc.template, "glimmer", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
-            if kw.get("_prefill"):                             # a required tool call starts the answer
-                req = {**req, "_prefill": kw["_prefill"], "_starts": kw.get("_starts")}
+            if kw.get("_prefill") or kw.get("_starts"):        # a required tool call starts the answer
+                req = {**req, "_prefill": kw.get("_prefill") or "", "_starts": kw.get("_starts")}
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
             req = {**req, "_think_resume": kw.get("_think_resume")}
             req = {**req, "_think_max": kw.get("_think_max")}          # (GLM-5.3: Max's long budget, Service.asked_max)
@@ -10167,7 +10205,8 @@ def main() -> int:
         if getattr(svc.template, "forced_thinking", False):   # (CYBER-FROST: Qwen's words, low / medium / xhigh)
             level = QWEN_EFFORT.get(level, level)
         if getattr(svc.template, "hy4", False) or getattr(svc.template, "ling", False) or \
-                getattr(svc.template, "qwen4", False) or getattr(svc.template, "nemochonk", False):
+                getattr(svc.template, "qwen4", False) or getattr(svc.template, "nemochonk", False) or \
+                getattr(svc.template, "glimmer", False):
             level = svc.template.effort_shown(svc.default_effort) or level
         print(f"[maya] thinking level when a request names none: {level}"
               f"{'' if level in (svc.default_effort, f'{svc.default_effort} of 100') else f' (the config says {svc.default_effort})'}",
@@ -10229,7 +10268,7 @@ def main() -> int:
         tc_src = target_p if (models.family(cfg) == "ling" and target_p.is_file()) else svc.model_dir
         threading.Thread(target=lambda: setattr(svc, "trained_context", trained_context(tc_src)),
                          daemon=True).start()
-    elif models.family(cfg) in ("qwen4moe", "nemochonk"):  # (Qwen4 / NemoChonk: the GGUF/FITQ file read in place, --model)
+    elif models.family(cfg) in ("qwen4moe", "nemochonk", "glimmer"):  # (Qwen4 / NemoChonk / Glimmer: GGUF/FITQ read in place, --model)
         mf = next((f for f in ("--model", "--gguf", "-m") if f in args[:-1]), None)
         if mf:
             svc.model_dir = Path(args[args.index(mf) + 1]).resolve().parent

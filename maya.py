@@ -1040,6 +1040,20 @@ NEMOCHONK_IDX_Q8_ROW = 136
 NEMOCHONK_KEPT_FLAGS = ("--cpu-threads", "--reserve-gb", "--prefill-chunk", "--ram-gb", "--expert-cache",
                         "--layer-split", "--eos", "--spec-min-p", "--kv-streaming", "--kv-resident")
 
+# Muse Glimmer 1.5 (the "glimmer" family, engine maya-glimmer): native FQ4 W4A8 / --int4 W4A4 + SWA-2048 + Global Q4_1
+# KV + DFlash-2 B=16 drafter; NVIDIA Ampere+ (sm_80+, Blackwell sm_120a TMA) and AMD HIP; local GGUF read in place.
+import glimmer_setup as GLS  # noqa: E402  (tools/)
+GLIMMER = Q.MODEL["glimmer"]
+GLIMMER_SHOWN = Q.SHOWN["glimmer"]
+GLIMMER_EXE = BUILD / ("maya-glimmer.exe" if WIN else "maya-glimmer")
+GLIMMER_MIN_CC = GLS.GLIMMER_MIN_CC
+GLIMMER_MODEL_NAME = GLS.GLIMMER_MODEL_NAME
+GLIMMER_DIR = GLS.GLIMMER_DIR
+GLIMMER_CONTEXTS = GLS.GLIMMER_CONTEXTS
+GLIMMER_DEFAULT_CONTEXT = GLS.GLIMMER_DEFAULT_CONTEXT
+GLIMMER_KEPT_FLAGS = ("--reserve-gb", "--prefill-chunk", "--kv-tokens", "--kv-gb", "--eos", "--draft-max", "--draft-cum")
+GLIMMER_KEPT_SWITCHES = ("--int4", "--no-w4a8", "--draft-widths", "--no-graphs", "--no-slots")   # (no value: keep_args is for pairs)
+
 
 def nemochonk_normalize_kv(kv: str | None) -> str:
     return NCKV.normalize(kv or "auto")
@@ -1093,6 +1107,8 @@ def exe_for_target(target: str) -> Path:
         return BUILD / ("maya-qwen4moe.exe" if WIN else "maya-qwen4moe")
     if target == "maya-nemochonk":
         return BUILD / ("maya-nemochonk.exe" if WIN else "maya-nemochonk")
+    if target == "maya-glimmer":
+        return BUILD / ("maya-glimmer.exe" if WIN else "maya-glimmer")
     return {"maya": EXE, "maya-ds4": DS4_EXE, "maya-mm3": MM3_EXE, "maya-hy4": HY4_EXE, "maya-ik2": IK2_EXE}[target]
 GLM_ARCHS = ("glm5-next", "glm5next")             # llama.cpp's spelling and unsloth's
 
@@ -1308,11 +1324,12 @@ def select_build_backend(backend: str) -> None:
     """Separate build folders and stamps prevent reusing a binary from the other backend.  cpu: the Qwen4 engine
     built without a GPU backend (MAYA_QWEN4MOE_ONLY, compile_engine_qwen4moe_cpu), for a PC with no GPU its GPU build
     takes - no other engine of Maya is built there."""
-    global BUILD, EXE, STAMP, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE, QWEN4_EXE, NEMOCHONK_EXE
+    global BUILD, EXE, STAMP, DS4_EXE, MM3_EXE, HY4_EXE, IK2_EXE, LING_EXE, QWEN4_EXE, NEMOCHONK_EXE, GLIMMER_EXE
     BUILD = ROOT / {"hip": "build-hip", "metal": "build-metal", "intel": "build-sycl", "cpu": "build-cpu"}.get(
         backend, "build")
     QWEN4_EXE = BUILD / ("maya-qwen4moe.exe" if WIN else "maya-qwen4moe")
     NEMOCHONK_EXE = BUILD / ("maya-nemochonk.exe" if WIN else "maya-nemochonk")
+    GLIMMER_EXE = BUILD / ("maya-glimmer.exe" if WIN else "maya-glimmer")
     EXE = BUILD / ("maya-metal" if backend == "metal" else "maya.exe" if WIN else "maya")
     DS4_EXE = BUILD / ("maya-ds4.exe" if WIN else "maya-ds4")
     MM3_EXE = BUILD / ("maya-mm3.exe" if WIN else "maya-mm3")
@@ -1753,8 +1770,11 @@ def choose_hip_gpus(a, usable: list, ik2: bool = False, ds4: bool = False) -> li
     return opts[pick]
 
 
+GLIMMER_HIP_ARCHS = ("gfx1100", "gfx1101", "gfx1102", "gfx1150", "gfx1151")
+
+
 def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False, ds4: bool = False,
-                 layout_eligible: bool = False) -> dict:
+                 layout_eligible: bool = False, glimmer: bool = False) -> dict:
     """a.gpus_before: the GPUs this model's config ran on - a setup again without --gpu / --gpus keeps them."""
     if not WIN and (not sys.platform.startswith("linux") or S.is_wsl()):
         fail("Maya's HIP backend runs on native Linux or Windows")
@@ -1769,9 +1789,12 @@ def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False, ds4: boo
     root, bindir = windows_rocm() if WIN else (None, None)
     hipinfo = hip_info(bindir) if WIN else None
     found = S.amd_gpus(hipinfo) if WIN else S.amd_gpus()
-    usable = [g for g in found if g["arch"] in HIP_ARCHS + HIP_ARCHS_UNVALIDATED + HIP_ARCHS_WAVE64]
+    allowed_archs = GLIMMER_HIP_ARCHS if glimmer else (HIP_ARCHS + HIP_ARCHS_UNVALIDATED + HIP_ARCHS_WAVE64)
+    usable = [g for g in found if g["arch"] in allowed_archs]
     for g in found:
-        say(f"    {gpu_label(g)} - " + ("can be used" if g in usable else "not supported by Maya's HIP build"))
+        say(f"    {gpu_label(g)} - " + ("can be used" if g in usable else
+            ("not supported by maya-glimmer HIP (needs RDNA3/3.5 gfx1100/1101/1102/1150/1151)" if glimmer
+             else "not supported by Maya's HIP build")))
     if not usable:
         drm = [] if (WIN or found) else S.amd_drm_cards()
         if drm:
@@ -1779,6 +1802,9 @@ def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False, ds4: boo
             fail(f"no AMD GPU found in KFD (/sys/class/kfd/kfd/topology/nodes), though /sys/class/drm lists {seen}",
                  "Maya's Linux AMD path needs the amdgpu kernel driver with KFD enabled (CONFIG_HSA_AMD; in a "
                  "container, expose /sys/class/kfd and /dev/kfd) - see docs/AMD_MAYA.md")
+        if glimmer:
+            fail(f"no supported AMD GPU found for {GLIMMER_SHOWN}",
+                 "maya-glimmer HIP requires RDNA3/3.5 wave32 WMMA (gfx1100, gfx1101, gfx1102, gfx1150, gfx1151)")
         fail("no supported AMD GPU found", "this port targets RX 7900 XT / XTX (gfx1100), RX 9070 / AI PRO R9700 "
              "(gfx1201), and Strix Halo / Gorgon Halo, Radeon 8050S / 8060S / 8065S (gfx1151); experimental, not "
              "validated yet: RX 9060 XT (gfx1200), RX 6700 XT (gfx1031), RX 6800 / 6900, Radeon PRO V620 / W6800 "
@@ -1790,6 +1816,8 @@ def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False, ds4: boo
     elif WIN and len(found) > 1 and any(g.get("source") == "registry" for g in found):
         warn("these GPU numbers are Windows' order (ROCm's hipInfo was not found): HIP's own can differ")
     kept = None if (a.gpus or a.gpu is not None) else gpus_before(getattr(a, "gpus_before", None), usable)
+    if glimmer and kept and len(kept) > 1:
+        kept = None
     compare_layout = (ds4 and layout_eligible and not WIN and getattr(a, "ds4_calibrate_layout", False)
                       and not a.gpus and a.gpu is None and 1 < len(usable) <= MAX_GPUS
                       and sum(hip_unified_memory(g) for g in usable) == 1)
@@ -1806,19 +1834,32 @@ def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False, ds4: boo
             want = [int(x) for x in str(a.gpus).split(",") if x.strip()]
         except ValueError:
             fail(f"--gpus takes GPU numbers as --check shows them, e.g. --gpus 0,1, not {a.gpus!r}")
-        if not 2 <= len(want) <= MAX_GPUS or len(set(want)) != len(want):
-            fail("Maya's HIP port runs on one GPU or splits the model across two or more: --gpu 0, or --gpus 0,1,2,3")
-        picked = [next((g for g in usable if g["index"] == i), None) for i in want]
-        for i, g in zip(want, picked):
-            if g is None:
-                fail(f"GPU {i} is not a supported AMD card")
-        # A mixed pair puts the discrete GPU first and the unified-memory APU last.
-        chosen = sorted(picked, key=lambda g: (hip_unified_memory(g), -g["vram_gb"]))
+        if glimmer:
+            if len(want) != 1:
+                fail(f"{GLIMMER_SHOWN} runs on one GPU (got --gpus {a.gpus})",
+                     "pass a single GPU with --gpu N (or --gpus N)")
+            one = next((g for g in usable if g["index"] == want[0]), None)
+            if one is None:
+                fail(f"GPU {want[0]} is not a supported AMD card for {GLIMMER_SHOWN}")
+            chosen = [one]
+        else:
+            if not 2 <= len(want) <= MAX_GPUS or len(set(want)) != len(want):
+                fail("Maya's HIP port runs on one GPU or splits the model across two or more: --gpu 0, or --gpus 0,1,2,3")
+            picked = [next((g for g in usable if g["index"] == i), None) for i in want]
+            for i, g in zip(want, picked):
+                if g is None:
+                    fail(f"GPU {i} is not a supported AMD card")
+            # A mixed pair puts the discrete GPU first and the unified-memory APU last.
+            chosen = sorted(picked, key=lambda g: (hip_unified_memory(g), -g["vram_gb"]))
     elif a.gpu is not None:
         one = next((g for g in usable if g["index"] == a.gpu), None)
         if one is None:
-            fail(f"GPU {a.gpu} is not a supported AMD card")
+            fail(f"GPU {a.gpu} is not a supported AMD card" + (f" for {GLIMMER_SHOWN}" if glimmer else ""))
         chosen = [one]
+    elif glimmer and len(usable) >= 2:
+        big = sorted(usable, key=lambda g: (-round(float(g.get("vram_gb") or 0)), g["index"]))
+        chosen = [big[0]]
+        ok(f"GPU: {gpu_label(chosen[0])} - {GLIMMER_SHOWN} runs on one GPU (--gpu N picks another)")
     elif len(usable) >= 2:
         chosen = choose_hip_gpus(a, usable, ik2=ik2, ds4=ds4)
     else:
@@ -1830,7 +1871,7 @@ def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False, ds4: boo
         if missing and not installed and (root is None or not getattr(a, "check", False)):   # (--check: says so below)
             install_rocm(a, chosen)
             return check_hip_pc(a, installed=True, text_only=text_only, ik2=ik2, ds4=ds4,
-                                layout_eligible=layout_eligible)
+                                layout_eligible=layout_eligible, glimmer=glimmer)
         if root is None:
             fail("AMD's ROCm SDK for Windows was not found after its install", f"run {ME} again")
         if missing:
@@ -2817,6 +2858,9 @@ def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "", before=None) -
         if not 1 <= len(want) <= MAX_GPUS or len(set(want)) != len(want):
             fail(f"Maya runs on one GPU or splits the model's layers across up to {MAX_GPUS}: --gpu 0, or "
                  "--gpus 0,1,2,3 (each number once)")
+        if family == "glimmer" and len(want) > 1:
+            fail(f"{GLIMMER_SHOWN} runs on one GPU (got --gpus {a.gpus})",
+                 "pass a single GPU with --gpu N (or --gpus N)")
         for i in want:
             if i not in byid or int(byid[i]["arch"]) < min_cc:
                 fail(f"GPU {i} cannot be used" + ("" if i in byid else " (not found)"),
@@ -2827,6 +2871,13 @@ def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "", before=None) -
              f"it needs an NVIDIA GPU of compute capability {min_cc / 10:.1f} or newer (" +
              ("V100 and newer; Pascal - Tesla P40 / P100, GTX 10 - is experimental)" if min_cc < 80 else
               "RTX 30 / A100 and newer)"))
+    if family == "glimmer":
+        # Muse Glimmer 1.5 (maya-glimmer) runs on a single GPU (Ampere+ or AMD RDNA3/3.5).
+        big = sorted(usable, key=lambda g: (-round(g["vram_gb"]), g["index"]))
+        one = [byid[kept[0]]] if kept and len(kept) == 1 else big[:1]
+        if len(usable) > 1:
+            ok(f"GPU: {gpu_label(one[0])} - {GLIMMER_SHOWN} runs on one GPU (--gpu N picks another)")
+        return one
     if family == "ik2":
         # (Inkling-2-Mini: one GPU, or two on Linux - the larger first, it holds the dense weights and the cache; the
         #  second takes the experts the first does not hold.  Recommended: one where the largest holds every expert
@@ -3012,10 +3063,11 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         if ik2:
             return check_hip_pc(a, text_only=False, ik2=True)
         return check_hip_pc(a, text_only=not (mm3 or hy4 or family in ("ling", "qwen4moe", "nemochonk")),
-                            **({"ds4": True, "layout_eligible": gguf} if family == "deepseek" else {}))
+                            **({"ds4": True, "layout_eligible": gguf} if family == "deepseek" else {}),
+                            **({"glimmer": True} if family == "glimmer" else {}))
     if a.backend == "metal":
         if family != "glm":
-            fail(f"Maya's setup runs GLM-5.3-Flash only on a Mac (not {ds4 and DS4 or mm3 and MM3 or hy4 and HY4 or family == 'qwen4moe' and QWEN4_SHOWN or family == 'nemochonk' and NEMOCHONK_SHOWN or QWEN_SHOWN})",
+            fail(f"Maya's setup runs GLM-5.3-Flash only on a Mac (not {ds4 and DS4 or mm3 and MM3 or hy4 and HY4 or family == 'qwen4moe' and QWEN4_SHOWN or family == 'nemochonk' and NEMOCHONK_SHOWN or family == 'glimmer' and GLIMMER_SHOWN or QWEN_SHOWN})",
                  (f"{MM3} has an experimental Metal engine (maya-metal-mm3) that you build and start by hand: "
                   "see docs/METAL.md; " if mm3 else "")
                  + "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
@@ -3034,8 +3086,8 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
     found = S.gpus()
     min_cc = ((DS4_GGUF_MIN_CC if gguf else DS4_MIN_CC) if ds4 else (MM3_GGUF_MIN_CC if gguf else mm3_min_cc()) if mm3
               else QWEN_MIN_CC if family == "qwen" else qwen4_min_cc(found) if family == "qwen4moe"
-              else nemochonk_min_cc(found) if family == "nemochonk" else HY4_MIN_CC if hy4
-              else IK2_MIN_CC if ik2 else MIN_CC)
+              else nemochonk_min_cc(found) if family == "nemochonk" else GLIMMER_MIN_CC if family == "glimmer"
+              else HY4_MIN_CC if hy4 else IK2_MIN_CC if ik2 else MIN_CC)
     if family in ("qwen4moe", "nemochonk"):            # (maya-qwen4moe / maya-nemochonk compute on the CPU too: a PC
         usable = [g for g in found if int(g["arch"]) >= min_cc]   #  with no GPU their build takes runs them there, slower)
         if not usable:
@@ -3106,7 +3158,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
     elif any(g.get("unified_memory") for g in chosen):
         say("  the GPU's memory is the system's RAM: the engine fills it with the most-used experts and leaves the "
             "rest to the RAM tier and the SSD, so the free RAM at the start is what the pool can take")
-    if vram < 23 and not ds4 and not mm3 and family not in ("qwen", "qwen4moe", "hy4", "ik2", "nemochonk"):
+    if vram < 23 and not ds4 and not mm3 and family not in ("qwen", "qwen4moe", "hy4", "ik2", "nemochonk", "glimmer"):
         # one small card: can any GLM-5.3-Flash quant start on it at all (glm_fit_verdict)?  Where none can, say so
         # here - the model's choice (step 2) then stops before any download
         try:
@@ -3386,7 +3438,7 @@ def setup_title(cfg: dict) -> str:
 # parallel_ok). Qwen4 and Mistral 5 Nano keep one sequence per chat. Nano also verifies drafts per sequence. Hy4-Flash
 # (maya-hy4 --parallel) keeps a cache set and answer state per conversation and decodes one step of each in turn
 # (layer split; refuses --tp above 1, --gpu-fetch, --snap-every, --kv-spill and HY4_KV_GROW; helper split works).
-PARALLEL_FAMILIES = ("glm", "deepseek", "minimax", "qwen4moe", "nemochonk", "hy4")
+PARALLEL_FAMILIES = ("glm", "deepseek", "minimax", "qwen4moe", "nemochonk", "hy4", "glimmer")
 
 
 def parallel_ok(a, family: str, cfg: dict | None = None) -> bool:
@@ -3420,7 +3472,8 @@ def choose_family(a, prev: dict) -> str:
     if a.model:
         return "deepseek" if a.model == DS4 else "minimax" if a.model == MM3 else "qwen" if a.model == QWEN else \
             "hy4" if a.model in (HY4, HY41) else "ik2" if a.model == IK2 else "ling" if a.model == LING else \
-            "qwen4moe" if a.model == QWEN4 else "nemochonk" if a.model == NEMOCHONK else "glm"
+            "qwen4moe" if a.model == QWEN4 else "nemochonk" if a.model == NEMOCHONK else \
+            "glimmer" if a.model == GLIMMER else "glm"
     if getattr(a, "qwen_quant", None):                 # (--qwen-quant alone: Qwen's files named)
         return "qwen"
     if getattr(a, "hy4_quant", None):                  # (--hy4-quant alone: Hy4-Flash's)
@@ -3434,6 +3487,8 @@ def choose_family(a, prev: dict) -> str:
     fam = qwen4_family(getattr(a, "model_dir", None)) or qwen4_family(getattr(a, "gguf_dir", None))
     if fam:
         return fam
+    if GLS.find_glimmer_files(getattr(a, "model_dir", None))[0] or GLS.find_glimmer_files(getattr(a, "gguf_dir", None))[0]:
+        return "glimmer"
     metal = getattr(a, "backend", None) == "metal"
     if a.gguf_dir or a.draft or (metal and not a.model_dir):     # (Metal runs GLM only: no question)
         return "glm"
@@ -3517,6 +3572,9 @@ def choose_family(a, prev: dict) -> str:
     if default == "nemochonk" or any(map(nemochonk_published, NEMOCHONK_QUANTS)):
         rows.append((NEMOCHONK_SHOWN, None, nemochonk_about()))
         keys += ("nemochonk",)
+    # Muse Glimmer 1.5 (maya-glimmer): native FQ4 W4A8 / --int4 W4A4 + DFlash-2 engine for local GGUFs
+    rows.append((GLIMMER_SHOWN, None, GLS.about()))
+    keys += ("glimmer",)
     # Inkling-2-Mini, after it (PR #1095) - Linux, one NVIDIA GPU of 8 GB or more or an AMD one of 12 GB
     # (Inkling-2-Small just before it: the same engine, its own files - the "ik2" family, Small's file set)
     rows.append((IK2_SMALL_SHOWN, None, ik2_about(small=True)))
@@ -4716,7 +4774,7 @@ def compile_engine_qwen4moe_cpu(llama: Path, src: str, target: str = "maya-qwen4
 
 
 ENGINE_TARGETS = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-ik2", "maya-ling", "maya-qwen4moe",
-                  "maya-nemochonk")
+                  "maya-nemochonk", "maya-glimmer")
 
 
 def target_of_exe(exe) -> str | None:
@@ -5085,9 +5143,11 @@ def refresh_engine(cfg: dict) -> None:
     target = "maya-ds4" if exe == DS4_EXE.resolve() else "maya-mm3" if exe == MM3_EXE.resolve() else \
         "maya-hy4" if exe == HY4_EXE.resolve() else "maya-ik2" if exe == IK2_EXE.resolve() else \
         "maya-ling" if exe == LING_EXE.resolve() else "maya-qwen4moe" if exe == QWEN4_EXE.resolve() else \
-        "maya-nemochonk" if exe == NEMOCHONK_EXE.resolve() else "maya"
+        "maya-nemochonk" if exe == NEMOCHONK_EXE.resolve() else \
+        "maya-glimmer" if exe == GLIMMER_EXE.resolve() else "maya"
     if not meta or exe not in (EXE.resolve(), DS4_EXE.resolve(), MM3_EXE.resolve(), HY4_EXE.resolve(),
-                               IK2_EXE.resolve(), LING_EXE.resolve(), QWEN4_EXE.resolve(), NEMOCHONK_EXE.resolve()):
+                               IK2_EXE.resolve(), LING_EXE.resolve(), QWEN4_EXE.resolve(), NEMOCHONK_EXE.resolve(),
+                               GLIMMER_EXE.resolve()):
         return
     src = S.source_hash(S.ENGINE_SOURCES)
     if meta.get("src") == src and target in (meta.get("targets") or ["maya"]):
@@ -7524,7 +7584,7 @@ DISPLAY_MIB = 1536
 
 # Maya's engines as the GPU's process list names them (and the names they had before the rename)
 ENGINE_PROCESSES = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "maya-ik2", "maya-ling", "maya-glm-helper", "strata", "strata-ds4")
-ENGINE_PROCESSES += ("maya-qwen4moe", "maya-nemochonk")   # (Qwen4-35B-A3B and NemoChonk engines)
+ENGINE_PROCESSES += ("maya-qwen4moe", "maya-nemochonk", "maya-glimmer")   # (Qwen4, NemoChonk, Glimmer engines)
 
 
 def maya_engines_on(cfg: dict) -> list:
@@ -8995,11 +9055,12 @@ def server_command(cfg_path: Path, a) -> tuple:
     ling = config_family(cfg) == "ling"                # (maya-ling too: --gguf, the file or its first shard)
     q4 = config_family(cfg) == "qwen4moe"              # (maya-qwen4moe too: --model, its GGUF read in place)
     nc = config_family(cfg) == "nemochonk"             # (maya-nemochonk too: --model, its GGUF read in place)
-    flag = (("--gguf" if metal else "--glm-pack") if config_family(cfg) == "glm" else "--model" if ik2 or q4 or nc else
+    gl = config_family(cfg) == "glimmer"               # (maya-glimmer too: --model, its GGUF read in place)
+    flag = (("--gguf" if metal else "--glm-pack") if config_family(cfg) == "glm" else "--model" if ik2 or q4 or nc or gl else
             "--gguf" if ling else "--pack")            # (maya-ds4 and maya-mm3: --pack)
     pack = Path(args[args.index(flag) + 1]) if flag in args[:-1] else None       # (Metal: the first GGUF file)
     for p, what in ((Path(cfg.get("exe", "")), "the engine"),
-                    (pack, "the model's GGUF file" if metal or ik2 or ling or q4 or nc else "the pack"),
+                    (pack, "the model's GGUF file" if metal or ik2 or ling or q4 or nc or gl else "the pack"),
                     (Path(cfg.get("tokenizer", "")) / "vocab.json", "the tokenizer")):
         if p is None or not p.exists():
             fail(f"{cfg_path.name}: {what} is missing ({p})", f"run {ME} --setup to repair it")
@@ -9303,8 +9364,8 @@ REPORT_LINES = re.compile(r"glm fast:|glm prefill: (?:CUDA|HIP)|glm split|glm st
                           r"^(?:prompt|decode): \d+ tokens in |^decode per token:|^decode (?:reads|left out)|^dspark|"
                           # maya-mm3's: where the model went (its --serve start) and each answer's prompt / decode speed
                           r"^maya-mm3:|^maya mm3 serve: (?:prompt|DSpark) |^maya-hy4:|^hy4 |^maya-ling:|^ling |"
-                          # maya-qwen4moe's and maya-nemochonk's: where the model went and each answer's prompt / decode speed
-                          r"^maya-qwen4moe:|^qwen4moe serve: |^maya-nemochonk:|^nemochonk serve: |"
+                          # maya-qwen4moe's, maya-nemochonk's and maya-glimmer's: where the model went and each answer's prompt / decode speed
+                          r"^maya-qwen4moe:|^qwen4moe serve: |^maya-nemochonk:|^nemochonk serve: |^maya-glimmer:|^glimmer serve: |"
                           # the Monitor's GPU readings: a reading that failed, a reader that stopped and why
                           r"^\[maya\] (?:a GPU reading failed|the GPU readings)",
                           re.I)
@@ -9520,7 +9581,7 @@ def bench_exe(cfg: dict) -> Path:
     exe_for_target every build step uses, so this can't drift out of sync with either."""
     return exe_for_target({"deepseek": "maya-ds4", "minimax": "maya-mm3", "hy4": "maya-hy4",
                            "ik2": "maya-ik2", "ling": "maya-ling", "qwen4moe": "maya-qwen4moe",
-                           "nemochonk": "maya-nemochonk"}.get(config_family(cfg), "maya"))
+                           "nemochonk": "maya-nemochonk", "glimmer": "maya-glimmer"}.get(config_family(cfg), "maya"))
 
 
 
@@ -9556,6 +9617,13 @@ def bench_chat(family: str, tokenizer_dir: Path):
             tpl = ChatTemplate(tpl_p)
             return lambda q: tpl.render([{"role": "user", "content": q}], enable_thinking=False)
         return "<role>SYSTEM</role>detailed thinking off<|role_end|><role>HUMAN</role>{}<|role_end|><role>ASSISTANT</role>\n<think></think>".format
+    if family == "glimmer":    # (Muse Glimmer 1.5: ATEM template, answer routed directly to user when thinking off)
+        from serve.frontend import ChatTemplate
+        path = Path(tokenizer_dir) / "chat_template.jinja"
+        if not path.exists():
+            fail(f"the model's chat template is missing ({path})", f"run {ME} --setup to extract the tokenizer again")
+        tpl = ChatTemplate(path)
+        return lambda q: tpl.render([{"role": "user", "content": q}], enable_thinking=False) + " to=user<|message|>"
     if family == "qwen":       # (Qwen's turns, the think block closed: the answer itself)
         return "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n".format
     if family == "qwen4moe":   # (Qwen4: its template with thinking off - the effort system turn, <think></think>)
@@ -10166,6 +10234,8 @@ def _set_up(a, prev: dict) -> Path | None:
         return set_up_qwen4moe(a, prev)
     if family == "nemochonk":
         return set_up_nemochonk(a, prev)
+    if family == "glimmer":
+        return set_up_glimmer(a, prev)
     inst = prev.get("installer") or {}
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
@@ -17108,6 +17178,137 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
     return cfg_path
 
 
+def write_config_glimmer(a, pc: dict, meta: dict | None, gguf: Path, draft: Path | None, tok: Path, ctx: int,
+                         kv: str, drafting: str, models_root: Path, home: Path, prev: dict) -> Path:
+    """Write maya-glimmer.json and its start script for a local Muse Glimmer 1.5 GGUF (+ optional DFlash-2 drafter)."""
+    step(8, "the configuration and the start script")
+    cfg_path = ROOT / f"{Q.config_stem('glimmer', '')}.json"
+    before = {str(cfg_path): cfg_path.read_text(encoding="utf-8-sig")} if cfg_path.exists() else {}
+    old = read_json(cfg_path) if cfg_path.exists() else {}
+    gpus = [int(g["index"]) for g in pc.get("gpus") or []]
+    par = getattr(a, "parallel", None) or parallel_of(old) or 1
+    args = GLS.build_args(gguf, ctx, kv=kv, draft=draft, drafting=drafting, parallel=par)
+    old_args = [str(x) for x in old.get("args") or []]
+    kept = keep_args(old_args, args, GLIMMER_KEPT_FLAGS)
+    kept_flags = [s for s in GLIMMER_KEPT_SWITCHES if s in old_args and s not in args]
+    w4a8_draft = (draft is not None and drafting != "off"
+                  and "--int4" not in kept_flags and "--int4" not in args
+                  and "--no-w4a8" not in kept_flags and "--no-w4a8" not in args
+                  and "--draft-max" not in args and "--draft-cum" not in args)
+    switches = [s for s in kept_flags if w4a8_draft or s != "--draft-widths"]
+    args += switches
+    kept += switches
+    if getattr(a, "parallel", None) is not None:
+        set_arg(args, "--parallel", a.parallel)
+    if getattr(a, "vram_reserve_mib", None) is not None:
+        rv_gb = max(0, int((int(a.vram_reserve_mib) + 1023) // 1024))
+        set_arg(args, "--reserve-gb", rv_gb)
+        kept = [k for k in kept if not k.startswith("--reserve-gb ")]
+    inst = {"family": "glimmer", "quant": "local", "drafting": drafting if draft is not None else "off"}
+    sampling, effort = Q.model_defaults({"installer": inst})
+    cfg = {
+        "exe": str(GLIMMER_EXE),
+        "backend": pc.get("backend", "cuda"),
+        "gpu": gpus,
+        "args": args,
+        "cwd": str(ROOT),
+        "tokenizer": str(tok),
+        "chat_template": str(tok / "chat_template.jinja"),
+        "model_name": old.get("model_name") or GLIMMER_MODEL_NAME,
+        "port": getattr(a, "port", None) or 8080,
+        "sampling": sampling,
+        "reasoning_effort": effort,
+        "lib_dirs": (meta or {}).get("lib_dirs") or old.get("lib_dirs") or [],
+        "log": str(cfg_path.with_suffix(".log")),
+    }
+    kept += keep_server_settings(cfg, old, a)
+    cfg["installer"] = {**inst, "models_dir": str(models_root), "model_dir": str(home),
+                        "written": time.strftime("%Y-%m-%d %H:%M")}
+    env = dict(old.get("env") or {})
+    env.update(parse_env(getattr(a, "env", None) or []))
+    if env:
+        cfg["env"] = env
+    for k in ("host", "api_key"):
+        if getattr(a, k, None):
+            cfg[k] = getattr(a, k)
+    if kept:
+        ok("kept from the config before: " + ", ".join(kept))
+    cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
+    if before:
+        keep_config_backups(before)
+    ok(f"config: {cfg_path}")
+    ok(f"start script: {write_run_script(cfg_path, cfg['port'])}")
+    return cfg_path
+
+
+def set_up_glimmer(a, prev: dict) -> Path | None:
+    """Muse Glimmer 1.5 (maya-glimmer) setup: check GPU, locate local GGUF + DFlash-2 drafter, build, extract tokenizer."""
+    inst = prev.get("installer") or {}
+    prev_args = [str(x) for x in (prev.get("args") or [])]
+    prev_size = flag_value(prev_args, "--max-context") or flag_value(prev_args, "--ctx")
+    prev_ctx = int(prev_size) if prev_size else None
+    a.gpus_before = prev.get("gpu")
+    pc = check_pc(a, "glimmer")                        # 1
+    step(2, "your choices")                            # 2
+    models_root = (Path(a.models_dir).expanduser().resolve() if getattr(a, "models_dir", None) else
+                   Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
+    given_dir = getattr(a, "model_dir", None) or getattr(a, "gguf_dir", None) or inst.get("model_dir")
+    if not given_dir:
+        default_dir = models_root / GLIMMER
+        if getattr(a, "yes", False):
+            given_dir = str(default_dir)
+        else:
+            given_dir = ask(f"Folder containing your {GLIMMER_SHOWN} GGUF (+ optional DFlash-2 GGUF)",
+                            str(default_dir)).strip() or str(default_dir)
+    d = Path(given_dir).expanduser().resolve()
+    gguf, draft = GLS.find_glimmer_files(d)
+    if gguf is None:
+        fail(f"no {GLIMMER_SHOWN} GGUF (general.architecture = muse-glimmer) found in {d}",
+             f"pass --model glimmer --model-dir <folder-with-Muse-Glimmer-GGUF>")
+    home = gguf.parent
+    ctx = choose_context(a, prev_ctx, GLIMMER_CONTEXTS, GLIMMER_DEFAULT_CONTEXT)
+    kv_given = getattr(a, "kv", None) or flag_value(prev_args, "--kv") or "q4"
+    try:
+        kv = GLS.normalize_kv(kv_given)
+    except ValueError as exc:
+        fail(f"Invalid {GLIMMER_SHOWN} cache: {exc}")
+    draft_given = getattr(a, "drafting", None)
+    prev_draft_flag = flag_value(prev_args, "--drafting")
+    if prev_draft_flag is not None:
+        prev_drafting = prev_draft_flag
+    elif prev_args and flag_value(prev_args, "--draft"):
+        prev_drafting = "dflash2"
+    else:
+        prev_drafting = inst.get("drafting")
+    draft_choice = draft_given if draft_given is not None else (prev_drafting if prev else None)
+    drafting = "off" if (draft is None or str(draft_choice or "").lower() in ("off", "none", "0", "false")) else "dflash2"
+    slots = getattr(a, "parallel", None) or parallel_of(prev) or 1
+    kv_gib = GLS.kv_bytes(ctx, kv, slots) / (1 << 30)
+    ok(f"model: {gguf.name} ({context_label(ctx)}, {kv.upper()} cache ~{kv_gib:.2f} GiB, "
+       f"drafting {drafting}{f' via {draft.name}' if draft else ''})")
+    check_build_disk_space(GLIMMER_EXE, bool(getattr(a, "rebuild", False)))
+
+    llama = tools_step(a)                              # 3
+    meta = build_step(a, pc, llama, "maya-glimmer")    # 4
+    if not GLIMMER_EXE.exists():
+        fail(f"the engine was not built ({GLIMMER_EXE})", "the reason is in the build's messages above")
+
+    step(5, f"the model ({GLIMMER_SHOWN})")            # 5
+    ok(f"using local GGUF: {gguf}")
+    if draft is not None:
+        ok(f"using DFlash-2 drafter: {draft}")
+
+    step(6, "the tokenizer")                           # 6
+    tok_dir = home / GLIMMER_DIR / "tokenizer"
+    try:
+        tok = GLS.extract_tokenizer(gguf, tok_dir, force=bool(getattr(a, "rebuild", False)))
+    except Exception as exc:  # noqa: BLE001
+        fail(f"failed to extract {GLIMMER_SHOWN} tokenizer from {gguf.name}", str(exc))
+    ok(f"tokenizer ready: {tok}")
+
+    return write_config_glimmer(a, pc, meta, gguf, draft, tok, ctx, kv, drafting, models_root, home, prev)
+
+
 QWEN4_HIDDEN = 2048   # Qwen4-35B-A3B's hidden size: the size of its refusal direction
 
 
@@ -17201,6 +17402,9 @@ def model_option(a) -> str | None:
         a.model = LING
         if key is not None:
             a.ling_quant = key
+        return None
+    if family == "glimmer":
+        a.model = GLIMMER
         return None
     if family == "nemochonk":
         given = getattr(a, "nemochonk_quant", None)
@@ -17626,6 +17830,8 @@ def main() -> int:
         if a.backend == "intel" and a.model == INTEL_GLM_QUANT:   # (its --model-dir is GLM-5.3-Flash's folder)
             ds4 = False
         nemo = not q4 and not hy4 and not ik2 and not ds4 and a.model == NEMOCHONK
+        glim = not q4 and not hy4 and not ik2 and not ds4 and not nemo and (
+            a.model == GLIMMER or bool(GLS.find_glimmer_files(a.model_dir)[0] or GLS.find_glimmer_files(a.gguf_dir)[0]))
         quant = choose_ds4_quant(a, prev) if ds4 else None
         if a.backend == "intel" and ds4:
             intel_ds4_runtime_ok()
@@ -17633,7 +17839,7 @@ def main() -> int:
                 fail(f"{Q.shown('deepseek', quant)} on Intel: only {', '.join(Q.shown('deepseek', k) for k in INTEL_DS4_QUANTS)} "
                      "are run there for now", f"{ME} --backend intel --setup --model {Q.setup_id('deepseek', INTEL_DS4_QUANTS[0])}")
         pc = check_pc(a, "qwen4moe" if q4 else "hy4" if hy4 else "ik2" if ik2 else "deepseek" if ds4
-                      else "nemochonk" if nemo else "glm",
+                      else "nemochonk" if nemo else "glimmer" if glim else "glm",
                       gguf=ds4 and quant not in DS4_EXL3, ds4_quant=quant or "exl3")
         if q4:                                         # (the quant this PC is suggested, and where the engine computes)
             qwen4_check_preview(a, pc)

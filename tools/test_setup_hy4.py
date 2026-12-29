@@ -543,15 +543,16 @@ class Picker(unittest.TestCase):
         self.assertNotIn("Hy4-Flash", got["rows"])
         self.assertNotIn("Hy4.1-Flash", got["rows"])
         self.assertEqual(got["rows"][0], "Qwen4-35B-A3B")            # (FITQ live: Qwen4 first and recommended)
-        self.assertEqual(got["rows"][-5:], ["Qwen-3.8-Flash-Next", "Ling-3.2-air", "NemoChonk Nano 95B-A7B",
-                                            "Inkling 2 Small", "Inkling 2 Mini"])       # (Inkling-2-Mini's preview the last row)
+        self.assertEqual(got["rows"][-6:], ["Qwen-3.8-Flash-Next", "Ling-3.2-air", "NemoChonk Nano 95B-A7B",
+                                            "Muse Glimmer 1.5 30B", "Inkling 2 Small", "Inkling 2 Mini"])       # (Inkling-2-Mini's preview the last row)
         self.assertEqual(got["family"], "qwen4moe")
         with patch.object(maya, "qwen4_fitq_runs_here", return_value=False):
             self.assertEqual(self.rows()["family"], "glm")
 
     def test_listed_once_published(self):
         got = self.rows(man41=manifest41())
-        self.assertEqual(got["rows"][-5:], ["Hy4.1-Flash", "Ling-3.2-air", "NemoChonk Nano 95B-A7B", "Inkling 2 Small", "Inkling 2 Mini"])
+        self.assertEqual(got["rows"][-6:], ["Hy4.1-Flash", "Ling-3.2-air", "NemoChonk Nano 95B-A7B",
+                                            "Muse Glimmer 1.5 30B", "Inkling 2 Small", "Inkling 2 Mini"])
         self.assertNotIn("Hy4-Flash", got["rows"])
         about = got["about"]["Hy4.1-Flash"]
         for part in ("Tencent's Hy4.1-flash", "Hy4.1-Flash-Maya-XS (110 GB)", "NVIDIA from V100 on", "Linux or Windows",
@@ -569,7 +570,7 @@ class Picker(unittest.TestCase):
     def test_the_setup_before(self):
         prev = {"exe": "/b/maya-hy4", "args": ["--pack", "/p"], "installer": {"family": "hy4"}}
         got = self.rows(prev=prev)                                    # (set up from a folder before the upload)
-        self.assertEqual((got["rows"][-5], got["family"]), ("Hy4.1-Flash", "hy4"))
+        self.assertEqual((got["rows"][-6], got["family"]), ("Hy4.1-Flash", "hy4"))
 
     def test_named(self):
         self.assertEqual(maya.choose_family(args(model=maya.HY4), {}), "hy4")
@@ -2737,14 +2738,14 @@ class Names(unittest.TestCase):
 
         def pick(title, intro, opts, default, yes, *x):
             rows.extend(opts)
-            return len(opts) - 5                       # (Hy4.1-Flash's row: before Ling-3.2-air's, NemoChonk's and Inkling 2's two)
+            return len(opts) - 6                       # (Hy4.1-Flash's row: before Ling-3.2-air's, NemoChonk's, Glimmer's and Inkling 2's two)
         a = type("A", (), {"model": None, "gguf_dir": None, "draft": None, "model_dir": None, "yes": True})()
         with patch.object(maya, "choose", pick), patch.object(maya.S, "gpus", return_value=[]), \
                 with_manifest(TABLE, manifest41()):
             self.assertEqual(maya.choose_family(a, {}), "hy4")
-        self.assertEqual(len(rows), len(maya.FAMILIES) + 6)
+        self.assertEqual(len(rows), len(maya.FAMILIES) + 7)
         self.assertIn(maya.DS4_1214, [r[0] for r in rows])
-        label, note, about = rows[-5]
+        label, note, about = rows[-6]
         self.assertEqual(label, "Hy4.1-Flash")
         self.assertIn("Hy4.1-Flash-Maya-XS", about)
         self.assertIn("pictures", about)
