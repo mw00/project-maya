@@ -102,6 +102,7 @@
 #include <atomic>
 #include <chrono>
 #include <cctype>
+#include <cerrno>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -2306,6 +2307,8 @@ struct Model::Impl {
     // the CPU lane's experts read in place from the model's files (one part, the files' layout; the page cache keeps
     // what fits) instead of copied into RAM, and how much of them the load reads ahead (the most-routed first)
     bool file_experts = false;
+    bool read_slice = false;
+    uint64_t read_slice_bytes = 1ull << 20;
     uint64_t warm_bytes = 0;
     // cached live OS page-cache residency probe for Model::tiers() (Linux mincore, refreshed every ~3 s)
     mutable std::mutex tiers_cache_mu;
@@ -7561,6 +7564,13 @@ struct Model::Impl {
             } else if (o.verbose)
                 std::fprintf(stderr, "ds4: CPU lane's experts pinned in %.1f s\n", (now_ms() - tr) / 1000.0);
             if (file_experts) {   // in place: each device's staging for its ring, and its readers (DS4_READERS, 8)
+                const char* slice_env = ds4_env("DS4_READ_SLICE");
+                read_slice = slice_env != nullptr && std::strcmp(slice_env, "1") == 0;
+                const char* slice_kb_env = ds4_env("DS4_READ_SLICE_KB");
+                if (slice_kb_env != nullptr && slice_kb_env[0] != '\0') {
+                    const int kb = std::max(64, std::min(4096, std::atoi(slice_kb_env)));
+                    read_slice_bytes = (uint64_t) kb << 10;
+                }
                 size_t mr = 0;
                 for (const Layer& l : L)
                     if (!l.mtp) {
@@ -9688,6 +9698,7 @@ struct Model::Impl {
         std::atomic<size_t> ra_routed{0};
         size_t skipped = 0, copied = 0;
         size_t pooled = 0;   // (DS4_FLOW_HELPER: EXL3 experts staged out of the helper's pool)
+        bool slice_reported = false;
     };
     // in place (file_experts): the batches' file regions read ahead of their copies - POSIX_FADV_WILLNEED, the kernel
     // reading them in the background in large requests, where the copies alone fault the pages in a few at a time -
@@ -9976,15 +9987,100 @@ struct Model::Impl {
                 sb = c.stage + (size_t) half * (c.ring_n / P) * c.stage_stride;
                 for (int i = 0; i < bt.n; ++i) pool[(size_t) i] = x3_pool(l0, l0.host_list[(size_t) (bt.j0 + i)]);
                 std::atomic<bool> bad{false};
-                c.readers->run(bt.n, [&](int i) {
-                    if (!picked(i)) return;   // (DS4_SKIP_UNPICKED: an expert no token routed to)
-                    if (!stage_streamed(l0, mi, l0.host_list[(size_t) (bt.j0 + i)], sb + (size_t) i * c.stage_stride,
-                                        pool[(size_t) i]))
-                        bad.store(true);
-                });
-                if (bad.load()) {
-                    err = "reading layer " + std::to_string(l0.il) + "'s experts from the model's files failed";
-                    return false;
+                if (read_slice && l0.lay.fmt == 0 && bt.n > 0) {
+                    const uint64_t slice_bytes = read_slice_bytes;
+                    struct SliceTask {
+                        int index;
+                        uint64_t start;
+                        uint64_t length;
+                        bool single;
+                    };
+                    std::vector<SliceTask> tasks;
+                    tasks.reserve((size_t) bt.n * 4);
+                    bool any_sliced = false;
+                    for (int index = 0; index < bt.n; ++index) {
+                        if (!picked(index)) continue;
+                        if (pool[(size_t) index] != nullptr) {
+                            tasks.push_back({index, 0, 0, true});
+                            continue;
+                        }
+                        const size_t expert = (size_t) l0.host_list[(size_t) (bt.j0 + index)];
+                        if (expert >= l0.region_bytes.size() || expert >= l0.region_file.size() ||
+                            expert >= l0.region_off.size() || expert >= l0.esplit.size()) {
+                            err = "missing EXL3 region for layer " + std::to_string(l0.il);
+                            return false;
+                        }
+                        const uint64_t bytes = l0.region_bytes[expert];
+                        if (bytes == 0 || bytes > c.stage_stride) {
+                            err = "invalid EXL3 staging size for layer " + std::to_string(l0.il);
+                            return false;
+                        }
+                        if (l0.esplit[expert]) {
+                            tasks.push_back({index, 0, 0, true});
+                            continue;
+                        }
+                        const size_t file = (size_t) l0.region_file[expert];
+                        const uint64_t offset = l0.region_off[expert];
+                        if (file >= pk.fds.size() || pk.fds[file] == os::kBadFd || file >= pk.maps.size() ||
+                            pk.maps[file].first == nullptr || offset > pk.maps[file].second ||
+                            bytes > pk.maps[file].second - offset || offset > (uint64_t) INT64_MAX ||
+                            bytes - 1 > (uint64_t) INT64_MAX - offset) {
+                            err = "invalid EXL3 file range for layer " + std::to_string(l0.il) +
+                                  " expert " + std::to_string(expert);
+                            return false;
+                        }
+                        if (bytes > slice_bytes) any_sliced = true;
+                        for (uint64_t start = 0; start < bytes; start += slice_bytes) {
+                            const uint64_t length = std::min(slice_bytes, bytes - start);
+                            tasks.push_back({index, start, length, false});
+                        }
+                    }
+                    if (!tasks.empty()) {
+                        c.readers->run((int) tasks.size(), [&](int ti) {
+                            if (bad.load(std::memory_order_relaxed)) return;
+                            const SliceTask& t = tasks[(size_t) ti];
+                            const int expert = l0.host_list[(size_t) (bt.j0 + t.index)];
+                            const size_t key = (size_t) expert;
+                            const uint8_t* source = pool[(size_t) t.index];
+                            uint8_t* dest = sb + (size_t) t.index * c.stage_stride;
+                            if (t.single) {
+                                if (source != nullptr) {
+                                    if (!stage_streamed(l0, mi, expert, dest, source)) bad.store(true);
+                                } else if (!read_split(l0, expert, dest)) {
+                                    bad.store(true);
+                                }
+                            } else {
+                                for (;;) {
+                                    errno = 0;
+                                    if (pk.read_at(l0.region_file[key], l0.region_off[key] + t.start, t.length,
+                                                   dest + t.start))
+                                        break;
+                                    if (errno == EINTR) continue;
+                                    bad.store(true);
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    if (bad.load()) {
+                        err = "reading layer " + std::to_string(l0.il) + "'s experts from the model's files failed";
+                        return false;
+                    }
+                    if (any_sliced && !S.slice_reported) {
+                        std::fprintf(stderr, "ds4 prompt batches: DS4_READ_SLICE hit\n");
+                        S.slice_reported = true;
+                    }
+                } else {
+                    c.readers->run(bt.n, [&](int i) {
+                        if (!picked(i)) return;   // (DS4_SKIP_UNPICKED: an expert no token routed to)
+                        if (!stage_streamed(l0, mi, l0.host_list[(size_t) (bt.j0 + i)], sb + (size_t) i * c.stage_stride,
+                                            pool[(size_t) i]))
+                            bad.store(true);
+                    });
+                    if (bad.load()) {
+                        err = "reading layer " + std::to_string(l0.il) + "'s experts from the model's files failed";
+                        return false;
+                    }
                 }
             }
             if (l0.lay.fmt == fq::kFmtFITQ && sb != nullptr && c.stage_stride == c.ring_stride) {
