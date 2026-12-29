@@ -7992,7 +7992,7 @@ int main(int argc, char** argv) {
                     else if (key == "pcie_frac") { if (okf) req_pcie_frac = std::clamp((double) fv, 0.0, 1.0); }
                     else if (key == "spec_min_p") { if (okf) req_spec_min_p = std::clamp((double) fv, 0.0, 1.0); }
                     else if (key == "think_budget") { if (oki) req_think_budget = std::max(0LL, iv); }
-                    else if (key == "think_end") { if (oki) req_think_end = iv; }
+                    else if (key == "think_end") { if (oki32) req_think_end = iv; }   // (a token id: int range, like the keys above)
                     // unknown keys are skipped: the ids start at the first token without '='
                 }
             }
