@@ -122,6 +122,23 @@ def ex(name: str, data: bytes, **kw) -> dict:
     return attach.extract(name, data, want_images=kw.get("want_images", True), text_limit=kw.get("limit", LIMIT))
 
 
+
+def xlsx_with(bad_index) -> bytes:
+    """The suite's xlsx() with one extra row whose shared-string index is out of range (#115 F1)."""
+    return _zip({
+        "[Content_Types].xml": "<Types/>",
+        "xl/workbook.xml": f'<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" {R}>'
+                           '<sheets><sheet name="Budget" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        "xl/_rels/workbook.xml.rels": f'<Relationships {REL}><Relationship Id="rId1" Type="x" '
+                                      'Target="worksheets/sheet1.xml"/></Relationships>',
+        "xl/sharedStrings.xml": '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                                '<si><t>Item</t></si><si><t>ok, %d</t></si></sst>' % bad_index,
+        "xl/worksheets/sheet1.xml": '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                                    '<sheetData><row r="1"><c r="A1" t="s"><v>1</v></c>'
+                                    f'<c r="B1" t="s"><v>{bad_index}</v></c></row></sheetData></worksheet>',
+    })
+
+
 class Documents(unittest.TestCase):
     def test_word(self):
         r = ex("report.docx", docx())
@@ -242,6 +259,21 @@ class Text(unittest.TestCase):
         m = ex("blob.dat", bytes(range(256)) * 8)["error"]["message"]
         self.assertIn("not a kind of file Maya reads (.dat)", m)
         self.assertIn("Word, Excel and PowerPoint", m)
+
+    def test_text_with_a_binary_format_prefix_is_still_text(self):
+        # notes ABOUT binary formats start with what looks like a magic; a readable text file must win
+        for name, text in (("note.txt", b"MZ_MODE=1\njust a config file\n"),
+                           ("tag.txt", b"ID3_TAG=foo\nhello text\n"),
+                           ("notes.md", b"GGUF notes: the header starts with GGUF\n"),
+                           ("notes.txt", b"Rar! is an archive signature\n")):
+            with self.subTest(name=name):
+                r = ex(name, text)
+                self.assertEqual((r["kind"], r["text"]), ("text", text.decode().strip()))
+        # true binaries still get the friendly NOT_READ labels
+        self.assertIn("Windows program", ex("a.exe", b"MZ\x90\x00\x03" + bytes(200))["error"]["message"])
+        self.assertIn("model file", ex("m.gguf", b"GGUF\x03\x00\x00\x00" + bytes(200))["error"]["message"])
+        self.assertIn("RAR archive", ex("r.rar", b"Rar!\x1a\x07" + bytes(200))["error"]["message"])
+        self.assertIn("audio", ex("x.mp3", b"ID3\x04" + bytes(100))["error"]["message"])
 
     def test_empty_document_says_so(self):
         self.assertIn("no text", ex("e.docx", _zip({"word/document.xml": f"<w:document {W}/>"}))["error"]["message"])
@@ -613,3 +645,34 @@ class Route(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class XlsxSharedStrings(unittest.TestCase):
+    """(#115 F1) An xlsx cell's shared-string index that is negative or past the end is a miss (the
+    cell's own text), not Python's negative-index wrap-around taking some other string silently."""
+
+    def _xlsx(self, index):
+        doc = xlsx_with(index)
+        return ex("x.xlsx", doc)["text"]
+
+    def test_negative_index_is_a_miss_not_a_wrap(self):
+        self.assertIn("ok, -1", self._xlsx(-1))     # the wrapped string "Item" appeared here before
+
+    def test_past_the_end_is_a_miss(self):
+        self.assertIn("ok, 99", self._xlsx(99))
+
+
+class RtfSurrogates(unittest.TestCase):
+    """(#115 F2) Word writes a character past the BMP as its UTF-16 pair, one \\u control word a half;
+    the halves recombine into the character, and a broken half degrades to U+FFFD instead of poisoning
+    every encode of the text downstream."""
+
+    def test_pair_recombines(self):
+        r = ex("e.rtf", rb"{\rtf1 hi \u-10180?\u-8311? bye}")     # 🎉 as Word writes it
+        self.assertEqual(r["text"], "hi 🎉 bye")
+        r["text"].encode("utf-8")                                 # must not raise
+
+    def test_lone_half_degrades(self):
+        r = ex("h.rtf", rb"{\rtf1 \u-10180?}")                    # the high half alone
+        self.assertEqual(r["text"], "\ufffd")
+        r["text"].encode("utf-8")

@@ -227,9 +227,10 @@ def _xlsx(z: _Zip) -> str:
                         val = "".join(t.text or "" for t in el.iter() if _local(t.tag) == "t")
                 if kind == "s" and val is not None:
                     try:
-                        val = shared[int(val)]
-                    except (ValueError, IndexError):
-                        pass
+                        i = int(val)
+                        val = shared[i] if 0 <= i < len(shared) else None   # (a negative or over-the-end index
+                    except ValueError:                                      # wraps in Python and takes the wrong
+                        pass                                                # string silently - not a plain miss)
                 elif kind == "b" and val is not None:
                     val = "TRUE" if val == "1" else "FALSE"
                 cells.append(val or "")
@@ -436,7 +437,15 @@ def _rtf(data: bytes) -> str:
             if not skip:
                 out.append(s[i:j])
             i = j
-    return re.sub(r"\n{3,}", "\n\n", "".join(out)).strip()
+    # Word writes a character past the BMP as its UTF-16 surrogate pair, \u-10180\u-8311 for 🎉 - each half its own
+    # control word, so the loop above collected two lone surrogates. Recombine the pairs (any encode of the text
+    # raises on a lone half); a broken half of its own becomes U+FFFD rather than poisoning everything downstream.
+    text = "".join(out)
+    try:
+        text = text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+    except UnicodeError:
+        text = text.encode("utf-8", "replace").decode("utf-8")
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
 ZIP_KINDS = (  # (detector, format label, reader)
@@ -507,6 +516,11 @@ def _extract(name: str, data: bytes, *, want_images: bool, text_limit: int, text
         return _result(_rtf(data), "RTF document", text_limit)
     for magic, what, instead in NOT_READ:
         if data.startswith(magic):
+            # (notes that talk ABOUT a format can start with its magic too: a NUL-free file that as_text
+            # reads is text; a real binary (NULs / controls) still gets the friendly label below)
+            text = None if b"\x00" in data else as_text(data)
+            if text is not None:
+                return _result(text, "text file", text_limit)
             raise Unreadable(f"{name or 'this file'} is {what}: {instead}")
     if data[4:8] == b"ftyp" or data.startswith((b"\x1a\x45\xdf\xa3", b"RIFF")):
         if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
