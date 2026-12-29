@@ -3876,6 +3876,8 @@ class Service:
                             _special_ids("<|content_model_end_sampling|>") +
                             # Ling-3.2-air ends a turn with <|role_end|>
                             _special_ids("<|role_end|>") +
+                            # Muse Glimmer 1.5 ends a turn with <|eot|>
+                            _special_ids("<|eot|>") +
                             # Hy4-flash with <｜hy_end:..｜> (and would start the next turn with <｜hy_start:..｜>)
                             (_special_ids("<｜hy_end%s｜>" % template.hy4_tag) +
                              _special_ids("<｜hy_start%s｜>" % template.hy4_tag)
@@ -3887,7 +3889,7 @@ class Service:
         # ... and a model that spells a role marker out of ordinary pieces ('<|', 'user', '|>') has ended its turn just
         # the same: the text stops there.  Only markers that are special tokens in this vocabulary count.
         self.stop_texts = [s for s in ("<|user|>", "<|observation|>", "<|endoftext|>", "<｜end▁of▁sentence｜>", "<｜User｜>",
-                                       "[e~[", "]~b]")
+                                       "[e~[", "]~b]", "<|eot|>")
                            if _special_ids(s)]
         # the thinking budget (run config `thinking_budget`, tokens; 0 = none): a reasoning block that reaches it is
         # closed with the template's </think> and the answer follows - GLM at High can plan for 14k+ tokens
@@ -4944,7 +4946,7 @@ class Service:
                   **dict(getattr(self.engine, "info", {}) or {}), "maya_version": MAYA_VERSION,
                   "trained_context": self.trained_context,
                   **({"dspark": self.dspark} if self.dspark is not None else {})}
-        if engine.get("engine_kind") == "nemochonk":
+        if engine.get("engine_kind") in ("nemochonk", "glimmer"):
             # READY reports the capacity of the running engine, including CLI overrides.
             engine["parallel"] = getattr(self.engine, "multi", 0) or 1
         # the drafters on (empty: drafting is off): the Monitor's Speculation says "off", or the draft acceptance
@@ -5250,8 +5252,15 @@ class Service:
                     starts = self._call_openings(tools)
             elif getattr(self.template, "nemochonk", False):
                 prefill = "[TOOL_CALLS]" + (f"{force}[ARGS]" if force else "")
+            elif getattr(self.template, "glimmer", False):
+                prefill = (f" to={force}<|message|><atem:function_calls>\n<atem:invoke name=\"{force}\">\n"
+                           if force else "")
             else:
                 prefill = CALL_START + (force if glm_calls else "\n" + (f"<function={force}>\n" if force else ""))
+        if not prefill and not tools and getattr(self.template, "glimmer", False) and \
+                (kwargs.get("enable_thinking") is False or kwargs.get("reasoning_effort") == "none"):
+            kwargs = {**kwargs, "enable_thinking": False}
+            prefill = " to=user<|message|>"
         if not prefill and not tools and getattr(self.template, "inkling", False) and \
                 kwargs.get("effort_name") != "minimal" and \
                 (kwargs.get("enable_thinking") is False or kwargs.get("reasoning_effort") == "none"):
@@ -5468,7 +5477,8 @@ class Service:
         level included), for measuring its prompt without running it."""
         messages, tools, kw = openai_to_messages(req, deepseek=getattr(self.template, "deepseek", False), glm_dsa=getattr(self.template, "glm_dsa", False), inkling=getattr(self.template, "inkling", False),
                                                  qwen4=getattr(self.template, "qwen4", False),
-                                                 nemochonk=getattr(self.template, "nemochonk", False))
+                                                 nemochonk=getattr(self.template, "nemochonk", False),
+                                                 glimmer=getattr(self.template, "glimmer", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
         if req.get("strata_mcp") is True and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
@@ -5972,6 +5982,8 @@ class Service:
             call_end = "</tool_calls%s>" % self.template.hy4_tag
         elif getattr(self.template, "nemochonk", False):
             call_end = "</s>"
+        elif getattr(self.template, "glimmer", False):
+            call_end = "</atem:function_calls>"
         out = {}
         for key, rep in blocked.items():
             call = {"id": "call_loop_guard", "type": "function",
@@ -6361,7 +6373,8 @@ class Service:
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
             # is the answer's, not the reasoning's; NemoChonk opens its reasoning itself with [THINK])
             nemochonk = getattr(self.template, "nemochonk", False)
-            t_init = False if (nemochonk and in_thinking is None) else (
+            glimmer = getattr(self.template, "glimmer", False)
+            t_init = False if ((nemochonk or glimmer) and in_thinking is None) else (
                 thinking if in_thinking is None else thinking and in_thinking)
             return OutputParser(thinking=t_init, tools=tools,
                                 stream_tools=True, dsml=getattr(self.template, "deepseek", False),
@@ -6372,6 +6385,7 @@ class Service:
                                 minimax=getattr(self.template, "minimax", False),
                                 inkling=getattr(self.template, "inkling", False),
                                 nemochonk=nemochonk,
+                                glimmer=glimmer,
                                 strict_tools=responses, single_tool=single_tool,
                                 unions=getattr(self.template, "glm_dsa", False), inkling_note=note,
                                 qwen4=getattr(self.template, "qwen4", False),
@@ -8182,7 +8196,8 @@ def make_handler(svc: Service):
             svc.check_request(oreq)
             messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                      qwen4=getattr(svc.template, "qwen4", False),
-                                                     nemochonk=getattr(svc.template, "nemochonk", False))
+                                                     nemochonk=getattr(svc.template, "nemochonk", False),
+                                                     glimmer=getattr(svc.template, "glimmer", False))
             max_new = int(oreq.get("max_tokens") or 0)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq))
             if kw.get("_prefill"):
@@ -8543,7 +8558,8 @@ def make_handler(svc: Service):
                     if getattr(svc.template, "forced_thinking", False):
                         rec["reasoning_effort"] = QWEN_EFFORT.get(rec["reasoning_effort"], rec["reasoning_effort"])
                     if getattr(svc.template, "hy4", False) or getattr(svc.template, "ling", False) or \
-                            getattr(svc.template, "qwen4", False) or getattr(svc.template, "nemochonk", False):
+                            getattr(svc.template, "qwen4", False) or getattr(svc.template, "nemochonk", False) or \
+                            getattr(svc.template, "glimmer", False):
                         rec["reasoning_effort"] = svc.template.effort_shown(svc.default_effort) or \
                             rec["reasoning_effort"]
                 # Hy4-flash alone: its two levels (the page offers these and no others)
@@ -9107,7 +9123,8 @@ def make_handler(svc: Service):
             # Shared thinking defaults must be resolved by the same normalizer as request values.
             messages, tools, kw = openai_to_messages(sampling, glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                      qwen4=getattr(svc.template, "qwen4", False),
-                                                     nemochonk=getattr(svc.template, "nemochonk", False))
+                                                     nemochonk=getattr(svc.template, "nemochonk", False),
+                                                     glimmer=getattr(svc.template, "glimmer", False))
             max_new = int(sampling.get("max_completion_tokens") or sampling.get("max_tokens") or 0)
             events = None
             svc.embeddings.path = None
@@ -9145,7 +9162,8 @@ def make_handler(svc: Service):
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                      qwen4=getattr(svc.template, "qwen4", False),
-                                                     nemochonk=getattr(svc.template, "nemochonk", False))
+                                                     nemochonk=getattr(svc.template, "nemochonk", False),
+                                                     glimmer=getattr(svc.template, "glimmer", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
             own = {t.get("name") for t in tools or []}
@@ -9273,7 +9291,8 @@ def make_handler(svc: Service):
             svc.check_request(req)                             # a bad sampling field: a 400, now
             messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False), inkling=getattr(svc.template, "inkling", False),
                                                         qwen4=getattr(svc.template, "qwen4", False),
-                                                        nemochonk=getattr(svc.template, "nemochonk", False))
+                                                        nemochonk=getattr(svc.template, "nemochonk", False),
+                                                        glimmer=getattr(svc.template, "glimmer", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
             if kw.get("_prefill"):                             # a required tool call starts the answer
@@ -10167,7 +10186,8 @@ def main() -> int:
         if getattr(svc.template, "forced_thinking", False):   # (CYBER-FROST: Qwen's words, low / medium / xhigh)
             level = QWEN_EFFORT.get(level, level)
         if getattr(svc.template, "hy4", False) or getattr(svc.template, "ling", False) or \
-                getattr(svc.template, "qwen4", False) or getattr(svc.template, "nemochonk", False):
+                getattr(svc.template, "qwen4", False) or getattr(svc.template, "nemochonk", False) or \
+                getattr(svc.template, "glimmer", False):
             level = svc.template.effort_shown(svc.default_effort) or level
         print(f"[maya] thinking level when a request names none: {level}"
               f"{'' if level in (svc.default_effort, f'{svc.default_effort} of 100') else f' (the config says {svc.default_effort})'}",
@@ -10229,7 +10249,7 @@ def main() -> int:
         tc_src = target_p if (models.family(cfg) == "ling" and target_p.is_file()) else svc.model_dir
         threading.Thread(target=lambda: setattr(svc, "trained_context", trained_context(tc_src)),
                          daemon=True).start()
-    elif models.family(cfg) in ("qwen4moe", "nemochonk"):  # (Qwen4 / NemoChonk: the GGUF/FITQ file read in place, --model)
+    elif models.family(cfg) in ("qwen4moe", "nemochonk", "glimmer"):  # (Qwen4 / NemoChonk / Glimmer: GGUF/FITQ read in place, --model)
         mf = next((f for f in ("--model", "--gguf", "-m") if f in args[:-1]), None)
         if mf:
             svc.model_dir = Path(args[args.index(mf) + 1]).resolve().parent

@@ -165,7 +165,7 @@ BAILINGMOE2_PATTERN = (
     r"|\s+"
 )
 
-O200K = ("gpt-4o", "inkling", "inkling2")
+O200K = ("gpt-4o", "inkling", "inkling2", "llama4")
 
 # Tekken (Mistral NemoChonk / Mistral 5) "tekken-num3": llama.cpp src/llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3
 # (the groups are written non-capturing so findall returns the piece strings).
