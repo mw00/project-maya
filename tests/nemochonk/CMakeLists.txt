@@ -84,6 +84,10 @@ if(TARGET nc_test_vision_prefix)
   add_test(NAME nc_test_vision_prefix COMMAND $<TARGET_FILE:nc_test_vision_prefix>)
 endif()
 
+if(TARGET nc_test_vision_vram_lend)
+  add_test(NAME nc_test_vision_vram_lend COMMAND $<TARGET_FILE:nc_test_vision_vram_lend>)
+endif()
+
 if(TARGET nc_test_tp_mtp_logits)
   add_test(NAME nc_test_tp_mtp_logits COMMAND $<TARGET_FILE:nc_test_tp_mtp_logits>)
 endif()

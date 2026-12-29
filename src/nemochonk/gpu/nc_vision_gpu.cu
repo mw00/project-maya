@@ -421,12 +421,18 @@ struct VisGpuArena {
     explicit VisGpuArena(int d, void * shared = nullptr, size_t sbytes = 0)
         : dev(d), shared_base(static_cast<uint8_t *>(shared)), shared_bytes(sbytes) {}
 
-    ~VisGpuArena() {
-        (void) cudaSetDevice(dev);
-        if (stream && launched) { (void) cudaStreamSynchronize(stream); }
-        for (void * p : allocs) { (void) cudaFree(p); }
-        if (stream) { (void) cudaStreamDestroy(stream); }
-        (void) cudaGetLastError();
+    ~VisGpuArena() noexcept {
+        try { (void) cudaSetDevice(dev); } catch (...) {}
+        if (stream && launched) {
+            try { (void) cudaStreamSynchronize(stream); } catch (...) {}
+        }
+        for (void * p : allocs) {
+            try { (void) cudaFree(p); } catch (...) {}
+        }
+        if (stream) {
+            try { (void) cudaStreamDestroy(stream); } catch (...) {}
+        }
+        try { (void) cudaGetLastError(); } catch (...) {}
     }
 
     template <typename T>
@@ -446,6 +452,12 @@ struct VisGpuArena {
                 return true;
             }
         }
+        try {
+            allocs.reserve(allocs.size() + 1u);
+        } catch (...) {
+            err = "VisGpuArena: host OOM reserving allocation tracker";
+            return false;
+        }
         void * p = nullptr;
         const cudaError_t e = cudaMalloc(&p, bytes);
         if (e != cudaSuccess) {
@@ -453,7 +465,14 @@ struct VisGpuArena {
             err = std::string("cudaMalloc(") + std::to_string(bytes) + "): " + cudaGetErrorString(e);
             return false;
         }
-        allocs.push_back(p);
+        try {
+            allocs.push_back(p);
+        } catch (...) {
+            try { (void) cudaFree(p); } catch (...) {}
+            (void) cudaGetLastError();
+            err = "VisGpuArena: host OOM recording allocation";
+            return false;
+        }
         ptr = static_cast<T *>(p);
         return true;
     }
@@ -598,7 +617,11 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
     size_t shared_bytes = 0u;
     (void) vision_get_shared_scratch(gpu_device, shared_ptr, shared_bytes);
 
-    // Decide GPU vs CPU up front from free VRAM (accounting for borrowed shared scratch).
+    // Declare BEFORE VisGpuArena so C++ reverse destruction guarantees ~VisGpuArena() syncs the vision
+    // stream and frees 100% of transient vision VRAM before ~vision_vram_lease() restores MoE experts.
+    vision_vram_lease vram_lease;
+
+    // Decide GPU vs CPU up front from free VRAM (accounting for borrowed shared scratch and on-demand VRAM lend).
     {
         const size_t req_sizes[10] = {
             slot_elems * sizeof(float),
@@ -626,12 +649,19 @@ bool nc_vision_encode_gpu(const mmproj & mp, const float * chw, int32_t width, i
         }
         if (overflow_bytes > 0u) {
             const size_t headroom = (size_t) 32u << 20;
+            const size_t required = overflow_bytes + headroom;
             size_t free_b = 0, total_b = 0;
-            const cudaError_t me = cudaMemGetInfo(&free_b, &total_b);
-            if (me == cudaSuccess && total_b > 0 && free_b < overflow_bytes + headroom) {
+            cudaError_t me = cudaMemGetInfo(&free_b, &total_b);
+            if (me == cudaSuccess && total_b > 0 && free_b < required) {
+                const size_t deficit = required - free_b;
+                if (vram_lease.acquire(gpu_device, deficit)) {
+                    me = cudaMemGetInfo(&free_b, &total_b);
+                }
+            }
+            if (me == cudaSuccess && total_b > 0 && free_b < required) {
                 (void) cudaGetLastError();
                 err = "insufficient free VRAM (" + std::to_string(free_b >> 20) + " MiB free, need " +
-                      std::to_string((overflow_bytes + headroom + ((size_t) 1u << 20) - 1u) >> 20) + " MiB)";
+                      std::to_string((required + ((size_t) 1u << 20) - 1u) >> 20) + " MiB)";
                 return false;
             }
             if (me != cudaSuccess) {

@@ -4,6 +4,14 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.48 - 2026-12-29
+
+**Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)** now frees GPU memory for the vision encoder only while an image is being processed and restores experts back to GPU memory immediately afterwards, keeping more experts on the GPU for text generation on tight-VRAM cards.
+
+### Mistral 5 Nano (`maya-nemochonk`)
+- **On-demand vision VRAM sharing and expert restore.** Loads vision encoder weights onto the GPU only when an image turn runs, temporarily frees GPU expert memory when space is tight, releases vision GPU memory as soon as encoding finishes, and restores those experts back to GPU memory before text generation continues.
+- **Cross-backend reliability.** Applies across NVIDIA CUDA, AMD HIP, and Intel SYCL builds, preserving existing memory reserves and clean recovery if an image request cannot fit on the GPU.
+
 ## v1.2.47 - 2026-12-29
 
 **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)** delivers faster prefill on older NVIDIA GPUs, faster IQ2 processing when the CPU and GPU share the work, better GPU memory planning, safer expert-profile saving, and a dashboard fix showing only its supported thinking levels.

@@ -129,6 +129,62 @@ void vision_set_shared_scratch(int gpu_device, void * ptr, size_t bytes);
 void vision_clear_shared_scratch(int gpu_device, const void * expected_ptr = nullptr);
 bool vision_get_shared_scratch(int gpu_device, void *& ptr, size_t & bytes);
 
+// Per-device VRAM lender callbacks allowing the text backend to temporarily offload cold MoE experts
+// to host RAM while GPU vision encodes an image, then restore them immediately once vision frees VRAM.
+struct vision_vram_lender {
+    std::function<bool(size_t need_bytes, void *& lease_ctx)> borrow;
+    std::function<void(void * lease_ctx)>                     release;
+};
+
+// Registers a lender for gpu_device and returns a unique nonzero owner_token (0 if invalid/cleared).
+uint64_t vision_set_vram_lender(int gpu_device, vision_vram_lender lender);
+// Removes the lender (scoped to owner_token when nonzero so an older owner never removes a newer one)
+// and drains any in-flight lease belonging to that owner before returning.
+void vision_clear_vram_lender(int gpu_device, uint64_t owner_token = 0);
+bool vision_get_vram_lender(int gpu_device, vision_vram_lender & out);
+
+// RAII guard for a borrowed VRAM lease. Automatically calls release() on scope exit (normal return,
+// error, cancellation, or exception). Declare BEFORE VisGpuArena so transient vision VRAM is freed
+// completely before MoE expert buffers are restored.
+class vision_vram_lease {
+  public:
+    vision_vram_lease() = default;
+    ~vision_vram_lease() noexcept { release(); }
+
+    vision_vram_lease(const vision_vram_lease &) = delete;
+    vision_vram_lease & operator=(const vision_vram_lease &) = delete;
+    vision_vram_lease(vision_vram_lease && other) noexcept;
+    vision_vram_lease & operator=(vision_vram_lease && other) noexcept;
+
+    bool acquire(int gpu_device, size_t need_bytes);
+    void release() noexcept;
+    bool active() const noexcept { return active_; }
+    int  gpu_device() const noexcept { return gpu_device_; }
+
+  private:
+    int                   gpu_device_ = -1;
+    void *                lease_ctx_  = nullptr;
+    std::shared_ptr<void> slot_guard_;
+    bool                  active_     = false;
+};
+
+// Layer selection and budget helpers for borrowing MoE expert VRAM on demand.
+struct vision_lend_candidate {
+    size_t   layer_index = 0;      // caller-opaque layer identifier
+    size_t   bytes       = 0;      // total VRAM bytes reclaimable from this layer
+    uint64_t hits        = 0;      // cumulative/recent hit count (coldest layers lent first)
+    bool     is_full     = false;  // false = tiered (up_vram_d/dn_vram_d), true = full-VRAM MoE layer
+};
+
+constexpr size_t kVisionLendMarginBytes = (size_t) 16u << 20;
+
+size_t vision_lend_target_bytes(size_t need_bytes, size_t margin_bytes = kVisionLendMarginBytes);
+
+std::vector<size_t> vision_select_lend_candidates(const std::vector<vision_lend_candidate> & candidates,
+                                                  size_t need_bytes,
+                                                  size_t margin_bytes = kVisionLendMarginBytes,
+                                                  size_t * out_selected_bytes = nullptr);
+
 #if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP) || defined(NC_WITH_SYCL)
 // On-demand GPU vision encoder (src/nemochonk/gpu/nc_vision_gpu.cu).
 // Allocates transient GPU buffers, streams mmproj weights layer-by-layer, frees all GPU memory before returning.
