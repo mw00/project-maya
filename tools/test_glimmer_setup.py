@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT
 """tools/test_glimmer_setup.py - unit tests for Muse Glimmer 1.5 discovery, args, and maya.py setup wiring."""
 import argparse
+import json
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -73,6 +75,9 @@ class GlimmerSetupUnitTests(unittest.TestCase):
         self.assertLess(GLS.kv_bytes(32768, "q4", 1), GLS.kv_bytes(32768, "q8", 1))
         self.assertLess(GLS.kv_bytes(32768, "q8", 1), GLS.kv_bytes(32768, "f16", 1))
 
+        # every lane has room for a whole context (the engine's default pool)
+        self.assertEqual(GLS.kv_bytes(32768, "q4", 4), 4 * GLS.kv_bytes(32768, "q4", 1))
+
         args = GLS.build_args("/m/Muse.gguf", 65536, kv="q4", draft="/m/dflash.gguf", parallel=4)
         self.assertEqual(
             args,
@@ -83,6 +88,15 @@ class GlimmerSetupUnitTests(unittest.TestCase):
         self.assertIn("--drafting", args_off)
         self.assertIn("off", args_off)
         self.assertIn("--int4", args_off)
+
+    def test_a_first_run_imports_maya_without_its_packages(self):
+        # ./maya.sh starts maya.py in an empty venv: setup installs PY_PACKAGES itself, for every model
+        code = ("import sys\n"
+                "for m in ('numpy', 'jinja2', 'regex', 'yaml', 'tqdm', 'requests', 'PIL', 'psutil', 'jsonschema'):\n"
+                "    sys.modules[m] = None\n"
+                "import maya\n")
+        r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_maya_cli_and_family_wiring(self):
         self.assertIn("glimmer", maya.PARALLEL_FAMILIES)
@@ -130,6 +144,33 @@ class GlimmerSetupUnitTests(unittest.TestCase):
             self.assertIn("--draft", cfg["args"])
             self.assertIn("--parallel", cfg["args"])
             self.assertEqual(maya.config_family(cfg), "glimmer")
+
+    def test_a_setup_again_keeps_the_switches(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gguf = root / "Muse-Glimmer-1.5.gguf"
+            draft = root / "dflash-Muse-Glimmer-1.5.gguf"
+            old = ["--serve", "--int4", "--no-graphs", "--reserve-gb", "2", "--no-slots"]
+            (root / "maya-glimmer.json").write_text(json.dumps({"args": old}), encoding="utf-8")
+            a = argparse.Namespace(port=8091, parallel=2, kv="q4", drafting="dflash2", vram_reserve_mib=None, env=None,
+                                   host=None, api_key=None)
+            with mock.patch.object(maya, "ROOT", root), \
+                 mock.patch.object(maya, "write_run_script", return_value=root / "run.sh"):
+                for _ in range(2):                                    # (and a third setup keeps what the second wrote)
+                    maya.write_config_glimmer(a, {"backend": "hip", "gpus": [{"index": 0}]}, {"lib_dirs": []}, gguf,
+                                              draft, root, 32768, "q4", "dflash2", root, root, {})
+            got = maya.read_json(root / "maya-glimmer.json")["args"]
+            self.assertEqual(got, GLS.build_args(gguf, 32768, draft=draft, parallel=2) +
+                             ["--reserve-gb", "2", "--int4", "--no-graphs", "--no-slots"])
+
+            # --draft-widths needs a drafter: the engine refuses to start on it alone
+            for drafting, keeps in (("dflash2", True), ("off", False)):
+                (root / "maya-glimmer.json").write_text(json.dumps({"args": ["--serve", "--draft-widths"]}), encoding="utf-8")
+                with mock.patch.object(maya, "ROOT", root), \
+                     mock.patch.object(maya, "write_run_script", return_value=root / "run.sh"):
+                    maya.write_config_glimmer(a, {"backend": "hip", "gpus": [{"index": 0}]}, {"lib_dirs": []}, gguf,
+                                              draft, root, 32768, "q4", drafting, root, root, {})
+                self.assertEqual("--draft-widths" in maya.read_json(root / "maya-glimmer.json")["args"], keeps, drafting)
 
 
 if __name__ == "__main__":

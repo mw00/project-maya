@@ -7,6 +7,7 @@
 #include "attn_g16_common.h"
 #include "block.h"
 #include "launch.h"
+#include "paged.h"
 #include "port.h"
 #include "x16side.h"
 
@@ -151,7 +152,7 @@ __global__ __launch_bounds__(64) void fa_dec16_one_kernel(DecOneBatch<N> b, cons
     const uint8_t* bv = vc_h + off_of(kb);
     if (rem >= kStep || vr0 < rem) {
       pvs0 = *(const uint16_t*) (bv + voff0);
-      __builtin_memcpy(pvq0, bv + voff0 + 2, 32);
+      gl_memcpy(pvq0, bv + voff0 + 2, 32);
     } else {
       pvs0 = 0;
 #pragma unroll
@@ -159,7 +160,7 @@ __global__ __launch_bounds__(64) void fa_dec16_one_kernel(DecOneBatch<N> b, cons
     }
     if (rem >= kStep || vr1 < rem) {
       pvs1 = *(const uint16_t*) (bv + voff1);
-      __builtin_memcpy(pvq1, bv + voff1 + 2, 32);
+      gl_memcpy(pvq1, bv + voff1 + 2, 32);
     } else {
       pvs1 = 0;
 #pragma unroll
@@ -186,7 +187,7 @@ __global__ __launch_bounds__(64) void fa_dec16_one_kernel(DecOneBatch<N> b, cons
         for (int blk = 0; blk < kHead / Q4X_KV_BLOCK; blk++) {
           const uint8_t* p = bk + kroff + blk * Q4X_KV_BLOCK_BYTES;
           ks[blk] = *(const uint16_t*) p;
-          __builtin_memcpy(kq[blk], p + k_qoff, 16);
+          gl_memcpy(kq[blk], p + k_qoff, 16);
         }
       }
 #pragma unroll
@@ -223,7 +224,7 @@ __global__ __launch_bounds__(64) void fa_dec16_one_kernel(DecOneBatch<N> b, cons
           const uint8_t* p = bk + koff;
           const uint32_t d2 = gl_f16_splat(*(const uint16_t*) p);
           uint32_t kq[8];
-          __builtin_memcpy(kq, p + 2, 32);
+          gl_memcpy(kq, p + 2, 32);
 #pragma unroll
           for (int w = 0; w < 4; w++) {
             uint32_t a0, a1, a2, a3;
@@ -458,10 +459,10 @@ __global__ __launch_bounds__(256) void fa_dec16_grp_kernel(DecGrpBatch<N> b, uin
     const uint8_t *bk = kc_h + off, *bv = vc_h + off;
     r.ksc = *(const uint16_t*) (bk + k_boff);
     uint64_t kq, vq;
-    __builtin_memcpy(&kq, bk + k_qoff, kLoad);
+    gl_memcpy(&kq, bk + k_qoff, kLoad);
     r.kq0 = (uint32_t) kq, r.kq1 = (uint32_t) (kq >> 32);
     r.vsc = *(const uint16_t*) (bv + v_boff);
-    __builtin_memcpy(&vq, bv + v_qoff, kLoad);
+    gl_memcpy(&vq, bv + v_qoff, kLoad);
     r.vq0 = (uint32_t) vq, r.vq1 = (uint32_t) (vq >> 32);
   };
 
@@ -585,7 +586,7 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
   if (!scratch || d.dk != kHead || !d.kv_heads || d.heads % d.kv_heads || d.heads / d.kv_heads != kTile || d.slots)
     return false;
   const uint32_t span = d.gate == ATTN_GATE_HEAD ? d.dv : 1;
-  const uint32_t psh = d.page_size ? (uint32_t) __builtin_ctz(d.page_size) : 0u;
+  const uint32_t psh = d.page_size ? paged::ctz_u32(d.page_size) : 0u;
   const uint64_t qs = (uint64_t) d.heads * kHead, os = qs, gs = qs / span;
   const uint64_t cap_chunks = (scratch_bytes / sizeof(float)) / ((uint64_t) d.heads * (kHead + 2));
   const float scale = d.scaling;

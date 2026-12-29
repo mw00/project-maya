@@ -13,6 +13,22 @@
 #include <cstdint>
 #include <cstring>
 
+/* GCC's and clang's names where they compile; cl.exe and nvcc's MSVC mode (Windows) know none of them. a lambda takes
+   no forced inline there */
+#if defined(__GNUC__) || defined(__clang__)
+#define gl_always_inline __attribute__((always_inline))
+#define gl_inline_lambda __attribute__((always_inline))
+#define gl_noinline __attribute__((noinline))
+#define gl_memcpy __builtin_memcpy
+#define gl_fabsf __builtin_fabsf
+#else
+#define gl_always_inline __forceinline
+#define gl_inline_lambda
+#define gl_noinline __declspec(noinline)
+#define gl_memcpy memcpy
+#define gl_fabsf fabsf
+#endif
+
 template <class To, class From>
 __host__ __device__ __forceinline__ To gl_bit_cast(const From &src)
 {
@@ -277,7 +293,7 @@ typedef gl_vec<int, 8> gl_i8;
 
 #define gl_waves_per_eu(...)
 #define gl_launch_256_2 __launch_bounds__(256)
-#define gl_cuda_inline __attribute__((always_inline))
+#define gl_cuda_inline gl_inline_lambda
 #define gl_sleep(n) __nanosleep(64u * (n))
 #define gl_keep(x) ((void)(x))
 #define gl_keep3(a, b, c) ((void)(a), (void)(b), (void)(c))

@@ -165,7 +165,10 @@ GlEngine *gl_engine_create(const GlEngineConfig *cfg, char err[GL_ERR_CAP])
   if (cfg->kv_gb > 0.0)
     kv_bytes = (uint64_t)(cfg->kv_gb * (double)(1ull << 30));
   else if (!kv_tokens)
-    kv_tokens = eff_ctx;
+  {
+    const uint64_t left = ledger_left(e->ledger), files = e->model_file_bytes + e->draft_file_bytes;
+    kv_tokens = kv_tokens_auto(eff_ctx, par, mg_kv_page_bytes(g, e->kv_type), left > files ? left - files : 0u);
+  }
 
   const MgOptions mo = {
       .max_tokens = step,

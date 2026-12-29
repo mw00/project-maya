@@ -11,7 +11,6 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import gguf_reader as GR  # noqa: E402
-import strata_tokenizer as ST  # noqa: E402
 
 GLIMMER_ARCHS = ("muse-glimmer", "muse_glimmer")
 DFLASH_ARCH = "dflash"
@@ -138,15 +137,16 @@ def normalize_kv(kv: str | None) -> str:
 
 
 def kv_bytes(ctx: int, kv: str = "q4", parallel: int = 1) -> int:
-    """Estimated total KV cache bytes for `ctx` pooled tokens and `parallel` SWA-2048 lanes."""
+    """Estimated total KV cache bytes: `ctx` tokens for each of `parallel` SWA-2048 lanes (the engine's default pool)."""
     mode = normalize_kv(kv)
     n = max(512, int(ctx))
     lanes = max(1, int(parallel))
-    return n * _GLOBAL_BYTES_PER_TOK[mode] + lanes * _SWA_RING_BYTES_PER_LANE
+    return lanes * (n * _GLOBAL_BYTES_PER_TOK[mode] + _SWA_RING_BYTES_PER_LANE)
 
 
 def extract_tokenizer(gguf_path: str | Path, out_dir: str | Path, force: bool = False) -> Path:
     """Extract Muse Glimmer's O200K/llama4 tokenizer and ATEM chat_template.jinja from GGUF into `out_dir`."""
+    import strata_tokenizer as ST  # (needs regex, which setup installs: maya.py imports this file before it has)
     tok_dir = Path(out_dir)
     if not force and all((tok_dir / name).is_file() for name in _TOKENIZER_FILES):
         return tok_dir

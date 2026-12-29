@@ -40,7 +40,7 @@ static inline DfInvFreq df_inv_freq(float base) {
   thread_local bool has_cache = false;
   thread_local DfInvFreq cached{};
   uint32_t bits = 0;
-  __builtin_memcpy(&bits, &base, sizeof bits);
+  gl_memcpy(&bits, &base, sizeof bits);
   if (!has_cache || cached_bits != bits) {
     for (uint32_t d = 0; d < kHalf; d++)
       cached.f[d] = (float) (1.0 / std::pow((double) base, 2.0 * d / Q4X_DF_HEAD));

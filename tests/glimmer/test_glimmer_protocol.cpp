@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "core/kv_pool.h"
 #include "glimmer_protocol.h"
 
 using namespace glimmer;
@@ -168,12 +169,24 @@ static void test_draft_widths()
   check(draft_width_budget_cpp(&w, 2, 2, avail, cap, conf, 8, 7) == 0, "draft_width_budget NaN fail-closed");
 }
 
+static void test_kv_pool_default()
+{
+  const uint64_t page = 2ull << 20, plenty = 1ull << 40;
+  check(kv_tokens_auto(8192, 1, page, plenty) == 8192, "kv default: one lane, one context");
+  check(kv_tokens_auto(8192, 2, page, plenty) == 16384, "kv default: a context a lane");
+  check(kv_tokens_auto(700, 4, page, plenty) == 4 * 1024, "kv default: each lane's pages whole");
+  check(kv_tokens_auto(1048576, 4, page, 14ull << 30) == 3584 * KV_PAGE_TOKENS, "kv default: half the spare memory");
+  check(kv_tokens_auto(1048576, 4, page, 0) == 1048576, "kv default: never under one context");
+  check(kv_tokens_auto(8192, 0, page, plenty) == 8192, "kv default: no lanes given is one");
+}
+
 int main()
 {
   test_cli();
   test_gen_parser();
   test_formatters();
   test_draft_widths();
+  test_kv_pool_default();
   if (g_fail)
   {
     std::fprintf(stderr, "[test_glimmer_protocol] %d FAILED\n", g_fail);

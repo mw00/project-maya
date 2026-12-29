@@ -1512,7 +1512,7 @@ __global__ __launch_bounds__(KS * 32) void w4a4_wmma_cuda_m16_ks(MultiSpec ms, u
   const bool ok0 = dt0 < n_tok, ok1 = dt1 < n_tok, ok2 = !N8 && (dt2 < n_tok), ok3 = !N8 && (dt3 < n_tok);
 
   auto load_raw = [&](uint32_t g, uint32_t& w_lo, uint32_t& w_hi, uint32_t& x_lo, uint32_t& x_hi, float& sx0,
-                      float& sx1, float& sx2, float& sx3, float& d0, float& d1) __attribute__((always_inline)) {
+                      float& sx1, float& sx2, float& sx3, float& d0, float& d1) gl_inline_lambda {
     const uint8_t* sub = wp + (uint64_t) g * kSubTileBytes;
     w_lo = *(const uint32_t*) (sub + g_row * 16u + q_col * 4u);
     w_hi = *(const uint32_t*) (sub + (g_row + 8u) * 16u + q_col * 4u);
@@ -1570,7 +1570,7 @@ __global__ __launch_bounds__(KS * 32) void w4a4_wmma_cuda_m16_ks(MultiSpec ms, u
     __syncthreads();
     if (wave == 0u) {
       const uint32_t lim = (ng - g0 < (uint32_t) KS) ? (ng - g0) : (uint32_t) KS;
-      auto fold_one = [&](uint32_t w_i) __attribute__((always_inline)) {
+      auto fold_one = [&](uint32_t w_i) gl_inline_lambda {
         const float dd0 = sh_d[buf][w_i][g_row], dd1 = sh_d[buf][w_i][g_row + 8u];
         acc[0] = fmaf(dd0, sh_p[buf][w_i][0][lane], acc[0]);
         acc[1] = fmaf(dd0, sh_p[buf][w_i][1][lane], acc[1]);
@@ -1636,7 +1636,7 @@ __global__ __launch_bounds__(64) void w4a4_wmma_cuda_m16(MultiSpec ms, uint32_t 
   const bool ok0 = dt0 < n_tok, ok1 = dt1 < n_tok, ok2 = !N8 && (dt2 < n_tok), ok3 = !N8 && (dt3 < n_tok);
 
   float acc[kE] = {};
-  auto step_g = [&](const uint8_t* sub, uint32_t g) __attribute__((always_inline)) {
+  auto step_g = [&](const uint8_t* sub, uint32_t g) gl_inline_lambda {
     const W4A32 af = w4a4_load_a32(sub, g_row, q_col);
     const float d0 = (float) (*(const gl_f16*) (sub + 256u + sc_off0));
     const float d1 = (float) (*(const gl_f16*) (sub + 256u + sc_off0 + 8u));
@@ -1770,7 +1770,7 @@ __global__ __launch_bounds__(512) void w4a4_gate_up_swiglu_small_cuda_ks8(
     __syncthreads();
     if (kw == 0u) {
       const uint32_t lim = (in_ng - g0 < 8u) ? (in_ng - g0) : 8u;
-      auto fold_one = [&](uint32_t s) __attribute__((always_inline)) {
+      auto fold_one = [&](uint32_t s) gl_inline_lambda {
         const float dg0 = sh.k.dg[sub_t][s][g_row], dg1 = sh.k.dg[sub_t][s][g_row + 8u];
         const float du0 = sh.k.du[sub_t][s][g_row], du1 = sh.k.du[sub_t][s][g_row + 8u];
         ag[0] = fmaf(dg0, sh.k.pg[sub_t][s][0][lane], ag[0]);
@@ -1841,7 +1841,7 @@ __global__ __launch_bounds__(128) void w4a4_gate_up_swiglu_small_cuda(
   const bool ok0 = dt0 < n_tok, ok1 = dt1 < n_tok, ok2 = !N8 && (dt2 < n_tok), ok3 = !N8 && (dt3 < n_tok);
 
   float acc[kE] = {};
-  auto step_g = [&](const uint8_t* sub, uint32_t g) __attribute__((always_inline)) {
+  auto step_g = [&](const uint8_t* sub, uint32_t g) gl_inline_lambda {
     const W4A32 af = w4a4_load_a32(sub, g_row, q_col);
     const float d0 = (float) (*(const gl_f16*) (sub + 256u + sc_off0));
     const float d1 = (float) (*(const gl_f16*) (sub + 256u + sc_off0 + 8u));

@@ -1051,8 +1051,8 @@ GLIMMER_MODEL_NAME = GLS.GLIMMER_MODEL_NAME
 GLIMMER_DIR = GLS.GLIMMER_DIR
 GLIMMER_CONTEXTS = GLS.GLIMMER_CONTEXTS
 GLIMMER_DEFAULT_CONTEXT = GLS.GLIMMER_DEFAULT_CONTEXT
-GLIMMER_KEPT_FLAGS = ("--reserve-gb", "--prefill-chunk", "--kv-tokens", "--kv-gb", "--int4", "--draft-widths",
-                      "--no-graphs", "--no-slots", "--eos", "--draft-max", "--draft-cum")
+GLIMMER_KEPT_FLAGS = ("--reserve-gb", "--prefill-chunk", "--kv-tokens", "--kv-gb", "--eos", "--draft-max", "--draft-cum")
+GLIMMER_KEPT_SWITCHES = ("--int4", "--draft-widths", "--no-graphs", "--no-slots")   # (no value: keep_args is for pairs)
 
 
 def nemochonk_normalize_kv(kv: str | None) -> str:
@@ -17153,7 +17153,12 @@ def write_config_glimmer(a, pc: dict, meta: dict | None, gguf: Path, draft: Path
     gpus = [int(g["index"]) for g in pc.get("gpus") or []]
     par = getattr(a, "parallel", None) or parallel_of(old) or 1
     args = GLS.build_args(gguf, ctx, kv=kv, draft=draft, drafting=drafting, parallel=par)
-    kept = keep_args([str(x) for x in old.get("args") or []], args, GLIMMER_KEPT_FLAGS)
+    old_args = [str(x) for x in old.get("args") or []]
+    kept = keep_args(old_args, args, GLIMMER_KEPT_FLAGS)
+    drafts = draft is not None and drafting != "off"  # (the engine does not start on --draft-widths without a drafter)
+    switches = [s for s in GLIMMER_KEPT_SWITCHES if s in old_args and s not in args and (drafts or s != "--draft-widths")]
+    args += switches
+    kept += switches
     if getattr(a, "parallel", None) is not None:
         set_arg(args, "--parallel", a.parallel)
     if getattr(a, "vram_reserve_mib", None) is not None:

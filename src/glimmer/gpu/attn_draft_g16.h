@@ -69,7 +69,7 @@ struct DfGrpBatch {
 __device__ inline uint32_t pack_f16_pair(float a, float b) {
   gl_f16 h[2] = {(gl_f16) a, (gl_f16) b};
   uint32_t w;
-  __builtin_memcpy(&w, h, sizeof w);
+  gl_memcpy(&w, h, sizeof w);
   return w;
 }
 

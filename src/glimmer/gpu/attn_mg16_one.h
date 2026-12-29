@@ -4,6 +4,7 @@
 // and softmax, another step t - 2's p . v. No stage waits on a key's trip from DRAM; each sum's order, so its bits, is
 // the group kernel's.
 #pragma once
+#if defined(__HIP__) || defined(MAYA_USE_HIP)
 
 namespace attn_mg16 {
 
@@ -166,7 +167,7 @@ __device__ inline void one_store(const MgOne& it, const float (*val)[kHead], uin
 }
 
 template <Fmt FMT, bool SWA>
-__device__ __attribute__((always_inline)) inline void fa_mg16_one_body(
+__device__ gl_always_inline inline void fa_mg16_one_body(
     const MgOne& it, uint32_t heads, uint32_t kv_heads, uint32_t window, uint32_t ring_slots, uint32_t page_shift,
     uint32_t gate_span, float scale, float* ml, float* po) {
   if (blockIdx.y >= it.n_ch) return;
@@ -224,3 +225,4 @@ __device__ __attribute__((always_inline)) inline void fa_mg16_one_body(
 }
 
 }  // namespace attn_mg16
+#endif  // AMD

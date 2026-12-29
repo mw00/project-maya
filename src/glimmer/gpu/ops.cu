@@ -60,7 +60,7 @@ constexpr uint32_t kRmsRun = 8;  // a 6144-wide row's 24 values a thread in 3 ru
 // row `row` of a norm (rms_kernel's block, rms_many_kernel's): its sums and each value's ops in one order
 // ctl (when not NULL, x its out, xs n): row's values first the loop control's (ops_rms_x16_ctrl), each written to out
 // by the thread that sums it and reads it back - the norm's sums and ops on the values unchanged
-__device__ __attribute__((always_inline)) inline void rms_row(const float* x, uint32_t n, uint32_t xs, const float* w,
+__device__ gl_always_inline inline void rms_row(const float* x, uint32_t n, uint32_t xs, const float* w,
                                                               float eps, float* y, uint32_t ys, uint32_t rows,
                                                               gl_f16* x16, int32_t* overflow, uint32_t xts,
                                                               uint32_t c0, uint32_t row, float* lds,
@@ -452,7 +452,7 @@ __global__ void swiglu_x16_rows_kernel(const float* __restrict__ g, const float*
     for (uint32_t j = 0; j < kSwiRun; j++) h[j] = (gl_f16) 0.0f;
   }
   if (over) atomicOr(overflow, 1);
-  __builtin_memcpy(x16 + o, h, sizeof h);
+  gl_memcpy(x16 + o, h, sizeof h);
 }
 
 // the lane's (lane.h): the same activation in operations the CPU repeats bit for bit
@@ -810,7 +810,7 @@ __global__ __launch_bounds__(kThreads) void rms_add_rms4_kernel(float4* __restri
 #pragma unroll
       for (uint32_t v = 0; v < kV4; v++) {
         const uint32_t i4 = threadIdx.x + v * kThreads;
-        if (i4 < dim4) __builtin_memcpy(x16 + mm::x16_at(blockIdx.x, i4 << 2, n), &z, sizeof z);
+        if (i4 < dim4) gl_memcpy(x16 + mm::x16_at(blockIdx.x, i4 << 2, n), &z, sizeof z);
       }
       return;
     }
@@ -1385,7 +1385,7 @@ __global__ void gather_sum4_x16_kernel(float4* __restrict__ y, const float4* __r
         if (y) y[(uint64_t) t * dim4 + d4] = s;
         const float vals[4] = {s.x, s.y, s.z, s.w};
         bool over = false;
-        __attribute__((aligned(8))) gl_f16 h[4];
+        alignas(8) gl_f16 h[4];
 #pragma unroll
         for (int j = 0; j < 4; j++) {
           float val = vals[j];
@@ -1633,7 +1633,7 @@ __global__ __launch_bounds__(kThreads) void gather_sum_add_rms4_kernel(
 #pragma unroll
       for (uint32_t v = 0; v < kV4; v++) {
         const uint32_t i4 = threadIdx.x + v * kThreads;
-        if (i4 < dim4) __builtin_memcpy(x16 + mm::x16_at(t, i4 << 2, dim), &z, sizeof z);
+        if (i4 < dim4) gl_memcpy(x16 + mm::x16_at(t, i4 << 2, dim), &z, sizeof z);
       }
       return;
     }

@@ -42,7 +42,7 @@ __device__ inline void x16_put4(gl_f16* x16, uint32_t t, uint32_t c, uint32_t xt
     h[j] = (gl_f16) fj;
   }
   if (over) atomicOr(overflow, 1);
-  __builtin_memcpy(x16 + x16_at(t, c, xts), h, sizeof h);
+  gl_memcpy(x16 + x16_at(t, c, xts), h, sizeof h);
 }
 
 }  // namespace mm

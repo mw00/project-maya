@@ -146,7 +146,7 @@ __global__ void x16_vec_kernel(const float* x, uint32_t xs, uint32_t n, uint32_t
     a = p[0], b = p[1];
   }
   const float v[kX16Vec] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-  __attribute__((aligned(16))) gl_f16 h[kX16Vec];
+  alignas(16) gl_f16 h[kX16Vec];
   bool bad = false;
 #pragma unroll
   for (uint32_t e = 0; e < kX16Vec; e++) bad |= !(fabsf(v[e]) <= mm::kF16Max), h[e] = (gl_f16) v[e];
@@ -229,7 +229,7 @@ __global__ void x16_rows_kernel(const float* x, uint32_t xs, const int32_t* idx,
   gl_f16 h[kRun];
   for (uint32_t j = 0; j < kRun; j++) over |= !(fabsf(v[j]) <= mm::kF16Max), h[j] = (gl_f16) v[j];
   if (over) atomicOr(overflow, 1);
-  __builtin_memcpy(x16 + o, h, sizeof h);
+  gl_memcpy(x16 + o, h, sizeof h);
 }
 
 // the column tiles a block takes (a weight slab decoded once for CT WMMAs): as many as the tokens need, up to the
@@ -941,7 +941,7 @@ __global__ void x16_heads_kernel(const float* x, uint32_t xs, uint32_t n, uint32
     a = p[0], b = p[1];
   }
   const float v[kX16Vec] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-  __attribute__((aligned(16))) gl_f16 o[kX16Vec];
+  alignas(16) gl_f16 o[kX16Vec];
   bool bad = false;
 #pragma unroll
   for (uint32_t e = 0; e < kX16Vec; e++) bad |= !(fabsf(v[e]) <= mm::kF16Max), o[e] = (gl_f16) v[e];

@@ -208,7 +208,8 @@ class Picker(unittest.TestCase):
         p1, p2 = with_manifest(manifest("0" * 40))
         with p1, p2:
             got, _ = self.rows()
-            self.assertEqual(got["rows"][-4:], ["Ling-3.2-air", "NemoChonk Nano 95B-A7B", "Inkling 2 Small", "Inkling 2 Mini"])
+            self.assertEqual(got["rows"][-5:], ["Ling-3.2-air", "NemoChonk Nano 95B-A7B", "Muse Glimmer 1.5 30B",
+                                                "Inkling 2 Small", "Inkling 2 Mini"])
             for part in ("inclusionAI's Ling-3.2-air", "Ling-3.2-air-Maya-S (37 GB)", "Linux and Windows", "thinking on or off",
                          "one answer at a time"):
                 self.assertIn(part, got["about"]["Ling-3.2-air"])

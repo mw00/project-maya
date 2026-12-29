@@ -1396,7 +1396,7 @@ static inline MgInvFreq mg_inv_freq(float base) {
   thread_local bool has_cache = false;
   thread_local MgInvFreq cached{};
   uint32_t bits = 0;
-  __builtin_memcpy(&bits, &base, sizeof bits);
+  gl_memcpy(&bits, &base, sizeof bits);
   if (!has_cache || cached_bits != bits) {
     for (uint32_t i = 0; i < kHalf; i++) cached.f[i] = (float) (1.0 / std::pow((double) base, 2.0 * i / (double) kHead));
     cached_bits = bits;
@@ -1537,7 +1537,7 @@ __device__ inline void store_kv_head(const float* src128, void* cache, uint64_t 
   store_kv_head_impl<true>(src128, cache, dst_row, kv_heads, kvh, kv_fmt, d);
 }
 
-__device__ __attribute__((always_inline)) inline void mg_qk_rope_kv_body(
+__device__ gl_always_inline inline void mg_qk_rope_kv_body(
     const MgKvRun& rn, uint32_t heads, uint32_t kv_heads, const float* __restrict__ wq, const float* __restrict__ wk,
     float eps, bool is_swa, const MgInvFreq& freq, uint32_t kv_fmt, uint32_t ring_slots, uint32_t page_shift) {
   __shared__ float lds[32], buf[kHead];
@@ -1619,7 +1619,7 @@ __device__ inline void store_kv_head_wave(const float* src128, void* cache, uint
 
 // Token-centric QK-RMSNorm + RoPE + KV store (1 CTA of 256 threads / 8 waves per token): computes cosf/sinf ONCE
 // per token in LDS instead of (heads + kv_heads)x, uses 0-barrier wave RMS (0-ULP identical to head_rms_inv64).
-__device__ __attribute__((always_inline)) inline void mg_qk_rope_kv_fast_body(
+__device__ gl_always_inline inline void mg_qk_rope_kv_fast_body(
     const MgKvRun& rn, uint32_t heads, uint32_t kv_heads, const float* __restrict__ wq, const float* __restrict__ wk,
     float eps, bool is_swa, const MgInvFreq& freq, uint32_t kv_fmt, uint32_t ring_slots, uint32_t page_shift) {
   __shared__ float scs[kHalf], ssn[kHalf], swq[kHead], swk[kHead], kbuf[8][kHead];

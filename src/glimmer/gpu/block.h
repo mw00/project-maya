@@ -166,7 +166,7 @@ __device__ inline int block_argmax(float* v, int i, float* lds, int* ldi) {
 constexpr int kPickNone = INT32_MAX;
 __device__ inline float pick_key(float x) { return x == x ? x : -INFINITY; }
 template <int R>
-__device__ __attribute__((always_inline)) inline int wave_pick(const float* v, uint32_t n, uint32_t* taken,
+__device__ gl_always_inline inline int wave_pick(const float* v, uint32_t n, uint32_t* taken,
                                                                float* key) {
   const uint32_t lane = threadIdx.x % 32;
   float bv = -INFINITY;

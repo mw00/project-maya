@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 // Shared paged-KV address translation helpers (power-of-two page sizes)
 #pragma once
+#include <bit>
 #include <cstdint>
 
 namespace paged {
@@ -11,7 +12,7 @@ __host__ __device__ inline uint32_t ctz_u32(uint32_t x) {
 #if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
   return (uint32_t) (__ffs((int) x) - 1);
 #else
-  return (uint32_t) __builtin_ctz(x);
+  return (uint32_t) std::countr_zero(x);
 #endif
 }
 

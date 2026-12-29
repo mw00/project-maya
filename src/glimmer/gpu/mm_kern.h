@@ -119,7 +119,7 @@ __host__ __device__ constexpr int run_chunks() {
 // of wave j % waves (a thread's own j every call, so it may keep state for them)
 struct StoreY {};
 template <quant::Type T, class S, int CT, bool E = false, class Take = StoreY>
-__device__ __attribute__((always_inline)) inline void tile(const uint8_t* __restrict__ w, uint32_t row0,
+__device__ gl_always_inline inline void tile(const uint8_t* __restrict__ w, uint32_t row0,
                                                            uint32_t cols, const gl_f16* __restrict__ x16,
                                                            uint32_t xts, uint32_t c0, uint32_t n,
                                                            float* __restrict__ y, uint32_t ys, gl_f16* lds_all,
@@ -191,7 +191,7 @@ __device__ __attribute__((always_inline)) inline void tile(const uint8_t* __rest
       int kk;
       p = quant::at<quant::kMXFP8>(w, row0 + r, cols, kk0 / quant::kChunk + c, &kk);
       e = p[0];
-      __builtin_memcpy(qw, p + 1, sizeof qw);
+      gl_memcpy(qw, p + 1, sizeof qw);
     };
     uint32_t k0 = wave * SL;
     if (k0 < cols) fetch(k0);
@@ -257,8 +257,8 @@ __device__ __attribute__((always_inline)) inline void tile(const uint8_t* __rest
       for (int blk = 0; blk < 4; blk++) {
         const uint8_t* p = bp + blk * 34;
         ds[blk] = (uint16_t) quant::ld16(p);
-        __builtin_memcpy(&q0[blk], p + qoff0, sizeof q0[blk]);
-        __builtin_memcpy(&q1[blk], p + qoff1, sizeof q1[blk]);
+        gl_memcpy(&q0[blk], p + qoff0, sizeof q0[blk]);
+        gl_memcpy(&q1[blk], p + qoff1, sizeof q1[blk]);
       }
       using u4v = gl_u4;
 #pragma unroll
@@ -295,7 +295,7 @@ __device__ __attribute__((always_inline)) inline void tile(const uint8_t* __rest
       for (int blk = 0; blk < 4; blk++) {
         const uint8_t* p = bp + blk * 18;
         ds[blk] = (uint16_t) quant::ld16(p);
-        __builtin_memcpy(&qs[blk], p + qoff, sizeof qs[blk]);
+        gl_memcpy(&qs[blk], p + qoff, sizeof qs[blk]);
       }
 #pragma unroll
       for (int blk = 0; blk < 4; blk++) {
@@ -547,7 +547,7 @@ __host__ __device__ constexpr int gemm_stage_slabs() {
   return S::kSlab >= 64 ? 1 : (T == quant::kQ5_KR || T == quant::kQ5_K) ? 128 / S::kSlab : 64 / S::kSlab;
 }
 template <quant::Type T, class S, int RM, int RN, int WR, int WC, bool AllowRun4, bool PipeB = false>
-__device__ __attribute__((always_inline)) inline void gemm_body(
+__device__ gl_always_inline inline void gemm_body(
     const uint8_t* __restrict__ w, uint32_t row0, uint32_t row_end, uint32_t cols, const gl_f16* const (&xb)[RN],
     const bool (&live)[RN], int wr, gl_f16 (*lds2)[gemm_stage_slabs<T, S>() * kTile * RM * WR * (S::kSlab + kPad)],
     f8 (&run)[RM][RN]) {
@@ -905,7 +905,7 @@ __global__ __launch_bounds__(256) void gemm_heads_kernel(const uint8_t* __restri
         if (t >= n) continue;
         const float* v = e[r] + c;
         if (in < nk) {
-          __attribute__((aligned(16))) gl_f16 o[8];
+          alignas(16) gl_f16 o[8];
 #pragma unroll
           for (int k = 0; k < 8; k++) {
             float x = v[k];
@@ -2044,7 +2044,7 @@ __global__ __launch_bounds__(kWave* S::kWaves) void kernel_gated_mean_n8(const u
       for (int j = 0; j < 4; j++) part[(wave * 4 + j) * kWave + lane] = acc[j];
       __syncthreads();
       if (wave == 0) {
-        auto acc_j = [&](int j, float& sj) __attribute__((always_inline)) {
+        auto acc_j = [&](int j, float& sj) gl_inline_lambda {
           const uint32_t t = gl_acc_col(j);
           if (t < n) {
             float g = part[j * kWave + lane];
@@ -2061,7 +2061,7 @@ __global__ __launch_bounds__(kWave* S::kWaves) void kernel_gated_mean_n8(const u
       __syncthreads();
     }
     if (wave == 0) {
-      auto put_j = [&](int j, float sj) __attribute__((always_inline)) {
+      auto put_j = [&](int j, float sj) gl_inline_lambda {
         const uint32_t t = gl_acc_col(j), d = d0 + gl_acc_row(j);
         if (t >= n) return;
         const float v = sj / (float) gm.hc;

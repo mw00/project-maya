@@ -138,7 +138,7 @@ __device__ constexpr int head_slot(int j) { return (j >> 2) * 2 + (j & 1); }
 __device__ inline uint32_t pack_f16_pair_rn(float a, float b) {
   gl_f16 h[2] = {(gl_f16) a, (gl_f16) b};
   uint32_t w;
-  __builtin_memcpy(&w, h, 4);
+  gl_memcpy(&w, h, 4);
   return w;
 }
 

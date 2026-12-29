@@ -10,6 +10,7 @@
 #include "attn_g16_common.h"
 #include "block.h"
 #include "launch.h"
+#include "paged.h"
 #include "port.h"
 #include "quant.h"
 #include "x16side.h"
@@ -239,7 +240,7 @@ struct MgOneBatch {
 constexpr uint32_t kOneThreads = 64u;
 
 template <Fmt FMT, bool SWA>
-__device__ __attribute__((always_inline)) inline void fa_mg16_one_body(
+__device__ gl_always_inline inline void fa_mg16_one_body(
     const MgOne& it, uint32_t heads, uint32_t kv_heads, uint32_t window, uint32_t ring_slots, uint32_t page_shift,
     uint32_t gate_span, float scale, float* ml, float* po) {
   if (blockIdx.y >= it.n_ch) return;
@@ -587,7 +588,7 @@ struct MgTaskBatch {
 };
 
 template <uint32_t NW, Fmt FMT, bool SWA>
-__device__ __attribute__((always_inline)) inline void fa_mg16_grp_body(
+__device__ gl_always_inline inline void fa_mg16_grp_body(
     const MgTask& gr, uint32_t my_chunk_base, uint32_t heads, uint32_t kv_heads, uint32_t window, uint32_t ring_slots,
     uint32_t page_shift, uint32_t gate_span, float scale, float* ml, float* po) {
   if (blockIdx.y >= gr.n_ch) return;
@@ -1014,9 +1015,7 @@ __device__ __attribute__((always_inline)) inline void fa_mg16_grp_body(
 // 2 CTAs/WGP = 2x occupancy). CUDA ignores amdgpu_waves_per_eu.
 template <uint32_t NW, uint32_t N, Fmt FMT, bool SWA, int WPE = 0>
 __global__ __launch_bounds__(NW * 32)
-#if !defined(__CUDACC__)
-__attribute__((amdgpu_waves_per_eu(WPE, WPE)))
-#endif
+gl_waves_per_eu(WPE, WPE)
 void fa_mg16_kernel(MgTaskBatch<N> b, uint32_t heads, uint32_t kv_heads,
                     uint32_t window, uint32_t ring_slots, uint32_t page_shift,
                     uint32_t gate_span, float scale, float* ml, float* po) {
@@ -1851,7 +1850,7 @@ inline bool run_many(const AttnCoreDesc& d, const AttnStep* steps, uint32_t n_st
   const Fmt fmt = d.k_rows == ATTN_ROWS_F16 ? Fmt::F16 : Fmt::Q4_1;
   const bool swa = d.window != 0;
   const uint32_t span = d.gate == ATTN_GATE_HEAD ? d.dv : 1;
-  const uint32_t psh = d.page_size ? (uint32_t) __builtin_ctz(d.page_size) : 0u;
+  const uint32_t psh = d.page_size ? paged::ctz_u32(d.page_size) : 0u;
   const uint64_t qs = (uint64_t) d.heads * kHead, os = qs, gs = qs / span;
   const uint64_t cap_chunks = (scratch_avail / sizeof(float)) / ((uint64_t) d.heads * (kHead + 2));
 #if !defined(__CUDACC__)
@@ -2096,7 +2095,7 @@ inline bool run_ctrl(const AttnCoreDesc& d, const AttnMg16Ctrl& ctrl, float* scr
     return false;
   }
   const uint32_t span = d.gate == ATTN_GATE_HEAD ? d.dv : 1u;
-  const uint32_t psh = d.page_size ? (uint32_t) __builtin_ctz(d.page_size) : 0u;
+  const uint32_t psh = d.page_size ? paged::ctz_u32(d.page_size) : 0u;
   const uint64_t cap_chunks = (scratch_avail / sizeof(float)) / ((uint64_t) d.heads * (kHead + 2));
   if ((uint64_t) ctrl.n_tok * (uint64_t) ctrl.max_ch > cap_chunks) return false;
   float* ml = scratch;

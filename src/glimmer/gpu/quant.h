@@ -70,12 +70,12 @@ __device__ inline uint32_t ld16(const uint8_t* p) { return *(const uint16_t*) p;
 __device__ inline uint32_t ld32(const uint8_t* p) { return ld16(p) | ld16(p + 2) << 16; }
 __device__ inline uint32_t ld32_u(const uint8_t* p) {
   uint32_t v;
-  __builtin_memcpy(&v, p, sizeof v);
+  gl_memcpy(&v, p, sizeof v);
   return v;
 }
 __device__ inline uint64_t ld64_u(const uint8_t* p) {
   uint64_t v;
-  __builtin_memcpy(&v, p, sizeof v);
+  gl_memcpy(&v, p, sizeof v);
   return v;
 }
 #if defined(__CUDACC__)
@@ -231,7 +231,7 @@ template <> __device__ inline void decode<kQ8_0>(const uint8_t* b, int k, float*
 #else
   const float d = f16(ld16(b));
   uint64_t q;
-  __builtin_memcpy(&q, b + 2 + k * kChunk, sizeof q);
+  gl_memcpy(&q, b + 2 + k * kChunk, sizeof q);
   const int8_t* qs = (const int8_t*) &q;
 #pragma unroll
   for (int j = 0; j < kChunk; j++) v[j] = mul((float) qs[j], d);

@@ -53,6 +53,19 @@ static inline bool kv_tokens_from_bytes(uint64_t kv_bytes, uint64_t page_bytes, 
   return true;
 }
 
+/* the pool's tokens when none are given: a whole context for every lane, so lanes that fill theirs never take each
+   other's pages; less where that is past half of spare_bytes (what the weights leave: the steps' buffers need the
+   rest), never less than one context */
+static inline uint32_t kv_tokens_auto(uint32_t ctx, uint32_t lanes, uint64_t page_bytes, uint64_t spare_bytes)
+{
+  const uint64_t one = kv_pages_for(ctx, KV_PAGE_TOKENS), all = one * (lanes ? lanes : 1u);
+  const uint64_t max_pages = (uint64_t)UINT32_MAX / KV_PAGE_TOKENS;
+  const uint64_t fit = page_bytes ? spare_bytes / 2u / page_bytes : 0u;
+  uint64_t pages = all < fit ? all : fit;
+  pages = pages > one ? pages : one;
+  return (uint32_t)((pages < max_pages ? pages : max_pages) * KV_PAGE_TOKENS);
+}
+
 /* a pool's size as a person writes it (maya-glimmer's and maya-glimmer's --kv-tokens): "auto" (*out 0) or N, Nk (x 1,024),
    Nm (x 1,048,576) tokens from one page (KV_PAGE_TOKENS) to UINT32_MAX; false (*out untouched) when it is not one */
 bool kv_tokens_parse(const char *s, uint32_t *out);

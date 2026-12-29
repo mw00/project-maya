@@ -408,8 +408,8 @@ __device__ inline void step(const uint8_t* const* base, const uint32_t* rid, uin
       for (int q = 0; q < R; q++) {
         int k;
         const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c0, &k);
-        __builtin_memcpy(&qd[q], b, sizeof qd[q]);
-        __builtin_memcpy(&qq[q], b + q_off, sizeof qq[q]);
+        gl_memcpy(&qd[q], b, sizeof qd[q]);
+        gl_memcpy(&qq[q], b + q_off, sizeof qq[q]);
       }
 #pragma unroll
       for (int q = 0; q < R; q++) {
@@ -765,7 +765,7 @@ struct GridBlock {
 // otherwise moved its registers - Q3_K's one-token group kernel 122 -> 152 VGPRs, 123 -> 186 us
 template <quant::Type T, int NT, int R, int U, int WPB = kWavesPerBlock, class Out = PlainOut,
           class Block = GridBlock>
-__device__ inline __attribute__((always_inline)) void rows_of_out(const uint8_t* __restrict__ w, uint32_t rows,
+__device__ inline gl_always_inline void rows_of_out(const uint8_t* __restrict__ w, uint32_t rows,
                                                                   uint32_t cols, const float* __restrict__ x,
                                                                   uint32_t xs, Out out, uint32_t live = NT,
                                                                   Block block = {}) {
@@ -815,7 +815,7 @@ __device__ inline __attribute__((always_inline)) void rows_of_out(const uint8_t*
 }
 
 template <quant::Type T, int NT, int R, int U, int WPB = kWavesPerBlock>
-__device__ inline __attribute__((always_inline)) void rows_of(const uint8_t* __restrict__ w, uint32_t rows,
+__device__ inline gl_always_inline void rows_of(const uint8_t* __restrict__ w, uint32_t rows,
                                                               uint32_t cols, const float* __restrict__ x, uint32_t xs,
                                                               float* __restrict__ y, uint32_t ys, uint32_t live = NT) {
   rows_of_out<T, NT, R, U, WPB, PlainOut>(w, rows, cols, x, xs, PlainOut{y, ys}, live);
@@ -846,8 +846,8 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void q8_cols128_kernel(const
 #else
   uint16_t qd;
   uint64_t qq;
-  __builtin_memcpy(&qd, blk, sizeof qd);
-  __builtin_memcpy(&qq, blk + 2u + (c & 3u) * quant::kChunk, sizeof qq);
+  gl_memcpy(&qd, blk, sizeof qd);
+  gl_memcpy(&qq, blk + 2u + (c & 3u) * quant::kChunk, sizeof qq);
 #endif
   const float d = quant::f16(qd);
   const int8_t* qs = (const int8_t*) &qq;
@@ -1059,7 +1059,7 @@ __global__ __launch_bounds__(kWave* WPB) void crelu2_kernel(const uint8_t* __res
 // order, 8 fmaf a chunk, then the tree - rows_of's sums, so a token's bits are its own alone. blockIdx.y a tile of NW
 // tokens; a tile past n_tok computes its last token again in the spare places and stores none of them
 template <quant::Type T, int R, int NW, class Out, bool CoalescedEpi = false>
-__device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* __restrict__ w, uint32_t rows,
+__device__ inline gl_always_inline void wide_body(const uint8_t* __restrict__ w, uint32_t rows,
                                                                 uint32_t cols, const float* __restrict__ x,
                                                                 uint32_t xs, uint32_t n_tok, Out out,
                                                                 float4 (&xl)[NW][2][kWave]) {
@@ -1125,8 +1125,8 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
         for (int q = 0; q < R; q++) {
           int k;
           const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
-          __builtin_memcpy(&qd[q], b, sizeof qd[q]);
-          __builtin_memcpy(&qq[q], b + q_off, sizeof qq[q]);
+          gl_memcpy(&qd[q], b, sizeof qd[q]);
+          gl_memcpy(&qq[q], b + q_off, sizeof qq[q]);
         }
       }
     } else if constexpr (T == quant::kMXFP8) {
@@ -1137,7 +1137,7 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
           int k;
           const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
           qm[q] = b[0];
-          __builtin_memcpy(&qq[q], b + q_off, sizeof qq[q]);
+          gl_memcpy(&qq[q], b + q_off, sizeof qq[q]);
         }
       }
     } else if constexpr (T == quant::kFP8_128) {
@@ -1152,8 +1152,8 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
             const uint32_t lo = *(const uint32_t*) (b + q_off), hi = *(const uint32_t*) (b + q_off + 4u);
             qq[q] = (uint64_t) lo | ((uint64_t) hi << 32);
           } else {
-            __builtin_memcpy(&fd[q], b, sizeof fd[q]);
-            __builtin_memcpy(&qq[q], b + q_off, sizeof qq[q]);
+            gl_memcpy(&fd[q], b, sizeof fd[q]);
+            gl_memcpy(&qq[q], b + q_off, sizeof qq[q]);
           }
         }
       }
@@ -1163,7 +1163,7 @@ __device__ inline __attribute__((always_inline)) void wide_body(const uint8_t* _
         for (int q = 0; q < R; q++) {
           int k;
           const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
-          __builtin_memcpy(&bf[q], b, sizeof bf[q]);
+          gl_memcpy(&bf[q], b, sizeof bf[q]);
         }
       }
     } else if constexpr (!gl_cuda && T == quant::kF32) {
@@ -1387,7 +1387,7 @@ __global__ __launch_bounds__(kWave* WPB, 2) void wide_dbl_kernel(const uint8_t* 
 
   constexpr int kThreads = kWave * WPB;
   constexpr int kLoadPerThr = (NW * 64 + kThreads - 1) / kThreads;
-  auto load_x_to = [&](int buf, uint32_t c0) __attribute__((always_inline)) {
+  auto load_x_to = [&](int buf, uint32_t c0) gl_inline_lambda {
 #pragma unroll
     for (int k = 0; k < kLoadPerThr; k++) {
       const uint32_t i = (uint32_t) tid + (uint32_t) (k * kThreads);
@@ -1873,8 +1873,8 @@ __global__ __launch_bounds__(kWave* kWavesPerBlock) void wide_gate_up_swiglu_ker
         for (int q = 0; q < R; q++) {
           int k;
           const uint8_t* b = quant::chunk_at<T>(base[q], rid[q], c, &k);
-          __builtin_memcpy(&qd[q], b, sizeof qd[q]);
-          __builtin_memcpy(&qq[q], b + q_off, sizeof qq[q]);
+          gl_memcpy(&qd[q], b, sizeof qd[q]);
+          gl_memcpy(&qq[q], b + q_off, sizeof qq[q]);
         }
       }
     }

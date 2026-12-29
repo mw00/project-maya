@@ -66,7 +66,7 @@ template <> __device__ inline h8 decode_h<kNVFP4>(const uint8_t* b, int k) {
 // 2^(e - 128) <= 0.5 * 2^-24 rounds to signed zero in f16) — yields exact (gl_f16)(m * 2^(e - 128)) bit-for-bit
 // across all e in 0 .. 133 (0-ULP verified exhaustively). Only e > 133 falls back to noinline mxfp4_decode_slow.
 constexpr uint32_t kMxfp4HiLo = 0x1A181400u, kMxfp4HiHi = 0x22201E1Cu;  // {0, 1, 2, 3 | 4, 6, 8, 12} * 2^-10 high bytes
-__device__ __attribute__((noinline)) inline h8 mxfp4_decode_slow_raw(uint32_t e, uint64_t q0, uint64_t q1, int k) {
+__device__ gl_noinline inline h8 mxfp4_decode_slow_raw(uint32_t e, uint64_t q0, uint64_t q1, int k) {
   const float d = e8m0_m128(e);
   const uint64_t q = (k & 1) ? q1 : q0;
   const uint32_t sh = 4u * (uint32_t) (k >> 1);
@@ -117,7 +117,7 @@ template <> __device__ inline h8 decode_h<kMXFP4>(const uint8_t* b, int k) {
 // 2^(e - 119) — normal for e in 105 .. 134, exact subnormal 1 << (e - 95) for e in 95 .. 104, +0.0 for e <= 93
 // (where max 448 * 2^(e - 127) < 0.5 * 2^-24 rounds to exact signed zero) — one product rounded once, 0-ULP exact.
 // Only NaN codes (0x7F, 0xFF), e == 94, or e > 134 fall back to noinline mxfp8_decode_slow.
-__device__ __attribute__((noinline)) inline h8 mxfp8_decode_slow(const uint8_t* b, int k) {
+__device__ gl_noinline inline h8 mxfp8_decode_slow(const uint8_t* b, int k) {
   float v[kChunk];
   decode<kMXFP8>(b, k, v);
   h8 h;
@@ -240,7 +240,7 @@ __device__ inline h8 fp8_128_words_h(uint32_t q0, uint32_t q1, float d256) {
   return out;
 }
 
-__device__ __attribute__((noinline)) inline h8 fp8_128_chunk_slow_raw(uint32_t du, uint32_t q0, uint32_t q1) {
+__device__ gl_noinline inline h8 fp8_128_chunk_slow_raw(uint32_t du, uint32_t q0, uint32_t q1) {
   const float d = __uint_as_float(du);
   h8 h;
 #pragma unroll
@@ -280,7 +280,7 @@ __device__ inline h8 fp8_128_words_hw_h(uint32_t q0, uint32_t q1, uint32_t d2) {
   return gl_bit_cast<h8>(out);
 }
 // General F32 scale path on sm_89+ (e.g. Qwen4-FP8): exact hardware E4M3 -> f16x2 -> F32 * d -> f16x2 (0-ULP).
-__device__ __attribute__((noinline)) inline h8 fp8_128_words_f32_hw_h(uint32_t du, uint32_t q0, uint32_t q1) {
+__device__ gl_noinline inline h8 fp8_128_words_f32_hw_h(uint32_t du, uint32_t q0, uint32_t q1) {
   const float d = __uint_as_float(du);
   u4 out;
 #pragma unroll
@@ -432,7 +432,7 @@ template <> __device__ inline h8 decode_h<kQ2_0>(const uint8_t* b, int k) {
 template <> __device__ inline h8 decode_h<kQ8_0>(const uint8_t* b, int k) {
   const uint32_t d2 = gl_f16_splat((uint16_t) ld16(b));
   uint64_t q;
-  __builtin_memcpy(&q, b + 2 + k * kChunk, sizeof q);
+  gl_memcpy(&q, b + 2 + k * kChunk, sizeof q);
   u4 out;
   uint32_t lo0, hi0, lo1, hi1;
   gl_q8_dequant4_u32((uint32_t) q, d2, lo0, hi0);
@@ -477,8 +477,8 @@ __device__ __forceinline__ void q4_128_dequant4_d256(uint32_t nib4, uint32_t d2_
 #else
   const __half2 d2 = gl_bit_cast<__half2>(d2_bits);
   const __half2 bias = gl_bit_cast<__half2>(0xC408C408u);
-  const uint32_t h0 = __builtin_amdgcn_perm(0x44004400u, nib4, 0x05010500u);
-  const uint32_t h1 = __builtin_amdgcn_perm(0x44004400u, nib4, 0x05030502u);
+  const uint32_t h0 = gl_perm(0x44004400u, nib4, 0x05010500u);
+  const uint32_t h1 = gl_perm(0x44004400u, nib4, 0x05030502u);
   lo = gl_bit_cast<uint32_t>(__hmul2(__hadd2(gl_bit_cast<__half2>(h0), bias), d2));
   hi = gl_bit_cast<uint32_t>(__hmul2(__hadd2(gl_bit_cast<__half2>(h1), bias), d2));
 #endif
@@ -718,7 +718,7 @@ __device__ inline h8 grid_h_abs(uint32_t g0, uint32_t g1, float a, uint32_t ds, 
 }
 
 __device__ inline h8 grid_h(uint64_t grid, float db, const uint32_t* mask) {
-  const float a = __builtin_fabsf(db);
+  const float a = gl_fabsf(db);
   const uint32_t ds = __float_as_uint(db) >> 31 ? 0x80008000u : 0u;
   return grid_h_abs((uint32_t) grid, (uint32_t) (grid >> 32), a, ds, mask);
 }
@@ -753,7 +753,7 @@ template <> __device__ inline h8 decode_h<kIQ2_S>(const uint8_t* b, int k) {
 struct Iq1Halves {
   uint32_t s0, s1;  // the permutes' sources: s0 = hm << 16, s1 = hz | hp << 16
 };
-__device__ __attribute__((always_inline)) inline Iq1Halves iq1_halves(float dl, float delta) {
+__device__ gl_always_inline inline Iq1Halves iq1_halves(float dl, float delta) {
   float z = mul(dl, 0.0f + delta), p = mul(dl, 1.0f + delta), m = mul(dl, -1.0f + delta);
   gl_keep3(z, p, m);  // decode_h's: each product, then f16 - not a fused v_fma_mixlo_f16
   const gl_f16 hz = (gl_f16) z, hp = (gl_f16) p, hm = (gl_f16) m;
@@ -762,7 +762,7 @@ __device__ __attribute__((always_inline)) inline Iq1Halves iq1_halves(float dl, 
 }
 // a chunk's 8 f16s picked from the halves by permutes: each grid byte's value index as a byte offset 0, 2, 4 (IQ1's
 // grid bytes hold it in bits 0-1: << 1; IQ2's magnitude byte 8 / 25 / 43 in bits 4-5 after its sign: >> 3)
-template <bool IQ1> __device__ __attribute__((always_inline)) inline u4 grid_pick(uint64_t grid, Iq1Halves v) {
+template <bool IQ1> __device__ gl_always_inline inline u4 grid_pick(uint64_t grid, Iq1Halves v) {
   u4 out;
 #pragma unroll
   for (int w = 0; w < 2; w++) {
@@ -782,20 +782,20 @@ template <bool IQ1> __device__ __attribute__((always_inline)) inline u4 grid_pic
   }
   return out;
 }
-__device__ __attribute__((always_inline)) inline h8 iq1_pick(uint64_t grid, Iq1Halves v) { return gl_bit_cast<h8>(grid_pick<true>(grid, v)); }
-__device__ __attribute__((always_inline)) inline h8 iq1_h(uint64_t grid, float dl, float delta) { return iq1_pick(grid, iq1_halves(dl, delta)); }
+__device__ gl_always_inline inline h8 iq1_pick(uint64_t grid, Iq1Halves v) { return gl_bit_cast<h8>(grid_pick<true>(grid, v)); }
+__device__ gl_always_inline inline h8 iq1_h(uint64_t grid, float dl, float delta) { return iq1_pick(grid, iq1_halves(dl, delta)); }
 
 // the IQ2 grids' |values| are 8, 25 and 43 alone: a scale's three f16 products made once, a chunk's halves picked by
 // permutes (grid_pick's, a byte's offset (c >> 3) & 6: 0 for 8, 2 for 25, 4 for 43) - each value the product's f16,
 // grid_h's bits (the product exact in F32: 16 bits by 6)
-__device__ __attribute__((always_inline)) inline Iq1Halves iq2_mags(float db) {
+__device__ gl_always_inline inline Iq1Halves iq2_mags(float db) {
   float x = mul(db, 8.0f), y = mul(db, 25.0f), z = mul(db, 43.0f);
   gl_keep3(x, y, z);  // grid_h's: the product, then f16 - not a fused v_fma_mixlo_f16 (a -0's +0)
   const gl_f16 a = (gl_f16) x, b = (gl_f16) y, c = (gl_f16) z;
   return {(uint32_t) gl_bit_cast<uint16_t>(c),
           (uint32_t) gl_bit_cast<uint16_t>(a) | (uint32_t) gl_bit_cast<uint16_t>(b) << 16};
 }
-__device__ __attribute__((always_inline)) inline u4 iq2_pick(uint64_t grid, Iq1Halves v) { return grid_pick<false>(grid, v); }
+__device__ gl_always_inline inline u4 iq2_pick(uint64_t grid, Iq1Halves v) { return grid_pick<false>(grid, v); }
 
 // Q2_K's 4 exact f16 values per 16-value sub-group, looked up via byte permutes (0-ULP identical to decode<kQ2_K>)
 __device__ inline void q2k_lut_h(float dl, float ml, uint32_t& lut_lo, uint32_t& lut_hi) {
@@ -830,20 +830,20 @@ template <> __device__ inline h8 decode_h<kQ2_K>(const uint8_t* b, int k) {
   q2k_lut_h(mul(f16(ld16(b + 80)), (float) (b[g] & 0x0F)),
             mul(f16(ld16(b + 82)), (float) (b[g] >> 4)), lut_lo, lut_hi);
   uint32_t qw[2];
-  __builtin_memcpy(qw, b + 16 + 32 * (k / 16) + l0, sizeof qw);
+  gl_memcpy(qw, b + 16 + 32 * (k / 16) + l0, sizeof qw);
   return q2k_chunk_h(qw[0], qw[1], shift, lut_lo, lut_hi);
 }
 
 // 4 sign bits (low nibble) -> 4 high-byte f16 sign bits (0x80 per negative lane): zero table loads, exact for 0..15
-__device__ __attribute__((always_inline)) inline uint32_t sign4_hi(uint32_t s4) {
+__device__ gl_always_inline inline uint32_t sign4_hi(uint32_t s4) {
   return ((s4 & 0x0Fu) * 0x10204080u) & 0x80808080u;
 }
 // 8-entry f16 LUT for IQ3_S ({1,3,5,7,9,11,13,15}) or IQ3_XXS ({4,12,20,28,36,44,52,62}) via gl_perm, with db's
 // sign folded into hi0/hi1 (0-ULP identical to decode<kIQ3_S> / decode<kIQ3_XXS> rounded to f16)
 template <bool IQ3S>
-__device__ __attribute__((always_inline)) inline void iq3_lut_h(float db, uint32_t& lo0, uint32_t& lo1,
+__device__ gl_always_inline inline void iq3_lut_h(float db, uint32_t& lo0, uint32_t& lo1,
                                                                 uint32_t& hi0, uint32_t& hi1) {
-  const float a = __builtin_fabsf(db);
+  const float a = gl_fabsf(db);
   const uint32_t ds_hi = (__float_as_uint(db) >> 31) ? 0x80808080u : 0u;
   float v0 = mul(a, IQ3S ? 1.0f : 4.0f),   v1 = mul(a, IQ3S ? 3.0f : 12.0f);
   float v2 = mul(a, IQ3S ? 5.0f : 20.0f),  v3 = mul(a, IQ3S ? 7.0f : 28.0f);
@@ -867,7 +867,7 @@ __device__ __attribute__((always_inline)) inline void iq3_lut_h(float db, uint32
   hi1 = gl_perm(p67, p45, 0x07050301u) ^ ds_hi;
 }
 template <int Shift>
-__device__ __attribute__((always_inline)) inline h8 iq3_pick_h(uint32_t g0, uint32_t g1, uint32_t lo0, uint32_t lo1,
+__device__ gl_always_inline inline h8 iq3_pick_h(uint32_t g0, uint32_t g1, uint32_t lo0, uint32_t lo1,
                                                                uint32_t hi0, uint32_t hi1, uint32_t signs8) {
   const uint32_t c0 = (g0 >> Shift) & 0x07070707u;
   const uint32_t c1 = (g1 >> Shift) & 0x07070707u;
@@ -946,8 +946,8 @@ template <> __device__ inline h8 decode_h<kQ6_K>(const uint8_t* b, int k) {
   const float d = mul(f16(ld16(b + 208)), (float) ((const int8_t*) (b + 192))[(g * 32 + l0) / 16]);
   const uint32_t sh_l = 4 * (r / 2), sh_h = 2 * r;
   uint32_t qlw[2], qhw[2];
-  __builtin_memcpy(qlw, b + h * 64 + (r % 2) * 32 + l0, sizeof qlw);
-  __builtin_memcpy(qhw, b + 128 + h * 32 + l0, sizeof qhw);
+  gl_memcpy(qlw, b + h * 64 + (r % 2) * 32 + l0, sizeof qlw);
+  gl_memcpy(qhw, b + 128 + h * 32 + l0, sizeof qhw);
   h8 out;
 #pragma unroll
   for (int w = 0; w < 2; w++) {
@@ -981,7 +981,7 @@ template <> __device__ inline h8 decode_h<kIQ1_M>(const uint8_t* b, int k) {
 // N chunks k .. k + N - 1 of one block as f16 (decode_h's each): one at a time, but Q4_K's group's scales once
 // (N chunks of one 32-value group: k a multiple of N, k % 4 + N <= 4)
 template <Type T, int N>
-__device__ __attribute__((always_inline)) inline void decode_hn(const uint8_t* b, int k, h8* out) {
+__device__ gl_always_inline inline void decode_hn(const uint8_t* b, int k, h8* out) {
   if constexpr (T == kQ5_K && N > 1) {
     static_assert(N == 2 || N == 4, "a run within one group");
     const int g = k / 4, l0 = (k % 4) * kChunk, h = 8 * (g % 4);
@@ -1141,8 +1141,8 @@ __device__ __attribute__((always_inline)) inline void decode_hn(const uint8_t* b
     const uint32_t qh = b[66 + k / 4] >> (2 * (k % 4));
     const uint32_t qs = N == 4 ? ld32(b + 2 + k) : ld16(b + 2 + k);
     const uint32_t sg = N == 4 ? ld32(b + 34 + k) : ld16(b + 34 + k);
-    const Iq1Halves v0 = iq2_mags(__builtin_fabsf(mul(mul(d, 0.5f + (float) ((sc >> (4 * ((k / 2) % 2))) & 0x0F)), 0.25f)));
-    const Iq1Halves v1 = N == 4 ? iq2_mags(__builtin_fabsf(mul(mul(d, 0.5f + (float) (sc >> 4)), 0.25f))) : v0;
+    const Iq1Halves v0 = iq2_mags(gl_fabsf(mul(mul(d, 0.5f + (float) ((sc >> (4 * ((k / 2) % 2))) & 0x0F)), 0.25f)));
+    const Iq1Halves v1 = N == 4 ? iq2_mags(gl_fabsf(mul(mul(d, 0.5f + (float) (sc >> 4)), 0.25f))) : v0;
     #pragma unroll
     for (int i = 0; i < N; i++) {
       const uint64_t grid = kIq2sGrid[((qs >> (8 * i)) & 0xFFu) | ((qh >> (2 * i)) & 0x03u) << 8];
@@ -1154,7 +1154,7 @@ __device__ __attribute__((always_inline)) inline void decode_hn(const uint8_t* b
     const uint8_t* q = b + 2 + (k / 4) * 8;
     const uint32_t qw = ld32(q), aux = ld32(q + 4);
     const float db = mul(mul(f16(ld16(b)), 0.5f + (float) (aux >> 28)), 0.25f);
-    const Iq1Halves v = iq2_mags(__builtin_fabsf(db));
+    const Iq1Halves v = iq2_mags(gl_fabsf(db));
     const uint32_t ds = __float_as_uint(db) >> 31 ? 0x80008000u : 0u;
     #pragma unroll
     for (int i = 0; i < N; i++) {
@@ -1166,8 +1166,8 @@ __device__ __attribute__((always_inline)) inline void decode_hn(const uint8_t* b
     const float d = f16(ld16(b));
     const uint32_t sc = b[66 + k / 4];
     const uint32_t ds = __float_as_uint(d) >> 31 ? 0x80008000u : 0u;
-    const Iq1Halves v0 = iq2_mags(__builtin_fabsf(mul(mul(d, 0.5f + (float) ((sc >> (4 * ((k / 2) % 2))) & 0x0F)), 0.25f)));
-    const Iq1Halves v1 = N == 4 ? iq2_mags(__builtin_fabsf(mul(mul(d, 0.5f + (float) (sc >> 4)), 0.25f))) : v0;
+    const Iq1Halves v0 = iq2_mags(gl_fabsf(mul(mul(d, 0.5f + (float) ((sc >> (4 * ((k / 2) % 2))) & 0x0F)), 0.25f)));
+    const Iq1Halves v1 = N == 4 ? iq2_mags(gl_fabsf(mul(mul(d, 0.5f + (float) (sc >> 4)), 0.25f))) : v0;
     uint32_t qw[N / 2];
     #pragma unroll
     for (int i = 0; i < N / 2; i++) qw[i] = ld32(b + 2 + 2 * k + 4 * i);
@@ -1211,7 +1211,7 @@ __device__ __attribute__((always_inline)) inline void decode_hn(const uint8_t* b
     ldg_mxfp4_block(b, e, qw[0], qw[1]);
 #else
     e = b[0];
-    __builtin_memcpy(qw, b + 1, sizeof qw);
+    gl_memcpy(qw, b + 1, sizeof qw);
 #endif
     if (__builtin_expect(e > 133u, 0)) {
 #pragma unroll
@@ -1248,7 +1248,7 @@ __device__ __attribute__((always_inline)) inline void decode_hn(const uint8_t* b
     }
 #else
     e = b[0];
-    __builtin_memcpy(qw, b + 1 + k * kChunk, sizeof qw);
+    gl_memcpy(qw, b + 1 + k * kChunk, sizeof qw);
 #endif
     mxfp8_decode_raw<N>(b, k, e, qw, out);
   } else if constexpr (T == kFP8_128 && N > 1) {  // a 128-value block's F32 scale + N chunks loaded in one burst
@@ -1317,7 +1317,7 @@ __device__ __attribute__((always_inline)) inline void decode_hn(const uint8_t* b
     }
 #else
     d_bits = (uint16_t) ld16(b);
-    __builtin_memcpy(qw, b + 2 + k * kChunk, sizeof qw);
+    gl_memcpy(qw, b + 2 + k * kChunk, sizeof qw);
 #endif
     const uint32_t d2 = gl_f16_splat(d_bits);
 #pragma unroll
@@ -1337,7 +1337,7 @@ __device__ __attribute__((always_inline)) inline void decode_hn(const uint8_t* b
     ldg_q4_0_block(b, d_bits, qw);
 #else
     d_bits = (uint16_t) ld16(b);
-    __builtin_memcpy(qw, b + 2, sizeof qw);
+    gl_memcpy(qw, b + 2, sizeof qw);
 #endif
     const uint32_t d2 = gl_f16_splat(d_bits);
     if constexpr (N == 4) {
@@ -1388,8 +1388,8 @@ __device__ __attribute__((always_inline)) inline void decode_hn(const uint8_t* b
     const float d_hi = N == 4 ? mul(d0, (float) sc[2 * g + 1]) : d_lo;
     const uint32_t sh_l = 4 * (r / 2), sh_h = 2 * r;
     uint32_t qlw[2 * N], qhw[2 * N];
-    __builtin_memcpy(qlw, b + h * 64 + (r % 2) * 32 + l0, sizeof qlw);
-    __builtin_memcpy(qhw, b + 128 + h * 32 + l0, sizeof qhw);
+    gl_memcpy(qlw, b + h * 64 + (r % 2) * 32 + l0, sizeof qlw);
+    gl_memcpy(qhw, b + 128 + h * 32 + l0, sizeof qhw);
 #pragma unroll
     for (int i = 0; i < N; i++) {
       const float d = i < 2 ? d_lo : d_hi;
@@ -1434,7 +1434,7 @@ __device__ __attribute__((always_inline)) inline void decode_hn(const uint8_t* b
     else
       lo1 = lo0, hi1 = hi0;
     uint32_t qw[2 * N];
-    __builtin_memcpy(qw, b + 16 + 32 * (k / 16) + l0, sizeof qw);
+    gl_memcpy(qw, b + 16 + 32 * (k / 16) + l0, sizeof qw);
 #endif
 #pragma unroll
     for (int i = 0; i < N; i++)
@@ -1545,7 +1545,7 @@ __device__ inline void iq1s_group_h(uint32_t d, uint32_t h, uint32_t qs, h8* out
 // and the scale) - grid_h's each chunk: |db|'s products, the signs' masks and db's sign one xor
 __device__ inline void iq2xxs_group_h(uint32_t d, uint32_t q, uint32_t aux, h8* out) {
   const float db = mul(mul(f16(d & 0xFFFF), 0.5f + (float) (aux >> 28)), 0.25f);
-  const Iq1Halves v = iq2_mags(__builtin_fabsf(db));
+  const Iq1Halves v = iq2_mags(gl_fabsf(db));
   const uint32_t ds = __float_as_uint(db) >> 31 ? 0x80008000u : 0u;
 #pragma unroll
   for (int j = 0; j < 4; j++) {
@@ -1611,7 +1611,7 @@ struct RawRun<kMXFP4, 4> {
     ldg_mxfp4_block(b, e, qw[0], qw[1]);
 #else
     e = b[0];
-    __builtin_memcpy(qw, b + 1, sizeof qw);
+    gl_memcpy(qw, b + 1, sizeof qw);
 #endif
   }
   __device__ __forceinline__ void decode(h8* out) const {
@@ -1731,7 +1731,7 @@ struct RawRun<kQ4_0, 4> {
     ldg_q4_0_block(b, d_bits, qw);
 #else
     d_bits = (uint16_t) ld16(b);
-    __builtin_memcpy(qw, b + 2, sizeof qw);
+    gl_memcpy(qw, b + 2, sizeof qw);
 #endif
   }
   __device__ __forceinline__ void decode(h8* out) const {
@@ -1755,7 +1755,7 @@ struct RawRun<kQ8_0, 4> {
     ldg_q8_block4(b, d_bits, qw);
 #else
     d_bits = (uint16_t) ld16(b);
-    __builtin_memcpy(qw, b + 2 + k * kChunk, sizeof qw);
+    gl_memcpy(qw, b + 2 + k * kChunk, sizeof qw);
 #endif
   }
   __device__ __forceinline__ void decode(h8* out) const {
