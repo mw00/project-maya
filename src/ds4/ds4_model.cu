@@ -2313,6 +2313,13 @@ struct Model::Impl {
     mutable double tiers_cache_bytes = 0.0;
     mutable double tiers_cache_ms = -1e9;
     bool fitq_cpu_all_warmed = false;
+    std::atomic<int> fitq_evict_warming{0};
+    std::atomic<bool> fitq_evict_unwarmed{false};
+    int pf_evict_queued = 0;   // guarded by pf_mu
+    bool fitq_cold_prefetch() const {
+        return !fitq_cpu_all_warmed || fitq_evict_warming.load(std::memory_order_acquire) > 0 ||
+               fitq_evict_unwarmed.load(std::memory_order_relaxed);
+    }
     void*  fitq_numa_arena[4] = {};
     size_t fitq_numa_bytes[4] = {};
     std::atomic<int> fitq_q8_n{0};
@@ -2955,6 +2962,8 @@ struct Model::Impl {
         if (!l.ram.empty() && l.ram[(size_t) e] >= 0) return true;
         if (store && store->has(l.il, e)) return true;
         if (l.lay.fmt == fq::kFmtFITQ) {
+            const uint8_t* ov_buf[4];
+            if (fitq_numa_ov(l, e, ov_buf) != nullptr) return true;
             for (int r = 0; r < 3; ++r) {
                 const fq::PackEntry* pe = l.fexp[(size_t) e][(size_t) r];
                 if (pe && !os::in_ram(pk.at(pe->file, pe->off_streams), (size_t) pe->bytes_streams)) return false;
@@ -9407,7 +9416,7 @@ struct Model::Impl {
     }
 
     static const uint8_t* const* fitq_numa_ov(const Layer& l, int e, const uint8_t* ov[4]) {
-        if (!l.fnuma_gu.empty() && !l.fnuma_d.empty() &&
+        if ((size_t) e < l.fnuma_gu.size() && (size_t) e < l.fnuma_d.size() &&
             l.fnuma_gu[(size_t) e][0] != nullptr && l.fnuma_gu[(size_t) e][1] != nullptr &&
             l.fnuma_d[(size_t) e][0] != nullptr && l.fnuma_d[(size_t) e][1] != nullptr) {
             ov[0] = l.fnuma_gu[(size_t) e][0];
@@ -17532,16 +17541,18 @@ struct Model::Impl {
         };
 
         // Pre-warm cold pages from mmap'd model.fitq only if CPU-lane experts were not all warmed in RAM
-        if (!fitq_cpu_all_warmed) {
+        if (fitq_cold_prefetch()) {
             std::vector<std::pair<const void*, size_t>> want;
             want.reserve((size_t) ne * 3u);
+            const uint8_t* ov_buf[4];
             for (const Ent& en : ents) {
+                if (fitq_numa_ov(l, en.e, ov_buf) != nullptr) continue;
                 for (int r = 0; r < 3; ++r) {
                     const fq::PackEntry* pe = l.fexp[(size_t) en.e][(size_t) r];
                     want.push_back({pk.at(pe->file, pe->off_streams), (size_t) pe->bytes_streams});
                 }
             }
-            os::prefetch_cold(want);
+            if (!want.empty()) os::prefetch_cold(want);
         }
 
         // Step 0: Rotate + quantize each unique token ONCE into persistent scratch (zero per-layer allocs!)
@@ -18915,8 +18926,36 @@ struct Model::Impl {
             if (l.lay.fmt == gg::kFmtMXFP4) {   // (the file has it)
                 l.host[(size_t) sw.out] = (uint8_t*) mx_mat(l, sw.out, 0);
             } else if (l.lay.fmt == fq::kFmtFITQ) {   // (the mmap'd .fitq file has it)
-                if ((size_t) sw.out < l.fexp.size() && l.fexp[(size_t) sw.out][0] != nullptr)
+                if ((size_t) sw.out < l.fexp.size() && l.fexp[(size_t) sw.out][0] != nullptr) {
                     l.host[(size_t) sw.out] = (uint8_t*) pk.at(l.fexp[(size_t) sw.out][0]->file, l.fexp[(size_t) sw.out][0]->off_streams);
+                    const uint8_t* ov_buf[4];
+                    if (fitq_numa_ov(l, sw.out, ov_buf) == nullptr) {
+                        // Evicted VRAM expert may have cold mmap pages (load advises VRAM-resident pages away
+                        // after packing). Warm its streams asynchronously and keep cold-page prefetch active
+                        // while warming is in flight (or if the prefetch thread is disabled).
+                        ip_note_expert(l, sw.out);
+                        if (pf_th.joinable()) {
+                            std::vector<std::pair<const void*, size_t>> ev_pf;
+                            ev_pf.reserve(3);
+                            for (int r = 0; r < 3; ++r) {
+                                const fq::PackEntry* pe = l.fexp[(size_t) sw.out][r];
+                                if (pe != nullptr && pe->bytes_streams > 0)
+                                    ev_pf.push_back({pk.at(pe->file, pe->off_streams), (size_t) pe->bytes_streams});
+                            }
+                            if (!ev_pf.empty()) {
+                                {
+                                    std::lock_guard<std::mutex> lk(pf_mu);
+                                    pf_q.insert(pf_q.end(), ev_pf.begin(), ev_pf.end());
+                                    ++pf_evict_queued;
+                                    fitq_evict_warming.fetch_add(1, std::memory_order_release);
+                                }
+                                pf_cv.notify_one();
+                            }
+                        } else {
+                            fitq_evict_unwarmed.store(true, std::memory_order_relaxed);
+                        }
+                    }
+                }
             } else if (file_experts) {   // (back to its pages in the file)
                 l.hh[(size_t) sw.out] = {file_part(l, sw.out), nullptr, nullptr, nullptr};
                 l.host[(size_t) sw.out] = l.hh[(size_t) sw.out][0];
@@ -19130,26 +19169,32 @@ struct Model::Impl {
     void prefetch_loop() {
         std::vector<std::pair<const void*, size_t>> b;
         for (;;) {
+            int ev_n = 0;
             {
                 std::unique_lock<std::mutex> lk(pf_mu);
                 pf_cv.wait(lk, [&] { return quit.load(std::memory_order_relaxed) || !pf_q.empty(); });
                 if (quit.load(std::memory_order_relaxed)) return;
                 b.swap(pf_q);
+                ev_n = pf_evict_queued;
+                pf_evict_queued = 0;
             }
             os::prefetch_cold(b);   // (the resident ones would only cost the page walk)
+            if (ev_n > 0) fitq_evict_warming.fetch_sub(ev_n, std::memory_order_release);
             b.clear();
         }
     }
     // an expert the CPU lane reads from the files (neither in VRAM nor in the RAM tier)
     static bool file_read(const Layer& l, int e) {   // (the helper's are in its pool: never read for the CPU lane)
+        const uint8_t* ov_buf[4];
         return l.slot[(size_t) e] < 0 && (l.ram.empty() || l.ram[(size_t) e] < 0) &&
-               (l.helper.empty() || l.helper[(size_t) e] == nullptr);
+               (l.helper.empty() || l.helper[(size_t) e] == nullptr) &&
+               fitq_numa_ov(l, e, ov_buf) == nullptr;
     }
     // the layer whose picks layer l0 guesses a layers ahead (1, 2): the next ones of its stack on its device, MXFP4
     // experts read in place (or, DS4_AHEAD_EXL3, an EXL3 pack's in place), some of them from the files now (none:
     // nothing to read early - null)
     bool ahead_fmt(const Layer& n) const {
-        return n.lay.fmt == gg::kFmtMXFP4 || (n.lay.fmt == fq::kFmtFITQ && !fitq_cpu_all_warmed) ||
+        return n.lay.fmt == gg::kFmtMXFP4 || (n.lay.fmt == fq::kFmtFITQ && fitq_cold_prefetch()) ||
                (ahead_exl3 && file_experts && n.lay.fmt == 0 && n.region_file.size() >= (size_t) n.n_exp);
     }
     const Layer* ahead_layer(const Layer& l0, int a) const {
@@ -22724,7 +22769,7 @@ struct Model::Impl {
                                 cold += in_ram(l, e) && !(fl != nullptr && (fl[e] & 16)) ? 0 : 1;
                             }
                             if (!l.ram.empty() && l.ram[(size_t) e] >= 0) ++st.ram_experts;
-                            else if (fl != nullptr) {
+                            else if (fl != nullptr && file_read(l, e)) {
                                 ++st.ahead_cold;
                                 st.ahead_cold_hit += (fl[e] >> 3) & 1;
                             }
@@ -29436,7 +29481,7 @@ struct Model::Impl {
         }
         std::atomic<bool> ra_stop{false};
         std::thread ra;
-        if (file_experts && !S.b.empty() && !(pk.fitq && fitq_cpu_all_warmed))
+        if (file_experts && !S.b.empty() && !(pk.fitq && !fitq_cold_prefetch()))
             ra = std::thread([this, &S, di, &ra_stop] { read_ahead(S, di, ra_stop); });
         struct Join {   // (every way out of the run: the read-ahead ends before S does)
             std::atomic<bool>& stop;
