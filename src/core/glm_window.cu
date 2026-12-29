@@ -1796,6 +1796,8 @@ bool Glm5Model::window(const int32_t* tokens, int T, int32_t* out, std::string& 
         err = "glm window: " + std::to_string(gf::launch_errors()) + " kernel launch(es) failed (see stderr)";
         return false;
     }
+    // Fail closed on sticky helper errors because no fast_boundary follows the final verify window.
+    if (!helper_chain_ok(err)) return false;
     hlap(WH.h_wait);
     if (stag_trial >= 0 && !WH.per_token) {   // (a window that ran again token by token is not a sample)
         auto& st = WH.stag[T];
@@ -2541,14 +2543,9 @@ bool Glm5Model::win_pipe_pick(int t, int32_t& pick, std::string& err) {
     }
     const int sl = WT.bank * kPipeMax + t;
     cudaSetDevice(tail->dev_);
-    cudaError_t e = cudaErrorNotReady;
-    // (a short spin, then a sleep backoff: the yield-only loop once cost ~700 queries a token, 4-5 ms of API
-    // overhead; the pick gates the next draft's cancel, so ~50-100 us of added latency is the cheaper side)
-    for (int i = 0; e == cudaErrorNotReady; ++i) {
-        e = cudaEventQuery(WT.ev_pick[sl]);
-        if (i < 8) std::this_thread::yield();
-        else std::this_thread::sleep_for(std::chrono::microseconds(50));
-    }
+    // (a short spin, then a 50 us sleep backoff on POSIX; Windows yields instead of sleeping so OS timer
+    // granularity cannot stall multi-GPU decode or downclock secondary GPUs, #1696)
+    const cudaError_t e = poll_event_wait([ev = WT.ev_pick[sl]] { return cudaEventQuery(ev); }, cudaErrorNotReady);
     cudaSetDevice(dev_);
     if (e != cudaSuccess || gf::launch_errors() > 0) {
         err = std::string("glm window: ") + (e != cudaSuccess ? cudaGetErrorString(e) : "a kernel launch failed");
@@ -2578,6 +2575,8 @@ bool Glm5Model::win_pipe_end(int32_t* out, std::string& err) {
         err = "glm window: " + std::to_string(gf::launch_errors()) + " kernel launch(es) failed (see stderr)";
         return false;
     }
+    // Fail closed on sticky helper errors because no fast_boundary follows the final verify window.
+    if (!helper_chain_ok(err)) return false;
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
         m->pos_ = p0 + T;
         // MAYA_GLM_PROF: the T tokens' phases on each part (its "start" holds the wait for the previous part)

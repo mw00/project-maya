@@ -191,7 +191,7 @@ class Refused(Exception):
 
 class Pin(NamedTuple):
     size: int
-    sha256: str
+    sha256: str | tuple[str, ...]
     repo: str
     revision: str
 
@@ -327,9 +327,15 @@ def _pin(value, repo: str, revision: str) -> Pin | None:
         return None
     if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
         return None
-    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
+    if isinstance(sha, str):
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
+            return None
+        norm: str | tuple[str, ...] = sha.lower()
+    elif isinstance(sha, (list, tuple)) and sha and all(isinstance(x, str) and re.fullmatch(r"[0-9a-fA-F]{64}", x) for x in sha):
+        norm = sha[0].lower() if len(sha) == 1 else tuple(x.lower() for x in sha)
+    else:
         return None
-    return Pin(size, sha.lower(), repo, revision)
+    return Pin(size, norm, repo, revision)
 
 
 def pinned(man: dict) -> dict:
@@ -571,8 +577,48 @@ def kv_of(value, prev=None) -> str:
                   "Q8 is smaller (about half the memory of F16), F16 the sharper one")
 
 
+# These engine options form one profile. A format override replaces the whole group,
+# including per-side overrides which would otherwise take precedence over --kv.
+KV_PROFILE_FLAGS = ("--kv", "--k", "-k", "--v", "-v", "--kv-tail", "--kv-tail-tokens", "--kv-kvarn-iters",
+                    "--kv-streaming", "--kv-resident", "--kv-prefetch", "--kv-host-dma", "--kv-host-register")
+KV_FORMAT_FLAGS = ("--kv", "--k", "-k", "--v", "-v")
+
+
+def custom_kv_args(args) -> list:
+    """Engine-only profile in its original order, or [] for the setup's ordinary Q8/F16 settings."""
+    a = [str(x) for x in args or []]
+    pairs = []
+    i = 0
+    while i < len(a):
+        if a[i] in KV_PROFILE_FLAGS and i + 1 < len(a):
+            pairs.append((a[i], a[i + 1]))
+            i += 2
+        else:
+            i += 1
+    streaming_off = False
+    for f, v in pairs:
+        if f == "--kv-streaming":
+            streaming_off = v.lower() == "off"
+
+    def is_custom(flag: str, val: str) -> bool:
+        lv = val.lower()
+        if flag == "--kv":
+            return lv in ("f32", "q4_0", "q4", "k8v4") or bool(re.fullmatch(r"kvarn[2-8]", lv))
+        if flag == "--kv-streaming" and lv == "off":
+            return False
+        if flag == "--kv-resident" and (streaming_off or lv == "0"):
+            return False
+        return True
+
+    if any(is_custom(f, v) for f, v in pairs):
+        return [x for pair in pairs for x in pair]
+    return []
+
+
 def kv_in_args(args, default: str = DEFAULT_KV) -> str:
-    """The cache format a config's arguments say (--kv: "q8" - int8, Q8_0 - or "f16"), else the default."""
+    """Planner format. Use the default as a reference for an engine-only profile."""
+    if custom_kv_args(args):
+        return kv_of(default)
     a = [str(x) for x in args or []]
     return kv_of(a[a.index("--kv") + 1], default) if "--kv" in a[:-1] else kv_of(default)
 
@@ -1038,6 +1084,9 @@ def plan(man: dict, key, model_dir: Path, table: str | None = None, mtp: str = D
             raise Refused(f"{MANIFEST.name} pins no {use_table} engram table", "pick another table, or the quant's own")
         if not separate:
             out["skipped"] = wants.pop()               # (its own table: not downloaded, the engine takes the other)
+            kind = f"{bundled} " if bundled else ""
+            notes.append(f"{out['skipped'].local.name} (part {len(parts)} of {len(parts)}, the quant's own "
+                         f"{kind}n-gram table) is skipped: {local_path(d, hub).name} replaces it via {PLE_FLAG}")
         out["table"] = Want("table", hub, local_path(d, hub), pins[hub])
         wants.append(out["table"])
     if mtp == "q8" and drafting == "off":

@@ -123,6 +123,74 @@ inline uint64_t uma_free(uint64_t driver_free, uint64_t total, uint64_t mem_avai
     return std::min(std::max(driver_free, mem_available - headroom), std::max(total, driver_free));
 }
 
+// ---- an integrated GPU's room (Linux, AMD APU / HIP): the driver's free figure is the GTT limit (often nearly all of
+// RAM), ignoring what the OS, tmpfs, pinned host buffers and other programs hold in the same RAM.  Keep headroom
+// (max(8 GiB, 10% of RAM), or override_gib when >= 0) free in MemAvailable and cap the driver figure by what remains
+inline uint64_t uma_headroom(uint64_t ram_total, double override_gib = -1.0) {
+    if (override_gib >= 0.0) return (uint64_t) (override_gib * 1073741824.0);
+    if (ram_total == 0 || ram_total == ~uint64_t{0}) return uint64_t{8} << 30;
+    return std::max<uint64_t>(uint64_t{8} << 30, ram_total / 10);
+}
+inline uint64_t uma_cap_free(uint64_t driver_free, uint64_t mem_available, uint64_t headroom) {
+    if (mem_available == ~uint64_t{0}) return driver_free;
+    const uint64_t room = mem_available > headroom ? mem_available - headroom : 0;
+    return std::min(driver_free, room);
+}
+// ---- the same, knowing the APU's DEDICATED graphics memory (amdgpu sysfs: mem_info_vram_total / _used, the BIOS
+// carve-out).  Only the shared part is held to MemAvailable less headroom; what the carve-out has free is never in
+// MemAvailable and is never reduced by it.  A 96 GiB carve-out beside 32 GiB of RAM keeps its 96 GiB (v1.2.17 cut it to
+// MemAvailable less headroom, ~17 GiB); a 0.5 GiB carve-out with the rest in GTT is capped as before.  vram_known
+// false (no sysfs: not amdgpu, a container): the driver's figure, as v1.2.16 - never less than v1.2.16 placed
+inline uint64_t uma_cap_free_dedicated(uint64_t driver_free, uint64_t mem_available, uint64_t headroom, bool vram_known,
+                                       uint64_t vram_total, uint64_t vram_used) {
+    if (!vram_known || mem_available == ~uint64_t{0}) return driver_free;
+    const uint64_t dedicated_free = vram_total > vram_used ? vram_total - vram_used : 0;
+    const uint64_t room = mem_available > headroom ? mem_available - headroom : 0;
+    return std::min(driver_free, dedicated_free + room);
+}
+// whether an APU's graphics memory is mostly SHARED system RAM (a small carve-out, the rest GTT: Sun's 0.5 GiB of 189)
+// rather than a dedicated carve-out (a BIOS that sets 96 GiB aside): the shared kind's allocations come out of the RAM
+// the CPU lane also needs.  Unknown (no sysfs): false, as v1.2.16 treated every Linux AMD APU
+inline bool uma_mostly_shared(bool vram_known, uint64_t vram_total, uint64_t driver_total) {
+    return vram_known && driver_total > 0 && vram_total * 2 < driver_total;
+}
+
+// ---- file-backed expert read-ahead budget after GPU VRAM / copy allocations: bound warm_bytes to the remaining
+// non-VRAM expert bytes (`need`) and to actual post-allocation available RAM less `margin` (`avail == ~0` means
+// unknown).  On unified-memory APUs, VRAM allocations come out of the same physical RAM, so pre-allocation
+// MemAvailable double-counts the GPU pool and would otherwise over-warm and over-report RAM residency.
+inline uint64_t clamp_warm_bytes(uint64_t warm_bytes, uint64_t avail, uint64_t margin, uint64_t need) {
+    uint64_t out = std::min(warm_bytes, need);
+    if (avail != ~uint64_t{0}) {
+        const uint64_t room = avail > margin ? avail - margin : 0;
+        out = std::min(out, room);
+    }
+    return out;
+}
+
+// ---- how many file-backed (OS page cache) CPU-lane experts are currently in RAM for Model::tiers().
+// When `measured_resident >= 0` (Linux live mincore probe), use the measured resident count clamped to [0, cpu_experts].
+// Otherwise (Windows, where QueryWorkingSetEx excludes the Standby List, or unmapped fallback), cap `warm_bytes` by
+// live available physical RAM (`avail_now`, ~0 unknown) so reported RAM never exceeds physical memory.
+inline int page_cache_ram_experts(int cpu_experts, double cpu_blob, uint64_t warm_bytes, uint64_t avail_now,
+                                  int measured_resident) {
+    if (cpu_experts <= 0) return 0;
+    if (measured_resident >= 0) return std::min(cpu_experts, measured_resident);
+    if (cpu_blob <= 0.0) return 0;
+    const uint64_t cap = avail_now == ~uint64_t{0} ? warm_bytes : std::min(warm_bytes, avail_now);
+    return (int) std::min<double>((double) cpu_experts, (double) cap / cpu_blob);
+}
+
+// ---- mid-load expert arena fallback: how many slots of unit_bytes still fit in free_now while keeping reserve_bytes
+// free; always strictly less than planned_slots so a retry after an allocation failure never asks for the same size
+inline int shrink_slots_to_fit(int planned_slots, size_t unit_bytes, uint64_t free_now, uint64_t reserve_bytes) {
+    if (planned_slots <= 1 || unit_bytes == 0) return 0;
+    const uint64_t avail = free_now > reserve_bytes ? free_now - reserve_bytes : 0;
+    const uint64_t fit = avail / unit_bytes;
+    if (fit >= (uint64_t) planned_slots) return planned_slots / 2;
+    return (int) fit;
+}
+
 // ---- #794 (Windows, NVIDIA, several GPUs): with the CPU lane's RAM copies pinned (cp_pin) every GPU read "0 MiB
 // free" after the load and the first request failed with out of memory on CUDA0; without the pin (DS4_COPY_PIN=0) the
 // same load had ~1.4 GB free on each GPU and ran.  pre / post: a GPU's free VRAM in MiB just before and just after the
@@ -134,6 +202,106 @@ inline bool pin_took_vram(long long pre, long long post, long long floor_mib) {
     if (floor_mib <= 0 || pre < 0) return false;
     if (post < 0) return true;
     return pre >= floor_mib && post < floor_mib;
+}
+
+// ---- #918, #1774 (Windows, NVIDIA, several GPUs): pinning the CPU lane's RAM copies can hit Windows WDDM's
+// per-process lock cap and leave a card unable to allocate for the rest of the run, even after the refused pin is
+// given back.  Default the copied-expert pin OFF on Windows when the engine uses NVIDIA and more than one GPU, and ON
+// everywhere else (Linux, single-GPU Windows, AMD, Intel).  DS4_COPY_PIN / MAYA_DS4_COPY_PIN=1 forces it on and =0
+// forces it off everywhere.
+enum class CopyPinBackend { Nvidia, Amd, Intel };
+enum class CopyPinReason { DefaultOn, DefaultOffWinMulti, EnvOn, EnvOff };
+struct CopyPinDecision {
+    bool pin = true;
+    CopyPinReason reason = CopyPinReason::DefaultOn;
+};
+
+inline CopyPinDecision copy_pin_decision(bool is_windows, CopyPinBackend backend, int gpu_count, const char* env_val) {
+    const int tri = tri_of(env_val);
+    if (tri == 0) return {false, CopyPinReason::EnvOff};
+    if (tri == 1) return {true, CopyPinReason::EnvOn};
+    if (is_windows && backend == CopyPinBackend::Nvidia && gpu_count > 1)
+        return {false, CopyPinReason::DefaultOffWinMulti};
+    return {true, CopyPinReason::DefaultOn};
+}
+
+inline CopyPinDecision copy_pin_decide_host(int gpu_count, const char* env_val) {
+#if defined(_WIN32)
+    constexpr bool win = true;
+#else
+    constexpr bool win = false;
+#endif
+#if defined(MAYA_USE_HIP)
+    constexpr CopyPinBackend be = CopyPinBackend::Amd;
+#elif defined(MAYA_USE_SYCL)
+    constexpr CopyPinBackend be = CopyPinBackend::Intel;
+#else
+    constexpr CopyPinBackend be = CopyPinBackend::Nvidia;
+#endif
+    return copy_pin_decision(win, be, gpu_count, env_val);
+}
+
+// Plain one-line start-up message when the copied-expert pin is skipped (nullptr when pinning proceeds).
+inline const char* copy_pin_skip_line(CopyPinDecision d) {
+    if (d.pin) return nullptr;
+    if (d.reason == CopyPinReason::DefaultOffWinMulti)
+        return "ds4: copied-expert pin off by default on Windows with multiple NVIDIA GPUs (set DS4_COPY_PIN=1 to enable); the prompt path stages them";
+    return "ds4: copied-expert pin off (DS4_COPY_PIN=0); the prompt path stages them";
+}
+
+// ---- GGUF tensor-parallel expert FFN alignment (#1815): the tiled prompt kernels (BN = 64 in ds4_gguf.cu and
+// ds4_iq.cu) require every TP member's FFN slice to be a positive multiple of kGgufExpertTile (64 columns) as well as
+// a multiple of the expert block size `blk` (32 for MXFP4 / IQ4_NL, 256 for IQ1..Q4_K).
+constexpr int kGgufExpertTile = 64;
+
+inline bool gguf_tp_splitb_ok(int n_ff, int blk, int tp, int* bad_slice = nullptr) {
+    if (bad_slice) *bad_slice = 0;
+    if (tp <= 1) return true;
+    if (n_ff <= 0 || blk <= 0 || n_ff % blk != 0) return false;
+    const int b = n_ff / blk;
+    if (b < tp) return false;
+    const int q = b / tp, r = b % tp;
+    const int lo = q * blk;
+    const int hi = (q + 1) * blk;
+    if (lo <= 0 || lo % kGgufExpertTile != 0) {
+        if (bad_slice) *bad_slice = lo;
+        return false;
+    }
+    if (r != 0 && hi % kGgufExpertTile != 0) {
+        if (bad_slice) *bad_slice = hi;
+        return false;
+    }
+    return true;
+}
+
+inline bool gguf_tp_shares_ok(int n_ff, int blk, const int* weights, int n_weights, int* bad_slice = nullptr) {
+    if (bad_slice) *bad_slice = 0;
+    if (n_ff <= 0 || blk <= 0 || weights == nullptr || n_weights <= 0) return false;
+    int sum = 0;
+    for (int j = 0; j < n_weights; ++j) {
+        if (weights[j] <= 0) return false;
+        sum += weights[j];
+    }
+    if (sum <= 0 || n_ff % sum != 0) return false;
+    const int unit = n_ff / sum;
+    if (unit % blk != 0) return false;
+    for (int j = 0; j < n_weights; ++j) {
+        const int slice = unit * weights[j];
+        if (slice <= 0 || slice % kGgufExpertTile != 0) {
+            if (bad_slice) *bad_slice = slice;
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool gguf_tp_ff_fits(int n_ff, int blk, int w, bool uneven, bool has_matching_shares = false,
+                            int* bad_slice = nullptr) {
+    if (bad_slice) *bad_slice = 0;
+    if (w <= 1) return true;
+    if (!uneven) return n_ff % w == 0 && (n_ff / w) % blk == 0 && (n_ff / w) % 128 == 0;
+    if (has_matching_shares) return n_ff > 0 && blk > 0 && n_ff % blk == 0 && n_ff / blk >= w;
+    return gguf_tp_splitb_ok(n_ff, blk, w, bad_slice);
 }
 
 }  // namespace maya::ds4

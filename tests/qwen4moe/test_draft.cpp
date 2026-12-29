@@ -205,6 +205,7 @@ class draft_fake final : public q4::backend {
     int                  wrong_every = 0;
     bool                 ngram       = false;
     bool                 nan_wrong   = false;  // the row read after a spoiled draft is NaN (its row is never used)
+    bool                 batch_mismatch = false; // flip greedy argmax on multi-token verify batch (#2291)
     uint64_t             drafted = 0, draft_calls = 0;
     std::set<std::pair<size_t, int32_t>> spoiled;  // (position, token) of every spoiled draft
     q4::backend_info     info_;
@@ -286,7 +287,11 @@ class draft_fake final : public q4::backend {
             rp = inner.rp_take(seq).id;
             win_toks.assign(in.tokens, in.tokens + in.n);
         }
-        q4::append_result r    = inner.append(seq, in, opt);
+        // This wrapper implements window_keep with its own restore point. The inner backend
+        // has no window support enabled and never receives the wrapper's window_keep call.
+        auto inner_opt = opt;
+        inner_opt.verify_window = false;
+        q4::append_result r = inner.append(seq, in, inner_opt);
         if (opt.verify_window) {
             if (r.n_done == in.n) {
                 win_seq  = seq;
@@ -297,13 +302,17 @@ class draft_fake final : public q4::backend {
                 inner.rp_free(rp);
             }
         }
-        if ((ngram || nan_wrong) && opt.logits_out && opt.logits != q4::logits_mode::none && r.n_done == in.n) {
+        if ((ngram || nan_wrong || batch_mismatch) && opt.logits_out && opt.logits != q4::logits_mode::none &&
+            r.n_done == in.n) {
             const ids_t & t = inner.tokens(seq);
             std::vector<float> & o = *opt.logits_out;
             const size_t first = opt.logits == q4::logits_mode::all ? len0 + 1 : t.size();
             for (size_t e = first, k = 0; e <= t.size(); ++e, ++k) {
                 if (ngram) {
                     row(t.data(), e, o.data() + k * V);
+                }
+                if (batch_mismatch && opt.logits == q4::logits_mode::all && in.n > 1) {
+                    o[k * V + (size_t) ((e + 3) % V)] += 1e6f;
                 }
                 if (nan_wrong && spoiled.count({e - 1, t[e - 1]}) != 0) {
                     o[k * V + 1] = std::numeric_limits<float>::quiet_NaN();
@@ -1050,6 +1059,31 @@ void test_choice() {
     q4::measure_drafting(be, rq.requests, off, 30, 60.0, &t0, nullptr);
     q4::measure_drafting(be, rq.requests, on, 30, 60.0, &t1, &st);
     CHECK(t0 == t1 && t0.size() == 2 && t0[0].size() == 30 && st.kept_all() > 0);
+    // #2291: a greedy mismatch during calibration must persist "off" so the next start does not re-sweep
+    {
+        auto rq_mm = rq;
+        rq_mm.model_key = "mismatch:1";
+        rq_mm.max_new   = 12;
+        int make_calls  = 0;
+        const q4::backend_factory make_mm = [&](bool) {
+            ++make_calls;
+            std::unique_ptr<draft_fake> f(new draft_fake());
+            f->ngram          = true;
+            f->batch_mismatch = true;
+            return std::unique_ptr<q4::backend>(std::move(f));
+        };
+        std::ostringstream log_mm;
+        const q4::drafting_choice d1 = q4::choose_drafting(rq_mm, make_mm, log_mm);
+        const int calls_after_first = make_calls;
+        CHECK(!d1.mtp && !d1.lookup && calls_after_first >= 1);
+        CHECKF(log_mm.str().find("changed a greedy answer") != std::string::npos, "%s", log_mm.str().c_str());
+        q4::drafting_choice cached;
+        CHECK(q4::cal_read(cal, "mismatch:1", "cpu", "v1", cached, nullptr));
+        CHECK(!cached.mtp && !cached.lookup);
+        std::ostringstream log_mm2;
+        const q4::drafting_choice d2 = q4::choose_drafting(rq_mm, make_mm, log_mm2);
+        CHECK(!d2.mtp && !d2.lookup && make_calls == calls_after_first);
+    }
     std::filesystem::remove_all(dir);
 }
 

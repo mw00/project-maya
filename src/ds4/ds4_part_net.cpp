@@ -33,6 +33,7 @@ static void part_close(sock_t s) { ::close(s); }
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 
 namespace maya::ds4::part {
 
@@ -55,6 +56,11 @@ void tune(sock_t s) {
     setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char*) &buf, sizeof buf);
     setsockopt(s, SOL_SOCKET, SO_RCVBUF, (const char*) &buf, sizeof buf);
     setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, (const char*) &one, sizeof one);
+}
+bool specific_ipv4(const char* text, in_addr& addr) {
+    // On Linux binding the limited broadcast address also listens on every interface.
+    return text && inet_pton(AF_INET, text, &addr) == 1 && addr.s_addr != htonl(INADDR_ANY) &&
+           addr.s_addr != htonl(INADDR_BROADCAST);
 }
 std::string addr_str(const sockaddr_in& a) {
     char b[64];
@@ -138,6 +144,16 @@ bool Conn::listen(int port, std::string& err) {
         err = "network start-up failed";
         return false;
     }
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons((unsigned short) port);
+    const char* local = std::getenv("MAYA_POOL_BIND");
+    const char* front = std::getenv("MAYA_POOL_PEER");
+    in_addr allowed{};
+    if ((local || front) && (!specific_ipv4(local, a.sin_addr) || !specific_ipv4(front, allowed))) {
+        err = "set MAYA_POOL_BIND and MAYA_POOL_PEER together, each to a specific IPv4 address";
+        return false;
+    }
     sock_t s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (s == PART_BAD) {
         err = "socket() failed";
@@ -145,32 +161,36 @@ bool Conn::listen(int port, std::string& err) {
     }
     int one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*) &one, sizeof one);
-    sockaddr_in a{};
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_ANY);
-    a.sin_port = htons((unsigned short) port);
     if (bind(s, (sockaddr*) &a, sizeof a) != 0 || ::listen(s, 4) != 0) {
         part_close(s);
         err = "cannot listen on port " + std::to_string(port);
         return false;
     }
     lfd_ = (long long) s;
+    allowed_peer_ = allowed.s_addr;
     return true;
 }
 
 bool Conn::accept(std::string& err) {
     close();
-    sockaddr_in a{};
-    socklen_t al = sizeof a;
-    sock_t s = ::accept((sock_t) lfd_, (sockaddr*) &a, &al);
-    if (s == PART_BAD) {
-        err = "accept() failed";
-        return false;
+    for (;;) {
+        sockaddr_in a{};
+        socklen_t al = sizeof a;
+        sock_t s = ::accept((sock_t) lfd_, (sockaddr*) &a, &al);
+        if (s == PART_BAD) {
+            err = "accept() failed";
+            return false;
+        }
+        // Only a front returned to part_serve starts a new conversation.
+        if (allowed_peer_ && a.sin_addr.s_addr != allowed_peer_) {
+            part_close(s);
+            continue;
+        }
+        tune(s);
+        fd_ = (long long) s;
+        peer_ = addr_str(a);
+        return true;
     }
-    tune(s);
-    fd_ = (long long) s;
-    peer_ = addr_str(a);
-    return true;
 }
 
 void Conn::set_timeout(int ms) {

@@ -71,7 +71,12 @@ def vision_bf16(st, model: pathlib.Path, vdir: pathlib.Path | None) -> str | Non
             fn, dt, shape, off, nb = e
             st.t[k] = (fn, dt, flat_patch(k, shape), off, nb)
             src.add(fn)
-    whole = SHARD1 if SHARD1 in st.files else None   # (a whole BF16 tower: shard 1, else the vision folder's)
+    # (a whole BF16 tower: shard 1, else the vision folder's.  Shard 1 is the whole tower in 1017's checkpoint only:
+    #  1214's keeps the aligner, the patch embedding and the norm there and one block a shard in shards 3-34, so a
+    #  tower taken from its shard 1 alone would lack every block the quant's own copy has - #1729)
+    whole = SHARD1 if SHARD1 in st.files and tower_blocks(bad) <= tower_blocks(
+        k for k, e in st.t.items() if e[0] == SHARD1) else None
+    part1 = SHARD1 in st.files and whole is None
     left = [k for k in bad if st.t[k][1] != "BF16"]
     if left and whole is None and vdir is not None and (vdir / "vision.json").is_file() and \
             (vdir / "vision.bin").is_file():
@@ -87,10 +92,18 @@ def vision_bf16(st, model: pathlib.Path, vdir: pathlib.Path | None) -> str | Non
                 if (st.t.get(k) or (None, None))[1] != "BF16":
                     st.t[k] = (rel, dt, flat_patch(k, tuple(shape)), off, nb)
             whole = rel
+    if whole is None and part1:
+        return "  WARNING - %s here holds only part of the vision tower (DeepSeek-V4.1-Flash-1214's: its blocks " \
+               "are in shards 3-34) and the quant's own is %s, which the engine does not read: pictures stay off.  " \
+               "Put the 1214 tower's vision.bin + vision.json (vision/ in " \
+               "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF) in %s, or name their folder with --vision, and run " \
+               "this again" % (SHARD1, kinds, vdir)
     if whole is None:
         return "  WARNING - the vision tower is %s here and the engine reads it in BF16 only: pictures stay off.  " \
                "Put shard 1 of DeepSeek's checkpoint (deepseek-ai/DeepSeek-V4.1-Flash-1017, %s, 0.97 GB: the tower " \
-               "in BF16) in %s and run this again" % (kinds, SHARD1, model)
+               "in BF16) in %s and run this again - for a quant of DeepSeek-V4.1-Flash-1214 the 1214 tower's " \
+               "vision.bin + vision.json instead (vision/ in peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF) in %s: " \
+               "1214's tower differs from 1017's" % (kinds, SHARD1, model, vdir)
     src.add(whole)
     for k in bad:                                    # (the quant's own layout of it: not the engine's)
         if st.t[k][1] != "BF16":
@@ -98,6 +111,11 @@ def vision_bf16(st, model: pathlib.Path, vdir: pathlib.Path | None) -> str | Non
     n = sum(1 for k, v in st.t.items() if (k.startswith(TOWER) or k in MARKS) and v[0] in src)
     return "  the vision tower: %d tensors in BF16 from %s (the quant's own copy is %s, which the engine does not " \
            "read)" % (n, ", ".join(sorted(src)), kinds)
+
+
+def tower_blocks(names) -> set:
+    """The vision tower's block numbers among these tensor names (vision.blocks.<i>.*)."""
+    return {k.split(".")[2] for k in names if k.startswith("vision.blocks.")}
 
 
 def need(st: SafeTensors, t: dict) -> list[str]:
@@ -112,11 +130,15 @@ def need(st: SafeTensors, t: dict) -> list[str]:
             if not st.has(L + n) and not (n.endswith(".trellis") and st.has(L + n[:-len(".trellis")] + ".weight")):
                 miss.append(L + n)
         if li in t["engram_layer_ids"] and not st.has(L + "engram.embed.weight"):
-            miss.append(L + "engram.embed.weight (shards 47 / 48 of deepseek-ai/DeepSeek-V4.1-Flash-1017)")
+            miss.append(L + "engram.embed.weight (shards 47 / 48 of the checkpoint the quant was made from: "
+                        "deepseek-ai/DeepSeek-V4.1-Flash-1017 or "
+                        "deepseek-ai/DeepSeek-V4.1-Flash-1214, whose tables differ)")
         elif li in t["engram_layer_ids"] and st.t[L + "engram.embed.weight"][1] == "U8":
             # (a quant's own INT4 Engram tables, U8 + embed.scale: the tables are DeepSeek's, unchanged by the quant)
             miss.append(L + "engram.embed.weight: an INT4 (U8) layout the engine does not read - put DeepSeek's FP8 "
-                        "shards 47 / 48 of deepseek-ai/DeepSeek-V4.1-Flash-1017 in their place")
+                        "shards 47 / 48 of the checkpoint the quant was made from "
+                        "(deepseek-ai/DeepSeek-V4.1-Flash-1017 or deepseek-ai/DeepSeek-V4.1-Flash-1214, whose tables "
+                        "differ) in their place")
     for n in ("embed.weight", "norm.weight", "head.trellis"):
         # (the head as EXL3, or kept as a BF16 head.weight - the engine reads either)
         if not st.has(n) and not (n == "head.trellis" and st.has("head.weight")):
@@ -207,7 +229,10 @@ def write_tokenizer(out: pathlib.Path, model: pathlib.Path):
 
 def check_k_map(model: pathlib.Path, st: SafeTensors) -> int | None:
     """exl3_k_map.json (if the repo has one) against every EXL3 matrix: its K (the trellis's last dim / 16) and the
-    codebook; a mismatch stops the pack.  -> the matrices checked, None without a map."""
+    codebook; a mismatch stops the pack.  The map has no key of its own for the drafter's dense matrices (attention,
+    shared expert, main_proj): LibertAIDAI's 1017 quant has them at head_bits, its 1214 quant at mtp_bits (K 4, its
+    README says 6), so either passes; the engine reads K from the trellis.  -> the matrices checked, None without a
+    map."""
     path = model / "exl3_k_map.json"
     if not path.exists():
         return None
@@ -218,7 +243,9 @@ def check_k_map(model: pathlib.Path, st: SafeTensors) -> int | None:
 
     def want(name: str):
         if name.startswith("mtp."):
-            return km.get("mtp_bits") if ".ffn.experts." in name else km.get("head_bits")
+            if ".ffn.experts." in name:
+                return km.get("mtp_bits")
+            return tuple(k for k in (km.get("head_bits"), km.get("mtp_bits")) if k is not None) or None
         if name.startswith("head."):
             return km.get("head_bits")
         parts = name.split(".")
@@ -248,8 +275,9 @@ def check_k_map(model: pathlib.Path, st: SafeTensors) -> int | None:
         if w is None:
             continue
         n += 1
-        if shape[-1] // 16 != int(w):
-            bad.append("%s: K %d, the map %d" % (name, shape[-1] // 16, int(w)))
+        ks = [int(k) for k in (w if isinstance(w, tuple) else (w,))]
+        if shape[-1] // 16 not in ks:
+            bad.append("%s: K %d, the map %s" % (name, shape[-1] // 16, " or ".join(map(str, dict.fromkeys(ks)))))
     if bad:
         raise SystemExit("%s disagrees with the tensors:\n  %s" % (path, "\n  ".join(bad[:20])))
     return n
@@ -355,8 +383,8 @@ def main() -> int:
             h = json.loads(f.read(n))
         for k, v in h.items():
             if k != "__metadata__":
-                a, b = v["data_offsets"]
-                st.t[k] = (dense.name, v["dtype"], tuple(v["shape"]), 8 + n + a, b - a)
+                lo, hi = v["data_offsets"]
+                st.t[k] = (dense.name, v["dtype"], tuple(v["shape"]), 8 + n + lo, hi - lo)
         if dense.name not in st.files:
             st.files.append(dense.name)
     # (an FP8 tensor the EXL3 set also has quantized is not the pack's: the Engram tables' shards from DeepSeek's repo
@@ -364,6 +392,14 @@ def main() -> int:
     elif any(v[1] == "F8_E4M3" and not k.startswith("vision.") and ".engram.embed." not in k and
              not (k.endswith(".weight") and k[:-len("weight")] + "trellis" in st.t) for k, v in st.t.items()):
         raise SystemExit("%s keeps dense weights in FP8: python tools/ds4/fp8_dense.py --model %s first" % (model, model))
+    # (the same Engram shards' FP8 wkv.scale beside the quant's own stored wkv (F16/BF16 or an EXL3 trellis) is an
+    #  orphan: the engine has no dense F8_E8M0 kernel outside the Engram tables)
+    for name in list(st.t):
+        if ".engram.wkv." not in name or st.t[name][1] not in ("F8_E4M3", "F8_E8M0"):
+            continue
+        stem = name.rsplit(".", 1)[0]
+        if stem + ".trellis" in st.t or (stem + ".weight" in st.t and st.t[stem + ".weight"][1] != "F8_E4M3"):
+            del st.t[name]
     vis = vision_bf16(st, model, pathlib.Path(a.vision).expanduser().resolve() if a.vision else model.parent / "vision")
     miss = need(st, t)
     if miss:

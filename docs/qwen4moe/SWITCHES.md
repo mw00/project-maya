@@ -104,6 +104,8 @@ are what the engine runs.
 | `MAYA_Q4_GPU_TC_MIN_T`, `MAYA_Q4_GPU_PFTC_MIN_T`, `MAYA_Q4_FITQ_TC_MIN_T`, `MAYA_Q4_GPU_FITQ_MMA_MIN_T` | From how many tokens a prompt product takes the matrix units (default: from the GPU's capabilities) |
 | `MAYA_Q4_GPU_FASTPREC`, `MAYA_Q4_GPU_FASTP2` | The precision of the decode fast path's activations, overall or by class |
 | `MAYA_Q4_GPU_MULTI`, `MAYA_Q4_GPU_DECMM`, `MAYA_Q4_GPU_GDNX`, `MAYA_Q4_GPU_GDNFAST`, `MAYA_Q4_GPU_HCFAST`, `MAYA_Q4_GPU_ATTNFAST` | `0` turns off one fused or fast kernel family (default on) |
+| `MAYA_Q4_RES16` | CUDA prompt fast path: `2` / `fp16` (default) or `1` / `bf16` stores the prefill residual in 16-bit; `0` keeps FP32 (ignored under `--repeatable`) |
+| `MAYA_Q4_POOL_SPIN_US` | Opt-in microseconds (`0..1000000`, default `0`) the CPU thread pool spins before sleeping between jobs |
 | `MAYA_Q4_GPU_CSX`, `MAYA_Q4_GPU_GEMMW`, `MAYA_Q4_GPU_HC16`, `MAYA_Q4_GPU_PF` | AMD: `0` (or `f16` for `PF`) keeps the older body of one prompt kernel |
 | `MAYA_Q4_GPU_EXPERT_LEND_CHECK` | `1`: after every step, compares each expert staged in lent VRAM with its RAM copy and stops on a difference |
 | `MAYA_Q4_GPU_RAM_EXPERTS_STATS` | `1`: what the RAM-held experts cost, and the share of expert picks served from VRAM, at the end; `2`: also as the model runs |

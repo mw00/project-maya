@@ -111,6 +111,11 @@ void iq_cpu_iq1s_rows(bool on);
 /// quantizer, on the CPU's threads: out = n rows of ggml_row_size(type, k) bytes. False (err says why): not covered.
 bool dense_requant(const uint8_t* q8, int n, int k, int type, std::vector<uint8_t>& out, std::string& err);
 
+/// (DS4_MTP_QUANT) Initialize ggml's quantizer tables for `type` once before parallel f32_quant_rows calls.
+bool f32_quant_init(int type, int k, std::string& err);
+/// Quantize n rows of k F32 values into ggml type `type` (Q2_K, IQ2_XXS, IQ2_S, Q3_K, ...); imat may be null for K-quants.
+void f32_quant_rows(int type, const float* src, int n, int k, uint8_t* dst, const float* imat = nullptr);
+
 /// x rounded as the device's MXFP4 kernels round their activations (q8_quant: per 32 values sc = max|x| / 127, q =
 /// round-half-even(x / sc), the same F32 operations, so the same q), into out as q sc - an expert gives the same sums
 /// on the CPU lane as in VRAM (up to their order), whichever side the expert cache puts it on.

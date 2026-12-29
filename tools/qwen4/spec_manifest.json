@@ -8565,7 +8565,10 @@
    {
     "path": "BF16/Qwen4-35B-A3B-BF16-00002-of-00003.gguf",
     "size": 35736365888,
-    "sha256": "9a246475f213489e57de82cea4838838f71d82c18dd084ac237107172d21d61f",
+    "sha256": [
+     "9a246475f213489e57de82cea4838838f71d82c18dd084ac237107172d21d61f",
+     "abb6e4ca93dbed61788cddb2d27e2c9d1f8b75997a86637c54a234b05d79bbb4"
+    ],
     "tensors": 465,
     "types_fnv1a64": "a4470d9eece1dbfd"
    },
@@ -8586,7 +8589,10 @@
    {
     "path": "Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
     "size": 38232743776,
-    "sha256": "f39d36937454185d1b29cd90efba3a00ab83ff99e21dccd63df153948a8909f8",
+    "sha256": [
+     "f39d36937454185d1b29cd90efba3a00ab83ff99e21dccd63df153948a8909f8",
+     "6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04"
+    ],
     "tensors": 911,
     "types_fnv1a64": "bd7fe6a6c9ac1f8b"
    },
@@ -8600,7 +8606,10 @@
    {
     "path": "UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf",
     "size": 10825818208,
-    "sha256": "0e9808d380980e82a8bee74e3c5df7d009b0c2534d9649f277a6cb22d1e3a7bf",
+    "sha256": [
+     "0e9808d380980e82a8bee74e3c5df7d009b0c2534d9649f277a6cb22d1e3a7bf",
+     "0853d8fb30bf39283ae641ace1a882db3525618c7a3e08c0dd56c9d4655810fe"
+    ],
     "tensors": 911,
     "types_fnv1a64": "d1a71d1e7446be2d"
    },
@@ -8614,7 +8623,10 @@
    {
     "path": "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf",
     "size": 9752076384,
-    "sha256": "83f6df72874c45d9340bb44a4de493a20484422035cb1c9b25cbf36d807a9a96",
+    "sha256": [
+     "83f6df72874c45d9340bb44a4de493a20484422035cb1c9b25cbf36d807a9a96",
+     "4356054864a5999aabbf931e13198f0c05bc3e9a65f95ab625caa412a2ce25ee"
+    ],
     "tensors": 911,
     "types_fnv1a64": "037a2863121480ab"
    },
@@ -8628,7 +8640,10 @@
    {
     "path": "UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf",
     "size": 15092736096,
-    "sha256": "01099c649b59bf60a5560403b198c0b95267fa631393d108e8ad2580b130be38",
+    "sha256": [
+     "01099c649b59bf60a5560403b198c0b95267fa631393d108e8ad2580b130be38",
+     "8d1e8959bfc6d8311ddb67caf71b3334fccff0d74550abccf89b92babd1327cd"
+    ],
     "tensors": 911,
     "types_fnv1a64": "3ccae61be72273a8"
    },
@@ -8642,7 +8657,10 @@
    {
     "path": "UD-IQ2_S/Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf",
     "size": 14020075616,
-    "sha256": "532ceb5d5b32f90d3a75abc52d574440c1eef7bc4b8c32449e26bd33865157fc",
+    "sha256": [
+     "532ceb5d5b32f90d3a75abc52d574440c1eef7bc4b8c32449e26bd33865157fc",
+     "b3564a9210e118b22a3062d741ab28a8e1038f6a94ae9b8e0ae3217cb368f8c4"
+    ],
     "tensors": 911,
     "types_fnv1a64": "761f630b5886f048"
    },
@@ -8656,7 +8674,10 @@
    {
     "path": "UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf",
     "size": 12954108000,
-    "sha256": "cce1a248ac223b741c02c8acb73d50686ce45b9fd2f6ee803a97900217272569",
+    "sha256": [
+     "cce1a248ac223b741c02c8acb73d50686ce45b9fd2f6ee803a97900217272569",
+     "790e2aa968be66f52fd0a0c0d34d41f7f4c1695e63bdb6e72212027076a2b155"
+    ],
     "tensors": 911,
     "types_fnv1a64": "46c16d513cc34e55"
    },
@@ -8670,7 +8691,10 @@
    {
     "path": "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
     "size": 11876524128,
-    "sha256": "514843cfeff9b3d621db01b91ede4607b8796b2a3ad84a22120914bbc1cfa295",
+    "sha256": [
+     "514843cfeff9b3d621db01b91ede4607b8796b2a3ad84a22120914bbc1cfa295",
+     "a3279790ac5ed52479275f9d7877f473f98261620541184d51a46d4414e2cc3b"
+    ],
     "tensors": 911,
     "types_fnv1a64": "d8c2588b9037d216"
    },
@@ -8684,7 +8708,10 @@
    {
     "path": "UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf",
     "size": 18288935008,
-    "sha256": "63ad2e3c3a7c34cc35d68f94e57a9de3b809831f869510fc2a31663874f21f74",
+    "sha256": [
+     "63ad2e3c3a7c34cc35d68f94e57a9de3b809831f869510fc2a31663874f21f74",
+     "f90fbe8b2910dab37fb5302320f68282c760370834011f3b914f07641f02380b"
+    ],
     "tensors": 911,
     "types_fnv1a64": "3b3b73c8c56a390d"
    },
@@ -8698,7 +8725,10 @@
    {
     "path": "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf",
     "size": 17214963808,
-    "sha256": "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb",
+    "sha256": [
+     "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb",
+     "baf836c679dd4613b4a91948a70e9aa7ca7ce4f5195083f9e46b60b6c0cd9f30"
+    ],
     "tensors": 911,
     "types_fnv1a64": "1f5ffcb60991ac97"
    },
@@ -8712,7 +8742,10 @@
    {
     "path": "UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf",
     "size": 21581766752,
-    "sha256": "0a424f33976fab7bd827b2234482eb53e1b330bda3fc8a9c2d0fdb0c8c67c71b",
+    "sha256": [
+     "0a424f33976fab7bd827b2234482eb53e1b330bda3fc8a9c2d0fdb0c8c67c71b",
+     "4bf992f33edca0846495fd2ca4cf2ebd1bebca039447bebeb0d990d816b6d119"
+    ],
     "tensors": 911,
     "types_fnv1a64": "4f4b369b0d70498e"
    },
@@ -8726,7 +8759,10 @@
    {
     "path": "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
     "size": 20516282464,
-    "sha256": "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c",
+    "sha256": [
+     "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c",
+     "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"
+    ],
     "tensors": 911,
     "types_fnv1a64": "19354f6ba2703b5e"
    },
@@ -8740,7 +8776,10 @@
    {
     "path": "UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf",
     "size": 16161538144,
-    "sha256": "3f2281d1735242bfc7d44d28f151e54a3b3d963c2796b320a2621eca7ef0f75a",
+    "sha256": [
+     "3f2281d1735242bfc7d44d28f151e54a3b3d963c2796b320a2621eca7ef0f75a",
+     "f24fad17c2c44302e95b501338790ab60b71da283e91460c4222a420cf01d406"
+    ],
     "tensors": 911,
     "types_fnv1a64": "1632ec08fffd7131"
    },
@@ -8754,7 +8793,10 @@
    {
     "path": "UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
     "size": 19360743520,
-    "sha256": "3ecae346a732f093669d01389afa4f2c3a2cf5cc0642a4fc58e4cc2733050967",
+    "sha256": [
+     "3ecae346a732f093669d01389afa4f2c3a2cf5cc0642a4fc58e4cc2733050967",
+     "8f74f0d5a9dda914c5dc2046249002d529cdbb84155559514921779d68b61810"
+    ],
     "tensors": 911,
     "types_fnv1a64": "758739e7ed4d3ff1"
    },
@@ -8768,7 +8810,10 @@
    {
     "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
     "size": 23664328800,
-    "sha256": "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76",
+    "sha256": [
+     "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76",
+     "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433"
+    ],
     "tensors": 911,
     "types_fnv1a64": "02ca2e4cff3c9125"
    },
@@ -8782,7 +8827,10 @@
    {
     "path": "UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf",
     "size": 22655508576,
-    "sha256": "2c7ff82385a3c49321cc38c45f9f69b637d896237ee9d8111c3dbe7b6c5e79df",
+    "sha256": [
+     "2c7ff82385a3c49321cc38c45f9f69b637d896237ee9d8111c3dbe7b6c5e79df",
+     "abc32169ddeeec56f2a246a9372d2456ffe03073b5ef0fd901a9f38fe77f3080"
+    ],
     "tensors": 911,
     "types_fnv1a64": "cd15449a49c470d2"
    },
@@ -8796,7 +8844,10 @@
    {
     "path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
     "size": 24719106144,
-    "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+    "sha256": [
+     "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+     "df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6"
+    ],
     "tensors": 911,
     "types_fnv1a64": "e021f29c48805556"
    },
@@ -8810,7 +8861,10 @@
    {
     "path": "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf",
     "size": 27017822816,
-    "sha256": "413a0f1842e227860408ab126e40f484a9651b46710dc0d08f4383e8c5112d6e",
+    "sha256": [
+     "413a0f1842e227860408ab126e40f484a9651b46710dc0d08f4383e8c5112d6e",
+     "c771c1adb2327a9948a272853e727b2e416a2e8f05b1f2dd4dfc73a9cb05db5d"
+    ],
     "tensors": 911,
     "types_fnv1a64": "7cb014472ac20140"
    },
@@ -8824,7 +8878,10 @@
    {
     "path": "UD-Q5_K_S/Qwen4-35B-A3B-UD-Q5_K_S-00001-of-00002.gguf",
     "size": 25898205792,
-    "sha256": "391a4f7bd7ed026dd346092b8f7270d653ac6356c347c3179540bc75be68288f",
+    "sha256": [
+     "391a4f7bd7ed026dd346092b8f7270d653ac6356c347c3179540bc75be68288f",
+     "e65c5fe755ffb60147fd533a185d310a0a25d09237537dd8081a0d8595401f46"
+    ],
     "tensors": 911,
     "types_fnv1a64": "76ea63e1bf8d7264"
    },
@@ -8838,7 +8895,10 @@
    {
     "path": "UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf",
     "size": 27838636640,
-    "sha256": "22db74d363c3e30d1c5d6aee2a73cecbf845cb4d072119bafe2b942cd26639a3",
+    "sha256": [
+     "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a",
+     "22db74d363c3e30d1c5d6aee2a73cecbf845cb4d072119bafe2b942cd26639a3"
+    ],
     "tensors": 911,
     "types_fnv1a64": "be636875d18ec081"
    },
@@ -8852,7 +8912,10 @@
    {
     "path": "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf",
     "size": 29186981984,
-    "sha256": "51a62faf719e54096d462a20aa7cb8061213bc5a875c6ba59697461ad3cf52f4",
+    "sha256": [
+     "51a62faf719e54096d462a20aa7cb8061213bc5a875c6ba59697461ad3cf52f4",
+     "7a514ffeccea084e8e3713aac9b63f0df1d14c39b2aa806b845ae2645d4d550a"
+    ],
     "tensors": 911,
     "types_fnv1a64": "cf9618cc28e7d190"
    },
@@ -8866,7 +8929,10 @@
    {
     "path": "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf",
     "size": 30450999392,
-    "sha256": "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d",
+    "sha256": [
+     "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d",
+     "106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33"
+    ],
     "tensors": 911,
     "types_fnv1a64": "207e3ab9dc47df35"
    },
@@ -8880,7 +8946,10 @@
    {
     "path": "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
     "size": 40530169952,
-    "sha256": "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7",
+    "sha256": [
+     "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7",
+     "30782cc438e6bf541166a1794252426276413fcb038ad1acd742ebc543011ee8"
+    ],
     "tensors": 911,
     "types_fnv1a64": "80964aefefd3f9b2"
    },

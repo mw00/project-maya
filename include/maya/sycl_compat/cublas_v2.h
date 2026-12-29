@@ -377,8 +377,8 @@ inline void gemm_lanes(sycl::queue& q, size_t M, size_t N, size_t K, float alpha
 // products run on the card's matrix engines - more than ten times the terms a second of the kernels above -
 // in an order of its own: NOT the plain form's bits.  false: not taken (oneMKL refused it) - the caller's own kernel.
 inline bool gemm_mkl(sycl::queue& q, bool at, size_t M, size_t N, size_t K, float alpha, const void* A, int type,
-                     size_t la, size_t a_stride, const void* B, size_t lb, size_t b_stride, float beta, float* C,
-                     size_t lc, size_t c_stride, size_t batch) {
+                     size_t la, size_t a_stride, const void* B, size_t lb, size_t b_stride, float beta, void* Cv,
+                     int c_type, size_t lc, size_t c_stride, size_t batch) {
     namespace blas = oneapi::mkl::blas::column_major;
     const auto ta = at ? oneapi::mkl::transpose::trans : oneapi::mkl::transpose::nontrans;
     const auto tb = oneapi::mkl::transpose::nontrans;
@@ -391,9 +391,23 @@ inline bool gemm_mkl(sycl::queue& q, bool at, size_t M, size_t N, size_t K, floa
     const bool apart = batch == 1 || c_stride >= lc * N;
     if (!apart && M * N * K < ((size_t) 1 << 25)) return false;
     try {
-        if (type == CUDA_R_16F) {
+        if (type == CUDA_R_16F && c_type == CUDA_R_16F) {
             const sycl::half* a = (const sycl::half*) A;
             const sycl::half* b = (const sycl::half*) B;
+            sycl::half* ch = (sycl::half*) Cv;
+            const sycl::half ah = (sycl::half) alpha, bh = (sycl::half) beta;
+            if (batch == 1) blas::gemm(q, ta, tb, m, n, k, ah, a, lda, b, ldb, bh, ch, ldc);
+            else if (apart)
+                blas::gemm_batch(q, ta, tb, m, n, k, ah, a, lda, (std::int64_t) a_stride, b, ldb,
+                                 (std::int64_t) b_stride, bh, ch, ldc, (std::int64_t) c_stride, (std::int64_t) batch);
+            else
+                for (size_t i = 0; i < batch; ++i)
+                    blas::gemm(q, ta, tb, m, n, k, ah, a + i * a_stride, lda, b + i * b_stride, ldb, bh,
+                               ch + i * c_stride, ldc);
+        } else if (type == CUDA_R_16F && c_type == CUDA_R_32F) {
+            const sycl::half* a = (const sycl::half*) A;
+            const sycl::half* b = (const sycl::half*) B;
+            float* C = (float*) Cv;
             if (batch == 1) blas::gemm(q, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, C, ldc);
             else if (apart)
                 blas::gemm_batch(q, ta, tb, m, n, k, alpha, a, lda, (std::int64_t) a_stride, b, ldb,
@@ -402,9 +416,10 @@ inline bool gemm_mkl(sycl::queue& q, bool at, size_t M, size_t N, size_t K, floa
                 for (size_t i = 0; i < batch; ++i)
                     blas::gemm(q, ta, tb, m, n, k, alpha, a + i * a_stride, lda, b + i * b_stride, ldb, beta,
                                C + i * c_stride, ldc);
-        } else if (type == CUDA_R_32F) {
+        } else if (type == CUDA_R_32F && c_type == CUDA_R_32F) {
             const float* a = (const float*) A;
             const float* b = (const float*) B;
+            float* C = (float*) Cv;
             if (batch == 1) blas::gemm(q, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, C, ldc);
             else if (apart)
                 blas::gemm_batch(q, ta, tb, m, n, k, alpha, a, lda, (std::int64_t) a_stride, b, ldb,
@@ -425,16 +440,16 @@ inline bool gemm_mkl(sycl::queue& q, bool at, size_t M, size_t N, size_t K, floa
 // Linux: the same product through the library beside the engine (src/platform/sycl_onemkl_shim.cpp: the function
 // above compiled with oneMKL); false until onemkl_load() found it.
 using onemkl_gemm_fn = bool (*)(void*, bool, size_t, size_t, size_t, float, const void*, int, size_t, size_t,
-                                const void*, size_t, size_t, float, float*, size_t, size_t, size_t);
+                                const void*, size_t, size_t, float, void*, int, size_t, size_t, size_t);
 inline onemkl_gemm_fn& onemkl_fn() {
     static onemkl_gemm_fn f = nullptr;
     return f;
 }
 inline bool gemm_mkl(sycl::queue& q, bool at, size_t M, size_t N, size_t K, float alpha, const void* A, int type,
-                     size_t la, size_t a_stride, const void* B, size_t lb, size_t b_stride, float beta, float* C,
-                     size_t lc, size_t c_stride, size_t batch) {
+                     size_t la, size_t a_stride, const void* B, size_t lb, size_t b_stride, float beta, void* C,
+                     int c_type, size_t lc, size_t c_stride, size_t batch) {
     const onemkl_gemm_fn f = onemkl_fn();
-    return f && f(&q, at, M, N, K, alpha, A, type, la, a_stride, B, lb, b_stride, beta, C, lc, c_stride, batch);
+    return f && f(&q, at, M, N, K, alpha, A, type, la, a_stride, B, lb, b_stride, beta, C, c_type, lc, c_stride, batch);
 }
 #endif
 
@@ -662,9 +677,10 @@ inline void gemm_patch_run(sycl::queue& q, bool narrow, bool shared, size_t M, s
 // op(A) = A [m][k] or the transpose of A [k][m]; B [k][n].  beta 0: C is not read.
 inline cublasStatus_t gemm(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k,
                            float alpha, const void* A, int a_type, int lda, long long a_stride, const void* B,
-                           int b_type, int ldb, long long b_stride, float beta, float* C, int c_type, int ldc,
+                           int b_type, int ldb, long long b_stride, float beta, void* Cv, int c_type, int ldc,
                            long long c_stride, int batch) {
-    if (tb != CUBLAS_OP_N || c_type != CUDA_R_32F) return CUBLAS_STATUS_NOT_SUPPORTED;
+    if (tb != CUBLAS_OP_N || (c_type != CUDA_R_32F && c_type != CUDA_R_16F)) return CUBLAS_STATUS_NOT_SUPPORTED;
+    if (c_type == CUDA_R_16F && (a_type != CUDA_R_16F || b_type != CUDA_R_16F)) return CUBLAS_STATUS_NOT_SUPPORTED;
     if (m <= 0 || n <= 0 || batch <= 0) return CUBLAS_STATUS_SUCCESS;
     const bool at = ta == CUBLAS_OP_T;
     const size_t M = (size_t) m, N = (size_t) n, K = (size_t) (k > 0 ? k : 0), la = (size_t) lda, lb = (size_t) ldb,
@@ -677,12 +693,29 @@ inline cublasStatus_t gemm(cublasHandle_t h, cublasOperation_t ta, cublasOperati
                          (forms >= 2 ? is16 || a_type == CUDA_R_32F : forms == 1 && at && is16);
 #if defined(MAYA_SYCL_ONEMKL) || defined(MAYA_SYCL_ONEMKL_SHIM)
     if (forms == 8 && a_type == b_type && (a_type == CUDA_R_16F || a_type == CUDA_R_32F) && K > 0 &&
-        gemm_mkl(q, at, M, N, K, alpha, A, a_type, la, (size_t) a_stride, B, lb, (size_t) b_stride, beta, C, lc,
-                 (size_t) c_stride, (size_t) batch)) {
+        gemm_mkl(q, at, M, N, K, alpha, A, a_type, la, (size_t) a_stride, B, lb, (size_t) b_stride, beta, Cv, c_type,
+                 lc, (size_t) c_stride, (size_t) batch)) {
         if (prof().mode) blas_prof("gemm, oneMKL", q, t0, at, m, n, k, batch, a_type, b_type);
         return CUBLAS_STATUS_SUCCESS;
     }
 #endif
+    if (c_type == CUDA_R_16F) {
+        sycl::half* ch = (sycl::half*) Cv;
+        q.parallel_for(sycl::range<3>((size_t) batch, N, M), [=](sycl::id<3> id) {
+            const size_t b = id[0], j = id[1], i = id[2];
+            const size_t a0 = b * (size_t) a_stride, b0 = b * (size_t) b_stride + j * lb;
+            float acc = 0.0f;
+            if (at)
+                for (size_t l = 0; l < K; ++l) acc += blas_at(A, a_type, a0 + i * la + l) * blas_at(B, b_type, b0 + l);
+            else
+                for (size_t l = 0; l < K; ++l) acc += blas_at(A, a_type, a0 + l * la + i) * blas_at(B, b_type, b0 + l);
+            sycl::half* c = ch + b * (size_t) c_stride + j * lc + i;
+            *c = (sycl::half) (beta == 0.0f ? alpha * acc : alpha * acc + beta * (float) *c);
+        });
+        if (prof().mode) blas_prof("gemm, f16 plain", q, t0, at, m, n, k, batch, a_type, b_type);
+        return CUBLAS_STATUS_SUCCESS;
+    }
+    float* C = (float*) Cv;
 #define MAYA_GEMM_GO(TYPE, AT)                                                                                         \
     gemm_patch_run<TYPE, AT>(q, forms >= 2, forms >= 3, M, N, K, alpha, A, la, (size_t) a_stride, B, lb,               \
                              (size_t) b_stride, beta, C, lc, (size_t) c_stride, (size_t) batch)
@@ -732,7 +765,7 @@ inline cublasStatus_t cublasGemmEx(cublasHandle_t h, cublasOperation_t ta, cubla
                                    cudaDataType b_type, int ldb, const void* beta, void* C, cudaDataType c_type,
                                    int ldc, cublasComputeType_t, cublasGemmAlgo_t) {
     return maya::sycl_compat::gemm(h, ta, tb, m, n, k, *(const float*) alpha, A, a_type, lda, 0, B, b_type, ldb, 0,
-                                   *(const float*) beta, (float*) C, c_type, ldc, 0, 1);
+                                   *(const float*) beta, C, c_type, ldc, 0, 1);
 }
 inline cublasStatus_t cublasGemmStridedBatchedEx(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m,
                                                  int n, int k, const void* alpha, const void* A, cudaDataType a_type,
@@ -741,7 +774,7 @@ inline cublasStatus_t cublasGemmStridedBatchedEx(cublasHandle_t h, cublasOperati
                                                  cudaDataType c_type, int ldc, long long c_stride, int batch,
                                                  cublasComputeType_t, cublasGemmAlgo_t) {
     return maya::sycl_compat::gemm(h, ta, tb, m, n, k, *(const float*) alpha, A, a_type, lda, a_stride, B, b_type,
-                                   ldb, b_stride, *(const float*) beta, (float*) C, c_type, ldc, c_stride, batch);
+                                   ldb, b_stride, *(const float*) beta, C, c_type, ldc, c_stride, batch);
 }
 inline cublasStatus_t cublasSgemm(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k,
                                   const float* alpha, const float* A, int lda, const float* B, int ldb,

@@ -95,6 +95,20 @@ class KMap(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(SystemExit):
                 self.check(km, {**ks, name: ks[name] - 1})
 
+    def test_libertaidai_1214_drafter_dense_at_mtp_bits(self):
+        """LibertAIDAI's 1214 quant has the drafter's dense matrices at mtp_bits (K 4), not head_bits (#1729)."""
+        km = {**K_MAP, "mtp_bits": 4, "head_bits": 6}
+        ks = {"head.trellis": 6, "mtp.0.ffn.experts.0.w1.trellis": 4}
+        for matrix in ("ffn.shared_experts.w1", "attn.wq_a", "attn.wkv", "attn.wo_a.slice.0", "main_proj"):
+            ks[f"mtp.0.{matrix}.trellis"] = 4
+        self.assertEqual(self.check(km, ks), len(ks))
+        for name, k in (("mtp.0.attn.wq_a.trellis", 5), ("head.trellis", 4), ("mtp.0.ffn.experts.0.w1.trellis", 6)):
+            with self.subTest(name=name), self.assertRaises(SystemExit):
+                self.check(km, {**ks, name: k})
+        with self.assertRaises(SystemExit) as e:
+            self.check(km, {**ks, "mtp.0.main_proj.trellis": 5})
+        self.assertIn("mtp.0.main_proj.trellis: K 5, the map 6 or 4", str(e.exception))
+
     def test_numeric_shared_override(self):
         km = {**K_MAP, "shared_overrides": {"0": 5}}
         ks = {"layers.0.ffn.shared_experts.w3.trellis": 5}
@@ -153,6 +167,11 @@ class Need(unittest.TestCase):
         self.assertEqual(len(miss), 1)
         self.assertIn("INT4 (U8)", miss[0])
         self.assertIn("47 / 48", miss[0])
+        self.assertIn("DeepSeek-V4.1-Flash-1214", miss[0])   # (a 1214 quant needs 1214's tables, not 1017's)
+
+    def test_missing_engram_tables_name_both_checkpoints(self):
+        miss = pack.need(need_st(**{"layers.0.engram.embed.weight": None}), self.T)
+        self.assertTrue(any("DeepSeek-V4.1-Flash-1017" in x and "1214" in x for x in miss), miss)
 
 
 def experts(order: str, n: int = 3, sizes=(100, 10, 10)) -> FakeSt:
@@ -296,6 +315,102 @@ class MarkovNames(unittest.TestCase):
         self.assertEqual(st.deepseek_name("layers.0.attn.wq_a.trellis"), "layers.0.attn.wq_a.trellis")
 
 
+class DenseBf16(unittest.TestCase):
+    """#1734: with fp8_dense.py's maya-dense-bf16.safetensors beside the model, its index loop overwrote the parsed
+    arguments (`a, b = ...`), and `a.vision` right after it stopped the pack with an AttributeError."""
+
+    def test_the_dense_file_keeps_the_arguments(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            m = pathlib.Path(td) / "quant"
+            m.mkdir()
+            (m / "config.json").write_text(json.dumps({"text_config": {},
+                                                       "quantization_config": {"quant_method": "exl3"}}))
+            write_st(m / "model-00001-of-00001.safetensors", {"layers.0.attn.wq_a.trellis": ("I16", [2, 2], bytes(8))})
+            (m / "model.safetensors.index.json").write_text(json.dumps(
+                {"weight_map": {"layers.0.attn.wq_a.trellis": "model-00001-of-00001.safetensors"}}))
+            write_st(m / "maya-dense-bf16.safetensors", {"pad": ("BF16", [4], bytes(8)),
+                                                         "layers.0.attn.wkv.weight": ("BF16", [2, 2], bytes(8))})
+            v = pathlib.Path(td) / "my-vision"
+            seen = {}
+
+            class Reached(Exception):
+                pass
+
+            def stop(s, model, vdir):
+                seen.update(st=s, vdir=vdir)
+                raise Reached
+
+            with patch.object(sys, "argv", ["pack.py", "--model", str(m), "--vision", str(v)]), \
+                    patch.object(pack, "vision_bf16", stop):
+                with self.assertRaises(Reached):
+                    pack.main()
+            self.assertEqual(seen["vdir"], v.resolve())
+            fn, dt, shape, off, nb = seen["st"].t["layers.0.attn.wkv.weight"]
+            self.assertEqual((fn, dt, shape, nb), ("maya-dense-bf16.safetensors", "BF16", (2, 2), 8))
+            n = int.from_bytes((m / "maya-dense-bf16.safetensors").read_bytes()[:8], "little")
+            self.assertEqual(off, 8 + n + 8)   # (after "pad": the tensor's own offsets, not the arguments')
+
+
+class EngramWkvOrphan(unittest.TestCase):
+    """#1729: DeepSeek's Engram shards 47 / 48 beside the model carry layers.1/14.engram.wkv.weight in FP8 and its
+    F8_E8M0 scale; beside the quant's own non-FP8 wkv (F16/BF16 or an EXL3 trellis) they left a dense F8_E8M0
+    orphan that --pack-info refused."""
+
+    def main_st(self, own: dict, official: dict, dense: bool = False):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            m = pathlib.Path(td) / "quant"
+            m.mkdir()
+            (m / "config.json").write_text(json.dumps({"text_config": {},
+                                                       "quantization_config": {"quant_method": "exl3"}}))
+            write_st(m / "model-00001-of-00001.safetensors", own)
+            (m / "model.safetensors.index.json").write_text(json.dumps(
+                {"weight_map": {k: "model-00001-of-00001.safetensors" for k in own}}))
+            write_st(m / "model-00047-of-00048.safetensors", official)
+            if dense:
+                write_st(m / "maya-dense-bf16.safetensors", {})
+            seen = {}
+
+            class Reached(Exception):
+                pass
+
+            def stop(s, model, vdir):
+                seen["st"] = s
+                raise Reached
+
+            with patch.object(sys, "argv", ["pack.py", "--model", str(m)]), \
+                    patch.object(pack, "vision_bf16", stop):
+                with self.assertRaises(Reached):
+                    pack.main()
+            return seen["st"]
+
+    OFFICIAL = {"layers.1.engram.wkv.weight": ("F8_E4M3", [2, 2], bytes(4)),
+                "layers.1.engram.wkv.scale": ("F8_E8M0", [2, 2], bytes(4))}
+
+    def test_quant_f16_keeps_its_wkv_and_drops_the_fp8_scale(self):
+        own = {"layers.1.engram.wkv.weight": ("F16", [2, 2], bytes(8)),
+               "layers.1.engram.embed.weight": ("F8_E4M3", [2, 2], bytes(4))}
+        s = self.main_st(own, self.OFFICIAL)
+        self.assertEqual(s.t["layers.1.engram.wkv.weight"][1], "F16")
+        self.assertNotIn("layers.1.engram.wkv.scale", s.t)
+        self.assertEqual(s.t["layers.1.engram.embed.weight"][1], "F8_E4M3")
+
+    def test_quant_exl3_drops_the_official_wkv_fp8_and_scale(self):
+        own = {"layers.1.engram.wkv.trellis": ("I16", [2, 2], bytes(8)),
+               "layers.1.engram.wkv.suh": ("F16", [2], bytes(4)),
+               "layers.1.engram.wkv.svh": ("F16", [2], bytes(4)),
+               "layers.1.engram.wkv.mul1": ("I32", [1], pack.MUL1.to_bytes(4, "little"))}
+        s = self.main_st(own, self.OFFICIAL)
+        self.assertEqual(sorted(k for k in s.t if ".engram.wkv." in k),
+                         ["layers.1.engram.wkv.mul1", "layers.1.engram.wkv.suh",
+                          "layers.1.engram.wkv.svh", "layers.1.engram.wkv.trellis"])
+
+    def test_official_fp8_wkv_alone_is_kept(self):
+        own = {"layers.0.attn.wq_a.trellis": ("I16", [2, 2], bytes(8))}
+        s = self.main_st(own, self.OFFICIAL, dense=True)
+        self.assertEqual(s.t["layers.1.engram.wkv.weight"][1], "F8_E4M3")
+        self.assertEqual(s.t["layers.1.engram.wkv.scale"][1], "F8_E8M0")
+
+
 class VisionBf16(unittest.TestCase):
     """#886: a quant's own vision tower in F16 (turboderp's EXL3) is replaced by a BF16 copy - DeepSeek's shard 1 in
     the folder, else vision_pack.py's folder - and a warning says what to do when neither is there."""
@@ -396,6 +511,49 @@ class VisionBf16(unittest.TestCase):
             self.assertNotIn("vision.blocks.0.attn.q_proj.trellis", s.t)
             self.assertNotIn("vision.blocks.0.attn.k_proj.bias", s.t)
 
+    def tower_1214(self, root: pathlib.Path) -> pathlib.Path:
+        """A quant of DeepSeek-V4.1-Flash-1214 with its own F16 tower, and DeepSeek's 1214 shard 1 beside it: the
+        aligner and the patch embedding only (1214 keeps its 32 blocks one a shard in shards 3-34)."""
+        m = root / "quant"
+        m.mkdir()
+        own = {"vision.blocks.0.attn.qkv.weight": ("F16", [4, 4], bytes(32)),
+               "vision.blocks.1.attn.qkv.weight": ("F16", [4, 4], bytes(32)),
+               "aligner.w1.bias": ("F16", [4], bytes(8)),
+               "layers.0.attn.wq_a.trellis": ("I16", [2, 2], bytes(8))}
+        write_st(m / self.QUANT, own)
+        (m / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {k: self.QUANT for k in own}}))
+        write_st(m / pack.SHARD1, {"aligner.w1.bias": ("BF16", [4], bytes(8)),
+                                   "vision.patch_embed.proj.weight": ("BF16", [4, 3, 2, 2], bytes(96))})
+        return m
+
+    def test_1214s_shard1_alone_is_not_the_tower(self):   # (#1729: it was taken as the whole tower, the blocks dropped)
+        import st
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            m = self.tower_1214(pathlib.Path(td))
+            s = st.SafeTensors(m)
+            line = pack.vision_bf16(s, m, pathlib.Path(td) / "vision")
+            self.assertIn("WARNING", line)
+            self.assertIn("only part of the vision tower", line)
+            self.assertIn("DeepSeek-V4.1-Flash-1214-Maya-GGUF", line)
+            self.assertIn("vision.blocks.0.attn.qkv.weight", s.t)   # (nothing removed: pictures off, said)
+
+    def test_1214s_shard1_and_the_vision_folder(self):
+        import st
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            m = self.tower_1214(pathlib.Path(td))
+            v = pathlib.Path(td) / "vision"
+            v.mkdir()
+            (v / "vision.bin").write_bytes(bytes(512))
+            (v / "vision.json").write_text(json.dumps({"tensors": [
+                ["vision.blocks.0.attn.qkv.weight", "BF16", 0, 32, [4, 4]],
+                ["vision.blocks.1.attn.qkv.weight", "BF16", 256, 32, [4, 4]]]}))
+            s = st.SafeTensors(m)
+            line = pack.vision_bf16(s, m, v)
+            self.assertNotIn("WARNING", line)
+            self.assertEqual(s.t["vision.blocks.0.attn.qkv.weight"][:2], ("../vision/vision.bin", "BF16"))
+            self.assertEqual(s.t["vision.blocks.1.attn.qkv.weight"][:2], ("../vision/vision.bin", "BF16"))
+            self.assertEqual(s.t["aligner.w1.bias"][:2], (pack.SHARD1, "BF16"))
+
     def test_an_exl3_tower_without_a_copy_warns(self):
         import st
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
@@ -412,6 +570,7 @@ class VisionBf16(unittest.TestCase):
             line = pack.vision_bf16(s, m, m.parent / "vision")
             self.assertIn("WARNING", line)
             self.assertIn(pack.SHARD1, line)
+            self.assertIn("DeepSeek-V4.1-Flash-1214-Maya-GGUF", line)   # (1214's tower is not 1017's shard 1)
             self.assertEqual(s.t["vision.patch_embed.proj.weight"][1], "F16")
 
     def test_a_bf16_tower_is_left_alone(self):

@@ -1,0 +1,541 @@
+{
+ "_": "DeepSeek-V4.1-Flash-1214 Maya GGUFs for maya-ds4 (peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF): 5-shard split (3 model shards + 2 Q6_K n-gram table shards from Maya's own repo), 2-bit DSpark drafter (IQ2_XXS experts, Q8_0 dense), and BF16 vision tower. Run tools/ds4/fill_ds1214_pins.py after the Hugging Face upload to fill revision, sizes, and sha256.",
+ "name": "DeepSeek-V4.1-Flash-1214",
+ "repo": "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF",
+ "revision": "44a69fda788a7faacb54b71e49fdbe35244bcbaa",
+ "license": "MIT",
+ "quants": {
+  "Maya-XS": {
+   "about": "experts in ~1.6 bits, dense weights Q6_K, the Engram tables Q6_K (5-shard split from Maya's repo); with its own 2-bit DSpark drafter and BF16 vision tower",
+   "memory_gb": 121,
+   "files": {
+    "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00001-of-00005.gguf": [
+     47592530496,
+     "ed566685e50f25c854979ef00038eb2759f141a7c9803fbd32d1e3b9d8ace932"
+    ],
+    "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00002-of-00005.gguf": [
+     47886741408,
+     "572adff86855eae959c7047c7aa24dbc3db54a03569464b708dbe90c730c7fe7"
+    ],
+    "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00003-of-00005.gguf": [
+     21359426432,
+     "3b06f4d595663b54998d3a819d88d90bf29a39617a21cf616cb2c2f25652f5df"
+    ],
+    "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00004-of-00005.gguf": [
+     80641295472,
+     "eb5522d10145c7fe7a292fd80d192d04695405ad875e17c33d224395d366d20a"
+    ],
+    "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00005-of-00005.gguf": [
+     80643503412,
+     "f8312f9dbc60ce6442840e0dc6c3bb34c8d57b7d171d5fffc0e68a0a8d81f72c"
+    ]
+   },
+   "drafter": {
+    "about": "DeepSeek-V4.1-Flash-1214's drafter, its experts in IQ2_XXS, its dense weights Q8_0",
+    "json": "dspark-xs2.json",
+    "files": {
+     "dspark/dspark-xs2.bin": [
+      4251725568,
+      "eaed5796673b77b0b59fec15c05fa29e85dbecebbe6c8251cad0cf51043e8b9b"
+     ],
+     "dspark/dspark-xs2.json": [
+      99146,
+      "56d47ad12d6548a8d3d50a79be96451411f18d5b77064de7b8544bb2da22988f"
+     ]
+    }
+   }
+  },
+  "Maya-S": {
+   "revision": "318f8d53de5c915e23bdbf1c9cb1d5e7336a256e",
+   "about": "experts in ~2.2 bits (IQ2_XXS), dense weights Q8_0, the Engram tables Q6_K (6-shard split from Maya's repo); with its own 2-bit DSpark drafter and BF16 vision tower",
+   "memory_gb": 154,
+   "files": {
+    "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00001-of-00006.gguf": [
+     47502366464,
+     "75cd5c01adbb889bb8c47654c4abadfa6db3cf59137e6f1f3a2220379f033b10"
+    ],
+    "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00002-of-00006.gguf": [
+     47964269056,
+     "d02610e6190d5d9c3c5479d39f7d812904a994dd8e3d0d77e0d932f32f565bb0"
+    ],
+    "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00003-of-00006.gguf": [
+     47955645344,
+     "6c7606e90bc4e247f4b432dbda2c15c9fe79d25720e229774e9e9621795708a3"
+    ],
+    "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00004-of-00006.gguf": [
+     5893087808,
+     "3ba2b18527180c9205ef79946f184ad86cd5c3e9c2321e1e3acea43938a36405"
+    ],
+    "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00005-of-00006.gguf": [
+     80641295472,
+     "8eed2ce41ba40ac28459bbecb7973ed6b4fb3973a1900cad31e9baa29eec3e71"
+    ],
+    "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00006-of-00006.gguf": [
+     80643503412,
+     "98b00639b9d132890c37f01d899e9461d1fc5467e42601022d9840c19055ef2d"
+    ]
+   },
+   "drafter": {
+    "about": "DeepSeek-V4.1-Flash-1214's drafter, its experts in IQ2_XXS, its dense weights Q8_0",
+    "json": "dspark-xs2.json",
+    "files": {
+     "dspark/dspark-xs2.bin": [
+      4251725568,
+      "eaed5796673b77b0b59fec15c05fa29e85dbecebbe6c8251cad0cf51043e8b9b"
+     ],
+     "dspark/dspark-xs2.json": [
+      99146,
+      "56d47ad12d6548a8d3d50a79be96451411f18d5b77064de7b8544bb2da22988f"
+     ]
+    }
+   }
+  },
+  "Maya-M": {
+   "revision": "75dcbe9759e3632d0d36cc6a437942a9d284c213",
+   "about": "experts in ~2.5 bits (IQ3_XXS / IQ2_XXS), dense weights Q8_0, the Engram tables Q6_K (6-shard split from Maya's repo); with its own 2-bit DSpark drafter and BF16 vision tower",
+   "memory_gb": 177,
+   "files": {
+    "Maya-M/DeepSeek-V4.1-Flash-1214-Maya-M-IQ3_XXS-00001-of-00006.gguf": [
+     47707670112,
+     "b7787adac89be66b6b41f4234ab53c241d0fc6f1fba74a50ff972e22ae365a66"
+    ],
+    "Maya-M/DeepSeek-V4.1-Flash-1214-Maya-M-IQ3_XXS-00002-of-00006.gguf": [
+     47979694464,
+     "3aae760d3bdd7c6189537c9f295926e2e071bccfbba22d5d14cd826e266c6fc4"
+    ],
+    "Maya-M/DeepSeek-V4.1-Flash-1214-Maya-M-IQ3_XXS-00003-of-00006.gguf": [
+     47976969120,
+     "fde31aecc348d2b5f94686c198a265d8c65652a2b9d03ce93a6926a3548cbcd2"
+    ],
+    "Maya-M/DeepSeek-V4.1-Flash-1214-Maya-M-IQ3_XXS-00004-of-00006.gguf": [
+     28300276576,
+     "90e0486655b8154022f6c8c33dfce18d3c3bcdd1824a4f405c7e4e7ceeb6961e"
+    ],
+    "Maya-M/DeepSeek-V4.1-Flash-1214-Maya-M-IQ3_XXS-00005-of-00006.gguf": [
+     80641295472,
+     "8eed2ce41ba40ac28459bbecb7973ed6b4fb3973a1900cad31e9baa29eec3e71"
+    ],
+    "Maya-M/DeepSeek-V4.1-Flash-1214-Maya-M-IQ3_XXS-00006-of-00006.gguf": [
+     80643503412,
+     "98b00639b9d132890c37f01d899e9461d1fc5467e42601022d9840c19055ef2d"
+    ]
+   },
+   "drafter": {
+    "about": "DeepSeek-V4.1-Flash-1214's drafter, its experts in IQ2_XXS, its dense weights Q8_0",
+    "json": "dspark-xs2.json",
+    "files": {
+     "dspark/dspark-xs2.bin": [
+      4251725568,
+      "eaed5796673b77b0b59fec15c05fa29e85dbecebbe6c8251cad0cf51043e8b9b"
+     ],
+     "dspark/dspark-xs2.json": [
+      99146,
+      "56d47ad12d6548a8d3d50a79be96451411f18d5b77064de7b8544bb2da22988f"
+     ]
+    }
+   }
+  }
+ },
+ "vision": {
+  "_": "DeepSeek-V4.1-Flash-1214's vision tower (BF16, pre-packed from DeepSeek's checkpoint into vision.bin + vision.json in Maya's repo).",
+  "files": {
+   "vision/vision.bin": [
+    970536960,
+    "7933b9cc8c44b3965e3cdf627e7060ab7354c19b053333547241ba92d011b359"
+   ],
+   "vision/vision.json": [
+    19786,
+    "fa968b76e39e749f7d4a7095eaaceb2b9f38ac1a1844fa77521a6d76c7bdaedb"
+   ]
+  }
+ },
+ "unsloth": {
+  "_": "unsloth's GGUFs of DeepSeek-V4.1-Flash-1214 (llama.cpp's layout, packed by tools/ds4/pack_gguf.py), each variant pinned to the revision checked: every file's size and sha256 from the Hugging Face API. Each variant's n-gram table is one tensor in a shard of its own (\"table\"): the setup leaves it out and reads Maya's Q6_K tables (\"side\" / \"tables\") instead. \"memory_gb\": the files but that shard. Their BF16/ and Q8_0/ folders hold UD-Q8_K_XL's model files byte for byte (the same sha256), only the table differs: not listed apart. Re-pin with tools/ds4/pin_1214_unsloth.py.",
+  "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
+  "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+  "quants": {
+   "UD-Q8_K_XL": {
+    "about": "experts MXFP4, dense weights BF16; its own n-gram table MXFP8 (a shard of its own, left out: Maya's Q6_K tables are read instead)",
+    "files": {
+     "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00001-of-00009.gguf": [
+      5782086,
+      "e2fde950acb6b31e84794cb4430c167704cd87d0205842b1820b52ac3e6026db"
+     ],
+     "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00002-of-00009.gguf": [
+      50536121984,
+      "db76c0559ffb64e00f85c29dac0000fca0e62283665d94b6b4eeff35b8b63c46"
+     ],
+     "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00003-of-00009.gguf": [
+      50536121984,
+      "6a301995df871af7fe5bac94fe2f1aa6047c6c5f50fa6f5c223d52754bc71117"
+     ],
+     "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00004-of-00009.gguf": [
+      50536122016,
+      "5e07fbb216cc15bebc37b79e059e7a2bac42160004a37da14aca3aff6db65b70"
+     ],
+     "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00005-of-00009.gguf": [
+      50536122016,
+      "9017154a203919d46126dbd0b645eff906fd0dedb4d304871fce27bfe50a8ec2"
+     ],
+     "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00006-of-00009.gguf": [
+      50536122016,
+      "70ae99f7b08c78f4623546198225db72f7e61e4ae1d60b03f87c029c1887a7a6"
+     ],
+     "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00007-of-00009.gguf": [
+      36097230048,
+      "86e6a11e6e2c291e80328b0a44df098c1c50288a969a92073d5e30bf06c31d78"
+     ],
+     "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00008-of-00009.gguf": [
+      202758032592,
+      "bf9480107e99f7ed867aa116468d6339433b62d9f39d222b05f18d73d6321d97"
+     ],
+     "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00009-of-00009.gguf": [
+      16835109952,
+      "7c7febad3bab6b3dd16f4e6d50c9811c76ef2524b04040aa827d47af666faa02"
+     ]
+    },
+    "table": "UD-Q8_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q8_K_XL-00008-of-00009.gguf",
+    "memory_gb": 306
+   },
+   "UD-Q4_K_XL": {
+    "about": "experts MXFP4, dense weights Q8_0; its own n-gram table Q8_0 (a shard of its own, left out: Maya's Q6_K tables are read instead)",
+    "files": {
+     "UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00001-of-00009.gguf": [
+      5782086,
+      "e2fde950acb6b31e84794cb4430c167704cd87d0205842b1820b52ac3e6026db"
+     ],
+     "UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00002-of-00009.gguf": [
+      48129640000,
+      "f95d71216fe4f7be7cd1136da2ed6b191f630a85c8a304996a57fee0a7798a3b"
+     ],
+     "UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00003-of-00009.gguf": [
+      48129640000,
+      "cfde8f1257371746882aa6c5607e7c43fa5533092ea997717c78942c9718c4f4"
+     ],
+     "UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00004-of-00009.gguf": [
+      48129640000,
+      "b38e21a8410c3469bd4d6aa3945b053e9ff7b90def7585623974041b20609dfd"
+     ],
+     "UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00005-of-00009.gguf": [
+      48129640000,
+      "f11db50070237bd026832b1fd09198599c48db827477623c2ddf7ce8b595eae3"
+     ],
+     "UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00006-of-00009.gguf": [
+      48129640000,
+      "4bf43867d04eafd64811334ff93700c14735c817b872211c4e28d9507fb72163"
+     ],
+     "UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00007-of-00009.gguf": [
+      48129640000,
+      "7ddf3f304582eded15d3e0a29fca9f0178f9ce05480278defd638c7ac86f2e19"
+     ],
+     "UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00008-of-00009.gguf": [
+      208902215392,
+      "0028dae06aef88321440d5177aee668f07075ab3b271984696aada010c3e0f02"
+     ],
+     "UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00009-of-00009.gguf": [
+      9165923392,
+      "236422663bfd974e31a8819ff16aa132ab80a94ad3dba19aa9989380501222ce"
+     ]
+    },
+    "table": "UD-Q4_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q4_K_XL-00008-of-00009.gguf",
+    "memory_gb": 298
+   },
+   "UD-IQ1_S": {
+    "listed": false,
+    "about": "experts IQ1_S / IQ2_XXS by layer, dense weights Q5_K / Q6_K / Q8_0 / BF16; its own n-gram table IQ4_NL (a shard of its own, left out: Maya's Q6_K tables are read instead)",
+    "files": {
+     "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf": [
+      5782365,
+      "db57d7c49eae10aeb69c8b15ebfe103716b22e8bebe247de19456f3396f8c6e8"
+     ],
+     "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00002-of-00005.gguf": [
+      49120285760,
+      "ca57e3c3ff9bb4181b349c55e8da6ccba8ee25fa8ae5366801a3c35d227a95c5"
+     ],
+     "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00003-of-00005.gguf": [
+      48899707968,
+      "dc2afbeda2a6ffc1fa8a214efd8517c7f0a709885e1ae9cd8357dc29183231ce"
+     ],
+     "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00004-of-00005.gguf": [
+      24358546240,
+      "389ee98fcaa99d103585c9bd869b8fbf9469b968697466a9b74333a79948481c"
+     ],
+     "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00005-of-00005.gguf": [
+      110595290592,
+      "64315411878314acf0910127e2c8693ad854d37517953218bf9570ac8bff5371"
+     ]
+    },
+    "table": "UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00005-of-00005.gguf",
+    "memory_gb": 123
+   },
+   "UD-IQ1_M": {
+    "listed": false,
+    "about": "experts IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S by layer, dense weights Q5_K / Q6_K / Q8_0 / BF16; its own n-gram table IQ4_NL (a shard of its own, left out: Maya's Q6_K tables are read instead)",
+    "files": {
+     "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00001-of-00005.gguf": [
+      5782365,
+      "0043c09c0d63783321477d5fafd0193f005630fb1c57e949b491e33548cbb183"
+     ],
+     "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00002-of-00005.gguf": [
+      49707334240,
+      "36bc7270971093bad1e2300ef99302121973e85c5b124c96bbc5608fa4f406eb"
+     ],
+     "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00003-of-00005.gguf": [
+      49292779104,
+      "630f1151db692d98b0f40d3c24c780233f741e5de2be0379454b51c57e3e3dc4"
+     ],
+     "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00004-of-00005.gguf": [
+      40803169120,
+      "0d67a5048cb6c18923149553d6690c5baf0b7fa4870aaf356b88d43ffd06e751"
+     ],
+     "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00005-of-00005.gguf": [
+      110595290592,
+      "64315411878314acf0910127e2c8693ad854d37517953218bf9570ac8bff5371"
+     ]
+    },
+    "table": "UD-IQ1_M/DeepSeek-V4.1-Flash-1214-UD-IQ1_M-00005-of-00005.gguf",
+    "memory_gb": 140
+   },
+   "UD-IQ2_XXS": {
+    "listed": false,
+    "about": "experts IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S / Q2_K / IQ3_XXS by layer, dense weights Q5_K / Q6_K / Q8_0 / BF16; its own n-gram table Q5_K (a shard of its own, left out: Maya's Q6_K tables are read instead)",
+    "files": {
+     "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf": [
+      5782365,
+      "a8c9b1b8f47f2fbc3075988a8018fc18a65bb927c86aad9315143db7c36544d0"
+     ],
+     "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00002-of-00006.gguf": [
+      49955898528,
+      "65de4f0f898ee8068f0817e8114f999dea63f4e06d51438632f0251a0f5627b0"
+     ],
+     "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00003-of-00006.gguf": [
+      49950677152,
+      "bc677326ac1815424a424648bba16b00c9af13b1282c3ba9f45067f1265dd993"
+     ],
+     "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00004-of-00006.gguf": [
+      48971472032,
+      "0ecbbb359fd4a513054055601ecd1b10b45d4fd8919960495f9aadeb7aafedb0"
+     ],
+     "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00005-of-00006.gguf": [
+      16419623840,
+      "0ad37bcc349a6b025b689431a88cf6c90e60b2e7aa1649ba186225444c588773"
+     ],
+     "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf": [
+      135172021792,
+      "f3bc6fdadc2a644899973fe3360753b521cf709faf2cf3b3d6ab8aea2efdc78e"
+     ]
+    },
+    "table": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf",
+    "memory_gb": 166
+   },
+   "UD-Q2_K_XL": {
+    "listed": false,
+    "about": "experts IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / MXFP4 by layer, dense weights Q6_K / Q8_0 / BF16; its own n-gram table Q5_K (a shard of its own, left out: Maya's Q6_K tables are read instead)",
+    "files": {
+     "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00001-of-00007.gguf": [
+      5782365,
+      "e26321148a0e05090dd88e49c97b002ab4eb4f1549430bdbc8f5198eb8dd4af2"
+     ],
+     "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00002-of-00007.gguf": [
+      48556572320,
+      "318e9ebce04fa2311b245caf8b9ed8ff5109bb2d391728210e3925e455d1dad5"
+     ],
+     "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00003-of-00007.gguf": [
+      49676109472,
+      "d1dc03f318e59c99fe8e914aca71167ed054ff2fcdba9640e108aa55297225d5"
+     ],
+     "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00004-of-00007.gguf": [
+      49739174048,
+      "7b39913467f8da6fa0e40c40d06bae14af3473ef0445be823fc0590becc77408"
+     ],
+     "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00005-of-00007.gguf": [
+      49896202912,
+      "56f1a7b5dba8d7eb872da03682d05229ee0e3a820c83c713857b21f90f11151a"
+     ],
+     "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00006-of-00007.gguf": [
+      1747692448,
+      "fa9f09c83bb866e6a3eb503503cbed295bdc7fd338880090bdb8deac2b6a8b89"
+     ],
+     "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00007-of-00007.gguf": [
+      135172021792,
+      "375dbff362ece43a40ff6254868857764fc7d6e496b8eab825a55649e674f1ef"
+     ]
+    },
+    "table": "UD-Q2_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q2_K_XL-00007-of-00007.gguf",
+    "memory_gb": 200
+   },
+   "UD-IQ3_XXS": {
+    "listed": false,
+    "about": "experts IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / Q3_K / MXFP4 by layer, dense weights Q6_K / Q8_0 / BF16; its own n-gram table Q6_K (a shard of its own, left out: Maya's Q6_K tables are read instead)",
+    "files": {
+     "UD-IQ3_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00001-of-00007.gguf": [
+      5782365,
+      "0e0633854de0e88cb0f48ee72d33ae0c09f504c166f7dddef5f939b9e9c44441"
+     ],
+     "UD-IQ3_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00002-of-00007.gguf": [
+      48879762784,
+      "d07e3f2fba34c984166fcda12a608beb288ed916074472dca0a97c281bcc41fc"
+     ],
+     "UD-IQ3_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00003-of-00007.gguf": [
+      48980484448,
+      "640787145b3e72dc72a62a892c361c59d2e30a26c917515c026f193869288634"
+     ],
+     "UD-IQ3_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00004-of-00007.gguf": [
+      48920697696,
+      "e2efae90d0bb34865e55dbd07037159c03b330d25ec14cf693a06599a1b27658"
+     ],
+     "UD-IQ3_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00005-of-00007.gguf": [
+      49790587232,
+      "49e275de97a810c0be971e3bb6feaa2673e5d0cefe4a109c1bd959f234938078"
+     ],
+     "UD-IQ3_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00006-of-00007.gguf": [
+      36874497632,
+      "047624042041842af8c8fcb2cf3a4767fefbfc09e24b24f0868341002c152019"
+     ],
+     "UD-IQ3_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00007-of-00007.gguf": [
+      161284798692,
+      "29919a8dc586c5b77b19fbab931847087581124de2a846922104721fbd1ab3bb"
+     ]
+    },
+    "table": "UD-IQ3_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00007-of-00007.gguf",
+    "memory_gb": 234
+   },
+   "UD-IQ3_S": {
+    "listed": false,
+    "about": "experts IQ2_S / IQ3_XXS / IQ3_S / Q3_K / MXFP4 by layer, dense weights Q6_K / Q8_0 / BF16; its own n-gram table Q6_K (a shard of its own, left out: Maya's Q6_K tables are read instead)",
+    "files": {
+     "UD-IQ3_S/DeepSeek-V4.1-Flash-1214-UD-IQ3_S-00001-of-00008.gguf": [
+      5782365,
+      "2592bc1df9513b5ad819e3e547e417d92217955001ac380cc2835c4517eb7be4"
+     ],
+     "UD-IQ3_S/DeepSeek-V4.1-Flash-1214-UD-IQ3_S-00002-of-00008.gguf": [
+      49598749024,
+      "6c47d3ddc6ddefe448cb295146263194483736b08c166539970e7f985cf04a61"
+     ],
+     "UD-IQ3_S/DeepSeek-V4.1-Flash-1214-UD-IQ3_S-00003-of-00008.gguf": [
+      47674987872,
+      "b54cca832abbe701a69286ef72036db16bce999ab45cc4319c457faf1e446ef2"
+     ],
+     "UD-IQ3_S/DeepSeek-V4.1-Flash-1214-UD-IQ3_S-00004-of-00008.gguf": [
+      49079797088,
+      "39fa5d4f324a07ffc1bc1f27ff4c00cde9d03d0513d76772a2e9dda8a636f588"
+     ],
+     "UD-IQ3_S/DeepSeek-V4.1-Flash-1214-UD-IQ3_S-00005-of-00008.gguf": [
+      49992825696,
+      "7fca9acfdbcc7fb22558c5918206bc0ec95e32a6baf1fab5dea6ab4f81247697"
+     ],
+     "UD-IQ3_S/DeepSeek-V4.1-Flash-1214-UD-IQ3_S-00006-of-00008.gguf": [
+      47598879072,
+      "5f8645c6a5e07be6a10f401cc9c9127e7b769baad63abd9af19f3c014b7f3dfc"
+     ],
+     "UD-IQ3_S/DeepSeek-V4.1-Flash-1214-UD-IQ3_S-00007-of-00008.gguf": [
+      18395215456,
+      "73dd6cb0e6e0380fe9c4e58ff0eeb78a6a058d70cebb1a9ea8ff459b9fde8e35"
+     ],
+     "UD-IQ3_S/DeepSeek-V4.1-Flash-1214-UD-IQ3_S-00008-of-00008.gguf": [
+      161284798692,
+      "609280b69266adcf2bb8170c73c199590ac50156df96971b847b9234007d14d6"
+     ]
+    },
+    "table": "UD-IQ3_S/DeepSeek-V4.1-Flash-1214-UD-IQ3_S-00008-of-00008.gguf",
+    "memory_gb": 263
+   },
+   "UD-Q3_K_XL": {
+    "listed": false,
+    "about": "experts IQ2_S / IQ3_XXS / IQ3_S / Q3_K / MXFP4 by layer, dense weights Q6_K / Q8_0 / BF16; its own n-gram table Q8_0 (a shard of its own, left out: Maya's Q6_K tables are read instead)",
+    "files": {
+     "UD-Q3_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00001-of-00008.gguf": [
+      5782365,
+      "2592bc1df9513b5ad819e3e547e417d92217955001ac380cc2835c4517eb7be4"
+     ],
+     "UD-Q3_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00002-of-00008.gguf": [
+      48856798016,
+      "11b85bdcd8a186e6d0e51c44fea30e36a74840b897aa7c7c4a9c9ca3c1e1c140"
+     ],
+     "UD-Q3_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00003-of-00008.gguf": [
+      48089733952,
+      "6796b8f563d71ec1f7f1caf4d1fe75301fd147d4686796210eec52b87105a1f6"
+     ],
+     "UD-Q3_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00004-of-00008.gguf": [
+      49795071296,
+      "c7ba1d06fadec516e89ffe81a7345b7adb62b8f2c199f4d8b3412033c5f28a1f"
+     ],
+     "UD-Q3_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00005-of-00008.gguf": [
+      49964721728,
+      "e8443f796cde5bf626ed236d8aaff99324583dc1c074c30cef2479450b32ddaa"
+     ],
+     "UD-Q3_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00006-of-00008.gguf": [
+      49332670272,
+      "4bf4b07ec6e4b95baa3c5aa2e6dd90bddd0ea41057aa73bfd4e6f038d4a39b74"
+     ],
+     "UD-Q3_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00007-of-00008.gguf": [
+      36265845312,
+      "ad89b5e31196af97bf07ce89562c4b688dafd878bf11de9ac8ca60c6ac2dc51a"
+     ],
+     "UD-Q3_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00008-of-00008.gguf": [
+      208902215392,
+      "49f4e08b1ec663f37c2f24bd96e6eba19c6d5da2c4c6821c5a7e87121df301cc"
+     ]
+    },
+    "table": "UD-Q3_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00008-of-00008.gguf",
+    "memory_gb": 283
+   }
+  },
+  "side": {
+   "_": "Maya's own files the unsloth variants are set up with, from Maya's 1214 repo at the revision checked: the Q6_K n-gram tables (Maya-XS's shards 4 and 5, which hold only them), the 2-bit DSpark drafter and the BF16 vision tower",
+   "repo": "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF",
+   "revision": "fc831292f2de1db914235bf9ee4651504b2ccbba",
+   "tables": {
+    "folder": "Engram-Q6_K",
+    "files": {
+     "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00004-of-00005.gguf": [
+      80641295472,
+      "eb5522d10145c7fe7a292fd80d192d04695405ad875e17c33d224395d366d20a"
+     ],
+     "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00005-of-00005.gguf": [
+      80643503412,
+      "f8312f9dbc60ce6442840e0dc6c3bb34c8d57b7d171d5fffc0e68a0a8d81f72c"
+     ]
+    }
+   },
+   "drafter": {
+    "about": "DeepSeek-V4.1-Flash-1214's drafter, its experts in IQ2_XXS, its dense weights Q8_0",
+    "json": "dspark-xs2.json",
+    "files": {
+     "dspark/dspark-xs2.bin": [
+      4251725568,
+      "eaed5796673b77b0b59fec15c05fa29e85dbecebbe6c8251cad0cf51043e8b9b"
+     ],
+     "dspark/dspark-xs2.json": [
+      99146,
+      "56d47ad12d6548a8d3d50a79be96451411f18d5b77064de7b8544bb2da22988f"
+     ]
+    }
+   },
+   "vision": {
+    "files": {
+     "vision/vision.bin": [
+      970536960,
+      "7933b9cc8c44b3965e3cdf627e7060ab7354c19b053333547241ba92d011b359"
+     ],
+     "vision/vision.json": [
+      19786,
+      "fa968b76e39e749f7d4a7095eaaceb2b9f38ac1a1844fa77521a6d76c7bdaedb"
+     ]
+    }
+   }
+  }
+ },
+ "ablate": {
+  "_": "Refusal ablation: DeepSeek-V4.1-Flash-1214's direction file (a control vector) from Maya's own 1214 repo, folder refusal-directions/, stored there as .bin (the same bytes, a GGUF by content: the Hub's model box keeps describing the model) and saved locally as DeepSeek-V4.1-Flash-1214-refusal-direction.gguf. Pinned by revision and sha256 (maya.ablate_pin) once uploaded: tools/ds4/fill_ds1214_pins.py fills it when the file is on the Hub and leaves the placeholders while it is not (the setup then offers no ablation for 1214 and tries again at the next setup).",
+  "repo": "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF",
+  "revision": "TBD_FILL_WITH_fill_ds1214_pins",
+  "folder": "refusal-directions",
+  "files": {
+   "DeepSeek-V4.1-Flash-1214-refusal-direction.bin": [
+    0,
+    "TBD"
+   ]
+  }
+ }
+}

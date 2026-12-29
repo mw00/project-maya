@@ -845,6 +845,7 @@ int main(int argc, char ** argv) {
         const result n = check({lone});
         EXPECT("no table", n, n.rc == qc::k_mismatch && n.line("missing file Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"));
         EXPECT("no table", n, n.line("missing tensor per_layer_token_embd.weight"));
+        EXPECT("no table", n, n.line("  part 2/2 ", "pass --ple <engram-file>"));
     }
 
     // 6. broken stubs: each caught by its own line

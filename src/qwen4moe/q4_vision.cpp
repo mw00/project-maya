@@ -877,10 +877,16 @@ struct vision_tower::impl {
         pe_gy = gy;
     }
 
-    vision_output run(const rgb_image & f0, const rgb_image & f1, bool video, int32_t p0);
+    vision_output run(const rgb_image & f0, const rgb_image & f1, bool video, int32_t p0,
+                      const vision_stop_fn * cancel);
 };
 
-vision_output vision_tower::impl::run(const rgb_image & f0, const rgb_image & f1, bool video, int32_t p0) {
+vision_output vision_tower::impl::run(const rgb_image & f0, const rgb_image & f1, bool video, int32_t p0,
+                                      const vision_stop_fn * cancel) {
+    const auto stopped = [&]() { return cancel != nullptr && *cancel && (*cancel)(); };
+    if (stopped()) {
+        throw vision_stopped();
+    }
     const int32_t W  = f0.width;
     const int32_t H  = f0.height;
     const int32_t gx = (int32_t) (W / ps);  // patches across and down
@@ -991,6 +997,9 @@ vision_output vision_tower::impl::run(const rgb_image & f0, const rgb_image & f1
     };
 
     for (int il = 0; il < (int) layers.size(); ++il) {
+        if (stopped()) {
+            throw vision_stopped();  // (the request was stopped: no more blocks)
+        }
         const layer & L = layers[(size_t) il];
 
         norm_rows(cur.data(), ln.data(), N, L.ln1_w, L.ln1_b);
@@ -1291,14 +1300,15 @@ void check_p0(int32_t p0, int32_t nx, int32_t ny) {
 
 }  // namespace
 
-vision_output vision_tower::encode(const rgb_image & picture, int32_t p0) {
+vision_output vision_tower::encode(const rgb_image & picture, int32_t p0, const vision_stop_fn * cancel) {
     check_picture(*this, picture, "picture");
     const int32_t f = factor();
     check_p0(p0, picture.width / f, picture.height / f);
-    return p_->run(picture, picture, false, p0);
+    return p_->run(picture, picture, false, p0, cancel);
 }
 
-vision_output vision_tower::encode_frames(const rgb_image & frame0, const rgb_image & frame1, int32_t p0) {
+vision_output vision_tower::encode_frames(const rgb_image & frame0, const rgb_image & frame1, int32_t p0,
+                                           const vision_stop_fn * cancel) {
     check_picture(*this, frame0, "frame");
     check_picture(*this, frame1, "frame");
     if (frame0.width != frame1.width || frame0.height != frame1.height) {
@@ -1307,7 +1317,7 @@ vision_output vision_tower::encode_frames(const rgb_image & frame0, const rgb_im
     }
     const int32_t f = factor();
     check_p0(p0, frame0.width / f, frame0.height / f);
-    return p_->run(frame0, frame1, true, p0);
+    return p_->run(frame0, frame1, true, p0, cancel);
 }
 
 void vision_tower::set_dump(vision_dump_fn fn) {

@@ -138,11 +138,55 @@ function answerHtml(m, streaming) {
   return out + markdown(m.text.slice(pos));
 }
 
+// Live decode speed / prompt-reading line shown directly under a streaming answer
+export function liveSpeedText(m, metrics, streaming) {
+  if (!streaming) return "";
+  const live = (metrics && metrics.live) || {};
+  if (live.state === "generating") {
+    const rate = Number(live.tok_s);
+    if (Number.isFinite(rate) && rate > 0) {
+      const many = Number(live.active) > 1 ? ` · ${live.active} at once` : "";
+      return `${fmt(rate, 1)} tok/s${many}`;
+    }
+    return "";
+  }
+  if (live.state === "reading" && !(m && m.text) && !(m && m.reasoning)) {
+    const total = Number(live.prompt_total);
+    if (Number.isFinite(total) && total > 0) {
+      const pct = Math.round((100 * (Number(live.prompt_read) || 0)) / total);
+      return `Reading prompt · ${pct}%`;
+    }
+    return "Reading prompt…";
+  }
+  return "";
+}
+
+// Clean final decode rate for .answer__meta once streaming completes (full stats stay inside the info popover)
+export function finalSpeedText(m) {
+  if (!m) return "";
+  let speed = "";
+  const pps = Number(m.timings && m.timings.predicted_per_second);
+  if (Number.isFinite(pps) && pps > 0) {
+    speed = `${fmt(pps, 1)} tok/s`;
+  } else if (typeof m.meta === "string" && m.meta) {
+    const match = m.meta.match(/(\d[\d,]*(?:\.\d+)?)\s*tok\/s/i);
+    if (match) {
+      const rate = Number(match[1].replace(/,/g, ""));
+      if (Number.isFinite(rate) && rate > 0) speed = `${fmt(rate, 1)} tok/s`;
+    }
+  }
+  const parts = [];
+  if (speed) parts.push(speed);
+  if (m.stopped) parts.push("Stopped");
+  return parts.join(" · ");
+}
+
 // An answer: painted in place (it repaints up to every frame while it streams), not re-rendered by the page
 class Answer extends Component {
   constructor() {
     super();
-    this.sig = "";
+    this.bodySig = "";
+    this.metaSig = "";
     this.paint = () => this.update(this.props, true);
     this.onToggle = () => {
       const d = this.det;
@@ -197,53 +241,62 @@ class Answer extends Component {
   update({m, last}, force) {
     if (!this.base) return;
     const streaming = !!S.busy && S.busy.msg === m;
-    const sig = [m.text.length, (m.reasoning || "").length, (m.tools || []).map((t) => `${t.state}${t.open ? 1 : 0}${t.result != null ? 1 : 0}`).join(),
-                 m.error, m.meta, m.stopped, streaming, last, !!S.busy, P.show].join("|");
-    if (!force && sig === this.sig) return;
-    this.sig = sig;
-    const det = this.det;
-    if (m.reasoning) {
-      det.hidden = false;
-      const thinkingNow = streaming && !m.text;
-      det.querySelector(".think__title").textContent = thinkingNow ? "Thinking…" :
-        m.thinkSecs != null ? `Thought for ${fmt(m.thinkSecs, 1)} s` : "Thoughts";
-      det.classList.toggle("is-live", thinkingNow);
-      const body = det.querySelector(".think__body");
-      if (det.open || thinkingNow) {
-        // (live: the box's own scroll follows the newest thoughts down, as the chat does - unless the reader scrolled it up)
-        const atEnd = body.scrollHeight - body.scrollTop - body.clientHeight < 24;
-        body.textContent = m.reasoning;
-        if (thinkingNow && atEnd) body.scrollTop = body.scrollHeight;
-      } else body.dataset.pending = "1";
-      // open while it streams (if wanted), closed once the answer starts - unless the reader toggled it themselves
-      if (thinkingNow && P.show && !det.dataset.touched && !det.open) { det._auto = true; det.open = true; }
-      if (!thinkingNow && det.open && !det.dataset.touched) { det._auto = true; det.open = false; }
-    } else {
-      det.hidden = true;
+    const bodySig = [m.text.length, (m.reasoning || "").length,
+                     (m.tools || []).map((t) => `${t.state}${t.open ? 1 : 0}${t.result != null ? 1 : 0}`).join(),
+                     m.error, streaming, P.show].join("|");
+    const liveText = liveSpeedText(m, S.metrics, streaming);
+    const metaSig = [liveText, m.meta, m.timings && m.timings.predicted_per_second, m.stopped, streaming, last, !!S.busy, !!m.text].join("|");
+    if (force || bodySig !== this.bodySig) {
+      this.bodySig = bodySig;
+      const det = this.det;
+      if (m.reasoning) {
+        det.hidden = false;
+        const thinkingNow = streaming && !m.text;
+        det.querySelector(".think__title").textContent = thinkingNow ? "Thinking…" :
+          m.thinkSecs != null ? `Thought for ${fmt(m.thinkSecs, 1)} s` : "Thoughts";
+        det.classList.toggle("is-live", thinkingNow);
+        const body = det.querySelector(".think__body");
+        if (det.open || thinkingNow) {
+          // (live: the box's own scroll follows the newest thoughts down, as the chat does - unless the reader scrolled it up)
+          const atEnd = body.scrollHeight - body.scrollTop - body.clientHeight < 24;
+          body.textContent = m.reasoning;
+          if (thinkingNow && atEnd) body.scrollTop = body.scrollHeight;
+        } else body.dataset.pending = "1";
+        // open while it streams (if wanted), closed once the answer starts - unless the reader toggled it themselves
+        if (thinkingNow && P.show && !det.dataset.touched && !det.open) { det._auto = true; det.open = true; }
+        if (!thinkingNow && det.open && !det.dataset.touched) { det._auto = true; det.open = false; }
+      } else {
+        det.hidden = true;
+      }
+      const body = this.body;
+      if (m.error) {
+        body.innerHTML = `<div class="msg-error"></div>`;
+        body.firstChild.textContent = m.error;
+      } else if (!m.text && streaming && !(m.tools && m.tools.length)) {
+        body.innerHTML = m.reasoning ? "" : `<p class="answer__wait"><span class="dot-pulse"></span></p>`;
+      } else {
+        patchHtml(body, answerHtml(m, streaming));
+      }
+      body.classList.toggle("is-streaming", streaming && !!m.text);
     }
-    const body = this.body;
-    if (m.error) {
-      body.innerHTML = `<div class="msg-error"></div>`;
-      body.firstChild.textContent = m.error;
-    } else if (!m.text && streaming && !(m.tools && m.tools.length)) {
-      body.innerHTML = m.reasoning ? "" : `<p class="answer__wait"><span class="dot-pulse"></span></p>`;
-    } else {
-      patchHtml(body, answerHtml(m, streaming));
+    if (force || metaSig !== this.metaSig) {
+      this.metaSig = metaSig;
+      this.live.hidden = !streaming || !liveText;
+      if (this.liveText.textContent !== liveText) this.liveText.textContent = liveText;
+      const acts = this.acts;
+      // (clean decode rate and any stop stay in sight; full token counts and prompt stats go behind the info button)
+      acts.querySelector(".answer__meta").textContent = streaming ? "" : finalSpeedText(m);
+      const lines = streaming ? [] : (m.meta || "").split(" · ").filter(Boolean).map((t) => t[0].toUpperCase() + t.slice(1));
+      this.infoBtn.hidden = !lines.length;
+      if (!lines.length) this.info(false);
+      if (this.pop.dataset.text !== lines.join("\n")) {
+        this.pop.dataset.text = lines.join("\n");
+        this.pop.replaceChildren(...lines.map((t) => { const d = document.createElement("div"); d.textContent = t; return d; }));
+      }
+      acts.querySelector("[data-a=copy]").hidden = streaming || !m.text;
+      acts.querySelector("[data-a=regen]").hidden = streaming || !!S.busy || !last;   // the last answer only, when nothing runs
+      acts.hidden = streaming;
     }
-    body.classList.toggle("is-streaming", streaming && !!m.text);
-    const acts = this.acts;
-    // (a stop stays in sight; the numbers go behind the info button, a line each)
-    acts.querySelector(".answer__meta").textContent = !streaming && m.stopped ? "Stopped" : "";
-    const lines = streaming ? [] : (m.meta || "").split(" · ").filter(Boolean).map((t) => t[0].toUpperCase() + t.slice(1));
-    this.infoBtn.hidden = !lines.length;
-    if (!lines.length) this.info(false);
-    if (this.pop.dataset.text !== lines.join("\n")) {
-      this.pop.dataset.text = lines.join("\n");
-      this.pop.replaceChildren(...lines.map((t) => { const d = document.createElement("div"); d.textContent = t; return d; }));
-    }
-    acts.querySelector("[data-a=copy]").hidden = streaming || !m.text;
-    acts.querySelector("[data-a=regen]").hidden = streaming || !!S.busy || !last;   // the last answer only, when nothing runs
-    acts.hidden = streaming;
   }
   render() {
     return html`<article class="answer" data-id=${this.props.m.id}>
@@ -251,6 +304,9 @@ class Answer extends Component {
         <summary><span class="think__title"></span><${Icon} name="chevron" sm cls="chev"/></summary>
         <div class="think__body"></div></details>
       <div class="answer__body prose" ref=${(e) => { this.body = e; }}></div>
+      <div class="answer__live" hidden aria-live="off" ref=${(e) => { this.live = e; }}>
+        <span class="answer__live-dot" aria-hidden="true"></span>
+        <span class="answer__live-text" ref=${(e) => { this.liveText = e; }}></span></div>
       <div class="answer__actions" ref=${(e) => { this.acts = e; }}>
         <button type="button" class="icon-btn icon-btn--sm" data-a="copy" aria-label="Copy the answer" title="Copy" onClick=${this.copy}><${Icon} name="copy" sm/></button>
         <button type="button" class="icon-btn icon-btn--sm" data-a="regen" aria-label="Write this answer again" title="Regenerate" onClick=${regenerate}><${Icon} name="refresh" sm/></button>

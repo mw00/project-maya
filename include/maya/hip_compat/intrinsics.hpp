@@ -183,8 +183,15 @@ __device__ __forceinline__ unsigned ballot_sync(uint32_t mask, int predicate) {
 #ifdef MAYA_HIP_WAVE64
 #define __syncwarp(...) (::maya::hip_compat::syncwarp(__VA_ARGS__))
 // AMD's sleep instruction counts ~64 clocks per unit (~40 ns at 1.7 GHz); the synchronization loops use it as a
-// backoff hint, so a spin loop only needs "back off a little" — scale the unit to the requested nanoseconds.
-#define __nanosleep(ns) __builtin_amdgcn_s_sleep((ns) >= 400u ? 8u : 1u)
+// backoff hint, so a spin loop only needs "back off a little" - scale the unit to the requested nanoseconds.
+// __builtin_amdgcn_s_sleep requires a compile-time constant integer operand, so branch on runtime ns values.
+#define __nanosleep(ns) do {                         \
+    if (static_cast<unsigned int>(ns) >= 400u) {     \
+        __builtin_amdgcn_s_sleep(8);                 \
+    } else {                                         \
+        __builtin_amdgcn_s_sleep(1);                 \
+    }                                                \
+} while (0)
 #else
 #if HIP_VERSION_MAJOR < 7
 #define __syncwarp(...) (::maya::hip_compat::syncwarp(__VA_ARGS__))

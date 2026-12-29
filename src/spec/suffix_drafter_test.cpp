@@ -111,6 +111,36 @@ void unit_tests() {
         int32_t out[4];
         check(d.propose(4, out) > 0, "propose after overflow of nominal capacity");
     }
+    {   // compact initial allocation, dynamic doubling past 64K unique trigrams, and shrink on reset()
+        SuffixDrafter d;   // default capacity_tokens = 512K (max_cap = 1M slots)
+        check(d.table_slots() == 131072u, "compact initial table size (131072 slots)");
+        // Seed a known passage at the very start so we can verify it survives rehashing.
+        const int32_t head[] = {900001, 900002, 900003, 900004, 900005, 900006, 900007};
+        d.append(head, 7);
+        // Append >70K distinct trigrams to force growth 131072 -> 262144 slots.
+        std::vector<int32_t> filler(70000);
+        for (size_t i = 0; i < filler.size(); ++i) filler[i] = (int32_t) (1000 + i);
+        d.append(filler.data(), filler.size());
+        check(d.table_slots() == 262144u, "table doubled on demand past 64K unique trigrams");
+        // Verify pre-rehash entries are still found accurately.
+        const int32_t probe[] = {900001, 900002, 900003};
+        d.append(probe, 3);
+        int32_t out[4] = {};
+        const int n = d.propose(4, out);
+        check(n == 4 && out[0] == 900004 && out[3] == 900007, "pre-rehash trigram still matches after grow");
+        // Verify reset() shrinks back to compact size and clears old state.
+        d.reset();
+        check(d.size() == 0, "reset clears history");
+        check(d.table_slots() == 131072u, "reset shrinks oversized table back to compact size");
+        d.append(probe, 3);
+        check(d.propose(4, out) == 0, "no stale entries after reset");
+        // Repeat growth cycle after reset().
+        d.append(head, 7);
+        d.append(filler.data(), filler.size());
+        check(d.table_slots() == 262144u, "second growth cycle after reset");
+        d.append(probe, 3);
+        check(d.propose(4, out) == 4 && out[0] == 900004, "match works on second growth cycle");
+    }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
 }  // namespace

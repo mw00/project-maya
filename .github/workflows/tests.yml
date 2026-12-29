@@ -1,6 +1,6 @@
-# Every push and pull request: the Python tests (server, installer, tools), the AMD build's CUDA-name check and the
-# DeepSeek MXFP4 CPU tier tests - no GPU needed. The engine's CUDA build and its GPU tests run on the maintainers'
-# V100s before a merge (CONTRIBUTING.md).
+# Every push and pull request: the Python tests (server, installer, tools), the AMD build's CUDA-name check, the
+# Intel Arc SYCL source-pass check, the Qwen4 parity inventory check, and the DeepSeek MXFP4 CPU tier tests - no GPU
+# needed. GPU builds and tests run on the maintainers' machines before a merge (CONTRIBUTING.md).
 name: tests
 
 on:
@@ -79,6 +79,10 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet numpy jinja2 regex pyyaml tqdm psutil 'jsonschema>=4.18,<5'
       - name: The AMD build's CUDA names all mapped (include/maya/hip_compat)
         run: '"$RUNNER_TEMP/venv/bin/python" tools/check_hip_compat.py'
+      - name: Intel Arc SYCL source pass (tools/intel_src_pass.py)
+        run: '"$RUNNER_TEMP/venv/bin/python" -m unittest tools.test_intel_src_pass'
+      - name: Qwen4 parity inventory check (tools/qwen4/parity_inventory.py)
+        run: '"$RUNNER_TEMP/venv/bin/python" tools/qwen4/parity_inventory.py --check --qwen4-doc-only'
       - name: GLM memory policy and RAM planner (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/glm_memory_test.cpp -o "$RUNNER_TEMP/glm_memory_test"
@@ -95,6 +99,17 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude tests/glm_dsa/glm_verify_commit_test.cpp -o "$RUNNER_TEMP/glm_verify_commit_test"
           "$RUNNER_TEMP/glm_verify_commit_test"
+      - name: DeepSeek part server (loopback, CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/ds4_part_net_test.cpp src/ds4/ds4_part_net.cpp -o "$RUNNER_TEMP/ds4_part_net_test"
+          "$RUNNER_TEMP/ds4_part_net_test"
+      - name: DeepSeek Engram RAM pin read-ahead (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread tests/ds4_engram_pin_test.cpp -o "$RUNNER_TEMP/ds4_engram_pin_test"
+          timeout 60 "$RUNNER_TEMP/ds4_engram_pin_test"
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread tests/ds4_engram_ram.cpp -o "$RUNNER_TEMP/ds4_engram_ram"
+          "$RUNNER_TEMP/ds4_engram_ram"
+          MAYA_DS4_ENGRAM_PIN_THREADS=2 timeout 60 "$RUNNER_TEMP/ds4_engram_ram"
       - name: DeepSeek CPU row preparation (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/ds4_cpu_prepare_rows_test.cpp -o "$RUNNER_TEMP/ds4_cpu_prepare_rows_test"
@@ -105,6 +120,22 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/ds4_lane_wave_test.cpp -o "$RUNNER_TEMP/ds4_lane_wave_test"
           "$RUNNER_TEMP/ds4_lane_wave_test"
+      - name: DeepSeek CPU-lane activation quantization dispatch (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/ds4_lane_quant_test.cpp -o "$RUNNER_TEMP/ds4_lane_quant_test"
+          "$RUNNER_TEMP/ds4_lane_quant_test"
+      - name: DeepSeek tensor-core indexer key-row gate policy (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/ds4_index_tc_policy_test.cpp -o "$RUNNER_TEMP/ds4_index_tc_policy_test"
+          "$RUNNER_TEMP/ds4_index_tc_policy_test"
+      - name: Speculative DraftPolicy context-band and lookup cost policy (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude src/spec/draft_policy_test.cpp src/spec/draft_policy.cpp -o "$RUNNER_TEMP/draft_policy_test"
+          "$RUNNER_TEMP/draft_policy_test"
+      - name: DeepSeek optional fast-path startup self-check fallback policy (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/ds4_check_policy_test.cpp -o "$RUNNER_TEMP/ds4_check_policy_test"
+          "$RUNNER_TEMP/ds4_check_policy_test"
       - name: DeepSeek FLy approximate verification rule (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Isrc/ds4 tests/ds4_fly_test.cpp -o "$RUNNER_TEMP/ds4_fly_test"
@@ -113,6 +144,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Isrc/ds4 tests/ds4_iq_dn_pair_test.cpp -o "$RUNNER_TEMP/ds4_iq_dn_pair_test"
           "$RUNNER_TEMP/ds4_iq_dn_pair_test"
+      - name: DS4 RDNA3/4 DS4_IQ1_RDNA_PF selection policy (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Isrc/ds4 tests/ds4_rdna_pf_select_test.cpp -o "$RUNNER_TEMP/ds4_rdna_pf_select_test"
+          "$RUNNER_TEMP/ds4_rdna_pf_select_test"
       - name: Ling slot-order regression, restore-point validation, NUMA & direct-read (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -Isrc/ling -Isrc/ds4 tests/ling_unit_test.cpp -o "$RUNNER_TEMP/ling_unit_test"
@@ -121,6 +156,22 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -DHY4_TP_HOST_ONLY tests/hy4_tp_summer_test.cpp src/hy4/hy4_tp.cpp -o "$RUNNER_TEMP/hy4_tp_summer_test"
           "$RUNNER_TEMP/hy4_tp_summer_test"
+      - name: Hy4 tensor-parallel expert scratch width (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_tp_sffe_test.cpp -o "$RUNNER_TEMP/hy4_tp_sffe_test"
+          "$RUNNER_TEMP/hy4_tp_sffe_test"
+      - name: Hy4 prompt attn_flash vs attn_f16_ok guard (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_attn_flash_guard_test.cpp -o "$RUNNER_TEMP/hy4_attn_flash_guard_test"
+          "$RUNNER_TEMP/hy4_attn_flash_guard_test"
+      - name: Hy4 prompt FP8 attention guard (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_attn_fp8_guard_test.cpp -o "$RUNNER_TEMP/hy4_attn_fp8_guard_test"
+          "$RUNNER_TEMP/hy4_attn_fp8_guard_test"
+      - name: Hy4 DFly2 draft graph per-slot cache invariants (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Wshadow tests/hy4_dfly_graph_test.cpp -o "$RUNNER_TEMP/hy4_dfly_graph_test"
+          "$RUNNER_TEMP/hy4_dfly_graph_test"
       - name: DS4 prefill reader NUMA core ordering (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Isrc tests/ds4_reader_cpus_test.cpp -o "$RUNNER_TEMP/ds4_reader_cpus_test"
@@ -129,6 +180,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread tests/hy4_tp_affinity_test.cpp -o "$RUNNER_TEMP/hy4_tp_affinity_test"
           "$RUNNER_TEMP/hy4_tp_affinity_test"
+      - name: Hy4 slot_load DFly2 shadow-KV and cache-rebind invariants (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Wshadow tests/hy4_slot_dfly2_test.cpp -o "$RUNNER_TEMP/hy4_slot_dfly2_test"
+          "$RUNNER_TEMP/hy4_slot_dfly2_test"
       - name: DeepSeek MXFP4 CPU tiers (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -ffp-contract=off -Iinclude -pthread \
@@ -157,10 +212,22 @@ jobs:
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -ffp-contract=off tests/ds4_mx_ro_test.cpp \
             -o "$RUNNER_TEMP/ds4_mx_ro_test"
           "$RUNNER_TEMP/ds4_mx_ro_test" 4000000
+      - name: Hy4 lane wave planning (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_lane_wave_test.cpp -o "$RUNNER_TEMP/hy4_lane_wave_test"
+          "$RUNNER_TEMP/hy4_lane_wave_test"
       - name: Hy4 CPU lane small-batch dispatch plan (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_lane_plan_test.cpp -o "$RUNNER_TEMP/hy4_lane_plan_test"
           "$RUNNER_TEMP/hy4_lane_plan_test"
+      - name: Hy4 indexer P2P half-buffer bounds (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_ix_p2p_guard_test.cpp -o "$RUNNER_TEMP/hy4_ix_p2p_guard_test"
+          "$RUNNER_TEMP/hy4_ix_p2p_guard_test"
+      - name: Hy4 indexer 16-bit pool exchange boundary (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_ix_split_test.cpp -o "$RUNNER_TEMP/hy4_ix_split_test"
+          "$RUNNER_TEMP/hy4_ix_split_test"
       - name: Hy4 load-time --cpu-threads bounding (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_load_threads_test.cpp -o "$RUNNER_TEMP/hy4_load_threads_test"
@@ -173,6 +240,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_tp_ffn0_test.cpp -o "$RUNNER_TEMP/hy4_tp_ffn0_test"
           "$RUNNER_TEMP/hy4_tp_ffn0_test"
+      - name: Hy4 streamed KV host writers across TP members and parallel slots (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Wshadow tests/hy4_kv_slot_host_test.cpp -o "$RUNNER_TEMP/hy4_kv_slot_host_test"
+          "$RUNNER_TEMP/hy4_kv_slot_host_test"
       - name: HY4 TP stage-slot capacity clamping and pass splitting (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_tp_stage_slots_test.cpp -o "$RUNNER_TEMP/hy4_tp_stage_slots_test"
@@ -181,14 +252,26 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_stage_reuse_test.cpp -o "$RUNNER_TEMP/hy4_stage_reuse_test"
           "$RUNNER_TEMP/hy4_stage_reuse_test"
+      - name: HY4 TP pinned expert payload cap (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Wshadow tests/hy4_pstream_cap_test.cpp -o "$RUNNER_TEMP/hy4_pstream_cap_test"
+          "$RUNNER_TEMP/hy4_pstream_cap_test"
       - name: HY4 TP pinned expert DMA coalescing (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_tp_pstream_test.cpp -o "$RUNNER_TEMP/hy4_tp_pstream_test"
           "$RUNNER_TEMP/hy4_tp_pstream_test"
+      - name: Hy4 shared Engram crew sizing (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_eg_threads_test.cpp -o "$RUNNER_TEMP/hy4_eg_threads_test"
+          "$RUNNER_TEMP/hy4_eg_threads_test"
       - name: HY4 TP dynamic hot-swap planning and ownership invariants (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_tp_hot_test.cpp -o "$RUNNER_TEMP/hy4_tp_hot_test"
           "$RUNNER_TEMP/hy4_tp_hot_test"
+      - name: DS4 MTP CUDA graph per-sequence slot policy (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Isrc/ds4 tests/ds4_mtp_graph_policy_test.cpp -o "$RUNNER_TEMP/ds4_mtp_graph_policy_test"
+          "$RUNNER_TEMP/ds4_mtp_graph_policy_test"
       - name: Server tests
         # run test modules in parallel across 4 workers with isolated TMPDIR/HOME and per-module timeout
         timeout-minutes: 14

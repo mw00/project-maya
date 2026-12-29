@@ -97,6 +97,37 @@ class GrammarAdapter(unittest.TestCase):
         self.assertIn("bool Model::grammar_supported() const { return !p_->part_link(); }", model)
         self.assertIn("if (x != -2 || p.grammar != nullptr) return x;", model)
 
+    def test_distributed_head_fast_paths_cannot_bypass_active_grammar(self):
+        model = (ROOT / "src/ds4/ds4_model.cu").read_text(encoding="utf-8")
+        # Tree verification and argmax-only gathers cannot supply masked logits.
+        for declaration in ("const bool can_tree =", "const bool fast_greedy ="):
+            condition = model.split(declaration, 1)[1].split(";", 1)[0]
+            self.assertIn("!(grammar && grammar->active())", condition)
+        deferred = model.split("if (head_defer_pending) {", 1)[1].split("std::string ge;", 1)[0]
+        self.assertIn("!(grammar && grammar->active())", deferred)
+        sample = model.split("    int sample(float temperature", 1)[1].split("// ---- --parallel", 1)[0]
+        self.assertLess(sample.index("finish_deferred_gather"), sample.index("grammar_mask"))
+
+    def test_parallel_grammar_failure_checks_rollback_and_commits_retained_row(self):
+        model = (ROOT / "src/ds4/ds4_model.cu").read_text(encoding="utf-8")
+        verify = model.split("    bool verify_multi(", 1)[1].split("    bool rollback_run(", 1)[0]
+        failure = verify.split("if (!grammar_verify(", 1)[1].split("} else if (temperature", 1)[0]
+        self.assertIn("if (!rollback_run(i, 1, err)) { fail_batch(); return false; }", failure)
+        for commit in ("q.pos = r.p0 + 1;", "q.toks.resize((size_t) q.pos);",
+                       "q.ctoks.resize((size_t) q.pos);", "q.slot_held = false;"):
+            self.assertIn(commit, failure)
+        self.assertNotIn("seq_unpark()", failure)  # upstream RAII unpark owns every return
+
+    def test_resume_preserves_grammar_replay_when_native_thinking_closes(self):
+        sampling = {"_grammar_text": GRAMMAR, "_think_nc": {"end": 8}}
+        pending = Service._resumed_sampling(sampling, [1])
+        self.assertEqual(pending["_grammar_prefix"], [1])
+        self.assertEqual(pending["_think_nc"], {"end": 8})
+        resumed = Service._resumed_sampling(sampling, [1, 8, 2])
+        self.assertEqual(resumed["_grammar_prefix"], [1, 8, 2])
+        self.assertNotIn("_think_nc", resumed)
+        self.assertEqual(sampling, {"_grammar_text": GRAMMAR, "_think_nc": {"end": 8}})
+
     def test_compile_errors_propagate_before_generation(self):
         svc = self.service()
         svc.engine.info = {"grammar": 1, "grammar_replay": 1}

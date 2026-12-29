@@ -265,11 +265,34 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
         return apply_penalties(p.logit_bias ? l[v] + p.logit_bias[v] : l[v], hit_count(v), p);
     };
     for (int b = threadIdx.x; b < kBins; b += blockDim.x) coarse[b] = 0u;
-    if (threadIdx.x == 0) sh_ncoarse = 0u;
+    if (threadIdx.x == 0) { sh_ncoarse = 0u; sh_bin = 0; }
+    // Fast lower-bound coarse pre-filter: each thread computes its own local max ordered score with zero atomics
+    // (vectorized float4 loads when aligned, n_vocab >= 4096, and no penalties/logit_bias), then bins only the <=1024
+    // thread maxima instead of all n_vocab logits (~128x fewer SMEM atomics). Because at least k distinct threads have
+    // local max in `bin` or above, every global top-k token must also have (ordered(score) >> 21) >= bin, so threads
+    // below `bin` skip Pass 2 completely. If > kCap tokens survive in `bin` and above, falls back to exact radix select.
+    unsigned int my_max = 0u;
+    const bool vec4_ok = !use_bits && p.logit_bias == nullptr && n_vocab >= 4096 && (((uintptr_t) l & 15u) == 0u);
+    const int n4 = n_vocab >> 2;
+    if (vec4_ok) {
+        const float4* l4 = (const float4*) l;
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+            const float4 f = l4[i];
+            my_max = max(my_max, ordered(f.x));
+            my_max = max(my_max, ordered(f.y));
+            my_max = max(my_max, ordered(f.z));
+            my_max = max(my_max, ordered(f.w));
+        }
+        for (int v = (n4 << 2) + threadIdx.x; v < n_vocab; v += blockDim.x) my_max = max(my_max, ordered(l[v]));
+    } else {
+        for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) my_max = max(my_max, ordered(score(v)));
+    }
     __syncthreads();
-    for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) atomicAdd(&coarse[ordered(score(v)) >> 21], 1u);
+    const bool has_elem = vec4_ok ? ((int) threadIdx.x < n4 || (n4 << 2) + (int) threadIdx.x < n_vocab)
+                                  : ((int) threadIdx.x < n_vocab);
+    if (has_elem) atomicAdd(&coarse[my_max >> 21], 1u);
     __syncthreads();
-    {   // the bin holding the k-th largest: suffix counts over the bins (2 bins a thread, a block scan)
+    {   // the bin holding the k-th largest thread maximum (mathematical lower bound on global k-th largest bin)
         const int nt = (int) blockDim.x, per = (kBins + nt - 1) / nt;
         const int b_hi = kBins - 1 - (int) threadIdx.x * per;   // this thread's bins, from the top down
         unsigned int mine = 0u;
@@ -282,27 +305,62 @@ __global__ void __launch_bounds__(1024) sampler_kernel(const float* __restrict__
             scan[threadIdx.x] += add;
             __syncthreads();
         }
-        unsigned int above = scan[threadIdx.x] - mine;   // tokens in the bins above this thread's
+        unsigned int above = scan[threadIdx.x] - mine;   // threads in the bins above this thread's
         if (above < (unsigned int) k && above + mine >= (unsigned int) k) {
             for (int j = 0; j < per && b_hi - j >= 0; ++j) {
                 above += coarse[b_hi - j];
-                if (above >= (unsigned int) k) { sh_bin = b_hi - j; sh_tie_base = above; break; }
+                if (above >= (unsigned int) k) { sh_bin = b_hi - j; break; }
             }
         }
         __syncthreads();
     }
     const int bin = sh_bin;
-    const bool coarse_ok = sh_tie_base <= (unsigned int) kCap;   // the tokens in that bin and above fit
-    if (coarse_ok) {
-        for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
-            const unsigned int u = ordered(score(v));
-            if ((int) (u >> 21) >= bin) {
-                const unsigned int at = atomicAdd(&sh_ncoarse, 1u);
-                if (at < (unsigned int) kCap) { ccand_u[at] = u; ccand_i[at] = v; }
+    // Pass 2: collect all tokens with (u >> 21) >= bin; threads whose my_max is below `bin` skip completely.
+    if (has_elem && (int) (my_max >> 21) >= bin) {
+        if (vec4_ok) {
+            const float4* l4 = (const float4*) l;
+            for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+                const float4 f = l4[i];
+                const int base = i << 2;
+                const unsigned int u0 = ordered(f.x), u1 = ordered(f.y), u2 = ordered(f.z), u3 = ordered(f.w);
+                if ((int) (u0 >> 21) >= bin) {
+                    const unsigned int at = atomicAdd(&sh_ncoarse, 1u);
+                    if (at < (unsigned int) kCap) { ccand_u[at] = u0; ccand_i[at] = base + 0; }
+                }
+                if ((int) (u1 >> 21) >= bin) {
+                    const unsigned int at = atomicAdd(&sh_ncoarse, 1u);
+                    if (at < (unsigned int) kCap) { ccand_u[at] = u1; ccand_i[at] = base + 1; }
+                }
+                if ((int) (u2 >> 21) >= bin) {
+                    const unsigned int at = atomicAdd(&sh_ncoarse, 1u);
+                    if (at < (unsigned int) kCap) { ccand_u[at] = u2; ccand_i[at] = base + 2; }
+                }
+                if ((int) (u3 >> 21) >= bin) {
+                    const unsigned int at = atomicAdd(&sh_ncoarse, 1u);
+                    if (at < (unsigned int) kCap) { ccand_u[at] = u3; ccand_i[at] = base + 3; }
+                }
+            }
+            for (int v = (n4 << 2) + threadIdx.x; v < n_vocab; v += blockDim.x) {
+                const unsigned int u = ordered(l[v]);
+                if ((int) (u >> 21) >= bin) {
+                    const unsigned int at = atomicAdd(&sh_ncoarse, 1u);
+                    if (at < (unsigned int) kCap) { ccand_u[at] = u; ccand_i[at] = v; }
+                }
+            }
+        } else {
+            for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
+                const unsigned int u = ordered(score(v));
+                if ((int) (u >> 21) >= bin) {
+                    const unsigned int at = atomicAdd(&sh_ncoarse, 1u);
+                    if (at < (unsigned int) kCap) { ccand_u[at] = u; ccand_i[at] = v; }
+                }
             }
         }
-        __syncthreads();
-        const int nc = (int) min(sh_ncoarse, (unsigned int) kCap);
+    }
+    __syncthreads();
+    const bool coarse_ok = sh_ncoarse <= (unsigned int) kCap && sh_ncoarse >= (unsigned int) k;
+    if (coarse_ok) {
+        const int nc = (int) sh_ncoarse;
         for (int i = threadIdx.x; i < nc; i += blockDim.x) {
             const unsigned int ui = ccand_u[i];
             const int ii = ccand_i[i];

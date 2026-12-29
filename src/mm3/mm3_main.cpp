@@ -17,7 +17,7 @@
 // The vision tower alone (no experts loaded): a picture's rows, F32 [tokens][hidden] (tools/mm3/vision_ref.py's).
 //
 //   maya-mm3 --pack <model>/maya-mm3 --ids @prompt.txt [--gen N] [--dump-logits out.bin --last N]
-//            [--gpus 0,1,...] [--max-context N] [--chunk N] [--staging N] [--resident-cap N] [--reserve-gb X]
+//            [--gpus 0,1,...] [--max-context N] [--chunk N] [--staging N] [--resident-cap N] [--reserve-gb X[,...]]
 //            [--profile FILE] [--profile-out FILE] [--no-pin-pool] [--no-fast-decode]
 //
 // --ids: comma- or whitespace-separated token ids, or @FILE holding them.  --gen: greedy tokens after the prompt
@@ -1646,7 +1646,7 @@ int calibrate_prefill(mm3::Model& m, std::vector<int> ids, const std::string& ou
 int usage() {
     std::fprintf(stderr,
                  "usage: maya-mm3 --pack DIR --ids IDS|@FILE [--gen N] [--dump-logits FILE --last N] [--gpus LIST]\n"
-                 "                [--max-context N] [--chunk N] [--staging N] [--resident-cap N] [--reserve-gb X]\n"
+                 "                [--max-context N] [--chunk N] [--staging N] [--resident-cap N] [--reserve-gb X[,...]]\n"
                  "                [--vision on|off] [--vision-gpu I] [--images FILE] [--layer-split auto|L,L,...]\n"
                  "                [--tp 1|2|4] [--cache-gb X] [--kv-cache F|K,V (bf16 int8 fp8 fp4; default int8)]\n"
                  "                [--kv-rot on|off] [--kv-streaming on|off] [--expert-profile FILE]\n"
@@ -1735,7 +1735,26 @@ int main(int argc, char** argv) {
         else if (a == "--calibrate-decode") calib_dec = val();
         else if (a == "--staging") o.staging = std::atoi(val().c_str());
         else if (a == "--resident-cap") o.resident_cap = std::atoi(val().c_str());
-        else if (a == "--reserve-gb") o.reserve_gb = std::atof(val().c_str());
+        else if (a == "--reserve-gb") {
+            const std::string v = val();
+            std::vector<double> vals;
+            size_t              at = 0;
+            while (true) {
+                const size_t      comma = v.find(',', at);
+                const std::string one   = v.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+                char*             end   = nullptr;
+                const double      g     = one.empty() ? -1.0 : std::strtod(one.c_str(), &end);
+                if (one.empty() || end != one.c_str() + one.size() || !(g >= 0.0) || g > 1024.0) {
+                    std::fprintf(stderr, "--reserve-gb needs a number of GB, 0 or more, or one value per GPU (e.g. 8,0)\n");
+                    return usage();
+                }
+                vals.push_back(g);
+                if (comma == std::string::npos) break;
+                at = comma + 1;
+            }
+            o.reserve_gb      = vals.size() == 1 ? vals[0] : 0.0;
+            o.reserve_gb_each = vals.size() > 1 ? vals : std::vector<double>();
+        }
         else if (a == "--profile") o.profile = val();
         else if (a == "--profile-out") profile_out = val();
         else if (a == "--no-pin-pool") o.pin_pool = false;

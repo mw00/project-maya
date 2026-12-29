@@ -2,6 +2,8 @@
 //   IQ2A_NS    the tier's namespace (inside iq2v)
 //   IQ2A_ATTR  the tier's instruction set (GCC / Clang: target(...); MSVC: nothing)
 //   IQ2A_VNNI  1: the AVX-VNNI tier (vpdpwssd); 0: vpmaddwd + vpaddd
+//   IQ2A_GR    1: the chunk's grid entries by scalar table loads built with vmovq/vpinsrq/vinserti128
+//                  (set_epi64x; Zen 3's best: form 4), 0: tab4's broadcasts + blends
 // The macros are undefined at the end.
 
 namespace IQ2A_NS {
@@ -54,7 +56,17 @@ IQ2A_ATTR IQ2V_FI void chunk2(const K2& K, const uint8_t* qs, const P2& pr, cons
                                                     const block_q8_K* const* y, int i, __m256i* sumi) {
     const uint8_t* q = qs + 8 * C;
     __m256i g;
-    if constexpr (IX == 1) {
+    if constexpr (IQ2A_GR) {
+        const uint64_t* t = iq2xxs_grid;
+        if constexpr (IX == 1) {
+            g = _mm256_set_epi64x((long long) t[q[3]], (long long) t[q[2]], (long long) t[q[1]],
+                                  (long long) t[q[0]]);
+        } else {
+            const uint32_t a0 = u32(q);
+            g = _mm256_set_epi64x((long long) t[a0 >> 24], (long long) t[(uint8_t) (a0 >> 16)],
+                                  (long long) t[(uint8_t) (a0 >> 8)], (long long) t[(uint8_t) a0]);
+        }
+    } else if constexpr (IX == 1) {
         g = tab4(iq2xxs_grid, q[0], q[1], q[2], q[3]);
     } else {
         const uint32_t a0 = u32(q);
@@ -157,11 +169,25 @@ IQ2A_ATTR inline __m256i prep2s(const K2s& K, const uint8_t* blk, uint16_t* ix) 
     lh = _mm_or_si128(_mm_add_epi8(lh, lh), K.one8);
     return _mm256_cvtepu8_epi16(lh);
 }
-template <int C, int NT>
+template <int C, int NT, int IX>
 IQ2A_ATTR IQ2V_FI void chunk2s(const K2s& K, const uint8_t* blk, const uint16_t* ix, __m256i Z, const block_q8_K* const* y,
                                 int i, __m256i* sumi) {
     const uint16_t* xi = ix + 4 * kPos[C];
-    const __m256i g = tab4(iq2s_grid, xi[0], xi[1], xi[2], xi[3]);
+    __m256i g;
+    if constexpr (IQ2A_GR) {
+        const uint64_t* t = iq2s_grid;
+        if constexpr (IX == 1) {
+            g = _mm256_set_epi64x((long long) t[xi[3]], (long long) t[xi[2]], (long long) t[xi[1]],
+                                  (long long) t[xi[0]]);
+        } else {   // one 64-bit load of the chunk's four 16-bit indices, then shifts
+            uint64_t q;
+            std::memcpy(&q, xi, 8);
+            g = _mm256_set_epi64x((long long) t[(uint16_t) (q >> 48)], (long long) t[(uint16_t) (q >> 32)],
+                                  (long long) t[(uint16_t) (q >> 16)], (long long) t[(uint16_t) q]);
+        }
+    } else {
+        g = tab4(iq2s_grid, xi[0], xi[1], xi[2], xi[3]);
+    }
     const __m256i S = _mm256_shuffle_epi8(_mm256_castps_si256(_mm256_broadcast_ss((const float*) (blk + 2 + QK_K / 8 + 4 * C))), K.smask);
     const __m256i x = _mm256_add_epi8(_mm256_and_si256(S, K.bitsel), K.k7f);
     const __m256i cv = _mm256_shuffle_epi8(Z, _mm256_load_si256((const __m256i*) kT.wctl[C]));
@@ -175,7 +201,7 @@ IQ2A_ATTR IQ2V_FI void chunk2s(const K2s& K, const uint8_t* blk, const uint16_t*
 #endif
     }
 }
-template <int NT>
+template <int NT, int IX = 1>
 IQ2A_ATTR void rows2s(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0, int r1) {
     const K2s K;
     alignas(32) uint16_t ix2[2][32];
@@ -194,14 +220,14 @@ IQ2A_ATTR void rows2s(const uint8_t* w, size_t rb, int nb, const block_q8_K* con
         std::atomic_signal_fence(std::memory_order_seq_cst);   // (ix read from memory)
         __m256i sumi[2 * NT];
         for (int t = 0; t < 2 * NT; ++t) sumi[t] = _mm256_setzero_si256();
-        chunk2s<0, NT>(K, blk, ix, Z, y, i, sumi);
-        chunk2s<1, NT>(K, blk, ix, Z, y, i, sumi);
-        chunk2s<2, NT>(K, blk, ix, Z, y, i, sumi);
-        chunk2s<3, NT>(K, blk, ix, Z, y, i, sumi);
-        chunk2s<4, NT>(K, blk, ix, Z, y, i, sumi);
-        chunk2s<5, NT>(K, blk, ix, Z, y, i, sumi);
-        chunk2s<6, NT>(K, blk, ix, Z, y, i, sumi);
-        chunk2s<7, NT>(K, blk, ix, Z, y, i, sumi);
+        chunk2s<0, NT, IX>(K, blk, ix, Z, y, i, sumi);
+        chunk2s<1, NT, IX>(K, blk, ix, Z, y, i, sumi);
+        chunk2s<2, NT, IX>(K, blk, ix, Z, y, i, sumi);
+        chunk2s<3, NT, IX>(K, blk, ix, Z, y, i, sumi);
+        chunk2s<4, NT, IX>(K, blk, ix, Z, y, i, sumi);
+        chunk2s<5, NT, IX>(K, blk, ix, Z, y, i, sumi);
+        chunk2s<6, NT, IX>(K, blk, ix, Z, y, i, sumi);
+        chunk2s<7, NT, IX>(K, blk, ix, Z, y, i, sumi);
         const float dx = h2f((uint16_t) (blk[0] | (blk[1] << 8)));
         for (int t = 0; t < NT; ++t)
             accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d),
@@ -222,3 +248,4 @@ IQ2A_ATTR void rows2s(const uint8_t* w, size_t rb, int nb, const block_q8_K* con
 #undef IQ2A_NS
 #undef IQ2A_ATTR
 #undef IQ2A_VNNI
+#undef IQ2A_GR

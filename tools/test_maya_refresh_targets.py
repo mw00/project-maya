@@ -62,6 +62,37 @@ class RefreshTargetsTests(unittest.TestCase):
                     self.assertIn("maya-ling", json.loads(stamp.read_text())["targets"])
 
 
+class IntelRefreshTests(unittest.TestCase):
+    """Intel refresh after a pull: the compiler needs the detected card's name and VRAM, not index-only placeholders."""
+    def test_intel_refresh_passes_the_detected_cards(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            build = root / "build-sycl"
+            build.mkdir()
+            (root / "llama/ggml").mkdir(parents=True)
+            (root / "llama/ggml/CMakeLists.txt").touch()
+            stamp = build / "MAYA-BUILD.json"
+            stamp.write_text(json.dumps({"src": "old", "llama": str(root / "llama"), "targets": ["maya"]}))
+            cards = [{"index": 0, "name": "Intel Arc (Battlemage, e223)", "vram_gb": 32.0, "vendor": "intel"},
+                     {"index": 1, "name": "Intel Arc (Battlemage, e223)", "vram_gb": 32.0, "vendor": "intel"}]
+            captured = []
+
+            def fake_intel(pc, llama, src, soft=False, target="maya"):
+                captured.append(pc)
+                return None
+
+            cfg = {"exe": str(build / "maya-nemochonk"), "gpu": [0, 1], "backend": "intel"}
+            with patch.object(maya, "NEMOCHONK_EXE", build / "maya-nemochonk"), \
+                    patch.object(maya, "BUILD", build), patch.object(maya, "STAMP", stamp), \
+                    patch.object(maya, "say"), patch.object(maya, "ok"), \
+                    patch.object(maya.S, "source_hash", return_value="new"), \
+                    patch.object(maya.S, "find_oneapi", return_value={"compiler": "icpx"}), \
+                    patch.object(maya.S, "intel_gpus", return_value=cards), \
+                    patch.object(maya, "compile_engine_intel", side_effect=fake_intel):
+                maya.refresh_engine(cfg)
+            self.assertEqual(captured[0]["gpus"], cards)
+
+
 class FailedUpdateBuildTests(unittest.TestCase):
     """#805 on NVIDIA: an update whose engine rebuild fails stops with the reason and the fix - the engine compiled
     before is from the older source and never starts under this version's server and config."""

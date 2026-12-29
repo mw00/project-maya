@@ -78,7 +78,10 @@ void Glm5Model::set_ablate_seq(int sq, bool on) {
 
 void Glm5Model::ablate(float* y, int T, cudaStream_t s) const {
     if (T <= 0 || !abl_seq_on(cur_seq_)) return;
-    if (ablcap::on()) return ablcap::put(y, T, g_.n_embd, s);   // (a fitting run: read out, not projected)
+    if (ablcap::on()) {   // (a fitting run: read out, not projected; TP lead only)
+        if (tp_.rank == 0) ablcap::put(y, T, g_.n_embd, s);
+        return;
+    }
     glmabl::project_out(y, abl_r_, abl_scale_, g_.n_embd, T, s);
 }
 

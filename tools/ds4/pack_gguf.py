@@ -20,10 +20,11 @@ either when it is present. Nor a vision tower: vision_pack.py makes it from Deep
 present; without it the engine reads text only.
 
 A quant that leaves the two Engram tables out (v1.1.16's Maya-S; Maya's quants hold them since) takes them from a set
-of GGUF files that holds them, beside it: --engram (a .gguf file or folder), else ../Engram/ (unsloth's MXFP8 shard of
-them, where setups before v1.1.17 put it) when it is whole.  An explicit --engram against a quant that already holds
-Engram embedding tables replaces those tables (and drops shards left empty), e.g. pairing Maya-S's trunk with a smaller
-IQ4_NL Engram GGUF.
+of GGUF files that holds them, beside it: --engram (a .gguf or .safetensors file, or a folder holding GGUF or official
+DeepSeek FP8 Engram safetensors shards), else ../Engram/ (unsloth's MXFP8 shard of them, where setups before v1.1.17
+put it) when it is whole.  An explicit --engram against a quant that already holds Engram embedding tables replaces
+those tables (and drops shards left empty), e.g. pairing a GGUF trunk with DeepSeek's official FP8 safetensors Engram
+shards or a smaller IQ4_NL Engram GGUF.
 """
 from __future__ import annotations
 
@@ -44,6 +45,19 @@ TYPES = {0: ("F32", 1, 4), 1: ("F16", 1, 2), 8: ("Q8_0", 32, 34), 30: ("BF16", 1
          14: ("Q6_K", 256, 210), 16: ("IQ2_XXS", 256, 66), 17: ("IQ2_XS", 256, 74), 18: ("IQ3_XXS", 256, 98),
          19: ("IQ1_S", 256, 50), 20: ("IQ4_NL", 32, 18), 21: ("IQ3_S", 256, 110), 22: ("IQ2_S", 256, 82),
          23: ("IQ4_XS", 256, 136), 29: ("IQ1_M", 256, 56)}
+# the Engram table types the engine's reader takes (ds4_model.cu, ds4_packinfo.cpp): a table in another type (unsloth's
+# 1214 UD-Q3_K_XL / UD-Q4_K_XL / Q8_0 tables in Q8_0, its BF16 ones) is refused here, with the way round it
+ENGRAM_READS = ("Q6_K", "Q5_K", "IQ4_NL", "MXFP8")
+# --sizes: the real sizes of files given as header prefixes ({file name: bytes}) - the pack planned from the first
+# megabytes of each file (--dry-run), nothing else of them read
+SIZES: dict = {}
+
+
+def file_size(path: pathlib.Path) -> int:
+    """A file's size: --sizes's for a header prefix, else the file's own."""
+    return int(SIZES.get(path.name, 0)) or path.stat().st_size
+
+
 # the Engram set a quant without the tables takes them from by default, beside it (or inside its folder): unsloth's
 # MXFP8 shard of them, where setups before v1.1.17 put it for Maya-S (--engram: any other)
 ENGRAM_SETS = ("Engram",)
@@ -90,7 +104,7 @@ class Gguf:
             for d in dims:
                 nel *= d
             later = [o for o in offs if o > off]
-            span = (later[0] if later else self.path.stat().st_size - self.data_start) - off
+            span = (later[0] if later else file_size(self.path) - self.data_start) - off
             if nel <= span < nel + align and span < nel // 32 * 33:
                 raise SystemExit("%s: %s is in upstream llama.cpp's F8_E4M3 (ggml type 43, one byte a value without "
                                  "block scales) - the pack reads type 43 as unsloth's MXFP8 only" % (self.path.name, name))
@@ -239,7 +253,9 @@ def geometry(kv: dict, vocab: int) -> dict:
 
 # DeepSeek-V4.1-Flash's own DSpark geometry (its checkpoint's config.json - the drafter drafter_pack.py builds is that
 # checkpoint's), for a GGUF of it that leaves the keys out: ISTA's GSQ-RCO carries only the target layers (#500), and a
-# drafter packed with block size 0 loads, VRAM and all, and never drafts.  The trunk it is for, as the GGUF gives it.
+# drafter packed with block size 0 loads, VRAM and all, and never drafts.  V41_FLASH_TRUNK["n_routed_experts"] is the
+# full trunk's upper bound: expert-pruned trunks carry 0 < n_routed_experts <= 384 while keeping hidden_size == 5120,
+# num_hidden_layers == 40, and the same DSpark drafter.
 DSPARK_KEYS = ("dspark_block_size", "dspark_noise_token_id", "dspark_markov_rank", "dspark_n_routed_experts",
                "dspark_num_experts_per_tok", "dspark_target_layer_ids")
 DSPARK_V41_FLASH = {"dspark_block_size": 5, "dspark_noise_token_id": 128799, "dspark_markov_rank": 256,
@@ -267,7 +283,12 @@ def dspark_fill(geo: dict, info: dict, vocab: int):
     fill = {k: own[k] for k in missing if own.get(k)}
     src = "the drafter's .json" if fill else ""
     rest = [k for k in missing if k not in fill]
-    flash = all(geo.get(k) == v for k, v in V41_FLASH_TRUNK.items()) and vocab > DSPARK_V41_FLASH["dspark_noise_token_id"]
+    n_exp = geo.get("n_routed_experts")
+    # Expert-pruned V4.1-Flash trunks keep the same hidden size, layer count, and DSpark drafter.
+    flash = (geo.get("hidden_size") == V41_FLASH_TRUNK["hidden_size"]
+             and geo.get("num_hidden_layers") == V41_FLASH_TRUNK["num_hidden_layers"]
+             and type(n_exp) is int and 0 < n_exp <= V41_FLASH_TRUNK["n_routed_experts"]
+             and vocab > DSPARK_V41_FLASH["dspark_noise_token_id"])
     if rest and flash and drafter_experts(info) in (None, DSPARK_V41_FLASH["dspark_n_routed_experts"]):
         fill.update({k: DSPARK_V41_FLASH[k] for k in rest})
         src += (" and " if src else "") + "DeepSeek-V4.1-Flash's own values"
@@ -374,7 +395,7 @@ def short(g: Gguf):
             for d in dims:
                 nel *= d
             need = max(need, g.data_start + off + nel // per * bpb)
-    have = g.path.stat().st_size
+    have = file_size(g.path)
     return None if have >= need else "%s: %d of %d bytes" % (g.path.name, have, need)
 
 
@@ -402,6 +423,108 @@ def engram_set(model: pathlib.Path, explicit: str | None):
             raise SystemExit("%s: not whole (%s)" % (d, why))
         print("%s: not whole (%s) - not used" % (d, why))
     return None, []
+
+
+def _read_st_header(path: pathlib.Path) -> tuple[int, dict]:
+    """Read only a safetensors file's JSON header (no memmap, no weight bytes read)."""
+    with path.open("rb") as f:
+        raw = f.read(8)
+        if len(raw) != 8:
+            raise ValueError("%s: short safetensors header" % path.name)
+        n = struct.unpack("<Q", raw)[0]
+        if n == 0 or n > 256 * 1024 * 1024:
+            raise ValueError("%s: invalid safetensors header length %d" % (path.name, n))
+        body = f.read(n)
+        if len(body) != n:
+            raise ValueError("%s: truncated safetensors header" % path.name)
+    return 8 + n, json.loads(body)
+
+
+def _check_st_engram_config(d: pathlib.Path, kv: dict, arch: str) -> None:
+    cfg_path = d / "config.json"
+    if not cfg_path.is_file():
+        return
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    tc = cfg.get("text_config", cfg)
+    g = lambda k, default=None: kv.get("%s.%s" % (arch, k), default)  # noqa: E731
+    checks = (
+        ("engram_layer_ids", list(g("engram.layers", []))),
+        ("engram_num_embeddings", list(g("engram.num_embeddings", []))),
+        ("engram_head_dim", g("engram.head_dim")),
+        ("engram_max_ngram_size", g("engram.max_ngram_size")),
+        ("engram_n_heads", g("engram.head_count")),
+        ("engram_vocab_size", g("engram.vocab_size")),
+        ("engram_compressed_vocab_size", g("engram.compressed_vocab_size")),
+        ("engram_pad_token_id", g("engram.pad_token_id")),
+    )
+    for key, want in checks:
+        if key in tc and want is not None and tc[key] != want:
+            raise SystemExit(
+                "%s: %s=%r does not match the GGUF's %r (refusing mismatched checkpoint Engram tables)"
+                % (cfg_path, key, tc[key], want)
+            )
+
+
+def engram_safetensors_set(explicit: str, layers: list[int], kv: dict, arch: str, have_dims: dict):
+    """Load official DeepSeek FP8 Engram embed weight+scale entries from safetensors headers in place.
+    Returns (path, [(path, [(ck_name, dtype, abs_off, nbytes, shape), ...]), ...])."""
+    d = pathlib.Path(explicit).expanduser().resolve()
+    paths = [d] if d.is_file() else (sorted(d.glob("*.safetensors")) if d.is_dir() else [])
+    if not paths:
+        raise SystemExit("%s: no .gguf or .safetensors files (--engram)" % d)
+    _check_st_engram_config(d.parent if d.is_file() else d, kv, arch)
+    g = lambda k, default=None: kv.get("%s.%s" % (arch, k), default)  # noqa: E731
+    kv_hd = g("engram.head_dim")
+    kv_rows = list(g("engram.num_embeddings", []))
+    if not layers:
+        raise SystemExit("%s: the GGUF has no engram.layers metadata for safetensors Engram tables" % d)
+    if kv_hd is None or kv_hd <= 0 or kv_hd % 32 != 0:
+        raise SystemExit("%s: invalid engram.head_dim %r for FP8 Engram tables (need a multiple of 32)" % (d, kv_hd))
+    want_names = {}
+    for li, il in enumerate(layers):
+        rows = kv_rows[li] if li < len(kv_rows) else None
+        want_names["layers.%d.engram.embed.weight" % il] = (il, "F8_E4M3", kv_hd, rows)
+        want_names["layers.%d.engram.embed.scale" % il] = (il, "F8_E8M0", kv_hd // 32, rows)
+    found: dict[str, tuple[pathlib.Path, str, int, int, list[int]]] = {}
+    for path in paths:
+        try:
+            data_start, header = _read_st_header(path)
+        except Exception as e:
+            raise SystemExit("%s: unreadable safetensors (%s)" % (path, e)) from e
+        fsize = file_size(path)
+        for name, spec in header.items():
+            if name == "__metadata__" or name not in want_names:
+                continue
+            if name in found:
+                raise SystemExit("%s: duplicate %s in --engram" % (path.name, name))
+            il, want_dt, want_w, want_r = want_names[name]
+            dt = spec.get("dtype")
+            shape = list(spec.get("shape", []))
+            lo, hi = spec.get("data_offsets", [0, 0])
+            nb = hi - lo
+            abs_off = data_start + lo
+            if dt != want_dt:
+                raise SystemExit("%s: %s is %s, expected %s" % (path.name, name, dt, want_dt))
+            if len(shape) != 2 or shape[1] != want_w or (want_r is not None and shape[0] != want_r):
+                raise SystemExit("%s: %s shape %s does not match expected [%s, %d]" % (path.name, name, shape, want_r, want_w))
+            if nb != shape[0] * shape[1]:
+                raise SystemExit("%s: %s byte count %d does not match shape %s" % (path.name, name, nb, shape))
+            if abs_off < data_start or abs_off + nb > fsize:
+                raise SystemExit("%s: not whole (%s ends at %d, file has %d bytes)" % (path.name, name, abs_off + nb, fsize))
+            gg_key = "blk.%d.engram_embd.weight" % il
+            if name.endswith(".weight") and gg_key in have_dims and [shape[1], shape[0]] != have_dims[gg_key]:
+                raise SystemExit("%s: %s shape %s does not match the quant's %s" % (path.name, name, shape, have_dims[gg_key]))
+            found[name] = (path, dt, abs_off, nb, shape)
+    missing = [n for n in want_names if n not in found]
+    if missing:
+        raise SystemExit("%s: missing Engram safetensors tensor(s): %s" % (d, ", ".join(missing)))
+    by_file: dict[pathlib.Path, list[tuple[str, str, int, int, list[int]]]] = {}
+    for il in layers:
+        for suffix in ("weight", "scale"):
+            nm = "layers.%d.engram.embed.%s" % (il, suffix)
+            fp, dt, abs_off, nb, shape = found[nm]
+            by_file.setdefault(fp, []).append((nm, dt, abs_off, nb, shape))
+    return d, list(by_file.items())
 
 
 def write_engram(out: pathlib.Path, kv: dict, vocab: int):
@@ -454,15 +577,25 @@ def main() -> int:
     ap.add_argument("--vision", help="vision_pack.py's folder (default: <model>/../vision; taken when it is there)")
     ap.add_argument("--drafter", help="the DSpark drafter's .json (from drafter_pack.py or drafter_from_gguf.py; "
                                   "default <model>/../dspark/dspark.json)")
-    ap.add_argument("--engram", help="a .gguf file or folder of the Engram tables' GGUF set: fills missing Engram "
-                                     "tables, or replaces existing engram_embd tables when given explicitly "
-                                     "(default: <model>/../Engram, when lacking and whole)")
+    ap.add_argument("--engram", help="a .gguf or .safetensors file, or a folder of Engram GGUFs or official "
+                                     "DeepSeek FP8 Engram safetensors shards: fills missing Engram tables, or "
+                                     "replaces existing engram_embd tables when given explicitly (default: "
+                                     "<model>/../Engram, when lacking and whole)")
     ap.add_argument("--shards", nargs="+", help="the GGUF's files in --model (default: every .gguf there - one "
                                                 "model's; the setup names them: a folder may hold an earlier layout)")
     ap.add_argument("--without", nargs="+", default=[],
                     help="shards of the split left out on purpose: they hold only its Engram tables, which --engram's "
                          "set gives instead (orcarouter's shard 2: the setup takes Maya's Q6_K tables for it)")
+    ap.add_argument("--sizes", help="a JSON file {file name: bytes}: the GGUFs named there are header prefixes (their first "
+                                    "megabytes), planned as files of those sizes - with --dry-run, a plan without the "
+                                    "files")
+    ap.add_argument("--dry-run", action="store_true", help="read and check everything, write nothing: what the pack "
+                                                           "would hold, by type and file")
     a = ap.parse_args()
+    if a.sizes:
+        SIZES.update({str(k): int(v) for k, v in json.loads(pathlib.Path(a.sizes).read_text()).items()})
+        if not a.dry_run:
+            raise SystemExit("--sizes plans from header prefixes: with --dry-run only (a pack of them reads nothing)")
     if a.without and not a.engram:
         raise SystemExit("--without: the Engram tables then come from --engram's set - name it")
     model = pathlib.Path(a.model).expanduser().resolve()
@@ -471,7 +604,11 @@ def main() -> int:
     if not shards or not all(p.is_file() for p in shards):
         raise SystemExit("%s: no .gguf files" % model if not shards else
                          "%s: not there" % next(p for p in shards if not p.is_file()))
-    gs = [Gguf(p) for p in shards]
+    try:
+        gs = [Gguf(p) for p in shards]
+    except struct.error as e:   # (a header prefix shorter than the header itself)
+        raise SystemExit("a GGUF's header ends past the bytes there (%s): a header prefix must hold the whole header"
+                         % e)
     # (a folder of shards beside a separate Engram GGUF: its tables, read below, not a shard)
     side = [g for g in gs if g.kv.get("general.architecture") == "deepseek41-engram"]
     gs = [g for g in gs if g not in side]
@@ -505,13 +642,35 @@ def main() -> int:
                                 for il in layers for alts in parts)
     # the tables in a GGUF of their own beside the shards (the model's engram.file names it)
     own = kv.get("%s.engram.file" % arch)
-    if lacking and not a.engram and (side or (own and (model / own).is_file())):
+    st_eg = []
+    have_dims = {t[0]: t[2] for g in gs for t in g.tensors}
+    if a.engram:
+        ep = pathlib.Path(a.engram).expanduser().resolve()
+        use_st = (ep.is_file() and ep.suffix == ".safetensors") or (
+            ep.is_dir() and not list(ep.glob("*.gguf")) and bool(list(ep.glob("*.safetensors")))
+        )
+    else:
+        use_st = False
+    if use_st:
+        eg_dir, egs = None, []
+        st_dir, st_eg = engram_safetensors_set(a.engram, list(layers), kv, arch, have_dims)
+    elif lacking and not a.engram and (side or (own and (model / own).is_file())):
         eg_dir, egs = model, side or [Gguf(model / own)]
     else:
         eg_dir, egs = engram_set(model, a.engram) if lacking or a.engram else (None, [])
     eg_from = {}
     replaced = set()
-    if eg_dir is not None:
+    if st_eg:
+        for il in layers:
+            nm = "blk.%d.engram_embd.weight" % il
+            if nm in have:
+                replaced.add(nm)
+        if replaced:
+            for g in gs:
+                g.tensors = [t for t in g.tensors if t[0] not in replaced]
+            gs = [g for g in gs if g.tensors]
+            have -= replaced
+    elif eg_dir is not None:
         eshards = [g.path for g in egs]
         eg_has_hash = any(
             any(x in k for x in (".engram.offsets", ".engram.primes", ".ple.head_offsets", ".ple.head_vocab_sizes"))
@@ -565,7 +724,9 @@ def main() -> int:
     for il in kv.get("%s.engram.layers" % arch, []):
         for alts in parts:
             nms = ["blk.%d.%s.weight" % (il, p) for p in alts]
-            if not any(nm in have or any(t[0] == nm for g in eg_from.values() for t in g.tensors) for nm in nms):
+            if not any(nm in have or any(t[0] == nm for g in eg_from.values() for t in g.tensors) for nm in nms) and not (
+                st_eg and alts == ("engram_embd",)
+            ):
                 raise SystemExit("%s: missing - not in the quant's shards nor in an Engram set (--engram, or "
                                  "<model>/../Engram/: unsloth's UD-Q8_K_XL shard of the Engram tables)" % nms[0])
 
@@ -579,7 +740,9 @@ def main() -> int:
         return r
 
     gs_all = gs + list(eg_from.values())
-    names = [g.path.name for g in gs] + [rel_path(p, "Engram file") for p in eg_from]
+    names = ([g.path.name for g in gs] +
+             [rel_path(p, "Engram file") for p in eg_from] +
+             [rel_path(p, "Engram file") for p, _ in st_eg])
 
     tensors, unknown = [], []
     for fi, g in enumerate(gs_all):
@@ -623,12 +786,30 @@ def main() -> int:
                     tensors.append(("%s.%d.%s.weight" % (pre, i, role), tname, fi, base + i * part, part, shape[1:]))
                 continue
             tensors.append((ck, tname, fi, base, nbytes, shape))
+    st_fi0 = len(gs_all)
+    for idx, (_p, items) in enumerate(st_eg):
+        for ck, dt, abs_off, nb, shape in items:
+            tensors.append((ck, dt, st_fi0 + idx, abs_off, nb, shape))
     if unknown:
         raise SystemExit("tensors the pack does not map (%d): %s" % (len(unknown), ", ".join(unknown[:12])))
+    st_scales = {t[0] for t in tensors if t[0].endswith(".engram.embed.scale") and t[1] == "F8_E8M0"}
+    for name, tname, fi, _o, _n, _s in tensors:
+        if name.endswith(".engram.embed.weight") and tname not in ENGRAM_READS and not (
+            tname == "F8_E4M3" and name[:-len("weight")] + "scale" in st_scales
+        ):
+            src = names[fi]
+            raise SystemExit("%s: the n-gram (Engram) table %s is in %s - the engine reads tables in %s.  Take them from "
+                             "a set in one of those: --engram <Maya's Q6_K tables (the setup's Engram-Q6_K folder) or "
+                             "a table GGUF of the same model in Q6_K, Q5_K, IQ4_NL or MXFP8>%s" %
+                             (src, name, tname, ", ".join(ENGRAM_READS),
+                              (" --without %s (the shard that holds only the tables)" % src)
+                              if all(t[0].endswith(".engram.embed.weight") for t in tensors if t[2] == fi) else ""))
     # the DSpark drafter (drafter_pack.py's dspark.bin beside the quants' folders, from DeepSeek's checkpoint): its
     # three blocks as mtp.0-2, so the engine drafts with them
     files = names
-    if eg_from:
+    if st_eg:
+        print("Engram tables from %s (%d safetensors shards)" % (st_dir, len(st_eg)))
+    elif eg_from:
         print("Engram tables from %s (%d shards)" % (eg_dir, len(eg_from)))
     drafter = pathlib.Path(a.drafter).expanduser().resolve() if a.drafter else model.parent / "dspark" / "dspark.json"
     if a.drafter and not drafter.is_file():
@@ -683,6 +864,21 @@ def main() -> int:
             tensors.append((name, dt, len(files) - 1, off, nb, shape))
         vision = info["config"]
 
+    by = {}
+    for t in tensors:
+        by[t[1]] = by.get(t[1], 0) + t[4]
+    if a.dry_run:   # (everything read and checked: the plan, nothing written)
+        eg = kv.get("%s.engram.layers" % arch, [])
+        print("DRY RUN %s: %d tensors in %d files (%s); Engram layers %s from %s; drafter %s; vision %s; model_name %s"
+              % (model.name, len(tensors), len(files), ", ".join("%s %.2f GB" % (k, v / 1e9) for k, v in sorted(by.items())),
+                 list(eg), ", ".join(sorted({names[t[2]] for t in tensors if t[0].endswith(".engram.embed.weight")})),
+                 drafter.name if drafter_in else "none", "yes" if vision else "none",
+                 str(kv.get("general.name") or "").strip()))
+        for i, name in enumerate(files):
+            n = [t for t in tensors if t[2] == i]
+            print("  file %d %s: %d tensors, %.2f GB (%s)" % (i, name, len(n), sum(t[4] for t in n) / 1e9,
+                                                           ", ".join(sorted({t[1] for t in n}))))
+        return 0
     out.mkdir(parents=True, exist_ok=True)
     with (out / "ds4.txt").open("w") as f:
         for k, v in geo.items():
@@ -694,6 +890,9 @@ def main() -> int:
         for k, v in vision.items():
             f.write("%s %s\n" % (k, v))
         f.write("format gguf\n")
+        gname = str(kv.get("general.name") or "").strip().replace("\r", " ").replace("\n", " ")
+        if gname:
+            f.write("model_name %s\n" % gname)
         f.write("model_dir %s\n" % model)
     with (out / "tensors.txt").open("w") as f:
         for i, name in enumerate(files):
@@ -705,9 +904,6 @@ def main() -> int:
     template = pathlib.Path(__file__).resolve().parent / "chat_template.jinja"
     write_tokenizer(out / "tokenizer", kv,
                     template.read_text(encoding="utf-8") if template.exists() else kv.get("tokenizer.chat_template"))
-    by = {}
-    for t in tensors:
-        by[t[1]] = by.get(t[1], 0) + t[4]
     extras = [w for w, there in (("the DSpark drafter", drafter_in), ("the vision tower", bool(vision))) if there]
     print("%s: %d tensors in %d files (%s), Engram %d layers x %d hash columns%s -> %s" %
           (model.name, len(tensors), len(files), ", ".join("%s %.1f GB" % (k, v / 1e9) for k, v in sorted(by.items())),

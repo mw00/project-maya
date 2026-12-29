@@ -325,6 +325,12 @@ drafting_choice choose_drafting(const drafting_request & rq, const backend_facto
         log << "maya-qwen4moe: WARNING - drafting changed a greedy answer in the measurement (a backend whose rows "
                "depend on the batch): drafting off\n";
         c.why = "--drafting auto: a drafted answer differed from the plain one - off";
+        if (!rq.cal_file.empty()) {
+            if (!cal_write(rq.cal_file, rq.model_key, rq.backend_name, rq.engine, c, cs[0].tok_s, cs[0].tok_s, &warn,
+                           rq.host_gpu, rq.host_driver)) {
+                log << "maya-qwen4moe: WARNING - " << warn << '\n';
+            }
+        }
         return c;
     }
     size_t best = 0;

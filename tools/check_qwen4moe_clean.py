@@ -55,7 +55,11 @@ ignored), or walks the directory when it is not the top of a git checkout. It fa
   R4 copies     a run of WINDOW (8) or more consecutive non-trivial lines of a clean-set file is identical to a run
                 of legacy code, compared without whitespace and comments; or, for C-family and Python code, matches
                 one token for token with every identifier consistently renamed (preprocessor lines left out, and a
-                window needs WINDOW/2 distinct line shapes, so that tables and field lists do not count).
+                window needs WINDOW/2 distinct line shapes, so that tables and field lists do not count). Every sibling
+                engine file stays in the R4 corpus; only specific 8-line window digests pinned per exact
+                (clean, sibling) file pair in SIBLING_PROVENANCE_FILE (verified against the pre-sibling qwen4moe
+                anchor commit via --verify-provenance) are recognized as qwen4moe-originated shared material. Any
+                novel or non-shared sibling code, cross-file copy, or transitive legacy copy still fails R4.
   R5 reference  the exact check of R4 against the vendored llama.cpp reference (REF_CORPUS, the PR's diff included):
                 the engine implements the specification, it does not paste it. A file can waive this (only this)
                 with a comment "q4-guard: allow-ref <reason>". A clean-set file that is a byte-identical copy of a
@@ -89,6 +93,7 @@ With --base REF the guard also prints the lines added to and removed from each l
 Usage:
   python3 tools/check_qwen4moe_clean.py [--root PATH] [--base REF] [--json] [--verbose] [--assume-wired] [--no-git]
                                         [--licence-enforce]
+  python3 tools/check_qwen4moe_clean.py --verify-provenance [--root PATH]
   python3 tools/check_qwen4moe_clean.py --self-test
 
 Exit status: 0 when clean, 1 on a violation (or a failed self-test), 2 on a usage or internal error.
@@ -138,6 +143,20 @@ CLEAN_PATTERNS = (
 CLEAN_NAME = "qwen4moe"
 CLEAN_EXCLUDED = ("docs", "data", "ref", "third_party")  # never in the clean set
 CORPUS_EXCLUDED = ("third_party", "ref")                 # never legacy code
+# Sibling Maya engines that derived scaffolding from qwen4moe. These files STAY in the R4 corpus (never blanket-
+# excluded): only specific 8-line window digests pinned per exact (clean, sibling) file pair in
+# SIBLING_PROVENANCE_FILE and verified against the pre-sibling qwen4moe anchor commit (--verify-provenance) are
+# recognized as qwen4moe-originated shared material. SIBLING_ENGINE_PATTERNS bounds the sibling paths permitted in
+# that manifest; R1, R2, R3, R5, R6, L1, and R4 for all non-shared/novel sibling code remain strictly enforced.
+SIBLING_ENGINE_PATTERNS = (
+    "src/nemochonk/**",
+    "tests/nemochonk/**",
+    "serve/nemochonk_vision.py",
+)
+SIBLING_PROVENANCE_FILE = "tools/qwen4/sibling_shared_provenance.json"
+_PROVENANCE_DIGEST_RE = re.compile(r"^[0-9a-f]{24}$")
+_PROVENANCE_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+_PROVENANCE_BAD_CHARS = ("*", "?", "[", "]")
 DOC_PATTERNS = ("docs/qwen4moe/**", "docs/QWEN4MOE_*")   # the engine's documents: R6 only
 GENERATED_DIRS = ("bench/qwen4moe",)  # git-ignored output of make_tiny_gguf.py and q4oracle.py (directory walk only)
 
@@ -148,7 +167,10 @@ GENERATED_DIRS = ("bench/qwen4moe",)  # git-ignored output of make_tiny_gguf.py 
 ENGINE_LICENSE = "src/qwen4moe/LICENSE"
 ENGINE_LICENSE_COPIES = (ENGINE_LICENSE, "tests/qwen4moe/LICENSE", "tools/qwen4/LICENSE", "docs/qwen4moe/LICENSE")
 ENGINE_LICENSE_PATTERNS = ("src/qwen4moe/**", "tests/qwen4moe/**", "tools/qwen4/**", "tools/qwen4moe_*.py",
-                           "tools/test_qwen4moe_*.py", "docs/qwen4moe/**", "cmake/qwen4moe.cmake")
+                           "tools/test_qwen4moe_*.py", "docs/qwen4moe/**", "cmake/qwen4moe.cmake",
+                           "src/nemochonk/**", "tests/nemochonk/**", "tools/nemochonk/**",
+                           "tools/nemochonk_*.py", "tools/test_setup_nemochonk.py", "cmake/nemochonk.cmake",
+                           "include/maya/sycl_compat/nemochonk/**")
 ENGINE_SPDX = "SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0"
 # (a real header line: the marker in a comment, as a source file carries it; a test fixture that spells the marker in a
 #  string is not a header)
@@ -191,8 +213,8 @@ ALLOWED_LINK_VARIABLES = ("CMAKE_DL_LIBS", "CMAKE_THREAD_LIBS_INIT", "OpenMP_CXX
 ENGINE_TARGET_PREFIXES = ("q4_", "maya-qwen4moe")
 # plan 4(a) bans maya_ and _maya_ names in the engine's CMake; these are the top-level build switches the engine
 # follows (MAYA_ENABLE_*, MAYA_BUILD_TESTS) and its own options
-ENGINE_MAYA_SWITCHES = ("MAYA_ENABLE_CUDA", "MAYA_ENABLE_HIP", "MAYA_ENABLE_SYCL", "MAYA_BUILD_TESTS",
-                        "MAYA_QWEN4MOE", "MAYA_QWEN4MOE_ONLY")
+ENGINE_MAYA_SWITCHES = ("MAYA_ENABLE_CUDA", "MAYA_ENABLE_HIP", "MAYA_ENABLE_SYCL", "MAYA_ENABLE_METAL",
+                        "MAYA_BUILD_TESTS", "MAYA_QWEN4MOE", "MAYA_QWEN4MOE_ONLY")
 # the llama.cpp dump tools: standalone programs linked against llama.cpp c1ba741d, each exempt only for the
 # CMakeLists.txt directly in its own directory that calls project() (a build of its own), with the libraries it may
 # link, and only into the targets that file creates: the oracle (tests/qwen4moe/oracle/README.md) and the vision
@@ -302,6 +324,11 @@ def is_clean_path(rel):
     if in_engine_tree(rel) or any(_match(p, rel) for p in CLEAN_PATTERNS):
         return True
     return CLEAN_NAME in rel.lower()
+
+
+def is_sibling_engine_path(rel):
+    """True for a path eligible as a sibling entry in SIBLING_PROVENANCE_FILE (still scanned by R4)."""
+    return any(_match(p, rel) for p in SIBLING_ENGINE_PATTERNS)
 
 
 def code_style(rel):
@@ -2192,7 +2219,111 @@ def _canon(win):
     return tuple(out)
 
 
-def check_copies(repo, scan, texts, styles, rep):
+def _exact_window_digest(win_norms):
+    return hashlib.sha256("\n".join(win_norms).encode("utf-8")).hexdigest()[:24]
+
+
+def _renamed_window_digest(canon):
+    raw = "\n".join(f"{sh}|{','.join(map(str, ids))}" for sh, ids in canon)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _is_exact_repo_relpath(path):
+    if not isinstance(path, str) or not path or path.startswith("/") or "\\" in path:
+        return False
+    if any(ch in path for ch in _PROVENANCE_BAD_CHARS):
+        return False
+    if ".." in path.split("/"):
+        return False
+    return posixpath.normpath(path) == path
+
+
+class SiblingProvenance:
+    """Pinned 8-line window digests of verified qwen4moe-originated material shared with a sibling engine."""
+
+    def __init__(self):
+        self.anchor_commit = None
+        self.exact = {}       # (clean_rel, sibling_rel) -> frozenset[24-hex]
+        self.renamed = {}     # (clean_rel, sibling_rel) -> frozenset[24-hex]
+        self.by_sibling = {}  # sibling_rel -> set[clean_rel]
+
+
+def load_sibling_provenance(repo, rep):
+    prov = SiblingProvenance()
+    if SIBLING_PROVENANCE_FILE not in repo.file_set:
+        return prov
+    text = repo.text(SIBLING_PROVENANCE_FILE)
+    if text is None:
+        rep.add("R4", SIBLING_PROVENANCE_FILE, 0, "cannot read sibling provenance manifest")
+        return prov
+    try:
+        doc = json.loads(text)
+    except ValueError as e:
+        rep.add("R4", SIBLING_PROVENANCE_FILE, 0, f"invalid JSON in sibling provenance manifest ({e})")
+        return prov
+    if not isinstance(doc, dict) or doc.get("format") != 1 or doc.get("window") != WINDOW:
+        rep.add("R4", SIBLING_PROVENANCE_FILE, 0,
+                f"sibling provenance manifest must be a JSON object with format=1 and window={WINDOW}")
+        return prov
+    anchor = doc.get("anchor_commit")
+    if not isinstance(anchor, str) or not _PROVENANCE_COMMIT_RE.match(anchor):
+        rep.add("R4", SIBLING_PROVENANCE_FILE, 0, "sibling provenance manifest has invalid anchor_commit")
+        return prov
+    pairs = doc.get("pairs")
+    if not isinstance(pairs, list):
+        rep.add("R4", SIBLING_PROVENANCE_FILE, 0, "sibling provenance manifest pairs must be a list")
+        return prov
+    prov.anchor_commit = anchor
+    seen = set()
+    for idx, item in enumerate(pairs):
+        if not isinstance(item, dict):
+            rep.add("R4", SIBLING_PROVENANCE_FILE, 0, f"pair #{idx}: expected object")
+            continue
+        clean = item.get("clean")
+        sibling = item.get("sibling")
+        if not _is_exact_repo_relpath(clean) or not is_clean_path(clean):
+            rep.add("R4", SIBLING_PROVENANCE_FILE, 0,
+                    f"pair #{idx}: clean path {clean!r} must be an exact clean-set file path")
+            continue
+        if not _is_exact_repo_relpath(sibling) or not is_sibling_engine_path(sibling) or is_clean_path(sibling):
+            rep.add("R4", SIBLING_PROVENANCE_FILE, 0,
+                    f"pair #{idx}: sibling path {sibling!r} is outside allowed sibling engine scope")
+            continue
+        key = (clean, sibling)
+        if key in seen:
+            rep.add("R4", SIBLING_PROVENANCE_FILE, 0, f"pair #{idx}: duplicate pair ({clean}, {sibling})")
+            continue
+        seen.add(key)
+        exact_list = item.get("exact", [])
+        renamed_list = item.get("renamed", [])
+        if not isinstance(exact_list, list) or not isinstance(renamed_list, list):
+            rep.add("R4", SIBLING_PROVENANCE_FILE, 0, f"pair #{idx}: exact and renamed must be lists")
+            continue
+        bad_e = [d for d in exact_list if not isinstance(d, str) or not _PROVENANCE_DIGEST_RE.match(d)]
+        bad_r = [d for d in renamed_list if not isinstance(d, str) or not _PROVENANCE_DIGEST_RE.match(d)]
+        if bad_e or bad_r:
+            rep.add("R4", SIBLING_PROVENANCE_FILE, 0, f"pair #{idx}: invalid 24-hex window digest")
+            continue
+        es, rs = frozenset(exact_list), frozenset(renamed_list)
+        if len(es) != len(exact_list) or len(rs) != len(renamed_list):
+            rep.add("R4", SIBLING_PROVENANCE_FILE, 0, f"pair #{idx}: duplicate window digest")
+            continue
+        if not es and not rs:
+            rep.add("R4", SIBLING_PROVENANCE_FILE, 0,
+                    f"pair #{idx}: empty digest lists are forbidden (no whole-file exemptions)")
+            continue
+        prov.exact[key] = es
+        prov.renamed[key] = rs
+        prov.by_sibling.setdefault(sibling, set()).add(clean)
+    rep.stats["R4_provenance_pairs"] = len(prov.exact)
+    rep.stats["R4_provenance_exact_digests"] = sum(len(v) for v in prov.exact.values())
+    rep.stats["R4_provenance_renamed_digests"] = sum(len(v) for v in prov.renamed.values())
+    return prov
+
+
+def check_copies(repo, scan, texts, styles, rep, prov=None):
+    if prov is None:
+        prov = SiblingProvenance()
     engine = {}
     for rel in scan:
         style = styles.get(rel)
@@ -2223,6 +2354,7 @@ def check_copies(repo, scan, texts, styles, rep):
     rep.stats["engine_code_files"] = len(engine)
     rep.stats["engine_windows"] = len(windows)
     renamed = {}
+    prov_counts = [0, 0]  # [verified_exact_windows, verified_renamed_windows]
     for rule, what in (("R4", "legacy code"), ("R5", "the llama.cpp reference")):
         if rule == "R4":
             corpus = [r for r in repo.files if not repo.is_clean(r) and r.split("/", 1)[0] not in CORPUS_EXCLUDED]
@@ -2235,31 +2367,75 @@ def check_copies(repo, scan, texts, styles, rep):
                 continue
             cstyle, docs = got
             nfiles += 1
+            prov_cleans = prov.by_sibling.get(crel) if rule == "R4" else None
             for doc in docs:
                 nlines += len(doc)
+                verified_exact_pairs = {} if prov_cleans is not None else None
                 if windows:
                     norms, run = [nrm for _, nrm, _ in doc], 0
+                    pending_exact = [] if prov_cleans is not None else None
                     for k, nrm in enumerate(norms):
                         if nrm not in line_set:
                             run = 0
                             continue
                         run += 1
                         if run >= WINDOW:
-                            for h in windows.get(tuple(norms[k - WINDOW + 1:k + 1]), ()):
-                                hits.setdefault(h, (crel, doc[k - WINDOW + 1][0]))
+                            w = tuple(norms[k - WINDOW + 1:k + 1])
+                            cands = windows.get(w)
+                            if not cands:
+                                continue
+                            cline = doc[k - WINDOW + 1][0]
+                            if prov_cleans is None:
+                                for h in cands:
+                                    hits.setdefault(h, (crel, cline))
+                            else:
+                                wd = None
+                                for h in cands:
+                                    rel, i = h
+                                    if rel in prov_cleans:
+                                        ve = prov.exact.get((rel, crel))
+                                        if wd is None:
+                                            wd = _exact_window_digest(w)
+                                        pair_lines = tuple(
+                                            (engine[rel][i + m][0], doc[k - WINDOW + 1 + m][0])
+                                            for m in range(WINDOW)
+                                        )
+                                        if ve and wd in ve:
+                                            prov_counts[0] += 1
+                                            verified_exact_pairs.setdefault(rel, set()).update(pair_lines)
+                                        else:
+                                            pending_exact.append((rel, i, cline, pair_lines))
+                                    else:
+                                        hits.setdefault(h, (crel, cline))
+                    if pending_exact:
+                        for rel, i, cline, pair_lines in pending_exact:
+                            vp = verified_exact_pairs.get(rel)
+                            if vp and any(pl in vp for pl in pair_lines):
+                                continue
+                            hits.setdefault((rel, i), (crel, cline))
                 if rule == "R4" and cstyle in _TOKEN_STYLES and shape_windows[cstyle]:
                     _renamed_hits(_token_lines(doc, cstyle), shapers[cstyle], proxies[cstyle],
-                                  shape_windows[cstyle], tok_engine, crel, renamed)
+                                  shape_windows[cstyle], tok_engine, crel, renamed,
+                                  prov=prov if prov_cleans is not None else None,
+                                  prov_cleans=prov_cleans,
+                                  verified_exact_pairs=verified_exact_pairs,
+                                  prov_counts=prov_counts)
         rep.stats[f"{rule}_corpus_files"] = nfiles
         rep.stats[f"{rule}_corpus_lines"] = nlines
+        if rule == "R4" and prov.exact:
+            rep.stats["R4_verified_shared_exact_windows"] = prov_counts[0]
+            rep.stats["R4_verified_shared_renamed_windows"] = prov_counts[1]
         covered = _report_runs(rule, what, hits, engine, texts, rep)
         if rule == "R4":
             _report_renamed(renamed, tok_engine, covered, rep)
 
 
-def _renamed_hits(doc, shaper, proxy_set, shape_windows, tok_engine, crel, out):
+def _renamed_hits(doc, shaper, proxy_set, shape_windows, tok_engine, crel, out,
+                  prov=None, prov_cleans=None, verified_exact_pairs=None, prov_counts=None):
     run = 0
     shapes = {}
+    verified_renamed_pairs = {} if prov_cleans is not None else None
+    pending_renamed = [] if prov_cleans is not None else None
     for k, (no, _nrm, s) in enumerate(doc):
         if _proxy(s) not in proxy_set:
             run = 0
@@ -2276,12 +2452,39 @@ def _renamed_hits(doc, shaper, proxy_set, shape_windows, tok_engine, crel, out):
         if not cands:
             continue
         canon = _canon(win)
+        cline = doc[k - WINDOW + 1][0]
+        rd = None
         for rel, i in cands:
             if (rel, i) in out:
                 continue
             ewin = tok_engine[rel][1][i:i + WINDOW]
-            if _canon(ewin) == canon:
-                out[(rel, i)] = (crel, doc[k - WINDOW + 1][0])
+            if _canon(ewin) != canon:
+                continue
+            if prov_cleans is not None and rel in prov_cleans:
+                tl = tok_engine[rel][0]
+                pair_lines = tuple((tl[i + m][0], doc[k - WINDOW + 1 + m][0]) for m in range(WINDOW))
+                vep = verified_exact_pairs.get(rel) if verified_exact_pairs else None
+                if vep and any(pl in vep for pl in pair_lines):
+                    continue
+                vr = prov.renamed.get((rel, crel))
+                if rd is None:
+                    rd = _renamed_window_digest(canon)
+                if vr and rd in vr:
+                    if prov_counts is not None:
+                        prov_counts[1] += 1
+                    verified_renamed_pairs.setdefault(rel, set()).update(pair_lines)
+                else:
+                    pending_renamed.append((rel, i, cline, pair_lines))
+            else:
+                out[(rel, i)] = (crel, cline)
+    if pending_renamed:
+        for rel, i, cline, pair_lines in pending_renamed:
+            if (rel, i) in out:
+                continue
+            vrp = verified_renamed_pairs.get(rel)
+            if vrp and any(pl in vrp for pl in pair_lines):
+                continue
+            out[(rel, i)] = (crel, cline)
 
 
 def _runs(items):
@@ -2412,6 +2615,8 @@ def base_changes(root, ref):
 def in_engine_licence_paths(rel):
     """True for a path the owner put under the engine's own licence: the engine paths (docs/qwen4moe and the
     tools' scripts included), a wider set than the plan's clean set, which the guard's other rules scan."""
+    if rel == "tools/nemochonk/chat_template.jinja":
+        return False
     return any(_match(p, rel) for p in ENGINE_LICENSE_PATTERNS)
 
 
@@ -2440,6 +2645,13 @@ def check_licences(repo, texts, rep, enforce=False):
             rep.add(LICENSE_RULE, rel, 0, f"the licence here differs from {ENGINE_LICENSE} (one text, copied)")
         else:
             lic["copies"].append(rel)
+    if any(path.startswith("src/nemochonk/") for path in repo.files):
+        mistral = want.replace(b"Qwen4 engine by", b"Mistral 5 Nano engine by")
+        for rel in ("src/nemochonk/LICENSE", "tests/nemochonk/LICENSE", "tools/nemochonk/LICENSE"):
+            if rel not in repo.file_set or repo.data(rel) != mistral:
+                rep.add(LICENSE_RULE, rel, 0, "expected the same licence terms with the Mistral 5 Nano notice")
+            else:
+                lic["copies"].append(rel)
     if ROOT_LICENSE not in repo.file_set:
         rep.add(LICENSE_RULE, ROOT_LICENSE, 0, "the root LICENSE is missing (the rest of Maya is MIT)")
     else:
@@ -2455,7 +2667,7 @@ def check_licences(repo, texts, rep, enforce=False):
         if text is None:
             text = repo.text(rel)
         if text is not None and _ENGINE_SPDX_LINE.search(text):
-            rep.add(LICENSE_RULE, rel, 0, "carries the Qwen4 engine's SPDX header outside the engine paths")
+            rep.add(LICENSE_RULE, rel, 0, "carries the attribution licence SPDX header outside the engine paths")
     # the engine-path files that should carry the header, and do not (a report until --licence-enforce)
     for rel in repo.files:
         if not in_engine_licence_paths(rel) or _base(rel) == "LICENSE":
@@ -2522,7 +2734,8 @@ def run_guard(root, assume_wired=False, base=None, use_git=True, licence_enforce
     check_inherited(repo, rep, links, assume_wired)
     check_includes(repo, scan, texts, styles, rep)
     check_imports(repo, scan, texts, rep)
-    check_copies(repo, scan, texts, styles, rep)
+    prov = load_sibling_provenance(repo, rep)
+    check_copies(repo, scan, texts, styles, rep, prov=prov)
     check_vendored(repo, scan, rep)
     check_licences(repo, texts, rep, enforce=licence_enforce)
     rep.violations.sort(key=lambda f: (f.rule, f.path, f.line, f.message))
@@ -2546,6 +2759,8 @@ def allowlists():
         "toolkit_includes": list(TOOLKIT_INCLUDES),
         "python": ["the standard library (sys.stdlib_module_names)"] +
                   [f"{k} ({v})" for k, v in PYTHON_THIRD_PARTY.items()] + ["the clean set's own modules"],
+        "sibling_provenance_file": [SIBLING_PROVENANCE_FILE],
+        "sibling_manifest_scope": list(SIBLING_ENGINE_PATTERNS),
         "vendored_copies": [f"{k} = {v[0]} ({v[1]})" for k, v in VENDORED_COPIES.items()],
     }
 
@@ -2617,6 +2832,108 @@ def report_text(rep, verbose=False):
     return mask("\n".join(out))
 
 
+def _build_window_digests(text, style, shapers=None):
+    lines = normalised_lines(text, style)
+    norms = [nrm for _, nrm, _ in lines]
+    exact = {_exact_window_digest(tuple(norms[i:i + WINDOW])) for i in range(len(norms) - WINDOW + 1)}
+    renamed = set()
+    if style in _TOKEN_STYLES:
+        shaper = shapers[style] if shapers is not None else _Shapes(style)
+        tl = _token_lines(lines, style)
+        shp = [shaper.of(s) for _, _, s in tl]
+        need = (WINDOW + 1) // 2
+        for i in range(len(shp) - WINDOW + 1):
+            key = tuple(x[0] for x in shp[i:i + WINDOW])
+            if len(set(key)) >= need:
+                renamed.add(_renamed_window_digest(_canon(shp[i:i + WINDOW])))
+    return exact, renamed
+
+
+def verify_sibling_provenance(root):
+    """Verify every digest in SIBLING_PROVENANCE_FILE against anchor_commit in git history."""
+    t0 = time.monotonic()
+    repo = Repo(root, use_git=True)
+    rep = Report(repo.root)
+    if SIBLING_PROVENANCE_FILE not in repo.file_set:
+        print(mask(f"error: {SIBLING_PROVENANCE_FILE} not found in {repo.root}"), file=sys.stderr)
+        return 2
+    prov = load_sibling_provenance(repo, rep)
+    if not rep.ok:
+        for f in rep.violations:
+            print(mask(f"FAIL {f.location()}: {f.rule}: {f.message}"), file=sys.stderr)
+        return 1
+    anchor = prov.anchor_commit
+    if _git(repo.root, "cat-file", "-e", f"{anchor}^{{commit}}") is None:
+        print(mask(f"error: anchor commit {anchor} is not in git history (shallow clone?)"), file=sys.stderr)
+        return 2
+    ls_r = _git(repo.root, "ls-tree", "-r", "--name-only", anchor)
+    if ls_r is None:
+        print(mask(f"error: git ls-tree failed for {anchor}"), file=sys.stderr)
+        return 2
+    anchor_files = [ln for ln in ls_r.stdout.splitlines() if ln]
+    anchor_set = set(anchor_files)
+    pre_sib = [f for f in anchor_files if is_sibling_engine_path(f)]
+    if pre_sib:
+        print(mask(f"FAIL: anchor {anchor[:12]} already contains sibling file(s): {pre_sib[:5]}"), file=sys.stderr)
+        return 1
+    shapers = {st: _Shapes(st) for st in _TOKEN_STYLES}
+    anchor_cache = {}
+    failures = []
+    all_exact_wanted = set()
+    all_renamed_wanted = set()
+    for (clean, sibling) in sorted(prov.exact):
+        if clean not in anchor_set:
+            failures.append(f"{clean} <-> {sibling}: clean file missing at anchor {anchor[:12]}")
+            continue
+        if clean not in anchor_cache:
+            st = code_style(clean)
+            if not st:
+                failures.append(f"{clean}: not a code file")
+                continue
+            show_r = _git(repo.root, "show", f"{anchor}:{clean}", text=False)
+            if show_r is None:
+                failures.append(f"{clean}: git show failed at anchor {anchor[:12]}")
+                continue
+            anchor_cache[clean] = _build_window_digests(show_r.stdout.decode("utf-8", "replace"), st, shapers)
+        a_exact, a_renamed = anchor_cache[clean]
+        miss_e = prov.exact[(clean, sibling)] - a_exact
+        miss_r = prov.renamed[(clean, sibling)] - a_renamed
+        if miss_e:
+            failures.append(f"{clean} <-> {sibling}: {len(miss_e)} exact digest(s) absent from {anchor[:12]}:{clean}")
+        if miss_r:
+            failures.append(f"{clean} <-> {sibling}: {len(miss_r)} renamed digest(s) absent from {anchor[:12]}:{clean}")
+        all_exact_wanted.update(prov.exact[(clean, sibling)])
+        all_renamed_wanted.update(prov.renamed[(clean, sibling)])
+    # Also prove ZERO digests in the manifest matched any non-clean legacy file at anchor_commit
+    legacy_files = [f for f in anchor_files if not is_clean_path(f) and f.split("/", 1)[0] not in CORPUS_EXCLUDED]
+    legacy_hits = []
+    for lrel in legacy_files:
+        lst = code_style(lrel)
+        if not lst:
+            continue
+        show_r = _git(repo.root, "show", f"{anchor}:{lrel}", text=False)
+        if show_r is None:
+            continue
+        l_exact, l_renamed = _build_window_digests(show_r.stdout.decode("utf-8", "replace"), lst, shapers)
+        hit_e = l_exact & all_exact_wanted
+        hit_r = l_renamed & all_renamed_wanted
+        if hit_e or hit_r:
+            legacy_hits.append(f"{lrel} (exact={len(hit_e)}, renamed={len(hit_r)})")
+    if legacy_hits:
+        failures.append(f"manifest digests overlap legacy files at {anchor[:12]}: {', '.join(legacy_hits[:5])}")
+    if failures:
+        for msg in failures:
+            print(mask(f"FAIL: {msg}"), file=sys.stderr)
+        return 1
+    dt = time.monotonic() - t0
+    print(mask(
+        f"provenance OK: anchor {anchor[:12]} (0 sibling files, {len(legacy_files)} legacy files checked, "
+        f"0 legacy overlaps); {len(prov.exact)} pairs, {sum(len(v) for v in prov.exact.values())} exact + "
+        f"{sum(len(v) for v in prov.renamed.values())} renamed digests verified in {dt:.2f} s"
+    ))
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="check_qwen4moe_clean.py",
                                  description="Clean-room guard for the qwen4moe engine (docs/QWEN4MOE_PLAN.md, "
@@ -2634,6 +2951,9 @@ def main(argv=None):
     ap.add_argument("--licence-enforce", action="store_true",
                     help="make the licence check (L1) fail on an engine-path file without the engine's SPDX header "
                          "(by default that list is a report only)")
+    ap.add_argument("--verify-provenance", action="store_true",
+                    help="verify every window digest in tools/qwen4/sibling_shared_provenance.json against its "
+                         "pre-sibling git anchor commit (requires git history containing anchor_commit)")
     ap.add_argument("--self-test", action="store_true",
                     help="build temporary trees with violations of every rule and a clean one, and check the verdicts")
     args = ap.parse_args(argv)
@@ -2643,6 +2963,8 @@ def main(argv=None):
     if not os.path.isdir(root):
         print(mask(f"error: --root {root} is not a directory"), file=sys.stderr)
         return 2
+    if args.verify_provenance:
+        return verify_sibling_provenance(root)
     try:
         rep = run_guard(root, assume_wired=args.assume_wired, base=args.base, use_git=not args.no_git,
                         licence_enforce=args.licence_enforce)
@@ -3368,6 +3690,205 @@ def self_test():
               str(sorted(found)))
         check("licence: a tree without src/qwen4moe/LICENSE skips L1 (with a note)",
               run_guard(clean).info.get("licence", {}).get("skipped") is True)
+
+        # 3c. sibling engine derived from qwen4moe (maya-nemochonk): stays in R4 corpus; ONLY exact/renamed 8-line
+        #     digests pinned per exact (clean, sibling) pair in SIBLING_PROVENANCE_FILE are recognized as shared.
+        #     Novel sibling code, wrong-file copies, renamed copies of exact-only code, transitive legacy copies,
+        #     compat headers, manifest tampering, and R1/R2/R3/L1 remain strictly enforced.
+        sib_shared_cpp = (
+            "// Project Maya - qwen4moe (self-test fixture: shared engine helper)\n"
+            "static int q4_ring_step(int pos, int cap, int stride, int bias) {\n"
+            "    int next = pos + stride;\n"
+            "    if (next >= cap) {\n"
+            "        next -= cap;\n"
+            "    }\n"
+            "    int folded = next ^ bias;\n"
+            "    if (folded < 0) {\n"
+            "        folded = -folded;\n"
+            "    }\n"
+            "    return folded % (cap > 0 ? cap : 1);\n"
+            "}\n"
+        )
+        sib_novel_cpp = (
+            "static float nc_novel_kernel(const float * src, float gain, int count, int phase) {\n"
+            "    float total = 0.25f;\n"
+            "    for (int k = 0; k < count; ++k) {\n"
+            "        float term = src[k] * gain + (float) ((k + phase) & 7);\n"
+            "        if (term > 4.0f) {\n"
+            "            term = term * 0.5f + 2.0f;\n"
+            "        }\n"
+            "        total += term * 0.125f;\n"
+            "    }\n"
+            "    return total - (float) phase * 0.01f;\n"
+            "}\n"
+        )
+        sib_future_cpp = (
+            "static int nc_future_route(int head, int layer, int mask, int limit) {\n"
+            "    int key = (head * 29 + layer * 13) ^ mask;\n"
+            "    if (key < 0) {\n"
+            "        key = -key;\n"
+            "    }\n"
+            "    int bucket = key % (limit > 1 ? limit : 2);\n"
+            "    if ((bucket & 1) != 0) {\n"
+            "        bucket = (bucket + 3) % (limit > 1 ? limit : 2);\n"
+            "    }\n"
+            "    return bucket + head;\n"
+            "}\n"
+        )
+        sib_shared_py = (
+            "def pack_frame_hdr(width, height, start, tag):\n"
+            "    rows = (height + 13) // 14\n"
+            "    cols = (width + 13) // 14\n"
+            "    span = rows * cols\n"
+            "    if span <= 0:\n"
+            "        raise ValueError('empty frame')\n"
+            "    hdr = [tag, start, width, height, span]\n"
+            "    chk = (width * 31 + height * 17 + start) & 0xFFFF\n"
+            "    hdr.append(chk)\n"
+            "    return tuple(hdr)\n"
+        )
+        sib_compat_h = (
+            "#pragma once\n"
+            "static inline int nc_compat_warp(int lane, int mask, int width) {\n"
+            "    int active = lane & (width - 1);\n"
+            "    int partner = active ^ mask;\n"
+            "    int shifted = (partner + 3) * 7;\n"
+            "    if (shifted > 64) {\n"
+            "        shifted -= 64;\n"
+            "    }\n"
+            "    int out = shifted ^ (lane >> 2);\n"
+            "    return out + width;\n"
+            "}\n"
+        )
+        sib_ring_exact, sib_ring_renamed = _build_window_digests(sib_shared_cpp, "c")
+        sib_py_exact, _ = _build_window_digests("# Project Maya - qwen4moe\n" + sib_shared_py, "py")
+        sib_manifest = json.dumps({
+            "format": 1,
+            "anchor_commit": "223fb900e78bd4bca0eb41e987428686c353c1ce",
+            "window": WINDOW,
+            "pairs": [
+                {
+                    "clean": "src/qwen4moe/q4_ring.cpp",
+                    "sibling": "src/nemochonk/nc_ring.cpp",
+                    "exact": sorted(sib_ring_exact),
+                    "renamed": sorted(sib_ring_renamed),
+                },
+                {
+                    "clean": "src/qwen4moe/q4_ring.cpp",
+                    "sibling": "tests/nemochonk/test_ring.cpp",
+                    "exact": sorted(sib_ring_exact),
+                    "renamed": [],
+                },
+                {
+                    "clean": "serve/qwen4_vision.py",
+                    "sibling": "serve/nemochonk_vision.py",
+                    "exact": sorted(sib_py_exact),
+                    "renamed": [],
+                },
+            ],
+        }, indent=2) + "\n"
+        sib_lic_q4 = ("Project Maya Attribution License 1.0\n\n"
+                      "Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya\n")
+        sib_lic_nc = sib_lic_q4.replace("Qwen4 engine by", "Mistral 5 Nano engine by")
+        sib_ok = dict(clean_files)
+        for rel in ENGINE_LICENSE_COPIES:
+            sib_ok[rel] = sib_lic_q4
+        sib_ok["LICENSE"] = "MIT License\n\nPermission is hereby granted, free of charge.\n"
+        sib_ok[SIBLING_PROVENANCE_FILE] = sib_manifest
+        sib_ok["src/qwen4moe/q4_ring.cpp"] = sib_shared_cpp
+        sib_ok["serve/qwen4_vision.py"] = "# Project Maya - qwen4moe\n" + sib_shared_py
+        sib_ok["tools/qwen4/make_tiny_gguf.py"] = "# Project Maya - qwen4moe\nSEED = 1\n"
+        sib_ok["tools/qwen4/vision/make_tiny_hf.py"] = (
+            "# Project Maya - qwen4moe\nfrom tools.qwen4 import make_tiny_gguf as T\n"
+        )
+        sib_ok["src/nemochonk/LICENSE"] = sib_lic_nc
+        sib_ok["tests/nemochonk/LICENSE"] = sib_lic_nc
+        sib_ok["tools/nemochonk/LICENSE"] = sib_lic_nc
+        sib_ok["src/nemochonk/nc_ring.h"] = "#pragma once\nint nc_ring_step(int a, int b, int c, int d);\n"
+        sib_ok["src/nemochonk/nc_ring.cpp"] = sib_shared_cpp.replace("q4_ring_step", "nc_ring_step") + "\n" + sib_novel_cpp
+        sib_ok["src/nemochonk/nc_future.cpp"] = sib_future_cpp
+        sib_ok["tests/nemochonk/test_ring.cpp"] = sib_shared_cpp
+        sib_ok["serve/nemochonk_vision.py"] = "# Project Maya - nemochonk\n" + sib_shared_py
+        sib_ok["tools/nemochonk/make_tiny_gguf.py"] = "# Project Maya - nemochonk\nSEED = 2\n"
+        sib_ok["include/maya/sycl_compat/nemochonk/maya_nc_sycl.h"] = sib_compat_h
+        sib_ok["CMakeLists.txt"] = sib_ok["CMakeLists.txt"].replace(
+            "include(cmake/qwen4moe.cmake)",
+            "add_library(nc_core STATIC src/nemochonk/nc_ring.cpp)\ninclude(cmake/qwen4moe.cmake)",
+        )
+        sib_ok_dir = os.path.join(tmp, "sibling-ok")
+        _write_tree(sib_ok_dir, sib_ok)
+        rep = run_guard(sib_ok_dir)
+        check("sibling provenance: pinned shared windows pass R4 and package import passes R3",
+              rep.ok and rep.stats.get("R4_verified_shared_exact_windows", 0) >= 2 and
+              rep.stats.get("R4_verified_shared_renamed_windows", 0) >= 1,
+              "; ".join(f"{f.location()} {f.rule} {f.message}" for f in rep.violations)[:2000])
+
+        sib_bad = dict(sib_ok)
+        sib_bad["src/qwen4moe/bad_nc_inc.cpp"] = '#include "../nemochonk/nc_ring.h"\n'
+        sib_bad["cmake/qwen4moe.cmake"] += (
+            "target_link_libraries(q4_core PRIVATE nc_core)\n"
+            'target_sources(q4_core PRIVATE "${_q4_root}/src/nemochonk/nc_ring.cpp")\n'
+        )
+        sib_bad["tools/qwen4/vision/bad_bare.py"] = "import make_tiny_gguf\n"
+        sib_bad["tools/qwen4/bad_nc_imp.py"] = ("from serve import nemochonk_vision\n"
+                                                "from tools.nemochonk import make_tiny_gguf\n")
+        # Novel non-shared Mistral copy inside the ALREADY-pinned file pair (adjacent to verified shared block!)
+        sib_bad["src/qwen4moe/q4_ring.cpp"] = sib_shared_cpp + "\n" + sib_novel_cpp
+        # Novel non-shared Mistral copy from a new/future Mistral file
+        sib_bad["src/qwen4moe/copied_nc_future.cpp"] = "// Project Maya - qwen4moe\n" + sib_future_cpp
+        # Wrong-file copy of verified shared code
+        sib_bad["src/qwen4moe/q4_wrong_dest.cpp"] = sib_shared_cpp
+        # Transitive legacy copy via src/nemochonk/
+        sib_bad["src/nemochonk/nc_legacy_dup.cpp"] = _FX_LEGACY_CPP
+        sib_bad["src/qwen4moe/copied_via_nc.cpp"] = _FX_COPIED_CPP
+        # Compat header copy
+        sib_bad["src/qwen4moe/copied_nc_compat.cpp"] = "// Project Maya - qwen4moe\n" + sib_compat_h
+        # Altered nemochonk LICENSE
+        sib_bad["tests/nemochonk/LICENSE"] = "wrong licence\n"
+        sib_bad_dir = os.path.join(tmp, "sibling-bad")
+        _write_tree(sib_bad_dir, sib_bad)
+        rep = run_guard(sib_bad_dir)
+        found = {(f.rule, f.path) for f in rep.violations}
+        check("sibling provenance: R1 still forbids #include of src/nemochonk/",
+              ("R1", "src/qwen4moe/bad_nc_inc.cpp") in found, str(sorted(found)))
+        check("sibling provenance: R2 still forbids linking nc_core or compiling src/nemochonk/",
+              sum(1 for f in rep.violations if f.rule == "R2" and f.path == "cmake/qwen4moe.cmake") >= 2,
+              str(sorted(found)))
+        check("sibling provenance: R3 still forbids bare import colliding with tools/nemochonk/make_tiny_gguf.py",
+              ("R3", "tools/qwen4/vision/bad_bare.py") in found, str(sorted(found)))
+        check("sibling provenance: R3 still forbids importing nemochonk modules",
+              sum(1 for f in rep.violations if f.rule == "R3" and f.path == "tools/qwen4/bad_nc_imp.py") == 2,
+              str(sorted(found)))
+        check("sibling provenance: R4 catches novel non-shared Mistral code copied into pinned pair",
+              ("R4", "src/qwen4moe/q4_ring.cpp") in found, str(sorted(found)))
+        check("sibling provenance: R4 catches novel non-shared code from new/future src/nemochonk/ file",
+              ("R4", "src/qwen4moe/copied_nc_future.cpp") in found, str(sorted(found)))
+        check("sibling provenance: R4 catches verified shared code copied to a different clean file",
+              ("R4", "src/qwen4moe/q4_wrong_dest.cpp") in found, str(sorted(found)))
+        check("sibling provenance: R4 still catches legacy code copied through src/nemochonk/ (no transitive loophole)",
+              ("R4", "src/qwen4moe/copied_via_nc.cpp") in found, str(sorted(found)))
+        check("sibling provenance: R4 still checks include/maya/sycl_compat/nemochonk/ as legacy compat code",
+              ("R4", "src/qwen4moe/copied_nc_compat.cpp") in found, str(sorted(found)))
+        check("sibling provenance: L1 still fails on altered tests/nemochonk/LICENSE",
+              (LICENSE_RULE, "tests/nemochonk/LICENSE") in found, str(sorted(found)))
+
+        # Manifest tampering must fail R4 (wildcard or non-sibling path)
+        sib_tamper = dict(sib_ok)
+        sib_tamper[SIBLING_PROVENANCE_FILE] = json.dumps({
+            "format": 1,
+            "anchor_commit": "223fb900e78bd4bca0eb41e987428686c353c1ce",
+            "window": WINDOW,
+            "pairs": [
+                {"clean": "src/qwen4moe/q4_ring.cpp", "sibling": "src/nemochonk/*", "exact": sorted(sib_ring_exact), "renamed": []},
+                {"clean": "src/qwen4moe/q4_ring.cpp", "sibling": "src/core/legacy.cpp", "exact": sorted(sib_ring_exact), "renamed": []},
+            ],
+        }) + "\n"
+        sib_tamper_dir = os.path.join(tmp, "sibling-tamper")
+        _write_tree(sib_tamper_dir, sib_tamper)
+        rep = run_guard(sib_tamper_dir)
+        check("sibling provenance: tampered manifest (wildcard or non-sibling path) fails R4",
+              sum(1 for f in rep.violations if f.rule == "R4" and f.path == SIBLING_PROVENANCE_FILE) >= 2,
+              "; ".join(f"{f.location()} {f.rule} {f.message}" for f in rep.violations)[:1000])
 
         # 4. a tree without any engine file: nothing to scan, and it passes
         empty = os.path.join(tmp, "empty")

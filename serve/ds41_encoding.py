@@ -1,7 +1,10 @@
 # Copyright (c) 2023 DeepSeek. Licensed under the MIT License; see LICENSE.deepseek-v41.
-# Vendored without functional changes from deepseek-ai/DeepSeek-V4.1-Flash-1017,
-# encoding/encoding.py at revision 1bae0e1088993b9b82de08f59de5be5a34e42170.
-# https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/1bae0e1088993b9b82de08f59de5be5a34e42170/encoding/encoding.py
+# Vendored from deepseek-ai/DeepSeek-V4.1-Flash-1214,
+# encoding/encoding.py at revision 8108c1f477ea07125394e8be834696f6f9b13cfe (prompt text is byte-identical to 1017
+# revision 1bae0e1088993b9b82de08f59de5be5a34e42170; adds _Prompt control-token spans
+# and tokenize_prompt). Local change: literal IMAGE_PLACEHOLDER in text fields is kept
+# as ordinary text outside _Prompt.special_spans instead of raising ValueError (#1770).
+# https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/8108c1f477ea07125394e8be834696f6f9b13cfe/encoding/encoding.py
 
 """
 DeepSeek-V4.1 Text and Vision Encoding
@@ -22,10 +25,12 @@ V4.1 changes relative to V4:
    of appending the assistant generation header.
 """
 
-from typing import Any, Dict, List, Union, Optional, Tuple
 import copy
 import json
 import re
+from functools import lru_cache
+from string import Formatter
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 # ============================================================
 # Special Tokens
@@ -54,6 +59,140 @@ DS_TASK_SP_TOKENS = {
     "read_url": "<｜read_url｜>",
 }
 VALID_TASKS = set(DS_TASK_SP_TOKENS.keys())
+
+
+class _Prompt(str):
+    """Keep template control-token boundaries without changing the prompt text."""
+
+    special_spans: Tuple[Tuple[int, int], ...]
+
+    def __new__(
+        cls,
+        text: str,
+        special_spans: Tuple[Tuple[int, int], ...] = (),
+    ) -> "_Prompt":
+        result = super().__new__(cls, text)
+        result.special_spans = special_spans
+        return result
+
+    def __add__(self, other: str) -> "_Prompt":
+        if not isinstance(other, str):
+            return NotImplemented
+        return _join_prompts([self, other])
+
+    def __radd__(self, other: str) -> "_Prompt":
+        if not isinstance(other, str):
+            return NotImplemented
+        return _join_prompts([other, self])
+
+
+def _join_prompts(parts: Iterable[str], separator: str = "") -> _Prompt:
+    texts: List[str] = []
+    spans: List[Tuple[int, int]] = []
+    offset = 0
+    for part in parts:
+        if texts:
+            offset += len(separator)
+        if isinstance(part, _Prompt):
+            spans.extend((start + offset, end + offset) for start, end in part.special_spans)
+        texts.append(part)
+        offset += len(part)
+    return _Prompt(separator.join(texts), tuple(spans))
+
+
+def _special(text: str) -> _Prompt:
+    return _Prompt(text, ((0, len(text)),) if text else ())
+
+
+def _format_prompt(template: str, **values: object) -> _Prompt:
+    parts: List[str] = []
+    for literal, field, format_spec, conversion in Formatter().parse(template):
+        parts.append(literal)
+        if field is not None:
+            assert not format_spec and conversion is None
+            value = values[field]
+            parts.append(value if isinstance(value, _Prompt) else format(value, ""))
+    return _join_prompts(parts)
+
+
+_GROUNDING_TOKENS = (
+    "<｜/polygon｜>",
+    "<｜polygon｜>",
+    "<｜/point｜>",
+    "<｜point｜>",
+    "<｜/box｜>",
+    "<｜box｜>",
+    "<｜/ref｜>",
+    "<｜ref｜>",
+)
+_GROUNDING_PATTERN = re.compile("|".join(re.escape(token) for token in _GROUNDING_TOKENS))
+
+
+def _assistant_content(text: str) -> _Prompt:
+    # These eight grounding markers can be generated and passed back by the assistant.
+    spans = list(text.special_spans) if isinstance(text, _Prompt) else []
+    spans.extend(match.span() for match in _GROUNDING_PATTERN.finditer(text))
+    return _Prompt(text, tuple(sorted(spans)))
+
+
+def _strip_input_spans(value: Any) -> Any:
+    """Discard caller-supplied control annotations in already-copied message data."""
+    if isinstance(value, _Prompt):
+        return str(value)
+    if isinstance(value, dict):
+        for key, item in value.items():
+            value[key] = _strip_input_spans(item)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            value[index] = _strip_input_spans(item)
+    return value
+
+
+@lru_cache(maxsize=2)
+def _literal_tokenizer(backend: Any, _model_vocab_size: int, _added_token_count: int) -> Tuple[Any, Dict[str, int]]:
+    # Both counts are part of the cache key, so vocabulary additions invalidate the snapshot.
+    # Keep only two backend copies; do not attach caches to caller-owned tokenizer objects.
+    data = json.loads(backend.to_str())
+    special_ids = {token["content"]: token["id"] for token in data["added_tokens"]}
+    data["added_tokens"] = []
+    # HF batch encoding can leave these enabled. Never pad/truncate individual slices.
+    data["padding"] = None
+    data["truncation"] = None
+    return type(backend).from_str(json.dumps(data, ensure_ascii=False)), special_ids
+
+
+def tokenize_prompt(prompt: str, tokenizer: Any) -> List[int]:
+    """Tokenize an intact encode_messages/encode_case result with a fast tokenizer.
+
+    Template markers retain their IDs; same-named text in user input and tool results
+    is encoded as ordinary text. Converting or serializing the prompt to a plain str
+    loses these boundaries and is rejected. The tokenizer is not modified.
+    """
+    if not isinstance(prompt, _Prompt):
+        raise TypeError("Use the intact prompt returned by encode_messages() or encode_case()")
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is None:
+        raise TypeError("tokenize_prompt requires a Hugging Face fast tokenizer")
+    # Including added tokens in get_vocab_size merges the entire vocabulary on every call.
+    # Model size and the small added-token table provide the same invalidation without that scan.
+    plain, special_ids = _literal_tokenizer(
+        backend,
+        backend.get_vocab_size(with_added_tokens=False),
+        len(backend.get_added_tokens_decoder()),
+    )
+    token_ids: List[int] = []
+    cursor = 0
+    for start, end in prompt.special_spans:
+        if start > cursor:
+            token_ids.extend(plain.encode(prompt[cursor:start], add_special_tokens=False).ids)
+        token = prompt[start:end]
+        if token not in special_ids:
+            raise ValueError(f"Tokenizer does not define control token {token!r}")
+        token_ids.append(special_ids[token])
+        cursor = end
+    if cursor < len(prompt):
+        token_ids.extend(plain.encode(prompt[cursor:], add_special_tokens=False).ids)
+    return token_ids
 
 # ============================================================
 # Templates
@@ -86,7 +225,7 @@ def to_json(value: Any) -> str:
         return json.dumps(value, ensure_ascii=True)
 
 
-def tools_from_openai_format(tools):
+def tools_from_openai_format(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Extract function definitions with namespace-qualified names."""
     functions = []
     for tool in tools:
@@ -104,17 +243,20 @@ def tools_from_openai_format(tools):
 
 
 def _split_tool_name(name: str, namespace: Optional[str] = None) -> Tuple[Optional[str], str]:
-    """Split a qualified name and validate any explicit namespace."""
+    """Split a qualified name and validate any explicit namespace.
+
+    The checks raise ValueError (the server maps it to a 400), never assert: this sits on the request
+    path, and a client's tool name (some MCP-style namespaces use '::') must not kill the handler
+    thread with an AssertionError and an empty reply."""
     prefix, separator, bare_name = name.partition("::")
     if separator:
-        assert namespace in (None, prefix), (
-            f"Conflicting tool namespaces: {namespace} != {prefix}"
-        )
+        if namespace not in (None, prefix):
+            raise ValueError(f"Conflicting tool namespaces: {namespace} != {prefix}")
         namespace, name = prefix, bare_name
-    assert "::" not in name, f"Tool name must not contain '::': {name}"
-    assert namespace is None or "::" not in namespace, (
-        f"Tool namespace must not contain '::': {namespace}"
-    )
+    if "::" in name:
+        raise ValueError(f"Tool name must not contain '::': {name}")
+    if namespace is not None and "::" in namespace:
+        raise ValueError(f"Tool namespace must not contain '::': {namespace}")
     return namespace, name
 
 
@@ -126,7 +268,7 @@ def _tool_name_for_encoding(tool: Dict[str, Any]) -> str:
     return name if namespace is None else f"{namespace}::{name}"
 
 
-def tool_calls_from_openai_format(tool_calls):
+def tool_calls_from_openai_format(tool_calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Convert OpenAI-format tool calls to internal format."""
     calls = []
     for tool_call in tool_calls:
@@ -141,7 +283,7 @@ def tool_calls_from_openai_format(tool_calls):
     return calls
 
 
-def tool_calls_to_openai_format(tool_calls):
+def tool_calls_to_openai_format(tool_calls: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Convert internal tool calls to OpenAI format."""
     calls = []
     for tool_call in tool_calls:
@@ -196,7 +338,7 @@ def merge_tool_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     merged: List[Dict[str, Any]] = []
 
     for msg in messages:
-        msg = copy.deepcopy(msg)
+        msg = _strip_input_spans(copy.deepcopy(msg))
         role = msg.get("role")
 
         if role == "tool":
@@ -336,7 +478,7 @@ def _process_image_blocks(
             new_blocks.append(block)
             continue
         if _is_image_block(block):
-            new_blocks.append({"type": "text", "text": image_placeholder})
+            new_blocks.append({"type": "text", "text": _special(image_placeholder)})
             images.append(_extract_image(block))
         elif block.get("type") == "tool_result" and isinstance(block.get("content"), list):
             block = copy.copy(block)
@@ -344,32 +486,11 @@ def _process_image_blocks(
                 block["content"], image_placeholder)
             new_blocks.append(block)
             images.extend(nested_images)
-        elif block.get("type") == "text":
-            text = block.get("text") or ""
-            if IMAGE_PLACEHOLDER in text:
-                raise ValueError(
-                    f"Text block contains image placeholder '{IMAGE_PLACEHOLDER}': "
-                    f"'{text[:100]}'. Images should be separate content blocks."
-                )
-            new_blocks.append(block)
         else:
+            # Literal IMAGE_PLACEHOLDER in text blocks stays plain str outside _Prompt.special_spans
+            # and is tokenized as ordinary characters; only real image blocks above use _special().
             new_blocks.append(block)
     return new_blocks, images
-
-
-def _validate_no_image_sp_tokens(msg: Dict[str, Any]) -> None:
-    """Reject user-supplied image placeholder tokens in textual fields."""
-    content = msg.get("content")
-    if isinstance(content, str) and IMAGE_PLACEHOLDER in content:
-        raise ValueError(
-            f"Message content contains image special token '{IMAGE_PLACEHOLDER}'. "
-            "Images should be provided as image content blocks."
-        )
-    reasoning_content = msg.get("reasoning_content")
-    if isinstance(reasoning_content, str) and IMAGE_PLACEHOLDER in reasoning_content:
-        raise ValueError(
-            f"reasoning_content contains image special token '{IMAGE_PLACEHOLDER}'"
-        )
 
 
 def process_image_messages(
@@ -379,8 +500,7 @@ def process_image_messages(
     processed: List[Dict[str, Any]] = []
     images: List[Dict[str, Any]] = []
     for msg in messages:
-        msg = copy.deepcopy(msg)
-        _validate_no_image_sp_tokens(msg)
+        msg = _strip_input_spans(copy.deepcopy(msg))
 
         if isinstance(msg.get("content"), list) and "content_blocks" not in msg:
             msg["content_blocks"] = msg.pop("content")
@@ -395,7 +515,7 @@ def process_image_messages(
                     for block in msg["content_blocks"]
                     if isinstance(block, dict) and block.get("type") == "text"
                 ]
-                msg["content"] = "\n\n".join(texts)
+                msg["content"] = _join_prompts(texts, "\n\n")
 
         processed.append(msg)
     return processed, images
@@ -515,14 +635,14 @@ def render_tools(tools: List[Dict[str, Union[str, Dict[str, Any]]]]) -> str:
     """Render tool schemas into the V4.1 system prompt format."""
     tools_json = [to_json(t) for t in tools]
 
-    return TOOLS_TEMPLATE.format(
+    return _format_prompt(TOOLS_TEMPLATE,
         tool_schemas="\n".join(tools_json),
-        dsml_token=dsml_token,
+        dsml_token=_special(dsml_token),
         tc_block_name=tool_calls_block_name,
         tool_call_tag_name=tool_call_tag_name,
         tool_parameter_tag_name=tool_parameter_tag_name,
-        thinking_start_token=thinking_start_token,
-        thinking_end_token=thinking_end_token,
+        thinking_start_token=_special(thinking_start_token),
+        thinking_end_token=_special(thinking_end_token),
     )
 
 
@@ -549,15 +669,15 @@ def encode_arguments_to_dsml(tool_call: Dict[str, Any]) -> str:
             arguments = {"arguments": tool_call["arguments"]}
 
     for k, v in arguments.items():
-        P_dsml_strs.append(p_dsml_template.format(
-            dsml_token=dsml_token,
+        P_dsml_strs.append(_format_prompt(p_dsml_template,
+            dsml_token=_special(dsml_token),
             tool_parameter_tag_name=tool_parameter_tag_name,
-            key=k,
+            key=_assistant_content(str(k)),
             is_str="true" if isinstance(v, str) else "false",
-            value=v if isinstance(v, str) else to_json(v),
+            value=_assistant_content(v if isinstance(v, str) else to_json(v)),
         ))
 
-    return "\n".join(P_dsml_strs)
+    return _join_prompts(P_dsml_strs, "\n")
 
 
 # ============================================================
@@ -620,21 +740,21 @@ def render_message(
     reasoning_effort_prompt = render_reasoning_effort(index, thinking_mode, reasoning_effort)
     # System token leads the conversation when there is a reasoning effort prompt
     # or the first message is a system message.
-    prompt = SYSTEM_SP_TOKEN if index == 0 and (reasoning_effort_prompt or role == "system") else ""
+    prompt = _special(SYSTEM_SP_TOKEN if index == 0 and (reasoning_effort_prompt or role == "system") else "")
     prompt += reasoning_effort_prompt
 
     if role == "system":
         if index > 0:
             # Mid-conversation system message
-            prompt += SYSTEM_SP_TOKEN
-        prompt += system_msg_template.format(content=content or "")
+            prompt += _special(SYSTEM_SP_TOKEN)
+        prompt += _format_prompt(system_msg_template, content=content or "")
         if tools:
             prompt += "\n\n" + render_tools(tools)
         if response_format:
             prompt += "\n\n" + response_format_template.format(schema=to_json(response_format))
 
     elif role == "user":
-        prompt += USER_SP_TOKEN
+        prompt += _special(USER_SP_TOKEN)
 
         # Handle content blocks (tool results mixed with text)
         content_blocks = msg.get("content_blocks")
@@ -653,16 +773,16 @@ def render_message(
                                 text_parts.append(b.get("text", ""))
                             else:
                                 text_parts.append(f"[Unsupported {b.get('type')}]")
-                        tool_content = "\n\n".join(text_parts)
-                    parts.append(tool_output_template.format(content=tool_content))
+                        tool_content = _join_prompts(text_parts, "\n\n")
+                    parts.append(_format_prompt(tool_output_template, content=tool_content))
                 else:
                     parts.append(f"[Unsupported {block_type}]")
-            prompt += "\n\n".join(parts)
+            prompt += _join_prompts(parts, "\n\n")
         else:
             prompt += content or ""
 
     elif role == "latest_reminder":
-        prompt += LATEST_REMINDER_SP_TOKEN + latest_reminder_msg_template.format(content=content)
+        prompt += _special(LATEST_REMINDER_SP_TOKEN) + _format_prompt(latest_reminder_msg_template, content=content)
 
     elif role == "tool":
         raise NotImplementedError("deepseek_v41 merges tool messages into user; please preprocess with merge_tool_messages()")
@@ -673,40 +793,40 @@ def render_message(
 
         if tool_calls:
             tc_list = [
-                tool_call_template.format(
-                    dsml_token=dsml_token,
+                _format_prompt(tool_call_template,
+                    dsml_token=_special(dsml_token),
                     tool_call_tag_name=tool_call_tag_name,
                     name=_tool_name_for_encoding(tc),
                     arguments=encode_arguments_to_dsml(tc)
                 )
                 for tc in tool_calls
             ]
-            tc_content += '\n\n' + tool_calls_template.format(
-                dsml_token=dsml_token,
-                tool_calls="\n".join(tc_list),
+            tc_content += '\n\n' + _format_prompt(tool_calls_template,
+                dsml_token=_special(dsml_token),
+                tool_calls=_join_prompts(tc_list, "\n"),
                 tc_block_name=tool_calls_block_name,
             )
 
-        summary_content = content or ""
-        rc = reasoning_content or ""
+        summary_content = _assistant_content(content or "")
+        rc = _assistant_content(reasoning_content or "")
 
         # Check if previous message has a task - if so, this is a task output (no thinking)
         prev_has_task = index - 1 >= 0 and messages[index - 1].get("task") is not None
 
         if thinking_mode == "thinking" and not prev_has_task:
             if not drop_thinking or index > last_user_idx:
-                thinking_part = thinking_template.format(reasoning_content=rc) + thinking_end_token
+                thinking_part = _format_prompt(thinking_template, reasoning_content=rc) + _special(thinking_end_token)
             else:
                 thinking_part = ""
 
         if wo_eos:
-            prompt += assistant_msg_wo_eos_template.format(
+            prompt += _format_prompt(assistant_msg_wo_eos_template,
                 reasoning=thinking_part,
                 content=summary_content,
                 tool_calls=tc_content,
             )
         else:
-            prompt += assistant_msg_template.format(
+            prompt += _format_prompt(assistant_msg_template.replace(eos_token, "{eos}"), eos=_special(eos_token),
                 reasoning=thinking_part,
                 content=summary_content,
                 tool_calls=tc_content,
@@ -726,23 +846,23 @@ def render_message(
 
         if task != "action":
             # Non-action tasks: append task sp token directly after the message
-            prompt += task_sp_token
+            prompt += _special(task_sp_token)
         else:
             # Action task: append Assistant + thinking token + action sp token
-            prompt += ASSISTANT_SP_TOKEN
-            prompt += thinking_end_token if thinking_mode != "thinking" else thinking_start_token
-            prompt += task_sp_token
+            prompt += _special(ASSISTANT_SP_TOKEN)
+            prompt += _special(thinking_end_token if thinking_mode != "thinking" else thinking_start_token)
+            prompt += _special(task_sp_token)
 
     elif role == "user" or (role == "system" and index > 0):
         # Normal generation: append Assistant + thinking token
         # (mid-conversation system messages also trigger the assistant header)
-        prompt += ASSISTANT_SP_TOKEN
+        prompt += _special(ASSISTANT_SP_TOKEN)
         if not drop_thinking and thinking_mode == "thinking":
-            prompt += thinking_start_token
+            prompt += _special(thinking_start_token)
         elif drop_thinking and thinking_mode == "thinking" and index >= last_user_idx:
-            prompt += thinking_start_token
+            prompt += _special(thinking_start_token)
         else:
-            prompt += thinking_end_token
+            prompt += _special(thinking_end_token)
 
     return prompt
 
@@ -785,7 +905,7 @@ def _encode_messages_text(
 
     full_messages = context + messages
 
-    prompt = bos_token if add_default_bos_token and len(context) == 0 else ""
+    prompt = _special(bos_token if add_default_bos_token and len(context) == 0 else "")
 
     # Resolve drop_thinking: if any message has tools defined, don't drop thinking
     effective_drop_thinking = drop_thinking
@@ -826,11 +946,10 @@ def encode_messages(
     Text-only calls return the prompt string. When return_multi_modal_data is
     true, the result is ``(prompt, media_data)``.
     """
-    # Validate before merging can discard message-level textual fields.
-    for msg in (context or []) + messages:
-        _validate_no_image_sp_tokens(msg)
-
     # Collect images only after tool results are in their final prompt order.
+    # Caller-supplied literal IMAGE_PLACEHOLDER text is stripped of any _Prompt spans
+    # in merge_tool_messages/process_image_messages and stays outside special_spans,
+    # so only real image content blocks tokenize as the image special token (#1770).
     context = merge_tool_messages(context or [])
     messages = merge_tool_messages(messages)
     messages = sort_tool_results_by_call_order(context + messages)[len(context):]

@@ -21,6 +21,8 @@
 
 #if defined(Q4_GPU_SYCL)
 #    include "../../../src/qwen4moe/sycl/q4s_elem.cpp"
+#elif defined(Q4_TEST_METAL)  // tests/qwen4moe/metal/test_elem_metal.cpp: the Metal launchers
+#    include "metal/q4t_metal.h"
 #else
 #    include "../../../src/qwen4moe/gpu/q4g_elem.cu"
 #endif
@@ -229,6 +231,11 @@ Q4T_CASE(many_rows) {
         q4t::dev_buf<float> y(y_size(c));
         y.upload(std::vector<float>(y_size(c), k_sentinel));
         elem_small_grid f{ make_args(c, buf.p, y.p) };
+#if defined(Q4_TEST_METAL)
+        (void) f;
+        q4t::note("elem small grid: a test kernel, not run on Metal");
+        break;
+#endif
         if (q4t::launch_ok("elem small grid", f, q4a_elem_groups_x(f.a), gy, 1, q4k_elem_nt)) {
             q4t::check_bits("elem swiglu rows 70 on " + std::to_string(gy) + " work-groups along y", y.download(),
                             elem_cpu(c));
@@ -237,10 +244,17 @@ Q4T_CASE(many_rows) {
 }
 
 Q4T_CASE(special_values) {
+#if defined(Q4_TEST_METAL)
+    // Apple GPUs flush FP32 subnormals, inputs, intermediates and results, to zero (docs/qwen4moe/GPU_DESIGN.md 5.7):
+    // the canonical bits hold wherever no value of the computation is subnormal, which these cases plant on purpose
+    q4t::note("special values: subnormal inputs and intermediates are flushed on Metal; not run");
+    return;
+#endif
     const std::vector<float> sv = { 0.0f,      -0.0f,     1e-45f,    -1e-45f,  1e-38f,   1.0f,     -1.0f,
                                     20.0f,     -20.0f,    88.7f,     -88.7f,   89.0f,    -104.0f,  -103.9f,
                                     200.0f,    -200.0f,   3.4e38f,   -3.4e38f, INFINITY, -INFINITY, NAN };
-    const int n = (int) sv.size();
+    const std::vector<float> & svx = sv;
+    const int n = (int) svx.size();
     for (int op = 0; op < q4_elem_n_ops; ++op) {
         elem_case c;
         c.op    = op;
@@ -255,8 +269,8 @@ Q4T_CASE(special_values) {
         c.buf.resize((size_t) 2 * n * n);
         for (int i = 0; i < n; ++i) {
             for (int j = 0; j < n; ++j) {
-                c.buf[(size_t) i * n + j]         = sv[(size_t) j];
-                c.buf[(size_t) (n + i) * n + j]   = sv[(size_t) i];
+                c.buf[(size_t) i * n + j]         = svx[(size_t) j];
+                c.buf[(size_t) (n + i) * n + j]   = svx[(size_t) i];
             }
         }
         run_bits(std::string("elem ") + op_name(op) + " special values", c);

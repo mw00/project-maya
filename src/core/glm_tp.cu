@@ -29,11 +29,15 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <sstream>
 #include <thread>
 #include <vector>
+#ifdef __linux__
+#include <fcntl.h>   // posix_fadvise (the MAYA_GLM_TP_SLICE_READ=2 load's sweep)
+#endif
 
 namespace maya::core {
 
@@ -439,14 +443,70 @@ Glm5Model::TpCut Glm5Model::tp_cut(const std::string& n) const {
     return c;
 }
 
+void glmfast::tp_down_extract(const uint8_t* src, uint8_t* dst, const Glm5Model::FastState::Layer& Ly, int n_embd) {
+    const size_t o = Ly.f0 > 0 ? gf::row_bytes(Ly.d_type, Ly.f0) : 0;
+    for (int r = 0; r < n_embd; ++r)
+        std::memmove(dst + (size_t) r * Ly.d_row, src + (size_t) r * Ly.src_d_row + o, Ly.d_row);
+}
+
 void glmfast::tp_compact(uint8_t* b, const Glm5Model::FastState::Layer& Ly, int n_embd) {
     if (Ly.ff <= 0) return;
     const size_t gu_row = Ly.gu_bytes / (size_t) Ly.ff;
     std::memmove(b, b + (size_t) Ly.f0 * gu_row, Ly.gu_bytes);
     std::memmove(b + Ly.gu_bytes, b + Ly.src_gu + (size_t) Ly.f0 * gu_row, Ly.gu_bytes);
-    const size_t o = Ly.f0 > 0 ? gf::row_bytes(Ly.d_type, Ly.f0) : 0;
-    for (int r = 0; r < n_embd; ++r)
-        std::memmove(b + Ly.down_off + (size_t) r * Ly.d_row, b + 2 * Ly.src_gu + (size_t) r * Ly.src_d_row + o, Ly.d_row);
+    tp_down_extract(b + 2 * Ly.src_gu, b + Ly.down_off, Ly, n_embd);
+}
+
+int glmfast::tp_gate_up_ranges(const Glm5Model::FastState::Layer& Ly, TpSliceRange out[2]) {
+    if (Ly.ff <= 0) return 0;
+    const uint64_t src = (uint64_t) Ly.f0 * (Ly.gu_bytes / (size_t) Ly.ff);   // rows [f0, f0 + ff), contiguous
+    out[0] = TpSliceRange{src, Ly.gu_bytes, 0};
+    out[1] = TpSliceRange{src, Ly.gu_bytes, Ly.gu_bytes};
+    return 2;
+}
+
+int glmfast::tp_slice_mode() {
+    static const int v = [] {
+        const char* e = getenv("MAYA_GLM_TP_SLICE_READ");
+        if (e == nullptr) return 0;
+#ifdef __linux__   // the buffered down reads need posix_fadvise discipline; elsewhere 2 runs 1's shape
+        return std::min(2, std::max(0, std::atoi(e)));
+#else
+        return std::atoi(e) != 0 ? 1 : 0;
+#endif
+    }();
+    return v;
+}
+
+bool glmfast::tp_slice_reads() { return tp_slice_mode() != 0; }
+
+// MAYA_GLM_TP_SLICE_READ=2's warm-up batch counters (fast_warm reads through them): one counter per file-order
+// batch, bumped by every member when its reads for that batch are done; the nth bump is the member that may
+// drop the batch's staged down spans from the page cache. Nobody waits on anybody - a rendezvous that blocked
+// would couple the four loads and could starve the workers' pool (the shape the read-floor plan rejected).
+namespace {
+std::mutex g_warm_mu;
+std::unique_ptr<std::atomic<int>[]> g_warm_cnt;
+size_t g_warm_n = 0;
+}  // namespace
+
+void glmfast::tp_warm_batches(size_t nb) {
+    std::lock_guard<std::mutex> lk(g_warm_mu);
+    if (g_warm_cnt != nullptr) return;   // the first member allocates; they all counted the same jobs
+    g_warm_cnt.reset(new std::atomic<int>[nb == 0 ? 1 : nb]);
+    for (size_t i = 0; i < (nb == 0 ? 1 : nb); ++i) g_warm_cnt[i].store(0);
+    g_warm_n = nb;
+}
+
+bool glmfast::tp_warm_batch_last(size_t bi, int n) {
+    if (g_warm_cnt == nullptr || bi >= g_warm_n) return false;   // diverged lists: the load's final sweep evicts
+    return g_warm_cnt[bi].fetch_add(1, std::memory_order_acq_rel) == n - 1;
+}
+
+void glmfast::tp_warm_reset() {
+    std::lock_guard<std::mutex> lk(g_warm_mu);
+    g_warm_cnt.reset();
+    g_warm_n = 0;
 }
 
 // ---------------------------------------------------------------- the plan
@@ -705,6 +765,7 @@ bool Glm5Model::load_pack_tp(const std::string& pack_dir, int64_t max_ctx, const
     const bool par_load = getenv("MAYA_GLM_PARALLEL_LOAD") == nullptr || std::atoi(getenv("MAYA_GLM_PARALLEL_LOAD")) != 0;
     std::vector<std::string> lerrs((size_t) n);
     std::vector<char> lok((size_t) n, 0);
+    glmfast::tp_warm_reset();   // a reload reuses the process: the batch counters start empty for this load
     if (par_load) {
         std::vector<std::thread> lth;
         for (int m = 0; m < n; ++m) {
@@ -728,6 +789,15 @@ bool Glm5Model::load_pack_tp(const std::string& pack_dir, int64_t max_ctx, const
         }
     }
     cudaSetDevice(devs[0]);
+#ifdef __linux__
+    if (glmfast::tp_slice_mode() >= 2) {   // mode 2's catch-all: every member is done reading, so whatever the
+        for (const Shard& s : pack_shards_)   // warm-up left cached (a straggler's batches, readahead past the
+            if (s.fd >= 0) posix_fadvise(s.fd, 0, 0, POSIX_FADV_DONTNEED);   // spans) goes now; the shards' pages
+    }                                                                        // never serve the decode (O_DIRECT)
+#endif
+    if (const int slm = glmfast::tp_slice_mode())
+        std::fprintf(stderr, "glm tp: expert slice reads on (gate/up byte ranges, down %s, MAYA_GLM_TP_SLICE_READ)\n",
+                     slm >= 2 ? "whole through the page cache, evicted per batch" : "whole + extract");
     std::fprintf(stderr, "glm tp: %d members loaded in %.0f s (CUDA%d", n, now_s() - t0, devs[0]);
     for (int m = 1; m < n; ++m) std::fprintf(stderr, ", CUDA%d", devs[(size_t) m]);
     std::fprintf(stderr, ") - %s, %s\n",

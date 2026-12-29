@@ -132,7 +132,7 @@ void q4g_moe_count(q4g_stream_t s, const q4a_moe & a) {
 void q4g_moe_scan(q4g_stream_t s, const q4a_moe & a) {
     q4a_check_moe_dispatch(a);
     auto * k = &q4k_moe_scan_entry<q4g_moe_nt>;
-    Q4_LAUNCH(k, dim3(1u), dim3((unsigned) q4g_moe_nt), 0, s, a);
+    Q4_LAUNCH(k, dim3(1u), dim3((unsigned) q4g_moe_nt), q4k_moe_scan_lds(q4g_moe_nt), s, a);
     Q4G_CHECK(Q4G(GetLastError)());
 }
 

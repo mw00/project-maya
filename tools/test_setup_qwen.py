@@ -74,15 +74,18 @@ class Names(unittest.TestCase):
         self.assertEqual(rows[0][0], "Qwen4-35B-A3B")     # (FITQ live: Qwen4 first)
         self.assertEqual(rows[2][0], "GLM-5.3 (744B)")    # (its own row, after GLM-5.3-Flash)
         self.assertIn("text only", rows[2][2])
-        (label, note, about) = rows[5]
+        self.assertEqual(rows[3][0], maya.DS4_1214)      # (DeepSeek-V4.1-Flash-1214: its own row, before 1017's)
+        (label, note, about) = rows[6]
         self.assertEqual(label, "Qwen-3.8-Flash-Next")
         self.assertIsNone(note)
-        self.assertIsNone(rows[4][1])                     # (MiniMax: no "new" either)
+        self.assertIsNone(rows[5][1])                     # (MiniMax: no "new" either)
         self.assertTrue(about.startswith("Qwen-3.8-Flash-Next: 180B"), about)
         self.assertNotIn("CYBER-FROST", about)
         self.assertNotIn("CYBER-FROST-3.8-PS", about)
-        self.assertIn("UD-Q8_K_XL", rows[3][2])
-        self.assertNotIn("UD-Q4_K_XL", rows[3][2])
+        self.assertIn("Maya-S", rows[4][2])
+        self.assertNotIn("UD-Q8_K_XL", rows[4][2])
+        self.assertNotIn("UD-Q4_K_XL", rows[4][2])
+        self.assertNotIn("orcarouter", rows[4][2])
 
     def test_family(self):
         with tempfile.TemporaryDirectory() as t:

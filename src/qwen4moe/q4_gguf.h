@@ -12,16 +12,21 @@
 
 #pragma once
 
-#include <cstddef>
-#include <cstdint>
-#include <memory>
-#include <stdexcept>
-#include <string>
-#include <unordered_map>
-#include <vector>
+// The Metal compiler (src/qwen4moe/metal/) reads only the type ids and q4_i8g128_row_bytes: the kernels name types by
+// these ids, and the rest of the reader is host code.
+#if !defined(__METAL_VERSION__)
+#    include <cstddef>
+#    include <cstdint>
+#    include <memory>
+#    include <stdexcept>
+#    include <string>
+#    include <unordered_map>
+#    include <vector>
+#endif
 
 namespace q4 {
 
+#if !defined(__METAL_VERSION__)
 // Every load or format problem is thrown as q4::error with a message meant for the user.
 struct error : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -34,6 +39,8 @@ enum class gv : uint32_t {
 };
 
 const char * gv_name(gv t);
+
+#endif  // !__METAL_VERSION__
 
 // ggml tensor type ids, numbered as in GGUF files. Only the layout facts live here (block size, block bytes);
 // the dequantisers are in q4_quant.
@@ -50,6 +57,7 @@ enum ggml_type_id : uint32_t {
     T_I8G128     = 0x122,
 };
 
+#if !defined(__METAL_VERSION__)
 struct type_info {
     const char * name;
     int64_t      block;  // elements per block
@@ -196,6 +204,7 @@ private:
 std::vector<std::string> list_files(const std::string & dir);
 // whether a regular file exists at path
 bool file_exists(const std::string & path);
+#endif  // !__METAL_VERSION__
 
 }  // namespace q4
 

@@ -2,8 +2,8 @@
 //
 // q4s_xmx_xe1.cpp - Intel Xe1 / Alchemist (acm_g10 A770/A750/A580, acm_g11 A380, acm_g12) SG=8 AOT XMX GEMM kernels
 // using joint_matrix<8, 8, 16> with direct-global 2D block loads (zero SLM in K-loop). Compiled with
-// -DQ4_SYCL_XMX_XE1=1 -DQ4_SYCL_SG=8 -fsycl-targets=<xe1 targets> when Q4_SYCL_TARGETS includes an Xe1 target;
-// stubs otherwise.
+// -DQ4_SYCL_XMX_XE1=1 -fsycl-targets=<xe1 targets> when Q4_SYCL_TARGETS includes an Xe1 target, pinning only these
+// three XMX kernels to SG=8 via Q4S_KERNEL_XE1 while keeping Q4S_KERNEL and q4s_probe at Q4_SYCL_SG=16; stubs otherwise.
 
 #include "q4s_xmx_prep.h"
 
@@ -408,7 +408,7 @@ template <bool FP22> void launch_xe1_hgemm(sycl::queue & q, const q4s_xmx::tc_ge
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc l(q4s_lds_size(lds), h);
         h.parallel_for<q4s_k_xe1_hgemm<FP22>>(q4s_range(gx, gy, 1, q4s_xe1_nt),
-                                              [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_xe1_nt) {
+                                              [=](sycl::nd_item<3> ndi) Q4S_KERNEL_XE1(q4s_xe1_nt) {
                                                   xe1_hgemm_body<FP22>(q4_item(ndi), q4s_lds_ptr(l), a);
                                               });
     });
@@ -469,7 +469,7 @@ void q4s_xe1_hcmix4(sycl::queue & q, const q4s_xmx::tc_hcmix_args & a) {
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc l(q4s_lds_size(q4s_xe1_lds_hcmix4), h);
         h.parallel_for<q4s_k_xe1_hcmix4>(q4s_range(gx, gy, 1, q4s_xe1_nt),
-                                         [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_xe1_nt) {
+                                         [=](sycl::nd_item<3> ndi) Q4S_KERNEL_XE1(q4s_xe1_nt) {
                                              xe1_hcmix4_body(q4_item(ndi), q4s_lds_ptr(l), a);
                                          });
     });
@@ -481,7 +481,7 @@ void q4s_xe1_pf_hgemm(sycl::queue & q, const q4s_xmx::pf_hgemm_args & a, int32_t
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc l(q4s_lds_size(q4s_xe1_lds_f16), h);
         h.parallel_for<q4s_k_xe1_pf_hgemm>(q4s_range(gx, gy, 1, q4s_xe1_nt),
-                                           [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_xe1_nt) {
+                                           [=](sycl::nd_item<3> ndi) Q4S_KERNEL_XE1(q4s_xe1_nt) {
                                                xe1_pf_hgemm_body(q4_item(ndi), q4s_lds_ptr(l), a);
                                            });
     });

@@ -112,6 +112,15 @@ int main() {
         CHECK(t.give_up(0, 0) == 512 * MiB && t.gpus[0].g.late == 0 && t.give_up(0, 0) == 0);   // (#1156)
         std::remove(f.c_str());
     }
+    // (#2162) small explicit reserve (256 MiB): shortfalls of 28 and 46 MiB must trigger short_ (not swallowed by 64 MiB tol)
+    {
+        vl::Gpu g0;
+        const vl::Step s0 = vl::check(g0, 228 * MiB, tot, 256 * MiB, true);
+        CHECK(s0.moved && s0.short_ && s0.want == (int64_t) (32 * MiB));
+        vl::Gpu g1;
+        const vl::Step s1 = vl::check(g1, 210 * MiB, tot, 256 * MiB, true);
+        CHECK(s1.moved && s1.short_ && s1.want == (int64_t) (64 * MiB));
+    }
     std::printf("vram_late_test: ok\n");
     return 0;
 }

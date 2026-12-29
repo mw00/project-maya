@@ -447,6 +447,10 @@ kda_out_hip_kernel(const float* __restrict__ o_raw, const float* __restrict__ g2
 }
 #endif
 
+#if !defined(MAYA_USE_HIP)
+#include "glm_kda_wy.cuh"
+#endif
+
 __global__ void __launch_bounds__(128) kda_prep_kernel(float* __restrict__ q, float* __restrict__ k,
                                                        float* __restrict__ g1, const float* __restrict__ dt_bias,
                                                        const float* __restrict__ ssm_a, float lb, int n_head) {
@@ -3021,8 +3025,48 @@ void kda_rec(const float* q, const float* k, const float* v, const float* g1_raw
 
 void kda_rec_split(float* q, float* k, float* v, float* g1_raw, const float* dt_bias, const float* ssm_a,
                    float lower_bound, const float* beta_raw, float* state, const float* g2_raw, const float* norm_w,
-                   float eps, int n_head, int T, void* out16, cudaStream_t s, int kv_split) {
+                   float eps, int n_head, int T, void* out16, cudaStream_t s, int kv_split,
+                   void* wy_scratch, size_t wy_scratch_bytes) {
     if (T <= 0) return;
+#if !defined(MAYA_USE_HIP)
+    // Opt-in Chunked WY Tensor Core KDA (sm_80+, default 0 = exact upstream scalar recurrence):
+    //   1 = TF32 prep + dynamic block-scaled FP16 state (~2.2x faster, ~3e-4 real relL2)
+    static const bool wy_on = [] {
+        const char* env = getenv("MAYA_GLM_KDA_WY");
+        return env != nullptr && std::atoi(env) != 0;
+    }();
+    if (wy_on) {
+        static int sm_major[16] = {};
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (dev < 0 || dev >= 16) dev = 0;
+        if (sm_major[dev] == 0) {
+            int maj = 0;
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+            sm_major[dev] = maj;
+        }
+        const int n_chunks = (T + kKdaWyC - 1) / kKdaWyC;
+        const size_t wy_need = (size_t) n_chunks * (size_t) n_head * kKdaWyChunkBytes;
+        const bool lb_ok = lower_bound <= 0.0f && lower_bound >= -10.0f;
+        if (sm_major[dev] >= 8 && T >= 32 && lb_ok && wy_scratch != nullptr && wy_scratch_bytes >= wy_need) {
+            static bool wy_smem_set[16] = {};
+            if (!wy_smem_set[dev]) {
+                cudaFuncSetAttribute(kda_wy_state_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     kKdaWyStateSmem);
+                wy_smem_set[dev] = true;
+            }
+            kda_wy_prep_kernel<<<dim3((unsigned) n_chunks, (unsigned) n_head), 128, 0, s>>>(
+                q, k, g1_raw, dt_bias, ssm_a, lower_bound, beta_raw, (uint8_t*) wy_scratch, n_head, T);
+            kda_wy_state_kernel<<<(unsigned) n_head, 512, kKdaWyStateSmem, s>>>(
+                v, g2_raw, norm_w, eps, state, (const uint8_t*) wy_scratch, (__half*) out16, n_head, T, n_chunks);
+            check("kda_rec_wy");
+            return;
+        }
+    }
+#else
+    (void) wy_scratch;
+    (void) wy_scratch_bytes;
+#endif
 #if defined(MAYA_USE_HIP)
     const unsigned nblk = (unsigned) ((T * n_head + 3) / 4);
     kda_prep_hip_kernel<<<nblk, 128, 0, s>>>(q, k, g1_raw, dt_bias, ssm_a, lower_bound, n_head, T);

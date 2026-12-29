@@ -24,6 +24,18 @@
     // thread's answer), the service thread sends the helper's picks out and adds its sums to the CPU lane's part.
     bool rh_cold = std::getenv("DS4_RHELPER_COLD") != nullptr && std::atoi(std::getenv("DS4_RHELPER_COLD")) != 0;
     bool rh_mir() const { return rh_lead && !rh_cold; }   // (the request's mirror and the answers by DMA: not a cold lead's)
+    // DS4_RHELPER_TP=1 (MAYA_DS4_RHELPER_TP; a cold lead only): the helper also takes the experts of tensor-parallel
+    // layers that the group's VRAM leaves over.  A cold lead's helper picks go through the service thread into the CPU
+    // lane's answer (helper_answer), which a group already adds once, as for any CPU-lane pick - nothing on the GPUs
+    // waits on the block, so a lead of several GPUs only needs the requests' block mapped on each of them (portable)
+    bool rh_tp() const {
+        static const bool on = [] {
+            const char* v = std::getenv("MAYA_DS4_RHELPER_TP");
+            if (v == nullptr) v = std::getenv("DS4_RHELPER_TP");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on && rh_lead && rh_cold;
+    }
     // (DS4_RHELPER_SKIP_FILE, the helper engine: "layer count" lines, written by the lead of the same start -
     //  DS4_RHELPER_SKIP_OUT - and closed by its "-1 0" line; the helper waits for that line, the lead writes it before
     //  it waits for the helper's list)
@@ -72,6 +84,8 @@
     float* rh_hres = nullptr;
     uint8_t* rh_base = nullptr;
     size_t rh_bytes = 0;
+    bool rh_registered = false;
+    bool rh_shm_created = false;
     RhHdr* rh_hdr = nullptr;
     RhJob* rh_jobs = nullptr;
     uint8_t* rh_bits = nullptr;   // [nl][n_exp]: 1 the helper's
@@ -110,6 +124,15 @@
         off += al(R * (size_t) g.dim * 4);
         self->rh_off_end = off;
     }
+    void rh_unmap(bool unlink_shm) {
+        const bool do_unlink = unlink_shm && rh_shm_created;
+        rh_unmap_shm(rh_base, rh_bytes, rh_registered, rh_name, do_unlink,
+                     [](void* ptr) { (void) cudaHostUnregister(ptr); (void) cudaGetLastError(); });
+        rh_hdr = nullptr;
+        rh_jobs = nullptr;
+        rh_bits = nullptr;
+        if (do_unlink) rh_shm_created = false;
+    }
     bool rh_map(bool make, std::string& err) {
 #ifdef _WIN32
         (void) make;
@@ -127,9 +150,11 @@
             }
             ::usleep(200000);   // (the lead waits for the helper engine, which makes the block once it is loaded)
         }
+        if (make) rh_shm_created = true;
         if (make && ::ftruncate(fd, (off_t) rh_bytes) != 0) {
             ::close(fd);
             err = "a helper in another engine: shared memory of " + std::to_string(rh_bytes >> 20) + " MiB";
+            rh_unmap(make);
             return false;
         }
         struct stat sb{};
@@ -148,17 +173,21 @@
         ::close(fd);
         if (v == MAP_FAILED) {
             err = "a helper in another engine: mmap errno " + std::to_string(errno);
+            rh_unmap(make);
             return false;
         }
         rh_base = (uint8_t*) v;
         rh_hdr = (RhHdr*) rh_base;
         rh_jobs = (RhJob*) (rh_base + 4096);
         rh_bits = rh_base + 4096 + ((sizeof(RhJob) * kRhJobs + 4095) & ~(size_t) 4095);
-        if (cudaHostRegister(rh_base, rh_bytes, cudaHostRegisterMapped | cudaHostRegisterPortable) != cudaSuccess) {
+        const cudaError_t ce = cudaHostRegister(rh_base, rh_bytes, cudaHostRegisterMapped | cudaHostRegisterPortable);
+        if (ce != cudaSuccess) {
             (void) cudaGetLastError();
-            err = "a helper in another engine: registering its shared memory with the GPU";
+            err = rh_register_error_msg(cudaGetErrorString(ce));
+            rh_unmap(make);
             return false;
         }
+        rh_registered = true;
         if (make) {
             std::memset(rh_base, 0, rh_off_reqs);
             rh_hdr->nl = (unsigned) g.nl;
@@ -170,12 +199,14 @@
             while (*(volatile unsigned*) &rh_hdr->magic != kRhMagic) {
                 if (now_ms() - t0 > 900000.0) {
                     err = "a helper in another engine: no helper";
+                    rh_unmap(false);
                     return false;
                 }
                 ::usleep(100000);
             }
             if (rh_hdr->nl != (unsigned) g.nl || rh_hdr->n_exp != (unsigned) g.n_exp || rh_hdr->dim != (unsigned) g.dim) {
                 err = "a helper in another engine: it loaded another model";
+                rh_unmap(false);
                 return false;
             }
         }
@@ -216,7 +247,7 @@
                 uint8_t* bits = rh_bits + (size_t) l.il * (size_t) g.n_exp;
                 for (int e = 0; e < l.n_exp; ++e) {
                     if (!bits[e]) continue;
-                    if (l.mtp || l.nm != 1 || l.slot[(size_t) e] >= 0) {   // (this GPU's own: struck from the helper's list)
+                    if (l.mtp || (l.nm != 1 && !rh_tp()) || l.slot[(size_t) e] >= 0) {   // (this GPU's own - its group's with DS4_RHELPER_TP: struck from the helper's list)
                         bits[e] = 0;
                         ++both;
                         continue;
@@ -405,8 +436,9 @@
         return true;
     }
     bool rh_reqs(std::string& err) {   // (the lead: the requests in the block, where the helper's takes read them)
-        if (devs.size() != 1 || lane_par) {
-            err = "a helper in another engine: a lead of one GPU (and no MAYA_DS4_LANE_PARITY)";
+        if ((devs.size() != 1 && !rh_tp()) || lane_par) {
+            err = "a helper in another engine: a lead of one GPU (and no MAYA_DS4_LANE_PARITY; a cold lead of several "
+                  "GPUs with MAYA_DS4_RHELPER_TP=1)";
             return false;
         }
         cudaSetDevice(devs[0].id);
@@ -432,11 +464,19 @@
         devs[0].allocs.push_back(rh_dreq);
         devs[0].allocs.push_back(rh_dresp);
         reqs = (Req*) (rh_base + rh_off_reqs);
-        void* d = nullptr;
-        if (cudaHostGetDevicePointer(&d, reqs, 0) != cudaSuccess || d != (void*) reqs) {
-            err = "a helper in another engine: the requests' device address is not the host's";
-            return false;
+        for (size_t di = 0; di < (rh_tp() ? devs.size() : (size_t) 1); ++di) {   // (DS4_RHELPER_TP: every GPU of the lead)
+            cudaSetDevice(devs[di].id);
+            void* d = nullptr;
+            if (cudaHostGetDevicePointer(&d, reqs, 0) != cudaSuccess || d != (void*) reqs) {
+                err = "a helper in another engine: the requests' device address is not the host's on CUDA" +
+                      std::to_string(devs[di].id);
+                return false;
+            }
         }
+        cudaSetDevice(devs[0].id);
+        if (rh_tp())
+            std::fprintf(stderr, "ds4: helper engine: a cold lead of %zu GPUs (DS4_RHELPER_TP) - the helper's picks of "
+                                 "tensor-parallel layers through the service thread, as the CPU lane's\n", devs.size());
         return true;
     }
     void rh_push(int T, const WinPlan& wp) {
@@ -777,7 +817,10 @@
         std::fprintf(stderr, "ds4: helper engine %s: %.1f MiB block, waiting for a lead\n", rh_name.c_str(),
                      rh_bytes / 1048576.0);
         while (rh_hdr->lead_ready == 0) {
-            if (rh_hdr->quit) return true;
+            if (rh_hdr->quit) {
+                rh_unmap(true);
+                return true;
+            }
             std::this_thread::sleep_for(std::chrono::microseconds(20000));
         }
         std::atomic_thread_fence(std::memory_order_acquire);
@@ -811,6 +854,16 @@
                 return false;
             }
             l.helper_tab = (unsigned long long*) p;
+        }
+        // The remote engine doesn't enter the normal serve loop. Publish its expert pool before the lead
+        // can announce READY, so the Monitor has the allocation in bytes, separate from the CUDA context.
+        char pci[32] = {};
+        size_t fr = 0, tot = 0;
+        if (cudaDeviceGetPCIBusId(pci, sizeof pci, helper_id) == cudaSuccess && mem_info(&fr, &tot) == cudaSuccess) {
+            std::printf("VRAM dev=%d pci=%s total=%zu free=%zu helper=%zu\n", helper_id, pci, tot, fr, devs[0].experts);
+            std::fflush(stdout);
+        } else {
+            (void) cudaGetLastError();
         }
         std::atomic_thread_fence(std::memory_order_release);
         rh_hdr->helper_ready = 1;
@@ -851,6 +904,7 @@
             if (helper_dead.load()) {
                 rh_hdr->dead = 1;
                 err = "DS4_RHELPER_SERVE: a launch failed";
+                rh_unmap(true);
                 return false;
             }
         }
@@ -861,8 +915,6 @@
                                  "request's wait and take), %lld timed\n", rh_comp_ms / rh_timed, rh_gap_ms / rh_timed,
                          rh_timed);
         cudaStreamSynchronize(helper_st);
-#ifndef _WIN32
-        ::shm_unlink(rh_name.c_str());
-#endif
+        rh_unmap(true);
         return true;
     }

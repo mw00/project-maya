@@ -54,12 +54,13 @@
 // the live state. PAUSE keep pins the conversation until its next turn; keep_file holds the kept ones across starts.
 //
 // SEVERAL CONVERSATIONS (3.4). With parallel N above 1, READY carries `multi=N`: N conversations take turns, a step
-// each (a prompt chunk, or a token), so a long prompt does not hold another conversation's answer. Each conversation
-// has its own sequence, sampler, restore points and kept states (its own convo, 7); their tokens are stepped through
+// each (a prompt chunk, token or draft round), so a long prompt does not hold another conversation's answer. Each conversation
+// has its own sequence, sampler, restore points and kept states (its own convo, 7). Plain tokens are stepped through
 // the backend's batched call (backend::step_batch: one token each in one call) so a batching backend can run them
-// together. A conversation's tokens are the ones it writes alone: its logits never depend on what runs beside it. The
+// together. Drafting requests each run a complete proposal and verification before the next slot uses the backend.
+// A conversation's tokens are the ones it writes alone: its logits never depend on what runs beside it. The
 // keep file belongs to the first conversation (the others keep theirs in RAM only). Lines of a request carry its rid
-// after the keyword (T <rid> <id>, PP <rid> ..., DONE <rid> ...); STAT and NOTE stay untagged; STOP <rid> / PAUSE
+// after the keyword (T <rid> <id>, PP <rid> ..., DP <rid> ..., DONE <rid> ...); STAT and NOTE stay untagged; STOP <rid> / PAUSE
 // <rid> concern that request, a bare STOP / WRAP every one. A GEN with no rid, or one for a rid already running, is
 // refused; a GEN when every conversation is busy gets `ERR <rid> all <n> conversation states are busy`.
 

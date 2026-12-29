@@ -23,6 +23,12 @@ bool gemm_loose(void* stream, const uint16_t* W, int n, int k, const uint16_t* x
 bool gemm_n(void* stream, const uint16_t* A, int la, int n, int k, const uint16_t* x, int ldx, int t, float* y, int ldy,
             bool loose = false);
 
+/// FP16-output variant (HIPBLAS_COMPUTE_32F accumulation, FP16 output rows of ldy halves, beta 0): used when
+/// DS4_LT_F16=1 is enabled on HIP.
+bool gemm_f16(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int ldx, int t, uint16_t* y16, int ldy);
+bool gemm_loose_f16(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int ldx, int t, uint16_t* y16,
+                    int ldy);
+
 constexpr int kMinRows = 64;   // (fewer: the BLAS's own GEMV-like kernels)
 
 /// The file the picks are kept in (the pack's lt-picks.txt, or MAYA_DS4_LT_STORE's): each line a GPU kind and hipBLASLt

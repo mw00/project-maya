@@ -2141,8 +2141,11 @@ Q4T_CASE(cuda_graph_capture_first_step_t1) {
 
 Q4T_CASE(hip_plan_invariance_36_vs_170) {
     q4t::rng r(0xF170A36170ull);
-    // Shape 1: N=8192 (64 slabs), K=512 (32 K-tiles): at n_cu=36 uses dec512 (ks=1), at n_cu=170 uses slab128 (ks=2).
-    // Shape 2: N=2048 (16 slabs), K=1024 (64 K-tiles): at n_cu=16 uses dec512 (ks=1), at n_cu=36/170 uses slab128 (ks=4).
+    // q4k_fitq_amd_plan_ks requires n_kt = K / 16 >= 48 (K >= 768) to split K:
+    //   - N=2048 (16 slabs), K=1024 (64 K-tiles): n_cu=16 -> dec512 (ks=1), n_cu=36/170 -> slab128 (ks>1).
+    //   - N=8192 (64 slabs), K=1024 (64 K-tiles): n_cu=16/36 -> dec512 (ks=1), n_cu=170 -> slab128 (ks=2).
+    //   - N=8192 (64 slabs), K=2048 (128 K-tiles): n_cu=16/36 -> dec512 (ks=1), n_cu=170 -> slab128 (odd-tile ks=5).
+    //   - N=8192 (64 slabs), K=512 (32 K-tiles < 48): ks==1 everywhere, n_cu=16/36 -> dec512 vs n_cu=170 -> slab128.
     struct shape_t {
         int32_t N;
         int32_t K;
@@ -2151,6 +2154,8 @@ Q4T_CASE(hip_plan_invariance_36_vs_170) {
     const shape_t shapes[] = {
         {2048, 1024, q4::FITQ_PLAIN8},
         {2048, 1024, q4::FITQ_T4},
+        {8192, 1024, q4::FITQ_T4},
+        {8192, 2048, q4::FITQ_T4},
         {8192, 512,  q4::FITQ_T4},
     };
     for (const auto & sh : shapes) {
@@ -2167,11 +2172,16 @@ Q4T_CASE(hip_plan_invariance_36_vs_170) {
         const int32_t ks16  = q4k_fitq_amd_plan_ks(sh.N, 1, sh.K, 1, &c16, 4096);
         const int32_t ks36  = q4k_fitq_amd_plan_ks(sh.N, 1, sh.K, 1, &c36, 4096);
         const int32_t ks170 = q4k_fitq_amd_plan_ks(sh.N, 1, sh.K, 1, &c170, 4096);
-        Q4T_CHECK(ks16 == 1 && ks170 > 1, "plans must actually exercise both ks==1 and ks>1");
-        if (sh.N == 8192) {
-            Q4T_CHECK(ks36 == 1 && ks170 > 1, "N=8192 must differ between n_cu=36 (dec512) and n_cu=170 (slab128)");
+        if (sh.K / 16 < 48) {
+            Q4T_CHECK(ks16 == 1 && ks36 == 1 && ks170 == 1,
+                      "n_kt < 48 must stay ks==1 while still comparing dec512 (n_cu=36) vs slab128 (n_cu=170)");
         } else {
-            Q4T_CHECK(ks36 > 1 && ks170 > 1, "N=2048 must use split-K at n_cu=36 and 170");
+            Q4T_CHECK(ks16 == 1 && ks170 > 1, "plans must actually exercise both ks==1 and ks>1");
+            if (sh.N == 8192) {
+                Q4T_CHECK(ks36 == 1 && ks170 > 1, "N=8192 must differ between n_cu=36 (dec512) and n_cu=170 (slab128)");
+            } else {
+                Q4T_CHECK(ks36 > 1 && ks170 > 1, "N=2048 must use split-K at n_cu=36 and 170");
+            }
         }
 
         const int32_t      T  = 4;
@@ -2627,6 +2637,149 @@ Q4T_CASE(moe_verify_grouped_exact) {
         q4t::check_bits(tag20.c_str(), out20.data(), ref_t1.data(), (size_t) T * E);
         q4t::check_bits(tag170.c_str(), out170.data(), ref_t1.data(), (size_t) T * E);
     }
+
+    // Regression: variable-span k_il < k0 (k0=4, k_il=3) with a CPU-offloaded expert on t > 0 must index
+    // lane[(t * k0 + j) * ldlane] (using k0, not 0 or k_il) in both T=3/4 fused-combine and T>=5 grouped paths.
+    {
+        std::vector<int32_t> h_sel_vs = {
+            0, 1, 5, 2,
+            0, 2, 3, 4,
+            1, 5, 2, 0,
+            0, 3, 5, 1,
+        };
+        q4t::dev_buf<int32_t> d_sel_vs(h_sel_vs);
+        auto run_vs = [&](int32_t T, int32_t t_base, const q4_gpu_caps & caps, q4t::dev_buf<float> & d_scr) {
+            q4t::dev_buf<float> d_act((size_t) T * k0 * 2 * nff);
+            q4t::dev_buf<float> d_out((size_t) T * E);
+            q4a_moe             ma{};
+            ma.gate_up.type           = q4::T_FITQ;
+            ma.gate_up.n_in           = E;
+            ma.gate_up.n_out          = 2 * nff;
+            ma.gate_up.experts        = d_guep.p;
+            ma.gate_up.fitq           = d_gusd.p;
+            ma.gate_up.fitq_rot_in    = E;
+            ma.gate_up.fitq_rot_out   = 128;
+            ma.gate_up.fitq_shared_in = 1;
+            ma.down.type              = q4::T_FITQ;
+            ma.down.n_in              = nff;
+            ma.down.n_out             = E;
+            ma.down.experts           = d_dnep.p;
+            ma.down.fitq              = d_dnsd.p;
+            ma.down.fitq_rot_in       = nff;
+            ma.down.fitq_rot_out      = 128;
+            ma.cur                    = d_cur.p + (size_t) t_base * E;
+            ma.ldx                    = E;
+            ma.act                    = d_act.p;
+            ma.lda                    = 2 * nff;
+            ma.lane                   = d_lane.p + (size_t) t_base * k0 * E;
+            ma.ldlane                 = E;
+            ma.sh                     = d_sh.p + (size_t) t_base * E;
+            ma.ldh                    = E;
+            ma.out                    = d_out.p;
+            ma.ldo                    = E;
+            ma.sel                    = d_sel_vs.p + (size_t) t_base * k0;
+            ma.lsel                   = k0;
+            ma.wts                    = d_wts.p + (size_t) t_base * k0;
+            ma.lwt                    = k0;
+            ma.T                      = T;
+            ma.k0                     = k0;
+            ma.k_il                   = 3;
+            ma.n_embd                 = E;
+            ma.n_ff                   = nff;
+            ma.n_expert               = n_exp;
+            run_fitq_moe_up_dev(ma, d_scr.p, scr_n, &caps, true);
+            run_fitq_moe_down_dev(ma, d_scr.p, scr_n, &caps, true);
+            return d_out.download();
+        };
+        std::vector<float> ref_vs(4u * (size_t) E, 0.0f);
+        for (int32_t t = 0; t < 4; ++t) {
+            const std::vector<float> one = run_vs(1, t, c20, d_scr20);
+            std::copy(one.begin(), one.end(), ref_vs.begin() + (size_t) t * E);
+        }
+        const std::vector<float> vs20  = run_vs(4, 0, c20, d_scr20);
+        const std::vector<float> vs170 = run_vs(4, 0, c170, d_scr170);
+        q4t::check_bits("moe_verify_varspan_T4_cu20_vs_T1", vs20.data(), ref_vs.data(), ref_vs.size());
+        q4t::check_bits("moe_verify_varspan_T4_cu170_vs_T1", vs170.data(), ref_vs.data(), ref_vs.size());
+    }
+
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    // Regression: HIP fused HC combine (q4g_fitq_moe_down_hc) must index hc_inj by t = t0 + lt without
+    // double-adding t0 when chunking (max_t < T) splits the call into multiple chunks.
+    {
+        const int32_t      Thc = 4;
+        std::vector<float> h_res0((size_t) Thc * 4u * (size_t) E);
+        std::vector<float> h_inj((size_t) Thc * 4u);
+        for (float & v : h_res0) { v = r.uniform(); }
+        for (float & v : h_inj) { v = r.uniform() * 0.5f; }
+        q4t::dev_buf<float> d_inj(h_inj);
+        q4t::dev_buf<float> d_act((size_t) Thc * k0 * 2 * nff);
+        q4a_moe             ma{};
+        ma.gate_up.type           = q4::T_FITQ;
+        ma.gate_up.n_in           = E;
+        ma.gate_up.n_out          = 2 * nff;
+        ma.gate_up.experts        = d_guep.p;
+        ma.gate_up.fitq           = d_gusd.p;
+        ma.gate_up.fitq_rot_in    = E;
+        ma.gate_up.fitq_rot_out   = 128;
+        ma.gate_up.fitq_shared_in = 1;
+        ma.down.type              = q4::T_FITQ;
+        ma.down.n_in              = nff;
+        ma.down.n_out             = E;
+        ma.down.experts           = d_dnep.p;
+        ma.down.fitq              = d_dnsd.p;
+        ma.down.fitq_rot_in       = nff;
+        ma.down.fitq_rot_out      = 128;
+        ma.cur                    = d_cur.p;
+        ma.ldx                    = E;
+        ma.act                    = d_act.p;
+        ma.lda                    = 2 * nff;
+        ma.lane                   = d_lane.p;
+        ma.ldlane                 = E;
+        ma.sh                     = d_sh.p;
+        ma.ldh                    = E;
+        ma.sel                    = d_sel.p;
+        ma.lsel                   = k0;
+        ma.wts                    = d_wts.p;
+        ma.lwt                    = k0;
+        ma.T                      = Thc;
+        ma.k0                     = k0;
+        ma.k_il                   = k0;
+        ma.n_embd                 = E;
+        ma.n_ff                   = nff;
+        ma.n_expert               = n_exp;
+        run_fitq_moe_up_dev(ma, d_scr20.p, scr_n, &c20, true);
+
+        q4t::dev_buf<float> d_res_full(h_res0);
+        ma.out = d_res_full.p;
+        ma.ldo = 4 * E;
+        Q4T_CHECK(q4g_fitq_moe_down_hc(nullptr, ma, d_inj.p, d_scr20.p, scr_n, &c20, true),
+                  "q4g_fitq_moe_down_hc must run on full scratch");
+        Q4T_CHECK(Q4G(DeviceSynchronize)() == Q4G(Success), "sync moe_down_hc full");
+        const std::vector<float> out_full = d_res_full.download();
+
+        // Tighten scratch so q4g_fitq_moe_down_fast chunks into tn=2 (t0=0 then t0=2), exercising t0 > 0.
+        const auto     skv        = q4_fitq_carve_splitk(d_scr20.p, scr_n, &c20);
+        const uint64_t need_1_est = (uint64_t) k0 * (uint64_t) (nff / 4 + 8 + 2 * E);
+        const uint64_t tight_scr  = skv.reserved_floats + 2ull * need_1_est + 256ull;
+        q4t::dev_buf<float> d_res_chunk(h_res0);
+        ma.out = d_res_chunk.p;
+        Q4T_CHECK(q4g_fitq_moe_down_hc(nullptr, ma, d_inj.p, d_scr20.p, tight_scr, &c20, true),
+                  "q4g_fitq_moe_down_hc must run on chunked scratch");
+        Q4T_CHECK(Q4G(DeviceSynchronize)() == Q4G(Success), "sync moe_down_hc chunked");
+        const std::vector<float> out_chunk = d_res_chunk.download();
+        q4t::check_bits("hip_moe_down_hc_chunked_vs_full", out_chunk.data(), out_full.data(), out_full.size());
+
+        // Also tighten below splitk prefix so can_fuse_comb == false, exercising pa.hc_inj at t0 > 0.
+        const uint64_t      tight_nosk = 2ull * need_1_est + 256ull;
+        q4t::dev_buf<float> d_res_nosk(h_res0);
+        ma.out = d_res_nosk.p;
+        Q4T_CHECK(q4g_fitq_moe_down_hc(nullptr, ma, d_inj.p, d_scr20.p, tight_nosk, &c20, true),
+                  "q4g_fitq_moe_down_hc must run on non-fused chunked scratch");
+        Q4T_CHECK(Q4G(DeviceSynchronize)() == Q4G(Success), "sync moe_down_hc nosk chunked");
+        const std::vector<float> out_nosk = d_res_nosk.download();
+        q4t::check_bits("hip_moe_down_hc_nosk_chunked_vs_full", out_nosk.data(), out_full.data(), out_full.size());
+    }
+#endif
 }
 
 Q4T_CASE(moe_pf_bf16_and_swiglu_rot) {
@@ -2710,30 +2863,86 @@ Q4T_CASE(moe_pf_bf16_and_swiglu_rot) {
 #if defined(Q4_GPU_SYCL)
         q4s_fitq_mm_fast_swiglu_bf16(q4t::queue(), a, d_sc.p, sc_n, &caps);
 #else
-        q4g_fitq_mm_fast_swiglu_bf16(nullptr, a, d_sc.p, sc_n, &caps, 64);
+        q4g_fitq_mm_fast_swiglu_bf16(nullptr, a, d_sc.p, sc_n, &caps, 64, false, nullptr);
 #endif
         const std::vector<float> y_ref       = d_y_ref.download();
         const std::vector<float> y_fused_f32 = d_y_fused_f32.download();
-        q4t::check_bits(ki == 0 ? "swiglu_bf16_rot512_vs_f32" : "swiglu_bf16_rot128_vs_f32", y_fused_f32.data(),
-                        y_ref.data(), y_ref.size());
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        // Native CUDA sm_70+ K=512 uses PTX ex2.approx/rcp.approx in q4k_fitq_fast_silu (prompt_fast only, never
+        // --repeatable), which can differ by ~1 ULP from exact q4x_silu; K=128 and emu/HIP/SYCL stay bit-exact.
+        const bool approx_silu = (ki == 0);
+#else
+        const bool approx_silu = false;
+#endif
+        if (approx_silu) {
+            // PTX ex2.approx.ftz/rcp.approx.ftz (~2^-22 rel) perturbs FWHT + A8 x_scale proportionally to output
+            // magnitude, so bound per-element error relative to max(1, |ref|) rather than a fixed absolute cutoff.
+            constexpr float rel_tol = 1e-5f;
+            float           max_abs = 0.0f;
+            float           max_rel = 0.0f;
+            bool            all_fin = true;
+            for (size_t idx = 0; idx < y_ref.size(); ++idx) {
+                const float got = y_fused_f32[idx];
+                const float ref = y_ref[idx];
+                if (!std::isfinite(got) || !std::isfinite(ref)) {
+                    all_fin = false;
+                }
+                const float ae = std::fabs(got - ref);
+                const float re = ae / std::max(1.0f, std::fabs(ref));
+                if (ae > max_abs) {
+                    max_abs = ae;
+                }
+                if (re > max_rel) {
+                    max_rel = re;
+                }
+            }
+            if (!(all_fin && max_rel <= rel_tol)) {
+                std::fprintf(stderr, "  swiglu_bf16_rot512_vs_f32: all_fin=%d max_abs=%.6g max_rel=%.6g tol=%.6g\n",
+                             (int) all_fin, max_abs, max_rel, rel_tol);
+            }
+            Q4T_CHECK(all_fin && max_rel <= rel_tol,
+                      "swiglu_bf16_rot512_vs_f32 within relative approx fast_silu bound");
+        } else {
+            q4t::check_bits(ki == 0 ? "swiglu_bf16_rot512_vs_f32" : "swiglu_bf16_rot128_vs_f32", y_fused_f32.data(),
+                            y_ref.data(), y_ref.size());
+        }
 
         a.epi = q4_epi_bf16;
         a.y   = d_y_fused_bf16.p;
 #if defined(Q4_GPU_SYCL)
         q4s_fitq_mm_fast_swiglu_bf16(q4t::queue(), a, d_sc.p, sc_n, &caps);
 #else
-        q4g_fitq_mm_fast_swiglu_bf16(nullptr, a, d_sc.p, sc_n, &caps, 64);
+        q4g_fitq_mm_fast_swiglu_bf16(nullptr, a, d_sc.p, sc_n, &caps, 64, false, nullptr);
 #endif
         const std::vector<float> y_bf16_raw = d_y_fused_bf16.download();
         std::vector<uint16_t>    y_bf16((size_t) slots * (size_t) N);
         std::memcpy(y_bf16.data(), y_bf16_raw.data(), y_bf16.size() * sizeof(uint16_t));
-        int mism = 0;
-        for (size_t idx = 0; idx < y_ref.size(); ++idx) {
-            if (y_bf16[idx] != q4::fp32_to_bf16(y_ref[idx])) {
+        const std::vector<float> & bf16_ref = approx_silu ? y_fused_f32 : y_ref;
+        int                        mism     = 0;
+        for (size_t idx = 0; idx < bf16_ref.size(); ++idx) {
+            if (y_bf16[idx] != q4::fp32_to_bf16(bf16_ref[idx])) {
                 ++mism;
             }
         }
         Q4T_CHECK(mism == 0, "q4_epi_bf16 matches fp32_to_bf16(y_ref) bit-for-bit");
+
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        if (ki == 0 && q4g_fitq_tc_v70_capable_cur()) {
+            // Volta sm_70 moe_pf_up keeps FP32 [gate | up] and hands swiglu_f32=true to moe_pf_down; verify 0-bit exact.
+            std::vector<float> h_gu_f32(h_gu_bf16.size());
+            for (size_t idx = 0; idx < h_gu_bf16.size(); ++idx) {
+                h_gu_f32[idx] = q4::bf16_to_fp32(h_gu_bf16[idx]);
+            }
+            q4t::dev_buf<float> d_gu_f32(h_gu_f32);
+            q4t::dev_buf<float> d_y_f32_swiglu((size_t) slots * (size_t) N);
+            a.epi = q4_epi_none;
+            a.x   = d_gu_f32.p;
+            a.y   = d_y_f32_swiglu.p;
+            q4g_fitq_mm_fast_swiglu_bf16(nullptr, a, d_sc.p, sc_n, &caps, 64, false, nullptr, true);
+            const std::vector<float> y_f32_swiglu = d_y_f32_swiglu.download();
+            q4t::check_bits("swiglu_f32_rot512_vs_f32", y_f32_swiglu.data(), y_ref.data(), y_ref.size());
+        }
+#endif
     }
 }
 

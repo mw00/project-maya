@@ -1621,7 +1621,24 @@ int main(int argc, char** argv) {
         } else if (a == "--vision") {
             const std::string v = val("--vision");
             if (v == "off" || v == "0") opt.mmproj_path.clear();
-        } else if (a == "--reserve-gb") opt.reserve_gb = std::atof(val("--reserve-gb").c_str());
+        } else if (a == "--reserve-gb") {
+            const std::string v = val("--reserve-gb");
+            std::vector<double> vals;
+            size_t              at = 0;
+            while (true) {
+                const size_t      comma = v.find(',', at);
+                const std::string one   = v.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+                char*             end   = nullptr;
+                const double      g     = one.empty() ? -1.0 : std::strtod(one.c_str(), &end);
+                if (one.empty() || end != one.c_str() + one.size() || !(g >= 0.0) || g > 1024.0)
+                    throw std::runtime_error("--reserve-gb needs a number of GB, 0 or more, or one value per GPU (e.g. 8,0)");
+                vals.push_back(g);
+                if (comma == std::string::npos) break;
+                at = comma + 1;
+            }
+            opt.reserve_gb      = vals.size() == 1 ? vals[0] : 0.0;
+            opt.reserve_gb_each = vals.size() > 1 ? vals : std::vector<double>();
+        }
         else if (a == "--ram-cap-gib") opt.ram_cap_gib = std::atof(val("--ram-cap-gib").c_str());
         else if (a == "--repeatable") opt.repeatable = true;
         else if (a == "--lane-parity") opt.lane_parity = true;

@@ -136,6 +136,34 @@ int main() {
         CHECK(d::uma_free(55 * GiB, tot, 5 * GiB, head) == 55 * GiB);      // (less than the headroom)
         CHECK(d::uma_free(55 * GiB, 100 * GiB, 200 * GiB, head) == 100 * GiB);
     }
+    {   // Linux AMD APU unified-memory headroom and cap: never promise more than MemAvailable - headroom
+        const uint64_t GiB = 1ull << 30, unknown = ~uint64_t{0};
+        CHECK(d::uma_headroom(64 * GiB) == 8 * GiB);        // (floor: 8 GiB on 64 GB)
+        CHECK(d::uma_headroom(128 * GiB) == 128 * GiB / 10);
+        CHECK(d::uma_headroom(192 * GiB) == 192 * GiB / 10);
+        CHECK(d::uma_headroom(unknown) == 8 * GiB);
+        CHECK(d::uma_headroom(192 * GiB, 0.0) == 0);        // (explicit 0 headroom)
+        CHECK(d::uma_headroom(192 * GiB, 16.0) == 16 * GiB);
+        const uint64_t h192 = d::uma_headroom(192 * GiB);
+        // driver reports 176 GiB GTT free, but MemAvailable is 148 GiB (desktop/tmpfs/pinned): cap to 148 - 19.2
+        CHECK(d::uma_cap_free(176 * GiB, 148 * GiB, h192) == 148 * GiB - h192);
+        // driver reports less than MemAvailable - headroom (GTT limit or existing GPU use): keep driver figure
+        CHECK(d::uma_cap_free(60 * GiB, 148 * GiB, h192) == 60 * GiB);
+        // MemAvailable below headroom -> 0 (never underflow)
+        CHECK(d::uma_cap_free(176 * GiB, 10 * GiB, h192) == 0);
+        // MemAvailable unknown -> driver figure unchanged
+        CHECK(d::uma_cap_free(176 * GiB, unknown, h192) == 176 * GiB);
+    }
+    {   // mid-load expert arena fallback: shrinks strictly below planned_slots to what fits beside reserve
+        const uint64_t MiB = 1ull << 20;
+        const size_t unit = 6750000;   // (~6.44 MiB per expert, Maya-XS)
+        CHECK(d::shrink_slots_to_fit(384, unit, 1068 * MiB, 1024 * MiB) == (int) ((44 * MiB) / unit));
+        CHECK(d::shrink_slots_to_fit(384, unit, 900 * MiB, 1024 * MiB) == 0);     // (below reserve -> CPU lane)
+        CHECK(d::shrink_slots_to_fit(384, unit, 4000 * MiB, 1024 * MiB) == 192);  // (fragmentation -> halve)
+        CHECK(d::shrink_slots_to_fit(1, unit, 4000 * MiB, 1024 * MiB) == 0);      // (1 slot fails -> 0)
+        CHECK(d::shrink_slots_to_fit(0, unit, 4000 * MiB, 1024 * MiB) == 0);
+        CHECK(d::shrink_slots_to_fit(384, 0, 4000 * MiB, 1024 * MiB) == 0);
+    }
     {   // #794: the pin took a GPU's room - near empty after it, or its free read failed after a good one
         CHECK(d::pin_took_vram(1412, 0, 256));       // (the reports: ~1.4 GB free without the pin, 0 with it)
         CHECK(d::pin_took_vram(1412, -1, 256));      // (the read failed after the pin)
@@ -145,6 +173,131 @@ int main() {
         CHECK(!d::pin_took_vram(200, 0, 256));       // (already near empty before: not the pin's doing)
         CHECK(!d::pin_took_vram(-1, 0, 256));        // (nothing to compare with)
         CHECK(!d::pin_took_vram(1412, 0, 0));        // (the check off)
+    }
+    {   // (v1.2.18) a Linux AMD APU's cap: only the shared part held to MemAvailable less headroom
+        const uint64_t GiB = 1ull << 30, unknown = ~uint64_t{0};
+        // the report: a 96 GiB BIOS carve-out, about 32 GiB left as system RAM, MemAvailable about 25 GiB: the budget
+        // stays what v1.2.16 gave (the driver's free), not MemAvailable less headroom (~17 GiB, v1.2.17's cut)
+        const uint64_t head_r = d::uma_headroom(32 * GiB);                       // (8 GiB: max(8, 10%))
+        CHECK(head_r == 8 * GiB);
+        CHECK(d::uma_cap_free_dedicated(95 * GiB, 25 * GiB, head_r, true, 96 * GiB, 1 * GiB) == 95 * GiB);
+        CHECK(d::uma_cap_free(95 * GiB, 25 * GiB, head_r) == 17 * GiB);          // (the old rule's cut, for the record)
+        CHECK(!d::uma_mostly_shared(true, 96 * GiB, 96 * GiB));                  // (dedicated: not the shared kind)
+        // Sun: a 0.5 GiB carve-out, HIP's GTT limit 176 GiB free of 189, MemAvailable 165 GiB: capped as v1.2.17
+        const uint64_t head_s = d::uma_headroom(188 * GiB);
+        const uint64_t half = GiB / 2;
+        CHECK(d::uma_cap_free_dedicated(176 * GiB, 165 * GiB, head_s, true, half, half / 4) ==
+              std::min<uint64_t>(176 * GiB, (half - half / 4) + (165 * GiB - head_s)));
+        CHECK(d::uma_cap_free_dedicated(176 * GiB, 165 * GiB, head_s, true, half, half / 4) < 160 * GiB);
+        CHECK(d::uma_mostly_shared(true, half, 189 * GiB));
+        // sysfs unreadable: no cap at all (v1.2.16's figures), and not treated as the shared kind
+        CHECK(d::uma_cap_free_dedicated(176 * GiB, 20 * GiB, head_s, false, 0, 0) == 176 * GiB);
+        CHECK(!d::uma_mostly_shared(false, 0, 189 * GiB));
+        // MemAvailable unknown: the driver's figure
+        CHECK(d::uma_cap_free_dedicated(176 * GiB, unknown, head_s, true, half, 0) == 176 * GiB);
+        // a full carve-out and no room: what the carve-out has free, never more than the driver says
+        CHECK(d::uma_cap_free_dedicated(10 * GiB, 4 * GiB, 8 * GiB, true, 96 * GiB, 90 * GiB) == 6 * GiB);
+        CHECK(d::uma_cap_free_dedicated(3 * GiB, 4 * GiB, 8 * GiB, true, 96 * GiB, 90 * GiB) == 3 * GiB);
+    }
+    {   // #918, #1774: copied-expert pin default off on Windows + NVIDIA + >1 GPU; explicit env overrides everywhere
+        using B = d::CopyPinBackend;
+        using R = d::CopyPinReason;
+        // Default (unset / empty): only Windows + NVIDIA + multi-GPU turns the pin off
+        for (const char* unset : {static_cast<const char*>(nullptr), ""}) {
+            auto r = d::copy_pin_decision(true, B::Nvidia, 2, unset);
+            CHECK(!r.pin && r.reason == R::DefaultOffWinMulti && d::copy_pin_skip_line(r) != nullptr);
+            r = d::copy_pin_decision(true, B::Nvidia, 4, unset);
+            CHECK(!r.pin && r.reason == R::DefaultOffWinMulti);
+            // Single-GPU Windows NVIDIA stays on
+            r = d::copy_pin_decision(true, B::Nvidia, 1, unset);
+            CHECK(r.pin && r.reason == R::DefaultOn && d::copy_pin_skip_line(r) == nullptr);
+            // Windows AMD and Intel stay on even with multiple GPUs
+            r = d::copy_pin_decision(true, B::Amd, 2, unset);
+            CHECK(r.pin && r.reason == R::DefaultOn);
+            r = d::copy_pin_decision(true, B::Intel, 2, unset);
+            CHECK(r.pin && r.reason == R::DefaultOn);
+            // Linux stays on across all backends and GPU counts
+            for (B be : {B::Nvidia, B::Amd, B::Intel}) {
+                for (int ng : {1, 2, 4, 8}) {
+                    r = d::copy_pin_decision(false, be, ng, unset);
+                    CHECK(r.pin && r.reason == R::DefaultOn && d::copy_pin_skip_line(r) == nullptr);
+                }
+            }
+        }
+        // Explicit DS4_COPY_PIN=1 forces pin ON everywhere, including Windows multi-GPU NVIDIA
+        for (bool win : {false, true}) {
+            for (B be : {B::Nvidia, B::Amd, B::Intel}) {
+                for (int ng : {1, 2, 4}) {
+                    auto on = d::copy_pin_decision(win, be, ng, "1");
+                    CHECK(on.pin && on.reason == R::EnvOn && d::copy_pin_skip_line(on) == nullptr);
+                    auto off = d::copy_pin_decision(win, be, ng, "0");
+                    CHECK(!off.pin && off.reason == R::EnvOff && d::copy_pin_skip_line(off) != nullptr);
+                }
+            }
+        }
+    }
+    {   // UMA / post-VRAM warm_bytes clamping and page-cache expert residency reporting
+        const uint64_t GiB = 1ull << 30, unknown = ~uint64_t{0};
+        // 128 GiB Strix Halo (shared UMA): pre-place_experts warm_bytes was 40.5 GiB, but after allocating ~99 GiB of
+        // GTT VRAM only 15 GiB of MemAvailable remains beside an 8 GiB margin -> warm_bytes clamps to 7 GiB.
+        CHECK(d::clamp_warm_bytes(41 * GiB, 15 * GiB, 8 * GiB, 41 * GiB) == 7 * GiB);
+        // If post-VRAM MemAvailable is at or below the margin, warm_bytes clamps to 0 (never negative / wrap).
+        CHECK(d::clamp_warm_bytes(41 * GiB, 6 * GiB, 8 * GiB, 41 * GiB) == 0);
+        // Discrete GPU with plenty of RAM: bounded only by actual non-VRAM expert need.
+        CHECK(d::clamp_warm_bytes(60 * GiB, 150 * GiB, 8 * GiB, 40 * GiB) == 40 * GiB);
+        // Unknown avail (~0): preserves min(warm_bytes, need).
+        CHECK(d::clamp_warm_bytes(50 * GiB, unknown, 8 * GiB, 40 * GiB) == 40 * GiB);
+        // Page-cache expert count: Linux measured mincore takes precedence and clamps to [0, cpu_experts].
+        const double blob = 9.13 * 1048576.0;   // ~9.13 MiB/expert (DeepSeek)
+        CHECK(d::page_cache_ram_experts(4492, blob, 40 * GiB, 10 * GiB, 920) == 920);
+        CHECK(d::page_cache_ram_experts(4492, blob, 40 * GiB, 10 * GiB, 9999) == 4492);
+        CHECK(d::page_cache_ram_experts(4492, blob, 40 * GiB, 10 * GiB, 0) == 0);
+        // Windows / fallback (measured_resident < 0): capped by min(warm_bytes, avail_now).
+        const int win_n = d::page_cache_ram_experts(4492, blob, 40 * GiB, 7 * GiB, -1);
+        CHECK(win_n > 750 && win_n < 850);
+        // When warm_bytes was already re-clamped to 7 GiB and 12 GiB is free, uses warm_bytes.
+        const int win_n2 = d::page_cache_ram_experts(4492, blob, 7 * GiB, 12 * GiB, -1);
+        CHECK(win_n2 == win_n);
+        // Unknown avail (~0) falls back to warm_bytes; zero cpu_experts or blob returns 0.
+        CHECK(d::page_cache_ram_experts(0, blob, 7 * GiB, 12 * GiB, -1) == 0);
+        CHECK(d::page_cache_ram_experts(4492, 0.0, 7 * GiB, 12 * GiB, -1) == 0);
+    }
+    {   // #1815: GGUF uneven TP member slices must be multiples of kGgufExpertTile (BN = 64 in mx_geometry)
+        int bad = -1;
+        // MXFP4 / IQ4_NL (blk = 32) on DeepSeek n_ff = 2304:
+        // --tp 8 gives n_ff = 288 (4.5 tiles of 64) -> rejected, bad_slice = 288
+        CHECK(!d::gguf_tp_splitb_ok(2304, 32, 8, &bad) && bad == 288);
+        // --tp 5 gives 480 / 448 and --tp 7 gives 352 / 320 -> rejected on the unaligned slice
+        CHECK(!d::gguf_tp_splitb_ok(2304, 32, 5, &bad) && bad == 480);
+        CHECK(!d::gguf_tp_splitb_ok(2304, 32, 7, &bad) && bad == 352);
+        // --tp 2 (1152), 3 (768), 4 (576), 6 (384), 9 (256) are all multiples of 64 -> accepted
+        for (int w : {1, 2, 3, 4, 6, 9}) CHECK(d::gguf_tp_splitb_ok(2304, 32, w, &bad) && bad == 0);
+        // 256-value expert types (Maya-XS/S/M, IQ1..Q4_K): every whole block is already a multiple of 64
+        for (int w = 1; w <= 9; ++w) CHECK(d::gguf_tp_splitb_ok(2304, 256, w, &bad) && bad == 0);
+        CHECK(!d::gguf_tp_splitb_ok(2304, 256, 10, &bad) && bad == 0);   // (fewer blocks than members)
+        // Fallback width simulation for --tp 8 with heads=64, o_groups=8:
+        // even mode (default): drops to 2 (1152 % 128 == 0); uneven mode: drops to 4 (576 % 64 == 0)
+        int tp_even = 8;
+        while (tp_even > 1 && (!d::gguf_tp_ff_fits(2304, 32, tp_even, false) || 64 % tp_even != 0 || 8 % tp_even != 0))
+            --tp_even;
+        CHECK(tp_even == 2);
+        int tp_uneven = 8;
+        while (tp_uneven > 1 && (!d::gguf_tp_ff_fits(2304, 32, tp_uneven, true) || 64 % tp_uneven != 0 || 8 % tp_uneven != 0))
+            --tp_uneven;
+        CHECK(tp_uneven == 4);
+        // DS4_TP_SHARES: catches unaligned member slices and accepts valid 64-aligned ones
+        const int s_bad8[8] = {1, 1, 1, 1, 1, 1, 1, 1};           // 288 each -> invalid
+        CHECK(!d::gguf_tp_shares_ok(2304, 32, s_bad8, 8, &bad) && bad == 288);
+        const int s_ok8[8] = {5, 5, 5, 5, 4, 4, 4, 4};            // 320 / 256 -> valid (sum 36, unit 64)
+        CHECK(d::gguf_tp_shares_ok(2304, 32, s_ok8, 8, &bad) && bad == 0);
+        const int s_bad2[2] = {5, 3};                             // 1440 / 864 -> invalid (sum 8, unit 288)
+        CHECK(!d::gguf_tp_shares_ok(2304, 32, s_bad2, 2, &bad) && bad == 1440);
+        const int s_ok2[2] = {3, 1};                              // 1728 / 576 -> valid (sum 4, unit 576)
+        CHECK(d::gguf_tp_shares_ok(2304, 32, s_ok2, 2, &bad) && bad == 0);
+        const int s_zero[2] = {2, 0};                             // non-positive weight -> invalid (bad = 0)
+        CHECK(!d::gguf_tp_shares_ok(2304, 32, s_zero, 2, &bad) && bad == 0);
+        // With explicit 8-way DS4_TP_SHARES present, width 8 passes the top-level ff check so the shares validator runs
+        CHECK(d::gguf_tp_ff_fits(2304, 32, 8, true, true));
     }
     if (fails == 0) std::printf("ds4 prompt / memory rules: ok\n");
     return fails == 0 ? 0 : 1;

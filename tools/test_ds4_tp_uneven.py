@@ -87,6 +87,51 @@ class TpUneven(unittest.TestCase):
             self.assertIn(f'std::getenv("DS4_{name}")', src)
             self.assertIn(f"`MAYA_DS4_{name}`", (ROOT / "docs/SETTINGS.md").read_text())
 
+    def test_1815_gguf_tp_tile_check_and_error_message(self):
+        """#1815: uneven GGUF TP slices against BN = 64 are caught at start-up and the GGUF path reports gguf win_experts."""
+        src = (ROOT / "src/ds4/ds4_model.cu").read_text()
+        self.assertIn('err = lay.fmt == gg::kFmtMXFP4 ? "gguf win_experts failed" : "exl3 win_experts failed";', src)
+        self.assertIn("maya::ds4::gguf_tp_ff_fits(", src)
+        self.assertIn("maya::ds4::gguf_tp_shares_ok(", src)
+        self.assertIn("maya::ds4::kGgufExpertTile", src)
+        # Compile splitb alongside ds4_prompt_mem.hpp to verify gguf_tp_splitb_ok agrees with splitb on every member.
+        check_cpp = (
+            '#include "' + str(ROOT / "src/ds4/ds4_prompt_mem.hpp").replace("\\", "/") + '"\n'
+            + engine_split_source()
+            + r"""
+#include <cstdio>
+int main() {
+    const int cases[][2] = {{2304, 32}, {2304, 256}, {2048, 32}, {1536, 32}, {2560, 256}};
+    int fails = 0;
+    for (const auto& c : cases) {
+        for (int np = 2; np <= 9 && np <= c[0] / c[1]; ++np) {
+            bool all_aligned = true;
+            for (int rot = 0; rot < np; ++rot)
+                for (int p = 0; p < np; ++p) {
+                    int off = 0, n = 0;
+                    splitb(c[0], c[1], np, p, off, n, rot);
+                    if (n <= 0 || n % maya::ds4::kGgufExpertTile != 0) all_aligned = false;
+                }
+            int bad = 0;
+            const bool ok = maya::ds4::gguf_tp_splitb_ok(c[0], c[1], np, &bad);
+            if (ok != all_aligned) {
+                std::printf("MISMATCH n_ff=%d blk=%d np=%d ok=%d aligned=%d bad=%d\n",
+                            c[0], c[1], np, (int) ok, (int) all_aligned, bad);
+                ++fails;
+            }
+        }
+    }
+    return fails ? 1 : 0;
+}
+"""
+        )
+        with tempfile.TemporaryDirectory() as d:
+            cpp, exe = Path(d) / "tp-tile-test.cpp", Path(d) / "tp-tile-test"
+            cpp.write_text(check_cpp)
+            subprocess.run(["c++", "-std=c++17", "-O1", str(cpp), "-o", str(exe)], check=True, timeout=120)
+            out = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(out.returncode, 0, out.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

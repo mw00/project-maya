@@ -51,6 +51,52 @@ class HipSetupTests(unittest.TestCase):
         self.a = SimpleNamespace(backend="hip", gpu=0, gpus=None, no_vision=False, env=[],
                                  port=8099, host=None, api_key=None, gguf_dir=None)
 
+    def test_layout_calibration_isolates_learned_files_and_saves_only_the_winner(self):
+        cfg = self.root / "config.json"
+        pack = self.root / "pack"
+        pack.mkdir()
+        (pack / "expert-profile.bin").write_bytes(b"old")
+        (pack / "lane-times.txt").write_text("old")
+        cfg.write_text(json.dumps({
+            "backend": "hip", "gpu": [2], "tokenizer": str(pack), "exe": "maya-ds4", "cwd": str(self.root),
+            "args": ["--pack", str(pack), "--max-context", "65536", "--reserve-mib", "1536"],
+            "env": {maya.VRAM_RESERVE_SETUP: "0", "KEEP": "1"}, "installer": {"family": "deepseek"}}))
+        cards = [self.gpus[0], dict(index=2, arch="gfx1151", integrated=True, vram_gb=96)]
+        seen = []
+
+        def measure(start, chats, prompts, warm, label, say):
+            args, env, cwd, log = start
+            seen.append(env["HIP_VISIBLE_DEVICES"])
+            self.assertEqual(env["MAYA_DS4_LAYOUT_PROBE"], "1")
+            self.assertEqual(args[args.index("--reserve-mib") + 1], "1536")
+            prof = Path(args[args.index("--expert-profile") + 1])
+            self.assertEqual(prof.parent, log.parent)
+            self.assertEqual(prof.read_bytes(), b"old")
+            prof.write_bytes(b"new")
+            lane = Path(env["DS4_LANE_CAL"])
+            self.assertEqual(lane.parent, log.parent)
+            lane.write_text("new")
+            faster = env.get("DS4_HELPER") == "1"
+            lines = ["INFO helper_gpu=1 helper_slots=100", "helper prompt path ready"] if faster else []
+            return {"engine_lines": lines, "reused": 0, "reads": {2048: [80 if faster else 70]},
+                    "answers": [{"produced": 256, "decode_ms": 5000 if faster else 8000}]}
+
+        with (patch.object(maya, "busy_skip", return_value=False),
+              patch.object(maya.CAL4, "load_tokenizer"), patch.object(maya, "bench_prompt_text", return_value="doc"),
+              patch.object(maya.MB, "plan_prompts", return_value=({2048: [[1]]}, [2])),
+              patch.object(maya.MB, "run_session", side_effect=measure), patch.object(maya, "say")):
+            maya.ds4_layout_step(cfg, cards)
+        self.assertEqual(seen, ["2", "0", "0,2", "0,2", "2", "0,2"])
+        self.assertEqual((pack / "expert-profile.bin").read_bytes(), b"old")
+        self.assertEqual((pack / "lane-times.txt").read_text(), "old")
+        chosen = json.loads(cfg.read_text())
+        self.assertEqual(chosen["gpu"], [0, 2])
+        self.assertEqual(chosen["env"]["DS4_HELPER"], "1")
+        self.assertEqual(chosen["env"]["KEEP"], "1")
+        self.assertNotIn("DS4_LANE_CAL", chosen["env"])
+        self.assertNotIn("MAYA_DS4_LAYOUT_PROBE", chosen["env"])
+        self.assertEqual(chosen["installer"]["ds4_layout"]["kind"], "helper")
+
     def test_selects_larger_supported_discrete_card(self):
         self.a.gpu = None
         # Two supported AMD cards: recommends both together (larger first); picking option 1 selects the larger card alone.
@@ -62,6 +108,26 @@ class HipSetupTests(unittest.TestCase):
         with patch.object(maya, "choose", return_value=1):
             pc = maya.check_pc(self.a)
         self.assertEqual(pc["gpus"], [self.gpus[1]])
+
+    def test_ds4_calibration_builds_for_all_gpus_and_respects_overrides(self):
+        self.a.ds4_calibrate_layout = True
+        self.a.gpu = None
+        self.a.yes = True
+        for gb in (1, 96, 128):
+            apu = dict(index=3, arch="gfx1151", integrated=True, name="Processor", vram_gb=gb)
+            for cards in ([apu], [*self.gpus[:2], apu], self.gpus[:2]):
+                with patch.object(maya.S, "amd_gpus", return_value=cards), patch.object(maya, "ds4_tensile_paths"):
+                    pc = maya.check_hip_pc(self.a, ds4=True, layout_eligible=True)
+                self.assertEqual("ds4_layout" in pc, len(cards) == 3)
+                if "ds4_layout" in pc:
+                    self.assertEqual(pc["gpus"], [apu])
+                    self.assertEqual(pc["archs"], sorted(g["arch"] for g in cards))
+        with patch.object(maya.S, "amd_gpus", return_value=[*self.gpus[:2], apu]):
+            self.assertNotIn("ds4_layout", maya.check_hip_pc(self.a, ds4=True))
+            self.a.gpu = 1
+            pc = maya.check_hip_pc(self.a, ds4=True, layout_eligible=True)
+            self.assertNotIn("ds4_layout", pc)
+            self.assertEqual(pc["gpus"], [self.gpus[1]])
 
     def test_choose_hip_gpus_discrete_and_apu_pair(self):
         # Sun layout: 0 = Gorgon Halo (gfx1151 APU), 1 = RX 7900 XTX (gfx1100 24 GB)
@@ -84,6 +150,13 @@ class HipSetupTests(unittest.TestCase):
             a.ik2_quant = None
             pc_hy4 = maya.check_pc(a, "hy4")
             self.assertEqual([g["index"] for g in pc_hy4["gpus"]], [1, 0])
+            # DeepSeek beside a discrete card recommends the unified-memory APU alone [0], offering [1, 0] and [1]
+            asked = []
+            with patch.object(maya, "choose", side_effect=lambda t, i, rows, d, y: asked.append(rows) or d):
+                pc_ds4 = maya.check_pc(a, "deepseek", gguf=True, ds4_quant="1214-maya-xs")
+            self.assertEqual([g["index"] for g in pc_ds4["gpus"]], [0])
+            self.assertEqual(asked[0][0][1], "recommended")
+            self.assertIn("together (layer split)", asked[0][1][0])
 
     def test_versioned_llvm_slot_is_found(self) -> None:
         """Gentoo's versioned LLVM slots count as ROCm's compiler."""
@@ -1423,6 +1496,9 @@ class LinuxRocmTensileTests(unittest.TestCase):
             lib.mkdir(parents=True)
             (lib / "TensileLibrary.dat").touch()
             self.assertEqual(maya.rocm_tensile_missing(self.rocm, ["gfx1100"]), ([], None))
+            # An explicit ROCBLAS_TENSILE_LIBPATH pointing at a nonexistent folder must be flagged.
+            bad = self.root / "no-such-rocblas-dir"
+            self.assertEqual(maya.rocm_tensile_missing(self.rocm, ["gfx1151"], str(bad)), (["gfx1151"], bad))
 
     def test_distro_and_core_subpaths_and_env_override(self):
         distro = self.rocm / "lib/x86_64-linux-gnu/rocblas/library"
@@ -1470,6 +1546,42 @@ class LinuxRocmTensileTests(unittest.TestCase):
             a.env = [f"ROCBLAS_TENSILE_LIBPATH={overlay}"]
             maya.check_hip_pc(a)
             self.assertFalse(any("ROCBLAS_TENSILE_LIBPATH" in w for w in warns), warns)
+
+    def test_ds4_nested_tensile_default_and_overlay(self):
+        a = SimpleNamespace(env=["OTHER=1"])
+        overlay = self.root / "overlay"
+        for root in [self.rocm / "lib/hipblaslt/library", overlay]:
+            (root / "gfx1200").mkdir(parents=True)
+            (root / "gfx1200/TensileLibrary_lazy_gfx1200.dat.zlib").write_bytes(b"compressed")
+            (root / "TensileLibrary_lazy_gfx1151.dat").write_bytes(b"flat")
+        a.env.append(f"ROCBLAS_TENSILE_LIBPATH={overlay}")
+        with patch.object(Path, "home", return_value=self.root), patch.dict(os.environ, {}, clear=True):
+            maya.ds4_tensile_paths(a, self.rocm, ["gfx1200", "gfx1151"])
+        env = maya.parse_env(a.env)
+        self.assertEqual(env["OTHER"], "1")
+        for k in ["ROCBLAS_TENSILE_LIBPATH", "HIPBLASLT_TENSILE_LIBPATH"]:
+            path = Path(env[k])
+            self.assertEqual((path / "TensileLibrary_lazy_gfx1200.dat.zlib").read_bytes(), b"compressed")
+            self.assertEqual((path / "TensileLibrary_lazy_gfx1151.dat").read_bytes(), b"flat")
+        (overlay / "gfx1200/TensileLibrary_lazy_gfx1151.dat").write_bytes(b"different")
+        with self.assertRaises(ValueError):
+            maya.rocm_tensile_flat_dir(overlay, self.root / "bad")
+
+    def test_rocm_tensile_flat_dir(self):
+        nested = self.root / "hipblaslt_nested"
+        (nested / "gfx1100").mkdir(parents=True)
+        (nested / "gfx1151").mkdir(parents=True)
+        (nested / "gfx1100" / "TensileLibrary_lazy_gfx1100.dat").write_bytes(b"1100")
+        (nested / "gfx1151" / "TensileLibrary_lazy_gfx1151.dat").write_bytes(b"1151")
+        out = self.root / "flat_out"
+        flat = maya.rocm_tensile_flat_dir(nested, out, ["gfx1100", "gfx1151"])
+        self.assertEqual(flat, out)
+        self.assertTrue((out / "TensileLibrary_lazy_gfx1100.dat").is_symlink())
+        self.assertTrue((out / "TensileLibrary_lazy_gfx1151.dat").is_symlink())
+        # Already-flat dir returns None (no-op)
+        self.assertIsNone(maya.rocm_tensile_flat_dir(out, self.root / "flat_out2", ["gfx1100"]))
+        # Missing dir returns None
+        self.assertIsNone(maya.rocm_tensile_flat_dir(self.root / "no_such_dir", self.root / "flat_out3"))
 
 
 if __name__ == "__main__":

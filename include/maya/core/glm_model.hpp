@@ -729,6 +729,7 @@ public:
     void fast_prov_resolve(bool wait);
     void win_prov_commit(int keep);                        // a part's prov_commit and its keep (window_commit, win_pipe_end)
     unsigned int win_serial_ = 0;                          // the head: the pipelined windows begun (gf::ProvLog's serial)
+    bool helper_chain_ok(std::string& err) const;          // Checks all split parts for a sticky helper failure.
     int fast_sample(maya::kernels::SamplerParams& sp, std::string& err);   // this half's logits, sampled on its stream
     int fast_sample_verify(maya::kernels::SamplerParams& sp, std::string& err);   // speculative sampling's verify
     int64_t ram_budget_ = -1;                              // bytes of pinned RAM tier for this half (-1: derive)
