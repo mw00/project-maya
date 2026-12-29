@@ -3179,20 +3179,31 @@ struct Model::Impl {
     // GPU's PCIe link beside a window's all-reduces they slowed each ~6x (a decode capture's 1405 all-reduces: ~190 us
     // after the last member's arrival with a copy under way on a member, ~29 without).  A device's turn over: its
     // last layer of a window (idle_ev, idle_win the window).  The head's group is idle from the tick on (the next
-    // window starts with the first group), so its copies go at once; another group's once its part of a window after
-    // the tick is done.  DS4_COPY_IDLE=0: every copy at once
+    // window starts with the first group), so its copies go at once except during active drafting on multi-group
+    // pipelines (best-effort pause on head_dev's group and DSpark block GPUs); another group's once its part of a
+    // window after the tick is done.  DS4_COPY_IDLE=0: every copy at once
     std::vector<cudaEvent_t> idle_ev;
     std::unique_ptr<std::atomic<unsigned>[]> idle_win;
     // (before an EXL3 lend: the cache's held copies - swaps and recent-slot fills - go now, not at their device's turn,
     //  which no prompt brings: the drains wait for every one of them)
     std::atomic<bool> copy_flush{false};
+    std::atomic<bool> draft_busy{false};
+    struct DraftBusyGuard {
+        std::atomic<bool>& flag;
+        explicit DraftBusyGuard(std::atomic<bool>& f) : flag(f) { flag.store(true, std::memory_order_release); }
+        ~DraftBusyGuard() { flag.store(false, std::memory_order_release); }
+    };
     // (back_grp: the group that takes the trunk's last layers after another group's, DS4_SPLIT's n@g - the head's
     //  group then, but idle between its two runs of layers, while that other group works: its turn over there)
     int back_grp = -1;
     bool copy_open(int di, unsigned w) const {
         const int gi = devs[(size_t) di].grp;
-        if (idle_ev.empty() || (gi == devs[(size_t) head_dev].grp && gi != back_grp) ||
-            copy_flush.load(std::memory_order_acquire))
+        if (idle_ev.empty() || copy_flush.load(std::memory_order_acquire))
+            return true;
+        if (groups.size() > 1 && draft_busy.load(std::memory_order_acquire) &&
+            (gi == devs[(size_t) head_dev].grp || block_dev(di)))
+            return false;
+        if (gi == devs[(size_t) head_dev].grp && gi != back_grp)
             return true;
         const unsigned iw = idle_win[(size_t) di].load(std::memory_order_acquire);
         return (int) (iw - w) > 0 && (int) (iw - win_now.load(std::memory_order_acquire)) >= 0;
@@ -24388,6 +24399,7 @@ struct Model::Impl {
     // running product at least cum_min) - the lazy head stops where it stops, but not before min_n rows
     bool draft_(int y, std::vector<int>& out, std::vector<float>& conf, std::string& err, int max_n = 0,
                 float conf_min = 0.0f, float cum_min = 0.0f, int min_n = 0) {
+        DraftBusyGuard draft_guard(draft_busy);
         head_defer_pending = false;
         PriorScope ps(prior_now, route_prior);   // (the DSpark blocks route through layer() too)
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
@@ -25468,6 +25480,7 @@ struct Model::Impl {
     }
     bool draft_multi_(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
                       std::vector<std::vector<float>>& conf, std::string& err) {
+        DraftBusyGuard draft_guard(draft_busy);
         PriorScope ps(prior_now, route_prior);
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank, NR = n * T;
         WinPlan dp;   // (the rows: conversation sv[c]'s block at rows c * T .., its positions pos ..)
