@@ -29,6 +29,11 @@ bool gemm_f16(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, 
 bool gemm_loose_f16(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int ldx, int t, uint16_t* y16,
                     int ldy);
 
+/// Strided-batched W^T x over H heads: A (k x n col-major, head stride sa), B (k x t, stride sb), C (n x t, stride sc).
+/// Faster than H separate gemm calls on CDNA2 when each head alone leaves the CU under-occupied.
+bool gemm_heads(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int ldx, int t, float* y, int ldy,
+                int H, long long sa, long long sb, long long sc);
+
 constexpr int kMinRows = 64;   // (fewer: the BLAS's own GEMV-like kernels)
 
 /// The file the picks are kept in (the pack's lt-picks.txt, or MAYA_DS4_LT_STORE's): each line a GPU kind and hipBLASLt
