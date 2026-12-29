@@ -74,9 +74,21 @@ class SafeTensors:
         for fn in primary + others:
             p = d / fn
             with p.open("rb") as f:
-                n = struct.unpack("<Q", f.read(8))[0]
-                h = json.loads(f.read(n))
+                head = f.read(8)
+                if len(head) < 8:
+                    raise ValueError(f"{fn}: {len(head)} bytes - not a safetensors file")
+                (n,) = struct.unpack("<Q", head)
+                if n > 256 * 1024 * 1024:
+                    raise ValueError(f"{fn}: the header claims {n} bytes - not a safetensors file")
+                hb = f.read(n)
+                if len(hb) < n:
+                    raise ValueError(f"{fn}: the header ends early ({len(hb)} of {n} bytes)")
+                try:
+                    h = json.loads(hb)
+                except ValueError as e:
+                    raise ValueError(f"{fn}: the header is not JSON ({e})") from None
             base = 8 + n
+            fsize = p.stat().st_size
             self.files.append(fn)
             for k, v in h.items():
                 if k == "__metadata__" or k in self.t:
@@ -84,6 +96,9 @@ class SafeTensors:
                 if fn in primary and ix.get(k) not in (None, fn):
                     continue
                 s, e = v["data_offsets"]
+                if s < 0 or e < s or base + e > fsize:
+                    raise ValueError(f"{fn}: {k}'s bytes [{s}, {e}) run past the file's {fsize - base} "
+                                     f"data bytes - the file is truncated or corrupt")
                 self.t[k] = (fn, v["dtype"], list(v["shape"]), base + s, e - s)
             self.mm[fn] = np.memmap(p, dtype=np.uint8, mode="r")
 

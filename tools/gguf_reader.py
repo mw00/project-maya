@@ -86,20 +86,37 @@ class GGUFFile:
 
     # ------------------------------------------------------------------ internals
     def _parse(self, fh) -> None:
-        magic = struct.unpack("<I", fh.read(4))[0]
+        magic_b = fh.read(4)
+        if len(magic_b) < 4:
+            raise ValueError(f"{self.path.name}: {len(magic_b)} bytes - not a GGUF file")
+        magic = struct.unpack("<I", magic_b)[0]
         if magic != GGUF_MAGIC:
             raise ValueError(f"{self.path.name}: not a GGUF file (magic {magic:#x})")
-        self.version, n_tensors, n_kv = struct.unpack("<IQQ", fh.read(20))
+        fixed = fh.read(20)
+        if len(fixed) < 20:
+            raise ValueError(f"{self.path.name}: the header ends early ({len(fixed) + 4} of 24 bytes)")
+        self.version, n_tensors, n_kv = struct.unpack("<IQQ", fixed)
         if self.version != 3:
             raise ValueError(f"{self.path.name}: GGUF v{self.version}, this reader handles v3")
         for _ in range(n_kv):
             key = self._str(fh)
-            self.metadata[key] = self._value(fh)
+            self.metadata[key] = self._value(fh, key)
         for _ in range(n_tensors):
             name = self._str(fh)
-            (n_dims,) = struct.unpack("<I", fh.read(4))
-            shape = list(struct.unpack(f"<{n_dims}Q", fh.read(8 * n_dims)))
-            type_id, offset = struct.unpack("<IQ", fh.read(12))
+            ndb = fh.read(4)
+            if len(ndb) < 4:
+                raise ValueError(f"{self.path.name}: the header ends inside {name}'s dimension count")
+            (n_dims,) = struct.unpack("<I", ndb)
+            if n_dims > 8:
+                raise ValueError(f"{self.path.name}: {name} claims {n_dims} dimensions - not a GGUF file")
+            dims = fh.read(8 * n_dims)
+            if len(dims) < 8 * n_dims:
+                raise ValueError(f"{self.path.name}: the header ends inside {name}'s shape")
+            shape = list(struct.unpack(f"<{n_dims}Q", dims))
+            tail = fh.read(12)
+            if len(tail) < 12:
+                raise ValueError(f"{self.path.name}: the header ends inside {name}'s tensor info")
+            type_id, offset = struct.unpack("<IQ", tail)
             self.tensors.append(TensorInfo(name, shape, type_id,
                                            GGML_TYPES.get(type_id, f"type{type_id}"), offset))
         align = self.metadata.get("general.alignment")
@@ -110,30 +127,57 @@ class GGUFFile:
         self._data_start = (pos + self.alignment - 1) // self.alignment * self.alignment
 
     def _str(self, fh) -> str:
-        (n,) = struct.unpack("<Q", fh.read(8))
+        lb = fh.read(8)
+        if len(lb) < 8:
+            raise ValueError(f"{self.path.name}: the header ends inside a string's length")
+        (n,) = struct.unpack("<Q", lb)
+        if n > (1 << 31):   # (a key or a value claiming gigabytes is not a GGUF file - read(n) would be a bare
+            raise ValueError(f"{self.path.name}: a string claims {n} bytes - not a GGUF file")   # MemoryError)
         b = fh.read(n)
         if len(b) < n:   # (a cut file: its header ends early)
             raise ValueError(f"{self.path.name}: the header ends inside a string")
         return b.decode("utf-8", "replace")
 
-    def _value(self, fh):
-        (t,) = struct.unpack("<I", fh.read(4))
+    def _value(self, fh, key: str):
+        tb = fh.read(4)
+        if len(tb) < 4:
+            raise ValueError(f"{self.path.name}: the header ends inside {key}'s value type")
+        (t,) = struct.unpack("<I", tb)
+        if t not in GGUF_META:
+            raise ValueError(f"{self.path.name}: {key}'s value has the unknown type id {t}")
         name, size = GGUF_META[t]
         if name == "string":
             return self._str(fh)
         if name == "array":
-            (et,) = struct.unpack("<I", fh.read(4))
-            (count,) = struct.unpack("<Q", fh.read(8))
+            eb = fh.read(4)
+            if len(eb) < 4:
+                raise ValueError(f"{self.path.name}: the header ends inside {key}'s array element type")
+            (et,) = struct.unpack("<I", eb)
+            if et not in GGUF_META:
+                raise ValueError(f"{self.path.name}: {key}'s array has the unknown element type id {et}")
             ename, esize = GGUF_META[et]
+            if ename == "array":
+                raise ValueError(f"{self.path.name}: {key}'s array elements are themselves arrays")
+            count_b = fh.read(8)
+            if len(count_b) < 8:
+                raise ValueError(f"{self.path.name}: the header ends inside {key}'s array")
+            (count,) = struct.unpack("<Q", count_b)
+            if count > (1 << 31):
+                raise ValueError(f"{self.path.name}: {key}'s array claims {count} elements - not a GGUF file")
             if ename == "string":
                 return [self._str(fh) for _ in range(count)]
             fmt = {"u8": "B", "i8": "b", "u16": "H", "i16": "h", "u32": "I", "i32": "i",
                    "f32": "f", "bool": "?", "u64": "Q", "i64": "q", "f64": "d"}[ename]
             raw = fh.read(esize * count)
+            if len(raw) < esize * count:
+                raise ValueError(f"{self.path.name}: the header ends inside {key}'s array")
             return list(struct.unpack(f"<{count}{fmt}", raw))
         fmt = {"u8": "B", "i8": "b", "u16": "H", "i16": "h", "u32": "I", "i32": "i",
                "f32": "f", "bool": "?", "u64": "Q", "i64": "q", "f64": "d"}[name]
-        return struct.unpack(f"<{fmt}", fh.read(size))[0]
+        raw = fh.read(size)
+        if len(raw) < size:
+            raise ValueError(f"{self.path.name}: the header ends inside {key}'s value")
+        return struct.unpack(f"<{fmt}", raw)[0]
 
     # ------------------------------------------------------------------ helpers
     def by_type(self) -> dict[str, int]:
