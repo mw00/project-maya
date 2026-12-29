@@ -30,7 +30,7 @@ if(MAYA_GLIMMER)
   string(REPLACE "\\" "" GLIMMER_VERSION "${GLIMMER_VERSION}")
 
   # 1. Pure-host protocol & CLI library (zero GPU deps; always built for host tests)
-  add_library(glimmer_proto STATIC "${_gl_src}/glimmer_protocol.cpp")
+  add_library(glimmer_proto STATIC "${_gl_src}/glimmer_protocol.cpp" "${_gl_src}/glimmer_sched.cpp")
   set_target_properties(glimmer_proto PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     CXX_STANDARD 20

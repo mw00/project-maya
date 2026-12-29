@@ -8,6 +8,7 @@
 
 #include "core/kv_pool.h"
 #include "glimmer_protocol.h"
+#include "glimmer_sched.h"
 
 using namespace glimmer;
 
@@ -180,6 +181,63 @@ static void test_kv_pool_default()
   check(kv_tokens_auto(8192, 0, page, plenty) == 8192, "kv default: no lanes given is one");
 }
 
+static void test_kv_sched()
+{
+  /* 16 pages of 512 tokens. reading: {reading, pos, prompt, pages, age} */
+  KvPlan p{16, 512, {}};
+  uint32_t streak = 0;
+  check(kv_prompt_fits_pool(p, 16 * 512 - 1), "sched: a prompt and its first token fill the pool");
+  check(!kv_prompt_fits_pool(p, 16 * 512), "sched: no page for the first token");
+  check(kv_pick_waiting(p, {}, streak) == -1, "sched: nothing waits");
+  check(kv_pick_waiting(p, {4950}, streak) == 0, "sched: an empty pool admits");
+
+  p.lanes = {{true, 0, 4950, 0, 1}};
+  check(kv_pick_waiting(p, {4950}, streak) == -1, "sched: a prompt being read keeps its pages");
+  check(kv_pick_waiting(p, {2000}, streak) == 0, "sched: a shorter one fits beside it");
+  p.lanes = {{false, 5000, 4950, 10, 1}};
+  check(kv_pick_waiting(p, {5 * 512 - 1}, streak) == 0, "sched: five pages beside ten and a reserve");
+  check(kv_pick_waiting(p, {5 * 512}, streak) == -1, "sched: an answering lane's next page is kept");
+
+  streak = 0;
+  for (uint32_t i = 0; i < kBackfillStreakMax; i++)
+    check(kv_pick_waiting(p, {4950, 4000, 100}, streak) == 2, "sched: a short one goes ahead of the blocked");
+  check(kv_pick_waiting(p, {4950, 4000, 100}, streak) == -1, "sched: but not forever");
+  p.lanes.clear();
+  check(kv_pick_waiting(p, {4950, 100}, streak) == 0 && streak == 0, "sched: then the first");
+
+  p.lanes = {{false, 5000, 4950, 10, 1}, {true, 1024, 4950, 2, 2}};
+  check(kv_piece(p, p.lanes[1], 2048, 0) == 3 * 512, "sched: a piece up to the free pages less the reserve");
+  check(kv_piece(p, p.lanes[1], 2048, 3) == 0, "sched: pages this step already promised");
+  check(kv_piece(p, p.lanes[1], 100, 0) == 100, "sched: a piece that fits is whole");
+  p.lanes[1].pos = 1000;
+  check(kv_piece(p, p.lanes[1], 2048, 3) == 24, "sched: the rest of a page held costs none");
+  check(kv_need(p, p.lanes[1], 25) == 1 && kv_need(p, p.lanes[1], 24) == 0, "sched: pages for more tokens");
+
+  /* full pool, an answer on a page's edge */
+  p.lanes = {{false, 4096, 4000, 8, 1}, {true, 1024, 4000, 4, 2}, {true, 512, 4000, 4, 3}};
+  check(kv_pick_victim(p) == 2, "sched: the youngest reading lane goes back");
+  p.lanes[0].pos = 4000;
+  check(kv_pick_victim(p) == -1, "sched: room in the page held: no victim");
+  p.lanes = {{false, 4096, 4000, 8, 7}, {false, 4000, 4000, 8, 9}};
+  check(kv_pick_victim(p) == 1, "sched: no lane reads: the youngest answer");
+  p.lanes = {{true, 4096, 5000, 8, 1}, {true, 4096, 5000, 8, 2}};
+  check(kv_pick_victim(p) == 1, "sched: readers alone and stuck: the youngest");
+  p.lanes = {{true, 4096, 5000, 8, 1}};
+  check(kv_pick_victim(p) == -1, "sched: a reader with room goes on");
+  check(kv_pick_victim(KvPlan{0, 512, {{false, 4096, 4000, 0, 1}}}) == -1, "sched: no pool, no victim");
+
+  /* two answers at a page's end, one page free past their own tokens */
+  p.lanes = {{false, 510, 500, 1, 1}, {false, 1022, 500, 2, 2}};
+  p.total = 4;
+  const float conf[2][4] = {{0.9f, 0.9f, 0.9f, 0.9f}, {0.9f, 0.5f, 0.5f, 0.5f}};
+  uint32_t take[2] = {4, 4};
+  kv_trim_drafts(p, &conf[0][0], 4, take);
+  check(take[0] == 4 && take[1] == 1, "sched: the least likely drafts give way");
+  uint32_t fits[2] = {1, 1};
+  kv_trim_drafts(p, &conf[0][0], 4, fits);
+  check(fits[0] == 1 && fits[1] == 1, "sched: drafts in a held page stay");
+}
+
 int main()
 {
   test_cli();
@@ -187,6 +245,7 @@ int main()
   test_formatters();
   test_draft_widths();
   test_kv_pool_default();
+  test_kv_sched();
   if (g_fail)
   {
     std::fprintf(stderr, "[test_glimmer_protocol] %d FAILED\n", g_fail);
