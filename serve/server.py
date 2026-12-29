@@ -7838,6 +7838,26 @@ def make_handler(svc: Service):
             self._client_watch = None
             super().handle_one_request()
 
+        def parse_request(self):
+            if not super().parse_request():
+                return False
+            if getattr(self.headers, "defects", None):
+                self.close_connection = True          # a colon-less or malformed header line (the base parser drops it)
+                self.send_error(400, "malformed request headers")
+                return False
+            if any("\r" in str(v) or "\n" in str(v) for _, v in self.headers.items()):
+                self.close_connection = True          # (an obs-fold continuation line: RFC 9112 forbids; a strict
+                self.send_error(400, "malformed request headers")   # proxy may read the folded line differently)
+                return False
+            if self.request_version == "HTTP/1.1":
+                hosts = self.headers.get_all("Host") or []
+                host = hosts[0].strip() if len(hosts) == 1 else ""
+                if not host or any(ch.isspace() or ord(ch) < 32 or ch in "/\\" for ch in host):
+                    self.close_connection = True      # RFC 9112: one non-empty Host on every HTTP/1.1 request
+                    self.send_error(400, "invalid Host header")
+                    return False
+            return True
+
         def log_message(self, fmt, *args):
             pass
 

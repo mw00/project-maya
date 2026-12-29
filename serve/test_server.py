@@ -4530,6 +4530,55 @@ class Http11Streaming(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_http11_requests_need_a_valid_host_and_clean_header_lines(self):
+        # RFC 9112: an HTTP/1.1 request needs exactly one non-empty Host, and a header line must have its colon (the
+        # base parser silently drops a colon-less line - a strict proxy reads the headers differently)
+        import socket
+        cases = [
+            ("no Host", b"GET /health HTTP/1.1\r\n\r\n", 400),
+            ("two Host", b"GET /health HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", 400),
+            ("empty Host", b"GET /health HTTP/1.1\r\nHost:\r\n\r\n", 400),
+            ("Host with space", b"GET /health HTTP/1.1\r\nHost: a b\r\n\r\n", 400),
+            ("line without a colon", b"GET /health HTTP/1.1\r\nHost: a\r\nBadHeader\r\nX: y\r\n\r\n", 400),
+            ("HTTP/1.0 may omit Host", b"GET /health HTTP/1.0\r\n\r\n", 200),
+            ("plain", b"GET /health HTTP/1.1\r\nHost: a\r\n\r\n", 200),
+        ]
+        for name, req, want in cases:
+            with self.subTest(name):
+                with socket.create_connection(("127.0.0.1", self.port), timeout=10) as s:
+                    s.sendall(req)
+                    data = b""
+                    while b"\r\n\r\n" not in data:
+                        chunk = s.recv(65536)
+                        if not chunk:
+                            break
+                        data += chunk
+                status = data.split(b"\r\n", 1)[0]
+                self.assertIn(f" {want} ".encode(), status, (name, data[:120]))
+
+
+    def test_obs_fold_continuation_lines_are_refused(self):
+        # RFC 9112 forbids obs-fold (a header line starting with space continues the one before); a strict proxy may
+        # read such a folded line differently (the header it hides is ignored here)
+        import socket
+        cases = [
+            ("obs-fold X-Foo", b"GET /health HTTP/1.1\r\nHost: a\r\nX-Foo: y\r\n Z: w\r\n\r\n", 400),
+            ("folded Content-Length", b"POST /v1/chat/completions HTTP/1.1\r\nHost: a\r\nContent-Type: application/json\r\n"
+                                      b"X: y\r\n Content-Length: 2\r\nConnection: close\r\n\r\n{}", 400),
+            ("plain", b"GET /health HTTP/1.1\r\nHost: a\r\nX-Foo: y\r\n\r\n", 200),
+        ]
+        for name, req, want in cases:
+            with self.subTest(name):
+                with socket.create_connection(("127.0.0.1", self.port), timeout=10) as s:
+                    s.sendall(req)
+                    data = b""
+                    while b"\r\n\r\n" not in data:
+                        chunk = s.recv(65536)
+                        if not chunk:
+                            break
+                        data += chunk
+                self.assertIn(f" {want} ".encode(), data.split(b"\r\n", 1)[0], (name, data[:120]))
+
     def test_pp_keepalive_throttling(self):
         class RapidPingEngine(MockEngine):
             def generate(self, ids, max_new, sampling, cancel, embeddings=None):
