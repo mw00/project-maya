@@ -16,6 +16,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import mcp_fake_server as fake  # noqa: E402
@@ -255,6 +256,54 @@ class HttpClientFaults(unittest.TestCase):
                 t.request("tools/list", {}, 2)
             with self.assertRaises(McpError):
                 t.notify("notifications/initialized")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
+    def test_oversized_json_answer_is_an_mcp_error(self):
+        class Big(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"text": "x" * 4096}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        httpd, url = self._serve(Big)
+        try:
+            with mock.patch("serve.mcp.HTTP_MAX_RESPONSE_BYTES", 1024):
+                with self.assertRaises(McpError) as cm:
+                    HttpTransport("big", {"url": url}).request("tools/list", {}, 2)
+            self.assertIn("answer is over", str(cm.exception))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_oversized_event_line_is_an_mcp_error(self):
+        class BigEvent(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                payload = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"text": "y" * 1024}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b"data: " + payload + b"\n\n")
+
+        httpd, url = self._serve(BigEvent)
+        try:
+            with mock.patch("serve.mcp.HTTP_MAX_EVENT_LINE", 256):
+                with self.assertRaises(McpError) as cm:
+                    HttpTransport("big", {"url": url}).request("tools/list", {}, 2)
+            self.assertIn("event stream is over", str(cm.exception))
         finally:
             httpd.shutdown()
             httpd.server_close()
@@ -600,6 +649,53 @@ class MalformedServerResponses(unittest.TestCase):
         t._read()
         self.assertEqual(slot.msg, {"jsonrpc": "2.0", "id": 1, "result": {"ok": True}})
         self.assertTrue(slot.done.is_set())
+
+    def test_stdio_overlong_lines_are_discarded_and_kept_bounded(self):
+        import io
+        from unittest import mock
+        from serve import mcp
+
+        class Proc:
+            def __init__(self):
+                self.stdout = io.BytesIO(b"x" * 300 + b"\n" + b'{"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n')
+                self.stderr = io.BytesIO(b"y" * 300 + b"\nkept\n")
+
+            def poll(self):
+                return None
+
+        with mock.patch.object(mcp, "STDIO_MAX_LINE_BYTES", 64):
+            t = mcp.StdioTransport("noisy", {"command": "x"})
+            t.proc = Proc()
+            slot = mcp._Slot()
+            t.pending[1] = slot
+            t._read()
+            self.assertEqual(slot.msg, {"jsonrpc": "2.0", "id": 1, "result": {"ok": True}})
+            self.assertTrue(any("over-long line" in x for x in t.stderr))
+            t._read_stderr()
+            self.assertIn("kept", t.stderr[-1])
+            self.assertTrue(any("over-long log line" in x for x in t.stderr))
+
+    def test_stdio_deep_json_does_not_kill_reader(self):
+        import io
+        from serve import mcp
+
+        class Proc:
+            def __init__(self):
+                self.stdout = io.BytesIO(b"[" * 10000 + b"]" * 10000 + b"\n"
+                                         b'{"jsonrpc":"2.0","id":1,"result":{"ok":true}}\n')
+                self.stderr = io.BytesIO(b"")
+
+            def poll(self):
+                return None
+
+        t = mcp.StdioTransport("deep", {"command": "x"})
+        t.proc = Proc()
+        slot = mcp._Slot()
+        t.pending[1] = slot
+        t._read()
+        self.assertEqual(slot.msg, {"jsonrpc": "2.0", "id": 1, "result": {"ok": True}})
+        self.assertTrue(slot.done.is_set())
+        self.assertTrue(t.stderr and len(t.stderr[0]) <= mcp.STDIO_STDERR_KEEP_CHARS)
 
     def test_stdio_send_failure_clears_pending(self):
         from serve import mcp

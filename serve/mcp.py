@@ -33,6 +33,10 @@ import urllib.request
 
 PROTOCOL = "2025-06-18"               # the MCP revision Strata asks for; the server's answer is used as given
 DEFAULTS = {"timeout_s": 60.0, "max_result_chars": 20000, "max_rounds": 8, "start_timeout_s": 120.0}
+HTTP_MAX_RESPONSE_BYTES = 64 << 20    # (a configured server must not be able to pull megabytes into the server's RAM)
+HTTP_MAX_EVENT_LINE = 8 << 20         # (and one SSE event line has a bound of its own)
+STDIO_MAX_LINE_BYTES = 64 << 20       # one line (JSON-RPC message or stderr log) from a stdio server
+STDIO_STDERR_KEEP_CHARS = 4096        # what one stored stderr line keeps (the deque holds the last 40)
 
 
 class McpError(RuntimeError):
@@ -113,36 +117,58 @@ class StdioTransport:
 
     @staticmethod
     def _lines(f):
-        """A pipe's lines until it closes (or close() closed it under us)."""
+        """A pipe's lines until it closes (or close() closed it under us).  A line longer than
+        STDIO_MAX_LINE_BYTES is drained in bounded chunks and yielded as None: a server writing a huge
+        line (or no newline at all) cannot grow this process's memory."""
         try:
-            yield from f
+            while True:
+                raw = f.readline(STDIO_MAX_LINE_BYTES + 1)
+                if not raw:
+                    return
+                if len(raw) > STDIO_MAX_LINE_BYTES:
+                    while not raw.endswith(b"\n"):
+                        raw = f.readline(STDIO_MAX_LINE_BYTES + 1)
+                        if not raw:
+                            break
+                    yield None
+                    continue
+                yield raw
         except (OSError, ValueError):
             return
 
+    def _note_stderr(self, line: str) -> None:
+        self.stderr.append(line[:STDIO_STDERR_KEEP_CHARS])
+
     def _read_stderr(self):
         for raw in self._lines(self.proc.stderr):
+            if raw is None:
+                self._note_stderr(f"ignored an over-long log line from {self.name}")
+                continue
             line = raw.decode("utf-8", "replace").rstrip()
             if line:
-                self.stderr.append(line)
+                self._note_stderr(line)
                 if os.environ.get("MAYA_DEBUG"):
                     print(f"[mcp {self.name}] {line}", flush=True)
 
     def _read(self):
         for raw in self._lines(self.proc.stdout):
+            if raw is None:
+                self._note_stderr(f"ignored an over-long line from {self.name}")
+                continue
             line = raw.decode("utf-8", "replace").strip()
             if not line:
                 continue
             try:
                 msg = json.loads(line)
-            except ValueError:                           # a server that prints to stdout; the spec forbids it
-                self.stderr.append(line)
+            except (ValueError, RecursionError):         # a server that prints to stdout; the spec forbids it
+                self._note_stderr(line)
                 continue
             for m in msg if isinstance(msg, list) else [msg]:
                 if isinstance(m, dict):
                     try:
                         self._dispatch(m)
                     except Exception as e:  # noqa: BLE001 - one malformed message must not stop the reader thread
-                        self.stderr.append(f"ignored malformed message from {self.name}: {e}")
+                        self._note_stderr(f"ignored malformed message from {self.name}: {e}")
         self.ended = True
         code = self.proc.poll()
         err = McpError(f"the server stopped{f' (exit code {code})' if code is not None else ''}{self._tail()}")
@@ -293,7 +319,9 @@ class HttpTransport:
                 if "text/event-stream" in ctype:
                     found = self._from_events(r, rid)
                 else:
-                    body = r.read()
+                    body = r.read(HTTP_MAX_RESPONSE_BYTES + 1)
+                    if len(body) > HTTP_MAX_RESPONSE_BYTES:
+                        raise McpError(f"the server's answer is over {HTTP_MAX_RESPONSE_BYTES >> 20} MB")
                     found = None
                     parsed = json.loads(body) if body.strip() else None
                     for m in parsed if isinstance(parsed, list) else [parsed]:
@@ -305,7 +333,7 @@ class HttpTransport:
         except urllib.error.HTTPError as e:
             detail = ""
             try:
-                detail = e.read().decode("utf-8", "replace")[:300]
+                detail = e.read(1024).decode("utf-8", "replace")[:300]
             except OSError:
                 pass
             if e.code == 404 and self.session:           # the session expired: a restart starts a new one
@@ -329,9 +357,17 @@ class HttpTransport:
 
     @staticmethod
     def _from_events(r, rid):
-        """Read the event stream until the event that answers `rid` (it may carry notifications first)."""
+        """Read the event stream until the event that answers `rid` (it may carry notifications first).  The stream
+        is bounded in all: one event line at most HTTP_MAX_EVENT_LINE and the whole answer HTTP_MAX_RESPONSE_BYTES."""
         data = []
-        for raw in r:
+        total = 0
+        while True:
+            raw = r.readline(HTTP_MAX_EVENT_LINE + 1)
+            if not raw:
+                break
+            total += len(raw)
+            if len(raw) > HTTP_MAX_EVENT_LINE or total > HTTP_MAX_RESPONSE_BYTES:
+                raise McpError(f"the server's event stream is over {HTTP_MAX_RESPONSE_BYTES >> 20} MB")
             line = raw.decode("utf-8", "replace").rstrip("\r\n")
             if line.startswith("data:"):
                 data.append(line[5:].lstrip(" "))
