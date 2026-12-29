@@ -1682,6 +1682,39 @@ struct Model::Impl {
         // Keep the session's own tag and rows even when another slot is bound.
         return kv_slot_host::hs_store_for(hs_for(l, sc), l.tpm, slot);
     }
+    // (--parallel N) what session_alloc takes on each GPU after the load for conversations 1..N-1: their caches and state
+    // rings - in the plan, but still free while the weight caches below size themselves by the free VRAM
+    std::vector<size_t> extra_session_bytes() const {
+        std::vector<size_t> extra_sess_b(G.size(), 0);
+        if (n_seq_ > 1) {
+            const size_t extra = (size_t) (n_seq_ - 1);
+            const size_t pooled_b = ((size_t) (o.max_ctx / g.ix_kpool) + 1) * (size_t) g.ix_dim * pool_b();
+            const size_t ivg_b = (size_t) ring * 2 * (size_t) g.ix_dim * pool_b();
+            auto add_layer = [&](const Layer& l) {
+                if (l.gpu < 0 || (size_t) l.gpu >= G.size()) return;
+                size_t b = 0;
+                if (l.kv) {
+                    const size_t kv_b = l.res > 0 ? (size_t) l.res * kv_rb()
+                                      : (l.ring > 0 ? (size_t) l.ring * kv_rb() : (size_t) o.max_ctx * kv_rb());
+                    b += kv_b;
+                }
+                if (l.pooled) b += pooled_b;
+                if (l.ivg) b += ivg_b;
+                if (l.res > 0 && l.tag) b += sizeof(int) * (size_t) l.res;
+                extra_sess_b[(size_t) l.gpu] += b * extra;
+            };
+            for (const Layer& l : L) add_layer(l);
+            for (const auto& ml : TL) for (const Layer& l : ml) add_layer(l);
+            for (const auto& hl : hel) for (const auto& ml : hl.L) for (const Layer& l : ml) add_layer(l);
+            add_layer(M);
+            if (df.on && df.tp_shadow)
+                for (int i = 0; i < df.n && (size_t) i < df.L.size(); ++i)
+                    if ((size_t) i < df.slot_remote.size() && df.slot_remote[(size_t) i]) add_layer(df.L[(size_t) i]);
+            if (hring && head_gpu >= 0 && (size_t) head_gpu < G.size())
+                extra_sess_b[(size_t) head_gpu] += sizeof(float) * (size_t) ring * (size_t) g.n_embd * extra;
+        }
+        return extra_sess_b;
+    }
     bool session_alloc(std::string& err) {
         if (n_seq_ <= 1) return true;
         cache_layers_.clear();
@@ -7593,34 +7626,7 @@ struct Model::Impl {
         // Initialize cublasLt handles + query free VRAM; respect --reserve-gb, unlent vision room, and --parallel N
         // extra session caches, using identical min cap across all TP members (zero divergence!)
         const size_t base_safety_b = 224u << 20;
-        std::vector<size_t> extra_sess_b(G.size(), 0);
-        if (n_seq_ > 1) {
-            const size_t extra = (size_t) (n_seq_ - 1);
-            const size_t pooled_b = ((size_t) (o.max_ctx / g.ix_kpool) + 1) * (size_t) g.ix_dim * pool_b();
-            const size_t ivg_b = (size_t) ring * 2 * (size_t) g.ix_dim * pool_b();
-            auto add_layer = [&](const Layer& l) {
-                if (l.gpu < 0 || (size_t) l.gpu >= G.size()) return;
-                size_t b = 0;
-                if (l.kv) {
-                    const size_t kv_b = l.res > 0 ? (size_t) l.res * kv_rb()
-                                      : (l.ring > 0 ? (size_t) l.ring * kv_rb() : (size_t) o.max_ctx * kv_rb());
-                    b += kv_b;
-                }
-                if (l.pooled) b += pooled_b;
-                if (l.ivg) b += ivg_b;
-                if (l.res > 0 && l.tag) b += sizeof(int) * (size_t) l.res;
-                extra_sess_b[(size_t) l.gpu] += b * extra;
-            };
-            for (const Layer& l : L) add_layer(l);
-            for (const auto& ml : TL) for (const Layer& l : ml) add_layer(l);
-            for (const auto& hl : hel) for (const auto& ml : hl.L) for (const Layer& l : ml) add_layer(l);
-            add_layer(M);
-            if (df.on && df.tp_shadow)
-                for (int i = 0; i < df.n && (size_t) i < df.L.size(); ++i)
-                    if ((size_t) i < df.slot_remote.size() && df.slot_remote[(size_t) i]) add_layer(df.L[(size_t) i]);
-            if (hring && head_gpu >= 0 && (size_t) head_gpu < G.size())
-                extra_sess_b[(size_t) head_gpu] += sizeof(float) * (size_t) ring * (size_t) g.n_embd * extra;
-        }
+        const std::vector<size_t> extra_sess_b = extra_session_bytes();
         std::vector<size_t> avail(G.size(), 0);
         for (size_t gi = 0; gi < G.size(); ++gi) {
             Gpu& gp = G[gi];
@@ -7800,6 +7806,7 @@ struct Model::Impl {
             for (size_t gi = 0; gi < G.size(); ++gi) scan_layers((int) gi, L);
         }
         const size_t base_safety_b = 2048ull << 20;   // keep >= 2 GiB free headroom (zero impact on tight VRAM GPUs)
+        const std::vector<size_t> extra_sess_b = extra_session_bytes();   // (not surplus: the other conversations' caches)
         size_t log_bytes = 0, log_cnt = 0, log_tot = 0;
         for (size_t gi = 0; gi < G.size(); ++gi) {
             Gpu& gp = G[gi];
@@ -7807,7 +7814,7 @@ struct Model::Impl {
             if (cudaSetDevice(gp.dev) != cudaSuccess || !k::rdna_wmma_gpu()) continue;
             const size_t reserve_b = (size_t) (std::max(0.0, o.reserve_of(gi)) * (1024.0 * 1024.0 * 1024.0));
             const size_t vis_b = (vis && !vis_lent && (int) gi == head_gpu && vis_room > 0.0) ? (size_t) vis_room : 0;
-            const size_t safety_b = std::max(base_safety_b, reserve_b) + vis_b;
+            const size_t safety_b = std::max(base_safety_b, reserve_b) + extra_sess_b[gi] + vis_b;
             size_t fr = 0, tot = 0;
             if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr <= safety_b + (512ull << 20)) continue;
             const size_t avail = fr - safety_b;
