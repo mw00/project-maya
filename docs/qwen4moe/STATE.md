@@ -100,7 +100,7 @@ The header:
 | Field | Type | Value |
 |---|---|---|
 | magic | 4 bytes | `Q4CV` |
-| version | `u32` | 1 |
+| version | `u32` | 2 |
 | key length | `u32` | k |
 | key | k bytes | the identity: `maya-qwen4moe <engine version>|<model file name>|<its size in bytes>|<fingerprint>|<arch>|kv <kv_type>|mtp <0|1>` (UTF-8); fingerprint: 16 hex digits, FNV-1a 64 of the file's first 16 MiB and of 64 KiB at 16 places spread over the rest |
 | records | `u32` | the number of conversations that follow |
@@ -120,6 +120,7 @@ The body:
 |---|---|---|
 | used | `u64` | its last use (an ordinal; ignored on read: the order of the records is what counts) |
 | pinned | `u8` | 1: set aside by PAUSE keep (ignored on read) |
+| steer | `u32` | the steering setting it was read with (0: none); a request only uses records with its own setting |
 | history | `u64` h, then h `i32` | the token ids the sequence holds, in order (h >= 1) |
 | state | `u64` s, then s bytes | the whole state (section 2, "Q4RS"), holding h inputs |
 | points | `u32` p | its restore points |

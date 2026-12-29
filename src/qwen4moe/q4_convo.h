@@ -21,7 +21,8 @@
 //   THE FILE. save() writes the live and the kept conversations (the most recently used first, within file_bytes) to
 //   `file` under a temporary name, then renames it; load() reads them back as kept ones. Its layout (STATE.md section
 //   4): a header with the identity `key` (engine version, model file, K/V type, MTP), then one record per
-//   conversation with its own CRC-32. A file or record that fails a check is skipped (said in the log), never trusted.
+//   conversation with its setting (steer) and its own CRC-32. A file or record that fails a check is skipped (said in
+//   the log), never trusted.
 //
 // One thread drives it (the engine's worker), as the backend.
 
@@ -87,9 +88,10 @@ class convo {
     // PAUSE keep: the live conversation is pinned until a prompt continues it or takes it back.
     void keep();
     // The steering setting (q4_backend.h: the control vector, the refusal direction) this conversation is read with;
-    // 0 = none. A prompt with another setting starts over: the live sequence and its points are dropped and the
-    // conversations set aside are given up, since their state is only valid with the setting they were read with. A
-    // steered conversation is never set aside, kept for a next turn or written to the file.
+    // 0 = none. The live conversation and each kept one carry the setting they were read with: a prompt with another
+    // setting sets the live conversation aside under the old setting, drops the live sequence and its points, and
+    // reuses only kept conversations whose setting matches. Kept conversations of both settings stay in memory and in
+    // the file.
     void set_steer(uint32_t key);
     // After a failure: nothing of the live conversation is trusted (the kept ones stay).
     void drop();

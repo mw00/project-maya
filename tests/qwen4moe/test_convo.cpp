@@ -502,14 +502,14 @@ void file_records(const std::vector<uint8_t> & f, std::vector<uint64_t> & conv) 
         p += 4;  // the body's CRC
         const size_t body = p;
         p += (size_t) len;
-        if (body + len > f.size() || len < 29) {
+        if (body + len > f.size() || len < 33) {
             return;
         }
-        size_t q = body + 9;  // used, pinned
+        size_t q = body + 9 + 4;  // used, pinned, the setting it was read in
         q += 4 * (size_t) u64(q);
         q += (size_t) u64(q);       // the state
         const uint32_t np = u32(q);  // its points
-        conv.push_back(len - 29 - 17 * (uint64_t) np);
+        conv.push_back(len - 33 - 17 * (uint64_t) np);
     }
 }
 
@@ -620,8 +620,8 @@ void test_file() {
         const size_t         kl  = (size_t) bad[8] | ((size_t) bad[9] << 8);
         const size_t         rec = 4 + 4 + 4 + kl + 4 + 4;   // the first record
         const size_t         body = rec + 12;
-        const size_t         nh   = (size_t) bad[body + 9] | ((size_t) bad[body + 10] << 8);
-        const size_t         st   = body + 8 + 1 + 8 + 4 * nh + 8;  // its state's bytes
+        const size_t         nh   = (size_t) bad[body + 13] | ((size_t) bad[body + 14] << 8);
+        const size_t         st   = body + 8 + 1 + 4 + 8 + 4 * nh + 8;  // its state's bytes
         bad[st + 12] ^= 0x01;                                    // a token of the fake's state
         uint64_t len = 0;
         for (int k = 0; k < 8; ++k) {
@@ -657,6 +657,68 @@ void test_file() {
     CHECK(kept == 1 && r.second == (int64_t) b1.size() + 4);
     std::filesystem::remove_all(dir, ec);
     CHECK(q4::crc32_of((const uint8_t *) "123456789", 9) == 0xCBF43926u);  // the standard check value
+}
+
+// A conversation carries the steering setting (ablation, control vector) it was read with: a setting change sets
+// the live conversation aside instead of discarding it, and each request takes back only a record of its own setting.
+void test_steer() {
+    const std::filesystem::path dir = scratch() / "steer";
+    std::error_code             ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    const std::filesystem::path file = dir / "steer.q4convo";
+    fake_backend::options       bo;
+    bo.n_vocab = V;
+    q4::convo_options o = keep_opts();
+    o.file              = utf8(file);
+    o.key               = "test-key steer";
+    const ids_t a1      = cat({TURN}, run_of(110, 20));
+    const ids_t b1      = cat({TURN}, run_of(111, 20));
+    ids_t       a2, b2;
+    answer      ra, a2a, b2a;
+    {
+        fake_backend be(bo);
+        q4::convo    cv(be, o, quiet());
+        cv.load();
+        cv.set_steer(2);  // refusal ablation on
+        ra = ask(be, cv, a1, 4);
+        CHECK(cv.kept() == 0);
+        cv.set_steer(0);
+        CHECKF(cv.kept() == 1, "a setting change did not set the live conversation aside (%zu kept)", cv.kept());
+        answer b = ask(be, cv, b1, 4);
+        CHECKF(b.reused == 0, "another setting reused the kept conversation (%lld)", (long long) b.reused);
+        consistent(be, cv, b1, b, "steer 0");
+        cv.set_steer(2);
+        CHECK(cv.kept() == 2);
+        a2       = cat(cat(a1, head(ra.T, 3)), run_of(112, 4));
+        a2a      = ask(be, cv, a2, 3);
+        CHECKF(a2a.reused == (int64_t) a1.size() + 3, "the ablated conversation reused %lld", (long long) a2a.reused);
+        consistent(be, cv, a2, a2a, "steer 2 again");
+        cv.set_steer(0);
+        b2       = cat(cat(b1, head(b.T, 3)), run_of(113, 4));
+        b2a      = ask(be, cv, b2, 3);
+        CHECKF(b2a.reused == (int64_t) b1.size() + 3, "the unsteered conversation reused %lld",
+               (long long) b2a.reused);
+        consistent(be, cv, b2, b2a, "steer 0 again");
+        cv.save();
+    }
+    {  // from the file, each setting takes back only its own record
+        fake_backend be(bo);
+        q4::convo    cv(be, o, quiet());
+        cv.load();
+        CHECK(cv.kept() == 2);
+        cv.set_steer(0);
+        const ids_t b3  = cat(cat(b2, head(b2a.T, 2)), run_of(114, 2));
+        answer      b3a = ask(be, cv, b3, 3);
+        CHECKF(b3a.reused == (int64_t) b2.size() + 2, "steer 0 from the file reused %lld", (long long) b3a.reused);
+        consistent(be, cv, b3, b3a, "steer 0 from file");
+        cv.set_steer(2);
+        const ids_t a3  = cat(cat(a2, head(a2a.T, 2)), run_of(115, 2));
+        answer      a3a = ask(be, cv, a3, 3);
+        CHECKF(a3a.reused == (int64_t) a2.size() + 2, "steer 2 from the file reused %lld", (long long) a3a.reused);
+        consistent(be, cv, a3, a3a, "steer 2 from file");
+    }
+    std::filesystem::remove_all(dir, ec);
 }
 
 // --- the CPU reference: bit for bit ------------------------------------------------------------------------------
@@ -819,7 +881,7 @@ int main() {
     const part parts[] = {
         {"kinds", test_kinds},   {"budget peak", test_budget_peak}, {"kept", test_kept},
         {"pause keep", test_pause_keep}, {"long answer", test_long_answer}, {"file", test_file},
-        {"cold", test_cold},
+        {"steer", test_steer},   {"cold", test_cold},
         {"cpu full", [] { test_cpu("full"); }},  {"cpu split", [] { test_cpu("split"); }},
         {"cpu sparse", [] { test_cpu("sparse"); }}, {"cpu wide", [] { test_cpu("wide"); }},
     };
