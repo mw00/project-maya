@@ -42,6 +42,10 @@ namespace {
 const int kTypes[] = {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ1_M};
 
 void put_scale(int type, uint8_t* blk, uint16_t d) {   // (IQ1_M: the F16 in the top nibbles of its 4 scale words)
+    if (type == GGML_TYPE_Q3_K) {   // block_q3_K stores d after the mask, codes and scales
+        std::memcpy(blk + 108, &d, 2);
+        return;
+    }
     if (type != GGML_TYPE_IQ1_M) {
         std::memcpy(blk, &d, 2);
         return;
@@ -275,6 +279,14 @@ int main(int argc, char** argv) {
         std::printf("  %-7s %d cases, %d results differ from ggml-cpu's dot\n", ggml_type_name((ggml_type) type), tc, tb);
         bad += tb;
         cases += tc;
+    }
+    // Q3_K: the opt-in VNNI path for one or two tokens and the ordinary dispatch at three.
+    for (int nt : {1, 2, 3}) {
+        bad += check_gate_up(GGML_TYPE_Q3_K, 5120, 256, nt, 17, 17 + 64, 10.f, rng);
+        bad += check_gate_up(GGML_TYPE_Q3_K, 5120, 256, nt, 192, 256, 0.f, rng);
+        bad += check_rows(GGML_TYPE_Q3_K, 2304, 79, nt, 7, 71, 0, rng);
+        bad += check_rows(GGML_TYPE_Q3_K, 2304, 17, nt, 0, 17, -120, rng);
+        cases += 4;
     }
     std::printf("ds4_iq512_rows_test: %d cases, %d results differ - %s\n", cases, bad, bad == 0 ? "OK" : "FAILED");
     return bad == 0 ? 0 : 1;
