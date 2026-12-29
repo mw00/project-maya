@@ -2497,6 +2497,7 @@
    "feature": "maya.py's setup per family: the family chosen, its title, set_up_<family>, the Intel gates in the setup, the model option",
    "covers": [
     "branch:maya.py:_set_up",
+    "branch:maya.py:_latest_family_config",
     "branch:maya.py:setup_title",
     "branch:maya.py:model_option",
     "branch:maya.py:choose_model",
