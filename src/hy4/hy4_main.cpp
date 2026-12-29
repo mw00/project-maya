@@ -3185,7 +3185,7 @@ int hy4_main_impl(int argc, char** argv) {
         else if (a == "--profile") o.profile = next();
         else if (a == "--tp") {
             const std::string v = next();
-            o.tp = v == "auto" ? -1 : std::atoi(v.c_str());
+            o.tp = v == "auto" ? -1 : num_i("--tp", 0, 64);   // (0 / 1: the layer split; auto only by name)
         }
         else if (a == "--main-gpu") o.main_gpu = num_i("--main-gpu", -1e12, 1e12);
         else if (a == "--profile-out") o.profile_out = next();
