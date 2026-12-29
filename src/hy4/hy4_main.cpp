@@ -949,7 +949,7 @@ struct Held {
 // furthest is taken back (Model::slot_load), so agents taking turns on one model - an agent's parent and its workers,
 // chats - read only their new tokens.  The newest MAYA_HY4_SLOT_CAP (4) in RAM (at most MAYA_HY4_SLOT_RAM_GB of them,
 // 0: no byte cap, the count alone), the older ones in MAYA_HY4_SLOT_DIR (<pack>/slots: a .bin and a .meta a conversation, kept
-// across runs; MAYA_HY4_SLOT_GB 16 at most, unused MAYA_HY4_SLOT_DAYS 7 removed at a start), conversations of
+// across runs; MAYA_HY4_SLOT_GB 16 at most (0: no byte cap), unused MAYA_HY4_SLOT_DAYS 7 removed at a start), conversations of
 // MAYA_HY4_SLOT_MIN (1024) tokens on.  A slot keeps its rings' rows of its last MAYA_HY4_SLOT_RING (4096) positions:
 // it is taken back whole, or at a position that far back less the window (a history whose last answer was
 // rendered again).  MAYA_HY4_SLOT_KEEP=1 turns it on.
@@ -1111,7 +1111,7 @@ struct Slots {
     // the folder within MAYA_HY4_SLOT_GB: its least recently used file slots dropped (never the one just written)
     void trim(const std::string& keep_path) {
         const uint64_t cap = (uint64_t) (dir_gb * 1e9);
-        while (dir_bytes() > cap) {
+        while (cap > 0 && dir_bytes() > cap) {   // (0: no byte cap, as MAYA_HY4_SLOT_RAM_GB's 0)
             size_t v = list.size();
             for (size_t i = 0; i < list.size(); ++i)
                 if (!list[i].path.empty() && list[i].path != keep_path && (v == list.size() || list[i].used < list[v].used))

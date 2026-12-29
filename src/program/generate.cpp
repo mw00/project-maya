@@ -1586,7 +1586,8 @@ static int glm_pack_generate(const Options& o) {
                 slots[i].tokens.size() <= snap_tokens.size() &&
                 std::equal(slots[i].tokens.begin(), slots[i].tokens.end(), snap_tokens.begin()))
                 slot_drop(i);
-        while (!slots.empty() && slots.size() >= (size_t) slot_max) slot_drop(slot_lru(SIZE_MAX));
+        // (the count cap is enforced after the save: a save that fails must not cost the kept
+        //  conversations their slots - the supersession above drops obsolete states whatever happens)
         if (slot_ram) {   // the conversation is parked in a host buffer; nothing touches the disk
             const auto t0 = std::chrono::steady_clock::now();
             std::string e;
@@ -1605,7 +1606,7 @@ static int glm_pack_generate(const Options& o) {
             uint64_t total = 0;
             for (const auto& s : slots) total += s.bytes;
             size_t evicted = 0;
-            while (slots.size() > 1 && total > slot_cap) {
+            while (slots.size() > 1 && (slots.size() > (size_t) slot_max || (slot_cap > 0 && total > slot_cap))) {
                 const size_t i = slot_lru(slots.size() - 1);
                 total -= slots[i].bytes;
                 slot_drop(i);
@@ -1647,7 +1648,7 @@ static int glm_pack_generate(const Options& o) {
         uint64_t total = 0;
         for (const auto& s : slots) total += s.bytes;
         size_t evicted = 0;
-        while (slots.size() > 1 && total > slot_cap) {
+        while (slots.size() > 1 && (slots.size() > (size_t) slot_max || (slot_cap > 0 && total > slot_cap))) {
             const size_t i = slot_lru(slots.size() - 1);
             total -= slots[i].bytes;
             slot_drop(i);
