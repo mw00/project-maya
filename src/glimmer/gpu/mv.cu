@@ -25,8 +25,14 @@ constexpr Tune tune(quant::Type t, int nt) {
     case quant::kIQ1_S:  // IQ1_S and IQ2_S: their sibling's (IQ1_M's, IQ2_XS's), not measured
     case quant::kIQ2_XXS:
     case quant::kIQ2_XS:
-    case quant::kIQ2_S: return (Tune[]){{1, 4}, {1, 2}, {2, 2}, {2, 2}}[band(nt)];
-    case quant::kQ6_K: return (Tune[]){{1, 4}, {1, 2}, {1, 1}, {2, 1}}[band(nt)];
+    case quant::kIQ2_S: {
+      constexpr Tune kIq[4] = {{1, 4}, {1, 2}, {2, 2}, {2, 2}};
+      return kIq[band(nt)];
+    }
+    case quant::kQ6_K: {
+      constexpr Tune kQ6[4] = {{1, 4}, {1, 2}, {1, 1}, {2, 1}};
+      return kQ6[band(nt)];
+    }
     case quant::kQ5_K:
     case quant::kQ5_KR: return {2, 1};
     case quant::kQ8_0: return nt > 4 ? Tune{2, 1} : Tune{1, 1};

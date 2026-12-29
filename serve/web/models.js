@@ -392,6 +392,7 @@ function fieldsOf(m, d) {
   if (m.family === "ling") return lingFields(m, d, s, ch, gpus);
   if (m.family === "qwen4moe") return qwen4moeFields(m, d, s, ch, gpus);
   if (m.family === "nemochonk") return nemochonkFields(m, d, s, ch, gpus);
+  if (m.family === "glimmer") return glimmerFields(m, d, s, ch);
   if (glm) {
     const ec = AutoOr({label: "Expert cache", k: "expert_cache", d, dflt: 1200, unit: "experts", subLabel: "Experts in the first GPU's pool"});
     const pf = AutoOr({label: "Prompt chunk", k: "prefill", d, dflt: 8192, unit: "tokens", subLabel: "Tokens a prompt is read in at a time"});
@@ -792,6 +793,49 @@ function nemochonkFields(m, d, s, ch, gpus) {
         hint=${cpu ? "The threads that compute the model. Empty: the engine picks (one a physical core)." : "The threads that compute the experts VRAM does not hold. Empty: the engine picks (one a physical core)."}
         warn=${whole(d.cpu_threads) ? null : "A whole number, or empty."}>
         <${Num} label="CPU threads" value=${d.cpu_threads} ph="auto" unit="threads" on=${(v) => setDraft({cpu_threads: v})}/><//>`]},
+  ];
+}
+
+const GLIMMER_KV = [{id: "q4", label: "Q4", bytes: 4096}, {id: "q8", label: "Q8", bytes: 7680},
+                    {id: "f16", label: "F16", bytes: 14336}];
+function glimmerFields(m, d, s, ch) {
+  const hasDraft = m.choices.draft.includes("dflash2");
+  const kv = GLIMMER_KV.find((f) => f.id === d.kv) || GLIMMER_KV[0];
+  const slots = Math.max(1, Number(d.parallel) || 1);
+  const gpu = html`<${Row} label="GPU" flag="gpu" changed=${ch("gpus")}
+    hint="Muse Glimmer 1.5 runs on one GPU (NVIDIA Ampere+ or AMD RDNA3/3.5 HIP)."
+    below=${html`<div class="mdl-gpus" role="radiogroup" aria-label="GPU">${(MS.data.gpus || []).map((g) => {
+      const on = d.gpus.length === 1 && d.gpus[0] === g.index;
+      return html`<button type="button" role="radio" aria-checked=${String(on)} class="mdl-gpu"
+        onClick=${() => setDraft({gpus: [g.index]})}>
+        <span class="mdl-gpu__box">${on ? html`<${Icon} name="check" sm/>` : null}</span>
+        <span><b>GPU ${g.index}</b><span>${[shortGpu(g.name), g.vram_gb ? `${fmt(g.vram_gb)} GB` : null].filter(Boolean).join(" · ") || "on this PC"}</span></span></button>`;
+    })}</div>`}/>`;
+  return [
+    {label: "Model", rows: [
+      contextRow(m, d, ch, {vram: slots * kv.bytes}, ["kv", "parallel"]),
+      html`<${Row} label="Drafting" flag=${d.draft === "none" ? "--drafting off" : "--draft"} changed=${ch("draft")}
+        hint=${hasDraft ? "DFlash-2 drafts up to 16 tokens in one pass for the model to check: the same answers, faster."
+          : "This config has no DFlash-2 drafter (--draft)."}>
+        <${Seg} label="Drafting" value=${d.draft} options=${[...(hasDraft ? [{id: "dflash2", label: "DFlash2"}] : []), {id: "none", label: "Off"}]}
+          onChange=${(v) => setDraft({draft: v})}/><//>`,
+      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+        hint="Up to 64 conversations decoded together in one engine; each keeps its own SWA-2048 ring and shares the paged global KV pool.">
+        <${Stepper} label="Answers at once" value=${slots} min=${1} max=${64} on=${(v) => setDraft({parallel: v})}/><//>`]},
+    {label: "GPUs and memory", rows: [gpu,
+      html`<${Row} label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
+        hint="For the driver, the desktop and other programs. Empty: the engine's own."
+        warn=${decimal(d.reserve_gb) ? null : "A number of GB, or empty for the default."}>
+        <${Dec} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
+      html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
+        hint="The global attention cache's format: Q4 is the default (4 KB/tok), Q8 (7.5 KB/tok) and F16 (14 KB/tok) are higher precision.">
+        <${Seg} label="KV cache" value=${kv.id} options=${GLIMMER_KV.map((f) => ({id: f.id, label: f.label}))}
+          onChange=${(v) => setDraft({kv: v})}/><//>`]},
+    {label: "Speed", rows: [
+      html`<${Row} label="Prompt chunk" flag="--prefill-chunk" changed=${ch("prefill_chunk")}
+        hint="The prompt tokens one pass reads at most, from 16 to 32,768. Empty: the engine's own."
+        warn=${whole(d.prefill_chunk) ? null : "A whole number, or empty."}>
+        <${Num} label="Prompt chunk" value=${d.prefill_chunk} ph="auto" unit="tokens" on=${(v) => setDraft({prefill_chunk: v})}/><//>`]},
   ];
 }
 

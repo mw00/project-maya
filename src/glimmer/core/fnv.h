@@ -26,14 +26,30 @@ static inline uint64_t fnv_u64(uint64_t v, uint64_t h) { return fnv(&v, sizeof v
    read again once, never another file's bits */
 static inline uint64_t fnv_file(const char *path, uint64_t h)
 {
-  const char *base = strrchr(path, '/');
-  base = base ? base + 1 : path;
+  const char *slash = strrchr(path, '/');
+  const char *bslash = strrchr(path, '\\');
+  if (bslash && (!slash || bslash > slash))
+    slash = bslash;
+  const char *base = slash ? slash + 1 : path;
   h = fnv(base, strlen(base), h);
+#if defined(_WIN32)
+  struct __stat64 st;
+  if (_stat64(path, &st) != 0)
+    return fnv_u64(0, h);
+  const uint64_t id[] = {(uint64_t)st.st_size, (uint64_t)st.st_dev, (uint64_t)st.st_ino, (uint64_t)st.st_mtime, 0u};
+#elif defined(__APPLE__)
+  struct stat st;
+  if (stat(path, &st) != 0)
+    return fnv_u64(0, h);
+  const uint64_t id[] = {(uint64_t)st.st_size, (uint64_t)st.st_dev, (uint64_t)st.st_ino,
+                         (uint64_t)st.st_mtimespec.tv_sec, (uint64_t)st.st_mtimespec.tv_nsec};
+#else
   struct stat st;
   if (stat(path, &st) != 0)
     return fnv_u64(0, h);
   const uint64_t id[] = {(uint64_t)st.st_size, (uint64_t)st.st_dev, (uint64_t)st.st_ino, (uint64_t)st.st_mtim.tv_sec,
                          (uint64_t)st.st_mtim.tv_nsec};
+#endif
   return fnv(id, sizeof id, h);
 }
 

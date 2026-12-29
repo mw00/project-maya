@@ -1,17 +1,28 @@
 /* SPDX-License-Identifier: MIT */
 #include "gl_rt_c.h"
 /* glimmer/gpu/step_common.h: shared step validation, KV reservation, kept-logits/greedy helpers, and monotonic clock */
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <time.h>
-
+#endif
 
 #include "step_common.h"
 #include "kv_pool_gpu.h"
 
 double gl_now_s(void)
 {
+#if defined(_WIN32)
+  LARGE_INTEGER freq, now;
+  QueryPerformanceFrequency(&freq);
+  QueryPerformanceCounter(&now);
+  return freq.QuadPart > 0 ? (double)now.QuadPart / (double)freq.QuadPart : 0.0;
+#else
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+#endif
 }
 
 bool step_validate_and_reserve(const StepRunIn *in, uint32_t runs, uint32_t max_runs, const void *expected_owner,

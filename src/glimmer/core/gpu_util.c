@@ -2,14 +2,24 @@
 #include "gpu_util.h"
 #include "gl_rt_c.h"
 
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#if defined(_M_X64) || defined(_M_IX86)
+#include <intrin.h>
+#define GL_CPU_PAUSE() _mm_pause()
+#else
+#define GL_CPU_PAUSE() YieldProcessor()
+#endif
+#else
 #include <time.h>
-
 #if defined(__x86_64__) || defined(__i386__)
 #define GL_CPU_PAUSE() __asm__ volatile("pause" ::: "memory")
 #elif defined(__aarch64__)
 #define GL_CPU_PAUSE() __asm__ volatile("yield" ::: "memory")
 #else
 #define GL_CPU_PAUSE() ((void)0)
+#endif
 #endif
 
 bool gpu_alive(void) { return gl_rt_device_sync(); }
@@ -42,8 +52,15 @@ static bool poll_ready(int (*query)(void *), void *h, bool spin)
   long ns = 20000L;
   while ((rc = query(h)) == 0)
   {
+#if defined(_WIN32)
+    if (ns < 100000L)
+      SwitchToThread();
+    else
+      Sleep(1);
+#else
     struct timespec ts = {0, ns};
     nanosleep(&ts, NULL);
+#endif
     if (ns < 200000L)
       ns *= 2L;
   }

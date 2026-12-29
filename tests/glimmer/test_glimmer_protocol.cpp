@@ -39,18 +39,35 @@ static void test_cli()
   check(parse_cli((int)(sizeof v2 / sizeof *v2), v2, a, err), "cli aliases + int4 + drafting off");
   check(a.model_path == "/m.gguf" && a.kv_format == GL_KV_F16 && a.int4 && a.draft_off, "cli alias values");
 
-  const char *v3[] = {"maya-glimmer", "--model", "/m.gguf", "--draft-widths"};
+  const char *v3[] = {"maya-glimmer", "--model", "/m.gguf", "--draft", "/d.gguf", "--draft-widths"};
   check(parse_cli((int)(sizeof v3 / sizeof *v3), v3, a, err) && a.draft_widths, "cli draft-widths ok");
 
   /* Cross-flag conflict refusals */
-  const char *bad1[] = {"maya-glimmer", "--model", "/m.gguf", "--draft-widths", "--draft-max", "8"};
+  const char *bad0[] = {"maya-glimmer", "--model", "/m.gguf", "--draft-widths"};
+  check(!parse_cli((int)(sizeof bad0 / sizeof *bad0), bad0, a, err), "cli draft-widths without draft refused");
+
+  const char *bad0b[] = {"maya-glimmer", "--model", "/m.gguf", "--draft", "/d.gguf", "--drafting", "off",
+                         "--draft-widths"};
+  check(!parse_cli((int)(sizeof bad0b / sizeof *bad0b), bad0b, a, err), "cli draft-widths + drafting off refused");
+
+  const char *bad0c[] = {"maya-glimmer", "--model", "/m.gguf", "--draft", "/d.gguf", "--int4", "--draft-widths"};
+  check(!parse_cli((int)(sizeof bad0c / sizeof *bad0c), bad0c, a, err), "cli draft-widths + int4 refused");
+
+  const char *bad0d[] = {"maya-glimmer", "--model", "/m.gguf", "--draft", "/d.gguf", "--no-w4a8", "--draft-widths"};
+  check(!parse_cli((int)(sizeof bad0d / sizeof *bad0d), bad0d, a, err), "cli draft-widths + no-w4a8 refused");
+
+  const char *bad1[] = {"maya-glimmer", "--model", "/m.gguf", "--draft", "/d.gguf", "--draft-widths", "--draft-max", "8"};
   check(!parse_cli((int)(sizeof bad1 / sizeof *bad1), bad1, a, err), "cli draft-widths + draft-max refused");
 
-  const char *bad2[] = {"maya-glimmer", "--model", "/m.gguf", "--draft-widths", "--draft-cum", "0.3"};
+  const char *bad2[] = {"maya-glimmer", "--model", "/m.gguf", "--draft", "/d.gguf", "--draft-widths", "--draft-cum",
+                        "0.3"};
   check(!parse_cli((int)(sizeof bad2 / sizeof *bad2), bad2, a, err), "cli draft-widths + draft-cum refused");
 
   const char *bad3[] = {"maya-glimmer", "--model", "/m.gguf", "--parallel", "999"};
   check(!parse_cli((int)(sizeof bad3 / sizeof *bad3), bad3, a, err), "cli parallel > GL_MAX_LANES refused");
+
+  const char *bad3b[] = {"maya-glimmer", "--model", "/m.gguf", "--parallel", " -1"};
+  check(!parse_cli((int)(sizeof bad3b / sizeof *bad3b), bad3b, a, err), "cli leading-space negative parallel refused");
 
   const char *bad4[] = {"maya-glimmer", "--model", "/m.gguf", "--unknown-flag-xyz"};
   check(!parse_cli((int)(sizeof bad4 / sizeof *bad4), bad4, a, err), "cli unknown flag refused");
@@ -92,6 +109,27 @@ static void test_gen_parser()
         "gen multi think");
   check(r.prompt.size() == 3 && r.prompt[2] == 3, "gen multi prompt");
 
+  /* Maya wire aliases: think_budget, think_stop (singular), >128 weak/dig stop IDs, spec=N */
+  std::string big_ids;
+  for (int i = 0; i < 200; i++)
+  {
+    if (i)
+      big_ids.push_back(',');
+    big_ids += std::to_string(1000 + i);
+  }
+  const std::string alias_line =
+      "GEN 64 rid=11 spec=8 think_budget=48 think_end=200007 think_stop=10,11 think_weak=" + big_ids +
+      " think_dig=" + big_ids + " 1,2,3";
+  check(parse_gen_line(alias_line, true, r, err), "gen wire aliases + >128 think stop tables");
+  check(r.spec_max == 7 && r.think.hard == 48 && r.think.stop_ids.size() == 2 && r.think.weak_ids.size() == 200 &&
+            r.think.dig_ids.size() == 200,
+        "gen wire alias values");
+
+  /* rid= pre-scan ensures multi-mode parse errors still route ERR <rid> */
+  check(!parse_gen_line("GEN 0 rid=17 1,2,3", true, r, err) && r.rid == 17, "gen rid preserved on max_new=0");
+  check(!parse_gen_line("GEN 10 temperature=nan rid=19 1,2", true, r, err) && r.rid == 19,
+        "gen rid preserved on bad option");
+
   /* Adversarial / malformed GEN lines must fail closed */
   check(!parse_gen_line("GEN 0 1,2,3", false, r, err), "gen max_new=0 refused");
   check(!parse_gen_line("GEN 10", false, r, err), "gen missing prompt refused");
@@ -101,6 +139,8 @@ static void test_gen_parser()
   check(!parse_gen_line("GEN 10 -5,2", false, r, err), "gen negative token id refused");
   check(!parse_gen_line("GEN 10 1,2,3", true, r, err), "gen multi without rid refused");
   check(!parse_gen_line("NOTGEN 10 1,2", false, r, err), "non-GEN rejected");
+  const std::string nul_line("GEN 10 temperature=0\0bad 1,2", 28);
+  check(!parse_gen_line(nul_line, false, r, err), "gen embedded NUL refused");
 }
 
 static void test_formatters()
@@ -119,17 +159,22 @@ static void test_formatters()
 
   const std::string info = fmt_info_lines(st, "0.1.0", {200001, 200008});
   check(info.find("INFO ") != std::string::npos && info.find("engine_kind=glimmer") != std::string::npos &&
-            info.find("eos=200001,200008") != std::string::npos && info.find("spec=dflash2") != std::string::npos,
+            info.find("eos=200001,200008") != std::string::npos && info.find("spec=dflash2") != std::string::npos &&
+            info.find("starts=1") != std::string::npos,
         "fmt_info_lines");
 
   const std::string vram = fmt_vram_line(st);
-  check(vram.find("VRAM dev=0 pci=0000:01:00.0") == 0, "fmt_vram_line");
+  check(vram.find("VRAM dev=0 pci=0000:01:00.0 total=34359738368 free=15032385536 weights=16106127360") == 0,
+        "fmt_vram_line byte fields");
+
+  const std::string stat = fmt_stat_line(123.4, 8.10, 2);
+  check(stat == "STAT tok_s=123.4 ms_tok=8.10 active=2\n", "fmt_stat_line kv format");
 
   check(fmt_ready_line(32768, 1) == "READY 32768 stop\n", "fmt_ready single");
   check(fmt_ready_line(32768, 4) == "READY 32768 stop multi=4\n", "fmt_ready multi");
   check(fmt_tok_line(0, false, 42) == "T 42\n", "fmt_tok single");
   check(fmt_tok_line(7, true, 42) == "T 7 42\n", "fmt_tok multi");
-  check(fmt_err_line(7, true, "bad\nline") == "ERR 7 bad line\n", "fmt_err sanitizes newlines");
+  check(fmt_err_line(7, true, "bad\nline\t\x1b\x7f") == "ERR 7 bad line   \n", "fmt_err sanitizes control chars");
 
   DoneStats d;
   d.generated = 10, d.prompt_tokens = 25, d.prompt_ms = 12.5, d.decode_ms = 50.0, d.finish = "stop",
@@ -166,6 +211,12 @@ static void test_draft_widths()
   GlDraftWidths over = w;
   over.n = GL_DRAFT_WIDTHS_MAX + 1;
   check(draft_width_budget_cpp(&over, 2, 2, avail, cap, conf, 8, 7) == 7, "draft_width_budget over-n passthrough");
+  /* When rows > n (non-drafted sibling lanes in the same step), baseline exp_tok must count rows, not n. */
+  int avail1[1] = {4}, cap1[1] = {4};
+  float low_conf[4] = {0.1f, 0.1f, 0.1f, 0.1f};
+  /* At rows=4, adding 1 row jumps from 100us -> 110us (+10% cost) for only +0.1 tok over 4.0 (+2.5%): must return 0. */
+  check(draft_width_budget_cpp(&w, 1, 4, avail1, cap1, low_conf, 4, 4) == 0,
+        "draft_width_budget baseline uses rows not n");
   conf[0] = conf[8] = NAN;
   check(draft_width_budget_cpp(&w, 2, 2, avail, cap, conf, 8, 7) == 0, "draft_width_budget NaN fail-closed");
 }

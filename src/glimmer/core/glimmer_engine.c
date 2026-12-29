@@ -119,6 +119,8 @@ GlEngine *gl_engine_create(const GlEngineConfig *cfg, char err[GL_ERR_CAP])
   const uint64_t ram_kept = cfg->reserve_gb > 0.0 ? (uint64_t)(cfg->reserve_gb * (double)(1ull << 30)) : FIT_RAM_FREE;
   if (!(e->ledger = ledger_create(ram_kept, err)))
     return gl_engine_destroy(e), NULL;
+  if (cfg->budget_gb > 0.0)
+    ledger_cap(e->ledger, (uint64_t)(cfg->budget_gb * (double)(1ull << 30)));
 
   if (!(e->g = gguf_create(cfg->model_path, err)))
     return gl_engine_destroy(e), NULL;
@@ -166,8 +168,16 @@ GlEngine *gl_engine_create(const GlEngineConfig *cfg, char err[GL_ERR_CAP])
     kv_bytes = (uint64_t)(cfg->kv_gb * (double)(1ull << 30));
   else if (!kv_tokens)
   {
-    const uint64_t left = ledger_left(e->ledger), files = e->model_file_bytes + e->draft_file_bytes;
-    kv_tokens = kv_tokens_auto(eff_ctx, par, mg_kv_page_bytes(g, e->kv_type), left > files ? left - files : 0u);
+    const uint64_t left = ledger_left(e->ledger);
+    uint64_t weight_est = e->model_file_bytes + e->draft_file_bytes;
+    if (cfg->int4)
+      weight_est += weight_est / 2u; /* guard sub-4-bit GGUFs expanding to W4H32 on GPU */
+    const uint64_t swa_ring = (uint64_t)(g->window > 0 ? g->window : 0) + (uint64_t)step;
+    const uint64_t swa_lane = (uint64_t)g->n_swa * swa_ring * (uint64_t)g->n_kv_heads * (uint64_t)g->head_dim * 4ull;
+    const uint64_t scratch_res = (256ull << 20) + (uint64_t)par * swa_lane;
+    const uint64_t need_other = weight_est + scratch_res;
+    kv_tokens = kv_tokens_auto(eff_ctx, par, mg_kv_page_bytes(g, e->kv_type),
+                               left > need_other ? left - need_other : 0u);
   }
 
   const MgOptions mo = {

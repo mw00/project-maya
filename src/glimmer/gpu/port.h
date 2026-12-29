@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 /* GCC's and clang's names where they compile; cl.exe and nvcc's MSVC mode (Windows) know none of them. a lambda takes
    no forced inline there */

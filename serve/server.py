@@ -3110,7 +3110,7 @@ def engine_args(cfg: dict) -> list[str]:
                 args[idx + 1] = vis
         else:
             args += ["--gpus", vis]
-    if len(gl) > 1 and "--layer-split" not in args and models.family(cfg) not in ("ik2", "ling"):
+    if len(gl) > 1 and "--layer-split" not in args and models.family(cfg) not in ("ik2", "ling", "glimmer"):
         args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
     # --parallel N: each extra conversation's rings and KV come out of the experts' room, and the prompt path
     # needs its own room there.  On a card the model already fills (Maya-XS leaves ~130 MB) the third
@@ -3901,7 +3901,10 @@ class Service:
         self.think_budget_max = 0
         # (MiniMax-M3.1 closes its reasoning with </mm:think>; its vocabulary may hold a plain "</think>" too)
         # (Hy4-flash with its suffixed </think:..>, which the pack's tokenizer names </think> in what the server reads)
-        end = _special_ids("</mm:think>") if getattr(template, "minimax", False) else \
+        # (Muse Glimmer 1.5 uses multi-token `to=self<|message|>...<|eom|>` and shares `<|eom|>` across commentary and
+        #  tool sub-turns, so it has no single unambiguous think_end_id.)
+        end = [] if getattr(template, "glimmer", False) else \
+            _special_ids("</mm:think>") if getattr(template, "minimax", False) else \
             (_special_ids("</think%s>" % template.hy4_tag) or _special_ids("</think>")) \
             if getattr(template, "hy4", False) else (_special_ids("[/THINK]") if getattr(template, "nemochonk", False)
                                                        else _special_ids("</think>"))
@@ -5178,13 +5181,23 @@ class Service:
                         "total_gib": scaled(hw.get("ram_total"), 2 ** 30, 1)} if hw.get("ram_total") else None}}
 
     def _call_openings(self, tools) -> list[list[int]] | None:
-        """Inkling 2, a call to any tool: each tool's name and the call's segment as the model writes them after
-        <|message_model|> (GEN's starts=, the engine's choice among them); None where the engine does not read it."""
+        """Inkling 2 / Muse Glimmer 1.5, a call to any tool: each tool's opening token sequence (GEN's starts=, the
+        engine's choice among them); None where the engine does not read it."""
         if (getattr(self.engine, "info", None) or {}).get("starts") != 1:
             return None
-        seg = (getattr(self.tok, "special_tokens", None) or {}).get("<|content_invoke_tool_json|>")
         names = [t.get("name") for t in tools or [] if isinstance(t, dict) and t.get("name")]
-        if seg is None or not names:
+        if not names:
+            return None
+        if getattr(self.template, "glimmer", False):
+            spec = getattr(self.tok, "special_tokens", None) or {}
+            msg = spec.get("<|message|>")
+            if msg is None:
+                msg = (getattr(self.tok, "ids", None) or {}).get("<|message|>")
+            if msg is None:
+                return None
+            return [self.tok.encode(f" to={n}") + [msg] for n in names]
+        seg = (getattr(self.tok, "special_tokens", None) or {}).get("<|content_invoke_tool_json|>")
+        if seg is None:
             return None
         return [self.tok.encode(n) + [seg] for n in names]
 
@@ -5255,6 +5268,8 @@ class Service:
             elif getattr(self.template, "glimmer", False):
                 prefill = (f" to={force}<|message|><atem:function_calls>\n<atem:invoke name=\"{force}\">\n"
                            if force else "")
+                if not force:
+                    starts = self._call_openings(tools)
             else:
                 prefill = CALL_START + (force if glm_calls else "\n" + (f"<function={force}>\n" if force else ""))
         if not prefill and not tools and getattr(self.template, "glimmer", False) and \

@@ -16,6 +16,7 @@ extern "C" {
 typedef struct GlLedger GlLedger;
 
 GlLedger *ledger_create(uint64_t ram_kept, char err[GL_ERR_CAP]);
+void ledger_cap(GlLedger *l, uint64_t budget_bytes);
 void ledger_destroy(GlLedger *l);
 
 bool ledger_is_discrete(const GlLedger *l);

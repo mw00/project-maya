@@ -2,6 +2,7 @@
 #include "glimmer_protocol.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -16,14 +17,19 @@ namespace glimmer
 namespace
 {
 
+bool has_bad_ws_or_nul(const std::string &s)
+{
+  return s.empty() || std::isspace((unsigned char)s[0]) || s.find('\0') != std::string::npos;
+}
+
 bool parse_u32_strict(const std::string &s, uint32_t &out, uint32_t lo, uint32_t hi)
 {
-  if (s.empty() || s[0] == '-' || s[0] == '+')
+  if (has_bad_ws_or_nul(s) || s[0] == '-' || s[0] == '+')
     return false;
   char *end = nullptr;
   errno = 0;
   unsigned long long v = std::strtoull(s.c_str(), &end, 10);
-  if (errno != 0 || !end || *end != '\0' || v < lo || v > hi)
+  if (errno != 0 || !end || (size_t)(end - s.c_str()) != s.size() || v < lo || v > hi)
     return false;
   out = (uint32_t)v;
   return true;
@@ -31,12 +37,12 @@ bool parse_u32_strict(const std::string &s, uint32_t &out, uint32_t lo, uint32_t
 
 bool parse_u64_strict(const std::string &s, uint64_t &out)
 {
-  if (s.empty() || s[0] == '-' || s[0] == '+')
+  if (has_bad_ws_or_nul(s) || s[0] == '-' || s[0] == '+')
     return false;
   char *end = nullptr;
   errno = 0;
   unsigned long long v = std::strtoull(s.c_str(), &end, 10);
-  if (errno != 0 || !end || *end != '\0')
+  if (errno != 0 || !end || (size_t)(end - s.c_str()) != s.size())
     return false;
   out = (uint64_t)v;
   return true;
@@ -44,12 +50,12 @@ bool parse_u64_strict(const std::string &s, uint64_t &out)
 
 bool parse_i64_strict(const std::string &s, int64_t &out, int64_t lo, int64_t hi)
 {
-  if (s.empty())
+  if (has_bad_ws_or_nul(s))
     return false;
   char *end = nullptr;
   errno = 0;
   long long v = std::strtoll(s.c_str(), &end, 10);
-  if (errno != 0 || !end || *end != '\0' || v < lo || v > hi)
+  if (errno != 0 || !end || (size_t)(end - s.c_str()) != s.size() || v < lo || v > hi)
     return false;
   out = (int64_t)v;
   return true;
@@ -66,12 +72,12 @@ bool parse_i32_strict(const std::string &s, int32_t &out, int32_t lo, int32_t hi
 
 bool parse_f32_strict(const std::string &s, float &out, float lo, float hi)
 {
-  if (s.empty())
+  if (has_bad_ws_or_nul(s))
     return false;
   char *end = nullptr;
   errno = 0;
   float v = std::strtof(s.c_str(), &end);
-  if (errno != 0 || !end || *end != '\0' || !std::isfinite(v) || v < lo || v > hi)
+  if (errno != 0 || !end || (size_t)(end - s.c_str()) != s.size() || !std::isfinite(v) || v < lo || v > hi)
     return false;
   out = v;
   return true;
@@ -79,12 +85,12 @@ bool parse_f32_strict(const std::string &s, float &out, float lo, float hi)
 
 bool parse_f64_strict(const std::string &s, double &out, double lo, double hi)
 {
-  if (s.empty())
+  if (has_bad_ws_or_nul(s))
     return false;
   char *end = nullptr;
   errno = 0;
   double v = std::strtod(s.c_str(), &end);
-  if (errno != 0 || !end || *end != '\0' || !std::isfinite(v) || v < lo || v > hi)
+  if (errno != 0 || !end || (size_t)(end - s.c_str()) != s.size() || !std::isfinite(v) || v < lo || v > hi)
     return false;
   out = v;
   return true;
@@ -170,7 +176,7 @@ std::string sanitize_single_line(const std::string &msg)
   std::string r = msg;
   for (char &c : r)
   {
-    if (c == '\n' || c == '\r' || c == '\t')
+    if ((unsigned char)c < 0x20u || c == 0x7f)
       c = ' ';
   }
   return r;
@@ -427,6 +433,11 @@ bool parse_cli(int argc, const char *const *argv, CliArgs &out, std::string &err
     err = "--draft-widths cannot be combined with --draft-max or --draft-cum";
     return false;
   }
+  if (out.draft_widths && (out.draft_off || out.draft_path.empty() || out.int4 || out.no_w4a8))
+  {
+    err = "--draft-widths requires an active W4A8 drafter (--draft without --drafting off, --int4, or --no-w4a8)";
+    return false;
+  }
   if (out.kv_tokens > 0 && out.kv_gb > 0.0)
   {
     err = "--kv-tokens and --kv-gb are mutually exclusive";
@@ -440,11 +451,33 @@ bool parse_gen_line(const std::string &line, bool multi_mode, GenRequest &out, s
   out = GenRequest{};
   err.clear();
 
+  if (line.find('\0') != std::string::npos)
+  {
+    err = "NUL byte in GEN command";
+    return false;
+  }
+
   std::istringstream iss(line);
   std::vector<std::string> toks;
   std::string w;
   while (iss >> w)
     toks.push_back(std::move(w));
+
+  /* Pre-scan rid= so any subsequent parse failure still routes ERR <rid> in multi mode instead of hanging the client. */
+  bool saw_rid = false;
+  for (size_t i = 2; i + 1 < toks.size(); i++)
+  {
+    if (toks[i].rfind("rid=", 0) == 0)
+    {
+      int64_t r = 0;
+      if (parse_i64_strict(toks[i].substr(4), r, 1, std::numeric_limits<int64_t>::max()))
+      {
+        out.rid = r;
+        saw_rid = true;
+      }
+      break;
+    }
+  }
 
   if (toks.size() < 3 || toks[0] != "GEN")
   {
@@ -457,7 +490,6 @@ bool parse_gen_line(const std::string &line, bool multi_mode, GenRequest &out, s
     return false;
   }
 
-  bool saw_rid = false;
   for (size_t i = 2; i + 1 < toks.size(); i++)
   {
     const std::string &kv = toks[i];
@@ -499,12 +531,14 @@ bool parse_gen_line(const std::string &line, bool multi_mode, GenRequest &out, s
     else if (k == "spec")
     {
       uint32_t b = 0;
-      if (!parse_u32_strict(v, b, 0u, 1u))
+      if (!parse_u32_strict(v, b, 0u, GL_MAX_BLOCK + 1u))
       {
         err = "invalid spec: " + v;
         return false;
       }
       out.spec = b != 0;
+      if (b >= 2u && out.spec_max == 0u)
+        out.spec_max = b - 1u;
     }
     else if (k == "spec_max")
     {
@@ -635,11 +669,11 @@ bool parse_gen_line(const std::string &line, bool multi_mode, GenRequest &out, s
       }
       out.think.active = true;
     }
-    else if (k == "think_hard")
+    else if (k == "think_hard" || k == "think_budget")
     {
       if (!parse_u32_strict(v, out.think.hard, 0u, 1048576u))
       {
-        err = "invalid think_hard: " + v;
+        err = "invalid " + k + ": " + v;
         return false;
       }
       out.think.active = true;
@@ -671,18 +705,18 @@ bool parse_gen_line(const std::string &line, bool multi_mode, GenRequest &out, s
       }
       out.think.active = true;
     }
-    else if (k == "think_stops")
+    else if (k == "think_stops" || k == "think_stop")
     {
-      if (!parse_id_list(v, out.think.stop_ids, GL_MAX_THINK_STOPS, true))
+      if (!parse_id_list(v, out.think.stop_ids, 1048576u, true))
       {
-        err = "invalid think_stops: " + v;
+        err = "invalid " + k + ": " + v;
         return false;
       }
       out.think.active = true;
     }
     else if (k == "think_weak")
     {
-      if (!parse_id_list(v, out.think.weak_ids, GL_MAX_THINK_STOPS, true))
+      if (!parse_id_list(v, out.think.weak_ids, 1048576u, true))
       {
         err = "invalid think_weak: " + v;
         return false;
@@ -691,7 +725,7 @@ bool parse_gen_line(const std::string &line, bool multi_mode, GenRequest &out, s
     }
     else if (k == "think_dig")
     {
-      if (!parse_id_list(v, out.think.dig_ids, GL_MAX_THINK_STOPS, true))
+      if (!parse_id_list(v, out.think.dig_ids, 1048576u, true))
       {
         err = "invalid think_dig: " + v;
         return false;
@@ -735,7 +769,8 @@ std::string fmt_info_lines(const GlEngineStats &st, const char *version, const s
      << " kv=" << (st.kv_name[0] ? st.kv_name : "q4_1")
      << " quant=" << (st.int4 ? "w4a4" : st.w4a8 ? "w4a8" : "w4a16")
      << " dflash=" << (st.has_drafter ? 1 : 0)
-     << " spec=" << (st.has_drafter ? "dflash2" : "off");
+     << " spec=" << (st.has_drafter ? "dflash2" : "off")
+     << " starts=1";
   if (!eos.empty())
   {
     os << " eos=";
@@ -752,15 +787,13 @@ std::string fmt_info_lines(const GlEngineStats &st, const char *version, const s
 
 std::string fmt_vram_line(const GlEngineStats &st)
 {
-  const double total_mb = (double)st.vram_total / (1024.0 * 1024.0);
-  const double free_mb = (double)st.vram_free / (1024.0 * 1024.0);
-  const double used_mb = total_mb >= free_mb ? (total_mb - free_mb) : 0.0;
-  const double wt_mb = (double)(st.weights_bytes + st.drafter_bytes) / (1024.0 * 1024.0);
-  const double kv_mb = (double)st.kv_bytes / (1024.0 * 1024.0);
+  /* Integer byte fields matching serve/gpu_map.py BYTES contract. */
   char buf[512];
   std::snprintf(buf, sizeof buf,
-                "VRAM dev=%d pci=%s total_mb=%.1f used_mb=%.1f free_mb=%.1f weights_mb=%.1f kv_mb=%.1f\n",
-                st.device_id, st.pci[0] ? st.pci : "0000:00:00.0", total_mb, used_mb, free_mb, wt_mb, kv_mb);
+                "VRAM dev=%d pci=%s total=%llu free=%llu weights=%llu kv=%llu drafter=%llu\n",
+                st.device_id, st.pci[0] ? st.pci : "0000:00:00.0", (unsigned long long)st.vram_total,
+                (unsigned long long)st.vram_free, (unsigned long long)st.weights_bytes, (unsigned long long)st.kv_bytes,
+                (unsigned long long)st.drafter_bytes);
   return std::string(buf);
 }
 
@@ -821,7 +854,7 @@ std::string fmt_err_line(int64_t rid, bool multi, const std::string &msg)
 std::string fmt_stat_line(double tok_s, double ms_tok, uint32_t active)
 {
   char buf[128];
-  std::snprintf(buf, sizeof buf, "STAT %.1f %.2f %u\n", tok_s, ms_tok, active);
+  std::snprintf(buf, sizeof buf, "STAT tok_s=%.1f ms_tok=%.2f active=%u\n", tok_s, ms_tok, active);
   return std::string(buf);
 }
 
@@ -850,7 +883,7 @@ uint32_t draft_width_budget_cpp(const GlDraftWidths *w, uint32_t n, uint32_t row
   std::vector<int> used(n, 0);
   double best_rate = 0.0;
   uint32_t best_add = 0u;
-  double exp_tok = (double)n;
+  double exp_tok = (double)rows;
   const uint32_t base = w->base_us + n * w->lane_us;
   const uint32_t t0 = draft_width_us_cpp(w, rows) + base;
   if (t0 > 0)

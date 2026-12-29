@@ -688,13 +688,14 @@ static bool fq4_prepare_tma_bulk(const Fq4Act* act, uint32_t nb, uint32_t n_tok,
   {
     std::lock_guard<std::mutex> lk(g_tma_mu);
     if (g_cc[dev] == 0) {
-      int major = 0;
-      if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess)
-        g_cc[dev] = major;
+      int major = 0, minor = 0;
+      if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+          cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess)
+        g_cc[dev] = major * 10 + minor;
       else
         g_cc[dev] = -1;
     }
-    if (g_cc[dev] < 12) return false;
+    if (g_cc[dev] != 120 && g_cc[dev] != 121) return false;
     if (for_gu) {
       if (!g_smem_gu[dev]) {
         if (cudaFuncSetAttribute(fq4_gate_up_swiglu_tma_ws_cuda<16>, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -781,7 +782,17 @@ extern "C" bool gl_fq4_tma_gate_up_sm120a(const void* wg, const void* wu, uint32
 }
 extern "C" void gl_fq4_tma_cleanup(void) {
   std::lock_guard<std::mutex> lk(g_tma_mu);
+  int prev = -1;
+  (void) cudaGetDevice(&prev);
   for (int d = 0; d < 16; d++) {
-    if (g_tma_buf[d]) { (void) cudaFree(g_tma_buf[d]); g_tma_buf[d] = nullptr; g_tma_cap[d] = 0; }
+    if (g_tma_buf[d]) {
+      if (cudaSetDevice(d) == cudaSuccess) {
+        (void) cudaDeviceSynchronize();
+        (void) cudaFree(g_tma_buf[d]);
+      }
+      g_tma_buf[d] = nullptr;
+      g_tma_cap[d] = 0;
+    }
   }
+  if (prev >= 0) (void) cudaSetDevice(prev);
 }

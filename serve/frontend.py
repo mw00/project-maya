@@ -1057,7 +1057,11 @@ def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False,
         rf = req["response_format"]
         if rf.get("type") == "json_object" and isinstance(rf.get("schema"), dict):
             rf = {"type": "json_schema", "json_schema": {"schema": rf["schema"]}}
-        kwargs["response_format"] = rf
+            kwargs["response_format"] = rf
+        elif glimmer and rf.get("type") == "json_object":
+            messages = _json_format_note(req, messages)
+        else:
+            kwargs["response_format"] = rf
     else:
         messages = _json_format_note(req, messages)
     # (Qwen4's template takes a system message anywhere: each is a system turn where it is)
@@ -1704,6 +1708,7 @@ class DsmlRewriter:
 MINIMAX_NS = "]<]minimax[>["
 MM_THINK, MM_THINK_END = "<mm:think>", "</mm:think>"
 THINK_AGAIN = "\x00think\x00"   # MinimaxRewriter -> OutputParser: a reasoning block opens (never in model text)
+THINK_CLOSE = "\x00/think\x00"  # GlimmerRewriter -> OutputParser: a reasoning block closes (never in model text)
 
 
 def may_be_string(schema, defs: dict | None = None, seen: frozenset = frozenset()) -> bool:
@@ -2540,8 +2545,10 @@ class GlimmerRewriter:
     Schema-aware coercion keeps string parameter values verbatim (preserving whitespace) and parses scalars/JSON
     for non-string parameters; unclosed/malformed ATEM falls back cleanly to plain content."""
 
-    _HDR_START = re.compile(r"^<\|start\|>assistant\s+to=([^\s<]+)<\|message\|>")
+    _HDR_START = re.compile(r"^\s*<\|start\|>assistant\s+to=([^\s<]+)<\|message\|>")
+    _HDR_START_PLAIN = re.compile(r"^\s*<\|start\|>assistant<\|message\|>")
     _HDR_BARE = re.compile(r"^\s*to=([^\s<]+)<\|message\|>")
+    _HDR_MSG_ONLY = re.compile(r"^\s*<\|message\|>")
     _INVOKE_RE = re.compile(r'<atem:invoke\s+name="([^"]*)"\s*>(.*?)</atem:invoke>', re.DOTALL)
     _PARAM_RE = re.compile(r'<atem:parameter\s+name="([^"]*)"\s*>(.*?)</atem:parameter>', re.DOTALL)
     _TURN_MARKS = ("<|eom|>", "<|eot|>", "<|start|>")
@@ -2550,6 +2557,7 @@ class GlimmerRewriter:
     _ATEM_CLOSE = "</atem:function_calls>"
 
     def __init__(self, thinking: bool = False, tools: list[dict] | None = None):
+        self.has_tools = bool(tools)
         self.types: dict[str, dict[str, bool]] = {}
         for t in tools or []:
             f = t.get("function", t) if isinstance(t, dict) else {}
@@ -2562,12 +2570,13 @@ class GlimmerRewriter:
         self.mode = "think" if thinking else "header"   # header | think | text | tool
         self.open = bool(thinking)
         self.in_atem = False
+        self.atem_emitted = False
         self.buf = ""
 
     def _close(self) -> str:
         if self.open:
             self.open = False
-            return "</think>"
+            return THINK_CLOSE
         return ""
 
     @staticmethod
@@ -2601,7 +2610,7 @@ class GlimmerRewriter:
         parts = [CALL_START, tname]
         for pm in self._PARAM_RE.finditer(body):
             k = html.unescape(pm.group(1))
-            v = self._coerce(tname, k, pm.group(2))
+            v = self._coerce(tname, k, pm.group(2)).replace("<", "\\u003c")
             parts.append(ARG_KEY + k + ARG_KEY_END + ARG_VAL + v + ARG_VAL_END)
         parts.append(CALL_END)
         return "".join(parts)
@@ -2619,6 +2628,7 @@ class GlimmerRewriter:
         else:
             self.mode = "tool"
             self.in_atem = False
+            self.atem_emitted = False
         return out
 
     def _find_first(self, marks: tuple[str, ...]) -> tuple[int, str]:
@@ -2636,30 +2646,51 @@ class GlimmerRewriter:
         out: list[str] = []
         while self.buf:
             if self.mode == "header":
-                if self.buf.startswith("<|eom|>"):
-                    self.buf = self.buf[7:]
+                ls = self.buf.lstrip(" \t\r\n")
+                if ls.startswith("<|eom|>"):
+                    self.buf = ls[7:]
                     continue
-                if self.buf.startswith("<|eot|>"):
-                    self.buf = self.buf[7:]
+                if ls.startswith("<|eot|>"):
+                    self.buf = ls[7:]
                     continue
                 m = self._HDR_START.match(self.buf)
                 if m:
                     self.buf = self.buf[m.end():]
                     out.append(self._enter_recipient(m.group(1)))
                     continue
+                m = self._HDR_START_PLAIN.match(self.buf)
+                if m:
+                    self.buf = self.buf[m.end():]
+                    out.append(self._enter_recipient("user"))
+                    continue
                 m = self._HDR_BARE.match(self.buf)
                 if m:
                     self.buf = self.buf[m.end():]
                     out.append(self._enter_recipient(m.group(1)))
                     continue
+                m = self._HDR_MSG_ONLY.match(self.buf)
+                if m:
+                    self.buf = self.buf[m.end():]
+                    out.append(self._enter_recipient("user"))
+                    continue
                 # Hold while buffer can still complete a turn marker or recipient header.
-                s = self.buf
-                if any(tok.startswith(s) for tok in ("<|eom|>", "<|eot|>", "<|start|>assistant to=", " to=", "to=")):
+                if not ls:
+                    if len(self.buf) < 16:
+                        break
+                elif any(tok.startswith(ls) for tok in (
+                        "<|eom|>", "<|eot|>", "<|start|>assistant to=",
+                        "<|start|>assistant<|message|>", "to=", "<|message|>")):
                     break
-                if (s.startswith("<|start|>") or s.startswith(" to=") or s.startswith("to=")) and \
-                        "<|message|>" not in s and "\n" not in s and len(s) < 160:
+                elif (ls.startswith("<|start|>assistant") or ls.startswith("to=")) and \
+                        "<|message|>" not in ls and "\n" not in ls and len(ls) < 160:
                     break
                 out.append(self._close())
+                if ls.startswith("<|start|>"):
+                    # Consume the literal <|start|> as plain text before switching to text mode,
+                    # otherwise text mode immediately bounces back to header mode on the same token.
+                    cut = len(self.buf) - len(ls) + 9
+                    out.append(self.buf[:cut])
+                    self.buf = self.buf[cut:]
                 self.mode = "text"
             elif self.mode == "think":
                 i, mk = self._find_first(self._TURN_MARKS)
@@ -2675,9 +2706,10 @@ class GlimmerRewriter:
                 self.buf = self.buf[i + (0 if mk == "<|start|>" else len(mk)):]
                 self.mode = "header"
             elif self.mode == "text":
-                i, mk = self._find_first(self._TEXT_MARKS)
+                marks = self._TEXT_MARKS if self.has_tools else self._TURN_MARKS
+                i, mk = self._find_first(marks)
                 if i < 0:
-                    keep = self._hold(self.buf, self._TEXT_MARKS)
+                    keep = self._hold(self.buf, marks)
                     if len(self.buf) > keep:
                         out.append(self.buf[:len(self.buf) - keep])
                         self.buf = self.buf[len(self.buf) - keep:]
@@ -2688,6 +2720,7 @@ class GlimmerRewriter:
                     self.buf = self.buf[i:]
                     self.mode = "tool"
                     self.in_atem = False
+                    self.atem_emitted = False
                 else:
                     self.buf = self.buf[i + (0 if mk == "<|start|>" else len(mk)):]
                     self.mode = "header"
@@ -2699,6 +2732,7 @@ class GlimmerRewriter:
                     if ls.startswith(self._ATEM_OPEN):
                         self.buf = ls[len(self._ATEM_OPEN):]
                         self.in_atem = True
+                        self.atem_emitted = False
                         continue
                     if ls.startswith("<|eom|>") or ls.startswith("<|eot|>"):
                         self.buf = ls[7:]
@@ -2712,30 +2746,37 @@ class GlimmerRewriter:
                         break
                     self.mode = "text"
                     continue
-                ls = self.buf.lstrip()
-                if not ls:
-                    break
-                if ls.startswith(self._ATEM_CLOSE):
-                    self.buf = ls[len(self._ATEM_CLOSE):]
-                    self.in_atem = False
-                    self.mode = "header"
-                    continue
-                if self._ATEM_CLOSE.startswith(ls):
-                    break
+                ci = self.buf.find(self._ATEM_CLOSE)
                 m = self._INVOKE_RE.search(self.buf)
                 ti, tmk = self._find_first(self._TURN_MARKS)
-                if m and (ti < 0 or m.start() < ti):
+                if m and (ci < 0 or m.start() < ci) and (ti < 0 or m.start() < ti):
                     pre = self.buf[:m.start()]
                     if pre.strip():
                         out.append(pre)
                     out.append(self._emit_invoke(m.group(1), m.group(2)))
+                    self.atem_emitted = True
                     self.buf = self.buf[m.end():]
                     continue
+                if ci >= 0 and (ti < 0 or ci < ti):
+                    pre = self.buf[:ci]
+                    if not self.atem_emitted and pre.strip():
+                        out.append(self._ATEM_OPEN + pre + self._ATEM_CLOSE)
+                    elif pre.strip():
+                        out.append(pre)
+                    self.buf = self.buf[ci + len(self._ATEM_CLOSE):]
+                    self.in_atem = False
+                    self.atem_emitted = False
+                    self.mode = "header"
+                    continue
                 if ti >= 0:
-                    if ti:
-                        out.append(self.buf[:ti])
+                    pre = self.buf[:ti]
+                    if not self.atem_emitted:
+                        out.append(self._ATEM_OPEN + pre)
+                    elif pre:
+                        out.append(pre)
                     self.buf = self.buf[ti + (0 if tmk == "<|start|>" else len(tmk)):]
                     self.in_atem = False
+                    self.atem_emitted = False
                     self.mode = "header"
                     continue
                 break
@@ -2749,15 +2790,18 @@ class GlimmerRewriter:
             out.append(self._close())
         elif self.mode == "header":
             rem = self.buf
-            if rem and rem not in ("<|eom|>", "<|eot|>"):
+            if rem and rem.strip() not in ("", "<|eom|>", "<|eot|>"):
                 out.append(rem)
             out.append(self._close())
         else:
             out.append(self._close())
-            if self.buf:
+            if self.in_atem and not self.atem_emitted:
+                out.append(self._ATEM_OPEN + self.buf)
+            elif self.buf:
                 out.append(self.buf)
         self.buf = ""
         self.in_atem = False
+        self.atem_emitted = False
         return "".join(out)
 
 
@@ -3251,9 +3295,10 @@ class OutputParser:
                     self.state, self.lead = "content", how == "think"   # (at a <tool_call>: the call comes next)
                     self.fence, self.line, self.ticks = "", "", 0
                     continue
-                i = self.buf.find(THINK_END)
+                think_end = THINK_CLOSE if isinstance(self.dsml, GlimmerRewriter) else THINK_END
+                i = self.buf.find(think_end)
                 if i < 0:
-                    keep = self._hold(self.buf, (THINK_END,))
+                    keep = self._hold(self.buf, (think_end,))
                     if len(self.buf) > keep:
                         out.append(self._reasoning(self.buf[:len(self.buf) - keep]))
                         self.buf = self.buf[len(self.buf) - keep:]
@@ -3261,7 +3306,7 @@ class OutputParser:
                 if i:
                     out.append(self._reasoning(self.buf[:i]))
                     self.buf = self.buf[i:]
-                after = self.buf[len(THINK_END):]
+                after = self.buf[len(think_end):]
                 if self.quoted_think_end:
                     # GLM can use the same token for a literal and for the protocol boundary.
                     before, quote = self._think_tail[-2:-1], self._think_tail[-1:]
@@ -3269,7 +3314,7 @@ class OutputParser:
                         if not after and not final:
                             return out
                         if after.startswith(quote):
-                            out.append(self._reasoning(THINK_END))
+                            out.append(self._reasoning(think_end))
                             self.buf = after
                             continue
                 self.buf = after

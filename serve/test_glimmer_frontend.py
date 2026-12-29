@@ -203,6 +203,97 @@ class GlimmerRewriterTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertIn("unclosed", c)
 
+    def test_plain_assistant_header_and_literal_start_never_hang(self):
+        # <|start|>assistant<|message|> (without to=) enters user content cleanly.
+        raw_plain = "<|start|>assistant<|message|>Hello world.<|eot|>"
+        for sz in (1, 2, 5, len(raw_plain)):
+            r, c, calls = collect(parse_stream(raw_plain, chunk_size=sz))
+            self.assertEqual(r, "")
+            self.assertEqual(c, "Hello world.", f"chunk_size={sz}")
+            self.assertEqual(calls, [])
+
+        # Literal <|start|> tokens in prose (not valid assistant headers) must never loop infinitely.
+        for literal in (
+            " to=user<|message|>Use <|start|>foo in templates.<|eot|>",
+            " to=user<|message|><|start|>assistant invalid\nnext line<|eot|>",
+            " to=user<|message|><|start|>assistant to=a b<|message|>after<|eot|>",
+        ):
+            for sz in (1, 3, 11, len(literal)):
+                r, c, calls = collect(parse_stream(literal, chunk_size=sz))
+                self.assertEqual(r, "")
+                self.assertEqual(calls, [])
+                self.assertIn("<|start|>", c, f"literal={literal!r} sz={sz}")
+
+    def test_literal_close_think_in_reasoning_does_not_leak_cot(self):
+        raw = (
+            " to=self<|message|>The prompt mentions </think> literally; keep thinking.<|eom|>"
+            "<|start|>assistant to=user<|message|>Final answer.<|eot|>"
+        )
+        for sz in (1, 2, 7, len(raw)):
+            r, c, calls = collect(parse_stream(raw, chunk_size=sz))
+            self.assertEqual(r, "The prompt mentions </think> literally; keep thinking.", f"sz={sz}")
+            self.assertEqual(c, "Final answer.", f"sz={sz}")
+            self.assertEqual(calls, [])
+
+    def test_tool_arg_with_xml_closing_tags_round_trips_verbatim(self):
+        tools = [{"name": "write_file", "parameters": {"type": "object", "properties": {"body": {"type": "string"}}}}]
+        payload = "prefix </arg_value> mid </tool_call> suffix"
+        raw = (
+            " to=write_file<|message|><atem:function_calls>"
+            f"<atem:invoke name=\"write_file\"><atem:parameter name=\"body\">{payload}</atem:parameter></atem:invoke>"
+            "</atem:function_calls><|eot|>"
+        )
+        for sz in (1, 4, 19, len(raw)):
+            r, c, calls = collect(parse_stream(raw, chunk_size=sz, tools=tools))
+            self.assertEqual(r, "")
+            self.assertEqual(c, "", f"sz={sz}")
+            self.assertEqual(len(calls), 1, f"sz={sz}")
+            self.assertEqual(calls[0], {"name": "write_file", "args": {"body": payload}}, f"sz={sz}")
+
+    def test_leading_whitespace_and_eom_newline_headers(self):
+        raw = (
+            "  to=self<|message|>Double leading space.<|eom|>\n"
+            "<|start|>assistant to=user<|message|>Clean answer.<|eot|>"
+        )
+        for sz in (1, 2, 5, len(raw)):
+            r, c, calls = collect(parse_stream(raw, chunk_size=sz))
+            self.assertEqual(r, "Double leading space.", f"sz={sz}")
+            self.assertEqual(c, "Clean answer.", f"sz={sz}")
+            self.assertEqual(calls, [])
+
+    def test_atem_in_prose_without_tools_and_malformed_closed_block(self):
+        # Without tools, <atem:function_calls> inside to=user stays literal prose.
+        raw_prose = " to=user<|message|>Example: <atem:function_calls>hello</atem:function_calls><|eot|>"
+        for sz in (1, 5, len(raw_prose)):
+            r, c, calls = collect(parse_stream(raw_prose, chunk_size=sz, tools=None))
+            self.assertEqual(r, "")
+            self.assertEqual(calls, [])
+            self.assertEqual(c, "Example: <atem:function_calls>hello</atem:function_calls>", f"sz={sz}")
+
+        # Even with tools, a closed <atem:function_calls> without any <atem:invoke> preserves its tags verbatim.
+        tools = [{"name": "calc", "parameters": {"type": "object", "properties": {}}}]
+        for sz in (1, 5, len(raw_prose)):
+            r, c, calls = collect(parse_stream(raw_prose, chunk_size=sz, tools=tools))
+            self.assertEqual(r, "")
+            self.assertEqual(calls, [])
+            self.assertEqual(c, "Example: <atem:function_calls>hello</atem:function_calls>", f"sz={sz}")
+
+    def test_response_format_json_object_without_schema_injects_note(self):
+        req_obj = {
+            "messages": [{"role": "user", "content": "list fruits"}],
+            "response_format": {"type": "json_object"},
+        }
+        msgs, _, kw = openai_to_messages(req_obj, glimmer=True)
+        self.assertNotIn("response_format", kw)
+        self.assertTrue(any("JSON" in str(m.get("content", "")) for m in msgs))
+
+        req_schema = {
+            "messages": [{"role": "user", "content": "list fruits"}],
+            "response_format": {"type": "json_object", "schema": {"type": "object"}},
+        }
+        _, _, kw2 = openai_to_messages(req_schema, glimmer=True)
+        self.assertEqual(kw2["response_format"]["type"], "json_schema")
+
 
 if __name__ == "__main__":
     unittest.main()

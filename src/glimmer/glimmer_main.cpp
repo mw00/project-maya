@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT */
+#include <csignal>
 #include <cstdio>
+#include <iostream>
 #include <string>
 
 #include "glimmer_engine.h"
@@ -8,6 +10,11 @@
 
 int main(int argc, char **argv)
 {
+  std::ios::sync_with_stdio(false);
+  std::cin.tie(nullptr);
+#if !defined(_WIN32)
+  std::signal(SIGPIPE, SIG_IGN);
+#endif
   glimmer::CliArgs args;
   std::string err;
   if (!glimmer::parse_cli(argc, argv, args, err))

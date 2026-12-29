@@ -3,6 +3,10 @@
 
 #include <math.h>
 #include <stdio.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 #define FIT_BUDGET_CAP (FIT_BUDGET_NOW - 1ull) /* strictly below FIT_BUDGET_NOW sentinel */
 
@@ -17,6 +21,11 @@ uint64_t fit_room(uint64_t gpu_free, uint64_t ram_available, uint64_t ram_kept)
 
 uint64_t fit_ram_available(void)
 {
+#if defined(_WIN32)
+  MEMORYSTATUSEX ms;
+  ms.dwLength = sizeof ms;
+  return GlobalMemoryStatusEx(&ms) ? (uint64_t)ms.ullAvailPhys : 0;
+#else
   FILE *f = fopen("/proc/meminfo", "re");
   unsigned long long kb = 0;
   char line[256];
@@ -26,6 +35,7 @@ uint64_t fit_ram_available(void)
   if (f)
     fclose(f);
   return kb > (UINT64_MAX >> 10) ? UINT64_MAX : (uint64_t)kb << 10;
+#endif
 }
 
 uint64_t fit_budget(uint64_t built, uint64_t free_after, uint64_t headroom)

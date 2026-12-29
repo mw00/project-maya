@@ -4,16 +4,20 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <iostream>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <thread>
@@ -34,10 +38,13 @@ double elapsed_ms(Clock::time_point a, Clock::time_point b)
   return std::chrono::duration<double, std::milli>(b - a).count();
 }
 
-void write_stdout(const std::string &s)
+bool write_stdout(const std::string &s)
 {
-  std::fwrite(s.data(), 1, s.size(), stdout);
-  std::fflush(stdout);
+  if (s.empty())
+    return true;
+  if (std::fwrite(s.data(), 1, s.size(), stdout) != s.size() || std::fflush(stdout) != 0)
+    return false;
+  return true;
 }
 
 /* Host-side exact sampler matching ops_sample (HF order: temperature -> top_k -> min_p -> top_p -> inverse CDF)
@@ -70,8 +77,15 @@ int32_t host_sample_logits(std::vector<float> &logits, const GlSampling &samp, u
     for (const auto &kv : counts)
     {
       float &x = logits[(size_t)kv.first];
+      if (!std::isfinite(x))
+        continue;
       if (samp.penalty_repeat != 1.0f && samp.penalty_repeat > 0.0f)
-        x = (x > 0.0f) ? (x / samp.penalty_repeat) : (x * samp.penalty_repeat);
+      {
+        const double scaled = (x > 0.0f) ? ((double)x / (double)samp.penalty_repeat)
+                                         : ((double)x * (double)samp.penalty_repeat);
+        const float lim = std::numeric_limits<float>::max();
+        x = scaled > (double)lim ? lim : scaled < -(double)lim ? -lim : (float)scaled;
+      }
       x -= (float)kv.second * samp.penalty_freq + samp.penalty_present;
     }
   }
@@ -101,7 +115,7 @@ int32_t host_sample_logits(std::vector<float> &logits, const GlSampling &samp, u
 
   /* 4. Greedy or deterministic inverse-CDF draw */
   float max_v = -std::numeric_limits<float>::infinity();
-  int32_t best_id = 0;
+  int32_t best_id = -1;
   for (uint32_t i = 0; i < V; i++)
   {
     if (std::isnan(logits[i]))
@@ -112,7 +126,9 @@ int32_t host_sample_logits(std::vector<float> &logits, const GlSampling &samp, u
       best_id = (int32_t)i;
     }
   }
-  if (samp.temperature <= 0.0f || !std::isfinite(max_v))
+  if (best_id < 0 || !std::isfinite(max_v))
+    return -1;
+  if (samp.temperature <= 0.0f)
     return best_id;
 
   const float inv_t = 1.0f / samp.temperature;
@@ -332,6 +348,8 @@ struct PrefixCache
 {
   bool enabled = true;
   uint32_t max_slots = 4;
+  uint64_t max_bytes = 4ull << 30;
+  uint64_t total_bytes = 0;
   uint64_t clock = 0;
   std::vector<PrefixSlot> slots;
 
@@ -356,37 +374,62 @@ struct PrefixCache
     return best;
   }
 
+  void evict_one()
+  {
+    if (slots.empty())
+      return;
+    size_t victim = 0;
+    for (size_t i = 1; i < slots.size(); i++)
+      if (slots[i].last_use < slots[victim].last_use)
+        victim = i;
+    total_bytes -= (uint64_t)slots[victim].state.size();
+    slots.erase(slots.begin() + (ptrdiff_t)victim);
+  }
+
   void save(const GlSeq *seq, const std::vector<int32_t> &tokens)
   {
     if (!enabled || tokens.size() < 16)
       return;
     const uint64_t nb = gl_seq_state_bytes(seq);
-    if (!nb || nb > (2ull << 30))
+    if (!nb || nb > (2ull << 30) || (max_bytes && nb > max_bytes))
       return;
-    std::vector<uint8_t> buf(nb);
+    std::vector<uint8_t> buf;
+    try
+    {
+      buf.resize((size_t)nb);
+    }
+    catch (const std::bad_alloc &)
+    {
+      return;
+    }
     char err[GL_ERR_CAP] = "";
     if (!gl_seq_save_mem(seq, buf.data(), nb, err))
       return;
-    /* Replace identical prefix or LRU slot */
+    /* Replace identical prefix */
     for (auto &sl : slots)
     {
       if (sl.tokens == tokens)
       {
+        total_bytes -= (uint64_t)sl.state.size();
         sl.state = std::move(buf);
+        total_bytes += (uint64_t)sl.state.size();
         sl.last_use = ++clock;
+        while (max_bytes && total_bytes > max_bytes && slots.size() > 1)
+          evict_one();
         return;
       }
     }
-    if (slots.size() < max_slots)
+    while ((!slots.empty() && slots.size() >= max_slots) ||
+           (max_bytes && !slots.empty() && total_bytes + nb > max_bytes))
+      evict_one();
+    try
     {
       slots.push_back({tokens, std::move(buf), ++clock});
-      return;
+      total_bytes += nb;
     }
-    size_t victim = 0;
-    for (size_t i = 1; i < slots.size(); i++)
-      if (slots[i].last_use < slots[victim].last_use)
-        victim = i;
-    slots[victim] = {tokens, std::move(buf), ++clock};
+    catch (const std::bad_alloc &)
+    {
+    }
   }
 };
 
@@ -410,15 +453,16 @@ struct InputQueue
   std::deque<InCmd> gens;
   std::unordered_set<int64_t> cancel_rids;
   bool stop_all = false;  /* a STOP came: every lane, and the first stop_gens of gens */
+  bool wrap_all = false;  /* WRAP came: active thinking lanes close reasoning at next token */
   size_t stop_gens = 0;
   std::atomic<bool> quit{false};
   std::thread reader;
 
+  ~InputQueue() { join(); }
+
   void start()
   {
     reader = std::thread([this]() {
-      std::ios::sync_with_stdio(false);
-      std::cin.tie(nullptr);
       std::string line;
       uint32_t coalesced = 0;
       while (std::getline(std::cin, line))
@@ -426,13 +470,29 @@ struct InputQueue
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
           line.pop_back();
         if (line.empty())
+        {
+          /* Never leave coalesced GENs sleeping behind a trailing blank line when stdin has no more buffered bytes. */
+          if (coalesced > 0 && std::cin.rdbuf()->in_avail() <= 0)
+          {
+            std::lock_guard<std::mutex> lk(mu);
+            cv.notify_all();
+            coalesced = 0;
+          }
           continue;
+        }
         std::lock_guard<std::mutex> lk(mu);
         if (line == "QUIT")
         {
           quit.store(true);
           cv.notify_all();
           return;
+        }
+        if (line == "WRAP")
+        {
+          wrap_all = true;
+          cv.notify_all();
+          coalesced = 0;
+          continue;
         }
         if (line == "STOP")
         {
@@ -443,12 +503,16 @@ struct InputQueue
         }
         if (line.rfind("STOP ", 0) == 0)
         {
-          char *end = nullptr;
-          long long rid = std::strtoll(line.c_str() + 5, &end, 10);
-          if (end && *end == '\0' && rid > 0)
-            cancel_rids.insert((int64_t)rid);
-          else
-            stop_every();
+          const std::string arg = line.substr(5);
+          if (!arg.empty() && !std::isspace((unsigned char)arg[0]) && arg[0] != '+' && arg[0] != '-' &&
+              arg.find('\0') == std::string::npos)
+          {
+            char *end = nullptr;
+            errno = 0;
+            long long rid = std::strtoll(arg.c_str(), &end, 10);
+            if (errno == 0 && end && (size_t)(end - arg.c_str()) == arg.size() && rid > 0)
+              cancel_rids.insert((int64_t)rid);
+          }
           cv.notify_all();
           coalesced = 0;
           continue;
@@ -472,6 +536,7 @@ struct InputQueue
   {
     stop_all = true;
     stop_gens = gens.size();
+    cancel_rids.clear();
   }
 
   void join()
@@ -549,9 +614,10 @@ int run_serve(GlEngine *eng, const CliArgs &args)
       eos.push_back(st.eos_ids[i]);
   }
   const bool multi = args.parallel > 1;
-  const uint32_t max_lanes = args.parallel;
   const uint32_t eff_ctx = args.max_context < st.max_context ? args.max_context : st.max_context;
-  const uint32_t prefill_chunk = args.prefill_chunk ? args.prefill_chunk : 2048u;
+  const uint32_t raw_chunk = args.prefill_chunk ? args.prefill_chunk : 2048u;
+  const uint32_t prefill_chunk = std::min(raw_chunk, eff_ctx);
+  const uint32_t max_lanes = st.round_tokens ? std::min(args.parallel, st.round_tokens) : args.parallel;
 
   if (args.draft_widths && st.draft_widths.n == 0)
   {
@@ -559,9 +625,17 @@ int run_serve(GlEngine *eng, const CliArgs &args)
     return 1;
   }
 
-  write_stdout(fmt_info_lines(st, GLIMMER_VERSION, eos));
-  write_stdout(fmt_vram_line(st));
-  write_stdout(fmt_ready_line(eff_ctx, max_lanes));
+  bool stdout_ok = true;
+  auto emit_out = [&](const std::string &s) {
+    if (stdout_ok && !write_stdout(s))
+      stdout_ok = false;
+  };
+
+  emit_out(fmt_info_lines(st, GLIMMER_VERSION, eos));
+  emit_out(fmt_vram_line(st));
+  emit_out(fmt_ready_line(eff_ctx, max_lanes));
+  if (!stdout_ok)
+    return 0;
 
   InputQueue iq;
   iq.start();
@@ -589,7 +663,16 @@ int run_serve(GlEngine *eng, const CliArgs &args)
     d.drafts_accepted = L.drafts_accepted;
     d.drafts_offered = L.drafts_offered;
     d.reused = L.reused;
-    write_stdout(fmt_done_line(L.req.rid, multi, d));
+    emit_out(fmt_done_line(L.req.rid, multi, d));
+    iq.clear_cancel(L.req.rid);
+    if (L.seq)
+      gl_seq_destroy(L.seq);
+    lanes.erase(lanes.begin() + (ptrdiff_t)idx);
+  };
+
+  const auto fail_lane = [&](size_t idx, const std::string &msg) {
+    ActiveLane &L = *lanes[idx];
+    emit_out(fmt_err_line(L.req.rid, multi, msg));
     iq.clear_cancel(L.req.rid);
     if (L.seq)
       gl_seq_destroy(L.seq);
@@ -600,7 +683,7 @@ int run_serve(GlEngine *eng, const CliArgs &args)
     DoneStats d;
     d.prompt_tokens = (uint32_t)req.prompt.size();
     d.finish = "cancel";
-    write_stdout(fmt_done_line(req.rid, multi, d));
+    emit_out(fmt_done_line(req.rid, multi, d));
     iq.clear_cancel(req.rid);
   };
 
@@ -618,7 +701,7 @@ int run_serve(GlEngine *eng, const CliArgs &args)
     char note[96];
     std::snprintf(note, sizeof note, "NOTE kv-pool: %s rid=%lld (%u pages freed)\n",
                   L.prefilling ? "back in line" : "refused", (long long)L.req.rid, gl_seq_pages(L.seq));
-    write_stdout(note);
+    emit_out(note);
     if (L.prefilling)
     {
       if (pcache.enabled && !L.req.cold)
@@ -627,26 +710,27 @@ int run_serve(GlEngine *eng, const CliArgs &args)
     }
     else
     {
-      write_stdout(fmt_err_line(L.req.rid, multi, "KV cache pool full"));
+      emit_out(fmt_err_line(L.req.rid, multi, "KV cache pool full"));
       iq.clear_cancel(L.req.rid);
     }
     gl_seq_destroy(L.seq);
     lanes.erase(lanes.begin() + (ptrdiff_t)idx);
   };
 
-  auto emit_and_check = [&](ActiveLane &L, int32_t tok, bool &done_out, const char *&reason_out) {
+  /* committed_pos is the sequence KV position after committing this token's anchor/draft (before rollback). */
+  auto emit_and_check = [&](ActiveLane &L, int32_t tok, uint32_t committed_pos, bool &done_out, const char *&reason_out) {
     done_out = false;
     L.generated++;
     L.history.push_back(tok);
     L.mod.observe(tok);
-    write_stdout(fmt_tok_line(L.req.rid, multi, tok));
+    emit_out(fmt_tok_line(L.req.rid, multi, tok));
     if (is_stop_tok(tok, eos, L.req.stop_ids))
     {
       done_out = true;
       reason_out = "stop";
       return;
     }
-    if (L.generated >= L.req.max_new || (uint32_t)gl_seq_position(L.seq) + 1u >= eff_ctx)
+    if (L.generated >= L.req.max_new || committed_pos + 1u >= eff_ctx)
     {
       done_out = true;
       reason_out = "length";
@@ -655,22 +739,41 @@ int run_serve(GlEngine *eng, const CliArgs &args)
     L.pending_tok = tok;
   };
 
-  while (true)
+  while (stdout_ok)
   {
     std::deque<InCmd> cmds;
     bool stop = false;
+    bool wrap = false;
     size_t stop_gens = 0;
     {
       std::unique_lock<std::mutex> lk(iq.mu);
       if (lanes.empty() && waiting.empty())
       {
-        iq.cv.wait(lk, [&]() { return !iq.gens.empty() || iq.quit.load(); });
-        if (iq.gens.empty() && iq.quit.load())
-          break;
+        /* Prune any stale cancel_rids from already-finished/unknown requests once idle. */
+        if (iq.gens.empty())
+          iq.cancel_rids.clear();
+        iq.cv.wait(lk, [&]() { return !iq.gens.empty() || iq.quit.load() || iq.stop_all || iq.wrap_all; });
+      }
+      if (iq.quit.load())
+      {
+        while (!lanes.empty())
+          finish_lane(lanes.size() - 1, "cancel");
+        for (const Waiting &w : waiting)
+          cancel_waiting(w.req);
+        waiting.clear();
+        break;
       }
       cmds.swap(iq.gens);
       std::swap(stop, iq.stop_all);
+      std::swap(wrap, iq.wrap_all);
       std::swap(stop_gens, iq.stop_gens);
+    }
+
+    if (wrap)
+    {
+      for (auto &L : lanes)
+        if (L->mod.think.active && !L->mod.think_done && L->mod.in_think && L->mod.think.end_id >= 0)
+          L->mod.think.hard = L->mod.think_toks;
     }
 
     if (stop)
@@ -690,27 +793,42 @@ int run_serve(GlEngine *eng, const CliArgs &args)
       std::string perr;
       if (!parse_gen_line(cmd.raw, multi, req, perr))
       {
-        write_stdout(fmt_err_line(req.rid, multi, perr));
+        emit_out(fmt_err_line(req.rid, multi, perr));
         continue;
       }
       if (req.prompt.size() >= eff_ctx)
       {
-        write_stdout(fmt_err_line(req.rid, multi, "prompt length exceeds max_context"));
+        emit_out(fmt_err_line(req.rid, multi, "prompt length exceeds max_context"));
         continue;
       }
+      auto tok_ok = [&](int32_t t) { return t >= 0 && (uint32_t)t < st.vocab; };
       bool bad_tok = false;
       for (int32_t t : req.prompt)
-        if (t < 0 || (uint32_t)t >= st.vocab)
+        if (!tok_ok(t))
           bad_tok = true;
+      for (const auto &seq : req.starts)
+        for (int32_t t : seq)
+          if (!tok_ok(t))
+            bad_tok = true;
+      if (req.think.open_id >= 0 && !tok_ok(req.think.open_id))
+        bad_tok = true;
+      if (req.think.end_id >= 0 && !tok_ok(req.think.end_id))
+        bad_tok = true;
+      if (req.think.end_also >= 0 && !tok_ok(req.think.end_also))
+        bad_tok = true;
+      for (const auto &seq : req.think.after_seqs)
+        for (int32_t t : seq)
+          if (!tok_ok(t))
+            bad_tok = true;
       if (bad_tok)
       {
-        write_stdout(fmt_err_line(req.rid, multi, "prompt token id out of vocabulary"));
+        emit_out(fmt_err_line(req.rid, multi, "token id out of vocabulary"));
         continue;
       }
 
       if (!kv_prompt_fits_pool(kv_plan(), (uint32_t)req.prompt.size()))
       {
-        write_stdout(fmt_err_line(req.rid, multi, "prompt length exceeds the KV cache pool (--kv-tokens)"));
+        emit_out(fmt_err_line(req.rid, multi, "prompt length exceeds the KV cache pool (--kv-tokens)"));
         continue;
       }
       if (stop && c < stop_gens)
@@ -745,7 +863,8 @@ int run_serve(GlEngine *eng, const CliArgs &args)
       GlSeq *seq = gl_seq_create(eng, err);
       if (!seq)
       {
-        write_stdout(fmt_err_line(req.rid, multi, err[0] ? err : "failed to allocate sequence"));
+        emit_out(fmt_err_line(req.rid, multi, err[0] ? err : "failed to allocate sequence"));
+        iq.clear_cancel(req.rid);
         continue;
       }
 
@@ -852,21 +971,31 @@ int run_serve(GlEngine *eng, const CliArgs &args)
                                          pf_toks.data(), err);
       if (!step_ok && pf_items.size() > 1)
       {
-        /* Isolate a failing lane instead of dropping healthy siblings in the same prefill batch. */
-        pf_items.resize(1);
-        pf_seqs.resize(1);
-        pf_lens.resize(1);
-        err[0] = '\0';
-        step_ok = gl_engine_step_runs(eng, pf_seqs.data(), pf_lens.data(), 1u, pf_toks.data(), err);
+        /* Retry lane 0 solo in case the failure was pre-launch validation; if lane 0's sequence was already marked
+           broken by a post-launch GPU failure, every lane in the batch is broken and must be failed cleanly. */
+        const std::string batch_err = err[0] ? err : "prefill failed";
+        char rerr[GL_ERR_CAP] = "";
+        if (gl_engine_step_runs(eng, pf_seqs.data(), pf_lens.data(), 1u, pf_toks.data(), rerr))
+        {
+          pf_items.resize(1);
+          pf_seqs.resize(1);
+          pf_lens.resize(1);
+          step_ok = true;
+        }
+        else
+        {
+          std::vector<size_t> drop_idxs;
+          for (const auto &it : pf_items)
+            drop_idxs.push_back(it.lane_idx);
+          std::sort(drop_idxs.begin(), drop_idxs.end(), std::greater<size_t>());
+          for (size_t idx : drop_idxs)
+            fail_lane(idx, batch_err);
+          continue;
+        }
       }
       if (!step_ok)
       {
-        const size_t idx0 = pf_items[0].lane_idx;
-        write_stdout(fmt_err_line(lanes[idx0]->req.rid, multi, err[0] ? err : "prefill failed"));
-        iq.clear_cancel(lanes[idx0]->req.rid);
-        gl_seq_destroy(lanes[idx0]->seq);
-        lanes[idx0]->seq = nullptr;
-        lanes.erase(lanes.begin() + (ptrdiff_t)idx0);
+        fail_lane(pf_items[0].lane_idx, err[0] ? err : "prefill failed");
         continue;
       }
 
@@ -885,7 +1014,7 @@ int run_serve(GlEngine *eng, const CliArgs &args)
         const double pms = elapsed_ms(L.t_prompt_start, t_pf_done);
         const uint32_t fresh = L.prompt_done - L.reused;
         const double ptps = pms > 0.0 ? (1000.0 * (double)fresh / pms) : 0.0;
-        write_stdout(fmt_pp_line(L.req.rid, multi, L.prompt_done, total, pms, ptps, L.reused));
+        emit_out(fmt_pp_line(L.req.rid, multi, L.prompt_done, total, pms, ptps, L.reused));
         if (!it.is_last)
           continue;
 
@@ -983,7 +1112,7 @@ int run_serve(GlEngine *eng, const CliArgs &args)
           pcache.save(L.seq, L.req.prompt);
         bool done = false;
         const char *reason = "stop";
-        emit_and_check(L, pf_picked[b], done, reason);
+        emit_and_check(L, pf_picked[b], (uint32_t)gl_seq_position(L.seq), done, reason);
         if (done)
         {
           pf_retire.push_back({it.lane_idx, reason});
@@ -994,17 +1123,9 @@ int run_serve(GlEngine *eng, const CliArgs &args)
       {
         const size_t idx = pf_retire[r].first;
         if (pf_is_err[r])
-        {
-          write_stdout(fmt_err_line(lanes[idx]->req.rid, multi, pf_retire[r].second));
-          iq.clear_cancel(lanes[idx]->req.rid);
-          gl_seq_destroy(lanes[idx]->seq);
-          lanes[idx]->seq = nullptr;
-          lanes.erase(lanes.begin() + (ptrdiff_t)idx);
-        }
+          fail_lane(idx, pf_retire[r].second);
         else
-        {
           finish_lane(idx, pf_retire[r].second.c_str());
-        }
       }
       continue;
     }
@@ -1025,7 +1146,7 @@ int run_serve(GlEngine *eng, const CliArgs &args)
         ActiveLane &L = *lanes[i];
         const uint32_t rem_gen = L.req.max_new - L.generated;
         const uint32_t rem_ctx = eff_ctx - (uint32_t)gl_seq_position(L.seq) - 1u;
-        if (L.req.spec && !L.mod.needs_host() && gl_seq_draft_ready(L.seq) && rem_gen > 1u && rem_ctx > 1u)
+        if (L.req.spec && L.seeded && !L.mod.needs_host() && gl_seq_draft_ready(L.seq) && rem_gen > 1u && rem_ctx > 1u)
         {
           d_seqs.push_back(L.seq);
           d_anchors.push_back(L.pending_tok);
@@ -1057,7 +1178,7 @@ int run_serve(GlEngine *eng, const CliArgs &args)
         {
           if (n_dec <= 1u)
             dcum = 0.0f;
-          else if (n_dec <= 2u)
+          else if (st.discrete ? (n_dec <= 2u) : (n_dec <= 4u))
             dcum = 0.001f;
           else if (n_dec >= 9u)
             dcum = 0.15f;
@@ -1161,20 +1282,20 @@ int run_serve(GlEngine *eng, const CliArgs &args)
     if (!gl_engine_step_runs(eng, step_seqs.data(), step_lens.data(), n_dec, flat_toks.data(), err))
     {
       for (size_t i = n_dec; i-- > 0;)
-      {
-        write_stdout(fmt_err_line(lanes[i]->req.rid, multi, err[0] ? err : "decode step failed"));
-        iq.clear_cancel(lanes[i]->req.rid);
-        gl_seq_destroy(lanes[i]->seq);
-        lanes[i]->seq = nullptr;
-        lanes.erase(lanes.begin() + (ptrdiff_t)i);
-      }
+        fail_lane(i, err[0] ? err : "decode step failed");
       continue;
     }
 
     /* Verify / sample each lane and collect drafter seed ranges */
     std::vector<GlSeq *> seed_seqs;
     std::vector<int32_t> seed_from, seed_to;
-    std::vector<std::pair<size_t, const char *>> to_finish;
+    struct RetireItem
+    {
+      size_t idx;
+      bool is_err;
+      std::string msg;
+    };
+    std::vector<RetireItem> to_retire;
 
     /* Fast path: when every active lane is greedy GPU-only, one argmax + one sync covers all rows. */
     bool all_gpu_greedy = true;
@@ -1201,6 +1322,8 @@ int run_serve(GlEngine *eng, const CliArgs &args)
       const uint32_t row0 = step_off[i];
       const uint64_t pos_base = (uint64_t)L.history.size();
       int32_t picked[GL_MAX_BLOCK + 1u] = {};
+      uint32_t valid_rows = 1u + k;
+      std::string lane_err;
 
       if (all_gpu_greedy)
       {
@@ -1211,19 +1334,48 @@ int run_serve(GlEngine *eng, const CliArgs &args)
       {
         if (!gl_engine_logits(eng, row0, host_logits.data(), err))
         {
-          to_finish.push_back({i, "stop"});
+          to_retire.push_back({i, true, err[0] ? err : "logits read failed"});
           continue;
         }
         L.mod.next_constraints(allowed, banned);
         picked[0] = host_sample_logits(host_logits, L.req.samp, pos_base, L.history, L.req.logit_bias,
                                        allowed.empty() ? nullptr : &allowed, banned.empty() ? nullptr : &banned);
+        if (picked[0] < 0)
+        {
+          to_retire.push_back({i, true, "sampling failed (NaN or empty allowed set)"});
+          continue;
+        }
       }
       else
       {
         if (!gl_engine_sample_batch(eng, row0, 1u + k, &L.req.samp, pos_base, picked, err))
         {
-          to_finish.push_back({i, "stop"});
-          continue;
+          if (k == 0)
+          {
+            to_retire.push_back({i, true, err[0] ? err : "sampling failed"});
+            continue;
+          }
+          /* Row-by-row fallback so NaN in a rejected tail draft row never poisons a healthy lane (spec=1 == spec=0). */
+          const uint32_t dj = lane_to_didx[i];
+          valid_rows = 0u;
+          for (uint32_t m = 0; m <= k; m++)
+          {
+            char rerr[GL_ERR_CAP] = "";
+            if (!gl_engine_sample_batch(eng, row0 + m, 1u, &L.req.samp, pos_base + m, &picked[m], rerr) ||
+                picked[m] < 0)
+            {
+              lane_err = rerr[0] ? rerr : "sampling failed (NaN in logits)";
+              break;
+            }
+            valid_rows = m + 1u;
+            if (m < k && picked[m] != drafts[dj][m])
+              break;
+          }
+          if (valid_rows == 0u)
+          {
+            to_retire.push_back({i, true, lane_err.empty() ? "sampling failed" : lane_err});
+            continue;
+          }
         }
       }
 
@@ -1231,14 +1383,14 @@ int run_serve(GlEngine *eng, const CliArgs &args)
       {
         if (picked[0] < 0)
         {
-          to_finish.push_back({i, "stop"});
+          to_retire.push_back({i, true, "NaN in logits"});
           continue;
         }
         bool done = false;
         const char *reason = "stop";
-        emit_and_check(L, picked[0], done, reason);
+        emit_and_check(L, picked[0], (uint32_t)step_pos0[i] + 1u, done, reason);
         if (done)
-          to_finish.push_back({i, reason});
+          to_retire.push_back({i, false, reason});
         else if (allow_spec && L.req.spec && L.seeded)
         {
           seed_seqs.push_back(L.seq);
@@ -1252,31 +1404,46 @@ int run_serve(GlEngine *eng, const CliArgs &args)
         L.drafts_offered += k;
         uint32_t accepted = 0;
         bool done = false;
+        bool failed = false;
         const char *reason = "stop";
-        for (uint32_t m = 0; m <= k; m++)
+        for (uint32_t m = 0; m < valid_rows; m++)
         {
           const int32_t y = picked[m];
           if (y < 0)
           {
-            done = true;
-            reason = "stop";
-            break;
+            if (m == 0)
+            {
+              failed = true;
+              lane_err = "NaN in logits";
+            }
+            break; /* m >= 1: defer so valid prefix emits first and row m runs as row 0 next round (spec=1 == spec=0) */
           }
-          emit_and_check(L, y, done, reason);
+          emit_and_check(L, y, (uint32_t)step_pos0[i] + 1u + m, done, reason);
           if (done)
             break;
-          if (m < k && y == drafts[dj][m])
+          /* Break immediately if observe() entered host-constrained mode (think_hard / think_soft / think_after). */
+          if (L.mod.needs_host())
+            break;
+          if (m < k && m + 1u < valid_rows && y == drafts[dj][m])
             accepted++;
           else
             break;
         }
+        if (failed)
+        {
+          to_retire.push_back({i, true, lane_err});
+          continue;
+        }
         L.drafts_accepted += accepted;
         const uint32_t consumed = 1u + accepted; /* anchor + accepted drafts committed in KV */
         const uint32_t drop = (1u + k) - consumed;
-        if (drop > 0)
-          (void)gl_seq_rollback(L.seq, drop);
+        if (drop > 0 && !gl_seq_rollback(L.seq, drop))
+        {
+          to_retire.push_back({i, true, "KV rollback failed"});
+          continue;
+        }
         if (done)
-          to_finish.push_back({i, reason});
+          to_retire.push_back({i, false, reason});
         else if (allow_spec && L.req.spec && L.seeded)
         {
           seed_seqs.push_back(L.seq);
@@ -1293,10 +1460,15 @@ int run_serve(GlEngine *eng, const CliArgs &args)
                                      (uint32_t)seed_seqs.size(), serr);
     }
 
-    /* Finish completed lanes in reverse index order */
-    std::sort(to_finish.begin(), to_finish.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
-    for (const auto &tf : to_finish)
-      finish_lane(tf.first, tf.second);
+    /* Retire completed/failed lanes in reverse index order */
+    std::sort(to_retire.begin(), to_retire.end(), [](const auto &a, const auto &b) { return a.idx > b.idx; });
+    for (const auto &tr : to_retire)
+    {
+      if (tr.is_err)
+        fail_lane(tr.idx, tr.msg);
+      else
+        finish_lane(tr.idx, tr.msg.c_str());
+    }
   }
 
   for (size_t i = lanes.size(); i-- > 0;)
@@ -1310,25 +1482,36 @@ int run_bench(GlEngine *eng, const CliArgs &args)
 {
   GlEngineStats st = {};
   gl_engine_stats(eng, &st);
-  const uint32_t n_lanes = args.parallel ? args.parallel : 1u;
+  const uint32_t n_lanes = st.round_tokens ? std::min(args.parallel ? args.parallel : 1u, st.round_tokens)
+                                           : (args.parallel ? args.parallel : 1u);
   const uint32_t prompt_len = args.bench_prompt ? args.bench_prompt : 2048u;
   const uint32_t gen_len = args.bench_tokens ? args.bench_tokens : 128u;
-  const uint32_t chunk = args.prefill_chunk ? args.prefill_chunk : 2048u;
+  const uint32_t chunk = std::min(args.prefill_chunk ? args.prefill_chunk : 2048u, st.max_context);
 
+  const uint32_t voc = st.vocab ? st.vocab : 1u;
   std::vector<int32_t> prompt(prompt_len);
-  prompt[0] = st.bos_id >= 0 ? st.bos_id : 200000;
+  prompt[0] = (st.bos_id >= 0 && (uint32_t)st.bos_id < voc) ? st.bos_id : (int32_t)(200000u % voc);
   for (uint32_t i = 1; i < prompt_len; i++)
-    prompt[i] = (int32_t)(1000 + (i * 131u) % (st.vocab > 2000u ? 10000u : st.vocab));
+    prompt[i] = voc > 2000u ? (int32_t)(1000u + (i * 131u) % std::min<uint32_t>(10000u, voc - 1000u))
+                            : (int32_t)((i * 131u) % voc);
 
   char err[GL_ERR_CAP] = "";
   std::vector<GlSeq *> seqs(n_lanes, nullptr);
+  struct SeqCleanup
+  {
+    std::vector<GlSeq *> &v;
+    ~SeqCleanup()
+    {
+      for (GlSeq *s : v)
+        if (s)
+          gl_seq_destroy(s);
+    }
+  } seq_guard{seqs};
   for (uint32_t i = 0; i < n_lanes; i++)
   {
     if (!(seqs[i] = gl_seq_create(eng, err)))
     {
       std::fprintf(stderr, "bench: seq_create failed: %s\n", err);
-      for (uint32_t j = 0; j < i; j++)
-        gl_seq_destroy(seqs[j]);
       return 1;
     }
   }
@@ -1475,7 +1658,6 @@ int run_bench(GlEngine *eng, const CliArgs &args)
       {
         sseqs.push_back(aseqs[j]);
         sfrom.push_back(apos0[j]);
-        sfrom.back() = apos0[j];
         sto.push_back(apos0[j] + (int32_t)consumed);
       }
     }
@@ -1502,9 +1684,6 @@ int run_bench(GlEngine *eng, const CliArgs &args)
                 100.0 * (double)tot_acc / (double)tot_off,
                 (double)dec_toks / (double)(rounds * n_lanes));
   std::printf("  Hash[0]: %016llx\n", (unsigned long long)hashes[0]);
-
-  for (GlSeq *s : seqs)
-    gl_seq_destroy(s);
   return 0;
 }
 

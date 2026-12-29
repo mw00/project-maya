@@ -163,14 +163,30 @@ class GlimmerSetupUnitTests(unittest.TestCase):
             self.assertEqual(got, GLS.build_args(gguf, 32768, draft=draft, parallel=2) +
                              ["--reserve-gb", "2", "--int4", "--no-graphs", "--no-slots"])
 
-            # --draft-widths needs a drafter: the engine refuses to start on it alone
-            for drafting, keeps in (("dflash2", True), ("off", False)):
-                (root / "maya-glimmer.json").write_text(json.dumps({"args": ["--serve", "--draft-widths"]}), encoding="utf-8")
+            # --draft-widths needs W4A8 + an active drafter: drop it when drafting is off or --int4/--no-w4a8 is kept
+            for old_flags, drafting, keeps in (
+                (["--serve", "--draft-widths"], "dflash2", True),
+                (["--serve", "--draft-widths"], "off", False),
+                (["--serve", "--int4", "--draft-widths"], "dflash2", False),
+                (["--serve", "--no-w4a8", "--draft-widths"], "dflash2", False),
+            ):
+                (root / "maya-glimmer.json").write_text(json.dumps({"args": old_flags}), encoding="utf-8")
                 with mock.patch.object(maya, "ROOT", root), \
                      mock.patch.object(maya, "write_run_script", return_value=root / "run.sh"):
                     maya.write_config_glimmer(a, {"backend": "hip", "gpus": [{"index": 0}]}, {"lib_dirs": []}, gguf,
                                               draft, root, 32768, "q4", drafting, root, root, {})
-                self.assertEqual("--draft-widths" in maya.read_json(root / "maya-glimmer.json")["args"], keeps, drafting)
+                self.assertEqual("--draft-widths" in maya.read_json(root / "maya-glimmer.json")["args"],
+                                 keeps, (old_flags, drafting))
+
+    def test_choose_gpus_glimmer_picks_single_largest_gpu(self):
+        found = [
+            {"index": 0, "name": "RTX 4090", "arch": "89", "vram_gb": 24.0},
+            {"index": 1, "name": "RTX 5090", "arch": "120", "vram_gb": 32.0},
+        ]
+        a = argparse.Namespace(gpu=None, gpus=None, gpus_before=None, yes=True, check=False)
+        picked = maya.choose_gpus(a, found, min_cc=80, family="glimmer")
+        self.assertEqual(len(picked), 1)
+        self.assertEqual(picked[0]["index"], 1)
 
 
 if __name__ == "__main__":

@@ -1052,7 +1052,7 @@ GLIMMER_DIR = GLS.GLIMMER_DIR
 GLIMMER_CONTEXTS = GLS.GLIMMER_CONTEXTS
 GLIMMER_DEFAULT_CONTEXT = GLS.GLIMMER_DEFAULT_CONTEXT
 GLIMMER_KEPT_FLAGS = ("--reserve-gb", "--prefill-chunk", "--kv-tokens", "--kv-gb", "--eos", "--draft-max", "--draft-cum")
-GLIMMER_KEPT_SWITCHES = ("--int4", "--draft-widths", "--no-graphs", "--no-slots")   # (no value: keep_args is for pairs)
+GLIMMER_KEPT_SWITCHES = ("--int4", "--no-w4a8", "--draft-widths", "--no-graphs", "--no-slots")   # (no value: keep_args is for pairs)
 
 
 def nemochonk_normalize_kv(kv: str | None) -> str:
@@ -2844,6 +2844,13 @@ def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "", before=None) -
              f"it needs an NVIDIA GPU of compute capability {min_cc / 10:.1f} or newer (" +
              ("V100 and newer; Pascal - Tesla P40 / P100, GTX 10 - is experimental)" if min_cc < 80 else
               "RTX 30 / A100 and newer)"))
+    if family == "glimmer":
+        # Muse Glimmer 1.5 (maya-glimmer) runs on a single GPU (Ampere+ or AMD RDNA3/3.5).
+        big = sorted(usable, key=lambda g: (-round(g["vram_gb"]), g["index"]))
+        one = [byid[kept[0]]] if kept and len(kept) == 1 else big[:1]
+        if len(usable) > 1:
+            ok(f"GPU: {gpu_label(one[0])} - {GLIMMER_SHOWN} runs on one GPU (--gpu N picks another)")
+        return one
     if family == "ik2":
         # (Inkling-2-Mini: one GPU, or two on Linux - the larger first, it holds the dense weights and the cache; the
         #  second takes the experts the first does not hold.  Recommended: one where the largest holds every expert
@@ -3032,7 +3039,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
                             **({"ds4": True, "layout_eligible": gguf} if family == "deepseek" else {}))
     if a.backend == "metal":
         if family != "glm":
-            fail(f"Maya's setup runs GLM-5.3-Flash only on a Mac (not {ds4 and DS4 or mm3 and MM3 or hy4 and HY4 or family == 'qwen4moe' and QWEN4_SHOWN or family == 'nemochonk' and NEMOCHONK_SHOWN or QWEN_SHOWN})",
+            fail(f"Maya's setup runs GLM-5.3-Flash only on a Mac (not {ds4 and DS4 or mm3 and MM3 or hy4 and HY4 or family == 'qwen4moe' and QWEN4_SHOWN or family == 'nemochonk' and NEMOCHONK_SHOWN or family == 'glimmer' and GLIMMER_SHOWN or QWEN_SHOWN})",
                  (f"{MM3} has an experimental Metal engine (maya-metal-mm3) that you build and start by hand: "
                   "see docs/METAL.md; " if mm3 else "")
                  + "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
@@ -3123,7 +3130,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
     elif any(g.get("unified_memory") for g in chosen):
         say("  the GPU's memory is the system's RAM: the engine fills it with the most-used experts and leaves the "
             "rest to the RAM tier and the SSD, so the free RAM at the start is what the pool can take")
-    if vram < 23 and not ds4 and not mm3 and family not in ("qwen", "qwen4moe", "hy4", "ik2", "nemochonk"):
+    if vram < 23 and not ds4 and not mm3 and family not in ("qwen", "qwen4moe", "hy4", "ik2", "nemochonk", "glimmer"):
         # one small card: can any GLM-5.3-Flash quant start on it at all (glm_fit_verdict)?  Where none can, say so
         # here - the model's choice (step 2) then stops before any download
         try:
@@ -9329,8 +9336,8 @@ REPORT_LINES = re.compile(r"glm fast:|glm prefill: (?:CUDA|HIP)|glm split|glm st
                           r"^(?:prompt|decode): \d+ tokens in |^decode per token:|^decode (?:reads|left out)|^dspark|"
                           # maya-mm3's: where the model went (its --serve start) and each answer's prompt / decode speed
                           r"^maya-mm3:|^maya mm3 serve: (?:prompt|DSpark) |^maya-hy4:|^hy4 |^maya-ling:|^ling |"
-                          # maya-qwen4moe's and maya-nemochonk's: where the model went and each answer's prompt / decode speed
-                          r"^maya-qwen4moe:|^qwen4moe serve: |^maya-nemochonk:|^nemochonk serve: |"
+                          # maya-qwen4moe's, maya-nemochonk's and maya-glimmer's: where the model went and each answer's prompt / decode speed
+                          r"^maya-qwen4moe:|^qwen4moe serve: |^maya-nemochonk:|^nemochonk serve: |^maya-glimmer:|^glimmer serve: |"
                           # the Monitor's GPU readings: a reading that failed, a reader that stopped and why
                           r"^\[maya\] (?:a GPU reading failed|the GPU readings)",
                           re.I)
@@ -17155,8 +17162,11 @@ def write_config_glimmer(a, pc: dict, meta: dict | None, gguf: Path, draft: Path
     args = GLS.build_args(gguf, ctx, kv=kv, draft=draft, drafting=drafting, parallel=par)
     old_args = [str(x) for x in old.get("args") or []]
     kept = keep_args(old_args, args, GLIMMER_KEPT_FLAGS)
-    drafts = draft is not None and drafting != "off"  # (the engine does not start on --draft-widths without a drafter)
-    switches = [s for s in GLIMMER_KEPT_SWITCHES if s in old_args and s not in args and (drafts or s != "--draft-widths")]
+    kept_flags = [s for s in GLIMMER_KEPT_SWITCHES if s in old_args and s not in args]
+    w4a8_draft = (draft is not None and drafting != "off"
+                  and "--int4" not in kept_flags and "--int4" not in args
+                  and "--no-w4a8" not in kept_flags and "--no-w4a8" not in args)
+    switches = [s for s in kept_flags if w4a8_draft or s != "--draft-widths"]
     args += switches
     kept += switches
     if getattr(a, "parallel", None) is not None:
@@ -17234,7 +17244,9 @@ def set_up_glimmer(a, prev: dict) -> Path | None:
     except ValueError as exc:
         fail(f"Invalid {GLIMMER_SHOWN} cache: {exc}")
     draft_given = getattr(a, "drafting", None)
-    drafting = "off" if (draft is None or str(draft_given or "").lower() in ("off", "none")) else "dflash2"
+    prev_drafting = flag_value(prev_args, "--drafting") or inst.get("drafting")
+    draft_choice = draft_given if draft_given is not None else (prev_drafting if prev else None)
+    drafting = "off" if (draft is None or str(draft_choice or "").lower() in ("off", "none")) else "dflash2"
     slots = getattr(a, "parallel", None) or parallel_of(prev) or 1
     kv_gib = GLS.kv_bytes(ctx, kv, slots) / (1 << 30)
     ok(f"model: {gguf.name} ({context_label(ctx)}, {kv.upper()} cache ~{kv_gib:.2f} GiB, "

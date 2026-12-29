@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT */
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
+#endif
 #include <errno.h>
 #include <inttypes.h>
 #include <stdbool.h>
@@ -12,6 +14,15 @@
 #include "qtype.h"
 #include "gguf_read.h"
 #include "err.h"
+
+static char *dup_str(const char *s)
+{
+  const size_t n = strlen(s) + 1u;
+  char *p = malloc(n);
+  if (p)
+    memcpy(p, s, n);
+  return p;
+}
 
 #define GGUF_MAGIC 0x46554747u
 #define GGUF_VERSION 3
@@ -73,20 +84,31 @@ uint64_t gguf_bytes(uint32_t type, uint64_t values)
   return blocks * t->bytes;
 }
 
-static int cmp_offset(const void *a, const void *b, void *arg)
+#if defined(_WIN32)
+#define GL_CMP_SIG(name) static int name(void *arg, const void *a, const void *b)
+#define GL_QSORT_CTX(base, n, sz, cmp, ctx) qsort_s((base), (n), (sz), (cmp), (ctx))
+#elif defined(__APPLE__) || defined(__FreeBSD__)
+#define GL_CMP_SIG(name) static int name(void *arg, const void *a, const void *b)
+#define GL_QSORT_CTX(base, n, sz, cmp, ctx) qsort_r((base), (n), (sz), (ctx), (cmp))
+#else
+#define GL_CMP_SIG(name) static int name(const void *a, const void *b, void *arg)
+#define GL_QSORT_CTX(base, n, sz, cmp, ctx) qsort_r((base), (n), (sz), (cmp), (ctx))
+#endif
+
+GL_CMP_SIG(cmp_offset)
 {
   const GgufTensor *t = arg;
   const uint64_t oa = t[*(const size_t *)a].offset, ob = t[*(const size_t *)b].offset;
   return (oa > ob) - (oa < ob);
 }
 
-static int cmp_name(const void *a, const void *b, void *arg)
+GL_CMP_SIG(cmp_name)
 {
   const GgufTensor *t = arg;
   return strcmp(t[*(const size_t *)a].name, t[*(const size_t *)b].name);
 }
 
-static int cmp_kv_key(const void *a, const void *b, void *arg)
+GL_CMP_SIG(cmp_kv_key)
 {
   const GgufKv *kv = arg;
   return strcmp(kv[*(const size_t *)a].key, kv[*(const size_t *)b].key);
@@ -144,7 +166,7 @@ static bool read_file(Gguf *g, int file, Reader *r, uint64_t *split_count, uint6
     {
       for (size_t i = 0; i < got; i++)
         kord[i] = i;
-      qsort_r(kord, got, sizeof *kord, cmp_kv_key, kv);
+      GL_QSORT_CTX(kord, got, sizeof *kord, cmp_kv_key, kv);
       for (size_t k = 1; k < got; k++)
         if (strcmp(kv[kord[k - 1]].key, kv[kord[k]].key) == 0)
         {
@@ -214,7 +236,7 @@ static bool read_file(Gguf *g, int file, Reader *r, uint64_t *split_count, uint6
   for (size_t i = 0; i < count_f; i++)
     ord[i] = first + i;
   if (count_f > 1)
-    qsort_r(ord, count_f, sizeof *ord, cmp_offset, g->tensors);
+    GL_QSORT_CTX(ord, count_f, sizeof *ord, cmp_offset, g->tensors);
   /* a 43 (MXFP8) whose bytes run past its room - the next tensor's offset, else the file's end - and whose values fit
      it a byte each is upstream's F8_E4M3 (qtype.h; MXFP8's 33 bytes a 32 values are always more) */
   for (size_t k = 0; k < count_f && data <= r->size; k++)
@@ -269,11 +291,14 @@ static char *shard_path(const char *first, int no, int count)
   snprintf(want, sizeof want, "-00001-of-%05d", count);
   snprintf(num, sizeof num, "-%05d-of-%05d", no, count);
   const char *slash = strrchr(first, '/');
+  const char *bslash = strrchr(first, '\\');
+  if (bslash && (!slash || bslash > slash))
+    slash = bslash;
   const char *base = slash ? slash + 1 : first;
   const char *at = strstr(base, want);
   if (!at || strlen(num) != strlen(want))
     return NULL;
-  char *p = strdup(first);
+  char *p = dup_str(first);
   if (p)
     memcpy(p + (at - first), num, strlen(num));
   return p;
@@ -284,11 +309,18 @@ static bool open_file(Gguf *g, int file, const char *path, char *err, uint64_t *
   Reader r = {0};
   r.path = path;
   r.err = err;
+  r.f = fopen(path, "rb");
+  if (!r.f)
+    return gguf_fail(&r, "cannot open");
+#if defined(_WIN32)
+  struct __stat64 st;
+  if (_fstat64(_fileno(r.f), &st) != 0 || (st.st_mode & _S_IFMT) != _S_IFREG || st.st_size < 0)
+#else
   struct stat st;
-  if (!(r.f = fopen(path, "rb")) || fstat(fileno(r.f), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0)
+  if (fstat(fileno(r.f), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0)
+#endif
   {
-    if (r.f)
-      fclose(r.f);
+    fclose(r.f);
     return gguf_fail(&r, "cannot open");
   }
   r.size = (uint64_t)st.st_size;
@@ -309,7 +341,7 @@ static Gguf *create(const char *path, bool siblings, bool skip_missing_last, cha
   uint64_t count = 0, no = 0;
   g->paths = calloc(1, sizeof *g->paths);
   g->sizes = calloc(1, sizeof *g->sizes);
-  if (!g->paths || !g->sizes || !(g->paths[0] = strdup(path)))
+  if (!g->paths || !g->sizes || !(g->paths[0] = dup_str(path)))
   {
     gl_fail(err, "out of memory");
     gguf_destroy(g);
@@ -362,8 +394,13 @@ static Gguf *create(const char *path, bool siblings, bool skip_missing_last, cha
       }
       if (skip_missing_last && i == (int)count - 1)
       {
+#if defined(_WIN32)
+        struct __stat64 st;
+        if (_stat64(sp, &st) != 0 && errno == ENOENT)
+#else
         struct stat st;
         if (stat(sp, &st) != 0 && errno == ENOENT)
+#endif
         {
           free(sp);
           break;
@@ -395,7 +432,7 @@ static Gguf *create(const char *path, bool siblings, bool skip_missing_last, cha
     }
     for (size_t i = 0; i < g->n_tensors; i++)
       ord[i] = i;
-    qsort_r(ord, g->n_tensors, sizeof *ord, cmp_name, g->tensors);
+    GL_QSORT_CTX(ord, g->n_tensors, sizeof *ord, cmp_name, g->tensors);
     for (size_t k = 1; k < g->n_tensors; k++)
       if (strcmp(g->tensors[ord[k - 1]].name, g->tensors[ord[k]].name) == 0)
       {

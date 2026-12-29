@@ -5,7 +5,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <time.h>
+#endif
 
 #define LEDGER_NAP_MS 10
 #define LEDGER_STILL (64ull << 20)
@@ -22,6 +27,7 @@ struct GlLedger
 {
   uint64_t room, taken, kept;
   uint64_t ram_room, ram_taken;
+  uint64_t budget_cap;
   bool read;
   bool discrete;
   uint32_t n, cap;
@@ -38,7 +44,11 @@ static uint64_t vram_now(void)
 static uint64_t ram_now(uint64_t kept)
 {
   const uint64_t a = fit_ram_available();
-  return a > kept ? a - kept : 0;
+  if (!a)
+    return 0;
+  /* Match fit_room(): add FIT_HEADROOM so pool_left() leaves exactly ram_available - kept (no double headroom). */
+  const uint64_t ap = a > UINT64_MAX - FIT_HEADROOM ? UINT64_MAX : a + FIT_HEADROOM;
+  return ap > kept ? ap - kept : 0;
 }
 
 static uint64_t room_now(uint64_t kept)
@@ -51,8 +61,12 @@ static uint64_t room_now(uint64_t kept)
 
 static void nap(long ms)
 {
+#if defined(_WIN32)
+  Sleep((DWORD)ms);
+#else
   struct timespec ts = {0, ms * 1000000L};
   nanosleep(&ts, NULL);
+#endif
 }
 
 static uint64_t room_settled(uint64_t kept)
@@ -108,6 +122,12 @@ GlLedger *ledger_create(uint64_t ram_kept, char err[GL_ERR_CAP])
   return l;
 }
 
+void ledger_cap(GlLedger *l, uint64_t budget_bytes)
+{
+  if (l)
+    l->budget_cap = budget_bytes;
+}
+
 void ledger_destroy(GlLedger *l)
 {
   if (!l)
@@ -157,7 +177,19 @@ static uint64_t pool_left(uint64_t room, uint64_t taken)
   return room > used ? room - used : 0;
 }
 
-uint64_t ledger_vram_left(const GlLedger *l) { return !l ? UINT64_MAX : pool_left(l->room, l->taken); }
+uint64_t ledger_vram_left(const GlLedger *l)
+{
+  if (!l)
+    return UINT64_MAX;
+  uint64_t left = pool_left(l->room, l->taken);
+  if (l->budget_cap)
+  {
+    const uint64_t bud = l->budget_cap > l->taken ? l->budget_cap - l->taken : 0;
+    if (bud < left)
+      left = bud;
+  }
+  return left;
+}
 uint64_t ledger_ram_left(const GlLedger *l)
 {
   return !l ? UINT64_MAX : (l->discrete ? pool_left(l->ram_room, l->ram_taken) : pool_left(l->room, l->taken));

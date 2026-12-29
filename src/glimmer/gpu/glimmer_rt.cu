@@ -288,9 +288,18 @@ bool gl_rt_graphs_supported(void)
 #endif
 }
 
+static bool rt_check_soft(cudaError_t rc)
+{
+  if (rc == cudaSuccess)
+    return true;
+  const char *msg = cudaGetErrorString(rc);
+  std::snprintf(g_last_err, sizeof g_last_err, "%s (%d)", msg ? msg : "gpu error", (int)rc);
+  return false;
+}
+
 bool gl_rt_graph_begin(GlStream st)
 {
-  return rt_check(cudaStreamBeginCapture((cudaStream_t)st, cudaStreamCaptureModeThreadLocal));
+  return rt_check_soft(cudaStreamBeginCapture((cudaStream_t)st, cudaStreamCaptureModeThreadLocal));
 }
 
 bool gl_rt_graph_end(GlStream st, GlGraph *g)
@@ -298,7 +307,7 @@ bool gl_rt_graph_end(GlStream st, GlGraph *g)
   if (!g)
     return false;
   cudaGraph_t gr = nullptr;
-  if (!rt_check(cudaStreamEndCapture((cudaStream_t)st, &gr)))
+  if (!rt_check_soft(cudaStreamEndCapture((cudaStream_t)st, &gr)))
     return false;
   *g = (GlGraph)gr;
   return true;
@@ -310,10 +319,10 @@ bool gl_rt_graph_instantiate(GlGraph g, GlGraphExec *exec)
     return false;
   cudaGraphExec_t ge = nullptr;
 #if !defined(MAYA_USE_HIP) && defined(CUDART_VERSION) && CUDART_VERSION >= 12000
-  if (!rt_check(cudaGraphInstantiate(&ge, (cudaGraph_t)g, 0)))
+  if (!rt_check_soft(cudaGraphInstantiate(&ge, (cudaGraph_t)g, 0)))
     return false;
 #else
-  if (!rt_check(cudaGraphInstantiate(&ge, (cudaGraph_t)g, nullptr, nullptr, 0)))
+  if (!rt_check_soft(cudaGraphInstantiate(&ge, (cudaGraph_t)g, nullptr, nullptr, 0)))
     return false;
 #endif
   *exec = (GlGraphExec)ge;

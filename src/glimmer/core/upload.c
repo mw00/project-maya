@@ -5,12 +5,55 @@
 #include "gpu_util.h"
 
 #include <errno.h>
-#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
-static bool pread_all(int fd, void *buf, uint64_t n, uint64_t off)
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+typedef HANDLE GlFile;
+#define GL_FILE_INVALID INVALID_HANDLE_VALUE
+static GlFile gl_file_open_ro(const char *path)
+{
+  return CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+}
+static void gl_file_close(GlFile f)
+{
+  if (f != GL_FILE_INVALID)
+    CloseHandle(f);
+}
+static bool pread_all(GlFile fd, void *buf, uint64_t n, uint64_t off)
+{
+  uint8_t *p = (uint8_t *)buf;
+  uint64_t done = 0;
+  while (done < n)
+  {
+    const uint64_t rem = n - done;
+    const DWORD want = rem > 0x40000000ull ? 0x40000000u : (DWORD)rem;
+    const uint64_t pos = off + done;
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof ov);
+    ov.Offset = (DWORD)(pos & 0xFFFFFFFFull);
+    ov.OffsetHigh = (DWORD)(pos >> 32);
+    DWORD got = 0;
+    if (!ReadFile(fd, p + done, want, &got, &ov) || got == 0)
+      return false;
+    done += (uint64_t)got;
+  }
+  return true;
+}
+#else
+#include <fcntl.h>
+#include <unistd.h>
+typedef int GlFile;
+#define GL_FILE_INVALID (-1)
+static GlFile gl_file_open_ro(const char *path) { return open(path, O_RDONLY); }
+static void gl_file_close(GlFile f)
+{
+  if (f >= 0)
+    close(f);
+}
+static bool pread_all(GlFile fd, void *buf, uint64_t n, uint64_t off)
 {
   uint8_t *p = (uint8_t *)buf;
   uint64_t done = 0;
@@ -29,8 +72,9 @@ static bool pread_all(int fd, void *buf, uint64_t n, uint64_t off)
   }
   return true;
 }
+#endif
 
-static const char *upload_one(GlLedger *l, int fd, const GgufTensor *t, void *pin, uint64_t piece, void **dev)
+static const char *upload_one(GlLedger *l, GlFile fd, const GgufTensor *t, void *pin, uint64_t piece, void **dev)
 {
   *dev = NULL;
   const uint64_t sz = t->bytes ? t->bytes : 1u;
@@ -66,7 +110,7 @@ bool gpu_upload_table(GlLedger *l, const Gguf *g, uint64_t piece, gpu_upload_ski
     return gl_fail(err, "out of memory (upload staging buffer)");
 
   int cur_file = -1;
-  int fd = -1;
+  GlFile fd = GL_FILE_INVALID;
   bool ok = true;
   for (size_t i = 0; ok && i < g->n_tensors; i++)
   {
@@ -75,11 +119,10 @@ bool gpu_upload_table(GlLedger *l, const Gguf *g, uint64_t piece, gpu_upload_ski
       continue;
     if (t->file != cur_file)
     {
-      if (fd >= 0)
-        close(fd);
+      gl_file_close(fd);
       cur_file = t->file;
-      fd = open(g->paths[cur_file], O_RDONLY);
-      if (fd < 0)
+      fd = gl_file_open_ro(g->paths[cur_file]);
+      if (fd == GL_FILE_INVALID)
       {
         ok = gl_fail(err, "%s: could not open (%s)", g->paths[cur_file], strerror(errno));
         break;
@@ -89,8 +132,7 @@ bool gpu_upload_table(GlLedger *l, const Gguf *g, uint64_t piece, gpu_upload_ski
     if (why)
       ok = gl_fail(err, "%s: not read into GPU memory (%s)", t->name, why);
   }
-  if (fd >= 0)
-    close(fd);
+  gl_file_close(fd);
   if (pin_gpu)
     ledger_host_free(l, pin);
   else
