@@ -4563,27 +4563,41 @@ static int glm_pack_generate(const Options& o) {
                     continue;
                 }
                 const std::string k = tok2.substr(0, eq), v = tok2.substr(eq + 1);
-                if (k == "temperature") {   // temperature=0 (or below): greedy, whatever else the line says
-                    rq.temperature = (float) std::atof(v.c_str());
+                // (a value that is not a number is not its 0: a bad temperature=abc would turn the
+                // request greedy and a bad top_p=abc would empty the nucleus - skip it, keep the default)
+                char* end3 = nullptr;
+                const double dv = std::strtod(v.c_str(), &end3);   // (independent checks: a whole number
+                const bool okf = end3 != v.c_str() && *end3 == '\0' && std::isfinite(dv);   // is a valid
+                char* end4 = nullptr;   // float too - temperature=0 must stay greedy)
+                errno = 0;
+                const long long iv = std::strtoll(v.c_str(), &end4, 10);
+                const bool oki = end4 != v.c_str() && *end4 == '\0' && errno != ERANGE;
+                const bool oki32 = oki && iv >= INT_MIN && iv <= INT_MAX;   // int keys: no wrap-around
+                errno = 0;
+                char* end5 = nullptr;
+                const unsigned long long uv = std::strtoull(v.c_str(), &end5, 10);
+                const bool oku = end5 != v.c_str() && *end5 == '\0' && errno != ERANGE;
+                if (k == "temperature" && okf) {   // temperature=0 (or below): greedy, whatever else the line says
+                    rq.temperature = (float) dv;
                     if (rq.temperature <= 0.0f) greedy_req = true;
                     else any_key = true;
                 }
-                else if (k == "top_p") { rq.top_p = (float) std::atof(v.c_str()); any_key = true; }
-                else if (k == "top_k") { rq.top_k = std::atoi(v.c_str()); any_key = true; }
-                else if (k == "min_p") { rq.min_p = (float) std::atof(v.c_str()); any_key = true; }
-                else if (k == "seed") { rq.seed = (uint64_t) std::atoll(v.c_str()); seed_req = rq.seed != 0; }
-                else if (k == "think_budget") { req_think_budget = std::atoll(v.c_str()); }
-                else if (k == "think_end") { req_think_end = std::atoi(v.c_str()); }
-                else if (k == "pcie_frac") { req_pcie = std::atof(v.c_str()); }
-                else if (k == "cpu_threads") { req_threads = std::atoi(v.c_str()); }
-                else if (k == "read_chunks") { req_chunks = std::atoi(v.c_str()); }
-                else if (k == "miss_skip_w") { req_msw = std::atof(v.c_str()); }
-                else if (k == "miss_skip_from") { req_msf = std::atoi(v.c_str()); }
-                else if (k == "rid") { req_rid = std::atoi(v.c_str()); }
-                else if (k == "spec") { req_spec = std::atoi(v.c_str()); }
-                else if (k == "spec_min_p") { req_spec_min_p = std::atof(v.c_str()); }
-                else if (k == "spec_n_min") { req_spec_n_min = std::atoi(v.c_str()); }
-                else if (k == "spec_cum") { req_spec_cum = std::atof(v.c_str()); }
+                else if (k == "top_p" && okf) { rq.top_p = (float) dv; any_key = true; }
+                else if (k == "top_k" && oki32) { rq.top_k = (int) iv; any_key = true; }
+                else if (k == "min_p" && okf) { rq.min_p = (float) dv; any_key = true; }
+                else if (k == "seed" && oku) { rq.seed = (uint64_t) uv; seed_req = rq.seed != 0; }
+                else if (k == "think_budget" && oki) { req_think_budget = iv; }
+                else if (k == "think_end" && oki32) { req_think_end = (int) iv; }
+                else if (k == "pcie_frac" && okf) { req_pcie = dv; }
+                else if (k == "cpu_threads" && oki32) { req_threads = (int) iv; }
+                else if (k == "read_chunks" && oki32) { req_chunks = (int) iv; }
+                else if (k == "miss_skip_w" && okf) { req_msw = dv; }
+                else if (k == "miss_skip_from" && oki32) { req_msf = (int) iv; }
+                else if (k == "rid" && oki32) { req_rid = (int) iv; }
+                else if (k == "spec" && oki32) { req_spec = (int) iv; }
+                else if (k == "spec_min_p" && okf) { req_spec_min_p = dv; }
+                else if (k == "spec_n_min" && oki32) { req_spec_n_min = (int) iv; }
+                else if (k == "spec_cum" && okf) { req_spec_cum = dv; }
                 else if (req_knobs.take(k, v)) {}   // glm-dsa request knobs: promote_min= .. pcie_frac_head= (glm_req_knobs.hpp)
                 else if (k == "ablate") { req_abl = std::atoi(v.c_str()) != 0 ? 1 : 0; }   // (--ablate: this request's)
                 else if (k == "logit_bias") {   // <id>:<bias>,... - -100 or below bans the token
@@ -7950,22 +7964,35 @@ int main(int argc, char** argv) {
                     const std::string tok(start, (size_t) (endp - start));
                     const size_t eq = tok.find('=');
                     if (eq == std::string::npos) { endp = const_cast<char*>(start); break; }
-                    const std::string key = tok.substr(0, eq);
-                    const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
-                    if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
-                    else if (key == "temperature") req_temperature = fv;
-                    else if (key == "top_p") req_top_p = fv;
-                    else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
-                    else if (key == "min_p") req_min_p = fv;
-                    else if (key == "penalty_last_n") req_penalty_last_n = std::atoi(tok.c_str() + eq + 1);
-                    else if (key == "penalty_repeat") req_penalty_repeat = fv;
-                    else if (key == "penalty_freq") req_penalty_freq = fv;
-                    else if (key == "penalty_present") req_penalty_present = fv;
-                    else if (key == "seed") req_seed = std::strtoull(tok.c_str() + eq + 1, nullptr, 10);
-                    else if (key == "pcie_frac") req_pcie_frac = std::clamp((double) fv, 0.0, 1.0);
-                    else if (key == "spec_min_p") req_spec_min_p = std::clamp((double) fv, 0.0, 1.0);
-                    else if (key == "think_budget") req_think_budget = std::max(0LL, std::atoll(tok.c_str() + eq + 1));
-                    else if (key == "think_end") req_think_end = std::atoll(tok.c_str() + eq + 1);
+                    const std::string key = tok.substr(0, eq), val = tok.substr(eq + 1);
+                    // (a value that is not a number is not its 0: a bad temperature=abc would turn the
+                    // request greedy and a bad top_p=abc would empty the nucleus - skip it, keep the default)
+                    char* end2 = nullptr;
+                    const float fv = std::strtof(val.c_str(), &end2);   // (independent checks: a whole
+                    const bool okf = end2 != val.c_str() && *end2 == '\0' && std::isfinite(fv);   // number is a
+                    char* end4 = nullptr;   // valid float too - temperature=0 must stay greedy)
+                    errno = 0;
+                    const long long iv = std::strtoll(val.c_str(), &end4, 10);
+                    const bool oki = end4 != val.c_str() && *end4 == '\0' && errno != ERANGE;
+                    const bool oki32 = oki && iv >= INT_MIN && iv <= INT_MAX;   // int keys: no wrap-around
+                    errno = 0;
+                    char* end5 = nullptr;
+                    const unsigned long long uv = std::strtoull(val.c_str(), &end5, 10);
+                    const bool oku = end5 != val.c_str() && *end5 == '\0' && errno != ERANGE;
+                    if (key == "cvec") { if (oki32) req_cvec = (int) iv; }
+                    else if (key == "temperature") { if (okf) req_temperature = fv; }
+                    else if (key == "top_p") { if (okf) req_top_p = fv; }
+                    else if (key == "top_k") { if (oki32) req_top_k = (int) iv; }
+                    else if (key == "min_p") { if (okf) req_min_p = fv; }
+                    else if (key == "penalty_last_n") { if (oki32) req_penalty_last_n = (int) iv; }
+                    else if (key == "penalty_repeat") { if (okf) req_penalty_repeat = fv; }
+                    else if (key == "penalty_freq") { if (okf) req_penalty_freq = fv; }
+                    else if (key == "penalty_present") { if (okf) req_penalty_present = fv; }
+                    else if (key == "seed") { if (oku) req_seed = (unsigned long long) uv; }
+                    else if (key == "pcie_frac") { if (okf) req_pcie_frac = std::clamp((double) fv, 0.0, 1.0); }
+                    else if (key == "spec_min_p") { if (okf) req_spec_min_p = std::clamp((double) fv, 0.0, 1.0); }
+                    else if (key == "think_budget") { if (oki) req_think_budget = std::max(0LL, iv); }
+                    else if (key == "think_end") { if (oki) req_think_end = iv; }
                     // unknown keys are skipped: the ids start at the first token without '='
                 }
             }

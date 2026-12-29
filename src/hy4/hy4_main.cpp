@@ -89,6 +89,8 @@
 // KL divergence (reference || this), how often the two pick the same top token, and both perplexities.  --kld-save
 // OUT: this run's own log-probabilities in the same format, a base for another setting's --kld.
 #include <algorithm>
+#include <cerrno>
+#include <climits>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -519,21 +521,35 @@ bool parse_gen(const std::string& line, Req& r) {
             break;
         }
         const std::string k = tok.substr(0, eq), v = tok.substr(eq + 1);
-        if (k == "temperature") r.temperature = std::strtof(v.c_str(), nullptr);
-        else if (k == "top_p") r.top_p = std::strtof(v.c_str(), nullptr);
-        else if (k == "top_k") r.top_k = std::atoi(v.c_str());
-        else if (k == "min_p") r.min_p = std::strtof(v.c_str(), nullptr);
-        else if (k == "seed") r.seed = std::strtoull(v.c_str(), nullptr, 10);
-        else if (k == "penalty_last_n") r.pen_n = std::atoi(v.c_str());
-        else if (k == "penalty_repeat") r.pen_repeat = std::strtof(v.c_str(), nullptr);
-        else if (k == "penalty_freq") r.pen_freq = std::strtof(v.c_str(), nullptr);
-        else if (k == "penalty_present") r.pen_present = std::strtof(v.c_str(), nullptr);
-        else if (k == "think_budget") r.think_budget = std::atoll(v.c_str());
-        else if (k == "think_end") r.think_end = std::atoi(v.c_str());
-        else if (k == "spec") r.spec = std::atoi(v.c_str()) != 0;
-        else if (k == "ablate") r.ablate = std::atoi(v.c_str()) != 0;
-        else if (k == "rid") r.rid = std::atoi(v.c_str());   // (PR2) --parallel: every request's line carries its id
-        else if (k == "dspark_conf" || k == "spec_min_p") r.conf = std::strtof(v.c_str(), nullptr);
+        // (a value that is not a number is not its 0: a bad temperature=abc would turn the request
+        // greedy and a bad top_p=abc would empty the nucleus - skip it, keep the default)
+        char* endp = nullptr;
+        const double dv = std::strtod(v.c_str(), &endp);   // (independent checks: a whole number is a
+        const bool okf = endp != v.c_str() && *endp == '\0' && std::isfinite(dv);   // valid float too)
+        errno = 0;
+        char* endq = nullptr;
+        const long long iv = std::strtoll(v.c_str(), &endq, 10);
+        const bool oki = endq != v.c_str() && *endq == '\0' && errno != ERANGE;
+        const bool oki32 = oki && iv >= INT_MIN && iv <= INT_MAX;   // int keys: no wrap-around
+        errno = 0;
+        char* endu = nullptr;
+        const unsigned long long uv = std::strtoull(v.c_str(), &endu, 10);
+        const bool oku = endu != v.c_str() && *endu == '\0' && errno != ERANGE;
+        if (k == "temperature" && okf) r.temperature = (float) dv;
+        else if (k == "top_p" && okf) r.top_p = (float) dv;
+        else if (k == "top_k" && oki32) r.top_k = (int) iv;
+        else if (k == "min_p" && okf) r.min_p = (float) dv;
+        else if (k == "seed" && oku) r.seed = (uint64_t) uv;
+        else if (k == "penalty_last_n" && oki32) r.pen_n = (int) iv;
+        else if (k == "penalty_repeat" && okf) r.pen_repeat = (float) dv;
+        else if (k == "penalty_freq" && okf) r.pen_freq = (float) dv;
+        else if (k == "penalty_present" && okf) r.pen_present = (float) dv;
+        else if (k == "think_budget" && oki) r.think_budget = (int64_t) iv;
+        else if (k == "think_end" && oki32) r.think_end = (int) iv;
+        else if (k == "spec" && oki32) r.spec = iv != 0;
+        else if (k == "ablate" && oki32) r.ablate = iv != 0;
+        else if (k == "rid" && oki32) r.rid = (int) iv;   // (PR2) --parallel: every request's line carries its id
+        else if ((k == "dspark_conf" || k == "spec_min_p") && okf) r.conf = (float) dv;
         // (keys this engine does not use are taken and ignored)
     }
     return !r.ids.empty();
