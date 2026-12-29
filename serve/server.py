@@ -6718,6 +6718,7 @@ class Service:
                 said_note = False                       # (a stop that already explains itself: the loop guard's)
                 for ev in pre_events:                   # a required call's opening (prepare put it in the prompt)
                     yield "event", ev
+                pend_quote = None                       # (a token-only GLM think-end after an opening quote: see below)
                 try:
                     for t in gen:
                         if t is None:                   # heartbeat while the engine is quiet
@@ -6736,6 +6737,44 @@ class Service:
                             yield "ping", ({"total": pr[1], "cache": pr[2], "processed": pr[0],
                                             "time_ms": round(pr[3])} if pr and len(pr) >= 4 else None)
                             continue
+                        text_override = None
+                        if pend_quote is not None:
+                            pq = pend_quote
+                            if t is LOOP_STOP or t is SEGMENT:
+                                quoted = False
+                            else:
+                                text_override = detok.push(t)
+                                quoted = text_override.startswith(pq["quote"])
+                            if quoted:
+                                evs = with_lp(pq["evs"], pq["was"])
+                            else:
+                                in_think = False
+                                if not nc_think and think_budget > 0 and pq["n"] == think_budget + 1:
+                                    print(f"[maya] thinking reached its budget ({think_budget} tokens"
+                                          f"{f', {soft} + {think_budget - soft} without a sentence end' if soft else ''})"
+                                          ": closed, answering", flush=True)
+                                elif soft and soft < pq["n"] <= think_budget and \
+                                        qwen4moe_chat.engine_closes_thinking(self.template, sampling,
+                                                                             getattr(self.engine, "info", None)):
+                                    print(f"[maya] thinking reached its budget ({soft} tokens): closed at the end of a "
+                                          f"sentence or line, {pq['n'] - 1 - soft} tokens later; answering", flush=True)
+                                yield THINK_CLOSED, pq["n"]
+                                was = parser.state
+                                evs = with_lp(parser.close_reasoning(), was)
+                            self._say_malformed(parser)
+                            self._note(pq["n"], evs, stat)
+                            last_print = self._progress(last_print, stat=stat)
+                            for ev in evs:
+                                if ev.kind == "content":
+                                    said.append(ev.text)
+                                elif ev.kind == "reasoning":
+                                    reason_said.append(ev.text)
+                                if blocked and (pending or ev.kind.startswith("tool")):
+                                    pending.append(ev)
+                                else:
+                                    answered = answered or ev.kind != "reasoning"
+                                    yield "event", ev
+                            pend_quote = None
                         if t is LOOP_STOP:              # the loop guard ended the answer (a loop that persisted)
                             finish = "stop"
                             if held:
@@ -6756,7 +6795,25 @@ class Service:
                         if my_first is None:
                             my_first = time.time()
                         raw_ids.append(t)
+                        text, stopped = (text_override if text_override is not None else detok.push(t)), False
                         end_think = bool(in_think and t == self.think_end_id)
+                        if end_think and parser.token_only_end and parser.quoted_think_end \
+                                and parser.state == "reasoning":
+                            _bt, _q = parser._think_tail[-2:-1], parser._think_tail[-1:]
+                            if _q in ("`", '"', "'") and (not _bt or _bt.isspace() or _bt in "([{<=:,;"):
+                                # GLM's think-end token can be a quoted literal in the reasoning (see OutputParser's
+                                # quoted_think_end): hold its reasoning event until the next token shows whether the
+                                # matching quote follows.  If it does not, the token was the real boundary and the
+                                # held event is dropped.
+                                pend_quote = {"quote": _q, "n": n, "was": parser.state,
+                                              "evs": parser.feed(text)}
+                                if n_top is not None:
+                                    _e = logprob_entry(self.tok, t, n_top)
+                                    if _e is not None:
+                                        lp_wait.append(_e)
+                                seg["ids"].append(t)
+                                reasoning_tokens += 1
+                                continue
                         if end_think:
                             in_think = False
                             if not nc_think and think_budget > 0 and n == think_budget + 1:
@@ -6775,7 +6832,6 @@ class Service:
                             if think_budget > 0 and n > (soft if soft else think_budget) and parser.quoted_think_end \
                                     and not parser.token_only_end and LATE_CLOSE:
                                 parser.late_close = True
-                        text, stopped = detok.push(t), False
                         if is_nc and t == self.think_open_id:
                             # NemoChonk emits [THINK]...[/THINK] even at reasoning_effort="low" (when a client asked
                             # enable_thinking=false / reasoning_effort="none"): once THINK_AGAIN puts the parser into
@@ -6979,6 +7035,35 @@ class Service:
                         if stopped:
                             finish = "stop"
                             break
+                    if pend_quote is not None:      # (the stream ended on a held token-only GLM think-end)
+                        pq = pend_quote
+                        in_think = False
+                        if not nc_think and think_budget > 0 and pq["n"] == think_budget + 1:
+                            print(f"[maya] thinking reached its budget ({think_budget} tokens"
+                                  f"{f', {soft} + {think_budget - soft} without a sentence end' if soft else ''})"
+                                  ": closed, answering", flush=True)
+                        elif soft and soft < pq["n"] <= think_budget and \
+                                qwen4moe_chat.engine_closes_thinking(self.template, sampling,
+                                                                     getattr(self.engine, "info", None)):
+                            print(f"[maya] thinking reached its budget ({soft} tokens): closed at the end of a "
+                                  f"sentence or line, {pq['n'] - 1 - soft} tokens later; answering", flush=True)
+                        yield THINK_CLOSED, pq["n"]
+                        was = parser.state
+                        evs = with_lp(parser.close_reasoning(), was)
+                        self._say_malformed(parser)
+                        self._note(pq["n"], evs, stat)
+                        last_print = self._progress(last_print, stat=stat)
+                        for ev in evs:
+                            if ev.kind == "content":
+                                said.append(ev.text)
+                            elif ev.kind == "reasoning":
+                                reason_said.append(ev.text)
+                            if blocked and (pending or ev.kind.startswith("tool")):
+                                pending.append(ev)
+                            else:
+                                answered = answered or ev.kind != "reasoning"
+                                yield "event", ev
+                        pend_quote = None
                     yield from flush()
                     if held:                    # the run ended on what only looked like a marker's start
                         was = parser.state

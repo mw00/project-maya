@@ -2948,7 +2948,7 @@ class OutputParser:
             if self.state == "reasoning":
                 if self.token_only_end:
                     if self.buf:
-                        out.append(Event("reasoning", self.buf))
+                        out.append(self._reasoning(self.buf))
                         self.buf = ""
                     return out
                 if self.q4 is not None:
