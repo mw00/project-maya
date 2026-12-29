@@ -86,19 +86,20 @@ int kv_pick_victim(const KvPlan &p)
   if (!p.total)
     return -1;
   uint32_t need = 0;
-  bool reads = false, moves = false;
+  bool reads = false, moves = false, reader_pages = false;
   for (const KvLane &l : p.lanes)
   {
     if (!l.reading)
       need += kv_need(p, l, 1u);
     else
-      reads = true, moves |= kv_piece(p, l, 1u, 0u) > 0u;
+      reads = true, moves |= kv_piece(p, l, 1u, 0u) > 0u, reader_pages |= l.pages > 0u;
   }
   if (need <= p.free_pages() && (p.answering() || !reads || moves))
     return -1;
   int v = -1;
   for (size_t i = 0; i < p.lanes.size(); i++)
-    if (p.lanes[i].reading == reads && p.lanes[i].pages && (v < 0 || p.lanes[i].age > p.lanes[(size_t)v].age))
+    if (p.lanes[i].reading == reader_pages && p.lanes[i].pages &&
+        (v < 0 || p.lanes[i].age > p.lanes[(size_t)v].age))
       v = (int)i;
   return v;
 }
@@ -129,9 +130,11 @@ void kv_trim_drafts(const KvPlan &p, const float *conf, uint32_t stride, uint32_
       if (c <= least)
         worst = (int)i, least = c;
     }
+    if (worst < 0)
+      break;
     const KvLane &l = p.lanes[(size_t)worst];
-    const uint32_t end = (l.pages + kv_need(p, l, 1u + take[worst]) - 1u) * p.page_tokens;
-    take[worst] = end - l.pos - 1u;
+    const uint64_t end = (uint64_t)(l.pages + kv_need(p, l, 1u + take[worst]) - 1u) * p.page_tokens;
+    take[worst] = end > (uint64_t)l.pos + 1u ? (uint32_t)(end - l.pos - 1u) : 0u;
     all--;
   }
 }

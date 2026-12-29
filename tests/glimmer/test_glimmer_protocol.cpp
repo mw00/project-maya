@@ -224,6 +224,12 @@ static void test_kv_sched()
   check(kv_pick_victim(p) == 1, "sched: readers alone and stuck: the youngest");
   p.lanes = {{true, 4096, 5000, 8, 1}};
   check(kv_pick_victim(p) == -1, "sched: a reader with room goes on");
+  /* a reading lane holding 0 pages cannot free any: fall back to the youngest answering lane instead of -1 */
+  p.lanes = {{false, 4096, 1024, 8, 1}, {false, 4096, 1024, 8, 2}, {true, 0, 100, 0, 3}};
+  check(kv_pick_victim(p) == 1, "sched: 0-page reader does not block evicting youngest answer");
+  /* if another reading lane holds pages, still prefer that reader over answering lanes */
+  p.lanes = {{false, 4096, 1024, 8, 1}, {false, 3584, 1024, 7, 2}, {true, 512, 1000, 1, 3}, {true, 0, 100, 0, 4}};
+  check(kv_pick_victim(p) == 2, "sched: reader with pages still preferred over answering lanes");
   check(kv_pick_victim(KvPlan{0, 512, {{false, 4096, 4000, 0, 1}}}) == -1, "sched: no pool, no victim");
 
   /* two answers at a page's end, one page free past their own tokens */

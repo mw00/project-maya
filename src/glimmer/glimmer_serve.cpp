@@ -626,7 +626,10 @@ int run_serve(GlEngine *eng, const CliArgs &args)
       waiting.push_front({std::move(L.req), L.t_prompt_start});
     }
     else
+    {
       write_stdout(fmt_err_line(L.req.rid, multi, "KV cache pool full"));
+      iq.clear_cancel(L.req.rid);
+    }
     gl_seq_destroy(L.seq);
     lanes.erase(lanes.begin() + (ptrdiff_t)idx);
   };
@@ -860,6 +863,7 @@ int run_serve(GlEngine *eng, const CliArgs &args)
       {
         const size_t idx0 = pf_items[0].lane_idx;
         write_stdout(fmt_err_line(lanes[idx0]->req.rid, multi, err[0] ? err : "prefill failed"));
+        iq.clear_cancel(lanes[idx0]->req.rid);
         gl_seq_destroy(lanes[idx0]->seq);
         lanes[idx0]->seq = nullptr;
         lanes.erase(lanes.begin() + (ptrdiff_t)idx0);
@@ -992,6 +996,7 @@ int run_serve(GlEngine *eng, const CliArgs &args)
         if (pf_is_err[r])
         {
           write_stdout(fmt_err_line(lanes[idx]->req.rid, multi, pf_retire[r].second));
+          iq.clear_cancel(lanes[idx]->req.rid);
           gl_seq_destroy(lanes[idx]->seq);
           lanes[idx]->seq = nullptr;
           lanes.erase(lanes.begin() + (ptrdiff_t)idx);
@@ -1158,6 +1163,7 @@ int run_serve(GlEngine *eng, const CliArgs &args)
       for (size_t i = n_dec; i-- > 0;)
       {
         write_stdout(fmt_err_line(lanes[i]->req.rid, multi, err[0] ? err : "decode step failed"));
+        iq.clear_cancel(lanes[i]->req.rid);
         gl_seq_destroy(lanes[i]->seq);
         lanes[i]->seq = nullptr;
         lanes.erase(lanes.begin() + (ptrdiff_t)i);
