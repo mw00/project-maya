@@ -1,9 +1,11 @@
 import pathlib
 import struct
+import sys
 import tempfile
 import unittest
 
-from gguf_reader import GGUFFile
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from gguf_reader import GGUFFile  # noqa: E402
 
 
 class HugeStringClaims(unittest.TestCase):
