@@ -37,7 +37,7 @@ def f32_to_bf16_bytes(arr: np.ndarray) -> tuple[bytes, np.ndarray]:
     return b16.tobytes(), rt
 
 
-def write_tiny_mmproj(path: pathlib.Path, n_out: int, seed: int = 7) -> dict[str, np.ndarray]:
+def write_tiny_mmproj(path: pathlib.Path, n_out: int, seed: int = 7, pixtral: bool = False) -> dict[str, np.ndarray]:
     rng = np.random.default_rng(seed)
     n_layer = 2
     n_embd = 64
@@ -51,7 +51,7 @@ def write_tiny_mmproj(path: pathlib.Path, n_out: int, seed: int = 7) -> dict[str
     w.add_string("general.architecture", "clip")
     w.add_string("general.type", "mmproj")
     w.add_bool("clip.has_vision_encoder", True)
-    w.add_string("clip.projector_type", "nemochonk")
+    w.add_string("clip.projector_type", "pixtral" if pixtral else "nemochonk")
     w.add_uint32("clip.vision.embedding_length", n_embd)
     w.add_uint32("clip.vision.feed_forward_length", n_ff)
     w.add_uint32("clip.vision.block_count", n_layer)
@@ -60,7 +60,10 @@ def write_tiny_mmproj(path: pathlib.Path, n_out: int, seed: int = 7) -> dict[str
     w.add_uint32("clip.vision.image_size", max_sz)
     w.add_uint32("clip.vision.spatial_merge_size", merge)
     w.add_uint32("clip.vision.projection_dim", n_out)
-    w.add_float32("clip.vision.rope.freq_base", 10000.0)
+    if pixtral:
+        w.add_float32("clip.rope.freq_base", 10000.0)
+    else:
+        w.add_float32("clip.vision.rope.freq_base", 10000.0)
     w.add_uint32("nemochonk.vision_encoder.max_image_size", max_sz)
     w.add_bool("nemochonk.vision_encoder.add_pre_mm_projector_layer_norm", True)
     w.add_bool("nemochonk.vision_encoder.adapter_bias", False)
@@ -71,18 +74,54 @@ def write_tiny_mmproj(path: pathlib.Path, n_out: int, seed: int = 7) -> dict[str
 
     tensors: dict[str, np.ndarray] = {}
 
+    def output_name(name: str) -> str:
+        if not pixtral:
+            return name
+        fixed = {
+            "vision_encoder.patch_conv.weight": "v.patch_embd.weight",
+            "vision_encoder.ln_pre.weight": "v.pre_ln.weight",
+            "pre_mm_projector_norm.weight": "mm.input_norm.weight",
+            "patch_merger.merging_layer.weight": "mm.patch_merger.weight",
+            "vision_language_adapter.w_in.weight": "mm.1.weight",
+            "vision_language_adapter.w_out.weight": "mm.2.weight",
+        }
+        if name in fixed:
+            return fixed[name]
+        prefix = "vision_encoder.transformer.layers."
+        if name.startswith(prefix):
+            i, leaf = name[len(prefix):].split(".", 1)
+            layer_names = {
+                "attention_norm.weight": "ln1.weight",
+                "attention.wq.weight": "attn_q.weight",
+                "attention.wk.weight": "attn_k.weight",
+                "attention.wv.weight": "attn_v.weight",
+                "attention.wo.weight": "attn_out.weight",
+                "ffn_norm.weight": "ln2.weight",
+                "feed_forward.w1.weight": "ffn_gate.weight",
+                "feed_forward.w2.weight": "ffn_down.weight",
+                "feed_forward.w3.weight": "ffn_up.weight",
+            }
+            return f"v.blk.{i}.{layer_names[leaf]}"
+        raise ValueError(name)
+
     def add_mat(name: str, shape_pt: tuple[int, ...], scale: float = 0.08):
         arr = (rng.standard_normal(shape_pt) * scale).astype(np.float32)
         raw, rt = f32_to_bf16_bytes(arr)
         tensors[name] = rt
         ggml_dims = tuple(reversed(shape_pt))
-        w.add_tensor(name, raw, ggml_type="BF16", ne=ggml_dims)
+        if pixtral and name in ("vision_encoder.patch_conv.weight", "patch_merger.merging_layer.weight"):
+            w.add_tensor(output_name(name), rt.astype("<f4").tobytes(), ggml_type="F32", ne=ggml_dims)
+        else:
+            w.add_tensor(output_name(name), raw, ggml_type="BF16", ne=ggml_dims)
 
     def add_norm(name: str, dim: int):
         arr = (1.0 + rng.standard_normal((dim,)) * 0.1).astype(np.float32)
         raw, rt = f32_to_bf16_bytes(arr)
         tensors[name] = rt
-        w.add_tensor(name, raw, ggml_type="BF16", ne=(dim,))
+        if pixtral:
+            w.add_tensor(output_name(name), rt.astype("<f4").tobytes(), ggml_type="F32", ne=(dim,))
+        else:
+            w.add_tensor(name, raw, ggml_type="BF16", ne=(dim,))
 
     add_mat("vision_encoder.patch_conv.weight", (n_embd, 3, patch, patch), 0.1)
     add_norm("vision_encoder.ln_pre.weight", n_embd)
@@ -349,6 +388,8 @@ def main() -> int:
 
         mmproj = d / "mmproj-tiny.gguf"
         tensors = write_tiny_mmproj(mmproj, n_out=n_embd_text)
+        mmproj_pixtral = d / "mmproj-pixtral-tiny.gguf"
+        write_tiny_mmproj(mmproj_pixtral, n_out=n_embd_text, pixtral=True)
 
         rng = np.random.default_rng(42)
         rgb1 = rng.integers(0, 256, size=(16, 24, 3), dtype=np.uint8)  # 2x3 merged tokens
@@ -368,21 +409,22 @@ def main() -> int:
         cpu_logits = None
         cpu_toks = None
         for be in backends:
-            # 1. Standalone vision encode parity vs NumPy reference
-            emb_bin = d / f"emb_{be}.bin"
-            cmd = [a.engine, "--mmproj", str(mmproj), "--backend", be, "--encode-image", str(mmi1_single),
-                   "--dump-embd", str(emb_bin)]
-            if be != "cpu":
-                cmd += ["--gpus", "0"]
-            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            raw = emb_bin.read_bytes()
-            nr, ne = struct.unpack("<II", raw[:8])
-            got = np.frombuffer(raw[8:], dtype="<f4").reshape(nr, ne)
-            assert got.shape == ref1.shape, (got.shape, ref1.shape)
-            max_abs = float(np.max(np.abs(got - ref1)))
-            cos = float(np.min(np.sum(got * ref1, axis=-1) / (np.linalg.norm(got, axis=-1) * np.linalg.norm(ref1, axis=-1))))
-            print(f"[{be}] vision encode vs ref: shape={got.shape} max_abs={max_abs:.2e} min_cos={cos:.6f}")
-            assert cos > 0.9995 and max_abs < (1e-4 if be == "cpu" else 5e-3), (be, max_abs, cos)
+            # 1. Standalone vision encode parity vs NumPy reference, in both GGUF layouts
+            for mp, layout in ((mmproj, "nemochonk"), (mmproj_pixtral, "pixtral")):
+                emb_bin = d / f"emb_{be}_{layout}.bin"
+                cmd = [a.engine, "--mmproj", str(mp), "--backend", be, "--encode-image", str(mmi1_single),
+                       "--dump-embd", str(emb_bin)]
+                if be != "cpu":
+                    cmd += ["--gpus", "0"]
+                subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                raw = emb_bin.read_bytes()
+                nr, ne = struct.unpack("<II", raw[:8])
+                got = np.frombuffer(raw[8:], dtype="<f4").reshape(nr, ne)
+                assert got.shape == ref1.shape, (got.shape, ref1.shape)
+                max_abs = float(np.max(np.abs(got - ref1)))
+                cos = float(np.min(np.sum(got * ref1, axis=-1) / (np.linalg.norm(got, axis=-1) * np.linalg.norm(ref1, axis=-1))))
+                print(f"[{be}/{layout}] vision encode vs ref: shape={got.shape} max_abs={max_abs:.2e} min_cos={cos:.6f}")
+                assert cos > 0.9995 and max_abs < (1e-4 if be == "cpu" else 5e-3), (be, layout, max_abs, cos)
 
             # 2. One-shot --mmi1 logits parity
             lg_bin = d / f"lg_{be}.bin"
