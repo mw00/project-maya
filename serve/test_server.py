@@ -2199,6 +2199,15 @@ class SharedSettings(unittest.TestCase):
     def tearDown(self):
         self.svc.set_shared(None)
 
+    def test_non_finite_numbers_in_defaults_are_a_400(self):
+        for key in ("top_k", "seed", "max_tokens", "temperature"):
+            for what in ("1e400", "Infinity", "NaN"):
+                raw = ('{"defaults": {"%s": %s}}' % (key, what)).encode()
+                code, b = self.req("/settings", None, raw=raw)
+                self.assertEqual(code, 400, (key, what))
+                self.assertIn(key, b["error"]["message"])
+                self.assertEqual(self.svc.shared, {})
+
     def test_other_apps_get_the_chat_settings(self):
         d = {"temperature": 0.3, "top_p": 0.9, "top_k": 10, "min_p": 0.05, "seed": 7, "max_tokens": 77,
              "reasoning_effort": "low", "experimental_speed_projection": False}
@@ -2824,6 +2833,45 @@ class RequestBodies(unittest.TestCase):
         self.assertEqual(code, 200, b)
         self.assertIn("hello", json.dumps(b))
         self.assertEqual(self.raw("Transfer-Encoding: chunked\r\n", b"zz\r\nab\r\n0\r\n\r\n")[0], 400)
+
+    def test_infinity_numbers_in_settings_are_a_400(self):
+        # JSON 1e400 parses to inf: int(inf) raised OverflowError out of _context / _port (not caught by their
+        # (TypeError, ValueError) clauses, and do_POST has no OverflowError clause) -> no answer, connection closed
+        import http.client
+        for path, key in (("/api/context", "max_context"), ("/api/port", "port")):
+            with self.subTest(path=path):
+                body = ('{"%s": 1e400}' % key).encode()
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+                try:
+                    conn.request("POST", path, body=body, headers={"Content-Type": "application/json"})
+                    r = conn.getresponse()
+                    raw = r.read()
+                    self.assertEqual(r.status, 400, raw)
+                    self.assertIn(b"invalid_request_error", raw)
+                finally:
+                    conn.close()
+
+    def test_context_and_port_settings_refuse_a_float(self):
+        # int(4096.9) silently truncated to 4096 and reloaded the model with the same context; a whole number is
+        # needed (an int, or digits as a string)
+        import http.client
+        from serve.server import whole_setting
+        for path, key, n in (("/api/context", "max_context", 4096), ("/api/port", "port", 8200)):
+            with self.subTest(path=path):
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+                try:
+                    conn.request("POST", path, body=('{"%s": %d.9}' % (key, n)).encode(),
+                                 headers={"Content-Type": "application/json"})
+                    r = conn.getresponse()
+                    raw = r.read()
+                    self.assertEqual(r.status, 400, raw)
+                    self.assertIn(b"whole number", raw)
+                finally:
+                    conn.close()
+        self.assertEqual((whole_setting(4096, "x"), whole_setting(" 4096 ", "x")), (4096, 4096))
+        for bad in (4096.9, True, None, "x"):
+            with self.assertRaises(ValueError):
+                whole_setting(bad, "x")
 
     def test_a_malformed_body_is_a_400(self):
         self.assertEqual(self.raw("Content-Length: 2\r\n", b"[]")[0], 400)

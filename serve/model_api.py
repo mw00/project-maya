@@ -4,6 +4,7 @@ chat API (/api/chat, /api/generate) and the OpenAI path the server already runs,
 from __future__ import annotations
 
 import re
+import math
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,17 +22,35 @@ def parse_keep_alive(v):
         return None
     if isinstance(v, bool):
         raise ValueError("keep_alive must be a number of seconds or a duration like \"5m\"")
-    if isinstance(v, (int, float)):
-        return FOREVER if v < 0 else float(v)
+    if isinstance(v, int):
+        if v < 0:                          # (any negative integer, however big, means for ever; no float(v) first:
+            return FOREVER                 #  a 400-digit int would overflow before the sign test)
+        try:
+            return float(v)
+        except OverflowError:              # (a JSON integer past float's range is no finite duration)
+            raise ValueError("keep_alive must be a finite number of seconds or a duration like \"5m\"") from None
+    if isinstance(v, float):
+        if not math.isfinite(v):           # JSON 1e400 / Infinity / NaN: not a duration (an inf or nan limit
+            raise ValueError("keep_alive must be a finite number of seconds or a duration like \"5m\"")  # crashed /api/ps;
+        # (a non-finite JSON float is refused; exact negative integers / digit strings below still mean for ever)
+        return FOREVER if v < 0 else v
     if isinstance(v, str):
         s = v.strip().lower()
         if re.fullmatch(r"-?\d+(\.\d+)?", s):
-            return parse_keep_alive(float(s))
+            f = float(s)
+            if not math.isfinite(f):       # (a string of hundreds of digits overflows to inf too)
+                if s.startswith("-"):      # (a negative huge number still means for ever, as an int does)
+                    return FOREVER
+                raise ValueError("keep_alive must be a finite number of seconds or a duration like \"5m\"")
+            return FOREVER if f < 0 else f
         if s.startswith("-"):
             return FOREVER
         parts = re.findall(r"(\d+(?:\.\d+)?)(ms|s|m|h|d)", s)
         if parts and "".join(a + u for a, u in parts) == s:
-            return float(sum(float(a) * _UNITS[u] for a, u in parts))
+            total = float(sum(float(a) * _UNITS[u] for a, u in parts))
+            if not math.isfinite(total):
+                raise ValueError("keep_alive must be a finite number of seconds or a duration like \"5m\"")
+            return total
     raise ValueError("keep_alive must be a number of seconds or a duration like \"5m\"")
 
 

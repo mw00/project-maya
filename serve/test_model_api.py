@@ -29,7 +29,10 @@ class Pure(unittest.TestCase):
         k = model_api.parse_keep_alive
         self.assertEqual((k(None), k(""), k(0), k(-1), k("-1"), k("0")), (None, None, 0.0, -1.0, -1.0, 0.0))
         self.assertEqual((k("5m"), k("1h30m"), k(30), k("90s"), k("-5m")), (300.0, 5400.0, 30.0, 90.0, -1.0))
-        for bad in ("soon", "5x", True, [1]):
+        big = 10 ** 400
+        self.assertEqual((k(-big), k("-" + "9" * 400)), (-1.0, -1.0))   # (negative, however big: for ever)
+        for bad in ("soon", "5x", True, [1], float("inf"), float("-inf"), float("nan"), "9" * 400,
+                    "9" * 400 + "m", big):
             with self.assertRaises(ValueError):
                 k(bad)
 
@@ -187,10 +190,17 @@ class Api(Served):
         self.assertEqual(self.svc.idle_limit(), 300.0)
         self.req("POST", "/api/generate", {"model": self.run_name, "prompt": "hi", "stream": False, "keep_alive": -1})
         self.assertEqual(self.svc.idle_limit(), 0.0)           # (for ever: never unloaded)
+        self.req("POST", "/api/generate", {"model": self.run_name, "prompt": "hi", "stream": False, "keep_alive": -(10 ** 400)})
+        self.assertEqual(self.svc.idle_limit(), 0.0)           # (a big negative JSON int: still for ever)
         self.req("POST", "/api/generate", {"model": self.run_name, "prompt": "hi", "stream": False})
         self.assertEqual(self.svc.idle_limit(), 600.0)         # (none given: the config's own)
         s, b = self.req("POST", "/api/generate", {"model": self.run_name, "prompt": "x", "keep_alive": "soon"})
         self.assertEqual(s, 400)
+        for bad in (float("inf"), float("-inf"), float("nan"), "9" * 400, 10 ** 400):
+            s, b = self.req("POST", "/api/generate", {"model": self.run_name, "prompt": "hi", "stream": False,
+                                                       "keep_alive": bad})
+            self.assertEqual(s, 400, (bad, b))
+            self.assertIn("keep_alive", b["error"])
         with mock.patch.object(Service, "unload", return_value="unloaded") as un:
             s, b = self.req("POST", "/api/generate", {"model": self.run_name, "keep_alive": 0})
             self.assertEqual((s, b["done_reason"]), (200, "unload"))
