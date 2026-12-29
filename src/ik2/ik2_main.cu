@@ -19047,11 +19047,11 @@ int main(int argc, char** argv) {
         if (!sc_dir.empty()) {
             std::error_code ec;
             const auto msz = std::filesystem::file_size(model, ec);
-            sc_ident = "ik2-session-1 model=" + model + " bytes=" + std::to_string(ec ? 0 : (unsigned long long) msz) +
-                       " ctx=" + std::to_string(ctx) + " kv=" + (g_kv_fp8 ? "fp8" : "f16") +
-                       " visits=" + std::to_string(M.V.size()) + " draft=" + (drafter ? "1" : "0");
+            sc_ident = "ik2-session-1 model:" + model + " bytes:" + std::to_string(ec ? 0 : (unsigned long long) msz) +
+                       " ctx:" + std::to_string(ctx) + " kv:" + (g_kv_fp8 ? "fp8" : "f16") +
+                       " visits:" + std::to_string(M.V.size()) + " draft:" + (drafter ? "1" : "0");
 #ifdef MAYA_VERSION
-            sc_ident += std::string(" ver=") + MAYA_VERSION;
+            sc_ident += std::string(" ver:") + MAYA_VERSION;
 #endif
             ec.clear();
             std::filesystem::create_directories(sc_dir, ec);
