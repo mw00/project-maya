@@ -1,6 +1,6 @@
 // tests/hy4_attn_tc_check.cu - maya-hy4's token-window attention (hy4::k::attention) on random queries and cache rows
-// (F16 and Q8, picked keys and a window), its outputs written to a file: run once with HY4_ATTN_TC=0 (attn2_kernel)
-// and once without (attn_tc_kernel), then compare the two files (argv[2] given: the compare).  Built by hand: nvcc -O3
+// (F16 and Q8, picked keys and a window), its outputs written to a file: run once with HY4_ATTN_TC=0 (attn2_kernel,
+// the default) and once with HY4_ATTN_TC=1 (attn_tc_kernel), then compare the two files (argv[2] given: the compare). Built by hand: nvcc -O3
 // -arch=sm_70 -std=c++17 -Iinclude -Isrc/hy4 tests/hy4_attn_tc_check.cu src/hy4/hy4_kernels.cu -o hy4_attn_tc_check
 #include "hy4_kernels.cuh"
 

@@ -805,7 +805,12 @@ void gemv(const W* w, size_t ld, int k, int n, const float* x, size_t ldx, int n
     if (ncol <= 0 || n <= 0) return;
 #if !defined(MAYA_USE_HIP)
     if constexpr (std::is_same_v<W, uint16_t>) {
-        static const bool bf16_mma = !(std::getenv("HY4_BF16_MMA") && std::atoi(std::getenv("HY4_BF16_MMA")) == 0);
+        // Opt-in: this BF16 MMA path rounds differently in the last bits from gemv4a, so a token window can take
+        // another branch than a one-token pass and drafting can change a greedy answer (#2363).
+        static const bool bf16_mma = [] {
+            const char* e = std::getenv("HY4_BF16_MMA");
+            return e && std::atoi(e) != 0;
+        }();
         if (bf16_mma && ncol >= 4 && ncol <= 8 && k >= 1024 && (k & 15) == 0 &&
             (ld & 1) == 0 && (ldx & 1) == 0 && (((uintptr_t) w & 3u) == 0u) && (((uintptr_t) x & 7u) == 0u) &&
             sm80_on()) {
@@ -7564,24 +7569,21 @@ int attn_heads_a_block() {
     return 8;
 #endif
 }
-// attn_tc_kernel for the token windows: NVIDIA from Volta on (HY4_ATTN_TC=0: attn2_kernel); its shared memory past
-// the 48 KB a launch takes by default asked for once a device
-bool attn_tc_on(int fmt, int T = 0) {
+// attn_tc_kernel for the token windows: NVIDIA from Volta on, opt-in (HY4_ATTN_TC=1; default off because its
+// tensor-core sums can differ in the last bits from attn2_kernel, so drafting can change a greedy answer, #2363);
+// its shared memory past the 48 KB a launch takes by default asked for once a device
+bool attn_tc_on(int fmt) {
 #if defined(MAYA_USE_HIP)
     (void) fmt;
-    (void) T;
     return false;
 #else
-    // Default on for multi-token windows (T >= 4) on sm_80+, and all T >= 1 on Volta/Turing (major == 7) where TC
-    // outperforms attn2_kernel even at T=1; HY4_ATTN_TC=1 forces on for all T, HY4_ATTN_TC=0 forces off.
-    static const int mode = [] {
+    static const bool on = [] {
         const char* e = std::getenv("HY4_ATTN_TC");
-        if (!e || !e[0]) return 2;
-        return std::atoi(e) != 0 ? 1 : 0;
+        return e && std::atoi(e) != 0;
     }();
-    static std::atomic<int> known[64][2];   // 0: not asked yet, 1: no, 2: yes (sm_80+), 3: yes (sm_7x)
+    static std::atomic<int> known[64][2];   // 0: not asked yet, 1: no, 2: yes
     int dev = 0;
-    if (mode == 0 || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (!on || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
     const int slot = fmt >= 2 ? 1 : 0;
     int v = known[dev][slot].load(std::memory_order_relaxed);
     if (v == 0) {
@@ -7628,12 +7630,10 @@ bool attn_tc_on(int fmt, int T = 0) {
                                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                         (int) kTcSmem) == cudaSuccess);
         if (!ok) (void) cudaGetLastError();
-        v = ok ? (major == 7 ? 3 : 2) : 1;
+        v = ok ? 2 : 1;
         known[dev][slot].store(v, std::memory_order_relaxed);
     }
-    if (v < 2) return false;
-    if (mode == 2 && T < 4 && v != 3) return false;
-    return true;
+    return v == 2;
 #endif
 }
 // 4-bit attention/dequant fast paths (warp-register dequant + Q/O H256 basis shift). Opt-in.
@@ -7719,7 +7719,7 @@ void attention(const float* q, int T, int H, int kv_lora, int n_rot, const uint1
             else if (fmt == 2) attn_kernel<2><<<grid, 256, 0, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, nchunk, kc, ws, rb, fast4);
             else attn_kernel<3><<<grid, 256, 0, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, nchunk, kc, ws, rb, fast4);
         }
-    } else if (kc == kKCmin && (H % 16 == 0 || H > 8) && attn_tc_on(fmt, T)) {
+    } else if (kc == kKCmin && (H % 16 == 0 || H > 8) && attn_tc_on(fmt)) {
 #if !defined(MAYA_USE_HIP)
         const dim3 g16((unsigned) nchunk, (unsigned) ((H + 15) / 16), (unsigned) T);
         const size_t sm = fmt >= 2 ? kTcSmem : kTcSmemBase;
@@ -7736,7 +7736,7 @@ void attention(const float* q, int T, int H, int kv_lora, int n_rot, const uint1
         }
 #endif
     } else if (!multi_cache && fmt < 2 && kc == kKCmin && keys == nullptr && (ring > 0 || lo == nullptr) && T >= 2 && (H == 8 || H == 4) &&
-               attn_tc_on(fmt, std::max(T, 4))) {
+               attn_tc_on(fmt)) {
 #if !defined(MAYA_USE_HIP)
         const bool q8 = fmt == 1;
         const int mt = 16 / H;
@@ -7752,7 +7752,7 @@ void attention(const float* q, int T, int H, int kv_lora, int n_rot, const uint1
         }
 #endif
     } else if (!multi_cache && fmt < 2 && kc == kKCmin && keys != nullptr && ring == 0 && T >= 2 && H == 4 &&
-               attn_tc_on(fmt, std::max(T, 4))) {
+               attn_tc_on(fmt)) {
 #if !defined(MAYA_USE_HIP)
         const bool q8 = fmt == 1;
         const dim3 gix((unsigned) nchunk, (unsigned) ((T + 3) / 4), 1);
