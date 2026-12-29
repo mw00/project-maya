@@ -1407,7 +1407,19 @@ static int glm_pack_generate(const Options& o) {
     std::vector<Slot> slots;
     uint64_t slot_clock = 0, slot_seq = 0;
     bool snap_in_slot = false;   // the model's snapshot is one of the slots, unchanged since
-    const auto env_num = [](const char* k, double d) { const char* v = getenv(k); return v ? std::atof(v) : d; };
+    // a typo or a stray unit is not "0 days": every kept slot would be deleted for it at the start-up scan
+    const auto env_num = [](const char* k, double d) {
+        const char* v = getenv(k);
+        if (!v || !*v) return d;
+        char* end = nullptr;
+        const double n = std::strtod(v, &end);
+        if (end == v || *end != '\0' || !std::isfinite(n) || n < 0) {   // (trailing garbage is not the number it starts)
+
+            std::fprintf(stderr, "glm slots: %s=%s is not a number - %g taken\n", k, v, d);
+            return d;
+        }
+        return n;
+    };
     const bool no_reuse = maya::glmenv::no_reuse_env();
     int slot_max = model.fast() && !no_reuse ? (int) env_num("MAYA_GLM_SLOTS", 4) : 0;
     if (slot_max > 0 && maya::core::glmpc::engine_on(model)) slot_max = 0;   // glm-dsa B14.14: the prompt cache replaces the slots
@@ -4813,6 +4825,26 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", what); std::exit(2); }
             return argv[++i];
         };
+        // (ds4's rule: a value that is not a number - "abc", "128k", the empty string - is not its 0)
+        auto num = [&](const char* what, double lo, double hi, bool whole) -> double {
+            const char* v = next(what);
+            char* end = nullptr;
+            const double d = std::strtod(v, &end);
+            if (!*v || end == v || *end != '\0' || !(d >= lo && d <= hi) || (whole && std::trunc(d) != d)) {
+                std::fprintf(stderr, "%s needs a %s from %g to %g, not \"%s\"\n", what,
+                             whole ? "whole number" : "number", lo, hi, v);
+                std::exit(2);
+            }
+            return d;
+        };
+        auto num_i = [&](const char* what, double lo, double hi) -> int {   // (an int option: in int range before the cast)
+            const double d = num(what, lo, hi, true);
+            if (d < INT_MIN || d > INT_MAX) {
+                std::fprintf(stderr, "%s needs a whole number in int range, not %g\n", what, d);
+                std::exit(2);
+            }
+            return (int) d;
+        };
         bool handled = true;
         if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--pack") o.pack = next("--pack");
@@ -4826,12 +4858,12 @@ int main(int argc, char** argv) {
         }
         else if (a == "--ablate") o.ablate = next("--ablate");
         else if (a == "--ablate-layer") {
-            const int n = std::atoi(next("--ablate-layer"));
+            const int n = num_i("--ablate-layer", -1e12, 1e12);
             if (n < 1 || n > 4096) { std::fprintf(stderr, "--ablate-layer takes 1..4096\n"); return 2; }
             o.ablate_layer = n;
         }
         else if (a == "--ablate-scale") {
-            const double v = std::atof(next("--ablate-scale"));
+            const double v = num("--ablate-scale", -1e12, 1e12, false);
             if (!(v >= 1e-6 && v <= 1e6)) { std::fprintf(stderr, "--ablate-scale takes 1e-6..1e6\n"); return 2; }
             o.ablate_scale = (float) v;
         }
@@ -4844,7 +4876,7 @@ int main(int argc, char** argv) {
             o.ablate_default = v == "on" || v == "1";
         }
         else if (a == "--parallel") {   // the sequence states (MAYA_GLM_SEQS): n conversations at once
-            const int n = std::atoi(next("--parallel"));
+            const int n = num_i("--parallel", -1e12, 1e12);
             if (n < 1 || n > 8) { std::fprintf(stderr, "--parallel takes 1..8\n"); return 2; }
             set_env("MAYA_GLM_SEQS", std::to_string(n).c_str());
         }
@@ -4874,13 +4906,33 @@ int main(int argc, char** argv) {
             }
             have_tokens = true;
         }
-        else if (a == "--max-new") o.max_new = std::atoll(next("--max-new"));
-        else if (a == "--max-context") o.max_context = std::atoll(next("--max-context"));
+        else if (a == "--max-new") o.max_new = (int64_t) num("--max-new", -1e12, 1e12, true);
+        else if (a == "--max-context") {   // "128k" truncates to 128: every kept slot longer than that
+            const char* v = next("--max-context");   // is deleted at the start-up scan, so parse it whole
+            char* end = nullptr;
+            const long long n = std::strtoll(v, &end, 10);
+            if (!*v || end == v || *end != '\0' || n < 1 || n > 1'000'000'000'000ll) {
+                std::fprintf(stderr, "--max-context needs a whole number from 1 to 1e12, not \"%s\"\n", v);
+                std::exit(2);
+            }
+            o.max_context = (int64_t) n;
+        }
         else if (a == "--greedy") o.greedy = true;
-        else if (a == "--seed") { o.seed = (uint64_t) std::atoll(next("--seed")); o.greedy = false; }
-        else if (a == "--top-k") o.top_k = std::atoi(next("--top-k"));
-        else if (a == "--top-p") o.top_p = (float) std::atof(next("--top-p"));
-        else if (a == "--temperature") o.temperature = (float) std::atof(next("--temperature"));
+        else if (a == "--seed") {   // a seed is a full unsigned 64-bit number (as the GEN line's seed= is), not 1e12
+            const char* v = next("--seed");
+            errno = 0;
+            char* end = nullptr;
+            const unsigned long long uv = std::strtoull(v, &end, 10);
+            if (!*v || end == v || *end != '\0' || errno == ERANGE) {
+                std::fprintf(stderr, "--seed needs a whole number from 0 to 18446744073709551615, not \"%s\"\n", v);
+                std::exit(2);
+            }
+            o.seed = (uint64_t) uv;
+            o.greedy = false;
+        }
+        else if (a == "--top-k") o.top_k = num_i("--top-k", -1e12, 1e12);
+        else if (a == "--top-p") o.top_p = (float) num("--top-p", -1e12, 1e12, false);
+        else if (a == "--temperature") o.temperature = (float) num("--temperature", -1e12, 1e12, false);
         else if (a == "--dump-logits") o.dump_logits = next("--dump-logits");
         else if (a == "--logits-stride") {
             if (have_logits_stride) { std::fprintf(stderr, "--logits-stride must be supplied only once\n"); return 2; }
@@ -4897,12 +4949,12 @@ int main(int argc, char** argv) {
         else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
         else if (a == "--no-ple") o.no_ple = true;
         else if (a == "--ple-io") o.ple_io = next("--ple-io");
-        else if (a == "--ple-row-cache") o.ple_row_cache = std::atoll(next("--ple-row-cache"));
-        else if (a == "--ple-inflight") o.ple_inflight = std::atoi(next("--ple-inflight"));
-        else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(next("--ple-delay-us"));
+        else if (a == "--ple-row-cache") o.ple_row_cache = (int64_t) num("--ple-row-cache", -1e12, 1e12, true);
+        else if (a == "--ple-inflight") o.ple_inflight = num_i("--ple-inflight", -1e12, 1e12);
+        else if (a == "--ple-delay-us") o.ple_delay_us = num("--ple-delay-us", -1e12, 1e12, false);
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") { o.kv = next("--kv"); o.kv_given = true; }
-        else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
+        else if (a == "--kv-resident") o.kv_resident = (int64_t) num("--kv-resident", -1e12, 1e12, true);
         else if (a == "--kv-streaming") o.kv_streaming = next("--kv-streaming");
         else if (a == "--stream-token") o.stream_token = true;
         else if (a == "--check-logits") o.check_logits = true;
@@ -4929,46 +4981,46 @@ int main(int argc, char** argv) {
         else if (a == "--stage-timing") o.stage_timing = true;
         else if (a == "--graph-only") o.graph_only = true;
         else if (a == "--gpu-only-full") o.gpu_only_full = true;
-        else if (a == "--pool-workers") o.pool_workers = std::atoi(next("--pool-workers"));
+        else if (a == "--pool-workers") o.pool_workers = num_i("--pool-workers", -1e12, 1e12);
         else if (a == "--no-host-worker") o.no_host_worker = true;
         else if (a == "--no-ple-prefetch") o.no_ple_prefetch = true;
         else if (a == "--expert-cache") {
             const std::string v = next("--expert-cache");
-            o.expert_cache = (v == "auto") ? -1 : std::atoi(v.c_str());
+            o.expert_cache = v == "auto" ? -1 : num_i("--expert-cache", -1e12, 1e12);
         }
         else handled = false;
         if (!handled) {   // (a second chain: MSVC stops an if-else chain this long, C1061 "blocks nested too deeply")
-        if (a == "--expert-cache-device1") o.expert_cache_remote[0] = std::atoi(next("--expert-cache-device1"));
-        else if (a == "--expert-cache-device2") o.expert_cache_remote[1] = std::atoi(next("--expert-cache-device2"));
-        else if (a == "--expert-cache-device3") o.expert_cache_remote[2] = std::atoi(next("--expert-cache-device3"));
+        if (a == "--expert-cache-device1") o.expert_cache_remote[0] = num_i("--expert-cache-device1", -1e12, 1e12);
+        else if (a == "--expert-cache-device2") o.expert_cache_remote[1] = num_i("--expert-cache-device2", -1e12, 1e12);
+        else if (a == "--expert-cache-device3") o.expert_cache_remote[2] = num_i("--expert-cache-device3", -1e12, 1e12);
         else if (a == "--expert-cache-remote-placement")
             o.expert_cache_remote_placement = next("--expert-cache-remote-placement");
         else if (a == "--vram-reserve-mib") {
-            o.vram_reserve_mib = std::atoi(next("--vram-reserve-mib"));
+            o.vram_reserve_mib = num_i("--vram-reserve-mib", -1e12, 1e12);
             o.vram_reserve_given = true;
         }
-        else if (a == "--vram-reserve-later-mib") o.vram_reserve_later_mib = std::atoi(next("--vram-reserve-later-mib"));
+        else if (a == "--vram-reserve-later-mib") o.vram_reserve_later_mib = num_i("--vram-reserve-later-mib", -1e12, 1e12);
         else if (a == "--prefill") {
             const std::string v = next("--prefill");
             o.prefill_arg = v;
             o.prefill_auto = v == "auto";
-            o.prefill_chunk = o.prefill_auto ? 8192 : std::atoll(v.c_str());
+            o.prefill_chunk = o.prefill_auto ? 8192 : (int64_t) num("--prefill", -1e12, 1e12, true);
         }
         else if (a == "--no-split-rows") o.no_split_rows = true;
         else if (a == "--no-prefill-borrow") o.no_prefill_borrow = true;
-        else if (a == "--prefill-until") o.prefill_until = std::atoll(next("--prefill-until"));
+        else if (a == "--prefill-until") o.prefill_until = (int64_t) num("--prefill-until", -1e12, 1e12, true);
         else if (a == "--dump-final-r") o.dump_final_r = next("--dump-final-r");
-        else if (a == "--spec") o.spec = std::atoi(next("--spec"));
+        else if (a == "--spec") o.spec = num_i("--spec", -1e12, 1e12);
         else if (a == "--spec-oracle") o.spec_oracle = next("--spec-oracle");
         else if (a == "--spec-follow") o.spec_follow = next("--spec-follow");
         else if (a == "--spec-follow-save") o.spec_follow_save = next("--spec-follow-save");
-        else if (a == "--spec-corrupt") o.spec_corrupt = std::atoi(next("--spec-corrupt"));
+        else if (a == "--spec-corrupt") o.spec_corrupt = num_i("--spec-corrupt", -1e12, 1e12);
         else if (a == "--mtp") o.mtp = next("--mtp");
-        else if (a == "--mtp-window") o.mtp_window = std::atoll(next("--mtp-window"));
-        else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
-        else if (a == "--adapt-every") o.adapt_every = std::atoi(next("--adapt-every"));
+        else if (a == "--mtp-window") o.mtp_window = (int64_t) num("--mtp-window", -1e12, 1e12, true);
+        else if (a == "--pcie-frac") o.pcie_frac = num("--pcie-frac", -1e12, 1e12, false);
+        else if (a == "--adapt-every") o.adapt_every = num_i("--adapt-every", -1e12, 1e12);
         else if (a == "--spec-min-p") {
-            o.spec_min_p = std::atof(next("--spec-min-p"));
+            o.spec_min_p = num("--spec-min-p", -1e12, 1e12, false);
             o.spec_min_p_set = true;
         }
         else if (a == "--stop-eos") { o.stop_eos = true; o.eos_given = true; }
@@ -4979,14 +5031,14 @@ int main(int argc, char** argv) {
         else if (a == "--pcie-mode") o.pcie_mode = next("--pcie-mode");
         else if (a == "--serve") o.serve = true;
         else if (a == "--vision") o.vision = true;
-        else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
-        else if (a == "--prompt-cache-every") o.prompt_cache_every = std::max(0LL, std::atoll(next("--prompt-cache-every")));
-        else if (a == "--decode-cache-every") o.decode_cache_every = std::max(0LL, std::atoll(next("--decode-cache-every")));
-        else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
-        else if (a == "--turn-token") o.turn_token = std::atoll(next("--turn-token"));
-        else if (a == "--short-read") o.short_read = std::max(0LL, std::atoll(next("--short-read")));
-        else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(next("--suffix-draft")));
-        else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, std::atoi(next("--mtp-max-t")));
+        else if (a == "--prompt-cache") o.prompt_cache = std::max(0, num_i("--prompt-cache", -1e12, 1e12));
+        else if (a == "--prompt-cache-every") o.prompt_cache_every = std::max(0LL, (long long) num("--prompt-cache-every", -1e12, 1e12, true));
+        else if (a == "--decode-cache-every") o.decode_cache_every = std::max(0LL, (long long) num("--decode-cache-every", -1e12, 1e12, true));
+        else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, (long long) num("--prompt-cache-root", -1e12, 1e12, true));
+        else if (a == "--turn-token") o.turn_token = (int64_t) num("--turn-token", -1e12, 1e12, true);
+        else if (a == "--short-read") o.short_read = std::max(0LL, (long long) num("--short-read", -1e12, 1e12, true));
+        else if (a == "--suffix-draft") o.suffix_draft = std::max(0, num_i("--suffix-draft", -1e12, 1e12));
+        else if (a == "--mtp-max-t") o.mtp_max_t = std::max(0, num_i("--mtp-max-t", -1e12, 1e12));
         else if (a == "--control-vector") o.cvec_files.push_back({next("--control-vector"), 1.0f});
         else if (a == "--control-vector-scaled") {
             // FILE:SCALE, comma-separated; the LAST colon splits, so a Windows path (C:\...) keeps its drive
@@ -5004,8 +5056,8 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--control-vector-layer-range") {
-            o.cvec_first = std::atoi(next("--control-vector-layer-range"));
-            o.cvec_last = std::atoi(next("--control-vector-layer-range"));
+            o.cvec_first = num_i("--control-vector-layer-range", -1e12, 1e12);
+            o.cvec_last = num_i("--control-vector-layer-range", -1e12, 1e12);
         }
         else if (a == "--cvec-mode") {
             const std::string m = next("--cvec-mode");
@@ -5026,14 +5078,14 @@ int main(int argc, char** argv) {
             o.stop_eos = true;
             o.eos_given = true;
         }
-        else if (a == "--adapt-swaps") o.adapt_swaps = std::atoi(next("--adapt-swaps"));
+        else if (a == "--adapt-swaps") o.adapt_swaps = num_i("--adapt-swaps", -1e12, 1e12);
         else if (a == "--expert-cache-cpu-order") o.expert_cache_cpu_order = true;
         else if (a == "--expert-cache-per-layer") o.expert_cache_per_layer = true;
         else if (a == "--no-hit-poke") o.no_hit_poke = true;
         else if (a == "--expert-profile") o.expert_profile = next("--expert-profile");
         else if (a == "--expert-profile-save") o.expert_profile_save = next("--expert-profile-save");
         else if (a == "--expert-profile-save-every")
-            o.expert_profile_save_min = std::atof(next("--expert-profile-save-every"));
+            o.expert_profile_save_min = num("--expert-profile-save-every", -1e12, 1e12, false);
         else if (a == "--gpu-stages") o.gpu_stages = true;
         else if (a == "--mmap-experts") o.mmap_experts = true;
         else if (a == "--experts-from-gguf") {

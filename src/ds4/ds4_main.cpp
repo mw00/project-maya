@@ -1040,7 +1040,19 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // starts, the fingerprint of its pixels, its length - not the pixels, not the rows (the KV of the span is what the
     // rows did).  A conversation is taken back for a prompt whose pictures are the same at the same places; another
     // picture, or the same one elsewhere, shares no state past that place.
-    const auto env_num = [](const char* k, double d) { const char* v = std::getenv(k); return v ? std::atof(v) : d; };
+    // a typo or a stray unit is not "0 days": every kept slot would be deleted for it at the start-up scan
+    const auto env_num = [](const char* k, double d) {
+        const char* v = std::getenv(k);
+        if (!v || !*v) return d;
+        char* end = nullptr;
+        const double n = std::strtod(v, &end);
+        if (end == v || *end != '\0' || !std::isfinite(n) || n < 0) {   // (trailing garbage is not the number it starts)
+
+            std::fprintf(stderr, "ds4 slots: %s=%s is not a number - %g taken\n", k, v, d);
+            return d;
+        }
+        return n;
+    };
     const bool slot_keep =
         std::getenv("MAYA_DS4_SLOT_KEEP") != nullptr && std::atoi(std::getenv("MAYA_DS4_SLOT_KEEP")) != 0;
     int slot_max = slot_keep ? std::max(0, (int) env_num("MAYA_DS4_SLOT_CAP", 4)) : 0;

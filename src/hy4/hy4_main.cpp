@@ -3101,11 +3101,32 @@ int hy4_main_impl(int argc, char** argv) {
             }
             return argv[++i];
         };
+        // (ds4's rule: a value that is not a number - "abc", "128k", the empty string - is not its 0)
+        auto num = [&](const char* what, double lo, double hi, bool whole) -> double {
+            const std::string v = next();
+            const char* s = v.c_str();
+            char* end = nullptr;
+            const double d = std::strtod(s, &end);
+            if (v.empty() || end == s || *end != '\0' || !(d >= lo && d <= hi) || (whole && std::trunc(d) != d)) {
+                std::fprintf(stderr, "%s needs a %s from %g to %g, not \"%s\"\n", what,
+                             whole ? "whole number" : "number", lo, hi, s);
+                std::exit(2);
+            }
+            return d;
+        };
+        auto num_i = [&](const char* what, double lo, double hi) -> int {   // (an int option: in int range before the cast)
+            const double d = num(what, lo, hi, true);
+            if (d < INT_MIN || d > INT_MAX) {
+                std::fprintf(stderr, "%s needs a whole number in int range, not %g\n", what, d);
+                std::exit(2);
+            }
+            return (int) d;
+        };
         if (a == "--pack") o.pack = next();
         else if (a == "--ids") ids_arg = next();
-        else if (a == "--gen") gen = std::atoi(next().c_str());
+        else if (a == "--gen") gen = num_i("--gen", -1e12, 1e12);
         else if (a == "--parallel") {   // (PR2) N conversations at once (1-8, as the server's --parallel N)
-            const int v = std::atoi(next().c_str());
+            const int v = num_i("--parallel", 1, 8);
             if (v < 1 || v > 8) {
                 std::fprintf(stderr, "--parallel N: 1 to 8 conversations\n");
                 return 2;
@@ -3113,8 +3134,17 @@ int hy4_main_impl(int argc, char** argv) {
             o.parallel = v;
         }
         else if (a == "--gpus") o.gpus = parse_list(next());
-        else if (a == "--max-context") o.max_ctx = std::atoll(next().c_str());
-        else if (a == "--snap-every") o.snap_every = std::max(0, std::atoi(next().c_str()));   // (restore points)
+        else if (a == "--max-context") {   // "128k" truncates to 128: every kept slot longer than that
+            const std::string v = next();   // is deleted at the start-up scan, so parse it whole
+            char* end = nullptr;
+            const long long n = std::strtoll(v.c_str(), &end, 10);
+            if (v.empty() || end == v.c_str() || *end != '\0' || n < 1 || n > 1'000'000'000'000ll) {
+                std::fprintf(stderr, "--max-context needs a whole number from 1 to 1e12, not \"%s\"\n", v.c_str());
+                std::exit(2);
+            }
+            o.max_ctx = n;
+        }
+        else if (a == "--snap-every") o.snap_every = std::max(0, num_i("--snap-every", -1e12, 1e12));   // (restore points)
         else if (a == "--layer-split") {   // (the server's "auto": each GPU filled in turn)
             const std::string v = next();
             o.layer_split = v == "auto" ? std::vector<int>{} : parse_list(v);
@@ -3145,10 +3175,10 @@ int hy4_main_impl(int argc, char** argv) {
         else if (a == "--room-report") o.room_report = true;
         else if (a == "--chunk") {   // (auto, the default: the engine's plan picks it)
             const std::string v = next();
-            o.prefill_chunk = v == "auto" ? 0 : std::atoi(v.c_str());
+            o.prefill_chunk = v == "auto" ? 0 : (int64_t) num("--chunk", -1e12, 1e12, true);
         }
-        else if (a == "--vram-experts") o.vram_experts = std::atof(next().c_str());
-        else if (a == "--cpu-threads") o.cpu_threads = std::atoi(next().c_str());
+        else if (a == "--vram-experts") o.vram_experts = num("--vram-experts", -1e12, 1e12, false);
+        else if (a == "--cpu-threads") o.cpu_threads = num_i("--cpu-threads", -1e12, 1e12);
         else if (a == "--pin-experts") o.pin_experts = true;   // (the CPU lane's expert pages locked in RAM)
         else if (a == "--pin-engram") o.pin_engram = true;     // (the Engram table's pages locked in RAM)
         else if (a == "--gpu-fetch") o.gpu_fetch = next();
@@ -3157,17 +3187,17 @@ int hy4_main_impl(int argc, char** argv) {
             const std::string v = next();
             o.tp = v == "auto" ? -1 : std::atoi(v.c_str());
         }
-        else if (a == "--main-gpu") o.main_gpu = std::atoi(next().c_str());
+        else if (a == "--main-gpu") o.main_gpu = num_i("--main-gpu", -1e12, 1e12);
         else if (a == "--profile-out") o.profile_out = next();
         else if (a == "--kld") kld = next();
         else if (a == "--kld-topk") kld = "topk:" + next();
-        else if (a == "--chunks") chunks = std::atoi(next().c_str());
+        else if (a == "--chunks") chunks = num_i("--chunks", -1e12, 1e12);
         else if (a == "--top") top = true;
-        else if (a == "--trace") trace = std::atoi(next().c_str());
+        else if (a == "--trace") trace = num_i("--trace", -1e12, 1e12);
         else if (a == "--serve") serving = true;
-        else if (a == "--bench-lane") bench_layer = std::atoi(next().c_str());
-        else if (a == "--bench-experts") bench_n = std::atoi(next().c_str());
-        else if (a == "--bench-tokens") bench_t = std::atoi(next().c_str());
+        else if (a == "--bench-lane") bench_layer = num_i("--bench-lane", -1e12, 1e12);
+        else if (a == "--bench-experts") bench_n = num_i("--bench-experts", -1e12, 1e12);
+        else if (a == "--bench-tokens") bench_t = num_i("--bench-tokens", -1e12, 1e12);
         else if (a == "--mtp") o.mtp = true, drafting = "mtp";
         else if (a == "--dfly2") o.dfly2 = true, drafting = "dfly2";
         else if (a == "--draft-trial") draft_trial = next();   // (pick_drafting's child: run_draft_trial)
@@ -3180,15 +3210,15 @@ int hy4_main_impl(int argc, char** argv) {
             o.mtp = drafting == "mtp";
             o.dfly2 = drafting == "dfly2";
         }
-        else if (a == "--draft") n_draft = std::atoi(next().c_str());
-        else if (a == "--draft-floor") floor = (float) std::atof(next().c_str());
-        else if (a == "--draft-more") n_more = std::max(0, std::atoi(next().c_str()));
-        else if (a == "--draft-sure") sure = (float) std::atof(next().c_str());
-        else if (a == "--draft-streak") need = std::max(0, std::atoi(next().c_str()));
+        else if (a == "--draft") n_draft = num_i("--draft", -1e12, 1e12);
+        else if (a == "--draft-floor") floor = (float) num("--draft-floor", -1e12, 1e12, false);
+        else if (a == "--draft-more") n_more = std::max(0, num_i("--draft-more", -1e12, 1e12));
+        else if (a == "--draft-sure") sure = (float) num("--draft-sure", -1e12, 1e12, false);
+        else if (a == "--draft-streak") need = std::max(0, num_i("--draft-streak", -1e12, 1e12));
         else if (a == "--lookup") la.on = next() != "off";   // (the copy drafts: on | off)
-        else if (a == "--lookup-max") la.cap_max = std::max(0, std::min(hy4::k::kMaxWin - 1, std::atoi(next().c_str())));
-        else if (a == "--lookup-match") la.need = std::max(3, std::atoi(next().c_str()));
-        else if (a == "--lookup-hot") la.hot_need = std::max(1, std::atoi(next().c_str()));
+        else if (a == "--lookup-max") la.cap_max = std::max(0, std::min(hy4::k::kMaxWin - 1, num_i("--lookup-max", -1e12, 1e12)));
+        else if (a == "--lookup-match") la.need = std::max(3, num_i("--lookup-match", -1e12, 1e12));
+        else if (a == "--lookup-hot") la.hot_need = std::max(1, num_i("--lookup-hot", -1e12, 1e12));
         else if (a == "--eos") eos = parse_list(next());
         else if (a == "--vision") {   // (on by default when the pack has the tower; --vision on: it must)
             const std::string v = next();
@@ -3205,7 +3235,7 @@ int hy4_main_impl(int argc, char** argv) {
             }
             kv_stream = v == "on" ? 1 : v == "auto" ? -1 : 0;
         }
-        else if (a == "--kv-resident") kv_res_arg = std::atoll(next().c_str());
+        else if (a == "--kv-resident") kv_res_arg = (int64_t) num("--kv-resident", -1e12, 1e12, true);
         else if (a == "--kv-spill") {
             const std::string v = next();
             if (v != "on" && v != "off" && v != "auto") {
